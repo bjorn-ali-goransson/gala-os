@@ -2587,6 +2587,17 @@ it) and how many by delay load (only a call wants it). One module
 importing a function is one program's path; twelve is the platform's,
 and the ledger cannot tell them apart.
 
+**A row is read by its kind, not by its count.** The ranking takes only
+the kinds that name work (`missing export`, `missing dll`, `unsupported`,
+`stub`, `not implemented`, `load failed`). "other" is not one of them: it
+is the kind a DLL records an answer or a note under -- dwrite's
+`answered` puts every method's HRESULT there, S_OK included, and
+kernel32 notes each doubling of the atom table there -- so a triage's
+"top 5", which folds all the kinds together by hits, can show 361 text
+layouts that every one of them succeeded above the gap that actually
+stopped the program. `--other` lists those rows on their own, for when
+the question is what a DLL answered rather than what it refused.
+
 **So the stages are: survey, one run, rank, implement a batch, verify.**
 The survey (above) says what loading needs before a run is spent on it.
 One run then leaves the ledger. The ranking turns it into the order to

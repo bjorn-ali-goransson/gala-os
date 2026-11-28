@@ -136,6 +136,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "atom_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "authz"
 version = "0.1.0"
 dependencies = [

@@ -670,6 +670,21 @@ took.
   with a number in it (ROADMAP OF). A name already registered is not
   this row: that is ERROR_CLASS_ALREADY_EXISTS and the program's own
   business. Scenario `wndclass_test`.
+  Atoms (kernel32): an add with no room left is
+  `kernel32.dll!AddAtomW(table full)` (or `GlobalAddAtomW`),
+  "unsupported", with the slots the table holds as the detail -- 16384
+  means the atom space is spent, and `(out of memory)` with the name's
+  size is the other refusal, the heap's. Each doubling records
+  `kernel32.dll!AddAtomW(the atom table grew to <n>)`, "other", with
+  the size in the name so a run keeps one row per size: that is the
+  only measure of how many atoms a program needed, and a program that
+  never outgrew the first sixteen leaves none. A refused atom is a
+  name the program cannot find again, and the program is free to carry
+  on without noticing, which is why the wall is recorded rather than
+  only its error: Word's startup threw away 221 adds in one 12 ms
+  burst against a fixed 128 slots and said nothing (ROADMAP OF).
+  Scenario `atom_test`, whose fill records every size from 16 to
+  16384.
   Input idleness (user32): every answer WaitForInputIdle gives leaves a
   row naming it -- `user32.dll!WaitForInputIdle(idle)`, `(timed out)`,
   `(the process has ended)`, `(not a GUI process)`, `(not a process

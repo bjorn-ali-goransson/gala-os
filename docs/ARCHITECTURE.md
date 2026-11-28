@@ -12003,9 +12003,21 @@ as winget runs them:
   GlobalGetAtomNameW/A, and the process's local one, AddAtomW/A,
   FindAtomW/A, DeleteAtom, GetAtomNameW/A, InitAtomTable: integer atoms
   and counted string atoms from 0xC000, names cut to the buffer with
-  their NUL; **limit**: the global table is per process too, where
+  their NUL. **Invariant: a table holds 16384 string atoms**, which is
+  not a number gala chose but every value an atom has left for them
+  (0x10000 - 0xC000) and what a real Windows holds; the slots are grown
+  on the process heap and each name kept at its own length, so a
+  program that adds a dozen atoms pays for a dozen, and a name is
+  matched through a hash of its folded characters, so filling the table
+  is not quadratic (InitAtomTable asks for that hash's size, which gala
+  grows of itself, and answers TRUE as documented). A freed slot is
+  where the next new name goes, and the order of the slots is not a
+  contract -- Windows' own stops being contiguous once InitAtomTable
+  has been called. A fixed 128 slots was a limit Word reached while it
+  started (221 adds refused in one 12 ms burst, ROADMAP OF).
+  **Limit**: the global table is per process too, where
   Windows keeps one per session, so other processes do not see its
-  atoms; `office_api_test`),
+  atoms; `atom_test`, `office_api_test`),
   IsWow64GuestMachineSupported and GetSystemWow64DirectoryW (x86 and
   SysWOW64, through WOW64: Inno's check); the LCTYPEs Delphi reads (LOCALE_SSHORTTIME,
   ITIMEMARKPOSN, ICALENDARTYPE, IOPTIONALCALENDAR, IFIRSTDAYOFWEEK,

@@ -3285,6 +3285,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("keyedmutex_test", "ntdll.dll", "Windows/System32"),
     ("keyedmutex_test", "kernel32.dll", "Windows/System32"),
     ("keyedmutex_test", "gdi32.dll", "Windows/System32"),
+    // The process's local atom table and how much of it there is
+    // (user/atom_test).
+    ("atom_test", "ntdll.dll", "Windows/System32"),
+    ("atom_test", "kernel32.dll", "Windows/System32"),
     // The system metrics (user/metrics_test).
     ("metrics_test", "ntdll.dll", "Windows/System32"),
     ("metrics_test", "kernel32.dll", "Windows/System32"),
@@ -3745,6 +3749,7 @@ const USER_PROGRAMS: &[&str] = &[
     "display_test",
     "d3dkmt_test",
     "keyedmutex_test",
+    "atom_test",
     "metrics_test",
     "wndclass_test",
     "spi_test",
@@ -9594,6 +9599,27 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "keyedmutex_test: info checks 152",
             "keyedmutex_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The atom tables: what an atom's value says (an integer atom
+        // is its own, a string atom is 0xC000 plus its slot), the
+        // case-insensitive match, the reference count each add and
+        // delete moves, the 255-character name and what GetAtomName
+        // copies of it, and how many string atoms a table holds --
+        // 16384, which is every value left for them and what a real
+        // Windows holds (user/atom_test). The ledger row pins the wall
+        // the test fills the table to.
+        name: "atom_test",
+        cmdline: "qemu_exit run=atom_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "atom_test: info atoms added 16382",
+            "atom_test: info checks 39",
+            "atom_test: ok",
+            r#"ledger: {"service":"kernel32.dll!AddAtomW(the atom table grew to 16384)","what":"other""#,
+            r#"ledger: {"service":"kernel32.dll!AddAtomW(table full)","what":"unsupported","detail":16384"#,
             "exited with status 0x00000000",
         ],
     },

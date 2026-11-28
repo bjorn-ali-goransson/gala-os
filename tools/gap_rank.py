@@ -16,6 +16,10 @@ a Windows machine with the program installed, tools/import_survey.py
 left with this, implement a batch of the ranking, and only then spend a
 run from boot to verify. A run per gap is the expensive way round.
 
+What it does not rank: the "other" rows, which are answers and notes
+and not gaps (`--other` lists them separately, for when a run's question
+is what a DLL answered rather than what it refused).
+
 What it cannot rank, and what therefore needs the run: a COM class or an
 interface method, which no import table names (a class is sixteen bytes
 of data). Those rows come out with no breadth at all -- `detail` is the
@@ -25,7 +29,7 @@ dword is. The ledger stays the only source for those.
 
 usage:
   python3 -I tools/gap_rank.py <run log or ledger.jsonl>
-      [--dumps <imports dir> --roots <a.exe,b.dll>]
+      [--dumps <imports dir> --roots <a.exe,b.dll>] [--other]
 
 The log may be a boot-test serial log (its `ledger: {...}` lines are
 read) or those lines on their own. Without `--dumps` it ranks the ledger
@@ -40,7 +44,12 @@ from collections import defaultdict
 
 # The ledger kinds that name work to do. "waited" and "reached" are not
 # gaps (a lock a DLL took, a method it answered), and a bulk row ("?user",
-# "?bulk") names no one function.
+# "?bulk") names no one function. Neither is "other", which is the kind a
+# DLL records something worth knowing under -- dwrite's `answered` puts
+# every method's HRESULT there, S_OK included, and kernel32 notes each
+# doubling of the atom table there -- so ranking it put 361 text layouts
+# that all succeeded above the gaps that stopped the program. A ledger
+# row is read by its kind, not by its count.
 GAPS = (
     "missing export",
     "missing import",
@@ -50,7 +59,6 @@ GAPS = (
     "unsupported",
     "not implemented",
     "load failed",
-    "other",
 )
 
 SUFFIX = (".dll", ".drv", ".exe", ".sys", ".ocx")
@@ -148,13 +156,13 @@ def main():
             )
         print(f"== survey: {loaded} modules loaded at start, {delayed} more through delay imports")
 
-    out, other = [], 0
+    out, unnamed = [], 0
     for r in rows:
         if r.get("what") not in GAPS:
             continue
         dll, what = service(r.get("service", ""))
         if dll is None:
-            other += 1
+            unnamed += 1
             continue
         # A row whose `what` is a bare name is one the survey can speak
         # about; anything in brackets or with `::` is a method, a class or
@@ -175,7 +183,7 @@ def main():
         )
     out.sort(key=lambda x: (-x[0], -x[1]))
 
-    print(f"== {len(out)} gaps naming a module ({other} rows name none: keys, locks, services)")
+    print(f"== {len(out)} gaps naming a module ({unnamed} rows name none: keys, locks, services)")
     print("-- latest first: ms, hits, kind, gap [static importers/delay importers], detail")
     for last, hits, kind, dll, what, st, dl, detail in out:
         breadth = f"  [{st}s/{dl}d]" if st or dl else ""
@@ -191,6 +199,18 @@ def main():
     print("-- by module: gaps, hits, latest")
     for dll, (n, hits, last) in sorted(per.items(), key=lambda kv: -kv[1][1]):
         print(f"{last:8} {n:4} gaps  x{hits:<6} {dll}")
+
+    if "--other" in sys.argv:
+        # Not ranked with the gaps, because they are answers: a DLL's
+        # HRESULT (0 is S_OK), a fallback taken, a table that grew.
+        notes = [r for r in rows if r.get("what") == "other"]
+        notes.sort(key=lambda r: (-r.get("last", 0), -r.get("hits", 0)))
+        print(f'-- {len(notes)} "other" rows: answers and notes, not gaps')
+        for r in notes:
+            print(
+                f"{r.get('last', 0):8} x{r.get('hits', 0):<5} "
+                f"{r.get('service', '')}  detail 0x{r.get('detail', 0):x}"
+            )
 
 
 if __name__ == "__main__":
