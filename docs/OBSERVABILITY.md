@@ -1613,9 +1613,14 @@ Direct3D 11 resource it cannot give, catching at its landing pad and
 throwing again (ROADMAP OF): hundreds of millions of exceptions, with
 nothing anywhere naming one of them.
 
-The account is ntdll's, because the dispatcher's resume is the one place
-every handled exception passes, faulted or raised
-(`user/testntdll/src/handled.rs`). It keeps 64 distinct (exception code,
+The account is ntdll's, because every exception a handler takes passes
+one of ntdll's two resumes (`user/testntdll/src/handled.rs`): a handler
+either continues the thread where the exception happened
+(`dispatch_exception`'s NtContinue) or unwinds it to itself
+(RtlUnwindEx's). The second is the one a C++ catch arrives by -- the
+personality routine calls RtlUnwindEx from inside the handler and never
+returns to the dispatcher -- so an account of the first alone saw
+nothing of DXVK's loop at all. It keeps 64 distinct (exception code,
 raise address) pairs with a count each, and calls
 `GalaHandledException` for the first exception of a pair and then each
 time that pair's count reaches the next power of ten -- a loop of
@@ -1636,6 +1641,13 @@ kernel's to resolve. What a run says:
 - A later report of the same pair, which is its count and nothing else:
   `handled exception: <program> has raised 0xe0a1a000 at 0x... 10
   times`.
+- An exception a catch of MSVC's runtime takes is named by the
+  consolidation its unwind carries, `0x80000029 (unwind consolidation)`,
+  raised at no address of the program's: the record RtlUnwindEx is given
+  there is one the handler makes to run the catch block with, and what
+  was thrown is in the record it keeps as its second parameter, which
+  nothing here reads yet (ROADMAP OF). A GCC catch unwinds with the
+  throw's own record, so DXVK's exceptions are named as themselves.
 - A ledger row per report, `handled` (above), named by the place the
   exception is raised at: what a program handles in a loop is then
   ranked with every other gap of the run. Its `hits` counts reports and
@@ -1645,9 +1657,12 @@ Scenarios: `exception_test`, whose vectored handler continues past a
 breakpoint, two access violations, a division by zero and an illegal
 instruction, and which then builds a GCC C++ throw in a page of its own
 and raises it, so that the type read out of the Itanium-mangled name is
-a type the test names (`gala::ThrownOne`); `statedump_test`, whose fifth
-thread raises 17 of one exception from one place, reported at its first
-and at its tenth.
+a type the test names (`gala::ThrownOne`); `seh_test`, which reaches the
+thread again by both resumes -- one exception continued where it was
+raised, two unwound to the handler that took them, and one of those a
+consolidation; `wow64_seh_test` for the same through the 32-bit
+RtlUnwind; `statedump_test`, whose fifth thread raises 17 of one
+exception from one place, reported at its first and at its tenth.
 
 ### Suspensions (who stopped a thread)
 

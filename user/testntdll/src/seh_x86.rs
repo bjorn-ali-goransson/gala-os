@@ -352,6 +352,12 @@ extern "system" fn unwind(target: usize, record: *mut u8, context: *mut u8) -> !
         let what = b"ntdll.dll!RtlUnwind(target not in the chain)";
         crate::GalaRecordMissing(what.as_ptr(), what.len(), 2, target as u64);
     }
+    // The account of the exceptions a program's own handlers take: the
+    // unwind resumes its caller, which goes on to the handler's block
+    // (`handled`).
+    // SAFETY: the CONTEXT RtlUnwind captured of its caller.
+    let eip = unsafe { context.add(CTX_EIP).cast::<u32>().read_unaligned() };
+    crate::handled::note(record, eip as usize);
     NtContinue(context, 0);
     loop {
         core::hint::spin_loop();

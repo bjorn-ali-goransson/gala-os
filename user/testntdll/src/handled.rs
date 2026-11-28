@@ -7,8 +7,12 @@
 //! exception, catches it at its landing pad and throws the next one)
 //! looks exactly like a thread quietly at work. The kernel's exception
 //! path sees only the exceptions the kernel delivered, and a raise is
-//! dispatched entirely in user mode, so the account belongs here: the
-//! dispatcher's resume is the one place every handled exception passes.
+//! dispatched entirely in user mode, so the account belongs here: a
+//! handler either continues the thread where the exception happened or
+//! unwinds it to itself, and both of those resumes are ntdll's own
+//! (`dispatch_exception`'s NtContinue, and RtlUnwindEx's: the landing
+//! pad of a C++ catch is reached by the second, so the first alone
+//! missed every throw DXVK's loop catches).
 //!
 //! A system call per exception would be millions of them on a path that
 //! costs nothing on Windows, so the account is kept here and reported
@@ -26,6 +30,12 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 /// raising at more sites than this loses the ones after them: what the
 /// account is for is naming a loop, and a loop is one pair.
 const PAIRS: usize = 64;
+
+/// A bare unwind: RtlUnwindEx called with no exception record of its
+/// own, which unwinds a program's frames without an exception to handle
+/// (a `return` out of a __try, Rust's panic). The record ntdll makes for
+/// it is no exception of the program's and is not accounted for.
+const STATUS_UNWIND: u32 = 0xc000_0027;
 
 /// EXCEPTION_RECORD.ExceptionAddress, which is pointer-sized in both
 /// layouts (the 64-bit record's fields before it are padded to it).
@@ -72,6 +82,9 @@ pub(crate) fn note(record: *const u8, resume: usize) {
             record.add(ER_ADDRESS).cast::<usize>().read_unaligned(),
         )
     };
+    if code == STATUS_UNWIND {
+        return;
+    }
     let Some(pair) = find(code, at) else { return };
     let count = pair.count.fetch_add(1, Ordering::Relaxed).saturating_add(1);
     if count < pair.next.load(Ordering::Relaxed) {

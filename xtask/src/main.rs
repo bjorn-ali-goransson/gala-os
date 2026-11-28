@@ -13393,7 +13393,25 @@ const BASE_SCENARIOS: &[Scenario] = &[
         name: "seh_test",
         cmdline: "qemu_exit events=fault run=seh_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["seh_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "seh_test: ok",
+            // The account of what its handlers took (OBSERVABILITY
+            // "Handled exceptions"), which is here because this is the
+            // program that reaches the thread again by both resumes: the
+            // first exception is continued where it was raised (the
+            // dispatcher's NtContinue) and the rest are unwound to the
+            // handler that took them (RtlUnwindEx's), which is the
+            // resume a C++ catch arrives by and the only one a throw
+            // DXVK's loop catches ever reaches.
+            "handled exception: seh_test.exe raised 0xe0000001 (exception) at 0x",
+            "handled exception: seh_test.exe raised 0xe0000002 (exception) at 0x",
+            "handled exception: seh_test.exe raised 0xc0000005 (access violation) at 0x",
+            // The unwind of the consolidate case carries a record of its
+            // own, which is what a catch of MSVC's runs its block by.
+            "handled exception: seh_test.exe raised 0x80000029 (unwind consolidation) at 0x",
+            r#": handled exception 0xe0000002","what":"handled","detail":3758096386"#,
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // The vectored handler's checks, and the account of what it took:
@@ -13481,7 +13499,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         name: "wow64_seh_test",
         cmdline: "qemu_exit run=wow64_seh_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["wow64_seh_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "wow64_seh_test: ok",
+            // The 32-bit RtlUnwind resumes its caller, which goes on to
+            // the handler's block, so a 32-bit program's handled
+            // exceptions are accounted for there.
+            "handled exception: wow64_seh_test.exe raised 0xe0001234 (exception) at 0x",
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // WOW64 stage 3: the file system redirector (System32, Sysnative,

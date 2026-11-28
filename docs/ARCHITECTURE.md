@@ -1566,9 +1566,10 @@ Microsoft's "x64 exception handling" documentation; `seh_test`,
   kernel a raise-and-continue loop passes through. The state dump
   accounts for it there, per thread, with the address the resumes keep
   going to (OBSERVABILITY "State dump"; `statedump_test`). What the
-  exception itself was, ntdll says where it resumes the thread, which is
-  the one place every exception a handler took passes whether it faulted
-  or not (`handled.rs`): the first of each (code, raise address) pair
+  exception itself was, ntdll says at the two resumes every exception a
+  handler takes passes -- the dispatcher's, where a handler continues the
+  thread, and RtlUnwindEx's, where one unwinds the thread to itself,
+  which is how a C++ catch is reached (`handled.rs`): the first of each (code, raise address) pair
   and then each tenfold of that pair's count are reported with
   GalaHandledException, and the kernel decodes what was thrown -- GCC's
   Itanium layout as well as MSVC's -- and writes the lines and the

@@ -795,6 +795,7 @@ pub fn exception_name(status: NtStatus) -> &'static str {
         0x8000_0002 => "datatype misalignment",
         0x8000_0003 => "breakpoint",
         0x8000_0004 => "single step",
+        0x8000_0029 => "unwind consolidation",
         0xe06d_7363 => "C++ exception",
         GCC_EXCEPTION => "GCC C++ exception",
         DELAY_DLL => "delay-loaded DLL not found",
