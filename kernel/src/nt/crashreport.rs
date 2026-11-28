@@ -322,6 +322,26 @@ const CXX_TYPES: usize = 4;
 const CXX_NAME: usize = 64;
 const CXX_WHAT: usize = 160;
 
+/// The exception code libgcc raises a C++ throw as, `"GCC"` in its low
+/// bytes: `_Unwind_RaiseException` raises STATUS_GCC_THROW with the
+/// `_Unwind_Exception *` being thrown as its one parameter (libgcc's
+/// `unwind-seh.c`). DXVK's d3d11.dll, built with mingw-w64, is what
+/// raises it here.
+pub const GCC_EXCEPTION: u32 = 0x2047_4343;
+/// The `exception_class` a C++ `_Unwind_Exception` carries, "GNUCC++\0"
+/// read as a big-endian word: what says the thing being unwound is a
+/// C++ exception and not another language's.
+const GCC_CLASS: u64 = 0x474e_5543_432b_2b00;
+/// Bytes of `_Unwind_Exception` in front of the thrown object: mingw's
+/// SEH unwinder has two words and six `ULONG_PTR` private ones, and the
+/// object `__cxa_allocate_exception` returns sits just past the header
+/// it prefixes.
+const GCC_UNWIND_EXCEPTION: u64 = 64;
+/// Bytes in front of the header searched for the `__cxa_exception`'s
+/// `exceptionType`: GCC puts it at a negative offset its own version
+/// decides, so the decode looks for it rather than claiming to know it.
+const GCC_SCAN: u64 = 128;
+
 /// What an MSVC C++ throw threw, read from its exception record as
 /// Microsoft's C++ runtime lays it out (the throw's ThrowInfo, its
 /// CatchableTypeArray, each CatchableType's TypeDescriptor; the layouts
@@ -347,6 +367,10 @@ pub struct CxxThrow {
     /// Text the object's words point to (ASCII or UTF-16 shown as
     /// ASCII), with the word's index.
     strings: [(usize, [u8; CXX_NAME], usize); CXX_STRINGS],
+    /// A GCC (Itanium ABI) throw: its name is mangled another way, and
+    /// its exception names neither the types it is catchable as nor how
+    /// big the object is.
+    gcc: bool,
 }
 
 /// Words shown of a thrown object, and strings found through them.
@@ -378,14 +402,7 @@ impl CxxThrow {
         // A 4-byte field that is a pointer on x86, an offset from the
         // image base on x64.
         let at = |addr: u64| u32_at(addr).map(|v| base + u64::from(v));
-        let ptr = |addr: u64| {
-            if ptr32 {
-                u32_at(addr).map(u64::from)
-            } else {
-                let mut b = [0u8; 8];
-                read(addr, &mut b).then(|| u64::from_le_bytes(b))
-            }
-        };
+        let ptr = |addr: u64| read_ptr(addr, ptr32, read);
         let width = if ptr32 { 4 } else { 8 };
         // ThrowInfo: attributes, pmfnUnwind, pForwardCompat,
         // pCatchableTypeArray.
@@ -401,6 +418,7 @@ impl CxxThrow {
             word: [0; CXX_WORDS],
             words: 0,
             strings: [(0, [0; CXX_NAME], 0); CXX_STRINGS],
+            gcc: false,
         };
         for i in 0..count.min(64) {
             // CatchableType: properties, pType, thisDisplacement (mdisp,
@@ -431,23 +449,94 @@ impl CxxThrow {
                 }
             }
         }
-        // The object's first words, and text they point to.
-        let words = (t.size as usize / width as usize).min(CXX_WORDS);
+        t.scan_object(ptr32, read);
+        Some(t)
+    }
+
+    /// Decodes a GCC C++ throw from its one exception parameter, the
+    /// `_Unwind_Exception *` libgcc raises STATUS_GCC_THROW with: the
+    /// thrown type's Itanium-mangled name, and the object's own words
+    /// (which is where such a type keeps its message, there being no
+    /// what() to read without calling it). Only the 64-bit layout is
+    /// known -- mingw's SEH unwinder is x64 and aarch64 -- so a 32-bit
+    /// process is refused rather than guessed at. None: not a C++
+    /// exception, or its data unreadable.
+    pub fn decode_gcc(
+        params: &[u64],
+        ptr32: bool,
+        read: &dyn Fn(u64, &mut [u8]) -> bool,
+    ) -> Option<CxxThrow> {
+        if ptr32 {
+            return None;
+        }
+        let exc = *params.first()?;
+        let ptr = |addr: u64| read_ptr(addr, false, read);
+        // _Unwind_Exception: exception_class, then exception_cleanup.
+        if ptr(exc)? != GCC_CLASS {
+            return None;
+        }
+        let mut t = CxxThrow {
+            names: [[0; CXX_NAME]; CXX_TYPES],
+            lens: [0; CXX_TYPES],
+            count: 1,
+            what: None,
+            object: exc + GCC_UNWIND_EXCEPTION,
+            size: 0,
+            word: [0; CXX_WORDS],
+            words: 0,
+            strings: [(0, [0; CXX_NAME], 0); CXX_STRINGS],
+            gcc: true,
+        };
+        // The `__cxa_exception` sits in front of the header, and which
+        // of its words `exceptionType` is depends on the GCC the
+        // throwing module was built with. So the nearest word in front
+        // of the header that points at a std::type_info whose name is
+        // an Itanium mangled name is taken as it: the name is evidence
+        // read out of the process, as a stack capture's frames are, not
+        // a layout this claims to know.
+        let mut back = 8;
+        while back <= GCC_SCAN {
+            let Some(at) = exc.checked_sub(back) else { break };
+            back += 8;
+            let Some(info) = ptr(at).filter(|&p| p >= 0x1_0000) else { continue };
+            // std::type_info: its vtable, then __type_name.
+            let Some(text) = ptr(info + 8).filter(|&p| p >= 0x1_0000) else { continue };
+            let mut name = [0u8; CXX_NAME];
+            let len = read_c_string(text, &mut name, read);
+            if ItaniumName::of(&name[..len]).is_none() {
+                continue;
+            }
+            t.names[0] = name;
+            t.lens[0] = len;
+            break;
+        }
+        t.scan_object(false, read);
+        Some(t)
+    }
+
+    /// The thrown object's first words, and text they point to: what
+    /// shows a type that keeps its message elsewhere than
+    /// std::exception's (an error code, a pointer to a string). An MSVC
+    /// throw says how big the object is, so only its own words are
+    /// read; an Itanium one does not, so a fixed few are.
+    fn scan_object(&mut self, ptr32: bool, read: &dyn Fn(u64, &mut [u8]) -> bool) {
+        let width = if ptr32 { 4 } else { 8 };
+        let words =
+            if self.gcc { CXX_WORDS } else { (self.size as usize / width as usize).min(CXX_WORDS) };
         let mut found = 0;
         for i in 0..words {
-            let Some(w) = ptr(object + i as u64 * width) else { break };
-            t.word[i] = w;
-            t.words = i + 1;
+            let Some(w) = read_ptr(self.object + i as u64 * width, ptr32, read) else { break };
+            self.word[i] = w;
+            self.words = i + 1;
             if found < CXX_STRINGS && w >= 0x1_0000 {
                 let mut text = [0u8; CXX_NAME];
                 let n = read_text(w, &mut text, read);
                 if n >= 4 {
-                    t.strings[found] = (i, text, n);
+                    self.strings[found] = (i, text, n);
                     found += 1;
                 }
             }
         }
-        Some(t)
     }
 
     /// The decorated names kept, the thrown type first.
@@ -505,7 +594,8 @@ impl DelayLoad {
 }
 
 /// What an exception's parameters describe, for the codes a report
-/// knows: an MSVC C++ throw's thrown type, and a delay load's DLL and
+/// knows: a C++ throw's thrown type (MSVC's layout or GCC's), and a
+/// delay load's DLL and
 /// function. Read while the process still runs -- the thrown object, the
 /// runtime's type data and the DelayLoadInfo are all gone once it has
 /// ended -- and taken from the note, which holds the parameters and
@@ -518,9 +608,20 @@ pub fn decode_params(note: &mut Note, read: &dyn Fn(u64, &mut [u8]) -> bool) {
     if code == CXX_EXCEPTION {
         note.cxx = CxxThrow::decode(&params[..len.min(4)], ptr32, read);
     }
+    if code == GCC_EXCEPTION && len > 0 {
+        note.cxx = CxxThrow::decode_gcc(&params[..1], ptr32, read);
+    }
     if matches!(code, DELAY_DLL | DELAY_PROC) && len > 0 {
         note.delay = DelayLoad::decode(params[0], ptr32, read);
     }
+}
+
+/// The pointer-sized word at `addr`, in a process whose pointers are 4
+/// bytes (`ptr32`) or 8.
+fn read_ptr(addr: u64, ptr32: bool, read: &dyn Fn(u64, &mut [u8]) -> bool) -> Option<u64> {
+    let mut b = [0u8; 8];
+    let width = if ptr32 { 4 } else { 8 };
+    read(addr, &mut b[..width]).then(|| u64::from_le_bytes(b))
 }
 
 /// Reads the NUL-terminated string at `addr` into `out` (as much as
@@ -614,8 +715,65 @@ impl fmt::Display for Undecorated<'_> {
                 }
                 Ok(())
             }
-            _ => f.write_str(text),
+            _ => match ItaniumName::of(self.0) {
+                Some(name) => write!(f, "{name}"),
+                None => f.write_str(text),
+            },
         }
+    }
+}
+
+/// An Itanium-ABI mangled type name as a `std::type_info` carries it:
+/// `N4dxvk9DxvkErrorE` is `dxvk::DxvkError`, `St13runtime_error` is
+/// `std::runtime_error`. Only the forms a thrown class takes are read --
+/// an optional `N`, an optional `St` for std, length-prefixed
+/// components, and the `E` that closes a nested name -- and a name that
+/// is anything else (a pointer, a template, a built-in type) is refused,
+/// which is also what makes this the test of whether a name found by
+/// scanning memory is a type name at all.
+struct ItaniumName<'a> {
+    parts: [&'a [u8]; 4],
+    count: usize,
+    std: bool,
+}
+
+impl<'a> ItaniumName<'a> {
+    fn of(text: &'a [u8]) -> Option<ItaniumName<'a>> {
+        let nested = text.first() == Some(&b'N');
+        let rest = if nested { text.get(1..)? } else { text };
+        let std = rest.starts_with(b"St");
+        let mut rest = if std { &rest[2..] } else { rest };
+        let mut name = ItaniumName { parts: [b""; 4], count: 0, std };
+        while rest.first().is_some_and(u8::is_ascii_digit) {
+            let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+            let len: usize = core::str::from_utf8(&rest[..digits]).ok()?.parse().ok()?;
+            let part = rest.get(digits..digits.checked_add(len)?)?;
+            if part.iter().any(|c| !(c.is_ascii_alphanumeric() || *c == b'_')) {
+                return None;
+            }
+            *name.parts.get_mut(name.count)? = part;
+            name.count += 1;
+            rest = &rest[digits + len..];
+        }
+        // A nested name ends in the E that opened with the N; a plain
+        // one is one component and nothing else.
+        let ends = if nested { rest == b"E" } else { rest.is_empty() && name.count == 1 };
+        (ends && name.count > 0).then_some(name)
+    }
+}
+
+impl fmt::Display for ItaniumName<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.std {
+            f.write_str("std")?;
+        }
+        for (i, part) in self.parts[..self.count].iter().enumerate() {
+            if self.std || i > 0 {
+                f.write_str("::")?;
+            }
+            f.write_str(core::str::from_utf8(part).unwrap_or("?"))?;
+        }
+        Ok(())
     }
 }
 
@@ -638,6 +796,7 @@ pub fn exception_name(status: NtStatus) -> &'static str {
         0x8000_0003 => "breakpoint",
         0x8000_0004 => "single step",
         0xe06d_7363 => "C++ exception",
+        GCC_EXCEPTION => "GCC C++ exception",
         DELAY_DLL => "delay-loaded DLL not found",
         DELAY_PROC => "delay-loaded function not found",
         0xe043_4352 | 0xe043_4f4d => "CLR exception",
@@ -749,6 +908,61 @@ impl fmt::Display for About<'_> {
     }
 }
 
+/// The lines a C++ throw is described by, under the prefix the lines of
+/// its report carry (a crash report's, a handled exception's): what was
+/// thrown, what a catch could take it as, its what() text and the
+/// object's own words. The two runtimes say different amounts -- an
+/// Itanium throw names neither the types it is catchable as nor the
+/// object's size -- so a line that would have nothing in it is left out
+/// rather than printed as unknown.
+fn say_throw(prefix: &str, t: &CxxThrow, ptr32: bool) {
+    let mut names = t.names();
+    match names.next().filter(|n| !n.is_empty()) {
+        Some(thrown) if t.gcc => info!(
+            "{prefix}   C++ throw of {} ({}), by GCC's runtime",
+            Undecorated(thrown),
+            Lossy(thrown)
+        ),
+        Some(thrown) => info!(
+            "{prefix}   C++ throw of {} ({}), {} catchable types",
+            Undecorated(thrown),
+            Lossy(thrown),
+            t.count
+        ),
+        None => info!("{prefix}   C++ throw whose exception does not name its type"),
+    }
+    for base in names {
+        info!("{prefix}     catchable as {}", Undecorated(base));
+    }
+    match &t.what {
+        Some((what, len)) => info!("{prefix}   what(): \"{}\"", Lossy(&what[..*len])),
+        None if !t.gcc => {
+            info!("{prefix}   what(): no std::exception text (the type keeps its own)")
+        }
+        None => {}
+    }
+    let width = if ptr32 { 4 } else { 8 };
+    let mut words = [0u64; CXX_WORDS];
+    words[..t.words].copy_from_slice(&t.word[..t.words]);
+    if t.gcc {
+        info!(
+            "{prefix}   object at {:#x}, a size the throw does not say: {}",
+            t.object,
+            Words(&words[..t.words], width)
+        );
+    } else {
+        info!(
+            "{prefix}   object at {:#x}, {} bytes: {}",
+            t.object,
+            t.size,
+            Words(&words[..t.words], width)
+        );
+    }
+    for (i, text, len) in t.strings.iter().filter(|s| s.2 > 0) {
+        info!("{prefix}     word {i} ({:#x}) -> \"{}\"", t.word[*i], Lossy(&text[..*len]));
+    }
+}
+
 /// The account a thread's notes keep of the exceptions handed to it,
 /// as the state dump's line about that thread says it: how many, the
 /// last of them worded as a crash report words it, where it happened,
@@ -779,6 +993,98 @@ impl fmt::Display for Account<'_> {
         }
         Ok(())
     }
+}
+
+/// One exception a program's own handler took, as ntdll's `handled`
+/// module reports it: what was raised, where, where the dispatcher
+/// resumed the thread, how many of that exception have been raised at
+/// that address so far, and the exception's parameters (the thrown
+/// object, for a C++ throw).
+pub(in crate::nt) struct Handled<'a> {
+    pub process: &'a Process,
+    pub code: u32,
+    pub raised_at: u64,
+    pub resume: u64,
+    pub count: u64,
+    pub params: [u64; 4],
+    pub params_len: usize,
+    pub ptr32: bool,
+}
+
+/// Reports a handled exception and gives the ledger a row for it, so
+/// that a program raising one in a loop is named by something other
+/// than a thread that looks busy. The first of a (code, place) pair
+/// gets the whole account -- what was thrown, where it was caught --
+/// and a later one is the one line saying what count it has reached,
+/// which is what ntdll reports at each tenfold.
+pub(in crate::nt) fn handled(h: &Handled<'_>, read: &dyn Fn(u64, &mut [u8]) -> bool) {
+    use core::fmt::Write as _;
+    let at = At::of(h.process, h.raised_at);
+    if h.count > 1 {
+        info!(
+            "handled exception: {} has raised {:#010x} at {at} {} times",
+            h.process.name, h.code, h.count
+        );
+        return;
+    }
+    let cxx = match h.code {
+        CXX_EXCEPTION => CxxThrow::decode(&h.params[..h.params_len.min(4)], h.ptr32, read),
+        GCC_EXCEPTION if h.params_len > 0 => CxxThrow::decode_gcc(&h.params[..1], h.ptr32, read),
+        _ => None,
+    };
+    info!(
+        "handled exception: {} raised {:#010x} ({}) at {at}, handled and resumed at {}",
+        h.process.name,
+        h.code,
+        exception_name(NtStatus(h.code)),
+        At::of(h.process, h.resume)
+    );
+    if let Some(t) = &cxx {
+        say_throw("handled exception:", t, h.ptr32);
+    }
+    // The ledger's row, so that what a program handles in a loop is
+    // ranked with everything else a run reports. The name is relative
+    // to the module, which is the part of it that is the same from one
+    // run to the next; the count is not in the row, because a row is
+    // written per report and the reports are the first and each tenfold.
+    struct Row {
+        text: [u8; super::ledger::USER_NAME_LEN],
+        len: usize,
+    }
+    impl fmt::Write for Row {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            for &b in s.as_bytes() {
+                if self.len == self.text.len() {
+                    break;
+                }
+                self.text[self.len] = b;
+                self.len += 1;
+            }
+            Ok(())
+        }
+    }
+    let mut row = Row { text: [0; super::ledger::USER_NAME_LEN], len: 0 };
+    match module_at(h.process, h.raised_at) {
+        Some(m) => {
+            let _ = write!(row, "{}+{:#x}: handled ", m.name(), h.raised_at - m.base());
+        }
+        None => {
+            let _ = write!(row, "{:#x}: handled ", h.raised_at);
+        }
+    }
+    match cxx.as_ref().and_then(|t| t.names().next()).filter(|n| !n.is_empty()) {
+        Some(thrown) => {
+            let _ = write!(row, "throw of {}", Undecorated(thrown));
+        }
+        None => {
+            let _ = write!(row, "exception {:#010x}", h.code);
+        }
+    }
+    super::ledger::record_user(
+        &row.text[..row.len],
+        super::ledger::user_what(12),
+        u64::from(h.code),
+    );
 }
 
 /// The thread a note is taken on, or 0 when there is none (the
@@ -1203,38 +1509,11 @@ pub fn report(process: &Process, note: &Note, status: NtStatus) {
         }
     }
     if let Some(t) = &note.cxx {
-        let mut names = t.names();
-        if let Some(thrown) = names.next() {
-            info!(
-                "crash report:   C++ throw of {} ({}), {} catchable types",
-                Undecorated(thrown),
-                Lossy(thrown),
-                t.count
-            );
-        }
-        for base in names {
-            info!("crash report:     catchable as {}", Undecorated(base));
-        }
-        match &t.what {
-            Some((what, len)) => info!("crash report:   what(): \"{}\"", Lossy(&what[..*len])),
-            None => {
-                info!("crash report:   what(): no std::exception text (the type keeps its own)")
-            }
-        }
-        let width = if note.wow64 { 4 } else { 8 };
-        let mut words = [0u64; CXX_WORDS];
-        words[..t.words].copy_from_slice(&t.word[..t.words]);
-        info!(
-            "crash report:   object at {:#x}, {} bytes: {}",
-            t.object,
-            t.size,
-            Words(&words[..t.words], width)
-        );
-        for (i, text, len) in t.strings.iter().filter(|s| s.2 > 0) {
-            info!("crash report:     word {i} ({:#x}) -> \"{}\"", t.word[*i], Lossy(&text[..*len]));
-        }
+        say_throw("crash report:", t, note.wow64);
     } else if note.status.0 == CXX_EXCEPTION {
         info!("crash report:   C++ throw: its type is unreadable (not MSVC's layout)");
+    } else if note.status.0 == GCC_EXCEPTION {
+        info!("crash report:   C++ throw: its type is unreadable (not GCC's layout)");
     }
     // What the thread was doing: the calls the flight recorder kept for
     // it. An exception a program raises itself leaves the report nothing
@@ -1642,6 +1921,78 @@ mod tests {
         }
         assert_eq!(alloc::format!("{}", Undecorated(b".?AVa@b@c@@")), "c::b::a");
         assert_eq!(alloc::format!("{}", Undecorated(b".H")), ".H");
+    }
+
+    /// A GCC throw of a dxvk::DxvkError: the `_Unwind_Exception` with
+    /// its C++ class, the `exceptionType` at a negative offset the
+    /// decode has to find, the std::type_info it points at with its
+    /// Itanium-mangled name, and the object just past the header with a
+    /// message of its own in its second word. And the names the mangling
+    /// is read for and the ones it refuses.
+    #[test]
+    fn a_gcc_throw_names_its_type_from_its_mangled_name() {
+        let mut mem = [0u8; 0x400];
+        let base: u64 = 0x1_0000;
+        let put = |mem: &mut [u8], at: usize, v: u64| {
+            mem[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        // The _Unwind_Exception at 0x200, whose exception_class says the
+        // thing being unwound is C++.
+        put(&mut mem, 0x200, GCC_CLASS);
+        // The __cxa_exception's exceptionType, at one of the offsets in
+        // front of the header the scan tries, pointing at a type_info
+        // whose __type_name is the mangled name.
+        put(&mut mem, 0x1d0, base + 0x080);
+        put(&mut mem, 0x088, base + 0x380);
+        mem[0x380..0x392].copy_from_slice(b"N4dxvk9DxvkErrorE\0");
+        // The object just past the header: its vtable, then a message of
+        // its own (an Itanium throw has no what() to read).
+        put(&mut mem, 0x240, base + 0x080);
+        put(&mut mem, 0x248, base + 0x300);
+        mem[0x300..0x315].copy_from_slice(b"cannot share surface\0");
+        let read = |addr: u64, out: &mut [u8]| {
+            let Some(at) = addr.checked_sub(base).map(|a| a as usize) else { return false };
+            let Some(src) = mem.get(at..at + out.len()) else { return false };
+            out.copy_from_slice(src);
+            true
+        };
+        let params = [base + 0x200];
+        let t = CxxThrow::decode_gcc(&params, false, &read).expect("decoded");
+        let names: alloc::vec::Vec<_> = t.names().collect();
+        assert_eq!(names, [&b"N4dxvk9DxvkErrorE"[..]]);
+        assert_eq!(alloc::format!("{}", Undecorated(names[0])), "dxvk::DxvkError");
+        // The object is the header's width past it, its size nowhere in
+        // the throw, so a fixed few words are read.
+        assert_eq!((t.object, t.words, t.gcc, t.what.is_some()), (base + 0x240, 8, true, false));
+        let (word, text, len) = t.strings[0];
+        assert_eq!((word, &text[..len]), (1, &b"cannot share surface"[..]));
+        // Not a C++ _Unwind_Exception; and a 32-bit process, whose
+        // layout mingw's SEH unwinder does not have.
+        assert!(CxxThrow::decode_gcc(&params, true, &read).is_none());
+        let mut other = mem;
+        put(&mut other, 0x200, 0x474e_5543_4a41_5641);
+        let read_other = |addr: u64, out: &mut [u8]| {
+            let Some(at) = addr.checked_sub(base).map(|a| a as usize) else { return false };
+            let Some(src) = other.get(at..at + out.len()) else { return false };
+            out.copy_from_slice(src);
+            true
+        };
+        assert!(CxxThrow::decode_gcc(&params, false, &read_other).is_none());
+        assert_eq!(exception_name(NtStatus(GCC_EXCEPTION)), "GCC C++ exception");
+        // The forms a thrown class's name takes, and names that are
+        // something else and stay as they are.
+        for (mangled, shown) in [
+            (&b"N4dxvk9DxvkErrorE"[..], "dxvk::DxvkError"),
+            (b"St13runtime_error", "std::runtime_error"),
+            (b"NSt3foo3barE", "std::foo::bar"),
+            (b"9exception", "exception"),
+            (b"Pv", "Pv"),
+            (b"N4dxvk9DxvkError", "N4dxvk9DxvkError"),
+            (b"4dxvk9DxvkError", "4dxvk9DxvkError"),
+            (b"N4dxvk99DxvkErrorE", "N4dxvk99DxvkErrorE"),
+        ] {
+            assert_eq!(alloc::format!("{}", Undecorated(mangled)), shown, "{mangled:?}");
+        }
     }
 
     /// A 32-bit DelayLoadInfo by name and a 64-bit one by ordinal.

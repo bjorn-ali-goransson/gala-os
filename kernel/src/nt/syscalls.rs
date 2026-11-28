@@ -249,6 +249,10 @@ pub const GALA_HANDOVER_PAUSE: u32 = 0x7f5b;
 /// and context), or none when the top-level filter continued execution
 /// (nt::crashreport).
 pub const GALA_UNHANDLED_EXCEPTION: u32 = 0x7f5c;
+/// gala's own: ntdll reports an exception a handler of the program's own
+/// took, which nothing else in the system sees (nt::crashreport's
+/// handled account, OBSERVABILITY "Handled exceptions").
+pub const GALA_HANDLED_EXCEPTION: u32 = 0x7f5d;
 pub const NT_WRITE_FILE: u32 = 0x0008;
 pub const NT_QUERY_INFORMATION_FILE: u32 = 0x0011;
 pub const NT_SET_INFORMATION_FILE: u32 = 0x0027;
@@ -489,6 +493,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (GALA_REQUEST_HANDOVER, "GalaRequestHandover", 0, gala_request_handover),
     (GALA_HANDOVER_PAUSE, "GalaHandoverPause", 1, gala_handover_pause),
     (GALA_UNHANDLED_EXCEPTION, "GalaUnhandledException", 3, gala_unhandled_exception),
+    (GALA_HANDLED_EXCEPTION, "GalaHandledException", 4, gala_handled_exception),
     (GALA_USER_OBJECT_OPEN, "GalaUserObjectOpen", 6, winsta_calls::gala_user_object_open),
     (
         GALA_USER_OBJECT_CONNECTION,
@@ -4469,6 +4474,64 @@ fn gala_record_missing(call: &mut Call<'_>) -> NtStatus {
         );
     }
     super::ledger::record_user(&name[..len], what, arg!(call, 3));
+    NtStatus::SUCCESS
+}
+
+/// GalaHandledException(Record, Resume, Count, Ptr32): reports an
+/// exception the program's own handlers took and the dispatcher is
+/// about to resume the thread past (ntdll's `handled` module, which
+/// calls for the first of a (code, place) pair and then at each tenfold
+/// of its count). Nothing else in the system sees such an exception:
+/// the kernel's exception path sees only what the kernel delivered, and
+/// a raise is dispatched entirely in user mode, so no fault, no note
+/// and no crash report. Decoding what was thrown happens here, where a
+/// read of the thrown object that goes wrong is a refused read and not
+/// a nested fault inside the dispatcher. `Resume` and `Ptr32` come from
+/// ntdll so that the kernel needs neither the CONTEXT's layout nor a
+/// guess at which one it is.
+fn gala_handled_exception(call: &mut Call<'_>) -> NtStatus {
+    let (record, resume) = (arg!(call, 0), arg!(call, 1));
+    let (count, ptr32) = (arg!(call, 2), arg!(call, 3) != 0);
+    // EXCEPTION_RECORD: code, flags, the inner record, the address, the
+    // parameter count, the parameters -- its pointer-sized fields four
+    // bytes wide in a 32-bit process.
+    let (at_off, n_off, params_off, width) =
+        if ptr32 { (0x0c, 0x10, 0x14, 4) } else { (0x10, 0x18, 0x20, 8) };
+    let mut four = [0u8; 4];
+    if call.process.read(record, &mut four).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    let code = u32::from_le_bytes(four);
+    let word = |addr: u64| {
+        let mut b = [0u8; 8];
+        call.process.read(addr, &mut b[..width as usize]).is_ok().then(|| u64::from_le_bytes(b))
+    };
+    let Some(raised_at) = word(record + at_off) else {
+        return NtStatus::ACCESS_VIOLATION;
+    };
+    let params_count = match call.process.read(record + n_off, &mut four) {
+        Ok(()) => u32::from_le_bytes(four) as usize,
+        Err(_) => 0,
+    };
+    let mut params = [0u64; 4];
+    let mut params_len = 0;
+    for (i, slot) in params.iter_mut().enumerate().take(params_count.min(4)) {
+        let Some(w) = word(record + params_off + i as u64 * width) else { break };
+        *slot = w;
+        params_len = i + 1;
+    }
+    let read = |addr: u64, out: &mut [u8]| call.process.read(addr, out).is_ok();
+    let handled = super::crashreport::Handled {
+        process: &call.process,
+        code,
+        raised_at,
+        resume,
+        count,
+        params,
+        params_len,
+        ptr32,
+    };
+    super::crashreport::handled(&handled, &read);
     NtStatus::SUCCESS
 }
 

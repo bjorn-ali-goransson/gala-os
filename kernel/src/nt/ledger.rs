@@ -483,6 +483,16 @@ pub fn user_what(code: u32) -> &'static str {
         // thread holding it, or re-entered it (`user/gala_lock`). It is
         // what a DLL writes down instead of spinning silently.
         10 => "waited",
+        // An exception a program's own handler took: the row names where
+        // it was raised and what was thrown, and its detail is the
+        // exception code. Like "reached" it is not a gap -- nothing in
+        // gala is missing -- but nothing else in the system sees such an
+        // exception at all, because the thread is resumed and nothing
+        // faults. How many there were is in the log and not the row: a
+        // row is written per report, and the reports are the first of a
+        // kind and then each tenfold (ntdll's `handled` module,
+        // OBSERVABILITY "Handled exceptions").
+        12 => "handled",
         // 5 and anything else: a gap a DLL reports without a kind of its
         // own (gala's DLLs pass 5).
         _ => "other",

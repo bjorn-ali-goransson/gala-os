@@ -1062,6 +1062,7 @@ numbers and the version reported to programs depend on it.
 | 0x7f4c, 0x7f4d | GalaClockControl, GalaRandom | "Clock control", "Record/replay" |
 | 0x7f5a, 0x7f5b | GalaRequestHandover, GalaHandoverPause | "Kernel handover" |
 | 0x7f5c | GalaUnhandledException | OBSERVABILITY "Crash reports (programs)" |
+| 0x7f5d | GalaHandledException | OBSERVABILITY "Handled exceptions" |
 | 0x7fa0-0x7fa5 | GalaUserObjectOpen, GalaUserObjectConnection, GalaUserObjectSet, GalaUserObjectClose, GalaUserObjectInformation, GalaUserObjectEnum | "Window stations and desktops" |
 | 0x7fd0-0x7fd5 | GalaScmOpen, GalaServiceOpen, GalaServiceCreate, GalaServiceQuery, GalaServiceEnum, GalaServiceControl | "The service control manager" |
 | 0x7fe0-0x7fe2 | GalaLxNode, GalaLxSpawn, GalaLxDistro | "The WSL facade" (records: `kernel/src/nt/wsl_calls.rs`) |
@@ -1564,7 +1565,14 @@ Microsoft's "x64 exception handling" documentation; `seh_test`,
   never sees such an exception, and NtContinue is the only place in the
   kernel a raise-and-continue loop passes through. The state dump
   accounts for it there, per thread, with the address the resumes keep
-  going to (OBSERVABILITY "State dump"; `statedump_test`).
+  going to (OBSERVABILITY "State dump"; `statedump_test`). What the
+  exception itself was, ntdll says where it resumes the thread, which is
+  the one place every exception a handler took passes whether it faulted
+  or not (`handled.rs`): the first of each (code, raise address) pair
+  and then each tenfold of that pair's count are reported with
+  GalaHandledException, and the kernel decodes what was thrown -- GCC's
+  Itanium layout as well as MSVC's -- and writes the lines and the
+  ledger row (OBSERVABILITY "Handled exceptions"; `exception_test`).
 - RtlCaptureContext, RtlRaiseException, RtlUnwindEx,
   KiUserExceptionDispatcher and KiUserApcDispatcher are assembly with
   their own unwind data, so walks pass through them like any frame. A
@@ -4120,7 +4128,8 @@ reads like a gap in the DLL and not a gap in the list.
   are freed). DisableThreadLibraryCalls is
   LdrDisableThreadCalloutsForDll.
 - **Also in ntdll**: the exception and APC dispatchers and vectored
-  handlers ("Exceptions"), `RtlNtStatusToDosError`, C runtime helpers
+  handlers ("Exceptions"), the account of the exceptions a program's own
+  handlers took (`handled.rs`, OBSERVABILITY "Handled exceptions"), `RtlNtStatusToDosError`, C runtime helpers
   (`memcpy`, `memset`, `strlen`, ...) and the system call stubs
   (`syscall_stubs!`).
 

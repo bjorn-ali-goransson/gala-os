@@ -38,6 +38,7 @@ mod bitmap;
 mod dispatch;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod ftable;
+mod handled;
 mod heap;
 mod rtl;
 #[cfg(target_arch = "x86_64")]
@@ -586,6 +587,17 @@ syscall_stubs! {
         record: *const u8,
         context: *const u8,
         walk: *const crate::Walk
+    );
+    // gala's own: an exception the program's own handlers took, which
+    // the dispatcher is about to resume the thread past -- reported for
+    // the first of a (code, place) pair and then at each tenfold of its
+    // count (`handled`). Scalars, not a u64 count: a 32-bit stub would
+    // pass a u64 as two stack slots.
+    GalaHandledException = 0x7f5d, fn(
+        record: *const u8,
+        resume: usize,
+        count: usize,
+        ptr32: usize
     );
     // Waitable timers (gala's numbers, unverified).
     NtCreateTimer = 0xd9, fn(

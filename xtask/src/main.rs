@@ -7582,15 +7582,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "(statedump_test.exe+0x",
             "(value there 0x6a1a); queued for it: (waiters, releasers, all entries) Some((1, 0, 1))",
             // The fourth thread's faults. An exception a handler takes
-            // ends nothing and leaves no crash report, so the account
-            // the dump keeps of them is the only one there is.
+            // ends nothing and leaves no crash report, so the dump's
+            // account of them and ntdll's report of the first of each
+            // (code, place) pair are all there is of them.
             "4 exceptions handed to it, the last 0xc0000005 (access violation: writing address 0x",
             "3 of them in a row the same exception there",
+            "handled exception: statedump_test.exe raised 0xc0000005 (access violation) at 0x",
             // The fifth thread's raises. Nothing faulted for them and no
             // report is written from them, so NtContinue's account is
             // the only trace of the loop they went round -- the loop
             // WINWORD's main thread sits in.
             "17 contexts resumed (NtContinue), the last 17 of them to 0x",
+            // And ntdll's reports of the same loop: the first of the pair
+            // and then each tenfold of its count, so that a loop of
+            // millions costs a handful of lines.
+            "handled exception: statedump_test.exe raised 0xe0a1a000 (exception) at 0x",
+            "handled exception: statedump_test.exe has raised 0xe0a1a000 at 0x",
             "statedump: end",
             "the guest's state dump (NMI) took",
         ],
@@ -13389,10 +13396,36 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["seh_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // The vectored handler's checks, and the account of what it took:
+        // an exception a handler takes ends nothing and leaves no fault,
+        // no note and no crash report, so ntdll's report where it resumes
+        // the thread is the only thing in the system that names one
+        // (docs/OBSERVABILITY.md, "Handled exceptions"). The last of them
+        // is a GCC C++ throw this program builds itself, whose thrown
+        // type the kernel must read out of the Itanium-mangled name in
+        // front of the exception -- what DXVK's d3d11.dll throws in a
+        // loop, which nothing named until this (ROADMAP OF).
         name: "exception_test",
         cmdline: "qemu_exit run=exception_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["exception_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "exception_test: ok",
+            "handled exception: exception_test.exe raised 0x80000003 (breakpoint) at 0x",
+            "handled exception: exception_test.exe raised 0xc0000005 (access violation) at 0x",
+            "handled exception: exception_test.exe raised 0x20474343 (GCC C++ exception) at 0x",
+            "handled and resumed at 0x",
+            "handled exception:   C++ throw of gala::ThrownOne (N4gala9ThrownOneE), by GCC's runtime",
+            "handled exception:   object at 0x",
+            ", a size the throw does not say: ",
+            "handled exception:     word 1 (0x",
+            r#" -> "thrown by exception_test""#,
+            // Ranked with every other gap of the run, by the place the
+            // exception is raised at and not by the address it happens
+            // to be at in this run.
+            r#": handled throw of gala::ThrownOne","what":"handled","detail":541541187"#,
+            r#": handled exception 0x80000003","what":"handled","detail":2147483651"#,
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         name: "startup_test",
@@ -24715,7 +24748,15 @@ fn save_dumps(serial: &str, dir: &Path) -> Vec<PathBuf> {
         }
     };
     for line in serial.lines() {
-        let Some(rest) = line.split_once("dump: ").map(|(_, r)| r) else { continue };
+        // `dump: ` has to be the whole of what follows the log level:
+        // `statedump:` ends in it too, so matching it anywhere in the
+        // line read the state dump's lines as a guest file -- a file
+        // named `(NMI` with every CPU in it, and the program's own log
+        // of the failure lost behind it.
+        let Some((before, rest)) = line.split_once("dump: ") else { continue };
+        if !(before.is_empty() || before.ends_with("] ")) {
+            continue;
+        }
         if let Some(begin) = rest.strip_prefix("begin ") {
             flush(current.take(), &mut saved);
             let guest = begin.rsplit_once(" (").map_or(begin, |(p, _)| p);
@@ -24747,6 +24788,8 @@ fn dumps_become_files() {
                   [info ] dump: begin C:/gala/odtlog/A-1.log (12 bytes)\n\
                   [info ] dump: one\n[info ] dump: two\n\
                   [info ] dump: end C:/gala/odtlog/A-1.log\n\
+                  [info ] statedump: begin (NMI on cpu 0)\n\
+                  [info ] statedump: cpu 0 in user mode at rip 0x140001000\n\
                   [info ] dump: begin C:/../x.log (1 bytes)\n[info ] dump: cut";
     let saved = save_dumps(serial, &dir);
     assert_eq!(saved, [dir.join("gala/odtlog/A-1.log"), dir.join("x.log")]);

@@ -6,12 +6,15 @@
 //! and the waiters queued for it, and the caller of the system call stub
 //! with its module); a fourth takes a handful of access violations that
 //! its vectored handler continues past, as a program carrying on through
-//! faults of its own does, and the dump must account for them (nothing
-//! else does: an exception a handler takes ends nothing and leaves no
-//! crash report); a fifth raises exceptions of its own
+//! faults of its own does, and the dump must account for them (an
+//! exception a handler takes ends nothing and leaves no crash report, so
+//! the dump's count of them and ntdll's report of the first of each
+//! (code, place) pair are all there is of them); a fifth raises exceptions of its own
 //! (RtlRaiseException) that its handler continues past, which no fault
 //! and so no part of the kernel's exception path sees at all -- only
-//! NtContinue does, and the dump must account for that too. On Windows it hangs the same way. The boot scenario `statedump` lets it time out after a few
+//! NtContinue does, and the dump must account for that too, as must
+//! ntdll's report of the loop they go round (its first, and then each
+//! tenfold of its count). On Windows it hangs the same way. The boot scenario `statedump` lets it time out after a few
 //! seconds: xtask then injects an NMI and the kernel's dump must show all
 //! of them (the wait with its event, the spinning thread's CPU in user
 //! mode, the faults handed to the fourth), every CPU and the flight

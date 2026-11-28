@@ -38,6 +38,7 @@ rather than free text.
 | Hang watchdog | `kernel/src/flight.rs` | `watchdog:` lines |
 | State dump on NMI / SIGQUIT | `kernel/src/statedump.rs` | `statedump:` lines on a timeout |
 | Crash reports (programs) | `kernel/src/nt/crashreport.rs` | `crash report:` lines |
+| Handled exceptions (what a program's own handlers took) | `user/testntdll/src/handled.rs`, `kernel/src/nt/crashreport.rs` | `handled exception:` lines; `handled` ledger rows |
 | Suspensions (who stopped a thread) | `kernel/src/nt/thread.rs` | `suspend:` lines; `thread:   suspended by ...` and `parked at rip ...` in every thread dump; `thread suspend`, `thread resume` and `thread suspend refused` events (`events=thread`) |
 | Stack captures (who called) | `kernel/src/nt/stack_at.rs` | `stack_at=<service>[:<n>]`, `stack_from=<module>`, `stack_match=<text>`, `stack_words=<n>`; `stack:` lines |
 | Call tracing (into gala's DLLs) | `kernel/src/nt/tracecall.rs`, `user/trace_common.rs` | `trace_from=<dll>!<Interface>::<Method>[:<n>]` with `events=call`; `call` events, `trace:` lines |
@@ -583,7 +584,15 @@ took.
   saying whether the thread waited for it, found another thread
   holding it, or re-entered it -- `user/gala_lock`, what a DLL writes
   down instead of spinning silently, and the row that would have
-  named the holder of the trace lock Word's main thread hung in) and
+  named the holder of the trace lock Word's main thread hung in),
+  `handled` (not a gap either: an exception the program's own handlers
+  took and carried on past, named by the place it was raised at --
+  `<module>+<offset>: handled throw of <type>`, or `handled exception
+  <code>` for one whose type nothing decodes -- with the exception's
+  code as its detail; "Handled exceptions" below. Its `hits` is the
+  number of reports and not of exceptions, because a row is written per
+  report and the reports are the first of a (code, place) pair and then
+  each tenfold of its count) and
   `other`. `stub`,
   `stub refused` and `not implemented` are also logged as they happen,
   because a run cut short by a snapshot never dumps the ledger; only
@@ -1567,6 +1576,23 @@ the process still runs (scenario `cxx_throw`, and ODT's setup.exe in
   word points to (ASCII or UTF-16): an exception type with its own
   message field shows it there (`word 3 (0x...) -> "Cannot open
   Registry Key"`).
+- A GCC C++ throw (0x20474343, the code mingw-w64's libgcc raises in
+  `_Unwind_RaiseException`, carrying the `_Unwind_Exception` as its one
+  parameter; what DXVK's DLLs throw): `C++ throw of dxvk::DxvkError
+  (N4dxvk9DxvkErrorE), by GCC's runtime`, then the thrown object's first
+  words and the text any of them points at. The Itanium ABI's exception
+  says neither the types a catch could take it as nor how big the object
+  is, so neither is shown and a fixed few words of the object are read.
+  The type's name is the `__type_name` of the `std::type_info` that the
+  `__cxa_exception`'s `exceptionType` points at, and which word in front
+  of the header that is depends on the GCC the throwing module was built
+  with, so the nearest word in front of it that points at a type_info
+  whose name is a well-formed Itanium mangled name is taken as it:
+  evidence read out of the process, as a stack capture's frames are, and
+  not a layout this claims to know. The mangled name is shown
+  undecorated beside itself (`N4dxvk9DxvkErrorE` ->
+  `dxvk::DxvkError`), nested and `St`-prefixed names included, and a
+  name that is not one is left as it is.
 - A delay-load failure (0xc06d007e, 0xc06d007f: the delay-load
   helper's DLL or function not found): `delay load of DLL!function` (or
   `ordinal N`), from the DelayLoadInfo its first parameter points to.
@@ -1575,6 +1601,53 @@ the process still runs (scenario `cxx_throw`, and ODT's setup.exe in
   well. An exception raised in an APC is the queueing thread's decision
   and not the dying thread's, which the lines above cannot show ("Who
   queued a user APC" below). Scenario `crash_apc`.
+
+### Handled exceptions
+
+An exception a program's own handler takes ends nothing: the dispatcher
+resumes the thread, so there is no fault in the kernel's exception path,
+no note, no crash report and no gap -- and a program that throws and
+catches in a loop looks exactly like a thread quietly at work. That is
+how DXVK's `d3d11.dll` spends a Word startup, throwing for the shared
+Direct3D 11 resource it cannot give, catching at its landing pad and
+throwing again (ROADMAP OF): hundreds of millions of exceptions, with
+nothing anywhere naming one of them.
+
+The account is ntdll's, because the dispatcher's resume is the one place
+every handled exception passes, faulted or raised
+(`user/testntdll/src/handled.rs`). It keeps 64 distinct (exception code,
+raise address) pairs with a count each, and calls
+`GalaHandledException` for the first exception of a pair and then each
+time that pair's count reaches the next power of ten -- a loop of
+millions costs a handful of system calls, and is named by the order of
+magnitude it reached. The kernel decodes what was thrown and writes the
+lines (`nt::crashreport::handled`): there a read of the thrown object
+that goes wrong is a refused read, where in ntdll it would risk a nested
+fault inside the dispatcher, and the module an address belongs to is the
+kernel's to resolve. What a run says:
+
+- The first of a pair: `handled exception: <program> raised 0x20474343
+  (GCC C++ exception) at 0x... (d3d11.dll+0x5f545e), handled and resumed
+  at 0x... (d3d11.dll+0x4e41e)` -- the resume address is the landing pad
+  or `__except` block that took it, which says which handler did.
+- Then what was thrown, in the crash report's own words ("Crash reports"
+  above): a GCC throw's type and object, an MSVC throw's catchable types
+  and `what()`.
+- A later report of the same pair, which is its count and nothing else:
+  `handled exception: <program> has raised 0xe0a1a000 at 0x... 10
+  times`.
+- A ledger row per report, `handled` (above), named by the place the
+  exception is raised at: what a program handles in a loop is then
+  ranked with every other gap of the run. Its `hits` counts reports and
+  not exceptions, so the exact count is in the log line.
+
+Scenarios: `exception_test`, whose vectored handler continues past a
+breakpoint, two access violations, a division by zero and an illegal
+instruction, and which then builds a GCC C++ throw in a page of its own
+and raises it, so that the type read out of the Itanium-mangled name is
+a type the test names (`gala::ThrownOne`); `statedump_test`, whose fifth
+thread raises 17 of one exception from one place, reported at its first
+and at its tenth.
 
 ### Suspensions (who stopped a thread)
 
@@ -2724,7 +2797,11 @@ When the scenario fails, xtask writes each dumped file back out under
 `target/failed/<scenario>.dump/<path without the drive>` (the verdict
 names the directory; it holds that boot's files only, an earlier
 failure's are removed first), so a program's own log is read as the
-file it wrote.
+file it wrote. A line is one of these only when `dump: ` is the whole of
+what follows the log level: `statedump:` ends in it too, and matching it
+anywhere in the line turned a state dump into a guest file named `(NMI`
+with every CPU inside it, taking the program's own log of the failure
+with it (`dumps_become_files`).
 A long dump holds the boot thread in the kernel far longer than the
 hang watchdog's 20 s -- `office_word`'s Click-to-Run logs are some 5800
 lines -- so each line printed reports progress (`lib.rs::dump_line`)
