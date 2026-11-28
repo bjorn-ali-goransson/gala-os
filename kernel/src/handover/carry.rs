@@ -52,7 +52,9 @@ use crate::nt::section::ImageLayout;
 use crate::nt::status::NtStatus;
 use crate::nt::thread::{Resume, UserApc};
 use crate::nt::wait::Dispatcher;
-use crate::nt::{afd, file, keyed_event, kuser, namespace, pipe, section, syscalls, thread, vad};
+use crate::nt::{
+    afd, file, keyed_event, keyed_mutex, kuser, namespace, pipe, section, syscalls, thread, vad,
+};
 use crate::sched::{self, UserWait};
 use crate::sync::IrqMutex;
 
@@ -207,6 +209,16 @@ pub fn collect() -> Result<Option<Programs>, Refusal> {
     }
     if crate::clockctl::armed() {
         return Err(Refusal::Kernel("clock control is on (its state is not carried)"));
+    }
+    // A D3DKMT keyed mutex lives in a table of the kernel's own, not in
+    // an object a program holds a handle to, so there is nothing to
+    // write into the record yet: the programs that have one stay put
+    // (nt::keyed_mutex, ROADMAP GPU).
+    if let Some(pid) = keyed_mutex::any_open() {
+        return Err(Refusal::Process {
+            pid,
+            what: "a D3DKMT keyed mutex open (its state is not carried)",
+        });
     }
     // Nothing goes to the page file while the programs are carried.
     crate::nt::pagefile::hold(true);

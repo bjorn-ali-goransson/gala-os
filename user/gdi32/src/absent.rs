@@ -18,15 +18,18 @@
 //! - GetGlyphOutlineA/W (no glyph outlines or bitmaps yet; Mesa's
 //!   opengl32 imports the A form for wglUseFontOutlines): GDI_ERROR.
 //! - The kernel-mode display driver's thunks (D3DKMT*): STATUS_NOT_SUPPORTED.
-//!   DXVK's d3d11 and dxgi bind nineteen of them in their import tables,
-//!   which the loader resolves whatever they answer, and call them only
-//!   for shared resources and keyed mutexes -- which gala has no display
-//!   driver to share (GPU G2). They return NTSTATUS, so the
-//!   ERROR_NOT_SUPPORTED set with it is for callers that look there
-//!   anyway; the ledger is what names them. The two the Vulkan loader
-//!   looks up by name, D3DKMTEnumAdapters2 and D3DKMTQueryAdapterInfo,
-//!   are not here: they are answered the way a Windows with no adapter
-//!   answers them (`d3dkmt`).
+//!   DXVK's d3d11 and dxgi bind them in their import tables, which the
+//!   loader resolves whatever they answer, and call them only for shared
+//!   resources -- which gala has no display driver to share (GPU G2).
+//!   They return NTSTATUS, so the ERROR_NOT_SUPPORTED set with it is for
+//!   callers that look there anyway; the ledger is what names them.
+//!   Sixteen are here. The two the Vulkan loader looks up by name,
+//!   D3DKMTEnumAdapters2 and D3DKMTQueryAdapterInfo, are not: they are
+//!   answered the way a Windows with no adapter answers them
+//!   (`d3dkmt`). Nor are the nine keyed-mutex calls, which are a real
+//!   object of gala's own (`keyedmutex`): a keyed mutex is not about a
+//!   surface, and a runtime's handover within one process works here as
+//!   it does on Windows.
 
 use super::unsupported;
 
@@ -79,9 +82,9 @@ absent_exports! {
     i32 = -1 => StartDocW EndDoc StartPage EndPage SetAbortProc;
     i32 = STATUS_NOT_SUPPORTED =>
         D3DKMTCloseAdapter D3DKMTCreateDCFromMemory D3DKMTCreateDevice
-        D3DKMTCreateKeyedMutex2 D3DKMTDestroyAllocation D3DKMTDestroyDCFromMemory
-        D3DKMTDestroyDevice D3DKMTDestroyKeyedMutex D3DKMTDestroySynchronizationObject
-        D3DKMTEscape D3DKMTOpenAdapterFromLuid D3DKMTOpenKeyedMutex D3DKMTOpenResource2
+        D3DKMTDestroyAllocation D3DKMTDestroyDCFromMemory
+        D3DKMTDestroyDevice D3DKMTDestroySynchronizationObject
+        D3DKMTEscape D3DKMTOpenAdapterFromLuid D3DKMTOpenResource2
         D3DKMTOpenResourceFromNtHandle D3DKMTOpenSyncObjectFromNtHandle
         D3DKMTOpenSynchronizationObject D3DKMTQueryResourceInfo
         D3DKMTQueryResourceInfoFromNtHandle D3DKMTShareObjects;

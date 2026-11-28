@@ -24,6 +24,7 @@ mod d3dkmt;
 mod dib;
 mod draw;
 mod font;
+mod keyedmutex;
 mod older;
 mod opengl;
 mod palette;

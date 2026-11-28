@@ -1998,6 +1998,40 @@ pub fn dump() {
                 );
             }
         }
+        // A D3DKMT keyed mutex (a Direct3D runtime handing a surface
+        // over): the handle and the key are in the argument block the
+        // service reads (its second argument), not in a register, and
+        // the mutex is not an object with a handle in the table, so the
+        // lines above say nothing about it (nt::keyed_mutex).
+        if name == "GalaKeyedMutex" {
+            let mut block = [0u8; 16];
+            match t.process.read(arg(1), &mut block) {
+                Ok(()) => {
+                    let handle = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+                    let key = u64::from_le_bytes([
+                        block[8], block[9], block[10], block[11], block[12], block[13], block[14],
+                        block[15],
+                    ]);
+                    match super::keyed_mutex::waiting_on(t.process.id, handle, key) {
+                        Some((waiters, handles)) => info!(
+                            "thread:   keyed mutex {handle:#x} op {}, key {key:#x}: \
+                             {waiters} waiting for that key, {handles} handles open",
+                            arg(0)
+                        ),
+                        None => info!(
+                            "thread:   keyed mutex {handle:#x} op {}, key {key:#x} \
+                             (not this process's, or the table is busy)",
+                            arg(0)
+                        ),
+                    }
+                }
+                Err(_) => info!(
+                    "thread:   keyed mutex op {}, its argument block at {:#x} is unreadable",
+                    arg(0),
+                    arg(1)
+                ),
+            }
+        }
         // NtWaitForSingleObject's timeout (the third argument:
         // *LARGE_INTEGER).
         if name == "NtWaitForSingleObject" && arg(2) != 0 {

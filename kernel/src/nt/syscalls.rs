@@ -230,6 +230,10 @@ pub const GALA_WIN_EVENT_TAKE: u32 = 0x7f73;
 /// The notification area (Shell_NotifyIcon; ARCHITECTURE "The
 /// notification area").
 pub const GALA_TRAY_ICON: u32 = 0x7f74;
+/// The keyed mutex a Direct3D runtime hands a shared surface over with
+/// (gdi32's nine D3DKMT calls; nt::keyed_mutex). One service for all of
+/// them: the op is its first argument.
+pub const GALA_KEYED_MUTEX: u32 = 0x7f78;
 /// gala's test-only clock control (`clock=control`; ARCHITECTURE "Clock
 /// control"), also in user/ntrt.
 pub const GALA_CLOCK_CONTROL: u32 = 0x7f4c;
@@ -487,6 +491,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (GALA_WIN_EVENT_NOTIFY, "GalaWinEventNotify", 4, gala_win_event_notify),
     (GALA_WIN_EVENT_TAKE, "GalaWinEventTake", 3, gala_win_event_take),
     (GALA_TRAY_ICON, "GalaTrayIcon", 4, gala_tray_icon),
+    (GALA_KEYED_MUTEX, "GalaKeyedMutex", 4, gala_keyed_mutex),
     (GALA_CLOCK_CONTROL, "GalaClockControl", 4, gala_clock_control),
     (GALA_RANDOM, "GalaRandom", 2, gala_random),
     (GALA_DESKTOP_ACTION, "GalaDesktopAction", 5, gala_desktop_action),
@@ -4214,6 +4219,91 @@ fn gala_trace(call: &mut Call<'_>) -> NtStatus {
             );
             if keep { NtStatus::SUCCESS } else { NtStatus::NO_MORE_ENTRIES }
         }
+        _ => NtStatus::INVALID_PARAMETER,
+    }
+}
+
+/// GalaKeyedMutex(Op, Args, Timeout, Private): the kernel half of
+/// gdi32's nine D3DKMT keyed-mutex calls (nt::keyed_mutex), where Op is
+/// one of `keyed_mutex::OP_*`. Args is the 40-byte block the ops read
+/// and write (`keyed_mutex::ARGS_LEN`, laid out alike in x86 and x64),
+/// Timeout the caller's `PLARGE_INTEGER` (the acquire's, so a call
+/// reissued after a kernel handover keeps its deadline) and Private the
+/// private runtime data of the size the block gives: copied in by a
+/// create and a release, out by an acquire that succeeded.
+///
+/// One service for nine calls because they are one object's operations
+/// and the v1 and v2 forms differ only in what they carry; gdi32 does
+/// the marshalling, so a WOW64 program needs one argument-shape row
+/// (wow64::generic).
+fn gala_keyed_mutex(call: &mut Call<'_>) -> NtStatus {
+    use super::keyed_mutex;
+
+    let (op, args_ptr) = (arg!(call, 0), arg!(call, 1));
+    let (timeout_ptr, private_ptr) = (arg!(call, 2), arg!(call, 3));
+    let mut args = [0u8; keyed_mutex::ARGS_LEN];
+    if call.process.read(args_ptr, &mut args).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    let at32 = |at: usize| u32::from_le_bytes(args[at..at + 4].try_into().unwrap_or_default());
+    let at64 = |at: usize| u64::from_le_bytes(args[at..at + 8].try_into().unwrap_or_default());
+    let (handle, shared) = (at32(0), at32(4));
+    let (key, fence, initial) = (at64(8), at64(16), at64(24));
+    let (flags, size) = (at32(32), at32(36) as usize);
+    // gala's bound on the private data, and a size with no buffer, which
+    // Windows refuses too.
+    if size > keyed_mutex::PRIVATE_MAX || (size != 0 && private_ptr == 0) {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    // The data on this frame, both ways: the table's lock is held while
+    // it is copied, and the caller's memory is not under it.
+    let mut data = [0u8; keyed_mutex::PRIVATE_MAX];
+    let pid = call.process.id;
+    match op {
+        keyed_mutex::OP_CREATE => {
+            if size != 0 && call.process.read(private_ptr, &mut data[..size]).is_err() {
+                return NtStatus::ACCESS_VIOLATION;
+            }
+            let private = if size == 0 { None } else { Some(&data[..size]) };
+            match keyed_mutex::create(pid, initial, flags, private) {
+                Ok((mutex, shared)) => {
+                    tri!(call.write_u32(args_ptr, mutex));
+                    tri!(call.write_u32(args_ptr.wrapping_add(4), shared));
+                    NtStatus::SUCCESS
+                }
+                Err(status) => status,
+            }
+        }
+        keyed_mutex::OP_OPEN => match keyed_mutex::open(pid, shared) {
+            Ok(mutex) => {
+                tri!(call.write_u32(args_ptr, mutex));
+                NtStatus::SUCCESS
+            }
+            Err(status) => status,
+        },
+        keyed_mutex::OP_ACQUIRE => {
+            let timeout = tri!(call.timeout(timeout_ptr));
+            let private = if size == 0 { None } else { Some(&mut data[..size]) };
+            let (status, fence) = keyed_mutex::acquire(pid, handle, key, timeout, private);
+            if status != NtStatus::SUCCESS {
+                // The fence the caller already has is 0 and stays it:
+                // only a successful acquire reads one.
+                return status;
+            }
+            if size != 0 && call.process.write(private_ptr, &data[..size]).is_err() {
+                return NtStatus::ACCESS_VIOLATION;
+            }
+            tri!(call.write_u64(args_ptr.wrapping_add(16), fence));
+            NtStatus::SUCCESS
+        }
+        keyed_mutex::OP_RELEASE => {
+            if size != 0 && call.process.read(private_ptr, &mut data[..size]).is_err() {
+                return NtStatus::ACCESS_VIOLATION;
+            }
+            let private = if size == 0 { None } else { Some(&data[..size]) };
+            keyed_mutex::release(pid, handle, key, fence, private)
+        }
+        keyed_mutex::OP_DESTROY => keyed_mutex::destroy(pid, handle),
         _ => NtStatus::INVALID_PARAMETER,
     }
 }

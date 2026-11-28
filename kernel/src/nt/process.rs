@@ -1594,6 +1594,7 @@ pub fn finish(process: &KArc<Process>, last_status: NtStatus) {
     super::clipboard::process_ended(process);
     process.desk.hooks.process_ended(process.id as u32);
     super::conhost::process_ended(process.id);
+    super::keyed_mutex::process_ended(process.id);
     // A service it ran that had not stopped: stopped, its process aborted.
     super::scm_run::process_ended(process);
     super::charge::ended(process);

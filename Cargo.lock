@@ -1397,6 +1397,13 @@ name = "keyed_event_test"
 version = "0.1.0"
 
 [[package]]
+name = "keyedmutex_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "knownfolder_test"
 version = "0.1.0"
 dependencies = [

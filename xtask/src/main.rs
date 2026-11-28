@@ -3280,6 +3280,11 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d3dkmt_test", "ntdll.dll", "Windows/System32"),
     ("d3dkmt_test", "kernel32.dll", "Windows/System32"),
     ("d3dkmt_test", "gdi32.dll", "Windows/System32"),
+    // The keyed mutex a Direct3D runtime hands a texture over with
+    // (user/keyedmutex_test).
+    ("keyedmutex_test", "ntdll.dll", "Windows/System32"),
+    ("keyedmutex_test", "kernel32.dll", "Windows/System32"),
+    ("keyedmutex_test", "gdi32.dll", "Windows/System32"),
     // The system metrics (user/metrics_test).
     ("metrics_test", "ntdll.dll", "Windows/System32"),
     ("metrics_test", "kernel32.dll", "Windows/System32"),
@@ -3739,6 +3744,7 @@ const USER_PROGRAMS: &[&str] = &[
     "uisettings_test",
     "display_test",
     "d3dkmt_test",
+    "keyedmutex_test",
     "metrics_test",
     "wndclass_test",
     "spi_test",
@@ -6228,6 +6234,26 @@ const EVENT_EXPECT: &[(&str, &[&str])] = &[
             r#""ev":"iocp post","port":"#,
             r#""ev":"iocp dequeue","port":"#,
             r#","queued_by":"#,
+        ],
+    ),
+    (
+        // A keyed mutex's whole life (see EVENT_EXPECT): the first
+        // create's two handles, which say how the tags work -- a
+        // process handle 0x40000001, a shared handle 0x80000002, so
+        // neither can be offered where the other belongs -- and then
+        // the handover the object exists for: a thread waiting at a
+        // key, and the wake that carries the releaser's fence to it.
+        // A mutex whose holding handle was destroyed is abandoned,
+        // which is the one end a program cannot undo, so the stream
+        // says so too.
+        "keyedmutex_test",
+        &[
+            r#""ev":"keyed mutex","what":"created","pid":4,"handle":1073741825,"#,
+            r#","shared":2147483650}"#,
+            r#""ev":"keyed mutex","what":"waiting","pid":4,"#,
+            r#""ev":"keyed mutex","what":"woke","pid":4,"#,
+            r#""key":7,"fence":22,"#,
+            r#""ev":"keyed mutex","what":"abandoned","pid":4,"#,
         ],
     ),
     (
@@ -9549,6 +9575,25 @@ const BASE_SCENARIOS: &[Scenario] = &[
             r#"ledger: {"service":"gdi32.dll!D3DKMTQueryAdapterInfo(ADAPTERTYPE)","what":"unsupported""#,
             r#"ledger: {"service":"gdi32.dll!D3DKMTQueryAdapterInfo(QUERYREGISTRY)","what":"unsupported""#,
             r#"ledger: {"service":"gdi32.dll!D3DKMTQueryAdapterInfo(QUERYREGISTRY VulkanDriverName)","what":"unsupported""#,
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The keyed mutex a Direct3D 11 runtime hands a shared texture
+        // between two devices with: the key and the fence travelling
+        // from a release to the acquire that waits for it, the handle
+        // (not the thread) that owns it, what destroying the holding
+        // handle abandons, and the private runtime data whose size is
+        // fixed when it is created (user/keyedmutex_test). The
+        // `display` stream is armed because the events are the whole
+        // account of who holds a surface and where the other side
+        // waits for it (EVENT_EXPECT).
+        name: "keyedmutex_test",
+        cmdline: "qemu_exit events=display run=keyedmutex_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "keyedmutex_test: info checks 152",
+            "keyedmutex_test: ok",
             "exited with status 0x00000000",
         ],
     },

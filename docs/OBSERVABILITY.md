@@ -342,7 +342,7 @@ fails the scenario that lost them and names how many.
 | `net` | TCP accept, connect, close, reset, with local and remote addresses; shutdown (`tcp shutdown`), close and reset with the connection's byte counts (`sent`, `received` by its owner, `unsent`, `unread` then); a listener's backlog filling (`tcp backlog full`: further connections refused, or ignored on Linux sockets) and each SYN ignored over it (`tcp syn ignored`, the client's address); AFD's `afd shutdown after sends`, `afd send failed`, `afd shutdown failed` |
 | `logon` | LogonUser and LSA logons: pid, user, domain, type, how, status (never the password) |
 | `console` | console sessions and pseudo consoles created, resized, closed (with how many programs it ended); `console ctrl`, `console ctrl taken` |
-| `display` | virtio-gpu modes set, device resets, failed commands with their names |
+| `display` | virtio-gpu modes set, device resets, failed commands with their names; `keyed mutex` (ARCHITECTURE "Keyed mutexes"): every operation on a Direct3D keyed mutex -- `what` created, opened, acquired, waiting, woke, released, destroyed, abandoned -- with the `pid`, the `handle` it was made on, the `key` it was taken or given back at, the `fence` that travelled with it and the `shared` handle a create or an open names, so a surface stuck between two devices shows which side holds it and at which key the other waits (scenario `keyedmutex_test`) |
 | `clock` | `clock_cal` (how the TSC was calibrated), the RTC check, `clock_recalibrated`; a wrong clock (`clock_wrong`) is written whatever the mask |
 | `file` | `writeback` (a sync of C:'s pending changes: `cause` lazy, flush buffers, write-through, throttle, flush key, program end, shutdown, handover, old layout; `pages` written, `records` appended, `dirty` pages queued at its start, `ms`; ARCHITECTURE "A disk-backed C:"), `writeback throttle` (a call that found more than the dirty limit queued and wrote back itself: `dirty`, `limit`; scenarios `writeback_crash`, `writeback_lazy`); `open`: each NtCreateFile/NtOpenFile with the name as given, its root directory handle, the handle made and the status (the opens no ledger line names); `package`: each path served from a
 Click-to-Run package's VFS tree instead of the machine's own (nt::pkgview,
@@ -1198,6 +1198,10 @@ a new line, since QEMU's end can cut the guest's last one off):
    value there and who is queued for it: `key 0x... (value there 0x...);
    queued for it: (waiters, releasers, all entries) Some((1, 0, 1))`, so a
    release waiting with no waiter, or a waiter whose value changed, shows;
+   for a thread in `GalaKeyedMutex`, which mutex and key it is waiting
+   for and how many others wait for that key: `keyed mutex 0x40000001
+   op 3, key 0x2: 1 waiting for that key, 2 handles open`
+   (nt::keyed_mutex, ARCHITECTURE "Keyed mutexes");
    for a thread that is suspended or parked, who stopped it and the rip it
    is parked at, "Suspensions" above; for one that has been handed
    exceptions, how many and the last of them worded as a crash report

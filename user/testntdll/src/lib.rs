@@ -481,6 +481,11 @@ syscall_stubs! {
     GalaWinEventTake = 0x7f73, fn(records: *mut u8, max: u32, count: *mut u32);
     // The notification area (Shell_NotifyIcon, Shell_NotifyIconGetRect).
     GalaTrayIcon = 0x7f74, fn(op: u32, request: *const u8, length: usize, rect: *mut i32);
+    // The keyed mutex a Direct3D runtime hands a shared surface over
+    // with (gdi32's nine D3DKMT calls; nt::keyed_mutex). One service
+    // for all of them: the op is its first argument.
+    GalaKeyedMutex = 0x7f78,
+        fn(op: usize, args: *mut u8, timeout: *const i64, private: *mut u8);
     // gala's test-only clock control and its mocked random source (R7).
     GalaClockControl = 0x7f4c, fn(operation: u32, a: i64, b: i64, state: *mut u8);
     GalaRandom = 0x7f4d, fn(buffer: *mut u8, length: usize);

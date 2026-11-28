@@ -17,6 +17,7 @@ pub mod hooks;
 pub mod hotswap_probe;
 pub mod job;
 pub mod keyed_event;
+pub mod keyed_mutex;
 pub mod kuser;
 pub mod layout;
 pub mod ledger;

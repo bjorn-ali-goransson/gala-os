@@ -11230,7 +11230,7 @@ then riched20.dll).
   OpenGL pixel formats (no ICD: 0/FALSE), GetICMProfileW,
   EnumFontFamiliesExA, ExtEscape (0, the escape
   not implemented), GdiComment, and the kernel-mode display thunks
-  DXVK imports (19 `D3DKMT*` functions: STATUS_NOT_SUPPORTED, recorded;
+  DXVK imports (16 `D3DKMT*` functions: STATUS_NOT_SUPPORTED, recorded;
   DXVK calls them only for resources shared between devices).
   `D3DKMTEnumAdapters2` and `D3DKMTQueryAdapterInfo` are not among them
   but answered (`d3dkmt.rs`) the way a Windows with no display adapter
@@ -11245,6 +11245,69 @@ then riched20.dll).
   hears that there are no adapters, and finds lavapipe in the registry
   after it -- `vk_test` expects the row that says it heard so beside
   the device it then used.
+- **Keyed mutexes** (`keyedmutex.rs` in gdi32, `nt::keyed_mutex` in the
+  kernel): the nine `D3DKMT*KeyedMutex*` calls, which are not among the
+  thunks above, because a keyed mutex needs no adapter and gala has the
+  object itself. A Direct3D runtime asks for one for every texture it
+  shares, and DXVK's d3d11 stops on a refused create (the
+  `DxvkKeyedMutex: Failed to create mutex` `office_word` named; ROADMAP
+  OF). A keyed mutex is not a mutex a thread owns: it is held by the
+  *handle* that took it, and taken and given back *at a key*. A release
+  names the key the next acquire must ask for and a fence value that
+  travels to whoever acquires at it; an acquire for any other key waits.
+  That is how two devices pass one surface -- the producer releases at
+  the key the consumer acquires at, and the fence says which frame the
+  surface holds.
+  - **Handles**: a create hands out a handle for the calling process and
+    a global shared handle, and an open turns a shared handle into a
+    handle of the opening process. Both are a tagged counter, so a
+    shared handle offered where a process handle belongs is refused
+    instead of mistaken for one.
+    `D3DKMT_CREATEKEYEDMUTEX2_FLAG_NtSecuritySharing` succeeds and gives
+    a shared handle of 0, the handle no open accepts: what that flag
+    asks for is an NT handle, and gala has no object to hang one on yet.
+  - **Invariants**, every one measured on Windows first
+    (`user/keyedmutex_test`, 152 checks, which passes there): the initial
+    value is both the key the mutex starts at and the fence a first
+    acquire reads; acquiring on the handle that already holds it is
+    STATUS_INVALID_PARAMETER and not a wait, whatever key it asks for,
+    and so is releasing a mutex another handle holds; a fence may go
+    down as well as up, nothing ordering them; destroying the holding
+    handle abandons the object for good, and every later call on any
+    handle, acquire or release, answers STATUS_ABANDONED; destroying a
+    handle that holds nothing leaves the object alive for the rest; and
+    the v1 and v2 forms are one object, so a v1 release is seen by a v2
+    acquire.
+  - **The runtime's private data**: its size is fixed when the mutex is
+    created. An acquire reads it out and a release writes it, each with
+    a buffer of exactly that size; any other size, and any buffer
+    offered to a mutex created without data, is STATUS_INVALID_PARAMETER
+    *and the mutex does not change hands* -- the refusal comes before the
+    state does. gala's bound on it is 2048 bytes, where a runtime's own
+    is tens, and a create over the bound is refused with a ledger row
+    naming the bound rather than silently truncating.
+    `D3DKMTOpenKeyedMutex2`'s buffer is an in-parameter Windows leaves
+    untouched, so it is not marshalled at all.
+  - **Waiting**: each blocked caller waits on an event of its own, and a
+    release chooses the winner under the table's lock -- it writes the
+    fence into that waiter's entry and makes it the holder *before*
+    signalling, so a wait that ended in a timeout still takes a handover
+    that was granted to it and no release is lost between the two. A
+    release to a key nobody waits for leaves the mutex free at that key.
+  - **Ends**: a process that ends drops its handles and abandons what
+    they held, exactly as destroying them would. The state lives in a
+    table of the kernel's own rather than in an object a handle names,
+    so a kernel handover refuses while any keyed mutex is open instead
+    of carrying a mutex it cannot write down ("Kernel handover").
+  - **What a failure leaves behind**: a `display` event per operation
+    (OBSERVABILITY's `keyed mutex`), which is the whole account of who
+    holds a surface and at which key the other side waits; one ledger
+    "reached" row for the first mutex a process creates, with the size
+    of its private data, since a runtime that got its mutex is refused
+    nothing and would otherwise leave nothing at all; a ledger
+    "unsupported" row for a create whose private data is over the
+    bound; and, in the state dump, the mutex and key a thread stopped
+    in the service waits for.
 
 ### mlang (Multi Language Support)
 
