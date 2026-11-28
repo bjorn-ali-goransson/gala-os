@@ -31,6 +31,11 @@ use super::process::Process;
 use super::status::NtStatus;
 use super::vad;
 
+/// What tells one exception from another where a count of them in a row
+/// is the point: its status, the address it happened at, and the access
+/// it made (the kind and the address, when it made one).
+type Which = (NtStatus, u64, Option<(u64, u64)>);
+
 /// The exceptions one thread took, as the crash report of its process
 /// needs them: the kernel's own account of a fault it took, and the
 /// report ntdll made of an exception no handler took (which comes
@@ -44,6 +49,32 @@ pub struct Notes {
     pub fault: Option<Note>,
     /// ntdll's report of an exception no handler took.
     pub unhandled: Option<Note>,
+    /// How many exceptions have been handed to this thread, all of them,
+    /// and how many of the last were the same exception in the same
+    /// place one after another (`count`).
+    pub taken: u64,
+    pub same: u64,
+    /// Which exception the one before was, for `same` to compare against.
+    last: Option<Which>,
+}
+
+impl Notes {
+    /// Counts an exception handed to the thread, before its note writes
+    /// over the one before: `taken` every one of them, `same` how many
+    /// in a row were the same exception at the same address. A handler
+    /// that continues past a fault and faults again leaves no crash
+    /// report and ends nothing, so this count is all the account a run
+    /// that ends another way has of it (`thread::dump`).
+    pub fn count(&mut self, note: &Note) {
+        let here = (note.status, note.regs.ip(), note.access);
+        if self.last == Some(here) {
+            self.same = self.same.saturating_add(1);
+        } else {
+            self.same = 0;
+            self.last = Some(here);
+        }
+        self.taken = self.taken.saturating_add(1);
+    }
 }
 
 /// Stack values kept and shown as they are.
@@ -713,6 +744,38 @@ impl fmt::Display for About<'_> {
                 _ => "reading",
             };
             return write!(f, ": {verb} address {addr:#x}");
+        }
+        Ok(())
+    }
+}
+
+/// The account a thread's notes keep of the exceptions handed to it,
+/// as the state dump's line about that thread says it: how many, the
+/// last of them worded as a crash report words it, where it happened,
+/// and how many in a row were that same exception in that same place --
+/// a thread faulting in a loop its handler continues past, which is
+/// what a run that ends on its time limit leaves behind.
+pub(in crate::nt) struct Account<'a> {
+    pub process: &'a Process,
+    pub taken: u64,
+    pub same: u64,
+    pub last: &'a Note,
+}
+
+impl fmt::Display for Account<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let note = self.last;
+        write!(
+            f,
+            "{} exceptions handed to it, the last {:#010x} ({}{}) at {}",
+            self.taken,
+            note.status.0,
+            exception_name(note.status),
+            About(note),
+            At::of(self.process, note.regs.ip())
+        )?;
+        if self.same > 0 {
+            write!(f, ", {} of them in a row the same exception there", self.same)?;
         }
         Ok(())
     }

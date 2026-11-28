@@ -7545,9 +7545,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         // A boot test that times out explains itself: statedump_test hangs
-        // on purpose (one thread waits for ever, one spins in user code);
-        // at the timeout xtask injects an NMI and the kernel's state dump
-        // must show every CPU, the flight recorder, both threads and the
+        // on purpose (one thread waits for ever, one spins in user code,
+        // one has taken faults its handler continued past); at the
+        // timeout xtask injects an NMI and the kernel's state dump must
+        // show every CPU, the flight recorder, every thread and the
         // statistics (kernel/src/statedump.rs). In gala-um the same dump
         // comes on SIGQUIT (um-test checks the lines both have).
         name: "statedump_test",
@@ -7574,6 +7575,11 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "NtWaitForKeyedEvent from rip",
             "(statedump_test.exe+0x",
             "(value there 0x6a1a); queued for it: (waiters, releasers, all entries) Some((1, 0, 1))",
+            // The fourth thread's faults. An exception a handler takes
+            // ends nothing and leaves no crash report, so the account
+            // the dump keeps of them is the only one there is.
+            "4 exceptions handed to it, the last 0xc0000005 (access violation: writing address 0x",
+            "3 of them in a row the same exception there",
             "statedump: end",
             "the guest's state dump (NMI) took",
         ],

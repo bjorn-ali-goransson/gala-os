@@ -1234,7 +1234,10 @@ fn with_notes<R>(f: impl FnOnce(&mut Notes) -> R) -> Result<R, Kept> {
 
 /// Keeps the kernel's own account of the fault the running thread took.
 pub fn keep_fault(note: Note) -> Kept {
-    match with_notes(|notes| notes.fault = Some(note)) {
+    match with_notes(|notes| {
+        notes.count(&note);
+        notes.fault = Some(note);
+    }) {
         Ok(()) => Kept::Thread,
         Err(why) => why,
     }
@@ -1795,6 +1798,24 @@ pub fn dump() {
                 t.process.name_now()
             );
         }
+        // The exceptions handed to it, which a thread that is still
+        // running has taken and handled: no crash report is written
+        // from them, so without this a thread faulting in a loop looks
+        // like one quietly at work. Copied out of the notes before the
+        // line, because resolving the module an address is in reads
+        // user memory, which waits for a page that is not there.
+        let account = t
+            .notes
+            .lock()
+            .as_ref()
+            .and_then(|n| n.fault.map(|fault| (n.taken, n.same, fault)))
+            .filter(|&(taken, ..)| taken > 0);
+        if let Some((taken, same, fault)) = account {
+            info!(
+                "thread:   {}",
+                super::crashreport::Account { process: &t.process, taken, same, last: &fault }
+            );
+        }
         // Why it is stopped, when it is. A suspended thread is in no
         // wait and in no queue, so the count on the line above is all
         // there would otherwise be; a thread parked with a count of 0 is
@@ -1837,9 +1858,16 @@ pub fn dump() {
             continue;
         }
         let Some((number, regs)) = in_syscall else {
-            // Running user code: where a tick last caught it.
-            if let Some(rip) = (*t.sched_id.lock()).and_then(platform::last_user_rip) {
-                info!("thread:   in user mode at rip {rip:#x} (last tick)");
+            // Running user code: where a tick last caught it, with the
+            // module it is in (a tight loop's address says nothing on
+            // its own, and an address in no module at all is itself
+            // worth seeing).
+            let rip = (*t.sched_id.lock()).and_then(platform::last_user_rip);
+            if let Some(rip) = rip {
+                info!(
+                    "thread:   in user mode at rip {} (last tick)",
+                    super::crashreport::At::of(&t.process, rip)
+                );
             }
             continue;
         };

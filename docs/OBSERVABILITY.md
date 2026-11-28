@@ -1190,7 +1190,15 @@ a new line, since QEMU's end can cut the guest's last one off):
    queued for it: (waiters, releasers, all entries) Some((1, 0, 1))`, so a
    release waiting with no waiter, or a waiter whose value changed, shows;
    for a thread that is suspended or parked, who stopped it and the rip it
-   is parked at, "Suspensions" above; for a Linux thread the Linux call it
+   is parked at, "Suspensions" above; for one that has been handed
+   exceptions, how many and the last of them worded as a crash report
+   words it: `4 exceptions handed to it, the last 0xc0000005 (access
+   violation: writing address 0x...) at 0x... (x.exe+0x...), 3 of them in
+   a row the same exception there` -- an exception a handler takes ends
+   nothing and leaves no crash report, so a thread faulting in a loop its
+   handler continues past would otherwise look like one quietly at work,
+   and the run would say only that it is in user mode (`statedump_test`'s
+   fourth thread); for a Linux thread the Linux call it
    is in, `lx::dispatch` recording it in the thread's `lx_call`: `linux
    read(0x0, 0x7ffffe7d0000, 0x10000, 0x0) from rip 0x4d3682 for 19863
    ms`, the name from the architecture's own table, its first four
