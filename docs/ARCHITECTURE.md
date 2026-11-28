@@ -4117,13 +4117,35 @@ reads like a gap in the DLL and not a gap in the list.
 
 ### ntdll: heaps and the run-time library
 
-- **Heaps** (`heap.rs`): RtlCreateHeap, RtlDestroyHeap, RtlAllocateHeap,
-  RtlReAllocateHeap, RtlFreeHeap, RtlSizeHeap, RtlValidateHeap,
-  RtlCompactHeap. Per heap a control page, power-of-two blocks from 32
-  bytes to 64 KiB carved from 1 MiB regions, larger blocks with their own
-  pages, a 16-byte header (class, size asked for), one spinlock.
-  kernel32's Heap* functions and GetProcessHeap are thin wrappers, as on
-  Windows; msvcrt keeps its own allocator.
+- **Heaps** (`heap.rs`, `heap_test`): RtlCreateHeap, RtlDestroyHeap,
+  RtlAllocateHeap, RtlReAllocateHeap, RtlFreeHeap, RtlSizeHeap,
+  RtlValidateHeap, RtlCompactHeap. Per heap a control page, power-of-two
+  blocks from 32 bytes to 64 KiB carved from 1 MiB regions, larger blocks
+  with their own pages, a 48-byte header for those (the links into one of
+  the heap's two lists of them, what the allocation holds, then the usual
+  16-byte class and size), one spinlock. kernel32's Heap* functions and
+  GetProcessHeap are thin wrappers, as on Windows; msvcrt keeps its own
+  allocator.
+- **What a freed block leaves behind** is part of the contract, because
+  programs write into blocks they have already freed. Windows carves a
+  block under 0xff000 bytes out of memory it does not give back: after
+  HeapFree its pages are still committed and writable, the next request
+  of that size is the same block and a smaller one takes it too. Only
+  from that size up does a block have an allocation of its own whose
+  address space HeapFree releases. Measured on 11 24H2, the process heap
+  and a heap of the program's own making alike, with HeapSize,
+  HeapReAlloc and HeapDestroy beside it (`heap_test`). Here a region is
+  never released before RtlDestroyHeap, which covers every block up to
+  64 KiB; a large block under that size goes on the second of its heap's
+  two lists when it is freed and is given out again to the next large
+  request that fits -- the smallest that does, so a request needing a big
+  one still finds it -- its pages untouched meanwhile. WINWORD's DXVK
+  depends on this: it writes into a block of a few hundred KiB after
+  freeing it, which was an access violation while the heap handed the
+  address space straight back (ROADMAP OF). Limit: a kept block can only
+  be reused by a large request that fits, where Windows coalesces its
+  segments for anything, so a program whose large requests keep growing
+  holds more than Windows would.
 - **Run-time library** (`rtl.rs`, `rtl_test`; the MSYS2 runtime calls
   ntdll directly): counted strings (init, compare, prefix, copy, append,
   upcase/downcase, to ANSI as UTF-8; ASCII case folding), SIDs, ACLs,

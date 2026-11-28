@@ -1031,6 +1031,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("process_test", "kernel32.dll", "Windows/System32"),
     ("commit_test", "ntdll.dll", "Windows/System32"),
     ("commit_test", "kernel32.dll", "Windows/System32"),
+    ("heap_test", "ntdll.dll", "Windows/System32"),
+    ("heap_test", "kernel32.dll", "Windows/System32"),
     ("pagefile_test", "ntdll.dll", "Windows/System32"),
     ("pagefile_test", "kernel32.dll", "Windows/System32"),
     ("pagefile_fail", "ntdll.dll", "Windows/System32"),
@@ -3705,6 +3707,7 @@ const USER_PROGRAMS: &[&str] = &[
     "udp_test",
     "process_test",
     "commit_test",
+    "heap_test",
     "pagefile_test",
     "quota_test",
     "kernel32_file_test",
@@ -6683,6 +6686,7 @@ const ARM64_TWINS: &[&str] = &[
     "prng_test",
     "replay_test",
     "commit_test",
+    "heap_test",
     "process_test",
     "udp_test",
     "udp_echo",
@@ -10327,6 +10331,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=commit_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["commit_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // OF: what the heap leaves behind when a block is freed,
+        // which WINWORD's DXVK writes into after freeing it.
+        name: "heap_test",
+        cmdline: "qemu_exit run=heap_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["heap_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // R6: pool and handle quotas: a process leaking handles, then
