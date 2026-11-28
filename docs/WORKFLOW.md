@@ -4349,6 +4349,26 @@ there. What no file came of is said in the run's own log
 (`xtask: screenshot: ... never came in the serial log`), so a misspelt
 line does not read as a run that was asked for nothing.
 
+#### A window's own pixels (no screen needed)
+
+Both ways above photograph the screen, so both need one: a UEFI boot, a
+framebuffer, a desktop composing the window and the host pressing the
+shutter at the right moment. A window's pixels are not the screen's,
+though -- they are its own, in a section it keeps whether anything shows
+it -- and a state dump copies them where the host can read them
+(OBSERVABILITY "Window pictures"). Any run that ends in a dump leaves a
+PNG per top-level window beside its log:
+
+    XTASK_TIMEOUT=20 cargo xtask boot-test <scenario>   # the timeout's dump
+    target/failed/<scenario>.window1.png                # what each window looked like
+
+Nothing has to be armed, the scenario needs no screen or presenter, and
+a run in gala-um (`cargo xtask um-test`, SIGQUIT at the deadline) says
+the same of its windows. The run's own log names each file and what is
+in it (`xtask:   session 1's window 0x20000, 64x32 (top left 0x101010,
+5 colours): ...`), so a window that never drew reads as one colour
+without opening anything. Scenario: `winshot_test`.
+
 #### Watching the screen live
 
 The pinned QEMU is built `--disable-gtk --disable-sdl`, so its only

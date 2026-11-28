@@ -373,6 +373,9 @@ pub fn dump() {
         ConsoleShows(active_console()),
         CROSSED.load(core::sync::atomic::Ordering::Relaxed)
     );
+    // The pictures of the dump before this one, whose buffers the host
+    // has had its chance to read (nt::winshot).
+    super::winshot::forget();
     for d in desks.iter().flatten() {
         let c = d.windows.counts();
         let (hooks, events) = d.hooks.counts();
@@ -435,6 +438,9 @@ pub fn dump() {
                 w.rect,
                 w.flags
             );
+            // What it looks like: its pixels copied where the host can
+            // read them, with no screen and no shell in the way.
+            super::winshot::capture(d.session, d, w);
         }
     }
 }

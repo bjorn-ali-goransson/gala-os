@@ -617,6 +617,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("xstate_test", "ntdll.dll", "Windows/System32"),
     ("straddle_test", "ntdll.dll", "Windows/System32"),
     ("statedump_test", "ntdll.dll", "Windows/System32"),
+    ("winshot_test", "ntdll.dll", "Windows/System32"),
+    ("winshot_test", "kernel32.dll", "Windows/System32"),
+    ("winshot_test", "user32.dll", "Windows/System32"),
+    ("winshot_test", "gdi32.dll", "Windows/System32"),
     ("suspend_test", "ntdll.dll", "Windows/System32"),
     ("snapshot_machine", "ntdll.dll", "Windows/System32"),
     ("hotswap_machine", "ntdll.dll", "Windows/System32"),
@@ -3613,6 +3617,7 @@ const USER_PROGRAMS: &[&str] = &[
     "xstate_test",
     "straddle_test",
     "statedump_test",
+    "winshot_test",
     "snapshot_test",
     "hotswap_test",
     "clockcal_test",
@@ -7582,6 +7587,34 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "3 of them in a row the same exception there",
             "statedump: end",
             "the guest's state dump (NMI) took",
+        ],
+    },
+    Scenario {
+        // What a window looked like, with nothing showing it: winshot_test
+        // paints a known pattern in a 64x32 window and hangs, and at the
+        // timeout the state dump must copy that window's pixels where the
+        // host can read them (nt/winshot.rs) and say where, after which
+        // xtask reads them out with the monitor's `memsave` and writes a
+        // PNG beside the log. No presenter, no screen check and no shell
+        // take part -- which is why it also runs in gala-um, the case a
+        // server boot from a USB has.
+        name: "winshot_test",
+        cmdline: "qemu_exit run=winshot_test.exe",
+        exit_status: XTASK_DUMPS,
+        expect: &[
+            "winshot_test: painted 64x32",
+            "winshot_test: waiting",
+            "statedump: begin (NMI",
+            // The kernel's half. Not how many pictures: on a boot with a
+            // shell its windows have theirs too.
+            "pixels: 64x32 at 0x",
+            "statedump: end",
+            // xtask's half, and what is in the picture: the corner block
+            // in the top left says the rows and the bytes came out the
+            // way round the program painted them, and five colours say
+            // the window drew at all (one that never did is one colour).
+            "xtask: the state dump's",
+            "(top left 0x101010, 5 colours)",
         ],
     },
     Scenario {
@@ -16413,6 +16446,11 @@ fn kernel_only(line: &str) -> bool {
         || line.starts_with("flight:")
         || line == "in user mode at rip"
         || line.starts_with("the guest's state dump")
+        // The window pictures xtask reads out of the guest with the
+        // monitor's `memsave` (nt/winshot.rs): gala-um has no monitor, so
+        // there the kernel's `pixels:` line is checked and these are not.
+        || line.starts_with("xtask: the state dump's")
+        || line.starts_with("(top left 0x")
         // The machine's clock: calibration, the RTC check, xtask's timing.
         || ["clockcal:", "tsc: ", "clock: ", "xtask: clock"].iter().any(|p| line.starts_with(p))
 }
@@ -17601,8 +17639,15 @@ fn run_vm_once(
             // the guest's state dump first, as at a timeout.
             if let Some(e) = failed {
                 let why = format!("stopped: the screen check failed ({e})");
-                dump_note =
-                    Some(ask_for_state_dump(&socket, &log, &mut child, &mut vm_clock, &why, boot));
+                dump_note = Some(ask_for_state_dump(
+                    &socket,
+                    &log,
+                    iso,
+                    &mut child,
+                    &mut vm_clock,
+                    &why,
+                    boot,
+                ));
                 end_qemu(&mut child);
                 break None;
             }
@@ -17699,7 +17744,7 @@ fn run_vm_once(
             };
             let why = format!("timed out after {what}; {}", now.describe());
             dump_note =
-                Some(ask_for_state_dump(&socket, &log, &mut child, &mut vm_clock, &why, boot));
+                Some(ask_for_state_dump(&socket, &log, iso, &mut child, &mut vm_clock, &why, boot));
             end_qemu(&mut child);
             break None;
         }
@@ -18632,6 +18677,7 @@ fn cpu_register_lines(text: &str) -> String {
 fn ask_for_state_dump(
     socket: &Path,
     log: &Path,
+    iso: &Path,
     child: &mut std::process::Child,
     vm_clock: &mut vmtime::VmClock,
     why: &str,
@@ -18652,7 +18698,7 @@ fn ask_for_state_dump(
     };
     // Kept open while the guest dumps (QEMU may drop a command whose
     // connection closed before it read it).
-    let monitor = std::os::unix::net::UnixStream::connect(socket).and_then(|mut m| {
+    let mut monitor = std::os::unix::net::UnixStream::connect(socket).and_then(|mut m| {
         // `-serial file:` is the first serial port's chardev, serial0.
         let ask: &[u8] =
             if boot == Boot::UefiAarch64 { b"chardev-send-break serial0\n" } else { b"nmi\n" };
@@ -18696,7 +18742,13 @@ fn ask_for_state_dump(
              (no NMI handler yet: early boot, or the machine is wedged)\n"
         ),
     };
-    said + &registers
+    // The pictures the dump put on the kernel's heap, while the machine
+    // still runs and the monitor that asked for the dump is still open.
+    let pictures = match &mut monitor {
+        Ok(m) => dump_windows(m, log, iso),
+        Err(_) => String::new(),
+    };
+    said + &pictures + &registers
 }
 
 /// Joins the `{"ev":"rec","hex":...}` lines of an event stream into the
@@ -21831,12 +21883,25 @@ fn frame_place(log: &Path) -> Result<(u64, usize, usize)> {
     parse().ok_or_else(|| format!("cannot read the frame's place from {rest:?}"))
 }
 
-/// The guest's Test frame as a PPM at `ppm`: its 0x00RRGGBB pixels read
-/// with the monitor's `memsave` (virtual addresses: the kernel's heap is
-/// mapped in every address space) and turned into RGB.
+/// The guest's Test frame as a PPM at `ppm` (its place from the serial
+/// log, its pixels through the monitor).
 fn dump_frame(monitor: &mut std::os::unix::net::UnixStream, iso: &Path, ppm: &Path) -> Result {
-    use std::io::Write;
     let (address, w, h) = frame_place(&iso.with_extension("serial.log"))?;
+    memsave_ppm(monitor, address, w, h, ppm)
+}
+
+/// `w` by `h` 0x00RRGGBB pixels at `address` in the guest, as a PPM at
+/// `ppm`: read with the monitor's `memsave` (a virtual address, which
+/// works whatever process is current because the kernel's heap is mapped
+/// in every address space) and turned into RGB.
+fn memsave_ppm(
+    monitor: &mut std::os::unix::net::UnixStream,
+    address: u64,
+    w: usize,
+    h: usize,
+    ppm: &Path,
+) -> Result {
+    use std::io::Write;
     let raw = ppm.with_extension("frame");
     let _ = fs::remove_file(&raw);
     let size = 4 * w * h;
@@ -21858,7 +21923,7 @@ fn dump_frame(monitor: &mut std::os::unix::net::UnixStream, iso: &Path, ppm: &Pa
         // addr ...").
         let said = monitor_reply(monitor);
         return Err(format!(
-            "memsave of the frame at {address:#x} gave no {size} bytes; the monitor: {said:?}"
+            "memsave of the {size} bytes at {address:#x} gave no file; the monitor: {said:?}"
         ));
     }
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
@@ -21866,6 +21931,112 @@ fn dump_frame(monitor: &mut std::os::unix::net::UnixStream, iso: &Path, ppm: &Pa
         out.extend_from_slice(&[p[2], p[1], p[0]]);
     }
     fs::write(ppm, out).map_err(|e| format!("writing {ppm:?}: {e}"))
+}
+
+/// A window picture a state dump took: where the kernel put the pixels
+/// of one top-level window (kernel/src/nt/winshot.rs logs the line this
+/// is read from).
+struct WindowShot {
+    session: u64,
+    hwnd: u64,
+    address: u64,
+    w: usize,
+    h: usize,
+}
+
+/// The pictures the newest state dump in `serial` took, in its order
+/// (the console session's windows first, each session's highest window
+/// first). Only the newest dump's: the kernel drops a dump's buffers
+/// when the next one begins, so an older line's address holds nothing
+/// to read.
+fn window_shots(serial: &str) -> Vec<WindowShot> {
+    let newest = serial.rfind(STATEDUMP_BEGIN).map_or(serial, |at| &serial[at..]);
+    newest
+        .lines()
+        .filter_map(|line| {
+            // "statedump: session 1 window 0x10044 pixels: 1024x768 at
+            // 0xffff800002a40000 (3145728 bytes)"
+            let (_, rest) = line.split_once("statedump: session ")?;
+            let (session, rest) = rest.split_once(" window 0x")?;
+            let (hwnd, rest) = rest.split_once(" pixels: ")?;
+            let (size, rest) = rest.split_once(" at 0x")?;
+            let (w, h) = size.split_once('x')?;
+            Some(WindowShot {
+                session: session.parse().ok()?,
+                hwnd: u64::from_str_radix(hwnd, 16).ok()?,
+                address: u64::from_str_radix(rest.split_whitespace().next()?, 16).ok()?,
+                w: w.parse().ok()?,
+                h: h.parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+/// The newest state dump's window pictures as PNGs beside the ISO
+/// (`<iso>.window<n>.png`, kept next to a failed boot's log by
+/// [`save_pictures`]), read out of the guest with the monitor that asked
+/// for the dump. Returns the lines for the log saying what it wrote, and
+/// nothing at all when the dump took no pictures (a run with no windows,
+/// or a kernel that fell over before it listed them).
+///
+/// A picture the host could not read is named here too: a dump that says
+/// where a window's pixels are and leaves no file would otherwise send
+/// its reader looking for one that was never written.
+/// What is in the picture at `ppm`, in the few words a log can carry: its
+/// top left pixel and how many colours it has. Enough to see from the log
+/// alone that the bytes came out the right way round (a known pattern's
+/// corner), and that a window drew at all -- one that never did is one
+/// colour.
+fn picture_gist(ppm: &Path) -> String {
+    let Ok(bytes) = fs::read(ppm) else { return String::new() };
+    // "P6\n{w} {h}\n255\n": three lines, and then three bytes a pixel.
+    let mut pixels = bytes.as_slice();
+    for _ in 0..3 {
+        let Some(at) = pixels.iter().position(|&b| b == b'\n') else { return String::new() };
+        pixels = &pixels[at + 1..];
+    }
+    if pixels.len() < 3 {
+        return String::new();
+    }
+    let corner = u32::from(pixels[0]) << 16 | u32::from(pixels[1]) << 8 | u32::from(pixels[2]);
+    let mut colours = std::collections::HashSet::new();
+    for pixel in pixels.chunks_exact(3) {
+        colours.insert([pixel[0], pixel[1], pixel[2]]);
+        if colours.len() > 256 {
+            return format!(" (top left {corner:#08x}, over 256 colours)");
+        }
+    }
+    match colours.len() {
+        1 => format!(" (top left {corner:#08x}, 1 colour)"),
+        n => format!(" (top left {corner:#08x}, {n} colours)"),
+    }
+}
+
+fn dump_windows(monitor: &mut std::os::unix::net::UnixStream, log: &Path, iso: &Path) -> String {
+    let shots = window_shots(&read_log(log));
+    if shots.is_empty() {
+        return String::new();
+    }
+    let mut said = format!("xtask: the state dump's {} window picture(s):\n", shots.len());
+    for (i, shot) in shots.iter().enumerate() {
+        let ppm = iso.with_extension(format!("window{}.ppm", i + 1));
+        let png = iso.with_extension(format!("window{}.png", i + 1));
+        let _ = fs::remove_file(&ppm);
+        let _ = fs::remove_file(&png);
+        let made = memsave_ppm(monitor, shot.address, shot.w, shot.h, &ppm);
+        let gist = if made.is_ok() { picture_gist(&ppm) } else { String::new() };
+        let made = made.and_then(|()| ppm_to_png(&ppm, &png));
+        let _ = fs::remove_file(&ppm);
+        let (session, hwnd, w, h) = (shot.session, shot.hwnd, shot.w, shot.h);
+        said += &match made {
+            Ok(()) => format!(
+                "xtask:   session {session}'s window {hwnd:#x}, {w}x{h}{gist}: {}\n",
+                png.display()
+            ),
+            Err(e) => format!("xtask:   session {session}'s window {hwnd:#x}, {w}x{h}: {e}\n"),
+        };
+    }
+    said
 }
 
 /// What the monitor has written and not been read (its replies: the last
@@ -24682,7 +24853,7 @@ fn judge(
         // The screen check's screendumps, beside the log: CI uploads
         // `target/failed/` alone, and a wrong screen is read from the
         // picture, not guessed from the serial log.
-        let shots = save_screens(run.iso.as_deref(), &dir, &name);
+        let shots = save_pictures(run.iso.as_deref(), &dir, &name, "screen");
         let shots = match shots.len() {
             0 => String::new(),
             n => format!(
@@ -24690,19 +24861,33 @@ fn judge(
                 dir.join(format!("{name}.screen*.png")).display()
             ),
         };
+        // What each window looked like, whether or not anything showed it
+        // (the state dump's pictures; kernel/src/nt/winshot.rs).
+        let windows = save_pictures(run.iso.as_deref(), &dir, &name, "window");
+        let windows = match windows.len() {
+            0 => String::new(),
+            n => format!(
+                "; {n} window picture(s) as {}",
+                dir.join(format!("{name}.window*.png")).display()
+            ),
+        };
         match fs::create_dir_all(&dir).and_then(|()| fs::write(&path, kept)) {
             Ok(()) => {
-                format!("{e} (serial log: {}; it ends with a triage{dumps}{shots})", path.display())
+                format!(
+                    "{e} (serial log: {}; it ends with a triage{dumps}{shots}{windows})",
+                    path.display()
+                )
             }
             Err(_) => e,
         }
     })
 }
 
-/// The screendumps a scenario's screen check wrote
-/// (`<iso>.screen<n>.png`), copied next to a failed boot's log as
-/// `<name>.screen<n>.png`.
-fn save_screens(iso: Option<&Path>, dir: &Path, name: &str) -> Vec<PathBuf> {
+/// The PNGs a boot wrote beside its ISO whose names begin `<stem>.<kind>`
+/// -- its screen check's screendumps (`screen<n>`) and its state dump's
+/// window pictures (`window<n>`) -- copied next to a failed boot's log as
+/// `<name>.<kind>...`.
+fn save_pictures(iso: Option<&Path>, dir: &Path, name: &str, kind: &str) -> Vec<PathBuf> {
     let Some(iso) = iso else { return Vec::new() };
     let (Some(parent), Some(stem)) = (iso.parent(), iso.file_stem().and_then(|s| s.to_str()))
     else {
@@ -24712,14 +24897,14 @@ fn save_screens(iso: Option<&Path>, dir: &Path, name: &str) -> Vec<PathBuf> {
     let mut saved = Vec::new();
     for entry in entries.flatten() {
         let file = entry.file_name();
-        let Some(rest) = file.to_str().and_then(|f| f.strip_prefix(&format!("{stem}.screen")))
+        let Some(rest) = file.to_str().and_then(|f| f.strip_prefix(&format!("{stem}.{kind}")))
         else {
             continue;
         };
         if !rest.ends_with(".png") {
             continue;
         }
-        let to = dir.join(format!("{name}.screen{rest}"));
+        let to = dir.join(format!("{name}.{kind}{rest}"));
         if fs::create_dir_all(dir).and_then(|()| fs::copy(entry.path(), &to)).is_ok() {
             saved.push(to);
         }
@@ -27654,6 +27839,31 @@ mod health {
         assert!(judge_log(&s, None, true, "statedump: end").is_ok());
         assert!(judge_log(&s, None, true, "statedump: begin").is_err());
         assert!(judge_log(&s, Some(QEMU_EXIT_SUCCESS), false, "statedump: end").is_err());
+    }
+
+    /// The window pictures read out of a dump are the newest dump's: an
+    /// older line's buffers are gone, and reading its address would give
+    /// a picture of whatever took its place.
+    #[test]
+    fn a_dumps_window_pictures_are_read_from_the_newest_dump_alone() {
+        let log = concat!(
+            "[info ] statedump: begin (NMI)\n",
+            "[info ] statedump: sessions (the console shows session 1; windows asked for: 0):\n",
+            "[info ] statedump: session 1 window 0x1002c pixels: 8x4 at 0xffff800002a40000 (128 bytes)\n",
+            "[info ] statedump: end\n",
+            "[info ] statedump: begin (NMI)\n",
+            "[info ] statedump: session 1 window 0x10044 pixels: 1024x768 at 0xffff800002b00000 (3145728 bytes)\n",
+            "[info ] statedump: session 2 window 0x20010 pixels: none (the window keeps no pixels of its own)\n",
+            "[info ] statedump: end\n",
+        );
+        let shots = window_shots(log);
+        assert_eq!(shots.len(), 1, "only the newest dump's, and only the windows that have one");
+        assert_eq!(shots[0].session, 1);
+        assert_eq!(shots[0].hwnd, 0x10044);
+        assert_eq!(shots[0].address, 0xffff_8000_02b0_0000);
+        assert_eq!((shots[0].w, shots[0].h), (1024, 768));
+        // A log with no dump in it promises no pictures.
+        assert!(window_shots("[info ] boot: hello\n").is_empty());
     }
 
     /// A twin does its x64 scenario's work on the slower machine

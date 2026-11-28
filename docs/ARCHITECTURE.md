@@ -14811,7 +14811,12 @@ alone in `winstate/tests.rs`.
   session whether its desktop is live and what shows it (a bare one:
   `never shown: <why>`). A failed headless screen check leaves its frames as
   `test-<scenario>.screen<n>.png` and quotes the monitor's reply to
-  `memsave`.
+  `memsave`. A window's own pixels are not the presenter's to give: the
+  state dump copies each top-level window's client area where the host
+  can read it and xtask writes it as `test-<scenario>.window<n>.png`,
+  which is how a run with no presenter at all -- a server boot, gala-um
+  -- still says what its windows looked like (`nt::winshot`,
+  OBSERVABILITY "Window pictures", scenario `winshot_test`).
 - **Limits**: no remote presenter (B3b, RDP); no console switch without a
   screen (`presenter=test|none` keep session 1 on the console); no
   WM_WTSSESSION_CHANGE notifications (WTSRegisterSessionNotification)

@@ -3312,6 +3312,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "winshot_test"
+version = "0.1.0"
+
+[[package]]
 name = "winsock_async_test"
 version = "0.1.0"
 

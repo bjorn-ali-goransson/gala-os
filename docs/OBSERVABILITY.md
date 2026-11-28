@@ -1250,7 +1250,8 @@ a new line, since QEMU's end can cut the guest's last one off):
    session's line `input queue` says which window holds the desktop's
    popup grab), the statistics,
    each session's
-   windows (`statedump: session N: ... windows ...`) and window stations
+   windows (`statedump: session N: ... windows ...`) and what each one
+   looks like ("Window pictures") and window stations
    (`statedump: session N window stations: WinSta0 ...`; a used
    clipboard: `statedump: session N WinSta0 clipboard: sequence S, open
    by ..., owner ..., F formats [...] (B bytes), L listeners`), its input
@@ -1269,6 +1270,49 @@ machine is wedged or the handler is not installed yet).
 quickly. In gala-um, SIGQUIT (xtask sends it at a run's deadline)
 prints part 2. Scenario
 `statedump_test` (a program that hangs on purpose; also in um-test).
+
+### Window pictures
+
+What a program's window looked like, taken from inside the system with
+nothing showing it (`kernel/src/nt/winshot.rs`). The pixels of a
+top-level window are its own, in a section it registered
+(`GalaWindowSurface`) and keeps whether or not a presenter composes
+them, so a picture needs no screen, no compositor and no host shutter
+timed to the second. It needs only to be put where the host can read
+it, which is what the state dump does:
+
+```text
+statedump: session 1 window 0x20000 pixels: 64x32 at 0xffffe8000027a000 (8192 bytes)
+xtask: the state dump's 1 window picture(s):
+xtask:   session 1's window 0x20000, 64x32 (top left 0x101010, 5 colours): target/debug/test-winshot_test.window1.png
+```
+
+The kernel copies each window's client area onto its heap, which is
+mapped in every address space, and logs where; xtask reads it out with
+the monitor's `memsave` (as it already reads a Test frame, ARCHITECTURE
+"Presenters (B3a)") and writes a PNG beside the log, named in the
+verdict and kept in `target/failed/` with it. The line says the
+picture's top left pixel and how many colours it has, so a log alone
+tells a reader the bytes came out the way the program painted them and
+that the window drew at all -- one that never did is one colour.
+
+A window with no picture says so in the same place and for which of the
+reasons there are: it keeps no pixels of its own, its process has gone,
+nothing in that process maps the section any more, a size no window
+has, no memory, the read stopped at an address (pages freed under the
+window), or past what one dump copies (16 MiB over all windows, oldest
+first; the budget starts again at each dump).
+
+The trigger is the state dump because that is the one moment the host
+can ask for at will -- an NMI on the monitor, which xtask already sends
+at a timeout -- so this needs no channel of its own into a guest that
+may be wedged, and every run that fails on its limit leaves its
+pictures unasked. Nothing is copied until a dump happens.
+
+Scenario `winshot_test`: a program paints a known pattern in a 64x32
+window and hangs; the picture must come back with that pattern. It runs
+in gala-um too, where the dump comes on SIGQUIT and there is no screen
+at all -- the case a server boot from a USB has.
 
 ### Crash reports (programs)
 

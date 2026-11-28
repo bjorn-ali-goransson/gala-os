@@ -178,6 +178,7 @@ has a section under "Open items".
 | T1 | Test speed | done | boot tests 66 s -> 14 s; WORKFLOW "Test speed and environments" |
 | T2 | Boot-test limits on the VM's run time | done | `xtask/src/vmtime.rs`; WORKFLOW "Scenarios" |
 | O1 | Ledger, event stream, backtraces, benchmarks | done | OBSERVABILITY "Event stream", "Missing-features ledger", "Backtraces and panic output", "Benchmarks" |
+| O2 | Window pictures without a screen | done | a top-level window's own pixels through the state dump, read out with `memsave`; `winshot_test` (in gala-um too); OBSERVABILITY "Window pictures" |
 | U1-U3 | gala-um | done | 109 programs in seconds; GALA_UM.md |
 | U4 | gala-um: more than one NT process | planned | child processes and `start=`; GALA_UM "Limits and open questions" |
 | U5 | gala-um: a window on the host | planned | the desktop in a host window (X11/Wayland), with its input; headless in um-test |

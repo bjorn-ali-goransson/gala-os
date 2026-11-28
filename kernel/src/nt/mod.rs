@@ -61,6 +61,7 @@ pub mod vm;
 pub mod wait;
 pub mod window;
 pub mod winevent;
+pub mod winshot;
 pub mod winsta;
 pub mod winstate;
 pub mod wow64;
