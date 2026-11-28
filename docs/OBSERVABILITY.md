@@ -1198,7 +1198,20 @@ a new line, since QEMU's end can cut the guest's last one off):
    nothing and leaves no crash report, so a thread faulting in a loop its
    handler continues past would otherwise look like one quietly at work,
    and the run would say only that it is in user mode (`statedump_test`'s
-   fourth thread); for a Linux thread the Linux call it
+   fourth thread); for a thread NtContinue has resumed, how many contexts
+   and how many of them in a row went to one address: `17 contexts
+   resumed (NtContinue), the last 17 of them to 0x... (x.exe+0x...)` --
+   the exception account above sees only the exceptions the kernel
+   delivered, and one a program raises itself (RtlRaiseException) is
+   dispatched entirely in user mode, so nothing faults, no note is made,
+   no crash report is written, and a thread going round a
+   raise-and-continue loop for ever gets the line a thread quietly at
+   work gets; NtContinue is the one place in the kernel that loop passes
+   through, so this account is the whole trace of it (`statedump_test`'s
+   fifth thread). A process's first thread is resumed into its entry
+   point, so its account starts at one (ARCHITECTURE "ntdll"), and a
+   thread whose handler continues past faults has both accounts, which
+   name the one address from either side; for a Linux thread the Linux call it
    is in, `lx::dispatch` recording it in the thread's `lx_call`: `linux
    read(0x0, 0x7ffffe7d0000, 0x10000, 0x0) from rip 0x4d3682 for 19863
    ms`, the name from the architecture's own table, its first four

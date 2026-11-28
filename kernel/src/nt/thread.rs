@@ -135,6 +135,20 @@ pub struct NtThread {
     /// at the process's next processor in turn (`default_ideal`); not
     /// carried across a kernel handover (it starts there again).
     ideal: AtomicU32,
+    /// NtContinue's account: how many contexts it has resumed, the last
+    /// address it resumed at, and how many resumes in a row went there.
+    /// `notes` above sees only the exceptions the kernel delivered. An
+    /// exception a program raises itself (RtlRaiseException) is
+    /// dispatched entirely in user mode, so nothing faults, no note is
+    /// made and no crash report is written; a thread going round a
+    /// raise-and-continue loop for ever gets the line a thread quietly
+    /// at work gets ("in user mode at rip X"), and the flight recorder
+    /// is the only other place it shows. NtContinue is the one place in
+    /// the kernel that loop passes through (OBSERVABILITY "State dump",
+    /// scenario `statedump_test`).
+    continues: AtomicU64,
+    continued_at: AtomicU64,
+    same_continues: AtomicU64,
 }
 
 /// A new thread's ideal processor: its process's threads take the online
@@ -871,6 +885,9 @@ fn create_inner(
         entered: core::sync::atomic::AtomicBool::new(false),
         io_pending: AtomicU32::new(0),
         ideal: AtomicU32::new(default_ideal(ordinal)),
+        continues: AtomicU64::new(0),
+        continued_at: AtomicU64::new(0),
+        same_continues: AtomicU64::new(0),
     };
     let thread = crate::mm::heap::try_box(thread).map_err(|_| NtStatus::NO_MEMORY)?;
     let object = KObject::new(ObjectBody::Thread(thread)).map_err(|_| NtStatus::NO_MEMORY)?;
@@ -1164,6 +1181,20 @@ fn abandon_mutants(t: &NtThread) {
 }
 
 /// Whether the current thread has a user APC queued.
+/// NtContinue resumed the running thread at `ip` (`Thread::continues`).
+/// On the syscall's own path, where the thread is already being looked
+/// up for its APC queue.
+pub fn continued_to(ip: u64) {
+    let Some(object) = current() else { return };
+    let t = as_thread(&object);
+    t.continues.fetch_add(1, Ordering::Relaxed);
+    if t.continued_at.swap(ip, Ordering::Relaxed) == ip {
+        t.same_continues.fetch_add(1, Ordering::Relaxed);
+    } else {
+        t.same_continues.store(1, Ordering::Relaxed);
+    }
+}
+
 pub fn has_user_apc() -> bool {
     current().is_some_and(|o| !as_thread(&o).apcs.lock().is_empty())
 }
@@ -1627,6 +1658,9 @@ pub fn adopt(a: Adopted) -> Result<ObjectRef, NtStatus> {
         entered: core::sync::atomic::AtomicBool::new(false),
         io_pending: AtomicU32::new(0),
         ideal: AtomicU32::new(default_ideal(a.ordinal)),
+        continues: AtomicU64::new(0),
+        continued_at: AtomicU64::new(0),
+        same_continues: AtomicU64::new(0),
     };
     let thread = crate::mm::heap::try_box(thread).map_err(|_| NtStatus::NO_MEMORY)?;
     let object = KObject::new(ObjectBody::Thread(thread)).map_err(|_| NtStatus::NO_MEMORY)?;
@@ -1814,6 +1848,20 @@ pub fn dump() {
             info!(
                 "thread:   {}",
                 super::crashreport::Account { process: &t.process, taken, same, last: &fault }
+            );
+        }
+        // The contexts NtContinue has resumed it with, and how many of
+        // them in a row went to one address: the only trace in the
+        // kernel of a thread raising and continuing past exceptions of
+        // its own, which nothing faults for and no report is written
+        // from (`Thread::continues`).
+        let continues = t.continues.load(Ordering::Relaxed);
+        if continues > 0 {
+            info!(
+                "thread:   {} contexts resumed (NtContinue), the last {} of them to {}",
+                continues,
+                t.same_continues.load(Ordering::Relaxed),
+                super::crashreport::At::of(&t.process, t.continued_at.load(Ordering::Relaxed))
             );
         }
         // Why it is stopped, when it is. A suspended thread is in no

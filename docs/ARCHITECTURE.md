@@ -1556,6 +1556,15 @@ Microsoft's "x64 exception handling" documentation; `seh_test`,
 - kernel32's RaiseException sets EXCEPTION_SOFTWARE_ORIGINATE (0x80) in
   the record's flags, as Windows does (whether RtlRaiseException itself
   does is not measured: testntdll's does not).
+- An exception a program raises itself is dispatched entirely in user
+  mode: RtlRaiseException captures the caller's context, the vectored,
+  frame and continue handlers run, and a handler that continues
+  execution ends in NtContinue. Nothing faults, so the kernel's
+  exception path -- and the note and crash report that hang off it --
+  never sees such an exception, and NtContinue is the only place in the
+  kernel a raise-and-continue loop passes through. The state dump
+  accounts for it there, per thread, with the address the resumes keep
+  going to (OBSERVABILITY "State dump"; `statedump_test`).
 - RtlCaptureContext, RtlRaiseException, RtlUnwindEx,
   KiUserExceptionDispatcher and KiUserApcDispatcher are assembly with
   their own unwind data, so walks pass through them like any frame. A

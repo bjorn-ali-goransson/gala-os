@@ -7551,7 +7551,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
     Scenario {
         // A boot test that times out explains itself: statedump_test hangs
         // on purpose (one thread waits for ever, one spins in user code,
-        // one has taken faults its handler continued past); at the
+        // one has taken faults its handler continued past, one has raised
+        // exceptions of its own that it continued past); at the
         // timeout xtask injects an NMI and the kernel's state dump must
         // show every CPU, the flight recorder, every thread and the
         // statistics (kernel/src/statedump.rs). In gala-um the same dump
@@ -7585,6 +7586,11 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // the dump keeps of them is the only one there is.
             "4 exceptions handed to it, the last 0xc0000005 (access violation: writing address 0x",
             "3 of them in a row the same exception there",
+            // The fifth thread's raises. Nothing faulted for them and no
+            // report is written from them, so NtContinue's account is
+            // the only trace of the loop they went round -- the loop
+            // WINWORD's main thread sits in.
+            "17 contexts resumed (NtContinue), the last 17 of them to 0x",
             "statedump: end",
             "the guest's state dump (NMI) took",
         ],
