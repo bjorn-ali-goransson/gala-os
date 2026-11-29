@@ -338,8 +338,8 @@ export const ar: Record<string, string> = {
     "عملياتهما تُحمَّل وتعمل",
   "Word and Excel windows":
     "نوافذ Word وExcel",
-  "Word puts its window up, then stops for want of a rendering device":
-    "يعرض Word نافذته، ثم يتوقف لغياب جهاز للتصيير",
+  "Word paints its dialog offscreen; the call that puts the picture on the window is next":
+    "يرسم Word مربع حواره خارج الشاشة؛ والاستدعاء الذي يضع الصورة على النافذة هو التالي",
   "Shapes and images":
     "الأشكال والصور",
   "Direct2D and WIC in software":
@@ -874,6 +874,8 @@ export const ar: Record<string, string> = {
     "حدود boot-test على زمن تشغيل الآلة الافتراضية",
   "Ledger, event stream, backtraces, benchmarks":
     "السجل وتدفق الأحداث وتتبّع المكدس وقياسات الأداء",
+  "Window pictures without a screen":
+    "صور النوافذ دون شاشة",
   "gala-um":
     "gala-um",
   "gala-um: more than one NT process":

@@ -52,6 +52,7 @@ const DEV_SET_PRIVATE_DATA: usize = 35;
 const DEV_SET_PRIVATE_DATA_INTERFACE: usize = 36;
 const DEV_GET_DEVICE_REMOVED_REASON: usize = 39;
 const CTX_COPY_RESOURCE: usize = 47;
+const CTX_CLEAR_STATE: usize = 110;
 const CTX_FLUSH: usize = 111;
 
 /// A Direct3D 10.1 device of this DLL.
@@ -262,6 +263,21 @@ extern "system" fn d_CopyResource(this: Obj, dst: Obj, src: Obj) {
     answered(b"ID3D10Device::CopyResource", S_OK);
 }
 
+/// ID3D10Device1::ClearState: the pipeline back to its defaults, which
+/// is the underlying immediate context's ClearState. None of the state
+/// it resets (the primitive topology, the viewports, the render target
+/// and depth-stencil views, the blend state, the shaders) is visible to
+/// a program that draws through Direct2D, and the method answers
+/// nothing, so what shows is that the next frame still reaches the
+/// target -- which is what the test checks (d3d10_1_test).
+extern "system" fn d_ClearState(this: Obj) {
+    let d = dev(this);
+    // SAFETY: ID3D11DeviceContext::ClearState's signature.
+    let f: extern "system" fn(Obj) =
+        unsafe { core::mem::transmute(slot(d.ctx.0, CTX_CLEAR_STATE)) };
+    f(d.ctx.0);
+}
+
 extern "system" fn d_Flush(this: Obj) {
     let d = dev(this);
     // SAFETY: ID3D11DeviceContext::Flush's signature.
@@ -455,7 +471,6 @@ mod rec {
         RSGetScissorRects,
         SetExceptionMode,
         GetExceptionMode,
-        ClearState,
         CreateBuffer,
         CreateTexture1D,
         CreateTexture3D,
@@ -562,7 +577,7 @@ static DEVICE_VTBL: VTable<101> = VTable([
     traced::d_GetPrivateData as *const (),          // 66 GetPrivateData
     traced::d_SetPrivateData as *const (),          // 67 SetPrivateData
     traced::d_SetPrivateDataInterface as *const (), // 68 SetPrivateDataInterface
-    rec::ClearState as *const (),                   // 69 ClearState
+    traced::d_ClearState as *const (),              // 69 ClearState
     traced::d_Flush as *const (),                   // 70 Flush
     rec::CreateBuffer as *const (),                 // 71 CreateBuffer
     rec::CreateTexture1D as *const (),              // 72 CreateTexture1D
@@ -627,6 +642,11 @@ pub(crate) mod traced {
         let answer = super::d_CheckMultisampleQualityLevels(this, format, count, levels);
         crate::answered_call!(b"ID3D10Device::CheckMultisampleQualityLevels", answer);
         answer
+    }
+    /// ID3D10Device::ClearState, traced.
+    pub(super) extern "system" fn d_ClearState(this: Obj) {
+        crate::traced!(b"ID3D10Device::ClearState", [this]);
+        super::d_ClearState(this)
     }
     /// ID3D10Device::CopyResource, traced.
     pub(super) extern "system" fn d_CopyResource(this: Obj, dst: Obj, src: Obj) {

@@ -215,6 +215,7 @@ pub const IID_RECTANGLE_GEOMETRY: Guid = d2d_iid(0x2cd9_06a2);
 pub const IID_ROUNDED_RECTANGLE_GEOMETRY: Guid = d2d_iid(0x2cd9_06a3);
 pub const IID_ELLIPSE_GEOMETRY: Guid = d2d_iid(0x2cd9_06a4);
 pub const IID_PATH_GEOMETRY: Guid = d2d_iid(0x2cd9_06a5);
+pub const IID_GEOMETRY_GROUP: Guid = d2d_iid(0x2cd9_06a6);
 pub const IID_GRADIENT_STOPS: Guid = d2d_iid(0x2cd9_06a7);
 pub const IID_TESSELLATION_SINK: Guid = d2d_iid(0x2cd9_06c1);
 pub const IID_MESH: Guid = d2d_iid(0x2cd9_06c2);

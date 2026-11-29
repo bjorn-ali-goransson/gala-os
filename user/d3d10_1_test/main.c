@@ -23,6 +23,10 @@
  *   the middle 0xffcc00 (the colours and the geometry of
  *   d2d1_device_test's frame, drawn onto a Direct3D 10 texture instead
  *   of a swap chain's surface).
+ * - ClearState resets the pipeline to its defaults, which Word calls
+ *   before each frame it draws through Direct2D. It answers nothing, so
+ *   what it has to leave behind is a device that still draws, and the
+ *   frame below is what shows it.
  * - That render target is a device context as well: from Windows 8 on
  *   every Direct2D render target is one (Direct2D 1.1 merged the
  *   interfaces), so it answers ID2D1DeviceContext and
@@ -167,6 +171,17 @@ int main(void) {
      * asks twice right before its message box. */
     last = ID3D10Device1_GetDeviceRemovedReason(dev);
     CHECK(last == S_OK);
+
+    /* ClearState, which Word calls before each frame it draws through
+     * Direct2D. On Windows it sets the primitive topology to UNDEFINED,
+     * the viewport count to 0, the render target and depth-stencil
+     * views to NULL, the blend state to NULL with a factor of [1 1 1 1]
+     * and a sample mask of 0xffffffff, and the vertex shader to NULL
+     * (measured). None of that is visible to a program that draws with
+     * Direct2D, and the method answers nothing, so what is checked here
+     * is the part that would show: the frame below still reaches the
+     * texture after it. */
+    ID3D10Device1_ClearState(dev);
 
     /* The texture Direct2D will draw into, and the staging texture the
      * frame is read back through. */

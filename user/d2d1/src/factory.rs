@@ -217,14 +217,13 @@ extern "system" fn f_CreateEllipseGeometry(this: Obj, e: *const Ellipse, out: *m
 }
 
 extern "system" fn f_CreateGeometryGroup(
-    _this: Obj,
-    _mode: u32,
-    _geometries: *const Obj,
-    _count: u32,
+    this: Obj,
+    mode: u32,
+    geometries: *const Obj,
+    count: u32,
     out: *mut Obj,
 ) -> HResult {
-    put(out, core::ptr::null_mut());
-    not_implemented(b"ID2D1Factory::CreateGeometryGroup")
+    geometry::create_group(this, mode, geometries, count, out)
 }
 
 extern "system" fn f_CreateTransformedGeometry(
@@ -642,17 +641,14 @@ pub(crate) mod traced {
     }
     /// ID2D1Factory::CreateGeometryGroup, traced.
     pub(super) extern "system" fn f_CreateGeometryGroup(
-        _this: Obj,
-        _mode: u32,
-        _geometries: *const Obj,
-        _count: u32,
+        this: Obj,
+        mode: u32,
+        geometries: *const Obj,
+        count: u32,
         out: *mut Obj,
     ) -> HResult {
-        crate::traced!(
-            b"ID2D1Factory::CreateGeometryGroup",
-            [_this, _mode, _geometries, _count, out]
-        );
-        let answer = super::f_CreateGeometryGroup(_this, _mode, _geometries, _count, out);
+        crate::traced!(b"ID2D1Factory::CreateGeometryGroup", [this, mode, geometries, count, out]);
+        let answer = super::f_CreateGeometryGroup(this, mode, geometries, count, out);
         crate::answered_call!(b"ID2D1Factory::CreateGeometryGroup", answer);
         answer
     }

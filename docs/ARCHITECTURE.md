@@ -13435,6 +13435,33 @@ over a surface of one, the path Word takes instead).
   segment. FillContainsPoint, StrokeContainsPoint, ComputeArea and
   ComputeLength work on the flattened figures, ComputeArea on the filled
   ones alone while ComputeLength measures the hollow ones too.
+- **A geometry group is a geometry over other geometries**
+  (ID2D1GeometryGroup): it holds a reference to each source and, measured
+  or drawn, lays all their figures into one path under its own fill mode,
+  so two squares one inside the other leave a hole under alternate and a
+  solid square under winding. A group may hold groups, so the sources are
+  walked through a worklist and not by recursion -- the graph cannot have
+  a cycle, since a group's sources all existed before it did -- and a
+  source path geometry whose sink is still open brings the figures built
+  so far, where that path geometry's own queries would answer
+  D2DERR_WRONG_STATE. A fill mode past winding is E_INVALIDARG and a
+  source another factory made is D2DERR_WRONG_FACTORY, neither leaving an
+  object; GetSourceGeometries fills the slots asked for, each source with
+  a reference added, and zeroes the slots past the sources (all measured,
+  `d2d1_test`).
+- **ComputeArea is the area a fill would cover**, so the fill mode governs
+  it and summing the figures' own areas is not it: concentric figures
+  wound the same way leave a hole under alternate but not under winding,
+  wound against each other leave one under either, and a figure that
+  crosses itself counts each lobe once (measured). It is computed exactly:
+  the plane is cut into slabs at every vertex and at every crossing of two
+  edges, which leaves a slab's edges in one left-to-right order throughout
+  it, and in each slab the winding number is carried across them while
+  every gap the rule calls inside is added as a trapezoid. That costs the
+  edges squared, and their cube when they all cross each other, which is
+  affordable because ComputeArea is a measurement a program asks for and
+  not a step of drawing (`raster` fills by scanline). ComputeLength is the
+  figures' perimeters whatever the fill mode.
 - **The two bounds are two queries** (all measured, `d2d1_test`):
   GetBounds is the fill's, so a hollow figure is not in it (a fill does
   not draw one) and a path of nothing but hollow figures has no bounds
@@ -13469,9 +13496,8 @@ over a surface of one, the path Word takes instead).
   (DrawText, DrawTextLayout, DrawGlyphRun: DirectWrite has no text
   layout yet), layers (PushLayer is counted, its mask not applied),
   opacity masks and FillGeometry's opacity brush, compatible render
-  targets, shared bitmaps,
-  geometry groups and transformed geometries,
-  Simplify, Tessellate, Widen, Outline, CombineWithGeometry, dashes
+  targets, shared bitmaps, transformed geometries, Simplify, Tessellate,
+  Widen, Outline, CombineWithGeometry, dashes
   (drawn solid), D2D1_GAMMA_1_0 (interpolated as 2.2), the GDI interop
   interface, bitmaps from WIC formats other than 32bppPBGRA and
   32bppBGR (D2DERR_UNSUPPORTED_PIXEL_FORMAT), and, on a device context,
@@ -13510,9 +13536,14 @@ expected answers are those of `user/d3d10_1_test` run on Windows.
 - **The device** (`device.rs`): one object answering ID3D10Device and
   ID3D10Device1 alike, so its vtable is the longer one (a hundred and
   one slots), holding the Direct3D 11 device and its immediate context.
-  CreateTexture2D, CopyResource, Flush, GetFeatureLevel,
+  CreateTexture2D, CopyResource, ClearState, Flush, GetFeatureLevel,
   GetCreationFlags, GetDeviceRemovedReason, CheckFormatSupport,
   CheckMultisampleQualityLevels and the private data are its own.
+  ClearState is the immediate context's ClearState: none of the pipeline
+  state it resets (the topology, the viewports, the views, the blend
+  state, the shaders) is visible to a program that draws through
+  Direct2D and the method answers nothing, so what shows is that the
+  next frame still reaches the target.
   CheckMultisampleQualityLevels answers what Direct3D 11 answers and
   leaves a ledger row when that is no quality level for a sample count
   Direct3D allows: the count is an answer a program acts on and the
@@ -13532,7 +13563,7 @@ expected answers are those of `user/d3d10_1_test` run on Windows.
   frame drawn in software reaches the texture through the same
   UpdateSubresource as a device context's target bitmap, and on Windows
   the two interfaces are two faces of one object as well.
-- **Everything else is recorded**: ID3D10Device1's other eighty-seven
+- **Everything else is recorded**: ID3D10Device1's other eighty-six
   methods -- the pipeline (shaders, input layouts, buffers, draws), the
   views, the states, the queries, the other resources -- answer
   E_NOTIMPL under their own name (`d3d10_1.dll!ID3D10Device1::...`), so

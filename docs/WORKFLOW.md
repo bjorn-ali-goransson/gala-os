@@ -1765,7 +1765,13 @@ where the site learns it.
   in `ar.ts` like any English text, so keep titles short and put the
   detail in the Note column. `website.yml` runs on changes to
   `docs/ROADMAP.md` for this reason, and ci.yml's `changes` job already
-  counts the roadmap as website-only.
+  counts the roadmap as website-only. **The data module `roadmap.ts` and
+  the component `Roadmap.tsx` differ only in case**, so a Windows
+  checkout cannot hold both files and neither `npm run typecheck` nor
+  `npm run build` can run there (tsc reports the two paths as one file
+  in two casings): on a Windows machine, run the website's checks from a
+  Linux checkout with a Linux Node, and expect `git status` in the
+  Windows checkout to disagree about one of the two.
 - **The API coverage section draws `web/src/coverage.json`**
   (`src/Coverage.tsx`), which is measured, not built: see "API coverage"
   below.

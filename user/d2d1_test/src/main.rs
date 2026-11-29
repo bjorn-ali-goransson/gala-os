@@ -55,7 +55,19 @@
 //!   Close, a second Close D2DERR_WRONG_STATE), its figure and segment
 //!   counts (a closed figure's closing line counted), the fill modes
 //!   (FillContainsPoint and pixels), Béziers, an ellipse's bounds, a
-//!   rectangle geometry's GetRect.
+//!   rectangle geometry's GetRect, and the area a fill would cover
+//!   under each fill mode (concentric figures wound the same way and
+//!   against each other, a figure that crosses itself), against the
+//!   perimeter ComputeLength answers whatever the mode.
+//! - Geometry groups: the creation errors (a fill mode past WINDING
+//!   E_INVALIDARG, another factory's source D2DERR_WRONG_FACTORY), the
+//!   reference a group takes to each source and hands back through
+//!   GetSourceGeometries (the slots past them zeroed, a count of 0
+//!   untouched), its own fill mode over the sources' figures (a hole
+//!   under alternate, filled under winding), the union bounds, the sum
+//!   of the lengths, a group of groups, an empty group's
+//!   nothing-to-measure bounds, and a source whose sink is still open
+//!   (the figures built so far).
 //! - A DC target: the unsupported formats, size 0 before BindDC, EndDraw
 //!   without a DC D2DERR_WRONG_STATE, BindDC's argument errors (keeping
 //!   the old binding), pixels through GetPixel, content kept across an
@@ -169,6 +181,7 @@ unsafe extern "system" {
 
 const S_OK: Hr = 0;
 const E_INVALIDARG: Hr = 0x8007_0057_u32 as i32;
+const E_NOINTERFACE: Hr = 0x8000_4002_u32 as i32;
 const D2DERR_WRONG_STATE: Hr = 0x8899_0001_u32 as i32;
 const D2DERR_WRONG_FACTORY: Hr = 0x8899_0012_u32 as i32;
 const D2DERR_UNSUPPORTED_PIXEL_FORMAT: Hr = 0x8898_2f80_u32 as i32;
@@ -204,6 +217,12 @@ const IID_MULTITHREAD: Guid =
     guid(0x31e6_e7bc, 0xe0ff, 0x4d46, [0x8c, 0x64, 0xa0, 0xa8, 0xc4, 0x1c, 0x15, 0xd3]);
 const IID_RENDER_TARGET: Guid =
     guid(0x2cd9_0694, 0x12e2, 0x11dc, [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9]);
+const IID_GEOMETRY: Guid =
+    guid(0x2cd9_06a1, 0x12e2, 0x11dc, [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9]);
+const IID_RECT_GEOMETRY: Guid =
+    guid(0x2cd9_06a2, 0x12e2, 0x11dc, [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9]);
+const IID_GEOMETRY_GROUP: Guid =
+    guid(0x2cd9_06a6, 0x12e2, 0x11dc, [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9]);
 
 const fn wic_format(last: u8) -> Guid {
     guid(0x6fdd_c324, 0x4e03, 0x4bfe, [0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, last])
@@ -688,12 +707,20 @@ fn ret<T: Default>(o: Obj, i: usize) -> T {
 const F_GET_DESKTOP_DPI: usize = 4;
 const F_CREATE_RECT_GEOMETRY: usize = 5;
 const F_CREATE_ELLIPSE_GEOMETRY: usize = 7;
+const F_CREATE_GEOMETRY_GROUP: usize = 8;
 const F_CREATE_PATH_GEOMETRY: usize = 10;
 const F_CREATE_STROKE_STYLE: usize = 11;
 const F_CREATE_STATE_BLOCK: usize = 12;
 const F_CREATE_WIC_TARGET: usize = 13;
 const F_CREATE_HWND_TARGET: usize = 14;
 const F_CREATE_DC_TARGET: usize = 16;
+
+// ID2D1Geometry's slots, and ID2D1GeometryGroup's own after them.
+const GEO_COMPUTE_AREA: usize = 13;
+const GEO_COMPUTE_LENGTH: usize = 14;
+const GG_GET_FILL_MODE: usize = 17;
+const GG_GET_SOURCE_COUNT: usize = 18;
+const GG_GET_SOURCES: usize = 19;
 
 // ID2D1RenderTarget's slots.
 const RT_CREATE_BITMAP: usize = 4;
@@ -1483,6 +1510,34 @@ fn fill_contains(g: Obj, p: Point) -> (Hr, i32) {
     (f(g, p, null(), 0.25, &mut v), v)
 }
 
+/// ID2D1Geometry::ComputeArea, untransformed.
+fn area(g: Obj) -> (Hr, f32) {
+    let mut v = -1.0;
+    let f: extern "system" fn(Obj, *const Matrix, f32, *mut f32) -> Hr =
+        unsafe { m(g, GEO_COMPUTE_AREA) };
+    (f(g, null(), 0.25, &mut v), v)
+}
+
+/// ID2D1Geometry::ComputeLength, untransformed.
+fn length(g: Obj) -> (Hr, f32) {
+    let mut v = -1.0;
+    let f: extern "system" fn(Obj, *const Matrix, f32, *mut f32) -> Hr =
+        unsafe { m(g, GEO_COMPUTE_LENGTH) };
+    (f(g, null(), 0.25, &mut v), v)
+}
+
+/// How many references `o` holds: AddRef, then what Release answers.
+fn refs(o: Obj) -> u32 {
+    let f: extern "system" fn(Obj) -> u32 = unsafe { m(o, 1) };
+    f(o);
+    release(o)
+}
+
+/// ID2D1Factory::CreateGeometryGroup over `src` in fill mode `mode`.
+fn geometry_group(f: Obj, mode: u32, src: &[Obj]) -> (Hr, Obj) {
+    obj3(f, F_CREATE_GEOMETRY_GROUP, mode, src.as_ptr(), src.len() as u32)
+}
+
 /// Meshes: what a tessellation sink takes, and how FillMesh draws it.
 fn meshes(c: &mut Checks, f: Obj, wic: Obj) -> Result<(), u32> {
     section("meshes");
@@ -1873,6 +1928,35 @@ fn geometries(c: &mut Checks, f: Obj, wic: Obj) -> Result<(), u32> {
     release(alternate);
     release(winding);
 
+    // ComputeArea is the area a fill would cover, so the fill mode
+    // governs it and summing the figures' own areas is not it: two
+    // concentric squares wound the same way leave a hole under
+    // alternate but not under winding, and wound against each other
+    // leave one under either; a figure that crosses itself counts each
+    // lobe once. ComputeLength is the figures' perimeters whatever the
+    // mode (all measured).
+    let big = [pt(0.0, 0.0), pt(40.0, 0.0), pt(40.0, 40.0), pt(0.0, 40.0)];
+    let small = [pt(10.0, 10.0), pt(30.0, 10.0), pt(30.0, 30.0), pt(10.0, 30.0)];
+    let against = [pt(10.0, 10.0), pt(10.0, 30.0), pt(30.0, 30.0), pt(30.0, 10.0)];
+    let bow = [pt(0.0, 0.0), pt(40.0, 40.0), pt(40.0, 0.0), pt(0.0, 40.0)];
+    for (figs, mode, want) in [
+        (&[(&big[..], true), (&small[..], true)][..], false, 1200.0),
+        (&[(&big[..], true), (&small[..], true)][..], true, 1600.0),
+        (&[(&big[..], true), (&against[..], true)][..], false, 1200.0),
+        (&[(&big[..], true), (&against[..], true)][..], true, 1200.0),
+        (&[(&bow[..], true)][..], false, 800.0),
+        (&[(&bow[..], true)][..], true, 800.0),
+    ] {
+        let g = path(f, figs, mode);
+        let (r, a) = area(g);
+        c.hr(r, S_OK)?;
+        c.near(a, want, 1.0)?;
+        let (r, l) = length(g);
+        c.hr(r, S_OK)?;
+        c.near(l, if figs.len() == 1 { 193.137 } else { 240.0 }, 0.01)?;
+        release(g);
+    }
+
     // DrawGeometry and DrawEllipse strokes.
     let cv2 = Canvas::new(f, wic, 32, 32, ALIASED);
     let (_, rg) = obj1(f, F_CREATE_RECT_GEOMETRY, &rc(4.0, 4.0, 12.0, 12.0) as *const RectF);
@@ -1904,6 +1988,182 @@ fn geometries(c: &mut Checks, f: Obj, wic: Obj) -> Result<(), u32> {
     release(eg);
     release(rg);
     release(black);
+    Ok(())
+}
+
+/// Geometry groups: what a group of geometries answers, and how its own
+/// fill mode governs the figures its sources bring.
+fn geometry_groups(c: &mut Checks, f: Obj, wic: Obj) -> Result<(), u32> {
+    section("geometry groups");
+    // Two concentric squares, 40 x 40 around 20 x 20, each its own
+    // rectangle geometry: the group is what makes one figure of each.
+    let (_, outer) = obj1(f, F_CREATE_RECT_GEOMETRY, &rc(0.0, 0.0, 40.0, 40.0) as *const RectF);
+    let (_, inner) = obj1(f, F_CREATE_RECT_GEOMETRY, &rc(10.0, 10.0, 30.0, 30.0) as *const RectF);
+    let src = [outer, inner];
+    c.eq(refs(outer).into(), 1)?;
+
+    // A fill mode past WINDING is E_INVALIDARG and a source another
+    // factory made is D2DERR_WRONG_FACTORY, neither leaving an object.
+    let (r, none) = geometry_group(f, 7, &src);
+    c.hr(r, E_INVALIDARG)?;
+    c.eq(none as u64, 0)?;
+    let mut f2 = null_mut();
+    // SAFETY: valid arguments.
+    unsafe { c.hr(D2D1CreateFactory(0, &IID_FACTORY, null(), &mut f2), S_OK)? };
+    let (_, foreign) = obj1(f2, F_CREATE_RECT_GEOMETRY, &rc(0.0, 0.0, 4.0, 4.0) as *const RectF);
+    let (r, none) = geometry_group(f, 0, &[outer, foreign]);
+    c.hr(r, D2DERR_WRONG_FACTORY)?;
+    c.eq(none as u64, 0)?;
+    release(foreign);
+    release(f2);
+
+    // The group takes a reference to each source.
+    let (r, alt) = geometry_group(f, 0, &src);
+    c.hr(r, S_OK)?;
+    c.eq(refs(outer).into(), 2)?;
+    c.eq(refs(inner).into(), 2)?;
+    c.eq(refs(alt).into(), 1)?;
+
+    // One object answers IUnknown, ID2D1Resource, ID2D1Geometry and
+    // ID2D1GeometryGroup at the same pointer, and no other geometry.
+    for iid in [&IID_IUNKNOWN, &IID_RESOURCE, &IID_GEOMETRY, &IID_GEOMETRY_GROUP] {
+        let (r, q) = qi(alt, iid);
+        c.hr(r, S_OK)?;
+        c.eq(q as u64, alt as u64)?;
+        release(q);
+    }
+    let (r, q) = qi(alt, &IID_RECT_GEOMETRY);
+    c.hr(r, E_NOINTERFACE)?;
+    c.eq(q as u64, 0)?;
+    let mut fac = null_mut();
+    call1(alt, 3, &mut fac as *mut Obj); // GetFactory
+    c.eq(fac as u64, f as u64)?;
+    release(fac);
+
+    // Its fill mode and its sources: GetSourceGeometries writes as many
+    // as the group has, adds a reference to each, and zeroes the slots
+    // past them; a count of zero writes none at all.
+    c.eq(u32_0(alt, GG_GET_FILL_MODE).into(), 0)?;
+    c.eq(u32_0(alt, GG_GET_SOURCE_COUNT).into(), 2)?;
+    let mut back = [f; 4];
+    call2(alt, GG_GET_SOURCES, back.as_mut_ptr(), 4u32);
+    c.eq(back[0] as u64, outer as u64)?;
+    c.eq(back[1] as u64, inner as u64)?;
+    c.eq(back[2] as u64, 0)?;
+    c.eq(back[3] as u64, 0)?;
+    c.eq(refs(outer).into(), 3)?;
+    release(outer);
+    release(inner);
+    let mut one = [f; 4];
+    call2(alt, GG_GET_SOURCES, one.as_mut_ptr(), 1u32);
+    c.eq(one[0] as u64, outer as u64)?;
+    c.eq(one[1] as u64, f as u64)?;
+    release(outer);
+    let mut keep = [f; 4];
+    call2(alt, GG_GET_SOURCES, keep.as_mut_ptr(), 0u32);
+    c.eq(keep[0] as u64, f as u64)?;
+
+    // The group measures the two squares as one geometry: the bounds are
+    // their union and the length their sum, and the group's own fill
+    // mode decides the middle -- alternate leaves it a hole, winding
+    // fills it (all measured).
+    let (r, b) = get_bounds(alt, null());
+    c.hr(r, S_OK)?;
+    c.ok(b == rc(0.0, 0.0, 40.0, 40.0), u64::from(b.r.to_bits()))?;
+    c.ok(fill_contains(alt, pt(20.0, 20.0)) == (S_OK, 0), 0)?;
+    c.ok(fill_contains(alt, pt(5.0, 5.0)) == (S_OK, 1), 0)?;
+    let (r, a) = area(alt);
+    c.hr(r, S_OK)?;
+    c.near(a, 1200.0, 1.0)?;
+    let (r, l) = length(alt);
+    c.hr(r, S_OK)?;
+    c.near(l, 240.0, 0.5)?;
+    let (r, wind) = geometry_group(f, 1, &src);
+    c.hr(r, S_OK)?;
+    c.eq(u32_0(wind, GG_GET_FILL_MODE).into(), 1)?;
+    let (r, wb) = get_bounds(wind, null());
+    c.hr(r, S_OK)?;
+    c.ok(wb == rc(0.0, 0.0, 40.0, 40.0), u64::from(wb.r.to_bits()))?;
+    c.ok(fill_contains(wind, pt(20.0, 20.0)) == (S_OK, 1), 0)?;
+    c.near(area(wind).1, 1600.0, 1.0)?;
+    c.near(length(wind).1, 240.0, 0.5)?;
+
+    // A group of groups is one source, and the outer group's fill mode
+    // is the one that counts: the winding group inside an alternate one
+    // has the hole back.
+    let (r, nest) = geometry_group(f, 0, &[wind]);
+    c.hr(r, S_OK)?;
+    c.eq(u32_0(nest, GG_GET_SOURCE_COUNT).into(), 1)?;
+    let (r, nb) = get_bounds(nest, null());
+    c.hr(r, S_OK)?;
+    c.ok(nb == rc(0.0, 0.0, 40.0, 40.0), u64::from(nb.r.to_bits()))?;
+    c.ok(fill_contains(nest, pt(20.0, 20.0)) == (S_OK, 0), 0)?;
+    c.near(area(nest).1, 1200.0, 1.0)?;
+    c.near(length(nest).1, 240.0, 0.5)?;
+    release(nest);
+
+    // A group of nothing is a geometry with nothing to measure: the same
+    // +inf corners and +FLT_MAX extents a path of hollow figures gives.
+    let nothing: [Obj; 0] = [];
+    let (r, empty) = geometry_group(f, 0, &nothing);
+    c.hr(r, S_OK)?;
+    c.eq(u32_0(empty, GG_GET_SOURCE_COUNT).into(), 0)?;
+    let (r, eb) = get_bounds(empty, null());
+    c.hr(r, S_OK)?;
+    c.ok(
+        eb.l.to_bits() == 0x7f80_0000
+            && eb.t.to_bits() == 0x7f80_0000
+            && eb.r.to_bits() == 0x7f7f_ffff
+            && eb.b.to_bits() == 0x7f7f_ffff,
+        u64::from(eb.r.to_bits()),
+    )?;
+    c.ok(fill_contains(empty, pt(20.0, 20.0)) == (S_OK, 0), 0)?;
+    c.near(area(empty).1, 0.0, 0.01)?;
+    c.near(length(empty).1, 0.0, 0.01)?;
+    release(empty);
+
+    // A path geometry whose sink is still open is a source all the same,
+    // and the group measures the figures built so far -- where the path
+    // geometry itself would answer D2DERR_WRONG_STATE (measured).
+    let (_, part) = obj0(f, F_CREATE_PATH_GEOMETRY);
+    let (_, psink) = obj0(part, 17);
+    call2(psink, 5, pt(0.0, 0.0), 0u32); // BeginFigure, filled
+    call1(psink, 10, pt(10.0, 10.0)); // AddLine
+    let (r, half) = geometry_group(f, 0, &[part]);
+    c.hr(r, S_OK)?;
+    let (r, hb) = get_bounds(half, null());
+    c.hr(r, S_OK)?;
+    c.ok(hb == rc(0.0, 0.0, 10.0, 10.0), u64::from(hb.r.to_bits()))?;
+    call1(psink, 8, 0u32); // EndFigure, open
+    c.hr(hr0(psink, 9), S_OK)?; // Close (a figure left open would refuse it)
+    release(psink);
+    release(half);
+    release(part);
+
+    // FillGeometry draws a group: the hole under alternate, filled under
+    // winding, each at the group's own coordinates.
+    let cv = Canvas::new(f, wic, 80, 40, ALIASED);
+    let black = solid(cv.rt, BLACK);
+    fill_geometry(cv.rt, alt, black);
+    let t = translate(40.0, 0.0);
+    call1(cv.rt, RT_SET_TRANSFORM, &t as *const Matrix);
+    fill_geometry(cv.rt, wind, black);
+    c.hr(cv.end(), S_OK)?;
+    c.px(cv.at(5, 5), 0xff00_0000)?;
+    c.px(cv.at(20, 20), 0xffff_ffff)?;
+    c.px(cv.at(45, 5), 0xff00_0000)?;
+    c.px(cv.at(60, 20), 0xff00_0000)?;
+    release(black);
+    release(wind);
+
+    // The group outlives the sources it holds: it still measures them
+    // once every reference but its own is gone (measured).
+    release(outer);
+    release(inner);
+    let (r, after) = get_bounds(alt, null());
+    c.hr(r, S_OK)?;
+    c.ok(after == rc(0.0, 0.0, 40.0, 40.0), u64::from(after.r.to_bits()))?;
+    release(alt);
     Ok(())
 }
 
@@ -2246,6 +2506,7 @@ fn run() -> Result<(), u32> {
     brushes(&mut c, f, wic)?;
     meshes(&mut c, f, wic)?;
     geometries(&mut c, f, wic)?;
+    geometry_groups(&mut c, f, wic)?;
     dc_target(&mut c, f)?;
     hwnd_target(&mut c, f)?;
     release(f);
