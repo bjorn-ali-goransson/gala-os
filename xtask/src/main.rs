@@ -4703,15 +4703,7 @@ fn build_next_kernel_unlocked(release: bool, target: &str) -> Result<PathBuf> {
     let mut cmd = cargo();
     cmd.args(["build", "--package", "kernel", "--bin", "kernel", "--target", target])
         .args(["--features", "handover_next", "--target-dir"])
-        .arg(next_target_dir())
-        // Without the incremental cache: the kernel is built in 1024
-        // codegen units (the root Cargo.toml says why), and an
-        // incremental rebuild of it has produced an rlib whose LLVM
-        // anonymous constants no unit defines -- the link then fails with
-        // `undefined hidden symbol: anon.<hash>.<n>.llvm.<id>` while the
-        // same sources build clean. This kernel is built once per profile
-        // and process, so the cache saves little here.
-        .env("CARGO_INCREMENTAL", "0");
+        .arg(next_target_dir());
     trust::kernel_env(&mut cmd)?;
     if release {
         cmd.arg("--release");
@@ -7614,6 +7606,17 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "NtWaitForMultipleObjects from rip",
             "waiting for all 2 objects",
             "Semaphore signal 1",
+            // What a wait means to do: the main thread waits for ever,
+            // the seventh thread until its deadline, and the two are
+            // told apart by the timeout the call points at and nothing
+            // else.
+            "its wait has no deadline",
+            "its wait gives up after 1000000 ms",
+            // The call path above the system call stub: the words on a
+            // parked thread's stack that point into one of its images,
+            // which is the dump's answer to "who called this" (the line
+            // above it names the one function that made the call).
+            "words above its stack pointer are in an image",
             "in user mode at rip",
             // The keyed-event waiter: its caller and its key.
             "NtWaitForKeyedEvent from rip",
@@ -7656,6 +7659,17 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "winshot_test: painted 64x32",
             "winshot_test: waiting",
             "statedump: begin (NMI",
+            // Its main thread is in GetMessageW, which is a wait on two
+            // unnamed auto-reset events nobody has set: the process's
+            // queue wake and the thread's own. That is the shape Word's
+            // main thread is parked in, so the dump has to say which of
+            // the two kinds of wait it is -- by naming the queue wake
+            // (the kernel knows it: GalaWindowListen registered it) and
+            // by the call path above kernel32, which no handle can give.
+            "waiting for any of 2 objects",
+            "its process's queue wake",
+            "its wait has no deadline",
+            "(user32.dll+0x",
             // Both windows are in the registry and one of them is
             // top-level: the child is never shown, so a list made from
             // the screen would not have it.

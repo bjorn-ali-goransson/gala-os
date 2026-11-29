@@ -1798,6 +1798,42 @@ const MAX_WAIT_HANDLES: u32 = 64;
 /// state, a timer's due tick and the timeout) or that it runs user code.
 /// For hangs (the kernel's `run=` dumps this when a program takes over a
 /// minute).
+/// Which argument of a waiting system call points at its NT timeout, for
+/// the state dump: the calls a program stops in for want of something
+/// that never comes (nt/wait.rs `Timeout`).
+fn timeout_arg(name: &str) -> Option<usize> {
+    match name {
+        "NtWaitForSingleObject" => Some(2),
+        "NtWaitForMultipleObjects" => Some(4),
+        "NtWaitForKeyedEvent" => Some(3),
+        "NtDelayExecution" => Some(1),
+        _ => None,
+    }
+}
+
+/// What a wait's NT timeout says it will do (`Timeout::from_nt`):
+/// negative is relative to the call in 100 ns units, positive an absolute
+/// system time, and zero no wait at all.
+struct Deadline(i64);
+
+impl core::fmt::Display for Deadline {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            0 => f.write_str("its wait does not wait at all (a poll)"),
+            v if v < 0 => write!(
+                f,
+                "its wait gives up after {} ms (from when the call began)",
+                v.unsigned_abs() / 10_000
+            ),
+            v => write!(
+                f,
+                "its wait gives up at system time {v} (100 ns units; now {})",
+                platform::system_time()
+            ),
+        }
+    }
+}
+
 pub fn dump() {
     let Ok(threads) = crate::mm::heap::try_to_vec(&THREADS.lock()) else {
         info!("thread: no memory to list the threads");
@@ -1958,6 +1994,23 @@ pub fn dump() {
         // its dispatcher flag being set by a post and never cleared, so
         // the flag is no sign). Shared with the wait on several objects
         // below, whose handles want exactly these lines.
+        // Whether an object a wait names is the process's own queue wake
+        // (GalaWindowListen, nt/window.rs): user32 waits on it for
+        // messages, so a thread parked on it with nothing signalled is a
+        // message loop with an empty queue and not a program stopped on
+        // an object of its own. Both are a pair of unnamed auto-reset
+        // events nobody has set, reached through the same function of
+        // kernel32, so until this the dump could not tell them apart --
+        // and Word's main thread is one of the two (ROADMAP OF).
+        // `None`: the registry's lock was held.
+        let queue_wake = t.process.desk.windows.listener_now(t.process.id as u32);
+        let wake_note = |object: &ObjectRef| match &queue_wake {
+            Some(Some(q)) if KArc::ptr_eq(q, object) => {
+                " (its process's queue wake: a message posted to this process sets it)"
+            }
+            Some(_) => "",
+            None => " (the window registry's lock was held: a queue wake among these is not named)",
+        };
         let describe = |handle: super::object::Handle, e: &super::object::HandleEntry| {
             if let ObjectBody::IoCompletion(c) = &e.object.body {
                 match c.queue.try_lock() {
@@ -1971,9 +2024,10 @@ pub fn dump() {
             } else {
                 let signal = e.object.dispatcher().map_or(-1, |d| d.signal_state());
                 info!(
-                    "thread:   on handle {:#x}: {} signal {signal}",
+                    "thread:   on handle {:#x}: {} signal {signal}{}",
                     handle.0,
-                    e.object.type_name()
+                    e.object.type_name(),
+                    wake_note(&e.object)
                 );
             }
         };
@@ -2049,6 +2103,29 @@ pub fn dump() {
                 }
             }
         }
+        // What the wait means to do, which is in the timeout the call
+        // points at and nowhere else: a thread stopped for ever and one
+        // about to come back are the same line without it. The kernel
+        // turned it into a tick when the call began and keeps no copy of
+        // what it was given, so this reads the call's own argument again.
+        if let Some(i) = timeout_arg(name) {
+            let at = arg(i);
+            if at == 0 {
+                info!("thread:   its wait has no deadline");
+            } else {
+                match t.process.read_u64(at) {
+                    Ok(v) => info!("thread:   {}", Deadline(v as i64)),
+                    Err(_) => {
+                        info!("thread:   its wait has a deadline at {at:#x}, which is unreadable")
+                    }
+                }
+            }
+        }
+        // The path above the system call stub: the `called from` line
+        // names the one function that made the call, which for a wait is
+        // whatever wait function of kernel32 or ntdll the program went
+        // through and says nothing of what it was doing (ROADMAP OF).
+        super::stack_at::dump_path(&t.process, regs.sp(), "thread:   ");
         // A D3DKMT keyed mutex (a Direct3D runtime handing a surface
         // over): the handle and the key are in the argument block the
         // service reads (its second argument), not in a register, and
@@ -2251,5 +2328,35 @@ mod tests {
         for increment in [-15, -2, -1, 0, 1, 2, 15] {
             assert_eq!(base_priority(increment).map(base_increment), Some(increment));
         }
+    }
+
+    /// What a parked thread's deadline line says, which is read from the
+    /// NT timeout the waiting call points at: negative counts 100 ns
+    /// units from when the call began, zero waits not at all. (An
+    /// absolute one prints the system time beside it, which belongs to a
+    /// running kernel and not to a host test.)
+    #[test]
+    fn a_waits_deadline_reads_as_nt_gives_it() {
+        assert_eq!(
+            alloc::format!("{}", Deadline(-10_000_000_000)),
+            "its wait gives up after 1000000 ms (from when the call began)"
+        );
+        assert_eq!(
+            alloc::format!("{}", Deadline(-10_000)),
+            "its wait gives up after 1 ms (from when the call began)"
+        );
+        assert_eq!(alloc::format!("{}", Deadline(0)), "its wait does not wait at all (a poll)");
+    }
+
+    /// Which argument of each waiting call points at its timeout: the
+    /// last one in every case, and nothing for a call that has none, so
+    /// the dump cannot read another argument as a deadline.
+    #[test]
+    fn a_waits_timeout_is_its_last_argument() {
+        assert_eq!(timeout_arg("NtWaitForSingleObject"), Some(2));
+        assert_eq!(timeout_arg("NtWaitForMultipleObjects"), Some(4));
+        assert_eq!(timeout_arg("NtWaitForKeyedEvent"), Some(3));
+        assert_eq!(timeout_arg("NtDelayExecution"), Some(1));
+        assert_eq!(timeout_arg("NtReadFile"), None);
     }
 }

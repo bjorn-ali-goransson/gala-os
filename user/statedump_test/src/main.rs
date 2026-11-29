@@ -27,6 +27,12 @@
 //! are in an array the call points at, not in its first argument. Word's
 //! main thread sits in exactly that call.
 //!
+//! A seventh waits with a deadline (a thousand seconds), where every
+//! other thread here waits for ever. What a wait means to do is in the
+//! timeout the call points at and nowhere else, so until the dump read
+//! it a thread stopped for ever and a thread about to come back looked
+//! the same.
+//!
 //! Prints `statedump_test: waiting` once every thread is where it stays.
 
 #![no_std]
@@ -272,6 +278,22 @@ extern "C" fn raising(event: usize) -> ! {
     }
 }
 
+/// The deadline the seventh thread's wait carries, in the negative 100 ns
+/// units NT reads as "from now": a thousand seconds, which is long enough
+/// that the wait is still standing when the dump comes and a round number
+/// of milliseconds for the dump to be read against.
+const DEADLINE_100NS: i64 = -10_000_000_000;
+
+/// The seventh thread: a wait that will give up one day, where the others
+/// wait for ever.
+extern "C" fn deadline_wait(event: usize) -> ! {
+    // Nobody sets it, and the deadline is long past the end of this test.
+    let _ = wait(Handle(event), Some(DEADLINE_100NS));
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
 /// The sixth thread: a wait on several objects that never ends. The
 /// semaphore it makes is signalled and the event (its argument) is not,
 /// and it waits for all of them, so the wait stands and the semaphore's
@@ -320,6 +342,10 @@ fn main() -> u32 {
     let (s, _multi, _) = create_thread(multi_wait, event.0, false);
     if s != STATUS_SUCCESS {
         return 8;
+    }
+    let (s, _deadline, _) = create_thread(deadline_wait, event.0, false);
+    if s != STATUS_SUCCESS {
+        return 9;
     }
     while !SPINNING.load(Ordering::Acquire)
         || FAULTS.load(Ordering::Acquire) < FAULTS_WANTED

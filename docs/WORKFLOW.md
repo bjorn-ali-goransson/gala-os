@@ -5471,6 +5471,18 @@ programs", harness ones under "Scenarios", FlaUI's under "FlaUI".
 
 ### Kernel code
 
+- **A kernel build takes no incremental cache**: with a codegen unit per
+  module (the root Cargo.toml says why), an incremental rebuild has
+  produced an rlib whose unit for one module refers to another module's
+  private statics and anonymous constants under names no unit defines,
+  and the link fails with `undefined hidden symbol:
+  kernel::nt::<module>::<STATIC> (.llvm.<id>)` (or
+  `anon.<hash>.<n>.llvm.<id>`) while the same sources link clean --
+  `cargo check` sees none of it, the failure being the linker's. Every
+  kernel build `cargo xtask` makes sets `CARGO_INCREMENTAL=0`
+  (`trust::kernel_env`); a `cargo build -p kernel --bin kernel --target
+  x86_64-unknown-none` run by hand needs it in front, and a tree that has
+  already hit this links again once it is there (no clean needed).
 - **A file's data may be on the disk only** (a disk-backed C:, ARCHITECTURE
   "A disk-backed C:"): `RamFs::read`, `write`, `set_size` and
   `page_address` can fail with `FsError::NotResident`, and only a caller

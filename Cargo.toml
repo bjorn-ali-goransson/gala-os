@@ -24,7 +24,10 @@ opt-level = 1
 # size): an edit to one module then never moves another module's code
 # into another unit, where it would be inlined differently. A hot swap of
 # the kernel (ROADMAP SN step 1e) compares builds function by function,
-# so this keeps a change to what it is.
+# so this keeps a change to what it is. The cost: at this many units an
+# incremental rebuild has produced an rlib the linker rejects for an
+# undefined hidden symbol, so xtask builds the kernel with no incremental
+# cache (`trust::kernel_env`, which says what the link said).
 codegen-units = 1024
 
 # The manifest's signature check (R8) at every boot: optimized in test

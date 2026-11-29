@@ -1216,12 +1216,35 @@ a new line, since QEMU's end can cut the guest's last one off):
    one of them, whether it is alertable, and then every object by kind
    and signal state, as a wait on one is -- the handles are in an array
    the call points at and its first argument is their count and not a
-   handle, and a thread parked for ever in such a wait (Word's main
-   thread, waiting on a dialog of its own) is told from one making
-   progress by what it waits for and nothing else
+   handle, and a thread parked for ever in such a wait is told from one
+   making progress by what it waits for and nothing else
    (`statedump_test`'s sixth thread; a count
    past the 64 objects a wait may name says so and the first 64 follow,
-   a greater number not being the call's); for a keyed-event wait, what critical sections,
+   a greater number not being the call's);
+   where an object a wait names is the process's own message queue wake
+   (`GalaWindowListen`, which user32 waits on for messages), the line
+   says so: `on handle 0x...: Event signal 0 (its process's queue wake:
+   a message posted to this process sets it)` -- a thread waiting for
+   messages with an empty queue and a thread stopped on an event of its
+   own are both a pair of unnamed auto-reset events nobody has set,
+   reached through the same function of kernel32 (Word's main thread is
+   one of the two, ROADMAP OF), and nothing else in the dump tells them
+   apart (`winshot_test`, whose main thread is in `GetMessageW`); how
+   long the wait means to stand, read from the timeout the call points
+   at, the kernel having turned it into a tick when the call began and
+   kept no copy of what it was given: `its wait has no deadline`, `its
+   wait gives up after 1000000 ms (from when the call began)`, an
+   absolute system time, a poll, or that the timeout itself is
+   unreadable (`statedump_test`'s main thread and its seventh); the path
+   above the system call stub, which is the words on the thread's user
+   stack that point into one of its images, in the shape a stack capture
+   prints them: `[rsp+0x010] 0x... (user32.dll+0x...)` and then `(10 of
+   the 128 words above its stack pointer are in an image, 6 named)` --
+   the `called from` line names the one function that made the call,
+   which for a wait is whichever wait function of kernel32 or ntdll the
+   program went through and says nothing of what it was doing, so this
+   is the dump's answer to "who called this" (a scan and not an unwind,
+   as every capture here is: "Stack captures" above); for a keyed-event wait, what critical sections,
    SRW locks, condition variables and WaitOnAddress sleep on, the key, the
    value there and who is queued for it: `key 0x... (value there 0x...);
    queued for it: (waiters, releasers, all entries) Some((1, 0, 1))`, so a

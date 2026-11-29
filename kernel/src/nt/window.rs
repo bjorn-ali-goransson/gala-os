@@ -826,6 +826,15 @@ impl Windows {
         self.0.lock().listeners.iter().find(|(p, _)| *p == pid).map(|(_, e)| e.clone())
     }
 
+    /// `pid`'s queue event where the registry's lock is free, for the
+    /// state dump: `None` when the lock was held (a dump waits on no lock
+    /// a thread it is describing may be holding), `Some(None)` when the
+    /// process registered none.
+    pub fn listener_now(&self, pid: u32) -> Option<Option<ObjectRef>> {
+        let r = self.0.try_lock()?;
+        Some(r.listeners.iter().find(|(p, _)| *p == pid).map(|(_, e)| e.clone()))
+    }
+
     /// Thread `tid` of process `pid` has a message queue (it created a
     /// window or called a message function).
     pub fn has_queue(&self, pid: u32, tid: u32) -> Result<(), NtStatus> {
