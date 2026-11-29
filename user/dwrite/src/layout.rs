@@ -3,8 +3,12 @@
 //! A layout is the busiest object of Word's whole startup -- it asks for
 //! a GDI-compatible one 414 times -- and it is two things at once. It is
 //! a text format, carrying the same prefix (`format::Format`) and
-//! answering the format's own 28 slots from a copy of the values it was
+//! answering the format's own 25 slots from a copy of the values it was
 //! made with, so what the format is told afterwards does not reach it.
+//! One text-format interface it cannot answer with itself:
+//! IDWriteTextFormat1's eight methods sit in the vtable where the
+//! layout's own methods begin, so a layout answers that revision with a
+//! view of itself (`View`).
 //! And it is a measurement: the lines the text broke into, the clusters
 //! those lines are made of, the box the text fills inside the layout's
 //! own, and the places in it a point or a position names.
@@ -708,6 +712,10 @@ fn decode(text: &[u16], i: usize) -> (char, u16) {
 #[repr(C)]
 struct Layout {
     fmt: format::Format,
+    /// What the layout answers IDWriteTextFormat1 with: a field of the
+    /// layout, so that every ask gives the same pointer (measured) and
+    /// nothing has to be allocated or freed for it.
+    view: View,
     text: Vec<u16>,
     /// The format's two strings, copied so that the prefix can point at
     /// them: NUL-terminated, written once and never moved.
@@ -727,11 +735,15 @@ impl Drop for Layout {
         // them are references of this layout's own.
         format::drop_held(self.fmt.values.sign);
         format::drop_held(self.fmt.values.collection);
+        format::drop_held(self.fmt.values.fallback);
     }
 }
 
-/// Throws the measurement away, which every setter owes.
+/// Throws the measurement away, which every setter owes. A set through
+/// a layout's view of IDWriteTextFormat1 owes it as well, so this
+/// resolves a view to the layout it stands in front of first.
 fn forget(this: *const c_void) {
+    let this = format::target(this);
     // SAFETY: one of our layouts.
     unsafe { (*this.cast_mut().cast::<Layout>()).laid = None };
 }
@@ -766,6 +778,137 @@ fn copy_of(from: (*const u16, usize)) -> Option<Vec<u16>> {
     }
     v.push(0);
     Some(v)
+}
+
+/// A layout's IDWriteTextFormat1, the one text-format interface a
+/// layout cannot answer with itself: that revision's eight methods sit
+/// in the vtable where the layout's own methods begin, so a second
+/// vtable is the only way to serve both.
+///
+/// It is a view of the layout and not a copy of its values: what is set
+/// through it is read back on the layout, the revision's four values and
+/// the format's 25 alike, and a set that changes how the text is laid
+/// out throws the measurement away as a set on the layout would
+/// (measured, `dwrite_test` step 15). `format::target` is where the
+/// methods in `format.rs` resolve it to its layout.
+///
+/// It is a field of the layout and keeps no count of its own: every ask
+/// gives the same pointer, and its references are the layout's (which is
+/// what Windows does -- measured).
+#[repr(C)]
+struct View {
+    vtbl: *const (),
+    owner: *const c_void,
+}
+
+/// The view's 43 slots: IUnknown of its own, then the 25 the layout
+/// answers for a text format (its own wrappers for the eight setters, so
+/// that a set through the view is measured again afterwards), then
+/// IDWriteTextFormat1's eight and the two revisions after it, which are
+/// refused here as they are on a format.
+static VIEW_VTBL: VTable<43> = VTable([
+    view_qi as *const (),
+    view_add_ref as *const (),
+    view_release as *const (),
+    layout_SetTextAlignment as *const (),
+    layout_SetParagraphAlignment as *const (),
+    layout_SetWordWrapping as *const (),
+    layout_SetReadingDirection as *const (),
+    layout_SetFlowDirection as *const (),
+    layout_SetIncrementalTabStop as *const (),
+    layout_SetTrimming as *const (),
+    layout_SetLineSpacing as *const (),
+    format::format_GetTextAlignment as *const (),
+    format::format_GetParagraphAlignment as *const (),
+    format::format_GetWordWrapping as *const (),
+    format::format_GetReadingDirection as *const (),
+    format::format_GetFlowDirection as *const (),
+    format::format_GetIncrementalTabStop as *const (),
+    format::format_GetTrimming as *const (),
+    format::format_GetLineSpacing as *const (),
+    format::format_GetFontCollection as *const (),
+    format::format_GetFontFamilyNameLength as *const (),
+    format::format_GetFontFamilyName as *const (),
+    format::format_GetFontWeight as *const (),
+    format::format_GetFontStyle as *const (),
+    format::format_GetFontStretch as *const (),
+    format::format_GetFontSize as *const (),
+    format::format_GetLocaleNameLength as *const (),
+    format::format_GetLocaleName as *const (),
+    format::format1_SetVerticalGlyphOrientation as *const (),
+    format::format1_GetVerticalGlyphOrientation as *const (),
+    format::format1_SetLastLineWrapping as *const (),
+    format::format1_GetLastLineWrapping as *const (),
+    format::format1_SetOpticalAlignment as *const (),
+    format::format1_GetOpticalAlignment as *const (),
+    format::format1_SetFontFallback as *const (),
+    format::format1_GetFontFallback as *const (),
+    format::format2_SetLineSpacing as *const (),
+    format::format2_GetLineSpacing as *const (),
+    format::format3_SetFontAxisValues as *const (),
+    format::format3_GetFontAxisValueCount as *const (),
+    format::format3_GetFontAxisValues as *const (),
+    format::format3_GetAutomaticFontAxes as *const (),
+    format::format3_SetAutomaticFontAxes as *const (),
+]);
+
+/// The layout a view of it stands in front of.
+fn owner_of(view: *const c_void) -> *const c_void {
+    // SAFETY: one of our views.
+    unsafe { (*view.cast::<View>()).owner }
+}
+
+/// The layout `o` is a view of, or None where `o` is not one of our
+/// views (a format or a layout, which answer for themselves).
+pub(crate) fn view_owner(o: *const c_void) -> Option<*const c_void> {
+    if o.is_null() {
+        return None;
+    }
+    // SAFETY: a COM object of ours, whose first word is its vtable.
+    if unsafe { *o.cast::<*const ()>() } == vt(&VIEW_VTBL) { Some(owner_of(o)) } else { None }
+}
+
+/// QueryInterface: a view answers IDWriteTextLayout with the layout
+/// behind it and the two text-format interfaces (and IUnknown) with
+/// itself -- measured, and the layout's own later revisions are refused
+/// through it as they are on the layout.
+extern "system" fn view_qi(
+    this: *const c_void,
+    riid: *const Iid,
+    out: *mut *const c_void,
+) -> HResult {
+    if out.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the caller's IID.
+    if unsafe { *riid } == IID_TEXT_LAYOUT {
+        let owner = owner_of(this);
+        // SAFETY: the caller's output.
+        unsafe { *out = owner };
+        layout_add_ref(owner);
+        return S_OK;
+    }
+    let r = query(
+        this,
+        b"dwrite.dll!IDWriteTextFormat1::QueryInterface",
+        &[format::IID_TEXT_FORMAT, format::IID_TEXT_FORMAT1],
+        riid,
+        out,
+    );
+    if r == S_OK {
+        view_add_ref(this);
+    }
+    r
+}
+
+/// The view has no count of its own: a reference to it is a reference to
+/// the layout it is part of (measured).
+extern "system" fn view_add_ref(this: *const c_void) -> u32 {
+    layout_add_ref(owner_of(this))
+}
+
+extern "system" fn view_release(this: *const c_void) -> u32 {
+    layout_release(owner_of(this))
 }
 
 static LAYOUT_VTBL: VTable<89> = VTable([
@@ -981,6 +1124,7 @@ fn make(
     let values = format::values(format);
     format::hold(values.sign);
     format::hold(values.collection);
+    format::hold(values.fallback);
     // SAFETY: fresh memory for one Layout. The prefix's two string
     // pointers are filled in afterwards, once the vectors are in place
     // and will not move again.
@@ -993,6 +1137,7 @@ fn make(
                 family: (core::ptr::null(), 0),
                 locale: (core::ptr::null(), 0),
             },
+            view: View { vtbl: vt(&VIEW_VTBL), owner: core::ptr::null() },
             text: copy,
             family,
             locale,
@@ -1004,6 +1149,7 @@ fn make(
         });
         (*p).fmt.family = ((*p).family.as_ptr(), (*p).family.len() - 1);
         (*p).fmt.locale = ((*p).locale.as_ptr(), (*p).locale.len() - 1);
+        (*p).view.owner = p.cast();
         *out = p.cast();
     }
     S_OK
@@ -1060,14 +1206,32 @@ fn make_sign(format: *const c_void, out: *mut *const c_void) -> HResult {
 
 /// QueryInterface: a layout answers for itself as a text layout and as
 /// the text format it is (Windows hands out an object of its own for the
-/// format, which the test does not hold us to). Its own later revisions
-/// are refused, as the format's are.
+/// format, which the test does not hold us to), and with its view
+/// (`View`) for IDWriteTextFormat1, which it cannot answer with itself.
+/// Its own later revisions are refused, as the format's are.
 extern "system" fn layout_qi(
     this: *const c_void,
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    let r = query(this, &[IID_TEXT_LAYOUT, format::IID_TEXT_FORMAT], riid, out);
+    if out.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the caller's IID.
+    if unsafe { *riid } == format::IID_TEXT_FORMAT1 {
+        // SAFETY: one of our layouts, whose view is a field of it; and
+        // the caller's output.
+        unsafe { *out = (&raw const (*this.cast::<Layout>()).view).cast() };
+        layout_add_ref(this);
+        return S_OK;
+    }
+    let r = query(
+        this,
+        b"dwrite.dll!IDWriteTextLayout::QueryInterface",
+        &[IID_TEXT_LAYOUT, format::IID_TEXT_FORMAT],
+        riid,
+        out,
+    );
     if r == S_OK {
         layout_add_ref(this);
     }
@@ -2020,7 +2184,13 @@ extern "system" fn sign_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    let r = query(this, &[IID_INLINE_OBJECT], riid, out);
+    let r = query(
+        this,
+        b"dwrite.dll!IDWriteInlineObject::QueryInterface",
+        &[IID_INLINE_OBJECT],
+        riid,
+        out,
+    );
     if r == S_OK {
         sign_add_ref(this);
     }

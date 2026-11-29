@@ -765,8 +765,11 @@ took.
   turns away (`CreateGlyphRunAnalysis(sideways)`, `CreateFontFace(file
   or options)`, and `font file (Windows\Fonts\selawk*.ttf)` with the
   font's index when gala's own font cannot be read, so a text run with
-  no font behind it says so), and `QueryInterface(refused)` with the
-  IID's first dword for an interface it does not answer; while the
+  no font behind it says so), and
+  `<interface>::QueryInterface({IID}): refused` for an interface it does
+  not answer -- the whole IID, under the name of the interface the
+  program asked through, there being a dozen objects in this DLL and the
+  IID alone saying only what was wanted; while the
   factory, the font collection, a family, a font, a face, a font file,
   its loader and its stream record the first time a program reaches
   each of their methods, so a program's way from

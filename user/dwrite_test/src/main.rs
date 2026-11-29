@@ -111,9 +111,10 @@
 //!     granularity, a delimiter and a count, and no options at all is
 //!     E_INVALIDARG. Every call makes a new object, AddRef and Release
 //!     count it, and it answers its own interface with itself --
-//!     IDWriteTextFormat1, 2 and 3 are the divergence step 11 describes,
-//!     so this step takes either answer and insists only that the slot
-//!     was written. Typography (CreateTypography) is an empty set of font
+//!     IDWriteTextFormat1 is answered with the format itself (step 15,
+//!     which is what that revision holds); 2 and 3 are the divergence
+//!     step 11 describes, so either answer is taken for those.
+//!     Typography (CreateTypography) is an empty set of font
 //!     features that takes them one at a time, by tag and parameter, and
 //!     reads them back in the order they went in, an index past the end
 //!     being E_INVALIDARG; a tag is four bytes and is not looked at.
@@ -188,7 +189,34 @@
 //!     to the baseline. A divergence measured and not asserted: on
 //!     Windows a layout asked for IDWriteTextFormat answers an object of
 //!     its own where gala answers itself, so only the answer is checked;
-//!     its own revisions are step 11's divergence again.
+//!     its own revisions are step 11's divergence again, where
+//!     IDWriteTextFormat1 is step 15's view.
+//! 15. IDWriteTextFormat1 (dwrite_2.h), which Word's startup asks a
+//!     dwrite object for 145 times: three values and an object, each
+//!     with a getter and a setter. A format answers the revision with
+//!     itself. As it is made, the vertical glyph orientation is DEFAULT
+//!     (0), the last line wraps (TRUE) and the optical alignment is
+//!     NONE (0), and there is no font fallback -- the getter is S_OK
+//!     with a NULL slot. The two enumerated values take 0 and 1 and
+//!     refuse the first value past the end of each, keeping the one
+//!     they hold; the BOOL takes any value at all and keeps it as TRUE
+//!     or FALSE (2 and -1 both read back TRUE). The font fallback is an
+//!     object held with a reference of the format's own and handed back
+//!     with a reference of the caller's, and what kind of object it is
+//!     is never looked at -- another text format stands in for one
+//!     here, the system's fallback being IDWriteFactory2's and that
+//!     revision refused (step 11) -- and setting it to NULL lets go of
+//!     the one held. A text layout answers the revision with an object
+//!     of its own, as it cannot answer with itself: this revision's
+//!     methods sit in the vtable where a layout's own begin. That
+//!     object is a view and not a copy -- the same pointer every time,
+//!     holding a reference on the layout and no count of its own, and a
+//!     value set through it is read back on the layout itself, the
+//!     revision's three and the format's 25 alike. It answers
+//!     IDWriteTextLayout with the layout, and IDWriteTextFormat,
+//!     IDWriteTextFormat1 and IUnknown with itself. Measured and not
+//!     asserted, a test having no way to assert a crash: real
+//!     DirectWrite faults on GetFontFallback(NULL).
 
 #![no_std]
 #![no_main]
@@ -2232,12 +2260,13 @@ fn tests() {
 
         // A format is a counted object of its own: every call makes
         // another, AddRef and Release count it, and it answers its own
-        // interface with itself. The revisions (IDWriteTextFormat1, 2 and
-        // 3) are the divergence step 11 describes -- Windows answers them
-        // with this same object, gala refuses each until the methods it
-        // adds exist -- so this step takes either answer and insists only
-        // that the slot was written. IUnknown is not asked about at all:
-        // Windows answers it with a different pointer again.
+        // interface with itself -- and IDWriteTextFormat1 with itself as
+        // well (step 15). The two revisions after it are the divergence
+        // step 11 describes -- Windows answers them with this same
+        // object, gala refuses each until the methods it adds exist --
+        // so either answer is taken for those. IUnknown is not asked
+        // about at all: Windows answers it with a different pointer
+        // again.
         let (r, another) = make(arial, 400, 0, 5, 16.0, enus);
         check(r == 0 && another != fmt, 44);
         drop_com(another);
@@ -2253,9 +2282,12 @@ fn tests() {
             format_qi(fmt, &IID_NOT_AN_INTERFACE, &mut got) == E_NOINTERFACE && got.is_null(),
             44,
         );
-        for revision in IID_TEXT_FORMAT_REVISIONS {
+        got = core::ptr::null_mut();
+        check(format_qi(fmt, &IID_TEXT_FORMAT_REVISIONS[0], &mut got) == 0 && got == fmt, 44);
+        drop_com(got);
+        for revision in &IID_TEXT_FORMAT_REVISIONS[1..] {
             got = fmt;
-            let hr = format_qi(fmt, &revision, &mut got);
+            let hr = format_qi(fmt, revision, &mut got);
             if hr == 0 {
                 check(!got.is_null(), 44);
                 drop_com(got);
@@ -2264,6 +2296,64 @@ fn tests() {
             }
         }
         check(add_ref(fmt) == 2 && release(fmt) == 1, 44);
+
+        // 15. What IDWriteTextFormat1 adds to a format: three values and
+        // an object, each with a getter and a setter, in the eight slots
+        // after the format's own 28. As the format is made the vertical
+        // glyph orientation is DEFAULT, the last line wraps, the optical
+        // alignment is NONE and there is no font fallback at all.
+        type SetI32 = extern "system" fn(*mut c_void, i32) -> HResult;
+        type GetI32 = extern "system" fn(*mut c_void) -> i32;
+        type SetPtr = extern "system" fn(*mut c_void, *mut c_void) -> HResult;
+        let set_vertical: SetU32 = method(fmt, 28);
+        let vertical: GetU32 = method(fmt, 29);
+        let set_last_line: SetI32 = method(fmt, 30);
+        let last_line: GetI32 = method(fmt, 31);
+        let set_optical: SetU32 = method(fmt, 32);
+        let optical: GetU32 = method(fmt, 33);
+        let set_fallback: SetPtr = method(fmt, 34);
+        let fallback: GetPtr = method(fmt, 35);
+        check(vertical(fmt) == 0 && last_line(fmt) == 1 && optical(fmt) == 0, 70);
+        let mut held: *mut c_void = fmt;
+        check(fallback(fmt, &mut held) == 0 && held.is_null(), 70);
+
+        // Each value set and read back, and the first value past the end
+        // of either enumeration refused with the old value left behind.
+        check(set_vertical(fmt, 1) == 0 && vertical(fmt) == 1, 70);
+        check(set_last_line(fmt, 0) == 0 && last_line(fmt) == 0, 70);
+        check(set_optical(fmt, 1) == 0 && optical(fmt) == 1, 70);
+        check(set_vertical(fmt, 2) == E_INVALIDARG && vertical(fmt) == 1, 70);
+        check(set_optical(fmt, 2) == E_INVALIDARG && optical(fmt) == 1, 70);
+        // The BOOL is no enumeration: any value at all is taken and kept
+        // as TRUE or FALSE.
+        check(set_last_line(fmt, 2) == 0 && last_line(fmt) == 1, 70);
+        check(set_last_line(fmt, -1) == 0 && last_line(fmt) == 1, 70);
+        check(set_last_line(fmt, 0) == 0 && last_line(fmt) == 0, 70);
+
+        // The font fallback is an object the format holds a reference to
+        // and hands back with one of the caller's, and the method does
+        // not look at what kind of object it is: another text format
+        // stands in for one here, because the system's fallback comes
+        // from IDWriteFactory2 and that revision is refused (step 11).
+        // Setting it to NULL lets go of the one held.
+        let (r, stand_in) = make(arial, 400, 0, 5, 10.0, enus);
+        check(r == 0 && !stand_in.is_null(), 70);
+        let stand_in_add: GetU32 = method(stand_in, 1);
+        let stand_in_release: GetU32 = method(stand_in, 2);
+        check(set_fallback(fmt, stand_in) == 0, 70);
+        check(stand_in_add(stand_in) == 3 && stand_in_release(stand_in) == 2, 70);
+        held = core::ptr::null_mut();
+        check(fallback(fmt, &mut held) == 0 && held == stand_in, 70);
+        check(stand_in_add(stand_in) == 4 && stand_in_release(stand_in) == 3, 70);
+        drop_com(held);
+        check(set_fallback(fmt, core::ptr::null_mut()) == 0, 70);
+        check(stand_in_add(stand_in) == 2 && stand_in_release(stand_in) == 1, 70);
+        held = fmt;
+        check(fallback(fmt, &mut held) == 0 && held.is_null(), 70);
+        drop_com(stand_in);
+        // Left as it was made, for the steps that come after.
+        check(set_vertical(fmt, 0) == 0 && set_optical(fmt, 0) == 0, 70);
+        check(set_last_line(fmt, 1) == 0, 70);
 
         // What CreateTextFormat refuses (measured). A family name is only
         // a string: empty, unknown, and a thousand characters long are
@@ -2648,6 +2738,74 @@ fn tests() {
             }
         }
         check(layout_add_ref(layout) == 2 && layout_release(layout) == 1, 53);
+
+        // IDWriteTextFormat1 is the one interface a layout cannot answer
+        // with itself: that revision's methods sit in the vtable where a
+        // layout's own begin. It answers with an object of its own, and
+        // that object is a view and not a copy -- the same pointer every
+        // time, with no reference count of its own, and a value set
+        // through it is read back on the layout itself (measured).
+        let mut view: *mut c_void = core::ptr::null_mut();
+        check(layout_qi(layout, &IID_TEXT_FORMAT_REVISIONS[0], &mut view) == 0, 71);
+        check(!view.is_null() && view != layout, 71);
+        let mut view_again: *mut c_void = core::ptr::null_mut();
+        check(
+            layout_qi(layout, &IID_TEXT_FORMAT_REVISIONS[0], &mut view_again) == 0
+                && view_again == view,
+            71,
+        );
+        drop_com(view_again);
+        let counted = layout_add_ref(layout);
+        check(layout_release(layout) == counted - 1, 71);
+        let view_add_ref: GetU32 = method(view, 1);
+        let view_release: GetU32 = method(view, 2);
+        check(view_add_ref(view) == counted && view_release(view) == counted - 1, 71);
+
+        // What it holds is the layout's, taken from the format the
+        // layout was made with: the revision's three values as they are
+        // made, refusing the value past the end of the enumeration.
+        let view_set_vertical: SetU32 = method(view, 28);
+        let view_vertical: GetU32 = method(view, 29);
+        let view_last_line: GetI32 = method(view, 31);
+        let view_optical: GetU32 = method(view, 33);
+        check(view_vertical(view) == 0 && view_last_line(view) == 1, 71);
+        check(view_optical(view) == 0, 71);
+        check(view_set_vertical(view, 2) == E_INVALIDARG && view_vertical(view) == 0, 71);
+        check(view_set_vertical(view, 1) == 0 && view_vertical(view) == 1, 71);
+        check(view_set_vertical(view, 0) == 0 && view_vertical(view) == 0, 71);
+
+        // And the format's own 25 answer for the layout through it: what
+        // is set here is what the layout reports.
+        let view_set_alignment: SetU32 = method(view, 3);
+        let view_alignment: GetU32 = method(view, 11);
+        let layout_alignment: GetU32 = method(layout, 11);
+        check(view_set_alignment(view, 2) == 0, 71);
+        check(view_alignment(view) == 2 && layout_alignment(layout) == 2, 71);
+        check(view_set_alignment(view, 0) == 0 && layout_alignment(layout) == 0, 71);
+
+        // Its own interfaces: the layout for IDWriteTextLayout, and
+        // itself for the two format interfaces and for IUnknown.
+        let view_qi: extern "system" fn(*mut c_void, *const Iid, *mut *mut c_void) -> HResult =
+            method(view, 0);
+        let mut from_view: *mut c_void = core::ptr::null_mut();
+        check(view_qi(view, &IID_TEXT_LAYOUT, &mut from_view) == 0 && from_view == layout, 71);
+        drop_com(from_view);
+        check(view_qi(view, &IID_TEXT_FORMAT, &mut from_view) == 0 && from_view == view, 71);
+        drop_com(from_view);
+        check(
+            view_qi(view, &IID_TEXT_FORMAT_REVISIONS[0], &mut from_view) == 0 && from_view == view,
+            71,
+        );
+        drop_com(from_view);
+        check(view_qi(view, &IID_UNKNOWN, &mut from_view) == 0 && from_view == view, 71);
+        drop_com(from_view);
+        from_view = view;
+        check(
+            view_qi(view, &IID_NOT_AN_INTERFACE, &mut from_view) == E_NOINTERFACE
+                && from_view.is_null(),
+            71,
+        );
+        drop_com(view);
 
         // A layout is a text format as well, answering the format's own
         // 28 slots with the values it was made with -- and with a copy

@@ -312,7 +312,7 @@ extern "system" fn interop_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, &GDI_INTEROP_IIDS, riid, out)
+    query(this, b"dwrite.dll!IDWriteGdiInterop::QueryInterface", &GDI_INTEROP_IIDS, riid, out)
 }
 
 /// Records `dwrite.dll!<what>` the first time a program reaches the call
@@ -353,9 +353,14 @@ pub fn reached_now(what: &[u8]) {
     unsafe { GalaRecordMissing(name.as_ptr(), n, 9, 0) };
 }
 
-/// Writes `object` to `out` if `riid` is one of `iids`.
+/// Writes `object` to `out` if `riid` is one of `iids`. `call` is the
+/// name the refusal is recorded under -- the interface whose
+/// QueryInterface this is, so that a reader of the ledger knows which
+/// object refused, there being a dozen in this DLL and the IID alone
+/// saying only what was asked for.
 pub fn query(
     object: *const c_void,
+    call: &[u8],
     iids: &[Iid],
     riid: *const Iid,
     out: *mut *const c_void,
@@ -370,7 +375,7 @@ pub fn query(
             return S_OK;
         }
         *out = core::ptr::null();
-        let (name, n) = about(b"dwrite.dll!QueryInterface", &*riid, b"refused");
+        let (name, n) = about(call, &*riid, b"refused");
         missing(&name[..n], 0);
     }
     E_NOINTERFACE
@@ -430,7 +435,7 @@ extern "system" fn factory_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, &FACTORY_IIDS, riid, out)
+    query(this, b"dwrite.dll!IDWriteFactory::QueryInterface", &FACTORY_IIDS, riid, out)
 }
 
 /// IDWriteFactory::GetGdiInterop (17): the factory's GDI interop object.
@@ -682,7 +687,13 @@ pub extern "system" fn DWriteCreateFactory(
         unsafe { *factory = core::ptr::null() };
         return E_INVALIDARG;
     }
-    let r = query((&raw const FACTORY).cast(), &FACTORY_IIDS, iid, factory);
+    let r = query(
+        (&raw const FACTORY).cast(),
+        b"dwrite.dll!DWriteCreateFactory",
+        &FACTORY_IIDS,
+        iid,
+        factory,
+    );
     if r != S_OK {
         // SAFETY: the caller's IID, which query() read as well.
         let (name, n) =

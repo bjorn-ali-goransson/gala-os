@@ -458,7 +458,7 @@ extern "system" fn collection_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, &[IID_COLLECTION], riid, out)
+    query(this, b"dwrite.dll!IDWriteFontCollection::QueryInterface", &[IID_COLLECTION], riid, out)
 }
 
 extern "system" fn collection_family_count(_this: *const c_void) -> u32 {
@@ -555,7 +555,13 @@ extern "system" fn family_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, &[IID_FAMILY, IID_FONT_LIST], riid, out)
+    query(
+        this,
+        b"dwrite.dll!IDWriteFontFamily::QueryInterface",
+        &[IID_FAMILY, IID_FONT_LIST],
+        riid,
+        out,
+    )
 }
 
 extern "system" fn family_collection(_this: *const c_void, out: *mut *const c_void) -> HResult {
@@ -638,7 +644,7 @@ extern "system" fn font_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, &[IID_FONT], riid, out)
+    query(this, b"dwrite.dll!IDWriteFont::QueryInterface", &[IID_FONT], riid, out)
 }
 
 extern "system" fn font_family(_this: *const c_void, out: *mut *const c_void) -> HResult {
@@ -797,7 +803,7 @@ extern "system" fn strings_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, &[IID_STRINGS], riid, out)
+    query(this, b"dwrite.dll!IDWriteLocalizedStrings::QueryInterface", &[IID_STRINGS], riid, out)
 }
 
 extern "system" fn strings_count(_this: *const c_void) -> u32 {
@@ -933,7 +939,7 @@ extern "system" fn face_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, &[IID_FACE], riid, out)
+    query(this, b"dwrite.dll!IDWriteFontFace::QueryInterface", &[IID_FACE], riid, out)
 }
 
 /// DWRITE_FONT_FACE_TYPE_TRUETYPE.
@@ -1164,7 +1170,7 @@ extern "system" fn file_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, &[IID_FILE], riid, out)
+    query(this, b"dwrite.dll!IDWriteFontFile::QueryInterface", &[IID_FILE], riid, out)
 }
 
 extern "system" fn file_reference_key(
@@ -1229,7 +1235,13 @@ extern "system" fn loader_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, &[IID_FILE_LOADER, IID_LOCAL_LOADER], riid, out)
+    query(
+        this,
+        b"dwrite.dll!IDWriteFontFileLoader::QueryInterface",
+        &[IID_FILE_LOADER, IID_LOCAL_LOADER],
+        riid,
+        out,
+    )
 }
 
 /// The font a reference key names (our keys are a UINT32 index).
@@ -1317,7 +1329,7 @@ extern "system" fn stream_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, &[IID_STREAM], riid, out)
+    query(this, b"dwrite.dll!IDWriteFontFileStream::QueryInterface", &[IID_STREAM], riid, out)
 }
 
 /// ReadFileFragment: a pointer into the file's data (it stays valid: the

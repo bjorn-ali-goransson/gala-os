@@ -13578,9 +13578,11 @@ and streams, localized strings (en-us). Each method not built yet
 records its own name, interface and all
 (`dwrite.dll!IDWriteFactory3::GetSystemFontSet`), and a call about an
 interface gala has not got names the whole IID
-(`dwrite.dll!QueryInterface({GUID}): refused`), the first dword naming
-an interface only to a reader who already has the list to match it
-against.
+(`dwrite.dll!IDWriteFactory::QueryInterface({GUID}): refused`) under
+the name of the interface that was asked, there being a dozen objects
+in this DLL and the IID alone saying only what was wanted; the first
+dword names an interface only to a reader who already has the list to
+match it against, so the record keeps the whole of it.
 
 The factory's later revisions (IDWriteFactory1 through 7, each only
 adding methods to the one before) are on Windows the same object, which
@@ -13691,12 +13693,25 @@ unchecked and an empty name taken), and a NULL family or locale are each
 E_INVALIDARG, while an out pointer is not validated at all -- real
 DirectWrite faults on a bad one (0xC0000005), so gala does too rather
 than answer where Windows would not. Unlike the static objects above, a
-format is counted, and it holds its trimming sign and its collection
-while it lives. Its vtable is IDWriteTextFormat3's whole length for the
-reason the factory's is IDWriteFactory7's: the fifteen methods those
-three revisions add record their own names in their own slots, where a
-program that takes the format for a later revision on the Windows
-version alone would otherwise call a word past the end of the table.
+format is counted, and it holds its trimming sign, its collection and
+its font fallback while it lives. Its vtable is IDWriteTextFormat3's
+whole length for the reason the factory's is IDWriteFactory7's, and the
+first of those three revisions is answered: IDWriteTextFormat1 adds the
+vertical glyph orientation, whether the last line of a paragraph wraps,
+the optical alignment and the font fallback, which Word's start-up asks
+a dwrite object for 145 times, and a format answers that IID with
+itself. The four behave as the format's own values do -- what was set
+is read back, a value past the end of an enumeration is E_INVALIDARG
+with the old one left behind, and the BOOL takes any value at all and
+keeps it as TRUE or FALSE -- and the fallback is an object held with a
+reference of the format's own and handed back with one of the caller's,
+what kind of object it is never looked at and NULL letting go of the
+one held (measured: the system's fallback comes from IDWriteFactory2,
+and that revision is refused, so nothing here could read one). The
+seven methods the two revisions after it add record their own names in
+their own slots, where a program that takes the format for a later
+revision on the Windows version alone would otherwise call a word past
+the end of the table.
 Beside them, typography (a list of a font's OpenType features, each a
 tag and a parameter) and number substitution (the method and its
 locale, kept for the layout that will read it). Test: `dwrite_test`
@@ -13706,11 +13721,22 @@ Text layouts (`layout.rs`, IDWriteTextLayout), a string, a format and a
 box, measured: the busiest object of Word's start-up, which asks the
 factory for a GDI-compatible one 414 times and for the plain
 `CreateTextLayout` never. A layout is two things at once. It is a text
-format, carrying a format's own prefix and answering its 28 slots from
+format, carrying a format's own prefix and answering its 25 slots from
 `format.rs` itself over a copy of the values it was made with, so what
 the format is told afterwards does not reach the layout (and so a
 layout asked for IDWriteTextFormat answers with itself, where Windows
-hands back an object of its own -- measured). And it is a measurement:
+hands back an object of its own -- measured). The one text-format
+interface a layout cannot answer with itself is IDWriteTextFormat1,
+whose eight methods sit in the vtable where the layout's own methods
+begin: it answers that one with a view of itself, a field of the layout
+carrying a vtable of its own and no count of its own, so that every ask
+gives the same pointer and a reference to the view is a reference to
+the layout. The view is a view and not a copy -- what is set through it
+is read back on the layout, the revision's four values and the
+format's 25 alike, and a set that changes how the text falls throws the
+measurement away as a set on the layout would (all measured, and
+Windows hands back a separate object for this one as it does for the
+format). And it is a measurement:
 the lines the text broke into, the clusters those lines are made of,
 the box the text fills inside the layout's own, and the places in it a
 point or a position names.
@@ -13811,10 +13837,10 @@ snapshot's own PDBs (WORKFLOW "Chromium (BR)").
   analysis itemizes every bidi run at level 0 and reports a hard line
   break as one that may happen rather than one that must, and the
   GDI-compatible glyph placements are refused. The later factory
-  revisions are refused (none of their methods is implemented), the
-  methods the later text format and text layout revisions
-  (IDWriteTextFormat1 through 3, IDWriteTextLayout1 through 4) add are
-  not implemented either, and of the GDI interop object's own methods
+  revisions are refused (none of their methods is implemented);
+  IDWriteTextFormat1 is answered, while the methods the revisions after
+  it add (IDWriteTextFormat2 and 3, IDWriteTextLayout1 through 4) are
+  not implemented, and of the GDI interop object's own methods
   only the two LOGFONT conversions are ("DirectWrite").
 - Mitigation policies are kept, not enforced; no sandbox (stage 3).
 - One Windows Runtime class (PackageManager, with no packages); no

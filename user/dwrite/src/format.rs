@@ -18,11 +18,22 @@
 //!
 //! Each format is a counted object of its own, as a program holds it
 //! past the call that made it and sets the paragraph's values on it
-//! later. The later revisions (IDWriteTextFormat1, 2 and 3) are refused
-//! as the factory's are and for the same reason (`FACTORY_IIDS`), but
-//! their slots are in the vtable, so a program that casts without asking
-//! records a method's name instead of calling a word past the end of the
-//! table.
+//! later. IDWriteTextFormat1 is answered with the format itself, and
+//! adds four values to the ones above: the vertical glyph orientation,
+//! whether the last line wraps, the optical alignment and the font
+//! fallback. Word's start-up asks a dwrite object for that revision 145
+//! times. The two revisions after it (IDWriteTextFormat2 and 3) are
+//! refused as the factory's are and for the same reason
+//! (`FACTORY_IIDS`), but their slots are in the vtable, so a program
+//! that casts without asking records a method's name instead of calling
+//! a word past the end of the table.
+//!
+//! A text layout is a text format as well, and that one revision it
+//! cannot answer with itself: the revision's eight methods sit in the
+//! vtable where a layout's own methods begin. It answers with a view of
+//! itself (`layout::View`), and the methods here answer for the layout
+//! through it -- `target` is where a view becomes the layout it stands
+//! in front of.
 //!
 //! Typography (IDWriteTypography) and number substitution
 //! (IDWriteNumberSubstitution) are the other two objects a format's text
@@ -42,6 +53,10 @@ use crate::{
 
 pub const IID_TEXT_FORMAT: Iid =
     guid(0x9c90_6818, 0x31d7, 0x4fd3, [0xa1, 0x51, 0x7c, 0x5e, 0x22, 0x5d, 0xb5, 0x5a]);
+/// IDWriteTextFormat1 (dwrite_2.h): a format answers it with itself, a
+/// layout with a view of itself.
+pub const IID_TEXT_FORMAT1: Iid =
+    guid(0x5f17_4b49, 0x0d8b, 0x4cfb, [0x8b, 0xca, 0xf1, 0xcc, 0xe9, 0xd0, 0x6c, 0x67]);
 pub const IID_TYPOGRAPHY: Iid =
     guid(0x55f1_112b, 0x1dc2, 0x4b3c, [0x95, 0x41, 0xf4, 0x68, 0x94, 0xed, 0x85, 0xb6]);
 pub const IID_NUMBER_SUBSTITUTION: Iid =
@@ -76,6 +91,10 @@ const FLOW_DIRECTION_LAST: u32 = 3;
 const LINE_SPACING_LAST: u32 = 2;
 /// The last DWRITE_TRIMMING_GRANULARITY (WORD).
 const TRIMMING_LAST: u32 = 2;
+/// The last DWRITE_VERTICAL_GLYPH_ORIENTATION (STACKED).
+const VERTICAL_GLYPH_LAST: u32 = 1;
+/// The last DWRITE_OPTICAL_ALIGNMENT (NO_SIDE_BEARINGS).
+const OPTICAL_ALIGNMENT_LAST: u32 = 1;
 /// The longest run between the hyphens of a locale name (BCP-47's
 /// subtag): a run of eight is taken, nine is E_INVALIDARG, and two runs
 /// of eight are taken -- so the rule is the run and not the name.
@@ -118,6 +137,17 @@ pub(crate) struct Values {
     /// The collection the format was made with, or NULL for the
     /// system's (which is what a NULL collection means).
     pub(crate) collection: *const c_void,
+    /// DWRITE_VERTICAL_GLYPH_ORIENTATION (IDWriteTextFormat1).
+    pub(crate) vertical: u32,
+    /// Whether the last line of a paragraph wraps
+    /// (IDWriteTextFormat1): a BOOL, kept as 0 or 1 whatever it was
+    /// given.
+    pub(crate) last_line: i32,
+    /// DWRITE_OPTICAL_ALIGNMENT (IDWriteTextFormat1).
+    pub(crate) optical: u32,
+    /// The font fallback (IDWriteTextFormat1): an object of the
+    /// caller's held with a reference of our own, or NULL for none.
+    pub(crate) fallback: *const c_void,
 }
 
 /// A text format: the values and the two strings, each a pointer and a
@@ -164,11 +194,13 @@ static FORMAT_VTBL: VTable<43> = VTable([
     format_GetLocaleNameLength as *const (),
     format_GetLocaleName as *const (),
     // IDWriteTextFormat1, 2 and 3, in the order the headers declare
-    // them: refused by QueryInterface (as the factory's revisions are),
-    // and here so that a program which casts to one without asking
-    // records the method it wanted instead of calling a word past the
-    // end of the table. The getters among them answer a value and not
-    // an HRESULT, so each is the shape its header gives.
+    // them. The first revision's eight are answered (IID_TEXT_FORMAT1);
+    // the seven after them are refused by QueryInterface (as the
+    // factory's revisions are) and are here so that a program which
+    // casts to one without asking records the method it wanted instead
+    // of calling a word past the end of the table. The getters among
+    // them answer a value and not an HRESULT, so each is the shape its
+    // header gives.
     format1_SetVerticalGlyphOrientation as *const (),
     format1_GetVerticalGlyphOrientation as *const (),
     format1_SetLastLineWrapping as *const (),
@@ -234,6 +266,12 @@ pub extern "system" fn factory_CreateTextFormat(
         trimming: [0; 3],
         sign: core::ptr::null(),
         collection,
+        // IDWriteTextFormat1's four, as a format is made: DEFAULT, the
+        // last line wraps, NONE, and no fallback (measured).
+        vertical: 0,
+        last_line: 1,
+        optical: 0,
+        fallback: core::ptr::null(),
     };
     let r = make(values, family, locale, out);
     answered(b"IDWriteFactory::CreateTextFormat", r);
@@ -260,6 +298,7 @@ fn make(
         return E_OUTOFMEMORY;
     }
     hold(values.collection);
+    hold(values.fallback);
     // SAFETY: fresh memory for one Format and the two strings after it.
     unsafe {
         let text = p.add(1).cast::<u16>();
@@ -375,9 +414,20 @@ pub(crate) fn drop_held(o: *const c_void) {
     release(o);
 }
 
+/// The object a method here answers for. A format and a layout answer
+/// for themselves; a layout's view of IDWriteTextFormat1 answers for
+/// the layout it stands in front of, which is what makes the view a
+/// view and not a copy (measured, `dwrite_test` step 15).
+pub(crate) fn target(this: *const c_void) -> *const c_void {
+    match crate::layout::view_owner(this) {
+        Some(owner) => owner,
+        None => this,
+    }
+}
+
 pub(crate) fn values(this: *const c_void) -> Values {
     // SAFETY: one of our formats.
-    unsafe { (*this.cast::<Format>()).values }
+    unsafe { (*target(this).cast::<Format>()).values }
 }
 
 /// The values of a format, to write one of them through.
@@ -387,7 +437,7 @@ pub(crate) fn values(this: *const c_void) -> Values {
 /// its values (a COM object is the caller's to keep to one thread).
 pub(crate) unsafe fn values_mut(this: *const c_void) -> *mut Values {
     // SAFETY: as the caller promises.
-    unsafe { &raw mut (*this.cast_mut().cast::<Format>()).values }
+    unsafe { &raw mut (*target(this).cast_mut().cast::<Format>()).values }
 }
 
 /// A format's family name and locale name, each with its length. They
@@ -396,7 +446,7 @@ pub(crate) fn strings(this: *const c_void) -> ((*const u16, usize), (*const u16,
     // SAFETY: one of our formats (or one of our layouts, which begins
     // with the same prefix).
     unsafe {
-        let p = this.cast::<Format>();
+        let p = target(this).cast::<Format>();
         ((*p).family, (*p).locale)
     }
 }
@@ -435,7 +485,13 @@ pub(crate) extern "system" fn format_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    let r = query(this, &[IID_TEXT_FORMAT], riid, out);
+    let r = query(
+        this,
+        b"dwrite.dll!IDWriteTextFormat::QueryInterface",
+        &[IID_TEXT_FORMAT, IID_TEXT_FORMAT1],
+        riid,
+        out,
+    );
     if r == S_OK {
         format_add_ref(this);
     }
@@ -454,6 +510,7 @@ pub(crate) extern "system" fn format_release(this: *const c_void) -> u32 {
         let v = values(this);
         drop_held(v.sign);
         drop_held(v.collection);
+        drop_held(v.fallback);
         // SAFETY: the last reference is gone; the allocation is `make`'s,
         // whose layout the two lengths give again.
         unsafe {
@@ -748,7 +805,7 @@ pub(crate) extern "system" fn format_GetLocaleName(
 macro_rules! revision_not_impl {
     ($($name:ident($($arg:ty),*) -> $ret:ty as $shown:literal = $refused:expr;)*) => {
         $(
-            extern "system" fn $name(_this: *const c_void $(, _: $arg)*) -> $ret {
+            pub(crate) extern "system" fn $name(_this: *const c_void $(, _: $arg)*) -> $ret {
                 crate::missing(concat!("dwrite.dll!", $shown).as_bytes(), 0);
                 $refused
             }
@@ -758,23 +815,107 @@ macro_rules! revision_not_impl {
 
 pub(crate) use revision_not_impl;
 
+// ---- 28..=35: IDWriteTextFormat1 ------------------------------------------
+
+/// SetVerticalGlyphOrientation(orientation) (28) / Get (29): which way
+/// the glyphs of vertical text face. Past the end of the enumeration is
+/// E_INVALIDARG with the old value left behind, as the format's own
+/// enumerated values are.
+pub(crate) extern "system" fn format1_SetVerticalGlyphOrientation(
+    this: *const c_void,
+    value: u32,
+) -> HResult {
+    reached!(b"IDWriteTextFormat1::SetVerticalGlyphOrientation");
+    set_enum(this, value, VERTICAL_GLYPH_LAST, |v, value| {
+        // SAFETY: the values of one of our formats.
+        unsafe { (*v).vertical = value }
+    })
+}
+
+pub(crate) extern "system" fn format1_GetVerticalGlyphOrientation(this: *const c_void) -> u32 {
+    reached!(b"IDWriteTextFormat1::GetVerticalGlyphOrientation");
+    values(this).vertical
+}
+
+/// SetLastLineWrapping(lastLineWrapping) (30) / Get (31): whether the
+/// last line of a paragraph wraps. A BOOL and no enumeration, so any
+/// value at all is taken and kept as TRUE or FALSE (measured: 2 and -1
+/// both read back 1).
+pub(crate) extern "system" fn format1_SetLastLineWrapping(
+    this: *const c_void,
+    value: i32,
+) -> HResult {
+    reached!(b"IDWriteTextFormat1::SetLastLineWrapping");
+    // SAFETY: one of our formats.
+    unsafe { (*values_mut(this)).last_line = i32::from(value != 0) };
+    S_OK
+}
+
+pub(crate) extern "system" fn format1_GetLastLineWrapping(this: *const c_void) -> i32 {
+    reached!(b"IDWriteTextFormat1::GetLastLineWrapping");
+    values(this).last_line
+}
+
+/// SetOpticalAlignment(opticalAlignment) (32) / Get (33): whether the
+/// text is aligned on its side bearings or on its glyphs' edges. Past
+/// the end of the enumeration is E_INVALIDARG, as above.
+pub(crate) extern "system" fn format1_SetOpticalAlignment(
+    this: *const c_void,
+    value: u32,
+) -> HResult {
+    reached!(b"IDWriteTextFormat1::SetOpticalAlignment");
+    set_enum(this, value, OPTICAL_ALIGNMENT_LAST, |v, value| {
+        // SAFETY: the values of one of our formats.
+        unsafe { (*v).optical = value }
+    })
+}
+
+pub(crate) extern "system" fn format1_GetOpticalAlignment(this: *const c_void) -> u32 {
+    reached!(b"IDWriteTextFormat1::GetOpticalAlignment");
+    values(this).optical
+}
+
+/// SetFontFallback(fontFallback) (34) / Get (35): the list a layout
+/// walks for a character the format's family has no glyph for. The
+/// object is held with a reference of the format's own and what kind of
+/// object it is is never looked at (measured: a text format is taken
+/// and handed back), so nothing here reads it -- a fallback of our own
+/// would be IDWriteFactory2's, and that revision is refused. NULL is
+/// the format as it is made, and setting NULL lets go of the one held.
+pub(crate) extern "system" fn format1_SetFontFallback(
+    this: *const c_void,
+    fallback: *const c_void,
+) -> HResult {
+    reached!(b"IDWriteTextFormat1::SetFontFallback");
+    hold(fallback);
+    // SAFETY: one of our formats.
+    unsafe {
+        let v = values_mut(this);
+        drop_held((*v).fallback);
+        (*v).fallback = fallback;
+    }
+    S_OK
+}
+
+/// A divergence, measured and not asserted (`dwrite_test` step 15):
+/// real DirectWrite faults on a NULL slot where this answers E_POINTER,
+/// as the getters here do.
+pub(crate) extern "system" fn format1_GetFontFallback(
+    this: *const c_void,
+    out: *mut *const c_void,
+) -> HResult {
+    reached!(b"IDWriteTextFormat1::GetFontFallback");
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let fallback = values(this).fallback;
+    hold(fallback);
+    // SAFETY: the caller's output.
+    unsafe { *out = fallback };
+    S_OK
+}
+
 revision_not_impl! {
-    format1_SetVerticalGlyphOrientation(u32) -> HResult
-        as "IDWriteTextFormat1::SetVerticalGlyphOrientation" = crate::E_NOTIMPL;
-    format1_GetVerticalGlyphOrientation() -> u32
-        as "IDWriteTextFormat1::GetVerticalGlyphOrientation" = 0;
-    format1_SetLastLineWrapping(i32) -> HResult
-        as "IDWriteTextFormat1::SetLastLineWrapping" = crate::E_NOTIMPL;
-    format1_GetLastLineWrapping() -> i32
-        as "IDWriteTextFormat1::GetLastLineWrapping" = 0;
-    format1_SetOpticalAlignment(u32) -> HResult
-        as "IDWriteTextFormat1::SetOpticalAlignment" = crate::E_NOTIMPL;
-    format1_GetOpticalAlignment() -> u32
-        as "IDWriteTextFormat1::GetOpticalAlignment" = 0;
-    format1_SetFontFallback(*const c_void) -> HResult
-        as "IDWriteTextFormat1::SetFontFallback" = crate::E_NOTIMPL;
-    format1_GetFontFallback(*mut *const c_void) -> HResult
-        as "IDWriteTextFormat1::GetFontFallback" = crate::E_NOTIMPL;
     format2_SetLineSpacing(*const c_void) -> HResult
         as "IDWriteTextFormat2::SetLineSpacing" = crate::E_NOTIMPL;
     format2_GetLineSpacing(*mut c_void) -> HResult
@@ -861,7 +1002,8 @@ extern "system" fn typography_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    let r = query(this, &[IID_TYPOGRAPHY], riid, out);
+    let r =
+        query(this, b"dwrite.dll!IDWriteTypography::QueryInterface", &[IID_TYPOGRAPHY], riid, out);
     if r == S_OK {
         typography_add_ref(this);
     }
@@ -1007,7 +1149,13 @@ extern "system" fn substitution_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    let r = query(this, &[IID_NUMBER_SUBSTITUTION], riid, out);
+    let r = query(
+        this,
+        b"dwrite.dll!IDWriteNumberSubstitution::QueryInterface",
+        &[IID_NUMBER_SUBSTITUTION],
+        riid,
+        out,
+    );
     if r == S_OK {
         substitution_add_ref(this);
     }

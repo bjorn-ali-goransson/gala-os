@@ -8637,7 +8637,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=dwrite_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
-            "dwrite.dll!QueryInterface({30572F99-DAC6-41DB-A16E-0486307E606A}): refused",
+            "dwrite.dll!IDWriteFactory::QueryInterface({30572F99-DAC6-41DB-A16E-0486307E606A}): refused",
             "dwrite_test: ok",
             "exited with status 0x00000000",
         ],

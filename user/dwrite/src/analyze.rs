@@ -379,7 +379,7 @@ extern "system" fn analyzer_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, &ANALYZER_IIDS, riid, out)
+    query(this, b"dwrite.dll!IDWriteTextAnalyzer::QueryInterface", &ANALYZER_IIDS, riid, out)
 }
 
 /// IDWriteFactory::CreateTextAnalyzer (21): the one static analyzer.
