@@ -1298,7 +1298,13 @@ beside the program, never in System32. When one fails:
   (`XTASK_SHARD` splits the set but each shard still fills the host), so
   on a machine that size check such a scenario with `boot-test '<name>$'`,
   which always boots it alone, and read a suite run's timeouts against
-  that.
+  that. The `arm_*` scenarios are the same thing for a different reason:
+  they have no KVM and every guest instruction is translated, so they
+  cost far more host CPU than the time they are given. On the i9 above
+  `arm_start_menu` reached its 120s limit in a suite run at load 18.21
+  and passed alone in 19.4s in the kernel; `boot-test` prints a health
+  line for the scenario it ran (how many of its last 30 runs failed)
+  which says whether to believe a suite verdict at all.
 - **A scenario can want more CPU than a small host has.**
   `winsock_async_test` runs 1000 non-blocking connects while four threads
   keep every CPU busy, and on the i9 above it wants more than its 120s
