@@ -695,25 +695,6 @@ pub extern "system" fn UnregisterClassA(name: *const u8, instance: usize) -> i32
 
 // ---- Layered windows, regions, printing, input injection -------------------
 
-/// UpdateLayeredWindow: not supported yet (reported; FALSE).
-#[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
-pub extern "system" fn UpdateLayeredWindow(
-    _hwnd: usize,
-    _dst: usize,
-    _pos: *const i32,
-    _size: *const i32,
-    _src: usize,
-    _src_pos: *const i32,
-    _key: u32,
-    _blend: *const u8,
-    _flags: u32,
-) -> i32 {
-    super::window::unsupported(b"user32.dll!UpdateLayeredWindow", 0);
-    set_error(50);
-    0
-}
-
 /// GetWindowRgn / GetWindowRgnBox: windows have no region on gala (ERROR,
 /// 0).
 #[unsafe(no_mangle)]

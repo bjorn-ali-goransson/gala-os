@@ -1204,6 +1204,35 @@ pub(crate) fn resize_top_level(i: usize, nw: i32, nh: i32) {
     }
 }
 
+/// A top-level window is moved and sized at once with no message of any
+/// kind: what UpdateLayeredWindow does. Measured on Windows, a program
+/// whose only call is that one is never entered again -- no
+/// WM_WINDOWPOSCHANGING, no WM_MOVE, no WM_SIZE and no repaint -- so
+/// SetWindowPos cannot stand in for it.
+pub(crate) fn place_top_level(i: usize, nx: i32, ny: i32, nw: i32, nh: i32) {
+    let w = with(|s| s.windows[i]);
+    with(|s| {
+        let v = &mut s.windows[i];
+        v.x = nx;
+        v.y = ny;
+    });
+    if (nw, nh) != (w.w, w.h) {
+        // Keeps what fits of the picture (`relayout`), places the
+        // desktop's window and republishes the rectangle other processes
+        // read. It reads x and y afresh, which is why they are set first.
+        resize_top_level(i, nw, nh);
+        return;
+    }
+    if w.desktop != 0 {
+        // The rectangle others read, before the desktop shows the move
+        // (the order `SetWindowPos` keeps, and for the same reason).
+        crate::foreign::sync_tree(hwnd_of(i));
+        let (dx, dy, dw, dh) = crate::window::desktop_rect(&w, nx, ny, nw, nh);
+        // SAFETY: our desktop window.
+        unsafe { GalaWindowPlace(w.desktop, dx, dy, dw as u32, dh as u32) };
+    }
+}
+
 /// SetMenu's part: a top-level window gets (or loses) its menu bar, which
 /// takes (or gives back) the top of its client area: WM_SIZE, a repaint.
 pub fn set_menu_bar(hwnd: Hwnd, on: bool) {
@@ -1304,7 +1333,7 @@ pub extern "system" fn SetWindowPos(
             // The desktop's new buffer needs the bar again.
             crate::track::draw_bar(hwnd);
         }
-        crate::window::InvalidateRect(hwnd, core::ptr::null(), 1);
+        crate::window::invalidate_moved(hwnd);
     } else {
         with(|s| {
             let v = &mut s.windows[i];
@@ -1316,7 +1345,7 @@ pub extern "system" fn SetWindowPos(
             v.ch = nh;
         });
         if (nx, ny, nw, nh) != (w.x, w.y, w.w, w.h) {
-            crate::window::InvalidateRect(w.parent, core::ptr::null(), 1);
+            crate::window::invalidate_moved(w.parent);
         }
     }
     // The frame changed (SetWindowLong of the style, or a program's own

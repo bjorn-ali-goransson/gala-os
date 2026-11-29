@@ -438,7 +438,7 @@ pub fn dump() {
             log!(
                 info,
                 "statedump: session {} window {:#x} pid {} tid {} class {} text {} rect {:?} \
-                 flags {:#x} parent {:#x} owner {:#x} id {:#x}",
+                 style {:#x} ex-style {:#x} flags {:#x} parent {:#x} owner {:#x} id {:#x}",
                 d.session,
                 w.hwnd,
                 w.pid,
@@ -446,6 +446,16 @@ pub fn dump() {
                 Plain(&w.class[..w.class_len as usize]),
                 Plain(&w.text[..w.text_len as usize]),
                 w.rect,
+                // The styles user32 published, which say what the window
+                // is before anything is read into its picture: WS_CHILD
+                // and WS_VISIBLE, and in the extended style
+                // WS_EX_LAYERED (0x80000) -- the bit that decides
+                // whether gala paints the window at all
+                // (user32 `window::system_paints`), so a window that
+                // stays the colour it was cleared to is told apart here
+                // from one nothing ever painted.
+                w.style,
+                w.ex_style,
                 w.flags,
                 w.parent,
                 w.owner,

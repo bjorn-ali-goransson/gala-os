@@ -338,8 +338,8 @@ export const ar: Record<string, string> = {
     "عملياتهما تُحمَّل وتعمل",
   "Word and Excel windows":
     "نوافذ Word وExcel",
-  "Word paints its dialog offscreen; the call that puts the picture on the window is next":
-    "يرسم Word مربع حواره خارج الشاشة؛ والاستدعاء الذي يضع الصورة على النافذة هو التالي",
+  "Word's frame and its dialog are on screen; the dialog's own picture is still not carried onto it":
+    "إطار Word ومربع حواره ظاهران على الشاشة؛ أمّا صورة مربع الحوار نفسها فلم تُنقل إليه بعد",
   "Shapes and images":
     "الأشكال والصور",
   "Direct2D and WIC in software":

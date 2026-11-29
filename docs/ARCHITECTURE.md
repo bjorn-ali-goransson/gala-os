@@ -10074,7 +10074,33 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
   without the instance.
 - **Effects and ownership** (`effects.rs`): SetLayeredWindowAttributes
   keeps a WS_EX_LAYERED window's key, alpha and flags for
-  GetLayeredWindowAttributes (the desktop does not blend: recorded);
+  GetLayeredWindowAttributes (the desktop does not blend: recorded),
+  and puts the window back on the ordinary paint path (below);
+  UpdateLayeredWindow moves it, sizes it and gives it its whole picture
+  in one call that sends no message of any kind -- the shape a Direct2D
+  dialog has, which draws into a texture of its own and is never asked
+  to paint. The picture is copied from the source DC into the window's
+  own buffer (BitBlt, SRCCOPY) with the fourth byte masked off, since a
+  window's buffer is 0x00RRGGBB, and presented at the thread's next idle
+  moment. gala's desktop copies a window's pixels over, so a colour key
+  and a per-pixel or constant alpha are recorded as not blended and the
+  picture shows at full opacity; on Windows the picture covers the whole
+  window, frame included, while a gala window's buffer is its client
+  area, so a window with a frame records that its frame rows were not
+  covered and the desktop draws its own. What the call refuses, and with
+  which error, is the measured table in its doc comment, asserted line
+  by line by `layered_test`: a non-window is
+  ERROR_INVALID_WINDOW_HANDLE; a flag outside the ULW_* bits, a negative
+  size, a window without WS_EX_LAYERED and a window the attributes have
+  claimed are ERROR_INVALID_PARAMETER; ULW_ALPHA with no BLENDFUNCTION,
+  a size with no source, a size of nothing and a source that is not a DC
+  (or is a memory DC nothing was ever drawn into -- the one source
+  Windows refuses, the stock 1x1 monochrome bitmap every
+  CreateCompatibleDC starts with) are ERROR_GEN_FAILURE. The destination
+  DC is not read at all, a source with no size keeps the window's size,
+  and every call records which window got a picture and how big
+  (`user32.dll!UpdateLayeredWindow`), because nothing else in a run
+  shows that it happened;
   AnimateWindow shows or hides as documented, with its failure cases,
   without playing the animation (recorded); ShutdownBlockReasonCreate/
   Query/Destroy keep a window's reason; GetLastActivePopup is the owned
@@ -10130,7 +10156,21 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
   thread was busy while keys were typed (gui_test checks that order;
   Chromium pairs WM_KEYDOWN with the WM_CHAR after it). WM_PAINT is synthesised by GetMessage /
   PeekMessage when a visible window is invalid and the queue is empty,
-  as on Windows. GetMessageTime/Pos are the last retrieved message's
+  as on Windows. **A WS_EX_LAYERED window that
+  SetLayeredWindowAttributes has not claimed is painted by nothing gala
+  does of its own accord** (`window::system_paints`), measured on
+  Windows over the system user32: creating one, showing it, moving it
+  and sizing it send it no WM_PAINT, WM_ERASEBKGND or WM_NCPAINT,
+  whether or not UpdateLayeredWindow has given it a picture, because the
+  picture is the program's and a paint of gala's would cover it. An
+  InvalidateRect the program itself calls does paint it, and never
+  erases it; giving the attributes puts it back on the ordinary path and
+  itself paints and erases it. So gala's own invalidations -- the ones a
+  window gets for being shown, moved or sized -- go through
+  `window::invalidate_moved`, and the flags a top-level window is born
+  with (`invalid`, `erase`: a window is born invalid) are the style bit,
+  not `true`. A control's own InvalidateRect stays an InvalidateRect:
+  that is the program asking, which Windows honours. GetMessageTime/Pos are the last retrieved message's
   (pt: the pointer when it was queued).
 - **Waiting**: MsgWaitForMultipleObjects(Ex) and WaitMessage wait on the
   caller's handles plus the queue event (and the next timer for

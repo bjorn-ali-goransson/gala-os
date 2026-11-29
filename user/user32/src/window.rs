@@ -329,7 +329,9 @@ fn set_frame(i: usize, custom: Option<(i32, i32)>) {
     let hwnd = hwnd_of(i);
     crate::foreign::sync(hwnd);
     show_icon(hwnd);
-    InvalidateRect(hwnd, core::ptr::null(), 1);
+    // The new window has its whole area to paint -- unless its picture is
+    // its own (a layered window: see `system_paints`).
+    invalidate_moved(hwnd);
 }
 
 /// A top-level window's frame: the left, right and bottom border, and the
@@ -350,6 +352,38 @@ pub(crate) fn desktop_frame(w: &Window) -> (i32, i32) {
 }
 
 /// The start of a top-level window's buffer (the menu bar's first row).
+/// WS_EX_LAYERED: the window's picture is not the system's to paint.
+pub(crate) const WS_EX_LAYERED: u32 = 0x0008_0000;
+
+/// Whether gala paints and erases the window of its own accord.
+///
+/// A WS_EX_LAYERED window that SetLayeredWindowAttributes has not claimed
+/// is painted by nothing the system does on its own: measured on Windows
+/// (a C program over the system user32.dll), showing one sends it no
+/// WM_PAINT, WM_ERASEBKGND or WM_NCPAINT, whether or not
+/// UpdateLayeredWindow has given it a picture, and neither does a move or
+/// a size. An InvalidateRect the program itself calls does paint it, and
+/// never erases it. The attributes put it back on the ordinary path (and
+/// invalidate it), because then the window paints itself and the
+/// compositor blends what it painted.
+///
+/// This is why Word's dialog has an empty message queue and waits: it is
+/// not a gap, it is the window telling gala to keep its hands off a
+/// picture Direct2D drew. A paint of gala's here would cover it.
+pub(crate) fn system_paints(w: &Window) -> bool {
+    w.ex_style & WS_EX_LAYERED == 0 || w.layered.is_some()
+}
+
+/// gala's own invalidation: the repaint a window gets because it was
+/// shown, moved or sized, as against the InvalidateRect a program calls.
+/// A window whose picture is its own gets none (`system_paints`).
+pub(crate) fn invalidate_moved(hwnd: Hwnd) {
+    if window(hwnd).is_some_and(|w| !system_paints(&w)) {
+        return;
+    }
+    InvalidateRect(hwnd, core::ptr::null(), 1);
+}
+
 pub(crate) fn buffer_base(w: &Window) -> *mut u32 {
     if w.pixels.is_null() {
         return w.pixels;
@@ -828,6 +862,16 @@ pub(crate) struct Gdi {
     select: extern "system" fn(Handle, Handle) -> Handle,
     pat_blt: extern "system" fn(Handle, i32, i32, i32, i32, u32) -> i32,
     create_child_dc: ChildDc,
+    /// BitBlt: how the picture UpdateLayeredWindow is handed reaches
+    /// the window's own buffer (`effects`).
+    pub(crate) bit_blt: Blt,
+    /// GetObjectType, GetCurrentObject and GetObjectW: whether a source
+    /// handle is a DC at all, and whether a memory DC still carries the
+    /// stock 1x1 monochrome bitmap -- the one source Windows refuses to
+    /// take a layered window's picture from.
+    pub(crate) object_type: extern "system" fn(Handle) -> u32,
+    pub(crate) current_object: extern "system" fn(Handle, u32) -> Handle,
+    pub(crate) object_w: ObjW,
     /// SetBoundsRect and GetBoundsRect (what a DC drew: `surface`).
     pub(crate) set_bounds: extern "system" fn(Handle, *const [i32; 4], u32) -> u32,
     pub(crate) get_bounds: extern "system" fn(Handle, *mut [i32; 4], u32) -> u32,
@@ -837,6 +881,8 @@ pub(crate) struct Gdi {
 }
 
 type ChildDc = extern "system" fn(*mut u32, i32, i32, i32, i32, i32, *const [i32; 4]) -> Handle;
+type Blt = extern "system" fn(Handle, i32, i32, i32, i32, Handle, i32, i32, u32) -> i32;
+type ObjW = extern "system" fn(Handle, i32, *mut u8) -> i32;
 
 static GDI: AtomicUsize = AtomicUsize::new(0);
 static GDI_FNS: Shared2 = Shared2(UnsafeCell::new(None));
@@ -874,8 +920,11 @@ pub(crate) fn gdi() -> Option<&'static Gdi> {
         let child = f(b"GalaCreateChildDC\0");
         let (set_bounds, get_bounds) = (f(b"SetBoundsRect\0"), f(b"GetBoundsRect\0"));
         let (set_thread, set_hook) = (f(b"GalaSetDcThread\0"), f(b"GalaSetPresentHook\0"));
+        let (blt, otype) = (f(b"BitBlt\0"), f(b"GetObjectType\0"));
+        let (curobj, objw) = (f(b"GetCurrentObject\0"), f(b"GetObjectW\0"));
         if [a, b, c, d, e, child, set_bounds, get_bounds, set_thread, set_hook]
             .iter()
+            .chain([blt, otype, curobj, objw].iter())
             .any(|p| p.is_null())
         {
             return None;
@@ -901,6 +950,15 @@ pub(crate) fn gdi() -> Option<&'static Gdi> {
                     extern "system" fn(Handle, i32, i32, i32, i32, u32) -> i32,
                 >(e),
                 create_child_dc: core::mem::transmute::<*const c_void, ChildDc>(child),
+                bit_blt: core::mem::transmute::<*const c_void, Blt>(blt),
+                object_type: core::mem::transmute::<*const c_void, extern "system" fn(Handle) -> u32>(
+                    otype,
+                ),
+                current_object: core::mem::transmute::<
+                    *const c_void,
+                    extern "system" fn(Handle, u32) -> Handle,
+                >(curobj),
+                object_w: core::mem::transmute::<*const c_void, ObjW>(objw),
                 set_bounds: core::mem::transmute::<
                     *const c_void,
                     extern "system" fn(Handle, *const [i32; 4], u32) -> u32,
@@ -1428,8 +1486,13 @@ pub extern "system" fn CreateWindowExW(
             h,
             style,
             visible: false,
-            invalid: true,
-            erase: true,
+            // The new window has its whole area to paint -- unless its
+            // picture is its own, which nothing gala does of its own
+            // accord may paint over (`system_paints`: `layered` is None
+            // until the attributes are given, so the style bit decides
+            // it here).
+            invalid: ex_style & WS_EX_LAYERED == 0,
+            erase: ex_style & WS_EX_LAYERED == 0,
             thread: me(),
             pixels,
             section,
@@ -1732,7 +1795,7 @@ pub extern "system" fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32 {
         let was = w.visible;
         if w.used {
             w.visible = show;
-            if show && !was {
+            if show && !was && system_paints(w) {
                 w.invalid = true;
                 w.erase = true;
             }
@@ -1783,7 +1846,9 @@ pub extern "system" fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32 {
                 crate::tree::shown_top_level(hwnd);
             }
         }
-        InvalidateRect(hwnd, core::ptr::null(), 1);
+        // The repaint a show is worth, which a window whose picture is
+        // its own does not get (`system_paints`).
+        invalidate_moved(hwnd);
         wake();
         // SW_MINIMIZE, SW_SHOWMAXIMIZED, SW_RESTORE...
         crate::tree::show_state(hwnd, cmd);
@@ -1823,7 +1888,7 @@ pub extern "system" fn InvalidateRect(hwnd: Hwnd, _rect: *const [i32; 4], erase:
             if let Some(i) = index_of(h) {
                 let w = &mut s.windows[i];
                 w.invalid |= w.used;
-                w.erase |= w.used && (erase != 0 || h != hwnd);
+                w.erase |= w.used && (erase != 0 || h != hwnd) && system_paints(w);
             }
         }
     });
@@ -2171,7 +2236,7 @@ const PRESENT_LAG: u32 = 50;
 /// own made FileZilla's repaint after a snap take seconds under emulation
 /// (a screendump then caught it half done). Drawing that goes on without
 /// a break still shows every PRESENT_LAG ms.
-fn present(hwnd: Hwnd) {
+pub(crate) fn present(hwnd: Hwnd) {
     if let Some((root, true)) = mark_dirty(hwnd) {
         flush_window(root);
     }

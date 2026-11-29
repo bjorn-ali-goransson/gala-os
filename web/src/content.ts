@@ -296,7 +296,7 @@ export const focus: Focus[] = [
       {
         label: "Word and Excel windows",
         status: "building",
-        detail: "Word paints its dialog offscreen; the call that puts the picture on the window is next",
+        detail: "Word's frame and its dialog are on screen; the dialog's own picture is still not carried onto it",
       },
       {
         label: "Shapes and images",

@@ -2,6 +2,8 @@
 //! for: SetLayeredWindowAttributes/GetLayeredWindowAttributes (a
 //! WS_EX_LAYERED window's colour key, alpha and LWA_* flags, kept and
 //! read back; gala's desktop does not blend yet: recorded),
+//! UpdateLayeredWindow (a window moved, sized and given its whole
+//! picture in one silent call: the shape a Direct2D dialog has),
 //! AnimateWindow (the window shown or hidden as documented, with its
 //! failure cases; the animation itself is not played: recorded),
 //! DisableProcessWindowsGhosting (gala does not ghost hung windows), and
@@ -10,14 +12,17 @@
 //! is shown it); GetLastActivePopup (the owned popup activated last, which
 //! `window::activate` records with its owner) and ShowOwnedPopups.
 
-use crate::window::{Hwnd, ShowWindow, index_of, me, set_last_error, unsupported, window, with};
+use crate::window::{
+    Handle, Hwnd, ShowWindow, WS_EX_LAYERED, index_of, me, reached, set_last_error, unsupported,
+    window, with,
+};
 use alloc::vec::Vec;
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-const WS_EX_LAYERED: u32 = 0x0008_0000;
+const ERROR_GEN_FAILURE: u32 = 31;
 const LWA_COLORKEY: u32 = 1;
 const LWA_ALPHA: u32 = 2;
 
@@ -50,6 +55,191 @@ pub extern "system" fn SetLayeredWindowAttributes(
     if (flags & LWA_ALPHA != 0 && alpha != 255) || flags & LWA_COLORKEY != 0 {
         unsupported(b"user32.dll!SetLayeredWindowAttributes(not blended)", u64::from(flags));
     }
+    // Giving the attributes is itself a repaint: a layered window nothing
+    // painted until now is on the ordinary paint path from here on
+    // (`window::system_paints`), and measured on Windows the call paints
+    // and erases a window that is already shown.
+    crate::window::InvalidateRect(hwnd, core::ptr::null(), 1);
+    1
+}
+
+// ---- UpdateLayeredWindow: a picture drawn somewhere else ----
+
+const ULW_COLORKEY: u32 = 1;
+const ULW_ALPHA: u32 = 2;
+const ULW_OPAQUE: u32 = 4;
+const SRCCOPY: u32 = 0x00cc_0020;
+/// GetObjectType's answers: a DC, a memory DC; GetCurrentObject's bitmap.
+const OBJ_DC: u32 = 3;
+const OBJ_MEMDC: u32 = 10;
+const OBJ_BITMAP: u32 = 7;
+
+/// A POINT or a SIZE the caller may not have passed.
+fn pair(p: *const i32) -> Option<(i32, i32)> {
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: the caller's POINT or SIZE, two LONGs.
+    unsafe { Some((*p, *p.add(1))) }
+}
+
+/// Whether a handle is a device context a picture can be taken from.
+///
+/// Windows refuses one source and one only, measured over the system
+/// gdi32: a memory DC that still carries the stock 1x1 monochrome bitmap
+/// every CreateCompatibleDC starts with -- a DC nothing was ever drawn
+/// into. It is not a size rule and not a depth rule: a 1x1 32bpp DIB, a
+/// 16bpp DIB, an 8bpp DIB and a monochrome bitmap of the asked-for size
+/// are all taken.
+fn usable_source(src: Handle) -> bool {
+    let Some(g) = crate::window::gdi() else {
+        // A source handle with no gdi32 to ask about it: the refusal
+        // below would otherwise look like the program's own mistake.
+        unsupported(b"user32.dll!UpdateLayeredWindow(no gdi32)", 0);
+        return false;
+    };
+    let kind = (g.object_type)(src);
+    if kind != OBJ_DC && kind != OBJ_MEMDC {
+        return false;
+    }
+    if kind != OBJ_MEMDC {
+        return true;
+    }
+    let bitmap = (g.current_object)(src, OBJ_BITMAP);
+    if bitmap.is_null() {
+        return false;
+    }
+    // BITMAP: bmType, bmWidth, bmHeight and bmWidthBytes a LONG each,
+    // then bmPlanes and bmBitsPixel a WORD each (bmBits follows at 24).
+    let mut bm = [0u8; 32];
+    if (g.object_w)(bitmap, 32, bm.as_mut_ptr()) == 0 {
+        return false;
+    }
+    let long = |at: usize| i32::from_le_bytes([bm[at], bm[at + 1], bm[at + 2], bm[at + 3]]);
+    let bpp = u16::from_le_bytes([bm[18], bm[19]]);
+    !(long(4) == 1 && long(8) == 1 && bpp == 1)
+}
+
+/// The picture reaches the window's own buffer: a DC over it, a plain
+/// copy from the source, and the desktop told at the thread's next idle
+/// moment (`window::present`).
+fn carry(hwnd: Hwnd, src: Handle, sx: i32, sy: i32) {
+    let Some(g) = crate::window::gdi() else { return };
+    let Some(w) = window(hwnd) else { return };
+    if w.pixels.is_null() {
+        return;
+    }
+    let (bw, bh) = crate::window::buffer_size(&w);
+    let (b, top) = crate::window::frame(&w);
+    if b != 0 || top != 0 {
+        // On Windows the picture covers the whole window, its frame
+        // included; a gala window's buffer is its client area, so the
+        // frame's rows have nowhere to go and the desktop draws its own.
+        unsupported(
+            b"user32.dll!UpdateLayeredWindow(frame not covered)",
+            ((b as u64) << 16) | top as u64,
+        );
+    }
+    let hdc = crate::window::surface_dc(w.pixels, bw, bh, bw);
+    if hdc.is_null() {
+        return;
+    }
+    (g.bit_blt)(hdc, 0, 0, bw, bh, src, sx, sy, SRCCOPY);
+    crate::window::free_surface_dc(hdc);
+    // A copy between two 32-bit surfaces keeps the source's fourth byte
+    // (gdi32's `StretchBlt` keeps it for an AlphaBlend to read later) and
+    // a window's buffer is 0x00RRGGBB. Dropping the alpha here is what
+    // "gala's desktop does not blend" comes to in the pixels; the row
+    // above says the program asked for more than that.
+    for k in 0..(bw as usize * bh as usize) {
+        // SAFETY: inside the window's own buffer, bw by bh.
+        unsafe { *w.pixels.add(k) &= 0x00ff_ffff };
+    }
+    crate::window::present(hwnd);
+}
+
+/// UpdateLayeredWindow(hwnd, hdcDst, pptDst, psize, hdcSrc, pptSrc, key,
+/// pblend, flags): a WS_EX_LAYERED window is moved, sized and given its
+/// whole picture in one call that sends no message of any kind -- the
+/// shape a Direct2D dialog has, which draws into a texture of its own and
+/// is never asked to paint.
+///
+/// What it refuses, and with which error, was measured over the system
+/// user32 (`user/layered_test` asserts every line of this):
+///   ERROR_INVALID_WINDOW_HANDLE  a handle that is not a window
+///   ERROR_INVALID_PARAMETER      a flag outside the ULW_* bits, a
+///                                negative size, a window without
+///                                WS_EX_LAYERED, and a window
+///                                SetLayeredWindowAttributes has claimed
+///   ERROR_GEN_FAILURE            ULW_ALPHA with no BLENDFUNCTION, a size
+///                                with no source, a size of nothing, and
+///                                a source that is not a DC or is one
+///                                nothing was drawn into
+/// hdcDst is not read at all (NULL is taken); a source with no size keeps
+/// the window's size, and neither a source nor a size is a move.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "system" fn UpdateLayeredWindow(
+    hwnd: Hwnd,
+    _dst: usize,
+    pos: *const i32,
+    size: *const i32,
+    src: usize,
+    src_pos: *const i32,
+    _key: u32,
+    blend: *const u8,
+    flags: u32,
+) -> i32 {
+    let (Some(i), Some(w)) = (index_of(hwnd), window(hwnd)) else {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    };
+    let asked = pair(size);
+    if flags & !(ULW_COLORKEY | ULW_ALPHA | ULW_OPAQUE) != 0
+        || w.ex_style & WS_EX_LAYERED == 0
+        || w.layered.is_some()
+        || asked.is_some_and(|(cx, cy)| cx < 0 || cy < 0)
+    {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (flags & ULW_ALPHA != 0 && blend.is_null())
+        || asked.is_some_and(|(cx, cy)| cx == 0 || cy == 0)
+        || (asked.is_some() && src == 0)
+        || (src != 0 && !usable_source(src as Handle))
+    {
+        set_last_error(ERROR_GEN_FAILURE);
+        return 0;
+    }
+    let (nx, ny) = pair(pos).unwrap_or((w.x, w.y));
+    let (nw, nh) = asked.unwrap_or((w.w, w.h));
+    if (nx, ny, nw, nh) != (w.x, w.y, w.w, w.h) {
+        // Silently: no WM_WINDOWPOSCHANGING, no WM_MOVE, no WM_SIZE and
+        // no repaint, so SetWindowPos cannot stand in for it.
+        crate::tree::place_top_level(i, nx, ny, nw, nh);
+    }
+    if src != 0 {
+        let (sx, sy) = pair(src_pos).unwrap_or((0, 0));
+        carry(hwnd, src as Handle, sx, sy);
+    }
+    // SAFETY: the caller's BLENDFUNCTION when it passed one: BlendOp,
+    // BlendFlags, SourceConstantAlpha, AlphaFormat, a byte each.
+    let (constant, per_pixel) = if blend.is_null() {
+        (255u8, false)
+    } else {
+        unsafe { (*blend.add(2), *blend.add(3) != 0) }
+    };
+    if flags & ULW_COLORKEY != 0 || (flags & ULW_ALPHA != 0 && (constant != 255 || per_pixel)) {
+        // gala's desktop copies a window's pixels over: it has no colour
+        // key and blends nothing, so the picture shows at full opacity.
+        unsupported(
+            b"user32.dll!UpdateLayeredWindow(not blended)",
+            (u64::from(flags) << 16) | (u64::from(constant) << 8) | u64::from(per_pixel),
+        );
+    }
+    // Which window got a picture of its own, and how big: the one record
+    // of a call that is otherwise invisible (no message, no paint).
+    reached(b"user32.dll!UpdateLayeredWindow", ((nw as u16 as u64) << 16) | nh as u16 as u64);
     1
 }
 

@@ -1330,11 +1330,15 @@ a new line, since QEMU's end can cut the guest's last one off):
    each session's
    windows -- every one it holds, children and all, up to 128 and then a
    line for how many more (`statedump: session N window 0x... pid ...
-   tid ... class ... text ... rect ... flags ... parent 0x... owner
-   0x... id 0x...`), with what each hangs from and a child's control id:
+   tid ... class ... text ... rect ... style 0x... ex-style 0x...
+   flags ... parent 0x... owner 0x... id 0x...`), with what each hangs
+   from and a child's control id:
    a dialog's own store is often blank and its words are in its
    children, so the top-level windows alone say nothing about what a
-   program is showing -- and what each one
+   program is showing; the extended style is worth reading on a window
+   that shows nothing, because WS_EX_LAYERED (0x80000) means its picture
+   is the program's own and gala paints it of its own accord never
+   (ARCHITECTURE, user32 `window::system_paints`) -- and what each one
    looks like ("Window pictures") and window stations
    (`statedump: session N window stations: WinSta0 ...`; a used
    clipboard: `statedump: session N WinSta0 clipboard: sequence S, open

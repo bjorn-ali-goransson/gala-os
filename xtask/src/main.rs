@@ -621,6 +621,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("winshot_test", "kernel32.dll", "Windows/System32"),
     ("winshot_test", "user32.dll", "Windows/System32"),
     ("winshot_test", "gdi32.dll", "Windows/System32"),
+    ("layered_test", "ntdll.dll", "Windows/System32"),
+    ("layered_test", "kernel32.dll", "Windows/System32"),
+    ("layered_test", "user32.dll", "Windows/System32"),
+    ("layered_test", "gdi32.dll", "Windows/System32"),
     ("suspend_test", "ntdll.dll", "Windows/System32"),
     ("snapshot_machine", "ntdll.dll", "Windows/System32"),
     ("hotswap_machine", "ntdll.dll", "Windows/System32"),
@@ -3627,6 +3631,7 @@ const USER_PROGRAMS: &[&str] = &[
     "straddle_test",
     "statedump_test",
     "winshot_test",
+    "layered_test",
     "snapshot_test",
     "hotswap_test",
     "clockcal_test",
@@ -7690,6 +7695,47 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // the window drew at all (one that never did is one colour).
             "xtask: the state dump's",
             "(top left 0x101010, 5 colours)",
+        ],
+    },
+    Scenario {
+        // A window whose picture its own thread never painted:
+        // layered_test checks what UpdateLayeredWindow answers for every
+        // argument shape real Windows was measured on, that it places and
+        // sizes the window with no message of any kind, that showing a
+        // WS_EX_LAYERED window sends no WM_PAINT and no WM_ERASEBKGND --
+        // so nothing of gala's may erase the picture the program gave --
+        // and then leaves a known pattern on the screen and hangs. The
+        // state dump reads the picture out, as winshot_test's does, so
+        // the pixels are checked with no screen in the scenario at all.
+        // This is the shape Word's dialog has: a Direct2D frame drawn
+        // into a texture, carried to a window by this one call, and a
+        // thread idle in GetMessageW afterwards.
+        name: "layered_test",
+        cmdline: "qemu_exit run=layered_test.exe",
+        exit_status: XTASK_DUMPS,
+        expect: &[
+            "layered_test: shown 64x32",
+            "layered_test: waiting",
+            "statedump: begin (NMI",
+            // Four top-level windows: the layered one carrying the
+            // picture, the one that was never layered until the end, the
+            // one SetLayeredWindowAttributes claimed, and the one that
+            // is layered and was given neither (which nothing paints).
+            "4 windows (4 top-level)",
+            // Only one of them is 64x32, so the picture below is that
+            // window's and no other's.
+            "pixels: 64x32 at 0x",
+            "statedump: end",
+            // The bit that kept gala's hands off the picture, as the
+            // dump prints it: three of the four windows are layered
+            // (`window::system_paints`).
+            "ex-style 0x80000",
+            // The corner block says the rows and the bytes came out the
+            // way round the program wrote them into its DIB, and five
+            // colours say the bitmap reached the window at all (a window
+            // whose picture never arrived is one colour).
+            "xtask: the state dump's",
+            "(top left 0x112233, 5 colours)",
         ],
     },
     Scenario {
