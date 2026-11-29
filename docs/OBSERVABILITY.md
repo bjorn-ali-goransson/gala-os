@@ -1227,9 +1227,10 @@ a new line, since QEMU's end can cut the guest's last one off):
    a message posted to this process sets it)` -- a thread waiting for
    messages with an empty queue and a thread stopped on an event of its
    own are both a pair of unnamed auto-reset events nobody has set,
-   reached through the same function of kernel32 (Word's main thread is
-   one of the two, ROADMAP OF), and nothing else in the dump tells them
-   apart (`winshot_test`, whose main thread is in `GetMessageW`); how
+   reached through the same function of kernel32, and nothing else in
+   the dump tells them apart (`winshot_test`, whose main thread is in
+   `GetMessageW`; Word's is in a message loop with an empty queue, which
+   these three lines are what established -- ROADMAP OF); how
    long the wait means to stand, read from the timeout the call points
    at, the kernel having turned it into a tick when the call began and
    kept no copy of what it was given: `its wait has no deadline`, `its
