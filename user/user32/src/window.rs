@@ -130,6 +130,16 @@ const WA_CLICKACTIVE: usize = 2;
 const WM_SETICON: u32 = 0x0080;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const WS_CHILD: u32 = 0x4000_0000;
+const WS_POPUP: u32 = 0x8000_0000;
+const WS_CAPTION: u32 = 0x00c0_0000;
+const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
+const WS_DLGFRAME: u32 = 0x0040_0000;
+const WS_THICKFRAME: u32 = 0x0004_0000;
+const WS_DISABLED: u32 = 0x0800_0000;
+const WS_MAXIMIZE: u32 = 0x0100_0000;
+const WS_MINIMIZE: u32 = 0x2000_0000;
+const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001;
+const WS_EX_WINDOWEDGE: u32 = 0x0000_0100;
 const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
 const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 const ERROR_CLASS_DOES_NOT_EXIST: u32 = 1411;
@@ -199,6 +209,13 @@ pub(crate) struct Window {
     /// Minimized (SC_MINIMIZE, ShowWindow SW_MINIMIZE, or the desktop's
     /// minimize button): IsIconic.
     pub(crate) iconic: bool,
+    /// What a minimized window comes back to: maximized
+    /// (WPF_RESTORETOMAXIMIZED, GetWindowPlacement's flags). Windows
+    /// keeps the two states apart -- while a window is minimized its
+    /// style has WS_MINIMIZE and not WS_MAXIMIZE and IsZoomed is false,
+    /// and this is what SW_RESTORE brings it back to
+    /// (user32_test `style_bits`).
+    pub(crate) restore_zoomed: bool,
     /// A frameless desktop popup (a top-level WS_POPUP window without
     /// WS_CAPTION: menus, drop-down lists, tooltips): all client area.
     pub(crate) popup: bool,
@@ -367,11 +384,57 @@ pub(crate) const WS_EX_LAYERED: u32 = 0x0008_0000;
 /// invalidate it), because then the window paints itself and the
 /// compositor blends what it painted.
 ///
-/// This is why Word's dialog has an empty message queue and waits: it is
-/// not a gap, it is the window telling gala to keep its hands off a
-/// picture Direct2D drew. A paint of gala's here would cover it.
+/// Word's own frame is such a window (the state dump: class OpusApp,
+/// ex-style 0x80010), so nothing gala does paints it -- what put it on
+/// screen is its children, which are not layered and paint themselves.
+/// Its start-up dialog is not layered at all (class NUIDialog, ex-style
+/// 0x1); the layered windows around it are its drop shadows.
 pub(crate) fn system_paints(w: &Window) -> bool {
     w.ex_style & WS_EX_LAYERED == 0 || w.layered.is_some()
+}
+
+/// The style bits Windows decides for itself, whatever the caller asked
+/// (user32_test `style_bits`, measured over the system user32):
+///
+/// - a window that is not WS_CHILD always has WS_CLIPSIBLINGS -- at
+///   creation, and put back by every SetWindowLong of the style;
+/// - a window that is neither WS_CHILD nor WS_POPUP gains WS_CAPTION,
+///   and only at creation: SetWindowLong can take it away again;
+/// - WS_EX_WINDOWEDGE is never the caller's to give (asked for without
+///   being earned, it is dropped): it is on exactly when the style has
+///   WS_DLGFRAME or WS_THICKFRAME or the extended style has
+///   WS_EX_DLGMODALFRAME, recomputed by every SetWindowLong of either.
+///   A child window earns it the same way, and WS_EX_TOOLWINDOW does not
+///   take it away.
+///
+/// They are not cosmetic: a program that reads GWL_EXSTYLE back and
+/// gives it to AdjustWindowRectEx gets a different frame without
+/// WS_EX_WINDOWEDGE, and Word reads both styles of its own windows.
+pub(crate) fn settled_styles(style: u32, ex_style: u32, creating: bool) -> (u32, u32) {
+    let mut style = style;
+    if style & WS_CHILD == 0 {
+        style |= WS_CLIPSIBLINGS;
+        if creating && style & WS_POPUP == 0 {
+            style |= WS_CAPTION;
+        }
+    }
+    let edge = style & (WS_DLGFRAME | WS_THICKFRAME) != 0 || ex_style & WS_EX_DLGMODALFRAME != 0;
+    let ex_style = if edge { ex_style | WS_EX_WINDOWEDGE } else { ex_style & !WS_EX_WINDOWEDGE };
+    (style, ex_style)
+}
+
+/// The style as every GetWindowLong answers it, here or in another
+/// process: the stored bits with the four a window's state owns, which
+/// gala keeps beside the style and Windows keeps in it. The one place
+/// that composes them, so the local answer, the answer about another
+/// process's window (`foreign::local_info`) and the kernel's state dump
+/// cannot drift apart.
+pub(crate) fn effective_style(w: &Window) -> u32 {
+    w.style
+        | if w.visible { WS_VISIBLE } else { 0 }
+        | if w.disabled { WS_DISABLED } else { 0 }
+        | if w.zoomed { WS_MAXIMIZE } else { 0 }
+        | if w.iconic { WS_MINIMIZE } else { 0 }
 }
 
 /// gala's own invalidation: the repaint a window gets because it was
@@ -623,6 +686,7 @@ pub(crate) const NO_WINDOW: Window = Window {
     zoomed: false,
     restore: [0; 4],
     iconic: false,
+    restore_zoomed: false,
     popup: false,
     bar: 0,
     icon: 0,
@@ -1396,6 +1460,9 @@ pub extern "system" fn CreateWindowExW(
     } else {
         style
     };
+    // The bits Windows adds, drops and recomputes for itself, settled
+    // here because gala chooses the frame before WM_NCCREATE.
+    let (style, ex_style) = settled_styles(style, ex_style, true);
     if style & WS_CHILD != 0 {
         return crate::tree::create_child(
             ex_style,
@@ -1509,6 +1576,7 @@ pub extern "system" fn CreateWindowExW(
             zoomed: false,
             restore: [0; 4],
             iconic: false,
+            restore_zoomed: false,
             popup,
             bar,
             icon: 0,

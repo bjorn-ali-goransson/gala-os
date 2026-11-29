@@ -10072,6 +10072,33 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
   control type (Delphi's VCL) compare the procedure with their own
   before registering again. Classes are process-wide (32), keyed by name
   without the instance.
+- **The style bits the system decides** (`window::settled_styles`,
+  `window::effective_style`; measured over the system user32 by
+  `user32_test` `style_bits`): a window's style is not the one its
+  program asked for. A window that is not WS_CHILD always has
+  WS_CLIPSIBLINGS -- at creation and put back by every SetWindowLong of
+  the style; one that is neither WS_CHILD nor WS_POPUP gains WS_CAPTION,
+  but only at creation, so SetWindowLong can take it away again; and
+  WS_EX_WINDOWEDGE is never the caller's to give (asked for without being
+  earned, it is dropped): it is on exactly when the style has WS_DLGFRAME
+  or WS_THICKFRAME or the extended style has WS_EX_DLGMODALFRAME,
+  recomputed by every SetWindowLong of either, earned by child windows
+  the same way and not taken away by WS_EX_TOOLWINDOW. They are not
+  cosmetic: a program that reads GWL_EXSTYLE back and gives it to
+  AdjustWindowRectEx gets a different frame without WS_EX_WINDOWEDGE, and
+  Word reads both styles of its own windows. The four bits a window's
+  state owns (WS_VISIBLE, WS_DISABLED, WS_MAXIMIZE, WS_MINIMIZE) live in
+  the style GetWindowLong answers and not beside it, which one function
+  composes so that the local answer, the answer about another process's
+  window (`foreign::local_info`, `windows_across_test` `foreign_style`)
+  and the kernel's state dump cannot drift apart. A window is minimized
+  or maximized and never both: while it is iconic its style has
+  WS_MINIMIZE and not WS_MAXIMIZE and IsZoomed is false, and what
+  SW_RESTORE brings it back to waits in `restore_zoomed`, which
+  GetWindowPlacement reports as WPF_RESTORETOMAXIMIZED (set when the
+  window is maximized, dropped when a window that is not maximized is
+  minimized). Not done: SetWindowLong(GWL_STYLE) with WS_VISIBLE makes a
+  window visible on Windows, where gala drops the bit (ROADMAP OF).
 - **Effects and ownership** (`effects.rs`): SetLayeredWindowAttributes
   keeps a WS_EX_LAYERED window's key, alpha and flags for
   GetLayeredWindowAttributes (the desktop does not blend: recorded),

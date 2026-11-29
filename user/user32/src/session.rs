@@ -917,9 +917,14 @@ pub extern "system" fn GetWindowPlacement(hwnd: usize, placement: *mut u8) -> i3
     } else {
         1
     };
+    // WPF_RESTORETOMAXIMIZED (2): what SW_RESTORE would bring the window
+    // back to. Windows sets it when the window is maximized and drops it
+    // when a window that is not maximized is minimized
+    // (user32_test `style_bits`).
+    let flags = if super::window::window(hwnd).is_some_and(|w| w.restore_zoomed) { 2 } else { 0 };
     // SAFETY: the caller's 44-byte WINDOWPLACEMENT.
     unsafe {
-        placement.add(4).cast::<u32>().write_unaligned(0);
+        placement.add(4).cast::<u32>().write_unaligned(flags);
         placement.add(8).cast::<u32>().write_unaligned(show);
         core::ptr::write_bytes(placement.add(12), 0xff, 16); // -1, -1 positions
         placement.add(28).cast::<[i32; 4]>().write_unaligned(rect);

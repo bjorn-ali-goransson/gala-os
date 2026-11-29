@@ -1893,7 +1893,144 @@ static void winsta(void) {
     CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
 }
 
+/* The style bits Windows decides for itself, whatever the caller asked:
+ * a window that is not WS_CHILD always carries WS_CLIPSIBLINGS, one that
+ * is neither child nor popup gains WS_CAPTION at creation, and
+ * WS_EX_WINDOWEDGE is never the caller's -- it is computed from the
+ * frame the style asks for, dropped when asked for without being
+ * earned, and recomputed by every SetWindowLong of either style. And the
+ * four bits a window's state owns (WS_VISIBLE, WS_DISABLED,
+ * WS_MAXIMIZE, WS_MINIMIZE) are in the style GetWindowLong answers, not
+ * beside it. */
+static void style_bits(void) {
+    WNDCLASSW c;
+    HWND parent, h;
+    WINDOWPLACEMENT pl;
+    ZeroMemory(&c, sizeof c);
+    c.lpfnWndProc = DefWindowProcW;
+    c.hInstance = GetModuleHandleW(NULL);
+    c.lpszClassName = L"User32TestStyle";
+    CHECK(RegisterClassW(&c) != 0);
+    parent = CreateWindowExW(0, L"User32TestStyle", L"style parent", WS_OVERLAPPEDWINDOW, 0, 0, 600,
+                             400, NULL, NULL, c.hInstance, NULL);
+    CHECK(parent != NULL);
+
+    /* neither child nor popup: WS_CLIPSIBLINGS and a caption arrive
+       unasked, and the caption's WS_DLGFRAME earns WS_EX_WINDOWEDGE */
+    h = CreateWindowExW(0, L"User32TestStyle", L"s0", 0, 10, 10, 200, 150, NULL, NULL, c.hInstance,
+                        NULL);
+    CHECK(h != NULL);
+    CHECK(GetWindowLongW(h, GWL_STYLE) == (LONG)(WS_CLIPSIBLINGS | WS_CAPTION));
+    CHECK(GetWindowLongW(h, GWL_EXSTYLE) == (LONG)WS_EX_WINDOWEDGE);
+    DestroyWindow(h);
+
+    h = CreateWindowExW(0, L"User32TestStyle", L"s1", WS_OVERLAPPEDWINDOW, 10, 10, 200, 150, NULL,
+                        NULL, c.hInstance, NULL);
+    CHECK(GetWindowLongW(h, GWL_STYLE) == (LONG)(WS_OVERLAPPEDWINDOW | WS_CLIPSIBLINGS));
+    CHECK(GetWindowLongW(h, GWL_EXSTYLE) == (LONG)WS_EX_WINDOWEDGE);
+    DestroyWindow(h);
+
+    /* a popup keeps its own frame: no caption added, and no edge
+       without WS_DLGFRAME or WS_THICKFRAME */
+    h = CreateWindowExW(0, L"User32TestStyle", L"s2", WS_POPUP, 10, 10, 200, 150, NULL, NULL,
+                        c.hInstance, NULL);
+    CHECK(GetWindowLongW(h, GWL_STYLE) == (LONG)(WS_POPUP | WS_CLIPSIBLINGS));
+    CHECK(GetWindowLongW(h, GWL_EXSTYLE) == 0);
+    DestroyWindow(h);
+    h = CreateWindowExW(0, L"User32TestStyle", L"s3", WS_POPUP | WS_BORDER, 10, 10, 200, 150, NULL,
+                        NULL, c.hInstance, NULL);
+    CHECK(GetWindowLongW(h, GWL_STYLE) == (LONG)(WS_POPUP | WS_BORDER | WS_CLIPSIBLINGS));
+    CHECK(GetWindowLongW(h, GWL_EXSTYLE) == 0);
+    DestroyWindow(h);
+    h = CreateWindowExW(0, L"User32TestStyle", L"s4", WS_POPUP | WS_THICKFRAME, 10, 10, 200, 150,
+                        NULL, NULL, c.hInstance, NULL);
+    CHECK(GetWindowLongW(h, GWL_EXSTYLE) == (LONG)WS_EX_WINDOWEDGE);
+    DestroyWindow(h);
+
+    /* a child gains nothing, but earns the edge the same way */
+    h = CreateWindowExW(0, L"User32TestStyle", L"s5", WS_CHILD, 0, 0, 50, 50, parent, NULL,
+                        c.hInstance, NULL);
+    CHECK(GetWindowLongW(h, GWL_STYLE) == (LONG)WS_CHILD);
+    CHECK(GetWindowLongW(h, GWL_EXSTYLE) == 0);
+    DestroyWindow(h);
+    h = CreateWindowExW(0, L"User32TestStyle", L"s6", WS_CHILD | WS_DLGFRAME, 0, 0, 50, 50, parent,
+                        NULL, c.hInstance, NULL);
+    CHECK(GetWindowLongW(h, GWL_EXSTYLE) == (LONG)WS_EX_WINDOWEDGE);
+    DestroyWindow(h);
+    h = CreateWindowExW(WS_EX_DLGMODALFRAME, L"User32TestStyle", L"s7", WS_CHILD, 0, 0, 50, 50,
+                        parent, NULL, c.hInstance, NULL);
+    CHECK(GetWindowLongW(h, GWL_EXSTYLE) == (LONG)(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE));
+    DestroyWindow(h);
+    /* WS_EX_TOOLWINDOW does not take the edge away */
+    h = CreateWindowExW(WS_EX_TOOLWINDOW, L"User32TestStyle", L"s8", WS_POPUP | WS_CAPTION, 10, 10,
+                        200, 150, NULL, NULL, c.hInstance, NULL);
+    CHECK(GetWindowLongW(h, GWL_EXSTYLE) == (LONG)(WS_EX_TOOLWINDOW | WS_EX_WINDOWEDGE));
+    DestroyWindow(h);
+    /* asked for without being earned, the edge is dropped */
+    h = CreateWindowExW(WS_EX_WINDOWEDGE, L"User32TestStyle", L"s9", WS_POPUP, 10, 10, 200, 150,
+                        NULL, NULL, c.hInstance, NULL);
+    CHECK(GetWindowLongW(h, GWL_EXSTYLE) == 0);
+    DestroyWindow(h);
+
+    /* SetWindowLong: the clipping bit comes back, the caption does not,
+       and the edge follows the new frame */
+    h = CreateWindowExW(0, L"User32TestStyle", L"sA", WS_OVERLAPPEDWINDOW, 10, 10, 200, 150, NULL,
+                        NULL, c.hInstance, NULL);
+    SetWindowLongW(h, GWL_STYLE, (LONG)(WS_OVERLAPPEDWINDOW & ~(WS_CLIPSIBLINGS | WS_BORDER)));
+    CHECK(GetWindowLongW(h, GWL_STYLE)
+          == (LONG)((WS_OVERLAPPEDWINDOW & ~WS_BORDER) | WS_CLIPSIBLINGS));
+    CHECK(GetWindowLongW(h, GWL_EXSTYLE) == (LONG)WS_EX_WINDOWEDGE);
+    SetWindowLongW(h, GWL_STYLE, 0);
+    CHECK(GetWindowLongW(h, GWL_STYLE) == (LONG)WS_CLIPSIBLINGS);
+    CHECK(GetWindowLongW(h, GWL_EXSTYLE) == 0);
+    SetWindowLongW(h, GWL_STYLE, (LONG)(WS_POPUP | WS_THICKFRAME));
+    CHECK(GetWindowLongW(h, GWL_EXSTYLE) == (LONG)WS_EX_WINDOWEDGE);
+    SetWindowLongW(h, GWL_EXSTYLE, WS_EX_CLIENTEDGE);
+    CHECK(GetWindowLongW(h, GWL_EXSTYLE) == (LONG)(WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE));
+    SetWindowLongW(h, GWL_STYLE, (LONG)WS_POPUP);
+    CHECK(GetWindowLongW(h, GWL_EXSTYLE) == (LONG)WS_EX_CLIENTEDGE);
+    SetWindowLongW(h, GWL_EXSTYLE, WS_EX_WINDOWEDGE);
+    CHECK(GetWindowLongW(h, GWL_EXSTYLE) == 0);
+    DestroyWindow(h);
+
+    /* the four bits a window's state owns are in the style */
+    h = CreateWindowExW(0, L"User32TestStyle", L"sB", WS_OVERLAPPEDWINDOW, 10, 10, 200, 150, NULL,
+                        NULL, c.hInstance, NULL);
+    CHECK((GetWindowLongW(h, GWL_STYLE) & WS_VISIBLE) == 0 && !IsWindowVisible(h));
+    ShowWindow(h, SW_SHOW);
+    CHECK((GetWindowLongW(h, GWL_STYLE) & WS_VISIBLE) != 0 && IsWindowVisible(h));
+    EnableWindow(h, FALSE);
+    CHECK((GetWindowLongW(h, GWL_STYLE) & WS_DISABLED) != 0 && !IsWindowEnabled(h));
+    EnableWindow(h, TRUE);
+    CHECK((GetWindowLongW(h, GWL_STYLE) & WS_DISABLED) == 0);
+    ShowWindow(h, SW_MAXIMIZE);
+    CHECK((GetWindowLongW(h, GWL_STYLE) & WS_MAXIMIZE) != 0 && IsZoomed(h));
+    pl.length = sizeof pl;
+    CHECK(GetWindowPlacement(h, &pl) && pl.showCmd == SW_SHOWMAXIMIZED
+          && pl.flags == WPF_RESTORETOMAXIMIZED);
+    /* minimized: a window is minimized or maximized, never both -- it is
+       still visible, no longer maximized, and what it would come back to
+       is in the placement's flags, not in the style */
+    ShowWindow(h, SW_MINIMIZE);
+    CHECK((GetWindowLongW(h, GWL_STYLE) & WS_MINIMIZE) != 0 && IsIconic(h));
+    CHECK((GetWindowLongW(h, GWL_STYLE) & WS_VISIBLE) != 0);
+    CHECK((GetWindowLongW(h, GWL_STYLE) & WS_MAXIMIZE) == 0 && !IsZoomed(h));
+    pl.length = sizeof pl;
+    CHECK(GetWindowPlacement(h, &pl) && pl.showCmd == SW_SHOWMINIMIZED
+          && pl.flags == WPF_RESTORETOMAXIMIZED);
+    ShowWindow(h, SW_RESTORE);
+    CHECK((GetWindowLongW(h, GWL_STYLE) & WS_MAXIMIZE) != 0 && IsZoomed(h));
+    CHECK((GetWindowLongW(h, GWL_STYLE) & WS_MINIMIZE) == 0 && !IsIconic(h));
+    /* hidden: the maximized state is not about being on screen */
+    ShowWindow(h, SW_HIDE);
+    CHECK((GetWindowLongW(h, GWL_STYLE) & WS_VISIBLE) == 0);
+    CHECK((GetWindowLongW(h, GWL_STYLE) & WS_MAXIMIZE) != 0 && IsZoomed(h));
+    DestroyWindow(h);
+    DestroyWindow(parent);
+}
+
 int main(void) {
+    style_bits();
     bitmaps();
     wnet();
     item_ids();
