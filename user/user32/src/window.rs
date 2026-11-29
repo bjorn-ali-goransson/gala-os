@@ -252,6 +252,18 @@ pub(crate) struct Window {
     pub(crate) extra_len: u32,
     /// SetWindowContextHelpId's id (0: none).
     pub(crate) help_id: u32,
+    /// Being printed: PrintWindow has asked the window to paint and has
+    /// not had its answer yet (IsWindowRedirectedForPrint). It is the
+    /// window's own, not the thread's -- another window of the same
+    /// thread reads false while this one is printing -- and
+    /// PW_RENDERFULLCONTENT does not set it (user32_test
+    /// `print_window`).
+    pub(crate) printing: bool,
+    /// The DPI hosting behaviour the window's thread had when the window
+    /// was made, which it keeps for the rest of its life
+    /// (GetWindowDpiHostingBehavior; 0 DPI_HOSTING_BEHAVIOR_DEFAULT, 1
+    /// MIXED).
+    pub(crate) dpi_hosting: i32,
 }
 
 /// WM_NCCALCSIZE.
@@ -701,6 +713,8 @@ pub(crate) const NO_WINDOW: Window = Window {
     extra: core::ptr::null_mut(),
     extra_len: 0,
     help_id: 0,
+    printing: false,
+    dpi_hosting: 0,
 };
 const NO_MSG: Msg =
     Msg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, pt: [0; 2], private: 0 };
@@ -1538,6 +1552,9 @@ pub extern "system" fn CreateWindowExW(
             }
         }
     }
+    // Read before the window lock is taken: the hosting table has a
+    // lock of its own and the two are never held together.
+    let hosting = crate::dpi::thread_hosting();
     let created = with(|s| {
         let class = find_class(s, class)?;
         let i = s.windows.iter().position(|w| !w.used)?;
@@ -1590,6 +1607,8 @@ pub extern "system" fn CreateWindowExW(
             hidden_with_owner: false,
             extra: crate::extra::alloc(s.classes[class].window_extra),
             extra_len: s.classes[class].window_extra,
+            printing: false,
+            dpi_hosting: hosting,
         };
         if s.windows[i].extra.is_null() {
             s.windows[i].extra_len = 0;

@@ -237,6 +237,32 @@
  *   real process handle of the same process ERROR_INVALID_PARAMETER).
  *   The suppression cannot be read back. Office's shared runtime
  *   delay-loads this one, so an absent export ends the process.
+ * - PrintWindow: the window is asked to paint (WM_PAINT, whose
+ *   BeginPaint sends the WM_ERASEBKGND; never WM_PRINT or
+ *   WM_PRINTCLIENT) and the picture goes to the destination DC: the
+ *   whole window by default, the client area alone at the DC's origin
+ *   with PW_CLIENTONLY, and the compositor's own copy of the window
+ *   with PW_RENDERFULLCONTENT, which does not tell the window it is
+ *   being printed. Any other flag is ERROR_INVALID_PARAMETER with
+ *   nothing painted; a destination that is no DC still asks the window
+ *   to paint and still returns TRUE, leaving ERROR_INVALID_HANDLE; a
+ *   handle that is no window is FALSE with
+ *   ERROR_INVALID_WINDOW_HANDLE, which is looked at before the flags.
+ *   A child prints its own pixels, and a window that was never
+ *   shown is asked to paint but not to erase. user32's undocumented
+ *   IsWindowRedirectedForPrint (GetProcAddress only) answers TRUE for
+ *   the window being printed, inside that paint, and for no other
+ *   window, leaving the last error alone; a handle that is no window is
+ *   FALSE with ERROR_INVALID_WINDOW_HANDLE. Word's start-up dialog asks
+ *   it 26 times while it paints.
+ * - Set/GetThreadDpiHostingBehavior and GetWindowDpiHostingBehavior: a
+ *   thread starts at DPI_HOSTING_BEHAVIOR_DEFAULT; Set answers the
+ *   behaviour that was in force, and a value that is neither DEFAULT
+ *   nor MIXED is refused with DPI_HOSTING_BEHAVIOR_INVALID and
+ *   ERROR_INVALID_PARAMETER, the thread keeping what it had. A window
+ *   keeps the behaviour its thread had when it was created; a handle
+ *   that is no window is INVALID with ERROR_INVALID_PARAMETER, while
+ *   the desktop answers DEFAULT with the last error left alone.
  *
  * Prints "user32_test: ok" or exits with the number of the failing
  * check. */
@@ -2029,8 +2055,381 @@ static void style_bits(void) {
     DestroyWindow(parent);
 }
 
+/* PrintWindow, IsWindowRedirectedForPrint and the thread's DPI hosting
+   behaviour, measured on the pinned build before any of it was written:
+   the window being printed is asked to paint, with a WM_ERASEBKGND from
+   inside BeginPaint and nothing of PrintWindow's own -- no WM_PRINT, no
+   WM_PRINTCLIENT. IsWindowRedirectedForPrint is an undocumented export
+   (GetProcAddress only) that Word's start-up dialog asks 26 times while
+   it paints; it answers for the window being printed, inside that paint,
+   leaving the last error alone -- unless the handle is no window, which
+   is ERROR_INVALID_WINDOW_HANDLE. */
+static int (WINAPI *pw_is_redirected)(HWND);
+static int pw_erases, pw_paints, pw_ferase, pw_prints, pw_printclients;
+static int pw_red_self, pw_red_other; /* 1 true, -1 false, 0 never asked */
+static RECT pw_rect;
+static HWND pw_other;
+static HDC pw_mem;
+static HBITMAP pw_canvas, pw_old;
+static int pw_bw, pw_bh;
+
+static LRESULT CALLBACK pw_proc(HWND h, UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (msg == WM_PRINT)
+        pw_prints++;
+    if (msg == WM_PRINTCLIENT)
+        pw_printclients++;
+    if (msg == WM_ERASEBKGND) {
+        RECT r;
+        HBRUSH b = CreateSolidBrush(RGB(0, 0, 255));
+        pw_erases++;
+        GetClientRect(h, &r);
+        FillRect((HDC)wparam, &r, b);
+        DeleteObject(b);
+        return 1;
+    }
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        RECT fill = {4, 4, 20, 20};
+        HBRUSH b = CreateSolidBrush(RGB(255, 0, 0));
+        HDC dc;
+        pw_paints++;
+        if (pw_is_redirected) {
+            pw_red_self = pw_is_redirected(h) ? 1 : -1;
+            pw_red_other = pw_other ? (pw_is_redirected(pw_other) ? 1 : -1) : 0;
+        }
+        /* A child's square sits elsewhere, so a print taken at the wrong
+           offset cannot pass for the parent's. */
+        if ((GetWindowLongW(h, GWL_STYLE) & WS_CHILD) != 0) {
+            fill.left = fill.top = 24;
+            fill.right = fill.bottom = 40;
+        }
+        dc = BeginPaint(h, &ps);
+        pw_rect = ps.rcPaint;
+        pw_ferase = ps.fErase;
+        FillRect(dc, &fill, b);
+        DeleteObject(b);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wparam, lparam);
+}
+
+static void pw_reset(void) {
+    RECT all;
+    HBRUSH green = CreateSolidBrush(RGB(0, 255, 0));
+    pw_erases = pw_paints = pw_ferase = pw_prints = pw_printclients = 0;
+    pw_red_self = pw_red_other = 0;
+    pw_rect.left = pw_rect.top = pw_rect.right = pw_rect.bottom = -1;
+    all.left = all.top = 0;
+    all.right = pw_bw;
+    all.bottom = pw_bh;
+    FillRect(pw_mem, &all, green);
+    DeleteObject(green);
+}
+
+static COLORREF pw_px(int x, int y) {
+    return GetPixel(pw_mem, x, y);
+}
+
+static void print_window(void) {
+    WNDCLASSW cls;
+    HWND w, child, hidden;
+    HDC screen;
+    RECT wr, cr;
+    POINT origin;
+    MSG m;
+    DWORD err;
+    int rc, ox, oy, cw, ch, i;
+    /* every other flag, and the top bit a caller might stumble on */
+    static const UINT refused[] = {4, 5, 8, 0x40000000};
+
+    pw_is_redirected =
+        (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "IsWindowRedirectedForPrint");
+    CHECK(pw_is_redirected != NULL);
+
+    ZeroMemory(&cls, sizeof cls);
+    cls.lpfnWndProc = pw_proc;
+    cls.hInstance = GetModuleHandleW(NULL);
+    cls.lpszClassName = L"User32TestPrint";
+    CHECK(RegisterClassW(&cls) != 0);
+    w = CreateWindowExW(0, L"User32TestPrint", L"print", WS_OVERLAPPEDWINDOW, 50, 50, 200, 150,
+                        NULL, NULL, cls.hInstance, NULL);
+    CHECK(w != NULL);
+    pw_other = CreateWindowExW(0, L"User32TestPrint", L"other", WS_OVERLAPPEDWINDOW, 300, 50, 200,
+                               150, NULL, NULL, cls.hInstance, NULL);
+    CHECK(pw_other != NULL);
+    ShowWindow(w, SW_SHOW);
+    ShowWindow(pw_other, SW_SHOW);
+    UpdateWindow(w);
+    UpdateWindow(pw_other);
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE))
+        DispatchMessageW(&m);
+
+    /* The destination is as large as the whole window, and every
+       assertion below is computed from the window's own measurements:
+       how much frame a window has is the system's. */
+    GetWindowRect(w, &wr);
+    GetClientRect(w, &cr);
+    origin.x = origin.y = 0;
+    ClientToScreen(w, &origin);
+    pw_bw = wr.right - wr.left;
+    pw_bh = wr.bottom - wr.top;
+    cw = cr.right;
+    ch = cr.bottom;
+    ox = origin.x - wr.left;
+    oy = origin.y - wr.top;
+    CHECK(cw > 32 && ch > 32 && ox >= 0 && oy >= 0);
+    screen = GetDC(NULL);
+    CHECK(screen != NULL);
+    pw_mem = CreateCompatibleDC(screen);
+    pw_canvas = CreateCompatibleBitmap(screen, pw_bw, pw_bh);
+    ReleaseDC(NULL, screen);
+    CHECK(pw_mem != NULL && pw_canvas != NULL);
+    pw_old = SelectObject(pw_mem, pw_canvas);
+
+    /* 1. the whole window: one paint, whose erase is the window's own */
+    pw_reset();
+    SetLastError(0xdeadbeef);
+    rc = PrintWindow(w, pw_mem, 0);
+    err = GetLastError();
+    CHECK(rc != 0);
+    CHECK(err == 0);
+    CHECK(pw_paints == 1 && pw_erases == 1);
+    CHECK(pw_prints == 0 && pw_printclients == 0);
+    /* the whole client area is owed, and BeginPaint erased it already */
+    CHECK(pw_rect.left == 0 && pw_rect.top == 0 && pw_rect.right == cw && pw_rect.bottom == ch);
+    CHECK(pw_ferase == 0);
+    /* the client area lands where it sits inside the window */
+    CHECK(pw_px(ox + 1, oy + 1) == RGB(0, 0, 255));
+    CHECK(pw_px(ox + 10, oy + 10) == RGB(255, 0, 0));
+    CHECK(pw_px(ox + cw - 1, oy + ch - 1) == RGB(0, 0, 255));
+    /* and the window is left owing nothing */
+    CHECK(GetUpdateRect(w, &cr, FALSE) == 0);
+
+    /* 2. PW_CLIENTONLY: the client area at the destination's origin, and
+          nothing outside it touched */
+    pw_reset();
+    SetLastError(0xdeadbeef);
+    rc = PrintWindow(w, pw_mem, PW_CLIENTONLY);
+    err = GetLastError();
+    CHECK(rc != 0 && err == 0);
+    CHECK(pw_paints == 1 && pw_erases == 1);
+    CHECK(pw_px(1, 1) == RGB(0, 0, 255));
+    CHECK(pw_px(10, 10) == RGB(255, 0, 0));
+    CHECK(pw_px(cw - 1, ch - 1) == RGB(0, 0, 255));
+    CHECK(pw_px(pw_bw - 1, pw_bh - 1) == RGB(0, 255, 0));
+
+    /* 3. PW_RENDERFULLCONTENT: the window is asked to paint just the
+          same, but it is not told it is being printed, and the last
+          error is left alone. What the destination gets comes from the
+          compositor's copy of the window on Windows, so no pixel here is
+          the window's own. */
+    pw_reset();
+    SetLastError(0xdeadbeef);
+    rc = PrintWindow(w, pw_mem, PW_RENDERFULLCONTENT);
+    err = GetLastError();
+    CHECK(rc != 0 && err == 0xdeadbeef);
+    CHECK(pw_paints == 1 && pw_erases == 1);
+    CHECK(pw_red_self == -1);
+
+    /* 4. both: PW_CLIENTONLY still decides the geometry */
+    pw_reset();
+    SetLastError(0xdeadbeef);
+    rc = PrintWindow(w, pw_mem, PW_CLIENTONLY | PW_RENDERFULLCONTENT);
+    err = GetLastError();
+    CHECK(rc != 0 && err == 0xdeadbeef);
+    CHECK(pw_paints == 1 && pw_red_self == -1);
+
+    /* 5. any other flag: refused, nothing painted, nothing written */
+    for (i = 0; i < (int)(sizeof refused / sizeof refused[0]); i++) {
+        pw_reset();
+        SetLastError(0xdeadbeef);
+        rc = PrintWindow(w, pw_mem, refused[i]);
+        err = GetLastError();
+        CHECK(rc == 0);
+        CHECK(err == ERROR_INVALID_PARAMETER);
+        CHECK(pw_paints == 0 && pw_erases == 0);
+        CHECK(pw_px(ox + 10, oy + 10) == RGB(0, 255, 0));
+    }
+
+    /* 6. the redirect flag is the printing window's, not the thread's */
+    pw_reset();
+    rc = PrintWindow(w, pw_mem, 0);
+    CHECK(rc != 0);
+    CHECK(pw_red_self == 1);
+    CHECK(pw_red_other == -1);
+
+    /* 7. outside a print nothing is redirected: a window is answered
+          with the last error left alone, a handle that is no window
+          with ERROR_INVALID_WINDOW_HANDLE */
+    SetLastError(0xdeadbeef);
+    CHECK(pw_is_redirected(w) == 0);
+    CHECK(GetLastError() == 0xdeadbeef);
+    SetLastError(0xdeadbeef);
+    CHECK(pw_is_redirected(GetDesktopWindow()) == 0);
+    CHECK(GetLastError() == 0xdeadbeef);
+    SetLastError(0xdeadbeef);
+    CHECK(pw_is_redirected(NULL) == 0);
+    CHECK(GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(pw_is_redirected((HWND)(ULONG_PTR)0x1234) == 0);
+    CHECK(GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+
+    /* 8. a destination that is no DC: the window is asked to paint all
+          the same and the call still says it printed, with
+          ERROR_INVALID_HANDLE left behind */
+    pw_reset();
+    SetLastError(0xdeadbeef);
+    rc = PrintWindow(w, NULL, 0);
+    err = GetLastError();
+    CHECK(rc != 0 && err == ERROR_INVALID_HANDLE);
+    CHECK(pw_paints == 1 && pw_erases == 1);
+    pw_reset();
+    SetLastError(0xdeadbeef);
+    rc = PrintWindow(w, (HDC)(ULONG_PTR)0x1234, 0);
+    err = GetLastError();
+    CHECK(rc != 0 && err == ERROR_INVALID_HANDLE);
+    CHECK(pw_paints == 1);
+
+    /* 9. a handle that is no window: nothing painted,
+          ERROR_INVALID_WINDOW_HANDLE, and it is the handle that is
+          looked at first -- a flag that would be refused does not get
+          the chance */
+    pw_reset();
+    SetLastError(0xdeadbeef);
+    rc = PrintWindow((HWND)(ULONG_PTR)0x1234, pw_mem, 0);
+    err = GetLastError();
+    CHECK(rc == 0 && err == ERROR_INVALID_WINDOW_HANDLE);
+    SetLastError(0xdeadbeef);
+    rc = PrintWindow(NULL, pw_mem, 0);
+    err = GetLastError();
+    CHECK(rc == 0 && err == ERROR_INVALID_WINDOW_HANDLE);
+    SetLastError(0xdeadbeef);
+    rc = PrintWindow((HWND)(ULONG_PTR)0x1234, pw_mem, 4);
+    err = GetLastError();
+    CHECK(rc == 0 && err == ERROR_INVALID_WINDOW_HANDLE);
+    CHECK(pw_paints == 0);
+
+    /* 10. a child window prints its own pixels, at the destination's
+           origin and nowhere else */
+    child = CreateWindowExW(0, L"User32TestPrint", L"kid", WS_CHILD | WS_VISIBLE, 30, 20, 50, 50, w,
+                            (HMENU)(ULONG_PTR)7, cls.hInstance, NULL);
+    CHECK(child != NULL);
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE))
+        DispatchMessageW(&m);
+    pw_reset();
+    rc = PrintWindow(child, pw_mem, PW_CLIENTONLY);
+    CHECK(rc != 0);
+    CHECK(pw_paints == 1);
+    CHECK(pw_px(1, 1) == RGB(0, 0, 255));
+    CHECK(pw_px(25, 25) == RGB(255, 0, 0));
+    CHECK(pw_px(10, 10) == RGB(0, 0, 255)); /* not the parent's square */
+    CHECK(pw_px(45, 45) == RGB(0, 0, 255));
+    CHECK(pw_px(60, 60) == RGB(0, 255, 0)); /* and nothing past the child */
+
+    /* 11. a window that was never shown is asked to paint, but not to
+           erase */
+    hidden = CreateWindowExW(0, L"User32TestPrint", L"hidden", WS_OVERLAPPEDWINDOW, 0, 0, 120, 90,
+                             NULL, NULL, cls.hInstance, NULL);
+    CHECK(hidden != NULL);
+    pw_reset();
+    rc = PrintWindow(hidden, pw_mem, 0);
+    CHECK(rc != 0);
+    CHECK(pw_paints == 1 && pw_erases == 0);
+
+    SelectObject(pw_mem, pw_old);
+    DeleteObject(pw_canvas);
+    DeleteDC(pw_mem);
+    pw_mem = NULL;
+    DestroyWindow(child);
+    DestroyWindow(hidden);
+    DestroyWindow(w);
+    DestroyWindow(pw_other);
+    pw_other = NULL;
+}
+
+/* The DPI hosting behaviour a thread sets and a window keeps: Office's
+   shared runtime asks for the mixed one before it makes its windows. */
+static void dpi_hosting(void) {
+    WNDCLASSW cls;
+    HWND before, after;
+    DPI_HOSTING_BEHAVIOR prev;
+    DWORD err;
+
+    ZeroMemory(&cls, sizeof cls);
+    cls.lpfnWndProc = DefWindowProcW;
+    cls.hInstance = GetModuleHandleW(NULL);
+    cls.lpszClassName = L"User32TestHosting";
+    CHECK(RegisterClassW(&cls) != 0);
+    before = CreateWindowExW(0, L"User32TestHosting", L"before", WS_OVERLAPPEDWINDOW, 0, 0, 80, 60,
+                             NULL, NULL, cls.hInstance, NULL);
+    CHECK(before != NULL);
+
+    /* a thread starts at DEFAULT, and Set answers what was in force */
+    CHECK(GetThreadDpiHostingBehavior() == DPI_HOSTING_BEHAVIOR_DEFAULT);
+    SetLastError(0xdeadbeef);
+    prev = SetThreadDpiHostingBehavior(DPI_HOSTING_BEHAVIOR_MIXED);
+    err = GetLastError();
+    CHECK(prev == DPI_HOSTING_BEHAVIOR_DEFAULT);
+    CHECK(err == 0xdeadbeef);
+    CHECK(GetThreadDpiHostingBehavior() == DPI_HOSTING_BEHAVIOR_MIXED);
+
+    /* neither of the two: INVALID, ERROR_INVALID_PARAMETER, and the
+       thread keeps the behaviour it had */
+    SetLastError(0xdeadbeef);
+    prev = SetThreadDpiHostingBehavior((DPI_HOSTING_BEHAVIOR)2);
+    err = GetLastError();
+    CHECK(prev == DPI_HOSTING_BEHAVIOR_INVALID);
+    CHECK(err == ERROR_INVALID_PARAMETER);
+    CHECK(GetThreadDpiHostingBehavior() == DPI_HOSTING_BEHAVIOR_MIXED);
+    SetLastError(0xdeadbeef);
+    prev = SetThreadDpiHostingBehavior(DPI_HOSTING_BEHAVIOR_INVALID);
+    err = GetLastError();
+    CHECK(prev == DPI_HOSTING_BEHAVIOR_INVALID);
+    CHECK(err == ERROR_INVALID_PARAMETER);
+    CHECK(GetThreadDpiHostingBehavior() == DPI_HOSTING_BEHAVIOR_MIXED);
+
+    /* a window keeps the behaviour its thread had when it was made */
+    after = CreateWindowExW(0, L"User32TestHosting", L"after", WS_OVERLAPPEDWINDOW, 0, 0, 80, 60,
+                            NULL, NULL, cls.hInstance, NULL);
+    CHECK(after != NULL);
+    CHECK(GetWindowDpiHostingBehavior(before) == DPI_HOSTING_BEHAVIOR_DEFAULT);
+    CHECK(GetWindowDpiHostingBehavior(after) == DPI_HOSTING_BEHAVIOR_MIXED);
+
+    /* and keeps it after the thread goes back */
+    prev = SetThreadDpiHostingBehavior(DPI_HOSTING_BEHAVIOR_DEFAULT);
+    CHECK(prev == DPI_HOSTING_BEHAVIOR_MIXED);
+    CHECK(GetThreadDpiHostingBehavior() == DPI_HOSTING_BEHAVIOR_DEFAULT);
+    CHECK(GetWindowDpiHostingBehavior(after) == DPI_HOSTING_BEHAVIOR_MIXED);
+
+    /* a handle that is no window is refused with
+       ERROR_INVALID_PARAMETER, not the window-handle error; the desktop
+       is a window and answers DEFAULT with the last error left alone */
+    SetLastError(0xdeadbeef);
+    prev = GetWindowDpiHostingBehavior(NULL);
+    err = GetLastError();
+    CHECK(prev == DPI_HOSTING_BEHAVIOR_INVALID);
+    CHECK(err == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    prev = GetWindowDpiHostingBehavior((HWND)(ULONG_PTR)0x1234);
+    err = GetLastError();
+    CHECK(prev == DPI_HOSTING_BEHAVIOR_INVALID);
+    CHECK(err == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    prev = GetWindowDpiHostingBehavior(GetDesktopWindow());
+    err = GetLastError();
+    CHECK(prev == DPI_HOSTING_BEHAVIOR_DEFAULT);
+    CHECK(err == 0xdeadbeef);
+
+    DestroyWindow(before);
+    DestroyWindow(after);
+}
+
+
 int main(void) {
     style_bits();
+    print_window();
+    dpi_hosting();
     bitmaps();
     wnet();
     item_ids();

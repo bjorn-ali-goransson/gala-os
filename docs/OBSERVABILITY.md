@@ -697,6 +697,25 @@ took.
   message wait the process makes, because the kernel's latch is set once
   and never cleared (ARCHITECTURE "Windows across processes: input
   idleness"). Scenarios `waitidle_test`, `wow64_waitidle_test`.
+  Printing a window (user32): the frame rows a gala window has no pixels
+  for are `user32.dll!PrintWindow(frame not covered)`, "unsupported",
+  with the border in the detail's high word and the caption and menu
+  rows in its low one, so the row says how much of the destination kept
+  what it had; the desktop and another process's window are
+  `user32.dll!PrintWindow(not this process's window)` with the handle as
+  the detail, for the one print gala refuses outright; and a print with
+  no gdi32 loaded to copy with is `user32.dll!PrintWindow(no gdi32)`.
+  Each is a picture the caller asked for and did not get while the call
+  said TRUE and the window painted, which nothing else in a run records
+  -- the caller has no way to tell a window that painted nothing from
+  one whose pixels never arrived. Scenario `user32_test` `print_window`;
+  ARCHITECTURE "user32".
+  DPI hosting behaviour (user32): a thread past the 32 the table holds
+  is `user32.dll: thread DPI hosting behaviours full`, "unsupported",
+  with the thread's id as the detail, because that thread and every
+  window it makes stay at DPI_HOSTING_BEHAVIOR_DEFAULT while the program
+  believes it asked for MIXED and reads the stamp back to check.
+  Scenario `user32_test` `dpi_hosting`; ARCHITECTURE "user32".
   Credentials (advapi32): `advapi32.dll!CredEnumerateW(no credential
   store)`, "unsupported", for a search gala has no store to answer.
   The detail carries the flags in its high word and the filter's length

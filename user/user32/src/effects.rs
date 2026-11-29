@@ -11,10 +11,15 @@
 //! kept until destroyed; gala never shuts down under a program, so no one
 //! is shown it); GetLastActivePopup (the owned popup activated last, which
 //! `window::activate` records with its owner) and ShowOwnedPopups.
+//!
+//! And PrintWindow with IsWindowRedirectedForPrint, the pair Word's
+//! start-up dialog paints through: the window is asked to paint and its
+//! picture is copied into the caller's device context, which the window
+//! can tell it is being asked for.
 
 use crate::window::{
-    Handle, Hwnd, ShowWindow, WS_EX_LAYERED, index_of, me, reached, set_last_error, unsupported,
-    window, with,
+    Handle, Hwnd, IsWindow, SendMessageW, ShowWindow, WS_EX_LAYERED, index_of, me, reached,
+    set_last_error, unsupported, window, with,
 };
 use alloc::vec::Vec;
 
@@ -526,4 +531,169 @@ pub extern "system" fn ShowOwnedPopups(hwnd: Hwnd, show: i32) -> i32 {
         ShowWindow(p, if show != 0 { SW_SHOWNA } else { SW_HIDE });
     }
     1
+}
+
+// ---- PrintWindow: the window asked to paint, somewhere else ----
+
+const PW_CLIENTONLY: u32 = 1;
+const PW_RENDERFULLCONTENT: u32 = 2;
+const ERROR_INVALID_HANDLE: u32 = 6;
+const WM_PAINT: u32 = 0x000f;
+
+/// The window's own pixels into the caller's device context: `at` is
+/// where its client area lands there. A top-level window's pixels are
+/// its own buffer; a child has none of its own, so they come out of the
+/// top-level window's buffer at the child's offset, clipped to the part
+/// the child actually shows in (`tree::placement`).
+fn print_pixels(hwnd: Hwnd, dst: Handle, at: (i32, i32)) {
+    let Some(g) = crate::window::gdi() else {
+        // No gdi32 to copy with: the destination keeps what it had, and
+        // this row says why rather than leaving the caller to wonder.
+        unsupported(b"user32.dll!PrintWindow(no gdi32)", 0);
+        return;
+    };
+    let Some(w) = window(hwnd) else { return };
+    let (root, origin, visible) = if w.parent == 0 {
+        (w, (0, 0), [0, 0, w.cw, w.ch])
+    } else {
+        match crate::tree::placement(hwnd) {
+            Some(p) => p,
+            None => return,
+        }
+    };
+    if root.pixels.is_null() {
+        return;
+    }
+    let (cx, cy) = (visible[0], visible[1]);
+    let (cw, ch) = (visible[2] - visible[0], visible[3] - visible[1]);
+    if cw <= 0 || ch <= 0 {
+        return;
+    }
+    let (bw, bh) = crate::window::buffer_size(&root);
+    let src = crate::window::surface_dc(root.pixels, bw, bh, bw);
+    if src.is_null() {
+        return;
+    }
+    (g.bit_blt)(dst, at.0 + cx - origin.0, at.1 + cy - origin.1, cw, ch, src, cx, cy, SRCCOPY);
+    crate::window::free_surface_dc(src);
+}
+
+/// PrintWindow(hwnd, hdcBlt, nFlags): the window is asked to paint and
+/// its picture is copied into the caller's device context.
+///
+/// Measured over the system user32 (`user/user32_test` `print_window`
+/// asserts every line of this): the only message the window gets is
+/// WM_PAINT -- no WM_PRINT, no WM_PRINTCLIENT -- with the whole client
+/// area owed, and the erase is the window's own (BeginPaint sends
+/// WM_ERASEBKGND, so fErase is FALSE); afterwards the window owes
+/// nothing. Flags 0 takes the whole window, the client area landing
+/// inside the frame; PW_CLIENTONLY takes the client area alone, at the
+/// destination's origin, and decides the geometry even when
+/// PW_RENDERFULLCONTENT is asked for with it. Any other bit is FALSE
+/// with ERROR_INVALID_PARAMETER and nothing painted. A handle that is no
+/// window is FALSE with ERROR_INVALID_WINDOW_HANDLE, and the handle is
+/// looked at before the flags; a destination that is no device context
+/// paints the window all the same and still says TRUE, leaving
+/// ERROR_INVALID_HANDLE behind. A window that was never shown is asked
+/// to paint but not to erase, which is why the erase here is the
+/// window's visibility and not simply TRUE.
+///
+/// Two things are gala's, and said out loud (ARCHITECTURE "user32"):
+///
+/// - the paint goes into the window's own buffer, so printing a window
+///   that is on screen redraws it there too. Windows paints into a
+///   redirection surface of its own, which gala has nothing to stand in
+///   for; a program that prints a window it is showing sees its own
+///   drawing appear, which is what it would have drawn anyway.
+/// - PW_RENDERFULLCONTENT is the plain print. On Windows it reads the
+///   compositor's copy, so a window with Direct3D content in it comes
+///   out whole; a gala window's buffer already holds everything the
+///   window ever presented, so there is nothing else to read. What the
+///   flag does change is kept: the window is not told it is being
+///   printed, and the last error is left alone.
+#[unsafe(no_mangle)]
+pub extern "system" fn PrintWindow(hwnd: Hwnd, dst: Handle, flags: u32) -> i32 {
+    let (Some(i), Some(w)) = (index_of(hwnd), window(hwnd)) else {
+        if IsWindow(hwnd) != 0 {
+            // The desktop, or another process's window: its pixels are
+            // not this user32's to ask for a paint. Windows prints both.
+            unsupported(b"user32.dll!PrintWindow(not this process's window)", hwnd as u64);
+            return 0;
+        }
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    };
+    if flags & !(PW_CLIENTONLY | PW_RENDERFULLCONTENT) != 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let told = flags & PW_RENDERFULLCONTENT == 0;
+    with(|s| {
+        let w = &mut s.windows[i];
+        w.invalid = true;
+        w.erase = w.visible;
+        w.printing = told;
+    });
+    SendMessageW(hwnd, WM_PAINT, 0, 0);
+    with(|s| s.windows[i].printing = false);
+    // The destination is looked at only now: the paint happens either
+    // way, and a destination that is no DC is the caller's mistake to
+    // read out of the last error, not a failure of the call.
+    let usable = crate::window::gdi().is_some_and(|g| {
+        let kind = (g.object_type)(dst);
+        kind == OBJ_DC || kind == OBJ_MEMDC
+    });
+    if !usable {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 1;
+    }
+    // Where the client area lands: at the destination's origin for
+    // PW_CLIENTONLY and for a child (all client area), inside the frame
+    // for a whole top-level window.
+    let at = if flags & PW_CLIENTONLY != 0 || w.parent != 0 {
+        (0, 0)
+    } else {
+        let (b, top) = crate::window::frame(&w);
+        if b != 0 || top != 0 {
+            // On Windows the destination gets the frame's pixels too; a
+            // gala window's buffer is its client area, so there are
+            // none to copy and the destination keeps what it had around
+            // the client area (`carry` says the same of a layered
+            // window's picture).
+            unsupported(
+                b"user32.dll!PrintWindow(frame not covered)",
+                ((b as u64) << 16) | top as u64,
+            );
+        }
+        (b, top)
+    };
+    print_pixels(hwnd, dst, at);
+    if told {
+        set_last_error(0);
+    }
+    1
+}
+
+/// IsWindowRedirectedForPrint(hwnd): whether this window is the one
+/// PrintWindow is printing, asked from inside the paint it caused. An
+/// undocumented export, which is why there is no import library entry
+/// for it anywhere -- a caller finds it with GetProcAddress, and Word's
+/// start-up dialog asks it 26 times while it paints.
+///
+/// It is the window's, not the thread's: another window of the same
+/// thread reads FALSE while this one is printing, and so does the window
+/// itself under PW_RENDERFULLCONTENT (user32_test `print_window`). The
+/// last error is left alone for a window and set to
+/// ERROR_INVALID_WINDOW_HANDLE for a handle that is not one.
+#[unsafe(no_mangle)]
+pub extern "system" fn IsWindowRedirectedForPrint(hwnd: Hwnd) -> i32 {
+    if let Some(w) = window(hwnd) {
+        return i32::from(w.printing);
+    }
+    if IsWindow(hwnd) == 0 {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+    }
+    // The desktop, and another process's window: gala never prints one
+    // (PrintWindow records a row saying so), so neither is redirected.
+    0
 }

@@ -693,7 +693,8 @@ pub extern "system" fn UnregisterClassA(name: *const u8, instance: usize) -> i32
     super::window::UnregisterClassW(wide_name(name, &mut c), instance)
 }
 
-// ---- Layered windows, regions, printing, input injection -------------------
+// ---- Layered windows, regions, input injection -----------------------------
+// (PrintWindow and IsWindowRedirectedForPrint: crate::effects)
 
 /// GetWindowRgn / GetWindowRgnBox: windows have no region on gala (ERROR,
 /// 0).
@@ -704,13 +705,6 @@ pub extern "system" fn GetWindowRgn(_hwnd: usize, _rgn: usize) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn GetWindowRgnBox(_hwnd: usize, _rect: *mut i32) -> i32 {
-    0
-}
-
-/// PrintWindow: not supported yet (reported; FALSE).
-#[unsafe(no_mangle)]
-pub extern "system" fn PrintWindow(_hwnd: usize, _dc: usize, _flags: u32) -> i32 {
-    super::window::unsupported(b"user32.dll!PrintWindow", 0);
     0
 }
 

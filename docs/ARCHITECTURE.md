@@ -10134,6 +10134,68 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
   popup `window::activate` recorded with its owner, while it is there
   and shown; ShowOwnedPopups hides the shown owned popups and shows the
   ones it hid; DisableProcessWindowsGhosting does nothing (no ghosts).
+- **Printing a window** (`effects.rs`): PrintWindow asks the window to
+  paint and copies its picture into the caller's device context -- the
+  pair Word's start-up dialog paints through, with user32's
+  undocumented IsWindowRedirectedForPrint (no import library names it:
+  a caller finds it with GetProcAddress) answering TRUE for the window
+  being printed, inside that paint, and for no other window. The flag
+  is the window's, not the thread's (`Window::printing`), and
+  PW_RENDERFULLCONTENT does not set it. The whole measured contract is
+  in the function's doc comment and asserted line by line by
+  `user32_test` `print_window`: the only message the window gets is
+  WM_PAINT, never WM_PRINT or WM_PRINTCLIENT, with the whole client
+  area owed and the erase the window's own (BeginPaint sends the
+  WM_ERASEBKGND, so fErase is FALSE), and afterwards the window owes
+  nothing; flags 0 lands the client area inside the frame and
+  PW_CLIENTONLY at the destination's origin, deciding the geometry even
+  when PW_RENDERFULLCONTENT is asked for with it; any other bit is
+  FALSE with ERROR_INVALID_PARAMETER and nothing painted; a handle that
+  is no window is FALSE with ERROR_INVALID_WINDOW_HANDLE, looked at
+  before the flags; a destination that is no DC paints the window all
+  the same and still returns TRUE, leaving ERROR_INVALID_HANDLE; and a
+  window that was never shown is asked to paint but not to erase, which
+  is why gala's erase here is the window's visibility rather than
+  simply true. Two things are gala's, for want of a redirection
+  surface: **the paint goes into the window's own buffer**, so printing
+  a window that is on screen redraws it there as well (on Windows the
+  program's drawing goes to a surface of its own and the screen is
+  untouched; what a gala program sees appear is what it drew itself),
+  and **PW_RENDERFULLCONTENT is the plain print**, because a gala
+  window's buffer already holds everything the window ever presented,
+  while on Windows the flag exists to read the compositor's copy and so
+  catch Direct3D content the window never painted. A top-level window
+  printed whole records that its frame rows were not covered
+  (`user32.dll!PrintWindow(frame not covered)`), the same gap
+  `UpdateLayeredWindow` records and for the same reason; the desktop
+  and another process's window record
+  `user32.dll!PrintWindow(not this process's window)` and return FALSE,
+  since their pixels are not this user32's to ask a paint of. A child
+  window has no buffer of its own, so its picture is copied out of the
+  top-level window's at the child's offset, clipped to the part the
+  child shows in (`tree::placement`).
+- **DPI hosting behaviour** (`dpi.rs`): Set/GetThreadDpiHostingBehavior
+  keep a thread's choice in a 32-row table with a lock of its own, and
+  every window the thread then makes is stamped with it for life
+  (`Window::dpi_hosting`, read by GetWindowDpiHostingBehavior). It
+  changes nothing of what a window is shown at -- gala's screen is one
+  scale, so there is no mixing to allow -- but Office's shared runtime
+  asks for DPI_HOSTING_BEHAVIOR_MIXED before it makes its windows and
+  reads back what each window got. Measured and asserted by
+  `user32_test` `dpi_hosting`: a thread starts at DEFAULT, Set answers
+  the behaviour that was in force, a value that is neither DEFAULT nor
+  MIXED is DPI_HOSTING_BEHAVIOR_INVALID with ERROR_INVALID_PARAMETER
+  and leaves the thread as it was, a window keeps what its thread had
+  when it was made even after the thread goes back, a handle that is no
+  window is INVALID with ERROR_INVALID_PARAMETER, and the desktop
+  answers DEFAULT with the last error left alone. Invariant: the
+  hosting lock and the window lock are never held together -- a window
+  is stamped with `dpi::thread_hosting()` read *before* the window lock
+  is taken (`window::create_window`, `tree::create_child`), and
+  GetWindowDpiHostingBehavior reads the stamp instead of asking the
+  table. **Limit**: past 32 threads a thread stays at DEFAULT and so do
+  its windows, recorded as
+  `user32.dll: thread DPI hosting behaviours full` with the thread's id.
 - **Touch** (`window.rs`): gala has no touch input, so no WM_GESTURE and
   no WM_TOUCHHITTESTING is ever sent; what a program calls to arrange
   them only answers. RegisterTouchHitTestingWindow, which MSO's UI
