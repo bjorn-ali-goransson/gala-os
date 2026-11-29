@@ -1206,12 +1206,22 @@ a new line, since QEMU's end can cut the guest's last one off):
    `threadpool worker (pool N)`, `threadpool timers`, `threadpool
    waits`; also in triage and, from the `thread name`
    event, in `cargo xtask profile`'s threads),
-   system call and wait object (with `session N personality nt (name)`; for a WOW64
+   system call and the objects it waits for (with `session N personality nt (name)`; for a WOW64
    thread also the 32-bit code that made the call, from its CPU area:
    `called from 32-bit code: eip=... esp=...`; for a 64-bit one the
    caller of the system call stub, the return address on top of its user
    stack: `called from 0x... (kernel32.dll+0x...)`, which names the lock
-   or wait a hang sits in; for a keyed-event wait, what critical sections,
+   or wait a hang sits in; for a wait on several objects
+   (`NtWaitForMultipleObjects`), whether it waits for all of them or any
+   one of them, whether it is alertable, and then every object by kind
+   and signal state, as a wait on one is -- the handles are in an array
+   the call points at and its first argument is their count and not a
+   handle, and a thread parked for ever in such a wait (Word's main
+   thread, waiting on a dialog of its own) is told from one making
+   progress by what it waits for and nothing else
+   (`statedump_test`'s sixth thread; a count
+   past the 64 objects a wait may name says so and the first 64 follow,
+   a greater number not being the call's); for a keyed-event wait, what critical sections,
    SRW locks, condition variables and WaitOnAddress sleep on, the key, the
    value there and who is queued for it: `key 0x... (value there 0x...);
    queued for it: (waiters, releasers, all entries) Some((1, 0, 1))`, so a
@@ -1294,7 +1304,13 @@ a new line, since QEMU's end can cut the guest's last one off):
    session's line `input queue` says which window holds the desktop's
    popup grab), the statistics,
    each session's
-   windows (`statedump: session N: ... windows ...`) and what each one
+   windows -- every one it holds, children and all, up to 128 and then a
+   line for how many more (`statedump: session N window 0x... pid ...
+   tid ... class ... text ... rect ... flags ... parent 0x... owner
+   0x... id 0x...`), with what each hangs from and a child's control id:
+   a dialog's own store is often blank and its words are in its
+   children, so the top-level windows alone say nothing about what a
+   program is showing -- and what each one
    looks like ("Window pictures") and window stations
    (`statedump: session N window stations: WinSta0 ...`; a used
    clipboard: `statedump: session N WinSta0 clipboard: sequence S, open
@@ -1341,7 +1357,9 @@ tells a reader the bytes came out the way the program painted them and
 that the window drew at all -- one that never did is one colour.
 
 A window with no picture says so in the same place and for which of the
-reasons there are: it keeps no pixels of its own, its process has gone,
+reasons there are: it keeps no pixels of its own (most children paint
+into their parent's surface and registered none, and the dump asks after
+every window a session holds), its process has gone,
 nothing in that process maps the section any more, a size no window
 has, no memory, the read stopped at an address (pages freed under the
 window), or past what one dump copies (16 MiB over all windows, oldest
@@ -1354,7 +1372,10 @@ may be wedged, and every run that fails on its limit leaves its
 pictures unasked. Nothing is copied until a dump happens.
 
 Scenario `winshot_test`: a program paints a known pattern in a 64x32
-window and hangs; the picture must come back with that pattern. It runs
+window and hangs; the picture must come back with that pattern. The same
+program makes a child window that is never shown, carrying text and a
+control id of its own, and the dump must have both windows with one of
+them top-level: the list is the window registry's, not the screen's. It runs
 in gala-um too, where the dump comes on SIGQUIT and there is no screen
 at all -- the case a server boot from a USB has.
 

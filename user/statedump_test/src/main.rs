@@ -20,6 +20,13 @@
 //! mode, the faults handed to the fourth), every CPU and the flight
 //! recorder; in gala-um, SIGQUIT asks for the same dump.
 //!
+//! A sixth waits for several objects at once (NtWaitForMultipleObjects:
+//! a semaphore of its own, signalled, and the event nobody sets, all of
+//! them), where the dump used to say which call the thread was in and
+//! not one word of what it was waiting for -- the handles of such a wait
+//! are in an array the call points at, not in its first argument. Word's
+//! main thread sits in exactly that call.
+//!
 //! Prints `statedump_test: waiting` once every thread is where it stays.
 
 #![no_std]
@@ -265,6 +272,25 @@ extern "C" fn raising(event: usize) -> ! {
     }
 }
 
+/// The sixth thread: a wait on several objects that never ends. The
+/// semaphore it makes is signalled and the event (its argument) is not,
+/// and it waits for all of them, so the wait stands and the semaphore's
+/// count is not taken -- the dump must name both, each with its kind and
+/// its signal state.
+extern "C" fn multi_wait(event: usize) -> ! {
+    let (s, semaphore) = create_semaphore(1, 1);
+    if s != STATUS_SUCCESS {
+        print("statedump_test: no semaphore for the wait on several\r\n");
+        ntrt::exit(8)
+    }
+    let handles = [semaphore, Handle(event)];
+    // WaitAll (wait type 0), no timeout.
+    let _ = wait_multiple(&handles, 0, None);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
 fn main() -> u32 {
     let (s, event) = create_event(EVENT_ALL_ACCESS, NOTIFICATION_EVENT, false);
     if s != STATUS_SUCCESS {
@@ -290,6 +316,10 @@ fn main() -> u32 {
     let (s, _raiser, _) = create_thread(raising, event.0, false);
     if s != STATUS_SUCCESS {
         return 7;
+    }
+    let (s, _multi, _) = create_thread(multi_wait, event.0, false);
+    if s != STATUS_SUCCESS {
+        return 8;
     }
     while !SPINNING.load(Ordering::Acquire)
         || FAULTS.load(Ordering::Acquire) < FAULTS_WANTED

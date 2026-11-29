@@ -59,6 +59,10 @@ pub const NO_CONSOLE: u32 = u32::MAX;
 /// How many sessions may exist at once (each holds directories; a token's
 /// session id is any u32 that a SeTcbPrivilege holder sets).
 pub const MAX_SESSIONS: usize = 64;
+/// How many of a session's windows the state dump prints, children and
+/// all: every one it has up to this, a session with a shell and a
+/// browser having hundreds and the dump being read over a serial line.
+const WINDOWS_DUMPED: usize = 128;
 
 /// A session's record.
 pub struct Session {
@@ -423,12 +427,18 @@ pub fn dump() {
                 InputFate(b),
             );
         }
-        let mut top = [super::window::Info::default(); 16];
-        let n = d.windows.top_level(&mut top);
-        for w in &top[..n] {
+        // Every window the session holds, children and all, and what
+        // each hangs from: a dialog's own store is often blank and its
+        // text is in children, which the top-level windows alone never
+        // showed. One record at a time (`Windows::at`), they being over
+        // 700 bytes each.
+        let total = d.windows.counts().windows;
+        for i in 0..total.min(WINDOWS_DUMPED) {
+            let Some(w) = d.windows.at(i) else { break };
             log!(
                 info,
-                "statedump: session {} window {:#x} pid {} tid {} class {} text {} rect {:?} flags {:#x}",
+                "statedump: session {} window {:#x} pid {} tid {} class {} text {} rect {:?} \
+                 flags {:#x} parent {:#x} owner {:#x} id {:#x}",
                 d.session,
                 w.hwnd,
                 w.pid,
@@ -436,11 +446,25 @@ pub fn dump() {
                 Plain(&w.class[..w.class_len as usize]),
                 Plain(&w.text[..w.text_len as usize]),
                 w.rect,
-                w.flags
+                w.flags,
+                w.parent,
+                w.owner,
+                w.id
             );
             // What it looks like: its pixels copied where the host can
-            // read them, with no screen and no shell in the way.
-            super::winshot::capture(d.session, d, w);
+            // read them, with no screen and no shell in the way. A child
+            // has pixels of its own only where it was given a surface
+            // (most paint into their parent's), and the line says which.
+            super::winshot::capture(d.session, d, &w);
+        }
+        if total > WINDOWS_DUMPED {
+            log!(
+                info,
+                "statedump: session {} keeps {} more windows than the dump prints ({})",
+                d.session,
+                total - WINDOWS_DUMPED,
+                WINDOWS_DUMPED
+            );
         }
     }
 }

@@ -7607,6 +7607,13 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "statedump: every CPU took timer interrupts since the NMI part",
             "NtWaitForSingleObject from rip",
             "Event signal 0",
+            // The sixth thread: a wait on several objects, whose handles
+            // are in an array the call points at and not in its first
+            // argument, so every one of them is named here (the
+            // semaphore it made, signalled, and the event nobody sets).
+            "NtWaitForMultipleObjects from rip",
+            "waiting for all 2 objects",
+            "Semaphore signal 1",
             "in user mode at rip",
             // The keyed-event waiter: its caller and its key.
             "NtWaitForKeyedEvent from rip",
@@ -7649,6 +7656,16 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "winshot_test: painted 64x32",
             "winshot_test: waiting",
             "statedump: begin (NMI",
+            // Both windows are in the registry and one of them is
+            // top-level: the child is never shown, so a list made from
+            // the screen would not have it.
+            "2 windows (1 top-level)",
+            // What each hangs from: the parent's line (no parent, no
+            // owner, no menu) and the child's text and control id, which
+            // a list of the top-level windows alone never showed.
+            "parent 0x0 owner 0x0 id 0x0",
+            "text winshot child",
+            "id 0x2b",
             // The kernel's half. Not how many pictures: on a boot with a
             // shell its windows have theirs too.
             "pixels: 64x32 at 0x",

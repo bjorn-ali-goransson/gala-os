@@ -18,6 +18,14 @@
 //! same scenario runs with a SIGQUIT for the dump, no screen at all,
 //! which is the case a server boot from a USB has.
 //!
+//! It also makes a child window that never shows, carrying text and a
+//! control id of its own: the state dump must list every window a
+//! session holds and say what each hangs from, a dialog's own store
+//! being blank often enough that its text is only in its children. The
+//! child stays hidden so that the picture above is the parent's bands
+//! and nothing else -- the dump's list is the registry's, not the
+//! screen's.
+//!
 //! Prints `winshot_test: painted 64x32` and `winshot_test: waiting`, or
 //! exits with the number of the failing check.
 
@@ -50,7 +58,13 @@ const CORNER: u32 = 0x0010_1010;
 
 const WM_PAINT: u32 = 0x000f;
 const WS_POPUP: u32 = 0x8000_0000;
+const WS_CHILD: u32 = 0x4000_0000;
 const SW_SHOW: i32 = 5;
+
+/// The child's control id (CreateWindowEx's hMenu for a child): a number
+/// this test names, so that the dump's line for it is one the scenario
+/// can assert with no HWND in it.
+const CHILD_ID: usize = 0x2b;
 
 /// How many WM_PAINTs the window has answered.
 static PAINTS: AtomicU32 = AtomicU32::new(0);
@@ -276,6 +290,24 @@ fn run() -> Result<(), u32> {
         // before the program says it does.
         check(UpdateWindow(hwnd) != 0, 5)?;
         check(PAINTS.load(Ordering::SeqCst) == 1, 6)?;
+        // A child of it, with text and an id, that is never shown: the
+        // dump must have it under its parent.
+        let child_title: [u16; 14] = wide("winshot child");
+        let child = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            child_title.as_ptr(),
+            WS_CHILD,
+            4,
+            4,
+            16,
+            8,
+            hwnd,
+            CHILD_ID as Handle,
+            instance,
+            core::ptr::null_mut(),
+        );
+        check(!child.is_null(), 8)?;
         out(b"winshot_test: painted 64x32\r\n");
         out(b"winshot_test: waiting\r\n");
         // Where it stays: a window up and painted, and its thread in the

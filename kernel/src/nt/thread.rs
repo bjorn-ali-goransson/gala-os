@@ -1788,10 +1788,16 @@ impl core::fmt::Display for NameField<'_> {
     }
 }
 
+/// How many handles of a wait on several objects the dump names: NT's
+/// MAXIMUM_WAIT_OBJECTS, which the service refuses to go past, so a
+/// count above it is a number read out of memory that is not the call's.
+const MAX_WAIT_HANDLES: u32 = 64;
+
 /// Logs every NT thread: its process, suspend count, and the system call
-/// it is in (its user rip, and for a wait the object, its signal state, a
-/// timer's due tick and the timeout) or that it runs user code. For hangs
-/// (the kernel's `run=` dumps this when a program takes over a minute).
+/// it is in (its user rip, and for a wait the objects, their signal
+/// state, a timer's due tick and the timeout) or that it runs user code.
+/// For hangs (the kernel's `run=` dumps this when a program takes over a
+/// minute).
 pub fn dump() {
     let Ok(threads) = crate::mm::heap::try_to_vec(&THREADS.lock()) else {
         info!("thread: no memory to list the threads");
@@ -1946,16 +1952,14 @@ pub fn dump() {
                 None => info!("thread:   called from 32-bit code (its CPU area is unreadable)"),
             }
         }
-        // The first argument, as a handle: what a wait is on.
-        let handle = super::object::Handle(arg(0));
-        // The entry leaves the table on this line (`get` clones it): the
-        // lines below copy user memory, which waits for a page that is
-        // not there, and no lock may be held across a wait.
-        let entry = t.process.handles.lock().get(handle);
-        if let Some(e) = entry {
+        // What the dump says about one object a thread is waiting on:
+        // its kind and whether it is signalled, or how many packets a
+        // completion port holds (a port is ready while it holds any,
+        // its dispatcher flag being set by a post and never cleared, so
+        // the flag is no sign). Shared with the wait on several objects
+        // below, whose handles want exactly these lines.
+        let describe = |handle: super::object::Handle, e: &super::object::HandleEntry| {
             if let ObjectBody::IoCompletion(c) = &e.object.body {
-                // A port is ready while it holds packets (its dispatcher
-                // flag is set by a post and never cleared: not a sign).
                 match c.queue.try_lock() {
                     Some(q) => info!(
                         "thread:   on handle {:#x}: IoCompletion with {} packets queued",
@@ -1972,6 +1976,20 @@ pub fn dump() {
                     e.object.type_name()
                 );
             }
+        };
+        // A wait on several objects keeps the count in its first argument
+        // and the handles in an array the second points at, so there is
+        // no handle here to take: `multiple` leaves the lines below to
+        // the loop that reads that array, where taking the count for a
+        // handle would name whatever object answers to the number 2.
+        let multiple = name == "NtWaitForMultipleObjects";
+        let handle = super::object::Handle(if multiple { 0 } else { arg(0) });
+        // The entry leaves the table on this line (`get` clones it): the
+        // lines below copy user memory, which waits for a page that is
+        // not there, and no lock may be held across a wait.
+        let entry = t.process.handles.lock().get(handle);
+        if let Some(e) = entry {
+            describe(handle, &e);
             // A keyed event (critical sections, SRW locks, condition
             // variables, WaitOnAddress sleep on them): the key (the second
             // argument), the pointer-sized value at it, and who else is
@@ -1996,6 +2014,39 @@ pub fn dump() {
                     timer.state.lock().due,
                     platform::ticks()
                 );
+            }
+        }
+        // Every object a wait on several is waiting for, which nothing
+        // named before: a thread parked for ever in one (Word's main
+        // thread) left the dump with the call and its caller and not one
+        // word of what it is waiting for.
+        if multiple {
+            let count = arg(0) as u32;
+            info!(
+                "thread:   waiting for {} {count} objects{}",
+                if arg(2) == 0 { "all" } else { "any of" },
+                if arg(3) != 0 { ", alertable" } else { "" }
+            );
+            if count > MAX_WAIT_HANDLES {
+                info!(
+                    "thread:   {count} is past the {MAX_WAIT_HANDLES} objects a wait may name: \
+                     the first {MAX_WAIT_HANDLES} of them follow"
+                );
+            }
+            for i in 0..count.min(MAX_WAIT_HANDLES) {
+                let at = arg(1).wrapping_add(8 * u64::from(i));
+                let Ok(h) = t.process.read_u64(at) else {
+                    info!("thread:   object {i}: its handle at {at:#x} is unreadable");
+                    continue;
+                };
+                let h = super::object::Handle(h);
+                // Out of the table on this line, as above: the lines
+                // hold no lock while they wait for a page.
+                let entry = t.process.handles.lock().get(h);
+                match entry {
+                    Some(e) => describe(h, &e),
+                    None => info!("thread:   on handle {:#x}: no such handle", h.0),
+                }
             }
         }
         // A D3DKMT keyed mutex (a Direct3D runtime handing a surface
