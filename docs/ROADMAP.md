@@ -1436,14 +1436,21 @@ the kernel.
    section, mapped once and imported as a host pointer, which
    lavapipe accepts for any image it can make because it has a single
    memory type and reports that same type for a host allocation
-   (`minImportedHostPointerAlignment` 4096, a page). DXVK's whole
-   win32 surface is four things: `vkGetMemoryWin32HandleKHR`,
-   `vkGetSemaphoreWin32HandleKHR` and the two import structures, with
-   `VkExportMemoryAllocateInfo` on the allocation. Two things are
-   unmeasured and decide it, against `office_word` before anything
-   else is tried there: whether an extension a layer advertises
-   reaches DXVK's feature detection at all, and whether anything in
-   its shared path needs a handle the driver itself made. gdi32's GetGlyphOutline (Mesa's
+   (`minImportedHostPointerAlignment` 4096, a page). The surface is
+   not only the entry points DXVK then calls: its gate
+   (`DxvkImage::canShareImage`) asks
+   `vkGetPhysicalDeviceImageFormatProperties2` with the win32 handle
+   type and wants VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT back for
+   the format, which lavapipe knows nothing about, so a layer answers
+   that query itself; then `VkExportMemoryAllocateInfo` on the
+   allocation becomes the section, and `vkGetMemoryWin32HandleKHR`
+   hands back its handle. Semaphores are the same shape and DXVK only
+   warns when they are refused (`Exporting semaphores of type 4 not
+   supported by device`), so they need not come first. One thing is
+   unmeasured and decides the whole route, against `office_word`
+   before anything else is tried there: whether an extension a layer
+   advertises reaches DXVK's feature detection at all, since it reads
+   the device's extensions and not the ICD's. gdi32's GetGlyphOutline (Mesa's
    wglUseFontOutlines) is still GDI_ERROR.
    `d3dcompiler_47.dll` (the decision, for Office's Click-to-Run UI,
    which imports D3DCompile): gala's own DLL with a working
