@@ -11084,10 +11084,35 @@ then riched20.dll).
 `user/gdi32`; `gdi32_test`. msimg32's functions are gdi32's
 (`blend.rs`, as on Windows; `user/msimg32` only forwards).
 
-- **Objects**: a table of 1024 slots (brushes, pens, fonts kept as the
-  LOGFONTW given, bitmaps, DCs, regions, palettes); the stock objects
-  plus the default 1 x 1 monochrome bitmap memory DCs start with.
-  DEFAULT_PALETTE is stock.
+- **Objects**: a table of the stock slots and the quota of 10000 objects
+  a process may hold of its own (brushes, pens, fonts kept as the
+  LOGFONTW given, bitmaps, DCs, regions, palettes), the number
+  `GDIProcessHandleQuota` holds on the pinned build, counted over every
+  kind together as Windows counts it (`gdi32_test`'s `object_quota`
+  measured each kind stopping at the same number). The stock objects
+  plus the default 1 x 1 monochrome bitmap memory DCs start with are
+  kept outside the quota, since a process holds none of them:
+  GetGuiResources(GR_GDIOBJECTS) answers 0 before it makes anything.
+  DEFAULT_PALETTE is stock. Past the quota every creation call answers
+  NULL and leaves the last error as it was, Windows' own answer, which
+  tells the program nothing: the refusal is recorded instead
+  (`gdi32.dll!an object past the process's quota`). A free slot is
+  looked for from where the last one was taken, so a program that makes
+  and frees in a loop does not walk what it holds every time, and the
+  highest slot ever used bounds the count GalaGdiObjectCount walks (the
+  table is four megabytes, faulted in a page at a time; a DC, with its
+  clip rectangles, is what makes a slot 400 bytes wide).
+  **Where gala differs**: a freed place comes back at once, where
+  Windows holds the last ten frees back (freeing ten or fewer gives
+  nothing back until an eleventh goes). A program that frees one object
+  to make another therefore succeeds here and fails on Windows; nothing
+  gala has met depends on it, and `gdi32_test` frees sixteen so that
+  both answer the same.
+- **GetGuiResources** (user32, which resolves gdi32's
+  GalaGdiObjectCount): GR_GDIOBJECTS for the calling process, the live
+  count and not a high-water mark. Another process's count, the USER
+  objects and the two peak counts are not counted yet; each answers 0
+  with a row.
 - **DCs**: a window's client area (`GalaCreateSurfaceDC`; child windows
   through `GalaCreateChildDC`), memory DCs drawing on their selected
   bitmap, and the display DC (CreateDCW("DISPLAY")), which draws nothing

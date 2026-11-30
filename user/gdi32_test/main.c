@@ -149,6 +149,12 @@
  *   rectangle that meets the clipping region, FALSE for one outside it;
  *   LineDDA reports each point of a line but the last, one per step of
  *   the longer axis.
+ * - The quota of GDI objects a process may hold is 10000, counted over
+ *   every kind together (brushes, pens, fonts, bitmaps, regions and
+ *   memory DCs alike): past it every creation call answers NULL with the
+ *   last error left as it was, the stock objects still answer, the live
+ *   count is GetGuiResources(GR_GDIOBJECTS), and a freed place comes
+ *   back.
  * - A null brush paints nothing (the stock NULL_BRUSH, a BS_NULL brush):
  *   PatBlt PATCOPY with it selected, and FillRect with it, leave the
  *   pixels as they were (ODT's setup.exe answers WM_CTLCOLORSTATIC with
@@ -1488,9 +1494,91 @@ static void outline_metrics(void) {
     DeleteDC(dc);
 }
 
+/* The quota of GDI objects a process may hold: 10000, the number
+ * HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows
+ * GDIProcessHandleQuota holds, counted over every kind together. Run
+ * first, while the process still holds none of its own. */
+#define QUOTA 10000
+#define SENTINEL 0xd1d1
+static HGDIOBJ held[QUOTA + 8];
+static HGDIOBJ remade[32];
+
+static void object_quota(void) {
+    HANDLE me = GetCurrentProcess();
+    LOGFONTW lf;
+    DWORD err;
+    int n, i, made;
+
+    /* The stock objects are not the process's: it holds none yet. */
+    CHECK(GetGuiResources(me, GR_GDIOBJECTS) == 0);
+
+    for (n = 0; n < QUOTA + 8; n++) {
+        SetLastError(SENTINEL);
+        held[n] = CreateSolidBrush(RGB(n & 255, (n >> 8) & 255, 0));
+        if (!held[n])
+            break;
+    }
+    err = GetLastError();
+    CHECK(n == QUOTA);
+    /* The refusal is NULL with the last error left as it was: no
+     * ERROR_NOT_ENOUGH_MEMORY, no ERROR_NO_SYSTEM_RESOURCES. */
+    CHECK(err == SENTINEL);
+    CHECK(GetGuiResources(me, GR_GDIOBJECTS) == QUOTA);
+
+    /* One quota for every kind: at the cap nothing is made, each refusal
+     * leaving the last error alone, while the stock objects still answer. */
+    SetLastError(SENTINEL);
+    CHECK(CreateCompatibleDC(NULL) == NULL && GetLastError() == SENTINEL);
+    SetLastError(SENTINEL);
+    CHECK(CreateBitmap(4, 4, 1, 1, NULL) == NULL && GetLastError() == SENTINEL);
+    SetLastError(SENTINEL);
+    CHECK(CreateRectRgn(0, 0, 2, 2) == NULL && GetLastError() == SENTINEL);
+    ZeroMemory(&lf, sizeof lf);
+    lf.lfHeight = -12;
+    lstrcpyW(lf.lfFaceName, L"Segoe UI");
+    SetLastError(SENTINEL);
+    CHECK(CreateFontIndirectW(&lf) == NULL && GetLastError() == SENTINEL);
+    SetLastError(SENTINEL);
+    CHECK(GetStockObject(WHITE_BRUSH) != NULL && GetLastError() == SENTINEL);
+    CHECK(GetStockObject(SYSTEM_FONT) != NULL && GetStockObject(NULL_BRUSH) != NULL);
+
+    /* A freed place comes back: sixteen freed, sixteen made again, and the
+     * count is the same as before. (Windows holds the last ten frees back
+     * -- freeing ten or fewer gives nothing back until an eleventh goes --
+     * while gala gives each place back at once, so the check frees more
+     * than ten.) */
+    for (i = 0; i < 16; i++) {
+        CHECK(DeleteObject(held[i]));
+        held[i] = NULL;
+    }
+    for (made = 0; made < 32; made++) {
+        remade[made] = CreateSolidBrush(RGB(made & 255, 1, 1));
+        if (!remade[made])
+            break;
+    }
+    CHECK(made == 16);
+    CHECK(GetGuiResources(me, GR_GDIOBJECTS) == QUOTA);
+
+    /* The count is what the process holds now and not how much it ever
+     * held: with everything freed it falls to what GDI keeps for itself
+     * (ten on the pinned host, none in gala), and a creation answers
+     * again. */
+    for (i = 0; i < made; i++)
+        CHECK(DeleteObject(remade[i]));
+    for (i = 0; i < n; i++)
+        if (held[i])
+            CHECK(DeleteObject(held[i]));
+    CHECK(GetGuiResources(me, GR_GDIOBJECTS) < QUOTA / 10);
+    held[0] = CreateSolidBrush(RGB(1, 2, 3));
+    CHECK(held[0] != NULL);
+    CHECK(DeleteObject(held[0]));
+    held[0] = NULL;
+}
+
 int main(void) {
     CHECK(MulDiv(10, 3, 4) == 8 && MulDiv(-10, 3, 4) == -8 && MulDiv(9, 96, 72) == 12);
     CHECK(MulDiv(1, 1, 0) == -1 && MulDiv(0x7fffffff, 2, 1) == -1 && MulDiv(7, 1, 2) == 4);
+    object_quota(); /* first: while the process holds no objects of its own */
     display_dc();
     bitmaps();
     fonts();

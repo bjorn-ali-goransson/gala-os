@@ -2,7 +2,7 @@
 //! keyboard layouts (US English only, as GetKeyboardLayout says), the last input
 //! time, a message's extra information and GUI resource counts.
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// GetKeyboardLayoutList(nBuff, lpList): one layout, US English.
 #[unsafe(no_mangle)]
@@ -35,6 +35,8 @@ pub extern "system" fn GetKeyboardLayoutNameW(name: *mut u16) -> i32 {
 #[cfg_attr(not(target_arch = "x86"), link(name = "kernel32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn GetTickCount() -> u32;
+    fn GetCurrentProcessId() -> u32;
+    fn GetProcessId(process: usize) -> u32;
 }
 
 /// GetLastInputInfo(plii): LASTINPUTINFO { cbSize (8), dwTime }; gala does
@@ -58,11 +60,32 @@ pub extern "system" fn GetMessageExtraInfo() -> isize {
     0
 }
 
-/// GetGuiResources(hProcess, uiFlags): 0 GDI and USER objects counted
-/// (gala does not count them per process yet).
+const GR_GDIOBJECTS: u32 = 0;
+
+/// GetGuiResources(hProcess, uiFlags): how many GDI objects the process
+/// holds now (GR_GDIOBJECTS), which is gdi32's count of its own table --
+/// so this process only. The USER objects and the two peak counts are
+/// not counted yet; each answers 0 with a row.
 #[unsafe(no_mangle)]
-pub extern "system" fn GetGuiResources(_process: usize, _flags: u32) -> u32 {
-    0
+pub extern "system" fn GetGuiResources(process: usize, flags: u32) -> u32 {
+    if flags != GR_GDIOBJECTS {
+        crate::window::unsupported(b"user32.dll!GetGuiResources(flags)", u64::from(flags));
+        return 0;
+    }
+    // SAFETY: plain calls; GetCurrentProcess()'s pseudo-handle is -1.
+    let mine = process == usize::MAX || unsafe { GetProcessId(process) == GetCurrentProcessId() };
+    if !mine {
+        crate::window::unsupported(b"user32.dll!GetGuiResources(another process)", 0);
+        return 0;
+    }
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let f = crate::icon::gdi_proc(&COUNT, b"GalaGdiObjectCount\0");
+    if f == 0 {
+        return 0;
+    }
+    // SAFETY: gdi32's GalaGdiObjectCount, with the signature it defines.
+    let count: extern "system" fn() -> u32 = unsafe { core::mem::transmute(f) };
+    count()
 }
 
 fn set_error(code: u32) {
@@ -750,7 +773,7 @@ pub extern "system" fn InvertRect(dc: *mut core::ffi::c_void, rect: *const [i32;
     // gdi32 is looked up when needed (user32 does not import it: programs
     // without gdi32 still load user32).
     static PAT_BLT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-    let f = super::icon::gdi_proc(&PAT_BLT, b"PatBlt ");
+    let f = super::icon::gdi_proc(&PAT_BLT, b"PatBlt\0");
     if f == 0 {
         return 0;
     }

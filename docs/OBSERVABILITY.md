@@ -716,6 +716,24 @@ took.
   window it makes stay at DPI_HOSTING_BEHAVIOR_DEFAULT while the program
   believes it asked for MIXED and reads the stamp back to check.
   Scenario `user32_test` `dpi_hosting`; ARCHITECTURE "user32".
+  GDI objects (gdi32): a creation past the quota of objects a process
+  may hold is `gdi32.dll!an object past the process's quota`,
+  "unsupported", with the quota as the detail. Windows answers NULL and
+  leaves the last error as it found it, so the program is told nothing
+  it can act on, and one that does not check draws with a null handle
+  from there on; the row is the only place the wall shows, and its
+  count is how many objects the program went on to ask for after it.
+  A process at the quota has usually leaked, so the row stands for a
+  leak as much as for a program that needs more. What it holds at any
+  moment is its own to read -- GetGuiResources(GR_GDIOBJECTS), which
+  user32 answers out of gdi32's table; the two answers gala has not
+  got are rows of their own, `user32.dll!GetGuiResources(flags)` with
+  the flag as the detail for the USER objects and the two peak counts,
+  and `user32.dll!GetGuiResources(another process)` for a count gala
+  can only take from the table of the process that asks. Each answers
+  0, which a caller reads as a process holding nothing rather than as
+  a refusal, which is why the row is there. Scenario `gdi32_test`
+  `object_quota`; ARCHITECTURE "gdi32".
   Credentials (advapi32): `advapi32.dll!CredEnumerateW(no credential
   store)`, "unsupported", for a search gala has no store to answer.
   The detail carries the flags in its high word and the filter's length
