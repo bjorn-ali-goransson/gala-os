@@ -1,7 +1,9 @@
 // The Arabic page's texts, keyed by the English text they translate
 // (i18n.tsx). A change to an English text in content.ts, App.tsx,
 // Diagrams.tsx or head.ts needs its entry here changed with it: the
-// build fails naming each English text that has no Arabic. Names of
+// build fails naming each English text that has no Arabic. So does a
+// new or retitled row in docs/ROADMAP.md's status tables, whose titles
+// the roadmap section shows (roadmap.ts; WORKFLOW "The website"). Names of
 // programs, APIs and code stay in Latin script, inside the Arabic.
 export const ar: Record<string, string> = {
   "gala — a Rust kernel that runs Windows programs":
