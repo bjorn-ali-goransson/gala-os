@@ -1446,11 +1446,20 @@ the kernel.
    allocation becomes the section, and `vkGetMemoryWin32HandleKHR`
    hands back its handle. Semaphores are the same shape and DXVK only
    warns when they are refused (`Exporting semaphores of type 4 not
-   supported by device`), so they need not come first. One thing is
-   unmeasured and decides the whole route, against `office_word`
-   before anything else is tried there: whether an extension a layer
-   advertises reaches DXVK's feature detection at all, since it reads
-   the device's extensions and not the ICD's. gdi32's GetGlyphOutline (Mesa's
+   supported by device`), so they need not come first. That a layer's
+   extension reaches DXVK at all is the loader's documented behaviour
+   and not a hope: `vkEnumerateDeviceExtensionProperties` with a NULL
+   layer name reports the union of the drivers' extensions and the
+   *implicit* layers' (Vulkan-Loader's
+   `LoaderApplicationInterface.md`), an implicit layer is enabled
+   without the program asking for it, and a duplicate would be culled
+   in the driver's favour, which lavapipe gives no occasion for. gala
+   would register the manifest under the Khronos `ImplicitLayers` key
+   the way `lavapipe.regseed` registers the ICD, naming the extension
+   and its entry points in the manifest's `device_extensions` node
+   (`LoaderLayerInterface.md`). So no part of the route is unverified
+   on paper; what is left is writing the layer and a run of
+   `office_word` over it. gdi32's GetGlyphOutline (Mesa's
    wglUseFontOutlines) is still GDI_ERROR.
    `d3dcompiler_47.dll` (the decision, for Office's Click-to-Run UI,
    which imports D3DCompile): gala's own DLL with a working
