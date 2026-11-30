@@ -511,7 +511,12 @@ right is in the dump: `?bulk` lines are the caps working as meant, while a `?ful
 of a rarer kind says a gap was lost and the caps need revisiting. A name
 is 160 bytes -- a row that answers "which one did it ask about" carries
 the thing it names, and the product and component msi.dll's rows name
-are 126 of them (`user/msi`) -- and a registry key's name is built to
+are 126 of them (`user/msi`), with every character of them a name may
+not hold written as `?` there, so the row still says what was asked
+about instead of being refused whole and counted under `?text` --
+Office's component qualifiers really are shaped like `x64\1033`, and a
+row that cannot carry one says nothing at all. A registry key's name is
+built to
 fit a row (`nt::registry_calls::absent_name`): a key under a user hive is named by
 the hive and not by the SID of the user whose it is, and a name too long
 even then keeps the hive it is in and the end that says which key it was

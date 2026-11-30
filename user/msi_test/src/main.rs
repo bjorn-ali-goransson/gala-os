@@ -685,6 +685,10 @@ fn components(c: &mut Checks) -> Result<(), u32> {
     let component = wide::<39>(COMPONENT);
     let short = wide::<34>("{00000000-0000-0000-000000000000}");
     let qualifier = wide::<10>("qualifier");
+    // A qualifier shaped like the ones Office asks about (`x64\1033`),
+    // with a quote as well: the two characters a ledger row's name may
+    // not carry, which the row has to say what was asked about despite.
+    let awkward = wide::<10>("x64\\10\"33");
     let mut path = [0u16; 260];
     // SAFETY: documented calls with our arguments.
     unsafe {
@@ -747,6 +751,20 @@ fn components(c: &mut Checks) -> Result<(), u32> {
             MsiProvideQualifiedComponentExW(
                 component.as_ptr(),
                 qualifier.as_ptr(),
+                INSTALLMODE_EXISTING,
+                product.as_ptr(),
+                0,
+                0,
+                path.as_mut_ptr(),
+                &mut size,
+            )
+            .into(),
+            ERROR_UNKNOWN_COMPONENT.into(),
+        )?;
+        c.eq(
+            MsiProvideQualifiedComponentExW(
+                component.as_ptr(),
+                awkward.as_ptr(),
                 INSTALLMODE_EXISTING,
                 product.as_ptr(),
                 0,

@@ -9572,6 +9572,11 @@ const BASE_SCENARIOS: &[Scenario] = &[
             r#""service":"msi.dll!MsiGetProductCodeW({A9D5E2C4-31B7-4F0E-9C6A-2E8D7B1F4A03}): nothing installed""#,
             r#""service":"msi.dll!MsiGetComponentPathW({6700E8CF-95AB-4D9C-BC2C-15840DEA7A5D} {A9D5E2C4-31B7-4F0E-9C6A-2E8D7B1F4A03}): nothing installed""#,
             r#""service":"msi.dll!MsiProvideQualifiedComponentW({A9D5E2C4-31B7-4F0E-9C6A-2E8D7B1F4A03} qualifier): nothing installed""#,
+            // A qualifier carrying the two characters a ledger name may
+            // not hold still names itself in its row: msi puts a `?` in
+            // their place, rather than leaving the kernel to refuse the
+            // whole name and record a row that says nothing.
+            r#""service":"msi.dll!MsiProvideQualifiedComponentExW({A9D5E2C4-31B7-4F0E-9C6A-2E8D7B1F4A03} x64?10?33): nothing installed""#,
             r#""service":"msi.dll!MsiQueryFeatureStateW({6700E8CF-95AB-4D9C-BC2C-15840DEA7A5D} Feature): nothing installed""#,
             r#""service":"msi.dll!MsiGetProductCodeA({A9D5E2C4-31B7-4F0E-9C6A-2E8D7B1F4A03}): nothing installed""#,
             "exited with status 0x00000000",
