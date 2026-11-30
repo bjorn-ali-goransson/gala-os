@@ -11390,7 +11390,10 @@ then riched20.dll).
   EnumFontFamiliesExA, ExtEscape (0, the escape
   not implemented), GdiComment, and the kernel-mode display thunks
   DXVK imports (16 `D3DKMT*` functions: STATUS_NOT_SUPPORTED, recorded;
-  DXVK calls them only for resources shared between devices).
+  DXVK calls them only for resources shared between devices). Their
+  failure is what the sharing needs: DXVK asks `D3DKMTEscape` for a
+  driver-private share first and takes the legacy global-handle path,
+  the one gala implements ("Sharing a texture"), only when it fails.
   `D3DKMTEnumAdapters2` and `D3DKMTQueryAdapterInfo` are not among them
   but answered (`d3dkmt.rs`) the way a Windows with no display adapter
   answers them: the enumeration succeeds and writes no adapters
@@ -11414,10 +11417,12 @@ then riched20.dll).
   will work at all, because it answers a program's
   shared-resource-tier question with Tier 1 whether or not the Vulkan
   driver can share anything -- its own comment calls that a lie, owed
-  to Feature Level 11_1's minimum -- so with the create made it is the
-  sharing that refuses: lavapipe has no VK_KHR_external_memory_win32,
-  the texture is made unshared, and Office's compositor gets
-  E_INVALIDARG where its shared handle belonged (ROADMAP OF, GPU). A keyed mutex is not a mutex a thread owns: it is held by the
+  to Feature Level 11_1's minimum -- so with the create made the
+  sharing has to work. Over lavapipe, which has no
+  VK_KHR_external_memory_win32, what makes it work is gala's own Vulkan
+  layer ("Sharing a texture"); before that layer the texture was made
+  unshared and Office's compositor got E_INVALIDARG where its shared
+  handle belonged (ROADMAP OF, GPU). A keyed mutex is not a mutex a thread owns: it is held by the
   *handle* that took it, and taken and given back *at a key*. A release
   names the key the next acquire must ask for and a fence value that
   travels to whoever acquires at it; an acquire for any other key waits.
@@ -18270,7 +18275,9 @@ GPU or a screen (`presenter=test`).
   The class it asked for is in the ledger (`cfgmgr32_test`). Presenting
   (VK_KHR_win32_surface) is lavapipe's software swapchain: GetDC of the
   window kept for the swapchain's life, StretchBlt from a DIB section
-  per present, which user32 shows as a kept DC's drawing (above).
+  per present, which user32 shows as a kept DC's drawing (above). The
+  loader reads a second key beside that one, `ImplicitLayers`, which is
+  where gala's own Vulkan layer is registered ("Sharing a texture").
 - **The loader needs a DXGI factory.** Before it reads the Drivers key
   it calls System32's `dxgi.dll` CreateDXGIFactory1 to check vendor
   drivers against the adapters (it calls through a NULL pointer when
@@ -18356,6 +18363,178 @@ GPU or a screen (`presenter=test`).
   `VK_FORMAT_B8G8R8A8_UNORM` itself, gets its colours right through the
   same window path. Read back inside D3D11 the frame is correct, which
   is what the test asserts of the stack it drives.
+- **Sharing a texture** (`user/vk_layer_gala`, the kernel's
+  `nt::sharedgpu`). A program that composes -- Office's AirSpace, and
+  anything that draws on one Direct3D device and presents on another --
+  creates its textures as **shared** and hands the other device a
+  handle. DXVK turns that into Vulkan's
+  `VK_KHR_external_memory_win32`, which no redistributable software ICD
+  on Windows has: lavapipe's external memory is file descriptors,
+  dma-bufs, host pointers and Android buffers, SwiftShader's is the
+  same shape, and WARP is not redistributable (each read from its own
+  source; ROADMAP G2). Success is not support, either -- asked for the
+  win32 handle type's image format properties lavapipe answers
+  VK_SUCCESS with `externalMemoryFeatures` 0 -- so without the layer
+  below DXVK's own gate (`DxvkImage::canShareImage`) makes the texture
+  unshared, and the compositor gets E_INVALIDARG where its shared
+  handle belonged. gala answers it in two pieces, neither of them a
+  change to a third party's binary:
+  - **The layer.** `vk_layer_gala.dll` (System32) is a Khronos
+    *implicit* layer: its manifest is registered under
+    `HKLM\SOFTWARE\Khronos\Vulkan\ImplicitLayers`
+    (`vk_layer_gala.regseed`) the way `lavapipe.regseed` registers the
+    ICD, and the loader enables it without the program asking for it
+    and reports its `device_extensions` in the union
+    `vkEnumerateDeviceExtensionProperties` answers, which is how the
+    extension reaches DXVK at all (Vulkan-Loader's
+    `LoaderApplicationInterface.md`, `LoaderLayerInterface.md`). It
+    answers the image-format and buffer queries for the win32 handle
+    types itself -- EXPORTABLE and IMPORTABLE, which is what a driver
+    with the extension reports (measured on Windows: `features 0x6`,
+    `compatibleHandleTypes 0x4` for the KMT type) -- and rewrites two
+    calls on the way down: `vkCreateDevice` (the extension the program
+    enabled comes out of the list, because the driver would refuse the
+    device; lavapipe's `VK_EXT_external_memory_host` goes in, because
+    the program does not know to ask for it) and `vkAllocateMemory`
+    (an allocation that exports or imports a win32 handle becomes a
+    gala **section**, mapped once and given to lavapipe as a host
+    pointer, rebuilding the whole pNext chain around it). lavapipe
+    takes a host pointer for any image it can make, because it has one
+    memory type and reports that type for a host allocation, with page
+    alignment (`lvp_device.c`). The layer is `no_std` with fixed
+    tables, holds no lock across a call into the driver, and is gala's
+    own DLL, not a third party's beside a program.
+  - **The meeting place.** `\Device\SharedGpuResource`, which a
+    program opens as `\\.\SharedGpuResource` (`nt::sharedgpu`,
+    SECURITY "A shared GPU resource"). The layer registers the section
+    there and gets back a 32-bit global handle -- what Windows calls a
+    D3DKMT global handle, and shaped like one: measured on a Windows
+    machine, the handle a shared Direct3D 11 texture is given is 32-bit
+    with its top two bits never both zero (the same request answered
+    with a `0x4...` value and then a `0x8...` one), which is how a
+    runtime tells a global handle from an NT handle, and DXVK refuses a
+    handle with neither bit set before it asks the device anything. So
+    gala's is one instance bit over a counter in the low 30 bits: never
+    0, never a sign-extended NT handle, never reused in a boot -- and
+    that number is what `vkGetMemoryWin32HandleKHR`
+    gives DXVK and what the importing device names the memory by.
+    DXVK's own three requests on the same device (open a resource by
+    its global handle, write the texture's shape through it, read it
+    back) are what its `OpenSharedResourceGeneric` needs, and it has
+    no other path on Windows.
+  - **The one thing the layer checks.** A descriptor of an image can
+    only be built out of a usage bit the image was created with:
+    `SAMPLED_IMAGE` and `COMBINED_IMAGE_SAMPLER` need
+    `VK_IMAGE_USAGE_SAMPLED_BIT`, `STORAGE_IMAGE` needs
+    `..._STORAGE_BIT`, `INPUT_ATTACHMENT` needs
+    `..._INPUT_ATTACHMENT_BIT`. Nothing on DXVK's descriptor-heap path
+    (`VK_EXT_descriptor_heap`) says so where it is broken:
+    `vkWriteResourceDescriptorsEXT` takes the view's
+    `VkImageViewCreateInfo` inline, so the driver creates the view
+    inside the write and there is no `vkCreateImageView` result to
+    fail on, and the write's one result covers the whole array. A
+    chained `VkImageViewUsageCreateInfo` does not answer it either,
+    because DXVK picks the descriptor type from those very bits, so
+    the usage that has to hold the bit is the **image's**: lavapipe
+    derives an image's binding from `VkImageCreateInfo::usage` alone,
+    and for an image created without `..._STORAGE_BIT` it leaves the
+    descriptor's image view zeroed and then faults reading the null
+    resource out of it. So the layer, the only place in gala that sees
+    both an image's creation and every descriptor written of it,
+    records the usage every image is created with (512 of them,
+    cleared on destroy and with the device) and names any descriptor
+    the image's usage does not allow before passing the write down. It
+    changes nothing it finds: a layer that quietly substituted a null
+    descriptor would hide the mistake it is there to name, and the
+    write goes down after the row, so a driver that faults building
+    the descriptor faults with the answer already recorded.
+    `vkWriteResourceDescriptorsEXT` is also the one device function
+    the layer answers only when the next link answers it too -- it
+    belongs to an extension of the driver's, not the layer's, and a
+    layer that answered for it alone would tell a program the
+    extension was there.
+  - **The rule's one exception is the specification's own.**
+    `VK_IMAGE_CREATE_EXTENDED_USAGE_BIT` at creation says the image may
+    be viewed with usages its own creation usage does not list, resting
+    the view's legality on the view format's features instead. A
+    descriptor of such an image is the program's right and building it
+    is the driver's job, so the layer reads an image's create flags as
+    well as its usage and gives that case a row of its own --
+    `descriptor of an image the driver must widen` -- rather than the
+    row that names a mistake. The two do occur in one run: DXVK sets
+    the flag itself where it widens an image for a usage the image's
+    format cannot report (`DxvkContext::ensureImageCompatibility`),
+    while lavapipe reads neither the flag nor the view's usage. A check
+    that read only the usage would call one case by the other's name,
+    which is the difference between a bug to report upstream and a
+    driver limit for gala to answer.
+  **Real Windows has no such device** -- an open of that name answers
+  ERROR_FILE_NOT_FOUND there -- and this is the one deliberate
+  exception to "the expected results are real Windows'": the protocol
+  is DXVK's own, published in its source, and gala answers it for the
+  same reason gala registers lavapipe as the system's Vulkan driver,
+  that on gala Direct3D 11 *is* DXVK. A gala with a Direct3D of its own
+  has no use for the device and it goes. The rest of the sharing is
+  deliberately left as it was: `D3DKMTEscape` stays among gdi32's
+  failing thunks, because DXVK asks it for a driver-private share
+  first and takes this legacy path only when it fails
+  ("Kernel-mode display thunks"); external semaphores stay refused,
+  because DXVK only warns and degrades; and the keyed mutex every
+  shared texture gets is gala's own object already ("Keyed mutexes").
+  What a failure leaves behind: the layer records every step it
+  refuses and every one it makes under `vk_layer_gala.dll!...` in the
+  ledger (`layer negotiated`, `shared image format`, `memory
+  exported`, `memory imported`, `handle given`, `descriptor of an
+  image`, and the refusals `section refused`, `host pointer refused`,
+  `handle not shared`, `allocation chain structure` with the sType it
+  did not expect, `descriptor the image's usage does not allow`,
+  `descriptor of an image the driver must widen`, `descriptor of an
+  image never seen created` and `image table full`). A descriptor row's
+  detail packs the usage the image was created with in its low bits,
+  the descriptor type above it, the bits that were missing above that
+  and the extended-usage flag above those, so the ledger holds one row
+  per distinct case rather than one per write and the flag says which
+  of the two cases a row is. The layer does not answer the write
+  itself. It reads every image descriptor of a write and then passes
+  the write down exactly as it came, for two reasons: the
+  specification defines no return for this call to mean "that
+  descriptor is not allowed", so a layer answering it alone would be
+  inventing one; and what the driver below does with an illegal
+  descriptor is the thing worth measuring, not something to hide. The
+  reading comes first so that a driver which faults building the
+  descriptor faults with the rows already written -- which is how
+  lavapipe's fault was read at all. A descriptor the ledger names this
+  way is then named from three sides, because which of them differs is
+  what tells the mistakes apart: `the image a descriptor could not be built from` (its format
+  and size), `the view a descriptor could not be built from` (the
+  view's own format and shape, which separates one caller's view of an
+  image from another's) and, where a chained view usage asked for more
+  than the image was created with, `the view usage a descriptor asked
+  for`. Beside them `another live image of that shape` counts the
+  images of the refused one's format and size that are alive with the
+  usage the descriptor needed, and ORs their usages: a program widens
+  an image by creating another and moving the contents across, so a
+  twin that has the missing bit says the descriptor was written against
+  the image the program had already replaced, and no twin at all says
+  the usage was never asked for anywhere. The
+  kernel logs and events each registration, open and release by its
+  global handle, and a state dump counts the resources (OBSERVABILITY
+  "State dump"). A handover is refused while any resource is
+  registered: the table is not carried. `vk_share_test` drives the
+  whole of it from Vulkan alone -- two devices of one physical device,
+  an exported KMT handle, an import, each side's mapping read through
+  the other, an image's dedicated allocation exported, the metadata
+  written and read back through `\\.\SharedGpuResource`, an unknown
+  handle refused, and three descriptors written of an imported shared
+  image: a sampled and a storage one, each asking only for what its
+  image was created for, and an extended-usage one asking for a type
+  the usage does not list on an image created saying it may be viewed
+  that way. The scenario checks all three by the ledger rows their
+  usages, types and flags make -- the first two as `descriptor of an
+  image`, the third as `descriptor of an image the driver must widen`
+  -- so both halves of the rule are asserted passing rather than
+  merely running -- and `skipped` on a Windows machine, where
+  the device is not there.
 - **TODO** (ROADMAP GPU): vkd3d-proton; a drawn triangle (shaders) and
   `d3dcompiler_47`.
 

@@ -1177,7 +1177,12 @@ Vulkan-Headers) Vulkan on lavapipe through the Khronos loader (PREBUILT
 (user/d3d11_test, C, `build.sh`: mingw-w64's own Direct3D headers,
 nothing fetched) is Direct3D 11 on the same stack through DXVK
 (PREBUILT `dxvk`), whose `d3d11.dll` and `dxgi.dll` the scenario puts
-beside the program, never in System32. When one fails:
+beside the program, never in System32. `vk_share_test`
+(user/vk_share_test, C, `build.sh`, the same headers as `vk_test`) is
+the win32 sharing a shared Direct3D texture needs, driven from Vulkan
+alone: gala's layer and `\\.\SharedGpuResource` (ARCHITECTURE
+"Sharing a texture"), about 2 s, and `skipped` on a Windows machine.
+When one fails:
 
 - Read the ledger first: `missing export` stops a load; `missing dll`
   for d3d12/vulkan-1 is Mesa looking for drivers, D3DKMT* and
@@ -1196,6 +1201,19 @@ beside the program, never in System32. When one fails:
   no driver: the Drivers key (the scenario's `registry` module), the
   manifest and `vulkan_lvp.dll` in System32, and `dxgi.dll` (the loader
   takes no driver from the key without a DXGI factory).
+- Sharing that refuses (a texture made unshared, E_INVALIDARG where a
+  shared handle belonged) is read out of the ledger's
+  `vk_layer_gala.dll!...` rows, in the order the layer goes through:
+  no `layer negotiated` means the loader never loaded the layer (the
+  `ImplicitLayers` value, the manifest and the DLL in System32 -- the
+  scenario's `registry` module and its two files); `shared image
+  format refused` means the driver refused the query below the layer;
+  `no shared gpu device` means `\\.\SharedGpuResource` did not open
+  (the kernel's device, `nt::sharedgpu`); `host pointer refused` means
+  lavapipe would not import the section; and `allocation chain
+  structure` carries the sType the layer did not expect, which is what
+  a newer DXVK sending something else looks like. `vk_share_test`
+  fails on its own before `office_word` does.
 - Mesa's own `MESA:` lines are in the serial log.
 - A frame that renders (the read-back pixels are right) but is not on
   the screen is user32's presentation of a kept DC (ARCHITECTURE

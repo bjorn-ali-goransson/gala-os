@@ -280,8 +280,8 @@ export const ar: Record<string, string> = {
     "تعمل برامج x86 كما على Windows بمعمارية 64 بت، عبر ntdll وkernel32 ومكتبة تشغيل C وuser32 وgdi32 بمعمارية 32 بت.",
   "GDI, Direct2D's shapes and WIC's images drawn in software, OpenGL and Vulkan on Mesa's llvmpipe and lavapipe, shown through a virtio-gpu.":
     "GDI وأشكال Direct2D وصور WIC مرسومة برمجيًا، وOpenGL وVulkan على llvmpipe وlavapipe من Mesa، معروضة عبر virtio-gpu.",
-  "Direct3D over Vulkan through DXVK and vkd3d-proton, in software first. Direct3D 11 works through DXVK on lavapipe: a device and a swap chain clear, copy and present into a window on the desktop. Drawing with shaders comes next, then Direct3D 9, 10 and 12.":
-    "Direct3D فوق Vulkan عبر DXVK وvkd3d-proton، برمجيًا أولًا. يعمل Direct3D 11 عبر DXVK على lavapipe: جهاز وسلسلة تبديل يمسحان وينسخان ويعرضان داخل نافذة على سطح المكتب. يليه الرسم بالمظلّلات، ثم Direct3D 9 و10 و12.",
+  "Direct3D over Vulkan through DXVK and vkd3d-proton, in software first. Direct3D 11 works through DXVK on lavapipe: a device and a swap chain clear, copy and present into a window on the desktop, and one device can hand a texture to another the way Office draws its panes. Drawing with shaders comes next, then Direct3D 9, 10 and 12.":
+    "Direct3D فوق Vulkan عبر DXVK وvkd3d-proton، برمجيًا أولًا. يعمل Direct3D 11 عبر DXVK على lavapipe: جهاز وسلسلة تبديل يمسحان وينسخان ويعرضان داخل نافذة على سطح المكتب، ويستطيع جهاز أن يمنح نسيجًا لجهاز آخر كما يرسم Office ألواحه. يليه الرسم بالمظلّلات، ثم Direct3D 9 و10 و12.",
   "Drawing and presenting on a real or virtual graphics card instead of the processor.":
     "الرسم والعرض على بطاقة رسوميات حقيقية أو افتراضية بدلًا من المعالج.",
   "The Linux personality":
@@ -352,8 +352,8 @@ export const ar: Record<string, string> = {
     "عبر DirectWrite",
   "Direct3D 11 in software":
     "Direct3D 11 برمجيًا",
-  "DXVK over Mesa's lavapipe presents to a window; shaders next":
-    "DXVK فوق lavapipe من Mesa يعرض داخل نافذة؛ المظلّلات تاليًا",
+  "DXVK over Mesa's lavapipe presents and shares textures; shaders next":
+    "DXVK فوق lavapipe من Mesa يعرض ويشارك الأنسجة؛ المظلّلات تاليًا",
   "The new Outlook":
     "Outlook الجديد",
   "WebView2 and MSIX packages":

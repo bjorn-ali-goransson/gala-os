@@ -220,6 +220,12 @@ pub fn collect() -> Result<Option<Programs>, Refusal> {
             what: "a D3DKMT keyed mutex open (its state is not carried)",
         });
     }
+    // The same for a shared texture: the resource table is the kernel's
+    // own, and the global handles programs hold name entries in it
+    // (nt::sharedgpu, ROADMAP GPU).
+    if crate::nt::sharedgpu::any_open() {
+        return Err(Refusal::Kernel("a shared GPU resource is registered (it is not carried)"));
+    }
     // Nothing goes to the page file while the programs are carried.
     crate::nt::pagefile::hold(true);
     let collected = wait_quiet().and_then(|threads| collect_stopped(&processes, threads));
@@ -864,11 +870,18 @@ fn check_object(
         ObjectBody::Directory(_) | ObjectBody::SymbolicLink(_) => {
             return Err(refuse("an object directory or link handle"));
         }
+        // `collect` refuses the run before this, so a handle to one is
+        // only reached when nothing is registered and the program is
+        // between its open and its first request.
+        ObjectBody::SharedGpuFile(_) => {
+            return Err(refuse("an open shared GPU resource"));
+        }
         ObjectBody::Volume
         | ObjectBody::VolumeFile(_)
         | ObjectBody::DiskDevice(_)
         | ObjectBody::Disk(_)
         | ObjectBody::NullDevice
+        | ObjectBody::SharedGpuDevice
         | ObjectBody::MupDevice
         | ObjectBody::Null(_) => return Err(refuse("a device handle")),
     }

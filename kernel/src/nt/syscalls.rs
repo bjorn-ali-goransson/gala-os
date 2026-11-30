@@ -6022,6 +6022,18 @@ impl Call<'_> {
         }))
     }
 
+    /// Whether OBJECT_ATTRIBUTES name `\Device\SharedGpuResource`
+    /// (`\\.\SharedGpuResource`) itself, with nothing below it.
+    fn names_shared_gpu(&self, attrs_ptr: u64) -> Result<bool, NtStatus> {
+        let Some((0, name, attributes)) = self.raw_object_attributes(attrs_ptr)? else {
+            return Ok(false);
+        };
+        let ci = attributes & OBJ_CASE_INSENSITIVE != 0;
+        Ok(namespace::lookup_parse(None, &name, ci).is_ok_and(|(device, rest)| {
+            matches!(device.body, ObjectBody::SharedGpuDevice) && rest.is_empty()
+        }))
+    }
+
     /// The handle attributes (OBJ_INHERIT) asked for in OBJECT_ATTRIBUTES.
     fn handle_attributes(&self, attrs_ptr: u64) -> Result<u32, NtStatus> {
         Ok(self.raw_object_attributes(attrs_ptr)?.map_or(0, |(_, _, a)| a & HANDLE_ATTRIBUTES))
@@ -6087,6 +6099,8 @@ impl Call<'_> {
                 return NtStatus::NO_MEMORY;
             };
             (object, file::FILE_OPENED)
+        } else if tri!(self.names_shared_gpu(attrs_ptr)) {
+            (tri!(super::sharedgpu::open()), file::FILE_OPENED)
         } else if let Some(name) = tri!(self.pipe_name(attrs_ptr)) {
             let synchronous = options
                 & (file::FILE_SYNCHRONOUS_IO_ALERT | file::FILE_SYNCHRONOUS_IO_NONALERT)
@@ -6542,6 +6556,101 @@ fn nt_open_file(call: &mut Call<'_>) -> NtStatus {
 /// controls so far. Requests complete before returning (see
 /// docs/ARCHITECTURE.md, "AFD"): the IO_STATUS_BLOCK is written and the
 /// event set on success.
+/// A request to `\Device\SharedGpuResource` (nt::sharedgpu): DXVK's
+/// three and gala's three, all METHOD_BUFFERED and all answered before
+/// the call returns. Gives back the Information to report.
+fn shared_gpu_control(
+    call: &Call<'_>,
+    file: &super::sharedgpu::File,
+    code: u32,
+    input: (u64, u32),
+    output: (u64, u32),
+) -> Result<u64, NtStatus> {
+    use super::sharedgpu;
+    // Every input this device takes is small and of a fixed shape; a
+    // longer one is the caller describing something else.
+    let read_input = |most: usize| -> Result<Vec<u8>, NtStatus> {
+        let len = input.1 as usize;
+        if len > most {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len).map_err(|_| NtStatus::NO_MEMORY)?;
+        buf.resize(len, 0);
+        if !buf.is_empty() {
+            call.process.read(input.0, &mut buf).map_err(|_| NtStatus::ACCESS_VIOLATION)?;
+        }
+        Ok(buf)
+    };
+    match code {
+        // DXVK's three: open the KMT handle a program handed it, then
+        // write or read the metadata that says what texture it is.
+        sharedgpu::IOCTL_OPEN => {
+            let packet = read_input(sharedgpu::OPEN_MAX)?;
+            sharedgpu::bind(file, sharedgpu::global_handle(&packet)?)?;
+            Ok(0)
+        }
+        sharedgpu::IOCTL_SET_METADATA => {
+            sharedgpu::set_metadata(file, &read_input(sharedgpu::METADATA_MAX)?)?;
+            Ok(0)
+        }
+        sharedgpu::IOCTL_GET_METADATA => {
+            let data = sharedgpu::metadata(file)?;
+            if data.len() > output.1 as usize {
+                return Err(NtStatus::BUFFER_TOO_SMALL);
+            }
+            call.process.write(output.0, &data).map_err(|_| NtStatus::ACCESS_VIOLATION)?;
+            Ok(data.len() as u64)
+        }
+        // gala's three, which no Windows driver has and only gala's
+        // Vulkan layer asks for: a section becomes a resource, a
+        // resource's section is handed back, a registration is let go.
+        sharedgpu::IOCTL_REGISTER => {
+            let packet = read_input(8)?;
+            if packet.len() < 8 || (output.1 as usize) < 4 {
+                return Err(NtStatus::INVALID_PARAMETER);
+            }
+            let handle = u64::from_le_bytes(packet[..8].try_into().unwrap());
+            let entry = call.handle(Handle(handle))?;
+            let section = entry.require(SECTION_MAP_READ | SECTION_MAP_WRITE)?;
+            if !is_section(section) {
+                return Err(NtStatus::OBJECT_TYPE_MISMATCH);
+            }
+            let global = sharedgpu::register(section.clone())?;
+            call.process
+                .write(output.0, &global.to_le_bytes())
+                .map_err(|_| NtStatus::ACCESS_VIOLATION)?;
+            Ok(4)
+        }
+        sharedgpu::IOCTL_SECTION => {
+            let global = sharedgpu::global_handle(&read_input(4)?)?;
+            if (output.1 as usize) < 8 {
+                return Err(NtStatus::INVALID_PARAMETER);
+            }
+            let entry = HandleEntry {
+                object: sharedgpu::section_of(global)?,
+                access: SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_WRITE,
+                attributes: 0,
+            };
+            let handle = call.process.handles.lock().insert(entry)?;
+            if call.process.write(output.0, &handle.0.to_le_bytes()).is_err() {
+                let closed = call.process.handles.lock().close(handle);
+                drop(closed);
+                return Err(NtStatus::ACCESS_VIOLATION);
+            }
+            Ok(8)
+        }
+        sharedgpu::IOCTL_RELEASE => {
+            sharedgpu::release(sharedgpu::global_handle(&read_input(4)?)?)?;
+            Ok(0)
+        }
+        _ => {
+            super::ledger::record("NtDeviceIoControlFile", "shared gpu resource", u64::from(code));
+            Err(NtStatus::INVALID_DEVICE_REQUEST)
+        }
+    }
+}
+
 fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
     let (handle, event, apc, iosb, code) =
         (arg!(call, 0), arg!(call, 1), arg!(call, 2), arg!(call, 4), arg!(call, 5) as u32);
@@ -6610,6 +6719,15 @@ fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
         }
         let event = tri!(start_io(call, &entry.object, event));
         tri!(call.write_iosb(iosb, NtStatus::SUCCESS, out.len() as u64));
+        finish_io(&entry.object, event.as_ref(), None, NtStatus::SUCCESS);
+        return NtStatus::SUCCESS;
+    }
+    if let ObjectBody::SharedGpuFile(file) = &entry.object.body {
+        let _ = apc;
+        let information =
+            tri!(shared_gpu_control(call, file, code, (input, input_len), (output, output_len)));
+        let event = tri!(start_io(call, &entry.object, event));
+        tri!(call.write_iosb(iosb, NtStatus::SUCCESS, information));
         finish_io(&entry.object, event.as_ref(), None, NtStatus::SUCCESS);
         return NtStatus::SUCCESS;
     }

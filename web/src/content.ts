@@ -163,7 +163,7 @@ export const componentGroups: ComponentGroup[] = [
       {
         name: "Direct3D 9 to 12",
         status: "building",
-        what: "Direct3D over Vulkan through DXVK and vkd3d-proton, in software first. Direct3D 11 works through DXVK on lavapipe: a device and a swap chain clear, copy and present into a window on the desktop. Drawing with shaders comes next, then Direct3D 9, 10 and 12.",
+        what: "Direct3D over Vulkan through DXVK and vkd3d-proton, in software first. Direct3D 11 works through DXVK on lavapipe: a device and a swap chain clear, copy and present into a window on the desktop, and one device can hand a texture to another the way Office draws its panes. Drawing with shaders comes next, then Direct3D 9, 10 and 12.",
       },
       {
         name: "GPU acceleration",
@@ -311,7 +311,7 @@ export const focus: Focus[] = [
       {
         label: "Direct3D 11 in software",
         status: "building",
-        detail: "DXVK over Mesa's lavapipe presents to a window; shaders next",
+        detail: "DXVK over Mesa's lavapipe presents and shares textures; shaders next",
       },
       {
         label: "The new Outlook",

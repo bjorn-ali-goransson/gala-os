@@ -1206,6 +1206,31 @@ pub fn promote(process: &Process, deciding: &super::object::ObjectRef, status: N
                 status.0,
                 exception_name(status)
             );
+            // And the frames it came through. An address inside a third
+            // party's DLL names nothing on its own: the call path into
+            // it is what says whose call reached it, and for a note no
+            // report is written from those frames are otherwise kept
+            // nowhere at all. ntdll walked them already (`Walk`); this
+            // only prints what the report would have printed.
+            if let Some(walk) = &left.walk
+                && walk.kept > 0
+            {
+                info!(
+                    "exception note:   thread {tid} came through {} frame{}, the walk \
+                         stopping at {}{}",
+                    walk.frames,
+                    if walk.frames == 1 { "" } else { "s" },
+                    walk.ending(),
+                    if walk.frames > walk.kept {
+                        ", frames past the first 12 not kept"
+                    } else {
+                        ""
+                    }
+                );
+                for (i, &ip) in walk.ips.iter().take(walk.kept as usize).enumerate() {
+                    info!("exception note:     frame {i}: {}", At::of(process, ip));
+                }
+            }
         }
     });
 }

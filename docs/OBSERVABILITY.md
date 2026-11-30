@@ -1446,7 +1446,10 @@ a new line, since QEMU's end can cut the guest's last one off):
    0x100 vk 0x47 ...`, `not taken by its program`, `dropped (queue
    full)`: kept whether or not `events=window` is on, so input a
    program ignored shows where it went and whether the program took it,
-   in a run whose timing a trace would change), then what the run armed
+   in a run whose timing a trace would change), the shared textures a
+   Direct3D runtime registered when there are any (`statedump: shared
+   gpu resources: 3 registered, 1 with metadata`, ARCHITECTURE
+   "Sharing a texture"), then what the run armed
    and what it saw -- the stack captures', the call trace's, the ETW
    session's and the import trace's own summaries, each a line only when
    its option was given (`nt::log_armed_stats`): an arming that produced
@@ -1661,10 +1664,20 @@ parameters describe and where it happened:
 
 ```
 exception note: crash.exe (pid 4) thread 12 took an unhandled 0xc06d007e (delay-loaded DLL not found: gala_missing.dll ordinal 4660) at 0x140001174 (crash.exe+0x1174) too, and the crash report is not written from it: the process ends with 0xc06d007f (delay-loaded function not found), which thread 8 took
+exception note:   thread 12 came through 6 frames, the walk stopping at no return address: the stack's end
+exception note:     frame 0: 0x140001174 (crash.exe+0x1174)
+exception note:     frame 1: 0x1400011e0 (crash.exe+0x11e0)
 ```
 
 so an exception that happened and ended nothing is still named
-somewhere, by the name it would carry in a crash report. The clause
+somewhere, by the name it would carry in a crash report. **The frames
+come with it**: ntdll walked them when it looked for a handler, and the
+note has held them all along, so printing them costs nothing and the
+line alone would be worth little -- an address inside a third party's
+DLL names nothing by itself, and the call path into it is what says
+whose call reached it. Word's start-up is the case that asks for it: the
+fault that ends it is inside the Vulkan driver, in a thread whose note
+no report is written from (ROADMAP OF). The clause
 after the code is one piece of text (`About`) shared by the three lines
 that describe an exception outside a report -- this one, the withdrawal
 above and the warning that a thread had no room for notes of its own:

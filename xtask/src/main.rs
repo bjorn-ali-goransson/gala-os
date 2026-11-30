@@ -315,6 +315,16 @@ const USER_DLLS: &[Dll] = &[
     Dll { package: "d3d11", file: "d3d11.dll", exported_as: "testd3d11.dll" },
     Dll { package: "d3d12", file: "d3d12.dll", exported_as: "testd3d12.dll" },
     Dll { package: "dcomp", file: "dcomp.dll", exported_as: "testdcomp.dll" },
+    // gala's Vulkan layer (G2): the win32 external memory extension
+    // over a software ICD that has not got it, which is what a shared
+    // Direct3D texture needs (ARCHITECTURE "Sharing a texture"). The
+    // loader loads it from its own implicit layer key, so it is a DLL
+    // of gala's own in System32, not a third party's beside a program.
+    Dll {
+        package: "vk_layer_gala",
+        file: "vk_layer_gala.dll",
+        exported_as: "testvk_layer_gala.dll",
+    },
     // The HLSL compiler's DLL: D3DCreateBlob; no compiler yet (G2).
     Dll {
         package: "d3dcompiler_47",
@@ -1105,7 +1115,44 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("vk_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
     ("vk_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("vk_test", "user/mesa/lavapipe.regseed", "registry"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("vk_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("vk_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("vk_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("vk_test", "user/bin/vk_test.exe", "gala"),
+    // vk_share_test (GPU G2): the same stack as vk_test, plus gala's
+    // Vulkan layer, which gives the software driver the win32 external
+    // memory DXVK needs for a shared texture, and the kernel's
+    // shared-resource device (ARCHITECTURE "Sharing a texture").
+    ("vk_share_test", "ntdll.dll", "Windows/System32"),
+    ("vk_share_test", "kernel32.dll", "Windows/System32"),
+    ("vk_share_test", "msvcrt.dll", "Windows/System32"),
+    ("vk_share_test", "user32.dll", "Windows/System32"),
+    ("vk_share_test", "gdi32.dll", "Windows/System32"),
+    ("vk_share_test", "advapi32.dll", "Windows/System32"),
+    ("vk_share_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("vk_share_test", "cfgmgr32.dll", "Windows/System32"),
+    ("vk_share_test", "dxgi.dll", "Windows/System32"),
+    ("vk_share_test", "shell32.dll", "Windows/System32"),
+    ("vk_share_test", "shlwapi.dll", "Windows/System32"),
+    ("vk_share_test", "ole32.dll", "Windows/System32"),
+    (
+        "vk_share_test",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("vk_share_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
+    ("vk_share_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
+    ("vk_share_test", "user/mesa/lavapipe.regseed", "registry"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("vk_share_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("vk_share_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("vk_share_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("vk_share_test", "user/bin/vk_share_test.exe", "gala"),
     // d3d11_test (GPU G2): Direct3D 11 through DXVK (PREBUILT dxvk) over
     // the same Vulkan stack as vk_test. DXVK's d3d11.dll and dxgi.dll go
     // beside the program, where a game ships them, not into System32:
@@ -1136,6 +1183,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d3d11_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
     ("d3d11_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("d3d11_test", "user/mesa/lavapipe.regseed", "registry"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("d3d11_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("d3d11_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("d3d11_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
     ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
     ("d3d11_test", "user/bin/d3d11_test.exe", "gala"),
@@ -1166,6 +1219,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d2d1_device_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
     ("d2d1_device_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("d2d1_device_test", "user/mesa/lavapipe.regseed", "registry"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("d2d1_device_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("d2d1_device_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("d2d1_device_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("d2d1_device_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
     ("d2d1_device_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
     ("d2d1_device_test", "user/bin/d2d1_device_test.exe", "gala"),
@@ -1198,6 +1257,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d3d10_1_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
     ("d3d10_1_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("d3d10_1_test", "user/mesa/lavapipe.regseed", "registry"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("d3d10_1_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("d3d10_1_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("d3d10_1_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("d3d10_1_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
     ("d3d10_1_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
     ("d3d10_1_test", "user/bin/d3d10_1_test.exe", "gala"),
@@ -1227,6 +1292,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("trace_from_d3d10_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
     ("trace_from_d3d10_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("trace_from_d3d10_test", "user/mesa/lavapipe.regseed", "registry"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("trace_from_d3d10_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("trace_from_d3d10_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("trace_from_d3d10_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("trace_from_d3d10_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
     ("trace_from_d3d10_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
     ("trace_from_d3d10_test", "user/bin/d3d10_1_test.exe", "gala"),
@@ -1257,6 +1328,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("trace_from_across_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
     ("trace_from_across_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("trace_from_across_test", "user/mesa/lavapipe.regseed", "registry"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("trace_from_across_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("trace_from_across_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("trace_from_across_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("trace_from_across_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
     ("trace_from_across_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
     ("trace_from_across_test", "user/bin/d3d10_1_test.exe", "gala"),
@@ -3070,6 +3147,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("office_word", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
     ("office_word", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("office_word", "user/mesa/lavapipe.regseed", "registry"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("office_word", "vk_layer_gala.dll", "Windows/System32"),
+    ("office_word", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("office_word", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("office_word", "user/office_install/uls_logging.regseed", "registry"),
     // office_install_gui: office_install's files (MODULE_SETS) and the
     // configuration that shows ODT's and Click-to-Run's windows.
@@ -8693,6 +8776,56 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // GPU G2: sharing a Vulkan allocation between two devices of one
+        // process by a win32 KMT handle, and DXVK's metadata channel
+        // beside it. This is the sequence DXVK performs for a D3D11
+        // shared texture, which is how Office's compositor gets the
+        // frames Word draws, and the descriptor write that turns one of
+        // those textures into something a draw can read. The expected
+        // answers were measured on a current Windows GPU driver
+        // (user/vk_share_test/main.c).
+        name: "vk_share_test",
+        cmdline: "qemu_exit run=vk_share_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "KMT result 0 features 0x6 compatible 0x4",
+            "vk_share_test: kmt handle given",
+            "vk_share_test: kmt handle shape global",
+            // VK_EXT_descriptor_heap is the descriptor path DXVK 3.2
+            // takes over a software driver, so the shared image a
+            // compositor samples is described through it and never
+            // gets a VkImageView of its own.
+            "vk_share_test: VK_EXT_descriptor_heap offered",
+            "vk_share_test: sampled descriptor of a shared image -> 0",
+            // And a storage descriptor of a shared image the usage of
+            // which asked for one: lavapipe builds the descriptor for
+            // an imported image as readily as for its own.
+            "vk_share_test: storage descriptor of a shared image -> 0",
+            // The layer's check of the descriptor invariant, in its legal
+            // direction: a sampled descriptor of an image created
+            // COLOR_ATTACHMENT|SAMPLED (0x14, type 2) and a storage one of
+            // an image created COLOR_ATTACHMENT|SAMPLED|STORAGE (0x1c,
+            // type 3). A row only carries these details when the usage the
+            // image was created with held every bit its descriptor needed,
+            // so their presence is the check passing, not merely running.
+            "\"service\":\"vk_layer_gala.dll!descriptor of an image\",\"what\":\"reached\",\"detail\":8589934612",
+            "\"service\":\"vk_layer_gala.dll!descriptor of an image\",\"what\":\"reached\",\"detail\":12884901916",
+            // The specification's own exception, which the check must
+            // not call a mistake: a sampled descriptor of an image
+            // created TRANSFER_SRC|COLOR_ATTACHMENT (0x11) with
+            // VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, which says it may be
+            // viewed that way. The write is legal and succeeds; the row
+            // carries the extended-usage bit (1 << 48) above the bit
+            // the type needed (4 << 40) and its type (2 << 32), which
+            // is how the ledger tells a driver's limit from a
+            // program's error.
+            "vk_share_test: extended-usage sampled descriptor of a shared image -> 0",
+            "\"service\":\"vk_layer_gala.dll!descriptor of an image the driver must widen\",\"what\":\"unsupported\",\"detail\":285881613156369",
+            "vk_share_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // GPU G2: Direct3D 11 through DXVK over the Vulkan stack vk_test
         // uses (Mesa's lavapipe): a device and a DXGI swap chain on a
         // window, the back buffer cleared and a second render target
@@ -14206,6 +14339,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "(crash.exe+0x",
             "too, and the crash report is not written from it: the process ends \
              with 0xe0000044 (exception), which thread",
+            // And the frames that note came through, which no report
+            // prints: an address inside a DLL names nothing on its own,
+            // and Word dies of a fault inside the Vulkan driver whose
+            // caller is the whole question (ROADMAP OF).
+            "exception note:   thread",
+            "came through ",
+            ", the walk stopping at ",
+            "exception note:     frame 0: ",
             // And the report, from the note of the exception that ended it.
             "crash report: crash.exe (pid 4) ended by an unhandled exception 0xe0000044 \
              (exception) in thread",

@@ -65,6 +65,10 @@ pub fn full_dump() {
     crate::wayland::dump();
     // Each session's windows (RS step B2).
     crate::nt::session::dump();
+    // Shared textures a Direct3D runtime registered (ROADMAP GPU G2).
+    if crate::nt::sharedgpu::any_open() {
+        info!("statedump: shared gpu resources: {}", crate::nt::sharedgpu::Summary);
+    }
     // gala-um: the host's allocator, no frame figures worth printing.
     #[cfg(not(feature = "hosted"))]
     {

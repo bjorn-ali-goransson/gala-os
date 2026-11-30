@@ -46,6 +46,7 @@ pub mod scm_run;
 pub mod section;
 pub mod security;
 pub mod session;
+pub mod sharedgpu;
 pub mod stack_at;
 pub mod stats;
 pub mod status;
@@ -78,6 +79,11 @@ pub fn init() {
     }
     if let Err(e) = disk::init() {
         warn!("disk: cannot name it: {e:?}");
+    }
+    // Without the shared-resource device a program can still draw; only
+    // a shared texture fails, and it says so itself (nt::sharedgpu).
+    if let Err(e) = sharedgpu::init() {
+        warn!("gpu: cannot name the shared resource device: {e:?}");
     }
     if let Err(e) = pipe::init() {
         panic!("named pipes: {e:?}");
