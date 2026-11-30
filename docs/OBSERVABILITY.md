@@ -806,7 +806,10 @@ took.
   answers no HRESULT has no failing value to tell from a working one and
   keeps its `reached` row alone, and a method that records its own
   answer (the list above) is left to do it, or one refusal would be
-  counted twice. Scenario `d2d1_test` holds it to the refusals the test
+  counted twice. A wrapper is written into a vtable slot, so a DLL's
+  own **exports** are outside this: an export that refuses records only
+  if it says so itself, and four in the graphics stack do not (ROADMAP
+  OT3b). Scenario `d2d1_test` holds it to the refusals the test
   makes on purpose: a geometry group asked for a fill mode past winding
   (E_INVALIDARG, `detail` 2147942487) and for a source another factory
   made (D2DERR_WRONG_FACTORY, 2291728402), and a device context bound to
