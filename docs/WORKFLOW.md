@@ -4922,6 +4922,35 @@ Scenarios that fail now and then, and what is known.
   thing to widen -- the ratio has to be measured against time the guest
   ran, which the guest cannot see today; until it can, run it with the
   host quiet (`XTASK_VMS=1`).
+- **arm_taskmgr taking three times its usual time**: it spends 143 s in
+  the kernel run alone on an idle host and 146 s on CI, against its
+  300 s limit (`SLOW_SCENARIOS`), and one run took 413.6 s of run time
+  with nothing waiting for a host CPU and was killed. What is big enough
+  to vary that much is the step that waits for 400 execves in the
+  busybox distribution: it samples `tasks.processes()` in a loop as fast
+  as the queries come, against the churn it is waiting on, over two
+  emulated processors (the failing run: the churn shell alone 87124 ms,
+  23934 samples). Why that run cost three times the others is not
+  explained -- the serial log has no timestamps, so what there is to go
+  on is the `after <n> ms` on the process lines -- and `XTASK_REPEAT` is
+  the way to hunt it. The limit is not the thing to widen ("Test speed
+  and environments"): CI finishes it in half of it. The step's own bound
+  is, though -- `END_WAIT_MS` in `user/taskmgr_test` is 300 s, the whole
+  scenario's limit, so a step that ever really waits it out is killed
+  before it can say which bound it missed. Owner: TM.
+- **A line in a failed run's log may have printed after its deadline**:
+  the marker the screen check waits for is looked for in the log while
+  the machine runs ("Screen checks"), and a timeout ends that looking,
+  not the machine -- xtask then asks the guest for a state dump over an
+  NMI, and the guest runs on while it waits. Lines printed in that
+  window still reach the serial log, where they sit in the guest's own
+  order, above xtask's lines, with nothing to say they came late. The
+  arm_taskmgr run above ends `taskmgr_test: ready` at log line 3465 of
+  3550 and `xtask: screen: nothing printed "taskmgr_test: ready"` at
+  3472, and both are right: the marker printed in the 113 s the machine
+  ran past the kill. The `xtask: vm time:` line is what says there was
+  such a window (413.6 s against the 300 s it timed out at); a marker
+  below a timeout is evidence of nothing until that line is read.
 
 #### Reproducing the Java corruption: `java_stress`
 

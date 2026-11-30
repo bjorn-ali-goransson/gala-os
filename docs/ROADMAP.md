@@ -8723,6 +8723,14 @@ Each entry: what, why it matters, the structural fix, the owning item.
   threads spinning in NtYieldExecution, two waiting on semaphores with
   count 0) after the NtReleaseSemaphore fix; whether it recurs on the
   pinned QEMU is not recorded. Owner: P1; WORKFLOW "Known intermittent".
+- **arm_taskmgr took 413.6 s once where it takes 143 s** (idle on a
+  development host) and 146 s (CI), against a 300 s limit that stays:
+  the run was killed, and the step that waits for 400 execves while
+  sampling `tasks.processes()` is the part big enough to vary that much.
+  Unexplained; `END_WAIT_MS` in `user/taskmgr_test` is the whole
+  scenario's limit, so such a step cannot report its own failure, and
+  that much is a fix of its own. Owner: TM; WORKFLOW "Known
+  intermittent".
 
 ### Pending scenarios
 
