@@ -142,6 +142,11 @@ const LEDGER_UNSUPPORTED: u32 = 2;
 const LEDGER_NOT_IMPLEMENTED: u32 = 3;
 const LEDGER_OTHER: u32 = 5;
 const LEDGER_REACHED: u32 = 9;
+/// A call this DLL answered, the HRESULT its detail (0 for success):
+/// told from `other`, which is a gap whatever its detail, so that a
+/// call that worked is not ranked among the gaps (`user_what` in
+/// `kernel/src/nt/ledger.rs`).
+const LEDGER_ANSWERED: u32 = 13;
 
 /// This DLL's name as the ledger spells it: the prefix of every row
 /// it writes and of every name a trace reports (`trace_common.rs`).
@@ -175,7 +180,7 @@ pub fn gap(what: &[u8], detail: u64) {
 /// after it shows how far it got (OBSERVABILITY "Missing-features
 /// ledger").
 pub fn answered(what: &[u8], hr: HResult) {
-    record_kind(what, LEDGER_OTHER, hr as u32 as u64);
+    record_kind(what, LEDGER_ANSWERED, hr as u32 as u64);
 }
 
 /// A method gala does not implement: recorded, E_NOTIMPL.

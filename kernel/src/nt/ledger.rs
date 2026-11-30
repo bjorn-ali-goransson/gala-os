@@ -465,8 +465,10 @@ pub fn record(service: &'static str, what: &'static str, detail: u64) {
 /// export table carries it and only the body is unwritten, which is the
 /// readiest work of the three. "reached" is not a gap at all: it is the
 /// first call that reached a method gala answers, recorded so that a
-/// program which stops in the middle of a path leaves the path it took
-/// (OBSERVABILITY "Missing-features ledger").
+/// program which stops in the middle of a path leaves the path it took,
+/// and neither is an "answered" row whose detail is zero: that is a call
+/// gala served, and this is the one kind whose own detail decides
+/// whether it is a gap (OBSERVABILITY "Missing-features ledger").
 pub fn user_what(code: u32) -> &'static str {
     match code {
         1 => "missing export",
@@ -493,6 +495,17 @@ pub fn user_what(code: u32) -> &'static str {
         // kind and then each tenfold (ntdll's `handled` module,
         // OBSERVABILITY "Handled exceptions").
         12 => "handled",
+        // A call gala answered, with the HRESULT as its detail (0 for
+        // success): what a DLL records where a working call would
+        // otherwise leave nothing behind, so that a program stopping in
+        // the middle of a path gala answers shows how far it got. It is
+        // told from "reached", which is the first arrival at a method
+        // and says nothing of what came back, and from "other", which
+        // is a gap whatever its detail: a row of this kind is one only
+        // when its detail is a failing status, which is what lets a
+        // triage rank the gaps and not the successes (`is_gap` in
+        // `xtask/src/triage.rs`).
+        13 => "answered",
         // 5 and anything else: a gap a DLL reports without a kind of its
         // own (gala's DLLs pass 5).
         _ => "other",

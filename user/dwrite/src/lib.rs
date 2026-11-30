@@ -132,9 +132,12 @@ pub fn missing(what: &[u8], detail: u64) {
 }
 
 /// Records `dwrite.dll!<what>`: a call a program made and was answered,
-/// the HRESULT as the detail (0 for success). A call that works leaves
-/// nothing else behind, so a program that stops right after one shows
-/// how far it got (OBSERVABILITY "Missing-features ledger").
+/// the HRESULT as the detail (0 for success; ledger kind 13,
+/// "answered"). A call that works leaves nothing else behind, so a
+/// program that stops right after one shows how far it got -- and the
+/// kind is not a gap's, so a run's thousands of answered layouts are
+/// not ranked as things gala lacks (OBSERVABILITY "Missing-features
+/// ledger").
 pub fn answered(what: &[u8], hr: HResult) {
     let mut name = [0u8; 96];
     let mut n = 0;
@@ -146,7 +149,7 @@ pub fn answered(what: &[u8], hr: HResult) {
         n += 1;
     }
     // SAFETY: a valid buffer; the service only reads it.
-    unsafe { GalaRecordMissing(name.as_ptr(), n, 5, hr as u32 as u64) };
+    unsafe { GalaRecordMissing(name.as_ptr(), n, 13, hr as u32 as u64) };
 }
 
 /// A COM interface identifier, as the bytes of a GUID in memory.
@@ -337,7 +340,7 @@ macro_rules! reached {
 
 /// `reached!`'s record (ledger kind 9, "reached"): the first call that
 /// reached a method, which is a path and not a gap -- nor a call
-/// answered S_OK, which `answered` records. Call it through the macro,
+/// answered S_OK, which `answered` records under a kind of its own. Call it through the macro,
 /// which keeps it to the first time.
 pub fn reached_now(what: &[u8]) {
     let mut name = [0u8; 96];

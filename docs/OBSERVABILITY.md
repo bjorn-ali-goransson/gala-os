@@ -577,7 +577,7 @@ took.
   `loader_test`),
   `reached` (not a gap at all: the first call that reached a method gala
   answers, so that a program stopping in the middle of a path leaves the
-  path it took; it is told from a call answered S_OK, which `other`
+  path it took; it is told from a call answered S_OK, which `answered`
   records with the HRESULT as its detail), `waited` (not a gap either:
   a lock inside one of gala's own DLLs that a thread has been waiting
   a second for, named `<dll>!<what the lock protects>` with a suffix
@@ -592,7 +592,16 @@ took.
   code as its detail; "Handled exceptions" below. Its `hits` is the
   number of reports and not of exceptions, because a row is written per
   report and the reports are the first of a (code, place) pair and then
-  each tenfold of its count) and
+  each tenfold of its count),
+  `answered` (a call gala answered, the HRESULT as its detail: what a
+  DLL records where a working call would otherwise leave nothing behind.
+  It is the one kind whose own detail says whether it is a gap -- zero
+  is a call served, a failing status a program turned away -- and it is
+  told from `reached`, which is the first arrival at a method and says
+  nothing of what came back. A triage's lines rank by hits, and a path
+  outweighs a want by its nature: a run of Word left 364 text layouts
+  answered S_OK, which headed `missing (ledger)` while the gaps that
+  stopped it sat below the cut) and
   `other`. `stub`,
   `stub refused` and `not implemented` are also logged as they happen,
   because a run cut short by a snapshot never dumps the ledger; only
@@ -757,7 +766,7 @@ took.
   made by gala's d2d1)`), and `<interface> QueryInterface` with the IID's
   first dword for an interface it does not answer (ID2D1Factory1's
   0xbb12d362, the GDI interop interface's 0xe0db51c3).
-  **A call that works is recorded too**, "other" with the HRESULT as
+  **A call that works is recorded too**, "answered" with the HRESULT as
   the detail (0 for success), because a call that works leaves nothing
   else behind: the ledger would otherwise go quiet exactly where a
   program stops in the middle of a path this DLL answers, which is what
@@ -785,8 +794,8 @@ took.
   `ID2D1Factory::CreateDxgiSurfaceRenderTarget` (Direct2D 1.0's way onto
   a surface, which a program with its own Direct3D 10 device takes) and
   `ID2D1RenderTarget::EndDraw`.
-  **A refused call is recorded whatever the method**, "other" with the
-  HRESULT as the detail, by the wrapper itself and whether or not a
+  **A refused call is recorded whatever the method**, "answered" with
+  the HRESULT as the detail, by the wrapper itself and whether or not a
   trace is armed. A `reached` row says a program got to a method and
   nothing in it says the method turned the program away, so a slot that
   answers E_INVALIDARG every time reads exactly like one that answers
@@ -813,11 +822,16 @@ took.
   bitmap lock at BeginDraw or EndDraw is `BeginDraw(WIC bitmap lock)` or
   `EndDraw(...)` with the HRESULT, and EndDraw returns it.
   DirectWrite (dwrite) keeps the same two halves:
-  `dwrite.dll!IDWriteFactory::<method>`, "unsupported", for the factory
-  methods not built (CreateTextFormat, CreateTextLayout,
-  CreateTextAnalyzer, GetGdiInterop, ...) and for the cases a built one
+  `dwrite.dll!IDWriteFactory<n>::<method>`, "unsupported", for the
+  methods of the factory's later revisions that are not built (every
+  slot of IDWriteFactory1 through IDWriteFactory7 exists and records the
+  name its header gives it, because a program that takes the factory for
+  a later revision on the Windows version alone would otherwise call a
+  word past the end of the vtable), and for the cases a built method
   turns away (`CreateGlyphRunAnalysis(sideways)`, `CreateFontFace(file
-  or options)`, and `font file (Windows\Fonts\selawk*.ttf)` with the
+  or options)`, `CreateTextLayout: a text format of another
+  implementation`, the three `CreateGdiCompatibleTextLayout` cases, and
+  `font file (Windows\Fonts\selawk*.ttf)` with the
   font's index when gala's own font cannot be read, so a text run with
   no font behind it says so), and
   `<interface>::QueryInterface({IID}): refused` for an interface it does
@@ -828,12 +842,19 @@ took.
   its loader and its stream record the first time a program reaches
   each of their methods, so a program's way from
   GetSystemFontCollection to a glyph run's alpha texture is in the
-  ledger whether or not it ends in a gap.
+  ledger whether or not it ends in a gap. The factory's own methods that
+  are built record what they answered besides, "answered" with the
+  HRESULT as the detail: the text formats, layouts, GDI-compatible
+  layouts, analyzers, typographies, number substitutions, rendering
+  parameters, ellipsis signs and LOGFONT conversions a program was
+  given. Word's startup leaves 364 GDI-compatible layouts and 151 text
+  formats, all S_OK, which is how a run says the text it laid out was
+  laid out by gala's DirectWrite and not refused by it.
   Direct3D 10.1 (d3d10_1): `d3d10_1.dll!ID3D10Device1::<method>`, "not
   implemented", for each of the eighty-seven methods not built (the
   pipeline, the views, the states, the queries), so a run names the ones
   a program asks for and nothing else is guessed; the device and the
-  calls that work, "other" with the HRESULT as the detail (0 for
+  calls that work, "answered" with the HRESULT as the detail (0 for
   success): `D3D10CreateDevice1`, `ID3D10Device::CreateTexture2D` and
   `ID3D10Device::CopyResource`. A device this DLL turns away is
   "unsupported" with what was asked for as the detail (`level << 32 |
@@ -841,9 +862,9 @@ took.
   Direct3D 11 has no name for), `D3D10CreateDevice1 feature level` (none
   asked for) and `D3D10CreateDevice1 flags` (the flags dropped, as the
   detail); one Direct3D 11 itself refused, or whose d3d11.dll is not
-  there, is "other" with the reason in the name
-  (`D3D10CreateDevice1 (Direct3D 11 refused)`, `(no d3d11.dll)`, `(no
-  D3D11CreateDevice)`). `ID3D10Device1 QueryInterface` and
+  there, is "answered" with the reason in the name and the status as the
+  detail (`D3D10CreateDevice1 (Direct3D 11 refused)`, `(no d3d11.dll)`,
+  `(no D3D11CreateDevice)`). `ID3D10Device1 QueryInterface` and
   `ID3D10Texture2D QueryInterface` carry the IID's first dword for an
   interface neither this DLL nor the Direct3D 11 object under it
   answers.

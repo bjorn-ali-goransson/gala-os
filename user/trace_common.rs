@@ -150,9 +150,12 @@ pub fn reached_now(what: &[u8]) {
 
 /// A wrapped slot's refusal, in the including DLL's own ledger, with the
 /// status as the detail. Call it through [`answered_status!`], which
-/// keeps it to the answers that are refusals.
+/// keeps it to the answers that are refusals. Its kind is the one a
+/// method that records its own answer uses (`answered`): one kind for
+/// every row these DLLs write about what a call was answered, whose
+/// detail then says whether the program was served or turned away.
 pub fn refused_now(what: &[u8], hr: i32) {
-    crate::record_kind(what, crate::LEDGER_OTHER, hr as u32 as u64);
+    crate::record_kind(what, crate::LEDGER_ANSWERED, hr as u32 as u64);
 }
 
 /// As long as the ledger's names, which is what a `trace_from=` value

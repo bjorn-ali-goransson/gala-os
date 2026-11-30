@@ -10388,9 +10388,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // rows to hold it to: a fill mode past WINDING and a source
             // another factory made, each refused once, and a device
             // context bound to no DC and then to an invalid one.
-            r#"ledger: {"service":"d2d1.dll!ID2D1Factory::CreateGeometryGroup","what":"other","detail":2147942487,"hits":1"#,
-            r#"ledger: {"service":"d2d1.dll!ID2D1Factory::CreateGeometryGroup","what":"other","detail":2291728402,"hits":1"#,
-            r#"ledger: {"service":"d2d1.dll!ID2D1DCRenderTarget::BindDC","what":"other","detail":2147942487,"hits":2"#,
+            r#"ledger: {"service":"d2d1.dll!ID2D1Factory::CreateGeometryGroup","what":"answered","detail":2147942487,"hits":1"#,
+            r#"ledger: {"service":"d2d1.dll!ID2D1Factory::CreateGeometryGroup","what":"answered","detail":2291728402,"hits":1"#,
+            r#"ledger: {"service":"d2d1.dll!ID2D1DCRenderTarget::BindDC","what":"answered","detail":2147942487,"hits":2"#,
             "exited with status 0x00000000",
         ],
     },
@@ -10445,9 +10445,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // (OBSERVABILITY "Missing-features ledger"): what says how
             // far a program that stops on this path got, so a run of
             // this test has to leave them.
-            r#"ledger: {"service":"d2d1.dll!ID2D1Factory2::CreateDevice","what":"other","detail":0"#,
-            r#"ledger: {"service":"d2d1.dll!ID2D1Device1::CreateDeviceContext","what":"other","detail":0"#,
-            r#"ledger: {"service":"d2d1.dll!ID2D1RenderTarget::EndDraw","what":"other","detail":0"#,
+            r#"ledger: {"service":"d2d1.dll!ID2D1Factory2::CreateDevice","what":"answered","detail":0"#,
+            r#"ledger: {"service":"d2d1.dll!ID2D1Device1::CreateDeviceContext","what":"answered","detail":0"#,
+            r#"ledger: {"service":"d2d1.dll!ID2D1RenderTarget::EndDraw","what":"answered","detail":0"#,
             "exited with status 0x00000000",
         ],
     },
