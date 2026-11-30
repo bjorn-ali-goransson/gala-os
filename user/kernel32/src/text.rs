@@ -2,6 +2,18 @@
 //! imports. gala's ANSI code page is UTF-8 (65001): every `A` function
 //! takes UTF-8, so MultiByteToWideChar/WideCharToMultiByte convert UTF-8
 //! for every code page they are given.
+//!
+//! That is a divergence from the pinned Windows, whose ANSI code page is
+//! 1252 and OEM code page 437, and the conversions record it rather than
+//! leave it silent: a byte past ASCII (or a character past it the other
+//! way) converts under the code page the caller named there and as UTF-8
+//! here, so each such call leaves a ledger row with that code page as
+//! its detail. ASCII converts the same under every code page, which is
+//! why only a high byte is worth a row -- and why the divergence can
+//! only bite a program that converts text it did not write in ASCII.
+//! An invalid sequence leaves a row of its own: gala stops the run at
+//! the last good character where Windows yields U+FFFD for each bad
+//! byte, so the caller's buffer keeps whatever it held past that point.
 
 use super::*;
 
@@ -93,7 +105,7 @@ pub extern "system" fn IsDBCSLeadByteEx(_code_page: u32, _byte: u8) -> Bool {
 /// terminator; a zero output size asks for the length.
 #[unsafe(no_mangle)]
 pub extern "system" fn MultiByteToWideChar(
-    _code_page: u32,
+    code_page: u32,
     flags: u32,
     src: *const u8,
     src_len: i32,
@@ -108,11 +120,28 @@ pub extern "system" fn MultiByteToWideChar(
         let n = if src_len < 0 { strlen(src) + 1 } else { src_len as usize };
         core::slice::from_raw_parts(src, n)
     };
+    // A call whose answer is not the pinned Windows': see the module
+    // docs. `is_ascii` is only walked when the code page asked for is
+    // not UTF-8, so the common call pays nothing for the check.
+    if code_page != CP_UTF8 && !bytes.is_ascii() {
+        unsupported(
+            b"kernel32.dll!MultiByteToWideChar(code page read as UTF-8)",
+            u64::from(code_page),
+        );
+    }
     let text = match core::str::from_utf8(bytes) {
         Ok(t) => t,
         // MB_ERR_INVALID_CHARS: refuse; otherwise U+FFFD (lossy).
+        // Refusing is what Windows does with that flag, so it leaves no
+        // row; cutting the run instead of yielding U+FFFD is ours.
         Err(_) if flags & 8 != 0 => return fail_with(ERROR_NO_UNICODE_TRANSLATION, 0),
-        Err(e) => core::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or(""),
+        Err(e) => {
+            unsupported(
+                b"kernel32.dll!MultiByteToWideChar(bad byte cuts the run, no U+FFFD)",
+                (bytes.len() - e.valid_up_to()) as u64,
+            );
+            core::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or("")
+        }
     };
     let mut n = 0usize;
     for c in text.encode_utf16() {
@@ -132,7 +161,7 @@ pub extern "system" fn MultiByteToWideChar(
 /// do not apply to UTF-8).
 #[unsafe(no_mangle)]
 pub extern "system" fn WideCharToMultiByte(
-    _code_page: u32,
+    code_page: u32,
     _flags: u32,
     src: *const u16,
     src_len: i32,
@@ -150,6 +179,16 @@ pub extern "system" fn WideCharToMultiByte(
     if !used_default.is_null() {
         // SAFETY: the caller's flag.
         unsafe { *used_default = FALSE };
+    }
+    // A character past ASCII is written as UTF-8 whatever the code page
+    // asked for, where Windows writes the one byte that code page has
+    // for it (or its default character, with `used_default` set, which
+    // nothing here sets): one row with the code page as its detail.
+    if code_page != CP_UTF8 && wide.iter().any(|&u| u >= 0x80) {
+        unsupported(
+            b"kernel32.dll!WideCharToMultiByte(code page written as UTF-8)",
+            u64::from(code_page),
+        );
     }
     let mut at = 0usize;
     for c in char::decode_utf16(wide.iter().copied()) {

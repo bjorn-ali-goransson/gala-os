@@ -2243,7 +2243,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1DeviceContext::CreateBitmap", [this, size, src, pitch, props, out]);
         let answer = super::dc1_CreateBitmap(this, size, src, pitch, props, out);
-        crate::answered_call!(b"ID2D1DeviceContext::CreateBitmap", answer);
+        crate::answered_status!(b"ID2D1DeviceContext::CreateBitmap", answer);
         answer
     }
     /// ID2D1DeviceContext::CreateBitmapBrush, traced.
@@ -2259,7 +2259,7 @@ pub(crate) mod traced {
             [this, bitmap, bprops, props, out]
         );
         let answer = super::dc1_CreateBitmapBrush(this, bitmap, bprops, props, out);
-        crate::answered_call!(b"ID2D1DeviceContext::CreateBitmapBrush", answer);
+        crate::answered_status!(b"ID2D1DeviceContext::CreateBitmapBrush", answer);
         answer
     }
     /// ID2D1DeviceContext::CreateBitmapFromDxgiSurface, traced.
@@ -2289,7 +2289,7 @@ pub(crate) mod traced {
             [this, source, props, out]
         );
         let answer = super::dc1_CreateBitmapFromWicBitmap(this, source, props, out);
-        crate::answered_call!(b"ID2D1DeviceContext::CreateBitmapFromWicBitmap", answer);
+        crate::answered_status!(b"ID2D1DeviceContext::CreateBitmapFromWicBitmap", answer);
         answer
     }
     /// ID2D1DeviceContext::CreateColorContext, traced.
@@ -2305,7 +2305,7 @@ pub(crate) mod traced {
             [_this, _space, _profile, _size, out]
         );
         let answer = super::dc1_CreateColorContext(_this, _space, _profile, _size, out);
-        crate::answered_call!(b"ID2D1DeviceContext::CreateColorContext", answer);
+        crate::answered_status!(b"ID2D1DeviceContext::CreateColorContext", answer);
         answer
     }
     /// ID2D1DeviceContext::CreateColorContextFromFilename, traced.
@@ -2316,7 +2316,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1DeviceContext::CreateColorContextFromFilename", [_this, _name, out]);
         let answer = super::dc1_CreateColorContextFromFilename(_this, _name, out);
-        crate::answered_call!(b"ID2D1DeviceContext::CreateColorContextFromFilename", answer);
+        crate::answered_status!(b"ID2D1DeviceContext::CreateColorContextFromFilename", answer);
         answer
     }
     /// ID2D1DeviceContext::CreateColorContextFromWicColorContext, traced.
@@ -2330,14 +2330,17 @@ pub(crate) mod traced {
             [_this, _wic, out]
         );
         let answer = super::dc1_CreateColorContextFromWicColorContext(_this, _wic, out);
-        crate::answered_call!(b"ID2D1DeviceContext::CreateColorContextFromWicColorContext", answer);
+        crate::answered_status!(
+            b"ID2D1DeviceContext::CreateColorContextFromWicColorContext",
+            answer
+        );
         answer
     }
     /// ID2D1DeviceContext::CreateCommandList, traced.
     pub(super) extern "system" fn dc1_CreateCommandList(_this: Obj, out: *mut Obj) -> HResult {
         crate::traced!(b"ID2D1DeviceContext::CreateCommandList", [_this, out]);
         let answer = super::dc1_CreateCommandList(_this, out);
-        crate::answered_call!(b"ID2D1DeviceContext::CreateCommandList", answer);
+        crate::answered_status!(b"ID2D1DeviceContext::CreateCommandList", answer);
         answer
     }
     /// ID2D1DeviceContext::CreateEffect, traced.
@@ -2348,7 +2351,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1DeviceContext::CreateEffect", [_this, class_id, out]);
         let answer = super::dc1_CreateEffect(_this, class_id, out);
-        crate::answered_call!(b"ID2D1DeviceContext::CreateEffect", answer);
+        crate::answered_status!(b"ID2D1DeviceContext::CreateEffect", answer);
         answer
     }
     /// ID2D1DeviceContext::CreateGradientStopCollection, traced.
@@ -2378,7 +2381,7 @@ pub(crate) mod traced {
             _interpolation,
             out,
         );
-        crate::answered_call!(b"ID2D1DeviceContext::CreateGradientStopCollection", answer);
+        crate::answered_status!(b"ID2D1DeviceContext::CreateGradientStopCollection", answer);
         answer
     }
     /// ID2D1DeviceContext::CreateImageBrush, traced.
@@ -2394,7 +2397,7 @@ pub(crate) mod traced {
             [_this, _image, _iprops, _props, out]
         );
         let answer = super::dc1_CreateImageBrush(_this, _image, _iprops, _props, out);
-        crate::answered_call!(b"ID2D1DeviceContext::CreateImageBrush", answer);
+        crate::answered_status!(b"ID2D1DeviceContext::CreateImageBrush", answer);
         answer
     }
     /// ID2D1DeviceContext::DrawBitmap, traced.
@@ -2479,7 +2482,7 @@ pub(crate) mod traced {
             [_this, _effect, count]
         );
         let answer = super::dc1_GetEffectInvalidRectangleCount(_this, _effect, count);
-        crate::answered_call!(b"ID2D1DeviceContext::GetEffectInvalidRectangleCount", answer);
+        crate::answered_status!(b"ID2D1DeviceContext::GetEffectInvalidRectangleCount", answer);
         answer
     }
     /// ID2D1DeviceContext::GetEffectInvalidRectangles, traced.
@@ -2494,7 +2497,7 @@ pub(crate) mod traced {
             [_this, _effect, _rects, _count]
         );
         let answer = super::dc1_GetEffectInvalidRectangles(_this, _effect, _rects, _count);
-        crate::answered_call!(b"ID2D1DeviceContext::GetEffectInvalidRectangles", answer);
+        crate::answered_status!(b"ID2D1DeviceContext::GetEffectInvalidRectangles", answer);
         answer
     }
     /// ID2D1DeviceContext::GetEffectRequiredInputRectangles, traced.
@@ -2518,7 +2521,7 @@ pub(crate) mod traced {
             _required,
             _count,
         );
-        crate::answered_call!(b"ID2D1DeviceContext::GetEffectRequiredInputRectangles", answer);
+        crate::answered_status!(b"ID2D1DeviceContext::GetEffectRequiredInputRectangles", answer);
         answer
     }
     /// ID2D1DeviceContext::GetGlyphRunWorldBounds, traced.
@@ -2534,7 +2537,7 @@ pub(crate) mod traced {
             [_this, _origin, _run, _measuring, bounds]
         );
         let answer = super::dc1_GetGlyphRunWorldBounds(_this, _origin, _run, _measuring, bounds);
-        crate::answered_call!(b"ID2D1DeviceContext::GetGlyphRunWorldBounds", answer);
+        crate::answered_status!(b"ID2D1DeviceContext::GetGlyphRunWorldBounds", answer);
         answer
     }
     /// ID2D1DeviceContext::GetImageLocalBounds, traced.
@@ -2545,7 +2548,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1DeviceContext::GetImageLocalBounds", [_this, _image, bounds]);
         let answer = super::dc1_GetImageLocalBounds(_this, _image, bounds);
-        crate::answered_call!(b"ID2D1DeviceContext::GetImageLocalBounds", answer);
+        crate::answered_status!(b"ID2D1DeviceContext::GetImageLocalBounds", answer);
         answer
     }
     /// ID2D1DeviceContext::GetImageWorldBounds, traced.
@@ -2556,7 +2559,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1DeviceContext::GetImageWorldBounds", [_this, _image, bounds]);
         let answer = super::dc1_GetImageWorldBounds(_this, _image, bounds);
-        crate::answered_call!(b"ID2D1DeviceContext::GetImageWorldBounds", answer);
+        crate::answered_status!(b"ID2D1DeviceContext::GetImageWorldBounds", answer);
         answer
     }
     /// ID2D1DeviceContext::GetPrimitiveBlend, traced.
@@ -2595,7 +2598,7 @@ pub(crate) mod traced {
             [_this, _effect, _input, _rect]
         );
         let answer = super::dc1_InvalidateEffectInputRectangle(_this, _effect, _input, _rect);
-        crate::answered_call!(b"ID2D1DeviceContext::InvalidateEffectInputRectangle", answer);
+        crate::answered_status!(b"ID2D1DeviceContext::InvalidateEffectInputRectangle", answer);
         answer
     }
     /// ID2D1DeviceContext::IsBufferPrecisionSupported, traced.
@@ -2656,7 +2659,7 @@ pub(crate) mod traced {
         );
         let answer =
             super::dc2_CreateFilledGeometryRealization(this, g, _flattening_tolerance, out);
-        crate::answered_call!(b"ID2D1DeviceContext1::CreateFilledGeometryRealization", answer);
+        crate::answered_status!(b"ID2D1DeviceContext1::CreateFilledGeometryRealization", answer);
         answer
     }
     /// ID2D1DeviceContext1::CreateStrokedGeometryRealization, traced.
@@ -2680,7 +2683,7 @@ pub(crate) mod traced {
             style,
             out,
         );
-        crate::answered_call!(b"ID2D1DeviceContext1::CreateStrokedGeometryRealization", answer);
+        crate::answered_status!(b"ID2D1DeviceContext1::CreateStrokedGeometryRealization", answer);
         answer
     }
     /// ID2D1DeviceContext1::DrawGeometryRealization, traced.
@@ -2700,7 +2703,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1DCRenderTarget::BindDC", [this, hdc, rect]);
         let answer = super::dc_BindDC(this, hdc, rect);
-        crate::answered_call!(b"ID2D1DCRenderTarget::BindDC", answer);
+        crate::answered_status!(b"ID2D1DCRenderTarget::BindDC", answer);
         answer
     }
     /// ID2D1Factory::CreateDCRenderTarget, traced.
@@ -2711,7 +2714,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Factory::CreateDCRenderTarget", [factory, props, out]);
         let answer = super::f_CreateDCRenderTarget(factory, props, out);
-        crate::answered_call!(b"ID2D1Factory::CreateDCRenderTarget", answer);
+        crate::answered_status!(b"ID2D1Factory::CreateDCRenderTarget", answer);
         answer
     }
     /// ID2D1Factory::CreateDxgiSurfaceRenderTarget, traced.
@@ -2738,7 +2741,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Factory::CreateHwndRenderTarget", [factory, props, hprops, out]);
         let answer = super::f_CreateHwndRenderTarget(factory, props, hprops, out);
-        crate::answered_call!(b"ID2D1Factory::CreateHwndRenderTarget", answer);
+        crate::answered_status!(b"ID2D1Factory::CreateHwndRenderTarget", answer);
         answer
     }
     /// ID2D1Factory::CreateWicBitmapRenderTarget, traced.
@@ -2750,7 +2753,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Factory::CreateWicBitmapRenderTarget", [factory, bitmap, props, out]);
         let answer = super::f_CreateWicBitmapRenderTarget(factory, bitmap, props, out);
-        crate::answered_call!(b"ID2D1Factory::CreateWicBitmapRenderTarget", answer);
+        crate::answered_status!(b"ID2D1Factory::CreateWicBitmapRenderTarget", answer);
         answer
     }
     /// ID2D1HwndRenderTarget::CheckWindowState, traced.
@@ -2771,7 +2774,7 @@ pub(crate) mod traced {
     pub(super) extern "system" fn hwnd_Resize(this: Obj, size: *const SizeU) -> HResult {
         crate::traced!(b"ID2D1HwndRenderTarget::Resize", [this, size]);
         let answer = super::hwnd_Resize(this, size);
-        crate::answered_call!(b"ID2D1HwndRenderTarget::Resize", answer);
+        crate::answered_status!(b"ID2D1HwndRenderTarget::Resize", answer);
         answer
     }
     /// ID2D1RenderTarget::BeginDraw, traced.
@@ -2795,7 +2798,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1RenderTarget::CreateBitmap", [this, size, src, pitch, props, out]);
         let answer = super::t_CreateBitmap(this, size, src, pitch, props, out);
-        crate::answered_call!(b"ID2D1RenderTarget::CreateBitmap", answer);
+        crate::answered_status!(b"ID2D1RenderTarget::CreateBitmap", answer);
         answer
     }
     /// ID2D1RenderTarget::CreateBitmapBrush, traced.
@@ -2808,7 +2811,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1RenderTarget::CreateBitmapBrush", [this, bitmap, bprops, props, out]);
         let answer = super::t_CreateBitmapBrush(this, bitmap, bprops, props, out);
-        crate::answered_call!(b"ID2D1RenderTarget::CreateBitmapBrush", answer);
+        crate::answered_status!(b"ID2D1RenderTarget::CreateBitmapBrush", answer);
         answer
     }
     /// ID2D1RenderTarget::CreateBitmapFromWicBitmap, traced.
@@ -2820,7 +2823,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1RenderTarget::CreateBitmapFromWicBitmap", [this, source, props, out]);
         let answer = super::t_CreateBitmapFromWicBitmap(this, source, props, out);
-        crate::answered_call!(b"ID2D1RenderTarget::CreateBitmapFromWicBitmap", answer);
+        crate::answered_status!(b"ID2D1RenderTarget::CreateBitmapFromWicBitmap", answer);
         answer
     }
     /// ID2D1RenderTarget::CreateCompatibleRenderTarget, traced.
@@ -2844,7 +2847,7 @@ pub(crate) mod traced {
             _options,
             out,
         );
-        crate::answered_call!(b"ID2D1RenderTarget::CreateCompatibleRenderTarget", answer);
+        crate::answered_status!(b"ID2D1RenderTarget::CreateCompatibleRenderTarget", answer);
         answer
     }
     /// ID2D1RenderTarget::CreateGradientStopCollection, traced.
@@ -2861,7 +2864,7 @@ pub(crate) mod traced {
             [this, stops, n, gamma, extend, out]
         );
         let answer = super::t_CreateGradientStopCollection(this, stops, n, gamma, extend, out);
-        crate::answered_call!(b"ID2D1RenderTarget::CreateGradientStopCollection", answer);
+        crate::answered_status!(b"ID2D1RenderTarget::CreateGradientStopCollection", answer);
         answer
     }
     /// ID2D1RenderTarget::CreateLayer, traced.
@@ -2872,7 +2875,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1RenderTarget::CreateLayer", [_this, _size, out]);
         let answer = super::t_CreateLayer(_this, _size, out);
-        crate::answered_call!(b"ID2D1RenderTarget::CreateLayer", answer);
+        crate::answered_status!(b"ID2D1RenderTarget::CreateLayer", answer);
         answer
     }
     /// ID2D1RenderTarget::CreateLinearGradientBrush, traced.
@@ -2888,14 +2891,14 @@ pub(crate) mod traced {
             [this, lprops, props, stops, out]
         );
         let answer = super::t_CreateLinearGradientBrush(this, lprops, props, stops, out);
-        crate::answered_call!(b"ID2D1RenderTarget::CreateLinearGradientBrush", answer);
+        crate::answered_status!(b"ID2D1RenderTarget::CreateLinearGradientBrush", answer);
         answer
     }
     /// ID2D1RenderTarget::CreateMesh, traced.
     pub(super) extern "system" fn t_CreateMesh(this: Obj, out: *mut Obj) -> HResult {
         crate::traced!(b"ID2D1RenderTarget::CreateMesh", [this, out]);
         let answer = super::t_CreateMesh(this, out);
-        crate::answered_call!(b"ID2D1RenderTarget::CreateMesh", answer);
+        crate::answered_status!(b"ID2D1RenderTarget::CreateMesh", answer);
         answer
     }
     /// ID2D1RenderTarget::CreateRadialGradientBrush, traced.
@@ -2911,7 +2914,7 @@ pub(crate) mod traced {
             [this, rprops, props, stops, out]
         );
         let answer = super::t_CreateRadialGradientBrush(this, rprops, props, stops, out);
-        crate::answered_call!(b"ID2D1RenderTarget::CreateRadialGradientBrush", answer);
+        crate::answered_status!(b"ID2D1RenderTarget::CreateRadialGradientBrush", answer);
         answer
     }
     /// ID2D1RenderTarget::CreateSharedBitmap, traced.
@@ -2924,7 +2927,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1RenderTarget::CreateSharedBitmap", [_this, _iid, _data, _props, out]);
         let answer = super::t_CreateSharedBitmap(_this, _iid, _data, _props, out);
-        crate::answered_call!(b"ID2D1RenderTarget::CreateSharedBitmap", answer);
+        crate::answered_status!(b"ID2D1RenderTarget::CreateSharedBitmap", answer);
         answer
     }
     /// ID2D1RenderTarget::CreateSolidColorBrush, traced.
@@ -2936,7 +2939,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1RenderTarget::CreateSolidColorBrush", [this, color, props, out]);
         let answer = super::t_CreateSolidColorBrush(this, color, props, out);
-        crate::answered_call!(b"ID2D1RenderTarget::CreateSolidColorBrush", answer);
+        crate::answered_status!(b"ID2D1RenderTarget::CreateSolidColorBrush", answer);
         answer
     }
     /// ID2D1RenderTarget::DrawBitmap, traced.
@@ -3109,7 +3112,7 @@ pub(crate) mod traced {
     pub(super) extern "system" fn t_Flush(this: Obj, a: *mut u64, b: *mut u64) -> HResult {
         crate::traced!(b"ID2D1RenderTarget::Flush", [this, a, b]);
         let answer = super::t_Flush(this, a, b);
-        crate::answered_call!(b"ID2D1RenderTarget::Flush", answer);
+        crate::answered_status!(b"ID2D1RenderTarget::Flush", answer);
         answer
     }
     /// ID2D1RenderTarget::GetAntialiasMode, traced.

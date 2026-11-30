@@ -785,6 +785,23 @@ took.
   `ID2D1Factory::CreateDxgiSurfaceRenderTarget` (Direct2D 1.0's way onto
   a surface, which a program with its own Direct3D 10 device takes) and
   `ID2D1RenderTarget::EndDraw`.
+  **A refused call is recorded whatever the method**, "other" with the
+  HRESULT as the detail, by the wrapper itself and whether or not a
+  trace is armed. A `reached` row says a program got to a method and
+  nothing in it says the method turned the program away, so a slot that
+  answers E_INVALIDARG every time reads exactly like one that answers
+  S_OK -- and the ledger's whole purpose is to say where a program was
+  refused. The status is the row's detail, so refusals of one method for
+  different reasons are different rows, each collapsed and counted, and
+  a call that works costs one compare against zero. A method that
+  answers no HRESULT has no failing value to tell from a working one and
+  keeps its `reached` row alone, and a method that records its own
+  answer (the list above) is left to do it, or one refusal would be
+  counted twice. Scenario `d2d1_test` holds it to the refusals the test
+  makes on purpose: a geometry group asked for a fill mode past winding
+  (E_INVALIDARG, `detail` 2147942487) and for a source another factory
+  made (D2DERR_WRONG_FACTORY, 2291728402), and a device context bound to
+  no DC and then to an invalid one.
   A surface render target builds itself out of three of those calls (a
   device, a context, a bitmap over the surface: ARCHITECTURE), and they
   are gala's own, so the ledger shows the program's
@@ -1390,7 +1407,14 @@ a new line, since QEMU's end can cut the guest's last one off):
    0x100 vk 0x47 ...`, `not taken by its program`, `dropped (queue
    full)`: kept whether or not `events=window` is on, so input a
    program ignored shows where it went and whether the program took it,
-   in a run whose timing a trace would change), then every file `dump=`
+   in a run whose timing a trace would change), then what the run armed
+   and what it saw -- the stack captures', the call trace's, the ETW
+   session's and the import trace's own summaries, each a line only when
+   its option was given (`nt::log_armed_stats`): an arming that produced
+   nothing cannot otherwise say whether its filter passed every call
+   over or the service was never reached, and those lines were an
+   end-of-run step alone, which a run cut short is exactly the kind of
+   run never to reach -- then every file `dump=`
    names ("Guest files"), last because it is the longest part, then
    `statedump: end`. A machine too stuck for this still has part 1.
 
@@ -1413,7 +1437,10 @@ more than silence.
 `XTASK_TIMEOUT=<s>` shortens any scenario's timeout to get a hang's dump
 quickly. In gala-um, SIGQUIT (xtask sends it at a run's deadline)
 prints part 2. Scenario
-`statedump_test` (a program that hangs on purpose; also in um-test).
+`statedump_test` (a program that hangs on purpose) holds the kernel's
+dump; it does not run in gala-um, which applies no `dump=` (xtask's
+`UM_FLAGS`), so what SIGQUIT prints there is held to by no
+scenario of its own.
 
 ### Window pictures
 
@@ -2017,7 +2044,13 @@ stack:   (8 of the 128 stack words read from 0x1ffa08 point into an image)
   The text is matched against the same runs a capture quotes (at most
   256 characters of any of the first eight arguments, ASCII or UTF-16,
   either case), so what the filter chose by is what the capture then
-  shows. Because a run holds a record's tabs, the field a program logs
+  shows. Which also bounds what it can reach: a run is one line and at
+  most 256 characters of it, so a program that writes its log a block of
+  lines at a time can be matched on the first line of each block and on
+  nothing behind it. An `office_word` capture armed on the six lines
+  Word's name service fails on took none of them, and what tells a
+  filter that matched nothing from a service never reached is the line
+  below that says what the trigger did. Because a run holds a record's tabs, the field a program logs
   its message in is a trigger as it stands, which is what the facility
   is for: `stack_at=NtWriteFile stack_match=FGimmeFileFull` reaches the
   write of that line of Word's own log and no other write
@@ -2087,12 +2120,16 @@ stack:   (8 of the 128 stack words read from 0x1ffa08 point into an image)
   called in a loop cannot bury the log. A count that is not a number, or
   is zero, refuses the whole option rather than quietly arming the
   default.
-- **The end of a run says what the trigger did**: `stack: <service>: 2
+- **The run says what the trigger did**: `stack: <service>: 2
   captures of the 2 asked for, 3 calls passed over by stack_from=...`,
   one clause per filter in force. Captures alone cannot tell a filter
   that matched nothing from a service nobody called, and that difference
   is the next thing to type; with both filters given, the two counts say
-  which of them is the one that is wrong.
+  which of them is the one that is wrong. It is printed at the end of a
+  run and in a state dump both ("State dump"), because the run that most
+  needs it is the one cut short -- a timeout, a failed screen check --
+  and such a run reaches no end-of-run step at all. A capture spent on
+  an `office_word` startup said nothing whatever until it did.
 - **Cost**: off unless the option is given, and then one relaxed load on
   the system-call path. A capture reads at most 128 words (1 KiB) of the
   caller's stack, or what `stack_words=` asks for up to 512 words

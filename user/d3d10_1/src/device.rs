@@ -625,7 +625,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID3D10Device::CheckFormatSupport", [this, format, support]);
         let answer = super::d_CheckFormatSupport(this, format, support);
-        crate::answered_call!(b"ID3D10Device::CheckFormatSupport", answer);
+        crate::answered_status!(b"ID3D10Device::CheckFormatSupport", answer);
         answer
     }
     /// ID3D10Device::CheckMultisampleQualityLevels, traced.
@@ -640,7 +640,7 @@ pub(crate) mod traced {
             [this, format, count, levels]
         );
         let answer = super::d_CheckMultisampleQualityLevels(this, format, count, levels);
-        crate::answered_call!(b"ID3D10Device::CheckMultisampleQualityLevels", answer);
+        crate::answered_status!(b"ID3D10Device::CheckMultisampleQualityLevels", answer);
         answer
     }
     /// ID3D10Device::ClearState, traced.
@@ -681,7 +681,7 @@ pub(crate) mod traced {
     pub(super) extern "system" fn d_GetDeviceRemovedReason(this: Obj) -> HResult {
         crate::traced!(b"ID3D10Device::GetDeviceRemovedReason", [this]);
         let answer = super::d_GetDeviceRemovedReason(this);
-        crate::answered_call!(b"ID3D10Device::GetDeviceRemovedReason", answer);
+        crate::answered_status!(b"ID3D10Device::GetDeviceRemovedReason", answer);
         answer
     }
     /// ID3D10Device1::GetFeatureLevel, traced.
@@ -700,7 +700,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID3D10Device::GetPrivateData", [this, guid, size, data]);
         let answer = super::d_GetPrivateData(this, guid, size, data);
-        crate::answered_call!(b"ID3D10Device::GetPrivateData", answer);
+        crate::answered_status!(b"ID3D10Device::GetPrivateData", answer);
         answer
     }
     /// ID3D10Device::SetPrivateData, traced.
@@ -712,7 +712,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID3D10Device::SetPrivateData", [this, guid, size, data]);
         let answer = super::d_SetPrivateData(this, guid, size, data);
-        crate::answered_call!(b"ID3D10Device::SetPrivateData", answer);
+        crate::answered_status!(b"ID3D10Device::SetPrivateData", answer);
         answer
     }
     /// ID3D10Device::SetPrivateDataInterface, traced.
@@ -723,7 +723,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID3D10Device::SetPrivateDataInterface", [this, guid, data]);
         let answer = super::d_SetPrivateDataInterface(this, guid, data);
-        crate::answered_call!(b"ID3D10Device::SetPrivateDataInterface", answer);
+        crate::answered_status!(b"ID3D10Device::SetPrivateDataInterface", answer);
         answer
     }
 }

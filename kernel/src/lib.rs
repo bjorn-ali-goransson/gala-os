@@ -703,10 +703,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     #[cfg(not(feature = "hosted"))]
     input::log_stats();
     nt::desktop::log_clock_stats();
-    nt::stack_at::log_stats();
-    nt::tracecall::log_stats();
-    nt::etw::log_stats();
-    nt::traceimports::log_stats();
+    nt::log_armed_stats();
     info!("nt: {}", nt::stats::Summary);
     if nt::persist::has_area() {
         info!("persist: {}", nt::persist::Summary);

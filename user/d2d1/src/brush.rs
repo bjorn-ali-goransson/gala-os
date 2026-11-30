@@ -1174,21 +1174,21 @@ pub(crate) mod traced {
     pub(super) extern "system" fn b1_GetSurface(this: Obj, out: *mut Obj) -> HResult {
         crate::traced!(b"ID2D1Bitmap1::GetSurface", [this, out]);
         let answer = super::b1_GetSurface(this, out);
-        crate::answered_call!(b"ID2D1Bitmap1::GetSurface", answer);
+        crate::answered_status!(b"ID2D1Bitmap1::GetSurface", answer);
         answer
     }
     /// ID2D1Bitmap1::Map, traced.
     pub(super) extern "system" fn b1_Map(_this: Obj, _options: u32, _mapped: *mut u8) -> HResult {
         crate::traced!(b"ID2D1Bitmap1::Map", [_this, _options, _mapped]);
         let answer = super::b1_Map(_this, _options, _mapped);
-        crate::answered_call!(b"ID2D1Bitmap1::Map", answer);
+        crate::answered_status!(b"ID2D1Bitmap1::Map", answer);
         answer
     }
     /// ID2D1Bitmap1::Unmap, traced.
     pub(super) extern "system" fn b1_Unmap(_this: Obj) -> HResult {
         crate::traced!(b"ID2D1Bitmap1::Unmap", [_this]);
         let answer = super::b1_Unmap(_this);
-        crate::answered_call!(b"ID2D1Bitmap1::Unmap", answer);
+        crate::answered_status!(b"ID2D1Bitmap1::Unmap", answer);
         answer
     }
     /// ID2D1BitmapBrush::GetBitmap, traced.
@@ -1246,7 +1246,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Bitmap::CopyFromBitmap", [this, at, other, src]);
         let answer = super::bitmap_CopyFromBitmap(this, at, other, src);
-        crate::answered_call!(b"ID2D1Bitmap::CopyFromBitmap", answer);
+        crate::answered_status!(b"ID2D1Bitmap::CopyFromBitmap", answer);
         answer
     }
     /// ID2D1Bitmap::CopyFromMemory, traced.
@@ -1258,7 +1258,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Bitmap::CopyFromMemory", [this, dst, src, pitch]);
         let answer = super::bitmap_CopyFromMemory(this, dst, src, pitch);
-        crate::answered_call!(b"ID2D1Bitmap::CopyFromMemory", answer);
+        crate::answered_status!(b"ID2D1Bitmap::CopyFromMemory", answer);
         answer
     }
     /// ID2D1Bitmap::CopyFromRenderTarget, traced.
@@ -1270,7 +1270,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Bitmap::CopyFromRenderTarget", [_this, _at, _target, _src]);
         let answer = super::bitmap_CopyFromRenderTarget(_this, _at, _target, _src);
-        crate::answered_call!(b"ID2D1Bitmap::CopyFromRenderTarget", answer);
+        crate::answered_status!(b"ID2D1Bitmap::CopyFromRenderTarget", answer);
         answer
     }
     /// ID2D1Bitmap::GetDpi, traced.

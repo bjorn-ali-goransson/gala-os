@@ -121,10 +121,38 @@ macro_rules! answered_call {
     }};
 }
 
+/// [`answered_call!`] for a method whose answer is an `HRESULT`, which
+/// also records a refusal in the ledger -- whether or not a trace is
+/// armed. Without it the one-shot record says a method was reached and
+/// nothing says it refused the program, so a slot that answers
+/// E_INVALIDARG every time reads exactly like one that answers S_OK
+/// (ROADMAP OT3b, OBSERVABILITY "Call tracing"). The row carries the
+/// status as its detail, so the ledger collapses the repeats and counts
+/// them, and a call that succeeds records nothing at all: the cost is
+/// one compare against zero on the success path.
+#[macro_export]
+macro_rules! answered_status {
+    ($what:expr, $answer:expr) => {{
+        if $crate::trace::on() {
+            $crate::trace::record_answer($what, $crate::trace::Arg::word(&$answer));
+        }
+        if $answer < 0 {
+            $crate::trace::refused_now($what, $answer);
+        }
+    }};
+}
+
 /// `reached!`'s record, in the including DLL's own ledger. Call it
 /// through the macro, which keeps it to the first time.
 pub fn reached_now(what: &[u8]) {
     crate::record_kind(what, crate::LEDGER_REACHED, 0);
+}
+
+/// A wrapped slot's refusal, in the including DLL's own ledger, with the
+/// status as the detail. Call it through [`answered_status!`], which
+/// keeps it to the answers that are refusals.
+pub fn refused_now(what: &[u8], hr: i32) {
+    crate::record_kind(what, crate::LEDGER_OTHER, hr as u32 as u64);
 }
 
 /// As long as the ledger's names, which is what a `trace_from=` value

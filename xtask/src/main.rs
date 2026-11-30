@@ -7584,11 +7584,13 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // timeout xtask injects an NMI and the kernel's state dump must
         // show every CPU, the flight recorder, every thread and the
         // statistics (kernel/src/statedump.rs), and print the files
-        // `dump=` names, the note the program leaves among them. In
-        // gala-um the same dump comes on SIGQUIT (um-test checks the
-        // lines both have).
+        // `dump=` names, the note the program leaves among them, and
+        // what the run armed and what it saw. gala-um does not run
+        // this scenario: it applies no `dump=` (UM_FLAGS), and the
+        // dump SIGQUIT prints there is held to by no scenario.
         name: "statedump_test",
-        cmdline: "qemu_exit run=statedump_test.exe dump=C:/Users/Public/statedump_test.note",
+        cmdline: "qemu_exit run=statedump_test.exe dump=C:/Users/Public/statedump_test.note \
+                  stack_at=NtWriteFile:1 stack_match=nothing_writes_this",
         exit_status: XTASK_DUMPS,
         expect: &[
             "statedump_test: waiting",
@@ -7602,6 +7604,17 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "dump: statedump_test: the note a timed-out run must still print",
             "dump: statedump_test: and its second line",
             "dump: end C:/Users/Public/statedump_test.note",
+            // What the run armed and what it saw, printed by the state
+            // dump for the same reason as the files above
+            // (nt::log_armed_stats). The capture here is armed on a
+            // call the program makes many times and filtered on text no
+            // write of it holds, so it takes nothing -- which is the
+            // case the line exists for: an arming that matched nothing
+            // and one on a service never reached read alike without it,
+            // and a run cut short never reaches the end-of-run step
+            // that used to be the only place it was printed.
+            "stack: NtWriteFile: 0 captures of the 1 asked for, ",
+            " calls passed over by stack_match=nothing_writes_this",
             "statedump: begin (NMI",
             "statedump: cpu 0 ",
             "statedump: cpu 1 ",
@@ -9292,7 +9305,21 @@ const BASE_SCENARIOS: &[Scenario] = &[
         name: "kernel32_locale_test",
         cmdline: "qemu_exit run=kernel32_locale_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["kernel32_locale_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "kernel32_locale_test: ok",
+            // gala's ANSI code page is UTF-8 where the pinned Windows'
+            // is 1252, so a conversion of anything past ASCII answers
+            // differently, and each such call says so in the ledger
+            // (user/kernel32/src/text.rs). The test makes three on
+            // purpose: three bytes past ASCII read under Latin-1, which
+            // is both a code page read as UTF-8 and a run cut at the
+            // first bad byte where Windows would yield U+FFFD for each
+            // of the three, and a euro sign written under Latin-1.
+            r#"ledger: {"service":"kernel32.dll!MultiByteToWideChar(code page read as UTF-8)","what":"unsupported","detail":1252,"hits":1"#,
+            r#"ledger: {"service":"kernel32.dll!MultiByteToWideChar(bad byte cuts the run, no U+FFFD)","what":"unsupported","detail":3,"hits":1"#,
+            r#"ledger: {"service":"kernel32.dll!WideCharToMultiByte(code page written as UTF-8)","what":"unsupported","detail":1252,"hits":1"#,
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // P1 (JDK): SRW locks, condition variables, InitOnce, FLS, SLists,
@@ -10352,7 +10379,20 @@ const BASE_SCENARIOS: &[Scenario] = &[
         name: "d2d1_test",
         cmdline: "qemu_exit run=d2d1_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["d2d1_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "d2d1_test: ok",
+            // A refused call leaves a ledger row of its own, armed or
+            // not, or a slot that turns every program away reads
+            // exactly like one that serves them all (OBSERVABILITY
+            // "Call tracing"). The test's deliberate refusals are the
+            // rows to hold it to: a fill mode past WINDING and a source
+            // another factory made, each refused once, and a device
+            // context bound to no DC and then to an invalid one.
+            r#"ledger: {"service":"d2d1.dll!ID2D1Factory::CreateGeometryGroup","what":"other","detail":2147942487,"hits":1"#,
+            r#"ledger: {"service":"d2d1.dll!ID2D1Factory::CreateGeometryGroup","what":"other","detail":2291728402,"hits":1"#,
+            r#"ledger: {"service":"d2d1.dll!ID2D1DCRenderTarget::BindDC","what":"other","detail":2147942487,"hits":2"#,
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // Direct3D 10.1 over the program's own Direct3D 11, and Direct2D
@@ -13809,6 +13849,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
                   Office16\\1033\\QuickStyles\\Default.dotx%22 \
                   dump=C:/Users/Public,C:/Windows/Temp,\
                   C:/Users/gala/AppData/Local/Temp,\
+                  C:/Program%20Files/Microsoft%20Office/root/Office16/1033/\
+                  QuickStyles/Default.dotx,\
                   C:/gala/winword_d3d11.log,C:/gala/winword_dxgi.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[

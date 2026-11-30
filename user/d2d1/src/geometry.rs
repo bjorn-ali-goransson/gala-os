@@ -1446,7 +1446,7 @@ pub(crate) mod traced {
             [_this, _other, _mode, _m, _tolerance, _sink]
         );
         let answer = super::geo_CombineWithGeometry(_this, _other, _mode, _m, _tolerance, _sink);
-        crate::answered_call!(b"ID2D1Geometry::CombineWithGeometry", answer);
+        crate::answered_status!(b"ID2D1Geometry::CombineWithGeometry", answer);
         answer
     }
     /// ID2D1Geometry::CompareWithGeometry, traced.
@@ -1462,7 +1462,7 @@ pub(crate) mod traced {
             [_this, _other, _m, _tolerance, _out]
         );
         let answer = super::geo_CompareWithGeometry(_this, _other, _m, _tolerance, _out);
-        crate::answered_call!(b"ID2D1Geometry::CompareWithGeometry", answer);
+        crate::answered_status!(b"ID2D1Geometry::CompareWithGeometry", answer);
         answer
     }
     /// ID2D1Geometry::ComputeArea, traced.
@@ -1474,7 +1474,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Geometry::ComputeArea", [this, m, _tolerance, out]);
         let answer = super::geo_ComputeArea(this, m, _tolerance, out);
-        crate::answered_call!(b"ID2D1Geometry::ComputeArea", answer);
+        crate::answered_status!(b"ID2D1Geometry::ComputeArea", answer);
         answer
     }
     /// ID2D1Geometry::ComputeLength, traced.
@@ -1486,7 +1486,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Geometry::ComputeLength", [this, m, _tolerance, out]);
         let answer = super::geo_ComputeLength(this, m, _tolerance, out);
-        crate::answered_call!(b"ID2D1Geometry::ComputeLength", answer);
+        crate::answered_status!(b"ID2D1Geometry::ComputeLength", answer);
         answer
     }
     /// ID2D1Geometry::ComputePointAtLength, traced.
@@ -1504,7 +1504,7 @@ pub(crate) mod traced {
         );
         let answer =
             super::geo_ComputePointAtLength(_this, _length, _m, _tolerance, _point, _tangent);
-        crate::answered_call!(b"ID2D1Geometry::ComputePointAtLength", answer);
+        crate::answered_status!(b"ID2D1Geometry::ComputePointAtLength", answer);
         answer
     }
     /// ID2D1Geometry::FillContainsPoint, traced.
@@ -1517,7 +1517,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Geometry::FillContainsPoint", [this, p, m, _tolerance, out]);
         let answer = super::geo_FillContainsPoint(this, p, m, _tolerance, out);
-        crate::answered_call!(b"ID2D1Geometry::FillContainsPoint", answer);
+        crate::answered_status!(b"ID2D1Geometry::FillContainsPoint", answer);
         answer
     }
     /// ID2D1Geometry::GetBounds, traced.
@@ -1528,7 +1528,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Geometry::GetBounds", [this, m, out]);
         let answer = super::geo_GetBounds(this, m, out);
-        crate::answered_call!(b"ID2D1Geometry::GetBounds", answer);
+        crate::answered_status!(b"ID2D1Geometry::GetBounds", answer);
         answer
     }
     /// ID2D1Geometry::GetWidenedBounds, traced.
@@ -1545,7 +1545,7 @@ pub(crate) mod traced {
             [this, width, style, m, _tolerance, out]
         );
         let answer = super::geo_GetWidenedBounds(this, width, style, m, _tolerance, out);
-        crate::answered_call!(b"ID2D1Geometry::GetWidenedBounds", answer);
+        crate::answered_status!(b"ID2D1Geometry::GetWidenedBounds", answer);
         answer
     }
     /// ID2D1Geometry::Outline, traced.
@@ -1557,7 +1557,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Geometry::Outline", [_this, _m, _tolerance, _sink]);
         let answer = super::geo_Outline(_this, _m, _tolerance, _sink);
-        crate::answered_call!(b"ID2D1Geometry::Outline", answer);
+        crate::answered_status!(b"ID2D1Geometry::Outline", answer);
         answer
     }
     /// ID2D1Geometry::Simplify, traced.
@@ -1570,7 +1570,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Geometry::Simplify", [_this, _option, _m, _tolerance, _sink]);
         let answer = super::geo_Simplify(_this, _option, _m, _tolerance, _sink);
-        crate::answered_call!(b"ID2D1Geometry::Simplify", answer);
+        crate::answered_status!(b"ID2D1Geometry::Simplify", answer);
         answer
     }
     /// ID2D1Geometry::StrokeContainsPoint, traced.
@@ -1588,7 +1588,7 @@ pub(crate) mod traced {
             [this, p, width, style, m, _tolerance, out]
         );
         let answer = super::geo_StrokeContainsPoint(this, p, width, style, m, _tolerance, out);
-        crate::answered_call!(b"ID2D1Geometry::StrokeContainsPoint", answer);
+        crate::answered_status!(b"ID2D1Geometry::StrokeContainsPoint", answer);
         answer
     }
     /// ID2D1Geometry::Tessellate, traced.
@@ -1600,7 +1600,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Geometry::Tessellate", [_this, _m, _tolerance, _sink]);
         let answer = super::geo_Tessellate(_this, _m, _tolerance, _sink);
-        crate::answered_call!(b"ID2D1Geometry::Tessellate", answer);
+        crate::answered_status!(b"ID2D1Geometry::Tessellate", answer);
         answer
     }
     /// ID2D1Geometry::Widen, traced.
@@ -1614,7 +1614,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Geometry::Widen", [_this, _width, _style, _m, _tolerance, _sink]);
         let answer = super::geo_Widen(_this, _width, _style, _m, _tolerance, _sink);
-        crate::answered_call!(b"ID2D1Geometry::Widen", answer);
+        crate::answered_status!(b"ID2D1Geometry::Widen", answer);
         answer
     }
     /// ID2D1GeometryGroup::GetFillMode, traced.
@@ -1640,28 +1640,28 @@ pub(crate) mod traced {
     pub(super) extern "system" fn path_GetFigureCount(this: Obj, out: *mut u32) -> HResult {
         crate::traced!(b"ID2D1PathGeometry::GetFigureCount", [this, out]);
         let answer = super::path_GetFigureCount(this, out);
-        crate::answered_call!(b"ID2D1PathGeometry::GetFigureCount", answer);
+        crate::answered_status!(b"ID2D1PathGeometry::GetFigureCount", answer);
         answer
     }
     /// ID2D1PathGeometry::GetSegmentCount, traced.
     pub(super) extern "system" fn path_GetSegmentCount(this: Obj, out: *mut u32) -> HResult {
         crate::traced!(b"ID2D1PathGeometry::GetSegmentCount", [this, out]);
         let answer = super::path_GetSegmentCount(this, out);
-        crate::answered_call!(b"ID2D1PathGeometry::GetSegmentCount", answer);
+        crate::answered_status!(b"ID2D1PathGeometry::GetSegmentCount", answer);
         answer
     }
     /// ID2D1PathGeometry::Open, traced.
     pub(super) extern "system" fn path_Open(this: Obj, out: *mut Obj) -> HResult {
         crate::traced!(b"ID2D1PathGeometry::Open", [this, out]);
         let answer = super::path_Open(this, out);
-        crate::answered_call!(b"ID2D1PathGeometry::Open", answer);
+        crate::answered_status!(b"ID2D1PathGeometry::Open", answer);
         answer
     }
     /// ID2D1PathGeometry::Stream, traced.
     pub(super) extern "system" fn path_Stream(_this: Obj, _sink: Obj) -> HResult {
         crate::traced!(b"ID2D1PathGeometry::Stream", [_this, _sink]);
         let answer = super::path_Stream(_this, _sink);
-        crate::answered_call!(b"ID2D1PathGeometry::Stream", answer);
+        crate::answered_status!(b"ID2D1PathGeometry::Stream", answer);
         answer
     }
     /// ID2D1RectangleGeometry::GetRect, traced.
@@ -1718,7 +1718,7 @@ pub(crate) mod traced {
     pub(super) extern "system" fn sink_Close(this: Obj) -> HResult {
         crate::traced!(b"ID2D1GeometrySink::Close", [this]);
         let answer = super::sink_Close(this);
-        crate::answered_call!(b"ID2D1GeometrySink::Close", answer);
+        crate::answered_status!(b"ID2D1GeometrySink::Close", answer);
         answer
     }
     /// ID2D1GeometrySink::EndFigure, traced.

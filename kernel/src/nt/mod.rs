@@ -108,3 +108,20 @@ pub fn init() {
     crate::lx::init();
     process::init();
 }
+
+/// What the armed instruments saw, for the end of a run and for a state
+/// dump both. An arming that produced nothing is the case these lines
+/// are for: the captures, the traced calls and the kept events cannot
+/// themselves say whether a filter matched nothing or the service was
+/// never reached, and that difference is the next thing to type. A run
+/// cut short -- a failed screen check, a timeout -- never reaches the
+/// end-of-run step, which is why `statedump::full_dump` calls this too,
+/// and why an arming spent on a failing scenario used to say nothing at
+/// all. Each of them returns at once when its option was not given, so
+/// a dump pays nothing for the instruments the run did not arm.
+pub fn log_armed_stats() {
+    stack_at::log_stats();
+    tracecall::log_stats();
+    etw::log_stats();
+    traceimports::log_stats();
+}
