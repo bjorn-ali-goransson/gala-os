@@ -1208,7 +1208,10 @@ callback makes end before the call it was made from (host unit tests in
 A read-only "what are you doing" with no channel of its own
 (`kernel/src/statedump.rs`; cheap: nothing runs until asked). When a
 boot test times out, xtask injects an NMI (QEMU monitor `nmi`, every
-CPU) before killing the VM and waits up to 20 s for the dump (aarch64:
+CPU) before killing the VM and waits for as long as the dump keeps
+printing -- 20 s of run time with nothing printed, or 180 s in all, ends
+the wait, since what says a dump is working is that the log still grows,
+and part 2's last step prints whole files (aarch64:
 QEMU's `virt` has no NMI to inject, so xtask sends a break on the
 console, whose interrupt the kernel takes at its pseudo-NMI's priority).
 Every timeout's failed log also has QEMU's view of each CPU (`xtask:
@@ -1387,10 +1390,16 @@ a new line, since QEMU's end can cut the guest's last one off):
    0x100 vk 0x47 ...`, `not taken by its program`, `dropped (queue
    full)`: kept whether or not `events=window` is on, so input a
    program ignored shows where it went and whether the program took it,
-   in a run whose timing a trace would change), then `statedump: end`. A machine too stuck for this still has part 1.
+   in a run whose timing a trace would change), then every file `dump=`
+   names ("Guest files"), last because it is the longest part, then
+   `statedump: end`. A machine too stuck for this still has part 1.
 
 xtask's line says how far the dump got (`did not answer the NMI`: the
-machine is wedged or the handler is not installed yet).
+machine is wedged or the handler is not installed yet), and for one that
+ended, how long it took and how much it printed (`took 1.2s and printed
+15 KiB`). A dump xtask gave up on names the rule that ran out: `printed
+nothing for 20s of run time` (stuck) or `was still printing after 180s
+of run time, the cap on a dump` (longer than a run will wait for).
 `XTASK_TIMEOUT=<s>` shortens any scenario's timeout to get a hang's dump
 quickly. In gala-um, SIGQUIT (xtask sends it at a run's deadline)
 prints part 2. Scenario
@@ -2916,6 +2925,14 @@ or machine name; UTF-16LE text (a byte-order mark, or ASCII's zero high
 bytes) is shown as text; a binary file (a NUL in its first 4 KiB) is
 one line with its size (`binary, not shown`); a missing path is one line
 with its status.
+A run cut short never reaches this step -- it prints after the `run=`
+programs have ended, and a timeout kills a VM whose programs have not --
+so the state dump prints the same files as its own last step ("State
+dump"). That is where a timed-out `office_word`'s Word logs come from: a
+run that hangs is exactly the run that needs the program's own account
+of what it stopped on, which is the one thing the kernel cannot see from
+outside (`statedump_test` leaves a note on C: and its scenario names it
+in `dump=`).
 When the scenario fails, xtask writes each dumped file back out under
 `target/failed/<scenario>.dump/<path without the drive>` (the verdict
 names the directory; it holds that boot's files only, an earlier

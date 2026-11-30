@@ -3750,7 +3750,9 @@ it on first use.
   faulting address, the thread's stack, the memory map); the boot option
   `dump=C:/hs_err_pid4.log` (comma-separated, percent-encoded paths;
   a directory gives every file below it) prints such files to the
-  serial log as `dump:` lines once the `run=` programs have ended, and a
+  serial log as `dump:` lines once the `run=` programs have ended -- a
+  run cut short by a timeout gets the same files from its state dump
+  instead, that dump's last step -- and a
   failed scenario's dumped files are written back out under
   `target/failed/<name>.dump/` (OBSERVABILITY "Guest files"). The Java
   scenarios have it, so a crash's report is in `target/failed/<name>.log`;

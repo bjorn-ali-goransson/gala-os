@@ -7583,13 +7583,24 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // exceptions of its own that it continued past); at the
         // timeout xtask injects an NMI and the kernel's state dump must
         // show every CPU, the flight recorder, every thread and the
-        // statistics (kernel/src/statedump.rs). In gala-um the same dump
-        // comes on SIGQUIT (um-test checks the lines both have).
+        // statistics (kernel/src/statedump.rs), and print the files
+        // `dump=` names, the note the program leaves among them. In
+        // gala-um the same dump comes on SIGQUIT (um-test checks the
+        // lines both have).
         name: "statedump_test",
-        cmdline: "qemu_exit run=statedump_test.exe",
+        cmdline: "qemu_exit run=statedump_test.exe dump=C:/Users/Public/statedump_test.note",
         exit_status: XTASK_DUMPS,
         expect: &[
             "statedump_test: waiting",
+            // The files `dump=` names, printed by the state dump. A run
+            // cut short never reaches the end-of-run step that prints
+            // them, and a program's own log is what explains a program
+            // the kernel cannot see the inside of -- Word's trace of its
+            // own start-up is the case this is for.
+            "dump: begin C:/Users/Public/statedump_test.note (",
+            "dump: statedump_test: the note a timed-out run must still print",
+            "dump: statedump_test: and its second line",
+            "dump: end C:/Users/Public/statedump_test.note",
             "statedump: begin (NMI",
             "statedump: cpu 0 ",
             "statedump: cpu 1 ",
@@ -18678,9 +18689,16 @@ fn monitor_socket() -> PathBuf {
 const STATEDUMP_BEGIN: &str = "statedump: begin";
 const STATEDUMP_NMI_DONE: &str = "statedump: NMI part done";
 const STATEDUMP_END: &str = "statedump: end";
-/// How long a timed-out guest gets to finish its state dump (TCG on a
-/// loaded host prints slowly).
+/// How long a timed-out guest's state dump may print nothing before
+/// xtask gives up on it (TCG on a loaded host prints slowly). Not how
+/// long the dump may take: one that is still printing is working, and
+/// the part that prints the files `dump=` names prints a program's whole
+/// log.
 const STATEDUMP_WAIT: Duration = Duration::from_secs(20);
+/// What a state dump may take in all, however much it prints: a guest
+/// that never stops printing (a program writing its log as fast as the
+/// dump reads it) must not hold the run open.
+const STATEDUMP_CAP: Duration = Duration::from_secs(180);
 
 /// Every CPU's instruction pointer and state as QEMU sees it (the
 /// monitor's `info registers -a`), one line each for the log: what a
@@ -18921,36 +18939,64 @@ fn ask_for_state_dump(
     let sent = monitor.as_ref().map(|_| ()).map_err(|e| e.to_string());
     let asked = Instant::now();
     let run_at_ask = vm_clock.sample().run_ms();
-    // STATEDUMP_WAIT of the VM's run time, as its limit (vmtime.rs).
-    let mut waited_enough = || {
-        let ran = vm_clock.sample().run_ms().saturating_sub(run_at_ask);
-        ran > STATEDUMP_WAIT.as_millis() as u64
-            || asked.elapsed() > STATEDUMP_WAIT * vmtime::BACKSTOP
-    };
+    let log_len = || fs::metadata(log).map(|m| m.len()).unwrap_or(0);
+    let len_at_ask = log_len();
+    // The dump is given STATEDUMP_WAIT of the VM's run time *without a
+    // line* (vmtime.rs), and STATEDUMP_CAP in all: what says a dump is
+    // working is that the log is still growing, not a budget guessed in
+    // advance -- the part that prints the files `dump=` names prints as
+    // much as those files hold.
+    let mut capped = false;
     if sent.is_ok() {
-        while !waited_enough() && !seen(STATEDUMP_END) {
+        let mut len = len_at_ask;
+        let mut grown_at = run_at_ask;
+        while !seen(STATEDUMP_END) {
             if child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            let ran = vm_clock.sample().run_ms();
+            let now = log_len();
+            if now > len {
+                len = now;
+                grown_at = ran;
+            }
+            if ran.saturating_sub(grown_at) > STATEDUMP_WAIT.as_millis() as u64 {
+                break;
+            }
+            capped = ran.saturating_sub(run_at_ask) > STATEDUMP_CAP.as_millis() as u64
+                || asked.elapsed() > STATEDUMP_CAP * vmtime::BACKSTOP;
+            if capped {
                 break;
             }
             thread::sleep(Duration::from_millis(100));
         }
     }
     let wait = STATEDUMP_WAIT.as_secs();
+    let cap = STATEDUMP_CAP.as_secs();
+    // Which rule ran out, so that a cut-off dump is not read as a stuck
+    // machine (and the other way round).
+    let gave_up = if capped {
+        format!("and was still printing after {cap}s of run time, the cap on a dump")
+    } else {
+        format!("and printed nothing for {wait}s of run time")
+    };
+    let printed = log_len().saturating_sub(len_at_ask);
     let said = match sent {
         Err(e) => format!("\nxtask: {why}; no state dump (monitor: {e})\n"),
         Ok(()) if seen(STATEDUMP_END) => format!(
-            "\nxtask: {why}; the guest's state dump (NMI) took {:.1}s\n",
-            asked.elapsed().as_secs_f64()
+            "\nxtask: {why}; the guest's state dump (NMI) took {:.1}s and printed {} KiB\n",
+            asked.elapsed().as_secs_f64(),
+            printed / 1024
         ),
         Ok(()) if seen(STATEDUMP_NMI_DONE) => format!(
             "\nxtask: {why}; the state dump's NMI part came, its threads part \
-             did not within {wait}s of run time (the boot thread could not run: the scheduler or a lock stuck?)\n"
+             did not {gave_up} (the boot thread could not run: the scheduler or a lock stuck?)\n"
         ),
-        Ok(()) if seen(STATEDUMP_BEGIN) => format!(
-            "\nxtask: {why}; the state dump began but did not end within {wait}s of run time\n"
-        ),
+        Ok(()) if seen(STATEDUMP_BEGIN) => {
+            format!("\nxtask: {why}; the state dump began, did not end {gave_up}\n")
+        }
         Ok(()) => format!(
-            "\nxtask: {why}; the guest did not answer the NMI within {wait}s of run time \
+            "\nxtask: {why}; the guest did not answer the NMI {gave_up} \
              (no NMI handler yet: early boot, or the machine is wedged)\n"
         ),
     };

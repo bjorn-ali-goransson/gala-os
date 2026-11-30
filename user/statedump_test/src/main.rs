@@ -34,6 +34,13 @@
 //! the same.
 //!
 //! Prints `statedump_test: waiting` once every thread is where it stays.
+//!
+//! It also leaves a note on C: (`\Users\Public\statedump_test.note`),
+//! which the scenario names in `dump=`. A run that times out never
+//! reaches the end of its programs, and so never reaches the end-of-run
+//! `dump=` step: the state dump is the only place those lines can come
+//! from, and a program's own log is what explains a program that stopped
+//! for reasons the kernel cannot see.
 
 #![no_std]
 #![no_main]
@@ -313,6 +320,35 @@ extern "C" fn multi_wait(event: usize) -> ! {
     }
 }
 
+/// What the note holds: two lines, so that the dump is seen to print a
+/// file's lines and not only its first.
+const NOTE: &str = "statedump_test: the note a timed-out run must still print\r\n\
+                    statedump_test: and its second line\r\n";
+
+/// Writes the note the scenario's `dump=` names. Nothing here checks it:
+/// the scenario's expectations do, against the log.
+fn write_note() {
+    let path = wide!("\\??\\C:\\Users\\Public\\statedump_test.note");
+    let path = UnicodeString::new(&path);
+    let attrs = ObjectAttributes::new(&path, Handle(0), OBJ_CASE_INSENSITIVE);
+    let (s, h, _) = create_file(
+        &attrs,
+        GENERIC_WRITE,
+        0,
+        FILE_OVERWRITE_IF,
+        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+    );
+    if s != STATUS_SUCCESS {
+        print("statedump_test: the note could not be created\r\n");
+        return;
+    }
+    let (s, n) = write_file_info(h, NOTE.as_bytes());
+    if s != STATUS_SUCCESS || n != NOTE.len() {
+        print("statedump_test: the note could not be written\r\n");
+    }
+    close(h);
+}
+
 fn main() -> u32 {
     let (s, event) = create_event(EVENT_ALL_ACCESS, NOTIFICATION_EVENT, false);
     if s != STATUS_SUCCESS {
@@ -354,6 +390,7 @@ fn main() -> u32 {
         // A millisecond at a time (the spinner may share our processor).
         let _ = wait(event, Some(-10_000));
     }
+    write_note();
     print("statedump_test: waiting\r\n");
     // Nobody sets it.
     wait(event, None);

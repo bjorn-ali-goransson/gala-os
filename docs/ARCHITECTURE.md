@@ -7354,8 +7354,9 @@ The kernel's side of OBSERVABILITY.md's dumps; crash reports are under
   (`backtrace::walk_from`) in its slot; the first CPU in waits up to half
   a second for the online ones, prints, then sets a flag. The part that
   needs locks (`statedump::full_dump`: `nt::thread::dump`, `sched::dump`,
-  the ledger, the figures) runs from the boot thread, whose waits for its
-  `run=` programs are one second long for this. An NMI within 2 s of a
+  the ledger, the figures, and last the files `dump=` names, which a run
+  cut short reaches nowhere else) runs from the boot thread, whose waits
+  for its `run=` programs are one second long for this. An NMI within 2 s of a
   dump's end is taken as a late CPU's share of it. gala-um: SIGQUIT
   writes a byte to a pipe that a host thread reads before calling
   `full_dump`.

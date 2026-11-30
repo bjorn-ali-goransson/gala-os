@@ -74,6 +74,11 @@ pub fn full_dump() {
         info!("statedump: image pages: {}", crate::nt::section::PageStats);
         info!("statedump: pagefile: {}", crate::nt::pagefile::Summary);
     }
+    // The files `dump=` names, last because they are the longest part:
+    // the end-of-run step that prints them is never reached by a run cut
+    // short, and a program's own log of its start-up is the only account
+    // of what it stopped for when the kernel cannot see inside it.
+    crate::dump_requested_files();
     info!("statedump: end");
 }
 

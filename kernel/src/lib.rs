@@ -171,8 +171,10 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     phase(&cmdline, "paging");
     init_timer(&info, cmdline.flag("calstall"), cmdline.flag("calwrong"));
     phase(&cmdline, arch::bootphase::TIMER);
-    // A state dump on an NMI (xtask asks for one when a boot test times out).
+    // A state dump on an NMI (xtask asks for one when a boot test times out),
+    // and the files `dump=` names kept where that dump can reach them.
     statedump::init();
+    *DUMP_PATHS.lock() = cmdline.value("dump");
     handover::check_marker(&info);
     if let Err(e) = sched::init() {
         panic!("scheduler: {e:?}");
@@ -646,11 +648,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // `dump=C:/hs_err_pid4.log,...` (percent-encoded): files the programs
     // left in the ramfs, printed to the log once they have ended (a
     // crashing JVM's error report would otherwise be lost with the VM).
-    if let Some(paths) = cmdline.value("dump") {
-        for path in paths.split(',').filter(|p| !p.is_empty()) {
-            dump_file(path);
-        }
-    }
+    dump_requested_files();
     failpoint::disarm();
     if failpoint::configured() {
         info!("failpoint: {}", failpoint::Summary);
@@ -1583,6 +1581,25 @@ fn start_program(
             error!("start: cannot start {name}: {e:?}");
             None
         }
+    }
+}
+
+/// The paths `dump=` names, kept from the boot options so that a state
+/// dump reaches them too: a run cut short at xtask's deadline never
+/// reaches the end of its programs, and so never reaches the end-of-run
+/// step, while a program's own log is what explains a program that
+/// stopped for reasons the kernel cannot see (docs/OBSERVABILITY.md,
+/// "State dump").
+static DUMP_PATHS: sync::IrqMutex<Option<&'static str>> = sync::IrqMutex::new(None);
+
+/// Prints every file `dump=` names, or nothing when it was not given.
+/// Both the end of a run and a state dump print them: a run that ends
+/// reaches only the first, a run cut short only the second.
+fn dump_requested_files() {
+    let paths = *DUMP_PATHS.lock();
+    let Some(paths) = paths else { return };
+    for path in paths.split(',').filter(|p| !p.is_empty()) {
+        dump_file(path);
     }
 }
 
