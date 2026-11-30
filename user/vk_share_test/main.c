@@ -320,6 +320,7 @@ static VkResult shared_image_descriptor(VkPhysicalDevice gpu, struct dev *w, str
     VkHostAddressRangeEXT range;
     VkMemoryRequirements requirements;
     VkImage source = VK_NULL_HANDLE, target = VK_NULL_HANDLE;
+    VkImage widened = VK_NULL_HANDLE;
     VkDeviceMemory source_memory = VK_NULL_HANDLE, target_memory = VK_NULL_HANDLE;
     HANDLE kmt = INVALID_HANDLE_VALUE;
     unsigned char descriptor[256];
@@ -426,8 +427,28 @@ static VkResult shared_image_descriptor(VkPhysicalDevice gpu, struct dev *w, str
     resource.data.pImage = &image_desc;
     range.address = descriptor;
     range.size = (size_t)size;
+    /* A program that needs an image it cannot have widens it by
+     * creating another of the same shape with the usage it wanted and
+     * moving the contents across, which leaves two live images of one
+     * shape whose usages differ. The case that asks for a type its
+     * image does not list is where telling them apart matters, so that
+     * case creates the widened image and keeps it alive across the
+     * write: the layer's rows must then say which of the two the
+     * descriptor named. It is local and not shared, and no memory is
+     * bound to it, because what the rows read is what an image was
+     * created with. */
+    if (want >= 0) {
+        VkImageCreateInfo widened_info = image_info;
+        widened_info.pNext = NULL;
+        widened_info.flags = 0;
+        widened_info.usage = usage | view_usage.usage;
+        VK(r->create_image(r->handle, &widened_info, NULL, &widened));
+    }
     written = r->write_resource_descriptors(r->handle, 1u, &resource, &range);
 
+    if (widened != VK_NULL_HANDLE) {
+        r->destroy_image(r->handle, widened, NULL);
+    }
     r->destroy_image(r->handle, target, NULL);
     r->free_memory(r->handle, target_memory, NULL);
     w->destroy_image(w->handle, source, NULL);

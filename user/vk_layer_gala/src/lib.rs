@@ -236,6 +236,7 @@ const ST_LOADER_INSTANCE_CREATE_INFO: u32 = 47;
 const ST_LOADER_DEVICE_CREATE_INFO: u32 = 48;
 const ST_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO: u32 = 1_000_071_000;
 const ST_EXTERNAL_IMAGE_FORMAT_PROPERTIES: u32 = 1_000_071_001;
+const ST_EXTERNAL_MEMORY_IMAGE_CREATE_INFO: u32 = 1_000_072_001;
 const ST_EXPORT_MEMORY_ALLOCATE_INFO: u32 = 1_000_072_002;
 const ST_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR: u32 = 1_000_073_000;
 const ST_EXPORT_MEMORY_WIN32_HANDLE_INFO_KHR: u32 = 1_000_073_001;
@@ -556,6 +557,18 @@ struct VkImageViewUsageCreateInfo {
     usage: VkFlags,
 }
 
+/// `VkExternalMemoryImageCreateInfo`: what a program chains onto an
+/// image it means to share. The layer acts on none of it -- the handle
+/// type matters only when memory is bound, and by then the memory is a
+/// host pointer -- but its presence is the one create-time fact that
+/// tells a shared texture from a local image of the same shape.
+#[repr(C)]
+struct VkExternalMemoryImageCreateInfo {
+    s_type: u32,
+    p_next: *const VkBaseInStructure,
+    handle_types: VkFlags,
+}
+
 /// `VkImageDescriptorInfoEXT`: a descriptor of an image, which carries
 /// the view's create info instead of a `VkImageView` -- the driver
 /// creates the view inside the write.
@@ -618,6 +631,11 @@ const ENABLED_EXTENSIONS: usize = 96;
 /// is the ability to name one in a descriptor row, which that row says
 /// of itself.
 const IMAGES: usize = 512;
+/// Live images of a refused descriptor's shape that get a row of
+/// their own. The aggregate row counts them all; these name them, and
+/// past the bound the count is still right while the naming stops.
+const SHAPE_ROWS: usize = 8;
+
 /// Distinct descriptor cases the ledger carries. A program draws the
 /// same scene every frame, so each case -- a descriptor type over an
 /// image usage -- is recorded once and the ledger stays as short as the
@@ -662,6 +680,16 @@ struct AllocationSlot {
 struct ImageSlot {
     device: usize,
     image: u64,
+    /// Which image of a shape this is, counted over the device's whole
+    /// life: a program widens an image by creating another and moving
+    /// the contents across, so the order two images of one shape were
+    /// created in says which of them the program had finished with.
+    seq: u32,
+    /// The external handle types the create info chained, and 0 where
+    /// it chained none. Non-zero is a texture created to be shared,
+    /// which is what DXVK makes of a Direct3D shared surface and of
+    /// nothing else.
+    external: VkFlags,
     usage: VkFlags,
     /// The create flags, for the one bit of them that decides what a
     /// descriptor the usage does not allow means:
@@ -677,8 +705,17 @@ const NO_PHYSICAL: PhysicalSlot = PhysicalSlot { physical: 0, instance: 0 };
 const NO_DEVICE: DeviceSlot = DeviceSlot { device: 0, gdpa: 0 };
 const NO_ALLOCATION: AllocationSlot =
     AllocationSlot { device: 0, memory: 0, global: 0, owner: false, base: 0 };
-const NO_IMAGE: ImageSlot =
-    ImageSlot { device: 0, image: 0, usage: 0, flags: 0, format: 0, width: 0, height: 0 };
+const NO_IMAGE: ImageSlot = ImageSlot {
+    device: 0,
+    image: 0,
+    seq: 0,
+    external: 0,
+    usage: 0,
+    flags: 0,
+    format: 0,
+    width: 0,
+    height: 0,
+};
 
 struct State {
     instances: [InstanceSlot; INSTANCES],
@@ -692,6 +729,10 @@ struct State {
     /// Whether a descriptor has named an image this layer never saw
     /// created, so that row too is left once.
     image_unknown: bool,
+    /// Images created so far, which is where an image's sequence number
+    /// comes from. It counts creations and not live images, so a number
+    /// is never reused and two rows of one shape can always be ordered.
+    images_created: u32,
     descriptor_cases: [u64; DESCRIPTOR_CASES],
 }
 
@@ -713,6 +754,7 @@ static TABLES: Tables = Tables {
         images: [NO_IMAGE; IMAGES],
         images_full: false,
         image_unknown: false,
+        images_created: 0,
         descriptor_cases: [0; DESCRIPTOR_CASES],
     }),
 };
@@ -2236,6 +2278,14 @@ fn view_detail(view: &VkImageViewCreateInfo) -> u64 {
         | u64::from(view.subresource_range[4] & 0xff)
 }
 
+/// What an image-of-that-shape row carries: which image of the shape
+/// it is, whether it was created to be shared, and what it was created
+/// with. The same three fields for the image a descriptor named and for
+/// every live image of its shape, so the rows read against each other.
+fn shape_detail(seq: u32, external: VkFlags, usage: VkFlags) -> u64 {
+    u64::from(seq) << 40 | u64::from(external & 0xff) << 32 | u64::from(usage)
+}
+
 /// Records a descriptor case and says whether it is new.
 fn descriptor_case_is_new(detail: u64) -> bool {
     with_tables(|state| {
@@ -2300,9 +2350,9 @@ fn check_descriptor(device: usize, resource: &VkResourceDescriptorInfoEXT) {
             .images
             .iter()
             .find(|s| s.device == device && s.image == view.image)
-            .map(|s| (s.usage, s.flags, s.format, s.width, s.height))
+            .map(|s| (s.seq, s.external, s.usage, s.flags, s.format, s.width, s.height))
     });
-    let Some((usage, flags, format, width, height)) = known else {
+    let Some((seq, external, usage, flags, format, width, height)) = known else {
         let first = with_tables(|state| {
             let first = !state.image_unknown;
             state.image_unknown = true;
@@ -2336,15 +2386,23 @@ fn check_descriptor(device: usize, resource: &VkResourceDescriptorInfoEXT) {
         image_detail(format, width, height),
     );
     reached(b"vk_layer_gala.dll!the view a descriptor could not be built from", view_detail(view));
+    reached(
+        b"vk_layer_gala.dll!the image a descriptor named, of that shape",
+        shape_detail(seq, external, usage),
+    );
     // A program that widens an image's usage does it by creating
     // another image and moving the contents across, so whether an
     // image of this one's shape is alive with the usage this descriptor
     // needed says which of two mistakes it is: a usage never asked for
     // anywhere, or a descriptor written against the image the program
-    // had already replaced.
-    let (twins, widened) = with_tables(|state| {
+    // had already replaced. The aggregate says such a twin exists; a
+    // row per twin says which it is, because the mistakes differ in
+    // which image carries the bit and not in whether one does.
+    let (twins, widened, named) = with_tables(|state| {
         let mut twins = 0u32;
         let mut widened = 0;
+        let mut named = [0u64; SHAPE_ROWS];
+        let mut count = 0;
         for other in state.images.iter() {
             if other.image != 0
                 && other.image != view.image
@@ -2355,15 +2413,25 @@ fn check_descriptor(device: usize, resource: &VkResourceDescriptorInfoEXT) {
             {
                 twins += 1;
                 widened |= other.usage;
+                if count < SHAPE_ROWS {
+                    named[count] = shape_detail(other.seq, other.external, other.usage);
+                    count += 1;
+                }
             }
         }
-        (twins, widened)
+        // In creation order, so the rows of one shape read as the
+        // sequence of images the program made of it.
+        named[..count].sort_unstable();
+        (twins, widened, named)
     });
     if twins != 0 {
         reached(
             b"vk_layer_gala.dll!another live image of that shape",
             u64::from(twins) << 32 | u64::from(widened),
         );
+    }
+    for detail in named.iter().copied().take_while(|d| *d != 0) {
+        reached(b"vk_layer_gala.dll!a live image of that shape", detail);
     }
     let asked = view_usage(view);
     if asked != 0 && asked & !usage != 0 {
@@ -2410,24 +2478,46 @@ extern "system" fn vkCreateImage(
     if asked.s_type != ST_IMAGE_CREATE_INFO || created == 0 {
         return result;
     }
+    // The handle types the create info chained, which is what says the
+    // image was created to be shared. Read here and not at a bind,
+    // because a descriptor row needs it whether memory was ever bound.
+    let external = {
+        let found = find_in(asked.p_next.cast(), ST_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+        if found.is_null() {
+            0
+        } else {
+            // SAFETY: a chain element whose s_type says it is this
+            // structure.
+            unsafe { (*found.cast::<VkExternalMemoryImageCreateInfo>()).handle_types }
+        }
+    };
     let slot = ImageSlot {
         device,
         image: created,
+        seq: 0,
+        external,
         usage: asked.usage,
         flags: asked.flags,
         format: asked.format,
         width: asked.extent[0],
         height: asked.extent[1],
     };
-    let first_full = with_tables(|state| match state.images.iter_mut().find(|s| s.image == 0) {
-        Some(room) => {
-            *room = slot;
-            false
-        }
-        None => {
-            let first = !state.images_full;
-            state.images_full = true;
-            first
+    let first_full = with_tables(|state| {
+        // The number counts creations, so it is taken whether or not
+        // there is room to write the slot down: two images of one shape
+        // can then always be ordered, and a number is never reused.
+        state.images_created = state.images_created.saturating_add(1);
+        let seq = state.images_created;
+        match state.images.iter_mut().find(|s| s.image == 0) {
+            Some(room) => {
+                *room = ImageSlot { seq, ..slot };
+                false
+            }
+            None => {
+                let first = !state.images_full;
+                state.images_full = true;
+                first
+            }
         }
     });
     if first_full {

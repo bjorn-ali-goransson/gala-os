@@ -8821,6 +8821,20 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // program's error.
             "vk_share_test: extended-usage sampled descriptor of a shared image -> 0",
             "\"service\":\"vk_layer_gala.dll!descriptor of an image the driver must widen\",\"what\":\"unsupported\",\"detail\":285881613156369",
+            // And which image of that shape the descriptor named, which
+            // is what counting the twins cannot say. The case keeps a
+            // widened image of the shape alive across the write, so
+            // there are two: the shared image the descriptor named,
+            // seventh created (7 << 40) with the KMT handle type
+            // (4 << 32) and usage TRANSFER_SRC|COLOR_ATTACHMENT (0x11),
+            // and a local twin, eighth created (8 << 40) with no handle
+            // type and the sampled usage added (0x15). The aggregate
+            // row counts the one twin (1 << 32) and ORs its usage. The
+            // creation numbers are the test's own count of the images
+            // it makes, so adding one to the test moves them.
+            "\"service\":\"vk_layer_gala.dll!the image a descriptor named, of that shape\",\"what\":\"reached\",\"detail\":7713761263633",
+            "\"service\":\"vk_layer_gala.dll!another live image of that shape\",\"what\":\"reached\",\"detail\":4294967317",
+            "\"service\":\"vk_layer_gala.dll!a live image of that shape\",\"what\":\"reached\",\"detail\":8796093022229",
             "vk_share_test: ok",
             "exited with status 0x00000000",
         ],

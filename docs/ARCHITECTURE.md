@@ -18516,7 +18516,22 @@ GPU or a screen (`presenter=test`).
   an image by creating another and moving the contents across, so a
   twin that has the missing bit says the descriptor was written against
   the image the program had already replaced, and no twin at all says
-  the usage was never asked for anywhere. The
+  the usage was never asked for anywhere. Counting them says such a
+  twin exists but not which image is which, so two create-time facts
+  name them: `the image a descriptor named, of that shape` for the
+  descriptor's own image and `a live image of that shape` once per
+  twin, each carrying the image's number in creation order, the
+  external handle types its create info chained, and the usage it was
+  created with. The order says which of two images of a shape the
+  program had finished with; the handle types say which was created to
+  be shared, because a program chains
+  `VkExternalMemoryImageCreateInfo` onto a shared texture and onto
+  nothing else. The pair therefore tells a texture imported with the
+  wrong usage from a descriptor written against an image already
+  replaced, which the count alone cannot. Numbers count creations and
+  not live images, so one is never reused and two rows can always be
+  ordered; past eight twins the count is still right and the naming
+  stops. The
   kernel logs and events each registration, open and release by its
   global handle, and a state dump counts the resources (OBSERVABILITY
   "State dump"). A handover is refused while any resource is
@@ -18534,7 +18549,14 @@ GPU or a screen (`presenter=test`).
   image`, the third as `descriptor of an image the driver must widen`
   -- so both halves of the rule are asserted passing rather than
   merely running -- and `skipped` on a Windows machine, where
-  the device is not there.
+  the device is not there. The extended-usage case also creates a
+  widened image of the same shape and keeps it alive across the write,
+  which is what a program that needs a usage its image has not does,
+  so the rows that name one image of a shape from another are measured
+  on a shape that has two: the shared image the descriptor named
+  (created with the KMT handle type, usage `TRANSFER_SRC |
+  COLOR_ATTACHMENT`) and a local one created with the sampled usage it
+  asked for.
 - **TODO** (ROADMAP GPU): vkd3d-proton; a drawn triangle (shaders) and
   `d3dcompiler_47`.
 
