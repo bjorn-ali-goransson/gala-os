@@ -979,8 +979,13 @@ took.
   `IXmlReader::SetInput(stream read)` ("other", the stream's HRESULT as
   detail), `IXmlReader::SetProperty(property)` (unsupported, the
   property << 32 | the value) and `GetProperty(property)` (not
-  implemented, the property), `IXmlReader::ReadValueChunk` and
-  `IXmlReader::GetBaseUri` (not implemented). A panic in the reader is
+  implemented, the property) and `IXmlReader::ReadValueChunk` (not
+  implemented). How far a reader got at all: `xmllite.dll!CreateXmlReader`
+  and `xmllite.dll!IXmlReader::SetInput`, both "reached", the second with
+  the document's byte count as detail -- the writer's rows have their
+  match here, so a run says a document was read and how big it was, and a
+  program that parsed one and then called it corrupt is told from one
+  that never got the bytes. A panic in the reader is
   `xmllite.dll!panic <file>` with the line as detail, and ends the
   process with 0xc0000409.
   The RPC runtime (rpcrt4): `rpcrt4.dll!NdrClientCall2 raised`, "other",

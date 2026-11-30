@@ -74,6 +74,7 @@ const S_OK: HResult = 0;
 const S_FALSE: HResult = 1;
 const E_NOTIMPL: HResult = 0x8000_4001u32 as HResult;
 const E_NOINTERFACE: HResult = 0x8000_4002u32 as HResult;
+const E_INVALIDARG: HResult = 0x8007_0057u32 as HResult;
 
 /// `IXmlReader` (xmllite.idl, uuid 7279FC81-709D-4095-B63D-69FE4B0D9030).
 const IID_IXML_READER: Guid = [
@@ -103,6 +104,7 @@ const GET_NAMESPACE_URI: usize = 13;
 const GET_LOCAL_NAME: usize = 14;
 const GET_PREFIX: usize = 15;
 const GET_VALUE: usize = 16;
+const GET_BASE_URI: usize = 18;
 const IS_DEFAULT: usize = 19;
 const IS_EMPTY_ELEMENT: usize = 20;
 const GET_LINE_NUMBER: usize = 21;
@@ -765,6 +767,22 @@ fn flag(reader: Obj, slot: usize) -> bool {
     call!(reader, slot, fn() -> i32,) != 0
 }
 
+/// GetBaseUri, in whatever state the reader is in. A reader is handed a
+/// stream and not a URI, so it never has a base URI to give -- and
+/// Windows' reader says that with S_OK and an empty string, in every
+/// state, never with a refusal. The difference is what a program reads:
+/// a refusal that leaves the caller's pointer alone hands it whatever
+/// its own stack held where a URI was meant to be, while an empty string
+/// read to the NUL is an empty string. `string` seeds the length, so a
+/// getter that wrote nothing is told from one that wrote 0.
+fn base_uri(c: &mut Checks, reader: Obj, state: u64) -> Result<(), u32> {
+    let (hr, p, len) = string(reader, GET_BASE_URI);
+    c.hr(hr, S_OK)?;
+    c.ok(!p.is_null(), state)?;
+    c.eq(u64::from(len), 0)?;
+    c.text(p, len, "")
+}
+
 /// The node the reader is on, as a `node` line: the transcript of a run,
 /// printed whether or not the checks hold, since a reader that answers
 /// one field differently is read here and not guessed at.
@@ -961,6 +979,7 @@ fn run() -> Result<u32, u32> {
     c.hr(hr, S_OK)?;
     c.eq(dtd as u64, 0)?;
     c.hr(call!(reader, SET_PROPERTY, fn(u32, isize) -> HResult, PROP_DTD_PROCESSING, 0), S_OK)?;
+    base_uri(&mut c, reader, 0)?;
 
     // The document, node by node.
     let mut stream = Stream::new(DOC);
@@ -968,6 +987,7 @@ fn run() -> Result<u32, u32> {
     let (hr, state) = property(reader, PROP_READ_STATE);
     c.hr(hr, S_OK)?;
     c.eq(state as u64, READ_STATE_INITIAL as u64)?;
+    base_uri(&mut c, reader, 1)?;
     for (i, want) in NODES.iter().enumerate() {
         let mut ty = 0xdead_beefu32;
         c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
@@ -978,6 +998,8 @@ fn run() -> Result<u32, u32> {
             attributes(&mut c, reader)?;
         }
     }
+    // On a node, the base URI is still the empty string.
+    base_uri(&mut c, reader, 2)?;
     // Past the root.
     let mut ty = 0xdead_beefu32;
     c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_FALSE)?;
@@ -989,6 +1011,21 @@ fn run() -> Result<u32, u32> {
     // Again: the same answer, and nothing read.
     c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_FALSE)?;
     c.eq(u64::from(ty), u64::from(NODE_NONE))?;
+    // At the end of the file too -- and with either out-param left out:
+    // a NULL length is no error (the string alone goes back), while a
+    // NULL string is E_INVALIDARG and the length is not written.
+    base_uri(&mut c, reader, 3)?;
+    let mut p: *const u16 = null_mut();
+    let hr =
+        call!(reader, GET_BASE_URI, fn(*mut *const u16, *mut u32) -> HResult, &mut p, null_mut());
+    c.hr(hr, S_OK)?;
+    c.ok(!p.is_null(), 4)?;
+    c.text(p, 0, "")?;
+    let mut len = 0xdead_beefu32;
+    let hr =
+        call!(reader, GET_BASE_URI, fn(*mut *const u16, *mut u32) -> HResult, null_mut(), &mut len);
+    c.hr(hr, E_INVALIDARG)?;
+    c.eq(u64::from(len), 0xdead_beef)?;
 
     Line::new()
         .s(NAME.as_bytes())

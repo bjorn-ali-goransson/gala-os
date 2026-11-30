@@ -10339,6 +10339,13 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "xmllite_test: ok",
+            // The reader got a document and read it: the row that says
+            // a parse happened at all, with the bytes it was handed as
+            // the detail. Without it a successful parse leaves nothing
+            // behind, and a program that read a document and then called
+            // it corrupt cannot be told from one that never got it.
+            r#"ledger: {"service":"xmllite.dll!CreateXmlReader","what":"reached""#,
+            r#"ledger: {"service":"xmllite.dll!IXmlReader::SetInput","what":"reached""#,
             // The reader's properties: the two past the end of the
             // enumeration, the two values gala keeps and acts on
             // nowhere (the MultiLanguage object it never asks for an

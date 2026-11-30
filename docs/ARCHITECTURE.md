@@ -6687,7 +6687,11 @@ and every byte it writes is measured against Windows' writer.
   encoding it cannot read), and not by SetInput, which is S_OK and
   leaves the reader Initial. `SetInput(NULL)` takes the input away and
   leaves the reader Initial -- not Closed, measured -- with the
-  properties it was given, and SetInput again starts it over.
+  properties it was given, and SetInput again starts it over. A reader
+  has no base URI either way, and `GetBaseUri` says so the way Windows'
+  does: S_OK and an empty string, in every state, never a refusal -- a
+  refusal that leaves the caller's pointer alone hands a program its own
+  stack where a URI was meant to be (measured).
 - **The nodes** (`reader.rs`): each Read hands out one node -- the XML
   declaration (type 17, `version` and `encoding` its attributes), white
   space (13), a comment (8), an element (1), text (3), a CDATA section
@@ -6734,8 +6738,8 @@ and every byte it writes is measured against Windows' writer.
   hands out no node made of text that is not well formed. The test
   carries both counts (`Bad::win`) rather than smoothing the
   difference over.
-- **Limits**, each recorded when a program meets it: ReadValueChunk and
-  GetBaseUri are not implemented, a DTD is never parsed (DtdProcessing
+- **Limits**, each recorded when a program meets it: ReadValueChunk is
+  not implemented, a DTD is never parsed (DtdProcessing
   Parse is taken all the same, and the declaration is still refused as
   Prohibit refuses it), the encoding an XML declaration names is never
   read -- where it is one gala's decoder does not know, Windows asks

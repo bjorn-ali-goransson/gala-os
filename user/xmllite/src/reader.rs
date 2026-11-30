@@ -72,8 +72,9 @@ use gala_xml::{Attr, Event, Reason, Scan};
 use crate::{
     E_ACCESSDENIED, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, Guid,
     HResult, IID_ISEQUENTIAL_STREAM, IID_ISTREAM, IID_IUNKNOWN, LEDGER_NOT_IMPLEMENTED,
-    LEDGER_OTHER, LEDGER_UNSUPPORTED, Obj, S_FALSE, S_OK, VTable, add_ref_of, data1, free_box,
-    guid, not_implemented, push, put, record, record_head, release_of, text, try_box,
+    LEDGER_OTHER, LEDGER_REACHED, LEDGER_UNSUPPORTED, Obj, S_FALSE, S_OK, VTable, add_ref_of,
+    data1, free_box, guid, not_implemented, push, put, record, record_head, release_of, text,
+    try_box,
 };
 
 /// `IXmlReader` (xmllite.idl).
@@ -703,6 +704,7 @@ pub extern "system" fn CreateXmlReader(riid: *const Guid, out: *mut Obj, malloc:
         // guessed at.
         record(b"CreateXmlReader(IMalloc)", LEDGER_UNSUPPORTED, 0);
     }
+    record(b"CreateXmlReader", LEDGER_REACHED, 0);
     match try_box(Reader::new()) {
         Some(p) => {
             put(out, p.cast());
@@ -763,6 +765,12 @@ extern "system" fn set_input(this: Obj, input: Obj) -> HResult {
         Ok(bytes) => bytes,
         Err(hr) => return hr,
     };
+    // The document a program handed the reader, and how much of it: the
+    // writer records the bytes it hands over, and without this the
+    // reader's successful parses leave nothing behind, so a program that
+    // read a document and then called it corrupt could not be told from
+    // one that never got the bytes.
+    record(b"IXmlReader::SetInput", LEDGER_REACHED, bytes.len() as u64);
     match gala_xml::decode(&bytes) {
         Ok(text) => r.text = text,
         // Bytes that are not the encoding they are taken for: the input
@@ -995,9 +1003,21 @@ extern "system" fn read_value_chunk(
     not_implemented(b"IXmlReader::ReadValueChunk")
 }
 
-extern "system" fn get_base_uri(_this: Obj, _out: *mut *const u16, _len: *mut u32) -> HResult {
-    // The reader is given a stream, not a URI to resolve against.
-    not_implemented(b"IXmlReader::GetBaseUri")
+extern "system" fn get_base_uri(_this: Obj, out: *mut *const u16, len: *mut u32) -> HResult {
+    // The reader is given a stream, not a URI to resolve against, so it
+    // has no base URI -- and Windows' reader answers that with S_OK and
+    // an empty string in every state, not with a refusal (measured in
+    // `xmllite_test`). The difference is what the program reads: a
+    // refusal that leaves the caller's pointer alone hands it whatever
+    // its own stack held where a URI was meant to be, and one that reads
+    // to the NUL without looking at the HRESULT walks off into it. An
+    // empty string is read as an empty string.
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    put(out, EMPTY.as_ptr());
+    put(len, 0);
+    S_OK
 }
 
 extern "system" fn is_default(_this: Obj) -> i32 {
