@@ -7598,6 +7598,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // the kernel cannot see the inside of -- Word's trace of its
             // own start-up is the case this is for.
             "dump: begin C:/Users/Public/statedump_test.note (",
+            ", the last 4096 of them NUL padding and not printed)",
             "dump: statedump_test: the note a timed-out run must still print",
             "dump: statedump_test: and its second line",
             "dump: end C:/Users/Public/statedump_test.note",
@@ -18980,6 +18981,15 @@ fn ask_for_state_dump(
     } else {
         format!("and printed nothing for {wait}s of run time")
     };
+    // Why the threads part is missing. A dump still printing when its
+    // cap ran out says nothing about the boot thread, which was plainly
+    // running: naming the scheduler there sent one investigation after a
+    // lock the same dump reported free.
+    let why_missing = if capped {
+        ""
+    } else {
+        " (the boot thread could not run: the scheduler or a lock stuck?)"
+    };
     let printed = log_len().saturating_sub(len_at_ask);
     let said = match sent {
         Err(e) => format!("\nxtask: {why}; no state dump (monitor: {e})\n"),
@@ -18990,7 +19000,7 @@ fn ask_for_state_dump(
         ),
         Ok(()) if seen(STATEDUMP_NMI_DONE) => format!(
             "\nxtask: {why}; the state dump's NMI part came, its threads part \
-             did not {gave_up} (the boot thread could not run: the scheduler or a lock stuck?)\n"
+             did not {gave_up}{why_missing}\n"
         ),
         Ok(()) if seen(STATEDUMP_BEGIN) => {
             format!("\nxtask: {why}; the state dump began, did not end {gave_up}\n")

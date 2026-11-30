@@ -325,6 +325,13 @@ extern "C" fn multi_wait(event: usize) -> ! {
 const NOTE: &str = "statedump_test: the note a timed-out run must still print\r\n\
                     statedump_test: and its second line\r\n";
 
+/// How much NUL follows the note's text. A program that preallocates
+/// its log leaves its file padded with NUL from its last line to the end
+/// (Office's diagnostics log is 20 MiB from the first line on), and a
+/// dump that prints that padding spends a run's dump on nothing: the
+/// dump must say how much it left out instead.
+const PADDING: usize = 4096;
+
 /// Writes the note the scenario's `dump=` names. Nothing here checks it:
 /// the scenario's expectations do, against the log.
 fn write_note() {
@@ -345,6 +352,12 @@ fn write_note() {
     let (s, n) = write_file_info(h, NOTE.as_bytes());
     if s != STATUS_SUCCESS || n != NOTE.len() {
         print("statedump_test: the note could not be written\r\n");
+    }
+    // The padding a preallocated log carries after its last line.
+    let padding = [0u8; PADDING];
+    let (s, n) = write_file_info(h, &padding);
+    if s != STATUS_SUCCESS || n != PADDING {
+        print("statedump_test: the note's padding could not be written\r\n");
     }
     close(h);
 }

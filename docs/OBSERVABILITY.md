@@ -1400,6 +1400,16 @@ ended, how long it took and how much it printed (`took 1.2s and printed
 15 KiB`). A dump xtask gave up on names the rule that ran out: `printed
 nothing for 20s of run time` (stuck) or `was still printing after 180s
 of run time, the cap on a dump` (longer than a run will wait for).
+A dump whose threads part never came blames the boot thread (`the
+scheduler or a lock stuck?`) only when it printed nothing: one still
+printing when the cap ran out had that thread plainly alive, and the
+triage names the file it was in the middle of instead (`no "statedump:
+end": the dump was still printing <path> when it ran out of time`),
+which is also the reader's sign that the paths named after that one in
+`dump=` never printed. It did blame the scheduler on a dump that was
+printing, in a run whose own dump reported every lock free -- an
+instrument that contradicts itself in the same breath costs a reader
+more than silence.
 `XTASK_TIMEOUT=<s>` shortens any scenario's timeout to get a hang's dump
 quickly. In gala-um, SIGQUIT (xtask sends it at a run's deadline)
 prints part 2. Scenario
@@ -2922,9 +2932,23 @@ prints files the programs left once the `run=` ones have ended, as
 directory (`office_install`: `dump=C:/gala/odtlog,C:/Users/Public`). A directory gives
 each file below it (4 levels deep), for logs whose names carry a date
 or machine name; UTF-16LE text (a byte-order mark, or ASCII's zero high
-bytes) is shown as text; a binary file (a NUL in its first 4 KiB) is
-one line with its size (`binary, not shown`); a missing path is one line
-with its status.
+bytes) is shown as text; a binary file (a NUL in the first 4 KiB of what
+the program wrote) is one line with its size (`binary, not shown`); a
+missing path is one line with its status.
+A file's padding -- the run of NUL from the last byte the program wrote
+to the end of a file it preallocated -- is counted and not printed
+(`(4192 bytes, the last 4096 of them NUL padding and not printed)`),
+because padding is not an account of anything, and reading it as content
+cost two dumps two different ways: Word's diagnostics log is 20 MiB from
+its first line on, and its 10 MiB of NUL took a state dump past the cap
+xtask gives a dump, so the dump never ended and the four paths named
+after it in `dump=` were never printed; a shorter file padded the same
+way has its first NUL inside the first 4 KiB, so the binary rule called
+the whole file binary and printed none of it. The padding is measured on
+the written bytes before either rule runs (`lib.rs::nul_padding`, with
+UTF-16 text's run kept to whole code units so a last line's own zero
+high byte stays with its line; `statedump_test` leaves 4 KiB of it after
+its note).
 A run cut short never reaches this step -- it prints after the `run=`
 programs have ended, and a timeout kills a VM whose programs have not --
 so the state dump prints the same files as its own last step ("State

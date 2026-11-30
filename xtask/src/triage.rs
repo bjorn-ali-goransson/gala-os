@@ -453,7 +453,18 @@ pub fn triage(serial: &str, events: Option<&str>, facts: &Facts) -> String {
             writeln!(o, "triage:   {}", l.trim_start_matches("statedump: ")).ok();
         }
         if !plain.iter().any(|l| l.starts_with("statedump: end")) {
-            o += "triage:   (no \"statedump: end\": the threads part did not come; the boot thread could not run)\n";
+            match unfinished_dump(&plain) {
+                Some(file) => writeln!(
+                    o,
+                    "triage:   (no \"statedump: end\": the dump was still printing {file} when it ran out of time)"
+                )
+                .ok(),
+                None => writeln!(
+                    o,
+                    "triage:   (no \"statedump: end\": the threads part did not come; the boot thread could not run)"
+                )
+                .ok(),
+            };
         }
     } else if facts.verdict.is_some_and(|v| v.contains("timed out")) {
         o += "triage: state dump: none (timed out without one: no NMI handler yet, or the guest is wedged)\n";
@@ -609,6 +620,20 @@ pub fn events_summary(events: &str) -> String {
     o
 }
 
+/// The file a `dump=` dump was in the middle of printing, if its last
+/// `dump: begin` never got its `dump: end`. A dump cut off there has
+/// not reached the paths named after it, and the boot thread it is
+/// running on was plainly alive, so the missing `statedump: end` says
+/// nothing about the scheduler.
+fn unfinished_dump<'a>(plain: &[&'a str]) -> Option<&'a str> {
+    let at = plain.iter().rposition(|l| l.starts_with("dump: begin "))?;
+    if plain[at + 1..].iter().any(|l| l.starts_with("dump: end ")) {
+        return None;
+    }
+    let begun = plain[at].strip_prefix("dump: begin ")?;
+    Some(begun.split(" (").next().unwrap_or(begun))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,6 +729,25 @@ statedump: NMI part done; the threads follow from the boot thread if it still ru
             "{t}"
         );
         assert!(!t.lines().any(|l| l.starts_with("triage: functions") && l.contains("NtOpenFile")));
+    }
+
+    /// A dump cut off in the middle of a file names that file, and does
+    /// not blame the boot thread that was printing it.
+    #[test]
+    fn a_dump_cut_off_mid_file_names_the_file_it_was_printing() {
+        let plain = [
+            "statedump: begin (NMI on CPU 0)",
+            "dump: begin C:/one.log (12 bytes)",
+            "dump: a line",
+            "dump: end C:/one.log",
+            "dump: begin C:/two.log (99 bytes)",
+            "dump: another line",
+        ];
+        assert_eq!(super::unfinished_dump(&plain), Some("C:/two.log"));
+        // Every file finished: the threads part is what is missing.
+        assert_eq!(super::unfinished_dump(&plain[..4]), None);
+        // No `dump=` at all.
+        assert_eq!(super::unfinished_dump(&plain[..1]), None);
     }
 
     #[test]

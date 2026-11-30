@@ -1656,6 +1656,24 @@ fn dump_line(line: core::fmt::Arguments) {
     flight::progress(sched::current().as_usize());
 }
 
+/// How much of `file` is padding: the run of NUL from the last byte a
+/// program wrote to the end of the file. A program that preallocates
+/// its log leaves one behind (Office's diagnostics log is 20 MiB from
+/// its first line on), and printing it spends a dump on nothing: 10 MiB
+/// of NUL took one state dump past the cap xtask gives a dump, so the
+/// dump never ended and the paths named after that file in `dump=` were
+/// never printed. For UTF-16 text the run stops at a code unit
+/// boundary, so that a last line's own zero high byte stays with its
+/// line.
+fn nul_padding(file: &[u8], utf16: bool) -> usize {
+    let written = file.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    let mut padding = file.len() - written;
+    if utf16 && padding > 0 && written % 2 == 1 {
+        padding -= 1;
+    }
+    padding
+}
+
 fn dump_node(shown: &str, volume_path: &str, depth: u32) {
     let node = match nt::file::lookup(volume_path) {
         Ok(node) => node,
@@ -1700,7 +1718,7 @@ fn dump_node(shown: &str, volume_path: &str, depth: u32) {
         }
         return;
     }
-    let data = match nt::file::read_all(node) {
+    let file = match nt::file::read_all(node) {
         Ok(data) => data,
         Err(e) => {
             info!("dump: {shown}: unreadable ({e:?})");
@@ -1709,17 +1727,26 @@ fn dump_node(shown: &str, volume_path: &str, depth: u32) {
     };
     // UTF-16LE text (a byte-order mark, or ASCII's zero high bytes), as
     // Windows programs often write their logs, is shown as text too.
-    let utf16 = data.starts_with(&[0xff, 0xfe])
-        || (data.len() >= 4 && data.len() % 2 == 0 && data[0] != 0 && data[1] == 0 && data[3] == 0);
+    let utf16 = file.starts_with(&[0xff, 0xfe])
+        || (file.len() >= 4 && file.len() % 2 == 0 && file[0] != 0 && file[1] == 0 && file[3] == 0);
+    // What the program wrote ends where its padding begins: the rest is
+    // the file's unwritten tail, not an account of anything.
+    let padding = nul_padding(&file, utf16);
+    let data = &file[..file.len() - padding];
     // A binary file (a NUL in its first 4 KiB, not UTF-16 text: ODT's
     // downloaded cabinets beside its log) is named, not printed.
     if !utf16 && data.iter().take(4096).any(|&b| b == 0) {
-        info!("dump: {shown}: {} bytes, binary, not shown", data.len());
+        info!("dump: {shown}: {} bytes, binary, not shown", file.len());
         return;
     }
-    info!("dump: begin {shown} ({} bytes{})", data.len(), if utf16 { ", UTF-16LE" } else { "" });
+    info!(
+        "dump: begin {shown} ({} bytes{}{})",
+        file.len(),
+        if utf16 { ", UTF-16LE" } else { "" },
+        Padding(padding)
+    );
     if utf16 {
-        let body = data.strip_prefix(&[0xff, 0xfe]).unwrap_or(&data);
+        let body = data.strip_prefix(&[0xff, 0xfe]).unwrap_or(data);
         let mut line = alloc::vec::Vec::new();
         let mut units = body.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).peekable();
         while units.peek().is_some() {
@@ -1739,6 +1766,18 @@ fn dump_node(shown: &str, volume_path: &str, depth: u32) {
         }
     }
     info!("dump: end {shown}");
+}
+
+/// What a file's dump says about its padding: nothing when it has none.
+struct Padding(usize);
+
+impl core::fmt::Display for Padding {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            0 => Ok(()),
+            n => write!(f, ", the last {n} of them NUL padding and not printed"),
+        }
+    }
 }
 
 /// UTF-16 text, with U+FFFD for unpaired surrogates.
@@ -2036,4 +2075,34 @@ fn teardown_check(space: nt::platform::SharedUserSpace) {
         warn!("run: address space still referenced {} times after exit", count() - 1);
     }
     drop(space);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nul_padding;
+
+    /// Padding is the file's unwritten tail and nothing else: a NUL in
+    /// the middle of what a program wrote is the program's own.
+    #[test]
+    fn padding_is_the_unwritten_tail() {
+        assert_eq!(nul_padding(b"", false), 0);
+        assert_eq!(nul_padding(b"a line\n", false), 0);
+        assert_eq!(nul_padding(b"a line\n\0\0\0", false), 3);
+        assert_eq!(nul_padding(b"a\0line\n", false), 0);
+        assert_eq!(nul_padding(b"a\0line\n\0\0", false), 2);
+        // A file a program only preallocated has written nothing.
+        assert_eq!(nul_padding(&[0; 64], false), 64);
+    }
+
+    /// UTF-16 text keeps whole code units: an ASCII last line ends in a
+    /// zero high byte, which is the line's and not padding.
+    #[test]
+    fn utf16_padding_stops_at_a_code_unit() {
+        // "hi\n" in UTF-16LE, then two units of padding.
+        let file = b"h\0i\0\n\0\0\0\0\0";
+        assert_eq!(nul_padding(file, true), 4);
+        assert_eq!(nul_padding(file, false), 5);
+        // No padding at all, and the text's own high byte stays.
+        assert_eq!(nul_padding(b"h\0i\0\n\0", true), 0);
+    }
 }
