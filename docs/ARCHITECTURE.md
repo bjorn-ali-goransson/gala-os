@@ -11408,9 +11408,16 @@ then riched20.dll).
   kernel): the nine `D3DKMT*KeyedMutex*` calls, which are not among the
   thunks above, because a keyed mutex needs no adapter and gala has the
   object itself. A Direct3D runtime asks for one for every texture it
-  shares, and DXVK's d3d11 stops on a refused create (the
-  `DxvkKeyedMutex: Failed to create mutex` `office_word` named; ROADMAP
-  OF). A keyed mutex is not a mutex a thread owns: it is held by the
+  shares, and DXVK's d3d11 stopped on a refused create until gala had
+  the object (the `DxvkKeyedMutex: Failed to create mutex`
+  `office_word` named). It asks before it can know whether sharing
+  will work at all, because it answers a program's
+  shared-resource-tier question with Tier 1 whether or not the Vulkan
+  driver can share anything -- its own comment calls that a lie, owed
+  to Feature Level 11_1's minimum -- so with the create made it is the
+  sharing that refuses: lavapipe has no VK_KHR_external_memory_win32,
+  the texture is made unshared, and Office's compositor gets
+  E_INVALIDARG where its shared handle belonged (ROADMAP OF, GPU). A keyed mutex is not a mutex a thread owns: it is held by the
   *handle* that took it, and taken and given back *at a key*. A release
   names the key the next acquire must ask for and a fence value that
   travels to whoever acquires at it; an acquire for any other key waits.

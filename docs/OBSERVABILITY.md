@@ -523,6 +523,11 @@ even then keeps the hive it is in and the end that says which key it was
 (`registry:USER/.../Store/Tenants/Default`) -- the end alone said
 neither which hive nor, with a SID in front of it, which key. The `key`
 events carry every open's full name for whoever wants the hive itself.
+What no `absent key` row carries is the value the program was after:
+the open failed before a value was ever named, so 60 opens of Office's
+`Common/Graphics` say that key is missing and not which switch was
+being read out of it. The `value` events say that much for a key that
+exists; for one that does not, only the program's own log does.
 
 `ledger_except=<text>[,<text>...]` keeps the gaps whose names hold one
 of the texts out of the table altogether -- no name, no record and no
@@ -3054,7 +3059,13 @@ land in. What comes back is the program's own account of its startup.
 What does not come with it is authorship: `office_word`'s two ULS logs
 are OfficeClickToRun's own, and Word itself writes only its Click-to-Run
 client's log, so read the Process column before attributing a line to
-the program you asked about.
+the program you asked about. A third-party DLL gala ships beside a
+program keeps its own log the same way and it is read the same way:
+DXVK's `winword_d3d11.log` and `winword_dxgi.log` are in that
+scenario's `dump=`, and the driver features it was given and every
+resource it refused are in them, so a graphics failure is read there
+-- the one account of it outside the kernel's sight -- before anything
+is inferred from gala's own rows.
 
 ### Machine snapshots
 

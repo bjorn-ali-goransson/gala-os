@@ -876,6 +876,8 @@ export const ar: Record<string, string> = {
     "السجل وتدفق الأحداث وتتبّع المكدس وقياسات الأداء",
   "Window pictures without a screen":
     "صور النوافذ دون شاشة",
+  "A hung run's own logs":
+    "سجلات التشغيل المعلّق نفسه",
   "gala-um":
     "gala-um",
   "gala-um: more than one NT process":
