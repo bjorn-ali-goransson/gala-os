@@ -503,16 +503,14 @@ impl Windows {
         }
     }
 
-    /// Up to `out.len()` of the top-level windows (the state dump); how
-    /// many were copied.
-    pub fn top_level(&self, out: &mut [Info]) -> usize {
-        let r = self.0.lock();
-        let mut n = 0;
-        for (o, w) in out.iter_mut().zip(r.windows.iter().filter(|w| w.parent == 0)) {
-            *o = *w;
-            n += 1;
-        }
-        n
+    /// The window at index `i`, in the order they were registered, for a
+    /// reader that takes them one at a time: the state dump prints every
+    /// window of a session (a dialog's text is in its children, which a
+    /// list of the top-level ones never shows), and a record is over 700
+    /// bytes -- an array of a whole session's would be more stack than a
+    /// dump may take. `None` past the end.
+    pub fn at(&self, i: usize) -> Option<Info> {
+        self.0.lock().windows.get(i).copied()
     }
 
     /// Whether window `hwnd` is in this registry (whose process, if so).
@@ -826,6 +824,15 @@ impl Windows {
     /// its hooks set it (nt::winevent).
     pub fn listener(&self, pid: u32) -> Option<ObjectRef> {
         self.0.lock().listeners.iter().find(|(p, _)| *p == pid).map(|(_, e)| e.clone())
+    }
+
+    /// `pid`'s queue event where the registry's lock is free, for the
+    /// state dump: `None` when the lock was held (a dump waits on no lock
+    /// a thread it is describing may be holding), `Some(None)` when the
+    /// process registered none.
+    pub fn listener_now(&self, pid: u32) -> Option<Option<ObjectRef>> {
+        let r = self.0.try_lock()?;
+        Some(r.listeners.iter().find(|(p, _)| *p == pid).map(|(_, e)| e.clone()))
     }
 
     /// Thread `tid` of process `pid` has a message queue (it created a

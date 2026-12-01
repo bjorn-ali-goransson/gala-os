@@ -1,9 +1,12 @@
 //! DPI awareness (winuser.h, Windows 10's per-monitor forms): gala's
 //! screen is 96 DPI and never changes scale, so every DPI asked for is 96
 //! and the *ForDpi forms are the plain ones. The awareness a process or
-//! thread sets is kept and read back (Chromium sets per-monitor v2).
+//! thread sets is kept and read back (Chromium sets per-monitor v2), and
+//! so is the DPI hosting behaviour a thread chooses, which every window
+//! it then makes keeps for life (Office's shared runtime).
 
-use core::sync::atomic::{AtomicIsize, Ordering};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 const DPI: u32 = 96;
 const UNAWARE: isize = -1;
@@ -167,4 +170,121 @@ pub extern "system" fn PhysicalToLogicalPoint(hwnd: usize, point: *mut [i32; 2])
         return 0;
     }
     1
+}
+
+// ---- The DPI hosting behaviour: a thread's choice, a window's for life ----
+
+/// DPI_HOSTING_BEHAVIOR.
+const INVALID: i32 = -1;
+const DEFAULT: i32 = 0;
+const MIXED: i32 = 1;
+
+/// As many threads that chose a behaviour as a program has GUI threads;
+/// one past the table stays at DEFAULT with a row to say so.
+const MAX_THREADS: usize = 32;
+
+/// A thread that has set a behaviour. `id` is 0 in a free slot (thread
+/// ids are never 0).
+#[derive(Clone, Copy)]
+struct Entry {
+    id: u32,
+    behaviour: i32,
+}
+
+struct Shared {
+    lock: AtomicBool,
+    table: UnsafeCell<[Entry; MAX_THREADS]>,
+}
+
+// SAFETY: every access is under `lock`.
+unsafe impl Sync for Shared {}
+
+static HOSTING: Shared = Shared {
+    lock: AtomicBool::new(false),
+    table: UnsafeCell::new([Entry { id: 0, behaviour: DEFAULT }; MAX_THREADS]),
+};
+
+/// The window table is never read under this lock: a window is stamped
+/// with `thread_hosting()` read *before* the window lock is taken
+/// (`window::create_window`, `tree::create_child`), and
+/// GetWindowDpiHostingBehavior reads the stamp instead of asking here.
+fn with_hosting<R>(f: impl FnOnce(&mut [Entry; MAX_THREADS]) -> R) -> R {
+    while HOSTING.lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err()
+    {
+        core::hint::spin_loop();
+    }
+    // SAFETY: under the lock.
+    let r = f(unsafe { &mut *HOSTING.table.get() });
+    HOSTING.lock.store(false, Ordering::Release);
+    r
+}
+
+/// The calling thread's hosting behaviour, which a window it makes keeps
+/// (`Window::dpi_hosting`).
+pub(crate) fn thread_hosting() -> i32 {
+    let id = crate::window::me();
+    with_hosting(|t| t.iter().find(|e| e.id == id).map_or(DEFAULT, |e| e.behaviour))
+}
+
+/// GetThreadDpiHostingBehavior: DEFAULT until the thread asks for MIXED.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetThreadDpiHostingBehavior() -> i32 {
+    thread_hosting()
+}
+
+/// SetThreadDpiHostingBehavior(behaviour): the behaviour that was in
+/// force; INVALID with ERROR_INVALID_PARAMETER for anything that is
+/// neither DEFAULT nor MIXED, the thread left as it was (user32_test
+/// `dpi_hosting`, measured over the system user32).
+///
+/// It changes nothing of what a window is shown at -- gala's screen is
+/// one scale, so there is no mixing to allow -- but Office's shared
+/// runtime asks for MIXED before it makes its windows and reads back
+/// what each window got.
+#[unsafe(no_mangle)]
+pub extern "system" fn SetThreadDpiHostingBehavior(behaviour: i32) -> i32 {
+    if behaviour != DEFAULT && behaviour != MIXED {
+        set_error(87); // ERROR_INVALID_PARAMETER
+        return INVALID;
+    }
+    let id = crate::window::me();
+    let (previous, full) = with_hosting(|t| {
+        if let Some(e) = t.iter_mut().find(|e| e.id == id) {
+            return (core::mem::replace(&mut e.behaviour, behaviour), false);
+        }
+        match t.iter_mut().find(|e| e.id == 0) {
+            Some(e) => {
+                *e = Entry { id, behaviour };
+                (DEFAULT, false)
+            }
+            None => (DEFAULT, true),
+        }
+    });
+    if full {
+        // The thread stays at DEFAULT, and so do the windows it makes:
+        // an ARCHITECTURE "user32" limit, and this row names the thread
+        // that found the table full.
+        crate::window::unsupported(
+            b"user32.dll: thread DPI hosting behaviours full",
+            u64::from(id),
+        );
+    }
+    previous
+}
+
+/// GetWindowDpiHostingBehavior(hwnd): the behaviour the window's thread
+/// had when the window was made, which never changes afterwards;
+/// INVALID with ERROR_INVALID_PARAMETER for a handle that is no window.
+/// The desktop, and another process's window, answer DEFAULT (gala keeps
+/// no behaviour for a window it did not make).
+#[unsafe(no_mangle)]
+pub extern "system" fn GetWindowDpiHostingBehavior(hwnd: crate::window::Hwnd) -> i32 {
+    if let Some(w) = crate::window::window(hwnd) {
+        return w.dpi_hosting;
+    }
+    if crate::window::IsWindow(hwnd) == 0 {
+        set_error(87);
+        return INVALID;
+    }
+    DEFAULT
 }

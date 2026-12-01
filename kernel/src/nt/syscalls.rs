@@ -230,6 +230,10 @@ pub const GALA_WIN_EVENT_TAKE: u32 = 0x7f73;
 /// The notification area (Shell_NotifyIcon; ARCHITECTURE "The
 /// notification area").
 pub const GALA_TRAY_ICON: u32 = 0x7f74;
+/// The keyed mutex a Direct3D runtime hands a shared surface over with
+/// (gdi32's nine D3DKMT calls; nt::keyed_mutex). One service for all of
+/// them: the op is its first argument.
+pub const GALA_KEYED_MUTEX: u32 = 0x7f78;
 /// gala's test-only clock control (`clock=control`; ARCHITECTURE "Clock
 /// control"), also in user/ntrt.
 pub const GALA_CLOCK_CONTROL: u32 = 0x7f4c;
@@ -249,6 +253,10 @@ pub const GALA_HANDOVER_PAUSE: u32 = 0x7f5b;
 /// and context), or none when the top-level filter continued execution
 /// (nt::crashreport).
 pub const GALA_UNHANDLED_EXCEPTION: u32 = 0x7f5c;
+/// gala's own: ntdll reports an exception a handler of the program's own
+/// took, which nothing else in the system sees (nt::crashreport's
+/// handled account, OBSERVABILITY "Handled exceptions").
+pub const GALA_HANDLED_EXCEPTION: u32 = 0x7f5d;
 pub const NT_WRITE_FILE: u32 = 0x0008;
 pub const NT_QUERY_INFORMATION_FILE: u32 = 0x0011;
 pub const NT_SET_INFORMATION_FILE: u32 = 0x0027;
@@ -483,12 +491,14 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (GALA_WIN_EVENT_NOTIFY, "GalaWinEventNotify", 4, gala_win_event_notify),
     (GALA_WIN_EVENT_TAKE, "GalaWinEventTake", 3, gala_win_event_take),
     (GALA_TRAY_ICON, "GalaTrayIcon", 4, gala_tray_icon),
+    (GALA_KEYED_MUTEX, "GalaKeyedMutex", 4, gala_keyed_mutex),
     (GALA_CLOCK_CONTROL, "GalaClockControl", 4, gala_clock_control),
     (GALA_RANDOM, "GalaRandom", 2, gala_random),
     (GALA_DESKTOP_ACTION, "GalaDesktopAction", 5, gala_desktop_action),
     (GALA_REQUEST_HANDOVER, "GalaRequestHandover", 0, gala_request_handover),
     (GALA_HANDOVER_PAUSE, "GalaHandoverPause", 1, gala_handover_pause),
     (GALA_UNHANDLED_EXCEPTION, "GalaUnhandledException", 3, gala_unhandled_exception),
+    (GALA_HANDLED_EXCEPTION, "GalaHandledException", 4, gala_handled_exception),
     (GALA_USER_OBJECT_OPEN, "GalaUserObjectOpen", 6, winsta_calls::gala_user_object_open),
     (
         GALA_USER_OBJECT_CONNECTION,
@@ -1495,7 +1505,11 @@ fn nt_free_virtual_memory(call: &mut Call<'_>) -> NtStatus {
     let (base_ptr, size_ptr, free_type) = (arg!(call, 1), arg!(call, 2), arg!(call, 3) as u32);
     let base = tri!(call.read_u64(base_ptr));
     let size = tri!(call.read_u64(size_ptr));
-    let (base, size) = tri!(vm::free(&target, base, size, free_type));
+    let by = vad::By::User {
+        at: super::abi::stub_return_address(&call.process, &caller_regs(call)).unwrap_or(0),
+        pid: call.process.id,
+    };
+    let (base, size) = tri!(vm::free(&target, base, size, free_type, by));
     tri!(call.write_u64(base_ptr, base));
     tri!(call.write_u64(size_ptr, size));
     NtStatus::SUCCESS
@@ -4209,6 +4223,91 @@ fn gala_trace(call: &mut Call<'_>) -> NtStatus {
     }
 }
 
+/// GalaKeyedMutex(Op, Args, Timeout, Private): the kernel half of
+/// gdi32's nine D3DKMT keyed-mutex calls (nt::keyed_mutex), where Op is
+/// one of `keyed_mutex::OP_*`. Args is the 40-byte block the ops read
+/// and write (`keyed_mutex::ARGS_LEN`, laid out alike in x86 and x64),
+/// Timeout the caller's `PLARGE_INTEGER` (the acquire's, so a call
+/// reissued after a kernel handover keeps its deadline) and Private the
+/// private runtime data of the size the block gives: copied in by a
+/// create and a release, out by an acquire that succeeded.
+///
+/// One service for nine calls because they are one object's operations
+/// and the v1 and v2 forms differ only in what they carry; gdi32 does
+/// the marshalling, so a WOW64 program needs one argument-shape row
+/// (wow64::generic).
+fn gala_keyed_mutex(call: &mut Call<'_>) -> NtStatus {
+    use super::keyed_mutex;
+
+    let (op, args_ptr) = (arg!(call, 0), arg!(call, 1));
+    let (timeout_ptr, private_ptr) = (arg!(call, 2), arg!(call, 3));
+    let mut args = [0u8; keyed_mutex::ARGS_LEN];
+    if call.process.read(args_ptr, &mut args).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    let at32 = |at: usize| u32::from_le_bytes(args[at..at + 4].try_into().unwrap_or_default());
+    let at64 = |at: usize| u64::from_le_bytes(args[at..at + 8].try_into().unwrap_or_default());
+    let (handle, shared) = (at32(0), at32(4));
+    let (key, fence, initial) = (at64(8), at64(16), at64(24));
+    let (flags, size) = (at32(32), at32(36) as usize);
+    // gala's bound on the private data, and a size with no buffer, which
+    // Windows refuses too.
+    if size > keyed_mutex::PRIVATE_MAX || (size != 0 && private_ptr == 0) {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    // The data on this frame, both ways: the table's lock is held while
+    // it is copied, and the caller's memory is not under it.
+    let mut data = [0u8; keyed_mutex::PRIVATE_MAX];
+    let pid = call.process.id;
+    match op {
+        keyed_mutex::OP_CREATE => {
+            if size != 0 && call.process.read(private_ptr, &mut data[..size]).is_err() {
+                return NtStatus::ACCESS_VIOLATION;
+            }
+            let private = if size == 0 { None } else { Some(&data[..size]) };
+            match keyed_mutex::create(pid, initial, flags, private) {
+                Ok((mutex, shared)) => {
+                    tri!(call.write_u32(args_ptr, mutex));
+                    tri!(call.write_u32(args_ptr.wrapping_add(4), shared));
+                    NtStatus::SUCCESS
+                }
+                Err(status) => status,
+            }
+        }
+        keyed_mutex::OP_OPEN => match keyed_mutex::open(pid, shared) {
+            Ok(mutex) => {
+                tri!(call.write_u32(args_ptr, mutex));
+                NtStatus::SUCCESS
+            }
+            Err(status) => status,
+        },
+        keyed_mutex::OP_ACQUIRE => {
+            let timeout = tri!(call.timeout(timeout_ptr));
+            let private = if size == 0 { None } else { Some(&mut data[..size]) };
+            let (status, fence) = keyed_mutex::acquire(pid, handle, key, timeout, private);
+            if status != NtStatus::SUCCESS {
+                // The fence the caller already has is 0 and stays it:
+                // only a successful acquire reads one.
+                return status;
+            }
+            if size != 0 && call.process.write(private_ptr, &data[..size]).is_err() {
+                return NtStatus::ACCESS_VIOLATION;
+            }
+            tri!(call.write_u64(args_ptr.wrapping_add(16), fence));
+            NtStatus::SUCCESS
+        }
+        keyed_mutex::OP_RELEASE => {
+            if size != 0 && call.process.read(private_ptr, &mut data[..size]).is_err() {
+                return NtStatus::ACCESS_VIOLATION;
+            }
+            let private = if size == 0 { None } else { Some(&data[..size]) };
+            keyed_mutex::release(pid, handle, key, fence, private)
+        }
+        keyed_mutex::OP_DESTROY => keyed_mutex::destroy(pid, handle),
+        _ => NtStatus::INVALID_PARAMETER,
+    }
+}
+
 /// GalaEtw(Op, A, B, C): the DLL half of `etw=` (nt::etw). Op 0 asks
 /// what the run wants of a trace session: A is a buffer of B bytes and C
 /// takes the length written as a `u64` (0: no session was asked for, and
@@ -4465,6 +4564,64 @@ fn gala_record_missing(call: &mut Call<'_>) -> NtStatus {
         );
     }
     super::ledger::record_user(&name[..len], what, arg!(call, 3));
+    NtStatus::SUCCESS
+}
+
+/// GalaHandledException(Record, Resume, Count, Ptr32): reports an
+/// exception the program's own handlers took and the dispatcher is
+/// about to resume the thread past (ntdll's `handled` module, which
+/// calls for the first of a (code, place) pair and then at each tenfold
+/// of its count). Nothing else in the system sees such an exception:
+/// the kernel's exception path sees only what the kernel delivered, and
+/// a raise is dispatched entirely in user mode, so no fault, no note
+/// and no crash report. Decoding what was thrown happens here, where a
+/// read of the thrown object that goes wrong is a refused read and not
+/// a nested fault inside the dispatcher. `Resume` and `Ptr32` come from
+/// ntdll so that the kernel needs neither the CONTEXT's layout nor a
+/// guess at which one it is.
+fn gala_handled_exception(call: &mut Call<'_>) -> NtStatus {
+    let (record, resume) = (arg!(call, 0), arg!(call, 1));
+    let (count, ptr32) = (arg!(call, 2), arg!(call, 3) != 0);
+    // EXCEPTION_RECORD: code, flags, the inner record, the address, the
+    // parameter count, the parameters -- its pointer-sized fields four
+    // bytes wide in a 32-bit process.
+    let (at_off, n_off, params_off, width) =
+        if ptr32 { (0x0c, 0x10, 0x14, 4) } else { (0x10, 0x18, 0x20, 8) };
+    let mut four = [0u8; 4];
+    if call.process.read(record, &mut four).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    let code = u32::from_le_bytes(four);
+    let word = |addr: u64| {
+        let mut b = [0u8; 8];
+        call.process.read(addr, &mut b[..width as usize]).is_ok().then(|| u64::from_le_bytes(b))
+    };
+    let Some(raised_at) = word(record + at_off) else {
+        return NtStatus::ACCESS_VIOLATION;
+    };
+    let params_count = match call.process.read(record + n_off, &mut four) {
+        Ok(()) => u32::from_le_bytes(four) as usize,
+        Err(_) => 0,
+    };
+    let mut params = [0u64; 4];
+    let mut params_len = 0;
+    for (i, slot) in params.iter_mut().enumerate().take(params_count.min(4)) {
+        let Some(w) = word(record + params_off + i as u64 * width) else { break };
+        *slot = w;
+        params_len = i + 1;
+    }
+    let read = |addr: u64, out: &mut [u8]| call.process.read(addr, out).is_ok();
+    let handled = super::crashreport::Handled {
+        process: &call.process,
+        code,
+        raised_at,
+        resume,
+        count,
+        params,
+        params_len,
+        ptr32,
+    };
+    super::crashreport::handled(&handled, &read);
     NtStatus::SUCCESS
 }
 
@@ -5653,7 +5810,11 @@ fn nt_map_view_of_section(call: &mut Call<'_>) -> NtStatus {
 /// NtUnmapViewOfSection(ProcessHandle, BaseAddress)
 fn nt_unmap_view_of_section(call: &mut Call<'_>) -> NtStatus {
     tri!(call.check_current_process(Handle(arg!(call, 0))));
-    match section::unmap_view(&call.process, arg!(call, 1)) {
+    let by = vad::By::User {
+        at: super::abi::stub_return_address(&call.process, &caller_regs(call)).unwrap_or(0),
+        pid: call.process.id,
+    };
+    match section::unmap_view(&call.process, arg!(call, 1), by) {
         Ok(()) => NtStatus::SUCCESS,
         Err(e) => e,
     }
@@ -5861,6 +6022,18 @@ impl Call<'_> {
         }))
     }
 
+    /// Whether OBJECT_ATTRIBUTES name `\Device\SharedGpuResource`
+    /// (`\\.\SharedGpuResource`) itself, with nothing below it.
+    fn names_shared_gpu(&self, attrs_ptr: u64) -> Result<bool, NtStatus> {
+        let Some((0, name, attributes)) = self.raw_object_attributes(attrs_ptr)? else {
+            return Ok(false);
+        };
+        let ci = attributes & OBJ_CASE_INSENSITIVE != 0;
+        Ok(namespace::lookup_parse(None, &name, ci).is_ok_and(|(device, rest)| {
+            matches!(device.body, ObjectBody::SharedGpuDevice) && rest.is_empty()
+        }))
+    }
+
     /// The handle attributes (OBJ_INHERIT) asked for in OBJECT_ATTRIBUTES.
     fn handle_attributes(&self, attrs_ptr: u64) -> Result<u32, NtStatus> {
         Ok(self.raw_object_attributes(attrs_ptr)?.map_or(0, |(_, _, a)| a & HANDLE_ATTRIBUTES))
@@ -5926,6 +6099,8 @@ impl Call<'_> {
                 return NtStatus::NO_MEMORY;
             };
             (object, file::FILE_OPENED)
+        } else if tri!(self.names_shared_gpu(attrs_ptr)) {
+            (tri!(super::sharedgpu::open()), file::FILE_OPENED)
         } else if let Some(name) = tri!(self.pipe_name(attrs_ptr)) {
             let synchronous = options
                 & (file::FILE_SYNCHRONOUS_IO_ALERT | file::FILE_SYNCHRONOUS_IO_NONALERT)
@@ -6381,6 +6556,101 @@ fn nt_open_file(call: &mut Call<'_>) -> NtStatus {
 /// controls so far. Requests complete before returning (see
 /// docs/ARCHITECTURE.md, "AFD"): the IO_STATUS_BLOCK is written and the
 /// event set on success.
+/// A request to `\Device\SharedGpuResource` (nt::sharedgpu): DXVK's
+/// three and gala's three, all METHOD_BUFFERED and all answered before
+/// the call returns. Gives back the Information to report.
+fn shared_gpu_control(
+    call: &Call<'_>,
+    file: &super::sharedgpu::File,
+    code: u32,
+    input: (u64, u32),
+    output: (u64, u32),
+) -> Result<u64, NtStatus> {
+    use super::sharedgpu;
+    // Every input this device takes is small and of a fixed shape; a
+    // longer one is the caller describing something else.
+    let read_input = |most: usize| -> Result<Vec<u8>, NtStatus> {
+        let len = input.1 as usize;
+        if len > most {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len).map_err(|_| NtStatus::NO_MEMORY)?;
+        buf.resize(len, 0);
+        if !buf.is_empty() {
+            call.process.read(input.0, &mut buf).map_err(|_| NtStatus::ACCESS_VIOLATION)?;
+        }
+        Ok(buf)
+    };
+    match code {
+        // DXVK's three: open the KMT handle a program handed it, then
+        // write or read the metadata that says what texture it is.
+        sharedgpu::IOCTL_OPEN => {
+            let packet = read_input(sharedgpu::OPEN_MAX)?;
+            sharedgpu::bind(file, sharedgpu::global_handle(&packet)?)?;
+            Ok(0)
+        }
+        sharedgpu::IOCTL_SET_METADATA => {
+            sharedgpu::set_metadata(file, &read_input(sharedgpu::METADATA_MAX)?)?;
+            Ok(0)
+        }
+        sharedgpu::IOCTL_GET_METADATA => {
+            let data = sharedgpu::metadata(file)?;
+            if data.len() > output.1 as usize {
+                return Err(NtStatus::BUFFER_TOO_SMALL);
+            }
+            call.process.write(output.0, &data).map_err(|_| NtStatus::ACCESS_VIOLATION)?;
+            Ok(data.len() as u64)
+        }
+        // gala's three, which no Windows driver has and only gala's
+        // Vulkan layer asks for: a section becomes a resource, a
+        // resource's section is handed back, a registration is let go.
+        sharedgpu::IOCTL_REGISTER => {
+            let packet = read_input(8)?;
+            if packet.len() < 8 || (output.1 as usize) < 4 {
+                return Err(NtStatus::INVALID_PARAMETER);
+            }
+            let handle = u64::from_le_bytes(packet[..8].try_into().unwrap());
+            let entry = call.handle(Handle(handle))?;
+            let section = entry.require(SECTION_MAP_READ | SECTION_MAP_WRITE)?;
+            if !is_section(section) {
+                return Err(NtStatus::OBJECT_TYPE_MISMATCH);
+            }
+            let global = sharedgpu::register(section.clone())?;
+            call.process
+                .write(output.0, &global.to_le_bytes())
+                .map_err(|_| NtStatus::ACCESS_VIOLATION)?;
+            Ok(4)
+        }
+        sharedgpu::IOCTL_SECTION => {
+            let global = sharedgpu::global_handle(&read_input(4)?)?;
+            if (output.1 as usize) < 8 {
+                return Err(NtStatus::INVALID_PARAMETER);
+            }
+            let entry = HandleEntry {
+                object: sharedgpu::section_of(global)?,
+                access: SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_WRITE,
+                attributes: 0,
+            };
+            let handle = call.process.handles.lock().insert(entry)?;
+            if call.process.write(output.0, &handle.0.to_le_bytes()).is_err() {
+                let closed = call.process.handles.lock().close(handle);
+                drop(closed);
+                return Err(NtStatus::ACCESS_VIOLATION);
+            }
+            Ok(8)
+        }
+        sharedgpu::IOCTL_RELEASE => {
+            sharedgpu::release(sharedgpu::global_handle(&read_input(4)?)?)?;
+            Ok(0)
+        }
+        _ => {
+            super::ledger::record("NtDeviceIoControlFile", "shared gpu resource", u64::from(code));
+            Err(NtStatus::INVALID_DEVICE_REQUEST)
+        }
+    }
+}
+
 fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
     let (handle, event, apc, iosb, code) =
         (arg!(call, 0), arg!(call, 1), arg!(call, 2), arg!(call, 4), arg!(call, 5) as u32);
@@ -6449,6 +6719,15 @@ fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
         }
         let event = tri!(start_io(call, &entry.object, event));
         tri!(call.write_iosb(iosb, NtStatus::SUCCESS, out.len() as u64));
+        finish_io(&entry.object, event.as_ref(), None, NtStatus::SUCCESS);
+        return NtStatus::SUCCESS;
+    }
+    if let ObjectBody::SharedGpuFile(file) = &entry.object.body {
+        let _ = apc;
+        let information =
+            tri!(shared_gpu_control(call, file, code, (input, input_len), (output, output_len)));
+        let event = tri!(start_io(call, &entry.object, event));
+        tri!(call.write_iosb(iosb, NtStatus::SUCCESS, information));
         finish_io(&entry.object, event.as_ref(), None, NtStatus::SUCCESS);
         return NtStatus::SUCCESS;
     }

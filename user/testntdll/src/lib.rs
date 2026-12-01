@@ -38,6 +38,7 @@ mod bitmap;
 mod dispatch;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod ftable;
+mod handled;
 mod heap;
 mod rtl;
 #[cfg(target_arch = "x86_64")]
@@ -480,6 +481,11 @@ syscall_stubs! {
     GalaWinEventTake = 0x7f73, fn(records: *mut u8, max: u32, count: *mut u32);
     // The notification area (Shell_NotifyIcon, Shell_NotifyIconGetRect).
     GalaTrayIcon = 0x7f74, fn(op: u32, request: *const u8, length: usize, rect: *mut i32);
+    // The keyed mutex a Direct3D runtime hands a shared surface over
+    // with (gdi32's nine D3DKMT calls; nt::keyed_mutex). One service
+    // for all of them: the op is its first argument.
+    GalaKeyedMutex = 0x7f78,
+        fn(op: usize, args: *mut u8, timeout: *const i64, private: *mut u8);
     // gala's test-only clock control and its mocked random source (R7).
     GalaClockControl = 0x7f4c, fn(operation: u32, a: i64, b: i64, state: *mut u8);
     GalaRandom = 0x7f4d, fn(buffer: *mut u8, length: usize);
@@ -586,6 +592,17 @@ syscall_stubs! {
         record: *const u8,
         context: *const u8,
         walk: *const crate::Walk
+    );
+    // gala's own: an exception the program's own handlers took, which
+    // the dispatcher is about to resume the thread past -- reported for
+    // the first of a (code, place) pair and then at each tenfold of its
+    // count (`handled`). Scalars, not a u64 count: a 32-bit stub would
+    // pass a u64 as two stack slots.
+    GalaHandledException = 0x7f5d, fn(
+        record: *const u8,
+        resume: usize,
+        count: usize,
+        ptr32: usize
     );
     // Waitable timers (gala's numbers, unverified).
     NtCreateTimer = 0xd9, fn(

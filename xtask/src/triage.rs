@@ -135,6 +135,26 @@ fn gaps(serial: &str) -> impl Iterator<Item = &str> {
     serial.lines().map(text).filter_map(|l| l.strip_prefix("ledger: "))
 }
 
+/// Whether one `ledger: {...}` line is about something gala lacks. The
+/// kinds that are not ("reached", "waited", "handled", and "answered"
+/// with a detail that is not a failing status: `user_what` in
+/// `kernel/src/nt/ledger.rs`) are the path a program took through gala
+/// and not what stopped it, and the lines below rank by hits, which a
+/// path outweighs by its nature: a run of Word left 364 text layouts
+/// gala answered S_OK and 191 enablements reached, and they headed
+/// `missing (ledger)` while the gaps that stopped the program sat below
+/// the cut. A refusal is a gap and stays: its detail is the status the
+/// program was turned away with.
+fn is_gap(line: &str) -> bool {
+    match field(line, "what").unwrap_or("") {
+        "reached" | "waited" | "handled" => false,
+        "answered" => field(line, "detail")
+            .and_then(|d| d.parse::<u64>().ok())
+            .is_some_and(|d| ((d as u32) as i32) < 0),
+        _ => true,
+    }
+}
+
 /// `ledger: {...}` lines by when they were last hit: (uptime ms, hits,
 /// "service what detail"), latest first. A program's end is explained by
 /// the gaps it hit just before it, which the hit counts bury: a gap hit
@@ -142,7 +162,7 @@ fn gaps(serial: &str) -> impl Iterator<Item = &str> {
 /// without a time (what a dump dropped) are left out.
 fn late_gaps(serial: &str) -> Vec<(u64, u64, String)> {
     let mut merged: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-    for line in gaps(serial) {
+    for line in gaps(serial).filter(|l| is_gap(l)) {
         let last = field(line, "last").and_then(|t| t.parse::<u64>().ok()).unwrap_or(0);
         if last == 0 {
             continue;
@@ -161,7 +181,7 @@ fn late_gaps(serial: &str) -> Vec<(u64, u64, String)> {
 /// `ledger: {...}` lines: (hits, "service what detail"), most hits first.
 fn ledger(serial: &str) -> Vec<(u64, String)> {
     let mut merged: BTreeMap<String, u64> = BTreeMap::new();
-    for line in gaps(serial) {
+    for line in gaps(serial).filter(|l| is_gap(l)) {
         let hits = field(line, "hits").and_then(|h| h.parse().ok()).unwrap_or(1);
         *merged.entry(gap_key(line)).or_default() += hits;
     }
@@ -453,7 +473,18 @@ pub fn triage(serial: &str, events: Option<&str>, facts: &Facts) -> String {
             writeln!(o, "triage:   {}", l.trim_start_matches("statedump: ")).ok();
         }
         if !plain.iter().any(|l| l.starts_with("statedump: end")) {
-            o += "triage:   (no \"statedump: end\": the threads part did not come; the boot thread could not run)\n";
+            match unfinished_dump(&plain) {
+                Some(file) => writeln!(
+                    o,
+                    "triage:   (no \"statedump: end\": the dump was still printing {file} when it ran out of time)"
+                )
+                .ok(),
+                None => writeln!(
+                    o,
+                    "triage:   (no \"statedump: end\": the threads part did not come; the boot thread could not run)"
+                )
+                .ok(),
+            };
         }
     } else if facts.verdict.is_some_and(|v| v.contains("timed out")) {
         o += "triage: state dump: none (timed out without one: no NMI handler yet, or the guest is wedged)\n";
@@ -609,6 +640,20 @@ pub fn events_summary(events: &str) -> String {
     o
 }
 
+/// The file a `dump=` dump was in the middle of printing, if its last
+/// `dump: begin` never got its `dump: end`. A dump cut off there has
+/// not reached the paths named after it, and the boot thread it is
+/// running on was plainly alive, so the missing `statedump: end` says
+/// nothing about the scheduler.
+fn unfinished_dump<'a>(plain: &[&'a str]) -> Option<&'a str> {
+    let at = plain.iter().rposition(|l| l.starts_with("dump: begin "))?;
+    if plain[at + 1..].iter().any(|l| l.starts_with("dump: end ")) {
+        return None;
+    }
+    let begun = plain[at].strip_prefix("dump: begin ")?;
+    Some(begun.split(" (").next().unwrap_or(begun))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,6 +749,52 @@ statedump: NMI part done; the threads follow from the boot thread if it still ru
             "{t}"
         );
         assert!(!t.lines().any(|l| l.starts_with("triage: functions") && l.contains("NtOpenFile")));
+    }
+
+    /// A call gala answered is not something gala lacks, and these lines
+    /// rank by hits: the path a program took through a DLL that records
+    /// what it served outweighs every gap in a run.
+    #[test]
+    fn a_call_gala_answered_is_not_ranked_among_the_gaps() {
+        let log = "[info ] ledger: {\"service\":\"dwrite.dll!IDWriteFactory::CreateGdiCompatibleTextLayout\",\"what\":\"answered\",\"detail\":0,\"hits\":364,\"first\":39444,\"last\":43928}
+[info ] ledger: {\"service\":\"d2d1.dll!ID2D1Factory::CreateGeometryGroup\",\"what\":\"answered\",\"detail\":2147942487,\"hits\":1,\"first\":100,\"last\":120}
+[info ] ledger: {\"service\":\"advapi32.dll!EventProviderEnabled(no session)\",\"what\":\"reached\",\"detail\":0,\"hits\":191,\"first\":5,\"last\":900}
+[info ] ledger: {\"service\":\"ole32.dll!RoGetActivationFactory(a class)\",\"what\":\"unsupported\",\"detail\":2147942405,\"hits\":8,\"first\":778400,\"last\":900000}
+";
+        let t = triage(log, None, &Facts::default());
+        let has = |s: &str| assert!(t.contains(s), "missing {s:?} in\n{t}");
+        // The layouts answered S_OK and the enablements reached are the
+        // path, not the want; the refusal is a gap because its detail is
+        // a failing status.
+        has(
+            "triage: missing (ledger, top 2 of 2): ole32.dll!RoGetActivationFactory(a class) unsupported 2147942405 x8; d2d1.dll!ID2D1Factory::CreateGeometryGroup answered 2147942487 x1",
+        );
+        has(
+            "triage: the gaps hit last (ledger): ole32.dll!RoGetActivationFactory(a class) unsupported 2147942405 at 900.0s x8",
+        );
+        for line in t.lines().filter(|l| l.contains("(ledger")) {
+            assert!(!line.contains("CreateGdiCompatibleTextLayout"), "{line}");
+            assert!(!line.contains("EventProviderEnabled"), "{line}");
+        }
+    }
+
+    /// A dump cut off in the middle of a file names that file, and does
+    /// not blame the boot thread that was printing it.
+    #[test]
+    fn a_dump_cut_off_mid_file_names_the_file_it_was_printing() {
+        let plain = [
+            "statedump: begin (NMI on CPU 0)",
+            "dump: begin C:/one.log (12 bytes)",
+            "dump: a line",
+            "dump: end C:/one.log",
+            "dump: begin C:/two.log (99 bytes)",
+            "dump: another line",
+        ];
+        assert_eq!(super::unfinished_dump(&plain), Some("C:/two.log"));
+        // Every file finished: the threads part is what is missing.
+        assert_eq!(super::unfinished_dump(&plain[..4]), None);
+        // No `dump=` at all.
+        assert_eq!(super::unfinished_dump(&plain[..1]), None);
     }
 
     #[test]

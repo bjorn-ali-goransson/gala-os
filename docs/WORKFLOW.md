@@ -1180,7 +1180,12 @@ Vulkan-Headers) Vulkan on lavapipe through the Khronos loader (PREBUILT
 (user/d3d11_test, C, `build.sh`: mingw-w64's own Direct3D headers,
 nothing fetched) is Direct3D 11 on the same stack through DXVK
 (PREBUILT `dxvk`), whose `d3d11.dll` and `dxgi.dll` the scenario puts
-beside the program, never in System32. When one fails:
+beside the program, never in System32. `vk_share_test`
+(user/vk_share_test, C, `build.sh`, the same headers as `vk_test`) is
+the win32 sharing a shared Direct3D texture needs, driven from Vulkan
+alone: gala's layer and `\\.\SharedGpuResource` (ARCHITECTURE
+"Sharing a texture"), about 2 s, and `skipped` on a Windows machine.
+When one fails:
 
 - Read the ledger first: `missing export` stops a load; `missing dll`
   for d3d12/vulkan-1 is Mesa looking for drivers, D3DKMT* and
@@ -1199,6 +1204,19 @@ beside the program, never in System32. When one fails:
   no driver: the Drivers key (the scenario's `registry` module), the
   manifest and `vulkan_lvp.dll` in System32, and `dxgi.dll` (the loader
   takes no driver from the key without a DXGI factory).
+- Sharing that refuses (a texture made unshared, E_INVALIDARG where a
+  shared handle belonged) is read out of the ledger's
+  `vk_layer_gala.dll!...` rows, in the order the layer goes through:
+  no `layer negotiated` means the loader never loaded the layer (the
+  `ImplicitLayers` value, the manifest and the DLL in System32 -- the
+  scenario's `registry` module and its two files); `shared image
+  format refused` means the driver refused the query below the layer;
+  `no shared gpu device` means `\\.\SharedGpuResource` did not open
+  (the kernel's device, `nt::sharedgpu`); `host pointer refused` means
+  lavapipe would not import the section; and `allocation chain
+  structure` carries the sType the layer did not expect, which is what
+  a newer DXVK sending something else looks like. `vk_share_test`
+  fails on its own before `office_word` does.
 - Mesa's own `MESA:` lines are in the serial log.
 - A frame that renders (the read-back pixels are right) but is not on
   the screen is user32's presentation of a kept DC (ARCHITECTURE
@@ -1301,7 +1319,13 @@ beside the program, never in System32. When one fails:
   (`XTASK_SHARD` splits the set but each shard still fills the host), so
   on a machine that size check such a scenario with `boot-test '<name>$'`,
   which always boots it alone, and read a suite run's timeouts against
-  that.
+  that. The `arm_*` scenarios are the same thing for a different reason:
+  they have no KVM and every guest instruction is translated, so they
+  cost far more host CPU than the time they are given. On the i9 above
+  `arm_start_menu` reached its 120s limit in a suite run at load 18.21
+  and passed alone in 19.4s in the kernel; `boot-test` prints a health
+  line for the scenario it ran (how many of its last 30 runs failed)
+  which says whether to believe a suite verdict at all.
 - **A scenario can want more CPU than a small host has.**
   `winsock_async_test` runs 1000 non-blocking connects while four threads
   keep every CPU busy, and on the i9 above it wants more than its 120s
@@ -1768,7 +1792,13 @@ where the site learns it.
   in `ar.ts` like any English text, so keep titles short and put the
   detail in the Note column. `website.yml` runs on changes to
   `docs/ROADMAP.md` for this reason, and ci.yml's `changes` job already
-  counts the roadmap as website-only.
+  counts the roadmap as website-only. **The data module `roadmap.ts` and
+  the component `Roadmap.tsx` differ only in case**, so a Windows
+  checkout cannot hold both files and neither `npm run typecheck` nor
+  `npm run build` can run there (tsc reports the two paths as one file
+  in two casings): on a Windows machine, run the website's checks from a
+  Linux checkout with a Linux Node, and expect `git status` in the
+  Windows checkout to disagree about one of the two.
 - **The API coverage section draws `web/src/coverage.json`**
   (`src/Coverage.tsx`), which is measured, not built: see "API coverage"
   below.
@@ -2555,6 +2585,71 @@ target/x86_64-pc-windows-msvc/release --dumps <artifact>/imports
 <artifact>/exports`; `--roots WINWORD.EXE,EXCEL.EXE,POWERPNT.EXE` keeps only
 what those programs load (static imports through Office's own DLLs,
 then delay imports), `--static` after it only what loading needs.
+
+**The survey's build is not the installed build.** The workflow installs
+whatever the Current channel serves the day it runs; `office_install_local`
+installs the pinned cache (`OFFICE_SOURCE_VERSION`). They drift apart --
+16.0.20625.20142 against the pinned 16.0.20527.20196 -- and a module's
+imports change between builds, so a static gap can be one no run will
+ever reach. The one measured this way: six kernel32 functions
+(CreateBoundaryDescriptorW, CreatePrivateNamespaceW,
+AddSIDToBoundaryDescriptor and their three companions) that the surveyed
+Click-to-Run AppV shim imports statically and the pinned one does not --
+the run loads `AppvIsvSubsystems64.dll` and leaves no missing-import row
+for them. So read `version.txt` out of the artifact, compare it with
+`OFFICE_SOURCE_VERSION`, and take a static gap the run contradicts as
+drift rather than work.
+
+### Ranking a run's gaps (ROADMAP OF)
+
+A run's missing-features ledger (OBSERVABILITY) is the measured list of
+what a program asked for and did not get; `tools/gap_rank.py` puts it in
+the order the work wants it in and says how broad each gap is:
+
+```
+python3 -I tools/gap_rank.py target/release/test-office_word.serial.log \
+    --dumps <artifact>/imports --roots WINWORD.EXE,WWLIB.DLL
+```
+
+It takes a boot-test serial log (or its `ledger: {...}` lines on their
+own), prints every gap that names a module with its hits and the time it
+was last hit, latest first, then the same by module. A gap whose name an
+import table carries also gets `[Ns/Md]`: how many of the program's
+start-up modules import it statically (a module does not load without
+it) and how many by delay load (only a call wants it). One module
+importing a function is one program's path; twelve is the platform's,
+and the ledger cannot tell them apart.
+
+**A row is read by its kind, not by its count.** The ranking takes only
+the kinds that name work (`missing export`, `missing dll`, `unsupported`,
+`stub`, `not implemented`, `load failed`). "other" is not one of them: it
+is the kind a DLL records an answer or a note under -- dwrite's
+`answered` puts every method's HRESULT there, S_OK included, and
+kernel32 notes each doubling of the atom table there -- so a triage's
+"top 5", which folds all the kinds together by hits, can show 361 text
+layouts that every one of them succeeded above the gap that actually
+stopped the program. `--other` lists those rows on their own, for when
+the question is what a DLL answered rather than what it refused.
+
+**So the stages are: survey, one run, rank, implement a batch, verify.**
+The survey (above) says what loading needs before a run is spent on it.
+One run then leaves the ledger. The ranking turns it into the order to
+work in -- an `office_word` run leaves some 260 gaps naming a module
+across some 50 modules, which is tens of chunks of work from one run, not
+one. A run from boot after each is the expensive way round: it belongs at
+the end, as the verification that the window is further along than it
+was (and remember a hot-swapped run is never a pass).
+
+**What no survey ranks, and what therefore needs the run**: a COM class
+or an interface method. A class is sixteen bytes of data; no import table
+names it, and reading those bytes out of a program is not something the
+clean room allows. The ledger is the only source -- and it is enough,
+because the row's `detail` is the first dword of the CLSID or IID, which
+a public header names (`ole32.dll!CoGetClassObject(class not
+registered)` with detail `0x275c23e2` is mlang.h's CLSID_CMultiLanguage,
+`0xdcb00c01` netlistmgr.h's CLSID_NetworkListManager). Those rows come
+out of the ranking with no breadth beside them, which is the sign to go
+to the headers rather than the survey.
 
 ### Office's fast path (ROADMAP OF)
 
@@ -3676,7 +3771,9 @@ it on first use.
   faulting address, the thread's stack, the memory map); the boot option
   `dump=C:/hs_err_pid4.log` (comma-separated, percent-encoded paths;
   a directory gives every file below it) prints such files to the
-  serial log as `dump:` lines once the `run=` programs have ended, and a
+  serial log as `dump:` lines once the `run=` programs have ended -- a
+  run cut short by a timeout gets the same files from its state dump
+  instead, that dump's last step -- and a
   failed scenario's dumped files are written back out under
   `target/failed/<name>.dump/` (OBSERVABILITY "Guest files"). The Java
   scenarios have it, so a crash's report is in `target/failed/<name>.log`;
@@ -4298,6 +4395,26 @@ there. What no file came of is said in the run's own log
 (`xtask: screenshot: ... never came in the serial log`), so a misspelt
 line does not read as a run that was asked for nothing.
 
+#### A window's own pixels (no screen needed)
+
+Both ways above photograph the screen, so both need one: a UEFI boot, a
+framebuffer, a desktop composing the window and the host pressing the
+shutter at the right moment. A window's pixels are not the screen's,
+though -- they are its own, in a section it keeps whether anything shows
+it -- and a state dump copies them where the host can read them
+(OBSERVABILITY "Window pictures"). Any run that ends in a dump leaves a
+PNG per top-level window beside its log:
+
+    XTASK_TIMEOUT=20 cargo xtask boot-test <scenario>   # the timeout's dump
+    target/failed/<scenario>.window1.png                # what each window looked like
+
+Nothing has to be armed, the scenario needs no screen or presenter, and
+a run in gala-um (`cargo xtask um-test`, SIGQUIT at the deadline) says
+the same of its windows. The run's own log names each file and what is
+in it (`xtask:   session 1's window 0x20000, 64x32 (top left 0x101010,
+5 colours): ...`), so a window that never drew reads as one colour
+without opening anything. Scenario: `winshot_test`.
+
 #### Watching the screen live
 
 The pinned QEMU is built `--disable-gtk --disable-sdl`, so its only
@@ -4826,6 +4943,35 @@ Scenarios that fail now and then, and what is known.
   thing to widen -- the ratio has to be measured against time the guest
   ran, which the guest cannot see today; until it can, run it with the
   host quiet (`XTASK_VMS=1`).
+- **arm_taskmgr taking three times its usual time**: it spends 143 s in
+  the kernel run alone on an idle host and 146 s on CI, against its
+  300 s limit (`SLOW_SCENARIOS`), and one run took 413.6 s of run time
+  with nothing waiting for a host CPU and was killed. What is big enough
+  to vary that much is the step that waits for 400 execves in the
+  busybox distribution: it samples `tasks.processes()` in a loop as fast
+  as the queries come, against the churn it is waiting on, over two
+  emulated processors (the failing run: the churn shell alone 87124 ms,
+  23934 samples). Why that run cost three times the others is not
+  explained -- the serial log has no timestamps, so what there is to go
+  on is the `after <n> ms` on the process lines -- and `XTASK_REPEAT` is
+  the way to hunt it. The limit is not the thing to widen ("Test speed
+  and environments"): CI finishes it in half of it. The step's own bound
+  is, though -- `END_WAIT_MS` in `user/taskmgr_test` is 300 s, the whole
+  scenario's limit, so a step that ever really waits it out is killed
+  before it can say which bound it missed. Owner: TM.
+- **A line in a failed run's log may have printed after its deadline**:
+  the marker the screen check waits for is looked for in the log while
+  the machine runs ("Screen checks"), and a timeout ends that looking,
+  not the machine -- xtask then asks the guest for a state dump over an
+  NMI, and the guest runs on while it waits. Lines printed in that
+  window still reach the serial log, where they sit in the guest's own
+  order, above xtask's lines, with nothing to say they came late. The
+  arm_taskmgr run above ends `taskmgr_test: ready` at log line 3465 of
+  3550 and `xtask: screen: nothing printed "taskmgr_test: ready"` at
+  3472, and both are right: the marker printed in the 113 s the machine
+  ran past the kill. The `xtask: vm time:` line is what says there was
+  such a window (413.6 s against the 300 s it timed out at); a marker
+  below a timeout is evidence of nothing until that line is read.
 
 #### Reproducing the Java corruption: `java_stress`
 
@@ -5389,6 +5535,18 @@ programs", harness ones under "Scenarios", FlaUI's under "FlaUI".
 
 ### Kernel code
 
+- **A kernel build takes no incremental cache**: with a codegen unit per
+  module (the root Cargo.toml says why), an incremental rebuild has
+  produced an rlib whose unit for one module refers to another module's
+  private statics and anonymous constants under names no unit defines,
+  and the link fails with `undefined hidden symbol:
+  kernel::nt::<module>::<STATIC> (.llvm.<id>)` (or
+  `anon.<hash>.<n>.llvm.<id>`) while the same sources link clean --
+  `cargo check` sees none of it, the failure being the linker's. Every
+  kernel build `cargo xtask` makes sets `CARGO_INCREMENTAL=0`
+  (`trust::kernel_env`); a `cargo build -p kernel --bin kernel --target
+  x86_64-unknown-none` run by hand needs it in front, and a tree that has
+  already hit this links again once it is there (no clean needed).
 - **A file's data may be on the disk only** (a disk-backed C:, ARCHITECTURE
   "A disk-backed C:"): `RamFs::read`, `write`, `set_size` and
   `page_address` can fail with `FsError::NotResident`, and only a caller

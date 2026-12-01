@@ -790,6 +790,11 @@ extern "system" fn unwind_to(
     };
     ctx.set(CTX_RAX, return_value);
     ctx.set(CTX_RIP, target_ip);
+    // The account of the exceptions a program's own handlers take: a
+    // handler that takes one unwinds to itself and the thread goes on,
+    // so this resume and the dispatcher's are the only places such an
+    // exception is seen at all (`handled`).
+    crate::handled::note(record, target_ip as usize);
     consolidate_if_asked(ctx.0.as_ptr(), record);
     NtContinue(ctx.0.as_ptr(), 0);
     NtTerminateProcess(-1, STATUS_BAD_STACK);

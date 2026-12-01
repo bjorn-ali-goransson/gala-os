@@ -52,7 +52,9 @@ use crate::nt::section::ImageLayout;
 use crate::nt::status::NtStatus;
 use crate::nt::thread::{Resume, UserApc};
 use crate::nt::wait::Dispatcher;
-use crate::nt::{afd, file, keyed_event, kuser, namespace, pipe, section, syscalls, thread, vad};
+use crate::nt::{
+    afd, file, keyed_event, keyed_mutex, kuser, namespace, pipe, section, syscalls, thread, vad,
+};
 use crate::sched::{self, UserWait};
 use crate::sync::IrqMutex;
 
@@ -207,6 +209,22 @@ pub fn collect() -> Result<Option<Programs>, Refusal> {
     }
     if crate::clockctl::armed() {
         return Err(Refusal::Kernel("clock control is on (its state is not carried)"));
+    }
+    // A D3DKMT keyed mutex lives in a table of the kernel's own, not in
+    // an object a program holds a handle to, so there is nothing to
+    // write into the record yet: the programs that have one stay put
+    // (nt::keyed_mutex, ROADMAP GPU).
+    if let Some(pid) = keyed_mutex::any_open() {
+        return Err(Refusal::Process {
+            pid,
+            what: "a D3DKMT keyed mutex open (its state is not carried)",
+        });
+    }
+    // The same for a shared texture: the resource table is the kernel's
+    // own, and the global handles programs hold name entries in it
+    // (nt::sharedgpu, ROADMAP GPU).
+    if crate::nt::sharedgpu::any_open() {
+        return Err(Refusal::Kernel("a shared GPU resource is registered (it is not carried)"));
     }
     // Nothing goes to the page file while the programs are carried.
     crate::nt::pagefile::hold(true);
@@ -852,11 +870,18 @@ fn check_object(
         ObjectBody::Directory(_) | ObjectBody::SymbolicLink(_) => {
             return Err(refuse("an object directory or link handle"));
         }
+        // `collect` refuses the run before this, so a handle to one is
+        // only reached when nothing is registered and the program is
+        // between its open and its first request.
+        ObjectBody::SharedGpuFile(_) => {
+            return Err(refuse("an open shared GPU resource"));
+        }
         ObjectBody::Volume
         | ObjectBody::VolumeFile(_)
         | ObjectBody::DiskDevice(_)
         | ObjectBody::Disk(_)
         | ObjectBody::NullDevice
+        | ObjectBody::SharedGpuDevice
         | ObjectBody::MupDevice
         | ObjectBody::Null(_) => return Err(refuse("a device handle")),
     }

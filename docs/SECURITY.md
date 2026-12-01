@@ -228,6 +228,37 @@ and (not yet) NtOpenProcess/NtOpenThread. The handle gets the rights
 granted; handle duplication never grants more than the source handle
 has; services then check the handle's access mask.
 
+## A shared GPU resource
+
+`\\.\SharedGpuResource` (ARCHITECTURE "Sharing a texture") is the one
+place in gala where a 32-bit number, and not a handle, is what reaches
+another program's memory: a global handle names a registered section,
+and any program that opens the device and sends the number gets the
+resource -- its metadata through DXVK's requests, its section through
+the layer's. There is no owner recorded and no check against the
+caller, and that is faithful: Windows' legacy D3DKMT share is exactly
+this, a global handle with nothing on it, which is why Windows grew
+`D3D11_RESOURCE_MISC_SHARED_NTHANDLE` (a real NT handle with a
+descriptor on the object) and why its documentation says to prefer it.
+Office asks for the legacy kind, so the legacy kind is what gala
+implements.
+
+What bounds it: the number is a counter under one fixed instance bit
+(the shape a Direct3D runtime expects of a global handle, ARCHITECTURE
+"The meeting place"), never reused within a boot, so a program cannot
+wait for a handle it once knew to come round again; an unknown number
+is refused (STATUS_INVALID_HANDLE),
+and `vk_share_test` holds to that; a released resource cannot be opened
+even while its pages live on in whoever mapped them; and the table is
+bounded (256 resources, 256 metadata bytes each), so a program cannot
+exhaust the kernel through it. Guessing is a small space -- the counter
+under the instance bit starts low -- and nothing here hides that: a
+run's events name every
+registration, open and release with its global handle, so a resource
+opened by a program that never registered one is visible in the log.
+When gala has a Direct3D of its own, the device and this section of the
+model go with it.
+
 ## Sessions
 
 A process's session is its primary token's TokenSessionId at creation,

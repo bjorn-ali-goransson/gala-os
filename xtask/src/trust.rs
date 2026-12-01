@@ -144,8 +144,19 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Builds the kernel with the test key's public half (`GALA_TRUST_KEY`),
-/// unless `XTASK_UNSIGNED` is set.
+/// unless `XTASK_UNSIGNED` is set, and with no incremental cache.
+///
+/// No incremental cache, for every kernel build: the kernel is built in
+/// 1024 codegen units (the root Cargo.toml says why), and at that many an
+/// incremental rebuild has produced an rlib whose unit for one module
+/// refers to another module's private statics and anonymous constants
+/// under names no unit defines -- the link then fails with `undefined
+/// hidden symbol: kernel::nt::<module>::<STATIC> (.llvm.<id>)` (or
+/// `anon.<hash>.<n>.llvm.<id>`) while the same sources link clean with
+/// `CARGO_INCREMENTAL=0`. A kernel is built once per profile and process
+/// here, so the cache saves little.
 pub fn kernel_env(cmd: &mut Command) -> Result {
+    cmd.env("CARGO_INCREMENTAL", "0");
     if unsigned() {
         cmd.env_remove("GALA_TRUST_KEY");
     } else {

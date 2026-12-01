@@ -30,17 +30,58 @@
 //! are what Direct2D's drawing state blocks carry, and Word reads them
 //! before its first frame.
 //!
-//! Not there yet (each reported to the ledger, E_NOTIMPL): text formats and layouts,
-//! glyph run analysis (rasterization) and outlines, GDI interop, and the
-//! IDWriteFactory1+ interfaces (QueryInterface says E_NOINTERFACE, which
-//! Skia accepts).
+//! Text analysis (`analyze`): the one text analyzer, which itemizes a
+//! string into script, bidi and line-break runs through the caller's
+//! analysis source and sink, maps characters to a face's glyphs and
+//! scales each glyph's design advance by the em size. Word's start-up
+//! stops at the first refused `CreateTextAnalyzer` with "something went
+//! wrong" (error 47) and nothing else, so an analyzer refused is a
+//! program that cannot start: what is not measured yet is answered as
+//! well as it can be and says so to the ledger, rather than refused.
+//!
+//! Glyphs as pixels and as outlines (`glyphs`), which is what Skia's
+//! DirectWrite scaler draws text from: CreateGlyphRunAnalysis rasterizes
+//! a glyph run (fontdue, as gdi32 draws Selawik) into an aliased or
+//! ClearType coverage texture, and GetGlyphRunOutline gives a glyph's
+//! TrueType outline to a geometry sink. Rotation, skew and sideways runs
+//! are not supported (ledger, E_NOTIMPL).
+//!
+//! Text formats (`format`): what a piece of text is laid out with --
+//! the family, weight, style, stretch, em size and locale, and the
+//! paragraph's alignment, wrapping, direction, tab stop, line spacing
+//! and trimming -- with typography (a font's features) and number
+//! substitution beside them. Word's start-up makes 279 formats in the
+//! tenth of a second before its window, and reads back what it set.
+//!
+//! GDI logical fonts (`logfont`): what one of gala's fonts or faces is
+//! as a LOGFONT, which is how a program carries a font through the GDI
+//! half of its own drawing.
+//!
+//! Text layouts (`layout`): a string, a format and a box, measured --
+//! the lines it broke into, the clusters they are made of, the box the
+//! text fills and the places a point or a position names, with every
+//! value a format holds for the whole text held over ranges of it
+//! instead. A GDI-compatible layout, which is the only kind Word asks
+//! for, measures on GDI's pixel grid and reports in DIPs; the plain one
+//! is the design metrics scaled. The ellipsis trimming sign a trimmed
+//! line would end with is built and measured there too.
+//!
+//! Not there yet (each reported to the ledger, E_NOTIMPL): drawing --
+//! nothing here rasterizes, so `Draw` is refused on a layout as on an
+//! inline object -- the rest of the GDI interop object's methods (the
+//! object itself answers for itself), and the IDWriteFactory1+
+//! interfaces (QueryInterface says E_NOINTERFACE, which Skia accepts).
 
 #![no_std]
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+mod analyze;
 mod font;
+mod format;
 mod glyphs;
+mod layout;
+mod logfont;
 mod params;
 
 extern crate alloc;
@@ -91,9 +132,12 @@ pub fn missing(what: &[u8], detail: u64) {
 }
 
 /// Records `dwrite.dll!<what>`: a call a program made and was answered,
-/// the HRESULT as the detail (0 for success). A call that works leaves
-/// nothing else behind, so a program that stops right after one shows
-/// how far it got (OBSERVABILITY "Missing-features ledger").
+/// the HRESULT as the detail (0 for success; ledger kind 13,
+/// "answered"). A call that works leaves nothing else behind, so a
+/// program that stops right after one shows how far it got -- and the
+/// kind is not a gap's, so a run's thousands of answered layouts are
+/// not ranked as things gala lacks (OBSERVABILITY "Missing-features
+/// ledger").
 pub fn answered(what: &[u8], hr: HResult) {
     let mut name = [0u8; 96];
     let mut n = 0;
@@ -105,7 +149,7 @@ pub fn answered(what: &[u8], hr: HResult) {
         n += 1;
     }
     // SAFETY: a valid buffer; the service only reads it.
-    unsafe { GalaRecordMissing(name.as_ptr(), n, 5, hr as u32 as u64) };
+    unsafe { GalaRecordMissing(name.as_ptr(), n, 13, hr as u32 as u64) };
 }
 
 /// A COM interface identifier, as the bytes of a GUID in memory.
@@ -185,14 +229,14 @@ static FACTORY_VTBL: VTable<57> = VTable([
     params::factory_CreateCustomRenderingParams as *const (),
     factory_register_loader as *const (),
     factory_register_loader as *const (),
-    factory_CreateTextFormat as *const (),
-    factory_CreateTypography as *const (),
+    format::factory_CreateTextFormat as *const (),
+    format::factory_CreateTypography as *const (),
     factory_GetGdiInterop as *const (),
-    factory_CreateTextLayout as *const (),
-    factory_CreateGdiCompatibleTextLayout as *const (),
-    factory_CreateEllipsisTrimmingSign as *const (),
-    factory_CreateTextAnalyzer as *const (),
-    factory_CreateNumberSubstitution as *const (),
+    layout::factory_CreateTextLayout as *const (),
+    layout::factory_CreateGdiCompatibleTextLayout as *const (),
+    layout::factory_CreateEllipsisTrimmingSign as *const (),
+    analyze::factory_CreateTextAnalyzer as *const (),
+    format::factory_CreateNumberSubstitution as *const (),
     glyphs::create_glyph_run_analysis as *const (),
     // IDWriteFactory1 and the revisions after it, in the order the
     // headers declare them, up to IDWriteFactory7's whole length: a
@@ -256,8 +300,8 @@ static GDI_INTEROP_VTBL: VTable<12> = VTable([
     static_add_ref as *const (),
     static_release as *const (),
     interop_CreateFontFromLOGFONT as *const (),
-    interop_ConvertFontToLOGFONT as *const (),
-    interop_ConvertFontFaceToLOGFONT as *const (),
+    logfont::interop_ConvertFontToLOGFONT as *const (),
+    logfont::interop_ConvertFontFaceToLOGFONT as *const (),
     interop_CreateFontFaceFromHdc as *const (),
     interop_CreateBitmapRenderTarget as *const (),
     interop1_CreateFontFromLOGFONT as *const (),
@@ -271,7 +315,7 @@ extern "system" fn interop_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, &GDI_INTEROP_IIDS, riid, out)
+    query(this, b"dwrite.dll!IDWriteGdiInterop::QueryInterface", &GDI_INTEROP_IIDS, riid, out)
 }
 
 /// Records `dwrite.dll!<what>` the first time a program reaches the call
@@ -296,7 +340,7 @@ macro_rules! reached {
 
 /// `reached!`'s record (ledger kind 9, "reached"): the first call that
 /// reached a method, which is a path and not a gap -- nor a call
-/// answered S_OK, which `answered` records. Call it through the macro,
+/// answered S_OK, which `answered` records under a kind of its own. Call it through the macro,
 /// which keeps it to the first time.
 pub fn reached_now(what: &[u8]) {
     let mut name = [0u8; 96];
@@ -312,9 +356,14 @@ pub fn reached_now(what: &[u8]) {
     unsafe { GalaRecordMissing(name.as_ptr(), n, 9, 0) };
 }
 
-/// Writes `object` to `out` if `riid` is one of `iids`.
+/// Writes `object` to `out` if `riid` is one of `iids`. `call` is the
+/// name the refusal is recorded under -- the interface whose
+/// QueryInterface this is, so that a reader of the ledger knows which
+/// object refused, there being a dozen in this DLL and the IID alone
+/// saying only what was asked for.
 pub fn query(
     object: *const c_void,
+    call: &[u8],
     iids: &[Iid],
     riid: *const Iid,
     out: *mut *const c_void,
@@ -329,7 +378,7 @@ pub fn query(
             return S_OK;
         }
         *out = core::ptr::null();
-        let (name, n) = about(b"dwrite.dll!QueryInterface", &*riid, b"refused");
+        let (name, n) = about(call, &*riid, b"refused");
         missing(&name[..n], 0);
     }
     E_NOINTERFACE
@@ -389,7 +438,7 @@ extern "system" fn factory_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, &FACTORY_IIDS, riid, out)
+    query(this, b"dwrite.dll!IDWriteFactory::QueryInterface", &FACTORY_IIDS, riid, out)
 }
 
 /// IDWriteFactory::GetGdiInterop (17): the factory's GDI interop object.
@@ -581,13 +630,6 @@ macro_rules! not_impl {
 }
 
 not_impl! {
-    factory_CreateTextFormat as "IDWriteFactory::CreateTextFormat"
-    factory_CreateTypography as "IDWriteFactory::CreateTypography"
-    factory_CreateTextLayout as "IDWriteFactory::CreateTextLayout"
-    factory_CreateGdiCompatibleTextLayout as "IDWriteFactory::CreateGdiCompatibleTextLayout"
-    factory_CreateEllipsisTrimmingSign as "IDWriteFactory::CreateEllipsisTrimmingSign"
-    factory_CreateTextAnalyzer as "IDWriteFactory::CreateTextAnalyzer"
-    factory_CreateNumberSubstitution as "IDWriteFactory::CreateNumberSubstitution"
     factory1_GetEudcFontCollection as "IDWriteFactory1::GetEudcFontCollection"
     factory1_CreateCustomRenderingParams as "IDWriteFactory1::CreateCustomRenderingParams"
     factory2_GetSystemFontFallback as "IDWriteFactory2::GetSystemFontFallback"
@@ -622,8 +664,6 @@ not_impl! {
     factory7_GetSystemFontSet as "IDWriteFactory7::GetSystemFontSet"
     factory7_GetSystemFontCollection as "IDWriteFactory7::GetSystemFontCollection"
     interop_CreateFontFromLOGFONT as "IDWriteGdiInterop::CreateFontFromLOGFONT"
-    interop_ConvertFontToLOGFONT as "IDWriteGdiInterop::ConvertFontToLOGFONT"
-    interop_ConvertFontFaceToLOGFONT as "IDWriteGdiInterop::ConvertFontFaceToLOGFONT"
     interop_CreateFontFaceFromHdc as "IDWriteGdiInterop::CreateFontFaceFromHdc"
     interop_CreateBitmapRenderTarget as "IDWriteGdiInterop::CreateBitmapRenderTarget"
     interop1_CreateFontFromLOGFONT as "IDWriteGdiInterop1::CreateFontFromLOGFONT(collection)"
@@ -650,7 +690,13 @@ pub extern "system" fn DWriteCreateFactory(
         unsafe { *factory = core::ptr::null() };
         return E_INVALIDARG;
     }
-    let r = query((&raw const FACTORY).cast(), &FACTORY_IIDS, iid, factory);
+    let r = query(
+        (&raw const FACTORY).cast(),
+        b"dwrite.dll!DWriteCreateFactory",
+        &FACTORY_IIDS,
+        iid,
+        factory,
+    );
     if r != S_OK {
         // SAFETY: the caller's IID, which query() read as well.
         let (name, n) =

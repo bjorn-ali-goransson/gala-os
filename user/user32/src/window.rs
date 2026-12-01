@@ -130,6 +130,16 @@ const WA_CLICKACTIVE: usize = 2;
 const WM_SETICON: u32 = 0x0080;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const WS_CHILD: u32 = 0x4000_0000;
+const WS_POPUP: u32 = 0x8000_0000;
+const WS_CAPTION: u32 = 0x00c0_0000;
+const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
+const WS_DLGFRAME: u32 = 0x0040_0000;
+const WS_THICKFRAME: u32 = 0x0004_0000;
+const WS_DISABLED: u32 = 0x0800_0000;
+const WS_MAXIMIZE: u32 = 0x0100_0000;
+const WS_MINIMIZE: u32 = 0x2000_0000;
+const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001;
+const WS_EX_WINDOWEDGE: u32 = 0x0000_0100;
 const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
 const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 const ERROR_CLASS_DOES_NOT_EXIST: u32 = 1411;
@@ -199,6 +209,13 @@ pub(crate) struct Window {
     /// Minimized (SC_MINIMIZE, ShowWindow SW_MINIMIZE, or the desktop's
     /// minimize button): IsIconic.
     pub(crate) iconic: bool,
+    /// What a minimized window comes back to: maximized
+    /// (WPF_RESTORETOMAXIMIZED, GetWindowPlacement's flags). Windows
+    /// keeps the two states apart -- while a window is minimized its
+    /// style has WS_MINIMIZE and not WS_MAXIMIZE and IsZoomed is false,
+    /// and this is what SW_RESTORE brings it back to
+    /// (user32_test `style_bits`).
+    pub(crate) restore_zoomed: bool,
     /// A frameless desktop popup (a top-level WS_POPUP window without
     /// WS_CAPTION: menus, drop-down lists, tooltips): all client area.
     pub(crate) popup: bool,
@@ -235,6 +252,18 @@ pub(crate) struct Window {
     pub(crate) extra_len: u32,
     /// SetWindowContextHelpId's id (0: none).
     pub(crate) help_id: u32,
+    /// Being printed: PrintWindow has asked the window to paint and has
+    /// not had its answer yet (IsWindowRedirectedForPrint). It is the
+    /// window's own, not the thread's -- another window of the same
+    /// thread reads false while this one is printing -- and
+    /// PW_RENDERFULLCONTENT does not set it (user32_test
+    /// `print_window`).
+    pub(crate) printing: bool,
+    /// The DPI hosting behaviour the window's thread had when the window
+    /// was made, which it keeps for the rest of its life
+    /// (GetWindowDpiHostingBehavior; 0 DPI_HOSTING_BEHAVIOR_DEFAULT, 1
+    /// MIXED).
+    pub(crate) dpi_hosting: i32,
 }
 
 /// WM_NCCALCSIZE.
@@ -329,7 +358,9 @@ fn set_frame(i: usize, custom: Option<(i32, i32)>) {
     let hwnd = hwnd_of(i);
     crate::foreign::sync(hwnd);
     show_icon(hwnd);
-    InvalidateRect(hwnd, core::ptr::null(), 1);
+    // The new window has its whole area to paint -- unless its picture is
+    // its own (a layered window: see `system_paints`).
+    invalidate_moved(hwnd);
 }
 
 /// A top-level window's frame: the left, right and bottom border, and the
@@ -350,6 +381,84 @@ pub(crate) fn desktop_frame(w: &Window) -> (i32, i32) {
 }
 
 /// The start of a top-level window's buffer (the menu bar's first row).
+/// WS_EX_LAYERED: the window's picture is not the system's to paint.
+pub(crate) const WS_EX_LAYERED: u32 = 0x0008_0000;
+
+/// Whether gala paints and erases the window of its own accord.
+///
+/// A WS_EX_LAYERED window that SetLayeredWindowAttributes has not claimed
+/// is painted by nothing the system does on its own: measured on Windows
+/// (a C program over the system user32.dll), showing one sends it no
+/// WM_PAINT, WM_ERASEBKGND or WM_NCPAINT, whether or not
+/// UpdateLayeredWindow has given it a picture, and neither does a move or
+/// a size. An InvalidateRect the program itself calls does paint it, and
+/// never erases it. The attributes put it back on the ordinary path (and
+/// invalidate it), because then the window paints itself and the
+/// compositor blends what it painted.
+///
+/// Word's own frame is such a window (the state dump: class OpusApp,
+/// ex-style 0x80010), so nothing gala does paints it -- what put it on
+/// screen is its children, which are not layered and paint themselves.
+/// Its start-up dialog is not layered at all (class NUIDialog, ex-style
+/// 0x1); the layered windows around it are its drop shadows.
+pub(crate) fn system_paints(w: &Window) -> bool {
+    w.ex_style & WS_EX_LAYERED == 0 || w.layered.is_some()
+}
+
+/// The style bits Windows decides for itself, whatever the caller asked
+/// (user32_test `style_bits`, measured over the system user32):
+///
+/// - a window that is not WS_CHILD always has WS_CLIPSIBLINGS -- at
+///   creation, and put back by every SetWindowLong of the style;
+/// - a window that is neither WS_CHILD nor WS_POPUP gains WS_CAPTION,
+///   and only at creation: SetWindowLong can take it away again;
+/// - WS_EX_WINDOWEDGE is never the caller's to give (asked for without
+///   being earned, it is dropped): it is on exactly when the style has
+///   WS_DLGFRAME or WS_THICKFRAME or the extended style has
+///   WS_EX_DLGMODALFRAME, recomputed by every SetWindowLong of either.
+///   A child window earns it the same way, and WS_EX_TOOLWINDOW does not
+///   take it away.
+///
+/// They are not cosmetic: a program that reads GWL_EXSTYLE back and
+/// gives it to AdjustWindowRectEx gets a different frame without
+/// WS_EX_WINDOWEDGE, and Word reads both styles of its own windows.
+pub(crate) fn settled_styles(style: u32, ex_style: u32, creating: bool) -> (u32, u32) {
+    let mut style = style;
+    if style & WS_CHILD == 0 {
+        style |= WS_CLIPSIBLINGS;
+        if creating && style & WS_POPUP == 0 {
+            style |= WS_CAPTION;
+        }
+    }
+    let edge = style & (WS_DLGFRAME | WS_THICKFRAME) != 0 || ex_style & WS_EX_DLGMODALFRAME != 0;
+    let ex_style = if edge { ex_style | WS_EX_WINDOWEDGE } else { ex_style & !WS_EX_WINDOWEDGE };
+    (style, ex_style)
+}
+
+/// The style as every GetWindowLong answers it, here or in another
+/// process: the stored bits with the four a window's state owns, which
+/// gala keeps beside the style and Windows keeps in it. The one place
+/// that composes them, so the local answer, the answer about another
+/// process's window (`foreign::local_info`) and the kernel's state dump
+/// cannot drift apart.
+pub(crate) fn effective_style(w: &Window) -> u32 {
+    w.style
+        | if w.visible { WS_VISIBLE } else { 0 }
+        | if w.disabled { WS_DISABLED } else { 0 }
+        | if w.zoomed { WS_MAXIMIZE } else { 0 }
+        | if w.iconic { WS_MINIMIZE } else { 0 }
+}
+
+/// gala's own invalidation: the repaint a window gets because it was
+/// shown, moved or sized, as against the InvalidateRect a program calls.
+/// A window whose picture is its own gets none (`system_paints`).
+pub(crate) fn invalidate_moved(hwnd: Hwnd) {
+    if window(hwnd).is_some_and(|w| !system_paints(&w)) {
+        return;
+    }
+    InvalidateRect(hwnd, core::ptr::null(), 1);
+}
+
 pub(crate) fn buffer_base(w: &Window) -> *mut u32 {
     if w.pixels.is_null() {
         return w.pixels;
@@ -589,6 +698,7 @@ pub(crate) const NO_WINDOW: Window = Window {
     zoomed: false,
     restore: [0; 4],
     iconic: false,
+    restore_zoomed: false,
     popup: false,
     bar: 0,
     icon: 0,
@@ -603,6 +713,8 @@ pub(crate) const NO_WINDOW: Window = Window {
     extra: core::ptr::null_mut(),
     extra_len: 0,
     help_id: 0,
+    printing: false,
+    dpi_hosting: 0,
 };
 const NO_MSG: Msg =
     Msg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, pt: [0; 2], private: 0 };
@@ -828,6 +940,16 @@ pub(crate) struct Gdi {
     select: extern "system" fn(Handle, Handle) -> Handle,
     pat_blt: extern "system" fn(Handle, i32, i32, i32, i32, u32) -> i32,
     create_child_dc: ChildDc,
+    /// BitBlt: how the picture UpdateLayeredWindow is handed reaches
+    /// the window's own buffer (`effects`).
+    pub(crate) bit_blt: Blt,
+    /// GetObjectType, GetCurrentObject and GetObjectW: whether a source
+    /// handle is a DC at all, and whether a memory DC still carries the
+    /// stock 1x1 monochrome bitmap -- the one source Windows refuses to
+    /// take a layered window's picture from.
+    pub(crate) object_type: extern "system" fn(Handle) -> u32,
+    pub(crate) current_object: extern "system" fn(Handle, u32) -> Handle,
+    pub(crate) object_w: ObjW,
     /// SetBoundsRect and GetBoundsRect (what a DC drew: `surface`).
     pub(crate) set_bounds: extern "system" fn(Handle, *const [i32; 4], u32) -> u32,
     pub(crate) get_bounds: extern "system" fn(Handle, *mut [i32; 4], u32) -> u32,
@@ -837,6 +959,8 @@ pub(crate) struct Gdi {
 }
 
 type ChildDc = extern "system" fn(*mut u32, i32, i32, i32, i32, i32, *const [i32; 4]) -> Handle;
+type Blt = extern "system" fn(Handle, i32, i32, i32, i32, Handle, i32, i32, u32) -> i32;
+type ObjW = extern "system" fn(Handle, i32, *mut u8) -> i32;
 
 static GDI: AtomicUsize = AtomicUsize::new(0);
 static GDI_FNS: Shared2 = Shared2(UnsafeCell::new(None));
@@ -874,8 +998,11 @@ pub(crate) fn gdi() -> Option<&'static Gdi> {
         let child = f(b"GalaCreateChildDC\0");
         let (set_bounds, get_bounds) = (f(b"SetBoundsRect\0"), f(b"GetBoundsRect\0"));
         let (set_thread, set_hook) = (f(b"GalaSetDcThread\0"), f(b"GalaSetPresentHook\0"));
+        let (blt, otype) = (f(b"BitBlt\0"), f(b"GetObjectType\0"));
+        let (curobj, objw) = (f(b"GetCurrentObject\0"), f(b"GetObjectW\0"));
         if [a, b, c, d, e, child, set_bounds, get_bounds, set_thread, set_hook]
             .iter()
+            .chain([blt, otype, curobj, objw].iter())
             .any(|p| p.is_null())
         {
             return None;
@@ -901,6 +1028,15 @@ pub(crate) fn gdi() -> Option<&'static Gdi> {
                     extern "system" fn(Handle, i32, i32, i32, i32, u32) -> i32,
                 >(e),
                 create_child_dc: core::mem::transmute::<*const c_void, ChildDc>(child),
+                bit_blt: core::mem::transmute::<*const c_void, Blt>(blt),
+                object_type: core::mem::transmute::<*const c_void, extern "system" fn(Handle) -> u32>(
+                    otype,
+                ),
+                current_object: core::mem::transmute::<
+                    *const c_void,
+                    extern "system" fn(Handle, u32) -> Handle,
+                >(curobj),
+                object_w: core::mem::transmute::<*const c_void, ObjW>(objw),
                 set_bounds: core::mem::transmute::<
                     *const c_void,
                     extern "system" fn(Handle, *const [i32; 4], u32) -> u32,
@@ -1338,6 +1474,9 @@ pub extern "system" fn CreateWindowExW(
     } else {
         style
     };
+    // The bits Windows adds, drops and recomputes for itself, settled
+    // here because gala chooses the frame before WM_NCCREATE.
+    let (style, ex_style) = settled_styles(style, ex_style, true);
     if style & WS_CHILD != 0 {
         return crate::tree::create_child(
             ex_style,
@@ -1413,6 +1552,9 @@ pub extern "system" fn CreateWindowExW(
             }
         }
     }
+    // Read before the window lock is taken: the hosting table has a
+    // lock of its own and the two are never held together.
+    let hosting = crate::dpi::thread_hosting();
     let created = with(|s| {
         let class = find_class(s, class)?;
         let i = s.windows.iter().position(|w| !w.used)?;
@@ -1428,8 +1570,13 @@ pub extern "system" fn CreateWindowExW(
             h,
             style,
             visible: false,
-            invalid: true,
-            erase: true,
+            // The new window has its whole area to paint -- unless its
+            // picture is its own, which nothing gala does of its own
+            // accord may paint over (`system_paints`: `layered` is None
+            // until the attributes are given, so the style bit decides
+            // it here).
+            invalid: ex_style & WS_EX_LAYERED == 0,
+            erase: ex_style & WS_EX_LAYERED == 0,
             thread: me(),
             pixels,
             section,
@@ -1446,6 +1593,7 @@ pub extern "system" fn CreateWindowExW(
             zoomed: false,
             restore: [0; 4],
             iconic: false,
+            restore_zoomed: false,
             popup,
             bar,
             icon: 0,
@@ -1459,6 +1607,8 @@ pub extern "system" fn CreateWindowExW(
             hidden_with_owner: false,
             extra: crate::extra::alloc(s.classes[class].window_extra),
             extra_len: s.classes[class].window_extra,
+            printing: false,
+            dpi_hosting: hosting,
         };
         if s.windows[i].extra.is_null() {
             s.windows[i].extra_len = 0;
@@ -1732,7 +1882,7 @@ pub extern "system" fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32 {
         let was = w.visible;
         if w.used {
             w.visible = show;
-            if show && !was {
+            if show && !was && system_paints(w) {
                 w.invalid = true;
                 w.erase = true;
             }
@@ -1783,7 +1933,9 @@ pub extern "system" fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32 {
                 crate::tree::shown_top_level(hwnd);
             }
         }
-        InvalidateRect(hwnd, core::ptr::null(), 1);
+        // The repaint a show is worth, which a window whose picture is
+        // its own does not get (`system_paints`).
+        invalidate_moved(hwnd);
         wake();
         // SW_MINIMIZE, SW_SHOWMAXIMIZED, SW_RESTORE...
         crate::tree::show_state(hwnd, cmd);
@@ -1823,7 +1975,7 @@ pub extern "system" fn InvalidateRect(hwnd: Hwnd, _rect: *const [i32; 4], erase:
             if let Some(i) = index_of(h) {
                 let w = &mut s.windows[i];
                 w.invalid |= w.used;
-                w.erase |= w.used && (erase != 0 || h != hwnd);
+                w.erase |= w.used && (erase != 0 || h != hwnd) && system_paints(w);
             }
         }
     });
@@ -2171,7 +2323,7 @@ const PRESENT_LAG: u32 = 50;
 /// own made FileZilla's repaint after a snap take seconds under emulation
 /// (a screendump then caught it half done). Drawing that goes on without
 /// a break still shows every PRESENT_LAG ms.
-fn present(hwnd: Hwnd) {
+pub(crate) fn present(hwnd: Hwnd) {
     if let Some((root, true)) = mark_dirty(hwnd) {
         flush_window(root);
     }
@@ -4309,6 +4461,34 @@ pub extern "system" fn SetGestureConfig(
         return 0;
     }
     1
+}
+
+/// RegisterTouchHitTestingWindow: a window says it does its own touch hit
+/// testing (WM_TOUCHHITTESTING). Only the window's own thread may say it,
+/// and only for a window: a window of another thread, of another process
+/// or the desktop is ERROR_ACCESS_DENIED, and a handle that is no window
+/// is ERROR_INVALID_WINDOW_HANDLE, looked at before the value. The value
+/// is never validated -- TOUCH_HIT_TESTING_DEFAULT (0), ..._CLIENT (1),
+/// ..._NONE (2) and values nothing names are all taken, repeat calls and
+/// going back to the default among them -- and a call that is taken
+/// leaves the last error as it was (Windows 11; `gui_test`,
+/// `paint_thread_test`). gala has no touch input, so no
+/// WM_TOUCHHITTESTING is ever sent and nothing follows from the
+/// registration; MSO's UI delay-loads this and ends the process without
+/// it (ROADMAP OF).
+#[unsafe(no_mangle)]
+pub extern "system" fn RegisterTouchHitTestingWindow(hwnd: Hwnd, _value: u32) -> i32 {
+    // The calling thread's own window: taken, last error untouched.
+    if window(hwnd).is_some_and(|w| w.thread == me()) {
+        return 1;
+    }
+    // Somebody else's window (another thread of this process, another
+    // process, or the desktop) against a handle that is no window at all.
+    let someone_else = hwnd == crate::tree::DESKTOP
+        || window(hwnd).is_some()
+        || crate::foreign::remote(hwnd).is_some();
+    set_last_error(if someone_else { 5 } else { 1400 });
+    0
 }
 
 /// GetGestureInfo: a NULL GESTUREINFO is ERROR_INVALID_PARAMETER before

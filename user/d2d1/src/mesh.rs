@@ -222,7 +222,7 @@ pub(crate) mod traced {
     pub(super) extern "system" fn mesh_Open(this: Obj, out: *mut Obj) -> HResult {
         crate::traced!(b"ID2D1Mesh::Open", [this, out]);
         let answer = super::mesh_Open(this, out);
-        crate::answered_call!(b"ID2D1Mesh::Open", answer);
+        crate::answered_status!(b"ID2D1Mesh::Open", answer);
         answer
     }
     /// ID2D1TessellationSink::AddTriangles, traced.
@@ -234,7 +234,7 @@ pub(crate) mod traced {
     pub(super) extern "system" fn sink_Close(this: Obj) -> HResult {
         crate::traced!(b"ID2D1TessellationSink::Close", [this]);
         let answer = super::sink_Close(this);
-        crate::answered_call!(b"ID2D1TessellationSink::Close", answer);
+        crate::answered_status!(b"ID2D1TessellationSink::Close", answer);
         answer
     }
 }

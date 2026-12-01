@@ -22,6 +22,14 @@
 //! // gen-trace records rec
 //! ```
 //!
+//! A method that answers an `HRESULT` has its refusals recorded in the
+//! ledger by its wrapper as well, armed or not, because a `reached` row
+//! cannot tell a slot that served a program from one that turned it
+//! away (`answered_status!`, OBSERVABILITY "Missing-features ledger").
+//! A slot that records its own answer -- d2d1's `answered`, which puts
+//! a working call on the record too -- is left to do it, or the ledger
+//! would count one refusal twice.
+//!
 //! `records` names a module whose slots record every call of their own
 //! and arm a trace themselves (d3d10_1's `recorders!`, which answers
 //! E_NOTIMPL under each method's name): there is nothing for a wrapper
@@ -82,6 +90,13 @@ struct Slot {
     /// Whether it returns anything at all, and so whether its wrapper
     /// has an answer to record.
     returns: bool,
+    /// Whether a refusal of its own is worth a ledger row from the
+    /// wrapper (`answered_status!`): true for a method that answers an
+    /// `HRESULT` and does not record its answer itself. A method that
+    /// answers a count, a handle or a pointer has no failing value to
+    /// tell from a working one, and one that calls `answered` has put
+    /// the answer on the record already.
+    status: bool,
 }
 
 /// What a file says about its own names (its `// gen-trace` directives).
@@ -210,9 +225,23 @@ fn read_defs(path: &Path, text: &str) -> Result<BTreeMap<String, Slot>> {
         }
         let span = f.sig.span();
         let returns = matches!(f.sig.output, syn::ReturnType::Type(..));
+        let hresult = match &f.sig.output {
+            syn::ReturnType::Type(_, t) => match &**t {
+                syn::Type::Path(p) => p.path.segments.last().is_some_and(|s| s.ident == "HResult"),
+                _ => false,
+            },
+            syn::ReturnType::Default => false,
+        };
+        // A slot that records its own answer -- d2d1's `answered`, which
+        // puts a working call on the record as well as a refused one --
+        // needs none from the wrapper, for the same reason a `records`
+        // module needs no wrapper at all: an answer belongs in the
+        // ledger once, or one refusal is counted as two.
+        let body = slice(&lines, f.block.span().start(), f.block.span().end());
+        let status = hresult && !body.contains("answered(");
         defs.insert(
             f.sig.ident.to_string(),
-            Slot { sig: slice(&lines, span.start(), span.end()), args, returns },
+            Slot { sig: slice(&lines, span.start(), span.end()), args, returns, status },
         );
     }
     Ok(defs)
@@ -302,7 +331,10 @@ fn path_spans(text: &str) -> Vec<(usize, usize, String)> {
 
 /// The wrapper of one slot: the record, the method, and what the method
 /// answered. A method that returns nothing has no answer to record, so
-/// its wrapper is the record and the call. It is as visible as its slot
+/// its wrapper is the record and the call. A method that answers an
+/// `HRESULT` records a refusal in the ledger too, armed or not, because
+/// the one-shot record alone cannot tell a slot that served a program
+/// from one that turned it away. It is as visible as its slot
 /// lists need and no more, so a wrapper of a method whose arguments are
 /// this module's own types is not a more public item than the types it
 /// takes.
@@ -310,10 +342,14 @@ fn wrapper(f: &str, slot: &Slot, name: &str, elsewhere: bool) -> String {
     let vis = if elsewhere { "pub(crate)" } else { "pub(super)" };
     let args = slot.args.join(", ");
     let body = if slot.returns {
+        // A method that answers an HRESULT records a refusal of its own
+        // in the ledger as well, so a slot that turns a program away
+        // does not read as one that served it (`answered_status!`).
+        let record = if slot.status { "answered_status" } else { "answered_call" };
         format!(
             "crate::traced!(b\"{name}\", [{args}]);\n\
              let answer = super::{f}({args});\n\
-             crate::answered_call!(b\"{name}\", answer);\nanswer\n"
+             crate::{record}!(b\"{name}\", answer);\nanswer\n"
         )
     } else {
         format!("crate::traced!(b\"{name}\", [{args}]);\nsuper::{f}({args})\n")

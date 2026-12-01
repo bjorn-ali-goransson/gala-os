@@ -250,6 +250,11 @@ extern "system" fn dispatch_exception(record: *mut u8, context: *mut u8) -> ! {
     let filter = TOP_FILTER.load(core::sync::atomic::Ordering::Acquire);
     walk.filter = u32::from(filter != 0);
     if continued || handled {
+        // The account of the exceptions a program's own handlers take
+        // (`handled`), with the Eip the thread is about to resume at.
+        // SAFETY: the CONTEXT the dispatcher was given.
+        let eip = unsafe { context.add(CTX_EIP).cast::<u32>().read_unaligned() };
+        crate::handled::note(record, eip as usize);
         NtContinue(context, 0);
     }
     // Unhandled: the kernel keeps it for the crash report (wow64.dll
@@ -347,6 +352,12 @@ extern "system" fn unwind(target: usize, record: *mut u8, context: *mut u8) -> !
         let what = b"ntdll.dll!RtlUnwind(target not in the chain)";
         crate::GalaRecordMissing(what.as_ptr(), what.len(), 2, target as u64);
     }
+    // The account of the exceptions a program's own handlers take: the
+    // unwind resumes its caller, which goes on to the handler's block
+    // (`handled`).
+    // SAFETY: the CONTEXT RtlUnwind captured of its caller.
+    let eip = unsafe { context.add(CTX_EIP).cast::<u32>().read_unaligned() };
+    crate::handled::note(record, eip as usize);
     NtContinue(context, 0);
     loop {
         core::hint::spin_loop();

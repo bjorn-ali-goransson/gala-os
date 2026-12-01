@@ -65,6 +65,10 @@ pub fn full_dump() {
     crate::wayland::dump();
     // Each session's windows (RS step B2).
     crate::nt::session::dump();
+    // Shared textures a Direct3D runtime registered (ROADMAP GPU G2).
+    if crate::nt::sharedgpu::any_open() {
+        info!("statedump: shared gpu resources: {}", crate::nt::sharedgpu::Summary);
+    }
     // gala-um: the host's allocator, no frame figures worth printing.
     #[cfg(not(feature = "hosted"))]
     {
@@ -74,6 +78,18 @@ pub fn full_dump() {
         info!("statedump: image pages: {}", crate::nt::section::PageStats);
         info!("statedump: pagefile: {}", crate::nt::pagefile::Summary);
     }
+    // What the run armed and what it saw (nt::log_armed_stats): the
+    // same argument as the `dump=` files below. A capture armed on a
+    // call that never came and one whose filter passed over every call
+    // read alike until this line, and the run that most needs to tell
+    // them apart is the one cut short -- which is the only kind that
+    // reaches this dump instead of the end-of-run step.
+    crate::nt::log_armed_stats();
+    // The files `dump=` names, last because they are the longest part:
+    // the end-of-run step that prints them is never reached by a run cut
+    // short, and a program's own log of its start-up is the only account
+    // of what it stopped for when the kernel cannot see inside it.
+    crate::dump_requested_files();
     info!("statedump: end");
 }
 

@@ -38,6 +38,7 @@ rather than free text.
 | Hang watchdog | `kernel/src/flight.rs` | `watchdog:` lines |
 | State dump on NMI / SIGQUIT | `kernel/src/statedump.rs` | `statedump:` lines on a timeout |
 | Crash reports (programs) | `kernel/src/nt/crashreport.rs` | `crash report:` lines |
+| Handled exceptions (what a program's own handlers took) | `user/testntdll/src/handled.rs`, `kernel/src/nt/crashreport.rs` | `handled exception:` lines; `handled` ledger rows |
 | Suspensions (who stopped a thread) | `kernel/src/nt/thread.rs` | `suspend:` lines; `thread:   suspended by ...` and `parked at rip ...` in every thread dump; `thread suspend`, `thread resume` and `thread suspend refused` events (`events=thread`) |
 | Stack captures (who called) | `kernel/src/nt/stack_at.rs` | `stack_at=<service>[:<n>]`, `stack_from=<module>`, `stack_match=<text>`, `stack_words=<n>`; `stack:` lines |
 | Call tracing (into gala's DLLs) | `kernel/src/nt/tracecall.rs`, `user/trace_common.rs` | `trace_from=<dll>!<Interface>::<Method>[:<n>]` with `events=call`; `call` events, `trace:` lines |
@@ -341,7 +342,7 @@ fails the scenario that lost them and names how many.
 | `net` | TCP accept, connect, close, reset, with local and remote addresses; shutdown (`tcp shutdown`), close and reset with the connection's byte counts (`sent`, `received` by its owner, `unsent`, `unread` then); a listener's backlog filling (`tcp backlog full`: further connections refused, or ignored on Linux sockets) and each SYN ignored over it (`tcp syn ignored`, the client's address); AFD's `afd shutdown after sends`, `afd send failed`, `afd shutdown failed` |
 | `logon` | LogonUser and LSA logons: pid, user, domain, type, how, status (never the password) |
 | `console` | console sessions and pseudo consoles created, resized, closed (with how many programs it ended); `console ctrl`, `console ctrl taken` |
-| `display` | virtio-gpu modes set, device resets, failed commands with their names |
+| `display` | virtio-gpu modes set, device resets, failed commands with their names; `keyed mutex` (ARCHITECTURE "Keyed mutexes"): every operation on a Direct3D keyed mutex -- `what` created, opened, acquired, waiting, woke, released, destroyed, abandoned -- with the `pid`, the `handle` it was made on, the `key` it was taken or given back at, the `fence` that travelled with it and the `shared` handle a create or an open names, so a surface stuck between two devices shows which side holds it and at which key the other waits (scenario `keyedmutex_test`) |
 | `clock` | `clock_cal` (how the TSC was calibrated), the RTC check, `clock_recalibrated`; a wrong clock (`clock_wrong`) is written whatever the mask |
 | `file` | `writeback` (a sync of C:'s pending changes: `cause` lazy, flush buffers, write-through, throttle, flush key, program end, shutdown, handover, old layout; `pages` written, `records` appended, `dirty` pages queued at its start, `ms`; ARCHITECTURE "A disk-backed C:"), `writeback throttle` (a call that found more than the dirty limit queued and wrote back itself: `dirty`, `limit`; scenarios `writeback_crash`, `writeback_lazy`); `open`: each NtCreateFile/NtOpenFile with the name as given, its root directory handle, the handle made and the status (the opens no ledger line names); `package`: each path served from a
 Click-to-Run package's VFS tree instead of the machine's own (nt::pkgview,
@@ -488,7 +489,16 @@ that finds no room is `?user`, and a name that is not plain text is
 `?text` -- a caller's bug and no cap of the ledger's, told apart
 because a row that said `?user` of a name read for more bytes than the
 caller meant sent the reader after a cap of the ledger's instead
-(`ledger_test` reports one of each).
+(`ledger_test` reports one of each). A `?text` row cannot carry the
+name, so the log says it instead, as the caller passed it with the
+bytes that are not text escaped (`a name that is not text, counted
+under ?text: "dwrite.dll!Foo\x00\x00" (18 bytes, unsupported, detail
+0x1)`): the row alone is a gap whose identity the one facility for
+naming gaps threw away, while the escaped name says which DLL asked
+after what, the name it meant reading in front of whatever followed
+it. Eight such names a boot, because a caller whose length is wrong
+once is wrong on every call; a closing line says the rest were counted
+and not said.
 
 Invariants (`nt::ledger`): each dump gives back the names no
 entry uses any more, so the table holds the names of the gaps since the
@@ -501,13 +511,23 @@ right is in the dump: `?bulk` lines are the caps working as meant, while a `?ful
 of a rarer kind says a gap was lost and the caps need revisiting. A name
 is 160 bytes -- a row that answers "which one did it ask about" carries
 the thing it names, and the product and component msi.dll's rows name
-are 126 of them (`user/msi`) -- and a registry key's name is built to
+are 126 of them (`user/msi`), with every character of them a name may
+not hold written as `?` there, so the row still says what was asked
+about instead of being refused whole and counted under `?text` --
+Office's component qualifiers really are shaped like `x64\1033`, and a
+row that cannot carry one says nothing at all. A registry key's name is
+built to
 fit a row (`nt::registry_calls::absent_name`): a key under a user hive is named by
 the hive and not by the SID of the user whose it is, and a name too long
 even then keeps the hive it is in and the end that says which key it was
 (`registry:USER/.../Store/Tenants/Default`) -- the end alone said
 neither which hive nor, with a SID in front of it, which key. The `key`
 events carry every open's full name for whoever wants the hive itself.
+What no `absent key` row carries is the value the program was after:
+the open failed before a value was ever named, so 60 opens of Office's
+`Common/Graphics` say that key is missing and not which switch was
+being read out of it. The `value` events say that much for a key that
+exists; for one that does not, only the program's own log does.
 
 `ledger_except=<text>[,<text>...]` keeps the gaps whose names hold one
 of the texts out of the table altogether -- no name, no record and no
@@ -567,14 +587,31 @@ took.
   `loader_test`),
   `reached` (not a gap at all: the first call that reached a method gala
   answers, so that a program stopping in the middle of a path leaves the
-  path it took; it is told from a call answered S_OK, which `other`
+  path it took; it is told from a call answered S_OK, which `answered`
   records with the HRESULT as its detail), `waited` (not a gap either:
   a lock inside one of gala's own DLLs that a thread has been waiting
   a second for, named `<dll>!<what the lock protects>` with a suffix
   saying whether the thread waited for it, found another thread
   holding it, or re-entered it -- `user/gala_lock`, what a DLL writes
   down instead of spinning silently, and the row that would have
-  named the holder of the trace lock Word's main thread hung in) and
+  named the holder of the trace lock Word's main thread hung in),
+  `handled` (not a gap either: an exception the program's own handlers
+  took and carried on past, named by the place it was raised at --
+  `<module>+<offset>: handled throw of <type>`, or `handled exception
+  <code>` for one whose type nothing decodes -- with the exception's
+  code as its detail; "Handled exceptions" below. Its `hits` is the
+  number of reports and not of exceptions, because a row is written per
+  report and the reports are the first of a (code, place) pair and then
+  each tenfold of its count),
+  `answered` (a call gala answered, the HRESULT as its detail: what a
+  DLL records where a working call would otherwise leave nothing behind.
+  It is the one kind whose own detail says whether it is a gap -- zero
+  is a call served, a failing status a program turned away -- and it is
+  told from `reached`, which is the first arrival at a method and says
+  nothing of what came back. A triage's lines rank by hits, and a path
+  outweighs a want by its nature: a run of Word left 364 text layouts
+  answered S_OK, which headed `missing (ledger)` while the gaps that
+  stopped it sat below the cut) and
   `other`. `stub`,
   `stub refused` and `not implemented` are also logged as they happen,
   because a run cut short by a snapshot never dumps the ledger; only
@@ -606,6 +643,23 @@ took.
   `ole32.dll!CoGetClassObject(the activation filter kept replacing the
   class)`, "unsupported", with that limit as its detail. Scenario
   `ole32_test`.
+  Compound files (ole32): the open of one leaves
+  `ole32.dll!StgOpenStorage(opened)`, "reached", with the STGM mode as
+  the detail, so a run says which modes a program asked a compound file
+  for before anything inside it is read, and a file gala cannot read
+  says why in its own row (`(corrupt allocation table)`, `(corrupt mini
+  allocation table)`, `(no root entry)`, `(flags gala has not built)`,
+  the mode again as the detail). The read-only storage's refusals are
+  rows of their own, named after the method they refuse and bounded by
+  one row per kind: a write (`IStream::Write(read-only storage)`,
+  `IStream::SetSize(read-only storage)` and the IStorage calls beside
+  them), a CopyTo or MoveElementTo, an interface Windows' storage
+  answers and gala's does not
+  (`IStorage::QueryInterface(IPropertySetStorage)`, `(IRootStorage)`,
+  `(IMarshal)`), an exclusion list, a priority storage, and the limit on
+  how many elements may be held open at once
+  (`IStorage::OpenStream(too many elements open)`, the limit as the
+  detail). Scenario `stg_test`; ARCHITECTURE "Compound files".
   A message box: `user32.dll!MessageBoxW(<the text>)`, "unsupported",
   with the kind (MB_*) as the detail, because **a program that gives up
   says so in a box and leaves nothing else behind**: Word's startup ends
@@ -635,6 +689,21 @@ took.
   with a number in it (ROADMAP OF). A name already registered is not
   this row: that is ERROR_CLASS_ALREADY_EXISTS and the program's own
   business. Scenario `wndclass_test`.
+  Atoms (kernel32): an add with no room left is
+  `kernel32.dll!AddAtomW(table full)` (or `GlobalAddAtomW`),
+  "unsupported", with the slots the table holds as the detail -- 16384
+  means the atom space is spent, and `(out of memory)` with the name's
+  size is the other refusal, the heap's. Each doubling records
+  `kernel32.dll!AddAtomW(the atom table grew to <n>)`, "other", with
+  the size in the name so a run keeps one row per size: that is the
+  only measure of how many atoms a program needed, and a program that
+  never outgrew the first sixteen leaves none. A refused atom is a
+  name the program cannot find again, and the program is free to carry
+  on without noticing, which is why the wall is recorded rather than
+  only its error: Word's startup threw away 221 adds in one 12 ms
+  burst against a fixed 128 slots and said nothing (ROADMAP OF).
+  Scenario `atom_test`, whose fill records every size from 16 to
+  16384.
   Input idleness (user32): every answer WaitForInputIdle gives leaves a
   row naming it -- `user32.dll!WaitForInputIdle(idle)`, `(timed out)`,
   `(the process has ended)`, `(not a GUI process)`, `(not a process
@@ -647,6 +716,43 @@ took.
   message wait the process makes, because the kernel's latch is set once
   and never cleared (ARCHITECTURE "Windows across processes: input
   idleness"). Scenarios `waitidle_test`, `wow64_waitidle_test`.
+  Printing a window (user32): the frame rows a gala window has no pixels
+  for are `user32.dll!PrintWindow(frame not covered)`, "unsupported",
+  with the border in the detail's high word and the caption and menu
+  rows in its low one, so the row says how much of the destination kept
+  what it had; the desktop and another process's window are
+  `user32.dll!PrintWindow(not this process's window)` with the handle as
+  the detail, for the one print gala refuses outright; and a print with
+  no gdi32 loaded to copy with is `user32.dll!PrintWindow(no gdi32)`.
+  Each is a picture the caller asked for and did not get while the call
+  said TRUE and the window painted, which nothing else in a run records
+  -- the caller has no way to tell a window that painted nothing from
+  one whose pixels never arrived. Scenario `user32_test` `print_window`;
+  ARCHITECTURE "user32".
+  DPI hosting behaviour (user32): a thread past the 32 the table holds
+  is `user32.dll: thread DPI hosting behaviours full`, "unsupported",
+  with the thread's id as the detail, because that thread and every
+  window it makes stay at DPI_HOSTING_BEHAVIOR_DEFAULT while the program
+  believes it asked for MIXED and reads the stamp back to check.
+  Scenario `user32_test` `dpi_hosting`; ARCHITECTURE "user32".
+  GDI objects (gdi32): a creation past the quota of objects a process
+  may hold is `gdi32.dll!an object past the process's quota`,
+  "unsupported", with the quota as the detail. Windows answers NULL and
+  leaves the last error as it found it, so the program is told nothing
+  it can act on, and one that does not check draws with a null handle
+  from there on; the row is the only place the wall shows, and its
+  count is how many objects the program went on to ask for after it.
+  A process at the quota has usually leaked, so the row stands for a
+  leak as much as for a program that needs more. What it holds at any
+  moment is its own to read -- GetGuiResources(GR_GDIOBJECTS), which
+  user32 answers out of gdi32's table; the two answers gala has not
+  got are rows of their own, `user32.dll!GetGuiResources(flags)` with
+  the flag as the detail for the USER objects and the two peak counts,
+  and `user32.dll!GetGuiResources(another process)` for a count gala
+  can only take from the table of the process that asks. Each answers
+  0, which a caller reads as a process holding nothing rather than as
+  a refusal, which is why the row is there. Scenario `gdi32_test`
+  `object_quota`; ARCHITECTURE "gdi32".
   Credentials (advapi32): `advapi32.dll!CredEnumerateW(no credential
   store)`, "unsupported", for a search gala has no store to answer.
   The detail carries the flags in its high word and the filter's length
@@ -670,7 +776,7 @@ took.
   made by gala's d2d1)`), and `<interface> QueryInterface` with the IID's
   first dword for an interface it does not answer (ID2D1Factory1's
   0xbb12d362, the GDI interop interface's 0xe0db51c3).
-  **A call that works is recorded too**, "other" with the HRESULT as
+  **A call that works is recorded too**, "answered" with the HRESULT as
   the detail (0 for success), because a call that works leaves nothing
   else behind: the ledger would otherwise go quiet exactly where a
   program stops in the middle of a path this DLL answers, which is what
@@ -698,6 +804,26 @@ took.
   `ID2D1Factory::CreateDxgiSurfaceRenderTarget` (Direct2D 1.0's way onto
   a surface, which a program with its own Direct3D 10 device takes) and
   `ID2D1RenderTarget::EndDraw`.
+  **A refused call is recorded whatever the method**, "answered" with
+  the HRESULT as the detail, by the wrapper itself and whether or not a
+  trace is armed. A `reached` row says a program got to a method and
+  nothing in it says the method turned the program away, so a slot that
+  answers E_INVALIDARG every time reads exactly like one that answers
+  S_OK -- and the ledger's whole purpose is to say where a program was
+  refused. The status is the row's detail, so refusals of one method for
+  different reasons are different rows, each collapsed and counted, and
+  a call that works costs one compare against zero. A method that
+  answers no HRESULT has no failing value to tell from a working one and
+  keeps its `reached` row alone, and a method that records its own
+  answer (the list above) is left to do it, or one refusal would be
+  counted twice. A wrapper is written into a vtable slot, so a DLL's
+  own **exports** are outside this: an export that refuses records only
+  if it says so itself, and four in the graphics stack do not (ROADMAP
+  OT3b). Scenario `d2d1_test` holds it to the refusals the test
+  makes on purpose: a geometry group asked for a fill mode past winding
+  (E_INVALIDARG, `detail` 2147942487) and for a source another factory
+  made (D2DERR_WRONG_FACTORY, 2291728402), and a device context bound to
+  no DC and then to an invalid one.
   A surface render target builds itself out of three of those calls (a
   device, a context, a bitmap over the surface: ARCHITECTURE), and they
   are gala's own, so the ledger shows the program's
@@ -709,24 +835,39 @@ took.
   bitmap lock at BeginDraw or EndDraw is `BeginDraw(WIC bitmap lock)` or
   `EndDraw(...)` with the HRESULT, and EndDraw returns it.
   DirectWrite (dwrite) keeps the same two halves:
-  `dwrite.dll!IDWriteFactory::<method>`, "unsupported", for the factory
-  methods not built (CreateTextFormat, CreateTextLayout,
-  CreateTextAnalyzer, GetGdiInterop, ...) and for the cases a built one
+  `dwrite.dll!IDWriteFactory<n>::<method>`, "unsupported", for the
+  methods of the factory's later revisions that are not built (every
+  slot of IDWriteFactory1 through IDWriteFactory7 exists and records the
+  name its header gives it, because a program that takes the factory for
+  a later revision on the Windows version alone would otherwise call a
+  word past the end of the vtable), and for the cases a built method
   turns away (`CreateGlyphRunAnalysis(sideways)`, `CreateFontFace(file
-  or options)`, and `font file (Windows\Fonts\selawk*.ttf)` with the
+  or options)`, `CreateTextLayout: a text format of another
+  implementation`, the three `CreateGdiCompatibleTextLayout` cases, and
+  `font file (Windows\Fonts\selawk*.ttf)` with the
   font's index when gala's own font cannot be read, so a text run with
-  no font behind it says so), and `QueryInterface(refused)` with the
-  IID's first dword for an interface it does not answer; while the
+  no font behind it says so), and
+  `<interface>::QueryInterface({IID}): refused` for an interface it does
+  not answer -- the whole IID, under the name of the interface the
+  program asked through, there being a dozen objects in this DLL and the
+  IID alone saying only what was wanted; while the
   factory, the font collection, a family, a font, a face, a font file,
   its loader and its stream record the first time a program reaches
   each of their methods, so a program's way from
   GetSystemFontCollection to a glyph run's alpha texture is in the
-  ledger whether or not it ends in a gap.
+  ledger whether or not it ends in a gap. The factory's own methods that
+  are built record what they answered besides, "answered" with the
+  HRESULT as the detail: the text formats, layouts, GDI-compatible
+  layouts, analyzers, typographies, number substitutions, rendering
+  parameters, ellipsis signs and LOGFONT conversions a program was
+  given. Word's startup leaves 364 GDI-compatible layouts and 151 text
+  formats, all S_OK, which is how a run says the text it laid out was
+  laid out by gala's DirectWrite and not refused by it.
   Direct3D 10.1 (d3d10_1): `d3d10_1.dll!ID3D10Device1::<method>`, "not
   implemented", for each of the eighty-seven methods not built (the
   pipeline, the views, the states, the queries), so a run names the ones
   a program asks for and nothing else is guessed; the device and the
-  calls that work, "other" with the HRESULT as the detail (0 for
+  calls that work, "answered" with the HRESULT as the detail (0 for
   success): `D3D10CreateDevice1`, `ID3D10Device::CreateTexture2D` and
   `ID3D10Device::CopyResource`. A device this DLL turns away is
   "unsupported" with what was asked for as the detail (`level << 32 |
@@ -734,9 +875,9 @@ took.
   Direct3D 11 has no name for), `D3D10CreateDevice1 feature level` (none
   asked for) and `D3D10CreateDevice1 flags` (the flags dropped, as the
   detail); one Direct3D 11 itself refused, or whose d3d11.dll is not
-  there, is "other" with the reason in the name
-  (`D3D10CreateDevice1 (Direct3D 11 refused)`, `(no d3d11.dll)`, `(no
-  D3D11CreateDevice)`). `ID3D10Device1 QueryInterface` and
+  there, is "answered" with the reason in the name and the status as the
+  detail (`D3D10CreateDevice1 (Direct3D 11 refused)`, `(no d3d11.dll)`,
+  `(no D3D11CreateDevice)`). `ID3D10Device1 QueryInterface` and
   `ID3D10Texture2D QueryInterface` carry the IID's first dword for an
   interface neither this DLL nor the Direct3D 11 object under it
   answers.
@@ -812,6 +953,27 @@ took.
   detail). Each QueryInterface
   msxml6 does not answer: `msxml6.dll!QI? <node|list|map|error|cache|
   XSLTemplate|XSLProcessor> {<the whole IID>}`, "other", its first dword as detail.
+  Multi Language Support (mlang, ARCHITECTURE "mlang"): what a program
+  asked for and did not get -- `mlang.dll!<interface>::<method>`, "not
+  implemented", for the conversion and enumeration methods, and
+  `mlang.dll!QI? CMultiLanguage {<the whole IID>}` (and `QI?
+  CMultiLanguage class object`), "other", with the IID's first dword as
+  detail, for an interface it does not answer. What it did answer is
+  there too, one row for the first call that reached each method and
+  none after it: `mlang.dll!CMultiLanguage(created)`,
+  `CodePageToCodePages`, `CodePagesToCodePage`, `CodePageToScriptID`,
+  `GetFontCodePages`, `MapFont`, `ReleaseFont` and
+  `ResetFontMapping`, all "reached" with a zero detail -- a bit per
+  method in the DLL, because a row per call would be a row per argument
+  value (the ledger's key is the detail as well as the name) and would
+  crowd the table out. So a run says which half of mlang a program used
+  before it stopped, and the rows stay bounded however hard it leans on
+  them. A code page with no bit or no script is Windows' own E_FAIL and
+  leaves no row; a font that does not cover the code pages asked for
+  does: `mlang.dll!MapFont(no face covers the code pages)`,
+  "unsupported", with the uncovered FONTSIGNATURE bits as detail, which
+  is the row that names a script gala ships no font for. Scenario
+  `mlang_test`.
   XmlLite's reader (xmllite, ARCHITECTURE "xmllite"): every document
   refused, `xmllite.dll!IXmlReader::Read <what the reader was looking
   for>`, "other", with the line as detail -- and
@@ -827,8 +989,13 @@ took.
   `IXmlReader::SetInput(stream read)` ("other", the stream's HRESULT as
   detail), `IXmlReader::SetProperty(property)` (unsupported, the
   property << 32 | the value) and `GetProperty(property)` (not
-  implemented, the property), `IXmlReader::ReadValueChunk` and
-  `IXmlReader::GetBaseUri` (not implemented). A panic in the reader is
+  implemented, the property) and `IXmlReader::ReadValueChunk` (not
+  implemented). How far a reader got at all: `xmllite.dll!CreateXmlReader`
+  and `xmllite.dll!IXmlReader::SetInput`, both "reached", the second with
+  the document's byte count as detail -- the writer's rows have their
+  match here, so a run says a document was read and how big it was, and a
+  program that parsed one and then called it corrupt is told from one
+  that never got the bytes. A panic in the reader is
   `xmllite.dll!panic <file>` with the line as detail, and ends the
   process with 0xc0000409.
   The RPC runtime (rpcrt4): `rpcrt4.dll!NdrClientCall2 raised`, "other",
@@ -1097,7 +1264,10 @@ callback makes end before the call it was made from (host unit tests in
 A read-only "what are you doing" with no channel of its own
 (`kernel/src/statedump.rs`; cheap: nothing runs until asked). When a
 boot test times out, xtask injects an NMI (QEMU monitor `nmi`, every
-CPU) before killing the VM and waits up to 20 s for the dump (aarch64:
+CPU) before killing the VM and waits for as long as the dump keeps
+printing -- 20 s of run time with nothing printed, or 180 s in all, ends
+the wait, since what says a dump is working is that the log still grows,
+and part 2's last step prints whole files (aarch64:
 QEMU's `virt` has no NMI to inject, so xtask sends a break on the
 console, whose interrupt the kernel takes at its pseudo-NMI's priority).
 Every timeout's failed log also has QEMU's view of each CPU (`xtask:
@@ -1132,18 +1302,77 @@ a new line, since QEMU's end can cut the guest's last one off):
    `threadpool worker (pool N)`, `threadpool timers`, `threadpool
    waits`; also in triage and, from the `thread name`
    event, in `cargo xtask profile`'s threads),
-   system call and wait object (with `session N personality nt (name)`; for a WOW64
+   system call and the objects it waits for (with `session N personality nt (name)`; for a WOW64
    thread also the 32-bit code that made the call, from its CPU area:
    `called from 32-bit code: eip=... esp=...`; for a 64-bit one the
    caller of the system call stub, the return address on top of its user
    stack: `called from 0x... (kernel32.dll+0x...)`, which names the lock
-   or wait a hang sits in; for a keyed-event wait, what critical sections,
+   or wait a hang sits in; for a wait on several objects
+   (`NtWaitForMultipleObjects`), whether it waits for all of them or any
+   one of them, whether it is alertable, and then every object by kind
+   and signal state, as a wait on one is -- the handles are in an array
+   the call points at and its first argument is their count and not a
+   handle, and a thread parked for ever in such a wait is told from one
+   making progress by what it waits for and nothing else
+   (`statedump_test`'s sixth thread; a count
+   past the 64 objects a wait may name says so and the first 64 follow,
+   a greater number not being the call's);
+   where an object a wait names is the process's own message queue wake
+   (`GalaWindowListen`, which user32 waits on for messages), the line
+   says so: `on handle 0x...: Event signal 0 (its process's queue wake:
+   a message posted to this process sets it)` -- a thread waiting for
+   messages with an empty queue and a thread stopped on an event of its
+   own are both a pair of unnamed auto-reset events nobody has set,
+   reached through the same function of kernel32, and nothing else in
+   the dump tells them apart (`winshot_test`, whose main thread is in
+   `GetMessageW`; Word's is in a message loop with an empty queue, which
+   these three lines are what established -- ROADMAP OF); how
+   long the wait means to stand, read from the timeout the call points
+   at, the kernel having turned it into a tick when the call began and
+   kept no copy of what it was given: `its wait has no deadline`, `its
+   wait gives up after 1000000 ms (from when the call began)`, an
+   absolute system time, a poll, or that the timeout itself is
+   unreadable (`statedump_test`'s main thread and its seventh); the path
+   above the system call stub, which is the words on the thread's user
+   stack that point into one of its images, in the shape a stack capture
+   prints them: `[rsp+0x010] 0x... (user32.dll+0x...)` and then `(10 of
+   the 128 words above its stack pointer are in an image, 6 named)` --
+   the `called from` line names the one function that made the call,
+   which for a wait is whichever wait function of kernel32 or ntdll the
+   program went through and says nothing of what it was doing, so this
+   is the dump's answer to "who called this" (a scan and not an unwind,
+   as every capture here is: "Stack captures" above); for a keyed-event wait, what critical sections,
    SRW locks, condition variables and WaitOnAddress sleep on, the key, the
    value there and who is queued for it: `key 0x... (value there 0x...);
    queued for it: (waiters, releasers, all entries) Some((1, 0, 1))`, so a
    release waiting with no waiter, or a waiter whose value changed, shows;
+   for a thread in `GalaKeyedMutex`, which mutex and key it is waiting
+   for and how many others wait for that key: `keyed mutex 0x40000001
+   op 3, key 0x2: 1 waiting for that key, 2 handles open`
+   (nt::keyed_mutex, ARCHITECTURE "Keyed mutexes");
    for a thread that is suspended or parked, who stopped it and the rip it
-   is parked at, "Suspensions" above; for a Linux thread the Linux call it
+   is parked at, "Suspensions" above; for one that has been handed
+   exceptions, how many and the last of them worded as a crash report
+   words it: `4 exceptions handed to it, the last 0xc0000005 (access
+   violation: writing address 0x...) at 0x... (x.exe+0x...), 3 of them in
+   a row the same exception there` -- an exception a handler takes ends
+   nothing and leaves no crash report, so a thread faulting in a loop its
+   handler continues past would otherwise look like one quietly at work,
+   and the run would say only that it is in user mode (`statedump_test`'s
+   fourth thread); for a thread NtContinue has resumed, how many contexts
+   and how many of them in a row went to one address: `17 contexts
+   resumed (NtContinue), the last 17 of them to 0x... (x.exe+0x...)` --
+   the exception account above sees only the exceptions the kernel
+   delivered, and one a program raises itself (RtlRaiseException) is
+   dispatched entirely in user mode, so nothing faults, no note is made,
+   no crash report is written, and a thread going round a
+   raise-and-continue loop for ever gets the line a thread quietly at
+   work gets; NtContinue is the one place in the kernel that loop passes
+   through, so this account is the whole trace of it (`statedump_test`'s
+   fifth thread). A process's first thread is resumed into its entry
+   point, so its account starts at one (ARCHITECTURE "ntdll"), and a
+   thread whose handler continues past faults has both accounts, which
+   name the one address from either side; for a Linux thread the Linux call it
    is in, `lx::dispatch` recording it in the thread's `lx_call`: `linux
    read(0x0, 0x7ffffe7d0000, 0x10000, 0x0) from rip 0x4d3682 for 19863
    ms`, the name from the architecture's own table, its first four
@@ -1195,7 +1424,18 @@ a new line, since QEMU's end can cut the guest's last one off):
    session's line `input queue` says which window holds the desktop's
    popup grab), the statistics,
    each session's
-   windows (`statedump: session N: ... windows ...`) and window stations
+   windows -- every one it holds, children and all, up to 128 and then a
+   line for how many more (`statedump: session N window 0x... pid ...
+   tid ... class ... text ... rect ... style 0x... ex-style 0x...
+   flags ... parent 0x... owner 0x... id 0x...`), with what each hangs
+   from and a child's control id:
+   a dialog's own store is often blank and its words are in its
+   children, so the top-level windows alone say nothing about what a
+   program is showing; the extended style is worth reading on a window
+   that shows nothing, because WS_EX_LAYERED (0x80000) means its picture
+   is the program's own and gala paints it of its own accord never
+   (ARCHITECTURE, user32 `window::system_paints`) -- and what each one
+   looks like ("Window pictures") and window stations
    (`statedump: session N window stations: WinSta0 ...`; a used
    clipboard: `statedump: session N WinSta0 clipboard: sequence S, open
    by ..., owner ..., F formats [...] (B bytes), L listeners`), its input
@@ -1206,14 +1446,91 @@ a new line, since QEMU's end can cut the guest's last one off):
    0x100 vk 0x47 ...`, `not taken by its program`, `dropped (queue
    full)`: kept whether or not `events=window` is on, so input a
    program ignored shows where it went and whether the program took it,
-   in a run whose timing a trace would change), then `statedump: end`. A machine too stuck for this still has part 1.
+   in a run whose timing a trace would change), the shared textures a
+   Direct3D runtime registered when there are any (`statedump: shared
+   gpu resources: 3 registered, 1 with metadata`, ARCHITECTURE
+   "Sharing a texture"), then what the run armed
+   and what it saw -- the stack captures', the call trace's, the ETW
+   session's and the import trace's own summaries, each a line only when
+   its option was given (`nt::log_armed_stats`): an arming that produced
+   nothing cannot otherwise say whether its filter passed every call
+   over or the service was never reached, and those lines were an
+   end-of-run step alone, which a run cut short is exactly the kind of
+   run never to reach -- then every file `dump=`
+   names ("Guest files"), last because it is the longest part, then
+   `statedump: end`. A machine too stuck for this still has part 1.
 
 xtask's line says how far the dump got (`did not answer the NMI`: the
-machine is wedged or the handler is not installed yet).
+machine is wedged or the handler is not installed yet), and for one that
+ended, how long it took and how much it printed (`took 1.2s and printed
+15 KiB`). A dump xtask gave up on names the rule that ran out: `printed
+nothing for 20s of run time` (stuck) or `was still printing after 180s
+of run time, the cap on a dump` (longer than a run will wait for).
+A dump whose threads part never came blames the boot thread (`the
+scheduler or a lock stuck?`) only when it printed nothing: one still
+printing when the cap ran out had that thread plainly alive, and the
+triage names the file it was in the middle of instead (`no "statedump:
+end": the dump was still printing <path> when it ran out of time`),
+which is also the reader's sign that the paths named after that one in
+`dump=` never printed. It did blame the scheduler on a dump that was
+printing, in a run whose own dump reported every lock free -- an
+instrument that contradicts itself in the same breath costs a reader
+more than silence.
 `XTASK_TIMEOUT=<s>` shortens any scenario's timeout to get a hang's dump
 quickly. In gala-um, SIGQUIT (xtask sends it at a run's deadline)
 prints part 2. Scenario
-`statedump_test` (a program that hangs on purpose; also in um-test).
+`statedump_test` (a program that hangs on purpose) holds the kernel's
+dump; it does not run in gala-um, which applies no `dump=` (xtask's
+`UM_FLAGS`), so what SIGQUIT prints there is held to by no
+scenario of its own.
+
+### Window pictures
+
+What a program's window looked like, taken from inside the system with
+nothing showing it (`kernel/src/nt/winshot.rs`). The pixels of a
+top-level window are its own, in a section it registered
+(`GalaWindowSurface`) and keeps whether or not a presenter composes
+them, so a picture needs no screen, no compositor and no host shutter
+timed to the second. It needs only to be put where the host can read
+it, which is what the state dump does:
+
+```text
+statedump: session 1 window 0x20000 pixels: 64x32 at 0xffffe8000027a000 (8192 bytes)
+xtask: the state dump's 1 window picture(s):
+xtask:   session 1's window 0x20000, 64x32 (top left 0x101010, 5 colours): target/debug/test-winshot_test.window1.png
+```
+
+The kernel copies each window's client area onto its heap, which is
+mapped in every address space, and logs where; xtask reads it out with
+the monitor's `memsave` (as it already reads a Test frame, ARCHITECTURE
+"Presenters (B3a)") and writes a PNG beside the log, named in the
+verdict and kept in `target/failed/` with it. The line says the
+picture's top left pixel and how many colours it has, so a log alone
+tells a reader the bytes came out the way the program painted them and
+that the window drew at all -- one that never did is one colour.
+
+A window with no picture says so in the same place and for which of the
+reasons there are: it keeps no pixels of its own (most children paint
+into their parent's surface and registered none, and the dump asks after
+every window a session holds), its process has gone,
+nothing in that process maps the section any more, a size no window
+has, no memory, the read stopped at an address (pages freed under the
+window), or past what one dump copies (16 MiB over all windows, oldest
+first; the budget starts again at each dump).
+
+The trigger is the state dump because that is the one moment the host
+can ask for at will -- an NMI on the monitor, which xtask already sends
+at a timeout -- so this needs no channel of its own into a guest that
+may be wedged, and every run that fails on its limit leaves its
+pictures unasked. Nothing is copied until a dump happens.
+
+Scenario `winshot_test`: a program paints a known pattern in a 64x32
+window and hangs; the picture must come back with that pattern. The same
+program makes a child window that is never shown, carrying text and a
+control id of its own, and the dump must have both windows with one of
+them top-level: the list is the window registry's, not the screen's. It runs
+in gala-um too, where the dump comes on SIGQUIT and there is no screen
+at all -- the case a server boot from a USB has.
 
 ### Crash reports (programs)
 
@@ -1238,7 +1555,64 @@ with, `(no return yet)` for one that had not, and a run of the same call
 and status as one entry with its count. An exception a program raises
 itself can carry nothing else at all -- Office's 0xE0000002 names no
 parameters -- and then what the thread called last is the only account
-of what it gave up on. Scenario `crash_raise` pins it. ntdll reports an exception no handler took before it calls the
+of what it gave up on. Scenario `crash_raise` pins it.
+
+An access violation's next question is what was at the address, and
+neither the registers nor the program can answer it. The report reads
+the process's own map for it (`nt::vad::Vad::query`, taken with
+`try_lock` so that writing a crash report can never wait on a lock) and
+says which of four the address is:
+
+```
+crash report:   at 0x14000204c (crash.exe+0x204c), writing address 0x11000
+crash report:   0x11000 is committed in private memory, and allows reading (0x1000 bytes of it from this page); reserved at 0x10000 for reading and writing
+crash report:   nothing is mapped at 0x0: free for 0x100000 bytes from this page onwards, with nothing mapped below it
+```
+
+A write to a page committed for writing is a bug in whatever computed
+the address; one to a page committed for reading is memory whose
+protection someone else changed; one to a reserved page is memory the
+program believes it committed; and a free address is a pointer that was
+never memory. They want different questions asked next, and the
+registers look the same in all four. The line names the kind of memory
+(private, a mapped section, an image -- with the image's name), says
+when the page is a guard page, gives the extent of the run the address
+is in and the base the allocation was reserved at with the protection
+it was reserved for.
+
+For an address nothing is mapped at there is one question more, and the
+map answers that too (`vad::nearest_below`): the free run is reported
+from the faulting page onwards, because that is where `query` starts it
+-- Windows' VirtualQuery answers a free address the same way -- so the
+line names the nearest mapping *below* the address and how far below it
+ends. A gap that starts 0x40 past the end of a live mapping is an
+overrun; one far from anything is an address that was never a pointer.
+Scenarios `crash` (nothing mapped, and nothing below it) and
+`crash_region` (committed for reading only, inside a larger
+reservation).
+
+A gap has a history too, and the map keeps the part of it that answers
+the question (`vad::Gone`, ARCHITECTURE "Virtual memory of processes"):
+the last 32 ranges the process unmapped. A fault at an address nothing
+is mapped at -- or at a page the program believes it committed -- reads
+it, and the line it adds is the difference between memory that went away
+and an address that was never memory:
+
+```
+crash report:   0x10000..0x20000 was released 9 ms before this report, by 0x140003758 (crash.exe+0x3758)
+crash report:   nothing this process unmapped covers 0x0, and every unmapping it made is on record
+```
+
+The address is where the system call returned to, so for a program that
+frees through kernel32 it names KERNELBASE and not the DLL that asked:
+the range, the time and that the call was the program's own are what the
+record is for, and the DLL behind such a call takes a stack capture on
+the free ("Stack captures" below). The kernel's own unmappings say so
+instead ("by the kernel itself"), a view of an image says that a module
+left, and when the ring has rolled over the line says so rather than let
+silence read as "never mapped". Scenario `crash_freed`.
+
+ntdll reports an exception no handler took before it calls the
 top-level filter (GalaUnhandledException, its record and context), so a
 filter that ends the process with its own status (Chromium's Crashpad:
 0xffff7002 when its handler fails) still leaves the report, headed
@@ -1290,10 +1664,20 @@ parameters describe and where it happened:
 
 ```
 exception note: crash.exe (pid 4) thread 12 took an unhandled 0xc06d007e (delay-loaded DLL not found: gala_missing.dll ordinal 4660) at 0x140001174 (crash.exe+0x1174) too, and the crash report is not written from it: the process ends with 0xc06d007f (delay-loaded function not found), which thread 8 took
+exception note:   thread 12 came through 6 frames, the walk stopping at no return address: the stack's end
+exception note:     frame 0: 0x140001174 (crash.exe+0x1174)
+exception note:     frame 1: 0x1400011e0 (crash.exe+0x11e0)
 ```
 
 so an exception that happened and ended nothing is still named
-somewhere, by the name it would carry in a crash report. The clause
+somewhere, by the name it would carry in a crash report. **The frames
+come with it**: ntdll walked them when it looked for a handler, and the
+note has held them all along, so printing them costs nothing and the
+line alone would be worth little -- an address inside a third party's
+DLL names nothing by itself, and the call path into it is what says
+whose call reached it. Word's start-up is the case that asks for it: the
+fault that ends it is inside the Vulkan driver, in a thread whose note
+no report is written from (ROADMAP OF). The clause
 after the code is one piece of text (`About`) shared by the three lines
 that describe an exception outside a report -- this one, the withdrawal
 above and the warning that a thread had no room for notes of its own:
@@ -1317,10 +1701,13 @@ does write over this one. That is also the only case left where a
 withdrawal can meet a note which is not its own, and it leaves it, for
 the crash report. Scenarios `crash`, `crash_dispatched`,
 `crash_filtered`, `crash_continued`, `crash_continued_other`,
-`crash_unhandled_both` and `crash_delay` (two threads, a delay-loaded
-function and a delay-loaded DLL), each with an ARM64 twin. An exception in 32-bit code (a WOW64 process, CS
-0x23) says `32-bit x86 (WOW64)` after the personality and shows eax..esp,
-eip and the stack's 4-byte words (`[esp+0x..]`); scenario `wow64_crash`
+`crash_unhandled_both`, `crash_delay` (two threads, a delay-loaded
+function and a delay-loaded DLL), `crash_region` (what is at the
+faulting address) and `crash_freed` (memory the program released), the
+first seven each with an ARM64 twin. An exception in 32-bit code (a
+WOW64 process, CS 0x23) says `32-bit x86 (WOW64)` after the
+personality and shows eax..esp, eip and the stack's 4-byte words
+(`[esp+0x..]`); scenario `wow64_crash`
 (no 32-bit ntdll: the kernel ends the process) and `wow64_seh_crash`
 (the 32-bit ntdll's dispatcher found no handler: wow64.dll passes its
 record and the 32-bit registers on through GalaUnhandledException, and
@@ -1395,6 +1782,23 @@ the process still runs (scenario `cxx_throw`, and ODT's setup.exe in
   word points to (ASCII or UTF-16): an exception type with its own
   message field shows it there (`word 3 (0x...) -> "Cannot open
   Registry Key"`).
+- A GCC C++ throw (0x20474343, the code mingw-w64's libgcc raises in
+  `_Unwind_RaiseException`, carrying the `_Unwind_Exception` as its one
+  parameter; what DXVK's DLLs throw): `C++ throw of dxvk::DxvkError
+  (N4dxvk9DxvkErrorE), by GCC's runtime`, then the thrown object's first
+  words and the text any of them points at. The Itanium ABI's exception
+  says neither the types a catch could take it as nor how big the object
+  is, so neither is shown and a fixed few words of the object are read.
+  The type's name is the `__type_name` of the `std::type_info` that the
+  `__cxa_exception`'s `exceptionType` points at, and which word in front
+  of the header that is depends on the GCC the throwing module was built
+  with, so the nearest word in front of it that points at a type_info
+  whose name is a well-formed Itanium mangled name is taken as it:
+  evidence read out of the process, as a stack capture's frames are, and
+  not a layout this claims to know. The mangled name is shown
+  undecorated beside itself (`N4dxvk9DxvkErrorE` ->
+  `dxvk::DxvkError`), nested and `St`-prefixed names included, and a
+  name that is not one is left as it is.
 - A delay-load failure (0xc06d007e, 0xc06d007f: the delay-load
   helper's DLL or function not found): `delay load of DLL!function` (or
   `ordinal N`), from the DelayLoadInfo its first parameter points to.
@@ -1403,6 +1807,68 @@ the process still runs (scenario `cxx_throw`, and ODT's setup.exe in
   well. An exception raised in an APC is the queueing thread's decision
   and not the dying thread's, which the lines above cannot show ("Who
   queued a user APC" below). Scenario `crash_apc`.
+
+### Handled exceptions
+
+An exception a program's own handler takes ends nothing: the dispatcher
+resumes the thread, so there is no fault in the kernel's exception path,
+no note, no crash report and no gap -- and a program that throws and
+catches in a loop looks exactly like a thread quietly at work. That is
+how DXVK's `d3d11.dll` spends a Word startup, throwing for the shared
+Direct3D 11 resource it cannot give, catching at its landing pad and
+throwing again (ROADMAP OF): hundreds of millions of exceptions, with
+nothing anywhere naming one of them.
+
+The account is ntdll's, because every exception a handler takes passes
+one of ntdll's two resumes (`user/testntdll/src/handled.rs`): a handler
+either continues the thread where the exception happened
+(`dispatch_exception`'s NtContinue) or unwinds it to itself
+(RtlUnwindEx's). The second is the one a C++ catch arrives by -- the
+personality routine calls RtlUnwindEx from inside the handler and never
+returns to the dispatcher -- so an account of the first alone saw
+nothing of DXVK's loop at all. It keeps 64 distinct (exception code,
+raise address) pairs with a count each, and calls
+`GalaHandledException` for the first exception of a pair and then each
+time that pair's count reaches the next power of ten -- a loop of
+millions costs a handful of system calls, and is named by the order of
+magnitude it reached. The kernel decodes what was thrown and writes the
+lines (`nt::crashreport::handled`): there a read of the thrown object
+that goes wrong is a refused read, where in ntdll it would risk a nested
+fault inside the dispatcher, and the module an address belongs to is the
+kernel's to resolve. What a run says:
+
+- The first of a pair: `handled exception: <program> raised 0x20474343
+  (GCC C++ exception) at 0x... (d3d11.dll+0x5f545e), handled and resumed
+  at 0x... (d3d11.dll+0x4e41e)` -- the resume address is the landing pad
+  or `__except` block that took it, which says which handler did.
+- Then what was thrown, in the crash report's own words ("Crash reports"
+  above): a GCC throw's type and object, an MSVC throw's catchable types
+  and `what()`.
+- A later report of the same pair, which is its count and nothing else:
+  `handled exception: <program> has raised 0xe0a1a000 at 0x... 10
+  times`.
+- An exception a catch of MSVC's runtime takes is named by the
+  consolidation its unwind carries, `0x80000029 (unwind consolidation)`,
+  raised at no address of the program's: the record RtlUnwindEx is given
+  there is one the handler makes to run the catch block with, and what
+  was thrown is in the record it keeps as its second parameter, which
+  nothing here reads yet (ROADMAP OF). A GCC catch unwinds with the
+  throw's own record, so DXVK's exceptions are named as themselves.
+- A ledger row per report, `handled` (above), named by the place the
+  exception is raised at: what a program handles in a loop is then
+  ranked with every other gap of the run. Its `hits` counts reports and
+  not exceptions, so the exact count is in the log line.
+
+Scenarios: `exception_test`, whose vectored handler continues past a
+breakpoint, two access violations, a division by zero and an illegal
+instruction, and which then builds a GCC C++ throw in a page of its own
+and raises it, so that the type read out of the Itanium-mangled name is
+a type the test names (`gala::ThrownOne`); `seh_test`, which reaches the
+thread again by both resumes -- one exception continued where it was
+raised, two unwound to the handler that took them, and one of those a
+consolidation; `wow64_seh_test` for the same through the 32-bit
+RtlUnwind; `statedump_test`, whose fifth thread raises 17 of one
+exception from one place, reported at its first and at its tenth.
 
 ### Suspensions (who stopped a thread)
 
@@ -1630,7 +2096,13 @@ stack:   (8 of the 128 stack words read from 0x1ffa08 point into an image)
   The text is matched against the same runs a capture quotes (at most
   256 characters of any of the first eight arguments, ASCII or UTF-16,
   either case), so what the filter chose by is what the capture then
-  shows. Because a run holds a record's tabs, the field a program logs
+  shows. Which also bounds what it can reach: a run is one line and at
+  most 256 characters of it, so a program that writes its log a block of
+  lines at a time can be matched on the first line of each block and on
+  nothing behind it. An `office_word` capture armed on the six lines
+  Word's name service fails on took none of them, and what tells a
+  filter that matched nothing from a service never reached is the line
+  below that says what the trigger did. Because a run holds a record's tabs, the field a program logs
   its message in is a trigger as it stands, which is what the facility
   is for: `stack_at=NtWriteFile stack_match=FGimmeFileFull` reaches the
   write of that line of Word's own log and no other write
@@ -1700,12 +2172,16 @@ stack:   (8 of the 128 stack words read from 0x1ffa08 point into an image)
   called in a loop cannot bury the log. A count that is not a number, or
   is zero, refuses the whole option rather than quietly arming the
   default.
-- **The end of a run says what the trigger did**: `stack: <service>: 2
+- **The run says what the trigger did**: `stack: <service>: 2
   captures of the 2 asked for, 3 calls passed over by stack_from=...`,
   one clause per filter in force. Captures alone cannot tell a filter
   that matched nothing from a service nobody called, and that difference
   is the next thing to type; with both filters given, the two counts say
-  which of them is the one that is wrong.
+  which of them is the one that is wrong. It is printed at the end of a
+  run and in a state dump both ("State dump"), because the run that most
+  needs it is the one cut short -- a timeout, a failed screen check --
+  and such a run reaches no end-of-run step at all. A capture spent on
+  an `office_word` startup said nothing whatever until it did.
 - **Cost**: off unless the option is given, and then one relaxed load on
   the system-call path. A capture reads at most 128 words (1 KiB) of the
   caller's stack, or what `stack_words=` asks for up to 512 words
@@ -2545,14 +3021,40 @@ prints files the programs left once the `run=` ones have ended, as
 directory (`office_install`: `dump=C:/gala/odtlog,C:/Users/Public`). A directory gives
 each file below it (4 levels deep), for logs whose names carry a date
 or machine name; UTF-16LE text (a byte-order mark, or ASCII's zero high
-bytes) is shown as text; a binary file (a NUL in its first 4 KiB) is
-one line with its size (`binary, not shown`); a missing path is one line
-with its status.
+bytes) is shown as text; a binary file (a NUL in the first 4 KiB of what
+the program wrote) is one line with its size (`binary, not shown`); a
+missing path is one line with its status.
+A file's padding -- the run of NUL from the last byte the program wrote
+to the end of a file it preallocated -- is counted and not printed
+(`(4192 bytes, the last 4096 of them NUL padding and not printed)`),
+because padding is not an account of anything, and reading it as content
+cost two dumps two different ways: Word's diagnostics log is 20 MiB from
+its first line on, and its 10 MiB of NUL took a state dump past the cap
+xtask gives a dump, so the dump never ended and the four paths named
+after it in `dump=` were never printed; a shorter file padded the same
+way has its first NUL inside the first 4 KiB, so the binary rule called
+the whole file binary and printed none of it. The padding is measured on
+the written bytes before either rule runs (`lib.rs::nul_padding`, with
+UTF-16 text's run kept to whole code units so a last line's own zero
+high byte stays with its line; `statedump_test` leaves 4 KiB of it after
+its note).
+A run cut short never reaches this step -- it prints after the `run=`
+programs have ended, and a timeout kills a VM whose programs have not --
+so the state dump prints the same files as its own last step ("State
+dump"). That is where a timed-out `office_word`'s Word logs come from: a
+run that hangs is exactly the run that needs the program's own account
+of what it stopped on, which is the one thing the kernel cannot see from
+outside (`statedump_test` leaves a note on C: and its scenario names it
+in `dump=`).
 When the scenario fails, xtask writes each dumped file back out under
 `target/failed/<scenario>.dump/<path without the drive>` (the verdict
 names the directory; it holds that boot's files only, an earlier
 failure's are removed first), so a program's own log is read as the
-file it wrote.
+file it wrote. A line is one of these only when `dump: ` is the whole of
+what follows the log level: `statedump:` ends in it too, and matching it
+anywhere in the line turned a state dump into a guest file named `(NMI`
+with every CPU inside it, taking the program's own log of the failure
+with it (`dumps_become_files`).
 A long dump holds the boot thread in the kernel far longer than the
 hang watchdog's 20 s -- `office_word`'s Click-to-Run logs are some 5800
 lines -- so each line printed reports progress (`lib.rs::dump_line`)
@@ -2570,7 +3072,13 @@ land in. What comes back is the program's own account of its startup.
 What does not come with it is authorship: `office_word`'s two ULS logs
 are OfficeClickToRun's own, and Word itself writes only its Click-to-Run
 client's log, so read the Process column before attributing a line to
-the program you asked about.
+the program you asked about. A third-party DLL gala ships beside a
+program keeps its own log the same way and it is read the same way:
+DXVK's `winword_d3d11.log` and `winword_dxgi.log` are in that
+scenario's `dump=`, and the driver features it was given and every
+resource it refused are in them, so a graphics failure is read there
+-- the one account of it outside the kernel's sight -- before anything
+is inferred from gala's own rows.
 
 ### Machine snapshots
 

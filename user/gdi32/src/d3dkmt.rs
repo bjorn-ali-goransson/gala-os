@@ -8,9 +8,10 @@
 //! `D3DKMTQueryAdapterInfo` refuses every handle offered it with
 //! STATUS_INVALID_PARAMETER -- which is what Windows answers for a
 //! handle it did not issue, and no handle here was ever issued. The
-//! other nineteen `D3DKMT*` thunks still refuse outright (`absent`):
+//! other sixteen `D3DKMT*` thunks still refuse outright (`absent`):
 //! each of them takes an adapter or a device, and this one hands out
-//! neither.
+//! neither. The nine keyed-mutex calls are not among them: a keyed
+//! mutex needs no adapter, and gala has the object (`keyedmutex`).
 //!
 //! The sizes and the refusals are measured (`user/d3dkmt_test`, which
 //! passes on a machine with adapters and on one without).

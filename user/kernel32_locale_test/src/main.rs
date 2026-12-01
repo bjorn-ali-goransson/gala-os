@@ -112,6 +112,25 @@ unsafe extern "system" {
     ) -> i32;
     fn GetCPInfoExW(code_page: u32, flags: u32, info: *mut u8) -> Bool;
     fn GetACP() -> u32;
+    fn GetOEMCP() -> u32;
+    fn MultiByteToWideChar(
+        code_page: u32,
+        flags: u32,
+        src: *const u8,
+        src_len: i32,
+        dst: *mut u16,
+        dst_len: i32,
+    ) -> i32;
+    fn WideCharToMultiByte(
+        code_page: u32,
+        flags: u32,
+        src: *const u16,
+        src_len: i32,
+        dst: *mut u8,
+        dst_len: i32,
+        default_char: *const u8,
+        used_default: *mut Bool,
+    ) -> i32;
     fn GetLastError() -> u32;
     fn SetLastError(e: u32);
     fn GetStdHandle(which: u32) -> Handle;
@@ -897,6 +916,142 @@ impl Vec16 {
     }
 }
 
+/// MultiByteToWideChar and WideCharToMultiByte where the pinned Windows
+/// and gala answer the same: ASCII under any of the code pages (the
+/// ANSI one, UTF-8, Latin-1 by number), a sizing call that counts
+/// without writing, the NUL a source length of -1 counts as well, a
+/// destination too small, and the refusal MB_ERR_INVALID_CHARS gives an
+/// invalid sequence. ASCII is the whole of the agreement: gala's ANSI
+/// code page is UTF-8 where Windows' is 1252, so a byte past ASCII
+/// converts differently, and the three calls at the end are made for
+/// that reason -- each leaves a ledger row naming the code page it was
+/// asked for, which is what scenario `kernel32_locale_test` holds gala
+/// to. Their answers are deliberately not checked: the answer is the
+/// divergence itself, and a check here would write it down as correct.
+fn conversions(c: &mut Checks) -> Result<(), u32> {
+    const CP_ACP: u32 = 0;
+    const CP_UTF8: u32 = 65001;
+    const LATIN1: u32 = 1252;
+    const MB_ERR_INVALID_CHARS: u32 = 8;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113;
+    let name = b"Default.dotx";
+    let zname = b"Default.dotx ";
+    let mut wide = [0u16; 32];
+    let mut back = [0u8; 32];
+    // SAFETY: every buffer is as long as the count passed with it, and
+    // the sources are the literals above.
+    unsafe {
+        for cp in [CP_ACP, CP_UTF8, LATIN1] {
+            let n = MultiByteToWideChar(
+                cp,
+                0,
+                name.as_ptr(),
+                name.len() as i32,
+                wide.as_mut_ptr(),
+                wide.len() as i32,
+            );
+            c.eq(n as u64, name.len() as u64)?;
+            for (i, &b) in name.iter().enumerate() {
+                c.eq(wide[i].into(), u64::from(b))?;
+            }
+            // A sizing call counts the same and writes nothing.
+            c.eq(
+                MultiByteToWideChar(
+                    cp,
+                    0,
+                    name.as_ptr(),
+                    name.len() as i32,
+                    core::ptr::null_mut(),
+                    0,
+                ) as u64,
+                name.len() as u64,
+            )?;
+            // -1: the terminating NUL is counted too.
+            c.eq(
+                MultiByteToWideChar(cp, 0, zname.as_ptr(), -1, wide.as_mut_ptr(), wide.len() as i32)
+                    as u64,
+                zname.len() as u64,
+            )?;
+        }
+        // A destination too small: nothing converted, and the error says
+        // which wall it hit.
+        SetLastError(0);
+        c.eq(
+            MultiByteToWideChar(CP_UTF8, 0, name.as_ptr(), name.len() as i32, wide.as_mut_ptr(), 4)
+                as u64,
+            0,
+        )?;
+        c.eq(GetLastError().into(), ERROR_INSUFFICIENT_BUFFER.into())?;
+        // MB_ERR_INVALID_CHARS over bytes that are no UTF-8: refused.
+        let bad = [0x80u8, 0x81, 0x82];
+        SetLastError(0);
+        c.eq(
+            MultiByteToWideChar(
+                CP_UTF8,
+                MB_ERR_INVALID_CHARS,
+                bad.as_ptr(),
+                bad.len() as i32,
+                wide.as_mut_ptr(),
+                wide.len() as i32,
+            ) as u64,
+            0,
+        )?;
+        c.eq(GetLastError().into(), ERROR_NO_UNICODE_TRANSLATION.into())?;
+        // The way back, ASCII under UTF-8: the same bytes.
+        let n = MultiByteToWideChar(
+            CP_UTF8,
+            0,
+            name.as_ptr(),
+            name.len() as i32,
+            wide.as_mut_ptr(),
+            wide.len() as i32,
+        );
+        c.eq(
+            WideCharToMultiByte(
+                CP_UTF8,
+                0,
+                wide.as_ptr(),
+                n,
+                back.as_mut_ptr(),
+                back.len() as i32,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+            ) as u64,
+            name.len() as u64,
+        )?;
+        c.ok(back[..name.len()] == name[..], back[0].into())?;
+        // The ANSI and OEM code pages are a number each, and both are
+        // valid to convert under; which number is the divergence the
+        // rows below carry, so neither is asserted here.
+        c.ok(GetACP() > 0, GetACP().into())?;
+        c.ok(GetOEMCP() > 0, GetOEMCP().into())?;
+        // The three divergent calls, for the rows they leave: a high
+        // byte read under Latin-1 (and the bad bytes it cuts the run
+        // at), and a character past ASCII written under Latin-1.
+        MultiByteToWideChar(
+            LATIN1,
+            0,
+            bad.as_ptr(),
+            bad.len() as i32,
+            wide.as_mut_ptr(),
+            wide.len() as i32,
+        );
+        let euro = [0x20acu16];
+        WideCharToMultiByte(
+            LATIN1,
+            0,
+            euro.as_ptr(),
+            1,
+            back.as_mut_ptr(),
+            back.len() as i32,
+            core::ptr::null(),
+            core::ptr::null_mut(),
+        );
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), u32> {
     let mut c = Checks(0);
     idn(&mut c)?;
@@ -904,6 +1059,7 @@ fn run() -> Result<(), u32> {
     find_strings(&mut c)?;
     calendars(&mut c)?;
     code_page_info(&mut c)?;
+    conversions(&mut c)?;
     ui_languages(&mut c)?;
     locales(&mut c)?;
     strings(&mut c)?;

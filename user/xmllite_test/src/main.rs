@@ -1,7 +1,8 @@
 //! XmlLite's reader (xmllite.dll's `CreateXmlReader` and `IXmlReader`),
 //! as Windows answers it. Word delay-loads `CreateXmlReader` and ends on
 //! 0xc06d007f without it (ROADMAP OF), so this is the shape gala's
-//! xmllite.dll has to have.
+//! xmllite.dll has to have. The writer is the other half of the same
+//! DLL, and of the same stop: its cases are in [`writer`].
 //!
 //! The input is this program's own `IStream` over a byte buffer, and
 //! every method but QueryInterface, AddRef, Release and Read answers
@@ -73,6 +74,7 @@ const S_OK: HResult = 0;
 const S_FALSE: HResult = 1;
 const E_NOTIMPL: HResult = 0x8000_4001u32 as HResult;
 const E_NOINTERFACE: HResult = 0x8000_4002u32 as HResult;
+const E_INVALIDARG: HResult = 0x8007_0057u32 as HResult;
 
 /// `IXmlReader` (xmllite.idl, uuid 7279FC81-709D-4095-B63D-69FE4B0D9030).
 const IID_IXML_READER: Guid = [
@@ -102,6 +104,7 @@ const GET_NAMESPACE_URI: usize = 13;
 const GET_LOCAL_NAME: usize = 14;
 const GET_PREFIX: usize = 15;
 const GET_VALUE: usize = 16;
+const GET_BASE_URI: usize = 18;
 const IS_DEFAULT: usize = 19;
 const IS_EMPTY_ELEMENT: usize = 20;
 const GET_LINE_NUMBER: usize = 21;
@@ -195,6 +198,10 @@ const BADS: &[Bad] = &[
     b(b"<a/><b/>", WC_E_ROOTELEMENT, 2, "a second root element"),
     b(b"text<a/>", WC_E_SYNTAX, 1, "text before the root element"),
     b(b"<a/>text", WC_E_SYNTAX, 2, "text after the root element"),
+    b(b"<a/>\0", WC_E_SYNTAX, 2, "a NUL after the root element"),
+    b(b"<a/>\0\0\0\0\0\0\0\0", WC_E_SYNTAX, 2, "the NULs a buffer read to its capacity ends in"),
+    b(b"<a/>  \0", WC_E_SYNTAX, 2, "white space after the root element and then a NUL"),
+    b(b"<a/>  junk", WC_E_SYNTAX, 2, "white space after the root element and then text"),
     b(b"<!DOCTYPE a><a/>", WC_E_DTDPROHIBITED, 1, "a document type declaration"),
     b(b"<a>", MX_E_INPUTEND, 2, "the text ends inside an element"),
     b(b"<a", NC_E_QNAMECHARACTER, 1, "the text ends inside a start tag"),
@@ -242,13 +249,13 @@ macro_rules! call {
 }
 
 struct Line {
-    buf: [u8; 300],
+    buf: [u8; 512],
     n: usize,
 }
 
 impl Line {
     fn new() -> Self {
-        Self { buf: [0; 300], n: 0 }
+        Self { buf: [0; 512], n: 0 }
     }
 
     fn s(mut self, s: &[u8]) -> Self {
@@ -310,6 +317,26 @@ impl Line {
                 _ => self.s(b"?"),
             };
             i += 1;
+        }
+        self
+    }
+
+    /// Bytes as they were written, with white space escaped (a line
+    /// end would end the line) and anything else that is not printable
+    /// ASCII as `\xNN`: what a writer left on its stream, to read in
+    /// the transcript.
+    fn esc(mut self, bytes: &[u8]) -> Self {
+        for &b in bytes {
+            self = match b {
+                b'\n' => self.s(b"\\n"),
+                b'\r' => self.s(b"\\r"),
+                b'\t' => self.s(b"\\t"),
+                0x20..=0x7e => self.s(&[b]),
+                _ => {
+                    let d = b"0123456789abcdef";
+                    self.s(&[b'\\', b'x', d[(b >> 4) as usize], d[(b & 0xf) as usize]])
+                }
+            };
         }
         self
     }
@@ -740,6 +767,22 @@ fn flag(reader: Obj, slot: usize) -> bool {
     call!(reader, slot, fn() -> i32,) != 0
 }
 
+/// GetBaseUri, in whatever state the reader is in. A reader is handed a
+/// stream and not a URI, so it never has a base URI to give -- and
+/// Windows' reader says that with S_OK and an empty string, in every
+/// state, never with a refusal. The difference is what a program reads:
+/// a refusal that leaves the caller's pointer alone hands it whatever
+/// its own stack held where a URI was meant to be, while an empty string
+/// read to the NUL is an empty string. `string` seeds the length, so a
+/// getter that wrote nothing is told from one that wrote 0.
+fn base_uri(c: &mut Checks, reader: Obj, state: u64) -> Result<(), u32> {
+    let (hr, p, len) = string(reader, GET_BASE_URI);
+    c.hr(hr, S_OK)?;
+    c.ok(!p.is_null(), state)?;
+    c.eq(u64::from(len), 0)?;
+    c.text(p, len, "")
+}
+
 /// The node the reader is on, as a `node` line: the transcript of a run,
 /// printed whether or not the checks hold, since a reader that answers
 /// one field differently is read here and not guessed at.
@@ -907,6 +950,9 @@ fn attributes(c: &mut Checks, reader: Obj) -> Result<(), u32> {
     c.text(p, len, "r")
 }
 
+mod props;
+mod writer;
+
 /// Returns how many checks held, which the `ok` line prints.
 fn run() -> Result<u32, u32> {
     let mut c = Checks(0, 0);
@@ -933,6 +979,7 @@ fn run() -> Result<u32, u32> {
     c.hr(hr, S_OK)?;
     c.eq(dtd as u64, 0)?;
     c.hr(call!(reader, SET_PROPERTY, fn(u32, isize) -> HResult, PROP_DTD_PROCESSING, 0), S_OK)?;
+    base_uri(&mut c, reader, 0)?;
 
     // The document, node by node.
     let mut stream = Stream::new(DOC);
@@ -940,6 +987,7 @@ fn run() -> Result<u32, u32> {
     let (hr, state) = property(reader, PROP_READ_STATE);
     c.hr(hr, S_OK)?;
     c.eq(state as u64, READ_STATE_INITIAL as u64)?;
+    base_uri(&mut c, reader, 1)?;
     for (i, want) in NODES.iter().enumerate() {
         let mut ty = 0xdead_beefu32;
         c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
@@ -950,6 +998,8 @@ fn run() -> Result<u32, u32> {
             attributes(&mut c, reader)?;
         }
     }
+    // On a node, the base URI is still the empty string.
+    base_uri(&mut c, reader, 2)?;
     // Past the root.
     let mut ty = 0xdead_beefu32;
     c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_FALSE)?;
@@ -961,6 +1011,21 @@ fn run() -> Result<u32, u32> {
     // Again: the same answer, and nothing read.
     c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_FALSE)?;
     c.eq(u64::from(ty), u64::from(NODE_NONE))?;
+    // At the end of the file too -- and with either out-param left out:
+    // a NULL length is no error (the string alone goes back), while a
+    // NULL string is E_INVALIDARG and the length is not written.
+    base_uri(&mut c, reader, 3)?;
+    let mut p: *const u16 = null_mut();
+    let hr =
+        call!(reader, GET_BASE_URI, fn(*mut *const u16, *mut u32) -> HResult, &mut p, null_mut());
+    c.hr(hr, S_OK)?;
+    c.ok(!p.is_null(), 4)?;
+    c.text(p, 0, "")?;
+    let mut len = 0xdead_beefu32;
+    let hr =
+        call!(reader, GET_BASE_URI, fn(*mut *const u16, *mut u32) -> HResult, null_mut(), &mut len);
+    c.hr(hr, E_INVALIDARG)?;
+    c.eq(u64::from(len), 0xdead_beef)?;
 
     Line::new()
         .s(NAME.as_bytes())
@@ -1045,6 +1110,11 @@ fn run() -> Result<u32, u32> {
 
     // Release gives up the last reference.
     c.eq(u64::from(call!(reader, RELEASE, fn() -> u32,)), 0)?;
+
+    // The writer, which is the half of xmllite.dll Word reaches next.
+    props::check(&mut c)?;
+    writer::check(&mut c)?;
+
     if c.1 != 0 {
         return Err(c.1);
     }
