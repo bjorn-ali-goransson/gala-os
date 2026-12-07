@@ -1193,6 +1193,39 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
     ("d3d11_test", "user/dxvk/dxvk.conf", "gala"),
     ("d3d11_test", "user/bin/d3d11_test.exe", "gala"),
+    // d3d11_keyedmutex_test (GPU G2): one keyed mutex seen from both
+    // sides of a shared texture, which is the synchronisation Word's
+    // compositor runs on every frame. The same stack as d3d11_test.
+    ("d3d11_keyedmutex_test", "ntdll.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "kernel32.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "msvcrt.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "ucrtbase.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "user32.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "gdi32.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "advapi32.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "version.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "setupapi.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "cfgmgr32.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "dxgi.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "shell32.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "shlwapi.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "ole32.dll", "Windows/System32"),
+    (
+        "d3d11_keyedmutex_test",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("d3d11_keyedmutex_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "user/mesa/lavapipe.regseed", "registry"),
+    ("d3d11_keyedmutex_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("d3d11_keyedmutex_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
+    ("d3d11_keyedmutex_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d3d11_keyedmutex_test", "user/dxvk/dxvk.conf", "gala"),
+    ("d3d11_keyedmutex_test", "user/bin/d3d11_keyedmutex_test.exe", "gala"),
     // d3d11_inline_copy_test (GPU G2): a copy out of the bound render
     // target while a render pass is open, including one whose render
     // target is a keyed-mutex texture shared between two devices --
@@ -8907,6 +8940,29 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "d3d11_test: presented",
             "xtask: screen ok",
             "d3d11_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // GPU G2: a keyed mutex has to be one object seen from both
+        // sides of a share. Real Windows answers every line below (the
+        // same binary runs on the machine gala is built on, WORKFLOW
+        // "Comparing a run with Windows"); the third-party stack
+        // without gala cannot be asked at all, GetSharedHandle giving
+        // E_INVALIDARG where DXVK has no external memory over lavapipe.
+        // Every acquire meant to succeed has a bounded timeout, so a
+        // stack that cannot do this fails rather than hangs.
+        name: "d3d11_keyedmutex_test",
+        cmdline: "qemu_exit run=d3d11_keyedmutex_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "d3d11_keyedmutex_test: opened the shared texture",
+            "d3d11_keyedmutex_test: both sides have a keyed mutex",
+            "d3d11_keyedmutex_test: held key 0 keeps the other side out",
+            "d3d11_keyedmutex_test: the other side took key 1",
+            "d3d11_keyedmutex_test: handed over bgra 192 128 64 255",
+            "d3d11_keyedmutex_test: round trip back to key 0",
+            "d3d11_keyedmutex_test: ok",
             "exited with status 0x00000000",
         ],
     },
