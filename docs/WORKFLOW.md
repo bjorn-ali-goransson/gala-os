@@ -1395,6 +1395,19 @@ built again, and CI's cache key names both).
   distribution QEMU can produce what looks exactly like a kernel that
   never starts, and the first question about any such failure is which
   QEMU ran.
+- A guest halted in WFI whose timer expired long ago, with QEMU's main
+  thread asleep in `ppoll` with a timeout of about INT32_MAX seconds
+  (`/proc/<pid>/syscall`: 271, its third argument points at the
+  timespec), is a main-loop wakeup QEMU lost (ROADMAP AR "Next" 3), not
+  a guest that stopped ticking. Anything that runs the main loop (a
+  monitor command, gdb's attach) ends the hang and hides it, so read the
+  state first without touching QEMU: the threads' `syscall` and `wchan`
+  under `/proc/<pid>/task`, the eventfd counts in `/proc/<pid>/fdinfo`,
+  and QEMU's own timer list (`main_loop_tlg`) and bottom halves
+  (`qemu_aio_context`) read from `/proc/<pid>/mem` at the pinned
+  binary's symbols (`nm`; it has debug info, so `gdb -batch -ex 'ptype
+  /o struct QEMUTimerList' <binary>` gives each layout without a
+  process).
 - QEMU TCG (8.x) has no x2APIC: boot tests exercise only the xAPIC path;
   the x2APIC path runs only under KVM.
 - A cloud container is ephemeral: run `cargo xtask qemu` in the

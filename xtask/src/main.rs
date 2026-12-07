@@ -5724,8 +5724,11 @@ fn qemu_aarch64(iso: &Path) -> Result<Command> {
     // 5 s by default) is taken from QEMU's splash time when the menu is
     // on (QemuBootOrderLib's GetFrontPageTimeoutFromQemu), and 0 skips
     // BdsWait. Nothing presses a key in a test boot; the countdown only
-    // cost each boot 5 s, and it is where the rare pre-kernel stall
-    // (ROADMAP AR) sat.
+    // cost each boot 5 s. A stopgap too (ROADMAP AR "Next" 3): QEMU
+    // 11.1.3 can lose the main loop's wakeup when the firmware's variable
+    // writes (a vCPU's synchronous pflash write) poll the main loop's
+    // AioContext, and the countdown, which waits on the virtual timer
+    // alone, then never ends.
     cmd.args(["-boot", "menu=on,splash-time=0"]);
     let fw = find_aavmf()?;
     cmd.arg("-drive")
