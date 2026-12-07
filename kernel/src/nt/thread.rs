@@ -818,7 +818,7 @@ fn create_inner(
             // above).
             let area = teb_addr + layout::wow64::TEB64_CPU_AREA;
             let entry = state.start.load(Ordering::Relaxed);
-            (super::abi::call_regs(entry, area, start.stack64 & !0xf), teb32)
+            (super::abi::call_regs(process.guest, entry, area, start.stack64 & !0xf), teb32)
         }
         (Some(_), None) => return Err(NtStatus::INVALID_PARAMETER),
         (None, _) => (regs, 0),
@@ -967,6 +967,7 @@ fn thread_entry(id: usize) {
         exit_current(NtStatus::NOT_SUPPORTED);
     }
     let mut regs = t.start;
+    let guest = t.process.guest;
     // Stopped in user mode by a handover: goes on with the parked state.
     let resumed_user = matches!(resume, Some(Resume::User { .. }));
     match resume {
@@ -1016,9 +1017,20 @@ fn thread_entry(id: usize) {
     // otherwise, `parked_state`).
     if let Some(p) = parked.filter(|p| resumed_user || p.changed) {
         platform::xrstor(&p.fx);
-        platform::enter_user(&p.regs);
+        enter_user(guest, &p.regs);
     }
-    platform::enter_user(&regs)
+    enter_user(guest, &regs)
+}
+
+/// Enters the thread's user code at `regs`: on the processor, or for an
+/// x64 process on the aarch64 kernel in the x86-64 interpreter
+/// (`platform::x64`, which reads `regs` as its carrier).
+fn enter_user(guest: super::abi::Guest, regs: &platform::UserRegs) -> ! {
+    match guest {
+        super::abi::Guest::Native => platform::enter_user(regs),
+        #[cfg(emulates_x64)]
+        super::abi::Guest::X64 => platform::x64::enter(regs),
+    }
 }
 
 /// NtResumeThread: returns the previous suspend count.
@@ -1846,7 +1858,7 @@ pub fn dump() {
         let name = super::syscalls::service_name(number);
         info!("thread:   {name} from rip {:#x}", regs.ip());
         // Argument `i` of the call (0 if unreadable).
-        let arg = |i: usize| match super::abi::saved_arg(&regs, i) {
+        let arg = |i: usize| match super::abi::saved_arg(t.process.guest, &regs, i) {
             super::abi::ArgSlot::Value(v) => v,
             super::abi::ArgSlot::Stack(at) => t.process.read_u64(at).unwrap_or(0),
         };

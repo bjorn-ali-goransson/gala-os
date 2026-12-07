@@ -4887,13 +4887,18 @@ fn make_iso_unchecked(
         copy_kernel(path, &boot.join(module))?;
         modules += &format!("    module_path: boot():/boot/{module}\n");
     }
-    // The aarch64 kernel's images carry the ARM64 builds alone.
-    let arm64 = aarch64_image(name);
-    let none = tree.is_some() || arm64;
+    // The aarch64 kernel's images carry the ARM64 builds alone, but an
+    // x64-on-ARM64 twin's (`arm_x64_*`), which carries its x64 programs
+    // and gala's x64 DLLs (ARCHITECTURE "x64 programs on ARM64").
+    let x64_on_arm64 = x64_on_arm64_image(name);
+    let arm64 = aarch64_image(name) && !x64_on_arm64;
+    let none = tree.is_some() || aarch64_image(name);
     let programs = if none { &[][..] } else { USER_PROGRAMS };
     let others = if none { &[][..] } else { GO_PROGRAMS };
     let x86 = if none { &[][..] } else { USER_PROGRAMS_X86 };
-    for program in programs.iter().chain(others).chain(x86) {
+    let x64_on_arm64_programs =
+        if x64_on_arm64 && tree.is_none() { x64_twin_programs() } else { &[][..] };
+    for program in programs.iter().chain(others).chain(x86).chain(x64_on_arm64_programs) {
         copy(&built_program(program), &boot.join(format!("{program}.exe")))?;
         modules += &format!("    module_path: boot():/boot/{program}.exe\n");
     }
@@ -6857,9 +6862,72 @@ fn twin_base(name: &str) -> Option<&'static str> {
     ARM64_TWINS.iter().copied().find(|t| *t == base)
 }
 
+/// x64 scenarios whose x64 programs also run on the aarch64 kernel, as
+/// `arm_x64_<name>` (ROADMAP XT step 1: x64 code through the kernel's
+/// x86-64 interpreter, ARCHITECTURE "x64 programs on ARM64"): the same
+/// command line, expected lines and files as the x64 scenario, with the
+/// aarch64 kernel, the programs' x64 builds as they are, and gala's x64
+/// DLLs where an x64 process on ARM64 finds them (System32's go to
+/// `Windows/SysX8664`, `extra_modules`). Each also expects the
+/// interpreter's per-process line (`x64emu: <program> (pid ...`).
+///
+/// A ratchet: each passes; one that stops passing is a regression. Not
+/// (yet) here, by reason:
+/// - startup_test, exception_test, context_test, sync_test, apc_test:
+///   they find ntdll by its path, `\System32\ntdll.dll`, which is
+///   Windows on ARM's for an x64 process too (its ARM64X ntdll); gala's
+///   x64 ntdll is SysX8664's until XT step 3 chooses the boundary.
+/// - tls_test, guard_test and every program that imports kernel32: the
+///   x64 ntdll searches System32 for DLLs and finds no x64 kernel32
+///   there (`missing dll`; ARCHITECTURE "x64 programs on ARM64", limits).
+/// - kuser_test: it takes the native machine from its own build
+///   (0x8664 in an x64 one), where Windows on ARM reports 0xaa64.
+/// - fpu_test: 36 million instructions, about five minutes at the 0.12
+///   M/s the interpreter reaches on the aarch64 kernel under TCG.
+/// - isa_test (its x64 scenario already fails under TCG, a named
+///   defect), the WOW64 scenarios (x86 code: ROADMAP XT step 4), and the
+///   rest of the x64 scenarios, not tried yet.
+const ARM64_X64_TWINS: &[&str] = &[
+    "hello",
+    "thread_test",
+    "wait_test",
+    "crash",
+    "abi_test",
+    "args_test",
+    "cow_test",
+    "async_test",
+    "dir_test",
+    "file_test",
+    "filemap_test",
+    "image_test",
+    "ledger_test",
+    "object_test",
+    "peb_test",
+    "section_test",
+    "smp_test",
+    "vm_test",
+];
+
+/// Where an ARM64 image keeps gala's x64 system DLLs, which an x64
+/// process loads in place of System32's ARM64 ones (the kernel's
+/// `nt::ntdll::PATH_X64`; ARCHITECTURE "x64 programs on ARM64").
+const X64_ON_ARM64_SYSTEM_DIR: &str = "Windows/SysX8664";
+
+/// The x64 scenario an x64-on-ARM64 twin `arm_x64_<name>` is of.
+fn x64_twin_base(name: &str) -> Option<&'static str> {
+    let base = name.strip_prefix("arm_x64_")?;
+    ARM64_X64_TWINS.iter().copied().find(|t| *t == base)
+}
+
 /// Whether scenario `name` runs on the aarch64 kernel.
 fn is_aarch64_scenario(name: &str) -> bool {
-    AARCH64_SCENARIOS.contains(&name) || twin_base(name).is_some()
+    AARCH64_SCENARIOS.contains(&name) || twin_base(name).is_some() || x64_twin_base(name).is_some()
+}
+
+/// The scenario an image is for (`test-<scenario>`, `batch-<first
+/// scenario>`), or the image's name.
+fn image_scenario(name: &str) -> &str {
+    name.strip_prefix("test-").or_else(|| name.strip_prefix("batch-")).unwrap_or(name)
 }
 
 /// Facts of the machine in an x64 scenario's expected lines and the
@@ -6900,6 +6968,56 @@ fn scenarios() -> &'static [Scenario] {
                 })
                 .collect();
             all.push(Scenario { name, expect: Vec::leak(expect), ..*base });
+        }
+        for twin in ARM64_X64_TWINS {
+            let Some(base) = BASE_SCENARIOS.iter().find(|s| s.name == *twin) else {
+                panic!("ARM64_X64_TWINS names {twin}, which is no scenario");
+            };
+            let name: &'static str = Box::leak(format!("arm_x64_{twin}").into_boxed_str());
+            // Its expected lines, and the interpreter's line for each of
+            // its programs (`x64emu: <program> (pid ...`).
+            let mut expect: Vec<&'static str> =
+                base.expect.iter().filter(|line| !TWIN_X64_ONLY.contains(line)).copied().collect();
+            for program in run_programs(base.cmdline) {
+                expect.push(Box::leak(format!("x64emu: {program}.exe (pid ").into_boxed_str()));
+            }
+            all.push(Scenario { name, expect: Vec::leak(expect), ..*base });
+        }
+        all
+    })
+}
+
+/// The programs a command line runs (`run=<program>.exe,...`), without
+/// their `.exe`.
+fn run_programs(cmdline: &str) -> impl Iterator<Item = &str> {
+    cmdline
+        .split_whitespace()
+        .filter_map(|w| w.strip_prefix("run="))
+        .flat_map(|run| run.split(','))
+        .filter_map(|p| p.strip_suffix(".exe"))
+}
+
+/// The x64 test programs the x64-on-ARM64 twins' images carry: their
+/// `run=` programs and the test programs they ship as files.
+fn x64_twin_programs() -> &'static [&'static str] {
+    static ALL: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut all: Vec<&'static str> = Vec::new();
+        for s in scenarios().iter().filter(|s| x64_twin_base(s.name).is_some()) {
+            for program in run_programs(s.cmdline) {
+                if let Some(p) = USER_PROGRAMS.iter().copied().find(|p| *p == program)
+                    && !all.contains(&p)
+                {
+                    all.push(p);
+                }
+            }
+            for (file, _) in extra_modules(s.name) {
+                if let Some(program) = shipped_program(file)
+                    && !all.contains(&program)
+                {
+                    all.push(program);
+                }
+            }
         }
         all
     })
@@ -6952,6 +7070,12 @@ fn aarch64_image(name: &str) -> bool {
             .strip_prefix("test-")
             .or_else(|| name.strip_prefix("batch-"))
             .is_some_and(is_aarch64_scenario)
+}
+
+/// Whether the image `name` is an x64-on-ARM64 twin's (`arm_x64_*`): the
+/// aarch64 kernel with x64 programs and DLLs.
+fn x64_on_arm64_image(name: &str) -> bool {
+    x64_twin_base(image_scenario(name)).is_some()
 }
 
 fn single_thread_tcg(name: &str) -> bool {
@@ -15419,6 +15543,21 @@ const GLIBC_ARM64: &[(Module, Module)] = &[
 /// The boot modules (file, directory) scenario `name` ships besides the
 /// test programs.
 fn extra_modules(name: &str) -> Vec<(&'static str, &'static str)> {
+    // An x64-on-ARM64 twin ships its x64 scenario's files as they are,
+    // gala's DLLs that go to System32 in the x64 directory an x64 process
+    // on ARM64 loads them from (ARCHITECTURE "x64 programs on ARM64"):
+    // System32 is the native (ARM64) DLLs'.
+    if let Some(base) = x64_twin_base(name) {
+        let mut modules = extra_modules(base);
+        for m in &mut modules {
+            if m.1 == "Windows/System32" && !m.0.contains('/') && m.0.ends_with(".dll") {
+                m.1 = X64_ON_ARM64_SYSTEM_DIR;
+            }
+        }
+        modules.sort_unstable();
+        modules.dedup();
+        return modules;
+    }
     // A twin ships its x64 scenario's files (their ARM64 builds), glibc's
     // as aarch64's (GLIBC_ARM64).
     if let Some(base) = twin_base(name) {
@@ -15622,6 +15761,19 @@ fn import_names(image: &[u8]) -> Vec<String> {
     names().unwrap_or_default()
 }
 
+/// Which kernel and which builds of the programs a scenario's machine
+/// has: 0 x86-64's, 1 aarch64's with ARM64 programs, 2 aarch64's with x64
+/// programs (`arm_x64_*`). Scenarios share a VM only with their own kind.
+fn machine_of(name: &str) -> u8 {
+    if x64_twin_base(name).is_some() {
+        2
+    } else if is_aarch64_scenario(name) {
+        1
+    } else {
+        0
+    }
+}
+
 /// `(program file, args)` if the scenario can share a VM: it only runs one
 /// program (no other kernel flags), expects success, boots by BIOS (or is
 /// the aarch64 kernel's: those share VMs of their own), and
@@ -15661,19 +15813,18 @@ fn batchable(s: &Scenario) -> Option<(&'static str, &'static str)> {
 /// boot modules share VMs (spread over the host CPUs), the rest boot alone.
 fn plan_vms<'a>(selected: &[&'a Scenario]) -> Vec<Vm<'a>> {
     use std::collections::BTreeMap;
-    // Grouped by architecture (aarch64 or not) and boot modules: a VM is
-    // one kernel's.
-    type Group = (bool, Vec<(&'static str, &'static str)>);
+    // Grouped by architecture and programs' machine (`machine_of`) and
+    // boot modules: a VM is one kernel's, with one build of the programs.
+    type Group = (u8, Vec<(&'static str, &'static str)>);
     let mut groups: BTreeMap<Group, Vec<&Scenario>> = BTreeMap::new();
     let mut vms = Vec::new();
     for &s in selected {
         match batchable(s) {
             // Its own image, whose name picks the emulation (`qemu`).
             Some(_) if single_thread_tcg(s.name) => vms.push(Vm::Single(s)),
-            Some(_) if env::var_os("XTASK_NO_BATCH").is_none() => groups
-                .entry((is_aarch64_scenario(s.name), extra_modules(s.name)))
-                .or_default()
-                .push(s),
+            Some(_) if env::var_os("XTASK_NO_BATCH").is_none() => {
+                groups.entry((machine_of(s.name), extra_modules(s.name))).or_default().push(s)
+            }
             _ => vms.push(Vm::Single(s)),
         }
     }

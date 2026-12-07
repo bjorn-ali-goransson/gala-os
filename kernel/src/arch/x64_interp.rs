@@ -1,78 +1,122 @@
 //! The x86-64 interpreter's platform side (ARCHITECTURE "The x86-64
 //! interpreter"): a thread's program code runs in `x64emu` instead of on
-//! the processor, its memory reached through the process's
-//! `SoftSpace` (a software TLB over the space's page map, the frames'
+//! the processor, its memory reached through the process's address space
+//! (`GuestSpace`: a software TLB over the space's page map, the frames'
 //! bytes through the HHDM; never the program's own mapping), its system
 //! calls and exceptions handed to the platform (`Host`) as the
-//! processor's would be. Used by gala-um's `--interp` (hosted/entry.rs)
-//! and, from WA milestone 2 step 10, by the web platform.
+//! processor's would be. Used by gala-um's `--interp` (hosted/entry.rs),
+//! the web platform (web/entry.rs) and the aarch64 kernel's x64
+//! processes (`arch::aarch64::x64`; ARCHITECTURE "x64 programs on
+//! ARM64").
 //!
-//! The thread's x87/SSE state lives in `FX` (an FXSAVE image) whenever
-//! the interpreter is not running: before the thread's first entry and
-//! while the NT layer serves a system call or an exception, which is when
-//! `xsave`/`xrstor`/`set_mxcsr` are called.
+//! The thread's x87/SSE state is the platform's to keep whenever the
+//! interpreter is not running (`Host::load_fx`, `Host::store_fx`): before
+//! the thread's first entry and while the NT layer serves a system call
+//! or an exception, which is when the NT layer reads and writes it. The
+//! host platforms keep it in `FX` (`xsave`/`xrstor`/`set_mxcsr`); the
+//! aarch64 kernel in the thread's own FP/SIMD registers.
 //!
 //! Limit until the deferred frame frees (WA milestone 2 step 8): a
 //! translation is checked against the space's generation at every access,
 //! but a frame another thread unmaps and frees during one instruction's
 //! access to it can still be written.
 
-use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use x64emu::{Bus, Cpu, Exit, MemFault};
 
-use crate::arch::soft_space::{Mirror, SpaceLock};
-use crate::arch::syscall::UserRegs;
-use crate::arch::xstate::{self, XState};
+use crate::arch::x64_frames::UserRegs;
+use crate::arch::x64_frames::xstate::LEGACY_SIZE;
+use crate::mm::paging::PageFlags;
 
-/// Instructions between looks at what is pending for the thread
-/// (`Host::take_interrupt`: a suspension, an APC).
-const BUDGET: u64 = 100_000;
 /// The software TLB's entries (direct-mapped by page number).
 const TLB_ENTRIES: usize = 256;
 const PAGE: u64 = 0x1000;
+
+/// A process's address space as the interpreter reaches it.
+pub trait GuestSpace {
+    /// Moves with every change to a page that was mapped (replaced,
+    /// protected, unmapped, moved): the translations made under another
+    /// value are stale. Read without the space's lock.
+    fn generation(&self) -> u64;
+    /// The page at `page` (page-aligned): the address of its frame's bytes
+    /// in the HHDM, and its flags.
+    fn host_page(&self, page: u64) -> Option<(usize, PageFlags)>;
+}
 
 /// What the platform does when interpreted code leaves the interpreter.
 /// Each returns the registers the thread resumes with, after the
 /// platform's user-return hook.
 pub trait Host {
-    /// SYSCALL: `regs` with rip after the instruction, `number` from rax.
+    /// Instructions between looks at what is pending for the thread
+    /// (`take_interrupt`: a suspension, an APC) and accounts.
+    const BUDGET: u64 = 100_000;
+    /// SYSCALL: `regs` with rip after the instruction (and rcx and r11
+    /// holding it and the flags), `number` from rax.
     fn syscall(regs: &UserRegs, number: u64) -> UserRegs;
     /// A processor exception (`cr2`: a page fault's address).
     fn exception(regs: &UserRegs, vector: u64, error: u64, cr2: Option<u64>) -> UserRegs;
     /// Something asked the thread to pass through the user-return hook.
     fn interrupted(regs: &UserRegs) -> UserRegs;
-    /// Whether `Threads::interrupt` asked for that since the last call.
+    /// Whether the thread is to pass through the hook now (asked since
+    /// the last call).
     fn take_interrupt() -> bool;
+    /// The thread's x87/SSE state (an FXSAVE image) as the NT layer left
+    /// it, before the interpreter runs again.
+    #[cfg(host_std)]
+    fn load_fx(fx: &mut [u8; LEGACY_SIZE]) {
+        FX.with(|f| *fx = *f.borrow());
+    }
+    #[cfg(not(host_std))]
+    fn load_fx(fx: &mut [u8; LEGACY_SIZE]);
+    /// Keeps the state the interpreter leaves with for the NT layer.
+    #[cfg(host_std)]
+    fn store_fx(fx: &[u8; LEGACY_SIZE]) {
+        FX.with(|f| *f.borrow_mut() = *fx);
+    }
+    #[cfg(not(host_std))]
+    fn store_fx(fx: &[u8; LEGACY_SIZE]);
+    /// Adds a budget's (or a part's) work to the counters it is reported
+    /// in: the run's on the host platforms (`report`), the process's on
+    /// the aarch64 kernel.
+    #[cfg(host_std)]
+    fn account(work: &Work) {
+        TOTALS.add(work);
+    }
+    #[cfg(not(host_std))]
+    fn account(work: &Work);
+    /// The thread is about to run program code at `rip` (each budget);
+    /// `None`: it has left the interpreter for the NT layer.
+    fn running_at(_rip: Option<u64>) {}
 }
 
+#[cfg(host_std)]
 std::thread_local! {
     /// The thread's FXSAVE image while the interpreter is not running.
-    static FX: RefCell<[u8; xstate::LEGACY_SIZE]> =
-        RefCell::new(*XState::initial().legacy());
-    /// The image of the instruction this thread reported last as
-    /// unimplemented (a repeat is not warned about again).
-    static LAST_GAP: Cell<u64> = const { Cell::new(0) };
+    static FX: core::cell::RefCell<[u8; LEGACY_SIZE]> =
+        core::cell::RefCell::new(*crate::arch::x64_frames::xstate::XState::initial().legacy());
 }
 
 /// The program's x87/SSE state (no AVX: the profile has no XSAVE).
-pub fn xsave() -> XState {
-    FX.with(|f| XState::from_legacy(&f.borrow()))
+#[cfg(host_std)]
+pub fn xsave() -> crate::arch::x64_frames::xstate::XState {
+    FX.with(|f| crate::arch::x64_frames::xstate::XState::from_legacy(&f.borrow()))
 }
 
 /// Makes `state`'s x87/SSE part what the program resumes with.
-pub fn xrstor(state: &XState) {
+#[cfg(host_std)]
+pub fn xrstor(state: &crate::arch::x64_frames::xstate::XState) {
     FX.with(|f| *f.borrow_mut() = *state.legacy());
 }
 
+#[cfg(host_std)]
 pub fn set_mxcsr(value: u32) {
     FX.with(|f| f.borrow_mut()[24..28].copy_from_slice(&value.to_le_bytes()));
 }
 
 /// The state components programs can use under the interpreter.
 pub fn xstate_enabled() -> u64 {
-    xstate::LEGACY
+    crate::arch::x64_frames::xstate::LEGACY
 }
 
 /// The guest's CPUID (`x64emu::cpuid`, the one profile).
@@ -82,34 +126,92 @@ pub fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
 
 // ---- counters ---------------------------------------------------------
 
-static RETIRED: AtomicU64 = AtomicU64::new(0);
-static NANOS: AtomicU64 = AtomicU64::new(0);
-static SYSCALLS: AtomicU64 = AtomicU64::new(0);
-static EXCEPTIONS: AtomicU64 = AtomicU64::new(0);
-static UNIMPLEMENTED: AtomicU64 = AtomicU64::new(0);
-static TLB_MISSES: AtomicU64 = AtomicU64::new(0);
-static TLB_LOOKUPS: AtomicU64 = AtomicU64::new(0);
+/// Work counted while program code ran: a budget's, added to a
+/// `Counters` (`Host::account`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Work {
+    pub retired: u64,
+    pub nanos: u64,
+    pub syscalls: u64,
+    pub exceptions: u64,
+    pub unimplemented: u64,
+    pub tlb_misses: u64,
+    pub tlb_lookups: u64,
+}
 
-/// The run's counters as one line (`x64emu: <image>: N instructions in
-/// T ms (M/s); ...`), printed when the program has ended.
+/// What the interpreter did for a run (gala-um, the web platform) or a
+/// process (the aarch64 kernel): the `x64emu:` line.
+#[derive(Debug, Default)]
+pub struct Counters {
+    retired: AtomicU64,
+    nanos: AtomicU64,
+    syscalls: AtomicU64,
+    exceptions: AtomicU64,
+    unimplemented: AtomicU64,
+    tlb_misses: AtomicU64,
+    tlb_lookups: AtomicU64,
+}
+
+impl Counters {
+    pub const fn new() -> Self {
+        Counters {
+            retired: AtomicU64::new(0),
+            nanos: AtomicU64::new(0),
+            syscalls: AtomicU64::new(0),
+            exceptions: AtomicU64::new(0),
+            unimplemented: AtomicU64::new(0),
+            tlb_misses: AtomicU64::new(0),
+            tlb_lookups: AtomicU64::new(0),
+        }
+    }
+
+    pub fn add(&self, w: &Work) {
+        self.retired.fetch_add(w.retired, Ordering::Relaxed);
+        self.nanos.fetch_add(w.nanos, Ordering::Relaxed);
+        self.syscalls.fetch_add(w.syscalls, Ordering::Relaxed);
+        self.exceptions.fetch_add(w.exceptions, Ordering::Relaxed);
+        self.unimplemented.fetch_add(w.unimplemented, Ordering::Relaxed);
+        self.tlb_misses.fetch_add(w.tlb_misses, Ordering::Relaxed);
+        self.tlb_lookups.fetch_add(w.tlb_lookups, Ordering::Relaxed);
+    }
+
+    /// Instructions run so far.
+    pub fn retired(&self) -> u64 {
+        self.retired.load(Ordering::Relaxed)
+    }
+
+    /// The counters as one line (`x64emu: <what>: N instructions in T ms
+    /// (M/s); ...`), T summed over the threads.
+    pub fn report(&self, what: impl core::fmt::Display) {
+        let n = self.retired.load(Ordering::Relaxed);
+        let ns = self.nanos.load(Ordering::Relaxed);
+        // Thousandths of a million instructions per second.
+        let rate =
+            u64::try_from(u128::from(n) * 1_000_000 / u128::from(ns.max(1))).unwrap_or(u64::MAX);
+        crate::info!(
+            "x64emu: {what}: {n} instructions in {}.{:03} ms ({}.{:03} M/s); {} system calls, {} \
+             exceptions (page faults included), {} unimplemented; {} TLB misses in {} lookups",
+            ns / 1_000_000,
+            ns / 1000 % 1000,
+            rate / 1000,
+            rate % 1000,
+            self.syscalls.load(Ordering::Relaxed),
+            self.exceptions.load(Ordering::Relaxed),
+            self.unimplemented.load(Ordering::Relaxed),
+            self.tlb_misses.load(Ordering::Relaxed),
+            self.tlb_lookups.load(Ordering::Relaxed),
+        );
+    }
+}
+
+/// The run's counters on the host platforms (one program at a time).
+#[cfg(host_std)]
+static TOTALS: Counters = Counters::new();
+
+/// The run's counters as one line, printed when the program has ended.
+#[cfg(host_std)]
 pub fn report(image: &str) {
-    let n = RETIRED.load(Ordering::Relaxed);
-    let ns = NANOS.load(Ordering::Relaxed);
-    // Thousandths of a million instructions per second.
-    let rate = u64::try_from(u128::from(n) * 1_000_000 / u128::from(ns.max(1))).unwrap_or(u64::MAX);
-    crate::info!(
-        "x64emu: {image}: {n} instructions in {}.{:03} ms ({}.{:03} M/s); {} system calls, {} \
-         exceptions (page faults included), {} unimplemented; {} TLB misses in {} lookups",
-        ns / 1_000_000,
-        ns / 1000 % 1000,
-        rate / 1000,
-        rate % 1000,
-        SYSCALLS.load(Ordering::Relaxed),
-        EXCEPTIONS.load(Ordering::Relaxed),
-        UNIMPLEMENTED.load(Ordering::Relaxed),
-        TLB_MISSES.load(Ordering::Relaxed),
-        TLB_LOOKUPS.load(Ordering::Relaxed),
-    );
+    TOTALS.report(image);
 }
 
 // ---- memory -----------------------------------------------------------
@@ -135,8 +237,8 @@ enum Access {
 }
 
 /// The interpreter's view of a process's space.
-struct SpaceBus<'a, M: Mirror> {
-    space: &'a SpaceLock<M>,
+struct SpaceBus<'a, S: GuestSpace> {
+    space: &'a S,
     /// The space's generation the entries were made under.
     generation: u64,
     tlb: [Entry; TLB_ENTRIES],
@@ -144,7 +246,7 @@ struct SpaceBus<'a, M: Mirror> {
     misses: u64,
 }
 
-impl<M: Mirror> SpaceBus<'_, M> {
+impl<S: GuestSpace> SpaceBus<'_, S> {
     /// The host address of `addr`, if the program may access it so.
     fn translate(&mut self, addr: u64, access: Access) -> Result<usize, MemFault> {
         let page = addr & !(PAGE - 1);
@@ -157,7 +259,7 @@ impl<M: Mirror> SpaceBus<'_, M> {
         let slot = (page / PAGE) as usize % TLB_ENTRIES;
         if self.tlb[slot].page != page {
             self.misses += 1;
-            let found = self.space.lock().host_page(page);
+            let found = self.space.host_page(page);
             let fault = MemFault {
                 addr,
                 present: false,
@@ -270,7 +372,7 @@ fn write_host(at: usize, data: &[u8]) {
 /// CMPXCHG16B), not against plain stores (a named limit).
 static STRIPES: [crate::sync::IrqMutex<()>; 16] = [const { crate::sync::IrqMutex::new(()) }; 16];
 
-impl<M: Mirror> Bus for SpaceBus<'_, M> {
+impl<S: GuestSpace> Bus for SpaceBus<'_, S> {
     fn load(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), MemFault> {
         let [(a, n), (b, m)] = self.span(addr, buf.len(), Access::Read)?;
         read_host(a, &mut buf[..n]);
@@ -404,23 +506,28 @@ impl<M: Mirror> Bus for SpaceBus<'_, M> {
 
 // ---- the thread's loop --------------------------------------------------
 
-fn load_regs(cpu: &mut Cpu, regs: &UserRegs) {
+fn load_regs<H: Host>(cpu: &mut Cpu, regs: &UserRegs) {
     cpu.gpr = *regs.gprs();
     cpu.rip = regs.ip();
     cpu.set_rflags((regs.flags() & x64emu::flags::USER_WRITABLE) | x64emu::flags::IF);
-    FX.with(|f| cpu.fxrstor(&f.borrow()));
+    let mut fx = [0u8; LEGACY_SIZE];
+    H::load_fx(&mut fx);
+    cpu.fxrstor(&fx);
 }
 
-fn save_regs(cpu: &Cpu) -> UserRegs {
-    FX.with(|f| cpu.fxsave(&mut f.borrow_mut()));
+fn save_regs<H: Host>(cpu: &Cpu) -> UserRegs {
+    let mut fx = [0u8; LEGACY_SIZE];
+    cpu.fxsave(&mut fx);
+    H::store_fx(&fx);
+    H::running_at(None);
     UserRegs::new(cpu.gpr, cpu.rip, cpu.rflags())
 }
 
 /// Runs the thread's program code from `regs` (its TEB at `gs_base`) in
 /// the interpreter, for ever: the thread ends inside a system call.
-pub fn run<M: Mirror, H: Host>(space: &SpaceLock<M>, regs: &UserRegs, gs_base: u64) -> ! {
+pub fn run<S: GuestSpace, H: Host>(space: &S, regs: &UserRegs, gs_base: u64) -> ! {
     let mut cpu = Cpu { gs_base, ..Cpu::default() };
-    load_regs(&mut cpu, regs);
+    load_regs::<H>(&mut cpu, regs);
     let mut bus = SpaceBus {
         space,
         generation: space.generation(),
@@ -429,38 +536,41 @@ pub fn run<M: Mirror, H: Host>(space: &SpaceLock<M>, regs: &UserRegs, gs_base: u
         misses: 0,
     };
     let mut counted = cpu.stats;
+    // The instruction this thread reported last as unimplemented (a
+    // repeat is not warned about again).
+    let mut last_gap = 0;
     loop {
+        H::running_at(Some(cpu.rip));
         let started = crate::nt::platform::monotonic_ns();
-        let exit = x64emu::run(&mut cpu, &mut bus, BUDGET);
-        NANOS.fetch_add(
-            crate::nt::platform::monotonic_ns().saturating_sub(started),
-            Ordering::Relaxed,
-        );
+        let exit = x64emu::run(&mut cpu, &mut bus, H::BUDGET);
         let s = cpu.stats;
-        RETIRED.fetch_add(s.retired - counted.retired, Ordering::Relaxed);
-        SYSCALLS.fetch_add(s.syscalls - counted.syscalls, Ordering::Relaxed);
-        EXCEPTIONS.fetch_add(s.exceptions - counted.exceptions, Ordering::Relaxed);
-        UNIMPLEMENTED.fetch_add(s.unimplemented - counted.unimplemented, Ordering::Relaxed);
-        TLB_LOOKUPS.fetch_add(core::mem::take(&mut bus.lookups), Ordering::Relaxed);
-        TLB_MISSES.fetch_add(core::mem::take(&mut bus.misses), Ordering::Relaxed);
+        H::account(&Work {
+            retired: s.retired - counted.retired,
+            nanos: crate::nt::platform::monotonic_ns().saturating_sub(started),
+            syscalls: s.syscalls - counted.syscalls,
+            exceptions: s.exceptions - counted.exceptions,
+            unimplemented: s.unimplemented - counted.unimplemented,
+            tlb_misses: core::mem::take(&mut bus.misses),
+            tlb_lookups: core::mem::take(&mut bus.lookups),
+        });
         counted = s;
         let next = match exit {
             Exit::Budget => {
                 if !H::take_interrupt() {
                     continue;
                 }
-                H::interrupted(&save_regs(&cpu))
+                H::interrupted(&save_regs::<H>(&cpu))
             }
-            Exit::Syscall => H::syscall(&save_regs(&cpu), cpu.gpr[x64emu::cpu::RAX]),
+            Exit::Syscall => H::syscall(&save_regs::<H>(&cpu), cpu.gpr[x64emu::cpu::RAX]),
             Exit::Exception { vector, error, cr2 } => {
-                H::exception(&save_regs(&cpu), u64::from(vector), error, cr2)
+                H::exception(&save_regs::<H>(&cpu), u64::from(vector), error, cr2)
             }
             Exit::Unimplemented { bytes, len } => {
-                report_gap(&cpu, &bytes, len);
-                H::exception(&save_regs(&cpu), u64::from(x64emu::cpu::UD), 0, None)
+                report_gap(&cpu, &bytes, len, &mut last_gap);
+                H::exception(&save_regs::<H>(&cpu), u64::from(x64emu::cpu::UD), 0, None)
             }
         };
-        load_regs(&mut cpu, &next);
+        load_regs::<H>(&mut cpu, &next);
     }
 }
 
@@ -510,14 +620,14 @@ fn gap_name(bytes: &[u8; 15], len: u8, out: &mut [u8; 40]) -> usize {
 /// An instruction the interpreter lacks: a ledger row (counted per
 /// opcode), and on its first hit in a row a warning with where it is,
 /// its bytes and the branches that led there. #UD follows.
-fn report_gap(cpu: &Cpu, bytes: &[u8; 15], len: u8) {
+fn report_gap(cpu: &Cpu, bytes: &[u8; 15], len: u8, last_gap: &mut u64) {
     let mut name = [0u8; 40];
     let n = gap_name(bytes, len, &mut name);
     crate::nt::ledger::record_user(&name[..n], "not implemented", cpu.rip);
     let key = u64::from_le_bytes([
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
     ]);
-    if LAST_GAP.with(|l| l.replace(key)) == key {
+    if core::mem::replace(last_gap, key) == key {
         return;
     }
     let shown = usize::from(len.max(1)).min(15);
@@ -590,5 +700,29 @@ impl core::fmt::Display for Branches<'_> {
             f.write_str("no branch yet")?;
         }
         Ok(())
+    }
+}
+
+// ---- the platforms' address spaces ---------------------------------------
+
+#[cfg(host_std)]
+impl<M: crate::arch::soft_space::Mirror> GuestSpace for crate::arch::soft_space::SpaceLock<M> {
+    fn generation(&self) -> u64 {
+        crate::arch::soft_space::SpaceLock::generation(self)
+    }
+
+    fn host_page(&self, page: u64) -> Option<(usize, PageFlags)> {
+        self.lock().host_page(page)
+    }
+}
+
+#[cfg(metal)]
+impl GuestSpace for crate::arch::user_space::SpaceLock {
+    fn generation(&self) -> u64 {
+        crate::arch::user_space::SpaceLock::generation(self)
+    }
+
+    fn host_page(&self, page: u64) -> Option<(usize, PageFlags)> {
+        self.lock().host_page(page)
     }
 }

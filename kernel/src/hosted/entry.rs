@@ -661,7 +661,7 @@ pub fn enter_user(regs: &UserRegs) -> ! {
             crate::error!("x64emu: thread {} has no address space", super::threads::current());
             super::threads::exit();
         };
-        crate::arch::x64_interp::run::<super::memory::Mmap, Interpreted>(&space, regs, gs);
+        crate::arch::x64_interp::run::<_, Interpreted>(&*space, regs, gs);
     }
     ENTER.with(|e| e.set(Some(*regs)));
     // SAFETY: GS is unused by Rust and glibc on x86_64 (thread-local storage

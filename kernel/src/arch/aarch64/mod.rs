@@ -38,6 +38,7 @@ pub mod serial;
 pub mod smp;
 pub mod syscall;
 pub mod timer;
+pub mod x64;
 pub mod xstate;
 
 /// Where the port has not been written yet: stops here.
@@ -55,10 +56,12 @@ pub const NAME: &str = "aarch64";
 /// (GalaRandom), which reads RNDR (`cpu::hw_random`).
 pub const USER_HW_RANDOM: bool = false;
 
-/// Whether a process of PE machine `machine` runs here: ARM64 (x64 and
-/// x86 programs wait for ROADMAP XT's translator).
+/// Whether a process of PE machine `machine` runs here: ARM64, and x64
+/// through the x86-64 interpreter (`x64`; x86 programs wait for ROADMAP
+/// XT step 4).
 pub fn runs_machine(machine: u16) -> bool {
     machine == crate::nt::pe::IMAGE_FILE_MACHINE_ARM64
+        || machine == crate::nt::pe::IMAGE_FILE_MACHINE_AMD64
 }
 
 /// The boot CPU's own state: its per-CPU block (TPIDR_EL1), its

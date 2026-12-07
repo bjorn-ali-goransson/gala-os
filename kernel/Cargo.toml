@@ -52,6 +52,11 @@ noto-sans-mono-bitmap = { version = "0.3.2", default-features = false, features 
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 spin = { version = "0.12.3", default-features = false, features = ["spin_mutex", "once"] }
 
+# The aarch64 kernel runs x64 programs through the same interpreter
+# (ROADMAP XT step 1; ARCHITECTURE "x64 programs on ARM64").
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+x64emu = { path = "x64emu" }
+
 [dev-dependencies]
 # Host unit tests: arch::soft_space's tests map their "physical memory"
 # at a fixed address (the same pinned crate as the `hosted` feature's).

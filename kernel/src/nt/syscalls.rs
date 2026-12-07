@@ -663,7 +663,7 @@ impl Call<'_> {
     /// Argument `i` (0-based), where the architecture's ABI has it
     /// (`abi::syscall_arg`; x64: r10, rdx, r8, r9, then the user stack).
     pub(in crate::nt) fn arg(&self, i: usize) -> Result<u64, NtStatus> {
-        Ok(match super::abi::syscall_arg(self.frame, i) {
+        Ok(match super::abi::syscall_arg(self.process.guest, self.frame, i) {
             ArgSlot::Value(v) => v,
             ArgSlot::Stack(addr) => {
                 self.process.read_u64(addr).map_err(|_| NtStatus::ACCESS_VIOLATION)?
@@ -3797,17 +3797,20 @@ fn nt_create_thread(call: &mut Call<'_>) -> NtStatus {
     if ctx_ptr == 0 || teb_ptr == 0 {
         return NtStatus::INVALID_PARAMETER;
     }
-    let mut ctx = [0u8; super::abi::context::SIZE];
-    if call.process.read(ctx_ptr, &mut ctx).is_err() {
+    // The CONTEXT of the process's ABI (`abi::Guest`).
+    let mut ctx = [0u8; super::abi::MAX_CONTEXT_SIZE];
+    let ctx = &mut ctx[..super::abi::context_size(call.process.guest)];
+    if call.process.read(ctx_ptr, ctx).is_err() {
         return NtStatus::ACCESS_VIOLATION;
     }
-    let (regs, win32_start) = super::abi::thread_start(&ctx);
+    let ctx = &*ctx;
+    let (regs, win32_start) = super::abi::thread_start(call.process.guest, ctx);
     // INITIAL_TEB { OldStackBase, OldStackLimit, StackBase, StackLimit, StackAllocationBase }
     let stack_base = tri!(call.read_u64(teb_ptr + 16));
     let stack_limit = tri!(call.read_u64(teb_ptr + 24));
     let stack_bottom = tri!(call.read_u64(teb_ptr + 32));
     let object = if call.process.wow64.is_some() {
-        tri!(create_wow64_thread(call, &ctx, (stack_base, stack_limit, stack_bottom), suspended))
+        tri!(create_wow64_thread(call, ctx, (stack_base, stack_limit, stack_bottom), suspended))
     } else {
         tri!(thread::create(
             &call.process,
@@ -4573,7 +4576,9 @@ pub fn restart_as(process: &Process, number: u32, regs: &UserRegs) -> bool {
     if number != NT_READ_FILE {
         return true;
     }
-    let ArgSlot::Value(handle) = super::abi::saved_arg(regs, 0) else { return false };
+    let ArgSlot::Value(handle) = super::abi::saved_arg(process.guest, regs, 0) else {
+        return false;
+    };
     let entry = process.handles.lock().get(Handle(handle));
     matches!(entry.map(|e| e.object), Some(o) if matches!(&o.body, ObjectBody::Pipe(end) if end.synchronous))
 }

@@ -211,8 +211,8 @@ pub trait Bus {
 /// SYSCALL, at a faulting instruction, after a trap (INT3, single step).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
-    /// SYSCALL: the number in RAX, rip after the instruction; the
-    /// platform's SYSRET puts rip in RCX and RFLAGS in R11.
+    /// SYSCALL: the number in RAX, rip after the instruction, and as the
+    /// instruction leaves them rip in RCX and RFLAGS in R11.
     Syscall,
     /// A processor exception for the program's handler: `vector` with its
     /// error code (#PF's `cr2` the faulting address).

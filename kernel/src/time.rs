@@ -488,13 +488,29 @@ impl fmt::Display for SampleStack {
     }
 }
 
+/// Where the tick found the current thread in its program's code: user
+/// mode's instruction pointer, or on the aarch64 kernel an x64 thread's
+/// rip in the interpreter (which runs in the kernel: `arch::x64`).
+fn user_ip(frame: &TrapFrame) -> Option<u64> {
+    if frame.from_user_mode() {
+        return Some(frame.ip());
+    }
+    #[cfg(emulates_x64)]
+    if let Some(rip) = crate::arch::x64::interpreted() {
+        return Some(rip);
+    }
+    None
+}
+
 fn on_tick(frame: &mut TrapFrame) {
     crate::flight::on_tick(TICK_HZ);
     crate::console::release_overdue();
+    let user = user_ip(frame);
     // A thread that stays in the kernel without blocking (the watchdog);
-    // user mode is progress.
+    // user mode is progress, and so is an x64 thread's code in the
+    // interpreter.
     if let Some((id, idle)) = crate::sched::current_if_running() {
-        if frame.from_user_mode() {
+        if user.is_some() {
             crate::flight::progress(id.as_usize());
         } else if !idle {
             crate::flight::on_kernel_tick(id.as_usize(), frame.ip(), TICK_HZ);
@@ -517,11 +533,11 @@ fn on_tick(frame: &mut TrapFrame) {
             HANG_TEST_DONE.store(true, Ordering::Release);
         }
     }
-    if frame.from_user_mode() {
+    if let Some(ip) = user {
         let cpu = crate::arch::percpu::cpu_index() as usize;
         if let Some((t, rip)) = USER_RIP.get(cpu) {
             t.store(crate::sched::current().as_usize() as u64 + 1, Ordering::Relaxed);
-            rip.store(frame.ip(), Ordering::Relaxed);
+            rip.store(ip, Ordering::Relaxed);
         }
     }
     if crate::arch::percpu::cpu_index() != 0 {

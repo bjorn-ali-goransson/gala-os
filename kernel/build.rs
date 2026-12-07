@@ -21,6 +21,15 @@ fn main() {
     if matches!(std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(), Ok("x86_64" | "wasm32")) {
         println!("cargo:rustc-cfg=guest_x64");
     }
+    // x64 programs beside the native ones, run by the kernel's x86-64
+    // interpreter (ROADMAP XT; ARCHITECTURE "x64 programs on ARM64"): on
+    // aarch64 the guest ABI is a process's (ARM64's or x64's), so the NT
+    // layer's x64 ABI is built there too and chosen per process. The
+    // kernel's only (it implies `metal`).
+    println!("cargo:rustc-check-cfg=cfg(emulates_x64)");
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") && !hosted && !web {
+        println!("cargo:rustc-cfg=emulates_x64");
+    }
     if hosted || web {
         println!("cargo:rustc-cfg=host_std");
     } else {

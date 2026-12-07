@@ -22,7 +22,7 @@ use super::paging::{
 };
 use crate::mm::PAGE_SIZE;
 use crate::mm::frame::Frame;
-use crate::mm::heap::TryVec;
+use crate::mm::heap::{KArc, TryVec};
 use crate::mm::paging::{MapError, Mapper, PageFlags};
 use crate::sync::IrqMutex;
 
@@ -45,15 +45,30 @@ pub type SharedUserSpace = crate::mm::heap::KArc<SpaceLock>;
 /// changes made under it: CPUs that may cache the old translations are
 /// flushed (TLB shootdown), then the frames those changes unmapped are
 /// freed. Threads of the space may run on other CPUs meanwhile.
-pub struct SpaceLock(IrqMutex<UserSpace>);
+pub struct SpaceLock {
+    space: IrqMutex<UserSpace>,
+    /// The space's generation (`UserSpace::generation`), read without
+    /// the lock.
+    generation: KArc<AtomicU64>,
+}
 
 impl SpaceLock {
     pub fn new(space: UserSpace) -> Self {
-        SpaceLock(IrqMutex::new(space))
+        let generation = space.generation.clone();
+        SpaceLock { space: IrqMutex::new(space), generation }
     }
 
     pub fn lock(&self) -> SpaceGuard<'_> {
-        SpaceGuard { guard: Some(self.0.lock()) }
+        SpaceGuard { guard: Some(self.space.lock()) }
+    }
+
+    /// Moves with every change to a page that was mapped (each
+    /// `invalidate`): what the x86-64 interpreter's software
+    /// translations of this space are valid for (`arch::x64_interp`, the
+    /// aarch64 kernel's x64 processes).
+    #[cfg_attr(not(emulates_x64), allow(dead_code))]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 }
 
@@ -108,6 +123,11 @@ pub struct UserSpace {
     /// (`invalidate_user_page` under the lock, with interrupts off: one
     /// CPU per hold).
     changed_on: Option<u32>,
+    /// Moves at every change to a mapped page (`invalidate`), before the
+    /// frames it unmapped are freed (`SpaceGuard`'s drop): software
+    /// translations of the space (the x86-64 interpreter's) made before
+    /// it are stale.
+    generation: KArc<AtomicU64>,
 }
 
 /// A kernel-owned page that is also mapped into user address spaces
@@ -165,6 +185,7 @@ impl UserSpace {
     /// the CPUs with the space loaded must be flushed when the lock goes.
     fn invalidate(&mut self, virt: u64) {
         invalidate_user_page(virt);
+        self.generation.fetch_add(1, Ordering::Release);
         self.dirty = true;
         self.changed_on = Some(crate::arch::percpu::cpu_index());
     }
@@ -295,7 +316,15 @@ impl UserSpace {
 
     pub fn new() -> Result<Self, PagingError> {
         let mapper = user_mapper()?;
-        Ok(Self { mapper, dirty: false, freed: alloc::vec::Vec::new(), changed_on: None })
+        let generation = KArc::try_new(AtomicU64::new(0))
+            .map_err(|_| PagingError::Map(MapError::OutOfMemory))?;
+        Ok(Self {
+            mapper,
+            dirty: false,
+            freed: alloc::vec::Vec::new(),
+            changed_on: None,
+            generation,
+        })
     }
 
     pub fn root(&self) -> u64 {
@@ -491,6 +520,16 @@ impl UserSpace {
         }
         self.invalidate(from);
         Ok(true)
+    }
+
+    /// The page at `virt` as the x86-64 interpreter reaches it: the
+    /// address of its frame's bytes in the HHDM, and its flags (as
+    /// `SoftSpace::host_page`; a page in the page file is not there).
+    #[cfg_attr(not(emulates_x64), allow(dead_code))]
+    pub fn host_page(&mut self, virt: u64) -> Option<(usize, PageFlags)> {
+        let t = self.mapper.translate(virt / PAGE_SIZE * PAGE_SIZE)?;
+        let frame = Frame::containing(t.phys);
+        Some((hhdm_ptr(frame.start()) as usize, t.flags))
     }
 
     /// The frame mapped at `virt` and whether it is borrowed.

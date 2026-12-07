@@ -555,6 +555,17 @@ pub fn user_bases() -> (u64, u64) {
     })
 }
 
+/// The current thread's user address space; None for a kernel thread
+/// (the aarch64 kernel's x64 interpreter reaches a program's memory
+/// through it: `arch::aarch64::x64`).
+#[cfg_attr(not(emulates_x64), allow(dead_code))]
+pub fn current_user_space() -> Option<SharedUserSpace> {
+    with(|s| {
+        let id = s.current();
+        s.thread(id).user.as_ref().map(|u| u.space.clone())
+    })
+}
+
 /// Makes the current user thread one that runs 32-bit code (WOW64), with
 /// its 32-bit TEB at `teb32` (below 4 GiB) as FS from this return to user
 /// mode on (ARCHITECTURE "Plan: WOW64"). False for a kernel thread or an

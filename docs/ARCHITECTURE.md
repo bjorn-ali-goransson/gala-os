@@ -163,8 +163,12 @@ KUSER_SHARED_DATA's processor fields, the registry's processor
 identity, the crash report's registers) and `lx::machine` (x86_64:
 argument registers, restart, start registers, AT_PLATFORM/AT_HWCAP, the
 signal frame; the system call table is `lx/syscalls.rs`). Their aarch64
-counterparts are stubs (`nt/abi/arm64.rs`, `lx/machine/aarch64.rs`,
-`lx/syscalls_aarch64.rs`).
+counterparts are `nt/abi/arm64`, `lx/machine/aarch64.rs` and
+`lx/syscalls_aarch64.rs`. The NT layer reaches its ABI through
+`nt::abi`'s facade, per process (`abi::Guest`, `Process::guest`, fixed
+at creation from the image's machine): the architecture's own
+(`native`), or on the aarch64 kernel x64's for an x64 process ("x64
+programs on ARM64").
 
 By nature x86-64 only: gala-um's host side (`hosted`, a Linux x86-64
 process's signal contexts; `compile_error!` elsewhere). WOW64's NT part
@@ -265,12 +269,13 @@ faults, its exit).
   TLS base. Invariant: every return to EL0 goes through
   `syscall::for_user` (EL0t, the condition flags only, and an NT
   thread's x18 its TEB), whatever set the registers: NtContinue's
-  CONTEXT, an exception handler, the hook. A process's image must be
-  the architecture's machine (`arch::runs_machine`: ARM64 here; x64 and
-  x86 wait for XT): the program's own (`PeImage::parse`) and a process
-  made from an image section (`process::spawn`, `ImageInfo::machine`:
+  CONTEXT, an exception handler, the hook. A process's image must be a
+  machine the architecture runs (`arch::runs_machine`: ARM64, and x64
+  through the interpreter, "x64 programs on ARM64" below; x86 waits for
+  XT step 4): the program's own (`PeImage::parse`) and a process made
+  from an image section (`process::spawn`, `ImageInfo::machine`:
   STATUS_INVALID_IMAGE_FORMAT, logged `its image is for machine ...`),
-  so x64 code is never jumped into. Invariant: a thread's saved
+  so x64 code is never jumped into at EL0. Invariant: a thread's saved
   registers while it is in a system call (`thread::set_in_syscall`) are
   those it made the call with, arguments included: ARM64's result
   register is x0, its first argument, so the registers it returns with
@@ -594,6 +599,90 @@ boot's, a burst of more than the pool's 4) waits tens of milliseconds
 for a new Worker; no processors to pin a thread to (the processor
 number does not follow the affinity).
 
+## x64 programs on ARM64
+
+ROADMAP XT step 1: on the aarch64 kernel an x64 Windows program runs
+beside ARM64 ones, its code run by the x86-64 interpreter (the next
+section) in the kernel, as Windows on ARM runs one through its own
+emulator. The NT layer is the same; only the ABI it speaks to the
+process changes.
+
+- **The machine** (`arch::runs_machine`: ARM64 and AMD64 on aarch64).
+  `abi::Guest::of_machine` makes an AMD64 image's process `Guest::X64`
+  (`Process::guest`, fixed at creation; `Native` otherwise, x86 is
+  refused). The `process ... starting at` line says `x64 in the
+  interpreter`, the `process start` event `"machine":"x64"`.
+- **The per-process ABI** (`nt::abi`, as WOW64 has a per-process x86
+  ABI): the facade's functions take the guest (`syscall_arg`,
+  `saved_arg`, `call_regs`, `thread_start`, `context_size`) or read it
+  from the process or the call (`stub_return_address`,
+  `ldr_thunk_regs`, the CONTEXT services, APC delivery,
+  `GalaUnhandledException`, the crash report's registers through
+  `Note::guest`), and call `native` (ARM64's) or `x64`. The x64 module
+  is the x86-64 kernel's own code, built over `arch::x64_frames`'
+  types; what it takes from the platform goes through `abi::x64::host`
+  (identity on `guest_x64`; on aarch64 conversions from and to the
+  carrier below). User exceptions go through one handler generic over
+  `abi::UserTrap` (`process::on_user_exception`): the platform's trap
+  frame, and the interpreter's x86-64 one for an x64 thread. Built on
+  aarch64 only (`emulates_x64`, `kernel/build.rs`; it implies `metal`).
+- **The carrier**: between the interpreter and the NT layer, whose
+  platform types are aarch64's, an x64 thread's registers ride in
+  aarch64's `UserRegs` (`arch::x64::{to,from}_carrier`): x0-x15 hold
+  rax..r15 in CONTEXT order, sp rsp, pc rip, pstate rflags, so the
+  neutral accessors (instruction and stack pointer, the system call
+  result in x0 = rax, the flags) mean what they say and saved, parked
+  and continued registers need nothing new. Its x87/SSE state (an
+  FXSAVE image, 512 bytes) rides in the thread's V0-V31
+  (`xstate_{to,from}_carrier`): the kernel is soft-float, so those
+  registers are the thread's alone and the context switch keeps them.
+  `xstate_enabled` is x87 and SSE (the interpreter's profile), so an
+  x64 CONTEXT here has no XSTATE area.
+- **The interpreter on metal** (`arch::aarch64::x64`): `thread_entry`
+  enters an x64 process's thread through `platform::x64::enter`, which
+  runs `x64_interp::run::<SpaceLock, Metal>` in EL1 on the thread's own
+  kernel stack, interrupts on, its TEB the user GS base. It never enters
+  EL0. Memory goes through the process's page tables in software
+  (`UserSpace::host_page`: the frame through the HHDM and the page's
+  flags), a 256-entry software TLB checked against the space's
+  generation (`UserSpace::invalidate` bumps it), so PAN and the MMU's
+  own translation play no part; a missing or forbidden page is the
+  interpreter's #PF with its address, which the NT layer resolves
+  (demand paging, guard pages, copy-on-write: the instruction is run
+  again) or delivers. SYSCALL (rcx = the next rip, r11 = rflags, as the
+  SDM says) is dispatched as an ARM64 thread's `svc` is, its arguments
+  read by the x64 ABI (r10, rdx, r8, r9, then the stack), and returns
+  through the user-return hook; so does an exception (through the
+  registered handler, `set_exception_handler`) and every budget of
+  20,000 instructions (APCs, suspension, termination wait at most that
+  long). The tick preempts the interpreter as it does any kernel code.
+  Invariant: the interpreter holds no reference to the address space
+  of its own (it borrows the scheduler record's, which `sched::reap`
+  drops after the thread's last switch): a thread ends inside a system
+  call and its frames are never unwound.
+- **Where its DLLs are**: `C:\Windows\SysX8664` (gala's own name, after
+  IMAGE_FILE_MACHINE_AMD64, in the pattern of SysWOW64; no claim that
+  Windows has it). The kernel maps the x64 ntdll from there into an x64
+  process (`ntdll::get_for`, `PATH_X64`, checked to be an AMD64 image).
+- **CPUID, KUSER, TEB**: CPUID is the interpreter's profile; the TEB is
+  x64's (GS); KUSER_SHARED_DATA is the machine's (ARM64's processor
+  fields), shared by every process.
+- **Observability**: the interpreter's work is counted per process
+  (`Process::x64emu`, through `set_account`), printed when it ends:
+  `x64emu: <name> (pid N): N instructions in T ms (M/s); S system
+  calls, E exceptions (page faults included), U unimplemented; TLB
+  misses in L lookups`. An unimplemented instruction leaves its ledger
+  row and warn line (the next section). The tick counts an interpreted
+  thread's code as user progress (the watchdog) and keeps its rip
+  (`arch::x64::interpreted`, `time::user_ip`), so the state dump's
+  `in user mode at` names where an x64 thread is.
+- **Limits**: a kernel handover refuses a process with x64 threads
+  (`runs x64 code in the interpreter`); `imports=` arms no traps in an
+  x64 process; the x64 system DLLs other than ntdll are found through
+  ntdll's search, which does not know SysX8664 yet (ROADMAP XT).
+- **Tests**: the `arm_x64_<name>` twins of x64 scenarios
+  (`ARM64_X64_TWINS` in xtask, a ratchet; WORKFLOW "ARM64 twins").
+
 ## The x86-64 interpreter
 
 ROADMAP WA milestone 2 and XT step 1: a program's x86-64 code run in
@@ -674,8 +763,11 @@ are never disassembled.
   (leaf 7 is beyond the highest leaf). A bit is added with its
   instructions.
 - **The platform glue** `kernel/src/arch/x64_interp.rs` (`guest_x64`
-  with `host_std`: gala-um and the web platform): `run::<Mirror, Host>(space, regs, gs_base) -> !` keeps a thread
-  in `x64emu::run` with a budget of 100,000 instructions, and hands each
+  with `host_std`: gala-um and the web platform; and the aarch64
+  kernel's x64 processes, `emulates_x64`, the previous section):
+  `run::<S: GuestSpace, H: Host>(space, regs, gs_base) -> !` keeps a
+  thread in `x64emu::run` with the host's budget (100,000 instructions
+  on the host platforms), and hands each
   exit to the platform's `Host` (`syscall`, `exception`, `interrupted`,
   each returning the registers the thread resumes with after the
   user-return hook; `take_interrupt` between budgets). Memory is read

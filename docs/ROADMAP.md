@@ -233,10 +233,10 @@ has a section under "Open items".
 | LX | Linux personality | in progress | seams 2, 3, 6 and milestone 1 done, seam 4's Linux side (links, case-sensitive directories, modes kept); static busybox runs (milestone 2), TCP sockets, threads, futex, epoll; file mappings, glibc's dynamic programs (LD step 1); seam 5's first core object, AF_UNIX sockets, and memfd (LD step 2) |
 | CT | Linux containers: Podman and Docker on Linux, reached from Windows | in progress | the WSL facade's core (`wsl`, `wsl_terminal`); next the Linux side first: rootless Podman, then cgroups, networking, rootful Podman and Docker Engine, nesting, then Kubernetes (k3s, kind); then Docker's Windows CLI over a relayed `\\.\pipe\docker_engine` and Podman for Windows; Docker Desktop in "Later" |
 | LD | Desktop Linux applications | in progress | step 1: dynamically linked glibc programs run through ld.so (`lx_dyn`); step 2: memfd and AF_UNIX sockets with SCM_RIGHTS (`lx_memfd`, `lx_unix`), the Wayland wire format (`wl_abi`) and the first in-kernel Wayland server (wl_compositor, wl_shm, xdg_wm_base, wl_output; toplevels as desktop windows: `lx_wl`), wl_seat input and window control (`lx_wl_input`), weston-simple-shm (`lx_simple_shm`), popups (`lx_wl_popup`); step 3: the first GTK program, its window drawn and clicked (`lx_gtk`, GTK 3 on a Linux root of Ubuntu's packages); step 5: X11 programs through rootless Xwayland, gala its window manager, xterm on a pty (`lx_xterm`), GTK under X11 (`lx_gtk_x11`); step 6's first part: a distribution's desktop in one window (`lx_xdesktop`); step 7: Linux distributions in the start menu (`linux_menu`); step 9: GIMP 3.2 in batch mode, its saved file Ubuntu 26.04's byte for byte (`lx_gimp_batch`; System V shared memory: `lx_shm`; sysinfo: `lx_sysinfo`), and on the desktop: its window, in.png opened, Colors > Invert and File > Export, the exported file Ubuntu 26.04's byte for byte (`lx_gimp`); next: all of GIMP's plug-ins |
-| AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 186 x64 scenarios run on it as ARM64 twins; state dumps at a timeout; Linux programs run on aarch64 too (50 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: a real ARM64 machine |
+| AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 186 x64 scenarios run on it as ARM64 twins, 18 more as x64 code in the interpreter (`arm_x64_*`, XT); state dumps at a timeout; Linux programs run on aarch64 too (50 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: a real ARM64 machine |
 | VM | Virtual machines on gala | later | wanted, not scheduled (the owner); step 1: QEMU's emulation (TCG) as an ordinary program, a small Linux guest booted inside gala; step 2: gala as the hypervisor (VT-x/AMD-V, ARM's EL2) behind Linux's `/dev/kvm`, then the Windows Hypervisor Platform (`WinHvPlatform.dll`) |
 | WA | gala in a web browser: a WebAssembly backend | in progress | milestones 1 and 3 done (the NT layer and desktop built for WebAssembly, in Node and a browser page; gala's test programs in Node in CI); 2 and 4 under way (the x86-64 interpreter; GUI programs on the canvas, started from the desktop); 5 done on its branch: the page at gala-os.com/try/, live once merged and its bundle published |
-| XT | 64-bit Windows programs on ARM64 | planned | dynamic binary translation of x64 code, then 32-bit x86 (WOW64 on ARM; Office's x86 installer); after WA, whose interpreter is its step 1 |
+| XT | 64-bit Windows programs on ARM64 | in progress | x64 programs run on the aarch64 kernel in WA's interpreter (18 `arm_x64_*` twins; x64 DLL loading next); then dynamic binary translation of x64 code, then 32-bit x86 (WOW64 on ARM; Office's x86 installer) |
 | AN | Android applications | planned | binder, ART, SwiftShader graphics; x86_64 images first |
 
 ### Desktop, sessions and remote access
@@ -6662,12 +6662,25 @@ since most Windows programs ship for x64 only), through dynamic binary
 translation as Windows' own Prism does: x64 code translated to ARM64
 when it first runs, and cached. After AR runs native programs.
 
+**Done so far** (step 1's start): an x64 program runs on the aarch64
+kernel beside ARM64 ones, its code in the x86-64 interpreter in the
+kernel (`kernel/x64emu`, built for item WA), the NT layer's ABI chosen
+per process (`abi::Guest`), its x64 ntdll from `C:\Windows\SysX8664`
+(ARCHITECTURE "x64 programs on ARM64"). 18 x64 scenarios pass as
+`arm_x64_*` twins (`ARM64_X64_TWINS`, a ratchet: hello, crash, threads,
+waits, files, sections, copy-on-write, images, the ledger, SMP...). The
+interpreter reaches about 0.12 M instructions/s there under TCG (a
+debug kernel; 2-6 M/s in gala-um's debug build on the host).
+
 **Next**:
-1. An interpreter of user-mode x86-64 for correctness first (the x86-64
-   manuals and Arm's Architecture Reference Manual as the sources); its
-   tests are the existing x64 test programs. Built first for item WA
-   (its milestone 2, under way: `kernel/x64emu`, ARCHITECTURE "The
-   x86-64 interpreter"), then run on ARM64.
+1. The rest of the interpreter step, on ARM64: x64 DLLs found where an
+   x64 process looks for them (the x64 ntdll's search knows only
+   System32, so kernel32 and every program importing it fail with
+   `missing dll`), and ntdll's own path, which Windows on ARM reports
+   as System32's for an x64 process (an ARM64X image: startup_test,
+   exception_test, context_test, sync_test and apc_test look for it
+   there) -- both settled by step 3's boundary or a stopgap named as
+   one; then the twins of the programs that import DLLs.
 2. A block-at-a-time JIT to ARM64 with a translation cache, lazy flags,
    x87/SSE on NEON, self-modifying code caught through write protection,
    and x64's strong memory ordering kept on ARM64's weaker one (the

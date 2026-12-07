@@ -19,7 +19,7 @@ pub const USER_SS: u16 = 0x28 | 3;
 pub const USER_CS: u16 = 0x30 | 3;
 
 /// RFLAGS user mode runs with at the least: IF and the reserved bit 1.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // the interpreter's (ROADMAP WA milestone 2)
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))] // the x86-64 kernel's
 pub(in crate::arch) const USER_RFLAGS: u64 = 0x202;
 
 pub const VECTOR_NMI: u8 = 2;
@@ -170,7 +170,7 @@ pub struct UserRegs {
 }
 
 /// RFLAGS bits user mode may choose: CF, PF, AF, ZF, SF, DF, OF.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // the interpreter's (ROADMAP WA milestone 2)
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))] // the x86-64 kernel's
 pub(in crate::arch) const USER_SETTABLE_FLAGS: u64 = 0xcd5;
 const RSP_INDEX: usize = Gpr::Rsp as usize;
 
@@ -289,7 +289,7 @@ pub(in crate::arch) fn trap_regs(f: &TrapFrame) -> UserRegs {
 
 /// Writes `r` back into an interrupt frame from user mode (IRETQ then
 /// returns with it; only user-settable flags are taken).
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // the interpreter's (ROADMAP WA milestone 2)
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))] // the x86-64 kernel's
 pub(in crate::arch) fn set_trap_regs(f: &mut TrapFrame, r: &UserRegs) {
     let g = &r.gpr;
     (f.rax, f.rcx, f.rdx, f.rbx, f.rsp, f.rbp, f.rsi, f.rdi) =
@@ -541,6 +541,7 @@ impl TrapFrame {
     }
 
     /// The frame pointer and stack pointer a kernel backtrace starts from.
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))] // x86-64's and wasm32's kernel frames
     pub(in crate::arch) fn frame_pointers(&self) -> (u64, u64) {
         (self.rbp, self.rsp)
     }
@@ -626,7 +627,7 @@ pub mod xstate {
     pub const MAX_SIZE: usize = 2688;
 
     const MXCSR: usize = 24;
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // the interpreter's (ROADMAP WA milestone 2)
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))] // the x86-64 kernel's
     const MXCSR_MASK: usize = 28;
     const XSTATE_BV: usize = LEGACY_SIZE;
     const XCOMP_BV: usize = LEGACY_SIZE + 8;
@@ -764,7 +765,7 @@ pub mod xstate {
     }
 
     /// MXCSR bits the CPU supports (FXSAVE's MXCSR_MASK; 0 means the default).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // the interpreter's (ROADMAP WA milestone 2)
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))] // the x86-64 kernel's
     pub(in crate::arch) fn mxcsr_mask(state: &XState) -> u32 {
         match u32::from_le_bytes(state.0[MXCSR_MASK..MXCSR_MASK + 4].try_into().unwrap_or([0; 4])) {
             0 => 0xffbf,

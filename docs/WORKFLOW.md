@@ -2478,6 +2478,17 @@ its program through LdrInitializeThunk (`arm_startup_test`).
   they ship as files, `user/bin/<program>.exe`, plus
   `USER_PROGRAMS_ARM64`). An image refuses another x64 executable from
   user/bin (xtask's error says so): an ARM64 machine cannot run it.
+- An x64 scenario runs as x64 code on the aarch64 kernel (the
+  interpreter, ARCHITECTURE "x64 programs on ARM64") by naming it in
+  `ARM64_X64_TWINS`: its twin `arm_x64_<name>` has the same command
+  line, expected lines and files, the aarch64 kernel, the program's x64
+  build as it is (`x64_twin_programs`), and gala's x64 DLLs bound for
+  `Windows/System32` moved to `Windows/SysX8664`
+  (`X64_ON_ARM64_SYSTEM_DIR`, `extra_modules`). It also expects the
+  process's `x64emu: <program> (pid ` line, which carries the
+  instruction rate (M/s) to read. `plan_vms` never batches such an image
+  with another kind (`machine_of`). A ratchet: a scenario is added as it
+  passes, and one left out for a reason says so beside the list.
 - The per-name lists (NET_SCENARIOS, HOST_PAGE_SCENARIOS, SSH_PORT_22,
   SLOW_SCENARIOS' run-time budget, `onecpu_*`'s single CPU) look a twin
   up by its x64 scenario (`twin_base`); a new list keyed by scenario

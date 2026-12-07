@@ -106,7 +106,13 @@ fn step<B: Bus>(c: &mut Cpu, bus: &mut B) -> R<u64> {
         }
         Step::Stay => {}
         Step::Syscall => {
+            // SYSCALL keeps the return address in rcx and the flags in r11
+            // (SDM Vol. 2B, SYSCALL), which the platform's system call
+            // reads as the processor's (a Windows thread's context in a
+            // system call has them so).
             c.rip = next;
+            c.gpr[crate::cpu::RCX] = next;
+            c.gpr[11] = c.rflags();
             return Err(Exit::Syscall);
         }
     }

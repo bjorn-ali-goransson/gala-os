@@ -240,7 +240,7 @@ pub(super) fn from_svc(frame: &mut super::interrupts::TrapFrame) {
     frame.set_user_regs(for_user(regs));
 }
 
-fn dispatch(personality: Personality, call: &mut SyscallFrame) {
+pub(super) fn dispatch(personality: Personality, call: &mut SyscallFrame) {
     if let Err(NoDispatcher(p)) = DISPATCHERS.dispatch(personality, call) {
         crate::warn!(
             "syscall: no dispatcher for personality {p}: system call {:#x} from pc {:#x} \

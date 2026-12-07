@@ -26,6 +26,11 @@ pub use crate::arch::paging::{PagingError, UserFault};
 #[cfg(metal)]
 pub use crate::arch::paging::{SharedPage, SharedUserSpace, SpaceLock, UserSpace};
 pub use crate::arch::syscall::{Gpr, SyscallFrame, UserRegs};
+/// The aarch64 kernel's x64 threads (`arch::x64`: the interpreter's
+/// entry, the carrier of their registers, its exception and accounting
+/// sinks; ROADMAP XT).
+#[cfg(emulates_x64)]
+pub use crate::arch::x64;
 /// The XSAVE layout (components, sizes) and the state as a value.
 pub use crate::arch::xstate::{self, XState};
 /// Whether a process of a PE machine runs on this architecture.

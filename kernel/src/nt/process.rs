@@ -141,6 +141,15 @@ pub struct Process {
     /// A 32-bit (x86) process's WOW64 state (`nt::wow64`); None for a
     /// 64-bit one.
     pub wow64: Option<super::wow64::Wow64Process>,
+    /// The ABI its code runs under, from its image's machine: the
+    /// architecture's own, or on the aarch64 kernel x64's, run by the
+    /// x86-64 interpreter (`abi::Guest`; ARCHITECTURE "x64 programs on
+    /// ARM64").
+    pub guest: super::abi::Guest,
+    /// What the interpreter did for an x64 process (its `x64emu:` line
+    /// when it ends).
+    #[cfg(emulates_x64)]
+    pub x64emu: crate::arch::x64_interp::Counters,
 }
 
 impl core::ops::Deref for Process {
@@ -940,7 +949,8 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
         return Err(LoadError::Pe(PeError::UnsupportedMachine(info.machine)));
     }
     // Binding imports is the user-mode loader's job (ntdll), as on Windows.
-    if info.has_imports && !info.x86 && super::ntdll::get().is_none() {
+    let guest = super::abi::Guest::of_machine(info.machine);
+    if info.has_imports && !info.x86 && super::ntdll::get_for(guest).is_none() {
         return Err(LoadError::ImportsNotSupported);
     }
     // A 32-bit program runs through WOW64 (nt::wow64); its imports are
@@ -1158,6 +1168,9 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
         // A PE image: the NT personality (an ELF loader would choose Linux).
         personality: Personality::Nt,
         wow64,
+        guest,
+        #[cfg(emulates_x64)]
+        x64emu: crate::arch::x64_interp::Counters::new(),
     })?;
     prune();
     PROCESSES.lock().try_push(process.clone())?;
@@ -1203,7 +1216,8 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
     // Main thread: starts at the entry point with the PEB as its argument,
     // as if called (`abi::call_regs`); with an ntdll, at its
     // LdrInitializeThunk with that as the context.
-    let start = super::abi::call_regs(base + u64::from(info.entry_rva), peb_addr, stack_top);
+    let start =
+        super::abi::call_regs(process.guest, base + u64::from(info.entry_rva), peb_addr, stack_top);
     let started = through_ntdll(&process, &start, stack_top).and_then(|regs| {
         thread::create(
             &process,
@@ -1237,9 +1251,13 @@ pub fn announce_start(process: &Process, rip: u64, command_line: &str) {
     };
     crate::events::note_process(id, command_line);
     set_command_line(process, command_line);
-    let native = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
-    let (machine, wow64) =
-        if process.wow64.is_some() { ("x86", ", 32-bit x86 (WOW64)") } else { (native, "") };
+    let (machine, wow64) = if process.wow64.is_some() {
+        ("x86", ", 32-bit x86 (WOW64)")
+    } else if process.guest != super::abi::Guest::Native {
+        (process.guest.name(), ", x64 in the interpreter")
+    } else {
+        (process.guest.name(), "")
+    };
     // An elevated primary token (an administrator's full token: SYSTEM's,
     // or what ShellExecute's "runas" starts) is named on the line.
     let elevated = process.elevated();
@@ -1457,6 +1475,9 @@ pub fn create_bare(bare: Bare) -> Result<KArc<Process>, LoadError> {
         ui: super::winsta::Connection::new(),
         personality: bare.personality,
         wow64: None,
+        guest: super::abi::Guest::Native,
+        #[cfg(emulates_x64)]
+        x64emu: crate::arch::x64_interp::Counters::new(),
     })?;
     prune();
     PROCESSES.lock().try_push(process.clone())?;
@@ -1478,7 +1499,7 @@ fn through_ntdll(
     start: &UserRegs,
     stack_top: u64,
 ) -> Result<UserRegs, NtStatus> {
-    let Some(ntdll) = super::ntdll::get() else { return Ok(*start) };
+    let Some(ntdll) = super::ntdll::get_for(process.guest) else { return Ok(*start) };
     let view = super::section::map_view(
         process,
         &ntdll.section,
@@ -1568,6 +1589,13 @@ pub fn finish(process: &KArc<Process>, last_status: NtStatus) {
     // times a program by on Windows (`cargo xtask compare` sets them side
     // by side).
     let lived_ms = process.exit_time.lock().saturating_sub(process.create_time) / 10_000;
+    // An x64 process on the aarch64 kernel: what the interpreter did for
+    // it (instructions and their rate, system calls, exceptions,
+    // unimplemented instructions, the software TLB's misses).
+    #[cfg(emulates_x64)]
+    if process.guest == super::abi::Guest::X64 {
+        process.x64emu.report(format_args!("{} (pid {})", process.name_now(), process.id));
+    }
     info!(
         "process {} (pid {}) exited with status {:#010x} after {} ms",
         process.name_now(),
@@ -1654,8 +1682,10 @@ fn release_space(process: &KArc<Process>) {
 }
 
 /// User-mode CPU exceptions: resolved (demand paging, guard pages, COW),
-/// delivered to the process's exception dispatcher, or fatal.
-fn on_user_exception(frame: &mut TrapFrame, cr2: Option<u64>) {
+/// delivered to the process's exception dispatcher, or fatal. The
+/// platform's, and on the aarch64 kernel an x64 thread's from the
+/// interpreter (`abi::UserTrap`).
+fn on_user_exception<T: super::abi::UserTrap>(frame: &mut T, cr2: Option<u64>) {
     let vector = frame.vector();
     crate::events::emit(
         crate::events::Category::Fault,
@@ -1691,7 +1721,7 @@ fn on_user_exception(frame: &mut TrapFrame, cr2: Option<u64>) {
         // repairing the register (nt::traceimports). Before the fault is
         // resolved, because the trap page is reserved on purpose:
         // resolving it could only deny it.
-        if super::traceimports::resolve(&process, frame, addr, kind == AccessKind::Execute) {
+        if frame.trace_imports(&process, addr, kind == AccessKind::Execute) {
             return;
         }
         let started = platform::monotonic_ns();
@@ -1700,12 +1730,12 @@ fn on_user_exception(frame: &mut TrapFrame, cr2: Option<u64>) {
         match resolved {
             vm::Fault::Resolved => return, // retry the instruction
             vm::Fault::Raise(status) => {
-                if !super::abi::deliver_to_user(&process, frame, status, cr2) {
-                    super::abi::keep_note(&process, frame, status, frame.ip(), cr2);
+                if !frame.deliver(&process, status, cr2) {
+                    frame.keep_note(&process, status, cr2);
                     warn!(
                         "user exception: {:#x} at {} {:#x} (cr2 {addr:#x})",
                         status.0,
-                        platform::IP_NAME,
+                        frame.ip_name(),
                         frame.ip()
                     );
                     terminate_current(status);
@@ -1727,12 +1757,12 @@ fn on_user_exception(frame: &mut TrapFrame, cr2: Option<u64>) {
             // where and the log the code.
             let status = NtStatus::STACK_BUFFER_OVERRUN;
             if let Some(process) = current() {
-                super::abi::keep_note(&process, frame, status, frame.ip(), None);
+                frame.keep_note(&process, status, None);
             }
             warn!(
                 "user exception: fast fail (code {}) at {} {:#x}: the process ends, no handler runs",
                 frame.fast_fail_code(),
-                platform::IP_NAME,
+                frame.ip_name(),
                 frame.ip()
             );
             terminate_current(status);
@@ -1741,17 +1771,17 @@ fn on_user_exception(frame: &mut TrapFrame, cr2: Option<u64>) {
         TrapKind::PageFault | TrapKind::Other => NtStatus::ACCESS_VIOLATION,
     };
     if let Some(process) = current()
-        && super::abi::deliver_to_user(&process, frame, status, cr2)
+        && frame.deliver(&process, status, cr2)
     {
         return;
     }
     if let Some(process) = current() {
-        super::abi::keep_note(&process, frame, status, frame.ip(), cr2);
+        frame.keep_note(&process, status, cr2);
     }
     warn!(
         "user exception: {} at {} {:#x} (cr2 {:#x}, error {:#x})",
-        platform::exception_name(vector),
-        platform::IP_NAME,
+        frame.exception_name(),
+        frame.ip_name(),
         frame.ip(),
         cr2.unwrap_or(0),
         frame.error_code()
@@ -1761,8 +1791,26 @@ fn on_user_exception(frame: &mut TrapFrame, cr2: Option<u64>) {
 }
 
 pub fn init() {
-    platform::set_user_exception_handler(on_user_exception);
+    platform::set_user_exception_handler(on_user_exception::<TrapFrame>);
+    // An x64 thread's exceptions and its interpreter's work, on the
+    // aarch64 kernel (`platform::x64`).
+    #[cfg(emulates_x64)]
+    {
+        platform::x64::set_exception_handler(
+            on_user_exception::<crate::arch::x64_frames::TrapFrame>,
+        );
+        platform::x64::set_account(account_x64);
+    }
     thread::init();
+}
+
+/// Adds the interpreter's work to the current process's counters (its
+/// `x64emu:` line, `finish`).
+#[cfg(emulates_x64)]
+fn account_x64(work: &crate::arch::x64_interp::Work) {
+    if let Some(process) = current() {
+        process.x64emu.add(work);
+    }
 }
 
 /// Opens the executable at Win32 path `path` (`C:\...`) for reading.
@@ -1825,6 +1873,7 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
     let quota = super::quota::new_block(a.id, a.name).map_err(|_| NtStatus::NO_MEMORY)?;
     let mut handles = HandleTable::default();
     handles.attach_quota(quota.clone());
+    let guest = super::abi::Guest::of_machine(a.layout.info.machine);
     let process = KArc::try_new(Process {
         core: Core {
             id: a.id,
@@ -1867,6 +1916,9 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
         // the only one with processes (a second needs a record version).
         personality: Personality::Nt,
         wow64: None,
+        guest,
+        #[cfg(emulates_x64)]
+        x64emu: crate::arch::x64_interp::Counters::new(),
     })
     .map_err(|_| NtStatus::NO_MEMORY)?;
     {

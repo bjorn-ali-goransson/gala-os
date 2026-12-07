@@ -13,7 +13,7 @@ use crate::arch::interrupts::TrapFrame;
 use crate::arch::syscall::{SyscallFrame, UserRegs};
 use crate::personality::{Dispatchers, NO_DISPATCHER_RESULT, NoDispatcher, Personality};
 
-use super::memory::{SharedUserSpace, Unmirrored};
+use super::memory::SharedUserSpace;
 
 /// The system-call dispatchers, one per personality.
 static SYSCALL_HANDLER: Dispatchers = Dispatchers::new();
@@ -131,5 +131,5 @@ pub fn enter_user(regs: &UserRegs) -> ! {
         );
         super::threads::exit();
     };
-    crate::arch::x64_interp::run::<Unmirrored, Interpreted>(&space, regs, gs)
+    crate::arch::x64_interp::run::<_, Interpreted>(&*space, regs, gs)
 }
