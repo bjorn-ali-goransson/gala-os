@@ -119,7 +119,6 @@ pub static _fltused: i32 = 0;
 )]
 #[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
 unsafe extern "system" {
-    fn GalaRecordMissing(name: *const u8, length: usize, what: u32, detail: u64) -> u32;
     fn NtCreateFile(
         handle: *mut usize,
         access: u32,
@@ -201,18 +200,68 @@ const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const UNSUPPORTED: u32 = 2;
 const REACHED: u32 = 9;
 
+// The loader's own two calls, which resolve gala's recorder below.
+#[cfg_attr(
+    target_arch = "x86",
+    link(name = "kernel32", kind = "raw-dylib", import_name_type = "undecorated")
+)]
+#[cfg_attr(not(target_arch = "x86"), link(name = "kernel32", kind = "raw-dylib"))]
+unsafe extern "system" {
+    fn GetModuleHandleA(name: *const u8) -> usize;
+    fn GetProcAddress(module: usize, name: *const u8) -> usize;
+}
+
+/// `GalaRecordMissing`, as `record` calls it.
+type PfnRecordMissing = unsafe extern "system" fn(*const u8, usize, u32, u64) -> u32;
+
+/// gala's recorder, looked up at the first row instead of imported, so
+/// that this same binary also loads on a real Windows -- which is how a
+/// run here is compared with the one Windows gives (WORKFLOW "Comparing
+/// a run with Windows"). On gala the lookup always finds it. 0 is "not
+/// looked up yet" and `RECORDER_ABSENT` "there is no recorder": a
+/// Windows, not a per-call failure, so the rows are dropped there and
+/// what records such a run is the test program's own output.
+static RECORDER: AtomicUsize = AtomicUsize::new(0);
+const RECORDER_ABSENT: usize = usize::MAX;
+
+/// ntdll's name and the recorder's, NUL-terminated for the loader.
+const NTDLL_NAME: &[u8] = b"ntdll.dll ";
+const RECORDER_NAME: &[u8] = b"GalaRecordMissing ";
+
+/// Writes one row, if there is anywhere to write it to.
+fn record(what: &[u8], kind: u32, detail: u64) {
+    let mut found = RECORDER.load(Ordering::Acquire);
+    if found == 0 {
+        // SAFETY: both names are NUL-terminated literals, and the
+        // module handle is one this process already holds.
+        let address = unsafe {
+            let module = GetModuleHandleA(NTDLL_NAME.as_ptr());
+            if module == 0 { 0 } else { GetProcAddress(module, RECORDER_NAME.as_ptr()) }
+        };
+        found = if address == 0 { RECORDER_ABSENT } else { address };
+        RECORDER.store(found, Ordering::Release);
+    }
+    if found == RECORDER_ABSENT {
+        return;
+    }
+    // SAFETY: the address ntdll gave for this very name, called with a
+    // valid buffer the service only reads.
+    unsafe {
+        let write = core::mem::transmute::<usize, PfnRecordMissing>(found);
+        write(what.as_ptr(), what.len(), kind, detail);
+    }
+}
+
 /// A gap: what the layer could not do, and the status or value that says
 /// why.
 fn unsupported(what: &[u8], detail: u64) {
-    // SAFETY: a valid buffer; the service only reads it.
-    unsafe { GalaRecordMissing(what.as_ptr(), what.len(), UNSUPPORTED, detail) };
+    record(what, UNSUPPORTED, detail);
 }
 
 /// An answer the layer gave, which the caller cannot tell from a
 /// measurement of a real driver.
 fn reached(what: &[u8], detail: u64) {
-    // SAFETY: a valid buffer; the service only reads it.
-    unsafe { GalaRecordMissing(what.as_ptr(), what.len(), REACHED, detail) };
+    record(what, REACHED, detail);
 }
 
 // ---------------------------------------------------------------------

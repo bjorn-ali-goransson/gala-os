@@ -728,6 +728,52 @@ imports or anything resolved with GetProcAddress; a function's slot read
 as data is disarmed where it is read, which ends its repeat
 (OBSERVABILITY "Import tracing").
 
+### Comparing a run with Windows
+
+A test program in `user/` is a freestanding Windows .exe, so the same
+binary runs on the machine you are working on. When a failure is inside
+the third-party stack -- DXVK, the Vulkan loader, Mesa's lavapipe -- that
+is the cheapest way to tell a gap of gala's from one of theirs, because
+everything except gala is the same. `d3d11_inline_copy_test` is the
+worked example, and its expected colours are what the host gives.
+
+Three runs answer three different questions. Put the exe in an empty
+directory and run it: that is real Windows, real Direct3D, and whatever
+it prints is the expected result. Copy
+`target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll` and `dxgi.dll` beside it,
+together with the Vulkan loader's `vulkan-1.dll`, Mesa's
+`vulkan_lvp.dll` and `lvp_icd.x86_64.json`, and point the loader at the
+ICD with `VK_DRIVER_FILES=<full path to the json>`: that is the same
+third-party stack gala ships, without gala, and it says whether the
+stack alone does it. Then the boot scenario says what gala adds. DXVK
+writes `<program>_d3d11.log` and `<program>_dxgi.log` beside the
+program in each case, which is what the two are compared through.
+
+gala's Vulkan layer can be added to the host run as well --
+`vk_layer_gala.dll` and its `.json` beside the program, with
+`VK_LAYER_PATH=<that directory>` and
+`VK_INSTANCE_LAYERS=VK_LAYER_GALA_shared_memory` -- because the layer
+and `gala_lock` look gala's ledger up with `GetProcAddress` instead of
+importing it, so the one binary loads in both places. Where there is no
+ledger the rows are dropped, and what records such a run is the
+program's own output.
+
+Two limits are worth knowing before reaching for this:
+
+- Without gala's layer, DXVK refuses to make a shared texture at all,
+  because lavapipe has no `VK_KHR_external_memory_win32`
+  (`Failed to create shared resource` in its log, and `GetSharedHandle`
+  answers `E_INVALIDARG`). Every shared-texture path of DXVK over
+  lavapipe is therefore reachable only where gala's layer provides that
+  extension -- which is also why a fault on one of those paths is not a
+  fault anyone else can have met.
+- With the layer but off gala, the export has no memory type to come
+  from, because the layer's handles come from
+  `\Device\SharedGpuResource` and the host has no such device: DXVK's
+  allocator fails (`Mem types: 0`) and the run dies there. A host run
+  can therefore compare everything up to the first shared allocation,
+  and no further.
+
 ### Network tests
 
 VMs have no network card unless the scenario is in `NET_SCENARIOS`,

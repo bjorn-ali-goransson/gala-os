@@ -1192,6 +1192,46 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
     ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
     ("d3d11_test", "user/bin/d3d11_test.exe", "gala"),
+    // d3d11_inline_copy_test (GPU G2): a copy out of the bound render
+    // target while a render pass is open, including one whose render
+    // target is a keyed-mutex texture shared between two devices --
+    // which is the shape Word's drawing takes. Same stack as
+    // d3d11_test, and the same binary runs on a real Windows, which is
+    // where its expected results come from.
+    ("d3d11_inline_copy_test", "ntdll.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "kernel32.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "msvcrt.dll", "Windows/System32"),
+    // DXVK's CRT is the UCRT, through the api-ms-win-crt-* sets.
+    ("d3d11_inline_copy_test", "ucrtbase.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "user32.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "gdi32.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "advapi32.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "version.dll", "Windows/System32"),
+    // DXVK reads the adapter's devnode properties through setupapi.
+    ("d3d11_inline_copy_test", "setupapi.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "cfgmgr32.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "dxgi.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "shell32.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "shlwapi.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "ole32.dll", "Windows/System32"),
+    (
+        "d3d11_inline_copy_test",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("d3d11_inline_copy_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
+    ("d3d11_inline_copy_test", "user/mesa/lavapipe.regseed", "registry"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("d3d11_inline_copy_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("d3d11_inline_copy_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("d3d11_inline_copy_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
+    ("d3d11_inline_copy_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d3d11_inline_copy_test", "user/bin/d3d11_inline_copy_test.exe", "gala"),
     // d2d1_device_test (GPU G2): Direct2D on the program's own Direct3D
     // 11 device, so it ships d3d11_test's stack (DXVK beside the program,
     // the Vulkan stack in System32) plus gala's d2d1.dll.
@@ -8857,6 +8897,25 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "d3d11_test: presented",
             "xtask: screen ok",
             "d3d11_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // GPU G2: a copy out of the bound render target while the render
+        // pass is still open -- plain, and with the render target a
+        // keyed-mutex texture shared between two devices, which is the
+        // shape Word's drawing takes. The expected colours are the ones
+        // the same binary gives on a real Windows (WORKFLOW "Comparing a
+        // run with Windows").
+        name: "d3d11_inline_copy_test",
+        cmdline: "qemu_exit run=d3d11_inline_copy_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "d3d11_inline_copy_test: open copy gives bgra 192 128 64 255",
+            "d3d11_inline_copy_test: closed copy gives bgra 192 128 64 255",
+            "d3d11_inline_copy_test: opened the shared texture",
+            "d3d11_inline_copy_test: shared copy gives bgra 192 128 64 255",
+            "d3d11_inline_copy_test: ok",
             "exited with status 0x00000000",
         ],
     },
