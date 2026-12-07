@@ -474,6 +474,9 @@ fn drive(run: &mut NodeRun, s: &Scenario, dir: &Path) -> Result {
 /// dumped as a PPM until they match or PIXELS_WAIT passes.
 fn screen(run: &mut NodeRun, s: &Scenario, check: &ScreenCheck, dir: &Path) -> Result {
     let mut at = WebPointer::default();
+    // The frame's flush counts, first and last: a browser page redraws
+    // only when it moves, so it must have moved with the pixels.
+    let mut flushes: Option<(u64, u64)> = None;
     for (n, step) in check.steps.iter().enumerate() {
         if !step.after.is_empty() {
             run.wait_for(step.after).map_err(|e| format!("step {n}: {e}"))?;
@@ -492,7 +495,11 @@ fn screen(run: &mut NodeRun, s: &Scenario, check: &ScreenCheck, dir: &Path) -> R
             let _ = std::fs::remove_file(&ppm);
             let checked = run
                 .ask(&format!("frame {}", ppm.display()), ANSWER_WAIT)
-                .and_then(|_| read_ppm(&ppm))
+                .and_then(|reply| {
+                    let n = frame_flushes(&reply)?;
+                    flushes = Some(flushes.map_or((n, n), |(first, _)| (first, n)));
+                    read_ppm(&ppm)
+                })
                 .and_then(|(w, h, rgb)| check_pixels(w, h, &rgb, step.pixels));
             match checked {
                 Ok(()) => break,
@@ -508,7 +515,21 @@ fn screen(run: &mut NodeRun, s: &Scenario, check: &ScreenCheck, dir: &Path) -> R
         }
         let _ = ppm_to_png(&ppm, &ppm.with_extension("png"));
     }
-    Ok(())
+    match flushes {
+        Some((first, last)) if last <= first => Err(format!(
+            "the frame's flush count stayed at {first} while its pixels changed: a page \
+             would never redraw (the block's flush address is stale?)"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The flush count in a `frame` reply (`frame <w>x<h> flushes <n>`).
+fn frame_flushes(reply: &str) -> Result<u64> {
+    reply
+        .rsplit_once(" flushes ")
+        .and_then(|(_, n)| n.trim().parse().ok())
+        .ok_or_else(|| format!("{reply:?} is not a frame reply"))
 }
 
 /// The scenario's expected lines are in the log, and no thread trapped
@@ -575,5 +596,116 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+/// The files `wasm-serve` serves (and nothing else): the page, its
+/// scripts, the module.
+fn served(path: &str, module: &Path) -> Option<(PathBuf, &'static str)> {
+    let js = root().join("wasm").join("js");
+    Some(match path {
+        "/" | "/index.html" => (js.join("index.html"), "text/html; charset=utf-8"),
+        "/gala.mjs" => (js.join("gala.mjs"), "text/javascript; charset=utf-8"),
+        "/worker.mjs" => (js.join("worker.mjs"), "text/javascript; charset=utf-8"),
+        "/gala_wasm.wasm" => (module.to_path_buf(), "application/wasm"),
+        _ => return None,
+    })
+}
+
+/// Answers one HTTP request: a GET of a `served` file, with the headers
+/// that make the page cross-origin isolated (SharedArrayBuffer, which the
+/// module's shared memory is, needs them).
+fn answer(mut stream: std::net::TcpStream, module: &Path) {
+    let mut request = Vec::new();
+    let mut buf = [0u8; 4096];
+    while !request.windows(4).any(|w| w == b"\r\n\r\n") && request.len() < 65536 {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => request.extend_from_slice(&buf[..n]),
+        }
+    }
+    let request = String::from_utf8_lossy(&request);
+    let mut words = request.split_whitespace();
+    let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+    let path = target.split('?').next().unwrap_or("");
+    let (status, kind, body) = match (method, served(path, module)) {
+        ("GET", Some((file, kind))) => match std::fs::read(&file) {
+            Ok(body) => ("200 OK", kind, body),
+            Err(e) => {
+                ("500 Internal Server Error", "text/plain", format!("{file:?}: {e}\n").into_bytes())
+            }
+        },
+        ("GET", None) => ("404 Not Found", "text/plain", b"not one of the page's files\n".to_vec()),
+        _ => ("405 Method Not Allowed", "text/plain", b"GET only\n".to_vec()),
+    };
+    eprintln!("xtask: wasm-serve: {method} {target}: {status}");
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+         Cross-Origin-Opener-Policy: same-origin\r\n\
+         Cross-Origin-Embedder-Policy: require-corp\r\n\
+         Cross-Origin-Resource-Policy: same-origin\r\n\
+         Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&body));
+}
+
+/// `cargo xtask wasm-serve [--port N] [--check]`: builds the module and
+/// serves the page (wasm/js/index.html) on 127.0.0.1. With `--check`,
+/// loads it in Playwright's Chromium (wasm/js/browser-check.mjs: the
+/// desktop drawn on the canvas, the start menu from the Windows key and
+/// from a click), prints what it measured and stops.
+pub fn serve(args: &[String]) -> Result {
+    let mut port = 8080u16;
+    let mut check = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--port" => {
+                port = it
+                    .next()
+                    .and_then(|p| p.parse().ok())
+                    .ok_or("usage: cargo xtask wasm-serve [--port N] [--check]")?;
+            }
+            "--check" => check = true,
+            other => {
+                return Err(format!("wasm-serve: {other:?} is not an option (--port N, --check)"));
+            }
+        }
+    }
+    let module = build()?;
+    // --check: a free port of the system's choosing.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", if check { 0 } else { port }))
+        .map_err(|e| format!("wasm-serve: 127.0.0.1:{port}: {e}"))?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let url = format!("http://{addr}/");
+    let serving = module.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let module = serving.clone();
+            thread::spawn(move || answer(stream, &module));
+        }
+    });
+    if !check {
+        eprintln!("xtask: wasm-serve: open {url} (Ctrl-C stops)");
+        loop {
+            thread::park();
+        }
+    }
+    let shot = target_dir().join("wasm").join("browser.png");
+    let status = Command::new(node()?)
+        .arg(root().join("wasm").join("js").join("browser-check.mjs"))
+        .arg(&url)
+        .arg(&shot)
+        .status()
+        .map_err(|e| format!("running node: {e}"))?;
+    if status.success() {
+        eprintln!("xtask: wasm-serve: the browser check passed (the page: {})", shot.display());
+        Ok(())
+    } else {
+        Err(format!(
+            "wasm-serve: the browser check failed ({status}); the page: {}",
+            shot.display()
+        ))
     }
 }

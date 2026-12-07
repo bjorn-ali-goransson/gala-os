@@ -56,10 +56,11 @@ pub struct Frame {
     w: u32,
     h: u32,
     pixels: Vec<u32>,
-    /// Areas shown so far (one per redrawn damage rectangle); atomic, as
-    /// the browser's page reads it to know the pixels changed
-    /// (`platform::frame_placed`).
-    flushes: core::sync::atomic::AtomicU64,
+    /// Areas shown so far (one per redrawn damage rectangle); atomic and
+    /// boxed, as the browser's page reads it at its address to know the
+    /// pixels changed (`platform::frame_placed`), which must not move with
+    /// the Frame.
+    flushes: alloc::boxed::Box<core::sync::atomic::AtomicU64>,
 }
 
 impl Drop for Frame {
@@ -79,7 +80,8 @@ impl Frame {
         let mut pixels = Vec::new();
         pixels.try_reserve_exact(n).ok()?;
         pixels.resize(n, 0);
-        Some(Frame { w, h, pixels, flushes: core::sync::atomic::AtomicU64::new(0) })
+        let flushes = crate::mm::heap::try_box(core::sync::atomic::AtomicU64::new(0)).ok()?;
+        Some(Frame { w, h, pixels, flushes })
     }
 
     pub fn size(&self) -> (u32, u32) {

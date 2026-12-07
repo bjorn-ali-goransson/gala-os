@@ -3993,6 +3993,9 @@ commands:
                target/wasm; docs/GALA_WEB.md)
   wasm-test    build it and run its scenarios in Node (wasm::WASM_SCENARIOS):
                wasm-test [filter]; `test --no-wasm` leaves it out of the gate
+  wasm-serve   build it and serve it to a browser on 127.0.0.1 (cross-origin
+               isolated): wasm-serve [--port N] [--check: load it in Playwright's
+               Chromium, check the desktop is drawn, then stop]
   fault-test   run programs in gala-um with failures injected (failpoint=);
                each must end without a panic, abort or hang:
                fault-test [program filter] [--sweep[=frame|net_tx]: fail each heap
@@ -4109,6 +4112,7 @@ fn main() -> ExitCode {
         Some("serve") => serve(release, &args[1..]),
         Some("um-test") => um_test(release),
         Some("wasm") => wasm::build().map(drop),
+        Some("wasm-serve") => wasm::serve(&args[1..]),
         Some("wasm-test") => {
             wasm::wasm_test(args.get(1).filter(|a| !a.starts_with("--")).map(String::as_str))
         }
