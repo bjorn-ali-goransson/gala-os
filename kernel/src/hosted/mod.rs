@@ -67,6 +67,21 @@ pub fn fix_address_space() {
     crate::warn!("gala-um: cannot re-execute without ASLR: {error}");
 }
 
+/// `um --interp`: program code runs in the x86-64 interpreter
+/// (`arch::x64_interp`) instead of on the processor (ROADMAP WA).
+static INTERP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Runs every program thread's code in the x86-64 interpreter from now
+/// on (before `run`: the NT layer's processor features come from it).
+pub fn set_interp(on: bool) {
+    INTERP.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether program code runs in the x86-64 interpreter (`--interp`).
+pub fn interp() -> bool {
+    INTERP.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 std::thread_local! {
     /// Whether this thread runs NT-layer code now (see `nt_code`).
     static IN_NT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
@@ -305,8 +320,13 @@ impl Threads for Um {
         _client: u64,
     ) -> Result<ThreadId, SpawnError> {
         threads::spawn(name, entry, arg, true, move || {
-            // The thread keeps its address space alive, as in the kernel.
-            core::mem::forget(space);
+            // The thread keeps its address space alive, as in the kernel;
+            // the interpreter reads its program's memory through it.
+            if interp() {
+                entry::set_space(space);
+            } else {
+                core::mem::forget(space);
+            }
             entry::init_thread(personality);
             entry::set_gs_base(gs_base);
         })
@@ -392,6 +412,13 @@ impl UserEntry for Um {
     }
     fn set_mxcsr(value: u32) {
         entry::set_mxcsr(value)
+    }
+    fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
+        if interp() {
+            return crate::arch::x64_interp::cpuid(leaf, sub);
+        }
+        let r = crate::arch::cpu::cpuid(leaf, sub);
+        (r.eax, r.ebx, r.ecx, r.edx)
     }
 }
 
@@ -500,6 +527,10 @@ pub fn run(
             crate::info!("run: {} finished with status {:#010x}", process.name, status.0)
         }
         None => crate::warn!("run: {} ended without an exit status", process.name),
+    }
+    // What the interpreter did: one process per gala-um run.
+    if interp() {
+        crate::arch::x64_interp::report(process.name);
     }
     crate::nt::ledger::dump();
     crate::info!("quota: {}", crate::nt::quota::peaks());

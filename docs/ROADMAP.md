@@ -6489,7 +6489,9 @@ native where it can be (the kernel and the shell): a demonstration that
 it is the same system.
 
 **Status**: milestone 1 done, milestone 2 under way (the interpreter
-crate, its decoder and integer instructions with their oracles). The
+crate, its decoder and integer instructions with their oracles; gala-um's
+`--interp` runs 132 of the 159 gala-um programs, 103 of them in the
+ratchet; what stops the rest is mostly SSE floating point). The
 design below is ARCHITECTURE "The web platform", "The x86-64
 interpreter" and docs/GALA_WEB.md; what stays to do is milestones 2-6.
 
@@ -6541,11 +6543,22 @@ interpreter" and docs/GALA_WEB.md; what stays to do is milestones 2-6.
       against objdump on gala's own binaries).
    2. Done: the integer instructions and lazy flags, with the native
       oracle (`kernel/x64emu/tests/native.rs`).
-   3. The platform glue (`kernel/src/arch/x64_interp.rs`) and `um
-      --interp`: hello.exe interpreted in gala-um.
-   4. `cargo xtask um-test --interp [filter]` and its ratchet list
-      (`INTERP_PROGRAMS`, run by `cargo xtask test`): the programs that
-      import nothing.
+   3. Done: the platform glue (`kernel/src/arch/x64_interp.rs`) and
+      `um --interp`; CPUID from x64emu's one profile on both platforms
+      (the web platform's gained CX8, CX16 and LAHF).
+   4. Done: `cargo xtask um-test --interp [filter]` and its ratchet
+      (`INTERP_PROGRAMS`, run by `cargo xtask test`): the tier-1
+      programs (abi, args, startup, straddle, kuser, peb, exception,
+      crash, context, fpu) and most of those with DLLs; left out, named
+      in its comment: the ones taking seconds interpreted in a debug
+      build. Still failing (step 5 on): SSE floating point and
+      conversions (CVTSI2SS/SD, CVTTSD2SI, UCOMISD, CMPSS/SD, CVTSS2SD,
+      SUBPD: the go_*, gdi32 and the GUI programs, dwrite, msvcrt, ucrt,
+      oleaut32, msxml, d2d1, pdh, com programs); statedump_test and
+      suspend_test (time out: they stop and inspect a thread the
+      processor runs); xstate_test (AVX state; the profile has no
+      XSAVE); wintrust_test (times out, slow); smpcow_test (passes in
+      30 s in release, over the deadline in debug).
    5. `user/isa_test` (flags, string instructions and DF, division
       faults, SSE corners, CMPXCHG16B, CPUID); the exception, context
       and FPU programs; SSE floating point and x87.

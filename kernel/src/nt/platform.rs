@@ -176,6 +176,14 @@ pub trait UserEntry {
     /// The state components programs can use (XCR0's user features:
     /// x87, SSE, AVX, AVX-512), as KUSER_SHARED_DATA reports them.
     fn xstate_enabled() -> u64;
+    /// x86-64 only: CPUID leaf `leaf` (subleaf `sub`) of the processor
+    /// program code runs on, (eax, ebx, ecx, edx): the machine's, or the
+    /// x86-64 interpreter's profile (`x64emu::cpuid`) where it runs it.
+    #[cfg(guest_x64)]
+    fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
+        let r = crate::arch::cpu::cpuid(leaf, sub);
+        (r.eax, r.ebx, r.ecx, r.edx)
+    }
     /// The calling thread's user FS and GS bases (Linux's arch_prctl).
     fn user_bases() -> (u64, u64) {
         (0, 0)
@@ -386,12 +394,11 @@ pub fn current_cpu() -> u32 {
     <P as Threads>::current_cpu()
 }
 /// x86-64 only (`nt::abi::x64`, `lx::machine`): CPUID leaf `leaf` (subleaf
-/// `sub`) of this processor: (eax, ebx, ecx, edx).
+/// `sub`) of the processor program code runs on: (eax, ebx, ecx, edx).
 #[cfg(guest_x64)]
 #[inline]
 pub fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
-    let r = crate::arch::cpu::cpuid(leaf, sub);
-    (r.eax, r.ebx, r.ecx, r.edx)
+    <P as UserEntry>::cpuid(leaf, sub)
 }
 #[inline]
 pub fn online_count() -> u32 {

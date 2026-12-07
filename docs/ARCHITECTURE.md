@@ -602,10 +602,47 @@ are never disassembled.
   the IDT's kernel-only gates make it (INT 0x29 is `__fastfail`).
 - **CPUID** is one profile (`x64emu::cpuid`), what is implemented and
   nothing more: vendor "GalaWasmCPU ", family 6; FPU, TSC, CX8, CMOV,
-  CLFSH, MMX, FXSR, SSE, SSE2, CX16, POPCNT, LAHF/SAHF, SYSCALL, NX,
-  RDTSCP, long mode; a brand string. No SSE3 and later, no XSAVE (the
-  enabled state is x87 and SSE), no RDRAND. A bit is added with its
+  CLFSH, MMX, FXSR, SSE, SSE2, CX16, POPCNT, RDRAND (the platform's
+  entropy through `Bus::rdrand`: the NT layer's, recorded and replayed),
+  LAHF/SAHF, SYSCALL, NX, RDTSCP, long mode; a brand string. No SSE3
+  and later, no XSAVE (the enabled state is x87 and SSE), no RDSEED
+  (leaf 7 is beyond the highest leaf). A bit is added with its
   instructions.
+- **The platform glue** `kernel/src/arch/x64_interp.rs` (`guest_x64`
+  with `host_std`: gala-um now, the web platform from milestone 2 step
+  10): `run::<Mirror, Host>(space, regs, gs_base) -> !` keeps a thread
+  in `x64emu::run` with a budget of 100,000 instructions, and hands each
+  exit to the platform's `Host` (`syscall`, `exception`, `interrupted`,
+  each returning the registers the thread resumes with after the
+  user-return hook; `take_interrupt` between budgets). Memory is read
+  through the process's `SoftSpace`, never the program's own mapping: a
+  direct-mapped software TLB of 256 pages over the page map, the
+  frames' bytes through the HHDM with atomic loads (acquire) and stores
+  (release), flushed whenever the space's generation (bumped by every
+  replace, protection change, unmap and move) differs. CMPXCHG of 16
+  bytes or across a page holds one of 16 striped locks, atomic against
+  other such exchanges but not against plain stores (a named limit).
+  The thread's x87/SSE state is an FXSAVE image (`FX`) while the NT
+  layer runs, which is what `xsave`, `xrstor` and `set_mxcsr` read and
+  write; `xstate_enabled` is x87 and SSE; `nt::platform::cpuid` answers
+  from `x64emu::cpuid` (`UserEntry::cpuid`; the web platform's
+  `arch::wasm::cpu::cpuid` is the same profile).
+- **Observability:** an unimplemented instruction leaves a ledger row
+  (`x64emu [prefix] [map] op /ext`, `not implemented`, its rip), a warn
+  line with its bytes, `module+offset`, the process and the last 16
+  branches it came by (`came by ...`), then #UD as the processor would
+  raise it. At exit gala-um prints `x64emu: <image>: N instructions in T
+  ms (M/s); S system calls, E exceptions (page faults included), U
+  unimplemented; TLB misses in L lookups`, T summed over the process's
+  threads.
+- **Limits:** until the deferred frame frees (step 8), a frame another
+  thread unmaps and frees during one instruction's access to it can
+  still be written (each access checks the generation, the window is
+  the access itself). `--interp` does not run with `--sim` (whose
+  scheduling points are the processor's signals). Speed: about 25 million
+  instructions per second in a release build (median of the gala-um
+  programs; 20-29 between the quartiles), 2-4 in a debug build: no block
+  cache yet, every instruction decoded every time.
 - **Not yet** (an `Unimplemented` exit: a ledger row and #UD): x87
   arithmetic and value loads and stores, SSE floating point and
   conversions, MMX, the 0F38/0F3A maps, VEX, far control transfers.
@@ -620,6 +657,9 @@ and interpreted from the same registers and random or edge operands,
 masked. The decoder's lengths are checked against GNU objdump on every
 instruction of gala's own x64 binaries in user/bin (`cargo xtask
 x64emu-decode-check`: 342 images, about 6.5 million instructions).
+The programs: `cargo xtask um-test --interp`, the gala-um scenarios run
+interpreted (`INTERP_PROGRAMS` in xtask, a ratchet: 103 programs, from
+hello and the tier-1 tests importing nothing to DLL-heavy ones).
 
 ## Boot
 

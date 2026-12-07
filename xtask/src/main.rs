@@ -4087,6 +4087,8 @@ fn main() -> ExitCode {
             .and_then(|()| unit_tests())
             .and_then(|()| alloc_audit(release, None, false))
             .and_then(|()| um_test(release))
+            // The programs the x86-64 interpreter runs (ROADMAP WA).
+            .and_then(|()| um_interp_test(release, None))
             .and_then(|()| replay_test(release))
             // gala in WebAssembly, in Node (CI's `wasm` job runs it on
             // its own: `--no-wasm` there).
@@ -4116,6 +4118,10 @@ fn main() -> ExitCode {
         Some("bake-icons") => bake_icons(),
         Some("iso") => iso(release, &args[1..]),
         Some("serve") => serve(release, &args[1..]),
+        Some("um-test") if args.iter().any(|a| a == "--interp") => um_interp_test(
+            release,
+            args[1..].iter().find(|a| !a.starts_with("--")).map(String::as_str),
+        ),
         Some("um-test") => um_test(release),
         Some("x64emu-decode-check") => x64emu_check::decode_check(
             &root(),
@@ -16389,6 +16395,196 @@ fn um_test(release: bool) -> Result {
         }
     }
     if failed.is_empty() { Ok(()) } else { Err(format!("um tests failed: {failed:?}")) }
+}
+
+/// The programs `cargo xtask test` runs in gala-um with their code run
+/// by the x86-64 interpreter (`um --interp`; ROADMAP WA milestone 2): a
+/// ratchet, a program added as it passes (`um-test --interp <filter>`
+/// tries others; `um-test --interp _` tries those with an underscore in
+/// their name). Programs that
+/// pass but take seconds each interpreted in a debug build (the
+/// threading and windowing tests, kernel32_test, cab_probe, ...) are
+/// left to that, all but the tier-1 fpu_test, to keep the gate's cost
+/// to about a minute.
+const INTERP_PROGRAMS: &[&str] = &[
+    "hello",
+    "crash",
+    "abi_test",
+    "access_test",
+    "actctx_test",
+    "advapi32_test",
+    "afd_poll_test",
+    "apc_test",
+    "args_test",
+    "async_test",
+    "caps_test",
+    "clusapi_test",
+    "combase_test",
+    "comdlg32_test",
+    "console_test",
+    "context_test",
+    "cow_test",
+    "cxx_throw",
+    "d3dkmt_test",
+    "dbghelp_test",
+    "dir_test",
+    "dpapi_test",
+    "etw_test",
+    "etwarm_test",
+    "etwfields_test",
+    "etwlock_test",
+    "etwraw_test",
+    "exception_test",
+    "file_test",
+    "filemap_test",
+    "fpu_test",
+    "gpu_stub_test",
+    "guard_test",
+    "hardlink_test",
+    "iat_ret_test",
+    "iat_unwind_test",
+    "image_test",
+    "import_cost_test",
+    "import_strings_test",
+    "import_test",
+    "ioapc_test",
+    "iocp_test",
+    "iphlpapi_test",
+    "ipv6_test",
+    "kernel32_clr_test",
+    "kernel32_env_test",
+    "kernel32_file_test",
+    "kernel32_locale_test",
+    "kernel32_pool_test",
+    "kernel32_py_test",
+    "kernel32_sys_test",
+    "kernel32_system_test",
+    "kernel32_thread_test",
+    "keyed_event_test",
+    "kuser_test",
+    "ledger_test",
+    "loader_test",
+    "lock_test",
+    "manifest_test",
+    "metrics_test",
+    "missing_import_test",
+    "moniker_test",
+    "netapi32_test",
+    "object_test",
+    "olelink_test",
+    "oleload_test",
+    "peb_test",
+    "prng_test",
+    "registry_test",
+    "replay_test",
+    "rpcrt4_test",
+    "rtl_test",
+    "section_test",
+    "security_test",
+    "setupapi_test",
+    "setupcab_test",
+    "slc_test",
+    "smp_test",
+    "smpmem_test",
+    "smpsched_test",
+    "smpsem_test",
+    "spi_test",
+    "sshfwd_test",
+    "sspi_test",
+    "startup_test",
+    "straddle_test",
+    "symlink_test",
+    "sync_test",
+    "sysinfo_test",
+    "thread_test",
+    "threadinfo_test",
+    "threadinput_test",
+    "timer_test",
+    "tls_test",
+    "token_test",
+    "udp_test",
+    "unimplemented_test",
+    "vm_test",
+    "wait_test",
+    "webservices_test",
+    "wofutil_test",
+    "writeback_test",
+    "xmllite_test",
+];
+
+/// Seconds an interpreted program may run: interpreting costs about two
+/// orders of magnitude over the processor, so the native deadline
+/// (`UM_TIMEOUT_SECS`) is scaled by what was measured (ARCHITECTURE "The
+/// x86-64 interpreter").
+const INTERP_TIMEOUT_SECS: u32 = 60;
+
+/// The line an interpreted run ends with (`arch::x64_interp::report`).
+fn interp_marker(program: &str) -> String {
+    format!("x64emu: {program}.exe: ")
+}
+
+/// `cargo xtask um-test --interp [filter]`: the scenarios of
+/// `INTERP_PROGRAMS` (or those a filter matches: a substring, `name$`
+/// exactly, `a,b,c` those) in gala-um with `--interp`, checked against
+/// their `expect` lines and the interpreter's own report line.
+fn um_interp_test(release: bool, filter: Option<&str>) -> Result {
+    let um = build_um(release)?;
+    let selected: Vec<&Scenario> = scenarios()
+        .iter()
+        .filter(|s| runs_in_um(s) && scenario_program(s).is_some())
+        .filter(|s| match filter {
+            None => INTERP_PROGRAMS.contains(&s.name),
+            Some(f) if f.ends_with('$') => s.name == f.trim_end_matches('$'),
+            Some(f) if f.contains(',') => f.split(',').any(|n| n == s.name),
+            Some(f) => s.name.contains(f),
+        })
+        .collect();
+    if selected.is_empty() {
+        return Err("um-test --interp: no gala-um program scenario matches the filter".into());
+    }
+    let all = Instant::now();
+    let mut failed = Vec::new();
+    for s in &selected {
+        let started = Instant::now();
+        let run = run_um_with(&um, s, &["--interp".into()], INTERP_TIMEOUT_SECS)?;
+        let mut log = run.log;
+        if run.timed_out {
+            log += &format!(
+                "\nxtask: gala-um --interp timed out after {INTERP_TIMEOUT_SECS}s (SIGQUIT asked \
+                 for a state dump, SIGKILL {UM_DUMP_SECS}s later)\n"
+            );
+        }
+        let marker = interp_marker(scenario_program(s).unwrap_or(s.name));
+        let mut missing: Vec<&str> =
+            s.expect.iter().copied().filter(|e| !kernel_only(e) && !log.contains(*e)).collect();
+        if !log.contains(&marker) {
+            missing.push(&marker);
+        }
+        let report = log.lines().find(|l| l.contains(&marker)).unwrap_or("").trim().to_string();
+        if missing.is_empty() {
+            eprintln!(
+                "xtask: um test --interp {:<20} ok  ({:.1} ms) {}",
+                s.name,
+                started.elapsed().as_secs_f64() * 1e3,
+                report.split_once("x64emu: ").map_or("", |(_, r)| r)
+            );
+        } else {
+            let cmd = um_command(&um, s, &["--interp".into()])?;
+            eprintln!(
+                "xtask: um test --interp {:<20} FAILED, missing {missing:?}; repeat with: {}\n\
+                 output:\n{log}",
+                s.name,
+                shell_line(&cmd)
+            );
+            failed.push(s.name);
+        }
+    }
+    eprintln!(
+        "xtask: um-test --interp: {} programs in {:.2} s",
+        selected.len(),
+        all.elapsed().as_secs_f64()
+    );
+    if failed.is_empty() { Ok(()) } else { Err(format!("um tests --interp failed: {failed:?}")) }
 }
 
 /// Builds um/ for the host; returns the binary.

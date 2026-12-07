@@ -260,7 +260,7 @@ alone prints the usage.
 |---|---|
 | `build` | kernel, DLLs, programs, `target/<profile>/gala-os.iso` |
 | `run [--headless]` | build, then boot in QEMU (UEFI) with the serial log on stdio |
-| `test` | `stub-audit`, host unit tests, `x64emu-decode-check`, `alloc-audit`, `um-test`, `replay-test`, `wasm-test` (not with `--no-wasm`), then every boot scenario not in `PENDING` or `MANUAL` |
+| `test` | `stub-audit`, host unit tests, `x64emu-decode-check`, `alloc-audit`, `um-test`, `um-test --interp`, `replay-test`, `wasm-test` (not with `--no-wasm`), then every boot scenario not in `PENDING` or `MANUAL` |
 | `boot-test [filter]` | boot scenarios only; a filter matches names containing it, `name$` exactly that one, `a,b,c` exactly those |
 | `export-tests` | copy the built test programs and DLLs to `user/bin/`, then remake derived test data |
 | `gen-trace` | generate the wrapper of every vtable slot of gala's DLLs ("Generated code") |
@@ -269,6 +269,7 @@ alone prints the usage.
 | `screenshot [--uefi] [--at 1,3,5] [--name N] [--scenario S] [cmdline...]` | PNGs of the screen ("Screenshots") |
 | `serve <scenario> [port]` | boot a network scenario and keep it running ("Serving to a browser", "SSH into a running gala") |
 | `um-test` | the program scenarios that `runs_in_um`, in gala-um |
+| `um-test --interp [filter]` | the same programs with their code interpreted (`um --interp`): the ratchet `INTERP_PROGRAMS`, or what the filter names |
 | `x64emu-decode-check [file...]` | the x86-64 interpreter's decoder against objdump on every instruction of gala's own x64 binaries in user/bin ("The x86-64 interpreter") |
 | `wasm`, `wasm-test [filter]`, `wasm-serve [--port N] [--check]` | gala in WebAssembly: build the module, run its scenarios in Node, serve the page to a browser (`--check`: in Playwright's Chromium) ("gala in WebAssembly") |
 | `fault-test [filter] [--sweep[=frame\|net_tx]]` | gala-um under injected failures ("Fault injection") |
@@ -1556,6 +1557,21 @@ milestone 2). Its checks, all in `cargo xtask test`:
   objdump's own quirks (a prefix it shows as an instruction of its own,
   FWAIT merged with the next x87 instruction, VIA's PadLock) are
   handled in `x64emu_check.rs`.
+- `cargo xtask um-test --interp [filter]`: gala-um scenarios with
+  `um --interp` (the filter as `boot-test`'s: a substring, `name$`, or
+  a comma list; `_` tries nearly all). Without a filter it runs the
+  ratchet `INTERP_PROGRAMS` (about 80 s in a debug build): a program
+  that passes is added there in the same commit as what made it pass;
+  one that takes seconds interpreted is left out, named in the list's
+  comment. A failure prints the repeat command line.
+
+When an interpreted program fails, look first for `x64emu:
+unimplemented instruction <bytes> (...) at <rip> (<module+offset>)` in
+its output (and the `ledger:` row `x64emu ...`): the instruction to
+implement, the branches it came by, then the #UD's crash report. The
+bytes are enough to find the instruction in the SDM; for gala's own
+binaries `objdump -d` around the offset is allowed, for Microsoft's
+never (CLEAN_ROOM).
 
 Pitfalls:
 

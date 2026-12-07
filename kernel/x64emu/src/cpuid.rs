@@ -15,8 +15,9 @@ pub const BRAND: &[u8; 48] = b"gala x86-64 user-mode interpreter\0\0\0\0\0\0\0\0
 /// Leaf 1 EDX: FPU, TSC, CX8, CMOV, CLFSH, MMX, FXSR, SSE, SSE2.
 pub const LEAF1_EDX: u32 =
     1 | (1 << 4) | (1 << 8) | (1 << 15) | (1 << 19) | (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26);
-/// Leaf 1 ECX: CMPXCHG16B, POPCNT.
-pub const LEAF1_ECX: u32 = (1 << 13) | (1 << 23);
+/// Leaf 1 ECX: CMPXCHG16B, POPCNT, RDRAND (the platform's entropy,
+/// `Bus::rdrand`).
+pub const LEAF1_ECX: u32 = (1 << 13) | (1 << 23) | (1 << 30);
 /// Leaf 0x80000001 ECX: LAHF/SAHF in 64-bit mode.
 pub const EXT1_ECX: u32 = 1;
 /// Leaf 0x80000001 EDX: SYSCALL, NX, RDTSCP, long mode.

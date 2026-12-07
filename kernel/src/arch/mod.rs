@@ -28,6 +28,10 @@ pub mod virtio;
 /// WebAssembly build (whose guest is x86-64: `guest_x64`).
 #[cfg(any(target_arch = "x86_64", target_arch = "wasm32"))]
 pub mod x64_frames;
+/// The x86-64 interpreter's platform side (gala-um's `--interp`, the
+/// browser): program code run by `x64emu` over a `soft_space`.
+#[cfg(all(guest_x64, host_std))]
+pub mod x64_interp;
 
 #[cfg(target_arch = "x86_64")]
 mod x86_64;

@@ -15,10 +15,11 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::marker::PhantomData;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::paging::{PagingError, UserFault};
 use crate::mm::frame::Frame;
+use crate::mm::heap::KArc;
 use crate::mm::paging::{MapError, PageFlags, USER_END};
 use crate::mm::{self, PAGE_SIZE};
 use crate::sync::{IrqGuard, IrqMutex};
@@ -75,25 +76,56 @@ pub struct SoftSpace<M: Mirror> {
     pages: BTreeMap<u64, Page>,
     /// Every page this space has placed a mapping (or a placeholder) at.
     placed: BTreeSet<u64>,
+    /// Moves with every change to a page that was mapped (replaced,
+    /// protected, unmapped, moved): what the x86-64 interpreter's
+    /// translations of this space are valid for (`arch::x64_interp`).
+    generation: KArc<AtomicU64>,
     mirror: PhantomData<M>,
 }
 
 /// The lock a process's threads share over its space.
-pub struct SpaceLock<M: Mirror>(IrqMutex<SoftSpace<M>>);
+pub struct SpaceLock<M: Mirror> {
+    space: IrqMutex<SoftSpace<M>>,
+    generation: KArc<AtomicU64>,
+}
 
 impl<M: Mirror> SpaceLock<M> {
     pub fn new(space: SoftSpace<M>) -> Self {
-        SpaceLock(IrqMutex::new(space))
+        let generation = space.generation.clone();
+        SpaceLock { space: IrqMutex::new(space), generation }
     }
 
     pub fn lock(&self) -> IrqGuard<'_, SoftSpace<M>> {
-        self.0.lock()
+        self.space.lock()
+    }
+
+    /// The space's generation (`SoftSpace::generation`), without the lock.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 }
 
 impl<M: Mirror> SoftSpace<M> {
     pub fn new() -> Result<Self, PagingError> {
-        Ok(Self { pages: BTreeMap::new(), placed: BTreeSet::new(), mirror: PhantomData })
+        let generation = KArc::try_new(AtomicU64::new(0)).map_err(|_| map_err())?;
+        Ok(Self {
+            pages: BTreeMap::new(),
+            placed: BTreeSet::new(),
+            generation,
+            mirror: PhantomData,
+        })
+    }
+
+    /// A mapped page changed: translations made before are stale.
+    fn changed(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// The page at `virt` as the x86-64 interpreter reaches it: the
+    /// address of its frame's bytes in the HHDM, and its flags.
+    pub fn host_page(&self, virt: u64) -> Option<(usize, PageFlags)> {
+        let p = self.pages.get(&(virt / PAGE_SIZE * PAGE_SIZE))?;
+        Some((hhdm_ptr(p.frame) as usize, p.flags))
     }
 
     /// Kernel API compatibility: there are no page tables.
@@ -105,10 +137,11 @@ impl<M: Mirror> SoftSpace<M> {
         M::place(page, entry.frame, entry.flags, self.placed.contains(&page))?;
         let _bookkeeping = M::bookkeeping();
         self.placed.insert(page);
-        if let Some(old) = self.pages.insert(page, entry)
-            && !old.borrowed
-        {
-            let _ = mm::free_frame(old.frame);
+        if let Some(old) = self.pages.insert(page, entry) {
+            self.changed();
+            if !old.borrowed {
+                let _ = mm::free_frame(old.frame);
+            }
         }
         Ok(())
     }
@@ -135,6 +168,7 @@ impl<M: Mirror> SoftSpace<M> {
             flags.writable = false;
         }
         entry.flags = PageFlags { borrowed: entry.borrowed, ..flags };
+        self.changed();
         M::protect(page, flags)
     }
 
@@ -143,6 +177,7 @@ impl<M: Mirror> SoftSpace<M> {
         match self.pages.remove(&page) {
             Some(old) => {
                 M::remove(page);
+                self.changed();
                 if !old.borrowed {
                     let _ = mm::free_frame(old.frame);
                 }
@@ -265,6 +300,7 @@ impl<M: Mirror> SoftSpace<M> {
         self.insert(to, moved)?;
         self.pages.remove(&from);
         M::remove(from);
+        self.changed();
         Ok(true)
     }
 

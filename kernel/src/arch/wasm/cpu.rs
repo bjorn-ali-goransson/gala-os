@@ -46,24 +46,9 @@ pub struct CpuidResult {
     pub edx: u32,
 }
 
-/// What CPUID reports to the NT layer: a baseline x86-64 processor (the
-/// user-mode interpreter's, ROADMAP WA milestone 2): leaf 0's vendor
-/// "GalaWasmCPU " and highest leaf 1; leaf 1's x87, TSC, CMOV, MMX,
-/// FXSR, SSE and SSE2 (EDX) and SSE3 (ECX); nothing else.
-pub fn cpuid(leaf: u32, _subleaf: u32) -> CpuidResult {
-    match leaf {
-        0 => CpuidResult {
-            eax: 1,
-            ebx: u32::from_le_bytes(*b"Gala"),
-            edx: u32::from_le_bytes(*b"Wasm"),
-            ecx: u32::from_le_bytes(*b"CPU "),
-        },
-        1 => CpuidResult {
-            eax: 0,
-            ebx: 0,
-            ecx: 1,
-            edx: (1 << 0) | (1 << 4) | (1 << 15) | (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26),
-        },
-        _ => CpuidResult::default(),
-    }
+/// What CPUID reports to the NT layer: the x86-64 interpreter's single
+/// processor profile (`x64emu::cpuid`, ROADMAP WA milestone 2).
+pub fn cpuid(leaf: u32, subleaf: u32) -> CpuidResult {
+    let (eax, ebx, ecx, edx) = x64emu::cpuid::query(leaf, subleaf);
+    CpuidResult { eax, ebx, ecx, edx }
 }
