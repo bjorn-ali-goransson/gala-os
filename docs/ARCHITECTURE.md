@@ -11389,11 +11389,13 @@ then riched20.dll).
   OpenGL pixel formats (no ICD: 0/FALSE), GetICMProfileW,
   EnumFontFamiliesExA, ExtEscape (0, the escape
   not implemented), GdiComment, and the kernel-mode display thunks
-  DXVK imports (16 `D3DKMT*` functions: STATUS_NOT_SUPPORTED, recorded;
-  DXVK calls them only for resources shared between devices). Their
-  failure is what the sharing needs: DXVK asks `D3DKMTEscape` for a
+  DXVK imports (twelve `D3DKMT*` functions: STATUS_NOT_SUPPORTED,
+  recorded; DXVK calls them only for resources shared between devices).
+  Their failure is what the sharing needs: DXVK asks `D3DKMTEscape` for a
   driver-private share first and takes the legacy global-handle path,
-  the one gala implements ("Sharing a texture"), only when it fails.
+  the one gala implements ("Sharing a texture"), only when it fails --
+  and that path carries no keyed mutex, which is what the next piece of
+  G2 is about ("The adapter a LUID names").
   `D3DKMTEnumAdapters2` and `D3DKMTQueryAdapterInfo` are not among them
   but answered (`d3dkmt.rs`) the way a Windows with no display adapter
   answers them: the enumeration succeeds and writes no adapters
@@ -11407,6 +11409,35 @@ then riched20.dll).
   hears that there are no adapters, and finds lavapipe in the registry
   after it -- `vk_test` expects the row that says it heard so beside
   the device it then used.
+- **The adapter a LUID names** (`d3dkmt.rs` in gdi32,
+  `vk_layer_gala` for the LUID itself). gala has no display adapter, and
+  the enumeration above still says so. It does have a rendering one --
+  lavapipe behind the Vulkan loader -- and a Direct3D runtime asks about
+  a shared surface through the adapter its Vulkan device's LUID names,
+  so with no adapter to open there is nowhere to ask. lavapipe reports no
+  LUID of its own ("the LUID is for Windows", says its source), so gala's
+  Vulkan layer supplies one, the four bytes `gala`, in whichever of
+  `VkPhysicalDeviceVulkan11Properties` and `VkPhysicalDeviceIDProperties`
+  the caller asked with; `D3DKMTOpenAdapterFromLuid` answers for those
+  eight bytes and refuses every other LUID with the
+  STATUS_INVALID_PARAMETER Windows gives a LUID that names no adapter;
+  and `D3DKMTCreateDevice` makes the device the per-resource calls take.
+  Both handles are gdi32's own bookkeeping: a handle is its kind in bits
+  24..30, a generation in bits 8..23 and its slot in bits 0..7, so a
+  handle of one kind is never read as another's, a handle of a slot since
+  reused is refused rather than answered for its new owner, and the top
+  two bits are always zero -- which is what separates a handle one
+  process was given from the global shared handle any process may name
+  (`nt::sharedgpu`, whose handles have them non-zero). Sixteen of each
+  per process; past that the table says so in the ledger rather than
+  handing out a handle it cannot recognise again.
+
+  That the adapter can be opened by its LUID while the enumeration lists
+  none is not what Windows looks like, and it is deliberate until it is
+  measured: the Vulkan loader walks that enumeration to find drivers, and
+  an adapter in the list with no driver registry key under it changes
+  which way the loader goes (ROADMAP GPU).
+
 - **Keyed mutexes** (`keyedmutex.rs` in gdi32, `nt::keyed_mutex` in the
   kernel): the nine `D3DKMT*KeyedMutex*` calls, which are not among the
   thunks above, because a keyed mutex needs no adapter and gala has the

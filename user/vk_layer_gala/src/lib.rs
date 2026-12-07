@@ -283,6 +283,8 @@ const ST_DEVICE_CREATE_INFO: u32 = 3;
 const ST_MEMORY_ALLOCATE_INFO: u32 = 5;
 const ST_LOADER_INSTANCE_CREATE_INFO: u32 = 47;
 const ST_LOADER_DEVICE_CREATE_INFO: u32 = 48;
+const ST_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES: u32 = 50;
+const ST_PHYSICAL_DEVICE_ID_PROPERTIES: u32 = 1_000_071_004;
 const ST_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO: u32 = 1_000_071_000;
 const ST_EXTERNAL_IMAGE_FORMAT_PROPERTIES: u32 = 1_000_071_001;
 const ST_EXTERNAL_MEMORY_IMAGE_CREATE_INFO: u32 = 1_000_072_001;
@@ -1279,6 +1281,10 @@ fn hook(name: &[u8], device_only: bool) -> usize {
         b"vkGetPhysicalDeviceExternalBufferPropertiesKHR" => {
             vkGetPhysicalDeviceExternalBufferPropertiesKHR as *const () as usize
         }
+        b"vkGetPhysicalDeviceProperties2" => vkGetPhysicalDeviceProperties2 as *const () as usize,
+        b"vkGetPhysicalDeviceProperties2KHR" => {
+            vkGetPhysicalDeviceProperties2KHR as *const () as usize
+        }
         _ => 0,
     }
 }
@@ -1887,6 +1893,87 @@ extern "system" fn vkGetPhysicalDeviceExternalBufferPropertiesKHR(
         properties,
         b"vkGetPhysicalDeviceExternalBufferPropertiesKHR\0",
     );
+}
+
+/// The head `VkPhysicalDeviceIDProperties` and
+/// `VkPhysicalDeviceVulkan11Properties` share: the same five fields in
+/// the same order, the adapter's LUID among them. A program asks for
+/// whichever of the two it knows, so the layer answers in both.
+#[repr(C)]
+struct VkPhysicalDeviceIdHead {
+    s_type: u32,
+    p_next: *mut core::ffi::c_void,
+    device_uuid: [u8; 16],
+    driver_uuid: [u8; 16],
+    device_luid: [u8; 8],
+    device_node_mask: u32,
+    device_luid_valid: u32,
+}
+
+/// gala's one adapter, as a Windows LUID. lavapipe reports none -- "the
+/// LUID is for Windows", its own source says, and it leaves
+/// `deviceLUIDValid` false -- and without one a Direct3D runtime cannot
+/// open the display adapter the LUID names, which is where everything
+/// about a shared resource is asked. gdi32 answers for these eight
+/// bytes and no others (`user/gdi32/src/d3dkmt.rs`, the same constant):
+/// gala has one adapter, so one LUID names it.
+const GALA_ADAPTER_LUID: [u8; 8] = *b"gala\0\0\0\0";
+
+/// The shared answer of both `vkGetPhysicalDeviceProperties2`
+/// spellings: the driver's own properties, with the adapter's LUID
+/// written into whichever of the two structures carries it.
+fn physical_device_properties2(physical: usize, properties: *mut core::ffi::c_void, name: &[u8]) {
+    let Some((instance, gipa)) = physical_down(physical) else {
+        return;
+    };
+    let down = instance_proc(gipa, instance, name);
+    if down == 0 {
+        return;
+    }
+    type Pfn = unsafe extern "system" fn(usize, *mut core::ffi::c_void);
+    // SAFETY: the next link answered for this very name.
+    let query: Pfn = unsafe { typed(down) };
+    // SAFETY: the caller's arguments, passed on unchanged.
+    unsafe { query(physical, properties) };
+    if properties.is_null() {
+        return;
+    }
+    let chain = chain_of(properties);
+    let mut answered = 0u64;
+    for (bit, s_type) in
+        [(1u64, ST_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES), (2u64, ST_PHYSICAL_DEVICE_ID_PROPERTIES)]
+    {
+        let at = find_in(chain, s_type) as *mut VkPhysicalDeviceIdHead;
+        if at.is_null() {
+            continue;
+        }
+        // SAFETY: a structure of that type in the caller's chain, which
+        // is at least this head long: both of them begin with it.
+        unsafe {
+            (*at).device_luid = GALA_ADAPTER_LUID;
+            (*at).device_luid_valid = 1;
+        }
+        answered |= bit;
+    }
+    // Always a row, and the detail says which of the two structures the
+    // caller asked with: 0 means it asked for neither, so a program
+    // looking for the LUID is reading some third structure and the
+    // layer is the wrong place to look for the gap.
+    reached(b"vk_layer_gala.dll!adapter luid given", answered);
+}
+
+extern "system" fn vkGetPhysicalDeviceProperties2(
+    physical: usize,
+    properties: *mut core::ffi::c_void,
+) {
+    physical_device_properties2(physical, properties, b"vkGetPhysicalDeviceProperties2\0");
+}
+
+extern "system" fn vkGetPhysicalDeviceProperties2KHR(
+    physical: usize,
+    properties: *mut core::ffi::c_void,
+) {
+    physical_device_properties2(physical, properties, b"vkGetPhysicalDeviceProperties2KHR\0");
 }
 
 // ---------------------------------------------------------------------

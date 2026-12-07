@@ -81,10 +81,10 @@ absent_exports! {
     usize = 0 => CreateEnhMetaFileW CloseEnhMetaFile SetEnhMetaFileBits;
     i32 = -1 => StartDocW EndDoc StartPage EndPage SetAbortProc;
     i32 = STATUS_NOT_SUPPORTED =>
-        D3DKMTCloseAdapter D3DKMTCreateDCFromMemory D3DKMTCreateDevice
+        D3DKMTCreateDCFromMemory
         D3DKMTDestroyAllocation D3DKMTDestroyDCFromMemory
-        D3DKMTDestroyDevice D3DKMTDestroySynchronizationObject
-        D3DKMTEscape D3DKMTOpenAdapterFromLuid D3DKMTOpenResource2
+        D3DKMTDestroySynchronizationObject
+        D3DKMTEscape D3DKMTOpenResource2
         D3DKMTOpenResourceFromNtHandle D3DKMTOpenSyncObjectFromNtHandle
         D3DKMTOpenSynchronizationObject D3DKMTQueryResourceInfo
         D3DKMTQueryResourceInfoFromNtHandle D3DKMTShareObjects;
