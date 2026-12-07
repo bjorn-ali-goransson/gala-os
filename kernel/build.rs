@@ -12,6 +12,15 @@ fn main() {
     if hosted && web {
         panic!("the `hosted` and `web` features are two platforms: build one at a time");
     }
+    // The guest's instruction set where it is not the host's processor's:
+    // the WebAssembly build runs x86-64 programs (ROADMAP WA), so its NT
+    // and Linux ABIs are x86-64's, as on an x86-64 machine. Code that is
+    // about the programs' registers says `guest_x64`; code about the
+    // processor it runs on says `target_arch`.
+    println!("cargo:rustc-check-cfg=cfg(guest_x64)");
+    if matches!(std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(), Ok("x86_64" | "wasm32")) {
+        println!("cargo:rustc-cfg=guest_x64");
+    }
     if hosted || web {
         println!("cargo:rustc-cfg=host_std");
     } else {

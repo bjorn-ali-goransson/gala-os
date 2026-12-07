@@ -37,10 +37,19 @@ pub mod handover;
 #[cfg(feature = "hosted")]
 #[allow(unsafe_code)]
 pub mod hosted;
+/// The browser's platform: the NT layer and its desktop in a web page
+/// (wasm32-unknown-unknown; docs/GALA_WEB.md).
+#[cfg(feature = "web")]
+#[allow(unsafe_code)]
+pub mod web;
+#[cfg(all(feature = "web", not(target_arch = "wasm32")))]
+compile_error!("the browser's platform (the `web` feature) is built for wasm32-unknown-unknown");
 /// The host platform the kernel library runs on when it is not the kernel
 /// (`host_std`): what `runtime`, `console` and `failpoint` call there.
 #[cfg(feature = "hosted")]
 use hosted as host;
+#[cfg(feature = "web")]
+use web as host;
 #[cfg(metal)]
 pub mod hotswap;
 #[cfg(all(feature = "hosted", not(target_arch = "x86_64")))]

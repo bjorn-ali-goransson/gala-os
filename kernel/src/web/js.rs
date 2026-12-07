@@ -1,0 +1,117 @@
+//! What the page gives the kernel: the imports of module `gala`, which
+//! wasm/js/worker.mjs provides to every Worker's instance (docs/GALA_WEB.md
+//! "The imports"). Each is wrapped here in a safe function; nothing else
+//! in `web` names them.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+#[link(wasm_import_module = "gala")]
+unsafe extern "C" {
+    /// The kernel's log: `len` bytes of UTF-8 at `ptr` (Node: standard
+    /// error; a page: the console and its log pane).
+    fn gala_log(ptr: *const u8, len: usize);
+    /// A program's console output (Node: standard output).
+    fn gala_out(ptr: *const u8, len: usize);
+    /// Nanoseconds since the page started the kernel (performance.now(),
+    /// the same origin in every Worker).
+    safe fn gala_now_ns() -> f64;
+    /// Milliseconds since 1970 (Date.now()).
+    safe fn gala_unix_ms() -> f64;
+    /// Fills `len` bytes at `ptr` with crypto.getRandomValues; false
+    /// without a generator.
+    fn gala_random(ptr: *mut u8, len: usize) -> bool;
+    /// The host's processors (navigator.hardwareConcurrency).
+    safe fn gala_cpus() -> u32;
+    /// Copies the boot's command line to `ptr` (at most `cap` bytes);
+    /// returns its length.
+    fn gala_cmdline(ptr: *mut u8, cap: usize) -> usize;
+    /// The size and alignment of a thread's thread-local storage
+    /// (the module's `__tls_size`, `__tls_align`).
+    safe fn gala_tls_size() -> usize;
+    safe fn gala_tls_align() -> usize;
+    /// Starts thread `id` on a new Worker (asynchronously: the page's
+    /// main thread makes it): it runs `gala_thread_start(id)` with its
+    /// stack pointer at `stack_top` and its thread-local storage at
+    /// `tls`; the name is for the page's messages.
+    fn gala_spawn(id: u32, stack_top: usize, tls: usize, name: *const u8, name_len: usize) -> bool;
+    /// Ends the calling thread: unwinds out of the module (a JavaScript
+    /// exception its Worker catches) and closes the Worker.
+    safe fn gala_thread_exit() -> !;
+    /// Atomics.wait on the 32-bit word at `addr` while it holds
+    /// `expected`, at most `timeout_ms` (negative: no limit): 0 woken, 1
+    /// not equal, 2 timed out.
+    fn gala_wait(addr: usize, expected: u32, timeout_ms: f64) -> u32;
+    /// Atomics.notify on the 32-bit word at `addr`.
+    fn gala_notify(addr: usize);
+    /// Where the web block is (`super::block`): the page reads the frame
+    /// and writes its input there.
+    safe fn gala_web_block(addr: usize);
+}
+
+pub fn log(text: &str) {
+    // SAFETY: a valid UTF-8 buffer of that length, read during the call.
+    unsafe { gala_log(text.as_ptr(), text.len()) }
+}
+
+pub fn out(bytes: &[u8]) {
+    // SAFETY: a valid buffer of that length, read during the call.
+    unsafe { gala_out(bytes.as_ptr(), bytes.len()) }
+}
+
+pub fn now_ns() -> f64 {
+    gala_now_ns()
+}
+
+pub fn unix_ms() -> f64 {
+    gala_unix_ms()
+}
+
+pub fn random(buf: &mut [u8]) -> bool {
+    // SAFETY: a valid buffer of that length, written during the call.
+    unsafe { gala_random(buf.as_mut_ptr(), buf.len()) }
+}
+
+pub fn cpus() -> u32 {
+    gala_cpus()
+}
+
+/// The boot's command line (at most 4 KiB).
+pub fn cmdline() -> String {
+    let mut buf: Vec<u8> = alloc::vec![0; 4096];
+    // SAFETY: a valid buffer of that capacity, written during the call.
+    let n = unsafe { gala_cmdline(buf.as_mut_ptr(), buf.len()) }.min(buf.len());
+    buf.truncate(n);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+pub fn tls_layout() -> (usize, usize) {
+    (gala_tls_size(), gala_tls_align())
+}
+
+/// Asks the page for a Worker running thread `id` (see `gala_spawn`).
+pub fn spawn(id: u32, stack_top: usize, tls: usize, name: &str) -> bool {
+    // SAFETY: plain values and a name buffer read during the call; the
+    // stack and storage are the new thread's alone (`threads::spawn`).
+    unsafe { gala_spawn(id, stack_top, tls, name.as_ptr(), name.len()) }
+}
+
+pub fn thread_exit() -> ! {
+    gala_thread_exit()
+}
+
+/// Waits while `word` holds `expected` (see `gala_wait`).
+pub fn wait(word: &core::sync::atomic::AtomicU32, expected: u32, timeout_ms: Option<u64>) -> u32 {
+    let timeout = timeout_ms.map_or(-1.0, |ms| ms as f64);
+    // SAFETY: the address of a live, aligned 32-bit atomic.
+    unsafe { gala_wait(word.as_ptr() as usize, expected, timeout) }
+}
+
+pub fn notify(word: &core::sync::atomic::AtomicU32) {
+    // SAFETY: the address of a live, aligned 32-bit atomic.
+    unsafe { gala_notify(word.as_ptr() as usize) }
+}
+
+pub fn web_block(addr: usize) {
+    gala_web_block(addr)
+}

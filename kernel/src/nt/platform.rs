@@ -19,6 +19,8 @@
 /// processor features user mode is told of.
 #[cfg(all(target_arch = "aarch64", metal))]
 pub use crate::arch::cpu::id_isar;
+use core::sync::atomic::AtomicU64;
+
 pub use crate::arch::interrupts::{FaultAccess, IP_NAME, SP_NAME, TrapFrame, TrapKind};
 pub use crate::arch::paging::{PagingError, UserFault};
 #[cfg(metal)]
@@ -41,13 +43,17 @@ pub use crate::mm::{FrameUses, frame_uses};
 pub use crate::personality::Personality;
 pub use crate::sched::thread_counts;
 pub use crate::sched::{SpawnError, ThreadId, WakeReason};
+#[cfg(feature = "web")]
+pub use crate::web::memory::{SharedPage, SharedUserSpace, SpaceLock, UserSpace};
 
-/// The implementation the NT layer runs on: the kernel, or gala-um's host
-/// process (`--features hosted`).
+/// The implementation the NT layer runs on: the kernel, gala-um's host
+/// process (`--features hosted`) or the browser's page (`--features web`).
 #[cfg(metal)]
 pub type P = crate::platform::Kernel;
 #[cfg(feature = "hosted")]
 pub type P = crate::hosted::Um;
+#[cfg(feature = "web")]
+pub type P = crate::web::Web;
 
 /// Time: a periodic tick (timers, the shared page) and two clocks.
 pub trait Clock {
@@ -244,6 +250,13 @@ pub trait Display {
     /// desktop (it went live; with a screen they started when it was
     /// taken, with `presenter=` this starts them). None by default.
     fn local_input() {}
+    /// A Test presenter's frame for `session` was made: `w` x `h`
+    /// 0x00RRGGBB pixels at `pixels`, counting its flushes in `flushes`
+    /// (the browser's page copies the console session's to its canvas
+    /// when that changes). Nothing by default.
+    fn frame_placed(_session: u32, _pixels: usize, _w: u32, _h: u32, _flushes: &AtomicU64) {}
+    /// The frame at `pixels` is gone. Nothing by default.
+    fn frame_gone(_pixels: usize) {}
 }
 
 /// The machine's SMBIOS tables, as the firmware left them: the version it
@@ -374,7 +387,7 @@ pub fn current_cpu() -> u32 {
 }
 /// x86-64 only (`nt::abi::x64`, `lx::machine`): CPUID leaf `leaf` (subleaf
 /// `sub`) of this processor: (eax, ebx, ecx, edx).
-#[cfg(target_arch = "x86_64")]
+#[cfg(guest_x64)]
 #[inline]
 pub fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
     let r = crate::arch::cpu::cpuid(leaf, sub);
@@ -528,6 +541,14 @@ pub fn screen_changed() -> Option<(u32, u32)> {
 #[inline]
 pub fn local_input() {
     <P as Display>::local_input()
+}
+#[inline]
+pub fn frame_placed(session: u32, pixels: usize, w: u32, h: u32, flushes: &AtomicU64) {
+    <P as Display>::frame_placed(session, pixels, w, h, flushes)
+}
+#[inline]
+pub fn frame_gone(pixels: usize) {
+    <P as Display>::frame_gone(pixels)
 }
 
 #[inline]

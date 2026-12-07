@@ -167,6 +167,9 @@ mod host_cpu {
             }
             std::thread::yield_now();
         }
+        // The browser: the holder is another Worker, running.
+        #[cfg(feature = "web")]
+        core::hint::spin_loop();
     }
 }
 
@@ -233,7 +236,7 @@ pub mod lockdep {
     fn class_of(name: &'static str) -> u16 {
         let (ptr, len) = (name.as_ptr() as usize, name.len());
         // Open addressing from the name's address (classes never go).
-        let start = ptr.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 7;
+        let start = ((ptr as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 7) as usize;
         for k in 0..MAX_CLASSES {
             let i = (start + k) % MAX_CLASSES;
             match NAMES[i].load(Ordering::Acquire) {

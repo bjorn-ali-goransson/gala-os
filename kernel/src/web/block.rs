@@ -1,0 +1,233 @@
+//! The web block: the words the page and the kernel share besides the
+//! imports (docs/GALA_WEB.md "The web block"). The page learns its address
+//! at boot (`js::web_block`) and then reads the console session's frame
+//! from it (where the Test presenter's pixels are and how often they were
+//! flushed) and writes into it: its input (a ring the input thread reads
+//! and brings to the desktop through SESSION_INPUT's path) and requests
+//! for the control thread (a state dump, the end-of-run report).
+//!
+//! The page's side is wasm/js/gala.mjs; the word offsets below are its
+//! `BLOCK` table and must match.
+
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use super::js;
+use crate::nt::desktop::Injected;
+
+/// "GALA", the block's first word.
+pub const MAGIC: u32 = 0x414c_4147;
+/// The layout's version (the page checks it).
+pub const VERSION: u32 = 1;
+/// Entries of the input ring.
+pub const RING: usize = 256;
+
+/// Input kinds in the ring (`Entry::kind`).
+pub const POINTER: u32 = 1;
+pub const KEY: u32 = 2;
+pub const WHEEL: u32 = 3;
+
+/// Control requests (`Block::control`).
+pub const DUMP: u32 = 1;
+pub const END: u32 = 2;
+
+/// One input event: POINTER (x, y, buttons), KEY (virtual key, scan code,
+/// bit 0 extended | bit 1 released), WHEEL (notches as i32).
+#[repr(C)]
+pub struct Entry {
+    pub kind: AtomicU32,
+    pub a: AtomicU32,
+    pub b: AtomicU32,
+    pub c: AtomicU32,
+}
+
+#[repr(C)]
+pub struct Block {
+    pub magic: AtomicU32,
+    pub version: AtomicU32,
+    /// The console session's Test frame: its pixels (0x00RRGGBB rows),
+    /// width and height; 0 while there is none.
+    pub frame: AtomicU32,
+    pub width: AtomicU32,
+    pub height: AtomicU32,
+    /// The address of the frame's flush count (a u64 that changes
+    /// whenever composed pixels were written: the page copies then).
+    pub flushes: AtomicU32,
+    /// Which session the frame shows.
+    pub session: AtomicU32,
+    /// Bumped whenever the frame is placed or goes.
+    pub generation: AtomicU32,
+    /// A request the page makes (DUMP, END; 0 none) and how many were
+    /// answered.
+    pub control: AtomicU32,
+    pub answered: AtomicU32,
+    /// The input ring: the page writes entry `written % RING` and then
+    /// bumps `written` (and notifies); the input thread reads up to it
+    /// and bumps `read`.
+    pub written: AtomicU32,
+    pub read: AtomicU32,
+    pub ring_size: AtomicU32,
+    /// Input the desktop refused (no Test frame shows it yet).
+    pub refused: AtomicU32,
+    _reserved: [AtomicU32; 2],
+    pub ring: [Entry; RING],
+}
+
+const fn entry() -> Entry {
+    Entry {
+        kind: AtomicU32::new(0),
+        a: AtomicU32::new(0),
+        b: AtomicU32::new(0),
+        c: AtomicU32::new(0),
+    }
+}
+
+pub static BLOCK: Block = Block {
+    magic: AtomicU32::new(MAGIC),
+    version: AtomicU32::new(VERSION),
+    frame: AtomicU32::new(0),
+    width: AtomicU32::new(0),
+    height: AtomicU32::new(0),
+    flushes: AtomicU32::new(0),
+    session: AtomicU32::new(0),
+    generation: AtomicU32::new(0),
+    control: AtomicU32::new(0),
+    answered: AtomicU32::new(0),
+    written: AtomicU32::new(0),
+    read: AtomicU32::new(0),
+    ring_size: AtomicU32::new(RING as u32),
+    refused: AtomicU32::new(0),
+    _reserved: [const { AtomicU32::new(0) }; 2],
+    ring: [const { entry() }; RING],
+};
+
+/// Tells the page where the block is.
+pub fn publish() {
+    js::web_block(&BLOCK as *const Block as usize);
+}
+
+/// The console's frame is at `pixels` (w x h), its flush count at
+/// `flushes` (`Display::frame_placed`).
+pub fn frame_placed(session: u32, pixels: usize, w: u32, h: u32, flushes: &AtomicU64) {
+    let b = &BLOCK;
+    b.frame.store(0, Ordering::Release);
+    b.width.store(w, Ordering::Relaxed);
+    b.height.store(h, Ordering::Relaxed);
+    b.session.store(session, Ordering::Relaxed);
+    b.flushes.store(flushes.as_ptr() as usize as u32, Ordering::Relaxed);
+    b.frame.store(pixels as u32, Ordering::Release);
+    b.generation.fetch_add(1, Ordering::Release);
+    crate::info!("web: the page shows session {session}'s frame ({w}x{h} at {pixels:#x})");
+}
+
+/// The frame at `pixels` is gone (`Display::frame_gone`).
+pub fn frame_gone(pixels: usize) {
+    let b = &BLOCK;
+    if b.frame.compare_exchange(pixels as u32, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+        b.generation.fetch_add(1, Ordering::Release);
+        crate::info!("web: the page's frame at {pixels:#x} is gone");
+    }
+}
+
+/// The input ring's next event, waiting for one.
+fn next_input() -> Injected {
+    let b = &BLOCK;
+    loop {
+        let read = b.read.load(Ordering::Relaxed);
+        let written = b.written.load(Ordering::Acquire);
+        if read == written {
+            js::wait(&b.written, written, None);
+            continue;
+        }
+        let e = &b.ring[read as usize % RING];
+        let (kind, a, bb, c) = (
+            e.kind.load(Ordering::Relaxed),
+            e.a.load(Ordering::Relaxed),
+            e.b.load(Ordering::Relaxed),
+            e.c.load(Ordering::Relaxed),
+        );
+        let input = match kind {
+            POINTER => Some(Injected::Pointer {
+                x: i64::from(a as i32),
+                y: i64::from(bb as i32),
+                buttons: (c & 3) as u8,
+            }),
+            KEY if a <= 0xff && bb <= 0xff => Some(Injected::Key {
+                vk: a as u8,
+                scan: bb as u8,
+                extended: c & 1 != 0,
+                down: c & 2 == 0,
+            }),
+            WHEEL => Some(Injected::Wheel(i64::from(a as i32))),
+            _ => None,
+        };
+        match input {
+            // Taken: the page sees `read` move once the desktop has it.
+            Some(input) => return input,
+            None => {
+                crate::warn!("web: input entry {read} has kind {kind} ({a} {bb} {c}): skipped");
+                done_one();
+            }
+        }
+    }
+}
+
+fn done_one() {
+    BLOCK.read.fetch_add(1, Ordering::Release);
+    js::notify(&BLOCK.read);
+}
+
+/// The input thread (`Display::local_input`): the page's keyboard, mouse
+/// and wheel, brought to the console session's desktop as SESSION_INPUT
+/// brings a program's (`desktop::inject`). A program the start menu asks
+/// for is not started: programs need the x86-64 interpreter (ROADMAP WA
+/// milestone 2); the log and the ledger say so.
+pub fn input_thread(_: usize) {
+    crate::info!("web: input thread reads the page's input (a ring of {RING})");
+    loop {
+        let input = next_input();
+        let id = crate::nt::session::active_console();
+        let result = match crate::nt::session::desk(id) {
+            Some(desk) => crate::nt::desktop::inject(&desk.shell, input),
+            None => Err(crate::nt::status::NtStatus::INVALID_DEVICE_STATE),
+        };
+        match result {
+            Ok(None) => {}
+            Ok(Some(launch)) => {
+                let what = launch.program().map_or("a Linux distribution", |p| p.name);
+                crate::warn!(
+                    "web: the start menu asks for {what}: programs need the x86-64 \
+                     interpreter (ROADMAP WA milestone 2); not started"
+                );
+                crate::nt::ledger::record("web", "start a program from the start menu", 0);
+            }
+            Err(e) => {
+                let n = BLOCK.refused.fetch_add(1, Ordering::Relaxed);
+                if n < 4 {
+                    crate::warn!("web: session {id}'s desktop refused input {input:?}: {e:?}");
+                }
+            }
+        }
+        done_one();
+    }
+}
+
+/// The control thread: answers the page's requests (a state dump, the
+/// end-of-run report), one at a time.
+pub fn control_thread(_: usize) {
+    let b = &BLOCK;
+    loop {
+        let request = b.control.load(Ordering::Acquire);
+        if request == 0 {
+            js::wait(&b.control, 0, None);
+            continue;
+        }
+        match request {
+            DUMP => crate::statedump::full_dump(),
+            END => super::end_of_run(),
+            other => crate::warn!("web: control request {other} is not one (1 dump, 2 end)"),
+        }
+        b.control.store(0, Ordering::Release);
+        b.answered.fetch_add(1, Ordering::Release);
+        js::notify(&b.answered);
+    }
+}

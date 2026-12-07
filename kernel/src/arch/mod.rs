@@ -15,9 +15,19 @@
 pub mod dma;
 pub mod mmio;
 pub mod pci;
+/// User address spaces in software (gala-um, the browser).
+#[cfg(any(test, host_std))]
+pub mod soft_space;
 pub mod trap;
+/// The kernel's user address spaces over the architecture's page tables
+/// (none in WebAssembly: its platform's are `soft_space`'s).
+#[cfg(not(target_arch = "wasm32"))]
 pub mod user_space;
 pub mod virtio;
+/// x86-64's register frames, shared by the x86-64 kernel and the
+/// WebAssembly build (whose guest is x86-64: `guest_x64`).
+#[cfg(any(target_arch = "x86_64", target_arch = "wasm32"))]
+pub mod x64_frames;
 
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
@@ -28,3 +38,8 @@ pub use self::x86_64::*;
 mod aarch64;
 #[cfg(target_arch = "aarch64")]
 pub use self::aarch64::*;
+
+#[cfg(target_arch = "wasm32")]
+mod wasm;
+#[cfg(target_arch = "wasm32")]
+pub use self::wasm::*;

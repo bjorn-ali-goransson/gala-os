@@ -87,7 +87,7 @@ pub fn nt_code<R>(f: impl FnOnce() -> R) -> R {
 
 /// gala-um's own (host) code until dropped: no injected heap failures
 /// (std and the platform's bookkeeping allocate infallibly).
-pub(crate) struct HostCode(bool);
+pub struct HostCode(bool);
 
 impl HostCode {
     pub(crate) fn enter() -> Self {

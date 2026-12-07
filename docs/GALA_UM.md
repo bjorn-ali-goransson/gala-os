@@ -105,7 +105,10 @@ kernel's own frame allocator (`mm::init_hosted`); the HHDM is one
 frames, sections sharing frames, KUSER_SHARED_DATA (one frame mapped
 read-only) and copy-on-write (copy a frame, map the copy) work as in
 the kernel. `read`/`write` go through the HHDM after checking the page
-table (a BTreeMap), like the kernel's.
+table (a BTreeMap), like the kernel's. The page table itself is
+`arch::soft_space::SoftSpace`, shared with the web platform; gala-um's
+`Mmap` mirror places each page in the host process (the web platform's
+mirrors nothing: no program code runs on the machine there).
 
 - A page gala-um has not placed yet is mapped with
   `MAP_FIXED_NOREPLACE`: the PEB area (0x7ff0_0000_0000) shares the

@@ -75,6 +75,17 @@ pub fn init_hosted(hhdm_offset: u64, size: u64, bitmap: &'static mut [u64]) {
     *FRAMES.lock() = Some(FrameAllocator::from_memory_map(bitmap, [usable], &[]));
 }
 
+/// Host unit tests (`arch::soft_space`): the frames are the test
+/// process's own pages at `base..base + len`, which the test mapped there,
+/// and the HHDM is the identity (offset 0, as the other host tests take
+/// a heap page's address for its frame's).
+#[cfg(test)]
+pub fn init_identity_for_tests(base: u64, len: u64, bitmap: &'static mut [u64]) {
+    HHDM_OFFSET.store(0, Ordering::Relaxed);
+    let usable = memmap::MemoryRegion { base, len, kind: RegionKind::Usable };
+    *FRAMES.lock() = Some(FrameAllocator::from_memory_map(bitmap, [usable], &[]));
+}
+
 fn with_frames<R>(f: impl FnOnce(&mut FrameAllocator<'static>) -> R) -> Option<R> {
     FRAMES.lock().as_mut().map(f)
 }

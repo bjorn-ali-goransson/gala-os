@@ -37,15 +37,21 @@ use crate::time;
 /// Timer ticks a thread may run before it is preempted.
 const QUANTUM_TICKS: u32 = 10;
 
-/// A thread's id: its slot in the scheduler's table (`index`, low 32
-/// bits) and that slot's generation (high bits), so that an id is never
-/// the id of a later thread in the same slot (`table`).
+/// A thread's id: its slot in the scheduler's table (`index`, the low
+/// `INDEX_BITS` bits) and that slot's generation (the bits above), so
+/// that an id is never the id of a later thread in the same slot
+/// (`table`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ThreadId(usize);
 
+/// Bits of a `ThreadId` that are its slot: 32 with 64-bit addresses; 24
+/// in WebAssembly's 32-bit ones (whose platform numbers its threads
+/// densely from 1, generation 0: kernel/src/web/threads.rs).
+const INDEX_BITS: u32 = if usize::BITS >= 64 { 32 } else { 24 };
+
 impl ThreadId {
     fn new(index: usize, generation: u32) -> Self {
-        Self((generation as usize) << 32 | index)
+        Self(((generation as usize) << INDEX_BITS) | index)
     }
 
     /// The whole id (unique while the thread's record exists; for atomics,
@@ -63,11 +69,11 @@ impl ThreadId {
     /// indexed by thread; two threads that ever lived may share one, so
     /// such a table checks the whole id.
     pub fn index(self) -> usize {
-        self.0 & 0xffff_ffff
+        self.0 & ((1 << INDEX_BITS) - 1)
     }
 
     fn generation(self) -> u32 {
-        (self.0 >> 32) as u32
+        (self.0 >> INDEX_BITS) as u32
     }
 }
 

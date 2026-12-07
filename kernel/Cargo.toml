@@ -18,6 +18,11 @@ bench = false
 # gala-um: the kernel library as the NT layer inside a Linux process
 # (kernel/src/hosted, docs/GALA_UM.md). Never set for the kernel binary.
 hosted = ["dep:libc"]
+# The browser's platform (ROADMAP WA): the kernel library on
+# wasm32-unknown-unknown inside a web page or Node (kernel/src/web,
+# docs/GALA_WEB.md), driven by the top-level `wasm/` crate. Never set
+# with `hosted` or for the kernel binary.
+web = []
 # R9 (d): a stand-in for the next release, with a changed handover state
 # format (handover::version: PROCESSES version 3, the WRITER section, the
 # CLOCK record's in-memory structure laid out differently). xtask builds
@@ -42,3 +47,8 @@ wl_abi = { path = "wl_abi" }
 noto-sans-mono-bitmap = { version = "0.3.2", default-features = false, features = ["size_16", "size_24", "regular", "bold", "unicode-basic-latin", "unicode-specials"] }
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 spin = { version = "0.12.3", default-features = false, features = ["spin_mutex", "once"] }
+
+[dev-dependencies]
+# Host unit tests: arch::soft_space's tests map their "physical memory"
+# at a fixed address (the same pinned crate as the `hosted` feature's).
+libc = "=0.2.191"

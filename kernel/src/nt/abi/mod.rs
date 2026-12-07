@@ -53,9 +53,9 @@ pub enum ArgSlot {
     Stack(u64),
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(guest_x64)]
 mod x64;
-#[cfg(target_arch = "x86_64")]
+#[cfg(guest_x64)]
 pub use x64::*;
 
 #[cfg(target_arch = "aarch64")]

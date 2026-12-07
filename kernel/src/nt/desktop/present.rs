@@ -56,8 +56,16 @@ pub struct Frame {
     w: u32,
     h: u32,
     pixels: Vec<u32>,
-    /// Areas shown so far (one per redrawn damage rectangle).
-    flushes: u64,
+    /// Areas shown so far (one per redrawn damage rectangle); atomic, as
+    /// the browser's page reads it to know the pixels changed
+    /// (`platform::frame_placed`).
+    flushes: core::sync::atomic::AtomicU64,
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        platform::frame_gone(self.address());
+    }
 }
 
 impl Frame {
@@ -71,7 +79,7 @@ impl Frame {
         let mut pixels = Vec::new();
         pixels.try_reserve_exact(n).ok()?;
         pixels.resize(n, 0);
-        Some(Frame { w, h, pixels, flushes: 0 })
+        Some(Frame { w, h, pixels, flushes: core::sync::atomic::AtomicU64::new(0) })
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -79,7 +87,12 @@ impl Frame {
     }
 
     pub fn flushes(&self) -> u64 {
-        self.flushes
+        self.flushes.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The flush count itself (`platform::frame_placed`).
+    pub fn flush_counter(&self) -> &core::sync::atomic::AtomicU64 {
+        &self.flushes
     }
 
     /// Where its pixels are (the `presenter: test frame` log line).
@@ -165,7 +178,9 @@ impl Presenter {
         match self {
             Presenter::None => {}
             Presenter::Console => platform::screen_flush(x, y, w, h),
-            Presenter::Test(f) => f.flushes += 1,
+            Presenter::Test(f) => {
+                f.flushes.fetch_add(1, core::sync::atomic::Ordering::Release);
+            }
         }
     }
 }
