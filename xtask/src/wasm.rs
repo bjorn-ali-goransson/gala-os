@@ -1,0 +1,573 @@
+//! gala in WebAssembly (ROADMAP WA; docs/GALA_WEB.md): `cargo xtask wasm`
+//! builds the kernel library's `web` platform for wasm32-unknown-unknown
+//! (the top-level `wasm/` crate), `wasm-test` boots it in Node and checks
+//! its scenarios (WASM_SCENARIOS) the way the QEMU boots are checked, and
+//! `wasm-serve` serves it to a browser.
+//!
+//! wasm-test drives `wasm/js/node-run.mjs` over its standard input and
+//! output: the kernel's log comes on its standard error (kept as
+//! `target/wasm/<scenario>.log`), and each command xtask writes (a line)
+//! gets one reply line:
+//!
+//! | command | reply |
+//! |---|---|
+//! | `pointer <x> <y> <buttons>` | `taken` once the kernel's input thread read it |
+//! | `key <DOM code> <down\|up>` | `taken` |
+//! | `wheel <notches>` | `taken` |
+//! | `frame <file>` | `frame <w>x<h> flushes <n>`: the Test frame as a PPM in `<file>` |
+//! | `dump` | `dumped`: the kernel wrote its state dump to the log |
+//! | `end` | `ended`: the end-of-run report (the ledger, the clock) is in the log |
+//!
+//! or `error <why>`. A screen check's QEMU monitor input (`mouse_move`,
+//! `mouse_button`, `sendkey`) is translated into these by `web_input`, so
+//! one ScreenCheck serves QEMU and WebAssembly alike: the input reaches the
+//! desktop through SESSION_INPUT's path (`nt::desktop::inject`), as a
+//! browser's DOM events do.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use super::{
+    BOOT_OK_MARKER, PIXELS_WAIT, Result, Scenario, ScreenCheck, XTASK_STOPS, cargo, check_pixels,
+    ppm_to_png, read_ppm, root, screen_check, target_dir,
+};
+
+pub const WASM_TARGET: &str = "wasm32-unknown-unknown";
+
+/// The scenarios wasm-test runs: `cmdline` is the web boot's command line
+/// (what `gala_boot` reads, as the kernel's), `expect` the lines its log
+/// must have (with `xtask: screen ok` once its SCREEN_SCENARIOS check
+/// passed).
+pub(crate) const WASM_SCENARIOS: &[Scenario] = &[Scenario {
+    // ROADMAP WA milestone 1: the kernel's NT layer and its desktop built
+    // for WebAssembly, booted in Node: the console session's desktop
+    // shown by a Test frame in shared memory, and desktop_at_boot's
+    // screen check (DESKTOP_AT_BOOT_SCREEN: the taskbar, the start menu
+    // from the Windows key and from a click) with its input brought
+    // through SESSION_INPUT's path, as a browser page brings its DOM
+    // events.
+    name: "wasm_desktop",
+    cmdline: "presenter=test",
+    exit_status: XTASK_STOPS,
+    expect: &[
+        BOOT_OK_MARKER,
+        "presenter: test frame for session 1: 1280x800",
+        "desktop: session 1 is live",
+        "web: input thread reads the page's input",
+        "xtask: screen ok",
+        "desktop: clock: ",
+    ],
+}];
+
+/// How long one wasm-test scenario may run, all of it (a boot takes a
+/// second or two; the screen steps wait for pixels up to PIXELS_WAIT).
+const WASM_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// How long the kernel has to answer `dump` and `end`.
+const ANSWER_WAIT: Duration = Duration::from_secs(10);
+
+/// The size of the frame the pointer moves in (the Test presenter's,
+/// DEFAULT_SIZE) and where it starts: the middle, as QEMU's.
+const FRAME: (i64, i64) = (1280, 800);
+
+/// `cargo xtask wasm`: the `wasm/` crate for wasm32-unknown-unknown with
+/// the standard library rebuilt with atomics (shared memory between Web
+/// Workers), in a target directory of its own (`target/wasm`). Returns
+/// the module's path.
+///
+/// Stopgap (ROADMAP "Known issues and stopgaps"): `-Zbuild-std` is not
+/// stable, and the pinned stable toolchain takes it only with
+/// `RUSTC_BOOTSTRAP=1`, which is set here and nowhere else; replaced when
+/// build-std is stable.
+pub fn build() -> Result<PathBuf> {
+    let dir = target_dir().join("wasm");
+    let mut build = cargo();
+    build
+        .args(["build", "--package", "gala_wasm", "--target", WASM_TARGET, "--profile", "wasm"])
+        .args(["-Zbuild-std=std,panic_abort"])
+        .env("CARGO_TARGET_DIR", &dir)
+        .env("RUSTC_BOOTSTRAP", "1")
+        .env("RUSTFLAGS", wasm_rustflags());
+    eprintln!("xtask: wasm: building the kernel's web platform (target/wasm)");
+    let started = Instant::now();
+    let status = build.status().map_err(|e| format!("running cargo: {e}"))?;
+    if !status.success() {
+        return Err(format!("xtask: wasm: the build failed ({status})"));
+    }
+    let module = dir.join(WASM_TARGET).join("wasm").join("gala_wasm.wasm");
+    let size = std::fs::metadata(&module).map_err(|e| format!("{module:?}: {e}"))?.len();
+    eprintln!(
+        "xtask: wasm: {} ({:.1} MiB) built in {:.1} s",
+        module.display(),
+        size as f64 / (1024.0 * 1024.0),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(module)
+}
+
+/// The code generation flags of the wasm build: threads (atomics, shared
+/// memory), memory.copy/fill, and the stack pointer exported, which
+/// each Worker's instance sets to its thread's own stack before running
+/// Rust (wasm/js/worker.mjs). rustc adds `--shared-memory`,
+/// `--import-memory` and the thread-local storage's exports itself when
+/// atomics are on.
+fn wasm_rustflags() -> String {
+    [
+        "-C target-feature=+atomics,+bulk-memory,+mutable-globals",
+        "-C link-arg=--max-memory=1073741824",
+        "-C link-arg=--export=__stack_pointer",
+    ]
+    .join(" ")
+}
+
+/// Where the pointer is and which buttons are held: QEMU's monitor input
+/// is relative, SESSION_INPUT's absolute (`web_input`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WebPointer {
+    x: i64,
+    y: i64,
+    buttons: u8,
+}
+
+impl Default for WebPointer {
+    fn default() -> Self {
+        WebPointer { x: FRAME.0 / 2, y: FRAME.1 / 2, buttons: 0 }
+    }
+}
+
+/// The DOM's `KeyboardEvent.code` of a QEMU key name (a `sendkey`'s
+/// qcode), the name wasm/js/gala.mjs maps to a virtual key and scan code
+/// as for a page's keyboard.
+fn dom_code(qcode: &str) -> Option<String> {
+    let named = match qcode {
+        "esc" => "Escape",
+        "ret" => "Enter",
+        "tab" => "Tab",
+        "spc" => "Space",
+        "backspace" => "Backspace",
+        "shift" => "ShiftLeft",
+        "shift_r" => "ShiftRight",
+        "ctrl" => "ControlLeft",
+        "ctrl_r" => "ControlRight",
+        "alt" => "AltLeft",
+        "alt_r" | "altgr" => "AltRight",
+        "meta_l" => "MetaLeft",
+        "meta_r" => "MetaRight",
+        "menu" => "ContextMenu",
+        "caps_lock" => "CapsLock",
+        "up" => "ArrowUp",
+        "down" => "ArrowDown",
+        "left" => "ArrowLeft",
+        "right" => "ArrowRight",
+        "home" => "Home",
+        "end" => "End",
+        "pgup" => "PageUp",
+        "pgdn" => "PageDown",
+        "insert" => "Insert",
+        "delete" => "Delete",
+        "minus" => "Minus",
+        "equal" => "Equal",
+        "comma" => "Comma",
+        "dot" => "Period",
+        "slash" => "Slash",
+        "semicolon" => "Semicolon",
+        "apostrophe" => "Quote",
+        "bracket_left" => "BracketLeft",
+        "bracket_right" => "BracketRight",
+        "backslash" => "Backslash",
+        "grave_accent" => "Backquote",
+        "kp_enter" => "NumpadEnter",
+        _ => "",
+    };
+    if !named.is_empty() {
+        return Some(named.into());
+    }
+    let mut chars = qcode.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii_lowercase() => Some(format!("Key{}", c.to_ascii_uppercase())),
+        (Some(c), None) if c.is_ascii_digit() => Some(format!("Digit{c}")),
+        _ => {
+            let n: u32 = qcode.strip_prefix('f')?.parse().ok()?;
+            (1..=12).contains(&n).then(|| format!("F{n}"))
+        }
+    }
+}
+
+/// The node-run.mjs commands for one QEMU monitor input command of a
+/// screen check: a relative `mouse_move dx dy [dz]` moves the pointer
+/// from where it is (clamped to the frame) and turns the wheel `dz`
+/// notches (positive: away from the user, as QEMU's); `mouse_button b`
+/// holds buttons `b`; `sendkey a-b` presses the keys in order and
+/// releases them in reverse. Anything else is refused.
+pub(crate) fn web_input(command: &str, at: &mut WebPointer) -> Result<Vec<String>> {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let number = |i: usize| -> Result<i64> {
+        words
+            .get(i)
+            .and_then(|w| w.parse().ok())
+            .ok_or_else(|| format!("unreadable input command {command:?}"))
+    };
+    match words.first().copied() {
+        Some("mouse_move") if (3..=4).contains(&words.len()) => {
+            at.x = (at.x + number(1)?).clamp(0, FRAME.0 - 1);
+            at.y = (at.y + number(2)?).clamp(0, FRAME.1 - 1);
+            let mut out = vec![format!("pointer {} {} {}", at.x, at.y, at.buttons)];
+            let dz = if words.len() == 4 { number(3)? } else { 0 };
+            if dz != 0 {
+                out.push(format!("wheel {dz}"));
+            }
+            Ok(out)
+        }
+        Some("mouse_button") if words.len() == 2 => {
+            at.buttons = u8::try_from(number(1)?)
+                .map_err(|_| format!("unreadable input command {command:?}"))?;
+            Ok(vec![format!("pointer {} {} {}", at.x, at.y, at.buttons)])
+        }
+        Some("sendkey") if words.len() == 2 => {
+            let codes = words[1]
+                .split('-')
+                .map(|k| dom_code(k).ok_or_else(|| format!("{command:?}: no DOM code for {k:?}")))
+                .collect::<Result<Vec<String>>>()?;
+            let mut out: Vec<String> = codes.iter().map(|c| format!("key {c} down")).collect();
+            out.extend(codes.iter().rev().map(|c| format!("key {c} up")));
+            Ok(out)
+        }
+        _ => Err(format!("input command {command:?}: not one wasm-test can bring (web_input)")),
+    }
+}
+
+/// A running node-run.mjs: its standard input, its replies, its log.
+struct NodeRun {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    replies: Receiver<String>,
+    log: Arc<Mutex<String>>,
+    log_file: PathBuf,
+    started: Instant,
+}
+
+impl NodeRun {
+    fn start(module: &Path, s: &Scenario, log_file: &Path) -> Result<NodeRun> {
+        let mut cmd = Command::new(node()?);
+        cmd.arg(root().join("wasm/js/node-run.mjs"))
+            .arg(module)
+            .arg(s.cmdline)
+            .current_dir(root())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        eprintln!("xtask: wasm-test: {}: {cmd:?}", s.name);
+        let mut child = cmd.spawn().map_err(|e| format!("running node: {e}"))?;
+        let stdin = child.stdin.take().ok_or("no pipe for node's standard input")?;
+        let stdout = child.stdout.take().ok_or("no pipe for node's standard output")?;
+        let mut stderr = child.stderr.take().ok_or("no pipe for node's standard error")?;
+        let (send, replies) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let log = Arc::new(Mutex::new(String::new()));
+        let file = std::fs::File::create(log_file).map_err(|e| format!("{log_file:?}: {e}"))?;
+        let keep = log.clone();
+        thread::spawn(move || {
+            let mut file = file;
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = stderr.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let _ = file.write_all(&buf[..n]);
+                if let Ok(mut log) = keep.lock() {
+                    log.push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+            }
+        });
+        Ok(NodeRun {
+            child,
+            stdin,
+            replies,
+            log,
+            log_file: log_file.to_path_buf(),
+            started: Instant::now(),
+        })
+    }
+
+    fn log(&self) -> String {
+        self.log.lock().map(|l| l.clone()).unwrap_or_default()
+    }
+
+    /// Writes a line of xtask's own into the log (and its file).
+    fn note(&self, line: &str) {
+        if let Ok(mut log) = self.log.lock() {
+            log.push_str(line);
+            log.push('\n');
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&self.log_file) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    fn left(&self) -> Result<Duration> {
+        WASM_TIMEOUT
+            .checked_sub(self.started.elapsed())
+            .ok_or_else(|| format!("the run is past its deadline ({} s)", WASM_TIMEOUT.as_secs()))
+    }
+
+    /// Sends `command` and waits `wait` at most for its reply.
+    fn ask(&mut self, command: &str, wait: Duration) -> Result<String> {
+        writeln!(self.stdin, "{command}")
+            .and_then(|()| self.stdin.flush())
+            .map_err(|e| format!("{command:?}: node's standard input: {e}"))?;
+        let wait = wait.min(self.left()?);
+        match self.replies.recv_timeout(wait) {
+            Ok(reply) if reply.starts_with("error") => Err(format!("{command:?}: {reply}")),
+            Ok(reply) => Ok(reply),
+            Err(RecvTimeoutError::Timeout) => {
+                Err(format!("{command:?}: no reply in {:.1} s", wait.as_secs_f64()))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(format!("{command:?}: node ended ({})", self.exit_status()))
+            }
+        }
+    }
+
+    fn exit_status(&mut self) -> String {
+        match self.child.try_wait() {
+            Ok(Some(status)) => status.to_string(),
+            _ => "still running".into(),
+        }
+    }
+
+    /// Waits for `line` (a substring) in the log.
+    fn wait_for(&mut self, line: &str) -> Result {
+        loop {
+            if self.log().contains(line) {
+                return Ok(());
+            }
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return Err(format!("node ended ({status}) before the log had {line:?}"));
+            }
+            if self.left().is_err() {
+                return Err(format!("no {line:?} in the log within {} s", WASM_TIMEOUT.as_secs()));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for NodeRun {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Node, which runs the module: `XTASK_NODE`, else `node` on the PATH.
+fn node() -> Result<PathBuf> {
+    let node = std::env::var_os("XTASK_NODE").map_or_else(|| PathBuf::from("node"), PathBuf::from);
+    let out = Command::new(&node).arg("--version").output().map_err(|e| {
+        format!(
+            "wasm-test needs Node 22 or later ({node:?}: {e}); install it or set XTASK_NODE \
+             (docs/WORKFLOW.md, \"gala in WebAssembly\")"
+        )
+    })?;
+    let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let major: u32 =
+        version.trim_start_matches('v').split('.').next().unwrap_or("").parse().unwrap_or(0);
+    if major < 22 {
+        return Err(format!("wasm-test needs Node 22 or later, {node:?} is {version:?}"));
+    }
+    Ok(node)
+}
+
+/// `cargo xtask wasm-test [filter]`: builds the module and runs each
+/// scenario of WASM_SCENARIOS (those whose name contains `filter`) in
+/// Node. A failure keeps the log, the last frame and the state dump in
+/// `target/failed/`.
+pub fn wasm_test(filter: Option<&str>) -> Result {
+    let module = build()?;
+    let mut failed = Vec::new();
+    for s in WASM_SCENARIOS.iter().filter(|s| filter.is_none_or(|f| s.name.contains(f))) {
+        let started = Instant::now();
+        match run_scenario(&module, s) {
+            Ok(()) => eprintln!(
+                "xtask: wasm-test: {} ok in {:.1} s",
+                s.name,
+                started.elapsed().as_secs_f64()
+            ),
+            Err(e) => {
+                eprintln!("xtask: wasm-test: {} FAILED: {e}", s.name);
+                failed.push(s.name);
+            }
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("wasm-test: failed: {}", failed.join(", ")))
+    }
+}
+
+fn run_scenario(module: &Path, s: &Scenario) -> Result {
+    let dir = target_dir().join("wasm");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{dir:?}: {e}"))?;
+    let log_file = dir.join(format!("{}.log", s.name));
+    let mut run = NodeRun::start(module, s, &log_file)?;
+    let result = drive(&mut run, s, &dir);
+    // The end-of-run report (the ledger, the clock), passed or not.
+    let ended = run.ask("end", ANSWER_WAIT);
+    let result = result.and_then(|()| ended.map(drop)).and_then(|()| check_log(&run.log(), s));
+    if let Err(e) = &result {
+        // What explains it: the kernel's state dump, then the log and the
+        // last frame kept.
+        if run.ask("dump", ANSWER_WAIT).is_err() {
+            run.note("xtask: the kernel did not answer `dump`");
+        }
+        run.note(&format!("xtask: {} FAILED: {e}", s.name));
+        let failed = target_dir().join("failed");
+        let _ = std::fs::create_dir_all(&failed);
+        let _ = std::fs::write(failed.join(format!("{}.log", s.name)), run.log());
+        for n in 0..8 {
+            let ppm = dir.join(format!("{}.screen{n}.ppm", s.name));
+            if ppm.exists() {
+                let _ = std::fs::copy(&ppm, failed.join(format!("{}.screen{n}.ppm", s.name)));
+            }
+        }
+        eprintln!("xtask: wasm-test: the log is target/failed/{}.log; its last lines:", s.name);
+        let log = run.log();
+        let lines: Vec<&str> = log.lines().collect();
+        for line in &lines[lines.len().saturating_sub(40)..] {
+            eprintln!("  {line}");
+        }
+    }
+    result
+}
+
+/// The scenario's screen check, if it has one.
+fn drive(run: &mut NodeRun, s: &Scenario, dir: &Path) -> Result {
+    let Some(check) = screen_check(s.name) else {
+        return run.wait_for(BOOT_OK_MARKER);
+    };
+    run.wait_for(check.marker)?;
+    screen(run, s, check, dir)?;
+    run.note("xtask: screen ok");
+    Ok(())
+}
+
+/// Runs `check`'s steps: each step's input (QEMU's monitor commands,
+/// translated by `web_input`) and then its pixels on the Test frame,
+/// dumped as a PPM until they match or PIXELS_WAIT passes.
+fn screen(run: &mut NodeRun, s: &Scenario, check: &ScreenCheck, dir: &Path) -> Result {
+    let mut at = WebPointer::default();
+    for (n, step) in check.steps.iter().enumerate() {
+        if !step.after.is_empty() {
+            run.wait_for(step.after).map_err(|e| format!("step {n}: {e}"))?;
+        }
+        for command in step.input {
+            for line in web_input(command, &mut at).map_err(|e| format!("step {n}: {e}"))? {
+                run.ask(&line, ANSWER_WAIT).map_err(|e| format!("step {n}: {e}"))?;
+            }
+        }
+        if step.pixels.is_empty() {
+            continue;
+        }
+        let ppm = dir.join(format!("{}.screen{n}.ppm", s.name));
+        let began = Instant::now();
+        loop {
+            let _ = std::fs::remove_file(&ppm);
+            let checked = run
+                .ask(&format!("frame {}", ppm.display()), ANSWER_WAIT)
+                .and_then(|_| read_ppm(&ppm))
+                .and_then(|(w, h, rgb)| check_pixels(w, h, &rgb, step.pixels));
+            match checked {
+                Ok(()) => break,
+                Err(e) if began.elapsed() >= PIXELS_WAIT => {
+                    return Err(format!(
+                        "step {n}: {e} (for {} s; the frame is {})",
+                        PIXELS_WAIT.as_secs(),
+                        ppm.display()
+                    ));
+                }
+                Err(_) => thread::sleep(Duration::from_millis(200)),
+            }
+        }
+        let _ = ppm_to_png(&ppm, &ppm.with_extension("png"));
+    }
+    Ok(())
+}
+
+/// The scenario's expected lines are in the log, and no thread trapped
+/// or panicked.
+fn check_log(log: &str, s: &Scenario) -> Result {
+    if let Some(line) = log.lines().find(|l| l.contains(" trapped: ") || l.contains("panicked at"))
+    {
+        return Err(format!("the log says {line:?}"));
+    }
+    let missing: Vec<&str> = s.expect.iter().copied().filter(|e| !log.contains(e)).collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("expected lines missing from the log: {missing:?}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_input_becomes_absolute() {
+        let mut at = WebPointer::default();
+        assert_eq!(web_input("mouse_move 0 255", &mut at).unwrap(), ["pointer 640 655 0"]);
+        assert_eq!(web_input("mouse_move 0 121", &mut at).unwrap(), ["pointer 640 776 0"]);
+        assert_eq!(web_input("mouse_button 1", &mut at).unwrap(), ["pointer 640 776 1"]);
+        assert_eq!(web_input("mouse_button 0", &mut at).unwrap(), ["pointer 640 776 0"]);
+        // Clamped to the frame, as a screen's edge stops a mouse.
+        assert_eq!(web_input("mouse_move 900 900", &mut at).unwrap(), ["pointer 1279 799 0"]);
+        assert_eq!(
+            web_input("mouse_move -9 0 1", &mut at).unwrap(),
+            ["pointer 1270 799 0", "wheel 1"]
+        );
+    }
+
+    #[test]
+    fn keys_press_in_order_and_release_in_reverse() {
+        let mut at = WebPointer::default();
+        assert_eq!(
+            web_input("sendkey meta_l", &mut at).unwrap(),
+            ["key MetaLeft down", "key MetaLeft up"]
+        );
+        assert_eq!(
+            web_input("sendkey alt-f4", &mut at).unwrap(),
+            ["key AltLeft down", "key F4 down", "key F4 up", "key AltLeft up"]
+        );
+        assert_eq!(web_input("sendkey esc", &mut at).unwrap()[0], "key Escape down");
+        assert_eq!(web_input("sendkey a", &mut at).unwrap()[0], "key KeyA down");
+        assert_eq!(web_input("sendkey 7", &mut at).unwrap()[0], "key Digit7 down");
+        assert!(web_input("sendkey f13", &mut at).is_err());
+        assert!(web_input("screendump x", &mut at).is_err());
+        assert!(web_input("mouse_move 1", &mut at).is_err());
+    }
+
+    #[test]
+    fn every_wasm_screen_check_can_be_brought() {
+        for s in WASM_SCENARIOS {
+            let Some(check) = screen_check(s.name) else { continue };
+            let mut at = WebPointer::default();
+            for step in check.steps {
+                for command in step.input {
+                    web_input(command, &mut at).unwrap_or_else(|e| panic!("{}: {e}", s.name));
+                }
+            }
+        }
+    }
+}

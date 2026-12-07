@@ -58,6 +58,7 @@ mod lx_expect;
 mod stub_audit;
 mod telemetry;
 mod vmtime;
+mod wasm;
 mod wpt;
 mod wsl_rootfs;
 // The manifest's format and SHA-256 are the kernel's own code (one
@@ -3988,6 +3989,10 @@ commands:
                serve <nginx|nginx_master|nginx_tls|go_http|...> [port, default 8080]
   um-test      run the program scenarios gala-um supports (runs_in_um) in gala-um,
                the NT layer as a Linux process (docs/GALA_UM.md)
+  wasm         build the kernel's web platform for WebAssembly (the wasm/ crate,
+               target/wasm; docs/GALA_WEB.md)
+  wasm-test    build it and run its scenarios in Node (wasm::WASM_SCENARIOS):
+               wasm-test [filter]; `test --no-wasm` leaves it out of the gate
   fault-test   run programs in gala-um with failures injected (failpoint=);
                each must end without a panic, abort or hang:
                fault-test [program filter] [--sweep[=frame|net_tx]: fail each heap
@@ -4063,130 +4068,140 @@ fn main() -> ExitCode {
     lint::enable_hook(&root());
     let release = args.iter().any(|a| a == "--release");
     let headless = args.iter().any(|a| a == "--headless");
-    let result =
-        match args.first().map(String::as_str) {
-            Some("build") => build(release, "gala-os", "").map(drop),
-            Some("run") => build(release, "gala-os", "").and_then(|iso| run(&iso, headless)),
-            // gala-um first: it fails in seconds, before minutes of boots.
-            Some("lint") => lint::cli(&root(), args.iter().any(|a| a == "--full")),
-            Some("test") => lint::cli(&root(), false)
-                .and_then(|()| stub_audit::stub_audit(&root()))
-                .and_then(|()| unit_tests())
-                .and_then(|()| alloc_audit(release, None, false))
-                .and_then(|()| um_test(release))
-                .and_then(|()| replay_test(release))
-                // `--no-boot`: everything but the boot scenarios (CI boots
-                // them in parallel jobs with XTASK_SHARD).
-                .and_then(|()| {
-                    if args.iter().any(|a| a == "--no-boot") {
-                        Ok(())
-                    } else {
-                        boot_tests(release, None)
-                    }
-                }),
-            Some("boot-test") => boot_test_command(release, &args),
-            Some("snapshots") => snapshot::cli(&target_dir(), &args[1..]),
-            Some("hotswap-diff") => hotswap_diff(&args[1..]),
-            Some("gen-trace") => gentrace::gen_trace(&root()),
-            Some("export-tests") => build_kernel(release)
-                .and_then(|()| build_arm64_programs())
-                .and_then(|()| export_tests()),
-            Some("report") => gala_report(release),
-            Some("docker-test") => docker_test(&args[1..]),
-            Some("screenshot") => screenshot(release, &args[1..]),
-            Some("bake-fonts") => bake_fonts(),
-            Some("bake-icons") => bake_icons(),
-            Some("iso") => iso(release, &args[1..]),
-            Some("serve") => serve(release, &args[1..]),
-            Some("um-test") => um_test(release),
-            Some("replay-test") => replay_test(release),
-            Some("fault-test") => fault_test(
-                release,
-                args.get(1).filter(|a| !a.starts_with("--")),
-                args.iter().find_map(|a| match a.as_str() {
-                    "--sweep" => Some("heap"),
-                    _ => a.strip_prefix("--sweep="),
-                }),
-            ),
-            Some("sim-test") => {
-                let value = |name: &str| -> Option<String> {
-                    let eq = format!("{name}=");
-                    args.iter().enumerate().find_map(|(i, a)| match a.strip_prefix(&eq) {
-                        Some(v) => Some(v.to_string()),
-                        None if a == name => args.get(i + 1).cloned(),
-                        None => None,
-                    })
-                };
-                let number = |name: &str| value(name).map(|v| v.parse::<u64>());
-                match (number("--seeds").transpose(), number("--seed").transpose()) {
-                    (Ok(seeds), Ok(seed)) => sim_test(
-                        release,
-                        args.get(1).filter(|a| !a.starts_with("--")),
-                        seeds.unwrap_or(SIM_SEEDS),
-                        seed,
-                        args.iter().any(|a| a == "--all"),
-                    ),
-                    _ => Err("usage: cargo xtask sim-test [filter] [--seeds N] [--seed S] [--all]"
-                        .into()),
+    let result = match args.first().map(String::as_str) {
+        Some("build") => build(release, "gala-os", "").map(drop),
+        Some("run") => build(release, "gala-os", "").and_then(|iso| run(&iso, headless)),
+        // gala-um first: it fails in seconds, before minutes of boots.
+        Some("lint") => lint::cli(&root(), args.iter().any(|a| a == "--full")),
+        Some("test") => lint::cli(&root(), false)
+            .and_then(|()| stub_audit::stub_audit(&root()))
+            .and_then(|()| unit_tests())
+            .and_then(|()| alloc_audit(release, None, false))
+            .and_then(|()| um_test(release))
+            .and_then(|()| replay_test(release))
+            // gala in WebAssembly, in Node (CI's `wasm` job runs it on
+            // its own: `--no-wasm` there).
+            .and_then(|()| {
+                if args.iter().any(|a| a == "--no-wasm") { Ok(()) } else { wasm::wasm_test(None) }
+            })
+            // `--no-boot`: everything but the boot scenarios (CI boots
+            // them in parallel jobs with XTASK_SHARD).
+            .and_then(|()| {
+                if args.iter().any(|a| a == "--no-boot") {
+                    Ok(())
+                } else {
+                    boot_tests(release, None)
+                }
+            }),
+        Some("boot-test") => boot_test_command(release, &args),
+        Some("snapshots") => snapshot::cli(&target_dir(), &args[1..]),
+        Some("hotswap-diff") => hotswap_diff(&args[1..]),
+        Some("gen-trace") => gentrace::gen_trace(&root()),
+        Some("export-tests") => build_kernel(release)
+            .and_then(|()| build_arm64_programs())
+            .and_then(|()| export_tests()),
+        Some("report") => gala_report(release),
+        Some("docker-test") => docker_test(&args[1..]),
+        Some("screenshot") => screenshot(release, &args[1..]),
+        Some("bake-fonts") => bake_fonts(),
+        Some("bake-icons") => bake_icons(),
+        Some("iso") => iso(release, &args[1..]),
+        Some("serve") => serve(release, &args[1..]),
+        Some("um-test") => um_test(release),
+        Some("wasm") => wasm::build().map(drop),
+        Some("wasm-test") => {
+            wasm::wasm_test(args.get(1).filter(|a| !a.starts_with("--")).map(String::as_str))
+        }
+        Some("replay-test") => replay_test(release),
+        Some("fault-test") => fault_test(
+            release,
+            args.get(1).filter(|a| !a.starts_with("--")),
+            args.iter().find_map(|a| match a.as_str() {
+                "--sweep" => Some("heap"),
+                _ => a.strip_prefix("--sweep="),
+            }),
+        ),
+        Some("sim-test") => {
+            let value = |name: &str| -> Option<String> {
+                let eq = format!("{name}=");
+                args.iter().enumerate().find_map(|(i, a)| match a.strip_prefix(&eq) {
+                    Some(v) => Some(v.to_string()),
+                    None if a == name => args.get(i + 1).cloned(),
+                    None => None,
+                })
+            };
+            let number = |name: &str| value(name).map(|v| v.parse::<u64>());
+            match (number("--seeds").transpose(), number("--seed").transpose()) {
+                (Ok(seeds), Ok(seed)) => sim_test(
+                    release,
+                    args.get(1).filter(|a| !a.starts_with("--")),
+                    seeds.unwrap_or(SIM_SEEDS),
+                    seed,
+                    args.iter().any(|a| a == "--all"),
+                ),
+                _ => {
+                    Err("usage: cargo xtask sim-test [filter] [--seeds N] [--seed S] [--all]"
+                        .into())
                 }
             }
-            Some("bench") => {
-                // The file is the first argument that is not a flag,
-                // wherever it stands: --release is accepted anywhere for
-                // every other command, and taking position 1 alone made
-                // `bench --release <file>` print an empty Windows column
-                // instead of saying the file had been ignored.
-                bench(release, args[1..].iter().find(|a| !a.starts_with("--")).map(Path::new))
-            }
-            Some("lx-expect") => lx_expect::lx_expect(&args[1..]),
-            Some("qemu") => build_qemu(),
-            Some("fetch-debs") => fetch_debs(),
-            Some("stub-audit") => stub_audit::stub_audit(&root()),
-            Some("alloc-audit") => alloc_audit(
-                release,
-                args.get(1).filter(|a| !a.starts_with("--")).map(Path::new),
-                args.iter().any(|a| a == "--all"),
-            ),
-            Some("symbolize") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(log) => fs::read_to_string(log)
-                    .map_err(|e| format!("reading {log}: {e}"))
-                    .map(|text| print!("{}", symbolize(release, &text))),
-                None => Err("usage: cargo xtask symbolize <serial log> [--release]".into()),
-            },
-            Some("triage") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(log) => triage_command(Path::new(log), args.get(2).map(Path::new)),
-                None => Err("usage: cargo xtask triage <serial log> [<events.jsonl>]".into()),
-            },
-            Some("events") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(file) => fs::read_to_string(file)
-                    .map_err(|e| format!("reading {file}: {e}"))
-                    .map(|text| print!("{}", triage::events_summary(&text))),
-                None => Err("usage: cargo xtask events <events.jsonl>".into()),
-            },
-            Some("feed") => feed::cli(&args[1..]),
-            Some("disk-files") => diskimage::disk_files(&args[1..]),
-            Some("office-source") => office_source_command(&args[1..]),
-            Some("release-tree") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(dir) => release_tree(release, Path::new(dir)),
-                None => Err("usage: cargo xtask release-tree <dir> [--release]".into()),
-            },
-            Some("otel") => otel_cli(&args[1..]),
-            Some("profile") => profile_cli(&args[1..]),
-            Some("perfetto") => perfetto_cli(&args[1..]),
-            Some("serve-page") => serve_page(),
-            Some("wpt-compare") => wpt::compare(),
-            Some("relay") => {
-                wpt::relay(args.get(1).map_or("", String::as_str), args.get(2).map(String::as_str))
-            }
-            Some("compare") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(windows) => compare_reports(Path::new(windows), args.get(2).map(Path::new)),
-                None => Err("usage: cargo xtask compare <windows.json> [<gala.json>]".into()),
-            },
-            _ => {
-                eprint!("{USAGE}");
-                return ExitCode::from(2);
-            }
-        };
+        }
+        Some("bench") => {
+            // The file is the first argument that is not a flag,
+            // wherever it stands: --release is accepted anywhere for
+            // every other command, and taking position 1 alone made
+            // `bench --release <file>` print an empty Windows column
+            // instead of saying the file had been ignored.
+            bench(release, args[1..].iter().find(|a| !a.starts_with("--")).map(Path::new))
+        }
+        Some("lx-expect") => lx_expect::lx_expect(&args[1..]),
+        Some("qemu") => build_qemu(),
+        Some("fetch-debs") => fetch_debs(),
+        Some("stub-audit") => stub_audit::stub_audit(&root()),
+        Some("alloc-audit") => alloc_audit(
+            release,
+            args.get(1).filter(|a| !a.starts_with("--")).map(Path::new),
+            args.iter().any(|a| a == "--all"),
+        ),
+        Some("symbolize") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(log) => fs::read_to_string(log)
+                .map_err(|e| format!("reading {log}: {e}"))
+                .map(|text| print!("{}", symbolize(release, &text))),
+            None => Err("usage: cargo xtask symbolize <serial log> [--release]".into()),
+        },
+        Some("triage") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(log) => triage_command(Path::new(log), args.get(2).map(Path::new)),
+            None => Err("usage: cargo xtask triage <serial log> [<events.jsonl>]".into()),
+        },
+        Some("events") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(file) => fs::read_to_string(file)
+                .map_err(|e| format!("reading {file}: {e}"))
+                .map(|text| print!("{}", triage::events_summary(&text))),
+            None => Err("usage: cargo xtask events <events.jsonl>".into()),
+        },
+        Some("feed") => feed::cli(&args[1..]),
+        Some("disk-files") => diskimage::disk_files(&args[1..]),
+        Some("office-source") => office_source_command(&args[1..]),
+        Some("release-tree") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(dir) => release_tree(release, Path::new(dir)),
+            None => Err("usage: cargo xtask release-tree <dir> [--release]".into()),
+        },
+        Some("otel") => otel_cli(&args[1..]),
+        Some("profile") => profile_cli(&args[1..]),
+        Some("perfetto") => perfetto_cli(&args[1..]),
+        Some("serve-page") => serve_page(),
+        Some("wpt-compare") => wpt::compare(),
+        Some("relay") => {
+            wpt::relay(args.get(1).map_or("", String::as_str), args.get(2).map(String::as_str))
+        }
+        Some("compare") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(windows) => compare_reports(Path::new(windows), args.get(2).map(Path::new)),
+            None => Err("usage: cargo xtask compare <windows.json> [<gala.json>]".into()),
+        },
+        _ => {
+            eprint!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         // A hot-swapped run whose scenario printed what it expects: its own
@@ -20518,6 +20533,8 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("office_excel", OFFICE_EXCEL_SCREEN),
     ("start_menu", START_MENU_SCREEN),
     ("desktop_at_boot", DESKTOP_AT_BOOT_SCREEN),
+    // gala in WebAssembly (wasm::WASM_SCENARIOS): the same desktop, in Node.
+    ("wasm_desktop", DESKTOP_AT_BOOT_SCREEN),
     ("install_to_disk", DESKTOP_AT_BOOT_SCREEN),
     ("taskmgr", TASKMGR_SCREEN),
     ("explorer", EXPLORER_SCREEN),
@@ -21783,6 +21800,12 @@ fn dump_and_check(
     }
     let (w, h, rgb) = read_ppm(&ppm)?;
     let _ = ppm_to_png(&ppm, &iso.with_extension(format!("screen{n}.png")));
+    check_pixels(w, h, &rgb, step.pixels)
+}
+
+/// Checks `pixels` against a picture of `w` x `h` RGB bytes (a screendump,
+/// a Test frame's dump, gala in WebAssembly's frame: `wasm::wasm_test`).
+fn check_pixels(w: usize, h: usize, rgb: &[u8], pixels: &[PixelCheck]) -> Result {
     let at = |x: u32, y: u32| -> Option<u32> {
         if x as usize >= w || y as usize >= h {
             return None;
@@ -21793,7 +21816,7 @@ fn dump_and_check(
     let close = |a: u32, b: u32| {
         (0..3).all(|k| ((a >> (8 * k)) & 0xff).abs_diff((b >> (8 * k)) & 0xff) <= 0x40)
     };
-    for &p in step.pixels {
+    for &p in pixels {
         match p {
             PixelCheck::At(x, y, want) => {
                 let got = at(x, y);
