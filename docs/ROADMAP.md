@@ -67,8 +67,8 @@ The ordering rules in force (set by the owner):
 **Next (the owner): a laptop that runs gala and takes every release by
 itself.** In order:
 1. **The desktop on ARM** (item AR, "Next" 0): the downloadable
-   aarch64 image boots to a desktop that keyboard and mouse can use,
-   GTK programs on aarch64, `arm_lx_wl_popup`'s hang.
+   aarch64 image boots to a desktop that keyboard and mouse can use
+   (done), GTK programs on aarch64 (done), `arm_lx_wl_popup`'s hang.
 2. **The installer** (item IN): gala installed from its USB image onto
    a machine's disk, which then boots by itself.
 3. **Live update working end to end** (items R8 and R9, on item HW's
@@ -228,7 +228,7 @@ has a section under "Open items".
 | LX | Linux personality | in progress | seams 2, 3, 6 and milestone 1 done, seam 4's Linux side (links, case-sensitive directories, modes kept); static busybox runs (milestone 2), TCP sockets, threads, futex, epoll; file mappings, glibc's dynamic programs (LD step 1); seam 5's first core object, AF_UNIX sockets, and memfd (LD step 2) |
 | CT | Linux containers: Podman and Docker on Linux, reached from Windows | in progress | the WSL facade's core (`wsl`, `wsl_terminal`); next the Linux side first: rootless Podman, then cgroups, networking, rootful Podman and Docker Engine, nesting, then Kubernetes (k3s, kind); then Docker's Windows CLI over a relayed `\\.\pipe\docker_engine` and Podman for Windows; Docker Desktop in "Later" |
 | LD | Desktop Linux applications | in progress | step 1: dynamically linked glibc programs run through ld.so (`lx_dyn`); step 2: memfd and AF_UNIX sockets with SCM_RIGHTS (`lx_memfd`, `lx_unix`), the Wayland wire format (`wl_abi`) and the first in-kernel Wayland server (wl_compositor, wl_shm, xdg_wm_base, wl_output; toplevels as desktop windows: `lx_wl`), wl_seat input and window control (`lx_wl_input`), weston-simple-shm (`lx_simple_shm`), popups (`lx_wl_popup`); step 3: the first GTK program, its window drawn and clicked (`lx_gtk`, GTK 3 on a Linux root of Ubuntu's packages); step 5: X11 programs through rootless Xwayland, gala its window manager, xterm on a pty (`lx_xterm`), GTK under X11 (`lx_gtk_x11`); step 6's first part: a distribution's desktop in one window (`lx_xdesktop`); step 7: Linux distributions in the start menu (`linux_menu`); step 9: GIMP 3.2 in batch mode, its saved file Ubuntu 26.04's byte for byte (`lx_gimp_batch`; System V shared memory: `lx_shm`; sysinfo: `lx_sysinfo`), and on the desktop: its window, in.png opened, Colors > Invert and File > Export, the exported file Ubuntu 26.04's byte for byte (`lx_gimp`); next: all of GIMP's plug-ins |
-| AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 156 x64 scenarios run on it as ARM64 twins; state dumps at a timeout; Linux programs run on aarch64 too (40 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; next (the owner) the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`) and GTK runs (`arm_lx_gtk`); the popup hang left |
+| AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 156 x64 scenarios run on it as ARM64 twins; state dumps at a timeout; Linux programs run on aarch64 too (40 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: the popup hang, rpcrt4's floating-point arguments, the firmware countdown's cause, a real ARM64 machine |
 | VM | Virtual machines on gala | later | wanted, not scheduled (the owner); step 1: QEMU's emulation (TCG) as an ordinary program, a small Linux guest booted inside gala; step 2: gala as the hypervisor (VT-x/AMD-V, ARM's EL2) behind Linux's `/dev/kvm`, then the Windows Hypervisor Platform (`WinHvPlatform.dll`) |
 | XT | 64-bit Windows programs on ARM64 | planned | dynamic binary translation of x64 code, then 32-bit x86 (WOW64 on ARM; Office's x86 installer); after AR |
 | AN | Android applications | planned | binder, ART, SwiftShader graphics; x86_64 images first |
@@ -6402,11 +6402,13 @@ on the seams item PT prepared: native ARM64 Windows programs
    with 4 at once beside 2-3 busy host loops), nor on CI since. The
    state dump now says which (`a round would find work`, each
    client's socket) and names Linux calls in the flight records.
-2. User mode, the rest: the desktop Linux applications run on aarch64
-   from their roots' arm64 builds (`DEBS_ARM64`): GTK (`arm_lx_gtk`,
-   `arm_lx_gtk_x11`), xterm, a distribution's desktop, GIMP and
-   Inkscape (`arm_lx_xterm`, `arm_lx_xdesktop`, `arm_lx_gimp(_batch)`,
-   `arm_lx_inkscape(_batch)`). arch_prctl_test and signal_test stay x86_64's (the
+2. User mode, the rest. Done: the desktop Linux applications run on
+   aarch64 from their roots' arm64 builds (`DEBS_ARM64`) and pass in
+   CI's gate: GTK (`arm_lx_gtk`, `arm_lx_gtk_x11`), xterm, a
+   distribution's desktop, GIMP and Inkscape (`arm_lx_xterm`,
+   `arm_lx_xdesktop`, `arm_lx_gimp(_batch)`,
+   `arm_lx_inkscape(_batch)`); their open flakes are under "Known
+   issues and stopgaps". Stay x86-64's by design: arch_prctl_test and signal_test stay x86_64's (the
    call and the sigcontext fields they check are x86's; the aarch64
    signal frame is pipe_test's, id_test's, altstack_test's and
    seccomp_test's).
@@ -6425,6 +6427,14 @@ on the seams item PT prepared: native ARM64 Windows programs
    stops firing (EDK2's TimerDxe and DXE core timer list against QEMU's
    virtual timer); a debug build of the firmware with its DEBUG_INFO
    log is the way in.
+
+4. A real ARM64 machine: every aarch64 scenario so far runs under
+   QEMU's emulation (TCG), which keeps instruction fetch coherent by
+   itself and orders memory more strongly than hardware may, so a
+   missing cache flush or barrier shows only on hardware. First KVM on
+   an ARM64 host (the same `virt` machine, real cores: the scenarios
+   as they are, with `-accel kvm`), then an ARM64 laptop through item
+   HW (its firmware's devices: HW step 4).
 
 **Done when**: the boot scenarios of the native ARM64 test programs pass
 on aarch64 in CI.
