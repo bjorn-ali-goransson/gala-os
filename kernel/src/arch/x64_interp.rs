@@ -382,6 +382,11 @@ impl<M: Mirror> Bus for SpaceBus<'_, M> {
     }
 
     fn rdtsc(&mut self) -> u64 {
+        // The web platform has no cycle counter: its monotonic clock in
+        // nanoseconds (a 1 GHz time-stamp counter).
+        #[cfg(feature = "web")]
+        return crate::web::threads::raw_ns();
+        #[cfg(not(feature = "web"))]
         crate::arch::cpu::cycles()
     }
 

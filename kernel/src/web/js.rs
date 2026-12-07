@@ -47,6 +47,15 @@ unsafe extern "C" {
     /// Where the web block is (`super::block`): the page reads the frame
     /// and writes its input there.
     safe fn gala_web_block(addr: usize);
+    /// The size in bytes of the page's file bundle (`super::bundle`; 0:
+    /// none).
+    safe fn gala_bundle_size() -> f64;
+    /// Copies the bundle's bytes from `offset`, `len` of them, to `ptr`;
+    /// false if the page has no such bytes.
+    fn gala_bundle_read(ptr: *mut u8, offset: f64, len: usize) -> bool;
+    /// `run=` ended: `status` is the last program's exit status (Node's
+    /// node-run.mjs exits with it, the page shows it).
+    safe fn gala_run_done(status: u32);
 }
 
 pub fn log(text: &str) {
@@ -114,4 +123,38 @@ pub fn notify(word: &core::sync::atomic::AtomicU32) {
 
 pub fn web_block(addr: usize) {
     gala_web_block(addr)
+}
+
+/// The page's file bundle (`super::bundle`), if it gave one.
+pub fn bundle() -> Option<Vec<u8>> {
+    let size = gala_bundle_size();
+    if size.is_nan() || size <= 0.0 {
+        return None;
+    }
+    let Ok(len) = usize::try_from(size as u64) else {
+        crate::error!("web: bundle: {size} bytes do not fit the address space");
+        return None;
+    };
+    let mut buf: Vec<u8> = Vec::new();
+    if buf.try_reserve_exact(len).is_err() {
+        crate::error!("web: bundle: no memory for its {len} bytes");
+        return None;
+    }
+    buf.resize(len, 0);
+    // In pieces of 16 MiB (the page copies each into shared memory).
+    const PIECE: usize = 16 << 20;
+    for (k, chunk) in buf.chunks_mut(PIECE).enumerate() {
+        let offset = (k * PIECE) as f64;
+        // SAFETY: a valid buffer of that length, written during the call.
+        if !unsafe { gala_bundle_read(chunk.as_mut_ptr(), offset, chunk.len()) } {
+            crate::error!("web: bundle: the page could not give bytes at {offset}");
+            return None;
+        }
+    }
+    Some(buf)
+}
+
+/// Tells the page `run=` ended with `status`.
+pub fn run_done(status: u32) {
+    gala_run_done(status)
 }

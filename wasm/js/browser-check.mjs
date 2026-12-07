@@ -2,7 +2,8 @@
 // loads the page in Playwright's Chromium and checks that the console
 // session's desktop is drawn on the canvas, that the Windows key opens
 // the start menu and that a click on the start button closes it again
-// (the page's DOM input through SESSION_INPUT's path). Prints what it
+// (the page's DOM input through SESSION_INPUT's path), and, when the URL's
+// command line has run=, that the run ends with status 0. Prints what it
 // measured; keeps a screenshot. Usage:
 //
 //   node wasm/js/browser-check.mjs <url> <screenshot.png>
@@ -73,8 +74,15 @@ try {
       await waitPixel(640, 300, blue, 'the wallpaper after a click on the start button');
     }
   }
+  // run= in the URL (wasm-serve --check: hello.exe): the program ran
+  // interpreted and ended with status 0.
+  if (new URL(url).searchParams.get('cmdline')?.includes('run=')) {
+    await page.waitForFunction(() => window.gala.stats.runStatus !== null, null, { timeout: 30000 });
+    const run = await page.evaluate(() => window.gala.stats.runStatus);
+    if (run !== 0) fail(`run= ended with status 0x${run.toString(16)}`);
+  }
   const s = await page.evaluate(() => ({ ...window.gala.stats, ...window.gala.gala.stats() }));
-  console.error(`browser-check: live in ${s.liveMs.toFixed(0)} ms; ${s.frames} frames copied, ${(s.blitMs / s.frames).toFixed(2)} ms each on average; ${s.workers} Workers; memory ${(s.memoryBytes / 1048576).toFixed(1)} MiB`);
+  console.error(`browser-check: live in ${s.liveMs.toFixed(0)} ms;${s.runStatus === null ? '' : ` run= ended with status ${s.runStatus}`}; ${s.frames} frames copied, ${(s.blitMs / s.frames).toFixed(2)} ms each on average; ${s.workers} Workers; memory ${(s.memoryBytes / 1048576).toFixed(1)} MiB`);
 } catch (e) {
   fail(e.message);
 }

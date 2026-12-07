@@ -4001,8 +4001,10 @@ commands:
   wasm-test    build it and run its scenarios in Node (wasm::WASM_SCENARIOS):
                wasm-test [filter]; `test --no-wasm` leaves it out of the gate
   wasm-serve   build it and serve it to a browser on 127.0.0.1 (cross-origin
-               isolated): wasm-serve [--port N] [--check: load it in Playwright's
-               Chromium, check the desktop is drawn, then stop]
+               isolated): wasm-serve [--port N] [--run=<program>.exe[,...]: serve
+               their bundle; the URL it prints runs them] [--check: load it in
+               Playwright's Chromium, check the desktop is drawn and
+               run=hello.exe (or --run=) ends with status 0, then stop]
   fault-test   run programs in gala-um with failures injected (failpoint=);
                each must end without a panic, abort or hang:
                fault-test [program filter] [--sweep[=frame|net_tx]: fail each heap
@@ -16802,13 +16804,25 @@ fn um_command(um: &Path, s: &Scenario, options: &[String]) -> Result<Command> {
         cmd.arg(format!("--quota={spec}"));
     }
     // Its boot modules, from user/bin (checked in) as `--module=`.
+    for (dir, file_name, host) in um_modules(name, program)? {
+        cmd.arg(format!("--module={dir}/{file_name}={}", host.display()));
+    }
+    cmd.arg(root().join("user/bin").join(format!("{program}.exe"))).arg(percent_decode(args));
+    Ok(cmd)
+}
+
+/// The boot modules of scenario `name` running `program` as gala-um and
+/// the web platform's bundle (`wasm::bundle`) give them: (directory on
+/// C:, file name, the host file), from user/bin (checked in) or the
+/// prebuilt trees (fetched and checked on first use). The program itself
+/// is not among them.
+pub(crate) fn um_modules(name: &str, program: &str) -> Result<Vec<(String, String, PathBuf)>> {
+    let mut out = Vec::new();
     for (file, dir) in extra_modules(name) {
-        // The program itself is added by um.
         if file.ends_with(&format!("/{program}.exe")) {
             continue;
         }
         if file.starts_with("target/prebuilt/") {
-            // As for the boot tests: fetched (and checked) on first use.
             fetch_prebuilt(file.trim_end_matches('/'))?;
         }
         let (host, file_name) = match file.rsplit_once('/') {
@@ -16824,10 +16838,9 @@ fn um_command(um: &Path, s: &Scenario, options: &[String]) -> Result<Command> {
                 (root().join("user/bin").join(dll.exported_as), file)
             }
         };
-        cmd.arg(format!("--module={dir}/{file_name}={}", host.display()));
+        out.push((dir.to_string(), file_name.to_string(), host));
     }
-    cmd.arg(root().join("user/bin").join(format!("{program}.exe"))).arg(percent_decode(args));
-    Ok(cmd)
+    Ok(out)
 }
 
 /// `cmd` as a shell command line.

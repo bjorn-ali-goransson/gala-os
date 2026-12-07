@@ -293,10 +293,11 @@ pub fn print(args: fmt::Arguments) {
     crate::host::console_print(args);
 }
 
-/// A host platform: user-mode output goes to the host's (gala-um: stdout).
+/// A host platform: user-mode output goes to the host's (gala-um: stdout;
+/// web: the log's stream, under its own line discipline).
 #[cfg(host_std)]
-pub fn write_bytes(_pid: u64, bytes: &[u8]) {
-    crate::host::console_write_bytes(bytes);
+pub fn write_bytes(pid: u64, bytes: &[u8]) {
+    crate::host::console_write_bytes(pid, bytes);
 }
 
 #[cfg(host_std)]
@@ -443,7 +444,9 @@ pub fn end_program_line(pid: u64) {
 }
 
 #[cfg(host_std)]
-pub fn end_program_line(_pid: u64) {}
+pub fn end_program_line(pid: u64) {
+    crate::host::console_end_line(pid);
+}
 
 #[cfg(host_std)]
 pub fn release_overdue() {}

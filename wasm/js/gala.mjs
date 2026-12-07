@@ -121,8 +121,10 @@ export function memoryLimits(bytes) {
 }
 
 export class Gala {
-  // bytes: the module's; cmdline: the boot's command line.
-  constructor({ bytes, cmdline, makeWorker, log, out, onTrap, onExit }) {
+  // bytes: the module's; cmdline: the boot's command line; bundle: the
+  // files `run=` runs and loads (a Uint8Array, kernel/src/web/bundle.rs),
+  // or none; onDone(status): `run=` ended with that exit status.
+  constructor({ bytes, cmdline, bundle, makeWorker, log, out, onTrap, onExit, onDone }) {
     this.module = new WebAssembly.Module(bytes);
     const limits = memoryLimits(bytes);
     if (!limits.shared) throw new Error('the module\'s memory is not shared (built without atomics?)');
@@ -137,6 +139,8 @@ export class Gala {
     this.out = out;
     this.onTrap = onTrap ?? (() => {});
     this.onExit = onExit ?? (() => {});
+    this.onDone = onDone ?? (() => {});
+    this.bundle = bundle ?? null;
     this.block = 0;
     this.blockWaiters = [];
     this.workers = new Map();
@@ -181,6 +185,7 @@ export class Gala {
       stackTop: stackTop ?? 0,
       tls: tls ?? 0,
       name,
+      bundle: boot ? this.bundle : null,
     });
   }
 
@@ -213,6 +218,9 @@ export class Gala {
         this.onExit(m.id);
         break;
       }
+      case 'done':
+        this.onDone(m.status);
+        break;
       case 'trap':
         // The Worker logged it; the whole kernel is now suspect.
         this.trapped ??= m;

@@ -65,9 +65,21 @@ if (!crossOriginIsolated) {
 const params = new URLSearchParams(location.search);
 const cmdline = params.get('cmdline') ?? 'presenter=test';
 const bytes = await (await fetch('./gala_wasm.wasm')).arrayBuffer();
+// The programs' files (`cargo xtask wasm-serve --run=`), if served: run=
+// in the command line runs them.
+// The page's measurements (window.gala for the console and the checks);
+// runStatus: run='s exit status, once it ended.
+const stats = { frames: 0, blitMs: 0, lastBlitMs: 0, liveMs: 0, bootStarted: performance.now(), runStatus: null };
+const served = await fetch('./bundle.bin');
+const bundle = served.ok ? new Uint8Array(await served.arrayBuffer()) : null;
 const gala = new Gala({
   bytes,
   cmdline,
+  bundle,
+  onDone: (s) => {
+    stats.runStatus = s;
+    log(`web: page: run= ended with status 0x${s.toString(16).padStart(8, '0')}\n`);
+  },
   makeWorker: (onMessage) => {
     const w = new Worker(new URL('./worker.mjs', import.meta.url), { type: 'module' });
     w.onmessage = (e) => onMessage(e.data);
@@ -78,8 +90,6 @@ const gala = new Gala({
   out: (b) => log(new TextDecoder().decode(b)),
   onTrap: (m) => { status.textContent = `thread ${m.id} (${m.name}) trapped: the kernel stopped (see the log)`; },
 });
-// The page's measurements (window.gala for the console and the checks).
-const stats = { frames: 0, blitMs: 0, lastBlitMs: 0, liveMs: 0, bootStarted: performance.now() };
 window.gala = { gala, stats };
 gala.start();
 await gala.whenBlock();

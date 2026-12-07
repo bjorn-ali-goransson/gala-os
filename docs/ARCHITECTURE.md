@@ -518,6 +518,29 @@ the desktop are the same code.
   page-aligned allocations from frames, as the kernel heap does. User
   spaces are `SoftSpace` with nothing mirrored: no program code runs on
   the machine.
+- **User mode** (`web/entry.rs`): a program thread runs its x86-64
+  code in the interpreter (`arch::x64_interp::run::<Unmirrored,
+  Interpreted>`, the next section) on the thread's own Worker; system
+  calls, exceptions and the user-return hook are the NT layer's, as on
+  gala-um. Another thread asks it to pass through the hook (an APC, a
+  suspension, its end) with a per-thread flag the interpreter reads
+  between budgets (`threads::interrupt`). RDTSC reads the platform's
+  monotonic clock in nanoseconds.
+- **The bundle** (`web/bundle.rs`): the page's files, which the kernel
+  takes as boot modules: a `u32` count, then per file three
+  length-prefixed fields (its directory on C:, its name, its bytes).
+  xtask makes it from the module resolution gala-um's runs use
+  (`um_modules`); the page hands it over through `gala_bundle_size` and
+  `gala_bundle_read`. `run=` (and `args=`) run its programs one after
+  another on a "run" thread, as the kernel's boot does; the page learns
+  the last one's exit status (`gala_run_done`). A malformed bundle is an
+  error line and a ledger row, and no file is added.
+- **The console's line discipline** (`web/line.rs`): the log and the
+  programs' output share one stream (Node: standard error), as they
+  share the serial port on the metal kernel, and the same rule keeps a
+  program's line whole: kernel lines wait while a program's line is
+  open, until it ends, its process exits, 100 ms pass or 4 KiB are
+  held.
 - **Clock**: `performance.timeOrigin + performance.now()` from a start
   origin the page gives every Worker (each Worker's own `now()` starts
   at its creation), made monotonic across Workers; a "tick" thread
@@ -542,11 +565,12 @@ the desktop are the same code.
   `ThreadId` keeps 24 bits of slot under 32-bit addresses
   (`sched::INDEX_BITS`).
 
-Limits (milestone 1): no user mode (programs need the x86-64
-interpreter, milestone 2: entering user mode panics saying so, a start
-menu program is refused with a warning and a ledger record), no disk,
-no network; a thread's stack is never freed (Workers end only at
-exit, which no M1 thread does).
+Limits: no disk (programs come in the bundle), no network; a thread's
+stack is never freed; a new thread's Worker starts asynchronously, after
+the page's main thread makes it (iocp_test and wait_test give a new
+thread 20 ms to block and see it late; a pool of started Workers is
+milestone 3's); no processors to pin a thread to (the processor number
+does not follow the affinity).
 
 ## The x86-64 interpreter
 
@@ -628,8 +652,7 @@ are never disassembled.
   (leaf 7 is beyond the highest leaf). A bit is added with its
   instructions.
 - **The platform glue** `kernel/src/arch/x64_interp.rs` (`guest_x64`
-  with `host_std`: gala-um now, the web platform from milestone 2 step
-  10): `run::<Mirror, Host>(space, regs, gs_base) -> !` keeps a thread
+  with `host_std`: gala-um and the web platform): `run::<Mirror, Host>(space, regs, gs_base) -> !` keeps a thread
   in `x64emu::run` with a budget of 100,000 instructions, and hands each
   exit to the platform's `Host` (`syscall`, `exception`, `interrupted`,
   each returning the registers the thread resumes with after the
@@ -682,7 +705,7 @@ exception masked) and operands drawn towards the edges (zeros,
 denormals, the smallest normals, infinities, NaNs, values that round
 at a boundary). `user/isa_test` checks what the oracle does not reach
 (memory operands, the string instructions with DF, CMPXCHG16B, CPUID)
-the same on Windows, gala-um and `--interp`. The decoder's lengths are checked against GNU objdump on every
+the same on Windows, gala-um, `--interp` and the web platform. The decoder's lengths are checked against GNU objdump on every
 instruction of gala's own x64 binaries in user/bin (`cargo xtask
 x64emu-decode-check`: 342 images, about 6.5 million instructions).
 The programs: `cargo xtask um-test --interp`, the gala-um scenarios run

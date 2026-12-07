@@ -252,13 +252,17 @@ pub fn console_print(args: core::fmt::Arguments) {
 }
 
 /// A program's console output (`console::write_bytes`): to stdout.
-pub fn console_write_bytes(bytes: &[u8]) {
+pub fn console_write_bytes(_pid: u64, bytes: &[u8]) {
     use std::io::Write;
     let _host = HostCode::enter();
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(bytes);
     let _ = out.flush();
 }
+
+/// Process `pid` is gone (`console::end_program_line`): nothing to do,
+/// its output has a stream of its own.
+pub fn console_end_line(_pid: u64) {}
 
 /// A line that must get out (a panic, a crash): to stderr, after an
 /// empty line if `blank_before`.

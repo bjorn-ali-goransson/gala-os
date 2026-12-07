@@ -271,7 +271,7 @@ alone prints the usage.
 | `um-test` | the program scenarios that `runs_in_um`, in gala-um |
 | `um-test --interp [filter]` | the same programs with their code interpreted (`um --interp`): the ratchet `INTERP_PROGRAMS`, or what the filter names |
 | `x64emu-decode-check [file...]` | the x86-64 interpreter's decoder against objdump on every instruction of gala's own x64 binaries in user/bin ("The x86-64 interpreter") |
-| `wasm`, `wasm-test [filter]`, `wasm-serve [--port N] [--check]` | gala in WebAssembly: build the module, run its scenarios in Node, serve the page to a browser (`--check`: in Playwright's Chromium) ("gala in WebAssembly") |
+| `wasm`, `wasm-test [filter]`, `wasm-serve [--port N] [--run=<program>.exe] [--check]` | gala in WebAssembly: build the module, run its scenarios in Node, serve the page to a browser (`--run=`: with those programs' bundle; `--check`: in Playwright's Chromium) ("gala in WebAssembly") |
 | `fault-test [filter] [--sweep[=frame\|net_tx]]` | gala-um under injected failures ("Fault injection") |
 | `sim-test [filter] [--seeds N] [--seed S] [--all]` | gala-um's deterministic simulation ("Deterministic simulation") |
 | `replay-test` | record programs' inputs in gala-um and replay them, live and simulated |
@@ -1524,7 +1524,12 @@ web`) and run in Node or a browser page (docs/GALA_WEB.md, ROADMAP WA).
 runs `wasm::WASM_SCENARIOS` in Node: `wasm_desktop` is
 `desktop_at_boot`'s screen check (`SCREEN_SCENARIOS`, the same steps
 as QEMU's), its QEMU monitor input translated to page input by
-`wasm::web_input`. CI runs it in its own `wasm` job (the linux job's
+`wasm::web_input`; `wasm_hello` and `wasm_<program>` for each of
+`WASM_PROGRAMS` run programs interpreted from a bundle xtask makes
+(`target/wasm/<scenario>.bundle.bin`), node-run.mjs exiting with the
+program's status, which the scenario compares (about 50 s for all of
+them). A failed program scenario's command is printed: rerun it as is.
+CI runs it in its own `wasm` job (the linux job's
 `cargo xtask test --no-wasm`). `cargo xtask wasm-serve` serves the page
 on 127.0.0.1:8080; `--check` loads it in Playwright's Chromium.
 
@@ -1537,6 +1542,10 @@ on 127.0.0.1:8080; `--check` loads it in Playwright's Chromium.
   flags, `RUSTC_BOOTSTRAP=1`, `target/wasm`); a plain `cargo build -p
   gala_wasm` makes a module without shared memory, which the page
   refuses (`the module's memory is not shared`).
+- **A program that passes in gala-um `--interp` but not as a wasm
+  scenario** is the web platform's to explain (its threads, clock,
+  Workers), not the interpreter's: they share it. Add a program to
+  `WASM_PROGRAMS` as it passes, or name why it is left out.
 - **A Clippy check for wasm32 leaves `target/wasm32-unknown-unknown`**
   (about 250 MB) beside `target/wasm`; delete it when short of disk.
 

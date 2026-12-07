@@ -42,27 +42,242 @@ pub const WASM_TARGET: &str = "wasm32-unknown-unknown";
 /// The scenarios wasm-test runs: `cmdline` is the web boot's command line
 /// (what `gala_boot` reads, as the kernel's), `expect` the lines its log
 /// must have (with `xtask: screen ok` once its SCREEN_SCENARIOS check
-/// passed).
-pub(crate) const WASM_SCENARIOS: &[Scenario] = &[Scenario {
-    // ROADMAP WA milestone 1: the kernel's NT layer and its desktop built
-    // for WebAssembly, booted in Node: the console session's desktop
-    // shown by a Test frame in shared memory, and desktop_at_boot's
-    // screen check (DESKTOP_AT_BOOT_SCREEN: the taskbar, the start menu
-    // from the Windows key and from a click) with its input brought
-    // through SESSION_INPUT's path, as a browser page brings its DOM
-    // events.
-    name: "wasm_desktop",
-    cmdline: "presenter=test",
-    exit_status: XTASK_STOPS,
-    expect: &[
-        BOOT_OK_MARKER,
-        "presenter: test frame for session 1: 1280x800",
-        "desktop: session 1 is live",
-        "web: input thread reads the page's input",
-        "xtask: screen ok",
-        "desktop: clock: ",
-    ],
-}];
+/// passed). A scenario with `run=` gets the program's bundle (`bundle`:
+/// the program and the modules its gala-um scenario has) and ends when
+/// the program does: `exit_status` is node-run's, the program's status.
+pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
+    Scenario {
+        // ROADMAP WA milestone 1: the kernel's NT layer and its desktop built
+        // for WebAssembly, booted in Node: the console session's desktop
+        // shown by a Test frame in shared memory, and desktop_at_boot's
+        // screen check (DESKTOP_AT_BOOT_SCREEN: the taskbar, the start menu
+        // from the Windows key and from a click) with its input brought
+        // through SESSION_INPUT's path, as a browser page brings its DOM
+        // events.
+        name: "wasm_desktop",
+        cmdline: "presenter=test",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            BOOT_OK_MARKER,
+            "presenter: test frame for session 1: 1280x800",
+            "desktop: session 1 is live",
+            "web: input thread reads the page's input",
+            "xtask: screen ok",
+            "desktop: clock: ",
+        ],
+    },
+    Scenario {
+        // ROADMAP WA milestone 2 step 10: a program's x86-64 code run by the
+        // interpreter in WebAssembly, its file from the bundle.
+        name: "wasm_hello",
+        cmdline: "presenter=none run=hello.exe",
+        exit_status: 0,
+        expect: &[
+            "web: bundle: 1 of 1 files added",
+            "Hello from user mode!",
+            "process hello.exe (pid 4) exited with status 0x00000000",
+            "run: hello.exe finished with status 0x00000000",
+            "x64emu: hello.exe: ",
+        ],
+    },
+];
+
+/// gala-um programs also run as wasm scenarios (`wasm_<name>`, ROADMAP WA
+/// milestone 3's seed): their scenario's command line with
+/// `presenter=none`, their expected lines (those a kernel's boot alone
+/// prints left out, as for gala-um) and the interpreter's report line;
+/// node-run's exit status is the one the scenario expects of the program
+/// (`expected_exit`). Add a program as it passes. Each costs about half a
+/// second (a Node and a boot of its own). Left out: access_test (needs the
+/// galatest account `um_command` makes), afd_poll_test, ipv6_test,
+/// udp_test and sshfwd_test (the web platform has no network),
+/// smp_test and smpsched_test (no processors to pin a thread to: the
+/// processor number does not follow the affinity), iocp_test and
+/// wait_test (they give a new thread 20 ms to block, and a thread's
+/// Worker takes longer to start: ROADMAP WA milestone 3), smpmem_test
+/// (passes, in 11 s).
+pub(crate) const WASM_PROGRAMS: &[&str] = &[
+    "crash",
+    "abi_test",
+    "actctx_test",
+    "advapi32_test",
+    "apc_test",
+    "args_test",
+    "async_test",
+    "caps_test",
+    "clusapi_test",
+    "combase_test",
+    "comdlg32_test",
+    "console_test",
+    "context_test",
+    "cow_test",
+    "cxx_throw",
+    "d3dkmt_test",
+    "dbghelp_test",
+    "dir_test",
+    "dpapi_test",
+    "etw_test",
+    "etwarm_test",
+    "etwfields_test",
+    "etwlock_test",
+    "etwraw_test",
+    "exception_test",
+    "file_test",
+    "filemap_test",
+    "fpu_test",
+    "gpu_stub_test",
+    "guard_test",
+    "hardlink_test",
+    "iat_ret_test",
+    "iat_unwind_test",
+    "image_test",
+    "import_cost_test",
+    "import_strings_test",
+    "import_test",
+    "ioapc_test",
+    "iphlpapi_test",
+    "isa_test",
+    "kernel32_clr_test",
+    "kernel32_env_test",
+    "kernel32_file_test",
+    "kernel32_locale_test",
+    "kernel32_pool_test",
+    "kernel32_py_test",
+    "kernel32_sys_test",
+    "kernel32_system_test",
+    "kernel32_thread_test",
+    "keyed_event_test",
+    "kuser_test",
+    "ledger_test",
+    "loader_test",
+    "lock_test",
+    "manifest_test",
+    "metrics_test",
+    "missing_import_test",
+    "moniker_test",
+    "netapi32_test",
+    "object_test",
+    "olelink_test",
+    "oleload_test",
+    "peb_test",
+    "prng_test",
+    "registry_test",
+    "replay_test",
+    "rpcrt4_test",
+    "rtl_test",
+    "section_test",
+    "security_test",
+    "setupapi_test",
+    "setupcab_test",
+    "slc_test",
+    "smpsem_test",
+    "spi_test",
+    "sspi_test",
+    "startup_test",
+    "straddle_test",
+    "symlink_test",
+    "sync_test",
+    "sysinfo_test",
+    "thread_test",
+    "threadinfo_test",
+    "threadinput_test",
+    "timer_test",
+    "tls_test",
+    "token_test",
+    "unimplemented_test",
+    "vm_test",
+    "webservices_test",
+    "wofutil_test",
+    "writeback_test",
+    "xmllite_test",
+];
+
+/// WASM_SCENARIOS and the scenarios of WASM_PROGRAMS.
+pub(crate) fn wasm_scenarios() -> Result<Vec<Scenario>> {
+    let mut all = WASM_SCENARIOS.to_vec();
+    for &program in WASM_PROGRAMS {
+        let base = super::scenarios()
+            .iter()
+            .find(|s| s.name == program)
+            .ok_or(format!("WASM_PROGRAMS: no scenario {program}"))?;
+        let cmdline: Vec<&str> =
+            base.cmdline.split_whitespace().filter(|w| *w != "qemu_exit").collect();
+        let mut expect: Vec<&'static str> =
+            base.expect.iter().copied().filter(|e| !super::kernel_only(e)).collect();
+        expect.push(Box::leak(format!("x64emu: {program}.exe: ").into_boxed_str()));
+        all.push(Scenario {
+            name: Box::leak(format!("wasm_{program}").into_boxed_str()),
+            cmdline: Box::leak(format!("presenter=none {}", cmdline.join(" ")).into_boxed_str()),
+            exit_status: expected_exit(base.expect),
+            expect: Box::leak(expect.into_boxed_slice()),
+        });
+    }
+    Ok(all)
+}
+
+/// node-run's exit status for a program scenario expecting `expect`: the
+/// low byte (1 if that is 0) of the NT status its lines say the program
+/// ends with (`exited with status`, `finished with status`, `unhandled
+/// exception`), else 0.
+fn expected_exit(expect: &[&str]) -> i32 {
+    let status = expect.iter().find_map(|line| {
+        ["exited with status 0x", "finished with status 0x", "unhandled exception 0x"]
+            .iter()
+            .find_map(|p| line.split_once(p))
+            .and_then(|(_, hex)| u32::from_str_radix(hex.get(..8)?, 16).ok())
+    });
+    match status {
+        None | Some(0) => 0,
+        Some(s) if s & 0xff == 0 => 1,
+        Some(s) => (s & 0xff) as i32,
+    }
+}
+
+/// The program a scenario's `run=` names (without `.exe`), if any.
+fn run_program(s: &Scenario) -> Option<&'static str> {
+    let names = s.cmdline.split_whitespace().find_map(|w| w.strip_prefix("run="))?;
+    names.split(',').next()?.strip_suffix(".exe")
+}
+
+/// Writes the bundle of scenario `s` (kernel/src/web/bundle.rs's format):
+/// each program `run=` names, on C:\, and the modules its gala-um
+/// scenario (the scenario of that name) has, from the same resolution
+/// (`um_modules`). Returns its path.
+pub(crate) fn bundle(s: &Scenario) -> Result<PathBuf> {
+    let names = s.cmdline.split_whitespace().find_map(|w| w.strip_prefix("run=")).unwrap_or("");
+    let mut files: Vec<(String, String, PathBuf)> = Vec::new();
+    for name in names.split(',').filter(|n| !n.is_empty()) {
+        let program =
+            name.strip_suffix(".exe").ok_or(format!("{}: run={name}: not an .exe", s.name))?;
+        files.push((String::new(), name.to_string(), root().join("user/bin").join(name)));
+        for m in super::um_modules(program, program)? {
+            if !files.iter().any(|f| f.0 == m.0 && f.1 == m.1) {
+                files.push(m);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let count = u32::try_from(files.len()).map_err(|_| "too many files")?;
+    out.extend_from_slice(&count.to_le_bytes());
+    for (dir, name, host) in &files {
+        let data = std::fs::read(host).map_err(|e| format!("{}: {host:?}: {e}", s.name))?;
+        for field in [dir.as_bytes(), name.as_bytes(), &data] {
+            let n = u32::try_from(field.len()).map_err(|_| format!("{host:?}: over 4 GiB"))?;
+            out.extend_from_slice(&n.to_le_bytes());
+            out.extend_from_slice(field);
+        }
+    }
+    let path = target_dir().join("wasm").join(format!("{}.bundle.bin", s.name));
+    std::fs::create_dir_all(target_dir().join("wasm")).map_err(|e| e.to_string())?;
+    std::fs::write(&path, &out).map_err(|e| format!("{path:?}: {e}"))?;
+    eprintln!(
+        "xtask: wasm: bundle {} ({} files, {} KiB)",
+        path.display(),
+        files.len(),
+        out.len() / 1024
+    );
+    Ok(path)
+}
 
 /// How long one wasm-test scenario may run, all of it (a boot takes a
 /// second or two; the screen steps wait for pixels up to PIXELS_WAIT).
@@ -260,8 +475,11 @@ struct NodeRun {
 impl NodeRun {
     fn start(module: &Path, s: &Scenario, log_file: &Path) -> Result<NodeRun> {
         let mut cmd = Command::new(node()?);
-        cmd.arg(root().join("wasm/js/node-run.mjs"))
-            .arg(module)
+        cmd.arg(root().join("wasm/js/node-run.mjs"));
+        if run_program(s).is_some() {
+            cmd.arg(format!("--bundle={}", bundle(s)?.display()));
+        }
+        cmd.arg(module)
             .arg(s.cmdline)
             .current_dir(root())
             .stdin(Stdio::piped())
@@ -353,6 +571,22 @@ impl NodeRun {
         }
     }
 
+    /// Waits for node-run to exit by itself (a `run=` scenario): its exit
+    /// code, once its standard error is read to the end.
+    fn finished(&mut self) -> Result<i32> {
+        loop {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                // The rest of the log is on its way from the reader.
+                thread::sleep(Duration::from_millis(100));
+                return status.code().ok_or_else(|| format!("node-run ended by {status}"));
+            }
+            if self.left().is_err() {
+                return Err(format!("the program did not end within {} s", WASM_TIMEOUT.as_secs()));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Waits for `line` (a substring) in the log.
     fn wait_for(&mut self, line: &str) -> Result {
         loop {
@@ -402,7 +636,7 @@ fn node() -> Result<PathBuf> {
 pub fn wasm_test(filter: Option<&str>) -> Result {
     let module = build()?;
     let mut failed = Vec::new();
-    for s in WASM_SCENARIOS.iter().filter(|s| filter.is_none_or(|f| s.name.contains(f))) {
+    for s in wasm_scenarios()?.iter().filter(|s| filter.is_none_or(|f| s.name.contains(f))) {
         let started = Instant::now();
         match run_scenario(&module, s) {
             Ok(()) => eprintln!(
@@ -428,10 +662,22 @@ fn run_scenario(module: &Path, s: &Scenario) -> Result {
     std::fs::create_dir_all(&dir).map_err(|e| format!("{dir:?}: {e}"))?;
     let log_file = dir.join(format!("{}.log", s.name));
     let mut run = NodeRun::start(module, s, &log_file)?;
-    let result = drive(&mut run, s, &dir);
-    // The end-of-run report (the ledger, the clock), passed or not.
-    let ended = run.ask("end", ANSWER_WAIT);
-    let result = result.and_then(|()| ended.map(drop)).and_then(|()| check_log(&run.log(), s));
+    let result = if run_program(s).is_some() {
+        // The program's end ends the run (node-run exits with its status).
+        run.finished().and_then(|code| {
+            if code == s.exit_status {
+                Ok(())
+            } else {
+                Err(format!("node-run exited with {code}, not {}", s.exit_status))
+            }
+        })
+    } else {
+        let result = drive(&mut run, s, &dir);
+        // The end-of-run report (the ledger, the clock), passed or not.
+        let ended = run.ask("end", ANSWER_WAIT);
+        result.and_then(|()| ended.map(drop))
+    };
+    let result = result.and_then(|()| check_log(&run.log(), s));
     if let Err(e) = &result {
         // What explains it: the kernel's state dump, then the log and the
         // last frame kept.
@@ -600,10 +846,12 @@ mod tests {
 }
 
 /// The files `wasm-serve` serves (and nothing else): the page, its
-/// scripts, the module.
-fn served(path: &str, module: &Path) -> Option<(PathBuf, &'static str)> {
+/// scripts, the module and, with `--run=`, the bundle (`/bundle.bin`; the
+/// page runs without one when it is not there).
+fn served(path: &str, module: &Path, bundle: Option<&Path>) -> Option<(PathBuf, &'static str)> {
     let js = root().join("wasm").join("js");
     Some(match path {
+        "/bundle.bin" => (bundle?.to_path_buf(), "application/octet-stream"),
         "/" | "/index.html" => (js.join("index.html"), "text/html; charset=utf-8"),
         "/gala.mjs" => (js.join("gala.mjs"), "text/javascript; charset=utf-8"),
         "/worker.mjs" => (js.join("worker.mjs"), "text/javascript; charset=utf-8"),
@@ -615,7 +863,7 @@ fn served(path: &str, module: &Path) -> Option<(PathBuf, &'static str)> {
 /// Answers one HTTP request: a GET of a `served` file, with the headers
 /// that make the page cross-origin isolated (SharedArrayBuffer, which the
 /// module's shared memory is, needs them).
-fn answer(mut stream: std::net::TcpStream, module: &Path) {
+fn answer(mut stream: std::net::TcpStream, module: &Path, bundle: Option<&Path>) {
     let mut request = Vec::new();
     let mut buf = [0u8; 4096];
     while !request.windows(4).any(|w| w == b"\r\n\r\n") && request.len() < 65536 {
@@ -628,7 +876,7 @@ fn answer(mut stream: std::net::TcpStream, module: &Path) {
     let mut words = request.split_whitespace();
     let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
     let path = target.split('?').next().unwrap_or("");
-    let (status, kind, body) = match (method, served(path, module)) {
+    let (status, kind, body) = match (method, served(path, module, bundle)) {
         ("GET", Some((file, kind))) => match std::fs::read(&file) {
             Ok(body) => ("200 OK", kind, body),
             Err(e) => {
@@ -658,32 +906,49 @@ fn answer(mut stream: std::net::TcpStream, module: &Path) {
 pub fn serve(args: &[String]) -> Result {
     let mut port = 8080u16;
     let mut check = false;
+    let mut run = None;
     let mut it = args.iter();
+    const USAGE: &str =
+        "usage: cargo xtask wasm-serve [--port N] [--run=<program>.exe[,...]] [--check]";
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--port" => {
-                port = it
-                    .next()
-                    .and_then(|p| p.parse().ok())
-                    .ok_or("usage: cargo xtask wasm-serve [--port N] [--check]")?;
-            }
+            "--port" => port = it.next().and_then(|p| p.parse().ok()).ok_or(USAGE)?,
             "--check" => check = true,
-            other => {
-                return Err(format!("wasm-serve: {other:?} is not an option (--port N, --check)"));
-            }
+            other if other.starts_with("--run=") => run = Some(&other["--run=".len()..]),
+            other => return Err(format!("wasm-serve: {other:?} is not an option; {USAGE}")),
         }
     }
+    // The check runs hello.exe on the page too (the browser's user mode).
+    if check {
+        run = run.or(Some("hello.exe"));
+    }
     let module = build()?;
+    // --run=: the programs' bundle, made as wasm-test's are.
+    let bundle = match run {
+        Some(names) => Some(bundle(&Scenario {
+            name: "wasm_serve",
+            cmdline: Box::leak(format!("run={names}").into_boxed_str()),
+            exit_status: 0,
+            expect: &[],
+        })?),
+        None => None,
+    };
     // --check: a free port of the system's choosing.
     let listener = std::net::TcpListener::bind(("127.0.0.1", if check { 0 } else { port }))
         .map_err(|e| format!("wasm-serve: 127.0.0.1:{port}: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let url = format!("http://{addr}/");
+    let url = match run {
+        // The page's command line runs them (the page's default, with run=).
+        Some(names) => format!("http://{addr}/?cmdline=presenter%3Dtest%20run%3D{names}"),
+        None => format!("http://{addr}/"),
+    };
     let serving = module.clone();
+    let bundle_served = bundle.clone();
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let module = serving.clone();
-            thread::spawn(move || answer(stream, &module));
+            let bundle = bundle_served.clone();
+            thread::spawn(move || answer(stream, &module, bundle.as_deref()));
         }
     });
     if !check {

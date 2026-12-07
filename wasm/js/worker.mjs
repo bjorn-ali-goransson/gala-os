@@ -10,6 +10,9 @@
 const isNode = typeof process !== 'undefined' && !!process.versions?.node;
 let post;
 let writeLog;
+// Node: programs' console output, written as the log is (in order with
+// it, never behind a run's end); a page: posted to its main thread.
+let writeOut = null;
 if (isNode) {
   const { parentPort } = await import('node:worker_threads');
   const fs = await import('node:fs');
@@ -17,7 +20,22 @@ if (isNode) {
   parentPort.once('message', (m) => run(m));
   // Straight to standard error, synchronously: a line is never lost when
   // a thread traps or the process ends, and lines of threads never mix.
-  writeLog = (text) => fs.writeSync(2, text);
+  // Standard error may be a non-blocking pipe (xtask reads it): a write
+  // it cannot take yet (EAGAIN) waits a millisecond and goes on with the
+  // rest, rather than throwing out of the kernel.
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  writeOut = (data) => {
+    const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+    for (let at = 0; at < bytes.length;) {
+      try {
+        at += fs.writeSync(2, bytes, at, bytes.length - at);
+      } catch (e) {
+        if (e?.code !== 'EAGAIN') throw e;
+        Atomics.wait(pause, 0, 0, 1);
+      }
+    }
+  };
+  writeLog = writeOut;
 } else {
   post = (m) => self.postMessage(m);
   self.addEventListener('message', (e) => run(e.data), { once: true });
@@ -28,7 +46,7 @@ if (isNode) {
 const EXIT = Symbol('gala thread exit');
 
 function run(init) {
-  const { module, memory, cmdline, origin, cpus, id, boot, stackTop, tls, name } = init;
+  const { module, memory, cmdline, origin, cpus, id, boot, stackTop, tls, name, bundle } = init;
   let exports;
   let words;
   let bytesView;
@@ -51,7 +69,11 @@ function run(init) {
 
   const gala = {
     gala_log: (p, n) => writeLog(text(p, n)),
-    gala_out: (p, n) => post({ t: 'out', bytes: u8().slice(p >>> 0, (p >>> 0) + (n >>> 0)) }),
+    gala_out: (p, n) => {
+      const bytes = u8().slice(p >>> 0, (p >>> 0) + (n >>> 0));
+      if (writeOut) writeOut(bytes);
+      else post({ t: 'out', bytes });
+    },
     gala_now_ns: () => (performance.timeOrigin + performance.now() - origin) * 1e6,
     gala_unix_ms: () => Date.now(),
     gala_random: (p, n) => {
@@ -86,6 +108,15 @@ function run(init) {
       Atomics.notify(i32(), (addr >>> 0) >>> 2);
     },
     gala_web_block: (addr) => post({ t: 'block', addr: addr >>> 0 }),
+    // The page's file bundle (kernel/src/web/bundle.rs): the boot
+    // Worker's alone.
+    gala_bundle_size: () => (bundle ? bundle.byteLength : 0),
+    gala_bundle_read: (p, offset, n) => {
+      if (!bundle || offset < 0 || offset + (n >>> 0) > bundle.byteLength) return 0;
+      u8().set(bundle.subarray(offset, offset + (n >>> 0)), p >>> 0);
+      return 1;
+    },
+    gala_run_done: (status) => post({ t: 'done', status: status >>> 0 }),
   };
 
   try {

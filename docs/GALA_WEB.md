@@ -5,9 +5,11 @@ Node or a browser tab (ROADMAP WA). The design is ARCHITECTURE "The web
 platform"; this document is the working reference: the commands, the
 files, the JavaScript side and what a failure leaves behind.
 
-Status: milestone 1. The desktop boots, is drawn on a canvas and takes
-the page's pointer, keys and wheel; programs do not run yet (they need
-the x86-64 user-mode interpreter, milestone 2).
+Status: milestone 2. The desktop boots, is drawn on a canvas and takes
+the page's pointer, keys and wheel; programs run, their x86-64 code in
+the interpreter (ARCHITECTURE "The x86-64 interpreter"), their files
+from the page's bundle: hello.exe and 93 of gala-um's test programs pass
+as wasm scenarios (`wasm_<program>`).
 
 ## Commands
 
@@ -16,7 +18,9 @@ the x86-64 user-mode interpreter, milestone 2).
 | `cargo xtask wasm` | builds the module: `target/wasm/wasm32-unknown-unknown/wasm/gala_wasm.wasm` |
 | `cargo xtask wasm-test [filter]` | builds it and runs `wasm::WASM_SCENARIOS` in Node (`cargo xtask test` runs it too, `--no-wasm` leaves it out) |
 | `cargo xtask wasm-serve [--port N]` | builds it and serves the page on `http://127.0.0.1:8080/` (cross-origin isolated) |
-| `cargo xtask wasm-serve --check` | the same in Playwright's Chromium: the desktop drawn, the start menu from the Windows key, closed by a click; prints the live time, the copy cost, Workers and memory |
+| `cargo xtask wasm-serve --run=<program>.exe[,...]` | the same with those programs' bundle (`/bundle.bin`); the URL it prints runs them (`run=` in `?cmdline=`) |
+| `cargo xtask wasm-serve --check` | the same in Playwright's Chromium: the desktop drawn, the start menu from the Windows key, closed by a click, and `run=hello.exe` (or `--run=`) ending with status 0; prints the live time, the copy cost, Workers and memory |
+| `node wasm/js/node-run.mjs --bundle=<file> <module> "run=<program>.exe"` | one program in Node (wasm-test's bundles are `target/wasm/<scenario>.bundle.bin`); exits with the program's status (its low byte, 1 when that is 0 and the status is not) |
 
 Needs Node 22 or later (`XTASK_NODE` names another binary) and, for
 `--check`, Playwright where Node's `require` finds it (a global install,
@@ -40,7 +44,9 @@ The toolchain file lists the `wasm32-unknown-unknown` target and the
 
 - `kernel/src/web/`: the platform (`--features web`, wasm32 only):
   `mod.rs` (`Web`, `nt::platform`'s traits, the boot), `threads.rs`,
-  `memory.rs`, `block.rs` (the web block), `js.rs` (the imports).
+  `memory.rs`, `block.rs` (the web block), `js.rs` (the imports),
+  `entry.rs` (user mode through the interpreter), `bundle.rs` (the
+  page's files, `run=`), `line.rs` (the console's line discipline).
 - `kernel/src/arch/wasm/`: the architecture without a processor: what
   needs one panics naming it (`wasm: <what> has no WebAssembly
   counterpart`).
@@ -83,9 +89,26 @@ Module `gala` (kernel/src/web/js.rs has each one's contract):
 `gala_log`, `gala_out`, `gala_now_ns`, `gala_unix_ms`, `gala_random`,
 `gala_cpus`, `gala_cmdline`, `gala_tls_size`, `gala_tls_align`,
 `gala_spawn`, `gala_thread_exit`, `gala_wait`, `gala_notify`,
-`gala_web_block`; and `env.memory`, the shared memory. Bytes read from
+`gala_web_block`, `gala_bundle_size`, `gala_bundle_read` (the boot
+Worker's bundle), `gala_run_done` (the page's `onDone`); and
+`env.memory`, the shared memory. Bytes read from
 the shared memory are copied before `TextDecoder` or
 `crypto.getRandomValues` see them (neither takes a shared buffer).
+
+## The bundle
+
+The files programs need, which a kernel gets as boot modules: a `u32`
+count, then per file three fields of a `u32` length and its bytes: the
+directory on C: (`Windows/System32`; empty for C:\), the name, the
+contents (little-endian). xtask's `wasm::bundle` makes it for a
+scenario's `run=` from `um_modules`, the resolution gala-um's runs use
+(a program's DLLs, its data files). The page gives it to the boot
+Worker (`new Gala({ bundle })`); the kernel copies it out with
+`gala_bundle_read` in 16 MiB pieces, adds its files to C: and logs `web:
+bundle: N of M files added (K KiB)`. `run=` then runs the programs from
+C:\ on a "run" thread, logging `run: <program> finished with status
+...` and the interpreter's `x64emu: ...` line for each, and calls
+`gala_run_done` with the last status.
 
 ## The web block
 
@@ -114,6 +137,9 @@ desktop through `desktop::inject` and bumps `read`.
 
 - The kernel's log: Node's standard error (wasm-test keeps it as
   `target/wasm/<scenario>.log`), the page's console and its log pane.
+  Programs' console output goes with it (in Node each Worker writes both
+  synchronously, waiting out a full pipe), a program's line kept whole
+  by the line discipline (`web/line.rs`).
   The platform's lines start with `web:`; the page's own with `web:
   page:` (Node's version, the memory at start, Workers made at the end).
 - `web: booted in N ms; T threads` and `gala: boot ok` end the boot;
@@ -122,9 +148,12 @@ desktop through `desktop::inject` and bumps `read`.
 - A failed wasm-test asks the kernel for its state dump (into the log),
   and keeps the log and the frames it compared in `target/failed/`.
 - The page's state-dump button asks for the same.
-- What the platform cannot do yet says so: entering user mode panics
-  with `web: user mode needs the x86-64 user-mode interpreter`, a start
-  menu program is refused with a warning and a ledger record.
+- A program's run ends with `process <name> (pid N) exited with status
+  ...`, `run: <name> finished with status ...` and `x64emu: <name>: N
+  instructions in T ms ...` (an unimplemented instruction: a warn line
+  with its bytes, `module+offset` and the branches it came by, and a
+  ledger row), then `web: page: run= ended with status ...; S s since
+  the start; exit status C` (node-run.mjs).
 
 ## Pitfalls
 
@@ -136,6 +165,13 @@ desktop through `desktop::inject` and bumps `read`.
 - **32-bit `usize`**: code that packs into a `usize` or shifts it by 32
   breaks on wasm32 (`ThreadId` keeps 24 bits of slot there); a constant
   wider than 32 bits fails to build, which is how the rest shows.
+- **Standard error is a non-blocking pipe** under wasm-test:
+  `fs.writeSync` can fail with EAGAIN when the pipe is full, which in a
+  Worker would trap the kernel thread; worker.mjs waits a millisecond
+  and writes the rest.
+- **A Worker's messages and another's race**: program output posted to
+  the main thread can arrive after the run's end; in Node it is written
+  by the Worker itself.
 - **The kernel's own tests take the HHDM as the identity**: a host test
   that needs frames maps them at a fixed address
   (`mm::init_identity_for_tests`) rather than moving the HHDM under

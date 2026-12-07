@@ -6491,7 +6491,8 @@ it is the same system.
 **Status**: milestone 1 done, milestone 2 under way (the interpreter
 crate: its decoder, the integer instructions and SSE/SSE2/SSE3 with
 their oracles; gala-um's `--interp` runs 152 of the 161 gala-um
-programs in a debug build, 111 of them in the ratchet). The
+programs in a debug build, 111 of them in the ratchet; the web platform
+runs programs: `wasm_hello` and 93 of gala-um's programs in Node). The
 design below is ARCHITECTURE "The web platform", "The x86-64
 interpreter" and docs/GALA_WEB.md; what stays to do is milestones 2-6.
 
@@ -6564,16 +6565,27 @@ interpreter" and docs/GALA_WEB.md; what stays to do is milestones 2-6.
       #XM) and SSE3's SSE part, with the native oracle extended to them;
       `user/isa_test` (SSE corners and memory forms, the string
       instructions with DF, CMPXCHG16B, CPUID), the same on Windows,
-      gala-um and `--interp`. Left for when a program
+      gala-um, `--interp` and the web platform. Left for when a program
       needs it: x87 arithmetic (and FISTTP, then the SSE3 bit in CPUID),
       RCPPS/RSQRTPS, MMX, SSSE3 and SSE4.1; #XM's own NT status (the
       trap mapping reports STATUS_ACCESS_VIOLATION).
    6. The memory and APC programs; 7. atomics and SMP; 8. `user/smc_test`,
       the block cache and deferred frame frees; 9. kernel32 and the C
-      runtimes; 10. the web platform's user mode (spawn and entry, the
-      file bundle, `wasm_hello` in Node); 11. Go.
+      runtimes.
+   10. Done: the web platform's user mode (spawn and entry through the
+      interpreter, the file bundle, `run=`, the console's line
+      discipline), `wasm_hello` in Node (about 0.2 s from the start to
+      the program's end), and the seed of milestone 3: gala-um's
+      programs as `wasm_<program>` scenarios (`WASM_PROGRAMS`, 93; left
+      out, named in its comment: the network programs, access_test, the
+      processor-pinning ones, and iocp_test and wait_test, which give a
+      new thread 20 ms to block while its Worker is still starting).
+      `wasm-serve --run=` serves a bundle to the browser page;
+      `--check` runs hello.exe there.
+   11. Go.
 3. gala's test programs headless in Node in CI, a third execution of
-   the suite beside QEMU and gala-um.
+   the suite beside QEMU and gala-um (begun: `WASM_PROGRAMS`); a pool of
+   started Workers, so a new thread starts as soon as it is made.
 4. GUI programs on the canvas (gui_test, taskmgr, explorer); Linux
    programs through the same interpreter.
 5. Published: "gala in your browser" on gala-os.com.

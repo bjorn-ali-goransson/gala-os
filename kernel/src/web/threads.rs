@@ -16,7 +16,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -48,6 +48,9 @@ struct Slot {
     start: Mutex<Option<Start>>,
     /// The low end of its stack (0: the boot thread's, the module's own).
     stack_low: usize,
+    /// `Threads::interrupt` asked it to pass through the user-return hook
+    /// (taken by its interpreter between budgets: `take_interrupt`).
+    interrupted: AtomicBool,
 }
 
 static SLOTS: Mutex<Vec<Arc<Slot>>> = Mutex::new(Vec::new());
@@ -64,6 +67,7 @@ fn new_slot(name: &'static str, start: Option<Start>, stack_low: usize) -> Threa
         wake: Condvar::new(),
         start: Mutex::new(start),
         stack_low,
+        interrupted: AtomicBool::new(false),
     }));
     // Id 0 is never used (the kernel's boot thread).
     ThreadId::from_raw(slots.len())
@@ -213,6 +217,20 @@ pub fn wake(id: ThreadId) {
         s.state.lock().unwrap_or_else(|e| e.into_inner()).woken = true;
         s.wake.notify_all();
     }
+}
+
+/// Asks thread `id`, running program code, to pass through the
+/// user-return hook (an APC, a suspension, its end): its interpreter
+/// looks between budgets.
+pub fn interrupt(id: ThreadId) {
+    if let Some(s) = slot(id) {
+        s.interrupted.store(true, Relaxed);
+    }
+}
+
+/// Whether the calling thread was asked to (see `interrupt`), clearing it.
+pub fn take_interrupt() -> bool {
+    slot(current()).is_some_and(|s| s.interrupted.swap(false, Relaxed))
 }
 
 /// Blocks for at least `ms` milliseconds.

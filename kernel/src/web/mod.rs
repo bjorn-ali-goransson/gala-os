@@ -11,12 +11,12 @@
 //! brings) and js.rs (the imports: the log, the clock, random numbers,
 //! Workers). The NT layer itself is the same code as in the kernel.
 //!
-//! Not yet (ROADMAP WA): user mode. Programs need the x86-64 user-mode
-//! interpreter (milestone 2); until then entering user mode stops with a
-//! panic that says so, and the start menu's programs are not started.
-//! No disk, no network, no screen of its own (the console session's
-//! desktop is shown by the Test presenter, whose frame the page copies to
-//! a canvas).
+//! User mode (entry.rs): a program thread's x86-64 code runs in the
+//! interpreter (`arch::x64_interp`) on its own Worker. Its files come in
+//! the page's bundle (`bundle`: what `run=` runs and the DLLs it loads,
+//! added as the kernel's boot modules are). No disk, no network, no
+//! screen of its own (the console session's desktop is shown by the Test
+//! presenter, whose frame the page copies to a canvas).
 
 // The platform's own bookkeeping allocates through std, infallibly (a
 // failure aborts the module), as gala-um's does: the NT layer's
@@ -24,7 +24,10 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 pub mod block;
+pub mod bundle;
+pub mod entry;
 pub mod js;
+mod line;
 pub mod memory;
 pub mod threads;
 
@@ -110,14 +113,20 @@ pub fn sleep_ms(ms: u64) {
     threads::sleep_ms(ms)
 }
 
-/// The kernel's log (`console::print`): to the page's.
+/// The kernel's log (`console::print`): to the page's, under the line
+/// discipline (line.rs).
 pub fn console_print(args: core::fmt::Arguments) {
-    js::log(&alloc::fmt::format(args));
+    line::log(&alloc::fmt::format(args));
 }
 
-/// A program's console output (`console::write_bytes`).
-pub fn console_write_bytes(bytes: &[u8]) {
-    js::out(bytes);
+/// Process `pid`'s console output (`console::write_bytes`).
+pub fn console_write_bytes(pid: u64, bytes: &[u8]) {
+    line::out(pid, bytes);
+}
+
+/// Process `pid` is gone (`console::end_program_line`).
+pub fn console_end_line(pid: u64) {
+    line::end_program(pid);
 }
 
 /// A line that must get out (a panic, a crash).
@@ -160,26 +169,23 @@ impl Clock for Web {
     }
 }
 
-/// What entering user mode says until the interpreter exists.
-const NO_USER_MODE: &str =
-    "web: user mode needs the x86-64 user-mode interpreter (ROADMAP WA milestone 2)";
-
 impl Threads for Web {
     fn spawn(name: &'static str, entry: fn(usize), arg: usize) -> Result<ThreadId, SpawnError> {
         spawn_helper(name, entry, arg)
     }
+    /// A program's thread: a Worker of its own whose interpreter runs the
+    /// program's code (entry.rs).
     fn spawn_user(
         name: &'static str,
-        _entry: fn(usize),
-        _arg: usize,
-        _space: SharedUserSpace,
-        _gs_base: u64,
-        _personality: Personality,
+        entry: fn(usize),
+        arg: usize,
+        space: SharedUserSpace,
+        gs_base: u64,
+        personality: Personality,
+        // No event stream here.
         _client: u64,
     ) -> Result<ThreadId, SpawnError> {
-        crate::warn!("{NO_USER_MODE}: thread {name} not started");
-        crate::nt::ledger::record("web", "a thread of a program (user mode)", 0);
-        Err(SpawnError::NotInitialized)
+        threads::spawn(name, entry, arg, move || entry::init_thread(space, gs_base, personality))
     }
     fn current() -> ThreadId {
         threads::current()
@@ -200,8 +206,9 @@ impl Threads for Web {
     fn wake(id: ThreadId) {
         threads::wake(id)
     }
-    // No thread runs user code to be interrupted.
-    fn interrupt(_: ThreadId) {}
+    fn interrupt(id: ThreadId) {
+        threads::interrupt(id)
+    }
     // The page schedules its Workers.
     fn set_affinity(_: ThreadId, _: u64) {}
     fn context_switches(_: ThreadId) -> u32 {
@@ -218,31 +225,46 @@ impl Threads for Web {
     }
 }
 
+/// User mode through the x86-64 interpreter (entry.rs): its state is
+/// the interpreter's (`arch::x64_interp`), its CPUID the guest profile.
 impl UserEntry for Web {
-    fn set_syscall_handler(personality: Personality, name: &'static str, _: fn(&mut SyscallFrame)) {
-        crate::info!(
-            "syscall: personality {personality:?} dispatches to {name} (no user mode yet)"
-        );
+    fn set_syscall_handler(
+        personality: Personality,
+        name: &'static str,
+        handler: fn(&mut SyscallFrame),
+    ) {
+        entry::set_syscall_handler(personality, name, handler)
     }
-    fn set_user_return_hook(_: fn(&mut UserRegs, bool) -> bool) {}
-    fn set_user_exception_handler(_: fn(&mut TrapFrame, Option<u64>)) {}
+    fn set_user_return_hook(hook: fn(&mut UserRegs, bool) -> bool) {
+        entry::set_user_return_hook(hook)
+    }
+    fn set_user_exception_handler(handler: fn(&mut TrapFrame, Option<u64>)) {
+        entry::set_user_exception_handler(handler)
+    }
     fn exception_name(vector: u8) -> &'static str {
         crate::arch::interrupts::exception_name(vector)
     }
-    fn enter_user(_: &UserRegs) -> ! {
-        panic!("{NO_USER_MODE}")
+    fn enter_user(regs: &UserRegs) -> ! {
+        entry::enter_user(regs)
     }
-    fn continue_with(_: UserRegs) {
-        panic!("{NO_USER_MODE}")
+    fn continue_with(regs: UserRegs) {
+        entry::continue_with(regs)
     }
     fn xsave() -> XState {
-        XState::initial()
+        crate::arch::x64_interp::xsave()
     }
-    fn xrstor(_: &XState) {}
+    fn xrstor(state: &XState) {
+        crate::arch::x64_interp::xrstor(state)
+    }
     fn xstate_enabled() -> u64 {
-        crate::arch::xstate::enabled()
+        crate::arch::x64_interp::xstate_enabled()
     }
-    fn set_mxcsr(_: u32) {}
+    fn set_mxcsr(value: u32) {
+        crate::arch::x64_interp::set_mxcsr(value)
+    }
+    fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
+        crate::arch::x64_interp::cpuid(leaf, sub)
+    }
 }
 
 impl UserMemory for Web {
@@ -297,6 +319,8 @@ pub fn boot() -> ! {
     }
     crate::info!("smp: {} CPUs online (host)", threads::cpu_count());
     crate::nt::init();
+    // The page's files (the programs and their DLLs), as boot modules.
+    bundle::load();
     block::publish();
     // The desktop's wallpaper (`wallpaper=<name>`, else the drawn one:
     // there are no boot files to choose from).
@@ -313,6 +337,11 @@ pub fn boot() -> ! {
     let ms = (threads::raw_ns() - started) / 1_000_000;
     crate::info!("web: booted in {ms} ms; {} threads", threads::count());
     crate::info!("{}", crate::BOOT_OK_MARKER);
+    // `run=a.exe,b.exe` (with `args=`): the programs one after another,
+    // on a thread of their own; this one answers the page.
+    if let Some(names) = cmdline.value("run") {
+        bundle::run(names, cmdline.value("args").unwrap_or(""));
+    }
     block::control_thread(0);
     threads::exit()
 }

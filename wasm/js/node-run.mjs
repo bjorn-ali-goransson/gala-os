@@ -1,24 +1,34 @@
 // gala in WebAssembly under Node (ROADMAP WA; docs/GALA_WEB.md): what
 // `cargo xtask wasm-test` runs. Usage:
 //
-//   node wasm/js/node-run.mjs <module.wasm> [<command line>]
+//   node wasm/js/node-run.mjs [--bundle=<file>] <module.wasm> [<command line>]
+//
+// --bundle=<file>: the files `run=` runs and loads (xtask's wasm::bundle;
+// kernel/src/web/bundle.rs). When `run=` ends, node-run exits with the
+// last program's exit status (its low byte; 1 for a status whose low byte
+// is 0).
 //
 // The kernel's log goes to standard error. Each line on standard input is
 // a command, answered by one line on standard output (the protocol is in
 // xtask/src/wasm.rs): pointer <x> <y> <buttons>, key <DOM code> <down|up>,
 // wheel <notches>, frame <file>, dump, end. Exits 2 when a kernel thread
 // trapped (after its line in the log), 0 when standard input ends.
+// Programs' console output goes to standard error with the log, written
+// by their Workers (worker.mjs); standard output carries the replies.
 
 import { Worker } from 'node:worker_threads';
 import { readFileSync, writeFileSync, writeSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { Gala, CONTROL, toPPM } from './gala.mjs';
 
-const [modulePath, cmdline = ''] = process.argv.slice(2);
+const argv = process.argv.slice(2);
+const bundleArg = argv.find((a) => a.startsWith('--bundle='));
+const [modulePath, cmdline = ''] = argv.filter((a) => !a.startsWith('--bundle='));
 if (!modulePath) {
-  process.stderr.write('usage: node node-run.mjs <module.wasm> [<command line>]\n');
+  process.stderr.write('usage: node node-run.mjs [--bundle=<file>] <module.wasm> [<command line>]\n');
   process.exit(64);
 }
+const bundle = bundleArg ? new Uint8Array(readFileSync(bundleArg.slice('--bundle='.length))) : null;
 
 // How long a command may wait for the kernel (xtask waits a little longer).
 const WAIT_MS = 8000;
@@ -27,6 +37,7 @@ const log = (text) => writeSync(2, text);
 const gala = new Gala({
   bytes: readFileSync(modulePath),
   cmdline,
+  bundle,
   makeWorker: (onMessage) => {
     const w = new Worker(new URL('./worker.mjs', import.meta.url));
     w.on('message', onMessage);
@@ -34,13 +45,18 @@ const gala = new Gala({
     return w;
   },
   log,
-  out: (bytes) => process.stdout.write(bytes),
+  out: (bytes) => writeSync(2, bytes),
+  onDone: (status) => {
+    const code = status === 0 ? 0 : (status & 0xff) || 1;
+    log(`web: page: run= ended with status 0x${status.toString(16).padStart(8, '0')}; ${((performance.now() - gala.started) / 1000).toFixed(2)} s since the start; exit status ${code}\n`);
+    process.exit(code);
+  },
   onTrap: () => {
     log('web: page: a kernel thread trapped; the run ends (exit status 2)\n');
     process.exit(2);
   },
 });
-log(`web: page: Node ${process.version}, memory ${gala.memory.buffer.byteLength >> 20} MiB at start, ${gala.cpus} CPUs\n`);
+log(`web: page: Node ${process.version}, memory ${gala.memory.buffer.byteLength >> 20} MiB at start, ${gala.cpus} CPUs${bundle ? `, a bundle of ${bundle.byteLength} bytes` : ''}\n`);
 gala.start();
 
 const reply = (line) => writeSync(1, `${line}\n`);
@@ -90,4 +106,5 @@ const input = createInterface({ input: process.stdin });
 input.on('line', (line) => {
   queue = queue.then(() => command(line)).catch((e) => reply(`error ${e?.message ?? e}`));
 });
-input.on('close', () => queue.then(() => process.exit(0)));
+// With a bundle, the run ends at `run=`'s end (onDone), not here.
+input.on('close', () => queue.then(() => bundle || process.exit(0)));
