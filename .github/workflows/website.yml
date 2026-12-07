@@ -173,7 +173,7 @@ jobs:
             for (const f of m.files) {
               const d = fs.readFileSync(`web/dist/try/${f.name}`);
               const h = crypto.createHash("sha256").update(d).digest("hex");
-              if (d.length !== f.bytes || h !== f.sha256) throw new Error(`${f.name}: not the manifest's`);
+              if (d.length !== f.bytes || h !== f.sha256) throw new Error(`${f.name}: differs from the manifest`);
             }
             console.log(`the page bundle of ${m.commit}: ${m.files.length} files, ${m.bytes} bytes`);
           '
