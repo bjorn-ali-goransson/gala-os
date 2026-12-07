@@ -8913,6 +8913,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "d3d11_inline_copy_test: open copy gives bgra 192 128 64 255",
             "d3d11_inline_copy_test: closed copy gives bgra 192 128 64 255",
+            "d3d11_inline_copy_test: repeated copy gives bgra 192 128 64 255",
             "d3d11_inline_copy_test: opened the shared texture",
             "d3d11_inline_copy_test: shared copy gives bgra 192 128 64 255",
             "d3d11_inline_copy_test: ok",

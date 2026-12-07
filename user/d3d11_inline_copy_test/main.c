@@ -202,7 +202,7 @@ static int shared_case(PFN_CREATE_DEVICE create, ID3D11Device *dev,
     HANDLE handle = NULL;
     unsigned char px[4];
     HRESULT hr;
-    int bad;
+    int bad, i;
 
     *ran = 0;
 
@@ -242,8 +242,15 @@ static int shared_case(PFN_CREATE_DEVICE create, ID3D11Device *dev,
                                                  (void **)&mutex)))
         IDXGIKeyedMutex_AcquireSync(mutex, 0, INFINITE);
 
-    if (draw_then_copy(dev2, ctx2, opened, dst, 1))
-        return 1;
+    /* Four times over, like the plain case: the first copy of a pair
+     * widens the destination and so ends the render pass, and only a
+     * later one runs inline. This is the shape Word's drawing has --
+     * a keyed-mutex texture shared between two devices, drawn into and
+     * copied out of inside the pass, every frame. */
+    for (i = 0; i < 4; i++) {
+        if (draw_then_copy(dev2, ctx2, opened, dst, 1))
+            return 1;
+    }
 
     if (mutex)
         IDXGIKeyedMutex_ReleaseSync(mutex, 0);
@@ -273,6 +280,8 @@ int main(void)
     ID3D11DeviceContext *ctx = NULL;
     D3D_FEATURE_LEVEL level = 0;
     ID3D11Texture2D *src = NULL, *dst_open = NULL, *dst_closed = NULL;
+    ID3D11Texture2D *dst_again = NULL;
+    int i;
     D3D11_TEXTURE2D_DESC td;
     unsigned char px[4];
     int bad = 0, ran = 0;
@@ -300,6 +309,7 @@ int main(void)
     HR(ID3D11Device_CreateTexture2D(dev, &td, NULL, &src));
     HR(ID3D11Device_CreateTexture2D(dev, &td, NULL, &dst_open));
     HR(ID3D11Device_CreateTexture2D(dev, &td, NULL, &dst_closed));
+    HR(ID3D11Device_CreateTexture2D(dev, &td, NULL, &dst_again));
 
     if (draw_then_copy(dev, ctx, src, dst_open, 1))
         return 1;
@@ -309,9 +319,25 @@ int main(void)
         return 1;
     printf("d3d11_inline_copy_test: copied with the render pass closed\n");
 
+    /* The same copy four times over. The first one widens the
+     * destination's usage, and widening ends the render pass, so the
+     * first copy of any pair falls back to an ordinary one and only a
+     * later copy of the same pair runs inline -- which is the shape a
+     * program drawing every frame has, and the only one that reaches
+     * the destination's storage view. */
+    for (i = 0; i < 4; i++) {
+        if (draw_then_copy(dev, ctx, src, dst_again, 1))
+            return 1;
+    }
+    printf("d3d11_inline_copy_test: copied with the render pass open 4 times\n");
+
     if (read_pixel(dev, ctx, dst_open, WIDTH / 2, HEIGHT / 2, px))
         return 1;
     bad |= check("open", px);
+
+    if (read_pixel(dev, ctx, dst_again, WIDTH / 2, HEIGHT / 2, px))
+        return 1;
+    bad |= check("repeated", px);
 
     if (read_pixel(dev, ctx, dst_closed, WIDTH / 2, HEIGHT / 2, px))
         return 1;
@@ -324,6 +350,7 @@ int main(void)
 
     printf("d3d11_inline_copy_test: %s\n", bad ? "mismatch" : "ok");
 
+    ID3D11Texture2D_Release(dst_again);
     ID3D11Texture2D_Release(dst_closed);
     ID3D11Texture2D_Release(dst_open);
     ID3D11Texture2D_Release(src);
