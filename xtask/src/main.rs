@@ -5743,11 +5743,8 @@ fn qemu_aarch64(iso: &Path) -> Result<Command> {
     // 5 s by default) is taken from QEMU's splash time when the menu is
     // on (QemuBootOrderLib's GetFrontPageTimeoutFromQemu), and 0 skips
     // BdsWait. Nothing presses a key in a test boot; the countdown only
-    // cost each boot 5 s. A stopgap too (ROADMAP AR "Next" 3): QEMU
-    // 11.1.3 can lose the main loop's wakeup when the firmware's variable
-    // writes (a vCPU's synchronous pflash write) poll the main loop's
-    // AioContext, and the countdown, which waits on the virtual timer
-    // alone, then never ends.
+    // cost each boot 5 s. (Its hang was QEMU's lost main-loop wakeup,
+    // fixed by QEMU_PATCHES, not by skipping it.)
     cmd.args(["-boot", "menu=on,splash-time=0"]);
     let fw = find_aavmf()?;
     cmd.arg("-drive")
@@ -6930,17 +6927,29 @@ fn single_thread_tcg(name: &str) -> bool {
     SINGLE_THREAD_TCG.iter().any(|s| name.contains(s))
 }
 
-/// The QEMU gala is tested with: QEMU_VERSION built by `cargo xtask qemu`
-/// into `~/.cache/gala-qemu/<version>`. QEMU 8.1.0-8.2.5 (Ubuntu 24.04's
+/// The QEMU gala is tested with: QEMU_VERSION with QEMU_PATCHES, built by
+/// `cargo xtask qemu` into `~/.cache/gala-qemu/<QEMU_BUILD>`. QEMU 8.1.0-8.2.5 (Ubuntu 24.04's
 /// 8.2.2) loses writes to the second page of a translated block that
 /// spans two pages, which corrupted JIT-compiled code (the JVM's heap
 /// "corruption", WORKFLOW "Known intermittent"); 8.2.6 fixed it.
 const QEMU_VERSION: &str = "11.1.3";
 const QEMU_SHA256: &str = "5a8289c7940dc77d3873c81a6c29ba3afe1446fc9d36e77fa1658cdbecb84b22";
+/// gala's patches to QEMU_VERSION, applied in order (`patch -p1`) before
+/// it is configured. `aio-main-loop-wakeup`: a vCPU's synchronous block
+/// write (the firmware's variable store) polled the main loop's AioContext
+/// and consumed the wakeup of a main-loop timer the guest then waited on
+/// alone (ROADMAP AR, the firmware countdown; WORKFLOW "QEMU"). Dropped
+/// when a QEMU release with a fix is pinned.
+const QEMU_PATCHES: &[(&str, &str)] =
+    &[("aio-main-loop-wakeup", include_str!("../qemu/aio-main-loop-wakeup.patch"))];
+/// The build's name, and its directory under `~/.cache/gala-qemu`: the
+/// version and gala's patch level, so a cache of the unpatched build (CI's
+/// included, whose key carries this) is never taken for the patched one.
+const QEMU_BUILD: &str = "11.1.3-gala1";
 
 fn qemu_prefix() -> PathBuf {
     let home = env::var_os("HOME").map_or_else(|| PathBuf::from("/root"), PathBuf::from);
-    home.join(".cache/gala-qemu").join(QEMU_VERSION)
+    home.join(".cache/gala-qemu").join(QEMU_BUILD)
 }
 
 /// `XTASK_QEMU` (a path), else the pinned build if present, else the one
@@ -6952,12 +6961,12 @@ fn qemu_binary() -> PathBuf {
     static WARNED: std::sync::Once = std::sync::Once::new();
     let pinned = qemu_prefix().join("bin/qemu-system-x86_64");
     if pinned.is_file() {
-        WARNED.call_once(|| eprintln!("xtask: QEMU {QEMU_VERSION} ({})", pinned.display()));
+        WARNED.call_once(|| eprintln!("xtask: QEMU {QEMU_BUILD} ({})", pinned.display()));
         return pinned;
     }
     WARNED.call_once(|| {
         eprintln!(
-            "xtask: QEMU {QEMU_VERSION} not built (`cargo xtask qemu`); using qemu-system-x86_64 from PATH"
+            "xtask: QEMU {QEMU_BUILD} not built (`cargo xtask qemu`); using qemu-system-x86_64 from PATH"
         );
     });
     PathBuf::from("qemu-system-x86_64")
@@ -6982,7 +6991,7 @@ fn build_qemu() -> Result {
     let bin = prefix.join("bin/qemu-system-x86_64");
     let bin_arm = prefix.join("bin/qemu-system-aarch64");
     if bin.is_file() && bin_arm.is_file() {
-        eprintln!("xtask: QEMU {QEMU_VERSION} already built at {}", prefix.display());
+        eprintln!("xtask: QEMU {QEMU_BUILD} already built at {}", prefix.display());
         return Ok(());
     }
     let work = target_dir().join("qemu-build");
@@ -7000,6 +7009,14 @@ fn build_qemu() -> Result {
     }
     run_cmd(Command::new("tar").arg("xf").arg(&tarball).arg("-C").arg(&work))?;
     let src = work.join(format!("qemu-{QEMU_VERSION}"));
+    for (name, patch) in QEMU_PATCHES {
+        let file = work.join(format!("{name}.patch"));
+        fs::write(&file, patch).map_err(|e| format!("{}: {e}", file.display()))?;
+        eprintln!("xtask: QEMU: applying {name}.patch");
+        run_cmd(
+            Command::new("patch").args(["-p1", "--forward", "-d"]).arg(&src).arg("-i").arg(&file),
+        )?;
+    }
     let build = work.join("build");
     fs::create_dir_all(&build).map_err(|e| format!("{}: {e}", build.display()))?;
     run_cmd(
@@ -7017,7 +7034,7 @@ fn build_qemu() -> Result {
     run_cmd(Command::new("make").current_dir(&build).args(["-j", &jobs]))?;
     run_cmd(Command::new("make").current_dir(&build).arg("install"))?;
     let _ = fs::remove_dir_all(&work);
-    eprintln!("xtask: QEMU {QEMU_VERSION} built at {}", prefix.display());
+    eprintln!("xtask: QEMU {QEMU_BUILD} built at {}", prefix.display());
     Ok(())
 }
 
@@ -26618,7 +26635,7 @@ fn docker_test(args: &[String]) -> Result {
     run_cmd(build.arg(root().join("docker")))?;
     // The container's HOME is /root, so the pinned QEMU is looked for in
     // /root/.cache/gala-qemu (qemu_prefix()): mount a cache there and
-    // build QEMU_VERSION into it first when it is missing, or the image,
+    // build QEMU_BUILD into it first when it is missing, or the image,
     // which carries no QEMU, has none to run. It is the container's own
     // cache, not the host's: QEMU links against the glibc and libslirp
     // of whatever built it, so a build made on a host newer than the
@@ -26655,9 +26672,9 @@ fn docker_test(args: &[String]) -> Result {
         }
         cmd.args([DOCKER_IMAGE, "cargo", "xtask"]);
     };
-    if !qemu_cache.join(QEMU_VERSION).join("bin/qemu-system-x86_64").is_file() {
+    if !qemu_cache.join(QEMU_BUILD).join("bin/qemu-system-x86_64").is_file() {
         eprintln!(
-            "xtask: QEMU {QEMU_VERSION} not in {}: building it in the container",
+            "xtask: QEMU {QEMU_BUILD} not in {}: building it in the container",
             qemu_cache.display()
         );
         let mut build_qemu = Command::new("docker");

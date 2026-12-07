@@ -233,7 +233,7 @@ has a section under "Open items".
 | LX | Linux personality | in progress | seams 2, 3, 6 and milestone 1 done, seam 4's Linux side (links, case-sensitive directories, modes kept); static busybox runs (milestone 2), TCP sockets, threads, futex, epoll; file mappings, glibc's dynamic programs (LD step 1); seam 5's first core object, AF_UNIX sockets, and memfd (LD step 2) |
 | CT | Linux containers: Podman and Docker on Linux, reached from Windows | in progress | the WSL facade's core (`wsl`, `wsl_terminal`); next the Linux side first: rootless Podman, then cgroups, networking, rootful Podman and Docker Engine, nesting, then Kubernetes (k3s, kind); then Docker's Windows CLI over a relayed `\\.\pipe\docker_engine` and Podman for Windows; Docker Desktop in "Later" |
 | LD | Desktop Linux applications | in progress | step 1: dynamically linked glibc programs run through ld.so (`lx_dyn`); step 2: memfd and AF_UNIX sockets with SCM_RIGHTS (`lx_memfd`, `lx_unix`), the Wayland wire format (`wl_abi`) and the first in-kernel Wayland server (wl_compositor, wl_shm, xdg_wm_base, wl_output; toplevels as desktop windows: `lx_wl`), wl_seat input and window control (`lx_wl_input`), weston-simple-shm (`lx_simple_shm`), popups (`lx_wl_popup`); step 3: the first GTK program, its window drawn and clicked (`lx_gtk`, GTK 3 on a Linux root of Ubuntu's packages); step 5: X11 programs through rootless Xwayland, gala its window manager, xterm on a pty (`lx_xterm`), GTK under X11 (`lx_gtk_x11`); step 6's first part: a distribution's desktop in one window (`lx_xdesktop`); step 7: Linux distributions in the start menu (`linux_menu`); step 9: GIMP 3.2 in batch mode, its saved file Ubuntu 26.04's byte for byte (`lx_gimp_batch`; System V shared memory: `lx_shm`; sysinfo: `lx_sysinfo`), and on the desktop: its window, in.png opened, Colors > Invert and File > Export, the exported file Ubuntu 26.04's byte for byte (`lx_gimp`); next: all of GIMP's plug-ins |
-| AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 186 x64 scenarios run on it as ARM64 twins; state dumps at a timeout; Linux programs run on aarch64 too (50 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: a QEMU without the lost main-loop wakeup (the firmware countdown's stopgap), a real ARM64 machine |
+| AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 186 x64 scenarios run on it as ARM64 twins; state dumps at a timeout; Linux programs run on aarch64 too (50 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: a real ARM64 machine |
 | VM | Virtual machines on gala | later | wanted, not scheduled (the owner); step 1: QEMU's emulation (TCG) as an ordinary program, a small Linux guest booted inside gala; step 2: gala as the hypervisor (VT-x/AMD-V, ARM's EL2) behind Linux's `/dev/kvm`, then the Windows Hypervisor Platform (`WinHvPlatform.dll`) |
 | WA | gala in a web browser: a WebAssembly backend | in progress | milestone 1 done: the kernel's NT layer and desktop built for WebAssembly (the `web` platform), booted in Node (`wasm_desktop`) and in a browser page (`wasm-serve`); next the x86-64 user-mode interpreter (XT's step 1, built here first); published on gala-os.com at milestone 5 |
 | XT | 64-bit Windows programs on ARM64 | planned | dynamic binary translation of x64 code, then 32-bit x86 (WOW64 on ARM; Office's x86 installer); after WA, whose interpreter is its step 1 |
@@ -6460,15 +6460,13 @@ on the seams item PT prepared: native ARM64 Windows programs
    `unit=1` drive, so no block writes), 0 of 600 and 0 of 60; QEMU with
    a fix (after a vCPU thread's `AIO_WAIT_WHILE` on the main context,
    leave the main loop's notify bottom half pending), 0 of 598 and 0 of
-   60. Stopgap: `-boot menu=on,splash-time=0` (xtask's `qemu_aarch64`)
-   removes the countdown, the boot's one wait on the timer alone right
-   after the store's writes. Next: the report (with the fix) goes
-   upstream; the first QEMU release with a fix is pinned and the
-   stopgap dropped, checked with the reproducer at SCHED_IDLE. Until
-   then, two gala-side remedies for the owner to choose from: carry the
-   fix as a patch in `cargo xtask qemu`, or boot with no file behind the
-   variable store (each boot copies a fresh one, so nothing persists
-   anyway), which removes the trigger in every firmware phase.
+   60. Done: the pinned QEMU carries that fix (`QEMU_PATCHES`,
+   `xtask/qemu/aio-main-loop-wakeup.patch`, built as `11.1.3-gala1`),
+   checked with the reproducer at SCHED_IDLE on the build `cargo xtask
+   qemu` makes. Test boots still skip the countdown (`-boot
+   menu=on,splash-time=0`), for its 5 s, not for the hang. The patch
+   goes when a QEMU release with a fix is pinned; it was not reported
+   upstream.
 
 4. A real ARM64 machine: every aarch64 scenario so far runs under
    QEMU's emulation (TCG), which keeps instruction fetch coherent by
@@ -8583,13 +8581,6 @@ Each entry: what, why it matters, the structural fix, the owning item.
   `wasm32-wasip1-threads`-like target for unknown-unknown with
   atomics), then the variable goes. Item WA.
 
-- **aarch64 boots skip the firmware's boot-menu countdown**
-  (`-boot menu=on,splash-time=0` in xtask's `qemu_aarch64`): QEMU
-  11.1.3 loses a main-loop wakeup when a vCPU's synchronous pflash
-  write (the firmware's variable store) polls the main loop's
-  AioContext, and the countdown, which waits on the virtual timer
-  alone, then never ends. Structural fix: a QEMU with the wakeup fixed,
-  pinned (AR "Next" 3).
 - **`image_test` embeds the build's `testdll.dll`** (`include_bytes!` of
   `target/<target>/release/testdll.dll`, for x64 and for ARM64), which
   WORKFLOW "Reproducible user binaries" forbids of anything under

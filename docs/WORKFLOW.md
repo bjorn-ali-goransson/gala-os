@@ -1359,18 +1359,25 @@ ARM64 host); about 4 s to the kernel, most of it the firmware.
 
 ### QEMU
 
-xtask runs a pinned QEMU (`QEMU_VERSION` in xtask, 11.1.3), built by
-`cargo xtask qemu` into `~/.cache/gala-qemu/<version>` (downloaded from
-download.qemu.org, SHA-256 checked, `x86_64-softmmu` and
-`aarch64-softmmu` with user networking; a prefix with only the first is
-built again, and CI's cache key names both).
+xtask runs a pinned QEMU (`QEMU_VERSION` in xtask, 11.1.3) with gala's
+patches (`QEMU_PATCHES`, the files in `xtask/qemu/`), built by `cargo
+xtask qemu` into `~/.cache/gala-qemu/<QEMU_BUILD>` (`11.1.3-gala1`:
+downloaded from download.qemu.org, SHA-256 checked, patched,
+`x86_64-softmmu` and `aarch64-softmmu` with user networking; a prefix
+with only the first is built again, and CI's cache key names both).
+
+- A change to `QEMU_PATCHES` bumps `QEMU_BUILD`'s patch level and CI's
+  cache key with it: the prefix is looked up by name alone, so an old
+  build under the same name would be run as if it were patched. The
+  one patch, `aio-main-loop-wakeup`, fixes the lost main-loop wakeup
+  below (ROADMAP AR); it goes when a QEMU release with a fix is pinned.
 
 - `XTASK_QEMU=<path>` overrides it; without either, xtask uses
   `qemu-system-x86_64` from PATH and says so once. Every run prints which
   QEMU it uses.
 - Build dependencies (Ubuntu): `libglib2.0-dev libpixman-1-dev
   libslirp-dev flex bison ninja-build python3-venv libfdt-dev zlib1g-dev
-  pkg-config bzip2`. CI builds it once and caches it. `python3-venv` is
+  pkg-config bzip2 patch`. CI builds it once and caches it. `python3-venv` is
   what provides `ensurepip`, which configure's own venv needs, and
   `bzip2` is needed although nothing unpacks a `.bz2` here. Configure
   does report "Compiler for language cpp ... not found" and "Program
@@ -1400,7 +1407,10 @@ built again, and CI's cache key names both).
   thread asleep in `ppoll` with a timeout of about INT32_MAX seconds
   (`/proc/<pid>/syscall`: 271, its third argument points at the
   timespec), is a main-loop wakeup QEMU lost (ROADMAP AR "Next" 3), not
-  a guest that stopped ticking. Anything that runs the main loop (a
+  a guest that stopped ticking. The pinned build carries the fix for
+  the one path known (a vCPU's block write polling the main loop's
+  AioContext), so on it such a state is a new path, or a QEMU that is
+  not the pinned build. Anything that runs the main loop (a
   monitor command, gdb's attach) ends the hang and hides it, so read the
   state first without touching QEMU: the threads' `syscall` and `wchan`
   under `/proc/<pid>/task`, the eventfd counts in `/proc/<pid>/fdinfo`,
