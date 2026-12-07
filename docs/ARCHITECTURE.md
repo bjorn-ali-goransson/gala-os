@@ -6515,7 +6515,7 @@ webservices' reader refuse, in the same words.
 The RPC runtime for local RPC (`user/rpcrt4`, `rpc_test`): string
 bindings and binding handles, servers and clients over ncalrpc and
 ncacn_np on the local machine, and the NDR engine's interpreter for
-MIDL's -Oif/-Oicf stubs (NdrClientCall2, NdrServerCall2), x64. What
+MIDL's -Oif/-Oicf stubs (NdrClientCall2, NdrServerCall2), x64 and ARM64. What
 Office's Click-to-Run client and its App-V pieces import (an RPC server
 of their own, clients of it) is the yardstick.
 
@@ -6610,13 +6610,24 @@ of their own, clients of it) is the yardstick.
   to (recorded). NdrClientCall2 is an assembly entry
   that spills the variadic arguments and raises the returned status
   itself (RpcRaiseException), so no Rust frame is unwound; a float
-  argument comes as a double. The server allocates [in] referents and
+  argument comes as a double (a variadic call's promotion; ARM64's
+  variadic floating-point arguments are in x2-x7 and on the stack, as
+  its integers are), and the return value's bytes are
+  CLIENT_CALL_RETURN's (x0, rax). The server allocates [in] referents and
   [out] slots with the stub's allocator and frees them, and what the
-  routine allocated for [out] data, after the reply. Not done
-  (recorded, RPC_X_BAD_STUB_DATA): object procedures, pipes, async,
+  routine allocated for [out] data, after the reply. The server
+  routine's call (`guard.rs`, `guard_arm64.rs`) places each 8-byte
+  stack slot by its parameter's type (`ndr::arg_kinds`): x64 by
+  position (the first four in rcx..r9 and xmm0-3 alike); ARM64 as
+  AAPCS64, integers in x0-x7 and floats and doubles in v0-v7 counted
+  apart, the rest on the stack in parameter order; a float or double
+  result is taken from xmm0 / d0 (`rpc_test`'s Mix and Half). A
+  structure by value is refused before the call (`NDR(server:
+  structure by value)`): ARM64 would pass an HFA in v registers. Not
+  done (recorded, RPC_X_BAD_STUB_DATA): object procedures, pipes, async,
   user_marshal, interface pointers, unions, conformant structures,
-  transmit_as/represent_as, expression callbacks, comm/fault status
-  parameters, the x86 build.
+  structures by value on the server, transmit_as/represent_as,
+  expression callbacks, comm/fault status parameters, the x86 build.
 
 ### Other DLLs and programs
 

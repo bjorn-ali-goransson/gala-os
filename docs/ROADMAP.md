@@ -6413,9 +6413,10 @@ on the seams item PT prepared: native ARM64 Windows programs
    signal frame is pipe_test's, id_test's, altstack_test's and
    seccomp_test's).
    xstate_test stays x64's (AVX; ARM64's SVE state is not in
-   gala's ARM64 context). rpcrt4's server routine call puts every
-   argument in integer registers: ARM64 passes floating-point ones in
-   v0-v7 apart, which needs the format string's types.
+   gala's ARM64 context). rpcrt4's server routine takes no structure
+   by value (refused and recorded; ARM64 would pass an HFA in v
+   registers); floats and doubles are placed by the format string's
+   types (`arm_rpc_test`'s Mix and Half).
 3. The firmware's boot-menu countdown (EDK2's BdsWait, 5 s) stalled
    about one aarch64 boot in 150 under multi-threaded TCG on a loaded
    host, before the boot loader ran: CPU 0 kept taking its timer tick
