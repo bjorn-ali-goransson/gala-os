@@ -1,0 +1,369 @@
+// gala in WebAssembly: the page's side (ROADMAP WA; docs/GALA_WEB.md).
+// Runs on the page's main thread (a browser page, or Node's main thread in
+// node-run.mjs): it makes the shared memory and a Worker per kernel thread
+// (worker.mjs instantiates the module on each), and talks to the kernel
+// through the web block (kernel/src/web/block.rs): it reads the console
+// session's frame there and writes the page's input and requests.
+//
+// The host gives `Gala` its means: `makeWorker(onMessage)` (a Worker
+// running worker.mjs, Node's or the browser's), `log(text)` for the kernel's
+// log and what the page itself reports, `out(bytes)` for programs' console
+// output.
+
+// The web block's words (kernel/src/web/block.rs `Block`; its VERSION).
+export const BLOCK = {
+  magic: 0,
+  version: 1,
+  frame: 2,
+  width: 3,
+  height: 4,
+  flushes: 5,
+  session: 6,
+  generation: 7,
+  control: 8,
+  answered: 9,
+  written: 10,
+  read: 11,
+  ringSize: 12,
+  refused: 13,
+  ring: 16,
+};
+export const BLOCK_MAGIC = 0x414c4147;
+export const BLOCK_VERSION = 1;
+// Input kinds (`block::POINTER` ...) and control requests.
+export const INPUT = { pointer: 1, key: 2, wheel: 3 };
+export const CONTROL = { dump: 1, end: 2 };
+
+// The DOM's KeyboardEvent.code to the PC keyboard's set 1 scan code (and
+// whether it is E0-extended), as the UI Events "code" specification
+// relates them; the kernel turns a scan code into the virtual key
+// (kernel/src/scancode.rs), as for a PC keyboard.
+const SCAN = (() => {
+  const t = {
+    Escape: 0x01, Minus: 0x0c, Equal: 0x0d, Backspace: 0x0e, Tab: 0x0f,
+    BracketLeft: 0x1a, BracketRight: 0x1b, Enter: 0x1c, ControlLeft: 0x1d,
+    Semicolon: 0x27, Quote: 0x28, Backquote: 0x29, ShiftLeft: 0x2a,
+    Backslash: 0x2b, Comma: 0x33, Period: 0x34, Slash: 0x35, ShiftRight: 0x36,
+    NumpadMultiply: 0x37, AltLeft: 0x38, Space: 0x39, CapsLock: 0x3a,
+    NumLock: 0x45, ScrollLock: 0x46, Numpad7: 0x47, Numpad8: 0x48,
+    Numpad9: 0x49, NumpadSubtract: 0x4a, Numpad4: 0x4b, Numpad5: 0x4c,
+    Numpad6: 0x4d, NumpadAdd: 0x4e, Numpad1: 0x4f, Numpad2: 0x50,
+    Numpad3: 0x51, Numpad0: 0x52, NumpadDecimal: 0x53, F11: 0x57, F12: 0x58,
+  };
+  const map = new Map(Object.entries(t).map(([k, v]) => [k, [v, false]]));
+  'QWERTYUIOP'.split('').forEach((c, i) => map.set(`Key${c}`, [0x10 + i, false]));
+  'ASDFGHJKL'.split('').forEach((c, i) => map.set(`Key${c}`, [0x1e + i, false]));
+  'ZXCVBNM'.split('').forEach((c, i) => map.set(`Key${c}`, [0x2c + i, false]));
+  '1234567890'.split('').forEach((c, i) => map.set(`Digit${c}`, [0x02 + i, false]));
+  for (let n = 1; n <= 10; n++) map.set(`F${n}`, [0x3a + n, false]);
+  const extended = {
+    NumpadEnter: 0x1c, ControlRight: 0x1d, NumpadDivide: 0x35, AltRight: 0x38,
+    Home: 0x47, ArrowUp: 0x48, PageUp: 0x49, ArrowLeft: 0x4b, ArrowRight: 0x4d,
+    End: 0x4f, ArrowDown: 0x50, PageDown: 0x51, Insert: 0x52, Delete: 0x53,
+    MetaLeft: 0x5b, MetaRight: 0x5c, OSLeft: 0x5b, OSRight: 0x5c,
+    ContextMenu: 0x5d,
+  };
+  for (const [k, v] of Object.entries(extended)) map.set(k, [v, true]);
+  return map;
+})();
+
+// The scan code of a DOM key code: [scan, extended], or undefined.
+export function scanOf(code) {
+  return SCAN.get(code);
+}
+
+// The memory limits (pages) of the module's imported memory, from its
+// import section: a shared memory must be made with exactly the module's
+// maximum.
+export function memoryLimits(bytes) {
+  const b = new Uint8Array(bytes);
+  let at = 8;
+  const u32 = () => {
+    let v = 0;
+    let shift = 0;
+    for (;;) {
+      const byte = b[at++];
+      v += (byte & 0x7f) * 2 ** shift;
+      shift += 7;
+      if (!(byte & 0x80)) return v;
+    }
+  };
+  const name = () => {
+    const n = u32();
+    const s = new TextDecoder().decode(b.subarray(at, at + n));
+    at += n;
+    return s;
+  };
+  while (at < b.length) {
+    const id = b[at++];
+    const size = u32();
+    const end = at + size;
+    if (id === 2) {
+      for (let count = u32(); count > 0; count--) {
+        const module = name();
+        const field = name();
+        const kind = b[at++];
+        if (kind === 2) {
+          const flags = b[at++];
+          const initial = u32();
+          const maximum = flags & 1 ? u32() : undefined;
+          return { module, field, initial, maximum, shared: (flags & 2) !== 0 };
+        }
+        if (kind === 0) u32();
+        else if (kind === 1) { at++; const f = b[at++]; u32(); if (f & 1) u32(); }
+        else if (kind === 3) at += 2;
+        else throw new Error(`import kind ${kind} unknown`);
+      }
+    }
+    at = end;
+  }
+  throw new Error('the module imports no memory');
+}
+
+export class Gala {
+  // bytes: the module's; cmdline: the boot's command line.
+  constructor({ bytes, cmdline, makeWorker, log, out, onTrap, onExit }) {
+    this.module = new WebAssembly.Module(bytes);
+    const limits = memoryLimits(bytes);
+    if (!limits.shared) throw new Error('the module\'s memory is not shared (built without atomics?)');
+    this.memory = new WebAssembly.Memory({
+      initial: limits.initial,
+      maximum: limits.maximum,
+      shared: true,
+    });
+    this.cmdline = cmdline;
+    this.makeWorker = makeWorker;
+    this.log = log;
+    this.out = out;
+    this.onTrap = onTrap ?? (() => {});
+    this.onExit = onExit ?? (() => {});
+    this.block = 0;
+    this.blockWaiters = [];
+    this.workers = new Map();
+    this.workersMade = 0;
+    this.origin = performance.timeOrigin + performance.now();
+    this.cpus = Math.max(1, Math.min(64,
+      (globalThis.navigator && navigator.hardwareConcurrency) || 1));
+    this.trapped = null;
+    this.started = 0;
+  }
+
+  // The memory's words (made again when it grew).
+  words() {
+    if (!this._words || this._words.buffer.byteLength !== this.memory.buffer.byteLength) {
+      this._words = new Int32Array(this.memory.buffer);
+    }
+    return this._words;
+  }
+
+  word(i) {
+    return Atomics.load(this.words(), (this.block >>> 2) + i) >>> 0;
+  }
+
+  // Starts the kernel: the boot Worker runs gala_boot.
+  start() {
+    this.started = performance.now();
+    this.spawn({ id: 0, boot: true, name: 'boot' });
+  }
+
+  spawn({ id, boot, stackTop, tls, name }) {
+    const worker = this.makeWorker((m) => this.message(m));
+    this.workers.set(id, { worker, name });
+    this.workersMade++;
+    worker.postMessage({
+      module: this.module,
+      memory: this.memory,
+      cmdline: this.cmdline,
+      origin: this.origin,
+      cpus: this.cpus,
+      id,
+      boot: !!boot,
+      stackTop: stackTop ?? 0,
+      tls: tls ?? 0,
+      name,
+    });
+  }
+
+  message(m) {
+    switch (m.t) {
+      case 'spawn':
+        this.spawn(m);
+        break;
+      case 'block': {
+        this.block = m.addr;
+        const magic = this.word(BLOCK.magic);
+        const version = this.word(BLOCK.version);
+        if (magic !== BLOCK_MAGIC || version !== BLOCK_VERSION) {
+          this.log(`web: page: the web block at ${hex(m.addr)} has magic ${hex(magic)} version ${version}, not ${hex(BLOCK_MAGIC)} version ${BLOCK_VERSION}\n`);
+          this.block = 0;
+        }
+        for (const w of this.blockWaiters.splice(0)) w();
+        break;
+      }
+      case 'log':
+        this.log(m.text);
+        break;
+      case 'out':
+        this.out(m.bytes);
+        break;
+      case 'exit': {
+        const w = this.workers.get(m.id);
+        this.workers.delete(m.id);
+        if (w) w.worker.terminate();
+        this.onExit(m.id);
+        break;
+      }
+      case 'trap':
+        // The Worker logged it; the whole kernel is now suspect.
+        this.trapped ??= m;
+        this.onTrap(m);
+        break;
+      default:
+        this.log(`web: page: a Worker sent ${JSON.stringify(m.t)}, which is not a message\n`);
+    }
+  }
+
+  // Resolves once the kernel published its block.
+  whenBlock() {
+    return this.block ? Promise.resolve() : new Promise((r) => this.blockWaiters.push(r));
+  }
+
+  // Waits (without blocking the page) until word `i` of the block is no
+  // longer `value`, or `ms` passed; returns whether it changed.
+  async waitWord(i, value, ms) {
+    const deadline = performance.now() + ms;
+    const at = (this.block >>> 2) + i;
+    while (Atomics.load(this.words(), at) >>> 0 === value) {
+      const left = deadline - performance.now();
+      if (left <= 0) return false;
+      if (Atomics.waitAsync) {
+        const r = Atomics.waitAsync(this.words(), at, value | 0, Math.min(left, 100));
+        if (r.async) await r.value;
+      } else {
+        await new Promise((res) => setTimeout(res, Math.min(left, 5)));
+      }
+    }
+    return true;
+  }
+
+  // Puts an event in the input ring (waiting while it is full); returns
+  // its number: the kernel has taken it once `read` passed it.
+  async input(kind, a, b, c) {
+    const words = this.words();
+    const base = this.block >>> 2;
+    for (;;) {
+      const written = Atomics.load(words, base + BLOCK.written) >>> 0;
+      const read = Atomics.load(words, base + BLOCK.read) >>> 0;
+      const size = Atomics.load(words, base + BLOCK.ringSize) >>> 0;
+      if (((written - read) >>> 0) < size) {
+        const e = base + BLOCK.ring + (written % size) * 4;
+        Atomics.store(words, e, kind);
+        Atomics.store(words, e + 1, a | 0);
+        Atomics.store(words, e + 2, b | 0);
+        Atomics.store(words, e + 3, c | 0);
+        Atomics.store(words, base + BLOCK.written, (written + 1) | 0);
+        Atomics.notify(words, base + BLOCK.written);
+        return (written + 1) >>> 0;
+      }
+      await this.waitWord(BLOCK.read, read, 50);
+    }
+  }
+
+  pointer(x, y, buttons) {
+    return this.input(INPUT.pointer, x, y, buttons);
+  }
+
+  // A DOM key code pressed or released; undefined if it has no scan code.
+  key(code, down) {
+    const s = scanOf(code);
+    if (!s) return undefined;
+    return this.input(INPUT.key, s[0], 0, (s[1] ? 1 : 0) | (down ? 0 : 2));
+  }
+
+  wheel(notches) {
+    return this.input(INPUT.wheel, notches, 0, 0);
+  }
+
+  // Waits until the kernel took input number `n`; false after `ms`.
+  async taken(n, ms) {
+    const deadline = performance.now() + ms;
+    for (;;) {
+      const read = this.word(BLOCK.read);
+      if (((read - n) | 0) >= 0) return true;
+      const left = deadline - performance.now();
+      if (left <= 0) return false;
+      await this.waitWord(BLOCK.read, read, left);
+    }
+  }
+
+  // The console session's frame: { w, h, flushes, generation, pixels }
+  // (pixels a copy, 0x00RRGGBB), or null while there is none.
+  frame() {
+    if (!this.block) return null;
+    for (let tries = 0; tries < 4; tries++) {
+      const generation = this.word(BLOCK.generation);
+      const at = this.word(BLOCK.frame);
+      if (!at) return null;
+      const w = this.word(BLOCK.width);
+      const h = this.word(BLOCK.height);
+      const f = this.word(BLOCK.flushes) >>> 2;
+      const words = this.words();
+      const flushes = (Atomics.load(words, f) >>> 0) + (Atomics.load(words, f + 1) >>> 0) * 2 ** 32;
+      const pixels = new Uint32Array(this.memory.buffer, at, w * h).slice();
+      if (this.word(BLOCK.generation) === generation) return { w, h, flushes, generation, pixels };
+    }
+    return null;
+  }
+
+  // Asks the kernel's control thread for `request` (CONTROL.dump, .end);
+  // false if it did not answer within `ms`.
+  async control(request, ms) {
+    const words = this.words();
+    const base = this.block >>> 2;
+    const answered = Atomics.load(words, base + BLOCK.answered) >>> 0;
+    Atomics.store(words, base + BLOCK.control, request);
+    Atomics.notify(words, base + BLOCK.control);
+    return this.waitWord(BLOCK.answered, answered, ms);
+  }
+
+  // What the page knows of the run (its statistics line).
+  stats() {
+    return {
+      workers: this.workers.size,
+      workersMade: this.workersMade,
+      memoryBytes: this.memory.buffer.byteLength,
+    };
+  }
+}
+
+// 0x00RRGGBB pixels as RGBA bytes (a canvas's ImageData).
+export function toRGBA(pixels, out) {
+  const n = pixels.length;
+  const rgba = out ?? new Uint8ClampedArray(n * 4);
+  for (let i = 0, o = 0; i < n; i++, o += 4) {
+    const p = pixels[i];
+    rgba[o] = (p >>> 16) & 0xff;
+    rgba[o + 1] = (p >>> 8) & 0xff;
+    rgba[o + 2] = p & 0xff;
+    rgba[o + 3] = 0xff;
+  }
+  return rgba;
+}
+
+// 0x00RRGGBB pixels as a binary PPM (P6).
+export function toPPM(w, h, pixels) {
+  const header = new TextEncoder().encode(`P6\n${w} ${h}\n255\n`);
+  const out = new Uint8Array(header.length + w * h * 3);
+  out.set(header);
+  for (let i = 0, o = header.length; i < w * h; i++, o += 3) {
+    const p = pixels[i];
+    out[o] = (p >>> 16) & 0xff;
+    out[o + 1] = (p >>> 8) & 0xff;
+    out[o + 2] = p & 0xff;
+  }
+  return out;
+}
+
+export function hex(n) {
+  return `0x${(n >>> 0).toString(16)}`;
+}

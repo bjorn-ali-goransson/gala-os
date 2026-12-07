@@ -110,17 +110,23 @@ pub fn build() -> Result<PathBuf> {
     Ok(module)
 }
 
-/// The code generation flags of the wasm build: threads (atomics, shared
-/// memory), memory.copy/fill, and the stack pointer exported, which
-/// each Worker's instance sets to its thread's own stack before running
-/// Rust (wasm/js/worker.mjs). rustc adds `--shared-memory`,
-/// `--import-memory` and the thread-local storage's exports itself when
-/// atomics are on.
+/// The code generation and link flags of the wasm build: threads
+/// (atomics, one shared memory every Worker's instance imports),
+/// memory.copy/fill, and the exports each Worker's instance needs to be a
+/// thread of its own before running Rust (wasm/js/worker.mjs): the stack
+/// pointer and the thread-local storage's size, alignment and
+/// initializer.
 fn wasm_rustflags() -> String {
     [
         "-C target-feature=+atomics,+bulk-memory,+mutable-globals",
+        "-C link-arg=--import-memory",
+        "-C link-arg=--shared-memory",
         "-C link-arg=--max-memory=1073741824",
         "-C link-arg=--export=__stack_pointer",
+        "-C link-arg=--export=__wasm_init_tls",
+        "-C link-arg=--export=__tls_size",
+        "-C link-arg=--export=__tls_align",
+        "-C link-arg=--export=__tls_base",
     ]
     .join(" ")
 }

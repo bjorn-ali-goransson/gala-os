@@ -1,0 +1,117 @@
+// One kernel thread (ROADMAP WA; docs/GALA_WEB.md "Threads"): this Worker
+// instantiates the module on the page's shared memory with the imports
+// of module `gala` (kernel/src/web/js.rs), becomes its thread (its stack
+// pointer and thread-local storage) and runs it: gala_boot on the boot
+// Worker, gala_thread_start(id) on the others. A thread that ends
+// (gala_thread_exit) or traps tells the page, which closes the Worker.
+//
+// Runs in Node's worker_threads and in a browser's module Worker alike.
+
+const isNode = typeof process !== 'undefined' && !!process.versions?.node;
+let post;
+let writeLog;
+if (isNode) {
+  const { parentPort } = await import('node:worker_threads');
+  const fs = await import('node:fs');
+  post = (m) => parentPort.postMessage(m);
+  parentPort.once('message', (m) => run(m));
+  // Straight to standard error, synchronously: a line is never lost when
+  // a thread traps or the process ends, and lines of threads never mix.
+  writeLog = (text) => fs.writeSync(2, text);
+} else {
+  post = (m) => self.postMessage(m);
+  self.addEventListener('message', (e) => run(e.data), { once: true });
+  writeLog = (text) => post({ t: 'log', text });
+}
+
+// What gala_thread_exit throws to leave the module.
+const EXIT = Symbol('gala thread exit');
+
+function run(init) {
+  const { module, memory, cmdline, origin, cpus, id, boot, stackTop, tls, name } = init;
+  let exports;
+  let words;
+  let bytesView;
+  const u8 = () => {
+    if (!bytesView || bytesView.buffer.byteLength !== memory.buffer.byteLength) {
+      bytesView = new Uint8Array(memory.buffer);
+    }
+    return bytesView;
+  };
+  const i32 = () => {
+    if (!words || words.buffer.byteLength !== memory.buffer.byteLength) {
+      words = new Int32Array(memory.buffer);
+    }
+    return words;
+  };
+  const decoder = new TextDecoder();
+  // A copy first: TextDecoder and getRandomValues take no shared memory.
+  const text = (p, n) => decoder.decode(u8().slice(p >>> 0, (p >>> 0) + (n >>> 0)));
+  const encoded = new TextEncoder().encode(cmdline);
+
+  const gala = {
+    gala_log: (p, n) => writeLog(text(p, n)),
+    gala_out: (p, n) => post({ t: 'out', bytes: u8().slice(p >>> 0, (p >>> 0) + (n >>> 0)) }),
+    gala_now_ns: () => (performance.timeOrigin + performance.now() - origin) * 1e6,
+    gala_unix_ms: () => Date.now(),
+    gala_random: (p, n) => {
+      const c = globalThis.crypto;
+      if (!c?.getRandomValues) return 0;
+      const buf = new Uint8Array(n >>> 0);
+      for (let at = 0; at < buf.length; at += 65536) {
+        c.getRandomValues(buf.subarray(at, Math.min(buf.length, at + 65536)));
+      }
+      u8().set(buf, p >>> 0);
+      return 1;
+    },
+    gala_cpus: () => cpus,
+    gala_cmdline: (p, cap) => {
+      u8().set(encoded.subarray(0, cap >>> 0), p >>> 0);
+      return encoded.length;
+    },
+    gala_tls_size: () => exports.__tls_size.value,
+    gala_tls_align: () => exports.__tls_align.value,
+    gala_spawn: (tid, top, block, np, nl) => {
+      post({ t: 'spawn', id: tid >>> 0, stackTop: top >>> 0, tls: block >>> 0, name: text(np, nl) });
+      return 1;
+    },
+    gala_thread_exit: () => {
+      throw EXIT;
+    },
+    gala_wait: (addr, expected, ms) => {
+      const r = Atomics.wait(i32(), (addr >>> 0) >>> 2, expected | 0, ms < 0 ? Infinity : ms);
+      return r === 'ok' ? 0 : r === 'not-equal' ? 1 : 2;
+    },
+    gala_notify: (addr) => {
+      Atomics.notify(i32(), (addr >>> 0) >>> 2);
+    },
+    gala_web_block: (addr) => post({ t: 'block', addr: addr >>> 0 }),
+  };
+
+  try {
+    const instance = new WebAssembly.Instance(module, { env: { memory }, gala });
+    exports = instance.exports;
+    if (boot) {
+      // The module's own stack (the stack pointer's initial value) and a
+      // static block for its thread-local storage.
+      const size = exports.__tls_size.value;
+      const block = exports.gala_boot_tls(size);
+      if (!block) throw new Error(`the boot thread's storage does not fit its ${size} bytes`);
+      exports.__wasm_init_tls(block);
+      exports.gala_boot();
+    } else {
+      exports.__stack_pointer.value = stackTop;
+      exports.__wasm_init_tls(tls);
+      exports.gala_thread_start(id);
+    }
+    post({ t: 'exit', id });
+  } catch (e) {
+    if (e === EXIT) {
+      post({ t: 'exit', id });
+      return;
+    }
+    const message = e instanceof Error ? `${e.message}\n${e.stack ?? ''}` : String(e);
+    writeLog(`web: thread ${id} (${name}) trapped: ${message}\n`);
+    post({ t: 'trap', id, name, message });
+  }
+}

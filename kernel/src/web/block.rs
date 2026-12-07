@@ -30,8 +30,10 @@ pub const WHEEL: u32 = 3;
 pub const DUMP: u32 = 1;
 pub const END: u32 = 2;
 
-/// One input event: POINTER (x, y, buttons), KEY (virtual key, scan code,
-/// bit 0 extended | bit 1 released), WHEEL (notches as i32).
+/// One input event: POINTER (x, y, buttons), KEY (the set 1 scan code,
+/// unused, bit 0 extended | bit 1 released: the page translates the DOM's
+/// key codes to scan codes, the virtual key is `scancode::vk_of`'s, as
+/// for a PC keyboard), WHEEL (notches as i32).
 #[repr(C)]
 pub struct Entry {
     pub kind: AtomicU32,
@@ -151,12 +153,14 @@ fn next_input() -> Injected {
                 y: i64::from(bb as i32),
                 buttons: (c & 3) as u8,
             }),
-            KEY if a <= 0xff && bb <= 0xff => Some(Injected::Key {
-                vk: a as u8,
-                scan: bb as u8,
-                extended: c & 1 != 0,
-                down: c & 2 == 0,
-            }),
+            KEY if a <= 0x7f && crate::scancode::vk_of(a as u8, c & 1 != 0) != 0 => {
+                Some(Injected::Key {
+                    vk: crate::scancode::vk_of(a as u8, c & 1 != 0),
+                    scan: a as u8,
+                    extended: c & 1 != 0,
+                    down: c & 2 == 0,
+                })
+            }
             WHEEL => Some(Injected::Wheel(i64::from(a as i32))),
             _ => None,
         };

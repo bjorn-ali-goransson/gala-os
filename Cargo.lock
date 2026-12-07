@@ -979,6 +979,13 @@ name = "gala_stubs"
 version = "0.1.0"
 
 [[package]]
+name = "gala_wasm"
+version = "0.1.0"
+dependencies = [
+ "kernel",
+]
+
+[[package]]
 name = "gala_xml"
 version = "0.1.0"
 

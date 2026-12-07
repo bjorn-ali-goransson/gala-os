@@ -67,6 +67,7 @@ pub mod platform;
 pub mod quota;
 pub mod replay;
 pub mod runtime;
+pub mod scancode;
 pub mod sched;
 mod selftest;
 /// Deterministic simulation's scheduler and clock (gala-um `--sim`).
