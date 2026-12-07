@@ -40,6 +40,17 @@
 //!   run levels (asInvoker, requireAdministrator with uiAccess);
 //!   compatibility lists in manifest order with maxversiontested
 //!   (10.0.18358 is 0x000a000047b60000).
+//! - A dependency on one of Microsoft's own assemblies (public key
+//!   6595b64144ccf1df), resolved against WinSxS: what a program reads out
+//!   of such an assembly is the files its manifest declares. Measured on
+//!   Windows 11 26100: Common-Controls 6.0 declares `comctl32.dll` (and
+//!   29 window classes), GdiPlus declares `GdiPlus.dll`; each is the
+//!   roster's second assembly, answers a DLL redirection lookup with the
+//!   no-path record of a plain file and names the file in its file
+//!   information, while a DLL it does not declare is in no section.
+//!   Windows binds the dependency to the version it has installed and
+//!   pulls in Common-Controls' optional resources assembly
+//!   (`comctl32.dll.mui`): printed, not checked.
 //! - Refused manifests (ERROR_SXS_CANT_GEN_ACTCTX): no namespace, no
 //!   manifestVersion, an unknown attribute or element, content after the
 //!   root, another namespace, a short file hash, a file without a name, a
@@ -249,6 +260,10 @@ const WINDOW_CLASS: u32 = 3;
 const COM_SERVER: u32 = 4;
 const COM_PROGID: u32 = 7;
 const RETURN_HACTCTX: u32 = 1;
+// DLL redirection record flags.
+const REDIRECT_BASE_NAME: u32 = 1;
+const REDIRECT_OMITS_ROOT: u32 = 2;
+const REDIRECT_EXPAND: u32 = 4;
 const QUERY_NO_ADDREF: u32 = 0x8000_0000;
 const QUERY_USE_ACTIVE: u32 = 0x4;
 const QUERY_IS_HMODULE: u32 = 0x8;
@@ -399,6 +414,13 @@ impl Checks {
 fn eq_ci(a: &[u16], b: &[u16]) -> bool {
     let up = |c: u16| if (u16::from(b'a')..=u16::from(b'z')).contains(&c) { c - 32 } else { c };
     a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| up(x) == up(y))
+}
+
+/// `n` UTF-16 units at `p`: a path in a section is counted and not
+/// terminated (the next key's text follows it).
+fn counted<'a>(p: usize, n: usize) -> &'a [u16] {
+    // SAFETY: inside a section the call returned.
+    unsafe { core::slice::from_raw_parts(p as *const u16, n) }
 }
 
 /// A NUL-terminated UTF-16 string's units.
@@ -572,6 +594,18 @@ const DEP1: &str = r#"<assemblyIdentity type="win32" name="testdep" version="6.5
 const DEP2: &str = r#"<assemblyIdentity type="win32" name="testdep" version="6.5.4.3" processorArchitecture="ARCH" /><file name="testlib.dll"></file><file name="testlib2.dll" hash="63c978c2b53d6cf72b42fb7308f9af12ab19ec53" hashalg="SHA1" /></assembly>"#;
 
 const DEP3: &str = r#"<assemblyIdentity type="win32" name="testdep" version="6.5.4.3" processorArchitecture="ARCH"/><file name="testlib.dll"/><file name="testlib2.dll" hash="63c978c2b53d6cf72b42fb7308f9af12ab19ec53" hashalg="SHA1"><windowClass>wndClass</windowClass><windowClass>wndClass2</windowClass></file></assembly>"#;
+
+/// loadFrom paths: a plain file beside a directory with and without
+/// its backslash, a path that is the file's own name, and two that hold
+/// a variable to expand.
+const LOADFROM: &str = r#"<assemblyIdentity version="1.0.0.0" name="Wine.Test" type="win32" processorArchitecture="ARCH"/><file name="plain.dll"/><file name="dironly.dll" loadFrom="sub\"/><file name="dirnoslash.dll" loadFrom="sub"/><file name="samename.dll" loadFrom="samename.dll"/><file name="expanddir.dll" loadFrom="%SystemRoot%\"/><file name="upper.dll" loadFrom="%SYSTEMROOT%\Upper.DLL"/></assembly>"#;
+
+/// A dependency on one of Microsoft's own assemblies: its public key is
+/// Microsoft's, so Windows resolves it against WinSxS instead of looking
+/// beside the manifest, and the DLLs are the system's own.
+const SYSTEM_CC: &str = r#"<assemblyIdentity version="1.0.0.0" name="Gala.Test" type="win32"/><dependency><dependentAssembly><assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="ARCH" publicKeyToken="6595b64144ccf1df" language="*"/></dependentAssembly></dependency></assembly>"#;
+
+const SYSTEM_GDIPLUS: &str = r#"<assemblyIdentity version="1.0.0.0" name="Gala.Test" type="win32"/><dependency><dependentAssembly><assemblyIdentity type="win32" name="Microsoft.Windows.GdiPlus" version="1.0.0.0" processorArchitecture="ARCH" publicKeyToken="6595b64144ccf1df" language="*"/></dependentAssembly></dependency></assembly>"#;
 
 const WRONG_DEP1: &str = r#"<assemblyIdentity type="win32" name="testdep" version="6.5.4.4" processorArchitecture="ARCH" /></assembly>"#;
 
@@ -839,7 +873,7 @@ fn find_dll(c: &mut Checks, name: &str, roster: u32, h: Handle) -> Result<(), u3
     c.eq(d.version.into(), 1)?;
     c.eq(d.length.into(), 20)?;
     c.eq(rd32(d.data).into(), 20)?;
-    c.eq(rd32(d.data + 4).into(), 2)?; // PATH_OMITS_ASSEMBLY_ROOT
+    c.eq(rd32(d.data + 4).into(), REDIRECT_OMITS_ROOT.into())?;
     c.eq(rd32(d.data + 8).into(), 0)?;
     c.eq(rd32(d.data + 12).into(), 0)?;
     c.eq(rd32(d.data + 16).into(), 0)?;
@@ -861,6 +895,42 @@ fn find_dll(c: &mut Checks, name: &str, roster: u32, h: Handle) -> Result<(), u3
     // SAFETY: the reference the call took.
     unsafe { ReleaseActCtx(d.actctx) };
     Ok(())
+}
+
+/// FindActCtxSectionStringW of DLL `name`, whose file has a `loadFrom`
+/// path: the 20-byte record is followed by an array of `(length,
+/// section offset)` path segments -- one, for one `loadFrom` -- and by
+/// their text, as the manifest wrote it and unexpanded. The flags say
+/// what the text is: `REDIRECT_BASE_NAME` unless it ends in a
+/// backslash, `REDIRECT_EXPAND` when it holds a variable to expand, and
+/// `REDIRECT_OMITS_ROOT` only for a file with no path at all
+/// (`find_dll`).
+fn find_dll_path(c: &mut Checks, name: &str, redirect: &str, flags: u32) -> Result<(), u32> {
+    let n = Wide::of(name);
+    let mut d = KeyedData::new();
+    // SAFETY: valid arguments.
+    unsafe {
+        c.ok(
+            FindActCtxSectionStringW(0, null(), DLL_REDIRECTION, n.p(), &mut d) != 0,
+            GetLastError().into(),
+        )?;
+    }
+    let want = Wide::of(redirect);
+    let bytes = 2 * want.n as u32;
+    // The record, then where it says its one path is.
+    c.eq(rd32(d.data).into(), 20)?;
+    c.eq(rd32(d.data + 4).into(), flags.into())?;
+    c.eq(rd32(d.data + 8).into(), bytes.into())?;
+    c.eq(rd32(d.data + 12).into(), 1)?;
+    let segments = (d.data - d.base + 20) as u32;
+    c.eq(rd32(d.data + 16).into(), segments.into())?;
+    // The segment and the text behind it, inside the record's length.
+    c.eq(rd32(d.data + 20).into(), bytes.into())?;
+    c.eq(rd32(d.data + 24).into(), u64::from(segments + 8))?;
+    c.eq(d.length.into(), u64::from(28 + bytes))?;
+    c.text(counted(d.base + segments as usize + 8, want.n), want.s(), false)?;
+    c.eq(d.global as u64, 0)?;
+    c.eq(d.roster.into(), 1)
 }
 
 /// FindActCtxSectionStringW of window class `name`: the record, its
@@ -1367,6 +1437,25 @@ fn manifests(c: &mut Checks) -> Result<(), u32> {
     }
     remove("test3.manifest");
 
+    section("loadfrom paths");
+    put("test4.manifest", text(&[HEAD, LOADFROM]).b());
+    let h = create("test4.manifest");
+    c.ok(h != INVALID, 0)?;
+    // SAFETY: the context made above.
+    unsafe { c.ok(ActivateActCtx(h, &mut cookie) != 0, 0)? };
+    find_dll(c, "plain.dll", 1, h)?;
+    find_dll_path(c, "dironly.dll", r"sub\", 0)?;
+    find_dll_path(c, "dirnoslash.dll", "sub", REDIRECT_BASE_NAME)?;
+    find_dll_path(c, "samename.dll", "samename.dll", REDIRECT_BASE_NAME)?;
+    find_dll_path(c, "expanddir.dll", r"%SystemRoot%\", REDIRECT_EXPAND)?;
+    find_dll_path(c, "upper.dll", r"%SYSTEMROOT%\Upper.DLL", REDIRECT_EXPAND | REDIRECT_BASE_NAME)?;
+    // SAFETY: as above.
+    unsafe {
+        c.ok(DeactivateActCtx(0, cookie) != 0, 0)?;
+        ReleaseActCtx(h);
+    }
+    remove("test4.manifest");
+
     section("wndcls sections");
     put("testdep1.manifest", text(&[HEAD, WNDCLS1]).b());
     put("testdep2.manifest", text(&[HEAD, WNDCLS2]).b());
@@ -1446,6 +1535,84 @@ fn manifests(c: &mut Checks) -> Result<(), u32> {
 
 /// Run levels and compatibility lists (Wine's test_runlevel_info and
 /// test_compatibility).
+/// Prints roster index `id`'s assembly without asserting it: Windows
+/// binds a system dependency to the version it has installed, and brings
+/// that assembly's own dependencies with it; gala keeps the identity the
+/// manifest asked for and has no manifest to read further dependencies
+/// out of.
+fn show_assembly(c: &mut Checks, h: Handle, id: u32) -> Result<(), u32> {
+    let mut buf = [0u64; 160];
+    let mut got = 0usize;
+    // SAFETY: valid buffers.
+    unsafe {
+        c.ok(
+            QueryActCtxW(
+                0,
+                h,
+                (&raw const id).cast(),
+                3,
+                buf.as_mut_ptr().cast(),
+                size_of_val(&buf),
+                &mut got,
+            ) != 0,
+            GetLastError().into(),
+        )?;
+        let a = &*buf.as_ptr().cast::<AssemblyInfo>();
+        info_text("the system assembly's identity", units(a.identity));
+        info_text("its manifest", units(a.manifest));
+        info("its ulFileCount", a.file_count.into());
+    }
+    Ok(())
+}
+
+/// One dependency on a system assembly: the file it declares answers a
+/// DLL redirection lookup out of the dependency, with the no-path record
+/// a plain `<file>` gets (`find_dll`), and the file information names
+/// it. That lookup is the one a program makes before it registers a
+/// common control's window class.
+fn system_assembly(
+    c: &mut Checks,
+    manifest: &str,
+    body: &str,
+    dll: &str,
+    spelled: &str,
+) -> Result<(), u32> {
+    put(manifest, text(&[HEAD, body]).b());
+    let h = create(manifest);
+    c.ok(h != INVALID, 0)?;
+    let mut cookie = 0usize;
+    // SAFETY: the context made above.
+    unsafe { c.ok(ActivateActCtx(h, &mut cookie) != 0, 0)? };
+    find_dll(c, dll, 2, h)?;
+    // The key is case-insensitive, whatever the manifest spelled.
+    find_dll(c, spelled, 2, h)?;
+    // A DLL the assembly does not declare is in no section: neither the
+    // dependency's nor the process default's (galaactctx.dll).
+    let absent = Wide::of("user32.dll");
+    let mut d = KeyedData::new();
+    // SAFETY: valid arguments.
+    unsafe {
+        let r = FindActCtxSectionStringW(0, null(), DLL_REDIRECTION, absent.p(), &mut d);
+        c.fails(r != 0, ERROR_SXS_KEY_NOT_FOUND)?;
+    }
+    show_assembly(c, h, 2)?;
+    // SAFETY: the context and the cookie above.
+    unsafe {
+        c.ok(DeactivateActCtx(0, cookie) != 0, 0)?;
+        ReleaseActCtx(h);
+    }
+    remove(manifest);
+    Ok(())
+}
+
+/// Microsoft's own assemblies, the dependency Office's programs declare:
+/// WINWORD.EXE's manifest has exactly one, Common-Controls 6.0.
+fn system_assemblies(c: &mut Checks) -> Result<(), u32> {
+    section("system assemblies");
+    system_assembly(c, "sys_cc.manifest", SYSTEM_CC, "comctl32.dll", "COMCTL32.DLL")?;
+    system_assembly(c, "sys_gdiplus.manifest", SYSTEM_GDIPLUS, "GdiPlus.dll", "gdiplus.dll")
+}
+
 fn levels_and_compat(c: &mut Checks) -> Result<(), u32> {
     section("run levels");
     for (m, level, ui) in [(MANIFEST6, 1, 0), (MANIFEST7, 3, 1)] {
@@ -1605,6 +1772,7 @@ fn run() -> Result<(), u32> {
     unsafe { CreateDirectoryW(dir.p(), 0) };
     process_default(&mut c)?;
     manifests(&mut c)?;
+    system_assemblies(&mut c)?;
     levels_and_compat(&mut c)?;
     refused(&mut c)?;
     // SAFETY: as above.

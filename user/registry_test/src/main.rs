@@ -346,13 +346,20 @@ fn nul<T>() -> *mut T {
 }
 
 /// A NUL-terminated UTF-16 copy of `s`.
-fn w(s: &str) -> [u16; 96] {
-    let mut b = [0u16; 96];
-    for (d, ch) in b.iter_mut().zip(s.bytes()) {
+fn w(s: &str) -> [u16; WIDE] {
+    let mut b = [0u16; WIDE];
+    for (d, ch) in b.iter_mut().take(WIDE - 1).zip(s.bytes()) {
         *d = ch.into();
     }
     b
 }
+
+/// How long a name `w` copies: the keys an Office licensing store is
+/// under are 150 characters and more. The copy always stops a unit
+/// short of the end, so a longer string is cut and still terminated --
+/// unterminated, the kernel read whatever followed the buffer and the
+/// ledger row came back as `.../ProductRel(`.
+const WIDE: usize = 256;
 
 /// A NUL-terminated byte copy of `s`.
 fn a(s: &str) -> [u8; 96] {
@@ -994,12 +1001,30 @@ fn written(c: &mut Checks) -> Result<(), u32> {
         c.ok0(RegDeleteTreeW(software, w("GalaRegistryTest").as_ptr()))?;
         let r = RegOpenKeyExW(software, w("GalaRegistryTest").as_ptr(), 0, KEY_READ, &mut test);
         c.eq(r as u64, ERROR_FILE_NOT_FOUND)?;
+        // A key an Office startup's length: it fits a ledger row whole
+        // now that a row keeps 160 bytes (the scenario expects the whole
+        // name).
+        let deep = w(concat!(
+            r"Software\GalaRegistryTest\Licensing\LicensingNext",
+            r"\Store\Tenants\Default\Subscriptions"
+        ));
+        let r = RegOpenKeyExW(HKEY_CURRENT_USER, deep.as_ptr(), 0, KEY_READ, &mut test);
+        c.eq(r as u64, ERROR_FILE_NOT_FOUND)?;
+        // One too long even for that (the scenario expects what the row
+        // says: the hive it is in and the end that names the key).
+        let deeper = w(concat!(
+            r"Software\GalaRegistryTest\Licensing\LicensingNext\Store\Tenants\Default",
+            r"\Subscriptions\ProductReleaseIds\O365ProPlusRetail\Licenses\Metered",
+            r"\Policies\Enforcement"
+        ));
+        let r = RegOpenKeyExW(HKEY_CURRENT_USER, deeper.as_ptr(), 0, KEY_READ, &mut test);
+        c.eq(r as u64, ERROR_FILE_NOT_FOUND)?;
         RegCloseKey(software);
     }
     Ok(())
 }
 
-fn unicode(s: &[u16; 96]) -> UnicodeString {
+fn unicode(s: &[u16; WIDE]) -> UnicodeString {
     let n = s.iter().position(|&c| c == 0).unwrap_or(0) as u16;
     UnicodeString { length: 2 * n, maximum: 2 * n, buffer: s.as_ptr() }
 }
@@ -1129,10 +1154,58 @@ fn nt(c: &mut Checks, test: Hkey) -> Result<(), u32> {
     Ok(())
 }
 
+/// A value longer than a value event's peek, written and read back.
+/// Its data is a pattern so that what the stream shows of it says how
+/// much was read: the first 64 bytes are 32 characters of it, and
+/// `events_data=` asks for the rest (OBSERVABILITY "The event
+/// stream"). The key is its own, made after `written` has counted the
+/// values of its own, so a value here changes none of those counts.
+fn long(c: &mut Checks) -> Result<(), u32> {
+    // SAFETY: advapi32 calls with buffers of ours.
+    unsafe {
+        let mut key = 0;
+        let mut disposition = 0u32;
+        c.ok0(RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            w("Software\\GalaRegistryTest\\Long").as_ptr(),
+            0,
+            core::ptr::null(),
+            REG_OPTION_VOLATILE,
+            KEY_ALL_ACCESS,
+            core::ptr::null_mut(),
+            &mut key,
+            &mut disposition,
+        ))?;
+        let mut b = [0u8; 192];
+        let text =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let n = sz(text, &mut b);
+        c.eq(n.into(), 162)?; // 80 characters and a terminator
+        set(c, key, "long", REG_SZ, &b[..n as usize])?;
+        let mut kind = 0u32;
+        let mut size = 192u32;
+        let mut data = [0u8; 192];
+        c.ok0(RegQueryValueExW(
+            key,
+            w("long").as_ptr(),
+            core::ptr::null_mut(),
+            &mut kind,
+            data.as_mut_ptr(),
+            &mut size,
+        ))?;
+        c.eq(kind.into(), REG_SZ.into())?;
+        c.eq(size.into(), 162)?;
+        c.ok(same(&units(&data[..160])[..80], text), data[0].into())?;
+        c.ok0(RegCloseKey(key))?;
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), u32> {
     let mut c = Checks(0);
     seeded(&mut c)?;
     written(&mut c)?;
+    long(&mut c)?;
     Ok(())
 }
 

@@ -58,7 +58,8 @@ WORKFLOW "gala-um") with `--cpus=2` (as the QEMU tests' `-smp 2`), the scenario'
 `extra_modules` from `user/bin`, its `args=` (percent-decoded) and its
 `clock=` as `--clock=` (`quota=` as `--quota=`), and checks the scenario's expected lines except
 those only a QEMU boot has (`kernel_only`: the boot marker, the NMI part
-of a state dump, `flight:`, clock calibration lines). Debugging recipes
+of a state dump and the check that every CPU still ticks after it,
+`flight:`, clock calibration lines). Debugging recipes
 (gdb, signals to ignore): WORKFLOW "gala-um".
 
 ## How a Windows program runs inside a Linux process
@@ -170,7 +171,9 @@ business), and `P`, the type that implements them.
   `crate::disk` or the frame allocator (`crate::mm::frame`,
   `mm::paging`, `free_frame`, `allocate_frame`, `hhdm_offset`, ...);
   xtask's unit test `nt_uses_the_machine_only_through_platform` enforces
-  it.
+  it. `crate::calendar` is not among them and needs no seam: it reads no
+  clock and names nothing of the kernel, which xtask's
+  `the_calendar_is_not_a_clock` enforces in turn.
 - Both platforms keep a `personality::Dispatchers` table (gala-um:
   `entry::SYSCALL_HANDLER`, the thread's personality in a thread-local;
   ROADMAP LX).
@@ -200,7 +203,7 @@ Excluded:
 |---|---|
 | network scenarios (`NET_SCENARIOS`: net_echo, winsock_test, go_http, nginx, nginx_master, nginx_tls, sshd_*, java_http, ...) | they need a network card and xtask's client (a TAP device or host sockets behind AFD would be needed) |
 | disk scenarios | no virtio-blk in a Linux process |
-| `NOT_IN_UM`: process_test, smprace_test, conpty_test, busybox, cmd_test, go_exec, logon_test, windows_across_test, uipi_test, shell32_test, winevent_test, uia_test | child processes: one NT process per Linux process |
+| `NOT_IN_UM`: process_test, smprace_test, conpty_test, busybox, cmd_test, go_exec, logon_test, windows_across_test, uipi_test, shell32_test, winevent_test, uia_test, waitidle_test | child processes: one NT process per Linux process |
 | `NOT_IN_UM`: system_test, session_test | run as SYSTEM (a boot option), and child processes |
 | kernel flags um does not apply: `as=system` (lsa_test, restricted_test, profile_test), `start=` (schannel_test's Nginx), `events=`, `wallpaper=`, ... | the `UM_FLAGS` rule above |
 | `NOT_IN_UM`: gui_test, gala_cli, console_window | need a screen (ROADMAP U5) |

@@ -258,10 +258,24 @@ fn restore_xmm(ctx: &mut Context, reg: usize, addr: u64, ptrs: &Pointers) {
     ptrs.xmm(reg, addr);
 }
 
+/// Whether `p` is an indirect jump: `FF /4`, with or without a REX
+/// prefix. The ModRM's register field is the whole of what tells it from
+/// the other `FF` instructions, among them the `inc`/`dec` of a 64-bit
+/// operand that follows many a call (`48 ff c0`): reading the prefix and
+/// the opcode alone mistakes the instruction a call returns to for the
+/// end of an epilogue, and the frame is then unwound as if its stack
+/// allocation were already gone.
+fn indirect_jump(p: usize) -> bool {
+    let p = if (0x40..=0x4f).contains(&rd8(p)) { p + 1 } else { p };
+    rd8(p) == 0xff && (rd8(p + 1) >> 3) & 7 == 4
+}
+
 /// If `pc` is in an epilogue of the function (`add rsp, n` or `lea rsp,
-/// [frame register + n]`, then pops of nonvolatile registers, then `ret`
-/// or a jump out of the function), emulates the rest of it and returns
-/// true. These are the only instruction forms an x64 epilogue may use.
+/// [frame register + n]`, then pops of nonvolatile registers, then `ret`,
+/// a relative jump out of the function or an indirect jump), emulates the
+/// rest of it and returns true. These are the only instruction forms an
+/// x64 epilogue may use, so a pc at none of them is in the body and the
+/// unwind codes describe it instead.
 fn unwind_epilogue(
     ctx: &mut Context,
     pc: usize,
@@ -316,8 +330,11 @@ fn unwind_epilogue(
             let target = (p + 5).wrapping_add(rd32(p + 1) as i32 as isize as usize);
             target < function.0 || target >= function.1
         }
-        (0xff, 0x25) | (0x48, 0xff) => true,
-        _ => false,
+        (0xeb, _) => {
+            let target = (p + 2).wrapping_add(rd8(p + 1) as i8 as isize as usize);
+            target < function.0 || target >= function.1
+        }
+        _ => indirect_jump(p),
     };
     if !ends {
         return false;
@@ -600,6 +617,29 @@ pub extern "system" fn RtlCaptureStackBackTrace(
 
 // --- Dispatch ----------------------------------------------------------
 
+/// The stack pointer of a CONTEXT: where a walk of the frames it
+/// describes begins (`crate::walking`).
+pub(crate) fn context_sp(context: *const u8) -> u64 {
+    // SAFETY: a CONTEXT, whose Rsp is at CTX_RSP.
+    unsafe { context.add(CTX_RSP).cast::<u64>().read_unaligned() }
+}
+
+/// The pc of a CONTEXT: the frame a walk of it begins in, which for an
+/// exception raised in user mode is the frame of the call that raised
+/// and the address it would have returned to (`crate::walking`).
+pub(crate) fn context_pc(context: *const u8) -> u64 {
+    // SAFETY: a CONTEXT, whose Rip is at CTX_RIP.
+    unsafe { context.add(CTX_RIP).cast::<u64>().read_unaligned() }
+}
+
+/// Puts `pc` there: the kernel has given back the return address of the
+/// call the walk begins in, the pc having been that call's return trap
+/// (`crate::walking`).
+pub(crate) fn set_context_pc(context: *mut u8, pc: u64) {
+    // SAFETY: as above, and the CONTEXT is this thread's own.
+    unsafe { context.add(CTX_RIP).cast::<u64>().write_unaligned(pc) }
+}
+
 /// Calls the exception handlers of the frames from `context` outwards;
 /// true if one returned ExceptionContinueExecution (the caller resumes
 /// `context`). Never inlined: its CONTEXT copies must not enlarge the
@@ -668,6 +708,12 @@ extern "system" fn unwind_to(
     return_value: u64,
     start: *const u8,
 ) -> ! {
+    // A walk of this thread's frames begins here, so the returns its
+    // calls through armed import slots are waiting for go back where
+    // those calls left them first, and the pc it begins at is given
+    // back where the call that asked for the unwind is one of them
+    // (`imports_answers=`).
+    crate::walking(start.cast_mut());
     let mut own_record = [0u8; RECORD_SIZE];
     let record = if record.is_null() {
         own_record[..4].copy_from_slice(&STATUS_UNWIND.to_le_bytes());
@@ -814,6 +860,10 @@ unsafe extern "system" {
 /// leaves above the record: gala's dispatcher frame (`nt::process`).
 const RECORD_OFFSET: usize = 0x4f0;
 const MACHINE_FRAME_OFFSET: usize = 0x590;
+/// Where gala's APC frame has its machine frame above the CONTEXT at rsp
+/// (the kernel's `APC_MACHINE_FRAME_AT`), and where it holds the APC's
+/// routine and arguments (the CONTEXT's home area).
+const APC_MACHINE_FRAME_OFFSET: usize = 0x500;
 
 // RtlCaptureContext(ContextRecord): the caller's registers, Rip = its
 // return address, Rsp = its rsp after the return.
@@ -962,6 +1012,53 @@ global_asm!(
     "int3",
     ".seh_endproc",
     "",
+    // KiUserApcDispatcher: the kernel resumes a thread here to run a user
+    // APC, with rsp pointing at the CONTEXT to return to, whose
+    // P1Home..P4Home hold NormalContext, SystemArgument1, SystemArgument2
+    // and NormalRoutine, and a machine frame above it. Its unwind data
+    // restores the nonvolatile registers from that CONTEXT and the rip and
+    // rsp from that machine frame, so an exception an APC raises and has no
+    // handler for is dispatched into the frames the APC interrupted
+    // (`apc_test`); with none, the walk ends at this frame and no handler
+    // is asked at all. The routine runs with the CONTEXT's home area as
+    // its shadow space; NtContinue with TestAlert then delivers the next
+    // APC or resumes the CONTEXT.
+    ".globl KiUserApcDispatcher",
+    ".def KiUserApcDispatcher; .scl 2; .type 32; .endef",
+    "KiUserApcDispatcher:",
+    ".seh_proc KiUserApcDispatcher",
+    ".seh_pushframe",
+    ".seh_stackalloc {apc_machine_frame}",
+    ".seh_savereg rbx, 0x90",
+    ".seh_savereg rbp, 0xa0",
+    ".seh_savereg rsi, 0xa8",
+    ".seh_savereg rdi, 0xb0",
+    ".seh_savereg r12, 0xd8",
+    ".seh_savereg r13, 0xe0",
+    ".seh_savereg r14, 0xe8",
+    ".seh_savereg r15, 0xf0",
+    ".seh_savexmm xmm6, 0x200",
+    ".seh_savexmm xmm7, 0x210",
+    ".seh_savexmm xmm8, 0x220",
+    ".seh_savexmm xmm9, 0x230",
+    ".seh_savexmm xmm10, 0x240",
+    ".seh_savexmm xmm11, 0x250",
+    ".seh_savexmm xmm12, 0x260",
+    ".seh_savexmm xmm13, 0x270",
+    ".seh_savexmm xmm14, 0x280",
+    ".seh_savexmm xmm15, 0x290",
+    ".seh_endprologue",
+    "mov rcx, [rsp]",
+    "mov rdx, [rsp + 8]",
+    "mov r8, [rsp + 0x10]",
+    "mov rax, [rsp + 0x18]",
+    "call rax",
+    "mov rcx, rsp",
+    "mov edx, 1",
+    "call {nt_continue}",
+    "int3",
+    ".seh_endproc",
+    "",
     // gala_consolidate(block, callback, record): rsp = the block, then the
     // consolidation frame, described like KiUserExceptionDispatcher's (the
     // CONTEXT at rsp, the machine frame above it).
@@ -1010,4 +1107,5 @@ global_asm!(
     dispatch = sym crate::dispatch::dispatch_exception,
     record = const RECORD_OFFSET,
     machine_frame = const MACHINE_FRAME_OFFSET,
+    apc_machine_frame = const APC_MACHINE_FRAME_OFFSET,
 );

@@ -28,7 +28,30 @@
 //! 9. the face's GetGlyphRunOutline for 'A' (em 32) drives a geometry
 //!    sink: closed figures with lines or Béziers, above the baseline
 //!    (y < 0); the sink is not closed (its owner closes it, as Direct2D's
-//!    samples do after GetGlyphRunOutline).
+//!    samples do after GetGlyphRunOutline);
+//! 10. text-rendering parameters (CreateRenderingParams, as Direct2D's
+//!     drawing state blocks carry them): the factory's own set and a
+//!     monitor's hold values in range with the default rendering mode and
+//!     grid fit mode; a custom set holds exactly what it was made with;
+//!     a gamma outside (0, 256], a negative contrast or ClearType level,
+//!     and a pixel geometry or rendering mode past the enumeration are
+//!     E_INVALIDARG; one object answers IDWriteRenderingParams 1, 2 and
+//!     3, and each call gives a new object;
+//! 11. the factory's later revisions and its GDI interop object, as
+//!     Word's startup asks for them. GetGdiInterop gives one object per
+//!     factory -- the same pointer on a second call -- which answers
+//!     IDWriteGdiInterop and IDWriteGdiInterop1 as itself, as Windows'
+//!     does. The revisions are the one divergence gala keeps on
+//!     purpose: Windows answers IDWriteFactory1 through 7 with this same
+//!     factory object, through DWriteCreateFactory and QueryInterface
+//!     alike, and gala refuses each with E_NOINTERFACE until the
+//!     methods that revision adds exist, because a program asks for the
+//!     revision it would like and takes a fallback when it is refused
+//!     (Chromium, measured: with IDWriteFactory2 answered, its first
+//!     call to it ends the browser on a CHECK). The refusal records the
+//!     whole IID, so a run says which revision was wanted. This
+//!     program runs on Windows too, so it takes either answer here and
+//!     the `dwrite_test` scenario pins gala's;
 
 #![no_std]
 #![no_main]
@@ -88,6 +111,26 @@ const IID_FACTORY: Iid =
 const IID_LOCAL_LOADER: Iid =
     guid(0xb2d9f3ec, 0xc9fe, 0x4a11, [0xa2, 0xec, 0xd8, 0x62, 0x08, 0xf7, 0xc0, 0xa2]);
 const IID_UNKNOWN: Iid = guid(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+const IID_PARAMS1: Iid =
+    guid(0x94413cf4, 0xa6fc, 0x4248, [0x8b, 0x50, 0x66, 0x74, 0x34, 0x8f, 0xca, 0xd3]);
+const IID_PARAMS2: Iid =
+    guid(0xf9d711c3, 0x9777, 0x40ae, [0x87, 0xe8, 0x3e, 0x5a, 0xf9, 0xbf, 0x09, 0x48]);
+const IID_PARAMS3: Iid =
+    guid(0xb7924baa, 0x391b, 0x412a, [0x8c, 0x5c, 0xe4, 0x4c, 0xc2, 0xd8, 0x67, 0xdc]);
+/// The factory's later revisions, each adding methods to the one before.
+const IID_FACTORY_REVISIONS: [Iid; 7] = [
+    guid(0x30572f99, 0xdac6, 0x41db, [0xa1, 0x6e, 0x04, 0x86, 0x30, 0x7e, 0x60, 0x6a]),
+    guid(0x0439fc60, 0xca44, 0x4994, [0x8d, 0xee, 0x3a, 0x9a, 0xf7, 0xb7, 0x32, 0xec]),
+    guid(0x9a1b41c3, 0xd3bb, 0x466a, [0x87, 0xfc, 0xfe, 0x67, 0x55, 0x6a, 0x3b, 0x65]),
+    guid(0x4b0b5bd3, 0x0797, 0x4549, [0x8a, 0xc5, 0xfe, 0x91, 0x5c, 0xc5, 0x38, 0x56]),
+    guid(0x958db99a, 0xbe2a, 0x4f09, [0xaf, 0x7d, 0x65, 0x18, 0x98, 0x03, 0xd1, 0xd3]),
+    guid(0xf3744d80, 0x21f7, 0x42eb, [0xb3, 0x5d, 0x99, 0x5b, 0xc7, 0x2f, 0xc2, 0x23]),
+    guid(0x35d0e0b3, 0x9076, 0x4d2e, [0xa0, 0x16, 0xa9, 0x1b, 0x56, 0x8a, 0x06, 0xb4]),
+];
+const IID_GDI_INTEROP: Iid =
+    guid(0x1edd9491, 0x9853, 0x4299, [0x89, 0x8f, 0x64, 0x32, 0x98, 0x3b, 0x6f, 0x3a]);
+const IID_GDI_INTEROP1: Iid =
+    guid(0x4556be70, 0x3abd, 0x4f70, [0x90, 0xbe, 0x42, 0x17, 0x80, 0xa6, 0xf5, 0x15]);
 
 /// The test's objects' QueryInterface: themselves for IUnknown and their
 /// own interface, E_NOINTERFACE (and NULL) for anything else. DirectWrite
@@ -155,6 +198,43 @@ type GetPtr = extern "system" fn(*mut c_void, *mut *mut c_void) -> HResult;
 type GetIndexed = extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HResult;
 type GetU32 = extern "system" fn(*mut c_void) -> u32;
 type GetPtr1 = extern "system" fn(*mut c_void, *mut c_void) -> HResult;
+type GetF32 = extern "system" fn(*mut c_void) -> f32;
+
+/// IDWriteFactory::CreateCustomRenderingParams (slot 12).
+type MakeCustom =
+    extern "system" fn(*mut c_void, f32, f32, f32, u32, u32, *mut *mut c_void) -> HResult;
+
+/// The seven values a parameter set holds, read through the four
+/// interfaces one object answers (dwrite.h, dwrite_1.h, dwrite_2.h,
+/// dwrite_3.h): gamma, enhanced contrast, ClearType level, pixel
+/// geometry, rendering mode, grayscale enhanced contrast, grid fit mode
+/// and the rendering mode ...3 reports.
+///
+/// # Safety
+/// `params` is an IDWriteRenderingParams of this DirectWrite.
+unsafe fn values_of(params: *mut c_void) -> (f32, f32, f32, u32, u32, f32, u32, u32) {
+    // SAFETY: as the caller promises; the slots are the headers'.
+    unsafe {
+        let gamma: GetF32 = method(params, 3);
+        let contrast: GetF32 = method(params, 4);
+        let cleartype: GetF32 = method(params, 5);
+        let geometry: GetU32 = method(params, 6);
+        let mode: GetU32 = method(params, 7);
+        let grayscale: GetF32 = method(params, 8);
+        let grid_fit: GetU32 = method(params, 9);
+        let mode1: GetU32 = method(params, 10);
+        (
+            gamma(params),
+            contrast(params),
+            cleartype(params),
+            geometry(params),
+            mode(params),
+            grayscale(params),
+            grid_fit(params),
+            mode1(params),
+        )
+    }
+}
 
 /// Step 8's texture buffer (static: a frame over a page would need a
 /// stack probe).
@@ -766,6 +846,136 @@ fn tests() {
         check(figures >= 1 && ended == figures && segments >= 3, 9);
         check(sink::ABOVE.load(core::sync::atomic::Ordering::Relaxed), 9);
         check(sink::CLOSED.load(core::sync::atomic::Ordering::Relaxed) == 0, 9);
+
+        // 10. Text-rendering parameters: the factory's own set
+        // (CreateRenderingParams, 10).
+        let make_params: GetPtr = method(factory, 10);
+        let mut params: *mut c_void = core::ptr::null_mut();
+        check(make_params(factory, &mut params) == 0 && !params.is_null(), 10);
+        let (gamma, contrast, cleartype, geometry, mode, grayscale, grid_fit, mode1) =
+            values_of(params);
+        // The gamma and the contrasts are the display's, so only their
+        // ranges are Windows' everywhere; the modes are not a display's.
+        check(gamma > 0.0 && gamma <= 256.0, 10);
+        check(contrast >= 0.0 && grayscale >= 0.0, 10);
+        check(cleartype == 1.0, 10);
+        check(geometry <= 2, 10);
+        check(mode == 0 && mode1 == 0 && grid_fit == 0, 10);
+        // One object, four interfaces.
+        let params_qi: extern "system" fn(*mut c_void, *const Iid, *mut *mut c_void) -> HResult =
+            method(params, 0);
+        for iid in [IID_PARAMS1, IID_PARAMS2, IID_PARAMS3] {
+            let mut same: *mut c_void = core::ptr::null_mut();
+            check(params_qi(params, &iid, &mut same) == 0 && same == params, 10);
+            let release: GetU32 = method(same, 2);
+            release(same);
+        }
+        // A monitor's set (CreateMonitorRenderingParams, 11): the same
+        // values, a new object. Windows takes a NULL monitor.
+        let monitor_params: GetIndexed = method(factory, 11);
+        let mut other: *mut c_void = core::ptr::null_mut();
+        check(monitor_params(factory, 0, &mut other) == 0 && !other.is_null(), 10);
+        check(other != params, 10);
+        check(
+            values_of(other)
+                == (gamma, contrast, cleartype, geometry, mode, grayscale, grid_fit, mode1),
+            10,
+        );
+        let release: GetU32 = method(other, 2);
+        release(other);
+        // A new object per call.
+        let mut again_params: *mut c_void = core::ptr::null_mut();
+        check(make_params(factory, &mut again_params) == 0 && again_params != params, 10);
+        let release: GetU32 = method(again_params, 2);
+        release(again_params);
+        // A custom set (CreateCustomRenderingParams, 12) holds exactly
+        // what it was made with; the grayscale contrast and the grid fit
+        // mode stay the system's.
+        let custom_params: MakeCustom = method(factory, 12);
+        let mut mine: *mut c_void = core::ptr::null_mut();
+        check(custom_params(factory, 2.2, 0.75, 0.25, 2, 5, &mut mine) == 0, 10);
+        check(values_of(mine) == (2.2, 0.75, 0.25, 2, 5, grayscale, grid_fit, 5), 10);
+        let release: GetU32 = method(mine, 2);
+        release(mine);
+        // What it refuses, and the edges it does not: a contrast or a
+        // ClearType level above 1 is taken, and so is the largest gamma.
+        const E_INVALIDARG: HResult = 0x8007_0057_u32 as i32;
+        for (gamma, contrast, cleartype, geometry, mode) in [
+            (0.0, 1.0, 1.0, 1, 0),
+            (-1.0, 1.0, 1.0, 1, 0),
+            (256.1, 1.0, 1.0, 1, 0),
+            (1.8, -1.0, 1.0, 1, 0),
+            (1.8, 1.0, -1.0, 1, 0),
+            (1.8, 1.0, 1.0, 3, 0),
+            (1.8, 1.0, 1.0, 1, 7),
+        ] {
+            let mut none: *mut c_void = core::ptr::null_mut();
+            let hr = custom_params(factory, gamma, contrast, cleartype, geometry, mode, &mut none);
+            check(hr == E_INVALIDARG && none.is_null(), 10);
+        }
+        for (gamma, contrast, cleartype) in [(256.0, 1.0, 1.0), (1.8, 2.0, 2.0)] {
+            let mut taken: *mut c_void = core::ptr::null_mut();
+            check(custom_params(factory, gamma, contrast, cleartype, 1, 0, &mut taken) == 0, 10);
+            check(!taken.is_null(), 10);
+            let release: GetU32 = method(taken, 2);
+            release(taken);
+        }
+        let release: GetU32 = method(params, 2);
+        release(params);
+
+        // 11. The later factory revisions: Windows answers every one of
+        // them with this same factory object, by either route; gala
+        // refuses each until that revision's methods exist, and says so
+        // with the whole IID (the DLL's FACTORY_IIDS explains why). This
+        // program is the parity test and runs on Windows as well
+        // (user/windows/ci-passing.txt), so it takes either answer and
+        // insists only that each route wrote the slot; which one gala
+        // gives is pinned by the dwrite_test scenario instead, on the
+        // refusal's own ledger row.
+        const E_NOINTERFACE: HResult = 0x8000_4002_u32 as i32;
+        let factory_qi: extern "system" fn(*mut c_void, *const Iid, *mut *mut c_void) -> HResult =
+            method(factory, 0);
+        for iid in IID_FACTORY_REVISIONS {
+            for route in 0..2 {
+                // A pointer that is neither answer, so either branch
+                // proves the call wrote it.
+                let mut got: *mut c_void = collection;
+                let hr = if route == 0 {
+                    factory_qi(factory, &iid, &mut got)
+                } else {
+                    DWriteCreateFactory(0, &iid, &mut got)
+                };
+                if hr == 0 {
+                    // Windows: this same factory, one reference more.
+                    check(got == factory, 11);
+                    let release: GetU32 = method(got, 2);
+                    release(got);
+                } else {
+                    check(hr == E_NOINTERFACE && got.is_null(), 11);
+                }
+            }
+        }
+        // IDWriteFactory::GetGdiInterop (17): the factory's own object,
+        // the same one on a second call, which answers both GDI interop
+        // interfaces as itself.
+        let gdi_interop: GetPtr = method(factory, 17);
+        let mut interop: *mut c_void = core::ptr::null_mut();
+        check(gdi_interop(factory, &mut interop) == 0 && !interop.is_null(), 11);
+        check(interop != factory, 11);
+        let mut interop_again: *mut c_void = core::ptr::null_mut();
+        check(gdi_interop(factory, &mut interop_again) == 0 && interop_again == interop, 11);
+        let release: GetU32 = method(interop_again, 2);
+        release(interop_again);
+        let interop_qi: extern "system" fn(*mut c_void, *const Iid, *mut *mut c_void) -> HResult =
+            method(interop, 0);
+        for iid in [IID_GDI_INTEROP, IID_GDI_INTEROP1, IID_UNKNOWN] {
+            let mut same: *mut c_void = core::ptr::null_mut();
+            check(interop_qi(interop, &iid, &mut same) == 0 && same == interop, 11);
+            let release: GetU32 = method(same, 2);
+            release(same);
+        }
+        let release: GetU32 = method(interop, 2);
+        release(interop);
 
         // Release what we were given (each Release is slot 2).
         for o in

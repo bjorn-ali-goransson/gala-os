@@ -50,6 +50,7 @@ mod seh;
 mod seh;
 mod sync;
 mod tls;
+mod trace;
 mod unimplemented;
 
 /// How the search for a handler went, as the kernel is given it with an
@@ -72,6 +73,15 @@ mod unimplemented;
 ///   these empty: its registration list is reported from the TEB32.
 /// - `ended`: why the walk stopped, which tells the stack's end from a
 ///   chain that derailed.
+/// - `vectored`, `continued`: vectored exception handlers asked before
+///   the frames, and vectored continue handlers asked after them. Each
+///   was asked and none took it -- one that had would have continued
+///   execution, and there would be no report -- so what the counts add
+///   is that nothing registering any is a different thing from all of
+///   them declining, and the frames look the same either way.
+/// - `filter`: whether a top-level filter is registered. It is asked
+///   after the report is written, so this says there is one, not what
+///   it did.
 ///
 /// A raise nothing handles is what Office's shared code ends a process
 /// with (0xe0000002, ROADMAP OF), where which of the three it is decides
@@ -93,6 +103,12 @@ pub struct Walk {
     pub asked: u32,
     /// Why the search stopped: `END_*`.
     pub ended: u32,
+    /// Vectored exception handlers asked, before the frames.
+    pub vectored: u32,
+    /// Vectored continue handlers asked, after them.
+    pub continued: u32,
+    /// 1: a top-level filter is registered (asked after the report).
+    pub filter: u32,
 }
 
 /// Frames of the walk kept in the record (the rest are counted only).
@@ -453,6 +469,10 @@ syscall_stubs! {
     GalaWindowResize = 0x7f55, fn(id: u32, edges: u32);
     // UIPI's message filters (ChangeWindowMessageFilter(Ex)).
     GalaWindowFilter = 0x7f6a, fn(hwnd: u64, message: u32, action: u32, ext_status: *mut u32);
+    // Input idleness (WaitForInputIdle): reported by a message wait,
+    // waited for through a process handle.
+    GalaWindowIdle = 0x7f6b, fn();
+    GalaWindowWaitIdle = 0x7f6c, fn(process: usize, ms: u32);
     // WinEvents across processes (SetWinEventHook, NotifyWinEvent).
     GalaWinEventHook = 0x7f70, fn(min: u32, max: u32, pid: u32, tid: u32, flags: u32, id: *mut u32);
     GalaWinEventUnhook = 0x7f71, fn(id: u32);
@@ -484,6 +504,7 @@ syscall_stubs! {
         process: isize, address: usize, class: u32, buf: *mut u8, len: usize, ret: *mut usize
     );
     NtQuerySystemInformation = 0x36, fn(class: u32, buf: *mut u8, len: u32, ret: *mut u32);
+    NtSetSystemInformation = 0x1c6, fn(class: u32, buf: *mut u8, len: u32);
     NtDuplicateObject = 0x3c, fn(
         source_process: isize, source: usize, target_process: isize, target: *mut usize,
         access: u32, attributes: u32, options: u32
@@ -542,6 +563,22 @@ syscall_stubs! {
     // gala's own service: report a gap to the kernel's missing-features
     // ledger (not part of Windows; gala's DLLs only).
     GalaRecordMissing = 0x7f00, fn(name: *const u8, length: usize, what: u32, detail: u64);
+    // gala's own: call tracing (`trace_from=`, nt::tracecall). Op 0
+    // asks for the value the run was given, op 1 records a call.
+    // 64-bit only: no DLL whose slots are traced is built for WOW64.
+    GalaTrace = 0x7f2b, fn(op: u64, a: u64, b: u64, c: u64);
+    // gala's own: import tracing (`imports=`, nt::traceimports). Op 0
+    // asks whether this process's import slots are armed and for the DLL
+    // they must come from, op 1 reports imports just bound so that the
+    // kernel can arm them, op 2 says that a walk of this thread's frames
+    // is about to begin and asks for the return address of the call it
+    // begins in (`walking`).
+    GalaImports = 0x7f2c, fn(op: u64, a: u64, b: u64, c: u64);
+    // gala's own: the trace session gala starts on a program's behalf
+    // (`etw=`, nt::etw). Op 0 asks what the run wants of a session (a
+    // provider id, a level and a keyword, or nothing at all), op 1 hands
+    // over one event the session kept.
+    GalaEtw = 0x7f2d, fn(op: usize, a: usize, b: usize, c: usize);
     // gala's own: the exception no handler took, before the top-level
     // filter runs (null: the filter continued); the kernel's crash report
     // describes it whatever status the process then ends with.
@@ -648,31 +685,38 @@ fn directory(base: usize, index: usize) -> (usize, usize) {
     (rd32(opt + 8 * index) as usize, rd32(opt + 4 + 8 * index) as usize)
 }
 
+/// The section headers of the image at `base`: for each, its address
+/// (the name is the first 8 bytes, Characteristics 36 in) and the
+/// addresses the section covers.
+fn sections(base: usize) -> impl Iterator<Item = (usize, core::ops::Range<usize>)> {
+    let nt = base + rd32(base + 0x3c) as usize;
+    let count = (rd32(nt + 4) >> 16) as usize; // NumberOfSections
+    let table = nt + 24 + (rd32(nt + 20) & 0xffff) as usize; // past the optional header
+    (0..count).map(move |i| {
+        let s = table + 40 * i;
+        let start = base + rd32(s + 12) as usize; // VirtualAddress
+        (s, start..start + rd32(s + 8) as usize) // VirtualSize
+    })
+}
+
 /// Whether `address` is code in a loaded DLL's `.gstub` section: the
 /// exports gala's DLLs define for functions not implemented yet
 /// (`gala_stubs`). Imports bind to them so that programs load, but a
 /// program probing with GetProcAddress gets "not found", as it did before
 /// the stub existed, and takes its fallback.
 fn is_unimplemented_stub(address: usize) -> bool {
-    let base = with_modules(|m| {
-        m.iter().map(|e| e.base).find(|&b| {
-            b != 0 && address >= b && {
-                let size = rd32(b + rd32(b + 0x3c) as usize + 24 + 56) as usize;
-                address < b + size
-            }
-        })
-    });
-    let Some(base) = base else { return false };
-    let nt = base + rd32(base + 0x3c) as usize;
-    let count = (rd32(nt + 4) >> 16) as usize; // NumberOfSections
-    let optional_size = (rd32(nt + 20) & 0xffff) as usize;
-    let table = nt + 24 + optional_size;
-    (0..count).any(|i| {
-        let s = table + 40 * i;
-        let start = base + rd32(s + 12) as usize;
-        rd64(s) == u64::from_le_bytes(*b".gstub\0\0")
-            && (start..start + rd32(s + 8) as usize).contains(&address)
+    let Some(base) = image_of(address) else { return false };
+    sections(base).any(|(s, covers)| {
+        rd64(s) == u64::from_le_bytes(*b".gstub\0\0") && covers.contains(&address)
     })
+}
+
+/// Whether `address` is in an executable section of the image at `base`.
+/// What tells an import of a function from an import of a variable: see
+/// `arm_imports`.
+fn in_code(base: usize, address: usize) -> bool {
+    // IMAGE_SCN_MEM_EXECUTE.
+    sections(base).any(|(s, covers)| rd32(s + 36) & 0x2000_0000 != 0 && covers.contains(&address))
 }
 
 /// Export `name` (or `ordinal` if `name` is empty) of the image at `base`.
@@ -1923,6 +1967,7 @@ fn bind_imports(base: usize, slot: Option<usize>) -> Result<(), u32> {
                         name,
                         ordinal,
                         Some(&who[..who_len]),
+                        MISSING_IMPORT,
                     );
                     missing.get_or_insert(if name.is_empty() {
                         STATUS_ORDINAL_NOT_FOUND
@@ -1934,6 +1979,14 @@ fn bind_imports(base: usize, slot: Option<usize>) -> Result<(), u32> {
         }
         let (mut at, mut size, mut ignored) = (iat, count * PTR, 0u32);
         NtProtectVirtualMemory(-1, &mut at, &mut size, old, &mut ignored);
+        // `imports=`: the kernel arms these slots so that the first call
+        // through each is recorded, which is the only way to see a call
+        // into a DLL gala did not write (nt::traceimports). After the
+        // protection is back as it was, because the kernel writes the
+        // slots itself, as a debugger's write does.
+        if imports_traced(&name[..len], &who[..who_len]) {
+            arm_imports(base, desc, iat, count, c_str(base + rd32(desc + 12) as usize));
+        }
         desc += 20;
     }
     missing.map_or(Ok(()), Err)
@@ -1944,13 +1997,49 @@ fn bind_imports(base: usize, slot: Option<usize>) -> Result<(), u32> {
 /// it is an import that did not bind, which ends the load and is named
 /// with the module whose import it is; without, a program's own lookup at
 /// run time, which the program is told about and lives with.
-fn report_missing_export(dll: &[u8], name: &[u8], ordinal: u32, importer: Option<&[u8]>) {
+/// The ledger kinds the loader reports under (`ledger::user_what`):
+/// a name the DLL does not have and the program lives without, one the
+/// loader could not bind (which ends the load), and one the DLL exports
+/// and gala has not implemented, whose address is refused.
+const MISSING_EXPORT: u32 = 1;
+const MISSING_IMPORT: u32 = 8;
+const STUB_REFUSED: u32 = 11;
+
+/// Counts a gap in `dll`'s exports in the missing-features ledger under
+/// `what`, as `dll!name` (or `dll!#ordinal`), naming the module whose
+/// import it is when it is an import.
+fn report_missing_export(
+    dll: &[u8],
+    name: &[u8],
+    ordinal: u32,
+    importer: Option<&[u8]>,
+    what: u32,
+) {
     let mut text = [0u8; 128];
+    let mut n = import_name(dll, name, ordinal, &mut text);
+    if let Some(importer) = importer {
+        for part in [&b"(imported by "[..], importer, b")"] {
+            for &b in part {
+                if n < text.len() {
+                    text[n] = b;
+                    n += 1;
+                }
+            }
+        }
+    }
+    GalaRecordMissing(text.as_ptr(), n, what, u64::from(ordinal));
+}
+
+/// `dll!name` (or `dll!#ordinal` for an import by ordinal) in `out`,
+/// truncated to its length: how an import is named wherever gala names
+/// one, so that a ledger entry and an import trace spell the same import
+/// the same way. The length written.
+fn import_name(dll: &[u8], name: &[u8], ordinal: u32, out: &mut [u8]) -> usize {
     let mut n = 0;
     let mut push = |bytes: &[u8]| {
         for &b in bytes {
-            if n < text.len() {
-                text[n] = b;
+            if n < out.len() {
+                out[n] = b;
                 n += 1;
             }
         }
@@ -1973,13 +2062,240 @@ fn report_missing_export(dll: &[u8], name: &[u8], ordinal: u32, importer: Option
     } else {
         push(name);
     }
-    if let Some(importer) = importer {
-        push(b"(imported by ");
-        push(importer);
-        push(b")");
+    n
+}
+
+/// `imports=`: whether the kernel arms this process's import slots and,
+/// if so, the name of the DLL they must come from (length 0: every DLL).
+/// Asked of the kernel once (`GalaImports` op 0), so that a process the
+/// option does not name pays one system call for its whole life. Used
+/// under the loader lock.
+#[derive(Clone, Copy)]
+struct Traced {
+    asked: bool,
+    wanted: bool,
+    dll: [u8; MAX_NAME],
+    dll_len: usize,
+    image: [u8; MAX_NAME],
+    image_len: usize,
+}
+
+/// From the kernel's answer to `GalaImports` op 0: the returns of calls
+/// through the armed slots are trapped as well (`imports_answers=`), so
+/// a walk of this thread's own frames has to ask for the pending ones
+/// back first. Its own static and not a field of [`Traced`], which is
+/// read under the loader lock, because [`walking`] is called from
+/// exception dispatch on any thread; relaxed, the loader having written
+/// it before any import of ours could have been called.
+static ANSWERS_TRAPPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Says that a walk of this thread's frames begins at the CONTEXT
+/// `context`, so that the kernel puts the returns this thread's calls
+/// through armed import slots are waiting for back where those calls
+/// left them -- and gives back the return address of the call the walk
+/// begins in, which is what that CONTEXT's pc is: the exception is
+/// reported at the frame of the call that raised, by the address it
+/// would have returned to. Answers the trap address it put the real one
+/// in place of, so that a record naming the same address can be
+/// repaired with it, and 0 where there was nothing to replace.
+///
+/// A trap address is in no image and in no function table, so a frame
+/// still holding one is where the walk ends -- and a pc that is one
+/// ends it on its first frame: the handlers are never asked and an
+/// exception the program would have caught kills it instead. Nothing
+/// but the program can say when a walk begins, an exception raised in
+/// user mode (RtlRaiseException, and with it every C++ throw) being
+/// dispatched without a single system call. Costs one relaxed load
+/// where the option is not in use, which is every run but a traced one.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn walking(context: *mut u8) -> u64 {
+    if !ANSWERS_TRAPPED.load(core::sync::atomic::Ordering::Relaxed) {
+        return 0;
     }
-    let what = if importer.is_some() { 8 } else { 1 };
-    GalaRecordMissing(text.as_ptr(), n, what, u64::from(ordinal));
+    let pc = crate::seh::context_pc(context);
+    let mut answer = 0u64;
+    GalaImports(2, crate::seh::context_sp(context), pc, &mut answer as *mut u64 as u64);
+    if answer == 0 {
+        return 0;
+    }
+    crate::seh::set_context_pc(context, answer);
+    pc
+}
+
+struct TracedImports(core::cell::UnsafeCell<Traced>);
+
+// SAFETY: used under the loader lock.
+unsafe impl Sync for TracedImports {}
+
+static TRACED_IMPORTS: TracedImports = TracedImports(core::cell::UnsafeCell::new(Traced {
+    asked: false,
+    wanted: false,
+    dll: [0; MAX_NAME],
+    dll_len: 0,
+    image: [0; MAX_NAME],
+    image_len: 0,
+}));
+
+/// Whether the imports this image takes from `dll` are to be armed
+/// (`imports=`; see `arm_imports`). `dll` is a normalized name, compared
+/// with the option's as a file name is: without regard to case; and so
+/// is `who`, the image taking them, against `imports_in=`'s name, which
+/// is the image a record's `from` names.
+fn imports_traced(dll: &[u8], who: &[u8]) -> bool {
+    // SAFETY: the loader lock is held (see `TracedImports`).
+    let state = unsafe { &mut *TRACED_IMPORTS.0.get() };
+    if !state.asked {
+        state.asked = true;
+        // Two words out, whatever this build's pointer is wide: the
+        // name's length and the flags.
+        let mut answer = [0u64; 2];
+        let status = GalaImports(
+            0,
+            state.dll.as_mut_ptr() as u64,
+            state.dll.len() as u64,
+            answer.as_mut_ptr() as u64,
+        );
+        state.wanted = status == STATUS_SUCCESS;
+        state.dll_len = if state.wanted { (answer[0] as usize).min(state.dll.len()) } else { 0 };
+        if state.wanted && answer[1] & 1 != 0 {
+            ANSWERS_TRAPPED.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
+        // The image `imports_in=` named, in its own op and its own
+        // buffer (`GalaImports` op 3).
+        if state.wanted {
+            let mut written = 0u64;
+            let got = GalaImports(
+                3,
+                state.image.as_mut_ptr() as u64,
+                state.image.len() as u64,
+                &mut written as *mut u64 as u64,
+            );
+            state.image_len =
+                if got == STATUS_SUCCESS { (written as usize).min(state.image.len()) } else { 0 };
+        }
+    }
+    state.wanted
+        && (state.dll_len == 0 || state.dll[..state.dll_len].eq_ignore_ascii_case(dll))
+        && (state.image_len == 0 || state.image[..state.image_len].eq_ignore_ascii_case(who))
+}
+
+/// One import reported to the kernel (`GalaImports` op 1): the address of
+/// its IAT slot, the export's address the slot holds, and the import's
+/// name and its length. Four words whatever the build's pointer size, so
+/// that the kernel reads one shape of entry.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ImportEntry {
+    slot: u64,
+    target: u64,
+    name: u64,
+    name_len: u64,
+}
+
+impl ImportEntry {
+    const NONE: Self = Self { slot: 0, target: 0, name: 0, name_len: 0 };
+}
+
+/// Asks the kernel to arm the imports this image takes from one DLL: it
+/// writes each slot with an address in a region reserved here and never
+/// committed, so that the first call through the slot faults and is
+/// recorded (`imports=`, nt::traceimports). The slot holds the export's
+/// address again afterwards, so only the first call through it costs
+/// anything.
+///
+/// Imports of functions only. An import of a variable is left as it is:
+/// the value the program reads from such a slot *is* the trap address,
+/// and nothing faults on a read of it, so the program would get the
+/// address of a reserved page in place of its variable. An import whose
+/// target is not in an executable section is one of those.
+///
+/// Nothing at all is armed for a descriptor with no lookup table of its
+/// own (no OriginalFirstThunk): there the IAT *was* the lookup table, so
+/// the binding just done overwrote the names, and a slot whose import
+/// cannot be named is worth less than the ledger row that says so.
+fn arm_imports(base: usize, desc: usize, iat: usize, count: usize, dll: &[u8]) {
+    /// One trap address per armed slot, 16 bytes apart: the kernel's
+    /// `traceimports::STRIDE`, which is what makes a trap address name
+    /// the slot it came from.
+    const STRIDE: usize = 16;
+    /// Imports reported per system call. Small enough that the entries
+    /// and their names are a stack array in a loader that recurses,
+    /// large enough that a DLL's imports take a few calls and not one
+    /// each.
+    const CHUNK: usize = 16;
+    /// Room for `dll!name`, as much of it as the kernel keeps.
+    const NAME_LEN: usize = 96;
+    // A descriptor with no imports left to bind: there is nothing to
+    // reserve for, and a reservation of nothing would be refused and
+    // read as a gap.
+    if count == 0 {
+        return;
+    }
+    if rd32(desc) == 0 {
+        let what = b"ntdll.dll!LdrpBindImports(imports= needs OriginalFirstThunk)";
+        GalaRecordMissing(what.as_ptr(), what.len(), 2, count as u64);
+        return;
+    }
+    let lookup = base + rd32(desc) as usize;
+    let (mut region, mut size) = (0usize, count * STRIDE);
+    // MEM_RESERVE | PAGE_NOACCESS: reserved and never committed, which
+    // is what turns the first call through an armed slot into the fault
+    // the kernel answers.
+    if NtAllocateVirtualMemory(-1, &mut region, 0, &mut size, 0x2000, 0x01) != STATUS_SUCCESS {
+        let what = b"ntdll.dll!LdrpBindImports(no region for import traps)";
+        GalaRecordMissing(what.as_ptr(), what.len(), 2, count as u64);
+        return;
+    }
+    let mut entries = [ImportEntry::NONE; CHUNK];
+    let mut names = [[0u8; NAME_LEN]; CHUNK];
+    let (mut held, mut reported) = (0, 0);
+    for i in 0..count {
+        let target = rdp(iat + PTR * i);
+        // Not bound (the load is failing), or not a function.
+        if target == 0 || !image_of(target).is_some_and(|image| in_code(image, target)) {
+            continue;
+        }
+        let entry = rdp(lookup + PTR * i);
+        // IMAGE_ORDINAL_FLAG: the top bit, as in `bind_imports`.
+        let (name, ordinal) = if entry >> (8 * PTR - 1) != 0 {
+            (&[][..], (entry & 0xffff) as u32)
+        } else {
+            (c_str(base + (entry & 0x7fff_ffff) + 2), 0)
+        };
+        let len = import_name(dll, name, ordinal, &mut names[held]);
+        entries[held] = ImportEntry {
+            slot: (iat + PTR * i) as u64,
+            target: target as u64,
+            name: names[held].as_ptr() as u64,
+            name_len: len as u64,
+        };
+        held += 1;
+        if held == CHUNK {
+            report_imports(&entries[..held], region, size, reported);
+            reported += held;
+            held = 0;
+        }
+    }
+    if held != 0 {
+        report_imports(&entries[..held], region, size, reported);
+        reported += held;
+    }
+    if reported == 0 {
+        // Nothing to trap (every import here is of a variable, or none
+        // bound): the address space goes back rather than staying
+        // reserved for the life of the process.
+        let (mut at, mut len) = (region, 0usize);
+        NtFreeVirtualMemory(-1, &mut at, &mut len, 0x8000); // MEM_RELEASE
+    }
+}
+
+/// Reports one chunk of imports (`GalaImports` op 1). Their trap
+/// addresses are the `entries.len()` starting at `first` in the region at
+/// `region` (`size` bytes), so that the chunks of one image's imports
+/// from one DLL share a region.
+fn report_imports(entries: &[ImportEntry], region: usize, size: usize, first: usize) {
+    let block = [region as u64, size as u64, first as u64];
+    GalaImports(1, entries.as_ptr() as u64, entries.len() as u64, block.as_ptr() as u64);
 }
 
 /// The normalized name in a UNICODE_STRING.
@@ -2131,13 +2447,28 @@ unsafe extern "system" fn ldr_get_procedure_address(
             _ => export(module, name, 0).ok_or(STATUS_ENTRYPOINT_NOT_FOUND),
         }
     };
+    // An export whose body is a `.gstub` stub is refused like an absent
+    // one, so that a program probing for an optional function takes its
+    // fallback (`gala_stubs`). It is not the same gap, though, and the
+    // ledger must not spell it the same: the name is in the export table
+    // and only its body is unwritten, which is the difference between
+    // implementing a function and adding an export. A program that binds
+    // such a name by delay load does not probe at all -- it ends on
+    // 0xc06d007f -- and then the row is the whole explanation.
+    let mut stub = false;
     let found = found.and_then(|target| {
         let missing =
             if name.is_null() { STATUS_ORDINAL_NOT_FOUND } else { STATUS_ENTRYPOINT_NOT_FOUND };
-        if is_unimplemented_stub(target) { Err(missing) } else { Ok(target) }
+        if is_unimplemented_stub(target) {
+            stub = true;
+            Err(missing)
+        } else {
+            Ok(target)
+        }
     });
     // Programs probe for optional functions this way: every miss goes to
-    // the missing-features ledger (`dll!name`).
+    // the missing-features ledger (`dll!name`), under the kind that says
+    // which miss it was.
     if found.is_err() {
         let mut dll = [0u8; MAX_NAME];
         let len = with_modules(|m| {
@@ -2152,7 +2483,13 @@ unsafe extern "system" fn ldr_get_procedure_address(
             // SAFETY: the caller passes a valid ANSI_STRING.
             unsafe { core::slice::from_raw_parts((*name).buffer, usize::from((*name).length)) }
         };
-        report_missing_export(&dll[..len], wanted, ordinal, None);
+        report_missing_export(
+            &dll[..len],
+            wanted,
+            ordinal,
+            None,
+            if stub { STUB_REFUSED } else { MISSING_EXPORT },
+        );
     }
     match found {
         Ok(target) => {
@@ -2734,12 +3071,20 @@ pub extern "system" fn RtlRemoveVectoredContinueHandler(cookie: *mut core::ffi::
 }
 
 /// Calls the handlers of one table in order; whether one of them returned
-/// EXCEPTION_CONTINUE_EXECUTION. The exception dispatchers'.
-fn call_handlers(table: &[(usize, usize)], pointers: &mut ExceptionPointers) -> bool {
+/// EXCEPTION_CONTINUE_EXECUTION. The exception dispatchers'. `asked`
+/// counts the handlers it reached, which the crash report needs to tell
+/// a table nothing registered from one whose handlers all declined
+/// (`Walk`).
+fn call_handlers(
+    table: &[(usize, usize)],
+    pointers: &mut ExceptionPointers,
+    asked: &mut u32,
+) -> bool {
     for &(cookie, raw) in table {
         if cookie == 0 {
             break;
         }
+        *asked += 1;
         // SAFETY: handlers were registered as `VectoredHandler`s.
         let handler: VectoredHandler = unsafe { core::mem::transmute(raw) };
         if handler(pointers) == EXCEPTION_CONTINUE_EXECUTION {

@@ -33,7 +33,10 @@ use core::sync::atomic::{AtomicU32, Ordering};
 mod absent;
 mod bindctx;
 mod class;
+mod link;
 mod marshal;
+mod moniker;
+mod persist;
 mod props;
 mod roerror;
 mod stream;
@@ -140,6 +143,13 @@ pub fn missing(function: &[u8], detail: u64) {
     unsafe { GalaRecordMissing(function.as_ptr(), function.len(), 2, detail) };
 }
 
+/// A row for an answer gala did give ("reached"), so a program's path
+/// through COM is in the ledger even where nothing is missing.
+pub fn reached(what: &[u8], detail: u64) {
+    // SAFETY: a valid buffer.
+    unsafe { GalaRecordMissing(what.as_ptr(), what.len(), 9, detail) };
+}
+
 // ---- Memory ----
 
 pub fn alloc(size: usize) -> *mut u8 {
@@ -182,14 +192,22 @@ pub extern "system" fn CoTaskMemFree(p: *mut u8) {
     free(p);
 }
 
-/// CoFileTimeNow: the current time as a FILETIME (UTC).
+/// CoFileTimeNow: the current time as a FILETIME (UTC), at a
+/// SYSTEMTIME's resolution. Measured on Windows 11 (`ole32_test`) the
+/// value is always a multiple of 10000, equal to the system time
+/// truncated to whole milliseconds, so it can be a millisecond behind a
+/// GetSystemTimeAsFileTime taken just before the call; programs that
+/// stamp with it and compare against a finer clock depend on that.
 #[unsafe(no_mangle)]
 pub extern "system" fn CoFileTimeNow(time: *mut u64) -> HResult {
     if time.is_null() {
         return E_INVALIDARG;
     }
+    let mut now = 0u64;
+    // SAFETY: a u64 of ours.
+    unsafe { GetSystemTimeAsFileTime(&mut now) };
     // SAFETY: the caller's FILETIME.
-    unsafe { GetSystemTimeAsFileTime(time) };
+    unsafe { time.write(now - now % 10_000) };
     S_OK
 }
 
@@ -639,6 +657,22 @@ pub extern "system" fn OleUninitialize() {
     CoUninitialize();
 }
 
+/// OleIsCurrentClipboard(data): whether that object is the one this
+/// process put on the OLE clipboard. None ever is -- gala has no OLE
+/// clipboard -- so the answer is S_FALSE, which is what Windows answers
+/// for any object that is not the current one: measured in every
+/// initialisation state, including none at all, where the documented
+/// OLE_E_NOTRUNNING never came. The pointer is not read, as on Windows,
+/// where `(IDataObject *)1` is answered rather than faulted on.
+///
+/// Word's OART.DLL delay-loads this one, so an absent one is not a
+/// recorded gap but an unhandled 0xc06d007f and the process gone.
+#[unsafe(no_mangle)]
+pub extern "system" fn OleIsCurrentClipboard(_data: *mut c_void) -> HResult {
+    reached(b"ole32.dll!OleIsCurrentClipboard(nothing is on the clipboard)", 0);
+    S_FALSE
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn CoUninitialize() {
     let Some(state) = thread_state() else { return };
@@ -649,8 +683,15 @@ pub extern "system" fn CoUninitialize() {
     if state.refs > 0 {
         state.refs -= 1;
         if state.refs == 0 {
-            if state.kind == 1 {
-                MTA_THREADS.fetch_sub(1, Ordering::Relaxed);
+            // The class objects this apartment registered go with it,
+            // each released (ARCHITECTURE "COM: ole32 and oleaut32").
+            // The MTA outlives this thread while another holds it.
+            let last_of_the_mta =
+                state.kind == 1 && MTA_THREADS.fetch_sub(1, Ordering::AcqRel) == 1;
+            if state.kind == 2 {
+                class::revoke_apartment(class::thread_id());
+            } else if last_of_the_mta {
+                class::revoke_apartment(0);
             }
             state.set_kind(0);
             // Leaving COM disables call cancellation (CoDisableCall

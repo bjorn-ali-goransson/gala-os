@@ -61,6 +61,11 @@ const CONTEXT_UNWOUND_TO_CALL: u32 = 0x2000_0000;
 /// RECORD's place in the kernel's dispatcher frame: right above the
 /// CONTEXT.
 const RECORD_OFFSET: usize = CONTEXT_SIZE;
+/// Where gala's ARM64 APC frame holds the APC's NormalRoutine,
+/// NormalContext, SystemArgument1 and SystemArgument2: above the CONTEXT
+/// at sp (the kernel's `APC_ARGS_OFFSET`), since ARM64's CONTEXT has no
+/// home area to hold them.
+const APC_ARGS_OFFSET: usize = CONTEXT_SIZE;
 
 // EXCEPTION_RECORD (the 64-bit layout).
 const ER_FLAGS: usize = 0x04;
@@ -989,6 +994,40 @@ fn call_handler(
 
 // --- Dispatch ----------------------------------------------------------
 
+/// The stack pointer of a CONTEXT: where a walk of the frames it
+/// describes begins (`crate::walking`).
+pub(crate) fn context_sp(context: *const u8) -> u64 {
+    // SAFETY: a CONTEXT, whose Sp is at CTX_SP.
+    unsafe { context.add(CTX_SP).cast::<u64>().read_unaligned() }
+}
+
+/// The pc of a CONTEXT: the frame a walk of it begins in, which for an
+/// exception raised in user mode is the frame of the call that raised
+/// and the address it would have returned to (`crate::walking`).
+pub(crate) fn context_pc(context: *const u8) -> u64 {
+    // SAFETY: a CONTEXT, whose Pc is at CTX_PC.
+    unsafe { context.add(CTX_PC).cast::<u64>().read_unaligned() }
+}
+
+/// Puts `pc` there: the kernel has given back the return address of the
+/// call the walk begins in, the pc having been that call's return trap
+/// (`crate::walking`). The link register is the same address on ARM64 --
+/// the call left it there and the raise copied it into both -- so a
+/// frame unwound as a leaf would read the trap from Lr; it is replaced
+/// with the pc wherever it holds the same.
+pub(crate) fn set_context_pc(context: *mut u8, pc: u64) {
+    // SAFETY: a CONTEXT, whose Pc is at CTX_PC and Lr at CTX_LR.
+    unsafe {
+        let at = context.add(CTX_PC).cast::<u64>();
+        let was = at.read_unaligned();
+        at.write_unaligned(pc);
+        let lr = context.add(CTX_LR).cast::<u64>();
+        if lr.read_unaligned() == was {
+            lr.write_unaligned(pc);
+        }
+    }
+}
+
 /// Calls the exception handlers of the frames from `context` outwards;
 /// true if one returned ExceptionContinueExecution (the caller resumes
 /// `context`). Never inlined: its CONTEXT copies must not enlarge the
@@ -1042,6 +1081,12 @@ extern "system" fn unwind_to(
     return_value: u64,
     start: *const u8,
 ) -> ! {
+    // A walk of this thread's frames begins here, so the returns its
+    // calls through armed import slots are waiting for go back where
+    // those calls left them first, and the pc it begins at is given
+    // back where the call that asked for the unwind is one of them
+    // (`imports_answers=`).
+    crate::walking(start.cast_mut());
     let mut own_record = [0u8; RECORD_SIZE];
     let record = if record.is_null() {
         own_record[..4].copy_from_slice(&STATUS_UNWIND.to_le_bytes());
@@ -1305,6 +1350,32 @@ global_asm!(
     "brk #0xf000",
     ".seh_endproc",
     "",
+    // KiUserApcDispatcher: the kernel resumes a thread here to run a user
+    // APC, with sp at the CONTEXT to return to and the APC's routine and
+    // arguments above it. `.seh_context` says a whole CONTEXT is at sp, so
+    // a walk out of this frame continues into the code the APC interrupted
+    // with its registers, and an exception an APC raises and has no handler
+    // for reaches the handlers below the wait that ran it (`apc_test`);
+    // with no unwind data the walk ends at this frame and no handler is
+    // asked at all. NtContinue with TestAlert then delivers the next APC
+    // or resumes the CONTEXT.
+    ".globl KiUserApcDispatcher",
+    ".p2align 2",
+    "KiUserApcDispatcher:",
+    ".seh_proc KiUserApcDispatcher",
+    ".seh_context",
+    ".seh_endprologue",
+    "add x17, sp, #{apc_args}",
+    "ldr x16, [x17]",
+    "ldp x0, x1, [x17, #8]",
+    "ldr x2, [x17, #24]",
+    "blr x16",
+    "mov x0, sp",
+    "mov w1, #1",
+    "bl {nt_continue}",
+    "brk #0xf000",
+    ".seh_endproc",
+    "",
     ".globl gala_consolidate",
     ".p2align 2",
     "gala_consolidate:",
@@ -1340,6 +1411,7 @@ global_asm!(
     unwind_to = sym unwind_to,
     nt_continue = sym crate::NtContinue,
     record = const RECORD_OFFSET,
+    apc_args = const APC_ARGS_OFFSET,
     size = const CONTEXT_SIZE,
     pc = const CTX_PC,
 );

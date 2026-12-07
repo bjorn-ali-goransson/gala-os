@@ -18,6 +18,9 @@ use core::ffi::c_void;
 #[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn GalaRecordMissing(name: *const u8, length: usize, what: u32, detail: u64) -> u32;
+    // The trace session gala starts on a program's behalf (`etw=`,
+    // nt::etw): what the run asks for, and the events it is given.
+    pub(crate) fn GalaEtw(op: usize, a: usize, b: usize, c: usize) -> u32;
 }
 
 // rpcrt4.dll, which Windows' advapi32 imports (RpcStringFreeW,
@@ -66,6 +69,7 @@ unsafe extern "system" {
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
 }
 
+mod cred;
 mod etw;
 mod layout;
 mod objsec;
@@ -77,6 +81,7 @@ mod security;
 mod service;
 mod service_run;
 mod token;
+mod trace;
 mod trustee;
 mod unimplemented;
 
@@ -114,6 +119,13 @@ fn missing(function: &[u8]) {
 fn missing_detail(function: &[u8], detail: u64) {
     // SAFETY: a valid buffer.
     unsafe { GalaRecordMissing(function.as_ptr(), function.len(), 2, detail) };
+}
+
+/// A row saying a program got this far: an answer gala gave, which the
+/// caller cannot tell from a measurement (`etw`).
+pub(crate) fn reached(what: &[u8], detail: u64) {
+    // SAFETY: a valid buffer; "reached" (9).
+    unsafe { GalaRecordMissing(what.as_ptr(), what.len(), 9, detail) };
 }
 
 /// RegisterEventSourceA: no event log yet (NULL, ERROR_NOT_SUPPORTED).

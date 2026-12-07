@@ -6,12 +6,14 @@
 //! posted messages (each tagged with its thread); GetMessage takes the
 //! calling thread's, else makes WM_PAINT for one of its invalid windows,
 //! else waits on the queue's event. SendMessage calls the window
-//! procedure directly. Metrics: a 1-pixel border and a 30-pixel caption
-//! (kernel/src/nt/desktop.rs).
+//! procedure directly. Metrics: the desktop's frame is BORDER and
+//! CAPTION here and in kernel/src/nt/desktop.rs; GetSystemMetrics
+//! answers from them (ARCHITECTURE "Window, Transform and title
+//! bars").
 
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 pub(crate) type Handle = *mut c_void;
 pub(crate) type Hwnd = usize;
@@ -67,15 +69,27 @@ unsafe extern "system" {
     fn GetProcAddress(module: Handle, name: *const u8) -> *const c_void;
     fn GetTickCount() -> u32;
     fn SetLastError(code: u32);
+    fn GetProcessHeap() -> usize;
+    fn HeapAlloc(heap: usize, flags: u32, size: usize) -> *mut u8;
+    fn HeapReAlloc(heap: usize, flags: u32, p: *mut u8, size: usize) -> *mut u8;
 }
 
 pub const BORDER: i32 = 1;
 pub const CAPTION: i32 = 32;
+/// The width of a caption button (SM_CXSIZE).
+const CAPTION_BUTTON: i32 = 46;
 /// A menu bar's height (SM_CYMENU).
 pub const MENU_BAR: i32 = 20;
 /// The size of a menu item's check mark (SM_CXMENUCHECK, SM_CYMENUCHECK).
 const MENU_CHECK: i32 = 15;
-const MAX_CLASSES: usize = 32;
+/// The first application atom. Every window class has one, which is
+/// what bounds a program's classes here as it does on Windows: there
+/// are 0x10000 - 0xc000 of them.
+const FIRST_ATOM: u16 = 0xc000;
+/// As many classes as there are atoms to name them with.
+const MAX_CLASSES: usize = 0x1_0000 - FIRST_ATOM as usize;
+/// The slots the first registration buys; doubled as they fill.
+const FIRST_CLASSES: usize = 32;
 pub(crate) const MAX_WINDOWS: usize = 512;
 const QUEUE: usize = 256;
 
@@ -120,6 +134,9 @@ const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
 const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 const ERROR_CLASS_DOES_NOT_EXIST: u32 = 1411;
 const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+/// HeapAlloc's and HeapReAlloc's flag for zeroed bytes.
+const HEAP_ZERO_MEMORY: u32 = 8;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Class {
@@ -261,11 +278,19 @@ pub(crate) fn calc_frame(hwnd: Hwnd, changed: bool) {
 }
 
 /// Where top-level window `w` at (x, y), w x h is on the desktop: its
-/// rectangle, or its client area's for a frame of its own.
+/// rectangle, or its client area's for a frame of its own. Either way at
+/// least the size that leaves a pixel of client area, the extent every
+/// window's buffer has here (`buffer_size`), so that the desktop's window
+/// and this one's buffer hold the same pixels -- a window smaller than
+/// its own frame (Office makes one) has no client area at all, keeps the
+/// size it reports and is drawn at this one.
 pub(crate) fn desktop_rect(w: &Window, x: i32, y: i32, wd: i32, ht: i32) -> (i32, i32, i32, i32) {
     match w.custom {
         Some((b, t)) => (x + b, y + t, (wd - 2 * b).max(1), (ht - t - b).max(1)),
-        None => (x, y, wd, ht),
+        None => {
+            let (b, top) = frame(w);
+            (x, y, wd.max(2 * b + 1), ht.max(top + b + 1))
+        }
     }
 }
 
@@ -276,7 +301,7 @@ fn set_frame(i: usize, custom: Option<(i32, i32)>) {
     with(|s| s.windows[i].custom = custom);
     let w = with(|s| s.windows[i]);
     let (b, top) = frame(&w);
-    crate::tree::resize_client(i, (w.w - 2 * b).max(1), (w.h - top - b).max(1));
+    crate::tree::resize_client(i, (w.w - 2 * b).max(0), (w.h - top - b).max(0));
     let w = with(|s| s.windows[i]);
     let len = w.title.iter().position(|&c| c == 0).unwrap_or(0);
     let (x, y, wd, ht) = desktop_rect(&w, w.x, w.y, w.w, w.h);
@@ -329,8 +354,17 @@ pub(crate) fn buffer_base(w: &Window) -> *mut u32 {
     if w.pixels.is_null() {
         return w.pixels;
     }
-    // SAFETY: the buffer holds `bar` rows of `cw` before the client area.
-    unsafe { w.pixels.sub((w.bar * w.cw) as usize) }
+    // SAFETY: the buffer holds `bar` rows of `buffer_size().0` before the
+    // client area.
+    unsafe { w.pixels.sub((w.bar * buffer_size(w).0) as usize) }
+}
+
+/// The extent of a window's buffer: its client area, or one pixel of it
+/// where the client area is nothing at all (a window smaller than its own
+/// frame, which `GetClientRect` answers 0 x 0 for). A DC needs a pixel to
+/// be a DC, so the buffer always has one.
+pub(crate) fn buffer_size(w: &Window) -> (i32, i32) {
+    (w.cw.max(1), w.ch.max(1))
 }
 
 /// Whether a top-level window of `style` is a frameless popup.
@@ -338,6 +372,54 @@ pub(crate) fn is_popup(style: u32) -> bool {
     const WS_POPUP: u32 = 0x8000_0000;
     const WS_CAPTION: u32 = 0x00c0_0000;
     style & WS_POPUP != 0 && style & WS_CAPTION != WS_CAPTION
+}
+
+/// The smallest a window with a frame is made or sized: SM_CXMIN x
+/// SM_CYMIN, which is what WM_GETMINMAXINFO answers for such a window.
+/// Its height is the frame's own height, so the smallest one has no
+/// client height at all (Windows 11 26300: 136 x 39, for a frame of
+/// 16 x 39).
+pub(crate) const MIN_TRACK: (i32, i32) = (3 * CAPTION_BUTTON + 2 * BORDER, CAPTION + 2 * BORDER);
+
+/// MINMAXINFO: WM_GETMINMAXINFO's lParam, filled before the message is
+/// sent. The window procedure changes what it likes of it; DefWindowProc
+/// does nothing with it and answers 0, and a window whose procedure
+/// never calls DefWindowProc is held to these same sizes (measured on
+/// Windows 11 26300).
+#[repr(C)]
+pub struct MinMaxInfo {
+    pub reserved: [i32; 2],
+    pub max_size: [i32; 2],
+    pub max_position: [i32; 2],
+    pub min_track: [i32; 2],
+    pub max_track: [i32; 2],
+}
+
+/// The smallest size `hwnd` may be given: what the window answers
+/// WM_GETMINMAXINFO with, never below `floor`. A window with no frame of
+/// its own has no minimum and is never asked for one: Windows sends the
+/// message to a window with a sizing border or with neither WS_POPUP nor
+/// WS_CHILD, and gala draws a sizing border on neither a popup nor a
+/// child (ARCHITECTURE, "The size a window may be given").
+///
+/// The maximized size and position are what gala's own metrics say
+/// (SM_CXMAXIMIZED, SM_CYMAXIMIZED and SM_CX/CYMAXTRACK); gala's desktop
+/// does the maximizing and takes neither from this message.
+pub(crate) fn min_size(hwnd: Hwnd, w: &Window, floor: (i32, i32)) -> (i32, i32) {
+    const WM_GETMINMAXINFO: u32 = 0x0024;
+    if w.popup || w.parent != 0 {
+        return (0, 0);
+    }
+    let (screen, work) = crate::monitor::screen();
+    let mut info = MinMaxInfo {
+        reserved: [0; 2],
+        max_size: [screen[2] + 2 * BORDER, work[3] + 2 * BORDER],
+        max_position: [-BORDER, -BORDER],
+        min_track: [MIN_TRACK.0, MIN_TRACK.1],
+        max_track: [screen[2] + 2 * BORDER + 4, screen[3] + 2 * BORDER + 4],
+    };
+    SendMessageW(hwnd, WM_GETMINMAXINFO, 0, &mut info as *mut MinMaxInfo as isize);
+    (info.min_track[0].max(floor.0), info.min_track[1].max(floor.1))
 }
 
 #[derive(Clone, Copy)]
@@ -365,18 +447,119 @@ struct Queued {
     msg: Msg,
 }
 
-const NO_CLASS: Class = Class {
-    used: false,
-    atom: 0,
-    name: [0; 64],
-    spelled: [0; 64],
-    proc_: None,
-    background: 0,
-    style: 0,
-    icon: 0,
-    icon_small: 0,
-    window_extra: 0,
-};
+/// The classes a program has registered, in a block that grows as it
+/// registers more.
+///
+/// A fixed table of a few dozen is a limit real programs reach: Word's
+/// startup registers its own classes and every Office library's, and
+/// died in `IfrRegisterWndClasses` while gala held 32 (ROADMAP OF).
+/// Windows bounds them only by the atom space, and so does this. A
+/// slot's index is its class's atom, so unregistering frees the atom
+/// with the name, and no two live classes can share one.
+pub(crate) struct Classes {
+    p: *mut Class,
+    cap: usize,
+}
+
+impl Classes {
+    const fn new() -> Self {
+        Self { p: core::ptr::null_mut(), cap: 0 }
+    }
+
+    /// A free slot's index, growing the table when every slot is taken:
+    /// None when the heap refuses or every atom is spent, which
+    /// RegisterClassEx reports.
+    fn free(&mut self) -> Option<usize> {
+        if let Some(i) = self.iter().position(|c| !c.used) {
+            return Some(i);
+        }
+        if self.cap >= MAX_CLASSES {
+            return None;
+        }
+        let want = (self.cap * 2).clamp(FIRST_CLASSES, MAX_CLASSES);
+        let bytes = want * core::mem::size_of::<Class>();
+        // SAFETY: plain calls. `p` is null (nothing to move) or this
+        // table's own block, and the bytes it gains are zeroed, which
+        // is a free slot: every field of `Class` is zero when it is
+        // unused, `proc_` being a null function pointer (None).
+        let grown = unsafe {
+            let heap = GetProcessHeap();
+            if self.p.is_null() {
+                HeapAlloc(heap, HEAP_ZERO_MEMORY, bytes)
+            } else {
+                HeapReAlloc(heap, HEAP_ZERO_MEMORY, self.p.cast::<u8>(), bytes)
+            }
+        }
+        .cast::<Class>();
+        if grown.is_null() {
+            return None;
+        }
+        let was = self.cap;
+        self.p = grown;
+        self.cap = want;
+        if was > 0 {
+            // A program that outgrew the first block is worth a row:
+            // nothing else in a run says how many classes it needed,
+            // and the row's own number is the measurement. Taken under
+            // the state lock, which the ledger does not touch
+            // (extra::alloc's note).
+            let mut text = [0u8; 96];
+            let n = grew_text(want, &mut text);
+            reached(&text[..n], want as u64);
+        }
+        Some(was)
+    }
+}
+
+/// `user32.dll!RegisterClassExW(the class table grew to <n>)` for the
+/// ledger: the number is in the name and not only the detail, so a run
+/// that grew the table more than once keeps a row for each size.
+fn grew_text(n: usize, text: &mut [u8; 96]) -> usize {
+    let prefix = b"user32.dll!RegisterClassExW(the class table grew to ";
+    text[..prefix.len()].copy_from_slice(prefix);
+    let mut at = prefix.len();
+    let mut digits = [0u8; 20];
+    let mut i = digits.len();
+    let mut left = n;
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (left % 10) as u8;
+        left /= 10;
+        if left == 0 {
+            break;
+        }
+    }
+    for &d in &digits[i..] {
+        text[at] = d;
+        at += 1;
+    }
+    text[at] = b')';
+    at + 1
+}
+
+impl core::ops::Deref for Classes {
+    type Target = [Class];
+
+    fn deref(&self) -> &[Class] {
+        if self.p.is_null() {
+            return &[];
+        }
+        // SAFETY: `cap` slots at `p`, every one of them written (zeroed
+        // when the block grew, which is an unused class).
+        unsafe { core::slice::from_raw_parts(self.p, self.cap) }
+    }
+}
+
+impl core::ops::DerefMut for Classes {
+    fn deref_mut(&mut self) -> &mut [Class] {
+        if self.p.is_null() {
+            return &mut [];
+        }
+        // SAFETY: as above, and `&mut self` is the only borrow.
+        unsafe { core::slice::from_raw_parts_mut(self.p, self.cap) }
+    }
+}
+
 pub(crate) const NO_WINDOW: Window = Window {
     used: false,
     class: 0,
@@ -425,12 +608,11 @@ const NO_MSG: Msg =
     Msg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, pt: [0; 2], private: 0 };
 
 pub(crate) struct State {
-    pub(crate) classes: [Class; MAX_CLASSES],
+    pub(crate) classes: Classes,
     pub(crate) windows: [Window; MAX_WINDOWS],
     queue: [Queued; QUEUE],
     /// Messages posted so far (the next one's `seq`).
     posted: u64,
-    pub(crate) next_atom: u16,
 }
 
 struct Shared {
@@ -444,11 +626,10 @@ unsafe impl Sync for Shared {}
 static SHARED: Shared = Shared {
     lock: AtomicBool::new(false),
     state: UnsafeCell::new(State {
-        classes: [NO_CLASS; MAX_CLASSES],
+        classes: Classes::new(),
         windows: [NO_WINDOW; MAX_WINDOWS],
         queue: [Queued { used: false, thread: 0, seq: 0, input: false, msg: NO_MSG }; QUEUE],
         posted: 0,
-        next_atom: 0,
     }),
 };
 
@@ -566,6 +747,11 @@ fn wake_others(except: u32) {
 /// (the process's event: input, messages from other processes, sent
 /// messages) may be another thread's: they are all told.
 fn wait_wake(handles: &[Handle], ms: u32) -> u32 {
+    // Nothing in the queue and about to block: the process is input
+    // idle, which another process may be waiting for
+    // (WaitForInputIdle). Reported once, and only here, where a thread
+    // is known to be waiting on its queue.
+    crate::foreign::report_idle();
     let n = handles.len();
     let mut all = [0 as Handle; 66];
     all[..n].copy_from_slice(handles);
@@ -624,6 +810,13 @@ pub(crate) fn window(hwnd: Hwnd) -> Option<Window> {
 pub(crate) fn unsupported(what: &[u8], detail: u64) {
     // SAFETY: our string.
     unsafe { GalaRecordMissing(what.as_ptr(), what.len(), 2, detail) };
+}
+
+/// A row saying a program got this far: an answer gala gave, which a
+/// caller cannot tell from a measurement (crate::spi, note_metric).
+pub(crate) fn reached(what: &[u8], detail: u64) {
+    // SAFETY: our string.
+    unsafe { GalaRecordMissing(what.as_ptr(), what.len(), 9, detail) };
 }
 
 // ---- gdi32, loaded when first needed ----
@@ -886,7 +1079,20 @@ fn class_known(class: *const u16) -> bool {
         return true;
     }
     let mut text = [0u8; 96];
-    let prefix = b"user32.dll!CreateWindowExW(";
+    let n = class_text(b"user32.dll!CreateWindowExW(", class, &mut text);
+    // The atom as the detail (0 for a name: one line per class).
+    let atom = if (class as usize) < 0x1_0000 { class as usize as u64 } else { 0 };
+    unsupported(&text[..n], atom);
+    set_last_error(1407); // ERROR_CANNOT_FIND_WND_CLASS
+    false
+}
+
+/// A ledger row's text: `prefix` and then the class, which is a
+/// NUL-terminated name or (under 0x10000) an atom, closed with `)`.
+/// Returns how much of `text` it filled. Non-ASCII goes in as `?`, so a
+/// row is one line of printable bytes whatever a program named its
+/// class.
+fn class_text(prefix: &[u8], class: *const u16, text: &mut [u8; 96]) -> usize {
     text[..prefix.len()].copy_from_slice(prefix);
     let mut n = prefix.len();
     if (class as usize) < 0x1_0000 {
@@ -905,11 +1111,7 @@ fn class_known(class: *const u16) -> bool {
         }
     }
     text[n] = b')';
-    // The atom as the detail (0 for a name: one line per class).
-    let atom = if (class as usize) < 0x1_0000 { class as usize as u64 } else { 0 };
-    unsupported(&text[..=n], atom);
-    set_last_error(1407); // ERROR_CANNOT_FIND_WND_CLASS
-    false
+    n + 1
 }
 
 /// A class by name (or atom: a value under 0x10000).
@@ -951,12 +1153,18 @@ pub extern "system" fn RegisterClassExW(wc: *const WndClassExW) -> u16 {
     let wc = unsafe { &*wc };
     let r = with(|s| {
         if find_class(s, wc.class_name).is_some() {
-            return Err(ERROR_CLASS_ALREADY_EXISTS);
+            return Err((ERROR_CLASS_ALREADY_EXISTS, 0));
         }
-        let Some(i) = s.classes.iter().position(|c| !c.used) else { return Err(8) };
-        // Class atoms start at 0xC000 (kept as an offset: zero-initialized).
-        let atom = 0xc000 + s.next_atom;
-        s.next_atom += 1;
+        // How many slots the table held says which refusal this is: the
+        // atom space spent, or the heap refusing a table that could
+        // still have grown.
+        let Some(i) = s.classes.free() else {
+            return Err((ERROR_NOT_ENOUGH_MEMORY, s.classes.len() as u64));
+        };
+        // The slot's own atom: freeing the slot frees it, as
+        // unregistering a class frees its name. `i` is under
+        // MAX_CLASSES, which is how many atoms there are.
+        let atom = FIRST_ATOM + i as u16;
         s.classes[i] = Class {
             used: true,
             atom,
@@ -973,7 +1181,16 @@ pub extern "system" fn RegisterClassExW(wc: *const WndClassExW) -> u16 {
     });
     match r {
         Ok(atom) => atom,
-        Err(e) => {
+        Err((e, held)) => {
+            // A class a program cannot register is a window it cannot
+            // make, so the row names it. Recorded outside the lock (the
+            // ledger takes none of user32's); a name already taken is
+            // the program's own business and not a gap.
+            if e == ERROR_NOT_ENOUGH_MEMORY {
+                let mut text = [0u8; 96];
+                let n = class_text(b"user32.dll!RegisterClassExW(", wc.class_name, &mut text);
+                unsupported(&text[..n], held);
+            }
             // SAFETY: a plain call.
             unsafe { SetLastError(e) };
             0
@@ -1154,15 +1371,26 @@ pub extern "system" fn CreateWindowExW(
         0
     };
     let (b, top) = if popup { (0, 0) } else { (BORDER, BORDER + CAPTION) };
-    let (w, h) =
-        if w == CW_USEDEFAULT { (640, 480) } else { (w.max(2 * b + 1), h.max(top + bar + b + 1)) };
-    let (cw, ch) = (w - 2 * b, h - top - bar - b);
+    let (asked_w, asked_h) = if w == CW_USEDEFAULT { (640, 480) } else { (w.max(0), h.max(0)) };
+    // A window with a frame is never made smaller than the minimum such a
+    // window has (`MIN_TRACK`); a popup has no minimum and is the size it
+    // was asked for, which may be nothing at all. The window is asked for
+    // a minimum of its own below, once it exists and can answer.
+    let (w, h) = if popup {
+        (asked_w, asked_h)
+    } else {
+        (asked_w.max(MIN_TRACK.0), asked_h.max(MIN_TRACK.1))
+    };
+    // What is left of it is the client area, and nothing at all is a
+    // client area too: its buffer keeps a pixel (`buffer_size`), its
+    // GetClientRect is 0 x 0.
+    let (cw, ch) = ((w - 2 * b).max(0), (h - top - bar - b).max(0));
     // SAFETY: plain calls; the title is the caller's NUL-terminated string.
     let (pixels, section, desktop) = unsafe {
-        let Some((base, section)) = crate::surface::alloc(cw, ch, bar) else {
+        let Some((base, section)) = crate::surface::alloc(cw.max(1), ch.max(1), bar) else {
             return 0;
         };
-        let pixels = base.add((bar * cw) as usize);
+        let pixels = base.add((bar * cw.max(1)) as usize);
         let mut len = 0;
         if !name.is_null() {
             while len < 256 && *name.add(len) != 0 {
@@ -1240,7 +1468,7 @@ pub extern "system" fn CreateWindowExW(
     let Some(i) = created else {
         // SAFETY: our buffer and window.
         unsafe {
-            crate::surface::free(pixels.sub((bar * cw) as usize), section);
+            crate::surface::free(pixels.sub((bar * cw.max(1)) as usize), section);
             if desktop != 0 {
                 GalaWindowDestroy(desktop);
             }
@@ -1249,12 +1477,16 @@ pub extern "system" fn CreateWindowExW(
         return 0;
     };
     crate::foreign::assign(i);
-    crate::surface::register(hwnd_of(i), section, cw, ch, bar);
+    crate::surface::register(hwnd_of(i), section, cw.max(1), ch.max(1), bar);
     if bar != 0 {
         crate::menu::attach(hwnd_of(i), menu as usize);
     }
     show_icon(hwnd_of(i));
-    finish_create(i, ex_style, class, name, style, x, y, w, h, parent, menu, instance, param)
+    // The CREATESTRUCT keeps the size that was asked for, whatever the
+    // window was made at (measured).
+    finish_create(
+        i, ex_style, class, name, style, x, y, asked_w, asked_h, parent, menu, instance, param,
+    )
 }
 
 /// What CreateWindowEx does once the window exists: WH_CBT, WM_NCCREATE,
@@ -1315,6 +1547,21 @@ pub(crate) fn finish_create(
                 }
             }
             return 0;
+        }
+    }
+    // The minimum the window has of its own: WM_GETMINMAXINFO, after the
+    // hook and before WM_NCCREATE, where Windows sends it (measured on
+    // Windows 11 26300). A window that answers with a larger minimum than
+    // the system's is made at that size; one that answers with a smaller
+    // is made as small as it asked for, down to twice its own border
+    // (16 x 16 there, twice the sizing frame such a window has). A popup
+    // and a child are not asked, and never resized here.
+    if let Some(v) = window(hwnd).filter(|v| !v.popup && v.parent == 0) {
+        let (b, _) = frame(&v);
+        let (mw, mh) = min_size(hwnd, &v, (2 * b, 2 * b));
+        let (nw, nh) = (w.max(mw), h.max(mh));
+        if (nw, nh) != (v.w, v.h) {
+            crate::tree::resize_top_level(i, nw, nh);
         }
     }
     if SendMessageW(hwnd, WM_NCCREATE, 0, lp) == 0 {
@@ -1525,11 +1772,16 @@ pub extern "system" fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32 {
         // foreground where they are.
         if !window(hwnd).is_some_and(|w| w.popup) {
             // SW_SHOWNOACTIVATE (4), SW_SHOWMINNOACTIVE (7) and SW_SHOWNA
-            // (8) leave the active window as it is.
+            // (8) leave the active window as it is -- and so the focus,
+            // which a top-level window takes as part of being activated
+            // and not as part of being shown (user32_test's
+            // `activation`: a window shown with SW_SHOWNOACTIVATE is
+            // visible while the active window and the focus are still
+            // the other window's).
             if !matches!(cmd, 4 | 7 | 8) {
                 set_foreground(hwnd);
+                crate::tree::shown_top_level(hwnd);
             }
-            crate::tree::shown_top_level(hwnd);
         }
         InvalidateRect(hwnd, core::ptr::null(), 1);
         wake();
@@ -1728,10 +1980,11 @@ fn client_dc(hwnd: Hwnd) -> Handle {
     let Some((root, offset, visible)) = crate::tree::placement(hwnd) else {
         return core::ptr::null_mut();
     };
+    let (bw, bh) = buffer_size(&root);
     let hdc = if offset == (0, 0) && window(hwnd).is_some_and(|w| w.parent == 0) {
-        (g.create_dc)(root.pixels, root.cw, root.ch, root.cw)
+        (g.create_dc)(root.pixels, bw, bh, bw)
     } else {
-        (g.create_child_dc)(root.pixels, root.cw, root.ch, root.cw, offset.0, offset.1, &visible)
+        (g.create_child_dc)(root.pixels, bw, bh, bw, offset.0, offset.1, &visible)
     };
     keep_dc(hdc, hwnd);
     // The window's thread, not the one asking: what another thread draws
@@ -2356,6 +2609,12 @@ pub(crate) fn activate(hwnd: Hwnd, state: usize) {
     if old == hwnd {
         return;
     }
+    // The foreground window is the desktop's one notion; the active
+    // window is per input state, and the threads that share one see the
+    // same (crate::input, AttachThreadInput).
+    let (thread, old_thread) =
+        (window(hwnd).map_or(0, |w| w.thread), window(old).map_or(0, |w| w.thread));
+    crate::input::activated(thread, hwnd, old_thread, old);
     use crate::winevent::{CHILDID_SELF, EVENT_SYSTEM_FOREGROUND, OBJID_WINDOW, raise};
     raise(EVENT_SYSTEM_FOREGROUND, hwnd, OBJID_WINDOW, CHILDID_SELF);
     if let Some(w) = window(old) {
@@ -3578,28 +3837,171 @@ pub extern "system" fn GetDoubleClickTime() -> u32 {
     500
 }
 
-/// GetSystemMetrics: the desktop's frame (SM_CYCAPTION, SM_CXBORDER,
-/// SM_CYBORDER, the caption buttons' SM_CXSIZE and SM_CYSIZE) and the
-/// screen (crate::monitor).
+/// GetSystemMetrics: the sizes and switches a program lays its windows
+/// out from, in three kinds.
+///
+/// The sizes a theme decides are the same on any Windows 11 at 96 dpi
+/// and are Windows' own, measured (`metrics_test`): a scroll bar 17, an
+/// icon 32 and a small one 16, a menu bar 20 with 19-pixel buttons and
+/// a 15-pixel check mark, the double-click and drag slop 4, a window
+/// edge 2, a focus border 1, a minimized window 160 x 28, desktop
+/// icons 75 apart.
+///
+/// The sizes a window frame decides are gala's desktop's own frame (a
+/// one-pixel border, a 32-pixel caption with 46-pixel buttons, no
+/// padded border), in the relations Windows holds them in: a maximized
+/// window is the work area and two frames and two padded borders, the
+/// greatest tracking size is the screen and those and four more, the
+/// smallest window is a caption and those high and three buttons wide.
+/// A program that sizes itself from these gets a window that fits
+/// gala's frame, which is what the relations are for.
+///
+/// The switches are what gala has: a three-button mouse with a wheel
+/// and no horizontal wheel, an IME, a blinking caret, one display
+/// format, a network; and no to the rest -- SM_CLEANBOOT above all,
+/// which a Click-to-Run Office refuses to start for.
+///
+/// What is left to `unknown_metric` is what gala has no answer of its
+/// own for: SM_MIDEASTENABLED (74), which this Windows answers yes to
+/// because its RTL support is always there and gala has none to speak
+/// of, and 93, which Windows does not document. Each leaves a ledger
+/// row every run rather than a 0 no caller can tell from a measurement
+/// (ROADMAP OF).
 #[unsafe(no_mangle)]
 pub extern "system" fn GetSystemMetrics(index: i32) -> i32 {
+    note_metric(index);
     let (screen, work) = crate::monitor::screen();
     match index {
+        // The screen, the work area and the monitors.
         0 | 78 => screen[2],     // SM_CXSCREEN, SM_CXVIRTUALSCREEN
         1 | 79 => screen[3],     // SM_CYSCREEN, SM_CYVIRTUALSCREEN
+        76 | 77 => 0,            // SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN
         16 => work[2],           // SM_CXFULLSCREEN
         17 => work[3] - CAPTION, // SM_CYFULLSCREEN
         80 => 1,                 // SM_CMONITORS
-        4 => CAPTION,
-        15 => MENU_BAR,        // SM_CYMENU
-        71 | 72 => MENU_CHECK, // SM_CXMENUCHECK, SM_CYMENUCHECK
-        5 | 6 => BORDER,
-        30 => 46,      // SM_CXSIZE: the desktop's caption buttons
-        31 => CAPTION, // SM_CYSIZE
-        11..=14 => 32, // SM_CXICON, SM_CYICON, SM_CXCURSOR, SM_CYCURSOR
-        49 | 50 => 16, // SM_CXSMICON, SM_CYSMICON
-        _ => 0,
+        81 => 1,                 // SM_SAMEDISPLAYFORMAT: one screen
+        // gala's desktop's frame.
+        4 | 51 => CAPTION,         // SM_CYCAPTION, SM_CYSMCAPTION
+        5 | 6 => BORDER,           // SM_CXBORDER, SM_CYBORDER
+        7 | 8 | 32 | 33 => BORDER, // SM_CX/CYDLGFRAME, SM_CX/CYFRAME
+        92 => 0,                   // SM_CXPADDEDBORDER: none
+        30 | 52 => CAPTION_BUTTON, // SM_CXSIZE, SM_CXSMSIZE
+        31 | 53 => CAPTION,        // SM_CYSIZE, SM_CYSMSIZE
+        15 => MENU_BAR,            // SM_CYMENU
+        54 | 55 => 19,             // SM_CXMENUSIZE, SM_CYMENUSIZE
+        71 | 72 => MENU_CHECK,     // SM_CXMENUCHECK, SM_CYMENUCHECK
+        // The sizes that frame gives a window, as Windows derives them.
+        28 | 34 => MIN_TRACK.0,           // SM_CXMIN, SM_CXMINTRACK
+        29 | 35 => MIN_TRACK.1,           // SM_CYMIN, SM_CYMINTRACK
+        59 => screen[2] + 2 * BORDER + 4, // SM_CXMAXTRACK
+        60 => screen[3] + 2 * BORDER + 4, // SM_CYMAXTRACK
+        61 => screen[2] + 2 * BORDER,     // SM_CXMAXIMIZED
+        62 => work[3] + 2 * BORDER,       // SM_CYMAXIMIZED
+        // A minimized window, the icons and the cursor.
+        47 | 57 => 160, // SM_CXMINSPACING, SM_CXMINIMIZED
+        48 | 58 => 28,  // SM_CYMINSPACING, SM_CYMINIMIZED
+        56 => 8,        // SM_ARRANGE: ARW_HIDE
+        38 | 39 => 75,  // SM_CXICONSPACING, SM_CYICONSPACING
+        11..=14 => 32,  // SM_CXICON, SM_CYICON, SM_CXCURSOR, SM_CYCURSOR
+        49 | 50 => 16,  // SM_CXSMICON, SM_CYSMICON
+        // The scroll bars, and the slop a drag and a double click have.
+        2 | 3 | 9 | 10 | 20 | 21 => 17, // SM_CX/CYVSCROLL, HSCROLL, HTHUMB, VTHUMB
+        36 | 37 => 4,                   // SM_CXDOUBLECLK, SM_CYDOUBLECLK
+        68 | 69 => 4,                   // SM_CXDRAG, SM_CYDRAG
+        45 | 46 => 2,                   // SM_CXEDGE, SM_CYEDGE
+        83 | 84 => 1,                   // SM_CXFOCUSBORDER, SM_CYFOCUSBORDER
+        // What gala has.
+        19 => 1,     // SM_MOUSEPRESENT
+        43 => 3,     // SM_CMOUSEBUTTONS
+        75 => 1,     // SM_MOUSEWHEELPRESENT
+        82 => 1,     // SM_IMMENABLED: crate imm32
+        0x2002 => 1, // SM_CARETBLINKINGENABLED
+        63 => 1,     // SM_NETWORK: bit 0, a network is present
+        // What it has not: SM_DEBUG, SM_SWAPBUTTON,
+        // SM_MENUDROPALIGNMENT, SM_PENWINDOWS, SM_DBCSENABLED,
+        // SM_SECURE, SM_SHOWSOUNDS, SM_CLEANBOOT, SM_SLOWMACHINE,
+        // SM_TABLETPC .. SM_MOUSEHORIZONTALWHEELPRESENT, a digitizer,
+        // a remote session, a slate and a dock.
+        18 | 22 | 23 | 40 | 41 | 42 | 44 | 67 | 70 | 73 => 0,
+        86..=91 | 94 | 95 => 0,
+        0x1000 | 0x2000 | 0x2001 | 0x2003 | 0x2004 => 0,
+        _ => unknown_metric(index),
     }
+}
+
+/// `user32.dll!GetSystemMetrics(<index>)` in `name`, its length back.
+fn metric_name(index: i32, name: &mut [u8; 48]) -> usize {
+    let mut n = 0;
+    for &b in b"user32.dll!GetSystemMetrics(" {
+        name[n] = b;
+        n += 1;
+    }
+    let mut digits = [0u8; 10];
+    let mut at = digits.len();
+    let mut left = index as u32;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (left % 10) as u8;
+        left /= 10;
+        if left == 0 {
+            break;
+        }
+    }
+    while at < digits.len() {
+        name[n] = digits[at];
+        n += 1;
+        at += 1;
+    }
+    name[n] = b')';
+    n + 1
+}
+
+/// Every index a program asks for, once: the first call for an index
+/// leaves a "reached" ledger row naming it, and nothing after it does.
+///
+/// This is what finds a divergence in a value gala answers
+/// successfully. A wrong size is not refused and leaves nothing behind
+/// -- the caller lays its windows out from it and goes on -- so the
+/// only way to ask whether a metric mattered to a program is to know
+/// that it read it. The ledger's own `hits` then says how often, and
+/// its `first` and `last` when, against the rest of the run.
+///
+/// Bounded by construction, which is what makes it affordable in a
+/// layout loop: one row and one kernel call an index for the life of
+/// the process, at most 134 of them, whatever a program asks. An index
+/// Windows does not document has no bit here and is left to
+/// `unknown_metric`, which records it as a gap instead.
+fn note_metric(index: i32) {
+    static ASKED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    let bit = match index {
+        0..=127 => index as u32,
+        0x1000 => 128,
+        0x2000..=0x2004 => 129 + (index - 0x2000) as u32,
+        _ => return,
+    };
+    let (word, mask) = ((bit / 64) as usize, 1u64 << (bit % 64));
+    if ASKED[word].fetch_or(mask, Ordering::Relaxed) & mask != 0 {
+        return;
+    }
+    let mut name = [0u8; 48];
+    let n = metric_name(index, &mut name);
+    // SAFETY: our string.
+    unsafe { GalaRecordMissing(name.as_ptr(), n, 9, u64::from(index as u32)) };
+}
+
+/// An index GetSystemMetrics has no answer of gala's own for: 0, and a
+/// ledger row naming it (`user32.dll!GetSystemMetrics(<index>)`,
+/// "unsupported", the index as the detail). Windows answers a size or a
+/// flag for every index it documents and 0 for almost none of them, so
+/// a 0 here is a guess that no caller can tell from a measurement --
+/// which is what makes it worth a row: the row is the question, and
+/// what a real Windows answers for that index decides whether it is a
+/// divergence (`metrics_test`, ROADMAP OF).
+fn unknown_metric(index: i32) -> i32 {
+    let mut name = [0u8; 48];
+    let n = metric_name(index, &mut name);
+    unsupported(&name[..n], u64::from(index as u32));
+    0
 }
 
 /// AdjustWindowRectEx(rect, style, menu, ex_style): the window rectangle
@@ -3705,16 +4107,14 @@ pub extern "system" fn GetDialogBaseUnits() -> i32 {
     8 | 16 << 16
 }
 
-/// GetActiveWindow: the foreground window, if it is the calling thread's
-/// (the active window is per thread; gala's desktop activates one window
-/// at a time).
+/// GetActiveWindow: the active window of the calling thread's input
+/// state (crate::input), which is not always the foreground window --
+/// another thread's window may be in front of it -- and which the
+/// threads that share one state see alike.
 #[unsafe(no_mangle)]
 pub extern "system" fn GetActiveWindow() -> Hwnd {
-    let h = GetForegroundWindow();
-    match window(h) {
-        Some(w) if w.thread == me() => h,
-        _ => 0,
-    }
+    let h = crate::input::active();
+    if window(h).is_some() { h } else { 0 }
 }
 
 /// FlashWindowEx(info): whether the window's caption was active before

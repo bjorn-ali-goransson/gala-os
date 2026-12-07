@@ -352,6 +352,7 @@ pub static TABLE: &[(u32, &[K])] = &[
     (0x01bc, &[H, U]),                               // NtSuspendThread
     (0x01c5, &[H, U, U, U, U]),                      // NtUnlockFile
     (0x7f00, &[U, U, U, U, Hi]),                     // GalaRecordMissing
+    (0x7f2d, &[U, U, U, U]),                         // GalaEtw
     (0x7f01, &[H, U, U]),                            // NtCancelIoFileEx
     // GalaCreateProcess: its block has fixed 8-byte fields whatever the
     // caller's bitness (ARCHITECTURE "Processes started by programs").
@@ -440,6 +441,8 @@ pub static TABLE: &[(u32, &[K])] = &[
     (0x7f55, &[U, U]),                   // GalaWindowResize
     (0x7f58, &[U, U, U, U, U]),          // GalaDesktopAction
     (0x7f6a, &[U, Hi, U, U, U]),         // GalaWindowFilter
+    (0x7f6b, &[]),                       // GalaWindowIdle
+    (0x7f6c, &[H, U]),                   // GalaWindowWaitIdle
     (0x7f70, &[U, U, U, U, U, U]),       // GalaWinEventHook
     (0x7f71, &[U]),                      // GalaWinEventUnhook
     (0x7f72, &[U, U, Hi, U, U]),         // GalaWinEventNotify

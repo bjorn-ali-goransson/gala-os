@@ -10,8 +10,10 @@ pub mod conhost;
 pub mod crashreport;
 pub mod desktop;
 pub mod disk;
+pub mod etw;
 pub mod file;
 pub mod gpt;
+pub mod hooks;
 pub mod hotswap_probe;
 pub mod job;
 pub mod keyed_event;
@@ -43,6 +45,7 @@ pub mod scm_run;
 pub mod section;
 pub mod security;
 pub mod session;
+pub mod stack_at;
 pub mod stats;
 pub mod status;
 pub mod syscalls;
@@ -51,6 +54,8 @@ pub mod tasks;
 pub mod thread;
 pub mod timer;
 pub mod token;
+pub mod tracecall;
+pub mod traceimports;
 pub mod vad;
 pub mod vm;
 pub mod wait;
@@ -80,6 +85,13 @@ pub fn init() {
     }
     if let Err(e) = registry::init(platform::system_time()) {
         panic!("registry: {e:?}");
+    }
+    // The monitor's EDID, into the display device the seed describes:
+    // written from the screen's own size, which the platform knows by
+    // now, and here rather than in the boot path so that gala-um's
+    // display answers as the kernel's does (desktop::edid).
+    if let Err(e) = desktop::edid::publish() {
+        crate::warn!("display: cannot publish the monitor's EDID: {e:?}");
     }
     if let Err(e) = timer::init() {
         panic!("timers: {e:?}");

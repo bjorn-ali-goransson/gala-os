@@ -28,6 +28,7 @@ kernel/                 the kernel (crate `kernel`, target x86_64-unknown-none)
   src/cmdline.rs        kernel command line parsing (host-tested)
   src/selftest.rs       in-kernel tests run at boot with `selftest`
   src/events.rs         the JSON event stream (`events=`)
+  src/virtio_console.rs the stream's transport by DMA ("The event stream's transport")
   src/flight.rs         flight recorder, watchdogs; statedump.rs: dumps on NMI
   src/failpoint.rs      fault injection (`failpoint=`); sim.rs: deterministic simulation
   src/clockctl.rs       clock control (`clock=`); replay.rs: record/replay
@@ -47,6 +48,7 @@ kernel/                 the kernel (crate `kernel`, target x86_64-unknown-none)
   src/unix.rs           AF_UNIX sockets as core objects (seam 5): names, connections, rights in flight
   src/display/          virtio-gpu (`display=virtio`): protocol, driver (host-tested), PCI transport
   src/input.rs          PS/2 keyboard and mouse polling for the desktop
+  src/usb/              xHCI host controller and HID keyboards and mice (host-tested)
   src/nt/               NT personality: PE loader, processes, objects, syscalls, registry, ...
   src/nt/platform.rs    the seam: traits for what nt needs from the machine
   src/nt/abi/           Windows' ABI on this architecture (x64/: CONTEXT, frames, ...)
@@ -56,7 +58,9 @@ kernel/                 the kernel (crate `kernel`, target x86_64-unknown-none)
   src/lx/machine/       Linux's ABI on this architecture (x86_64.rs: registers, signal frame)
   src/hosted/           gala-um's platform (feature `hosted`; memfd, host threads, signals) [unsafe allowed]
 user/                   freestanding Windows programs and DLLs (x86_64-pc-windows-msvc)
-  ntrt/                 tiny runtime: ntdll-shaped syscall stubs, PEB access
+  ntrt/                 tiny runtime: ntdll-shaped syscall stubs, PEB access, and the
+                        panic handler (`<program>: panic at <file>:<line>:<col>: <message>`,
+                        then exit 0xC0000409)
                         (x64.rs; x86.rs for 32-bit programs, "Plan: WOW64")
   wow64/                wow64.dll, the 64-bit side of 32-bit processes
   <name>_test/          test programs (one per feature)
@@ -312,9 +316,11 @@ faults, its exit).
   an epilogue only what had not (its scope, or the one the header packs);
   the pc is lr afterwards unless a machine-frame or CONTEXT code restored
   it; the establisher frame is the sp the unwind ends with, and a handler
-  is reported from a body only. KiUserExceptionDispatcher's unwind data
-  is MSFT_OP_CONTEXT (`.seh_context`), so a walk continues into the
-  faulting function; RtlUnwindEx resumes the target with x0 the return
+  is reported from a body only. KiUserExceptionDispatcher's and
+  KiUserApcDispatcher's unwind data is MSFT_OP_CONTEXT (`.seh_context`,
+  one code for "a whole CONTEXT is at sp", so ARM64 needs no machine
+  frame), so a walk continues into the faulting function, and out of an
+  APC into the frames the APC interrupted (`arm_apc_test`); RtlUnwindEx resumes the target with x0 the return
   value, after a consolidation callback run in a frame described the same
   way (`arm_seh_test`). Function tables (an image's and those registered at
   run time: RtlAddFunctionTable, the growable ones, callbacks) are one
@@ -330,7 +336,15 @@ faults, its exit).
   on and set "off" first thing. The NMI is SGI 1 (`gic::NMI_SGI`,
   `smp::send_nmi`), taken with PSTATE.I set (no nesting) and handed to
   `interrupts::nmi` (the state dump's and the profiler's handler, kept
-  in an atomic: it may interrupt any lock's holder). An ordinary IRQ is
+  in an atomic: it may interrupt any lock's holder). **Invariant: an NMI
+  leaves the mask as it found it**: `gic::dispatch` reads ICC_PMR_EL1
+  before the handler and writes it back after (`cpu::set_pmr`). The
+  exception return restores PSTATE, not this mask, and an `IrqMutex`
+  taken inside the NMI (the dump's console) writes "off" and, PSTATE.I
+  being set there, never writes "on" back: an NMI that interrupted user
+  mode returned to it with the CPU's ticks stopped for good
+  (`arm_statedump_test`'s spinner; the dump's threads part checks that
+  every CPU ticks after it). An ordinary IRQ is
   taken only with interrupts on; its handler runs with them off by
   priority and PSTATE.I clear, so an NMI reaches it too; its exit sets
   PSTATE.I and the mask back to "on" before the `eret`. A thread
@@ -378,9 +392,13 @@ faults, its exit).
   QEMU with `-semihosting-config enable=on`), with x86-64's statuses (33
   success, 35 failure). There is no ISA bus: the debug console (the event
   stream) is a host file written through semihosting too (SYS_OPEN,
-  SYS_WRITE; `debugcon`): the one the command line names
-  (`events_file=<host path>`, which xtask gives every aarch64 image: its
-  `<image>.events.jsonl`), opened at the first write, nothing without it;
+  SYS_WRITE; `debugcon`): with `events_host` on the command line (which
+  xtask gives every aarch64 test image) the kernel asks the host for the
+  file's name (SYS_GET_CMDLINE: the run's `-semihosting-config
+  ...,arg=<path>`, its `<image>.events.jsonl`), says it on the serial log
+  (`events: file <path>`), and opens it at the first write; nothing
+  without the flag. The image carries no path, so each copy of an image
+  (an `XTASK_REPEAT` boot's) writes its own file;
   no phase port (`bootphase` marks are no-ops). No PS/2 controller on
   `virt`: the keyboard and mouse are virtio-input devices (xtask gives
   every aarch64 machine `virtio-keyboard-pci` and `virtio-mouse-pci`;
@@ -591,7 +609,18 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `wayland=on`, `wayland=trace`, `wayland=off` | the Wayland server at boot, listening on `/run/user/<uid>/wayland-0` ("Linux applications on the desktop (Wayland)"): on by default where the desktop has a shell (not the server profile; a screen or `presenter=`), off where desktops are bare; `on` starts it anyway, `off` never; `trace` also logs every request and event as `WAYLAND_DEBUG=1` prints them |
 | `conpty=trace` | pseudo consoles' hosts log both directions of their VT traffic (`conpty <id> in\|out\|note: ...`) |
 | `trace` | log every system call (arguments, status) |
-| `events=<cats>` | JSON event stream on the debug console: `syscall,image,thread,process,fault,mock,net,logon,console,display,window,wayland` or `all` (`wayland`: the Wayland server's clients, roles, maps, commits and protocol errors; `window`: windows registered, described, asked for across sessions, window stations, presenters; `display`: display modes, virtio-gpu resets and failed commands; `mock`: clock-control changes; `net`: TCP accept/connect/close with addresses; `logon`: LogonUser/LSA logons with user, type, result; `console`: console sessions and pseudo consoles created, resized, closed; `process start` carries the command line) |
+| `events=<cats>` | JSON event stream on the debug console: `syscall,image,thread,process,fault,mock,net,logon,console,display,window,wayland` or `all` (`wayland`: the Wayland server's clients, roles, maps, commits and protocol errors; `window`: windows registered, described, asked for across sessions, window stations, presenters; `display`: display modes, virtio-gpu resets and failed commands; `mock`: clock-control changes; `net`: TCP accept/connect/close with addresses; `logon`: LogonUser/LSA logons with user, type, result; `console`: console sessions and pseudo consoles created, resized, closed; `process start` carries the command line). The console holds a line and hands it to the virtio console when the machine has one (x86-64; "The event stream's transport"), else writes it to port 0xe9 in one `rep outsb` (`arch::x86_64::debugcon`, `Port::write_all`), aarch64 one semihosting write a piece of a line; through the port what the stream costs is the crossing, about 12 us a byte under KVM (OBSERVABILITY "What the stream costs") |
+| `stack_at=<service>[:<n>]` | the calling thread's user stack the first `n` times a process reaches that system call, as `stack:` lines (OBSERVABILITY "Stack captures"; `n` default 4, at most 512; the processes are the ones `events_pid=`/`events_match=` choose; scenario `stack_at_test`) |
+| `stack_from=<module>` | of those, only the calls a module whose name contains the text is on the stack of; the others are passed over without spending a capture (a service another thread reaches in a loop spends any count before the call in question; scenario `stack_at_from_test`) |
+| `stack_words=<n>` | how many words of the caller's stack a capture reads (default 128, at most 512): a service that keeps a large frame of its own, such as user32's `MessageBoxW`, puts the program's frames past the default (OBSERVABILITY "Stack captures") |
+| `hook=<event>[/<text>][:<n>]=<action>[+<secs>]` | what the kernel does when something happens on the screen: `hook=window=shot` takes a screendump of the desktop as each top-level window becomes visible, `+<secs>` later if asked, `n` times (default 4, at most 64), of the windows whose program or title holds `<text>` if given. The kernel writes the request to the log and xtask takes the picture, into `target/screenshots/<scenario>-hook-<program>-w<id>.png`: the kernel knows when a window goes up and cannot encode a PNG, the host can and cannot know when (OBSERVABILITY "Hooks"; may be written more than once, 4 hooks at most; scenarios `hook_test`, `hook_match_test`) |
+| `trace_from=<dll>!<Interface>::<Method>[:<n>]` | every call a program makes into a DLL gala wrote, from the first time it reaches that method, `n` at most (default 4096), as `call` events; needs `events=call`, and the processes are the ones `events_pid=`/`events_match=` choose. What the missing-features ledger cannot show, its records being one a call site: a repeat. The arming is the process's, so one run spans every DLL gala wrote (OBSERVABILITY "Call tracing"; scenarios `trace_from_test`, `trace_from_budget_test`, `trace_from_across_test`) |
+| `imports=<program>[!<dll>][:<n>]` | the first call a program makes through each of its import slots, `n` slots at most (default 4096), as `import` events; needs `events=call`. The loader reserves a region it never commits and the kernel writes a trap address into each armed slot, so the first call faults into the kernel's page-fault path, is recorded, and goes on with the slot repaired. The one instrument that sees a call into a DLL gala did not write (OBSERVABILITY "Import tracing"; scenario `iat_trace_test`) |
+| `imports_repeat=<n>` | keep each armed slot armed instead of repairing it, so that every call through it faults and is recorded and not only the first, `n` later calls at most: the stream becomes the sequence of calls the program made rather than the set of names it reached. Needs `imports=`; costs a fault a call while a slot is armed and an event for each call recorded, which is what the budget bounds -- a fault whose record is not written takes none of it and leaves the slot armed, so `events_from=` beside this is a trace of one window of a run (scenarios `iat_repeat`, `import_window`) |
+| `imports_answers=<n>` | trap the return of each call through an armed slot as well, `n` calls at most, so that the stream says what a call answered and not only what it was handed: the kernel keeps the return address the call left and puts the slot's second trap address in its place, so the return faults with the answer still in the register the ABI returns it in. A thread's pending returns go back where its calls left them when gala's own ntdll says a walk of that thread's frames is beginning (exception dispatch, RtlUnwindEx), so that the program's own unwinder can walk through them; those calls are then recorded without an answer. The call the walk begins in is answered its return address instead of having it put back: a walk begins at the frame of the call that raised, named by the address that call would have returned to, which is the slot's return trap where the raise itself went through an armed slot. Needs `imports=`; costs a second fault for each call answered, and a callee that reads its own return address while that return is trapped sees the trap (scenarios `iat_ret_test`, `iat_answers`, `iat_unwind_test`, `iat_unwind`) |
+| `imports_strings=<n>` | quote the arguments of a recorded call that read as text, `n` quotes at most, beside the registers they were read from: the kernel reads up to 256 bytes at each of the four argument registers and takes the run as text where it is printable and ends in a NUL inside the window, two bytes a character or one. The quotes go into the `import` event under `"text"`, keyed by the argument's index. Where `imports_answers=` trapped the call's return, the same reading runs again at the return -- at the answer register and at the arguments that were no text at the call, those having been kept from it -- and the quotes go into the `ret` event under `"text"` keyed by `answer` and by the argument's index, which is how a buffer the call filled is read at all. Needs `imports=`; nothing knows a call's signature, so a number that points at such a run is quoted like a string the call was handed -- evidence and not proof (scenarios `import_strings_test`, `import_strings`, `import_answer_text`) |
+| `imports_bytes=<n>` | write the first 32 bytes at every place of a recorded call that reads as no text as lowercase hex, `n` dumps at most: the same window a quote is read from and the same places, in an object of its own (`"bytes"` beside `"text"` in the `import` and `ret` events, keyed by the argument's index and by `answer`). The reading of a call that says nothing in text -- a structure answered by value is the caller's own buffer handed back and a quote of it reads nothing, which is where a trace of Word's startup ends up. Text wins where the window is text and a quote is left, so the two objects never say the same window twice; a place only dumped at the call is read again at the return, because the bytes of a buffer are what the call changed. Needs `imports=` (scenario `import_answer_bytes`, with an ARM64 twin) |
+| `ledger_except=<text>[,<text>...]` | keep the gaps whose names hold one of the texts (without regard to case, a text being a part of a name) out of the missing-features ledger, so that its 512 records go to the rest: one text covers a family a program reports in every module it loads -- `register_frame` is 86 of the 409 records a Word startup leaves. An excluded gap takes no name, no record and no hit, and every dump says how many records each text kept out (`?except` lines), the texts that kept out none included, so that a name a dump does not carry reads as the filter's doing and not as a gap the program never hit. Sixteen texts at most, of 160 bytes of plain text each; a value that is not one is refused outright and every gap is recorded, as without it (OBSERVABILITY "Missing-features ledger"; scenario `ledger_except`) |
 | `wallpaper=<name>` | pin the desktop's wallpaper (`drawn` for the drawn one; screen checks pin one) |
 | `presenter=test`, `presenter=none` | a headless desktop: the console session's desktop is shown by a frame in memory (screen checks read it) or by nothing, with or without a screen; every session's desktop is live ("Presenters") |
 | `noscreen` | keep the console on the serial port only (no framebuffer text) |
@@ -950,6 +979,17 @@ Invariants:
   `set/take_pending_continue`).
 - Every lock that may be held while preemptible is an `IrqMutex`: the
   timer interrupt then only preempts code that holds no locks.
+- Preemption never blocks a thread. One preempted between
+  `prepare_wait` and `wait` (already `Waiting`) is queued as ready, its
+  `Waiting` state kept aside (`Thread::preempted_wait`); when it runs
+  again it is `Waiting` again, unless a `wake` came meanwhile (its
+  `wait` then returns at once) or its deadline passed (`TimedOut`).
+  The code between the two halves may be what makes the thread
+  wakeable: the Linux personality records a thread as its signals'
+  sleeper after `prepare` (`lx::wait::block`), and a shell preempted
+  there, blocked as if in `wait`, slept through its children's SIGCHLD
+  for good (`arm_lx_xdesktop`'s sh in `wait`; the selftest
+  `preempted_waiter_runs_on_to_wait`).
 
 ## NT personality
 
@@ -1361,7 +1401,13 @@ current process, -2 = current thread.
   when the wait ends. NtGetContextThread of a thread suspended inside a
   system call returns the registers the dispatcher recorded at entry,
   with the default floating-point state, as Windows does. The caller's
-  own context comes from its system call frame.
+  own context comes from its system call frame. Every raise and every
+  drop of the count, and every one gala refuses, leaves a mark on the
+  thread -- who asked, the return address above that thread's
+  system-call stub, the count left behind, the uptime -- because a
+  suspended thread is in no wait and in no queue, so the count alone
+  says nothing about the cause; thread dumps print it (OBSERVABILITY
+  "Suspensions", `suspend_test`).
 - **A thread's exit against calls on it**: `exit_current` marks the
   thread exited under the dispatcher lock and its suspend count, the
   locks NtQueueApcThread and NtSuspendThread check it under, so a call
@@ -1417,7 +1463,14 @@ holds the user's registers.
   components at their standard offset less 512), rsp 64-byte aligned;
   when the frame does not fit (a stack overflow's last page: 3.6 KiB with
   AVX-512) the frame goes without the XSTATE part. APC delivery: CONTEXT,
-  CONTEXT_EX, XSTATE at 0x500.
+  CONTEXT_EX, the machine frame at 0x500 and the XSTATE area at 0x540.
+  An APC's machine frame holds the rip, cs, rflags, rsp and ss of the code
+  the APC interrupted (`context::machine_frame`, built from the CONTEXT
+  itself), which KiUserApcDispatcher's unwind data reads
+  (UWOP_PUSH_MACHFRAME), so a walk out of an APC continues into the frames
+  the APC interrupted instead of ending at the dispatcher (`apc_test`).
+  The CONTEXT alone cannot serve: the frame is aligned down, so the
+  interrupted rsp is at no fixed distance from it.
 - **Context services**: NtContinue and NtSetContextThread apply FltSave
   (CONTEXT_FLOATING_POINT, MxCsr winning) and, with CONTEXT_XSTATE and a
   CONTEXT_EX that describes one, the XSTATE area: features in its Mask
@@ -1469,6 +1522,17 @@ Microsoft's "x64 exception handling" documentation; `seh_test`,
   functions without unwind data pop their return address) and calls each
   UNW_FLAG_EHANDLER handler with a DISPATCHER_CONTEXT, until one returns
   ExceptionContinueExecution.
+- An epilogue is recognised by decoding its last instruction, never by
+  its prefix and opcode: an indirect jump is `FF /4`, and the ModRM's
+  register field is the whole of what tells it from the other `FF`
+  instructions -- among them the `inc` or `dec` of a 64-bit operand
+  (`48 ff c0`) that follows a great many calls. Reading `48 ff` as a
+  jump makes the return address of every such call look like the start
+  of an epilogue with nothing to undo, so the frame is unwound with its
+  stack allocation still in place, the return address is read from the
+  callee's own scratch space and the walk ends there: no handler above
+  that frame is ever asked (scenario `iat_unwind_test`, whose callback
+  returns into exactly that instruction).
 - The DISPATCHER_CONTEXT has its documented size and fields, with
   ControlPcIsUnwound set when the frame's ControlPc is a return address:
   RtlVirtualUnwind marks a CONTEXT it unwound to a call with
@@ -1492,10 +1556,18 @@ Microsoft's "x64 exception handling" documentation; `seh_test`,
 - kernel32's RaiseException sets EXCEPTION_SOFTWARE_ORIGINATE (0x80) in
   the record's flags, as Windows does (whether RtlRaiseException itself
   does is not measured: testntdll's does not).
-- RtlCaptureContext, RtlRaiseException, RtlUnwindEx and
-  KiUserExceptionDispatcher are assembly with their own unwind data, so
-  walks pass through them like any frame; they are exported through
-  `/EXPORT` (testntdll's build.rs).
+- RtlCaptureContext, RtlRaiseException, RtlUnwindEx,
+  KiUserExceptionDispatcher and KiUserApcDispatcher are assembly with
+  their own unwind data, so walks pass through them like any frame. A
+  `naked` Rust function gets none -- it has no prologue for the compiler
+  to describe, so LLVM emits no `.pdata` entry -- and a walk that reaches
+  such a frame ends there, which is why the entry points the kernel
+  resumes a thread at are written in assembly with their directives by
+  hand (`testntdll/src/seh.rs`, `seh_arm64.rs`). They are exported
+  through `/EXPORT` (testntdll's build.rs), which is the only thing that
+  exports an asm-defined function: a name missing from that list is in
+  the DLL but not in its export directory, and the kernel, which
+  resolves these by name, silently finds nothing.
 - RtlAddFunctionTable registers unwind data for code outside images (JIT
   compilers); RtlInstallFunctionTableCallback registers a callback that
   RtlLookupFunctionEntry asks for addresses in its range (CoreCLR's code
@@ -2254,7 +2326,25 @@ Invariants:
   stack, P1Home..P4Home = NormalContext, SystemArgument1,
   SystemArgument2, NormalRoutine (to be checked against the pinned
   ntdll). The dispatcher calls the routine and NtContinues with
-  TestAlert, which delivers the next APC first. I/O completion routines
+  TestAlert, which delivers the next APC first. An exception raised in an
+  APC routine that takes no handler of its own is dispatched into the
+  frames the APC interrupted: the dispatcher's frame has unwind data of
+  its own (x64: the machine frame the kernel writes above the CONTEXT;
+  ARM64: MSFT_OP_CONTEXT over the CONTEXT at sp), so the walk passes it
+  and reaches the handler of the frame below the alertable wait that ran
+  the APC, which is what Office's startup depends on (`apc_test`,
+  ROADMAP OF). Every queued APC carries **who queued it** (`ApcBy`): the
+  thread (pid, tid; (0, 0) for the kernel's own code, an I/O completion,
+  a timer), the return address above that thread's system-call stub --
+  the wrapper's, for a program that queues through `QueueUserAPC` -- and
+  the uptime of the call, filled in where it is queued and not where the
+  APC was built. The thread keeps the last APC it was given after that
+  APC has left the queue, and the exception's note takes that mark as it
+  is recorded -- a report is written once the process's last thread has
+  exited, when no thread is left to ask -- so a crash report of an
+  exception the routine raised names the thread that decided it and
+  prints that thread's last calls too -- which is what Office's cross-thread fail-fast needs
+  (OBSERVABILITY "Who queued a user APC", `crash_apc`). I/O completion routines
   use the same queue: a read or write with an ApcRoutine queues
   ApcRoutine(ApcContext, IoStatusBlock, 0) to the caller when it
   completes successfully, on a synchronous handle too (the I/O completes
@@ -3326,6 +3416,16 @@ shutdown.
   freed with its last handle. Invariant: a key object is never dropped
   while the registry lock is held (its Drop takes it), so handlers make
   the key object after leaving `registry::with`.
+- **The arena** is a `Vec<Option<Node>>` indexed by key, and the slots
+  that hold nothing are a list of their own. Invariant: **placing a key
+  does not look through the table for a free slot.** A mount creates
+  keys one after another -- 42 956 of them for an installed Office -- and
+  a scan for each is quadratic over the registry: it cost 1.25 s of the
+  2.1 s that replay took, and the hang watchdog reported a CPU inside
+  one taking no timer interrupt for 5 s under a busy host. A freed slot
+  the list has no room for (no memory) is not lost either: the next key
+  that finds the list empty looks the holes up once, so the table does
+  not grow past them for the rest of the boot.
 - **Rules kept from Windows** (documented behaviour): names are
   case-insensitive and case-preserving (ASCII folding, as in the object
   namespace); subkeys enumerate in name order, values in the order first
@@ -3453,7 +3553,20 @@ shutdown.
   (`registry:MACHINE/...`, "absent key"), which is how the seed grows;
   a name in the 32-bit view is recorded as it was resolved
   (`registry:MACHINE/SOFTWARE/WOW6432Node/...`), so a 32-bit program's
-  missing key shows which view it looked in.
+  missing key shows which view it looked in. A row's name is 160 bytes
+  and the key's is built to fit in them (`absent_name`, host tests):
+  a key under a user hive is named `registry:USER/...` without the SID
+  of the user whose hive it is -- the same 47 bytes on every row, which
+  left the key's own name beginning mid-SID -- and a name too long even
+  then keeps the hive it is in and the end that says which key it was,
+  `/.../` between (`registry:USER/.../Licenses/Metered/Policies`). The
+  name is built in twice a row's length, because the SID is pushed into
+  it before it is dropped: built in a row's own length, those 47 bytes
+  cut the end off the very keys the elision exists to name, and an
+  Office licensing key read `registry:USER/.../ProductReleaseIds/O365`,
+  naming neither which release nor which value. Nothing
+  is lost with the SID: the `key` events carry every open's full key
+  name (`registry_test` expects a name of each shape).
 - **advapi32** (`user/advapi32/src/registry.rs`): the Reg* functions over
   ntdll's Nt*Key services. The predefined HKEYs (zero- or sign-extended,
   as winreg.h's x64 values are) open their key on first use and keep the
@@ -3752,7 +3865,13 @@ clean tree as in a built one. Reading the build instead would leave every
 set open wherever nothing is built yet, and `cargo xtask test` builds only
 um. A dependency neither checked in nor built is left out; the load then
 fails in the guest, where the loader records the name (`missing dll`),
-never silently.
+never silently. The 32-bit half of a set (the `x86/` names under
+SysWOW64) is listed instead of closed, because a module there is named
+with that prefix while an import table names the DLL itself; a host test
+closes the loop over the checked-in i686 copies
+(`every_scenario_s_32_bit_set_is_closed`), so a SysWOW64 dependency
+nobody listed fails `cargo xtask test` rather than a boot, where it
+reads like a gap in the DLL and not a gap in the list.
 
 ### ntdll: the loader
 
@@ -3913,9 +4032,19 @@ never silently.
 - **Data files**: LoadLibraryExW's AS_DATAFILE/AS_IMAGE_RESOURCE map the
   file as an image without loading it (handles tagged 1/2 in their low
   bits; FreeLibrary unmaps them).
+- **A signed target**: LoadLibraryExW's REQUIRE_SIGNED_TARGET is taken
+  beside the search flags and the DLL loads, as a signed image does on
+  Windows (measured: an unsigned one is refused there with
+  ERROR_INVALID_IMAGE_HASH). gala's loader verifies no signature, so an
+  unsigned image loads here too, and the load leaves a row naming the
+  library whose signature nothing checked -- a requirement taken without
+  being met, to be met by the Authenticode path wintrust already has
+  (`kernel32_sys_test`, ROADMAP OF). Every row a load leaves names the
+  library it was asked for, which is what a program stopped by one needs.
 - **GetProcAddress** with a null module searches the executable; an
-  export resolving into a `.gstub` section counts as absent ("Gaps are
-  never silent").
+  export resolving into a `.gstub` section counts as absent, leaving a
+  `stub refused` row that says the name is exported and unwritten
+  ("Gaps are never silent", "Exported but not implemented yet").
 - **Static TLS** (`tls.rs`): each image with a TLS directory gets an
   index at load; each thread has an array at
   TEB.ThreadLocalStoragePointer with a block per image (the template,
@@ -4291,22 +4420,46 @@ ntdll imports.
     `<dir>\<name>\`, for the application directory, then the root
     manifest's), its version exactly the one asked; else, with
     Microsoft's public key token (6595b64144ccf1df: Common-Controls,
-    GdiPlus, ...), a system assembly with that identity and no files
-    (its manifest path `%SystemRoot%\WinSxS\Manifests\<directory>.manifest`;
-    gala provides those DLLs itself); else ERROR_SXS_CANT_GEN_ACTCTX
+    GdiPlus, ...), a system assembly with that identity, the
+    manifest path Windows would have for it
+    (`%SystemRoot%\WinSxS\Manifests\<directory>.manifest`, a file gala
+    does not have) and the files that manifest declares on Windows.
+    Those files are a table (`manifest.rs`'s `SYSTEM_FILES`) because
+    gala provides the DLLs itself: `comctl32.dll` for Common-Controls
+    and `GdiPlus.dll` for GdiPlus, as the host's WinSxS manifests
+    declare them. A program reads them out of the sections like any
+    other file -- a DLL redirection lookup of `comctl32.dll` is what
+    one makes before it registers a window class of that assembly's --
+    and a dependency the table has no row for leaves
+    `CreateActCtxW: no files for <name>` in the ledger ("unsupported"),
+    since its sections then hold nothing. Two limits: Windows binds
+    such a dependency to the version it has installed (Common-Controls
+    6.0.0.0 to 6.0.26100.9818 on the pinned build) and brings that
+    assembly's own dependencies with it (its optional resources
+    assembly, whose one file is `comctl32.dll.mui`), where gala keeps
+    the identity the manifest asked for and has no manifest to read
+    further dependencies out of; and Windows' Common-Controls manifest
+    declares 29 window classes, which the table does not carry because
+    nothing in gala would resolve a versioned class name yet (ROADMAP
+    item OF). Else ERROR_SXS_CANT_GEN_ACTCTX
     with `CreateActCtxW: no assembly <name>` in the ledger, unless
     optional="yes" or allowDelayedBinding="true".
   - Sections (`sections.rs`, Windows' undocumented layouts as Wine's
-    tests check them): DLL redirection (every file; 20-byte records,
-    PATH_OMITS_ASSEMBLY_ROOT), window classes (`<version>!<class>`
+    tests check them): DLL redirection (every file; a 20-byte record,
+    PATH_OMITS_ASSEMBLY_ROOT without a `loadFrom` path, else that
+    path's entry and its text behind the record and inside its length,
+    kept as the manifest wrote it and unexpanded, with
+    PATH_INCLUDES_BASE_NAME unless it ends in a backslash and
+    PATH_EXPAND when it holds a variable), window classes
+    (`<version>!<class>`
     unless versioned="no", the module after it), COM servers (120-byte
     records indexed by CLSID and by a generated alias GUID) and ProgIDs
     (each pointing to its class's alias in the section's global area).
     Keys are found by RtlHashUnicodeString's X65599 hash of the
     upper-cased key, then compared case-insensitively. typelib,
-    comInterface(External)ProxyStub, clrClass/clrSurrogate,
-    activatableClass and loadFrom are read but build no section yet
-    (recorded at creation, and when such a section is searched).
+    comInterface(External)ProxyStub, clrClass/clrSurrogate and
+    activatableClass are read but build no section yet (recorded at
+    creation, and when such a section is searched).
   - The process default context is the executable's RT_MANIFEST 1, else
     `<exe>.manifest`, made on first use and never freed; a refused one
     is recorded (`process default activation context refused`) and the
@@ -4376,8 +4529,9 @@ ntdll imports.
   memory (ERROR_SUCCESS, never ERROR_BUSY); other memory is refused and
   recorded. SetThreadIdealProcessor(Ex) is the kernel's
   ThreadIdealProcessor ("Threads"); WinExec is CreateProcessA with the
-  show state, waiting for input idle only when user32 is loaded and has
-  WaitForInputIdle (gala's has not yet). OpenFile (`ansi.rs`) is
+  show state, waiting for input idle when user32 is loaded and has
+  WaitForInputIdle, which it now does ("Windows across processes: input
+  idleness"). OpenFile (`ansi.rs`) is
   CreateFileA under the style bits, and fills the OFSTRUCT whether it
   opens the file or not: the structure's own size, a fixed disk, the full
   path in upper case and, when the open failed, the last error in
@@ -4728,17 +4882,204 @@ definition for both layouts, "Plan: WOW64").
   starts no service processes yet).
 - **Registry**: "Registry". **LSA policy and virtual accounts**
   (`policy.rs`): "Accounts and logon".
-- **ETW** (`etw.rs`): providers register, but no trace session exists,
-  so no provider is ever enabled and events go nowhere, successfully (as
-  on Windows with no listener; not recorded). Classic (MOF) providers:
-  RegisterTraceGuidsW returns a handle and never calls back;
-  GetTraceLoggerHandle, GetTraceEnableFlags/Level and TraceEvent fail
-  with ERROR_INVALID_HANDLE, as for a provider no session enabled.
+- **ETW, the provider side** (`etw.rs`): a REGHANDLE is one of those
+  registrations and not a number: EventRegister takes a block holding
+  the provider's GUID, its enable callback and context and whether its
+  traits are set, EventUnregister gives the block back, and a handle no
+  live registration holds -- an unregistered one, or a value a program
+  invented -- is answered ERROR_INVALID_HANDLE rather than
+  dereferenced (a block is never freed, and an unregistered one is
+  reused only by a registration of the same provider, so a stale
+  handle reaches that provider or nothing at all, never a block that
+  became something else -- which is what lets a write read the list
+  with no lock, below). The answers are
+  Windows' own, measured function by function on the pinned build: the
+  four write forms (EventWrite, EventWriteTransfer, EventWriteEx,
+  EventWriteString) succeed on a live registration and validate the
+  descriptor before the handle, so a null descriptor is
+  ERROR_INVALID_PARAMETER whatever the handle is; EventEnabled and
+  EventProviderEnabled answer FALSE for a handle no live registration
+  has, having no error to give, and otherwise whatever the running
+  sessions admit; EventSetInformation validates the
+  information class before the handle (only EventProviderSetTraits
+  reaches the registration, classes 1 and 5 are ERROR_NOT_SUPPORTED
+  and the rest ERROR_INVALID_PARAMETER) and a provider's traits are
+  set once, a second attempt ERROR_GEN_FAILURE. Windows caps how many
+  providers a process registers nowhere one can reach (1200 in a row
+  all succeeded), which is why registrations are a list and not a
+  table. A provider no session enabled is not enabled, which is the
+  usual case and what Windows does with no listener: its events go
+  nowhere, successfully. What a program registered, and the name its
+  traits give it, is recorded (OBSERVABILITY "Missing-features
+  ledger"): a provider no session enabled writes nothing at all,
+  TraceLogging building an event's payload only once the enable
+  callback says a session wants it, so the registrations are the whole
+  of what a program's telemetry leaves behind until a session asks for
+  it.
+- **ETW, the session side** (`trace.rs`): StartTraceW, EnableTraceEx2
+  and ControlTraceW, so that a program's own trace session is a
+  session -- which is what makes it build its events at all. What gala
+  has is the private in-process session (EVENT_TRACE_PRIVATE_LOGGER_MODE
+  | EVENT_TRACE_PRIVATE_IN_PROC | EVENT_TRACE_BUFFERING_MODE): the one
+  kind a program starts without administrator rights, keeping its
+  events in memory, needing no file. A session that asks for a log file
+  is ERROR_NOT_SUPPORTED and a system-wide one ERROR_ACCESS_DENIED --
+  what a standard user is told -- each with a ledger row, rather than a
+  session that quietly drops what is written to it. The enablement
+  contract is Windows' own, measured as a standard user against a
+  private session of the probe's own and checked on both systems by
+  `user/etw_test`: a provider's demands are the union of every running
+  session's (the highest level, the keywords of all of them together),
+  an event is in reach when its level is 0 or at most that level and
+  its keyword is 0 or overlaps MatchAnyKeyword and holds every bit of
+  MatchAllKeyword, and a session that asks for keyword 0 means every
+  keyword and is reported as MatchAnyKeyword ~0 (level 0 does not
+  bypass the keyword test, which was the assumption the measurement
+  corrected). A provider learns its demands in its enable callback and
+  nowhere else: at an EnableTraceEx2, at a registration made while a
+  session already enables it, at a capture-state request (IsEnabled 2,
+  level 255, every keyword, which changes nothing), at the disable
+  (zeros) and once per provider at the session's stop -- and never at
+  EventUnregister. The callback gets the context the registration was
+  made with and, for a private session, a source id of all zeros, and
+  runs with no lock held, because it is the program's own code and may
+  register a provider of its own. An event in reach is kept in the
+  session's buffers as its provider, descriptor and payload bytes
+  (nothing in gala consumes a buffering session's events; what reads
+  an event is the session gala starts, below); one that does not fit
+  counts towards the EventsLost a query reports, and a write waits for
+  nothing ("ETW, what a write may not wait for"). Two answers are gala's
+  reading where Windows is not measured: what MatchAllKeyword means
+  when several sessions ask for one (a session that demands no
+  particular bits frees the provider of the other's demand), and how
+  much room ControlTraceW wants in the block the session's names go
+  back into (gala asks only that they fit, where Windows wants more:
+  a block sized exactly to the structure plus the names is
+  ERROR_MORE_DATA on the pinned build). A flush has nowhere to flush
+  to (ERROR_FILE_NOT_FOUND, Windows' own answer for a buffering
+  session), a stopped session's handle is still taken by
+  EnableTraceEx2 and enables nothing, and ControlTraceW on it is
+  ERROR_WMI_INSTANCE_NOT_FOUND.
+  Classic (MOF) providers, which no gala session enables (EnableTrace
+  is the call that would, and it is unimplemented):
+  RegisterTraceGuidsW returns a handle and never calls back; GetTraceEnableFlags/Level and TraceEvent fail with
+  ERROR_INVALID_HANDLE, as for a provider no session enabled, and
+  GetTraceLoggerHandle fails ERROR_INVALID_PARAMETER with no buffer
+  and ERROR_BAD_LENGTH with a buffer that is no session's (Windows'
+  own two answers).
+- **ETW, what a write may not wait for** (`etw.rs`, `trace.rs`):
+  nothing a program's write path reaches takes a lock. A write walks
+  the provider list, the session list and the enable list lock-free and
+  makes its two `GalaEtw` calls with nothing held, and so do
+  EventEnabled and the enable a registration finds. That is not a
+  performance choice: Office suspends its own threads to walk their
+  stacks while the process is tracing, so a lock on this path is one a
+  stopped thread can be holding, and every other writer then spins for
+  good -- silently, which is the part that costs the most. gala's
+  advapi32 took three such locks per event, and Word's main thread sat
+  in one of them. `user/etwlock_test` is that shape as a test: 4000
+  events written while another thread is suspended inside the write
+  path, which the pinned Windows build does in 16-78 ms, and gala in a
+  120-second deadlock before this and 170 ms after (scenarios
+  `etwlock_test` and `etwlock_armed`, the second with `etw=*` so that
+  every event is a system call and the suspension lands inside one).
+
+  What makes reading without a lock sound is that the three lists are
+  append-only and never freed, and that a block's identity is written
+  before it is published and never changed after: its GUID and its
+  `next`, with `live` stored last (Release) and loaded first
+  (Acquire), and a dead block reused only by a registration of the
+  same provider or an enable of the same provider. Every other field a
+  reader can see is atomic. *Changing* a list is still done under a
+  lock (`user/gala_lock`), which no write waits for and which, after a
+  second of waiting, records a `waited` row naming the lock and
+  whether another thread holds it rather than spinning without saying
+  so (OBSERVABILITY "Missing-features ledger").
+
+  A session's buffer is the one deliberate cost: it is never freed.
+  ControlTraceW's stop unpublishes it and leaves it, because a
+  lock-free writer may be copying into it at that moment and there is
+  no point at which the last of them is known to be out of it without
+  putting the wait back. The leak is bounded per process -- 256 MiB of
+  trace buffers, past which StartTraceW fails with a row naming the
+  capacity it wanted -- and that is the trade taken: a bounded leak
+  for a write path a suspended thread cannot stop. Room in the buffer
+  is reserved with a compare-exchange on its write offset, so writers
+  do not serialise on each other either, and an event that does not
+  fit counts towards EventsLost.
+
+  One thing a reader may see, which Windows' reader may see too: a
+  write that lands on a concurrent EnableTraceEx2 can read the level
+  from one side of the change and the keywords from the other. A
+  provider's demands are not atomic across a session's change on
+  Windows either, and nothing beyond that one event's reach depends on
+  it.
+- **The session gala starts** (`etw=`; `trace.rs` and the kernel's
+  `nt::etw`, OBSERVABILITY "A session gala starts"): a run can ask for
+  a program's telemetry without the program asking for it, which is
+  what makes a program that starts no session of its own build its
+  events at all. advapi32 asks the kernel once, at the first
+  EventRegister of the process (`GalaEtw` op 0), and what comes back is
+  a session in the same list as the program's own -- a registration is
+  the only moment a provider learns anything, so the enable is made
+  there and the callback that follows is the one a session the program
+  started would have fired. The program is never told of it: the
+  session has no name, so a lookup by name (which never matches an
+  empty one) cannot find it, and its handle is never handed out, so it
+  can be neither queried nor stopped. It keeps no buffers either --
+  each event in reach goes to the kernel as it is written (`GalaEtw`
+  op 1) and is one `etw:` line. What goes over is the provider id, the
+  event descriptor as the program built it, the whole payload's length,
+  and then the event in three pieces: the provider's metadata, the
+  event's, and the values. Three and not one buffer, because the first
+  two are what make the third readable -- TraceLogging marks them as
+  descriptors of their own (types 2 and 1), and they hold the names of
+  the event and of every field in it, which the kernel's
+  `etw::tracelogging` reads. An event with neither is a manifest
+  provider's, whose names are in no part of it, and the record says
+  that rather than leaving the kernel to guess from the bytes -- the
+  line for one is its size and the text its bytes carried
+  (`etw::strings`), a message, path or reason being the part of an
+  event nobody needs a manifest to read; one longer than a record
+  holds is cut, and says that too, so that a line cut to fit is never
+  read as an event that ended. The kernel answers
+  that write STATUS_NO_MORE_ENTRIES once the run's event budget is
+  spent, and advapi32 then tells every provider the session asked for
+  that it is gone, by the path a ControlTraceW stop uses: a program
+  whose events nobody reads any more should not go on building
+  payloads for them. A provider is matched by id; a name in `etw=` is
+  hashed to one the way Windows hashes a TraceLogging provider's name
+  (SHA-1 over a fixed signature and the uppercased name in UTF-16BE,
+  truncated to sixteen bytes with the version nibble set to 5 --
+  `TraceLoggingProvider.h` gives the algorithm and an example, which
+  `nt::etw::name_guid`'s host test checks against). `etw=*` asks for
+  every provider the program registers, which is one enable per
+  registration and so needs nothing of the union rule above. A run
+  may also spend the session on one program: `etw_from=<text>` is
+  answered in the ask itself (op 0), and a process whose name does not
+  have the text in it is refused there exactly as one with no session
+  at all is -- so its TraceLogging builds no payload either, and a
+  service's chatter never reaches the budget instead of being dropped
+  once it has been counted.
 - **Performance counters** (`perf.rs`): the PerfLib V2 provider functions
   keep providers, counter-set templates and instances
   (PERF_COUNTERSET_INSTANCE, the data block at the counters' offsets, the
   name) in memory; values are updated atomically; nothing reads them (no
   counter consumers).
+- **The credential store** (`cred.rs`; `credman_test`): gala has none, and
+  CredEnumerateW answers as a machine with no credentials does. It
+  validates first, as Windows does: an unknown flag bit is
+  ERROR_INVALID_PARAMETER and beats the known one,
+  CRED_ENUMERATE_ALL_CREDENTIALS (0x1) with a filter is
+  ERROR_INVALID_FLAGS, and an empty filter is not a missing one. Then
+  FALSE with ERROR_NOT_FOUND, Count 0 and Credentials NULL -- both out
+  parameters are written, as Windows writes them. One deliberate
+  difference: Windows faults inside advapi32 on a NULL Count or
+  Credentials, where gala refuses with ERROR_INVALID_PARAMETER and a row
+  (a test that asserts a fault is a test that crashes). CredFree frees
+  nothing, since nothing was handed out, and records a buffer it is
+  given. CredReadW, CredWriteW and CredDeleteW are still in
+  `unimplemented_exports!` (ROADMAP OF).
 
 ### Cryptography: bcrypt, ncrypt, crypt32
 
@@ -5240,7 +5581,7 @@ also holds the LSA functions ("Accounts and logon").
 ### COM: ole32 and oleaut32
 
 What CoreCLR imports, and what UI Automation needs (`com_test`,
-`ole32_test`, `oleaut32_test`).
+`ole32_test`, `oleaut32_test`, `moniker_test`).
 
 - **ole32**: apartments per thread behind TEB.ReservedForOle (MTA/STA
   with reference counts, initialize spies, the error object). Invariant:
@@ -5266,17 +5607,308 @@ What CoreCLR imports, and what UI Automation needs (`com_test`,
   GlobalReAlloc, so a fixed block moves and the stream's handle changes;
   clones share the block and its size with positions of their own; the
   block is freed with the last stream when asked; positions are 32-bit,
-  Seek past them STG_E_SEEKERROR), CoFileTimeNow, CoGetCurrentProcess (a
+  Seek past them STG_E_SEEKERROR; a block freed under the stream keeps
+  the handle and size the stream cached, and every call that touches the
+  memory faults -- STG_E_READFAULT and STG_E_WRITEFAULT, where SetSize
+  and a write past the cached end are E_OUTOFMEMORY, failing in
+  GlobalReAlloc before any memory is touched -- and a read that fails
+  leaves a count of 0 behind), CoFileTimeNow (the system time truncated
+  to whole milliseconds, a SYSTEMTIME's resolution, so it can be a
+  millisecond behind a GetSystemTimeAsFileTime taken just before it),
+  CoGetCurrentProcess (a
   per-thread number from a count, never reused), a server process's
   reference count (CoAddRefServerProcess/CoReleaseServerProcess: the
-  new count; at 0 the class objects are suspended, as
-  CoSuspendClassObjects does until CoResumeClassObjects; with no local
-  servers nothing is refused while suspended), an aggregatable
+  new count, and nothing more -- the suspension the documentation pairs
+  with it is the service control manager's, and measured on Windows a
+  count reaching 0 leaves this process's own class objects serving),
+  an aggregatable
   free-threaded marshaler whose IMarshal methods are E_NOTIMPL, and
   CoWaitForMultipleHandles (no message pumping). In-process classes
   registered under HKCR\CLSID are created from their DLLs ("UI
   Automation"); ProgIDs and out-of-process servers fail as unregistered
   (recorded).
+- **Activation filters** (`class.rs`): the process's IActivationFilter,
+  which Office's shared code registers early (Word's MSO.DLL delay-loads
+  CoRegisterActivationFilter), has its say on every activation before
+  anything is looked up -- CoGetClassObject as well as CoCreateInstance,
+  and before the context is read, as on Windows, where a filter is
+  consulted even for the contexts gala does not support. It may refuse
+  the class (the activation is then E_ACCESSDENIED whatever the filter
+  returned, recorded) or name another, which is activated instead and
+  put to the filter in turn until it leaves the replacement at GUID_NULL
+  or names the class it was asked about. The filter belongs to the
+  process, not to an apartment: it registers before any CoInitializeEx
+  and outlives CoUninitialize, nothing asks it for an interface or holds
+  a reference on it, the first one registered wins (the same pointer
+  again S_OK, a different one CO_E_NOT_SUPPORTED) and a NULL filter is
+  E_INVALIDARG and unregisters nothing. Limit, gala's and not Windows's,
+  where the chain is unbounded: a filter that keeps naming new classes
+  is stopped after eight replacements and the row recorded.
+- **The class objects a process answers for** (`class.rs`):
+  CoRegisterClassObject puts a class object in a table of up to 128
+  (gala's limit, not Windows's: one past it is E_OUTOFMEMORY with the
+  row `ole32.dll!CoRegisterClassObject(no room for another)`), which
+  CoGetClassObject reads before the registry -- so a program that
+  registers its own class is handed its own object back, which is how
+  Word loads what it saved. Measured on Windows (`ole32_test`), where
+  the documentation says little of it: the registration takes one
+  reference and gives it back when revoked, while an activation leaves
+  the count where it found it; the class object is asked for the
+  caller's own IID, and one it does not have is E_NOINTERFACE with a
+  NULL pointer; the same class may be registered twice and the newest
+  serves, the older serving again when the newer is revoked; a
+  registration beats the registry. An apartment owns a registration:
+  every thread of the MTA (the implicit one included) shares one, a
+  single-threaded apartment has its own and sees nothing of another's,
+  and CoUninitialize's last reference takes the apartment's
+  registrations with it. REGCLS_SINGLEUSE serves one activation and
+  then holds its reference without serving; REGCLS_SUSPENDED registers,
+  with a key of its own, and never serves. The refusals, in the order
+  Windows makes them: a NULL CLSID or key is E_INVALIDARG; no apartment
+  at all is CO_E_NOTINITIALIZED with the caller's key untouched; a flag
+  outside REGCLS, or no class object, is E_INVALIDARG with the key
+  zeroed. CoRevokeClassObject is S_OK for a key that was revoked
+  already or was never one. Invariant: a registration is read by an
+  activation that names an in-process context and by no other, whatever
+  context the registration itself named (measured both ways round), so
+  the table needs no context of its own -- a local activation goes to
+  the service control manager, which gala has none of, and a class
+  object registered for out-of-process use alone is recorded and then
+  registered like any other. CoSuspendClassObjects suspends the
+  registrations and nothing lifts it: CoResumeClassObjects is
+  CO_E_RESUME_NOT_A_SERVER (0x800706c6) in a process the service
+  control manager did not start as a server, which is every process
+  here, measured in every state an apartment can be in. Keys only rise,
+  so a stale key names nothing. The table is a `gala_lock::Lock`, and
+  nothing is held across a call into a program's code: the reference an
+  activation takes is taken outside the lock, and a borrow count on the
+  registration keeps the object alive until it has (a revoke meanwhile
+  puts the registration out of reach and leaves its reference for the
+  borrow to give back).
+- **Objects in streams and storages** (`persist.rs`): a persisted
+  object is its
+  class id and then whatever the object writes. WriteClassStm writes
+  the CLSID's sixteen bytes as they sit in memory, at the stream's
+  position; ReadClassStm zeroes the caller's CLSID first, so a stream
+  with less than sixteen bytes left is STG_E_READFAULT with it left
+  zeroed and the stream after what there was. OleSaveToStream makes two
+  calls on the object and no others -- GetClassID, then Save with
+  fClearDirty TRUE, which sees the stream after the class id -- with no
+  IsDirty, no GetSizeMax, no QueryInterface and no reference held;
+  GetClassID refusing is that error with nothing written, Save refusing
+  that error with the class id left in the stream, and CLSID_NULL is
+  saved like any other. OleLoadFromStream makes four: the class object
+  is asked for the caller's own interface, that object for
+  IPersistStream, Load is given the stream after the class id, and the
+  caller's interface is asked for once more -- that last reference is
+  the caller's, the two of ours go back. An empty stream is
+  STG_E_READFAULT, a class that is not registered REGDB_E_CLASSNOTREG,
+  one with no IPersistStream E_NOINTERFACE
+  (`ole32.dll!OleLoadFromStream(no IPersistStream)`), and Load refusing
+  is its own error with the object released and the caller's pointer
+  zeroed (all measured, `ole32_test`). A moniker's own Save and Load are
+  not there (`moniker.rs`), so persisting one through these is recorded
+  and fails.
+
+  OleLoad does the same for a storage, and in that order (measured,
+  `oleload_test`): the caller's pointer is zeroed, then
+  IStorage::Stat(STATFLAG_NONAME) for the class the storage was saved
+  with -- the only call made before anything is activated -- then the
+  class activated for the caller's own interface, then
+  IPersistStorage::Load given that same storage. A NULL output pointer
+  is E_INVALIDARG before the Stat (not E_POINTER, where
+  OleLoadFromStream's is), a NULL riid E_INVALIDARG after it, and
+  CLSID_NULL in the storage REGDB_E_CLASSNOTREG with nothing opened.
+  A client site turns the call into an activation as well: with one,
+  the object must have IOleObject (refusing it is E_NOINTERFACE for
+  the whole call, where the same object without a site loads), it is
+  asked for its OLEMISC bits for DVASPECT_CONTENT -- a refusal there
+  is no error and the bits such a call wrote are not read -- and it is
+  given the site before the load when it asked for
+  OLEMISC_SETCLIENTSITEFIRST and after it otherwise; a SetClientSite
+  that refuses ends the call in either order, the loaded object let
+  go. Last of all an object with IOleLink is asked to BindIfRunning
+  and what it answers is ignored. The caller is left holding one
+  reference to its own interface, the storage's and the site's counts
+  are as they were, and nothing is cached: two OleLoads of one storage
+  make two objects. Every refusal leaves the caller's pointer NULL.
+
+  **Limit:** a class nobody registered is REGDB_E_CLASSNOTREG
+  (`ole32.dll!OleLoad(no default handler for the class)`). Windows
+  does not stop there: ole32 puts its own default handler in the
+  class's place, reads the storage's 'Ole', 'CompObj' and 'OlePres000'
+  streams and hands back an object with the cached presentation,
+  answering IOleObject, IPersistStorage, IDataObject, IViewObject2,
+  IOleCache2, IRunnableObject and IMarshal with the storage's class
+  id and REGDB_E_CLASSNOTREG from GetMiscStatus. gala has no default
+  handler, so a document whose embedded objects are not registered
+  loses them rather than showing their last picture; the row names
+  the class that went unanswered (ROADMAP OF).
+- **The standard link object** (`link.rs`, `olelink_test`, measured
+  against Windows 11): OleCreateLinkEx and OleCreateLink make the
+  object a container holds for a source it does not own, which is what
+  Word asks for after OleLoad. The arguments are refused in one pass
+  before anything is called: a NULL output pointer, moniker or storage,
+  a renderopt outside 0..3, OLERENDER_FORMAT without a format, the
+  format and advise-flag arrays required exactly when `cFormats` is
+  non-zero and refused when it is zero, an advise sink with anything
+  but OLERENDER_FORMAT, and OLERENDER_DRAW with a format as
+  DV_E_CLIPFORMAT rather than E_INVALIDARG (`rgdwConnection` is never
+  required and never refused). A NULL `riid` is E_INVALIDARG too, but
+  only after the bind -- the one argument check that costs the caller a
+  call. Then, in this order: the source is bound for IDataObject, whose
+  failure OLERENDER_NONE ignores and the other three turn into
+  OLE_E_CANT_BINDTOSOURCE; the object is made and asked for the
+  caller's interface, one it cannot give being E_NOINTERFACE with the
+  storage never touched; the storage is marked with CLSID_StdOleLink,
+  the one storage call whose refusal is fatal, its error the caller's
+  with nothing retained; Stat and OpenStream('CompObj') are made and
+  their answers ignored, the second whatever the first said; the client
+  site is asked for the container's moniker; and the source is asked
+  whether it is running. Nothing is written at create time and the
+  source moniker is never saved. The object holds one reference on the
+  moniker, one on the site and two on the storage -- its own and its
+  cache's -- and lets all of them go with itself; nothing is cached, so
+  two links on one storage are two objects. OleCreateLink is the same
+  call with the three argument slots left out.
+
+  The object is CLSID_StdOleLink and answers IUnknown, IOleObject,
+  IOleLink, IPersistStorage, IPersist, IDataObject, IViewObject,
+  IViewObject2, IOleCache, IOleCache2 and IRunnableObject; it refuses
+  IPersistStream, IMarshal, IOleWindow, IExternalConnection,
+  IStdMarshalInfo, IOleCacheControl and IClassFactory cleanly, with the
+  caller's pointer zeroed. An unbound link leans on three errors, and
+  which of them a method gives is its contract: MK_E_UNAVAILABLE for
+  anything that would have to bind (BindToSource, Update, IsUpToDate,
+  Run, DoVerb), OLE_E_NOTRUNNING for anything that would have to ask
+  the source for data (InitFromData, GetClipboardData, every
+  IDataObject getter, UpdateCache), and REGDB_E_CLASSNOTREG for
+  anything that would have to read the source's registration
+  (GetUserType, EnumVerbs, EnumFormatEtc, and GetMiscStatus, which
+  writes 0x50 all the same). What works without a source is the link's
+  own: the update option (OLEUPDATE_ALWAYS until set, and only ALWAYS
+  or ONCALL taken), the source moniker and its display name (fetched
+  from the moniker when asked, and set by parsing a name, so a file
+  that is not there is MK_E_CANTOPENFILE), the client site, the three
+  advise holders -- IOleObject::Advise, IDataObject::DAdvise and
+  IOleCache::Cache, each numbering its connections from one -- and the
+  view advise, which is read back whole. Two refusals differ in the
+  caller's pointer rather than the HRESULT, and both are measured:
+  IOleObject::GetExtent zeroes the size it refuses where
+  IViewObject2::GetExtent leaves it alone, and IOleObject::EnumAdvise
+  is E_FAIL with the pointer untouched before the first Advise has made
+  the holder and E_NOTIMPL with it zeroed once there is one.
+
+  IPersistStorage::Save writes one stream, 'Ole', of 96 + L bytes
+  around the L bytes the source moniker's own Save writes, and destroys
+  'OlePres000' after it; it asks the client site for the container's
+  moniker three times on the way, which is where a relative source
+  would come from, and leaves both moniker streams in the head empty
+  when the site has none. The layout is the OLEStream of MS-OLEDS, and
+  two fields are worth naming because the obvious reading is wrong:
+  `AbsoluteSourceMonikerStreamSize` counts itself, so it is 20 + L and
+  not 16 + L, and a moniker whose Save refuses leaves the stream
+  truncated at 44 bytes with that field still zero and returns the
+  moniker's error. A saved link stays dirty until SaveCompleted.
+
+  **Limit:** there is no cached presentation. A link whose source
+  binds, a Draw, a GetColorSet, an InitCache or an IOleCache::SetData
+  is past this module and records its own row
+  (`ole32.dll!IViewObject::Draw(no cached presentation)` and its
+  neighbours) rather than answering with a lie; a holder past eight
+  sinks is E_OUTOFMEMORY with a row where Windows has no limit; and the
+  two enumerators the link answers S_OK for, EnumDAdvise and EnumCache,
+  list nothing, which is right while they are empty and a row when they
+  are not (ROADMAP OF).
+- **Monikers and the running object table** (`moniker.rs`,
+  `moniker_test`, measured against Windows 11): a moniker here is its
+  kind and its display name, and every operation is on that name, which
+  is what programs do with monikers outside binding -- parse a name,
+  join two, ask whether an object is running under one, put one in the
+  table. Word's Mso20win32client.dll delay-loads MkParseDisplayName, and
+  an absent delay-load export raises an exception no handler takes.
+  MkParseDisplayName takes a path to a file that exists (a file moniker,
+  the whole name eaten) and `clsid:<guid>:` (a class moniker), and
+  refuses the rest as Windows does: MK_E_CANTOPENFILE for a file that is
+  not there and for a directory, MK_E_SYNTAX for a bare word, a URL or a
+  path on a drive this machine has not got, E_NOINTERFACE for a
+  `@ProgID`, E_INVALIDARG for a NULL argument or an empty name. A
+  drive-shaped name is a path only while that drive is mounted
+  (`drive_is_there`), which is what tells those two refusals apart: with
+  no `H:` drive, `H:\x`, `H:/x`, `H:x` and `H:` are all MK_E_SYNTAX,
+  where `C:\nosuchdir\x` is MK_E_CANTOPENFILE. The error
+  GetFileAttributesW leaves behind plays no part in it -- both of those
+  are ERROR_PATH_NOT_FOUND, and a name with a character no file may
+  carry is ERROR_INVALID_NAME and still MK_E_CANTOPENFILE. A name
+  beginning with two separators names no drive and is a path whatever
+  follows, `\\?\H:\x` included. Absoluteness in a composite is the
+  shape alone, so an unmounted drive on the right of a ComposeWith is
+  MK_E_SYNTAX there like any other absolute path. Three answers are Windows' and not the documentation's,
+  and programs depend on them: a file followed by an extension that
+  cannot be parsed is MK_E_INVALIDEXTENSION with the file part eaten
+  *and* the file's moniker handed back -- a failure that still gives the
+  caller an object; IMoniker::ParseDisplayName refusing the same
+  extension does not write the count at all, where MkParseDisplayName
+  writes 0 for every refusal of its own; and composing anything with an
+  anti moniker is S_OK with a NULL moniker, so S_OK does not promise
+  one. Names compare and hash without regard to case, so a moniker
+  reaches its table entry whatever case it was written in; a file and an
+  item compose into a generic composite whose name is the two joined.
+  Two file monikers make no composite at all: the right-hand path merges
+  into the left as one file moniker, each of its leading `..` taking a
+  component of the left and leaving the separator behind it (`C:\a\b.txt`
+  and `..\up.txt` make `C:\a\up.txt`), a leading `.` before a separator
+  dropped, everything else appended as written, and MK_E_SYNTAX for a
+  climb past the drive or the UNC share, for an absolute right-hand path
+  and for an empty left one. That merge is no composite, so it happens
+  even when the caller says it will not take one, where an item on the
+  right is MK_E_NEEDGENERIC. CreateGenericComposite asks the left
+  moniker's own ComposeWith with a composite *refused* and joins the two
+  names itself when it answers MK_E_NEEDGENERIC, which is what lets a
+  moniker from another DLL -- urlmon's URL moniker -- leave the
+  composite to ole32 without ole32 calling back into its own
+  ComposeWith; a NULL on either side hands back the other moniker with
+  a reference of its own.
+  Inverse of a file or an item is an anti moniker (whose hash is
+  Windows' 0x80000001, which programs test for); CommonPrefixWith of two
+  paths is their shared directory with its separator still on, and of a
+  moniker with itself MK_S_US; RelativePathTo steps out of the source's
+  own last component before descending, so two files in one directory
+  are `..\<name>` apart. The running object table is one object for the
+  process, handed out by GetRunningObjectTable and by
+  IBindCtx::GetRunningObjectTable alike; it holds a reference on each
+  registered object and moniker, gives a second registration of one name
+  its own key and MK_S_MONIKERALREADYREGISTERED (a success), finds
+  entries by the moniker's value and not its pointer, and after a revoke
+  answers S_FALSE, MK_E_UNAVAILABLE and E_INVALIDARG for the key again.
+  Like the class table it is a `gala_lock::Lock` with nothing held
+  across a call into a program's code: a moniker's display name is asked
+  for before the lock is taken, references are taken and given back
+  outside it, and a borrow on the entry keeps it alive in between. That
+  borrow is a value with a Drop rather than a call to remember, because
+  a forgotten one leaves a revoked entry out of reach with its
+  references still held -- the object then lives for ever and nothing
+  says why. Limits, each with a ledger row where a program meets it:
+  binding is not implemented (a file moniker whose file is absent is
+  MK_E_CANTOPENFILE and BindToStorage is E_NOINTERFACE, both as
+  measured; binding a file that is there would need the file's class,
+  which gala does not register), Reduce, Load, Save,
+  IROTData::GetComparisonData and a composite's Enum are recorded and
+  fail, the table is this process's where Windows keeps one per logon
+  session in RPCSS, GetSizeMax and Hash are gala's own numbers (only
+  their consistency is promised), case folding is ASCII, names are at
+  most 320 characters and the table holds at most 64 entries. Two
+  divergences are named here rather than tested, because gala's answer
+  is the one it can give: a file moniker keeps the path exactly as
+  given, where Windows canonicalises a drive-rooted one as it makes it
+  (`C:/a/b.txt` becomes `C:\a\b.txt`) and resolves a drive-relative
+  `C:a\b` against the current directory; and composing a composite with
+  an anti moniker drops the composite's last component on Windows, where
+  a name that is one flat string has no last component to drop and the
+  whole thing annihilates. CreateFileMoniker, GetRunningObjectTable and
+  CreateGenericComposite do not check the caller's out pointer on
+  Windows -- they fault on a NULL one, measured -- and gala refuses it
+  with E_INVALIDARG or E_POINTER instead.
 - **Marshaling** (`marshal.rs`): gala has no proxies, so marshaling is
   within the process: the data for MSHCTX_INPROC/CROSSCTX is gala's own
   record (a magic, the MSHLFLAGS, the interface pointer, its IID), and
@@ -5290,6 +5922,25 @@ What CoreCLR imports, and what UI Automation needs (`com_test`,
   and RoGetAgileReference are built on it. CoRegisterMessageFilter keeps
   an STA's filter (CO_E_NOT_SUPPORTED elsewhere); with no calls between
   apartments it is never called.
+- **The OLE clipboard**: gala has a window station's clipboard ("The
+  clipboard") but no OLE one -- no process has handed ole32 an
+  IDataObject to publish -- so OleIsCurrentClipboard answers S_FALSE,
+  which is what Windows answers about any object that is not the current
+  one. Measured in every initialisation state, including none at all,
+  where the documented OLE_E_NOTRUNNING never came; the pointer is not
+  read, as on Windows, where `(IDataObject *)1` is answered rather than
+  faulted on (`ole32_test`). It matters that this one is an export and
+  not a stub: Word's OART.DLL delay-loads it, and a delay load that
+  resolves to nothing is not a recorded gap but an unhandled 0xc06d007f.
+  OleGetClipboard, OleSetClipboard and OleFlushClipboard open the
+  clipboard and stay unimplemented until they can be measured from a
+  desktop -- the window station the host probes run on refuses it
+  (OpenClipboard fails with ERROR_ACCESS_DENIED however often it is
+  retried), so what they answer there is the station's answer and not
+  the contract. Two edges did survive that, because the argument check
+  precedes the clipboard: OleGetClipboard(NULL) is E_INVALIDARG in every
+  state and OleSetClipboard(NULL) CO_E_NOTINITIALIZED without an
+  apartment.
 - **Windows Runtime** (`winrt.rs`, `roerror.rs`; `api-ms-win-core-winrt-*`
   and combase.dll's forwarders). HSTRINGs: the header is laid out as
   Windows lays it out (flags, length, two unused words, the text
@@ -5784,6 +6435,81 @@ built for x64 and x86.
   content not of the type) leaves, char's value and a failed typed
   load's parse error.
 
+### xmllite (XmlLite's reader)
+
+XmlLite's pull reader, `CreateXmlReader` and `IXmlReader`
+(`user/xmllite`, `xmllite_test`; ROADMAP OF). Word delay-loads
+`CreateXmlReader` and ends on 0xc06d007f without it; SQL Server LocalDB
+imports it and `CreateXmlWriter`. Built for x64, x86 and ARM64. The
+reader is `gala_xml`'s `Scan`, so it refuses what msxml6's DOM and
+webservices' reader refuse, in the same words.
+
+- **The reader**: `CreateXmlReader(IID_IXmlReader, &reader, NULL)`;
+  another interface is E_NOINTERFACE and an IMalloc passed is ignored
+  (gala allocates from the process heap), both recorded. A reader with
+  no input has node type None, is not at end of file and its ReadState
+  is **Closed**, measured, where the documentation says Initial;
+  ConformanceLevel is Document and DtdProcessing Prohibit. Its
+  references are its own (no IMalloc, no apartment); the last Release
+  frees it.
+- **The input**: `SetInput` asks the object for IStream and then
+  ISequentialStream (anything else is E_NOINTERFACE, recorded) and
+  reads it whole in 64 KiB calls until one gives nothing, which is what
+  Windows' reader does too -- measured: QueryInterface and Read, no
+  Seek, no AddRef or Release, so a program may hand it a stream that can
+  do no more. XmlLite reads the document as its caller pulls nodes;
+  gala's scanner works on the whole text, so the decoding error of
+  bytes that are not the encoding they are taken for comes out of
+  SetInput and not of a Read. `SetInput(NULL)` leaves the reader as
+  CreateXmlReader made it, and SetInput again starts it over.
+- **The nodes** (`reader.rs`): each Read hands out one node -- the XML
+  declaration (type 17, `version` and `encoding` its attributes), white
+  space (13), a comment (8), an element (1), text (3), a CDATA section
+  (4), a processing instruction (7) or an end tag (15) -- with its
+  depth, line and position, whether the element is empty, and its
+  qualified name, prefix, local name, namespace URI and value. Windows'
+  own answers, asserted node by node (`xmllite_test`, 659 checks, the
+  same transcript on Windows 11 and under gala): an empty element is
+  ONE node with IsEmptyElement set and no end tag; a start tag's depth
+  is its element's and an end tag's is its content's, one more; a node's
+  position is the column of its first character past the markup that
+  opens it, counted from 1 in characters; character data that is all
+  white space is Whitespace wherever it stands, inside the root element
+  as well as outside it; and an element's namespace declarations are
+  among its attributes, in `http://www.w3.org/2000/xmlns/`. Past the
+  root element Read is S_FALSE with node type None, IsEOF is true and
+  the ReadState EndOfFile.
+- **Attributes**: MoveToFirstAttribute, MoveToNextAttribute,
+  MoveToAttributeByName (local name and namespace URI; no namespace
+  asked for means the attributes in none) and MoveToElement, with the
+  getters answering for the attribute the reader has moved to. A
+  fragment is read when ConformanceLevel is set to Fragment before
+  SetInput (`gala_xml`'s `allow_fragment`): any number of root
+  elements, every other rule unchanged.
+- **A document that is not well formed** fails the Read that meets it,
+  with the code XmlLite answers for what the reader was looking for,
+  and leaves the reader in the Error ReadState, which every later Read
+  answers again. `gala_xml`'s `Reason` maps one-to-one onto XmlLite's
+  XmlError (`error_code`): 24 of them measured on Windows -- among them
+  WC_E_ELEMENTMATCH, WC_E_ROOTELEMENT, WC_E_CDSECT, WC_E_COMMENT,
+  WC_E_PI, WC_E_TEXTXMLDECL, WC_E_DTDPROHIBITED, NC_E_QNAMECHARACTER,
+  NC_E_UNDECLAREDPREFIX and NC_E_EMPTYURI -- while
+  SC_E_MAXELEMENTDEPTH (nesting past gala's 256) and MX_E_ENCODING are
+  named from the SDK's `xmllite.h` and not measured. The same table is
+  the test's (`xmllite_test`'s `BADS`), so a reason added belongs in
+  both. One document is refused one Read earlier than Windows refuses
+  it: text that ends inside a CDATA section is a CDATA node to
+  Windows, which fails the Read after it, and nothing to gala, which
+  hands out no node made of text that is not well formed. The test
+  carries both counts (`Bad::win`) rather than smoothing the
+  difference over.
+- **Limits**, each recorded when a program meets it: ReadValueChunk and
+  GetBaseUri are not implemented, a DTD is never parsed (DtdProcessing
+  stays Prohibit, XmlLite's own default), the attribute getters answer
+  with the position of the element's node since the scan keeps none per
+  attribute, and the writer (`CreateXmlWriter`) ends the process
+  (`gala_stubs`) so the ledger names it when something wants one.
+
 ### RPC: rpcrt4
 
 The RPC runtime for local RPC (`user/rpcrt4`, `rpc_test`): string
@@ -6022,12 +6748,82 @@ of their own, clients of it) is the yardstick.
   collections (so 0% busy until the kernel keeps processor times); other
   objects and counters are recorded and fail as on a machine without
   them; handles carry a generation (`pdh_test`; Chromium's CPU probe).
-  **setupapi**: device information sets over an empty device tree (no
-  Plug and Play manager): every class has no devices, so sets are valid
-  and empty, enumeration is ERROR_NO_MORE_ITEMS and opening a device or
-  interface is ERROR_NO_SUCH_DEVINST / ERROR_NO_SUCH_DEVICE_INTERFACE;
-  each SetupDiGetClassDevsW is recorded ("no device tree", the class's
-  first dword) (`setupapi_test`; Chromium's battery-level provider).
+  **setupapi**: device information sets over the Plug and Play device
+  tree the registry holds, which `user/gala_pnp` walks through advapi32
+  (whose HKEY is a key handle, so the DLL needs nothing of the kernel's
+  that a program could not reach itself): devices under
+  `SYSTEM\CurrentControlSet\Enum\<enumerator>\<hardware id>\<instance>`,
+  their interfaces under `Control\DeviceClasses\{class}` with a
+  `DeviceInstance` naming the device and a linked `#\Control` below
+  them, a device's own values in `Device Parameters` and its driver's
+  under `Control\Class\<Driver>`. A class no device is in still gives a
+  valid empty set, while the display's gives gala's monitor and its
+  adapter: SetupDiGetClassDevsW by device class or, with
+  DIGCF_DEVICEINTERFACE, by interface class, SetupDiEnumDeviceInfo,
+  SetupDiEnumDeviceInterfaces, SetupDiGetDeviceInterfaceDetailW (the
+  two-call size probe: the path's offset plus the path and its
+  terminator, as measured on Windows), SetupDiOpenDeviceInfoW,
+  SetupDiOpenDeviceInterfaceW, SetupDiOpenDevRegKey (DIREG_DEV is the
+  device's `Device Parameters`, DIREG_DRV its driver key) and
+  SetupDiCreateDeviceInfoList / SetupDiDestroyDeviceInfoList.
+  Enumeration past the last member is ERROR_NO_MORE_ITEMS, a device or
+  interface the tree does not have is ERROR_NO_SUCH_DEVINST /
+  ERROR_NO_SUCH_DEVICE_INTERFACE, a device property is ERROR_NOT_FOUND
+  (gala's devices have the registry's values and no property store),
+  and a class devs call that finds no device at all is recorded with
+  the class's first dword. Nothing is cached and nothing allocates:
+  every call walks the keys again, and a devnode id is counted over
+  every device in the tree so it does not depend on which set asked
+  (`setupapi_test`, `display_test`; Chromium's battery-level provider,
+  DXVK's `getMonitorEdid`).
+  **cfgmgr32** is the configuration manager's side of that same tree,
+  out of the same crate, as Windows' setupapi answers both through its
+  cfgmgr32: one tree and one devnode numbering, so a DEVINST from
+  either names the same device, the root taking 1 and the devices the
+  numbers above it as on Windows. The device lists
+  (CM_Get_Device_ID_List_SizeW and CM_Get_Device_ID_ListW, the
+  two-call size probe) honour the three filters the registry can
+  answer -- the class by its GUID text, the enumerator (an id's first
+  component, or any prefix of it ending at a backslash) and the
+  service (a device's `Service` value) -- and every device in gala's
+  tree is present, so CM_GETIDLIST_FILTER_PRESENT is the whole list.
+  CM_Locate_DevNodeW finds a device by its instance id (NULL or `""`
+  is the root, whose id is `HTREE\ROOT\0` and whose status is
+  started), CM_Get_DevNode_Status answers started for a device the
+  tree has, CM_Get_DevNode_Registry_PropertyW reads a CM_DRP_*
+  property as the value of that name under the device's key (the
+  mapping measured against 372 device keys on a Windows machine), and
+  CM_Open_DevNode_Key gives the device's `Device Parameters` or, with
+  CM_REGISTRY_SOFTWARE, its driver key. A filter string that is not a
+  GUID is CR_INVALID_DATA, a NULL one CR_INVALID_POINTER, a flag
+  outside the set CR_INVALID_FLAG, a devnode no device has
+  CR_INVALID_DEVNODE and an instance id the tree does not hold
+  CR_NO_SUCH_DEVNODE, each measured on Windows (`cfgmgr32_test`, which
+  passes there and in gala).
+  **What the tree cannot answer is its own shape.** `Enum`'s three
+  levels are the enumerator, the hardware id and the instance, which
+  are not the parent and the child a devnode has, so CM_Get_Child,
+  CM_Get_Sibling and the relation filters (eject, removal, power, bus,
+  transport) have nothing to walk: they answer CR_NO_SUCH_DEVNODE and
+  an empty list, and each leaves a ledger row saying which it was.
+  Those rows say the shape is what the caller that matters is after,
+  and a stack capture says who it is. In `office_word` the display
+  class is asked for sixteen times and each answer is followed by
+  CM_Get_Child on the adapter's devnode, sixteen refusals; with
+  `stack_at=NtOpenKey stack_from=cfgmgr32` (OBSERVABILITY "Stack
+  captures") every capture is DXVK's `dxgi.dll` -- gala's own dxgi
+  never calls cfgmgr32 -- so those refusals are what DXVK's three
+  `DXGI: Found monitors not associated with any adapter, using
+  fallback` warnings are: it wants the monitor as the adapter's child.
+  It copes by its fallback, and Word's device and every call on it
+  still answer S_OK, so this is a divergence and not the cause of
+  Word's box. Windows does not keep that relation in the registry
+  either: its PnP manager holds the tree its bus drivers enumerated.
+  So the shape wants a device tree the kernel keeps, with gala's
+  monitor a child of its adapter, which is ROADMAP item USB's step 5. Every list asked for leaves a row naming what was
+  asked -- the class by its GUID, otherwise the filter by name -- with
+  the number of devices answered as its detail, so a program looking
+  for hardware gala has none of shows up with the class it wanted.
   SetupIterateCabinetW (`cab.rs`, `setupcab_test`, `wow64_setupcab_test`;
   ODT's setup.exe unpacks its version descriptor with it): the cabinet
   read whole and parsed by galapkg's reader (MSZIP, LZX: "Installing
@@ -6074,7 +6870,7 @@ of their own, clients of it) is the yardstick.
   (ERROR_NOT_SUPPORTED or the function's documented failure) and are
   reported with `GalaRecordMissing` (0x7f00), which feeds the kernel's
   missing-features ledger (`nt::ledger`; `ledger_test`). The ledger holds
-  512 kinds of entries (names up to 96 bytes); the JVM's JNI lookups miss
+  512 kinds of entries (names up to 160 bytes); the JVM's JNI lookups miss
   by design and fill it. Kernel-side gaps (unknown services, absent
   registry keys, unknown information classes) go to the same ledger.
 - **Exported but not implemented yet**: so that a program loads before
@@ -6087,8 +6883,13 @@ of their own, clients of it) is the yardstick.
   (`unimplemented_test`). The stubs live in a
   `.gstub` section: LdrGetProcedureAddress (GetProcAddress) treats an
   export resolving there as absent (by name STATUS_ENTRYPOINT_NOT_FOUND,
-  by ordinal STATUS_ORDINAL_NOT_FOUND, as a missing export), so programs probing for optional
+  by ordinal STATUS_ORDINAL_NOT_FOUND), so programs probing for optional
   functions keep their fallbacks; only static imports bind to them. The
+  refusal is a `stub refused` row and not a `missing export` one
+  (`loader_test`): the export table carries the name, so a reader of
+  the dump is told to write the body and not to add the export, and a
+  program that binds such a name by delay load -- which does not probe
+  at all, and dies 0xc06d007f -- has the row that explains it. The
   lists were generated from the import closures of SQL Server LocalDB and
   FileZilla (W3: FileZilla 3.69.3's and 3.71.0's imports across user32, gdi32, msvcrt,
   comctl32, shell32, ole32 and others); a function is implemented by
@@ -6115,6 +6916,49 @@ of their own, clients of it) is the yardstick.
   exception 0xC06D007F with `dll!function` in the ledger as a missing
   export.
 
+## The event stream's transport
+
+`events=` writes JSON lines (`events.rs`); how they leave the machine
+is the transport's. x86-64's debug console (`arch::x86_64::debugcon`)
+holds a line until its newline and hands it to the virtio console
+(`virtio_console.rs`) when the machine has one, which every boot
+scenario's QEMU does; otherwise, and for the lines before the device
+starts, it writes the line to port 0xe9. aarch64 writes the stream to a
+file by semihosting (the file the host names, `events_host`) and has no
+virtio console.
+
+- **Why**: under KVM every byte written to an I/O port leaves the
+  guest, `rep outsb` included, about 12 us each, so a line of 200 bytes
+  cost 2-3 ms and a traced run was its stream's length
+  (OBSERVABILITY "What the stream costs"). A line handed to the virtio
+  console is copied into a buffer and costs one notify.
+- **The device**: QEMU's `virtio-serial-pci` at slot 0x1e with one
+  `virtconsole` on port 0, both writing the same host file as the port
+  (`-chardev file,append=on` twice; xtask `add_event_devices`), so the
+  file holds the port's lines and then the device's, in order. The
+  driver asks no features (no MULTIPORT): port 0's transmit queue is
+  queue 1, 64 buffers of 1024 bytes (`arch::debugcon`'s line). It
+  polls, as every virtio driver here does: used buffers are taken back
+  on the next line, and a line that finds all 64 in flight waits for one.
+- **Started** right after PCI configuration space (`lib.rs`), before
+  the disk and any program, and said in the log: `events: the stream
+  goes through the virtio console at <bus:dev.fn>`.
+- **The end of a run**: `debugcon::flush` (before the summary) waits
+  until the device has taken every line it was handed, because QEMU's
+  exit device ends the process at once and a line is written to the
+  host's file only when its notify has been handled.
+- **When the device misbehaves** -- failed, asking for a reset, or not
+  taking a buffer back for a second, or not draining within a second
+  at the end -- it is given up on: a warning names it and how many lines
+  it took, and the lines after go to the port. Lines it held when given
+  up on are lost; xtask's `stream_complete` compares the file's lines
+  with the count in the summary (`events: N written: V through the
+  virtio console, P writes of the debug console's port`) for every run
+  from boot and fails one that lost any, saying how many.
+- **Not a ring per CPU**: lines from all CPUs share the debug console's
+  lock as before, so their order in the file is the order they were
+  written in. OT2's per-CPU rings would remove the lock, not a crossing.
+
 ## Diagnostics of stuck and crashed programs
 
 The kernel's side of OBSERVABILITY.md's dumps; crash reports are under
@@ -6123,7 +6967,9 @@ The kernel's side of OBSERVABILITY.md's dumps; crash reports are under
 - **Hang dump**: when a `run=` program has not finished after a minute,
   the kernel logs every NT thread (`thread::dump`: process, suspend
   count, the system call it is in with the waited object, its signal
-  state, a timer's due tick and the timeout) and every scheduler thread
+  state, a timer's due tick and the timeout; for a thread that is
+  suspended or parked, who suspended it and the rip it is parked at)
+  and every scheduler thread
   (`sched::dump`: state, deadline, affinity). The dispatcher records the
   service number with the caller's registers for this.
 - **State dump on NMI** (`kernel/src/statedump.rs`; `statedump_test`):
@@ -6159,8 +7005,13 @@ The kernel's side of OBSERVABILITY.md's dumps; crash reports are under
   with CPU 1 in `write_samples` for 20 s). A CPU's idle state for the choice is read lock-free
   (`sched::cpu_idle`, set at each switch). A QEMU dump NMI that arrives
   while a sample NMI is pending merges with it: that CPU misses the
-  dump (the dump waits for it half a second). With one CPU the tick
-  samples itself.
+  dump (the dump waits for it half a second). **Invariant: at most one
+  sample NMI is in flight per CPU**: a tick that finds the flag still
+  set sends none (counted, "not asked" in the `events:` line). Under KVM
+  an NMI can wait for its vCPU longer than a sample period; with two in
+  flight the first took the flag, the second found it clear and was
+  taken for a dump, whose half-second wait swallowed `events_sample`'s
+  probe. With one CPU the tick samples itself.
 - Invariants: NMI code uses only atomics and `try_lock` (it may interrupt
   any lock holder, the console's too, so it prints with
   `console::emergency_line`); diagnostics that peek at locks there use
@@ -6476,7 +7327,11 @@ HTTP on 127.0.0.1:8080.
   accepts and ignores them, QueryOption fails with
   ERROR_WINHTTP_INVALID_OPTION).
 - **WinINet's functions** (`user/wininet`): InternetOpenW (DIRECT and
-  the PRECONFIG types: direct, no proxy is configured on gala),
+  the PRECONFIG types: direct, no proxy is configured on gala; the
+  access type is validated as Windows validates it, so
+  INTERNET_OPEN_TYPE_PROXY without a proxy name and a number that is no
+  access type at all are ERROR_INVALID_PARAMETER, while a proxy string
+  the other types are given is ignored; a NULL agent is an empty agent),
   InternetConnectW (INTERNET_SERVICE_HTTP; credentials recorded, not
   sent), HttpOpenRequestW (INTERNET_FLAG_SECURE, the IGNORE_CERT flags,
   NO_AUTO_REDIRECT; the cache flags have nothing to act on),
@@ -6498,7 +7353,8 @@ HTTP on 127.0.0.1:8080.
   option is ERROR_INTERNET_INCORRECT_HANDLE_TYPE; others are recorded
   and ERROR_INTERNET_INVALID_OPTION), InternetCloseHandle and
   InternetAttemptConnect (ERROR_SUCCESS: no dial-up). The A functions
-  ODT's setup.exe imports (`ansi.rs`): InternetConnectA,
+  ODT's setup.exe imports (`ansi.rs`): InternetOpenA (which Office's
+  shared runtime looks up before the W one), InternetConnectA,
   HttpOpenRequestA and HttpAddRequestHeadersA through the ANSI code page
   into the W ones; InternetCrackUrlA on the caller's bytes (the
   delimiters are ASCII, so a URL widened byte by byte has its
@@ -6666,7 +7522,8 @@ HTTP on 127.0.0.1:8080.
   (WINHTTP_FLAG_ASYNC, INTERNET_FLAG_ASYNC: ERROR_NOT_SUPPORTED);
   WinHttpTimeFromSystemTime and InternetTimeFrom/ToSystemTimeW
   (`gala_stubs` stubs); named
-  proxies (WinHttpOpen, InternetOpenW fail) and WinHttpGetProxyForUrl;
+  proxies (WinHttpOpen fails, and so does InternetOpenW given a proxy
+  name to route through) and WinHttpGetProxyForUrl;
   WinINet's FTP and Gopher, its cache and cookie store, and the A
   functions setup.exe does not import;
   WINHTTP_OPTION_DISABLE_FEATURE's WINHTTP_DISABLE_REDIRECTS (recorded
@@ -6811,8 +7668,8 @@ that removal parks harmlessly.
 
 ## Networking
 
-The network stack, bottom up: PCI and virtio devices, the virtio-net
-card and the loopback device, smoltcp (`net::stack`), the kernel's own
+The network stack, bottom up: PCI and virtio devices, the card (a
+virtio-net card or a USB Ethernet adapter) and the loopback device, smoltcp (`net::stack`), the kernel's own
 TCP and UDP socket API (`net::tcp`, `net::udp`), the AFD driver that
 gives Windows programs sockets (`nt::afd`), and gala's ws2_32.dll. IPv4
 only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
@@ -6852,6 +7709,14 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   `num_buffers`; no offloads); features MAC (and VERSION_1). It is a smoltcp `Device`; a received frame is copied out
   and its slot reposted at once, a sent frame is copied into a free
   transmit slot (counted as dropped when none is free; TCP retransmits).
+- `net::card`: the card the stack sends on, one smoltcp `Device` over
+  either a virtio-net card or the USB CDC-ECM/NCM adapter `usb` set up
+  ("USB"); `net::init` takes a virtio-net card first, else the adapter
+  (`net: usb CDC-ECM|CDC-NCM adapter, mac ...`). The frame and byte
+  counters (`card::RX_FRAMES` etc.) are the card's, whichever it is.
+  The adapter's frames go through the controller's lock, taken inside
+  the stack's (STACK before USB, never the reverse). Either card has
+  the same address and interface (index 2, "Network interfaces").
 - `net::loopback`: a smoltcp `Device` (medium IP, MTU 16 KiB) whose
   transmitted packets come back as received ones, from a fixed ring of
   buffers. 127.0.0.1/8 lives on its own interface: smoltcp has no
@@ -7246,7 +8111,7 @@ a caller with room for fewer bytes gets STATUS_INFO_LENGTH_MISMATCH.
 | Index | Interface | Address | NetLuidIndex |
 |---|---|---|---|
 | 1 | IF_TYPE_SOFTWARE_LOOPBACK, always | 127.0.0.1/8 | 0 (as Windows numbers it) |
-| 2 | Ethernet, the virtio-net card if present, its MAC | 10.0.2.15/24 | 32768 |
+| 2 | Ethernet, the card if present (virtio-net or the USB adapter), its MAC | 10.0.2.15/24 | 32768 |
 
 gala's iphlpapi (`user/iphlpapi`; `iphlpapi_test`) builds the documented
 netioapi.h tables from them: GetIfTable2(Ex), GetIfEntry2 (MIB_IF_ROW2:
@@ -7448,9 +8313,103 @@ reading the echo, half-closes, checks every byte and appends `xtask: net
 client: echo ok` (or the error) to the serial log, which the scenario
 expects.
 
+## USB
+
+gala's own xHCI driver (`usb::xhci`, from the xHCI 1.2 specification
+and USB 2.0 chapter 9), HID (`usb::hid`, HID 1.11 and its usage
+tables), for USB keyboards and mice where a machine has no PS/2 ones,
+and a USB Ethernet adapter (`usb::cdc`, CDC 1.2, ECM 1.2, NCM 1.0), a
+real machine's wired network without a vendor driver (ROADMAP USB, HW).
+
+- **Controller** (`usb::init`): the first PCI function of class
+  0c/03/30. The capability registers give the window's length (the
+  doorbells, the runtime registers, the ports, at least 8 KiB); the
+  driver resets the controller, gives
+  it a device context array (scratchpad buffers as HCSPARAMS2 asks),
+  one command ring and one event ring of one segment, each a page of
+  256 TRBs (transfer and command rings end in a Link TRB with Toggle
+  Cycle). Polled: no interrupter is enabled, `Xhci::poll` reads the
+  event ring and moves its dequeue pointer. Every wait is bounded in
+  time (`hw::Platform`'s clock), so `usb::init` needs a calibrated
+  clock and says so when there is none.
+- **Devices**: those on root ports when the controller starts (no
+  hubs, no hotplug), at most `MAX_DEVICES` (8). Each port is
+  reset, given a slot (Enable Slot, Address Device with the port's
+  default max packet size), read (device, then configuration
+  descriptor; every configuration it has, in order), configured, and
+  either its first HID interface with an interrupt IN endpoint taken
+  (Set Configuration) or, where no configuration has one, its first
+  CDC Ethernet function (below): a keyboard (protocol
+  1) is put in the boot protocol, a mouse is read in the report
+  protocol through its report descriptor (`hid::MouseLayout`: buttons,
+  X, Y, wheel, the report ID; the boot layout where the descriptor
+  gives none). Logged per port (`usb: port N: device connected, speed
+  S`, `usb: port N: device V:P on slot S`,
+  `usb: port N: read as a keyboard|mouse`, or why not).
+- **Reports**: each interrupt endpoint keeps 16 transfers queued; a
+  completed one is decoded and queued again. A boot keyboard report is
+  diffed against the one before (modifiers as usages 0xe0..=0xe7, the
+  six keys; a rollover report is ignored), giving `hid::Event::Key`; a
+  mouse report gives `hid::Event::Pointer`. `usb::poll` takes a few
+  reports at a time under the controller's lock and hands their events
+  on with the lock released (the desktop may start a program).
+- **Ethernet adapter** (`usb::cdc`, `Hc::configure_net`): a
+  configuration with a communications interface of subclass ECM (06) or
+  NCM (0d), its union's data interface, the Ethernet functional
+  descriptor (the MAC's string, wMaxSegmentSize) and the data
+  interface's alternate setting with a bulk IN and a bulk OUT endpoint
+  (an adapter's first configuration is often RNDIS: the next is read).
+  Setup: Configure Endpoint for both bulk endpoints (one ring each),
+  SET_CONFIGURATION, the MAC string (twelve hex digits), for NCM
+  GET_NTB_PARAMETERS and SET_NTB_INPUT_SIZE (blocks in no larger than a
+  slot; a datagram alignment gala's blocks do not meet is logged),
+  SET_INTERFACE to that setting, SET_ETHERNET_PACKET_FILTER (directed,
+  broadcast, multicast; a device that stalls it keeps its default,
+  logged, and endpoint 0 is reset: Reset Endpoint, Set TR Dequeue
+  Pointer). Logged as `usb: CDC-ECM|CDC-NCM on port N, mac ..., bulk in
+  A/MPS out A/MPS`. Frames: 8 receive and 8 transmit slots of 2 KiB;
+  every receive slot is queued; a send takes the next free transmit slot
+  (none free: not taken, counted by the stack as dropped). ECM: one
+  frame per transfer, a frame that is a whole number of packets
+  followed by a zero-length packet. NCM: one frame per NTB16 out
+  (`ntb16_build`: header, frame at 12, NDP); a block in is walked with
+  every index and length checked against it (`ntb16_frames`), a bad
+  one counted in `usb::stats` errors and passed over (logged). A failed
+  bulk transfer (any completion code but success or short packet)
+  stops using the adapter (logged with the code); the stack's card is
+  then silent.
+- **Limits**: one controller; root ports only; the first HID interface
+  of a device; one Ethernet adapter, used only when there is no
+  virtio-net card, set up at boot (no unplug or replug), no interrupt
+  endpoint (the link is taken as up), one frame per NCM block out; the default port speed IDs; control transfers of at most
+  `DATA_LEN` (2 KiB), in or none; no interrupts. Before the reset the
+  USB Legacy Support capability, where the firmware has one, is asked
+  for the controller (a second's wait; a firmware that does not let go
+  is logged, `the firmware did not hand the controller over`, and the
+  controller taken anyway) and its SMIs are turned off; the walk of the
+  extended capabilities stops at the end of the mapped window (two pages
+  at least). `usb::stats` keeps the counters and the events no one
+  asked for (`strays`).
+- **Tests**: host tests drive the driver against a model of a
+  controller (`usb/xhci/tests.rs`: enumeration, reports, rings that
+  wrap, a failed transfer, a device that stalls, no devices, a firmware
+  that hands the controller over and one that holds on; an ECM and an
+  NCM adapter: set up in their CDC configuration, frames each way round
+  the rings, the zero-length packet, full slots, bad blocks, a failed
+  transfer, a stalled filter, an adapter beside a keyboard), HID's
+  parsing (`usb/hid.rs`) and CDC's (`usb/cdc/tests.rs`: descriptors,
+  the MAC string, NTB16 blocks good and bad);
+  the boot scenario `usb_input` runs `usbinput_test` on q35 with
+  `qemu-xhci`, `usb-kbd` and `usb-mouse` and no PS/2 controller
+  (`i8042=off`), typing and clicking through QEMU's monitor, paced by
+  the reports the guest read (WORKFLOW "Screen checks"); `usb_net` boots
+  with `qemu-xhci` and QEMU's `usb-net` (a CDC-ECM function in its
+  second configuration) on user networking and no virtio-net card, and
+  runs `net_echo` against xtask's client.
+
 ## Disk
 
-A virtio-blk disk, and with the boot option `persist` C: on it: the
+A disk (virtio-blk, NVMe or AHCI), and with the boot option `persist` C: on it: the
 changes to C: and to the registry kept across reboots, and files'
 contents in the disk's data area rather than in memory. Four layers
 (D1-D3 named in docs/SECURITY.md): the device (D1), C: kept as a change
@@ -7469,8 +8428,56 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   which implies any layout); one queue with one slot of 64 KiB
   of data. A request is the 16-byte header (type IN/OUT/FLUSH, sector),
   the data and a status byte.
+- **The controller** (`disk::Backend`): `disk::init` takes the first
+  found of a virtio-blk function, an NVMe controller and an AHCI
+  controller with an ATA disk, and logs it (`disk: <kind> at <PCI
+  address> ...`: model, serial, firmware, sectors, MiB; NVMe also its
+  version, write cache and bytes per command). A controller that is
+  found but not usable says why (`disk: NVMe at ...: not usable: ...`)
+  and the next kind is tried. The AHCI and NVMe drivers need the
+  calibrated clock for the specifications' timeouts (without it they are
+  not looked for, logged). Both are generic over `disk::hw::Platform`
+  (32-bit register access, DMA memory, a clock; the kernel's is
+  `KernelPlatform` over `arch::mmio::Mmio` and `arch::dma::DmaRegion`,
+  which fences before every register write so a doorbell follows the
+  memory it announces), and their host unit tests run them against
+  models of the controllers that assert the specifications' order of
+  operations.
+- `disk::nvme` (NVM Express Base and NVM Command Set specifications):
+  class 01/08 prog-if 02, BAR0 (0x2000 bytes: the registers and two
+  queue pairs' doorbells; a CAP.DSTRD that puts them further is
+  refused). Setup: CC.EN = 0 and CSTS.RDY = 0 within CAP.TO (whatever a
+  firmware or a previous kernel left running stops here), an admin
+  queue pair of up to 8 entries, enable, Identify Controller and
+  Identify Namespace 1, Set Features (one I/O queue pair), Create I/O
+  Completion Queue (contiguous, no interrupts) and Submission Queue. Only
+  4 KiB pages (CAP.MPSMIN 0), 512-byte blocks without metadata (another
+  LBA format is refused with what it is), namespace 1. I/O: Read, Write
+  and Flush (only with a volatile write cache, VWC) on namespace 1, the
+  data in one 64 KiB buffer described by PRP1, PRP2 or a PRP list
+  (`nvme::prps`); the transfer is the smaller of 64 KiB and MDTS. A
+  completion is found by its phase tag; an error status is logged with
+  its type, code and the specification's name for it, and fails that
+  request only.
+- `disk::ahci` (Serial ATA AHCI 1.3.1, ATA/ATAPI Command Set): class
+  01/06 prog-if 01, ABAR (BAR5). Setup: GHC.AE, the BIOS/OS handoff when
+  the HBA offers it (CAP2.BOH), then the first implemented port with a
+  device present (PxSSTS.DET 3) and an ATA signature (or none yet) whose
+  IDENTIFY DEVICE answers: its engine stopped (ST then CR, FRE then FR,
+  500 ms each; an HBA reset if it will not stop), the command list and
+  received-FIS area given, FIS receive on, a COMRESET if the device does
+  not come ready (FIS receive is on before it, or the device's first
+  register FIS that clears BSY is never received), then ST. Ports with
+  an ATAPI or other signature (the CD) are left alone, and the HBA is
+  not reset at setup. LBA48 is required; only 512-byte logical sectors.
+  I/O: READ/WRITE DMA EXT and FLUSH CACHE EXT in command slot 0, one
+  PRDT entry for a 64 KiB buffer; memory above 4 GiB is refused without
+  CAP.S64A. A failed command (PxIS.TFES) is logged with the task file's
+  status and error and the port recovered as section 6.2.2.1 says (stop,
+  clear, COMRESET if still busy, start).
 - `disk` (the kernel's API, independent of NT): `read`/`write` of whole
-  512-byte sectors (split into 64 KiB requests), `flush`, `sectors`.
+  512-byte sectors (split into requests of the controller's largest
+  transfer), `flush`, `sectors`.
   One request is on the device at a time: a caller takes the turn (an
   atomic flag; others yield), posts under the device's `IrqMutex`, then
   polls for completion with the lock dropped between polls and yields,
@@ -7509,8 +8516,11 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   Other IOCTLs are recorded.
 - Tests: `disk_test` (as SYSTEM) on a 16 MiB image xtask creates for it
   (`DISK_SCENARIOS`: size, what to write into the fresh image, what the
-  image must hold after the run, checked on the host); host unit tests
-  for the IOCTL outputs and sector checks.
+  image must hold after the run, checked on the host), and the same on
+  AHCI and NVMe (`disk_test_ahci`, `disk_test_nvme`; xtask's
+  `DISK_CONTROLLERS` puts a scenario's disk on another controller);
+  `persist_nvme` keeps C: on an NVMe disk across a reboot; host unit
+  tests for the IOCTL outputs, sector checks and both drivers.
 - **Partition tables** (`nt::gpt`, pure and host-tested; ROADMAP IN
   step 1): the UEFI specification's GPT (protective MBR, primary header
   and 128-entry array at LBA 1-33, backup array and header at the end,
@@ -7542,7 +8552,15 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   partitions are `\Device\HarddiskVolume<N>` with these names as links,
   and an open handle keeps the range it was opened with across a new
   table.
-- TODO: device interrupts, more than one request in flight.
+- Limits: no device interrupts and one request in flight (one command
+  slot, one I/O queue entry in use); one disk (the first controller
+  found, and on it the first AHCI port or NVMe namespace 1); 512-byte
+  sectors only (a 4Kn disk is refused, logged); no ATAPI, port
+  multipliers or hot plug; a handover does not quiesce the controller
+  (the next kernel stops it before reprogramming it, which a DMA still
+  in flight into the old kernel's memory would precede).
+- TODO: device interrupts, more than one request in flight, more than
+  one disk.
 
 ### Installing gala onto a disk
 
@@ -7913,6 +8931,15 @@ rather than a format of their own.
   old tree and writes the new one; a tombstone covers the names below
   it (no tombstone under another). Replay sets only the times records
   carry: a replayed create or delete leaves the parent's LastWriteTime.
+- **The mount replays that log** before anything runs, holding the
+  registry's lock, and says how long it took (`persist: replayed N
+  registry changes (M skipped) in T ms`, beside the file log's own
+  line): an installed Office's 163 819 changes take about 0.8 s of a
+  quiet machine, which is 2.5x what the whole boot spends anywhere else
+  in the registry. The time is in the line because the boot is not
+  preemptible here and a slow replay looks like a hang -- the hang
+  watchdog's report was the only sign of the scan this arena no longer
+  does.
 - The registry is flushed lazily, as Windows' hives are ("within a few
   seconds", RegFlushKey's documentation): `persist::sync` moves the
   registry's records into the file at the first sync 5 s after the last
@@ -8020,8 +9047,8 @@ session's is shown by nothing unless GalaSession attaches a presenter
   so a byte looks ready forever -- and each read is a VM exit a hundred
   times slower than a real one. A machine with no controller is left in
   milliseconds with `input: the PS/2 controller (ports 0x60 and 0x64)
-  never answered`, which names USB HID (ROADMAP USB) as what such a
-  machine needs. Mouse packets with the buttons held are
+  never answered`, which points at the `usb:` lines (a machine whose
+  keyboard and mouse are USB reads them through "USB"). Mouse packets with the buttons held are
   summed per poll (`Coalescer`); a packet that changes the buttons goes
   to the desktop at once with its own move, so a press or release taken
   late still lands where it happened (a later move is never folded into
@@ -8030,8 +9057,10 @@ session's is shown by nothing unless GalaSession attaches a presenter
   sample-rate knock 200, 100, 80, then device id 3: 4-byte packets, the
   fourth byte's low nibble the signed movement, positive towards the
   user). It counts the bytes it reads from each device (`BYTES_READ`:
-  keyboard, mouse) and logs their address once (`input: bytes read at
-  <address> ..., mouse packets of N bytes`): xtask's screen checks send
+  keyboard, mouse) and logs their address once, virtual and physical
+  (`input: bytes read at <address> (physical <address>; ...), mouse
+  packets of N bytes`; the physical one from the kernel's load address,
+  as the image is physically contiguous): xtask's screen checks send
   their next input only once the guest has read all they sent, as
   QEMU's 16-byte PS/2 queues lose what does not fit (WORKFLOW "Screen
   checks"). The `input:` line at exit counts packets, presses, wheel
@@ -8054,6 +9083,14 @@ session's is shown by nothing unless GalaSession attaches a presenter
   reads (`EVENTS_READ`, every event, SYN_REPORT included) and logs
   their address (`input: virtio events read at <address>`) for xtask's
   pacing, as `BYTES_READ`.
+  USB keyboards and mice ("USB"): the input thread polls the xHCI
+  driver too; a key's HID usage becomes its set 1 code
+  (`hid::scan_code`) and then the same virtual key, a mouse report goes
+  the PS/2 packet's way. It counts the reports it takes
+  (`USB_REPORTS_READ`) and logs their address (`input: usb reports
+  read at <address>`). `usb::init` runs before `nt::init`, whose
+  desktop starts the input thread: the thread looks for its devices
+  once, when it starts.
 - **Boot splash** (`console.rs`): from when the kernel takes the
   framebuffer until the desktop does, the screen shows the fortress
   (160 px) over the wordmark (220 px) on a dark gradient, with a
@@ -8085,7 +9122,17 @@ session's is shown by nothing unless GalaSession attaches a presenter
   then `flush`: the screen through `platform::screen_write_row`, a Test
   frame, or nothing: with no presenter nothing is composed). A desktop
   goes live lazily: its first use lays it out and draws it whole, as
-  does attaching a presenter.
+  does attaching a presenter. Composing every layer at every point
+  costs microseconds a pixel, under the desktop's lock with interrupts
+  off, so `redraw` first copies the client pixels nothing covers
+  (`Uncovered`: a shown window's client area away from its rounded
+  corners' rows, under no higher window or its shadow, the taskbar, the
+  start menu, the card or the pointer's box) straight from the window,
+  and composes only the rest with `pixel`. Invariant: what it writes is
+  `pixel`'s composition, point for point (host test
+  `windows_pixels_nothing_covers_are_copied_and_the_rest_composed`);
+  past 32 layers, the windows below are composed. `desktop::composed()`
+  counts areas, pixels and those copied, since boot.
 - **Drawing** (`paint.rs`): integer-only blending and gradients, an ARGB
   `Canvas` (rounded rectangles, outlines, tinted alpha masks, text in
   the baked Selawik sizes of `paint::Font`: proportional, advances in
@@ -8106,7 +9153,18 @@ session's is shown by nothing unless GalaSession attaches a presenter
   match: `user/user32/src/window.rs` BORDER/CAPTION), light grey, the
   window's icon (16 x 16) and the title at the left (greyed when
   inactive), minimize, maximize/restore and close buttons (46 px each;
-  close turns red under the pointer, the others grey).
+  close turns red under the pointer, the others grey). A window smaller
+  than its own frame is kept and drawn like any other -- as much of its
+  caption as it has room for, and what is left of it (nothing at all)
+  as client area, both clipped by `Canvas::put` -- because a program's
+  size is no reason to refuse its window: what the window API takes is
+  what the state can represent (`winstate::size_fits`: up to MAX_SIDE,
+  with `client_dims` saturating), as on Windows, where Office's shared
+  runtime makes such a window before Word's first real one. The
+  minimum that keeps a caption worth pointing at
+  (`winstate::DRAG_MIN`) is the desktop's own rule, held against what
+  the desktop does to a window (`Action::Place`, drags and snaps) and
+  never against the program.
 - **Taskbar**: the bottom 48 rows, translucent: centred, the fortress
   as the start button and a 44-px button per window the programs show
   (in creation order; the window's icon at 24 x 24, scaled by area
@@ -8480,6 +9538,7 @@ registry ("Plan: windows across processes").
 | 0x7f3e | GalaWindowSetIcon(id, *pixels, size) | size x size 0xAARRGGBB, straight alpha, size at most 64; none: the letter tile |
 | 0x7f58 | GalaDesktopAction | named desktop actions ("Server and desktop workloads") |
 | 0x7f6a | GalaWindowFilter | UIPI message filters ("Windows across processes: UIPI") |
+| 0x7f6b-0x7f6c | GalaWindowIdle, GalaWindowWaitIdle | the input-idle latch ("Windows across processes: input idleness") |
 | 0x7f70-0x7f73 | GalaWinEventHook/Unhook/Notify/Take | WinEvents ("Windows across processes: WinEvents") |
 | 0x7f74 | GalaTrayIcon(op, *request, length, *rect) | Shell_NotifyIcon's NIM_* on the notification area, or 0x10: an icon's screen rectangle ("The notification area") |
 | 0x7fb0 | GalaSession(op, session, arg, buffer, length) | a session's presenter (the console switch), a Test frame's pixels and injected input ("Presenters (B3a)") |
@@ -8489,6 +9548,15 @@ registry ("Plan: windows across processes").
 - Composition runs under the desktop's `IrqMutex` with interrupts off
   (a full-screen redraw is ~1M pixels; drags redraw the old and new
   bounds).
+- A point is composed from the topmost window that covers it whole
+  (coverage 255), never from the layers under it (`Desktop::compose`):
+  blending at 255 is that window's colour whatever lies below, so the
+  result is the same, and a commit pays for the layers that show. The
+  wallpaper's two square roots a point and each lower window's shape
+  and shadow were most of a whole window's composition (a 904 x 720
+  window: 105 ms in a host debug build, 20 ms composed from the window);
+  `composing_from_the_topmost_opaque_window_changes_no_point` holds the
+  two ways equal at every point.
 - The desktop's keyboard focus is the active top-level window; focus
   among child windows is user32's.
 - Where nothing can show a desktop (no screen and no `presenter=`, or
@@ -8655,7 +9723,19 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
 
 - **Windows** (`window.rs`): classes and windows; HWNDs come from the
   kernel's window registry, unique on the desktop (`foreign::HWNDS`
-  maps slots to them without the lock). Up to 512 windows. A top-level
+  maps slots to them without the lock). Up to 512 windows. A
+  program's window classes are not bounded by a number gala chose: the
+  table starts at 32 slots on the process heap and doubles as they
+  fill, up to the application atom space (0x10000 - 0xc000 = 16384),
+  which is what bounds them on Windows too, because every class has an
+  atom. A fixed table of a few dozen is a limit real programs reach:
+  Word's startup registers its own classes and every Office library's,
+  more than 32 of them. A slot's index is its class's atom, so no two live
+  classes can share one and unregistering a class frees its atom with
+  its name. A registration with no room left answers 0 with
+  ERROR_NOT_ENOUGH_MEMORY and records a row; each doubling records one
+  too, which is the only measure a run keeps of how many classes a
+  program needed (`wndclass_test`, OBSERVABILITY). A top-level
   WS_POPUP window without WS_CAPTION is a desktop popup
   (`window::is_popup`; `window::frame` gives each top-level window's
   frame: none for these). An unregistered class makes CreateWindowExW
@@ -8675,6 +9755,16 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
   popup `window::activate` recorded with its owner, while it is there
   and shown; ShowOwnedPopups hides the shown owned popups and shows the
   ones it hid; DisableProcessWindowsGhosting does nothing (no ghosts).
+- **A box with nothing to show it** (`lib.rs`): MessageBoxW writes the
+  caption and the text to the program's standard error and answers IDOK,
+  as if its only button had been pressed; and it records what was said
+  in the ledger, `user32.dll!MessageBoxW(<the text>)` with the kind as
+  the detail, because a program that gives up says so in a box and
+  leaves nothing else behind -- Word's startup ends in one -- while two
+  lines on the program's own standard error carry no time, no process
+  and no caller. The ledger gives the sentence the time and the count it
+  gives every gap (`win32_misc_test`; OBSERVABILITY "Missing-features
+  ledger").
 - **The message queue**: one per process (256 entries), filtered by
   thread. A message that finds every entry taken is lost (PostMessage
   returns 0, a key `pump` takes or the WM_CHAR TranslateMessage makes
@@ -8743,8 +9833,36 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
   popup style 1 is for menus and lists) (the
   borders outside it are like Windows 11's invisible resize borders);
   the desktop window is made again when the frame changes. Test:
-  `user32_test` (custom_frame). Limits: uneven borders take the left one
-  (ledger); gala's own frame has 1-pixel sides, Windows 11's
+  `user32_test` (custom_frame, tiny_windows).
+- **The size a window may be given** (`min_size`, `MIN_TRACK`): a window
+  with a frame is never made or sized below the minimum such a window
+  has, SM_CXMIN x SM_CYMIN (140 x 34 here: three caption buttons wide,
+  and exactly as tall as the frame, so the smallest one has no client
+  height at all). The minimum is the window's own to raise.
+  CreateWindowEx asks it with WM_GETMINMAXINFO after the WH_CBT hook and
+  before WM_NCCREATE, the message prefilled from gala's metrics
+  (DefWindowProc leaves it as it is and answers 0, as Windows does), and
+  takes the larger of the answer and twice the border in each direction,
+  while the CREATESTRUCT keeps the size that was asked for. On a resize
+  the clamp is DefWindowProc's own WM_WINDOWPOSCHANGING: it asks the
+  window and writes the size it gets into the WINDOWPOS, which
+  SetWindowPos reads back. So a procedure that answers
+  WM_WINDOWPOSCHANGING without DefWindowProc is held to nothing, and
+  neither is a window sized with SWP_NOSENDCHANGING, which skips the
+  message -- that is how a window ends up smaller than its own frame
+  (Office's shared runtime makes a 0 x 0 one, hidden, before Word's first
+  window; the kernel keeps it, `winstate::size_fits`). Such a window has
+  no client area at all: GetClientRect and WM_SIZE answer 0 x 0, as
+  Windows does, while its buffer keeps a pixel (`buffer_size`) so that a
+  DC over it is still a DC, and the desktop gets a window of that pixel
+  (`desktop_rect`). Measured on Windows 11 26300 (`tiny_windows`, 56
+  checks, which pass there as well). Limits: gala asks no sizeable popup
+  or child (Windows sends the message to a window with a sizing border
+  too, with twice its frame as the minimum), and nothing reads ptMaxSize,
+  ptMaxPosition or ptMaxTrackSize back, since gala's maximize is the
+  desktop's; a resize the desktop itself drives keeps to its own minimum
+  (120 x 60 below) without asking the window. Limits: uneven borders
+  take the left one (ledger); gala's own frame has 1-pixel sides, Windows 11's
   WS_OVERLAPPEDWINDOW 8 (a 320-wide window's client is 318 here, 304
   there; user32_test asserts only that WM_SIZE and GetClientRect agree). A left-button press in such a window goes first to its
   WM_NCHITTEST (on its thread, posted GALA_WM_NCDOWN): HTCAPTION makes the
@@ -8807,7 +9925,72 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
   (DEFAULT_SIZE, 1280 x 800, for a desktop nothing shows, in both
   kernels; user32 assumes the same if the call fails). EnumDisplayMonitors, MonitorFromWindow/Point/Rect (off-screen:
   by the default flags), GetMonitorInfoW/A (`\\.\DISPLAY1`) and
-  GetSystemMetrics' screen metrics come from it.
+  GetSystemMetrics' screen metrics come from it. EnumDisplayDevicesW
+  answers at the two levels Windows has: the adapter (`\\.\DISPLAY1`,
+  attached to the desktop and primary, whose instance id is
+  `ROOT\DISPLAY\0000` -- gala's display hangs off the root and not off a
+  bus -- and whose key is the Video one a display adapter's settings
+  live under), and, for a caller that names that adapter, the monitor
+  under it (`\\.\DISPLAY1\Monitor0`, active and attached, named with the CCD
+  target's friendly name, with an instance id under the monitor class
+  and that class's key, or with EDD_GET_DEVICE_INTERFACE_NAME the
+  target's device-interface path instead) -- the same path `ccd.rs`
+  gives, so a program that reaches gala's display through GDI and one
+  that reaches it through the CCD find one monitor. Each call fills
+  what the caller's `cb` leaves room for and answers TRUE even when
+  that is nothing at all, rather than refusing a short structure, and
+  an adapter gala does not have is no device: measured, like the rest
+  of it, on Windows first (`display_test`). Both keys are in gala's
+  registry, under the Enum tree setupapi reads (**setupapi** above),
+  and the monitor's holds the panel's EDID (below).
+- **The display configuration** (`ccd.rs`, the CCD calls
+  GetDisplayConfigBufferSizes, QueryDisplayConfig and
+  DisplayConfigGetDeviceInfo): one adapter, one source and one target on
+  a path that is always active, which is one DISPLAYCONFIG_PATH_INFO and
+  two DISPLAYCONFIG_MODE_INFO records -- the target's signal (its active
+  size, its total size and a pixel rate from them) and the source's size
+  -- all of it the screen `monitor.rs` answers with and the refresh
+  EnumDisplaySettingsW gives, so a program that reads the display twice
+  reads it the same. Every call names exactly one topology: no QDC_* bit,
+  or two of them, is ERROR_INVALID_PARAMETER, while a flag beside one
+  (QDC_VIRTUAL_MODE_AWARE) is not another topology; a count of zero is
+  ERROR_INVALID_PARAMETER and too little room ERROR_INSUFFICIENT_BUFFER,
+  and a topology id is taken only with QDC_DATABASE_CURRENT.
+  DisplayConfigGetDeviceInfo gives the source's GDI device name
+  (`\\.\DISPLAY1`, `monitor::DISPLAY_NAME`, which EnumDisplayDevicesW
+  and GetMonitorInfoW give too), the target's friendly name and its
+  device-interface path under GUID_DEVINTERFACE_MONITOR, and the
+  adapter's device path. The target's name is gala's own and not one
+  read out of an EDID, so a program that keys a per-monitor setting by
+  that path keys it to gala; the panel's EDID is behind the monitor's
+  device key instead (**The monitor's EDID** below), which is where
+  both Windows and a program that wants the panel's own description
+  look. Three things
+  are deliberately absent, each recording a ledger row rather than
+  inventing an answer: an adapter that is not gala's and an unknown
+  DISPLAYCONFIG_DEVICE_INFO type (ERROR_INVALID_PARAMETER and
+  ERROR_NOT_SUPPORTED, as Windows answers for an adapter it does not
+  have), and DisplayConfigSetDeviceInfo, since gala's display is not
+  something a program can change. Measured on Windows first and checked
+  on both: `display_test`.
+- **The monitor's EDID** (`kernel/src/nt/desktop/edid.rs`): one VESA
+  E-EDID 1.4 base block, written from the standard into the monitor's
+  `Device Parameters` as the REG_BINARY `EDID` value that setupapi's
+  device key hands out. It is published as the registry comes up
+  (`nt::init`, right after the seed) and not from the boot path, so
+  gala-um's display answers exactly as the machine's does. It is generated and not seeded,
+  because gala's screen size is the host window's: the manufacturer id
+  and product code spell the monitor's hardware id, the one detailed
+  timing is the screen's own size at 60 Hz with the blanking a panel
+  this size would have, the preferred-timing bit says so, the monitor
+  name descriptor is the panel's, and the checksum closes the block.
+  There is no extension block: no HDR static metadata, which is what a
+  monitor without it reports anyway, and no audio or CEA block, since
+  gala's display carries neither. Host tests check the ids against the
+  hardware id, the timing against the screen, the name, and that every
+  screen size gala can have gives a block that holds together; what
+  reads it end to end is `display_test`, over the walk DXVK's
+  `getMonitorEdid` makes.
 - **TrackMouseEvent**: TME_LEAVE watches one window (process-wide),
   which gets WM_MOUSELEAVE when the pointer's next WM_MOUSEMOVE goes to
   another window. TODO: leaving the top-level window, TME_HOVER.
@@ -8826,8 +10009,39 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
 - Mouse input from the desktop goes to the deepest visible, enabled
   child under the pointer, or the capture window, with lParam in its
   client coordinates; keys go to the focus window (SetFocus/GetFocus
-  with WM_KILLFOCUS/WM_SETFOCUS; a shown top-level window takes the
-  focus).
+  with WM_KILLFOCUS/WM_SETFOCUS; a top-level window takes the focus as
+  part of being activated, so a show that activates nothing --
+  SW_SHOWNOACTIVATE, SW_SHOWMINNOACTIVE, SW_SHOWNA -- leaves both the
+  active window and the focus where they are).
+- The focus and the active window are a thread's, not the process's:
+  every thread has an input state of its own (`input.rs`), and
+  AttachThreadInput joins two threads' into one that both then read and
+  write. That is what SetFocus and GetActiveWindow answer from, and what
+  bounds them: a window of a thread the caller shares no input state
+  with cannot take the focus (0 with ERROR_ACCESS_DENIED), while the
+  threads that share one see the same focus and the same active window.
+  Joining takes the state of the thread being attached to, and parting
+  leaves both threads with what the joined state held -- Windows does
+  not give the attached thread its own back (`threadinput_test`, the
+  same 43 checks and the same transcript on Windows 11 and under gala).
+  SetFocus answers the window it took the focus from, except where the
+  window's top-level window was not the state's active one: the call
+  activates it first and so answers that window itself.
+  AttachThreadInput refuses a thread attached to itself, thread 0, a
+  thread that does not exist and a thread with no message queue, each
+  with ERROR_INVALID_PARAMETER; gala reads "has a message queue" as a
+  thread with an input state of its own or one that owns a window. Two
+  limits: an input state follows a thread id, which the kernel may reuse
+  once that thread is gone, and only this process's threads can be
+  attached -- user32's state is per process, so a thread of another one
+  is refused with a ledger row that says gala could not see it rather
+  than that Windows would have.
+- The active window is per input state and the foreground window is the
+  desktop's one notion of what is in front, so the two part company: a
+  thread's active window stays its own while another thread's window is
+  in the foreground. `window.rs::activate` moves both, and SetFocus only
+  the input state's, because WM_ACTIVATE's DefWindowProc calls SetFocus
+  and sending activation from there would come back into the call.
 - Siblings keep a Z order: children are added at the bottom, so
   GW_CHILD/GW_HWNDNEXT walk them in creation order (the dialog tab
   order). DestroyWindow hides the window (no WM_SHOWWINDOW: a
@@ -8884,8 +10098,9 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
 - Not yet: WS_CLIPCHILDREN/CLIPSIBLINGS (overlapping siblings paint in
   Z order only when invalidated together), WM_PARENTNOTIFY,
   WM_NCCALCSIZE and child borders, owned windows; SetWindowPos's
-  WM_GETMINMAXINFO and WM_NCCALCSIZE on a resize (Windows sends both
-  after the first WM_WINDOWPOSCHANGING).
+  WM_NCCALCSIZE on a resize (Windows sends it after the first
+  WM_WINDOWPOSCHANGING, which carries WM_GETMINMAXINFO with it -- "The
+  size a window may be given" above).
 
 #### Window icons, icons and cursors
 
@@ -8972,10 +10187,34 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
   process is ERROR_ACCESS_DENIED (Wine's server; not measured on
   Windows); setting one for another thread wakes the waiters
   (`wow64_gui_test`).
-- **SystemParametersInfoW** (`spi.rs`): the non-client metrics with the
-  GUI font, the work area, the icon title font, high contrast off, three
-  wheel lines, and Windows' defaults for the visual-effect switches;
-  unknown actions fail and are recorded.
+- **SystemParametersInfoW** (`spi.rs`, `spi_test`, which measures every
+  action on a real Windows first): the settings a program asks the
+  desktop for, in the three kinds GetSystemMetrics' answers come in.
+  The desktop's own sizes are the system metrics: the non-client
+  metrics are what GetSystemMetrics answers for the same measurements,
+  read from it rather than written again here, because two copies of a
+  desktop's sizes drift -- this structure said a caption button was 32
+  wide while the metric said 46, and the metrics once answered 0 for a
+  scroll bar where this said 17. Windows holds every size in it equal
+  to its metric, and a caption's height a pixel under it, the metric
+  counting the border below the caption as well. Beside them: the icon
+  and minimized metrics, the work area, the icon title and GUI fonts.
+  What a desktop chooses is Windows' own values: every animation and
+  fade on, UI effects on, flat menus, ClearType, three lines to a wheel
+  notch, the keyboard's fastest repeat, keyboard cues after Alt, no
+  screen reader and no high contrast. A setting that is a machine's own
+  rather than the system's (the foreground lock timeout, the taskbar's
+  flash count) is answered with a value from Windows' range, and
+  `spi_test` asks only that it is answered.
+- An action a program is answered leaves a "reached" row
+  (`user32.dll!SystemParametersInfo[AW](0x<action>)`, the action as the
+  detail), one row and one kernel call for an action for the life of
+  the process, at most 96 of them and a row saying so if a program asks
+  for more; an action gala has no answer for leaves an "unsupported"
+  one and fails with ERROR_INVALID_PARAMETER. A setting is handed to
+  the caller rather than refused, so a wrong answer diverts the program
+  and leaves nothing behind, which is why a value gets a row ("Gaps are
+  never silent"). Word asks for eight settings, all inside the last three seconds of its life: client-area animation at 36255 ms and UI effects at 36633 ms -- the question its own AnimationDisabledReason scope asks -- then high contrast and the non-client metrics beside the 34 system metrics at 36637 ms, the screen reader at 37629 ms, and font smoothing and the caret's width at 39033 ms, 150 ms before the box (ROADMAP OF).
 - **uxtheme**: themes off ("Other DLLs and programs"), so programs draw
   their controls themselves.
 
@@ -9385,8 +10624,35 @@ then riched20.dll).
 - **DCs**: a window's client area (`GalaCreateSurfaceDC`; child windows
   through `GalaCreateChildDC`), memory DCs drawing on their selected
   bitmap, and the display DC (CreateDCW("DISPLAY")), which draws nothing
-  but answers GetDeviceCaps (the screen from GalaScreenInfo, 96 dpi, 32
-  bpp).
+  but answers the device caps (below).
+- **Device caps** (GetDeviceCaps, `caps_test`, which measures every
+  index Windows documents on Windows first): three kinds of answer, as
+  GetSystemMetrics has. What GDI's drawing model offers is Windows' own
+  constants, the same on every Windows display: every curve (511),
+  every line but a bare pixel (254), every polygon (255), text that can
+  be underlined, struck out and rotated at right angles and at any
+  angle (0x7807), the raster operations a display has (32409), a square
+  pixel (36 by 36, 51 across), an unlimited supply of brushes and pens,
+  20 reserved palette entries, ICM in the device, no blending in the
+  device itself (SHADEBLENDCAPS 0, as a Windows display answers) and a
+  blit aligned to a byte. This machine's numbers are the screen's
+  resolution (GalaScreenInfo, the desktop's the same), 96 dpi, 32 bpp,
+  60 Hz and the panel's millimetres derived from the dpi, as a machine
+  whose monitor reports no size does. A memory DC created from the
+  screen answers what the screen answers -- the caps are the device's,
+  not the selected bitmap's -- and a handle that is not a DC answers 0
+  for every index, with no error.
+- A cap answered 0 is not a missing answer to the caller but the device
+  saying it cannot do that at all, and the program takes another path
+  for it: TEXTCAPS 0 said this device draws no text and ASPECTX 0 that
+  a pixel is nothing wide. So every index a program asks for leaves a
+  "reached" row (`gdi32.dll!GetDeviceCaps(<index>)`, the index as the
+  detail, one row and one kernel call an index for the life of the
+  process) and an index with no answer an "unsupported" one, which is
+  the rule for a value a program is handed rather than refused ("Gaps
+  are never silent"). Where gala claims a cap whose operation it has
+  not implemented, that operation records what is missing when it is
+  called, which is worth more than diverting the program at the cap.
 - **Bounds** (SetBoundsRect, GetBoundsRect): every pixel write goes
   through `Surface::put`/`put_raw`, which add it to the DC's bounds
   while accumulation is on (DCB_ENABLE; a pointer into a per-slot table
@@ -9458,7 +10724,25 @@ then riched20.dll).
     ExtTextOutW (ETO_OPAQUE, ETO_CLIPPED, lpDx); GetTextMetricsW,
     GetTextExtentPoint32W, GetTextExtentExPointW (fit and partial
     widths, with lpnFit only those of what fits, as documented) and
-    GetTextFaceW from the same metrics. The ANSI forms
+    GetTextFaceW from the same metrics. GetTextCharsetInfo,
+    GetTextCharset and GetTextMetricsW's tmCharSet report the character
+    set the font is *realized* with, which is never DEFAULT_CHARSET: a
+    LOGFONT asking for that only asks the font mapper to choose, and
+    gala's faces are Latin, so the answer is ANSI_CHARSET. (Real Windows
+    answers the character set of the machine's ANSI code page there --
+    178, ARABIC_CHARSET, where GetACP is 1256 -- because its mapper picks
+    a face to match it; gala has the one Latin family to pick, so a test
+    may pin the three calls' agreement but not the value.) A character
+    set the LOGFONT names is kept, as Windows keeps it by substituting a
+    face that has it. GetTextCharsetInfo's FONTSIGNATURE is the face's
+    coverage, Latin 1 and code page 1252 -- the signature
+    EnumFontFamiliesExW reports for the same faces, one constant for both
+    -- and all six words zero for a font realized with a character set
+    those faces do not cover, as Windows answers for a face carrying
+    none (its System and Terminal among them); without a DC the answer is
+    DEFAULT_CHARSET and ERROR_INVALID_HANDLE, the signature cleared
+    rather than left as it was. Its `dwFlags` is reserved and not used.
+    The ANSI forms
     (TextOutA, ExtTextOutA, GetTextExtentPoint32A, GetTextExtentExPointA,
     GetTextMetricsA) take UTF-8 (the ANSI code page) and call the wide
     ones; their per-character arrays (lpDx, the partial widths, the fit)
@@ -9518,10 +10802,19 @@ then riched20.dll).
   not implemented), GdiComment, and the kernel-mode display thunks
   DXVK imports (19 `D3DKMT*` functions: STATUS_NOT_SUPPORTED, recorded;
   DXVK calls them only for resources shared between devices).
-  `D3DKMTEnumAdapters2` and `D3DKMTQueryAdapterInfo` are deliberately
-  not among them: the Vulkan loader asks for them by GetProcAddress and
-  skips that path when the answer is NULL ("The loader needs a DXGI
-  factory"), which it would not do if they existed and failed.
+  `D3DKMTEnumAdapters2` and `D3DKMTQueryAdapterInfo` are not among them
+  but answered (`d3dkmt.rs`) the way a Windows with no display adapter
+  answers them: the enumeration succeeds and writes no adapters
+  (`NumAdapters` 0, whether it was asked for room or given an array),
+  and a query refuses every handle offered it with
+  STATUS_INVALID_PARAMETER, because no handle here was ever issued and
+  that is what Windows answers for one of those. Measured on Windows
+  before it was answered, on a machine with three adapters and on one
+  with none (`user/d3dkmt_test`, which passes on both). The Vulkan
+  loader asks the two before it reads the registry's list of drivers,
+  hears that there are no adapters, and finds lavapipe in the registry
+  after it -- `vk_test` expects the row that says it heard so beside
+  the device it then used.
 
 ### shell32, ole32, dbghelp and normaliz helpers
 
@@ -9734,6 +11027,51 @@ process never reach the kernel's check (one level).
   (`window::may_act_on`).
 - Not done: uiAccess, hooks across levels; the always-passing list is
   not documented by Microsoft (to verify on Windows).
+
+### Windows across processes: input idleness
+
+WaitForInputIdle, as `waitidle_test` measures it on Windows 11 24H2 --
+which is not as it is documented. The answer is a **latch**, not a
+reading: a process is input idle from the first time a thread of it
+waits on an empty message queue, and stays so however busy it becomes
+afterwards (the test's `idlebusy` child pumps once, then spins without
+pumping, and is still 0 when asked with a 0 ms timeout, so no wait can
+hide it). A process that never pumps at all is the other side of that
+latch: WAIT_TIMEOUT. The documented "returns immediately for a process
+with no message queue" is not what it does either -- a console program
+waits the timeout out -- and what counts as a GUI process is the
+subsystem byte of the image's PE header and nothing else: a console
+program with a window up and its queue being pumped is still
+ERROR_NOT_GUI_PROCESS.
+
+- The latch lives in the window registry (`nt::window`: `Idle { pid,
+  idle, event }`), which already owns the cross-process part of
+  windowing, as win32k does. `GalaWindowIdle()` 0x7f6b sets the calling
+  process's latch and signals its event. `GalaWindowWaitIdle(process,
+  ms)` 0x7f6c duplicates the handle for
+  PROCESS_QUERY_LIMITED_INFORMATION, refuses an image that is not a GUI
+  subsystem image with STATUS_NOT_SUPPORTED, and waits on the event:
+  STATUS_SUCCESS, STATUS_TIMEOUT, or STATUS_PROCESS_IS_TERMINATING for a
+  process that has ended. The waiter makes the entry as well as the
+  reporter, so a report between the call and the wait is not missed, and
+  the entry goes with the process -- a later process of the same id
+  starts out not idle, and the waiters of one that ends are woken.
+- user32 reports it once per process, from `window::wait_wake` (every
+  message wait: GetMessage, and MsgWaitForMultipleObjects(Ex) waiting on
+  the queue beside its handles), so being waited for costs one system
+  call in a process's life. `WaitForInputIdle` maps the statuses to 0,
+  WAIT_TIMEOUT and WAIT_FAILED with ERROR_NOT_GUI_PROCESS (1471),
+  ERROR_INVALID_PARAMETER (87, a thread handle) or ERROR_INVALID_HANDLE
+  (6, a handle that is none and a process handle without the right,
+  which Windows does not tell apart here). 0, WAIT_TIMEOUT and a process
+  that has ended leave the last error exactly as it was, so a caller
+  cannot tell those two failures apart by GetLastError at all.
+- kernel32's WinExec waits through user32's export when user32 is
+  loaded and has it (`process.rs`), which it now does.
+  `uiautomationcore`'s Window pattern does not consult the latch: its
+  WaitForInputIdle still answers TRUE for a window that is there
+  (gala's choice; a provider that waits needs a two-process test of its
+  own, ROADMAP UIA).
 
 ### Windows across processes: WinEvents
 
@@ -10645,9 +11983,21 @@ the scan is an offset into the document and borrows nothing; a caller
 can keep the document and the scan side by side. A scan can be told
 that its text is a fragment (`allow_fragment`): more than one root
 element, every other rule unchanged, which is what webservices.dll's
-WS_XML_READER_PROPERTY_ALLOW_FRAGMENT asks for. It also says where it
-has got to (`position`: the line from 1 and the bytes into it), which
-is what that DLL's ROW and COLUMN are made of.
+WS_XML_READER_PROPERTY_ALLOW_FRAGMENT asks for. A section is its own event
+(`Event::CData`), since XmlLite's reader has a node type for it, where
+webservices' takes it for character data. It also says where it has got
+to: `position`, the line from 1 and the bytes into it, which is what
+that DLL's ROW and COLUMN are made of, and `line_position`, the line and
+the character both from 1, which is how XmlLite counts and, asked
+before the next event, where the node about to be read starts. After a
+start tag `empty_element` says whether the element was written empty,
+which XmlLite's reader reports as IsEmptyElement and hands out no end
+tag for. Every refusal carries what the reader was looking for
+(`Reason`) beside its message, so a DLL answers in its own codes
+instead of reading gala's words: msxml6's three XML_E_ codes
+(`parse_into`) and XmlLite's 24 XmlError codes (`user/xmllite`'s
+`error_code`, measured in `xmllite_test`) are the same table read two
+ways.
 **ZIP64** (`zip.rs`): the zip64 end record, locator and extra field
 (MSIX packages are zip64 with data descriptors; the central directory is
 authoritative); entries of 4 GiB or more are refused (archives are in
@@ -10734,9 +12084,14 @@ stations and desktops a program creates are refused until stage 3).
 ### Other DLLs
 
 - msi (`user/msi`, x64 and x86; `msi_test`, `wow64_msi_test`): Windows
-  Installer's queries as Windows answers them for products and
-  components it has not installed, which on gala is all of them (no
-  installer database, no installer service): MsiQueryProductStateW,
+  Installer's queries. gala has no installer database of its own and no
+  installer service, so nothing here installs anything and no product
+  is known. A component an installer registered before is another
+  matter: that registration lives in the registry, and gala reads it
+  back out of there ("Registered components" below), which is how Word
+  finds its own resource files. Everything else is answered as Windows
+  answers it for a product or component it has not installed:
+  MsiQueryProductStateW,
   MsiGetComponentPathW and MsiLocateComponentW INSTALLSTATE_UNKNOWN,
   MsiEnumProductsW none, MsiConfigureProductExW ERROR_UNKNOWN_PRODUCT,
   MsiProvideQualifiedComponentExW, MsiProvideQualifiedComponentW,
@@ -10760,8 +12115,19 @@ stations and desktops a program creates are refused until stage 3).
   mso chain finds out whether one was installed and puts the old one
   back. Nothing calls that handler, nothing here running an install; a
   program learns that from the install's own failure. Each "nothing
-  installed" answer is recorded (`msi.dll!<function>: nothing
-  installed`, kind other, the ordinal as detail). The exports carry
+  installed" answer is recorded, and the row names the codes the call
+  was asked about
+  (`msi.dll!MsiGetProductCodeW({A9D5E2C4-...-2E8D7B1F4A03}): nothing
+  installed`, kind other, the ordinal as detail). The ledger keys its
+  rows on that text, so one run lists every component a program wanted
+  instead of counting hits on a row that says only that something was
+  asked -- which is what reading a program that resolves its resource
+  files through Installer components, as Word does, needs. A code is
+  named as the caller spelled it (38 characters, a braced GUID's
+  length), a feature name or qualifier up to 32, anything outside
+  printable ASCII as `?`; a row naming a product and a component is 126
+  bytes, which is what a ledger name's 160 are for (`nt::ledger`,
+  `msi_test`). The exports carry
   Windows' ordinals (build.rs; ODT's setup.exe and the integrator.exe it
   runs import them by ordinal, and Word's shared code -- MSO.DLL,
   Mso30win32client.dll, Mso40UIwin32client.dll,
@@ -10778,6 +12144,51 @@ stations and desktops a program creates are refused until stage 3).
   reason an open can fail, ERROR_INSTALL_PACKAGE_INVALID for a file that
   is no package. The other installing functions stay absent until a run
   shows one imported.
+
+  **Registered components** (`user/msi/src/components.rs`): what an
+  installer registered is a key of its own under
+  `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Components`,
+  named for the component's squished GUID, holding a value per product
+  that registered it, named for the product's squished GUID, whose data
+  is the component's key path -- the file the component installed, or a
+  `02:\Software\...` registry key path. (Squished is MSI's packed form
+  of a GUID: each of the first three groups reversed, then each
+  remaining pair of digits swapped, the spelling's case kept. The
+  permutation is its own inverse, so one function packs and unpacks.)
+  msi.dll reads that key: MsiGetProductCodeW, MsiGetProductCodeA and
+  MsiEnumClientsW name the products that registered a component, one per
+  index, in the order the key lists them (which Windows does not lay
+  down); MsiGetComponentPathW, MsiGetComponentPathA and
+  MsiLocateComponentW answer where it is, INSTALLSTATE_LOCAL, with
+  INSTALLSTATE_MOREDATA and the length needed where the buffer is too
+  small and the length alone where there is none, as Windows does. A
+  product code comes back exactly as it is stored, case and all, and a
+  component or product code is looked up without regard to case, as
+  Windows looks it up. The `?` some registrations mark a path with is
+  stripped, Windows stripping it too; a registry key path comes back
+  verbatim. The reading is in the 64-bit view whatever the process:
+  WOW64 redirects that Installer key and a 32-bit process's redirected
+  view holds no registrations at all, and yet Windows' own 32-bit
+  msi.dll answers a 32-bit caller out of the machine's -- measured,
+  which is what `wow64_msi_test` holds to. The fixtures are a regseed
+  (`user/msi_test/components.regseed`), so the checks run against
+  gala's own registry and are skipped on Windows.
+
+  **Limits of that reading**, each named where it bites: only the
+  per-machine registrations are read, not the per-user
+  `HKCU\Software\Microsoft\Installer\Components`, and which of the
+  two wins where both carry a component is not measured. Whether the
+  registered file is still there is not asked, so a registration whose
+  file is gone answers INSTALLSTATE_LOCAL where Windows would answer
+  INSTALLSTATE_ABSENT -- the absent answer could not be measured
+  read-only, every one of the 27886 plain file registrations on the
+  machine measured naming a file that is there. A registration longer
+  than 512 characters is not handed back but recorded
+  (`msi.dll!MsiGetComponentPathW: a registration too long to read`,
+  kind unsupported, the length as detail), rather than answered as
+  nothing installed. The ANSI forms narrow a path's units to bytes,
+  anything outside ASCII `?`, where Windows converts by the process's
+  code page.
 
   A database on disk is another matter, since reading one asks nothing
   of an installer: `user/msi/src/db.rs` is the API over galapkg's MSI
@@ -10884,15 +12295,87 @@ stations and desktops a program creates are refused until stage 3).
   application, SKU, license file or license queried, or all of them,
   mapped to the identifiers asked for; none is SL_E_VALUE_NOT_FOUND),
   SLGetLicenseInformation (`licenseId`, `fileId` or an infoStr value as
-  SL_DATA_SZ). Invariants and limits: no product key is ever installed
+  SL_DATA_SZ; an identifier as a value has no braces, where a license
+  file's name and a ledger row keep them -- measured),
+  SLGetProductSkuInformation (a SKU holds no values of its own, so the
+  answer is its generic public end-user license's -- the one license of
+  the SKU whose `licenseType` is `msft:sl/EUL/GENERIC/PUBLIC`, over its
+  proof-of-licence, phone, store and private siblings, measured on seven
+  Windows and Office SKUs: `Name` and `Description` are that license's
+  `productName` and `productDescription`, and every other name reads as
+  in SLGetLicenseInformation, so a name no license carries -- `Channel`,
+  `Version`, `LicenseStatus` -- is SL_E_VALUE_NOT_FOUND, as is an
+  unknown SKU, while a NULL handle, SKU, value name or required output
+  is E_INVALIDARG before the SKU is looked up and the data type stays
+  optional). A handle no SLOpen gave -- never opened, or closed -- is
+  RPC_NT_SS_CONTEXT_MISMATCH from every call that takes one, never
+  E_INVALIDARG, which is a NULL handle or a NULL required argument; the
+  arguments are looked at first. Windows' handles are RPC context
+  handles, so that is what its sppc.dll answers (measured for each of
+  the seventeen calls gala exports that take one), and Office's
+  licensing reads the two apart, where gala answered E_INVALIDARG for
+  both until this was measured. Invariants and limits: no product key
+  is ever installed
   (SLInstallProofOfPurchase is SL_E_INVALID_PRODUCT_KEY: product keys
   are not decoded against a license's key configuration; the product-key
-  queries SL_E_PKEY_NOT_INSTALLED), so no right is granted
+  queries, SLGetPKeyId and SLGetPKeyInformation among them,
+  SL_E_PKEY_NOT_INSTALLED, which is what Windows answers for an
+  algorithm whose store holds no key -- measured, with E_INVALIDARG for
+  a NULL handle, algorithm, key string or output), so no right is
+  granted
   (SLConsumeRight SL_E_RIGHT_NOT_GRANTED), every SKU is unlicensed in
-  SLGetLicensingStatusInformation (reason SL_E_PKEY_NOT_INSTALLED), no
-  policy has a value (SLGetPolicyInformationDWORD SL_E_VALUE_NOT_FOUND)
-  and SLPersistApplicationPolicies has nothing to keep (S_OK);
-  SLPersistRTSPayloadOverride, undocumented, is E_NOTIMPL. XrML
+  SLGetLicensingStatusInformation (reason SL_E_PKEY_NOT_INSTALLED,
+  while a SKU the store does not hold is
+  SL_E_PRODUCT_SKU_NOT_INSTALLED -- 0xC004F015, measured; gala answered
+  0xC004F069, which the same header calls SL_E_MISMATCHED_PRODUCT_SKU,
+  an answer no caller here means -- and an application id is required,
+  as Windows requires one, so a NULL one is E_INVALIDARG before any
+  store is read), no
+  policy can be read (SLGetPolicyInformation and
+  SLGetPolicyInformationDWORD SL_E_RIGHT_NOT_GRANTED, which is what
+  Windows answers for any value name on a handle that consumed no right
+  -- measured, with E_INVALIDARG for a NULL handle, a NULL required
+  output or a NULL value name, which both forms look at before the
+  right)
+  and SLPersistApplicationPolicies has nothing to keep (S_OK), which
+  leaves the fast policy path with nothing to load:
+  SLLoadApplicationPolicies is SL_E_APPLICATION_POLICIES_MISSING and
+  hands out no context, so SLGetApplicationPolicy and
+  SLUnloadApplicationPolicies are SL_E_APPLICATION_POLICIES_NOT_LOADED
+  for whatever context they are given -- measured, as is the order they
+  check in: a NULL context, value name or required output is
+  E_INVALIDARG before the context is looked up, while
+  SLGetApplicationPolicy's data type stays optional;
+  SLPersistRTSPayloadOverride, undocumented, is E_NOTIMPL. Nothing is
+  activated offline, there being no product key to derive an
+  installation id from: SLGenerateOfflineInstallationId answers
+  SL_E_VALUE_NOT_FOUND for a SKU the store does not hold and
+  SL_E_PKEY_NOT_INSTALLED for one it holds,
+  SLDepositOfflineConfirmationId SL_E_PRODUCT_SKU_NOT_INSTALLED and
+  SL_E_PKEY_NOT_INSTALLED -- the two differ on the unknown SKU,
+  measured, and the deposit answers the SKU before it looks at the
+  identifier strings at all, empty ones included -- and no output is
+  ever written. Neither reads those strings, so no SL_E_CIDIID_* code
+  is used: gala will not claim it checked their digits. The Ex forms,
+  which take an SL_ACTIVATION_INFO_HEADER, take it only as a NULL
+  pointer: any header, the default one included, is E_INVALIDARG, which
+  is what Windows answers while no key is installed. What Windows
+  answers for a SKU its store does hold is not measured, which would
+  mean generating an installation id from this machine's product key.
+  Word's licensing asks for the first of the four by name once the
+  plugin pair answers. No plugin can be registered, there being no
+  service to register one with:
+  SLRegisterPlugin and SLUnregisterPlugin, which no public header
+  declares and Office's licensing reaches through a delay load, answer
+  SL_E_LUA_ACCESSDENIED once their pointers and handle are good -- what
+  Windows answers a caller that is not elevated, which Office is not --
+  with E_INVALIDARG for a NULL handle or a NULL pointer, the pointers
+  looked at first (measured by calling the exports: nothing past the
+  third argument of the one or the second of the other changes an
+  answer, and what the plugin pointer points at is never looked into). The name missing was what
+  stopped Word: a delay load that resolves to nothing is
+  ERROR_PROC_NOT_FOUND, the 0x8007007F
+  Office.Licensing.FullValidation reported before Word's "(6)" box. XrML
   signatures are not verified, where Windows refuses a license that is
   not signed (`sppc_test` runs its round trip only where its unsigned
   license is taken). A license file's id is a hash of its bytes (what
@@ -10919,7 +12402,7 @@ stations and desktops a program creates are refused until stage 3).
   name in
   `user/slc/exports.txt`, which build.rs turns into
   `/EXPORT:<name>=sppc.<name>` for the 31, so a license, SKU or policy
-  asked of slc is answered from the store sppc keeps; the 18 of them
+  asked of slc is answered from the store sppc keeps; the 11 of them
   sppc does not implement resolve to nothing, as an absent export does,
   and start working when sppc has the function. Of the 9:
   SLGetWindowsInformation and SLGetWindowsInformationDWORD answer
@@ -10954,9 +12437,9 @@ stations and desktops a program creates are refused until stage 3).
   element by local name and namespace, `found` FALSE with S_OK when it
   is not there and WS_E_INVALID_FORMAT when the caller passed no
   `found`), WsReadStartElement, WsReadEndElement, and WsReadType for
-  WS_WSZ_TYPE (a string onto the heap) and WS_UINT32_TYPE (a number;
-  WS_E_NUMERIC_OVERFLOW for one that does not fit) under both element
-  mappings. The reader reads ahead: a read that consumes a node leaves
+  WS_WSZ_TYPE (a string onto the heap), WS_UINT32_TYPE (a number;
+  WS_E_NUMERIC_OVERFLOW for one that does not fit) and WS_STRUCT_TYPE
+  (an element into a C struct, below) under both element mappings. The reader reads ahead: a read that consumes a node leaves
   it on the node after that one, which is what Windows' reader does
   (its ROW and COLUMN stand there, measured) and the reason a document
   with two root elements fails at the first root's end tag and not at
@@ -10972,6 +12455,47 @@ stations and desktops a program creates are refused until stage 3).
   read of a value the document does not hold -- a number that is not
   one, a number too big for its type, an element where a value was
   expected -- faults the reader, as a malformed document does.
+  A WS_STRUCT_TYPE read fills a C struct from its
+  WS_STRUCT_DESCRIPTION: the fields in the order the description names
+  them, each written at its own offset, and nothing zeroed up front, so
+  a read that fails partway leaves the fields it got to written and the
+  rest as the caller had them -- which is what Windows leaves behind
+  (measured). WS_READ_REQUIRED_VALUE writes into the caller's struct and
+  requires the value size to be the description's own size;
+  WS_READ_REQUIRED_POINTER puts the struct on the heap and writes the
+  pointer to it. The field mappings read are WS_ATTRIBUTE_FIELD_MAPPING
+  (from the start tag's attributes), WS_ELEMENT_FIELD_MAPPING (the child
+  element of that name and namespace, a scalar or a described struct of
+  its own), WS_REPEATING_ELEMENT_FIELD_MAPPING (the items inside the
+  wrapper element the field names, as a heap array with its count at
+  `countOffset`) and WS_TEXT_FIELD_MAPPING (the element's own text, read
+  as the content mapping reads it). Attribute fields come before every
+  other field, and Windows answers for that order before it touches the
+  document -- an attribute field after an element field is
+  WS_E_INVALID_FORMAT with nothing written (measured) -- which is why
+  gala validates every field first: its mapping, its names, its option
+  bits, its value size, and that `offset` plus that size is inside the
+  struct. So are the other mistakes in a description, all answered
+  before the document is read: a field past the end of the struct, a
+  field whose namespace is NULL rather than the empty string,
+  WS_FIELD_POINTER on a field that does not repeat, and a repeating
+  field that names no wrapper element, no item name or a `countOffset`
+  the struct has no room for are E_INVALIDARG; two fields at one offset
+  are allowed (measured). WS_FIELD_OPTIONAL zeroes the field's
+  slot when the element is not there and reads on, where a missing
+  element is otherwise WS_E_INVALID_FORMAT. Content after the last field
+  and an attribute no field names are both WS_E_INVALID_FORMAT unless
+  the struct carries WS_STRUCT_IGNORE_TRAILING_ELEMENT_CONTENT or
+  WS_STRUCT_IGNORE_UNHANDLED_ATTRIBUTES; a namespace declaration
+  (`xmlns`, `xmlns:p`) is never an attribute a field has to name, which
+  is why the reader keeps a start tag's attributes rather than dropping
+  them with the tag. A repeating field writes the array, the pointer and
+  the count it reached before it refuses content inside the wrapper that
+  is no item, because that is what Windows leaves behind (measured); an
+  empty wrapper is a count of none with a pointer that is not null. The
+  whole contract is measured before gala reads one struct:
+  `webservices_test`'s 31 struct cases are the answers this machine's
+  Windows gives, in both widths.
   WsGetReaderProperty answers for the settings and the position, in
   Windows' own order of refusals (measured): a reader with no input
   refuses every id with WS_E_INVALID_OPERATION and a faulted one with
@@ -10996,7 +12520,14 @@ stations and desktops a program creates are refused until stage 3).
   encoding only; every other WS_TYPE, type mapping, read option and
   encoding is recorded in the missing-features ledger with the number
   it was handed and answered WS_E_NOT_SUPPORTED, so a program that
-  needs more says which. MAX_ATTRIBUTES, MAX_NAMESPACES,
+  needs more says which. A described struct names its own gaps the same
+  way, each with the number it was handed: a struct with a `parentType`
+  or `subTypes`, a struct option gala does not know, a read option that
+  is neither of the two above, a field mapping or field option bit it
+  does not read, a field value type it cannot write, and a struct field
+  under a mapping that is not the element one. Items that are pointers
+  to their values are recorded too, but answered WS_E_INVALID_FORMAT,
+  which is the code Windows gives them (measured). MAX_ATTRIBUTES, MAX_NAMESPACES,
   READ_DECLARATION and the stream and trim sizes are taken, kept and
   recorded as "other" instead of refused: the reader is created and the
   ledger names what a program asked for, where a refusal that ends the
@@ -11155,8 +12686,9 @@ those ordinals). `user/d2d1`, x64 only; `d2d1_test`, whose expected
 values are those of Wine's d2d1 tests (run on Windows) and Microsoft's
 documentation, the `d2d1_window` screen scenario (a window drawn
 through a window render target; `d2d1_test window`) and
-`d2d1_device_test` (Direct2D 1.1 over a program's own Direct3D 11
-device, the path Office draws with).
+`d2d1_device_test` (Direct2D 1.1 and 1.2 over a program's own Direct3D
+11 device, the path Office draws with) and `d3d10_1_test` (Direct2D 1.0
+over a surface of one, the path Word takes instead).
 
 - **Objects**: every object starts with a vtable and a reference count
   (as windowscodecs's); every resource (brush, bitmap, geometry, stroke
@@ -11168,11 +12700,12 @@ device, the path Office draws with).
 - **The factory**: each D2D1CreateFactory is a new object; it answers
   ID2D1Factory and ID2D1Multithread (on both kinds, as Windows 10's
   does; Enter/Leave hold a critical section on a multi-threaded factory,
-  nothing on a single-threaded one). It answers ID2D1Factory1 as well
-  (CreateDevice, below); ID2D1Factory2 and later are not answered
-  (recorded), and ID2D1Factory1's own stroke styles, path geometries,
-  drawing state blocks, GDI metafiles and effect registry are recorded
-  and E_NOTIMPL.
+  nothing on a single-threaded one). It answers ID2D1Factory1 and
+  ID2D1Factory2 as well (CreateDevice, below) -- one object, every
+  interface, so its vtable is ID2D1Factory2's twenty-eight methods;
+  ID2D1Factory3 and later are not answered (recorded), and
+  ID2D1Factory1's own stroke styles, path geometries, GDI metafiles and
+  effect registry are recorded and E_NOTIMPL.
 - **Render targets** (`target.rs`): one object, four backings. A WIC
   bitmap target keeps a buffer of its own, read from the bitmap at
   BeginDraw and written back at EndDraw through IWICBitmap::Lock (any
@@ -11184,14 +12717,33 @@ device, the path Office draws with).
   only when something was drawn (GDI's drawing between them survives an
   empty frame). A window target keeps its DIB section between frames
   and copies it to the window's DC at EndDraw. A device context
-  (below) is the fourth. The transform then the
+  (below) is the fourth, and a Direct2D 1.0 DXGI surface render target
+  (below) is one of those built over the program's surface.
+  The transform then the
   DPI scale (DPI/96) take DIPs to device pixels; GetSize is in DIPs
   (D2D1_UNIT_MODE_PIXELS leaves the DPI scale out, so they are pixels).
   Drawing outside BeginDraw/EndDraw draws nothing and fails the next
   EndDraw with D2DERR_WRONG_STATE; clips or layers left pushed fail it
-  with D2DERR_PUSH_POP_UNBALANCED.
-- **The device and its contexts** (`device.rs`, Direct2D 1.1): this is
-  how Office draws. ID2D1Factory1::CreateDevice takes the program's
+  with D2DERR_PUSH_POP_UNBALANCED. A frame that failed presents all the
+  same what it drew before it failed, which is what Direct2D leaves in
+  the target (measured, `d2d1_test`).
+- **Drawing state blocks** (`state.rs`, ID2D1DrawingStateBlock and 1.1's
+  ID2D1DrawingStateBlock1): a target's drawing state held away from the
+  target -- its transform, its two antialias modes, its tags and its
+  text-rendering parameters, and from 1.1 the primitive blend and the
+  unit mode -- which SaveDrawingState writes into and RestoreDrawingState
+  reads back (Word makes two of them before it draws anything). One
+  object answers both interfaces, holds the 1.1 description whichever
+  interface made it, and lets the 1.0 SetDescription leave the primitive
+  blend and the unit mode as they stand, as Windows' does; a block of
+  another factory is recorded and does nothing, and restoring a state
+  whose unit mode or primitive blend a plain render target has no use for
+  keeps the state the block holds. The parameters are DirectWrite's
+  (IDWriteRenderingParams, "DirectWrite"): they are kept and handed back,
+  as no text is drawn yet.
+- **The device and its contexts** (`device.rs`, Direct2D 1.1 and 1.2):
+  this is how Office draws. ID2D1Factory1::CreateDevice takes the
+  program's
   IDXGIDevice (on gala, DXVK's over lavapipe: GPU G2) and gives an
   ID2D1Device; its CreateDeviceContext gives a render target of the
   fourth kind, with a buffer of its own and no size until SetTarget
@@ -11200,6 +12752,14 @@ device, the path Office draws with).
   swap chain's back buffer): the surface's IDXGISurface::GetDesc gives
   the size and format, and QueryInterface for ID3D11Texture2D the
   texture behind it, whose device's immediate context writes into it.
+  Properties the program gives are taken as they are; without them the
+  bitmap is the surface's own -- its format, premultiplied alpha, 96 dpi
+  and the options the texture's bind flags imply: a render target makes
+  it D2D1_BITMAP_OPTIONS_TARGET and a texture no shader may read
+  CANNOT_DRAW, so a swap chain's back buffer is both. An alpha mode of
+  UNKNOWN is refused here (D2DERR_UNSUPPORTED_PIXEL_FORMAT) although
+  CreateBitmap takes it, and a DPI of zero is left at zero rather than
+  made 96 (all measured, `d2d1_device_test`).
   Drawing stays in software: BeginDraw fills the context's buffer from
   the target bitmap, the rasterizer draws the frame, and EndDraw (or
   Flush) writes the buffer back into the bitmap and through it into the
@@ -11207,10 +12767,53 @@ device, the path Office draws with).
   into a texture the program uses as a render target that needs neither
   a shader nor a staging texture of our own. A context with no target
   is 0 x 0 and its frame fails with D2DERR_WRONG_STATE, as Direct2D's
-  does. Nothing here is linked against: every Direct3D and DXGI call
+  does; a bitmap set as the target that is no target (no
+  D2D1_BITMAP_OPTIONS_TARGET) leaves the frame D2DERR_INVALID_TARGET, as
+  SetTarget itself returns nothing (measured). Nothing here is linked against: every Direct3D and DXGI call
   goes through the vtable slot its interface declares, so d2d1.dll
   imports no Direct3D and works with whichever d3d11.dll the program
   brought. Test: `d2d1_device_test`.
+- **Direct2D 1.2** (d2d1_2.h), the version Word asks the factory for:
+  one more interface at each step, each answered by the same object as
+  the one it inherits from, so a device's vtable is ID2D1Device1's
+  twelve methods and a context's ID2D1DeviceContext1's ninety-five.
+  ID2D1Factory2::CreateDevice gives an ID2D1Device1, whose rendering
+  priority (NORMAL or LOW: a hint to yield the GPU, which gala's
+  software drawing does not need) is answered as it was set, and whose
+  CreateDeviceContext gives an ID2D1DeviceContext1. That context adds
+  geometry realizations: Direct2D tessellates a geometry once at a
+  flattening tolerance and draws the tessellation many times, while
+  gala's rasterizer flattens as it draws, so a realization keeps the
+  path itself (and a stroked one its width and stroke style) and
+  DrawGeometryRealization fills or strokes it like FillGeometry or
+  DrawGeometry -- the same pixels, at the rasterizer's own tolerance
+  rather than the one asked for. Test: `d2d1_device_test`.
+- **A DXGI surface render target**
+  (`target.rs`, ID2D1Factory::CreateDxgiSurfaceRenderTarget): Direct2D
+  1.0's way onto a texture of the program's own Direct3D, which is what
+  a program draws into when it makes its own device without asking
+  Direct2D for one -- Word, over the Direct3D 10.1 device below. From
+  Windows 8 on every render target is a device context as well (Direct2D
+  1.1 merged the interfaces), and a program on the 1.0 path counts on
+  it: it asks the target it is given for ID2D1DeviceContext1 and for the
+  ID2D1Device behind it. So this is not a backing of its own but the
+  fourth kind built from the surface -- the surface's ID3D11Texture2D
+  names its Direct3D 11 device, that device's IDXGIDevice gives an
+  ID2D1Device, that device a context, and an ID2D1Bitmap1 over the very
+  surface (D2D1_BITMAP_OPTIONS_TARGET) is the context's target. So the
+  frame reaches the texture through the one UpdateSubresource write
+  every Direct2D path here shares, and a program that asks the target
+  for its own target (GetTarget, then ID2D1Bitmap1::GetSurface) is
+  handed back the surface it passed in, as Windows' Direct2D hands it
+  back. Those three calls are gala's own rather than the program's, so
+  they are not recorded (OBSERVABILITY). The surface has to be a
+  Direct3D 11 texture, not multisampled (E_INVALIDARG, recorded) and
+  B8G8R8A8, the format every bitmap of this Direct2D has (another one is
+  recorded and D2DERR_UNSUPPORTED_PIXEL_FORMAT); the properties' format
+  must be the surface's, UNKNOWN taking it, with premultiplied or
+  ignored alpha. The surface's own pixels are not read back at
+  BeginDraw, as a target bitmap's are not either: a frame draws over all
+  of its own. Test: `d3d10_1_test`.
 - **No GPU of its own**: every target draws in software, also when
   D2D1_RENDER_TARGET_TYPE_HARDWARE is asked for (recorded): gala's own
   d3d11 has no device (GPU G0), and this is what Windows' Direct2D gives
@@ -11232,7 +12835,10 @@ device, the path Office draws with).
   with clamp, wrap and mirror, bitmaps (nearest or bilinear, through
   the bitmap's DPI), each sampled at the pixel's centre through the
   inverse of brush transform x target transform; source-over into 8-bit
-  premultiplied pixels, rounded to nearest.
+  premultiplied pixels, rounded to nearest -- where Direct2D quantises
+  the source's alpha to 8 bits first and blends in integers, so a half
+  transparent channel can come out one off (ROADMAP's Direct2D item
+  names the divergence).
 - **Geometries** (`geometry.rs`): rectangles, rounded rectangles,
   ellipses (four Béziers) and path geometries, kept as figures of lines
   and cubics; quadratics become cubics, arcs become quarter-turn cubics
@@ -11240,16 +12846,45 @@ device, the path Office draws with).
   (one sink), then closed; an out-of-order sink call puts it in error,
   and its queries and Close answer D2DERR_WRONG_STATE (Wine's
   test_path_geometry); a closed figure counts its closing line as a
-  segment. GetBounds, GetWidenedBounds, FillContainsPoint,
-  StrokeContainsPoint, ComputeArea and ComputeLength work on the
-  flattened figures.
+  segment. FillContainsPoint, StrokeContainsPoint, ComputeArea and
+  ComputeLength work on the flattened figures, ComputeArea on the filled
+  ones alone while ComputeLength measures the hollow ones too.
+- **The two bounds are two queries** (all measured, `d2d1_test`):
+  GetBounds is the fill's, so a hollow figure is not in it (a fill does
+  not draw one) and a path of nothing but hollow figures has no bounds
+  at all -- the rectangle Direct2D answers for a geometry with nothing
+  to measure has +inf corners and +FLT_MAX extents, not the inverted
+  infinities one would guess. GetWidenedBounds is the stroke's: at width
+  zero the points of every figure, hollow ones included, and above it
+  the bounds of the outline the rasterizer would stroke, so the caps,
+  the joins and the miter limit of the stroke style are in it. That
+  widening happens in the geometry's own coordinates and the transform
+  applies to the outline afterwards, as Direct2D does it, so a transform
+  that scales the axes differently is not the same as widening what it
+  already scaled. A negative width is its absolute value; a figure of
+  one point has no outline although stroking it draws its cap; and a
+  closed figure of two points doubles back on itself, so its join has no
+  miter tip of its own and Direct2D takes it to the miter limit along
+  the segment, whatever the segment's length.
+- **Meshes** (`mesh.rs`, ID2D1Mesh and ID2D1TessellationSink): a list of
+  triangles a program tessellated itself, which Direct2D hands to the
+  hardware as they are. A mesh takes its triangles once: Open gives the
+  one sink it will ever give (a second Open, before or after the sink's
+  Close, is D2DERR_WRONG_STATE), and until that Close it has no
+  tessellation, so filling it fails the frame. FillMesh puts each
+  triangle through the target's transform and clip and composes it on its
+  own, the way the hardware draws a triangle list, so two triangles of
+  one mesh that overlap blend twice under a half transparent brush; the
+  winding does not matter. It is aliased-only, as Direct2D's is: with the
+  antialias mode at per-primitive the frame fails D2DERR_WRONG_STATE, and
+  a mesh of another factory fails it D2DERR_WRONG_FACTORY (all measured,
+  `d2d1_test`).
 - **Limits** (each recorded in the ledger, `d2d1.dll!...`): text
   (DrawText, DrawTextLayout, DrawGlyphRun: DirectWrite has no text
   layout yet), layers (PushLayer is counted, its mask not applied),
-  opacity masks and FillGeometry's opacity brush, meshes, drawing state
-  blocks, compatible render targets, shared bitmaps,
-  CreateDxgiSurfaceRenderTarget (the 1.0 way to a DXGI surface, which
-  device contexts replace), geometry groups and transformed geometries,
+  opacity masks and FillGeometry's opacity brush, compatible render
+  targets, shared bitmaps,
+  geometry groups and transformed geometries,
   Simplify, Tessellate, Widen, Outline, CombineWithGeometry, dashes
   (drawn solid), D2D1_GAMMA_1_0 (interpolated as 2.2), the GDI interop
   interface, bitmaps from WIC formats other than 32bppPBGRA and
@@ -11257,6 +12892,81 @@ device, the path Office draws with).
   effects, command lists, colour contexts, image brushes, DrawImage,
   DrawGdiMetafile, a primitive blend other than source-over and a
   perspective transform on DrawBitmap.
+
+### Direct3D 10.1
+
+`user/d3d10_1`. What Word asks for when it does not take Direct2D's own
+device: `D3D10CreateDevice1` for a feature level 10.1 device, which it
+then draws into through Direct2D 1.0's
+ID2D1Factory::CreateDxgiSurfaceRenderTarget (above). gala has no
+Direct3D of its own (GPU G0), so this DLL is Direct3D 10.1 over
+Direct3D 11: it loads the program's own `d3d11.dll` by name -- on gala
+DXVK over Mesa's lavapipe, beside the exe (GPU G2) -- and every object
+it hands out is a Direct3D 11 object with a Direct3D 10 face. The
+expected answers are those of `user/d3d10_1_test` run on Windows.
+
+- **Nothing is linked against**: every call into Direct3D 11 goes
+  through the vtable slot d3d11.h declares, so this DLL imports no
+  Direct3D at all and works with whichever `d3d11.dll` the program
+  brought. D3D10CreateDevice1 loads it by bare name (LoadLibraryW, so
+  the executable's directory before System32) and takes
+  D3D11CreateDevice from it.
+- **The structures are the same** (d3d10.h, d3d10_1.h, d3d11.h): a
+  D3D10_TEXTURE2D_DESC has the fields, the order and the values of a
+  D3D11_TEXTURE2D_DESC, and so do the usages, the bind flags, the
+  CPU-access and misc flags, D3D10_MAP, the resource dimensions, the
+  format-support bits and the feature-level numbers, so what a caller
+  passes is passed on as it is. Two things differ and are translated:
+  the driver type (D3D10_DRIVER_TYPE_HARDWARE is 0 where Direct3D 11's
+  is 1, and so on down the enum) and D3D10_MAPPED_TEXTURE2D, which has
+  no depth pitch. D3D10_CREATE_DEVICE_BGRA_SUPPORT is asked of
+  Direct3D 11 whatever the caller asked for: Direct2D needs it.
+- **The device** (`device.rs`): one object answering ID3D10Device and
+  ID3D10Device1 alike, so its vtable is the longer one (a hundred and
+  one slots), holding the Direct3D 11 device and its immediate context.
+  CreateTexture2D, CopyResource, Flush, GetFeatureLevel,
+  GetCreationFlags, GetDeviceRemovedReason, CheckFormatSupport,
+  CheckMultisampleQualityLevels and the private data are its own.
+  CheckMultisampleQualityLevels answers what Direct3D 11 answers and
+  leaves a ledger row when that is no quality level for a sample count
+  Direct3D allows: the count is an answer a program acts on and the
+  call succeeds while giving it, so nothing else would show it
+  (`d3d10_1_test` measures the counts against real Windows, which
+  offers a level for 1, 2, 4, 8 and 16 on B8G8R8A8_UNORM where the
+  renderer under gala offers one for 1, 4 and 8).
+  QueryInterface for an interface that is not one of its own is
+  forwarded to the Direct3D 11 device, which is how a program reaches
+  the IDXGIDevice under it (the adapter's name comes from there).
+- **The textures** (`texture.rs`): an ID3D10Texture2D over the
+  Direct3D 11 texture, with GetDesc, the private data, GetType and the
+  eviction priority forwarded to it and Map and Unmap made into the
+  Direct3D 11 context's. QueryInterface for anything else goes to the
+  real texture, so the IDXGISurface a program hands Direct2D and the
+  ID3D11Texture2D Direct2D looks for behind it are the real ones: a
+  frame drawn in software reaches the texture through the same
+  UpdateSubresource as a device context's target bitmap, and on Windows
+  the two interfaces are two faces of one object as well.
+- **Everything else is recorded**: ID3D10Device1's other eighty-seven
+  methods -- the pipeline (shaders, input layouts, buffers, draws), the
+  views, the states, the queries, the other resources -- answer
+  E_NOTIMPL under their own name (`d3d10_1.dll!ID3D10Device1::...`), so
+  a run says which of them a program asks for and what is implemented
+  is what is asked for rather than what the header declares.
+  D3D10CreateDevice1 and the calls that work are recorded with their
+  HRESULT (0 for success), and a request this DLL turns away -- a driver
+  type Direct3D 11 has none of, no feature level, flags it drops -- with
+  what was asked for (`level << 32 | flags << 8 | driver type`), so a
+  program that gets no device says why (OBSERVABILITY "Missing-features
+  ledger"). None of those records is written per method: the stubs come
+  from one `recorders!` macro and the implemented slots' records from
+  `cargo xtask gen-trace` (WORKFLOW "Generated code"), and both kinds
+  report to an armed `trace_from=` trace, so a program's calls into this
+  device can be read in order and not only as one row each
+  (OBSERVABILITY "Call tracing", scenario `trace_from_d3d10_test`).
+- **Limits**: a device asked for with an SDK version other than
+  D3D10_1_SDK_VERSION is E_INVALIDARG (Windows'), D3D10CreateStateBlock
+  is still G0's stub, and `d3d10.dll` (Direct3D 10.0 and its effects)
+  stays one too. Test: `d3d10_1_test`.
 
 ### DirectWrite
 
@@ -11268,8 +12978,39 @@ Roman, ... are found as Selawik, as in gdi32. Every object reachable from
 it is static (AddRef/Release count nothing): factory, collection, family
 (also the font list), fonts, faces (metrics, glyph indices and design
 metrics, font tables in place), files with the local file loader (paths)
-and streams, localized strings (en-us). Each factory method not built
-yet records its own name (`dwrite.dll!IDWriteFactory::<method>`).
+and streams, localized strings (en-us). Each method not built yet
+records its own name, interface and all
+(`dwrite.dll!IDWriteFactory3::GetSystemFontSet`), and a call about an
+interface gala has not got names the whole IID
+(`dwrite.dll!QueryInterface({GUID}): refused`), the first dword naming
+an interface only to a reader who already has the list to match it
+against.
+
+The factory's later revisions (IDWriteFactory1 through 7, each only
+adding methods to the one before) are on Windows the same object, which
+answers every one of their IIDs through QueryInterface and through
+DWriteCreateFactory -- measured, not assumed. gala answers a revision
+when the methods that revision adds exist, and refuses it until then
+(E_NOINTERFACE, the whole IID recorded), the one place DirectWrite
+diverges on purpose: a program asks for the revision it would like and
+takes a fallback when it is refused, while a method answering E_NOTIMPL
+is an answer it did not plan for. Chromium is the measurement -- it asks
+for IDWriteFactory2, and with that answered its first call of it
+(GetSystemFontFallback) ends the browser on a CHECK, where the refusal
+costs it only its font fallback. The vtable is IDWriteFactory7's whole
+length all the same: a program that takes the factory for a later
+revision on the Windows version alone, rather than asking, lands on a
+slot that records the method's name where a word past the end of the
+table would be called as a function, and that is where a revision's
+methods go when one is implemented. Its GDI interop object (`GetGdiInterop`, one per factory on
+Windows, so one static object here), which bridges a font and a
+LOGFONT, answers IDWriteGdiInterop and IDWriteGdiInterop1 as itself;
+none of its methods is built, each recording its own name, so the run of
+a program that wants one names it. Test: `dwrite_test` step 11, which
+takes either answer for a revision -- Windows' object or gala's refusal
+-- because that program runs on Windows too (`user/windows/ci-passing.txt`);
+the refusal itself is pinned by the `dwrite_test` scenario, which expects
+the ledger row with the IID in it.
 
 Custom font files and collections (the renderer's font proxy: its
 collection loader enumerates the browser's handles to the system's font
@@ -11280,6 +13021,20 @@ CreateCustomFontCollection enumerates the loader's files and, when they
 are system fonts, gives the system collection. A font gala does not ship
 is left out (ledger: `(not a gala font)`); with none, the call fails
 with DWRITE_E_FILENOTFOUND. Test: `dwrite_test` step 7.
+
+Text-rendering parameters (`params.rs`, IDWriteRenderingParams): the
+gamma, the enhanced contrast, the ClearType level, the pixel geometry
+and the rendering mode a program reads before it draws text, which
+Direct2D's drawing state blocks carry and which Word asks the factory
+for before its first frame. One object answers all four interfaces
+(...1's grayscale enhanced contrast, ...2's grid fit mode, ...3's
+rendering mode), as Windows' does. gala has one display and no monitor
+profile, so the factory's own set and a monitor's are the same set, the
+values Windows answers for a plain sRGB display (gamma 1.8, contrast
+1.0, grayscale contrast 1.0, ClearType level 1.0, RGB geometry, default
+mode and grid fit); a custom set keeps what it was given, out-of-range
+values being E_INVALIDARG as Windows has them. Test: `dwrite_test`'s
+`params`.
 
 Glyphs (`glyphs.rs`), as Skia's scaler draws text: CreateGlyphRunAnalysis
 rasterizes the run with fontdue (as gdi32 draws Selawik) into an
@@ -11307,7 +13062,10 @@ snapshot's own PDBs (WORKFLOW "Chromium (BR)").
   compatible targets, effects or command lists ("Direct2D" lists them).
 - DirectWrite: custom collections and files hold only the system's
   fonts (gala's font objects are static); glyph run analysis without
-  rotation, skew or sideways runs; no text layout, IDWriteFactory1+.
+  rotation, skew or sideways runs; no text layout. The later factory
+  revisions are refused (none of their methods is implemented), and the
+  GDI interop object answers for itself but implements none of its own
+  ("DirectWrite").
 - Mitigation policies are kept, not enforced; no sandbox (stage 3).
 - One Windows Runtime class (PackageManager, with no packages); no
   shell namespace objects, no COM proxies (see their sections).
@@ -11644,7 +13402,43 @@ dotted host, the Local Intranet zone for a plain one; other schemes the
 Internet zone; a relative URL E_INVALIDARG; the ID `scheme:host` or
 "file:" then the zone's DWORD), each zone asked recorded to the ledger
 ("other"); ProcessUrlAction, QueryCustomPolicy and the zone mappings
-are E_NOTIMPL, recorded; its IUri functions are still stubs. wldp.dll answers
+are E_NOTIMPL, recorded. It has the URL moniker as well
+(MkParseDisplayNameEx, CreateURLMoniker, CreateURLMonikerEx,
+`urlmk.rs`, `urlmon_test`), which is what Word parses every name it is
+given with: a name whose scheme is one of the fourteen urlmon claims
+(ftp, http, https, file, mailto, telnet, mk, about, res, javascript,
+vbscript, local, its, ms-its) becomes a URL moniker, and every other
+name is forwarded to ole32's MkParseDisplayName, so a path to a file is
+still a file moniker and a bare word still MK_E_SYNTAX. Its own
+arguments are refused more strictly than ole32's: each of the four
+NULLs and an empty name is E_INVALIDARG with *both* out parameters left
+untouched, where ole32's MkParseDisplayName zeroes them on every
+refusal but those. The name is canonicalised as Windows canonicalises
+it, measured case by case: the scheme matched whole, without regard to
+case and lowercased (`local:` alone kept as it was given), leading
+whitespace refused, a hierarchical scheme's empty path filled with `/`,
+its host lowercased and a default port dropped, dot segments resolved
+with Windows' trailing-slash rule, a `%XX` escape of an unreserved
+character decoded and nothing else touched, `file:` written in Windows'
+own shape (`file:///C:/x` becomes `file://C:\x`), and `its:` and
+`ms-its:` given the `::/` their store names end in. The moniker answers
+IUnknown, IMoniker, IPersist, IPersistStream and IAsyncMoniker as
+itself, IsSystemMoniker MKSYS_URLMONIKER, hashes and compares its whole
+name without regard to case, resolves a relative name against itself
+(ParseDisplayName, RelativePathTo, Reduce), composes with another URL
+moniker by taking the right-hand name and leaves every other composite
+to ole32 with MK_E_NEEDGENERIC -- which is why CreateGenericComposite
+asks before it joins -- inverts to MK_E_NOINVERSE, and saves itself in
+the stream Windows writes: a 4-byte length, the name with its NUL, and
+a fixed 24-byte tail. Limits, each with a ledger row where a program
+meets it: nothing is fetched, so BindToObject, BindToStorage and
+GetTimeOfLastChange are E_NOTIMPL with the URL in the row; IROTData,
+IUriContainer and IMarshal are refused cleanly (E_NOINTERFACE) after a
+row of their own; CommonPrefixWith is E_NOTIMPL; and a URL is at most
+1024 characters. The four ole32 entry points it needs are resolved
+lazily (LoadLibraryW and GetProcAddress, as `shlwapi` does), so loading
+urlmon does not pull ole32 into every program that loads it. Its IUri
+functions are still stubs. wldp.dll answers
 as an unlocked Windows without App Control: WldpQueryWindowsLockdownMode
 UNLOCKED (no S mode), WldpGetLockdownPolicy WLDP_LOCKDOWN_DEFINED_FLAG
 alone for every host, WldpIsDynamicCodePolicyEnabled FALSE. crypt32's own
@@ -12083,10 +13877,27 @@ same program as SYSTEM).
   STATUS_OBJECT_PATH_SYNTAX_BAD, as Windows reports them),
   OpenInputDesktop (the process's station's Default, a new handle each
   time; STATUS_INVALID_DEVICE_REQUEST from a station that cannot receive
-  input), GetUserObjectInformationW/A (UOI_FLAGS, UOI_NAME, UOI_TYPE,
-  UOI_IO; the size with the NUL, also when short; the A form reports
-  the UTF-16 size when short and the ANSI bytes on success, as Windows
-  does), EnumWindowStationsW (the caller's session's), EnumDesktopsW.
+  input), GetUserObjectInformationW/A (UOI_FLAGS, UOI_NAME, UOI_TYPE and
+  UOI_IO, which is a desktop's alone -- a window station answers
+  ERROR_INVALID_FUNCTION, as Windows does; the size with the NUL, also
+  when short; the A form reports the UTF-16 size when short and the ANSI
+  bytes on success, as Windows does),
+  SetUserObjectInformationW/A, whose two routes the handle tells apart
+  (measured on 26100): a window station or desktop handle takes
+  UOI_FLAGS and nothing else, over a buffer that holds a whole
+  USEROBJECTFLAGS (a shorter one is ERROR_INVALID_DATA), and since what
+  a station is follows the session and not a write through one of its
+  handles, a write of what the getter already answers succeeds as on
+  Windows while one that would change something succeeds with a ledger
+  row saying it did not; the current process's pseudo handle is the
+  other route, taking UOI_TIMERPROC_EXCEPTION_SUPPRESSION and nothing
+  else (ERROR_INVALID_FUNCTION) as a BOOL of exactly four bytes, where a
+  real handle to the same process is ERROR_INVALID_PARAMETER and the
+  value cannot be read back -- gala calls a TIMERPROC with no handler
+  around it, which is what FALSE asks for, so TRUE leaves a row and
+  succeeds. Office's shared runtime delay-loads this function, which is
+  why its absence ended Word's startup. EnumWindowStationsW (the
+  caller's session's), EnumDesktopsW.
 - **Limits**: no DACLs on stations and desktops (any process of the
   session may open them); CreateWindowStation and CreateDesktop are
   unsupported (ledger; BR stage 3, Chromium's sandbox); SwitchDesktop
@@ -12638,8 +14449,11 @@ names and connections as a Linux program's.
 - **A connection** (`Conn`) holds a queue toward each side (records:
   bytes, the rights that came with them, the quota charge for them),
   each side's shutdown flags as Linux keeps them (RCV, SEND; a stream
-  or seqpacket side that closes sets both on its peer) and arrival
-  counters (epoll's EPOLLET). It references its sockets' waiters, not
+  or seqpacket side that closes sets both on its peer) and two
+  counters per side for epoll's EPOLLET: arrivals (bytes, a message, a
+  shutdown) and room (each read by the peer that leaves the side
+  writable, its EPOLLOUT edge, which Linux raises from the reader's
+  read); `Socket::changes` is their sum. It references its sockets' waiters, not
   the sockets, so nothing cycles. connect makes the listener's side at
   once and queues it for accept (backlog + 1 may wait, as Linux; then
   `Error::Full` with the listener's waiters to block on).
@@ -12662,7 +14476,10 @@ names and connections as a Linux program's.
   for such cycles).
 - **Observability**: `unix::dump` in the state dump (`dump: unix:` a
   line per named socket: kind, creator, name, phase, queued, shutdown,
-  peer, waiters); the personality's events (`lx unix`, `lx unix
+  peer, waiters); every Linux process's unix fds, connected ones
+  included (`lx: pid P fd N: unix ...`), a connection showing both
+  directions (records and bytes queued, the arrivals count epoll's
+  EPOLLET compares); the personality's events (`lx unix`, `lx unix
   rights`).
 6. **`net` free of `nt`**: `kernel/src/net/` reaches threads, waits and
    time through `crate::runtime` (`kernel/src/runtime.rs`): the kernel's
@@ -13364,8 +15181,9 @@ The running parts (milestone 1; `lxrun=`):
   poll's (`poll::readiness`), masked by the events plus ERR and HUP;
   level-triggered entries report while ready, EPOLLET ones once after
   ADD/MOD and then only after their object moved (`poll::events_count`:
-  a pipe end's change counts, a socket's arrivals, `socket::arrivals`:
-  bytes or connections taken plus queued), EPOLLONESHOT ones once until
+  a pipe end's change counts, a unix socket's arrivals and room,
+  `unix::Socket::changes`, an inet socket's arrivals, `socket::arrivals`:
+  bytes or connections taken plus queued, with no EPOLLOUT edges yet), EPOLLONESHOT ones once until
   MOD. A closed fd whose description lives on (a dup) stays in the set;
   the description's last close removes it from every set
   (`Fd::watchers`, `Epoll::forget`); closing the epoll fd empties its
@@ -13620,7 +15438,10 @@ The running parts (milestone 1; `lxrun=`):
   event per clone (pid, tid, flags) after the core's `thread create`; a
   failed clone logs why. The state dump (OBSERVABILITY "State dump")
   lists every Linux thread (Linux and core tid, mask, pending, blocked
-  or running), every epoll set's entries and every futex waiter (pid,
+  or running; its NT thread line the Linux call it is in, with four
+  arguments and how long, `nt::thread::LxCall`, set and cleared by
+  `lx::dispatch` apart from the NT `in_syscall` that handover and hot
+  swap restart), every epoll set's entries and every futex waiter (pid,
   address, bitset, thread), so a hang shows who waits where. Ledger:
   `linux clone flags missing` (and vfork's CLONE_VM, unsupported thread
   flag sets), `linux signal action missing`
@@ -14774,10 +16595,11 @@ context menu, the start menu's tile). Test: `taskmgr_test`, scenario
   resident), commit charge, threads, handles (a Linux process's open
   fds), session, flags (Linux, has a taskbar window, elevated, WOW64,
   not responding, uninterruptible), the token's Linux uid, and texts:
-  the image (a Linux process's `comm`, what `ps` shows), the command
-  line, the user (the token user's account name: SYSTEM and the
-  services' names, a local account's, else the SID's string), the WSL
-  distribution, the taskbar window's title and HWND. Op 1 is the load:
+  the image (a Linux process's program file name: "The name and the
+  command line are one fact"), the command line, the user (the token
+  user's account name: SYSTEM and the services' names, a local
+  account's, else the SID's string), the WSL distribution, the taskbar
+  window's title and HWND. Op 1 is the load:
   per processor its busy and idle nanoseconds, physical memory and use,
   the commit charge, disk and network bytes, the process, thread and
   handle counts. Both answer STATUS_BUFFER_TOO_SMALL with the size
@@ -14815,9 +16637,22 @@ context menu, the start menu's tile). Test: `taskmgr_test`, scenario
   (`Core::cpu_ended_ns`, each adds its own at its exit) plus its live
   ones'. gala-um reports 0 (the host schedules: the `Threads` trait's
   defaults). ProcessTimes and GetSystemTimes do not use it yet (TODO).
-- **The command line** is kept on the core process when it starts
-  (`process::set_command_line` from `announce_start`) and replaced by
-  a Linux execve (its argv joined by spaces).
+- **The name and the command line are one fact**: a process keeps
+  both under the one lock (`process::Naming`), set when it starts
+  (`set_command_line` from `announce_start`) and replaced together by
+  a Linux execve -- the new program's file name and its argv joined
+  by spaces (`set_naming`). Invariant: whatever shows the two
+  together reads them in one go (`Core::with_naming`), so no row
+  carries one image's name beside another's command line. Two writes
+  read by two reads left a window as wide as an execve's
+  allocations: a child caught in one was listed as `sleep` with the
+  command line `/bin/sh`. A Linux row's image is this name and not
+  the main thread's `comm`, which a program may set to what it likes
+  (prctl) and which changes a moment before the command line does.
+  `taskmgr_test` runs 400 execves in a busybox distribution while
+  reading the list as fast as the queries come, and checks that
+  every row's image is the last component of its argv[0]
+  (`taskmgr_test: one image through <n> samples`).
 - **Distributions**: a Linux process belongs to the distribution whose
   tree is its root (`LxProcess::root`); the names come from the boot
   user's Lxss keys (`desktop::distro_roots`: DistributionName and
@@ -15223,7 +17058,7 @@ Linux host's Vulkan (as Wine's winevulkan does), in a VM through Venus.
 
 | Stage | Content | Tests | Status |
 |---|---|---|---|
-| G0 (for BR stage 2) | `dxgi.dll`, `d3d11.dll`, `d3d12.dll`, `dcomp.dll`, and for Office's shared code `d3d10_1.dll` (D3D10CreateDevice1, D3D10CreateStateBlock) and `d3d10.dll` (D3D10CreateEffectFromMemory), as gala stubs (`user/gpu_common.rs`): every device entry point fails with DXGI_ERROR_UNSUPPORTED (E_INVALIDARG for a missing output), its outputs set to NULL, the call in the ledger; dxgi's factory exists but lists no adapters (G2: the Vulkan loader needs it); d3d12's ordinals 101/102 pinned as Wine's spec numbers them (chrome.dll imports #101). Chromium's GPU process takes the failure as "no GPU" (its callers check `FAILED`); a Windows machine always has an adapter, so this is gala's contract until G2 | `gpu_stub_test` | done |
+| G0 (for BR stage 2) | `dxgi.dll`, `d3d11.dll`, `d3d12.dll`, `dcomp.dll`, and for Office's shared code `d3d10_1.dll` (D3D10CreateStateBlock; its D3D10CreateDevice1 is a real device now, "Direct3D 10.1") and `d3d10.dll` (D3D10CreateEffectFromMemory), as gala stubs (`user/gpu_common.rs`): every device entry point fails with DXGI_ERROR_UNSUPPORTED (E_INVALIDARG for a missing output), its outputs set to NULL, the call in the ledger; dxgi's factory exists but lists no adapters (G2: the Vulkan loader needs it); d3d12's ordinals 101/102 pinned as Wine's spec numbers them (chrome.dll imports #101). Chromium's GPU process takes the failure as "no GPU" (its callers check `FAILED`); a Windows machine always has an adapter, so this is gala's contract until G2 | `gpu_stub_test` | done |
 | G0 (Office's Click-to-Run UI) | `d3dcompiler_47.dll` (`user/d3dcompiler`, x64): D3DCreateBlob gives a real ID3DBlob; D3DCompile, D3DCompile2 and D3DCompileFromFile fail with E_NOTIMPL, no code and an error-message blob, recorded with the profile (no HLSL compiler until DXVK brings a device that can use shaders: ROADMAP G2) | `office_api_test` | stopgap |
 | G1 | virtio-gpu 2D | `virtio_gpu`, `virtio_gpu_reset` | built |
 | G2 (software 3D everywhere) | `vulkan-1.dll`, lavapipe as ICD, DXVK (d3d9/10/11, dxgi), vkd3d-proton (d3d12), llvmpipe `opengl32.dll`; all PREBUILT (fetched and checked by xtask, never committed), registered in the registry as on Windows | `vk_test` (instance, device, a triangle read back), `d3d11_test` (device, swap chain on an HWND, a frame in a screen check), `gl_test` (WGL context, glClear, SwapBuffers), then DXVK's and vkd3d-proton's test programs | OpenGL, Vulkan and Direct3D 11 built (`gl_test`, `vk_test`, `d3d11_test`); d3d12 and shaders to come |
@@ -15415,10 +17250,12 @@ GPU or a screen (`presenter=test`).
   `HKLM\SOFTWARE\Khronos\Vulkan\Drivers` (`user/mesa/lavapipe.regseed`,
   a scenario's `registry` module: what an installer writes). The loader
   finds drivers two ways on Windows: through the display adapters'
-  devnodes (cfgmgr32) and through that key. gala has no Plug and Play
-  device tree, so gala's `cfgmgr32.dll` has only the root devnode and
-  empty device lists (`cfgmgr32_test`; each list asked for is in the
-  ledger), and the key is what finds lavapipe. Presenting
+  devnodes (cfgmgr32) and through that key. gala's `cfgmgr32.dll`
+  answers the registry's device tree ("setupapi" above), which holds
+  the display's adapter and its monitor, and no devnode there carries
+  the `VulkanDriverName` value a vendor's installer writes, so the
+  loader finds no driver that way and the key is what finds lavapipe.
+  The class it asked for is in the ledger (`cfgmgr32_test`). Presenting
   (VK_KHR_win32_surface) is lavapipe's software swapchain: GetDC of the
   window kept for the swapchain's life, StretchBlt from a DIB section
   per present, which user32 shows as a kept DC's drawing (above).
@@ -15444,10 +17281,12 @@ GPU or a screen (`presenter=test`).
   wglUseFontOutlines; not implemented: GDI_ERROR and the ledger). Probes
   that are not failures show in the ledger too: Mesa's LoadLibrary of
   `d3d12.dll`, `vulkan-1.dll` and
-  `api-ms-win-appmodel-runtime-l1-1-2.dll` (`missing dll`), the loader's
-  GetProcAddress of gdi32's `D3DKMTEnumAdapters2` and
-  `D3DKMTQueryAdapterInfo` and its IDXGIFactory6 (`CreateDXGIFactory1
-  (interface)`, IID c1b6694f-...), and LLVM's search of every module for
+  `api-ms-win-appmodel-runtime-l1-1-2.dll` (`missing dll`), the
+  loader's question to the display driver for its adapters, which gala
+  answers with none (`gdi32.dll!D3DKMTEnumAdapters2(no adapters)`,
+  `reached`, the room offered as its detail; `user/gdi32/src/d3dkmt.rs`),
+  its IDXGIFactory6 (`CreateDXGIFactory1 (interface)`, IID
+  c1b6694f-...), and LLVM's search of every module for
   `__register_frame` (`missing export`).
 - **Observability**: Mesa's own messages go to standard error, which is
   the serial log (`MESA: error: ...`); unsupported paths and probes are
@@ -15473,12 +17312,17 @@ GPU or a screen (`presenter=test`).
   `loader_test`). DXVK's d3d11 finds its own dxgi first because a bare
   name is searched in the executable's directory before System32. Its
   CRT is the UCRT through the `api-ms-win-crt-*` sets (gala's
-  ucrtbase), and it reads the adapter's devnode through setupapi and
-  cfgmgr32, which have no device tree to show; everything else it
+  ucrtbase), and it reads the display's devnode through setupapi,
+  which answers from the registry's device tree (**setupapi** above),
+  and through cfgmgr32, which answers out of that same tree;
+  everything else it
   imports gala had already, beyond gdi32's `D3DKMT*` thunks (above).
   `d3d9`, `d3d8` and `d3d10core` are in the same release and follow
   with the programs that want them; DXVK ships no `d3d10`/`d3d10_1`
-  front-end, so Office's shared code keeps G0's stubs there.
+  front-end (it dropped Direct3D 10 in 2.0), so gala's own
+  `d3d10_1.dll` answers Direct3D 10.1 over DXVK's Direct3D 11
+  ("Direct3D 10.1"), which is the device Word draws with, and
+  `d3d10.dll` keeps G0's stub.
 - **Test**: `d3d11_test` (user/d3d11_test, C): d3d11.dll loaded at run
   time, D3D11CreateDeviceAndSwapChain at feature level 11_0 with a
   swap chain on a 400 x 300 window, the adapter behind the device named
@@ -15796,8 +17640,9 @@ under the root), with its items as children.
   window; IsTopmost = WS_EX_TOPMOST; WindowVisualState from
   IsIconic/IsZoomed; WindowInteractionState BlockedByModalWindow while
   disabled, else ReadyForUserInteraction (gala's reading; unverified);
-  WaitForInputIdle answers TRUE at once (gala does not track input
-  idleness).
+  WaitForInputIdle answers TRUE at once for a window that is there,
+  without consulting the kernel's input-idle latch ("Windows across
+  processes: input idleness"); gala's choice.
 - **Transform** pattern: Move and Resize are SetWindowPos (SWP_NOZORDER
   | SWP_NOACTIVATE); CanMove unless maximized or minimized, CanResize
   also needs WS_THICKFRAME; CanRotate FALSE and Rotate
@@ -15843,8 +17688,43 @@ What user32 provides for this (`user/user32`):
   user32's SendMessageW answers it itself; its 28-byte request
   (hwnd-after, x, y, cx, cy, flags) is marshaled in; it cannot be
   posted), so Move/Resize work across processes.
-- GetSystemMetrics gives the caption buttons' SM_CXSIZE (46) and
-  SM_CYSIZE.
+- GetSystemMetrics answers in three kinds (`window.rs`,
+  `metrics_test`, which measures every index Windows documents on
+  Windows first). The sizes a theme decides are Windows' own at 96 dpi:
+  a scroll bar and its thumb 17, an icon 32 and a small one 16, a menu
+  bar 20 with 19-pixel buttons and a 15-pixel check mark, the
+  double-click and drag slop 4, a window edge 2, a focus border 1, a
+  minimized window 160 x 28, desktop icons 75 apart. The sizes a window
+  frame decides are this desktop's own frame (a one-pixel border, a
+  32-pixel caption with 46-pixel buttons, no padded border) in the
+  relations Windows holds them in, so that a program sizing itself from
+  SM_CXMAXIMIZED or SM_CYMINTRACK gets a window that fits gala's frame:
+  a maximized window is the work area and two frames and two padded
+  borders, the greatest tracking size the screen and those and four
+  more, the smallest window a caption and those high and three caption
+  buttons wide. The switches are what gala has -- a three-button mouse
+  with a wheel and no horizontal wheel, an IME, a blinking caret, one
+  display format, a network -- and no to the rest, SM_CLEANBOOT among
+  them.
+- An index with no answer of gala's own leaves a ledger row naming it
+  (`user32.dll!GetSystemMetrics(<index>)`, "unsupported", the index as
+  the detail) and returns 0, which is what SM_MIDEASTENABLED (74, whose
+  RTL support Windows always has and gala has none of) and the
+  undocumented 93 do. A 0 for an index Windows answers a size for is a
+  guess no caller can tell from a measurement, so the row is the
+  question: what a real Windows answers for that index decides whether
+  it is a divergence. This is the rule for a value a program is handed
+  rather than refused ("Gaps are never silent").
+- Every index a program asks for leaves a "reached" row the first time
+  it is asked (`note_metric`): one row and one kernel call an index for
+  the life of the process, at most 134 of them, so a layout loop pays
+  nothing for it. This is how a divergence in a value gala answers
+  successfully is found at all. A wrong size is not refused and leaves
+  nothing behind -- the caller lays its windows out from it and goes on
+  -- so the only way to ask whether a metric mattered to a program is to
+  know that it read it, how often (the row's `hits`) and when (`first`,
+  `last`) against the rest of the run. What Word reads is 34 indices,
+  all of them in the last two seconds of its life (ROADMAP OF).
 - GetDesktopWindow is a handle below the window table (0xfff0,
   `tree::DESKTOP`) that IsWindow accepts and whose GetWindowRect is the
   screen. It is not a real parent: top-level windows have parent 0, and
@@ -16098,6 +17978,8 @@ The private calls (gala's numbers, `kernel/src/nt/syscalls.rs` and
 | GalaWindowSurfaceOpen(hwnd, \*section, \*info) | 0x7f53 | a handle to any window's surface section on the caller's desktop |
 | GalaWindowDrag(id) | 0x7f54 | the caller's window follows the pointer while the left button is down (its own caption) |
 | GalaWindowResize(id, edges) | 0x7f55 | the caller's window is resized from those edges by the pointer, placed when the button goes up (its own border) |
+| GalaWindowIdle() | 0x7f6b | the calling process is input idle (latched for its life) |
+| GalaWindowWaitIdle(process, ms) | 0x7f6c | waits for that process's latch (WaitForInputIdle) |
 
 **The registry and its record** (step 1):
 
@@ -16276,6 +18158,17 @@ New code follows them; old code is brought in line (ROADMAP R1).
      place (`ModernDevice::reinit`: a second device value would reset it
      again when dropped) and posts the request again, up to 3 times
      (scenario `disk_reset`).
+   - NVMe: a fatal status (CSTS.CFS), a controller disabled under the
+     driver (CSTS.RDY or CC.EN 0, as `diskreset=` does) or a command
+     not completed in 30 s sets the controller up again (disable,
+     admin queues, the I/O queue pair; Identify is not repeated) and the
+     request is submitted again (`disk_reset_nvme`).
+   - AHCI: an HBA reset (GHC.AE 0), a stopped engine or lost command
+     list (an HBA reset under the driver, as `diskreset=` does with
+     GHC.HR), a fatal port error, a failed error recovery or a command
+     not finished in 30 s sets the port up again (AHCI mode, engine
+     stopped, COMRESET, engine started) and the command is issued again
+     (`disk_reset_ahci`).
    - virtio-net: before receiving or sending it checks the device and
      sets it up again in place (new queues, every receive buffer posted
      again); frames in flight are lost and TCP sends them again
@@ -16295,7 +18188,12 @@ New code follows them; old code is brought in line (ROADMAP R1).
    depend on it. Under clock control `time.rs` has two faces: the
    programs' clock (`ticks`, `monotonic_ns`, `system_time`: virtual when
    `clock=` is given) and the raw one (`raw_ticks`, `raw_monotonic_ns`)
-   for the kernel's own diagnostics and sleeps.
+   for the kernel's own diagnostics and sleeps. The calendar
+   (`kernel/src/calendar.rs`) is not a second clock and is not behind
+   the seam: it turns a count it is handed into a date and reads
+   nothing, which is why `nt/` uses it directly -- the taskbar's clock
+   and a date in a program's own telemetry print the same day because
+   it is the kernel's one copy of the conversion.
 
 ### Safety nets
 
@@ -16315,6 +18213,13 @@ New code follows them; old code is brought in line (ROADMAP R1).
   - each CPU (each host thread in tests and gala-um) keeps the classes
     it holds (16 slots; interrupts are off while an IrqMutex is held, so
     the CPU does not change), and for each slot the thread that took it.
+    The held slots are packed first (a depth per CPU; a release moves
+    the last into the gap), so a take, a release and the checks read
+    only the locks held, and an order already recorded is only read
+    (`add_edge` claims a slot of the order table only for a new one):
+    lockdep runs at every lock taken, and scanning every slot each
+    time put it in 72% of the kernel's samples in lx_gimp in the debug
+    build (opt-level 1).
     The scheduler names that thread on every switch
     (`lockdep::running`), because lockdep cannot ask it: the scheduler's
     own state is behind one of these locks;
@@ -17384,7 +19289,7 @@ older entries).
 | 11 | USER_FRAMES | physical ranges of the programs' own pages and of section pages: the next frame allocator claims them before anything is allocated (`mm::init`) |
 | 12 | PROCESSES | a header entry (the next NT id), then per process: id, parent, create time, image base and size, ntdll's dispatchers, threads created, priority class, name, Win32 path of the executable; v2: the digest of the executable's layout, its primary token's object id; v3: the session; v4 (`handover_next`): the handovers it came through |
 | 13 | ADDRESS_SPACES | per process: the VAD (`Vad::write_to`), a table of section views (base, size, offset, section id), a table of pages (address, value, kind, flags). Kinds: OWNED (frame number, kept in place; also every written, copy-on-write-copied or privately relocated image page), IMAGE (page index: the executable laid out again from its file; the page is not mapped at adoption but comes back at its first touch from that layout, as only listed processes may map a layout's frames), SHARED_DATA (KUSER_SHARED_DATA: the new kernel's), SECTION (the view's section page), IMAGE_VIEW (page index in a DLL view: comes back at its first touch, the image section's shared frame for the view's base, unrelocated at the preferred base, relocated at the image's alternative base) |
-| 14 | THREADS | per live thread: ids, TEB, start address, create time, affinity, ordinal, priorities, object id, the system call (number, the user registers at the `syscall`), its deadline (absolute timer tick, or none), its x87/SSE state (FXSAVE); v2: how it stands (SYSCALL: make the call again; USER: go on with these registers; START: start with them once resumed, with its MXCSR), suspend count, impersonation token id, a table of queued user APCs (routine, three arguments, and whether it is special -- the record's own stride says which, so a 32-byte one from an older writer reads 0 and means a normal APC); v3: its extended state after the APCs: the XCR0 components it covers (u64; 0 from an older writer: x87 and SSE) and a length-prefixed blob, the XSAVE area past the legacy 512 bytes (header and components, standard format, `xstate::size_of(XCR0)` - 512 bytes; empty without XSAVE) |
+| 14 | THREADS | per live thread: ids, TEB, start address, create time, affinity, ordinal, priorities, object id, the system call (number, the user registers at the `syscall`), its deadline (absolute timer tick, or none), its x87/SSE state (FXSAVE); v2: how it stands (SYSCALL: make the call again; USER: go on with these registers; START: start with them once resumed, with its MXCSR), suspend count, impersonation token id, a table of queued user APCs (routine, three arguments, and whether it is special -- the record's own stride says which, so a 32-byte one from an older writer reads 0 and means a normal APC; who queued an APC is not carried, and a report of one carried says so); v3: its extended state after the APCs: the XCR0 components it covers (u64; 0 from an older writer: x87 and SSE) and a length-prefixed blob, the XSAVE area past the legacy 512 bytes (header and components, standard format, `xstate::size_of(XCR0)` - 512 bytes; empty without XSAVE) |
 | 15-23 | EVENTS, SEMAPHORES, MUTANTS, TIMERS, SECTIONS, FILES, IO_COMPLETIONS, EXITED_THREADS, PROCESS_OBJECTS | per object: id, name (re-linked in the namespace when its directory is a permanent one), state: signal, count and maximum, owner thread and count, due tick and period, size/protection/attributes and frames (pagefile-backed), volume path, rights, share access, options and position (opened again), queued packets, exit status and times, the process |
 | 24 | CONSOLES | console input/output objects (no state) |
 | 25 | HANDLES | per process: (handle value, object id, granted access, attributes) |

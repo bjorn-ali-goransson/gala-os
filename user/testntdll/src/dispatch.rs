@@ -11,8 +11,10 @@
 use crate::seh::CTX_FLAGS;
 use crate::{ExceptionPointers, NtContinue, NtTerminateProcess, call_handlers, with_handlers};
 
-/// EXCEPTION_RECORD.ExceptionFlags (the 64-bit layout).
+/// EXCEPTION_RECORD.ExceptionFlags and ExceptionAddress (the 64-bit
+/// layout).
 const ER_FLAGS: usize = 0x04;
+const ER_ADDRESS: usize = 0x10;
 const EXCEPTION_SOFTWARE_ORIGINATE: u32 = 0x80;
 /// ContextFlags: a CONTEXT whose pc is a return address (unwound to a
 /// call), not a faulting instruction's (both architectures' bit).
@@ -44,13 +46,41 @@ pub(crate) extern "system" fn raise(record: *mut u8, context: *mut u8) -> ! {
 /// reports unhandled crashes; to be checked against Windows). Unhandled:
 /// the process ends with the exception code.
 pub extern "system" fn dispatch_exception(record: *mut u8, context: *mut u8) -> ! {
+    // The frames are about to be walked, so the returns this thread's
+    // calls through armed import slots are waiting for go back where
+    // those calls left them first (`imports_answers=`): a trap address
+    // left in a frame is where the walk would end, and one in the pc
+    // ends it on the first frame, which is why the kernel gives that
+    // call's return address back as well.
+    let trap = crate::walking(context);
+    if trap != 0 {
+        // RtlRaiseException read the same trapped address for the
+        // record's ExceptionAddress, which is what the handlers and the
+        // crash report name.
+        // SAFETY: the record's ExceptionAddress.
+        unsafe {
+            let at = record.add(ER_ADDRESS).cast::<u64>();
+            if at.read_unaligned() == trap {
+                at.write_unaligned(crate::seh::context_pc(context));
+            }
+        }
+    }
     let mut pointers = ExceptionPointers { record, context };
     // Snapshots, so that handlers may (un)register handlers themselves.
     let (exception, continue_) = with_handlers(|t| (t.exception, t.continue_));
     let mut walk = crate::Walk::default();
-    let handled = call_handlers(&exception, &mut pointers)
+    let mut vectored = 0;
+    let handled = call_handlers(&exception, &mut pointers, &mut vectored)
         || crate::seh::dispatch_frames(record, context, &mut walk);
-    if call_handlers(&continue_, &mut pointers) || handled {
+    walk.vectored = vectored;
+    let continued = call_handlers(&continue_, &mut pointers, &mut walk.continued);
+    // The top-level filter, read here because it is asked only below,
+    // after the report has been written: so the report says that there
+    // is one, which is the difference between an exception that had
+    // nowhere left to go and one whose last chance declined it.
+    let filter = TOP_FILTER.load(core::sync::atomic::Ordering::Acquire);
+    walk.filter = u32::from(filter != 0);
+    if continued || handled {
         NtContinue(context, 0);
     }
     // Unhandled: the kernel keeps it for the crash report, whether or
@@ -62,7 +92,6 @@ pub extern "system" fn dispatch_exception(record: *mut u8, context: *mut u8) -> 
     // The top-level filter (kernel32's UnhandledExceptionFilter, which
     // calls SetUnhandledExceptionFilter's) may continue execution;
     // otherwise the process ends.
-    let filter = TOP_FILTER.load(core::sync::atomic::Ordering::Acquire);
     if filter != 0 {
         // SAFETY: a filter registered with RtlSetUnhandledExceptionFilter.
         let f: extern "system" fn(*mut ExceptionPointers) -> i32 =

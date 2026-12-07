@@ -217,11 +217,11 @@ has a section under "Open items".
 | N4 | TCP buffers that grow: receive window auto-tuning | later | wanted, not scheduled (the owner); a socket's buffers are fixed at 64 KiB each way when it is made, which caps one download at 64 KiB per round trip (about 1.3 MB/s at 50 ms) where Windows grows the window; measure first |
 | H1-H10 | Toward self-hosting: pipes, busybox, scripts, TinyCC (and itself), make, Lua, build speed, SQLite, file locks | done | `busybox*`, `tcc`, `tcc_self`, `tcc_make`, `lua`, `sqlite`; PERF.md |
 | H11 | busybox httpd and wget over loopback | in progress | Linux busybox done (`lx_httpd`); busybox-w32 and the Winsock client open |
-| WOW | 32-bit x86 programs (WOW64) | done (follow-ups listed) | stages 1-2 done: `wow64_test`, `wow64_thread_test`, `wow64_crash`, `win32_misc_test`'s WOW64 answers; stage 3's 32-bit ntdll, exceptions, APCs, redirection and environment: `wow64_import_test`, `wow64_seh_test`, `wow64_seh_crash`, `wow64_fs_test`; the 32-bit kernel32: `wow64_k32_test`, `wow64_c_test`; the 32-bit msvcrt: `wow64_crt_test`; the 32-bit advapi32 and the registry's 32-bit view: `wow64_adv_test`; the 32-bit crypt32 and ncrypt: `wow64_cert_test`; msi: `wow64_msi_test`; stage 4's 32-bit user32 and gdi32: `wow64_gui_test`; an x86 Inno Setup installer: `wow64_inno`, under `gala install`: `pk_install_inno32`; ARCHITECTURE "Plan: WOW64" |
+| WOW | 32-bit x86 programs (WOW64) | done (follow-ups listed) | stages 1-2 done: `wow64_test`, `wow64_thread_test`, `wow64_crash`, `win32_misc_test`'s WOW64 answers; stage 3's 32-bit ntdll, exceptions, APCs, redirection and environment: `wow64_import_test`, `wow64_seh_test`, `wow64_seh_crash`, `wow64_fs_test`; the 32-bit kernel32: `wow64_k32_test`, `wow64_c_test`; the 32-bit msvcrt: `wow64_crt_test`; the 32-bit advapi32 and the registry's 32-bit view: `wow64_adv_test`; the 32-bit crypt32 and ncrypt: `wow64_cert_test`; msi: `wow64_msi_test`; stage 4's 32-bit user32 and gdi32: `wow64_gui_test`; an x86 Inno Setup installer: `wow64_inno`, under `gala install`: `pk_install_inno32`; ARCHITECTURE "Plan: WOW64". Follow-up: import tracing (`imports=`) is unavailable to a 32-bit process, because `GalaImports` (0x7f2c) has no WOW64 descriptor -- its operations pass 64-bit-shaped buffers, so it needs a conversion of its own and not a row of argument kinds; the process is told STATUS_NOT_IMPLEMENTED, lives with it, and leaves `wow64.dll!service 0x7f2c` in the ledger to say so (OBSERVABILITY "Import tracing") |
 | P1 | Unmodified prebuilt programs | in progress | Caddy, JDK, .NET, PowerShell, Elasticsearch, LocalDB, OpenSSH, PostgreSQL, MinGit, FileZilla Server, Python (pip, venv, asyncio, multiprocessing, numpy) done; Git Bash parked |
 | SEC | Security model: tokens, descriptors, access checks, logons, integrity, UIPI | done | SECURITY "Status": phases S1-S6 (leftovers listed there) |
 | UAC | User Account Control: the consent prompt | planned | an administrator account (the boot user or a second one) logs on with a filtered token linked to its full one (TokenLinkedToken, elevation types 2/3); `runas`, `requireAdministrator` manifests and COM elevation (`Elevation:Administrator!new:`) go to an AppInfo-like service that shows a consent prompt (or a credential prompt for a standard user) on a secure desktop the user's programs cannot reach (with SH step 3's trusted process) and creates the process with the full token; CreateProcess's ERROR_ELEVATION_REQUIRED; UAC virtualization of Program Files and HKLM for legacy programs; a scenario that drives the prompt through input and screen checks. Today an elevated caller's `runas` runs without a prompt and everyone else's is declined as a cancelled prompt (SECURITY "Elevation") |
-| D1-D4 | Disk: virtio-blk, C: kept (`persist`), the registry kept, files' contents in the disk's data area (a disk-backed C:: free space is the disk's, files larger than memory), written back lazily as Windows' cache manager does (FlushFileBuffers, write-through and unbuffered handles at once; a dirty limit throttling writers) | done | `disk_test`, `persist_test`, `volume_test`, `sqllocaldb_persist`, `writeback_test`, `writeback_crash`, `writeback_lazy`; ARCHITECTURE "Disk", "A disk-backed C:" |
+| D1-D4 | Disk: virtio-blk, a C: kept on disk, written back lazily | done | virtio-blk, C: kept (`persist`), the registry kept, files' contents in the disk's data area (a disk-backed C:: free space is the disk's, files larger than memory), written back lazily as Windows' cache manager does (FlushFileBuffers, write-through and unbuffered handles at once; a dirty limit throttling writers); `disk_test`, `persist_test`, `volume_test`, `sqllocaldb_persist`, `writeback_test`, `writeback_crash`, `writeback_lazy`; ARCHITECTURE "Disk", "A disk-backed C:" |
 | TLS | Schannel and the HTTP stacks on it | in progress | Schannel, winhttp and wininet (synchronous, one engine, redirects), curl and Git's https remotes (curl's `--cacert` too), `gala install`'s downloads with a public CA bundle, crypt32's chain engine (Schannel's trust decision), ECDSA server keys, session resumption, client certificates, revocation from CRLs (offline) done; fetching CRLs next |
 | AG | API gaps in the shell and runtime DLLs | in progress | 13 groups done; filler |
 | WD | Windows divergences: the test programs on real Windows | in progress | triage in `user/windows/` (build 26200); the first fixes done; probes to come back |
@@ -252,12 +252,12 @@ has a section under "Open items".
 | RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b, the RDP server, next |
 | GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done); G3 parked |
 | SND | Sound | later | nothing yet; virtio-sound with a WAV-file check first, then WASAPI; not urgent |
-| USB | USB: xHCI, keyboards, mice and storage | later | nothing yet; device interrupts first, then xHCI on `qemu-xhci`, HID, storage; HID is what a laptop with no PS/2 devices needs to be touched at all |
+| USB | USB: xHCI, keyboards, mice and storage | in progress | xHCI and HID keyboards and mice done (polled, root ports at boot: `usb_input`), a CDC-ECM/NCM Ethernet adapter (`usb_net`); next device interrupts, hubs and hot plug, the tablet, storage |
 | IN | The installer: gala onto a machine's disk | in progress (steps 1-4's command: `gala setup` installs, the disk boots: `install_to_disk`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
-| HW | A real laptop: gala on hardware, waiting for updates | planned | the target of IN and R8/R9 (the owner): AHCI and NVMe disks, USB input (item USB), a network (a wired USB adapter, then item WF), the firmware's framebuffer, power; the owner's laptop is the first machine |
+| HW | A real laptop: gala on hardware, waiting for updates | in progress | the target of IN and R8/R9 (the owner): AHCI and NVMe disks (drivers done in QEMU, step 1), USB keyboards and mice (done in QEMU, item USB), a network (a wired USB adapter, then item WF), the firmware's framebuffer, power; the owner's laptop is the first machine |
 | WF | Wi-Fi: a dynamic interface, 802.11 and the Windows APIs | later | nothing yet; four layers (DHCP and address changes, the Windows wireless APIs, 802.11 and a WPA2/WPA3 supplicant, the card's driver through DR); a wired USB adapter is the cheap way to a network on real hardware |
 | BR | A web browser: stock Edge | in progress | stage 1 done: chromium_version, chromium_dump (a page's script runs), chromium_https (a page from the guest's nginx over TLS) and chromium_host (a page from the host network) pass in the gate; stage 2 (a window) under way: chromium_window |
-| OF | Microsoft 365 apps and the new Outlook | in progress | the gap analysis done; the Click-to-Run install completes (`office_install_local`); the AppV shim's virtual environment comes up and WINWORD loads Word, Office's shared code and its resources and puts an untitled window on the screen; with DXVK beside WINWORD.EXE it creates a feature level 11_0 Direct3D 11 device on lavapipe and no longer raises; Direct2D 1.1 is there now (ID2D1Factory1, the device, device contexts and target bitmaps over DXGI surfaces: `d2d1_device_test`), and Word asks for ID2D1Factory2 instead, falls back to the 1.0 path's D3D10CreateDevice1 stub and ends with status 0 after 30 s with no document drawn (`office_word`); Excel takes the same path, not rerun since (`office_excel`) |
+| OF | Microsoft 365 apps and the new Outlook | in progress | the gap analysis done; the Click-to-Run install completes (`office_install_local`); the AppV shim's virtual environment comes up and WINWORD loads Word, Office's shared code and its resources and puts an untitled window on the screen; with DXVK beside WINWORD.EXE it creates a feature level 11_0 Direct3D 11 device on lavapipe and no longer raises; Direct2D 1.1 and 1.2 are there (ID2D1Factory1 and ID2D1Factory2, their devices, device contexts, geometry realizations and target bitmaps over DXGI surfaces: `d2d1_device_test`), and so is the 1.0 path Word actually takes: a feature level 10.1 device of gala's own `d3d10_1.dll` over that Direct3D 11, its textures and Direct2D render targets over them, each of those targets a device context whose own device Word takes to make a context of its own (`d3d10_1_test`), every call of which Word gets S_OK from, and so are the steps it stopped on next: Direct2D's drawing state blocks, DirectWrite's text-rendering parameters, a target bitmap over Word's own surface and the meshes it draws tessellated shapes with, so the whole Direct2D and DirectWrite path Word walks is answered and its ledger ends on a solid-colour brush over that target, every call of the path S_OK (`d2d1_test`, `dwrite_test`, `d2d1_device_test`); the step after those, which Word's window walked into, is answered too: `GetGdiInterop` gives the factory's own interop object, which answers both GDI interop interfaces, over a vtable of IDWriteFactory7's whole length (`dwrite_test` step 11); the interop methods themselves are not built, each recording its own name, so the next run names the one Word wants rather than stopping with nothing said. The factory's later revisions, which Word also asked for, are refused on purpose until the methods they add exist, and that is measured: answered, IDWriteFactory2 took Chromium's font fallback from a refusal it plans for to a CHECK on the E_NOTIMPL of its first call, and ended the browser in all six `chromium_*` scenarios; a program asks for the revision it would like, so the refusal is the kinder answer, and it now records the whole IID instead of the IID's first dword; the display is answered as far as Word and DXVK ask for it (EnumDisplayDevicesW's monitor level, a Plug and Play device tree setupapi reads out of the registry, and the panel's EDID the kernel writes into the monitor's device key at boot, which is what DXVK's `getMonitorEdid` wanted: `display_test`); the system metrics a program lays its windows out from are measured on Windows and answered, 73 indices having answered a silent 0 before, sixteen of them among the 34 Word reads (SM_MOUSEPRESENT, both scroll bars, all four frames, the double-click slop, the menu buttons and the window edge), and every index a program asks for leaving a reached row now (`metrics_test`); the device caps a program lays text out from are measured on Windows and answered, sixteen indices having answered a silent 0 before (TEXTCAPS, the curve, line and polygon caps and the pixel's aspect among them), one of them among the ten Word reads (RASTERCAPS, 10889 where Windows answers 32409), and every index a program asks for leaving a reached row now (`caps_test`); the settings a program asks the desktop for are measured on Windows and answered, nine of the answers having been values no Windows gives (every animation and fade off, UI effects off and client-area animation off, where a Windows desktop answers TRUE for all nine), two of them the first two settings Word reads, the non-client metrics now read from the system metrics so two copies of a desktop's sizes cannot drift (a caption button was 32 wide against the metric's 46), and every action a program is answered leaving a reached row now (`spi_test`); Word's window classes are answered: its startup registers more than the 32 a fixed table held, which is measured now because each doubling leaves a row (the table grows to 64), and with a table that grows to the atom space instead `IfrRegisterWndClasses` is passed -- no `ErrorEid`, no `SHIP ASSERT`, no `BootRun {"SH_ErrorId": 13, "BootTask": "IfrRegisterWndClasses"}` and no "Word was unable to start. (13)" box, where that startup ran 36.6 s against 32.3 s before and wrote 393 events from 10 providers against 353 from 8, measured on a fresh disk (`wndclass_test`, `office_word`); the exception that ended Word next is taken by Office's own handler now: `Mso30win32client.dll` raised 0xe0000002 through kernel32's RaiseException **inside a user APC**, and gala's dispatch asked 0 handlers because the walk stopped at gala's own `KiUserApcDispatcher` -- a `naked` Rust function, which has no prologue for the compiler to describe and so no `.pdata` entry, the only entry point of ntdll's that lacked one -- so an exception Office raises for a handler below the alertable wait ended the process instead; the dispatcher is assembly with its unwind directives by hand now (x64 `.seh_pushframe` over a machine frame the kernel writes into the APC frame at 0x500, ARM64 `.seh_context`), the frame a walk out of an APC continues through (`apc_test`, `arm_apc_test`, which reproduce Word's crash shape -- 3 frames, the third with no unwind data, 0 handlers asked -- in 280 ms without it); Word runs past it and puts **its own splash window on the screen**, the Office splash with "Word" and "Starting...", Word's icon in the taskbar (`target/screenshots/office_word-desktop-shown-window-1s.png`), 7 windows of its own with `MsoSplash` among them, no exception anywhere in the run; what it does not do is finish: the run ends at about 31 s on the next missing export, with no window titled `Document1 - Word`; one refusal behind that fail-fast is still open -- Word asks for the WinRT identity factory `Windows.Security.Authentication.OnlineId.OnlineIdSystemAuthenticator` and RoGetActivationFactory refuses it with REGDB_E_CLASSNOTREG, the loader then looking for `windows.security.authentication*.dll`, which are not there, and a build whose threads stayed on the splash to the 900 s limit recorded nothing else after 41 s; nothing mysterious stops Word's main thread either: every raise and drop of a suspend count keeps a mark naming who asked, and tid 16's only suspension is the pair every CreateThread makes -- created suspended by consolerun's CreateProcess, resumed at once (`suspend_test`); a reused disk also makes Word ask "start in safe mode?" after a run that crashed, which the ledger records and Word is given no answer to (WORKFLOW "Word's own crash state"); the hardware graphics path is ruled out from Office's own side, with `DisableHardwareAcceleration` seeded Word raising the same box with the same (13), and the silent seconds before it are Word walking its own address space and not a wait; the multisample answer Word reads 197 ms before the box is measured against Windows and is wrong without being the cause -- gala's renderer offers no quality level for 2 samples on B8G8R8A8_UNORM where Windows offers one, which the ledger records now, and answering it as offered leaves the box unchanged (`d3d10_1_test`); every file Word opens is read and none it needs is missing (`events=file`: 482 opens, 225 refusals Windows refuses too, the eight before the box the message box's own side-by-side probe), and so is Word's own 401-byte exit record (`events_data=512`), which is a session record with no reason in it, filed under GracefulExit rather than CrashPersistence; gdi32 answers the two adapter calls DXVK and the Vulkan loader ask for as a machine with no adapter does, measured on Windows with a GPU and without (`D3DKMTEnumAdapters2` succeeds and writes none, `D3DKMTQueryAdapterInfo` refuses every handle offered it: `d3dkmt_test`), DXVK associating the monitor with the adapter by its own fallback either way; cfgmgr32 answers the configuration manager's device lists out of the registry's device tree instead of claiming there is none -- the class, enumerator and service filters, the devnodes their ids name, their properties and the errors for each edge, all measured on Windows (`cfgmgr32_test`) -- and every list a program asks for leaves a row naming the class it wanted with the number of devices it was given, which on its first run found a divergence and a stack capture then named its owner: the display class is asked for sixteen times and each answer is followed by CM_Get_Child on the adapter's devnode, sixteen refusals, and with `stack_at=NtOpenKey stack_from=cfgmgr32` every capture is DXVK's `dxgi.dll` (gala's own dxgi never calls cfgmgr32), so those refusals are what DXVK's three "monitors not associated with any adapter, using fallback" warnings are -- it wants the monitor as the adapter's child, the one thing `Enum` cannot hold (Windows keeps it in its PnP manager, not the registry), which makes a kernel-kept device tree an item-USB-step-5 piece and not a cause of the box, DXVK coping by its fallback; Word's own telemetry names the failure in Word's own words: with gala as the session (`etw=*:255:0:4096 etw_from=WINWORD`, OT4) the startup writes 353 events from 8 providers, every one of them a manifest provider's, whose field names are in no part of the event -- so each line carries the text its bytes held (`kernel/src/nt/etw/strings.rs`), and that text is `ErrorEid {"SH_ErrorId": 66, "SH_ErrorCode": 13}`, then `SHIP ASSERT FAILED! {"wzTag": "qsqk"}`, then the box, then `BootRun {"SH_ErrorId": 13, "BootTask": "IfrRegisterWndClasses"}`: the (13) is Word's own SH_ErrorId and the boot task it died in is Word registering its window classes, which is answered now (above) and was no part of the graphics path the measurements above ruled out one at a time, and the provider side the events go through answers as Windows does, measured function by function including the orders it validates in and the traits a provider may set once (`advapi32_test`); the 0xe0000002 that ends the run is Office's own cross-thread fail-fast -- a worker thread suspends the victim from `Mso30win32client.dll+0x8e4a70` and queues a user APC whose routine, `Mso30win32client.dll+0x8e4ac0`, raises it in the victim's context -- which a crash report of the victim alone cannot explain, so every report now names the user APC a thread was last given, who queued it and that thread's last calls (`crash_apc`), the thread that decides is Office's own code in `Mso30win32client`, one function at `+0x8e4a70` doing the suspend, the queue and the resume, while the victim sits in gala's `advapi32!EventRegister` in this run and in a C++ wait in an earlier one, so the place is incidental while the point in Word's own startup repeats to within two seconds across three builds (31-32.5 s, 33.0 s, 33.7 s), while the three gaps before the fail-fast -- WaitForInputIdle, InternetOpenA, CredEnumerateW -- are not all probes with a fallback: two of them are **delay loads**, and a refused delay load has none, which the exception notes name as the end of the run -- thread 272 takes an unhandled 0xc06d007f for `ADVAPI32.dll!CredEnumerateW` and thread 276 one for `USER32.dll!WaitForInputIdle`, and whichever thread reaches its import first is what fires the fail-fast (the APC is queued by tid 276 in one run and by tid 272 in another); `WaitForInputIdle` is one of gala's `.gstub` exports, which a static or delay-load import binds to but GetProcAddress refuses -- right for a probe, fatal for a delay load, so the fix is to implement them and not to let a delay load take a stub, which would hand Office a process-ending stub instead -- and `CredEnumerateW` is absent outright; the run before it reached 2 s further and died instead on the delay load of USER32!SetUserObjectInformationW, which has no fallback, and both that export and the `wininet.dll!InternetOpenA` probe beside it are answered now, each measured on Windows before gala saw it: the window-station information setter with the two disjoint routes its handle tells apart (a station or desktop handle takes UOI_FLAGS alone, `GetCurrentProcess()`'s pseudo handle the TIMERPROC exception suppression alone) and WinINet's ANSI session opener with its access type validated as Windows validates it, which found three divergences gala had and a fourth in msvcrt (`user32_test`, `wininet_test`, `wow64_wininet_test`), the suspensions those threads take also found the one defect of gala's own on that path: advapi32 took three spin locks per `EventWrite`, so a thread stopped inside one stopped every other writer for good, which is where Word's main thread sat, and `user/etwlock_test` holds that shape as a test now while both read paths are lock-free of it (OT4, ARCHITECTURE "ETW, what a write may not wait for"); with that lock gone the armed startup writes 436 events from 10 providers and not one `waited` row, against 393 from 10 before, and the wall is unchanged either way, which an A/B on the same disk settles -- `origin/main` without the lock commit dies at 30.7 s and the branch with it at 31.1 s, both with the splash up and both in the fail-fast -- so what stops Word is the two refused delay loads above and not a lock; both of those delay loads are answered now, each measured on Windows before gala saw it: `user32!WaitForInputIdle` over an input-idle latch the kernel keeps per process, which is what Windows answers from -- a latch set the first time a thread waits on an empty message queue and never cleared, not a reading of how busy the process is, and a non-GUI image refused by its PE subsystem byte alone however well it pumps (`waitidle_test`, `wow64_waitidle_test`, ARCHITECTURE "Windows across processes: input idleness"), and `advapi32!CredEnumerateW`, which validates its flags and filter as Windows does and then answers as a machine with no credentials does (FALSE, ERROR_NOT_FOUND, Count 0, Credentials NULL), leaving a row that carries the flags and the filter's length and nothing of a credential (`credman_test`, `wow64_credman_test`); writing their test programs found three gaps of gala's own on the way, which is what a test program is for: msvcrt lacked `_snwprintf` and `wcsrchr`, and its `_vsnwprintf` refused the NULL-and-0 measurement `_vsnprintf` already answered (`msvcrt_test`); run from boot with both of them answered, Word gets past both: the ledger has Office calling each -- `user32.dll!WaitForInputIdle(timed out)` five times, which is the Click-to-Run service waiting for a process that never pumps, and `advapi32.dll!CredEnumerateW(no credential store)` once -- and Word itself reporting input idle at 27.3 s, pumping its queue and putting an untitled 439x248 window on the screen. The wall is one function further on: the delay load of `ole32!CoRegisterActivationFilter`, which gala's ole32 does not export at all (combase's own entry forwards the name to it), raised as 0xc06d007f at 31.0 s in WINWORD's thread 16. Nothing in that run is a mystery, because the crash report carries the whole path: kernel32's delay-load helper under `Mso30win32client`, `Mso40UIwin32client`, `Mso50win32client`, `Mso98win32client`, `MSO.DLL` and `WWLIB.DLL`, so the function, its caller and the module that wanted it are one line apart. No 0xe0000002 anywhere in the run. That export is answered now, its whole contract measured on Windows before gala saw it (`ole32_test`): the filter belongs to the process and not to an apartment, so it registers before any CoInitializeEx and outlives CoUninitialize, nothing asks it for an interface or holds a reference on it, the first one registered wins (the same pointer again S_OK, a different one CO_E_NOT_SUPPORTED) and a NULL filter is E_INVALIDARG and unregisters nothing; it is consulted on every activation, CoGetClassObject as well as CoCreateInstance and before the context is read, and may refuse the class (the activation is then E_ACCESSDENIED whatever the filter returned) or name another, which is activated instead and put to it in turn, every answer leaving a row (OBSERVABILITY "Activation filters"). Running that test program on Windows for the first time -- it had been written from the documentation and Wine's tests, with no Windows machine to run it on -- found five of its answers wrong, all five measured and answered now: revoking a bind-context object parameter that is not registered is E_FAIL and not S_FALSE, CreateBindCtx takes a reserved 1 as well as 0, PropVariantCopy answers an invalid type with DISP_E_BADVARTYPE where PropVariantClear gives STG_E_INVALIDPARAMETER, a stream whose block was freed under it faults (STG_E_READFAULT, STG_E_WRITEFAULT) rather than reading as empty and leaves a count of 0 behind, and CoFileTimeNow comes at a SYSTEMTIME's resolution -- whole milliseconds, so it can sit behind a GetSystemTimeAsFileTime taken just before it. The program passes on Windows 11 and under gala, and run from boot Word gets past that delay load: `ole32.dll!CoRegisterActivationFilter(registered)` is a reached row, no 0xc06d007f is anywhere in the run, and Word draws **its own Office splash** -- the logo, "Word", the progress dots and "Starting...", with Word's icon in the taskbar (`target/screenshots/office_word-hook-winword-exe-w6.png`), loading WWLIB, OART, MSO and the Mso20/30/40UI/98 client DLLs with their resources. The wall after it is an unhandled `0x1e198795` raised at `Mso20win32client.dll+0x4678ad` under MSO.DLL and WWLIB.DLL in WINWORD's thread 16, about a second after the filter registers, reproduced to the same frame in two runs; it is Office's own fail-fast and not a dispatch of gala's -- 12 frames unwound and 7 handlers asked, each of the five frames without a handler one that carries none -- and this time Word's own telemetry names nothing (`etw=*:255:0:4096 etw_from=WINWORD`: 1299 events from 12 providers, no `ErrorEid`, no `SHIP ASSERT`, the last Office events four `FGimmeFileFull {"failureCode": 3974850}` resource loads of a code six earlier survived calls also carry). What the ledger's own ordering gives -- its rows sorted by the time each was last hit, which is the cheap way to a timeline before a crash, where the triage's top-5 and busiest-30 lists hide a one-hit row -- is the neighbourhood of that raise. The gap 44 ms before it in one run was `kernel32!LoadLibraryExW` refusing LOAD_LIBRARY_REQUIRE_SIGNED_TARGET, which is answered now: Windows takes that flag beside the whole LOAD_LIBRARY_SEARCH_* set and gives the signed module, and refuses an unsigned target with ERROR_INVALID_IMAGE_HASH (measured on Windows 11, `kernel32_sys_test`), so gala takes it and loads, and because gala's loader verifies no signature the row says whose signature nothing checked: a requirement taken without being met, to be met by the Authenticode path wintrust already has. Every row a load leaves names the library it was asked for now, which that row did not -- `kernel32.dll!LoadLibraryExW(flags)` named only the flags, so the one thing needed to act on it was the one thing missing. Run from boot with it answered the wall is exactly where it was, the same code at the same frame in thread 16, and that run's ledger carries no LoadLibraryExW row at all, nor the absent `MACHINE/SOFTWARE/Microsoft/Office/Word` key that sat beside it: the pair is a branch Word takes in some runs, so that gap is closed on its own merits and was not this wall. What does repeat in every run is the shape of the raise, which the crash report gives: Office raises it itself through kernel32's RaiseException -- the code in rcx, the helper's return address beside it on the stack -- with two parameters 0x1 and 0x0, for a handler of its own that never takes it (12 frames unwound, 7 handlers asked, every one passing it on, the walk ending at the stack's end). The report says now what those frames alone cannot -- whether anything outside them was asked: the vectored exception handlers before the frames, the continue handlers after them, and whether a top-level filter is set at all, so a program that registered nothing is told from one whose handlers all declined (`crash_vectored`, `crash_raise`). What a run armed to answer that gives is the gap before the raise, and it is a missing function after all: at 78.452 s `webservices.dll!WsReadType` refuses a type description of ws_type 26, WS_STRUCT_TYPE -- the Web Services reader deserializing an XML element into a described C struct, which gala reads for the two scalar types the Office Deployment Tool's answer is made of and for nothing else -- 4 ms after two `WsReadToStartElement` calls with a null namespace, and nothing of Word's own is recorded between it and the raise at 82.6 s (the signed-target load of `aitrx.dll` at 82.3 s and the 21 `WaitForInputIdle(timed out)` rows at 82.4 s are the Click-to-Run service's). `OfficeClickToRun.exe` is refused on the same call at 41.96 s, and in earlier runs two processes ended with the same 0x1e198795, so the described-struct reader is required on Word's path whether or not it is this raise's whole cause. It is there now, its whole contract measured on Windows before gala read one struct (31 cases in `webservices_test`: the four field mappings, both read options, the optional and ignore bits, the repeating field inside its wrapper, and every mistake in a description answered with Windows' own code; ARCHITECTURE "Other DLLs", webservices). Run from boot with it there, that wall is gone -- no `WsReadType` row anywhere in the run -- and the gap before the raise is `ole32.dll!OleLoadFromStream`, a missing export asked for exactly once, 95 ms before it: Word loading an object it had saved. That is answered now, together with the table of class objects a process registers for itself that the load reads through (CoRegisterClassObject and CoRevokeClassObject had no table behind them, so a program was never handed back its own class), both contracts measured on Windows before gala kept either -- the order of the calls each makes on the object, what every refusal leaves behind, which apartment owns a registration, and that an in-process activation is the only thing that reads one, whatever context the registration named (ARCHITECTURE "COM: ole32 and oleaut32"). Run from boot with those there that gap is gone and the raise has moved one step later: the gap before it is `ole32.dll!MkParseDisplayName`, a missing export asked for exactly once, and the crash report's own list of the thread's last calls settles that it is the cause rather than a neighbour -- four `NtProtectVirtualMemory` calls patching an import table, then the kernel's record of the absent export, then `NtTerminateProcess`: a delay load of that export is the last thing the thread does. Monikers and the running object table are there now, the whole contract measured on Windows 11 before a line of gala read one (`moniker_test`: what MkParseDisplayName eats and how it refuses the rest, the four kinds of moniker and what composing them gives, Inverse, CommonPrefixWith, RelativePathTo, and registering, finding, enumerating and revoking a running object), including three answers the documentation does not give and programs depend on -- a refusal that still hands back a moniker, a refusal that leaves the caller's count alone where MkParseDisplayName writes 0, and an S_OK with no object at all when an anti moniker annihilates what it is composed onto. Run from boot with them there that gap is gone and Word draws its Office splash again, and the gap before the end has moved one call further on: `ole32.dll!OleLoad`, a missing export asked for exactly once at 313.1 s, 39 ms before an access violation at address 0 in WINWORD's thread 16 -- a delay load gala cannot answer hands the program a null and it calls through it -- after which Word carries on 13 s and ends on `ntdll.dll!unhandled exception` at 332.7 s, that last record immediately after two `NtProtectVirtualMemory` import-table patches and immediately before `NtTerminateProcess`. OleLoad is there now, the embedded object a storage holds activated and loaded, its whole contract measured on Windows 11 before gala read one storage (`oleload_test`, 90 checks): the one Stat that precedes everything, the class activated for the caller's own interface, IPersistStorage::Load, and what a client site adds -- IOleObject required, the OLEMISC bits whose refusal is no error and whose bytes are then not read, the site before the load or after it as those bits ask and fatal either way if it refuses, and the link asked to bind to a running source with its answer ignored -- including four answers the documentation contradicts, and the reference counts each path leaves behind. Its one limit is named in ARCHITECTURE and left out of the test deliberately: a class nobody registered gets ole32's own default handler on Windows, which reads the storage's 'Ole', 'CompObj' and 'OlePres000' streams and hands back the cached presentation, where gala has none and records the class that went unanswered. Run from boot with it there that gap is gone -- no `OleLoad` row anywhere in the run, nor the `OleLoadFromStream` and `MkParseDisplayName` rows before it -- and Word draws its Office splash again, 439x248, caught by the window hook a second after it is shown (`target/screenshots/office_word-hook-winword-exe-w6.png`). The wall has moved one call further on, to `ole32.dll!OleCreateLinkEx`: a missing export asked for exactly once at 38.528 s, 135 ms before `ntdll.dll!unhandled exception`, and the crash report's own list of the thread's last calls settles that it is the cause rather than a neighbour -- four `NtProtectVirtualMemory` calls patching an import table, then the kernel's record of the absent export, then `NtTerminateProcess`: a delay load of that export is the last thing the thread does. What it ends on is Office's own fail-fast again, 0x1e198791 raised at `Mso20win32client.dll+0x4678ad` under MSO.DLL and WWLIB.DLL in thread 16 with 12 frames unwound and 7 handlers asked, and this report says what those frames alone cannot: no vectored handler is registered and a top-level filter is set, so nothing of Office's outside the frames took it either. Linking an object into a document is there now, measured first as the rest were (`olelink_test`, 278 checks): `OleCreateLinkEx` and `OleCreateLink`, and gala's own standard link object behind them, whose whole contract was measured on Windows 11 before gala made one link -- the arguments refused in one pass and the one (a NULL `riid`) that is refused only after a call has been made, the order of the calls a create makes and which single storage refusal among them is fatal, the eleven interfaces the object answers and the seven it refuses cleanly, the three errors an unbound link divides its methods between (MK_E_UNAVAILABLE for anything that would bind, OLE_E_NOTRUNNING for anything that would ask the source for data, REGDB_E_CLASSNOTREG for anything that would read its registration), the two refusals that differ in the caller's pointer rather than the HRESULT, and the one stream Save writes -- 96 + L bytes around the L the source moniker saves, whose size field counts itself, so it is 20 + L and not the 16 + L the documentation reads like. Its one limit is named in ARCHITECTURE and left out of the test deliberately: there is no cached presentation, so a bound source, a Draw, a GetColorSet or an InitCache records its own row instead of answering with a lie. Run from boot with it there that gap is gone -- no `OleCreateLinkEx` row anywhere in the run -- and Word draws its Office splash again, caught by the window hook (`target/screenshots/office_word-hook-winword-exe-w6.png`). The wall has moved one call further on, to `urlmon.dll!MkParseDisplayNameEx`: a missing export asked for exactly once at 36.8 s, 169 ms before the end, and the crash report's own list of the thread's last calls settles that it is the cause rather than a neighbour -- four `NtProtectVirtualMemory` calls patching an import table, then the kernel's record of the absent export, then `NtTerminateProcess`: a delay load of that export is the last thing the thread does. What it ends on is Office's own fail-fast again, 0x1e19878f raised at `Mso20win32client.dll+0x4678ad` under MSO.DLL and WWLIB.DLL in thread 16 with 12 frames unwound and 7 handlers asked, no vectored handler registered and a top-level filter set, so nothing of Office's outside the frames took it either. Measuring that export first found a gap of ole32's own behind it, because Windows' URL moniker composes through `CreateGenericComposite`, which gala did not export at all, and because two file monikers make no composite there: a relative right-hand path merges into the left one (each leading `..` taking a component) where gala joined the two names into a composite, and an absolute one is MK_E_SYNTAX. Both are gala's now, measured and tested (`moniker.rs`, `moniker_test`, 360 checks). urlmon's own parser -- the one that reads a URL where ole32's reads a file path -- is there now, measured first as the rest were (`urlmon_test`, 1013 checks on Windows 11 and under gala): the URL moniker itself behind MkParseDisplayNameEx, CreateURLMoniker and CreateURLMonikerEx, the fourteen schemes urlmon claims and the forwarding of every other name to ole32, every rule a name is canonicalised by, the moniker's 23 methods and the stream it saves itself in. Writing it found two more gaps of ole32's, both now fixed and tested (`moniker_test`, 385 checks): `CreateGenericComposite` composed by asking the left moniker's ComposeWith with a generic composite *allowed*, which for a moniker from another DLL -- urlmon's, which leaves the composite to ole32 -- is an endless recursion, where Windows asks with it refused and joins the two names itself; and `MkParseDisplayName` took `H:\x` on a machine with no `H:` drive for a path it could not open, where Windows takes it for no path at all -- a drive-shaped name is a path only while that drive is mounted, and the error GetFileAttributesW leaves behind plays no part in the difference (both that and `C:\nosuchdir\x` are ERROR_PATH_NOT_FOUND, with different answers). Past that moniker wall Word lays its first text out and stops on a delay load of `GDI32.dll!GetTextCharsetInfo`, an export gala did not have at all: the delay-load helper's 0xc06d007f, raised under eleven WWLIB.DLL frames whose handlers each passed it on, with a top-level filter set and no vectored handler. That export is gala's now, GetTextCharset beside it and the realized character set GetTextMetricsW's tmCharSet shares, measured on Windows first (`gdi32_test`, 21 checks; what a DEFAULT_CHARSET font is realized with follows the machine's ANSI code page -- 178 where GetACP is 1256, 0 where it is 1252 -- so the checks pin the three calls' agreement and the sets a LOGFONT names, not the value). Where Word's startup goes is measured too, and by Office's own log rather than by sampling: c2r64.dll's DllMain takes 23.9 s of it, 10.1 s before it takes the package lock for read and 13.8 s inside EnsureConnection, which is the 87 `rpcrt4.dll!no server at pipe(LRPC-C2RClientAPI_Server_System16)` hits waiting for ClickToRunSvc to register that endpoint -- it does, 23 s after Word first asks. An uninstrumented Word does not live that long, and with XmlLite's reader and AttachThreadInput in place it no longer dies at all: both of the ends it used to meet are gone from the log -- the 0xe0000002 cross-thread fail-fast Office answered the missing `CreateXmlReader` with, and the 0xc06d007f delay load of `USER32.dll!AttachThreadInput` that Mso40UIwin32client asks for by way of WWLIB, which gala now answers with an input state per thread, measured two threads at a time (`threadinput_test`, 43 checks, the same transcript on Windows 11 and under gala; ARCHITECTURE "user32") -- and Word lives 34.2 s and paints its splash -- Office's "Word", its dots and "Starting...", drawn by gala, which `office_word`'s window hook catches twice, an unpainted frame at the instant the window goes up and the finished splash two seconds later -- and then gives up in its own words, in a box the ledger keeps now that its tables grow onto the heap (`user32.dll!MessageBoxW(Sorry, something went wrong and Word was unable to start. (47))`, one hit), so the sentence Word gives up with and the second it does are in the same record as the rest of the run. The reader is the whole `IXmlReader` over gala's own XML scanner, measured against Windows node by node and refusal by refusal (`xmllite_test`, 659 checks, the same transcript and the same 24 error codes on Windows 11 and under gala; ARCHITECTURE "xmllite"), with ReadValueChunk, GetBaseUri and the writer left to the ledger. Licensing is a second gap the same run names, and it is not what raises the box: `sppc.dll!SLGetPKeyId` is a missing export, two hits at 44.902 s and 47.026 s, and in each of Office's two validation passes `SppBridge::InitializeOSPP - Loading storage` answers `0x8007007f` -- ERROR_PROC_NOT_FOUND, what a failed GetProcAddress becomes -- which `LIC::FPopulateLicense` finishes with unchanged (44.926 s, 47.153 s) and `Office.Licensing.FullValidation` ends on (`Success: false, Result.Code: -2147024769`, 47.159 s). sppc answers that function now, SL_E_PKEY_NOT_INSTALLED for an algorithm whose store holds no key as Windows does (measured; ARCHITECTURE "sppc"), and the run after it walked one step further -- `LIC::FPopulateLicense` reached two `GetProductCode Result` lines it had never reached -- and named the next missing export, `sppc.dll!SLGetPolicyInformation`, two hits at 46.813 s and 47.785 s, the exact milliseconds of that run's two `InitializeOSPP ... 0x8007007f` lines. That one is answered too, SL_E_RIGHT_NOT_GRANTED, what Windows answers for any value name on a handle that consumed no right (measured, and the code gala's own SLGetPolicyInformationDWORD was corrected to). Office's bridge probes SPP by GetProcAddress, so a missing export costs a run and names only itself; the run after that one named `sppc.dll!SLGetApplicationPolicy` (two hits, 44.688 s and 46.727 s), and its family is answered too: nothing persists application policies, so SLLoadApplicationPolicies is SL_E_APPLICATION_POLICIES_MISSING and the two that need its context SL_E_APPLICATION_POLICIES_NOT_LOADED. Sixteen of the thirty-one functions `user/slc/exports.txt` forwards to sppc are still unimplemented, and the walk reaches them one at a time. The resource loading that used to stop the boot does not any more. Word resolves a resource file by catalog id and file id through Windows Installer -- MSO's Gimme asks which product registered the component whose key file is WINWORD.EXE, then where that component is -- and msi.dll now reads that registration out of the registry Click-to-Run wrote it into (ARCHITECTURE "Other DLLs" under "Registered components"; `msi_test`, `wow64_msi_test`). Where every `FGimmeFileFull` failed before and `IfrLoadPTLS6` raised the `(6)` box, the run now has four of them answering `failureCode 0`, no PTLS failure at all, and Word reaching `Initialization completed` -- its whole boot. The components it asks about that gala's registry really has no registration for are answered "nothing installed" as before, each one an absent-key row under `Installer/UserData/Components/<squished guid>` beside the msi.dll row naming the GUIDs, so the two together say which registration is missing rather than that something was asked. Two keys Gimme reads are absent too, `SOFTWARE/Microsoft/Office/ProductCodeListForC2RGimme` and `FeatureListForC2RGimme`, and it resolves its files without them. What Word stops on now is the same box with a different number, `(47)`, with nine `SHIP ASSERT FAILED {"wzTag": "af1pb"}` on the main thread in six milliseconds shortly before it and `oartgrfserver.dll` not found 64 ms before it; the process then ended on a delay load gala could not resolve, `ole32.dll!OleIsCurrentClipboard`, which OART.DLL delay-loads while it tears down -- 0xc06d007f, the crash report naming the function and the six OART and five WWLIB frames above it, and the only delay load in the whole run that failed. That export is there now, answering what Windows answers about an object that is not on the clipboard in every initialisation state (ARCHITECTURE "COM: ole32 and oleaut32" under "The OLE clipboard", `ole32_test`), so the teardown runs to its end instead of killing the process: WINWORD.EXE exits 0x00000000 after 35.1 s where it was killed at 31.6 s, and the run reads what it was tearing down from. `(47)` is a boot task of Word's own, named in its trace: `BootRun {"SH_ErrorId": 47, "BootTask": "IfrInitPrint"}`. `af1pb` is a ship assert after `Office.Diagnostics.UIFlows.InAppSupportLibletInit` ends unsuccessfully, nine times, 1.4 s earlier, and survivable -- as the licensing failure before it is (`SppBridge::InitializeOSPP` 0x8007007f, `DoLicenseFailureActions` "Unrecognized error while attempting to repair", and Word boots on for another second). Print initialisation is what stops the boot: with no default printer Word takes its emergency DC, reads ten device capabilities off it -- every one answered, NUMCOLORS -1 as Windows answers above 8bpp and 96 logical pixels per inch -- and then fails in `Word Font 4j751` with nothing lacked in that whole window, every ledger row in it `reached`. The box itself never becomes a window, because `user32.dll!MessageBoxW` is unsupported and the text reaches the console instead, but Word's startup window does: 439x248 at 420,276, three seconds earlier, caught by the window hook (`hook=window/winword:12=shot+2`). Next: a user-mode stack capture on the font call print initialisation fails in (OBSERVABILITY "Stack captures"), since what is left is a wrong value and not a gap. Open beside it: the 47 calls Word makes into `c2r64.dll` exports gala's loader does not resolve are no gap at all, because the shipped DLL has no such export: its table names 101 functions, among them the `EnsureConnection`, `GetProperty` and `HrGetDeviceBasedLicensing` Word's own `WINWORD.EXE_c2rdll` log shows succeeding, and not one of the 26 MSO asks for (`SaveRecording`, `StartProgressAgent`, `MarkFinalIntegrateComplete`, `EnsureFile`, `LoadRange`, the `HandleLoad*` family), so Windows answers those GetProcAddress calls with NULL as gala does and they are MSO probing for streaming hooks a locally installed build does not carry (read off the export table, `tools/office_survey.py`); `user32.dll!SetThreadDpiHostingBehavior`; the Authenticode trio that verifies a target before the box (`CertOpenStore` skipping an attribute certificate, the CRL not fetched, revocation unknown accepted under WTPF_OFFLINEOK), `kernelbase!WerRegisterCustomMetadata`, 36 `CoGetClassObject(class not registered)` hits, 34 of them for one class ({DCB00C01-570F-4A9B-8D69-199FDBA5723B}), and the one pattern brush Word makes near the end, which gdi32 draws solid. Word's licensing no longer stops on a name gala does not export: `sppc.dll!SLRegisterPlugin`, which no public header declares, was recorded missing twice 480 ms before the box in the run that caught Word's own startup window, and Office's own telemetry named what it cost -- `Office.Licensing.FullValidation` failing with -2147024769, the ERROR_PROC_NOT_FOUND a delay load that resolves to nothing raises, with every licence field empty behind it. Both halves of the registration now answer what Windows answers the standard user Office runs as, measured by calling its exports and never by reading them (ARCHITECTURE "sppc"): SL_E_LUA_ACCESSDENIED once the pointers and the handle are good, E_INVALIDARG for a NULL one, the pointers first, and RPC_NT_SS_CONTEXT_MISMATCH for a handle that is not one. `sppc_test` carries those ten answers and passes against Windows' own sppc.dll as well as gala's. The run after it read the next two names: `sppc.dll!SLGenerateOfflineInstallationId` missing twice at 38.2 s, 390 ms before the box, and `sppc.dll!SLClose(not a handle)` answering 0x80070057 at 39.8 s. Both are closed. The four offline-activation calls are exported and answer what Windows answers while no product key is installed, and every sppc call that takes a handle now tells a handle no SLOpen gave from a NULL argument the way Windows' RPC context handles do (RPC_NT_SS_CONTEXT_MISMATCH, not E_INVALIDARG), which is what the SLClose row was. Measuring that turned up two more divergences, both fixed in the same chunk: SL_E_PRODUCT_SKU_NOT_INSTALLED was 0xC004F069, the header's SL_E_MISMATCHED_PRODUCT_SKU, where Windows answers 0xC004F015, and SLGetLicensingStatusInformation took a NULL application id where Windows requires one. `sppc_test` covers all of it -- the seventeen stale-handle answers and the offline calls' argument order among them -- and passes against Windows' own sppc.dll as well as gala's; what Word asks for past licensing is what the next `office_word` run reads. Excel takes the same path, not rerun since (`office_excel`) |
 
 ### Robustness, live update, tooling
 
@@ -272,7 +272,7 @@ has a section under "Open items".
 | R7 | Live mocking: clock control, record/replay, device faults | in progress | clock control, record/replay of time and randomness, disk latency done |
 | R8 | Chain of trust for updates | in progress | steps 2-6 built; Secure Boot next |
 | R9 | Live update, kernel included | in progress | handover milestones (a)-(e) done |
-| OT | OpenTelemetry as the telemetry model | in progress | OT1 done; OT2: threads on every event, the process tree; next OT6's one query path for every session (`xtask observe`, `xtask query`) |
+| OT | OpenTelemetry as the telemetry model | in progress | OT1 done; OT2: threads on every event, the process tree; the kernel's own hooks take a screendump of each window as it goes up (`hook=window=shot`); next OT6's one query path for every session (`xtask observe`, `xtask query`) |
 | GR | Gap reports from real runs, straight to GitHub | planned | the ledger of a run that hit a gap or ended badly kept as a report, redacted, sent with the owner's consent, and turned into (or counted on) a `gap` issue; `gala gaps`, an intake beside the update feed |
 | SU | Security updates: where fixes come from and how they reach machines | planned | gala's dependencies, its own code, Windows' advisories, vendors' security releases for installed applications; delivery through R8 |
 | CS | Crash-safe: no hard resets, a kind crash screen | planned | the kernel restarts itself through R9's handover; the last-resort path saves and explains |
@@ -527,7 +527,8 @@ time, instead of waiting for flaky scenarios to point at each one.
   itself: `sched::schedule` panics when the thread giving up its CPU
   still holds a lock.
 - Checked and found sound: the scheduler's `prepare_wait`/`wait`/`wake`
-  protocol (preemption between them included), `on_cpu`, KArc's counts,
+  protocol (preemption between them: it does not block the thread,
+  ARCHITECTURE "Threads and scheduling"), `on_cpu`, KArc's counts,
   the heap's and frame allocator's single locks, keyed events,
   semaphores (`update_signal`), APC queueing against the alertable
   flag, termination requests against `wake_if_terminating`,
@@ -770,10 +771,14 @@ by programs"; SECURITY.md for OpenSSH and PostgreSQL.
 - msvcrt's `_ismbblead` (3.71's mingw WinMain entry; `msvcrt_test`).
 
 **Next**:
-1. DefWindowProc's WM_WINDOWPOSCHANGING sends WM_GETMINMAXINFO and keeps
-   a thick-framed window within its track sizes (FileZilla's minimum is
-   700 x 500, so its snapped half would be 700 wide as on Windows; the
-   desktop's docking test and the scenario's checks change with it);
+1. The minimum a window has reaches the resizes the desktop drives: a
+   drag of a border and a snap keep to it instead of the desktop's own
+   120 x 60 (FileZilla's minimum is 700 x 500, so its snapped half would
+   be 700 wide as on Windows; the desktop's docking test and the
+   scenario's checks change with it). DefWindowProc's
+   WM_WINDOWPOSCHANGING asks the window and clamps already
+   (ARCHITECTURE, "The size a window may be given"), so what is left is
+   the desktop asking the window before it places it. Then
    SetWindowPos's WM_NCCALCSIZE.
 2. Rich edit: RTF streams, undo, cut, copy and paste over user32's
    clipboard, OLE callbacks (wx asks for them).
@@ -1396,6 +1401,9 @@ the kernel.
   NULL, each call in the ledger); `gpu_stub_test`; Chromium's GPU
   process takes it as "no GPU", and Office's shared code can bind the
   Direct3D 10 entry points it delay-loads (ROADMAP OF).
+  `d3d10_1.dll`'s D3D10CreateDevice1 is no longer one of them: it gives
+  a real device now, over whichever Direct3D 11 the program brought
+  (G2 below).
 - G1, virtio-gpu 2D: the modern virtio-pci transport, the driver over a
   `Transport` trait host-tested against a fake device, `display=virtio`
   (default `fb`), `events=display`, `gputrace`, `gpureset=`; scenarios
@@ -1407,8 +1415,9 @@ the kernel.
   and checked on the screen).
 - G2, Vulkan: the Khronos loader (PREBUILT `vulkan-runtime`) and Mesa's
   lavapipe in System32, lavapipe registered under
-  `HKLM\SOFTWARE\Khronos\Vulkan\Drivers`; gala's cfgmgr32 (no device
-  tree: `cfgmgr32_test`); dxgi's factory exists with no adapters (the
+  `HKLM\SOFTWARE\Khronos\Vulkan\Drivers`; gala's cfgmgr32 answering
+  the registry's device tree, which carries no Vulkan driver value
+  (`cfgmgr32_test`); dxgi's factory exists with no adapters (the
   loader needs it; `gpu_stub_test`); ntdll resolves `.` and `..` in DLL
   paths (`loader_test`); `vk_test` (a triangle read back, then presented
   through VK_KHR_win32_surface and checked on the screen).
@@ -1422,21 +1431,26 @@ the kernel.
   so no HLSL compiler yet. `office_word` ships the same pair beside
   WINWORD.EXE and Word creates a D3D_FEATURE_LEVEL_11_0 device there,
   which is how a program other than a test gets one (ROADMAP OF).
+- G2, Direct3D 10.1: gala's own `d3d10_1.dll` (`user/d3d10_1`,
+  ARCHITECTURE "Direct3D 10.1") over whichever `d3d11.dll` the program
+  brought, since DXVK dropped Direct3D 10 in 2.0: a merged device and
+  context answering ID3D10Device and ID3D10Device1 (feature levels,
+  textures, Map/Unmap, CopyResource, format support) whose objects
+  answer QueryInterface with the real Direct3D 11 ones underneath, so
+  Direct2D draws into them as into any DXGI surface; everything else of
+  the interface records its own name. `d3d10_1_test` (a device over
+  DXVK on lavapipe, a texture, a Direct2D 1.0 surface render target
+  over it, the frame read back through a staging texture). It is what
+  Word draws with (ROADMAP OF).
 
 **Next**:
-1. `virtio_gpu_reset`'s QEMU wedge (open): once on CI, QEMU stopped
-   answering its monitor (no `x`, no `info registers`, no NMI) after the
-   guest started its program; not reproduced locally. A failed log now
-   carries every QEMU thread's stack when the monitor gives nothing:
-   the next occurrence says which thread holds QEMU, and whether the
-   device reset (`gpureset=`) is in it.
-2. G1's rest: shasha's pointer on the hardware cursor,
+1. G1's rest: shasha's pointer on the hardware cursor,
    WM_DISPLAYCHANGE and refitting maximized windows on a resize (a test
    resizing the display through QEMU's monitor), several scanouts as
    monitors, device interrupts instead of spinning, the boot splash on
    virtio-gpu (the screen is black from the driver's start until the
    desktop draws).
-3. G2's rest: a drawn triangle in `d3d11_test` (DXVK is in, but
+2. G2's rest: a drawn triangle in `d3d11_test` (DXVK is in, but
    nothing is drawn through the pipeline yet), then DXVK's d3d9 and
    d3d10core and its own tests, then vkd3d-proton 3.1 (d3d12,
    d3d12core) beside the program the same way. Drawing needs DXBC
@@ -1456,9 +1470,9 @@ the kernel.
    expects Windows' S_OK on Windows). It is replaced by a real compiler
    with DXVK: vkd3d-shader's HLSL compiler (Wine's d3dcompiler is built
    on it) behind this DLL's exports, PREBUILT.
-4. G4, GPU presentation: DXGI flip-model swap chains as resources shasha
+3. G4, GPU presentation: DXGI flip-model swap chains as resources shasha
    composes; then BR stage 5.
-5. G3, virtio-gpu 3D through Venus: **parked** (deferred by the owner
+4. G3, virtio-gpu 3D through Venus: **parked** (deferred by the owner
    until there is spare capacity; hardware partitioning and passthrough
    are out of scope).
 
@@ -1522,41 +1536,43 @@ use. Wanted next (the owner), its HID part first: it is what stands
 between gala and a machine of the owner's own, where the desktop comes
 up and cannot be touched.
 
-**Today**: nothing. The keyboard and mouse are PS/2, every device is
-polled, and xHCI is only listed among gala's own drivers under
-"Later". (The image boots from a USB stick through the firmware, not
-through gala.) What a machine without PS/2 devices gets is the
-diagnosis and nothing more: the input thread says `input: the PS/2
-controller (ports 0x60 and 0x64) never answered` (or which of the two
-devices answered, when one did) and stops, while the desktop keeps its
-clock, its windows and whatever input a presenter brings (scenario
-`no_i8042`, QEMU's `-machine q35,i8042=off`; ARCHITECTURE "Screen,
-devices and boot splash"). A laptop is the usual case: many have a
-PS/2 keyboard and touchpad behind the firmware's emulation, and the
-newest have neither.
+**Today**: USB keyboards and mice work, through gala's own polled
+xHCI driver and HID (ARCHITECTURE "USB"): the devices on the root
+ports at boot are enumerated, a keyboard is read in the boot protocol,
+a mouse through its report descriptor, and both go into the desktop's
+input as the PS/2 driver's events do. Scenario `usb_input`
+(`usbinput_test` on q35 with `qemu-xhci`, `usb-kbd`, `usb-mouse` and
+no PS/2 controller) types and clicks through QEMU's monitor. A USB
+Ethernet adapter (CDC-ECM or NCM) is the network card where there is
+no virtio-net card (scenario `usb_net`: QEMU's `usb-net`, an echo
+over TCP). Host tests drive the driver against a model of a
+controller. A machine with
+no PS/2 devices and no USB ones still gets the diagnosis (`input: the
+PS/2 controller (ports 0x60 and 0x64) never answered`, scenario
+`no_i8042`). The image boots from a USB stick through the firmware,
+not through gala.
 
 **Next** (each step test first):
 1. Device interrupts: MSI/MSI-X for PCI devices, the virtio devices
-   moved off polling first (their scenarios unchanged), as xHCI's
-   event rings need them.
-2. The xHCI driver and hubs, from Intel's published xHCI
-   specification and the USB 2.0/3.x specifications: rings, slots,
-   enumeration, control and interrupt transfers, hot plug, a device
-   unplugged mid-transfer. Host tests against a fake controller; a
-   scenario with QEMU's `qemu-xhci`, devices plugged and unplugged
-   through the monitor.
-3. HID: the boot protocol for `usb-kbd` and `usb-mouse`, then report
-   descriptors; `usb-tablet` gives an absolute pointer, into the
-   desktop's input as the PS/2 driver's events are (scripted screen
-   tests can then click by position). With steps 1 and 2 this is all a
-   real machine needs to be used: it comes before storage, and the
-   first test on hardware is the owner's own laptop (its internal
-   keyboard and touchpad are USB on the newest machines, and an
-   external keyboard and mouse are USB on every machine).
+   moved off polling first (their scenarios unchanged), then xHCI's
+   event ring (the driver polls it today, from the input thread).
+2. The rest of the xHCI driver (steps done: rings, slots, enumeration
+   of root ports, control and interrupt transfers, a stalled or failed
+   transfer, the USB Legacy Support handoff): hubs, hot plug, a device
+   unplugged mid-transfer, more than one controller, an
+   `events=usb` category; a scenario with devices plugged and
+   unplugged through the monitor.
+3. HID (done: the boot keyboard, the report-descriptor mouse): the
+   `usb-tablet`'s absolute pointer (scripted screen tests can then
+   click by position), composite devices whose HID interface is not
+   the first, and the first test on hardware, the owner's own laptop
+   (its internal keyboard and touchpad are USB on the newest machines;
+   a touchpad behind I2C-HID is not USB at all).
 4. Mass storage (bulk-only transport, SCSI commands) as a disk under
    gala's file systems; `usb-storage` in a scenario.
 5. What Windows programs see: `hid.dll` and HID collections, device
-   enumeration through SetupAPI and cfgmgr32 (empty today:
+   enumeration through SetupAPI and cfgmgr32 (the display's two
+   devices today, out of the registry, with no tree shape to walk:
    `cfgmgr32_test`), raw input for HID devices, WinUSB for programs
    talking to their own device; tests against real Windows with the
    same QEMU devices.
@@ -1567,9 +1583,9 @@ newest have neither.
 unplug, transfer errors and stalls in an `events=usb` category; the
 device tree in the state dump and in `gala devices`.
 
-**Design**: to be written in ARCHITECTURE with step 2 (the driver,
-the device tree, handover: the controller reset and devices enumerated
-again by the next kernel).
+**Design**: ARCHITECTURE "USB" (the controller, devices, reports and
+their limits); the device tree and handover (the controller reset and
+devices enumerated again by the next kernel) are written with step 2.
 
 ### WF. Wi-Fi: a dynamic interface, 802.11 and the Windows APIs
 
@@ -1631,10 +1647,10 @@ waits on DR):
 
 **The cheap way to a network on real hardware** meanwhile, which this
 item does not need: a USB Ethernet adapter over CDC-ECM or NCM on item
-USB's stack, both documented class specifications and no vendor driver
-at all. It gives a real machine a wired network as soon as USB's steps
-1 and 2 are in, and it exercises layer 1 above (a second interface
-that comes and goes).
+USB's stack, done in QEMU (`usb_net`, ARCHITECTURE "USB"; set up at
+boot, used when there is no virtio-net card, the static address until
+layer 1's DHCP). Left: a real adapter on the owner's laptop, and layer
+1 above (an interface that comes and goes).
 
 **Done when** (each layer): its tests pass; the lease, the scan
 results, the supplicant's state machine and every association failure
@@ -1690,7 +1706,8 @@ samples).
    the profile's top items on a release kernel (`cargo xtask profile
    --release`: the kernel is 22% of samples, 124 s in the kernel
    against 215 s for the debug kernel the gate boots, whose lockdep
-   alone is 13% of kernel samples). Done: the run edits of
+   alone was 13% of kernel samples before it read only the locks
+   held). Done: the run edits of
    `Vad::commit`, one status read per serial FIFO, demand-paged image
    views (they were the longest interrupts-off stretches). What is left
    is about 1% of a run each: demand-zero faults zeroing frames
@@ -1883,7 +1900,8 @@ need gala's.
     (WINCODEC_ERR_FRAMEMISSING).
   - Direct2D (`d2d1`, ARCHITECTURE "Direct2D"; `d2d1_test`, x64, the
     `d2d1_window` screen scenario and `d2d1_device_test`): done for the
-    factory (both kinds, ID2D1Multithread, ID2D1Factory1; the ordinals
+    factory (both kinds, ID2D1Multithread, ID2D1Factory1 and
+    ID2D1Factory2; the ordinals
     Office imports), the matrix
     helpers, software render targets over WIC bitmaps, device contexts
     (BindDC) and windows (hardware requests drawn in software), solid,
@@ -1891,21 +1909,50 @@ need gala's.
     rectangles, rounded rectangles, ellipses, lines and path geometries
     (lines, Béziers, arcs, fill modes) filled and stroked with widths,
     caps and joins, antialiased or aliased, transforms and axis-aligned
-    clips, DrawBitmap; and Direct2D 1.1 over the program's own Direct3D
-    11 device (GPU G2's DXVK): ID2D1Factory1::CreateDevice,
-    ID2D1Device::CreateDeviceContext, a target bitmap over a DXGI
-    surface (CreateBitmapFromDxgiSurface) and a frame drawn in software
-    written back into that surface with UpdateSubresource. Next, as
+    clips, DrawBitmap; and Direct2D 1.1 and 1.2 over the program's own
+    Direct3D 11 device (GPU G2's DXVK): CreateDevice on either factory,
+    CreateDeviceContext on either device (rendering priority),
+    a target bitmap over a DXGI
+    surface (CreateBitmapFromDxgiSurface), geometry realizations drawn
+    at the rasterizer's own tolerance, and a frame drawn in software
+    written back into that surface with UpdateSubresource. Direct2D
+    1.0's own way onto such a surface is there too, which is the one
+    Word takes: CreateDxgiSurfaceRenderTarget over a texture of a
+    Direct3D 10.1 device, and the target it gives is a device context
+    over a bitmap of that surface, which is what every Direct2D render
+    target has been since Windows 8 and what a program on the 1.0 path
+    asks it for (`d3d10_1_test`). Drawing state blocks are there as well, on both
+    factories and in one object answering ID2D1DrawingStateBlock and
+    ID2D1DrawingStateBlock1, with the text-rendering parameters
+    DirectWrite now makes (the `dwrite` item); so are meshes
+    (ID2D1Mesh, its tessellation sink, FillMesh triangle by triangle,
+    aliased only as Direct2D has it) and the options, alpha mode and
+    DPI Direct2D gives a bitmap over a DXGI surface when the program
+    asks for none, with D2DERR_INVALID_TARGET for a frame whose target
+    bitmap is no target. Next, as
     Office's use shows it (the ledger names
-    each): text (DrawText/DrawTextLayout, which needs DirectWrite's text
-    layout first), layers, compatible render targets, drawing state
-    blocks, the GDI interop interface, dashes, effects and command
-    lists. The `info` lines of
-    `d2d1_test` (drawing outside BeginDraw, CreateBitmapFromWicBitmap
-    of 32bppBGRA, antialiased edge values) and its expectations wait for
-    a Windows run: the first (issue #94) stopped at D2D1CreateFactory,
-    E_NOINTERFACE for an IID_ID2D1Factory with two bytes wrong in both
-    the test and the DLL (now d2d1.h's value).
+    each): text (DrawText/DrawTextLayout, which needs
+    DirectWrite's text
+    layout first), layers, compatible render targets, the GDI interop
+    interface, dashes, effects and command lists.
+    `d2d1_test` runs on Windows too, which is where its expectations
+    come from (its first run, issue #94, stopped at D2D1CreateFactory:
+    IID_ID2D1Factory had two bytes wrong in both the test and the DLL,
+    now d2d1.h's value). The bounds are Direct2D's own now, each
+    measured on Windows and checked in the test: GetBounds is the
+    fill's, with hollow figures out of it and +inf corners and +FLT_MAX
+    extents for a geometry with nothing to measure, and
+    GetWidenedBounds is the stroke outline's, widened in the geometry's
+    own coordinates (the transform applies to the outline afterwards)
+    with the stroke style's caps, joins and miter limit in it
+    (ARCHITECTURE "Direct2D"). One difference between gala and Direct2D
+    is left, with an `info` line of its own and the checks around it
+    banded rather than exact: a half-covered or half-transparent
+    channel can be one off, as gala composes in float and rounds half
+    up where Direct2D quantises the source's alpha to 8 bits first and
+    blends in integers (so 50% red over white is ff8080 here and
+    ff7f7f there) -- to be settled by blending the way Direct2D does,
+    not by widening the bands further.
 - **Install** (Click-to-Run): the `ClickToRunSvc` service (automatic,
   LocalSystem, `OfficeClickToRun.exe /service`), its integrator, and
   ten scheduled tasks; ODT's own `setup.exe` is 32-bit (below).
@@ -1927,13 +1974,513 @@ need gala's.
    brightest) and the active window's pill on the taskbar, which the
    bare desktop has nothing near -- then Alt+F4, and consolerun ends
    with the app's own status, 0.
-   Neither run draws the window its check wants yet. Word's puts an
-   untitled window on the screen and ends with WINWORD.EXE raising
-   0xe0000002 after 29 s, where the ladder below has got to. Excel's ends with EXCEL.EXE raising 0xc06d007f after 30 s: the
+   Neither run draws the window its check wants yet. Word's puts its
+   untitled splash window (MsoSplash) on the screen and walks the whole
+   Direct2D and DirectWrite path the ladder below answers: every method
+   of both DLLs records the first call that reaches it (OBSERVABILITY
+   "Missing-features ledger"), and the last one Word makes is
+   ID2D1RenderTarget::CreateSolidColorBrush. Nothing follows it -- no
+   method on the brush it asked for, no BeginDraw, no geometry, and no
+   exception the program handles itself -- and with nothing of the frame
+   drawn Word prints "Word was unable to start. (13)" and exits with
+   status 0 after 31.2 s. What it does between that call and the
+   message is read, and holds no gap: it opens the absent
+   `16.0\Word\Options\Debug` key eight times, reads the four display
+   answers gala gives it (SystemParametersInfo 0x4a, 0x200a and 0x2006,
+   GetSystemMetrics 45 and 46), loads `uxtheme.dll` and probes the
+   Common-Controls side-by-side assembly -- the message box being built
+   -- and makes no further Direct2D, DirectWrite or DXGI call, and no
+   call of any kind that fails. The twelve registry values it looks for
+   and does not find in that last second are options a fresh Windows
+   profile lacks as well (`ForceConcurrencyOverride`,
+   `ScreenReaderPresent`, `NoClearTypeNW`, `NoTranslucentSelection` and
+   the three font-smoothing thresholds, read twice each; named by the
+   `value` events of `events=file`), so no absent value decides it.
+   Word decides on answers gala gave, which moves the question from
+   which call is missing to what those answers say -- and it writes its
+   own account of the exit to the registry right after the message: 401
+   bytes of REG_BINARY to `Office\Common\GracefulExit\WINWORD\12:2` and
+   2 bytes to `:3`, the previous run's 360-byte
+   `CrashPersistence\WINWORD\12:4` read and deleted first. Gala
+   persists the registry, so dumping
+   `C:/Windows/System32/config/gala.reglog` (OBSERVABILITY "Guest
+   files") and reading its `GREG` records
+   (`kernel/src/nt/reglog.rs`) is where that blob can be read. Word
+   writes no log of its own to read instead: of the nine ULS logs the
+   run leaves, every one is the install's (SETUP, OFFICECL, INTEGRAT)
+   and none is WINWORD's. The probes of the absent `Word\Options\Debug`
+   and `16.0\Common\Debug` keys are not where its logging is switched
+   on, which is measured rather than assumed: seeded empty, the two keys
+   make Word name every value it looks for in them -- `TCOTrace` in
+   `Common\Debug`, and `ShowScreenUpdates`, `DisablePTSLineCache`,
+   `SlowTyping`, `SlowTypingChunkMax`, `NoUpgradeLegacyObjects`,
+   `ForcedXDpi` and `ForcedYDpi` in `Word\Options\Debug` -- every one a
+   drawing or typing knob a fresh profile lacks as well, with no log
+   among them, and the run ends at the same message at the same second.
+   Word does trace, and its own words about the exit are in what it
+   traces. A startup registers 20 ETW providers and writes nothing of
+   its own accord, because TraceLogging builds an event's payload only
+   once a session has enabled the provider -- so gala is the session
+   (`etw=`, OT4, OBSERVABILITY "A session gala starts"), and under
+   `etw=*:255:0:4096 etw_from=WINWORD` the startup writes **353 events
+   from 8 providers**, every one of them WINWORD.EXE's. Every event is
+   a manifest provider's, whose field names live in a resource outside
+   the program, so what a line reads of one is the text its bytes
+   carried (`kernel/src/nt/etw/strings.rs`) -- and that text is Word's
+   account of its own failure, in this order:
+   `ErrorEid {"SH_ErrorId": 66, "SH_ErrorCode": 13}`, then
+   `SHIP ASSERT FAILED! {"wzTag": "qsqk"}`, then the message box, then
+   `BootRun {"SH_ErrorId": 13, "BootTask": "IfrRegisterWndClasses"}`.
+   The `(13)` the box shows is Word's own SH_ErrorId, and the boot task
+   it died in is `IfrRegisterWndClasses`: **Word registering its window
+   classes**. That is why nothing in the Direct2D ladder above explains
+   the box -- the drawing path Word walked is answered to its last
+   call, and the step it stopped on is a window class rather than a
+   frame -- and it is why the graphics measurements ruled themselves
+   out one at a time. The rest of the 353 is Office narrating the same
+   stretch: the virtual registry naming WINWORD.EXE's own path,
+   `Office.Performance.Boot` and six further activities started and
+   detached, 7 `Failed to register WER metadata` errors, 27
+   `RegistryWrapper::ReadFromOrapi > Registry read failed` lines, a
+   `Use of CForegroundDispatcher outside of liblet initialization`, and
+   after the box `WordShutdown` and AirSpace's compositor finishing its
+   device. That boot task is answered. The table those
+   classes went in held a fixed 32 of them -- eight already spent on
+   the built-in control classes `controls.rs` registers, though those
+   are registered lazily and a program gets all 32 until it asks for
+   one -- and a full table answered 0 with ERROR_NOT_ENOUGH_MEMORY and
+   said nothing at all, which is why the ledger carried no row while
+   Word died of it. The table grows now: 32 slots on the process heap,
+   doubled as they fill, bounded by the application atom space
+   (16384) because every class has an atom, which is Windows' own
+   bound and not a number gala chose; a slot's index is its class's
+   atom, so register and unregister no longer leak atoms and no two
+   live classes can share one; a refusal records the class name with
+   the slots held, and each doubling records the size it reached
+   (ARCHITECTURE, OBSERVABILITY, `wndclass_test`: 200 classes, their
+   atoms distinct, the table growing 32-64-128-256). What Word needed
+   is measured by that row: **the table grows to 64**, so Word's
+   startup registers more than 32 classes and the 33rd was the one
+   refused. With it, `IfrRegisterWndClasses` is passed -- the
+   `ErrorEid`, the `SHIP ASSERT`, the `BootRun` and the (13) box are
+   all gone from the run, which lasts 36.6 s where it lasted 32.3 s and
+   writes 393 events from 10 providers where it wrote 353 from 8. That
+   is measured on a fresh disk, not a reused one: Word's own crash
+   state makes the run after a crashed one open with its safe-mode
+   question instead (WORKFLOW "Word's own crash state").
+   The exception that stopped Word next is answered: an exception
+   raised inside a user APC reaches the handler of the frame the APC
+   interrupted, as it does on Windows. `Mso30win32client.dll` raised
+   0xe0000002 through kernel32's RaiseException (record flags 0x80,
+   EXCEPTION_SOFTWARE_ORIGINATE) from an APC routine, and gala's
+   dispatch asked **0 handlers** before ending the process: the walk
+   stopped at `ntdll.dll+0xca85` with **no unwind data found**, inside
+   `KiUserApcDispatcher`, which was a `naked` Rust function. A naked
+   function has no prologue for the compiler to describe, so LLVM emits
+   no `.seh_proc` and no `.pdata` entry, and a walk that reaches such a
+   frame ends there -- it was the only entry point of ntdll's without
+   one, which is why an exception raised in ordinary code unwound and
+   one raised under an APC did not. The fix is in two halves, both
+   needed: the dispatcher is assembly in `testntdll/src/seh.rs` and
+   `seh_arm64.rs` beside KiUserExceptionDispatcher, with its unwind
+   directives by hand, and the kernel's x64 APC frame carries a machine
+   frame at `APC_MACHINE_FRAME_AT` (0x500) built from the CONTEXT it
+   resumes, which `.seh_pushframe` reads -- the CONTEXT alone cannot
+   serve, because the frame is aligned down and the interrupted rsp is
+   at no fixed distance from it. ARM64 needs no machine frame: one
+   unwind code, MSFT_OP_CONTEXT, says a whole CONTEXT is at sp.
+   `user/apc_test` raises an exception in an APC and catches it below
+   the alertable wait that ran it, checking that the handler is asked
+   once, with the APC's code, for apc_guard's establisher frame, and
+   that RtlUnwindEx resumes it: without the fix it dies in 280 ms with
+   Word's own crash shape (3 frames unwound, 1 with no unwind data, 0
+   handlers asked).
+
+   The delay load that ended Word next is answered: gala's wtsapi32
+   exports `WTSRegisterSessionNotificationEx` and
+   `WTSUnRegisterSessionNotificationEx` beside the pair without the
+   `Ex`, which is the one WWLIB delay-loads. `hServer` is ignored:
+   WTS_CURRENT_SERVER_HANDLE is the only handle a caller can hold while
+   WTSOpenServer, which is what hands out any other, is not exported.
+   Every registration leaves a ledger line of its own ("unsupported",
+   the caller's dwFlags as the detail), because gala sends no
+   WM_WTSSESSION_CHANGE -- its session never connects, disconnects or
+   locks -- so a program whose startup waits for one has that line and
+   nothing else to say why. `office_api_test` registers and unregisters
+   a window of its own in both forms, for NOTIFY_FOR_THIS_SESSION and
+   NOTIFY_FOR_ALL_SESSIONS; without the implementation the program does
+   not load at all (STATUS_ENTRYPOINT_NOT_FOUND in 66 ms, both missing
+   imports in the ledger). The run that follows holds no 0xc06d007f
+   anywhere: both forms are reached, at 37.0 s and 41.0 s, and recorded.
+
+   What ends Word now is 400 ms after that registration and is Word's
+   own report: `Mso30win32client.dll` raises 0xe0000002 through
+   kernel32's RaiseException from a user APC, 24 frames unwind and 9
+   handlers are asked -- four of them passing it on -- and none takes
+   it, so WINWORD ends 33.0 s into its own run with consolerun behind
+   it. One window of Word's own reaches the screen, unnamed; the run
+   ends before the splash. The unwind itself is sound this time: the
+   single frame with `no unwind data found` is `NtQuerySystemTime`'s
+   16-byte syscall stub, the rip the APC interrupted, a leaf that needs
+   no entry (ntdll's `.pdata` starts above its 209 stubs).
+
+   The nearest named gap, 127 ms before the raise, is **not** what
+   Office is reporting: `advapi32.dll!CredEnumerateW`, a missing export
+   at the end of a long identity stretch
+   (`Identity/ServiceAuthInfoCache`, `IdentityCRL`,
+   `CredStoreKeyToAuthScheme`, and `WebAuthenticationCoreManager`, which
+   RoGetActivationFactory refuses). A throwaway export that answers as
+   Windows answers a user with nothing stored -- FALSE with
+   ERROR_NOT_FOUND -- was measured against the whole run: the function
+   leaves the list of functions gala lacks, Office asks it and goes on,
+   and the same 0xe0000002 is raised 650 ms later than before (33.7 s
+   against 33.0 s into Word's own run). A gap next to a crash is a
+   suspect, not a cause, and a probe run costs less than a credential
+   store would have. What raises it is named now, and the decision was not the
+   dying thread's. kernel32's RaiseException is no system call, so
+   `stack_at=` cannot be armed on it -- but the suspension beside it
+   can: with `stack_at=NtSuspendThread:4 stack_words=400` the two worker
+   threads that suspend the dying thread both call from
+   `Mso30win32client.dll+0x8e4a70`, and the report's own APC record
+   names the routine that raises in its context,
+   `Mso30win32client.dll+0x8e4ac0` (the unwind's frame above the raise,
+   `+0x8e4aac`, is *below* that entry, so it is another function and
+   reading the routine off the stack would have named the wrong one). **This is Office's own cross-thread fail-fast**: a
+   worker suspends the victim, queues a user APC that raises 0xe0000002
+   there, and resumes it. The victim's stack and last calls then
+   describe the victim -- its main thread was in a C++ wait
+   (`msvcp140.dll+0x12adf` under `Mso20win32client`, `MSO.DLL` and
+   `Mso40UIwin32client`), which is what 24 of those frames are -- so a
+   report that prints only the dying thread's calls cannot explain a
+   death another thread decided. Every report now names the user APC a
+   thread was last given, who queued it and where from, and prints
+   **that** thread's last calls as well (OBSERVABILITY "Who queued a
+   user APC", scenario `crash_apc`). Word's own report now reads
+   `routine 0x3ff7f8734ac0 (Mso30win32client.dll+0x8e4ac0), queued by
+   pid 12 tid 272, called from 0x3ff7fff8b67b (kernel32.dll+0x4b67b) at
+   40599 ms`, and tid 272's last calls are `NtProtectVirtualMemory`,
+   `NtQueueApcThreadEx2`, `NtResumeThread`, `NtSetInformationThread`
+   refused 0xc0000022, `NtWaitForSingleObject`,
+   `NtQueryInformationProcess`, `NtDelayExecution` -- the queue and the
+   resume of the fail-fast in order, from a thread that reaches it
+   through gala's own `QueueUserAPC`. Two things follow. The refused
+   `NtSetInformationThread` is a gap with no record of its own -- the
+   only 0xc0000022 that call can return is an access check on the thread
+   handle, and a refused check leaves nothing in the ledger, which is a
+   piece of work of its own. And the address the record can hold is the
+   wrapper's, so the whole stack of that one call is what names the code
+   that decided, which `stack_at=NtQueueApcThreadEx2:16
+   stack_from=mso30win32client stack_words=400` asks: the run's only
+   such call is Word's own (pid 12, tid 276), and the words nearest its
+   stack pointer are `kernel32.dll+0x4b67b`,
+   `Mso30win32client.dll+0xd9b398`, `+0x8e4a70` -- the address the
+   suspension's mark names as well -- `+0x8e4be5` and `+0x652686`.
+   **The thread that ends Word is Office's own code in
+   `Mso30win32client`**, reached from `+0x652686`, and the suspend, the
+   queue and the resume all leave from the one function at `+0x8e4a70`.
+   The capture is a scan and not an unwind (OBSERVABILITY "Scanned, not
+   unwound"), so a value further up is one this stack held at some point
+   rather than a live frame -- `advapi32.dll+0x1b86b` at `rsp+0x180`,
+   `WWLIB.DLL+0x1e6abb1` at `rsp+0x570` -- and plain data is named too
+   (`user32.dll+0x0` is that module's base).
+
+   Where the victim was *is* an unwind, and it is in gala's own code:
+   frames 4 and 5 of this run's report are `advapi32.dll+0x1cb05` and
+   `+0x1b952`, called from Office's `Mso40UIwin32client` under
+   `Mso50win32client`, `Mso98win32client` and `MSO.DLL`, and that
+   thread's last calls are registry ones (`NtOpenKey`,
+   `NtQueryValueKey` answering 0x80000005, `NtSetValueKey`, `NtClose`).
+   Read against the binary's own tables, `+0x1b952` is 0x112 into
+   advapi32's exported `EventRegister` (one function, 0x1b840..0x1baa3
+   in `.pdata`, no other export at that entry) and `+0x1cb05` is 0x245
+   into an unexported function just after `TraceEvent`: **Word's main
+   thread is registering an ETW provider when the fail-fast reaches
+   it.** That is where it was and not what it waited for: the
+   ledger dates that provider's registration to `first` 41292 and
+   `last` 41292, the millisecond of the kill, so the thread had just
+   stepped into it, and an earlier run was killed in a C++ wait
+   (`msvcp140.dll+0x12adf`) instead.
+
+   What repeats is the point of Word's own startup. The two clock lines
+   around consolerun's launch put Word's start between 8773 ms and
+   10161 ms of uptime, so this kill at 41292 ms is 31 to 32.5 s into
+   Word's run, beside the 33.0 s and 33.7 s of the two runs before it --
+   three builds apart, the same place in the sequence. And Word gets
+   further than any report of the crash suggests: it creates a D3D10
+   device, registers 64 window classes and reaches
+   `desktop: shown window ''` one line before the suspension, so the
+   window exists and has no title yet.
+
+   What the last second holds is one wall. Office asks for an identity:
+   `IdentityCRL` and six `ServiceAuthInfoCache` keys are absent,
+   WinRT's `Windows.ApplicationModel.Core.CoreApplication` and
+   `Windows.Security.Authentication.Web.Core.WebAuthenticationCoreManager`
+   have no DLL to come from, `SetWindowsHookExW(global)` is
+   unsupported, and then the last three gaps of the run arrive in
+   order: `user32.dll!WaitForInputIdle` at 40856 ms,
+   `wininet.dll!InternetOpenA` at 40986 ms and
+   `advapi32.dll!CredEnumerateW` at 41205 ms, each a missing export and
+   each its only hit. The fail-fast follows 87 ms after the last of
+   them.
+
+   Those three lines are probes and not calls. An export that exists
+   only as a poison stub lives in `.gstub`, which gala's ntdll keeps
+   out of GetProcAddress on purpose, so a program asking for an
+   optional function gets NULL and takes its fallback instead of dying
+   (`user/gala_stubs/src/lib.rs`). A `missing export` line is therefore
+   weaker evidence than it looks -- **except when the program binds it
+   by delay load**, where the same absent export ends the process with
+   0xc06d007f and the crash report names it. Which of the two a row is
+   no longer has to be guessed: a name gala exports and has not
+   written is a `stub refused` row and a name gala has not got is a
+   `missing export` one (`loader_test`). Both are on triage's
+   "functions gala lacks" line, since each is a function to write; the
+   first says the export is already there.
+
+   Which is what the run before this one did. With the same scenario
+   and the fail-fast absent, Word ran 2 s further and died at 35479 ms
+   of its own run on `delay load of USER32.dll!SetUserObjectInformationW`,
+   having probed `wininet.dll!InternetOpenA` 236 ms earlier. So Word
+   has two walls at the same point of its startup, and which one it
+   reaches first varies between runs: Office's watchdog ends it from
+   another thread, or its main thread gets a little further and the
+   delay load ends it. The second is the one with a name, no fallback
+   and no store behind it, and both it and the probe beside it are
+   answered now, each measured on this machine's Windows before gala
+   saw it: `SetUserObjectInformationW` and `SetUserObjectInformationA`
+   (`user32_test`, whose 60 new checks were validated against real
+   Windows by a probe built from the same source, 0 of them failing
+   there, before gala ran one) with `InternetOpenA` beside them
+   (`wininet_test` and its WOW64 twin).
+
+   Three things the measurement settled that gala had wrong, none of
+   them guessable from the documentation: `UOI_IO` is a desktop's alone
+   and a window station answers ERROR_INVALID_FUNCTION, where gala
+   answered the flag for both; the setter has two disjoint routes told
+   apart by the handle, the TIMERPROC exception suppression taking
+   `GetCurrentProcess()`'s pseudo handle and refusing a real handle to
+   the same process with ERROR_INVALID_PARAMETER; and WinINet validates
+   its access type, so INTERNET_OPEN_TYPE_PROXY without a proxy name
+   and a number that is no access type are both
+   ERROR_INVALID_PARAMETER, where gala refused the two together as
+   unsupported proxies. Measuring the setter also cost a crashed
+   PowerShell: real user32 does not probe `pvInfo`, so a NULL one
+   faults the caller, which is the one case the test leaves out (gala
+   answers ERROR_INVALID_PARAMETER there, its own choice).
+
+   Rebuilding the 32-bit twin named a fourth divergence, in msvcrt:
+   today's mingw-w64 i686 runtime reaches stdio, MB_CUR_MAX and the
+   environment through `__p__iob`, `__p___mb_cur_max` and
+   `__p___initenv`, three exports real msvcrt has and gala's lacked, so
+   `wow64_wininet_test.exe` could not be rebuilt from its own source
+   and run until they were added -- a gap that would have met anyone
+   rebuilding a 32-bit C test with the packages WORKFLOW names
+   ("A 32-bit C program on msvcrt").
+
+   What gala still will not do it says instead of guessing: a session
+   with a proxy to route through, and INTERNET_FLAG_ASYNC, which
+   Windows gives a handle for and gala refuses rather than hand out a
+   session whose operations complete before returning and so never
+   report completion to a callback waiting for it -- a refusal the
+   caller sees at once where a handle would hang it. If Office turns
+   out to open its session asynchronously, that refusal is the next
+   thing to revisit, and the measurement it needs is what a request on
+   an async session returns on Windows.
+
+   Word's startup is rerun next to see which of its two walls it
+   reaches now. What the deciding thread polled before it gave up stays
+   open behind that, and the system-call event stream is the instrument
+   for it, since the flight recorder's 24 calls are shared by every
+   thread and tid 276's had already been pushed out of the ring by the
+   victim's own registry work.
+
+   One hazard to know before using that stream on Word: with
+   `events_match=<text>` set, `syscall_pid_wanted` answers no for every
+   process until some process's command line matches, so a needle that
+   matches nothing disables the stream and every `stack_at=` capture at
+   once, and `0 captures of the n asked for, 0 calls passed over` reads
+   the same as "nobody called it" (`kernel/src/events.rs`). The two
+   probe runs above were read that way for a while before the crash
+   reports said otherwise.
+
+   Naming the function behind a `module+offset` is hand work today, and
+   the nearest export below an address names the wrong one whenever the
+   right one is not exported: `+0x1cb05` reads as `TraceEvent+0x245`
+   that way, 0x10 past a stub a few bytes long, while `.pdata` places
+   it in a 590-byte function of its own. gala builds these DLLs, so the
+   tables are at hand -- teaching `cargo xtask triage` to name the
+   function behind every address in gala's own modules is a piece of
+   work of its own, and the one that makes the reports above readable
+   without a script on the side.
+
+   The credential store is answered as a machine with no credentials
+   (`user/advapi32/src/cred.rs`, `credman_test`, ARCHITECTURE
+   "advapi32"): CredEnumerateW validates its arguments as Windows does
+   -- an unknown flag bit beats the known one
+   (ERROR_INVALID_PARAMETER), CRED_ENUMERATE_ALL_CREDENTIALS with a
+   filter is ERROR_INVALID_FLAGS, an empty filter is not a missing one
+   -- and then answers FALSE with ERROR_NOT_FOUND, Count 0 and
+   Credentials NULL, leaving a row that carries the flags and the
+   filter's length. CredFree frees nothing, because nothing was handed
+   out, and records the buffer it is given. What is still a gap is a
+   store: CredReadW, CredWriteW and CredDeleteW are in advapi32's
+   `unimplemented_exports!` and end the process when called, which is
+   right for a probe and fatal for a delay load. The program that needs
+   one of them is what decides their shape, and `credman_test` is where
+   it is measured.
+
+   That this gap cost a run to find is why the triage names every
+   missing export and import the ledger holds, however few its hits
+   (the busiest thirty, named in full). A function gala lacks is not
+   like the other gaps: it is always one gala should have, never the
+   program's own doing, and a single hit is enough to end a program.
+   The line counts every `missing export` the ledger holds, including
+   exports of DLLs gala did not write: thirty of the 133 entries in a
+   later run are Office probing its own `c2r64.dll` for functions a
+   newer Click-to-Run has (`SaveRecording`, `StartProgressAgent`,
+   `HandleLoadIconW`), which are no gap of gala's. Nothing in the ledger
+   says whose a module is, so telling them apart is a piece of work of
+   its own.
+
+   The line is 131 entries long in this run and
+   `advapi32.dll!CredEnumerateW x1` is on it, while the ledger's top
+   five by hits, out of 463 entries, names none of the three functions
+   that have ended Word so far.
+
+   Who suspended a thread is now recorded (`nt/thread.rs`,
+   OBSERVABILITY "Suspensions", `user/suspend_test`): every raise and
+   every drop of a suspend count keeps a mark on the thread -- who
+   asked, where that thread called from, the count the call left behind
+   -- which every thread dump prints beside a thread that is suspended
+   or parked, together with the rip it is parked at, and a refused
+   suspension or resume is recorded with the status the caller is
+   answered with. What it says about Word so far is that nothing
+   mysterious stops its main thread: tid 16 is created suspended by
+   consolerun's CreateProcess (kernel32+0x30d5d) and resumed at once,
+   and OfficeClickToRun starts 25 threads of its own the same way --
+   which is why that pair is counted and not printed. The suspended main
+   thread the 900 s run's dump showed has a culprit of its own shape
+   now: tid 276 suspends tid 16 through kernel32's SuspendThread
+   (+0x6fd7) and resumes it at once (+0x62d7), 400 ms before the crash
+   above, and tid 272 suspends itself the same way -- so a run that
+   parks tid 16 for good names the thread that did it instead of
+   leaving a bare count. Loud in
+   the same stretch, and not yet tied to anything: Word asks again and
+   again for the WinRT identity factory
+   `Windows.Security.Authentication.OnlineId.OnlineIdSystemAuthenticator`,
+   which RoGetActivationFactory refuses with REGDB_E_CLASSNOTREG (the
+   loader then looking for `windows.security.authentication*.dll`,
+   which are not there), at 138 s, 348 s and 770 s -- a retry that
+   spreads out rather than a wait that ends. A program whose own
+   handler never gets asked was a gap of the same kind the class table
+   was, one layer down; what is left here is a handful of named
+   functions and no record of their absence.
+   The same silent-refusal shape is still in user32's other fixed
+   tables, each to be measured against a real program rather than
+   widened: `accel.rs` 32 accelerator tables (`MAX_TABLES`), `menu.rs`
+   64 items per menu (`MAX_ITEMS`, which a Word menu passes on its
+   own) and 512 menus, `timer.rs` 128 timers, `surface.rs` 16 foreign
+   surfaces. All four answer 0 or false when full and record nothing,
+   so a program they stop leaves a run with no trace of why -- the row
+   is the cheap half of that work and comes first.
+   An absent key names nothing it was asked for, so a key seeded empty
+   is how a program is made to say what it wanted: the `value` events of
+   `events=file` then carry each name. Office's own logging switch,
+   seeded in `user/office_install/uls_logging.regseed`, is read only by
+   OfficeClickToRun.exe; Word never opens `16.0\Common\Logging` at
+   all. DXVK's two logs, dumped with the run, name nothing gala
+   refuses -- the three `DXGI: Found monitors not associated with any
+   adapter, using fallback` warnings in `winword_dxgi.log` are the
+   absent Vulkan device LUID below, where that warning is read line by
+   line, and not a gap. `winword_d3d11.log` holds **two** devices on
+   llvmpipe, both whole: each creation and each finish is there, the
+   10_1 device's and the 11_0 one's, and the file ends on the second's
+   resource descriptor heap because nothing is asked of DXVK after it
+   (how to read its blocks, and the mis-split that makes the second
+   look like a device that stopped, is below). The Direct3D 10.1 device
+   is one of the two and Word is given it: the ledger has
+   `d3d10_1.dll!D3D10CreateDevice1` answered 0 at 46260 ms, and its one
+   unsupported flag (`ALLOW_NULL_FROM_MAP`, detail 16) recorded at
+   45657 ms where the call began, so the 603 ms between them is
+   lavapipe building a device Word then holds, and the box comes after
+   it. Holding two devices at once is not what stops Word either:
+   `d3d11_test` asks for a second one the way Word does -- a second
+   `D3D11CreateDevice` while the first device and its swap chain are
+   alive, at its own feature level (10_1), with a texture made on it --
+   and it passes. What Word asks the device it was given is the next
+   thing to read, and the ledger cannot say: it holds no
+   `d3d10_1.dll!ID3D10Device1::` row at all, so every method Word
+   called is one gala answers, and which they were and in what order is
+   what `trace_from=` records: d3d10_1's slots are wrapped now, the
+   device's implemented methods and its eighty-seven E_NOTIMPL stubs
+   alike (`cargo xtask gen-trace`, scenario `trace_from_d3d10_test`,
+   OBSERVABILITY "Call tracing"), and the reading is made. Armed at
+   `d3d10_1.dll!ID3D10Device::CheckMultisampleQualityLevels`, the last
+   of its methods the ledger shows Word reaching, a run records three
+   calls and all three answers:
+   `CheckMultisampleQualityLevels(B8G8R8A8_UNORM, sample count 2)`
+   answered S_OK, then `GetDeviceRemovedReason` twice, S_OK each time;
+   a run that gets further adds `CreateTexture2D` answered S_OK and
+   the whole Direct2D render-target, bitmap and brush sequence after
+   it. So the device refuses Word nothing, and the two
+   `GetDeviceRemovedReason` answers say Word is not being told its
+   device went away either. The same runs found the thing to hold on
+   to instead: Word's path varies between them. Of five `office_word`
+   runs three stop within 350 ms of that second
+   `GetDeviceRemovedReason` having made no Direct2D call at all, and
+   one goes on through the render target to `CreateSolidColorBrush`
+   and the box nine milliseconds after it; an untraced control run
+   took the short path too, so the variance is Word's own and not what
+   the stream costs. The short path's silence after the device call is
+   measured now rather than inferred: those runs were armed per DLL,
+   which could not have recorded a Direct2D call if Word had made one,
+   and four runs armed at the same method since the arming became the
+   process's record the same three calls and nothing else -- three
+   `call` events and three `ret` events in the whole stream, all three
+   answered S_OK, no `d2d1.dll!` line among them. So Word asks the
+   device the three things, is refused nothing, and gives up without
+   reaching Direct2D at all. What it does between that second
+   `GetDeviceRemovedReason` and the box is therefore no call into a
+   DLL gala wrote at all. Nor is the run's one dxgi record Word's:
+   `CreateDXGIFactory1(interface)` unsupported three times at 37.4 s
+   is the Vulkan loader asking for IDXGIFactory6 as it sorts adapters
+   (below), and the refusal leaves it holding no factory, so a wrapped
+   dxgi slot would have no object to be called on either. The decision
+   is in Word's own code or in a Microsoft DLL, where the stack at the
+   box's write and the import trace below are what can reach.
+   Both paths end the same way, which `events=file`
+   on a short-path run shows (`open`, `key` and `value` events,
+   OBSERVABILITY "Event stream"): the last thing before the box is
+   `uxtheme.dll` loaded from System32 after the Office16 miss, then
+   the eight private `Microsoft.Windows.Common-Controls` probes, and
+   63 ms later the box -- the box being built, as on the long path
+   below, not what decided it. So the long path's 9.2 ms of user-mode
+   work is not where the decision has to be: the short path gives up
+   before Direct2D, and neither run records anything failing.
+   Nor is it an add-in, a template or a user setting, which is the
+   class Word's own remedies for this message on Windows point at
+   (safe mode, disabling add-ins, renaming `Normal.dotm`). Started
+   with `/safe` in place of the scenario's template argument --
+   `XTASK_CMDLINE='args=%22C:\Program%20Files\Microsoft%20Office\root\Office16\WINWORD.EXE%22%20/safe'`,
+   which the kernel takes over the scenario's own `args=` (WORKFLOW's
+   boot-option table) -- Word runs with add-ins, the global template
+   and its customizations all off, and fails the same way to the
+   second: the same `(13)` box at 39.7 s, its own exit after 32.7 s.
+   The message itself is Word's own `user32!MessageBoxW`, and the stack
+   at its write names who asked for it: `Mso20win32client.dll`'s frame
+   directly above user32's, then `MSO.DLL` and `Mso30win32client.dll`
+   among WWLIB's own frames down to `WINWORD.EXE` itself, with
+   `WWINTL.DLL` beside the write. Aim the capture at the module that is
+   *in* the call: `stack_at=NtWriteFile:6 stack_from=user32
+   stack_words=400` catches the box's two writes and nothing else
+   (OBSERVABILITY "Stack captures"), where `stack_from=wwlib` spends
+   captures on C2R64's own log writes early in the run, WWLIB being
+   only a dead word on those stacks. Excel's ends with EXCEL.EXE raising 0xc06d007f after 30 s: the
    delay-load helper's "not found" for user32's WaitForInputIdle, the
    one gap its run names -- nothing of Office's shared code fails in
-   it, so Excel's next step is that function and a rerun. The ledger's
-   25 missing `c2r64.dll!` exports are not a gap: they are the AppV ISV
+   it, and that function is answered now (the OF cell), so Excel's next
+   step is a rerun. The ledger's 25 missing `c2r64.dll!` exports are not
+   a gap: they are the AppV ISV
    shim's optional hooks (`EnsureFile`, `LoadRange`, `StreamFault`,
    `HandleLoadIconW`, ...), and the real `C2R64.dll` the ClickToRun
    directory holds exports none of the 25 either (101 exports,
@@ -2080,9 +2627,9 @@ need gala's.
      code binds by ordinal (0xc06d007f over ordinal 137), and
      d3d10_1.dll (0xc06d007e over D3D10CreateDevice1). Both are
      implemented, each answer measured on Windows first (`msi_test`,
-     `gpu_stub_test`; ARCHITECTURE "Other DLLs", GPU G0).
-     What stops Word now is Direct2D's version. The rendering device
-     it asks
+     `d3d10_1_test`; ARCHITECTURE "Other DLLs", "Direct3D 10.1").
+     What stops Word now is that its render target is not a device
+     context. Everything up to that works. The rendering device it asks
      for is there: the scenario ships DXVK's `d3d11.dll` and `dxgi.dll`
      beside WINWORD.EXE, the directory the loader searches before
      System32, over the Vulkan stack in System32 (GPU G2), and DXVK
@@ -2091,39 +2638,653 @@ need gala's.
      (C:/gala/winword_d3d11.log and winword_dxgi.log, OBSERVABILITY
      "Guest files"). With a device in hand Word no longer raises
      0xe0000002, the fail-fast it took when nothing answered. Direct2D
-     1.1 over that device is there too (the Direct2D item above):
-     ID2D1Factory1, ID2D1Device, device contexts, and a target bitmap
-     over a DXGI surface whose frames reach the program's Direct3D 11
-     device -- `d2d1_device_test` draws one through DXVK on lavapipe
-     and presents it. Word takes the ID2D1Factory1 it is given and then
-     asks the factory for **ID2D1Factory2** (Direct2D 1.2,
-     {94f81a73-...}; recorded, E_NOINTERFACE, 37.2 s), never calls
-     CreateDevice, falls back to Direct2D
-     1.0's own device with D3D10CreateDevice1 twenty times
-     (DXGI_ERROR_UNSUPPORTED: G0's stub, and DXVK ships no d3d10), and
-     ends with status 0 after 30 s -- which is the status the scenario
-     asks for, so only its screen check fails now, with the untitled
-     window on the screen and no document drawn.
-     So the next step is ID2D1Factory2: its CreateDevice gives an
-     ID2D1Device1 (rendering priority, and a CreateDeviceContext that
-     gives an ID2D1DeviceContext1: geometry realizations), each over
-     what 1.1 already does, until Word stops asking for a newer one.
-     After that comes text, which needs
-     DirectWrite's text layout first -- a document is text.
+     1.1 and 1.2 over that device are there too (the Direct2D item
+     above), but Word does not take them: it asks the factory for
+     ID2D1Factory2 ({94f81a73-...}) and is answered, and that is a
+     version probe -- it calls CreateDevice on neither interface, and
+     the whole device path leaves nothing in its ledger, where the
+     calls that work are recorded (OBSERVABILITY "Missing-features
+     ledger").
+     What it does instead, 39.0 s in, is Direct2D 1.0's own path,
+     which is there now: one D3D10CreateDevice1 at feature level 10.1
+     -- gala's own `d3d10_1.dll` over the Direct3D 11 beside the exe,
+     ARCHITECTURE "Direct3D 10.1" -- then one
+     ID3D10Device1::CreateTexture2D and one
+     ID2D1Factory::CreateDxgiSurfaceRenderTarget over that texture,
+     both S_OK and in the ledger. The target it is given is a device
+     context as well (ARCHITECTURE "A DXGI surface render target"), and
+     Word uses it as one: it takes the ID2D1Device behind it and makes
+     a context of its own, ID2D1Device::CreateDeviceContext, S_OK, 2 ms
+     later. That is where it used to ask for ID2D1DeviceContext1, be
+     refused, and stop.
+     Everything it asks that context for is answered now, and the
+     ledger says how far that reaches: two
+     ID2D1Factory::CreateDrawingStateBlock (the state a frame saves and
+     restores, ARCHITECTURE "Drawing state blocks") with
+     IDWriteFactory::CreateRenderingParams between them, then
+     ID2D1Device::CreateDeviceContext, then
+     ID2D1DeviceContext::CreateBitmapFromDxgiSurface over the texture
+     and ID2D1DeviceContext::SetTarget with that bitmap -- every one
+     S_OK, the last of them 37.8 s in, and nothing after it. The meshes
+     Word asked for a run earlier (ID2D1RenderTarget::CreateMesh,
+     unsupported) are there too and that record is gone. So Word now
+     has a render target of its own with Word's own texture behind it
+     and a frame it may draw into, and what it does with it is the next
+     thing to find out: it draws nothing that reaches the window.
+     Instead comes the "(13)" message box ("Sorry, something went
+     wrong and Word was unable to start. (13)") on the untitled window,
+     exit status 0 after 30.5 s, which is the status the scenario asks
+     for, so only its screen check fails. After them comes text itself,
+     which needs DirectWrite's text layout -- a document is text.
      The other gaps the ledger names around that exit, each to be
      measured on Windows before it is answered: kernelbase's
      SetSystemFileCacheSize over ntdll's NtSetSystemInformation (six
-     times), HeapQueryInformation's class, and gdi32's
-     D3DKMTEnumAdapters2 and D3DKMTQueryAdapterInfo (sixteen each,
-     which the Vulkan loader tries before the registry's list of
-     drivers) with the interface gala's dxgi refuses CreateDXGIFactory1
-     (three times).
-     A run with every system call traced takes a different path, not a
-     slower one: it stops in `MsoSplash`, asking RoGetActivationFactory
-     for
+     times), HeapQueryInformation's class, and the interface gala's
+     dxgi refuses CreateDXGIFactory1 (three times). gdi32's
+     D3DKMTEnumAdapters2 and D3DKMTQueryAdapterInfo, which the Vulkan
+     loader tries before the registry's list of drivers, are measured
+     and answered: no adapters, and no handle ever issued to ask about
+     (`user/d3dkmt_test`, `user/gdi32/src/d3dkmt.rs`). The sixteen
+     lookups of each that the ledger used to name are a found export
+     now, and the run makes one call: Word asks how many adapters
+     there are, hears none, and never asks an adapter anything
+     (`D3DKMTEnumAdapters2(no adapters)`, one hit, the room it offered
+     0). Word stops where it did -- "(13)", status 0 after 32.8 s --
+     so this was a gap and not the cause.
+     A run with every system call traced from boot takes a different
+     path, not a slower one: it stops in `MsoSplash`, asking
+     RoGetActivationFactory for
      `Windows.Security.Authentication.OnlineId.OnlineIdSystemAuthenticator`
-     over and over, a runtime class gala has none of -- so what Word
-     does has to be read from an untraced run.
+     over and over, a runtime class gala has none of. `events_from=`
+     (OBSERVABILITY "Event stream") is the way past that:
+     started 35 s in, after the splash, the stream reaches the same
+     "(13)" message box an untraced run does, so the failure window
+     can be read as a syscall stream after all. The box is two
+     NtWriteFile calls on one thread, 21 bytes ("Microsoft Word 16.0")
+     then 64 (the message), 65.3 s in. Everything that fails in the
+     twelve seconds before them is routine: absent registry keys,
+     empty window queues, and the private-assembly probes
+     `Model::resolve` (`user/kernel32/src/actctx/manifest.rs`) makes
+     for `Microsoft.Windows.Common-Controls` before it falls back to
+     the Microsoft-key system assembly, which are expected and not a
+     failure -- `CreateActCtxW` returns Ok. Word also writes no log of
+     its own: Office's ULS logging under HKCU `Office\16.0\Common\
+     Logging` is read but produces nothing, so the %TEMP% dumps hold
+     only OFFICECL's.
+     What decides the box is pure user-mode code, and the stream says
+     where it sits. Word never begins a frame: BeginDraw, Clear,
+     FillRectangle, DrawRectangle and EndDraw all carry `reached!` and
+     sit in the traced vtable, and none of them is in the ledger
+     anywhere in the run. The last graphics call Word ever makes is
+     ID2D1RenderTarget::CreateSolidColorBrush, which succeeds
+     (`brush::create_brush` fails only on OOM). Nine milliseconds
+     later, with no system call in between, the main thread reads
+     `16.0\Word\Options\Debug` (absent), and everything after that is
+     the box being built: uxtheme, the Common-Controls probes,
+     GalaScreenInfo three times to place it, `Common\CrashPersistence\
+     WINWORD\12`, the absent `Word\Security` policy keys, and the two
+     writes. So Word sets its whole drawing apparatus up, gets a brush
+     back, and gives up without drawing with it.
+     The code that decides sits in Office's shared layer, not in Word
+     alone. `stack_at=NtWriteFile stack_from=user32` captures the box,
+     and `stack_words=400` (OBSERVABILITY "Stack captures") reads past
+     MessageBoxW's own kilobyte of locals, which the default 128 words
+     stop inside. Both writes capture the same chain: above user32 at
+     [rsp+0x090] the words pointing into an image are WWLIB.DLL, then
+     MSO.DLL+0xbb0450, Mso30win32client.dll+0x8646f3,
+     Mso40UIwin32client.dll+0x1b8170 and Mso20win32client.dll+0x8fb560,
+     with WINWORD.EXE's own base only at [rsp+0xa08]. The scan is not
+     an unwind, so some of those words are data rather than return
+     addresses (the bare `Mso40UIwin32client.dll+0x0` is a module
+     base), but the layer is unambiguous: Word hands the failure to
+     MSO's UI client DLLs and they raise the box, whose text is
+     Office's generic "Sorry, something went wrong and Word was unable
+     to start. (13)".
+     The decision is made in 9.2 ms of pure user-mode code, between
+     CreateSolidColorBrush at 63926.5 ms and the `Word\Options\Debug`
+     read at 63935.7 ms that is Word checking whether to break before
+     it gives up; everything after is the box (GalaScreenInfo, uxtheme,
+     the Common-Controls probes, the two writes). Nothing in that
+     window failed: of the 660 calls the thread made in its last three
+     seconds the only non-zero statuses are absent keys and paths, and
+     every Direct2D call that records its answer at all recorded S_OK
+     (`answered`, `user/d2d1/src/lib.rs`). CreateMesh and
+     CreateSolidColorBrush have no `answered` site, so their silence
+     says nothing either way.
+     What hid the deciding call is that `reached!` is one-shot per
+     site: a repeat of a method Word already called leaves no record,
+     so the 9.2 ms window was invisible by construction. OT3b piece 2
+     lifts it, and the reading is a negative result. Armed at
+     `trace_from=d2d1.dll!ID2D1RenderTarget::CreateSolidColorBrush`
+     with `events=call` (OBSERVABILITY "Call tracing"), the run
+     records six calls, all of them that same method with identical
+     arguments, over 18.5 ms -- and Word makes no other Direct2D call
+     at all afterwards. Direct2D is not where it gives up. What the
+     ledger shows in the ~900 ms that follow, in order: GetModuleHandle
+     for tbarcode10.dll and tbarcode10_x64.dll, the Word\Security
+     keys, then the gap of the day and, behind it, the next one, and
+     GetModuleHandle(mscoree.dll) -- which the ledger's own times place
+     after the box and not before it (below). One blind spot
+     stands beside the trace, named in OBSERVABILITY: QueryInterface,
+     AddRef and Release are hand-written slots every object shares,
+     which the generator does not wrap -- a refused interface is in
+     the ledger, but where it falls in the sequence is not.
+     The gaps in that window come one behind another, each hiding the
+     next, because the ledger names a missing export only until it
+     exists. Closed so far: kernelbase's SetSystemFileCacheSize and
+     ntdll's NtSetSystemInformation (six hits each, the same retry
+     shape), measured on Windows first -- reading the file cache's
+     limits needs no privilege and gives 1 MiB and 16 TiB on a system
+     whose size was never set, setting them needs
+     SeIncreaseQuotaPrivilege, and a process without it is refused
+     ACCESS_DENIED rather than the PRIVILEGE_NOT_HELD the name
+     suggests (`kernel32_system_test`; `GetSystemFileCacheSize` and
+     `SetSystemFileCacheSize` in `user/kernel32/src/sysmem.rs`,
+     `NtSetSystemInformation` in `kernel/src/nt/syscalls.rs`). Both
+     rows are gone from the run that follows, and Word fails the same
+     way at the same place: the file cache is not what decided it.
+     What stood behind them,
+     `kernelbase.dll!PrivIsDllSynchronizationHeld` with six hits
+     across 37835-38293 ms, is not a divergence at all: Windows does
+     not export it either. Measured on the pinned build's kernelbase
+     (file version 10.0.26100.9974), GetProcAddress answers 0 for that
+     name on kernelbase, kernel32 and ntdll, where
+     `PrivCopyFileExW` and `GetSystemFileCacheSize` give real
+     addresses -- so Word's six lookups fail on Windows as they do
+     here, and implementing it would have been wrong. A missing-export
+     row is a divergence only once the host is asked, which is why the
+     ledger's row is a question and not a verdict.
+     That empties the window of named gaps and moves the question to
+     what Word was told, not what it could not find: the last thing it
+     reached is
+     `d2d1.dll!ID2D1RenderTarget::CreateSolidColorBrush` at 37477 ms,
+     six calls, and everything after 37627 ms -- add-in probes, the
+     policy keys, the loader-lock lookup, GracefulExit -- reads as
+     MSO's failure path. All six answered S_OK, and that is only half
+     of what the reading gave: arming one method records every traced
+     d2d1 call that process makes afterwards, and there were none. Word
+     asks Direct2D for six brushes, is given all six, and never calls
+     the DLL again -- no layer, no BeginDraw, no text. So Direct2D is
+     not what decides it either, and the question is no longer what
+     gala refused but what Word concluded in the 150 ms of user-mode
+     work after the last brush, where it makes no syscalls at all.
+     That is what OT3b piece 3 is for, and it exists now:
+     `imports=<program>[!<dll>][:<n>]` records the first call through
+     each of a program's import slots, which is the only instrument
+     that sees a call into a DLL gala did not write (OBSERVABILITY
+     "Import tracing"). What it gives for that window is the set of
+     Microsoft entry points Word reaches in it, and with
+     `imports_repeat=<n>` beside it the sequence of calls through those
+     slots rather than the set: the slot stays armed, so every call
+     through it faults and is recorded, at a fault a call. What each of
+     those calls answered is `imports_answers=<n>`, which traps the
+     return as well.
+     The reading needs every slot armed to be a reading at all:
+     `imports=WINWORD.EXE:65536` arms 23375 of them and records 1876
+     first calls without spending the budget, where 8192 is spent on
+     the modules that load first and leaves wwlib's and MSO's imports
+     unarmed -- a set of load order rather than of the program. With
+     the Direct3D 11 device beside Word the last brush is at 41754 ms,
+     and the entry points it reaches for the first time after it are:
+     between 41765 and 41805 ms seven ordinals of
+     `mso40uiWin32Client.dll` (#51400, #55304, #43924, #36626, #9850,
+     #3393, #58199) with three of Mso20win32client's and
+     Mso30win32client's among them; the four activation-context
+     functions the box's Common-Controls manifest needs (QueryActCtxW,
+     ActivateActCtx, FindActCtxSectionStringW, DeactivateActCtx); and
+     at 41861 ms GetStdHandle(STD_ERROR_HANDLE) and a 21-byte
+     WriteFile, which is gala's own user32 echoing the box's caption to
+     stderr (`user/user32/src/lib.rs`). So the box is raised 107 ms
+     after the brush, and the decision is made in the 51 ms of MSO
+     ordinals before it. What follows is teardown and not a decision: a
+     worker thread that sleeps, four `oart.dll` ordinals, one more
+     DLL's CRT DllMain, GalaWindowUnregister at 42077 ms, the
+     GracefulExit value deleted, exit(0) at 43151 ms.
+     What the window does not hold is a call gala answered badly. The
+     only ledger activity in it is the `Word\Options\Debug` read
+     already named above, and every graphics call in the 100 ms before
+     it answered S_OK: D3D10CreateDevice1 (631 ms of it, on DXVK over
+     lavapipe), CreateTexture2D, CreateDxgiSurfaceRenderTarget,
+     CreateDeviceContext twice, CreateRenderingParams,
+     SetTextRenderingParams, CreateMesh, CreateDrawingStateBlock,
+     SaveDrawingState, CreateBitmapFromDxgiSurface, SetTarget,
+     CreateSolidColorBrush. Word is given a device, a render target
+     bound to a DXGI surface and a brush, and asks for nothing further.
+     It concluded what it concluded from something it already held,
+     and it was never refused an interface on the way: every object of
+     gala's d2d1 records the IID of a QueryInterface it cannot answer
+     (`query`, `user/d2d1/src/lib.rs`), and the run has no such row.
+     Nor does Word ask DirectWrite for a font: of the 59 entry points
+     dwrite records reaching, not one is reached in the whole run, and
+     IDWriteFactory::CreateRenderingParams is the only call it makes
+     into that DLL at all. The decision is therefore made within 19 ms
+     of the brush -- the `Word\Options\Debug` read at 41773 ms is
+     already Word asking whether to break before it gives up -- and on
+     a value some call answered S_OK with rather than on a status.
+     Which value came within reach by narrowing the arming to one DLL.
+     `imports=WINWORD.EXE!Mso20Win32Client.dll:8192` with
+     `imports_repeat=`, `imports_answers=` and `imports_strings=`
+     records 76 first calls, 2135 later ones and 2210 answers without
+     spending the budget on the rest of the program, and what it shows
+     is that the stretch before the box is a loop of three ordinals on
+     the startup thread -- `#16040` 134 times, `#15239` 64 and
+     `#59438` 62 -- every `#16040` answering the buffer it was handed.
+     It ends 86 ms before the box in one run and 261 ms in another,
+     and where a run raises the box twice the same loop sits between
+     the two, so it is what Word does each time it gives up. Joined
+     with its syscalls (`events=syscall,call,file`) the loop makes
+     almost none: twelve NtProtectVirtualMemory, four GalaScreenInfo,
+     the section map of uxtheme.dll and one NtQueryValueKey across the
+     whole stretch. So it is Word computing and not Word asking,
+     nothing is refused it there, and what it acted on is in those
+     buffers. They are quoted now (OT3b, text at a return, scenario
+     `import_answer_text`) and hold no text, because the ordinal
+     answers a structure by value: the ABI hands it the caller's
+     buffer in an argument register and answers that pointer, which
+     is the answer of all 134 of those calls (argument 0 in every
+     one). So what Word acted on is bytes and not a string. Those
+     bytes are read now as well (OT3b, `imports_bytes=`, scenario
+     `import_answer_bytes`), and read they make the loop innocuous.
+     Each of the 134 answers is a structure beginning with the float
+     1.0, and the two ordinals around it are a parser and a log.
+     `#59438`, 62 calls on that thread, is handed the UTF-16 string
+     `"400"` with 1.0 beside it, answers 3 -- the characters it
+     consumed -- and leaves 0x190 (400) in the companion word: a
+     string-to-number conversion. `#15239`, 148 calls, is handed names
+     and paths (`OFFICE.ODF`, `CoreMessagingXP.dll`, `MSO40UIRES.DLL`,
+     and the `/t Default.dotx` command line the scenario itself gave
+     Word) and answers 1 every time: a logging or formatting call.
+     With the digits the loop reads -- "320", "300", "350", "400",
+     "250", "380", each with that same scale of 1.0 -- the stretch
+     reads as Office parsing a table of numbers (durations, or theme
+     metrics) and not as a verdict on anything gala answered. So the
+     decision is not made in the loop, and the question moves off the
+     mso ordinals: the seven seconds before the box hold no refusal at
+     all.
+     The window records interleaved among those calls are another
+     thread's. The pump -- `GalaWindowPosted`, `GalaWindowReceive`,
+     `GalaWindowInput`, `NtWaitForMultipleObjects` timeouts -- runs on
+     a thread of its own throughout, so the stream is read per thread
+     (`by`) and not as one sequence: the box's own thread creates,
+     registers and updates windows and never once asks for a message.
+     What the arming also shows is the work Word names itself, some
+     of those ordinals taking a name as an argument (an ETW event's,
+     or a scope's). The seven seconds before the box are, on the
+     deciding thread, `DeviceModeEtw`, `AirSpace::SetDeviceMode`,
+     `AnimationDisabledReason` and
+     `AnimationsEnvironmentChangeEtw` and then the loop, and on the
+     render thread
+     `AirSpace::RenderThread::Painter::SetDeviceContext`,
+     `Compositor::BeginPainterBatch`,
+     `UpdateDeviceModeCommand::Execute` and
+     `PainterBatchCommand::Execute` -- a graphics stack coming up --
+     and the box itself now carries its own words, `#7228(0x7173716b,
+     0, "Sorry, something went wrong and Word was unable to start.
+     (13)", "Microsoft Word 16.0")`.
+     Nor is anything refused in what little that thread does ask for
+     in those seven seconds -- 44 NtProtectVirtualMemory, 27
+     NtQueryPerformanceCounter and nine GalaScreenInfo among them.
+     Its registry reads are measured now: a `value` event says the
+     key, the value's name, its type and the size of its data, or the
+     status alone where there is no value (`events=file`,
+     OBSERVABILITY's `file` category, scenario `events_registry`),
+     where before this the stream named the key a program opened and
+     never the value it went on to read -- so the ten value reads
+     counted then were counted without one, and the number does not
+     survive the reading. The ledger cannot stand in
+     for it -- it keeps one row an absent key and nothing at all about
+     values -- so a read that is answered left no trace of itself
+     anywhere. The thread that writes the box is pid 12, tid 16 (the
+     capture over `NtWriteFile` names it, and it is the same thread
+     that sweeps `Word\Options`), and what it reads in the seven
+     seconds before the box is 175 values, not one of them a refusal:
+     94 absent, 56 answered, 15 ends of an enumeration, 10 size
+     probes. Every absence is a fresh profile's -- the `Word\Options`
+     compatibility and view flags (`EnableCopilot`,
+     `DisableModernComments`, the `RevMode*` group,
+     `MarginClipPrinting`), `16.0\Common\ScreenReaderPresent`,
+     HKLM's `Office\Common\ForceConcurrencyOverride` -- and a fresh
+     Windows lacks each of them too. It gets as far as choosing how to
+     draw text: its last reads are `NoClearTypeNW`,
+     `FontSmoothingThreshold`, `BoldFontSmoothingThreshold` and
+     `ClearTypeThreshold` twice over, ending 550 ms before the box,
+     then `NoTranslucentSelection` 460 ms before it, by which time it
+     has set a page size (`Word\Wizards\PageSize`, 14 bytes) and
+     registered its startup item (`Word\Resiliency\StartupItems`, 28
+     bytes). That last stretch before the box -- 460 ms in one run, 293
+     in another -- holds no value read, no call into a DLL gala wrote
+     and no exception, so Word decides on what it already has. The one
+     thing it has that gala saw is what it wrote itself: five seconds
+     before the box it reads
+     `Software\Microsoft\Office\Common\Graphics\AdapterInformation`
+     -- the version-less key, not the absent `Office\16.0\Common\Graphics`
+     below, which reads alike -- under the adapter's own name
+     (`00010005-00000000-00000000-00000000_00000023-00000000-0000FFFF-0000FFFF`),
+     finds it absent and writes a 4-byte DWORD there: a `1`, 6 ms after
+     the read that found nothing, which the stream says because a value
+     event carries its data (OBSERVABILITY's `file` category). That
+     write is a cache, not a gate. Seeded with a `0` before the run,
+     Word reads the `0`, is answered, writes nothing back -- and prints
+     the same box 4.4 s later. So neither the write nor what it holds
+     decides anything, and the stretch before the box holds no registry
+     read, no call into a DLL gala wrote, no exception and no cached
+     verdict either. What Word writes about itself reads whole now
+     (`events_data=<n>`, OBSERVABILITY's `file` category), and it holds
+     no verdict: the `WINWORD\12` values are a session record in JSON
+     -- `AppName`, `AppVersion` (16.20527.20196), `ReleaseFork`
+     `2609-Sep`, `ReleaseChannel`, `ProcessId`, a `SessionId` GUID,
+     `SessionInitTime`, `ProcessorArchitecture` `x64`,
+     `InstallMethod`, `PreviousBuild` `Unknown` and an empty `EcsETag`
+     -- 360 bytes of it written under `Common\CrashPersistence` 6.3 s
+     before the box and 401 under `Common\GracefulExit` 2 s after,
+     which is the same record with a `SessionUninitTime` added. Not a
+     field of either names an error, a module or a code. What they do
+     say is that Word calls this exit a graceful one: after the
+     GracefulExit record it re-reads the CrashPersistence one, deletes
+     it with its two companions and enumerates to NO_MORE_ENTRIES --
+     the teardown of a clean shutdown, which agrees with the run taking
+     no exception. The box is a decision Word reaches and then tidies
+     up after. The only other thing under that key is a 4-byte value
+     (`6`) that appears 57 ms after the box and whose last byte counts
+     down by one over seven writes (`1e54e091`..`1e54e08b`) while the
+     box stands. So no record Word keeps says why, which closes the
+     last place a verdict could have been written down: the box is
+     reached, the exit is clean, and Word's own account of the session
+     is identity and clocks. Nor is the loop named above what is left:
+     the buffers its `#16040` answers are quoted and dumped now
+     (above, scenarios `import_answer_text` and
+     `import_answer_bytes`) and hold a table of numbers Office parses,
+     so the mso ordinals decide nothing either.
+     What fails of the reading is keys a fresh Windows does not have
+     either (`...\Office\16.0\Common\Graphics`,
+     `16.0\Word\Options\Debug`) and, 70 ms before the box, gala's
+     own probe for a private `Microsoft.Windows.Common-Controls`
+     assembly -- four paths, twice, `kernel32`'s `actctx/manifest.rs`
+     on its way to the WinSxS assembly it then resolves, which leaves
+     no `CreateActCtxW` row in the ledger.
+     Nor is it an exception Word swallows: a run armed
+     `events=syscall,fault events_match=WINWORD events_from=38`
+     (47800 events over the last four seconds) dispatches not one
+     `exception` event to the program's own handler anywhere before the
+     box. Nothing faults on the way there, so what Word decides, it
+     decides on something it was told.
+     The box itself is in the ledger now, so a run says it gave up
+     without a capture having been armed first:
+     `user32.dll!MessageBoxW(Sorry, something went wrong and Word was
+     unable to start. (13))`, "unsupported" (user32, OBSERVABILITY
+     "Missing-features ledger"), where before it was two lines on
+     Word's own standard error with no time, no process and no caller
+     to them.
+     Word goes on running after the box as well: pagelayout.dll
+     0.6 s later, `INetCache\Content.MSO` at 4 s, OProcSessId.dat at
+     7.7 s.
+     What those calls were handed and what they gave back is what
+     `trace_from=<dll>!<Interface>::<Method>` with `events=call`
+     measures, the ledger keeping one row a site and so hiding every
+     repeat and every answer: the ordered stream is
+     SetUnitMode(ctx, 1), GetDevice three times, CreateDeviceContext
+     three times, SetTextRenderingParams, CreateMesh,
+     CreateDrawingStateBlock(NULL, NULL), SaveDrawingState,
+     CreateBitmapFromDxgiSurface(surface, NULL), SetTarget, then six
+     CreateSolidColorBrush -- every one S_OK, and nothing after it. No
+     BeginDraw, no RestoreDrawingState, not even a Release.
+     Two gaps stand beside the window and neither is in it: the Vulkan
+     loader asks gala's System32 dxgi for IDXGIFactory6
+     (c1b6694f-ff09-44a9-...) three times as it sorts
+     adapters and is refused, and `d3d10_1.dll!D3D10CreateDevice1`
+     drops D3D10_CREATE_DEVICE_ALLOW_NULL_FROM_MAP (0x10), which has no
+     Direct3D 11 flag of the same meaning -- nothing in the run maps a
+     resource.
+     What is on the screen while this happens is Word's splash. The
+     window `desktop: shown window ''` names is a real top-level window
+     of Word's, created at 38206 ms and shown at 40315 ms, and a
+     screenshot of the second it lives (`XTASK_SHOTS`, WORKFLOW
+     "Screenshots") has the Office splash drawn whole: the Word
+     wordmark, "Starting...", the custom title bar with its minimise
+     and close buttons, the icon in the taskbar. Its title is
+     empty because a splash has none -- Word draws "Office" into the
+     client area and never calls SetWindowTextW, which is absent from
+     the import set. So the scenario's screen check for
+     `Document1 - Word` cannot fire on this window, and it is still the
+     right check: the document frame is a second window Word never
+     reaches. The splash's frame is presented (GalaWindowPresent,
+     40473 ms) a second before the Direct2D work above, so it is not
+     what the six brushes were for.
+     Nor is the graphics path what stops it. Office's own switch for
+     that path is `DisableHardwareAcceleration` under
+     `HKCU\Software\Microsoft\Office\16.0\Common\Graphics`,
+     and seeding it as 1 moves Word onto the software target:
+     `ID2D1Factory::CreateWicBitmapRenderTarget` in place of
+     CreateDxgiSurfaceRenderTarget, with no device context, no bitmap
+     from a DXGI surface and no CreateTexture2D (it still probes the
+     Direct3D 10.1 device). Word then fails in the same place with the
+     same message, after 31016 ms against 31216 ms. The two paths share
+     only their tail -- CreateMesh, SetTextRenderingParams, six
+     CreateSolidColorBrush, nothing after -- so what Word concludes is
+     reached from both, and neither the DXGI surface nor the Direct3D
+     device is what it concludes it from.
+     Safe mode is the same failure, which rules out everything safe
+     mode skips. Launched `/safe` (the scenario's own `args=` replaced
+     through `XTASK_CMDLINE`, `cmdline::value` reading the last word of
+     a key) Word loads no add-ins, no global templates, no
+     Normal.dotm, no toolbar or customization file and no resiliency
+     list, and it fails with the same message after 30817 ms against
+     30774 ms, with the same splash on the screen. None of those is
+     what it reads and gives up on, which leaves the decision where
+     the stack capture put it: Word's core boot, in wwlib.
+     Word never reaches a template at all. It creates
+     `C:\Users\gala\AppData\Roaming\Microsoft\Templates` 285.7 s in
+     -- path not found, created, then opened, and the eight opens of the
+     whole run that name a template are all of that directory itself -- and that is as far as it gets: `Normal.dotm`
+     is neither opened nor created anywhere in the run, and neither is
+     the `Default.dotx` the scenario passes it with `/t`. So Word
+     concludes what it concludes before a document or a template of
+     its own exists, and nothing it was refused on the way there is
+     the cause, because it never asked.
+     Nor is it any other file. The whole file picture of a run costs
+     1608 events (308 KB) with `events=file,image
+     events_match=WINWORD`: Word makes 266 opens of its own, 165 of
+     them refused, and all but fifteen of the refusals are DLL probe
+     paths its loader walks. What is left is the Click-to-Run pipe (87,
+     above), `C:\gala\dxvk.conf` (DXVK's own optional config), the
+     private `Microsoft.Windows.Common-Controls` manifests gala probes
+     for (above), the Templates directory before Word creates it, and
+     `INetCache\Content.MSO`, which it asks for after the box. Every
+     data file it opens is answered -- its own Click-to-Run log,
+     `office.odf`, OProcSessId.dat, MSO's `MEMA5D8.tmp`, the Vulkan
+     driver manifest, the walk that creates Templates -- so nothing on
+     disk is refused before the decision, and the question stays a
+     value Word was handed.
+     Where the box falls among the gaps needs no capture: the ledger's
+     `last` times put it there. `d3d10_1.dll!D3D10CreateDevice1` at
+     42691 ms, the box at 42874 ms, and after it everything that reads
+     like the window's tail -- GetModuleHandle for dxgitrace.dll and
+     the two tbarcode10 names, the `Word\Security` policy keys,
+     `Office\Common\Graphics\Blocklist`,
+     `kernelbase.dll!PrivIsDllSynchronizationHeld` (43307-43755 ms),
+     `GracefulExit\WINWORD`, `HeapQueryInformation(class)` and
+     GetModuleHandle(mscoree.dll) at 43836 ms. Those are MSO's failure
+     path, which is why closing one of them moves nothing.
+     Pitfall, so the next run does not chase it: the 26 `missing
+     export <dll>!__register_frame` and `__deregister_frame` rows that
+     land 300 ms before the box, one per loaded module, are not Word's.
+     They are MinGW's unwind registration in DXVK and lavapipe as
+     `vulkan_lvp.dll` loads, with
+     `kernel32.dll!GetModuleHandle(libgcc_s_dw2-1.dll)`,
+     `GetModuleHandle(winevulkan.dll)` and
+     `ntdll.dll!__wine_dbg_output` beside them -- gala's own graphics
+     stack asking Wine's questions, and nothing waits on the answers.
+     The time the traced run spends inside D3D10CreateDevice1 is
+     lavapipe's, and the untraced run's 631 ms is the honest figure for
+     it. With every event recorded the one call runs from 290749 ms to
+     336451 ms, and of the 1244 user-mode sampler ticks in that window
+     941 sit in `vulkan_lvp.dll` and 230 in ntdll's allocator under it
+     (`cargo xtask profile <events.jsonl> --pid 12 --from 290.749 --to
+     336.451`), with 7574 of the 9822 user faults Word raises there in
+     lavapipe too. Nothing in the call waits on a lock
+     or a reply: it is Mesa's software rasterizer building a pipeline,
+     so the stretch before the box is not Word deliberating. The
+     window's 3123 kernel samples are the instrument and not the
+     system (OBSERVABILITY "Event stream"), which is why only the
+     user-mode share of a traced run is a measurement at all.
+     DXVK's own logs end clean beside it, which says the device is not
+     merely created but unobjected-to: `winword_d3d11.log` in the dump
+     ends on a feature level 10.1 device, then an 11_0 one and its
+     8 MiB resource descriptor heap, with nothing after it and one
+     warning in the file (external memory features unsupported), and
+     `winword_dxgi.log` holds only the monitor-metadata errors named
+     above. Read its 580 lines by their blocks, or the second device
+     reads as one that stopped: the two creations are byte-identical
+     273-line blocks (lines 1-273 and 274-546, `Creating device:`
+     through the whole feature dump), and both finishes follow them --
+     descriptor sizes, the buffer memory-type mask, the 64 kB sampler
+     heap, the binding model, the maximum and the chosen feature level,
+     and `Creating resource descriptor heap (8192 kB)` as the last line
+     of each. Split the file at `Using feature level` instead and the
+     first device appears to print twelve lines the second lacks, which
+     are the second device's own finish.
+     Word can be asked to log for itself, and what it logs says the last
+     thing it does over the Click-to-Run channel is licensing, and that
+     licensing is not what stops it. Microsoft's own public switches
+     seed it (`user/office_install/uls_logging.regseed`: `EnableLogging`
+     under the user's `Office\16.0\Common\Logging`, `LogLevel` and
+     `PipelineLogging` under `ClickToRun\OverRide`), and the scenario
+     dumps the Temp directories they write into, which takes the dump
+     from 13 guest files to 16. Two of the new files are ULS logs of
+     OfficeClickToRun's own and not Word's -- with EnableLogging set
+     Word still writes none, so this instrument gives the service's view
+     and Word's Click-to-Run client's, not Word's own -- and the third
+     is that client's log, which ends on `ProductReleaseId =
+     O365ProPlusRetail`, `HrGetDeviceBasedLicensing:
+     deviceBasedLicensing for o365proplusretail=0` and a
+     `SharedComputerLicensing` with an empty value. That is what a
+     retail product with no device-based licensing answers on Windows
+     too, and the service's matching
+     `ClickToRunData::GetConfigurationSetting - Failed to get value for
+     o365proplusretail.devicebasedlicensing` is the same non-answer from
+     the other end. Word asks, is answered as it would be, and goes on;
+     the identity and telemetry activities that fail beside it
+     (`Office.Identity.ConfigService` five times,
+     `RequestMsaDeviceToken` with REGDB_E_CLASSNOTREG) are the service's
+     own and want a network.
+     The ledger's largest row is Word's own impatience and not the
+     cause. The 86 refusals of `rpcrt4.dll!no server at
+     pipe(LRPC-C2RClientAPI_Server_System16)` are Word reaching for the
+     Click-to-Run service before it has registered its endpoint: in the
+     traced run Word tries 117 times, is refused 116 of them
+     (0xC0000034) from 11940.7 ms, connects at 56709.3 ms on its main
+     thread -- and raises the same box with the connection in hand. In
+     the untraced run the service registers its interface at 32782 ms,
+     after Word has given up at 30774 ms. gala's SCM does start
+     `ClickToRunSvc` on demand and it reaches RUNNING; that the service
+     needs 24 s to get from started to registered is a divergence of its
+     own to measure, and not this failure.
+     Nothing in the run throws: the process dispatches no exception at
+     all (not one `exception` event for pid 12), so what Word gives up
+     on is a value it was handed, and not a status and not a throw. Nor
+     is anything in that window gala's answer. The four activation-
+     context functions MSO reaches there are the box's own -- the side-
+     by-side context its Common-Controls manifest needs -- and the run's
+     only activation-context row is `CreateActCtxW(manifest sections not
+     built)` at 32602 ms, one manifest's typelibs, proxy/stubs and CLR
+     classes (the skipped mask, 26); no lookup in the whole run asks for
+     one of them, which `FindActCtxSection(section not built)` would
+     record and does not. What Word holds, it was given earlier. The
+     nearest thing already measured was the display configuration, and
+     it is answered now and is not the cause. The three CCD calls are
+     implemented, measured on Windows first (`display_test`,
+     ARCHITECTURE "The display configuration"), and the import trace
+     taken after them shows Word walking straight through:
+     `GetDisplayConfigBufferSizes` at 32874.7 ms, `QueryDisplayConfig`
+     at 32878.2 ms, `DisplayConfigGetDeviceInfo` at 32881.6 ms, a
+     `wcscmp` of two names, then `SETUPAPI.dll!SetupDiGetClassDevsW`
+     with DIGCF_DEVICEINTERFACE at 32894.0 ms and
+     `SetupDiEnumDeviceInterfaces` at 32906.1 ms, both of which gala
+     refuses. So Word takes the active path, asks for the target's name
+     and goes looking for that monitor's EDID -- and raises the same box
+     931 ms later, at 33813.0 ms, with nothing gala refused in between
+     (the ledger rows in that window are "reached" and the DLLs' own,
+     and the box's 21-byte `WriteFile` closes it). The display
+     configuration was a gap and not the cause; what stands behind it is
+     the monitor's own description (next, below).
+     Who raises the box is measured rather than inferred, by the
+     facility built for it: `events_match=WINWORD stack_at=NtWriteFile:4
+     stack_from=user32 stack_words=400` catches gala's MessageBoxW
+     writing the caption and the text, and passes over 634 writes of
+     DXVK's that would have spent the count on their own. Both captures
+     read alike -- kernel32 and WWINTL.DLL (where the localized string
+     comes from) under the system call, user32 under them, then
+     MSO.DLL and Mso30win32client, and below those a run of WWLIB.DLL
+     frames. So the decision is Word's own, in wwlib, and MSO only
+     puts the box on the screen for it. A scan is evidence and not
+     proof (OBSERVABILITY "Stack captures"), but it names the DLL to
+     ask about, which no other facility here does.
+     Measured beside it: the display is answered further now, and one
+     call is all that is left of it. EnumDisplayDevicesW has the second
+     level Windows has -- the monitor under the adapter, name
+     `\\.\DISPLAY1\Monitor0`, ACTIVE | ATTACHED, the CCD target's
+     friendly name, a device instance id under GUID_DEVCLASS_MONITOR
+     with that class's key beside it, and with
+     EDD_GET_DEVICE_INTERFACE_NAME the same device-interface path
+     DisplayConfigGetDeviceInfo gives for that target -- and the adapter
+     has an instance id and the Video key now, and any `cb` is filled as
+     far as it reaches instead of refused (`cb` 0 and 4 answer TRUE and
+     write nothing, 328 fills the names and not the ids): measured on
+     Windows first, checked by `display_test` on both. It does not move
+     Word, and DXVK's source says why not, line by line.
+     `getMonitorEdid` does not go through the CCD at all: it wants a
+     Plug and Play device tree, enumerating GUID_DEVINTERFACE_MONITOR,
+     matching each DevicePath against the CCD target's without regard to
+     case, opening that device's registry key and reading an `EDID`
+     value. gala answers that walk now -- setupapi reads the device
+     tree out of the registry, where Windows keeps one, and the kernel
+     writes the panel's EDID into the monitor's `Device Parameters` at
+     boot from the screen's own size -- and DXVK's `err:
+     getMonitorEdid: Failed to find device interface for monitor using
+     setupapi.` is gone from the run. Windows settled two things about
+     that walk which `display_test` now checks on both: the DevicePath
+     setupapi hands back is the CCD's in lower case (which is why DXVK
+     compares the two with `_wcsicmp`), and the size a detail call asks
+     for is the path's offset plus the path and its terminator, 168
+     bytes for this laptop's 81-character path, and not the structure's
+     own `cbSize`. The blank display metadata beside it was that
+     missing EDID and nothing else, and is what a monitor with no HDR
+     metadata gives anyway. The warning that reads like a gap, "Found
+     monitors not associated with any adapter", is none: DXVK takes a
+     monitor off its list only for an adapter whose Vulkan
+     `luidIsValid` is set, and
+     gala's Vulkan driver reports no device LUID, which is what DXVK's
+     own "Adapter LUID 0: 0:10006e" says -- that number is a LUID its
+     `GetAdapterLUID` asked gala's `AllocateLocallyUniqueId` for, in the
+     branch it takes only when Vulkan has none. So the loop never runs,
+     every monitor stays on the list, and the fallback is to enumerate
+     them all, which for one monitor is the same answer; gala's CCD
+     adapter LUID is never compared with anything. With that, the
+     display has nothing left that Word's walk or DXVK's asks for and
+     gala refuses, and the run ends where it did: Word's untitled
+     window up, "(13)", status 0 after 30.7 s, the decision in wwlib.
+     (gdi32's `D3DKMTEnumAdapters2` and `D3DKMTQueryAdapterInfo` are
+     answered as a Windows with no display adapter answers them --
+     `user/gdi32/src/d3dkmt.rs`, measured in `user/d3dkmt_test`. The
+     Vulkan loader asks them before the registry's list of drivers,
+     hears that there are no adapters, and finds lavapipe in the
+     registry after it, which `vk_test` expects of every run.)
+     The machine's size is not the cause either, and that question is
+     closed: on 4 GiB instead of 596 MiB, with 3.5 GiB still free,
+     Word fails identically, and gala itself never came near the edge
+     (fewest frames free 38129, about 149 MiB, pagefile untouched).
+     The office scenarios stay at their old size.
+     Measured on Windows and no divergence: the ten
+     NtAllocateVirtualMemory calls refused with CONFLICTING_ADDRESSES
+     (MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE) against 685 that
+     succeed. MEM_COMMIT alongside MEM_RESERVE does not excuse the
+     reservation -- a fixed base needs the whole range free -- and
+     build 26200 refuses part of a reservation, all of it, a range
+     across its end and an already committed one alike, with only
+     MEM_COMMIT on its own committing inside a reservation
+     (`vm_test`). Office's allocators probe a preferred address this
+     way, as gala's own loader does (`thread.rs`), so the refusals
+     are answers.
      What a dying thread called last is in the crash report
      (OBSERVABILITY "Crash reports"), and the two gaps the ledger named
      where Word used to raise are closed, each measured on Windows
@@ -2184,6 +3345,321 @@ need gala's.
      service in the whole run: the ledger has neither a `missing dll`
      nor a `load failed` for it, and gala's loader records both
      ("Gaps are never silent", `load_module` in `user/testntdll`).
+     The graphics tail is the same run to run, which is what makes the
+     readings above measurements and not one run's weather. Two further
+     runs from boot are twins of each other and of the run recorded
+     here: eleven d2d1 calls reached, the same eleven, ending in
+     ID2D1RenderTarget::CreateSolidColorBrush, and the box 64 ms and
+     57 ms after that brush; Word's lifetime 31992 ms and 31276 ms, its
+     first reach for the Click-to-Run pipe at 9788 ms, 86 refusals of
+     it. Seen once and not since, so it is recorded and not built on: a
+     run that gave up with a Direct3D device in hand and no
+     CreateTexture2D after it, 328 ledger rows and not one "reached"
+     row from d2d1. Its artifacts were overwritten by the next failing
+     run of the same scenario before it could be read twice, which is
+     the pitfall as much as the finding -- a reading worth keeping gets
+     copied out of `target/failed/` before anything else runs.
+     Word's 30 s is not a deadline, and nothing is to be read into how
+     close the box is to it. The lifetimes cluster (30774, 30817,
+     31016, 31276, 31992 ms) because untraced runs do the same work at
+     the same speed, not because Word gives up on a clock: in the
+     fully-traced run D3D10CreateDevice1 alone runs from 290749 ms to
+     336451 ms and Word is alive after it, having waited out a 45.7 s
+     call. A deadline hypothesis would cost a run to test; this one is
+     answered by runs already taken.
+     A gap of the shape this investigation keeps meeting is closed, and
+     it is the first one found by asking what gala answers rather than
+     what it refuses. GetSystemMetrics answered every index it had no
+     answer for with 0 and recorded nothing -- 73 of the indices a
+     program asks for, about thirty of them diverging from Windows,
+     SM_CXVSCROLL and SM_CYMAXIMIZED among them. That is exactly the
+     kind of value the standing reading of the box ("what Word holds,
+     it was given earlier") is about: handed over, believed, and a
+     guess no caller can tell from a measurement. `metrics_test`
+     measures every index Windows documents on the Windows machine
+     first and checks gala against it -- the theme's sizes as values,
+     the frame's as the relations Windows holds them in, because gala's
+     caption is 32 pixels where that Windows' is 23 -- and gala answers
+     all but two now (ARCHITECTURE "Window, Transform and title
+     bars"), each of those two a ledger row every run instead of a 0.
+     SM_CLEANBOOT (67), which Microsoft documents a Click-to-Run Office
+     as refusing to start for, was already right (0) and is not the
+     cause.
+     What Word reads of them is measured, and it is not the cause
+     either. Every index a program asks for leaves a "reached" row the
+     first time it asks, bounded to one row and one kernel call an
+     index, and Word asks for 34: SM_REMOTESESSION alone at 36760 ms,
+     then 31 in one burst at 37299 ms -- the screen and the work area,
+     both scroll bars, all four frames, the caption and its buttons,
+     the menus, the icon and the cursor, the double-click slop -- then
+     SM_MOUSEPRESENT at 37755 ms and the window edge at 38461 ms, with
+     the box at 38509 ms. Sixteen of the 34 were answered 0 before
+     this: the scroll bars (2, 3, 20, 21), the frames (7, 8, 32, 33),
+     the double-click slop (36, 37), the menu buttons (54, 55), the
+     edge (45, 46) and SM_MOUSEPRESENT (19), which told Word there is
+     no mouse. So the divergence was real and Word did read it -- and
+     it reads all of it in the last 1.8 s of a 30.8 s life, after the
+     deciding thread's seven silent seconds and inside the path that
+     ends in the box, so with all sixteen right the run is unchanged:
+     the same box, the same status 0 after 30.8 s, no document drawn.
+     The ledger carries no pid, so that attribution is the scenario's
+     and not the row's: Word is the only process with a window in it.
+     The second gap of that shape is closed, and this one Word read.
+     GetDeviceCaps answered fourteen index groups and 0 for every
+     other cap, sixteen of them diverging from Windows: TEXTCAPS 0
+     said this display draws no text at all, ASPECTX and ASPECTY 0
+     that a pixel is nothing wide, and CURVECAPS, LINECAPS,
+     POLYGONALCAPS and CLIPCAPS 0 that it draws no curve, line or
+     polygon and clips to nothing. `caps_test` measures every index
+     Windows documents on the Windows machine first and pins two
+     answers a caller depends on besides: a memory DC created from the
+     screen answers what the screen answers, the caps being the
+     device's and not the selected bitmap's, and a handle that is not
+     a DC answers 0 for every index with no error. Word asks for ten
+     caps: LOGPIXELSY at 28440 ms (twice), VERTRES at 36034 ms, then
+     LOGPIXELSX, HORZRES, HORZSIZE, VERTSIZE, NUMCOLORS, BITSPIXEL,
+     PLANES and RASTERCAPS together at 36137 ms, 1.2 s before the box.
+     One of the ten was wrong: RASTERCAPS answered 10889 where Windows
+     answers 32409, without RC_GDI20_OUTPUT, RC_BIGFONT, RC_FLOODFILL
+     or RC_OP_DX_OUTPUT. It is right now and the run is unchanged (the
+     same box, status 0 after 30.3 s, no document drawn), so the caps
+     are not the cause either; Word never asks for TEXTCAPS.
+     The third gap of that shape is the settings themselves.
+     SystemParametersInfoW answered 31 actions and refused the rest,
+     and nine of its answers were values no Windows gives: every
+     animation and fade off, UI effects off and client-area animation
+     off, where a Windows desktop answers TRUE for all nine. That is
+     the question Word's own `AnimationDisabledReason` asks on the
+     deciding thread. `spi_test` measures every action on the Windows
+     machine first: the values every Windows answers the same as
+     values, the two that are a machine's own (the foreground lock
+     timeout, the taskbar's flash count) as answered at all, and the
+     desktop's sizes as the relations Windows holds them in. Those
+     relations found a drift inside gala: the non-client metrics said a
+     caption button was 32 wide while GetSystemMetrics said 46, a menu
+     bar 20 tall against the metric's 19, and a small caption 20 wide
+     against 46; the structure now reads every size from
+     GetSystemMetrics, which is Windows' own invariant, so the two
+     cannot drift again (the metrics once answered 0 for a scroll bar
+     where this structure said 17). 24 more actions Windows answers are
+     answered, and every action a program is answered leaves a reached
+     row. Word asks for eight of them, all in the last three seconds of
+     its life: client-area animation at 36255 ms and UI effects at 36633
+     ms, the two that were wrong, then high contrast and the non-client
+     metrics beside the 34 system metrics at 36637 ms, the screen reader
+     at 37629 ms, and font smoothing and the caret's width at 39033 ms,
+     150 ms before the box. With the nine answers right Word lives 1.5 s
+     longer (32.3 s against 30.8 s) and gets 0.7 s further before the
+     box (39187 ms against 38509 ms), reading the two text settings it
+     did not reach before -- but the box is the same one, with the same
+     (13), and no document is drawn. So the settings were a real
+     divergence on the deciding path and not its cause, and the rows it
+     reached show what the end of that path is made of. In the 300 ms
+     before the box Word builds the whole Direct2D path and gets S_OK
+     for every call of it: a Direct3D 10.1 device at 38889 ms, a
+     texture at 38955 ms, a surface render target at 38978 ms, a device
+     context, its unit mode, rendering parameters, a mesh, a drawing
+     state block, a bitmap over the surface, SetTarget, and at 38984 ms
+     a solid-colour brush -- which is one call further than the path
+     ended before. Then it reads font smoothing and its type and the
+     window edge (39033 ms) and the caret's width (39082 ms), and
+     105 ms later puts up the box, having drawn nothing and left no
+     further row of any kind. So the answer is not in what gala
+     refuses: the next instrument is the call trace over those 105 ms
+     (item OT and `events_from=`), which is what would say which call
+     Word makes after the brush.
+     Graphics is ruled out, and from Office's own side rather than
+     gala's. Word carries the switch a Windows user with a bad driver
+     sets: `DisableHardwareAcceleration` and `DisableAnimations` under
+     the user's `Office\16.0\Common\Graphics`. Seeded for one probe run,
+     the seed demonstrably reaching Word -- a new absent-key row for
+     `Common\Graphics\EnableWinCompBackEnd` at 37109 ms, which only a
+     Word that read that key asks for -- Word raises the same box with
+     the same (13), at 42347 ms. So what Word gives up on does not
+     depend on the hardware graphics path: with Office's own switch
+     turning that path off, Word stops in the same place for the same
+     reason. The d2d1, dwrite and d3d10_1 work above is answered and
+     worth having, and it is not what the box waits on. The probe is not
+     committed: it diverges from the install's own state and would hide
+     the graphics work the scenario exists to exercise.
+     The silent seconds before the box are a measurement Word takes of
+     itself and not a wait. Under `events=syscall` the deciding thread
+     spends them walking its own address space: NtQueryVirtualMemory
+     over 778 regions, four times over, 3104 calls, the address
+     advancing monotonically and the last walk finishing at
+     0x7ff000172000 at 153785 ms. Nothing in it blocks and nothing in it
+     is refused. Two readings of that window that look like a hang and
+     are not: its one unsignalled wait is a poll at the same rate before
+     the box and after it (thread 196, about six waits a second either
+     side), and the walk runs to its end instead of stalling. The 7.5 s
+     gap an untraced run shows there is that pass, slowed by the trace,
+     so the instrument to spend on the window is the call trace and not
+     another wait or memory reading.
+     What Word reads in the last 150 ms is right, answer by answer:
+     font smoothing, its type (ClearType), its contrast (1200), its
+     orientation (RGB), the caret's width and the window edge all carry
+     the values Windows gives, and the two Direct3D calls it makes there
+     -- GetDeviceRemovedReason and CheckMultisampleQualityLevels -- are
+     forwards into DXVK's own ID3D11Device and not stubs of gala's, so
+     neither is gala answering. The number in the box says nothing from
+     outside either: Microsoft documents no (13), so it is an index into
+     wwlib's own startup steps and not a status to look up.
+     The service's 24 s from started to registered has a measured cause
+     now, and it is not a gap of gala's. Its own ULS log spends 16.2 s
+     of 17.6 s in pauses, the largest of them 9.81 s, which ends on
+     `[CloudDomainJoin] GetMachineJoinInfo {"Message": "Machine is not
+     domain-joined.", "JoinStatus": 2}` -- nearly ten seconds inside a
+     domain-join check that answers no. No ledger row stands against
+     it: nothing of AAD, dsreg or netapi32 is refused in that window, so
+     what the service waits out is its own retry and not a missing call.
+     It delays Word's licensing answers and nothing more, Word connects
+     and is answered, so it stays a divergence of its own to measure and
+     is not the box. Word's own logging gives nothing further to read
+     here: with `EnableLogging` set WINWORD writes no ULS log at all,
+     only OfficeClickToRun does.
+     So the window to instrument has not moved, and it has narrowed:
+     the call trace over the last 105 ms, with the graphics path, the
+     settings, the metrics, the caps, the display, the machine's size
+     and the service's delay all measured and none of them the cause.
+     The last graphics answer Word reads is measured against real
+     Windows now, and it is wrong without being the cause. 197 ms
+     before the box Word asks CheckMultisampleQualityLevels for 2
+     samples on B8G8R8A8_UNORM, the format Direct2D draws onto, and is
+     answered S_OK with no quality levels; it then asks
+     GetDeviceRemovedReason twice, 4.5 ms apart, and both say the
+     device is there. `d3d10_1_test` measures every count on that
+     format: real Windows (an Intel UHD Graphics 630) offers a quality
+     level for 1, 2, 4, 8 and 16 and none for 32, where the renderer
+     under gala offers one for 1, 4 and 8 and none for 2, 16 or 32 --
+     DXVK reports the sample counts lavapipe advertises, and 2 is not
+     among them. gala records that empty answer in the ledger now
+     (`ID3D10Device::CheckMultisampleQualityLevels (none offered)`,
+     whose detail is the format and the count), because the call
+     succeeds while giving it and nothing else would show it.
+     It is still not what stops Word: probed by answering 2 samples
+     with what the renderer offers for 4, so that Word reads one
+     quality level where it read none, Word raises the same box with
+     the same (13) at 39991 ms, 650 ms after the same two
+     GetDeviceRemovedReason calls. That probe is not committed either.
+     So the 650 ms between the last graphics answer and the box hold
+     the decision. What of gala they reach is the five display answers
+     above and nothing more, and the call trace is not the instrument
+     for the rest of them: armed on
+     `d3d10_1.dll!ID3D10Device::CheckMultisampleQualityLevels` it
+     records the calls into that one DLL ("3 calls recorded ... into
+     d3d10_1.dll") and not a user32 call beside them. wwlib's own
+     import slots are, and that reading is made now. `imports=WINWORD.EXE imports_in=WWLIB.DLL`
+     arms 3266 slots in that one image, of the 21136 the process has
+     in 46 images, which is what makes the run affordable at all
+     (100.9 s against 443.2 s armed whole), and records 54 first
+     calls, 1749 later calls, 1803 answers and 138 quoted strings with
+     every budget untouched.
+     Every answer Word reads through them is right. It asks for the
+     three directories (`GetWindowsDirectoryW` "C:\Windows",
+     `GetSystemDirectoryW` "C:\Windows\system32" and
+     `GetModuleFileNameW` its own path), `PATH`, `GetDriveTypeW` 3
+     (DRIVE_FIXED), and then its user template directory:
+     `GetFullPathNameW` canonicalises
+     `C:\Users\gala\AppData\Roaming\Microsoft\Templates\X` and the
+     directory itself, and all four `GetFileAttributesExW` on it
+     answer TRUE -- so Normal.dotm's directory is there and (13) is
+     not about it. The last thing the thread that raises the box does
+     through those slots is window-class work: it resolves the
+     memory-DC and text functions (`CreateCompatibleDC`,
+     `CreateCompatibleBitmap`, `SelectObject`, `GetObjectW`,
+     `SetTextAlign`, `CreatePen`) and `SystemParametersInfoW`, then
+     makes 22 `ActivateActCtx`/`DeactivateActCtx` pairs around one
+     `FindActCtxSectionStringW(Comctl32.dll)`, then resolves
+     `RegisterClassExW`; 46 ms after the box it resolves
+     `EvtWordCoreBootStop`, its own telemetry event for a startup that
+     stopped. The trace is that one thread's almost entirely: 1790 of
+     the 1858 records before the box are its, and each of the
+     seventeen other threads that reach wwlib's slots at all makes
+     exactly four calls.
+     Which of Word's frames asked for the box is measured too, and
+     with the facility built for it: `stack_at=NtWriteFile
+     stack_from=user32 stack_words=400` captures the caption and the
+     text and passes over 645 other writes of the same run, which is
+     the filter earning its place rather than a count that never
+     reaches the call. The kilobyte of locals user32's MessageBoxW
+     holds puts Word's own frames at the 177th stack word, past the
+     128 a default capture reads, as OBSERVABILITY says; above them
+     the stack carries WWINTL.DLL (where the sentence comes from),
+     Mso30win32client.dll, MSO.DLL, Mso20win32client.dll,
+     Mso40UIwin32client.dll, WWLIB.DLL and WINWORD.EXE, and no frame
+     of gala's but the write itself. So nothing gala wrote is on the
+     path that decides, which is the third measurement against a
+     refused call being the cause.
+     That thread is measured now, and it held the first wrong answer
+     of gala's in this window. With a
+     `Microsoft.Windows.Common-Controls` 6.0 dependency active -- the
+     one dependency WINWORD.EXE's manifest declares -- a Windows 11
+     26100 machine answers `FindActCtxSectionStringW(2,
+     "comctl32.dll")` TRUE: a 20-byte PATH_OMITS_ASSEMBLY_ROOT record
+     with no path, roster index 2, because the assembly's WinSxS
+     manifest declares that file. gala answered FALSE
+     (ERROR_SXS_KEY_NOT_FOUND), having built a system assembly with no
+     files at all. It has them now, from a table measured against the
+     host's WinSxS manifests (ARCHITECTURE "Activation contexts";
+     `actctx_test`'s "system assemblies" section, which passes on real
+     Windows), so the lookup Word makes 130 ms before the box -- inside
+     its 22 `ActivateActCtx`/`DeactivateActCtx` pairs and immediately
+     before it resolves `RegisterClassExW` -- is answered as Windows
+     answers it. Word still raises the box after it and asks for no
+     WinSxS path, so that wrong answer was not the cause and the record's
+     PATH_OMITS_ASSEMBLY_ROOT costs nothing here; the assembly has no
+     directory on gala to omit the root of, which is what giving it one
+     would be for.
+     What is still unanswered on that thread is the class itself.
+     Windows' Common-Controls assembly declares 29 window classes
+     (ToolbarWindow32 through Button, Edit and Combobox) and
+     `FindActCtxSectionStringW(3, "Button")` answers
+     `6.0.26100.9818!Button` with module `comctl32.dll` out of a
+     29-entry section; gala answers FALSE, and must keep doing so until
+     two things change: its comctl32 registers no versioned class name
+     and its user32 never consults the activation context, so handing a
+     program `6.0.x!Button` today would break the plain-name path that
+     works. Those two, and then the classes in the table, are the next
+     piece here.
+     The window gala gave it is measured and answered now: the
+     three windows Word made smaller than their own frame (the last
+     1.6 s before the box) were given a client area of one pixel where
+     Windows gives none, and user32 now holds a window to the minimum
+     it has and answers 0 x 0 for a client area that is nothing at all
+     (ARCHITECTURE, "The size a window may be given"; `tiny_windows`,
+     56 checks, which pass on real Windows too).
+     Every file Word opens is read now, and no file it needs is
+     missing. `events=file` names each NtCreateFile and NtOpenFile with
+     the path as given and the status (the opens no ledger row names),
+     and costs 8 s of a 92 s run, so of the three instruments on this
+     window it is the cheap one. Word makes 482 opens, 225 of them
+     refused over 102 distinct paths, and every refusal is one Windows
+     refuses as well: the app-directory search for DLLs it then finds
+     in System32 (`imm32.dll`, `dwmapi.dll`, `d3d10_1.dll`,
+     `uxtheme.dll`), the Click-to-Run pipe no server answers (89), and
+     the eight that come 130 ms before the box, which are the message
+     box being built -- the Common-Controls side-by-side assembly
+     looked for in Office16, in Common Files\Microsoft Shared\Office16
+     and in a private-assembly directory beside each, the probe that
+     follows the `FindActCtxSectionStringW(Comctl32.dll)` above. The
+     user template directory answers every open of it, with and
+     without its trailing separator, which is the second measurement
+     against Normal.dotm after the attributes above.
+     Word's own account of the exit is read now too, and it holds no
+     reason. The 401 bytes it writes to
+     `Common\GracefulExit\WINWORD\12:2` are JSON, and `events_data=512`
+     carries a value that long whole where the default 64 bytes stop
+     inside the first field: `AppName`, `AppVersion` (16.20527.20196),
+     `ReleaseFork`, `ReleaseChannel`, `ReleaseAudienceGroup`,
+     `ProcessId`, `SessionId`, `SessionInitTime`, `SessionUninitTime`,
+     `ProcessorArchitecture`, `InstallMethod`, `PreviousBuild` and an
+     empty `EcsETag` -- a session record, with no status, no step and
+     no error anywhere in it. What it does say is where Word files it:
+     under GracefulExit, the previous run's 360-byte
+     `CrashPersistence\WINWORD\12:4` record read and deleted first, so
+     Word's own bookkeeping calls the (13) exit orderly rather than a
+     crash, which agrees with its status 0 and with the
+     `EvtWordCoreBootStop` it resolves after.
    - The UCRT (the owner's decision: gala's own; also the answer to
      PK's AIChat UCRT question): gala's own `ucrtbase.dll` (the `api-ms-win-crt-*` sets
      resolve to it), x64 and x86, msvcrt's source with the UCRT's own
@@ -2235,7 +3711,24 @@ need gala's.
      Windows' layouts, FindActCtxSectionStringW/A and
      FindActCtxSectionGuid through the active then the process default
      context (the executable's own manifest), QueryActCtxW's classes 2-6
-     and a DLL's own context (RT_MANIFEST 2); GetThreadIOPendingFlag is
+     and a DLL's own context (RT_MANIFEST 2), a system assembly's files
+     and what Windows answers for them (the record, the roster index,
+     the case-insensitive key and a DLL the assembly does not declare;
+     the identity Windows bound and the WinSxS manifest it has are
+     printed, since Windows takes the version it has installed where
+     gala keeps the one asked for). Two of the checks this test
+     inherited from Wine's hold only where the manifest sits beside the
+     executable, which is how Wine writes its manifests and not how
+     this test does, so they have never held on a Windows host: the
+     application directory Windows reports for a context made from a
+     manifest file is that file's directory and not the executable's
+     (gala answers the executable's), and the file information of a
+     private dependency's file answers nothing at all
+     (ERROR_INSUFFICIENT_BUFFER with no size written) where gala
+     answers the file -- while a system assembly's answers the file, as
+     gala does. Both are measured, neither is on Word's path, and
+     correcting them (the test and gala) is the next piece of this
+     item. GetThreadIOPendingFlag is
      ThreadIsIoPending, the kernel's count of a thread's outstanding
      socket, pipe and directory-watch requests (`office_api_test`;
      ARCHITECTURE "I/O requests and their thread"). The process
@@ -2271,7 +3764,7 @@ need gala's.
      kernelbase.spec, which `exports.txt` follows, lacks them).
      Left: the sections gala reads but does not build (typelibs,
      interface proxy/stubs, CLR classes and surrogates, WinRT
-     activatable classes, loadFrom; recorded), QueryActCtxSettingsW.
+     activatable classes; recorded), QueryActCtxSettingsW.
      `office_api_test` and `wow64_office_api_test` pass on CI's Windows
      (`ci-passing.txt`).
    - Alongside, natively: the pending scenario `office_install` runs
@@ -2914,7 +4407,11 @@ need gala's.
      codes; the round trip of an unsigned license is gala's own, which
      Windows refuses). Integrator.exe now installs Office's licenses
      through it (SLInstallLicense, SLGetSLIDList, SLGetLicenseInformation
-     in the ledger) and exits 0. The next integrator.exe died of
+     in the ledger) and exits 0. WINWORD resolves one more of the API by
+     name, `SLGetProductSkuInformation` (named by a stack capture at the
+     ledger's missing-export row: MSO 3.0's client through
+     GetProcAddress), which answers out of the SKU's generic public
+     end-user license. The next integrator.exe died of
      0xc06d007f (delay-loaded function not found):
      `CRYPT32.dll!CryptSIPAddProvider`, a named stub. Done: crypt32's
      CryptSIPAddProvider and CryptSIPRemoveProvider (ARCHITECTURE
@@ -2969,8 +4466,10 @@ need gala's.
      setup.exe delay-loads are the XML reader subset alone (heaps, error
      objects, a reader over a buffer of text with its settings and its
      position, WsReadToStartElement, WsReadStartElement,
-     WsReadEndElement and WsReadType under both element mappings; no
-     channel, no service proxy, no security binding), reading the
+     WsReadEndElement and WsReadType under both element mappings, for a
+     string, a number and a struct described by its
+     WS_STRUCT_DESCRIPTION; no channel, no service proxy, no security
+     binding), reading the
      document node by node with `gala_xml`'s `Scan` so that a malformed
      one fails at the read that reaches it, as Windows' reader does, and
      reading one node ahead as Windows' reader does, which is what its
@@ -3141,7 +4640,7 @@ need gala's.
      links (FileHardLinkInformation).
      Also seen: the client's `OfficeC2RClient.exe
      /installupdatesdx` (session 1) ends with 3 after asking d2d1 for
-     ID2D1Factory1/2/3 (Direct2D 1.1+, recorded); the gadget needs .NET
+     ID2D1Factory1/2/3 (1 and 2 answered, 3 recorded); the gadget needs .NET
      Framework.
      Its log also warns per file that kernel32's GetCachedSigningLevel and
      SetCachedSigningLevel are missing (`GetTrustLevelOnFile failed
@@ -3591,6 +5090,16 @@ is left is delay-loaded or stubbed.
    DrawEdge/DrawFrameControl, window placement), gdi32 (16: metafiles,
    font enumeration), kernel32 (13), comdlg32 (4), oleacc, winmm's
    PlaySoundW, ws2_32's inet_pton/inet_ntop (GnuTLS).
+9. What programs look up at run time: the website's coverage figures
+   (WORKFLOW "API coverage") and the gap list above come from import
+   tables, which name nothing a program finds with GetProcAddress. gala's
+   GetProcAddress records every lookup, found or not, as a ledger row
+   (module, name, caller's module), so a run of a program lists its
+   dynamic imports the way its import table lists the static ones; a
+   test first (`getprocaddress_test`: lookups by name and by ordinal, of
+   a stub, of a missing name, each leaving its row), then a
+   `tools/import_survey.py`-style report of a scenario's rows that
+   `tools/api_coverage.py` can add to a program's measure.
 
 
 ### WD. Windows divergences: the test programs on real Windows
@@ -4637,17 +6146,11 @@ the next breakthroughs).
    GIO's mount monitor), inotify (`lx_inotify`: GIO's file monitors),
    setfsuid and setfsgid (`lx_fsid`), a process's name after execve in
    the log (`lx_gimp_batch`: `process gimp-console-3.2`), seccomp: strict
-   mode, filters enforced, the probes (`lx_seccomp`). Open: once, in a
-   full parallel run of the `lx_` scenarios, `lx_gimp_batch`'s file-png
-   plug-in (the load of in.png, its result right) printed "gimp_flush():
-   error: Broken pipe" at its end: it wrote after GIMP had closed its
-   pipe. Seen once more, in CI on a host at load 5.9 for 4 CPUs: that
-   time two plug-ins at once, file-png and script-fu, each of which had
-   taken far longer than on an idle host (521 ms and 1670 ms), while
-   gimp-console was still running (it exited 5.7 s later). Both sightings
-   are a slow plug-in on a loaded host, which puts the question at the
-   plug-in's last write and not at a reader that had gone; the cause is
-   not found yet.
+   mode, filters enforced, the probes (`lx_seccomp`). `lx_gimp_batch`'s
+   file-png plug-in sometimes ends with "gimp_flush(): error: Broken
+   pipe" on Linux too: GIMP 3.2 closes a plug-in's pipes when its
+   procedure returns, while the plug-in still writes GP_QUIT; the
+   comparison accepts that line (WORKFLOW "GIMP").
 10. Inkscape (the owner): Ubuntu 26.04's Inkscape 1.4.3 (LINUX_ROOTS
    "inkscape"), first in batch mode (`lx_inkscape_batch`: in.svg rendered
    to a PNG Ubuntu's byte for byte; WORKFLOW "Inkscape") and its window
@@ -4694,14 +6197,22 @@ site answers on `https://gala-os.com` and nothing else. The feed has its
 own name as well: `updates.gala-os.com` is a proxied R2 custom domain in
 front of the release bucket, and `FEED_URL` in release.yml points at it
 rather than at R2's rate-limited development URL.
+The page also shows the roadmap, read from this file's "Status at a
+glance" tables when the site is built (so a change here republishes
+it), and the API coverage: how many of Windows' named functions gala's
+DLLs export, and how many of what each prebuilt program imports
+(WORKFLOW "API coverage").
 
 **Next**:
 1. Verify ownership in Google Search Console and Bing Webmaster Tools,
    which is a sign-in and so is done by hand. Search Console's DNS method
    wants a TXT record on the apex, in the same Cloudflare zone.
-2. The owner's own screenshots of gala running, replacing the two crash
+2. Refresh the API coverage figures as DLLs gain exports (they are
+   measured, not computed by the build: WORKFLOW "API coverage"), and
+   add the dynamic imports once AG step 9 records them.
+3. The owner's own screenshots of gala running, replacing the two crash
    screens the site shows now (`web/public/shots/`, listed in `App.tsx`).
-3. Open: whether the ARCHITECTURE map is generated from the document's
+4. Open: whether the ARCHITECTURE map is generated from the document's
    headings instead of restated in `web/src/content.ts`, which would stop
    the two drifting apart.
 
@@ -4869,7 +6380,7 @@ on the seams item PT prepared: native ARM64 Windows programs
   (14: the handover, idle, busy and blocked programs, versions with
   the `handover_next` build for aarch64, sockets).
 - The event stream on aarch64: a host file written through semihosting
-  (`events_file=`); session_test runs there.
+  the host names per run (`events_host`); session_test runs there.
 - CI runs the aarch64 scenarios in its boot shards, under QEMU's
   emulation (TCG on GitHub's x86-64 runners).
 
@@ -5845,13 +7356,424 @@ among the slowest hand-offs.
    (the unwind tables of x64 images). Still open of OT1's gaps: an
    entry event for every system call; times on serial lines; the boot's
    wall-clock start.
+   The stream already leaves x86-64 by DMA, a line a notify, through
+   a virtio console (ARCHITECTURE "The event stream's transport"):
+   through port 0xe9 an event cost its bytes' crossing, about 12 us a
+   byte under KVM (OBSERVABILITY "What the stream costs"). What the
+   rings add is no shared lock between CPUs, and batching several
+   lines into one notify.
 2. OT3: trace context carried through ntdll/kernel32 (a TEB slot) and
    ALPC/RPC; sockets and events signaled across processes as links like
    pipes and completion ports.
-3. OT4: the ETW bridge (EventRegister/EventWrite, TraceLogging) turning
+3. OT3b: **what a program does inside a DLL gala wrote**, without a
+   record typed per method. The ledger says what was missing and the
+   event stream what crossed the kernel, but a COM call from a program
+   into one of gala's DLLs is an indirect call through a vtable in the
+   program's own address space: the kernel cannot see it, and the
+   `reached` records that found Word's last call are typed by hand, so
+   the gap is always the method nobody instrumented. Three pieces:
+   - **A wrapper per vtable slot, generated.** Done for d2d1 and
+     d3d10_1:
+     `cargo xtask gen-trace` reads each slot list and the interface each
+     slot belongs to (`// gen-trace` directives beside the list), and
+     writes a wrapper per slot into the DLL's own source -- a generated
+     block, checked in and verified in CI as `user/bin`'s binaries are
+     (WORKFLOW "Generated code") -- which records the first call that
+     reaches the method and then calls it. The slot list is the only
+     place a method is named, and a slot no directive explains fails the
+     generator, so a new method cannot be left unrecorded. Generated
+     typed wrappers rather than assembly thunks: no `unsafe`, no
+     per-architecture code, the compiler checks each signature against
+     the function it wraps, and a wrapper that knows its arguments can
+     record them when asked to. 225 slots of d2d1 are wrapped, against
+     the 204 that were written by hand; the hand-written records are
+     gone. d3d10_1 followed, 21 slots of its device and texture
+     vtables, and its other eighty-seven -- the stubs one `recorders!`
+     macro writes, each already recording a row under its own name --
+     report to an armed trace without a second record, which a
+     `records <module>` directive is how the generator is told
+     (OBSERVABILITY "Call tracing"). The runtime both DLLs report
+     through is one file, `user/trace_common.rs`, declared as each DLL's
+     own `trace` module; a DLL brings its ledger name and its own `Arg`
+     impls to it. Next: dwrite, whose functions are named in snake_case
+     (`collection_family_count`), so they are renamed to d2d1's
+     `<prefix>_<Method>` convention first and the generator then derives
+     their names like the rest.
+   - **A trigger, so a long run records only what is wanted.** Done.
+     The one-shot record a slot leaves is free (a relaxed atomic a
+     call), but a record of every call needs a system call per call,
+     which a drawing loop cannot pay.
+     `trace_from=<dll>!<Interface>::<Method>[:<n>]` arms the DLL at the
+     slot named: before it, nothing but the one-shot records; after it,
+     every call with its arguments as `call` events, `n` at most
+     (default 4096). The decision is made where the call is, before
+     anything is formatted (OBSERVABILITY "Volume": decide before the
+     cost), and the arming lives in the boot options rather than in a
+     DLL's source, so an investigation needs no edit. The name compared
+     is the one the ledger's rows spell, so a value is read straight off
+     a ledger row, and it is compared once per slot, inside that slot's
+     existing one-shot: a call nobody is tracing costs two relaxed loads
+     and no string compare at all. A spent budget is answered to the
+     DLL, which stops making the call, and the closing line says the
+     trace ended rather than the program -- a stream that simply stopped
+     would read as a program that stopped calling
+     (`kernel/src/nt/tracecall.rs`, `user/trace_common.rs`, scenarios
+     `trace_from_test`, `trace_from_budget_test`,
+     `trace_from_answer_test`, `trace_from_d3d10_test` and
+     `trace_from_across_test`, OBSERVABILITY "Call tracing"). What a
+     call answered is recorded with it: the generator knows which
+     methods return something and puts a second record in those
+     wrappers, so the answer is a `ret` event naming the same method,
+     one word, out of the same budget as the calls. That it comes out
+     of the same budget is what keeps the pairing honest -- a trace can
+     end between a call and its answer, never the other way about. It
+     closes the blind spot the first reading of Word's window ran into,
+     where six identical calls read the same whether each one succeeded
+     or each one failed. The arming is the process's, not one DLL's:
+     once armed, every traced call that program makes into a DLL gala
+     wrote is recorded, not only the method named and not only its
+     DLL. The flag stays each DLL's own static, so a traced call still
+     costs one relaxed load; what lets two DLLs' statics reach each
+     other is ntdll, where each offers its flag on its first wrapped
+     call and the DLL that arms sets them all (`GalaTraceJoin`,
+     `user/testntdll/src/trace.rs`), and the run's summary names the
+     DLLs the calls were made into. Armed per DLL it could not: the
+     Word reading lost every Direct2D call that followed the three
+     device calls it recorded, and a reading of one program's two DLLs
+     took two runs whose streams could not be interleaved. Its gaps:
+     one armed method a run; the OpenTelemetry export does not map
+     `call` or `ret` events yet (the same gap `ledger:` rows have,
+     OT5).
+   - **The import slots, for the DLLs gala did not write.** Done.
+     `imports=<program>[!<dll>][:<n>]` records the first call a program
+     makes through each of its import slots, `n` at most (default
+     4096), as `import` events. That reaches the exported entry points
+     of Microsoft's own DLLs, which the vtable wrappers cannot; what it
+     does not reach is the COM vtable slots behind such an export,
+     which is why both pieces exist.
+     A trap page rather than thunks: gala's loader fills the IAT
+     (`user/testntdll/src/lib.rs`), so it reserves a region it never
+     commits and reports each bound import, and the kernel writes
+     `base + index * 16` into the slot. The first call through it
+     fetches an instruction from an absent page and arrives in the
+     kernel's own page-fault path, with the call's arguments in
+     registers and its return address on the stack; the kernel records
+     it, puts the export's address back in the slot and sets the
+     instruction pointer there, and the call runs on. Thunks would have
+     meant generating code at run time for x64, ARM64 and WOW64 alike,
+     new `unsafe` on both sides, and a system call on every call for
+     ever; this way the only cost after the first call through a slot is
+     the slot itself (`kernel/src/nt/traceimports.rs`, `arm_imports` in
+     the loader, scenario `iat_trace_test` with an ARM64 twin,
+     OBSERVABILITY "Import tracing").
+     Its gaps: the first
+     four integer argument registers only, read whether the function
+     takes that many or not; static imports only, so no delay-load
+     import and nothing a program resolved with GetProcAddress; an
+     imported variable is left alone, because the value a read of its
+     slot returns *is* what the program uses and no fault announces that
+     read -- a *function's* slot read as data is answered instead, the
+     dereference of the value faulting at the trap address, which
+     disarms the slot, repairs the register and takes the instruction
+     again, and is recorded as a read rather than a call (without which
+     the option cannot trace Word, whose AppvIsvSubsystems64.dll reads
+     an import that way); 32-bit programs go
+     through the same code untested; and entries are not reclaimed when
+     a process ends, which the budget is what bounds. The budget is
+     also what bounds the reading: spent part way through, it arms the
+     modules that loaded first and leaves the rest, so the ceiling is
+     65536 slots (9 MiB of kernel heap) -- what a program of Word's
+     size takes whole -- and the summary line says when it was spent.
+     One record a slot is no longer among them: `imports_repeat=<n>`
+     keeps each armed slot armed instead of repairing it, so that every
+     call through it faults and is recorded and not only the first, `n`
+     later calls at most (scenario `iat_repeat` with an ARM64 twin).
+     Repairing the slot is only what makes the next call free -- the
+     instruction pointer is what sends the call on -- so the repeat is
+     not writing it, and what a recorded call costs is its record,
+     which is what the budget bounds: a fault whose record is not
+     written takes none of it and leaves the slot armed, so
+     `events_from=` beside the repeat spends the budget on one window
+     of a run and not on its first moments (scenario `import_window`
+     with an ARM64 twin), and a window the run never reaches leaves the
+     stream shut, which the stats say in those words rather than
+     blaming the mask (scenario `import_window_late`). Nor is the
+     answer:
+     `imports_answers=<n>` keeps the return address the call left and
+     puts the slot's second trap address in its place, so the return
+     faults too, with the answer still in the register the ABI returns
+     it in (scenarios `iat_ret_test` and `iat_answers`, both with ARM64
+     twins -- the return address is on the stack on x86-64 and in the
+     link register there). Pending returns are a stack per thread,
+     matched to their calls by the stack pointer a return arrives with,
+     which is also what notices a call that never returned. What is
+     left of the gap: the first four integer argument registers and the
+     one return register, so a wide or indirect argument is not in
+     reach, and a callee that reads its own return address while that
+     return is trapped (`_ReturnAddress`, a stack walk of its own) sees
+     the trap and not its caller -- which is why both budgets are read
+     narrow (OBSERVABILITY "Import tracing"). An exception unwound
+     through such a frame is the one case repaired rather than kept
+     narrow, because it changed what the program did and not only what
+     was recorded of it: the walk ends at the trap address, so no
+     handler above that frame is asked, and Word's run with the whole
+     answers budget ended in a stack overflow inside the exception
+     dispatcher where the same run without it ended in none. So gala's
+     own ntdll says when a walk of a thread's frames begins and the
+     kernel puts that thread's pending returns back where its calls
+     left them, recording those calls without an answer; the ask has to
+     come from the program, an exception raised in user mode reaching
+     no kernel path at all. The call the walk itself begins in is
+     answered its return address with the same ask, a walk beginning at
+     the frame of the call that raised and so at a trap address where
+     that call went through an armed slot -- the shape of Word's C++
+     throw (scenarios `iat_unwind_test` and `iat_unwind`, both with
+     ARM64 twins).
+     Nor is an argument that is a pointer at text:
+     `imports_strings=<n>` reads up to 256 bytes at each of the four
+     argument registers of a recorded call and quotes what reads as a
+     run of printable characters ending in a NUL inside the window --
+     two bytes a character or one -- beside the registers in the same
+     event, `n` quotes at most (scenarios `import_strings_test` and
+     `import_strings`, both with ARM64 twins). A trace of calls to
+     `WideCharToMultiByte` or `LoadLibraryW` that cannot say which
+     string is a trace of the shape of a program's work and not of the
+     work: Word's own give-up builds its message through exactly those
+     calls. What is left of the gap there: nothing knows a call's
+     signature, so a number that happens to point at such a run is
+     quoted like a string the call was really handed, which is why the
+     quotes sit beside the registers and not in place of them; the
+     narrow range is ASCII only, a pointer's own low bytes being a run
+     of high bytes and a zero. What a buffer a call filled holds is
+     read where the call's return is trapped: `imports_answers=` and
+     `imports_strings=` together quote the answer register and the
+     arguments that were no text at the call, each quote keyed by the
+     place it was read at (`answer`, or the argument's index), which is
+     what most of what a program asks of a DLL needs read, Word's
+     own startup among it -- one mso ordinal called over a hundred
+     times, every one answering the buffer it was handed (scenario
+     `import_answer_text` with an ARM64 twin). What is left of the
+     Nor is what a call that says nothing in text holds: a structure
+     answered by value is a pointer at bytes and not at text, the ABI
+     handing the callee the caller's buffer in an argument register
+     and answering it (WORKFLOW, "COM methods that return a structure
+     take a hidden pointer"), so a quote of either end reads nothing
+     -- which is what all 134 answers of Word's last stretch are.
+     `imports_bytes=<n>` writes the first 32 bytes at every place that
+     reads as no text as hex instead, in an object of its own beside
+     the quotes, keyed by the same places and read from the same
+     window: text wins where the window is text and a quote is left,
+     so neither object says the same window twice, and a place only
+     dumped at the call is read again at the return because the bytes
+     of a buffer are what the call changed (scenario
+     `import_answer_bytes` with an ARM64 twin: the armed import
+     answers the buffer it was handed, 32 zeroes at the call and a
+     structure's bytes at the return). What is left of the gap there
+     is the window: 32 bytes is a structure and not a buffer, and
+     reading more than that of one is a dump of memory and not a line
+     per call.
+     Nor is who made the call: each record carries `from`, the image
+     whose import slot the call went through, where `call` names the
+     DLL that supplies the export and not the one that asked for it.
+     One import is a slot in every image that imports it, so a trace
+     armed over a whole program records the same name called from the
+     program and from its DLLs, and without this those records are one
+     line twice. An import address table is part of its own image, so
+     the slot's own address is the answer: the kernel resolves it as it
+     arms the slot, which costs a `u16` that fits the padding the entry
+     has anyway -- the 65536-slot ceiling stays the same 9 MiB -- and a
+     recorded call then costs nothing to attribute, with no stack to
+     walk, nothing asked of the program and the same answer for a DLL
+     Microsoft wrote. The summary says the other half, where a run's
+     slots were before any call was made: the five biggest images named
+     with their counts and the rest counted, which is what a budget
+     spent on one DLL's heap imports reads from. Scenario `iat_from`
+     with an ARM64 twin, where one name is armed in two images at once
+     (testdll2 imports from testdll, and `imports=` arms every image of
+     the process), so the two records differ in this field alone. Its
+     gap: an image past 65535, or a slot in no image at all, is armed
+     and recorded with `?` for the module rather than refused, and the
+     summary counts those slots apart.
+     Nor is a budget spent on the names that are noise:
+     `imports_except=<text>[,<text>...]` leaves an import whose
+     `<dll>!<name>` holds one of the texts unarmed, so that it costs no
+     slot of the budget, no fault and no record (scenario `iat_except`
+     with an ARM64 twin). What that is for, measured: Word armed whole
+     at `events_from=38` recorded 1264 first calls of 23363 slots and
+     spent the whole 65536-call repeat budget on its own heap and
+     string imports (2339 `RtlAllocateHeap`, 1933 `RtlFreeHeap`, 1701
+     `memcpy`, 1353 `tolower`), leaving 437 calls into the MSO shims
+     among 66800 events in a 259.7 s run, where the same window with
+     one shim armed by name recorded 76 first calls, 2135 later ones
+     and 2210 answers with the budgets untouched in 95.6 s against
+     86.6 s untraced. The texts are substrings and not patterns, so one
+     of them names a family (`api-ms-win-crt-`, `ntdll.dll!Rtl`), and
+     it is the same narrowing `imports=<program>!<dll>` is from the
+     other side: keep the program whole and name what to leave out,
+     for a question that spans several DLLs.
+     The other half of that narrowing is the image, since one import is
+     a slot in every image that imports it: `imports_in=<image>` arms
+     the slots in that image alone and leaves every other image's as
+     they were (scenario `iat_from_in` with an ARM64 twin, where this
+     program's own slot for `testdll.dll!gala_add` is left alone while
+     testdll2's slot for that same name is armed). No list of names
+     reaches this, the noise being the same call under the same name
+     from another image: a whole-program window of Word armed 21136
+     slots in 46 images, 8118 of them MSO.DLL's and 3280 WWLIB.DLL's,
+     so "what does wwlib call" could not be asked at all. The image is
+     the field a record already carries -- its `from` -- asked of the
+     arming instead of of the records afterwards, so it costs no more
+     than the comparison the loader already makes once per module.
+
+   The kernel's half of the same question is done:
+   `stack_at=<service>[:<n>]` logs the calling thread's user stack the
+   first `n` times a process reaches a system call, each word of it
+   that points into a loaded image named `<module>+<offset>`, and
+   `stack_from=<module>` keeps the captures to the calls that module is
+   on the stack of -- without it a service another thread reaches in a
+   loop spends any count before the call in question. A capture says
+   what the call was made with as well as who made it: its first eight
+   arguments, and each of them that points at text a second time as
+   that text -- `NtWriteFile`'s buffer being its sixth, and
+   `GalaRecordMissing`'s name of a gap its first -- which is what tells
+   twenty-four captures of the same service apart from one another
+   (`kernel/src/nt/stack_at.rs`, scenarios `stack_at_test` and
+   `stack_at_from_test`, OBSERVABILITY "Stack captures"). The wrappers
+   say what happened inside a DLL gala wrote; this says who called, in
+   any DLL, including Microsoft's own, at any system call and for the
+   price of a stack scan -- where an import record's `from` says it for
+   nothing, out of the slot's own address, but only of the imports a
+   trace armed. Its gaps: a scan, not an unwind, so dead words of
+   earlier frames come with the call path, and a 32-bit program's
+   frames are above the WOW64 thunk the capture is taken at.
+
+   The screen's half of it is a hook: `hook=window=shot` takes a
+   screendump of the desktop as each top-level window becomes visible,
+   a second or two later as well if asked (`+<secs>` leaves two
+   pictures, the instant and the second, a window that dies inside the
+   wait being in the first alone), of the windows whose
+   program or title holds a text if asked (`/text`), four times by
+   default. The kernel writes the request to the log as the window goes
+   up and xtask takes the picture -- the kernel knows the moment and
+   cannot encode a PNG, the host can and cannot know the moment, and a
+   serial-log line only works as a trigger when the line is known in
+   advance, which the first window of a run is and the splash that
+   follows it is not (`kernel/src/nt/hooks.rs`, scenarios `hook_test`
+   and `hook_match_test`, OBSERVABILITY "Hooks"). What is left of it:
+   one event (a window becoming visible) and one action (a picture of
+   the whole screen).
+
+   An exception a program swallows is a gap too, and used to be a
+   silent one: a top-level filter that returns
+   EXCEPTION_CONTINUE_EXECUTION has ntdll withdraw the note the kernel
+   keeps, no crash report is ever written and ntdll's own ledger row
+   sits on its death path, so nothing in the run said an exception had
+   happened -- Office's shared code swallows them. The withdrawal is
+   where it can be said, so it says it: a line naming the code, the
+   thread, the address as module+offset and what was read or written,
+   and a ledger row beside it (`nt::crashreport::continued`, scenarios
+   `crash_continued` and `crash_continued_other` and their ARM64 twins,
+   OBSERVABILITY "Crash reports"). A thread keeps its own notes, made
+   the first time it takes an exception (a note is large and most
+   threads never take one), so a withdrawal has only its own note to
+   reach and two threads' exceptions do not write over one another: the
+   report is written from the notes of the thread whose exception ends
+   the process, moved into the process as it is ended, and another
+   thread's unhandled exception gets a line of its own saying the report
+   is not written from it, carrying the same clause the withdrawal does
+   -- what the parameters describe (the verb and address of an access
+   violation, the type a C++ throw held, the DLL and the function or
+   ordinal a delay load wanted) and where it happened -- because the
+   code and its name alone leave a reader of the second line looking
+   for nothing in particular (scenarios `crash_unhandled_both` and
+   `crash_delay`). What the parameters mean is decoded in one place for
+   both ABIs (`nt::crashreport::decode_params`), so an ARM64 note says
+   as much as an x64 one. The process's own
+   slots are what is left for the kernel's own context and for a thread
+   whose notes could not be allocated, where one slot serves every
+   thread and a second exception does write over the first -- which it
+   says.
+
+   What this is for: every program whose compatibility is worked on
+   next runs into the same wall Word did, and the answer should not be
+   another round of records typed by hand. Its gaps when done: the
+   32-bit DLLs (WOW64) are not generated for yet, and a slot's
+   arguments are recorded by value, not followed.
+4. OT4: the ETW bridge (EventRegister/EventWrite, TraceLogging) turning
    what Windows programs emit into OTel logs and spans; later the same
    for LX.
-4. OT5: the in-guest OTLP exporter for servers, controlled from the
+
+   The session side is done (advapi32's `trace.rs`, ARCHITECTURE
+   "advapi32"): StartTraceW, EnableTraceEx2 and ControlTraceW give a
+   program the private in-process session it can start without rights,
+   the provider side consults it, and an event in reach is kept in the
+   session's buffers with its provider, descriptor and payload. That is
+   what makes a program build its events at all -- TraceLogging builds
+   no payload for a provider no session enabled -- so until it existed
+   there was nothing for a bridge to read. The whole enablement
+   contract was measured on the pinned build as a standard user and is
+   checked on both systems by `user/etw_test` (scenario `etw_test`,
+   `ci-passing.txt`).
+
+   Nothing on a program's write path waits: both read paths are
+   lock-free and the two `GalaEtw` calls are made with no lock held,
+   because Office suspends its own threads while the process traces
+   and a lock there is one a stopped thread can be holding -- which
+   is where Word's main thread sat. `user/etwlock_test` is that shape
+   as a test (scenarios `etwlock_test` and `etwlock_armed`;
+   ARCHITECTURE "ETW, what a write may not wait for" for the
+   invariants it rests on and for the one cost taken, a session's
+   buffer that is never freed).
+
+   A run can also ask for a session itself, without the program asking
+   for one: `etw=<provider or name>[:<level>[:<keyword>[:<n>]]]`
+   (nt::etw, OBSERVABILITY "A session gala starts"). advapi32 asks the
+   kernel once, at a program's first EventRegister, and makes that
+   session's enable there, so a provider learns of it in the callback it
+   would learn of any session in; each event in reach goes to the kernel
+   as it is written and leaves an `etw:` line. Scenarios `etwarm_test`
+   (nothing armed, so the program's own answers, which are real
+   Windows'), `etw_armed` and `etw_armed_all`.
+
+   The session is spent on the program the run is about:
+   `etw_from=<text>` gives it only to a process whose name has the text
+   in it, in either case, and the filter is in the ask, so a process the
+   run is not about is told nobody is listening and builds no payload.
+   Measured, not supposed -- an `office_word` run armed for every
+   provider gave 1834 of its 2048 lines to OfficeClickToRun.exe, the
+   service Word starts and nobody was reading, and Word's own providers
+   registered ten seconds after the budget was gone. Scenarios
+   `etw_from` and `etw_from_elsewhere`.
+
+   The decoder is done (`kernel/src/nt/etw/tracelogging.rs`, host unit
+   tests): a line carries the event's own name and every field with the
+   name the program gave it, read out of the provider metadata (type 2)
+   and the event metadata (type 1) that `TraceLoggingProvider.h` builds
+   beside each event. Every in-type and out-type that header declares
+   is read, nested structs and both kinds of array among them; a line
+   that cannot go on says where it stopped and why, and tells an event
+   cut to fit gala's record from one whose description does not read.
+   An event whose metadata is not TraceLogging's -- a manifest
+   provider's, whose field names are in no part of it -- leaves the
+   line it can: its size, which of the two it was, and the strings its
+   bytes carried (`kernel/src/nt/etw/strings.rs`, host unit tests),
+   which is what a payload's message, path or reason is and all there
+   is to read of one without its manifest. Scenarios `etwfields_test`
+   (the program's own account of every field shape it wrote, which is
+   real Windows') and `etwfields_armed` (those same events decoded);
+   `etwraw_test` and `etwraw_armed` are the manifest provider's four
+   events and the strings read out of them, the longest one cut, the
+   seventh counted, and a payload of numbers said to hold none.
+
+   Next: OTel, the decoded events as logs and spans, by the mapping
+   OT5 uses for everything else.
+
+   Why this order: a Word startup registers 20 providers and writes
+   not one event, so the first thing the bridge needed was the session
+   that makes Word write them -- and the first use of the decoded
+   events is Word's own account of the startup failure the
+   `office_word` scenario reaches.
+5. OT5: the in-guest OTLP exporter for servers, controlled from the
    `gala` CLI (on/off, sampling rules, endpoint), metrics pushed to
    Prometheus' OTLP receiver on the same host (diagnosis, not
    availability; `/metrics` for scraping as an option); later, anomalies against a key's own baseline
@@ -5859,7 +7781,7 @@ among the slowest hand-offs.
    defaults: metrics, failures, ledger, crash reports and the flight
    recorder always on, traces and the profiler on demand
    (OBSERVABILITY "Volume").
-5. OT6: visualization (OBSERVABILITY "Visualization"): the Perfetto
+6. OT6: visualization (OBSERVABILITY "Visualization"): the Perfetto
    export is done (`cargo xtask perfetto`: tracks per thread, IPC
    flows, samples). Next, one way to query a run for every session,
    people's and agents' alike (OBSERVABILITY "Querying a run"):
@@ -6433,9 +8355,9 @@ volume instead).
       prompt, item CP, and the boot menu's command line is sealed, R8).
       With a and b, a downloaded image installs onto a virtual disk in
       QEMU.
-   c. On a laptop: its disk (NVMe, or AHCI: item HW step 1) and its
-      keyboard and touchpad (USB HID: item USB); gala sees only virtio
-      disks today.
+   c. On a laptop: its disk (NVMe, or AHCI: item HW step 1, whose
+      drivers work in QEMU) and its keyboard and touchpad (USB HID:
+      item USB, keyboards and mice working in QEMU).
 5. Beside Windows: the Windows-side tool shrinks C:, the installer uses
    the space; the boot menu offers both.
 
@@ -6493,18 +8415,30 @@ QEMU with `/dev/kvm` and with `whpx`.
 and takes every release from the update feed by itself (R8's updater,
 R9's live update).
 
-**Today**: gala runs in QEMU only (virtio disk, network, GPU and input;
-PS/2 on x86-64). On a machine without PS/2 the input thread says so and
-stops (item USB).
+**Today**: gala runs in QEMU only (virtio network, GPU and input; PS/2
+on x86-64). The disk is virtio-blk, NVMe or AHCI (step 1's drivers,
+tested in QEMU: `disk_test_ahci`, `disk_test_nvme`, their resets,
+`persist_nvme`; not yet on a real machine). USB keyboards and mice
+work through gala's xHCI driver (item USB, `usb_input`; polled, root
+ports at boot), and a USB Ethernet adapter is the network card where
+there is no virtio-net one (`usb_net`); with neither PS/2 nor USB
+input devices the input thread says so and stops.
 
 **Next** (each test first, in QEMU with the same device, then on the
 owner's laptop):
 1. Disks: AHCI (`-device ahci`) and NVMe (`-device nvme`) drivers from
    their published specifications, as disks under gala's file systems
-   and `\\.\PhysicalDrive<n>`.
-2. Input: item USB's device interrupts, xHCI and HID.
-3. A network: a wired USB Ethernet adapter (CDC-ECM/NCM) first, with
-   WF layer 1's DHCP; then Wi-Fi (item WF).
+   and `\\.\PhysicalDrive<n>`. Done in QEMU (ARCHITECTURE "Disk":
+   polled, one request in flight, the first disk found, 512-byte
+   sectors); left: the owner's laptop's disk (its controller's log line
+   is the first check), and what a real disk brings (4Kn formats,
+   interrupts, a second disk).
+2. Input: item USB's xHCI and HID keyboards and mice, done in QEMU;
+   left: its device interrupts, hubs and hot plug, and the owner's
+   laptop's keyboard and touchpad.
+3. A network: a wired USB Ethernet adapter (CDC-ECM/NCM), done in
+   QEMU (`usb_net`); left: WF layer 1's DHCP (the address is still
+   QEMU's static one), a real adapter on the laptop; then Wi-Fi (item WF).
 4. The screen: the firmware's framebuffer (GOP) on x86-64; on ARM
    laptops what their firmware gives.
 5. Power: the lid, the battery's state, the backlight, sleep (ACPI).
@@ -6518,6 +8452,17 @@ owner's laptop):
 Each entry: what, why it matters, the structural fix, the owning item.
 
 ### Stopgaps (to replace)
+
+- **`image_test` embeds the build's `testdll.dll`** (`include_bytes!` of
+  `target/<target>/release/testdll.dll`, for x64 and for ARM64), which
+  WORKFLOW "Reproducible user binaries" forbids of anything under
+  `target/`: the program's bytes then change with that DLL and with
+  whatever an earlier build left there, which is how an exported
+  `user/bin/arm64/image_test.exe` came to differ from a cold build's.
+  The build order carries it for now (`build_arm64_programs` builds the
+  DLLs first, as the x64 pass does), so a cold tree builds and two
+  trees agree. Structural fix: image_test makes its own test DLL, as
+  `bench` does since it embedded kernel32.dll. Item HS.
 
 - **`d3d11_test`'s screen check expects red and blue swapped**
   (`0x336699` reaches the screen as `0x996633`): DXVK asks for a
@@ -6631,7 +8576,34 @@ Each entry: what, why it matters, the structural fix, the owning item.
   the whole kernel. Item R1 (invariants).
 
 ### Defects known, not yet fixed
+- **`arm_lx_gimp`'s key release came about 940 ms late** (open): GTK
+  took the late release for its autorepeat and typed a key twice. A
+  client's input waits while the Wayland server is in a round, so a
+  slow round holds it: the server warns when input waited more than
+  half the autorepeat delay (`wayland: pid N's input waited ...`, event
+  `wayland input late`), naming whether the server was busy and what
+  the round composed. Under TCG on the debug kernel, rounds of about
+  2 million composed pixels ran 0.5 to 1.4 s, nearly all of it lockdep
+  scanning every held-lock slot on each take; the compositor now copies
+  the pixels nothing covers straight from the window
+  (ARCHITECTURE "Compositor and look") and lockdep reads only the locks
+  held (R3), and `lx_gimp` then logged no late input. What is left is
+  to see the warning stay quiet on CI's `arm_lx_gimp`.
 
+- **Three more tables scanned for a free slot**, the pattern the
+  registry's arena no longer has (ARCHITECTURE "Registry"):
+  `fs::ramfs`'s `slot`, `nt::object`'s handle tables and `net::tcp`'s
+  connections all run `nodes.iter().position(Option::is_none)` for every
+  entry they place. None is measured as costly yet and the arithmetic
+  says why: the file tree holds 12 213 nodes after an Office install, so
+  its scans are about 7.5e7 checks against the registry's 9.2e8 -- some
+  75 ms of the 1.1 s that replay takes, inside its own noise -- and the
+  busiest handle table in that run held 153 handles. They are quadratic
+  all the same, in a count no invariant bounds (a program may hold tens
+  of thousands of handles, a file tree may hold a disk's files), and
+  each wants the same free list. The registry's measurement is the
+  argument for doing them before something else grows: 2.1 s to 0.84 s
+  of replay, and a hang watchdog line gone.
 - **`arm_lx_inkscape` stalled once on CI** (1 of 5 runs; 0 of 9
   locally, 4 of them at once beside busy host loops): after glycin
   SIGKILLed its image loader (as it does on every run), Inkscape's main
@@ -6642,6 +8614,72 @@ Each entry: what, why it matters, the structural fix, the owning item.
   wakeup. The state dump now lists each Linux process's children
   (running, zombies) and its wait4/waitid waiters with the pid each
   wants, so the next stall names what the threads waited for.
+- **`arm_lx_xdesktop` hangs on CI** (3 of its runs on one day, none
+  of 8 locally): the X root shows with no twm frame and no xterm; xterm
+  has written a 16-byte request and waits in `ppoll` for the reply,
+  while Xwayland's `epoll_pwait`, both clients' connections in its set
+  (`EPOLLIN|EPOLLET`), never returns until the 300 s limit. Reading
+  `unix::Socket::send` and its wake, epoll's `collect` and
+  `Interest::report`, `poll::wait` and the scheduler's
+  `prepare_wait`/`wake` found no window for a lost wakeup. The state
+  dump now shows every connected unix fd (records and bytes queued each
+  way, the arrivals count) and each epoll entry's readiness and count
+  now beside its `seen`, so the next hang tells a lost wakeup (bytes
+  queued, the count past `seen`) from a request that never reached the
+  socket. A unix socket's EPOLLOUT edge was missing (a peer's read that
+  left room moved no count, so an EPOLLET writer waiting for room slept
+  on; `room` now counts it, epoll_test "EPOLLET|EPOLLOUT on a unix
+  stream socket"), but the hung entries asked for EPOLLIN only, so that
+  is not this hang's explanation.
+- **An inet socket has no EPOLLOUT edges** (open): `socket::arrivals`
+  counts bytes and connections received, not send-buffer room coming
+  back, so an EPOLLET writer on a full TCP socket is not woken again;
+  the unix socket's `room` count is the shape of the fix, with an
+  epoll_test case on a loopback TCP pair first.
+- **`arm_lx_gimp` failed its screen check once on CI** (shard 5; not a
+  timeout, and a watchdog report from before a finished Linux call
+  counted as progress, OBSERVABILITY "Hang watchdog"): the line named `thread 4294967304 (sh)`, which is
+  `0x1_0000_0008`, scheduler slot 8 generation 1, which the thread dump
+  gives as `pid 20 tid 24 (gimp-3.2)` -- the scheduler's name is the
+  shell's because an `execve` does not rename the thread. The flight
+  ring held that `execve` at 3.357 s and nothing until the watchdog's
+  mark at 23.368 s, an `execve` jumping to the new image and recording
+  no `syscall-done`, so gimp's loading of its libraries looked like a
+  thread making no progress. At 62 s the thread dump had gimp in user
+  mode (rip `0x7ffffdb211f0`), alive and running when the check gave
+  up: what is left is slowness on a loaded host, not a hang. Reading it
+  cost two wrong turns, both of them the instruments': the log's
+  addresses were symbolized against the x86-64 kernel (fixed,
+  OBSERVABILITY "Symbolized backtraces") and a Linux thread's dump
+  naming no system call (fixed: the dump names the Linux call, its
+  arguments and how long the thread has been in it, OBSERVABILITY
+  "State dump").
+- **Input waits behind a commit's composition** (open; `arm_lx_gimp`'s
+  step 8): the Wayland server takes a client's input after the round's
+  requests are dispatched (`Connection::pump`), and a commit composes
+  the window's damage on that thread. With the guest slowed by a loaded
+  host, a round holding GIMP's full-window commit took 1.3 s; the key
+  release behind it reached GIMP after its client-side repeat's 500 ms
+  (`repeat_info`), so the typed search said "invvvv..." and Invert never
+  ran (statedump: `taken after 1188 ms`; every late key taken in one
+  round). Composition now skips what lies under an opaque window
+  (ARCHITECTURE "Invariants and limits": a full window 5x cheaper),
+  which makes such a round rare but does not bound it: a press and its
+  release are still as far apart as one round, however long. The cure
+  is input that does not queue behind drawing: taking it between a
+  round's requests, or composing off the server's thread.
+- **A starved vCPU cannot be told from one with interrupts off**
+  (open): the hang watchdog's CPU report (`watchdog: CPU N has taken no
+  timer interrupt for 5 s`) is the one of its two that cannot fail a
+  run. Both now count the guest's own timer ticks rather than the TSC,
+  which settles a pause of the whole machine (`virtio_gpu_reset`
+  reported a CPU stuck over a pause of QEMU's own) and every thread
+  report; what is left is one vCPU the host does not run while its
+  sibling does, which takes no timer interrupt for exactly the reason a
+  CPU spinning with interrupts off does not. The guest would have to be
+  told how much host time it was given -- KVM's steal-time page, which
+  gala does not read -- and then the report could fail a run like the
+  thread's (OBSERVABILITY "Hang watchdog", `xtask::WATCHDOG_REPORT`).
 - **A lock can be marked held by a thread that is not running**
   (`sync::lockdep`): a held-lock slot belongs to the CPU and carries the
   thread that took it, and `none_held_at_switch` panics if a thread

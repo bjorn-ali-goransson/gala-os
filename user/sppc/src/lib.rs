@@ -16,7 +16,8 @@
 //!   EUL's private half, takes that of another license of its SKU).
 //! - no product keys: SLInstallProofOfPurchase refuses every key, since
 //!   gala does not decode product keys against a license's key
-//!   configuration (recorded; ROADMAP OF).
+//!   configuration, and no key has an identifier for SLGetPKeyId
+//!   (recorded; ROADMAP OF).
 //!
 //! Limits: XrML signatures are not verified (a license made by anyone is
 //! taken, where Windows refuses it); a license file's identifier is a
@@ -24,7 +25,30 @@
 //! what Windows derives it from is not measured); no right is ever
 //! consumed, so no SKU is licensed: SLConsumeRight is
 //! SL_E_RIGHT_NOT_GRANTED, the status of every SKU unlicensed (reason
-//! SL_E_PKEY_NOT_INSTALLED) and no policy has a value.
+//! SL_E_PKEY_NOT_INSTALLED) and no policy can be read
+//! (SLGetPolicyInformation and its DWORD form SL_E_RIGHT_NOT_GRANTED,
+//! which is what Windows answers on a handle that consumed no right --
+//! measured). Nothing is persisted for the fast policy path either, so
+//! SLLoadApplicationPolicies answers SL_E_APPLICATION_POLICIES_MISSING
+//! and hands out no context, leaving SLGetApplicationPolicy and
+//! SLUnloadApplicationPolicies at SL_E_APPLICATION_POLICIES_NOT_LOADED.
+//! No plugin can be registered either -- there is no service to
+//! register one with -- so SLRegisterPlugin and SLUnregisterPlugin
+//! refuse every caller with SL_E_LUA_ACCESSDENIED, the answer Windows
+//! gives the standard user Office's licensing runs as. Offline
+//! activation reaches the store and stops there:
+//! SLGenerateOfflineInstallationId and SLDepositOfflineConfirmationId
+//! (with their Ex forms) answer a SKU the store does not hold what
+//! Windows answers, and one it holds SL_E_PKEY_NOT_INSTALLED, there
+//! being no product key to make an installation id from or deposit a
+//! confirmation against.
+//!
+//! A handle no SLOpen gave -- never opened, or closed -- is
+//! RPC_NT_SS_CONTEXT_MISMATCH from every call that takes one, never
+//! E_INVALIDARG, which is a NULL handle or a NULL required argument;
+//! the arguments are looked at first. Windows' handles are RPC context
+//! handles, so that is what its sppc.dll answers (measured for every
+//! call gala exports), and Office's licensing reads the two apart.
 //!
 //! Observability: every call is recorded in the ledger as
 //! `sppc.dll!<function>(<case>)`, "other", with the HRESULT returned as
@@ -129,9 +153,21 @@ const E_INVALID_DATA: i32 = 0x8007_000d_u32 as i32;
 const SL_E_LICENSE_FILE_NOT_INSTALLED: i32 = 0xc004_f011_u32 as i32;
 const SL_E_VALUE_NOT_FOUND: i32 = 0xc004_f012_u32 as i32;
 const SL_E_RIGHT_NOT_GRANTED: i32 = 0xc004_f013_u32 as i32;
+const SL_E_APPLICATION_POLICIES_MISSING: i32 = 0xc004_f072_u32 as i32;
+const SL_E_APPLICATION_POLICIES_NOT_LOADED: i32 = 0xc004_f073_u32 as i32;
 const SL_E_PKEY_NOT_INSTALLED: i32 = 0xc004_f014_u32 as i32;
 const SL_E_INVALID_PRODUCT_KEY: i32 = 0xc004_f050_u32 as i32;
-const SL_E_PRODUCT_SKU_NOT_INSTALLED: i32 = 0xc004_f069_u32 as i32;
+/// SL_E_PRODUCT_SKU_NOT_INSTALLED (slerror.h): the store holds no such
+/// SKU. 0xC004F069, which gala answered before this was measured, is
+/// that header's SL_E_MISMATCHED_PRODUCT_SKU -- another answer
+/// entirely, and one no caller here means.
+const SL_E_PRODUCT_SKU_NOT_INSTALLED: i32 = 0xc004_f015_u32 as i32;
+/// SL_E_LUA_ACCESSDENIED (slerror.h): the caller is not elevated.
+const SL_E_LUA_ACCESSDENIED: i32 = 0xc004_f025_u32 as i32;
+/// RPC_NT_SS_CONTEXT_MISMATCH (ntstatus.h): what Windows' sppc.dll
+/// answers for a handle its service never handed out, since its
+/// handles are RPC context handles.
+const RPC_NT_SS_CONTEXT_MISMATCH: i32 = 0xc003_0005_u32 as i32;
 
 /// SLIDTYPE.
 const SL_ID_APPLICATION: u32 = 0;
@@ -218,6 +254,16 @@ impl Slid {
             out[n + 1] = b"0123456789abcdef"[usize::from(v & 15)];
             n += 2;
         }
+        out
+    }
+
+    /// `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`, lower case and without
+    /// the braces: an identifier as a getter's value, which is how
+    /// Windows answers `licenseId` and `fileId`. The braced spelling
+    /// names a license file and a ledger row.
+    fn format_value(&self) -> [u8; 36] {
+        let mut out = [0u8; 36];
+        out.copy_from_slice(&self.format()[1..37]);
         out
     }
 
@@ -493,6 +539,23 @@ fn valid(h: usize) -> bool {
     h != 0 && h.is_multiple_of(8) && unsafe { *(h as *const u64) } == HANDLE_TAG
 }
 
+/// What a call answers for a handle that is not one, once its other
+/// arguments have been looked at: a NULL handle is an invalid argument,
+/// and a handle no SLOpen gave (never opened, or closed) is
+/// RPC_NT_SS_CONTEXT_MISMATCH -- Windows' handles being RPC context
+/// handles kept by sppsvc. Measured on Windows' own sppc.dll (build
+/// 26100) for every call gala exports that takes one; `None` means the
+/// handle is ours and the call goes on.
+fn bad_handle(f: &str, handle: usize) -> Option<i32> {
+    if handle == 0 {
+        return Some(record(f, "invalid argument", E_INVALIDARG));
+    }
+    if !valid(handle) {
+        return Some(record(f, "not a handle", RPC_NT_SS_CONTEXT_MISMATCH));
+    }
+    None
+}
+
 /// SLOpen(*phSLC): a handle to the store.
 #[unsafe(no_mangle)]
 pub extern "system" fn SLOpen(handle: *mut usize) -> i32 {
@@ -515,8 +578,8 @@ pub extern "system" fn SLOpen(handle: *mut usize) -> i32 {
 /// SLClose(hSLC).
 #[unsafe(no_mangle)]
 pub extern "system" fn SLClose(handle: usize) -> i32 {
-    if !valid(handle) {
-        return record("SLClose", "not a handle", E_INVALIDARG);
+    if let Some(hr) = bad_handle("SLClose", handle) {
+        return hr;
     }
     // SAFETY: our block, untagged before it goes.
     unsafe {
@@ -535,8 +598,11 @@ pub extern "system" fn SLInstallLicense(
     file_id: *mut Slid,
 ) -> i32 {
     const F: &str = "SLInstallLicense";
-    if !valid(handle) || blob.is_null() || size == 0 || file_id.is_null() {
+    if blob.is_null() || size == 0 || file_id.is_null() {
         return record(F, "invalid argument", E_INVALIDARG);
+    }
+    if let Some(hr) = bad_handle(F, handle) {
+        return hr;
     }
     if size as usize > MAX_LICENSE {
         return record(F, "too large", E_INVALID_DATA);
@@ -562,8 +628,11 @@ pub extern "system" fn SLInstallLicense(
 #[unsafe(no_mangle)]
 pub extern "system" fn SLUninstallLicense(handle: usize, file_id: *const Slid) -> i32 {
     const F: &str = "SLUninstallLicense";
-    if !valid(handle) || file_id.is_null() {
+    if file_id.is_null() {
         return record(F, "invalid argument", E_INVALIDARG);
+    }
+    if let Some(hr) = bad_handle(F, handle) {
+        return hr;
     }
     // SAFETY: the caller's identifier.
     let path = license_path(unsafe { &*file_id });
@@ -624,8 +693,11 @@ pub extern "system" fn SLGetSLIDList(
     }
     let case = core::str::from_utf8(&case[..n]).unwrap_or("?");
     let all = matches!(query_type, SL_ID_ALL_LICENSES | SL_ID_ALL_LICENSE_FILES);
-    if !valid(handle) || count.is_null() || ids.is_null() || (!all && query.is_null()) {
+    if count.is_null() || ids.is_null() || (!all && query.is_null()) {
         return record(F, case, E_INVALIDARG);
+    }
+    if let Some(hr) = bad_handle(F, handle) {
+        return hr;
     }
     // SAFETY: the caller's outputs.
     unsafe {
@@ -695,8 +767,11 @@ pub extern "system" fn SLGetLicenseInformation(
     let Some(name) = from_wide(name) else {
         return record(F, "invalid argument", E_INVALIDARG);
     };
-    if !valid(handle) || license.is_null() || size.is_null() || value.is_null() {
+    if license.is_null() || size.is_null() || value.is_null() {
         return record(F, &name, E_INVALIDARG);
+    }
+    if let Some(hr) = bad_handle(F, handle) {
+        return hr;
     }
     // SAFETY: the caller's identifier.
     let id = unsafe { *license };
@@ -706,13 +781,89 @@ pub extern "system" fn SLGetLicenseInformation(
     };
     let text;
     let found = if name.eq_ignore_ascii_case("licenseId") {
-        text = l.id.format();
+        text = l.id.format_value();
         core::str::from_utf8(&text).ok()
     } else if name.eq_ignore_ascii_case("fileId") {
-        text = l.file.format();
+        text = l.file.format_value();
         core::str::from_utf8(&text).ok()
     } else {
         l.info.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)).map(|(_, v)| v.as_str())
+    };
+    match found {
+        Some(v) => {
+            let hr = string_value(v, data_type, size, value);
+            record(F, &name, hr)
+        }
+        None => record(F, &name, SL_E_VALUE_NOT_FOUND),
+    }
+}
+
+/// The license a SKU's information comes from: the SKU's generic public
+/// end-user license (`licenseType` `msft:sl/EUL/GENERIC/PUBLIC`). A SKU
+/// has no values of its own in the store - they are its licenses' - and
+/// that one holds the product metadata Windows answers with, over the
+/// SKU's proof-of-licence, phone, store and private siblings.
+fn sku_license(licenses: &[License], sku: Slid) -> Option<&License> {
+    licenses.iter().find(|l| {
+        l.sku == Some(sku)
+            && l.info.iter().any(|(n, v)| {
+                n.eq_ignore_ascii_case("licenseType")
+                    && v.eq_ignore_ascii_case("msft:sl/EUL/GENERIC/PUBLIC")
+            })
+    })
+}
+
+/// SLGetProductSkuInformation(hSLC, pProductSkuId, pwszValueName,
+/// *peDataType, *pcbValue, **ppbValue): a value of the SKU's generic
+/// public end-user license, as a string. `Name` and `Description` are
+/// that license's `productName` and `productDescription`; any other
+/// name is read as SLGetLicenseInformation reads it, so `licenseId`,
+/// `fileId` and the license's own `tm:infoStr` names answer too. A name
+/// the license has not - `Channel`, `Version`, `LicenseStatus` - is
+/// SL_E_VALUE_NOT_FOUND, as on Windows.
+#[unsafe(no_mangle)]
+pub extern "system" fn SLGetProductSkuInformation(
+    handle: usize,
+    sku: *const Slid,
+    name: *const u16,
+    data_type: *mut u32,
+    size: *mut u32,
+    value: *mut *mut u8,
+) -> i32 {
+    const F: &str = "SLGetProductSkuInformation";
+    let Some(name) = from_wide(name) else {
+        return record(F, "invalid argument", E_INVALIDARG);
+    };
+    if sku.is_null() || size.is_null() || value.is_null() {
+        return record(F, &name, E_INVALIDARG);
+    }
+    if let Some(hr) = bad_handle(F, handle) {
+        return hr;
+    }
+    // SAFETY: the caller's identifier.
+    let id = unsafe { *sku };
+    let licenses = load();
+    let Some(l) = sku_license(&licenses, id) else {
+        return record(F, "SKU not installed", SL_E_VALUE_NOT_FOUND);
+    };
+    // The two names of the SKU's own, under which the license keeps its
+    // product metadata.
+    let wanted = if name.eq_ignore_ascii_case("Name") {
+        "productName"
+    } else if name.eq_ignore_ascii_case("Description") {
+        "productDescription"
+    } else {
+        name.as_str()
+    };
+    let text;
+    let found = if wanted.eq_ignore_ascii_case("licenseId") {
+        text = l.id.format_value();
+        core::str::from_utf8(&text).ok()
+    } else if wanted.eq_ignore_ascii_case("fileId") {
+        text = l.file.format_value();
+        core::str::from_utf8(&text).ok()
+    } else {
+        l.info.iter().find(|(n, _)| n.eq_ignore_ascii_case(wanted)).map(|(_, v)| v.as_str())
     };
     match found {
         Some(v) => {
@@ -758,7 +909,10 @@ fn skus(app: *const Slid, sku: *const Slid) -> Result<Vec<Slid>, i32> {
 /// SLGetLicensingStatusInformation(hSLC, pAppID, pProductSkuId,
 /// pwszRightName, *pnStatusCount, **ppLicensingStatus): each installed
 /// SKU of the application (or the one asked), unlicensed: no product key
-/// is installed.
+/// is installed. The application identifier is required, as it is of
+/// SLConsumeRight -- a NULL one with a SKU is E_INVALIDARG on Windows
+/// (measured), where a NULL SKU is not -- and a SKU the store does not
+/// hold is SL_E_PRODUCT_SKU_NOT_INSTALLED.
 #[unsafe(no_mangle)]
 pub extern "system" fn SLGetLicensingStatusInformation(
     handle: usize,
@@ -769,8 +923,11 @@ pub extern "system" fn SLGetLicensingStatusInformation(
     status: *mut *mut LicensingStatus,
 ) -> i32 {
     const F: &str = "SLGetLicensingStatusInformation";
-    if !valid(handle) || (app.is_null() && sku.is_null()) || count.is_null() || status.is_null() {
+    if app.is_null() || count.is_null() || status.is_null() {
         return record(F, "invalid argument", E_INVALIDARG);
+    }
+    if let Some(hr) = bad_handle(F, handle) {
+        return hr;
     }
     let found = match skus(app, sku) {
         Ok(s) => s,
@@ -810,13 +967,190 @@ pub extern "system" fn SLConsumeRight(
     _reserved: usize,
 ) -> i32 {
     const F: &str = "SLConsumeRight";
-    if !valid(handle) || app.is_null() {
+    if app.is_null() {
         return record(F, "invalid argument", E_INVALIDARG);
+    }
+    if let Some(hr) = bad_handle(F, handle) {
+        return hr;
     }
     match skus(app, sku) {
         Ok(_) => record(F, "no product key", SL_E_RIGHT_NOT_GRANTED),
         Err(hr) => record(F, "no SKU", hr),
     }
+}
+
+/// What SLGenerateOfflineInstallationId and its Ex form answer. The two
+/// ask for the Installation ID a telephone or web activation is done
+/// with, which Windows derives from the configuration of an installed
+/// product key; gala installs none (SLInstallProofOfPurchase refuses
+/// every key), so there is nothing to derive one from.
+///
+/// Measured on Windows' own sppc.dll (build 26100), with the shapes the
+/// public SDK header slpublic.h declares:
+///
+/// - a NULL SKU or a NULL output is E_INVALIDARG, and no failure
+///   touches the output: a sentinel written into it is still there
+///   afterwards;
+/// - a SKU the store does not hold is SL_E_VALUE_NOT_FOUND -- neither
+///   the SL_E_PKEY_NOT_INSTALLED Microsoft's documentation names, nor
+///   the SL_E_PRODUCT_SKU_NOT_INSTALLED the deposit sibling answers for
+///   that same SKU;
+/// - the Ex form refuses every activation info that is not NULL with
+///   E_INVALIDARG -- a default header, a well-formed
+///   SL_AD_ACTIVATION_INFO, a wrong cbSize and zeroed bytes alike --
+///   this machine belonging to no Active Directory with an activation
+///   object; what it answers where one is configured is not measured,
+///   and gala refuses the same way.
+///
+/// For a SKU the store does hold, gala answers SL_E_PKEY_NOT_INSTALLED,
+/// what its empty product key store answers everywhere else (the
+/// licensing status' reason, SLGetPKeyId,
+/// SLGetInstalledProductKeyIds). Windows' answer there is not measured:
+/// asking it about an installed SKU would make an Installation ID out
+/// of this machine's product key.
+fn offline_installation_id(
+    f: &str,
+    handle: usize,
+    sku: *const Slid,
+    activation: *const u8,
+    out: *mut *mut u16,
+) -> i32 {
+    if sku.is_null() || out.is_null() || !activation.is_null() {
+        return record(f, "invalid argument", E_INVALIDARG);
+    }
+    if let Some(hr) = bad_handle(f, handle) {
+        return hr;
+    }
+    let licenses = load();
+    // SAFETY: the caller's identifier (checked non-NULL).
+    if sku_license(&licenses, unsafe { *sku }).is_none() {
+        return record(f, "SKU not installed", SL_E_VALUE_NOT_FOUND);
+    }
+    record(f, "no product key", SL_E_PKEY_NOT_INSTALLED)
+}
+
+/// SLGenerateOfflineInstallationId(hSLC, pProductSkuId,
+/// **ppwszInstallationId): see `offline_installation_id`. This name
+/// missing is where Word stopped once the plugin registration was
+/// there, its licensing reaching it through the same delay load
+/// (ROADMAP OF).
+#[unsafe(no_mangle)]
+pub extern "system" fn SLGenerateOfflineInstallationId(
+    handle: usize,
+    sku: *const Slid,
+    out: *mut *mut u16,
+) -> i32 {
+    const F: &str = "SLGenerateOfflineInstallationId";
+    offline_installation_id(F, handle, sku, core::ptr::null(), out)
+}
+
+/// SLGenerateOfflineInstallationIdEx(hSLC, pProductSkuId,
+/// pActivationInfo, **ppwszInstallationId): the same, for an Active
+/// Directory activation object.
+#[unsafe(no_mangle)]
+pub extern "system" fn SLGenerateOfflineInstallationIdEx(
+    handle: usize,
+    sku: *const Slid,
+    activation: *const u8,
+    out: *mut *mut u16,
+) -> i32 {
+    const F: &str = "SLGenerateOfflineInstallationIdEx";
+    offline_installation_id(F, handle, sku, activation, out)
+}
+
+/// What SLDepositOfflineConfirmationId and its Ex form answer. The two
+/// hand back the Confirmation ID an activation answered with, against
+/// the Installation ID it was asked for; gala issues no installation
+/// id, so there is nothing for a confirmation to belong to.
+///
+/// Measured as its sibling was:
+///
+/// - a NULL SKU, installation id or confirmation id is E_INVALIDARG;
+/// - a SKU the store does not hold is SL_E_PRODUCT_SKU_NOT_INSTALLED,
+///   and that is answered before either string is read: two empty
+///   strings are answered the same;
+/// - the Ex form refuses every activation info that is not NULL with
+///   E_INVALIDARG, as its sibling does.
+///
+/// For a SKU the store does hold, gala answers SL_E_PKEY_NOT_INSTALLED:
+/// a confirmation belongs to an installed product key and there is
+/// none. Not one of the SL_E_CIDIID_* codes -- gala does not read the
+/// strings at all, and will not claim it checked their digits.
+fn deposit_confirmation_id(
+    f: &str,
+    handle: usize,
+    sku: *const Slid,
+    activation: *const u8,
+    installation: *const u16,
+    confirmation: *const u16,
+) -> i32 {
+    if sku.is_null() || installation.is_null() || confirmation.is_null() || !activation.is_null() {
+        return record(f, "invalid argument", E_INVALIDARG);
+    }
+    if let Some(hr) = bad_handle(f, handle) {
+        return hr;
+    }
+    let licenses = load();
+    // SAFETY: the caller's identifier (checked non-NULL).
+    if sku_license(&licenses, unsafe { *sku }).is_none() {
+        return record(f, "SKU not installed", SL_E_PRODUCT_SKU_NOT_INSTALLED);
+    }
+    record(f, "no product key", SL_E_PKEY_NOT_INSTALLED)
+}
+
+/// SLDepositOfflineConfirmationId(hSLC, pProductSkuId,
+/// pwszInstallationId, pwszConfirmationId): see
+/// `deposit_confirmation_id`.
+#[unsafe(no_mangle)]
+pub extern "system" fn SLDepositOfflineConfirmationId(
+    handle: usize,
+    sku: *const Slid,
+    installation: *const u16,
+    confirmation: *const u16,
+) -> i32 {
+    const F: &str = "SLDepositOfflineConfirmationId";
+    deposit_confirmation_id(F, handle, sku, core::ptr::null(), installation, confirmation)
+}
+
+/// SLDepositOfflineConfirmationIdEx(hSLC, pProductSkuId,
+/// pActivationInfo, pwszInstallationId, pwszConfirmationId): the same,
+/// for an Active Directory activation object.
+#[unsafe(no_mangle)]
+pub extern "system" fn SLDepositOfflineConfirmationIdEx(
+    handle: usize,
+    sku: *const Slid,
+    activation: *const u8,
+    installation: *const u16,
+    confirmation: *const u16,
+) -> i32 {
+    const F: &str = "SLDepositOfflineConfirmationIdEx";
+    deposit_confirmation_id(F, handle, sku, activation, installation, confirmation)
+}
+
+/// SLGetPolicyInformation(hSLC, pwszValueName, *peDataType, *pcbValue,
+/// **ppbValue): policies come with a consumed right, and none is. The
+/// data type is optional and the value name is never looked at: the
+/// right is answered first (measured on Windows, where the DWORD
+/// sibling refuses a NULL name and this one does not).
+#[unsafe(no_mangle)]
+pub extern "system" fn SLGetPolicyInformation(
+    handle: usize,
+    name: *const u16,
+    _data_type: *mut u32,
+    size: *mut u32,
+    value: *mut *mut u8,
+) -> i32 {
+    const F: &str = "SLGetPolicyInformation";
+    let Some(name) = from_wide(name) else {
+        return record(F, "invalid argument", E_INVALIDARG);
+    };
+    if size.is_null() || value.is_null() {
+        return record(F, &name, E_INVALIDARG);
+    }
+    if let Some(hr) = bad_handle(F, handle) {
+        return hr;
+    }
+    record(F, &name, SL_E_RIGHT_NOT_GRANTED)
 }
 
 /// SLGetPolicyInformationDWORD(hSLC, pwszValueName, *pdwValue): policies
@@ -831,10 +1165,13 @@ pub extern "system" fn SLGetPolicyInformationDWORD(
     let Some(name) = from_wide(name) else {
         return record(F, "invalid argument", E_INVALIDARG);
     };
-    if !valid(handle) || value.is_null() {
+    if value.is_null() {
         return record(F, &name, E_INVALIDARG);
     }
-    record(F, &name, SL_E_VALUE_NOT_FOUND)
+    if let Some(hr) = bad_handle(F, handle) {
+        return hr;
+    }
+    record(F, &name, SL_E_RIGHT_NOT_GRANTED)
 }
 
 /// SLPersistApplicationPolicies(pApplicationId, pProductSkuId, dwFlags):
@@ -850,6 +1187,58 @@ pub extern "system" fn SLPersistApplicationPolicies(
         return record(F, "invalid argument", E_INVALIDARG);
     }
     record(F, "nothing consumed", S_OK)
+}
+
+/// SLLoadApplicationPolicies(pApplicationId, pProductSkuId, dwFlags,
+/// *phPolicyContext): SLPersistApplicationPolicies keeps nothing, so
+/// there is nothing to load and no context is handed out (measured on
+/// Windows, where an application that has persisted no policies answers
+/// SL_E_APPLICATION_POLICIES_MISSING and leaves the context alone).
+#[unsafe(no_mangle)]
+pub extern "system" fn SLLoadApplicationPolicies(
+    app: *const Slid,
+    _sku: *const Slid,
+    _flags: u32,
+    context: *mut usize,
+) -> i32 {
+    const F: &str = "SLLoadApplicationPolicies";
+    if app.is_null() || context.is_null() {
+        return record(F, "invalid argument", E_INVALIDARG);
+    }
+    record(F, "nothing persisted", SL_E_APPLICATION_POLICIES_MISSING)
+}
+
+/// SLGetApplicationPolicy(hPolicyContext, pwszValueName, *peDataType,
+/// *pcbValue, **ppbValue): no context is ever loaded, so none is found.
+/// The arguments are checked before the context is looked up (measured
+/// on Windows: a NULL context, value name or required output is
+/// E_INVALIDARG even for a context that does not exist, while the data
+/// type stays optional).
+#[unsafe(no_mangle)]
+pub extern "system" fn SLGetApplicationPolicy(
+    context: usize,
+    name: *const u16,
+    _data_type: *mut u32,
+    size: *mut u32,
+    value: *mut *mut u8,
+) -> i32 {
+    const F: &str = "SLGetApplicationPolicy";
+    if context == 0 || name.is_null() || size.is_null() || value.is_null() {
+        return record(F, "invalid argument", E_INVALIDARG);
+    }
+    let name = from_wide(name).unwrap_or_default();
+    record(F, &name, SL_E_APPLICATION_POLICIES_NOT_LOADED)
+}
+
+/// SLUnloadApplicationPolicies(hPolicyContext, dwFlags): releases what
+/// SLLoadApplicationPolicies never handed out.
+#[unsafe(no_mangle)]
+pub extern "system" fn SLUnloadApplicationPolicies(context: usize, _flags: u32) -> i32 {
+    const F: &str = "SLUnloadApplicationPolicies";
+    if context == 0 {
+        return record(F, "invalid argument", E_INVALIDARG);
+    }
+    record(F, "no context loaded", SL_E_APPLICATION_POLICIES_NOT_LOADED)
 }
 
 /// SLPersistRTSPayloadOverride: not documented (its arguments unknown).
@@ -871,20 +1260,53 @@ pub extern "system" fn SLInstallProofOfPurchase(
     pkey: *mut Slid,
 ) -> i32 {
     const F: &str = "SLInstallProofOfPurchase";
-    if !valid(handle) || algorithm.is_null() || key.is_null() || pkey.is_null() {
+    if algorithm.is_null() || key.is_null() || pkey.is_null() {
         return record(F, "invalid argument", E_INVALIDARG);
+    }
+    if let Some(hr) = bad_handle(F, handle) {
+        return hr;
     }
     let algorithm = from_wide(algorithm).unwrap_or_default();
     let _ = record(F, &algorithm, 0);
     record(F, "product keys not decoded", SL_E_INVALID_PRODUCT_KEY)
 }
 
+/// SLGetPKeyId(hSLC, pwszPKeyAlgorithm, pwszPKeyString,
+/// cbPKeySpecificData, pbPKeySpecificData, *pPKeyId): the identifier of
+/// an installed product key, of which there is none. Windows answers
+/// SL_E_PKEY_NOT_INSTALLED for an algorithm whose store holds no key
+/// (measured, ARCHITECTURE "sppc"); the algorithm asked for is the
+/// case recorded, since which one a program uses is what the ledger is
+/// read for.
+#[unsafe(no_mangle)]
+pub extern "system" fn SLGetPKeyId(
+    handle: usize,
+    algorithm: *const u16,
+    key: *const u16,
+    _size: u32,
+    _data: *const u8,
+    pkey: *mut Slid,
+) -> i32 {
+    const F: &str = "SLGetPKeyId";
+    if algorithm.is_null() || key.is_null() || pkey.is_null() {
+        return record(F, "invalid argument", E_INVALIDARG);
+    }
+    if let Some(hr) = bad_handle(F, handle) {
+        return hr;
+    }
+    let algorithm = from_wide(algorithm).unwrap_or_default();
+    record(F, &algorithm, SL_E_PKEY_NOT_INSTALLED)
+}
+
 /// SLUninstallProofOfPurchase(hSLC, pPKeyId): none is installed.
 #[unsafe(no_mangle)]
 pub extern "system" fn SLUninstallProofOfPurchase(handle: usize, pkey: *const Slid) -> i32 {
     const F: &str = "SLUninstallProofOfPurchase";
-    if !valid(handle) || pkey.is_null() {
+    if pkey.is_null() {
         return record(F, "invalid argument", E_INVALIDARG);
+    }
+    if let Some(hr) = bad_handle(F, handle) {
+        return hr;
     }
     record(F, "not installed", SL_E_PKEY_NOT_INSTALLED)
 }
@@ -899,8 +1321,11 @@ pub extern "system" fn SLGetInstalledProductKeyIds(
     ids: *mut *mut Slid,
 ) -> i32 {
     const F: &str = "SLGetInstalledProductKeyIds";
-    if !valid(handle) || count.is_null() || ids.is_null() {
+    if count.is_null() || ids.is_null() {
         return record(F, "invalid argument", E_INVALIDARG);
+    }
+    if let Some(hr) = bad_handle(F, handle) {
+        return hr;
     }
     // SAFETY: the caller's outputs.
     unsafe {
@@ -923,10 +1348,66 @@ pub extern "system" fn SLGetPKeyInformation(
 ) -> i32 {
     const F: &str = "SLGetPKeyInformation";
     let name = from_wide(name).unwrap_or_default();
-    if !valid(handle) || pkey.is_null() || size.is_null() || value.is_null() {
+    if pkey.is_null() || size.is_null() || value.is_null() {
         return record(F, &name, E_INVALIDARG);
     }
+    if let Some(hr) = bad_handle(F, handle) {
+        return hr;
+    }
     record(F, &name, SL_E_PKEY_NOT_INSTALLED)
+}
+
+/// SLRegisterPlugin(hSLC, <a pointer>, <a pointer>): the plugin
+/// registration Office's licensing asks for. No public header declares
+/// it, so what it takes and answers was measured by calling Windows'
+/// own export (build 26100), never by reading its code:
+///
+/// - a NULL handle, or either pointer NULL, is E_INVALIDARG, and the
+///   pointers are looked at before the handle -- a handle that is not
+///   one, with a NULL pointer, is still E_INVALIDARG;
+/// - a handle that is not one (never opened, or closed), with both
+///   pointers, is RPC_NT_SS_CONTEXT_MISMATCH, from the RPC context
+///   handle sppsvc keeps;
+/// - a handle SLOpen gave, with both pointers, is
+///   SL_E_LUA_ACCESSDENIED for a caller that is not elevated, which
+///   Office's licensing is not: that is the answer it sees on Windows;
+/// - nothing past the third argument changes any of it, and what the
+///   second points at is never looked into (an empty string does as
+///   well as a name), so three arguments is what gala takes.
+///
+/// The name missing is what stopped Word: the licensing stack reaches
+/// it through a delay load, a delay load that resolves to nothing is
+/// ERROR_PROC_NOT_FOUND (0x8007007F), and that is the HRESULT
+/// Office.Licensing.FullValidation reported before Word's "Sorry,
+/// something went wrong and Word was unable to start. (6)" (ROADMAP
+/// OF). gala has no Software Protection service for a plugin to be
+/// registered with, so every caller is answered the refusal Windows
+/// gives Office.
+#[unsafe(no_mangle)]
+pub extern "system" fn SLRegisterPlugin(handle: usize, plugin: *const u8, out: *mut u8) -> i32 {
+    const F: &str = "SLRegisterPlugin";
+    if plugin.is_null() || out.is_null() {
+        return record(F, "invalid argument", E_INVALIDARG);
+    }
+    if let Some(hr) = bad_handle(F, handle) {
+        return hr;
+    }
+    record(F, "no plugin is registered", SL_E_LUA_ACCESSDENIED)
+}
+
+/// SLUnregisterPlugin(hSLC, <a pointer>): the other half, measured the
+/// same way and answering the same, with two arguments -- nothing past
+/// the second changes its answer.
+#[unsafe(no_mangle)]
+pub extern "system" fn SLUnregisterPlugin(handle: usize, plugin: *const u8) -> i32 {
+    const F: &str = "SLUnregisterPlugin";
+    if plugin.is_null() {
+        return record(F, "invalid argument", E_INVALIDARG);
+    }
+    if let Some(hr) = bad_handle(F, handle) {
+        return hr;
+    }
+    record(F, "no plugin is registered", SL_E_LUA_ACCESSDENIED)
 }
 
 /// DllMain (the entry point our link flags name).

@@ -18,6 +18,7 @@ extern crate std;
 pub mod arch;
 #[allow(unsafe_code)]
 pub mod boot;
+pub mod calendar;
 pub mod clockcal;
 pub mod clockctl;
 pub mod cmdline;
@@ -63,6 +64,8 @@ pub mod sync;
 pub mod time;
 pub mod trust;
 pub mod unix;
+pub mod usb;
+pub mod virtio_console;
 pub mod wayland;
 
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -188,6 +191,10 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // PCI configuration space (aarch64: the MCFG's ECAM mapped), before
     // the drivers enumerate.
     arch::pci_config::init(&info);
+    // The event stream by DMA when the machine has a virtio console (x86:
+    // its port costs an exit a byte; aarch64 writes a file by semihosting).
+    #[cfg(target_arch = "x86_64")]
+    virtio_console::init();
     disk::init();
     // `display=virtio`: the screen is virtio-gpu (default `fb`: the
     // bootloader's framebuffer); `gputrace` logs every command and
@@ -223,6 +230,9 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
             Err(why) => warn!("smbios: no table kept ({why})"),
         }
     }
+    // Before the desktop (`nt::init`) starts the input thread, which
+    // reads the USB keyboards and mice found here.
+    usb::init();
     nt::init();
     net::init();
     phase(&cmdline, "drivers");
@@ -379,6 +389,112 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     }
     if let Some(text) = cmdline.value("events_match") {
         events::set_syscall_match(text);
+    }
+    // `events_data=<n>`: how much of a value's data a value event
+    // carries, for a record a program writes about itself (the default
+    // peek is 64 bytes; nt::syscalls::registry_calls).
+    if let Some(text) = cmdline.value("events_data") {
+        nt::syscalls::registry_calls::peek_bytes(text);
+    }
+    // `stack_at=<service>[:<n>]`: the calling thread's user stack the
+    // first few times a process reaches that system call (nt::stack_at).
+    if let Some(spec) = cmdline.value("stack_at") {
+        nt::stack_at::arm(spec);
+    }
+    // `stack_from=<text>`: of those, only the calls a module whose name
+    // contains the text is on the stack of (nt::stack_at).
+    if let Some(text) = cmdline.value("stack_from") {
+        nt::stack_at::only_from(text);
+    }
+    // `stack_match=<text>`: of those, only the calls one of whose
+    // arguments points at text containing it (nt::stack_at).
+    if let Some(text) = cmdline.value("stack_match") {
+        nt::stack_at::only_matching(text);
+    }
+    // `stack_words=<n>`: how far up the caller's stack a capture reads,
+    // for a service whose own frame hides the caller (nt::stack_at).
+    if let Some(text) = cmdline.value("stack_words") {
+        nt::stack_at::scan_words(text);
+    }
+    // `hook=<event>[/<text>][:<n>]=<action>[+<secs>]`: what the kernel
+    // does when something happens on the screen, where the host cannot
+    // know in advance that it will (nt::hooks). Written more than once
+    // to arm more than one hook, so it reads every word and not the
+    // last.
+    for spec in cmdline.values("hook") {
+        nt::hooks::arm(spec);
+    }
+    // `trace_from=<dll>!<Interface>::<Method>[:<n>]`: every call a
+    // program makes into one of gala's DLLs, from the first time it
+    // reaches that method (nt::tracecall). Needs `events=call`.
+    if let Some(spec) = cmdline.value("trace_from") {
+        nt::tracecall::set_from(spec);
+    }
+    // `etw_from=<text>`: of the events that session would keep, only
+    // those a process whose name has the text in it wrote. Read before
+    // `etw=`, so the line that says what the session is for says this
+    // too (nt::etw).
+    if let Some(text) = cmdline.value("etw_from") {
+        nt::etw::only_from(text);
+    }
+    // `etw=<provider or name>[:<level>[:<keyword>[:<n>]]]`: the trace
+    // session gala starts on a program's behalf, so that a run reads the
+    // program's own telemetry without the program asking for it
+    // (nt::etw). TraceLogging builds no payload for a provider no
+    // session enabled, so without this a program's providers are
+    // registered and silent.
+    if let Some(spec) = cmdline.value("etw") {
+        nt::etw::set(spec);
+    }
+    // `imports=<program>[!<dll>][:<n>]`: the first call a program makes
+    // through each of its import slots, which is the only way to see a
+    // call into a DLL gala did not write (nt::traceimports). Needs
+    // `events=call`.
+    if let Some(spec) = cmdline.value("imports") {
+        nt::traceimports::set(spec);
+    }
+    // `imports_repeat=<n>`: keep each armed slot armed, so that every
+    // call through it is recorded and not only the first (the stream
+    // becomes a sequence; nt::traceimports). Needs `imports=`.
+    if let Some(spec) = cmdline.value("imports_repeat") {
+        nt::traceimports::set_repeat(spec);
+    }
+    // `imports_answers=<n>`: trap the return of each call through an
+    // armed slot too, so that the stream says what a call answered and
+    // not only what it was handed (nt::traceimports). Needs `imports=`.
+    if let Some(spec) = cmdline.value("imports_answers") {
+        nt::traceimports::set_answers(spec);
+    }
+    if let Some(spec) = cmdline.value("imports_strings") {
+        nt::traceimports::set_strings(spec);
+    }
+    // `imports_bytes=<n>`: write the bytes at every place of a recorded
+    // call that reads as no text as hex, which is the only reading
+    // there is of a structure answered by value (nt::traceimports).
+    // Needs `imports=`.
+    if let Some(spec) = cmdline.value("imports_bytes") {
+        nt::traceimports::set_bytes(spec);
+    }
+    // `imports_except=<text>[,<text>...]`: leave the imports whose
+    // `<dll>!<name>` holds one of the texts unarmed, so that the budget
+    // and the records go to the rest of them (nt::traceimports). Needs
+    // `imports=`.
+    if let Some(spec) = cmdline.value("imports_except") {
+        nt::traceimports::set_except(spec);
+    }
+    // `ledger_except=<text>[,<text>...]`: keep the gaps whose names
+    // hold one of the texts out of the missing-features ledger, so that
+    // its 512 slots go to the rest (nt::ledger). Every dump says how
+    // many records each text kept out.
+    if let Some(spec) = cmdline.value("ledger_except") {
+        nt::ledger::set_except(spec);
+    }
+    // `imports_in=<image>`: arm only the slots in that image -- the
+    // `from` of a record -- which narrows a trace by the module a call
+    // comes *from* where `imports=<program>!<dll>` narrows it by the
+    // one it goes to (nt::traceimports). Needs `imports=`.
+    if let Some(spec) = cmdline.value("imports_in") {
+        nt::traceimports::set_in(spec);
     }
     if let Some(hz) = cmdline.value("sample_hz").and_then(|v| v.parse::<u64>().ok()) {
         time::set_sample_hz(hz);
@@ -568,12 +684,16 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     time::wait_hang_test(cmdline.flag("hangtest"));
 
     nt::ledger::dump();
+    arch::debugcon::flush();
     if events::written() > 0 {
         use core::sync::atomic::Ordering::Relaxed;
         info!(
-            "events: {} written to the debug console; profiler samples: {} asked of another CPU, {} in user mode, {} in the kernel, {} lost (interrupts off too long), {} of the writing of samples (not kept)",
+            "events: {} written: {} through the virtio console, {} writes of the debug console's port (OBSERVABILITY \"What the stream costs\"); profiler samples: {} asked of another CPU, {} not asked (the last NMI not yet taken), {} in user mode, {} in the kernel, {} lost (interrupts off too long), {} of the writing of samples (not kept)",
             events::written(),
+            virtio_console::lines(),
+            arch::debugcon::writes(),
             time::SAMPLES_ASKED.load(Relaxed),
+            time::SAMPLES_UNTAKEN.load(Relaxed),
             time::SAMPLES_USER.load(Relaxed),
             time::SAMPLES_KERNEL.load(Relaxed),
             time::SAMPLES_LOST.load(Relaxed),
@@ -585,6 +705,10 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     #[cfg(not(feature = "hosted"))]
     input::log_stats();
     nt::desktop::log_clock_stats();
+    nt::stack_at::log_stats();
+    nt::tracecall::log_stats();
+    nt::etw::log_stats();
+    nt::traceimports::log_stats();
     info!("nt: {}", nt::stats::Summary);
     if nt::persist::has_area() {
         info!("persist: {}", nt::persist::Summary);
@@ -1505,6 +1629,16 @@ fn joined(a: &str, separator: u8, b: &str) -> Option<alloc::string::String> {
 /// Prints the file at `volume_path` (`\\`-separated, from the volume
 /// root), or every file below that directory, as `dump:` lines naming it
 /// `shown` (the path as `dump=` gave it, `/`-separated).
+/// One line of a file `dump=` prints. Printing megabytes keeps this
+/// thread in the kernel far longer than the watchdog's 20 s while making
+/// progress all along, so every line says so: without it each long run
+/// ended with `thread 0 (boot) has been in the kernel for 20 s`, which is
+/// how a watchdog stops being read.
+fn dump_line(line: core::fmt::Arguments) {
+    info!("dump: {line}");
+    flight::progress(sched::current().as_usize());
+}
+
 fn dump_node(shown: &str, volume_path: &str, depth: u32) {
     let node = match nt::file::lookup(volume_path) {
         Ok(node) => node,
@@ -1579,12 +1713,12 @@ fn dump_node(shown: &str, volume_path: &str, depth: u32) {
                 }
             }
             let text = line.strip_suffix(&[u16::from(b'\r')]).unwrap_or(&line);
-            info!("dump: {}", Wide(text));
+            dump_line(format_args!("{}", Wide(text)));
         }
     } else {
         for line in data.split(|&b| b == b'\n') {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
-            info!("dump: {}", Lossy(line));
+            dump_line(format_args!("{}", Lossy(line)));
         }
     }
     info!("dump: end {shown}");
