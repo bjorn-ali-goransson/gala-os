@@ -5,11 +5,15 @@ Node or a browser tab (ROADMAP WA). The design is ARCHITECTURE "The web
 platform"; this document is the working reference: the commands, the
 files, the JavaScript side and what a failure leaves behind.
 
-Status: milestones 1 and 3 done, 2 under way. The desktop boots, is
-drawn on a canvas and takes the page's pointer, keys and wheel; programs run, their x86-64 code in
-the interpreter (ARCHITECTURE "The x86-64 interpreter"), their files
-from the page's bundle: hello.exe and 95 of gala-um's test programs pass
-as wasm scenarios (`wasm_<program>`).
+Status: milestones 1 and 3 done, 2 and 4 under way. The desktop boots,
+is drawn on a canvas and takes the page's pointer, keys and wheel;
+programs run, their x86-64 code in the interpreter (ARCHITECTURE "The
+x86-64 interpreter"), their files from the page's bundle: hello.exe and
+95 of gala-um's test programs pass as wasm scenarios
+(`wasm_<program>`); GUI programs show their windows on the canvas
+(`wasm_gui_test`: gui_test_headless's screen check) and start from the
+desktop (`wasm_launch`: the start menu's tiles, Win+E: gui_test, File
+Explorer, Task Manager).
 
 ## Commands
 
@@ -18,8 +22,8 @@ as wasm scenarios (`wasm_<program>`).
 | `cargo xtask wasm` | builds the module: `target/wasm/wasm32-unknown-unknown/wasm/gala_wasm.wasm` |
 | `cargo xtask wasm-test [filter]` | builds it and runs `wasm::WASM_SCENARIOS` in Node (`cargo xtask test` runs it too, `--no-wasm` leaves it out) |
 | `cargo xtask wasm-serve [--port N]` | builds it and serves the page on `http://127.0.0.1:8080/` (cross-origin isolated) |
-| `cargo xtask wasm-serve --run=<program>.exe[,...]` | the same with those programs' bundle (`/bundle.bin`); the URL it prints runs them (`run=` in `?cmdline=`) |
-| `cargo xtask wasm-serve --check` | the same in Playwright's Chromium: the desktop drawn, the start menu from the Windows key, closed by a click, and `run=hello.exe` (or `--run=`) ending with status 0; prints the live time, the copy cost, Workers and memory |
+| `cargo xtask wasm-serve --run=<program>.exe[,...]` | the same with those programs in the page's bundle (`/bundle.bin`, always served: the start menu's programs); the URL it prints runs them (`run=` in `?cmdline=`) |
+| `cargo xtask wasm-serve --check` | the same in Playwright's Chromium: the desktop drawn, the start menu from the Windows key, closed by a click, its File Explorer tile starting explorer.exe from the bundle and its window painted, and `run=hello.exe` (or `--run=`) ending with status 0; prints the live time, the window's time, the copy cost, Workers and memory |
 | `node wasm/js/node-run.mjs --bundle=<file> <module> "run=<program>.exe"` | one program in Node (wasm-test's bundles are `target/wasm/<scenario>.bundle.bin`); exits with the program's status (its low byte, 1 when that is 0 and the status is not) |
 
 Needs Node 22 or later (`XTASK_NODE` names another binary) and, for
@@ -112,11 +116,21 @@ count, then per file three fields of a `u32` length and its bytes: the
 directory on C: (`Windows/System32`; empty for C:\), the name, the
 contents (little-endian). xtask's `wasm::bundle` makes it for a
 scenario's `run=` from `um_modules`, the resolution gala-um's runs use
-(a program's DLLs, its data files). The page gives it to the boot
+(a program's DLLs, its data files). The page's bundle (`wasm-serve`,
+and the scenarios of `PAGE_SCENARIOS`) also carries the start menu's
+programs, `PAGE_PROGRAMS`, where its tiles look for them: cmd.exe and
+conhost.exe (Command Prompt), gui_test.exe in C:\gala (Hello window),
+taskmgr.exe (Task Manager) and explorer.exe (File Explorer), with the
+DLLs their import tables name, closed over the DLLs' own
+(`program_dlls`), and those a program loads at run time, listed beside
+it: 17 files, about 4.2 MiB (xtask prints it; the kernel logs `web:
+bundle: N of M files added (K KiB)`). The module itself is 2.8 MiB. The page gives it to the boot
 Worker (`new Gala({ bundle })`); the kernel copies it out with
 `gala_bundle_read` in 16 MiB pieces, adds its files to C: and logs `web:
-bundle: N of M files added (K KiB)`. `run=` then runs the programs from
-C:\ on a "run" thread, logging `run: <program> finished with status
+bundle: N of M files added (K KiB)`. A program the start menu asks for (a
+tile, Win+E, Ctrl+Shift+Esc) is started from it as on the kernel
+(`action::start_from_menu`: `desktop: start menu starts ...`). `run=`
+runs the programs from C:\ on a "run" thread, logging `run: <program> finished with status
 ...` and the interpreter's `x64emu: ...` line for each, and calls
 `gala_run_done` with the last status.
 
@@ -161,6 +175,14 @@ desktop through `desktop::inject` and bumps `read`.
   Workers ...`) at `run=`'s end, in the end-of-run report and in the
   state dump (`statedump: web: ...`). The page's `end` line counts its
   Workers: made, threads started on the pool's, idle, back to it.
+- A GUI program's `window: <image> is input idle T ms after its start`
+  marks its first paint done; wasm-test's screen steps note when their
+  line came and when their pixels matched (`xtask: step N: ... S s
+  after the start`), which is the time to a window. Measured on 4
+  processors (Node; Chromium about the same): gui_test 2.2 s, its
+  console window 8.5 s, File Explorer 12.6 s (11.3 s in Chromium from
+  the tile's click), Task Manager's client area about 22 s (its frame
+  at once; it repaints every second and never goes idle).
 - `web: booted in N ms; T threads` and `gala: boot ok` end the boot;
   `web: end of run: ...` (threads made, frames free, input read and
   refused) ends a run, after the ledger and the clock's statistics.

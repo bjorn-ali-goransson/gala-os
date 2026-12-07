@@ -106,5 +106,5 @@ const input = createInterface({ input: process.stdin });
 input.on('line', (line) => {
   queue = queue.then(() => command(line)).catch((e) => reply(`error ${e?.message ?? e}`));
 });
-// With a bundle, the run ends at `run=`'s end (onDone), not here.
-input.on('close', () => queue.then(() => bundle || process.exit(0)));
+// With run=, the run ends at its end (onDone), not here.
+input.on('close', () => queue.then(() => /(^|\s)run=/.test(cmdline) || process.exit(0)));

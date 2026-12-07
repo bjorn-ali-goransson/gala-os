@@ -182,9 +182,9 @@ fn done_one() {
 
 /// The input thread (`Display::local_input`): the page's keyboard, mouse
 /// and wheel, brought to the console session's desktop as SESSION_INPUT
-/// brings a program's (`desktop::inject`). A program the start menu asks
-/// for is not started: programs need the x86-64 interpreter (ROADMAP WA
-/// milestone 2); the log and the ledger say so.
+/// brings a program's (`desktop::inject`); a program the start menu asks
+/// for is started as SESSION_INPUT's caller's would be
+/// (`action::start_from_menu`).
 pub fn input_thread(_: usize) {
     crate::info!("web: input thread reads the page's input (a ring of {RING})");
     loop {
@@ -196,14 +196,10 @@ pub fn input_thread(_: usize) {
         };
         match result {
             Ok(None) => {}
-            Ok(Some(launch)) => {
-                let what = launch.program().map_or("a Linux distribution", |p| p.name);
-                crate::warn!(
-                    "web: the start menu asks for {what}: programs need the x86-64 \
-                     interpreter (ROADMAP WA milestone 2); not started"
-                );
-                crate::nt::ledger::record("web", "start a program from the start menu", 0);
-            }
+            // The start menu (a tile, Ctrl+Shift+Esc, Win+E) asked for a
+            // program: started as on the kernel (its log lines and
+            // `window` event), from the page's bundle, interpreted.
+            Ok(Some(launch)) => crate::nt::action::start_from_menu(id, launch),
             Err(e) => {
                 let n = BLOCK.refused.fetch_add(1, Ordering::Relaxed);
                 if n < 4 {

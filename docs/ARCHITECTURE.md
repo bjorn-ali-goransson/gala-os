@@ -538,7 +538,10 @@ the desktop are the same code.
   `gala_bundle_read`. `run=` (and `args=`) run its programs one after
   another on a "run" thread, as the kernel's boot does; the page learns
   the last one's exit status (`gala_run_done`). A malformed bundle is an
-  error line and a ledger row, and no file is added.
+  error line and a ledger row, and no file is added. The page's bundle
+  carries the start menu's own programs where its tiles look for them
+  (xtask `PAGE_PROGRAMS`), and the input thread starts what the start
+  menu asks for as SESSION_INPUT's path does (`action::start_from_menu`).
 - **The console's line discipline** (`web/line.rs`): the log and the
   programs' output share one stream (Node: standard error), as they
   share the serial port on the metal kernel, and the same rule keeps a
@@ -569,7 +572,13 @@ the desktop are the same code.
   `ThreadId` keeps 24 bits of slot under 32-bit addresses
   (`sched::INDEX_BITS`).
 
-Limits: no disk (programs come in the bundle), no network; a thread's
+Limits: no disk (programs come in the bundle), no network; programs are
+slow to paint interpreted (File Explorer about 12 s to its first idle,
+Task Manager's client area about 22 s: ROADMAP WA milestone 6); a
+console program started from the start menu (the Hello window tile)
+starts beside its console host, and while the host is slow its console
+window can show after the program's own and cover it (Windows makes the
+console before the program runs: ROADMAP WA); a thread's
 stack is never freed; a thread made while no pool Worker is idle (the
 boot's, a burst of more than the pool's 4) waits tens of milliseconds
 for a new Worker; no processors to pin a thread to (the processor

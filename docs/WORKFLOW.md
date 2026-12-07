@@ -1527,8 +1527,11 @@ as QEMU's), its QEMU monitor input translated to page input by
 `wasm::web_input`; `wasm_hello` and `wasm_<program>` for each of
 `WASM_PROGRAMS` run programs interpreted from a bundle xtask makes
 (`target/wasm/<scenario>.bundle.bin`), node-run.mjs exiting with the
-program's status, which the scenario compares (about a minute for
-all of them on 4 processors). A failed program scenario's command is printed: rerun it as is.
+program's status, which the scenario compares; `wasm_gui_test` and
+`wasm_launch` are GUI programs' screen checks (a program's window,
+programs started from the desktop), with the page's bundle (about 100
+s for all of them on 4 processors). A failed program scenario's command
+is printed: rerun it as is.
 CI runs it in its own `wasm` job (the linux job's
 `cargo xtask test --no-wasm`). `cargo xtask wasm-serve` serves the page
 on 127.0.0.1:8080; `--check` loads it in Playwright's Chromium.
@@ -1546,6 +1549,13 @@ on 127.0.0.1:8080; `--check` loads it in Playwright's Chromium.
   scenario** is the web platform's to explain (its threads, clock,
   Workers), not the interpreter's: they share it. Add a program to
   `WASM_PROGRAMS` as it passes, or name why it is left out.
+- **A screen step waits for an event, not a time**: interpreted, a
+  window takes seconds to paint (Explorer about 12 s), and how many
+  depends on the machine. A step's `after` names the line that says the
+  program got there, a GUI program's `window: <image> is input idle`
+  for its first paint, and its pixels are then checked within
+  PIXELS_WAIT. The log notes when each step's line came and its pixels
+  matched (`xtask: step N: ...`).
 - **A program that gives a new thread a moment** (to block, to start)
   depends on the pool of started Workers: a thread started on a new
   Worker shows in the log (`web: thread N (...) started T ms after it

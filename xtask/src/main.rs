@@ -15484,12 +15484,46 @@ fn extra_modules(name: &str) -> Vec<(&'static str, &'static str)> {
     modules
 }
 
+/// The system DLLs a program in user/bin loads by its import table,
+/// closed over theirs (`static_imports`), with ntdll and kernelbase
+/// beside kernel32 as `extra_modules` adds them: each as (its directory
+/// on C:, its name, the checked-in copy). What gala in WebAssembly's
+/// page bundle carries for a program no scenario lists the modules of
+/// (`wasm::page_files`). A DLL a program loads by name at run time is
+/// not in its import table: name it beside the program.
+pub(crate) fn program_dlls(exe: &Path) -> Result<Vec<(String, String, PathBuf)>> {
+    let image = fs::read(exe).map_err(|e| format!("{exe:?}: {e}"))?;
+    let names = import_names(&image);
+    let mut files: Vec<&'static str> = vec!["ntdll.dll"];
+    for d in USER_DLLS.iter().filter(|d| names.iter().any(|n| n.eq_ignore_ascii_case(d.file))) {
+        files.push(d.file);
+    }
+    let mut i = 0;
+    while i < files.len() {
+        let file = files[i];
+        i += 1;
+        let mut deps = static_imports(file);
+        if file == "kernel32.dll" {
+            deps.push("kernelbase.dll");
+        }
+        for dep in deps {
+            if !files.contains(&dep) {
+                files.push(dep);
+            }
+        }
+    }
+    Ok(files
+        .into_iter()
+        .map(|f| ("Windows/System32".to_string(), f.to_string(), shipped_dll(f)))
+        .collect())
+}
+
 /// Where the checked-in copy of the USER_DLLS file `file` is: user/bin
 /// holds it under its exported name, and `export-tests` keeps it equal to
 /// the build's (CI checks they match). This is the copy gala-um ships, and
 /// the one every checkout has whether or not the DLLs are built, so what
 /// a module set is read from does not depend on what was built before it.
-fn shipped_dll(file: &str) -> PathBuf {
+pub(crate) fn shipped_dll(file: &str) -> PathBuf {
     match USER_DLLS.iter().find(|d| d.file == file) {
         Some(d) => root().join("user/bin").join(d.exported_as),
         None => built_dll(file),
@@ -20237,6 +20271,74 @@ const DESKTOP_AT_BOOT_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// gala in WebAssembly's page (`wasm_launch`, ROADMAP WA milestone 4):
+/// programs started from the desktop, from the page's bundle and
+/// interpreted. The start menu's "Hello window" tile starts gui_test, a
+/// console program: its console window and its own (which shows on top
+/// is a race while its console host is slow, ROADMAP WA, so the log says
+/// it painted); Win+E File Explorer's This PC, on top once it is input
+/// idle (painted); the "Task Manager" tile Task Manager's window, whose
+/// frame the desktop draws at once (its client area takes tens of
+/// seconds interpreted and it never goes idle: a repaint every second
+/// takes longer than that, ROADMAP WA).
+const WASM_LAUNCH_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "web: input thread reads the page's input",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &["sendkey meta_l"],
+            pixels: &[
+                PixelCheck::AnyIn(590, 600, 20, 20, 0xf2f4f8), // the start menu
+                PixelCheck::AnyIn(398, 226, 32, 32, 0x333333), // "Command Prompt"
+                PixelCheck::AnyIn(487, 226, 32, 32, 0x447cea), // "Hello window"
+                PixelCheck::AnyIn(576, 226, 32, 32, 0x287ac7), // "Task Manager"
+                PixelCheck::AnyIn(665, 226, 32, 32, 0xebb031), // "File Explorer"
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // From the middle to the Hello window tile (503, 242), a click.
+            input: &["mouse_move -137 -158", "mouse_button 1", "mouse_button 0"],
+            pixels: &[],
+        },
+        ScreenStep {
+            // Both windows shown and painted (the program's and its
+            // console's): Win+E.
+            after: "window: gui_test.exe is input idle",
+            input: &[],
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "window: conhost.exe is input idle",
+            input: &["sendkey meta_l-e"],
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "window: explorer.exe is input idle",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(201, 174, 0xe3e3e3),            // This PC, selected
+                PixelCheck::AnyIn(330, 185, 30, 24, 0x7a8694), // C:'s drive icon
+                PixelCheck::AnyIn(130, 76, 300, 30, 0x1b1b1b), // the caption's title
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // The start menu again, the Task Manager tile (592, 242).
+            input: &["sendkey meta_l", "mouse_move 89 0", "mouse_button 1", "mouse_button 0"],
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "desktop: shown window 'Task Manager'",
+            input: &[],
+            pixels: &[
+                PixelCheck::AnyIn(130, 48, 100, 16, 0x1b1b1b), // its caption's title
+                PixelCheck::AnyIn(1128, 48, 16, 16, 0x1b1b1b), // its close button
+            ],
+        },
+    ],
+};
+
 const START_MENU_SCREEN: ScreenCheck = ScreenCheck {
     marker: "start_menu_test: ready",
     steps: &[
@@ -20804,6 +20906,8 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("desktop_at_boot", DESKTOP_AT_BOOT_SCREEN),
     // gala in WebAssembly (wasm::WASM_SCENARIOS): the same desktop, in Node.
     ("wasm_desktop", DESKTOP_AT_BOOT_SCREEN),
+    ("wasm_gui_test", GUI_TEST_SCREEN),
+    ("wasm_launch", WASM_LAUNCH_SCREEN),
     ("install_to_disk", DESKTOP_AT_BOOT_SCREEN),
     ("taskmgr", TASKMGR_SCREEN),
     ("explorer", EXPLORER_SCREEN),

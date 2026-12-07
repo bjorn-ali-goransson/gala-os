@@ -6488,15 +6488,16 @@ user-mode interpreter. Slow on purpose where it must be (the programs),
 native where it can be (the kernel and the shell): a demonstration that
 it is the same system.
 
-**Status**: milestone 1 done, milestone 2 under way (the interpreter
+**Status**: milestones 1 and 3 done, 2 and 4 under way (the interpreter
 crate: its decoder, the integer instructions and SSE/SSE2/SSE3 with
 their oracles; gala-um's `--interp` runs 152 of the 161 gala-um
 programs in a debug build, 111 of them in the ratchet; the web platform
 runs programs: `wasm_hello` and 95 of gala-um's programs in Node, a
 third execution of the suite in CI's `wasm` job; threads start on a
-pool of started Workers). The
-design below is ARCHITECTURE "The web platform", "The x86-64
-interpreter" and docs/GALA_WEB.md; what stays to do is milestones 2-6.
+pool of started Workers; GUI programs on the canvas, started from the
+desktop: gui_test, File Explorer, Task Manager). The design below is
+ARCHITECTURE "The web platform", "The x86-64 interpreter" and
+docs/GALA_WEB.md; what stays to do is milestones 2 and 4-6.
 
 **Design**:
 - A third platform beside bare metal and gala-um (`hosted`): a `web`
@@ -6593,7 +6594,40 @@ interpreter" and docs/GALA_WEB.md; what stays to do is milestones 2-6.
    pass), each start's latency in the log, the end-of-run report and
    the state dump.
 4. GUI programs on the canvas (gui_test, taskmgr, explorer); Linux
-   programs through the same interpreter.
+   programs through the same interpreter. Under way:
+   - Done: `wasm_gui_test` (gui_test interpreted, gui_test_headless's
+     screen check through the page's input: its window, the start menu,
+     clicks, keys, menus, a combo box, a tooltip, the window menu, the
+     close button; about 18 s); programs start from the desktop on the
+     page (the start menu's Launch, Win+E, Ctrl+Shift+Esc:
+     `action::start_from_menu`), from the page's bundle, which carries
+     the start menu's own programs (`PAGE_PROGRAMS`: Command Prompt,
+     Hello window, Task Manager, File Explorer; 17 files, 4.2 MiB);
+     `wasm_launch` starts gui_test, File Explorer and Task Manager from
+     the desktop and checks their windows, waiting for each program's
+     first idle (`window: <image> is input idle ...`) rather than a
+     time; `wasm-serve --check` starts File Explorer from its tile in
+     Chromium and sees its window (11 s). Task Manager and File Explorer
+     run on the web although their QEMU scenarios do not run in gala-um
+     (those need a screen and Linux programs).
+   - Known: a console program started from the start menu starts beside
+     its console host (`action::start_in_window`), and while the host is
+     slow (interpreted: 8.5 s to its first paint) its console window
+     shows after the program's own and covers it; Windows makes the
+     console before the program runs. The fix: start the program once
+     its console window is up (its host's `GalaConsoleHost` and first
+     window), checked by `wasm_launch` with the Hello window's pixels.
+   - Speed (milestone 6's): Task Manager's client area takes about 22 s
+     to paint and its one-second refresh takes longer than a second, so
+     it never goes idle; File Explorer is idle after about 12 s. What
+     the instructions are spent on is the next measurement (an
+     interpreter-side sample of where program code runs).
+   - Not yet: Linux programs through the interpreter. Not cheap now:
+     the interpreter's part is there (a thread's SYSCALL goes to its
+     personality's dispatcher, `lx::dispatch` for Linux), but neither
+     host platform starts a Linux process yet (gala-um's NOT_IN_UM: "no
+     LX in gala-um"): ELF loading from the bundle and a distribution's
+     root on C: come first, in gala-um, then here.
 5. Published: "gala in your browser" on gala-os.com.
 6. Speed: Workers as CPUs; a block JIT from x86-64 to WebAssembly (XT
    step 2's front end); gala's system DLLs built native, called from

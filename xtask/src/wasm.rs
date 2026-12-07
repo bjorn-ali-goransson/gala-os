@@ -80,6 +80,51 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
             "x64emu: hello.exe: ",
         ],
     },
+    Scenario {
+        // ROADMAP WA milestone 4: programs started from the desktop on the
+        // page, from its bundle (PAGE_PROGRAMS) and interpreted
+        // (WASM_LAUNCH_SCREEN): the start menu's Hello window tile,
+        // Win+E's File Explorer, the Task Manager tile.
+        name: "wasm_launch",
+        cmdline: "presenter=test",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "desktop: start menu starts Hello window: C:\\gala\\gui_test.exe",
+            "desktop: shown window 'gala window' by gui_test.exe",
+            "gui_test: painted",
+            "desktop: start menu starts Task Manager: C:\\Windows\\System32\\Taskmgr.exe",
+            "(Taskmgr.exe) lists the processes",
+            "desktop: shown window 'Task Manager' by Taskmgr.exe",
+            "desktop: Win+E: File Explorer",
+            "desktop: shown window 'This PC' by explorer.exe",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP WA milestone 4: a GUI program on the canvas: gui_test's
+        // window on the console session's desktop, interpreted, with
+        // gui_test_headless's screen check (GUI_TEST_SCREEN: its window,
+        // the start menu, clicks, keys, menus, a combo box, a tooltip,
+        // the window menu, the close button) through the page's input.
+        name: "wasm_gui_test",
+        cmdline: "presenter=test wallpaper=night run=gui_test.exe",
+        exit_status: 0,
+        expect: &[
+            "desktop: session 1 is live (1280x800), shown by test",
+            "presenter: test frame for session 1: 1280x800 at",
+            "gui_test: painted",
+            "gui_test: click",
+            "gui_test: typed hi",
+            "gui_test: keys typed while busy came in order",
+            "gui_test: menu 202",
+            "gui_test: combo picked Blue",
+            "gui_test: window menu Mark",
+            "xtask: screen ok",
+            "gui_test: ok",
+            "run: gui_test.exe finished with status 0x00000000",
+            "x64emu: gui_test.exe: ",
+        ],
+    },
 ];
 
 /// gala-um programs also run as wasm scenarios (`wasm_<name>`, ROADMAP WA
@@ -241,20 +286,69 @@ fn run_program(s: &Scenario) -> Option<&'static str> {
     names.split(',').next()?.strip_suffix(".exe")
 }
 
+/// The programs the browser page carries for its start menu (ROADMAP WA
+/// milestone 4), where its tiles look for them (kernel
+/// nt::desktop::PROGRAMS): (the file in user/bin, its directory on C:,
+/// DLLs it loads at run time beside its import table's). The DLLs follow
+/// from their import tables (`program_dlls`).
+const PAGE_PROGRAMS: &[(&str, &str, &[&str])] = &[
+    // "Command Prompt", in a console window (conhost).
+    ("cmd.exe", "Windows/System32", &[]),
+    ("conhost.exe", "Windows/System32", &[]),
+    // "Hello window": gala's test window.
+    ("gui_test.exe", "gala", &[]),
+    // Task Manager and File Explorer (their tiles, Ctrl+Shift+Esc, Win+E);
+    // the DLLs their gala scenarios list beside their import tables.
+    ("taskmgr.exe", "Windows/System32", &["advapi32.dll"]),
+    ("explorer.exe", "Windows", &["advapi32.dll", "comctl32.dll"]),
+];
+
+/// The scenarios whose bundle is the page's (PAGE_PROGRAMS beside what
+/// `run=` names): those that check what the browser page offers.
+const PAGE_SCENARIOS: &[&str] = &["wasm_gui_test", "wasm_launch", "wasm_serve"];
+
+/// PAGE_PROGRAMS's files and their DLLs.
+fn page_files() -> Result<Vec<(String, String, PathBuf)>> {
+    let mut files = Vec::new();
+    for &(file, dir, dynamic) in PAGE_PROGRAMS {
+        let exe = root().join("user/bin").join(file);
+        files.push((dir.to_string(), file.to_string(), exe.clone()));
+        files.extend(super::program_dlls(&exe)?);
+        for dll in dynamic {
+            let host = super::shipped_dll(dll);
+            files.extend(super::program_dlls(&host)?);
+            files.push(("Windows/System32".into(), dll.to_string(), host));
+        }
+    }
+    Ok(files)
+}
+
 /// Writes the bundle of scenario `s` (kernel/src/web/bundle.rs's format):
 /// each program `run=` names, on C:\, and the modules its gala-um
 /// scenario (the scenario of that name) has, from the same resolution
-/// (`um_modules`). Returns its path.
+/// (`um_modules`); for PAGE_SCENARIOS, the page's programs too
+/// (`page_files`). Returns its path.
 pub(crate) fn bundle(s: &Scenario) -> Result<PathBuf> {
     let names = s.cmdline.split_whitespace().find_map(|w| w.strip_prefix("run=")).unwrap_or("");
     let mut files: Vec<(String, String, PathBuf)> = Vec::new();
+    let add = |files: &mut Vec<(String, String, PathBuf)>, m: (String, String, PathBuf)| {
+        if !files.iter().any(|f| f.0 == m.0 && f.1.eq_ignore_ascii_case(&m.1)) {
+            files.push(m);
+        }
+    };
     for name in names.split(',').filter(|n| !n.is_empty()) {
         let program =
             name.strip_suffix(".exe").ok_or(format!("{}: run={name}: not an .exe", s.name))?;
-        files.push((String::new(), name.to_string(), root().join("user/bin").join(name)));
+        add(&mut files, (String::new(), name.to_string(), root().join("user/bin").join(name)));
         for m in super::um_modules(program, program)? {
-            if !files.iter().any(|f| f.0 == m.0 && f.1 == m.1) {
-                files.push(m);
+            add(&mut files, m);
+        }
+    }
+    if PAGE_SCENARIOS.contains(&s.name) {
+        // A program `run=` put on C:\ already is not carried twice.
+        for m in page_files()? {
+            if !names.split(',').any(|n| n.eq_ignore_ascii_case(&m.1)) {
+                add(&mut files, m);
             }
         }
     }
@@ -478,7 +572,7 @@ impl NodeRun {
     fn start(module: &Path, s: &Scenario, log_file: &Path) -> Result<NodeRun> {
         let mut cmd = Command::new(node()?);
         cmd.arg(root().join("wasm/js/node-run.mjs"));
-        if run_program(s).is_some() {
+        if run_program(s).is_some() || PAGE_SCENARIOS.contains(&s.name) {
             cmd.arg(format!("--bundle={}", bundle(s)?.display()));
         }
         cmd.arg(module)
@@ -502,7 +596,13 @@ impl NodeRun {
             }
         });
         let log = Arc::new(Mutex::new(String::new()));
-        let file = std::fs::File::create(log_file).map_err(|e| format!("{log_file:?}: {e}"))?;
+        // Appending, as `note` does: a writer at its own offset would
+        // write over xtask's lines.
+        std::fs::File::create(log_file).map_err(|e| format!("{log_file:?}: {e}"))?;
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(log_file)
+            .map_err(|e| format!("{log_file:?}: {e}"))?;
         let keep = log.clone();
         thread::spawn(move || {
             let mut file = file;
@@ -664,9 +764,14 @@ fn run_scenario(module: &Path, s: &Scenario) -> Result {
     std::fs::create_dir_all(&dir).map_err(|e| format!("{dir:?}: {e}"))?;
     let log_file = dir.join(format!("{}.log", s.name));
     let mut run = NodeRun::start(module, s, &log_file)?;
+    // The screen check first (a GUI program's window while it runs).
+    let screen = match screen_check(s.name) {
+        Some(_) => drive(&mut run, s, &dir),
+        None => Ok(()),
+    };
     let result = if run_program(s).is_some() {
         // The program's end ends the run (node-run exits with its status).
-        run.finished().and_then(|code| {
+        screen.and_then(|()| run.finished()).and_then(|code| {
             if code == s.exit_status {
                 Ok(())
             } else {
@@ -674,7 +779,10 @@ fn run_scenario(module: &Path, s: &Scenario) -> Result {
             }
         })
     } else {
-        let result = drive(&mut run, s, &dir);
+        let result = screen.and_then(|()| match screen_check(s.name) {
+            Some(_) => Ok(()),
+            None => run.wait_for(BOOT_OK_MARKER),
+        });
         // The end-of-run report (the ledger, the clock), passed or not.
         let ended = run.ask("end", ANSWER_WAIT);
         result.and_then(|()| ended.map(drop))
@@ -706,11 +814,9 @@ fn run_scenario(module: &Path, s: &Scenario) -> Result {
     result
 }
 
-/// The scenario's screen check, if it has one.
+/// The scenario's screen check (it has one).
 fn drive(run: &mut NodeRun, s: &Scenario, dir: &Path) -> Result {
-    let Some(check) = screen_check(s.name) else {
-        return run.wait_for(BOOT_OK_MARKER);
-    };
+    let check = screen_check(s.name).ok_or(format!("{}: no screen check", s.name))?;
     run.wait_for(check.marker)?;
     screen(run, s, check, dir)?;
     run.note("xtask: screen ok");
@@ -728,6 +834,13 @@ fn screen(run: &mut NodeRun, s: &Scenario, check: &ScreenCheck, dir: &Path) -> R
     for (n, step) in check.steps.iter().enumerate() {
         if !step.after.is_empty() {
             run.wait_for(step.after).map_err(|e| format!("step {n}: {e}"))?;
+            // How long the program took to get there (a window's time to
+            // show, interpreted).
+            let at = run.started.elapsed().as_secs_f64();
+            run.note(&format!(
+                "xtask: step {n}: {:?} in the log {at:.2} s after the start",
+                step.after
+            ));
         }
         for command in step.input {
             for line in web_input(command, &mut at).map_err(|e| format!("step {n}: {e}"))? {
@@ -750,7 +863,11 @@ fn screen(run: &mut NodeRun, s: &Scenario, check: &ScreenCheck, dir: &Path) -> R
                 })
                 .and_then(|(w, h, rgb)| check_pixels(w, h, &rgb, step.pixels));
             match checked {
-                Ok(()) => break,
+                Ok(()) => {
+                    let at = run.started.elapsed().as_secs_f64();
+                    run.note(&format!("xtask: step {n}: pixels ok {at:.2} s after the start"));
+                    break;
+                }
                 Err(e) if began.elapsed() >= PIXELS_WAIT => {
                     return Err(format!(
                         "step {n}: {e} (for {} s; the frame is {})",
@@ -925,16 +1042,14 @@ pub fn serve(args: &[String]) -> Result {
         run = run.or(Some("hello.exe"));
     }
     let module = build()?;
-    // --run=: the programs' bundle, made as wasm-test's are.
-    let bundle = match run {
-        Some(names) => Some(bundle(&Scenario {
-            name: "wasm_serve",
-            cmdline: Box::leak(format!("run={names}").into_boxed_str()),
-            exit_status: 0,
-            expect: &[],
-        })?),
-        None => None,
-    };
+    // The page's bundle: its start menu's programs (PAGE_PROGRAMS) and
+    // --run='s, made as wasm-test's are.
+    let bundle = Some(bundle(&Scenario {
+        name: "wasm_serve",
+        cmdline: Box::leak(format!("run={}", run.unwrap_or("")).into_boxed_str()),
+        exit_status: 0,
+        expect: &[],
+    })?);
     // --check: a free port of the system's choosing.
     let listener = std::net::TcpListener::bind(("127.0.0.1", if check { 0 } else { port }))
         .map_err(|e| format!("wasm-serve: 127.0.0.1:{port}: {e}"))?;

@@ -647,7 +647,10 @@ took.
   `user32.dll!GetMessage(the process is input idle)`, from the first
   message wait the process makes, because the kernel's latch is set once
   and never cleared (ARCHITECTURE "Windows across processes: input
-  idleness"). Scenarios `waitidle_test`, `wow64_waitidle_test`.
+  idleness"). Scenarios `waitidle_test`, `wow64_waitidle_test`. The
+  kernel logs that first report as `window: <image> is input idle T ms
+  after its start (pid N)`: a GUI program's time to its first paint,
+  which a screen check waits for instead of a time (`wasm_launch`).
   Credentials (advapi32): `advapi32.dll!CredEnumerateW(no credential
   store)`, "unsupported", for a search gala has no store to answer.
   The detail carries the flags in its high word and the filter's length

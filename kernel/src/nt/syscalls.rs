@@ -2827,12 +2827,23 @@ fn gala_window_send_wait(call: &mut Call<'_>) -> NtStatus {
 /// GalaWindowIdle(): the calling process has waited on an empty message
 /// queue, so it is "input idle" from now on and the threads waiting for
 /// it wake (user32's message wait reports it once per process; the latch
-/// is never cleared, as on Windows). STATUS_NO_MEMORY is the only
-/// failure.
+/// is never cleared, as on Windows). The first report is logged with the
+/// time since the process started: a GUI program's time to be ready for
+/// input (its first paint done), which a screen check can wait for.
+/// STATUS_NO_MEMORY is the only failure.
 fn gala_window_idle(call: &mut Call<'_>) -> NtStatus {
     let pid = call.process.id as u32;
     match call.process.desk.windows.mark_idle(pid) {
-        Ok(()) => NtStatus::SUCCESS,
+        Ok(first) => {
+            if first {
+                let ms = platform::system_time().saturating_sub(call.process.create_time) / 10_000;
+                crate::info!(
+                    "window: {} is input idle {ms} ms after its start (pid {pid})",
+                    call.process.name
+                );
+            }
+            NtStatus::SUCCESS
+        }
         Err(e) => e,
     }
 }
