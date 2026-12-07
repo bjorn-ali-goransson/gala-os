@@ -1191,6 +1191,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d3d11_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
     ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d3d11_test", "user/dxvk/dxvk.conf", "gala"),
     ("d3d11_test", "user/bin/d3d11_test.exe", "gala"),
     // d3d11_inline_copy_test (GPU G2): a copy out of the bound render
     // target while a render pass is open, including one whose render
@@ -1267,6 +1268,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d2d1_device_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("d2d1_device_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
     ("d2d1_device_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d2d1_device_test", "user/dxvk/dxvk.conf", "gala"),
     ("d2d1_device_test", "user/bin/d2d1_device_test.exe", "gala"),
     // d3d10_1_test (GPU G2): Direct3D 10.1 over the program's own
     // Direct3D 11 and Direct2D 1.0 over that, the path Word takes when
@@ -1305,6 +1307,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d3d10_1_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("d3d10_1_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
     ("d3d10_1_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d3d10_1_test", "user/dxvk/dxvk.conf", "gala"),
     ("d3d10_1_test", "user/bin/d3d10_1_test.exe", "gala"),
     // trace_from_d3d10_test: d3d10_1_test's disk, with the trace armed.
     ("trace_from_d3d10_test", "ntdll.dll", "Windows/System32"),
@@ -1340,6 +1343,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("trace_from_d3d10_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("trace_from_d3d10_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
     ("trace_from_d3d10_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("trace_from_d3d10_test", "user/dxvk/dxvk.conf", "gala"),
     ("trace_from_d3d10_test", "user/bin/d3d10_1_test.exe", "gala"),
     // trace_from_across_test: the same disk, with the trace armed in
     // the other DLL of the two the program calls into.
@@ -1376,6 +1380,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("trace_from_across_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("trace_from_across_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
     ("trace_from_across_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("trace_from_across_test", "user/dxvk/dxvk.conf", "gala"),
     ("trace_from_across_test", "user/bin/d3d10_1_test.exe", "gala"),
     ("dwrite_test", "ntdll.dll", "Windows/System32"),
     ("dwrite_test", "kernel32.dll", "Windows/System32"),
@@ -3179,6 +3184,11 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
         "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll",
         "Program Files/Microsoft Office/root/Office16",
     ),
+    // DXVK reads dxvk.conf from the working directory, which is the
+    // launching program's rather than Word's own, so it goes both
+    // beside the DLLs it configures and where the scenario runs from.
+    ("office_word", "user/dxvk/dxvk.conf", "Program Files/Microsoft Office/root/Office16"),
+    ("office_word", "user/dxvk/dxvk.conf", "gala"),
     (
         "office_word",
         "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
