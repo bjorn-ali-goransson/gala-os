@@ -2562,26 +2562,45 @@ extern "system" fn vkCreateImage(
         width: asked.extent[0],
         height: asked.extent[1],
     };
-    let first_full = with_tables(|state| {
+    let (first_full, stale) = with_tables(|state| {
         // The number counts creations, so it is taken whether or not
         // there is room to write the slot down: two images of one shape
         // can then always be ordered, and a number is never reused.
         state.images_created = state.images_created.saturating_add(1);
         let seq = state.images_created;
+        // A record of this very handle standing while the driver hands
+        // it out again means a destroy of it was missed, and leaving
+        // both would make the older one answer for the new image: the
+        // reading a descriptor row is built on would then be another
+        // image's. The new record takes the old one's place, and the
+        // old one's shape is left in the ledger so that no measurement
+        // taken while it stood is believed.
+        let standing = state
+            .images
+            .iter_mut()
+            .find(|s| s.image != 0 && s.device == device && s.image == created);
+        if let Some(stood) = standing {
+            let was = shape_detail(stood.seq, stood.external, stood.usage);
+            *stood = ImageSlot { seq, ..slot };
+            return (false, was);
+        }
         match state.images.iter_mut().find(|s| s.image == 0) {
             Some(room) => {
                 *room = ImageSlot { seq, ..slot };
-                false
+                (false, 0)
             }
             None => {
                 let first = !state.images_full;
                 state.images_full = true;
-                first
+                (first, 0)
             }
         }
     });
     if first_full {
         unsupported(b"vk_layer_gala.dll!image table full", IMAGES as u64);
+    }
+    if stale != 0 {
+        unsupported(b"vk_layer_gala.dll!an image record stood where one was created", stale);
     }
     result
 }
@@ -2591,6 +2610,19 @@ extern "system" fn vkCreateImage(
 /// free, so a row left behind would make one image's usage read as
 /// another's.
 extern "system" fn vkDestroyImage(device: usize, image: u64, allocator: *const c_void) {
+    // The record goes first and whatever happens below: this is the
+    // layer's own bookkeeping, and a record left standing because the
+    // device could not be looked up would answer for the next image
+    // the driver gives that handle to.
+    if image != 0 {
+        with_tables(|state| {
+            if let Some(slot) =
+                state.images.iter_mut().find(|s| s.device == device && s.image == image)
+            {
+                *slot = NO_IMAGE;
+            }
+        });
+    }
     let Some(gdpa) = device_down(device) else {
         return;
     };
@@ -2602,15 +2634,6 @@ extern "system" fn vkDestroyImage(device: usize, image: u64, allocator: *const c
         // SAFETY: the caller's arguments, passed on unchanged.
         unsafe { destroy(device, image, allocator) };
     }
-    if image == 0 {
-        return;
-    }
-    with_tables(|state| {
-        if let Some(slot) = state.images.iter_mut().find(|s| s.device == device && s.image == image)
-        {
-            *slot = NO_IMAGE;
-        }
-    });
 }
 
 /// `vkWriteResourceDescriptorsEXT` (`VK_EXT_descriptor_heap`): every
