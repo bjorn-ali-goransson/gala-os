@@ -1,8 +1,9 @@
 //! gala in WebAssembly (ROADMAP WA; docs/GALA_WEB.md): `cargo xtask wasm`
 //! builds the kernel library's `web` platform for wasm32-unknown-unknown
 //! (the top-level `wasm/` crate), `wasm-test` boots it in Node and checks
-//! its scenarios (WASM_SCENARIOS) the way the QEMU boots are checked, and
-//! `wasm-serve` serves it to a browser.
+//! its scenarios (WASM_SCENARIOS) the way the QEMU boots are checked,
+//! `wasm-serve` serves it to a browser, and `wasm-page` writes the page
+//! bundle the website publishes (docs/GALA_WEB.md "The published page").
 //!
 //! wasm-test drives `wasm/js/node-run.mjs` over its standard input and
 //! output: the kernel's log comes on its standard error (kept as
@@ -305,7 +306,7 @@ const PAGE_PROGRAMS: &[(&str, &str, &[&str])] = &[
 
 /// The scenarios whose bundle is the page's (PAGE_PROGRAMS beside what
 /// `run=` names): those that check what the browser page offers.
-const PAGE_SCENARIOS: &[&str] = &["wasm_gui_test", "wasm_launch", "wasm_serve"];
+const PAGE_SCENARIOS: &[&str] = &["wasm_gui_test", "wasm_launch", "wasm_serve", "wasm_page"];
 
 /// PAGE_PROGRAMS's files and their DLLs.
 fn page_files() -> Result<Vec<(String, String, PathBuf)>> {
@@ -974,6 +975,7 @@ fn served(path: &str, module: &Path, bundle: Option<&Path>) -> Option<(PathBuf, 
         "/" | "/index.html" => (js.join("index.html"), "text/html; charset=utf-8"),
         "/gala.mjs" => (js.join("gala.mjs"), "text/javascript; charset=utf-8"),
         "/worker.mjs" => (js.join("worker.mjs"), "text/javascript; charset=utf-8"),
+        "/page.mjs" => (js.join("page.mjs"), "text/javascript; charset=utf-8"),
         "/gala_wasm.wasm" => (module.to_path_buf(), "application/wasm"),
         _ => return None,
     })
@@ -1090,4 +1092,104 @@ pub fn serve(args: &[String]) -> Result {
             shot.display()
         ))
     }
+}
+
+/// The loader's files the page bundle carries beside the module and the
+/// programs' bundle (`wasm-page`): the page's side, a thread's Worker,
+/// and what a page calls to show the desktop. wasm-serve's own page
+/// (index.html) is not among them: the website brings its own.
+const PAGE_LOADER: &[&str] = &["gala.mjs", "worker.mjs", "page.mjs"];
+
+/// `cargo xtask wasm-page <dir>`: the page bundle, what the website
+/// publishes at gala-os.com/try/ (docs/GALA_WEB.md "The published page";
+/// WORKFLOW "The website"): the module (`gala_wasm.wasm`), the start
+/// menu's programs (`bundle.bin`, PAGE_PROGRAMS, nothing run at boot),
+/// the loader (PAGE_LOADER) and `manifest.json`, which names the commit
+/// and the build's date and lists each file's size and SHA-256 (the
+/// website's build checks every file against it). `<dir>` is made, or
+/// replaced when it holds an earlier page bundle; anything else there
+/// is refused.
+pub fn page(args: &[String]) -> Result {
+    const USAGE: &str = "usage: cargo xtask wasm-page <dir>";
+    let [dir] = args else { return Err(USAGE.into()) };
+    if dir.starts_with("--") {
+        return Err(USAGE.into());
+    }
+    let dir = PathBuf::from(dir);
+    if dir.exists() {
+        if !dir.join("manifest.json").exists()
+            && std::fs::read_dir(&dir).map_err(|e| format!("{dir:?}: {e}"))?.next().is_some()
+        {
+            return Err(format!(
+                "wasm-page: {dir:?} is not empty and holds no page bundle (manifest.json): not replaced"
+            ));
+        }
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("{dir:?}: {e}"))?;
+    }
+    let module = build()?;
+    let bundle = bundle(&Scenario { name: "wasm_page", cmdline: "", exit_status: 0, expect: &[] })?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{dir:?}: {e}"))?;
+    let js = root().join("wasm").join("js");
+    let mut files: Vec<(&str, PathBuf)> = vec![("gala_wasm.wasm", module), ("bundle.bin", bundle)];
+    files.extend(PAGE_LOADER.iter().map(|f| (*f, js.join(f))));
+    let mut listed = Vec::new();
+    let mut total = 0u64;
+    for (name, from) in &files {
+        let data = std::fs::read(from).map_err(|e| format!("{from:?}: {e}"))?;
+        std::fs::write(dir.join(name), &data).map_err(|e| format!("{dir:?}/{name}: {e}"))?;
+        total += data.len() as u64;
+        listed.push(format!(
+            "    {{ \"name\": \"{name}\", \"bytes\": {}, \"sha256\": \"{}\" }}",
+            data.len(),
+            tuf::hex(&super::sha256::digest(&data))
+        ));
+    }
+    let git = |args: &[&str]| -> Result<String> {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root())
+            .output()
+            .map_err(|e| format!("git {args:?}: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git {args:?} failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let commit = git(&["rev-parse", "HEAD"])?;
+    // Changes not committed make the bundle something no commit names.
+    let dirty = !git(&["status", "--porcelain", "--untracked-files=no"])?.is_empty();
+    let programs = PAGE_PROGRAMS
+        .iter()
+        .map(|(file, dir, _)| format!("\"C:/{dir}/{file}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let manifest = format!(
+        "{{\n  \"format\": 1,\n  \"commit\": \"{commit}\",\n  \"dirty\": {dirty},\n  \
+         \"built\": \"{}\",\n  \"cmdline\": \"presenter=test\",\n  \"programs\": [{programs}],\n  \
+         \"bytes\": {total},\n  \"files\": [\n{}\n  ]\n}}\n",
+        utc_now(),
+        listed.join(",\n")
+    );
+    std::fs::write(dir.join("manifest.json"), manifest).map_err(|e| format!("{dir:?}: {e}"))?;
+    eprintln!(
+        "xtask: wasm-page: {} ({} files, {:.1} MiB; commit {commit}{})",
+        dir.display(),
+        files.len() + 1,
+        total as f64 / (1024.0 * 1024.0),
+        if dirty { ", with changes not committed" } else { "" }
+    );
+    Ok(())
+}
+
+/// Now, as RFC 3339 in UTC to the second (the manifest's `built`).
+fn utc_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    tuf::Time(i64::try_from(secs).unwrap_or(0)).to_string()
 }

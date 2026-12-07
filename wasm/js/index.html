@@ -41,12 +41,13 @@
   </details>
 </main>
 <script type="module">
-import { Gala, CONTROL, toRGBA } from './gala.mjs';
+// The page's own surroundings; the desktop itself is page.mjs's `mount`
+// (shared with the published page, web/try/).
+import { fetchBytes, missingFeatures, mount, statusLine } from './page.mjs';
 
 const status = document.getElementById('status');
 const logPane = document.getElementById('log');
 const canvas = document.getElementById('screen');
-const ctx = canvas.getContext('2d');
 const lines = [];
 function log(text) {
   console.log(text.trimEnd());
@@ -57,106 +58,31 @@ function log(text) {
   if (atEnd) logPane.scrollTop = logPane.scrollHeight;
 }
 
-if (!crossOriginIsolated) {
-  status.textContent = 'This page is not cross-origin isolated (no SharedArrayBuffer): serve it with `cargo xtask wasm-serve`.';
-  throw new Error('not cross-origin isolated');
+const missing = missingFeatures();
+if (missing.length) {
+  status.textContent = `This page cannot run gala here: no ${missing.join(', no ')} (serve it with \`cargo xtask wasm-serve\`, which sends the COOP/COEP headers).`;
+  throw new Error(`missing: ${missing.join(', ')}`);
 }
 
 const params = new URLSearchParams(location.search);
-const cmdline = params.get('cmdline') ?? 'presenter=test';
-const bytes = await (await fetch('./gala_wasm.wasm')).arrayBuffer();
-// The programs' files (`cargo xtask wasm-serve --run=`), if served: run=
-// in the command line runs them.
-// The page's measurements (window.gala for the console and the checks);
-// runStatus: run='s exit status, once it ended.
-const stats = { frames: 0, blitMs: 0, lastBlitMs: 0, liveMs: 0, bootStarted: performance.now(), runStatus: null };
+const bytes = await fetchBytes('./gala_wasm.wasm');
+// The programs' files (the start menu's, and `cargo xtask wasm-serve
+// --run=`'s), if served: run= in the command line runs them.
 const served = await fetch('./bundle.bin');
 const bundle = served.ok ? new Uint8Array(await served.arrayBuffer()) : null;
-const gala = new Gala({
+const page = mount({
+  canvas,
   bytes,
-  cmdline,
   bundle,
-  onDone: (s) => {
-    stats.runStatus = s;
-    log(`web: page: run= ended with status 0x${s.toString(16).padStart(8, '0')}\n`);
-  },
-  makeWorker: (onMessage) => {
-    const w = new Worker(new URL('./worker.mjs', import.meta.url), { type: 'module' });
-    w.onmessage = (e) => onMessage(e.data);
-    w.onerror = (e) => log(`web: page: a Worker failed: ${e.message}\n`);
-    return w;
-  },
+  cmdline: params.get('cmdline') ?? 'presenter=test',
   log,
-  out: (b) => log(new TextDecoder().decode(b)),
-  onTrap: (m) => { status.textContent = `thread ${m.id} (${m.name}) trapped: the kernel stopped (see the log)`; },
+  onFrame: (stats, s, f) => { status.textContent = statusLine(stats, s, f); },
+  onTrap: (why) => { status.textContent = why; },
 });
-window.gala = { gala, stats };
-gala.start();
-await gala.whenBlock();
-document.getElementById('dump').disabled = false;
-document.getElementById('dump').onclick = () => gala.control(CONTROL.dump, 10000);
-
-// The frame: copied when the kernel flushed (its flush count moved).
-let shown = { generation: -1, flushes: -1 };
-let image = null;
-function draw() {
-  const f = gala.frame();
-  if (f && (f.generation !== shown.generation || f.flushes !== shown.flushes)) {
-    const t0 = performance.now();
-    if (canvas.width !== f.w || canvas.height !== f.h) {
-      canvas.width = f.w;
-      canvas.height = f.h;
-      image = null;
-    }
-    image ??= ctx.createImageData(f.w, f.h);
-    toRGBA(f.pixels, image.data);
-    ctx.putImageData(image, 0, 0);
-    stats.lastBlitMs = performance.now() - t0;
-    stats.blitMs += stats.lastBlitMs;
-    stats.frames++;
-    // Live: the first frame the desktop drew (flushed) is on the canvas.
-    if (!stats.liveMs && f.flushes > 0) stats.liveMs = performance.now() - stats.bootStarted;
-    shown = f;
-    const s = gala.stats();
-    status.textContent = `live in ${stats.liveMs ? stats.liveMs.toFixed(0) : "-"} ms · ${f.w}x${f.h} · ${stats.frames} frames shown (last copy ${stats.lastBlitMs.toFixed(1)} ms) · ${s.workers} threads' Workers (+${s.poolIdle} started, idle) · memory ${(s.memoryBytes / 1048576).toFixed(0)} MiB`;
-  }
-  requestAnimationFrame(draw);
-}
-requestAnimationFrame(draw);
-
-// The canvas's input, in frame coordinates.
-function at(e) {
-  const r = canvas.getBoundingClientRect();
-  return [
-    Math.max(0, Math.min(canvas.width - 1, Math.round((e.clientX - r.left) * canvas.width / r.width))),
-    Math.max(0, Math.min(canvas.height - 1, Math.round((e.clientY - r.top) * canvas.height / r.height))),
-  ];
-}
-const pointer = (e) => {
-  const [x, y] = at(e);
-  gala.pointer(x, y, e.buttons & 7);
-};
-canvas.addEventListener('pointermove', pointer);
-canvas.addEventListener('pointerdown', (e) => { canvas.focus(); canvas.setPointerCapture(e.pointerId); pointer(e); e.preventDefault(); });
-canvas.addEventListener('pointerup', pointer);
-canvas.addEventListener('contextmenu', (e) => e.preventDefault());
-let wheel = 0;
-canvas.addEventListener('wheel', (e) => {
-  e.preventDefault();
-  // A notch: 100 pixels or 3 lines (positive away from the user).
-  wheel += e.deltaMode === 0 ? -e.deltaY / 100 : e.deltaMode === 1 ? -e.deltaY / 3 : -e.deltaY;
-  const notches = Math.trunc(wheel);
-  if (notches) {
-    wheel -= notches;
-    gala.wheel(notches);
-  }
-}, { passive: false });
-const key = (down) => (e) => {
-  if (gala.key(e.code, down) !== undefined) e.preventDefault();
-};
-canvas.addEventListener('keydown', key(true));
-canvas.addEventListener('keyup', key(false));
 canvas.focus();
+await page.gala.whenBlock();
+document.getElementById('dump').disabled = false;
+document.getElementById('dump').onclick = () => page.dump();
 </script>
 </body>
 </html>

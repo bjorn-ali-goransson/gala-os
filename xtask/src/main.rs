@@ -4005,6 +4005,8 @@ commands:
                their bundle; the URL it prints runs them] [--check: load it in
                Playwright's Chromium, check the desktop is drawn and
                run=hello.exe (or --run=) ends with status 0, then stop]
+  wasm-page    the page bundle the website publishes (module, the start menu's
+               programs, loader, manifest.json): wasm-page <dir>
   fault-test   run programs in gala-um with failures injected (failpoint=);
                each must end without a panic, abort or hang:
                fault-test [program filter] [--sweep[=frame|net_tx]: fail each heap
@@ -4132,6 +4134,7 @@ fn main() -> ExitCode {
         ),
         Some("wasm") => wasm::build().map(drop),
         Some("wasm-serve") => wasm::serve(&args[1..]),
+        Some("wasm-page") => wasm::page(&args[1..]),
         Some("wasm-test") => {
             wasm::wasm_test(args.get(1).filter(|a| !a.starts_with("--")).map(String::as_str))
         }

@@ -24,6 +24,7 @@ Explorer, Task Manager).
 | `cargo xtask wasm-serve [--port N]` | builds it and serves the page on `http://127.0.0.1:8080/` (cross-origin isolated) |
 | `cargo xtask wasm-serve --run=<program>.exe[,...]` | the same with those programs in the page's bundle (`/bundle.bin`, always served: the start menu's programs); the URL it prints runs them (`run=` in `?cmdline=`) |
 | `cargo xtask wasm-serve --check` | the same in Playwright's Chromium: the desktop drawn, the start menu from the Windows key, closed by a click, its File Explorer tile starting explorer.exe from the bundle and its window painted, and `run=hello.exe` (or `--run=`) ending with status 0; prints the live time, the window's time, the copy cost, Workers and memory |
+| `cargo xtask wasm-page <dir>` | the page bundle the website publishes ("The published page"): the module, the start menu's programs (`bundle.bin`), the loader (`gala.mjs`, `worker.mjs`, `page.mjs`) and `manifest.json` (commit, build date, each file's size and SHA-256) |
 | `node wasm/js/node-run.mjs --bundle=<file> <module> "run=<program>.exe"` | one program in Node (wasm-test's bundles are `target/wasm/<scenario>.bundle.bin`); exits with the program's status (its low byte, 1 when that is 0 and the status is not) |
 
 Needs Node 22 or later (`XTASK_NODE` names another binary) and, for
@@ -62,7 +63,14 @@ The toolchain file lists the `wasm32-unknown-unknown` target and the
 - `wasm/js/worker.mjs`: one kernel thread: the instance, its stack and
   storage, the imports.
 - `wasm/js/node-run.mjs`: wasm-test's driver (Node).
-- `wasm/js/index.html`: the browser page; `browser-check.mjs` its check.
+- `wasm/js/page.mjs`: what a page that shows the desktop does
+  (`mount`: the kernel started, the frame copied to the canvas, the
+  canvas's input brought to the kernel, `window.gala`; `fetchBytes`
+  with progress; `missingFeatures`), shared by wasm-serve's page and
+  the published one.
+- `wasm/js/index.html`: wasm-serve's page; `browser-check.mjs` its
+  check, whose checks of the desktop are `desktop-check.mjs`'s (shared
+  with the website's check of the published page).
 
 ## Threads
 
