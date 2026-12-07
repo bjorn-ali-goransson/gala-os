@@ -1238,6 +1238,22 @@ When one fails:
   0x180000000+<offset>` names the loader's source line (its PDB is
   unpacked beside it; the loader's source is
   github.com/KhronosGroup/Vulkan-Loader at the same version).
+- A captured frame inside the shipped `d3d11.dll` is an offset into a
+  stripped binary, so the name comes from building DXVK from source and
+  resolving the RVA against its symbol table: clone the tag with its
+  submodules (`git clone --branch v3.2 --recurse-submodules`, since the
+  release snapshot under `target/prebuilt` carries none), build it with
+  meson and the mingw-w64 cross file, and `objcopy --strip-debug` the
+  result, which takes it from about 380 MB to something a scenario can
+  ship. Swap in only `d3d11.dll`: DXVK's own release is built against
+  the UCRT apisets while Ubuntu's mingw targets `msvcrt.dll`, so a
+  self-built `dxgi.dll` asks gala's `msvcrt` for `ceil`/`ceilf` and
+  `_wfopen_s`, none of which it exports (the first two are unwritten,
+  the third is written in `user/msvcrt/src/ucrt/stdio.rs` but not in
+  the DLL's exports) -- the DLL fails to load and the program dies with
+  `0xc06d007e` before it ever has a device. A self-built `d3d11.dll`
+  imports neither and runs beside the release `dxgi.dll`. Such a run
+  measures DXVK and is never a pass; put the release DLL back after it.
 - `d3d11_test: skipped (no device, hr ...)` means DXVK found no Vulkan
   device: read the Vulkan points below first, since DXVK is above the
   same loader. DXVK's own messages are in the serial log, and its
