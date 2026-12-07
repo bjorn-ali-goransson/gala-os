@@ -6557,8 +6557,10 @@ fn nt_open_file(call: &mut Call<'_>) -> NtStatus {
 /// docs/ARCHITECTURE.md, "AFD"): the IO_STATUS_BLOCK is written and the
 /// event set on success.
 /// A request to `\Device\SharedGpuResource` (nt::sharedgpu): DXVK's
-/// three and gala's three, all METHOD_BUFFERED and all answered before
-/// the call returns. Gives back the Information to report.
+/// three and gala's eleven, all METHOD_BUFFERED. All but one are
+/// answered before the call returns; a wait on a shared fence is the
+/// one that blocks, and it blocks the calling thread the way an acquire
+/// of a keyed mutex does. Gives back the Information to report.
 fn shared_gpu_control(
     call: &Call<'_>,
     file: &super::sharedgpu::File,
@@ -6642,6 +6644,96 @@ fn shared_gpu_control(
         }
         sharedgpu::IOCTL_RELEASE => {
             sharedgpu::release(sharedgpu::global_handle(&read_input(4)?)?)?;
+            Ok(0)
+        }
+        // gala's other two, gdi32's: the private runtime data that
+        // describes a shared texture, written and read back by the
+        // global handle in the input (the D3DKMT calls that carry it
+        // name a resource and never open one).
+        sharedgpu::IOCTL_SET_RUNTIME => {
+            let packet = read_input(sharedgpu::SET_RUNTIME_MAX)?;
+            let global = sharedgpu::global_handle(&packet)?;
+            sharedgpu::set_runtime(global, &packet[4..])?;
+            Ok(0)
+        }
+        sharedgpu::IOCTL_GET_RUNTIME => {
+            let data = sharedgpu::runtime(sharedgpu::global_handle(&read_input(4)?)?)?;
+            if data.len() > output.1 as usize {
+                return Err(NtStatus::BUFFER_TOO_SMALL);
+            }
+            call.process.write(output.0, &data).map_err(|_| NtStatus::ACCESS_VIOLATION)?;
+            Ok(data.len() as u64)
+        }
+        // And the shared timeline's six, the Vulkan layer's: a shared
+        // Vulkan timeline semaphore is an object of gala's, because
+        // lavapipe exports none of any Windows handle type.
+        sharedgpu::IOCTL_FENCE_CREATE => {
+            let packet = read_input(8)?;
+            if packet.len() < 8 || (output.1 as usize) < 4 {
+                return Err(NtStatus::INVALID_PARAMETER);
+            }
+            let initial = u64::from_le_bytes(packet[..8].try_into().unwrap());
+            let global = sharedgpu::fence_create(initial)?;
+            call.process
+                .write(output.0, &global.to_le_bytes())
+                .map_err(|_| NtStatus::ACCESS_VIOLATION)?;
+            Ok(4)
+        }
+        sharedgpu::IOCTL_FENCE_OPEN => {
+            let global = sharedgpu::global_handle(&read_input(4)?)?;
+            // The room is checked before the fence is held open, so a
+            // caller with nowhere to put the answer has not taken one.
+            if (output.1 as usize) < 8 {
+                return Err(NtStatus::INVALID_PARAMETER);
+            }
+            let value = sharedgpu::fence_open(global)?;
+            if call.process.write(output.0, &value.to_le_bytes()).is_err() {
+                let _ = sharedgpu::fence_release(global);
+                return Err(NtStatus::ACCESS_VIOLATION);
+            }
+            Ok(8)
+        }
+        sharedgpu::IOCTL_FENCE_SIGNAL => {
+            let packet = read_input(sharedgpu::FENCE_SIGNAL_LEN)?;
+            if packet.len() < sharedgpu::FENCE_SIGNAL_LEN {
+                return Err(NtStatus::INVALID_PARAMETER);
+            }
+            let global = sharedgpu::global_handle(&packet)?;
+            let value = u64::from_le_bytes(packet[8..16].try_into().unwrap());
+            sharedgpu::fence_signal(global, value)?;
+            Ok(0)
+        }
+        sharedgpu::IOCTL_FENCE_VALUE => {
+            let global = sharedgpu::global_handle(&read_input(4)?)?;
+            if (output.1 as usize) < 8 {
+                return Err(NtStatus::INVALID_PARAMETER);
+            }
+            let value = sharedgpu::fence_value(global)?;
+            call.process
+                .write(output.0, &value.to_le_bytes())
+                .map_err(|_| NtStatus::ACCESS_VIOLATION)?;
+            Ok(8)
+        }
+        sharedgpu::IOCTL_FENCE_WAIT => {
+            let packet = read_input(sharedgpu::FENCE_WAIT_LEN)?;
+            if packet.len() < sharedgpu::FENCE_WAIT_LEN {
+                return Err(NtStatus::INVALID_PARAMETER);
+            }
+            let global = sharedgpu::global_handle(&packet)?;
+            let flags = u32::from_le_bytes(packet[4..8].try_into().unwrap());
+            let value = u64::from_le_bytes(packet[8..16].try_into().unwrap());
+            let until = i64::from_le_bytes(packet[16..24].try_into().unwrap());
+            let timeout = super::wait::Timeout::from_nt((flags & 1 != 0).then_some(until));
+            let status = sharedgpu::fence_wait(global, value, timeout);
+            if status != NtStatus::SUCCESS {
+                // STATUS_TIMEOUT among them, which the caller tells
+                // apart from a refusal and answers VK_TIMEOUT for.
+                return Err(status);
+            }
+            Ok(0)
+        }
+        sharedgpu::IOCTL_FENCE_RELEASE => {
+            sharedgpu::fence_release(sharedgpu::global_handle(&read_input(4)?)?)?;
             Ok(0)
         }
         _ => {

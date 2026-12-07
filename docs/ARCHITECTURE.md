@@ -11389,13 +11389,17 @@ then riched20.dll).
   OpenGL pixel formats (no ICD: 0/FALSE), GetICMProfileW,
   EnumFontFamiliesExA, ExtEscape (0, the escape
   not implemented), GdiComment, and the kernel-mode display thunks
-  DXVK imports (twelve `D3DKMT*` functions: STATUS_NOT_SUPPORTED,
-  recorded; DXVK calls them only for resources shared between devices).
-  Their failure is what the sharing needs: DXVK asks `D3DKMTEscape` for a
-  driver-private share first and takes the legacy global-handle path,
-  the one gala implements ("Sharing a texture"), only when it fails --
-  and that path carries no keyed mutex, which is what the next piece of
-  G2 is about ("The adapter a LUID names").
+  DXVK imports (six `D3DKMT*` functions: STATUS_NOT_SUPPORTED,
+  recorded; DXVK calls them only for resources shared between devices,
+  and every one of the six is about an NT-handle share, handing a set
+  of objects to another process, or a device context over a caller's
+  own memory). A KMT share no
+  longer goes that way: `D3DKMTEscape` keeps the texture's description
+  and `D3DKMTQueryResourceInfo` and `D3DKMTOpenResource2` give it back,
+  so the legacy global-handle path ("Sharing a texture") is now what an
+  NT-handle share falls back to, and the description that carries the
+  texture's keyed mutex travels with a KMT one ("The adapter a LUID
+  names").
   `D3DKMTEnumAdapters2` and `D3DKMTQueryAdapterInfo` are not among them
   but answered (`d3dkmt.rs`) the way a Windows with no display adapter
   answers them: the enumeration succeeds and writes no adapters
@@ -11437,6 +11441,42 @@ then riched20.dll).
   measured: the Vulkan loader walks that enumeration to find drivers, and
   an adapter in the list with no driver registry key under it changes
   which way the loader goes (ROADMAP GPU).
+
+  With the device in hand, the three calls that carry a shared texture's
+  description are answered too: `D3DKMTEscape` writes the block,
+  `D3DKMTQueryResourceInfo` says how long it is -- sizes only, the
+  caller's buffer untouched, as measured on Windows -- and
+  `D3DKMTOpenResource2` gives it back. That block is where a shared
+  texture's keyed mutex and sync object are named, which is the whole
+  reason this path matters: DXVK's own metadata beside it ("Sharing a
+  texture") carries no mutex, so a texture opened that way has none and
+  the two sides of a hand-over wait on different objects for ever. gala
+  keeps the bytes without reading them -- they are the caller's
+  description of its own texture, and the one thing gala would gain by
+  parsing them is a way to be wrong about a field it does not need --
+  and they live on the shared resource in the kernel
+  (`nt::sharedgpu`, IOCTL_SET_RUNTIME and IOCTL_GET_RUNTIME), because
+  that is the object both sides of the share can name. `D3DKMTEscape`
+  names its resource by the handle `D3DKMTOpenResource2` gave the
+  creator, so gdi32's resource handles carry the global handle they
+  stand for.
+
+  The mutex is not the whole of a hand-over, and the rest of it is
+  under the mutex rather than beside it: DXVK's `DxvkKeyedMutex` is a
+  D3DKMT mutex *and* a shared Vulkan timeline semaphore, the release
+  signalling the value the matching acquire waits for. lavapipe exports
+  no semaphore of any Windows handle type, so that timeline is an
+  object of gala's as well ("Sharing a texture"), and the handle a
+  runtime holds it by is a synchronization object:
+  `D3DKMTOpenSynchronizationObject` turns the global handle the Vulkan
+  layer handed out into a handle of the opening process -- the same
+  table as the adapter's, the device's and the resource's -- after
+  asking the kernel that the fence behind it is really there, and
+  leaves the shared handle it was given as it found it, because that is
+  the field the runtime reads the sync handle back out of when it
+  describes the texture. `D3DKMTDestroySynchronizationObject` gives the
+  process handle back and leaves the fence, which belongs to the
+  semaphore and goes when that does.
 
 - **Keyed mutexes** (`keyedmutex.rs` in gdi32, `nt::keyed_mutex` in the
   kernel): the nine `D3DKMT*KeyedMutex*` calls, which are not among the
@@ -18452,7 +18492,46 @@ GPU or a screen (`presenter=test`).
     DXVK's own three requests on the same device (open a resource by
     its global handle, write the texture's shape through it, read it
     back) are what its `OpenSharedResourceGeneric` needs, and it has
-    no other path on Windows.
+    no other path on Windows for an NT-handle share. A resource also
+    carries a second block of bytes, the private runtime data a
+    Direct3D runtime describes a shared texture with, which gdi32 keeps
+    and gives back through two more requests of gala's own ("The adapter
+    a LUID names"); the two blocks are separate because they are
+    separate contracts, and only the second one names the texture's
+    keyed mutex. The plumbing to the device -- one open handle, one
+    request on it -- is `user/gala_sharedgpu`, shared by the two DLLs of
+    gala's own that speak to it; the ledger rows stay in each DLL, since
+    there is no name the shared crate could use that would say which of
+    them was refused.
+  - **The shared timeline.** A keyed mutex handed to another device is
+    two objects and not one: the mutex, and a Vulkan timeline semaphore
+    both sides hold, where a release signals the value the matching
+    acquire waits for. lavapipe reports no Windows handle type for a
+    semaphore of any kind (its
+    `GetPhysicalDeviceExternalSemaphoreProperties` answers only for a
+    binary semaphore over a sync fd), so the layer answers that
+    question itself -- for a timeline over OPAQUE_WIN32_KMT and for
+    nothing else, since an NT-handle share would have to hand out a
+    real NT handle and a binary semaphore is not what a Direct3D
+    hand-over uses -- and the timeline it then makes is a **fence** at
+    the meeting place: a value, with the waiters below it, under a
+    global handle of the shape above, out of the same counter as a
+    shared resource's so that no handle can mean both. The layer makes
+    one for a semaphore asked to be exportable that way and takes the
+    export structure out of the chain that goes down, which the driver
+    would refuse; hands the global handle out of
+    `vkGetSemaphoreWin32HandleKHR`; opens the fence a handle names on
+    import and lets go of the one it made a moment before, because a
+    program asks for an exportable semaphore and then imports into it;
+    and answers `vkGetSemaphoreCounterValue`, `vkSignalSemaphore` and
+    `vkWaitSemaphores` out of the kernel rather than out of a copy of
+    its own, which the other process would make a guess. It brings the
+    driver's own semaphore up to the shared value on each of those,
+    because a submit waits on the driver's and only the kernel knows
+    what the other process did; a timeline only rises, so that
+    catch-up is a no-op once it is there. The wait is the one request
+    of the device that blocks, and it blocks in the kernel, on
+    Vulkan's nanoseconds turned into an NT timeout (or for ever).
   - **The one thing the layer checks.** A descriptor of an image can
     only be built out of a usage bit the image was created with:
     `SAMPLED_IMAGE` and `COMBINED_IMAGE_SAMPLER` need
@@ -18509,15 +18588,21 @@ GPU or a screen (`presenter=test`).
   deliberately left as it was: `D3DKMTEscape` stays among gdi32's
   failing thunks, because DXVK asks it for a driver-private share
   first and takes this legacy path only when it fails
-  ("Kernel-mode display thunks"); external semaphores stay refused,
-  because DXVK only warns and degrades; and the keyed mutex every
-  shared texture gets is gala's own object already ("Keyed mutexes").
+  ("Kernel-mode display thunks"); and the keyed mutex every shared
+  texture gets is gala's own object already ("Keyed mutexes").
   What a failure leaves behind: the layer records every step it
   refuses and every one it makes under `vk_layer_gala.dll!...` in the
   ledger (`layer negotiated`, `shared image format`, `memory
-  exported`, `memory imported`, `handle given`, `descriptor of an
+  exported`, `memory imported`, `handle given`, `adapter luid given`,
+  `shared timeline offered`, `shared timeline made`, `timeline handle
+  given`, `timeline imported`, `descriptor of an
   image`, and the refusals `section refused`, `host pointer refused`,
-  `handle not shared`, `allocation chain structure` with the sType it
+  `handle not shared`, `no shared gpu device`, `no shared timeline`,
+  `semaphore table full`, `semaphore handle type`, `semaphore not
+  shared`, `semaphore import type`, `semaphore chain`, `timeline not
+  there`, `timeline signal refused`, `timeline wait refused`,
+  `timeline release refused`, `wait over several semaphores`,
+  `allocation chain structure` with the sType it
   did not expect, `descriptor the image's usage does not allow`,
   `descriptor of an image the driver must widen`, `descriptor of an
   image never seen created` and `image table full`). A descriptor row's

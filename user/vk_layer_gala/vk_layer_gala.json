@@ -6,7 +6,7 @@
         "library_path": ".\\vk_layer_gala.dll",
         "api_version": "1.4.341",
         "implementation_version": "1",
-        "description": "gala: VK_KHR_external_memory_win32 over a software ICD",
+        "description": "gala: VK_KHR_external_memory_win32 and VK_KHR_external_semaphore_win32 over a software ICD",
         "disable_environment": {
             "DISABLE_GALA_SHARED_MEMORY_LAYER": "1"
         },
@@ -17,6 +17,14 @@
                 "entrypoints": [
                     "vkGetMemoryWin32HandleKHR",
                     "vkGetMemoryWin32HandlePropertiesKHR"
+                ]
+            },
+            {
+                "name": "VK_KHR_external_semaphore_win32",
+                "spec_version": "1",
+                "entrypoints": [
+                    "vkGetSemaphoreWin32HandleKHR",
+                    "vkImportSemaphoreWin32HandleKHR"
                 ]
             }
         ]

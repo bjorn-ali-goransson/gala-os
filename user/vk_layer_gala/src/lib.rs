@@ -76,7 +76,7 @@
 
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gala_lock::Lock;
 
@@ -119,31 +119,6 @@ pub static _fltused: i32 = 0;
 )]
 #[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
 unsafe extern "system" {
-    fn NtCreateFile(
-        handle: *mut usize,
-        access: u32,
-        attributes: *const ObjectAttributes,
-        iosb: *mut [usize; 2],
-        allocation: *const i64,
-        file_attributes: u32,
-        share: u32,
-        disposition: u32,
-        options: u32,
-        ea: *const u8,
-        ea_length: u32,
-    ) -> u32;
-    fn NtDeviceIoControlFile(
-        h: usize,
-        event: usize,
-        apc: usize,
-        apc_context: usize,
-        iosb: *mut [usize; 2],
-        code: u32,
-        input: *const u8,
-        input_length: u32,
-        output: *mut u8,
-        output_length: u32,
-    ) -> u32;
     fn NtCreateSection(
         handle: *mut usize,
         access: u32,
@@ -169,18 +144,16 @@ unsafe extern "system" {
     fn NtClose(h: usize) -> u32;
 }
 
-#[repr(C)]
-struct UnicodeString {
-    length: u16,
-    maximum_length: u16,
-    buffer: *const u16,
-}
-
+/// OBJECT_ATTRIBUTES, which this DLL only ever passes as a null
+/// pointer: it creates sections, which take no name. `object_name` is
+/// the one field whose type is another structure, and naming it as the
+/// bytes it is keeps that structure out of a DLL that has no use for it
+/// (`gala_sharedgpu` has, and names it).
 #[repr(C)]
 struct ObjectAttributes {
     length: u32,
     root_directory: usize,
-    object_name: *const UnicodeString,
+    object_name: *const u8,
     attributes: u32,
     security_descriptor: usize,
     security_quality_of_service: usize,
@@ -192,7 +165,6 @@ const VIEW_SHARE: u32 = 1;
 const SECTION_ALL_ACCESS: u32 = 0xf_001f;
 const SEC_COMMIT: u32 = 0x800_0000;
 const PAGE_READWRITE: u32 = 0x04;
-const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 
 /// GalaRecordMissing's kinds (user/gdi32 names them the same way): a gap
 /// the caller is told about, and a row saying a program got this far
@@ -274,6 +246,7 @@ type VkResult = i32;
 type VkFlags = u32;
 
 const VK_SUCCESS: VkResult = 0;
+const VK_TIMEOUT: VkResult = 2;
 const VK_INCOMPLETE: VkResult = 5;
 const VK_ERROR_OUT_OF_HOST_MEMORY: VkResult = -1;
 const VK_ERROR_INITIALIZATION_FAILED: VkResult = -3;
@@ -287,6 +260,9 @@ const ST_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES: u32 = 50;
 const ST_PHYSICAL_DEVICE_ID_PROPERTIES: u32 = 1_000_071_004;
 const ST_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO: u32 = 1_000_071_000;
 const ST_EXTERNAL_IMAGE_FORMAT_PROPERTIES: u32 = 1_000_071_001;
+const ST_SEMAPHORE_TYPE_CREATE_INFO: u32 = 1_000_207_002;
+const ST_SEMAPHORE_SIGNAL_INFO: u32 = 1_000_207_005;
+const ST_EXPORT_SEMAPHORE_CREATE_INFO: u32 = 1_000_077_000;
 const ST_EXTERNAL_MEMORY_IMAGE_CREATE_INFO: u32 = 1_000_072_001;
 const ST_EXPORT_MEMORY_ALLOCATE_INFO: u32 = 1_000_072_002;
 const ST_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR: u32 = 1_000_073_000;
@@ -327,6 +303,19 @@ const IMAGE_CREATE_EXTENDED_USAGE: VkFlags = 0x100;
 /// Direct3D runtime shares by, and the host allocation lavapipe takes.
 const HANDLE_TYPE_OPAQUE_WIN32: VkFlags = 0x2;
 const HANDLE_TYPE_OPAQUE_WIN32_KMT: VkFlags = 0x4;
+
+/// `VkSemaphoreType`: a timeline, which is the only kind of semaphore
+/// this layer shares (a binary one is not what a Direct3D hand-over
+/// uses).
+const SEMAPHORE_TYPE_TIMELINE: u32 = 1;
+
+/// `VkExternalSemaphoreFeatureFlagBits`, the two a shared timeline has.
+const SEMAPHORE_FEATURE_EXPORTABLE: VkFlags = 0x1;
+const SEMAPHORE_FEATURE_IMPORTABLE: VkFlags = 0x2;
+
+/// The status a fence wait gets when its timeout ran out, which is
+/// Vulkan's VK_TIMEOUT and not a failure.
+const STATUS_TIMEOUT: u32 = 0x0000_0102;
 const HANDLE_TYPE_HOST_ALLOCATION: VkFlags = 0x80;
 const HANDLE_TYPE_WIN32_ANY: VkFlags = HANDLE_TYPE_OPAQUE_WIN32 | HANDLE_TYPE_OPAQUE_WIN32_KMT;
 
@@ -656,9 +645,11 @@ struct VkHostAddressRangeEXT {
 const LAYER_NAME: &[u8] = b"VK_LAYER_GALA_shared_memory\0";
 const EXT_EXTERNAL_MEMORY_WIN32: &[u8] = b"VK_KHR_external_memory_win32\0";
 const EXT_EXTERNAL_MEMORY_HOST: &[u8] = b"VK_EXT_external_memory_host\0";
+const EXT_EXTERNAL_SEMAPHORE_WIN32: &[u8] = b"VK_KHR_external_semaphore_win32\0";
 
 /// `VK_KHR_EXTERNAL_MEMORY_WIN32_SPEC_VERSION`.
 const EXT_EXTERNAL_MEMORY_WIN32_VERSION: u32 = 1;
+const EXT_EXTERNAL_SEMAPHORE_WIN32_VERSION: u32 = 1;
 
 // ---------------------------------------------------------------------
 // The layer's tables. Fixed size, no allocation: what a program can make
@@ -675,6 +666,11 @@ const ALLOCATIONS: usize = 128;
 /// The device extensions `vkCreateDevice` can rewrite. DXVK enables
 /// about thirty.
 const ENABLED_EXTENSIONS: usize = 96;
+
+/// The device extensions this layer provides, which the loader reports
+/// in the union a program sees: Windows' external memory, and Windows'
+/// external semaphores for the shared timeline a hand-over needs.
+const OURS: usize = 2;
 /// Images alive at once whose creation usage is written down. A
 /// Direct3D program makes one per texture, render target and swapchain
 /// image; Word's start-up makes a few hundred. Past the bound the
@@ -692,6 +688,11 @@ const SHAPE_ROWS: usize = 8;
 /// image usage -- is recorded once and the ledger stays as short as the
 /// number of different answers.
 const DESCRIPTOR_CASES: usize = 32;
+
+/// Shared timelines a process may hold at once. A Direct3D runtime makes
+/// one per shared keyed-mutex texture and one more for every texture it
+/// opens, so this is the number of hand-overs in flight.
+const SEMAPHORES: usize = 64;
 
 #[derive(Clone, Copy)]
 struct InstanceSlot {
@@ -751,11 +752,25 @@ struct ImageSlot {
     height: u32,
 }
 
+/// One shared timeline: the semaphore lavapipe gave for it and the
+/// global handle of the kernel's fence behind it, with whether this
+/// process is the one that made the fence (only the maker lets it go,
+/// as with a shared allocation).
+#[derive(Clone, Copy)]
+struct SemaphoreSlot {
+    device: usize,
+    semaphore: u64,
+    global: u32,
+    owner: bool,
+}
+
 const NO_INSTANCE: InstanceSlot = InstanceSlot { instance: 0, gipa: 0 };
 const NO_PHYSICAL: PhysicalSlot = PhysicalSlot { physical: 0, instance: 0 };
 const NO_DEVICE: DeviceSlot = DeviceSlot { device: 0, gdpa: 0 };
 const NO_ALLOCATION: AllocationSlot =
     AllocationSlot { device: 0, memory: 0, global: 0, owner: false, base: 0 };
+const NO_SEMAPHORE: SemaphoreSlot =
+    SemaphoreSlot { device: 0, semaphore: 0, global: 0, owner: false };
 const NO_IMAGE: ImageSlot = ImageSlot {
     device: 0,
     image: 0,
@@ -773,6 +788,7 @@ struct State {
     physical: [PhysicalSlot; PHYSICAL_DEVICES],
     devices: [DeviceSlot; DEVICES],
     allocations: [AllocationSlot; ALLOCATIONS],
+    semaphores: [SemaphoreSlot; SEMAPHORES],
     images: [ImageSlot; IMAGES],
     /// Whether the image table has run out at least once, so that the
     /// row saying so is left once and not once a create.
@@ -802,6 +818,7 @@ static TABLES: Tables = Tables {
         physical: [NO_PHYSICAL; PHYSICAL_DEVICES],
         devices: [NO_DEVICE; DEVICES],
         allocations: [NO_ALLOCATION; ALLOCATIONS],
+        semaphores: [NO_SEMAPHORE; SEMAPHORES],
         images: [NO_IMAGE; IMAGES],
         images_full: false,
         image_unknown: false,
@@ -821,108 +838,24 @@ fn with_tables<R>(f: impl FnOnce(&mut State) -> R) -> R {
     f(state)
 }
 
-/// The open handle on `\\.\SharedGpuResource`, opened once and kept: the
-/// kernel's three requests of gala's own do not touch the per-file
-/// binding DXVK's IOCTL_OPEN makes, so one handle serves every
-/// registration. 0 is "not opened yet" and `usize::MAX` "the device is
-/// not there" (which is a boot without the device, not a per-call
-/// failure).
-static DEVICE_HANDLE: AtomicUsize = AtomicUsize::new(0);
-const DEVICE_ABSENT: usize = usize::MAX;
-
-/// `\Device\SharedGpuResource`'s DOS name, as DXVK opens it.
-const DEVICE_PATH: &[u16] = &[
-    0x5c, 0x3f, 0x3f, 0x5c, // \??\
-    0x53, 0x68, 0x61, 0x72, 0x65, 0x64, // Shared
-    0x47, 0x70, 0x75, // Gpu
-    0x52, 0x65, 0x73, 0x6f, 0x75, 0x72, 0x63, 0x65, // Resource
-];
-
-/// nt::sharedgpu's three requests of gala's own: a section in and the
-/// global handle out, a global handle in and a section handle out, a
-/// global handle in and the resource let go. `ctl_code(0x23, f, 0, a)`.
-const IOCTL_REGISTER: u32 = (0x23 << 16) | (2 << 14) | (0x800 << 2);
-const IOCTL_SECTION: u32 = (0x23 << 16) | (1 << 14) | (0x801 << 2);
-const IOCTL_RELEASE: u32 = (0x23 << 16) | (2 << 14) | (0x802 << 2);
-
-/// The device handle, opening it on the first shared allocation. None
-/// when there is no such device: a gala without it, or a Windows (which
-/// has none at all).
-fn shared_gpu_device() -> Option<usize> {
-    match DEVICE_HANDLE.load(Ordering::Acquire) {
-        0 => {}
-        DEVICE_ABSENT => return None,
-        h => return Some(h),
-    }
-    let name = UnicodeString {
-        length: (DEVICE_PATH.len() * 2) as u16,
-        maximum_length: (DEVICE_PATH.len() * 2) as u16,
-        buffer: DEVICE_PATH.as_ptr(),
-    };
-    let attributes = ObjectAttributes {
-        length: core::mem::size_of::<ObjectAttributes>() as u32,
-        root_directory: 0,
-        object_name: &name,
-        attributes: OBJ_CASE_INSENSITIVE,
-        security_descriptor: 0,
-        security_quality_of_service: 0,
-    };
-    let mut handle = 0usize;
-    let mut iosb = [0usize; 2];
-    // SAFETY: valid in and out pointers; the name outlives the call.
-    let status = unsafe {
-        NtCreateFile(
-            &mut handle,
-            0xc010_0000, // GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE
-            &attributes,
-            &mut iosb,
-            core::ptr::null(),
-            0,
-            3,    // FILE_SHARE_READ | FILE_SHARE_WRITE
-            1,    // FILE_OPEN
-            0x60, // FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE
-            core::ptr::null(),
-            0,
-        )
-    };
-    if status != STATUS_SUCCESS {
-        unsupported(b"vk_layer_gala.dll!no shared gpu device", u64::from(status));
-        DEVICE_HANDLE.store(DEVICE_ABSENT, Ordering::Release);
-        return None;
-    }
-    // Two threads may have opened it at once; the loser closes its own,
-    // so the handle this DLL keeps is whichever landed first.
-    match DEVICE_HANDLE.compare_exchange(0, handle, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => Some(handle),
-        Err(kept) => {
-            // SAFETY: a handle this call opened and no one else has.
-            unsafe { NtClose(handle) };
-            Some(kept)
+/// One request to the device: the input bytes in, the output bytes out.
+/// The plumbing is `gala_sharedgpu`, shared with gdi32; the row that
+/// says this DLL found no such device is this DLL's own, and it is left
+/// once rather than per call, because an absent device is a boot without
+/// it and not something a retry changes.
+fn control(code: u32, input: &[u8], output: &mut [u8]) -> Result<(), u32> {
+    match gala_sharedgpu::control(code, input, output) {
+        Ok(_) => Ok(()),
+        Err(status) => {
+            if status == gala_sharedgpu::STATUS_OBJECT_NAME_NOT_FOUND {
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    unsupported(b"vk_layer_gala.dll!no shared gpu device", u64::from(status));
+                }
+            }
+            Err(status)
         }
     }
-}
-
-/// One request to the device: the input bytes in, the output bytes out.
-fn control(code: u32, input: &[u8], output: &mut [u8]) -> Result<(), u32> {
-    let handle = shared_gpu_device().ok_or(0xc000_0034_u32)?; // OBJECT_NAME_NOT_FOUND
-    let mut iosb = [0usize; 2];
-    // SAFETY: valid buffers with their own lengths; the request is
-    // METHOD_BUFFERED and answered before the call returns.
-    let status = unsafe {
-        NtDeviceIoControlFile(
-            handle,
-            0,
-            0,
-            0,
-            &mut iosb,
-            code,
-            input.as_ptr(),
-            input.len() as u32,
-            output.as_mut_ptr(),
-            output.len() as u32,
-        )
-    };
-    if status == STATUS_SUCCESS { Ok(()) } else { Err(status) }
 }
 
 // ---------------------------------------------------------------------
@@ -999,7 +932,7 @@ fn unmap(base: usize) {
 fn register(section: usize) -> Result<u32, u32> {
     let input = (section as u64).to_le_bytes();
     let mut output = [0u8; 4];
-    control(IOCTL_REGISTER, &input, &mut output)?;
+    control(gala_sharedgpu::IOCTL_REGISTER, &input, &mut output)?;
     Ok(u32::from_le_bytes(output))
 }
 
@@ -1007,14 +940,14 @@ fn register(section: usize) -> Result<u32, u32> {
 fn section_of(global: u32) -> Result<usize, u32> {
     let input = global.to_le_bytes();
     let mut output = [0u8; 8];
-    control(IOCTL_SECTION, &input, &mut output)?;
+    control(gala_sharedgpu::IOCTL_SECTION, &input, &mut output)?;
     Ok(u64::from_le_bytes(output) as usize)
 }
 
 /// Lets a registration go (the registrant's to call, not an importer's).
 fn release(global: u32) {
     let input = global.to_le_bytes();
-    if let Err(status) = control(IOCTL_RELEASE, &input, &mut []) {
+    if let Err(status) = control(gala_sharedgpu::IOCTL_RELEASE, &input, &mut []) {
         unsupported(b"vk_layer_gala.dll!release refused", u64::from(status));
     }
 }
@@ -1077,6 +1010,18 @@ fn find_in(mut next: *const VkBaseInStructure, s_type: u32) -> *const VkBaseInSt
         next = node.p_next;
     }
     core::ptr::null()
+}
+
+/// How many structures a read-only pNext chain holds: a detail for a
+/// row about a chain this layer could not carry over whole.
+fn chain_len(mut next: *const VkBaseInStructure) -> u64 {
+    let mut n = 0;
+    while !next.is_null() {
+        // SAFETY: as `find_in`.
+        next = unsafe { (*next).p_next };
+        n += 1;
+    }
+    n
 }
 
 /// The first structure of type `s_type` in a writable pNext chain.
@@ -1251,6 +1196,16 @@ fn hook(name: &[u8], device_only: bool) -> usize {
         b"vkCreateImage" => vkCreateImage as *const () as usize,
         b"vkDestroyImage" => vkDestroyImage as *const () as usize,
         b"vkWriteResourceDescriptorsEXT" => vkWriteResourceDescriptorsEXT as *const () as usize,
+        b"vkCreateSemaphore" => vkCreateSemaphore as *const () as usize,
+        b"vkDestroySemaphore" => vkDestroySemaphore as *const () as usize,
+        b"vkGetSemaphoreCounterValue" => vkGetSemaphoreCounterValue as *const () as usize,
+        b"vkGetSemaphoreCounterValueKHR" => vkGetSemaphoreCounterValueKHR as *const () as usize,
+        b"vkSignalSemaphore" => vkSignalSemaphore as *const () as usize,
+        b"vkSignalSemaphoreKHR" => vkSignalSemaphoreKHR as *const () as usize,
+        b"vkWaitSemaphores" => vkWaitSemaphores as *const () as usize,
+        b"vkWaitSemaphoresKHR" => vkWaitSemaphoresKHR as *const () as usize,
+        b"vkGetSemaphoreWin32HandleKHR" => vkGetSemaphoreWin32HandleKHR as *const () as usize,
+        b"vkImportSemaphoreWin32HandleKHR" => vkImportSemaphoreWin32HandleKHR as *const () as usize,
         b"vkGetMemoryWin32HandleKHR" => vkGetMemoryWin32HandleKHR as *const () as usize,
         b"vkGetMemoryWin32HandlePropertiesKHR" => {
             vkGetMemoryWin32HandlePropertiesKHR as *const () as usize
@@ -1280,6 +1235,12 @@ fn hook(name: &[u8], device_only: bool) -> usize {
         }
         b"vkGetPhysicalDeviceExternalBufferPropertiesKHR" => {
             vkGetPhysicalDeviceExternalBufferPropertiesKHR as *const () as usize
+        }
+        b"vkGetPhysicalDeviceExternalSemaphoreProperties" => {
+            vkGetPhysicalDeviceExternalSemaphoreProperties as *const () as usize
+        }
+        b"vkGetPhysicalDeviceExternalSemaphorePropertiesKHR" => {
+            vkGetPhysicalDeviceExternalSemaphorePropertiesKHR as *const () as usize
         }
         b"vkGetPhysicalDeviceProperties2" => vkGetPhysicalDeviceProperties2 as *const () as usize,
         b"vkGetPhysicalDeviceProperties2KHR" => {
@@ -1555,7 +1516,7 @@ extern "system" fn vkCreateDevice(
         for i in 0..asked.enabled_extension_count as usize {
             // SAFETY: the caller's array of that many names.
             let p = unsafe { *asked.pp_enabled_extension_names.add(i) };
-            if name_is(p, EXT_EXTERNAL_MEMORY_WIN32) {
+            if name_is(p, EXT_EXTERNAL_MEMORY_WIN32) || name_is(p, EXT_EXTERNAL_SEMAPHORE_WIN32) {
                 continue;
             }
             if name_is(p, EXT_EXTERNAL_MEMORY_HOST) {
@@ -1667,12 +1628,14 @@ extern "system" fn vkEnumerateDeviceExtensionProperties(
     count: *mut u32,
     properties: *mut VkExtensionProperties,
 ) -> VkResult {
-    let mut ours = VkExtensionProperties {
-        extension_name: [0; 256],
-        spec_version: EXT_EXTERNAL_MEMORY_WIN32_VERSION,
-    };
-    let bytes = EXT_EXTERNAL_MEMORY_WIN32;
-    ours.extension_name[..bytes.len()].copy_from_slice(bytes);
+    let mut ours = [VkExtensionProperties { extension_name: [0; 256], spec_version: 0 }; OURS];
+    for (entry, (bytes, version)) in ours.iter_mut().zip([
+        (EXT_EXTERNAL_MEMORY_WIN32, EXT_EXTERNAL_MEMORY_WIN32_VERSION),
+        (EXT_EXTERNAL_SEMAPHORE_WIN32, EXT_EXTERNAL_SEMAPHORE_WIN32_VERSION),
+    ]) {
+        entry.extension_name[..bytes.len()].copy_from_slice(bytes);
+        entry.spec_version = version;
+    }
 
     if count.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -1682,22 +1645,32 @@ extern "system" fn vkEnumerateDeviceExtensionProperties(
     if name_is(layer_name, LAYER_NAME) {
         if properties.is_null() {
             // SAFETY: the caller's output.
-            unsafe { *count = 1 };
+            unsafe { *count = OURS as u32 };
             return VK_SUCCESS;
         }
         // SAFETY: the caller's output.
-        let room = unsafe { *count };
-        if room == 0 {
-            return VK_INCOMPLETE;
-        }
-        // SAFETY: the caller's array of at least one entry.
+        let room = (unsafe { *count } as usize).min(OURS);
+        // SAFETY: the caller's array of at least that many entries.
         unsafe {
-            properties.write(ours);
-            *count = 1;
+            core::ptr::copy_nonoverlapping(ours.as_ptr(), properties, room);
+            *count = room as u32;
         }
-        return VK_SUCCESS;
+        if room < OURS { VK_INCOMPLETE } else { VK_SUCCESS }
+    } else {
+        device_extension_properties(physical, layer_name, count, properties, &ours)
     }
+}
 
+/// The driver's list with this layer's entries after it, which is what
+/// `vkEnumerateDeviceExtensionProperties` answers when no layer is
+/// named.
+fn device_extension_properties(
+    physical: usize,
+    layer_name: *const u8,
+    count: *mut u32,
+    properties: *mut VkExtensionProperties,
+    ours: &[VkExtensionProperties; OURS],
+) -> VkResult {
     let Some((instance, gipa)) = physical_down(physical) else {
         return VK_ERROR_INITIALIZATION_FAILED;
     };
@@ -1728,25 +1701,33 @@ extern "system" fn vkEnumerateDeviceExtensionProperties(
             return result;
         }
         // SAFETY: the caller's output.
-        unsafe { *count = theirs + 1 };
+        unsafe { *count = theirs + OURS as u32 };
         return VK_SUCCESS;
     }
 
     // SAFETY: the caller's output, which says how much room there is.
-    let room = unsafe { *count };
-    if room == 0 {
+    let room = unsafe { *count } as usize;
+    if room <= OURS {
+        // Not even room for this layer's own entries: the caller is told
+        // there is more, as a short buffer is told anywhere else.
+        // SAFETY: the caller's array of that many entries.
+        unsafe {
+            core::ptr::copy_nonoverlapping(ours.as_ptr(), properties, room);
+            *count = room as u32;
+        }
         return VK_INCOMPLETE;
     }
-    let mut theirs = room - 1;
-    // SAFETY: the caller's array, one entry of which is kept back.
+    let mut theirs = (room - OURS) as u32;
+    // SAFETY: the caller's array, OURS entries of which are kept back.
     let result = unsafe { enumerate(physical, layer_name, &mut theirs, properties) };
     if result != VK_SUCCESS && result != VK_INCOMPLETE {
         return result;
     }
-    // SAFETY: `theirs` is at most `room - 1`, so this entry is in range.
+    // SAFETY: `theirs` is at most `room - OURS`, so these entries are in
+    // range.
     unsafe {
-        properties.add(theirs as usize).write(ours);
-        *count = theirs + 1;
+        core::ptr::copy_nonoverlapping(ours.as_ptr(), properties.add(theirs as usize), OURS);
+        *count = theirs + OURS as u32;
     }
     result
 }
@@ -2758,6 +2739,676 @@ extern "system" fn vkWriteResourceDescriptorsEXT(
     let write: Pfn = unsafe { typed(down) };
     // SAFETY: the caller's arguments, passed on unchanged.
     unsafe { write(device, count, resources, descriptors) }
+}
+
+// ---------------------------------------------------------------------
+// The shared timeline: a Vulkan timeline semaphore two devices share.
+// ---------------------------------------------------------------------
+
+/// `VkPhysicalDeviceExternalSemaphoreInfo`: which handle type a program
+/// is asking about, with the semaphore's own type chained in front.
+#[repr(C)]
+struct VkPhysicalDeviceExternalSemaphoreInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    handle_type: VkFlags,
+}
+
+/// `VkExternalSemaphoreProperties`: what can be done with that type.
+#[repr(C)]
+struct VkExternalSemaphoreProperties {
+    s_type: u32,
+    p_next: *mut c_void,
+    export_from_imported_handle_types: VkFlags,
+    compatible_handle_types: VkFlags,
+    external_semaphore_features: VkFlags,
+}
+
+/// `VkSemaphoreTypeCreateInfo`: binary or timeline, and where a
+/// timeline starts.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkSemaphoreTypeCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    semaphore_type: u32,
+    initial_value: u64,
+}
+
+/// `VkExportSemaphoreCreateInfo`: the handle types the semaphore is to
+/// be exportable as.
+#[repr(C)]
+struct VkExportSemaphoreCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    handle_types: VkFlags,
+}
+
+/// `VkSemaphoreCreateInfo`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkSemaphoreCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: VkFlags,
+}
+
+/// `VkSemaphoreGetWin32HandleInfoKHR`.
+#[repr(C)]
+struct VkSemaphoreGetWin32HandleInfoKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    semaphore: u64,
+    handle_type: VkFlags,
+}
+
+/// `VkImportSemaphoreWin32HandleInfoKHR`.
+#[repr(C)]
+struct VkImportSemaphoreWin32HandleInfoKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    semaphore: u64,
+    flags: VkFlags,
+    handle_type: VkFlags,
+    handle: usize,
+    name: *const u16,
+}
+
+/// `VkSemaphoreWaitInfo`.
+#[repr(C)]
+struct VkSemaphoreWaitInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: VkFlags,
+    semaphore_count: u32,
+    semaphores: *const u64,
+    values: *const u64,
+}
+
+/// `VkSemaphoreSignalInfo`.
+#[repr(C)]
+struct VkSemaphoreSignalInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    semaphore: u64,
+    value: u64,
+}
+
+/// The global handle a shared semaphore of this device is, and whether
+/// this process made the timeline (only the maker lets it go, as with a
+/// shared allocation).
+fn semaphore_of(device: usize, semaphore: u64) -> Option<(u32, bool)> {
+    with_tables(|state| {
+        state
+            .semaphores
+            .iter()
+            .find(|s| s.device == device && s.semaphore == semaphore && s.global != 0)
+            .map(|s| (s.global, s.owner))
+    })
+}
+
+/// What a shared semaphore's timeline stands at, straight from the
+/// kernel: the layer keeps no copy of it, because the other side moves
+/// it and a copy would be a guess.
+fn timeline_value(global: u32) -> Result<u64, u32> {
+    let mut out = [0u8; 8];
+    control(gala_sharedgpu::IOCTL_FENCE_VALUE, &global.to_le_bytes(), &mut out)?;
+    Ok(u64::from_le_bytes(out))
+}
+
+/// Moves a shared timeline to `value` (the kernel refuses a value at or
+/// below where it stands, as Vulkan does).
+fn timeline_signal(global: u32, value: u64) -> Result<(), u32> {
+    let mut input = [0u8; gala_sharedgpu::FENCE_SIGNAL_LEN];
+    input[..4].copy_from_slice(&global.to_le_bytes());
+    input[8..16].copy_from_slice(&value.to_le_bytes());
+    control(gala_sharedgpu::IOCTL_FENCE_SIGNAL, &input, &mut [])?;
+    Ok(())
+}
+
+/// Waits for a shared timeline to reach `value`. `timeout` is Vulkan's
+/// nanoseconds, of which `u64::MAX` is for ever; the kernel takes an NT
+/// timeout, so a finite one goes down as a negative 100 ns count.
+fn timeline_wait(global: u32, value: u64, timeout: u64) -> Result<(), u32> {
+    let mut input = [0u8; gala_sharedgpu::FENCE_WAIT_LEN];
+    input[..4].copy_from_slice(&global.to_le_bytes());
+    if timeout != u64::MAX {
+        let hundred_ns = (timeout / 100).min(i64::MAX as u64) as i64;
+        input[4..8].copy_from_slice(&1u32.to_le_bytes());
+        input[16..24].copy_from_slice(&(-hundred_ns).to_le_bytes());
+    }
+    input[8..16].copy_from_slice(&value.to_le_bytes());
+    control(gala_sharedgpu::IOCTL_FENCE_WAIT, &input, &mut [])?;
+    Ok(())
+}
+
+/// Brings the driver's own semaphore up to `value`, so a wait or a
+/// submit that goes to lavapipe sees what the shared timeline says. A
+/// timeline only goes up, so this is a no-op once it is there.
+fn catch_up(device: usize, gdpa: usize, semaphore: u64, value: u64) {
+    let read = device_proc(gdpa, device, b"vkGetSemaphoreCounterValue\0");
+    let signal = device_proc(gdpa, device, b"vkSignalSemaphore\0");
+    if read == 0 || signal == 0 {
+        return;
+    }
+    type PfnRead = unsafe extern "system" fn(usize, u64, *mut u64) -> VkResult;
+    type PfnSignal = unsafe extern "system" fn(usize, *const VkSemaphoreSignalInfo) -> VkResult;
+    // SAFETY: the next link answered for these very names.
+    let (read, signal): (PfnRead, PfnSignal) = unsafe { (typed(read), typed(signal)) };
+    let mut here = 0u64;
+    // SAFETY: the device below and a valid out pointer.
+    if unsafe { read(device, semaphore, &mut here) } != VK_SUCCESS || here >= value {
+        return;
+    }
+    let info = VkSemaphoreSignalInfo {
+        s_type: ST_SEMAPHORE_SIGNAL_INFO,
+        p_next: core::ptr::null(),
+        semaphore,
+        value,
+    };
+    // SAFETY: the device below and a structure of this call's own.
+    unsafe { signal(device, &info) };
+}
+
+/// The shared answer of both
+/// `vkGetPhysicalDeviceExternalSemaphoreProperties` spellings: the
+/// driver's answer, with this layer's for a shared timeline.
+///
+/// The layer answers for the KMT handle type and a timeline semaphore
+/// and for nothing else: an NT-handle share would have to hand out a
+/// real NT handle, and a binary semaphore is not what a Direct3D
+/// hand-over uses. lavapipe answers 0 for every Windows type, so
+/// without this a program is told its semaphore cannot be shared and
+/// goes on without one.
+fn external_semaphore_properties(
+    physical: usize,
+    info: *const VkPhysicalDeviceExternalSemaphoreInfo,
+    properties: *mut VkExternalSemaphoreProperties,
+    name: &[u8],
+) {
+    let Some((instance, gipa)) = physical_down(physical) else {
+        return;
+    };
+    let down = instance_proc(gipa, instance, name);
+    if down == 0 {
+        return;
+    }
+    type Pfn = unsafe extern "system" fn(
+        usize,
+        *const VkPhysicalDeviceExternalSemaphoreInfo,
+        *mut VkExternalSemaphoreProperties,
+    );
+    // SAFETY: the next link answered for this very name.
+    let query: Pfn = unsafe { typed(down) };
+    // SAFETY: the caller's arguments, passed on unchanged.
+    unsafe { query(physical, info, properties) };
+    if info.is_null() || properties.is_null() {
+        return;
+    }
+    // SAFETY: the caller's structures.
+    let (asked, answer) = unsafe { (&*info, &mut *properties) };
+    let at =
+        find_in(chain_of(info), ST_SEMAPHORE_TYPE_CREATE_INFO) as *const VkSemaphoreTypeCreateInfo;
+    // SAFETY: a structure of that type in the caller's chain, or none.
+    let timeline = !at.is_null() && unsafe { (*at).semaphore_type } == SEMAPHORE_TYPE_TIMELINE;
+    if !timeline || asked.handle_type != HANDLE_TYPE_OPAQUE_WIN32_KMT {
+        return;
+    }
+    answer.export_from_imported_handle_types = HANDLE_TYPE_OPAQUE_WIN32_KMT;
+    answer.compatible_handle_types = HANDLE_TYPE_OPAQUE_WIN32_KMT;
+    answer.external_semaphore_features =
+        SEMAPHORE_FEATURE_EXPORTABLE | SEMAPHORE_FEATURE_IMPORTABLE;
+    reached(b"vk_layer_gala.dll!shared timeline offered", u64::from(asked.handle_type));
+}
+
+extern "system" fn vkGetPhysicalDeviceExternalSemaphoreProperties(
+    physical: usize,
+    info: *const VkPhysicalDeviceExternalSemaphoreInfo,
+    properties: *mut VkExternalSemaphoreProperties,
+) {
+    external_semaphore_properties(
+        physical,
+        info,
+        properties,
+        b"vkGetPhysicalDeviceExternalSemaphoreProperties\0",
+    );
+}
+
+extern "system" fn vkGetPhysicalDeviceExternalSemaphorePropertiesKHR(
+    physical: usize,
+    info: *const VkPhysicalDeviceExternalSemaphoreInfo,
+    properties: *mut VkExternalSemaphoreProperties,
+) {
+    external_semaphore_properties(
+        physical,
+        info,
+        properties,
+        b"vkGetPhysicalDeviceExternalSemaphorePropertiesKHR\0",
+    );
+}
+
+/// `vkCreateSemaphore`: a timeline asked to be exportable as a KMT
+/// handle becomes a shared timeline of gala's, and the export structure
+/// comes out of the chain because lavapipe would refuse the create.
+/// Every other semaphore goes down untouched.
+extern "system" fn vkCreateSemaphore(
+    device: usize,
+    create_info: *const VkSemaphoreCreateInfo,
+    allocator: *const c_void,
+    semaphore: *mut u64,
+) -> VkResult {
+    let Some(gdpa) = device_down(device) else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    let down = device_proc(gdpa, device, b"vkCreateSemaphore\0");
+    if down == 0 {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    type Pfn = unsafe extern "system" fn(
+        usize,
+        *const VkSemaphoreCreateInfo,
+        *const c_void,
+        *mut u64,
+    ) -> VkResult;
+    // SAFETY: the next link answered for this very name.
+    let create: Pfn = unsafe { typed(down) };
+
+    let type_at = find_in(chain_of(create_info), ST_SEMAPHORE_TYPE_CREATE_INFO)
+        as *const VkSemaphoreTypeCreateInfo;
+    let export_at = find_in(chain_of(create_info), ST_EXPORT_SEMAPHORE_CREATE_INFO)
+        as *const VkExportSemaphoreCreateInfo;
+    // SAFETY: structures of those types in the caller's chain, or none.
+    let shared = unsafe {
+        !type_at.is_null()
+            && (*type_at).semaphore_type == SEMAPHORE_TYPE_TIMELINE
+            && !export_at.is_null()
+            && (*export_at).handle_types & HANDLE_TYPE_OPAQUE_WIN32_KMT != 0
+    };
+    if !shared {
+        // SAFETY: the caller's arguments, passed on unchanged.
+        return unsafe { create(device, create_info, allocator, semaphore) };
+    }
+    // SAFETY: the caller's create info and the type structure found in
+    // its chain.
+    let (asked, asked_type) = unsafe { (*create_info, *type_at) };
+    let mut input = [0u8; 8];
+    input.copy_from_slice(&asked_type.initial_value.to_le_bytes());
+    let mut out = [0u8; 4];
+    if let Err(status) = control(gala_sharedgpu::IOCTL_FENCE_CREATE, &input, &mut out) {
+        unsupported(b"vk_layer_gala.dll!no shared timeline", u64::from(status));
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    let global = u32::from_le_bytes(out);
+    // The chain goes down without the export structure, the only one of
+    // the three the driver cannot answer for: the type structure is
+    // copied and relinked past it. A caller that chains anything else
+    // would have it dropped here, so the row says so rather than the
+    // driver quietly not seeing it.
+    let mut rewritten_type = asked_type;
+    // SAFETY: the export structure found in the caller's chain.
+    let after_export = unsafe { (*export_at).p_next };
+    if asked_type.p_next == export_at.cast() {
+        rewritten_type.p_next = after_export;
+    } else {
+        rewritten_type.p_next = core::ptr::null();
+    }
+    if !rewritten_type.p_next.is_null() || asked.p_next != type_at.cast() {
+        unsupported(b"vk_layer_gala.dll!semaphore chain", chain_len(chain_of(create_info)));
+        rewritten_type.p_next = core::ptr::null();
+    }
+    let mut rewritten = asked;
+    rewritten.p_next = (&rewritten_type as *const VkSemaphoreTypeCreateInfo).cast();
+    // SAFETY: the caller's arguments with a chain of this call's own,
+    // which outlives the call.
+    let result = unsafe { create(device, &rewritten, allocator, semaphore) };
+    if result != VK_SUCCESS {
+        timeline_release(global);
+        return result;
+    }
+    // SAFETY: a successful create filled it.
+    let made = unsafe { *semaphore };
+    let room = with_tables(|state| match state.semaphores.iter_mut().find(|s| s.global == 0) {
+        Some(slot) => {
+            *slot = SemaphoreSlot { device, semaphore: made, global, owner: true };
+            true
+        }
+        None => false,
+    });
+    if !room {
+        unsupported(b"vk_layer_gala.dll!semaphore table full", SEMAPHORES as u64);
+        timeline_release(global);
+        // SAFETY: a semaphore this call made and no one else has.
+        unsafe { destroy_semaphore_below(device, gdpa, made, allocator) };
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    reached(b"vk_layer_gala.dll!shared timeline made", asked_type.initial_value);
+    VK_SUCCESS
+}
+
+/// Lets a shared timeline go, saying so if the kernel refuses.
+fn timeline_release(global: u32) {
+    if let Err(status) =
+        control(gala_sharedgpu::IOCTL_FENCE_RELEASE, &global.to_le_bytes(), &mut [])
+    {
+        unsupported(b"vk_layer_gala.dll!timeline release refused", u64::from(status));
+    }
+}
+
+/// `vkDestroySemaphore` on the next link down.
+///
+/// # Safety
+/// `semaphore` is one the device below made and nothing else holds.
+unsafe fn destroy_semaphore_below(
+    device: usize,
+    gdpa: usize,
+    semaphore: u64,
+    allocator: *const c_void,
+) {
+    let down = device_proc(gdpa, device, b"vkDestroySemaphore\0");
+    if down == 0 {
+        return;
+    }
+    type Pfn = unsafe extern "system" fn(usize, u64, *const c_void);
+    // SAFETY: the next link answered for this very name.
+    let destroy: Pfn = unsafe { typed(down) };
+    // SAFETY: the caller's promise about `semaphore`.
+    unsafe { destroy(device, semaphore, allocator) };
+}
+
+/// `vkDestroySemaphore`: the shared timeline behind it, if there is
+/// one, is let go first.
+extern "system" fn vkDestroySemaphore(device: usize, semaphore: u64, allocator: *const c_void) {
+    let Some(gdpa) = device_down(device) else {
+        return;
+    };
+    let held = with_tables(|state| {
+        match state
+            .semaphores
+            .iter_mut()
+            .find(|s| s.device == device && s.semaphore == semaphore && s.global != 0)
+        {
+            Some(slot) => {
+                let global = slot.global;
+                *slot = NO_SEMAPHORE;
+                Some(global)
+            }
+            None => None,
+        }
+    });
+    if let Some(global) = held {
+        timeline_release(global);
+    }
+    // SAFETY: the caller's semaphore, which is its own to destroy.
+    unsafe { destroy_semaphore_below(device, gdpa, semaphore, allocator) };
+}
+
+/// `vkGetSemaphoreWin32HandleKHR`: the global handle of the shared
+/// timeline behind a semaphore, which is what a Direct3D runtime hands
+/// the other device.
+extern "system" fn vkGetSemaphoreWin32HandleKHR(
+    device: usize,
+    info: *const VkSemaphoreGetWin32HandleInfoKHR,
+    handle: *mut usize,
+) -> VkResult {
+    if info.is_null() || handle.is_null() {
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    // SAFETY: the caller's structure.
+    let asked = unsafe { &*info };
+    if asked.handle_type != HANDLE_TYPE_OPAQUE_WIN32_KMT {
+        unsupported(b"vk_layer_gala.dll!semaphore handle type", u64::from(asked.handle_type));
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    let Some((global, _)) = semaphore_of(device, asked.semaphore) else {
+        unsupported(b"vk_layer_gala.dll!semaphore not shared", 0);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    };
+    // SAFETY: the caller's output.
+    unsafe { *handle = global as usize };
+    reached(b"vk_layer_gala.dll!timeline handle given", u64::from(global));
+    VK_SUCCESS
+}
+
+/// `vkImportSemaphoreWin32HandleKHR`: this semaphore now stands for the
+/// shared timeline the handle names. The timeline this layer made for it
+/// a moment ago (a program asks for an exportable semaphore and then
+/// imports into it) is let go, and the driver's own semaphore is brought
+/// up to where the shared timeline stands.
+extern "system" fn vkImportSemaphoreWin32HandleKHR(
+    device: usize,
+    info: *const VkImportSemaphoreWin32HandleInfoKHR,
+) -> VkResult {
+    let Some(gdpa) = device_down(device) else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    if info.is_null() {
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    // SAFETY: the caller's structure.
+    let asked = unsafe { &*info };
+    if asked.handle_type != HANDLE_TYPE_OPAQUE_WIN32_KMT {
+        unsupported(b"vk_layer_gala.dll!semaphore import type", u64::from(asked.handle_type));
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    let global = asked.handle as u32;
+    let mut out = [0u8; 8];
+    if let Err(status) = control(gala_sharedgpu::IOCTL_FENCE_OPEN, &global.to_le_bytes(), &mut out)
+    {
+        unsupported(b"vk_layer_gala.dll!timeline not there", u64::from(status));
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    let value = u64::from_le_bytes(out);
+    let made = with_tables(|state| {
+        match state
+            .semaphores
+            .iter_mut()
+            .find(|s| s.device == device && s.semaphore == asked.semaphore && s.global != 0)
+        {
+            Some(slot) => {
+                let previous = slot.owner.then_some(slot.global);
+                slot.global = global;
+                slot.owner = false;
+                Some(previous)
+            }
+            None => None,
+        }
+    });
+    let made = match made {
+        Some(previous) => previous,
+        None => {
+            let room =
+                with_tables(|state| match state.semaphores.iter_mut().find(|s| s.global == 0) {
+                    Some(slot) => {
+                        *slot = SemaphoreSlot {
+                            device,
+                            semaphore: asked.semaphore,
+                            global,
+                            owner: false,
+                        };
+                        true
+                    }
+                    None => false,
+                });
+            if !room {
+                unsupported(b"vk_layer_gala.dll!semaphore table full", SEMAPHORES as u64);
+                timeline_release(global);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            None
+        }
+    };
+    if let Some(previous) = made {
+        timeline_release(previous);
+    }
+    catch_up(device, gdpa, asked.semaphore, value);
+    reached(b"vk_layer_gala.dll!timeline imported", value);
+    VK_SUCCESS
+}
+
+/// The shared answer of `vkGetSemaphoreCounterValue` and its KHR
+/// spelling: for a shared semaphore, where the shared timeline stands.
+fn semaphore_counter_value(
+    device: usize,
+    semaphore: u64,
+    value: *mut u64,
+    name: &[u8],
+) -> VkResult {
+    if let Some((global, _)) = semaphore_of(device, semaphore) {
+        return match timeline_value(global) {
+            Ok(at) if !value.is_null() => {
+                // SAFETY: the caller's output.
+                unsafe { *value = at };
+                VK_SUCCESS
+            }
+            Ok(_) => VK_ERROR_INVALID_EXTERNAL_HANDLE,
+            Err(_) => VK_ERROR_INVALID_EXTERNAL_HANDLE,
+        };
+    }
+    let Some(gdpa) = device_down(device) else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    let down = device_proc(gdpa, device, name);
+    if down == 0 {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    type Pfn = unsafe extern "system" fn(usize, u64, *mut u64) -> VkResult;
+    // SAFETY: the next link answered for this very name.
+    let read: Pfn = unsafe { typed(down) };
+    // SAFETY: the caller's arguments, passed on unchanged.
+    unsafe { read(device, semaphore, value) }
+}
+
+extern "system" fn vkGetSemaphoreCounterValue(
+    device: usize,
+    semaphore: u64,
+    value: *mut u64,
+) -> VkResult {
+    semaphore_counter_value(device, semaphore, value, b"vkGetSemaphoreCounterValue\0")
+}
+
+extern "system" fn vkGetSemaphoreCounterValueKHR(
+    device: usize,
+    semaphore: u64,
+    value: *mut u64,
+) -> VkResult {
+    semaphore_counter_value(device, semaphore, value, b"vkGetSemaphoreCounterValueKHR\0")
+}
+
+/// The shared answer of `vkSignalSemaphore` and its KHR spelling: a
+/// shared timeline moves in the kernel, where the other side sees it,
+/// and the driver's own semaphore is moved with it.
+fn signal_semaphore(device: usize, info: *const VkSemaphoreSignalInfo, name: &[u8]) -> VkResult {
+    let Some(gdpa) = device_down(device) else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    if !info.is_null() {
+        // SAFETY: the caller's structure.
+        let asked = unsafe { &*info };
+        if let Some((global, _)) = semaphore_of(device, asked.semaphore) {
+            if let Err(status) = timeline_signal(global, asked.value) {
+                unsupported(b"vk_layer_gala.dll!timeline signal refused", u64::from(status));
+                return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            }
+            catch_up(device, gdpa, asked.semaphore, asked.value);
+            return VK_SUCCESS;
+        }
+    }
+    let down = device_proc(gdpa, device, name);
+    if down == 0 {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    type Pfn = unsafe extern "system" fn(usize, *const VkSemaphoreSignalInfo) -> VkResult;
+    // SAFETY: the next link answered for this very name.
+    let signal: Pfn = unsafe { typed(down) };
+    // SAFETY: the caller's arguments, passed on unchanged.
+    unsafe { signal(device, info) }
+}
+
+extern "system" fn vkSignalSemaphore(
+    device: usize,
+    info: *const VkSemaphoreSignalInfo,
+) -> VkResult {
+    signal_semaphore(device, info, b"vkSignalSemaphore\0")
+}
+
+extern "system" fn vkSignalSemaphoreKHR(
+    device: usize,
+    info: *const VkSemaphoreSignalInfo,
+) -> VkResult {
+    signal_semaphore(device, info, b"vkSignalSemaphoreKHR\0")
+}
+
+/// The shared answer of `vkWaitSemaphores` and its KHR spelling. A wait
+/// on one shared timeline is the kernel's to answer; a wait naming more
+/// than one semaphore with a shared one among them is not something any
+/// caller here makes, and the row says so rather than the layer
+/// guessing at which of them to wait on in what order.
+fn wait_semaphores(
+    device: usize,
+    info: *const VkSemaphoreWaitInfo,
+    timeout: u64,
+    name: &[u8],
+) -> VkResult {
+    let Some(gdpa) = device_down(device) else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    if !info.is_null() {
+        // SAFETY: the caller's structure.
+        let asked = unsafe { &*info };
+        let count = asked.semaphore_count as usize;
+        if count != 0 && !asked.semaphores.is_null() && !asked.values.is_null() {
+            // SAFETY: the caller's arrays of that many entries.
+            let (semaphores, values) = unsafe {
+                (
+                    core::slice::from_raw_parts(asked.semaphores, count),
+                    core::slice::from_raw_parts(asked.values, count),
+                )
+            };
+            let shared = semaphores.iter().filter(|s| semaphore_of(device, **s).is_some()).count();
+            if shared == 1 && count == 1 {
+                let (global, _) = semaphore_of(device, semaphores[0]).unwrap_or((0, false));
+                return match timeline_wait(global, values[0], timeout) {
+                    Ok(()) => {
+                        catch_up(device, gdpa, semaphores[0], values[0]);
+                        VK_SUCCESS
+                    }
+                    Err(STATUS_TIMEOUT) => VK_TIMEOUT,
+                    Err(status) => {
+                        unsupported(b"vk_layer_gala.dll!timeline wait refused", u64::from(status));
+                        VK_ERROR_INVALID_EXTERNAL_HANDLE
+                    }
+                };
+            }
+            if shared != 0 {
+                unsupported(b"vk_layer_gala.dll!wait over several semaphores", count as u64);
+            }
+        }
+    }
+    let down = device_proc(gdpa, device, name);
+    if down == 0 {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    type Pfn = unsafe extern "system" fn(usize, *const VkSemaphoreWaitInfo, u64) -> VkResult;
+    // SAFETY: the next link answered for this very name.
+    let wait: Pfn = unsafe { typed(down) };
+    // SAFETY: the caller's arguments, passed on unchanged.
+    unsafe { wait(device, info, timeout) }
+}
+
+extern "system" fn vkWaitSemaphores(
+    device: usize,
+    info: *const VkSemaphoreWaitInfo,
+    timeout: u64,
+) -> VkResult {
+    wait_semaphores(device, info, timeout, b"vkWaitSemaphores\0")
+}
+
+extern "system" fn vkWaitSemaphoresKHR(
+    device: usize,
+    info: *const VkSemaphoreWaitInfo,
+    timeout: u64,
+) -> VkResult {
+    wait_semaphores(device, info, timeout, b"vkWaitSemaphoresKHR\0")
 }
 
 #[panic_handler]

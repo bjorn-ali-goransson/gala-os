@@ -982,6 +982,10 @@ name = "gala_pnp"
 version = "0.1.0"
 
 [[package]]
+name = "gala_sharedgpu"
+version = "0.1.0"
+
+[[package]]
 name = "gala_stubs"
 version = "0.1.0"
 
@@ -1004,6 +1008,7 @@ version = "0.1.0"
 dependencies = [
  "fontdue",
  "gala_heap",
+ "gala_sharedgpu",
  "gala_stubs",
  "noto-sans-mono-bitmap",
  "ntrt",
@@ -3153,6 +3158,7 @@ name = "vk_layer_gala"
 version = "0.1.0"
 dependencies = [
  "gala_lock",
+ "gala_sharedgpu",
  "ntrt",
 ]
 

@@ -770,9 +770,11 @@ Two limits are worth knowing before reaching for this:
 - With the layer but off gala, the export has no memory type to come
   from, because the layer's handles come from
   `\Device\SharedGpuResource` and the host has no such device: DXVK's
-  allocator fails (`Mem types: 0`) and the run dies there. A host run
-  can therefore compare everything up to the first shared allocation,
-  and no further.
+  allocator fails (`Mem types: 0`) and the run dies there. A shared
+  timeline semaphore has nowhere to live there either, and says so once
+  per run (`vk_layer_gala.dll!no shared gpu device`). A host run can
+  therefore compare everything up to the first shared allocation, and
+  no further.
 
 ### Network tests
 

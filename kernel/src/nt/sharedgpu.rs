@@ -17,9 +17,12 @@
 //! names this as the one deliberate exception to "the expected results
 //! are real Windows'".
 //!
-//! A *resource* here is one shared allocation: the section its memory
-//! lives in, the 32-bit handle a program names it by, and the metadata
-//! bytes the creator wrote. The 32-bit handle is what Windows calls a
+//! Two kinds of object live here. A *resource* is one shared
+//! allocation: the section its memory lives in, the 32-bit handle a
+//! program names it by, and two blocks of bytes the creator wrote -- DXVK's own metadata, and the private
+//! runtime data a Direct3D runtime describes a shared texture with
+//! (`user/gdi32/src/d3dkmt.rs`), which is the only one of the two that
+//! carries the texture's keyed mutex. The 32-bit handle is what Windows calls a
 //! D3DKMT global handle, and it has the shape a Direct3D runtime expects
 //! of one: measured on a Windows machine, the handle a shared Direct3D
 //! 11 texture is given is 32-bit with its top two bits never both zero
@@ -32,19 +35,41 @@
 //! handle, and never reused in a boot (SECURITY "A shared GPU
 //! resource").
 //!
-//! Three of the six requests are DXVK's and their numbers are DXVK's
+//! Three of the eight requests are DXVK's and their numbers are DXVK's
 //! (`ctl_code` spells out the arithmetic, and a host test pins the
 //! three): open a file on the resource a global handle names, write the
-//! metadata through it, read the metadata back. The other three are
+//! metadata through it, read the metadata back. The other five are
 //! gala's own, in the vendor-private function range that no third party
-//! uses, and only gala's Vulkan layer (`user/vk_layer_gala`) calls them:
-//! register a section and get the global handle for it, find the section
-//! a global handle names, and let the resource go. That is the whole of
-//! the sharing: the layer exports and imports Vulkan memory, this device
-//! is where the two sides meet.
+//! uses, and only gala's own DLLs call them. Three are the Vulkan
+//! layer's (`user/vk_layer_gala`): register a section and get the global
+//! handle for it, find the section a global handle names, and let the
+//! resource go. That is the whole of the sharing: the layer exports and
+//! imports Vulkan memory, this device is where the two sides meet. The
+//! next two are gdi32's, for the private runtime data: write it,
+//! read it back. The last six are the Vulkan layer's again, for the
+//! fence: make one, open one, signal it, read its value, wait for a
+//! value, let it go. Every one of the eleven names its object by the
+//! global handle in the input rather than through a bound file, as
+//! DXVK's three do, because the calls that carry them name an object
+//! and never open a file on it.
+//!
+//! A *fence* is one shared timeline: a value that only goes up, which
+//! two Direct3D devices hand a texture over by. It is the other half of
+//! a keyed-mutex hand-over -- the mutex says whose turn it is and the
+//! fence says which frame the surface holds -- and it is here for the
+//! same reason the memory is: lavapipe exports no semaphore of any
+//! Windows handle type (`lvp_GetPhysicalDeviceExternalSemaphoreProperties`
+//! answers only for a binary semaphore over a sync fd), so a shared
+//! Vulkan timeline semaphore has to be an object of gala's with the
+//! layer keeping each device's own semaphore in step with it. A fence's
+//! handle comes out of the same counter a resource's does, so no handle
+//! here names both. Its value is signalled above the one it holds, as
+//! Vulkan requires of `vkSignalSemaphore`, and a wait for a value it
+//! has not reached blocks on an event of its own until a signal reaches
+//! it (the same way nt::keyed_mutex's acquire waits).
 //!
 //! The resource lives while it is registered and while any file is open
-//! on it; the memory itself lives as long as anyone's mapping of the
+//! on it; the fence while anyone holds it open or waits on it; the memory itself lives as long as anyone's mapping of the
 //! section, so a release while another device still has the memory
 //! imported takes the *name* away and not the pages, which is what
 //! Windows' refcounted resource does. A kernel handover is refused while
@@ -52,10 +77,10 @@
 
 use alloc::vec::Vec;
 
-use super::object::{KObject, ObjectBody, ObjectRef};
+use super::object::{Event, EventType, KObject, ObjectBody, ObjectRef};
 use super::status::NtStatus;
-use super::wait::Dispatcher;
-use crate::mm::heap::TryVec;
+use super::wait::{self, Dispatcher, Timeout};
+use crate::mm::heap::{KArc, TryVec};
 use crate::sync::IrqMutex;
 
 /// The device, and the DOS name a program opens (`\\.\SharedGpuResource`).
@@ -93,6 +118,37 @@ pub const IOCTL_SECTION: u32 =
 pub const IOCTL_RELEASE: u32 =
     ctl_code(FILE_DEVICE_VIDEO, 0x802, METHOD_BUFFERED, FILE_WRITE_ACCESS);
 
+/// gdi32's two, for the private runtime data a Direct3D runtime
+/// describes a shared texture with: the global handle and the bytes in,
+/// and the global handle in with the bytes out.
+pub const IOCTL_SET_RUNTIME: u32 =
+    ctl_code(FILE_DEVICE_VIDEO, 0x803, METHOD_BUFFERED, FILE_WRITE_ACCESS);
+pub const IOCTL_GET_RUNTIME: u32 =
+    ctl_code(FILE_DEVICE_VIDEO, 0x804, METHOD_BUFFERED, FILE_READ_ACCESS);
+
+/// The shared timeline's six: make one at a value, open one by its
+/// handle, signal it, read its value, wait for a value, let it go.
+pub const IOCTL_FENCE_CREATE: u32 =
+    ctl_code(FILE_DEVICE_VIDEO, 0x805, METHOD_BUFFERED, FILE_WRITE_ACCESS);
+pub const IOCTL_FENCE_OPEN: u32 =
+    ctl_code(FILE_DEVICE_VIDEO, 0x806, METHOD_BUFFERED, FILE_WRITE_ACCESS);
+pub const IOCTL_FENCE_SIGNAL: u32 =
+    ctl_code(FILE_DEVICE_VIDEO, 0x807, METHOD_BUFFERED, FILE_WRITE_ACCESS);
+pub const IOCTL_FENCE_VALUE: u32 =
+    ctl_code(FILE_DEVICE_VIDEO, 0x808, METHOD_BUFFERED, FILE_READ_ACCESS);
+pub const IOCTL_FENCE_WAIT: u32 =
+    ctl_code(FILE_DEVICE_VIDEO, 0x809, METHOD_BUFFERED, FILE_READ_ACCESS);
+pub const IOCTL_FENCE_RELEASE: u32 =
+    ctl_code(FILE_DEVICE_VIDEO, 0x80a, METHOD_BUFFERED, FILE_WRITE_ACCESS);
+
+/// A fence wait's input: the handle, the flags (bit 0: a timeout is
+/// given, else the wait is for ever), the value waited for and the NT
+/// timeout (100 ns units, negative relative, as `Timeout::from_nt`
+/// reads it).
+pub const FENCE_WAIT_LEN: usize = 24;
+/// A fence signal's input: the handle and the value.
+pub const FENCE_SIGNAL_LEN: usize = 16;
+
 /// Resources registered at once, and the metadata one of them carries:
 /// what a program can make the kernel hold is bounded, and past a bound
 /// the request answers STATUS_INSUFFICIENT_RESOURCES rather than
@@ -100,6 +156,20 @@ pub const IOCTL_RELEASE: u32 =
 /// `DxvkSharedTextureMetadata`) and Direct3D 9's path a little more.
 const RESOURCE_MAX: usize = 256;
 pub const METADATA_MAX: usize = 256;
+
+/// The private runtime data one resource carries, and the longest input
+/// a write of it can be (the global handle in front of the bytes).
+/// Direct3D 11's block is 104 bytes and Direct3D 12's 264, so this is
+/// the one bound here that a Windows structure is already close to.
+pub const RUNTIME_MAX: usize = 512;
+pub const SET_RUNTIME_MAX: usize = 4 + RUNTIME_MAX;
+
+/// Shared timelines at once, and the waiters one of them may have, both
+/// bounded for the reason the resources are: what a program can make
+/// the kernel hold has an end, and past it the request is refused
+/// rather than served by allocating without end.
+const FENCE_MAX: usize = 256;
+const FENCE_WAITER_MAX: usize = 64;
 
 /// IOCTL_OPEN's packet: a handle and a name DXVK leaves empty but whose
 /// length its structure does not bound. A longer input is some other
@@ -134,6 +204,12 @@ struct Resource {
     /// What the creator wrote, if anything yet (a resource with no
     /// metadata is not a texture, and a read of it fails).
     metadata: Option<Vec<u8>>,
+    /// The private runtime data, if the creator's Direct3D runtime
+    /// described the texture through gdi32 rather than through DXVK's
+    /// own metadata. The two are separate because they are separate
+    /// contracts: this one is the block Windows' own `D3DKMTOpenResource2`
+    /// hands back, mutex handle and all.
+    runtime: Option<Vec<u8>>,
     /// Files open on it (IOCTL_OPEN), which keep the entry while it is
     /// released.
     opens: u32,
@@ -141,14 +217,38 @@ struct Resource {
     released: bool,
 }
 
+/// One shared timeline.
+struct Fence {
+    /// The global handle both sides name it by (never 0).
+    global: u32,
+    /// Where the timeline stands. It only ever goes up.
+    value: u64,
+    /// How many callers hold it open: the one that made it, and every
+    /// one that opened it. The entry goes when the last lets go and
+    /// nobody is waiting on it.
+    holders: u32,
+    /// Callers inside a wait for a value it has not reached.
+    waiters: Vec<FenceWaiter>,
+}
+
+/// One caller waiting on a fence: the value it waits for, and the event
+/// a signal that reaches that value sets.
+struct FenceWaiter {
+    value: u64,
+    wake: ObjectRef,
+}
+
 #[derive(Default)]
 struct Table {
     resources: Vec<Resource>,
+    fences: Vec<Fence>,
     /// Global handles issued so far, which handle values count up from.
+    /// One counter for both kinds, so no handle names an object of each.
     issued: u32,
 }
 
-static TABLE: IrqMutex<Table> = IrqMutex::new(Table { resources: Vec::new(), issued: 0 });
+static TABLE: IrqMutex<Table> =
+    IrqMutex::new(Table { resources: Vec::new(), fences: Vec::new(), issued: 0 });
 
 impl Table {
     fn find(&self, global: u32) -> Option<usize> {
@@ -156,6 +256,26 @@ impl Table {
             return None;
         }
         self.resources.iter().position(|r| r.global == global)
+    }
+
+    fn find_fence(&self, global: u32) -> Option<usize> {
+        if global == 0 {
+            return None;
+        }
+        self.fences.iter().position(|f| f.global == global)
+    }
+
+    fn find_fence_waiter(&self, wake: &ObjectRef) -> Option<(usize, usize)> {
+        self.fences.iter().enumerate().find_map(|(i, f)| {
+            f.waiters.iter().position(|w| KArc::ptr_eq(&w.wake, wake)).map(|j| (i, j))
+        })
+    }
+
+    /// The fence goes when nobody holds it and nobody waits on it.
+    fn drop_fence_if_unused(&mut self, i: usize) {
+        if self.fences[i].holders == 0 && self.fences[i].waiters.is_empty() {
+            self.fences.remove(i);
+        }
     }
 
     fn issue(&mut self) -> Result<u32, NtStatus> {
@@ -249,8 +369,14 @@ pub fn register(section: ObjectRef) -> Result<u32, NtStatus> {
             return Err(NtStatus::INSUFFICIENT_RESOURCES);
         }
         let global = table.issue()?;
-        let r =
-            Resource { global, section: Some(section), metadata: None, opens: 0, released: false };
+        let r = Resource {
+            global,
+            section: Some(section),
+            metadata: None,
+            runtime: None,
+            opens: 0,
+            released: false,
+        };
         table.resources.try_push(r).map_err(|_| NtStatus::NO_MEMORY)?;
         global
     };
@@ -348,37 +474,212 @@ pub fn metadata(file: &File) -> Result<Vec<u8>, NtStatus> {
     Ok(out)
 }
 
-/// Whether any resource exists, for the handover's refusal.
+/// IOCTL_SET_RUNTIME: the private runtime data the creator's Direct3D
+/// runtime describes the texture with. Its creator writes it once per
+/// texture and a later write replaces it, as a metadata write does; a
+/// resource that does not exist is STATUS_INVALID_HANDLE, because the
+/// caller named it by a handle rather than through a file it opened.
+pub fn set_runtime(global: u32, bytes: &[u8]) -> Result<(), NtStatus> {
+    if bytes.is_empty() || bytes.len() > RUNTIME_MAX {
+        return Err(NtStatus::INVALID_PARAMETER);
+    }
+    {
+        let mut table = TABLE.lock();
+        let i = table.find(global).ok_or(NtStatus::INVALID_HANDLE)?;
+        let mut data = Vec::new();
+        data.try_extend_from_slice(bytes).map_err(|_| NtStatus::NO_MEMORY)?;
+        table.resources[i].runtime = Some(data);
+    }
+    event("runtime data written", global, bytes.len() as u64);
+    log!(info, "gpu: shared resource {global} has {} bytes of runtime data", bytes.len());
+    Ok(())
+}
+
+/// IOCTL_GET_RUNTIME: that block back. A resource nobody described this
+/// way answers STATUS_INVALID_DEVICE_STATE, which is what sends the
+/// Direct3D runtime down its other path (the metadata above) rather
+/// than giving it a texture with no shape.
+pub fn runtime(global: u32) -> Result<Vec<u8>, NtStatus> {
+    let table = TABLE.lock();
+    let i = table.find(global).ok_or(NtStatus::INVALID_HANDLE)?;
+    let data = table.resources[i].runtime.as_ref().ok_or(NtStatus::INVALID_DEVICE_STATE)?;
+    let mut out = Vec::new();
+    out.try_extend_from_slice(data).map_err(|_| NtStatus::NO_MEMORY)?;
+    Ok(out)
+}
+
+/// IOCTL_FENCE_CREATE: a shared timeline at `initial`, and the global
+/// handle the Vulkan layer hands the program as the semaphore's win32
+/// handle. The maker holds it open.
+pub fn fence_create(initial: u64) -> Result<u32, NtStatus> {
+    let global = {
+        let mut table = TABLE.lock();
+        if table.fences.len() >= FENCE_MAX {
+            return Err(NtStatus::INSUFFICIENT_RESOURCES);
+        }
+        let global = table.issue()?;
+        let f = Fence { global, value: initial, holders: 1, waiters: Vec::new() };
+        table.fences.try_push(f).map_err(|_| NtStatus::NO_MEMORY)?;
+        global
+    };
+    event("fence made", global, initial);
+    log!(info, "gpu: shared fence {global} starts at {initial}");
+    Ok(global)
+}
+
+/// IOCTL_FENCE_OPEN: one more holder of a timeline, and where it stands
+/// now. This is what the importing device's semaphore is bound to.
+pub fn fence_open(global: u32) -> Result<u64, NtStatus> {
+    let value = {
+        let mut table = TABLE.lock();
+        let i = table.find_fence(global).ok_or(NtStatus::INVALID_HANDLE)?;
+        table.fences[i].holders = table.fences[i].holders.saturating_add(1);
+        table.fences[i].value
+    };
+    event("fence opened", global, value);
+    Ok(value)
+}
+
+/// IOCTL_FENCE_RELEASE: one holder fewer.
+pub fn fence_release(global: u32) -> Result<(), NtStatus> {
+    let mut table = TABLE.lock();
+    let i = table.find_fence(global).ok_or(NtStatus::INVALID_HANDLE)?;
+    table.fences[i].holders = table.fences[i].holders.saturating_sub(1);
+    table.drop_fence_if_unused(i);
+    Ok(())
+}
+
+/// IOCTL_FENCE_VALUE: where the timeline stands.
+pub fn fence_value(global: u32) -> Result<u64, NtStatus> {
+    let table = TABLE.lock();
+    let i = table.find_fence(global).ok_or(NtStatus::INVALID_HANDLE)?;
+    Ok(table.fences[i].value)
+}
+
+/// IOCTL_FENCE_SIGNAL: the timeline reaches `value`, and every waiter
+/// for a value at or below it is woken. A signal at or below where the
+/// timeline already stands is refused, as `vkSignalSemaphore` refuses
+/// it: a timeline that could go backwards is not one.
+pub fn fence_signal(global: u32, value: u64) -> Result<(), NtStatus> {
+    let woken = {
+        let mut table = TABLE.lock();
+        let i = table.find_fence(global).ok_or(NtStatus::INVALID_HANDLE)?;
+        let f = &mut table.fences[i];
+        if value <= f.value {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        // Room for every wake first: nothing is changed by a call that
+        // cannot then tell the waiters what happened.
+        let mut woken = Vec::new();
+        if woken.try_reserve(f.waiters.len()).is_err() {
+            return Err(NtStatus::INSUFFICIENT_RESOURCES);
+        }
+        f.value = value;
+        for w in f.waiters.iter() {
+            // The room is reserved above, so this cannot fail.
+            if w.value <= value && woken.try_push(w.wake.clone()).is_err() {
+                break;
+            }
+        }
+        woken
+    };
+    event("fence signalled", global, value);
+    for wake in &woken {
+        wait::set_signal(wake, 1);
+    }
+    Ok(())
+}
+
+/// IOCTL_FENCE_WAIT: until the timeline reaches `value`. A value it is
+/// already at or past is answered at once; otherwise the caller waits on
+/// an event of its own that a signal reaching the value sets.
+pub fn fence_wait(global: u32, value: u64, timeout: Timeout) -> NtStatus {
+    let wake = {
+        let mut table = TABLE.lock();
+        let Some(i) = table.find_fence(global) else { return NtStatus::INVALID_HANDLE };
+        if table.fences[i].value >= value {
+            return NtStatus::SUCCESS;
+        }
+        if timeout == Timeout::Poll {
+            return NtStatus::TIMEOUT;
+        }
+        if table.fences[i].waiters.len() >= FENCE_WAITER_MAX {
+            return NtStatus::INSUFFICIENT_RESOURCES;
+        }
+        let notify = Event { kind: EventType::Notification, dispatcher: Dispatcher::new(0) };
+        let Ok(wake) = KObject::new(ObjectBody::Event(notify)) else {
+            return NtStatus::NO_MEMORY;
+        };
+        let entry = FenceWaiter { value, wake: wake.clone() };
+        if table.fences[i].waiters.try_push(entry).is_err() {
+            return NtStatus::NO_MEMORY;
+        }
+        wake
+    };
+    event("fence waiting", global, value);
+    let objects = [wake];
+    let status = wait::wait_for_alertable(&objects, false, timeout, false);
+    let mut table = TABLE.lock();
+    let Some((i, j)) = table.find_fence_waiter(&objects[0]) else {
+        // Nothing withdraws an entry but the waiter itself, so this
+        // cannot happen; answering the wait's own status says so.
+        return status;
+    };
+    table.fences[i].waiters.remove(j);
+    // A signal that reached the value wins whatever ended the wait.
+    let answer = if table.fences[i].value >= value { NtStatus::SUCCESS } else { status };
+    table.drop_fence_if_unused(i);
+    drop(table);
+    event("fence woke", global, value);
+    answer
+}
+
+/// Whether any resource or fence exists, for the handover's refusal.
 pub fn any_open() -> bool {
-    TABLE.try_lock().is_none_or(|t| !t.resources.is_empty())
+    TABLE.try_lock().is_none_or(|t| !t.resources.is_empty() || !t.fences.is_empty())
 }
 
 /// The state dump's line: how many resources are registered and how
-/// many of them carry metadata (one that does not is a program between
-/// its registration and its description of the texture).
+/// many of them are described (one that is not is a program between its
+/// registration and its description of the texture), and how many
+/// shared timelines there are with how many callers waiting on them.
 pub struct Summary;
 
 impl core::fmt::Display for Summary {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match counts() {
-            Some((n, with)) => write!(f, "{n} registered, {with} with metadata"),
+            Some((n, with, fences, waiting)) => write!(
+                f,
+                "{n} registered, {with} described, {fences} fences with {waiting} waiting"
+            ),
             None => f.write_str("(lock held)"),
         }
     }
 }
 
-/// How many resources are registered, and how many carry metadata.
-fn counts() -> Option<(usize, usize)> {
+/// How many resources are registered, how many carry a description of
+/// either kind, how many fences there are and how many callers are
+/// waiting on one.
+fn counts() -> Option<(usize, usize, usize, usize)> {
     let table = TABLE.try_lock()?;
-    Some((table.resources.len(), table.resources.iter().filter(|r| r.metadata.is_some()).count()))
+    let described =
+        table.resources.iter().filter(|r| r.metadata.is_some() || r.runtime.is_some()).count();
+    Some((
+        table.resources.len(),
+        described,
+        table.fences.len(),
+        table.fences.iter().map(|f| f.waiters.len()).sum(),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        FILE_DEVICE_VIDEO, FILE_READ_ACCESS, FILE_WRITE_ACCESS, IOCTL_GET_METADATA, IOCTL_OPEN,
-        IOCTL_REGISTER, IOCTL_RELEASE, IOCTL_SECTION, IOCTL_SET_METADATA, METHOD_BUFFERED, Table,
-        ctl_code, global_handle,
+        FILE_DEVICE_VIDEO, FILE_READ_ACCESS, FILE_WRITE_ACCESS, IOCTL_FENCE_CREATE,
+        IOCTL_FENCE_OPEN, IOCTL_FENCE_RELEASE, IOCTL_FENCE_SIGNAL, IOCTL_FENCE_VALUE,
+        IOCTL_FENCE_WAIT, IOCTL_GET_METADATA, IOCTL_GET_RUNTIME, IOCTL_OPEN, IOCTL_REGISTER,
+        IOCTL_RELEASE, IOCTL_SECTION, IOCTL_SET_METADATA, IOCTL_SET_RUNTIME, METHOD_BUFFERED,
+        Table, ctl_code, global_handle,
     };
 
     /// The three numbers DXVK sends. CTL_CODE(FILE_DEVICE_VIDEO = 0x23,
@@ -404,16 +705,24 @@ mod tests {
             IOCTL_REGISTER,
             IOCTL_SECTION,
             IOCTL_RELEASE,
+            IOCTL_SET_RUNTIME,
+            IOCTL_GET_RUNTIME,
+            IOCTL_FENCE_CREATE,
+            IOCTL_FENCE_OPEN,
+            IOCTL_FENCE_SIGNAL,
+            IOCTL_FENCE_VALUE,
+            IOCTL_FENCE_WAIT,
+            IOCTL_FENCE_RELEASE,
         ];
         for (i, a) in codes.iter().enumerate() {
             for b in &codes[i + 1..] {
                 assert_ne!(a, b);
             }
         }
-        for code in [IOCTL_REGISTER, IOCTL_SECTION, IOCTL_RELEASE] {
+        for code in codes.iter().skip(3) {
             assert!((code >> 2) & 0xfff >= 0x800, "{code:#x} is not private");
         }
-        // And every one of the six is a buffered request on this device.
+        // And every one of the eleven is a buffered request on this device.
         for code in codes {
             assert_eq!(code >> 16, FILE_DEVICE_VIDEO);
             assert_eq!(code & 3, METHOD_BUFFERED);

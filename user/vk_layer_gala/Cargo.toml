@@ -19,6 +19,10 @@ bench = false
 # who holds it, and nothing a Vulkan call reaches takes it.
 gala_lock = { path = "../gala_lock" }
 
+# The way to the shared GPU resource device, shared with gdi32: one open
+# handle and one request on it.
+gala_sharedgpu = { path = "../gala_sharedgpu" }
+
 # The 32-bit build: the memory routines, 64-bit division helpers and
 # unwind personality the compiler calls on x86. Every scenario that
 # ships the Vulkan stack ships it x64 only (xtask `USER_DLLS_X86` does
