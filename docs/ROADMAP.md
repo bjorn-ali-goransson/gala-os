@@ -68,7 +68,8 @@ The ordering rules in force (set by the owner):
 itself.** In order:
 1. **The desktop on ARM** (item AR, "Next" 0): the downloadable
    aarch64 image boots to a desktop that keyboard and mouse can use
-   (done), GTK programs on aarch64 (done), `arm_lx_wl_popup`'s hang.
+   (done), GTK programs on aarch64 (done), `arm_lx_wl_popup`'s hang
+   (done: AR "Next" 1).
 2. **The installer** (item IN): gala installed from its USB image onto
    a machine's disk, which then boots by itself.
 3. **Live update working end to end** (items R8 and R9, on item HW's
@@ -228,7 +229,7 @@ has a section under "Open items".
 | LX | Linux personality | in progress | seams 2, 3, 6 and milestone 1 done, seam 4's Linux side (links, case-sensitive directories, modes kept); static busybox runs (milestone 2), TCP sockets, threads, futex, epoll; file mappings, glibc's dynamic programs (LD step 1); seam 5's first core object, AF_UNIX sockets, and memfd (LD step 2) |
 | CT | Linux containers: Podman and Docker on Linux, reached from Windows | in progress | the WSL facade's core (`wsl`, `wsl_terminal`); next the Linux side first: rootless Podman, then cgroups, networking, rootful Podman and Docker Engine, nesting, then Kubernetes (k3s, kind); then Docker's Windows CLI over a relayed `\\.\pipe\docker_engine` and Podman for Windows; Docker Desktop in "Later" |
 | LD | Desktop Linux applications | in progress | step 1: dynamically linked glibc programs run through ld.so (`lx_dyn`); step 2: memfd and AF_UNIX sockets with SCM_RIGHTS (`lx_memfd`, `lx_unix`), the Wayland wire format (`wl_abi`) and the first in-kernel Wayland server (wl_compositor, wl_shm, xdg_wm_base, wl_output; toplevels as desktop windows: `lx_wl`), wl_seat input and window control (`lx_wl_input`), weston-simple-shm (`lx_simple_shm`), popups (`lx_wl_popup`); step 3: the first GTK program, its window drawn and clicked (`lx_gtk`, GTK 3 on a Linux root of Ubuntu's packages); step 5: X11 programs through rootless Xwayland, gala its window manager, xterm on a pty (`lx_xterm`), GTK under X11 (`lx_gtk_x11`); step 6's first part: a distribution's desktop in one window (`lx_xdesktop`); step 7: Linux distributions in the start menu (`linux_menu`); step 9: GIMP 3.2 in batch mode, its saved file Ubuntu 26.04's byte for byte (`lx_gimp_batch`; System V shared memory: `lx_shm`; sysinfo: `lx_sysinfo`), and on the desktop: its window, in.png opened, Colors > Invert and File > Export, the exported file Ubuntu 26.04's byte for byte (`lx_gimp`); next: all of GIMP's plug-ins |
-| AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 156 x64 scenarios run on it as ARM64 twins; state dumps at a timeout; Linux programs run on aarch64 too (40 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: the popup hang, rpcrt4's floating-point arguments, the firmware countdown's cause, a real ARM64 machine |
+| AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 156 x64 scenarios run on it as ARM64 twins; state dumps at a timeout; Linux programs run on aarch64 too (40 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: rpcrt4's floating-point arguments, the firmware countdown's cause, a real ARM64 machine |
 | VM | Virtual machines on gala | later | wanted, not scheduled (the owner); step 1: QEMU's emulation (TCG) as an ordinary program, a small Linux guest booted inside gala; step 2: gala as the hypervisor (VT-x/AMD-V, ARM's EL2) behind Linux's `/dev/kvm`, then the Windows Hypervisor Platform (`WinHvPlatform.dll`) |
 | XT | 64-bit Windows programs on ARM64 | planned | dynamic binary translation of x64 code, then 32-bit x86 (WOW64 on ARM; Office's x86 installer); after AR |
 | AN | Android applications | planned | binder, ART, SwiftShader graphics; x86_64 images first |
@@ -6391,17 +6392,24 @@ on the seams item PT prepared: native ARM64 Windows programs
    on x64: their console programs never made it live);
    `desktop_at_boot` and `arm_desktop_at_boot` boot as the images do and
    check the desktop, the start menu from the Windows key and from a
-   click. Left: item 1 below (the popup hang),
-   and the hardware a real machine has (item HW). The aarch64 image's
-   command line is the twin's; x64's adds the Go programs.
-1. `arm_lx_wl_popup`'s hang (open): once on CI, wl_popup_test blocked
-   reading its socket in a roundtrip after the "anchor bottom" popup's
-   commit while the server's thread waited too (a wakeup lost, or a
-   request answered with nothing; the server had served 79 requests
-   and had no events waiting); not reproduced locally (0 of 224 boots
-   with 4 at once beside 2-3 busy host loops), nor on CI since. The
-   state dump now says which (`a round would find work`, each
-   client's socket) and names Linux calls in the flight records.
+   click. Left: the hardware a real machine has (item HW). The
+   aarch64 image's command line is the twin's; x64's adds the Go
+   programs.
+1. `arm_lx_wl_popup`'s hang (done): wl_popup_test blocked for good
+   reading its socket in a roundtrip whose answer the server had
+   written. The cause its state dump fits: the timer preempted the
+   client between `prepare` and the second look of
+   `lx::unix::wait_on` (the answer had come before `prepare`, its wake
+   finding the thread running), and preemption then blocked it as
+   `wait` would. Fixed by the invariant "preemption never
+   blocks a thread" (ARCHITECTURE "Threads and scheduling"). Regression:
+   `onecpu_lx_unix_wait` and its twin widen that window in every
+   AF_UNIX wait (`failpoint=unix_wait:spin:30`, one CPU, unix_test's
+   ping-pong with a forked peer) and must end; with preemption blocking
+   waiters again they hang at the run's limit. A hang of this shape
+   shows in the state dump as `Waiting ... at <site>, off its CPU
+   before its wait`; the flight records carry each preemption there
+   (`preempted-wait`, `wait-resumed`).
 2. User mode, the rest. Done: the desktop Linux applications run on
    aarch64 from their roots' arm64 builds (`DEBS_ARM64`) and pass in
    CI's gate: GTK (`arm_lx_gtk`, `arm_lx_gtk_x11`), xterm, a

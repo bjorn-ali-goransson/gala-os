@@ -4997,8 +4997,9 @@ each packet; a filter picks programs (`cargo xtask fault-test pipe_test
 --sweep`; a full heap sweep is about 14,800 runs in four minutes, a frame
 sweep about 3,500). A failed run's whole log is in
 `target/failed/fault-<program>-<rule>-<seed>.log`. In QEMU: the
-`failpoint_*` boot scenarios and `pagefile_fail` (`pageout:nth:1`: the
-page file's first write fails), or `failpoint=heap:every:97 failseed=7` on
+`failpoint_*` boot scenarios, `pagefile_fail` (`pageout:nth:1`: the
+page file's first write fails) and `onecpu_lx_unix_wait` (and its twin:
+`unix_wait:spin:30` widens every AF_UNIX wait on one CPU), or `failpoint=heap:every:97 failseed=7` on
 any command line (debug builds). Add a program to `FAULT_PROGRAMS` once
 its sweep passes.
 
@@ -5133,6 +5134,14 @@ formats.
   `replay: diverged at ...` names the first input the recording did not
   have (the run took another path, or a helper thread ran longer).
 - **A slow disk**: `failpoint=disk_io:delay:<ms>` (with `persist`).
+- **A wakeup lost inside a wait**: `failpoint=unix_wait:spin:<ms>` spins
+  in each AF_UNIX wait that would block, before `prepare` and after it,
+  so a peer's change lands while the waiter runs and the timer preempts
+  it between the halves; on one CPU (`onecpu_` scenarios) the peer is
+  what runs. `sched: preempted between prepare_wait and wait: N times`
+  after the summary says the window was hit. A hang then shows its
+  waiter in the state dump as `Waiting ... at <site>, off its CPU
+  before its wait` (ARCHITECTURE "Threads and scheduling").
 - Keep checked-in recordings (`user/replay_test/replay_test.rec`)
   readable: a format change bumps `replay::VERSION` and the reader keeps
   the previous version.

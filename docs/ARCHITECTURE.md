@@ -646,6 +646,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `calwrong`, `calstall` | clock-calibration tests: the first calibration of the cycle counter 20x low (the RTC check must catch it; also on aarch64, `arm_clock`), or the boot CPU stalled inside the calibration (x86-64; scenarios `clockcal_*`; "Interrupts and time") |
 | `failpoint=<point>:<mode>:<n>[,...]` | fault injection while the `start=`/`run=` programs run (debug builds; "Fault injection"). Points `heap`, `frame`, `disk_io`, `net_tx`, `pageout`; modes `every:<n>` (the n-th, 2n-th, ... occurrence fails), `nth:<n>` (only the n-th), `random:<per-mille>` (from `failseed=`). Example: `failpoint=heap:every:97,net_tx:random:50` |
 | `failpoint=disk_io:delay:<ms>` | added latency: each disk request waits that long first, nothing fails (debug builds; R7) |
+| `failpoint=unix_wait:spin:<ms>` | a widened window: each AF_UNIX wait that would block spins that long (1-1000) before its `prepare` and again after it, interrupts on, nothing fails (debug builds; `onecpu_lx_unix_wait`) |
 | `failseed=<n>` | seed of the `random` failpoints (default 0): the same seed fails the same occurrences |
 | `failtrace` | log each injected failure with a backtrace (`cargo xtask symbolize` resolves it) |
 | `clock=<items>` | clock control while the programs run (debug builds; "Clock control"): `control` (the test-only GalaClockControl call is allowed), `freeze`, `rate:<n>[/<d>]`, `advance:<seconds>`, `system:<UNIX seconds>` (the system time when the programs start). Example: `clock=control,freeze,system:2147483648` |
@@ -989,7 +990,26 @@ Invariants:
   sleeper after `prepare` (`lx::wait::block`), and a shell preempted
   there, blocked as if in `wait`, slept through its children's SIGCHLD
   for good (`arm_lx_xdesktop`'s sh in `wait`; the selftest
-  `preempted_waiter_runs_on_to_wait`).
+  `preempted_waiter_runs_on_to_wait`), and a Wayland client preempted
+  between `prepare` and the second look of `lx::unix::wait_on`, its
+  answer come before `prepare`, slept with the answer in its socket
+  (`arm_lx_wl_popup`). End to end: `onecpu_lx_unix_wait` (and its twin)
+  widens that window in every AF_UNIX wait
+  (`failpoint=unix_wait:spin:30`, "Fault injection") on one CPU, where
+  the peer runs in the first half and preempts the waiter in the
+  second; unix_test must end (it hangs when preemption blocks).
+  What shows it: each such preemption is a `preempted-wait` flight
+  record (the thread, its wait site's line) and its next run a
+  `wait-resumed` one (waiting again, woken meanwhile, deadline passed);
+  `sched::preempted_waits` counts them (the state dump's `sched: ...
+  slots; preempted between prepare_wait and wait N times`, and after a
+  failpoint summary). The state dump's `sched: thread` line of a
+  `Waiting` thread says where it is in its wait: `in its wait`
+  (`Thread::in_wait`: off its CPU through its own `wait`), `running to
+  its wait` (on its CPU between the halves), or `off its CPU before its
+  wait (nothing runs it on to it)`, the shape this invariant rules
+  out; a ready thread preempted there reads `(preempted in its wait at
+  <site>: queued to run on to it)`.
 
 ## NT personality
 
@@ -18294,6 +18314,7 @@ the caller then fails as it would for real.
 | `disk_io` | `disk::request` (each virtio-blk request) | `DiskError::Device` (or a delay: `delay` mode) |
 | `net_tx` | the transmit tokens of virtio-net and the loopback device | the packet is dropped (TCP retransmits) |
 | `pageout` | each write of a batch of pages to the page file (`nt::pagefile`) | the write fails as the disk's would: the batch stays in memory, its slots free again (`pagefile_fail`) |
+| `unix_wait` | each AF_UNIX wait that would block (`lx::unix::wait_on`) | nothing fails: `spin` mode only, `failpoint::spin_ms` |
 
 - **Syntax**: kernel command line `failpoint=<point>:<mode>:<n>[,...]`,
   `failseed=<n>`, `failtrace`; gala-um takes `um --failpoint=...
@@ -18304,7 +18325,14 @@ the caller then fails as it would for real.
   occurrences repeats; threads on several CPUs may reorder them), and
   `delay:<ms>` (`disk_io` only, at most 10000: nothing fails, each
   request first waits `ms` of real time; scenario
-  `failpoint_disk_delay`, persist_test on a slow disk). The NIC's
+  `failpoint_disk_delay`, persist_test on a slow disk), and `spin:<ms>`
+  (`unix_wait` only, 1 to 1000: nothing fails, each wait spins `ms` of
+  real time before `prepare` and again after it, interrupts on, so a
+  peer's change lands while the waiter runs and the timer preempts it
+  between the halves of its wait; `onecpu_lx_unix_wait`, "Threads and
+  scheduling"; the summary reads `unix_wait N checked, N spun <ms> ms
+  around prepare`, then `sched: preempted between prepare_wait and
+  wait: M times` when M is not 0). The NIC's
   transmit path holds the stack's lock, so `net_tx` has no delay mode;
   its faults are drops and `netreset=`.
 - **Armed only while programs run**: the kernel arms the rules before
@@ -18340,7 +18368,8 @@ the caller then fails as it would for real.
   `failpoint_random` run hello, file_test, kernel32_test and
   process_test with failures injected; `failpoint_disk` runs
   persist_test with every other disk request failing; each requires a
-  clean end (boot ok, every address space freed).
+  clean end (boot ok, every address space freed). `onecpu_lx_unix_wait`
+  and its twin run unix_test with every AF_UNIX wait widened (above).
 - **Invariant**: an operation that cannot fail on Windows (ending one's
   own process, completing an I/O request that has finished) must not
   allocate on its way, or must allocate beforehand (ROADMAP R2 lists

@@ -654,6 +654,12 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     failpoint::disarm();
     if failpoint::configured() {
         info!("failpoint: {}", failpoint::Summary);
+        // Whether a widened window (`unix_wait:spin`) was hit: preemption
+        // there, each waiter queued to run on to its wait.
+        let n = sched::preempted_waits();
+        if n > 0 {
+            info!("sched: preempted between prepare_wait and wait: {n} times");
+        }
     }
     replay::finish();
 

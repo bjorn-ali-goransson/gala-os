@@ -16,13 +16,20 @@
 //! - `failpoint=disk_io:delay:5`: nothing fails, each disk request waits
 //!   5 ms first (added latency, live mocking R7; `disk_io` only, whose
 //!   callers may sleep);
+//! - `failpoint=unix_wait:spin:30`: nothing fails, each AF_UNIX wait that
+//!   would block spins 30 ms before its `prepare` and 30 ms after it,
+//!   interrupts on (`lx::unix::wait_on`): a peer's change lands while the
+//!   waiter still runs, and the timer preempts it between `prepare` and
+//!   its second look (ARCHITECTURE "Threads and scheduling", preempted
+//!   waits; scenario `onecpu_lx_unix_wait`);
 //! - several, comma-separated: `failpoint=heap:every:97,disk_io:nth:3`.
 //!
 //! Points: `heap` (the kernel heap's global allocator: every fallible
 //! allocation path goes through it), `frame` (the physical frame
 //! allocator), `disk_io` (each virtio-blk request), `net_tx` (each packet
 //! sent: it is dropped, as a lost packet), `pageout` (each write of a
-//! batch of pages to the page file: the disk fails it, `nt::pagefile`).
+//! batch of pages to the page file: the disk fails it, `nt::pagefile`),
+//! `unix_wait` (each AF_UNIX wait that would block; `spin` only).
 //!
 //! The rules apply only while armed (`arm`/`disarm`): the kernel arms them
 //! while the `start=`/`run=` programs run, gala-um while its program runs,
@@ -50,13 +57,14 @@ pub enum Point {
     DiskIo = 2,
     NetTx = 3,
     PageOut = 4,
+    UnixWait = 5,
 }
 
-const POINTS: usize = 5;
+const POINTS: usize = 6;
 
 impl Point {
     pub const ALL: [Point; POINTS] =
-        [Point::Heap, Point::Frame, Point::DiskIo, Point::NetTx, Point::PageOut];
+        [Point::Heap, Point::Frame, Point::DiskIo, Point::NetTx, Point::PageOut, Point::UnixWait];
 
     pub const fn name(self) -> &'static str {
         match self {
@@ -65,6 +73,7 @@ impl Point {
             Point::DiskIo => "disk_io",
             Point::NetTx => "net_tx",
             Point::PageOut => "pageout",
+            Point::UnixWait => "unix_wait",
         }
     }
 
@@ -86,6 +95,11 @@ pub enum Mode {
     /// latency, live mocking R7). Only for points whose callers may
     /// sleep: `disk_io`.
     Delay(u64),
+    /// Nothing fails; each occurrence spins n milliseconds with interrupts
+    /// on, at the places the caller chooses (a window widened for the
+    /// timer's preemption to land in). Only `unix_wait`, which has no
+    /// other mode.
+    Spin(u64),
 }
 
 /// A configuration: the mode of each point (by `Point as usize`).
@@ -115,12 +129,15 @@ pub fn parse(spec: &str) -> Result<Config, ParseError> {
         let point = Point::from_name(point).ok_or(ParseError::UnknownPoint)?;
         let n: u64 = n.parse().map_err(|_| ParseError::BadNumber)?;
         let mode = match mode {
+            _ if point == Point::UnixWait && mode != "spin" => return Err(ParseError::UnknownMode),
             "every" if n > 0 => Mode::Every(n),
             "nth" if n > 0 => Mode::Nth(n),
             "random" if n <= 1000 => Mode::Random(n),
             "delay" if point != Point::DiskIo => return Err(ParseError::UnknownMode),
             "delay" if n <= 10_000 => Mode::Delay(n),
-            "every" | "nth" | "random" | "delay" => return Err(ParseError::BadNumber),
+            "spin" if point != Point::UnixWait => return Err(ParseError::UnknownMode),
+            "spin" if (1..=1000).contains(&n) => Mode::Spin(n),
+            "every" | "nth" | "random" | "delay" | "spin" => return Err(ParseError::BadNumber),
             _ => return Err(ParseError::UnknownMode),
         };
         config[point as usize] = Some(mode);
@@ -144,7 +161,7 @@ pub fn decide(mode: Mode, point: Point, n: u64, seed: u64) -> bool {
             let h = mix(seed ^ mix(n ^ ((point as u64) << 56)).wrapping_add(0x9e37_79b9_7f4a_7c15));
             h % 1000 < per_mille
         }
-        Mode::Delay(_) => false,
+        Mode::Delay(_) | Mode::Spin(_) => false,
     }
 }
 
@@ -154,6 +171,7 @@ const EVERY: u8 = 1;
 const NTH: u8 = 2;
 const RANDOM: u8 = 3;
 const DELAY: u8 = 4;
+const SPIN: u8 = 5;
 
 /// The configured rules (stored by `configure`).
 static KIND: [AtomicU8; POINTS] = [const { AtomicU8::new(NONE) }; POINTS];
@@ -181,6 +199,7 @@ pub fn configure(config: &Config, seed: u64) {
             Some(Mode::Nth(n)) => (NTH, n),
             Some(Mode::Random(n)) => (RANDOM, n),
             Some(Mode::Delay(n)) => (DELAY, n),
+            Some(Mode::Spin(n)) => (SPIN, n),
         };
         KIND[i].store(kind, Relaxed);
         ARG[i].store(arg, Relaxed);
@@ -269,6 +288,21 @@ pub fn delay_ms(point: Point) -> u64 {
     ARG[i].load(Relaxed)
 }
 
+/// Milliseconds the caller should spin at each of its places for this
+/// occurrence of `point` (`spin` mode; 0 otherwise, or not armed). Counts
+/// the occurrence as checked and as widened: the caller calls this alone
+/// (no `hit`).
+#[inline]
+pub fn spin_ms(point: Point) -> u64 {
+    if !armed(point) || KIND[point as usize].load(Relaxed) != SPIN {
+        return 0;
+    }
+    let i = point as usize;
+    COUNT[i].fetch_add(1, Relaxed);
+    FAILED[i].fetch_add(1, Relaxed);
+    ARG[i].load(Relaxed)
+}
+
 /// `failtrace` on the kernel command line (um: `--failtrace`): each
 /// injected failure is logged with a backtrace, to find the code that
 /// mishandled it (the failure itself may surface much later).
@@ -330,10 +364,10 @@ impl core::fmt::Display for Summary {
                 p.name(),
                 COUNT[i].load(Relaxed),
                 FAILED[i].load(Relaxed),
-                if KIND[i].load(Relaxed) == DELAY {
-                    DelayText(Some(ARG[i].load(Relaxed)))
-                } else {
-                    DelayText(None)
+                match KIND[i].load(Relaxed) {
+                    DELAY => DelayText::Delay(ARG[i].load(Relaxed)),
+                    SPIN => DelayText::Spin(ARG[i].load(Relaxed)),
+                    _ => DelayText::Failed,
                 }
             )?;
         }
@@ -341,14 +375,20 @@ impl core::fmt::Display for Summary {
     }
 }
 
-/// "failed", or "delayed by <n> ms" for a `delay` rule (no allocation).
-struct DelayText(Option<u64>);
+/// "failed", "delayed by <n> ms" for a `delay` rule or "spun <n> ms" for
+/// a `spin` rule (no allocation).
+enum DelayText {
+    Failed,
+    Delay(u64),
+    Spin(u64),
+}
 
 impl core::fmt::Display for DelayText {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self.0 {
-            Some(ms) => write!(f, "delayed by {ms} ms"),
-            None => f.write_str("failed"),
+        match *self {
+            DelayText::Delay(ms) => write!(f, "delayed by {ms} ms"),
+            DelayText::Spin(ms) => write!(f, "spun {ms} ms around prepare"),
+            DelayText::Failed => f.write_str("failed"),
         }
     }
 }
@@ -363,6 +403,18 @@ mod tests {
         assert_eq!(parse("net_tx:delay:5"), Err(ParseError::UnknownMode));
         assert_eq!(parse("disk_io:delay:20000"), Err(ParseError::BadNumber));
         assert!(!decide(Mode::Delay(5), Point::DiskIo, 1, 0));
+    }
+
+    #[test]
+    fn spin_rules() {
+        let c = parse("unix_wait:spin:30").unwrap();
+        assert_eq!(c[Point::UnixWait as usize], Some(Mode::Spin(30)));
+        assert_eq!(parse("disk_io:spin:30"), Err(ParseError::UnknownMode));
+        assert_eq!(parse("unix_wait:every:3"), Err(ParseError::UnknownMode));
+        assert_eq!(parse("unix_wait:delay:3"), Err(ParseError::UnknownMode));
+        assert_eq!(parse("unix_wait:spin:0"), Err(ParseError::BadNumber));
+        assert_eq!(parse("unix_wait:spin:1001"), Err(ParseError::BadNumber));
+        assert!(!decide(Mode::Spin(5), Point::UnixWait, 1, 0));
     }
 
     #[test]
@@ -427,7 +479,7 @@ mod tests {
     fn counts_only_while_armed() {
         // heap and disk_io: no other host test reaches those checks (the
         // host tests' allocator is std's; disk tests stop before I/O).
-        configure_from("heap:every:3,disk_io:nth:2", Some("1")).unwrap();
+        configure_from("heap:every:3,disk_io:nth:2,unix_wait:spin:7", Some("1")).unwrap();
         assert!(configured());
         // Not armed: nothing fails, nothing counted.
         assert!((0..10).all(|_| !hit(Point::Heap)));
@@ -437,13 +489,20 @@ mod tests {
         assert!(!hit(Point::DiskIo));
         assert!(hit(Point::DiskIo));
         assert!(!hit(Point::DiskIo));
+        assert_eq!(spin_ms(Point::UnixWait), 7);
+        assert_eq!(spin_ms(Point::DiskIo), 0, "not a spin rule");
         // No rule: never fails.
         assert!(!armed(Point::Frame));
         disarm();
         assert!(!hit(Point::Heap));
+        assert_eq!(spin_ms(Point::UnixWait), 0, "not armed");
         let mut s = String::new();
         core::fmt::write(&mut s, format_args!("{Summary}")).unwrap();
-        assert_eq!(s, "heap 7 checked, 2 failed; disk_io 3 checked, 1 failed");
+        assert_eq!(
+            s,
+            "heap 7 checked, 2 failed; disk_io 3 checked, 1 failed; \
+             unix_wait 1 checked, 1 spun 7 ms around prepare"
+        );
         configure(&[None; POINTS], 0);
         assert!(!configured());
     }

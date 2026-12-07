@@ -27,7 +27,24 @@ pub enum Kind {
     ProcessExit = 3,
     /// The watchdog's own mark: a = the CPU it found stuck.
     Watchdog = 4,
+    /// The timer preempted a thread between `prepare_wait` and `wait`: it
+    /// is queued to run on to its wait, not blocked (ARCHITECTURE
+    /// "Threads and scheduling"). a = the scheduler's thread id (index |
+    /// generation << 32, as the state dump's `sched: thread` lines number
+    /// it), b = the line of its wait site (`prepare_wait`'s caller, which
+    /// the state dump names with its file).
+    PreemptedWait = 5,
+    /// That thread runs again: a = its id, b = how its wait stands
+    /// ([`RESUMED_WAITING`], [`RESUMED_WOKEN`], [`RESUMED_TIMED_OUT`]).
+    WaitResumed = 6,
 }
+
+/// A `wait-resumed` record's outcome: `Waiting` again, its `wait` to come.
+pub const RESUMED_WAITING: u64 = 0;
+/// Woken while it was queued: its `wait` returns at once.
+pub const RESUMED_WOKEN: u64 = 1;
+/// Its deadline passed while it was queued: its `wait` times out.
+pub const RESUMED_TIMED_OUT: u64 = 2;
 
 impl Kind {
     #[cfg_attr(any(test, feature = "hosted"), allow(dead_code))]
@@ -37,6 +54,8 @@ impl Kind {
             2 => "syscall-done",
             3 => "process-exit",
             4 => "watchdog",
+            5 => "preempted-wait",
+            6 => "wait-resumed",
             _ => "?",
         }
     }
@@ -251,7 +270,39 @@ pub fn dump(cpus: u64, max: usize, mut print: impl FnMut(core::fmt::Arguments)) 
                 service(a & 0xffff_ffff),
                 a >> 32
             )),
+            5 => print(format_args!(
+                "flight: {t} cpu {cpu} {} {a:#x} {b:#x} (sched thread {} preempted between \
+                 prepare_wait and wait, its wait at line {b}: queued to run on to it)",
+                Kind::name(kind),
+                SchedThread(a)
+            )),
+            6 => print(format_args!(
+                "flight: {t} cpu {cpu} {} {a:#x} {b:#x} (sched thread {} runs on: {})",
+                Kind::name(kind),
+                SchedThread(a),
+                match b {
+                    RESUMED_WAITING => "waiting again",
+                    RESUMED_WOKEN => "woken meanwhile",
+                    RESUMED_TIMED_OUT => "its deadline passed",
+                    _ => "?",
+                }
+            )),
             _ => print(format_args!("flight: {t} cpu {cpu} {} {a:#x} {b:#x}", Kind::name(kind))),
+        }
+    }
+}
+
+/// A scheduler thread id as the state dump's `sched: thread` lines print
+/// it: `6`, or `6.2` for a reused slot.
+#[cfg(not(any(test, feature = "hosted")))]
+struct SchedThread(u64);
+
+#[cfg(not(any(test, feature = "hosted")))]
+impl core::fmt::Display for SchedThread {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 >> 32 {
+            0 => write!(f, "{}", self.0 & 0xffff_ffff),
+            g => write!(f, "{}.{g}", self.0 & 0xffff_ffff),
         }
     }
 }

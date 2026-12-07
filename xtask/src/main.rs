@@ -6690,6 +6690,7 @@ const ARM64_TWINS: &[&str] = &[
     "cert_test",
     "kernel32_misc_test",
     "onecpu_smp",
+    "onecpu_lx_unix_wait",
     "kernel32_env_test",
     "ledger_test",
     "smpsem_test",
@@ -14388,6 +14389,29 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["personality linux", "run: end /lx/unix_test-pie", BOOT_OK_MARKER],
     },
     Scenario {
+        // user/lx/unix_test on one CPU with every AF_UNIX wait that would
+        // block widened (`failpoint=unix_wait:spin:30`, ARCHITECTURE
+        // "Fault injection"): 30 ms before `prepare`, so the peer's write
+        // lands while the reader still runs (its wake is lost), and 30 ms
+        // after, so the timer preempts the reader between `prepare` and
+        // its second look. Its ping-pong must end all the same, the
+        // transcript expected.txt's: preemption never blocks a thread
+        // between prepare_wait and wait (ARCHITECTURE "Threads and
+        // scheduling"; it hung here before that). The sched line says the
+        // window was hit.
+        name: "onecpu_lx_unix_wait",
+        cmdline: "qemu_exit lxrun=/lx/unix_test lxargs=./unix_test failpoint=unix_wait:spin:30",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "run: end /lx/unix_test",
+            "failpoint: unix_wait ",
+            "spun 30 ms around prepare",
+            "sched: preempted between prepare_wait and wait: ",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // user/lx/wl_test (LD step 2): a Wayland client over a raw AF_UNIX
         // socket against the kernel's Wayland server (`wayland=on`, at
         // /run/user/1000/wayland-0): the registry, wl_shm with a memfd
@@ -15013,6 +15037,7 @@ fn events_flag() -> String {
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
     ("hook_match_test", "hook_test"),
+    ("onecpu_lx_unix_wait", "lx_unix"),
     ("d2d1_window", "d2d1_test"),
     ("d2d1_window", "d2d1_window"),
     ("office_install_gui", "office_install"),

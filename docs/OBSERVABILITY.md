@@ -1020,7 +1020,12 @@ last 256 records, kept whether the event stream is on or not. A record
 is three words (time << 8 | kind, two values): one atomic increment and
 three stores. Kinds: `syscall` (number | pid << 32, thread id),
 `syscall-done` (number | thread id << 32, status), `process-exit` (pid, status),
-`watchdog` (the CPU found stuck). A Linux call's number carries bit 31
+`watchdog` (the CPU found stuck), `preempted-wait` (the scheduler's
+thread id as `sched: thread` lines print it, the line of its wait site:
+the timer preempted it between `prepare_wait` and `wait`, and it is
+queued to run on to its wait) and `wait-resumed` (that thread id, then
+`waiting again`, `woken meanwhile` or `its deadline passed`: it ran
+again; ARCHITECTURE "Threads and scheduling"). A Linux call's number carries bit 31
 (`flight::LINUX`) and is named from the machine's Linux table (x86-64's
 or aarch64's), an NT call's from NT's. Printed merged by time as
 `flight:` lines (service names, pid and tid on system calls) after a
@@ -1154,11 +1159,17 @@ a new line, since QEMU's end can cut the guest's last one off):
    (`process: pid P (x.exe) commit N KiB, R reservations, G regions; paged U/L (peak P) nonpaged
    U/L (peak P) handles N/L (peak P) refused R`, bytes), every
    scheduler thread (after `sched: M threads (dead ones not reaped yet
-   among them) in S slots`; a waiting one with where its wait began:
-   `sched: thread N (x) Waiting { until_tick: None } at
-   kernel/src/lx/futex.rs:304`, the caller of `prepare_wait` through
-   `#[track_caller]` wrappers: for a Linux thread, the wait object the
-   NT lines do not name), the ledger, every registry change
+   among them) in S slots; preempted between prepare_wait and wait P
+   times`; a waiting one with where its wait began and how far it is
+   in it: `sched: thread N (x) Waiting { until_tick: None } at
+   kernel/src/lx/futex.rs:304, in its wait`, the caller of
+   `prepare_wait` through `#[track_caller]` wrappers: for a Linux
+   thread, the wait object the NT lines do not name; `, running to its
+   wait` while on its CPU between `prepare_wait` and `wait`; `, off its
+   CPU before its wait (nothing runs it on to it)` is a lost wakeup the
+   scheduler made, ARCHITECTURE "Threads and scheduling"; a ready
+   thread the timer preempted there: `(preempted in its wait at
+   <site>: queued to run on to it)`), the ledger, every registry change
    notification armed (`statedump: registry watch pid P key K
    subordinate S filter F tree T waiting N (B thread-bound) change kept
    C`: who waits on which key), C:'s write-back (`statedump: persist:
