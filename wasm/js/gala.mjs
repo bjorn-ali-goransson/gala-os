@@ -34,6 +34,69 @@ export const BLOCK_VERSION = 1;
 export const INPUT = { pointer: 1, key: 2, wheel: 3 };
 export const CONTROL = { dump: 1, end: 2 };
 
+// The pool of started Workers (docs/GALA_WEB.md "Threads"): Workers that
+// instantiated the module and wait for a thread, so the kernel's
+// gala_spawn (on any Worker) starts one at once instead of asking the
+// page's main thread for a new Worker. Its words, in a SharedArrayBuffer
+// of its own (not the module's memory: it exists before the kernel):
+// idle Workers, offers made and taken, a signal word idle Workers wait
+// on, then a ring of offers (state 0 empty / 1 ready, thread id, stack
+// top, storage, name length, name bytes). An offer is made only after
+// reserving an idle Worker (idle - 1), so offers in the ring never
+// outnumber the Workers waiting for them, and the ring (64) never fills
+// (the pool is at most POOL_MAX).
+export const POOL = {
+  idle: 0, offered: 1, taken: 2, signal: 3, size: 4, entries: 8,
+  entryWords: 24, nameBytes: 64, ring: 64,
+};
+export const POOL_MAX = 16;
+
+export function makePool() {
+  return new Int32Array(new SharedArrayBuffer((POOL.entries + POOL.ring * POOL.entryWords) * 4));
+}
+
+// Hands thread `id` to an idle Worker of `pool`; false if none is idle.
+export function poolOffer(pool, id, stackTop, tls, nameBytes) {
+  for (;;) {
+    const idle = Atomics.load(pool, POOL.idle);
+    if (idle <= 0) return false;
+    if (Atomics.compareExchange(pool, POOL.idle, idle, idle - 1) === idle) break;
+  }
+  const n = Atomics.add(pool, POOL.offered, 1);
+  const e = POOL.entries + (n % POOL.ring) * POOL.entryWords;
+  const name = nameBytes.subarray(0, POOL.nameBytes);
+  pool[e + 1] = id;
+  pool[e + 2] = stackTop;
+  pool[e + 3] = tls;
+  pool[e + 4] = name.length;
+  new Uint8Array(pool.buffer, (e + 8) * 4, POOL.nameBytes).set(name);
+  Atomics.store(pool, e, 1);
+  Atomics.add(pool, POOL.signal, 1);
+  Atomics.notify(pool, POOL.signal);
+  return true;
+}
+
+// On a pool Worker: counts itself idle (then calls `idle()`) and waits
+// for an offer; returns { id, stackTop, tls, name }.
+export function poolTake(pool, idle) {
+  Atomics.add(pool, POOL.idle, 1);
+  idle?.();
+  for (;;) {
+    const signal = Atomics.load(pool, POOL.signal);
+    const n = Atomics.load(pool, POOL.taken);
+    const e = POOL.entries + (n % POOL.ring) * POOL.entryWords;
+    if (Atomics.load(pool, e) === 1 && Atomics.compareExchange(pool, POOL.taken, n, n + 1) === n) {
+      const len = pool[e + 4];
+      const name = new TextDecoder().decode(
+        new Uint8Array(pool.buffer, (e + 8) * 4, len).slice());
+      const offer = { id: pool[e + 1] >>> 0, stackTop: pool[e + 2] >>> 0, tls: pool[e + 3] >>> 0, name };
+      Atomics.store(pool, e, 0);
+      return offer;
+    }
+    Atomics.wait(pool, POOL.signal, signal);
+  }
+}
+
 // The DOM's KeyboardEvent.code to the PC keyboard's set 1 scan code (and
 // whether it is E0-extended), as the UI Events "code" specification
 // relates them; the kernel turns a scan code into the virtual key
@@ -124,7 +187,9 @@ export class Gala {
   // bytes: the module's; cmdline: the boot's command line; bundle: the
   // files `run=` runs and loads (a Uint8Array, kernel/src/web/bundle.rs),
   // or none; onDone(status): `run=` ended with that exit status.
-  constructor({ bytes, cmdline, bundle, makeWorker, log, out, onTrap, onExit, onDone }) {
+  // poolSize: started Workers kept waiting for a thread (0: none, every
+  // thread waits for its Worker to start).
+  constructor({ bytes, cmdline, bundle, makeWorker, log, out, onTrap, onExit, onDone, poolSize }) {
     this.module = new WebAssembly.Module(bytes);
     const limits = memoryLimits(bytes);
     if (!limits.shared) throw new Error('the module\'s memory is not shared (built without atomics?)');
@@ -143,6 +208,7 @@ export class Gala {
     this.bundle = bundle ?? null;
     this.block = 0;
     this.blockWaiters = [];
+    // Threads' Workers, by thread id.
     this.workers = new Map();
     this.workersMade = 0;
     this.origin = performance.timeOrigin + performance.now();
@@ -150,6 +216,14 @@ export class Gala {
       (globalThis.navigator && navigator.hardwareConcurrency) || 1));
     this.trapped = null;
     this.started = 0;
+    this.pool = makePool();
+    this.poolSize = Math.max(0, Math.min(POOL_MAX, poolSize ?? 4));
+    // Every Worker by its number; pool Workers made that are not idle yet.
+    this.byNumber = new Map();
+    this.poolMade = 0;
+    this.poolStarting = 0;
+    this.poolTaken = 0;
+    this.rejoined = 0;
   }
 
   // The memory's words (made again when it grew).
@@ -168,18 +242,35 @@ export class Gala {
   start() {
     this.started = performance.now();
     this.spawn({ id: 0, boot: true, name: 'boot' });
+    this.refill();
   }
 
-  spawn({ id, boot, stackTop, tls, name }) {
+  // A new Worker, numbered; what it is given first.
+  newWorker(extra) {
+    const number = this.workersMade++;
     const worker = this.makeWorker((m) => this.message(m));
-    this.workers.set(id, { worker, name });
-    this.workersMade++;
-    worker.postMessage({
+    this.byNumber.set(number, worker);
+    worker.postMessage(this.init({ worker: number, ...extra }));
+    return worker;
+  }
+
+  init(extra) {
+    return {
       module: this.module,
       memory: this.memory,
+      pool: this.pool,
+      poolSize: this.poolSize,
       cmdline: this.cmdline,
       origin: this.origin,
       cpus: this.cpus,
+      ...extra,
+    };
+  }
+
+  // A thread on a new Worker (the boot thread; a thread no pool Worker
+  // was idle for).
+  spawn({ id, boot, stackTop, tls, name }) {
+    const worker = this.newWorker({
       id,
       boot: !!boot,
       stackTop: stackTop ?? 0,
@@ -187,12 +278,37 @@ export class Gala {
       name,
       bundle: boot ? this.bundle : null,
     });
+    this.workers.set(id, { worker, name });
+  }
+
+  // A Worker for the pool: it instantiates the module and waits for a
+  // thread (worker.mjs, `poolTake`).
+  poolWorker() {
+    this.poolStarting++;
+    this.newWorker({ poolNumber: this.poolMade++ });
+  }
+
+  // Keeps `poolSize` Workers idle or on their way.
+  refill() {
+    while (!this.trapped && Atomics.load(this.pool, POOL.idle) + this.poolStarting < this.poolSize) {
+      this.poolWorker();
+    }
   }
 
   message(m) {
     switch (m.t) {
       case 'spawn':
         this.spawn(m);
+        break;
+      case 'idle':
+        // A new pool Worker is ready.
+        this.poolStarting--;
+        break;
+      case 'took':
+        // A pool Worker runs thread m.id now; another takes its place.
+        this.workers.set(m.id, { worker: this.byNumber.get(m.worker), name: m.name });
+        this.poolTaken++;
+        this.refill();
         break;
       case 'block': {
         this.block = m.addr;
@@ -212,9 +328,14 @@ export class Gala {
         this.out(m.bytes);
         break;
       case 'exit': {
-        const w = this.workers.get(m.id);
+        // The thread ended; its Worker went back to the pool or ends.
         this.workers.delete(m.id);
-        if (w) w.worker.terminate();
+        if (m.rejoin) {
+          this.rejoined++;
+        } else {
+          this.byNumber.get(m.worker)?.terminate();
+          this.byNumber.delete(m.worker);
+        }
         this.onExit(m.id);
         break;
       }
@@ -339,6 +460,9 @@ export class Gala {
     return {
       workers: this.workers.size,
       workersMade: this.workersMade,
+      poolTaken: this.poolTaken,
+      poolIdle: Atomics.load(this.pool, POOL.idle),
+      rejoined: this.rejoined,
       memoryBytes: this.memory.buffer.byteLength,
     };
   }

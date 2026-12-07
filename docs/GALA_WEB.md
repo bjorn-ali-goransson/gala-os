@@ -5,10 +5,10 @@ Node or a browser tab (ROADMAP WA). The design is ARCHITECTURE "The web
 platform"; this document is the working reference: the commands, the
 files, the JavaScript side and what a failure leaves behind.
 
-Status: milestone 2. The desktop boots, is drawn on a canvas and takes
-the page's pointer, keys and wheel; programs run, their x86-64 code in
+Status: milestones 1 and 3 done, 2 under way. The desktop boots, is
+drawn on a canvas and takes the page's pointer, keys and wheel; programs run, their x86-64 code in
 the interpreter (ARCHITECTURE "The x86-64 interpreter"), their files
-from the page's bundle: hello.exe and 93 of gala-um's test programs pass
+from the page's bundle: hello.exe and 95 of gala-um's test programs pass
 as wasm scenarios (`wasm_<program>`).
 
 ## Commands
@@ -64,16 +64,26 @@ The toolchain file lists the `wasm32-unknown-unknown` target and the
 
 Every kernel thread is a Worker running the module on the one shared
 memory. The kernel makes a thread (`web::threads::spawn`: its id, a 1
-MiB stack, its thread-local storage) and calls `gala_spawn`; the
-Worker that asks posts to the page's main thread, which makes the new
-Worker (a Worker's own Workers would end with it). The new Worker sets
-`__stack_pointer` to the stack's top, calls `__wasm_init_tls` with the
-storage, then `gala_thread_start(id)`. The boot Worker runs on the
-module's stack and the static block `gala_boot_tls` gives; after the
-boot it answers the page's control requests.
+MiB stack, its thread-local storage) and calls `gala_spawn`, which
+hands it to the page's **pool**: Workers that have instantiated the
+module and wait for a thread (`poolTake` in gala.mjs, on a
+SharedArrayBuffer of their own, `POOL`). An idle pool Worker takes it at
+once (`gala_spawn` returns 1); when none is idle the Worker that asks
+posts to the page's main thread, which makes a new Worker (returns 2; a
+Worker's own Workers would end with it). Either sets `__stack_pointer`
+to the stack's top, calls `__wasm_init_tls` with the storage, then
+`gala_thread_start(id)`. The page keeps `poolSize` (4; `new Gala({
+poolSize })`, at most 16) Workers idle or on their way: it makes one
+for each taken, and a Worker whose thread ended goes back to the pool
+while fewer than `poolSize` are idle (the module keeps no per-thread
+state beyond the stack pointer and storage set at each start), else it
+closes. A new Worker takes tens of milliseconds (it is made, then
+instantiates the module); a pool Worker a millisecond or two. The boot
+Worker runs on the module's stack and the static block `gala_boot_tls`
+gives; after the boot it answers the page's control requests.
 
 A thread that ends calls `gala_thread_exit`, which throws out of the
-module; its Worker tells the page, which closes it. A thread that traps
+module; its Worker tells the page and goes back to the pool or closes. A thread that traps
 (a panic aborts: `unreachable`) is logged as `web: thread N (name)
 trapped: <message>`, after the panic hook's `web: thread N (name)
 panicked at ...`; node-run.mjs then exits with status 2, the page
@@ -142,6 +152,15 @@ desktop through `desktop::inject` and bumps `read`.
   by the line discipline (`web/line.rs`).
   The platform's lines start with `web:`; the page's own with `web:
   page:` (Node's version, the memory at start, Workers made at the end).
+- Each thread's start latency (from `spawn` to `start`): `web: thread
+  N (name) started T ms after it was made, on a new Worker` when over
+  10 ms (info: a new Worker is slow by nature, the boot's threads before
+  the pool is ready), a warn line when a pool Worker was that slow; the
+  totals by kind (`web: thread starts: on the pool's Workers G given, S
+  started, mean M ms, longest L ms (thread N name), K over 10 ms; on new
+  Workers ...`) at `run=`'s end, in the end-of-run report and in the
+  state dump (`statedump: web: ...`). The page's `end` line counts its
+  Workers: made, threads started on the pool's, idle, back to it.
 - `web: booted in N ms; T threads` and `gala: boot ok` end the boot;
   `web: end of run: ...` (threads made, frames free, input read and
   refused) ends a run, after the ledger and the clock's statistics.

@@ -65,6 +65,9 @@ pub fn full_dump() {
     crate::wayland::dump();
     // Each session's windows (RS step B2).
     crate::nt::session::dump();
+    // The web platform: its threads' starts on the page's Workers.
+    #[cfg(feature = "web")]
+    crate::web::dump();
     // gala-um: the host's allocator, no frame figures worth printing.
     #[cfg(metal)]
     {

@@ -6,17 +6,21 @@
 //! with Workers for host threads.
 //!
 //! A thread is made here (its id, its stack and its thread-local storage
-//! from the heap) and started by the page: `js::spawn` asks the page's
-//! main thread for a Worker, which instantiates the module on the shared
-//! memory, sets its stack pointer and storage and calls
-//! `gala_thread_start(id)` (wasm/src/lib.rs), which is `start` here.
+//! from the heap) and started by the page: `js::spawn` hands it to one of
+//! the page's started Workers (its pool: the module already
+//! instantiated, waiting for a thread), or, when none is idle, asks the
+//! page's main thread for a new Worker. Either sets its stack pointer and
+//! storage and calls `gala_thread_start(id)` (wasm/src/lib.rs), which is
+//! `start` here. How long that took is each thread's start latency
+//! (`StartStats`: the end-of-run report and the state dump; a slow one
+//! is a warn line).
 //! A thread's stack has no guard page: a canary at its end is checked at
 //! every wait, so an overflow is reported instead of corrupting the heap
 //! silently.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -51,6 +55,10 @@ struct Slot {
     /// `Threads::interrupt` asked it to pass through the user-return hook
     /// (taken by its interpreter between budgets: `take_interrupt`).
     interrupted: AtomicBool,
+    /// When `spawn` handed it to the page (`raw_ns`; 0: the boot thread)
+    /// and how (`js::Started`).
+    made_ns: AtomicU64,
+    how: AtomicU32,
 }
 
 static SLOTS: Mutex<Vec<Arc<Slot>>> = Mutex::new(Vec::new());
@@ -68,6 +76,8 @@ fn new_slot(name: &'static str, start: Option<Start>, stack_low: usize) -> Threa
         start: Mutex::new(start),
         stack_low,
         interrupted: AtomicBool::new(false),
+        made_ns: AtomicU64::new(0),
+        how: AtomicU32::new(0),
     }));
     // Id 0 is never used (the kernel's boot thread).
     ThreadId::from_raw(slots.len())
@@ -140,18 +150,142 @@ pub fn spawn(
     // The stack grows down from its top, 16-byte aligned.
     let top = (low + STACK) & !15;
     let Ok(raw) = u32::try_from(id.as_usize()) else { return Err(SpawnError::OutOfMemory) };
-    if !js::spawn(raw, top, tls, name) {
+    let made = slot(id);
+    if let Some(s) = &made {
+        s.made_ns.store(raw_ns(), Relaxed);
+    }
+    // The page may start it before this returns: what it says of how is
+    // recorded after, and `start` waits for nothing of it.
+    let how = js::spawn(raw, top, tls, name);
+    if how == js::Started::Not {
         crate::warn!("web: the page could not start thread {raw} ({name})");
         return Err(SpawnError::OutOfMemory);
     }
+    if let Some(s) = &made {
+        s.how.store(how as u32, Relaxed);
+    }
+    match how {
+        js::Started::Pool => STARTS.pooled.given.fetch_add(1, Relaxed),
+        _ => STARTS.fresh.given.fetch_add(1, Relaxed),
+    };
     Ok(id)
+}
+
+/// A thread whose start took longer than this is a warn line: a program
+/// that gives a new thread a moment to block (iocp_test, wait_test: 20
+/// ms) sees it late.
+const SLOW_START_NS: u64 = 10_000_000;
+
+/// The start latencies (from `spawn` to `start`) of one kind of start.
+pub struct Latency {
+    /// Handed over / started; the sum and the longest of their
+    /// latencies, and the longest's thread id; how many took over
+    /// SLOW_START_NS.
+    given: AtomicU32,
+    started: AtomicU32,
+    sum_ns: AtomicU64,
+    max_ns: AtomicU64,
+    max_id: AtomicU32,
+    slow: AtomicU32,
+}
+
+impl Latency {
+    const fn new() -> Latency {
+        Latency {
+            given: AtomicU32::new(0),
+            started: AtomicU32::new(0),
+            sum_ns: AtomicU64::new(0),
+            max_ns: AtomicU64::new(0),
+            max_id: AtomicU32::new(0),
+            slow: AtomicU32::new(0),
+        }
+    }
+
+    fn record(&self, id: u32, latency: u64) {
+        self.started.fetch_add(1, Relaxed);
+        self.sum_ns.fetch_add(latency, Relaxed);
+        if self.max_ns.fetch_max(latency, Relaxed) < latency {
+            self.max_id.store(id, Relaxed);
+        }
+        if latency > SLOW_START_NS {
+            self.slow.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// `G given, S started, mean M ms, longest L ms (thread N name), K over
+/// 10 ms`.
+impl core::fmt::Display for Latency {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let started = u64::from(self.started.load(Relaxed));
+        let ms = |ns: u64| ns as f64 / 1e6;
+        let max_id = self.max_id.load(Relaxed);
+        write!(
+            f,
+            "{} given, {started} started, mean {:.2} ms, longest {:.2} ms (thread {max_id} {}), \
+             {} over {} ms",
+            self.given.load(Relaxed),
+            ms(self.sum_ns.load(Relaxed).checked_div(started).unwrap_or(0)),
+            ms(self.max_ns.load(Relaxed)),
+            name(ThreadId::from_raw(max_id as usize)),
+            self.slow.load(Relaxed),
+            SLOW_START_NS / 1_000_000,
+        )
+    }
+}
+
+/// How the page started the threads it was given (`spawn`, `start`): on
+/// the started Workers of its pool, or on new ones.
+pub struct StartStats {
+    pooled: Latency,
+    fresh: Latency,
+}
+
+pub static STARTS: StartStats = StartStats { pooled: Latency::new(), fresh: Latency::new() };
+
+/// `thread starts: on the pool's Workers ...; on new Workers ...`.
+impl core::fmt::Display for StartStats {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "thread starts: on the pool's Workers {}; on new Workers {}",
+            self.pooled, self.fresh
+        )
+    }
 }
 
 /// A new thread's start (`gala_thread_start`, on its Worker): runs what
 /// `spawn` was given, then ends the thread.
 pub fn start(id: u32) -> ! {
+    let raw = id;
     let id = ThreadId::from_raw(id as usize);
     CURRENT.with(|c| c.set(Some(id)));
+    if let Some(s) = slot(id) {
+        let latency = raw_ns().saturating_sub(s.made_ns.load(Relaxed));
+        let fresh = s.how.load(Relaxed) == js::Started::Fresh as u32;
+        if fresh { &STARTS.fresh } else { &STARTS.pooled }.record(raw, latency);
+        if latency > SLOW_START_NS {
+            // `how` may not be stored yet when the start beat `spawn`'s
+            // return: then it was the pool's (a new Worker cannot). A new
+            // Worker is slow by nature (the page makes it and it
+            // instantiates the module: the boot's threads, before the
+            // pool's Workers are ready, and any made while none is idle);
+            // a pool Worker that was slow is what to look into (the
+            // page's process busy?).
+            let (ms, name) = (latency as f64 / 1e6, s.name);
+            if fresh {
+                crate::info!(
+                    "web: thread {raw} ({name}) started {ms:.1} ms after it was made, on a \
+                     new Worker (no started one was idle)"
+                );
+            } else {
+                crate::warn!(
+                    "web: thread {raw} ({name}) started {ms:.1} ms after it was made, on a \
+                     started Worker of the pool"
+                );
+            }
+        }
+    }
     let run = slot(id).and_then(|s| s.start.lock().unwrap_or_else(|e| e.into_inner()).take());
     match run {
         Some(run) => run(),

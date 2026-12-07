@@ -92,10 +92,10 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
 /// galatest account `um_command` makes), afd_poll_test, ipv6_test,
 /// udp_test and sshfwd_test (the web platform has no network),
 /// smp_test and smpsched_test (no processors to pin a thread to: the
-/// processor number does not follow the affinity), iocp_test and
-/// wait_test (they give a new thread 20 ms to block, and a thread's
-/// Worker takes longer to start: ROADMAP WA milestone 3), smpmem_test
-/// (passes, in 11 s).
+/// processor number does not follow the affinity), smpmem_test
+/// (passes, in 11 s). iocp_test and wait_test give a new thread 20 ms to
+/// block: they pass because the page starts threads on its pool of
+/// started Workers (docs/GALA_WEB.md "Threads").
 pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "crash",
     "abi_test",
@@ -135,6 +135,7 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "import_strings_test",
     "import_test",
     "ioapc_test",
+    "iocp_test",
     "iphlpapi_test",
     "isa_test",
     "kernel32_clr_test",
@@ -186,6 +187,7 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "token_test",
     "unimplemented_test",
     "vm_test",
+    "wait_test",
     "webservices_test",
     "wofutil_test",
     "writeback_test",

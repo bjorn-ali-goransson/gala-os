@@ -6492,7 +6492,9 @@ it is the same system.
 crate: its decoder, the integer instructions and SSE/SSE2/SSE3 with
 their oracles; gala-um's `--interp` runs 152 of the 161 gala-um
 programs in a debug build, 111 of them in the ratchet; the web platform
-runs programs: `wasm_hello` and 93 of gala-um's programs in Node). The
+runs programs: `wasm_hello` and 95 of gala-um's programs in Node, a
+third execution of the suite in CI's `wasm` job; threads start on a
+pool of started Workers). The
 design below is ARCHITECTURE "The web platform", "The x86-64
 interpreter" and docs/GALA_WEB.md; what stays to do is milestones 2-6.
 
@@ -6576,16 +6578,20 @@ interpreter" and docs/GALA_WEB.md; what stays to do is milestones 2-6.
       interpreter, the file bundle, `run=`, the console's line
       discipline), `wasm_hello` in Node (about 0.2 s from the start to
       the program's end), and the seed of milestone 3: gala-um's
-      programs as `wasm_<program>` scenarios (`WASM_PROGRAMS`, 93; left
+      programs as `wasm_<program>` scenarios (`WASM_PROGRAMS`; left
       out, named in its comment: the network programs, access_test, the
-      processor-pinning ones, and iocp_test and wait_test, which give a
-      new thread 20 ms to block while its Worker is still starting).
+      processor-pinning ones).
       `wasm-serve --run=` serves a bundle to the browser page;
       `--check` runs hello.exe there.
    11. Go.
-3. gala's test programs headless in Node in CI, a third execution of
-   the suite beside QEMU and gala-um (begun: `WASM_PROGRAMS`); a pool of
-   started Workers, so a new thread starts as soon as it is made.
+3. Done. gala's test programs headless in Node in CI, a third
+   execution of the suite beside QEMU and gala-um: `WASM_PROGRAMS` (95,
+   about a minute in all on 4 processors), run by `wasm-test` in CI's
+   `wasm` job; a pool of started Workers (docs/GALA_WEB.md "Threads"),
+   so a new thread starts in a millisecond or two instead of tens
+   (iocp_test and wait_test, which give a new thread 20 ms to block,
+   pass), each start's latency in the log, the end-of-run report and
+   the state dump.
 4. GUI programs on the canvas (gui_test, taskmgr, explorer); Linux
    programs through the same interpreter.
 5. Published: "gala in your browser" on gala-os.com.

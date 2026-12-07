@@ -503,7 +503,11 @@ the desktop are the same code.
   id, a 1 MiB stack with a canary checked at every wait, its
   thread-local storage, from the heap) and started by the page's main
   thread (`gala_spawn`: a Worker sets `__stack_pointer`, calls
-  `__wasm_init_tls` and `gala_thread_start(id)`). The boot Worker runs
+  `__wasm_init_tls` and `gala_thread_start(id)`): an idle Worker of the
+  page's pool (started Workers that instantiated the module and wait on
+  a SharedArrayBuffer of their own) takes it at once, else the page's
+  main thread makes a new one; a Worker whose thread ended goes back to
+  the pool. Each start's latency is measured (`threads::STARTS`). The boot Worker runs
   on the module's own stack and a static storage block
   (`gala_boot_tls`) and becomes the control thread after the boot.
   Waits are the standard library's mutex and condition variable per
@@ -566,11 +570,10 @@ the desktop are the same code.
   (`sched::INDEX_BITS`).
 
 Limits: no disk (programs come in the bundle), no network; a thread's
-stack is never freed; a new thread's Worker starts asynchronously, after
-the page's main thread makes it (iocp_test and wait_test give a new
-thread 20 ms to block and see it late; a pool of started Workers is
-milestone 3's); no processors to pin a thread to (the processor number
-does not follow the affinity).
+stack is never freed; a thread made while no pool Worker is idle (the
+boot's, a burst of more than the pool's 4) waits tens of milliseconds
+for a new Worker; no processors to pin a thread to (the processor
+number does not follow the affinity).
 
 ## The x86-64 interpreter
 

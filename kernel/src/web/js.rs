@@ -30,11 +30,13 @@ unsafe extern "C" {
     /// (the module's `__tls_size`, `__tls_align`).
     safe fn gala_tls_size() -> usize;
     safe fn gala_tls_align() -> usize;
-    /// Starts thread `id` on a new Worker (asynchronously: the page's
-    /// main thread makes it): it runs `gala_thread_start(id)` with its
-    /// stack pointer at `stack_top` and its thread-local storage at
-    /// `tls`; the name is for the page's messages.
-    fn gala_spawn(id: u32, stack_top: usize, tls: usize, name: *const u8, name_len: usize) -> bool;
+    /// Starts thread `id`: on an idle started Worker of the page's pool
+    /// (at once; returns 1), else on a new Worker the page's main thread
+    /// makes (asynchronously; returns 2); 0 if neither can. It runs
+    /// `gala_thread_start(id)` with its stack pointer at `stack_top` and
+    /// its thread-local storage at `tls`; the name is for the page's
+    /// messages.
+    fn gala_spawn(id: u32, stack_top: usize, tls: usize, name: *const u8, name_len: usize) -> u32;
     /// Ends the calling thread: unwinds out of the module (a JavaScript
     /// exception its Worker catches) and closes the Worker.
     safe fn gala_thread_exit() -> !;
@@ -98,11 +100,27 @@ pub fn tls_layout() -> (usize, usize) {
     (gala_tls_size(), gala_tls_align())
 }
 
+/// How the page started a thread (`gala_spawn`'s answer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Started {
+    /// It could not.
+    Not = 0,
+    /// On an idle Worker of its pool, which already runs the module.
+    Pool = 1,
+    /// On a new Worker its main thread makes.
+    Fresh = 2,
+}
+
 /// Asks the page for a Worker running thread `id` (see `gala_spawn`).
-pub fn spawn(id: u32, stack_top: usize, tls: usize, name: &str) -> bool {
+pub fn spawn(id: u32, stack_top: usize, tls: usize, name: &str) -> Started {
     // SAFETY: plain values and a name buffer read during the call; the
     // stack and storage are the new thread's alone (`threads::spawn`).
-    unsafe { gala_spawn(id, stack_top, tls, name.as_ptr(), name.len()) }
+    match unsafe { gala_spawn(id, stack_top, tls, name.as_ptr(), name.len()) } {
+        1 => Started::Pool,
+        2 => Started::Fresh,
+        _ => Started::Not,
+    }
 }
 
 pub fn thread_exit() -> ! {

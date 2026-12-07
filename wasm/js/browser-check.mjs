@@ -82,7 +82,7 @@ try {
     if (run !== 0) fail(`run= ended with status 0x${run.toString(16)}`);
   }
   const s = await page.evaluate(() => ({ ...window.gala.stats, ...window.gala.gala.stats() }));
-  console.error(`browser-check: live in ${s.liveMs.toFixed(0)} ms;${s.runStatus === null ? '' : ` run= ended with status ${s.runStatus}`}; ${s.frames} frames copied, ${(s.blitMs / s.frames).toFixed(2)} ms each on average; ${s.workers} Workers; memory ${(s.memoryBytes / 1048576).toFixed(1)} MiB`);
+  console.error(`browser-check: live in ${s.liveMs.toFixed(0)} ms;${s.runStatus === null ? '' : ` run= ended with status ${s.runStatus}`}; ${s.frames} frames copied, ${(s.blitMs / s.frames).toFixed(2)} ms each on average; ${s.workers} threads' Workers, ${s.workersMade} made, ${s.poolTaken} threads started on the pool's; memory ${(s.memoryBytes / 1048576).toFixed(1)} MiB`);
 } catch (e) {
   fail(e.message);
 }

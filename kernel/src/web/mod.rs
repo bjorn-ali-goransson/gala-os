@@ -358,4 +358,10 @@ pub fn end_of_run() {
         block::BLOCK.read.load(core::sync::atomic::Ordering::Relaxed),
         block::BLOCK.refused.load(core::sync::atomic::Ordering::Relaxed),
     );
+    crate::info!("web: {}", threads::STARTS);
+}
+
+/// The platform's part of the state dump: how its threads started.
+pub fn dump() {
+    crate::info!("statedump: web: {} threads made; {}", threads::count(), threads::STARTS);
 }

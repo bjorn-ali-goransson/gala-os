@@ -5,7 +5,13 @@
 // Worker, gala_thread_start(id) on the others. A thread that ends
 // (gala_thread_exit) or traps tells the page, which closes the Worker.
 //
+// A pool Worker (`poolNumber` in its first message: gala.mjs "POOL")
+// instantiates the module at once and waits for a thread to be offered,
+// then runs it as any other.
+//
 // Runs in Node's worker_threads and in a browser's module Worker alike.
+
+import { POOL, poolOffer, poolTake } from './gala.mjs';
 
 const isNode = typeof process !== 'undefined' && !!process.versions?.node;
 let post;
@@ -46,7 +52,9 @@ if (isNode) {
 const EXIT = Symbol('gala thread exit');
 
 function run(init) {
-  const { module, memory, cmdline, origin, cpus, id, boot, stackTop, tls, name, bundle } = init;
+  const { module, memory, pool, poolSize, cmdline, origin, cpus, boot, poolNumber, bundle, worker } = init;
+  let { id, stackTop, tls, name } = init;
+  if (poolNumber !== undefined) name = `pool Worker ${poolNumber}`;
   let exports;
   let words;
   let bytesView;
@@ -93,9 +101,13 @@ function run(init) {
     },
     gala_tls_size: () => exports.__tls_size.value,
     gala_tls_align: () => exports.__tls_align.value,
+    // An idle started Worker of the pool if there is one (1), else a
+    // new Worker from the page's main thread (2).
     gala_spawn: (tid, top, block, np, nl) => {
+      const nameBytes = u8().slice(np >>> 0, (np >>> 0) + (nl >>> 0));
+      if (poolOffer(pool, tid >>> 0, top >>> 0, block >>> 0, nameBytes)) return 1;
       post({ t: 'spawn', id: tid >>> 0, stackTop: top >>> 0, tls: block >>> 0, name: text(np, nl) });
-      return 1;
+      return 2;
     },
     gala_thread_exit: () => {
       throw EXIT;
@@ -119,30 +131,52 @@ function run(init) {
     gala_run_done: (status) => post({ t: 'done', status: status >>> 0 }),
   };
 
+  let instance;
   try {
-    const instance = new WebAssembly.Instance(module, { env: { memory }, gala });
-    exports = instance.exports;
-    if (boot) {
-      // The module's own stack (the stack pointer's initial value) and a
-      // static block for its thread-local storage.
-      const size = exports.__tls_size.value;
-      const block = exports.gala_boot_tls(size);
-      if (!block) throw new Error(`the boot thread's storage does not fit its ${size} bytes`);
-      exports.__wasm_init_tls(block);
-      exports.gala_boot();
-    } else {
-      exports.__stack_pointer.value = stackTop;
-      exports.__wasm_init_tls(tls);
-      exports.gala_thread_start(id);
-    }
-    post({ t: 'exit', id });
+    instance = new WebAssembly.Instance(module, { env: { memory }, gala });
   } catch (e) {
-    if (e === EXIT) {
-      post({ t: 'exit', id });
-      return;
-    }
     const message = e instanceof Error ? `${e.message}\n${e.stack ?? ''}` : String(e);
-    writeLog(`web: thread ${id} (${name}) trapped: ${message}\n`);
+    writeLog(`web: Worker ${worker} (${name}) could not instantiate the module: ${message}\n`);
     post({ t: 'trap', id, name, message });
+    return;
+  }
+  exports = instance.exports;
+  // A pool Worker waits for its first thread; every Worker whose thread
+  // ended goes back to the pool while it has fewer than `poolSize` idle
+  // (the instance serves the next thread as a new one would: a thread is
+  // its stack pointer and storage, set below, and the module has no other
+  // per-thread state), else it ends.
+  let waiting = poolNumber !== undefined;
+  for (;;) {
+    if (waiting) {
+      ({ id, stackTop, tls, name } = poolTake(pool, () => post({ t: 'idle', worker })));
+      post({ t: 'took', worker, id, name });
+    }
+    try {
+      if (boot) {
+        // The module's own stack (the stack pointer's initial value) and a
+        // static block for its thread-local storage.
+        const size = exports.__tls_size.value;
+        const block = exports.gala_boot_tls(size);
+        if (!block) throw new Error(`the boot thread's storage does not fit its ${size} bytes`);
+        exports.__wasm_init_tls(block);
+        exports.gala_boot();
+      } else {
+        exports.__stack_pointer.value = stackTop;
+        exports.__wasm_init_tls(tls);
+        exports.gala_thread_start(id);
+      }
+    } catch (e) {
+      if (e !== EXIT) {
+        const message = e instanceof Error ? `${e.message}\n${e.stack ?? ''}` : String(e);
+        writeLog(`web: thread ${id} (${name}) trapped: ${message}\n`);
+        post({ t: 'trap', id, name, message });
+        return;
+      }
+    }
+    const rejoin = !boot && Atomics.load(pool, POOL.idle) < poolSize;
+    post({ t: 'exit', worker, id, rejoin });
+    if (!rejoin) return;
+    waiting = true;
   }
 }

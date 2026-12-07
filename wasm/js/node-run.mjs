@@ -92,7 +92,7 @@ async function command(line) {
     case 'end': {
       const ok = await gala.control(CONTROL.end, WAIT_MS);
       const s = gala.stats();
-      log(`web: page: ${s.workersMade} Workers made, ${s.workers} running; memory ${(s.memoryBytes / 1048576).toFixed(1)} MiB\n`);
+      log(`web: page: ${s.workersMade} Workers made (${s.poolTaken} threads started on the pool's, ${s.poolIdle} idle, ${s.rejoined} back to it after their thread), ${s.workers} running; memory ${(s.memoryBytes / 1048576).toFixed(1)} MiB\n`);
       return reply(ok ? 'ended' : 'error no answer to end');
     }
     default:

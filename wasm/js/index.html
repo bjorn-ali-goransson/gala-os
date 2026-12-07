@@ -118,7 +118,7 @@ function draw() {
     if (!stats.liveMs && f.flushes > 0) stats.liveMs = performance.now() - stats.bootStarted;
     shown = f;
     const s = gala.stats();
-    status.textContent = `live in ${stats.liveMs ? stats.liveMs.toFixed(0) : "-"} ms · ${f.w}x${f.h} · ${stats.frames} frames shown (last copy ${stats.lastBlitMs.toFixed(1)} ms) · ${s.workers} Workers · memory ${(s.memoryBytes / 1048576).toFixed(0)} MiB`;
+    status.textContent = `live in ${stats.liveMs ? stats.liveMs.toFixed(0) : "-"} ms · ${f.w}x${f.h} · ${stats.frames} frames shown (last copy ${stats.lastBlitMs.toFixed(1)} ms) · ${s.workers} threads' Workers (+${s.poolIdle} started, idle) · memory ${(s.memoryBytes / 1048576).toFixed(0)} MiB`;
   }
   requestAnimationFrame(draw);
 }

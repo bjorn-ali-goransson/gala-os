@@ -111,6 +111,8 @@ pub fn run(names: &str, args: &str) {
             let _ = crate::cmdline::percent_decode(args.next().unwrap_or(""), &mut decoded);
             status = run_one(name, &String::from_utf8_lossy(&decoded));
         }
+        // How promptly the page started the programs' threads.
+        crate::info!("web: {}", threads::STARTS);
         js::run_done(status);
     }
     if let Err(e) = threads::spawn("run", run_thread, 0, || {}) {
