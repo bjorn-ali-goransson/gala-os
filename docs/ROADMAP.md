@@ -8754,6 +8754,17 @@ Each entry: what, why it matters, the structural fix, the owning item.
   the whole kernel. Item R1 (invariants).
 
 ### Defects known, not yet fixed
+- **`isa_test`'s boot scenario fails under TCG** (open): its case
+  `addsd SNaN+QNaN` (an SNaN first operand, a QNaN second) gets the
+  second operand's QNaN from QEMU 11.1.3's TCG, where the processor
+  (gala-um natively, and the guest under KVM, as CI's boots run) gives
+  the first operand's NaN made quiet, as the SDM's table for SSE says.
+  The test is right; the emulated processor is not, so a run without
+  KVM fails that scenario alone. Structural fix: a QEMU whose TCG
+  follows the processor here (the JVM precedent: pin or patch QEMU,
+  not the test), found by bisecting QEMU's releases, not by reading its
+  source for gala's interpreter (CLEAN_ROOM). Item WA.
+
 - **`arm_lx_gimp`'s key release came about 940 ms late** (open): GTK
   took the late release for its autorepeat and typed a key twice. A
   client's input waits while the Wayland server is in a round, so a
