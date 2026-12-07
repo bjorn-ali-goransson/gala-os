@@ -180,7 +180,15 @@ business), and `P`, the type that implements them.
 - Core code outside nt that must also run in gala-um (`net`) uses
   `crate::runtime`, which forwards to the same host functions as `Um`'s
   `Clock`/`Threads` (`hosted::sleep_ms` is shared).
-- Under `any(test, feature = "hosted")` the kernel's interrupt-disabling
+- The platform is named by two cfg aliases from `kernel/build.rs`, not by
+  a feature: `metal` (the kernel on a machine) and `host_std` (a host
+  platform with the standard library: gala-um's `hosted`, or the
+  browser's `web`). Code that needs the host's services reaches them as
+  `crate::host` (gala-um: `crate::hosted`): `spawn_helper`, `sleep_ms`,
+  `threads::{current, ticks, ...}`, `console_print`/`console_write_bytes`/
+  `console_emergency`, `report_failure`. Only what is gala-um's own (its
+  simulation, `crate::hosted::sim`) names `feature = "hosted"`.
+- Under `any(test, host_std)` the kernel's interrupt-disabling
   locks, global allocator, debug console and serial console have host
   stand-ins; `mm::heap`, `sync`, `events`, `console`, `fs::ramfs` and
   `net::tcp` are used as they are.

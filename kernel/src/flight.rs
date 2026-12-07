@@ -47,7 +47,7 @@ pub const RESUMED_WOKEN: u64 = 1;
 pub const RESUMED_TIMED_OUT: u64 = 2;
 
 impl Kind {
-    #[cfg_attr(any(test, feature = "hosted"), allow(dead_code))]
+    #[cfg_attr(any(test, host_std), allow(dead_code))]
     fn name(byte: u8) -> &'static str {
         match byte {
             1 => "syscall",
@@ -146,7 +146,7 @@ const ENDS: usize = CALLS + 8;
 /// one CPU. A call with no such end had not returned when the records were
 /// read (the call the thread died in, one a frame above is still in, or one
 /// that does not return, as NtContinue).
-#[cfg_attr(feature = "hosted", allow(dead_code))]
+#[cfg_attr(host_std, allow(dead_code))]
 fn calls_of<'a>(rings: impl Iterator<Item = &'a Ring>, tid: u64, out: &mut [Call]) -> usize {
     // The latest of `item` by its time into `kept` (holding `*n`).
     fn keep<T: Copy>(kept: &mut [T], n: &mut usize, item: T, at: impl Fn(&T) -> u64) {
@@ -199,24 +199,24 @@ fn calls_of<'a>(rings: impl Iterator<Item = &'a Ring>, tid: u64, out: &mut [Call
 /// The last calls of thread `tid` on every CPU, oldest first (the crash
 /// report: what the thread was doing before it died, which an exception
 /// a program raises itself leaves nothing else to go on).
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 pub fn thread_calls(tid: u64, out: &mut [Call]) -> usize {
     calls_of(RINGS.iter(), tid, out)
 }
 
 /// Host unit tests and gala-um: nothing is kept, so there is nothing to
 /// say.
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn thread_calls(_tid: u64, _out: &mut [Call]) -> usize {
     0
 }
 
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 static RINGS: [Ring; crate::arch::smp::MAX_CPUS] =
     [const { Ring::new() }; crate::arch::smp::MAX_CPUS];
 
 /// Records an event on this CPU's ring.
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 pub fn record(kind: Kind, a: u64, b: u64) {
     let cpu = crate::arch::percpu::cpu_index() as usize;
     if let Some(ring) = RINGS.get(cpu) {
@@ -225,12 +225,12 @@ pub fn record(kind: Kind, a: u64, b: u64) {
 }
 
 /// Host unit tests and gala-um: nothing kept (the host has its own tools).
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn record(_kind: Kind, _a: u64, _b: u64) {}
 
 /// The last `max` records of the CPUs in `cpus` (a bit mask), merged by
 /// time, oldest first, through `print`.
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 pub fn dump(cpus: u64, max: usize, mut print: impl FnMut(core::fmt::Arguments)) {
     let mut last = [(0u64, 0u8, 0u64, 0u64, 0usize); 64];
     let mut n = 0;
@@ -294,10 +294,10 @@ pub fn dump(cpus: u64, max: usize, mut print: impl FnMut(core::fmt::Arguments)) 
 
 /// A scheduler thread id as the state dump's `sched: thread` lines print
 /// it: `6`, or `6.2` for a reused slot.
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 struct SchedThread(u64);
 
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 impl core::fmt::Display for SchedThread {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self.0 >> 32 {
@@ -307,7 +307,7 @@ impl core::fmt::Display for SchedThread {
     }
 }
 
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn dump(_cpus: u64, _max: usize, _print: impl FnMut(core::fmt::Arguments)) {}
 
 // ---- The hang watchdog ----
@@ -315,21 +315,21 @@ pub fn dump(_cpus: u64, _max: usize, _print: impl FnMut(core::fmt::Arguments)) {
 /// Per CPU: its timer interrupts so far; for the CPU watching it, the
 /// heartbeat it saw last, at which of the watcher's own ticks it stopped
 /// moving, and whether that stall was reported.
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 static HEARTBEAT: [AtomicU64; crate::arch::smp::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::arch::smp::MAX_CPUS];
 /// CPU `cpu`'s timer interrupts so far (the state dump's check that every
 /// CPU still takes them after its NMI part).
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 pub fn heartbeat(cpu: usize) -> u64 {
     HEARTBEAT.get(cpu).map_or(0, |b| b.load(Ordering::Relaxed))
 }
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 static SEEN: [[AtomicU64; 3]; crate::arch::smp::MAX_CPUS] =
     [const { [const { AtomicU64::new(0) }; 3] }; crate::arch::smp::MAX_CPUS];
 /// Per CPU: at which of its own ticks it last looked at the CPU it
 /// watches.
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 static LOOKED: [AtomicU64; crate::arch::smp::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::arch::smp::MAX_CPUS];
 
@@ -369,7 +369,7 @@ pub fn watch(beat: u64, mine: u64, hz: u64, seen: Seen) -> (Seen, bool) {
 /// at the next online CPU's and reports it if it stopped (a CPU spinning
 /// with interrupts off: a lock never released, a loop in an interrupt
 /// handler).
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 pub fn on_tick(hz: u64) {
     let me = crate::arch::percpu::cpu_index() as usize;
     let Some(beat) = HEARTBEAT.get(me) else { return };
@@ -408,7 +408,7 @@ pub fn on_tick(hz: u64) {
     }
 }
 
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn on_tick(_hz: u64) {}
 
 /// Seconds a thread may stay in the kernel without blocking or reaching
@@ -436,7 +436,7 @@ pub fn kernel_run(count: u64, hz: u64) -> (u64, bool) {
 
 /// Per thread (by id, modulo the table): the ticks that have found it in
 /// the kernel without progress, or BLOCKED.
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 static PROGRESS: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
 
 /// A blocked thread's count: the first tick that finds it running again
@@ -444,30 +444,30 @@ static PROGRESS: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
 pub const BLOCKED: u64 = u64::MAX;
 
 /// Thread `id` blocks (waits, sleeps): counted afresh when it runs again.
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 pub fn blocked(id: usize) {
     PROGRESS[id % PROGRESS.len()].store(BLOCKED, Ordering::Relaxed);
 }
 
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn blocked(_id: usize) {}
 
 /// Thread `id` made progress (a system call ended, it runs user code, it
 /// yields, a line of a long dump was printed): its count starts afresh.
 /// One store, and no clock read, on the system-call path.
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 pub fn progress(id: usize) {
     PROGRESS[id % PROGRESS.len()].store(0, Ordering::Relaxed);
 }
 
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn progress(_id: usize) {}
 
 /// From the timer interrupt: thread `id` was found running kernel code
 /// (not idle) at `rip`; one that has neither blocked nor reached user mode
 /// for KERNEL_RUN_SECONDS of its own run time is reported with its name
 /// and this CPU's last events.
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 pub fn on_kernel_tick(id: usize, rip: u64, hz: u64) {
     let slot = &PROGRESS[id % PROGRESS.len()];
     let (count, report) = kernel_run(slot.load(Ordering::Relaxed), hz);
@@ -484,7 +484,7 @@ pub fn on_kernel_tick(id: usize, rip: u64, hz: u64) {
     }
 }
 
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn on_kernel_tick(_id: usize, _rip: u64, _hz: u64) {}
 
 #[cfg(test)]

@@ -2,9 +2,9 @@
 
 use core::ops::{Deref, DerefMut};
 
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 use crate::arch::cpu;
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 use host_cpu as cpu;
 
 /// A spinlock that keeps interrupts disabled on this CPU while it is held,
@@ -138,7 +138,7 @@ impl<T: Default> Default for IrqMutex<T> {
 
 /// Host unit tests and gala-um run in user mode, where `cli`/`sti` would
 /// fault.
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 mod host_cpu {
     /// gala-um's simulation (`--sim`) counts the locks a thread holds, as
     /// the kernel's interrupt flag does: when the last is released, a
@@ -187,7 +187,7 @@ pub mod lockdep {
     /// Lockdep runs (the kernel turns it on once each CPU's per-CPU data,
     /// which says which CPU it is, exists).
     #[cfg(debug_assertions)]
-    static ON: AtomicBool = AtomicBool::new(cfg!(any(test, feature = "hosted")));
+    static ON: AtomicBool = AtomicBool::new(cfg!(any(test, host_std)));
 
     pub fn enable() {
         #[cfg(debug_assertions)]
@@ -477,7 +477,7 @@ pub mod lockdep {
         }
     }
 
-    #[cfg(all(debug_assertions, not(any(test, feature = "hosted"))))]
+    #[cfg(all(debug_assertions, not(any(test, host_std))))]
     mod held {
         use super::{MAX_HELD, Slots};
         use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
@@ -528,7 +528,7 @@ pub mod lockdep {
         }
     }
 
-    #[cfg(all(debug_assertions, any(test, feature = "hosted")))]
+    #[cfg(all(debug_assertions, any(test, host_std)))]
     mod held {
         use super::{MAX_HELD, Slots};
         use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
@@ -626,7 +626,7 @@ pub mod lockdep {
     /// (debug kernel builds), which would then be held with interrupts on:
     /// locks released out of order (hygiene sweep, 2026-11-03).
     pub fn none_held(class: u16) {
-        #[cfg(all(debug_assertions, not(any(test, feature = "hosted"))))]
+        #[cfg(all(debug_assertions, not(any(test, host_std))))]
         if ON.load(Ordering::Acquire) {
             let still = held::with(|slots| slots.find(|c, _| c != 0));
             if let Some((other, by)) = still {

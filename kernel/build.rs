@@ -1,4 +1,22 @@
 fn main() {
+    // The platform the kernel library is built for, as two cfg aliases
+    // (docs/ARCHITECTURE.md "Platforms"): `metal` is the kernel itself on
+    // a machine (neither gala-um's `hosted` nor the browser's `web`), and
+    // `host_std` is a platform inside a host that has the standard library
+    // (`hosted` or `web`; host unit tests write `any(test, host_std)`).
+    // Code says which it means instead of naming one platform's feature.
+    println!("cargo:rustc-check-cfg=cfg(metal)");
+    println!("cargo:rustc-check-cfg=cfg(host_std)");
+    let hosted = std::env::var_os("CARGO_FEATURE_HOSTED").is_some();
+    let web = std::env::var_os("CARGO_FEATURE_WEB").is_some();
+    if hosted && web {
+        panic!("the `hosted` and `web` features are two platforms: build one at a time");
+    }
+    if hosted || web {
+        println!("cargo:rustc-cfg=host_std");
+    } else {
+        println!("cargo:rustc-cfg=metal");
+    }
     // Only the bare-metal kernel binary uses the linker script; host unit-test
     // builds of the library link normally.
     let target = std::env::var("TARGET");

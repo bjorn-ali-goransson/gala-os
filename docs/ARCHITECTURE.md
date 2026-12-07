@@ -18342,7 +18342,7 @@ the caller then fails as it would for real.
   its program. The boot itself (which may stop on an allocation failure:
   the frame bitmap, the scheduler) is not hit.
 - **Cost**: compiled in for debug builds and gala-um (`COMPILED_IN` is
-  `cfg!(any(debug_assertions, feature = "hosted"))`); in release builds
+  `cfg!(any(debug_assertions, host_std))`); in release builds
   `hit` is a constant `false` that folds away (no test hook in a release
   allocator). Compiled in but not armed, a check is one relaxed load of
   a bit mask. Counters are atomics; nothing allocates (`failtrace`

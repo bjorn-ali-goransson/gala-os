@@ -46,7 +46,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 /// Whether the checks exist in this build (see the module comment).
-pub const COMPILED_IN: bool = cfg!(any(debug_assertions, feature = "hosted"));
+pub const COMPILED_IN: bool = cfg!(any(debug_assertions, host_std));
 
 /// A named failure point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,7 +312,7 @@ pub fn set_trace(on: bool) {
 
 /// The kernel: the point, the occurrence and the return addresses
 /// (`cargo xtask symbolize` resolves them). Nothing allocates.
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 fn report(point: Point, n: u64) {
     struct Backtrace;
     impl core::fmt::Display for Backtrace {
@@ -333,12 +333,12 @@ fn report(point: Point, n: u64) {
 }
 
 /// gala-um: std's symbolized backtrace (host code: allocating is fine).
-#[cfg(feature = "hosted")]
+#[cfg(host_std)]
 fn report(point: Point, n: u64) {
-    crate::hosted::report_failure(point.name(), n);
+    crate::host::report_failure(point.name(), n);
 }
 
-#[cfg(all(test, not(feature = "hosted")))]
+#[cfg(all(test, metal))]
 fn report(_: Point, _: u64) {}
 
 /// `failpoint: heap 4321 checked, 44 failed; ...` for the configured

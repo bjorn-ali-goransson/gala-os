@@ -220,6 +220,42 @@ impl Storage for Um {
     }
 }
 
+/// A helper thread of a core subsystem (`crate::runtime::spawn`).
+pub fn spawn_helper(
+    name: &'static str,
+    entry: fn(usize),
+    arg: usize,
+) -> Result<crate::sched::ThreadId, crate::sched::SpawnError> {
+    threads::spawn(name, entry, arg, false, || {})
+}
+
+/// The kernel's log (`console::print`): to stderr (std allocates
+/// infallibly: no injected failures here).
+pub fn console_print(args: core::fmt::Arguments) {
+    let _host = HostCode::enter();
+    std::eprint!("{args}");
+}
+
+/// A program's console output (`console::write_bytes`): to stdout.
+pub fn console_write_bytes(bytes: &[u8]) {
+    use std::io::Write;
+    let _host = HostCode::enter();
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(bytes);
+    let _ = out.flush();
+}
+
+/// A line that must get out (a panic, a crash): to stderr, after an
+/// empty line if `blank_before`.
+pub fn console_emergency(args: core::fmt::Arguments, blank_before: bool) {
+    let _host = HostCode::enter();
+    if blank_before {
+        std::eprintln!("\n{args}");
+    } else {
+        std::eprintln!("{args}");
+    }
+}
+
 /// Blocks the current thread for at least `ms` milliseconds (virtual
 /// time under the simulation). `nt::platform` and `crate::runtime` both
 /// sleep here.

@@ -11,7 +11,7 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
 extern crate alloc;
-#[cfg(feature = "hosted")]
+#[cfg(host_std)]
 extern crate std;
 
 #[allow(unsafe_code)]
@@ -37,11 +37,15 @@ pub mod handover;
 #[cfg(feature = "hosted")]
 #[allow(unsafe_code)]
 pub mod hosted;
-#[cfg(not(feature = "hosted"))]
+/// The host platform the kernel library runs on when it is not the kernel
+/// (`host_std`): what `runtime`, `console` and `failpoint` call there.
+#[cfg(feature = "hosted")]
+use hosted as host;
+#[cfg(metal)]
 pub mod hotswap;
 #[cfg(all(feature = "hosted", not(target_arch = "x86_64")))]
 compile_error!("gala-um (the `hosted` feature) runs on Linux x86_64 hosts only");
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 pub mod input;
 /// The Linux personality's groundwork (ROADMAP LX): not wired in yet.
 pub mod lx;
@@ -49,7 +53,7 @@ pub mod mm;
 pub mod net;
 pub mod nt;
 pub mod personality;
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 pub mod platform;
 pub mod quota;
 pub mod replay;
@@ -57,7 +61,7 @@ pub mod runtime;
 pub mod sched;
 mod selftest;
 /// Deterministic simulation's scheduler and clock (gala-um `--sim`).
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub mod sim;
 pub mod statedump;
 pub mod sync;
@@ -215,7 +219,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // layer can be asked for it (GetSystemFirmwareTable; ARCHITECTURE
     // "Firmware tables"). gala-um boots through no firmware and keeps no
     // table (`Firmware::smbios` is None there), so this is the kernel's.
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(metal)]
     if let Some(e) = info.smbios {
         match boot::copy_smbios_table(&info) {
             Ok(table) => {
@@ -708,7 +712,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     }
     net::log_stats();
     display::log_stats();
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(metal)]
     input::log_stats();
     nt::desktop::log_clock_stats();
     nt::stack_at::log_stats();
@@ -750,7 +754,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
         heap.slab_pages,
         heap.large_pages
     );
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(metal)]
     {
         let (threads, dead, slots) = sched::thread_counts();
         info!(
@@ -962,7 +966,7 @@ fn wait_real_secs_any(objects: &[nt::object::ObjectRef], secs: u64) -> Option<us
         }
         // A hot swap the NMI found (ROADMAP SN step 1d), from a thread
         // that may wait and take locks.
-        #[cfg(not(feature = "hosted"))]
+        #[cfg(metal)]
         if hotswap::requested() {
             hotswap::run();
         }

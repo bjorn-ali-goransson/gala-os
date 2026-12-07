@@ -39,16 +39,16 @@ pub fn take_request() -> bool {
 /// Part 2: everything that needs locks, from a thread that may wait.
 pub fn full_dump() {
     info!("statedump: threads (NT, then scheduler), the ledger, the statistics:");
-    #[cfg(not(any(test, feature = "hosted")))]
+    #[cfg(not(any(test, host_std)))]
     ticks_since_nmi_part();
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(metal)]
     if crate::hotswap::swapped() {
         info!("statedump: {}", crate::hotswap::Mark);
     }
     crate::nt::thread::dump();
     // Each process's commit and its pool and handle quotas (nt::quota).
     crate::nt::process::dump();
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(metal)]
     crate::sched::dump();
     crate::nt::ledger::dump();
     // Armed registry change notifications and who waits on them.
@@ -66,7 +66,7 @@ pub fn full_dump() {
     // Each session's windows (RS step B2).
     crate::nt::session::dump();
     // gala-um: the host's allocator, no frame figures worth printing.
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(metal)]
     {
         let heap = crate::mm::heap::stats();
         stats_line(Some(heap), crate::mm::try_frame_stats());
@@ -114,10 +114,10 @@ pub fn stats_line(heap: Option<crate::mm::heap::HeapStats>, frames: Option<(u64,
     }
 }
 
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 pub use nmi::{init, on_nmi, ticks_since_nmi_part, trace_cpu};
 
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 mod nmi {
     use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
@@ -365,5 +365,5 @@ mod nmi {
 }
 
 /// Host builds: no NMIs.
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn init() {}

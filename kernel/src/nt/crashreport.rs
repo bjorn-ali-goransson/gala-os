@@ -960,7 +960,7 @@ pub fn report(process: &Process, note: &Note, status: NtStatus) {
             process.name, process.id, status.0, note.tid
         );
     }
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(metal)]
     if crate::hotswap::swapped() {
         info!("crash report:   {}", crate::hotswap::Mark);
     }

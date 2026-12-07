@@ -423,7 +423,7 @@ fn unmap_run(base: u64, pages: usize) {
     }
 }
 
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 mod global {
     use core::alloc::{GlobalAlloc, Layout};
 
@@ -536,23 +536,23 @@ mod global {
     }
 }
 
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 pub use global::{self_check, stats, try_stats};
 
 /// Host builds use std's allocator; there are no kernel heap statistics.
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn stats() -> HeapStats {
     HeapStats::default()
 }
 
 /// Host builds use std's allocator; there is no kernel heap to check, and
 /// a caller is told so rather than given an answer about another heap.
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn self_check() -> Option<SelfCheck> {
     None
 }
 
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn try_stats() -> Option<HeapStats> {
     None
 }

@@ -17,11 +17,11 @@
 
 /// ARM64's instruction set attribute registers (ID_AA64ISAR0/1_EL1): the
 /// processor features user mode is told of.
-#[cfg(all(target_arch = "aarch64", not(feature = "hosted")))]
+#[cfg(all(target_arch = "aarch64", metal))]
 pub use crate::arch::cpu::id_isar;
 pub use crate::arch::interrupts::{FaultAccess, IP_NAME, SP_NAME, TrapFrame, TrapKind};
 pub use crate::arch::paging::{PagingError, UserFault};
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 pub use crate::arch::paging::{SharedPage, SharedUserSpace, SpaceLock, UserSpace};
 pub use crate::arch::syscall::{Gpr, SyscallFrame, UserRegs};
 /// The XSAVE layout (components, sizes) and the state as a value.
@@ -44,7 +44,7 @@ pub use crate::sched::{SpawnError, ThreadId, WakeReason};
 
 /// The implementation the NT layer runs on: the kernel, or gala-um's host
 /// process (`--features hosted`).
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 pub type P = crate::platform::Kernel;
 #[cfg(feature = "hosted")]
 pub type P = crate::hosted::Um;

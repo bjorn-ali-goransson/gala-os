@@ -63,9 +63,11 @@ pub fn init(info: &BootInfo) -> Result<(), InitError> {
     Ok(())
 }
 
-/// gala-um: frames are the pages of a memfd of `size` bytes, mapped whole
-/// at `hhdm_offset` (frame 0 stays unused, like low memory on a PC).
-#[cfg(feature = "hosted")]
+/// A host platform's frames (`host_std`): gala-um's are the pages of a
+/// memfd of `size` bytes, mapped whole at `hhdm_offset`; the browser's a
+/// region of linear memory (frame 0 stays unused, like low memory on a
+/// PC).
+#[cfg(host_std)]
 pub fn init_hosted(hhdm_offset: u64, size: u64, bitmap: &'static mut [u64]) {
     HHDM_OFFSET.store(hhdm_offset, Ordering::Relaxed);
     let usable =
