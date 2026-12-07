@@ -1549,7 +1549,12 @@ milestone 2). Its checks, all in `cargo xtask test`:
   oracle that runs each integer instruction natively and interpreted
   (x86-64 hosts). A new instruction with flags gets its cases there
   (its native `asm!` text and its bytes), with the flags the SDM leaves
-  undefined for it masked in `defined`.
+  undefined for it masked in `defined`; a floating-point one gets an
+  `fp!` case (`fp_cases`), run under random MXCSR settings.
+- `user/isa_test` (the `isa_test` scenario, also in the ratchet and run
+  natively by gala-um): what the oracle cannot reach, with the
+  processor's results written in; a case added there passes natively
+  before it is expected of the interpreter.
 - `cargo xtask x64emu-decode-check [file...]`: every instruction GNU
   objdump finds in gala's own x64 binaries in user/bin must decode to
   objdump's length (about 8 s). Never point it at a Microsoft binary
@@ -1560,7 +1565,7 @@ milestone 2). Its checks, all in `cargo xtask test`:
 - `cargo xtask um-test --interp [filter]`: gala-um scenarios with
   `um --interp` (the filter as `boot-test`'s: a substring, `name$`, or
   a comma list; `_` tries nearly all). Without a filter it runs the
-  ratchet `INTERP_PROGRAMS` (about 80 s in a debug build): a program
+  ratchet `INTERP_PROGRAMS` (about 100 s in a debug build): a program
   that passes is added there in the same commit as what made it pass;
   one that takes seconds interpreted is left out, named in the list's
   comment. A failure prints the repeat command line.

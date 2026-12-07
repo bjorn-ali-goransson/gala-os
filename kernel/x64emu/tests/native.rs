@@ -459,3 +459,288 @@ fn division_faults_are_divide_errors() {
         assert_eq!((cpu.rip, cpu.gpr[0], cpu.gpr[2]), (CODE, rax, rdx));
     }
 }
+
+// ---- SSE floating point -----------------------------------------------------
+
+/// The lanes an SSE case's operands are made of.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Lanes {
+    Single,
+    Double,
+    Int32,
+}
+
+/// An SSE case: `xmm0 op= xmm1` (or with rax), under a random MXCSR (every
+/// exception masked; rounding, DAZ, FZ and the flags random).
+struct FpCase {
+    text: &'static str,
+    bytes: &'static [u8],
+    lanes: Lanes,
+    native: fn(&mut [u128; 2], &mut u64, &mut u32, &mut u64),
+}
+
+macro_rules! fp {
+    ($text:literal, $lanes:expr, [$($b:expr),*]) => {
+        FpCase {
+            text: $text,
+            bytes: &[$($b),*],
+            lanes: $lanes,
+            native: {
+                fn f(x: &mut [u128; 2], rax: &mut u64, mxcsr: &mut u32, flags: &mut u64) {
+                    let default = 0x1f80u32;
+                    // SAFETY: the instruction reads and writes xmm0, xmm1,
+                    // rax, MXCSR and RFLAGS only (all declared); MXCSR is
+                    // put back to its default (every exception masked, so
+                    // none traps) before the block ends; the flags pushed
+                    // around it are the status flags.
+                    unsafe {
+                        core::arch::asm!(
+                            "ldmxcsr [{m}]",
+                            "movdqu xmm0, [{x}]",
+                            "movdqu xmm1, [{x} + 16]",
+                            "push {f}", "popfq", $text, "pushfq", "pop {f}",
+                            "movdqu [{x}], xmm0",
+                            "movdqu [{x} + 16], xmm1",
+                            "stmxcsr [{m}]",
+                            "ldmxcsr [{d}]",
+                            m = in(reg) mxcsr as *mut u32,
+                            x = in(reg) x.as_mut_ptr(),
+                            d = in(reg) &default,
+                            f = inout(reg) *flags,
+                            inout("rax") *rax,
+                            out("xmm0") _, out("xmm1") _,
+                        )
+                    }
+                }
+                f
+            },
+        }
+    };
+}
+
+/// The four forms (PS, PD, SS, SD) of a 0F arithmetic opcode.
+macro_rules! fp4 {
+    ($ps:literal, $pd:literal, $ss:literal, $sd:literal, $op:expr) => {
+        [
+            fp!($ps, Lanes::Single, [0x0f, $op, 0xc1]),
+            fp!($pd, Lanes::Double, [0x66, 0x0f, $op, 0xc1]),
+            fp!($ss, Lanes::Single, [0xf3, 0x0f, $op, 0xc1]),
+            fp!($sd, Lanes::Double, [0xf2, 0x0f, $op, 0xc1]),
+        ]
+    };
+}
+
+fn fp_cases() -> Vec<FpCase> {
+    use Lanes::*;
+    let mut v = Vec::new();
+    v.extend(fp4!(
+        "addps xmm0, xmm1",
+        "addpd xmm0, xmm1",
+        "addss xmm0, xmm1",
+        "addsd xmm0, xmm1",
+        0x58
+    ));
+    v.extend(fp4!(
+        "subps xmm0, xmm1",
+        "subpd xmm0, xmm1",
+        "subss xmm0, xmm1",
+        "subsd xmm0, xmm1",
+        0x5c
+    ));
+    v.extend(fp4!(
+        "mulps xmm0, xmm1",
+        "mulpd xmm0, xmm1",
+        "mulss xmm0, xmm1",
+        "mulsd xmm0, xmm1",
+        0x59
+    ));
+    v.extend(fp4!(
+        "divps xmm0, xmm1",
+        "divpd xmm0, xmm1",
+        "divss xmm0, xmm1",
+        "divsd xmm0, xmm1",
+        0x5e
+    ));
+    v.extend(fp4!(
+        "minps xmm0, xmm1",
+        "minpd xmm0, xmm1",
+        "minss xmm0, xmm1",
+        "minsd xmm0, xmm1",
+        0x5d
+    ));
+    v.extend(fp4!(
+        "maxps xmm0, xmm1",
+        "maxpd xmm0, xmm1",
+        "maxss xmm0, xmm1",
+        "maxsd xmm0, xmm1",
+        0x5f
+    ));
+    v.extend(fp4!(
+        "sqrtps xmm0, xmm1",
+        "sqrtpd xmm0, xmm1",
+        "sqrtss xmm0, xmm1",
+        "sqrtsd xmm0, xmm1",
+        0x51
+    ));
+    v.extend([
+        fp!("cmpss xmm0, xmm1, 0", Single, [0xf3, 0x0f, 0xc2, 0xc1, 0]),
+        fp!("cmpss xmm0, xmm1, 1", Single, [0xf3, 0x0f, 0xc2, 0xc1, 1]),
+        fp!("cmpss xmm0, xmm1, 2", Single, [0xf3, 0x0f, 0xc2, 0xc1, 2]),
+        fp!("cmpss xmm0, xmm1, 3", Single, [0xf3, 0x0f, 0xc2, 0xc1, 3]),
+        fp!("cmpss xmm0, xmm1, 4", Single, [0xf3, 0x0f, 0xc2, 0xc1, 4]),
+        fp!("cmpss xmm0, xmm1, 5", Single, [0xf3, 0x0f, 0xc2, 0xc1, 5]),
+        fp!("cmpss xmm0, xmm1, 6", Single, [0xf3, 0x0f, 0xc2, 0xc1, 6]),
+        fp!("cmpss xmm0, xmm1, 7", Single, [0xf3, 0x0f, 0xc2, 0xc1, 7]),
+        fp!("cmpsd xmm0, xmm1, 1", Double, [0xf2, 0x0f, 0xc2, 0xc1, 1]),
+        fp!("cmpsd xmm0, xmm1, 4", Double, [0xf2, 0x0f, 0xc2, 0xc1, 4]),
+        fp!("cmpps xmm0, xmm1, 6", Single, [0x0f, 0xc2, 0xc1, 6]),
+        fp!("cmppd xmm0, xmm1, 3", Double, [0x66, 0x0f, 0xc2, 0xc1, 3]),
+        fp!("ucomiss xmm0, xmm1", Single, [0x0f, 0x2e, 0xc1]),
+        fp!("comiss xmm0, xmm1", Single, [0x0f, 0x2f, 0xc1]),
+        fp!("ucomisd xmm0, xmm1", Double, [0x66, 0x0f, 0x2e, 0xc1]),
+        fp!("comisd xmm0, xmm1", Double, [0x66, 0x0f, 0x2f, 0xc1]),
+        fp!("cvtsi2ss xmm0, eax", Single, [0xf3, 0x0f, 0x2a, 0xc0]),
+        fp!("cvtsi2ss xmm0, rax", Single, [0xf3, 0x48, 0x0f, 0x2a, 0xc0]),
+        fp!("cvtsi2sd xmm0, eax", Double, [0xf2, 0x0f, 0x2a, 0xc0]),
+        fp!("cvtsi2sd xmm0, rax", Double, [0xf2, 0x48, 0x0f, 0x2a, 0xc0]),
+        fp!("cvttss2si eax, xmm1", Single, [0xf3, 0x0f, 0x2c, 0xc1]),
+        fp!("cvttss2si rax, xmm1", Single, [0xf3, 0x48, 0x0f, 0x2c, 0xc1]),
+        fp!("cvtss2si eax, xmm1", Single, [0xf3, 0x0f, 0x2d, 0xc1]),
+        fp!("cvtss2si rax, xmm1", Single, [0xf3, 0x48, 0x0f, 0x2d, 0xc1]),
+        fp!("cvttsd2si eax, xmm1", Double, [0xf2, 0x0f, 0x2c, 0xc1]),
+        fp!("cvttsd2si rax, xmm1", Double, [0xf2, 0x48, 0x0f, 0x2c, 0xc1]),
+        fp!("cvtsd2si eax, xmm1", Double, [0xf2, 0x0f, 0x2d, 0xc1]),
+        fp!("cvtsd2si rax, xmm1", Double, [0xf2, 0x48, 0x0f, 0x2d, 0xc1]),
+        fp!("cvtss2sd xmm0, xmm1", Single, [0xf3, 0x0f, 0x5a, 0xc1]),
+        fp!("cvtsd2ss xmm0, xmm1", Double, [0xf2, 0x0f, 0x5a, 0xc1]),
+        fp!("cvtps2pd xmm0, xmm1", Single, [0x0f, 0x5a, 0xc1]),
+        fp!("cvtpd2ps xmm0, xmm1", Double, [0x66, 0x0f, 0x5a, 0xc1]),
+        fp!("cvtdq2ps xmm0, xmm1", Int32, [0x0f, 0x5b, 0xc1]),
+        fp!("cvtps2dq xmm0, xmm1", Single, [0x66, 0x0f, 0x5b, 0xc1]),
+        fp!("cvttps2dq xmm0, xmm1", Single, [0xf3, 0x0f, 0x5b, 0xc1]),
+        fp!("cvttpd2dq xmm0, xmm1", Double, [0x66, 0x0f, 0xe6, 0xc1]),
+        fp!("cvtpd2dq xmm0, xmm1", Double, [0xf2, 0x0f, 0xe6, 0xc1]),
+        fp!("cvtdq2pd xmm0, xmm1", Int32, [0xf3, 0x0f, 0xe6, 0xc1]),
+        // SSE3.
+        fp!("movsldup xmm0, xmm1", Single, [0xf3, 0x0f, 0x12, 0xc1]),
+        fp!("movshdup xmm0, xmm1", Single, [0xf3, 0x0f, 0x16, 0xc1]),
+        fp!("movddup xmm0, xmm1", Double, [0xf2, 0x0f, 0x12, 0xc1]),
+        fp!("haddps xmm0, xmm1", Single, [0xf2, 0x0f, 0x7c, 0xc1]),
+        fp!("haddpd xmm0, xmm1", Double, [0x66, 0x0f, 0x7c, 0xc1]),
+        fp!("hsubps xmm0, xmm1", Single, [0xf2, 0x0f, 0x7d, 0xc1]),
+        fp!("hsubpd xmm0, xmm1", Double, [0x66, 0x0f, 0x7d, 0xc1]),
+        fp!("addsubps xmm0, xmm1", Single, [0xf2, 0x0f, 0xd0, 0xc1]),
+        fp!("addsubpd xmm0, xmm1", Double, [0x66, 0x0f, 0xd0, 0xc1]),
+    ]);
+    v
+}
+
+impl Rng {
+    /// A binary32 or binary64 operand: the special values (zeros,
+    /// denormals, the extremes, infinities, NaNs of both kinds), values
+    /// near an integer type's limits, ordinary and random bit patterns;
+    /// sometimes `near` (the other operand) nudged or negated, for
+    /// cancellation and ties.
+    fn float(&mut self, double: bool, near: u64) -> u64 {
+        let (sign, emax, m) =
+            if double { (1u64 << 63, 0x7ffu64, 52) } else { (1u64 << 31, 0xff, 23) };
+        let bias = emax >> 1;
+        let s = if self.next() & 1 == 0 { 0 } else { sign };
+        let frac = self.next() & ((1 << m) - 1);
+        let r = self.next() % 16;
+        match r {
+            0 => s,
+            1 => s | (frac | 1),                            // denormal
+            2 => s | (1 << m),                              // smallest normal
+            3 => s | (emax << m),                           // infinity
+            4 => s | (emax << m) | (frac | (1 << (m - 1))), // QNaN
+            5 => s | (emax << m) | ((frac >> 1) | 1),       // SNaN
+            6 => s | (((emax - 1) << m) | frac),            // huge
+            // Near 2^31 and 2^63 (the integer conversions' limits).
+            7 => s | ((bias + if self.next() & 1 == 0 { 31 } else { 63 }) << m) | (frac & 0xff),
+            8 => s | ((bias + 30) << m) | ((1 << m) - 1 - (frac & 3)),
+            9 => near ^ (self.next() & 3),
+            10 => near ^ sign,
+            11 => s | ((bias + (self.next() % 40)) << m) | (frac & !0xfff),
+            12 => s | ((self.next() % 3) << m) | frac, // tiny
+            _ => s | (((bias - 20 + self.next() % 40) << m) | frac),
+        }
+    }
+}
+
+#[test]
+fn sse_floating_point_matches_the_processor() {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let mut failures = Vec::new();
+    let cases = fp_cases();
+    for case in &cases {
+        for _ in 0..4000 {
+            let mut x = [0u128; 2];
+            let (bits, n) = match case.lanes {
+                Lanes::Single => (32, 4),
+                Lanes::Double => (64, 2),
+                Lanes::Int32 => (32, 4),
+            };
+            for k in 0..n {
+                let a = match case.lanes {
+                    Lanes::Int32 => rng.operand() & 0xffff_ffff,
+                    l => rng.float(l == Lanes::Double, 0),
+                };
+                let b = match case.lanes {
+                    Lanes::Int32 => rng.operand() & 0xffff_ffff,
+                    l => rng.float(l == Lanes::Double, a),
+                };
+                x[0] |= u128::from(a) << (bits * k);
+                x[1] |= u128::from(b) << (bits * k);
+            }
+            let rax = rng.operand();
+            let mxcsr = 0x1f80
+                | ((rng.next() as u32 & 3) << 13)
+                | (if rng.next().is_multiple_of(4) { 1 << 6 } else { 0 })
+                | (if rng.next().is_multiple_of(4) { 1 << 15 } else { 0 })
+                | (rng.next() as u32 & 0x3f);
+            let flags_in = (rng.next() & STATUS) | 0x202;
+            let (mut nx, mut nrax, mut nmx, mut nfl) = (x, rax, mxcsr, flags_in);
+            (case.native)(&mut nx, &mut nrax, &mut nmx, &mut nfl);
+
+            let mut mem = vec![0u8; 0x2000];
+            mem[CODE as usize..CODE as usize + case.bytes.len()].copy_from_slice(case.bytes);
+            let mut bus = Flat(mem);
+            let mut cpu = Cpu { rip: CODE, ..Cpu::default() };
+            cpu.xmm[0] = x[0];
+            cpu.xmm[1] = x[1];
+            cpu.gpr[0] = rax;
+            cpu.mxcsr = mxcsr;
+            cpu.set_rflags(flags_in);
+            let exit = x64emu::run(&mut cpu, &mut bus, 1);
+            if exit != Exit::Budget
+                || cpu.xmm[0] != nx[0]
+                || cpu.gpr[0] != nrax
+                || cpu.mxcsr != nmx
+                || cpu.rflags() & STATUS != nfl & STATUS
+            {
+                failures.push(format!(
+                    "{}: in xmm0={:#034x} xmm1={:#034x} rax={rax:#x} mxcsr={mxcsr:#x}: native \
+                     xmm0={:#034x} rax={nrax:#x} mxcsr={nmx:#x} flags={:#x}; interpreted \
+                     xmm0={:#034x} rax={:#x} mxcsr={:#x} flags={:#x} ({exit:?})",
+                    case.text,
+                    x[0],
+                    x[1],
+                    nx[0],
+                    nfl & STATUS,
+                    cpu.xmm[0],
+                    cpu.gpr[0],
+                    cpu.mxcsr,
+                    cpu.rflags() & STATUS,
+                ));
+            }
+        }
+    }
+    let shown: Vec<_> = failures.iter().take(40).collect();
+    assert!(
+        failures.is_empty(),
+        "{} mismatches of {} cases:\n{shown:#?}",
+        failures.len(),
+        cases.len()
+    );
+}

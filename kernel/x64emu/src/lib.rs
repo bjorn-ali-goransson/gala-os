@@ -5,7 +5,8 @@
 //! instruction at a time, decoded each time it runs.
 //!
 //! - `decode`: an instruction's length and parts (SDM Vol. 2 App. A).
-//! - `exec`, `sse`, `x87`: what each instruction does.
+//! - `exec`, `sse`, `x87`: what each instruction does; `fp`, IEEE
+//!   arithmetic as SSE does it.
 //! - `flags`: RFLAGS, computed lazily.
 //! - `cpu`: the processor's state, the `Bus` to memory, how a run ends.
 //! - `cpuid`: the one profile the guest sees.
@@ -21,6 +22,7 @@ pub mod cpuid;
 pub mod decode;
 pub mod exec;
 pub mod flags;
+mod fp;
 mod sse;
 mod x87;
 

@@ -565,8 +565,10 @@ are never disassembled.
   (an instruction's length and parts: legacy prefixes, REX, the
   one-byte, 0F, 0F38 and 0F3A maps, ModRM/SIB, RIP-relative and 32-bit
   addressing, immediates; VEX, EVEX and XOP decoded for their length
-  only), `exec` (integer, control flow, string, system), `sse` (SSE and
-  SSE2 moves, logic and integer lanes, MXCSR, FXSAVE/FXRSTOR), `x87`
+  only), `exec` (integer, control flow, string, system), `sse` (SSE,
+  SSE2 and SSE3: moves, logic and integer lanes, the floating-point
+  arithmetic, comparisons and conversions, MXCSR, FXSAVE/FXRSTOR), `fp`
+  (IEEE 754 binary32 and binary64 in software), `x87`
   (control and status words, FNINIT), `flags`, `cpu` (`Cpu`: the
   general registers, rip, flags, FS/GS bases, XMM, MXCSR, the x87
   state as FXSAVE keeps it; the `Bus` trait; `Exit`) and `cpuid`.
@@ -600,12 +602,29 @@ are never disassembled.
   INT3 or INT 3 (rip after it), #DB after an instruction run with TF set,
   and for INT n other than 3 #GP with the error code (n << 3) | 2, as
   the IDT's kernel-only gates make it (INT 0x29 is `__fastfail`).
+- **Floating point** (`fp`): every SSE floating-point result is worked
+  out exactly in software (integer significands and a sticky bit) and
+  rounded by MXCSR.RC, with the flags MXCSR collects: IE, DE, ZE, OE,
+  UE (tininess after rounding), PE. DAZ reads denormal operands as zero
+  (no DE); FZ flushes a tiny result to zero (UE and PE, even when it was
+  exact). An exception whose mask bit is clear is #XM (vector 19) with
+  its flag set and the destination not written (SDM Vol. 1 11.5.1).
+  Where the SDM leaves the detail to the processor, the processor's
+  behaviour (the oracle) is followed: DE is not raised when an operand
+  is a NaN, for a division by zero, or for the square root of a negative
+  denormal; a NaN result is the first operand's NaN made quiet (MIN and
+  MAX return the second operand when either is a NaN, with IE for a QNaN
+  too); a conversion to an integer that does not fit gives the integer
+  indefinite (IE). The host's floating point is never used.
 - **CPUID** is one profile (`x64emu::cpuid`), what is implemented and
   nothing more: vendor "GalaWasmCPU ", family 6; FPU, TSC, CX8, CMOV,
   CLFSH, MMX, FXSR, SSE, SSE2, CX16, POPCNT, RDRAND (the platform's
   entropy through `Bus::rdrand`: the NT layer's, recorded and replayed),
   LAHF/SAHF, SYSCALL, NX, RDTSCP, long mode; a brand string. No SSE3
-  and later, no XSAVE (the enabled state is x87 and SSE), no RDSEED
+  bit: its SSE part is implemented (x64 code built for Rust's and MSVC's
+  baseline uses MOVSHDUP and MOVDDUP without asking CPUID, gala's own
+  gdi32 and dwrite do), FISTTP waits for the x87 arithmetic. Nothing
+  later, no XSAVE (the enabled state is x87 and SSE), no RDSEED
   (leaf 7 is beyond the highest leaf). A bit is added with its
   instructions.
 - **The platform glue** `kernel/src/arch/x64_interp.rs` (`guest_x64`
@@ -644,8 +663,10 @@ are never disassembled.
   programs; 20-29 between the quartiles), 2-4 in a debug build: no block
   cache yet, every instruction decoded every time.
 - **Not yet** (an `Unimplemented` exit: a ledger row and #UD): x87
-  arithmetic and value loads and stores, SSE floating point and
-  conversions, MMX, the 0F38/0F3A maps, VEX, far control transfers.
+  arithmetic and value loads and stores (FISTTP with them), RCPPS and
+  RSQRTPS, MMX, the 0F38/0F3A maps (SSSE3, SSE4.1), VEX, far control
+  transfers. #XM reaches the program as STATUS_ACCESS_VIOLATION: the
+  NT layer's trap mapping has no SIMD floating-point case yet.
 
 Its tests: unit tests per module, and `tests/native.rs`, the oracle:
 each integer instruction (the ALU operations, INC/DEC/NEG/NOT, shifts
@@ -654,11 +675,18 @@ SHLD/SHRD, XADD, CMPXCHG, the condition codes through SETcc and CMOVcc,
 the sign extensions) in every size, run natively by inline assembly
 and interpreted from the same registers and random or edge operands,
 3000 times each; the flags the SDM leaves undefined for the case are
-masked. The decoder's lengths are checked against GNU objdump on every
+masked. The SSE floating-point instructions (75 forms: the arithmetic,
+comparisons, conversions and SSE3) the same way, 4000 runs over random
+MXCSR settings (rounding mode, DAZ, FZ, flags already set; every
+exception masked) and operands drawn towards the edges (zeros,
+denormals, the smallest normals, infinities, NaNs, values that round
+at a boundary). `user/isa_test` checks what the oracle does not reach
+(memory operands, the string instructions with DF, CMPXCHG16B, CPUID)
+the same on Windows, gala-um and `--interp`. The decoder's lengths are checked against GNU objdump on every
 instruction of gala's own x64 binaries in user/bin (`cargo xtask
 x64emu-decode-check`: 342 images, about 6.5 million instructions).
 The programs: `cargo xtask um-test --interp`, the gala-um scenarios run
-interpreted (`INTERP_PROGRAMS` in xtask, a ratchet: 103 programs, from
+interpreted (`INTERP_PROGRAMS` in xtask, a ratchet: 111 programs, from
 hello and the tier-1 tests importing nothing to DLL-heavy ones).
 
 ## Boot

@@ -3558,6 +3558,7 @@ const USER_PROGRAMS: &[&str] = &[
     "import_strings_test",
     "args_test",
     "fpu_test",
+    "isa_test",
     "sysinfo_test",
     "threadinfo_test",
     "threadinput_test",
@@ -12799,6 +12800,12 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["fpu_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        name: "isa_test",
+        cmdline: "qemu_exit run=isa_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["isa_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         name: "args_test",
         // `args=` is percent-encoded: %20 space, %22 quote, %25 percent.
         cmdline: "qemu_exit run=args_test.exe args=alpha%20%22beta%20gamma%22",
@@ -16403,9 +16410,14 @@ fn um_test(release: bool) -> Result {
 /// tries others; `um-test --interp _` tries those with an underscore in
 /// their name). Programs that
 /// pass but take seconds each interpreted in a debug build (the
-/// threading and windowing tests, kernel32_test, cab_probe, ...) are
-/// left to that, all but the tier-1 fpu_test, to keep the gate's cost
-/// to about a minute.
+/// threading and windowing tests, kernel32_test, cab_probe, the go_*
+/// programs but go_hello, gdi32, user32, controls, richedit, d2d1,
+/// dwrite, oleaut32, msxml, uisettings, ...) are left to that, all but
+/// the tier-1 fpu_test and a few that cover SSE floating point
+/// (com, gdiplus, msvcrt, pdh, ucrt, windowscodecs, go_hello), to keep
+/// the gate's cost to about a minute. comctl32_test passes in a release
+/// build only (its tooltip's autopop timer outruns a debug build's
+/// interpreter).
 const INTERP_PROGRAMS: &[&str] = &[
     "hello",
     "crash",
@@ -16419,6 +16431,7 @@ const INTERP_PROGRAMS: &[&str] = &[
     "async_test",
     "caps_test",
     "clusapi_test",
+    "com_test",
     "combase_test",
     "comdlg32_test",
     "console_test",
@@ -16438,6 +16451,8 @@ const INTERP_PROGRAMS: &[&str] = &[
     "file_test",
     "filemap_test",
     "fpu_test",
+    "gdiplus_test",
+    "go_hello",
     "gpu_stub_test",
     "guard_test",
     "hardlink_test",
@@ -16451,6 +16466,7 @@ const INTERP_PROGRAMS: &[&str] = &[
     "iocp_test",
     "iphlpapi_test",
     "ipv6_test",
+    "isa_test",
     "kernel32_clr_test",
     "kernel32_env_test",
     "kernel32_file_test",
@@ -16469,10 +16485,12 @@ const INTERP_PROGRAMS: &[&str] = &[
     "metrics_test",
     "missing_import_test",
     "moniker_test",
+    "msvcrt_test",
     "netapi32_test",
     "object_test",
     "olelink_test",
     "oleload_test",
+    "pdh_test",
     "peb_test",
     "prng_test",
     "registry_test",
@@ -16502,11 +16520,13 @@ const INTERP_PROGRAMS: &[&str] = &[
     "timer_test",
     "tls_test",
     "token_test",
+    "ucrt_test",
     "udp_test",
     "unimplemented_test",
     "vm_test",
     "wait_test",
     "webservices_test",
+    "windowscodecs_test",
     "wofutil_test",
     "writeback_test",
     "xmllite_test",

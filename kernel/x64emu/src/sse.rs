@@ -1,12 +1,15 @@
-//! SSE and SSE2 on the XMM registers: moves, logic, the integer lanes and
-//! MXCSR (SDM Vol. 2 per instruction; Vol. 1 chapters 10-11). The
-//! floating-point arithmetic and conversions, MMX (the 64-bit forms
-//! without a 66 prefix) and the three-byte maps are not implemented yet:
-//! they end as `Exit::Unimplemented` (a ledger row and #UD).
+//! SSE, SSE2 and SSE3 on the XMM registers: moves, logic, the integer lanes,
+//! the floating-point arithmetic, comparisons and conversions (through
+//! `fp`, exact under every MXCSR setting) and MXCSR (SDM Vol. 2 per
+//! instruction; Vol. 1 chapters 10-11). MMX (the 64-bit forms without a
+//! 66 prefix), RCPPS/RSQRTPS and the three-byte maps are not implemented
+//! yet: they end as `Exit::Unimplemented` (a ledger row and #UD).
 
-use crate::cpu::{Bus, Cpu, MXCSR_MASK};
+use crate::cpu::{Bus, Cpu, MXCSR_MASK, XM};
 use crate::decode::{Insn, MAX_LEN};
-use crate::exec::{R, Step, ea, get_reg, gp0, load, load128, set_reg, store, store128, ud};
+use crate::exec::{R, Step, ea, fault, get_reg, gp0, load, load128, set_reg, store, store128, ud};
+use crate::flags::{CF, PF, STATUS, ZF};
+use crate::fp::{self, Env, Fmt};
 
 /// The mandatory-prefix column of an SSE opcode.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -202,6 +205,27 @@ pub(crate) fn exec_0f<B: Bus>(
             };
             c.xmm[d] = (c.xmm[d] & u128::from(u64::MAX)) | (u128::from(high) << 64);
         }
+        // SSE3: MOVSLDUP, MOVSHDUP (the even or odd singles, each twice),
+        // MOVDDUP (the low double twice; a memory operand is 8 bytes).
+        (0x12 | 0x16, Pfx::F3) => {
+            let v = src128(c, bus, i, next, true)?;
+            let odd = u32::from(i.op == 0x16);
+            let (lo, hi) = (lane(v, fp::S, odd), lane(v, fp::S, 2 + odd));
+            c.xmm[d] = [lo, lo, hi, hi]
+                .iter()
+                .enumerate()
+                .fold(0, |r, (k, &x)| with_lane(r, fp::S, k as u32, x));
+        }
+        (0x12, Pfx::F2) => {
+            let low = src_low(c, bus, i, next, 8)?;
+            c.xmm[d] = u128::from(low) | (u128::from(low) << 64);
+        }
+        // SSE3: LDDQU (an unaligned load).
+        (0xf0, Pfx::F2) if i.mem.is_some() => c.xmm[d] = src128(c, bus, i, next, false)?,
+        // SSE3: HADDPS/PD, HSUBPS/PD, ADDSUBPS/PD.
+        (0x7c | 0x7d, Pfx::P66 | Pfx::F2) | (0xd0, Pfx::P66 | Pfx::F2) => {
+            horizontal(c, bus, i, next, col)?;
+        }
         // UNPCKLPS/HPS, UNPCKLPD/HPD.
         (0x14 | 0x15, Pfx::None) => {
             let b = src128(c, bus, i, next, true)?;
@@ -352,6 +376,109 @@ pub(crate) fn exec_0f<B: Bus>(
             store_xmm(c, bus, i, next, c.xmm[d], col == Pfx::P66)?;
         }
         (0xae, _) => return group15(c, bus, i, next, code),
+        // The floating-point arithmetic: SQRT, ADD, MUL, SUB, MIN, DIV, MAX.
+        (0x51 | 0x58 | 0x59 | 0x5c..=0x5f, _) => arith(c, bus, i, next, col)?,
+        // CMPPS/PD/SS/SD.
+        (0xc2, _) => compare(c, bus, i, next, col)?,
+        // UCOMISS/SD, COMISS/SD.
+        (0x2e | 0x2f, Pfx::None | Pfx::P66) => {
+            let f = if col == Pfx::None { fp::S } else { fp::D };
+            let b = src_low(c, bus, i, next, width(f))?;
+            let mut env = Env::new(c.mxcsr);
+            let order = env.compare(f, lane(c.xmm[d], f, 0), b, i.op == 0x2f);
+            finish(c, &env)?;
+            let bits = match order {
+                None => ZF | PF | CF,
+                Some(core::cmp::Ordering::Less) => CF,
+                Some(core::cmp::Ordering::Equal) => ZF,
+                Some(core::cmp::Ordering::Greater) => 0,
+            };
+            c.flags.put_status(STATUS, bits);
+        }
+        // CVTSI2SS/SD xmm, r/m32/64.
+        (0x2a, Pfx::F3 | Pfx::F2) => {
+            let f = if col == Pfx::F3 { fp::S } else { fp::D };
+            let size = if i.rex_w() { 8 } else { 4 };
+            let v = if i.mem.is_some() {
+                load(bus, ea(c, i, next), size)?
+            } else {
+                get_reg(c, i.rm(), size, true)
+            };
+            let v = if size == 4 { i64::from(v as u32 as i32) } else { v as i64 };
+            let mut env = Env::new(c.mxcsr);
+            let r = env.int_to_float(f, v);
+            finish(c, &env)?;
+            c.xmm[d] = with_lane(c.xmm[d], f, 0, r);
+        }
+        // CVTTSS2SI/CVTSS2SI, CVTTSD2SI/CVTSD2SI r32/64, xmm/m.
+        (0x2c | 0x2d, Pfx::F3 | Pfx::F2) => {
+            let f = if col == Pfx::F3 { fp::S } else { fp::D };
+            let v = src_low(c, bus, i, next, width(f))?;
+            let bits = if i.rex_w() { 64 } else { 32 };
+            let mut env = Env::new(c.mxcsr);
+            let r = env.float_to_int(f, v, bits, i.op == 0x2c);
+            finish(c, &env)?;
+            set_reg(c, i.reg(), if bits == 64 { 8 } else { 4 }, r, true);
+        }
+        // CVTPS2PD, CVTPD2PS, CVTSS2SD, CVTSD2SS.
+        (0x5a, _) => {
+            let mut env = Env::new(c.mxcsr);
+            let a = c.xmm[d];
+            let r = match col {
+                Pfx::None => {
+                    let b = src_low(c, bus, i, next, 8)?;
+                    let mut l = |k: u32| env.convert(fp::S, fp::D, (b >> (32 * k)) & 0xffff_ffff);
+                    let (x, y) = (l(0), l(1));
+                    u128::from(x) | (u128::from(y) << 64)
+                }
+                Pfx::P66 => {
+                    let b = src128(c, bus, i, next, true)?;
+                    let x = env.convert(fp::D, fp::S, b as u64);
+                    let y = env.convert(fp::D, fp::S, (b >> 64) as u64);
+                    u128::from(x) | (u128::from(y) << 32)
+                }
+                Pfx::F3 => {
+                    let b = src_low(c, bus, i, next, 4)?;
+                    with_lane(a, fp::D, 0, env.convert(fp::S, fp::D, b))
+                }
+                Pfx::F2 => {
+                    let b = src_low(c, bus, i, next, 8)?;
+                    with_lane(a, fp::S, 0, env.convert(fp::D, fp::S, b))
+                }
+            };
+            finish(c, &env)?;
+            c.xmm[d] = r;
+        }
+        // CVTDQ2PS, CVTPS2DQ, CVTTPS2DQ.
+        (0x5b, Pfx::None | Pfx::P66 | Pfx::F3) => {
+            let b = src128(c, bus, i, next, true)?;
+            let mut env = Env::new(c.mxcsr);
+            let l = lanes::<4>(b);
+            let r = join::<4>(core::array::from_fn(|k| match col {
+                Pfx::None => env.int_to_float(fp::S, i64::from(l[k] as u32 as i32)),
+                _ => env.float_to_int(fp::S, l[k], 32, col == Pfx::F3),
+            }));
+            finish(c, &env)?;
+            c.xmm[d] = r;
+        }
+        // CVTTPD2DQ, CVTPD2DQ (the upper half zeroed), CVTDQ2PD.
+        (0xe6, Pfx::P66 | Pfx::F2 | Pfx::F3) => {
+            let mut env = Env::new(c.mxcsr);
+            let r = if col == Pfx::F3 {
+                let b = src_low(c, bus, i, next, 8)?;
+                let l = |k: u32| i64::from((b >> (32 * k)) as u32 as i32);
+                let x = env.int_to_float(fp::D, l(0));
+                let y = env.int_to_float(fp::D, l(1));
+                u128::from(x) | (u128::from(y) << 64)
+            } else {
+                let b = src128(c, bus, i, next, true)?;
+                let x = env.float_to_int(fp::D, b as u64, 32, col == Pfx::P66);
+                let y = env.float_to_int(fp::D, (b >> 64) as u64, 32, col == Pfx::P66);
+                u128::from(x) | (u128::from(y) << 32)
+            };
+            finish(c, &env)?;
+            c.xmm[d] = r;
+        }
         // MOVNTI.
         (0xc3, Pfx::None) if i.mem.is_some() => {
             let size = i.osize().max(4);
@@ -442,6 +569,136 @@ pub(crate) fn exec_0f<B: Bus>(
         _ => return unimpl(),
     }
     Ok(Step::Next)
+}
+
+/// A scalar operand's size in bytes.
+fn width(f: Fmt) -> u8 {
+    (f.bits() / 8) as u8
+}
+
+fn lane_mask(f: Fmt) -> u128 {
+    (1u128 << f.bits()) - 1
+}
+
+/// Lane `k` of a register in format `f`.
+fn lane(v: u128, f: Fmt, k: u32) -> u64 {
+    ((v >> (k * f.bits())) & lane_mask(f)) as u64
+}
+
+fn with_lane(v: u128, f: Fmt, k: u32, x: u64) -> u128 {
+    let at = k * f.bits();
+    (v & !(lane_mask(f) << at)) | ((u128::from(x) & lane_mask(f)) << at)
+}
+
+/// The format and lane count of a floating-point opcode's column: PS,
+/// PD, SS, SD.
+fn shape(col: Pfx) -> (Fmt, u32) {
+    match col {
+        Pfx::None => (fp::S, 4),
+        Pfx::P66 => (fp::D, 2),
+        Pfx::F3 => (fp::S, 1),
+        Pfx::F2 => (fp::D, 1),
+    }
+}
+
+/// The second operand of a floating-point instruction: 128 bits (aligned)
+/// for the packed forms, one lane for the scalar ones.
+fn fp_src<B: Bus>(c: &Cpu, bus: &mut B, i: &Insn, next: u64, col: Pfx) -> R<u128> {
+    match col {
+        Pfx::None | Pfx::P66 => src128(c, bus, i, next, true),
+        Pfx::F3 => src_low(c, bus, i, next, 4).map(u128::from),
+        Pfx::F2 => src_low(c, bus, i, next, 8).map(u128::from),
+    }
+}
+
+/// MXCSR takes the flags the instruction raised; one not masked is #XM
+/// (before the destination is written).
+fn finish(c: &mut Cpu, env: &Env) -> R<()> {
+    c.mxcsr |= env.flags;
+    if env.unmasked() { Err(fault(XM, 0)) } else { Ok(()) }
+}
+
+/// SQRT, ADD, MUL, SUB, MIN, DIV, MAX in their four forms.
+fn arith<B: Bus>(c: &mut Cpu, bus: &mut B, i: &Insn, next: u64, col: Pfx) -> R<()> {
+    let (f, n) = shape(col);
+    let d = xreg(i);
+    let a = c.xmm[d];
+    let b = fp_src(c, bus, i, next, col)?;
+    let mut env = Env::new(c.mxcsr);
+    let mut r = a;
+    for k in 0..n {
+        let (x, y) = (lane(a, f, k), lane(b, f, k));
+        let z = match i.op {
+            0x51 => env.sqrt(f, y),
+            0x58 => env.add(f, x, y, false),
+            0x59 => env.mul(f, x, y),
+            0x5c => env.add(f, x, y, true),
+            0x5d => env.minmax(f, x, y, false),
+            0x5e => env.div(f, x, y),
+            _ => env.minmax(f, x, y, true),
+        };
+        r = with_lane(r, f, k, z);
+    }
+    finish(c, &env)?;
+    c.xmm[d] = r;
+    Ok(())
+}
+
+/// SSE3's HADD, HSUB (pairs of adjacent lanes: the destination's pairs
+/// make the low half of the result, the source's the high half) and
+/// ADDSUB (even lanes subtract, odd ones add); 66 for doubles, F2 for
+/// singles.
+fn horizontal<B: Bus>(c: &mut Cpu, bus: &mut B, i: &Insn, next: u64, col: Pfx) -> R<()> {
+    let (f, n) = if col == Pfx::P66 { (fp::D, 2) } else { (fp::S, 4) };
+    let d = xreg(i);
+    let a = c.xmm[d];
+    let b = src128(c, bus, i, next, true)?;
+    let mut env = Env::new(c.mxcsr);
+    let mut r = 0;
+    for k in 0..n {
+        let z = if i.op == 0xd0 {
+            env.add(f, lane(a, f, k), lane(b, f, k), k % 2 == 0)
+        } else {
+            let (v, p) = if k < n / 2 { (a, 2 * k) } else { (b, 2 * k - n) };
+            env.add(f, lane(v, f, p), lane(v, f, p + 1), i.op == 0x7d)
+        };
+        r = with_lane(r, f, k, z);
+    }
+    finish(c, &env)?;
+    c.xmm[d] = r;
+    Ok(())
+}
+
+/// CMPPS/PD/SS/SD: each lane all ones where the predicate (imm8 bits
+/// 0-2: EQ, LT, LE, UNORD, NEQ, NLT, NLE, ORD) holds. LT, LE, NLT and NLE
+/// signal on a QNaN too.
+fn compare<B: Bus>(c: &mut Cpu, bus: &mut B, i: &Insn, next: u64, col: Pfx) -> R<()> {
+    use core::cmp::Ordering::{Equal, Less};
+    let (f, n) = shape(col);
+    let d = xreg(i);
+    let a = c.xmm[d];
+    let b = fp_src(c, bus, i, next, col)?;
+    let pred = i.imm & 7;
+    let signaling = matches!(pred, 1 | 2 | 5 | 6);
+    let mut env = Env::new(c.mxcsr);
+    let mut r = a;
+    for k in 0..n {
+        let o = env.compare(f, lane(a, f, k), lane(b, f, k), signaling);
+        let t = match pred {
+            0 => o == Some(Equal),
+            1 => o == Some(Less),
+            2 => matches!(o, Some(Less | Equal)),
+            3 => o.is_none(),
+            4 => o != Some(Equal),
+            5 => o != Some(Less),
+            6 => !matches!(o, Some(Less | Equal)),
+            _ => o.is_some(),
+        };
+        r = with_lane(r, f, k, if t { u64::MAX } else { 0 });
+    }
+    finish(c, &env)?;
+    c.xmm[d] = r;
+    Ok(())
 }
 
 fn gt(x: u64, y: u64, bits: u32) -> u64 {

@@ -6489,9 +6489,9 @@ native where it can be (the kernel and the shell): a demonstration that
 it is the same system.
 
 **Status**: milestone 1 done, milestone 2 under way (the interpreter
-crate, its decoder and integer instructions with their oracles; gala-um's
-`--interp` runs 132 of the 159 gala-um programs, 103 of them in the
-ratchet; what stops the rest is mostly SSE floating point). The
+crate: its decoder, the integer instructions and SSE/SSE2/SSE3 with
+their oracles; gala-um's `--interp` runs 152 of the 161 gala-um
+programs in a debug build, 111 of them in the ratchet). The
 design below is ARCHITECTURE "The web platform", "The x86-64
 interpreter" and docs/GALA_WEB.md; what stays to do is milestones 2-6.
 
@@ -6551,17 +6551,23 @@ interpreter" and docs/GALA_WEB.md; what stays to do is milestones 2-6.
       programs (abi, args, startup, straddle, kuser, peb, exception,
       crash, context, fpu) and most of those with DLLs; left out, named
       in its comment: the ones taking seconds interpreted in a debug
-      build. Still failing (step 5 on): SSE floating point and
-      conversions (CVTSI2SS/SD, CVTTSD2SI, UCOMISD, CMPSS/SD, CVTSS2SD,
-      SUBPD: the go_*, gdi32 and the GUI programs, dwrite, msvcrt, ucrt,
-      oleaut32, msxml, d2d1, pdh, com programs); statedump_test and
-      suspend_test (time out: they stop and inspect a thread the
-      processor runs); xstate_test (AVX state; the profile has no
-      XSAVE); wintrust_test (times out, slow); smpcow_test (passes in
-      30 s in release, over the deadline in debug).
-   5. `user/isa_test` (flags, string instructions and DF, division
-      faults, SSE corners, CMPXCHG16B, CPUID); the exception, context
-      and FPU programs; SSE floating point and x87.
+      build. Still failing: statedump_test and suspend_test (time out:
+      they stop and inspect a thread the processor runs); xstate_test
+      (AVX state; the profile has no XSAVE); wintrust_test (over the
+      60 s deadline even in a release build, computing, not waiting,
+      when it is stopped); in a debug build only (they pass
+      in a release build): cert_test, bcrypt_test, d3d10_1_test and
+      smpcow_test over the deadline, and comctl32_test (its tooltip's
+      autopop timer outruns the interpreter).
+   5. Done: SSE/SSE2 floating point (`x64emu::fp`, exact in software
+      under every MXCSR setting: rounding, DAZ, FZ, the six flags,
+      #XM) and SSE3's SSE part, with the native oracle extended to them;
+      `user/isa_test` (SSE corners and memory forms, the string
+      instructions with DF, CMPXCHG16B, CPUID), the same on Windows,
+      gala-um and `--interp`. Left for when a program
+      needs it: x87 arithmetic (and FISTTP, then the SSE3 bit in CPUID),
+      RCPPS/RSQRTPS, MMX, SSSE3 and SSE4.1; #XM's own NT status (the
+      trap mapping reports STATUS_ACCESS_VIOLATION).
    6. The memory and APC programs; 7. atomics and SMP; 8. `user/smc_test`,
       the block cache and deferred frame frees; 9. kernel32 and the C
       runtimes; 10. the web platform's user mode (spawn and entry, the
