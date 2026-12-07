@@ -201,6 +201,7 @@ jobs:
           cargo clippy -p afd_abi --tests -- -D warnings
           cargo clippy -p schannel_tls --tests -- -D warnings
           cargo clippy -p tuf --tests -- -D warnings
+          cargo clippy -p x64emu --tests -- -D warnings
           cargo clippy -p lx_abi --target x86_64-unknown-none -- -D warnings
           cargo clippy -p wl_abi --target x86_64-unknown-none -- -D warnings
           cargo build --release --target x86_64-pc-windows-msvc -p testdll -p testdll2 -p testdll_gap -p hotswap_dll -p imagetrim_dll -p testntdll -p kernel32 -p bcryptprimitives

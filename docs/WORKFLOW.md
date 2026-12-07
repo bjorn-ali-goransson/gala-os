@@ -260,7 +260,7 @@ alone prints the usage.
 |---|---|
 | `build` | kernel, DLLs, programs, `target/<profile>/gala-os.iso` |
 | `run [--headless]` | build, then boot in QEMU (UEFI) with the serial log on stdio |
-| `test` | `stub-audit`, host unit tests, `alloc-audit`, `um-test`, `replay-test`, `wasm-test` (not with `--no-wasm`), then every boot scenario not in `PENDING` or `MANUAL` |
+| `test` | `stub-audit`, host unit tests, `x64emu-decode-check`, `alloc-audit`, `um-test`, `replay-test`, `wasm-test` (not with `--no-wasm`), then every boot scenario not in `PENDING` or `MANUAL` |
 | `boot-test [filter]` | boot scenarios only; a filter matches names containing it, `name$` exactly that one, `a,b,c` exactly those |
 | `export-tests` | copy the built test programs and DLLs to `user/bin/`, then remake derived test data |
 | `gen-trace` | generate the wrapper of every vtable slot of gala's DLLs ("Generated code") |
@@ -269,6 +269,7 @@ alone prints the usage.
 | `screenshot [--uefi] [--at 1,3,5] [--name N] [--scenario S] [cmdline...]` | PNGs of the screen ("Screenshots") |
 | `serve <scenario> [port]` | boot a network scenario and keep it running ("Serving to a browser", "SSH into a running gala") |
 | `um-test` | the program scenarios that `runs_in_um`, in gala-um |
+| `x64emu-decode-check [file...]` | the x86-64 interpreter's decoder against objdump on every instruction of gala's own x64 binaries in user/bin ("The x86-64 interpreter") |
 | `wasm`, `wasm-test [filter]`, `wasm-serve [--port N] [--check]` | gala in WebAssembly: build the module, run its scenarios in Node, serve the page to a browser (`--check`: in Playwright's Chromium) ("gala in WebAssembly") |
 | `fault-test [filter] [--sweep[=frame\|net_tx]]` | gala-um under injected failures ("Fault injection") |
 | `sim-test [filter] [--seeds N] [--seed S] [--all]` | gala-um's deterministic simulation ("Deterministic simulation") |
@@ -1537,6 +1538,33 @@ on 127.0.0.1:8080; `--check` loads it in Playwright's Chromium.
   refuses (`the module's memory is not shared`).
 - **A Clippy check for wasm32 leaves `target/wasm32-unknown-unknown`**
   (about 250 MB) beside `target/wasm`; delete it when short of disk.
+
+### The x86-64 interpreter
+
+`kernel/x64emu` (ARCHITECTURE "The x86-64 interpreter", ROADMAP WA
+milestone 2). Its checks, all in `cargo xtask test`:
+
+- `cargo test -p x64emu`: the unit tests and `tests/native.rs`, the
+  oracle that runs each integer instruction natively and interpreted
+  (x86-64 hosts). A new instruction with flags gets its cases there
+  (its native `asm!` text and its bytes), with the flags the SDM leaves
+  undefined for it masked in `defined`.
+- `cargo xtask x64emu-decode-check [file...]`: every instruction GNU
+  objdump finds in gala's own x64 binaries in user/bin must decode to
+  objdump's length (about 8 s). Never point it at a Microsoft binary
+  (CLEAN_ROOM). A mismatch prints the bytes and both readings;
+  objdump's own quirks (a prefix it shows as an instruction of its own,
+  FWAIT merged with the next x87 instruction, VIA's PadLock) are
+  handled in `x64emu_check.rs`.
+
+Pitfalls:
+
+- **An instruction that faults must leave no trace**: read and check
+  everything that can fault (loads, then the one store) before writing
+  a register or a flag; the tests of a new instruction include its
+  faulting form.
+- **Clean room**: the SDM, the APM and the processor's observed
+  behaviour only; no other emulator's source.
 
 ### Disk space
 

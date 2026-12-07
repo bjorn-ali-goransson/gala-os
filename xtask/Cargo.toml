@@ -22,6 +22,9 @@ resvg = { version = "0.49.0", default-features = false }
 # SN step 1d: `--hot-swap-unsafe` decodes gala's own DLL builds to compare
 # them function by function with their references normalized
 # (xtask/src/hotswap.rs). Decoder only.
+# WA milestone 2: `cargo xtask x64emu-decode-check` runs the interpreter's
+# decoder against objdump (xtask/src/x64emu_check.rs).
+x64emu = { path = "../kernel/x64emu" }
 iced-x86 = { version = "=1.21.0", default-features = false, features = ["std", "decoder"] }
 
 # lx-expect closes the descriptors xtask inherited before it runs the Linux

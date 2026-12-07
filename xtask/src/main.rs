@@ -61,6 +61,7 @@ mod vmtime;
 mod wasm;
 mod wpt;
 mod wsl_rootfs;
+mod x64emu_check;
 // The manifest's format and SHA-256 are the kernel's own code (one
 // definition for the writer and the reader).
 mod hotswap;
@@ -3988,7 +3989,12 @@ commands:
                forwarded to 127.0.0.1:<port> (for a browser):
                serve <nginx|nginx_master|nginx_tls|go_http|...> [port, default 8080]
   um-test      run the program scenarios gala-um supports (runs_in_um) in gala-um,
-               the NT layer as a Linux process (docs/GALA_UM.md)
+               the NT layer as a Linux process (docs/GALA_UM.md);
+               um-test --interp [filter]: the programs of INTERP_PROGRAMS (or those
+               matching filter) with their code run by the x86-64 interpreter
+  x64emu-decode-check  the interpreter's decoder (kernel/x64emu) against objdump:
+               every instruction of gala's own x64 binaries in user/bin (or the
+               files given) must decode to objdump's length
   wasm         build the kernel's web platform for WebAssembly (the wasm/ crate,
                target/wasm; docs/GALA_WEB.md)
   wasm-test    build it and run its scenarios in Node (wasm::WASM_SCENARIOS):
@@ -4111,6 +4117,10 @@ fn main() -> ExitCode {
         Some("iso") => iso(release, &args[1..]),
         Some("serve") => serve(release, &args[1..]),
         Some("um-test") => um_test(release),
+        Some("x64emu-decode-check") => x64emu_check::decode_check(
+            &root(),
+            &args[1..].iter().filter(|a| !a.starts_with("--")).cloned().collect::<Vec<_>>(),
+        ),
         Some("wasm") => wasm::build().map(drop),
         Some("wasm-serve") => wasm::serve(&args[1..]),
         Some("wasm-test") => {
@@ -4448,7 +4458,16 @@ fn unit_tests() -> Result {
     // Schannel's TLS engine (both sides in memory; ROADMAP TLS).
     run_cmd(cargo().args(["test", "--package", "schannel_tls"]))?;
     // The update feed's TUF metadata and the client's refusals (R8).
-    run_cmd(cargo().args(["test", "--package", "tuf"]))
+    run_cmd(cargo().args(["test", "--package", "tuf"]))?;
+    // The x86-64 interpreter: its unit tests and the native oracle
+    // (ROADMAP WA milestone 2), then its decoder against objdump.
+    run_cmd(cargo().args(["test", "--package", "x64emu"]))?;
+    if Command::new("objdump").arg("--version").output().is_ok() {
+        x64emu_check::decode_check(&root(), &[])
+    } else {
+        eprintln!("xtask: x64emu-decode-check skipped (no objdump)");
+        Ok(())
+    }
 }
 
 /// `cargo xtask alloc-audit`: disassembles the kernel (the debug build

@@ -71,6 +71,7 @@ user/                   freestanding Windows programs and DLLs (x86_64-pc-window
   <dll>/                gala's system DLLs ("gala's system DLLs" below)
   bin/                  the built test binaries, checked in (`cargo xtask export-tests`)
 um/                     gala-um: Windows programs in a Linux process (docs/GALA_UM.md)
+kernel/x64emu/          the x86-64 user-mode interpreter ("The x86-64 interpreter")
 wasm/                   gala in WebAssembly: the module's exports, wasm/js its loader and page (docs/GALA_WEB.md) [unsafe allowed]
 xtask/                  host tool: build ISO, run QEMU, boot tests, audits
 ```
@@ -86,7 +87,10 @@ block with a `SAFETY:` comment, and each exposing safe APIs:
 - `sched/switch.rs` (the context switch);
 - `hosted` (gala-um's platform, feature `hosted`);
 - `web` (the browser's platform, feature `web`), and the top-level
-  `wasm/` crate (the module's exports, its boot thread's storage).
+  `wasm/` crate (the module's exports, its boot thread's storage);
+- the x86-64 interpreter's native oracle (`kernel/x64emu/tests/native.rs`,
+  a test crate of its own: `asm!` blocks running one instruction on
+  rax, rcx, rdx and RFLAGS); the interpreter itself forbids `unsafe`.
 
 The NT personality, including its system-call layer, is safe Rust today;
 its ABI layer is the one further place that may be allowed `unsafe`
@@ -543,6 +547,79 @@ interpreter, milestone 2: entering user mode panics saying so, a start
 menu program is refused with a warning and a ledger record), no disk,
 no network; a thread's stack is never freed (Workers end only at
 exit, which no M1 thread does).
+
+## The x86-64 interpreter
+
+ROADMAP WA milestone 2 and XT step 1: a program's x86-64 code run in
+software, one instruction at a time, where the processor cannot run it
+(the web platform) or should not (gala-um's `--interp`, its test bed:
+the same programs, the same NT layer, a processor that can say what it
+did). Correctness first; speed (a block cache, then a JIT) comes after.
+Sources: the Intel SDM and the AMD64 APM, and the processor's observed
+behaviour (the native oracle below). No other emulator's source is read
+(QEMU, Bochs and Unicorn are not used as references); Microsoft binaries
+are never disassembled.
+
+- **The crate** `kernel/x64emu` (`no_std`, `forbid(unsafe_code)`, no
+  dependencies, no allocation, the kernel's `clippy.toml`): `decode`
+  (an instruction's length and parts: legacy prefixes, REX, the
+  one-byte, 0F, 0F38 and 0F3A maps, ModRM/SIB, RIP-relative and 32-bit
+  addressing, immediates; VEX, EVEX and XOP decoded for their length
+  only), `exec` (integer, control flow, string, system), `sse` (SSE and
+  SSE2 moves, logic and integer lanes, MXCSR, FXSAVE/FXRSTOR), `x87`
+  (control and status words, FNINIT), `flags`, `cpu` (`Cpu`: the
+  general registers, rip, flags, FS/GS bases, XMM, MXCSR, the x87
+  state as FXSAVE keeps it; the `Bus` trait; `Exit`) and `cpuid`.
+- **`run(cpu, bus, budget) -> Exit`**: instructions until one leaves
+  (`Syscall`: rip after it; `Exception { vector, error, cr2 }`: rip at
+  a fault, after a trap; `Budget`; `Unimplemented { bytes }`: rip at
+  it). Each instruction is fetched (`Bus::fetch`, at most 15 bytes,
+  stopping at a page the program cannot execute) and decoded every time
+  it runs.
+- **Memory** only through `Bus`: `load`, `store` (all of it or nothing:
+  the platform checks every page first), `fetch`, `cmpxchg` (1-16
+  bytes, atomic), `rdtsc`, `tsc_aux`, `rdrand`. A locked
+  read-modify-write (LOCK ADD, XCHG with memory, XADD, BTS...) is a
+  `cmpxchg` loop; CMPXCHG and CMPXCHG8B/16B are one `cmpxchg`.
+- **Invariant: an instruction that faults leaves no trace.** It reads
+  and checks everything that can fault (its loads, then its one store)
+  before it changes a register or a flag, so a page fault restarts it
+  as the processor would. A REP string instruction is restartable per
+  iteration (RCX, RSI, RDI move with each) and runs at most 4096
+  iterations per step.
+- **Flags are lazy** (`flags::Flags`): ADD/ADC/SUB/SBB/CMP/NEG, the
+  logic operations and INC/DEC record the operation, size, operands and
+  result; the six status flags are worked out when read (a condition,
+  PUSHF, LAHF, a system call's saved RFLAGS). The others compute theirs
+  at once.
+- **Exceptions** as the processor raises them in user mode: #DE
+  (divide by zero, quotient overflow), #UD (invalid encodings, UD2, LOCK
+  where it is not allowed), #GP(0) (misaligned SSE operands, CLI, STI,
+  HLT, IN/OUT, MXCSR reserved bits, an instruction longer than 15
+  bytes), #PF with its error code (P, W, U, I/D) and address, #BP after
+  INT3 or INT 3 (rip after it), #DB after an instruction run with TF set,
+  and for INT n other than 3 #GP with the error code (n << 3) | 2, as
+  the IDT's kernel-only gates make it (INT 0x29 is `__fastfail`).
+- **CPUID** is one profile (`x64emu::cpuid`), what is implemented and
+  nothing more: vendor "GalaWasmCPU ", family 6; FPU, TSC, CX8, CMOV,
+  CLFSH, MMX, FXSR, SSE, SSE2, CX16, POPCNT, LAHF/SAHF, SYSCALL, NX,
+  RDTSCP, long mode; a brand string. No SSE3 and later, no XSAVE (the
+  enabled state is x87 and SSE), no RDRAND. A bit is added with its
+  instructions.
+- **Not yet** (an `Unimplemented` exit: a ledger row and #UD): x87
+  arithmetic and value loads and stores, SSE floating point and
+  conversions, MMX, the 0F38/0F3A maps, VEX, far control transfers.
+
+Its tests: unit tests per module, and `tests/native.rs`, the oracle:
+each integer instruction (the ALU operations, INC/DEC/NEG/NOT, shifts
+and rotates, MUL/IMUL/DIV/IDIV, BSF/BSR/POPCNT, the bit tests,
+SHLD/SHRD, XADD, CMPXCHG, the condition codes through SETcc and CMOVcc,
+the sign extensions) in every size, run natively by inline assembly
+and interpreted from the same registers and random or edge operands,
+3000 times each; the flags the SDM leaves undefined for the case are
+masked. The decoder's lengths are checked against GNU objdump on every
+instruction of gala's own x64 binaries in user/bin (`cargo xtask
+x64emu-decode-check`: 342 images, about 6.5 million instructions).
 
 ## Boot
 

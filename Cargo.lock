@@ -3659,6 +3659,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "x64emu"
+version = "0.1.0"
+
+[[package]]
 name = "xmllite"
 version = "0.1.0"
 dependencies = [
@@ -3705,6 +3709,7 @@ dependencies = [
  "resvg",
  "syn 2.0.119",
  "tuf",
+ "x64emu",
 ]
 
 [[package]]

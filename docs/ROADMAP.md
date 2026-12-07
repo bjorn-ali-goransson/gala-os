@@ -6488,8 +6488,10 @@ user-mode interpreter. Slow on purpose where it must be (the programs),
 native where it can be (the kernel and the shell): a demonstration that
 it is the same system.
 
-**Status**: milestone 1 done. The design below is ARCHITECTURE "The
-web platform" and docs/GALA_WEB.md; what stays to do is milestones 2-6.
+**Status**: milestone 1 done, milestone 2 under way (the interpreter
+crate, its decoder and integer instructions with their oracles). The
+design below is ARCHITECTURE "The web platform", "The x86-64
+interpreter" and docs/GALA_WEB.md; what stays to do is milestones 2-6.
 
 **Design**:
 - A third platform beside bare metal and gala-um (`hosted`): a `web`
@@ -6534,7 +6536,23 @@ web platform" and docs/GALA_WEB.md; what stays to do is milestones 2-6.
    `wasm` job.
 2. The x86-64 user-mode interpreter (XT step 1), developed and tested
    in gala-um first (its tests: the existing x64 test programs), then
-   hello.exe in Node.
+   hello.exe in Node. Under way, in this order (each test first):
+   1. Done: `kernel/x64emu` (decoder; `cargo xtask x64emu-decode-check`
+      against objdump on gala's own binaries).
+   2. Done: the integer instructions and lazy flags, with the native
+      oracle (`kernel/x64emu/tests/native.rs`).
+   3. The platform glue (`kernel/src/arch/x64_interp.rs`) and `um
+      --interp`: hello.exe interpreted in gala-um.
+   4. `cargo xtask um-test --interp [filter]` and its ratchet list
+      (`INTERP_PROGRAMS`, run by `cargo xtask test`): the programs that
+      import nothing.
+   5. `user/isa_test` (flags, string instructions and DF, division
+      faults, SSE corners, CMPXCHG16B, CPUID); the exception, context
+      and FPU programs; SSE floating point and x87.
+   6. The memory and APC programs; 7. atomics and SMP; 8. `user/smc_test`,
+      the block cache and deferred frame frees; 9. kernel32 and the C
+      runtimes; 10. the web platform's user mode (spawn and entry, the
+      file bundle, `wasm_hello` in Node); 11. Go.
 3. gala's test programs headless in Node in CI, a third execution of
    the suite beside QEMU and gala-um.
 4. GUI programs on the canvas (gui_test, taskmgr, explorer); Linux
@@ -6558,7 +6576,8 @@ when it first runs, and cached. After AR runs native programs.
 1. An interpreter of user-mode x86-64 for correctness first (the x86-64
    manuals and Arm's Architecture Reference Manual as the sources); its
    tests are the existing x64 test programs. Built first for item WA
-   (its milestone 2), then run on ARM64.
+   (its milestone 2, under way: `kernel/x64emu`, ARCHITECTURE "The
+   x86-64 interpreter"), then run on ARM64.
 2. A block-at-a-time JIT to ARM64 with a translation cache, lazy flags,
    x87/SSE on NEON, self-modifying code caught through write protection,
    and x64's strong memory ordering kept on ARM64's weaker one (the
