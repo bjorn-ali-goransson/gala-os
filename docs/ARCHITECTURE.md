@@ -57,6 +57,10 @@ kernel/                 the kernel (crate `kernel`, target x86_64-unknown-none)
   src/lx/               the Linux personality's groundwork (ROADMAP LX)
   src/lx/machine/       Linux's ABI on this architecture (x86_64.rs: registers, signal frame)
   src/hosted/           gala-um's platform (feature `hosted`; memfd, host threads, signals) [unsafe allowed]
+  src/web/              the browser's platform (feature `web`, wasm32; Workers, the web block) [unsafe allowed]
+  src/arch/x64_frames.rs  x86-64's register frames and XSAVE layout (x86_64 and wasm32's guest)
+  src/arch/soft_space.rs  a user address space as a software page table (gala-um, web)
+  src/scancode.rs       PC keyboard scan codes (set 1) to virtual keys
 user/                   freestanding Windows programs and DLLs (x86_64-pc-windows-msvc)
   ntrt/                 tiny runtime: ntdll-shaped syscall stubs, PEB access, and the
                         panic handler (`<program>: panic at <file>:<line>:<col>: <message>`,
@@ -67,6 +71,7 @@ user/                   freestanding Windows programs and DLLs (x86_64-pc-window
   <dll>/                gala's system DLLs ("gala's system DLLs" below)
   bin/                  the built test binaries, checked in (`cargo xtask export-tests`)
 um/                     gala-um: Windows programs in a Linux process (docs/GALA_UM.md)
+wasm/                   gala in WebAssembly: the module's exports, wasm/js its loader and page (docs/GALA_WEB.md) [unsafe allowed]
 xtask/                  host tool: build ISO, run QEMU, boot tests, audits
 ```
 
@@ -79,7 +84,9 @@ block with a `SAFETY:` comment, and each exposing safe APIs:
 - `arch` and `boot` (hardware and bootloader);
 - `mm/heap.rs` (a global allocator cannot be safe);
 - `sched/switch.rs` (the context switch);
-- `hosted` (gala-um's platform, feature `hosted`).
+- `hosted` (gala-um's platform, feature `hosted`);
+- `web` (the browser's platform, feature `web`), and the top-level
+  `wasm/` crate (the module's exports, its boot thread's storage).
 
 The NT personality, including its system-call layer, is safe Rust today;
 its ABI layer is the one further place that may be allowed `unsafe`
@@ -92,11 +99,23 @@ line, calibration arithmetic, ...) is unit-tested on the host with
 
 Everything that depends on the processor architecture is in
 `kernel/src/arch`, behind one interface each architecture implements in
-its own module, selected by `target_arch` (x86_64; aarch64, a stub).
-The kernel's aarch64 check (CI's Clippy step: `cargo clippy -p kernel
---target aarch64-unknown-none-softfloat`) builds everything else against the stub,
-so code outside `arch` that names an x86-64 type, register, instruction,
-`asm!` or `core::arch::x86_64` fails to build. What an architecture
+its own module, selected by `target_arch` (x86_64, aarch64; wasm32, the
+web platform's, without a processor: "The web platform"). The kernel's
+aarch64 check (CI's Clippy step: `cargo clippy -p kernel --target
+aarch64-unknown-none-softfloat`) builds everything else for another
+architecture, so code outside `arch` that names an x86-64 type,
+register, instruction, `asm!` or `core::arch::x86_64` fails to build.
+
+The processor the kernel runs on and the one its programs run on are
+two things: on wasm32 the programs stay x86-64 code (run by an
+interpreter, ROADMAP WA). Code about the programs' instruction set (the
+`nt::abi` and `lx::machine` x64 modules, the CPUID the programs see)
+is selected by the `guest_x64` cfg (x86_64 or wasm32; kernel/build.rs),
+and x86-64's register frames, selectors, vectors and XSAVE layout live
+in `arch/x64_frames.rs`, which x86_64 and wasm32 share. A software
+page table (`arch/soft_space.rs`, `SoftSpace<M: Mirror>`) is the user
+address space of the platforms without the kernel's paging: gala-um's
+mirror places each page in the host process, the web's places none. What an architecture
 provides (the module names neutral code uses):
 
 - **Registers** (`syscall`, `interrupts`): `UserRegs` (a thread's user
@@ -463,6 +482,67 @@ faults, its exit).
   is not turned on); entered at EL2 with VHE the timer would
   be EL2's (PPI 28); the image is not sealed for BOOTAA64.EFI (R8's
   enrollment is BOOTX64.EFI's).
+
+## The web platform
+
+ROADMAP WA; docs/GALA_WEB.md has the commands, the files and the
+JavaScript side. The kernel library with `--features web` for
+`wasm32-unknown-unknown` (std, no libc), loaded by a hand-written
+JavaScript loader (`wasm/js`, no wasm-bindgen, no npm dependencies) in
+Node or a browser page. A third implementation of `nt::platform`
+(`kernel/src/web`), beside the kernel's and gala-um's; the NT layer and
+the desktop are the same code.
+
+- **Threads**: one Web Worker per kernel thread (NT threads, the NT
+  layer's helper threads), every Worker an instance of the module on
+  one shared `WebAssembly.Memory`. A thread is made by the kernel (its
+  id, a 1 MiB stack with a canary checked at every wait, its
+  thread-local storage, from the heap) and started by the page's main
+  thread (`gala_spawn`: a Worker sets `__stack_pointer`, calls
+  `__wasm_init_tls` and `gala_thread_start(id)`). The boot Worker runs
+  on the module's own stack and a static storage block
+  (`gala_boot_tls`) and becomes the control thread after the boot.
+  Waits are the standard library's mutex and condition variable per
+  thread (`memory.atomic.wait32`), as gala-um's are a host thread's.
+  The page's main thread only draws, forwards input and makes Workers:
+  it never waits. Invariant: nothing in the kernel waits on the page's
+  main thread (it cannot run while a wait blocks it).
+- **Memory**: "physical memory" is a 64 MiB block of linear memory
+  (`web::memory::MEMORY_SIZE`) with the kernel's own frame allocator on
+  it; the HHDM is the block. The module's global allocator
+  (`web::memory::Allocator`, wasm/src/lib.rs) serves page-sized,
+  page-aligned allocations from frames, as the kernel heap does. User
+  spaces are `SoftSpace` with nothing mirrored: no program code runs on
+  the machine.
+- **Clock**: `performance.timeOrigin + performance.now()` from a start
+  origin the page gives every Worker (each Worker's own `now()` starts
+  at its creation), made monotonic across Workers; a "tick" thread
+  calls the tick callback every millisecond.
+- **The screen**: the console session's desktop is shown by the Test
+  presenter (`presenter=test`, the default here); the frame tells the
+  platform where it is (`Display::frame_placed`, `frame_gone`) and the
+  web block publishes its address, size and flush count. The flush
+  count is boxed: the page reads it at the address the frame was placed
+  with (a field of the Frame moved with it). The page copies the frame
+  to a canvas when the count moves.
+- **Input**: the page writes DOM pointer, key (as set 1 scan codes,
+  turned into virtual keys by `scancode::vk_of`, as a PC keyboard's)
+  and wheel events into the web block's ring of 256; the "web input"
+  thread brings them to the console session's desktop through
+  SESSION_INPUT's path (`desktop::inject`).
+- **The web block** (`web/block.rs`, wasm/js/gala.mjs `BLOCK`): the
+  words the page and the kernel share besides the imports: magic,
+  version, the frame, the input ring, and control requests (a state
+  dump, the end-of-run report) the control thread answers.
+- **Width**: wasm32's `usize` is 32 bits; guest addresses stay `u64`.
+  `ThreadId` keeps 24 bits of slot under 32-bit addresses
+  (`sched::INDEX_BITS`).
+
+Limits (milestone 1): no user mode (programs need the x86-64
+interpreter, milestone 2: entering user mode panics saying so, a start
+menu program is refused with a warning and a ledger record), no disk,
+no network; a thread's stack is never freed (Workers end only at
+exit, which no M1 thread does).
 
 ## Boot
 
@@ -1022,11 +1102,15 @@ real ones on Windows.
 **Platform seam** (U1, docs/GALA_UM.md): nt reaches time, threads, user
 entry and user memory only through `nt::platform` (traits `Clock`,
 `Threads`, `UserEntry`, `UserMemory`; implementation `P` =
-`platform::Kernel`, or `hosted::Um` with the `hosted` feature, which runs
-the same NT code in a Linux process). Invariant, checked by xtask's unit
-tests: no file in `nt/` but `platform.rs` names `crate::arch`, `sched`,
-`time` or the frame allocator. New machine needs go into a trait, not
-around it, and every new trait method needs a hosted implementation too.
+`platform::Kernel`, `hosted::Um` with the `hosted` feature, which runs
+the same NT code in a Linux process, or `web::Web` with the `web`
+feature, in a web page: "The web platform"). Invariant, checked by
+xtask's unit tests: no file in `nt/` but `platform.rs` names
+`crate::arch`, `sched`, `time` or the frame allocator. New machine needs
+go into a trait, not around it, and every new trait method needs a
+hosted and a web implementation too (or a default). The cfg aliases
+name the platforms: `metal` (the kernel), `host_std` (gala-um or web,
+on the standard library; `crate::host` is the one in use).
 `net::tcp` also uses `nt::platform` for its thread and clock.
 `Threads::interrupt(id)` makes a thread in user mode pass through the
 user-return hook soon (suspension, termination); the kernel's tick

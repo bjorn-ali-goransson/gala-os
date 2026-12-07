@@ -42,6 +42,7 @@ from the system's CI.
 | [`docs/SECURITY.md`](docs/SECURITY.md) | The security model: tokens, descriptors, access checks, logons |
 | [`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md) | Logs, events, the ledger, what a failure leaves behind |
 | [`docs/GALA_UM.md`](docs/GALA_UM.md) | gala-um: the NT layer as a Linux process |
+| [`docs/GALA_WEB.md`](docs/GALA_WEB.md) | gala in WebAssembly: the NT layer and desktop in Node and a browser |
 | [`docs/WORKFLOW.md`](docs/WORKFLOW.md) | How work is done: commands, tools, recipes, pitfalls, debugging |
 | [`docs/PERF.md`](docs/PERF.md) | Performance measurements |
 | [`THIRD_PARTY.md`](THIRD_PARTY.md) | Third-party code and binaries, with provenance and licenses |

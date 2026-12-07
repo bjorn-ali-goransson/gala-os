@@ -180,6 +180,11 @@ jobs:
           cargo clippy --release --target aarch64-pc-windows-msvc -p testdll -p testdll2 -p testdll_gap -p hotswap_dll -p imagetrim_dll -p testntdll -p kernel32 -p bcryptprimitives -p advapi32 -p comctl32 -p powrprof -p shell32 -p version -p psapi -p ole32 -p oleaut32 -p bcrypt -p tlsdll -p iphlpapi -p secur32 -p winhttp -p http_client -p gala_stubs -p gala_heap -p gala_lock -p gala_pnp -p netapi32 -p pdh -p setupapi -p shlwapi -p rpcrt4 -p urlmon -p wininet -p userenv -p xolehlp -p odbc32 -p wldap32 -p wsock32 -p kernelbase -p gdi32 -p authz -p wintrust -p webservices -p dhcpcsvc -p dbghelp -p msvcrt -p ucrtbase -p crypt32 -p ncrypt -p msi -p msxml6 -p combase -p appxdeploymentclient -p shfolder -p dwmapi -p cfgmgr32 -p dwrite -p imm32 -p shcore -p wtsapi32 -p msctf -p xmllite -p uxtheme -p comdlg32 -p oleacc -p uiautomationcore -p mpr -p winspool -p msimg32 -p richedit -p riched20 -p msftedit -p clusapi -p resutils -p security -p normaliz -p wldp -p rstrtmgr -p wofutil -p sppc -p schannel_tls -p schannel -p schannel_test -p user32 -p gdiplus -p windowscodecs -p d2d1 -p windows_ui -p d3dcompiler_47 -p ws2_32 -p mswsock -p winmm -p d3d10 -p d3d10_1 -p d3d11 -p d3d12 -p dcomp -p dxgi -- -D warnings
           cargo build --release --target aarch64-pc-windows-msvc -p testdll -p testdll2 -p testdll_gap -p hotswap_dll -p imagetrim_dll -p testntdll -p kernel32 -p bcryptprimitives -p advapi32 -p comctl32 -p powrprof -p shell32 -p version -p psapi -p ole32 -p oleaut32 -p bcrypt -p tlsdll -p iphlpapi -p secur32 -p winhttp -p http_client -p gala_stubs -p gala_heap -p gala_lock -p gala_pnp -p netapi32 -p pdh -p setupapi -p shlwapi -p rpcrt4 -p urlmon -p wininet -p userenv -p xolehlp -p odbc32 -p wldap32 -p wsock32 -p kernelbase -p gdi32 -p authz -p wintrust -p webservices -p dhcpcsvc -p dbghelp -p msvcrt -p ucrtbase -p crypt32 -p ncrypt -p msi -p msxml6 -p combase -p appxdeploymentclient -p shfolder -p dwmapi -p cfgmgr32 -p dwrite -p imm32 -p shcore -p wtsapi32 -p msctf -p xmllite -p uxtheme -p comdlg32 -p oleacc -p uiautomationcore -p mpr -p winspool -p msimg32 -p richedit -p riched20 -p msftedit -p clusapi -p resutils -p security -p normaliz -p wldp -p rstrtmgr -p wofutil -p sppc -p schannel_tls -p schannel -p schannel_test -p user32 -p gdiplus -p windowscodecs -p d2d1 -p windows_ui -p d3dcompiler_47 -p ws2_32 -p mswsock -p winmm -p d3d11 -p d3d12 -p dcomp -p dxgi
           cargo clippy -p kernel --lib --tests -- -D warnings
+          # The web platform (ROADMAP WA; docs/GALA_WEB.md): the kernel
+          # library and its module for WebAssembly (built and booted in the
+          # `wasm` job).
+          cargo clippy -p kernel --lib --features web --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy -p gala_wasm --target wasm32-unknown-unknown -- -D warnings
           cargo clippy -p xtask -- -D warnings
           cargo clippy -p kernel --lib --features hosted -- -D warnings
           cargo clippy -p um -- -D warnings
@@ -234,8 +239,8 @@ jobs:
         with:
           name: lx-bin-built-on-the-runner
           path: user/lx/bin
-      - name: Unit tests, gala-um and replay (the boots run in the boot jobs)
-        run: cargo xtask test --no-boot
+      - name: Unit tests, gala-um and replay (the boots run in the boot jobs, WebAssembly in the wasm job)
+        run: cargo xtask test --no-boot --no-wasm
       - name: Checked-in test binaries match their sources
         run: cargo xtask export-tests && git diff --exit-code user/bin
       - name: Generated vtable tracing matches its sources
@@ -422,6 +427,33 @@ jobs:
           name: failed-boots-${{ matrix.shard }}
           path: target/failed/
           if-no-files-found: ignore
+
+  # gala in WebAssembly (ROADMAP WA; docs/GALA_WEB.md): the kernel's web
+  # platform built for wasm32 and its scenarios booted in Node
+  # (`cargo xtask wasm-test`). No QEMU, no KVM: a small runner.
+  wasm:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Node (wasm-test's host; pinned)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.23.4"
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Build the module and boot its scenarios in Node
+        run: cargo xtask wasm-test
+      - name: Keep what explains a failure (the log, the frames, the state dump)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-failed
+          path: |
+            target/failed/
+            target/wasm/*.log
+            target/wasm/*.png
 
   # The same test programs (the checked-in user/bin) on real Windows: Windows
   # Server 2025 is build 26100, the pinned build. The report has the schema

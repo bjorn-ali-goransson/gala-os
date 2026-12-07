@@ -260,7 +260,7 @@ alone prints the usage.
 |---|---|
 | `build` | kernel, DLLs, programs, `target/<profile>/gala-os.iso` |
 | `run [--headless]` | build, then boot in QEMU (UEFI) with the serial log on stdio |
-| `test` | `stub-audit`, host unit tests, `alloc-audit`, `um-test`, `replay-test`, then every boot scenario not in `PENDING` or `MANUAL` |
+| `test` | `stub-audit`, host unit tests, `alloc-audit`, `um-test`, `replay-test`, `wasm-test` (not with `--no-wasm`), then every boot scenario not in `PENDING` or `MANUAL` |
 | `boot-test [filter]` | boot scenarios only; a filter matches names containing it, `name$` exactly that one, `a,b,c` exactly those |
 | `export-tests` | copy the built test programs and DLLs to `user/bin/`, then remake derived test data |
 | `gen-trace` | generate the wrapper of every vtable slot of gala's DLLs ("Generated code") |
@@ -269,6 +269,7 @@ alone prints the usage.
 | `screenshot [--uefi] [--at 1,3,5] [--name N] [--scenario S] [cmdline...]` | PNGs of the screen ("Screenshots") |
 | `serve <scenario> [port]` | boot a network scenario and keep it running ("Serving to a browser", "SSH into a running gala") |
 | `um-test` | the program scenarios that `runs_in_um`, in gala-um |
+| `wasm`, `wasm-test [filter]`, `wasm-serve [--port N] [--check]` | gala in WebAssembly: build the module, run its scenarios in Node, serve the page to a browser (`--check`: in Playwright's Chromium) ("gala in WebAssembly") |
 | `fault-test [filter] [--sweep[=frame\|net_tx]]` | gala-um under injected failures ("Fault injection") |
 | `sim-test [filter] [--seeds N] [--seed S] [--all]` | gala-um's deterministic simulation ("Deterministic simulation") |
 | `replay-test` | record programs' inputs in gala-um and replay them, live and simulated |
@@ -1502,6 +1503,30 @@ file>`, the scenario's DLLs from user/bin as
 `--module=gala/Hello.java=user/java/Hello.java`, then
 `um --cpus=2 --dir=jdk/bin <modules> .../bin/java.exe C:/gala/Hello.java`:
 javac and the program in about 3.5 s, so hundreds of runs take minutes.
+
+### gala in WebAssembly
+
+The kernel's NT layer and desktop built for WebAssembly (`--features
+web`) and run in Node or a browser page (docs/GALA_WEB.md, ROADMAP WA).
+`cargo xtask wasm-test` builds the module (about a minute clean) and
+runs `wasm::WASM_SCENARIOS` in Node: `wasm_desktop` is
+`desktop_at_boot`'s screen check (`SCREEN_SCENARIOS`, the same steps
+as QEMU's), its QEMU monitor input translated to page input by
+`wasm::web_input`. CI runs it in its own `wasm` job (the linux job's
+`cargo xtask test --no-wasm`). `cargo xtask wasm-serve` serves the page
+on 127.0.0.1:8080; `--check` loads it in Playwright's Chromium.
+
+- **A change to the NT layer or the desktop reaches WebAssembly too**:
+  `cargo clippy -p kernel --lib --features web --target
+  wasm32-unknown-unknown -- -D warnings` (CI's Clippy step) is the
+  quick check; `wasm-test` the real one. Every new `nt::platform`
+  method needs a web implementation (or a default), as a hosted one.
+- **Only xtask builds the module** (`wasm::build`: `-Zbuild-std`, its
+  flags, `RUSTC_BOOTSTRAP=1`, `target/wasm`); a plain `cargo build -p
+  gala_wasm` makes a module without shared memory, which the page
+  refuses (`the module's memory is not shared`).
+- **A Clippy check for wasm32 leaves `target/wasm32-unknown-unknown`**
+  (about 250 MB) beside `target/wasm`; delete it when short of disk.
 
 ### Disk space
 

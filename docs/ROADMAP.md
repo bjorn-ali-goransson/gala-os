@@ -235,7 +235,7 @@ has a section under "Open items".
 | LD | Desktop Linux applications | in progress | step 1: dynamically linked glibc programs run through ld.so (`lx_dyn`); step 2: memfd and AF_UNIX sockets with SCM_RIGHTS (`lx_memfd`, `lx_unix`), the Wayland wire format (`wl_abi`) and the first in-kernel Wayland server (wl_compositor, wl_shm, xdg_wm_base, wl_output; toplevels as desktop windows: `lx_wl`), wl_seat input and window control (`lx_wl_input`), weston-simple-shm (`lx_simple_shm`), popups (`lx_wl_popup`); step 3: the first GTK program, its window drawn and clicked (`lx_gtk`, GTK 3 on a Linux root of Ubuntu's packages); step 5: X11 programs through rootless Xwayland, gala its window manager, xterm on a pty (`lx_xterm`), GTK under X11 (`lx_gtk_x11`); step 6's first part: a distribution's desktop in one window (`lx_xdesktop`); step 7: Linux distributions in the start menu (`linux_menu`); step 9: GIMP 3.2 in batch mode, its saved file Ubuntu 26.04's byte for byte (`lx_gimp_batch`; System V shared memory: `lx_shm`; sysinfo: `lx_sysinfo`), and on the desktop: its window, in.png opened, Colors > Invert and File > Export, the exported file Ubuntu 26.04's byte for byte (`lx_gimp`); next: all of GIMP's plug-ins |
 | AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 186 x64 scenarios run on it as ARM64 twins; state dumps at a timeout; Linux programs run on aarch64 too (50 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: a QEMU without the lost main-loop wakeup (the firmware countdown's stopgap), a real ARM64 machine |
 | VM | Virtual machines on gala | later | wanted, not scheduled (the owner); step 1: QEMU's emulation (TCG) as an ordinary program, a small Linux guest booted inside gala; step 2: gala as the hypervisor (VT-x/AMD-V, ARM's EL2) behind Linux's `/dev/kvm`, then the Windows Hypervisor Platform (`WinHvPlatform.dll`) |
-| WA | gala in a web browser: a WebAssembly backend | planned | the owner: next, before XT; the kernel and its desktop built for WebAssembly (a platform beside gala-um's), drawn on a canvas, in Node and a browser tab; programs through an x86-64 user-mode interpreter (XT's step 1, built here first); published on gala-os.com |
+| WA | gala in a web browser: a WebAssembly backend | in progress | milestone 1 done: the kernel's NT layer and desktop built for WebAssembly (the `web` platform), booted in Node (`wasm_desktop`) and in a browser page (`wasm-serve`); next the x86-64 user-mode interpreter (XT's step 1, built here first); published on gala-os.com at milestone 5 |
 | XT | 64-bit Windows programs on ARM64 | planned | dynamic binary translation of x64 code, then 32-bit x86 (WOW64 on ARM; Office's x86 installer); after WA, whose interpreter is its step 1 |
 | AN | Android applications | planned | binder, ART, SwiftShader graphics; x86_64 images first |
 
@@ -6490,7 +6490,10 @@ user-mode interpreter. Slow on purpose where it must be (the programs),
 native where it can be (the kernel and the shell): a demonstration that
 it is the same system.
 
-**Design** (ARCHITECTURE gets its section with milestone 1):
+**Status**: milestone 1 done. The design below is ARCHITECTURE "The
+web platform" and docs/GALA_WEB.md; what stays to do is milestones 2-6.
+
+**Design**:
 - A third platform beside bare metal and gala-um (`hosted`): a `web`
   feature of the kernel crate on `wasm32-unknown-unknown` (std, no
   libc), its seams in `kernel/src/web` (threads, waits, clock, memory,
@@ -6508,9 +6511,10 @@ it is the same system.
 - The desktop drawn by the Test presenter into a frame in shared
   memory, copied to a canvas when it changes; DOM input injected
   through SESSION_INPUT's path.
-- Shared memory needs cross-origin isolation (COOP/COEP); GitHub Pages
-  sets no headers, so the page gets them from a service worker (the
-  coi-serviceworker pattern) and explains itself when it is not
+- Shared memory needs cross-origin isolation (COOP/COEP): `cargo xtask
+  wasm-serve` sends the headers; GitHub Pages sets none, so the
+  published page (milestone 5) gets them from a service worker (the
+  coi-serviceworker pattern). The page explains itself when it is not
   isolated.
 - Stopgap (named): the standard library is rebuilt with atomics
   (`-Zbuild-std`), which the pinned stable toolchain allows only with
@@ -6524,11 +6528,12 @@ it is the same system.
   host `usize`) so the switch is a change of target.
 
 **Milestones** (each test first):
-1. The desktop on a canvas, no programs: `wasm_desktop` boots the
+1. Done. The desktop on a canvas, no programs: `wasm_desktop` boots the
    wasm kernel in Node and runs `desktop_at_boot`'s screen check
    (taskbar, the start menu from the Windows key and from a click)
    through SESSION_INPUT; `cargo xtask wasm`, `wasm-test`,
-   `wasm-serve`; a CI job.
+   `wasm-serve` (`--check`: the same in Playwright's Chromium); CI's
+   `wasm` job.
 2. The x86-64 user-mode interpreter (XT step 1), developed and tested
    in gala-um first (its tests: the existing x64 test programs), then
    hello.exe in Node.
@@ -8568,6 +8573,15 @@ owner's laptop):
 Each entry: what, why it matters, the structural fix, the owning item.
 
 ### Stopgaps (to replace)
+
+- **The wasm build uses `RUSTC_BOOTSTRAP=1`** (xtask `wasm::build`
+  only): Web Workers sharing one memory need the standard library
+  rebuilt with atomics (`-Zbuild-std=std,panic_abort`), which stable
+  Rust allows only so; everything else builds on the pinned stable
+  toolchain as before. The owner chose this over a second, nightly
+  toolchain. Structural fix: stable build-std (or a stable
+  `wasm32-wasip1-threads`-like target for unknown-unknown with
+  atomics), then the variable goes. Item WA.
 
 - **aarch64 boots skip the firmware's boot-menu countdown**
   (`-boot menu=on,splash-time=0` in xtask's `qemu_aarch64`): QEMU
