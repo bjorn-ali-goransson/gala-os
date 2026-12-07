@@ -1369,6 +1369,19 @@ When one fails:
   and passed alone in 19.4s in the kernel; `boot-test` prints a health
   line for the scenario it ran (how many of its last 30 runs failed)
   which says whether to believe a suite verdict at all.
+- **An `arm_*` failure on an idle host is not that.** `arm_gui_test`
+  reached its 120s limit twice at load 0.15 and passed alone at 24.6s in
+  the kernel on the next run, so the translation cost above does not
+  cover it: the guest wedges about 2.8 seconds in, right after the
+  clock's RTC check, with CPU 0 stopped below the kernel's image, CPU 1
+  at `PC=0` and no answer to the NMI, which is why no state dump reaches
+  it. The serial log holds the very line the scenario waits for
+  (`gui_test: painted`) because the check is a screen check and the
+  machine died before the console reached the framebuffer, so read the
+  log before calling such a failure the screen's. Whose it is comes from
+  `target/report/history.jsonl`, which carries every run's verdict with
+  its commit: the same failure sits at an older commit there, so it is
+  not the branch in hand. ROADMAP AR tracks it.
 - **A scenario can want more CPU than a small host has.**
   `winsock_async_test` runs 1000 non-blocking connects while four threads
   keep every CPU busy, and on the i9 above it wants more than its 120s

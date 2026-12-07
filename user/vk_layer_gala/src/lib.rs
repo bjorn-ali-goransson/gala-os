@@ -2439,6 +2439,17 @@ fn check_descriptor(device: usize, resource: &VkResourceDescriptorInfoEXT) {
         b"vk_layer_gala.dll!the image a descriptor named, of that shape",
         shape_detail(seq, external, usage),
     );
+    // A twin carrying the missing bit is only the program's own
+    // widening of this image if it was made for this very write, and
+    // the shape rows give each image's sequence number but not where
+    // the refusal sits among them. The count of images created when the
+    // descriptor was refused places it: a newest twin one or two behind
+    // the count is a widening that had just happened, and one far behind
+    // belongs to another surface of the same size.
+    reached(
+        b"vk_layer_gala.dll!images created when a descriptor was refused",
+        u64::from(with_tables(|state| state.images_created)),
+    );
     // A program that widens an image's usage does it by creating
     // another image and moving the contents across, so whether an
     // image of this one's shape is alive with the usage this descriptor
