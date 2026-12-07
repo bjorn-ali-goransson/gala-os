@@ -1781,6 +1781,11 @@ built it (no `events_host`: no semihosting host need answer). The website's "Try
 them, with the QEMU commands that boot them (`images` in
 `web/src/content.ts`; a change to the image names or the demo changes it
 too).
+The same workflow's `page` job publishes the page bundle of "gala in
+your browser" (`cargo xtask wasm-page`) to `web/latest/` the same way:
+main's latest green commit, skipped when `web/latest/manifest.json`
+names it already, the files then manifest.json, read back as the
+website's build reads it ("The website").
 
 ### The update feed
 
@@ -1871,9 +1876,57 @@ where the site learns it.
 
 - `cd web && npm install` once, then `npm run dev` for the dev server,
   `npm run build` to build (client bundle, server bundle, then
-  `prerender.mjs` renders the page into `dist/index.html` and
-  `dist/ar/index.html` and deletes the server bundle), `npm run preview` to serve `dist/`, `npm run typecheck`
-  for `tsc --noEmit`.
+  `fetch-page.mjs` takes the published page bundle into `dist/try/`, then
+  `prerender.mjs` renders the pages into `dist/index.html`,
+  `dist/ar/index.html`, `dist/try/index.html` and `dist/ar/try/index.html`
+  and deletes the server bundle), `npm run preview` to serve `dist/`, `npm run typecheck`
+  for `tsc --noEmit`, `npm run check-try` for the browser page's check
+  (below).
+- **"gala in your browser" (`/try/`, `/ar/try/`; docs/GALA_WEB.md "The
+  published page") runs a page bundle the website does not build.** The
+  kernel compiled to WebAssembly is the system's to build, so the hand-off
+  goes one way, through a published file, and neither pipeline starts the
+  other: images.yml's `page` job (the system's pipeline, main's latest
+  green commit, nightly) runs `cargo xtask wasm-page` and uploads the
+  bundle to `https://updates.gala-os.com/web/latest/` (manifest.json
+  last); `npm run build` (`web/fetch-page.mjs`) takes it from there,
+  checks every file against the manifest's size and SHA-256 and fails
+  naming what is missing or different. Why this and not an artifact of
+  CI's run or a GitHub release: it is the scheme the downloadable images
+  already use (same bucket, same "latest of main's green commits", same
+  credentials), it needs no token to read (artifacts expire and need
+  one; a release would add a second kind of release beside the update
+  feed's), and it never makes a website change wait for a kernel build.
+  A newer bundle reaches the site through website.yml's nightly schedule
+  (04:41 UTC, after images.yml), which rebuilds and publishes only when
+  the published bundle's commit is not the live page's
+  (`gala-os.com/try/manifest.json`); a manual run of the Website workflow
+  does it at once.
+- **Building the site locally**: without network access to the bucket,
+  or to try a loader not published yet, `cargo xtask wasm-page
+  ../target/wasm/page` from the repository root and then
+  `GALA_PAGE_DIR=../target/wasm/page npm run build` in `web/`
+  (`GALA_PAGE_URL=<url>` names another published copy). A bundle built
+  from a tree with changes says so (`"dirty": true`), and website.yml
+  refuses one.
+- **The page's check**: `npm run check-try [-- <screenshot.png>]` after a
+  build serves `dist/` without COOP/COEP headers (as Pages does) and, in
+  Playwright's Chromium, presses Start, sees the service worker take the
+  page and the page come back cross-origin isolated, the desktop live and
+  File Explorer started from its tile (wasm/js/desktop-check.mjs, the
+  checks `wasm-serve --check` runs), the analytics tag loaded on the
+  isolated page, the home page outside the worker's scope, and the Arabic
+  page isolated by its own copy. About a minute. Playwright is taken from
+  where Node finds it (`NODE_PATH="$(npm root -g)"` after `npm i -g
+  playwright@1.63.0`, as website.yml does).
+- **The service worker** (`web/public/try/coi-sw.js`, copied to
+  `dist/ar/try/` by prerender.mjs: a worker's scope is at most its own
+  directory) rewrites only the page's own same-origin responses. A
+  cross-origin resource on the page must pass COEP itself: CORS (the
+  analytics tag carries `crossorigin="anonymous"`; its host answers
+  `Access-Control-Allow-Origin: *`) or a `Cross-Origin-Resource-Policy`
+  header. A new third-party resource on the try page that has neither is
+  blocked there, which the check's console errors show.
 - `web/public/` is copied verbatim into `dist/`. Two files there matter to
   Pages: `CNAME` (the custom domain; without it Pages serves the site at
   the project path and the apex domain 404s) and `.nojekyll` (Pages
@@ -1925,10 +1978,15 @@ where the site learns it.
 - **CI** (`.github/workflows/website.yml`): a pull request touching
   `web/` builds and typechecks the site; a merge to main builds it and
   publishes it to GitHub Pages (`actions/deploy-pages`; the repository's
-  Pages source is "GitHub Actions"). The build asserts what a silent
+  Pages source is "GitHub Actions"); the nightly schedule does the same
+  when a newer page bundle was published. The build asserts what a silent
   regression would cost: the domain files, real markup rather than an
-  empty shell, the Arabic page present and right to left, the crawler files agreeing with each other, and the
-  analytics script still carrying its site id.
+  empty shell, the Arabic page present and right to left, the crawler files agreeing with each other, the
+  analytics script still carrying its site id, and the browser page
+  published whole (both languages' pages, the service worker in both
+  scopes, the home pages' links, the sitemap entry, every file of the
+  bundle its manifest's and from a commit's tree), then runs
+  `check-try` on the result.
 
 ### API coverage
 
@@ -2054,6 +2112,14 @@ is arranged is easy to break:
   `if: needs.changes.outputs.code == 'true'`, so on a website-only pull
   request they are skipped (a skipped job reports a conclusion, which the
   ruleset accepts) and nothing expensive runs.
+
+- The one thing the website takes from the system is the published page
+  bundle of "gala in your browser" (above), and it takes it as a file
+  from the bucket, never by starting or waiting on a system run:
+  images.yml publishes it and does nothing to the site; website.yml's
+  schedule notices a newer one and rebuilds. A system change to the
+  loader (`wasm/js/`) therefore reaches the site a night later, or at
+  a manual run of the Website workflow.
 
 Adding a required check, or moving the website out of `web/`, means
 revisiting all three.

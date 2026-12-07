@@ -29,7 +29,10 @@ wget.
 The project's website is [gala-os.com](https://gala-os.com): what gala
 is, what runs on it, and the design decisions behind it. It is built from
 `web/` in this repository and published by its own pipeline, separate
-from the system's CI.
+from the system's CI. [gala-os.com/try/](https://gala-os.com/try/) runs
+gala itself in a browser tab: the kernel compiled to WebAssembly, its
+desktop on a canvas, Windows programs interpreted (docs/GALA_WEB.md "The
+published page").
 
 ## Documentation
 

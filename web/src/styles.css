@@ -142,7 +142,7 @@ code {
 
 pre {
   direction: ltr;
-  text-align: left;
+  text-align: start;
 }
 
 /* Arabic text: a face drawn for it first, and the line height it needs. */
@@ -1603,4 +1603,161 @@ code.cov-name {
   .rm-items {
     grid-template-columns: 1fr;
   }
+}
+
+/*
+ * "gala in your browser" (/try/, Try.tsx): the explanation, then the
+ * stage (Start, the download's progress, the canvas and its bar, the
+ * kernel's log). The canvas keeps the desktop's 16:10 and scales to the
+ * column; it is gala's own pixels, so it is never themed.
+ */
+button.btn {
+  border: 0;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 600;
+  font-size: 0.9375rem;
+}
+button.btn-quiet {
+  border: 1px solid var(--line-strong);
+}
+button.btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.try {
+  padding-top: clamp(2rem, 6vw, 4rem);
+  padding-bottom: 3rem;
+}
+.try h1 {
+  font-size: clamp(2rem, 5vw, 3rem);
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+.try-slow {
+  margin-top: 1rem;
+  max-width: 70ch;
+  color: var(--ink-soft);
+}
+.try-stage {
+  margin-top: 2rem;
+  padding: 1.25rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.try-start {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 1.25rem;
+}
+.try-note {
+  margin: 0;
+  color: var(--ink-soft);
+  font-size: 0.875rem;
+}
+.try-blocked {
+  padding: 0.75rem 1rem;
+  border-inline-start: 4px solid var(--building);
+  background: var(--building-soft);
+  border-radius: 6px;
+}
+.try-blocked p {
+  margin: 0;
+}
+.try-stage progress {
+  display: block;
+  width: 100%;
+  height: 0.5rem;
+  margin-top: 0.75rem;
+  accent-color: var(--accent);
+}
+.try-status {
+  margin: 0.75rem 0 0;
+  min-height: 1.4em;
+  color: var(--ink-soft);
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+.try-screen {
+  margin-top: 0.75rem;
+  border-radius: 6px;
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+}
+.try-screen.has-keys {
+  outline-color: var(--accent);
+}
+.try-screen canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1280 / 800;
+  background: var(--navy);
+  border-radius: 6px;
+  cursor: none;
+  outline: none;
+  touch-action: none;
+}
+.try-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  margin-top: 0.75rem;
+}
+.try-bar .btn {
+  padding: 0.4rem 0.8rem;
+  font-size: 0.875rem;
+}
+.try-keys {
+  flex: 1 1 14rem;
+  color: var(--ink-soft);
+  font-size: 0.875rem;
+}
+.try-log {
+  max-height: 40vh;
+  overflow: auto;
+  margin: 0.75rem 0 0;
+  padding: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-2);
+  font-size: 0.75rem;
+  line-height: 1.35;
+  white-space: pre-wrap;
+  text-align: start;
+}
+.try .explain ul {
+  margin: 0;
+  padding-inline-start: 1.1rem;
+}
+.try-more {
+  margin-top: 2rem;
+  color: var(--ink-soft);
+}
+.try-teaser {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem 2rem;
+  margin-bottom: 1.5rem;
+  padding: 1.25rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+}
+.try-teaser h3 {
+  margin: 0 0 0.25rem;
+}
+.try-teaser p {
+  margin: 0;
+  max-width: 40rem;
+}
+/* The stage's parts are shown and hidden by try.ts with `hidden`, which
+   their own `display` would otherwise override. */
+.try [hidden] {
+  display: none !important;
 }

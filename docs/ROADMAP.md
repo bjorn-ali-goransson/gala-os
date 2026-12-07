@@ -235,7 +235,7 @@ has a section under "Open items".
 | LD | Desktop Linux applications | in progress | step 1: dynamically linked glibc programs run through ld.so (`lx_dyn`); step 2: memfd and AF_UNIX sockets with SCM_RIGHTS (`lx_memfd`, `lx_unix`), the Wayland wire format (`wl_abi`) and the first in-kernel Wayland server (wl_compositor, wl_shm, xdg_wm_base, wl_output; toplevels as desktop windows: `lx_wl`), wl_seat input and window control (`lx_wl_input`), weston-simple-shm (`lx_simple_shm`), popups (`lx_wl_popup`); step 3: the first GTK program, its window drawn and clicked (`lx_gtk`, GTK 3 on a Linux root of Ubuntu's packages); step 5: X11 programs through rootless Xwayland, gala its window manager, xterm on a pty (`lx_xterm`), GTK under X11 (`lx_gtk_x11`); step 6's first part: a distribution's desktop in one window (`lx_xdesktop`); step 7: Linux distributions in the start menu (`linux_menu`); step 9: GIMP 3.2 in batch mode, its saved file Ubuntu 26.04's byte for byte (`lx_gimp_batch`; System V shared memory: `lx_shm`; sysinfo: `lx_sysinfo`), and on the desktop: its window, in.png opened, Colors > Invert and File > Export, the exported file Ubuntu 26.04's byte for byte (`lx_gimp`); next: all of GIMP's plug-ins |
 | AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 186 x64 scenarios run on it as ARM64 twins; state dumps at a timeout; Linux programs run on aarch64 too (50 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: a real ARM64 machine |
 | VM | Virtual machines on gala | later | wanted, not scheduled (the owner); step 1: QEMU's emulation (TCG) as an ordinary program, a small Linux guest booted inside gala; step 2: gala as the hypervisor (VT-x/AMD-V, ARM's EL2) behind Linux's `/dev/kvm`, then the Windows Hypervisor Platform (`WinHvPlatform.dll`) |
-| WA | gala in a web browser: a WebAssembly backend | in progress | milestone 1 done: the kernel's NT layer and desktop built for WebAssembly (the `web` platform), booted in Node (`wasm_desktop`) and in a browser page (`wasm-serve`); next the x86-64 user-mode interpreter (XT's step 1, built here first); published on gala-os.com at milestone 5 |
+| WA | gala in a web browser: a WebAssembly backend | in progress | milestones 1 and 3 done (the NT layer and desktop built for WebAssembly, in Node and a browser page; gala's test programs in Node in CI); 2 and 4 under way (the x86-64 interpreter; GUI programs on the canvas, started from the desktop); 5 done on its branch: the page at gala-os.com/try/, live once merged and its bundle published |
 | XT | 64-bit Windows programs on ARM64 | planned | dynamic binary translation of x64 code, then 32-bit x86 (WOW64 on ARM; Office's x86 installer); after WA, whose interpreter is its step 1 |
 | AN | Android applications | planned | binder, ART, SwiftShader graphics; x86_64 images first |
 
@@ -6488,7 +6488,8 @@ user-mode interpreter. Slow on purpose where it must be (the programs),
 native where it can be (the kernel and the shell): a demonstration that
 it is the same system.
 
-**Status**: milestones 1 and 3 done, 2 and 4 under way (the interpreter
+**Status**: milestones 1 and 3 done, 5 done on its branch (the page
+at gala-os.com/try/, live once merged), 2 and 4 under way (the interpreter
 crate: its decoder, the integer instructions and SSE/SSE2/SSE3 with
 their oracles; gala-um's `--interp` runs 152 of the 161 gala-um
 programs in a debug build, 111 of them in the ratchet; the web platform
@@ -6497,7 +6498,8 @@ third execution of the suite in CI's `wasm` job; threads start on a
 pool of started Workers; GUI programs on the canvas, started from the
 desktop: gui_test, File Explorer, Task Manager). The design below is
 ARCHITECTURE "The web platform", "The x86-64 interpreter" and
-docs/GALA_WEB.md; what stays to do is milestones 2 and 4-6.
+docs/GALA_WEB.md; what stays to do is milestones 2, 4 and 6, and the
+page checked in Firefox and Safari.
 
 **Design**:
 - A third platform beside bare metal and gala-um (`hosted`): a `web`
@@ -6520,8 +6522,9 @@ docs/GALA_WEB.md; what stays to do is milestones 2 and 4-6.
 - Shared memory needs cross-origin isolation (COOP/COEP): `cargo xtask
   wasm-serve` sends the headers; GitHub Pages sets none, so the
   published page (milestone 5) gets them from a service worker (the
-  coi-serviceworker pattern). The page explains itself when it is not
-  isolated.
+  coi-serviceworker pattern, written for the page: `web/public/try/
+  coi-sw.js`, scoped to the page's directory). The page explains itself
+  when it is not isolated.
 - Stopgap (named): the standard library is rebuilt with atomics
   (`-Zbuild-std`), which the pinned stable toolchain allows only with
   `RUSTC_BOOTSTRAP=1`, set in xtask's wasm build alone; replaced when
@@ -6628,7 +6631,23 @@ docs/GALA_WEB.md; what stays to do is milestones 2 and 4-6.
      host platform starts a Linux process yet (gala-um's NOT_IN_UM: "no
      LX in gala-um"): ELF loading from the bundle and a distribution's
      root on C: come first, in gala-um, then here.
-5. Published: "gala in your browser" on gala-os.com.
+5. Done on its branch (live once merged and its page bundle published):
+   "gala in your browser" on gala-os.com/try/ (and /ar/try/).
+   `cargo xtask wasm-page` writes the page bundle (module, the start
+   menu's programs, loader, manifest with sizes, SHA-256s, commit and
+   date; 7.4 MB); images.yml's `page` job publishes main's latest green
+   one to `updates.gala-os.com/web/latest/`, and the website's build
+   takes it (`web/fetch-page.mjs`, every file checked), so neither
+   pipeline starts the other. The page explains itself, downloads
+   nothing until Start, isolates itself through a service worker of its
+   own scope (GitHub Pages sends no COOP/COEP), shows the download's
+   progress, the canvas, where the keyboard goes, a Windows key button
+   and the kernel's log behind a toggle, and says which piece a browser
+   lacks when it cannot run. website.yml fails a build that lost it and
+   runs `npm run check-try` (the built site served without COOP/COEP,
+   in Chromium: isolated after Start, live, File Explorer from its
+   tile, the analytics tag loaded, the home page outside the worker).
+   Not checked yet: Firefox and Safari (the "Done when" below).
 6. Speed: Workers as CPUs; a block JIT from x86-64 to WebAssembly (XT
    step 2's front end); gala's system DLLs built native, called from
    emulated code (XT step 3's boundary).

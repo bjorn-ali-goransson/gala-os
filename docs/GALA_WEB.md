@@ -5,15 +5,17 @@ Node or a browser tab (ROADMAP WA). The design is ARCHITECTURE "The web
 platform"; this document is the working reference: the commands, the
 files, the JavaScript side and what a failure leaves behind.
 
-Status: milestones 1 and 3 done, 2 and 4 under way. The desktop boots,
-is drawn on a canvas and takes the page's pointer, keys and wheel;
+Status: milestones 1 and 3 done, 2 and 4 under way, 5 done on its
+branch (live on gala-os.com/try/ once merged and published). The desktop
+boots, is drawn on a canvas and takes the page's pointer, keys and wheel;
 programs run, their x86-64 code in the interpreter (ARCHITECTURE "The
 x86-64 interpreter"), their files from the page's bundle: hello.exe and
 95 of gala-um's test programs pass as wasm scenarios
 (`wasm_<program>`); GUI programs show their windows on the canvas
 (`wasm_gui_test`: gui_test_headless's screen check) and start from the
 desktop (`wasm_launch`: the start menu's tiles, Win+E: gui_test, File
-Explorer, Task Manager).
+Explorer, Task Manager); the website publishes the page ("The published
+page").
 
 ## Commands
 
@@ -71,6 +73,56 @@ The toolchain file lists the `wasm32-unknown-unknown` target and the
 - `wasm/js/index.html`: wasm-serve's page; `browser-check.mjs` its
   check, whose checks of the desktop are `desktop-check.mjs`'s (shared
   with the website's check of the published page).
+
+## The published page
+
+"gala in your browser", gala-os.com/try/ (and /ar/try/): the website's
+page (`web/try/index.html`, `web/src/Try.tsx` its markup, `web/src/try.ts`
+its script) around this directory's loader. How the two pipelines hand
+it over (WORKFLOW "The website"):
+
+1. `cargo xtask wasm-page <dir>` writes the page bundle: `gala_wasm.wasm`
+   (2.8 MiB), `bundle.bin` (the start menu's programs, PAGE_PROGRAMS,
+   4.2 MiB; nothing run at boot), `gala.mjs`, `worker.mjs`, `page.mjs`,
+   and `manifest.json`: format 1, the commit, whether the tree had
+   changes (`dirty`), the build's date, the boot's command line, the
+   programs, and each file's size and SHA-256.
+2. images.yml's `page` job builds it nightly from main's latest green
+   commit (none when the published one is that commit's already) and
+   uploads it to the R2 bucket's `web/latest/`
+   (https://updates.gala-os.com/web/latest/), manifest.json last, then
+   reads the public copy back as the website does.
+3. The website's build (`web/fetch-page.mjs`, in `npm run build`) takes
+   it from there (`GALA_PAGE_URL`), or from a local directory
+   (`GALA_PAGE_DIR`), checks every file against the manifest and puts
+   it in `dist/try/`; the manifest gives the page its download size and
+   commit. website.yml's nightly schedule rebuilds the site when the
+   published bundle's commit is not the live page's.
+
+The page downloads nothing large until Start is pressed. Start, on a
+page that is not cross-origin isolated, registers `coi-sw.js` (scope:
+the page's own directory) and reloads once; the service worker gives
+the page's same-origin responses `Cross-Origin-Opener-Policy:
+same-origin`, `Cross-Origin-Embedder-Policy: require-corp` and
+`Cross-Origin-Resource-Policy: same-origin`, and leaves cross-origin
+requests alone (the analytics tag is loaded with CORS, which
+require-corp accepts). Back isolated, the page starts on its own,
+downloads the module and the programs with progress (`fetchBytes`), and
+calls `mount`. Where it cannot run, it says which piece is missing
+(`missingFeatures`: SharedArrayBuffer, Atomics.wait, Workers, a shared
+memory, isolation; no service workers; a page still not isolated after
+the reload) instead of failing silently. Keys reach the kernel only
+while the canvas has the focus, which a line beside it says; a button
+sends the Windows key, which browsers and systems tend to keep; the
+kernel's log is behind a toggle (and the state dump writes to it).
+
+Checks: `npm run check-try` in `web/` (website.yml runs it) serves the
+built `dist/` without COOP/COEP, as Pages does, and in Playwright's
+Chromium presses Start, sees the page come back isolated under its
+service worker, the desktop go live and File Explorer start from its
+tile (`desktop-check.mjs`, wasm-serve --check's checks), the analytics
+tag load, the home page stay outside the worker, and the Arabic page
+isolated by its own copy and live.
 
 ## Threads
 
@@ -225,3 +277,12 @@ desktop through `desktop::inject` and bumps `read`.
   that needs frames maps them at a fixed address
   (`mm::init_identity_for_tests`) rather than moving the HHDM under
   the other tests.
+- **The published page runs the published bundle, not the checkout's
+  loader**: a change to `wasm/js/` reaches gala-os.com only when images.yml
+  publishes a commit with it and the website is rebuilt. A change to
+  `page.mjs`'s `mount` (its options, what it returns) must keep the
+  published page's `web/src/try.ts` working with the bundle live at the
+  time, or land with a change to try.ts once the new bundle is out.
+- **The page's ids are the checks'**: `desktop-check.mjs` reads the
+  canvas `#screen`, the log `#log` and `window.gala`; both pages keep
+  them.

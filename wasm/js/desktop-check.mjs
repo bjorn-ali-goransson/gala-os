@@ -73,5 +73,5 @@ export async function checkDesktop(page, fail) {
 // window (`windowMs`, from checkDesktop), the copy cost, Workers, memory.
 export async function measured(page, windowMs) {
   const s = await page.evaluate(() => ({ ...window.gala.stats, ...window.gala.gala.stats() }));
-  return `live in ${s.liveMs.toFixed(0)} ms; File Explorer's window ${windowMs === null ? 'not seen' : `painted ${windowMs} ms after its tile's click`};${s.runStatus === null ? '' : ` run= ended with status ${s.runStatus}`}; ${s.frames} frames copied, ${(s.blitMs / s.frames).toFixed(2)} ms each on average; ${s.workers} threads' Workers, ${s.workersMade} made, ${s.poolTaken} threads started on the pool's; memory ${(s.memoryBytes / 1048576).toFixed(1)} MiB`;
+  return `live in ${s.liveMs.toFixed(0)} ms; File Explorer's window ${windowMs === null ? 'not seen' : `painted ${windowMs} ms after its tile's click`}${s.runStatus === null ? '' : `; run= ended with status ${s.runStatus}`}; ${s.frames} frames copied, ${(s.blitMs / s.frames).toFixed(2)} ms each on average; ${s.workers} threads' Workers, ${s.workersMade} made, ${s.poolTaken} threads started on the pool's; memory ${(s.memoryBytes / 1048576).toFixed(1)} MiB`;
 }

@@ -568,6 +568,16 @@ the desktop are the same code.
   words the page and the kernel share besides the imports: magic,
   version, the frame, the input ring, and control requests (a state
   dump, the end-of-run report) the control thread answers.
+- **The pages** (wasm/js/page.mjs `mount`): what a page that shows the
+  desktop does (start the kernel, copy the frame, bring the canvas's
+  input) is one module, used by wasm-serve's page and by the published
+  one, gala-os.com/try/ (ROADMAP WA milestone 5; docs/GALA_WEB.md "The
+  published page"). The published page is cross-origin isolated by a
+  service worker of its own scope (GitHub Pages sends no COOP/COEP
+  headers), and asks before it downloads anything large. Invariant:
+  the website never builds the module; it takes the page bundle
+  (`cargo xtask wasm-page`) that images.yml published from main's latest
+  green commit, every file checked against the bundle's manifest.
 - **Width**: wasm32's `usize` is 32 bits; guest addresses stay `u64`.
   `ThreadId` keeps 24 bits of slot under 32-bit addresses
   (`sched::INDEX_BITS`).
