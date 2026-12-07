@@ -248,8 +248,8 @@ mod sys {
     const ABSENT: usize = usize::MAX;
 
     /// ntdll's name and the ledger's, NUL-terminated for the loader.
-    const NTDLL_NAME: &[u8] = b"ntdll.dll ";
-    const LEDGER_NAME: &[u8] = b"GalaRecordMissing ";
+    const NTDLL_NAME: &core::ffi::CStr = c"ntdll.dll";
+    const LEDGER_NAME: &core::ffi::CStr = c"GalaRecordMissing";
 
     pub(crate) fn tid() -> u32 {
         // SAFETY: plain call.
@@ -278,8 +278,8 @@ mod sys {
             // SAFETY: both names are NUL-terminated literals, and the
             // module handle is one this process already holds.
             let address = unsafe {
-                let module = GetModuleHandleA(NTDLL_NAME.as_ptr());
-                if module == 0 { 0 } else { GetProcAddress(module, LEDGER_NAME.as_ptr()) }
+                let module = GetModuleHandleA(NTDLL_NAME.as_ptr().cast());
+                if module == 0 { 0 } else { GetProcAddress(module, LEDGER_NAME.as_ptr().cast()) }
             };
             found = if address == 0 { ABSENT } else { address };
             LEDGER.store(found, Ordering::Release);

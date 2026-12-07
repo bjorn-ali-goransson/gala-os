@@ -2096,7 +2096,15 @@ stack:   (8 of the 128 stack words read from 0x1ffa08 point into an image)
   The text is matched against the same runs a capture quotes (at most
   256 characters of any of the first eight arguments, ASCII or UTF-16,
   either case), so what the filter chose by is what the capture then
-  shows. Which also bounds what it can reach: a run is one line and at
+  shows. A name the caller passes is a literal in its binary, and one
+  module's literals sit next to each other, so a run that starts at a
+  shorter name reads on into the names behind it and the filter takes a
+  call that is not about the text asked for: a capture armed on one of
+  the layer's descriptor rows spent four of its five slots on a
+  neighbouring row's call. What tells those apart is the length the
+  caller passed beside the pointer, which the capture quotes as argument
+  1; read it before believing a capture is the call wanted, and ask for
+  enough captures that the call in question still gets a slot. Which also bounds what it can reach: a run is one line and at
   most 256 characters of it, so a program that writes its log a block of
   lines at a time can be matched on the first line of each block and on
   nothing behind it. An `office_word` capture armed on the six lines

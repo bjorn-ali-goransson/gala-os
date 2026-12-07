@@ -225,8 +225,8 @@ static RECORDER: AtomicUsize = AtomicUsize::new(0);
 const RECORDER_ABSENT: usize = usize::MAX;
 
 /// ntdll's name and the recorder's, NUL-terminated for the loader.
-const NTDLL_NAME: &[u8] = b"ntdll.dll ";
-const RECORDER_NAME: &[u8] = b"GalaRecordMissing ";
+const NTDLL_NAME: &core::ffi::CStr = c"ntdll.dll";
+const RECORDER_NAME: &core::ffi::CStr = c"GalaRecordMissing";
 
 /// Writes one row, if there is anywhere to write it to.
 fn record(what: &[u8], kind: u32, detail: u64) {
@@ -235,8 +235,8 @@ fn record(what: &[u8], kind: u32, detail: u64) {
         // SAFETY: both names are NUL-terminated literals, and the
         // module handle is one this process already holds.
         let address = unsafe {
-            let module = GetModuleHandleA(NTDLL_NAME.as_ptr());
-            if module == 0 { 0 } else { GetProcAddress(module, RECORDER_NAME.as_ptr()) }
+            let module = GetModuleHandleA(NTDLL_NAME.as_ptr().cast());
+            if module == 0 { 0 } else { GetProcAddress(module, RECORDER_NAME.as_ptr().cast()) }
         };
         found = if address == 0 { RECORDER_ABSENT } else { address };
         RECORDER.store(found, Ordering::Release);
