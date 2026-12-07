@@ -64,6 +64,10 @@ The ordering rules in force (set by the owner):
 
 ## Current focus
 
+**In flight (the owner): item WA, gala in a web browser, then item XT.**
+WA's milestones in order, published on gala-os.com when programs run;
+then XT goes on from WA's interpreter to the ARM64 JIT.
+
 **Next (the owner): a laptop that runs gala and takes every release by
 itself.** In order:
 1. **The desktop on ARM** (item AR, "Next" 0): the downloadable
@@ -229,9 +233,10 @@ has a section under "Open items".
 | LX | Linux personality | in progress | seams 2, 3, 6 and milestone 1 done, seam 4's Linux side (links, case-sensitive directories, modes kept); static busybox runs (milestone 2), TCP sockets, threads, futex, epoll; file mappings, glibc's dynamic programs (LD step 1); seam 5's first core object, AF_UNIX sockets, and memfd (LD step 2) |
 | CT | Linux containers: Podman and Docker on Linux, reached from Windows | in progress | the WSL facade's core (`wsl`, `wsl_terminal`); next the Linux side first: rootless Podman, then cgroups, networking, rootful Podman and Docker Engine, nesting, then Kubernetes (k3s, kind); then Docker's Windows CLI over a relayed `\\.\pipe\docker_engine` and Podman for Windows; Docker Desktop in "Later" |
 | LD | Desktop Linux applications | in progress | step 1: dynamically linked glibc programs run through ld.so (`lx_dyn`); step 2: memfd and AF_UNIX sockets with SCM_RIGHTS (`lx_memfd`, `lx_unix`), the Wayland wire format (`wl_abi`) and the first in-kernel Wayland server (wl_compositor, wl_shm, xdg_wm_base, wl_output; toplevels as desktop windows: `lx_wl`), wl_seat input and window control (`lx_wl_input`), weston-simple-shm (`lx_simple_shm`), popups (`lx_wl_popup`); step 3: the first GTK program, its window drawn and clicked (`lx_gtk`, GTK 3 on a Linux root of Ubuntu's packages); step 5: X11 programs through rootless Xwayland, gala its window manager, xterm on a pty (`lx_xterm`), GTK under X11 (`lx_gtk_x11`); step 6's first part: a distribution's desktop in one window (`lx_xdesktop`); step 7: Linux distributions in the start menu (`linux_menu`); step 9: GIMP 3.2 in batch mode, its saved file Ubuntu 26.04's byte for byte (`lx_gimp_batch`; System V shared memory: `lx_shm`; sysinfo: `lx_sysinfo`), and on the desktop: its window, in.png opened, Colors > Invert and File > Export, the exported file Ubuntu 26.04's byte for byte (`lx_gimp`); next: all of GIMP's plug-ins |
-| AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 156 x64 scenarios run on it as ARM64 twins; state dumps at a timeout; Linux programs run on aarch64 too (40 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: rpcrt4's floating-point arguments, a QEMU without the lost main-loop wakeup (the firmware countdown's stopgap), a real ARM64 machine |
+| AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 186 x64 scenarios run on it as ARM64 twins; state dumps at a timeout; Linux programs run on aarch64 too (50 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: a QEMU without the lost main-loop wakeup (the firmware countdown's stopgap), a real ARM64 machine |
 | VM | Virtual machines on gala | later | wanted, not scheduled (the owner); step 1: QEMU's emulation (TCG) as an ordinary program, a small Linux guest booted inside gala; step 2: gala as the hypervisor (VT-x/AMD-V, ARM's EL2) behind Linux's `/dev/kvm`, then the Windows Hypervisor Platform (`WinHvPlatform.dll`) |
-| XT | 64-bit Windows programs on ARM64 | planned | dynamic binary translation of x64 code, then 32-bit x86 (WOW64 on ARM; Office's x86 installer); after AR |
+| WA | gala in a web browser: a WebAssembly backend | planned | the owner: next, before XT; the kernel and its desktop built for WebAssembly (a platform beside gala-um's), drawn on a canvas, in Node and a browser tab; programs through an x86-64 user-mode interpreter (XT's step 1, built here first); published on gala-os.com |
+| XT | 64-bit Windows programs on ARM64 | planned | dynamic binary translation of x64 code, then 32-bit x86 (WOW64 on ARM; Office's x86 installer); after WA, whose interpreter is its step 1 |
 | AN | Android applications | planned | binder, ART, SwiftShader graphics; x86_64 images first |
 
 ### Desktop, sessions and remote access
@@ -6322,7 +6327,7 @@ on the seams item PT prepared: native ARM64 Windows programs
   arguments (the registers it made the call with: ARM64's x0 is both
   the first argument and the result).
 - The x64 test programs run on ARM64 as twins (`ARM64_TWINS`:
-  `arm_<name>`, the x64 scenario's expectations; 156 of them, with the
+  `arm_<name>`, the x64 scenario's expectations; 186 of them, with the
   network, single-CPU and shipped-program cases): ProcessPrng from the
   kernel (RNDR), RtlCaptureStackBackTrace, NdrClientCall2 and rpcrt4's
   guarded calls, the native machine (KUSER_SHARED_DATA, IsWow64Process2)
@@ -6346,7 +6351,7 @@ on the seams item PT prepared: native ARM64 Windows programs
   argument order, the open flags, `struct stat` and `struct
   epoll_event`, AT_HWCAP, seccomp's architecture and strict mode, the
   signal frame (fpsimd_context), the thread pointer kept across
-  switches; the Linux test programs built for aarch64 (40 `arm_lx_*`
+  switches; the Linux test programs built for aarch64 (50 `arm_lx_*`
   twins, their transcripts real Linux's). Copy-on-write fork now works
   wherever frames are numbered above the managed count (QEMU `virt`'s
   memory starts at 1 GiB).
@@ -6476,6 +6481,69 @@ on the seams item PT prepared: native ARM64 Windows programs
 **Done when**: the boot scenarios of the native ARM64 test programs pass
 on aarch64 in CI.
 
+### WA. gala in a web browser: a WebAssembly backend
+
+**Goal** (the owner): the real gala kernel in a browser tab, for anyone
+to try from gala-os.com: the NT layer and its desktop compiled to
+WebAssembly, drawn on a canvas, Windows programs run by an x86-64
+user-mode interpreter. Slow on purpose where it must be (the programs),
+native where it can be (the kernel and the shell): a demonstration that
+it is the same system.
+
+**Design** (ARCHITECTURE gets its section with milestone 1):
+- A third platform beside bare metal and gala-um (`hosted`): a `web`
+  feature of the kernel crate on `wasm32-unknown-unknown` (std, no
+  libc), its seams in `kernel/src/web` (threads, waits, clock, memory,
+  console, entropy) as `kernel/src/hosted` implements them for Linux,
+  an `arch` stub for wasm32 with x86-64's register frames shared (the
+  guest stays x86-64: `guest_x64`), and a top-level `wasm/` crate with
+  the exports a hand-written JavaScript loader calls (no wasm-bindgen,
+  no npm dependencies). Not in `web/`: the website's pipeline stays
+  apart and fetches the published bundle.
+- Threads: one Web Worker per NT thread on one shared
+  `WebAssembly.Memory`, waits through `Atomics.wait`/`notify` (gala-um's
+  host thread per NT thread); the browser's main thread only draws and
+  forwards input. Later, Workers as CPUs with gala's own scheduler,
+  once WebAssembly's stack switching (JSPI) is in the browsers.
+- The desktop drawn by the Test presenter into a frame in shared
+  memory, copied to a canvas when it changes; DOM input injected
+  through SESSION_INPUT's path.
+- Shared memory needs cross-origin isolation (COOP/COEP); GitHub Pages
+  sets no headers, so the page gets them from a service worker (the
+  coi-serviceworker pattern) and explains itself when it is not
+  isolated.
+- Stopgap (named): the standard library is rebuilt with atomics
+  (`-Zbuild-std`), which the pinned stable toolchain allows only with
+  `RUSTC_BOOTSTRAP=1`, set in xtask's wasm build alone; replaced when
+  build-std is stable (the owner chose this over a second, nightly
+  toolchain).
+- wasm32 rather than memory64: guest addresses are `u64` in the NT
+  layer already and the interpreter maps them in software; the cost is
+  the 4 GiB linear memory, revisited if a workload needs more. The
+  code stays width-clean (`try_from` where a `u64` guest size meets a
+  host `usize`) so the switch is a change of target.
+
+**Milestones** (each test first):
+1. The desktop on a canvas, no programs: `wasm_desktop` boots the
+   wasm kernel in Node and runs `desktop_at_boot`'s screen check
+   (taskbar, the start menu from the Windows key and from a click)
+   through SESSION_INPUT; `cargo xtask wasm`, `wasm-test`,
+   `wasm-serve`; a CI job.
+2. The x86-64 user-mode interpreter (XT step 1), developed and tested
+   in gala-um first (its tests: the existing x64 test programs), then
+   hello.exe in Node.
+3. gala's test programs headless in Node in CI, a third execution of
+   the suite beside QEMU and gala-um.
+4. GUI programs on the canvas (gui_test, taskmgr, explorer); Linux
+   programs through the same interpreter.
+5. Published: "gala in your browser" on gala-os.com.
+6. Speed: Workers as CPUs; a block JIT from x86-64 to WebAssembly (XT
+   step 2's front end); gala's system DLLs built native, called from
+   emulated code (XT step 3's boundary).
+
+**Done when**: milestone 5's page boots gala and runs a GUI program in
+a current Chrome, Firefox and Safari.
+
 ### XT. 64-bit Windows programs on ARM64
 
 **Goal**: x64 Windows programs run on ARM64 gala (the owner: needed,
@@ -6486,7 +6554,8 @@ when it first runs, and cached. After AR runs native programs.
 **Next**:
 1. An interpreter of user-mode x86-64 for correctness first (the x86-64
    manuals and Arm's Architecture Reference Manual as the sources); its
-   tests are the existing x64 test programs.
+   tests are the existing x64 test programs. Built first for item WA
+   (its milestone 2), then run on ARM64.
 2. A block-at-a-time JIT to ARM64 with a translation cache, lazy flags,
    x87/SSE on NEON, self-modifying code caught through write protection,
    and x64's strong memory ordering kept on ARM64's weaker one (the
