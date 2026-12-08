@@ -36,6 +36,15 @@
 //!   the next hand-over writes the prefix the encoder did take, and
 //!   nothing reaches that stream again. An encoding gala does not know
 //!   leaves every write MX_E_ENCODING while Flush still answers S_OK;
+//! - a start tag's namespace declarations are not written where they
+//!   are called for. The attributes the program writes into the tag
+//!   come first, and every `xmlns` the tag needed follows them: the
+//!   ones its attributes' namespaces needed, in the order they were
+//!   needed, and the element's own last of all. An `xmlns` attribute
+//!   the program writes itself is an attribute and keeps its place. A
+//!   program that writes a document and reads it back gets its
+//!   attributes in that order, which is what `xmllite_test`'s
+//!   `round_trip` holds the two halves of the library to;
 //! - it is writing that locks the properties, not SetOutput:
 //!   SetProperty answers E_ACCESSDENIED from the first byte on, and a
 //!   locked property is still read back.
@@ -321,6 +330,10 @@ struct Writer {
     /// A declaration an attribute needed, to write at the end of the
     /// start tag (measured: that is where it goes).
     pending: Vec<u8>,
+    /// The declaration the element of the start tag now open needed
+    /// for its own name, which goes after every one its attributes
+    /// needed (measured).
+    own: Vec<u8>,
 }
 
 impl Writer {
@@ -352,6 +365,7 @@ impl Writer {
             attrs: Vec::new(),
             scope: Vec::new(),
             pending: Vec::new(),
+            own: Vec::new(),
         }
     }
 
@@ -379,6 +393,7 @@ impl Writer {
         self.attrs = Vec::new();
         self.scope = Vec::new();
         self.pending = Vec::new();
+        self.own = Vec::new();
     }
 
     fn indenting(&self) -> bool {
@@ -559,8 +574,19 @@ impl Writer {
         true
     }
 
-    /// ` xmlns="uri"` or ` xmlns:prefix="uri"`, in the start tag now
-    /// open.
+    /// Appends a declaration to bytes kept aside rather than written
+    /// into the tag, which is where every declaration a start tag
+    /// needs waits until the program has written its attributes
+    /// (measured): [`emit`](Self::emit) writes into the buffer, so the
+    /// buffer is lent to those bytes for the length of the call.
+    fn declare_aside(&mut self, mut bytes: Vec<u8>, prefix: &str, uri: &str) -> Vec<u8> {
+        core::mem::swap(&mut self.buf, &mut bytes);
+        self.emit_declaration(prefix, uri);
+        core::mem::swap(&mut self.buf, &mut bytes);
+        bytes
+    }
+
+    /// ` xmlns="uri"` or ` xmlns:prefix="uri"`, where the buffer is.
     fn emit_declaration(&mut self, prefix: &str, uri: &str) {
         if prefix.is_empty() {
             self.emit(b" xmlns=\"");
@@ -595,15 +621,24 @@ impl Writer {
         Some(s)
     }
 
-    /// The `>` that ends a start tag, with the declarations an
-    /// attribute needed, which go at the end of the tag (measured).
+    /// Every declaration the start tag now open needs, at its end:
+    /// the ones its attributes' namespaces needed, in the order they
+    /// were needed, and the element's own last of all (measured).
+    fn emit_declarations(&mut self) {
+        let pending = core::mem::take(&mut self.pending);
+        self.emit(&pending);
+        let own = core::mem::take(&mut self.own);
+        self.emit(&own);
+    }
+
+    /// The `>` that ends a start tag, with the declarations it needs
+    /// (see [`emit_declarations`](Self::emit_declarations)).
     fn finish_tag(&mut self) {
         if !self.in_tag {
             return;
         }
         self.in_tag = false;
-        let pending = core::mem::take(&mut self.pending);
-        self.emit(&pending);
+        self.emit_declarations();
         self.emit(b">");
     }
 
@@ -616,8 +651,7 @@ impl Writer {
         self.scope.truncate(self.scope.len().saturating_sub(e.scopes));
         if self.in_tag {
             self.in_tag = false;
-            let pending = core::mem::take(&mut self.pending);
-            self.emit(&pending);
+            self.emit_declarations();
             self.emit(b" />");
         } else {
             if e.children && !e.mixed {
@@ -907,9 +941,11 @@ impl Writer {
         self.in_tag = true;
         self.attrs = Vec::new();
         self.pending = Vec::new();
+        self.own = Vec::new();
         if let Some(u) = declare {
             let p = prefix.unwrap_or("");
-            self.emit_declaration(p, u);
+            let bytes = core::mem::take(&mut self.own);
+            self.own = self.declare_aside(bytes, p, u);
             if !self.declared_here(p, u) {
                 return E_OUTOFMEMORY;
             }
@@ -1028,11 +1064,8 @@ impl Writer {
             return E_OUTOFMEMORY;
         }
         if let Some((p, u)) = declare {
-            let mut bytes = core::mem::take(&mut self.pending);
-            core::mem::swap(&mut self.buf, &mut bytes);
-            self.emit_declaration(&p, u);
-            core::mem::swap(&mut self.buf, &mut bytes);
-            self.pending = bytes;
+            let bytes = core::mem::take(&mut self.pending);
+            self.pending = self.declare_aside(bytes, &p, u);
             if !self.declared_here(&p, u) {
                 return E_OUTOFMEMORY;
             }

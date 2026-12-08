@@ -6718,8 +6718,9 @@ and every byte it writes is measured against Windows' writer.
   it reads there to Office's name service, which refuses a part name
   holding a character above 0x7f and reports the package as corrupt, so
   a value this reader gets wrong is a template that will not open.
-  gala's answers are Windows' own, which is what ruled the reader out
-  of the package failure ROADMAP OF records.
+  gala's answers are Windows' own, string for string -- so what the
+  reader got wrong was never a value but how long it lived (see **How
+  long the strings live**).
 - **Attributes**: MoveToFirstAttribute, MoveToNextAttribute,
   MoveToAttributeByName (local name and namespace URI; no namespace
   asked for means the attributes in none) and MoveToElement, with the
@@ -6732,6 +6733,23 @@ and every byte it writes is measured against Windows' writer.
   of it, while a run of white space that markup or the end of the text
   follows is a Whitespace node of its own; every other rule unchanged
   (all measured, both levels, in `xmllite_test`'s `LOOSE` table).
+- **How long the strings live**: every string a getter hands out is
+  kept for as long as the input is, in a store the reader appends to
+  and never reuses. A program decides for itself when it reads what a
+  getter's pointer points at, and Word's package reader takes a part's
+  `PartName`, moves on to the next attribute for its `ContentType` and
+  only then hands the name it kept to Office's name service. A reader
+  that freed a string when it moved on would not answer wrongly -- it
+  would answer with freed memory, whose characters are whatever the
+  allocator left behind, which is a part name above 0x7f and a package
+  reported corrupt. XmlLite keeps them the same way, measured in
+  `xmllite_test`'s `lifetime` module: a value and a local name read
+  from the first attribute of the first element still read after
+  MoveToNextAttribute, after MoveToElement and after every further
+  Read to the end of the document, and two occurrences of one name
+  answer with pointers of their own, so the store is appended to and
+  not shared. The cost is Windows' own: a document read whole holds
+  the strings of every node in it until the input is set anew.
 - **A document that is not well formed** fails the Read that meets it,
   with the code XmlLite answers for what the reader was looking for,
   and leaves the reader in the Error ReadState, which every later Read
@@ -6781,6 +6799,18 @@ parts a program can tell apart:
   call killed it (below) keeps the unfinished document it had and closes
   nothing, which is why a refused doctype leaves a half-written `<r` in
   the stream.
+- **Where a start tag's declarations go**: not where they are called
+  for. The attributes the program writes into the tag come first, and
+  every `xmlns` the tag needed follows them -- the ones its
+  attributes' namespaces needed, in the order they were needed, and
+  the element's own last of all; an `xmlns` attribute the program
+  writes itself is an attribute and keeps its place. Measured, since a
+  program that writes a document and reads it back gets its attributes
+  in that order: `xmllite_test`'s `declaration_order` pins the four
+  cases and its `round_trip` holds the writer and the reader to each
+  other, writing a document through each encoding the writer takes a
+  mark for and reading it straight back. Word does exactly that, three
+  times, in the startup ROADMAP OF records.
 - **The output**: SetOutput asks the object for IStream and then
   ISequentialStream (anything else is E_NOINTERFACE, recorded) and keeps
   the one reference its QueryInterface took, which the last Release

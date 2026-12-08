@@ -61,13 +61,17 @@
 //! WriteNodeShallow) and are not measured here; gala's writer records
 //! them as the gap they are.
 
+use core::cell::UnsafeCell;
 use core::ptr::null_mut;
 
 use crate::props::Spy;
 use crate::used;
 use crate::{Checks, Guid, HResult, Line, Obj, StreamVtable, Wide};
+use crate::{CreateXmlReader, Stream, string as read_string};
 use crate::{E_NOINTERFACE, E_NOTIMPL, NAME, RELEASE, S_OK};
+use crate::{GET_LOCAL_NAME, GET_VALUE, MOVE_TO_ELEMENT};
 use crate::{IID_ISEQUENTIAL_STREAM, IID_ISTREAM, IID_IUNKNOWN, IID_IXML_READER};
+use crate::{MOVE_TO_ATTRIBUTE_BY_NAME, NODE_ELEMENT, NODE_TEXT, READ, S_FALSE, SET_INPUT};
 
 #[link(name = "xmllite", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -2073,6 +2077,256 @@ fn output_sharing(c: &mut Checks) -> Result<(), u32> {
 }
 
 /// Every case, in the order they are written above.
+/// Where a start tag's namespace declarations go.
+///
+/// A tag's declarations are not written where they are called for: the
+/// attributes a program writes into the tag come first, and every
+/// `xmlns` the tag needed comes after them: the ones its attributes'
+/// namespaces needed first, in the order they were needed, and the
+/// element's own last of all. A program that writes a document and reads it
+/// back gets its attributes in that order, so this is what a writer
+/// and a reader of the same library have to agree on
+/// ([`round_trip`]).
+fn declaration_order(c: &mut Checks) -> Result<(), u32> {
+    // The element's own namespace, with a plain attribute after it.
+    let mut out = Out::new();
+    let w = writing(c, &[(PROP_OMIT_XML_DECLARATION, 1)], &mut out)?;
+    c.hr(start_element(w, None, Some("r"), Some("urn:e")), S_OK)?;
+    c.hr(attr(w, None, Some("a"), None, Some("1")), S_OK)?;
+    c.hr(end_document(w), S_OK)?;
+    release(w);
+    doc(c, "order-element-ns", &out, b"<r a=\"1\" xmlns=\"urn:e\" />")?;
+
+    // The element's own and an attribute's, which needs a prefix
+    // invented for it.
+    let mut out = Out::new();
+    let w = writing(c, &[(PROP_OMIT_XML_DECLARATION, 1)], &mut out)?;
+    c.hr(start_element(w, None, Some("r"), Some("urn:e")), S_OK)?;
+    c.hr(attr(w, None, Some("a"), Some("urn:a"), Some("1")), S_OK)?;
+    c.hr(end_document(w), S_OK)?;
+    release(w);
+    doc(c, "order-both", &out, b"<r p1:a=\"1\" xmlns:p1=\"urn:a\" xmlns=\"urn:e\" />")?;
+
+    // A prefixed element, whose declaration goes the same way.
+    let mut out = Out::new();
+    let w = writing(c, &[(PROP_OMIT_XML_DECLARATION, 1)], &mut out)?;
+    c.hr(start_element(w, Some("q"), Some("r"), Some("urn:q")), S_OK)?;
+    c.hr(attr(w, None, Some("a"), None, Some("1")), S_OK)?;
+    c.hr(attr(w, None, Some("b"), None, Some("2")), S_OK)?;
+    c.hr(end_document(w), S_OK)?;
+    release(w);
+    doc(c, "order-prefixed", &out, b"<q:r a=\"1\" b=\"2\" xmlns:q=\"urn:q\" />")?;
+
+    // An explicit xmlns attribute is an attribute, and keeps the place
+    // the program wrote it in.
+    let mut out = Out::new();
+    let w = writing(c, &[(PROP_OMIT_XML_DECLARATION, 1)], &mut out)?;
+    c.hr(start_element(w, None, Some("r"), Some("urn:e")), S_OK)?;
+    c.hr(attr(w, Some("xmlns"), Some("p"), None, Some("urn:p")), S_OK)?;
+    c.hr(attr(w, None, Some("a"), None, Some("1")), S_OK)?;
+    c.hr(end_document(w), S_OK)?;
+    release(w);
+    doc(c, "order-explicit", &out, b"<r xmlns:p=\"urn:p\" a=\"1\" xmlns=\"urn:e\" />")
+}
+
+/// A document a writer produced, read straight back by a reader.
+///
+/// Word does exactly this: an `office_word` run has three
+/// `CreateXmlWriterOutput utf-16` creates, each followed by the writer
+/// handing its bytes over and then a `SetInput` of just those bytes
+/// plus the mark. So a writer and a reader of the same library that
+/// disagree hand a program its own document back corrupt, which is a
+/// failure no case checking one half of the library can see.
+///
+/// Every encoding the writer can be given a mark for is round-tripped,
+/// since the mark is what a reader has to recognise: UTF-16 writes a
+/// two-byte mark and the text in two-byte units, UTF-8 a three-byte
+/// one, and us-ascii none at all.
+fn round_trip(c: &mut Checks) -> Result<(), u32> {
+    // What Windows wrote for each, byte for byte: an element's own
+    // namespace is declared after the attributes written into it and
+    // not before them, which is the order a program reading the
+    // attributes back by position gets.
+    let want: &[(&str, &[u8])] = &[
+        (
+            "utf-8",
+            b"<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?><Types PartName=\"/word/document.xml\" xmlns=\"urn:ct\">text</Types>",
+        ),
+        (
+            "us-ascii",
+            b"<?xml version=\"1.0\" encoding=\"us-ascii\" standalone=\"yes\"?><Types PartName=\"/word/document.xml\" xmlns=\"urn:ct\">text</Types>",
+        ),
+    ];
+    for enc in ["utf-16", "utf-8", "us-ascii"] {
+        let mut out = Out::new();
+        let o = named(c, &mut out, enc)?;
+        let w = writing_obj(c, &[], o)?;
+        c.hr(start_document(w, STANDALONE_YES), S_OK)?;
+        c.hr(start_element(w, None, Some("Types"), Some("urn:ct")), S_OK)?;
+        c.hr(attr(w, None, Some("PartName"), None, Some("/word/document.xml")), S_OK)?;
+        c.hr(chars(w, "text"), S_OK)?;
+        c.hr(end_element(w), S_OK)?;
+        c.hr(end_document(w), S_OK)?;
+        c.hr(flush(w), S_OK)?;
+        release(w);
+        // Releasing the writer gave the output back; the bytes are the
+        // stream's, and are printed whether or not the read works.
+        release_obj(o);
+        wrote(enc, &out);
+        for &(which, bytes) in want {
+            if which == enc {
+                doc(c, enc, &out, bytes)?;
+            }
+        }
+
+        // The bytes a reader is handed outlive the writer's stream, so
+        // they are copied where a stream can keep them.
+        let bytes = keep(&out);
+        let mut back = Stream::new(bytes);
+        let reader = reader_over(c, &mut back)?;
+        let mut nodes = 0u32;
+        let mut element = false;
+        let mut text = false;
+        loop {
+            let mut ty = 0xdead_beefu32;
+            let hr = call!(reader, READ, fn(*mut u32) -> HResult, &mut ty);
+            if hr == S_FALSE {
+                break;
+            }
+            // The one check this case exists for: a document the
+            // library wrote is a document it reads, every node of it.
+            if hr != S_OK {
+                refused(enc, nodes, hr);
+                c.hr(hr, S_OK)?;
+                break;
+            }
+            nodes += 1;
+            if ty == NODE_ELEMENT {
+                element = true;
+                let (hr, p, len) = read_string(reader, GET_LOCAL_NAME);
+                c.hr(hr, S_OK)?;
+                c.text(p, len, "Types")?;
+                let name = Wide::new("PartName");
+                let by_name = call!(
+                    reader,
+                    MOVE_TO_ATTRIBUTE_BY_NAME,
+                    fn(*const u16, *const u16) -> HResult,
+                    name.ptr(),
+                    null_mut()
+                );
+                c.hr(by_name, S_OK)?;
+                let (hr, p, len) = read_string(reader, GET_VALUE);
+                c.hr(hr, S_OK)?;
+                c.text(p, len, "/word/document.xml")?;
+                c.hr(call!(reader, MOVE_TO_ELEMENT, fn() -> HResult,), S_OK)?;
+            }
+            if ty == NODE_TEXT {
+                text = true;
+                let (hr, p, len) = read_string(reader, GET_VALUE);
+                c.hr(hr, S_OK)?;
+                c.text(p, len, "text")?;
+            }
+            if nodes > 64 {
+                break;
+            }
+        }
+        read_back(enc, nodes);
+        c.ok(element, u64::from(nodes))?;
+        c.ok(text, u64::from(nodes))?;
+        c.eq(u64::from(call!(reader, RELEASE, fn() -> u32,)), 0)?;
+    }
+    Ok(())
+}
+
+/// What a round trip wrote, as a `wrote` line: printed whether or not
+/// the read of it works, so a run that fails says which document
+/// failed and not only that one did.
+fn wrote(enc: &str, out: &Out) {
+    Line::new()
+        .s(NAME.as_bytes())
+        .s(b": wrote ")
+        .s(enc.as_bytes())
+        .s(b" ")
+        .dec(out.len as u64)
+        .s(b" bytes \"")
+        .esc(out.bytes())
+        .s(b"\"\r\n")
+        .print();
+}
+
+/// How many nodes the read of it gave.
+fn read_back(enc: &str, nodes: u32) {
+    Line::new()
+        .s(NAME.as_bytes())
+        .s(b": read back ")
+        .s(enc.as_bytes())
+        .s(b" ")
+        .dec(u64::from(nodes))
+        .s(b" node(s)\r\n")
+        .print();
+}
+
+/// The gap a failed round trip is: which encoding, how far the read
+/// got and what it answered. A reader that refuses what the writer
+/// produced says so here by name, since what a program sees is its own
+/// document reported corrupt.
+fn refused(enc: &str, nodes: u32, hr: HResult) {
+    Line::new()
+        .s(NAME.as_bytes())
+        .s(b": the reader refused the writer's own ")
+        .s(enc.as_bytes())
+        .s(b" document after ")
+        .dec(u64::from(nodes))
+        .s(b" node(s), hr 0x")
+        .hex(hr as u32 as u64)
+        .s(b"\r\n")
+        .print();
+}
+
+/// The bytes a stream can keep: a reader is handed them after the
+/// writer's own stream is gone.
+fn keep(out: &Out) -> &'static [u8] {
+    let bytes = out.bytes();
+    // SAFETY: the program is single-threaded, one round trip is read
+    // before the next is written, and the buffer is static.
+    unsafe {
+        let back = &mut *BACK.get();
+        back[..bytes.len()].copy_from_slice(bytes);
+        &back[..bytes.len()]
+    }
+}
+
+/// Where [`keep`] puts them.
+static BACK: SyncCell<[u8; CAP]> = SyncCell(UnsafeCell::new([0; CAP]));
+
+/// A static a single-threaded program may hand out.
+struct SyncCell<T>(UnsafeCell<T>);
+
+// SAFETY: the program is single-threaded.
+unsafe impl<T> Sync for SyncCell<T> {}
+
+impl<T> SyncCell<T> {
+    fn get(&self) -> *mut T {
+        self.0.get()
+    }
+}
+
+/// A reader over `stream`.
+fn reader_over(c: &mut Checks, stream: &mut Stream) -> Result<Obj, u32> {
+    let mut reader: Obj = null_mut();
+    // SAFETY: a plain call; the IID and the out pointer are ours.
+    c.hr(unsafe { CreateXmlReader(&IID_IXML_READER, &mut reader, null_mut()) }, S_OK)?;
+    c.ok(!reader.is_null(), 0)?;
+    c.hr(call!(reader, SET_INPUT, fn(Obj) -> HResult, stream.obj()), S_OK)?;
+    Ok(reader)
+}
+
+/// Gives up a reference to an output object, whose vtable is not a
+/// writer's ([`release`] is for those).
+fn release_obj(o: Obj) -> u32 {
+    call!(o, RELEASE, fn() -> u32,)
+}
+
 pub fn check(c: &mut Checks) -> Result<(), u32> {
     object(c)?;
     multi_language(c)?;
@@ -2096,5 +2350,7 @@ pub fn check(c: &mut Checks) -> Result<(), u32> {
     output_sharing(c)?;
     release_flushes(c)?;
     long(c)?;
+    declaration_order(c)?;
+    round_trip(c)?;
     more(c)
 }

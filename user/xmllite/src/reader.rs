@@ -39,6 +39,24 @@
 //! AddRef, no Release, no Seek -- so a program may hand it a stream that
 //! can do no more.
 //!
+//! Every string a getter hands out is kept for as long as the input
+//! is, in a store the reader appends to and never reuses: a program
+//! decides for itself when it reads what a getter's pointer points at,
+//! and Word's package reader takes a part's `PartName`, moves on to the
+//! next attribute for its `ContentType` and only then hands the name it
+//! kept to Office's name service, which refuses a name holding a
+//! character above 0x7f. A reader that freed a string when it moved on
+//! would not answer wrongly -- it would answer with freed memory, whose
+//! characters are whatever the allocator left behind, and the program
+//! would report the package corrupt. XmlLite keeps them the same way
+//! (measured in `xmllite_test`'s `lifetime` module: a value read from
+//! the first attribute of the first element still reads after
+//! MoveToNextAttribute, after MoveToElement and after every further
+//! read to the end of the document, and two occurrences of one name
+//! answer with pointers of their own), so the cost is the same as
+//! Windows': a document read whole holds the strings of every node in
+//! it until the input is set anew.
+//!
 //! Every property of XmlReaderProperty is kept, with the default
 //! Windows gives it, and read back as it was set; the two that hold an
 //! object (MultiLanguage, XmlResolver) are held with a reference of the
@@ -251,6 +269,18 @@ impl Names {
     }
 }
 
+/// The five strings of a node that has none of its own, which is where
+/// index 0 of the store points: a getter answers with an empty string
+/// and never with a dangling pointer, whatever a program asks of a node
+/// before it has read one.
+static EMPTY_NAMES: Names = Names {
+    qname: Wide(Vec::new()),
+    prefix: Wide(Vec::new()),
+    local: Wide(Vec::new()),
+    ns: Wide(Vec::new()),
+    value: Wide(Vec::new()),
+};
+
 /// The prefix of a qualified name, or "" when it has none.
 fn prefix_of(qname: &str) -> &str {
     match qname.split_once(':') {
@@ -266,7 +296,9 @@ struct Node {
     line: u32,
     pos: u32,
     empty: bool,
-    names: Names,
+    /// Where the node's own five strings are, in [`Reader::kept`]:
+    /// index 0 is the empty one, which a node that has none points at.
+    names: usize,
     /// An element's attributes, or the XML declaration's
     /// pseudo-attributes, in the order they are written.
     attrs: Vec<Attr>,
@@ -274,15 +306,7 @@ struct Node {
 
 impl Default for Node {
     fn default() -> Self {
-        Node {
-            ty: NODE_NONE,
-            depth: 0,
-            line: 0,
-            pos: 0,
-            empty: false,
-            names: Names::default(),
-            attrs: Vec::new(),
-        }
+        Node { ty: NODE_NONE, depth: 0, line: 0, pos: 0, empty: false, names: 0, attrs: Vec::new() }
     }
 }
 
@@ -304,8 +328,20 @@ struct Reader {
     /// The attribute the reader has moved to, an index into
     /// `node.attrs`.
     attr: Option<usize>,
-    /// The strings that attribute's getters hand out.
-    attr_names: Names,
+    /// Where that attribute's five strings are, in [`Reader::kept`].
+    attr_names: usize,
+    /// Every string a getter has handed out since the input was set,
+    /// which is what makes the pointer a getter answered with good for
+    /// as long as the input is: a program may read a part name it took
+    /// from one attribute after it has moved on to the next, and Word's
+    /// package reader does exactly that. XmlLite keeps them the same
+    /// way (measured: a value read from the first attribute of the
+    /// first element still reads at the end of the document, and two
+    /// occurrences of one name answer with pointers of their own, so
+    /// the store is appended to and never reused), and so the cost is
+    /// the same: a document read whole holds the strings of every node
+    /// in it until the input is set anew.
+    kept: Vec<Names>,
     /// The elements the scan is inside, outermost first, as (namespace,
     /// qualified name, local name): an end tag's event carries no names
     /// and a reader answers for them.
@@ -346,7 +382,8 @@ impl Reader {
             failed: S_OK,
             node: Node::default(),
             attr: None,
-            attr_names: Names::default(),
+            attr_names: 0,
+            kept: Vec::new(),
             open: Vec::new(),
             drop_end: false,
             level: LEVEL_DOCUMENT,
@@ -392,7 +429,8 @@ impl Reader {
         self.failed = S_OK;
         self.node = Node::default();
         self.attr = None;
-        self.attr_names = Names::default();
+        self.attr_names = 0;
+        self.kept = Vec::new();
         self.open = Vec::new();
         self.drop_end = false;
         self.has_input = false;
@@ -452,7 +490,7 @@ impl Reader {
                 self.node.empty = self.scan.empty_element();
                 self.drop_end = self.node.empty;
                 self.node.attrs = attrs;
-                let named = self.node.names.set(&qname, &name, &ns, "");
+                let named = self.set_node_names(&qname, &name, &ns, "");
                 named && push(&mut self.open, (ns, qname, name))
             }
             Event::EndElement => {
@@ -463,7 +501,7 @@ impl Reader {
                 // Past the '</', at the name.
                 self.node.pos = pos + 2;
                 let (ns, qname, name) = self.open.pop().unwrap_or_default();
-                self.node.names.set(&qname, &name, &ns, "")
+                self.set_node_names(&qname, &name, &ns, "")
             }
             Event::Text(value) => {
                 // A run that is all white space is its own node type,
@@ -471,21 +509,21 @@ impl Reader {
                 self.node.ty = if value.trim().is_empty() { NODE_WHITESPACE } else { NODE_TEXT };
                 self.node.depth = depth;
                 self.node.pos = pos;
-                self.node.names.set("", "", "", &value)
+                self.set_node_names("", "", "", &value)
             }
             Event::CData(value) => {
                 self.node.ty = NODE_CDATA;
                 self.node.depth = depth;
                 // Past the '<![CDATA[', at the content.
                 self.node.pos = pos + 9;
-                self.node.names.set("", "", "", &value)
+                self.set_node_names("", "", "", &value)
             }
             Event::Comment(value) => {
                 self.node.ty = NODE_COMMENT;
                 self.node.depth = depth;
                 // Past the '<!--', at the content.
                 self.node.pos = pos + 4;
-                self.node.names.set("", "", "", &value)
+                self.set_node_names("", "", "", &value)
             }
             Event::Pi { target, data } => {
                 // The scan refuses an `xml` instruction anywhere but at
@@ -498,9 +536,9 @@ impl Reader {
                 self.node.pos = pos + 2;
                 if declaration {
                     self.node.attrs = decl_attrs(&data);
-                    self.node.names.set(&target, &target, "", "")
+                    self.set_node_names(&target, &target, "", "")
                 } else {
-                    self.node.names.set(&target, &target, "", &data)
+                    self.set_node_names(&target, &target, "", &data)
                 }
             }
             Event::End => {
@@ -537,7 +575,41 @@ impl Reader {
     /// The strings the getters answer with: the attribute the reader has
     /// moved to, or the node itself.
     fn names(&self) -> &Names {
-        if self.attr.is_some() { &self.attr_names } else { &self.node.names }
+        let at = if self.attr.is_some() { self.attr_names } else { self.node.names };
+        self.kept.get(at).unwrap_or(&EMPTY_NAMES)
+    }
+
+    /// Where a getter finds these five strings, in the store that keeps
+    /// them for as long as the input lasts. None when out of memory,
+    /// which leaves every string already handed out where it is rather
+    /// than freeing one a caller may still hold.
+    fn keep(&mut self, names: Names) -> Option<usize> {
+        // Index 0 is the empty one, so the first keep makes two places.
+        let want = if self.kept.is_empty() { 2 } else { 1 };
+        if self.kept.try_reserve(want).is_err() {
+            return None;
+        }
+        if self.kept.is_empty() {
+            self.kept.push(Names::default());
+        }
+        self.kept.push(names);
+        Some(self.kept.len() - 1)
+    }
+
+    /// Keeps the node's own five strings, which its getters then answer
+    /// with. False when out of memory.
+    fn set_node_names(&mut self, qname: &str, local: &str, ns: &str, value: &str) -> bool {
+        let mut names = Names::default();
+        if !names.set(qname, local, ns, value) {
+            return false;
+        }
+        match self.keep(names) {
+            Some(at) => {
+                self.node.names = at;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Moves to attribute `i`, whose strings the getters then answer
@@ -546,12 +618,14 @@ impl Reader {
         let Some(a) = self.node.attrs.get(i) else {
             return S_FALSE;
         };
-        let (qname, name, ns, value) = (&a.qname, &a.name, &a.ns, &a.value);
         let mut names = Names::default();
-        if !names.set(qname, name, ns, value) {
+        if !names.set(&a.qname, &a.name, &a.ns, &a.value) {
             return E_OUTOFMEMORY;
         }
-        self.attr_names = names;
+        let Some(at) = self.keep(names) else {
+            return E_OUTOFMEMORY;
+        };
+        self.attr_names = at;
         self.attr = Some(i);
         S_OK
     }

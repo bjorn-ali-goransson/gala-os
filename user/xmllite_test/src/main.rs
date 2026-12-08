@@ -1118,10 +1118,112 @@ fn run() -> Result<u32, u32> {
     // The part a Word package is opened through.
     content_types::check(&mut c)?;
 
+    // And how long what it hands back lives.
+    lifetime::check(&mut c)?;
+
     if c.1 != 0 {
         return Err(c.1);
     }
     Ok(c.0)
+}
+
+/// How long the strings a reader hands out live.
+///
+/// Every getter answers with a pointer, and a program decides for
+/// itself when it reads what the pointer points at: Word's package
+/// reader takes the `PartName` of a part, moves on to the next
+/// attribute to take its `ContentType`, and hands the part name it
+/// kept to Office's name service, which refuses a name holding a
+/// character above 0x7f. So a reader that frees a string when it moves
+/// on does not answer wrongly -- it answers with freed memory, whose
+/// characters are whatever the allocator left behind, and the program
+/// reports the package corrupt.
+///
+/// Measured on Windows, all of it: an attribute's value and its local
+/// name still read after MoveToNextAttribute, after MoveToElement, and
+/// after every further Read to the end of the document; the element's
+/// own name outlives the walk of its attributes; and two occurrences
+/// of the same name answer with different pointers, so the strings are
+/// not shared but appended to a store that is never reused while the
+/// input lasts.
+mod lifetime {
+    use super::*;
+
+    pub fn check(c: &mut Checks) -> Result<(), u32> {
+        let mut stream = Stream::new(DOC);
+        let mut reader: Obj = null_mut();
+        // SAFETY: a plain call; the IID and the out pointer are ours.
+        c.hr(unsafe { CreateXmlReader(&IID_IXML_READER, &mut reader, null_mut()) }, S_OK)?;
+        c.hr(call!(reader, SET_INPUT, fn(Obj) -> HResult, stream.obj()), S_OK)?;
+
+        // To the root element, which has four attributes.
+        let mut ty = 0xdead_beefu32;
+        loop {
+            c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
+            if ty == NODE_ELEMENT {
+                break;
+            }
+        }
+        c.eq(u64::from(attribute_count(reader)), 4)?;
+
+        // The element's own name, kept while its attributes are walked.
+        let (hr, el, el_len) = string(reader, GET_LOCAL_NAME);
+        c.hr(hr, S_OK)?;
+        c.text(el, el_len, "r")?;
+
+        // The first attribute's value and local name, kept from here
+        // to the end of the document.
+        c.hr(call!(reader, MOVE_TO_FIRST_ATTRIBUTE, fn() -> HResult,), S_OK)?;
+        let (hr, value, value_len) = string(reader, GET_VALUE);
+        c.hr(hr, S_OK)?;
+        c.text(value, value_len, "urn:d")?;
+        let (hr, local, local_len) = string(reader, GET_LOCAL_NAME);
+        c.hr(hr, S_OK)?;
+        c.text(local, local_len, "xmlns")?;
+        let first = value;
+
+        // Walking the rest of the attributes leaves both readable, and
+        // hands out a pointer of its own for every one of them.
+        while call!(reader, MOVE_TO_NEXT_ATTRIBUTE, fn() -> HResult,) == S_OK {
+            let (_, p, _) = string(reader, GET_VALUE);
+            c.ok(p != first, p as u64)?;
+            c.text(value, value_len, "urn:d")?;
+            c.text(local, local_len, "xmlns")?;
+            c.text(el, el_len, "r")?;
+        }
+
+        // And so does going back to the element.
+        c.hr(call!(reader, MOVE_TO_ELEMENT, fn() -> HResult,), S_OK)?;
+        c.text(value, value_len, "urn:d")?;
+        c.text(local, local_len, "xmlns")?;
+        c.text(el, el_len, "r")?;
+
+        // Every node to the end of the document, after each of which
+        // the strings the first element handed out still read.
+        let mut nodes = 0;
+        while call!(reader, READ, fn(*mut u32) -> HResult, &mut ty) == S_OK {
+            nodes += 1;
+            c.text(value, value_len, "urn:d")?;
+            c.text(local, local_len, "xmlns")?;
+            c.text(el, el_len, "r")?;
+            if nodes > 64 {
+                break;
+            }
+        }
+        c.ok(nodes > 1, nodes)?;
+        c.text(value, value_len, "urn:d")?;
+        c.text(local, local_len, "xmlns")?;
+        c.text(el, el_len, "r")?;
+
+        c.eq(u64::from(call!(reader, RELEASE, fn() -> u32,)), 0)
+    }
+
+    /// How many attributes the node the reader is on has.
+    fn attribute_count(reader: Obj) -> u32 {
+        let mut n = 0u32;
+        call!(reader, GET_ATTRIBUTE_COUNT, fn(*mut u32) -> HResult, &mut n);
+        n
+    }
 }
 
 /// Office's own `[Content_Types].xml`, the part every Word package is
