@@ -27,6 +27,15 @@ pub extern "C" fn gala_thread_start(id: u32) {
     kernel::web::threads::start(id)
 }
 
+/// The shared memory's size as the kernel's heap last grew it
+/// (`kernel::web::memory::grown_to`): what worker.mjs compares with the
+/// size its own instance sees, at a thread's start and in a trap's lines.
+/// A leaf that reads one word: callable after a trap.
+#[unsafe(no_mangle)]
+pub extern "C" fn gala_memory_end() -> usize {
+    kernel::web::memory::grown_to()
+}
+
 /// The boot Worker's thread-local storage (the module's static block, as
 /// no allocator can run before it is set): the page passes it to
 /// `__wasm_init_tls` before `gala_boot`.

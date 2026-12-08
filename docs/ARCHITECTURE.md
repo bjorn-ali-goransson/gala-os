@@ -515,7 +515,12 @@ the desktop are the same code.
   page's pool (started Workers that instantiated the module and wait on
   a SharedArrayBuffer of their own) takes it at once, else the page's
   main thread makes a new one; a Worker whose thread ended goes back to
-  the pool. Each start's latency is measured (`threads::STARTS`). The boot Worker runs
+  the pool. Each start's latency is measured (`threads::STARTS`).
+  Invariant: a Worker runs no thread before it joined the shared
+  memory (`joinMemory`: `memory.grow(0)` right after instantiating),
+  as an engine may leave a new Worker's view of the memory's size (what
+  bulk memory operations are bounds-checked against) behind other
+  Workers' grows for a while (GALA_WEB.md "Threads"). The boot Worker runs
   on the module's own stack and a static storage block
   (`gala_boot_tls`) and becomes the control thread after the boot.
   Waits are the standard library's mutex and condition variable per

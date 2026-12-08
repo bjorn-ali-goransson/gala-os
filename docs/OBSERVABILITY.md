@@ -49,7 +49,7 @@ rather than free text.
 | Early boot (QEMU side, phases) | `xtask/src/telemetry.rs`, `arch::bootphase` | `.qemu.log`, `.bios.log`, `.phases.log`, `xtask:` lines |
 | Screen | kernel screen console; Test presenter frames (`presenter=test`, GalaSession) | `cargo xtask screenshot`; `test-<scenario>.screen<n>.png`; ARCHITECTURE "Presenters (B3a)" |
 | Benchmarks | `user/bench` | `cargo xtask bench` (docs/PERF.md) |
-| gala in WebAssembly | `kernel/src/web`, `wasm/js` | `web:` lines (the platform), `web: page:` lines (the page), `web: thread N (name) trapped:`; wasm-test's `target/wasm/<scenario>.log` and `target/failed/`; the page's state-dump button; docs/GALA_WEB.md "Observability" |
+| gala in WebAssembly | `kernel/src/web`, `wasm/js` | `web:` lines (the platform), `web: page:` lines (the page), `web: thread N (name) trapped:` and `web: thread N trapped on Worker W:` (its stack, storage and the memory as its Worker sees it against the heap's); wasm-test's `target/wasm/<scenario>.log` and `target/failed/`; the page's state-dump button; docs/GALA_WEB.md "Observability" |
 
 Fault injection, deterministic simulation and record/replay are test
 tools that also explain failures: ARCHITECTURE "Fault injection",

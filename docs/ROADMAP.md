@@ -6596,7 +6596,14 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
    so a new thread starts in a millisecond or two instead of tens
    (iocp_test, which gives a new thread 20 ms to block, passes), each
    start's latency in the log, the end-of-run report and
-   the state dump.
+   the state dump. Every Worker joins the shared memory before it runs
+   a thread (`joinMemory`): V8 leaves a new Worker's view of the
+   memory's size behind other Workers' grows for a while, and its
+   bulk memory operations trapped on what the heap had handed out
+   meanwhile (`memory access out of bounds` in `__wasm_init_tls` or a
+   `memcpy`, about 1 run in 50 under load); `memory-check.mjs` in
+   wasm-test holds it, and a trap logs the Worker's view against the
+   heap's.
 4. GUI programs on the canvas (gui_test, taskmgr, explorer); Linux
    programs through the same interpreter. Under way:
    - Done: `wasm_gui_test` (gui_test interpreted, gui_test_headless's
@@ -6675,14 +6682,6 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
       1-7).
    3. Workers as CPUs; gala's system DLLs built native, called from
       emulated code (XT step 3's boundary).
-   - Known, not the translator's (seen in `off` too, under a load of
-     9 on 4 processors, about 1 run in 50): a thread's Worker traps in
-     `__wasm_init_tls` (memory access out of bounds) at boot, before
-     any program runs; not reproduced in isolation (a Worker woken
-     after another grew the shared memory, with plain and bulk
-     accesses, 600 tries). Cause unknown; to find. Its next occurrence
-     logs the thread's storage address and size and the memory's size
-     (`web: thread N trapped before it started: ...`).
 
 **Done when**: milestone 5's page boots gala and runs a GUI program in
 a current Chrome, Firefox and Safari.

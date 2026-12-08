@@ -23,7 +23,7 @@ page").
 | Command | What it does |
 |---|---|
 | `cargo xtask wasm` | builds the module: `target/wasm/wasm32-unknown-unknown/wasm/gala_wasm.wasm` |
-| `cargo xtask wasm-test [filter]` | builds it and runs `wasm::WASM_SCENARIOS` in Node (`cargo xtask test` runs it too, `--no-wasm` leaves it out); without a filter, the translator's own tests first (`cargo test -p x64wasm --release`, in Node) |
+| `cargo xtask wasm-test [filter]` | builds it and runs `wasm::WASM_SCENARIOS` in Node (`cargo xtask test` runs it too, `--no-wasm` leaves it out); without a filter, the translator's own tests first (`cargo test -p x64wasm --release`, in Node), then `wasm/js/memory-check.mjs` ("Threads") |
 | `cargo xtask wasm-test --x64wasm=<off\|on\|diff> [filter]` | the same with the translator in that mode (`x64wasm=` added to each command line that names none) |
 | `cargo xtask wasm-serve [--port N]` | builds it and serves the page on `http://127.0.0.1:8080/` (cross-origin isolated) |
 | `cargo xtask wasm-serve --run=<program>.exe[,...]` | the same with those programs in the page's bundle (`/bundle.bin`, always served: the start menu's programs); the URL it prints runs them (`run=` in `?cmdline=`) |
@@ -64,7 +64,7 @@ The toolchain file lists the `wasm32-unknown-unknown` target and the
   needs one panics naming it (`wasm: <what> has no WebAssembly
   counterpart`).
 - `wasm/src/lib.rs`: the module's exports (`gala_boot`,
-  `gala_thread_start`, `gala_boot_tls`) and its global allocator.
+  `gala_thread_start`, `gala_boot_tls`, `gala_memory_end`) and its global allocator.
 - `wasm/js/gala.mjs`: the page's side, for Node and the browser: the
   shared memory, a Worker per kernel thread, the web block (frame,
   input ring, control requests), DOM key codes to scan codes.
@@ -77,6 +77,9 @@ The toolchain file lists the `wasm32-unknown-unknown` target and the
 - `kernel/x64wasm/`: the translator (x86-64 region to a WebAssembly
   module), safe and `no_std`; its tests run modules in Node.
 - `wasm/js/node-run.mjs`: wasm-test's driver (Node).
+- `wasm/js/memory-check.mjs`: the shared memory as newly made Workers
+  see it while another grows it, joined and not (wasm-test runs it;
+  "Threads").
 - `wasm/js/page.mjs`: what a page that shows the desktop does
   (`mount`: the kernel started, the frame copied to the canvas, the
   canvas's input brought to the kernel, `window.gala`; `fetchBytes`
@@ -148,7 +151,26 @@ once (`gala_spawn` returns 1); when none is idle the Worker that asks
 posts to the page's main thread, which makes a new Worker (returns 2; a
 Worker's own Workers would end with it). Either sets `__stack_pointer`
 to the stack's top, calls `__wasm_init_tls` with the storage, then
-`gala_thread_start(id)`. The page keeps `poolSize` (4; `new Gala({
+`gala_thread_start(id)`.
+
+Every Worker joins the shared memory right after it instantiated the
+module, before it runs or waits for a thread (`joinMemory` in gala.mjs:
+`memory.grow(0)`). An instance bounds-checks bulk memory operations
+(`memory.copy`, `memory.fill`, `memory.init`: every `memcpy`,
+`__wasm_init_tls`) against the memory's size as its own Worker has seen
+it, which follows other Workers' grows through the engine; Node 22's V8
+leaves a newly made Worker deaf to them for up to about 100 ms after it
+instantiated. A Worker made while the kernel's heap grows the memory
+(the boot, while the page makes its pool; a thread started while
+others allocate) would otherwise trap with `memory access out of
+bounds` on memory the heap handed out meanwhile: a thread's storage in
+`__wasm_init_tls`, its stack in the first `memcpy` onto it. A grow of
+its own, of nothing, brings its view to the memory's size and ends the
+deafness; a settled Worker sees each grow before it can be handed what
+the grow made room for. `wasm/js/memory-check.mjs` (wasm-test, before
+the scenarios) makes Workers while another grows the memory: of those
+that join none misses a grow, of those that do not, typically a few of
+each 32 do. Invariant: a Worker runs no thread before it joined. The page keeps `poolSize` (4; `new Gala({
 poolSize })`, at most 16) Workers idle or on their way: it makes one
 for each taken, and a Worker whose thread ended goes back to the pool
 while fewer than `poolSize` are idle (the module keeps no per-thread
@@ -267,8 +289,21 @@ desktop through `desktop::inject` and bumps `read`.
   and keeps the log and the frames it compared in `target/failed/`.
 - The page's state-dump button asks for the same.
 - A thread that traps logs `web: thread N (name) trapped: ...` with the
-  WebAssembly stack; one that trapped before it started also logs its
-  storage's address and size, its stack's top and the memory's size.
+  WebAssembly stack, then `web: thread N trapped on Worker W: ...`
+  (`before it started on` for a trap in `__wasm_init_tls`): its stack
+  pointer and stack's top, its storage's address and size, the shared
+  memory's size as that Worker sees it and as the kernel's heap grew it
+  (`web::memory::grown_to`, the export `gala_memory_end`). A view
+  smaller than the heap's is a Worker that missed a grow (`joinMemory`).
+- A Worker that instantiated the module behind the heap's growth logs
+  `web: Worker W (name) instantiated the module behind the heap: ...;
+  joined, ...` (its view before and after `joinMemory`: the engine's
+  gap, closed). A thread whose Worker sees less than its stack, its
+  storage or the heap reach when it starts logs `web: thread N (name)
+  starts on Worker W behind the memory ...` before it runs (none is
+  expected). Both come from worker.mjs, not the kernel: a Worker behind
+  the heap traps in the kernel's own formatting (a `memcpy` onto its
+  stack).
 - A program's run ends with `process <name> (pid N) exited with status
   ...`, `run: <name> finished with status ...`, `x64emu: <name> (pid
   N): ...` (instructions interpreted; an unimplemented instruction: a
@@ -311,6 +346,15 @@ desktop through `desktop::inject` and bumps `read`.
   only with `x64wasm=on` is the translator's; run it with
   `--x64wasm=diff`, which names the first block that diverges, its
   registers and its bytes. One that fails in both is not.
+- **A Worker sees the memory as it has seen it grow**: an instance's
+  bulk memory operations are bounds-checked against its own Worker's
+  view of the shared memory's size, which a new Worker's engine may not
+  update for a while (V8: up to about 100 ms after it instantiated).
+  Plain loads and stores reach the grown memory all the same, so the
+  symptom is a `memory access out of bounds` trap in a `memcpy` or
+  `__wasm_init_tls`, rare and only under load. A Worker made anywhere
+  (the page's, a translator's) joins the memory (`joinMemory`) before
+  it touches what others allocated.
 - **The page's ids are the checks'**: `desktop-check.mjs` reads the
   canvas `#screen`, the log `#log` and `window.gala`; both pages keep
   them.

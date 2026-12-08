@@ -33,6 +33,7 @@ pub fn init() -> Result<(), &'static str> {
     let mut bitmap: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     bitmap.try_reserve_exact(words).map_err(|_| "no memory for the frame bitmap")?;
     bitmap.resize(words, 0);
+    note_grown(base as usize + MEMORY_SIZE as usize);
     mm::init_hosted(base as u64, MEMORY_SIZE, bitmap.leak());
     mm::init_sharing();
     crate::info!(
@@ -43,7 +44,31 @@ pub fn init() -> Result<(), &'static str> {
     Ok(())
 }
 
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::alloc::GlobalAlloc;
+
+/// The shared memory's size as the heap last grew it: the most any
+/// instance's `memory.size` showed right after an allocation, and at
+/// least the end of every block the heap handed out. Every Worker must
+/// see at least this much before it runs a thread (wasm/js/worker.mjs
+/// joins the memory for that); a trap's lines compare it with what the
+/// trapping Worker saw (`gala_memory_end`).
+static GROWN_TO: AtomicUsize = AtomicUsize::new(0);
+
+/// See `GROWN_TO`.
+pub fn grown_to() -> usize {
+    GROWN_TO.load(Relaxed)
+}
+
+/// An allocation's block ends at `end`: the memory has at least that and
+/// what this instance's `memory.size` shows (the allocator may have just
+/// grown it here, which this instance always sees at once).
+fn note_grown(end: usize) {
+    let seen = core::arch::wasm32::memory_size::<0>().saturating_mul(65536).max(end);
+    if seen > GROWN_TO.load(Relaxed) {
+        GROWN_TO.fetch_max(seen, Relaxed);
+    }
+}
 
 /// The module's global allocator (wasm/src/lib.rs): page-sized,
 /// page-aligned allocations (ramfs file pages, which sections map) are
@@ -68,7 +93,11 @@ unsafe impl GlobalAlloc for Allocator {
             return (mm::hhdm_offset() + frame.start()) as usize as *mut u8;
         }
         // SAFETY: forwarded.
-        unsafe { std::alloc::System.alloc(layout) }
+        let p = unsafe { std::alloc::System.alloc(layout) };
+        if !p.is_null() {
+            note_grown(p as usize + layout.size());
+        }
+        p
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {

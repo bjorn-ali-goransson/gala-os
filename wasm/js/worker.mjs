@@ -11,7 +11,7 @@
 //
 // Runs in Node's worker_threads and in a browser's module Worker alike.
 
-import { POOL, poolOffer, poolTake } from './gala.mjs';
+import { POOL, joinMemory, poolOffer, poolTake } from './gala.mjs';
 import { jitImports } from './x64wasm.mjs';
 
 const isNode = typeof process !== 'undefined' && !!process.versions?.node;
@@ -145,6 +145,22 @@ function run(init) {
     return;
   }
   exports = instance.exports;
+  // The shared memory's size as this Worker sees it and as the kernel's
+  // heap grew it (kernel/src/web/memory.rs `grown_to`). Logged from here,
+  // not by the kernel: a Worker behind the heap traps in the kernel's own
+  // formatting (a memcpy onto its stack).
+  const heapEnd = () => exports.gala_memory_end() >>> 0;
+  const memoryLine = () => `this Worker sees the shared memory at ${memory.buffer.byteLength}` +
+    ` bytes, the kernel's heap grew it to ${heapEnd()}`;
+  // Before any thread runs here: from now on this Worker sees every grow
+  // (gala.mjs `joinMemory`). One that instantiated behind the heap says
+  // so (the engine's gap the join closes), and what the join made of it.
+  const behind = memory.buffer.byteLength < heapEnd() ? memoryLine() : null;
+  joinMemory(memory);
+  if (behind) {
+    writeLog(`web: Worker ${worker} (${name}) instantiated the module behind the heap: ${behind};` +
+      ` joined, ${memoryLine()}\n`);
+  }
   // A pool Worker waits for its first thread; every Worker whose thread
   // ended goes back to the pool while it has fewer than `poolSize` idle
   // (the instance serves the next thread as a new one would: a thread is
@@ -169,6 +185,13 @@ function run(init) {
         exports.__wasm_init_tls(block);
         exports.gala_boot();
       } else {
+        // Its stack, its storage and what the heap handed out must be in
+        // this Worker's view (joinMemory); none is expected short of it.
+        const needs = Math.max(stackTop >>> 0, (tls >>> 0) + exports.__tls_size.value);
+        if (memory.buffer.byteLength < Math.max(needs, heapEnd())) {
+          writeLog(`web: thread ${id} (${name}) starts on Worker ${worker} behind the memory` +
+            ` (its stack and storage up to ${needs} bytes): ${memoryLine()}\n`);
+        }
         exports.__stack_pointer.value = stackTop;
         exports.__wasm_init_tls(tls);
         started = true;
@@ -178,11 +201,13 @@ function run(init) {
       if (e !== EXIT) {
         const message = e instanceof Error ? `${e.message}\n${e.stack ?? ''}` : String(e);
         writeLog(`web: thread ${id} (${name}) trapped: ${message}\n`);
-        if (!boot && !started) {
-          writeLog(`web: thread ${id} trapped before it started: its storage at ${tls >>> 0}` +
-            ` (${exports.__tls_size.value} bytes), its stack's top at ${stackTop >>> 0},` +
-            ` the shared memory now ${memory.buffer.byteLength} bytes\n`);
-        }
+        // Where the thread stood: its stack pointer and storage now (the
+        // boot thread's are the module's own), against the memory.
+        const top = boot ? "the module's own stack" : `its stack's top at ${stackTop >>> 0}`;
+        writeLog(`web: thread ${id} trapped ${started || boot ? 'on' : 'before it started on'}` +
+          ` Worker ${worker}: its stack pointer at ${exports.__stack_pointer.value >>> 0} (${top}),` +
+          ` its storage at ${exports.__tls_base.value >>> 0} (${exports.__tls_size.value} bytes);` +
+          ` ${memoryLine()}\n`);
         post({ t: 'trap', id, name, message });
         return;
       }

@@ -97,6 +97,23 @@ export function poolTake(pool, idle) {
   }
 }
 
+// Makes this agent's view of the shared memory whole (docs/GALA_WEB.md
+// "Threads"): every Worker calls it once, right after instantiating the
+// module. An instance bounds-checks bulk memory operations (memory.copy,
+// memory.fill, memory.init: memcpy, __wasm_init_tls) against the size
+// its agent has seen, which follows other agents' grows through the
+// engine. Node 22's V8 leaves a newly made Worker deaf to them for up to
+// about 100 ms after it instantiated: a Worker made while the kernel's
+// heap grows (the boot, a thread started while another allocates) then
+// traps with "memory access out of bounds" on memory the heap handed out
+// meanwhile (a thread's storage, its stack). A grow of its own, of
+// nothing, brings its view to the memory's size and ends the deafness
+// (memory-check.mjs: none of the Workers that joined missed a grow, a
+// few of each 32 of those that did not).
+export function joinMemory(memory) {
+  memory.grow(0);
+}
+
 // The DOM's KeyboardEvent.code to the PC keyboard's set 1 scan code (and
 // whether it is E0-extended), as the UI Events "code" specification
 // relates them; the kernel turns a scan code into the virtual key

@@ -819,6 +819,7 @@ pub fn wasm_test_in(filter: Option<&str>, x64wasm: Option<&str>) -> Result {
     }
     if filter.is_none() {
         translator_test()?;
+        memory_check()?;
     }
     let module = build()?;
     let mut failed = Vec::new();
@@ -865,6 +866,23 @@ pub fn translator_test() -> Result {
         Ok(())
     } else {
         Err(format!("xtask: wasm-test: the translator's tests failed ({status})"))
+    }
+}
+
+/// wasm/js/memory-check.mjs: Workers made while another grows the shared
+/// memory see all of it once they joined it (`joinMemory`, which every
+/// Worker of the page's does before it runs a thread); it prints how many
+/// that did not join missed grows (the engine's gap the join closes).
+pub fn memory_check() -> Result {
+    let node = node()?;
+    let script = root().join("wasm/js/memory-check.mjs");
+    eprintln!("xtask: wasm-test: the shared memory as new Workers see it (memory-check.mjs)");
+    let status =
+        Command::new(&node).arg(&script).status().map_err(|e| format!("running {node:?}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("xtask: wasm-test: memory-check.mjs failed ({status})"))
     }
 }
 
