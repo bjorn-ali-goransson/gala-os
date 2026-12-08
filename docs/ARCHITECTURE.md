@@ -12981,10 +12981,12 @@ metrics, font tables in place), files with the local file loader (paths)
 and streams, localized strings (en-us). Each method not built yet
 records its own name, interface and all
 (`dwrite.dll!IDWriteFactory3::GetSystemFontSet`), and a call about an
-interface gala has not got names the whole IID
-(`dwrite.dll!QueryInterface({GUID}): refused`), the first dword naming
-an interface only to a reader who already has the list to match it
-against.
+interface gala has not got names the interface and its whole IID
+(`dwrite.dll!QueryInterface(IDWriteFactory2 {GUID}): refused`) from the
+89 interfaces of the public SDK headers (`dwrite.h`, `dwrite_1.h`,
+`dwrite_2.h`, `dwrite_3.h`; `IDWriteFont2/3` is one entry because the
+headers give both the same IID), an IID alone naming an interface only
+to a reader who already has the list to match it against.
 
 The factory's later revisions (IDWriteFactory1 through 7, each only
 adding methods to the one before) are on Windows the same object, which
@@ -13011,6 +13013,39 @@ takes either answer for a revision -- Windows' object or gala's refusal
 -- because that program runs on Windows too (`user/windows/ci-passing.txt`);
 the refusal itself is pinned by the `dwrite_test` scenario, which expects
 the ledger row with the IID in it.
+
+A font file a program references by its path
+(CreateFontFileReference, which a Word startup makes 484 of -- one per
+font its own install put in `C:\Windows\Fonts`, which a process of an
+Office package sees through its VFS view) is any file the machine has,
+as on Windows: the call opens the path and does nothing else with it,
+and what is in the file decides the rest. Every answer measured
+(`dwrite_test` step 12): a path that is not there is
+DWRITE_E_FILENOTFOUND -- the font's own file name in a directory that
+has not got it included, because the name decides nothing -- a path
+that cannot be opened is DWRITE_E_FILEACCESS (a directory), a null path
+E_INVALIDARG, and every file that opens is a reference. Analyze reads
+the first 12 bytes: sfnt 1.0 or `true` is
+DWRITE_FONT_FILE_TYPE_TRUETYPE with one TrueType face, `ttcf` is
+DWRITE_FONT_FILE_TYPE_OPENTYPE_COLLECTION with its header's face count,
+a file too short for the table directory it declares holds no font, and
+a file with no font in it is S_OK all the same with
+isSupportedFontFile FALSE, the unknown file and face types and no faces
+(a file with nothing in it is HRESULT_FROM_WIN32(ERROR_FILE_INVALID)) --
+the row carries the tag the file begins with, so a run says what kind
+of file a program handed DirectWrite instead. CreateFontFace gives that
+file's face, read with ttf-parser as gala's own fonts are, for the
+file's own face type and for CFF and UNKNOWN as Windows takes them; the
+other sfnt face type is DWRITE_E_FILEFORMAT, TYPE1, VECTOR, BITMAP and
+anything past the enumeration are E_INVALIDARG, RAW_CFF is
+DWRITE_E_UNSUPPORTEDOPERATION, and a face index past the faces the file
+holds is E_INVALIDARG. Such a file keeps a slot of its own, one heap
+block per path holding its three objects (the file, its face and its
+stream) and never freed, with its contents read when a face wants
+glyphs; 1024 slots, past which a reference is E_OUTOFMEMORY with a row
+of its own. The paths themselves are not in the ledger -- 484 rows of
+one name each would crowd out every other gap of a run -- but the call
+opens each path, so `events=file` names them.
 
 Custom font files and collections (the renderer's font proxy: its
 collection loader enumerates the browser's handles to the system's font
@@ -13060,8 +13095,13 @@ snapshot's own PDBs (WORKFLOW "Chromium (BR)").
 - Direct2D: software only (a device context's frame is drawn on the
   CPU and written into the program's DXGI surface), no text, layers,
   compatible targets, effects or command lists ("Direct2D" lists them).
-- DirectWrite: custom collections and files hold only the system's
-  fonts (gala's font objects are static); glyph run analysis without
+- DirectWrite: a custom collection holds only the system's fonts (a
+  file referenced by path is a font of its own and no family of one);
+  of a file referenced by path, only its first face (a second face of a
+  collection is DWRITE_E_UNSUPPORTEDOPERATION with a row) and no CFF
+  font (`OTTO` holds no font gala reads yet, which its row's tag says),
+  and a bold or oblique simulation is taken and not applied, so such a
+  face draws in its own weight and says so; glyph run analysis without
   rotation, skew or sideways runs; no text layout. The later factory
   revisions are refused (none of their methods is implemented), and the
   GDI interop object answers for itself but implements none of its own

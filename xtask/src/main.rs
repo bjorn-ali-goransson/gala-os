@@ -8536,12 +8536,16 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // The refusal of IDWriteFactory1 is expected here because the
         // test program itself cannot be: it runs on Windows as well,
         // where every revision is answered, so gala's side of that one
-        // deliberate divergence is pinned by this row.
+        // deliberate divergence is pinned by this row -- which names the
+        // interface as well as its IID. The second row is the detail
+        // nothing else checks: a file that holds no font leaves the tag
+        // it begins with (step 12 hands DirectWrite its own executable).
         name: "dwrite_test",
         cmdline: "qemu_exit run=dwrite_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
-            "dwrite.dll!QueryInterface({30572F99-DAC6-41DB-A16E-0486307E606A}): refused",
+            "dwrite.dll!QueryInterface(IDWriteFactory1 {30572F99-DAC6-41DB-A16E-0486307E606A}): refused",
+            "dwrite.dll!IDWriteFontFile::Analyze(no font in the file)",
             "dwrite_test: ok",
             "exited with status 0x00000000",
         ],
