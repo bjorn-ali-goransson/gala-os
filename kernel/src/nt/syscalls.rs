@@ -3434,7 +3434,13 @@ fn nt_wait_for_single_object(call: &mut Call<'_>) -> NtStatus {
     let timeout = tri!(call.timeout(arg!(call, 2)));
     let alertable = arg!(call, 1) as u8 != 0;
     let objects = [object];
-    let status = wait::wait_for_alertable(&objects, false, timeout, alertable);
+    let status = wait::wait_for_alertable(
+        &objects,
+        false,
+        timeout,
+        alertable,
+        wait::WaitReason::UserRequest,
+    );
     drop(objects);
     deliver_apc_after(call, status)
 }
@@ -3469,7 +3475,13 @@ fn nt_wait_for_multiple_objects(call: &mut Call<'_>) -> NtStatus {
         return NtStatus::INVALID_PARAMETER_MIX;
     }
     let alertable = arg!(call, 3) as u8 != 0;
-    let status = wait::wait_for_alertable(&objects, wait_all, timeout, alertable);
+    let status = wait::wait_for_alertable(
+        &objects,
+        wait_all,
+        timeout,
+        alertable,
+        wait::WaitReason::UserRequest,
+    );
     drop(objects);
     deliver_apc_after(call, status)
 }
@@ -4878,6 +4890,7 @@ fn process_information(buffer: u64) -> Result<Vec<u8>, NtStatus> {
                     start: t.win32_start,
                     create_time: t.create_time,
                     context_switches: t.context_switches(),
+                    wait_reason: t.wait_reason(),
                 };
                 threads.try_push(record).map_err(no_memory)?;
             }

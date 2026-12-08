@@ -1532,7 +1532,10 @@ program's status, which the scenario compares; `wasm_gui_test` and
 `wasm_launch` are GUI programs' screen checks (a program's window,
 programs started from the desktop), with the page's bundle (about 100
 s for all of them on 4 processors). A failed program scenario's command
-is printed: rerun it as is.
+is printed: rerun it as is. The bundle takes each program from
+`user/bin`, not from a fresh build: after changing a test program, run
+`cargo xtask export-tests` before `wasm-test`, or the web runs the
+checked-in binary.
 CI runs it in its own `wasm` job (the linux job's
 `cargo xtask test --no-wasm`). `cargo xtask wasm-serve` serves the page
 on 127.0.0.1:8080; `--check` loads it in Playwright's Chromium.

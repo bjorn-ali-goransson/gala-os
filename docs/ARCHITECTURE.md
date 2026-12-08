@@ -1914,7 +1914,13 @@ of the time, and the HPET still advanced exactly with host time). So:
   20 s and 5 s on a loaded host and the report the scenario expects
   never came. A report that never comes ends in xtask's run-time limit,
   which discounts the host's starvation, with the spinner's count of the
-  ticks so far every 5 or 10 s of the clock in the log.
+  ticks so far every 5 or 10 s of the clock in the log. Likewise a test
+  never takes a span of the clock to mean another thread has got
+  somewhere (a new thread can stay unstarted for any time on a starved
+  host, the web's Workers included): it waits for the thread to be seen
+  there. `wait_test` pulses an event only once SystemProcessInformation
+  shows both of its new threads waiting with UserRequest ("Waits"); a
+  20 ms delay there let the pulse miss a thread next to four busy loops.
 - A machine stopped by QEMU (a whole-machine snapshot's save, WORKFLOW
   "Machine snapshots") stops these clocks with it, and a resumed
   snapshot goes on from the saved values: the kernel sees no jump, and
@@ -2382,7 +2388,10 @@ current process, -2 = current thread.
   bytes, then SYSTEM_THREAD_INFORMATION entries of 0x50, then the image
   name; CreateTime, ImageName, UniqueProcessId,
   InheritedFromUniqueProcessId, HandleCount; base priority 8; threads
-  show as waiting; a thread's ContextSwitches is
+  show as waiting, with the KWAIT_REASON of the dispatcher wait or
+  delay a thread is in ("Waits"; Executive for any other, running or
+  ready ones included: gala reports no Running or Ready yet); a
+  thread's ContextSwitches is
   `sched::context_switches`, 0 in gala-um where the host schedules). A
   short buffer gets STATUS_INFO_LENGTH_MISMATCH and the size needed.
 - **Toolhelp** (kernel32 `toolhelp.rs`) is built on it as on Windows:
@@ -3291,6 +3300,17 @@ checks, so WaitAll sees a consistent state.
   Windows.
 - Timeouts: NT timeouts (negative = relative 100 ns, positive = absolute
   system time, 0 = poll) become tick deadlines rounded up.
+- A thread in a wait shows its KWAIT_REASON (`wait::WaitReason`:
+  UserRequest for NtWaitForSingleObject/MultipleObjects, DelayExecution,
+  WrKeyedEvent, Executive for the kernel's own) in
+  SystemProcessInformation, set once it is registered on every object
+  and cleared under the lock before it unregisters, so a thread seen
+  waiting with UserRequest is one a signal from then on releases, as on
+  Windows, where the state changes as the thread enters the wait. That
+  is how a test knows a new thread has reached its wait (`wait_test`'s
+  pulse rounds), which no span of the clock says: a starved machine can
+  leave a new thread unstarted for any time ("What a guest's clock
+  follows").
 - A pulse (NtPulseEvent) releases the waiters waiting at that moment and
   leaves the event unsignaled: all of them for a notification event, the
   one that has waited longest for a synchronization event (whose signal a

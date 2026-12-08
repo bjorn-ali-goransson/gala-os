@@ -83,6 +83,9 @@ pub struct NtThread {
     apc_mark: IrqMutex<Option<UserApc>>,
     /// Set while the thread is in an alertable wait (an APC wakes it).
     alertable: core::sync::atomic::AtomicBool,
+    /// The KWAIT_REASON of the wait it is in (`wait::WaitReason`), while
+    /// it is a registered waiter; `NOT_WAITING` otherwise.
+    wait_reason: core::sync::atomic::AtomicU8,
     /// The exceptions it took, kept for the crash report of its process
     /// (`crashreport::Notes`): made the first time it takes one, because
     /// a note is large and most threads never take any. The process has
@@ -524,6 +527,12 @@ impl NtThread {
         }
     }
 
+    /// SYSTEM_THREAD_INFORMATION's WaitReason (KWAIT_REASON) while it is
+    /// in a dispatcher wait or a delay; None otherwise.
+    pub fn wait_reason(&self) -> Option<u8> {
+        Some(self.wait_reason.load(Ordering::SeqCst)).filter(|&r| r != NOT_WAITING)
+    }
+
     /// SYSTEM_THREAD_INFORMATION's ContextSwitches: times a processor
     /// switched to it (kept from before a handover: 0 then).
     pub fn context_switches(&self) -> u32 {
@@ -858,6 +867,7 @@ fn create_inner(
         apcs: IrqMutex::new(crate::mm::heap::ReservedVec::new()),
         apc_mark: IrqMutex::named("thread.apc_mark", None),
         alertable: core::sync::atomic::AtomicBool::new(false),
+        wait_reason: core::sync::atomic::AtomicU8::new(NOT_WAITING),
         owned_mutants: IrqMutex::new(Vec::new()),
         parked: IrqMutex::new(None),
         in_syscall: IrqMutex::new(None),
@@ -1313,6 +1323,18 @@ pub fn set_alertable(on: bool) {
     }
 }
 
+/// `NtThread::wait_reason` when the thread is in no wait.
+const NOT_WAITING: u8 = u8::MAX;
+
+/// Marks the current thread as in a wait for `reason` (once it is a
+/// registered waiter, so a signal from now on reaches it), or in none.
+pub fn set_wait_reason(reason: Option<super::wait::WaitReason>) {
+    if let Some(o) = current() {
+        let r = reason.map_or(NOT_WAITING, |r| r as u8);
+        as_thread(&o).wait_reason.store(r, Ordering::SeqCst);
+    }
+}
+
 /// Whether the current thread has been asked to terminate.
 pub fn is_terminating() -> bool {
     current().is_some_and(|o| as_thread(&o).terminate_request.lock().is_some())
@@ -1626,6 +1648,7 @@ pub fn adopt(a: Adopted) -> Result<ObjectRef, NtStatus> {
         apcs: IrqMutex::new(crate::mm::heap::ReservedVec::from_vec(a.apcs)),
         apc_mark: IrqMutex::named("thread.apc_mark", None),
         alertable: core::sync::atomic::AtomicBool::new(false),
+        wait_reason: core::sync::atomic::AtomicU8::new(NOT_WAITING),
         owned_mutants: IrqMutex::new(Vec::new()),
         parked: IrqMutex::new(None),
         in_syscall: IrqMutex::new(None),

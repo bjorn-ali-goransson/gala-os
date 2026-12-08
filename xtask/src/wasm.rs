@@ -139,9 +139,9 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
 /// udp_test and sshfwd_test (the web platform has no network),
 /// smp_test and smpsched_test (no processors to pin a thread to: the
 /// processor number does not follow the affinity), smpmem_test
-/// (passes, in 11 s). iocp_test and wait_test give a new thread 20 ms to
-/// block: they pass because the page starts threads on its pool of
-/// started Workers (docs/GALA_WEB.md "Threads").
+/// (passes, in 11 s). iocp_test gives a new thread 20 ms to block: it
+/// passes because the page starts threads on its pool of started Workers
+/// (docs/GALA_WEB.md "Threads").
 pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "crash",
     "abi_test",

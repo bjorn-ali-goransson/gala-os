@@ -256,6 +256,9 @@ pub struct ThreadRecord {
     pub create_time: u64,
     /// ContextSwitches: times a processor switched to it.
     pub context_switches: u32,
+    /// WaitReason (KWAIT_REASON) of the dispatcher wait or delay it is
+    /// in (`NtThread::wait_reason`); None: in none.
+    pub wait_reason: Option<u8>,
 }
 
 /// SYSTEM_PROCESS_INFORMATION's size on x64; its SYSTEM_THREAD_INFORMATION
@@ -264,8 +267,11 @@ pub const PROCESS_ENTRY: usize = 0x100;
 pub const THREAD_ENTRY: usize = 0x50;
 /// KPRIORITY of a normal process / thread.
 const NORMAL_PRIORITY: u32 = 8;
-/// KTHREAD_STATE Waiting / KWAIT_REASON Executive: what a snapshot of a
-/// thread that is not running shows.
+/// KTHREAD_STATE Waiting: what a snapshot shows of every thread. One in
+/// a dispatcher wait or a delay has that wait's reason (UserRequest for
+/// NtWaitFor*, DelayExecution, WrKeyedEvent), as on Windows; any other
+/// shows Executive (0), running or ready ones included: gala does not
+/// report Running or Ready yet.
 const WAITING: u32 = 5;
 
 /// Appends `p`'s entry (to be copied to user address `buffer`) to `out`
@@ -310,6 +316,7 @@ pub fn push_process(
         put(e, at + 0x3c, &NORMAL_PRIORITY.to_le_bytes()); // BasePriority
         put(e, at + 0x40, &t.context_switches.to_le_bytes()); // ContextSwitches
         put(e, at + 0x44, &WAITING.to_le_bytes()); // ThreadState
+        put(e, at + 0x48, &u32::from(t.wait_reason.unwrap_or(0)).to_le_bytes()); // WaitReason
     }
     // Link the previous entry to this one.
     let mut prev = 0;
@@ -377,8 +384,15 @@ mod tests {
         push_process(&mut out, &idle, &[], base).unwrap();
         let p =
             ProcessRecord { id: 8, parent_id: 4, create_time: 77, handle_count: 3, name: "a.exe" };
-        let threads =
-            [ThreadRecord { id: 12, start: 0x1400, create_time: 78, context_switches: 9 }];
+        let thread = |id, wait_reason| ThreadRecord {
+            id,
+            start: 0x1400,
+            create_time: 78,
+            context_switches: 9,
+            wait_reason,
+        };
+        // One in NtWaitForSingleObject (UserRequest), one in no wait.
+        let threads = [thread(12, Some(6)), thread(13, None)];
         push_process(&mut out, &p, &threads, base).unwrap();
         let u32_at = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
         let u64_at = |at: usize| u64::from_le_bytes(out[at..at + 8].try_into().unwrap());
@@ -386,7 +400,7 @@ mod tests {
         assert_eq!(u32_at(0), PROCESS_ENTRY as u32);
         let e = PROCESS_ENTRY;
         assert_eq!(u32_at(e), 0);
-        assert_eq!(u32_at(e + 4), 1);
+        assert_eq!(u32_at(e + 4), 2);
         assert_eq!(u64_at(e + 0x20), 77);
         assert_eq!(u64_at(e + 0x50), 8);
         assert_eq!(u64_at(e + 0x58), 4);
@@ -397,9 +411,14 @@ mod tests {
         assert_eq!(u64_at(t + 0x30), 12);
         assert_eq!(u64_at(t + 0x20), 0x1400);
         assert_eq!(u32_at(t + 0x40), 9);
+        // ThreadState Waiting; WaitReason UserRequest, then Executive.
+        assert_eq!(u32_at(t + 0x44), 5);
+        assert_eq!(u32_at(t + 0x48), 6);
+        assert_eq!(u64_at(t + THREAD_ENTRY + 0x30), 13);
+        assert_eq!(u32_at(t + THREAD_ENTRY + 0x48), 0);
         assert_eq!(out[e + 0x38], 10);
         let name = (u64_at(e + 0x40) - base) as usize;
-        assert_eq!(name, t + THREAD_ENTRY);
+        assert_eq!(name, t + 2 * THREAD_ENTRY);
         let text: Vec<u8> = (0..5).map(|i| out[name + 2 * i]).collect();
         assert_eq!(text, b"a.exe");
         assert_eq!(out.len() % 8, 0);

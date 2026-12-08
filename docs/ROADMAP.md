@@ -6594,8 +6594,8 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
    about a minute in all on 4 processors), run by `wasm-test` in CI's
    `wasm` job; a pool of started Workers (docs/GALA_WEB.md "Threads"),
    so a new thread starts in a millisecond or two instead of tens
-   (iocp_test and wait_test, which give a new thread 20 ms to block,
-   pass), each start's latency in the log, the end-of-run report and
+   (iocp_test, which gives a new thread 20 ms to block, passes), each
+   start's latency in the log, the end-of-run report and
    the state dump.
 4. GUI programs on the canvas (gui_test, taskmgr, explorer); Linux
    programs through the same interpreter. Under way:
