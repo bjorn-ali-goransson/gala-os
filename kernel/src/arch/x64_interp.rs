@@ -206,10 +206,10 @@ pub struct JitWork {
     /// Chains ended by the budget, and at the next block after an IRQ.
     pub budget_exits: u64,
     pub irq_exits: u64,
-    /// `x64jit=diff`: blocks run by the interpreter on a shadow too and
-    /// compared, those that diverged, those not compared (another thread
-    /// in the process, a store log too long, on the aarch64 kernel a read
-    /// of KUSER_SHARED_DATA's clocks: `StoreLog::clock`).
+    /// `x64jit=diff` (`x64wasm=diff` on the web): blocks run by the
+    /// interpreter on a shadow too and compared, those that diverged,
+    /// those not compared (another thread in the process, a store log too
+    /// long, a read of KUSER_SHARED_DATA's clocks: `StoreLog::clock`).
     pub compared: u64,
     pub diverged: u64,
     pub uncompared: u64,

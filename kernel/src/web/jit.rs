@@ -839,7 +839,8 @@ impl Shadow {
     /// The module's result against the shadow's: registers, rip, RFLAGS
     /// (the record converted) and each byte the shadow stored as memory
     /// now holds it. Compared only when the block ran all of it (an exit
-    /// inside it, MEM or INTERP before its end, leaves the shadow ahead).
+    /// inside it, MEM or INTERP before its end, leaves the shadow ahead)
+    /// and read none of KUSER_SHARED_DATA's clocks.
     #[allow(clippy::too_many_arguments)]
     fn check<M: Mirror>(
         &self,
@@ -851,7 +852,11 @@ impl Shadow {
         index: u32,
         work: &mut JitWork,
     ) {
-        if self.log.full || ran != u64::from(self.insns) || code == ctx::exit::MEM {
+        // A block that read KUSER_SHARED_DATA's clocks saw other times
+        // than its shadow did (`StoreLog::clock`): nothing to compare, as
+        // in the aarch64 JIT's diff mode.
+        if self.log.full || self.log.clock || ran != u64::from(self.insns) || code == ctx::exit::MEM
+        {
             work.uncompared += 1;
             return;
         }

@@ -754,7 +754,9 @@ TLB fills, faults, modules dropped by write, mapping change, flush and
 a full cache; the opcodes run most in the interpreter (what to
 translate next); with `x64wasm=diff`, blocks compared, diverged and not
 compared (another thread in the process, an exit inside the block, a
-store log too long). A divergence: `x64wasm: diverged at <rip> in
+store log too long, a read of KUSER_SHARED_DATA's clocks, which the
+kernel moves between the two runs: `StoreLog::clock`, as in the ARM64
+JIT's diff mode). A divergence: `x64wasm: diverged at <rip> in
 <process> (module M block B, N instructions): ...`, both register sets
 and the block's guest bytes. A refused module: `x64wasm: module M (N
 bytes) refused by this Worker: ...` (the Worker's reason). An
