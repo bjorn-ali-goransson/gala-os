@@ -10,7 +10,7 @@
 use core::fmt;
 
 pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
-const IMAGE_FILE_MACHINE_I386: u16 = 0x14c;
+pub const IMAGE_FILE_MACHINE_I386: u16 = 0x14c;
 pub const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
 const PE32_MAGIC: u16 = 0x10b;
 const PE32_PLUS_MAGIC: u16 = 0x20b;

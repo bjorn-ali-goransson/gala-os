@@ -51,11 +51,21 @@ pub struct Stats {
     pub unimplemented: u64,
 }
 
+/// Windows' user code segments: 64-bit code, and 32-bit code
+/// (compatibility mode, a WOW64 thread's).
+pub const CS64: u16 = 0x33;
+pub const CS32: u16 = 0x23;
+
 /// A user-mode x86-64 processor.
 #[derive(Clone, Debug)]
 pub struct Cpu {
     pub gpr: [u64; 16],
     pub rip: u64,
+    /// The code segment: `CS64`, or `CS32` in compatibility mode (32-bit
+    /// code: `decode32`, 32-bit addresses and stack). Only far transfers
+    /// (far CALL, JMP, RET, IRET) and the platform change it. The other
+    /// segments are Windows' flat ones, FS and GS by their bases.
+    pub cs: u16,
     pub flags: Flags,
     pub fs_base: u64,
     pub gs_base: u64,
@@ -74,6 +84,7 @@ impl Default for Cpu {
         Cpu {
             gpr: [0; 16],
             rip: 0,
+            cs: CS64,
             flags: Flags::new(0x202),
             fs_base: 0,
             gs_base: 0,
@@ -91,6 +102,11 @@ impl Default for Cpu {
 pub const FXSAVE_SIZE: usize = 512;
 
 impl Cpu {
+    /// Running 32-bit code (compatibility mode).
+    pub fn compat(&self) -> bool {
+        self.cs == CS32
+    }
+
     pub fn rflags(&self) -> u64 {
         self.flags.get()
     }
@@ -222,7 +238,9 @@ pub enum Exit {
     /// error code (#PF's `cr2` the faulting address).
     Exception { vector: u8, error: u64, cr2: Option<u64> },
     /// The instruction budget is spent (the platform looks at what is
-    /// pending for the thread and calls `run` again).
+    /// pending for the thread and calls `run` again), or a far transfer
+    /// changed `Cpu::cs` (the platform runs the other mode's code as it
+    /// runs that mode: the x64 JIT translates only 64-bit code).
     Budget,
     /// An instruction the interpreter does not implement yet: its bytes
     /// (`len` of them decoded; 0 if it did not decode either), rip at it.

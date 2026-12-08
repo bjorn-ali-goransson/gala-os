@@ -1,9 +1,11 @@
 //! `cargo xtask x64emu-decode-check [file...]`: the interpreter's decoder
 //! (kernel/x64emu) against GNU objdump, instruction by instruction: every
-//! instruction objdump finds in the code sections of gala's own x64
-//! binaries in user/bin (built from this tree; never a Microsoft binary,
-//! CLEAN_ROOM) must decode to the same length. A mismatch prints the
-//! bytes, objdump's reading and the decoder's.
+//! instruction objdump finds in the code sections of gala's own x64 and
+//! x86 binaries in user/bin (built from this tree; never a Microsoft
+//! binary, CLEAN_ROOM) must decode to the same length, an x86 image's in
+//! compatibility mode (`decode32`, the WOW64 code the interpreter runs on
+//! ARM64). A mismatch prints the bytes, objdump's reading and the
+//! decoder's.
 
 use crate::Result;
 use std::path::{Path, PathBuf};
@@ -22,6 +24,7 @@ fn bare_prefix(text: &str) -> bool {
         || matches!(
             t,
             "data16"
+                | "addr16"
                 | "addr32"
                 | "cs"
                 | "ds"
@@ -45,18 +48,25 @@ struct Checked {
     mismatches: Vec<String>,
 }
 
-/// Whether `path` is an x64 PE image (machine 0x8664).
-fn is_x64_pe(path: &Path) -> bool {
-    let Ok(data) = std::fs::read(path) else { return false };
-    let Some(pe) = data.get(0x3c..0x40).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    else {
-        return false;
-    };
-    let pe = pe as usize;
-    data.get(pe..pe + 6).is_some_and(|h| h[..4] == *b"PE\0\0" && h[4..6] == [0x64, 0x86])
+/// Whether `path` is a PE image of x86 code: Some(false) for x64
+/// (machine 0x8664), Some(true) for x86 (0x14c), None for anything else.
+fn x86_pe(path: &Path) -> Option<bool> {
+    let data = std::fs::read(path).ok()?;
+    let pe = data.get(0x3c..0x40).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))? as usize;
+    let h = data.get(pe..pe + 6)?;
+    if h[..4] != *b"PE\0\0" {
+        return None;
+    }
+    match [h[4], h[5]] {
+        [0x64, 0x86] => Some(false),
+        [0x4c, 0x01] => Some(true),
+        _ => None,
+    }
 }
 
 fn check_file(path: &Path) -> Result<Checked> {
+    let m32 = x86_pe(path) == Some(true);
+    let decode = |b: &[u8]| x64emu::decode::decode_in(b, m32);
     let out = Command::new("objdump")
         .args(["-d", "-z", "-w"])
         .arg(path)
@@ -94,7 +104,7 @@ fn check_file(path: &Path) -> Result<Checked> {
             }
             checked.instructions += 1;
             let end = (start + x64emu::decode::MAX_LEN).min(bytes.len());
-            let got = x64emu::decode::decode(&bytes[start..end]);
+            let got = decode(&bytes[start..end]);
             let mut ok = matches!(got, Ok(i) if usize::from(i.len) == len);
             // objdump shows FWAIT and the x87 instruction after it as one
             // (FSTSW for 9B DF E0): two instructions to the processor.
@@ -109,7 +119,7 @@ fn check_file(path: &Path) -> Result<Checked> {
             }
             if !ok && bytes[start] == 0x9b && len > 1 && matches!(got, Ok(i) if i.len == 1) {
                 let end = (start + 1 + x64emu::decode::MAX_LEN).min(bytes.len());
-                ok = matches!(x64emu::decode::decode(&bytes[start + 1..end]),
+                ok = matches!(decode(&bytes[start + 1..end]),
                     Ok(i) if usize::from(i.len) == len - 1);
             }
             if !ok && checked.mismatches.len() < 20 {
@@ -151,7 +161,7 @@ fn check_file(path: &Path) -> Result<Checked> {
     Ok(checked)
 }
 
-/// The x64 PE images in user/bin (or the files named).
+/// The x64 and x86 PE images in user/bin (or the files named).
 fn images(root: &Path, files: &[String]) -> Result<Vec<PathBuf>> {
     if !files.is_empty() {
         return Ok(files.iter().map(PathBuf::from).collect());
@@ -164,7 +174,7 @@ fn images(root: &Path, files: &[String]) -> Result<Vec<PathBuf>> {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| matches!(e, "exe" | "dll" | "drv"));
-        if image && is_x64_pe(&path) {
+        if image && x86_pe(&path).is_some() {
             out.push(path);
         }
     }

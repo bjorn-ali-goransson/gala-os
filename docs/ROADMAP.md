@@ -236,7 +236,7 @@ has a section under "Open items".
 | AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 186 x64 scenarios run on it as ARM64 twins, 18 more as x64 code in the interpreter (`arm_x64_*`, XT); state dumps at a timeout; Linux programs run on aarch64 too (50 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: a real ARM64 machine |
 | VM | Virtual machines on gala | later | wanted, not scheduled (the owner); step 1: QEMU's emulation (TCG) as an ordinary program, a small Linux guest booted inside gala; step 2: gala as the hypervisor (VT-x/AMD-V, ARM's EL2) behind Linux's `/dev/kvm`, then the Windows Hypervisor Platform (`WinHvPlatform.dll`) |
 | WA | gala in a web browser: a WebAssembly backend | in progress | milestones 1 and 3 done (the NT layer and desktop built for WebAssembly, in Node and a browser page; gala's test programs in Node in CI); 2 and 4 under way (the x86-64 interpreter; GUI programs on the canvas, started from the desktop); 5 done on its branch: the page at gala-os.com/try/, live once merged and its bundle published |
-| XT | 64-bit Windows programs on ARM64 | in progress | x64 programs run on the aarch64 kernel in WA's interpreter (18 `arm_x64_*` twins; x64 DLL loading next); then dynamic binary translation of x64 code, then 32-bit x86 (WOW64 on ARM; Office's x86 installer) |
+| XT | 64-bit Windows programs on ARM64 | in progress | x64 programs run on the aarch64 kernel, translated by the x64 JIT or in the interpreter (`arm_x64_*` twins); 32-bit x86 programs run there through WOW64 in the interpreter's 32-bit mode (`arm_wow64_*` twins); next: x87, then 32-bit code translated (Office's x86 installer) |
 | AN | Android applications | planned | binder, ART, SwiftShader graphics; x86_64 images first |
 
 ### Desktop, sessions and remote access
@@ -6724,11 +6724,13 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
      compared).
    - kuser_test: it takes the native machine from its own build.
    - win32_misc_test: IsWow64GuestMachineSupported(x86) is 0 on ARM64
-     gala (x86 code is step 4), 1 on Windows on ARM.
+     gala (kernel32 not yet told that step 4 runs x86 code), 1 on
+     Windows on ARM.
    - iat_trace_test: `imports=` arms no traps in an x64 process.
    - suspend_test: its scenario checks a state dump of a program that
      never ends, and a twin expects the per-process lines of its exit.
-   - The rest of the x86-64 scenarios, not tried yet; WOW64's are step 4.
+   - The rest of the x86-64 scenarios, not tried yet; WOW64's run as
+     step 4's twins.
    An x64 process mapping an ARM64-only DLL is not refused as Windows
    refuses it (ARCHITECTURE "x64 programs on ARM64", limits).
    IsProcessorFeaturePresent in an x64 process on ARM64 answers the x86
@@ -6947,15 +6949,42 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
    recommendation to revisit, for the hottest DLLs and with a crossing
    that stays at EL0, when profiles of real programs past their warm-up
    show the DLLs a large share of the whole; (a) stays the baseline.
-4. 32-bit x86 programs on ARM64 (WOW64 on ARM): the same translator
-   with a 32-bit x86 front end (its encoding, a 32-bit address space,
-   x87 as the main FPU). On x86-64 gala WOW64 enters 32-bit code
+4. 32-bit x86 programs on ARM64 (WOW64 on ARM; ARCHITECTURE "x86
+   programs on ARM64"). On x86-64 gala WOW64 enters 32-bit code
    natively (compatibility mode); ARM64 has no such mode, so only the
-   CPU layer changes: WOW64's NT part (`nt/wow64.rs`, already built for
-   every architecture) and the 32-bit system DLLs (x86 code, translated
-   like the program) stay as they are. The end-to-end target: Office's
+   CPU layer changes: WOW64's NT part, gala's x64 wow64.dll and the
+   32-bit system DLLs stay as they are. The end-to-end target: Office's
    installer, whose `setup.exe` is 32-bit x86 (Microsoft ships that
-   bootstrapper as x86 for ARM64 Windows too).
+   bootstrapper as x86 for ARM64 Windows too). Its steps:
+   1. Done: the interpreter's 32-bit mode (`Cpu::cs`, `decode_in`:
+      x86-32's encoding, 4 GiB wrap, a 32-bit stack, FS on the TEB32,
+      far transfers between CS 0x23 and 0x33), the mode carried
+      through the interpreter's loop, exceptions and parked threads,
+      32-bit code kept out of the JIT; `tests/compat.rs`; the decoder
+      checked against objdump on gala's x86 images. The WOW64 scenarios
+      run as `arm_<name>` twins (`ARM64_WOW64_TWINS`, a ratchet: 32
+      of the 42 `wow64_*` scenarios pass). Left out, by reason:
+      - x87 arithmetic (not in the interpreter yet: an `Unimplemented`
+        exit, #UD): wow64_crt_test, wow64_ucrt_test, wow64_msxml_test,
+        wow64_office_api_test, wow64_uisettings_test, wow64_inno.
+      - Past the 120 s run-time budget, interpreted 32-bit code being
+        about 0.2 M instructions/s under TCG (step 3): wow64_cert_test
+        and wow64_wintrust_test (their certificate and hash work),
+        wow64_schannel_test and wow64_wininet_test (TLS), each still
+        working in 32-bit code at the limit.
+      - Not tried yet: hotswap_wow64, office_install, win32_misc_test.
+   2. x87 in the interpreter, exact (the design in ARCHITECTURE "x86
+      programs on ARM64": 80-bit arithmetic in software under the
+      control word's rounding and precision, the native oracle in
+      `tests/native.rs`), test first: a 32-bit x87 test program whose
+      results are Windows', then the twins above.
+   3. 32-bit code translated by the JIT (the same translator with the
+      32-bit front end: no REX, 4 GiB wrap of every address, esp), the
+      interpreter its oracle (`x64jit=diff`), then x87 on NEON where
+      binary64 reproduces its bits.
+   4. Then: win32_misc_test's IsWow64GuestMachineSupported(x86), 1 on
+      ARM64 now (kernel32's answer still says x64 only), and the WOW64
+      scenarios that install (wow64_inno, office_install).
 
 Open-source translators (FEX-Emu, Box64; MIT) may be read, and anything
 borrowed is recorded in THIRD_PARTY; the clean-room rule is about

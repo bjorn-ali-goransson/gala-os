@@ -29,7 +29,6 @@ use crate::nt::syscalls::{Call, THREAD_SET_CONTEXT, thread_object};
 use crate::nt::thread;
 // The platform's registers and state in x86-64's terms (`host`: the
 // platform's own, or converted from the aarch64 kernel's carrier).
-#[cfg(guest_x64)]
 use host::Gpr;
 #[cfg(guest_x64)]
 use host::SyscallFrame;
@@ -472,7 +471,6 @@ pub(in crate::nt) fn nt_continue(call: &mut Call<'_>) -> NtStatus {
 /// registers and stack zero-extended ("Plan: WOW64"). The thread gets a
 /// 64-bit stack for wow64.dll's code, a TEB32, and starts in wow64.dll,
 /// which enters 32-bit code with those registers.
-#[cfg(guest_x64)]
 pub(in crate::nt) fn create_wow64_thread(
     call: &Call<'_>,
     ctx: &[u8],

@@ -4,6 +4,12 @@
 //! entry's "Operation" and "Flags Affected" (and the AMD APM Vol. 3 where
 //! Intel leaves a result undefined and AMD defines it).
 //!
+//! Compatibility mode (a WOW64 thread's 32-bit code, `Cpu::cs` 0x23):
+//! instructions decoded by `decode32`, addresses, the stack pointer and
+//! rip kept to 32 bits (an address wraps at 4 GiB, as the processor's
+//! linear address does there), the stack 4 bytes a slot; far CALL, JMP,
+//! RET and IRET move between it and 64-bit mode (`far_to`).
+//!
 //! Atomicity: an instruction reads and checks everything that can fault
 //! (loads, then its one store) before it changes a register, so a fault
 //! leaves the processor as it was before the instruction (a REP string
@@ -12,7 +18,7 @@
 use crate::cpu::{
     BP, Bus, Cpu, DB, DE, Exit, GP, MemFault, PF, RAX, RBP, RCX, RDI, RDX, RSI, RSP, UD,
 };
-use crate::decode::{self, ADDRSIZE, DecodeError, Insn, LOCK, MAX_LEN, Map, NONE, RIP, Seg};
+use crate::decode::{self, DecodeError, Insn, LOCK, MAX_LEN, Map, NONE, RIP, Seg};
 use crate::flags::{self, AF, CF, DF, OF, Op, PF as FLAG_PF, SF, TF, ZF, mask, sign};
 
 /// What an executed instruction does to rip.
@@ -52,10 +58,13 @@ pub(crate) fn gp0() -> Exit {
 }
 
 /// Runs instructions from `cpu.rip` until one leaves the interpreter
-/// (a system call, an exception) or `budget` instructions have retired.
+/// (a system call, an exception), `budget` instructions have retired, or
+/// a far transfer changed the mode (`Exit::Budget` then too: the
+/// platform chooses how the other mode's code runs).
 pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u64) -> Exit {
     let mut left = budget;
-    while left > 0 {
+    let mode = cpu.cs;
+    while left > 0 && cpu.cs == mode {
         let trap = cpu.flags.bits & TF != 0;
         match step(cpu, bus) {
             Ok(n) => {
@@ -88,7 +97,7 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u64) -> Exit {
 fn step<B: Bus>(c: &mut Cpu, bus: &mut B) -> R<u64> {
     let mut code = [0u8; MAX_LEN];
     let (n, fetch_fault) = bus.fetch(c.rip, &mut code);
-    let insn = match decode::decode(&code[..n]) {
+    let insn = match decode::decode_in(&code[..n], c.compat()) {
         Ok(i) => i,
         Err(DecodeError::Invalid) => return Err(ud()),
         Err(DecodeError::Truncated(at)) => {
@@ -98,11 +107,14 @@ fn step<B: Bus>(c: &mut Cpu, bus: &mut B) -> R<u64> {
             });
         }
     };
-    let next = c.rip.wrapping_add(u64::from(insn.len));
+    let next = lin(&insn, c.rip.wrapping_add(u64::from(insn.len)));
     let mut iterations = 1;
     match exec(c, bus, &insn, next, &code, &mut iterations)? {
         Step::Next => c.rip = next,
         Step::Jump(t) => {
+            // A far transfer's target is the new mode's (`far_to` keeps
+            // it to 32 bits for compatibility mode).
+            let t = if c.compat() { t & 0xffff_ffff } else { t };
             c.note_branch(t);
             c.rip = t;
         }
@@ -134,8 +146,24 @@ pub(crate) enum Loc {
     Mem(u64),
 }
 
-/// The effective address of `i`'s memory operand (segment base added).
-pub(crate) fn ea(c: &Cpu, i: &Insn, next: u64) -> u64 {
+/// A linear address as `i`'s mode has it: compatibility mode's are 32
+/// bits (an address past 4 GiB wraps, as the processor's does there).
+pub(crate) fn lin(i: &Insn, a: u64) -> u64 {
+    if i.m32 { a & 0xffff_ffff } else { a }
+}
+
+/// An address of `i`'s address size (`Insn::asize`).
+pub(crate) fn amask(i: &Insn) -> u64 {
+    match i.asize() {
+        2 => 0xffff,
+        4 => 0xffff_ffff,
+        _ => u64::MAX,
+    }
+}
+
+/// The effective address of `i`'s memory operand within its segment (the
+/// offset, of the address size), as LEA gives it.
+pub(crate) fn offset(c: &Cpu, i: &Insn, next: u64) -> u64 {
     let Some(m) = i.mem else { return 0 };
     let mut a = (m.disp as i64) as u64;
     if m.base == RIP {
@@ -146,10 +174,20 @@ pub(crate) fn ea(c: &Cpu, i: &Insn, next: u64) -> u64 {
     if m.index != NONE {
         a = a.wrapping_add(c.gpr[usize::from(m.index)].wrapping_mul(u64::from(m.scale)));
     }
-    if m.addr32 {
+    if m.addr16 {
+        a &= 0xffff;
+    } else if m.addr32 {
         a &= 0xffff_ffff;
     }
-    seg_base(c, i).wrapping_add(a)
+    a
+}
+
+/// The linear address of `i`'s memory operand (segment base added).
+pub(crate) fn ea(c: &Cpu, i: &Insn, next: u64) -> u64 {
+    if i.mem.is_none() {
+        return 0;
+    }
+    lin(i, seg_base(c, i).wrapping_add(offset(c, i, next)))
 }
 
 pub(crate) fn seg_base(c: &Cpu, i: &Insn) -> u64 {
@@ -267,17 +305,77 @@ fn check_lock(i: &Insn, lockable: bool) -> R<bool> {
 
 // ---- stack ---------------------------------------------------------------
 
+/// The stack pointer moved by `delta`: rsp, or in compatibility mode esp
+/// (32 bits, wrapping; the register zero-extended as a 32-bit write
+/// leaves it).
+pub(crate) fn sp_plus(c: &Cpu, delta: u64) -> u64 {
+    let sp = c.gpr[RSP].wrapping_add(delta);
+    if c.compat() { sp & 0xffff_ffff } else { sp }
+}
+
 pub(crate) fn push<B: Bus>(c: &mut Cpu, bus: &mut B, size: u8, v: u64) -> R<()> {
-    let sp = c.gpr[RSP].wrapping_sub(u64::from(size));
+    let sp = sp_plus(c, 0u64.wrapping_sub(u64::from(size)));
     store(bus, sp, size, v)?;
     c.gpr[RSP] = sp;
     Ok(())
 }
 
 pub(crate) fn pop<B: Bus>(c: &mut Cpu, bus: &mut B, size: u8) -> R<u64> {
-    let v = load(bus, c.gpr[RSP], size)?;
-    c.gpr[RSP] = c.gpr[RSP].wrapping_add(u64::from(size));
+    let v = load(bus, sp_plus(c, 0), size)?;
+    c.gpr[RSP] = sp_plus(c, u64::from(size));
     Ok(v)
+}
+
+/// A far transfer's new code segment (far CALL, JMP, RET, IRET): 64-bit
+/// user code (0x33) or 32-bit (0x23), the two Windows has; any other is
+/// #GP with the selector (as a non-code or kernel descriptor would be).
+pub(crate) fn far_to(c: &mut Cpu, selector: u64) -> R<()> {
+    let sel = selector & 0xffff;
+    match sel as u16 {
+        crate::cpu::CS64 | crate::cpu::CS32 => {
+            c.cs = sel as u16;
+            Ok(())
+        }
+        _ => Err(fault(GP, sel & 0xfffc)),
+    }
+}
+
+/// A relative branch's target: of the operand size in compatibility mode
+/// (16 bits with 66); 64-bit mode's ignore 66 (rel32, Intel's behaviour).
+fn rel(i: &Insn, next: u64) -> u64 {
+    let t = next.wrapping_add(i.imm);
+    if !i.m32 {
+        t
+    } else if i.pfx & decode::OPSIZE != 0 {
+        t & 0xffff
+    } else {
+        t & 0xffff_ffff
+    }
+}
+
+/// The selector a segment register reads as (MOV r/m, Sreg; PUSH Sreg):
+/// Windows' user selectors (ES, CS, SS, DS, FS, GS), CS the mode's.
+fn selector(c: &Cpu, sreg: u8) -> Option<u64> {
+    Some(match sreg {
+        1 => u64::from(c.cs),
+        4 => 0x53,
+        0 | 2 | 3 | 5 => 0x2b,
+        _ => return None,
+    })
+}
+
+/// Loading segment register `sreg` (MOV Sreg, POP Sreg): the interpreter
+/// keeps no descriptors, so only the selector it already reads as (or a
+/// null one in a data segment register, which 32-bit code may load) is
+/// taken; CS is #UD, anything else #GP with the selector.
+fn load_selector(c: &Cpu, sreg: u8, v: u64) -> R<()> {
+    let v = v & 0xffff;
+    match sreg {
+        1 | 6 | 7 => Err(ud()),
+        2 if v == 0x2b => Ok(()),
+        0 | 3 | 4 | 5 if v == 0 || Some(v) == selector(c, sreg) => Ok(()),
+        _ => Err(fault(GP, v & 0xfffc)),
+    }
 }
 
 // ---- ALU -----------------------------------------------------------------
@@ -489,6 +587,29 @@ fn exec<B: Bus>(
                 }
             }
         }
+        // Compatibility mode: PUSH ES, CS, SS, DS.
+        0x06 | 0x0e | 0x16 | 0x1e => {
+            let v = selector(c, op >> 3).unwrap_or(0);
+            push(c, bus, i.osize64(), v)?;
+        }
+        // POP ES, SS, DS.
+        0x07 | 0x17 | 0x1f => {
+            let size = i.osize64();
+            let v = load(bus, sp_plus(c, 0), size)?;
+            load_selector(c, op >> 3, v)?;
+            c.gpr[RSP] = sp_plus(c, u64::from(size));
+        }
+        // INC/DEC r16/r32 (compatibility mode: 64-bit mode's REX).
+        0x40..=0x4f => {
+            let size = i.osize();
+            let r = op & 7;
+            let a = get_reg(c, r, size, true);
+            let res = if op < 0x48 { a.wrapping_add(1) } else { a.wrapping_sub(1) } & mask(size);
+            set_reg(c, r, size, res, true);
+            let cf = c.flags.cf();
+            let kind = if op < 0x48 { Op::Inc } else { Op::Dec };
+            c.flags.set_carry(kind, size, a, 1, res, cf);
+        }
         0x50..=0x57 => {
             let size = i.osize64();
             let v = c.gpr[usize::from(i.op_reg())];
@@ -499,6 +620,35 @@ fn exec<B: Bus>(
             let v = pop(c, bus, size)?;
             set_reg(c, i.op_reg(), size, v, true);
         }
+        // PUSHA/PUSHAD: eax, ecx, edx, ebx, the original esp, ebp, esi,
+        // edi, as one store (all of it or nothing).
+        0x60 => {
+            let size = i.osize();
+            let n = usize::from(size);
+            let sp = sp_plus(c, 0u64.wrapping_sub(8 * u64::from(size)));
+            let mut b = [0u8; 32];
+            for (k, r) in (0..8).rev().enumerate() {
+                b[k * n..(k + 1) * n].copy_from_slice(&c.gpr[r].to_le_bytes()[..n]);
+            }
+            bus.store(sp, &b[..8 * n]).map_err(pf)?;
+            c.gpr[RSP] = sp;
+        }
+        // POPA/POPAD: the same order back, the saved esp skipped.
+        0x61 => {
+            let size = i.osize();
+            let n = usize::from(size);
+            let mut b = [0u8; 32];
+            bus.load(sp_plus(c, 0), &mut b[..8 * n]).map_err(pf)?;
+            for (k, r) in (0..8).rev().enumerate() {
+                if r != RSP {
+                    let mut w = [0u8; 8];
+                    w[..n].copy_from_slice(&b[k * n..(k + 1) * n]);
+                    set_reg(c, r as u8, size, u64::from_le_bytes(w), true);
+                }
+            }
+            c.gpr[RSP] = sp_plus(c, 8 * u64::from(size));
+        }
+        0x63 if i.m32 => return Err(unimplemented(code, i.len)), // ARPL
         0x63 => {
             // MOVSXD.
             let size = i.osize();
@@ -515,11 +665,12 @@ fn exec<B: Bus>(
         }
         0x70..=0x7f => {
             if c.flags.cond(op & 0xf) {
-                return Ok(Step::Jump(next.wrapping_add(i.imm)));
+                return Ok(Step::Jump(rel(i, next)));
             }
         }
-        0x80 | 0x81 | 0x83 => {
-            let size = if op == 0x80 { 1 } else { i.osize() };
+        // 82: 80's alias in compatibility mode.
+        0x80..=0x83 => {
+            let size = if op & 1 == 0 { 1 } else { i.osize() };
             let loc = rm_loc(c, i, next);
             alu(c, bus, i, i.ext(), loc, size, i.imm)?;
         }
@@ -552,12 +703,7 @@ fn exec<B: Bus>(
         }
         0x8c => {
             // MOV r/m, Sreg: user mode's selectors (es, cs, ss, ds, fs, gs).
-            let sel = match i.ext() {
-                1 => 0x33,
-                4 => 0x53,
-                0 | 2 | 3 | 5 => 0x2b,
-                _ => return Err(ud()),
-            };
+            let Some(sel) = selector(c, i.ext()) else { return Err(ud()) };
             let size = if i.mem.is_some() { 2 } else { i.osize() };
             write(c, bus, i, rm_loc(c, i, next), size, sel)?;
         }
@@ -567,23 +713,48 @@ fn exec<B: Bus>(
                 return Err(ud());
             }
             // LEA: the address without a segment base.
-            let a = ea(c, i, next).wrapping_sub(seg_base(c, i));
+            let a = offset(c, i, next);
             set_reg(c, i.reg(), i.osize(), a, rex);
+        }
+        0x8e => {
+            // MOV Sreg, r/m16.
+            let v = read(c, bus, i, rm_loc(c, i, next), 2)?;
+            load_selector(c, i.ext(), v)?;
         }
         0x8f => {
             if i.ext() != 0 {
                 return Err(ud());
             }
             let size = i.osize64();
-            let v = load(bus, c.gpr[RSP], size)?;
+            let v = load(bus, sp_plus(c, 0), size)?;
             let sp = c.gpr[RSP];
             // The destination's address is computed after RSP moved.
-            c.gpr[RSP] = sp.wrapping_add(u64::from(size));
+            c.gpr[RSP] = sp_plus(c, u64::from(size));
             let loc = rm_loc(c, i, next);
             if let Err(e) = write(c, bus, i, loc, size, v) {
                 c.gpr[RSP] = sp;
                 return Err(e);
             }
+        }
+        // CALL far ptr16:16/32 (compatibility mode): CS, then the return
+        // offset, pushed (as one store).
+        0x9a => {
+            let size = i.osize64();
+            let n = usize::from(size);
+            let sp = sp_plus(c, 0u64.wrapping_sub(2 * u64::from(size)));
+            let mut b = [0u8; 8];
+            b[..n].copy_from_slice(&next.to_le_bytes()[..n]);
+            b[n..2 * n].copy_from_slice(&u64::from(c.cs).to_le_bytes()[..n]);
+            far_check(i.imm >> 32)?;
+            bus.store(sp, &b[..2 * n]).map_err(pf)?;
+            c.gpr[RSP] = sp;
+            far_to(c, i.imm >> 32)?;
+            return Ok(Step::Jump(i.imm & 0xffff_ffff));
+        }
+        // JMP far ptr16:16/32.
+        0xea => {
+            far_to(c, i.imm >> 32)?;
+            return Ok(Step::Jump(i.imm & 0xffff_ffff));
         }
         0x90 if i.rex & 1 == 0 => {
             // NOP, PAUSE (F3 90).
@@ -633,11 +804,8 @@ fn exec<B: Bus>(
         }
         0xa0..=0xa3 => {
             let size = bsize(i);
-            let mut a = i.imm;
-            if i.pfx & ADDRSIZE != 0 {
-                a &= 0xffff_ffff;
-            }
-            let a = seg_base(c, i).wrapping_add(a);
+            // The offset is of the address size (the decoder's).
+            let a = lin(i, seg_base(c, i).wrapping_add(i.imm));
             if op < 0xa2 {
                 let v = load(bus, a, size)?;
                 set_reg(c, RAX as u8, size, v, true);
@@ -671,10 +839,30 @@ fn exec<B: Bus>(
         }
         0xc2 | 0xc3 => {
             let size = i.osize64();
-            let target = load(bus, c.gpr[RSP], size)?;
+            let target = load(bus, sp_plus(c, 0), size)?;
             let pops = if op == 0xc2 { i.imm } else { 0 };
-            c.gpr[RSP] = c.gpr[RSP].wrapping_add(u64::from(size)).wrapping_add(pops);
+            c.gpr[RSP] = sp_plus(c, u64::from(size).wrapping_add(pops));
             return Ok(Step::Jump(target));
+        }
+        // RETF (imm16): the offset, then CS (each of the operand size: 32
+        // bits by default in both modes, 64 with REX.W), then imm16 more
+        // bytes of the stack. gala's wow64.dll leaves 32-bit code so.
+        0xca | 0xcb => {
+            let size = i.osize();
+            let n = usize::from(size);
+            let mut b = [0u8; 16];
+            bus.load(sp_plus(c, 0), &mut b[..2 * n]).map_err(pf)?;
+            let word = |at: usize| {
+                let mut w = [0u8; 8];
+                w[..n].copy_from_slice(&b[at..at + n]);
+                u64::from_le_bytes(w)
+            };
+            let (target, cs) = (word(0), word(n));
+            let pops = if op == 0xca { i.imm } else { 0 };
+            far_check(cs)?;
+            c.gpr[RSP] = sp_plus(c, (2 * u64::from(size)).wrapping_add(pops));
+            far_to(c, cs)?;
+            return Ok(Step::Jump(target & mask(size)));
         }
         0xc6 | 0xc7 => {
             if i.ext() != 0 {
@@ -693,7 +881,7 @@ fn exec<B: Bus>(
             let frame = c.gpr[RSP];
             let mut bp = rbp;
             for _ in 1..level {
-                bp = bp.wrapping_sub(u64::from(size));
+                bp = lin(i, bp.wrapping_sub(u64::from(size)));
                 let v = match load(bus, bp, size) {
                     Ok(v) => v,
                     Err(e) => {
@@ -713,12 +901,13 @@ fn exec<B: Bus>(
                 return Err(e);
             }
             set_reg(c, RBP as u8, size, frame, true);
-            c.gpr[RSP] = c.gpr[RSP].wrapping_sub(i.imm);
+            c.gpr[RSP] = sp_plus(c, 0u64.wrapping_sub(i.imm));
         }
         0xc9 => {
             let size = i.osize64();
-            let v = load(bus, c.gpr[RBP], size)?;
-            c.gpr[RSP] = c.gpr[RBP].wrapping_add(u64::from(size));
+            let bp = lin(i, c.gpr[RBP]);
+            let v = load(bus, bp, size)?;
+            c.gpr[RSP] = lin(i, bp.wrapping_add(u64::from(size)));
             set_reg(c, RBP as u8, size, v, true);
         }
         0xcc => {
@@ -734,35 +923,41 @@ fn exec<B: Bus>(
             // vector in the error code (IDT, EXT=0).
             return Err(fault(GP, ((i.imm & 0xff) << 3) | 2));
         }
+        // IRET in 32-bit code: no far return to another privilege level
+        // or mode is modelled (a WOW64 program has none to make).
+        0xcf if i.m32 => return Err(unimplemented(code, i.len)),
         0xcf => {
-            // IRETQ to 64-bit user mode: rip, cs, rflags, rsp, ss.
+            // IRET in 64-bit mode (IRETQ with REX.W, else IRETD's 4-byte
+            // slots): rip, cs, rflags, rsp, ss, to 64-bit user code or
+            // to 32-bit code (CS 0x23, how wow64.dll enters it).
+            let size = if i.rex_w() { 8 } else { 4 };
             let sp = c.gpr[RSP];
             let mut v = [0u64; 5];
             for (k, slot) in v.iter_mut().enumerate() {
-                *slot = load(bus, sp.wrapping_add(8 * k as u64), 8)?;
+                *slot = load(bus, sp.wrapping_add(u64::from(size) * k as u64), size)?;
             }
-            if v[1] & 0xffff != 0x33 {
-                return Err(fault(GP, v[1] & 0xfffc));
-            }
+            far_check(v[1])?;
             let now = c.flags.get();
             c.flags.put((now & !flags::USER_WRITABLE) | (v[2] & flags::USER_WRITABLE));
             c.gpr[RSP] = v[3];
+            far_to(c, v[1])?;
             return Ok(Step::Jump(v[0]));
         }
         0xd7 => {
-            let a = seg_base(c, i).wrapping_add(c.gpr[RBX_INDEX].wrapping_add(c.gpr[RAX] & 0xff));
+            let off = c.gpr[RBX_INDEX].wrapping_add(c.gpr[RAX] & 0xff) & amask(i);
+            let a = lin(i, seg_base(c, i).wrapping_add(off));
             let v = load(bus, a, 1)?;
             set_reg(c, RAX as u8, 1, v, true);
         }
         0xd8..=0xdf => return crate::x87::exec(c, bus, i, next, code),
         0xe0..=0xe3 => {
-            let a32 = i.pfx & ADDRSIZE != 0;
-            let cm = if a32 { 0xffff_ffff } else { u64::MAX };
+            // The counter is of the address size (rCX, ECX, or CX).
+            let cm = amask(i);
             let taken = if op == 0xe3 {
                 c.gpr[RCX] & cm == 0
             } else {
                 let n = c.gpr[RCX].wrapping_sub(1) & cm;
-                c.gpr[RCX] = n;
+                set_reg(c, RCX as u8, i.asize(), n, true);
                 n != 0
                     && match op {
                         0xe0 => !c.flags.zf(),
@@ -771,14 +966,16 @@ fn exec<B: Bus>(
                     }
             };
             if taken {
-                return Ok(Step::Jump(next.wrapping_add(i.imm)));
+                return Ok(Step::Jump(rel(i, next)));
             }
         }
         0xe8 => {
-            push(c, bus, 8, next)?;
-            return Ok(Step::Jump(next.wrapping_add(i.imm)));
+            // 64-bit mode: 8 bytes whatever 66 says (Intel's behaviour).
+            let size = if i.m32 { i.osize64() } else { 8 };
+            push(c, bus, size, next)?;
+            return Ok(Step::Jump(rel(i, next)));
         }
-        0xe9 | 0xeb => return Ok(Step::Jump(next.wrapping_add(i.imm))),
+        0xe9 | 0xeb => return Ok(Step::Jump(rel(i, next))),
         // IN, OUT, INS, OUTS, HLT, CLI, STI: privileged at IOPL 0.
         0x6c..=0x6f | 0xe4..=0xe7 | 0xec..=0xef | 0xf4 | 0xfa | 0xfb => return Err(gp0()),
         0xf1 => {
@@ -794,7 +991,7 @@ fn exec<B: Bus>(
         0xf9 => put_status(c, CF, CF),
         0xfc => c.flags.bits &= !DF,
         0xfd => c.flags.bits |= DF,
-        0xfe | 0xff => return group45(c, bus, i, next, code),
+        0xfe | 0xff => return group45(c, bus, i, next),
         _ => return Err(unimplemented(code, i.len)),
     }
     Ok(Step::Next)
@@ -903,8 +1100,8 @@ fn group3<B: Bus>(c: &mut Cpu, bus: &mut B, i: &Insn, next: u64) -> R<Step> {
     Ok(Step::Next)
 }
 
-/// FE/FF: INC, DEC, CALL, JMP, PUSH (far forms are not implemented).
-fn group45<B: Bus>(c: &mut Cpu, bus: &mut B, i: &Insn, next: u64, code: &[u8; MAX_LEN]) -> R<Step> {
+/// FE/FF: INC, DEC, CALL, JMP (near and far), PUSH.
+fn group45<B: Bus>(c: &mut Cpu, bus: &mut B, i: &Insn, next: u64) -> R<Step> {
     let ext = i.ext();
     if i.op == 0xfe && ext > 1 {
         return Err(ud());
@@ -923,11 +1120,31 @@ fn group45<B: Bus>(c: &mut Cpu, bus: &mut B, i: &Insn, next: u64, code: &[u8; MA
         }
         2 | 4 => {
             check_lock(i, false)?;
-            let size = 8;
+            let size = if i.m32 { i.osize64() } else { 8 };
             let target = read(c, bus, i, loc, size)?;
             if ext == 2 {
-                push(c, bus, 8, next)?;
+                push(c, bus, size, next)?;
             }
+            return Ok(Step::Jump(target));
+        }
+        // CALL/JMP far m16:16/32/64: the offset, then the selector.
+        3 | 5 => {
+            check_lock(i, false)?;
+            let Loc::Mem(a) = loc else { return Err(ud()) };
+            let size = i.osize();
+            let target = load(bus, a, size)?;
+            let cs = load(bus, lin(i, a.wrapping_add(u64::from(size))), 2)?;
+            far_check(cs)?;
+            if ext == 3 {
+                let n = usize::from(size);
+                let sp = sp_plus(c, 0u64.wrapping_sub(2 * u64::from(size)));
+                let mut b = [0u8; 16];
+                b[..n].copy_from_slice(&next.to_le_bytes()[..n]);
+                b[n..2 * n].copy_from_slice(&u64::from(c.cs).to_le_bytes()[..n]);
+                bus.store(sp, &b[..2 * n]).map_err(pf)?;
+                c.gpr[RSP] = sp;
+            }
+            far_to(c, cs)?;
             return Ok(Step::Jump(target));
         }
         6 => {
@@ -936,7 +1153,6 @@ fn group45<B: Bus>(c: &mut Cpu, bus: &mut B, i: &Insn, next: u64, code: &[u8; MA
             let v = read(c, bus, i, loc, size)?;
             push(c, bus, size, v)?;
         }
-        3 | 5 => return Err(unimplemented(code, i.len)),
         _ => return Err(ud()),
     }
     Ok(Step::Next)
@@ -945,8 +1161,9 @@ fn group45<B: Bus>(c: &mut Cpu, bus: &mut B, i: &Insn, next: u64, code: &[u8; MA
 /// MOVS, CMPS, STOS, LODS, SCAS, with REP/REPE/REPNE.
 fn string<B: Bus>(c: &mut Cpu, bus: &mut B, i: &Insn, iterations: &mut u64) -> R<Step> {
     let size = bsize(i);
-    let a32 = i.pfx & ADDRSIZE != 0;
-    let am = if a32 { 0xffff_ffff } else { u64::MAX };
+    // rSI, rDI and rCX of the address size (ES's base is 0, the source's
+    // segment may be overridden).
+    let am = amask(i);
     let step =
         if c.flags.bits & DF != 0 { 0u64.wrapping_sub(u64::from(size)) } else { u64::from(size) };
     let rep = i.rep != 0;
@@ -960,35 +1177,35 @@ fn string<B: Bus>(c: &mut Cpu, bus: &mut B, i: &Insn, iterations: &mut u64) -> R
             break;
         }
         let rsi = c.gpr[RSI] & am;
-        let rdi = c.gpr[RDI] & am;
+        let rdi = lin(i, c.gpr[RDI] & am);
         match i.op {
             0xa4 | 0xa5 => {
-                let v = load(bus, src_base.wrapping_add(rsi), size)?;
+                let v = load(bus, lin(i, src_base.wrapping_add(rsi)), size)?;
                 store(bus, rdi, size, v)?;
-                c.gpr[RSI] = (rsi.wrapping_add(step)) & am;
-                c.gpr[RDI] = (rdi.wrapping_add(step)) & am;
+                put_index(c, RSI, rsi.wrapping_add(step), am);
+                put_index(c, RDI, rdi.wrapping_add(step), am);
             }
             0xa6 | 0xa7 => {
-                let a = load(bus, src_base.wrapping_add(rsi), size)?;
+                let a = load(bus, lin(i, src_base.wrapping_add(rsi)), size)?;
                 let b = load(bus, rdi, size)?;
                 c.flags.set(Op::Sub, size, a, b, a.wrapping_sub(b));
-                c.gpr[RSI] = (rsi.wrapping_add(step)) & am;
-                c.gpr[RDI] = (rdi.wrapping_add(step)) & am;
+                put_index(c, RSI, rsi.wrapping_add(step), am);
+                put_index(c, RDI, rdi.wrapping_add(step), am);
             }
             0xaa | 0xab => {
                 store(bus, rdi, size, c.gpr[RAX])?;
-                c.gpr[RDI] = (rdi.wrapping_add(step)) & am;
+                put_index(c, RDI, rdi.wrapping_add(step), am);
             }
             0xac | 0xad => {
-                let v = load(bus, src_base.wrapping_add(rsi), size)?;
+                let v = load(bus, lin(i, src_base.wrapping_add(rsi)), size)?;
                 set_reg(c, RAX as u8, size, v, true);
-                c.gpr[RSI] = (rsi.wrapping_add(step)) & am;
+                put_index(c, RSI, rsi.wrapping_add(step), am);
             }
             _ => {
                 let a = c.gpr[RAX] & mask(size);
                 let b = load(bus, rdi, size)?;
                 c.flags.set(Op::Sub, size, a, b, a.wrapping_sub(b));
-                c.gpr[RDI] = (rdi.wrapping_add(step)) & am;
+                put_index(c, RDI, rdi.wrapping_add(step), am);
             }
         }
         done += 1;
@@ -996,7 +1213,7 @@ fn string<B: Bus>(c: &mut Cpu, bus: &mut B, i: &Insn, iterations: &mut u64) -> R
             *iterations = 1;
             return Ok(Step::Next);
         }
-        c.gpr[RCX] = c.gpr[RCX].wrapping_sub(1) & am;
+        put_index(c, RCX, c.gpr[RCX].wrapping_sub(1), am);
         if compares && (c.flags.zf() != (i.rep == 0xf3)) {
             break;
         }
@@ -1007,6 +1224,25 @@ fn string<B: Bus>(c: &mut Cpu, bus: &mut B, i: &Insn, iterations: &mut u64) -> R
     }
     *iterations = done.max(1);
     Ok(Step::Next)
+}
+
+/// A string instruction's index or counter register moved to `v`, of the
+/// address size `am`: a 16-bit one keeps the register's upper bits (a
+/// 32-bit one zero-extends, as any 32-bit write).
+fn put_index(c: &mut Cpu, r: usize, v: u64, am: u64) {
+    c.gpr[r] = if am == 0xffff { (c.gpr[r] & !0xffff) | (v & 0xffff) } else { v & am };
+}
+
+/// The checks of a far transfer to `selector` before anything changes:
+/// RPL 3 and a code segment `far_to` takes (an instruction that faults
+/// leaves no trace).
+fn far_check(selector: u64) -> R<()> {
+    let sel = selector & 0xffff;
+    if sel as u16 == crate::cpu::CS64 || sel as u16 == crate::cpu::CS32 {
+        Ok(())
+    } else {
+        Err(fault(GP, sel & 0xfffc))
+    }
 }
 
 /// The two-byte map's integer and system instructions; SSE goes to `sse`.
@@ -1023,7 +1259,23 @@ fn exec_0f<B: Bus>(
     match op {
         0x05 => {
             check_lock(i, false)?;
+            // Intel's processors have no SYSCALL in compatibility mode.
+            if i.m32 {
+                return Err(ud());
+            }
             return Ok(Step::Syscall);
+        }
+        // PUSH FS, PUSH GS.
+        0xa0 | 0xa8 => {
+            let v = selector(c, (op >> 3) & 7).unwrap_or(0);
+            push(c, bus, i.osize64(), v)?;
+        }
+        // POP FS, POP GS.
+        0xa1 | 0xa9 => {
+            let size = i.osize64();
+            let v = load(bus, sp_plus(c, 0), size)?;
+            load_selector(c, (op >> 3) & 7, v)?;
+            c.gpr[RSP] = sp_plus(c, u64::from(size));
         }
         0x0b | 0xb9 | 0xff => return Err(ud()),
         // PREFETCH*, NOP r/m, ENDBR64 and the other hint space.
@@ -1068,7 +1320,7 @@ fn exec_0f<B: Bus>(
         }
         0x80..=0x8f => {
             if c.flags.cond(op & 0xf) {
-                return Ok(Step::Jump(next.wrapping_add(i.imm)));
+                return Ok(Step::Jump(rel(i, next)));
             }
         }
         0x90..=0x9f => {

@@ -1382,6 +1382,12 @@ pub fn run(
     // filling the table with) the block it goes to.
     let mut from = None;
     while left > 0 {
+        // 32-bit code (a WOW64 thread past a far transfer, which the
+        // interpreter ran): never translated. The run ends for the
+        // interpreter to take it (`x64_interp::run`).
+        if cpu.compat() {
+            return Some(Exit::Budget);
+        }
         // The trap flag: the interpreter traps after each instruction.
         if cpu.rflags() & x64emu::flags::TF != 0 {
             from = None;

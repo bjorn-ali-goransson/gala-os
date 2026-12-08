@@ -20,6 +20,16 @@
 //! context switch saves them, and the NT layer's `xsave`/`xrstor` and a
 //! suspended thread's parked state carry it as they do an ARM64 thread's.
 //!
+//! A WOW64 process (32-bit x86 code) is an x64 process here too: its
+//! 64-bit side, gala's wow64.dll, is x64 code, and its 32-bit code runs in
+//! the interpreter's compatibility mode (ARCHITECTURE "x86 programs on
+//! ARM64"). The thread's code segment stays in the interpreter
+//! (`x64emu::Cpu::cs`) as the processor keeps CS; an exception in 32-bit
+//! code reaches the NT layer with CS 0x23 in its trap frame, and the user
+//! return hook is told so (a thread suspended there is parked as one in
+//! compatibility mode). Its FS base is the TEB32 (`sched::set_teb32`,
+//! `percpu::load_teb32`).
+//!
 //! The interpreter runs with interrupts on, so the tick preempts it as any
 //! kernel code; between budgets (`BUDGET` instructions) it passes through
 //! the user-return hook (APCs, suspension, termination), as an ARM64
@@ -140,11 +150,22 @@ pub fn enter(regs: &UserRegs) -> ! {
 /// The interpreter's way out to the NT layer on the aarch64 kernel.
 struct Metal;
 
-/// Runs the user-return hook on carried registers.
-fn user_return(regs: X64Regs) -> X64Regs {
+/// Runs the user-return hook on carried registers, of 32-bit code when
+/// `compat`.
+fn user_return(regs: X64Regs, compat: bool) -> X64Regs {
     let mut carried = to_carrier(&regs);
-    super::syscall::run_user_return_hook(&mut carried);
+    super::syscall::run_user_return_hook_in(&mut carried, compat);
     from_carrier(&carried)
+}
+
+/// The trap frame's selectors for code of segment `cs`: 32-bit code's
+/// (0x23, its stack 0x2b) or 64-bit user code's.
+fn selectors(cs: u16) -> (u64, u64) {
+    if cs == x64emu::cpu::CS32 {
+        (u64::from(x64_frames::USER32_CS), u64::from(x64_frames::USER_SS))
+    } else {
+        (u64::from(x64_frames::USER_CS), u64::from(x64_frames::USER_SS))
+    }
 }
 
 impl Host for Metal {
@@ -161,14 +182,22 @@ impl Host for Metal {
     }
 
     fn exception(regs: &X64Regs, vector: u64, error: u64, cr2: Option<u64>) -> X64Regs {
-        // 64-bit user code's selectors.
-        let mut tf = X64Trap::from_user(
-            regs,
-            vector,
-            error,
-            u64::from(x64_frames::USER_CS),
-            u64::from(x64_frames::USER_SS),
-        );
+        Self::exception_in(regs, x64emu::cpu::CS64, vector, error, cr2).0
+    }
+
+    /// The NT layer's handler on x86-64's trap frame, with the selectors
+    /// of the code that trapped; it may move the thread to other code
+    /// (wow64.dll's dispatcher for an exception in 32-bit code), whose CS
+    /// the frame then says.
+    fn exception_in(
+        regs: &X64Regs,
+        cs: u16,
+        vector: u64,
+        error: u64,
+        cr2: Option<u64>,
+    ) -> (X64Regs, u16) {
+        let (code, stack) = selectors(cs);
+        let mut tf = X64Trap::from_user(regs, vector, error, code, stack);
         let raw = EXCEPTION_HANDLER.load(Ordering::Acquire);
         if raw == 0 {
             panic!("x64: exception {vector} at rip {:#x} with no handler", regs.ip());
@@ -177,11 +206,21 @@ impl Host for Metal {
         // it stores `ExceptionHandler`s.
         let handler = unsafe { core::mem::transmute::<usize, ExceptionHandler>(raw) };
         handler(&mut tf, cr2);
-        user_return(tf.user_regs())
+        let cs = tf.segments().0 as u16;
+        (user_return(tf.user_regs(), cs == x64emu::cpu::CS32), cs)
     }
 
     fn interrupted(regs: &X64Regs) -> X64Regs {
-        user_return(*regs)
+        user_return(*regs, false)
+    }
+
+    fn interrupted_in(regs: &X64Regs, cs: u16) -> X64Regs {
+        user_return(*regs, cs == x64emu::cpu::CS32)
+    }
+
+    /// The thread's user FS base: a WOW64 thread's TEB32 (`load_teb32`).
+    fn fs_base() -> u64 {
+        super::percpu::user_fs_base()
     }
 
     /// Every budget: the hook looks at what is pending itself (an ARM64

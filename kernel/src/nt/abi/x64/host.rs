@@ -96,7 +96,7 @@ mod imp {
 
     pub fn parked_state(object: &ObjectRef) -> Result<Parked, NtStatus> {
         let p = crate::nt::thread::parked_state(object)?;
-        Ok(Parked { regs: from_carrier(&p.regs), fx: xstate_from_carrier(&p.fx), compat: false })
+        Ok(Parked { regs: from_carrier(&p.regs), fx: xstate_from_carrier(&p.fx), compat: p.compat })
     }
 
     pub fn set_parked_state(

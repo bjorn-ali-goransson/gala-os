@@ -10,7 +10,6 @@
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use super::smp::MAX_CPUS;
-use super::unported;
 use crate::personality::Personality;
 
 struct Block {
@@ -143,7 +142,9 @@ pub fn user_fs_base() -> u64 {
     block().user_fs_base.load(Ordering::Relaxed)
 }
 
-/// No 32-bit code here.
-pub fn load_teb32(_teb32: u32) {
-    unported("percpu::load_teb32")
+/// A WOW64 thread's TEB32 as its FS base: no segment to load here, as its
+/// x86 code runs in the x86-64 interpreter, which takes FS's base from the
+/// thread's user FS base (`arch::aarch64::x64`, `Host::fs_base`).
+pub fn load_teb32(teb32: u32) {
+    set_user_fs_base(u64::from(teb32));
 }

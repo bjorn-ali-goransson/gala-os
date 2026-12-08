@@ -1259,7 +1259,10 @@ pub fn announce_start(process: &Process, rip: u64, command_line: &str) {
     };
     crate::events::note_process(id, command_line);
     set_command_line(process, command_line);
-    let (machine, wow64) = if process.wow64.is_some() {
+    let (machine, wow64) = if process.wow64.is_some() && process.guest != super::abi::Guest::Native
+    {
+        ("x86", ", 32-bit x86 (WOW64) in the interpreter")
+    } else if process.wow64.is_some() {
         ("x86", ", 32-bit x86 (WOW64)")
     } else if process.guest != super::abi::Guest::Native {
         (process.guest.name(), ", x64 in the interpreter")

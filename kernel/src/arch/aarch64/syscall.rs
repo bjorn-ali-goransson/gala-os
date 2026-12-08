@@ -349,6 +349,13 @@ pub fn set_user_return_hook(hook: UserReturnHook) {
 
 /// Runs the user-return hook on `regs`: whether it changed them.
 pub(super) fn run_user_return_hook(regs: &mut UserRegs) -> bool {
+    run_user_return_hook_in(regs, false)
+}
+
+/// `run_user_return_hook` for a thread whose code is 32-bit when `compat`
+/// (an x64 process's WOW64 thread in the interpreter's compatibility mode,
+/// `arch::aarch64::x64`).
+pub(super) fn run_user_return_hook_in(regs: &mut UserRegs, compat: bool) -> bool {
     let raw = USER_RETURN_HOOK.load(Ordering::Acquire);
     if raw == 0 {
         return false;
@@ -356,7 +363,7 @@ pub(super) fn run_user_return_hook(regs: &mut UserRegs) -> bool {
     // SAFETY: only `set_user_return_hook` stores non-zero values, and it
     // stores `UserReturnHook`s.
     let hook = unsafe { core::mem::transmute::<usize, UserReturnHook>(raw) };
-    let changed = hook(regs, false);
+    let changed = hook(regs, compat);
     if crate::sched::CHECK_USER_RETURN.load(Ordering::Relaxed) {
         crate::sched::check_user_return();
     }

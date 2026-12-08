@@ -78,8 +78,33 @@ pub trait Host {
     fn syscall(regs: &UserRegs, number: u64) -> UserRegs;
     /// A processor exception (`cr2`: a page fault's address).
     fn exception(regs: &UserRegs, vector: u64, error: u64, cr2: Option<u64>) -> UserRegs;
+    /// A processor exception in code of segment `cs` (`x64emu::cpu::CS64`,
+    /// or `CS32`: a WOW64 thread's 32-bit code): the registers and the code
+    /// segment the thread goes on with (the NT layer hands an exception in
+    /// 32-bit code to wow64.dll's 64-bit dispatcher). Where the platform
+    /// runs no 32-bit code, `exception`'s.
+    fn exception_in(
+        regs: &UserRegs,
+        cs: u16,
+        vector: u64,
+        error: u64,
+        cr2: Option<u64>,
+    ) -> (UserRegs, u16) {
+        (Self::exception(regs, vector, error, cr2), cs)
+    }
     /// Something asked the thread to pass through the user-return hook.
     fn interrupted(regs: &UserRegs) -> UserRegs;
+    /// `interrupted` in code of segment `cs` (32-bit code: a suspended
+    /// thread is parked as one stopped in compatibility mode).
+    fn interrupted_in(regs: &UserRegs, cs: u16) -> UserRegs {
+        let _ = cs;
+        Self::interrupted(regs)
+    }
+    /// The FS base the thread starts with: a WOW64 thread's TEB32 (32-bit
+    /// code's FS); 0 for a 64-bit one (Windows' x64 code has no use for FS).
+    fn fs_base() -> u64 {
+        0
+    }
     /// Whether the thread is to pass through the hook now (asked since
     /// the last call).
     fn take_interrupt() -> bool;
@@ -1167,8 +1192,15 @@ fn save_regs<H: Host>(cpu: &Cpu) -> UserRegs {
 
 /// Runs the thread's program code from `regs` (its TEB at `gs_base`) in
 /// the interpreter, for ever: the thread ends inside a system call.
+///
+/// A WOW64 thread starts in 64-bit code (wow64.dll), which enters 32-bit
+/// code by a far transfer (`Cpu::cs`, kept here as the processor keeps CS
+/// across the NT layer's work: a system call or exception that changes the
+/// registers leaves the mode, but for an exception the NT layer hands to
+/// 64-bit code). 32-bit code is always interpreted: the JIT translates
+/// 64-bit code only (ARCHITECTURE "x86 programs on ARM64").
 pub fn run<S: GuestSpace, H: Host>(space: &S, regs: &UserRegs, gs_base: u64) -> ! {
-    let mut cpu = Cpu { gs_base, ..Cpu::default() };
+    let mut cpu = Cpu { gs_base, fs_base: H::fs_base(), ..Cpu::default() };
     load_regs::<H>(&mut cpu, regs);
     let mut bus = SpaceBus {
         space,
@@ -1181,18 +1213,27 @@ pub fn run<S: GuestSpace, H: Host>(space: &S, regs: &UserRegs, gs_base: u64) -> 
     // The instruction this thread reported last as unimplemented (a
     // repeat is not warned about again).
     let mut last_gap = 0;
+    // Instructions since the thread last passed through the user-return
+    // hook: a run ended by a far transfer (`Exit::Budget` with the mode
+    // changed) goes on without it unless a budget's worth has run.
+    let mut since_hook = 0;
     loop {
         H::running_at(Some(cpu.rip));
         let started = crate::nt::platform::monotonic_ns();
         let mut jit = JitWork::default();
-        let exit =
-            match space.run_translated(&mut cpu, H::BUDGET, &mut jit, &mut |c, n, log| match log {
+        let mode = cpu.cs;
+        let translated = if cpu.compat() {
+            None
+        } else {
+            space.run_translated(&mut cpu, H::BUDGET, &mut jit, &mut |c, n, log| match log {
                 None => x64emu::run(c, &mut bus, n),
                 Some(log) => x64emu::run(c, &mut ShadowBus { bus: &mut bus, log }, n),
-            }) {
-                Some(exit) => exit,
-                None => x64emu::run(&mut cpu, &mut bus, H::BUDGET),
-            };
+            })
+        };
+        let exit = match translated {
+            Some(exit) => exit,
+            None => x64emu::run(&mut cpu, &mut bus, H::BUDGET),
+        };
         let s = cpu.stats;
         H::account(&Work {
             retired: s.retired - counted.retired,
@@ -1204,25 +1245,44 @@ pub fn run<S: GuestSpace, H: Host>(space: &S, regs: &UserRegs, gs_base: u64) -> 
             tlb_lookups: core::mem::take(&mut bus.lookups),
             jit,
         });
+        since_hook += s.retired - counted.retired + jit.retired;
         counted = s;
+        let cs = cpu.cs;
         let next = match exit {
             Exit::Budget => {
+                if cs != mode && since_hook < H::BUDGET {
+                    continue;
+                }
                 if !H::take_interrupt() {
                     continue;
                 }
-                H::interrupted(&save_regs::<H>(&cpu))
+                H::interrupted_in(&save_regs::<H>(&cpu), cs)
             }
             Exit::Syscall => H::syscall(&save_regs::<H>(&cpu), cpu.gpr[x64emu::cpu::RAX]),
             Exit::Exception { vector, error, cr2 } => {
-                H::exception(&save_regs::<H>(&cpu), u64::from(vector), error, cr2)
+                let (regs, cs) =
+                    H::exception_in(&save_regs::<H>(&cpu), cs, u64::from(vector), error, cr2);
+                set_mode(&mut cpu, cs);
+                regs
             }
             Exit::Unimplemented { bytes, len } => {
                 report_gap(&cpu, &bytes, len, &mut last_gap);
-                H::exception(&save_regs::<H>(&cpu), u64::from(x64emu::cpu::UD), 0, None)
+                let (regs, cs) =
+                    H::exception_in(&save_regs::<H>(&cpu), cs, u64::from(x64emu::cpu::UD), 0, None);
+                set_mode(&mut cpu, cs);
+                regs
             }
         };
+        since_hook = 0;
         load_regs::<H>(&mut cpu, &next);
     }
+}
+
+/// The code segment the NT layer gave the thread after an exception (the
+/// trap frame's CS): 32-bit code (0x23) or 64-bit (anything else, which
+/// the NT layer never sets for user mode).
+fn set_mode(cpu: &mut Cpu, cs: u16) {
+    cpu.cs = if cs == x64emu::cpu::CS32 { x64emu::cpu::CS32 } else { x64emu::cpu::CS64 };
 }
 
 /// The ledger's name of an instruction: `who` ("x64emu", "x64jit") and

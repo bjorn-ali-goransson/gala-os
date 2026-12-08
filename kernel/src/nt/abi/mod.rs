@@ -69,9 +69,15 @@ pub enum Guest {
 impl Guest {
     /// The ABI an image of PE machine `machine` runs under here (an image
     /// this kernel does not run at all is refused before: `runs_machine`).
+    /// On the aarch64 kernel an x86 (WOW64) process's is x64's too: the
+    /// kernel only ever sees its 64-bit side, wow64.dll, whose 32-bit
+    /// code the interpreter runs as well (ARCHITECTURE "x86 programs on
+    /// ARM64").
     pub fn of_machine(machine: u16) -> Guest {
         #[cfg(emulates_x64)]
-        if machine == crate::nt::pe::IMAGE_FILE_MACHINE_AMD64 {
+        if machine == crate::nt::pe::IMAGE_FILE_MACHINE_AMD64
+            || machine == crate::nt::pe::IMAGE_FILE_MACHINE_I386
+        {
             return Guest::X64;
         }
         let _ = machine;
@@ -104,7 +110,6 @@ use arm64 as native;
 #[cfg(emulates_x64)]
 mod x64;
 
-pub(in crate::nt) use native::create_wow64_thread;
 pub use native::{processor, write_kuser_processor};
 
 use crate::nt::crashreport::Note;
@@ -130,6 +135,20 @@ macro_rules! by_guest {
     };
 }
 
+/// NtCreateThread in a WOW64 process (whose ABI is x64's on the aarch64
+/// kernel: `Guest::of_machine`).
+pub(in crate::nt) fn create_wow64_thread(
+    call: &Call<'_>,
+    ctx: &[u8],
+    stack: (u64, u64, u64),
+    suspended: bool,
+) -> Result<crate::nt::object::ObjectRef, NtStatus> {
+    by_guest!(
+        call.process.guest,
+        native::create_wow64_thread(call, ctx, stack, suspended),
+        x64::create_wow64_thread(call, ctx, stack, suspended)
+    )
+}
 /// Where system call argument `i` of the call in `frame` is, for a
 /// process of `guest`.
 pub fn syscall_arg(guest: Guest, frame: &SyscallFrame, i: usize) -> ArgSlot {

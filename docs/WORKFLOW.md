@@ -270,7 +270,7 @@ alone prints the usage.
 | `serve <scenario> [port]` | boot a network scenario and keep it running ("Serving to a browser", "SSH into a running gala") |
 | `um-test` | the program scenarios that `runs_in_um`, in gala-um |
 | `um-test --interp [filter]` | the same programs with their code interpreted (`um --interp`): the ratchet `INTERP_PROGRAMS`, or what the filter names |
-| `x64emu-decode-check [file...]` | the x86-64 interpreter's decoder against objdump on every instruction of gala's own x64 binaries in user/bin ("The x86-64 interpreter") |
+| `x64emu-decode-check [file...]` | the x86-64 interpreter's decoder against objdump on every instruction of gala's own x64 and x86 binaries in user/bin ("The x86-64 interpreter") |
 | `wasm`, `wasm-test [filter]`, `wasm-serve [--port N] [--run=<program>.exe] [--check]`, `wasm-page <dir>` | gala in WebAssembly: build the module, run its scenarios in Node, serve the page to a browser (`--run=`: with those programs' bundle; `--check`: in Playwright's Chromium), write the page bundle the website publishes ("gala in WebAssembly", "The website") |
 | `fault-test [filter] [--sweep[=frame\|net_tx]]` | gala-um under injected failures ("Fault injection") |
 | `sim-test [filter] [--seeds N] [--seed S] [--all]` | gala-um's deterministic simulation ("Deterministic simulation") |
@@ -1635,8 +1635,8 @@ milestone 2). Its checks, all in `cargo xtask test`:
   processor's results written in; a case added there passes natively
   before it is expected of the interpreter.
 - `cargo xtask x64emu-decode-check [file...]`: every instruction GNU
-  objdump finds in gala's own x64 binaries in user/bin must decode to
-  objdump's length (about 8 s). Never point it at a Microsoft binary
+  objdump finds in gala's own x64 binaries in user/bin, and its x86
+  ones (decoded in 32-bit mode), must decode to objdump's length. Never point it at a Microsoft binary
   (CLEAN_ROOM). A mismatch prints the bytes and both readings;
   objdump's own quirks (a prefix it shows as an instruction of its own,
   FWAIT merged with the next x87 instruction, VIA's PadLock) are
@@ -2685,6 +2685,14 @@ its program through LdrInitializeThunk (`arm_startup_test`).
   time: fpu_test), and one named in `ARM64_X64_DIFF_TWINS` a third, `arm_x64_diff_<name>`. `plan_vms` never batches such an image
   with another kind (`machine_of`). A ratchet: a scenario is added as it
   passes, and one left out for a reason says so beside the list.
+- A WOW64 scenario runs its 32-bit program on the aarch64 kernel (the
+  interpreter's 32-bit mode, ARCHITECTURE "x86 programs on ARM64") by
+  naming it in `ARM64_WOW64_TWINS`: its twin `arm_<name>` (the scenario
+  names already start with `wow64_`) is an x64 twin's image
+  (`x64_twin_base`): the x86 program as it is, wow64.dll moved to
+  `Windows/SysX8664` as every System32 DLL, the 32-bit DLLs in
+  `Windows/SysWOW64` where the scenario puts them, and the `x64emu:`
+  line expected besides the scenario's own.
 - The per-name lists (NET_SCENARIOS, HOST_PAGE_SCENARIOS, SSH_PORT_22,
   SLOW_SCENARIOS' run-time budget, `onecpu_*`'s single CPU) look a twin
   up by its x64 scenario (`twin_base`); a new list keyed by scenario
@@ -2693,7 +2701,7 @@ its program through LdrInitializeThunk (`arm_startup_test`).
 - A test's expectations stay real Windows': where ARM64 Windows answers
   differently (the native machine 0xaa64, PROCESSOR_ARCHITECTURE_ARM64,
   CONTEXT's offsets), the test picks by `cfg!(target_arch)`. What gala
-  cannot do on ARM64 (x86 code: WOW64, straddle_test's x86 instructions)
+  cannot do on ARM64 natively (x86 code: WOW64, straddle_test's x86 instructions)
   is x64's part of the test, or the scenario is left out of ARM64_TWINS
   with the reason beside the list.
 - `build_arm64_programs` builds USER_DLLS (but NOT_ARM64_DLLS) and

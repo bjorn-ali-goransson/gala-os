@@ -6906,12 +6906,13 @@ fn twin_base(name: &str) -> Option<&'static str> {
 /// - kuser_test: it takes the native machine from its own build
 ///   (0x8664 in an x64 one), where Windows on ARM reports 0xaa64.
 /// - win32_misc_test: IsWow64GuestMachineSupported(x86) is 0 on ARM64
-///   gala (x86 code is XT step 4), 1 on Windows on ARM.
+///   gala (kernel32's answer predates XT step 4), 1 on Windows on ARM.
 /// - iat_trace_test: `imports=` arms no traps in an x64 process.
 /// - suspend_test: its scenario reads a state dump of a program that
 ///   never ends, and a twin expects the lines a process's exit prints.
-/// - the WOW64 scenarios (x86 code: ROADMAP XT step 4), and the rest of
-///   the x64 scenarios, not tried yet.
+/// - the WOW64 scenarios: their programs are x86 code, run as WOW64
+///   twins `arm_<name>` (ARM64_WOW64_TWINS).
+/// - the rest of the x64 scenarios, not tried yet.
 ///
 /// isa_test is here although its x64 scenario fails under TCG (a named
 /// defect: TCG's SSE NaN choice): the twin's SSE is the interpreter's own
@@ -6993,6 +6994,62 @@ const ARM64_X64_TWINS: &[&str] = &[
     "pipe_test",
     // Translated only (`ARM64_X64_JIT_ONLY`).
     "fpu_test",
+];
+
+/// WOW64 scenarios whose 32-bit x86 programs also run on the aarch64
+/// kernel, as `arm_<name>` (ROADMAP XT step 4, ARCHITECTURE "x86 programs
+/// on ARM64"): the 32-bit code in the kernel's x86-64 interpreter in its
+/// 32-bit mode, WOW64's 64-bit side (gala's wow64.dll, from
+/// `Windows/SysX8664` as every x64 DLL there) translated or interpreted
+/// as any x64 code. The same command line, expected lines and files as
+/// the x86-64 scenario, with the interpreter's per-process line
+/// (`x64emu: <program> (pid ...`); an x64-on-ARM64 image otherwise
+/// (`x64_twin_base`).
+///
+/// A ratchet: each passes; one that stops passing is a regression. Not
+/// (yet) here, by reason:
+/// - x87 arithmetic, not in the interpreter yet (an unimplemented
+///   instruction, #UD): wow64_crt_test, wow64_ucrt_test, wow64_msxml_test,
+///   wow64_office_api_test, wow64_uisettings_test, wow64_inno.
+/// - past the 120 s run-time budget, 32-bit code being interpreted only
+///   (about 0.2 M instructions/s under TCG): wow64_cert_test and
+///   wow64_wintrust_test (certificate and hash work), wow64_schannel_test
+///   and wow64_wininet_test (TLS).
+/// - the WOW64 scenarios not named `wow64_*` (hotswap_wow64,
+///   office_install, win32_misc_test), not tried yet.
+const ARM64_WOW64_TWINS: &[&str] = &[
+    "wow64_test",
+    "wow64_thread_test",
+    "wow64_import_test",
+    "wow64_seh_test",
+    "wow64_seh_crash",
+    "wow64_crash",
+    "wow64_fs_test",
+    "wow64_k32_test",
+    "wow64_c_test",
+    "wow64_adv_test",
+    "wow64_actctx_test",
+    "wow64_regnotify_test",
+    "wow64_hardlink_test",
+    "wow64_threadpool_test",
+    "wow64_knownfolder_test",
+    "wow64_combase_test",
+    "wow64_credman_test",
+    "wow64_runas_test",
+    "wow64_office_k32_test",
+    "wow64_setupcab_test",
+    "wow64_rstrtmgr_test",
+    "wow64_msi_test",
+    "wow64_webservices_test",
+    "wow64_svc_test",
+    "wow64_svcrun_test",
+    "wow64_shlwapi_test",
+    "wow64_waitidle_test",
+    "wow64_sock_test",
+    "wow64_gui_test",
+    "wow64_gdiplus_test",
+    "wow64_tray_test",
+    "wow64_winhttp_cb_test",
 ];
 
 /// x64 twins with no `arm_x64_interp_<name>`: the interpreter alone is
@@ -7082,7 +7139,8 @@ const X64_ON_ARM64_SYSTEM_DIR: &str = "Windows/SysX8664";
 
 /// The x64 scenario an x64-on-ARM64 twin `arm_x64_<name>` is of.
 /// The same for its interpreter's twin `arm_x64_interp_<name>` and its
-/// diff twin `arm_x64_diff_<name>`.
+/// diff twin `arm_x64_diff_<name>`, and the WOW64 scenario a WOW64 twin
+/// `arm_<name>` is of (ARM64_WOW64_TWINS).
 fn x64_twin_base(name: &str) -> Option<&'static str> {
     if let Some(base) = name.strip_prefix("arm_x64_interp_") {
         return ARM64_X64_TWINS
@@ -7093,8 +7151,12 @@ fn x64_twin_base(name: &str) -> Option<&'static str> {
     if let Some(base) = name.strip_prefix("arm_x64_diff_") {
         return ARM64_X64_DIFF_TWINS.iter().copied().find(|t| *t == base);
     }
-    let base = name.strip_prefix("arm_x64_")?;
-    ARM64_X64_TWINS.iter().copied().find(|t| *t == base)
+    if let Some(base) = name.strip_prefix("arm_x64_") {
+        return ARM64_X64_TWINS.iter().copied().find(|t| *t == base);
+    }
+    // A WOW64 twin's image is an x64-on-ARM64 one too.
+    let base = name.strip_prefix("arm_")?;
+    ARM64_WOW64_TWINS.iter().copied().find(|t| *t == base)
 }
 
 /// Whether scenario `name` runs on the aarch64 kernel.
@@ -7113,6 +7175,11 @@ fn image_scenario(name: &str) -> &str {
 /// kernel restores (handover negotiation: x86-64's XCR0 bits x87, SSE,
 /// AVX and AVX-512's; aarch64's FP/SIMD).
 const TWIN_MACHINE_FACTS: &[(&str, &str)] = &[("extended state 0xe7", "extended state 0x1")];
+
+/// A WOW64 process's machine in its start line, which a WOW64 twin's
+/// kernel follows with ` in the interpreter` (`nt::process::announce_start`;
+/// not in a crash report, `nt::crashreport`).
+const WOW64_MACHINE: &str = "32-bit x86 (WOW64)";
 
 /// Expected lines that are x86-64's machine alone, which a twin does not
 /// expect: the event stream through the virtio console (aarch64 writes
@@ -7173,6 +7240,32 @@ fn scenarios() -> &'static [Scenario] {
             let name: &'static str = Box::leak(format!("arm_x64_{twin}").into_boxed_str());
             all.push(Scenario { name, expect: Vec::leak(expect), ..*base });
         }
+        for twin in ARM64_WOW64_TWINS {
+            let Some(base) = BASE_SCENARIOS.iter().find(|s| s.name == *twin) else {
+                panic!("ARM64_WOW64_TWINS names {twin}, which is no scenario");
+            };
+            // Its expected lines, the start line's machine as the aarch64
+            // kernel says it (`32-bit x86 (WOW64) in the interpreter`; a
+            // crash report's says the machine alone).
+            let mut expect: Vec<&'static str> = base
+                .expect
+                .iter()
+                .filter(|line| !TWIN_X64_ONLY.contains(line))
+                .map(|&line| {
+                    if line.contains(WOW64_MACHINE) && !line.starts_with("crash report:") {
+                        let arm = format!("{WOW64_MACHINE} in the interpreter");
+                        Box::leak(line.replace(WOW64_MACHINE, &arm).into_boxed_str())
+                    } else {
+                        line
+                    }
+                })
+                .collect();
+            for program in run_programs(base.cmdline) {
+                expect.push(Box::leak(format!("x64emu: {program}.exe (pid ").into_boxed_str()));
+            }
+            let name: &'static str = Box::leak(format!("arm_{twin}").into_boxed_str());
+            all.push(Scenario { name, expect: Vec::leak(expect), ..*base });
+        }
         for twin in ARM64_X64_DIFF_TWINS {
             let Some(base) = all.iter().find(|s| s.name == format!("arm_x64_interp_{twin}")) else {
                 panic!("ARM64_X64_DIFF_TWINS names {twin}, which is not in ARM64_X64_TWINS");
@@ -7214,7 +7307,8 @@ fn x64_twin_programs() -> &'static [&'static str] {
         let mut all: Vec<&'static str> = Vec::new();
         for s in scenarios().iter().filter(|s| x64_twin_base(s.name).is_some()) {
             for program in run_programs(s.cmdline) {
-                if let Some(p) = USER_PROGRAMS.iter().copied().find(|p| *p == program)
+                if let Some(p) =
+                    USER_PROGRAMS.iter().chain(USER_PROGRAMS_X86).copied().find(|p| *p == program)
                     && !all.contains(&p)
                 {
                     all.push(p);

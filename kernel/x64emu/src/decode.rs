@@ -1,11 +1,22 @@
-//! The instruction decoder: 64-bit mode's encoding from the Intel SDM
+//! The instruction decoder: 64-bit mode's encoding and compatibility
+//! mode's (32-bit code, a WOW64 thread's: `decode32`) from the Intel SDM
 //! Volume 2 (chapter 2, "Instruction Format", and Appendix A, the opcode
 //! maps) and the AMD64 APM Volume 3. It finds an instruction's length and
 //! its parts (prefixes, REX, opcode map and byte, ModRM, SIB, displacement,
 //! immediates); what each instruction does is `exec`'s.
 //!
-//! The lengths are checked against GNU objdump over gala's own x64
-//! binaries (`cargo xtask x64emu-decode-check`), never Microsoft's.
+//! What compatibility mode changes (SDM Vol. 1 3.6 and Vol. 2 2.2.1, the
+//! one-byte map's i64/o64 marks): no REX (40-4F are INC and DEC), the
+//! default address size 32 (67 makes it 16, with the 16-bit ModRM forms
+//! of SDM Vol. 2 table 2-1), mod 00 rm 101 an absolute disp32 rather than
+//! RIP-relative, PUSH/POP/CALL/RET 32 bits wide, the opcodes 64-bit mode
+//! made invalid valid again (PUSH/POP of segment registers, PUSHA/POPA,
+//! the BCD adjustments, BOUND, ARPL, far CALL/JMP with an immediate
+//! pointer, INTO), and C4/C5/62 a VEX or EVEX prefix only when the next
+//! byte's top two bits are set (LES, LDS and BOUND otherwise).
+//!
+//! The lengths are checked against GNU objdump over gala's own x64 and
+//! x86 binaries (`cargo xtask x64emu-decode-check`), never Microsoft's.
 
 /// The opcode map an instruction's opcode byte belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,8 +62,12 @@ pub struct Mem {
     pub index: u8,
     pub scale: u8,
     pub disp: i32,
-    /// 67: the address is truncated to 32 bits.
+    /// 67 in 64-bit mode, or compatibility mode's default: the address
+    /// is truncated to 32 bits.
     pub addr32: bool,
+    /// 67 in compatibility mode: 16-bit addressing (`base` and `index`
+    /// from SDM Vol. 2 table 2-1, the address truncated to 16 bits).
+    pub addr16: bool,
 }
 
 /// One decoded instruction.
@@ -75,6 +90,8 @@ pub struct Insn {
     pub imm: u64,
     /// ENTER's second immediate (the nesting level).
     pub imm2: u8,
+    /// Decoded as compatibility mode's (32-bit code, `decode32`).
+    pub m32: bool,
 }
 
 impl Insn {
@@ -109,9 +126,25 @@ impl Insn {
         }
     }
     /// Operand size of instructions that default to 64 bits (push, pop,
-    /// near branches): 66 makes them 16.
+    /// near branches): 66 makes them 16. In compatibility mode they are
+    /// 32 bits (16 with 66).
     pub fn osize64(&self) -> u8 {
-        if self.pfx & OPSIZE != 0 && !self.rex_w() { 2 } else { 8 }
+        if self.pfx & OPSIZE != 0 && !self.rex_w() {
+            2
+        } else if self.m32 {
+            4
+        } else {
+            8
+        }
+    }
+    /// The address size in bytes: 8, or 4 with 67; in compatibility mode
+    /// 4, or 2 with 67.
+    pub fn asize(&self) -> u8 {
+        match (self.m32, self.pfx & ADDRSIZE != 0) {
+            (false, false) => 8,
+            (false, true) | (true, false) => 4,
+            (true, true) => 2,
+        }
     }
 }
 
@@ -171,6 +204,9 @@ enum Imm {
     Moffs,
     /// ENTER: 16 + 8.
     Enter,
+    /// A far pointer (compatibility mode's far CALL/JMP): an offset of
+    /// the operand size, then a 16-bit selector.
+    Ptr,
 }
 
 /// One-byte map: (has ModRM, immediate), or None if invalid in 64-bit
@@ -233,6 +269,31 @@ fn primary(op: u8) -> Option<(bool, Imm)> {
     })
 }
 
+/// One-byte map in compatibility mode: 64-bit mode's, with the opcodes
+/// it made invalid (or REX) valid again.
+fn primary32(op: u8) -> Option<(bool, Imm)> {
+    use Imm::*;
+    Some(match op {
+        // PUSH/POP ES, CS, SS, DS; DAA, DAS, AAA, AAS.
+        0x06 | 0x07 | 0x0e | 0x16 | 0x17 | 0x1e | 0x1f | 0x27 | 0x2f | 0x37 | 0x3f => (false, None),
+        // INC/DEC r32.
+        0x40..=0x4f => (false, None),
+        // PUSHA, POPA.
+        0x60 | 0x61 => (false, None),
+        // BOUND, ARPL (62 as EVEX is the caller's).
+        0x62 | 0x63 => (true, None),
+        0x82 => (true, B),
+        // CALL far, JMP far ptr16:16/32.
+        0x9a | 0xea => (false, Ptr),
+        // LES, LDS (as VEX: the caller's).
+        0xc4 | 0xc5 => (true, None),
+        0xce => (false, None),
+        // AAM, AAD.
+        0xd4 | 0xd5 => (false, B),
+        _ => return primary(op),
+    })
+}
+
 /// Two-byte map (0F xx): (has ModRM, immediate), or None if invalid.
 fn map0f(op: u8) -> Option<(bool, Imm)> {
     use Imm::*;
@@ -273,9 +334,20 @@ fn vex_map1_imm(op: u8) -> bool {
     matches!(op, 0x70..=0x73 | 0xc2 | 0xc4..=0xc6)
 }
 
-/// Decodes the instruction at the start of `bytes` (at most `MAX_LEN` of
-/// them are looked at).
+/// Decodes the 64-bit mode instruction at the start of `bytes` (at most
+/// `MAX_LEN` of them are looked at).
 pub fn decode(bytes: &[u8]) -> Result<Insn, DecodeError> {
+    decode_in(bytes, false)
+}
+
+/// Decodes the compatibility mode (32-bit) instruction at the start of
+/// `bytes`.
+pub fn decode32(bytes: &[u8]) -> Result<Insn, DecodeError> {
+    decode_in(bytes, true)
+}
+
+/// Decodes in compatibility mode when `m32`, else in 64-bit mode.
+pub fn decode_in(bytes: &[u8], m32: bool) -> Result<Insn, DecodeError> {
     let mut r = Reader { b: bytes, at: 0 };
     let mut insn = Insn {
         len: 0,
@@ -290,6 +362,7 @@ pub fn decode(bytes: &[u8]) -> Result<Insn, DecodeError> {
         mem: None,
         imm: 0,
         imm2: 0,
+        m32,
     };
     // Legacy prefixes and REX: a REX counts only right before the opcode
     // (one followed by another prefix is ignored, SDM 2.2.1).
@@ -303,7 +376,7 @@ pub fn decode(bytes: &[u8]) -> Result<Insn, DecodeError> {
             0x26 | 0x2e | 0x36 | 0x3e => insn.seg = Seg::None,
             0x64 => insn.seg = Seg::Fs,
             0x65 => insn.seg = Seg::Gs,
-            0x40..=0x4f => {
+            0x40..=0x4f if !m32 => {
                 insn.rex = b;
                 continue;
             }
@@ -332,7 +405,10 @@ pub fn decode(bytes: &[u8]) -> Result<Insn, DecodeError> {
                 }
             }
         }
-        0xc4 | 0xc5 | 0x62 => {
+        // In compatibility mode they are LES, LDS and BOUND unless the
+        // next byte's top two bits are set (a ModRM with mod 11, which
+        // those cannot take).
+        0xc4 | 0xc5 | 0x62 if !m32 || r.b.get(r.at).is_some_and(|&m| m >> 6 == 3) => {
             // VEX (C4: three bytes, C5: two) and EVEX (62: four) are
             // always that in 64-bit mode.
             if insn.rex != 0 || insn.rep != 0 || insn.pfx & (OPSIZE | LOCK) != 0 {
@@ -387,7 +463,7 @@ pub fn decode(bytes: &[u8]) -> Result<Insn, DecodeError> {
         }
         _ => {
             insn.op = op;
-            primary(op).ok_or(DecodeError::Invalid)?
+            if m32 { primary32(op) } else { primary(op) }.ok_or(DecodeError::Invalid)?
         }
     };
     if has_modrm {
@@ -396,11 +472,13 @@ pub fn decode(bytes: &[u8]) -> Result<Insn, DecodeError> {
         insn.modrm = modrm;
         let md = modrm >> 6;
         let rm = modrm & 7;
-        if md != 3 {
-            let addr32 = insn.pfx & ADDRSIZE != 0;
+        if md != 3 && m32 && insn.pfx & ADDRSIZE != 0 {
+            insn.mem = Some(modrm16(&mut r, md, rm)?);
+        } else if md != 3 {
+            let addr32 = m32 || insn.pfx & ADDRSIZE != 0;
             let rex_b = (insn.rex & 1) << 3;
             let rex_x = (insn.rex & 2) << 2;
-            let mut mem = Mem { base: NONE, index: NONE, scale: 1, disp: 0, addr32 };
+            let mut mem = Mem { base: NONE, index: NONE, scale: 1, disp: 0, addr32, addr16: false };
             let disp_len;
             if rm == 4 {
                 let sib = r.byte()?;
@@ -417,7 +495,11 @@ pub fn decode(bytes: &[u8]) -> Result<Insn, DecodeError> {
                     disp_len = [0, 1, 4][md as usize];
                 }
             } else if rm == 5 && md == 0 {
-                mem.base = RIP;
+                // RIP-relative in 64-bit mode, an absolute disp32 in
+                // compatibility mode.
+                if !m32 {
+                    mem.base = RIP;
+                }
                 disp_len = 4;
             } else {
                 mem.base = rm | rex_b;
@@ -434,26 +516,66 @@ pub fn decode(bytes: &[u8]) -> Result<Insn, DecodeError> {
         // (C6 F8 ib) as C6 /0.
     }
     let osize = insn.osize();
-    let branch = insn.map == Map::Primary && matches!(insn.op, 0xe8 | 0xe9)
-        || insn.map == Map::M0F && (0x80..=0x8f).contains(&insn.op);
+    // Near branches ignore 66 in 64-bit mode on Intel processors (rel32
+    // always), which is also what objdump decodes; compatibility mode's
+    // take a rel16 with it.
+    let branch = !m32
+        && (insn.map == Map::Primary && matches!(insn.op, 0xe8 | 0xe9)
+            || insn.map == Map::M0F && (0x80..=0x8f).contains(&insn.op));
     insn.imm = match imm {
         Imm::None => 0,
         Imm::B => r.signed(1)?,
         Imm::W => r.signed(2)? & 0xffff,
-        // Near branches ignore 66 in 64-bit mode on Intel processors
-        // (rel32 always), which is also what objdump decodes.
         Imm::Z if osize == 2 && !branch => r.signed(2)?,
         Imm::Z => r.signed(4)?,
         Imm::V => r.signed(osize as usize)?,
-        Imm::Moffs => r.signed(if insn.pfx & ADDRSIZE != 0 { 4 } else { 8 })?,
+        Imm::Moffs => r.signed(usize::from(insn.asize()))? & mask_of(insn.asize()),
         Imm::Enter => {
             let size = r.signed(2)? & 0xffff;
             insn.imm2 = r.byte()?;
             size
         }
+        Imm::Ptr => {
+            let offset = r.signed(usize::from(osize))? & mask_of(osize);
+            offset | (r.signed(2)? & 0xffff) << 32
+        }
     };
     insn.len = r.at as u8;
     Ok(insn)
+}
+
+/// All ones in `size` bytes.
+fn mask_of(size: u8) -> u64 {
+    if size >= 8 { u64::MAX } else { (1 << (8 * u32::from(size))) - 1 }
+}
+
+/// A 16-bit addressing ModRM's memory operand (SDM Vol. 2 table 2-1):
+/// BX+SI, BX+DI, BP+SI, BP+DI, SI, DI, BP (a disp16 alone with mod 00),
+/// BX; then no displacement, a disp8 or a disp16.
+fn modrm16(r: &mut Reader<'_>, md: u8, rm: u8) -> Result<Mem, DecodeError> {
+    const BX: u8 = 3;
+    const BP: u8 = 5;
+    const SI: u8 = 6;
+    const DI: u8 = 7;
+    let (base, index) = match rm {
+        0 => (BX, SI),
+        1 => (BX, DI),
+        2 => (BP, SI),
+        3 => (BP, DI),
+        4 => (SI, NONE),
+        5 => (DI, NONE),
+        6 if md == 0 => (NONE, NONE),
+        6 => (BP, NONE),
+        _ => (BX, NONE),
+    };
+    let disp_len = match md {
+        0 if rm == 6 => 2,
+        0 => 0,
+        1 => 1,
+        _ => 2,
+    };
+    let disp = r.signed(disp_len)? as i32;
+    Ok(Mem { base, index, scale: 1, disp, addr32: false, addr16: true })
 }
 
 #[cfg(test)]
@@ -499,7 +621,10 @@ mod tests {
         // mov r9, [rbx + r12*8 + 0x10]
         let i = decode(&[0x4e, 0x8b, 0x4c, 0xe3, 0x10]).unwrap();
         assert_eq!(i.reg(), 9);
-        assert_eq!(i.mem, Some(Mem { base: 3, index: 12, scale: 8, disp: 0x10, addr32: false }));
+        assert_eq!(
+            i.mem,
+            Some(Mem { base: 3, index: 12, scale: 8, disp: 0x10, addr32: false, addr16: false })
+        );
         // gs:[0x30]
         let i = decode(&[0x65, 0x48, 0x8b, 0x04, 0x25, 0x30, 0, 0, 0]).unwrap();
         assert_eq!(i.seg, Seg::Gs);

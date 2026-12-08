@@ -1038,6 +1038,116 @@ of the hottest DLLs (ntdll, kernelbase, ucrtbase) with an EL0 crossing
 are the step, behind (a) as the baseline that stays. The numbers are
 TCG's on a debug kernel; the ratios, not the times, carry the decision.
 
+## x86 programs on ARM64
+
+ROADMAP XT step 4: on the aarch64 kernel a 32-bit x86 program runs as
+it does on x86-64 gala ("Plan: WOW64 (32-bit x86 programs)"): the same
+32-bit system DLLs from SysWOW64, the same gala wow64.dll as its 64-bit
+side, the same CPU area, thunks and transitions. What changes is the
+processor under them: the 32-bit code runs in the x86-64 interpreter's
+32-bit mode, and wow64.dll, an x64 DLL, runs as any x64 code does on
+ARM64 ("x64 programs on ARM64": from `C:\Windows\SysX8664`, translated
+by the JIT or interpreted). Where Windows on ARM pairs an ARM64 WOW64
+layer with its x86 emulator, gala keeps its one x64 wow64.dll, tested
+on x86-64, unchanged.
+
+- **The machine**: `arch::runs_machine` accepts IMAGE_FILE_MACHINE_I386
+  on aarch64, and `abi::Guest::of_machine` makes an I386 image's
+  process `Guest::X64`: the kernel only ever speaks to wow64.dll's
+  64-bit side, whose ABI is x64's (system calls, APCs, exception
+  dispatch, CONTEXT), so a WOW64 process needs no third ABI.
+  `create_wow64_thread` dispatches by guest. The start line says
+  `32-bit x86 (WOW64) in the interpreter`; `nt::wow64::PATH` is
+  `\Windows\SysX8664\wow64.dll` there.
+- **The 32-bit front end** (`x64emu`, compatibility mode; Intel SDM
+  Vol. 1 3.3 and Vol. 3 5.2, AMD APM Vol. 2 "Compatibility mode"). The
+  mode is `Cpu::cs` (0x33 64-bit, 0x23 32-bit, Windows' selectors), kept
+  across host calls as the processor keeps CS. `decode::decode_in(bytes,
+  m32)`: no REX (40-4F are INC/DEC), C4/C5/62 VEX/EVEX only when the
+  next byte's top bits are 11 (else LES/LDS/BOUND), default operand and
+  address size 32 (67 selects 16-bit ModRM addressing), ModRM 00/101 an
+  absolute disp32 (no RIP-relative), the opcodes long mode removed
+  reinstated (PUSH/POP of ES/CS/SS/DS, PUSHA/POPA, CALL/JMP far direct,
+  the BCD ones decoded for their length). Execution: every linear
+  address is the segment base plus the offset, wrapped at 4 GiB; the
+  stack is esp (4-byte pushes, wrapping); branch targets are masked to
+  32 bits (16 with 66). FS's base is the TEB32 (the scheduler's
+  `set_teb32` -> `percpu::load_teb32` -> the thread's user FS base ->
+  `Host::fs_base`), GS's the TEB64 as for x64 code; the other segment
+  bases are 0 (flat). Segment registers read as Windows' selectors (CS
+  the mode's, FS 0x53, the others 0x2b); a load (MOV/POP to a segment
+  register) accepts the null selector or the one it holds and is
+  otherwise #GP(selector): there is no descriptor table to load from.
+  SYSCALL in 32-bit code is #UD, as on Windows.
+- **The transitions**: far transfers (RETF, CALL/JMP far, FF /3 and /5,
+  IRETQ/IRETD from 64-bit code) go to 0x23 or 0x33 only, any other
+  selector #GP(selector & ~3). wow64.dll's GalaWow64Start and
+  `gala_wow64_enter32` enter 32-bit code with IRETQ to CS 0x23;
+  GalaWow64Transition's RETF to 0x33 leaves it; each is one interpreted
+  instruction that changes `Cpu::cs`. `x64emu::run` returns
+  `Exit::Budget` at a mode change, and `x64_interp::run`'s loop, which
+  picks the engine for each stretch, sends 64-bit code to the JIT and
+  keeps 32-bit code in the interpreter (`run_translated` is skipped in
+  32-bit mode, and the JIT's own loop hands a 32-bit `cs` back); a
+  mode change does not count as the user-return hook's budget
+  (`since_hook`), so a program that crosses often still sees its APCs
+  and suspensions. System calls only ever come from 64-bit code.
+- **Exceptions and interrupts in 32-bit code**: `Host::exception_in`
+  and `interrupted_in` carry the mode: the trap frame gets the mode's
+  selectors (USER32_CS 0x23 with USER_SS), so `deliver_to_user`'s
+  `is_compat` sends a 32-bit fault to wow64.dll's GalaWow64Exception on
+  the 64-bit stack as on x86-64, and the frame's CS after delivery sets
+  the interpreter's mode. A parked thread keeps its mode
+  (`Parked::compat`, the user-return hook's `compat`), so a context read
+  of a thread stopped in 32-bit code says CS 0x23.
+- **x87** is the 32-bit ABI's floating point (a float or double result
+  in ST0; MSVC's x86 CRT and most compiled x86 code use it), so it is
+  the main FPU here, where x64 code uses SSE. The interpreter has only
+  the control and status words (FLDCW/FSTCW/FSTSW/FNCLEX/FNINIT): no
+  loads, stores or arithmetic yet, each an `Unimplemented` exit. The
+  design, the interpreter first and exact: the register stack as the
+  FXSAVE image keeps it (eight 80-bit registers, TOP, the abridged tag
+  word: the state CONTEXT's FLOATING_SAVE_AREA and EXTENDED_REGISTERS
+  already convert), 80-bit extended arithmetic in software in `fp`
+  (64-bit significand with its explicit integer bit, 15-bit exponent)
+  rounded by the control word's RC and PC (24, 53 or 64 bits, with the
+  wide exponent range kept: a PC 53 result is not a binary64 one),
+  C0-C3, stack overflow and underflow (IE with SF, C1), the flags IE,
+  DE, ZE, OE, UE, PE and the masks; an unmasked exception pending
+  raises #MF (vector 16) at the next waiting x87 instruction (SDM Vol.
+  1 8.6). Pseudo-denormal, pseudo-infinity, pseudo-NaN and unnormal
+  encodings are invalid operands as the SDM says. FSQRT, FPREM/FPREM1,
+  FSCALE, FXTRACT, FRNDINT and the integer and BCD conversions have
+  exactly defined results; the transcendental ones (FSIN, FCOS,
+  FSINCOS, FPTAN, FPATAN, F2XM1, FYL2X, FYL2XP1) are specified to an
+  accuracy, not bit for bit, and follow the processor (the oracle).
+  The oracle is `tests/native.rs` extended to x87: each instruction run
+  natively on the x86-64 host and interpreted from the same state,
+  results, C0-C3 and flags compared bit for bit under every RC and PC.
+  The interpreter is in turn the oracle for any later translation of
+  x87 to NEON, which may take only the cases whose bits binary64
+  arithmetic reproduces and leaves the rest to it, as the JIT does for
+  SSE ("The x64 JIT on ARM64", "Floating point").
+- **Observability**: the start line and the `process start` event's
+  machine (`x86`); an unimplemented 32-bit instruction is the
+  interpreter's ledger row and warn line with its bytes, module and the
+  branches it came by, as in 64-bit code; the per-process `x64emu:` line
+  counts both modes' instructions, the `x64jit:` line wow64.dll's.
+- **Limits**: no translation of 32-bit code (interpreted only, about
+  0.2 M instructions/s under TCG); not implemented (an `Unimplemented`
+  exit, #UD): x87 beyond its control words, IRETD in 32-bit code, ARPL,
+  LES/LDS, BOUND, INTO and the BCD instructions (DAA, DAS, AAA, AAS,
+  AAM, AAD), MMX; no descriptor tables (only Windows' selectors exist,
+  every segment flat but FS).
+
+Its tests: `kernel/x64emu/tests/compat.rs` (the 32-bit encodings'
+lengths, the transitions through IRETQ and RETF, far transfers'
+selector checks, SYSCALL's #UD, esp's wrap, PUSHAD/POPAD, one-byte
+INC/DEC, 4 GiB wrap, string instructions on esi/edi/ecx, the selectors'
+values); `cargo xtask x64emu-decode-check`, which decodes gala's x86
+images in 32-bit mode against objdump; and the WOW64 scenarios run as
+`arm_<name>` twins (`ARM64_WOW64_TWINS` in xtask, a ratchet).
+
 ## The x86-64 interpreter
 
 ROADMAP WA milestone 2 and XT step 1: a program's x86-64 code run in
@@ -1055,7 +1165,8 @@ are never disassembled.
   (an instruction's length and parts: legacy prefixes, REX, the
   one-byte, 0F, 0F38 and 0F3A maps, ModRM/SIB, RIP-relative and 32-bit
   addressing, immediates; VEX, EVEX and XOP decoded for their length
-  only), `exec` (integer, control flow, string, system), `sse` (SSE,
+  only; 32-bit code with `decode_in(bytes, true)`, "x86 programs on
+  ARM64"), `exec` (integer, control flow, string, system), `sse` (SSE,
   SSE2 and SSE3: moves, logic and integer lanes, the floating-point
   arithmetic, comparisons and conversions, MXCSR, FXSAVE/FXRSTOR), `fp`
   (IEEE 754 binary32 and binary64 in software), `x87`
@@ -1157,7 +1268,8 @@ are never disassembled.
 - **Not yet** (an `Unimplemented` exit: a ledger row and #UD): x87
   arithmetic and value loads and stores (FISTTP with them), RCPPS and
   RSQRTPS, MMX, the 0F38/0F3A maps (SSSE3, SSE4.1), VEX, far control
-  transfers. #XM reaches the program as STATUS_ACCESS_VIOLATION: the
+  transfers to selectors other than 0x23 and 0x33 (#GP), the 32-bit
+  mode's own gaps ("x86 programs on ARM64", limits). #XM reaches the program as STATUS_ACCESS_VIOLATION: the
   NT layer's trap mapping has no SIMD floating-point case yet.
 
 Its tests: unit tests per module, and `tests/native.rs`, the oracle:
@@ -1175,8 +1287,8 @@ denormals, the smallest normals, infinities, NaNs, values that round
 at a boundary). `user/isa_test` checks what the oracle does not reach
 (memory operands, the string instructions with DF, CMPXCHG16B, CPUID)
 the same on Windows, gala-um, `--interp` and the web platform. The decoder's lengths are checked against GNU objdump on every
-instruction of gala's own x64 binaries in user/bin (`cargo xtask
-x64emu-decode-check`: 342 images, about 6.5 million instructions).
+instruction of gala's own x64 binaries in user/bin, and of its x86
+ones decoded in 32-bit mode (`cargo xtask x64emu-decode-check`).
 The programs: `cargo xtask um-test --interp`, the gala-um scenarios run
 interpreted (`INTERP_PROGRAMS` in xtask, a ratchet: 111 programs, from
 hello and the tier-1 tests importing nothing to DLL-heavy ones).
