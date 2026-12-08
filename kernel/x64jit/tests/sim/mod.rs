@@ -62,6 +62,8 @@ pub struct Sim {
     /// PSTATE.NZCV in bits 31:28.
     pub nzcv: u64,
     pub retired: u64,
+    /// V0-V31 (128 bits each).
+    pub v: [u128; 32],
 }
 
 fn bits(w: u32, hi: u32, lo: u32) -> u32 {
@@ -478,6 +480,125 @@ impl Sim {
                 _ => return Err(undefined),
             }
             return Ok(());
+        }
+        // LDR/STR (SIMD&FP, unsigned immediate) of Q, D and S.
+        if w & 0x3f00_0000 == 0x3d00_0000 {
+            let (size, opc) = (bits(w, 31, 30), bits(w, 23, 22));
+            let (bytes, load) = match (size, opc) {
+                (0, 3) => (16, true),
+                (0, 2) => (16, false),
+                (2 | 3, 1) => (1usize << size, true),
+                (2 | 3, 0) => (1usize << size, false),
+                _ => return Err(undefined),
+            };
+            let addr = self.xs(rn).wrapping_add(u64::from(bits(w, 21, 10)) * bytes as u64);
+            let parts = bytes.div_ceil(8);
+            let each = bytes.min(8);
+            if load {
+                let mut v = 0u128;
+                for k in 0..parts {
+                    let a = addr.wrapping_add(8 * k as u64);
+                    let x = mem.load(a, each).map_err(|e| fault(pc, a, false, e))?;
+                    v |= u128::from(x) << (64 * k);
+                }
+                self.v[rd as usize] = v;
+            } else {
+                let v = self.v[rd as usize];
+                // All or nothing (a store split over two pages may write
+                // its first part on a processor; the translator keeps
+                // such stores from reaching one).
+                for k in 0..parts {
+                    let a = addr.wrapping_add(8 * k as u64);
+                    mem.load(a, each).map_err(|e| fault(pc, a, true, e))?;
+                }
+                for k in 0..parts {
+                    let a = addr.wrapping_add(8 * k as u64);
+                    let x = (v >> (64 * k)) as u64 & ones(8 * each as u32);
+                    mem.store(a, each, x).map_err(|e| fault(pc, a, true, e))?;
+                }
+            }
+            return Ok(());
+        }
+        // The vector logical operations (16B).
+        if let op @ (0x4e20_1c00 | 0x4e60_1c00 | 0x4ea0_1c00 | 0x4ee0_1c00 | 0x6e20_1c00) =
+            w & 0xffe0_fc00
+        {
+            {
+                let (n, m) = (self.v[rn as usize], self.v[rm as usize]);
+                self.v[rd as usize] = match op {
+                    0x4e20_1c00 => n & m,
+                    0x4e60_1c00 => n & !m,
+                    0x4ea0_1c00 => n | m,
+                    0x4ee0_1c00 => n | !m,
+                    _ => n ^ m,
+                };
+                return Ok(());
+            }
+        }
+        // ADD, SUB, CMEQ (vector, 128 bits, any lane size).
+        if let op @ (0x4e20_8400 | 0x6e20_8400 | 0x6e20_8c00) = w & 0xff20_fc00 & !(3 << 22) {
+            {
+                let esize = 8u32 << bits(w, 23, 22);
+                let (n, m) = (self.v[rn as usize], self.v[rm as usize]);
+                let mask = u128::from(ones(esize));
+                let mut r = 0u128;
+                for k in 0..128 / esize {
+                    let a = (n >> (k * esize)) & mask;
+                    let b = (m >> (k * esize)) & mask;
+                    let e = match op {
+                        0x4e20_8400 => a.wrapping_add(b) & mask,
+                        0x6e20_8400 => a.wrapping_sub(b) & mask,
+                        _ => {
+                            if a == b {
+                                mask
+                            } else {
+                                0
+                            }
+                        }
+                    };
+                    r |= e << (k * esize);
+                }
+                self.v[rd as usize] = r;
+                return Ok(());
+            }
+        }
+        // INS (element) of the low S or D element.
+        if w & 0xffe0_fc00 == 0x6e00_0400 {
+            let bytes = match bits(w, 20, 16) {
+                0b00100 => 4,
+                0b01000 => 8,
+                _ => return Err(undefined),
+            };
+            let m = u128::from(ones(8 * bytes));
+            let src = self.v[rn as usize] & m;
+            self.v[rd as usize] = (self.v[rd as usize] & !m) | src;
+            return Ok(());
+        }
+        // FMOV: D to D, and between general and SIMD registers.
+        match w & 0xffff_fc00 {
+            0x1e60_4000 => {
+                self.v[rd as usize] = u128::from(self.v[rn as usize] as u64);
+                return Ok(());
+            }
+            0x9e67_0000 => {
+                self.v[rd as usize] = u128::from(self.xr(rn));
+                return Ok(());
+            }
+            0x1e27_0000 => {
+                self.v[rd as usize] = u128::from(self.xr(rn) as u32);
+                return Ok(());
+            }
+            0x9e66_0000 => {
+                let v = self.v[rn as usize] as u64;
+                self.set_xr(rd, v, 64);
+                return Ok(());
+            }
+            0x1e26_0000 => {
+                let v = self.v[rn as usize] as u32;
+                self.set_xr(rd, u64::from(v), 64);
+                return Ok(());
+            }
+            _ => {}
         }
         // LDAPR (load-acquire RCpc register): an ordered access.
         if w & 0x3fff_fc00 == 0x38bf_c000 {

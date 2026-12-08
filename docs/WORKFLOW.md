@@ -1703,6 +1703,10 @@ Pitfalls:
   on a read-only page). The translated CMPXCHG adds 0 atomically when
   the values differ, before the flags change, so the fault comes where
   x86's would and the interpreter redoes the instruction.
+- Translated code owns V0-V15 only between `xmm_in` and `xmm_out`
+  around the call: anything the kernel reads of a thread's XMM state
+  (the interpreter, a context, a diff) reads `Cpu::xmm`, never V
+  registers. A plain LDR/STR Q needs its DMB for x86's order.
 - A data abort's ESR is not x86's error code: an atomic's says nothing
   x86 would of read or write, an unaligned access crossing a page may
   name its first byte. Every fault in translated code is the

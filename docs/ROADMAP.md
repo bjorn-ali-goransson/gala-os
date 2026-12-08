@@ -6800,7 +6800,17 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       limits: LOCK on ADC/SBB/NEG/BTS/BTR/BTC and CMPXCHG8B, and an
       access the alignment rules refuse, run in the interpreter each
       time (no alignment fixups).
-   12. SSE integer and moves on NEON.
+   12. Done: SSE moves and integer lanes on NEON (ARCHITECTURE "The x64
+      JIT on ARM64", "What is translated"): XMM0-15 in V0-V15 around
+      each call, the moves (MOVAPS/MOVUPS/MOVSS/MOVSD/MOVDQA/MOVDQU/
+      MOVD/MOVQ), the logical operations, PADD/PSUB of every lane,
+      PCMPEQB/W/D; 16-byte accesses ordered by DMB, the alignment #GP
+      and a page-crossing store given to the interpreter by a fault in
+      the null page; `sse_forms` in `tests/diff.rs`, the simulator's
+      NEON subset, the diff mode comparing XMM registers. Measured under
+      TCG: `chain_test` 0.37-0.41 s of work -> 0.22 s, 5,500
+      instructions left to the interpreter -> 640 (PSRLW/PSLLD by an
+      immediate, DIV, REP STOS); `vm_test` 65 -> 26.
    13. SSE floating point through FPCR (FEAT_AFP), gated on isa_test.
    14. Flag liveness, call/return prediction; the fpu_test twin.
 3. The boundary, measured before choosing: x64 DLLs loaded as on x86-64

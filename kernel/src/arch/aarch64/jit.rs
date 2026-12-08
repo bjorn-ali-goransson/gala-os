@@ -1107,6 +1107,54 @@ fn call(frame: &mut TrapFrame) {
     super::cpu::enable_interrupts();
 }
 
+unsafe extern "C" {
+    fn gala_aarch64_xmm_in(xmm: *const u128);
+    fn gala_aarch64_xmm_out(xmm: *mut u128);
+}
+
+core::arch::global_asm!(
+    r#"
+    .arch_extension fp
+    .arch_extension simd
+    .global gala_aarch64_xmm_in
+gala_aarch64_xmm_in:
+    ldp q0, q1, [x0, #0]
+    ldp q2, q3, [x0, #32]
+    ldp q4, q5, [x0, #64]
+    ldp q6, q7, [x0, #96]
+    ldp q8, q9, [x0, #128]
+    ldp q10, q11, [x0, #160]
+    ldp q12, q13, [x0, #192]
+    ldp q14, q15, [x0, #224]
+    ret
+    .global gala_aarch64_xmm_out
+gala_aarch64_xmm_out:
+    stp q0, q1, [x0, #0]
+    stp q2, q3, [x0, #32]
+    stp q4, q5, [x0, #64]
+    stp q6, q7, [x0, #96]
+    stp q8, q9, [x0, #128]
+    stp q10, q11, [x0, #160]
+    stp q12, q13, [x0, #192]
+    stp q14, q15, [x0, #224]
+    ret
+"#
+);
+
+/// V0-V15 = XMM0-XMM15, for translated code.
+fn xmm_in(xmm: &[u128; 16]) {
+    // SAFETY: reads the 256 bytes of `xmm`; writes only V0-V15, which the
+    // soft-float kernel never uses and which are this thread's user
+    // state (the context switch saves them).
+    unsafe { gala_aarch64_xmm_in(xmm.as_ptr()) }
+}
+
+/// XMM0-XMM15 = V0-V15, after translated code.
+fn xmm_out(xmm: &mut [u128; 16]) {
+    // SAFETY: writes the 256 bytes of `xmm` from V0-V15.
+    unsafe { gala_aarch64_xmm_out(xmm.as_mut_ptr()) }
+}
+
 /// The frame that enters a block at `va` with the thread's state, the
 /// lookup table and `budget` guest instructions for the chain.
 fn enter_frame(cpu: &Cpu, va: u64, budget: u64) -> TrapFrame {
@@ -1209,7 +1257,13 @@ pub fn run(
         let shadow = if diffing() { Shadow::run(cpu, insns, interpret, work) } else { None };
         let mut frame = enter_frame(cpu, va, given);
         super::x64::running_block(cpu.rip);
+        // XMM i is V i in translated code (`x64jit::translate`'s SSE):
+        // loaded before, saved after. Nothing between uses V0-V15 (the
+        // kernel is soft-float; a context switch saves and restores
+        // them with the thread).
+        xmm_in(&cpu.xmm);
         call(&mut frame);
+        xmm_out(&mut cpu.xmm);
         work.entries += 1;
         let ec = u64::from(frame.vector());
         // An exit's `svc` (the return address is after it), a fault's
@@ -1382,6 +1436,7 @@ const REPORTS: u32 = 4;
 enum Diff {
     Exit,
     Reg(usize),
+    Xmm(usize),
     Rip,
     Flags,
     /// A byte the shadow stored: what memory holds (None: unreadable),
@@ -1422,6 +1477,8 @@ impl Shadow {
             Some(Diff::Exit)
         } else if let Some(r) = (0..16).find(|&r| cpu.gpr[r] != self.cpu.gpr[r]) {
             Some(Diff::Reg(r))
+        } else if let Some(r) = (0..16).find(|&r| cpu.xmm[r] != self.cpu.xmm[r]) {
+            Some(Diff::Xmm(r))
         } else if cpu.rip != self.cpu.rip {
             Some(Diff::Rip)
         } else if cpu.rflags() != self.cpu.rflags() {
@@ -1475,6 +1532,12 @@ impl Shadow {
                  interpreted {:#x}",
                 cpu.gpr[r],
                 self.cpu.gpr[r]
+            ),
+            Diff::Xmm(r) => crate::warn!(
+                "x64jit: diverged at {rip:#x} in {name}: xmm{r} translated {:#034x}, \
+                 interpreted {:#034x}",
+                cpu.xmm[r],
+                self.cpu.xmm[r]
             ),
             Diff::Rip => crate::warn!(
                 "x64jit: diverged at {rip:#x} in {name}: rip translated {:#x}, interpreted {:#x}",

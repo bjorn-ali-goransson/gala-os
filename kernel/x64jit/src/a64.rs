@@ -573,6 +573,70 @@ pub const fn caspal(s: R, t: R, n: R) -> u32 {
     0x4860_fc00 | rm(s) | rn(n) | rd(t)
 }
 
+// ---- SIMD and floating point (C4.1.95, C4.1.96) --------------------------
+
+/// LDR Qt/Dt/St, [Xn|SP] (`bytes` 16, 8 or 4; a D or S load zeroes the
+/// rest of the register).
+pub const fn ldr_v(bytes: u32, t: R, n: R) -> u32 {
+    let op = match bytes {
+        16 => 0x3dc0_0000,
+        8 => 0xfd40_0000,
+        _ => 0xbd40_0000,
+    };
+    op | rn(n) | rd(t)
+}
+/// STR Qt/Dt/St, [Xn|SP].
+pub const fn str_v(bytes: u32, t: R, n: R) -> u32 {
+    let op = match bytes {
+        16 => 0x3d80_0000,
+        8 => 0xfd00_0000,
+        _ => 0xbd00_0000,
+    };
+    op | rn(n) | rd(t)
+}
+/// The three-register logical operations on 16 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VLogic {
+    And = 0x4e20_1c00,
+    /// Vn AND NOT Vm.
+    Bic = 0x4e60_1c00,
+    Orr = 0x4ea0_1c00,
+    Eor = 0x6e20_1c00,
+}
+/// AND/BIC/ORR/EOR Vd.16B, Vn.16B, Vm.16B (ORR of a register with itself
+/// is MOV).
+pub const fn vlogic(op: VLogic, d: R, n: R, m: R) -> u32 {
+    op as u32 | rm(m) | rn(n) | rd(d)
+}
+/// ADD/SUB/CMEQ Vd.T, Vn.T, Vm.T on lanes of `size` (16B, 8H, 4S, 2D).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VArith {
+    Add = 0x4e20_8400,
+    Sub = 0x6e20_8400,
+    Cmeq = 0x6e20_8c00,
+}
+pub const fn varith(op: VArith, size: Size, d: R, n: R, m: R) -> u32 {
+    op as u32 | (size as u32) << 22 | rm(m) | rn(n) | rd(d)
+}
+/// INS Vd.S[0], Vn.S[0] (`bytes` 4) or Vd.D[0], Vn.D[0] (8): the low
+/// element, the rest of Vd kept.
+pub const fn ins_low(bytes: u32, d: R, n: R) -> u32 {
+    0x6e00_0400 | (if bytes == 8 { 0b01000 } else { 0b00100 }) << 16 | rn(n) | rd(d)
+}
+/// FMOV Dd, Dn: the low 64 bits, the rest zeroed.
+pub const fn fmov_d(d: R, n: R) -> u32 {
+    0x1e60_4000 | rn(n) | rd(d)
+}
+/// FMOV Sd, Wn / Dd, Xn: a general register into the low element, the
+/// rest zeroed.
+pub const fn fmov_to_v(bytes: u32, d: R, n: R) -> u32 {
+    (if bytes == 8 { 0x9e67_0000 } else { 0x1e27_0000 }) | rn(n) | rd(d)
+}
+/// FMOV Wd, Sn / Xd, Dn.
+pub const fn fmov_from_v(bytes: u32, d: R, n: R) -> u32 {
+    (if bytes == 8 { 0x9e66_0000 } else { 0x1e26_0000 }) | rn(n) | rd(d)
+}
+
 // ---- branches, exceptions, system (C4.1.93) -----------------------------
 
 /// B to `words` instructions from here (signed, 26 bits).

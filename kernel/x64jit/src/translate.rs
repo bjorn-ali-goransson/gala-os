@@ -20,7 +20,7 @@
 
 use x64emu::decode::{self, Insn, Map, Mem, Seg};
 
-use crate::a64::{self, Asm, AtomicOp, Cond, Full, R, Shift, Size, W, XZR};
+use crate::a64::{self, Asm, AtomicOp, Cond, Full, R, Shift, Size, VArith, VLogic, W, XZR};
 use crate::regs::{
     self, AF_SRC, BUDGET, OTHER, PF_SRC, RIP, SCRATCH, T0, T1, T2, T3, T4, TABLE, TEB, exit, gpr,
 };
@@ -798,6 +798,10 @@ impl Translator<'_> {
                 return Err(Unsupported);
             }
             self.locked(insn, next)?;
+            return Ok(Flow::Next);
+        }
+        if insn.map == Map::M0F && is_sse(insn.op) {
+            self.sse(insn, next)?;
             return Ok(Flow::Next);
         }
         // F2/F3 change what some instructions are; only the ones they
@@ -1725,6 +1729,207 @@ impl Translator<'_> {
         self.e(a64::csel(W::X64, gpr(2), gpr(2), HI, Cond::Eq))
     }
 
+    // ---- SSE: moves and integer lanes ----------------------------------
+
+    /// An SSE instruction of the 0F map (`is_sse`): XMM i is V i (V16
+    /// the scratch). Moves, the logical operations, PADD/PSUB of every
+    /// lane size, PCMPEQB/W/D: exact on NEON. Anything else (the
+    /// floating-point arithmetic and conversions, MXCSR's business) is
+    /// the interpreter's.
+    fn sse(&mut self, insn: &Insn, next: u64) -> Tr0 {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Col {
+            None,
+            P66,
+            F3,
+            F2,
+        }
+        // The mandatory prefix: F2/F3 (the last one) over 66 (the
+        // interpreter's `column`).
+        let col = match insn.rep {
+            0xf3 => Col::F3,
+            0xf2 => Col::F2,
+            _ if insn.pfx & decode::OPSIZE != 0 => Col::P66,
+            _ => Col::None,
+        };
+        let d = xmm(insn.reg());
+        let ps = matches!(col, Col::None | Col::P66);
+        match (insn.op, col) {
+            (0x10 | 0x28, _) if ps => self.v_src(insn, next, insn.op == 0x28, d),
+            (0x11 | 0x29, _) if ps => self.v_dst(insn, next, insn.op == 0x29, d),
+            (0x6f, Col::P66 | Col::F3) => self.v_src(insn, next, col == Col::P66, d),
+            (0x7f, Col::P66 | Col::F3) => self.v_dst(insn, next, col == Col::P66, d),
+            // MOVSS, MOVSD: a load zeroes the rest, a register move keeps it.
+            (0x10, Col::F3 | Col::F2) => {
+                let bytes = if col == Col::F3 { 4 } else { 8 };
+                if insn.mem.is_some() {
+                    self.v_load_low(insn, next, bytes, d)
+                } else {
+                    self.e(a64::ins_low(u32::from(bytes), d, xmm(insn.rm())))
+                }
+            }
+            (0x11, Col::F3 | Col::F2) => {
+                let bytes = if col == Col::F3 { 4 } else { 8 };
+                if insn.mem.is_some() {
+                    self.v_store_low(insn, next, bytes, d)
+                } else {
+                    self.e(a64::ins_low(u32::from(bytes), xmm(insn.rm()), d))
+                }
+            }
+            // MOVQ xmm, xmm/m64 and MOVQ xmm/m64, xmm: the upper half
+            // zeroed in a register destination.
+            (0x7e, Col::F3) => {
+                if insn.mem.is_some() {
+                    self.v_load_low(insn, next, 8, d)
+                } else {
+                    self.e(a64::fmov_d(d, xmm(insn.rm())))
+                }
+            }
+            (0xd6, Col::P66) => {
+                if insn.mem.is_some() {
+                    self.v_store_low(insn, next, 8, d)
+                } else {
+                    self.e(a64::fmov_d(xmm(insn.rm()), d))
+                }
+            }
+            // MOVD/MOVQ xmm, r/m and r/m, xmm.
+            (0x6e, Col::P66) => {
+                let bytes = if insn.rex_w() { 8 } else { 4 };
+                if insn.mem.is_some() {
+                    self.v_load_low(insn, next, bytes, d)
+                } else {
+                    self.e(a64::fmov_to_v(u32::from(bytes), d, gpr(insn.rm())))
+                }
+            }
+            (0x7e, Col::P66) => {
+                let bytes = if insn.rex_w() { 8 } else { 4 };
+                if insn.mem.is_some() {
+                    self.v_store_low(insn, next, bytes, d)
+                } else {
+                    self.e(a64::fmov_from_v(u32::from(bytes), T1, d))?;
+                    self.put(insn, Loc::Reg(insn.rm()), bytes, T1)
+                }
+            }
+            // ANDPS, ANDNPS, ORPS, XORPS (and PD); PAND, PANDN, POR, PXOR.
+            (0x54..=0x57, _) if ps => {
+                let b = self.v_operand(insn, next)?;
+                self.v_logic(insn.op - 0x54, d, b)
+            }
+            (0xdb | 0xdf | 0xeb | 0xef, Col::P66) => {
+                let b = self.v_operand(insn, next)?;
+                let k = match insn.op {
+                    0xdb => 0,
+                    0xdf => 1,
+                    0xeb => 2,
+                    _ => 3,
+                };
+                self.v_logic(k, d, b)
+            }
+            // PADDB/W/D/Q, PSUBB/W/D/Q, PCMPEQB/W/D.
+            (0xfc..=0xfe | 0xd4 | 0xf8..=0xfb | 0x74..=0x76, Col::P66) => {
+                let (op, size) = match insn.op {
+                    0xd4 => (VArith::Add, Size::D),
+                    0xfc..=0xfe => (VArith::Add, lane(insn.op - 0xfc)),
+                    0xf8..=0xfb => (VArith::Sub, lane(insn.op - 0xf8)),
+                    _ => (VArith::Cmeq, lane(insn.op - 0x74)),
+                };
+                let b = self.v_operand(insn, next)?;
+                self.e(a64::varith(op, size, d, d, b))
+            }
+            _ => Err(Unsupported),
+        }
+    }
+
+    /// AND, ANDN (`d` = NOT `d` AND `b`), OR, XOR of `d` with `b`.
+    fn v_logic(&mut self, k: u8, d: R, b: R) -> Tr0 {
+        self.e(match k {
+            0 => a64::vlogic(VLogic::And, d, d, b),
+            1 => a64::vlogic(VLogic::Bic, d, b, d),
+            2 => a64::vlogic(VLogic::Orr, d, d, b),
+            _ => a64::vlogic(VLogic::Eor, d, d, b),
+        })
+    }
+
+    /// The second operand of a lane operation: its register, or the
+    /// 16-byte aligned memory loaded into V16 (legacy SSE's m128 must
+    /// be aligned).
+    fn v_operand(&mut self, insn: &Insn, next: u64) -> Result<R, Unsupported> {
+        if insn.mem.is_none() {
+            return Ok(xmm(insn.rm()));
+        }
+        self.v_src(insn, next, true, VT)?;
+        Ok(VT)
+    }
+
+    /// `d` = the r/m operand's 128 bits (`aligned`: #GP unless on 16).
+    fn v_src(&mut self, insn: &Insn, next: u64, aligned: bool, d: R) -> Tr0 {
+        if insn.mem.is_none() {
+            return self.e(a64::vlogic(VLogic::Orr, d, xmm(insn.rm()), xmm(insn.rm())));
+        }
+        self.rm(insn, next)?;
+        if aligned {
+            self.misaligned_faults(15)?;
+        }
+        // LDR Q is not ordered: the barrier keeps later loads and stores
+        // after it, as an acquire would.
+        self.e(a64::ldr_v(16, d, T0))?;
+        self.e(a64::DMB_ISHLD)
+    }
+
+    /// The r/m operand = `s`'s 128 bits.
+    fn v_dst(&mut self, insn: &Insn, next: u64, aligned: bool, s: R) -> Tr0 {
+        if insn.mem.is_none() {
+            return self.e(a64::vlogic(VLogic::Orr, xmm(insn.rm()), s, s));
+        }
+        self.rm(insn, next)?;
+        if aligned {
+            self.misaligned_faults(15)?;
+        } else {
+            self.page_crossing_faults(16)?;
+        }
+        // STR Q is not ordered: the barrier keeps it after every earlier
+        // access, as a release would.
+        self.e(a64::DMB_ISH)?;
+        self.e(a64::str_v(16, s, T0))
+    }
+
+    /// `d` = `bytes` (4 or 8) loaded from the r/m operand, the rest of it
+    /// zeroed: an ordered load into a general register, then FMOV.
+    fn v_load_low(&mut self, insn: &Insn, next: u64, bytes: u8, d: R) -> Tr0 {
+        self.rm(insn, next)?;
+        self.load(bytes, T1, T0)?;
+        self.e(a64::fmov_to_v(u32::from(bytes), d, T1))
+    }
+
+    /// The low `bytes` (4 or 8) of `s` stored to the r/m operand (STLR).
+    fn v_store_low(&mut self, insn: &Insn, next: u64, bytes: u8, s: R) -> Tr0 {
+        self.rm(insn, next)?;
+        self.e(a64::fmov_from_v(u32::from(bytes), T1, s))?;
+        self.store(bytes, T1, T0)
+    }
+
+    /// Faults (at an address in the null page) unless T0 & `mask` is 0:
+    /// the interpreter then runs the instruction and raises x86's #GP.
+    /// No flags change.
+    fn misaligned_faults(&mut self, mask: u64) -> Tr0 {
+        let m = a64::logical_imm(W::X64, mask).ok_or(Unsupported)?;
+        self.e(a64::and_imm(W::X64, SCRATCH, T0, m))?;
+        self.e(a64::cbz(W::X64, SCRATCH, 2))?;
+        self.e(a64::ldr(Size::B, SCRATCH, SCRATCH, 0))
+    }
+
+    /// Faults (at address 1) where a store of `bytes` at T0 would cross a
+    /// page: a processor may write the first part of a plain store before
+    /// the second faults, where x86 writes nothing; the interpreter makes
+    /// such a store whole or not at all.
+    fn page_crossing_faults(&mut self, bytes: u32) -> Tr0 {
+        self.e(a64::add_imm(W::X64, SCRATCH, T0, bytes - 1))?;
+        self.e(a64::eor_reg(W::X64, SCRATCH, SCRATCH, T0))?;
+        self.e(a64::tbz(SCRATCH, 12, 3))?;
+        self.e(a64::movz(W::X64, SCRATCH, 1, 0))?;
+        self.e(a64::ldr(Size::B, SCRATCH, SCRATCH, 0))
+    }
+
     /// XCHG of register `b` (x86 number) with `a`.
     fn xchg(&mut self, insn: &Insn, size: u8, a: Loc, b: u8) -> Result<(), Unsupported> {
         let va = self.get(insn, a, size, T1)?;
@@ -1792,6 +1997,29 @@ impl Translator<'_> {
         let a = self.get(insn, dst, size, T1)?;
         self.arith(Alu::And, size, RESULT, a, b)
     }
+}
+
+/// The SSE opcodes of the 0F map `Translator::sse` takes (the rest of
+/// it leaves them to the interpreter).
+fn is_sse(op: u8) -> bool {
+    matches!(
+        op,
+        0x10 | 0x11 | 0x28 | 0x29 | 0x54..=0x57 | 0x6e | 0x6f | 0x74..=0x76 | 0x7e | 0x7f
+            | 0xd4 | 0xd6 | 0xdb | 0xdf | 0xeb | 0xef | 0xf8..=0xfe
+    )
+}
+
+/// XMM `n`'s register.
+fn xmm(n: u8) -> R {
+    R(n)
+}
+
+/// The SSE scratch register (a memory operand of a lane operation).
+const VT: R = R(16);
+
+/// The lane size of an SSE integer opcode's low two bits (B, W, D, Q).
+fn lane(k: u8) -> Size {
+    [Size::B, Size::H, Size::S, Size::D][usize::from(k & 3)]
 }
 
 /// Where a result goes that is not a register's (CMP's, a narrow one's

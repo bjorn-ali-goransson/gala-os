@@ -867,9 +867,12 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   SUBS, ARM's C is x86's borrow inverted) and makes it x86's again
   (CFINV, or MRS/EOR/MSR without FEAT_FlagM) at every exit, so at a
   block boundary NZCV holds x86's flags (`x64jit::flags`,
-  `to_rflags`/`from_rflags`, host-tested). The x87/SSE state stays the
-  carrier's FXSAVE image in V0-V31: translated code does not touch the
-  vector registers yet.
+  `to_rflags`/`from_rflags`, host-tested). XMM0-XMM15 are V0-V15 in
+  translated code (V16 its scratch): `jit::run` loads them from the
+  thread's `Cpu::xmm` before each call into translated code and saves
+  them after (`gala_aarch64_xmm_in`/`_out`; the kernel is soft-float
+  and a context switch saves V0-V31 with the thread). MXCSR and x87
+  stay the interpreter's.
 - **Blocks** end at a branch, an instruction the translator leaves to
   the interpreter, a page end, or 64 instructions. An exit is `mov x16,
   #rip` and a private `svc`: 0xf000 NEXT (the next block, x16 its rip),
@@ -935,7 +938,21 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   three operands, MUL and IMUL into rdx:rax (32 and 64 bits),
   BT/BTS/BTR/BTC (a register operand, or memory with an immediate bit
   offset), BSF/BSR (and F3 0F BC/BD, which the profile runs as them),
-  the hint space (PREFETCH, NOP r/m, ENDBR64), MFENCE/LFENCE/SFENCE, and
+  the hint space (PREFETCH, NOP r/m, ENDBR64), MFENCE/LFENCE/SFENCE;
+  the SSE moves (MOVAPS/MOVUPS and the PD forms, MOVSS, MOVSD,
+  MOVDQA/MOVDQU, MOVD/MOVQ both ways), ANDPS/ANDNPS/ORPS/XORPS (and
+  PD), PAND/PANDN/POR/PXOR, PADD and PSUB of every lane size and
+  PCMPEQB/W/D on NEON, exact (no rounding, no MXCSR: the floating-point
+  arithmetic stays the interpreter's). A 16-byte operand that must be
+  aligned (MOVAPS, MOVDQA, a lane operation's m128) is tested first:
+  misaligned, the code loads from the address's low four bits (a
+  fault in the null page), and the interpreter, running the
+  instruction, raises x86's #GP. A 16-byte load is LDR Q then DMB
+  ISHLD, a store DMB ISH then STR Q (neither is ordered by itself); an
+  unaligned 16-byte store that would cross a page faults the same way
+  first (a processor may write the first page's part before the
+  second faults; x86 writes nothing); 4 and 8-byte ones go through a
+  general register (LDAPR/STLR, then FMOV). And
   with FEAT_LSE the LOCKed ADD/SUB/AND/OR/XOR/INC/DEC/NOT, XCHG with
   memory, LOCK XADD, CMPXCHG and CMPXCHG16B (below). Flags an instruction sets
   wholesale (a shift, a multiplication) are composed in a register and
@@ -983,7 +1000,9 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   atomic without FEAT_LSE2) is the interpreter's at each run (the
   alignment fixups' retranslation is not done); a LOCKed access split
   across two cache lines is atomic only as the interpreter's
-  compare-exchange loop makes it. `user/tso_test` checks it on two
+  compare-exchange loop makes it; a process that maps the null page
+  would turn the SSE alignment test's fault into a load (Windows
+  refuses that mapping). `user/tso_test` checks it on two
   processors (store buffering with MFENCE, a LOCKed instruction and
   XCHG between, message passing, the LOCKed counters' sums); under
   TCG on an x86 host only the store-to-load reordering can show.
@@ -1172,6 +1191,8 @@ lengths) translated against interpreted, exactly: registers, RFLAGS,
 memory and how they stopped (a fault's rip, error code and address
 included), half of them chained (a harness that links, fills the
 table and marks the budget at random IRQs as the kernel does);
+`sse_forms`, the SSE moves and lane operations the same way (XMM
+registers compared, a store crossing into a read-only page);
 `locked_forms`, the LOCKed forms, XCHG with memory and the fences
 from random registers and memory, aligned (each must be translated),
 unaligned, read-only and unmapped, with and without FEAT_LSE, LDAPR or

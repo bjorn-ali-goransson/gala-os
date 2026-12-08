@@ -171,6 +171,7 @@ struct State {
     gpr: [u64; 16],
     rip: u64,
     rflags: u64,
+    xmm: [u128; 16],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,11 +187,12 @@ fn cpu_of(s: &State) -> Cpu {
     cpu.gpr = s.gpr;
     cpu.rip = s.rip;
     cpu.set_rflags(s.rflags);
+    cpu.xmm = s.xmm;
     cpu
 }
 
 fn state_of(cpu: &Cpu) -> State {
-    State { gpr: cpu.gpr, rip: cpu.rip, rflags: cpu.rflags() }
+    State { gpr: cpu.gpr, rip: cpu.rip, rflags: cpu.rflags(), xmm: cpu.xmm }
 }
 
 /// The interpreter alone.
@@ -282,6 +284,7 @@ fn jit(
         counts.blocks += 1;
         let mut sim = Sim::default();
         sim.x[..16].copy_from_slice(&st.gpr);
+        sim.v[..16].copy_from_slice(&st.xmm);
         // Garbage in the temporaries: nothing may depend on them.
         for r in 22..31 {
             sim.x[r] = 0xdead_beef_0000_0000 | r as u64;
@@ -294,6 +297,7 @@ fn jit(
         sim.pc = HOST;
         let stop = sim.run(&block.words, HOST, guest, 100_000);
         st.gpr.copy_from_slice(&sim.x[..16]);
+        st.xmm.copy_from_slice(&sim.v[..16]);
         let flags = |inverted| {
             regs::to_rflags(
                 &FlagState {
@@ -535,6 +539,7 @@ fn jit_chained(
         counts.blocks += 1;
         let mut sim = Sim::default();
         sim.x[..16].copy_from_slice(&st.gpr);
+        sim.v[..16].copy_from_slice(&st.xmm);
         for r in 22..31 {
             sim.x[r] = 0xdead_beef_0000_0000 | r as u64;
         }
@@ -574,6 +579,7 @@ fn jit_chained(
         assert!((left as i64) >= 0 && left <= given, "budget {given} came back as {left:#x}");
         let ran = given - left;
         st.gpr.copy_from_slice(&sim.x[..16]);
+        st.xmm.copy_from_slice(&sim.v[..16]);
         let flags = |inverted| {
             regs::to_rflags(
                 &FlagState {
@@ -744,6 +750,19 @@ impl Rng {
             5 => self.below(0x200),
             _ => self.next(),
         }
+    }
+    /// XMM0-XMM15: halves from `operand`, a register sometimes a copy
+    /// of another (so lanes compare equal).
+    fn xmm(&mut self) -> [u128; 16] {
+        let mut x = [0u128; 16];
+        for k in 0..16 {
+            x[k] = if k > 0 && self.below(4) == 0 {
+                x[self.below(k as u64) as usize]
+            } else {
+                u128::from(self.operand()) | u128::from(self.operand()) << 64
+            };
+        }
+        x
     }
     fn status(&mut self) -> u64 {
         let mut f = 0x202;
@@ -1197,7 +1216,7 @@ fn native() {
             }
             gpr[4] = STACK + 0x1000;
             let rflags = rng.status();
-            let s = State { gpr, rip: CODE, rflags };
+            let s = State { gpr, rip: CODE, rflags, xmm: rng.xmm() };
             let (want, we) = interpret(&s, &mut guest.clone(), 100);
             let mut counts = Counts::default();
             let opt = Options {
@@ -1258,7 +1277,9 @@ const SECOND: &[u8] = &[
     0x1f, 0x40, 0x42, 0x44, 0x45, 0x46, 0x47, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x84, 0x85, 0x86,
     0x87, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0xb6, 0xb7,
     0xbe, 0xbf, 0xc8, 0xcb, 0xaf, 0xa3, 0xab, 0xb1, 0xc1, 0xbc, 0xb3, 0xbb, 0xba, 0xbd, 0x18, 0x1e,
-    0x0d, 0xa3, 0xba, 0xb0, 0xc0, 0xc7, 0xae,
+    0x0d, 0xa3, 0xba, 0xb0, 0xc0, 0xc7, 0xae, 0x10, 0x11, 0x28, 0x29, 0x54, 0x55, 0x56, 0x57, 0x6e,
+    0x6f, 0x7e, 0x7f, 0xd4, 0xd6, 0xdb, 0xdf, 0xeb, 0xef, 0xf8, 0xfb, 0xfc, 0xfe, 0x74, 0x76, 0x58,
+    0x70,
 ];
 
 /// One of the two ways of making guest loads (`Order`).
@@ -1280,6 +1301,9 @@ fn random_insn(rng: &mut Rng) -> Option<Vec<u8>> {
     }
     if rng.below(30) == 0 {
         b.push(0xf3);
+    }
+    if rng.below(30) == 0 {
+        b.push(0xf2);
     }
     if rng.below(2) == 0 {
         b.push(0x40 | rng.below(16) as u8);
@@ -1368,7 +1392,7 @@ fn random_programs() {
         if rng.below(8) == 0 {
             rflags |= DF;
         }
-        let s = State { gpr, rip: CODE, rflags };
+        let s = State { gpr, rip: CODE, rflags, xmm: rng.xmm() };
         let mut g1 = guest.clone();
         let (want, we) = interpret(&s, &mut g1, 2000);
         let mut g2 = guest.clone();
@@ -1487,7 +1511,7 @@ fn chained_loops() {
         }
         gpr[7] = DATA + 0x100;
         gpr[4] = STACK + 0x1000;
-        let s = State { gpr, rip: CODE, rflags: rng.status() };
+        let s = State { gpr, rip: CODE, rflags: rng.status(), xmm: rng.xmm() };
         let mut g1 = guest.clone();
         let (want, we) = interpret(&s, &mut g1, 100_000);
         let mut g2 = guest.clone();
@@ -1606,7 +1630,7 @@ fn locked_forms() {
             if (DATA..DATA + 0x4000).contains(&at) {
                 guest.poke(at, &data);
             }
-            let s = State { gpr, rip: CODE, rflags: rng.status() };
+            let s = State { gpr, rip: CODE, rflags: rng.status(), xmm: rng.xmm() };
             let mut g1 = guest.clone();
             let (want, we) = interpret(&s, &mut g1, 10);
             let mut g2 = guest.clone();
@@ -1636,4 +1660,118 @@ fn locked_forms() {
         }
     }
     assert!(translated > forms.len() * 200, "{translated}");
+}
+
+/// SSE moves and integer lanes (ROADMAP XT step 2's step 12):
+/// translated against interpreted, registers, XMM registers, flags and
+/// memory, at aligned addresses (where each must be translated),
+/// unaligned ones (MOVAPS and the lane operations' #GP), a store
+/// crossing into a read-only page (nothing written), a read-only page
+/// and an unmapped one.
+#[test]
+fn sse_forms() {
+    #[rustfmt::skip]
+    let forms: &[(&str, &[u8])] = &[
+        ("movaps xmm1, xmm2", &[0x0f, 0x28, 0xca]),
+        ("movaps xmm1, [rdi]", &[0x0f, 0x28, 0x0f]),
+        ("movaps [rdi], xmm1", &[0x0f, 0x29, 0x0f]),
+        ("movups xmm1, [rdi]", &[0x0f, 0x10, 0x0f]),
+        ("movups [rdi], xmm1", &[0x0f, 0x11, 0x0f]),
+        ("movupd xmm9, xmm2", &[0x66, 0x44, 0x0f, 0x10, 0xca]),
+        ("movss xmm1, [rdi]", &[0xf3, 0x0f, 0x10, 0x0f]),
+        ("movss xmm1, xmm2", &[0xf3, 0x0f, 0x10, 0xca]),
+        ("movss [rdi], xmm1", &[0xf3, 0x0f, 0x11, 0x0f]),
+        ("movss xmm2, xmm1 (11)", &[0xf3, 0x0f, 0x11, 0xca]),
+        ("movsd xmm1, [rdi]", &[0xf2, 0x0f, 0x10, 0x0f]),
+        ("movsd xmm1, xmm2", &[0xf2, 0x0f, 0x10, 0xca]),
+        ("movsd [rdi], xmm1", &[0xf2, 0x0f, 0x11, 0x0f]),
+        ("movdqa xmm1, [rdi]", &[0x66, 0x0f, 0x6f, 0x0f]),
+        ("movdqa [rdi], xmm1", &[0x66, 0x0f, 0x7f, 0x0f]),
+        ("movdqu xmm1, [rdi]", &[0xf3, 0x0f, 0x6f, 0x0f]),
+        ("movdqu [rdi], xmm1", &[0xf3, 0x0f, 0x7f, 0x0f]),
+        ("movdqu xmm1, xmm10", &[0xf3, 0x41, 0x0f, 0x6f, 0xca]),
+        ("movq xmm1, [rdi]", &[0xf3, 0x0f, 0x7e, 0x0f]),
+        ("movq xmm1, xmm2", &[0xf3, 0x0f, 0x7e, 0xca]),
+        ("movq [rdi], xmm1", &[0x66, 0x0f, 0xd6, 0x0f]),
+        ("movq xmm2, xmm1 (d6)", &[0x66, 0x0f, 0xd6, 0xca]),
+        ("movd xmm1, ecx", &[0x66, 0x0f, 0x6e, 0xc9]),
+        ("movq xmm1, rcx", &[0x66, 0x48, 0x0f, 0x6e, 0xc9]),
+        ("movd xmm1, [rdi]", &[0x66, 0x0f, 0x6e, 0x0f]),
+        ("movd ecx, xmm1", &[0x66, 0x0f, 0x7e, 0xc9]),
+        ("movq rcx, xmm1", &[0x66, 0x48, 0x0f, 0x7e, 0xc9]),
+        ("movd [rdi], xmm1", &[0x66, 0x0f, 0x7e, 0x0f]),
+        ("andps xmm1, xmm2", &[0x0f, 0x54, 0xca]),
+        ("andnps xmm1, xmm2", &[0x0f, 0x55, 0xca]),
+        ("orps xmm1, [rdi]", &[0x0f, 0x56, 0x0f]),
+        ("xorps xmm1, xmm2", &[0x0f, 0x57, 0xca]),
+        ("xorpd xmm1, xmm1", &[0x66, 0x0f, 0x57, 0xc9]),
+        ("pand xmm1, xmm2", &[0x66, 0x0f, 0xdb, 0xca]),
+        ("pandn xmm1, [rdi]", &[0x66, 0x0f, 0xdf, 0x0f]),
+        ("por xmm1, xmm2", &[0x66, 0x0f, 0xeb, 0xca]),
+        ("pxor xmm8, xmm15", &[0x66, 0x45, 0x0f, 0xef, 0xc7]),
+        ("paddb xmm1, xmm2", &[0x66, 0x0f, 0xfc, 0xca]),
+        ("paddw xmm1, xmm2", &[0x66, 0x0f, 0xfd, 0xca]),
+        ("paddd xmm1, [rdi]", &[0x66, 0x0f, 0xfe, 0x0f]),
+        ("paddq xmm1, xmm2", &[0x66, 0x0f, 0xd4, 0xca]),
+        ("psubb xmm1, xmm2", &[0x66, 0x0f, 0xf8, 0xca]),
+        ("psubw xmm1, [rdi]", &[0x66, 0x0f, 0xf9, 0x0f]),
+        ("psubd xmm1, xmm2", &[0x66, 0x0f, 0xfa, 0xca]),
+        ("psubq xmm1, xmm2", &[0x66, 0x0f, 0xfb, 0xca]),
+        ("pcmpeqb xmm1, xmm2", &[0x66, 0x0f, 0x74, 0xca]),
+        ("pcmpeqw xmm1, xmm2", &[0x66, 0x0f, 0x75, 0xca]),
+        ("pcmpeqd xmm1, [rdi]", &[0x66, 0x0f, 0x76, 0x0f]),
+        ("interpreted: addps xmm1, xmm2", &[0x0f, 0x58, 0xca]),
+        ("interpreted: pshufd xmm1, xmm2, 0x1b", &[0x66, 0x0f, 0x70, 0xca, 0x1b]),
+    ];
+    let mut rng = Rng(0x55e0_f0a1_7e57_0012);
+    let mut translated = 0;
+    for &(text, bytes) in forms {
+        for round in 0..300 {
+            let mut guest = layout();
+            let mut code = bytes.to_vec();
+            code.push(0xcc);
+            guest.poke(CODE, &code);
+            let mut gpr = [0u64; 16];
+            for g in gpr.iter_mut() {
+                *g = rng.operand();
+            }
+            gpr[4] = STACK + 0x1000;
+            let at = match rng.below(16) {
+                0 => DATA + 1 + rng.below(0x3fe0),
+                1 => RO + rng.below(0x100) * 16,
+                2 => 0x4000_0000,
+                3 => RO - 8,
+                _ => DATA + rng.below(0x3fe) * 16,
+            };
+            gpr[7] = at;
+            let mut data = [0u8; 16];
+            for b in data.iter_mut() {
+                *b = rng.operand() as u8;
+            }
+            if (DATA..DATA + 0x3ff0).contains(&at) {
+                guest.poke(at, &data);
+            }
+            let s = State { gpr, rip: CODE, rflags: rng.status(), xmm: rng.xmm() };
+            let mut g1 = guest.clone();
+            let (want, we) = interpret(&s, &mut g1, 10);
+            let mut g2 = guest.clone();
+            let mut counts = Counts::default();
+            let opt =
+                Options { flagm: rng.below(2) == 0, order: order(&mut rng), ..Options::default() };
+            let (got, ge) = run_jit(&s, &mut g2, opt, 10, 0, &mut counts);
+            assert_eq!(ge, we, "{text} (round {round}): how it stopped, from {s:x?}");
+            assert_eq!(got, want, "{text} (round {round}): translated vs interpreted, from {s:x?}");
+            if let Some(page) = g2.same(&g1) {
+                panic!("{text} (round {round}): memory differs at page {page:#x}, from {s:x?}");
+            }
+            let aligned = (DATA..DATA + 0x4000).contains(&at) && at % 16 == 0;
+            if text.starts_with("interpreted") {
+                assert!(counts.interpreted > 0, "{text}: left to the interpreter");
+            } else if aligned || !text.contains('[') {
+                assert_eq!(counts.interpreted, 0, "{text}: translated");
+                translated += 1;
+            }
+        }
+    }
+    assert!(translated > forms.len() * 150, "{translated}");
 }
