@@ -195,6 +195,10 @@ pub trait Bus {
     /// read-modify-write is a loop over this.
     fn cmpxchg(&mut self, addr: u64, size: u8, expected: u128, new: u128)
     -> Result<u128, MemFault>;
+    /// MFENCE: every access before it is seen by the other processors
+    /// before any after it. Nothing to do where loads are not made ahead
+    /// of earlier stores (a platform running one thread at a time).
+    fn fence(&mut self) {}
     /// The time-stamp counter (RDTSC).
     fn rdtsc(&mut self) -> u64;
     /// RDTSCP's TSC_AUX (the processor number).

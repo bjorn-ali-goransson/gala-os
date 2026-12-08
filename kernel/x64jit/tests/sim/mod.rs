@@ -7,7 +7,8 @@
 //! differential tests catch it. An instruction outside the subset stops
 //! it (`Stop::Undefined`), which the tests treat as a failure.
 //!
-//! Ordered accesses (LDAR/STLR) to an unaligned address fault for
+//! Ordered accesses (LDAR/LDAPR/STLR) and the atomics (FEAT_LSE: the
+//! LD<op>, SWP, CAS and CASP forms) to an unaligned address fault for
 //! alignment, as without FEAT_LSE2: the strictest processor, so the
 //! fault path to the interpreter is exercised.
 
@@ -476,6 +477,81 @@ impl Sim {
                 }
                 _ => return Err(undefined),
             }
+            return Ok(());
+        }
+        // LDAPR (load-acquire RCpc register): an ordered access.
+        if w & 0x3fff_fc00 == 0x38bf_c000 {
+            let bytes = 1usize << bits(w, 31, 30);
+            let addr = self.xs(rn);
+            if !addr.is_multiple_of(bytes as u64) {
+                return Err(Stop::Align { pc, addr, write: false });
+            }
+            let v = mem.load(addr, bytes).map_err(|e| fault(pc, addr, false, e))?;
+            self.set_xr(rd, v, 64);
+            return Ok(());
+        }
+        // Atomic memory operations (FEAT_LSE): LDADD, LDCLR, LDEOR,
+        // LDSET, SWP; acquire and release change nothing here (one
+        // processor). Aligned or an alignment fault, as without
+        // FEAT_LSE2; a fault is a write's (the access reads and writes).
+        if w & 0x3f20_0c00 == 0x3820_0000 {
+            let bytes = 1usize << bits(w, 31, 30);
+            let m = ones(8 * bytes as u32);
+            let addr = self.xs(rn);
+            let s = self.xr(rm) & m;
+            let op = match (bits(w, 15, 15), bits(w, 14, 12)) {
+                (0, opc @ 0..=3) => opc,
+                (1, 0) => 4,
+                _ => return Err(undefined),
+            };
+            if !addr.is_multiple_of(bytes as u64) {
+                return Err(Stop::Align { pc, addr, write: true });
+            }
+            let old = mem.load(addr, bytes).map_err(|e| fault(pc, addr, true, e))?;
+            let new = match op {
+                0 => old.wrapping_add(s),
+                1 => old & !s,
+                2 => old ^ s,
+                3 => old | s,
+                _ => s,
+            } & m;
+            mem.store(addr, bytes, new).map_err(|e| fault(pc, addr, true, e))?;
+            self.set_xr(rd, old, 64);
+            return Ok(());
+        }
+        // CAS (compare and swap, any of its orderings).
+        if w & 0x3fa0_7c00 == 0x08a0_7c00 {
+            let bytes = 1usize << bits(w, 31, 30);
+            let m = ones(8 * bytes as u32);
+            let addr = self.xs(rn);
+            if !addr.is_multiple_of(bytes as u64) {
+                return Err(Stop::Align { pc, addr, write: true });
+            }
+            let old = mem.load(addr, bytes).map_err(|e| fault(pc, addr, true, e))?;
+            if old == self.xr(rm) & m {
+                mem.store(addr, bytes, self.xr(rd) & m).map_err(|e| fault(pc, addr, true, e))?;
+            }
+            self.set_xr(rm, old, 64);
+            return Ok(());
+        }
+        // CASP of two X registers (sz 1; the pairs even).
+        if w & 0xffa0_7c00 == 0x4820_7c00 {
+            if rm % 2 != 0 || rd % 2 != 0 || rm == 31 {
+                return Err(undefined);
+            }
+            let addr = self.xs(rn);
+            if !addr.is_multiple_of(16) {
+                return Err(Stop::Align { pc, addr, write: true });
+            }
+            let lo = mem.load(addr, 8).map_err(|e| fault(pc, addr, true, e))?;
+            let hi = mem.load(addr + 8, 8).map_err(|e| fault(pc, addr, true, e))?;
+            if lo == self.xr(rm) && hi == self.xr(rm + 1) {
+                let (nlo, nhi) = (self.xr(rd), self.xr(rd + 1));
+                mem.store(addr, 8, nlo).map_err(|e| fault(pc, addr, true, e))?;
+                mem.store(addr + 8, 8, nhi).map_err(|e| fault(pc, addr, true, e))?;
+            }
+            self.set_xr(rm, lo, 64);
+            self.set_xr(rm + 1, hi, 64);
             return Ok(());
         }
         // Load-acquire / store-release register.

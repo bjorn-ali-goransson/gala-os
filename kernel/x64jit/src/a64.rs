@@ -534,6 +534,45 @@ pub const fn stlr(size: Size, t: R, n: R) -> u32 {
     (size as u32) << 30 | 0x089f_fc00 | rn(n) | rd(t)
 }
 
+/// LDAPR (load-acquire RCpc, FEAT_LRCPC) of 1, 2, 4 or 8 bytes,
+/// zero-extended: Wt or Xt. Unlike LDAR it may be satisfied before an
+/// earlier STLR to another address is seen (the store-to-load reordering
+/// x86 allows too).
+pub const fn ldapr(size: Size, t: R, n: R) -> u32 {
+    (size as u32) << 30 | 0x38bf_c000 | rn(n) | rd(t)
+}
+
+/// The atomic memory operations of FEAT_LSE (C6.2: LDADD, LDCLR, LDEOR,
+/// LDSET), each with acquire and release semantics (the AL forms): Rt
+/// gets the old value (zero-extended), memory the old value op Rs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomicOp {
+    Add = 0,
+    /// Bit clear: memory AND NOT Rs.
+    Clr = 1,
+    Eor = 2,
+    /// Bit set: memory OR Rs.
+    Set = 3,
+}
+/// LD<op>AL Ws/Xs, Wt/Xt, [Xn|SP] of 1, 2, 4 or 8 bytes.
+pub const fn ld_atomic_al(size: Size, op: AtomicOp, s: R, t: R, n: R) -> u32 {
+    (size as u32) << 30 | 0x38e0_0000 | rm(s) | (op as u32) << 12 | rn(n) | rd(t)
+}
+/// SWPAL Ws/Xs, Wt/Xt, [Xn|SP]: Rt gets the old value, memory Rs.
+pub const fn swpal(size: Size, s: R, t: R, n: R) -> u32 {
+    (size as u32) << 30 | 0x38e0_8000 | rm(s) | rn(n) | rd(t)
+}
+/// CASAL Ws/Xs, Wt/Xt, [Xn|SP]: if memory equals Rs, memory gets Rt;
+/// Rs gets the old value either way.
+pub const fn casal(size: Size, s: R, t: R, n: R) -> u32 {
+    (size as u32) << 30 | 0x08e0_fc00 | rm(s) | rn(n) | rd(t)
+}
+/// CASPAL Xs, X(s+1), Xt, X(t+1), [Xn|SP]: the 16-byte compare and
+/// swap (s and t even; the first register of each pair the low half).
+pub const fn caspal(s: R, t: R, n: R) -> u32 {
+    0x4860_fc00 | rm(s) | rn(n) | rd(t)
+}
+
 // ---- branches, exceptions, system (C4.1.93) -----------------------------
 
 /// B to `words` instructions from here (signed, 26 bits).

@@ -919,6 +919,13 @@ impl<S: GuestSpace> Bus for SpaceBus<'_, S> {
         }
     }
 
+    /// A full barrier: the interpreter's loads (acquire) may be made
+    /// ahead of its earlier stores (release) to other addresses, which
+    /// MFENCE forbids.
+    fn fence(&mut self) {
+        core::sync::atomic::fence(Ordering::SeqCst);
+    }
+
     fn cmpxchg(
         &mut self,
         addr: u64,

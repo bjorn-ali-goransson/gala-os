@@ -6774,10 +6774,32 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       time); `vm_test` unchanged (65 interpreted, all SSE);
       `xmodify_test` 66-92 s either way: its time is the 3.8M
       instructions of the pages it rewrites, which step 9 leaves to the
-      interpreter (`HOT_WRITES`). What is left: SSE (steps 12, 13), LOCK
-      (step 11), DIV/IDIV, REP MOVS/STOS, RCL/RCR.
-   11. Memory ordering modes (plain accesses while single-threaded), LSE
-      or LL/SC for LOCK, CASP, alignment fixups; `user/tso_test`.
+      interpreter (`HOT_WRITES`). What is left: SSE (steps 12, 13),
+      DIV/IDIV, REP MOVS/STOS, RCL/RCR.
+   11. Done: x86's memory ordering (ARCHITECTURE "The x64 JIT on
+      ARM64", "Memory ordering"): loads LDAPR (LDAR without
+      FEAT_LRCPC), stores STLR, MFENCE/LFENCE/SFENCE as DMB
+      ISH/ISHLD/ISHST, LOCKed ADD/SUB/AND/OR/XOR/INC/DEC/NOT, XCHG with
+      memory, XADD, CMPXCHG and CMPXCHG16B as one FEAT_LSE atomic each
+      (CAS, CASP; a failed compare adds 0 to fault where x86's write
+      back would); every data abort in translated code now runs its
+      instruction in the interpreter, which raises x86's fault; the
+      interpreter's MFENCE a full barrier (`Bus::fence`).
+      `user/tso_test` (SB with MFENCE, a LOCKed instruction and XCHG,
+      MP, LOCK XADD/INC/ADD/CMPXCHG/CMPXCHG16B and an XCHG lock counted
+      by two threads on two processors) natively and in both twins;
+      `locked_forms` in `tests/diff.rs`. Under TCG on the x86 host the
+      store-to-load reordering shows (tens of the 10000 unfenced SB
+      rounds translated) and a translated MFENCE left out fails
+      (191 forbidden outcomes of 10000); MP's reorderings cannot show
+      there. Measured: `arm_x64_tso_test` 4.4 s -> 0.3 s in the
+      process, 144,700 instructions left to the interpreter -> 170.
+      Not done, by design: plain accesses for a process with one thread
+      (its loads are ordered against the kernel's writes to
+      KUSER_SHARED_DATA and other processes' to shared memory). Named
+      limits: LOCK on ADC/SBB/NEG/BTS/BTR/BTC and CMPXCHG8B, and an
+      access the alignment rules refuse, run in the interpreter each
+      time (no alignment fixups).
    12. SSE integer and moves on NEON.
    13. SSE floating point through FPCR (FEAT_AFP), gated on isa_test.
    14. Flag liveness, call/return prediction; the fpu_test twin.

@@ -20,7 +20,7 @@
 
 use x64emu::decode::{self, Insn, Map, Mem, Seg};
 
-use crate::a64::{self, Asm, Cond, Full, R, Shift, Size, W, XZR};
+use crate::a64::{self, Asm, AtomicOp, Cond, Full, R, Shift, Size, W, XZR};
 use crate::regs::{
     self, AF_SRC, BUDGET, OTHER, PF_SRC, RIP, SCRATCH, T0, T1, T2, T3, T4, TABLE, TEB, exit, gpr,
 };
@@ -42,12 +42,33 @@ pub struct Options {
     /// checked entry for the indirect-branch table, the budget at the
     /// entry, patchable direct exits, indirect exits through the table.
     pub chain: bool,
+    /// FEAT_LSE: LOCKed instructions and XCHG with memory as the atomic
+    /// memory operations (else the interpreter's).
+    pub lse: bool,
+    /// How guest loads and stores are made (`Order`).
+    pub order: Order,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { flagm: true, max_insns: 64, chain: false }
+        Options { flagm: true, max_insns: 64, chain: false, lse: true, order: Order::Rcsc }
     }
+}
+
+/// How translated code keeps x86's memory ordering (total store order:
+/// loads in order, stores in order, a store may pass a later load to
+/// another address; ARCHITECTURE "The x64 JIT on ARM64", "Memory
+/// ordering"). Never plain LDR/STR, not even for a process with one
+/// thread: its loads are ordered against writers outside it too (the
+/// kernel's time in KUSER_SHARED_DATA, read high, low, high again while
+/// another processor updates it; memory shared with another process).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    /// LDAPR/STLR (FEAT_LRCPC): TSO exactly, the store-to-load
+    /// reordering included.
+    Rcpc,
+    /// LDAR/STLR: stronger than TSO (a load waits for earlier stores).
+    Rcsc,
 }
 
 /// A direct exit of a chained block: the word at `patch` is a NOP the
@@ -570,7 +591,7 @@ impl Translator<'_> {
                 }
             },
             Loc::Mem => {
-                self.e(a64::ldar(Size::of(size), tmp, T0))?;
+                self.load(size, tmp, T0)?;
                 Ok(tmp)
             }
         }
@@ -589,8 +610,25 @@ impl Translator<'_> {
                     self.e(a64::bfi(W::X64, g, src, if high { 8 } else { 0 }, 8))
                 }
             },
-            Loc::Mem => self.e(a64::stlr(Size::of(size), src, T0)),
+            Loc::Mem => self.store(size, src, T0),
         }
+    }
+
+    /// A guest load of `size` bytes at `[n]` into `t`, zero-extended, as
+    /// `Options::order` says.
+    fn load(&mut self, size: u8, t: R, n: R) -> Result<(), Unsupported> {
+        let size = Size::of(size);
+        self.e(match self.opt.order {
+            Order::Rcpc => a64::ldapr(size, t, n),
+            Order::Rcsc => a64::ldar(size, t, n),
+        })
+    }
+
+    /// A guest store of the low `size` bytes of `t` at `[n]`: STLR
+    /// whatever the order (x86 keeps stores in order, and after the
+    /// loads before them).
+    fn store(&mut self, size: u8, t: R, n: R) -> Result<(), Unsupported> {
+        self.e(a64::stlr(Size::of(size), t, n))
     }
 
     fn mov(&mut self, w: W, d: R, s: R) -> Result<(), Unsupported> {
@@ -748,7 +786,7 @@ impl Translator<'_> {
     /// Pushes `value` (8 bytes): the store first, then rsp.
     fn push(&mut self, value: R) -> Result<(), Unsupported> {
         self.e(a64::sub_imm(W::X64, T0, gpr(4), 8))?;
-        self.e(a64::stlr(Size::D, value, T0))?;
+        self.store(8, value, T0)?;
         self.e(a64::mov_reg(W::X64, gpr(4), T0))
     }
 
@@ -756,7 +794,11 @@ impl Translator<'_> {
 
     fn insn(&mut self, insn: &Insn, rip: u64, next: u64) -> Tr {
         if insn.pfx & decode::LOCK != 0 {
-            return Err(Unsupported);
+            if insn.rep != 0 {
+                return Err(Unsupported);
+            }
+            self.locked(insn, next)?;
+            return Ok(Flow::Next);
         }
         // F2/F3 change what some instructions are; only the ones they
         // do not change are taken (REP RET, PAUSE).
@@ -860,7 +902,7 @@ impl Translator<'_> {
                 Ok(Flow::Next)
             }
             0x58..=0x5f if insn.osize64() == 8 => {
-                self.e(a64::ldar(Size::D, T1, gpr(4)))?;
+                self.load(8, T1, gpr(4))?;
                 self.e(a64::add_imm(W::X64, gpr(4), gpr(4), 8))?;
                 self.e(a64::mov_reg(W::X64, gpr(insn.op_reg()), T1))?;
                 Ok(Flow::Next)
@@ -894,9 +936,13 @@ impl Translator<'_> {
                 Ok(Flow::Next)
             }
             0x86 | 0x87 if insn.mem.is_none() => {
-                // With memory it is locked: the interpreter's.
                 let size = if op == 0x86 { 1 } else { size };
                 self.xchg(insn, size, Loc::Reg(insn.rm()), insn.reg())?;
+                Ok(Flow::Next)
+            }
+            // With memory it is locked, prefix or not.
+            0x86 | 0x87 => {
+                self.locked(insn, next)?;
                 Ok(Flow::Next)
             }
             0x98 => {
@@ -933,7 +979,7 @@ impl Translator<'_> {
                 Ok(Flow::Next)
             }
             0xc2 | 0xc3 => {
-                self.e(a64::ldar(Size::D, T1, gpr(4)))?;
+                self.load(8, T1, gpr(4))?;
                 let pop = 8 + if op == 0xc2 { insn.imm & 0xffff } else { 0 };
                 if pop < 4096 {
                     self.e(a64::add_imm(W::X64, gpr(4), gpr(4), pop as u32))?;
@@ -946,7 +992,7 @@ impl Translator<'_> {
             }
             0xc9 => {
                 // LEAVE: rsp = rbp, then pop rbp (the load first).
-                self.e(a64::ldar(Size::D, T1, gpr(5)))?;
+                self.load(8, T1, gpr(5))?;
                 self.e(a64::add_imm(W::X64, gpr(4), gpr(5), 8))?;
                 self.e(a64::mov_reg(W::X64, gpr(5), T1))?;
                 Ok(Flow::Next)
@@ -1065,6 +1111,16 @@ impl Translator<'_> {
             // access, no fault.
             0x0d if insn.mem.is_some() => Ok(Flow::Next),
             0x18..=0x1f => Ok(Flow::Next),
+            // LFENCE, MFENCE, SFENCE: x86's ordering of loads, of
+            // everything, of stores, as barriers of the inner shareable
+            // domain (every processor the program's threads run on).
+            0xae if insn.mem.is_none() && (5..=7).contains(&insn.ext()) => {
+                if insn.pfx & decode::OPSIZE != 0 {
+                    return Err(Unsupported);
+                }
+                self.e([a64::DMB_ISHLD, a64::DMB_ISH, a64::DMB_ISHST][usize::from(insn.ext() - 5)])?;
+                Ok(Flow::Next)
+            }
             0xa3 | 0xab | 0xb3 | 0xbb | 0xba => {
                 self.bit_test(insn, size, next)?;
                 Ok(Flow::Next)
@@ -1498,6 +1554,175 @@ impl Translator<'_> {
         let done = self.a.len();
         self.a.patch(end, a64::b((done - end) as i32));
         Ok(())
+    }
+
+    /// A LOCKed instruction (or XCHG with memory, always locked) as one
+    /// atomic memory operation of FEAT_LSE with acquire and release
+    /// semantics, which orders it with every access before and after as
+    /// x86's locked operations are. The atomic is the instruction's only
+    /// access and comes before any change to the guest's state (a fault
+    /// leaves nothing done); the flags are computed after it from the
+    /// old value it returns. LOCK on another instruction (#UD), on ADC,
+    /// SBB, NEG, BTS/BTR/BTC and CMPXCHG8B is the interpreter's.
+    fn locked(&mut self, insn: &Insn, next: u64) -> Tr0 {
+        if !self.opt.lse || insn.mem.is_none() {
+            return Err(Unsupported);
+        }
+        let op = insn.op;
+        let size = insn.osize();
+        match insn.map {
+            Map::Primary => match op {
+                0x00..=0x3f if op & 7 < 2 => {
+                    let size = if op & 1 == 0 { 1 } else { size };
+                    let dst = self.rm(insn, next)?;
+                    self.locked_alu(insn, Alu::from(op >> 3), size, dst, Src::Reg(insn.reg()))
+                }
+                0x80 | 0x81 | 0x83 => {
+                    let size = if op == 0x80 { 1 } else { size };
+                    let dst = self.rm(insn, next)?;
+                    self.locked_alu(insn, Alu::from(insn.ext()), size, dst, Src::Imm(insn.imm))
+                }
+                0x86 | 0x87 => {
+                    let size = if op == 0x86 { 1 } else { size };
+                    self.rm(insn, next)?;
+                    let v = self.get(insn, Loc::Reg(insn.reg()), size, T2)?;
+                    self.e(a64::swpal(Size::of(size), v, T1, T0))?;
+                    self.put(insn, Loc::Reg(insn.reg()), size, T1)
+                }
+                0xf6 | 0xf7 if insn.ext() == 2 => {
+                    // NOT: an exclusive OR with all ones; no flags.
+                    let size = if op == 0xf6 { 1 } else { size };
+                    self.rm(insn, next)?;
+                    self.a.mov_imm(T4, mask(size))?;
+                    self.e(a64::ld_atomic_al(Size::of(size), AtomicOp::Eor, T4, T1, T0))
+                }
+                0xfe | 0xff if insn.ext() < 2 => {
+                    let size = if op == 0xfe { 1 } else { size };
+                    let dec = insn.ext() == 1;
+                    self.rm(insn, next)?;
+                    self.a.mov_imm(T4, if dec { u64::MAX } else { 1 })?;
+                    self.e(a64::ld_atomic_al(Size::of(size), AtomicOp::Add, T4, T1, T0))?;
+                    self.incdec(dec, size, T2, T1)
+                }
+                _ => Err(Unsupported),
+            },
+            Map::M0F => match op {
+                0xb0 | 0xb1 => {
+                    // CMPXCHG: CASAL compares with a copy of rax and
+                    // returns the old value in it; the flags are CMP's
+                    // of rax with it, and rax gets it where they differ
+                    // (where they are equal rax is not written: a 32-bit
+                    // operand leaves its upper half).
+                    let size = if op == 0xb0 { 1 } else { size };
+                    self.rm(insn, next)?;
+                    let new = self.get(insn, Loc::Reg(insn.reg()), size, T2)?;
+                    self.e(a64::mov_reg(W::X64, T1, gpr(0)))?;
+                    self.e(a64::casal(Size::of(size), T1, new, T0))?;
+                    // Unequal, x86 writes the old value back (a locked
+                    // operation always writes): an atomic addition of 0
+                    // faults where that write would.
+                    self.e(a64::eor_reg(W::X64, T4, T1, gpr(0)))?;
+                    if size < 8 {
+                        self.e(a64::ubfx(W::X64, T4, T4, 0, 8 * u32::from(size)))?;
+                    }
+                    self.write_back_unless_zero(Size::of(size), T4)?;
+                    let rax = self.get(insn, Loc::Reg(0), size, T2)?;
+                    self.arith(Alu::Cmp, size, RESULT, rax, T1)?;
+                    let skip = self.a.len();
+                    self.e(0)?;
+                    self.put(insn, Loc::Reg(0), size, T1)?;
+                    let end = self.a.len();
+                    self.a.patch(skip, a64::b_cond(Cond::Eq, (end - skip) as i32));
+                    Ok(())
+                }
+                0xc0 | 0xc1 => {
+                    // XADD: the register gets the old value, memory the
+                    // sum; the flags are ADD's.
+                    let size = if op == 0xc0 { 1 } else { size };
+                    self.rm(insn, next)?;
+                    let v = self.get(insn, Loc::Reg(insn.reg()), size, T2)?;
+                    self.e(a64::ld_atomic_al(Size::of(size), AtomicOp::Add, v, T1, T0))?;
+                    self.arith(Alu::Add, size, RESULT, T1, v)?;
+                    self.put(insn, Loc::Reg(insn.reg()), size, T1)
+                }
+                0xc7 if insn.ext() == 1 && insn.rex_w() => self.cmpxchg16b(insn, next),
+                _ => Err(Unsupported),
+            },
+            _ => Err(Unsupported),
+        }
+    }
+
+    /// Unless `diff` is 0, an atomic addition of 0 to the `size` bytes at
+    /// [T0]: the write x86's failed compare-exchange makes, which CAS
+    /// does not (a fault there, before anything of the guest's changed,
+    /// gives the instruction to the interpreter, as every fault does).
+    fn write_back_unless_zero(&mut self, size: Size, diff: R) -> Tr0 {
+        let at = self.a.len();
+        self.e(0)?;
+        self.e(a64::ld_atomic_al(size, AtomicOp::Add, XZR, SCRATCH, T0))?;
+        let end = self.a.len();
+        self.a.patch(at, a64::cbz(W::X64, diff, (end - at) as i32));
+        Ok(())
+    }
+
+    /// A LOCKed ALU operation with a memory destination: ADD, SUB (an
+    /// addition of the negation), AND (a clear of the complement), OR,
+    /// XOR.
+    fn locked_alu(&mut self, insn: &Insn, op: Alu, size: u8, dst: Loc, src: Src) -> Tr0 {
+        if !matches!(dst, Loc::Mem) {
+            return Err(Unsupported);
+        }
+        let b = self.src(insn, src, size)?;
+        let (atomic, operand) = match op {
+            Alu::Add => (AtomicOp::Add, b),
+            Alu::Sub => {
+                self.e(a64::sub_reg(W::X64, T4, XZR, b))?;
+                (AtomicOp::Add, T4)
+            }
+            Alu::And => {
+                self.e(a64::mvn(W::X64, T4, b))?;
+                (AtomicOp::Clr, T4)
+            }
+            Alu::Or => (AtomicOp::Set, b),
+            Alu::Xor => (AtomicOp::Eor, b),
+            // ADC, SBB (their carry in), CMP (#UD).
+            _ => return Err(Unsupported),
+        };
+        self.e(a64::ld_atomic_al(Size::of(size), atomic, operand, T1, T0))?;
+        if op.logic() {
+            self.value(op, size, T4, T1, b)?;
+            self.logic_flags(size, T4)
+        } else {
+            self.arith(op, size, RESULT, T1, b)
+        }
+    }
+
+    /// LOCK CMPXCHG16B: CASPAL of rcx:rbx with rdx:rax, the pairs in
+    /// even registers (rdx:rax copied to x25:x24, rcx:rbx to x17:x16,
+    /// free inside a block); ZF alone says whether they were equal, and
+    /// rdx:rax get the old value where they were not. An address not
+    /// 16-byte aligned faults for alignment, and the interpreter raises
+    /// x86's #GP.
+    fn cmpxchg16b(&mut self, insn: &Insn, next: u64) -> Tr0 {
+        const LO: R = T2;
+        const HI: R = T3;
+        self.rm(insn, next)?;
+        self.e(a64::mov_reg(W::X64, LO, gpr(0)))?;
+        self.e(a64::mov_reg(W::X64, HI, gpr(2)))?;
+        self.e(a64::mov_reg(W::X64, RIP, gpr(3)))?;
+        self.e(a64::mov_reg(W::X64, SCRATCH, gpr(1)))?;
+        self.e(a64::caspal(LO, RIP, T0))?;
+        self.e(a64::eor_reg(W::X64, RIP, LO, gpr(0)))?;
+        self.e(a64::eor_reg(W::X64, SCRATCH, HI, gpr(2)))?;
+        self.e(a64::orr_reg(W::X64, RIP, RIP, SCRATCH))?;
+        self.write_back_unless_zero(Size::D, RIP)?;
+        self.e(a64::mrs_nzcv(T4))?;
+        self.e(a64::subs_imm(W::X64, XZR, RIP, 0))?;
+        self.e(a64::cset(W::X64, SCRATCH, Cond::Eq))?;
+        self.e(a64::bfi(W::X64, T4, SCRATCH, 30, 1))?;
+        self.e(a64::msr_nzcv(T4))?;
+        self.e(a64::csel(W::X64, gpr(0), gpr(0), LO, Cond::Eq))?;
+        self.e(a64::csel(W::X64, gpr(2), gpr(2), HI, Cond::Eq))
     }
 
     /// XCHG of register `b` (x86 number) with `a`.

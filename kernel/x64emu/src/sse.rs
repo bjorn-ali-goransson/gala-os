@@ -784,9 +784,15 @@ fn group15<B: Bus>(c: &mut Cpu, bus: &mut B, i: &Insn, next: u64, code: &[u8; MA
     }
     if i.mem.is_none() {
         return match i.ext() {
-            // LFENCE, MFENCE, SFENCE: the platform's memory accesses are
-            // already ordered at least as strongly.
-            5..=7 => Ok(Step::Next),
+            // MFENCE orders stores with later loads, which the
+            // platform's accesses may not (`Bus::fence`); LFENCE and
+            // SFENCE order loads with loads and stores with stores, as
+            // they already are.
+            6 => {
+                bus.fence();
+                Ok(Step::Next)
+            }
+            5 | 7 => Ok(Step::Next),
             _ => Err(ud()),
         };
     }

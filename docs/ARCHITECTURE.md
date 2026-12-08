@@ -934,8 +934,10 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   count branches around the flags, which it leaves), IMUL of two and
   three operands, MUL and IMUL into rdx:rax (32 and 64 bits),
   BT/BTS/BTR/BTC (a register operand, or memory with an immediate bit
-  offset), BSF/BSR (and F3 0F BC/BD, which the profile runs as them), and
-  the hint space (PREFETCH, NOP r/m, ENDBR64). Flags an instruction sets
+  offset), BSF/BSR (and F3 0F BC/BD, which the profile runs as them),
+  the hint space (PREFETCH, NOP r/m, ENDBR64), MFENCE/LFENCE/SFENCE, and
+  with FEAT_LSE the LOCKed ADD/SUB/AND/OR/XOR/INC/DEC/NOT, XCHG with
+  memory, LOCK XADD, CMPXCHG and CMPXCHG16B (below). Flags an instruction sets
   wholesale (a shift, a multiplication) are composed in a register and
   written with MSR NZCV; one that changes CF alone (BT) or CF and OF (a
   rotation) inserts them into NZCV's current value. 8 and 16-bit
@@ -945,19 +947,46 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   with a memory destination (their value needs C before the store),
   RCL/RCR, a shift of 8 or 16 bits by CL (a count past the width),
   DIV/IDIV, a shift by an immediate 0 with a memory operand (the
-  interpreter writes it back), LOCK, FS, string instructions, and a 66
+  interpreter writes it back), LOCK on ADC/SBB/NEG/BTS/BTR/BTC and
+  CMPXCHG8B (and every LOCK without FEAT_LSE), FS, string instructions,
+  and a 66
   prefix on a branch are the interpreter's. Anything
   else is an INTERP exit: the interpreter runs from there until it
   reaches an instruction the translator can start a block at.
   Undefined flags come out as the interpreter's (`x64emu::flags`), so
   a program cannot tell the two apart.
-- **Memory ordering**: every guest load is LDAR (or LDAPR) and every
-  store STLR, which keeps x86's ordering whatever the thread count; an
-  ordered access to an unaligned address that faults for alignment is
-  run by the interpreter (the fault mapper). Plain accesses for a
-  single-threaded process, LSE atomics for LOCK, and the alignment
-  fixups' retranslation are step 11; LOCKed instructions are
-  interpreted until then.
+- **Memory ordering** (`translate::Order`): x86's total store order
+  is kept by the accesses themselves. Every guest load is LDAPR (FEAT_LRCPC:
+  later loads and stores wait for it; it may be made before an earlier
+  STLR to another address, the one reordering TSO allows) or, without
+  FEAT_LRCPC, LDAR (stronger than needed); every store is STLR (after
+  every earlier access). MFENCE is DMB ISH (the only barrier TSO needs:
+  a store before a later load), LFENCE DMB ISHLD, SFENCE DMB ISHST. A
+  LOCKed instruction is one FEAT_LSE atomic with acquire and release
+  semantics (LDADDAL for ADD, SUB of the negation, INC, DEC, XADD;
+  LDCLRAL of the complement for AND; LDSETAL for OR; LDEORAL for XOR and
+  NOT; SWPAL for XCHG; CASAL for CMPXCHG; CASPAL for CMPXCHG16B, its
+  pairs in x25:x24 and x17:x16), which orders it with every access on
+  either side as x86's locked operations are; it is the instruction's
+  only access and comes before any change to the guest's state, and
+  the flags are computed after it from the old value it returns. A
+  failed CAS writes nothing where x86 writes the old value back, so
+  CMPXCHG adds 0 atomically when the values differ: the write faults
+  where x86's would. The accesses are never plain LDR/STR, not even in
+  a process with one thread: its loads are ordered against writers
+  outside it too (the kernel's time in KUSER_SHARED_DATA, read high,
+  low, high again while another processor updates it; memory shared
+  with another process). The interpreter's loads are acquires and its
+  stores releases, which may pass each other the same way, so its
+  MFENCE is `Bus::fence`, a full barrier (`SpaceBus`). Named limits:
+  an access the alignment rules refuse (an unaligned ordered access or
+  atomic without FEAT_LSE2) is the interpreter's at each run (the
+  alignment fixups' retranslation is not done); a LOCKed access split
+  across two cache lines is atomic only as the interpreter's
+  compare-exchange loop makes it. `user/tso_test` checks it on two
+  processors (store buffering with MFENCE, a LOCKed instruction and
+  XCHG between, message passing, the LOCKed counters' sums); under
+  TCG on an x86 host only the store-to-load reordering can show.
 - **Guest pages are never executable for the ARM processor**: an x64
   space is emulated (`UserSpace::emulate_code`, set when the process is
   created): every user leaf mapped or changed in it goes through
@@ -1050,9 +1079,13 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   exits, so system calls, exceptions, the user-return hook and the
   accounting have one path; a data abort maps back through the points
   of the block holding the pc (`Cache::left`: the chain may be blocks
-  away from where it entered) to a #PF at the faulting instruction
-  with C's polarity there (an alignment fault, or a write to a guarded
-  code page, instead runs that instruction in the interpreter). An IRQ
+  away from where it entered) to the faulting instruction's start with
+  C's polarity there, and the interpreter runs that instruction (a
+  write to a guarded code page first drops its translations): it raises
+  x86's fault, with x86's error code and address, which a data abort's
+  are not always (an atomic's fault does not say x86's way whether its
+  read or its write faulted; an unaligned access crossing into a
+  missing page may report its first byte). An IRQ
   taken in translated code is handled as any (the tick preempts it)
   but runs no user-return hook (the registers are mid-block): it ends
   the chain (above). The first call of a boot is a probe: a stub
@@ -1126,11 +1159,12 @@ Its tests: `kernel/x64jit`'s unit tests (the encoder's words against
 the Arm ARM's encodings, checked again by `cargo xtask x64jit-check`
 through llvm-objdump), `tests/sim` (an AArch64 simulator of the emitted
 subset, from the Arm ARM's pseudocode, decoding the words itself; its
-ordered accesses fault when unaligned, as without FEAT_LSE2) and
+ordered accesses and atomics fault when unaligned, as without
+FEAT_LSE2) and
 `tests/diff.rs`, which runs translated code on the simulator inside a
 harness doing what the kernel does at each exit (the next block, the
-interpreter for an instruction left to it or an unaligned access, a
-fault mapped back through the points): each translated form (233)
+interpreter for an instruction left to it, or at a fault mapped back
+through the points): each translated form (233)
 natively, interpreted and translated from the same random registers
 and flags, and 6000 random programs (translated forms and others,
 memory through pointers, read-only and missing pages, random block
@@ -1138,7 +1172,10 @@ lengths) translated against interpreted, exactly: registers, RFLAGS,
 memory and how they stopped (a fault's rip, error code and address
 included), half of them chained (a harness that links, fills the
 table and marks the budget at random IRQs as the kernel does);
-`chained_loops`, 1500 loops of direct and indirect calls translated
+`locked_forms`, the LOCKed forms, XCHG with memory and the fences
+from random registers and memory, aligned (each must be translated),
+unaligned, read-only and unmapped, with and without FEAT_LSE, LDAPR or
+LDAR; `chained_loops`, 1500 loops of direct and indirect calls translated
 chained against interpreted, with small budgets, IRQs and a table
 whose every empty slot collides; the `arm_x64_diff_*` twins
 (`ARM64_X64_DIFF_TWINS`, `x64jit=diff`, expecting no divergence); the

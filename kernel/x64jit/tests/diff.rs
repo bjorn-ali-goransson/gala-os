@@ -28,7 +28,7 @@ use sim::{MemErr, Sim, SimMem, Stop};
 use x64emu::flags::{AF, CF, DF, OF, PF, SF, STATUS, TF, ZF};
 use x64emu::{Bus, Cpu, Exit, MemFault};
 use x64jit::regs::{self, FlagState, exit};
-use x64jit::translate::{self, Code, Options, Point, Refused};
+use x64jit::translate::{self, Code, Options, Order, Point, Refused};
 
 const PAGE: u64 = 0x1000;
 
@@ -341,16 +341,15 @@ fn jit(
                     End::Exit(Exit::Exception { vector: sim.x[17] as u8, error: 0, cr2: None }),
                 );
             }
-            Stop::Fault { pc, addr, write, present } => {
-                counts.faults += 1;
-                let p = point(pc);
-                st.rip = s_rip(&cache, &st, p);
-                st.rflags = flags(p.inverted);
-                let error = u64::from(present) | u64::from(write) << 1 | 4;
-                return (st, End::Exit(Exit::Exception { vector: 14, error, cr2: Some(addr) }));
-            }
-            Stop::Align { pc, .. } => {
-                counts.aligns += 1;
+            // A data abort (an unaligned ordered access, a page fault):
+            // the interpreter runs the instruction from its starting
+            // state, and raises x86's fault if there is one.
+            Stop::Fault { pc, .. } | Stop::Align { pc, .. } => {
+                if matches!(stop, Stop::Align { .. }) {
+                    counts.aligns += 1;
+                } else {
+                    counts.faults += 1;
+                }
                 let p = point(pc);
                 st.rip = s_rip(&cache, &st, p);
                 st.rflags = flags(p.inverted);
@@ -670,17 +669,13 @@ fn jit_chained(
                     End::Exit(Exit::Exception { vector: sim.x[17] as u8, error: 0, cr2: None }),
                 );
             }
-            Stop::Fault { pc, addr, write, present } => {
-                counts.faults += 1;
-                let (rip, p, not_run) = fault_point(pc);
-                assert!(ran >= not_run, "a fault's accounting");
-                st.rip = rip;
-                st.rflags = flags(p.inverted);
-                let error = u64::from(present) | u64::from(write) << 1 | 4;
-                return (st, End::Exit(Exit::Exception { vector: 14, error, cr2: Some(addr) }));
-            }
-            Stop::Align { pc, .. } => {
-                counts.aligns += 1;
+            // As in `jit`: the interpreter's.
+            Stop::Fault { pc, .. } | Stop::Align { pc, .. } => {
+                if matches!(stop, Stop::Align { .. }) {
+                    counts.aligns += 1;
+                } else {
+                    counts.faults += 1;
+                }
                 let (rip, p, not_run) = fault_point(pc);
                 retired += ran - not_run;
                 st.rip = rip;
@@ -1205,7 +1200,13 @@ fn native() {
             let s = State { gpr, rip: CODE, rflags };
             let (want, we) = interpret(&s, &mut guest.clone(), 100);
             let mut counts = Counts::default();
-            let opt = Options { flagm: rng.below(2) == 0, max_insns: 64, chain: rng.below(2) == 0 };
+            let opt = Options {
+                flagm: rng.below(2) == 0,
+                max_insns: 64,
+                chain: rng.below(2) == 0,
+                lse: rng.below(2) == 0,
+                order: order(&mut rng),
+            };
             let (got, ge) = run_jit(&s, &mut guest.clone(), opt, 100, 0, &mut counts);
             assert_eq!(
                 counts.interpreted > 0,
@@ -1257,8 +1258,13 @@ const SECOND: &[u8] = &[
     0x1f, 0x40, 0x42, 0x44, 0x45, 0x46, 0x47, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x84, 0x85, 0x86,
     0x87, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0xb6, 0xb7,
     0xbe, 0xbf, 0xc8, 0xcb, 0xaf, 0xa3, 0xab, 0xb1, 0xc1, 0xbc, 0xb3, 0xbb, 0xba, 0xbd, 0x18, 0x1e,
-    0x0d, 0xa3, 0xba,
+    0x0d, 0xa3, 0xba, 0xb0, 0xc0, 0xc7, 0xae,
 ];
+
+/// One of the two ways of making guest loads (`Order`).
+fn order(rng: &mut Rng) -> Order {
+    if rng.below(2) == 0 { Order::Rcpc } else { Order::Rcsc }
+}
 
 /// One random instruction (its bytes), or None if it does not decode.
 fn random_insn(rng: &mut Rng) -> Option<Vec<u8>> {
@@ -1266,7 +1272,7 @@ fn random_insn(rng: &mut Rng) -> Option<Vec<u8>> {
     if rng.below(10) == 0 {
         b.push(0x66);
     }
-    if rng.below(30) == 0 {
+    if rng.below(12) == 0 {
         b.push(0xf0);
     }
     if rng.below(25) == 0 {
@@ -1370,6 +1376,8 @@ fn random_programs() {
             flagm: rng.below(2) == 0,
             max_insns: 1 + rng.below(64) as u32,
             chain: rng.below(2) == 0,
+            lse: rng.below(4) != 0,
+            order: order(&mut rng),
         };
         let irq = if rng.below(4) == 0 { 1 + rng.below(200) } else { 0 };
         let (got, ge) = run_jit(&s, &mut g2, opt, 2000, irq, &mut counts);
@@ -1483,8 +1491,13 @@ fn chained_loops() {
         let mut g1 = guest.clone();
         let (want, we) = interpret(&s, &mut g1, 100_000);
         let mut g2 = guest.clone();
-        let opt =
-            Options { flagm: rng.below(2) == 0, max_insns: 1 + rng.below(16) as u32, chain: true };
+        let opt = Options {
+            flagm: rng.below(2) == 0,
+            max_insns: 1 + rng.below(16) as u32,
+            chain: true,
+            lse: true,
+            order: order(&mut rng),
+        };
         let cap = 64 + rng.below(400);
         let irq = if rng.below(2) == 0 { 1 + rng.below(300) } else { 0 };
         let run = Run { budget: 100_000, cap, irq, collide: rng.below(2) == 0 };
@@ -1503,4 +1516,124 @@ fn chained_loops() {
     eprintln!("chained_loops: {compared} compared; {counts:?}");
     assert!(counts.links > 1000 && counts.fills > 1000, "{counts:?}");
     assert!(counts.budgets > 100 && counts.irqs > 100, "{counts:?}");
+}
+
+/// LOCKed instructions, XCHG with memory and the fences (ROADMAP XT
+/// step 2's step 11): translated (FEAT_LSE's atomics) against
+/// interpreted, registers, flags and memory, at aligned addresses (where
+/// each must be translated), unaligned ones (an alignment fault: the
+/// interpreter's), a read-only page and an unmapped one (the fault).
+/// The forms LOCK does not translate run in the interpreter.
+#[test]
+fn locked_forms() {
+    #[rustfmt::skip]
+    let forms: &[(&str, &[u8])] = &[
+        ("lock add [rdi], rcx", &[0xf0, 0x48, 0x01, 0x0f]),
+        ("lock add [rdi], ecx", &[0xf0, 0x01, 0x0f]),
+        ("lock add [rdi], cx", &[0x66, 0xf0, 0x01, 0x0f]),
+        ("lock add [rdi], cl", &[0xf0, 0x00, 0x0f]),
+        ("lock add [rdi], ah", &[0xf0, 0x00, 0x27]),
+        ("lock sub [rdi], rcx", &[0xf0, 0x48, 0x29, 0x0f]),
+        ("lock sub [rdi], dl", &[0xf0, 0x28, 0x17]),
+        ("lock and [rdi], ecx", &[0xf0, 0x21, 0x0f]),
+        ("lock and [rdi], dx", &[0x66, 0xf0, 0x21, 0x17]),
+        ("lock or [rdi], rdx", &[0xf0, 0x48, 0x09, 0x17]),
+        ("lock or byte [rdi], 0x81", &[0xf0, 0x80, 0x0f, 0x81]),
+        ("lock xor [rdi], ecx", &[0xf0, 0x31, 0x0f]),
+        ("lock add qword [rdi+8], -3", &[0xf0, 0x48, 0x83, 0x47, 0x08, 0xfd]),
+        ("lock sub dword [rdi], 0x12345678", &[0xf0, 0x81, 0x2f, 0x78, 0x56, 0x34, 0x12]),
+        ("lock and qword [rdi], -0x10000", &[0xf0, 0x48, 0x81, 0x27, 0x00, 0x00, 0xff, 0xff]),
+        ("lock xor word [rdi], 0x5a5a", &[0x66, 0xf0, 0x81, 0x37, 0x5a, 0x5a]),
+        ("lock inc qword [rdi]", &[0xf0, 0x48, 0xff, 0x07]),
+        ("lock dec dword [rdi]", &[0xf0, 0xff, 0x0f]),
+        ("lock inc byte [rdi]", &[0xf0, 0xfe, 0x07]),
+        ("lock dec word [rdi]", &[0x66, 0xf0, 0xff, 0x0f]),
+        ("lock not qword [rdi]", &[0xf0, 0x48, 0xf7, 0x17]),
+        ("lock not byte [rdi]", &[0xf0, 0xf6, 0x17]),
+        ("xchg [rdi], rcx", &[0x48, 0x87, 0x0f]),
+        ("xchg [rdi], ecx", &[0x87, 0x0f]),
+        ("xchg [rdi], dh", &[0x86, 0x37]),
+        ("lock xchg [rdi], dx", &[0x66, 0xf0, 0x87, 0x17]),
+        ("lock cmpxchg [rdi], rcx", &[0xf0, 0x48, 0x0f, 0xb1, 0x0f]),
+        ("lock cmpxchg [rdi], ecx", &[0xf0, 0x0f, 0xb1, 0x0f]),
+        ("lock cmpxchg [rdi], dx", &[0x66, 0xf0, 0x0f, 0xb1, 0x17]),
+        ("lock cmpxchg [rdi], cl", &[0xf0, 0x0f, 0xb0, 0x0f]),
+        ("lock cmpxchg [rdi], ah", &[0xf0, 0x0f, 0xb0, 0x27]),
+        ("lock xadd [rdi], rcx", &[0xf0, 0x48, 0x0f, 0xc1, 0x0f]),
+        ("lock xadd [rdi], edx", &[0xf0, 0x0f, 0xc1, 0x17]),
+        ("lock xadd [rdi], ch", &[0xf0, 0x0f, 0xc0, 0x2f]),
+        ("lock cmpxchg16b [rdi]", &[0xf0, 0x48, 0x0f, 0xc7, 0x0f]),
+        ("mfence", &[0x0f, 0xae, 0xf0]),
+        ("lfence", &[0x0f, 0xae, 0xe8]),
+        ("sfence", &[0x0f, 0xae, 0xf8]),
+        // The interpreter's: carry in, NEG, the bit tests, CMPXCHG8B.
+        ("interpreted: lock adc [rdi], ecx", &[0xf0, 0x11, 0x0f]),
+        ("interpreted: lock neg dword [rdi]", &[0xf0, 0xf7, 0x1f]),
+        ("interpreted: lock bts dword [rdi], 3", &[0xf0, 0x0f, 0xba, 0x2f, 0x03]),
+        ("interpreted: lock cmpxchg8b [rdi]", &[0xf0, 0x0f, 0xc7, 0x0f]),
+    ];
+    let mut rng = Rng(0x10c4_ed00_a70e_1c5d);
+    let mut translated = 0;
+    for &(text, bytes) in forms {
+        for round in 0..400 {
+            let mut guest = layout();
+            let mut code = bytes.to_vec();
+            code.push(0xcc);
+            guest.poke(CODE, &code);
+            let mut gpr = [0u64; 16];
+            for g in gpr.iter_mut() {
+                *g = rng.operand();
+            }
+            gpr[4] = STACK + 0x1000;
+            // Where: mostly aligned in the data pages, else unaligned,
+            // read-only or unmapped.
+            let at = match rng.below(16) {
+                0 => DATA + 1 + rng.below(0x3fe0),
+                1 => RO + rng.below(0x100) * 16,
+                2 => 0x4000_0000,
+                _ => DATA + rng.below(0x3fe) * 16,
+            };
+            gpr[7] = at;
+            let mut data = [0u8; 24];
+            for b in data.iter_mut() {
+                *b = rng.operand() as u8;
+            }
+            // CMPXCHG: equal half the time.
+            if rng.below(2) == 0 {
+                data[..8].copy_from_slice(&gpr[0].to_le_bytes());
+                data[8..16].copy_from_slice(&gpr[2].to_le_bytes());
+            }
+            if (DATA..DATA + 0x4000).contains(&at) {
+                guest.poke(at, &data);
+            }
+            let s = State { gpr, rip: CODE, rflags: rng.status() };
+            let mut g1 = guest.clone();
+            let (want, we) = interpret(&s, &mut g1, 10);
+            let mut g2 = guest.clone();
+            let mut counts = Counts::default();
+            let lse = rng.below(8) != 0;
+            let opt = Options {
+                flagm: rng.below(2) == 0,
+                lse,
+                order: order(&mut rng),
+                ..Options::default()
+            };
+            let (got, ge) = run_jit(&s, &mut g2, opt, 10, 0, &mut counts);
+            assert_eq!(ge, we, "{text} (round {round}): how it stopped, from {s:x?}");
+            assert_eq!(got, want, "{text} (round {round}): translated vs interpreted, from {s:x?}");
+            if let Some(page) = g2.same(&g1) {
+                panic!("{text} (round {round}): memory differs at page {page:#x}, from {s:x?}");
+            }
+            let fence = text.ends_with("fence");
+            let aligned = (DATA..DATA + 0x4000).contains(&at) && at % 16 == 0;
+            if (lse || fence) && aligned && !text.starts_with("interpreted") {
+                assert_eq!(counts.interpreted, 0, "{text}: translated");
+                translated += 1;
+            }
+            if text.starts_with("interpreted") || !lse && !fence {
+                assert!(counts.interpreted > 0, "{text}: left to the interpreter");
+            }
+        }
+    }
+    assert!(translated > forms.len() * 200, "{translated}");
 }

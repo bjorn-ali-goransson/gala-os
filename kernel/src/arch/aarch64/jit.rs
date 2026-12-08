@@ -40,7 +40,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use ::x64jit::regs::{self, FlagState, exit};
-use ::x64jit::translate::{self, Code, Link, MAX_LINKS, Options, Point, Refused};
+use ::x64jit::translate::{self, Code, Link, MAX_LINKS, Options, Order, Point, Refused};
 use x64emu::{Cpu, Exit};
 
 use super::interrupts::{
@@ -131,17 +131,27 @@ fn probe(space: &SpaceLock) {
         w[0],
         w[16]
     );
+    let opt = options();
     crate::info!(
-        "x64jit: EL0 probe: the stub at {va:#x} returned by svc #{imm:#x} (x0 41 -> 42); FlagM {}",
-        if options().flagm { "yes" } else { "no (CFINV emulated)" }
+        "x64jit: EL0 probe: the stub at {va:#x} returned by svc #{imm:#x} (x0 41 -> 42); FlagM {}; \
+         LSE {}; loads {}",
+        if opt.flagm { "yes" } else { "no (CFINV emulated)" },
+        if opt.lse { "yes" } else { "no (LOCK interpreted)" },
+        if opt.order == Order::Rcpc { "LDAPR" } else { "LDAR (no FEAT_LRCPC)" }
     );
 }
 
-/// Whether the processor has FEAT_FlagM (ID_AA64ISAR0_EL1.TS: CFINV).
+/// What the processor offers: FEAT_FlagM (ID_AA64ISAR0_EL1.TS: CFINV),
+/// FEAT_LSE (ID_AA64ISAR0_EL1.Atomic 2: the atomics LOCK becomes),
+/// FEAT_LRCPC (ID_AA64ISAR1_EL1.LRCPC: LDAPR, the loads TSO needs and no
+/// more; else LDAR).
 fn options() -> Options {
-    let flagm = (super::cpu::id_isar().0 >> 52) & 0xf != 0;
+    let (isar0, isar1) = super::cpu::id_isar();
+    let flagm = (isar0 >> 52) & 0xf != 0;
+    let lse = (isar0 >> 20) & 0xf >= 2;
+    let order = if (isar1 >> 20) & 0xf != 0 { Order::Rcpc } else { Order::Rcsc };
     // Chained except under `x64jit=diff`, which compares block by block.
-    Options { flagm, max_insns: MAX_INSNS as u32, chain: !diffing() }
+    Options { flagm, max_insns: MAX_INSNS as u32, chain: !diffing(), lse, order }
 }
 
 // ---- the code cache --------------------------------------------------------
@@ -1303,38 +1313,33 @@ pub fn run(
                 let dfsc = iss & 0x3f;
                 let write = iss & ISS_WNR != 0;
                 let far = frame.fault_address();
-                // A write to code the JIT holds translations of: they are
-                // dropped and the page writable again (`jit_wp`); the
-                // interpreter makes the store (the block it was in may be
-                // the one dropped).
-                let guarded = dfsc == DFSC_ALIGNMENT
-                    || (write && is_permission_fault(dfsc) && space.lock().unguard_code(far));
-                if guarded {
-                    if shadow.is_some() {
-                        // The block stopped where the interpreter did not.
-                        work.uncompared += 1;
-                    }
-                    if dfsc == DFSC_ALIGNMENT {
-                        // An unaligned ordered access: the interpreter's.
-                        work.unaligned += 1;
-                    }
-                    if let Some(e) = one(interpret, cpu, work, &mut left) {
-                        return Some(e);
-                    }
-                    if marked {
-                        work.irq_exits += 1;
-                        return Some(Exit::Budget);
-                    }
-                    continue;
+                if dfsc == DFSC_ALIGNMENT {
+                    // An unaligned ordered access or atomic.
+                    work.unaligned += 1;
+                } else if write && is_permission_fault(dfsc) && space.lock().unguard_code(far) {
+                    // A write to code the JIT holds translations of: they
+                    // are dropped and the page writable again (`jit_wp`).
+                } else {
+                    work.faults += 1;
                 }
-                work.faults += 1;
-                cpu.stats.exceptions += 1;
-                let present = u64::from(is_permission_fault(dfsc));
-                // A user-mode page fault's error code (P, W/R, U/S).
-                let error = present | u64::from(write) << 1 | 4;
-                let e = Exit::Exception { vector: x64emu::cpu::PF, error, cr2: Some(far) };
-                check(cpu, e, work);
-                return Some(e);
+                // The interpreter runs the instruction from its starting
+                // state (the block it was in may be the one dropped) and
+                // raises x86's fault if there is one: its error code and
+                // address are x86's, which a data abort's are not always
+                // (an atomic's read or write, the address an unaligned
+                // plain access crossing into an unmapped page reports).
+                if shadow.is_some() {
+                    // The block stopped where the interpreter did not.
+                    work.uncompared += 1;
+                }
+                if let Some(e) = one(interpret, cpu, work, &mut left) {
+                    return Some(e);
+                }
+                if marked {
+                    work.irq_exits += 1;
+                    return Some(Exit::Budget);
+                }
+                continue;
             }
             EC_INSTRUCTION_ABORT_LOWER => {
                 return Some(broken(cpu, &frame, rip, "an instruction abort"));

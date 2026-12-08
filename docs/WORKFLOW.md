@@ -1675,6 +1675,14 @@ Pitfalls:
   The `xmodify_test` twins take about 150 s each under TCG (one vCPU
   thread); filter with a substring (`boot-test x64_jit_xmodify`), the
   filter is not a regex.
+- Memory ordering: `tso_test` runs on x86-64 and in the translated and
+  interpreted twins (two threads pinned to processors 0 and 1). Its
+  `sb:` line counts the store-to-load reorderings the machine showed
+  (allowed; 0 means the run could not have caught a missing fence),
+  the others the forbidden outcomes. `cargo test -p x64jit --test diff
+  locked_forms` checks each LOCKed form against the interpreter on the
+  host. The probe's line says what the processor gave the JIT (`LSE`,
+  `loads LDAPR` or `LDAR`).
 
 Pitfalls:
 
@@ -1691,6 +1699,14 @@ Pitfalls:
   CL that may be 0) makes C x86's (`normal`) after its store, and
   nothing it still needs may sit in x17 then: without FEAT_FlagM the
   flip is MRS/EOR/MSR through x17 (the random programs run both).
+- A failed CAS does not write; x86's failed CMPXCHG does (and faults
+  on a read-only page). The translated CMPXCHG adds 0 atomically when
+  the values differ, before the flags change, so the fault comes where
+  x86's would and the interpreter redoes the instruction.
+- A data abort's ESR is not x86's error code: an atomic's says nothing
+  x86 would of read or write, an unaligned access crossing a page may
+  name its first byte. Every fault in translated code is the
+  interpreter's to raise; never build a #PF from the ESR.
 - `jit::is_call_frame` tells a JIT exit by where its frame is (below
   the caller's registers, not at the kernel stack's top): anything that
   returns to EL0 must keep SP_EL1 at the stack's top except
