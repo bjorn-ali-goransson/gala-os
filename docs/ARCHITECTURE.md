@@ -1208,7 +1208,9 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   reserved bit 1...); x20 and x21 the sources of AF and PF (PF is the
   parity of x21's low byte, AF bit 4 of x20 ^ x21); x22-x26
   temporaries; x27 the indirect-branch table's base, x28 the budget of
-  guest instructions (below); x29, x30 scratch. SF, ZF, CF and OF are NZCV's
+  guest instructions (below); x29 MXCSR (`regs::MXCSR`: `jit::run`
+  puts the thread's in and takes it back, LDMXCSR writes it, STMXCSR
+  reads it); x30 scratch. SF, ZF, CF and OF are NZCV's
   N, Z, C, V. Inside a block the translator tracks C's polarity (after
   SUBS, ARM's C is x86's borrow inverted) and makes it x86's again
   (CFINV, or MRS/EOR/MSR without FEAT_FlagM) at every exit, so at a
@@ -1226,9 +1228,12 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   0xf001 SYSCALL (x16 the rip after it), 0xf002 INTERP (x16 the
   instruction the interpreter runs), 0xf003 EXC (x16 the rip the
   exception reports, x17 its vector: INT3, UD2), 0xf004 BUDGET (x16
-  the block's rip, nothing of it run), 0xf005 FALLBACK (a
-  floating-point instruction the processor could not do exactly:
-  below; handled as a fault, its start found through the points). NT's
+  the block's rip, nothing of it run), 0xf005 FALLBACK (an
+  instruction the translation leaves to the interpreter at run time: a
+  floating-point one the processor could not do exactly, below; a DIV
+  or IDIV that raises #DE or needs a 128-bit dividend; an LDMXCSR of a
+  reserved bit; handled as a fault, its start found through the
+  points). NT's
   system call numbers are below 0x1000, and an `svc` from an ARM64
   program is never taken for one of these: the kernel knows an exit by
   its address, which is in the process's code cache.
@@ -1274,14 +1279,25 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   back to the state before the faulting guest instruction, from a side
   table per block (each guest instruction's host offset and the C
   polarity there); the NT layer gets a #PF at that rip with its address
-  and error code, as the interpreter would raise it.
+  and error code, as the interpreter would raise it. The one exception
+  is REP MOVS/STOS, which is restartable as x86's is: each iteration's
+  load and store come before its rsi, rdi and rcx move, so a fault
+  leaves them at the faulting element and the interpreter runs the
+  instruction on from there (raising the fault).
 - **What is translated** (the integer core): MOV and its immediate
   forms, LEA, MOVZX/MOVSX/MOVSXD, ADD/SUB/ADC/SBB/CMP/AND/OR/XOR/TEST
   (register, memory and immediate operands), INC/DEC/NEG/NOT,
   PUSH/POP, CALL/RET/JMP/Jcc (direct, and indirect through a register
   or memory, which ends the block with the target in x16), LEAVE,
   CMOVcc (32 and 64 bits), SETcc, NOP, XCHG of registers, BSWAP,
-  CWDE/CDQE/CDQ/CQO, CLD/STD, SYSCALL, INT3, UD2; SHL/SHR/SAR/ROL/ROR
+  CWDE/CDQE/CDQ/CQO, CLD/STD, PUSHF/POPF (64-bit; a POPF ends its
+  block, and one that sets TF takes an unlinked exit, so the
+  interpreter's loop single-steps from there), DIV/IDIV of every size
+  (UDIV/SDIV in 64 bits after range checks: a zero divisor, a quotient
+  that does not fit and a 128-bit dividend that is not rax's extension
+  leave by FALLBACK, and the interpreter raises #DE or divides), MOVS
+  and STOS of every size, REP or not (below), SYSCALL, INT3, UD2;
+  SHL/SHR/SAR/ROL/ROR
   by an immediate or 1 (every size) and by CL (32 and 64 bits: a zero
   count branches around the flags, which it leaves), IMUL of two and
   three operands, MUL and IMUL into rdx:rax (32 and 64 bits),
@@ -1290,9 +1306,19 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   the hint space (PREFETCH, NOP r/m, ENDBR64), MFENCE/LFENCE/SFENCE;
   the SSE moves (MOVAPS/MOVUPS and the PD forms, MOVSS, MOVSD,
   MOVDQA/MOVDQU, MOVD/MOVQ both ways), ANDPS/ANDNPS/ORPS/XORPS (and
-  PD), PAND/PANDN/POR/PXOR, PADD and PSUB of every lane size and
-  PCMPEQB/W/D on NEON, exact; SSE's floating point ("Floating point"
-  below). A 16-byte operand that must be
+  PD), PAND/PANDN/POR/PXOR, PADD and PSUB of every lane size,
+  PCMPEQB/W/D and PCMPGTB/W/D, PUNPCKL/H of every lane size (ZIP1/2),
+  PACKSSWB/PACKSSDW/PACKUSWB (SQXTN/SQXTUN, FPSR saved around them:
+  QC is no x86 flag), PSHUFD/PSHUFHW/PSHUFLW (an INS per lane moved),
+  PSRLW/D/Q, PSRAW/D, PSLLW/D/Q and PSRLDQ/PSLLDQ by an immediate
+  (USHR/SSHR/SHL, EXT with zero; a count past the lane zeroes, SAR's
+  saturates), PMOVMSKB (the top bits gathered by a multiply per half)
+  on NEON, exact; SSE's floating point and LDMXCSR/STMXCSR
+  ("Floating point" below). MOVS and STOS are plain LDR/STR between
+  two DMB ISH ("Memory ordering"), DF's step in a register; a REP runs
+  at most `x64emu::exec::REP_CHUNK` iterations (as the interpreter's
+  step does) and exits to itself while rcx is not zero, so a long
+  string meets the budget and IRQs between chunks; it ends its block. A 16-byte operand that must be
   aligned (MOVAPS, MOVDQA, a lane operation's m128) is tested first:
   misaligned, the code loads from the address's low four bits (a
   fault in the null page), and the interpreter, running the
@@ -1312,11 +1338,13 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   SBB of 8 and 16 bits (a carry in at bit 0 does not reach the top) and
   with a memory destination (their value needs C before the store),
   RCL/RCR, a shift of 8 or 16 bits by CL (a count past the width),
-  DIV/IDIV, a shift by an immediate 0 with a memory operand (the
+  a shift by an immediate 0 with a memory operand (the
   interpreter writes it back), LOCK on ADC/SBB/NEG/BTS/BTR/BTC and
-  CMPXCHG8B (and every LOCK without FEAT_LSE), FS, string instructions,
-  and a 66
-  prefix on a branch are the interpreter's. Anything
+  CMPXCHG8B (and every LOCK without FEAT_LSE), FS, MOVS/STOS with a
+  segment override or a 32-bit address size, the other string
+  instructions (LODS, SCAS, CMPS), the SSE shifts by a register,
+  PUSHF/POPF with a 66 prefix, and a 66 prefix on a branch are the
+  interpreter's. Anything
   else is an INTERP exit: the interpreter runs from there until it
   reaches an instruction the translator can start a block at.
   Undefined flags come out as the interpreter's (`x64emu::flags`), so
@@ -1345,7 +1373,11 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   the fast path ignores them, except an unmasked PE: the call then
   enters with FPSR.IDC set, so every floating-point instruction falls
   back and the interpreter raises #XM where it is inexact. MXCSR.PE is
-  FPSR.IXC merged back after the call (`regs::fp::mxcsr_after`). MIN
+  FPSR.IXC merged back after the call (`regs::fp::mxcsr_after`) into
+  x29's MXCSR. LDMXCSR sets x29, FPCR's rounding and FPSR (IXC = PE,
+  IDC = !PM) as the call's entry does; a reserved bit leaves by
+  FALLBACK (the interpreter's #GP); STMXCSR stores x29 with PE from
+  FPSR.IXC. MIN
   and MAX are FCMGT and BSL (x86's second-operand rule for NaNs and
   equal zeros; FCMGT raises IOC on any NaN, which falls back); a
   conversion to an integer is FRINTX (the rounding, IXC) then FCVTZS
@@ -1393,7 +1425,12 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   the flags are computed after it from the old value it returns. A
   failed CAS writes nothing where x86 writes the old value back, so
   CMPXCHG adds 0 atomically when the values differ: the write faults
-  where x86's would. The accesses are never plain LDR/STR, not even in
+  where x86's would. MOVS and STOS are the exception: plain LDR/STR
+  between a DMB ISH before and after the instruction, as x86's
+  fast-string operation may make a string's own stores in any order
+  but not with the accesses around it (Intel SDM Vol. 3A, Memory
+  Ordering, "Fast-String Operation and Out-of-Order Stores").
+  Otherwise the accesses are never plain LDR/STR, not even in
   a process with one thread: its loads are ordered against writers
   outside it too (the kernel's time in KUSER_SHARED_DATA, read high,
   low, high again while another processor updates it; memory shared
@@ -1603,7 +1640,8 @@ FEAT_LSE2) and
 `tests/diff.rs`, which runs translated code on the simulator inside a
 harness doing what the kernel does at each exit (the next block, the
 interpreter for an instruction left to it, or at a fault mapped back
-through the points): each translated form (233)
+through the points): each translated form (`CASES`, DIV and IDIV
+with dividends that raise #DE and fall back)
 natively, interpreted and translated from the same random registers
 and flags, and 6000 random programs (translated forms and others,
 memory through pointers, read-only and missing pages, random block
@@ -1613,6 +1651,11 @@ included), half of them chained (a harness that links, fills the
 table and marks the budget at random IRQs as the kernel does);
 `sse_forms`, the SSE moves and lane operations the same way (XMM
 registers compared, a store crossing into a read-only page);
+`string_forms`, MOVS and STOS of every size, REP or not, DF either
+way, overlapping, counts past a chunk, faulting in the middle on a
+read-only or a missing page; `flag_forms`, PUSHF/POPF (TF set by POPF
+included), LDMXCSR/STMXCSR (a reserved bit's #GP) among flag writers
+and floating point;
 `flag_liveness`, 4000 blocks of register flag writers and readers with
 loads that may fault, PUSHF and Jcc, exact with the pass and without
 and fewer words with it; `fp_forms`, the floating-point forms from

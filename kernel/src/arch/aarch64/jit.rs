@@ -1301,6 +1301,7 @@ fn enter_frame(cpu: &Cpu, va: u64, budget: u64) -> TrapFrame {
     w[regs::TEB.0 as usize] = cpu.gs_base;
     w[regs::TABLE.0 as usize] = TABLE_VA;
     w[regs::BUDGET.0 as usize] = budget;
+    w[regs::MXCSR.0 as usize] = u64::from(cpu.mxcsr);
     let f = regs::from_rflags(cpu.rflags());
     w[regs::OTHER.0 as usize] = f.other;
     w[regs::AF_SRC.0 as usize] = f.af_src;
@@ -1396,23 +1397,28 @@ pub fn run(
         let mut frame = enter_frame(cpu, va, given);
         super::x64::running_block(cpu.rip);
         // XMM i is V i in translated code (`x64jit::translate`'s SSE):
-        // loaded before, saved after, and FPCR/FPSR from MXCSR, whose PE
+        // loaded before, saved after, and FPCR/FPSR from MXCSR, which
+        // x29 carries (LDMXCSR writes it, STMXCSR reads it) and whose PE
         // takes FPSR.IXC after (`regs::fp`). Nothing between uses them
         // (the kernel is soft-float; a context switch saves and restores
-        // them with the thread).
+        // them with the thread). At a fault or a fallback x29 is the
+        // MXCSR of the instructions before it: an LDMXCSR writes it last.
         xmm_in(&cpu.xmm);
         fp_in(cpu.mxcsr);
         call(&mut frame);
-        cpu.mxcsr = regs::fp::mxcsr_after(cpu.mxcsr, fpsr());
+        let mxcsr = frame.user_regs().to_words()[regs::MXCSR.0 as usize] as u32;
+        cpu.mxcsr = regs::fp::mxcsr_after(mxcsr, fpsr());
         xmm_out(&mut cpu.xmm);
         work.entries += 1;
         let ec = u64::from(frame.vector());
         // An exit's `svc` (the return address is after it), a fault's
         // instruction.
         let pc = if ec == EC_SVC64 { frame.ip().wrapping_sub(4) } else { frame.ip() };
-        // A floating-point instruction the processor's arithmetic left
-        // to the interpreter: as a fault, at the instruction its `svc`
-        // is in, nothing of it done.
+        // An instruction the translation left to the interpreter at run
+        // time (a floating-point operand the processor's arithmetic
+        // differs on, a DIV that faults or needs 128 bits, an LDMXCSR of
+        // a reserved bit): as a fault, at the instruction its `svc` is
+        // in, nothing of it done.
         let fallback = ec == EC_SVC64 && (frame.error_code() & 0xffff) as u16 == exit::FALLBACK;
         let out = space.lock().jit_left(parity, pc, ec == EC_DATA_ABORT_LOWER || fallback);
         let rip = out.as_ref().map_or(cpu.rip, |o| o.rip);
@@ -1498,7 +1504,7 @@ pub fn run(
                     out.and_then(|o| o.at.map(|(at, p, before)| (at, p, before, o.insns)))
                 else {
                     let what = if fallback {
-                        "a floating-point fallback outside its block"
+                        "a fallback outside its block"
                     } else {
                         "a data abort outside its block"
                     };

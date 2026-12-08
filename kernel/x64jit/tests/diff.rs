@@ -302,11 +302,12 @@ fn jit(
         let f = regs::from_rflags(st.rflags);
         (sim.nzcv, sim.x[19], sim.x[20], sim.x[21]) = (f.nzcv, f.other, f.af_src, f.pf_src);
         (sim.fpcr, sim.fpsr) = (regs::fp::fpcr(st.mxcsr), regs::fp::fpsr(st.mxcsr));
+        sim.x[regs::MXCSR.0 as usize] = u64::from(st.mxcsr);
         sim.pc = HOST;
         let stop = sim.run(&block.words, HOST, guest, 100_000);
         st.gpr.copy_from_slice(&sim.x[..16]);
         st.xmm.copy_from_slice(&sim.v[..16]);
-        st.mxcsr = regs::fp::mxcsr_after(st.mxcsr, sim.fpsr);
+        st.mxcsr = regs::fp::mxcsr_after(sim.x[regs::MXCSR.0 as usize] as u32, sim.fpsr);
         let flags = |inverted| {
             regs::to_rflags(
                 &FlagState {
@@ -571,6 +572,7 @@ fn jit_chained(
         let given = (budget - retired).min(cap).max(64);
         sim.x[28] = given;
         (sim.fpcr, sim.fpsr) = (regs::fp::fpcr(st.mxcsr), regs::fp::fpsr(st.mxcsr));
+        sim.x[regs::MXCSR.0 as usize] = u64::from(st.mxcsr);
         sim.pc = HOST + (c.blocks[first].start + c.blocks[first].entry) as u64 * 4;
         let stop = loop {
             let mut mem = WithTable { guest, table: &c.table };
@@ -600,7 +602,7 @@ fn jit_chained(
         let ran = given - left;
         st.gpr.copy_from_slice(&sim.x[..16]);
         st.xmm.copy_from_slice(&sim.v[..16]);
-        st.mxcsr = regs::fp::mxcsr_after(st.mxcsr, sim.fpsr);
+        st.mxcsr = regs::fp::mxcsr_after(sim.x[regs::MXCSR.0 as usize] as u32, sim.fpsr);
         let flags = |inverted| {
             regs::to_rflags(
                 &FlagState {
@@ -826,6 +828,8 @@ enum Kind {
     Bt,
     /// BSF, BSR: ZF alone defined.
     Scan,
+    /// DIV, IDIV: every status flag undefined; #DE natively is not run.
+    Div,
 }
 
 impl Kind {
@@ -838,6 +842,7 @@ impl Kind {
             Kind::Mul => CF | OF,
             Kind::Bt => CF | ZF,
             Kind::Scan => ZF,
+            Kind::Div => 0,
             _ => STATUS,
         }
     }
@@ -1214,6 +1219,18 @@ static CASES: &[Case] = &[
     case!("bsf cx, dx", Kind::Scan, [0x66, 0x0f, 0xbc, 0xca]),
     case!("bsr ax, cx", Kind::Scan, [0x66, 0x0f, 0xbd, 0xc1]),
     case!("endbr64", Kind::Exact, [0xf3, 0x0f, 0x1e, 0xfa]),
+    case!("div rcx", Kind::Div, [0x48, 0xf7, 0xf1]),
+    case!("div ecx", Kind::Div, [0xf7, 0xf1]),
+    case!("div cx", Kind::Div, [0x66, 0xf7, 0xf1]),
+    case!("div cl", Kind::Div, [0xf6, 0xf1]),
+    case!("div ah", Kind::Div, [0xf6, 0xf4]),
+    case!("idiv rcx", Kind::Div, [0x48, 0xf7, 0xf9]),
+    case!("idiv ecx", Kind::Div, [0xf7, 0xf9]),
+    case!("idiv cx", Kind::Div, [0x66, 0xf7, 0xf9]),
+    case!("idiv cl", Kind::Div, [0xf6, 0xf9]),
+    case!("idiv ch", Kind::Div, [0xf6, 0xfd]),
+    case!("div rax", Kind::Div, [0x48, 0xf7, 0xf0]),
+    case!("idiv rdx", Kind::Div, [0x48, 0xf7, 0xfa]),
 ];
 
 const CODE: u64 = 0x1000_0000;
@@ -1234,6 +1251,7 @@ fn layout() -> Guest {
 fn native() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let mut checked = 0;
+    let (mut div_runs, mut div_fell_back) = (0u64, 0u64);
     for case in CASES {
         let mut guest = layout();
         let mut code = case.bytes.to_vec();
@@ -1245,6 +1263,20 @@ fn native() {
                 *g = rng.operand();
             }
             gpr[4] = STACK + 0x1000;
+            if case.kind == Kind::Div {
+                // A dividend whose high half is the low half's extension
+                // (zero or sign) most of the time, as compilers make it:
+                // the translated path; else the 128-bit one, the
+                // interpreter's.
+                gpr[2] = match rng.below(4) {
+                    0 => gpr[2],
+                    1 => 0,
+                    _ => ((gpr[0] as i64) >> 63) as u64,
+                };
+                if rng.below(4) == 0 {
+                    gpr[1] &= 0xff;
+                }
+            }
             let rflags = rng.status();
             let s = State { gpr, rip: CODE, rflags, xmm: rng.xmm(), mxcsr: MXCSR };
             let (want, we) = interpret(&s, &mut guest.clone(), 100);
@@ -1259,16 +1291,24 @@ fn native() {
                 liveness: true,
             };
             let (got, ge) = run_jit(&s, &mut guest.clone(), opt, 100, 0, &mut counts);
-            assert_eq!(
-                counts.interpreted > 0,
-                left_to_interpreter(case.text),
-                "{}: translated or not",
-                case.text
-            );
+            if case.kind == Kind::Div {
+                // Translated, or fallen back to the interpreter (#DE, a
+                // 128-bit dividend).
+                assert_eq!(counts.interpreted, counts.fallbacks, "{}: fallbacks", case.text);
+                div_fell_back += counts.fallbacks;
+                div_runs += 1;
+            } else {
+                assert_eq!(
+                    counts.interpreted > 0,
+                    left_to_interpreter(case.text),
+                    "{}: translated or not",
+                    case.text
+                );
+            }
             assert_eq!(ge, we, "{}: from {s:x?}", case.text);
             assert_eq!(got, want, "{}: translated vs interpreted, from {s:x?}", case.text);
             #[cfg(target_arch = "x86_64")]
-            {
+            if !matches!(we, End::Exit(Exit::Exception { vector: 0, .. })) {
                 let mut r = [gpr[0], gpr[1], gpr[2]];
                 let mut f = rflags;
                 (case.native)(&mut r, &mut f);
@@ -1290,6 +1330,9 @@ fn native() {
         }
     }
     assert_eq!(checked, CASES.len() * 300);
+    // DIV and IDIV: mostly translated, the rest exact through the
+    // interpreter.
+    assert!(div_fell_back > 0 && div_fell_back * 4 < div_runs * 3, "{div_fell_back} of {div_runs}");
 }
 
 /// Opcodes the random programs draw from: the translated forms, and
@@ -1312,6 +1355,7 @@ const SECOND: &[u8] = &[
     0x0d, 0xa3, 0xba, 0xb0, 0xc0, 0xc7, 0xae, 0x10, 0x11, 0x28, 0x29, 0x54, 0x55, 0x56, 0x57, 0x6e,
     0x6f, 0x7e, 0x7f, 0xd4, 0xd6, 0xdb, 0xdf, 0xeb, 0xef, 0xf8, 0xfb, 0xfc, 0xfe, 0x74, 0x76, 0x58,
     0x70, 0x2a, 0x2c, 0x2d, 0x2e, 0x2f, 0x51, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0xc2, 0xe6,
+    0x60, 0x63, 0x64, 0x67, 0x69, 0x6c, 0x71, 0x72, 0x73, 0xd7,
 ];
 
 /// One of the two ways of making guest loads (`Order`).
@@ -1764,8 +1808,46 @@ fn sse_forms() {
         ("pcmpeqb xmm1, xmm2", &[0x66, 0x0f, 0x74, 0xca]),
         ("pcmpeqw xmm1, xmm2", &[0x66, 0x0f, 0x75, 0xca]),
         ("pcmpeqd xmm1, [rdi]", &[0x66, 0x0f, 0x76, 0x0f]),
+        ("pcmpgtb xmm1, xmm2", &[0x66, 0x0f, 0x64, 0xca]),
+        ("pcmpgtw xmm1, [rdi]", &[0x66, 0x0f, 0x65, 0x0f]),
+        ("pcmpgtd xmm1, xmm2", &[0x66, 0x0f, 0x66, 0xca]),
+        ("punpcklbw xmm1, xmm2", &[0x66, 0x0f, 0x60, 0xca]),
+        ("punpcklwd xmm1, [rdi]", &[0x66, 0x0f, 0x61, 0x0f]),
+        ("punpckldq xmm1, xmm2", &[0x66, 0x0f, 0x62, 0xca]),
+        ("punpcklqdq xmm1, xmm2", &[0x66, 0x0f, 0x6c, 0xca]),
+        ("punpckhbw xmm1, xmm1", &[0x66, 0x0f, 0x68, 0xc9]),
+        ("punpckhwd xmm1, xmm2", &[0x66, 0x0f, 0x69, 0xca]),
+        ("punpckhdq xmm1, [rdi]", &[0x66, 0x0f, 0x6a, 0x0f]),
+        ("punpckhqdq xmm9, xmm2", &[0x66, 0x44, 0x0f, 0x6d, 0xca]),
+        ("packsswb xmm1, xmm2", &[0x66, 0x0f, 0x63, 0xca]),
+        ("packuswb xmm1, [rdi]", &[0x66, 0x0f, 0x67, 0x0f]),
+        ("packuswb xmm1, xmm1", &[0x66, 0x0f, 0x67, 0xc9]),
+        ("packssdw xmm1, xmm2", &[0x66, 0x0f, 0x6b, 0xca]),
+        ("pshufd xmm1, xmm2, 0x1b", &[0x66, 0x0f, 0x70, 0xca, 0x1b]),
+        ("pshufd xmm1, xmm1, 0x4e", &[0x66, 0x0f, 0x70, 0xc9, 0x4e]),
+        ("pshufd xmm1, [rdi], 0xe4", &[0x66, 0x0f, 0x70, 0x0f, 0xe4]),
+        ("pshufhw xmm1, xmm2, 0x1b", &[0xf3, 0x0f, 0x70, 0xca, 0x1b]),
+        ("pshuflw xmm3, [rdi], 0x93", &[0xf2, 0x0f, 0x70, 0x1f, 0x93]),
+        ("psrlw xmm1, 3", &[0x66, 0x0f, 0x71, 0xd1, 0x03]),
+        ("psrlw xmm1, 16", &[0x66, 0x0f, 0x71, 0xd1, 0x10]),
+        ("psraw xmm9, 15", &[0x66, 0x41, 0x0f, 0x71, 0xe1, 0x0f]),
+        ("psraw xmm1, 200", &[0x66, 0x0f, 0x71, 0xe1, 0xc8]),
+        ("psllw xmm1, 7", &[0x66, 0x0f, 0x71, 0xf1, 0x07]),
+        ("psrld xmm1, 31", &[0x66, 0x0f, 0x72, 0xd1, 0x1f]),
+        ("psrad xmm1, 33", &[0x66, 0x0f, 0x72, 0xe1, 0x21]),
+        ("pslld xmm1, 0", &[0x66, 0x0f, 0x72, 0xf1, 0x00]),
+        ("psrlq xmm1, 63", &[0x66, 0x0f, 0x73, 0xd1, 0x3f]),
+        ("psllq xmm1, 64", &[0x66, 0x0f, 0x73, 0xf1, 0x40]),
+        ("psrldq xmm1, 5", &[0x66, 0x0f, 0x73, 0xd9, 0x05]),
+        ("psrldq xmm1, 16", &[0x66, 0x0f, 0x73, 0xd9, 0x10]),
+        ("pslldq xmm1, 15", &[0x66, 0x0f, 0x73, 0xf9, 0x0f]),
+        ("pslldq xmm1, 0", &[0x66, 0x0f, 0x73, 0xf9, 0x00]),
+        ("pmovmskb ecx, xmm2", &[0x66, 0x0f, 0xd7, 0xca]),
+        ("pmovmskb r9, xmm15", &[0x66, 0x45, 0x0f, 0xd7, 0xcf]),
+        ("pmovmskb rax, xmm1", &[0x66, 0x48, 0x0f, 0xd7, 0xc1]),
         ("interpreted: rcpps xmm1, xmm2", &[0x0f, 0x53, 0xca]),
-        ("interpreted: pshufd xmm1, xmm2, 0x1b", &[0x66, 0x0f, 0x70, 0xca, 0x1b]),
+        ("interpreted: psrlw xmm1, xmm2", &[0x66, 0x0f, 0xd1, 0xca]),
+        ("interpreted: 66 0f 73 /4", &[0x66, 0x0f, 0x73, 0xe1, 0x03]),
     ];
     let mut rng = Rng(0x55e0_f0a1_7e57_0012);
     let mut translated = 0;
@@ -2161,4 +2243,201 @@ fn flag_liveness() {
     assert!(compared > 3000);
     // Most blocks have a flag result overwritten before it is read.
     assert!(words_on * 100 < words_off * 97, "{words_on} vs {words_off}");
+}
+
+/// MOVS and STOS (ROADMAP XT step 2's step 15): REP and single, every
+/// size, DF either way, overlapping, counts from 0 past a chunk
+/// (`x64emu::exec::REP_CHUNK`), into a read-only or a missing page (a
+/// fault in the middle: rsi, rdi and rcx at the faulting element),
+/// translated against interpreted, chained and not.
+#[test]
+fn string_forms() {
+    #[rustfmt::skip]
+    let forms: &[(&str, &[u8])] = &[
+        ("rep movsb", &[0xf3, 0xa4]),
+        ("rep movsw", &[0x66, 0xf3, 0xa5]),
+        ("rep movsd", &[0xf3, 0xa5]),
+        ("rep movsq", &[0xf3, 0x48, 0xa5]),
+        ("repne movsd", &[0xf2, 0xa5]),
+        ("rep stosb", &[0xf3, 0xaa]),
+        ("rep stosw", &[0x66, 0xf3, 0xab]),
+        ("rep stosd", &[0xf3, 0xab]),
+        ("rep stosq", &[0xf3, 0x48, 0xab]),
+        ("movsb", &[0xa4]),
+        ("movsq", &[0x48, 0xa5]),
+        ("stosw", &[0x66, 0xab]),
+        ("stosq", &[0x48, 0xab]),
+        ("interpreted: rep movsb fs:", &[0x64, 0xf3, 0xa4]),
+        ("interpreted: rep stosb, 32-bit addresses", &[0x67, 0xf3, 0xaa]),
+    ];
+    let mut rng = Rng(0x5770_5a4e_0000_0015);
+    let (mut translated, mut faulted, mut chunks) = (0, 0, 0);
+    for &(text, bytes) in forms {
+        for round in 0..300 {
+            let mut guest = layout();
+            let mut code = bytes.to_vec();
+            // Now and then a second one: the first's registers go on.
+            if rng.below(4) == 0 {
+                code.extend_from_slice(bytes);
+            }
+            code.push(0xcc);
+            guest.poke(CODE, &code);
+            let mut data = vec![0u8; 0x4000];
+            for d in data.iter_mut() {
+                *d = rng.below(256) as u8;
+            }
+            guest.poke(DATA, &data);
+            let mut gpr = [0u64; 16];
+            for g in gpr.iter_mut() {
+                *g = rng.operand();
+            }
+            gpr[4] = STACK + 0x1000;
+            gpr[1] = match rng.below(8) {
+                0 => 0,
+                1 => 1,
+                2 | 3 => rng.below(64),
+                4 | 5 => rng.below(3000),
+                6 => 4090 + rng.below(12),
+                _ => 4096 + rng.below(6000),
+            };
+            gpr[6] = DATA + rng.below(0x4000);
+            gpr[7] = match rng.below(8) {
+                // Overlapping the source, either side.
+                0 => gpr[6] + rng.below(16),
+                1 => gpr[6].wrapping_sub(rng.below(16)),
+                // The read-only page, a missing one.
+                2 => RO + rng.below(0x1000),
+                3 => 0x4000_0000 + rng.below(0x100),
+                _ => DATA + rng.below(0x4000),
+            };
+            let mut rflags = rng.status();
+            if rng.below(3) == 0 {
+                rflags |= DF;
+            }
+            let s = State { gpr, rip: CODE, rflags, xmm: rng.xmm(), mxcsr: MXCSR };
+            let mut g1 = guest.clone();
+            let (want, we) = interpret(&s, &mut g1, 1_000_000);
+            let mut g2 = guest.clone();
+            let mut counts = Counts::default();
+            let opt = Options {
+                flagm: rng.below(2) == 0,
+                chain: rng.below(2) == 0,
+                order: order(&mut rng),
+                ..Options::default()
+            };
+            let (got, ge) = run_jit(&s, &mut g2, opt, 1_000_000, 0, &mut counts);
+            assert_eq!(ge, we, "{text} (round {round}): how it stopped, from {s:x?}");
+            assert_eq!(got, want, "{text} (round {round}): translated vs interpreted, from {s:x?}");
+            if let Some(page) = g2.same(&g1) {
+                panic!("{text} (round {round}): memory differs at page {page:#x}, from {s:x?}");
+            }
+            let trapped = we == End::Exit(Exit::Exception { vector: 3, error: 0, cr2: None });
+            if text.starts_with("interpreted") {
+                assert!(counts.interpreted > 0, "{text}: left to the interpreter");
+            } else if trapped {
+                assert_eq!(counts.interpreted, 0, "{text}: translated");
+                translated += 1;
+                if s.gpr[1] > x64emu::exec::REP_CHUNK && text.starts_with("rep") {
+                    chunks += 1;
+                }
+            } else {
+                faulted += 1;
+            }
+        }
+    }
+    eprintln!(
+        "string_forms: {translated} translated to the end, {faulted} faulted, {chunks} past a chunk"
+    );
+    assert!(translated > 1500 && faulted > 500 && chunks > 50, "{translated} {faulted} {chunks}");
+}
+
+/// One piece of `flag_forms`' programs.
+fn flag_piece(rng: &mut Rng, out: &mut Vec<u8>) {
+    match rng.below(12) {
+        // PUSHF; POP rbx.
+        0 | 1 => out.extend_from_slice(&[0x9c, 0x5b]),
+        // PUSH rax; POPF (rax random, TF now and then: the trap after the
+        // next instruction).
+        2 | 3 => out.extend_from_slice(&[0x50, 0x9d]),
+        // Flag writers: ADD (C as x86's), SUB and CMP (C inverted), INC.
+        4 => out.extend_from_slice(&[0x48, 0x01, 0xd1]),
+        5 => out.extend_from_slice(&[0x48, 0x29, 0xd1]),
+        6 => out.extend_from_slice(&[0x39, 0xd1]),
+        7 => out.extend_from_slice(&[0xff, 0xc1]),
+        // STMXCSR [rdi]; LDMXCSR [rdi+4] (random, a reserved bit now and
+        // then: #GP).
+        8 => out.extend_from_slice(&[0x0f, 0xae, 0x1f]),
+        9 => out.extend_from_slice(&[0x0f, 0xae, 0x57, 0x04]),
+        // ADDSS xmm1, xmm2 (PE, the rounding); CVTSS2SI ecx, xmm2.
+        10 => out.extend_from_slice(&[0xf3, 0x0f, 0x58, 0xca]),
+        _ => out.extend_from_slice(&[0xf3, 0x0f, 0x2d, 0xca]),
+    }
+}
+
+/// PUSHF, POPF, LDMXCSR and STMXCSR (ROADMAP XT step 2's step 15) among
+/// flag writers and floating point: translated against interpreted,
+/// RFLAGS whatever C's polarity, TF set by POPF (the interpreter's trap
+/// after the next instruction), MXCSR's rounding, masks and PE through
+/// x29, a reserved bit's #GP.
+#[test]
+fn flag_forms() {
+    let mut rng = Rng(0xf1a6_57ac_0000_0015);
+    let mut compared = 0;
+    let (mut traps, mut gps) = (0, 0);
+    let mut translated = 0;
+    for round in 0..4000 {
+        let mut guest = layout();
+        let mut code = Vec::new();
+        for _ in 0..1 + rng.below(12) {
+            flag_piece(&mut rng, &mut code);
+        }
+        code.push(0xcc);
+        guest.poke(CODE, &code);
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.operand();
+        }
+        gpr[4] = STACK + 0x1000;
+        gpr[7] = DATA + rng.below(0x3f0) * 16;
+        // The value POPF takes: any bits, TF rarely.
+        gpr[0] = rng.next() & !x64emu::flags::TF;
+        if rng.below(16) == 0 {
+            gpr[0] |= x64emu::flags::TF;
+        }
+        let mut m = mxcsr(&mut rng);
+        if rng.below(16) == 0 {
+            m |= 1 << (16 + rng.below(16));
+        }
+        guest.poke(gpr[7] + 4, &m.to_le_bytes());
+        let mut xmm = rng.xmm();
+        xmm[1] = special_xmm(&mut rng, false);
+        xmm[2] = special_xmm(&mut rng, false);
+        let s = State { gpr, rip: CODE, rflags: rng.status(), xmm, mxcsr: mxcsr(&mut rng) };
+        let mut g1 = guest.clone();
+        let (want, we) = interpret(&s, &mut g1, 1000);
+        let mut g2 = guest.clone();
+        let mut counts = Counts::default();
+        let opt = Options {
+            flagm: rng.below(2) == 0,
+            chain: rng.below(2) == 0,
+            max_insns: 1 + rng.below(64) as u32,
+            ..Options::default()
+        };
+        let (got, ge) = run_jit(&s, &mut g2, opt, 1000, 0, &mut counts);
+        let program: Vec<String> = code.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(ge, we, "round {round}: how it stopped; {} from {s:x?}", program.join(" "));
+        assert_eq!(got, want, "round {round}: state; {} from {s:x?}", program.join(" "));
+        assert!(g2.same(&g1).is_none(), "round {round}: memory; {}", program.join(" "));
+        match we {
+            End::Exit(Exit::Exception { vector: 1, .. }) => traps += 1,
+            End::Exit(Exit::Exception { vector: 13, .. }) => gps += 1,
+            _ => {}
+        }
+        if counts.interpreted == counts.fallbacks {
+            translated += 1;
+        }
+        compared += 1;
+    }
+    eprintln!("flag_forms: {compared} compared, {translated} translated, {traps} #DB, {gps} #GP");
+    assert!(traps > 50 && gps > 50 && translated > 2000, "{translated} {traps} {gps}");
 }

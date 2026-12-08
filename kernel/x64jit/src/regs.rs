@@ -43,6 +43,11 @@ pub const TABLE: R = R(27);
 /// count added back). The kernel marks it at an IRQ (`MARK`) so a chain
 /// ends at the next block.
 pub const BUDGET: R = R(28);
+/// MXCSR (its low 32 bits): the kernel puts the thread's in at an entry
+/// and takes it back at the exit (`fp::mxcsr_after` merges PE from
+/// FPSR.IXC); LDMXCSR writes it, STMXCSR reads it. Its rounding and
+/// masks are FPCR's and FPSR's in translated code (`fp`).
+pub const MXCSR: R = R(29);
 /// Slots of the table, and the slot of a rip: `(rip ^ rip >> 12)`'s low
 /// bits (the translated probe computes the same).
 pub const TABLE_BITS: u32 = 12;

@@ -30,8 +30,10 @@ pub(crate) enum Step {
 pub(crate) type R<T> = Result<T, Exit>;
 
 /// Most iterations of a REP instruction in one step: it is restartable,
-/// so the platform gets control back (and the budget counts them).
-const REP_CHUNK: u64 = 4096;
+/// so the platform gets control back (and the budget counts them). The
+/// x64 JIT's REP MOVS/STOS stops after as many (`x64jit::translate`), so
+/// `x64jit=diff` sees both stop at the same iteration.
+pub const REP_CHUNK: u64 = 4096;
 
 pub(crate) fn pf(f: MemFault) -> Exit {
     Exit::Exception { vector: PF, error: f.error_code(), cr2: Some(f.addr) }

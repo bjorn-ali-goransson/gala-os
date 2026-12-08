@@ -6836,8 +6836,8 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       time); `vm_test` unchanged (65 interpreted, all SSE);
       `xmodify_test` 66-92 s either way: its time is the 3.8M
       instructions of the pages it rewrites, which step 9 leaves to the
-      interpreter (`HOT_WRITES`). What is left: SSE (steps 12, 13),
-      DIV/IDIV, REP MOVS/STOS, RCL/RCR.
+      interpreter (`HOT_WRITES`). What is left: RCL/RCR (SSE: steps
+      12, 13; DIV/IDIV, MOVS/STOS: step 15).
    11. Done: x86's memory ordering (ARCHITECTURE "The x64 JIT on
       ARM64", "Memory ordering"): loads LDAPR (LDAR without
       FEAT_LRCPC), stores STLR, MFENCE/LFENCE/SFENCE as DMB
@@ -6891,9 +6891,9 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       twin, translated only (`ARM64_X64_JIT_ONLY`): 36M instructions in
       2.0 s in the kernel under TCG, about 106 s interpreted; the
       `arm_x64_diff_*` twins 0 divergences (isa_test 910 blocks).
-      `arm_x64_isa_test`'s floating point now translated (what still
-      runs in the interpreter there is LDMXCSR/STMXCSR, PUSHF/POPF and
-      a few edge-case fallbacks). Left to the interpreter: RCP/RSQRT
+      `arm_x64_isa_test`'s floating point now translated (its
+      LDMXCSR/STMXCSR and PUSHF/POPF too since step 15; what runs in the
+      interpreter there is a few edge-case fallbacks). Left to the interpreter: RCP/RSQRT
       (x86's approximations), HADD/ADDSUB, ROUNDxx, DPPS, float
       shuffles and unpacks, MOVMSKPS/PD.
    14. Done in part: flag liveness (ARCHITECTURE "The x64 JIT on
@@ -6910,6 +6910,24 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       loaded host): between two flag writers there is nearly always a
       memory access, which must see exact flags in case it faults.
       Not done: call/return prediction.
+   15. Done: the integer and SSE forms the twins still ran in the
+      interpreter (ARCHITECTURE "The x64 JIT on ARM64", "What is
+      translated"): the SSE shifts by an immediate, PSHUFD/HW/LW,
+      PUNPCK*, PACK*, PCMPGT*, PMOVMSKB; DIV/IDIV (#DE and a 128-bit
+      dividend by FALLBACK); PUSHF/POPF; LDMXCSR/STMXCSR (MXCSR now in
+      x29); MOVS/STOS, REP or not, restartable at a fault and chunked as
+      the interpreter's step. `string_forms` and `flag_forms` in
+      `tests/diff.rs`, DIV/IDIV in `native`, the new lane forms in
+      `sse_forms`; 15 more golden words. Measured alone under TCG,
+      before -> after (instructions the interpreter ran for the JIT;
+      the process's time): `chain_test` 642 -> 62 (what is left: the
+      faults and unaligned accesses each run one), 357 -> 431 ms
+      (its work 282 ms -> 215-357 over three runs: noise, its spinning
+      thread retires what the time allows); `vm_test` 26 -> 26, 98 ->
+      79 ms; `fpu_test` 232 -> 189 (nothing left by opcode: the rest
+      are its 143 unaligned accesses and 27 faults), 854 -> 907 ms;
+      `xmodify_test` 3,853,638 -> 3,847,546 (CPUID and the pages it
+      rewrites, `HOT_WRITES`), 88 -> 64 s.
 3. Done: the boundary, measured and chosen (ARCHITECTURE "The
    boundary"): x64 DLLs loaded as on x86-64 and the system call
    translated, which the twins run. The system DLLs are 69-79% of the

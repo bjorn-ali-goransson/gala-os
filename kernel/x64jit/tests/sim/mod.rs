@@ -567,16 +567,128 @@ impl Sim {
                 return Ok(());
             }
         }
-        // INS (element) of the low S or D element.
-        if w & 0xffe0_fc00 == 0x6e00_0400 {
-            let bytes = match bits(w, 20, 16) {
-                0b00100 => 4,
-                0b01000 => 8,
-                _ => return Err(undefined),
+        // INS (element): imm5's lowest set bit the lane size, the
+        // destination's index above it; imm4 the source's.
+        if w & 0xffe0_8400 == 0x6e00_0400 {
+            let imm5 = bits(w, 20, 16);
+            let imm4 = bits(w, 14, 11);
+            if imm5 & 15 == 0 {
+                return Err(undefined);
+            }
+            let size = imm5.trailing_zeros();
+            let esize = 8u32 << size;
+            let (di, si) = (imm5 >> (size + 1), imm4 >> size);
+            let m = u128::from(ones(esize));
+            let src = (self.v[rn as usize] >> (si * esize)) & m;
+            let d = self.v[rd as usize] & !(m << (di * esize));
+            self.v[rd as usize] = d | src << (di * esize);
+            return Ok(());
+        }
+        // UMOV Xd, Vn.D[i].
+        if w & 0xffef_fc00 == 0x4e08_3c00 {
+            let i = bits(w, 20, 20);
+            let v = (self.v[rn as usize] >> (64 * i)) as u64;
+            self.set_xr(rd, v, 64);
+            return Ok(());
+        }
+        // SSHR, USHR, SHL (vector, 128 bits): immh's highest set bit the
+        // lane size.
+        if let op @ (0x4f00_0400 | 0x6f00_0400 | 0x4f00_5400) = w & 0xff80_fc00 {
+            let immh = bits(w, 22, 19);
+            if immh == 0 {
+                return Err(undefined);
+            }
+            let esize = 8u32 << (31 - immh.leading_zeros());
+            let immhb = bits(w, 22, 16);
+            let mask = u128::from(ones(esize));
+            let n = self.v[rn as usize];
+            let mut r = 0u128;
+            for k in 0..128 / esize {
+                let a = ((n >> (k * esize)) & mask) as u64;
+                let e = match op {
+                    0x4f00_5400 => (a << (immhb - esize)) & ones(esize),
+                    0x6f00_0400 => {
+                        let sh = 2 * esize - immhb;
+                        if sh >= 64 { 0 } else { a >> sh }
+                    }
+                    _ => {
+                        let sh = (2 * esize - immhb).min(63);
+                        (sign_extend(a, esize) >> sh) as u64 & ones(esize)
+                    }
+                };
+                r |= u128::from(e) << (k * esize);
+            }
+            self.v[rd as usize] = r;
+            return Ok(());
+        }
+        // EXT Vd.16B, Vn.16B, Vm.16B, #imm4.
+        if w & 0xffe0_8400 == 0x6e00_0000 {
+            let index = bits(w, 14, 11);
+            let (n, m) = (self.v[rn as usize], self.v[rm as usize]);
+            self.v[rd as usize] =
+                if index == 0 { n } else { (n >> (8 * index)) | (m << (8 * (16 - index))) };
+            return Ok(());
+        }
+        // ZIP1, ZIP2 (128 bits, any lane size).
+        if let op @ (0x4e00_3800 | 0x4e00_7800) = w & 0xff20_fc00 & !(3 << 22) {
+            let esize = 8u32 << bits(w, 23, 22);
+            let lanes = 128 / esize;
+            let base = if op == 0x4e00_7800 { lanes / 2 } else { 0 };
+            let (n, m) = (self.v[rn as usize], self.v[rm as usize]);
+            let mask = u128::from(ones(esize));
+            let mut r = 0u128;
+            for k in 0..lanes {
+                let src = if k % 2 == 0 { n } else { m };
+                let e = (src >> ((base + k / 2) * esize)) & mask;
+                r |= e << (k * esize);
+            }
+            self.v[rd as usize] = r;
+            return Ok(());
+        }
+        // CMGT (vector, 128 bits, any lane size).
+        if w & 0xff20_fc00 & !(3 << 22) == 0x4e20_3400 {
+            let esize = 8u32 << bits(w, 23, 22);
+            let (n, m) = (self.v[rn as usize], self.v[rm as usize]);
+            let mask = u128::from(ones(esize));
+            let mut r = 0u128;
+            for k in 0..128 / esize {
+                let a = sign_extend(((n >> (k * esize)) & mask) as u64, esize);
+                let b = sign_extend(((m >> (k * esize)) & mask) as u64, esize);
+                if a > b {
+                    r |= mask << (k * esize);
+                }
+            }
+            self.v[rd as usize] = r;
+            return Ok(());
+        }
+        // SQXTN(2), SQXTUN(2) to bytes or halfwords (FPSR.QC where a lane
+        // saturates).
+        if let op @ (0x0e21_4800 | 0x2e21_2800) = w & 0xbf3f_fc00
+            && bits(w, 23, 22) <= 1
+        {
+            let size = bits(w, 23, 22);
+            let esize = 8u32 << size;
+            let upper = bits(w, 30, 30) == 1;
+            let n = self.v[rn as usize];
+            let (lo, hi) = if op == 0x0e21_4800 {
+                (-(1i64 << (esize - 1)), (1i64 << (esize - 1)) - 1)
+            } else {
+                (0, (1i64 << esize) - 1)
             };
-            let m = u128::from(ones(8 * bytes));
-            let src = self.v[rn as usize] & m;
-            self.v[rd as usize] = (self.v[rd as usize] & !m) | src;
+            let mut half = 0u128;
+            for k in 0..64 / esize {
+                let x = sign_extend(((n >> (k * 2 * esize)) as u64) & ones(2 * esize), 2 * esize);
+                let s = x.clamp(lo, hi);
+                if s != x {
+                    self.fpsr |= fp::QC;
+                }
+                half |= u128::from(s as u64 & ones(esize)) << (k * esize);
+            }
+            self.v[rd as usize] = if upper {
+                (self.v[rd as usize] & u128::from(u64::MAX)) | half << 64
+            } else {
+                half
+            };
             return Ok(());
         }
         // FMOV: D to D, and between general and SIMD registers.

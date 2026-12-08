@@ -614,6 +614,8 @@ pub enum VArith {
     Add = 0x4e20_8400,
     Sub = 0x6e20_8400,
     Cmeq = 0x6e20_8c00,
+    /// Signed greater than.
+    Cmgt = 0x4e20_3400,
 }
 pub const fn varith(op: VArith, size: Size, d: R, n: R, m: R) -> u32 {
     op as u32 | (size as u32) << 22 | rm(m) | rn(n) | rd(d)
@@ -621,7 +623,61 @@ pub const fn varith(op: VArith, size: Size, d: R, n: R, m: R) -> u32 {
 /// INS Vd.S[0], Vn.S[0] (`bytes` 4) or Vd.D[0], Vn.D[0] (8): the low
 /// element, the rest of Vd kept.
 pub const fn ins_low(bytes: u32, d: R, n: R) -> u32 {
-    0x6e00_0400 | (if bytes == 8 { 0b01000 } else { 0b00100 }) << 16 | rn(n) | rd(d)
+    ins_elem(if bytes == 8 { Size::D } else { Size::S }, d, 0, n, 0)
+}
+/// INS Vd.T[di], Vn.T[si] (MOV element): one lane of `size` copied, the
+/// rest of Vd kept. imm5 holds the lane size (its lowest set bit) and
+/// the destination's index above it, imm4 the source's index.
+pub const fn ins_elem(size: Size, d: R, di: u32, n: R, si: u32) -> u32 {
+    let imm5 = ((di << 1) | 1) << (size as u32);
+    let imm4 = si << (size as u32);
+    0x6e00_0400 | (imm5 & 31) << 16 | (imm4 & 15) << 11 | rn(n) | rd(d)
+}
+/// UMOV Xd, Vn.D[index] (MOV): a doubleword lane into a general register.
+pub const fn umov_d(d: R, n: R, index: u32) -> u32 {
+    0x4e00_3c00 | (((index & 1) << 4) | 0b1000) << 16 | rn(n) | rd(d)
+}
+/// The vector shifts by an immediate on 128 bits (Advanced SIMD shift by
+/// immediate): SSHR and USHR by 1..=lane bits, SHL by 0..lane bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VShift {
+    Sshr = 0x4f00_0400,
+    Ushr = 0x6f00_0400,
+    Shl = 0x4f00_5400,
+}
+/// SSHR/USHR/SHL Vd.T, Vn.T, #shift on lanes of `size`: immh:immb is
+/// twice the lane's bits less the shift for a right shift, the lane's
+/// bits plus the shift for SHL.
+pub const fn vshift(op: VShift, size: Size, d: R, n: R, shift: u32) -> u32 {
+    let esize = 8u32 << (size as u32);
+    let immhb = match op {
+        VShift::Shl => esize + shift,
+        _ => 2 * esize - shift,
+    };
+    op as u32 | (immhb & 0x7f) << 16 | rn(n) | rd(d)
+}
+/// EXT Vd.16B, Vn.16B, Vm.16B, #index: bytes `index..16` of Vn, then
+/// bytes `0..index` of Vm (Vm:Vn shifted right by `index` bytes).
+pub const fn ext(d: R, n: R, m: R, index: u32) -> u32 {
+    0x6e00_0000 | rm(m) | (index & 15) << 11 | rn(n) | rd(d)
+}
+/// ZIP1 (`high` false: the low halves) or ZIP2 Vd.T, Vn.T, Vm.T: lanes of
+/// `size` interleaved, Vn's first.
+pub const fn zip(high: bool, size: Size, d: R, n: R, m: R) -> u32 {
+    0x4e00_3800 | (high as u32) << 14 | (size as u32) << 22 | rm(m) | rn(n) | rd(d)
+}
+/// The saturating narrowings of signed lanes: SQXTN (to signed), SQXTUN
+/// (to unsigned); either sets FPSR.QC when a lane saturates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Narrow {
+    Sqxtn = 0x0e21_4800,
+    Sqxtun = 0x2e21_2800,
+}
+/// SQXTN/SQXTUN Vd.Tb, Vn.Ta (`upper` false: into the low half, the upper
+/// half zeroed) or SQXTN2/SQXTUN2 (into the upper half, the low half
+/// kept); `size` is the narrow lanes'.
+pub const fn narrow(op: Narrow, upper: bool, size: Size, d: R, n: R) -> u32 {
+    op as u32 | (upper as u32) << 30 | (size as u32) << 22 | rn(n) | rd(d)
 }
 /// FMOV Dd, Dn: the low 64 bits, the rest zeroed.
 pub const fn fmov_d(d: R, n: R) -> u32 {

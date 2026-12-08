@@ -21,7 +21,8 @@
 use x64emu::decode::{self, Insn, Map, Mem, Seg};
 
 use crate::a64::{
-    self, Asm, AtomicOp, Cond, FArith, FCmp, Fp, Full, R, Shift, Size, VArith, VLogic, W, XZR,
+    self, Asm, AtomicOp, Cond, FArith, FCmp, Fp, Full, Narrow, R, Shift, Size, VArith, VLogic,
+    VShift, W, XZR,
 };
 use crate::regs::{
     self, AF_SRC, BUDGET, OTHER, PF_SRC, RIP, SCRATCH, T0, T1, T2, T3, T4, TABLE, TEB, exit, gpr,
@@ -997,8 +998,8 @@ impl Translator<'_> {
         // F2/F3 change what some instructions are; only the ones they
         // do not change are taken (REP RET, PAUSE).
         let ignores_rep = match insn.map {
-            // REP RET, PAUSE.
-            Map::Primary => matches!(insn.op, 0xc3 | 0xc2 | 0x90),
+            // REP RET, PAUSE; MOVS and STOS take it (`string`).
+            Map::Primary => matches!(insn.op, 0xc3 | 0xc2 | 0x90 | 0xa4 | 0xa5 | 0xaa | 0xab),
             // The hint space (ENDBR64 is F3 0F 1E FA); TZCNT and LZCNT,
             // which the profile does not have, are BSF and BSR.
             Map::M0F => matches!(insn.op, 0x0d | 0x18..=0x1f | 0xbc | 0xbd) && insn.rep == 0xf3,
@@ -1021,13 +1022,13 @@ impl Translator<'_> {
             return Err(Unsupported);
         }
         match insn.map {
-            Map::Primary => self.primary(insn, next),
+            Map::Primary => self.primary(insn, rip, next),
             Map::M0F => self.map0f(insn, rip, next),
             _ => Err(Unsupported),
         }
     }
 
-    fn primary(&mut self, insn: &Insn, next: u64) -> Tr {
+    fn primary(&mut self, insn: &Insn, rip: u64, next: u64) -> Tr {
         let op = insn.op;
         let size = insn.osize();
         match op {
@@ -1139,6 +1140,12 @@ impl Translator<'_> {
                 self.locked(insn, next)?;
                 Ok(Flow::Next)
             }
+            0x9c if insn.osize64() == 8 => {
+                self.pushf()?;
+                Ok(Flow::Next)
+            }
+            0x9d if insn.osize64() == 8 => self.popf(next),
+            0xa4 | 0xa5 | 0xaa | 0xab => self.string(insn, rip, next),
             0x98 => {
                 match size {
                     8 => self.e(a64::sxt(W::X64, gpr(0), gpr(0), 32))?,
@@ -1235,7 +1242,7 @@ impl Translator<'_> {
                         }
                     }
                     4 | 5 => self.mul_wide(insn, size, dst, insn.ext() == 5)?,
-                    _ => return Err(Unsupported),
+                    _ => self.div(insn, size, dst, insn.ext() == 7)?,
                 }
                 Ok(Flow::Next)
             }
@@ -1313,6 +1320,19 @@ impl Translator<'_> {
                     return Err(Unsupported);
                 }
                 self.e([a64::DMB_ISHLD, a64::DMB_ISH, a64::DMB_ISHST][usize::from(insn.ext() - 5)])?;
+                Ok(Flow::Next)
+            }
+            // LDMXCSR, STMXCSR (MXCSR in x29: `regs::MXCSR`).
+            0xae if insn.mem.is_some() && matches!(insn.ext(), 2 | 3) => {
+                if insn.pfx & decode::OPSIZE != 0 {
+                    return Err(Unsupported);
+                }
+                self.rm(insn, next)?;
+                if insn.ext() == 2 {
+                    self.ldmxcsr()?
+                } else {
+                    self.stmxcsr()?
+                }
                 Ok(Flow::Next)
             }
             0xa3 | 0xab | 0xb3 | 0xbb | 0xba => {
@@ -1659,6 +1679,324 @@ impl Translator<'_> {
         self.e(a64::mov_reg(W::X64, gpr(2), hi))?;
         // T3 is `set_flags`' own: the flags from rax.
         self.set_flags(size, gpr(0), ovf, Some(ovf))
+    }
+
+    /// PUSHF (64 bits): RFLAGS composed from NZCV (C in x86's sense),
+    /// PF's and AF's sources and the other bits, VM and RF read as 0 (the
+    /// interpreter's), then pushed.
+    fn pushf(&mut self) -> Tr0 {
+        let (f, nz, t) = (T1, T2, T3);
+        let keep = a64::logical_imm(W::X64, !(3u64 << 16)).ok_or(Unsupported)?;
+        let two = a64::logical_imm(W::X64, 2).ok_or(Unsupported)?;
+        let szf =
+            a64::logical_imm(W::X64, x64emu::flags::SF | x64emu::flags::ZF).ok_or(Unsupported)?;
+        let one = a64::logical_imm(W::X64, 1).ok_or(Unsupported)?;
+        let af = a64::logical_imm(W::X64, x64emu::flags::AF).ok_or(Unsupported)?;
+        self.e(a64::and_imm(W::X64, f, OTHER, keep))?;
+        self.e(a64::orr_imm(W::X64, f, f, two))?;
+        self.e(a64::mrs_nzcv(nz))?;
+        // N and Z at bits 31 and 30 are SF and ZF's 7 and 6.
+        self.e(a64::lsr_imm(W::X64, t, nz, 24))?;
+        self.e(a64::and_imm(W::X64, t, t, szf))?;
+        self.e(a64::orr_reg(W::X64, f, f, t))?;
+        self.e(a64::ubfx(W::X64, t, nz, 29, 1))?;
+        if self.inv {
+            self.e(a64::eor_imm(W::X64, t, t, one))?;
+        }
+        self.e(a64::orr_reg(W::X64, f, f, t))?;
+        self.e(a64::ubfx(W::X64, t, nz, 28, 1))?;
+        self.e(a64::orr_shifted(W::X64, f, f, t, Shift::Lsl, 11))?;
+        self.cond_value(0xa, t)?;
+        self.e(a64::orr_shifted(W::X64, f, f, t, Shift::Lsl, 2))?;
+        self.e(a64::eor_reg(W::X64, t, AF_SRC, PF_SRC))?;
+        self.e(a64::and_imm(W::X64, t, t, af))?;
+        self.e(a64::orr_reg(W::X64, f, f, t))?;
+        self.push(f)
+    }
+
+    /// POPF (64 bits): the status flags and what else user mode may
+    /// change (TF, DF, AC, ID, NT; IF and IOPL are kept, the
+    /// interpreter's `USER_WRITABLE`) from the popped value. It ends the
+    /// block: a TF it sets must reach the kernel's loop, which runs the
+    /// interpreter (the trap after the next instruction), so that exit is
+    /// never linked.
+    fn popf(&mut self, next: u64) -> Tr {
+        let v = T1;
+        let writable = x64emu::flags::USER_WRITABLE & !x64emu::flags::STATUS;
+        let one = a64::logical_imm(W::X64, 1).ok_or(Unsupported)?;
+        let af = a64::logical_imm(W::X64, x64emu::flags::AF).ok_or(Unsupported)?;
+        self.load(8, v, gpr(4))?;
+        self.e(a64::add_imm(W::X64, gpr(4), gpr(4), 8))?;
+        self.a.mov_imm(T3, writable)?;
+        self.e(a64::and_reg(W::X64, T2, v, T3))?;
+        self.e(a64::bic_reg(W::X64, OTHER, OTHER, T3))?;
+        self.e(a64::orr_reg(W::X64, OTHER, OTHER, T2))?;
+        // SF and ZF (7, 6) to N and Z, CF to C, OF (11) to V.
+        self.e(a64::ubfx(W::X64, T2, v, 6, 2))?;
+        self.e(a64::lsl_imm(W::X64, T2, T2, 30))?;
+        self.e(a64::ubfx(W::X64, T3, v, 0, 1))?;
+        self.e(a64::orr_shifted(W::X64, T2, T2, T3, Shift::Lsl, 29))?;
+        self.e(a64::ubfx(W::X64, T3, v, 11, 1))?;
+        self.e(a64::orr_shifted(W::X64, T2, T2, T3, Shift::Lsl, 28))?;
+        self.e(a64::msr_nzcv(T2))?;
+        self.inv = false;
+        // PF from an even source (0) when set, an odd one (1) when not; AF
+        // bit 4 of AF_SRC ^ PF_SRC.
+        self.e(a64::ubfx(W::X64, T3, v, 2, 1))?;
+        self.e(a64::eor_imm(W::X64, PF_SRC, T3, one))?;
+        self.e(a64::and_imm(W::X64, T3, v, af))?;
+        self.e(a64::eor_reg(W::X64, AF_SRC, PF_SRC, T3))?;
+        let trap = self.a.len();
+        self.e(0)?;
+        self.a.mov_imm(RIP, next)?;
+        self.e(a64::svc(exit::NEXT))?;
+        let to = self.a.len();
+        self.a.patch(trap, a64::tbz(v, 8, (to - trap) as i32));
+        self.exit_to(next, exit::NEXT)?;
+        Ok(Flow::End)
+    }
+
+    /// LDMXCSR m32 (its address in T0): MXCSR (`regs::MXCSR`) and what
+    /// the processor's floating point takes from it, as the kernel sets
+    /// them at an entry (`regs::fp`): FPCR = FZ and RC's rounding, FPSR =
+    /// IXC for PE, IDC when PE is unmasked. A reserved bit set falls back
+    /// (the interpreter raises #GP).
+    fn ldmxcsr(&mut self) -> Tr0 {
+        let v = T1;
+        let fz = a64::logical_imm(W::X64, regs::fp::FZ).ok_or(Unsupported)?;
+        let one = a64::logical_imm(W::X64, 1).ok_or(Unsupported)?;
+        self.load(4, v, T0)?;
+        self.e(a64::lsr_imm(W::W32, T2, v, 16))?;
+        let reserved = self.a.len();
+        self.e(0)?;
+        // RC (bits 13, 14: nearest, down, up, zero) to RMode (RN, RM, RP,
+        // RZ: 0, 2, 1, 3): its two bits swapped.
+        self.e(a64::ubfx(W::X64, T2, v, 13, 1))?;
+        self.e(a64::ubfx(W::X64, T3, v, 14, 1))?;
+        self.e(a64::orr_shifted(W::X64, T2, T3, T2, Shift::Lsl, 1))?;
+        self.e(a64::lsl_imm(W::X64, T2, T2, regs::fp::RMODE_SHIFT))?;
+        self.e(a64::orr_imm(W::X64, T2, T2, fz))?;
+        self.e(a64::msr_fpcr(T2))?;
+        // PE (5) to IXC (4); PM (12) clear to IDC (7).
+        self.e(a64::ubfx(W::X64, T2, v, 5, 1))?;
+        self.e(a64::ubfx(W::X64, T3, v, 12, 1))?;
+        self.e(a64::eor_imm(W::X64, T3, T3, one))?;
+        self.e(a64::lsl_imm(W::X64, T3, T3, 7))?;
+        self.e(a64::orr_shifted(W::X64, T2, T3, T2, Shift::Lsl, 4))?;
+        self.e(a64::msr_fpsr(T2))?;
+        self.e(a64::mov_reg(W::W32, regs::MXCSR, v))?;
+        self.e(a64::b(2))?;
+        let fb = self.a.len();
+        self.e(a64::svc(exit::FALLBACK))?;
+        self.a.patch(reserved, a64::cbnz(W::W32, T2, (fb - reserved) as i32));
+        Ok(())
+    }
+
+    /// STMXCSR m32 (its address in T0): MXCSR with PE where the processor
+    /// has been inexact since the entry or the last LDMXCSR (FPSR.IXC).
+    fn stmxcsr(&mut self) -> Tr0 {
+        self.e(a64::mrs_fpsr(T2))?;
+        self.e(a64::ubfx(W::X64, T2, T2, 4, 1))?;
+        self.e(a64::orr_shifted(W::W32, T1, regs::MXCSR, T2, Shift::Lsl, 5))?;
+        self.store(4, T1, T0)
+    }
+
+    /// MOVS and STOS, with REP (F3 or F2: the same for them) or not, of
+    /// every size, rsi and rdi stepping by the size, down when DF. The
+    /// accesses are plain loads and stores between two DMB ISH: x86's
+    /// fast-string operations may make a string instruction's own stores
+    /// in any order (Intel SDM Vol. 3A, Memory Ordering, "Fast-String
+    /// Operation and Out-of-Order Stores"), not with the accesses before
+    /// and after it. A REP is restartable, as
+    /// x86's is at a fault or an interrupt: each iteration's load and
+    /// store come before its registers move, so a fault in the middle
+    /// leaves rsi, rdi and rcx at the faulting element, and the
+    /// interpreter runs the instruction from there (raising the fault, or
+    /// going on). It stops after `x64emu::exec::REP_CHUNK` iterations, as
+    /// the interpreter's step does, by an exit to itself (a NEXT linked
+    /// like any: the budget and the IRQ's mark are taken at that block's
+    /// entry), and ends its block. A segment override or a 32-bit address
+    /// size is the interpreter's.
+    fn string(&mut self, insn: &Insn, rip: u64, next: u64) -> Tr {
+        if insn.seg != Seg::None || insn.pfx & decode::ADDRSIZE != 0 {
+            return Err(Unsupported);
+        }
+        let size = if insn.op & 1 == 0 { 1 } else { insn.osize() };
+        let movs = insn.op <= 0xa5;
+        let rep = insn.rep != 0;
+        let (rsi, rdi, rcx) = (gpr(6), gpr(7), gpr(1));
+        let (v, chunk, step) = (T1, T2, T4);
+        // The step: the size, its negation when DF.
+        self.e(a64::ubfx(W::X64, T3, OTHER, 10, 1))?;
+        self.e(a64::movz(W::X64, step, u32::from(size), 0))?;
+        self.e(a64::sub_shifted(
+            W::X64,
+            step,
+            step,
+            T3,
+            Shift::Lsl,
+            u32::from(size).trailing_zeros() + 1,
+        ))?;
+        self.e(a64::DMB_ISH)?;
+        if rep {
+            self.e(a64::movz(W::X64, chunk, x64emu::exec::REP_CHUNK as u32, 0))?;
+        }
+        // The loop: `cbz rcx, end; cbz chunk, end` (patched), the element,
+        // the counts, back.
+        let top = self.a.len();
+        if rep {
+            self.e(0)?;
+            self.e(0)?;
+        }
+        let at = Size::of(size);
+        if movs {
+            self.e(a64::ldr(at, v, rsi, 0))?;
+            self.e(a64::str(at, v, rdi, 0))?;
+            self.e(a64::add_reg(W::X64, rsi, rsi, step))?;
+        } else {
+            self.e(a64::str(at, gpr(0), rdi, 0))?;
+        }
+        self.e(a64::add_reg(W::X64, rdi, rdi, step))?;
+        if !rep {
+            self.e(a64::DMB_ISH)?;
+            return Ok(Flow::Next);
+        }
+        self.e(a64::sub_imm(W::X64, rcx, rcx, 1))?;
+        self.e(a64::sub_imm(W::X64, chunk, chunk, 1))?;
+        let back = self.a.len();
+        self.e(a64::b(top as i32 - back as i32))?;
+        let end = self.a.len();
+        self.a.patch(top, a64::cbz(W::X64, rcx, (end - top) as i32));
+        self.a.patch(top + 1, a64::cbz(W::X64, chunk, (end - top - 1) as i32));
+        self.e(a64::DMB_ISH)?;
+        // A chunk done with rcx left: the instruction again; else on.
+        let inv = self.inv;
+        let again = self.a.len();
+        self.e(0)?;
+        self.exit_to(next, exit::NEXT)?;
+        let to = self.a.len();
+        self.a.patch(again, a64::cbnz(W::X64, rcx, (to - again) as i32));
+        self.inv = inv;
+        self.exit_to(rip, exit::NEXT)?;
+        Ok(Flow::End)
+    }
+
+    /// DIV and IDIV (F6 /6 /7, F7 /6 /7): rdx:rax (AX for 8 bits) by
+    /// r/m, the quotient into rax (AL), the remainder into rdx (AH); no
+    /// flag changes (the interpreter leaves them). The dividend is formed
+    /// in 64 bits and divided by UDIV or SDIV: exact for every size but
+    /// 64 bits, where only a dividend that fits in rax is (rdx 0, or
+    /// rax's sign for IDIV). Where x86 raises #DE (a zero divisor, a
+    /// quotient out of range) or the 64-bit dividend does not fit, the
+    /// instruction falls back to the interpreter (exit FALLBACK, before
+    /// anything is written), which divides 128 bits by 64 and raises #DE
+    /// exactly.
+    fn div(&mut self, insn: &Insn, size: u8, src: Loc, signed: bool) -> Tr0 {
+        let v = self.get(insn, src, size, T1)?;
+        let bits = 8 * u32::from(size);
+        let (b, n, q, r, t) = (T1, T4, T2, T3, SCRATCH);
+        let (rax, rdx) = (gpr(0), gpr(2));
+        // The branches to the fallback: (word, register, taken when zero).
+        let mut fall = [(0usize, XZR, false); 4];
+        let mut falls = 0;
+        let mut to_fallback = |me: &mut Self, reg: R, if_zero: bool| -> Tr0 {
+            fall[falls] = (me.a.len(), reg, if_zero);
+            falls += 1;
+            me.e(0)
+        };
+        // The divisor in 64 bits, zero- or sign-extended.
+        let b = if size == 8 {
+            v
+        } else if signed {
+            self.e(a64::sxt(W::X64, b, v, bits))?;
+            b
+        } else {
+            if v != b {
+                self.e(a64::mov_reg(W::W32, b, v))?;
+            }
+            b
+        };
+        to_fallback(self, b, true)?;
+        // The dividend in 64 bits.
+        let n = match size {
+            8 => {
+                if signed {
+                    self.e(a64::eor_shifted(W::X64, t, rdx, rax, Shift::Asr, 63))?;
+                    to_fallback(self, t, false)?;
+                    // The most negative by -1: #DE.
+                    self.e(a64::add_imm(W::X64, t, b, 1))?;
+                    self.e(a64::cbnz(W::X64, t, 3))?;
+                    let min = a64::logical_imm(W::X64, 1 << 63).ok_or(Unsupported)?;
+                    self.e(a64::eor_imm(W::X64, t, rax, min))?;
+                    to_fallback(self, t, true)?;
+                } else {
+                    to_fallback(self, rdx, false)?;
+                }
+                rax
+            }
+            4 => {
+                self.e(a64::mov_reg(W::W32, n, rax))?;
+                self.e(a64::orr_shifted(W::X64, n, n, rdx, Shift::Lsl, 32))?;
+                n
+            }
+            2 => {
+                self.e(a64::ubfx(W::X64, n, rax, 0, 16))?;
+                self.e(a64::bfi(W::X64, n, rdx, 16, 16))?;
+                if signed {
+                    self.e(a64::sxt(W::X64, n, n, 32))?;
+                }
+                n
+            }
+            _ => {
+                if signed {
+                    self.e(a64::sxt(W::X64, n, rax, 16))?;
+                } else {
+                    self.e(a64::ubfx(W::X64, n, rax, 0, 16))?;
+                }
+                n
+            }
+        };
+        self.e(if signed { a64::sdiv(W::X64, q, n, b) } else { a64::udiv(W::X64, q, n, b) })?;
+        if size < 8 {
+            // The quotient must fit the operand's size.
+            if signed {
+                self.e(a64::sxt(W::X64, t, q, bits))?;
+                self.e(a64::eor_reg(W::X64, t, t, q))?;
+            } else {
+                self.e(a64::lsr_imm(W::X64, t, q, bits))?;
+            }
+            to_fallback(self, t, false)?;
+        }
+        self.e(a64::msub(W::X64, r, q, b, n))?;
+        match size {
+            8 => {
+                self.e(a64::mov_reg(W::X64, rax, q))?;
+                self.e(a64::mov_reg(W::X64, rdx, r))?;
+            }
+            4 => {
+                self.e(a64::mov_reg(W::W32, rax, q))?;
+                self.e(a64::mov_reg(W::W32, rdx, r))?;
+            }
+            2 => {
+                self.e(a64::bfi(W::X64, rax, q, 0, 16))?;
+                self.e(a64::bfi(W::X64, rdx, r, 0, 16))?;
+            }
+            _ => {
+                self.e(a64::bfi(W::X64, rax, q, 0, 8))?;
+                self.e(a64::bfi(W::X64, rax, r, 8, 8))?;
+            }
+        }
+        self.e(a64::b(2))?;
+        let fb = self.a.len();
+        self.e(a64::svc(exit::FALLBACK))?;
+        for &(at, reg, if_zero) in &fall[..falls] {
+            let off = (fb - at) as i32;
+            self.a.patch(
+                at,
+                if if_zero { a64::cbz(W::X64, reg, off) } else { a64::cbnz(W::X64, reg, off) },
+            );
+        }
+        Ok(())
     }
 
     /// BT, BTS, BTR, BTC (0F A3, AB, B3, BB with a register's bit offset,
@@ -2019,6 +2357,63 @@ impl Translator<'_> {
                 let b = self.v_operand(insn, next)?;
                 self.e(a64::varith(op, size, d, d, b))
             }
+            // PCMPGTB/W/D: signed lanes.
+            (0x64..=0x66, Col::P66) => {
+                let b = self.v_operand(insn, next)?;
+                self.e(a64::varith(VArith::Cmgt, lane(insn.op - 0x64), d, d, b))
+            }
+            // PUNPCKLBW/WD/DQ/QDQ, PUNPCKHBW/WD/DQ/QDQ: the low (high)
+            // lanes of d and b interleaved, d's first.
+            (0x60..=0x62 | 0x68..=0x6a | 0x6c | 0x6d, Col::P66) => {
+                let (high, size) = match insn.op {
+                    0x6c => (false, Size::D),
+                    0x6d => (true, Size::D),
+                    op => (op >= 0x68, lane(op & 3)),
+                };
+                let b = self.v_operand(insn, next)?;
+                self.e(a64::zip(high, size, d, d, b))
+            }
+            // PACKSSWB, PACKUSWB, PACKSSDW: d's lanes saturated into the
+            // low half, b's into the high. The saturation is the
+            // instruction's, so FPSR (QC) is put back as it was.
+            (0x63 | 0x67 | 0x6b, Col::P66) => {
+                let b = self.v_operand(insn, next)?;
+                let (op, size) = match insn.op {
+                    0x63 => (Narrow::Sqxtn, Size::B),
+                    0x67 => (Narrow::Sqxtun, Size::B),
+                    _ => (Narrow::Sqxtn, Size::H),
+                };
+                self.e(a64::mrs_fpsr(SCRATCH))?;
+                self.e(a64::narrow(op, false, size, VR, d))?;
+                self.e(a64::narrow(op, true, size, VR, b))?;
+                self.e(a64::msr_fpsr(SCRATCH))?;
+                self.e(a64::vlogic(VLogic::Orr, d, VR, VR))
+            }
+            // PSHUFD, PSHUFHW (F3), PSHUFLW (F2): lanes of b chosen by
+            // the immediate's two-bit fields.
+            (0x70, Col::P66 | Col::F3 | Col::F2) => {
+                let b = self.v_operand(insn, next)?;
+                let sel = |k: u32| ((insn.imm >> (2 * k)) & 3) as u32;
+                let (size, first) = match col {
+                    Col::P66 => (Size::S, 0),
+                    Col::F3 => (Size::H, 4),
+                    _ => (Size::H, 0),
+                };
+                self.e(a64::vlogic(VLogic::Orr, VR, b, b))?;
+                for k in 0..4 {
+                    if sel(k) != k {
+                        self.e(a64::ins_elem(size, VR, first + k, b, first + sel(k)))?;
+                    }
+                }
+                self.e(a64::vlogic(VLogic::Orr, d, VR, VR))
+            }
+            // PSRLW/D/Q, PSRAW/D, PSLLW/D/Q by an immediate, PSRLDQ and
+            // PSLLDQ (bytes): an XMM register only.
+            (0x71..=0x73, Col::P66) if insn.mem.is_none() => {
+                self.v_shift_imm(insn.op, insn.ext(), xmm(insn.rm()), (insn.imm & 0xff) as u32)
+            }
+            // PMOVMSKB r32/64, xmm: each byte's top bit.
+            (0xd7, Col::P66) if insn.mem.is_none() => self.pmovmskb(insn),
             _ => self.sse_fp(insn, next, col),
         }
     }
@@ -2268,6 +2663,76 @@ impl Translator<'_> {
         }
     }
 
+    /// A shift of XMM register `r` by `count` (groups 12-14: 71 words, 72
+    /// doublewords, 73 quadwords and, /3 and /7, the whole register by
+    /// bytes): a logical shift by the lane's bits or more is 0, an
+    /// arithmetic one fills with the sign (the interpreter's
+    /// `shift_lanes`). Other /digits are the interpreter's (#UD).
+    fn v_shift_imm(&mut self, op: u8, digit: u8, r: R, count: u32) -> Tr0 {
+        let size = match op {
+            0x71 => Size::H,
+            0x72 => Size::S,
+            _ => Size::D,
+        };
+        let bits = 8u32 << (size as u32);
+        let zero = a64::vlogic(VLogic::Eor, r, r, r);
+        match (op, digit) {
+            (0x73, 3 | 7) => {
+                // PSRLDQ: bytes `count..16`, zeros after; PSLLDQ: zeros,
+                // then bytes `0..16 - count`.
+                if count == 0 {
+                    return Ok(());
+                }
+                if count >= 16 {
+                    return self.e(zero);
+                }
+                self.e(a64::vlogic(VLogic::Eor, VR, VR, VR))?;
+                self.e(if digit == 3 {
+                    a64::ext(r, r, VR, count)
+                } else {
+                    a64::ext(r, VR, r, 16 - count)
+                })
+            }
+            (0x71 | 0x72, 4) => {
+                if count == 0 {
+                    return Ok(());
+                }
+                self.e(a64::vshift(VShift::Sshr, size, r, r, count.min(bits)))
+            }
+            (_, 2 | 6) => {
+                if count == 0 {
+                    return Ok(());
+                }
+                if count >= bits {
+                    return self.e(zero);
+                }
+                let op = if digit == 2 { VShift::Ushr } else { VShift::Shl };
+                self.e(a64::vshift(op, size, r, r, count))
+            }
+            _ => Err(Unsupported),
+        }
+    }
+
+    /// PMOVMSKB: the top bit of each byte of the XMM register, byte k's in
+    /// bit k, the destination written whole. Each half in a general
+    /// register: its bytes' top bits moved to bit 0 of each byte, then a
+    /// multiplication gathers them into the top byte (byte k's bit lands at
+    /// 56 + k; no two partial products meet below it, so no carry).
+    fn pmovmskb(&mut self, insn: &Insn) -> Tr0 {
+        let v = xmm(insn.rm());
+        let ones = a64::logical_imm(W::X64, 0x0101_0101_0101_0101).ok_or(Unsupported)?;
+        self.e(a64::fmov_from_v(8, T1, v))?;
+        self.e(a64::umov_d(T2, v, 1))?;
+        self.a.mov_imm(T3, 0x0102_0408_1020_4080)?;
+        for t in [T1, T2] {
+            self.e(a64::lsr_imm(W::X64, t, t, 7))?;
+            self.e(a64::and_imm(W::X64, t, t, ones))?;
+            self.e(a64::mul(W::X64, t, t, T3))?;
+            self.e(a64::lsr_imm(W::X64, t, t, 56))?;
+        }
+        self.e(a64::orr_shifted(W::X64, gpr(insn.reg()), T1, T2, Shift::Lsl, 8))
+    }
+
     /// AND, ANDN (`d` = NOT `d` AND `b`), OR, XOR of `d` with `b`.
     fn v_logic(&mut self, k: u8, d: R, b: R) -> Tr0 {
         self.e(match k {
@@ -2438,14 +2903,15 @@ fn is_sse(op: u8) -> bool {
             | 0x51
             | 0x54..=0x59
             | 0x5a..=0x5f
-            | 0x6e
-            | 0x6f
+            | 0x60..=0x6f
+            | 0x70..=0x73
             | 0x74..=0x76
             | 0x7e
             | 0x7f
             | 0xc2
             | 0xd4
             | 0xd6
+            | 0xd7
             | 0xdb
             | 0xdf
             | 0xe6
