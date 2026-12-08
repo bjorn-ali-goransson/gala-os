@@ -2151,8 +2151,9 @@ of the time, and the HPET still advanced exactly with host time). So:
   shows both of its new threads waiting with UserRequest ("Waits"); a
   20 ms delay there let the pulse miss a thread next to four busy loops.
   The same holds for iocp_test's worker (posted to once it is seen in
-  NtRemoveIoCompletion, WrQueue) and kernel32_sync_test's contenders
-  (seen blocked on the lock). A
+  NtRemoveIoCompletion, WrQueue), kernel32_sync_test's contenders (seen
+  blocked on the lock), and threadpool_test's callbacks that hold until
+  the main thread is seen inside the close or cancel under test. A
   test's joins and waits for a result have no give-up of their own:
   they wait in 10 s steps, each printing what has happened so far
   (hand-offs, entries, the child not yet ended), and a run that never
@@ -5585,7 +5586,13 @@ ntdll imports.
     wait (closed at once, the wait failed with ERROR_INVALID_HANDLE and
     stopped all the thread's waits, among them Crashpad's on the
     browser, which then kept the browser's process: `threadpool_test`
-    changes one wait 2000 times while another must still fire).
+    changes one wait 2000 times while another must still fire). A
+    SetThreadpoolWait that retires a duplicate the wait thread is
+    waiting on returns once that thread has left the wait (its pass
+    count, a condition variable under the waits' lock), as Windows's
+    change is done when the call returns: a release straight after
+    `SetThreadpoolWait(wait, NULL)` is not consumed by the old wait
+    (`threadpool_test`'s "NULL handle" check).
   - I/O: CreateThreadpoolIo binds the handle to the pool's port with the
     object as key; a completion runs the callback with the OVERLAPPED,
     the Win32 error of its status and the byte count, if a

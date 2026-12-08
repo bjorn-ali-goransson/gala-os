@@ -6910,9 +6910,6 @@ fn twin_base(name: &str) -> Option<&'static str> {
 /// - iat_trace_test: `imports=` arms no traps in an x64 process.
 /// - suspend_test: its scenario reads a state dump of a program that
 ///   never ends, and a twin expects the lines a process's exit prints.
-/// - threadpool_test: its timer checks are windows of the clock (a
-///   relative timer that fires within 100-300 ms), which a VM starved of
-///   host time misses (seen interpreted under load: WAIT_TIMEOUT).
 /// - pipe_test: about 105 s of run time translated and 116 s interpreted
 ///   under TCG, at the 120 s limit; where that time goes is not yet
 ///   measured.
@@ -6995,6 +6992,7 @@ const ARM64_X64_TWINS: &[&str] = &[
     "stack_at_test",
     "kernel32_sync_test",
     "process_test",
+    "threadpool_test",
     // Translated only (`ARM64_X64_JIT_ONLY`).
     "fpu_test",
 ];
@@ -7074,6 +7072,7 @@ const ARM64_X64_DIFF_TWINS: &[&str] = &[
     "kernel32_system_test",
     "unimplemented_test",
     "stack_at_test",
+    "threadpool_test",
 ];
 
 /// Where an ARM64 image keeps gala's x64 system DLLs, which an x64

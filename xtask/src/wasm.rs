@@ -231,6 +231,7 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "thread_test",
     "threadinfo_test",
     "threadinput_test",
+    "threadpool_test",
     "timer_test",
     "tls_test",
     "token_test",
