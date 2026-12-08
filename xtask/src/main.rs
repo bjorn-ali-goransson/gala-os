@@ -6884,9 +6884,13 @@ fn twin_base(name: &str) -> Option<&'static str> {
 ///   (0x8664 in an x64 one), where Windows on ARM reports 0xaa64.
 /// - fpu_test: 36 million instructions, about five minutes at the 0.12
 ///   M/s the interpreter reaches on the aarch64 kernel under TCG.
-/// - isa_test (its x64 scenario already fails under TCG, a named
-///   defect), the WOW64 scenarios (x86 code: ROADMAP XT step 4), and the
-///   rest of the x64 scenarios, not tried yet.
+/// - the WOW64 scenarios (x86 code: ROADMAP XT step 4), and the rest of
+///   the x64 scenarios, not tried yet.
+///
+/// isa_test is here although its x64 scenario fails under TCG (a named
+/// defect: TCG's SSE NaN choice): the twin's SSE is the interpreter's own
+/// software floating point, so TCG's does not enter into it. It is the
+/// gate of the JIT's SSE work (ARCHITECTURE "The x64 JIT on ARM64").
 const ARM64_X64_TWINS: &[&str] = &[
     "hello",
     "thread_test",
@@ -6906,6 +6910,7 @@ const ARM64_X64_TWINS: &[&str] = &[
     "section_test",
     "smp_test",
     "vm_test",
+    "isa_test",
 ];
 
 /// Where an ARM64 image keeps gala's x64 system DLLs, which an x64

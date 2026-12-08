@@ -6666,9 +6666,10 @@ when it first runs, and cached. After AR runs native programs.
 kernel beside ARM64 ones, its code in the x86-64 interpreter in the
 kernel (`kernel/x64emu`, built for item WA), the NT layer's ABI chosen
 per process (`abi::Guest`), its x64 ntdll from `C:\Windows\SysX8664`
-(ARCHITECTURE "x64 programs on ARM64"). 18 x64 scenarios pass as
+(ARCHITECTURE "x64 programs on ARM64"). 19 x64 scenarios pass as
 `arm_x64_*` twins (`ARM64_X64_TWINS`, a ratchet: hello, crash, threads,
-waits, files, sections, copy-on-write, images, the ledger, SMP...). The
+waits, files, sections, copy-on-write, images, the ledger, SMP, and
+isa_test, whose SSE is the interpreter's own floating point there). The
 interpreter reaches about 0.12 M instructions/s there under TCG (a
 debug kernel; 2-6 M/s in gala-um's debug build on the host).
 
@@ -6684,7 +6685,45 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
 2. A block-at-a-time JIT to ARM64 with a translation cache, lazy flags,
    x87/SSE on NEON, self-modifying code caught through write protection,
    and x64's strong memory ordering kept on ARM64's weaker one (the
-   classic source of multithreaded bugs in translators).
+   classic source of multithreaded bugs in translators). The design:
+   ARCHITECTURE "The x64 JIT on ARM64" (translator at EL1 in safe Rust,
+   translated code at EL0 in the process's own tables, the interpreter
+   for whatever is not translated, `x64jit=off` the default until the
+   JIT's twins pass). Its steps, each test first:
+   1. The design written down; the `arm_x64_isa_test` twin (isa_test
+      in the interpreter: the gate of the SSE steps).
+   2. `kernel/x64jit`: the A64 encoder, its words checked against the
+      Arm ARM's encodings and by llvm-objdump (`cargo xtask
+      x64jit-check`).
+   3. An AArch64 simulator of the emitted subset (the crate's tests)
+      and the integer-core translator into a buffer, with differential
+      fuzzing on the host: natively, `x64emu` and translated on the
+      simulator, compared. No kernel change.
+   4. The kernel's side: guest pages always UXN in an x64 space, the
+      guest's execute permission a software bit (host-tested); the
+      per-process code cache (execute-only at EL0, written through the
+      HHDM); a selftest running a stub at EL0 that returns by `svc`; a
+      boot assertion of T0SZ and TBI0.
+   5. EL0 entry, the exits (NEXT, SYSCALL, INTERP, EXC, BUDGET), the
+      interpreter for what is not translated, the fault mapping through
+      per-block side tables; `ARM64_X64_JIT_TWINS` (the x64 twins with
+      `x64jit=on`) red, then green.
+   6. `x64jit=diff`: each block also run by the interpreter on a
+      shadow, registers and stores compared, the first divergence
+      reported with its bytes.
+   7. The budget in x28 and the IRQ protocol (`user_return_pending`):
+      APCs, suspension and termination reach a thread inside translated
+      loops.
+   8. Chaining of direct exits, the indirect-branch hash table read at
+      EL0, the cache flushed by epochs.
+   9. Self-modifying code: pages with translations write-protected
+      (`jit_wp`), the per-page invalidation hook, NtFlushInstructionCache,
+      `user/smc_test`.
+   10. Memory ordering modes (plain accesses while single-threaded), LSE
+      or LL/SC for LOCK, CASP, alignment fixups; `user/tso_test`.
+   11. SSE integer and moves on NEON.
+   12. SSE floating point through FPCR (FEAT_AFP), gated on isa_test.
+   13. Flag liveness, call/return prediction; the fpu_test twin.
 3. The boundary, measured before choosing: x64 DLLs loaded as on x86-64
    and the system call boundary translated (the NT layer stays native),
    or gala's system DLLs native with translated code calling into them

@@ -826,6 +826,127 @@ The programs: `cargo xtask um-test --interp`, the gala-um scenarios run
 interpreted (`INTERP_PROGRAMS` in xtask, a ratchet: 111 programs, from
 hello and the tier-1 tests importing nothing to DLL-heavy ones).
 
+## The x64 JIT on ARM64
+
+ROADMAP XT step 2: an x64 process's code on the aarch64 kernel
+translated a block at a time into ARM64 code and run at EL0, instead of
+interpreted one instruction at a time at EL1 (the previous two
+sections). The interpreter stays: whatever the translator does not
+translate is interpreted, so correctness never depends on how much the
+JIT covers, and `x64jit=off` (the default until the JIT's twins pass)
+runs everything interpreted as before. Sources: the Intel SDM and the
+AMD64 APM for x86-64, the Arm ARM (DDI 0487) for AArch64 (encodings,
+the pseudocode of the flags, the translation tables), and observed
+behaviour (the native oracle, isa_test). No other translator is
+depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
+
+- **Where things run.** The translator runs at EL1, in safe Rust
+  (`kernel/x64jit`), on untrusted bytes: a bounded block, nothing it
+  reads can make it loop or index out of bounds. Translated code runs
+  at EL0 in the process's own TTBR0 tables, so a guest virtual address
+  is a real one: a guest load is an ARM load and its page fault an
+  ordinary data abort. Guest-controlled code never runs at EL1 (one
+  translator bug there would be a kernel compromise).
+- **Register state** (the translated code's ABI, `x64jit::regs`):
+  x0-x15 rax..r15 in CONTEXT order (the carrier's, so rsp is x4, not
+  SP); x16 the guest rip at an exit, x17 scratch; x18 the TEB (as for
+  an ARM64 thread: `syscall::for_user` forces it, and it is x64's GS
+  base); x19 RFLAGS' bits other than the six status flags (DF, TF, IF,
+  reserved bit 1...); x20 and x21 the sources of AF and PF (PF is the
+  parity of x21's low byte, AF bit 4 of x20 ^ x21); x22-x26
+  temporaries; x27 and x28 reserved (the lookup table's base and the
+  budget, steps 7-8); x29, x30 scratch. SF, ZF, CF and OF are NZCV's
+  N, Z, C, V. Inside a block the translator tracks C's polarity (after
+  SUBS, ARM's C is x86's borrow inverted) and makes it x86's again
+  (CFINV, or MRS/EOR/MSR without FEAT_FlagM) at every exit, so at a
+  block boundary NZCV holds x86's flags (`x64jit::flags`,
+  `to_rflags`/`from_rflags`, host-tested). The x87/SSE state stays the
+  carrier's FXSAVE image in V0-V31: translated code does not touch the
+  vector registers yet.
+- **Blocks** end at a branch, an instruction the translator leaves to
+  the interpreter, a page end, or 64 instructions. An exit is `mov x16,
+  #rip` and a private `svc`: 0xf000 NEXT (the next block, x16 its rip),
+  0xf001 SYSCALL (x16 the rip after it), 0xf002 INTERP (x16 the
+  instruction the interpreter runs), 0xf003 EXC (x16 the rip the
+  exception reports, x17 its vector: INT3, UD2), 0xf004 BUDGET. NT's
+  system call numbers are below 0x1000, and an `svc` from an ARM64
+  program is never taken for one of these: the kernel knows an exit by
+  its address, which is in the process's code cache.
+- **Invariant: an instruction's memory accesses come before any change
+  to the guest state** (x0-x15, NZCV, x19-x21): a read-modify-write
+  computes the value into a temporary, stores it, then sets the flags
+  (CMN/CMP/TST over the kept operands). So a fault inside a block maps
+  back to the state before the faulting guest instruction, from a side
+  table per block (each guest instruction's host offset and the C
+  polarity there); the NT layer gets a #PF at that rip with its address
+  and error code, as the interpreter would raise it.
+- **What is translated** (the integer core): MOV and its immediate
+  forms, LEA, MOVZX/MOVSX/MOVSXD, ADD/SUB/ADC/SBB/CMP/AND/OR/XOR/TEST
+  (register, memory and immediate operands), INC/DEC/NEG/NOT,
+  PUSH/POP, CALL/RET/JMP/Jcc (direct, and indirect through a register
+  or memory, which ends the block with the target in x16), CMOVcc,
+  SETcc, NOP, XCHG of registers, SYSCALL, INT3, UD2; operand sizes
+  where the flags come out exact (8 and 16-bit arithmetic is computed
+  on the operands shifted to the top of a 32-bit register). Anything
+  else is an INTERP exit: the interpreter runs from there until it
+  reaches an instruction the translator can start a block at.
+  Undefined flags come out as the interpreter's (`x64emu::flags`), so
+  a program cannot tell the two apart.
+- **Memory ordering**: every guest load is LDAR (or LDAPR) and every
+  store STLR, which keeps x86's ordering whatever the thread count; an
+  ordered access to an unaligned address that faults for alignment is
+  run by the interpreter (the fault mapper). Plain accesses for a
+  single-threaded process, LSE atomics for LOCK, and the alignment
+  fixups' retranslation are step 10; LOCKed instructions are
+  interpreted until then.
+- **Guest pages are never executable for the ARM processor**: an x64
+  space's leaves are always UXN, and the guest's execute permission is
+  a software bit of the `Vmsa` entry (`vmsa::SW_EXEC`) that
+  `host_page` reports and the interpreter's fetch and the translator
+  check (step 4).
+- **The code cache** (`arch::aarch64::x64::jit`, per address space):
+  pages at `JIT_BASE` (USER_END, above every user mapping, inside
+  TTBR0's 48 bits: T0SZ is 16 and TBI0 0, asserted at boot), execute-only
+  at EL0 (AP=10: EL1 read-only, EL0 none; UXN=0, PXN=1), written only
+  through the frames' HHDM alias, which is never executable: W^X by two
+  views. Publishing a block: write it, `cpu::sync_code` over its HHDM
+  bytes, then record it in the lookup (which EL0 never reads). Its
+  memory is not reused while the process lives (a full cache sends new
+  code to the interpreter, a named limit until step 8's epochs).
+- **Exits at EL1** (`interrupts::lower_sync`, before the NT layer
+  sees anything): an EL0 exception whose pc is in the current space's
+  code cache is the JIT's. NEXT looks up or translates the block and
+  returns to it; SYSCALL, INTERP and EXC rebuild the x64 registers from
+  the frame (`to_x64`), go through the same `Host` paths as the
+  interpreter's, and come back through `from_x64`; a data or
+  instruction abort goes through the fault mapper. An IRQ taken in
+  translated code runs no user-return hook (the registers there are
+  mid-block); every exit counts the guest instructions retired and
+  passes through the hook once a budget of them has run, as the
+  interpreter does.
+- **Observability**: the per-process `x64jit: <name> (pid N): B blocks,
+  G guest instructions translated into H bytes, ...` line at its end
+  (beside `x64emu:`, which then counts the interpreted part); a ledger
+  row per instruction left to the interpreter (`x64jit 0f a2
+  interpreted`); the state dump and the crash report name the guest rip
+  of translated code ("in translated code of block <rip>").
+- **Limits** (each a later step of ROADMAP XT step 2): no chaining of
+  blocks (every block ends in the kernel); no self-modifying code
+  detection; no SSE or x87 translation; the cache is never flushed.
+
+- **Built so far**: the design above (ROADMAP XT step 2 lists its
+  steps; nothing of it runs yet). The `arm_x64_isa_test` twin runs
+  isa_test in the interpreter, the gate of the SSE steps.
+
+Its tests: `kernel/x64jit`'s unit tests (the encoder's words against
+the Arm ARM's encodings, checked again by `cargo xtask x64jit-check`
+through llvm-objdump), `tests/a64sim.rs` (an AArch64 simulator of the
+emitted subset, from the Arm ARM's pseudocode) and `tests/diff.rs`
+(random programs run natively, by `x64emu` and translated on the
+simulator, the three compared); the `arm_x64_jit_*` twins
+(`ARM64_X64_JIT_TWINS`: `ARM64_X64_TWINS` with `x64jit=on`, expecting
+the `x64jit:` line).
+
 ## Boot
 
 1. UEFI firmware (OVMF in QEMU) loads Limine from the ISO's EFI system
