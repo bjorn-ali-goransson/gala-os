@@ -2150,6 +2150,17 @@ of the time, and the HPET still advanced exactly with host time). So:
   there. `wait_test` pulses an event only once SystemProcessInformation
   shows both of its new threads waiting with UserRequest ("Waits"); a
   20 ms delay there let the pulse miss a thread next to four busy loops.
+  The same holds for iocp_test's worker (posted to once it is seen in
+  NtRemoveIoCompletion, WrQueue) and kernel32_sync_test's contenders
+  (seen blocked on the lock). A
+  test's joins and waits for a result have no give-up of their own:
+  they wait in 10 s steps, each printing what has happened so far
+  (hand-offs, entries, the child not yet ended), and a run that never
+  finishes ends at xtask's run-time limit. A timer is checked not to
+  fire early (from the interrupt time read before it is set, with a
+  tick of slack, since Windows counts a relative due time from the last
+  tick), never within a window; a cancel is expected to beat a timer
+  only when it came before the due time (kernel32_misc_test).
 - A machine stopped by QEMU (a whole-machine snapshot's save, WORKFLOW
   "Machine snapshots") stops these clocks with it, and a resumed
   snapshot goes on from the saved values: the kernel sees no jump, and
@@ -3531,7 +3542,8 @@ checks, so WaitAll sees a consistent state.
   system time, 0 = poll) become tick deadlines rounded up.
 - A thread in a wait shows its KWAIT_REASON (`wait::WaitReason`:
   UserRequest for NtWaitForSingleObject/MultipleObjects, DelayExecution,
-  WrKeyedEvent, Executive for the kernel's own) in
+  WrKeyedEvent, WrQueue for NtRemoveIoCompletion, Executive for the
+  kernel's own) in
   SystemProcessInformation, set once it is registered on every object
   and cleared under the lock before it unregisters, so a thread seen
   waiting with UserRequest is one a signal from then on releases, as on
@@ -3539,7 +3551,11 @@ checks, so WaitAll sees a consistent state.
   is how a test knows a new thread has reached its wait (`wait_test`'s
   pulse rounds), which no span of the clock says: a starved machine can
   leave a new thread unstarted for any time ("What a guest's clock
-  follows").
+  follows"). ThreadState is Waiting (5) for every thread, running or
+  not, so "seen waiting" is Waiting with a reason other than Executive
+  (`ntrt::nt64::thread_state`). Limit: gala's condition-variable, SRW
+  and WaitOnAddress waits show WrKeyedEvent where Windows shows
+  WrAlertByThreadId, and no thread shows Running or Ready.
 - A pulse (NtPulseEvent) releases the waiters waiting at that moment and
   leaves the event unsignaled: all of them for a notification event, the
   one that has waited longest for a synchronization event (whose signal a

@@ -6910,11 +6910,6 @@ fn twin_base(name: &str) -> Option<&'static str> {
 /// - iat_trace_test: `imports=` arms no traps in an x64 process.
 /// - suspend_test: its scenario reads a state dump of a program that
 ///   never ends, and a twin expects the lines a process's exit prints.
-/// - kernel32_sync_test, process_test: their translated twins pass, but
-///   in the interpreter (`arm_x64_interp_`, about 0.1 M instructions/s
-///   under TCG) the program's own give-up comes first (a 30 s join of
-///   its contending threads, a 10 s wait for a child process): bounds
-///   on the clock that the interpreter's speed, not a fault, exceeds.
 /// - threadpool_test: its timer checks are windows of the clock (a
 ///   relative timer that fires within 100-300 ms), which a VM starved of
 ///   host time misses (seen interpreted under load: WAIT_TIMEOUT).
@@ -6998,6 +6993,8 @@ const ARM64_X64_TWINS: &[&str] = &[
     "kernel32_system_test",
     "unimplemented_test",
     "stack_at_test",
+    "kernel32_sync_test",
+    "process_test",
     // Translated only (`ARM64_X64_JIT_ONLY`).
     "fpu_test",
 ];
@@ -7018,11 +7015,9 @@ const ARM64_X64_JIT_ONLY: &[&str] = &["fpu_test"];
 /// could change memory between the two runs) and chain_test (5M instructions, each block
 /// interpreted beside its translation: past the scenario's 120 s).
 /// Also not here: kernel32_test, pipe_test, actctx_test, msvcrt_test,
-/// ucrt_test and commit_test, whose diff runs take 85 s to past 120 s
-/// of run time under TCG (no divergence in what they compared), and
-/// kernel32_misc_test, whose CancelWaitableTimer check cancels a 20 ms
-/// timer that the diff mode's speed lets fire first (a check on the
-/// clock; its translated and interpreted twins pass).
+/// ucrt_test, commit_test, kernel32_misc_test, kernel32_sync_test and
+/// process_test, whose diff runs take 85 s to past 120 s of run time
+/// under TCG (no divergence in what they compared).
 const ARM64_X64_DIFF_TWINS: &[&str] = &[
     "hello",
     "thread_test",

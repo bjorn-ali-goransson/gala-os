@@ -221,6 +221,42 @@ fn hex(v: u32) -> [u8; 8] {
     s
 }
 
+/// Waits for a child process to end, with no limit of the clock (a
+/// child's start and run take what the machine gives them: under the x64
+/// interpreter on ARM64 more than the 10 s once allowed here); a child
+/// that never ends is a hang the scenario's limit and state dump report.
+/// Says every 10 s how long it has waited. WaitForSingleObject's result.
+fn wait_exit(process: Handle) -> u32 {
+    let mut waited = 0u64;
+    loop {
+        // SAFETY: a process handle of ours.
+        match unsafe { WaitForSingleObject(process, 10_000) } {
+            WAIT_TIMEOUT => {
+                waited += 10;
+                out(b"process_test: child not ended after ");
+                dec(waited);
+                out(b" s of waiting\r\n");
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Prints `v` in decimal.
+fn dec(v: u64) {
+    let mut b = [0u8; 20];
+    let (mut n, mut at) = (v, b.len());
+    loop {
+        at -= 1;
+        b[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out(&b[at..]);
+}
+
 struct Checks(u32);
 
 impl Checks {
@@ -448,7 +484,7 @@ fn pipes(c: &mut Checks, path: &[u16; 260], n: usize) -> Result<(), u32> {
         c.ok(&output[..total] == PIPES_OUTPUT, total as u64)?;
         CloseHandle(out_r);
 
-        c.eq(WaitForSingleObject(info.process, 10_000).into(), 0)?;
+        c.eq(wait_exit(info.process).into(), 0)?;
         let mut code = 0;
         c.ok(GetExitCodeProcess(info.process, &mut code) != 0, GetLastError().into())?;
         c.eq(code.into(), PIPES_CHILD_EXIT.into())?;
@@ -557,7 +593,7 @@ fn run() -> Result<(), u32> {
         c.ok(ok != 0, GetLastError().into())?;
         c.ok(!info.process.is_null() && !info.thread.is_null(), 0)?;
         c.ok(info.process_id != 0 && info.thread_id != 0, info.process_id.into())?;
-        c.eq(WaitForSingleObject(info.process, 10_000).into(), 0)?;
+        c.eq(wait_exit(info.process).into(), 0)?;
         let mut code = 0;
         c.ok(GetExitCodeProcess(info.process, &mut code) != 0, GetLastError().into())?;
         c.eq(code.into(), CHILD_EXIT.into())?;

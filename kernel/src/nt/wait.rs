@@ -69,6 +69,10 @@ pub enum WaitReason {
     DelayExecution = 4,
     /// NtWaitForSingleObject / NtWaitForMultipleObjects.
     UserRequest = 6,
+    /// NtRemoveIoCompletion: a thread waiting for a port's packet (what
+    /// Windows shows of a thread in GetQueuedCompletionStatus; iocp_test
+    /// posts, or closes the port, once it sees its worker so).
+    WrQueue = 15,
     /// NtWaitForKeyedEvent / NtReleaseKeyedEvent.
     WrKeyedEvent = 21,
 }

@@ -1449,6 +1449,67 @@ pub fn query_system(class: u32, buf: &mut [u8]) -> (NtStatus, u32) {
     (st, ret)
 }
 
+/// KTHREAD_STATE Waiting, and the KWAIT_REASONs a test watches for:
+/// what SystemProcessInformation shows of a thread in a wait.
+pub const THREAD_WAITING: u32 = 5;
+pub const WAIT_REASON_USER_REQUEST: u32 = 6;
+pub const WAIT_REASON_WR_QUEUE: u32 = 15;
+
+/// Thread `tid` of this process as SystemProcessInformation shows it:
+/// Some((ThreadState, WaitReason)), None when it is not listed (it has
+/// exited). Err: the query's failure. A test waits for another thread to
+/// be seen in its wait with this, never for a span of the clock
+/// (ARCHITECTURE "What a guest's clock follows").
+pub fn thread_state(tid: usize) -> Result<Option<(u32, u32)>, NtStatus> {
+    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: NtStatus = 0xc000_0004;
+    // SYSTEM_PROCESS_INFORMATION's size on 64-bit Windows (its threads
+    // follow it) and SYSTEM_THREAD_INFORMATION's.
+    const PROCESS_ENTRY: usize = 0x100;
+    const THREAD_ENTRY: usize = 0x50;
+    let mut size = 1 << 20;
+    loop {
+        let (st, base, got) = allocate(0, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if st != STATUS_SUCCESS {
+            return Err(st);
+        }
+        // SAFETY: committed read-write memory of `got` bytes, ours alone
+        // until it is freed below.
+        let buf = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, got) };
+        let (st, needed) = query_system(SYSTEM_PROCESS_INFORMATION, buf);
+        let found = (st == STATUS_SUCCESS).then(|| {
+            let read = |at: usize, n: usize| -> u64 {
+                let mut v = [0u8; 8];
+                if let Some(b) = buf.get(at..at + n) {
+                    v[..n].copy_from_slice(b);
+                }
+                u64::from_le_bytes(v)
+            };
+            let pid = teb_field(0x40) as u64;
+            let mut at = 0;
+            loop {
+                if read(at + 0x50, 8) == pid {
+                    let threads = read(at + 4, 4) as usize;
+                    return (0..threads)
+                        .map(|i| at + PROCESS_ENTRY + THREAD_ENTRY * i)
+                        .find(|&t| read(t + 0x30, 8) == tid as u64)
+                        .map(|t| (read(t + 0x44, 4) as u32, read(t + 0x48, 4) as u32));
+                }
+                match read(at, 4) {
+                    0 => return None,
+                    next => at += next as usize,
+                }
+            }
+        });
+        free(base, 0, MEM_RELEASE);
+        if st == STATUS_INFO_LENGTH_MISMATCH && needed as usize > size {
+            size = needed as usize + (1 << 16);
+            continue;
+        }
+        return found.ok_or(st);
+    }
+}
+
 /// NtQueryInformationThread with any class: (status, ReturnLength).
 pub fn query_thread(h: Handle, class: u32, buf: &mut [u8]) -> (NtStatus, u32) {
     let mut ret = 0xdead;

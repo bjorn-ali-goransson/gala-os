@@ -139,9 +139,7 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
 /// udp_test and sshfwd_test (the web platform has no network),
 /// smp_test and smpsched_test (no processors to pin a thread to: the
 /// processor number does not follow the affinity), smpmem_test
-/// (passes, in 11 s). iocp_test gives a new thread 20 ms to block: it
-/// passes because the page starts threads on its pool of started Workers
-/// (docs/GALA_WEB.md "Threads").
+/// (passes, in 11 s).
 pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "crash",
     "abi_test",
@@ -189,9 +187,11 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "kernel32_env_test",
     "kernel32_file_test",
     "kernel32_locale_test",
+    "kernel32_misc_test",
     "kernel32_pool_test",
     "kernel32_py_test",
     "kernel32_sys_test",
+    "kernel32_sync_test",
     "kernel32_system_test",
     "kernel32_thread_test",
     "keyed_event_test",
@@ -209,6 +209,7 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "oleload_test",
     "peb_test",
     "prng_test",
+    "process_test",
     "registry_test",
     "replay_test",
     "rpcrt4_test",

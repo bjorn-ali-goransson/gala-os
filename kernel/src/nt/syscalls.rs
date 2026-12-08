@@ -7463,7 +7463,7 @@ fn nt_remove_io_completion(call: &mut Call<'_>) -> NtStatus {
         if port.handle_count() == 0 {
             return NtStatus::ABANDONED_WAIT_0;
         }
-        match wait::wait_for(&objects, false, timeout) {
+        match wait::wait_for_alertable(&objects, false, timeout, false, wait::WaitReason::WrQueue) {
             NtStatus::TIMEOUT => return NtStatus::TIMEOUT,
             NtStatus::SUCCESS => {}
             other => return other,
