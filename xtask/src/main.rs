@@ -62,6 +62,7 @@ mod wasm;
 mod wpt;
 mod wsl_rootfs;
 mod x64emu_check;
+mod x64jit_check;
 // The manifest's format and SHA-256 are the kernel's own code (one
 // definition for the writer and the reader).
 mod hotswap;
@@ -3996,6 +3997,8 @@ commands:
   x64emu-decode-check  the interpreter's decoder (kernel/x64emu) against objdump:
                every instruction of gala's own x64 binaries in user/bin (or the
                files given) must decode to objdump's length
+  x64jit-check the x64 JIT's A64 encoder (kernel/x64jit) against llvm-objdump:
+               every golden word must disassemble to its text
   wasm         build the kernel's web platform for WebAssembly (the wasm/ crate,
                target/wasm; docs/GALA_WEB.md)
   wasm-test    build it and run its scenarios in Node (wasm::WASM_SCENARIOS):
@@ -4132,6 +4135,7 @@ fn main() -> ExitCode {
             &root(),
             &args[1..].iter().filter(|a| !a.starts_with("--")).cloned().collect::<Vec<_>>(),
         ),
+        Some("x64jit-check") => x64jit_check::check(&root()),
         Some("wasm") => wasm::build().map(drop),
         Some("wasm-serve") => wasm::serve(&args[1..]),
         Some("wasm-page") => wasm::page(&args[1..]),
@@ -4474,6 +4478,11 @@ fn unit_tests() -> Result {
     // The x86-64 interpreter: its unit tests and the native oracle
     // (ROADMAP WA milestone 2), then its decoder against objdump.
     run_cmd(cargo().args(["test", "--package", "x64emu"]))?;
+    // The x64 JIT on ARM64: the encoder's golden words, the translator on
+    // the AArch64 simulator (ROADMAP XT step 2), then the encoder against
+    // llvm-objdump.
+    run_cmd(cargo().args(["test", "--package", "x64jit"]))?;
+    x64jit_check::check(&root())?;
     if Command::new("objdump").arg("--version").output().is_ok() {
         x64emu_check::decode_check(&root(), &[])
     } else {

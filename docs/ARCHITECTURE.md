@@ -72,6 +72,7 @@ user/                   freestanding Windows programs and DLLs (x86_64-pc-window
   bin/                  the built test binaries, checked in (`cargo xtask export-tests`)
 um/                     gala-um: Windows programs in a Linux process (docs/GALA_UM.md)
 kernel/x64emu/          the x86-64 user-mode interpreter ("The x86-64 interpreter")
+kernel/x64jit/          x86-64 to ARM64 translation ("The x64 JIT on ARM64")
 wasm/                   gala in WebAssembly: the module's exports, wasm/js its loader and page (docs/GALA_WEB.md) [unsafe allowed]
 xtask/                  host tool: build ISO, run QEMU, boot tests, audits
 ```
@@ -934,9 +935,13 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   blocks (every block ends in the kernel); no self-modifying code
   detection; no SSE or x87 translation; the cache is never flushed.
 
-- **Built so far**: the design above (ROADMAP XT step 2 lists its
-  steps; nothing of it runs yet). The `arm_x64_isa_test` twin runs
-  isa_test in the interpreter, the gate of the SSE steps.
+- **Built so far**: the crate `kernel/x64jit` (`no_std`,
+  `forbid(unsafe_code)`, no allocation; it emits into a caller's `&mut
+  [u32]`) with its A64 encoder (`a64`: the forms above, a logical
+  immediate encoder, `Asm::mov_imm` in the fewest MOVZ/MOVN/MOVK). The
+  `arm_x64_isa_test` twin runs isa_test in the interpreter, the gate of
+  the SSE steps. The rest of the design is ROADMAP XT step 2's later
+  steps.
 
 Its tests: `kernel/x64jit`'s unit tests (the encoder's words against
 the Arm ARM's encodings, checked again by `cargo xtask x64jit-check`

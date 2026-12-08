@@ -6690,11 +6690,11 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
    translated code at EL0 in the process's own tables, the interpreter
    for whatever is not translated, `x64jit=off` the default until the
    JIT's twins pass). Its steps, each test first:
-   1. The design written down; the `arm_x64_isa_test` twin (isa_test
-      in the interpreter: the gate of the SSE steps).
-   2. `kernel/x64jit`: the A64 encoder, its words checked against the
-      Arm ARM's encodings and by llvm-objdump (`cargo xtask
-      x64jit-check`).
+   1. Done: the design written down; the `arm_x64_isa_test` twin
+      (isa_test in the interpreter: the gate of the SSE steps).
+   2. Done: `kernel/x64jit`: the A64 encoder, its 129 golden words
+      checked against the Arm ARM's encodings and by llvm-objdump
+      (`cargo xtask x64jit-check`).
    3. An AArch64 simulator of the emitted subset (the crate's tests)
       and the integer-core translator into a buffer, with differential
       fuzzing on the host: natively, `x64emu` and translated on the

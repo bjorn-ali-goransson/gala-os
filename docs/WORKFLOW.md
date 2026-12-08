@@ -1611,6 +1611,24 @@ Pitfalls:
 - **Clean room**: the SDM, the APM and the processor's observed
   behaviour only; no other emulator's source.
 
+### The x64 JIT
+
+`kernel/x64jit` (ARCHITECTURE "The x64 JIT on ARM64", ROADMAP XT step
+2). Its checks, all in `cargo xtask test`:
+
+- `cargo test -p x64jit`: the encoder's golden words (`golden.rs`: each
+  form's word as the Arm ARM encodes it, written out by hand) and the
+  logical-immediate encoder against the manual's DecodeBitMasks.
+- `cargo xtask x64jit-check`: the same golden words disassembled by
+  llvm-objdump (the toolchain's `llvm-tools`, else PATH's) must read as
+  the table's text. A new encoder form gets a golden row: its text as
+  the pinned toolchain's llvm-objdump spells it (it differs between
+  LLVM versions: `#0xc`, not `#12`) and its word from the manual.
+
+Pitfall: ADDS with a negated immediate is not SUBS (C and V differ);
+an x86 ADD of a negative immediate is an ADDS of the value in a
+register.
+
 ### Disk space
 
 ISOs of the runtime scenarios are 120-470 MB each, about 50 MB for the

@@ -3671,6 +3671,13 @@ name = "x64emu"
 version = "0.1.0"
 
 [[package]]
+name = "x64jit"
+version = "0.1.0"
+dependencies = [
+ "x64emu",
+]
+
+[[package]]
 name = "xmllite"
 version = "0.1.0"
 dependencies = [
@@ -3718,6 +3725,7 @@ dependencies = [
  "syn 2.0.119",
  "tuf",
  "x64emu",
+ "x64jit",
 ]
 
 [[package]]
