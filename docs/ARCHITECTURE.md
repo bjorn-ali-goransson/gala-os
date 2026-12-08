@@ -1372,9 +1372,9 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `gputrace` | log every virtio-gpu command and its result (`gputrace: SET_SCANOUT -> Ok(())`) |
 | `gpureset=<n>` | the virtio-gpu is reset under the driver after the n-th flush (driver recovery test) |
 | `crashtest` | with `persist`: panic on purpose after mounting when the disk holds no crash record (the crash record's scenario) |
-| `spintest` | the boot thread spins in the kernel for 25 s (the kernel-thread watchdog's scenario) |
+| `spintest` | the boot thread spins in the kernel until 25 s of ticks have found it there, saying how far it got every 5 s of the clock (the kernel-thread watchdog's scenario) |
 | `bootstack` | the boot thread's stack painted early and its deepest use reported at the run's end (`qemu: ending the run (...); boot stack N bytes deep (deepest K KiB of 64 KiB)`: `boot::stack`) |
-| `hangtest` | CPU 1 spins with interrupts off for 9 s, 3 s after its timer starts, and the boot's end waits for it to go on (the hang watchdog's scenarios, `watchdog` and `arm_watchdog`) |
+| `hangtest` | CPU 1 spins with interrupts off (serving TLB flush requests, as a CPU spinning for a lock does), 3 s of its own ticks after its timer starts, until the watchdog has reported it (its backtrace printed), and the boot's end waits for it to go on (the hang watchdog's scenarios, `watchdog` and `arm_watchdog`) |
 | `checkuser` | every return to user mode checks that the CPU is set up for the thread (its kernel stack, CR3, user GS base; no other CPU running it) and panics if not |
 | `tlbparanoid` | every change to a user address space flushes every CPU's whole TLB and every context switch reloads CR3 (tells TLB bugs from others) |
 | `nomigrate` | a thread that runs user code stays on the CPU it first ran on (tells migration bugs from others) |
@@ -1620,6 +1620,21 @@ of the time, and the HPET still advanced exactly with host time). So:
   test limits therefore count the VM's run time (wall time less its
   vCPU threads' run-queue wait: `xtask/src/vmtime.rs`), not any guest
   clock.
+- It also slows the guest's *ticks*: a starved vCPU takes fewer timer
+  interrupts per second of the clock (TCG drops a periodic one while the
+  last is pending: 25 s of ticks took 26 s of the clock on an idle host
+  and 36 to 72 s next to four busy loops on four host CPUs). Invariant:
+  a test that makes a condition for something that counts ticks holds it
+  for the same ticks, or until the event itself, never for a span of the
+  clock. `spintest` spins until 25 s of ticks have found the boot thread
+  in the kernel (`flight::kernel_ticks`); `hangtest` spins until its
+  watcher's report is whole (CPU 1's NMI backtrace printed,
+  `statedump::traced`), and the boot's end waits for that with no limit
+  of its own. Bounded by the clock, both fell short of the watchdogs'
+  20 s and 5 s on a loaded host and the report the scenario expects
+  never came. A report that never comes ends in xtask's run-time limit,
+  which discounts the host's starvation, with the spinner's count of the
+  ticks so far every 5 or 10 s of the clock in the log.
 - A machine stopped by QEMU (a whole-machine snapshot's save, WORKFLOW
   "Machine snapshots") stops these clocks with it, and a resumed
   snapshot goes on from the saved values: the kernel sees no jump, and

@@ -118,7 +118,7 @@ pub fn stats_line(heap: Option<crate::mm::heap::HeapStats>, frames: Option<(u64,
 }
 
 #[cfg(not(any(test, host_std)))]
-pub use nmi::{init, on_nmi, ticks_since_nmi_part, trace_cpu};
+pub use nmi::{init, on_nmi, ticks_since_nmi_part, trace_cpu, traced};
 
 #[cfg(not(any(test, host_std)))]
 mod nmi {
@@ -162,6 +162,14 @@ mod nmi {
     static BEATS_AT_END: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
     /// CPUs asked for their own backtrace only (`trace_cpu`), not a dump.
     static TRACE_ONLY: AtomicU64 = AtomicU64::new(0);
+    /// CPUs that have printed such a backtrace since boot (`traced`).
+    static TRACED: AtomicU64 = AtomicU64::new(0);
+
+    /// Whether CPU `cpu` has printed the backtrace the hang watchdog asked
+    /// of it (`hangtest`'s CPU spins until it has: the report is whole).
+    pub fn traced(cpu: usize) -> bool {
+        TRACED.load(Ordering::Acquire) & (1 << cpu) != 0
+    }
 
     /// Asks CPU `cpu` (by NMI, which reaches it with interrupts off) to
     /// print where it is: the hang watchdog's stuck CPU.
@@ -222,6 +230,7 @@ mod nmi {
         }
         if TRACE_ONLY.fetch_and(!(1 << cpu), Ordering::AcqRel) & (1 << cpu) != 0 {
             print_cpu("watchdog: CPU", cpu, snap);
+            TRACED.fetch_or(1 << cpu, Ordering::AcqRel);
             return;
         }
         ANSWERED.fetch_or(1 << cpu, Ordering::AcqRel);
@@ -370,3 +379,8 @@ mod nmi {
 /// Host builds: no NMIs.
 #[cfg(any(test, host_std))]
 pub fn init() {}
+
+#[cfg(any(test, host_std))]
+pub fn traced(_cpu: usize) -> bool {
+    false
+}

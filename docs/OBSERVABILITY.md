@@ -1055,14 +1055,22 @@ callback makes end before the call it was made from (host unit tests in
   loop in a handler) is reported once with its last flight records, and
   gets an NMI that prints `watchdog: CPU N kernel rip ...` and
   `watchdog: CPU N backtrace: ...` (symbolized in the failed log).
-  Scenario `watchdog` (`hangtest` stalls CPU 1). This one report does
+  Scenario `watchdog` (`hangtest` stalls CPU 1 until its watcher has
+  reported it, and says after how many of the watcher's ticks and how
+  much clock). This one report does
   **not** fail a run: a vCPU the host starves while its sibling keeps
   running takes no timer interrupt either, and the guest cannot tell
   that from interrupts off (ROADMAP "Defects known, not yet fixed").
   Counting the watcher's ticks does settle the other half of it -- a
   pause of the whole machine, where the clock ran on and every heartbeat
   stood still, which is what `virtio_gpu_reset` reported over a pause of
-  QEMU's own.
+  QEMU's own. What it cannot see: a CPU stuck with interrupts off that
+  does not serve TLB flush requests (a loop in a handler; a CPU spinning
+  for an `IrqMutex` serves them, and so does `hangtest`) stops the next
+  CPU that shoots down its TLB, with interrupts off too, and that CPU's
+  ticks with it. When that CPU is the watcher, nothing is reported and
+  the run ends in its timeout, whose state dump shows both
+  (`flush_cpus` on one, the loop on the other).
 - **Threads stuck in the kernel**: each thread's ticks without progress
   are counted; a thread that 20 s of ticks have found in kernel code
   with no progress is reported with its name, rip and the CPU's last
@@ -1095,7 +1103,11 @@ callback makes end before the call it was made from (host unit tests in
   (`arm_clock`, `clockcal_recal`), and a host busy during calibration
   does it for real. What that leaves blind is a real hang in the seconds
   before a recalibration, in a run that had one. Scenario
-  `kernel_watchdog` (`spintest` spins the boot thread 25 s). A kernel thread with nothing
+  `kernel_watchdog` (`spintest` spins the boot thread for 25 s of the
+  ticks that found it in the kernel -- the watchdog's measure, not the
+  clock's (ARCHITECTURE "What a guest's clock follows") -- and its
+  `spintest: done:` line gives those ticks, the clock they took and how
+  many reports the watchdog made). A kernel thread with nothing
   more to do ends (`sched::exit`) rather than halting in a loop, which
   the watchdog would rightly count as time in the kernel: the boot
   thread ends after `gala: boot ok` when there is no `qemu_exit`, so an

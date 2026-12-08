@@ -7,6 +7,15 @@ use crate::arch::cpu;
 #[cfg(any(test, host_std))]
 use host_cpu as cpu;
 
+/// One turn of a loop that spins with interrupts off, as `IrqMutex` does
+/// while it waits for a lock: serves what another CPU may be waiting for
+/// this one to do (its TLB flush, on x86-64), so that CPU is not stopped
+/// with it.
+pub fn spin_with_interrupts_off() {
+    cpu::lock_contended();
+    core::hint::spin_loop();
+}
+
 /// A spinlock that keeps interrupts disabled on this CPU while it is held,
 /// so an interrupt handler on the same CPU can never deadlock on it.
 pub struct IrqMutex<T> {

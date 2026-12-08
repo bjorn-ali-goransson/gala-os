@@ -100,8 +100,9 @@ pub fn last_user_rip(thread: crate::sched::ThreadId) -> Option<u64> {
         .map(|(_, rip)| rip.load(Ordering::Relaxed))
 }
 
-/// `hangtest`: CPU 1 spins with interrupts off for 9 s, 3 s after its
-/// timer starts (the hang watchdog's scenario).
+/// `hangtest`: CPU 1 spins with interrupts off until the hang watchdog has
+/// reported it, 3 s of its own ticks after its timer starts (the hang
+/// watchdog's scenario).
 static HANG_TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Set once the hang test's CPU went on.
@@ -111,17 +112,22 @@ pub fn set_hang_test(on: bool) {
     HANG_TEST.store(on, Ordering::Relaxed);
 }
 
-/// `hangtest`: the boot's end waits (up to 30 s) for the hang to be over,
-/// so the watchdog's report does not depend on how long the programs run.
+/// `hangtest`: the boot's end waits for the hang to be over, so the
+/// watchdog's report does not depend on how long the programs run. No
+/// limit of the clock: the hang lasts until the report, which a starved
+/// machine takes longer to make; one that never comes ends in xtask's
+/// run-time limit, and this says every 10 s of the clock that it waits.
 pub fn wait_hang_test(on: bool) {
     if !on {
         return;
     }
-    let until = raw_monotonic_ns() + 30_000_000_000;
+    let start = raw_monotonic_ns();
+    let mut said = 0;
     while !HANG_TEST_DONE.load(Ordering::Acquire) {
-        if raw_monotonic_ns() >= until {
-            crate::warn!("hangtest: CPU 1 did not go on within 30 s of the boot's end");
-            return;
+        let waited = raw_monotonic_ns().saturating_sub(start) / 10_000_000_000;
+        if waited > said {
+            said = waited;
+            crate::info!("hangtest: the boot's end has waited {} s for CPU 1 to go on", said * 10);
         }
         crate::sched::sleep_ms(100);
     }
@@ -530,12 +536,41 @@ fn on_tick(frame: &mut TrapFrame) {
         static BEATS: AtomicU64 = AtomicU64::new(0);
         if BEATS.fetch_add(1, Ordering::Relaxed) == 3 * TICK_HZ {
             HANG_TEST.store(false, Ordering::Relaxed);
-            crate::info!("hangtest: CPU 1 spins with interrupts off for 9 s");
-            let until = raw_monotonic_ns() + 9_000_000_000;
-            while raw_monotonic_ns() < until {
-                core::hint::spin_loop();
+            // Until its watcher has reported it, the report ending with
+            // the backtrace this CPU's NMI prints: the event the scenario
+            // is for. Not a span of the clock, which a starved vCPU's
+            // watcher takes too few ticks in (ARCHITECTURE "What a
+            // guest's clock follows"), and not a span of the watcher's
+            // ticks either: CPU 0 can wait for this CPU with interrupts
+            // off (a TLB shootdown) and then takes none -- which it does
+            // not here, because this CPU serves flush requests while it
+            // spins, as a CPU spinning for a lock does
+            // (`sync::spin_with_interrupts_off`). A report that never
+            // comes ends in xtask's run-time limit, with this CPU's count
+            // of CPU 0's ticks every 10 s of the clock.
+            const SAY_EVERY_NS: u64 = 10_000_000_000;
+            crate::info!("hangtest: CPU 1 spins with interrupts off until the watchdog reports it");
+            let (beat0, clock0) = (crate::flight::heartbeat(0), raw_monotonic_ns());
+            let (mut clock, mut said) = (0, 0);
+            while !crate::statedump::traced(1) {
+                crate::sync::spin_with_interrupts_off();
+                clock = raw_monotonic_ns().saturating_sub(clock0);
+                if clock / SAY_EVERY_NS > said {
+                    said = clock / SAY_EVERY_NS;
+                    crate::info!(
+                        "hangtest: CPU 1 not reported yet after {} s of the clock, in which CPU 0 \
+                         took {} ticks (the watchdog needs {} s of them)",
+                        said * 10,
+                        crate::flight::heartbeat(0).wrapping_sub(beat0),
+                        crate::flight::STUCK_SECONDS
+                    );
+                }
             }
-            crate::info!("hangtest: CPU 1 goes on");
+            crate::info!(
+                "hangtest: CPU 1 goes on: reported after {} of CPU 0's ticks and {} ms of the clock",
+                crate::flight::heartbeat(0).wrapping_sub(beat0),
+                clock / 1_000_000
+            );
             HANG_TEST_DONE.store(true, Ordering::Release);
         }
     }

@@ -11541,7 +11541,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         // R4: the watchdog for a thread that stays in the kernel: the boot
-        // thread spins 25 s (`spintest`); it is reported after 20 s.
+        // thread spins until 25 s of ticks have found it there
+        // (`spintest`, the watchdog's own measure, not the clock); it is
+        // reported after 20 s of them.
         name: "kernel_watchdog",
         cmdline: "qemu_exit spintest run=hello.exe",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -11554,9 +11556,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         // R4: the hang watchdog. `hangtest` makes CPU 1 spin with
-        // interrupts off for 9 s, 3 s after its timer starts; another CPU
-        // reports it after 5 s with its flight-recorder events, and the
-        // system goes on (busybox sleeps through it).
+        // interrupts off, 3 s after its timer starts, until CPU 0 has
+        // reported it (after 5 s of CPU 0's ticks) with its flight-recorder
+        // events and CPU 1's backtrace; then the system goes on (busybox
+        // sleeps through it).
         name: "watchdog",
         cmdline: "qemu_exit hangtest run=busybox.exe args=sleep%2012",
         exit_status: QEMU_EXIT_SUCCESS,

@@ -324,6 +324,11 @@ static HEARTBEAT: [AtomicU64; crate::arch::smp::MAX_CPUS] =
 pub fn heartbeat(cpu: usize) -> u64 {
     HEARTBEAT.get(cpu).map_or(0, |b| b.load(Ordering::Relaxed))
 }
+
+#[cfg(any(test, host_std))]
+pub fn heartbeat(_cpu: usize) -> u64 {
+    0
+}
 #[cfg(not(any(test, host_std)))]
 static SEEN: [[AtomicU64; 3]; crate::arch::smp::MAX_CPUS] =
     [const { [const { AtomicU64::new(0) }; 3] }; crate::arch::smp::MAX_CPUS];
@@ -463,16 +468,53 @@ pub fn progress(id: usize) {
 #[cfg(any(test, host_std))]
 pub fn progress(_id: usize) {}
 
+/// Per thread (by id, modulo the table): every tick that has found it in
+/// kernel code, never reset (progress and blocking leave it alone). A
+/// difference of two reads is time the thread itself ran in the kernel by
+/// the watchdog's own measure; the absolute value means nothing (a slot
+/// is shared by ids equal modulo the table).
+#[cfg(not(any(test, host_std)))]
+static KERNEL_TICKS: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
+
+/// Reports of a thread in the kernel without progress, since boot.
+#[cfg(not(any(test, host_std)))]
+static KERNEL_REPORTS: AtomicU64 = AtomicU64::new(0);
+
+/// Ticks that have found thread `id` in kernel code so far (see
+/// KERNEL_TICKS: only a difference means something).
+#[cfg(not(any(test, host_std)))]
+pub fn kernel_ticks(id: usize) -> u64 {
+    KERNEL_TICKS[id % KERNEL_TICKS.len()].load(Ordering::Relaxed)
+}
+
+#[cfg(any(test, host_std))]
+pub fn kernel_ticks(_id: usize) -> u64 {
+    0
+}
+
+/// How many times the watchdog has reported a thread in the kernel.
+#[cfg(not(any(test, host_std)))]
+pub fn kernel_reports() -> u64 {
+    KERNEL_REPORTS.load(Ordering::Relaxed)
+}
+
+#[cfg(any(test, host_std))]
+pub fn kernel_reports() -> u64 {
+    0
+}
+
 /// From the timer interrupt: thread `id` was found running kernel code
 /// (not idle) at `rip`; one that has neither blocked nor reached user mode
 /// for KERNEL_RUN_SECONDS of its own run time is reported with its name
 /// and this CPU's last events.
 #[cfg(not(any(test, host_std)))]
 pub fn on_kernel_tick(id: usize, rip: u64, hz: u64) {
+    KERNEL_TICKS[id % KERNEL_TICKS.len()].fetch_add(1, Ordering::Relaxed);
     let slot = &PROGRESS[id % PROGRESS.len()];
     let (count, report) = kernel_run(slot.load(Ordering::Relaxed), hz);
     slot.store(count, Ordering::Relaxed);
     if report {
+        KERNEL_REPORTS.fetch_add(1, Ordering::Relaxed);
         let me = crate::arch::percpu::cpu_index();
         record(Kind::Watchdog, u64::from(me), id as u64);
         crate::console::emergency_println(format_args!(

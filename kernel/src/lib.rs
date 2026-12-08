@@ -385,12 +385,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // The kernel watchdog's test: this thread stays in the kernel 25 s
     // (interrupts on, never blocking).
     if cmdline.flag("spintest") {
-        info!("spintest: the boot thread spins in the kernel for 25 s");
-        let until = time::raw_monotonic_ns() + 25_000_000_000;
-        while time::raw_monotonic_ns() < until {
-            core::hint::spin_loop();
-        }
-        info!("spintest: done");
+        spin_test();
     }
     events::set_mask(cmdline.value("events").map_or(0, events::parse_mask));
     // `events_from=<seconds>`: the stream starts that long after boot (a
@@ -893,6 +888,44 @@ fn sched_selftest() {
 /// check a boot up to one phase (the aarch64 port's `arm_boot`, while the
 /// phases after it are not ported) and for quick checks of early boot.
 /// Not `stop`: nothing it flushes or ends exists this early.
+/// `spintest` (scenario `kernel_watchdog`): the boot thread stays in the
+/// kernel, interrupts on and never blocking, for SECONDS of the watchdog's
+/// own measure -- ticks that found it there (`flight::kernel_ticks`) --
+/// so its report at `flight::KERNEL_RUN_SECONDS` falls inside the spin
+/// however the host runs the machine. Spinning by the clock did not: under
+/// TCG the clock follows the host's while a starved vCPU takes fewer
+/// ticks (ARCHITECTURE "What a guest's clock follows"), and on a loaded
+/// host 25 s of the clock held under 20 s of ticks. Every 5 s of the clock
+/// it says how far it got, so a machine whose ticks stop reaching it ends
+/// in xtask's timeout with the count in the log.
+fn spin_test() {
+    const SECONDS: u64 = 25;
+    const SAY_EVERY_NS: u64 = 5_000_000_000;
+    let me = sched::current().as_usize();
+    let want = SECONDS * time::TICK_HZ;
+    info!("spintest: the boot thread spins in the kernel for {SECONDS} s of its own ticks");
+    let (clock0, ticks0, reports0) =
+        (time::raw_monotonic_ns(), flight::kernel_ticks(me), flight::kernel_reports());
+    let (mut ticks, mut clock, mut said) = (0, 0, 0);
+    while ticks < want {
+        core::hint::spin_loop();
+        ticks = flight::kernel_ticks(me).wrapping_sub(ticks0);
+        clock = time::raw_monotonic_ns().saturating_sub(clock0);
+        if clock / SAY_EVERY_NS > said {
+            said = clock / SAY_EVERY_NS;
+            info!("spintest: {ticks} of {want} ticks after {} s of the clock", said * 5);
+        }
+    }
+    let reports = flight::kernel_reports().wrapping_sub(reports0);
+    info!(
+        "spintest: done: {ticks} ticks ({} ms at {} Hz) found it in the kernel over {} ms of \
+         the clock; the watchdog reported a thread in the kernel {reports} time(s)",
+        ticks * 1000 / time::TICK_HZ,
+        time::TICK_HZ,
+        clock / 1_000_000
+    );
+}
+
 fn phase(cmdline: &Cmdline, name: &str) {
     arch::bootphase::mark(name);
     if cmdline.value("stop_after") == Some(name) {
