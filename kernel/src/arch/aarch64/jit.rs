@@ -126,17 +126,60 @@ fn options() -> Options {
 /// `Cache::by_rip`'s index of a rip whose first instruction the
 /// translator leaves to the interpreter.
 const INTERPRETED: u32 = u32::MAX;
+/// Writes to a page's code (each dropping its translations) after which
+/// the page is left to the interpreter: a page a program keeps writing
+/// and running (data beside code, a JIT's patched stubs) would otherwise
+/// be translated and dropped at every write. A named limit: such a page
+/// stays interpreted until its mapping changes.
+const HOT_WRITES: u32 = 8;
+
+/// A block's life: live (found by its rip), retired (dropped, its code
+/// kept until every thread that may still run it has left translated
+/// code: `Cache::reclaim`), free (its record and words reusable).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Live,
+    Retired(u64),
+    Free,
+}
 
 /// A block in the cache.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct Rec {
     rip: u64,
+    /// The guest bytes it was translated from: `[rip, rip + len)`.
+    len: u32,
     /// Its first word, from `BASE`.
     host: u32,
     words: u32,
     insns: u32,
-    /// Its first point in `Cache::points`.
-    points: u32,
+    points: Vec<Point>,
+    state: State,
+}
+
+/// Why translations are dropped (the counts of the `x64jit:` line).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::arch) enum Why {
+    /// The program (or the kernel for it) wrote to their code.
+    Written,
+    /// A page under them was unmapped, replaced, protected or moved.
+    Mapping,
+    /// NtFlushInstructionCache.
+    Flush,
+    /// The cache was full: everything dropped to make room.
+    Full,
+}
+
+/// What the cache did since a thread last took it into its `JitWork`
+/// (invalidations happen in whatever thread changes the memory).
+#[derive(Clone, Copy, Debug, Default)]
+struct Pending {
+    by_write: u64,
+    by_mapping: u64,
+    by_flush: u64,
+    by_full: u64,
+    hot: u64,
+    reused: u64,
 }
 
 /// A space's translated code (`UserSpace::jit`).
@@ -144,23 +187,52 @@ pub struct Cache {
     /// The code pages, mapped from `BASE` in order (owned here: their
     /// leaves are borrowed, so the space's teardown leaves them).
     pages: Vec<Frame>,
-    /// Words used from `BASE`.
+    /// Words used from `BASE` (past them nothing was ever placed).
     used: usize,
-    /// In host order (`used` grows).
+    /// The words before `start` reserved (the probe's), never freed.
+    start: usize,
+    /// Blocks by slot (`State`); a free slot is reused.
     blocks: Vec<Rec>,
-    /// (rip, index in `blocks`), by rip.
+    free_slots: Vec<u32>,
+    /// (rip, slot) of the live blocks and the interpreter's rips, by rip.
     by_rip: Vec<(u64, u32)>,
-    points: Vec<Point>,
+    /// (first word, slot) of the live and retired blocks, by word: what
+    /// a host pc is in.
+    by_host: Vec<(u32, u32)>,
+    /// Free words below `used`: (first, count), by first, coalesced.
+    holes: Vec<(u32, u32)>,
+    /// Retired blocks not yet reclaimed.
+    retired: u32,
+    /// The epoch (`reclaim`) and how many threads entered translated code
+    /// in an even and an odd one and have not left yet.
+    epoch: u64,
+    inside: [u32; 2],
+    /// (page, writes that dropped its code), by page (`HOT_WRITES`).
+    hot: Vec<(u64, u32)>,
+    pending: Pending,
     scratch: Vec<u32>,
     scratch_points: Vec<Point>,
-    /// No room left: new code is interpreted.
-    full: bool,
 }
 
 /// Where a thread goes on at a rip.
 pub(in crate::arch) enum Found {
-    Block { va: u64, index: u32 },
+    /// Translated: the thread is counted inside translated code (in
+    /// epoch parity `parity`) until it calls `Cache::left`.
+    Block {
+        va: u64,
+        index: u32,
+        parity: u8,
+    },
     Interpret,
+}
+
+/// What `Cache::left` tells of the block a thread left.
+pub(in crate::arch) struct Left {
+    pub rip: u64,
+    pub insns: u32,
+    /// The guest instruction a host pc was in: its rip, its point, the
+    /// instructions of the block before it.
+    pub at: Option<(u64, Point, u32)>,
 }
 
 /// The guest's code as the translator reads it: from the pages the
@@ -202,54 +274,124 @@ impl Code for Fetch<'_> {
     }
 }
 
+fn page_of(va: u64) -> u64 {
+    va & !(PAGE_SIZE - 1)
+}
+
 impl Cache {
     pub const fn new() -> Self {
         Cache {
             pages: Vec::new(),
             used: 0,
+            start: 0,
             blocks: Vec::new(),
+            free_slots: Vec::new(),
             by_rip: Vec::new(),
-            points: Vec::new(),
+            by_host: Vec::new(),
+            holes: Vec::new(),
+            retired: 0,
+            epoch: 0,
+            inside: [0; 2],
+            hot: Vec::new(),
+            pending: Pending {
+                by_write: 0,
+                by_mapping: 0,
+                by_flush: 0,
+                by_full: 0,
+                hot: 0,
+                reused: 0,
+            },
             scratch: Vec::new(),
             scratch_points: Vec::new(),
-            full: false,
         }
     }
 
-    /// The block at `rip`, translated now if it is not yet.
+    /// The block at `rip`, translated now if it is not yet (`guard`
+    /// write-protects a page of its code first: `Mapper::guard_code_4k`
+    /// and the TLB flush, which the caller owns).
     pub(in crate::arch) fn find(
         &mut self,
         mapper: &mut UserMapper,
         rip: u64,
         work: &mut JitWork,
+        guard: &mut dyn FnMut(&mut UserMapper, u64),
     ) -> Found {
-        if let Ok(i) = self.by_rip.binary_search_by_key(&rip, |e| e.0) {
-            let index = self.by_rip[i].1;
-            if index == INTERPRETED {
-                return Found::Interpret;
-            }
-            let b = self.blocks[index as usize];
-            return Found::Block { va: BASE + u64::from(b.host) * 4, index };
-        }
-        if self.full {
-            work.no_room += 1;
+        self.take_pending(work);
+        if self.is_hot(page_of(rip)) {
             return Found::Interpret;
         }
-        match self.translate(mapper, rip, work) {
-            Some(index) => {
-                let b = self.blocks[index as usize];
-                Found::Block { va: BASE + u64::from(b.host) * 4, index }
-            }
-            None => Found::Interpret,
+        let index = match self.by_rip.binary_search_by_key(&rip, |e| e.0) {
+            Ok(i) => self.by_rip[i].1,
+            Err(_) => match self.translate(mapper, rip, work, guard) {
+                Some(index) => index,
+                None => return Found::Interpret,
+            },
+        };
+        if index == INTERPRETED {
+            return Found::Interpret;
         }
+        let parity = (self.epoch & 1) as u8;
+        self.inside[usize::from(parity)] += 1;
+        let b = &self.blocks[index as usize];
+        Found::Block { va: BASE + u64::from(b.host) * 4, index, parity }
+    }
+
+    /// The thread that entered block `index` (`find`'s `parity`) is out
+    /// of translated code: what it left, `pc` mapped back to a guest
+    /// instruction if it is inside the block.
+    pub(in crate::arch) fn left(&mut self, index: u32, parity: u8, pc: Option<u64>) -> Left {
+        let slot = &mut self.inside[usize::from(parity)];
+        *slot = slot.saturating_sub(1);
+        // The block's record lives on until this thread is counted out.
+        let left = match self.blocks.get(index as usize) {
+            Some(b) => {
+                Left { rip: b.rip, insns: b.insns, at: pc.and_then(|pc| self.locate(index, pc)) }
+            }
+            None => Left { rip: 0, insns: 0, at: None },
+        };
+        self.reclaim();
+        left
+    }
+
+    /// Adds what the cache did meanwhile to `work`.
+    fn take_pending(&mut self, work: &mut JitWork) {
+        let p = core::mem::take(&mut self.pending);
+        work.by_write += p.by_write;
+        work.by_mapping += p.by_mapping;
+        work.by_flush += p.by_flush;
+        work.by_full += p.by_full;
+        work.hot += p.hot;
+        work.reused += p.reused;
+    }
+
+    fn is_hot(&self, page: u64) -> bool {
+        !self.hot.is_empty()
+            && self
+                .hot
+                .binary_search_by_key(&page, |e| e.0)
+                .is_ok_and(|i| self.hot[i].1 >= HOT_WRITES)
     }
 
     /// Translates the block at `rip` into the cache: its index, or None
     /// (the interpreter runs the instruction).
-    fn translate(&mut self, mapper: &mut UserMapper, rip: u64, work: &mut JitWork) -> Option<u32> {
+    fn translate(
+        &mut self,
+        mapper: &mut UserMapper,
+        rip: u64,
+        work: &mut JitWork,
+        guard: &mut dyn FnMut(&mut UserMapper, u64),
+    ) -> Option<u32> {
         if !self.scratch_ready() {
             work.no_room += 1;
             return None;
+        }
+        // The pages its code may come from, write-protected before it is
+        // read: a write from now on faults and drops the block. A block
+        // starts its instructions on one page; its last may reach 14
+        // bytes into the next.
+        guard(mapper, page_of(rip));
+        if rip & (PAGE_SIZE - 1) > PAGE_SIZE - 16 {
+            guard(mapper, page_of(rip) + PAGE_SIZE);
         }
         let block = match translate::translate(
             &mut Fetch { mapper },
@@ -261,7 +403,8 @@ impl Cache {
             Ok(b) => b,
             Err(Refused::Interpret(stop)) => {
                 ledger_row(&stop, rip);
-                // Remembered: the interpreter runs it from now on.
+                // Remembered: the interpreter runs it from now on (until
+                // its page changes).
                 if self.by_rip.try_reserve(1).is_ok() {
                     let at = self.by_rip.partition_point(|e| e.0 < rip);
                     let _ = self.by_rip.try_insert(at, (rip, INTERPRETED));
@@ -281,30 +424,50 @@ impl Cache {
         }
         // Room in the records first, so a failure leaves nothing half done.
         let insns = block.insns as usize;
-        if self.blocks.try_reserve(1).is_err()
+        let mut points = Vec::new();
+        if points.try_reserve_exact(insns).is_err()
+            || self.blocks.try_reserve(1).is_err()
             || self.by_rip.try_reserve(1).is_err()
-            || self.points.try_reserve(insns).is_err()
+            || self.by_host.try_reserve(1).is_err()
         {
             work.no_room += 1;
             return None;
         }
-        let Some(start) = self.place(mapper, block.words) else {
-            work.no_room += 1;
-            return None;
+        let start = match self.place(mapper, block.words) {
+            Some(s) => s,
+            None => {
+                // Full: everything dropped; its words come back once no
+                // thread can be running them (later translations).
+                self.drop_all(Why::Full);
+                work.no_room += 1;
+                return None;
+            }
         };
-        let index = self.blocks.len() as u32;
+        let _ = points.try_extend_from_slice(&self.scratch_points[..insns]);
         let rec = Rec {
             rip,
+            len: block.guest_len,
             host: start as u32,
             words: block.words as u32,
             insns: block.insns,
-            points: self.points.len() as u32,
+            points,
+            state: State::Live,
         };
-        // Reserved above: none of these allocates.
-        let _ = self.points.try_extend_from_slice(&self.scratch_points[..insns]);
-        let _ = self.blocks.try_push(rec);
+        let index = match self.free_slots.pop() {
+            Some(i) => {
+                self.blocks[i as usize] = rec;
+                i
+            }
+            None => {
+                // Reserved above.
+                let _ = self.blocks.try_push(rec);
+                (self.blocks.len() - 1) as u32
+            }
+        };
         let at = self.by_rip.partition_point(|e| e.0 < rip);
         let _ = self.by_rip.try_insert(at, (rip, index));
+        let at = self.by_host.partition_point(|e| e.0 < start as u32);
+        let _ = self.by_host.try_insert(at, (start as u32, index));
         work.blocks += 1;
         work.translated += u64::from(block.insns);
         work.words += block.words as u64;
@@ -315,22 +478,39 @@ impl Cache {
     /// start (in words from `BASE`), written and synced for instruction
     /// fetch; None if the cache is full or memory short.
     fn place(&mut self, mapper: &mut UserMapper, words: usize) -> Option<usize> {
-        let start = self.used;
+        let start = match self.holes.iter().position(|h| h.1 as usize >= words) {
+            Some(i) => {
+                let (first, count) = self.holes[i];
+                if count as usize == words {
+                    self.holes.remove(i);
+                } else {
+                    self.holes[i] = (first + words as u32, count - words as u32);
+                }
+                self.pending.reused += words as u64;
+                first as usize
+            }
+            None => {
+                let end = self.used + words;
+                if end > MAX_PAGES * WORDS_PER_PAGE {
+                    return None;
+                }
+                if !self.grow(mapper, end.div_ceil(WORDS_PER_PAGE)) {
+                    return None;
+                }
+                let start = self.used;
+                self.used = end;
+                start
+            }
+        };
+        self.write_words(start, words);
+        Some(start)
+    }
+
+    /// The scratch buffer's first `words` written at word `start` through
+    /// the frames' HHDM alias, page by page, each piece synced for
+    /// instruction fetch.
+    fn write_words(&mut self, start: usize, words: usize) {
         let end = start + words;
-        if end > MAX_PAGES * WORDS_PER_PAGE {
-            self.full = true;
-            crate::warn!(
-                "x64jit: the code cache is full ({} KiB, {} blocks): new code is interpreted",
-                MAX_PAGES * PAGE_SIZE as usize / 1024,
-                self.blocks.len()
-            );
-            return None;
-        }
-        if !self.grow(mapper, end.div_ceil(WORDS_PER_PAGE)) {
-            return None;
-        }
-        // The words through the frames' HHDM alias, page by page, each
-        // piece synced for instruction fetch.
         let mut at = start;
         while at < end {
             let page = at / WORDS_PER_PAGE;
@@ -339,9 +519,10 @@ impl Cache {
             let dst = crate::mm::hhdm_offset() + self.pages[page].start() + off as u64 * 4;
             let src = &self.scratch[at - start..at - start + take];
             // SAFETY: the frame is the cache's own (allocated by `grow`,
-            // HHDM-mapped RAM); its words from `off` on hold no block yet,
-            // so no thread runs them (a block is recorded after this
-            // write and its sync).
+            // HHDM-mapped RAM); its words from `off` on hold no block that
+            // any thread can run (never used, or reclaimed after every
+            // thread that could run them left: `reclaim`), and a block is
+            // recorded only after this write and its sync.
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     src.as_ptr(),
@@ -352,8 +533,149 @@ impl Cache {
             super::cpu::sync_code(dst, take as u64 * 4);
             at += take;
         }
-        self.used = end;
-        Some(start)
+    }
+
+    // ---- invalidation ----------------------------------------------------
+
+    /// Drops the blocks made from guest bytes in `[lo, hi)` (and the
+    /// interpreter's rips there): they are found no more, their code is
+    /// retired. Whether any was.
+    fn drop_range(&mut self, lo: u64, hi: u64, why: Why) -> bool {
+        // A block's instructions start on one page, its last may end 14
+        // bytes into the next: blocks overlapping `lo` start after this.
+        let from = lo.saturating_sub(PAGE_SIZE + 16);
+        let first = self.by_rip.partition_point(|e| e.0 < from);
+        let overlaps = |rip: u64, slot: u32, blocks: &[Rec]| {
+            if slot == INTERPRETED {
+                return (lo..hi).contains(&rip);
+            }
+            let end = rip + u64::from(blocks[slot as usize].len.max(1));
+            rip < hi && end > lo
+        };
+        let any = self.by_rip[first..]
+            .iter()
+            .take_while(|e| e.0 < hi)
+            .any(|&(rip, slot)| overlaps(rip, slot, &self.blocks));
+        if !any {
+            return false;
+        }
+        let (blocks, epoch) = (&mut self.blocks, self.epoch);
+        let mut dropped = 0u64;
+        self.by_rip.retain(|&(rip, slot)| {
+            if rip < from || rip >= hi || !overlaps(rip, slot, blocks) {
+                return true;
+            }
+            if slot != INTERPRETED {
+                blocks[slot as usize].state = State::Retired(epoch);
+                dropped += 1;
+            }
+            false
+        });
+        self.retired += dropped as u32;
+        let p = &mut self.pending;
+        *match why {
+            Why::Written => &mut p.by_write,
+            Why::Mapping => &mut p.by_mapping,
+            Why::Flush => &mut p.by_flush,
+            Why::Full => &mut p.by_full,
+        } += dropped;
+        self.reclaim();
+        dropped != 0
+    }
+
+    /// Every block dropped (a full cache, NtFlushInstructionCache of
+    /// everything).
+    pub(in crate::arch) fn drop_all(&mut self, why: Why) {
+        self.drop_range(0, u64::MAX, why);
+    }
+
+    /// The program (or the kernel for it) is about to write to `page`,
+    /// whose code was write-protected for translations: they are dropped.
+    /// A page written this way again and again is left to the
+    /// interpreter (`HOT_WRITES`).
+    pub(in crate::arch) fn page_written(&mut self, page: u64) {
+        if !self.drop_range(page, page + PAGE_SIZE, Why::Written) {
+            return;
+        }
+        let at = self.hot.partition_point(|e| e.0 < page);
+        match self.hot.get_mut(at) {
+            Some(e) if e.0 == page => {
+                e.1 += 1;
+                if e.1 == HOT_WRITES {
+                    self.pending.hot += 1;
+                    crate::info!(
+                        "x64jit: the code at {page:#x} was written {HOT_WRITES} times while \
+                         translated: interpreted from now on"
+                    );
+                }
+            }
+            // Without the memory to count, the page is just not counted.
+            _ => {
+                let _ = self.hot.try_insert(at, (page, 1));
+            }
+        }
+    }
+
+    /// The mapping of `page` changed (unmapped, replaced, protected,
+    /// moved): its blocks are dropped, and it is no longer hot.
+    pub(in crate::arch) fn page_changed(&mut self, page: u64) {
+        if self.by_rip.is_empty() && self.hot.is_empty() {
+            return;
+        }
+        self.drop_range(page, page + PAGE_SIZE, Why::Mapping);
+        if let Ok(i) = self.hot.binary_search_by_key(&page, |e| e.0) {
+            self.hot.remove(i);
+        }
+    }
+
+    /// NtFlushInstructionCache of `[base, base + len)` (`len` 0 or `base`
+    /// 0: everything, as Windows' flush of a NULL range).
+    pub(in crate::arch) fn flush(&mut self, base: u64, len: u64) {
+        if base == 0 || len == 0 {
+            self.drop_all(Why::Flush);
+        } else {
+            self.drop_range(base, base.saturating_add(len), Why::Flush);
+        }
+    }
+
+    /// Frees what was retired before every thread inside translated code
+    /// now entered: the epoch moves on when no thread is left inside from
+    /// the one before it, and a block retired in epoch `e` is free from
+    /// `e + 2` (every thread that could have found it has left).
+    fn reclaim(&mut self) {
+        if self.retired == 0 {
+            return;
+        }
+        for _ in 0..2 {
+            if self.inside[((self.epoch + 1) & 1) as usize] != 0 {
+                break;
+            }
+            self.epoch += 1;
+        }
+        let epoch = self.epoch;
+        let (blocks, holes, free_slots) = (&mut self.blocks, &mut self.holes, &mut self.free_slots);
+        let mut freed = 0;
+        self.by_host.retain(|&(host, slot)| {
+            let b = &mut blocks[slot as usize];
+            match b.state {
+                State::Retired(e) if e + 2 <= epoch => {
+                    // Without the memory to record them, the words and
+                    // the record stay unused (counted as not reused).
+                    if free_slots.try_reserve(1).is_ok() && add_hole(holes, host, b.words) {
+                        b.state = State::Free;
+                        b.points = Vec::new();
+                        // Reserved above: cannot fail.
+                        let _ = free_slots.try_push(slot);
+                    } else {
+                        b.state = State::Free;
+                    }
+                    freed += 1;
+                    false
+                }
+                _ => true,
+            }
+        });
+        self.retired -= freed;
     }
 
     /// The translator's buffers, allocated on first use.
@@ -374,10 +696,10 @@ impl Cache {
     }
 
     /// A stub that adds 1 to x0, puts `PROBE_RIP` in x16 and exits by
-    /// NEXT: where it starts (`probe`).
+    /// NEXT: where it starts (`probe`). Its words are never reused.
     pub(in crate::arch) fn place_probe(&mut self, mapper: &mut UserMapper) -> Option<u64> {
         use ::x64jit::a64::{W, add_imm, movz, svc};
-        if !self.scratch_ready() {
+        if !self.scratch_ready() || !self.blocks.is_empty() {
             return None;
         }
         let words = [
@@ -386,7 +708,9 @@ impl Cache {
             svc(exit::NEXT),
         ];
         self.scratch[..words.len()].copy_from_slice(&words);
-        self.place(mapper, words.len()).map(|start| BASE + start as u64 * 4)
+        let start = self.place(mapper, words.len())?;
+        self.start = self.used;
+        Some(BASE + start as u64 * 4)
     }
 
     /// Maps code pages until there are `pages`.
@@ -412,30 +736,42 @@ impl Cache {
     /// The guest instruction the host instruction at `pc` belongs to, in
     /// block `index`: its rip, its point, and the instructions of the
     /// block before it.
-    pub(in crate::arch) fn locate(&self, index: u32, pc: u64) -> Option<(u64, Point, u32)> {
+    fn locate(&self, index: u32, pc: u64) -> Option<(u64, Point, u32)> {
         let b = self.blocks.get(index as usize)?;
         let word = (pc.checked_sub(BASE)? / 4).checked_sub(u64::from(b.host))?;
-        if word >= u64::from(b.words) {
+        if word >= u64::from(b.words) || b.state == State::Free {
             return None;
         }
-        let points = &self.points[b.points as usize..(b.points + b.insns) as usize];
-        let p = *translate::locate(points, word as u32)?;
-        let before = points.partition_point(|q| q.host < p.host) as u32;
+        let p = *translate::locate(&b.points, word as u32)?;
+        let before = b.points.partition_point(|q| q.host < p.host) as u32;
         Some((b.rip + u64::from(p.guest), p, before))
-    }
-
-    /// Block `index`'s rip and instruction count.
-    pub(in crate::arch) fn block(&self, index: u32) -> Option<(u64, u32)> {
-        self.blocks.get(index as usize).map(|b| (b.rip, b.insns))
     }
 
     /// The block whose code holds `pc`, by its rip: what the state dump
     /// and the crash report name for a thread in translated code.
     pub fn guest_rip_of(&self, pc: u64) -> Option<u64> {
         let word = u32::try_from(pc.checked_sub(BASE)? / 4).ok()?;
-        let i = self.blocks.partition_point(|b| b.host <= word).checked_sub(1)?;
-        self.locate(i as u32, pc).map(|(rip, _, _)| rip)
+        let i = self.by_host.partition_point(|e| e.0 <= word).checked_sub(1)?;
+        self.locate(self.by_host[i].1, pc).map(|(rip, _, _)| rip)
     }
+}
+
+/// Adds `[first, first + count)` to the free words, merged with its
+/// neighbours: false without the memory for another entry.
+fn add_hole(holes: &mut Vec<(u32, u32)>, first: u32, count: u32) -> bool {
+    let at = holes.partition_point(|h| h.0 < first);
+    let joins_before = at > 0 && holes[at - 1].0 + holes[at - 1].1 == first;
+    let joins_after = at < holes.len() && first + count == holes[at].0;
+    match (joins_before, joins_after) {
+        (true, true) => {
+            holes[at - 1].1 += count + holes[at].1;
+            holes.remove(at);
+        }
+        (true, false) => holes[at - 1].1 += count,
+        (false, true) => holes[at] = (first, count + holes[at].1),
+        (false, false) => return holes.try_insert(at, (first, count)).is_ok(),
+    }
+    true
 }
 
 impl Default for Cache {
@@ -578,7 +914,7 @@ pub fn run(
             let mut s = space.lock();
             s.jit_find(cpu.rip, work)
         };
-        let Found::Block { va, index } = found else {
+        let Found::Block { va, index, parity } = found else {
             if let Some(e) = one(cpu, work, &mut left) {
                 return Some(e);
             }
@@ -588,10 +924,14 @@ pub fn run(
         super::x64::running_block(cpu.rip);
         call(&mut frame);
         work.entries += 1;
-        let (rip, insns) = space.lock().jit_block(index).unwrap_or((cpu.rip, 0));
-        let w = frame.user_regs().to_words();
+        let ec = u64::from(frame.vector());
         let pc = frame.ip();
-        match u64::from(frame.vector()) {
+        // Out of translated code: the block's record stays valid for this
+        // look (the thread was counted inside until now).
+        let out = space.lock().jit_left(index, parity, (ec == EC_DATA_ABORT_LOWER).then_some(pc));
+        let (rip, insns) = (out.rip, out.insns);
+        let w = frame.user_regs().to_words();
+        match ec {
             EC_SVC64 => {
                 let imm = (frame.error_code() & 0xffff) as u16;
                 leave_frame(cpu, &frame, false);
@@ -624,7 +964,7 @@ pub fn run(
                 }
             }
             EC_DATA_ABORT_LOWER => {
-                let Some((at, point, before)) = space.lock().jit_locate(index, pc) else {
+                let Some((at, point, before)) = out.at else {
                     return Some(broken(cpu, &frame, rip, "a data abort outside its block"));
                 };
                 // Its memory accesses come first: x0-x15 and the flags
@@ -635,9 +975,19 @@ pub fn run(
                 left = left.saturating_sub(u64::from(before).max(1));
                 let iss = frame.error_code();
                 let dfsc = iss & 0x3f;
-                if dfsc == DFSC_ALIGNMENT {
-                    // An unaligned ordered access: the interpreter's.
-                    work.unaligned += 1;
+                let write = iss & ISS_WNR != 0;
+                let far = frame.fault_address();
+                // A write to code the JIT holds translations of: they are
+                // dropped and the page writable again (`jit_wp`); the
+                // interpreter makes the store (the block it was in may be
+                // the one dropped).
+                let guarded = dfsc == DFSC_ALIGNMENT
+                    || (write && is_permission_fault(dfsc) && space.lock().unguard_code(far));
+                if guarded {
+                    if dfsc == DFSC_ALIGNMENT {
+                        // An unaligned ordered access: the interpreter's.
+                        work.unaligned += 1;
+                    }
                     if let Some(e) = one(cpu, work, &mut left) {
                         return Some(e);
                     }
@@ -646,14 +996,9 @@ pub fn run(
                 work.faults += 1;
                 cpu.stats.exceptions += 1;
                 let present = u64::from(is_permission_fault(dfsc));
-                let write = u64::from(iss & ISS_WNR != 0);
                 // A user-mode page fault's error code (P, W/R, U/S).
-                let error = present | write << 1 | 4;
-                return Some(Exit::Exception {
-                    vector: x64emu::cpu::PF,
-                    error,
-                    cr2: Some(frame.fault_address()),
-                });
+                let error = present | u64::from(write) << 1 | 4;
+                return Some(Exit::Exception { vector: x64emu::cpu::PF, error, cr2: Some(far) });
             }
             EC_INSTRUCTION_ABORT_LOWER => {
                 return Some(broken(cpu, &frame, rip, "an instruction abort"));

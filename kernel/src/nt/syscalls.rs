@@ -62,6 +62,9 @@ pub const NT_OPEN_KEY_EX: u32 = 0x7f06;
 pub const NT_DELETE_KEY: u32 = 0x7f07;
 pub const NT_DELETE_VALUE_KEY: u32 = 0x7f08;
 pub const NT_FLUSH_KEY: u32 = 0x7f09;
+/// gala's number for NtFlushInstructionCache until verified (reached
+/// through ntdll's export).
+pub const NT_FLUSH_INSTRUCTION_CACHE: u32 = 0x7f2e;
 /// gala's number for NtSetInformationKey until verified.
 pub const NT_SET_INFORMATION_KEY: u32 = 0x7fd6;
 /// gala's numbers for the registry's change notification and rename
@@ -548,6 +551,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (NT_OPEN_PROCESS, "NtOpenProcess", 4, nt_open_process),
     (NT_OPEN_THREAD, "NtOpenThread", 4, nt_open_thread),
     (NT_PROTECT_VIRTUAL_MEMORY, "NtProtectVirtualMemory", 5, nt_protect_virtual_memory),
+    (NT_FLUSH_INSTRUCTION_CACHE, "NtFlushInstructionCache", 3, nt_flush_instruction_cache),
     (NT_OPEN_KEY, "NtOpenKey", 3, registry_calls::nt_open_key),
     (NT_OPEN_KEY_EX, "NtOpenKeyEx", 4, registry_calls::nt_open_key_ex),
     (NT_CREATE_KEY, "NtCreateKey", 7, registry_calls::nt_create_key),
@@ -1513,6 +1517,20 @@ fn nt_protect_virtual_memory(call: &mut Call<'_>) -> NtStatus {
     tri!(call.write_u64(base_ptr, base));
     tri!(call.write_u64(size_ptr, size));
     tri!(call.write_u32(old_ptr, old));
+    NtStatus::SUCCESS
+}
+
+/// NtFlushInstructionCache(ProcessHandle, BaseAddress, Length): code in
+/// the process changed in a way its processor's instruction fetch may not
+/// see by itself. What caches code for a process is the platform's
+/// (`UserSpace::flush_code`: the x64 JIT's translations on the aarch64
+/// kernel); a NULL BaseAddress or a zero Length is the whole process.
+fn nt_flush_instruction_cache(call: &mut Call<'_>) -> NtStatus {
+    let target = tri!(call.dup_process(arg!(call, 0), PROCESS_VM_WRITE));
+    let (base, length) = (arg!(call, 1), arg!(call, 2));
+    if let Some(space) = target.space_now() {
+        space.lock().flush_code(base, length);
+    }
     NtStatus::SUCCESS
 }
 

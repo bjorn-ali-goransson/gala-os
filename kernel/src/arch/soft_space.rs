@@ -159,6 +159,11 @@ impl<M: Mirror> SoftSpace<M> {
         self.pages.range(virt / PAGE_SIZE * PAGE_SIZE..end).next().map(|(&p, _)| p)
     }
 
+    /// NtFlushInstructionCache: nothing caches translations of code
+    /// here (the processor's own fetch is coherent, the interpreter reads
+    /// code afresh).
+    pub fn flush_code(&mut self, _base: u64, _len: u64) {}
+
     /// An owned frame another space shares (a fork's copy-on-write
     /// page) stays read-only (the kernel's `set_flags`).
     pub fn set_flags(&mut self, virt: u64, mut flags: PageFlags) -> Result<(), PagingError> {

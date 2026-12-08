@@ -6718,11 +6718,9 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       is step 7's), the interpreter for what is not translated (a
       refused rip remembered), the fault mapping through per-block
       points, an alignment fault interpreted; the tick names the
-      block's rip. `ARM64_X64_JIT_TWINS`: all 19 x64 twins pass with
-      `x64jit=on` (`arm_x64_jit_*`). Not yet: invalidation when code
-      changes (step 9), and `x64jit=on` as the default (after step 9:
-      until then a program that rewrites its code would run stale
-      translations).
+      block's rip. `ARM64_X64_JIT_TWINS`: the x64 twins pass with
+      `x64jit=on` (`arm_x64_jit_*`). Not yet: `x64jit=on` as the
+      default (a decision for the owner now that step 9 is done).
    6. `x64jit=diff`: each block also run by the interpreter on a
       shadow, registers and stores compared, the first divergence
       reported with its bytes.
@@ -6730,10 +6728,20 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       APCs, suspension and termination reach a thread inside translated
       loops.
    8. Chaining of direct exits, the indirect-branch hash table read at
-      EL0, the cache flushed by epochs.
-   9. Self-modifying code: pages with translations write-protected
-      (`jit_wp`), the per-page invalidation hook, NtFlushInstructionCache,
-      `user/smc_test`.
+      EL0, bounded by the budget (step 7) so the user-return hook still
+      runs. (The cache's epochs came with step 9.)
+   9. Done: self-modifying code (ARCHITECTURE "The x64 JIT on ARM64",
+      "Self-modifying code"): a translated page guarded read-only with
+      the software bit `CODE_GUARD`, its blocks dropped at the first
+      write (translated, interpreted or the kernel's), every leaf
+      change dropping its page's blocks (`UserSpace::invalidate`),
+      NtFlushInstructionCache (gala's 0x7f2e, unverified against
+      Windows), retired blocks freed by epochs and their memory
+      reused, a page written 8 times left to the interpreter;
+      `user/smc_test` (x64 natively, interpreted, translated) and the
+      `xmodify_test` twins (both lists: about 150 s each under TCG).
+      Named limit: code written through a second mapping of the same
+      frames needs NtFlushInstructionCache, as Windows asks.
    10. Memory ordering modes (plain accesses while single-threaded), LSE
       or LL/SC for LOCK, CASP, alignment fixups; `user/tso_test`.
    11. SSE integer and moves on NEON.

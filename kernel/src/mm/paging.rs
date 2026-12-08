@@ -194,6 +194,24 @@ pub trait Format {
     fn execute_only(_phys: u64) -> Option<u64> {
         None
     }
+    /// The leaf `e` write-protected because code translated from its page
+    /// is cached (the x64 JIT's `jit_wp`, ARCHITECTURE "The x64 JIT on
+    /// ARM64": a write faults, and its handler drops the translations and
+    /// gives the write permission back, `unguard_code`). None where `e`
+    /// is not a writable user leaf, or the format has no software bit for
+    /// it. A guarded leaf reads as not writable (`leaf_flags`), so a
+    /// writer that checks flags goes through the fault or the unguard.
+    fn guard_code(_e: u64) -> Option<u64> {
+        None
+    }
+    /// Whether the leaf `e` is guarded (`guard_code`).
+    fn code_guarded(_e: u64) -> bool {
+        false
+    }
+    /// The guarded leaf `e` writable again (`guard_code` undone).
+    fn unguard_code(e: u64) -> u64 {
+        e
+    }
 }
 
 /// x86-64's 4-level paging (PML4): the PAT index in PWT, PCD and the PAT
@@ -342,6 +360,9 @@ mod vmsa {
     /// The guest may execute the page, the processor may not (UXN is
     /// set): an emulated space's executable page (`Format::emulated`).
     pub const SW_EXEC: u64 = 1 << 57;
+    /// The page is writable for the program, read-only (AP[2]) because
+    /// the x64 JIT holds translations of its code (`Format::guard_code`).
+    pub const CODE_GUARD: u64 = 1 << 58;
     /// Of an invalid entry (ignored by the walk).
     pub const SWAPPED: u64 = 1 << 10;
     pub const ADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
@@ -426,6 +447,23 @@ impl Format for Vmsa {
     fn emulated(e: u64) -> u64 {
         use vmsa::*;
         if e & VALID != 0 && e & AP_USER != 0 && e & UXN == 0 { e | UXN | SW_EXEC } else { e }
+    }
+
+    /// AP[2] set (read-only for EL0 and EL1), `CODE_GUARD` remembering
+    /// the write permission.
+    fn guard_code(e: u64) -> Option<u64> {
+        use vmsa::*;
+        let writable_user = e & VALID != 0 && e & AP_USER != 0 && e & AP_READ_ONLY == 0;
+        writable_user.then_some(e | AP_READ_ONLY | CODE_GUARD)
+    }
+
+    fn code_guarded(e: u64) -> bool {
+        e & vmsa::VALID != 0 && e & vmsa::CODE_GUARD != 0
+    }
+
+    fn unguard_code(e: u64) -> u64 {
+        use vmsa::*;
+        if Self::code_guarded(e) { e & !(AP_READ_ONLY | CODE_GUARD) } else { e }
     }
 
     /// AP = 0b10 (EL1 read-only, EL0 no data access), UXN clear, PXN
@@ -882,6 +920,40 @@ impl<M: TableMemory, F: Format> Mapper<M, F> {
             slot.0 &= !F::DIRTY;
         }
         Some(was)
+    }
+
+    /// Write-protects the present 4 KiB user leaf at `virt` for the code
+    /// translated from it (`Format::guard_code`): true if it was writable
+    /// and is guarded now (the caller flushes the TLB), false if it is
+    /// absent, not writable or guarded already.
+    pub fn guard_code_4k(&mut self, virt: u64) -> bool {
+        let Some(slot) = self.leaf_4k(virt) else { return false };
+        if F::code_guarded(slot.0) {
+            return false;
+        }
+        match F::guard_code(slot.0) {
+            Some(e) => {
+                slot.0 = e;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether the leaf at `virt` is guarded (`guard_code_4k`).
+    pub fn code_guarded_4k(&mut self, virt: u64) -> bool {
+        self.leaf_4k(virt).is_some_and(|e| F::code_guarded(e.0))
+    }
+
+    /// Gives the guarded leaf at `virt` its write permission back: true
+    /// if it was guarded (the caller flushes the TLB).
+    pub fn unguard_code_4k(&mut self, virt: u64) -> bool {
+        let Some(slot) = self.leaf_4k(virt) else { return false };
+        if !F::code_guarded(slot.0) {
+            return false;
+        }
+        slot.0 = F::unguard_code(slot.0);
+        true
     }
 
     pub fn translate(&mut self, virt: u64) -> Option<Translation> {
@@ -1448,6 +1520,49 @@ mod tests {
         n.map(0x40_0000, 0x6000, PageSize::Size4K, user_rx, &mut alloc).unwrap();
         assert_eq!(n.leaf_4k(0x40_0000).unwrap().0, 0x0020_0000_0000_6fc3);
         assert_eq!(n.mem.synced, [(0x6000, 4096)]);
+    }
+
+    /// The x64 JIT's write guard, bit for bit: a writable user leaf gets
+    /// AP[2] (read-only) and `CODE_GUARD` (bit 58), reads back read-only,
+    /// and comes back exactly as it was; a read-only, kernel or absent
+    /// leaf is not guarded; a protection change drops the guard; x86-64's
+    /// format has none.
+    #[test]
+    fn vmsa_code_guard() {
+        let user_rw = PageFlags {
+            writable: true,
+            executable: true,
+            user: true,
+            global: false,
+            ..PageFlags::KERNEL_RO
+        };
+        let leaf = Vmsa::emulated(Vmsa::leaf(0x6000, user_rw, false));
+        assert_eq!(leaf, 0x0260_0000_0000_6f43);
+        assert_eq!(Vmsa::guard_code(leaf), Some(0x0660_0000_0000_6fc3));
+        assert!(Vmsa::code_guarded(0x0660_0000_0000_6fc3));
+        assert_eq!(Vmsa::unguard_code(0x0660_0000_0000_6fc3), leaf);
+        let guarded = Vmsa::leaf_flags(0x0660_0000_0000_6fc3, false);
+        assert_eq!(guarded, PageFlags { writable: false, ..user_rw });
+        let user_rx = PageFlags { writable: false, ..user_rw };
+        assert_eq!(Vmsa::guard_code(Vmsa::leaf(0x6000, user_rx, false)), None);
+        assert_eq!(Vmsa::guard_code(Vmsa::leaf(0x6000, PageFlags::KERNEL_RW, false)), None);
+        assert_eq!(X86::guard_code(X86::leaf(0x6000, user_rw, false)), None);
+
+        let (mut m, mut alloc) = setup_vmsa();
+        m.emulate_code();
+        m.map(0x40_0000, 0x6000, PageSize::Size4K, user_rw, &mut alloc).unwrap();
+        assert!(!m.code_guarded_4k(0x40_0000));
+        assert!(m.guard_code_4k(0x40_0000));
+        assert!(!m.guard_code_4k(0x40_0000), "guarded once");
+        assert!(m.code_guarded_4k(0x40_0000));
+        assert!(!m.translate(0x40_0000).unwrap().flags.writable);
+        assert!(m.unguard_code_4k(0x40_0000));
+        assert!(!m.unguard_code_4k(0x40_0000));
+        assert_eq!(m.translate(0x40_0000).unwrap().flags, user_rw);
+        assert!(m.guard_code_4k(0x40_0000));
+        m.update_flags_4k(0x40_0000, user_rw).unwrap();
+        assert!(!m.code_guarded_4k(0x40_0000), "a protection change drops it");
+        assert!(!m.guard_code_4k(0x41_0000), "nothing mapped there");
     }
 
     /// The JIT's code cache page: AP=10 (EL1 read-only, EL0 none), UXN

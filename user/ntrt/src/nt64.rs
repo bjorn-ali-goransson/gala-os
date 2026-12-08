@@ -75,6 +75,9 @@ stubs! {
     // no ntdll is mapped (gala scenarios that ship none).
     ntrt_nt_create_timer = 0x00d9;
     ntrt_nt_set_timer = 0x019e;
+    // NtFlushInstructionCache: gala's number, UNVERIFIED (reached through
+    // ntdll's export where there is one: `flush_instruction_cache`).
+    ntrt_nt_flush_instruction_cache = 0x7f2e;
     ntrt_nt_query_information_file = 0x0011;
     ntrt_nt_set_information_file = 0x0027;
     ntrt_nt_open_file = 0x0033;
@@ -112,6 +115,7 @@ unsafe extern "system" {
     fn ntrt_gala_request_handover() -> NtStatus;
     fn ntrt_gala_handover_pause(info: *mut [u64; 2]) -> NtStatus;
     fn ntrt_gala_session(op: u64, session: u32, arg: u64, buffer: u64, length: u64) -> NtStatus;
+    fn ntrt_nt_flush_instruction_cache(process: Handle, base: usize, size: usize) -> NtStatus;
     fn ntrt_nt_create_timer(
         handle: *mut Handle,
         access: u32,
@@ -880,6 +884,47 @@ pub fn map_view(
         )
     };
     (st, base, view)
+}
+
+/// Maps a view at `base` (0: anywhere); returns (status, base, view size).
+pub fn map_view_at(
+    section: Handle,
+    base: usize,
+    size: usize,
+    protect: u32,
+) -> (NtStatus, usize, usize) {
+    let (mut base, mut view, mut off) = (base, size, 0i64);
+    // SAFETY: valid in/out pointers.
+    let st = unsafe {
+        ntrt_nt_map_view_of_section(
+            section,
+            CURRENT_PROCESS,
+            &mut base,
+            0,
+            0,
+            &mut off,
+            &mut view,
+            VIEW_SHARE,
+            0,
+            protect,
+        )
+    };
+    (st, base, view)
+}
+
+/// NtFlushInstructionCache(process, base, size), through ntdll's export
+/// (its number changes between builds); gala's number where no ntdll is
+/// found by its System32 path.
+pub fn flush_instruction_cache(process: Handle, base: usize, size: usize) -> NtStatus {
+    type F = unsafe extern "system" fn(Handle, usize, usize) -> NtStatus;
+    // SAFETY: plain values; the export has NtFlushInstructionCache's
+    // documented signature.
+    unsafe {
+        match ntdll_export(b"NtFlushInstructionCache") {
+            Some(f) => core::mem::transmute::<usize, F>(f)(process, base, size),
+            None => ntrt_nt_flush_instruction_cache(process, base, size),
+        }
+    }
 }
 
 pub fn unmap_view(base: usize) -> NtStatus {

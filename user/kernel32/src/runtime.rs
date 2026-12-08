@@ -603,11 +603,15 @@ pub extern "system" fn WerUnregisterRuntimeExceptionModule(
 }
 
 /// FlushInstructionCache: x86 keeps instruction caches coherent with
-/// stores, nothing to do; ARM64 does not: for this process's code the
-/// range is cleaned to the point of unification and invalidated in the
-/// instruction cache (`arch::sync_code`). Another process's code is
-/// written by the kernel (WriteProcessMemory), whose writes on ARM64 do no
-/// such maintenance yet (ROADMAP AR): recorded.
+/// stores, so the processor needs nothing; NtFlushInstructionCache tells
+/// what else caches code (gala's x64 JIT on ARM64 drops its translations
+/// of the range: code written through another mapping of its memory, a
+/// W^X JIT's double mapping, is seen only so). ARM64 also needs the
+/// range cleaned to the point of unification and invalidated in the
+/// instruction cache (`arch::sync_code`) for this process's code.
+/// Another process's code is written by the kernel (WriteProcessMemory),
+/// whose writes on ARM64 do no such maintenance yet (ROADMAP AR):
+/// recorded.
 #[unsafe(no_mangle)]
 pub extern "system" fn FlushInstructionCache(
     process: Handle,
@@ -624,9 +628,26 @@ pub extern "system" fn FlushInstructionCache(
             super::arch::sync_code(base as usize, size);
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    // 32-bit programs: their WOW64 thunks have no such service yet (and
+    // nothing of theirs is translated).
+    #[cfg(not(target_arch = "x86"))]
+    {
+        // SAFETY: plain values; the kernel validates the handle and the
+        // range.
+        let status = unsafe { NtFlushInstructionCache(process as isize, base as usize, size) };
+        if status != STATUS_SUCCESS {
+            return fail(status, FALSE);
+        }
+    }
+    #[cfg(target_arch = "x86")]
     let _ = (process, base, size);
     TRUE
+}
+
+#[cfg(not(target_arch = "x86"))]
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn NtFlushInstructionCache(process: isize, base: usize, size: usize) -> u32;
 }
 
 /// HRESULT_FROM_NT of a failed status (the NTSTATUS with FACILITY_NT_BIT).

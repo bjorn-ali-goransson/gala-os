@@ -1641,10 +1641,18 @@ Pitfalls:
 - In the kernel: `x64jit=on` on the command line; the `arm_x64_jit_*`
   twins (`ARM64_X64_JIT_TWINS`) run the x64 twins so. What a run did is
   the per-process `x64jit:` line (instructions in translated code and in
-  the interpreter, blocks, faults, unaligned accesses) and the ledger's
+  the interpreter, blocks, faults, unaligned accesses, blocks dropped by
+  cause, pages left to the interpreter, cache reused) and the ledger's
   `x64jit <opcode> interpreted` rows (what to translate next, by hits).
   To tell a JIT bug from a program's, run the same twin without
   `x64jit=on` (`arm_x64_<name>`): the interpreter is the reference.
+- Self-modifying code: `smc_test` runs on x86-64, in gala-um
+  (`um-test 'smc_test$'`, `--interp`) and in both twin lists. A stale
+  translation shows as a wrong return value (`check N got X want Y`);
+  the `x64jit:` line's drop counters say whether the write was seen.
+  The `xmodify_test` twins take about 150 s each under TCG (one vCPU
+  thread); filter with a substring (`boot-test x64_jit_xmodify`), the
+  filter is not a regex.
 
 Pitfalls:
 
@@ -1664,6 +1672,18 @@ Pitfalls:
   such a frame (its registers are mid-block).
 - The cache's scratch buffers are shared by the translator and the
   probe: allocate them whole (`scratch_ready`) before either writes.
+- Guard a page (`guard_code_4k`) before the translator reads its
+  bytes, never after: a write between the read and the guard would
+  leave a stale block nobody drops.
+- A kernel path that writes user memory other than through
+  `UserSpace::copy_in` must unguard first (`UserSpace::unguard_code`):
+  a guarded page is read-only for the processor, and the blocks of
+  that page must go before the bytes change.
+- A dropped block's memory is reused only two epochs later
+  (`Cache::reclaim`): a thread may still be inside it. Every return
+  from `jit::call` must reach `Cache::left` (through `jit_left`), or
+  the epoch never advances and no memory comes back (the `x64jit:`
+  line's `KiB of the cache reused` stays 0).
 
 ### Disk space
 

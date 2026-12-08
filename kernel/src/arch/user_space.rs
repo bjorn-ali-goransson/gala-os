@@ -188,7 +188,18 @@ pub struct UserFault {
 impl UserSpace {
     /// Drops this CPU's entry for `virt` after a change, and records that
     /// the CPUs with the space loaded must be flushed when the lock goes.
+    /// The x64 JIT's translations of the page's code go with it (ARCHITECTURE
+    /// "The x64 JIT on ARM64": every replace, protect, unmap and move of a
+    /// mapped page comes here).
     fn invalidate(&mut self, virt: u64) {
+        #[cfg(emulates_x64)]
+        self.jit.page_changed(virt / PAGE_SIZE * PAGE_SIZE);
+        self.invalidate_tlb(virt);
+    }
+
+    /// `invalidate` for a change that leaves the page's contents and
+    /// permissions as they were (the page file's accessed bit).
+    fn invalidate_tlb(&mut self, virt: u64) {
         invalidate_user_page(virt);
         self.generation.fetch_add(1, Ordering::Release);
         self.dirty = true;
@@ -343,36 +354,69 @@ impl UserSpace {
         self.mapper.emulate_code();
     }
 
-    /// The x64 JIT's block at `rip` (`jit::Cache::find`).
+    /// The x64 JIT's block at `rip` (`jit::Cache::find`), the pages of its
+    /// code write-protected (`jit_wp`: `Mapper::guard_code_4k`) before
+    /// the translator reads them.
     #[cfg(emulates_x64)]
     pub(super) fn jit_find(
         &mut self,
         rip: u64,
         work: &mut crate::arch::x64_interp::JitWork,
     ) -> super::jit::Found {
-        self.jit.find(&mut self.mapper, rip, work)
+        let (generation, dirty, changed_on) =
+            (&self.generation, &mut self.dirty, &mut self.changed_on);
+        let mut guard = |mapper: &mut UserMapper, page: u64| {
+            if mapper.guard_code_4k(page) {
+                // Every CPU's entry dropped before the code is read, and
+                // the interpreter's software TLBs (which cache the write
+                // permission) with it.
+                invalidate_user_page(page);
+                generation.fetch_add(1, Ordering::Release);
+                *dirty = true;
+                *changed_on = Some(crate::arch::percpu::cpu_index());
+            }
+        };
+        self.jit.find(&mut self.mapper, rip, work, &mut guard)
+    }
+
+    /// The thread that entered block `index` has left translated code
+    /// (`jit::Cache::left`).
+    #[cfg(emulates_x64)]
+    pub(super) fn jit_left(&mut self, index: u32, parity: u8, pc: Option<u64>) -> super::jit::Left {
+        self.jit.left(index, parity, pc)
+    }
+
+    /// A write to the page at `virt` (the program's, or the kernel's for
+    /// it) found it write-protected for the JIT's translations: they are
+    /// dropped and the page writable again. False if it was not guarded
+    /// (the write is refused for another reason).
+    pub fn unguard_code(&mut self, virt: u64) -> bool {
+        let page = virt / PAGE_SIZE * PAGE_SIZE;
+        if !self.mapper.unguard_code_4k(page) {
+            return false;
+        }
+        #[cfg(emulates_x64)]
+        self.jit.page_written(page);
+        self.invalidate_tlb(page);
+        true
+    }
+
+    /// NtFlushInstructionCache of `[base, base + len)` in this space: the
+    /// x64 JIT's translations of that code are dropped (code written
+    /// through another mapping of its frames, which no guard sees). The
+    /// processor's own caches need nothing: the kernel syncs what it
+    /// writes, and an ARM64 program syncs its own writes in user mode.
+    pub fn flush_code(&mut self, base: u64, len: u64) {
+        #[cfg(emulates_x64)]
+        self.jit.flush(base, len);
+        #[cfg(not(emulates_x64))]
+        let _ = (base, len);
     }
 
     /// The JIT's EL0 probe stub (`jit::probe`).
     #[cfg(emulates_x64)]
     pub(super) fn jit_probe(&mut self) -> Option<u64> {
         self.jit.place_probe(&mut self.mapper)
-    }
-
-    /// Block `index`'s rip and instruction count.
-    #[cfg(emulates_x64)]
-    pub(super) fn jit_block(&self, index: u32) -> Option<(u64, u32)> {
-        self.jit.block(index)
-    }
-
-    /// The guest instruction of block `index` that host `pc` is in.
-    #[cfg(emulates_x64)]
-    pub(super) fn jit_locate(
-        &self,
-        index: u32,
-        pc: u64,
-    ) -> Option<(u64, x64jit::translate::Point, u32)> {
-        self.jit.locate(index, pc)
     }
 
     /// The guest rip of the translated code at `pc` (`jit::Cache::guest_rip_of`).
@@ -473,6 +517,19 @@ impl UserSpace {
     }
 
     fn copy_in(&mut self, virt: u64, data: &[u8], check_writable: bool) -> Result<(), UserFault> {
+        // Code the x64 JIT translated (its page write-protected): the
+        // translations go first, as at the program's own write.
+        #[cfg(emulates_x64)]
+        {
+            let end = virt.saturating_add(data.len() as u64);
+            let mut page = virt / PAGE_SIZE * PAGE_SIZE;
+            while page < end {
+                if self.mapper.code_guarded_4k(page) {
+                    self.unguard_code(page);
+                }
+                page += PAGE_SIZE;
+            }
+        }
         let src = data.as_ptr();
         self.for_each_piece(virt, data.len(), check_writable, |phys, n, off| {
             // SAFETY: as in `read`, with source and destination swapped.
@@ -649,7 +706,7 @@ impl UserSpace {
         if !recent {
             self.mapper.set_dirty_4k(virt, false);
         }
-        self.invalidate(virt);
+        self.invalidate_tlb(virt);
         if recent { Age::Recent } else { Age::Old(frame) }
     }
 

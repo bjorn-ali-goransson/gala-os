@@ -3560,6 +3560,7 @@ const USER_PROGRAMS: &[&str] = &[
     "args_test",
     "fpu_test",
     "isa_test",
+    "smc_test",
     "sysinfo_test",
     "threadinfo_test",
     "threadinput_test",
@@ -6917,9 +6918,13 @@ const ARM64_X64_TWINS: &[&str] = &[
     "object_test",
     "peb_test",
     "section_test",
+    "smc_test",
     "smp_test",
     "vm_test",
     "isa_test",
+    // The longest twin (about 150 s under TCG, in each list): code
+    // rewritten by another thread, the JIT's write-fault path at load.
+    "xmodify_test",
 ];
 
 /// The x64-on-ARM64 twins that pass with the x64 JIT on: each is
@@ -6944,9 +6949,13 @@ const ARM64_X64_JIT_TWINS: &[&str] = &[
     "object_test",
     "peb_test",
     "section_test",
+    "smc_test",
     "smp_test",
     "vm_test",
     "isa_test",
+    // The longest twin (about 150 s under TCG, in each list): code
+    // rewritten by another thread, the JIT's write-fault path at load.
+    "xmodify_test",
 ];
 
 /// Where an ARM64 image keeps gala's x64 system DLLs, which an x64
@@ -12995,6 +13004,12 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["isa_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        name: "smc_test",
+        cmdline: "qemu_exit run=smc_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["smc_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         name: "args_test",
         // `args=` is percent-encoded: %20 space, %22 quote, %25 percent.
         cmdline: "qemu_exit run=args_test.exe args=alpha%20%22beta%20gamma%22",
@@ -16752,6 +16767,7 @@ const INTERP_PROGRAMS: &[&str] = &[
     "setupapi_test",
     "setupcab_test",
     "slc_test",
+    "smc_test",
     "smp_test",
     "smpmem_test",
     "smpsched_test",

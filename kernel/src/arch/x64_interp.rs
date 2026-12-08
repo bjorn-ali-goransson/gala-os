@@ -42,6 +42,12 @@ pub trait GuestSpace {
     /// The page at `page` (page-aligned): the address of its frame's bytes
     /// in the HHDM, and its flags.
     fn host_page(&self, page: u64) -> Option<(usize, PageFlags)>;
+    /// A write to `page` found it read-only: if that is the x64 JIT's
+    /// write protection of translated code (`jit_wp`), the translations
+    /// are dropped and the page made writable again (true: look again).
+    fn code_written(&self, _page: u64) -> bool {
+        false
+    }
     /// Runs the thread from `cpu` in the space's translated code (the x64
     /// JIT: the aarch64 kernel's, `x64jit=on`) for about `budget` guest
     /// instructions, `interpret` running one instruction for it in the
@@ -178,6 +184,17 @@ pub struct JitWork {
     pub unaligned: u64,
     /// Blocks not translated for want of room (the cache full) or memory.
     pub no_room: u64,
+    /// Blocks dropped because their code was written (the page's write
+    /// protection hit), its mapping changed (unmapped, replaced,
+    /// protected, moved), NtFlushInstructionCache, or the cache was full.
+    pub by_write: u64,
+    pub by_mapping: u64,
+    pub by_flush: u64,
+    pub by_full: u64,
+    /// Pages left to the interpreter for being written again and again.
+    pub hot: u64,
+    /// Words of the cache written again after their blocks were dropped.
+    pub reused: u64,
 }
 
 impl JitWork {
@@ -186,16 +203,18 @@ impl JitWork {
     }
 }
 
+const JIT_FIELDS: usize = 15;
+
 /// The JIT's counters of a process (`Counters`).
 #[derive(Debug, Default)]
-struct JitCounters([AtomicU64; 9]);
+struct JitCounters([AtomicU64; JIT_FIELDS]);
 
 impl JitCounters {
     const fn new() -> Self {
-        JitCounters([const { AtomicU64::new(0) }; 9])
+        JitCounters([const { AtomicU64::new(0) }; JIT_FIELDS])
     }
 
-    fn fields(w: &JitWork) -> [u64; 9] {
+    fn fields(w: &JitWork) -> [u64; JIT_FIELDS] {
         [
             w.retired,
             w.entries,
@@ -206,6 +225,12 @@ impl JitCounters {
             w.faults,
             w.unaligned,
             w.no_room,
+            w.by_write,
+            w.by_mapping,
+            w.by_flush,
+            w.by_full,
+            w.hot,
+            w.reused,
         ]
     }
 
@@ -230,6 +255,12 @@ impl JitCounters {
             faults: v(6),
             unaligned: v(7),
             no_room: v(8),
+            by_write: v(9),
+            by_mapping: v(10),
+            by_flush: v(11),
+            by_full: v(12),
+            hot: v(13),
+            reused: v(14),
         }
     }
 }
@@ -306,7 +337,10 @@ impl Counters {
             crate::info!(
                 "x64jit: {what}: {} instructions in translated code, {} in the interpreter for \
                  it; {} blocks translated ({} instructions into {} bytes, {}.{} words each), {} \
-                 entries; {} faults mapped, {} unaligned, {} not translated for want of room",
+                 entries; {} faults mapped, {} unaligned, {} not translated for want of room; {} \
+                 blocks dropped for writes to their code, {} for mapping changes, {} by \
+                 NtFlushInstructionCache, {} for a full cache; {} pages left to the interpreter \
+                 for being written; {} KiB of the cache reused",
                 j.retired,
                 j.interpreted,
                 j.blocks,
@@ -318,6 +352,12 @@ impl Counters {
                 j.faults,
                 j.unaligned,
                 j.no_room,
+                j.by_write,
+                j.by_mapping,
+                j.by_flush,
+                j.by_full,
+                j.hot,
+                j.reused * 4 / 1024,
             );
         }
     }
@@ -395,6 +435,13 @@ impl<S: GuestSpace> SpaceBus<'_, S> {
             };
         }
         let e = self.tlb[slot];
+        if access == Access::Write && !e.write && e.read && self.space.code_written(page) {
+            // The JIT's write protection, gone now (its translations
+            // dropped): the page as it is now.
+            self.tlb[slot] = EMPTY;
+            self.generation = self.space.generation();
+            return self.translate(addr, access);
+        }
         let allowed = match access {
             Access::Read => e.read,
             Access::Write => e.write,
@@ -506,6 +553,13 @@ impl<S: GuestSpace> Bus for SpaceBus<'_, S> {
         write_host(a, &data[..n]);
         if m != 0 {
             write_host(b, &data[n..]);
+        }
+        // The space changed while the store was made: the JIT may have
+        // write-protected the page and read its code meanwhile, and its
+        // translation must not outlive this store. Looking again finds
+        // the protection and drops what was translated.
+        if self.space.generation() != self.generation {
+            self.span(addr, data.len(), Access::Write)?;
         }
         Ok(())
     }
@@ -850,6 +904,10 @@ impl GuestSpace for crate::arch::user_space::SpaceLock {
 
     fn host_page(&self, page: u64) -> Option<(usize, PageFlags)> {
         self.lock().host_page(page)
+    }
+
+    fn code_written(&self, page: u64) -> bool {
+        self.lock().unguard_code(page)
     }
 
     fn run_translated(

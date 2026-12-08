@@ -926,10 +926,60 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   then record it (its rip, words and points; a rip the translator
   refuses is recorded too, so it is not tried again). VMSA's
   `USER_ROOT_ENTRIES` is the whole TTBR0 root, so the space's teardown
-  frees the cache's tables; the cache frees its frames after it. Its
-  memory is not reused while the process lives: past 16 MiB new code
-  is interpreted (a named limit until step 8's epochs). A program
-  address in it is an EL0 permission fault, a #PF like any other.
+  frees the cache's tables; the cache frees its frames after it. A
+  program address in it is an EL0 permission fault, a #PF like any
+  other. The cache is at most 16 MiB (`MAX_PAGES`); a block is placed
+  first-fit in the holes freed blocks left (coalesced), else after the
+  last; when nothing fits, every block is dropped (`Why::Full`) and
+  their memory comes back two epochs later.
+- **Self-modifying code** (step 9). Before the translator reads a
+  page's bytes, the page is guarded (`Mapper::guard_code_4k`,
+  `Format::guard_code`): a writable user leaf becomes read-only for
+  the processor (AP[2]) with the software bit `CODE_GUARD` (bit 58)
+  recording that the guest may write it, so `leaf_flags` and
+  `host_page` still report it writable for the NT layer (host-tested:
+  `vmsa_code_guard`). The TLB entry goes, and the space's generation
+  moves, which empties every interpreter's soft TLB of it. A block that
+  runs into the next page guards that one too. The first write to a
+  guarded page, from anyone, unguards it and drops its blocks
+  (`UserSpace::unguard_code` -> `Cache::page_written`, `Why::Written`):
+  - from translated code or a translated store: the EL0 permission
+    fault on a guarded page (`jit::run`) unguards and runs that one
+    instruction in the interpreter;
+  - from the interpreter: `SpaceBus::translate` sees a read-only
+    readable page, asks `GuestSpace::code_written`, and retries; a
+    store re-checks the generation after it writes and refills its
+    span (one store can unguard the page it lands on);
+  - from the kernel (`UserSpace::copy_in`, under `write` and
+    `write_initial`: the NT layer's copies out to user buffers,
+    NtWriteVirtualMemory, the loader) unguards the pages of its range
+    first.
+
+  Every change of a user leaf goes through `UserSpace::invalidate`,
+  which drops the blocks of that page (`Cache::page_changed`,
+  `Why::Mapping`: unmap, protect, a section view replaced at the same
+  base, copy-on-write, paging out) before the TLB invalidation. A
+  dropped block is retired, not freed: its by-rip entry goes at once,
+  so no new entry reaches it, and its memory is free once no thread
+  can still be inside it. That is an epoch scheme: each entry into a
+  block counts the thread in `inside[epoch & 1]` and `jit::run`'s
+  return from the call (`Cache::left`) takes it out; the epoch
+  advances when the other parity is empty, and a block retired in
+  epoch e is freed at e + 2 (`Cache::reclaim`). A page whose code was
+  dropped for writes `HOT_WRITES` (8) times is left to the interpreter
+  until its mapping changes (an info line says so; a JIT with code
+  and data on one page would otherwise translate after every store).
+  `NtFlushInstructionCache` (gala's 0x7f2e until the real number is
+  pinned; kernel32's `FlushInstructionCache` calls it on x64 and
+  ARM64) drops the blocks of its range (`Why::Flush`; base or length
+  0: all of them): the guard is per mapping, so code written through
+  another view of the same frames (a section mapped twice) is seen
+  only after a flush, which is what Windows asks of such a program.
+  Tests: `smc_test` (natively, interpreted and translated: code
+  patched in place by its own thread and another, a store into the
+  function running it, protections toggled, a region freed and
+  reallocated or a view remapped at the same base, two views of one
+  section) and the `xmodify_test` twins.
 - **A call into translated code** (`jit::call`): the interpreter's loop
   (`x64_interp::run`) asks the space to run translated code first
   (`GuestSpace::run_translated`, `jit::run` on the aarch64 kernel with
@@ -948,8 +998,8 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   exits, so system calls, exceptions, the user-return hook and the
   accounting have one path; a data abort maps back through the block's
   points to a #PF at the faulting instruction with C's polarity there
-  (an alignment fault instead runs that instruction in the
-  interpreter). An IRQ taken in translated code is handled as any (the
+  (an alignment fault, or a write to a guarded code page, instead runs
+  that instruction in the interpreter). An IRQ taken in translated code is handled as any (the
   tick preempts it) but runs no user-return hook (the registers are
   mid-block); the hook runs between budgets of guest instructions, as
   for interpreted code. The first call of a boot is a probe: a stub
@@ -959,20 +1009,24 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
 - **Observability**: the per-process `x64jit: <name> (pid N): R
   instructions in translated code, I in the interpreter for it; B blocks
   translated (G instructions into H bytes, W words each), E entries; F
-  faults mapped, U unaligned, N not translated for want of room` at its
+  faults mapped, U unaligned, N not translated for want of room; D
+  blocks dropped for writes to their code, M for mapping changes, L by
+  NtFlushInstructionCache, X for a full cache; P pages left to the
+  interpreter for being written; K KiB of the cache reused` at its
   end, beside `x64emu:` (which then counts the interpreted part, its
   time the whole program's); a ledger row per instruction left to the
   interpreter, at its translation (`x64jit 0f 57 /0 interpreted`); the
   EL0 probe's line at the first call; the tick (watchdog, profiler,
   state dump) names the rip of the block a thread in translated code
   runs (`jit::block_rip`), not the code cache's address.
-- **Limits** (each a later step of ROADMAP XT step 2): no chaining of
-  blocks (every block ends in the kernel); translations are not
-  invalidated when the code under them changes (step 9: a program that
-  writes or reloads code at the same address runs the old translation);
-  no SSE or x87 translation; the cache is never flushed; a guest access
-  to a non-canonical address faults as a #PF (an EL0 translation or
-  permission fault), where x86 raises #GP.
+- **Limits** (each a later step of ROADMAP XT step 2 unless named):
+  no chaining of blocks (every block ends in the kernel); no SSE or
+  x87 translation; a guest access to a non-canonical address faults as
+  a #PF (an EL0 translation or permission fault), where x86 raises
+  #GP. Named limits of step 9: code written through another mapping
+  of the same frames runs its old translation until
+  NtFlushInstructionCache; a page written `HOT_WRITES` times is
+  interpreted until its mapping changes.
 
 - **Built so far**: the crate `kernel/x64jit` (`no_std`,
   `forbid(unsafe_code)`, no allocation; it emits into a caller's `&mut
@@ -984,7 +1038,7 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   interpreter's, its code cannot be fetched or the buffers are too
   small; `locate` finds a host offset's point); the kernel's side
   above (`arch::aarch64::jit`, the emulated space, the execute-only
-  cache, the call and its exits). The `arm_x64_isa_test` twin runs
+  cache, the call and its exits, invalidation and the cache's reuse). The `arm_x64_isa_test` twin runs
   isa_test in the interpreter, the gate of the SSE steps; the
   `arm_x64_jit_*` twins run the x64 twins with `x64jit=on`.
 

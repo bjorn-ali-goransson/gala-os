@@ -309,6 +309,8 @@ syscall_stubs! {
     NtProtectVirtualMemory = 0x50, fn(
         process: isize, base: *mut usize, size: *mut usize, protect: u32, old: *mut u32
     );
+    // gala's number, unverified.
+    NtFlushInstructionCache = 0x7f2e, fn(process: isize, base: usize, size: usize);
     // Mutants and semaphores. 0x0a and 0x20 are long-stable on x64; the
     // others vary by build: gala's choices (kernel/src/nt/syscalls.rs).
     NtReleaseSemaphore = 0x0a, fn(h: usize, count: i32, previous: *mut i32);
