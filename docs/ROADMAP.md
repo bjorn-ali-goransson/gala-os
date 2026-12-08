@@ -6704,15 +6704,25 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       8% of executed instructions left to the interpreter in the random
       mix). Not done: running the words under qemu-aarch64 user mode
       (it needs aarch64-linux-user in the pinned QEMU's build).
-   4. The kernel's side: guest pages always UXN in an x64 space, the
-      guest's execute permission a software bit (host-tested); the
-      per-process code cache (execute-only at EL0, written through the
-      HHDM); a selftest running a stub at EL0 that returns by `svc`; a
-      boot assertion of T0SZ and TBI0.
-   5. EL0 entry, the exits (NEXT, SYSCALL, INTERP, EXC, BUDGET), the
-      interpreter for what is not translated, the fault mapping through
-      per-block side tables; `ARM64_X64_JIT_TWINS` (the x64 twins with
-      `x64jit=on`) red, then green.
+   4. Done: the kernel's side: an x64 space's pages always UXN, the
+      guest's execute permission the software bit `SW_EXEC`
+      (host-tested bit for bit); the per-process code cache
+      (execute-only at EL0 above `USER_END`, written through the HHDM,
+      synced for instruction fetch); the EL0 probe (a stub entered as a
+      block is and left by `svc`, checked at the first call of a boot);
+      the boot assertion of T0SZ 16 and TBI0 0. The EL0-readable lookup
+      table waits for step 8, which is what reads it.
+   5. Done: the call into translated code from the interpreter's loop
+      (`jit::call`: the exit's frame saved below the caller's registers
+      and returned to it), the exits (NEXT, SYSCALL, INTERP, EXC; BUDGET
+      is step 7's), the interpreter for what is not translated (a
+      refused rip remembered), the fault mapping through per-block
+      points, an alignment fault interpreted; the tick names the
+      block's rip. `ARM64_X64_JIT_TWINS`: all 19 x64 twins pass with
+      `x64jit=on` (`arm_x64_jit_*`). Not yet: invalidation when code
+      changes (step 9), and `x64jit=on` as the default (after step 9:
+      until then a program that rewrites its code would run stale
+      translations).
    6. `x64jit=diff`: each block also run by the interpreter on a
       shadow, registers and stores compared, the first divergence
       reported with its bytes.

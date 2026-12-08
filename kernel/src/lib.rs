@@ -430,6 +430,13 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     if let Some(text) = cmdline.value("stack_words") {
         nt::stack_at::scan_words(text);
     }
+    // `x64jit=<on|off>`: x64 programs' code translated to A64 and run
+    // natively, or interpreted (the default; ARCHITECTURE "The x64 JIT
+    // on ARM64").
+    #[cfg(emulates_x64)]
+    if let Some(mode) = cmdline.value("x64jit") {
+        arch::jit::set_mode(mode);
+    }
     // `hook=<event>[/<text>][:<n>]=<action>[+<secs>]`: what the kernel
     // does when something happens on the screen, where the host cannot
     // know in advance that it will (nt::hooks). Written more than once

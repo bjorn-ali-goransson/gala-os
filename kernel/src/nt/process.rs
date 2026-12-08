@@ -960,6 +960,12 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
         return Err(LoadError::ImportsNotSupported);
     }
     let mut space = UserSpace::new()?;
+    // An x64 process on aarch64: its pages never executable by the
+    // processor (the JIT's code runs from its own cache).
+    #[cfg(emulates_x64)]
+    if guest == super::abi::Guest::X64 {
+        space.emulate_code();
+    }
     let mut vad = Vad::default();
     if info.x86 {
         vad.set_limit(super::wow64::limit(info.large_address_aware));

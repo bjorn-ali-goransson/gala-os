@@ -1638,6 +1638,13 @@ Pitfalls:
   long instruction over two lines) and its opcode in the random
   programs' lists. The simulator learns any A64 form it does not know
   from the Arm ARM's pseudocode, never from the encoder.
+- In the kernel: `x64jit=on` on the command line; the `arm_x64_jit_*`
+  twins (`ARM64_X64_JIT_TWINS`) run the x64 twins so. What a run did is
+  the per-process `x64jit:` line (instructions in translated code and in
+  the interpreter, blocks, faults, unaligned accesses) and the ledger's
+  `x64jit <opcode> interpreted` rows (what to translate next, by hits).
+  To tell a JIT bug from a program's, run the same twin without
+  `x64jit=on` (`arm_x64_<name>`): the interpreter is the reference.
 
 Pitfalls:
 
@@ -1650,6 +1657,13 @@ Pitfalls:
   interpreter's.
 - A branch patched after a flag fix-up: take its index after the
   fix-up is emitted, not before.
+- `jit::is_call_frame` tells a JIT exit by where its frame is (below
+  the caller's registers, not at the kernel stack's top): anything that
+  returns to EL0 must keep SP_EL1 at the stack's top except
+  `gala_aarch64_jit_call`, and nothing may run the user-return hook on
+  such a frame (its registers are mid-block).
+- The cache's scratch buffers are shared by the translator and the
+  probe: allocate them whole (`scratch_ready`) before either writes.
 
 ### Disk space
 

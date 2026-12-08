@@ -173,6 +173,27 @@ pub trait Format {
     fn leaf(phys: u64, flags: PageFlags, large: bool) -> u64;
     /// The flags of the leaf `e`.
     fn leaf_flags(e: u64, large: bool) -> PageFlags;
+    /// Root entries of a user space's own (`destroy` frees what is under
+    /// them): x86-64's lower half (the upper is the shared kernel's);
+    /// all of a VMSA TTBR0 root, whose kernel is TTBR1's, so the x64
+    /// JIT's code cache above `USER_END` is freed with the space.
+    const USER_ROOT_ENTRIES: usize = KERNEL_HALF_START;
+    /// The leaf `e` as an emulated space maps it (`Mapper::emulate_code`:
+    /// an x64 process on aarch64): a user page the guest may execute is
+    /// never executable by the processor, the guest's permission kept in
+    /// a software bit `leaf_flags` reports. Unchanged where nothing is
+    /// emulated (x86-64).
+    fn emulated(e: u64) -> u64 {
+        e
+    }
+    /// A user-half 4 KiB leaf of code the kernel wrote for EL0 to run and
+    /// nothing else to touch (the x64 JIT's code cache): executable at
+    /// user level, readable by the kernel only, writable by nobody (the
+    /// kernel writes its frame through another view). None where the
+    /// format has no such page.
+    fn execute_only(_phys: u64) -> Option<u64> {
+        None
+    }
 }
 
 /// x86-64's 4-level paging (PML4): the PAT index in PWT, PCD and the PAT
@@ -318,6 +339,9 @@ mod vmsa {
     /// Software bits (55-58 are the OS's).
     pub const BORROWED: u64 = 1 << 55;
     pub const DIRTY: u64 = 1 << 56;
+    /// The guest may execute the page, the processor may not (UXN is
+    /// set): an emulated space's executable page (`Format::emulated`).
+    pub const SW_EXEC: u64 = 1 << 57;
     /// Of an invalid entry (ignored by the walk).
     pub const SWAPPED: u64 = 1 << 10;
     pub const ADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
@@ -388,12 +412,38 @@ impl Format for Vmsa {
         let user = e & AP_USER != 0;
         PageFlags {
             writable: e & AP_READ_ONLY == 0,
-            executable: e & if user { UXN } else { PXN } == 0,
+            executable: e & if user { UXN } else { PXN } == 0 || e & SW_EXEC != 0,
             user,
             global: e & NOT_GLOBAL == 0,
             cache: CacheMode::from_index((e >> 2) & 7),
             borrowed: e & BORROWED != 0,
         }
+    }
+
+    const USER_ROOT_ENTRIES: usize = ENTRIES;
+
+    /// UXN set, the guest's execute permission in `SW_EXEC`.
+    fn emulated(e: u64) -> u64 {
+        use vmsa::*;
+        if e & VALID != 0 && e & AP_USER != 0 && e & UXN == 0 { e | UXN | SW_EXEC } else { e }
+    }
+
+    /// AP = 0b10 (EL1 read-only, EL0 no data access), UXN clear, PXN
+    /// set, not global: EL0 may only fetch from it.
+    fn execute_only(phys: u64) -> Option<u64> {
+        use vmsa::*;
+        let attrs = (CacheMode::WriteBack as u64) << 2;
+        Some(
+            phys | VALID
+                | TABLE_OR_PAGE
+                | attrs
+                | AP_READ_ONLY
+                | INNER_SHAREABLE
+                | AF
+                | NOT_GLOBAL
+                | PXN
+                | BORROWED,
+        )
     }
 }
 
@@ -478,6 +528,8 @@ fn is_swapped<F: Format>(e: u64) -> bool {
 pub struct Mapper<M: TableMemory, F: Format = X86> {
     root: Frame,
     mem: M,
+    /// Every user leaf goes through `Format::emulated` (`emulate_code`).
+    emulated: bool,
     format: PhantomData<F>,
 }
 
@@ -486,13 +538,65 @@ impl<M: TableMemory, F: Format> Mapper<M, F> {
     pub fn new(mut mem: M, alloc: &mut impl FnMut() -> Option<Frame>) -> Result<Self, MapError> {
         let root = alloc().ok_or(MapError::OutOfMemory)?;
         *mem.table(root) = PageTable::new();
-        Ok(Self { root, mem, format: PhantomData })
+        Ok(Self { root, mem, emulated: false, format: PhantomData })
     }
 
     /// Wraps existing tables rooted at `root` without taking ownership
     /// semantics beyond what the caller arranges.
     pub fn from_root(mem: M, root: Frame) -> Self {
-        Self { root, mem, format: PhantomData }
+        Self { root, mem, emulated: false, format: PhantomData }
+    }
+
+    /// From now on the space's code is emulated, never run by the
+    /// processor (an x64 process on aarch64): every user leaf mapped or
+    /// changed goes through `Format::emulated`, and no code is synced
+    /// for instruction fetch. Called on a new, empty space.
+    pub fn emulate_code(&mut self) {
+        self.emulated = true;
+    }
+
+    /// The leaf for `phys` and `flags` as this space encodes it.
+    fn leaf(&self, phys: u64, flags: PageFlags, large: bool) -> u64 {
+        let e = F::leaf(phys, flags, large);
+        if self.emulated { F::emulated(e) } else { e }
+    }
+
+    /// Whether a user leaf with `flags` is executable by the processor
+    /// (what was written to it must reach instruction fetch).
+    fn runs_code(&self, flags: PageFlags) -> bool {
+        flags.user && flags.executable && !self.emulated
+    }
+
+    /// Maps the 4 KiB page at `virt` (in a user half: above `USER_END`
+    /// where the format allows, inside the space's own root entries) to
+    /// the frame at `phys` as execute-only code (`Format::execute_only`),
+    /// borrowed: the caller owns the frame and frees it after the space.
+    /// The caller writes and syncs the code before it runs.
+    pub fn map_execute_only(
+        &mut self,
+        virt: u64,
+        phys: u64,
+        alloc: &mut impl FnMut() -> Option<Frame>,
+    ) -> Result<(), MapError> {
+        let leaf = F::execute_only(phys).ok_or(MapError::BadAddress)?;
+        if !F::valid_virt(virt)
+            || !virt.is_multiple_of(PAGE_SIZE)
+            || !phys.is_multiple_of(PAGE_SIZE)
+            || phys & !F::ADDR_MASK != 0
+            || index(virt, 4) >= F::USER_ROOT_ENTRIES
+        {
+            return Err(MapError::BadAddress);
+        }
+        let mut table = self.root;
+        for level in (2..=4).rev() {
+            table = self.next_table(table, level, virt, true, alloc)?;
+        }
+        let slot = &mut self.mem.table(table).0[index(virt, 1)];
+        if F::present(slot.0) {
+            return Err(MapError::AlreadyMapped);
+        }
+        *slot = Entry(leaf);
+        Ok(())
     }
 
     pub fn root(&self) -> Frame {
@@ -550,11 +654,12 @@ impl<M: TableMemory, F: Format> Mapper<M, F> {
         if F::present(slot.0) {
             return Err(MapError::AlreadyMapped);
         }
-        if flags.user && flags.executable {
+        if self.runs_code(flags) {
             self.mem.sync_code(phys, bytes);
         }
+        let leaf = self.leaf(phys, flags, size != PageSize::Size4K);
         let slot = &mut self.mem.table(table).0[index(virt, size.level())];
-        *slot = Entry(F::leaf(phys, flags, size != PageSize::Size4K));
+        *slot = Entry(leaf);
         Ok(())
     }
 
@@ -596,7 +701,7 @@ impl<M: TableMemory, F: Format> Mapper<M, F> {
     /// instruction fetch (`TableMemory::sync_code`). Nothing where the
     /// memory needs no sync.
     pub fn sync_written_code(&mut self, virt: u64) {
-        if !M::SYNCS_CODE {
+        if !M::SYNCS_CODE || self.emulated {
             return;
         }
         if let Some(t) = self.translate(virt / 4096 * 4096)
@@ -633,11 +738,12 @@ impl<M: TableMemory, F: Format> Mapper<M, F> {
         let was = F::leaf_flags(slot.0, false);
         // A user page that becomes executable: what was written to it
         // reaches instruction fetch first.
-        if flags.user && flags.executable && !(was.user && was.executable) {
+        if self.runs_code(flags) && !(was.user && was.executable) {
             self.mem.sync_code(phys, 4096);
         }
+        let leaf = self.leaf(phys, flags, false);
         let slot = &mut self.mem.table(table).0[index(virt, 1)];
-        *slot = Entry(F::leaf(phys, flags, false) | kept);
+        *slot = Entry(leaf | kept);
         Ok(())
     }
 
@@ -888,7 +994,8 @@ impl<M: TableMemory, F: Format> Mapper<M, F> {
         }
     }
 
-    /// Frees every user-half page table (not the mapped frames) through
+    /// Frees every page table under the space's own root entries
+    /// (`Format::USER_ROOT_ENTRIES`; not the mapped frames) through
     /// `free`, then the root. Leaf frames are reported to `free_leaf`,
     /// page file tokens (`SWAPPED` leaves) to `free_swapped`.
     pub fn destroy(
@@ -898,7 +1005,7 @@ impl<M: TableMemory, F: Format> Mapper<M, F> {
         free_swapped: &mut impl FnMut(u64),
     ) {
         let root = self.root;
-        self.free_level(root, 4, KERNEL_HALF_START, free_table, free_leaf, free_swapped);
+        self.free_level(root, 4, F::USER_ROOT_ENTRIES, free_table, free_leaf, free_swapped);
         free_table(root);
     }
 
@@ -1245,6 +1352,33 @@ mod tests {
         assert_eq!(leaves, [5]);
     }
 
+    /// Tables that record what `sync_code` was asked for.
+    #[derive(Default)]
+    struct SyncingMemory {
+        tables: FakeMemory,
+        synced: Vec<(u64, u64)>,
+    }
+
+    impl TableMemory for SyncingMemory {
+        fn table(&mut self, frame: Frame) -> &mut PageTable {
+            self.tables.table(frame)
+        }
+        fn sync_code(&mut self, phys: u64, bytes: u64) {
+            self.synced.push((phys, bytes));
+        }
+        const SYNCS_CODE: bool = true;
+    }
+
+    fn setup_vmsa_syncing() -> (Mapper<SyncingMemory, Vmsa>, impl FnMut() -> Option<Frame>) {
+        let mut next = 100;
+        let mut alloc = move || {
+            next += 1;
+            Some(Frame::from_number(next))
+        };
+        let mapper = Mapper::new(SyncingMemory::default(), &mut alloc).unwrap();
+        (mapper, alloc)
+    }
+
     fn setup_vmsa() -> (Mapper<FakeMemory, Vmsa>, impl FnMut() -> Option<Frame>) {
         let mut next = 100;
         let mut alloc = move || {
@@ -1272,6 +1406,74 @@ mod tests {
         assert_eq!(Vmsa::leaf(0x6000, user, false), 0x0020_0000_0000_6fc3);
         // A table descriptor restricts nothing.
         assert_eq!(Vmsa::table(Frame::from_number(7), true), 0x7003);
+    }
+
+    /// An emulated space (an x64 process on aarch64), bit for bit: a
+    /// guest-executable user page is UXN with `SW_EXEC` (bit 57), reads
+    /// back executable, keeps that through a protection change, and
+    /// syncs no code; a non-executable or kernel page is unchanged.
+    #[test]
+    fn vmsa_emulated_code_is_never_executable_by_the_processor() {
+        let user_rx = PageFlags { user: true, global: false, ..PageFlags::KERNEL_RX };
+        let user_rw = PageFlags { writable: true, executable: false, ..user_rx };
+        assert_eq!(Vmsa::emulated(Vmsa::leaf(0x6000, user_rx, false)), 0x0260_0000_0000_6fc3);
+        assert_eq!(Vmsa::leaf_flags(0x0260_0000_0000_6fc3, false), user_rx);
+        let rw = Vmsa::leaf(0x6000, user_rw, false);
+        assert_eq!(Vmsa::emulated(rw), rw);
+        let kernel = Vmsa::leaf(0x5000, PageFlags::KERNEL_RX, false);
+        assert_eq!(Vmsa::emulated(kernel), kernel);
+        assert_eq!(
+            X86::emulated(X86::leaf(0x6000, user_rx, false)),
+            X86::leaf(0x6000, user_rx, false)
+        );
+
+        let (mut m, mut alloc) = setup_vmsa_syncing();
+        m.emulate_code();
+        m.map(0x40_0000, 0x6000, PageSize::Size4K, user_rx, &mut alloc).unwrap();
+        assert_eq!(m.mem.synced, [], "nothing synced for instruction fetch");
+        let leaf = m.leaf_4k(0x40_0000).unwrap().0;
+        assert_eq!(leaf & (1 << 54 | 1 << 57), 1 << 54 | 1 << 57, "{leaf:#x}");
+        assert_eq!(m.translate(0x40_0000).unwrap().flags, user_rx);
+        m.update_flags_4k(0x40_0000, user_rw).unwrap();
+        assert_eq!(m.leaf_4k(0x40_0000).unwrap().0 & (1 << 57), 0);
+        m.update_flags_4k(0x40_0000, user_rx).unwrap();
+        assert_eq!(m.leaf_4k(0x40_0000).unwrap().0 & (1 << 54 | 1 << 57), 1 << 54 | 1 << 57);
+        assert_eq!(m.mem.synced, []);
+        m.sync_written_code(0x40_0000);
+        assert_eq!(m.mem.synced, []);
+
+        // The same mapping in a space that is not emulated: EL0
+        // executable, its code synced.
+        let (mut n, mut alloc) = setup_vmsa_syncing();
+        n.map(0x40_0000, 0x6000, PageSize::Size4K, user_rx, &mut alloc).unwrap();
+        assert_eq!(n.leaf_4k(0x40_0000).unwrap().0, 0x0020_0000_0000_6fc3);
+        assert_eq!(n.mem.synced, [(0x6000, 4096)]);
+    }
+
+    /// The JIT's code cache page: AP=10 (EL1 read-only, EL0 none), UXN
+    /// clear, PXN set, not global, borrowed; above `USER_END` in a VMSA
+    /// root, freed (its tables) with the space but not its frame.
+    #[test]
+    fn vmsa_execute_only_code_page() {
+        assert_eq!(Vmsa::execute_only(0x7000), Some(0x00a0_0000_0000_7f83));
+        assert_eq!(X86::execute_only(0x7000), None);
+        let flags = Vmsa::leaf_flags(0x00a0_0000_0000_7f83, false);
+        assert!(!flags.user && !flags.writable && !flags.executable && flags.borrowed);
+
+        let (mut m, mut alloc) = setup_vmsa();
+        m.map_execute_only(USER_END, 0x7000, &mut alloc).unwrap();
+        assert_eq!(m.leaf_4k(USER_END).unwrap().0, 0x00a0_0000_0000_7f83);
+        assert_eq!(m.map_execute_only(USER_END, 0x8000, &mut alloc), Err(MapError::AlreadyMapped));
+        assert_eq!(m.map_execute_only(USER_END + 1, 0x8000, &mut alloc), Err(MapError::BadAddress));
+        let mut user = Vec::new();
+        m.for_each_user_leaf(&mut |v, _| user.push(v));
+        assert_eq!(user, [], "not a page of the program's");
+        let (mut tables, mut leaves) = (0, Vec::new());
+        m.destroy(&mut |_| tables += 1, &mut |f| leaves.push(f.number()), &mut |_| {});
+        assert_eq!((tables, leaves), (4, vec![]), "three tables and the root; the frame kept");
+
+        let (mut x, mut alloc) = setup();
+        assert_eq!(x.map_execute_only(0x40_0000, 0x7000, &mut alloc), Err(MapError::BadAddress));
     }
 
     #[test]

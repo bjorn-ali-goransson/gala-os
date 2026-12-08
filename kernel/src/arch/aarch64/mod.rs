@@ -27,6 +27,9 @@ pub mod gic;
 pub mod handover;
 pub mod hotpatch;
 pub mod interrupts;
+/// The x64 JIT's kernel side (ARCHITECTURE "The x64 JIT on ARM64").
+#[cfg(emulates_x64)]
+pub mod jit;
 pub mod paging;
 pub mod pci_config;
 pub mod percpu;

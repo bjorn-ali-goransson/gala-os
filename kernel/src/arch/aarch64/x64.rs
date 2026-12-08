@@ -105,6 +105,14 @@ pub fn interpreted() -> Option<u64> {
     (there == me).then(|| rip.load(Ordering::Relaxed))
 }
 
+/// The current thread enters the translated block at `rip` (`jit::run`):
+/// `interpreted` reports it.
+pub(super) fn running_block(rip: u64) {
+    if let Some((_, at)) = RUNNING.get(super::percpu::cpu_index() as usize) {
+        at.store(rip, Ordering::Relaxed);
+    }
+}
+
 /// Enters the current thread's x64 program code at `regs` (carried, its
 /// TEB the thread's user GS base): the interpreter runs it from now on.
 pub fn enter(regs: &UserRegs) -> ! {

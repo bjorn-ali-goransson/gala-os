@@ -1337,6 +1337,7 @@ dependencies = [
  "spin 0.12.3",
  "wl_abi",
  "x64emu",
+ "x64jit",
 ]
 
 [[package]]

@@ -493,6 +493,12 @@ impl fmt::Display for SampleStack {
 /// rip in the interpreter (which runs in the kernel: `arch::x64`).
 fn user_ip(frame: &TrapFrame) -> Option<u64> {
     if frame.from_user_mode() {
+        // In the x64 JIT's translated code: the rip of the block (pc is
+        // in its code cache).
+        #[cfg(emulates_x64)]
+        if let Some(rip) = crate::arch::jit::block_rip(frame) {
+            return Some(rip);
+        }
         return Some(frame.ip());
     }
     #[cfg(emulates_x64)]

@@ -56,6 +56,9 @@ spin = { version = "0.12.3", default-features = false, features = ["spin_mutex",
 # (ROADMAP XT step 1; ARCHITECTURE "x64 programs on ARM64").
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 x64emu = { path = "x64emu" }
+# Its translator to A64 (kernel/x64jit; ARCHITECTURE "The x64 JIT on
+# ARM64"), the kernel's only (`emulates_x64`).
+x64jit = { path = "x64jit" }
 
 [dev-dependencies]
 # Host unit tests: arch::soft_space's tests map their "physical memory"

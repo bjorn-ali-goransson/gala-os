@@ -608,7 +608,8 @@ ROADMAP XT step 1: on the aarch64 kernel an x64 Windows program runs
 beside ARM64 ones, its code run by the x86-64 interpreter (the next
 section) in the kernel, as Windows on ARM runs one through its own
 emulator. The NT layer is the same; only the ABI it speaks to the
-process changes.
+process changes. With `x64jit=on` most of the code runs translated at
+EL0 instead (the section "The x64 JIT on ARM64"), from the same loop.
 
 - **The machine** (`arch::runs_machine`: ARM64 and AMD64 on aarch64).
   `abi::Guest::of_machine` makes an AMD64 image's process `Guest::X64`
@@ -852,9 +853,8 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   translator bug there would be a kernel compromise).
 - **Register state** (the translated code's ABI, `x64jit::regs`):
   x0-x15 rax..r15 in CONTEXT order (the carrier's, so rsp is x4, not
-  SP); x16 the guest rip at an exit, x17 scratch; x18 the TEB (as for
-  an ARM64 thread: `syscall::for_user` forces it, and it is x64's GS
-  base); x19 RFLAGS' bits other than the six status flags (DF, TF, IF,
+  SP); x16 the guest rip at an exit, x17 scratch; x18 the TEB (x64's GS
+  base, which is where an ARM64 thread has its TEB too); x19 RFLAGS' bits other than the six status flags (DF, TF, IF,
   reserved bit 1...); x20 and x21 the sources of AF and PF (PF is the
   parity of x21's low byte, AF bit 4 of x20 ^ x21); x22-x26
   temporaries; x27 and x28 reserved (the lookup table's base and the
@@ -907,39 +907,72 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   fixups' retranslation are step 10; LOCKed instructions are
   interpreted until then.
 - **Guest pages are never executable for the ARM processor**: an x64
-  space's leaves are always UXN, and the guest's execute permission is
-  a software bit of the `Vmsa` entry (`vmsa::SW_EXEC`) that
-  `host_page` reports and the interpreter's fetch and the translator
-  check (step 4).
-- **The code cache** (`arch::aarch64::x64::jit`, per address space):
-  pages at `JIT_BASE` (USER_END, above every user mapping, inside
-  TTBR0's 48 bits: T0SZ is 16 and TBI0 0, asserted at boot), execute-only
-  at EL0 (AP=10: EL1 read-only, EL0 none; UXN=0, PXN=1), written only
-  through the frames' HHDM alias, which is never executable: W^X by two
-  views. Publishing a block: write it, `cpu::sync_code` over its HHDM
-  bytes, then record it in the lookup (which EL0 never reads). Its
-  memory is not reused while the process lives (a full cache sends new
-  code to the interpreter, a named limit until step 8's epochs).
-- **Exits at EL1** (`interrupts::lower_sync`, before the NT layer
-  sees anything): an EL0 exception whose pc is in the current space's
-  code cache is the JIT's. NEXT looks up or translates the block and
-  returns to it; SYSCALL, INTERP and EXC rebuild the x64 registers from
-  the frame (`to_x64`), go through the same `Host` paths as the
-  interpreter's, and come back through `from_x64`; a data or
-  instruction abort goes through the fault mapper. An IRQ taken in
-  translated code runs no user-return hook (the registers there are
-  mid-block); every exit counts the guest instructions retired and
-  passes through the hook once a budget of them has run, as the
-  interpreter does.
-- **Observability**: the per-process `x64jit: <name> (pid N): B blocks,
-  G guest instructions translated into H bytes, ...` line at its end
-  (beside `x64emu:`, which then counts the interpreted part); a ledger
-  row per instruction left to the interpreter (`x64jit 0f a2
-  interpreted`); the state dump and the crash report name the guest rip
-  of translated code ("in translated code of block <rip>").
+  space is emulated (`UserSpace::emulate_code`, set when the process is
+  created): every user leaf mapped or changed in it goes through
+  `Format::emulated`, which for VMSA sets UXN and records the guest's
+  execute permission in the software bit `SW_EXEC` (bit 57), which
+  `leaf_flags` reports, so `host_page`, the interpreter's fetch and the
+  translator's (`jit::Fetch`) see it as before; no code of such a space
+  is synced for instruction fetch (host-tested bit for bit:
+  `vmsa_emulated_code_is_never_executable_by_the_processor`).
+- **The code cache** (`arch::aarch64::jit::Cache`, in the space's
+  `UserSpace`): pages from `jit::BASE` (`USER_END`, above every user
+  mapping, inside TTBR0's 48 bits: T0SZ 16 and TBI0 0 are asserted at
+  boot, `paging::check_tcr`), each an execute-only leaf
+  (`Mapper::map_execute_only`: AP=10, EL1 read-only and EL0 no data
+  access; UXN 0, PXN 1, not global, borrowed), written only through the
+  frame's HHDM alias, which is never executable: W^X by two views.
+  Publishing a block: write it, `cpu::sync_code` over its HHDM bytes,
+  then record it (its rip, words and points; a rip the translator
+  refuses is recorded too, so it is not tried again). VMSA's
+  `USER_ROOT_ENTRIES` is the whole TTBR0 root, so the space's teardown
+  frees the cache's tables; the cache frees its frames after it. Its
+  memory is not reused while the process lives: past 16 MiB new code
+  is interpreted (a named limit until step 8's epochs). A program
+  address in it is an EL0 permission fault, a #PF like any other.
+- **A call into translated code** (`jit::call`): the interpreter's loop
+  (`x64_interp::run`) asks the space to run translated code first
+  (`GuestSpace::run_translated`, `jit::run` on the aarch64 kernel with
+  `x64jit=on`). It finds or translates the block at rip under the
+  space's lock, puts the thread's state in a `TrapFrame` (the register
+  map above, PSTATE EL0t with NZCV), and `entry`'s
+  `gala_aarch64_jit_call` saves the callee-saved registers below the
+  current stack pointer and returns to EL0 from the frame, so SP_EL1 at
+  EL0 is just below them: the block's exit (its `svc`, a data abort)
+  saves its frame there and not at the top of the kernel stack, which
+  is how `lower_sync` tells it (`jit::is_call_frame`) and returns it to
+  the call (`gala_aarch64_jit_return`) without the NT layer seeing
+  anything. NEXT goes on with the next block; INTERP runs one
+  instruction in the interpreter; SYSCALL (rcx and r11 set as the
+  interpreter's) and EXC go back to the interpreter's loop as its own
+  exits, so system calls, exceptions, the user-return hook and the
+  accounting have one path; a data abort maps back through the block's
+  points to a #PF at the faulting instruction with C's polarity there
+  (an alignment fault instead runs that instruction in the
+  interpreter). An IRQ taken in translated code is handled as any (the
+  tick preempts it) but runs no user-return hook (the registers are
+  mid-block); the hook runs between budgets of guest instructions, as
+  for interpreted code. The first call of a boot is a probe: a stub
+  that adds 1 to x0 and exits by NEXT, checked, else the kernel stops.
+  Anything else stopping translated code is a translator bug: said with
+  the block, ESR and FAR, then #UD at the block's rip.
+- **Observability**: the per-process `x64jit: <name> (pid N): R
+  instructions in translated code, I in the interpreter for it; B blocks
+  translated (G instructions into H bytes, W words each), E entries; F
+  faults mapped, U unaligned, N not translated for want of room` at its
+  end, beside `x64emu:` (which then counts the interpreted part, its
+  time the whole program's); a ledger row per instruction left to the
+  interpreter, at its translation (`x64jit 0f 57 /0 interpreted`); the
+  EL0 probe's line at the first call; the tick (watchdog, profiler,
+  state dump) names the rip of the block a thread in translated code
+  runs (`jit::block_rip`), not the code cache's address.
 - **Limits** (each a later step of ROADMAP XT step 2): no chaining of
-  blocks (every block ends in the kernel); no self-modifying code
-  detection; no SSE or x87 translation; the cache is never flushed.
+  blocks (every block ends in the kernel); translations are not
+  invalidated when the code under them changes (step 9: a program that
+  writes or reloads code at the same address runs the old translation);
+  no SSE or x87 translation; the cache is never flushed; a guest access
+  to a non-canonical address faults as a #PF (an EL0 translation or
+  permission fault), where x86 raises #GP.
 
 - **Built so far**: the crate `kernel/x64jit` (`no_std`,
   `forbid(unsafe_code)`, no allocation; it emits into a caller's `&mut
@@ -949,10 +982,11 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   above (`translate::translate(code, rip, out, points, options)`: a
   `Block`, or `Refused` when the first instruction is the
   interpreter's, its code cannot be fetched or the buffers are too
-  small; `locate` finds a host offset's point). Host-tested only: the
-  kernel does not run it yet. The `arm_x64_isa_test` twin runs isa_test
-  in the interpreter, the gate of the SSE steps. The rest of the design
-  is ROADMAP XT step 2's later steps.
+  small; `locate` finds a host offset's point); the kernel's side
+  above (`arch::aarch64::jit`, the emulated space, the execute-only
+  cache, the call and its exits). The `arm_x64_isa_test` twin runs
+  isa_test in the interpreter, the gate of the SSE steps; the
+  `arm_x64_jit_*` twins run the x64 twins with `x64jit=on`.
 
 Its tests: `kernel/x64jit`'s unit tests (the encoder's words against
 the Arm ARM's encodings, checked again by `cargo xtask x64jit-check`

@@ -42,6 +42,20 @@ pub trait GuestSpace {
     /// The page at `page` (page-aligned): the address of its frame's bytes
     /// in the HHDM, and its flags.
     fn host_page(&self, page: u64) -> Option<(usize, PageFlags)>;
+    /// Runs the thread from `cpu` in the space's translated code (the x64
+    /// JIT: the aarch64 kernel's, `x64jit=on`) for about `budget` guest
+    /// instructions, `interpret` running one instruction for it in the
+    /// interpreter (what the JIT leaves to it): how it stopped, its work
+    /// in `work`. None: no JIT here, the interpreter runs the budget.
+    fn run_translated(
+        &self,
+        _cpu: &mut Cpu,
+        _budget: u64,
+        _work: &mut JitWork,
+        _interpret: &mut dyn FnMut(&mut Cpu) -> Exit,
+    ) -> Option<Exit> {
+        None
+    }
 }
 
 /// What the platform does when interpreted code leaves the interpreter.
@@ -137,6 +151,87 @@ pub struct Work {
     pub unimplemented: u64,
     pub tlb_misses: u64,
     pub tlb_lookups: u64,
+    /// The JIT's part (`GuestSpace::run_translated`), where there is one.
+    pub jit: JitWork,
+}
+
+/// What the x64 JIT did in a budget (ARCHITECTURE "The x64 JIT on
+/// ARM64"; the `x64jit:` line).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JitWork {
+    /// Guest instructions retired in translated code.
+    pub retired: u64,
+    /// Entries into translated code (one block each: no chaining yet).
+    pub entries: u64,
+    /// Blocks translated, the guest instructions in them, the host
+    /// words they took.
+    pub blocks: u64,
+    pub translated: u64,
+    pub words: u64,
+    /// Instructions the interpreter ran for it: left to it by a block
+    /// (an INTERP exit, a refused first instruction, an unaligned
+    /// ordered access, a trap flag).
+    pub interpreted: u64,
+    /// Faults in translated code mapped back to a guest instruction.
+    pub faults: u64,
+    /// Unaligned ordered accesses (each then interpreted).
+    pub unaligned: u64,
+    /// Blocks not translated for want of room (the cache full) or memory.
+    pub no_room: u64,
+}
+
+impl JitWork {
+    fn any(&self) -> bool {
+        self.entries | self.blocks | self.interpreted | self.no_room != 0
+    }
+}
+
+/// The JIT's counters of a process (`Counters`).
+#[derive(Debug, Default)]
+struct JitCounters([AtomicU64; 9]);
+
+impl JitCounters {
+    const fn new() -> Self {
+        JitCounters([const { AtomicU64::new(0) }; 9])
+    }
+
+    fn fields(w: &JitWork) -> [u64; 9] {
+        [
+            w.retired,
+            w.entries,
+            w.blocks,
+            w.translated,
+            w.words,
+            w.interpreted,
+            w.faults,
+            w.unaligned,
+            w.no_room,
+        ]
+    }
+
+    fn add(&self, w: &JitWork) {
+        if !w.any() {
+            return;
+        }
+        for (c, v) in self.0.iter().zip(Self::fields(w)) {
+            c.fetch_add(v, Ordering::Relaxed);
+        }
+    }
+
+    fn load(&self) -> JitWork {
+        let v = |i: usize| self.0[i].load(Ordering::Relaxed);
+        JitWork {
+            retired: v(0),
+            entries: v(1),
+            blocks: v(2),
+            translated: v(3),
+            words: v(4),
+            interpreted: v(5),
+            faults: v(6),
+            unaligned: v(7),
+            no_room: v(8),
+        }
+    }
 }
 
 /// What the interpreter did for a run (gala-um, the web platform) or a
@@ -150,6 +245,7 @@ pub struct Counters {
     unimplemented: AtomicU64,
     tlb_misses: AtomicU64,
     tlb_lookups: AtomicU64,
+    jit: JitCounters,
 }
 
 impl Counters {
@@ -162,6 +258,7 @@ impl Counters {
             unimplemented: AtomicU64::new(0),
             tlb_misses: AtomicU64::new(0),
             tlb_lookups: AtomicU64::new(0),
+            jit: JitCounters::new(),
         }
     }
 
@@ -173,6 +270,7 @@ impl Counters {
         self.unimplemented.fetch_add(w.unimplemented, Ordering::Relaxed);
         self.tlb_misses.fetch_add(w.tlb_misses, Ordering::Relaxed);
         self.tlb_lookups.fetch_add(w.tlb_lookups, Ordering::Relaxed);
+        self.jit.add(&w.jit);
     }
 
     /// Instructions run so far.
@@ -201,6 +299,27 @@ impl Counters {
             self.tlb_misses.load(Ordering::Relaxed),
             self.tlb_lookups.load(Ordering::Relaxed),
         );
+        let j = self.jit.load();
+        if j.any() {
+            // Tenths of a host word per translated guest instruction.
+            let per = j.words * 10 / j.translated.max(1);
+            crate::info!(
+                "x64jit: {what}: {} instructions in translated code, {} in the interpreter for \
+                 it; {} blocks translated ({} instructions into {} bytes, {}.{} words each), {} \
+                 entries; {} faults mapped, {} unaligned, {} not translated for want of room",
+                j.retired,
+                j.interpreted,
+                j.blocks,
+                j.translated,
+                j.words * 4,
+                per / 10,
+                per % 10,
+                j.entries,
+                j.faults,
+                j.unaligned,
+                j.no_room,
+            );
+        }
     }
 }
 
@@ -542,7 +661,13 @@ pub fn run<S: GuestSpace, H: Host>(space: &S, regs: &UserRegs, gs_base: u64) -> 
     loop {
         H::running_at(Some(cpu.rip));
         let started = crate::nt::platform::monotonic_ns();
-        let exit = x64emu::run(&mut cpu, &mut bus, H::BUDGET);
+        let mut jit = JitWork::default();
+        let exit = match space
+            .run_translated(&mut cpu, H::BUDGET, &mut jit, &mut |c| x64emu::run(c, &mut bus, 1))
+        {
+            Some(exit) => exit,
+            None => x64emu::run(&mut cpu, &mut bus, H::BUDGET),
+        };
         let s = cpu.stats;
         H::account(&Work {
             retired: s.retired - counted.retired,
@@ -552,6 +677,7 @@ pub fn run<S: GuestSpace, H: Host>(space: &S, regs: &UserRegs, gs_base: u64) -> 
             unimplemented: s.unimplemented - counted.unimplemented,
             tlb_misses: core::mem::take(&mut bus.misses),
             tlb_lookups: core::mem::take(&mut bus.lookups),
+            jit,
         });
         counted = s;
         let next = match exit {
@@ -574,13 +700,13 @@ pub fn run<S: GuestSpace, H: Host>(space: &S, regs: &UserRegs, gs_base: u64) -> 
     }
 }
 
-/// The ledger's name of an instruction: "x64emu" and its mandatory
-/// prefix, map and opcode bytes, with ModRM.reg as "/n" (its group's
-/// operation), e.g. `x64emu 66 0f 38 00 /3`.
-fn gap_name(bytes: &[u8; 15], len: u8, out: &mut [u8; 40]) -> usize {
+/// The ledger's name of an instruction: `who` ("x64emu", "x64jit") and
+/// its mandatory prefix, map and opcode bytes, with ModRM.reg as "/n"
+/// (its group's operation), e.g. `x64emu 66 0f 38 00 /3`.
+pub(crate) fn insn_name(who: &str, bytes: &[u8; 15], len: u8, out: &mut [u8; 40]) -> usize {
     use core::fmt::Write;
     let mut w = Buf { out, len: 0 };
-    let _ = w.write_str("x64emu");
+    let _ = w.write_str(who);
     match x64emu::decode::decode(&bytes[..usize::from(len.max(1))]) {
         Ok(i) => {
             let mandatory = if i.rep != 0 {
@@ -622,7 +748,7 @@ fn gap_name(bytes: &[u8; 15], len: u8, out: &mut [u8; 40]) -> usize {
 /// its bytes and the branches that led there. #UD follows.
 fn report_gap(cpu: &Cpu, bytes: &[u8; 15], len: u8, last_gap: &mut u64) {
     let mut name = [0u8; 40];
-    let n = gap_name(bytes, len, &mut name);
+    let n = insn_name("x64emu", bytes, len, &mut name);
     crate::nt::ledger::record_user(&name[..n], "not implemented", cpu.rip);
     let key = u64::from_le_bytes([
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
@@ -724,5 +850,15 @@ impl GuestSpace for crate::arch::user_space::SpaceLock {
 
     fn host_page(&self, page: u64) -> Option<(usize, PageFlags)> {
         self.lock().host_page(page)
+    }
+
+    fn run_translated(
+        &self,
+        cpu: &mut Cpu,
+        budget: u64,
+        work: &mut JitWork,
+        interpret: &mut dyn FnMut(&mut Cpu) -> Exit,
+    ) -> Option<Exit> {
+        crate::arch::jit::run(self, cpu, budget, work, interpret)
     }
 }

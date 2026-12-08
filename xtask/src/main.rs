@@ -6922,13 +6922,44 @@ const ARM64_X64_TWINS: &[&str] = &[
     "isa_test",
 ];
 
+/// The x64-on-ARM64 twins that pass with the x64 JIT on: each is
+/// `arm_x64_jit_<name>`, `arm_x64_<name>` with `x64jit=on`, expecting the
+/// JIT's per-process line (`x64jit: <program> (pid ...`) beside the
+/// interpreter's (ROADMAP XT step 2; ARCHITECTURE "The x64 JIT on
+/// ARM64"). A ratchet as ARM64_X64_TWINS is, of its entries.
+const ARM64_X64_JIT_TWINS: &[&str] = &[
+    "hello",
+    "thread_test",
+    "wait_test",
+    "crash",
+    "abi_test",
+    "args_test",
+    "cow_test",
+    "async_test",
+    "dir_test",
+    "file_test",
+    "filemap_test",
+    "image_test",
+    "ledger_test",
+    "object_test",
+    "peb_test",
+    "section_test",
+    "smp_test",
+    "vm_test",
+    "isa_test",
+];
+
 /// Where an ARM64 image keeps gala's x64 system DLLs, which an x64
 /// process loads in place of System32's ARM64 ones (the kernel's
 /// `nt::ntdll::PATH_X64`; ARCHITECTURE "x64 programs on ARM64").
 const X64_ON_ARM64_SYSTEM_DIR: &str = "Windows/SysX8664";
 
 /// The x64 scenario an x64-on-ARM64 twin `arm_x64_<name>` is of.
+/// The same for a JIT twin `arm_x64_jit_<name>`.
 fn x64_twin_base(name: &str) -> Option<&'static str> {
+    if let Some(base) = name.strip_prefix("arm_x64_jit_") {
+        return ARM64_X64_JIT_TWINS.iter().copied().find(|t| *t == base);
+    }
     let base = name.strip_prefix("arm_x64_")?;
     ARM64_X64_TWINS.iter().copied().find(|t| *t == base)
 }
@@ -6996,6 +7027,21 @@ fn scenarios() -> &'static [Scenario] {
                 expect.push(Box::leak(format!("x64emu: {program}.exe (pid ").into_boxed_str()));
             }
             all.push(Scenario { name, expect: Vec::leak(expect), ..*base });
+        }
+        for twin in ARM64_X64_JIT_TWINS {
+            let Some(base) = all.iter().find(|s| s.name == format!("arm_x64_{twin}")) else {
+                panic!("ARM64_X64_JIT_TWINS names {twin}, which is not in ARM64_X64_TWINS");
+            };
+            let name: &'static str = Box::leak(format!("arm_x64_jit_{twin}").into_boxed_str());
+            let cmdline: &'static str =
+                Box::leak(format!("{} x64jit=on", base.cmdline).into_boxed_str());
+            // The twin's lines, and the JIT's line for each program.
+            let mut expect = base.expect.to_vec();
+            for program in run_programs(base.cmdline) {
+                expect.push(Box::leak(format!("x64jit: {program}.exe (pid ").into_boxed_str()));
+            }
+            let base = *base;
+            all.push(Scenario { name, cmdline, expect: Vec::leak(expect), ..base });
         }
         all
     })

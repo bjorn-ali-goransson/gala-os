@@ -128,6 +128,11 @@ pub struct UserSpace {
     /// translations of the space (the x86-64 interpreter's) made before
     /// it are stale.
     generation: KArc<AtomicU64>,
+    /// The x64 JIT's code cache (an x64 process's space; ARCHITECTURE
+    /// "The x64 JIT on ARM64"). Dropped after `drop` below has torn the
+    /// tables down.
+    #[cfg(emulates_x64)]
+    jit: super::jit::Cache,
 }
 
 /// A kernel-owned page that is also mapped into user address spaces
@@ -324,7 +329,56 @@ impl UserSpace {
             freed: alloc::vec::Vec::new(),
             changed_on: None,
             generation,
+            #[cfg(emulates_x64)]
+            jit: super::jit::Cache::new(),
         })
+    }
+
+    /// The space's code is x64's, emulated (an x64 process on aarch64):
+    /// its pages are never executable by the processor, the program's
+    /// execute permission a software bit (`Mapper::emulate_code`). Called
+    /// on a new space, before anything is mapped.
+    #[cfg(emulates_x64)]
+    pub fn emulate_code(&mut self) {
+        self.mapper.emulate_code();
+    }
+
+    /// The x64 JIT's block at `rip` (`jit::Cache::find`).
+    #[cfg(emulates_x64)]
+    pub(super) fn jit_find(
+        &mut self,
+        rip: u64,
+        work: &mut crate::arch::x64_interp::JitWork,
+    ) -> super::jit::Found {
+        self.jit.find(&mut self.mapper, rip, work)
+    }
+
+    /// The JIT's EL0 probe stub (`jit::probe`).
+    #[cfg(emulates_x64)]
+    pub(super) fn jit_probe(&mut self) -> Option<u64> {
+        self.jit.place_probe(&mut self.mapper)
+    }
+
+    /// Block `index`'s rip and instruction count.
+    #[cfg(emulates_x64)]
+    pub(super) fn jit_block(&self, index: u32) -> Option<(u64, u32)> {
+        self.jit.block(index)
+    }
+
+    /// The guest instruction of block `index` that host `pc` is in.
+    #[cfg(emulates_x64)]
+    pub(super) fn jit_locate(
+        &self,
+        index: u32,
+        pc: u64,
+    ) -> Option<(u64, x64jit::translate::Point, u32)> {
+        self.jit.locate(index, pc)
+    }
+
+    /// The guest rip of the translated code at `pc` (`jit::Cache::guest_rip_of`).
+    #[cfg(emulates_x64)]
+    pub fn jit_guest_rip(&self, pc: u64) -> Option<u64> {
+        self.jit.guest_rip_of(pc)
     }
 
     pub fn root(&self) -> u64 {
