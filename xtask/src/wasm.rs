@@ -208,6 +208,7 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "olelink_test",
     "oleload_test",
     "peb_test",
+    "pipe_test",
     "prng_test",
     "process_test",
     "registry_test",

@@ -6910,9 +6910,6 @@ fn twin_base(name: &str) -> Option<&'static str> {
 /// - iat_trace_test: `imports=` arms no traps in an x64 process.
 /// - suspend_test: its scenario reads a state dump of a program that
 ///   never ends, and a twin expects the lines a process's exit prints.
-/// - pipe_test: about 105 s of run time translated and 116 s interpreted
-///   under TCG, at the 120 s limit; where that time goes is not yet
-///   measured.
 /// - the WOW64 scenarios (x86 code: ROADMAP XT step 4), and the rest of
 ///   the x64 scenarios, not tried yet.
 ///
@@ -6993,6 +6990,7 @@ const ARM64_X64_TWINS: &[&str] = &[
     "kernel32_sync_test",
     "process_test",
     "threadpool_test",
+    "pipe_test",
     // Translated only (`ARM64_X64_JIT_ONLY`).
     "fpu_test",
 ];

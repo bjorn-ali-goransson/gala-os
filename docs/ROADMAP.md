@@ -6590,7 +6590,7 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
       `--check` runs hello.exe there.
    11. Go.
 3. Done. gala's test programs headless in Node in CI, a third
-   execution of the suite beside QEMU and gala-um: `WASM_PROGRAMS` (103,
+   execution of the suite beside QEMU and gala-um: `WASM_PROGRAMS` (104,
    about a minute in all on 4 processors), run by `wasm-test` in CI's
    `wasm` job; a pool of started Workers (docs/GALA_WEB.md "Threads"),
    so a new thread starts in a millisecond or two instead of tens,
@@ -6701,7 +6701,7 @@ Windows on ARM's x64 programs see its ARM64X DLLs (`nt::sysview`, the
 x64 view of System32: opens below System32 served from SysX8664 where
 it has the name, every name reported back System32's; ARCHITECTURE "x64
 programs on ARM64"; `user/sysdir_test`). The boundary is chosen (step 3
-below): x64 DLLs, the system call boundary translated. 69 x64
+below): x64 DLLs, the system call boundary translated. 70 x64
 scenarios pass as `arm_x64_*` twins (`ARM64_X64_TWINS`, a ratchet:
 hello, crash, threads, waits, files, sections, copy-on-write, images,
 the ledger, SMP, isa_test, whose SSE is the interpreter's own floating
@@ -6717,8 +6717,6 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
    ARM reports it (the x64 view of System32, above), and the twins of
    the programs that import DLLs. Left out of `ARM64_X64_TWINS`, each
    for its reason (beside the list in xtask):
-   - pipe_test: about 105 s translated and 116 s interpreted under TCG,
-     at the 120 s limit; where the time goes is to be measured.
    - Diff twins (`ARM64_X64_DIFF_TWINS`) of kernel32_test, pipe_test,
      actctx_test, msvcrt_test, ucrt_test, commit_test,
      kernel32_misc_test, kernel32_sync_test, process_test: 85 s to over
