@@ -265,8 +265,8 @@ pub(in crate::nt) trait UserTrap {
     fn vector(&self) -> u8;
     fn ip(&self) -> u64;
     fn error_code(&self) -> u64;
-    fn page_fault_access(&self) -> Option<crate::arch::trap::FaultAccess>;
-    fn kind(&self) -> crate::arch::trap::TrapKind;
+    fn page_fault_access(&self) -> Option<crate::nt::platform::FaultAccess>;
+    fn kind(&self) -> crate::nt::platform::TrapKind;
     fn fast_fail_code(&self) -> u64;
     /// The instruction pointer's name in logs ("rip", "pc").
     fn ip_name(&self) -> &'static str;
@@ -290,10 +290,10 @@ impl UserTrap for crate::nt::platform::TrapFrame {
     fn error_code(&self) -> u64 {
         self.error_code()
     }
-    fn page_fault_access(&self) -> Option<crate::arch::trap::FaultAccess> {
+    fn page_fault_access(&self) -> Option<crate::nt::platform::FaultAccess> {
         self.page_fault_access()
     }
-    fn kind(&self) -> crate::arch::trap::TrapKind {
+    fn kind(&self) -> crate::nt::platform::TrapKind {
         self.kind()
     }
     fn fast_fail_code(&self) -> u64 {
@@ -319,7 +319,7 @@ impl UserTrap for crate::nt::platform::TrapFrame {
 /// An x64 thread's exception on the aarch64 kernel: the interpreter's
 /// x86-64 trap frame (`arch::x64`), handed to the x64 ABI's dispatch.
 #[cfg(emulates_x64)]
-impl UserTrap for crate::arch::x64_frames::TrapFrame {
+impl UserTrap for crate::nt::platform::x64_guest::TrapFrame {
     fn vector(&self) -> u8 {
         self.vector()
     }
@@ -329,20 +329,20 @@ impl UserTrap for crate::arch::x64_frames::TrapFrame {
     fn error_code(&self) -> u64 {
         self.error_code()
     }
-    fn page_fault_access(&self) -> Option<crate::arch::trap::FaultAccess> {
+    fn page_fault_access(&self) -> Option<crate::nt::platform::FaultAccess> {
         self.page_fault_access()
     }
-    fn kind(&self) -> crate::arch::trap::TrapKind {
+    fn kind(&self) -> crate::nt::platform::TrapKind {
         self.kind()
     }
     fn fast_fail_code(&self) -> u64 {
         self.fast_fail_code()
     }
     fn ip_name(&self) -> &'static str {
-        crate::arch::x64_frames::IP_NAME
+        crate::nt::platform::x64_guest::IP_NAME
     }
     fn exception_name(&self) -> &'static str {
-        crate::arch::x64_frames::exception_name(self.vector())
+        crate::nt::platform::x64_guest::exception_name(self.vector())
     }
     fn deliver(&mut self, process: &Process, status: NtStatus, cr2: Option<u64>) -> bool {
         x64::deliver_to_user(process, self, status, cr2)

@@ -33,6 +33,15 @@ pub use crate::arch::syscall::{Gpr, SyscallFrame, UserRegs};
 pub use crate::arch::x64;
 /// The XSAVE layout (components, sizes) and the state as a value.
 pub use crate::arch::xstate::{self, XState};
+/// x86-64 as the aarch64 kernel emulates it for x64 processes (ROADMAP
+/// XT): the interpreter's register frames, XSAVE layout and accounting,
+/// beside the machine's own types above.
+#[cfg(emulates_x64)]
+pub mod x64_guest {
+    pub use crate::arch::x64_frames::xstate::{self, XState};
+    pub use crate::arch::x64_frames::{Gpr, IP_NAME, TrapFrame, UserRegs, exception_name};
+    pub use crate::arch::x64_interp::{Counters, Work, xstate_enabled};
+}
 /// Whether a process of a PE machine runs on this architecture.
 pub use crate::arch::{USER_HW_RANDOM, runs_machine};
 pub use crate::disk::{DiskError, SECTOR as DISK_SECTOR};

@@ -149,7 +149,7 @@ pub struct Process {
     /// What the interpreter did for an x64 process (its `x64emu:` line
     /// when it ends).
     #[cfg(emulates_x64)]
-    pub x64emu: crate::arch::x64_interp::Counters,
+    pub x64emu: crate::nt::platform::x64_guest::Counters,
 }
 
 impl core::ops::Deref for Process {
@@ -1176,7 +1176,7 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
         wow64,
         guest,
         #[cfg(emulates_x64)]
-        x64emu: crate::arch::x64_interp::Counters::new(),
+        x64emu: crate::nt::platform::x64_guest::Counters::new(),
     })?;
     prune();
     PROCESSES.lock().try_push(process.clone())?;
@@ -1483,7 +1483,7 @@ pub fn create_bare(bare: Bare) -> Result<KArc<Process>, LoadError> {
         wow64: None,
         guest: super::abi::Guest::Native,
         #[cfg(emulates_x64)]
-        x64emu: crate::arch::x64_interp::Counters::new(),
+        x64emu: crate::nt::platform::x64_guest::Counters::new(),
     })?;
     prune();
     PROCESSES.lock().try_push(process.clone())?;
@@ -1803,7 +1803,7 @@ pub fn init() {
     #[cfg(emulates_x64)]
     {
         platform::x64::set_exception_handler(
-            on_user_exception::<crate::arch::x64_frames::TrapFrame>,
+            on_user_exception::<crate::nt::platform::x64_guest::TrapFrame>,
         );
         platform::x64::set_account(account_x64);
     }
@@ -1813,7 +1813,7 @@ pub fn init() {
 /// Adds the interpreter's work to the current process's counters (its
 /// `x64emu:` line, `finish`).
 #[cfg(emulates_x64)]
-fn account_x64(work: &crate::arch::x64_interp::Work) {
+fn account_x64(work: &crate::nt::platform::x64_guest::Work) {
     if let Some(process) = current() {
         process.x64emu.add(work);
     }
@@ -1924,7 +1924,7 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
         wow64: None,
         guest,
         #[cfg(emulates_x64)]
-        x64emu: crate::arch::x64_interp::Counters::new(),
+        x64emu: crate::nt::platform::x64_guest::Counters::new(),
     })
     .map_err(|_| NtStatus::NO_MEMORY)?;
     {

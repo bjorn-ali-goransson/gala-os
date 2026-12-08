@@ -22,15 +22,15 @@ pub use crate::nt::platform::{
 pub use crate::nt::platform::{SyscallFrame, cpuid};
 
 #[cfg(emulates_x64)]
-pub use crate::arch::trap::FaultAccess;
-#[cfg(emulates_x64)]
-pub use crate::arch::x64_frames::xstate::{self, XState};
-#[cfg(emulates_x64)]
-pub use crate::arch::x64_frames::{Gpr, TrapFrame, UserRegs};
-#[cfg(emulates_x64)]
-pub use crate::arch::x64_interp::xstate_enabled;
-#[cfg(emulates_x64)]
 use crate::nt::platform as native;
+#[cfg(emulates_x64)]
+pub use crate::nt::platform::FaultAccess;
+#[cfg(emulates_x64)]
+pub use crate::nt::platform::x64_guest::xstate_enabled;
+#[cfg(emulates_x64)]
+pub use crate::nt::platform::x64_guest::{Gpr, TrapFrame, UserRegs};
+#[cfg(emulates_x64)]
+pub use crate::nt::platform::x64_guest::{XState, xstate};
 
 /// A suspended thread's parked state, as the x64 ABI reads it.
 pub struct Parked {
