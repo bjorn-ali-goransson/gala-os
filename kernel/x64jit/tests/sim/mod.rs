@@ -387,6 +387,67 @@ impl Sim {
             self.set_xr(rd, r, ds);
             return Ok(());
         }
+        // Data processing (2 source): UDIV, SDIV (a zero divisor gives
+        // 0; the most negative over -1 wraps).
+        if w & 0x7fe0_f800 == 0x1ac0_0800 {
+            let (n, m) = (self.xr(rn) & ones(ds), self.xr(rm) & ones(ds));
+            let r = if m == 0 {
+                0
+            } else if bits(w, 10, 10) == 0 {
+                n / m
+            } else {
+                (sign_extend(n, ds).wrapping_div(sign_extend(m, ds))) as u64
+            };
+            self.set_xr(rd, r & ones(ds), ds);
+            return Ok(());
+        }
+        // Data processing (3 source): MADD, MSUB, SMADDL, SMSUBL, SMULH,
+        // UMADDL, UMSUBL, UMULH.
+        if w & 0x1f00_0000 == 0x1b00_0000 {
+            let (op31, o0, ra) = (bits(w, 23, 21), bits(w, 15, 15), bits(w, 14, 10));
+            let (n, m, a) = (self.xr(rn), self.xr(rm), self.xr(ra));
+            let r = match (sf, op31) {
+                (_, 0) => {
+                    let p = n.wrapping_mul(m);
+                    if o0 == 0 { a.wrapping_add(p) } else { a.wrapping_sub(p) }
+                }
+                (1, 1) | (1, 5) => {
+                    let p = if op31 == 1 {
+                        (i64::from(n as u32 as i32) * i64::from(m as u32 as i32)) as u64
+                    } else {
+                        u64::from(n as u32) * u64::from(m as u32)
+                    };
+                    if o0 == 0 { a.wrapping_add(p) } else { a.wrapping_sub(p) }
+                }
+                (1, 2) if o0 == 0 => ((i128::from(n as i64) * i128::from(m as i64)) >> 64) as u64,
+                (1, 6) if o0 == 0 => ((u128::from(n) * u128::from(m)) >> 64) as u64,
+                _ => return Err(undefined),
+            };
+            self.set_xr(rd, r & ones(ds), ds);
+            return Ok(());
+        }
+        // EXTR.
+        if w & 0x7fa0_0000 == 0x1380_0000 {
+            let lsb = bits(w, 15, 10);
+            if bits(w, 22, 22) != sf || (sf == 0 && lsb > 31) {
+                return Err(undefined);
+            }
+            let concat =
+                (u128::from(self.xr(rn) & ones(ds)) << ds) | u128::from(self.xr(rm) & ones(ds));
+            self.set_xr(rd, (concat >> lsb) as u64 & ones(ds), ds);
+            return Ok(());
+        }
+        // Data processing (1 source): RBIT, CLZ.
+        if w & 0x7fff_fc00 == 0x5ac0_0000 || w & 0x7fff_fc00 == 0x5ac0_1000 {
+            let x = self.xr(rn) & ones(ds);
+            let r = if bits(w, 12, 12) == 0 {
+                x.reverse_bits() >> (64 - ds)
+            } else {
+                u64::from(x.leading_zeros()) - u64::from(64 - ds)
+            };
+            self.set_xr(rd, r, ds);
+            return Ok(());
+        }
         // Data processing (1 source): REV.
         if w & 0xffff_fc00 == 0x5ac0_0800 || w & 0xffff_fc00 == 0xdac0_0c00 {
             let r = if sf == 1 {

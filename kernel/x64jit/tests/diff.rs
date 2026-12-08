@@ -770,6 +770,45 @@ enum Kind {
     Arith,
     Logic,
     Exact,
+    /// A shift by one: AF undefined.
+    Shift1,
+    /// A shift by more than one (or by CL): AF and OF undefined.
+    Shift,
+    /// A rotation by more than one (or by CL): OF undefined.
+    Rotate,
+    /// IMUL: SF, ZF, AF and PF undefined.
+    Mul,
+    /// BT and its kin: ZF kept, CF the bit, the others undefined.
+    Bt,
+    /// BSF, BSR: ZF alone defined.
+    Scan,
+}
+
+impl Kind {
+    /// The status flags the SDM defines after it.
+    fn defined(self) -> u64 {
+        match self {
+            Kind::Logic | Kind::Shift1 => STATUS & !AF,
+            Kind::Shift => STATUS & !AF & !OF,
+            Kind::Rotate => STATUS & !OF,
+            Kind::Mul => CF | OF,
+            Kind::Bt => CF | ZF,
+            Kind::Scan => ZF,
+            _ => STATUS,
+        }
+    }
+}
+
+/// The cases the interpreter takes over: ADC and SBB of 8 and 16 bits,
+/// RCL and RCR, a shift of 8 or 16 bits by CL.
+fn left_to_interpreter(text: &str) -> bool {
+    let narrow = [" al", " ah", " cx", " dh", " dl", " ch"].iter().any(|r| text.contains(r));
+    ((text.starts_with("adc") || text.starts_with("sbb")) && narrow)
+        || text.starts_with("rcl")
+        || text.starts_with("rcr")
+        || (["shl", "shr", "sar", "rol", "ror"].iter().any(|s| text.starts_with(s))
+            && text.ends_with(", cl")
+            && narrow)
 }
 
 struct Case {
@@ -1043,6 +1082,94 @@ static CASES: &[Case] = &[
     case!("cmovg edx, eax", Kind::Exact, [0x0f, 0x4f, 0xd0]),
     case!("setg al", Kind::Exact, [0x0f, 0x9f, 0xc0]),
     case!("setg ch", Kind::Exact, [0x0f, 0x9f, 0xc5]),
+    case!("shl rax, 1", Kind::Shift1, [0x48, 0xd1, 0xe0]),
+    case!("shl eax, 1", Kind::Shift1, [0xd1, 0xe0]),
+    case!("shl cx, 1", Kind::Shift1, [0x66, 0xd1, 0xe1]),
+    case!("shl dl, 1", Kind::Shift1, [0xd0, 0xe2]),
+    case!("shl ah, 1", Kind::Shift1, [0xd0, 0xe4]),
+    case!("shr rax, 1", Kind::Shift1, [0x48, 0xd1, 0xe8]),
+    case!("shr eax, 1", Kind::Shift1, [0xd1, 0xe8]),
+    case!("shr cx, 1", Kind::Shift1, [0x66, 0xd1, 0xe9]),
+    case!("shr dl, 1", Kind::Shift1, [0xd0, 0xea]),
+    case!("sar rax, 1", Kind::Shift1, [0x48, 0xd1, 0xf8]),
+    case!("sar eax, 1", Kind::Shift1, [0xd1, 0xf8]),
+    case!("sar cx, 1", Kind::Shift1, [0x66, 0xd1, 0xf9]),
+    case!("sar dh, 1", Kind::Shift1, [0xd0, 0xfe]),
+    case!("rol rax, 1", Kind::Exact, [0x48, 0xd1, 0xc0]),
+    case!("rol eax, 1", Kind::Exact, [0xd1, 0xc0]),
+    case!("rol cx, 1", Kind::Exact, [0x66, 0xd1, 0xc1]),
+    case!("rol dl, 1", Kind::Exact, [0xd0, 0xc2]),
+    case!("ror rax, 1", Kind::Exact, [0x48, 0xd1, 0xc8]),
+    case!("ror eax, 1", Kind::Exact, [0xd1, 0xc8]),
+    case!("ror cx, 1", Kind::Exact, [0x66, 0xd1, 0xc9]),
+    case!("ror ah, 1", Kind::Exact, [0xd0, 0xcc]),
+    case!("shl rax, 5", Kind::Shift, [0x48, 0xc1, 0xe0, 0x05]),
+    case!("shl eax, 31", Kind::Shift, [0xc1, 0xe0, 0x1f]),
+    case!("shl rdx, 63", Kind::Shift, [0x48, 0xc1, 0xe2, 0x3f]),
+    case!("shl cx, 7", Kind::Shift, [0x66, 0xc1, 0xe1, 0x07]),
+    case!("shl dl, 3", Kind::Shift, [0xc0, 0xe2, 0x03]),
+    case!("shr rax, 13", Kind::Shift, [0x48, 0xc1, 0xe8, 0x0d]),
+    case!("shr eax, 31", Kind::Shift, [0xc1, 0xe8, 0x1f]),
+    case!("shr ecx, 3", Kind::Shift, [0xc1, 0xe9, 0x03]),
+    case!("shr cx, 15", Kind::Shift, [0x66, 0xc1, 0xe9, 0x0f]),
+    case!("shr ah, 7", Kind::Shift, [0xc0, 0xec, 0x07]),
+    case!("sar rax, 63", Kind::Shift, [0x48, 0xc1, 0xf8, 0x3f]),
+    case!("sar edx, 7", Kind::Shift, [0xc1, 0xfa, 0x07]),
+    case!("sar cx, 4", Kind::Shift, [0x66, 0xc1, 0xf9, 0x04]),
+    case!("sar al, 6", Kind::Shift, [0xc0, 0xf8, 0x06]),
+    case!("rol rax, 17", Kind::Rotate, [0x48, 0xc1, 0xc0, 0x11]),
+    case!("rol eax, 8", Kind::Rotate, [0xc1, 0xc0, 0x08]),
+    case!("rol cx, 9", Kind::Rotate, [0x66, 0xc1, 0xc1, 0x09]),
+    case!("rol dl, 3", Kind::Rotate, [0xc0, 0xc2, 0x03]),
+    case!("ror rax, 33", Kind::Rotate, [0x48, 0xc1, 0xc8, 0x21]),
+    case!("ror edx, 13", Kind::Rotate, [0xc1, 0xca, 0x0d]),
+    case!("ror cx, 4", Kind::Rotate, [0x66, 0xc1, 0xc9, 0x04]),
+    case!("ror dh, 5", Kind::Rotate, [0xc0, 0xce, 0x05]),
+    case!("shl rax, cl", Kind::Shift, [0x48, 0xd3, 0xe0]),
+    case!("shl edx, cl", Kind::Shift, [0xd3, 0xe2]),
+    case!("shr rax, cl", Kind::Shift, [0x48, 0xd3, 0xe8]),
+    case!("shr edx, cl", Kind::Shift, [0xd3, 0xea]),
+    case!("sar rdx, cl", Kind::Shift, [0x48, 0xd3, 0xfa]),
+    case!("sar eax, cl", Kind::Shift, [0xd3, 0xf8]),
+    case!("rol rax, cl", Kind::Rotate, [0x48, 0xd3, 0xc0]),
+    case!("rol edx, cl", Kind::Rotate, [0xd3, 0xc2]),
+    case!("ror rdx, cl", Kind::Rotate, [0x48, 0xd3, 0xca]),
+    case!("ror eax, cl", Kind::Rotate, [0xd3, 0xc8]),
+    case!("shl ecx, cl", Kind::Shift, [0xd3, 0xe1]),
+    case!("shl dl, cl", Kind::Shift, [0xd2, 0xe2]),
+    case!("rcl eax, 1", Kind::Exact, [0xd1, 0xd0]),
+    case!("rcr rdx, 1", Kind::Exact, [0x48, 0xd1, 0xda]),
+    case!("imul rax, rcx", Kind::Mul, [0x48, 0x0f, 0xaf, 0xc1]),
+    case!("imul eax, ecx", Kind::Mul, [0x0f, 0xaf, 0xc1]),
+    case!("imul cx, dx", Kind::Mul, [0x66, 0x0f, 0xaf, 0xca]),
+    case!("imul rdx, rax, 0x7fffffff", Kind::Mul, [0x48, 0x69, 0xd0, 0xff, 0xff, 0xff, 0x7f]),
+    case!("imul eax, edx, -3", Kind::Mul, [0x6b, 0xc2, 0xfd]),
+    case!("imul cx, ax, 0x1234", Kind::Mul, [0x66, 0x69, 0xc8, 0x34, 0x12]),
+    case!("imul rcx, rcx, -128", Kind::Mul, [0x48, 0x6b, 0xc9, 0x80]),
+    case!("mul rcx", Kind::Mul, [0x48, 0xf7, 0xe1]),
+    case!("mul ecx", Kind::Mul, [0xf7, 0xe1]),
+    case!("mul rdx", Kind::Mul, [0x48, 0xf7, 0xe2]),
+    case!("mul eax", Kind::Mul, [0xf7, 0xe0]),
+    case!("imul rcx", Kind::Mul, [0x48, 0xf7, 0xe9]),
+    case!("imul ecx", Kind::Mul, [0xf7, 0xe9]),
+    case!("imul rdx", Kind::Mul, [0x48, 0xf7, 0xea]),
+    case!("imul eax", Kind::Mul, [0xf7, 0xe8]),
+    case!("bt rax, rcx", Kind::Bt, [0x48, 0x0f, 0xa3, 0xc8]),
+    case!("bt edx, eax", Kind::Bt, [0x0f, 0xa3, 0xc2]),
+    case!("bts rax, rcx", Kind::Bt, [0x48, 0x0f, 0xab, 0xc8]),
+    case!("btr edx, ecx", Kind::Bt, [0x0f, 0xb3, 0xca]),
+    case!("btc cx, ax", Kind::Bt, [0x66, 0x0f, 0xbb, 0xc1]),
+    case!("bt rax, 63", Kind::Bt, [0x48, 0x0f, 0xba, 0xe0, 0x3f]),
+    case!("bts ecx, 40", Kind::Bt, [0x0f, 0xba, 0xe9, 0x28]),
+    case!("btr rdx, 7", Kind::Bt, [0x48, 0x0f, 0xba, 0xf2, 0x07]),
+    case!("btc eax, 31", Kind::Bt, [0x0f, 0xba, 0xf8, 0x1f]),
+    case!("bsf rax, rcx", Kind::Scan, [0x48, 0x0f, 0xbc, 0xc1]),
+    case!("bsr rax, rcx", Kind::Scan, [0x48, 0x0f, 0xbd, 0xc1]),
+    case!("bsf eax, edx", Kind::Scan, [0x0f, 0xbc, 0xc2]),
+    case!("bsr edx, ecx", Kind::Scan, [0x0f, 0xbd, 0xd1]),
+    case!("bsf cx, dx", Kind::Scan, [0x66, 0x0f, 0xbc, 0xca]),
+    case!("bsr ax, cx", Kind::Scan, [0x66, 0x0f, 0xbd, 0xc1]),
+    case!("endbr64", Kind::Exact, [0xf3, 0x0f, 0x1e, 0xfa]),
 ];
 
 const CODE: u64 = 0x1000_0000;
@@ -1080,10 +1207,12 @@ fn native() {
             let mut counts = Counts::default();
             let opt = Options { flagm: rng.below(2) == 0, max_insns: 64, chain: rng.below(2) == 0 };
             let (got, ge) = run_jit(&s, &mut guest.clone(), opt, 100, 0, &mut counts);
-            // ADC and SBB of 8 and 16 bits are the interpreter's.
-            let narrow_carry = (case.text.starts_with("adc") || case.text.starts_with("sbb"))
-                && [" al", " ah", " cx", " dh", " dl"].iter().any(|r| case.text.contains(r));
-            assert_eq!(counts.interpreted > 0, narrow_carry, "{}: translated or not", case.text);
+            assert_eq!(
+                counts.interpreted > 0,
+                left_to_interpreter(case.text),
+                "{}: translated or not",
+                case.text
+            );
             assert_eq!(ge, we, "{}: from {s:x?}", case.text);
             assert_eq!(got, want, "{}: translated vs interpreted, from {s:x?}", case.text);
             #[cfg(target_arch = "x86_64")]
@@ -1091,7 +1220,7 @@ fn native() {
                 let mut r = [gpr[0], gpr[1], gpr[2]];
                 let mut f = rflags;
                 (case.native)(&mut r, &mut f);
-                let defined = if case.kind == Kind::Logic { STATUS & !AF } else { STATUS };
+                let defined = case.kind.defined();
                 assert_eq!(
                     [got.gpr[0], got.gpr[1], got.gpr[2]],
                     r,
@@ -1122,12 +1251,13 @@ const PRIMARY: &[u8] = &[
     0x7f, 0x80, 0x81, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8d, 0x90, 0x91, 0x92,
     0x98, 0x99, 0xa8, 0xa9, 0xb0, 0xb4, 0xb8, 0xbb, 0xc6, 0xc7, 0xc9, 0xf6, 0xf7, 0xfe, 0xff, 0xfc,
     0xfd, 0xc1, 0xd1, 0xd3, 0x69, 0x6b, 0xa4, 0xa5, 0xaa, 0xab, 0xeb, 0xe8, 0xc3, 0x9c, 0x9d, 0xf5,
-    0xf8, 0xf9,
+    0xf8, 0xf9, 0xc0, 0xd0, 0xd2, 0xc1, 0xd3,
 ];
 const SECOND: &[u8] = &[
     0x1f, 0x40, 0x42, 0x44, 0x45, 0x46, 0x47, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x84, 0x85, 0x86,
     0x87, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0xb6, 0xb7,
-    0xbe, 0xbf, 0xc8, 0xcb, 0xaf, 0xa3, 0xab, 0xb1, 0xc1, 0xbc,
+    0xbe, 0xbf, 0xc8, 0xcb, 0xaf, 0xa3, 0xab, 0xb1, 0xc1, 0xbc, 0xb3, 0xbb, 0xba, 0xbd, 0x18, 0x1e,
+    0x0d, 0xa3, 0xba,
 ];
 
 /// One random instruction (its bytes), or None if it does not decode.

@@ -212,6 +212,156 @@ pub struct JitWork {
     pub compared: u64,
     pub diverged: u64,
     pub uncompared: u64,
+    /// The instructions left to the interpreter, by opcode, counted each
+    /// time one runs (the ledger's rows count them once, at their
+    /// block's translation): what to translate next.
+    pub top: Top,
+}
+
+/// How many opcodes `Top` keeps.
+const TOP: usize = 16;
+
+/// The opcodes run most often, approximately: the "space-saving" count
+/// (a new opcode takes the least counted one's place, with its count
+/// plus one), exact for any opcode counted more often than the total
+/// over `TOP`. Keys are `insn_key`'s (0 an empty place).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Top([(u32, u64); TOP]);
+
+impl Top {
+    pub fn count(&mut self, key: u32, n: u64) {
+        if key == 0 || n == 0 {
+            return;
+        }
+        let mut least = 0;
+        for i in 0..TOP {
+            let (k, c) = self.0[i];
+            if k == key {
+                self.0[i].1 = c + n;
+                return;
+            }
+            if k == 0 {
+                self.0[i] = (key, n);
+                return;
+            }
+            if c < self.0[least].1 {
+                least = i;
+            }
+        }
+        self.0[least] = (key, self.0[least].1 + n);
+    }
+
+    fn merge(&mut self, other: &Top) {
+        for &(k, c) in &other.0 {
+            self.count(k, c);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0[0].0 == 0
+    }
+
+    /// The kept opcodes, most counted first.
+    fn sorted(&self) -> [(u32, u64); TOP] {
+        let mut s = self.0;
+        s.sort_unstable_by_key(|e| core::cmp::Reverse(e.1));
+        s
+    }
+}
+
+/// `Top`'s key of an instruction: its mandatory prefix, map, opcode and
+/// (for a group's opcode, where it names the operation) ModRM.reg, as
+/// `insn_name` spells them; `KEY_UNDECODED` when it does not decode.
+/// (The JIT's: only the aarch64 kernel has one.)
+#[cfg(emulates_x64)]
+pub(crate) fn insn_key(bytes: &[u8; 15], len: u8) -> u32 {
+    use x64emu::decode::Map;
+    let Ok(i) = x64emu::decode::decode(&bytes[..usize::from(len.max(1))]) else {
+        return KEY_UNDECODED;
+    };
+    let prefix = match (i.rep, i.pfx & x64emu::decode::OPSIZE != 0) {
+        (0xf3, _) => 2,
+        (0xf2, _) => 3,
+        (_, true) => 1,
+        _ => 0,
+    };
+    let map = match i.map {
+        Map::Primary => 0,
+        Map::M0F => 1,
+        Map::M0F38 => 2,
+        Map::M0F3A => 3,
+        Map::Vex => 4,
+    };
+    // ModRM.reg is a register operand for most opcodes outside the
+    // primary map: kept only where it is a group's operation.
+    let group = i.has_modrm
+        && match i.map {
+            Map::Primary => true,
+            Map::M0F => matches!(i.op, 0x00 | 0x01 | 0x18 | 0x71..=0x73 | 0xae | 0xba | 0xc7),
+            _ => false,
+        };
+    let ext = if group { 8 | u32::from(i.ext()) } else { 0 };
+    KEY_VALID | prefix << 21 | map << 18 | u32::from(i.op) << 10 | ext
+}
+
+#[cfg(emulates_x64)]
+const KEY_VALID: u32 = 1 << 23;
+const KEY_UNDECODED: u32 = 1;
+/// `Top`'s key of an instruction interpreted because its page is
+/// (`HOT_WRITES`): any opcode.
+pub(crate) const KEY_HOT_PAGE: u32 = 2;
+
+/// An `insn_key` as text (`66 0f 6f`, `c1 /5`).
+struct KeyName(u32);
+
+impl core::fmt::Display for KeyName {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let k = self.0;
+        if k == KEY_UNDECODED {
+            return f.write_str("(undecoded)");
+        }
+        if k == KEY_HOT_PAGE {
+            return f.write_str("(a written page's)");
+        }
+        match k >> 21 & 3 {
+            1 => f.write_str("66 ")?,
+            2 => f.write_str("f3 ")?,
+            3 => f.write_str("f2 ")?,
+            _ => {}
+        }
+        match k >> 18 & 7 {
+            1 => f.write_str("0f ")?,
+            2 => f.write_str("0f 38 ")?,
+            3 => f.write_str("0f 3a ")?,
+            4 => f.write_str("c4 ")?,
+            _ => {}
+        }
+        write!(f, "{:02x}", k >> 10 & 0xff)?;
+        if k & 8 != 0 {
+            write!(f, " /{}", k & 7)?;
+        }
+        Ok(())
+    }
+}
+
+/// `Top` as the `x64jit:` line's list (`c1 /5 1234, 0f 11 99`).
+struct TopList<'a>(&'a Top);
+
+impl core::fmt::Display for TopList<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut first = true;
+        for (k, c) in self.0.sorted() {
+            if k == 0 {
+                break;
+            }
+            if !first {
+                f.write_str(", ")?;
+            }
+            first = false;
+            write!(f, "{} {c}", KeyName(k))?;
+        }
+        Ok(())
+    }
 }
 
 impl JitWork {
@@ -294,13 +444,14 @@ impl JitCounters {
             compared: v(20),
             diverged: v(21),
             uncompared: v(22),
+            top: Top::default(),
         }
     }
 }
 
 /// What the interpreter did for a run (gala-um, the web platform) or a
 /// process (the aarch64 kernel): the `x64emu:` line.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Counters {
     retired: AtomicU64,
     nanos: AtomicU64,
@@ -310,6 +461,8 @@ pub struct Counters {
     tlb_misses: AtomicU64,
     tlb_lookups: AtomicU64,
     jit: JitCounters,
+    /// The JIT's `Top` of the process's threads together.
+    top: crate::sync::IrqMutex<Top>,
 }
 
 impl Counters {
@@ -323,6 +476,7 @@ impl Counters {
             tlb_misses: AtomicU64::new(0),
             tlb_lookups: AtomicU64::new(0),
             jit: JitCounters::new(),
+            top: crate::sync::IrqMutex::new(Top([(0, 0); TOP])),
         }
     }
 
@@ -335,6 +489,9 @@ impl Counters {
         self.tlb_misses.fetch_add(w.tlb_misses, Ordering::Relaxed);
         self.tlb_lookups.fetch_add(w.tlb_lookups, Ordering::Relaxed);
         self.jit.add(&w.jit);
+        if !w.jit.top.is_empty() {
+            self.top.lock().merge(&w.jit.top);
+        }
     }
 
     /// Instructions run so far.
@@ -401,6 +558,13 @@ impl Counters {
                 j.budget_exits,
                 j.irq_exits,
             );
+            let top = *self.top.lock();
+            if !top.is_empty() {
+                crate::info!(
+                    "x64jit: {what}: run most in the interpreter (by opcode, times run): {}",
+                    TopList(&top)
+                );
+            }
             if j.compared | j.uncompared != 0 {
                 crate::info!(
                     "x64jit: {what}: x64jit=diff: {} blocks compared with the interpreter, {} \

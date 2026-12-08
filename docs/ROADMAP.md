@@ -6745,7 +6745,7 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       took`): interpreted 32.8 s, translated unchained 23.0 s (3.6
       instructions per kernel entry), chained 5.0 s (35.8 per entry,
       most entries now INTERP exits: 142,700 instructions left to the
-      interpreter, steps 10-13); `xmodify_test` 145 s -> 76 s in the
+      interpreter, steps 10-14); `xmodify_test` 145 s -> 76 s in the
       kernel. Named limit: a translated load from the table's 32 KiB
       (non-canonical for x86) reads it instead of faulting.
    9. Done: self-modifying code (ARCHITECTURE "The x64 JIT on ARM64",
@@ -6760,11 +6760,27 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       `xmodify_test` twins (both lists: about 150 s each under TCG).
       Named limit: code written through a second mapping of the same
       frames needs NtFlushInstructionCache, as Windows asks.
-   10. Memory ordering modes (plain accesses while single-threaded), LSE
+   10. Done: broader integer coverage, chosen by how often the twins run
+      each instruction in the interpreter (the `x64jit:` line's "run
+      most in the interpreter", counted at each run, ARCHITECTURE "The
+      x64 JIT on ARM64"): shifts and rotations (RCL/RCR and narrow
+      shifts by CL left), IMUL of two and three operands, MUL/IMUL into
+      rdx:rax, BT/BTS/BTR/BTC, BSF/BSR, the hint space; their native
+      cases in `tests/diff.rs` (the simulator learned MADD/SMULH/UMULH,
+      SMADDL/UMADDL, UDIV/SDIV, EXTR, RBIT, CLZ). Measured under TCG
+      (debug kernel): `chain_test` 3.9 s of work -> 0.4 s, 143,800
+      instructions left to the interpreter -> 5,500, 35.7 instructions
+      per entry -> 6,460 (its spinning thread now retires 13M in the
+      time); `vm_test` unchanged (65 interpreted, all SSE);
+      `xmodify_test` 66-92 s either way: its time is the 3.8M
+      instructions of the pages it rewrites, which step 9 leaves to the
+      interpreter (`HOT_WRITES`). What is left: SSE (steps 12, 13), LOCK
+      (step 11), DIV/IDIV, REP MOVS/STOS, RCL/RCR.
+   11. Memory ordering modes (plain accesses while single-threaded), LSE
       or LL/SC for LOCK, CASP, alignment fixups; `user/tso_test`.
-   11. SSE integer and moves on NEON.
-   12. SSE floating point through FPCR (FEAT_AFP), gated on isa_test.
-   13. Flag liveness, call/return prediction; the fpu_test twin.
+   12. SSE integer and moves on NEON.
+   13. SSE floating point through FPCR (FEAT_AFP), gated on isa_test.
+   14. Flag liveness, call/return prediction; the fpu_test twin.
 3. The boundary, measured before choosing: x64 DLLs loaded as on x86-64
    and the system call boundary translated (the NT layer stays native),
    or gala's system DLLs native with translated code calling into them

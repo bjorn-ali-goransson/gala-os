@@ -929,12 +929,24 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   PUSH/POP, CALL/RET/JMP/Jcc (direct, and indirect through a register
   or memory, which ends the block with the target in x16), LEAVE,
   CMOVcc (32 and 64 bits), SETcc, NOP, XCHG of registers, BSWAP,
-  CWDE/CDQE/CDQ/CQO, CLD/STD, SYSCALL, INT3, UD2. 8 and 16-bit
+  CWDE/CDQE/CDQ/CQO, CLD/STD, SYSCALL, INT3, UD2; SHL/SHR/SAR/ROL/ROR
+  by an immediate or 1 (every size) and by CL (32 and 64 bits: a zero
+  count branches around the flags, which it leaves), IMUL of two and
+  three operands, MUL and IMUL into rdx:rax (32 and 64 bits),
+  BT/BTS/BTR/BTC (a register operand, or memory with an immediate bit
+  offset), BSF/BSR (and F3 0F BC/BD, which the profile runs as them), and
+  the hint space (PREFETCH, NOP r/m, ENDBR64). Flags an instruction sets
+  wholesale (a shift, a multiplication) are composed in a register and
+  written with MSR NZCV; one that changes CF alone (BT) or CF and OF (a
+  rotation) inserts them into NZCV's current value. 8 and 16-bit
   arithmetic is computed on the operands shifted to the top of a 32-bit
   register, which makes N, Z, C and V the narrow operation's; ADC and
   SBB of 8 and 16 bits (a carry in at bit 0 does not reach the top) and
   with a memory destination (their value needs C before the store),
-  LOCK, FS, and a 66 prefix on a branch are the interpreter's. Anything
+  RCL/RCR, a shift of 8 or 16 bits by CL (a count past the width),
+  DIV/IDIV, a shift by an immediate 0 with a memory operand (the
+  interpreter writes it back), LOCK, FS, string instructions, and a 66
+  prefix on a branch are the interpreter's. Anything
   else is an INTERP exit: the interpreter runs from there until it
   reaches an instruction the translator can start a block at.
   Undefined flags come out as the interpreter's (`x64emu::flags`), so
@@ -944,7 +956,7 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   ordered access to an unaligned address that faults for alignment is
   run by the interpreter (the fault mapper). Plain accesses for a
   single-threaded process, LSE atomics for LOCK, and the alignment
-  fixups' retranslation are step 10; LOCKed instructions are
+  fixups' retranslation are step 11; LOCKed instructions are
   interpreted until then.
 - **Guest pages are never executable for the ARM processor**: an x64
   space is emulated (`UserSpace::emulate_code`, set when the process is
@@ -1073,7 +1085,13 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   IRQ` at its end (with `x64jit=diff`, a second line: `C blocks
   compared with the interpreter, D diverged, N not compared`), beside `x64emu:` (which then counts the interpreted
   part, its time the whole program's); a ledger row per instruction left to the
-  interpreter, at its translation (`x64jit 0f 57 /0 interpreted`); the
+  interpreter, at its translation (`x64jit 0f 57 /0 interpreted`), and
+  a second line counting them each time one runs, by opcode (`x64jit:
+  <name> (pid N): run most in the interpreter (by opcode, times run): c1
+  /5 82786, 0f af 22079, ...`: `x64_interp::Top`, the 16 most run,
+  approximately -- the space-saving count, exact for any opcode run
+  more than a sixteenth of the time; `(a written page's)` counts the
+  instructions of pages left to the interpreter for being written); the
   EL0 probe's line at the first call; the tick (watchdog, profiler,
   state dump) names the rip of the block a thread's chain was entered
   at (`jit::block_rip`), not the code cache's address (a chain blocks

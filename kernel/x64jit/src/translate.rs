@@ -137,6 +137,7 @@ impl From<Full> for Unsupported {
 }
 
 type Tr = Result<Flow, Unsupported>;
+type Tr0 = Result<(), Unsupported>;
 
 /// What follows an instruction.
 enum Flow {
@@ -759,7 +760,15 @@ impl Translator<'_> {
         }
         // F2/F3 change what some instructions are; only the ones they
         // do not change are taken (REP RET, PAUSE).
-        if insn.rep != 0 && !(insn.map == Map::Primary && matches!(insn.op, 0xc3 | 0xc2 | 0x90)) {
+        let ignores_rep = match insn.map {
+            // REP RET, PAUSE.
+            Map::Primary => matches!(insn.op, 0xc3 | 0xc2 | 0x90),
+            // The hint space (ENDBR64 is F3 0F 1E FA); TZCNT and LZCNT,
+            // which the profile does not have, are BSF and BSR.
+            Map::M0F => matches!(insn.op, 0x0d | 0x18..=0x1f | 0xbc | 0xbd) && insn.rep == 0xf3,
+            _ => false,
+        };
+        if insn.rep != 0 && !ignores_rep {
             return Err(Unsupported);
         }
         // 66 on a near branch, a return, LEAVE: 16-bit forms (or what a
@@ -859,6 +868,22 @@ impl Translator<'_> {
             0x68 | 0x6a if insn.osize64() == 8 => {
                 let v = self.imm(T1, insn.imm)?;
                 self.push(v)?;
+                Ok(Flow::Next)
+            }
+            0x69 | 0x6b => {
+                let src = self.rm(insn, next)?;
+                self.imul(insn, size, src, Some(insn.imm))?;
+                Ok(Flow::Next)
+            }
+            0xc0 | 0xc1 | 0xd0..=0xd3 => {
+                let size = if op & 1 == 0 { 1 } else { size };
+                let count = match op {
+                    0xc0 | 0xc1 => Some(insn.imm as u8),
+                    0xd0 | 0xd1 => Some(1),
+                    _ => None,
+                };
+                let dst = self.rm(insn, next)?;
+                self.shift(insn, size, dst, count)?;
                 Ok(Flow::Next)
             }
             0x70..=0x7f => self.jcc(op & 15, next.wrapping_add(insn.imm), next),
@@ -969,6 +994,7 @@ impl Translator<'_> {
                             self.put(insn, dst, size, T2)?;
                         }
                     }
+                    4 | 5 => self.mul_wide(insn, size, dst, insn.ext() == 5)?,
                     _ => return Err(Unsupported),
                 }
                 Ok(Flow::Next)
@@ -1035,7 +1061,19 @@ impl Translator<'_> {
                 Ok(Flow::End)
             }
             0x0b => self.exception(rip, x64emu::cpu::UD),
-            0x1f if insn.ext() == 0 => Ok(Flow::Next),
+            // PREFETCH*, NOP r/m and the rest of the hint space: no
+            // access, no fault.
+            0x0d if insn.mem.is_some() => Ok(Flow::Next),
+            0x18..=0x1f => Ok(Flow::Next),
+            0xa3 | 0xab | 0xb3 | 0xbb | 0xba => {
+                self.bit_test(insn, size, next)?;
+                Ok(Flow::Next)
+            }
+            0xbc | 0xbd => {
+                let src = self.rm(insn, next)?;
+                self.bit_scan(insn, size, src, op == 0xbd)?;
+                Ok(Flow::Next)
+            }
             0x40..=0x4f if size >= 4 => {
                 let src = self.rm(insn, next)?;
                 let v = self.get(insn, src, size, T1)?;
@@ -1074,6 +1112,11 @@ impl Translator<'_> {
                 self.put(insn, Loc::Reg(insn.reg()), size, T2)?;
                 Ok(Flow::Next)
             }
+            0xaf => {
+                let src = self.rm(insn, next)?;
+                self.imul(insn, size, src, None)?;
+                Ok(Flow::Next)
+            }
             0xc8..=0xcf if size >= 4 => {
                 let r = gpr(insn.op_reg());
                 self.e(a64::rev(width(size), r, r))?;
@@ -1081,6 +1124,380 @@ impl Translator<'_> {
             }
             _ => Err(Unsupported),
         }
+    }
+
+    /// NZCV from a result's N and Z (`res`, its low `size` bytes,
+    /// zero-extended above) and C and V from registers holding 0 or 1
+    /// (`v` None: V clear); PF from the result and AF clear, as the
+    /// interpreter leaves them after a shift or a multiplication. Uses T3
+    /// (none of the arguments may be T3).
+    fn set_flags(&mut self, size: u8, res: R, c: R, v: Option<R>) -> Result<(), Unsupported> {
+        if size >= 4 {
+            self.e(a64::ands_reg(width(size), XZR, res, res))?;
+        } else {
+            self.e(a64::lsl_imm(W::W32, T3, res, 32 - 8 * u32::from(size)))?;
+            self.e(a64::ands_reg(W::W32, XZR, T3, T3))?;
+        }
+        self.e(a64::mrs_nzcv(T3))?;
+        self.e(a64::orr_shifted(W::X64, T3, T3, c, Shift::Lsl, 29))?;
+        if let Some(v) = v {
+            self.e(a64::orr_shifted(W::X64, T3, T3, v, Shift::Lsl, 28))?;
+        }
+        self.e(a64::msr_nzcv(T3))?;
+        self.e(a64::mov_reg(W::X64, PF_SRC, res))?;
+        self.e(a64::mov_reg(W::X64, AF_SRC, res))?;
+        self.inv = false;
+        Ok(())
+    }
+
+    /// C and V from registers holding 0 or 1, the other flags kept (C's
+    /// polarity must be x86's: `normal` first). Uses T3.
+    fn set_cv(&mut self, c: R, v: R) -> Result<(), Unsupported> {
+        self.e(a64::mrs_nzcv(T3))?;
+        self.e(a64::bfi(W::X64, T3, c, 29, 1))?;
+        self.e(a64::bfi(W::X64, T3, v, 28, 1))?;
+        self.e(a64::msr_nzcv(T3))
+    }
+
+    /// Group 2 (C0, C1, D0-D3): ROL, ROR, SHL, SHR and SAR of `dst` by
+    /// `count` (an immediate or 1), or by CL (`None`: 32 and 64 bits
+    /// only). The flags as the interpreter's (`x64emu::exec::shift`): a
+    /// zero count changes none, a rotation only CF and OF, a shift all
+    /// six (OF 0 after SAR, AF 0). RCL and RCR are the interpreter's.
+    fn shift(&mut self, insn: &Insn, size: u8, dst: Loc, count: Option<u8>) -> Tr0 {
+        let op = insn.ext();
+        if matches!(op, 2 | 3) {
+            return Err(Unsupported);
+        }
+        let bits = 8 * u32::from(size);
+        let w = width(size);
+        let rotate = matches!(op, 0 | 1);
+        // OF last, over the operand's temporary (SCRATCH is the polarity
+        // flip's without FEAT_FlagM).
+        let (res, cf, of) = (T2, T4, T1);
+        let Some(count) = count else {
+            return self.shift_cl(insn, size, dst);
+        };
+        let c = u32::from(count) & if size == 8 { 0x3f } else { 0x1f };
+        if c == 0 {
+            // Nothing changes but a 32-bit register's upper half (the
+            // interpreter writes the operand back; to memory, that is a
+            // store a read-only page refuses: the interpreter's).
+            if let Loc::Mem = dst {
+                return Err(Unsupported);
+            }
+            let a = self.get(insn, dst, size, T1)?;
+            return self.put(insn, dst, size, a);
+        }
+        let a = self.get(insn, dst, size, T1)?;
+        let narrow = size < 4;
+        match op {
+            4 | 6 => {
+                if c >= bits {
+                    self.e(a64::mov_reg(W::X64, res, XZR))?;
+                    if c == bits {
+                        self.e(a64::ubfx(W::X64, cf, a, 0, 1))?;
+                    } else {
+                        self.e(a64::mov_reg(W::X64, cf, XZR))?;
+                    }
+                } else {
+                    self.e(a64::lsl_imm(w, res, a, c))?;
+                    if narrow {
+                        self.e(a64::ubfx(W::W32, res, res, 0, bits))?;
+                    }
+                    self.e(a64::ubfx(W::X64, cf, a, bits - c, 1))?;
+                }
+                self.e(a64::ubfx(W::X64, of, res, bits - 1, 1))?;
+                self.e(a64::eor_reg(W::X64, of, of, cf))?;
+            }
+            5 => {
+                if c >= bits {
+                    self.e(a64::mov_reg(W::X64, res, XZR))?;
+                    if c == bits {
+                        self.e(a64::ubfx(W::X64, cf, a, bits - 1, 1))?;
+                    } else {
+                        self.e(a64::mov_reg(W::X64, cf, XZR))?;
+                    }
+                } else {
+                    self.e(a64::lsr_imm(w, res, a, c))?;
+                    self.e(a64::ubfx(W::X64, cf, a, c - 1, 1))?;
+                }
+                self.e(a64::ubfx(W::X64, of, a, bits - 1, 1))?;
+            }
+            7 => {
+                let n = c.min(bits - 1);
+                if narrow {
+                    self.e(a64::sbfx(W::W32, res, a, 0, bits))?;
+                    self.e(a64::asr_imm(W::W32, res, res, n))?;
+                    self.e(a64::ubfx(W::W32, res, res, 0, bits))?;
+                } else {
+                    self.e(a64::asr_imm(w, res, a, n))?;
+                }
+                self.e(a64::ubfx(W::X64, cf, a, c.min(bits) - 1, 1))?;
+            }
+            _ => {
+                // ROL by n is ROR by bits - n.
+                let n = c % bits;
+                let right = if op == 0 { (bits - n) % bits } else { n };
+                if right == 0 {
+                    self.e(a64::mov_reg(W::X64, res, a))?;
+                } else if narrow {
+                    self.e(a64::lsr_imm(W::W32, T3, a, right))?;
+                    self.e(a64::orr_shifted(W::W32, res, T3, a, Shift::Lsl, bits - right))?;
+                    self.e(a64::ubfx(W::W32, res, res, 0, bits))?;
+                } else {
+                    self.e(a64::extr(w, res, a, a, right))?;
+                }
+                if op == 0 {
+                    self.e(a64::ubfx(W::X64, cf, res, 0, 1))?;
+                    self.e(a64::ubfx(W::X64, of, res, bits - 1, 1))?;
+                } else {
+                    self.e(a64::ubfx(W::X64, cf, res, bits - 1, 1))?;
+                    self.e(a64::ubfx(W::X64, of, res, bits - 2, 1))?;
+                }
+                self.e(a64::eor_reg(W::X64, of, of, cf))?;
+            }
+        }
+        self.put(insn, dst, size, res)?;
+        if rotate {
+            // After the store (a fault there maps to the polarity at the
+            // instruction's start).
+            self.normal()?;
+            self.set_cv(cf, of)
+        } else {
+            self.set_flags(size, res, cf, (op != 7).then_some(of))
+        }
+    }
+
+    /// A shift or rotation of 32 or 64 bits by CL (masked to 5 or 6
+    /// bits): a zero count leaves the flags (the operand is still written
+    /// back).
+    fn shift_cl(&mut self, insn: &Insn, size: u8, dst: Loc) -> Tr0 {
+        if size < 4 {
+            return Err(Unsupported);
+        }
+        let op = insn.ext();
+        let bits = 8 * u32::from(size);
+        let w = width(size);
+        let (res, cf, of, cnt) = (T2, T4, T1, T3);
+        let m = a64::logical_imm(W::W32, u64::from(bits - 1)).ok_or(Unsupported)?;
+        self.e(a64::and_imm(W::W32, cnt, gpr(1), m))?;
+        let a = self.get(insn, dst, size, T1)?;
+        match op {
+            4 | 6 => {
+                self.e(a64::lslv(w, res, a, cnt))?;
+                // CF: bit bits - count, a right shift by -count.
+                self.e(a64::sub_reg(W::W32, cf, XZR, cnt))?;
+                self.e(a64::lsrv(w, cf, a, cf))?;
+                self.e(a64::ubfx(W::X64, cf, cf, 0, 1))?;
+                self.e(a64::ubfx(W::X64, of, res, bits - 1, 1))?;
+                self.e(a64::eor_reg(W::X64, of, of, cf))?;
+            }
+            5 | 7 => {
+                self.e(if op == 5 {
+                    a64::lsrv(w, res, a, cnt)
+                } else {
+                    a64::asrv(w, res, a, cnt)
+                })?;
+                self.e(a64::sub_imm(W::W32, cf, cnt, 1))?;
+                self.e(a64::lsrv(w, cf, a, cf))?;
+                self.e(a64::ubfx(W::X64, cf, cf, 0, 1))?;
+                self.e(a64::ubfx(W::X64, of, a, bits - 1, 1))?;
+            }
+            0 => {
+                self.e(a64::sub_reg(W::W32, cf, XZR, cnt))?;
+                self.e(a64::rorv(w, res, a, cf))?;
+                self.e(a64::ubfx(W::X64, cf, res, 0, 1))?;
+                self.e(a64::ubfx(W::X64, of, res, bits - 1, 1))?;
+                self.e(a64::eor_reg(W::X64, of, of, cf))?;
+            }
+            _ => {
+                self.e(a64::rorv(w, res, a, cnt))?;
+                self.e(a64::ubfx(W::X64, cf, res, bits - 1, 1))?;
+                self.e(a64::ubfx(W::X64, of, res, bits - 2, 1))?;
+                self.e(a64::eor_reg(W::X64, of, of, cf))?;
+            }
+        }
+        self.put(insn, dst, size, res)?;
+        // Both paths (a zero count or not) with C as x86's, after the
+        // store.
+        self.normal()?;
+        let skip = self.a.len();
+        self.e(0)?;
+        match op {
+            0 | 1 => self.set_cv(cf, of)?,
+            _ => self.set_flags(size, res, cf, (op != 7).then_some(of))?,
+        }
+        let to = self.a.len();
+        self.a.patch(skip, a64::cbz(W::W32, cnt, (to - skip) as i32));
+        Ok(())
+    }
+
+    /// IMUL reg, r/m (0F AF) and IMUL reg, r/m, imm (69, 6B): the low
+    /// half of the signed product; CF = OF = whether it overflowed, SF,
+    /// ZF and PF from it, AF clear (the interpreter's).
+    fn imul(&mut self, insn: &Insn, size: u8, src: Loc, imm: Option<u64>) -> Tr0 {
+        let a = self.get(insn, src, size, T1)?;
+        let b = match imm {
+            Some(v) => {
+                self.a.mov_imm(T2, v)?;
+                T2
+            }
+            None => self.get(insn, Loc::Reg(insn.reg()), size, T2)?,
+        };
+        let (res, ovf) = (T4, T1);
+        match size {
+            8 => {
+                self.e(a64::mul(W::X64, res, a, b))?;
+                self.e(a64::smulh(T3, a, b))?;
+                self.e(a64::asr_imm(W::X64, SCRATCH, res, 63))?;
+                self.e(a64::subs_reg(W::X64, XZR, T3, SCRATCH))?;
+            }
+            4 => {
+                self.e(a64::smaddl(res, a, b, XZR))?;
+                self.e(a64::sxt(W::X64, SCRATCH, res, 32))?;
+                self.e(a64::subs_reg(W::X64, XZR, res, SCRATCH))?;
+                self.e(a64::mov_reg(W::W32, res, res))?;
+            }
+            2 => {
+                self.e(a64::sxt(W::W32, T3, a, 16))?;
+                self.e(a64::sxt(W::W32, SCRATCH, b, 16))?;
+                self.e(a64::mul(W::W32, res, T3, SCRATCH))?;
+                self.e(a64::sxt(W::W32, SCRATCH, res, 16))?;
+                self.e(a64::subs_reg(W::W32, XZR, res, SCRATCH))?;
+                self.e(a64::ubfx(W::W32, res, res, 0, 16))?;
+            }
+            _ => return Err(Unsupported),
+        }
+        self.e(a64::cset(W::X64, ovf, Cond::Ne))?;
+        self.put(insn, Loc::Reg(insn.reg()), size, res)?;
+        self.set_flags(size, res, ovf, Some(ovf))
+    }
+
+    /// MUL and IMUL r/m (F7 /4, /5) of 32 and 64 bits: rdx:rax = rax *
+    /// r/m; CF = OF = whether the high half is needed, SF, ZF and PF from
+    /// the low half, AF clear (the interpreter's).
+    fn mul_wide(&mut self, insn: &Insn, size: u8, src: Loc, signed: bool) -> Tr0 {
+        if size < 4 {
+            return Err(Unsupported);
+        }
+        let b = self.get(insn, src, size, T1)?;
+        let (lo, hi, ovf) = (T2, T3, T4);
+        let a = gpr(0);
+        if size == 8 {
+            self.e(a64::mul(W::X64, lo, a, b))?;
+            self.e(if signed { a64::smulh(hi, a, b) } else { a64::umulh(hi, a, b) })?;
+            if signed {
+                self.e(a64::asr_imm(W::X64, SCRATCH, lo, 63))?;
+                self.e(a64::subs_reg(W::X64, XZR, hi, SCRATCH))?;
+            } else {
+                self.e(a64::subs_reg(W::X64, XZR, hi, XZR))?;
+            }
+        } else {
+            self.e(if signed { a64::smaddl(lo, a, b, XZR) } else { a64::umaddl(lo, a, b, XZR) })?;
+            self.e(a64::lsr_imm(W::X64, hi, lo, 32))?;
+            if signed {
+                self.e(a64::sxt(W::X64, SCRATCH, lo, 32))?;
+                self.e(a64::subs_reg(W::X64, XZR, lo, SCRATCH))?;
+            } else {
+                self.e(a64::subs_reg(W::X64, XZR, hi, XZR))?;
+            }
+            self.e(a64::mov_reg(W::W32, lo, lo))?;
+        }
+        self.e(a64::cset(W::X64, ovf, Cond::Ne))?;
+        self.e(a64::mov_reg(W::X64, gpr(0), lo))?;
+        self.e(a64::mov_reg(W::X64, gpr(2), hi))?;
+        // T3 is `set_flags`' own: the flags from rax.
+        self.set_flags(size, gpr(0), ovf, Some(ovf))
+    }
+
+    /// BT, BTS, BTR, BTC (0F A3, AB, B3, BB with a register's bit offset,
+    /// a register operand only; 0F BA /4-/7 with an immediate's): CF the
+    /// bit, the other flags kept (the interpreter's).
+    fn bit_test(&mut self, insn: &Insn, size: u8, next: u64) -> Tr0 {
+        if size < 2 || (insn.op != 0xba && insn.mem.is_some()) {
+            // A register offset into memory reaches beyond the operand:
+            // the interpreter's.
+            return Err(Unsupported);
+        }
+        let kind = if insn.op == 0xba {
+            if insn.ext() < 4 {
+                return Err(Unsupported);
+            }
+            insn.ext() - 4
+        } else {
+            (insn.op >> 3) & 3
+        };
+        let bits = 8 * u32::from(size);
+        let dst = self.rm(insn, next)?;
+        let v = self.get(insn, dst, size, T1)?;
+        let (bit, cf) = (T3, T4);
+        if insn.op == 0xba {
+            self.a.mov_imm(bit, insn.imm & u64::from(bits - 1))?;
+        } else {
+            let m = a64::logical_imm(W::W32, u64::from(bits - 1)).ok_or(Unsupported)?;
+            self.e(a64::and_imm(W::W32, bit, gpr(insn.reg()), m))?;
+        }
+        self.e(a64::lsrv(W::X64, cf, v, bit))?;
+        self.e(a64::ubfx(W::X64, cf, cf, 0, 1))?;
+        if kind != 0 {
+            // The bit's mask, then the operand with it set, cleared or
+            // flipped.
+            self.e(a64::movz(W::X64, T2, 1, 0))?;
+            self.e(a64::lslv(W::X64, T2, T2, bit))?;
+            self.e(match kind {
+                1 => a64::orr_reg(W::X64, T2, v, T2),
+                2 => a64::bic_reg(W::X64, T2, v, T2),
+                _ => a64::eor_reg(W::X64, T2, v, T2),
+            })?;
+            self.put(insn, dst, size, T2)?;
+        }
+        // After the store: C as x86's, then CF alone.
+        self.normal()?;
+        self.e(a64::mrs_nzcv(T3))?;
+        self.e(a64::bfi(W::X64, T3, cf, 29, 1))?;
+        self.e(a64::msr_nzcv(T3))
+    }
+
+    /// BSF and BSR (and F3 0F BC/BD, the same in the profile): a zero
+    /// source sets ZF alone and leaves the destination as it is (not even
+    /// a 32-bit one's upper half cleared); else the bit's index, every
+    /// status flag clear (the interpreter's).
+    fn bit_scan(&mut self, insn: &Insn, size: u8, src: Loc, reverse: bool) -> Tr0 {
+        if size < 2 {
+            return Err(Unsupported);
+        }
+        let v = self.get(insn, src, size, T1)?;
+        // Both paths with C as x86's (after the load).
+        self.normal()?;
+        let zero = self.a.len();
+        self.e(0)?;
+        let w = width(size);
+        if reverse {
+            self.e(a64::clz(w, T2, v))?;
+            let top = if size == 8 { 63 } else { 31 };
+            self.e(a64::movz(W::X64, T3, top, 0))?;
+            self.e(a64::sub_reg(W::X64, T2, T3, T2))?;
+        } else {
+            self.e(a64::rbit(w, T2, v))?;
+            self.e(a64::clz(w, T2, T2))?;
+        }
+        self.put(insn, Loc::Reg(insn.reg()), size, T2)?;
+        // Every status flag clear: PF clear is an odd parity source.
+        self.e(a64::msr_nzcv(XZR))?;
+        self.e(a64::movz(W::X64, PF_SRC, 1, 0))?;
+        self.e(a64::movz(W::X64, AF_SRC, 1, 0))?;
+        let end = self.a.len();
+        self.e(0)?;
+        let z = self.a.len();
+        self.a.patch(zero, a64::cbz(w, v, (z - zero) as i32));
+        self.e(a64::mrs_nzcv(T3))?;
+        let zf = a64::logical_imm(W::X64, regs::Z).ok_or(Unsupported)?;
+        self.e(a64::orr_imm(W::X64, T3, T3, zf))?;
+        self.e(a64::msr_nzcv(T3))?;
+        let done = self.a.len();
+        self.a.patch(end, a64::b((done - end) as i32));
+        Ok(())
     }
 
     /// XCHG of register `b` (x86 number) with `a`.

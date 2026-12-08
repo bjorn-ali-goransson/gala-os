@@ -1644,8 +1644,11 @@ Pitfalls:
   `arm_x64_interp_<name>` with `x64jit=off`. What a run did is
   the per-process `x64jit:` line (instructions in translated code and in
   the interpreter, blocks, faults, unaligned accesses, blocks dropped by
-  cause, pages left to the interpreter, cache reused) and the ledger's
-  `x64jit <opcode> interpreted` rows (what to translate next, by hits).
+  cause, pages left to the interpreter, cache reused), its second line
+  `run most in the interpreter` (the opcodes left to the interpreter,
+  counted each time one runs: what to translate next) and the ledger's
+  `x64jit <opcode> interpreted` rows (where: one row per block that
+  stops there, counted at translation, not per run).
   To tell a JIT bug from a program's, run the same twin with
   `x64jit=off` (`arm_x64_interp_<name>`): the interpreter is the
   reference.
@@ -1684,6 +1687,10 @@ Pitfalls:
   interpreter's.
 - A branch patched after a flag fix-up: take its index after the
   fix-up is emitted, not before.
+- An instruction that keeps some flags (a rotation, BT, a shift by a
+  CL that may be 0) makes C x86's (`normal`) after its store, and
+  nothing it still needs may sit in x17 then: without FEAT_FlagM the
+  flip is MRS/EOR/MSR through x17 (the random programs run both).
 - `jit::is_call_frame` tells a JIT exit by where its frame is (below
   the caller's registers, not at the kernel stack's top): anything that
   returns to EL0 must keep SP_EL1 at the stack's top except
