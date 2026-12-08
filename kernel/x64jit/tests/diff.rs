@@ -1,0 +1,914 @@
+//! The translator against the interpreter and the processor (ARCHITECTURE
+//! "The x64 JIT on ARM64"): translated code runs on the AArch64
+//! simulator (`sim`) inside a harness that does what the kernel does at
+//! each exit (the next block, the interpreter for an instruction left to
+//! it or an unaligned ordered access, a fault mapped back through the
+//! block's points), and its results must be the interpreter's
+//! (`x64emu`), exactly: registers, RFLAGS, memory and how it stopped.
+//!
+//! - `native`: each translated instruction form, run natively on the
+//!   x86-64 host (inline assembly on rax, rcx, rdx and RFLAGS, as
+//!   x64emu's tests/native.rs), interpreted and translated, from the
+//!   same random registers and flags (x86-64 hosts only).
+//! - `random_programs`: random instruction streams (the translated forms
+//!   and others the interpreter takes over) over memory with pointers
+//!   into it, read-only and missing pages, from random states, with
+//!   random block lengths: translated = interpreted, faults included.
+//!
+//! The `asm!` blocks are the one `unsafe` here, as in x64emu's oracle
+//! (ARCHITECTURE "Safety boundary").
+
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
+mod sim;
+
+use std::collections::{BTreeMap, HashMap};
+
+use sim::{MemErr, Sim, SimMem, Stop};
+use x64emu::flags::{AF, CF, DF, OF, PF, SF, STATUS, TF, ZF};
+use x64emu::{Bus, Cpu, Exit, MemFault};
+use x64jit::regs::{self, FlagState, exit};
+use x64jit::translate::{self, Code, Options, Point, Refused};
+
+const PAGE: u64 = 0x1000;
+
+#[derive(Clone)]
+struct Page {
+    bytes: Box<[u8; 4096]>,
+    write: bool,
+    exec: bool,
+}
+
+/// The guest's memory: pages with their permissions.
+#[derive(Clone, Default)]
+struct Guest {
+    pages: BTreeMap<u64, Page>,
+}
+
+impl Guest {
+    fn map(&mut self, at: u64, pages: u64, write: bool, exec: bool) {
+        for k in 0..pages {
+            self.pages.insert(at + k * PAGE, Page { bytes: Box::new([0; 4096]), write, exec });
+        }
+    }
+
+    fn poke(&mut self, at: u64, data: &[u8]) {
+        for (k, &b) in data.iter().enumerate() {
+            let a = at + k as u64;
+            self.pages.get_mut(&(a & !(PAGE - 1))).expect("mapped").bytes[(a % PAGE) as usize] = b;
+        }
+    }
+
+    /// Every page's bytes are the same.
+    fn same(&self, other: &Guest) -> Option<u64> {
+        for (at, p) in &self.pages {
+            if other.pages.get(at).map(|q| q.bytes[..] != p.bytes[..]).unwrap_or(true) {
+                return Some(*at);
+            }
+        }
+        None
+    }
+
+    /// The page of `addr` if `access` is allowed: Err(present).
+    fn page(&mut self, addr: u64, write: bool, exec: bool) -> Result<&mut Page, bool> {
+        match self.pages.get_mut(&(addr & !(PAGE - 1))) {
+            None => Err(false),
+            Some(p) if (write && !p.write) || (exec && !p.exec) => Err(true),
+            Some(p) => Ok(p),
+        }
+    }
+}
+
+impl Bus for Guest {
+    fn load(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), MemFault> {
+        for (k, out) in buf.iter_mut().enumerate() {
+            let a = addr.wrapping_add(k as u64);
+            match self.page(a, false, false) {
+                Ok(p) => *out = p.bytes[(a % PAGE) as usize],
+                Err(present) => {
+                    return Err(MemFault { addr: a, present, write: false, fetch: false });
+                }
+            }
+        }
+        Ok(())
+    }
+    fn store(&mut self, addr: u64, data: &[u8]) -> Result<(), MemFault> {
+        for k in 0..data.len() {
+            let a = addr.wrapping_add(k as u64);
+            if let Err(present) = self.page(a, true, false) {
+                return Err(MemFault { addr: a, present, write: true, fetch: false });
+            }
+        }
+        for (k, &b) in data.iter().enumerate() {
+            let a = addr.wrapping_add(k as u64);
+            self.page(a, true, false).expect("checked").bytes[(a % PAGE) as usize] = b;
+        }
+        Ok(())
+    }
+    fn fetch(&mut self, addr: u64, buf: &mut [u8]) -> (usize, Option<MemFault>) {
+        let n = buf.len();
+        for (k, out) in buf.iter_mut().enumerate() {
+            let a = addr.wrapping_add(k as u64);
+            match self.page(a, false, true) {
+                Ok(p) => *out = p.bytes[(a % PAGE) as usize],
+                Err(present) => {
+                    return (k, Some(MemFault { addr: a, present, write: false, fetch: true }));
+                }
+            }
+        }
+        (n, None)
+    }
+    fn cmpxchg(
+        &mut self,
+        addr: u64,
+        size: u8,
+        expected: u128,
+        new: u128,
+    ) -> Result<u128, MemFault> {
+        let n = usize::from(size);
+        // Every page writable first, as the kernel's bus checks them.
+        for k in 0..n {
+            let a = addr.wrapping_add(k as u64);
+            if let Err(present) = self.page(a, true, false) {
+                return Err(MemFault { addr: a, present, write: true, fetch: false });
+            }
+        }
+        let mut b = [0u8; 16];
+        Bus::load(self, addr, &mut b[..n])?;
+        let old = u128::from_le_bytes(b);
+        if old == expected {
+            Bus::store(self, addr, &new.to_le_bytes()[..n])?;
+        }
+        Ok(old)
+    }
+    fn rdtsc(&mut self) -> u64 {
+        0x1234
+    }
+}
+
+impl SimMem for Guest {
+    fn load(&mut self, addr: u64, size: usize) -> Result<u64, MemErr> {
+        let mut b = [0u8; 8];
+        Bus::load(self, addr, &mut b[..size])
+            .map_err(|f| if f.present { MemErr::Denied } else { MemErr::NotPresent })?;
+        Ok(u64::from_le_bytes(b))
+    }
+    fn store(&mut self, addr: u64, size: usize, value: u64) -> Result<(), MemErr> {
+        Bus::store(self, addr, &value.to_le_bytes()[..size])
+            .map_err(|f| if f.present { MemErr::Denied } else { MemErr::NotPresent })
+    }
+}
+
+impl Code for Guest {
+    fn fetch(&mut self, rip: u64, buf: &mut [u8; 15]) -> usize {
+        Bus::fetch(self, rip, buf).0
+    }
+}
+
+/// An x64 thread's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct State {
+    gpr: [u64; 16],
+    rip: u64,
+    rflags: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    Exit(Exit),
+    Budget,
+}
+
+const GS_BASE: u64 = 0x2000_0800;
+
+fn cpu_of(s: &State) -> Cpu {
+    let mut cpu = Cpu { gs_base: GS_BASE, ..Cpu::default() };
+    cpu.gpr = s.gpr;
+    cpu.rip = s.rip;
+    cpu.set_rflags(s.rflags);
+    cpu
+}
+
+fn state_of(cpu: &Cpu) -> State {
+    State { gpr: cpu.gpr, rip: cpu.rip, rflags: cpu.rflags() }
+}
+
+/// The interpreter alone.
+fn interpret(s: &State, guest: &mut Guest, budget: u64) -> (State, End) {
+    let mut cpu = cpu_of(s);
+    let e = x64emu::run(&mut cpu, guest, budget);
+    (state_of(&cpu), if e == Exit::Budget { End::Budget } else { End::Exit(e) })
+}
+
+/// What the harness counted.
+#[derive(Default, Debug)]
+struct Counts {
+    blocks: u64,
+    /// Guest instructions translated, and the host words they took
+    /// (block exits included): the static expansion.
+    translated: u64,
+    words: u64,
+    interpreted: u64,
+    faults: u64,
+    aligns: u64,
+}
+
+const HOST: u64 = 0x7000_0000_0000;
+
+struct Translated {
+    words: Vec<u32>,
+    points: Vec<Point>,
+    insns: u32,
+}
+
+/// Translated code on the simulator, with what the kernel does at its
+/// exits; the interpreter for what is left to it.
+fn jit(
+    s: &State,
+    guest: &mut Guest,
+    opt: Options,
+    budget: u64,
+    counts: &mut Counts,
+) -> (State, End) {
+    let mut cache: HashMap<u64, Translated> = HashMap::new();
+    let mut st = *s;
+    let mut retired = 0;
+    loop {
+        if retired >= budget {
+            return (st, End::Budget);
+        }
+        // TF set: the interpreter traps after each instruction.
+        if st.rflags & TF != 0 {
+            let (n, e) = interpret(&st, guest, 1);
+            st = n;
+            retired += 1;
+            counts.interpreted += 1;
+            if let End::Exit(e) = e {
+                return (st, End::Exit(e));
+            }
+            continue;
+        }
+        #[allow(clippy::map_entry)] // the interpreter may run instead of an insert
+        if !cache.contains_key(&st.rip) {
+            let mut words = vec![0u32; 4096];
+            let mut points = vec![Point::default(); 64];
+            match translate::translate(guest, st.rip, &mut words, &mut points, opt) {
+                Ok(b) => {
+                    words.truncate(b.words);
+                    points.truncate(b.insns as usize);
+                    counts.translated += u64::from(b.insns);
+                    counts.words += b.words as u64;
+                    cache.insert(st.rip, Translated { words, points, insns: b.insns });
+                }
+                Err(Refused::Interpret(_) | Refused::Fetch) => {
+                    let (n, e) = interpret(&st, guest, 1);
+                    st = n;
+                    retired += 1;
+                    counts.interpreted += 1;
+                    if let End::Exit(e) = e {
+                        return (st, End::Exit(e));
+                    }
+                    continue;
+                }
+                Err(Refused::NoRoom) => panic!("no room for one instruction at {:#x}", st.rip),
+            }
+        }
+        let block = &cache[&st.rip];
+        counts.blocks += 1;
+        let mut sim = Sim::default();
+        sim.x[..16].copy_from_slice(&st.gpr);
+        // Garbage in the temporaries: nothing may depend on them.
+        for r in 22..31 {
+            sim.x[r] = 0xdead_beef_0000_0000 | r as u64;
+        }
+        sim.x[16] = 0x5151;
+        sim.x[17] = 0x7171;
+        sim.x[18] = GS_BASE;
+        let f = regs::from_rflags(st.rflags);
+        (sim.nzcv, sim.x[19], sim.x[20], sim.x[21]) = (f.nzcv, f.other, f.af_src, f.pf_src);
+        sim.pc = HOST;
+        let stop = sim.run(&block.words, HOST, guest, 100_000);
+        st.gpr.copy_from_slice(&sim.x[..16]);
+        let flags = |inverted| {
+            regs::to_rflags(
+                &FlagState {
+                    nzcv: sim.nzcv,
+                    other: sim.x[19],
+                    af_src: sim.x[20],
+                    pf_src: sim.x[21],
+                },
+                inverted,
+            )
+        };
+        let point = |pc: u64| {
+            let off = ((pc - HOST) / 4) as u32;
+            *translate::locate(&block.points, off).expect("a fault inside a guest instruction")
+        };
+        match stop {
+            Stop::Svc(exit::NEXT) => {
+                retired += u64::from(block.insns);
+                st.rip = sim.x[16];
+                st.rflags = flags(false);
+            }
+            Stop::Svc(exit::INTERP) => {
+                retired += u64::from(block.insns);
+                st.rip = sim.x[16];
+                st.rflags = flags(false);
+                let (n, e) = interpret(&st, guest, 1);
+                st = n;
+                counts.interpreted += 1;
+                if let End::Exit(e) = e {
+                    return (st, End::Exit(e));
+                }
+            }
+            Stop::Svc(exit::SYSCALL) => {
+                st.rip = sim.x[16];
+                st.rflags = flags(false);
+                st.gpr[1] = st.rip;
+                st.gpr[11] = st.rflags;
+                return (st, End::Exit(Exit::Syscall));
+            }
+            Stop::Svc(exit::EXC) => {
+                st.rip = sim.x[16];
+                st.rflags = flags(false);
+                return (
+                    st,
+                    End::Exit(Exit::Exception { vector: sim.x[17] as u8, error: 0, cr2: None }),
+                );
+            }
+            Stop::Fault { pc, addr, write, present } => {
+                counts.faults += 1;
+                let p = point(pc);
+                st.rip = s_rip(&cache, &st, p);
+                st.rflags = flags(p.inverted);
+                let error = u64::from(present) | u64::from(write) << 1 | 4;
+                return (st, End::Exit(Exit::Exception { vector: 14, error, cr2: Some(addr) }));
+            }
+            Stop::Align { pc, .. } => {
+                counts.aligns += 1;
+                let p = point(pc);
+                st.rip = s_rip(&cache, &st, p);
+                st.rflags = flags(p.inverted);
+                let (n, e) = interpret(&st, guest, 1);
+                st = n;
+                retired += 1;
+                counts.interpreted += 1;
+                if let End::Exit(e) = e {
+                    return (st, End::Exit(e));
+                }
+            }
+            other => panic!(
+                "simulator stopped: {other:x?} in the block at {:#x}: {:08x?}",
+                st.rip, block.words
+            ),
+        }
+    }
+}
+
+/// The guest rip of a point of the block the state is at.
+fn s_rip(_cache: &HashMap<u64, Translated>, st: &State, p: Point) -> u64 {
+    st.rip + u64::from(p.guest)
+}
+
+// ---- random numbers -------------------------------------------------------
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        // xorshift64*.
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+    /// A value drawn towards the edges of the sizes.
+    fn operand(&mut self) -> u64 {
+        match self.below(8) {
+            0 => 0,
+            1 => u64::MAX,
+            2 => [0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff]
+                [self.below(9) as usize],
+            3 => 0x8000_0000_0000_0000 | self.below(4),
+            4 => 0x7fff_ffff_ffff_ffff - self.below(4),
+            5 => self.below(0x200),
+            _ => self.next(),
+        }
+    }
+    fn status(&mut self) -> u64 {
+        let mut f = 0x202;
+        for flag in [CF, PF, AF, ZF, SF, OF] {
+            if self.below(2) == 1 {
+                f |= flag;
+            }
+        }
+        f
+    }
+}
+
+// ---- the native cases -------------------------------------------------------
+
+/// Which flags a case defines (the SDM leaves AF undefined after a
+/// logical operation; the processor is compared on the others).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Arith,
+    Logic,
+    Exact,
+}
+
+struct Case {
+    text: &'static str,
+    kind: Kind,
+    bytes: &'static [u8],
+    #[cfg(target_arch = "x86_64")]
+    native: fn(&mut [u64; 3], &mut u64),
+}
+
+macro_rules! case {
+    ($text:literal, $kind:expr, [$($b:expr),*]) => {
+        Case {
+            text: $text,
+            kind: $kind,
+            bytes: &[$($b),*],
+            #[cfg(target_arch = "x86_64")]
+            native: {
+                fn f(r: &mut [u64; 3], flags: &mut u64) {
+                    // SAFETY: the instruction reads and writes only rax,
+                    // rcx, rdx and RFLAGS (all operands of the block); the
+                    // flags pushed and popped around it are the status
+                    // flags and IF (no TF, no AC, DF clear) and the stack
+                    // is the block's own (no `nostack`).
+                    unsafe {
+                        core::arch::asm!(
+                            "push {f}", "popfq", $text, "pushfq", "pop {f}",
+                            f = inout(reg) *flags,
+                            inout("rax") r[0], inout("rcx") r[1], inout("rdx") r[2],
+                        );
+                    }
+                }
+                f
+            },
+        }
+    };
+}
+
+#[rustfmt::skip]
+static CASES: &[Case] = &[
+    case!("add rax, rcx", Kind::Arith, [0x48, 0x01, 0xc8]),
+    case!("add eax, ecx", Kind::Arith, [0x01, 0xc8]),
+    case!("add cx, dx", Kind::Arith, [0x66, 0x01, 0xd1]),
+    case!("add al, cl", Kind::Arith, [0x00, 0xc8]),
+    case!("add ah, dl", Kind::Arith, [0x00, 0xd4]),
+    case!("add dh, cl", Kind::Arith, [0x00, 0xce]),
+    case!("sub rax, rcx", Kind::Arith, [0x48, 0x29, 0xc8]),
+    case!("sub eax, ecx", Kind::Arith, [0x29, 0xc8]),
+    case!("sub cx, dx", Kind::Arith, [0x66, 0x29, 0xd1]),
+    case!("sub al, cl", Kind::Arith, [0x28, 0xc8]),
+    case!("sub ah, dl", Kind::Arith, [0x28, 0xd4]),
+    case!("sub dh, cl", Kind::Arith, [0x28, 0xce]),
+    case!("adc rax, rcx", Kind::Arith, [0x48, 0x11, 0xc8]),
+    case!("adc eax, ecx", Kind::Arith, [0x11, 0xc8]),
+    case!("adc cx, dx", Kind::Arith, [0x66, 0x11, 0xd1]),
+    case!("adc al, cl", Kind::Arith, [0x10, 0xc8]),
+    case!("adc ah, dl", Kind::Arith, [0x10, 0xd4]),
+    case!("adc dh, cl", Kind::Arith, [0x10, 0xce]),
+    case!("sbb rax, rcx", Kind::Arith, [0x48, 0x19, 0xc8]),
+    case!("sbb eax, ecx", Kind::Arith, [0x19, 0xc8]),
+    case!("sbb cx, dx", Kind::Arith, [0x66, 0x19, 0xd1]),
+    case!("sbb al, cl", Kind::Arith, [0x18, 0xc8]),
+    case!("sbb ah, dl", Kind::Arith, [0x18, 0xd4]),
+    case!("sbb dh, cl", Kind::Arith, [0x18, 0xce]),
+    case!("and rax, rcx", Kind::Logic, [0x48, 0x21, 0xc8]),
+    case!("and eax, ecx", Kind::Logic, [0x21, 0xc8]),
+    case!("and cx, dx", Kind::Logic, [0x66, 0x21, 0xd1]),
+    case!("and al, cl", Kind::Logic, [0x20, 0xc8]),
+    case!("and ah, dl", Kind::Logic, [0x20, 0xd4]),
+    case!("and dh, cl", Kind::Logic, [0x20, 0xce]),
+    case!("or rax, rcx", Kind::Logic, [0x48, 0x09, 0xc8]),
+    case!("or eax, ecx", Kind::Logic, [0x09, 0xc8]),
+    case!("or cx, dx", Kind::Logic, [0x66, 0x09, 0xd1]),
+    case!("or al, cl", Kind::Logic, [0x08, 0xc8]),
+    case!("or ah, dl", Kind::Logic, [0x08, 0xd4]),
+    case!("or dh, cl", Kind::Logic, [0x08, 0xce]),
+    case!("xor rax, rcx", Kind::Logic, [0x48, 0x31, 0xc8]),
+    case!("xor eax, ecx", Kind::Logic, [0x31, 0xc8]),
+    case!("xor cx, dx", Kind::Logic, [0x66, 0x31, 0xd1]),
+    case!("xor al, cl", Kind::Logic, [0x30, 0xc8]),
+    case!("xor ah, dl", Kind::Logic, [0x30, 0xd4]),
+    case!("xor dh, cl", Kind::Logic, [0x30, 0xce]),
+    case!("cmp rax, rcx", Kind::Arith, [0x48, 0x39, 0xc8]),
+    case!("cmp eax, ecx", Kind::Arith, [0x39, 0xc8]),
+    case!("cmp cx, dx", Kind::Arith, [0x66, 0x39, 0xd1]),
+    case!("cmp al, cl", Kind::Arith, [0x38, 0xc8]),
+    case!("cmp ah, dl", Kind::Arith, [0x38, 0xd4]),
+    case!("cmp dh, cl", Kind::Arith, [0x38, 0xce]),
+    case!("test rax, rcx", Kind::Logic, [0x48, 0x85, 0xc8]),
+    case!("test eax, ecx", Kind::Logic, [0x85, 0xc8]),
+    case!("test cx, dx", Kind::Logic, [0x66, 0x85, 0xd1]),
+    case!("test al, cl", Kind::Logic, [0x84, 0xc8]),
+    case!("test ah, dl", Kind::Logic, [0x84, 0xd4]),
+    case!("test dh, cl", Kind::Logic, [0x84, 0xce]),
+    case!("add rax, 0x7f", Kind::Arith, [0x48, 0x83, 0xc0, 0x7f]),
+    case!("add ecx, -16", Kind::Arith, [0x83, 0xc1, 0xf0]),
+    case!("add eax, 0x12345678", Kind::Arith, [0x05, 0x78, 0x56, 0x34, 0x12]),
+    case!("add rdx, -1", Kind::Arith, [0x48, 0x83, 0xc2, 0xff]),
+    case!("add al, 0x80", Kind::Arith, [0x04, 0x80]),
+    case!("add cx, 0x1234", Kind::Arith, [0x66, 0x81, 0xc1, 0x34, 0x12]),
+    case!("add dl, 3", Kind::Arith, [0x80, 0xc2, 0x03]),
+    case!("sub rax, 0x7f", Kind::Arith, [0x48, 0x83, 0xe8, 0x7f]),
+    case!("sub ecx, -16", Kind::Arith, [0x83, 0xe9, 0xf0]),
+    case!("sub eax, 0x12345678", Kind::Arith, [0x2d, 0x78, 0x56, 0x34, 0x12]),
+    case!("sub rdx, -1", Kind::Arith, [0x48, 0x83, 0xea, 0xff]),
+    case!("sub al, 0x80", Kind::Arith, [0x2c, 0x80]),
+    case!("sub cx, 0x1234", Kind::Arith, [0x66, 0x81, 0xe9, 0x34, 0x12]),
+    case!("sub dl, 3", Kind::Arith, [0x80, 0xea, 0x03]),
+    case!("adc rax, 0x7f", Kind::Arith, [0x48, 0x83, 0xd0, 0x7f]),
+    case!("adc ecx, -16", Kind::Arith, [0x83, 0xd1, 0xf0]),
+    case!("adc eax, 0x12345678", Kind::Arith, [0x15, 0x78, 0x56, 0x34, 0x12]),
+    case!("adc rdx, -1", Kind::Arith, [0x48, 0x83, 0xd2, 0xff]),
+    case!("adc al, 0x80", Kind::Arith, [0x14, 0x80]),
+    case!("adc cx, 0x1234", Kind::Arith, [0x66, 0x81, 0xd1, 0x34, 0x12]),
+    case!("adc dl, 3", Kind::Arith, [0x80, 0xd2, 0x03]),
+    case!("sbb rax, 0x7f", Kind::Arith, [0x48, 0x83, 0xd8, 0x7f]),
+    case!("sbb ecx, -16", Kind::Arith, [0x83, 0xd9, 0xf0]),
+    case!("sbb eax, 0x12345678", Kind::Arith, [0x1d, 0x78, 0x56, 0x34, 0x12]),
+    case!("sbb rdx, -1", Kind::Arith, [0x48, 0x83, 0xda, 0xff]),
+    case!("sbb al, 0x80", Kind::Arith, [0x1c, 0x80]),
+    case!("sbb cx, 0x1234", Kind::Arith, [0x66, 0x81, 0xd9, 0x34, 0x12]),
+    case!("sbb dl, 3", Kind::Arith, [0x80, 0xda, 0x03]),
+    case!("and rax, 0x7f", Kind::Logic, [0x48, 0x83, 0xe0, 0x7f]),
+    case!("and ecx, -16", Kind::Logic, [0x83, 0xe1, 0xf0]),
+    case!("and eax, 0x12345678", Kind::Logic, [0x25, 0x78, 0x56, 0x34, 0x12]),
+    case!("and rdx, -1", Kind::Logic, [0x48, 0x83, 0xe2, 0xff]),
+    case!("and al, 0x80", Kind::Logic, [0x24, 0x80]),
+    case!("and cx, 0x1234", Kind::Logic, [0x66, 0x81, 0xe1, 0x34, 0x12]),
+    case!("and dl, 3", Kind::Logic, [0x80, 0xe2, 0x03]),
+    case!("or rax, 0x7f", Kind::Logic, [0x48, 0x83, 0xc8, 0x7f]),
+    case!("or ecx, -16", Kind::Logic, [0x83, 0xc9, 0xf0]),
+    case!("or eax, 0x12345678", Kind::Logic, [0x0d, 0x78, 0x56, 0x34, 0x12]),
+    case!("or rdx, -1", Kind::Logic, [0x48, 0x83, 0xca, 0xff]),
+    case!("or al, 0x80", Kind::Logic, [0x0c, 0x80]),
+    case!("or cx, 0x1234", Kind::Logic, [0x66, 0x81, 0xc9, 0x34, 0x12]),
+    case!("or dl, 3", Kind::Logic, [0x80, 0xca, 0x03]),
+    case!("xor rax, 0x7f", Kind::Logic, [0x48, 0x83, 0xf0, 0x7f]),
+    case!("xor ecx, -16", Kind::Logic, [0x83, 0xf1, 0xf0]),
+    case!("xor eax, 0x12345678", Kind::Logic, [0x35, 0x78, 0x56, 0x34, 0x12]),
+    case!("xor rdx, -1", Kind::Logic, [0x48, 0x83, 0xf2, 0xff]),
+    case!("xor al, 0x80", Kind::Logic, [0x34, 0x80]),
+    case!("xor cx, 0x1234", Kind::Logic, [0x66, 0x81, 0xf1, 0x34, 0x12]),
+    case!("xor dl, 3", Kind::Logic, [0x80, 0xf2, 0x03]),
+    case!("cmp rax, 0x7f", Kind::Arith, [0x48, 0x83, 0xf8, 0x7f]),
+    case!("cmp ecx, -16", Kind::Arith, [0x83, 0xf9, 0xf0]),
+    case!("cmp eax, 0x12345678", Kind::Arith, [0x3d, 0x78, 0x56, 0x34, 0x12]),
+    case!("cmp rdx, -1", Kind::Arith, [0x48, 0x83, 0xfa, 0xff]),
+    case!("cmp al, 0x80", Kind::Arith, [0x3c, 0x80]),
+    case!("cmp cx, 0x1234", Kind::Arith, [0x66, 0x81, 0xf9, 0x34, 0x12]),
+    case!("cmp dl, 3", Kind::Arith, [0x80, 0xfa, 0x03]),
+    case!("test rcx, 0x100", Kind::Logic, [0x48, 0xf7, 0xc1, 0x00, 0x01, 0x00, 0x00]),
+    case!("test eax, 0x80000000", Kind::Logic, [0xa9, 0x00, 0x00, 0x00, 0x80]),
+    case!("test al, 1", Kind::Logic, [0xa8, 0x01]),
+    case!("test dh, 0x40", Kind::Logic, [0xf6, 0xc6, 0x40]),
+    case!("inc rax", Kind::Arith, [0x48, 0xff, 0xc0]),
+    case!("inc ecx", Kind::Arith, [0xff, 0xc1]),
+    case!("inc dx", Kind::Arith, [0x66, 0xff, 0xc2]),
+    case!("inc al", Kind::Arith, [0xfe, 0xc0]),
+    case!("inc ch", Kind::Arith, [0xfe, 0xc5]),
+    case!("dec rax", Kind::Arith, [0x48, 0xff, 0xc8]),
+    case!("dec ecx", Kind::Arith, [0xff, 0xc9]),
+    case!("dec dx", Kind::Arith, [0x66, 0xff, 0xca]),
+    case!("dec al", Kind::Arith, [0xfe, 0xc8]),
+    case!("dec ch", Kind::Arith, [0xfe, 0xcd]),
+    case!("neg rax", Kind::Arith, [0x48, 0xf7, 0xd8]),
+    case!("neg ecx", Kind::Arith, [0xf7, 0xd9]),
+    case!("neg dx", Kind::Arith, [0x66, 0xf7, 0xda]),
+    case!("neg al", Kind::Arith, [0xf6, 0xd8]),
+    case!("neg ch", Kind::Arith, [0xf6, 0xdd]),
+    case!("not rax", Kind::Exact, [0x48, 0xf7, 0xd0]),
+    case!("not ecx", Kind::Exact, [0xf7, 0xd1]),
+    case!("not dx", Kind::Exact, [0x66, 0xf7, 0xd2]),
+    case!("not al", Kind::Exact, [0xf6, 0xd0]),
+    case!("not ch", Kind::Exact, [0xf6, 0xd5]),
+    case!("mov rax, rcx", Kind::Exact, [0x48, 0x89, 0xc8]),
+    case!("mov eax, ecx", Kind::Exact, [0x89, 0xc8]),
+    case!("mov ax, cx", Kind::Exact, [0x66, 0x89, 0xc8]),
+    case!("mov al, ch", Kind::Exact, [0x88, 0xe8]),
+    case!("mov ah, dl", Kind::Exact, [0x88, 0xd4]),
+    case!("movzx eax, cl", Kind::Exact, [0x0f, 0xb6, 0xc1]),
+    case!("movzx rax, cx", Kind::Exact, [0x48, 0x0f, 0xb7, 0xc1]),
+    case!("movzx ecx, dh", Kind::Exact, [0x0f, 0xb6, 0xce]),
+    case!("movsx rcx, dl", Kind::Exact, [0x48, 0x0f, 0xbe, 0xca]),
+    case!("movsx eax, cx", Kind::Exact, [0x0f, 0xbf, 0xc1]),
+    case!("movsx ax, ch", Kind::Exact, [0x66, 0x0f, 0xbe, 0xc5]),
+    case!("movsxd rdx, eax", Kind::Exact, [0x48, 0x63, 0xd0]),
+    case!("mov eax, 0x87654321", Kind::Exact, [0xb8, 0x21, 0x43, 0x65, 0x87]),
+    case!("mov rax, 0x123456789abcdef0", Kind::Exact, [0x48, 0xb8, 0xf0, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34, 0x12]),
+    case!("mov rcx, -2", Kind::Exact, [0x48, 0xc7, 0xc1, 0xfe, 0xff, 0xff, 0xff]),
+    case!("mov cl, 0x7f", Kind::Exact, [0xb1, 0x7f]),
+    case!("mov dh, 0x80", Kind::Exact, [0xb6, 0x80]),
+    case!("mov dx, 0xfedc", Kind::Exact, [0x66, 0xba, 0xdc, 0xfe]),
+    case!("lea rax, [rcx+rdx*4+8]", Kind::Exact, [0x48, 0x8d, 0x44, 0x91, 0x08]),
+    case!("lea eax, [rcx+rdx-0x1000]", Kind::Exact, [0x8d, 0x84, 0x11, 0x00, 0xf0, 0xff, 0xff]),
+    case!("lea rdx, [rax*8]", Kind::Exact, [0x48, 0x8d, 0x14, 0xc5, 0x00, 0x00, 0x00, 0x00]),
+    case!("lea cx, [rax+rdx*2+0x7fff]", Kind::Exact, [0x66, 0x8d, 0x8c, 0x50, 0xff, 0x7f, 0x00, 0x00]),
+    case!("xchg rax, rcx", Kind::Exact, [0x48, 0x91]),
+    case!("xchg ecx, edx", Kind::Exact, [0x87, 0xca]),
+    case!("xchg al, dl", Kind::Exact, [0x86, 0xc2]),
+    case!("xchg ah, cl", Kind::Exact, [0x86, 0xe1]),
+    case!("xchg cx, ax", Kind::Exact, [0x66, 0x91]),
+    case!("xchg edx, edx", Kind::Exact, [0x87, 0xd2]),
+    case!("bswap rax", Kind::Exact, [0x48, 0x0f, 0xc8]),
+    case!("bswap ecx", Kind::Exact, [0x0f, 0xc9]),
+    case!("cdqe", Kind::Exact, [0x48, 0x98]),
+    case!("cqo", Kind::Exact, [0x48, 0x99]),
+    case!("cdq", Kind::Exact, [0x99]),
+    case!("cwde", Kind::Exact, [0x98]),
+    case!("nop", Kind::Exact, [0x90]),
+    case!("cmovo rax, rcx", Kind::Exact, [0x48, 0x0f, 0x40, 0xc1]),
+    case!("cmovo edx, eax", Kind::Exact, [0x0f, 0x40, 0xd0]),
+    case!("seto al", Kind::Exact, [0x0f, 0x90, 0xc0]),
+    case!("seto ch", Kind::Exact, [0x0f, 0x90, 0xc5]),
+    case!("cmovno rax, rcx", Kind::Exact, [0x48, 0x0f, 0x41, 0xc1]),
+    case!("cmovno edx, eax", Kind::Exact, [0x0f, 0x41, 0xd0]),
+    case!("setno al", Kind::Exact, [0x0f, 0x91, 0xc0]),
+    case!("setno ch", Kind::Exact, [0x0f, 0x91, 0xc5]),
+    case!("cmovb rax, rcx", Kind::Exact, [0x48, 0x0f, 0x42, 0xc1]),
+    case!("cmovb edx, eax", Kind::Exact, [0x0f, 0x42, 0xd0]),
+    case!("setb al", Kind::Exact, [0x0f, 0x92, 0xc0]),
+    case!("setb ch", Kind::Exact, [0x0f, 0x92, 0xc5]),
+    case!("cmovae rax, rcx", Kind::Exact, [0x48, 0x0f, 0x43, 0xc1]),
+    case!("cmovae edx, eax", Kind::Exact, [0x0f, 0x43, 0xd0]),
+    case!("setae al", Kind::Exact, [0x0f, 0x93, 0xc0]),
+    case!("setae ch", Kind::Exact, [0x0f, 0x93, 0xc5]),
+    case!("cmove rax, rcx", Kind::Exact, [0x48, 0x0f, 0x44, 0xc1]),
+    case!("cmove edx, eax", Kind::Exact, [0x0f, 0x44, 0xd0]),
+    case!("sete al", Kind::Exact, [0x0f, 0x94, 0xc0]),
+    case!("sete ch", Kind::Exact, [0x0f, 0x94, 0xc5]),
+    case!("cmovne rax, rcx", Kind::Exact, [0x48, 0x0f, 0x45, 0xc1]),
+    case!("cmovne edx, eax", Kind::Exact, [0x0f, 0x45, 0xd0]),
+    case!("setne al", Kind::Exact, [0x0f, 0x95, 0xc0]),
+    case!("setne ch", Kind::Exact, [0x0f, 0x95, 0xc5]),
+    case!("cmovbe rax, rcx", Kind::Exact, [0x48, 0x0f, 0x46, 0xc1]),
+    case!("cmovbe edx, eax", Kind::Exact, [0x0f, 0x46, 0xd0]),
+    case!("setbe al", Kind::Exact, [0x0f, 0x96, 0xc0]),
+    case!("setbe ch", Kind::Exact, [0x0f, 0x96, 0xc5]),
+    case!("cmova rax, rcx", Kind::Exact, [0x48, 0x0f, 0x47, 0xc1]),
+    case!("cmova edx, eax", Kind::Exact, [0x0f, 0x47, 0xd0]),
+    case!("seta al", Kind::Exact, [0x0f, 0x97, 0xc0]),
+    case!("seta ch", Kind::Exact, [0x0f, 0x97, 0xc5]),
+    case!("cmovs rax, rcx", Kind::Exact, [0x48, 0x0f, 0x48, 0xc1]),
+    case!("cmovs edx, eax", Kind::Exact, [0x0f, 0x48, 0xd0]),
+    case!("sets al", Kind::Exact, [0x0f, 0x98, 0xc0]),
+    case!("sets ch", Kind::Exact, [0x0f, 0x98, 0xc5]),
+    case!("cmovns rax, rcx", Kind::Exact, [0x48, 0x0f, 0x49, 0xc1]),
+    case!("cmovns edx, eax", Kind::Exact, [0x0f, 0x49, 0xd0]),
+    case!("setns al", Kind::Exact, [0x0f, 0x99, 0xc0]),
+    case!("setns ch", Kind::Exact, [0x0f, 0x99, 0xc5]),
+    case!("cmovp rax, rcx", Kind::Exact, [0x48, 0x0f, 0x4a, 0xc1]),
+    case!("cmovp edx, eax", Kind::Exact, [0x0f, 0x4a, 0xd0]),
+    case!("setp al", Kind::Exact, [0x0f, 0x9a, 0xc0]),
+    case!("setp ch", Kind::Exact, [0x0f, 0x9a, 0xc5]),
+    case!("cmovnp rax, rcx", Kind::Exact, [0x48, 0x0f, 0x4b, 0xc1]),
+    case!("cmovnp edx, eax", Kind::Exact, [0x0f, 0x4b, 0xd0]),
+    case!("setnp al", Kind::Exact, [0x0f, 0x9b, 0xc0]),
+    case!("setnp ch", Kind::Exact, [0x0f, 0x9b, 0xc5]),
+    case!("cmovl rax, rcx", Kind::Exact, [0x48, 0x0f, 0x4c, 0xc1]),
+    case!("cmovl edx, eax", Kind::Exact, [0x0f, 0x4c, 0xd0]),
+    case!("setl al", Kind::Exact, [0x0f, 0x9c, 0xc0]),
+    case!("setl ch", Kind::Exact, [0x0f, 0x9c, 0xc5]),
+    case!("cmovge rax, rcx", Kind::Exact, [0x48, 0x0f, 0x4d, 0xc1]),
+    case!("cmovge edx, eax", Kind::Exact, [0x0f, 0x4d, 0xd0]),
+    case!("setge al", Kind::Exact, [0x0f, 0x9d, 0xc0]),
+    case!("setge ch", Kind::Exact, [0x0f, 0x9d, 0xc5]),
+    case!("cmovle rax, rcx", Kind::Exact, [0x48, 0x0f, 0x4e, 0xc1]),
+    case!("cmovle edx, eax", Kind::Exact, [0x0f, 0x4e, 0xd0]),
+    case!("setle al", Kind::Exact, [0x0f, 0x9e, 0xc0]),
+    case!("setle ch", Kind::Exact, [0x0f, 0x9e, 0xc5]),
+    case!("cmovg rax, rcx", Kind::Exact, [0x48, 0x0f, 0x4f, 0xc1]),
+    case!("cmovg edx, eax", Kind::Exact, [0x0f, 0x4f, 0xd0]),
+    case!("setg al", Kind::Exact, [0x0f, 0x9f, 0xc0]),
+    case!("setg ch", Kind::Exact, [0x0f, 0x9f, 0xc5]),
+];
+
+const CODE: u64 = 0x1000_0000;
+const DATA: u64 = 0x2000_0000;
+const RO: u64 = 0x2000_4000;
+const STACK: u64 = 0x3000_0000;
+
+fn layout() -> Guest {
+    let mut g = Guest::default();
+    g.map(CODE, 2, false, true);
+    g.map(DATA, 4, true, false);
+    g.map(RO, 1, false, false);
+    g.map(STACK, 2, true, false);
+    g
+}
+
+#[test]
+fn native() {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut checked = 0;
+    for case in CASES {
+        let mut guest = layout();
+        let mut code = case.bytes.to_vec();
+        code.push(0xcc);
+        guest.poke(CODE, &code);
+        for _ in 0..300 {
+            let mut gpr = [0u64; 16];
+            for g in gpr.iter_mut() {
+                *g = rng.operand();
+            }
+            gpr[4] = STACK + 0x1000;
+            let rflags = rng.status();
+            let s = State { gpr, rip: CODE, rflags };
+            let (want, we) = interpret(&s, &mut guest.clone(), 100);
+            let mut counts = Counts::default();
+            let opt = Options { flagm: rng.below(2) == 0, max_insns: 64 };
+            let (got, ge) = jit(&s, &mut guest.clone(), opt, 100, &mut counts);
+            // ADC and SBB of 8 and 16 bits are the interpreter's.
+            let narrow_carry = (case.text.starts_with("adc") || case.text.starts_with("sbb"))
+                && [" al", " ah", " cx", " dh", " dl"].iter().any(|r| case.text.contains(r));
+            assert_eq!(counts.interpreted > 0, narrow_carry, "{}: translated or not", case.text);
+            assert_eq!(ge, we, "{}: from {s:x?}", case.text);
+            assert_eq!(got, want, "{}: translated vs interpreted, from {s:x?}", case.text);
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut r = [gpr[0], gpr[1], gpr[2]];
+                let mut f = rflags;
+                (case.native)(&mut r, &mut f);
+                let defined = if case.kind == Kind::Logic { STATUS & !AF } else { STATUS };
+                assert_eq!(
+                    [got.gpr[0], got.gpr[1], got.gpr[2]],
+                    r,
+                    "{}: translated vs native, from {s:x?}",
+                    case.text
+                );
+                assert_eq!(
+                    got.rflags & defined,
+                    f & defined,
+                    "{}: flags vs native, from {s:x?}",
+                    case.text
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, CASES.len() * 300);
+}
+
+/// Opcodes the random programs draw from: the translated forms, and
+/// some the interpreter takes over (shifts, multiplication, division,
+/// bit tests, string moves, locked operations).
+const PRIMARY: &[u8] = &[
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x10, 0x11, 0x12, 0x13,
+    0x14, 0x15, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x28, 0x29,
+    0x2a, 0x2b, 0x2c, 0x2d, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d,
+    0x50, 0x53, 0x55, 0x58, 0x5b, 0x5d, 0x63, 0x68, 0x6a, 0x70, 0x74, 0x75, 0x76, 0x77, 0x7a, 0x7c,
+    0x7f, 0x80, 0x81, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8d, 0x90, 0x91, 0x92,
+    0x98, 0x99, 0xa8, 0xa9, 0xb0, 0xb4, 0xb8, 0xbb, 0xc6, 0xc7, 0xc9, 0xf6, 0xf7, 0xfe, 0xff, 0xfc,
+    0xfd, 0xc1, 0xd1, 0xd3, 0x69, 0x6b, 0xa4, 0xa5, 0xaa, 0xab, 0xeb, 0xe8, 0xc3, 0x9c, 0x9d, 0xf5,
+    0xf8, 0xf9,
+];
+const SECOND: &[u8] = &[
+    0x1f, 0x40, 0x42, 0x44, 0x45, 0x46, 0x47, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x84, 0x85, 0x86,
+    0x87, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0xb6, 0xb7,
+    0xbe, 0xbf, 0xc8, 0xcb, 0xaf, 0xa3, 0xab, 0xb1, 0xc1, 0xbc,
+];
+
+/// One random instruction (its bytes), or None if it does not decode.
+fn random_insn(rng: &mut Rng) -> Option<Vec<u8>> {
+    let mut b = Vec::new();
+    if rng.below(10) == 0 {
+        b.push(0x66);
+    }
+    if rng.below(30) == 0 {
+        b.push(0xf0);
+    }
+    if rng.below(25) == 0 {
+        b.push(0x65);
+    }
+    if rng.below(30) == 0 {
+        b.push(0xf3);
+    }
+    if rng.below(2) == 0 {
+        b.push(0x40 | rng.below(16) as u8);
+    }
+    if rng.below(5) == 0 {
+        b.push(0x0f);
+        b.push(SECOND[rng.below(SECOND.len() as u64) as usize]);
+    } else {
+        b.push(PRIMARY[rng.below(PRIMARY.len() as u64) as usize]);
+    }
+    // ModRM: memory forms through a base register (or RIP), small
+    // displacements, so most accesses land in the mapped pages.
+    let mut modrm = rng.below(256) as u8;
+    if modrm >> 6 == 2 && rng.below(2) == 0 {
+        modrm &= 0x7f;
+    }
+    b.push(modrm);
+    for _ in 0..10 {
+        b.push(match rng.below(4) {
+            0 => 0,
+            1 => 0xff,
+            _ => rng.below(256) as u8,
+        });
+    }
+    let insn = x64emu::decode::decode(&b).ok()?;
+    b.truncate(usize::from(insn.len));
+    // A relative branch: mostly forward and short (else it leaves the
+    // code, and the program ends in a fetch fault).
+    let rel = match (insn.map, insn.op) {
+        (x64emu::decode::Map::Primary, 0x70..=0x7f | 0xeb) => 1,
+        (x64emu::decode::Map::Primary, 0xe8 | 0xe9) | (x64emu::decode::Map::M0F, 0x80..=0x8f) => 4,
+        _ => 0,
+    };
+    if rel != 0 && rng.below(8) != 0 {
+        let at = b.len() - rel;
+        b[at] = rng.below(24) as u8;
+        for x in &mut b[at + 1..] {
+            *x = 0;
+        }
+    }
+    Some(b)
+}
+
+#[test]
+fn random_programs() {
+    // X64JIT_FUZZ_ROUNDS and X64JIT_FUZZ_SEED for a longer or another
+    // run (WORKFLOW "The x64 JIT").
+    let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    let rounds = env("X64JIT_FUZZ_ROUNDS").unwrap_or(6000);
+    let mut rng = Rng(env("X64JIT_FUZZ_SEED").unwrap_or(0x0123_4567_89ab_cdef) | 1);
+    let mut counts = Counts::default();
+    let (mut compared, mut skipped) = (0, 0);
+    let mut faults_seen = 0;
+    for round in 0..rounds {
+        let mut guest = layout();
+        let mut code = Vec::new();
+        let n = 1 + rng.below(40);
+        for _ in 0..n {
+            if let Some(i) = random_insn(&mut rng) {
+                code.extend_from_slice(&i);
+            }
+        }
+        code.push(0xcc);
+        guest.poke(CODE, &code);
+        // Data the programs read, pointers into it.
+        let mut data = vec![0u8; 0x4000];
+        for d in data.iter_mut() {
+            *d = rng.below(256) as u8;
+        }
+        guest.poke(DATA, &data);
+        let mut ro = vec![0u8; 0x1000];
+        for d in ro.iter_mut() {
+            *d = rng.below(256) as u8;
+        }
+        guest.poke(RO, &ro);
+        let mut gpr = [0u64; 16];
+        for (k, g) in gpr.iter_mut().enumerate() {
+            *g = match rng.below(4) {
+                0 | 1 if k != 4 => DATA + 0x100 + rng.below(0x3e00),
+                2 if k != 4 => RO + rng.below(0x1000),
+                _ => rng.operand(),
+            };
+        }
+        gpr[4] = STACK + 0x1000 + rng.below(0x800) / 8 * 8;
+        let mut rflags = rng.status();
+        if rng.below(8) == 0 {
+            rflags |= DF;
+        }
+        let s = State { gpr, rip: CODE, rflags };
+        let mut g1 = guest.clone();
+        let (want, we) = interpret(&s, &mut g1, 2000);
+        let mut g2 = guest.clone();
+        let opt = Options { flagm: rng.below(2) == 0, max_insns: 1 + rng.below(64) as u32 };
+        let (got, ge) = jit(&s, &mut g2, opt, 2000, &mut counts);
+        if we == End::Budget || ge == End::Budget {
+            skipped += 1;
+            continue;
+        }
+        if let End::Exit(Exit::Exception { vector: 14, .. }) = we {
+            faults_seen += 1;
+        }
+        let program: Vec<String> = code.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(ge, we, "round {round}: how it stopped; program {}", program.join(" "));
+        assert_eq!(got, want, "round {round}: state; program {}", program.join(" "));
+        if let Some(page) = g2.same(&g1) {
+            panic!(
+                "round {round}: memory differs at page {page:#x}; program {}",
+                program.join(" ")
+            );
+        }
+        compared += 1;
+    }
+    eprintln!(
+        "random_programs: {compared} compared, {skipped} over budget, {faults_seen} ended in a page fault; \
+         {:.1} host words per guest instruction; {counts:?}",
+        counts.words as f64 / counts.translated.max(1) as f64
+    );
+    assert!(compared > rounds * 2 / 3);
+    assert!(counts.translated > 20 * counts.interpreted / 10, "{counts:?}");
+}

@@ -6695,10 +6695,15 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
    2. Done: `kernel/x64jit`: the A64 encoder, its 129 golden words
       checked against the Arm ARM's encodings and by llvm-objdump
       (`cargo xtask x64jit-check`).
-   3. An AArch64 simulator of the emitted subset (the crate's tests)
+   3. Done: an AArch64 simulator of the emitted subset (`tests/sim`)
       and the integer-core translator into a buffer, with differential
-      fuzzing on the host: natively, `x64emu` and translated on the
-      simulator, compared. No kernel change.
+      tests on the host (`tests/diff.rs`): 233 forms natively, by
+      `x64emu` and translated on the simulator; random programs
+      translated against interpreted, faults included (200,000 rounds
+      clean; about 10 host words per guest instruction with the exits,
+      8% of executed instructions left to the interpreter in the random
+      mix). Not done: running the words under qemu-aarch64 user mode
+      (it needs aarch64-linux-user in the pinned QEMU's build).
    4. The kernel's side: guest pages always UXN in an x64 space, the
       guest's execute permission a software bit (host-tested); the
       per-process code cache (execute-only at EL0, written through the

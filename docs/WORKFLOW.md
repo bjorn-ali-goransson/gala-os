@@ -1625,9 +1625,31 @@ Pitfalls:
   the pinned toolchain's llvm-objdump spells it (it differs between
   LLVM versions: `#0xc`, not `#12`) and its word from the manual.
 
-Pitfall: ADDS with a negated immediate is not SUBS (C and V differ);
-an x86 ADD of a negative immediate is an ADDS of the value in a
-register.
+- `cargo test -p x64jit --test diff`: the translator on the AArch64
+  simulator (`tests/sim`) against the interpreter and the processor:
+  `native` (each translated form, as x64emu's oracle) and
+  `random_programs` (6000 random programs; `X64JIT_FUZZ_ROUNDS=<n>` and
+  `X64JIT_FUZZ_SEED=<n>` for a longer or another run, `--release` for
+  speed: 200,000 rounds take about 30 s). A failure prints the round
+  and the program's bytes; rerun with its seed.
+- A new translated instruction gets its native case (`CASES`, its
+  bytes from an assembler, e.g. `clang --target=x86_64-linux-gnu -c`,
+  then `objdump -d --insn-width=16`: without the width objdump splits a
+  long instruction over two lines) and its opcode in the random
+  programs' lists. The simulator learns any A64 form it does not know
+  from the Arm ARM's pseudocode, never from the encoder.
+
+Pitfalls:
+
+- ADDS with a negated immediate is not SUBS (C and V differ); an x86
+  ADD of a negative immediate is an ADDS of the value in a register.
+- An instruction's memory accesses come before any change to the guest
+  state, a C polarity flip (CFINV) included: a fault maps back to the
+  state at the instruction's start. ADC and SBB with a memory
+  destination need C before their store, so they are the
+  interpreter's.
+- A branch patched after a flag fix-up: take its index after the
+  fix-up is emitted, not before.
 
 ### Disk space
 

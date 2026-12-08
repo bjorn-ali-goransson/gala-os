@@ -1,0 +1,525 @@
+//! An AArch64 simulator of the subset the translator emits, written from
+//! the Arm ARM's pseudocode (DDI 0487: AddWithCarry, DecodeBitMasks,
+//! ShiftReg, ConditionHolds, each instruction's Operation): it runs a
+//! block's words on a register file and a memory, until an `svc` or a
+//! fault. Independent of the encoder: it decodes the words itself, so an
+//! encoder field set wrong gives another instruction here and the
+//! differential tests catch it. An instruction outside the subset stops
+//! it (`Stop::Undefined`), which the tests treat as a failure.
+//!
+//! Ordered accesses (LDAR/STLR) to an unaligned address fault for
+//! alignment, as without FEAT_LSE2: the strictest processor, so the
+//! fault path to the interpreter is exercised.
+
+#![allow(dead_code)]
+
+/// Why a memory access failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemErr {
+    /// No page there (a translation fault).
+    NotPresent,
+    /// The page does not allow it (a permission fault).
+    Denied,
+}
+
+pub trait SimMem {
+    fn load(&mut self, addr: u64, size: usize) -> Result<u64, MemErr>;
+    fn store(&mut self, addr: u64, size: usize, value: u64) -> Result<(), MemErr>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    Svc(u16),
+    /// A data abort: `pc` the faulting instruction.
+    Fault {
+        pc: u64,
+        addr: u64,
+        write: bool,
+        present: bool,
+    },
+    /// An alignment fault of an ordered access.
+    Align {
+        pc: u64,
+        addr: u64,
+        write: bool,
+    },
+    /// A word outside the subset (or outside the code).
+    Undefined {
+        pc: u64,
+        word: u32,
+    },
+    /// The step limit.
+    Limit,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Sim {
+    /// X0-X30.
+    pub x: [u64; 31],
+    pub sp: u64,
+    pub pc: u64,
+    /// PSTATE.NZCV in bits 31:28.
+    pub nzcv: u64,
+    pub retired: u64,
+}
+
+fn bits(w: u32, hi: u32, lo: u32) -> u32 {
+    (w >> lo) & ((1u32 << (hi - lo + 1)) - 1)
+}
+
+fn ones(n: u32) -> u64 {
+    if n >= 64 { u64::MAX } else { (1u64 << n) - 1 }
+}
+
+fn ror(v: u64, r: u32, esize: u32) -> u64 {
+    let m = ones(esize);
+    let v = v & m;
+    let r = r % esize;
+    if r == 0 { v } else { ((v >> r) | (v << (esize - r))) & m }
+}
+
+fn replicate(elem: u64, esize: u32) -> u64 {
+    let mut out = 0u64;
+    let mut at = 0;
+    while at < 64 {
+        out |= elem << at;
+        at += esize;
+    }
+    out
+}
+
+/// DecodeBitMasks(immN, imms, immr, immediate): (wmask, tmask), or None
+/// where the pseudocode says UNDEFINED.
+fn decode_bit_masks(
+    n: u32,
+    imms: u32,
+    immr: u32,
+    immediate: bool,
+    datasize: u32,
+) -> Option<(u64, u64)> {
+    let combined = (n << 6) | (!imms & 0x3f);
+    if combined == 0 {
+        return None;
+    }
+    let len = 31 - combined.leading_zeros();
+    if len < 1 {
+        return None;
+    }
+    let levels = ones(len) as u32;
+    if immediate && (imms & levels) == levels {
+        return None;
+    }
+    let s = imms & levels;
+    let r = immr & levels;
+    let diff = s.wrapping_sub(r) & 0x3f;
+    let esize = 1u32 << len;
+    if esize > datasize {
+        return None;
+    }
+    let d = diff & levels;
+    let welem = ones(s + 1);
+    let telem = ones(d + 1);
+    let wmask = replicate(ror(welem, r, esize), esize);
+    let tmask = replicate(telem, esize);
+    Some((wmask & ones(datasize), tmask & ones(datasize)))
+}
+
+/// AddWithCarry(x, y, carry): the result and NZCV.
+fn add_with_carry(x: u64, y: u64, carry: u64, datasize: u32) -> (u64, u64) {
+    let m = ones(datasize);
+    let (x, y) = (x & m, y & m);
+    let unsigned_sum = u128::from(x) + u128::from(y) + u128::from(carry);
+    let sx = sign_extend(x, datasize);
+    let sy = sign_extend(y, datasize);
+    let signed_sum = i128::from(sx) + i128::from(sy) + i128::from(carry as i64);
+    let result = (unsigned_sum as u64) & m;
+    let n = (result >> (datasize - 1)) & 1;
+    let z = u64::from(result == 0);
+    let c = u64::from(u128::from(result) != unsigned_sum);
+    let v = u64::from(i128::from(sign_extend(result, datasize)) != signed_sum);
+    (result, n << 31 | z << 30 | c << 29 | v << 28)
+}
+
+fn sign_extend(v: u64, bits: u32) -> i64 {
+    if bits >= 64 { v as i64 } else { ((v << (64 - bits)) as i64) >> (64 - bits) }
+}
+
+/// ShiftReg(reg, type, amount).
+fn shift_reg(v: u64, ty: u32, amount: u32, datasize: u32) -> u64 {
+    let m = ones(datasize);
+    let v = v & m;
+    let amount = amount % datasize;
+    match ty {
+        0 => (v << amount) & m,
+        1 => v >> amount,
+        2 => (sign_extend(v, datasize) >> amount) as u64 & m,
+        _ => ror(v, amount, datasize),
+    }
+}
+
+impl Sim {
+    /// X[r] with 31 the zero register.
+    fn xr(&self, r: u32) -> u64 {
+        if r == 31 { 0 } else { self.x[r as usize] }
+    }
+    /// X[r] with 31 the stack pointer.
+    fn xs(&self, r: u32) -> u64 {
+        if r == 31 { self.sp } else { self.x[r as usize] }
+    }
+    fn set_xr(&mut self, r: u32, v: u64, datasize: u32) {
+        if r != 31 {
+            self.x[r as usize] = v & ones(datasize);
+        }
+    }
+    fn set_xs(&mut self, r: u32, v: u64, datasize: u32) {
+        if r == 31 {
+            self.sp = v & ones(datasize);
+        } else {
+            self.x[r as usize] = v & ones(datasize);
+        }
+    }
+
+    /// ConditionHolds(cond).
+    pub fn holds(&self, cond: u32) -> bool {
+        let (n, z, c, v) = (
+            self.nzcv >> 31 & 1 != 0,
+            self.nzcv >> 30 & 1 != 0,
+            self.nzcv >> 29 & 1 != 0,
+            self.nzcv >> 28 & 1 != 0,
+        );
+        let r = match cond >> 1 {
+            0 => z,
+            1 => c,
+            2 => n,
+            3 => v,
+            4 => c && !z,
+            5 => n == v,
+            6 => n == v && !z,
+            _ => true,
+        };
+        if cond & 1 != 0 && cond != 15 { !r } else { r }
+    }
+
+    /// Runs from `pc` over `code` (at `base`) until a stop.
+    pub fn run(&mut self, code: &[u32], base: u64, mem: &mut dyn SimMem, limit: u64) -> Stop {
+        for _ in 0..limit {
+            let pc = self.pc;
+            let at = pc.wrapping_sub(base) / 4;
+            let Some(&w) =
+                (pc >= base && pc.is_multiple_of(4)).then(|| code.get(at as usize)).flatten()
+            else {
+                return Stop::Undefined { pc, word: 0 };
+            };
+            self.pc = pc.wrapping_add(4);
+            match self.step(w, pc, mem) {
+                Ok(()) => self.retired += 1,
+                Err(stop) => {
+                    if !matches!(stop, Stop::Svc(_)) {
+                        self.pc = pc;
+                    }
+                    return stop;
+                }
+            }
+        }
+        Stop::Limit
+    }
+
+    fn step(&mut self, w: u32, pc: u64, mem: &mut dyn SimMem) -> Result<(), Stop> {
+        let undefined = Stop::Undefined { pc, word: w };
+        let sf = bits(w, 31, 31);
+        let ds = if sf == 1 { 64 } else { 32 };
+        let (rd, rn, rm) = (bits(w, 4, 0), bits(w, 9, 5), bits(w, 20, 16));
+        // Add/subtract (immediate).
+        if w & 0x1f80_0000 == 0x1100_0000 {
+            let (op, s) = (bits(w, 30, 30), bits(w, 29, 29));
+            let mut imm = u64::from(bits(w, 21, 10));
+            if bits(w, 22, 22) == 1 {
+                imm <<= 12;
+            }
+            let x = self.xs(rn);
+            let (y, carry) = if op == 1 { (!imm, 1) } else { (imm, 0) };
+            let (r, flags) = add_with_carry(x, y, carry, ds);
+            if s == 1 {
+                self.nzcv = flags;
+                self.set_xr(rd, r, ds);
+            } else {
+                self.set_xs(rd, r, ds);
+            }
+            return Ok(());
+        }
+        // Logical (immediate).
+        if w & 0x1f80_0000 == 0x1200_0000 {
+            let opc = bits(w, 30, 29);
+            let n = bits(w, 22, 22);
+            if sf == 0 && n == 1 {
+                return Err(undefined);
+            }
+            let (imm, _) =
+                decode_bit_masks(n, bits(w, 15, 10), bits(w, 21, 16), true, ds).ok_or(undefined)?;
+            let x = self.xr(rn);
+            let r = match opc {
+                0 | 3 => x & imm,
+                1 => x | imm,
+                _ => x ^ imm,
+            } & ones(ds);
+            if opc == 3 {
+                self.nzcv = ((r >> (ds - 1)) & 1) << 31 | u64::from(r == 0) << 30;
+                self.set_xr(rd, r, ds);
+            } else {
+                self.set_xs(rd, r, ds);
+            }
+            return Ok(());
+        }
+        // Move wide.
+        if w & 0x1f80_0000 == 0x1280_0000 {
+            let opc = bits(w, 30, 29);
+            let hw = bits(w, 22, 21);
+            if sf == 0 && hw > 1 || opc == 1 {
+                return Err(undefined);
+            }
+            let pos = hw * 16;
+            let imm = u64::from(bits(w, 20, 5));
+            let r = match opc {
+                0 => !(imm << pos),
+                2 => imm << pos,
+                _ => (self.xr(rd) & !(0xffffu64 << pos)) | imm << pos,
+            };
+            self.set_xr(rd, r, ds);
+            return Ok(());
+        }
+        // Bitfield.
+        if w & 0x1f80_0000 == 0x1300_0000 {
+            let opc = bits(w, 30, 29);
+            let n = bits(w, 22, 22);
+            if opc == 3 || n != sf {
+                return Err(undefined);
+            }
+            let (immr, imms) = (bits(w, 21, 16), bits(w, 15, 10));
+            let (wmask, tmask) = decode_bit_masks(n, imms, immr, false, ds).ok_or(undefined)?;
+            let (inzero, extend) = match opc {
+                0 => (true, true),
+                1 => (false, false),
+                _ => (true, false),
+            };
+            let dst = if inzero { 0 } else { self.xr(rd) };
+            let src = self.xr(rn);
+            let bot = (dst & !wmask) | (ror(src, immr, ds) & wmask);
+            let top = if extend { if src >> imms & 1 != 0 { u64::MAX } else { 0 } } else { dst };
+            let r = ((top & !tmask) | (bot & tmask)) & ones(ds);
+            self.set_xr(rd, r, ds);
+            return Ok(());
+        }
+        // Add/subtract (shifted register).
+        if w & 0x1f20_0000 == 0x0b00_0000 {
+            let (op, s) = (bits(w, 30, 30), bits(w, 29, 29));
+            let ty = bits(w, 23, 22);
+            let amount = bits(w, 15, 10);
+            if ty == 3 || (sf == 0 && amount > 31) {
+                return Err(undefined);
+            }
+            let x = self.xr(rn);
+            let y = shift_reg(self.xr(rm), ty, amount, ds);
+            let (y, carry) = if op == 1 { (!y, 1) } else { (y, 0) };
+            let (r, flags) = add_with_carry(x, y, carry, ds);
+            if s == 1 {
+                self.nzcv = flags;
+            }
+            self.set_xr(rd, r, ds);
+            return Ok(());
+        }
+        // Add/subtract with carry.
+        if w & 0x1fe0_fc00 == 0x1a00_0000 {
+            let (op, s) = (bits(w, 30, 30), bits(w, 29, 29));
+            let x = self.xr(rn);
+            let y = if op == 1 { !self.xr(rm) } else { self.xr(rm) };
+            let (r, flags) = add_with_carry(x, y, self.nzcv >> 29 & 1, ds);
+            if s == 1 {
+                self.nzcv = flags;
+            }
+            self.set_xr(rd, r, ds);
+            return Ok(());
+        }
+        // Logical (shifted register).
+        if w & 0x1f00_0000 == 0x0a00_0000 {
+            let opc = bits(w, 30, 29);
+            let amount = bits(w, 15, 10);
+            if sf == 0 && amount > 31 {
+                return Err(undefined);
+            }
+            let mut y = shift_reg(self.xr(rm), bits(w, 23, 22), amount, ds);
+            if bits(w, 21, 21) == 1 {
+                y = !y & ones(ds);
+            }
+            let x = self.xr(rn);
+            let r = match opc {
+                0 | 3 => x & y,
+                1 => x | y,
+                _ => x ^ y,
+            } & ones(ds);
+            if opc == 3 {
+                self.nzcv = ((r >> (ds - 1)) & 1) << 31 | u64::from(r == 0) << 30;
+            }
+            self.set_xr(rd, r, ds);
+            return Ok(());
+        }
+        // Conditional select.
+        if w & 0x1fe0_0800 == 0x1a80_0000 && bits(w, 29, 29) == 0 {
+            let (op, op2) = (bits(w, 30, 30), bits(w, 10, 10));
+            let r = if self.holds(bits(w, 15, 12)) {
+                self.xr(rn)
+            } else {
+                let m = self.xr(rm);
+                match (op, op2) {
+                    (0, 0) => m,
+                    (0, _) => m.wrapping_add(1),
+                    (_, 0) => !m,
+                    _ => m.wrapping_neg(),
+                }
+            };
+            self.set_xr(rd, r, ds);
+            return Ok(());
+        }
+        // Data processing (2 source): shifts by register.
+        if w & 0x7fe0_f000 == 0x1ac0_2000 {
+            let ty = bits(w, 11, 10);
+            let amount = (self.xr(rm) % u64::from(ds)) as u32;
+            let r = shift_reg(self.xr(rn), ty, amount, ds);
+            self.set_xr(rd, r, ds);
+            return Ok(());
+        }
+        // Data processing (1 source): REV.
+        if w & 0xffff_fc00 == 0x5ac0_0800 || w & 0xffff_fc00 == 0xdac0_0c00 {
+            let r = if sf == 1 {
+                self.xr(rn).swap_bytes()
+            } else {
+                u64::from((self.xr(rn) as u32).swap_bytes())
+            };
+            self.set_xr(rd, r, ds);
+            return Ok(());
+        }
+        // Load/store (unsigned immediate).
+        if w & 0x3b00_0000 == 0x3900_0000 && bits(w, 26, 26) == 0 {
+            let size = bits(w, 31, 30);
+            let opc = bits(w, 23, 22);
+            let bytes = 1usize << size;
+            let addr = self.xs(rn).wrapping_add(u64::from(bits(w, 21, 10)) << size);
+            match opc {
+                0 => mem.store(addr, bytes, self.xr(rd)).map_err(|e| fault(pc, addr, true, e))?,
+                1 => {
+                    let v = mem.load(addr, bytes).map_err(|e| fault(pc, addr, false, e))?;
+                    self.set_xr(rd, v, 64);
+                }
+                2 if size < 3 => {
+                    let v = mem.load(addr, bytes).map_err(|e| fault(pc, addr, false, e))?;
+                    self.set_xr(rd, sign_extend(v, 8 << size) as u64, 64);
+                }
+                _ => return Err(undefined),
+            }
+            return Ok(());
+        }
+        // Load-acquire / store-release register.
+        if w & 0x3fbf_fc00 == 0x089f_fc00 {
+            let size = bits(w, 31, 30);
+            let bytes = 1usize << size;
+            let load = bits(w, 22, 22) == 1;
+            let addr = self.xs(rn);
+            if !addr.is_multiple_of(bytes as u64) {
+                return Err(Stop::Align { pc, addr, write: !load });
+            }
+            if load {
+                let v = mem.load(addr, bytes).map_err(|e| fault(pc, addr, false, e))?;
+                self.set_xr(rd, v, 64);
+            } else {
+                mem.store(addr, bytes, self.xr(rd)).map_err(|e| fault(pc, addr, true, e))?;
+            }
+            return Ok(());
+        }
+        // Branches.
+        if w & 0x7c00_0000 == 0x1400_0000 {
+            let off = sign_extend(u64::from(bits(w, 25, 0)), 26) * 4;
+            if bits(w, 31, 31) == 1 {
+                self.x[30] = pc.wrapping_add(4);
+            }
+            self.pc = pc.wrapping_add(off as u64);
+            return Ok(());
+        }
+        if w & 0xff00_0010 == 0x5400_0000 {
+            if self.holds(bits(w, 3, 0)) {
+                let off = sign_extend(u64::from(bits(w, 23, 5)), 19) * 4;
+                self.pc = pc.wrapping_add(off as u64);
+            }
+            return Ok(());
+        }
+        if w & 0x7e00_0000 == 0x3400_0000 {
+            let v = self.xr(rd) & ones(ds);
+            let nonzero = bits(w, 24, 24) == 1;
+            if (v != 0) == nonzero {
+                let off = sign_extend(u64::from(bits(w, 23, 5)), 19) * 4;
+                self.pc = pc.wrapping_add(off as u64);
+            }
+            return Ok(());
+        }
+        if w & 0x7e00_0000 == 0x3600_0000 {
+            let bit = bits(w, 31, 31) << 5 | bits(w, 23, 19);
+            let set = self.xr(rd) >> bit & 1 != 0;
+            if set == (bits(w, 24, 24) == 1) {
+                let off = sign_extend(u64::from(bits(w, 18, 5)), 14) * 4;
+                self.pc = pc.wrapping_add(off as u64);
+            }
+            return Ok(());
+        }
+        if w & 0xffff_fc1f == 0xd61f_0000 {
+            self.pc = self.xr(rn);
+            return Ok(());
+        }
+        if w & 0xffe0_001f == 0xd400_0001 {
+            return Err(Stop::Svc(bits(w, 20, 5) as u16));
+        }
+        if w & 0xffff_ffe0 == 0xd53b_4200 {
+            self.set_xr(rd, self.nzcv, 64);
+            return Ok(());
+        }
+        if w & 0xffff_ffe0 == 0xd51b_4200 {
+            self.nzcv = self.xr(rd) & 0xf000_0000;
+            return Ok(());
+        }
+        match w {
+            0xd500_401f => {
+                self.nzcv ^= 1 << 29;
+                Ok(())
+            }
+            0xd503_201f | 0xd503_3bbf | 0xd503_39bf | 0xd503_3abf | 0xd503_3b9f | 0xd503_3fdf => {
+                Ok(())
+            }
+            _ => Err(undefined),
+        }
+    }
+}
+
+fn fault(pc: u64, addr: u64, write: bool, e: MemErr) -> Stop {
+    Stop::Fault { pc, addr, write, present: e == MemErr::Denied }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoMem;
+    impl SimMem for NoMem {
+        fn load(&mut self, _: u64, _: usize) -> Result<u64, MemErr> {
+            Err(MemErr::NotPresent)
+        }
+        fn store(&mut self, _: u64, _: usize, _: u64) -> Result<(), MemErr> {
+            Err(MemErr::NotPresent)
+        }
+    }
+
+    #[test]
+    fn add_with_carry_flags() {
+        // 0x7fffffff + 1: V and N; 0xffffffff + 1: C and Z.
+        assert_eq!(add_with_carry(0x7fff_ffff, 1, 0, 32), (0x8000_0000, 1 << 31 | 1 << 28));
+        assert_eq!(add_with_carry(0xffff_ffff, 1, 0, 32), (0, 1 << 30 | 1 << 29));
+        // 1 - 2 (SUBS): borrow, C clear.
+        assert_eq!(add_with_carry(1, !2u64, 1, 64).1 & (1 << 29), 0);
+    }
+}

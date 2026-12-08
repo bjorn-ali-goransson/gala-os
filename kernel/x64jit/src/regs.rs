@@ -1,0 +1,144 @@
+//! The translated code's register state (ARCHITECTURE "The x64 JIT on
+//! ARM64"): which AArch64 register holds what of the x86-64 thread, the
+//! private `svc` numbers of its exits, and RFLAGS at a block boundary
+//! (`to_rflags`, `from_rflags`), which the kernel uses to go between
+//! the translated code's frame and the x64 registers the NT layer and
+//! the interpreter take.
+
+use x64emu::flags::{AF, CF, OF, PF, SF, STATUS, ZF};
+
+use crate::a64::R;
+
+/// x0-x15: rax..r15 in CONTEXT order (so rsp is x4).
+pub const fn gpr(x86: u8) -> R {
+    R(x86 & 15)
+}
+/// The guest rip at an exit (and an indirect branch's target).
+pub const RIP: R = R(16);
+/// Scratch for one instruction (an immediate, a flag fix-up).
+pub const SCRATCH: R = R(17);
+/// The TEB: the x64 GS base (the kernel keeps it there, as for an ARM64
+/// thread).
+pub const TEB: R = R(18);
+/// RFLAGS' bits other than the six status flags (DF, TF, IF, AC, ID,
+/// the reserved bit 1).
+pub const OTHER: R = R(19);
+/// AF's source: AF is bit 4 of `AF_SRC ^ PF_SRC`.
+pub const AF_SRC: R = R(20);
+/// PF's source: PF is the parity of its low byte (set when even).
+pub const PF_SRC: R = R(21);
+/// Temporaries of one instruction.
+pub const T0: R = R(22);
+pub const T1: R = R(23);
+pub const T2: R = R(24);
+pub const T3: R = R(25);
+pub const T4: R = R(26);
+
+/// The exits' `svc` immediates (NT's system call numbers are below
+/// 0x1000; the kernel tells an exit by its address, in the code cache).
+pub mod exit {
+    /// To the next block: x16 its rip.
+    pub const NEXT: u16 = 0xf000;
+    /// SYSCALL: x16 the rip after it (the kernel sets rcx and r11).
+    pub const SYSCALL: u16 = 0xf001;
+    /// The interpreter runs the instruction at x16.
+    pub const INTERP: u16 = 0xf002;
+    /// An exception: x16 the rip it reports, x17 its vector.
+    pub const EXC: u16 = 0xf003;
+    /// The block budget ran out (ROADMAP XT step 2's step 7): x16 the
+    /// rip to resume at.
+    pub const BUDGET: u16 = 0xf004;
+    pub const FIRST: u16 = NEXT;
+    pub const LAST: u16 = BUDGET;
+}
+
+/// PSTATE's NZCV bits as MRS NZCV and SPSR hold them.
+pub const N: u64 = 1 << 31;
+pub const Z: u64 = 1 << 30;
+pub const C: u64 = 1 << 29;
+pub const V: u64 = 1 << 28;
+pub const NZCV: u64 = N | Z | C | V;
+
+/// The flag state of translated code at a block boundary (C in x86's
+/// sense) or at a point inside a block (`inverted`: C is x86's CF
+/// inverted, as SUBS leaves it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlagState {
+    pub nzcv: u64,
+    pub other: u64,
+    pub af_src: u64,
+    pub pf_src: u64,
+}
+
+/// RFLAGS from the translated code's flag state.
+pub fn to_rflags(s: &FlagState, inverted: bool) -> u64 {
+    let mut f = (s.other & !STATUS) | 2;
+    if s.nzcv & N != 0 {
+        f |= SF;
+    }
+    if s.nzcv & Z != 0 {
+        f |= ZF;
+    }
+    if (s.nzcv & C != 0) != inverted {
+        f |= CF;
+    }
+    if s.nzcv & V != 0 {
+        f |= OF;
+    }
+    if (s.pf_src as u8).count_ones().is_multiple_of(2) {
+        f |= PF;
+    }
+    if (s.af_src ^ s.pf_src) & AF != 0 {
+        f |= AF;
+    }
+    f
+}
+
+/// The flag state (at a block boundary) that `to_rflags` reads as
+/// `rflags`.
+pub fn from_rflags(rflags: u64) -> FlagState {
+    let mut nzcv = 0;
+    for (flag, bit) in [(SF, N), (ZF, Z), (CF, C), (OF, V)] {
+        if rflags & flag != 0 {
+            nzcv |= bit;
+        }
+    }
+    // An even byte (0) when PF is set, an odd one (1) when not.
+    let pf_src = u64::from(rflags & PF == 0);
+    let af_src = pf_src ^ (rflags & AF);
+    FlagState { nzcv, other: rflags & !STATUS, af_src, pf_src }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rflags_round_trip() {
+        // Every combination of the status flags, with DF and IF.
+        for bits in 0u64..64 {
+            let mut f = 0x202 | x64emu::flags::DF;
+            for (k, flag) in [CF, PF, AF, ZF, SF, OF].into_iter().enumerate() {
+                if bits >> k & 1 != 0 {
+                    f |= flag;
+                }
+            }
+            let s = from_rflags(f);
+            assert_eq!(to_rflags(&s, false), f, "{f:#x}");
+            // The same state with C inverted reads CF inverted.
+            let flipped = FlagState { nzcv: s.nzcv ^ C, ..s };
+            assert_eq!(to_rflags(&flipped, true), f, "{f:#x} inverted");
+        }
+    }
+
+    #[test]
+    fn parity_and_adjust_from_sources() {
+        // 0x10 + 0x10: result 0x20 (one bit: odd parity), AF from bit 4.
+        let s = FlagState { nzcv: 0, other: 2, af_src: 0x10 ^ 0x10, pf_src: 0x20 };
+        assert_eq!(to_rflags(&s, false) & (PF | AF), 0);
+        let s = FlagState { nzcv: 0, other: 2, af_src: 0x08 ^ 0x08, pf_src: 0x10 };
+        assert_eq!(to_rflags(&s, false) & (PF | AF), AF);
+        let s = FlagState { nzcv: 0, other: 2, af_src: 0, pf_src: 0x303 };
+        assert_eq!(to_rflags(&s, false) & PF, PF);
+    }
+}

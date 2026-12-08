@@ -91,7 +91,9 @@ block with a `SAFETY:` comment, and each exposing safe APIs:
   `wasm/` crate (the module's exports, its boot thread's storage);
 - the x86-64 interpreter's native oracle (`kernel/x64emu/tests/native.rs`,
   a test crate of its own: `asm!` blocks running one instruction on
-  rax, rcx, rdx and RFLAGS); the interpreter itself forbids `unsafe`.
+  rax, rcx, rdx and RFLAGS), and the x64 JIT's in the same way
+  (`kernel/x64jit/tests/diff.rs`); the interpreter and the translator
+  themselves forbid `unsafe`.
 
 The NT personality, including its system-call layer, is safe Rust today;
 its ABI layer is the one further place that may be allowed `unsafe`
@@ -885,10 +887,14 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   forms, LEA, MOVZX/MOVSX/MOVSXD, ADD/SUB/ADC/SBB/CMP/AND/OR/XOR/TEST
   (register, memory and immediate operands), INC/DEC/NEG/NOT,
   PUSH/POP, CALL/RET/JMP/Jcc (direct, and indirect through a register
-  or memory, which ends the block with the target in x16), CMOVcc,
-  SETcc, NOP, XCHG of registers, SYSCALL, INT3, UD2; operand sizes
-  where the flags come out exact (8 and 16-bit arithmetic is computed
-  on the operands shifted to the top of a 32-bit register). Anything
+  or memory, which ends the block with the target in x16), LEAVE,
+  CMOVcc (32 and 64 bits), SETcc, NOP, XCHG of registers, BSWAP,
+  CWDE/CDQE/CDQ/CQO, CLD/STD, SYSCALL, INT3, UD2. 8 and 16-bit
+  arithmetic is computed on the operands shifted to the top of a 32-bit
+  register, which makes N, Z, C and V the narrow operation's; ADC and
+  SBB of 8 and 16 bits (a carry in at bit 0 does not reach the top) and
+  with a memory destination (their value needs C before the store),
+  LOCK, FS, and a 66 prefix on a branch are the interpreter's. Anything
   else is an INTERP exit: the interpreter runs from there until it
   reaches an instruction the translator can start a block at.
   Undefined flags come out as the interpreter's (`x64emu::flags`), so
@@ -937,18 +943,32 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
 
 - **Built so far**: the crate `kernel/x64jit` (`no_std`,
   `forbid(unsafe_code)`, no allocation; it emits into a caller's `&mut
-  [u32]`) with its A64 encoder (`a64`: the forms above, a logical
-  immediate encoder, `Asm::mov_imm` in the fewest MOVZ/MOVN/MOVK). The
-  `arm_x64_isa_test` twin runs isa_test in the interpreter, the gate of
-  the SSE steps. The rest of the design is ROADMAP XT step 2's later
-  steps.
+  [u32]`): its A64 encoder (`a64`: a logical immediate encoder,
+  `Asm::mov_imm` in the fewest MOVZ/MOVN/MOVK), the register state and
+  RFLAGS conversions (`regs`), and the translator of the integer core
+  above (`translate::translate(code, rip, out, points, options)`: a
+  `Block`, or `Refused` when the first instruction is the
+  interpreter's, its code cannot be fetched or the buffers are too
+  small; `locate` finds a host offset's point). Host-tested only: the
+  kernel does not run it yet. The `arm_x64_isa_test` twin runs isa_test
+  in the interpreter, the gate of the SSE steps. The rest of the design
+  is ROADMAP XT step 2's later steps.
 
 Its tests: `kernel/x64jit`'s unit tests (the encoder's words against
 the Arm ARM's encodings, checked again by `cargo xtask x64jit-check`
-through llvm-objdump), `tests/a64sim.rs` (an AArch64 simulator of the
-emitted subset, from the Arm ARM's pseudocode) and `tests/diff.rs`
-(random programs run natively, by `x64emu` and translated on the
-simulator, the three compared); the `arm_x64_jit_*` twins
+through llvm-objdump), `tests/sim` (an AArch64 simulator of the emitted
+subset, from the Arm ARM's pseudocode, decoding the words itself; its
+ordered accesses fault when unaligned, as without FEAT_LSE2) and
+`tests/diff.rs`, which runs translated code on the simulator inside a
+harness doing what the kernel does at each exit (the next block, the
+interpreter for an instruction left to it or an unaligned access, a
+fault mapped back through the points): each translated form (233)
+natively, interpreted and translated from the same random registers
+and flags, and 6000 random programs (translated forms and others,
+memory through pointers, read-only and missing pages, random block
+lengths) translated against interpreted, exactly: registers, RFLAGS,
+memory and how they stopped (a fault's rip, error code and address
+included); the `arm_x64_jit_*` twins
 (`ARM64_X64_JIT_TWINS`: `ARM64_X64_TWINS` with `x64jit=on`, expecting
 the `x64jit:` line).
 
