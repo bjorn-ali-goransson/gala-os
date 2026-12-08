@@ -208,7 +208,8 @@ pub struct JitWork {
     pub irq_exits: u64,
     /// `x64jit=diff`: blocks run by the interpreter on a shadow too and
     /// compared, those that diverged, those not compared (another thread
-    /// in the process, a store log too long).
+    /// in the process, a store log too long, on the aarch64 kernel a read
+    /// of KUSER_SHARED_DATA's clocks: `StoreLog::clock`).
     pub compared: u64,
     pub diverged: u64,
     pub uncompared: u64,
@@ -690,6 +691,23 @@ pub struct StoreLog {
     pub bytes: alloc::vec::Vec<LoggedByte>,
     /// More than `STORE_LOG_BYTES` (or no memory for them): not compared.
     pub full: bool,
+    /// The run read one of the clocks KUSER_SHARED_DATA publishes
+    /// (`CLOCK_FIELDS`), which move between the shadow's run and the
+    /// translated one: not compared, as there is nothing to compare.
+    pub clock: bool,
+}
+
+/// KUSER_SHARED_DATA (at 0x7ffe0000 in every process) and its fields the
+/// kernel's clock rewrites as time goes (the public layout's
+/// KSYSTEM_TIMEs): InterruptTime and SystemTime (0x08-0x1f), TickCount
+/// (0x320-0x32b).
+const KUSER: u64 = 0x7ffe_0000;
+const CLOCK_FIELDS: [(u64, u64); 2] = [(0x08, 0x20), (0x320, 0x32c)];
+
+/// Whether `len` bytes at `addr` touch one of `CLOCK_FIELDS`.
+fn reads_clock(addr: u64, len: usize) -> bool {
+    let end = addr.saturating_add(len as u64);
+    CLOCK_FIELDS.iter().any(|&(from, to)| addr < KUSER + to && end > KUSER + from)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -713,7 +731,7 @@ impl StoreLog {
     pub fn new() -> Self {
         let mut bytes = alloc::vec::Vec::new();
         let full = bytes.try_reserve_exact(STORE_LOG_BYTES).is_err();
-        StoreLog { bytes, full }
+        StoreLog { bytes, full, clock: false }
     }
 
     fn put(&mut self, addr: u64, spans: [(usize, usize); 2], data: &[u8]) {
@@ -758,6 +776,7 @@ struct ShadowBus<'a, 'b, S: GuestSpace> {
 impl<S: GuestSpace> Bus for ShadowBus<'_, '_, S> {
     fn load(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), MemFault> {
         self.bus.load(addr, buf)?;
+        self.log.clock |= reads_clock(addr, buf.len());
         let spans = self.bus.span(addr, buf.len(), Access::Read)?;
         self.log.overlay(spans, buf);
         Ok(())

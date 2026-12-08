@@ -2662,7 +2662,13 @@ its program through LdrInitializeThunk (`arm_startup_test`).
   line, expected lines and files, the aarch64 kernel, the program's x64
   build as it is (`x64_twin_programs`), and gala's x64 DLLs bound for
   `Windows/System32` moved to `Windows/SysX8664`
-  (`X64_ON_ARM64_SYSTEM_DIR`, `extra_modules`). It also expects the
+  (`X64_ON_ARM64_SYSTEM_DIR`, `extra_modules`), which the x64 process
+  sees as System32 (the kernel's x64 view of System32, `nt::sysview`):
+  a test expects System32's paths, as on Windows on ARM, and
+  `events=file`'s `x64 view` events show each open the view served.
+  Only DLLs go to SysX8664; whatever else a scenario ships for System32
+  stays there, and the x64 process finds it through the view's
+  fall-through. It also expects the
   process's `x64emu: <program> (pid ` and `x64jit: <program> (pid `
   lines (the instruction rate in M/s, and what ran translated). A
   second twin, `arm_x64_interp_<name>`, runs it with `x64jit=off`

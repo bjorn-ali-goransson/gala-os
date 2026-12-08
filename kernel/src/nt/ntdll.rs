@@ -10,8 +10,10 @@
 //!
 //! An x64 process on the aarch64 kernel gets the x64 ntdll,
 //! `C:\Windows\SysX8664\ntdll.dll` (`get_for`): gala's directory for the
-//! x64 system DLLs on ARM64, beside System32's ARM64 ones (ARCHITECTURE
-//! "x64 programs on ARM64").
+//! x64 system DLLs on ARM64, beside System32's ARM64 ones, which such a
+//! process sees as System32 (`nt::sysview`: the mapped file name says
+//! System32, as Windows on ARM's ARM64X ntdll's; ARCHITECTURE "x64
+//! programs on ARM64").
 
 use super::object::{KObject, ObjectBody, ObjectRef};
 use super::section::Section;
@@ -20,7 +22,8 @@ use crate::sync::IrqMutex;
 const PATH: &str = "\\Windows\\System32\\ntdll.dll";
 /// The 32-bit ntdll (WOW64).
 pub const PATH32: &str = "\\Windows\\SysWOW64\\ntdll.dll";
-/// The x64 ntdll of the aarch64 kernel's x64 processes.
+/// The x64 ntdll of the aarch64 kernel's x64 processes: System32's in
+/// their view (`nt::sysview::X64_DIR`).
 #[cfg(emulates_x64)]
 pub const PATH_X64: &str = "\\Windows\\SysX8664\\ntdll.dll";
 

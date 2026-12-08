@@ -397,7 +397,11 @@ fn sample_here(frame: &TrapFrame) {
             }
         });
     }
-    emit_sample(raw_monotonic_ns(), crate::arch::percpu::client(), user, frame.ip(), &stack, 0);
+    // A user sample's address is the program's (`user_ip`): in the x64
+    // JIT's translated code the guest rip of the block, not the code
+    // cache's address, so `cargo xtask profile` finds its module.
+    let ip = if user { user_ip(frame).unwrap_or(frame.ip()) } else { frame.ip() };
+    emit_sample(raw_monotonic_ns(), crate::arch::percpu::client(), user, ip, &stack, 0);
 }
 
 /// The `sample` event: the thread (`by`), the mode, the address and in

@@ -2840,6 +2840,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sysdir_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "sysinfo_test"
 version = "0.1.0"
 dependencies = [

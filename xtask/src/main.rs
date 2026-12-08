@@ -3119,6 +3119,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("pkgview_test", "secur32.dll", "Windows/System32"),
     ("pkgview_test", "bcryptprimitives.dll", "Windows/System32"),
     ("pkgview_test", "bcrypt.dll", "Windows/System32"),
+    // Where a 64-bit program finds the system directory and its DLLs
+    // (user/sysdir_test; its twin is an x64 process on ARM64, ROADMAP XT):
+    // version.dll loaded from System32 by path and by name, and a data
+    // file only System32 has.
+    ("sysdir_test", "ntdll.dll", "Windows/System32"),
+    ("sysdir_test", "kernel32.dll", "Windows/System32"),
+    ("sysdir_test", "version.dll", "Windows/System32"),
+    ("sysdir_test", "user/wow64_fs_test/hosts", "Windows/System32/drivers/etc"),
     ("wow64_office_k32_test", "wow64.dll", "Windows/System32"),
     ("wow64_office_k32_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_office_k32_test", "x86/kernel32.dll", "Windows/SysWOW64"),
@@ -3697,6 +3705,7 @@ const USER_PROGRAMS: &[&str] = &[
     "office_api_test",
     "office_k32_test",
     "pkgview_test",
+    "sysdir_test",
     "msi_test",
     "webservices_test",
     "rstrtmgr_test",
@@ -6885,7 +6894,8 @@ fn twin_base(name: &str) -> Option<&'static str> {
 /// same command line, expected lines and files as the x64 scenario, with
 /// the aarch64 kernel, the programs' x64 builds as they are, and gala's
 /// x64 DLLs where an x64 process on ARM64 finds them (System32's go to
-/// `Windows/SysX8664`, `extra_modules`). Each also expects the
+/// `Windows/SysX8664`, `extra_modules`, which the process sees as
+/// System32: the kernel's `nt::sysview`). Each also expects the
 /// interpreter's and the JIT's per-process lines (`x64emu: <program>
 /// (pid ...`, `x64jit: ...`). Each runs again as `arm_x64_interp_<name>`
 /// with `x64jit=off`, the interpreter alone (its reference), expecting
@@ -6893,15 +6903,24 @@ fn twin_base(name: &str) -> Option<&'static str> {
 ///
 /// A ratchet: each passes; one that stops passing is a regression. Not
 /// (yet) here, by reason:
-/// - startup_test, exception_test, context_test, sync_test, apc_test:
-///   they find ntdll by its path, `\System32\ntdll.dll`, which is
-///   Windows on ARM's for an x64 process too (its ARM64X ntdll); gala's
-///   x64 ntdll is SysX8664's until XT step 3 chooses the boundary.
-/// - tls_test, guard_test and every program that imports kernel32: the
-///   x64 ntdll searches System32 for DLLs and finds no x64 kernel32
-///   there (`missing dll`; ARCHITECTURE "x64 programs on ARM64", limits).
 /// - kuser_test: it takes the native machine from its own build
 ///   (0x8664 in an x64 one), where Windows on ARM reports 0xaa64.
+/// - win32_misc_test: IsWow64GuestMachineSupported(x86) is 0 on ARM64
+///   gala (x86 code is XT step 4), 1 on Windows on ARM.
+/// - iat_trace_test: `imports=` arms no traps in an x64 process.
+/// - suspend_test: its scenario reads a state dump of a program that
+///   never ends, and a twin expects the lines a process's exit prints.
+/// - kernel32_sync_test, process_test: their translated twins pass, but
+///   in the interpreter (`arm_x64_interp_`, about 0.1 M instructions/s
+///   under TCG) the program's own give-up comes first (a 30 s join of
+///   its contending threads, a 10 s wait for a child process): bounds
+///   on the clock that the interpreter's speed, not a fault, exceeds.
+/// - threadpool_test: its timer checks are windows of the clock (a
+///   relative timer that fires within 100-300 ms), which a VM starved of
+///   host time misses (seen interpreted under load: WAIT_TIMEOUT).
+/// - pipe_test: about 105 s of run time translated and 116 s interpreted
+///   under TCG, at the 120 s limit; where that time goes is not yet
+///   measured.
 /// - the WOW64 scenarios (x86 code: ROADMAP XT step 4), and the rest of
 ///   the x64 scenarios, not tried yet.
 ///
@@ -6937,6 +6956,48 @@ const ARM64_X64_TWINS: &[&str] = &[
     // The longest twin (about 75 s translated and 165 s interpreted under
     // TCG): code rewritten by another thread, the JIT's write-fault path.
     "xmodify_test",
+    "sysdir_test",
+    "kernel32_thread_test",
+    "kernel32_test",
+    "startup_test",
+    "exception_test",
+    "context_test",
+    "sync_test",
+    "apc_test",
+    "tls_test",
+    "guard_test",
+    "seh_test",
+    "rtl_test",
+    "loader_test",
+    "import_test",
+    "kernel32_misc_test",
+    "kernel32_env_test",
+    "kernel32_file_test",
+    "kernel32_pool_test",
+    "registry_test",
+    "timer_test",
+    "iocp_test",
+    "ioapc_test",
+    "threadinfo_test",
+    "keyed_event_test",
+    "lock_test",
+    "sysinfo_test",
+    "symlink_test",
+    "commit_test",
+    "missing_import_test",
+    "manifest_test",
+    "actctx_test",
+    "advapi32_test",
+    "token_test",
+    "security_test",
+    "hardlink_test",
+    "reparse_test",
+    "ucrt_test",
+    "msvcrt_test",
+    "kernel32_locale_test",
+    "kernel32_system_test",
+    "unimplemented_test",
+    "stack_at_test",
     // Translated only (`ARM64_X64_JIT_ONLY`).
     "fpu_test",
 ];
@@ -6956,6 +7017,12 @@ const ARM64_X64_JIT_ONLY: &[&str] = &["fpu_test"];
 /// tso_test (their threads leave nothing to compare: another thread
 /// could change memory between the two runs) and chain_test (5M instructions, each block
 /// interpreted beside its translation: past the scenario's 120 s).
+/// Also not here: kernel32_test, pipe_test, actctx_test, msvcrt_test,
+/// ucrt_test and commit_test, whose diff runs take 85 s to past 120 s
+/// of run time under TCG (no divergence in what they compared), and
+/// kernel32_misc_test, whose CancelWaitableTimer check cancels a 20 ms
+/// timer that the diff mode's speed lets fire first (a check on the
+/// clock; its translated and interpreted twins pass).
 const ARM64_X64_DIFF_TWINS: &[&str] = &[
     "hello",
     "thread_test",
@@ -6977,11 +7044,48 @@ const ARM64_X64_DIFF_TWINS: &[&str] = &[
     "smp_test",
     "vm_test",
     "isa_test",
+    "sysdir_test",
+    "startup_test",
+    "exception_test",
+    "context_test",
+    "sync_test",
+    "apc_test",
+    "tls_test",
+    "guard_test",
+    "seh_test",
+    "rtl_test",
+    "loader_test",
+    "import_test",
+    "kernel32_env_test",
+    "kernel32_file_test",
+    "kernel32_pool_test",
+    "registry_test",
+    "timer_test",
+    "iocp_test",
+    "ioapc_test",
+    "threadinfo_test",
+    "keyed_event_test",
+    "lock_test",
+    "sysinfo_test",
+    "symlink_test",
+    "missing_import_test",
+    "manifest_test",
+    "advapi32_test",
+    "token_test",
+    "security_test",
+    "hardlink_test",
+    "reparse_test",
+    "kernel32_locale_test",
+    "kernel32_system_test",
+    "unimplemented_test",
+    "stack_at_test",
 ];
 
 /// Where an ARM64 image keeps gala's x64 system DLLs, which an x64
-/// process loads in place of System32's ARM64 ones (the kernel's
-/// `nt::ntdll::PATH_X64`; ARCHITECTURE "x64 programs on ARM64").
+/// process loads in place of System32's ARM64 ones, under System32's
+/// names (the kernel's `nt::sysview::X64_DIR`; ARCHITECTURE "x64
+/// programs on ARM64"). Only DLLs go here: what it holds is what the
+/// view serves, as Windows' ARM64X set is its DLLs, not its programs.
 const X64_ON_ARM64_SYSTEM_DIR: &str = "Windows/SysX8664";
 
 /// The x64 scenario an x64-on-ARM64 twin `arm_x64_<name>` is of.
@@ -9520,6 +9624,17 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "pkgview_test: ok",
             "exited with status 0x00000000",
         ],
+    },
+    Scenario {
+        // Where a 64-bit program finds the system directory and its DLLs
+        // (user/sysdir_test): System32, for ntdll, kernel32 and what
+        // LoadLibraryW maps, by every name the program sees. Its twin
+        // `arm_x64_sysdir_test` is the same for an x64 process on ARM64
+        // (ARCHITECTURE "x64 programs on ARM64").
+        name: "sysdir_test",
+        cmdline: "qemu_exit run=sysdir_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["sysdir_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // The same through WOW64 (user/office_k32_test built for x86).

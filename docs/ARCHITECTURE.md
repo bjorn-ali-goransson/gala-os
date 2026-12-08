@@ -893,13 +893,53 @@ everything), from the same loop.
   of its own (it borrows the scheduler record's, which `sched::reap`
   drops after the thread's last switch): a thread ends inside a system
   call and its frames are never unwound.
-- **Where its DLLs are**: `C:\Windows\SysX8664` (gala's own name, after
+- **Where its DLLs are**: gala's x64 system DLLs are in
+  `C:\Windows\SysX8664` (gala's own name, after
   IMAGE_FILE_MACHINE_AMD64, in the pattern of SysWOW64; no claim that
-  Windows has it). The kernel maps the x64 ntdll from there into an x64
-  process (`ntdll::get_for`, `PATH_X64`, checked to be an AMD64 image).
+  Windows has it), beside System32's ARM64 ones; the kernel maps the x64
+  ntdll from there into an x64 process (`ntdll::get_for`, `PATH_X64`,
+  checked to be an AMD64 image). The process sees them as System32's,
+  as Windows on ARM's x64 programs see its ARM64X DLLs, by **the x64
+  view of System32** (`nt::sysview`; ROADMAP XT step 3 chose the
+  boundary that needs it, "The boundary" below):
+  - *In*: an open by an x64 process of `\Windows\System32\<name>`
+    (after the object namespace: `\??\C:`, `\SystemRoot`, any spelling)
+    is served by `\Windows\SysX8664\<name>` when that exists, by
+    System32 otherwise (data files, `drivers`, `config`, a DLL with no
+    x64 build). One place, `Call::resolve_file_name`, after a package's
+    view (`nt::pkgview`), so every service that takes a file name gets
+    it: opens, attribute queries, image sections, the loader's search
+    (the x64 ntdll's System32 search needs nothing of its own). What
+    SysX8664 holds decides what is served, never a name or an extension:
+    the image puts gala's x64 DLLs there and not its programs, as
+    Windows' ARM64X set is DLLs while System32's programs are ARM64.
+  - *Out*: every name the kernel reports to an x64 process for a file in
+    SysX8664 is System32's: FileNameInformation (GetFinalPathNameByHandle),
+    ObjectNameInformation of a file, MemoryMappedFilenameInformation
+    (K32GetMappedFileName, ntrt's `find_ntdll`), the process whose view
+    it is deciding. The kernel keeps the true path inside (a section's
+    `file_name`, what a hot swap and FileProcessIdsUsingFileInformation
+    compare), so the view is only what is shown. SysX8664 and System32
+    have names of one length, so the rewrite is in place.
+  - The loader's own paths (PEB.Ldr, GetModuleFileName) were System32's
+    already: ntdll builds them from its search directory.
+  - An ARM64 process, and every process of the x86-64 kernel, sees the
+    volume as it is. `events=file` has one `x64 view` event per open the
+    view served (`asked`, `served`).
+  - Differences from Windows, by design: a System32 DLL read as a file
+    by an x64 process gives the x64 DLL's bytes (Windows gives the
+    ARM64X file, whose header says ARM64); a listing of System32 is
+    System32's own (the ARM64 files' sizes and times); SysX8664 itself is
+    visible to every process.
 - **CPUID, KUSER, TEB**: CPUID is the interpreter's profile; the TEB is
   x64's (GS); KUSER_SHARED_DATA is the machine's (ARM64's processor
-  fields), shared by every process.
+  fields), shared by every process. So the x64 kernel32's
+  IsProcessorFeaturePresent answers the x86 instruction-set features
+  (SSE, SSE2, RDTSC, SSE3, CX16) from CPUID when KUSER's native machine
+  is not x86, that is from the translator's profile
+  (`kernel32_thread_test`); what Windows on ARM answers an x64 process
+  is inferred (an x64 program needs SSE2), to be observed there
+  (ROADMAP XT).
 - **Observability**: the interpreter's work is counted per process
   (`Process::x64emu`, through `set_account`), printed when it ends:
   `x64emu: <name> (pid N): N instructions in T ms (M/s); S system
@@ -911,12 +951,90 @@ everything), from the same loop.
   `in user mode at` names where an x64 thread is.
 - **Limits**: a kernel handover refuses a process with x64 threads
   (`runs x64 code in the interpreter`); `imports=` arms no traps in an
-  x64 process; the x64 system DLLs other than ntdll are found through
-  ntdll's search, which does not know SysX8664 yet (ROADMAP XT).
+  x64 process; an x64 process that maps an ARM64-only DLL (one System32
+  has and SysX8664 does not) is not refused with
+  STATUS_INVALID_IMAGE_FORMAT as Windows refuses a non-ARM64X ARM64 DLL
+  (the section is made; nothing checks the machine against the
+  process's).
 - **Tests**: the `arm_x64_<name>` twins of x64 scenarios
   (`ARM64_X64_TWINS` in xtask, a ratchet; WORKFLOW "ARM64 twins"),
   translated by default, and their `arm_x64_interp_<name>` twins with
   `x64jit=off`.
+
+### The boundary
+
+ROADMAP XT step 3: where translated x64 code stops and native ARM64
+code starts. Two designs:
+
+- **(a) x64 DLLs, the system call translated** (gala's, implemented):
+  an x64 process loads x64 builds of the system DLLs, as on x86-64
+  Windows; the program and its DLLs are all translated, and native code
+  starts at SYSCALL, where the NT layer takes the x64 ABI (`nt::abi`).
+- **(b) native DLLs called from translated code**: the system DLLs
+  ARM64EC (or ARM64X), as Windows on ARM ships them; translated code
+  calls their exports through entry and exit thunks that convert x64's
+  calling convention to ARM64EC's, and the emulator checks every
+  indirect call against the process's map of native code (Microsoft's
+  "Overview of ARM64EC ABI conventions", "Arm64X PE files").
+
+Measured under TCG (debug kernel, a loaded host, `events=sample`
+at `sample_hz=1000`, `cargo xtask profile`; `bench` run once as an
+`arm_x64_` twin):
+
+| | ucrt_test | kernel32_test |
+|---|---|---|
+| samples (time) | 5,148 (7.2 s) | 2,393 (3.4 s) |
+| in user mode (translated code) | 11% | 8% |
+| of which in system DLLs (ntdll, kernel32, ucrtbase...) | 79% | 69% |
+| in the kernel translating blocks (`jit_find`) | 28% | 27% |
+| in the kernel interpreting what is not translated | 26% | 29% |
+| in NT system services (`syscalls::dispatch`) | 2% | 8% |
+
+| bench, ns per operation | ARM64 process | x64 process, translated |
+|---|---|---|
+| null_syscall | 58,900 | 149,200 |
+| cpu_loop (a xorshift step) | 4 | 102 |
+
+- What the DLLs cost: the system DLLs are most of the translated code's
+  own time (69-79% of user mode), but that is 6-9% of these runs; their
+  time is the kernel's work for the translated code, translating blocks
+  as they are first run and interpreting what is not translated yet
+  (SSE packs in ucrtbase's string functions, unaligned accesses in
+  kernel32_test), which (b) would save for DLL code and (a) saves by
+  growing the translator, for the program's own code too. The profile
+  does not split that kernel work by guest module.
+- What a transition costs: under (a) a call into a DLL is translated
+  code calling translated code (a chained branch, no exit). The only
+  crossing to native code today is an exit from EL0's translated code
+  to the kernel: about 90 µs more than an ARM64 process's system call
+  (`null_syscall`). Under (b) every DLL call crosses; at that price a
+  DLL call would cost more than the translated function it replaces,
+  so (b) needs a crossing that stays at EL0 (ARM64EC's thunks in the
+  process), which gala does not have.
+- Programs that patch or hook DLLs: under (a) a hook is x64 code
+  patching x64 code, as on x86-64 (self-modifying code is caught,
+  "Self-modifying code"); detours, anti-cheat and DRM checks of a
+  function's first bytes see what they expect. Under (b) they patch an
+  ARM64EC function's x64-looking entry (Windows' "fast-forward
+  sequences"), which gala would have to produce in its own DLLs' builds
+  and keep exact.
+- Effort: (a) is what the twins run (`ARM64_X64_TWINS`): every DLL gala
+  builds for x86-64 is already an x64 DLL, tested on x86-64, and runs
+  unchanged; only the view of System32 was needed ("Where its DLLs
+  are"). (b) needs an ARM64EC toolchain (rustc's
+  `arm64ec-pc-windows-msvc`, ARM64X linking), the EC code map and
+  thunks in the loader and the translator, mixed x64/ARM64EC unwinding
+  and CONTEXT conversion at the crossings, and a second build of each
+  DLL to test.
+
+**Decision**: (a). It is complete and correct now, keeps hooking as
+x86-64 Windows has it, and its cost is the translator's, which every
+program needs anyway. (b) is a recommendation to revisit, not a
+rejection: when profiles of real programs, past their warm-up, show the
+system DLLs' translated code a large share of the whole, ARM64EC builds
+of the hottest DLLs (ntdll, kernelbase, ucrtbase) with an EL0 crossing
+are the step, behind (a) as the baseline that stays. The numbers are
+TCG's on a debug kernel; the ratios, not the times, carry the decision.
 
 ## The x86-64 interpreter
 
@@ -1410,7 +1528,14 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   A process with more than one thread is not compared (another thread
   may write memory between the two runs), nor a block that stopped by
   a write to guarded code or an unaligned access (the interpreter ran
-  that instruction), nor one storing over 1 KiB.
+  that instruction), nor one storing over 1 KiB, nor one whose shadow
+  read KUSER_SHARED_DATA's clocks (InterruptTime, SystemTime,
+  TickCount: `x64_interp::StoreLog::clock`), which the kernel moves
+  between the two runs: such a block has no single right answer, and
+  the comparison of the rest of the program goes on: a program that
+  reads the time can be a diff twin (msvcrt_test, whose `time` reads
+  it, is out of `ARM64_X64_DIFF_TWINS` for its run time alone: over
+  120 s in this mode under TCG).
 - **Observability**: the per-process `x64jit: <name> (pid N): R
   instructions in translated code, I in the interpreter for it; B blocks
   translated (G instructions into H bytes, W words each), E entries; F
@@ -5003,6 +5128,12 @@ reads like a gap in the DLL and not a gap in the list.
   (`loader_test` over `testdll`'s gap at ordinal 2 and `testdll_gap`,
   which imports it). The kernel's PE parser (`nt/pe.rs` `find_export`)
   keeps the same rule, and bounds the ordinal by NumberOfFunctions.
+  A name is found by binary search of the export name pointer table,
+  which the PE format orders lexically for that ("to allow binary
+  searches"; Wine's loader searches it so too): a DLL whose names are
+  out of order finds some of them missing. A walk of every name was
+  most of an import's cost (870 names in kernel32), and most of an x64
+  process's start on ARM64 in `x64jit=diff`.
 - **Module table**: `LdrLoadDll`/`LdrGetProcedureAddress`/
   `LdrGetDllHandle`/`LdrUnloadDll`, 256 modules with up to 64
   dependencies each, with reference counts; a DLL not found, a full table

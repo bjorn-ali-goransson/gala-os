@@ -1556,6 +1556,9 @@ fn query_mapped_file_name(
             tri!(call.process.image_nt_path())
         }
     };
+    // As the process whose view it is sees the file (nt::sysview).
+    let mut name = name;
+    super::sysview::shown(call.process.guest, &mut name);
     let bytes = name.len() * 2;
     let needed = 16 + bytes + 2;
     if ret_ptr != 0 {
@@ -3269,7 +3272,12 @@ fn nt_query_object(call: &mut Call<'_>) -> NtStatus {
             }
         }
         OBJECT_NAME_INFORMATION => {
-            let Ok(name) = namespace::full_name(&entry.object) else { return NtStatus::NO_MEMORY };
+            let Ok(mut name) = namespace::full_name(&entry.object) else {
+                return NtStatus::NO_MEMORY;
+            };
+            if matches!(entry.object.body, ObjectBody::File(_)) {
+                super::sysview::shown(call.process.guest, &mut name);
+            }
             // OBJECT_NAME_INFORMATION { UNICODE_STRING Name; } followed by
             // the NUL-terminated string the Buffer field points to.
             let bytes = name.len() * 2;
@@ -5800,6 +5808,11 @@ impl Call<'_> {
         {
             return Ok(served);
         }
+        // An x64 process on the aarch64 kernel finds the system's x64
+        // DLLs under System32's names (nt::sysview).
+        if let Some(served) = super::sysview::redirect(self.process.guest, &path, self.process.id) {
+            return Ok(served);
+        }
         Ok(path)
     }
 
@@ -7683,7 +7696,8 @@ fn nt_query_information_file(call: &mut Call<'_>) -> NtStatus {
     }
     let ObjectBody::File(file) = &entry.object.body else { return NtStatus::OBJECT_TYPE_MISMATCH };
     if class == FILE_NAME_INFORMATION {
-        let name = tri!(file::handle_path(file));
+        let mut name = tri!(file::handle_path(file));
+        super::sysview::shown(call.process.guest, &mut name);
         return return_file_name(call, &name, buffer, length, iosb);
     }
     if class == FILE_PROCESS_IDS_USING_FILE_INFORMATION {

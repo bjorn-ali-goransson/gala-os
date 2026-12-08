@@ -6696,23 +6696,54 @@ when it first runs, and cached. After AR runs native programs.
 **Done so far** (step 1's start): an x64 program runs on the aarch64
 kernel beside ARM64 ones, its code in the x86-64 interpreter in the
 kernel (`kernel/x64emu`, built for item WA), the NT layer's ABI chosen
-per process (`abi::Guest`), its x64 ntdll from `C:\Windows\SysX8664`
-(ARCHITECTURE "x64 programs on ARM64"). 19 x64 scenarios pass as
-`arm_x64_*` twins (`ARM64_X64_TWINS`, a ratchet: hello, crash, threads,
-waits, files, sections, copy-on-write, images, the ledger, SMP, and
-isa_test, whose SSE is the interpreter's own floating point there). The
+per process (`abi::Guest`), its x64 system DLLs gala's own x64 builds
+from `C:\Windows\SysX8664`, which an x64 process sees as System32 as
+Windows on ARM's x64 programs see its ARM64X DLLs (`nt::sysview`, the
+x64 view of System32: opens below System32 served from SysX8664 where
+it has the name, every name reported back System32's; ARCHITECTURE "x64
+programs on ARM64"; `user/sysdir_test`). The boundary is chosen (step 3
+below): x64 DLLs, the system call boundary translated. 66 x64
+scenarios pass as `arm_x64_*` twins (`ARM64_X64_TWINS`, a ratchet:
+hello, crash, threads, waits, files, sections, copy-on-write, images,
+the ledger, SMP, isa_test, whose SSE is the interpreter's own floating
+point there, and the programs importing gala's DLLs: kernel32_test,
+startup_test, exception_test, context_test, sync_test, apc_test, the
+loader's, the registry's, security, the C runtimes and more). The
 interpreter reaches about 0.12 M instructions/s there under TCG (a
 debug kernel; 2-6 M/s in gala-um's debug build on the host).
 
 **Next**:
-1. The rest of the interpreter step, on ARM64: x64 DLLs found where an
-   x64 process looks for them (the x64 ntdll's search knows only
-   System32, so kernel32 and every program importing it fail with
-   `missing dll`), and ntdll's own path, which Windows on ARM reports
-   as System32's for an x64 process (an ARM64X image: startup_test,
-   exception_test, context_test, sync_test and apc_test look for it
-   there) -- both settled by step 3's boundary or a stopgap named as
-   one; then the twins of the programs that import DLLs.
+1. The rest of the interpreter step, on ARM64. Done: x64 DLLs found
+   where an x64 process looks for them and ntdll's path as Windows on
+   ARM reports it (the x64 view of System32, above), and the twins of
+   the programs that import DLLs. Left out of `ARM64_X64_TWINS`, each
+   for its reason (beside the list in xtask):
+   - kernel32_sync_test, process_test: in the interpreter twin the
+     program's own give-up (a 30 s join, a 10 s wait for a child) comes
+     before the interpreter's 0.1 M instructions/s finish; translated
+     they pass. Their bounds are spans of the clock (ARCHITECTURE "What a
+     guest's clock follows"); the programs are to wait on events.
+   - threadpool_test: its timer checks are windows of the clock (a timer
+     firing within 100-300 ms), missed by a VM starved of host time.
+   - pipe_test: about 105 s translated and 116 s interpreted under TCG,
+     at the 120 s limit; where the time goes is to be measured.
+   - Diff twins (`ARM64_X64_DIFF_TWINS`) of kernel32_test, pipe_test,
+     actctx_test, msvcrt_test, ucrt_test, commit_test: 85 s to over
+     120 s in `x64jit=diff`; kernel32_misc_test: its CancelWaitableTimer
+     check cancels a 20 ms timer, which the diff mode's speed lets fire.
+   - kuser_test: it takes the native machine from its own build.
+   - win32_misc_test: IsWow64GuestMachineSupported(x86) is 0 on ARM64
+     gala (x86 code is step 4), 1 on Windows on ARM.
+   - iat_trace_test: `imports=` arms no traps in an x64 process.
+   - suspend_test: its scenario checks a state dump of a program that
+     never ends, and a twin expects the per-process lines of its exit.
+   - The rest of the x86-64 scenarios, not tried yet; WOW64's are step 4.
+   An x64 process mapping an ARM64-only DLL is not refused as Windows
+   refuses it (ARCHITECTURE "x64 programs on ARM64", limits).
+   IsProcessorFeaturePresent in an x64 process on ARM64 answers the x86
+   instruction-set features from CPUID, the translator's profile (SSE,
+   SSE2, RDTSC, CX16), as an x64 program needs them; what Windows on ARM
+   answers there is still to be observed on its hardware.
 2. A block-at-a-time JIT to ARM64 with a translation cache, lazy flags,
    x87/SSE on NEON, self-modifying code caught through write protection,
    and x64's strong memory ordering kept on ARM64's weaker one (the
@@ -6879,10 +6910,16 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       loaded host): between two flag writers there is nearly always a
       memory access, which must see exact flags in case it faults.
       Not done: call/return prediction.
-3. The boundary, measured before choosing: x64 DLLs loaded as on x86-64
-   and the system call boundary translated (the NT layer stays native),
-   or gala's system DLLs native with translated code calling into them
-   (Windows' documented ARM64EC/ARM64X design).
+3. Done: the boundary, measured and chosen (ARCHITECTURE "The
+   boundary"): x64 DLLs loaded as on x86-64 and the system call
+   translated, which the twins run. The system DLLs are 69-79% of the
+   translated code's time but 6-9% of a run under TCG, where the
+   kernel's translating and interpreting dominate, and a crossing from
+   translated code to native code costs about 90 µs over a native
+   system call. Native ARM64EC DLLs (Windows on ARM's design) are a
+   recommendation to revisit, for the hottest DLLs and with a crossing
+   that stays at EL0, when profiles of real programs past their warm-up
+   show the DLLs a large share of the whole; (a) stays the baseline.
 4. 32-bit x86 programs on ARM64 (WOW64 on ARM): the same translator
    with a 32-bit x86 front end (its encoding, a 32-bit address space,
    x87 as the main FPU). On x86-64 gala WOW64 enters 32-bit code

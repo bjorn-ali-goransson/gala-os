@@ -1628,7 +1628,9 @@ impl Shadow {
     /// against the shadow's: the exit, registers, rip, RFLAGS, MXCSR, and each
     /// byte the shadow stored as memory now holds it.
     fn check(&self, space: &SpaceLock, cpu: &Cpu, exit: Exit, va: u64, work: &mut JitWork) {
-        if self.log.full {
+        // A block that read KUSER_SHARED_DATA's clocks saw other times
+        // than its shadow did (`StoreLog::clock`): nothing to compare.
+        if self.log.full || self.log.clock {
             work.uncompared += 1;
             return;
         }
