@@ -857,8 +857,8 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   base, which is where an ARM64 thread has its TEB too); x19 RFLAGS' bits other than the six status flags (DF, TF, IF,
   reserved bit 1...); x20 and x21 the sources of AF and PF (PF is the
   parity of x21's low byte, AF bit 4 of x20 ^ x21); x22-x26
-  temporaries; x27 and x28 reserved (the lookup table's base and the
-  budget, steps 7-8); x29, x30 scratch. SF, ZF, CF and OF are NZCV's
+  temporaries; x27 the indirect-branch table's base, x28 the budget of
+  guest instructions (below); x29, x30 scratch. SF, ZF, CF and OF are NZCV's
   N, Z, C, V. Inside a block the translator tracks C's polarity (after
   SUBS, ARM's C is x86's borrow inverted) and makes it x86's again
   (CFINV, or MRS/EOR/MSR without FEAT_FlagM) at every exit, so at a
@@ -871,10 +871,46 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   #rip` and a private `svc`: 0xf000 NEXT (the next block, x16 its rip),
   0xf001 SYSCALL (x16 the rip after it), 0xf002 INTERP (x16 the
   instruction the interpreter runs), 0xf003 EXC (x16 the rip the
-  exception reports, x17 its vector: INT3, UD2), 0xf004 BUDGET. NT's
+  exception reports, x17 its vector: INT3, UD2), 0xf004 BUDGET (x16
+  the block's rip, nothing of it run). NT's
   system call numbers are below 0x1000, and an `svc` from an ARM64
   program is never taken for one of these: the kernel knows an exit by
   its address, which is in the process's code cache.
+- **Chaining** (step 8; `Options::chain`, on in the kernel). A block
+  starts with a checked entry: x17 = its rip, `eor` with x16, `cbnz`
+  to its miss stub (`svc NEXT`, x16 the rip looked up); then its direct
+  entry: `sub x28, x28, #insns; tbnz x28, #63, budget`, whose stub adds
+  the count back and exits by BUDGET with x16 the block's rip. A
+  direct exit (a Jcc's two, a JMP, a CALL, the fall-through at the
+  block's end) is a NOP before its `mov x16; svc NEXT`
+  (`translate::Link`): at the first exit through it, the kernel
+  (`Cache::chain`) makes that NOP a `B` to the target's direct entry
+  (`Cache::link`; B and NOP are among the instructions the Arm ARM
+  lets one processor rewrite while another runs them). An indirect
+  exit (RET, JMP/CALL through a register or memory) is a lookup that
+  touches no flag: `eor x17, x16, x16, lsr #12; ubfx x17, x17, #0, #12;
+  add x17, x27, x17, lsl #3; ldr x17, [x17]; br x17`. The table
+  (`regs::TABLE_SLOTS`, 4096 slots of 8 bytes at `jit::TABLE_VA`, just
+  after the cache's 16 MiB, EL0 read-only: `Format::user_read_only`)
+  holds a block's checked entry or the miss stub; a miss's NEXT exit
+  fills the slot with the block found (`Cache::chain`). A slot holds a
+  host address only, and the check makes a stale or colliding one
+  harmless. A dropped block's incoming links become NOPs again and its
+  slot the miss stub before it is retired (`Cache::unlink_dropped`); a
+  thread already past them is still counted inside, so the block's
+  memory outlives it (the epochs above).
+- **The budget and IRQs** (step 7). A call gives the chain x28 = the
+  interpreter loop's budget left (at least 64, a whole block: a chain
+  always makes progress); a block takes its count at its entry, so
+  what the chain retired is what it took (a fault subtracts the
+  instructions of its block not run). An IRQ taken in translated code
+  (`interrupts::irq` -> `jit::interrupted`) subtracts `regs::MARK`
+  (2^62) from the saved x28, once: the next block's entry leaves by
+  BUDGET, the kernel adds MARK back, and `jit::run` returns
+  `Exit::Budget` to the interpreter's loop, which runs the user-return
+  hook. A thread looping in translated code therefore meets APCs,
+  suspension and termination within a tick, as an ARM64 thread does,
+  and no chain outruns the budget between hooks (20,000 instructions).
 - **Invariant: an instruction's memory accesses come before any change
   to the guest state** (x0-x15, NZCV, x19-x21): a read-modify-write
   computes the value into a temporary, stores it, then sets the flags
@@ -996,13 +1032,14 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   instruction in the interpreter; SYSCALL (rcx and r11 set as the
   interpreter's) and EXC go back to the interpreter's loop as its own
   exits, so system calls, exceptions, the user-return hook and the
-  accounting have one path; a data abort maps back through the block's
-  points to a #PF at the faulting instruction with C's polarity there
-  (an alignment fault, or a write to a guarded code page, instead runs
-  that instruction in the interpreter). An IRQ taken in translated code is handled as any (the
-  tick preempts it) but runs no user-return hook (the registers are
-  mid-block); the hook runs between budgets of guest instructions, as
-  for interpreted code. The first call of a boot is a probe: a stub
+  accounting have one path; a data abort maps back through the points
+  of the block holding the pc (`Cache::left`: the chain may be blocks
+  away from where it entered) to a #PF at the faulting instruction
+  with C's polarity there (an alignment fault, or a write to a guarded
+  code page, instead runs that instruction in the interpreter). An IRQ
+  taken in translated code is handled as any (the tick preempts it)
+  but runs no user-return hook (the registers are mid-block): it ends
+  the chain (above). The first call of a boot is a probe: a stub
   that adds 1 to x0 and exits by NEXT, checked, else the kernel stops.
   Anything else stopping translated code is a translator bug: said with
   the block, ESR and FAR, then #UD at the block's rip.
@@ -1012,21 +1049,25 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   faults mapped, U unaligned, N not translated for want of room; D
   blocks dropped for writes to their code, M for mapping changes, L by
   NtFlushInstructionCache, X for a full cache; P pages left to the
-  interpreter for being written; K KiB of the cache reused` at its
-  end, beside `x64emu:` (which then counts the interpreted part, its
-  time the whole program's); a ledger row per instruction left to the
+  interpreter for being written; K KiB of the cache reused; A links
+  made, V undone, T lookup-table fills; Q instructions per entry
+  (R / E: how long chains run); S chains ended by the budget, J at an
+  IRQ` at its end, beside `x64emu:` (which then counts the interpreted
+  part, its time the whole program's); a ledger row per instruction left to the
   interpreter, at its translation (`x64jit 0f 57 /0 interpreted`); the
   EL0 probe's line at the first call; the tick (watchdog, profiler,
-  state dump) names the rip of the block a thread in translated code
-  runs (`jit::block_rip`), not the code cache's address.
+  state dump) names the rip of the block a thread's chain was entered
+  at (`jit::block_rip`), not the code cache's address (a chain blocks
+  further on is not named: the tick takes no lock).
 - **Limits** (each a later step of ROADMAP XT step 2 unless named):
-  no chaining of blocks (every block ends in the kernel); no SSE or
-  x87 translation; a guest access to a non-canonical address faults as
-  a #PF (an EL0 translation or permission fault), where x86 raises
-  #GP. Named limits of step 9: code written through another mapping
-  of the same frames runs its old translation until
-  NtFlushInstructionCache; a page written `HOT_WRITES` times is
-  interpreted until its mapping changes.
+  no SSE or x87 translation; a guest access to a non-canonical address
+  faults as a #PF (an EL0 translation or permission fault), where x86
+  raises #GP, except that a translated load from the lookup table's 32
+  KiB at `TABLE_VA` (non-canonical for x86) reads it (a named limit of
+  step 8; the interpreter faults there). Named limits of step 9: code
+  written through another mapping of the same frames runs its old
+  translation until NtFlushInstructionCache; a page written
+  `HOT_WRITES` times is interpreted until its mapping changes.
 
 - **Built so far**: the crate `kernel/x64jit` (`no_std`,
   `forbid(unsafe_code)`, no allocation; it emits into a caller's `&mut
@@ -1038,7 +1079,8 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   interpreter's, its code cannot be fetched or the buffers are too
   small; `locate` finds a host offset's point); the kernel's side
   above (`arch::aarch64::jit`, the emulated space, the execute-only
-  cache, the call and its exits, invalidation and the cache's reuse). The `arm_x64_isa_test` twin runs
+  cache, the call and its exits, invalidation and the cache's reuse,
+  chaining, the budget and the IRQ's mark). The `arm_x64_isa_test` twin runs
   isa_test in the interpreter, the gate of the SSE steps; the
   `arm_x64_jit_*` twins run the x64 twins with `x64jit=on`.
 
@@ -1056,7 +1098,11 @@ and flags, and 6000 random programs (translated forms and others,
 memory through pointers, read-only and missing pages, random block
 lengths) translated against interpreted, exactly: registers, RFLAGS,
 memory and how they stopped (a fault's rip, error code and address
-included); the `arm_x64_jit_*` twins
+included), half of them chained (a harness that links, fills the
+table and marks the budget at random IRQs as the kernel does);
+`chained_loops`, 1500 loops of direct and indirect calls translated
+chained against interpreted, with small budgets, IRQs and a table
+whose every empty slot collides; the `arm_x64_jit_*` twins
 (`ARM64_X64_JIT_TWINS`: `ARM64_X64_TWINS` with `x64jit=on`, expecting
 the `x64jit:` line).
 

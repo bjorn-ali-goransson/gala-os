@@ -8,37 +8,46 @@
 //!   mapping, inside TTBR0's 48 bits), execute-only at EL0
 //!   (`Mapper::map_execute_only`), written only through their frames'
 //!   HHDM alias and synced for instruction fetch (`cpu::sync_code`)
-//!   before a block is recorded. Its memory is not reused while the
-//!   process lives: when it is full, new code goes to the interpreter (a
-//!   named limit until ROADMAP XT step 2's epochs).
+//!   before a block is recorded. A block whose guest code is written or
+//!   remapped is dropped (retired: found no more, links into it undone)
+//!   and its memory reused once no thread can be inside it (epochs:
+//!   `reclaim`).
+//! - **Chaining**: a block's direct exit is a NOP the first use makes a
+//!   `B` to its target's entry (`link`); an indirect one looks its rip up
+//!   in the table at `TABLE_VA` (EL0 read-only) and lands on a block's
+//!   checked entry or the miss stub (`chain` fills the slot). Every
+//!   block's entry takes its instructions from the budget in x28 and
+//!   leaves by BUDGET when it runs out.
 //! - **A call into translated code** (`call`): the thread's x64
 //!   registers go into a `TrapFrame` (`regs`' register map) which
 //!   `entry`'s `gala_aarch64_jit_call` enters EL0 with, its own registers
-//!   saved below the current stack pointer; the block's exit (an `svc` of
-//!   `regs::exit`, a data abort) saves its frame below them, which is how
-//!   the vectors tell it (`is_call_frame`) and return it to the call. An
-//!   IRQ taken in translated code is handled as any (the tick preempts
-//!   it) but runs no user-return hook: the registers are mid-block.
+//!   saved below the current stack pointer; the chain's exit (an `svc`
+//!   of `regs::exit`, a data abort) saves its frame below them, which is
+//!   how the vectors tell it (`is_call_frame`) and return it to the call.
+//!   An IRQ taken in translated code is handled as any (the tick
+//!   preempts it) but runs no user-return hook (the registers are
+//!   mid-block): it marks the budget (`interrupted`), so the chain ends at
+//!   its next block.
 //! - **The loop** (`run`, the interpreter's `GuestSpace::run_translated`):
 //!   the block at rip (translated on its first run), entered, its exit
 //!   taken back into the interpreter's `Cpu`; what a block leaves to the
 //!   interpreter runs there one instruction at a time; a system call or an
 //!   exception goes back to the interpreter's loop, which hands it to the
 //!   NT layer as it does its own; the user-return hook runs between
-//!   budgets, as for interpreted code.
+//!   budgets and after an IRQ, as for interpreted code.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use ::x64jit::regs::{self, FlagState, exit};
-use ::x64jit::translate::{self, Code, Options, Point, Refused};
+use ::x64jit::translate::{self, Code, Link, MAX_LINKS, Options, Point, Refused};
 use x64emu::{Cpu, Exit};
 
 use super::interrupts::{
     EC_DATA_ABORT_LOWER, EC_INSTRUCTION_ABORT_LOWER, EC_SVC64, TRAP_FRAME_SIZE, TrapFrame,
 };
 use super::paging::{UserMapper, alloc_table};
-use super::syscall::UserRegs;
+use super::syscall::{Gpr, UserRegs};
 use crate::arch::user_space::SpaceLock;
 use crate::arch::x64_interp::JitWork;
 use crate::mm::PAGE_SIZE;
@@ -50,6 +59,11 @@ use crate::mm::paging::USER_END;
 pub const BASE: u64 = USER_END;
 /// The most pages a cache grows to (16 MiB of code).
 const MAX_PAGES: usize = 4096;
+/// The indirect-branch table (`regs::TABLE`): after the cache's most
+/// pages, EL0 read-only (`Mapper::map_user_read_only`), written through
+/// the HHDM.
+const TABLE_VA: u64 = BASE + MAX_PAGES as u64 * PAGE_SIZE;
+const TABLE_PAGES: usize = regs::TABLE_SLOTS * 8 / PAGE_SIZE as usize;
 const WORDS_PER_PAGE: usize = PAGE_SIZE as usize / 4;
 /// The translator's buffers: a block's words and points.
 const SCRATCH_WORDS: usize = 4096;
@@ -95,7 +109,7 @@ fn probe(space: &SpaceLock) {
         return;
     };
     let cpu = Cpu { gpr: [41; 16], ..Cpu::default() };
-    let mut frame = enter_frame(&cpu, va);
+    let mut frame = enter_frame(&cpu, va, MAX_INSNS as u64);
     call(&mut frame);
     let w = frame.user_regs().to_words();
     let (ec, imm) = (u64::from(frame.vector()), frame.error_code() & 0xffff);
@@ -118,7 +132,7 @@ fn probe(space: &SpaceLock) {
 /// Whether the processor has FEAT_FlagM (ID_AA64ISAR0_EL1.TS: CFINV).
 fn options() -> Options {
     let flagm = (super::cpu::id_isar().0 >> 52) & 0xf != 0;
-    Options { flagm, max_insns: MAX_INSNS as u32 }
+    Options { flagm, max_insns: MAX_INSNS as u32, chain: true }
 }
 
 // ---- the code cache --------------------------------------------------------
@@ -149,13 +163,20 @@ struct Rec {
     rip: u64,
     /// The guest bytes it was translated from: `[rip, rip + len)`.
     len: u32,
-    /// Its first word, from `BASE`.
+    /// Its first word (the checked entry the table holds), from `BASE`;
+    /// where a direct branch enters, from there.
     host: u32,
+    entry: u32,
     words: u32,
     insns: u32,
     points: Vec<Point>,
+    /// Its direct exits, and the block each is linked to (`NO_BLOCK`).
+    links: [Option<(Link, u32)>; MAX_LINKS],
     state: State,
 }
+
+/// A link's or an entry's want of a block.
+const NO_BLOCK: u32 = u32::MAX;
 
 /// Why translations are dropped (the counts of the `x64jit:` line).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +201,7 @@ struct Pending {
     by_full: u64,
     hot: u64,
     reused: u64,
+    unlinked: u64,
 }
 
 /// A space's translated code (`UserSpace::jit`).
@@ -189,8 +211,16 @@ pub struct Cache {
     pages: Vec<Frame>,
     /// Words used from `BASE` (past them nothing was ever placed).
     used: usize,
-    /// The words before `start` reserved (the probe's), never freed.
-    start: usize,
+    /// The indirect-branch table's frames (`TABLE_VA`), and the miss
+    /// stub every empty slot holds (`svc NEXT`: x16 is the rip looked
+    /// up), in words from `BASE`; never freed while the space lives.
+    table: Vec<Frame>,
+    miss: u32,
+    /// (to, from, exit) of the links made, by the block they go to:
+    /// what to undo when it is dropped.
+    incoming: Vec<(u32, u32, u8)>,
+    /// The slots `drop_range` retired (reserved for every block).
+    dropped: Vec<u32>,
     /// Blocks by slot (`State`); a free slot is reused.
     blocks: Vec<Rec>,
     free_slots: Vec<u32>,
@@ -216,22 +246,24 @@ pub struct Cache {
 
 /// Where a thread goes on at a rip.
 pub(in crate::arch) enum Found {
-    /// Translated: the thread is counted inside translated code (in
-    /// epoch parity `parity`) until it calls `Cache::left`.
+    /// Translated: entered at `va` (its direct entry), the thread
+    /// counted inside translated code (in epoch parity `parity`) until it
+    /// calls `Cache::left`.
     Block {
         va: u64,
-        index: u32,
         parity: u8,
     },
     Interpret,
 }
 
-/// What `Cache::left` tells of the block a thread left.
+/// What `Cache::left` tells of the block a chain left from (the one
+/// holding the pc it stopped at), if it is one.
 pub(in crate::arch) struct Left {
     pub rip: u64,
     pub insns: u32,
-    /// The guest instruction a host pc was in: its rip, its point, the
-    /// instructions of the block before it.
+    /// The guest instruction a fault's pc was in: its rip, its point, and
+    /// the instructions of the block before it (the block subtracted all
+    /// of its own from the budget at its entry).
     pub at: Option<(u64, Point, u32)>,
 }
 
@@ -283,7 +315,10 @@ impl Cache {
         Cache {
             pages: Vec::new(),
             used: 0,
-            start: 0,
+            table: Vec::new(),
+            miss: 0,
+            incoming: Vec::new(),
+            dropped: Vec::new(),
             blocks: Vec::new(),
             free_slots: Vec::new(),
             by_rip: Vec::new(),
@@ -300,6 +335,7 @@ impl Cache {
                 by_full: 0,
                 hot: 0,
                 reused: 0,
+                unlinked: 0,
             },
             scratch: Vec::new(),
             scratch_points: Vec::new(),
@@ -309,15 +345,19 @@ impl Cache {
     /// The block at `rip`, translated now if it is not yet (`guard`
     /// write-protects a page of its code first: `Mapper::guard_code_4k`
     /// and the TLB flush, which the caller owns).
+    /// `from`: the `svc` of the NEXT exit that asks, whose direct exit
+    /// is linked to the block found (or, a lookup's miss, the table's
+    /// slot of `rip` filled).
     pub(in crate::arch) fn find(
         &mut self,
         mapper: &mut UserMapper,
         rip: u64,
+        from: Option<u64>,
         work: &mut JitWork,
         guard: &mut dyn FnMut(&mut UserMapper, u64),
     ) -> Found {
         self.take_pending(work);
-        if self.is_hot(page_of(rip)) {
+        if self.is_hot(page_of(rip)) || !self.ready(mapper) {
             return Found::Interpret;
         }
         let index = match self.by_rip.binary_search_by_key(&rip, |e| e.0) {
@@ -330,27 +370,181 @@ impl Cache {
         if index == INTERPRETED {
             return Found::Interpret;
         }
+        if let Some(pc) = from {
+            self.chain(pc, index, work);
+        }
         let parity = (self.epoch & 1) as u8;
         self.inside[usize::from(parity)] += 1;
         let b = &self.blocks[index as usize];
-        Found::Block { va: BASE + u64::from(b.host) * 4, index, parity }
+        Found::Block { va: BASE + u64::from(b.host + b.entry) * 4, parity }
     }
 
-    /// The thread that entered block `index` (`find`'s `parity`) is out
-    /// of translated code: what it left, `pc` mapped back to a guest
-    /// instruction if it is inside the block.
-    pub(in crate::arch) fn left(&mut self, index: u32, parity: u8, pc: Option<u64>) -> Left {
+    /// The NEXT exit at `pc` (its `svc`) went to block `to`: a direct
+    /// exit of a live block is linked to it; any other is a lookup's
+    /// miss, and the table's slot of its rip takes it.
+    fn chain(&mut self, pc: u64, to: u32, work: &mut JitWork) {
+        let word = pc.wrapping_sub(BASE) / 4;
+        if let Some(from) = self.block_of(pc) {
+            let b = &self.blocks[from as usize];
+            let rel = word as u32 - b.host;
+            if let Some(i) = b.links.iter().position(|l| l.is_some_and(|(l, _)| l.svc == rel)) {
+                if b.state == State::Live
+                    && b.links[i].is_some_and(|(l, t)| {
+                        t == NO_BLOCK && l.target == self.blocks[to as usize].rip
+                    })
+                {
+                    self.link(from, i, to, work);
+                }
+                return;
+            }
+        }
+        // The table's miss stub, or a block's check that missed.
+        let t = &self.blocks[to as usize];
+        self.set_slot(regs::table_slot(t.rip), BASE + u64::from(t.host) * 4);
+        work.fills += 1;
+    }
+
+    /// Exit `i` of block `from` made a branch to block `to`'s entry (a
+    /// NOP made a B: one word, which the Arm ARM lets another processor
+    /// run while it changes; a thread that ran the NOP takes the exit,
+    /// one that runs the B enters `to`, published before).
+    fn link(&mut self, from: u32, i: usize, to: u32, work: &mut JitWork) {
+        if self.incoming.try_reserve(1).is_err() {
+            return;
+        }
+        let (Some((l, _)), t) = (self.blocks[from as usize].links[i], &self.blocks[to as usize])
+        else {
+            return;
+        };
+        let at = self.blocks[from as usize].host + l.patch;
+        let target = t.host + t.entry;
+        self.write_word(at as usize, ::x64jit::a64::b(target as i32 - at as i32));
+        self.blocks[from as usize].links[i] = Some((l, to));
+        let k = self.incoming.partition_point(|e| e.0 <= to);
+        let _ = self.incoming.try_insert(k, (to, from, i as u8));
+        work.links += 1;
+    }
+
+    /// The links into the blocks `drop_range` retired undone (their
+    /// sources' exits NOPs again), their own links forgotten, and the
+    /// table's slots that held them emptied.
+    fn unlink_dropped(&mut self) {
+        let dropped = core::mem::take(&mut self.dropped);
+        for &d in &dropped {
+            for i in 0..MAX_LINKS {
+                if let Some((l, to)) = self.blocks[d as usize].links[i]
+                    && to != NO_BLOCK
+                {
+                    self.incoming.retain(|e| *e != (to, d, i as u8));
+                    self.blocks[d as usize].links[i] = Some((l, NO_BLOCK));
+                }
+            }
+        }
+        for &d in &dropped {
+            let lo = self.incoming.partition_point(|e| e.0 < d);
+            let hi = self.incoming.partition_point(|e| e.0 <= d);
+            for k in lo..hi {
+                let (_, from, i) = self.incoming[k];
+                if let Some((l, _)) = self.blocks[from as usize].links[usize::from(i)] {
+                    let at = self.blocks[from as usize].host + l.patch;
+                    self.write_word(at as usize, ::x64jit::a64::NOP);
+                    self.blocks[from as usize].links[usize::from(i)] = Some((l, NO_BLOCK));
+                    self.pending.unlinked += 1;
+                }
+            }
+            self.incoming.drain(lo..hi);
+            let b = &self.blocks[d as usize];
+            let (slot, va) = (regs::table_slot(b.rip), BASE + u64::from(b.host) * 4);
+            if self.slot(slot) == va {
+                self.set_slot(slot, BASE + u64::from(self.miss) * 4);
+            }
+        }
+        self.dropped = dropped;
+        self.dropped.clear();
+    }
+
+    /// The thread counted inside translated code in parity `parity`
+    /// (`find`) is out of it, stopped at `pc` (an exit's `svc`, a
+    /// fault's instruction): the block that holds `pc`, with the guest
+    /// instruction of a fault's pc.
+    pub(in crate::arch) fn left(&mut self, parity: u8, pc: u64, fault: bool) -> Option<Left> {
+        // Located before the thread is counted out: the block's record
+        // lives on until then.
+        let left = self.block_of(pc).map(|index| {
+            let b = &self.blocks[index as usize];
+            Left {
+                rip: b.rip,
+                insns: b.insns,
+                at: if fault { self.locate(index, pc) } else { None },
+            }
+        });
         let slot = &mut self.inside[usize::from(parity)];
         *slot = slot.saturating_sub(1);
-        // The block's record lives on until this thread is counted out.
-        let left = match self.blocks.get(index as usize) {
-            Some(b) => {
-                Left { rip: b.rip, insns: b.insns, at: pc.and_then(|pc| self.locate(index, pc)) }
-            }
-            None => Left { rip: 0, insns: 0, at: None },
-        };
         self.reclaim();
         left
+    }
+
+    /// The block (live or retired) whose words hold `pc`.
+    fn block_of(&self, pc: u64) -> Option<u32> {
+        let word = u32::try_from(pc.checked_sub(BASE)? / 4).ok()?;
+        let i = self.by_host.partition_point(|e| e.0 <= word).checked_sub(1)?;
+        let index = self.by_host[i].1;
+        let b = &self.blocks[index as usize];
+        (word < b.host + b.words).then_some(index)
+    }
+
+    /// The miss stub and the table, made on first use: false without
+    /// the memory (nothing is translated then).
+    fn ready(&mut self, mapper: &mut UserMapper) -> bool {
+        if self.table.len() == TABLE_PAGES {
+            return true;
+        }
+        if !self.scratch_ready() || self.table.try_reserve_exact(TABLE_PAGES).is_err() {
+            return false;
+        }
+        if self.used == 0 {
+            self.scratch[0] = ::x64jit::a64::svc(exit::NEXT);
+            let Some(at) = self.place(mapper, 1) else { return false };
+            self.miss = at as u32;
+        }
+        while self.table.len() < TABLE_PAGES {
+            let Some(frame) = crate::mm::allocate_frame(crate::mm::Use::UserPage) else {
+                return false;
+            };
+            let va = TABLE_VA + self.table.len() as u64 * PAGE_SIZE;
+            if let Err(e) = mapper.map_user_read_only(va, frame.start(), &mut alloc_table) {
+                crate::warn!("x64jit: mapping the lookup table at {va:#x}: {e:?}");
+                let _ = crate::mm::free_frame(frame);
+                return false;
+            }
+            let _ = self.table.try_push(frame);
+        }
+        let miss = BASE + u64::from(self.miss) * 4;
+        for slot in 0..regs::TABLE_SLOTS {
+            self.set_slot(slot, miss);
+        }
+        true
+    }
+
+    /// The table's `slot`, through the HHDM.
+    fn slot_ptr(&self, slot: usize) -> *mut u64 {
+        let frame = &self.table[slot * 8 / PAGE_SIZE as usize];
+        let at = crate::mm::hhdm_offset() + frame.start() + (slot * 8) as u64 % PAGE_SIZE;
+        core::ptr::with_exposed_provenance_mut::<u64>(at as usize)
+    }
+
+    fn slot(&self, slot: usize) -> u64 {
+        // SAFETY: an aligned word of the table's own frame (`ready`),
+        // HHDM-mapped RAM; EL0 only reads it.
+        unsafe { self.slot_ptr(slot).read_volatile() }
+    }
+
+    /// One aligned 64-bit store (single-copy atomic): a thread's lookup
+    /// reads the old block or the new one, each still there (a dropped
+    /// block's memory outlives every thread that may have read it).
+    fn set_slot(&mut self, slot: usize, va: u64) {
+        // SAFETY: as in `slot`.
+        unsafe { self.slot_ptr(slot).write_volatile(va) }
     }
 
     /// Adds what the cache did meanwhile to `work`.
@@ -362,6 +556,7 @@ impl Cache {
         work.by_full += p.by_full;
         work.hot += p.hot;
         work.reused += p.reused;
+        work.unlinked += p.unlinked;
     }
 
     fn is_hot(&self, page: u64) -> bool {
@@ -429,6 +624,7 @@ impl Cache {
             || self.blocks.try_reserve(1).is_err()
             || self.by_rip.try_reserve(1).is_err()
             || self.by_host.try_reserve(1).is_err()
+            || self.dropped.try_reserve(self.blocks.len() + 1).is_err()
         {
             work.no_room += 1;
             return None;
@@ -448,9 +644,11 @@ impl Cache {
             rip,
             len: block.guest_len,
             host: start as u32,
+            entry: block.entry,
             words: block.words as u32,
             insns: block.insns,
             points,
+            links: block.links.map(|l| l.map(|l| (l, NO_BLOCK))),
             state: State::Live,
         };
         let index = match self.free_slots.pop() {
@@ -535,6 +733,21 @@ impl Cache {
         }
     }
 
+    /// One word of a placed block rewritten (a link made or undone),
+    /// through the HHDM, and synced for instruction fetch.
+    fn write_word(&mut self, at: usize, word: u32) {
+        let dst = crate::mm::hhdm_offset()
+            + self.pages[at / WORDS_PER_PAGE].start()
+            + (at % WORDS_PER_PAGE) as u64 * 4;
+        // SAFETY: an aligned word of a block in the cache's own frame
+        // (HHDM-mapped RAM): a single-copy atomic store, of a B or a NOP
+        // over the other, which a thread running that word meanwhile may
+        // see either of (Arm ARM, concurrent modification and execution
+        // of instructions).
+        unsafe { core::ptr::with_exposed_provenance_mut::<u32>(dst as usize).write_volatile(word) };
+        super::cpu::sync_code(dst, 4);
+    }
+
     // ---- invalidation ----------------------------------------------------
 
     /// Drops the blocks made from guest bytes in `[lo, hi)` (and the
@@ -559,7 +772,7 @@ impl Cache {
         if !any {
             return false;
         }
-        let (blocks, epoch) = (&mut self.blocks, self.epoch);
+        let (blocks, epoch, list) = (&mut self.blocks, self.epoch, &mut self.dropped);
         let mut dropped = 0u64;
         self.by_rip.retain(|&(rip, slot)| {
             if rip < from || rip >= hi || !overlaps(rip, slot, blocks) {
@@ -567,11 +780,14 @@ impl Cache {
             }
             if slot != INTERPRETED {
                 blocks[slot as usize].state = State::Retired(epoch);
+                // Room for every block was reserved (`translate`).
+                let _ = list.try_push(slot);
                 dropped += 1;
             }
             false
         });
         self.retired += dropped as u32;
+        self.unlink_dropped();
         let p = &mut self.pending;
         *match why {
             Why::Written => &mut p.by_write,
@@ -696,10 +912,11 @@ impl Cache {
     }
 
     /// A stub that adds 1 to x0, puts `PROBE_RIP` in x16 and exits by
-    /// NEXT: where it starts (`probe`). Its words are never reused.
+    /// NEXT: where it starts (`probe`). Its words are never reused (no
+    /// block holds them).
     pub(in crate::arch) fn place_probe(&mut self, mapper: &mut UserMapper) -> Option<u64> {
         use ::x64jit::a64::{W, add_imm, movz, svc};
-        if !self.scratch_ready() || !self.blocks.is_empty() {
+        if !self.ready(mapper) || !self.blocks.is_empty() {
             return None;
         }
         let words = [
@@ -709,7 +926,6 @@ impl Cache {
         ];
         self.scratch[..words.len()].copy_from_slice(&words);
         let start = self.place(mapper, words.len())?;
-        self.start = self.used;
         Some(BASE + start as u64 * 4)
     }
 
@@ -750,9 +966,7 @@ impl Cache {
     /// The block whose code holds `pc`, by its rip: what the state dump
     /// and the crash report name for a thread in translated code.
     pub fn guest_rip_of(&self, pc: u64) -> Option<u64> {
-        let word = u32::try_from(pc.checked_sub(BASE)? / 4).ok()?;
-        let i = self.by_host.partition_point(|e| e.0 <= word).checked_sub(1)?;
-        self.locate(self.by_host[i].1, pc).map(|(rip, _, _)| rip)
+        self.locate(self.block_of(pc)?, pc).map(|(rip, _, _)| rip)
     }
 }
 
@@ -784,7 +998,7 @@ impl Drop for Cache {
     /// After the space's tables (`UserSpace`'s own drop runs first), so
     /// no CPU reaches the pages any more.
     fn drop(&mut self) {
-        for frame in self.pages.drain(..) {
+        for frame in self.pages.drain(..).chain(self.table.drain(..)) {
             let _ = crate::mm::free_frame(frame);
         }
     }
@@ -840,11 +1054,14 @@ fn call(frame: &mut TrapFrame) {
     super::cpu::enable_interrupts();
 }
 
-/// The frame that enters a block at `va` with the thread's state.
-fn enter_frame(cpu: &Cpu, va: u64) -> TrapFrame {
+/// The frame that enters a block at `va` with the thread's state, the
+/// lookup table and `budget` guest instructions for the chain.
+fn enter_frame(cpu: &Cpu, va: u64, budget: u64) -> TrapFrame {
     let mut w = [0u64; UserRegs::WORDS];
     w[..16].copy_from_slice(&cpu.gpr);
     w[regs::TEB.0 as usize] = cpu.gs_base;
+    w[regs::TABLE.0 as usize] = TABLE_VA;
+    w[regs::BUDGET.0 as usize] = budget;
     let f = regs::from_rflags(cpu.rflags());
     w[regs::OTHER.0 as usize] = f.other;
     w[regs::AF_SRC.0 as usize] = f.af_src;
@@ -879,7 +1096,10 @@ fn is_permission_fault(dfsc: u64) -> bool {
 }
 
 /// The interpreter's `GuestSpace::run_translated` on the aarch64 kernel
-/// (the module's comment): None when the JIT is off.
+/// (the module's comment): None when the JIT is off. A chain of blocks
+/// runs at EL0 until an exit the kernel must see, at most `budget` guest
+/// instructions (x28, `regs::BUDGET`), and ends at its next block after
+/// an IRQ (`interrupted`) so the user-return hook runs about every tick.
 pub fn run(
     space: &SpaceLock,
     cpu: &mut Cpu,
@@ -902,9 +1122,13 @@ pub fn run(
             e => Some(e),
         }
     };
+    // The `svc` of the NEXT exit the thread came out of: linked to (or
+    // filling the table with) the block it goes to.
+    let mut from = None;
     while left > 0 {
         // The trap flag: the interpreter traps after each instruction.
         if cpu.rflags() & x64emu::flags::TF != 0 {
+            from = None;
             if let Some(e) = one(cpu, work, &mut left) {
                 return Some(e);
             }
@@ -912,37 +1136,66 @@ pub fn run(
         }
         let found = {
             let mut s = space.lock();
-            s.jit_find(cpu.rip, work)
+            s.jit_find(cpu.rip, from.take(), work)
         };
-        let Found::Block { va, index, parity } = found else {
+        let Found::Block { va, parity } = found else {
             if let Some(e) = one(cpu, work, &mut left) {
                 return Some(e);
             }
             continue;
         };
-        let mut frame = enter_frame(cpu, va);
+        // At least a whole block: a chain always makes progress.
+        let given = left.max(MAX_INSNS as u64);
+        let mut frame = enter_frame(cpu, va, given);
         super::x64::running_block(cpu.rip);
         call(&mut frame);
         work.entries += 1;
         let ec = u64::from(frame.vector());
-        let pc = frame.ip();
-        // Out of translated code: the block's record stays valid for this
-        // look (the thread was counted inside until now).
-        let out = space.lock().jit_left(index, parity, (ec == EC_DATA_ABORT_LOWER).then_some(pc));
-        let (rip, insns) = (out.rip, out.insns);
+        // An exit's `svc` (the return address is after it), a fault's
+        // instruction.
+        let pc = if ec == EC_SVC64 { frame.ip().wrapping_sub(4) } else { frame.ip() };
+        let out = space.lock().jit_left(parity, pc, ec == EC_DATA_ABORT_LOWER);
+        let rip = out.as_ref().map_or(cpu.rip, |o| o.rip);
         let w = frame.user_regs().to_words();
+        let mut rest = w[regs::BUDGET.0 as usize];
+        let marked = (rest as i64) < -((regs::MARK / 2) as i64);
+        if marked {
+            rest = rest.wrapping_add(regs::MARK);
+        }
+        // Guest instructions the chain retired: what it took of the
+        // budget (a block takes its count at its entry).
+        let Some(ran) = given.checked_sub(rest) else {
+            return Some(broken(cpu, &frame, rip, "a budget it could not have"));
+        };
         match ec {
             EC_SVC64 => {
                 let imm = (frame.error_code() & 0xffff) as u16;
                 leave_frame(cpu, &frame, false);
                 cpu.rip = w[regs::RIP.0 as usize];
-                work.retired += u64::from(insns);
-                left = left.saturating_sub(u64::from(insns).max(1));
+                work.retired += ran;
+                left = left.saturating_sub(ran);
+                if marked {
+                    work.irq_exits += 1;
+                }
                 match imm {
-                    exit::NEXT => {}
+                    exit::NEXT => {
+                        if marked {
+                            return Some(Exit::Budget);
+                        }
+                        from = Some(pc);
+                    }
+                    exit::BUDGET => {
+                        if !marked {
+                            work.budget_exits += 1;
+                        }
+                        return Some(Exit::Budget);
+                    }
                     exit::INTERP => {
                         if let Some(e) = one(cpu, work, &mut left) {
                             return Some(e);
+                        }
+                        if marked {
+                            return Some(Exit::Budget);
                         }
                     }
                     exit::SYSCALL => {
@@ -964,15 +1217,20 @@ pub fn run(
                 }
             }
             EC_DATA_ABORT_LOWER => {
-                let Some((at, point, before)) = out.at else {
+                let Some((at, point, before, insns)) =
+                    out.and_then(|o| o.at.map(|(at, p, before)| (at, p, before, o.insns)))
+                else {
                     return Some(broken(cpu, &frame, rip, "a data abort outside its block"));
                 };
                 // Its memory accesses come first: x0-x15 and the flags
-                // are the instruction's starting state.
+                // are the instruction's starting state. Its block took
+                // all its instructions at its entry: those from this one
+                // on did not run.
                 leave_frame(cpu, &frame, point.inverted);
                 cpu.rip = at;
-                work.retired += u64::from(before);
-                left = left.saturating_sub(u64::from(before).max(1));
+                let ran = ran.saturating_sub(u64::from(insns - before));
+                work.retired += ran;
+                left = left.saturating_sub(ran.max(1));
                 let iss = frame.error_code();
                 let dfsc = iss & 0x3f;
                 let write = iss & ISS_WNR != 0;
@@ -991,6 +1249,10 @@ pub fn run(
                     if let Some(e) = one(cpu, work, &mut left) {
                         return Some(e);
                     }
+                    if marked {
+                        work.irq_exits += 1;
+                        return Some(Exit::Budget);
+                    }
                     continue;
                 }
                 work.faults += 1;
@@ -1007,6 +1269,21 @@ pub fn run(
         }
     }
     Some(Exit::Budget)
+}
+
+/// An IRQ taken in translated code (`interrupts::irq`, for a frame
+/// `is_call_frame` tells): its budget marked (`regs::MARK`, once), so
+/// the chain leaves at its next block's entry and `run` returns to the
+/// interpreter's loop, which runs the user-return hook: APCs, suspension
+/// and termination reach a thread looping in translated code within a
+/// tick, as they reach an ARM64 thread.
+pub(super) fn interrupted(frame: &mut TrapFrame) {
+    let mut r = frame.user_regs();
+    let budget = r.gpr(Gpr::X28);
+    if (budget as i64) > -((regs::MARK / 2) as i64) {
+        r.set_gpr(Gpr::X28, budget.wrapping_sub(regs::MARK));
+        frame.set_user_regs(r);
+    }
 }
 
 /// Translated code stopped in a way it never should (a translator bug):

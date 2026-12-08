@@ -167,7 +167,8 @@ pub struct Work {
 pub struct JitWork {
     /// Guest instructions retired in translated code.
     pub retired: u64,
-    /// Entries into translated code (one block each: no chaining yet).
+    /// Entries into translated code (each a chain of blocks, until an
+    /// exit the kernel must see).
     pub entries: u64,
     /// Blocks translated, the guest instructions in them, the host
     /// words they took.
@@ -195,6 +196,14 @@ pub struct JitWork {
     pub hot: u64,
     /// Words of the cache written again after their blocks were dropped.
     pub reused: u64,
+    /// Direct exits linked to their target, links undone (the target
+    /// dropped), lookup-table slots filled at a miss.
+    pub links: u64,
+    pub unlinked: u64,
+    pub fills: u64,
+    /// Chains ended by the budget, and at the next block after an IRQ.
+    pub budget_exits: u64,
+    pub irq_exits: u64,
 }
 
 impl JitWork {
@@ -203,7 +212,7 @@ impl JitWork {
     }
 }
 
-const JIT_FIELDS: usize = 15;
+const JIT_FIELDS: usize = 20;
 
 /// The JIT's counters of a process (`Counters`).
 #[derive(Debug, Default)]
@@ -231,6 +240,11 @@ impl JitCounters {
             w.by_full,
             w.hot,
             w.reused,
+            w.links,
+            w.unlinked,
+            w.fills,
+            w.budget_exits,
+            w.irq_exits,
         ]
     }
 
@@ -261,6 +275,11 @@ impl JitCounters {
             by_full: v(12),
             hot: v(13),
             reused: v(14),
+            links: v(15),
+            unlinked: v(16),
+            fills: v(17),
+            budget_exits: v(18),
+            irq_exits: v(19),
         }
     }
 }
@@ -340,7 +359,9 @@ impl Counters {
                  entries; {} faults mapped, {} unaligned, {} not translated for want of room; {} \
                  blocks dropped for writes to their code, {} for mapping changes, {} by \
                  NtFlushInstructionCache, {} for a full cache; {} pages left to the interpreter \
-                 for being written; {} KiB of the cache reused",
+                 for being written; {} KiB of the cache reused; {} links made, {} undone, {} \
+                 lookup-table fills; {}.{} instructions per entry; {} chains ended by the \
+                 budget, {} at an IRQ",
                 j.retired,
                 j.interpreted,
                 j.blocks,
@@ -358,6 +379,13 @@ impl Counters {
                 j.by_full,
                 j.hot,
                 j.reused * 4 / 1024,
+                j.links,
+                j.unlinked,
+                j.fills,
+                j.retired / j.entries.max(1),
+                j.retired * 10 / j.entries.max(1) % 10,
+                j.budget_exits,
+                j.irq_exits,
             );
         }
     }

@@ -6724,12 +6724,26 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
    6. `x64jit=diff`: each block also run by the interpreter on a
       shadow, registers and stores compared, the first divergence
       reported with its bytes.
-   7. The budget in x28 and the IRQ protocol (`user_return_pending`):
-      APCs, suspension and termination reach a thread inside translated
-      loops.
-   8. Chaining of direct exits, the indirect-branch hash table read at
-      EL0, bounded by the budget (step 7) so the user-return hook still
-      runs. (The cache's epochs came with step 9.)
+   7. Done (with step 8): the budget in x28, taken at each block's
+      entry, and the IRQ's mark (an IRQ in translated code subtracts
+      2^62 from the saved x28: the chain ends at its next block and the
+      user-return hook runs, at every IRQ as for an ARM64 thread, so no
+      `user_return_pending` flag is needed); `chain_test` terminates a
+      thread spinning in a translated loop.
+   8. Done: chaining (ARCHITECTURE "The x64 JIT on ARM64",
+      "Chaining"): direct exits linked at their first use (a NOP made a
+      B), undone when the target is dropped; indirect exits through a
+      4096-slot table read at EL0 (each block's entry checks x16, so a
+      slot holds a host address only); `user/chain_test` (fib,
+      sieve, CRC-32, a bytecode interpreter, calls through pointers, a
+      spinner terminated), `chained_loops` in `tests/diff.rs`. Measured
+      under TCG on `chain_test`'s 5.0M instructions (`chain_test: work
+      took`): interpreted 32.8 s, translated unchained 23.0 s (3.6
+      instructions per kernel entry), chained 5.0 s (35.8 per entry,
+      most entries now INTERP exits: 142,700 instructions left to the
+      interpreter, steps 10-13); `xmodify_test` 145 s -> 76 s in the
+      kernel. Named limit: a translated load from the table's 32 KiB
+      (non-canonical for x86) reads it instead of faulting.
    9. Done: self-modifying code (ARCHITECTURE "The x64 JIT on ARM64",
       "Self-modifying code"): a translated page guarded read-only with
       the software bit `CODE_GUARD`, its blocks dropped at the first

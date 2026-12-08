@@ -361,6 +361,7 @@ impl UserSpace {
     pub(super) fn jit_find(
         &mut self,
         rip: u64,
+        from: Option<u64>,
         work: &mut crate::arch::x64_interp::JitWork,
     ) -> super::jit::Found {
         let (generation, dirty, changed_on) =
@@ -376,14 +377,18 @@ impl UserSpace {
                 *changed_on = Some(crate::arch::percpu::cpu_index());
             }
         };
-        self.jit.find(&mut self.mapper, rip, work, &mut guard)
+        self.jit.find(&mut self.mapper, rip, from, work, &mut guard)
     }
 
-    /// The thread that entered block `index` has left translated code
-    /// (`jit::Cache::left`).
+    /// A thread has left translated code at `pc` (`jit::Cache::left`).
     #[cfg(emulates_x64)]
-    pub(super) fn jit_left(&mut self, index: u32, parity: u8, pc: Option<u64>) -> super::jit::Left {
-        self.jit.left(index, parity, pc)
+    pub(super) fn jit_left(
+        &mut self,
+        parity: u8,
+        pc: u64,
+        fault: bool,
+    ) -> Option<super::jit::Left> {
+        self.jit.left(parity, pc, fault)
     }
 
     /// A write to the page at `virt` (the program's, or the kernel's for

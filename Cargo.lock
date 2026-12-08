@@ -305,6 +305,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "chain_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

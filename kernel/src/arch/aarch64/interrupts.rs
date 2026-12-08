@@ -218,9 +218,11 @@ pub fn init() {
 pub(super) extern "C" fn irq(frame: &mut TrapFrame) {
     if super::gic::dispatch(frame) == super::gic::Taken::Irq {
         // In the x64 JIT's translated code the registers are mid-block,
-        // not the thread's: the hook runs between blocks instead
-        // (`jit::run`).
-        if frame.from_user_mode() && !super::jit::is_call_frame(frame) {
+        // not the thread's: the chain is told to end at its next block,
+        // and the hook runs there (`jit::interrupted`, `jit::run`).
+        if super::jit::is_call_frame(frame) {
+            super::jit::interrupted(frame);
+        } else if frame.from_user_mode() {
             user_return(frame);
         }
         super::cpu::irq_exit();

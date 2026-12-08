@@ -34,6 +34,27 @@ pub const T2: R = R(24);
 pub const T3: R = R(25);
 pub const T4: R = R(26);
 
+/// The indirect-branch table's base (a chained block's lookup, ROADMAP
+/// XT step 2's step 8): `TABLE_SLOTS` words, each the address of a
+/// block's checked entry or of the cache's miss stub (`svc NEXT`).
+pub const TABLE: R = R(27);
+/// The budget of guest instructions left: each block subtracts its count
+/// at its entry and leaves by BUDGET when the result is negative (the
+/// count added back). The kernel marks it at an IRQ (`MARK`) so a chain
+/// ends at the next block.
+pub const BUDGET: R = R(28);
+/// Slots of the table, and the slot of a rip: `(rip ^ rip >> 12)`'s low
+/// bits (the translated probe computes the same).
+pub const TABLE_BITS: u32 = 12;
+pub const TABLE_SLOTS: usize = 1 << TABLE_BITS;
+pub const fn table_slot(rip: u64) -> usize {
+    ((rip ^ rip >> 12) & (TABLE_SLOTS as u64 - 1)) as usize
+}
+/// What the kernel subtracts from a budget to end a chain at its next
+/// block (bit 63 set while the budget stays far from wrapping); a budget
+/// below `-MARK / 2` is marked, and `MARK` added back is what is left.
+pub const MARK: u64 = 1 << 62;
+
 /// The exits' `svc` immediates (NT's system call numbers are below
 /// 0x1000; the kernel tells an exit by its address, in the code cache).
 pub mod exit {
@@ -45,8 +66,8 @@ pub mod exit {
     pub const INTERP: u16 = 0xf002;
     /// An exception: x16 the rip it reports, x17 its vector.
     pub const EXC: u16 = 0xf003;
-    /// The block budget ran out (ROADMAP XT step 2's step 7): x16 the
-    /// rip to resume at.
+    /// The budget ran out (or was marked) at a block's entry: x16 that
+    /// block's rip, nothing of it run, the budget as before it.
     pub const BUDGET: u16 = 0xf004;
     pub const FIRST: u16 = NEXT;
     pub const LAST: u16 = BUDGET;

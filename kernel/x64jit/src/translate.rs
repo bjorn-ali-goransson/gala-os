@@ -21,7 +21,9 @@
 use x64emu::decode::{self, Insn, Map, Mem, Seg};
 
 use crate::a64::{self, Asm, Cond, Full, R, Shift, Size, W, XZR};
-use crate::regs::{self, AF_SRC, OTHER, PF_SRC, RIP, SCRATCH, T0, T1, T2, T3, T4, TEB, exit, gpr};
+use crate::regs::{
+    self, AF_SRC, BUDGET, OTHER, PF_SRC, RIP, SCRATCH, T0, T1, T2, T3, T4, TABLE, TEB, exit, gpr,
+};
 
 /// Where the translator reads the guest's code: up to 15 bytes at `rip`
 /// the program may execute (fewer before a page it may not).
@@ -36,13 +38,30 @@ pub struct Options {
     pub flagm: bool,
     /// The most guest instructions in a block.
     pub max_insns: u32,
+    /// Blocks made to be chained (`Block::entry`, `Block::links`): a
+    /// checked entry for the indirect-branch table, the budget at the
+    /// entry, patchable direct exits, indirect exits through the table.
+    pub chain: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { flagm: true, max_insns: 64 }
+        Options { flagm: true, max_insns: 64, chain: false }
     }
 }
+
+/// A direct exit of a chained block: the word at `patch` is a NOP the
+/// kernel may make a `B` to the entry of the block at `target`; `svc`
+/// is the exit's own `svc NEXT` (the word an unlinked exit stops at).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Link {
+    pub patch: u32,
+    pub svc: u32,
+    pub target: u64,
+}
+
+/// The most direct exits of a block (Jcc's two).
+pub const MAX_LINKS: usize = 2;
 
 /// A guest instruction's place in a block (the side table).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -80,6 +99,11 @@ pub struct Block {
     pub guest_len: u32,
     /// The instruction the block ends at for the interpreter, if any.
     pub stop: Option<Stop>,
+    /// Chained (`Options::chain`): where a direct branch enters, in
+    /// words (word 0 is the checked entry the table holds: x16 must be
+    /// the block's rip there), and its direct exits.
+    pub entry: u32,
+    pub links: [Option<Link>; MAX_LINKS],
 }
 
 /// Why no block was made at a rip.
@@ -98,6 +122,9 @@ pub enum Refused {
 /// it, in words: a block stops before an instruction when less is left.
 const MAX_INSN_WORDS: usize = 48;
 const MAX_EXIT_WORDS: usize = 24;
+/// A chained block's entry (the check of x16, the budget) and its stubs
+/// (the budget's exit, the check's miss).
+const CHAIN_WORDS: usize = 16;
 
 /// An instruction the translator leaves to the interpreter.
 #[derive(Clone, Copy, Debug)]
@@ -168,6 +195,11 @@ struct Translator<'a> {
     /// C is x86's CF inverted.
     inv: bool,
     opt: Options,
+    /// Chained: the words patched at the end (the check's branch, the
+    /// budget's subtraction and test), where the entry is, the links.
+    check: usize,
+    entry: usize,
+    links: [Option<Link>; MAX_LINKS],
 }
 
 /// Translates the block at `rip` into `out`, its points into `points`.
@@ -178,18 +210,24 @@ pub fn translate(
     points: &mut [Point],
     opt: Options,
 ) -> Result<Block, Refused> {
-    let mut t = Translator { a: Asm::new(out), inv: false, opt };
+    let mut t =
+        Translator { a: Asm::new(out), inv: false, opt, check: 0, entry: 0, links: [None; 2] };
+    let reserve = if opt.chain { CHAIN_WORDS } else { 0 };
+    if opt.chain {
+        t.chain_entry(rip).map_err(|_| Refused::NoRoom)?;
+    }
     let mut at = rip;
     let mut insns: u32 = 0;
     loop {
         let mut bytes = [0u8; 15];
         let n = code.fetch(at, &mut bytes);
         let first = insns == 0;
-        let room = t.a.room() >= MAX_INSN_WORDS + MAX_EXIT_WORDS && (insns as usize) < points.len();
+        let room = t.a.room() >= MAX_INSN_WORDS + MAX_EXIT_WORDS + reserve
+            && (insns as usize) < points.len();
         let same_page = (at ^ rip) >> 12 == 0;
         if !first && (!room || !same_page || insns >= opt.max_insns) {
             t.exit_to(at, exit::NEXT).map_err(|_| Refused::NoRoom)?;
-            return Ok(t.block(insns, at - rip, None));
+            return t.block(rip, insns, at - rip, None);
         }
         if !room {
             return Err(Refused::NoRoom);
@@ -203,7 +241,7 @@ pub fn translate(
                     return Err(Refused::Fetch);
                 }
                 t.exit_to(at, exit::INTERP).map_err(|_| Refused::NoRoom)?;
-                return Ok(t.block(insns, at - rip, None));
+                return t.block(rip, insns, at - rip, None);
             }
             Err(_) => {
                 let stop = Stop { bytes, len: 0 };
@@ -211,7 +249,7 @@ pub fn translate(
                     return Err(Refused::Interpret(stop));
                 }
                 t.exit_to(at, exit::INTERP).map_err(|_| Refused::NoRoom)?;
-                return Ok(t.block(insns, at - rip, Some(stop)));
+                return t.block(rip, insns, at - rip, Some(stop));
             }
         };
         let next = at + u64::from(insn.len);
@@ -223,24 +261,80 @@ pub fn translate(
                 insns += 1;
                 at = next;
             }
-            Ok(Flow::End) => return Ok(t.block(insns + 1, next - rip, None)),
+            Ok(Flow::End) => return t.block(rip, insns + 1, next - rip, None),
             Err(Unsupported) => {
                 t.a.truncate(start);
                 t.inv = inv;
+                // Its exits went with its words.
+                for l in &mut t.links {
+                    if l.is_some_and(|l| l.patch as usize >= start) {
+                        *l = None;
+                    }
+                }
                 let stop = Stop { bytes, len: insn.len };
                 if first {
                     return Err(Refused::Interpret(stop));
                 }
                 t.exit_to(at, exit::INTERP).map_err(|_| Refused::NoRoom)?;
-                return Ok(t.block(insns, at - rip, Some(stop)));
+                return t.block(rip, insns, at - rip, Some(stop));
             }
         }
     }
 }
 
 impl Translator<'_> {
-    fn block(&self, insns: u32, guest_len: u64, stop: Option<Stop>) -> Block {
-        Block { words: self.a.len(), insns, guest_len: guest_len as u32, stop }
+    /// The block's end: chained, its stubs written and its entry
+    /// patched with its instruction count.
+    fn block(
+        &mut self,
+        rip: u64,
+        insns: u32,
+        guest_len: u64,
+        stop: Option<Stop>,
+    ) -> Result<Block, Refused> {
+        if self.opt.chain {
+            self.chain_exit(rip, insns).map_err(|_| Refused::NoRoom)?;
+        }
+        Ok(Block {
+            words: self.a.len(),
+            insns,
+            guest_len: guest_len as u32,
+            stop,
+            entry: self.entry as u32,
+            links: self.links,
+        })
+    }
+
+    /// A chained block's entry: the check the table's lookup lands on
+    /// (x16 must be this block's rip, else the miss stub), then the
+    /// direct entry: the budget less the block's instructions, the
+    /// budget's exit when that is negative (both patched by
+    /// `chain_exit`). No flag is touched: NZCV holds x86's flags.
+    fn chain_entry(&mut self, rip: u64) -> Result<(), Unsupported> {
+        self.a.mov_imm(SCRATCH, rip)?;
+        self.e(a64::eor_reg(W::X64, SCRATCH, SCRATCH, RIP))?;
+        self.check = self.a.len();
+        self.e(0)?;
+        self.entry = self.a.len();
+        self.e(0)?;
+        self.e(0)
+    }
+
+    /// A chained block's stubs: the budget's exit (the count added back,
+    /// x16 the block's rip: nothing of it ran) and the check's miss (x16
+    /// is the rip looked up), and the entry's words patched.
+    fn chain_exit(&mut self, rip: u64, insns: u32) -> Result<(), Unsupported> {
+        let budget = self.a.len();
+        self.e(a64::add_imm(W::X64, BUDGET, BUDGET, insns))?;
+        self.a.mov_imm(RIP, rip)?;
+        self.e(a64::svc(exit::BUDGET))?;
+        let miss = self.a.len();
+        self.e(a64::svc(exit::NEXT))?;
+        let (check, entry) = (self.check, self.entry);
+        self.a.patch(check, a64::cbnz(W::X64, SCRATCH, (miss - check) as i32));
+        self.a.patch(entry, a64::sub_imm(W::X64, BUDGET, BUDGET, insns));
+        self.a.patch(entry + 1, a64::tbnz(BUDGET, 63, (budget - entry - 1) as i32));
+        Ok(())
     }
 
     fn e(&mut self, w: u32) -> Result<(), Unsupported> {
@@ -578,17 +672,38 @@ impl Translator<'_> {
 
     // ---- exits ---------------------------------------------------------
 
-    /// x16 = `rip`, C as x86's, then `svc #kind`.
+    /// x16 = `rip`, C as x86's, then `svc #kind`. Chained, a direct
+    /// exit (NEXT) starts with the NOP a link makes a branch (`Link`).
     fn exit_to(&mut self, rip: u64, kind: u16) -> Result<(), Unsupported> {
         self.normal()?;
+        let patch = self.a.len();
+        let link = self.opt.chain && kind == exit::NEXT;
+        if link {
+            self.e(a64::NOP)?;
+        }
         self.a.mov_imm(RIP, rip)?;
-        self.e(a64::svc(kind))
+        let svc = self.a.len();
+        self.e(a64::svc(kind))?;
+        if link && let Some(free) = self.links.iter_mut().find(|l| l.is_none()) {
+            *free = Some(Link { patch: patch as u32, svc: svc as u32, target: rip });
+        }
+        Ok(())
     }
 
-    /// An exit to the rip already in x16.
+    /// An exit to the rip already in x16. Chained: through the table
+    /// (`regs::table_slot`), whose slot holds a block's checked entry or
+    /// the miss stub; neither the lookup nor the branch touches NZCV.
     fn exit_dynamic(&mut self) -> Result<Flow, Unsupported> {
         self.normal()?;
-        self.e(a64::svc(exit::NEXT))?;
+        if self.opt.chain {
+            self.e(a64::eor_shifted(W::X64, SCRATCH, RIP, RIP, Shift::Lsr, 12))?;
+            self.e(a64::ubfx(W::X64, SCRATCH, SCRATCH, 0, regs::TABLE_BITS))?;
+            self.e(a64::add_shifted(W::X64, SCRATCH, TABLE, SCRATCH, Shift::Lsl, 3))?;
+            self.e(a64::ldr(Size::D, SCRATCH, SCRATCH, 0))?;
+            self.e(a64::br(SCRATCH))?;
+        } else {
+            self.e(a64::svc(exit::NEXT))?;
+        }
         Ok(Flow::End)
     }
 

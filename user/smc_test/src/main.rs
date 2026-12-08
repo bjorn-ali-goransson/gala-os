@@ -8,7 +8,9 @@
 //! 1. Patch and run on one thread: a function's immediate rewritten
 //!    between calls; a loop's body rewritten; a function that stores into
 //!    its own next instruction (the store and the instruction it changes
-//!    in one straight line of code).
+//!    in one straight line of code); a direct call from one page into
+//!    another whose code is rewritten (an emulator that links the two
+//!    translations must undo the link).
 //! 2. Across threads: a worker calls a function after the main thread
 //!    rewrote it and woke it, NtFlushInstructionCache in between every
 //!    other round.
@@ -155,7 +157,23 @@ mod x64 {
             let k = u64::from(round * 7 % 251);
             c.eq(call(g, k).into(), k)?;
         }
-        c.ok(free(base, 0, MEM_RELEASE).0)
+        c.ok(free(base, 0, MEM_RELEASE).0)?;
+        // A direct call into code on another page, the callee rewritten
+        // and the caller not: the caller must reach the new callee.
+        let (s, two, _) = allocate(0, 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        c.ok(s)?;
+        let (caller, callee) = (two, two + PAGE);
+        let rel = (callee - (caller + 5)) as u32;
+        let mut stub = [0xe8, 0, 0, 0, 0, 0xc3];
+        stub[1..5].copy_from_slice(&rel.to_le_bytes());
+        put(caller, &stub);
+        for round in 0..ROUNDS {
+            returns(callee, value(round));
+            for _ in 0..3 {
+                c.eq(call(caller, 0).into(), value(round).into())?;
+            }
+        }
+        c.ok(free(two, 0, MEM_RELEASE).0)
     }
 
     static CODE: AtomicUsize = AtomicUsize::new(0);

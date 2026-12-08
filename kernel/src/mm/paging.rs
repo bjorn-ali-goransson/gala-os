@@ -194,6 +194,13 @@ pub trait Format {
     fn execute_only(_phys: u64) -> Option<u64> {
         None
     }
+    /// A user-half 4 KiB leaf of data the kernel writes for EL0 to read
+    /// and nothing else (the x64 JIT's indirect-branch table): readable
+    /// at user level, writable by nobody, executable by nobody. None
+    /// where the format has no such page.
+    fn user_read_only(_phys: u64) -> Option<u64> {
+        None
+    }
     /// The leaf `e` write-protected because code translated from its page
     /// is cached (the x64 JIT's `jit_wp`, ARCHITECTURE "The x64 JIT on
     /// ARM64": a write faults, and its handler drops the translations and
@@ -483,6 +490,25 @@ impl Format for Vmsa {
                 | BORROWED,
         )
     }
+
+    /// AP = 0b11 (EL1 and EL0 read-only), UXN and PXN set, not global.
+    fn user_read_only(phys: u64) -> Option<u64> {
+        use vmsa::*;
+        let attrs = (CacheMode::WriteBack as u64) << 2;
+        Some(
+            phys | VALID
+                | TABLE_OR_PAGE
+                | attrs
+                | AP_USER
+                | AP_READ_ONLY
+                | INNER_SHAREABLE
+                | AF
+                | NOT_GLOBAL
+                | PXN
+                | UXN
+                | BORROWED,
+        )
+    }
 }
 
 /// Access to page-table frames by physical frame.
@@ -617,6 +643,31 @@ impl<M: TableMemory, F: Format> Mapper<M, F> {
         alloc: &mut impl FnMut() -> Option<Frame>,
     ) -> Result<(), MapError> {
         let leaf = F::execute_only(phys).ok_or(MapError::BadAddress)?;
+        self.map_borrowed(virt, phys, leaf, alloc)
+    }
+
+    /// As `map_execute_only`, a page EL0 may only read
+    /// (`Format::user_read_only`); the caller writes it through another
+    /// view.
+    pub fn map_user_read_only(
+        &mut self,
+        virt: u64,
+        phys: u64,
+        alloc: &mut impl FnMut() -> Option<Frame>,
+    ) -> Result<(), MapError> {
+        let leaf = F::user_read_only(phys).ok_or(MapError::BadAddress)?;
+        self.map_borrowed(virt, phys, leaf, alloc)
+    }
+
+    /// Puts `leaf` (a borrowed frame's, at `phys`) at `virt`, inside the
+    /// space's own root entries.
+    fn map_borrowed(
+        &mut self,
+        virt: u64,
+        phys: u64,
+        leaf: u64,
+        alloc: &mut impl FnMut() -> Option<Frame>,
+    ) -> Result<(), MapError> {
         if !F::valid_virt(virt)
             || !virt.is_multiple_of(PAGE_SIZE)
             || !phys.is_multiple_of(PAGE_SIZE)
@@ -1589,6 +1640,26 @@ mod tests {
 
         let (mut x, mut alloc) = setup();
         assert_eq!(x.map_execute_only(0x40_0000, 0x7000, &mut alloc), Err(MapError::BadAddress));
+    }
+
+    /// The JIT's lookup table page: AP=11 (EL0 and EL1 read-only), UXN
+    /// and PXN set, not global, borrowed; not a page of the program's.
+    #[test]
+    fn vmsa_user_read_only_page() {
+        assert_eq!(Vmsa::user_read_only(0x7000), Some(0x00e0_0000_0000_7fc3));
+        assert_eq!(X86::user_read_only(0x7000), None);
+        let flags = Vmsa::leaf_flags(0x00e0_0000_0000_7fc3, false);
+        assert!(flags.user && !flags.writable && !flags.executable && flags.borrowed);
+
+        let (mut m, mut alloc) = setup_vmsa();
+        m.map_user_read_only(USER_END, 0x7000, &mut alloc).unwrap();
+        assert_eq!(m.leaf_4k(USER_END).unwrap().0, 0x00e0_0000_0000_7fc3);
+        let mut user = Vec::new();
+        m.for_each_user_leaf(&mut |v, _| user.push(v));
+        assert_eq!(user, [], "above the program's half");
+        let (mut tables, mut leaves) = (0, Vec::new());
+        m.destroy(&mut |_| tables += 1, &mut |f| leaves.push(f.number()), &mut |_| {});
+        assert_eq!((tables, leaves), (4, vec![]), "the frame kept");
     }
 
     #[test]

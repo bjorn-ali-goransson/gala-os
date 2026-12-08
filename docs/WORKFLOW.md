@@ -1646,6 +1646,13 @@ Pitfalls:
   `x64jit <opcode> interpreted` rows (what to translate next, by hits).
   To tell a JIT bug from a program's, run the same twin without
   `x64jit=on` (`arm_x64_<name>`): the interpreter is the reference.
+- Chaining: `chain_test` runs on x86-64, natively and interpreted in
+  gala-um, and in both twin lists; it prints `chain_test: work took N
+  ms`, the number to compare between runs of one machine (interpreted,
+  translated). The `x64jit:` line's instructions per entry say how
+  long chains run, its links, undone links, table fills, budget and IRQ
+  ends what chaining did. `cargo test -p x64jit --test diff
+  chained_loops` is the host check of the chained harness.
 - Self-modifying code: `smc_test` runs on x86-64, in gala-um
   (`um-test 'smc_test$'`, `--interp`) and in both twin lists. A stale
   translation shows as a wrong return value (`check N got X want Y`);
@@ -1679,6 +1686,17 @@ Pitfalls:
   `UserSpace::copy_in` must unguard first (`UserSpace::unguard_code`):
   a guarded page is read-only for the processor, and the blocks of
   that page must go before the bytes change.
+- An `svc` exit's frame holds the address after the `svc`
+  (`frame.ip() - 4` is the exit): `Cache::chain` and `Cache::left`
+  find the block and the link from it.
+- The budget in x28 is the chain's accounting: a block takes its count
+  at its entry, so a fault in it gives back the instructions of the
+  block from the faulting one on, and an IRQ's mark (2^62) is added
+  back before anything reads it. A translated sequence that touched
+  x28 (or x27) would break both; the translator never allocates them.
+- Undo a block's links and empty its table slot when it is retired,
+  not when it is freed: once retired nothing may reach it anew, and a
+  freed block's words are another block's.
 - A dropped block's memory is reused only two epochs later
   (`Cache::reclaim`): a thread may still be inside it. Every return
   from `jit::call` must reach `Cache::left` (through `jit_left`), or

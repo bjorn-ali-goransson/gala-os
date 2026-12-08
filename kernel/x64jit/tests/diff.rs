@@ -211,6 +211,11 @@ struct Counts {
     interpreted: u64,
     faults: u64,
     aligns: u64,
+    /// Chained: links made, table slots filled, BUDGET exits, IRQs.
+    links: u64,
+    fills: u64,
+    budgets: u64,
+    irqs: u64,
 }
 
 const HOST: u64 = 0x7000_0000_0000;
@@ -362,6 +367,353 @@ fn jit(
                 st.rip, block.words
             ),
         }
+    }
+}
+
+/// How the chained harness runs a program.
+#[derive(Clone, Copy)]
+struct Run {
+    /// Guest instructions in all.
+    budget: u64,
+    /// The most a chain may run (the kernel's budget between its
+    /// user-return hooks).
+    cap: u64,
+    /// About how many host instructions between IRQs (0: none).
+    irq: u64,
+    /// Every empty slot of the table filled with the last block put in
+    /// it: lookups of other rips must miss through its check.
+    collide: bool,
+}
+
+/// Where the chained harness keeps the indirect-branch table (outside
+/// the guest's pages, read through `Chained`'s memory).
+const TABLE_VA: u64 = 0x7100_0000_0000;
+
+/// A block in the chained harness's cache.
+struct CBlock {
+    rip: u64,
+    start: usize,
+    entry: usize,
+    insns: u32,
+    points: Vec<Point>,
+    links: [Option<translate::Link>; translate::MAX_LINKS],
+}
+
+/// The chained harness's code cache: one buffer at `HOST` (word 0 the
+/// miss stub, `svc NEXT`), blocks appended, the table, the links made.
+struct Chained {
+    code: Vec<u32>,
+    blocks: Vec<CBlock>,
+    by_rip: HashMap<u64, Option<usize>>,
+    table: Vec<u64>,
+}
+
+/// The guest's memory with the table readable at `TABLE_VA`.
+struct WithTable<'a> {
+    guest: &'a mut Guest,
+    table: &'a [u64],
+}
+
+impl SimMem for WithTable<'_> {
+    fn load(&mut self, addr: u64, size: usize) -> Result<u64, MemErr> {
+        let end = TABLE_VA + self.table.len() as u64 * 8;
+        if (TABLE_VA..end).contains(&addr) {
+            assert!(size == 8 && addr.is_multiple_of(8), "a table read of {size} at {addr:#x}");
+            return Ok(self.table[((addr - TABLE_VA) / 8) as usize]);
+        }
+        SimMem::load(self.guest, addr, size)
+    }
+    fn store(&mut self, addr: u64, size: usize, value: u64) -> Result<(), MemErr> {
+        SimMem::store(self.guest, addr, size, value)
+    }
+}
+
+impl Chained {
+    fn new() -> Self {
+        Chained {
+            code: vec![a64_svc_next()],
+            blocks: Vec::new(),
+            by_rip: HashMap::new(),
+            table: vec![HOST; regs::TABLE_SLOTS],
+        }
+    }
+
+    /// The block at `rip`, translated now if need be (None: the
+    /// interpreter's).
+    fn find(
+        &mut self,
+        guest: &mut Guest,
+        rip: u64,
+        opt: Options,
+        counts: &mut Counts,
+    ) -> Option<usize> {
+        if let Some(&b) = self.by_rip.get(&rip) {
+            return b;
+        }
+        let mut words = vec![0u32; 4096];
+        let mut points = vec![Point::default(); 64];
+        let b = match translate::translate(guest, rip, &mut words, &mut points, opt) {
+            Ok(b) => b,
+            Err(Refused::Interpret(_) | Refused::Fetch) => {
+                self.by_rip.insert(rip, None);
+                return None;
+            }
+            Err(Refused::NoRoom) => panic!("no room for one instruction at {rip:#x}"),
+        };
+        counts.translated += u64::from(b.insns);
+        counts.words += b.words as u64;
+        let start = self.code.len();
+        self.code.extend_from_slice(&words[..b.words]);
+        points.truncate(b.insns as usize);
+        self.blocks.push(CBlock {
+            rip,
+            start,
+            entry: b.entry as usize,
+            insns: b.insns,
+            points,
+            links: b.links,
+        });
+        self.by_rip.insert(rip, Some(self.blocks.len() - 1));
+        Some(self.blocks.len() - 1)
+    }
+
+    /// The block whose words hold `pc`.
+    fn block_at(&self, pc: u64) -> usize {
+        let word = ((pc - HOST) / 4) as usize;
+        let i = self.blocks.partition_point(|b| b.start <= word);
+        assert!(i > 0, "pc {pc:#x} before every block");
+        i - 1
+    }
+}
+
+fn a64_svc_next() -> u32 {
+    x64jit::a64::svc(exit::NEXT)
+}
+
+/// Translated code chained on the simulator, as the kernel runs it
+/// (ROADMAP XT step 2's step 8): a direct exit linked to its target on
+/// its first use, an indirect one's miss filling the table, the budget in
+/// x28, IRQs marking it (`Run`).
+fn jit_chained(
+    s: &State,
+    guest: &mut Guest,
+    opt: Options,
+    run: Run,
+    counts: &mut Counts,
+) -> (State, End) {
+    let Run { budget, cap, irq, collide } = run;
+    let mut c = Chained::new();
+    let mut st = *s;
+    let mut retired = 0;
+    // Host instructions to the next IRQ: `irq` plus a varying part, so a
+    // chain the IRQ ends at its first block runs further the next time.
+    let mut to_irq = irq;
+    let mut seed = irq | 1;
+    loop {
+        if retired >= budget {
+            return (st, End::Budget);
+        }
+        if st.rflags & TF != 0 {
+            let (n, e) = interpret(&st, guest, 1);
+            st = n;
+            retired += 1;
+            counts.interpreted += 1;
+            if let End::Exit(e) = e {
+                return (st, End::Exit(e));
+            }
+            continue;
+        }
+        let Some(first) = c.find(guest, st.rip, opt, counts) else {
+            let (n, e) = interpret(&st, guest, 1);
+            st = n;
+            retired += 1;
+            counts.interpreted += 1;
+            if let End::Exit(e) = e {
+                return (st, End::Exit(e));
+            }
+            continue;
+        };
+        counts.blocks += 1;
+        let mut sim = Sim::default();
+        sim.x[..16].copy_from_slice(&st.gpr);
+        for r in 22..31 {
+            sim.x[r] = 0xdead_beef_0000_0000 | r as u64;
+        }
+        sim.x[16] = 0x5151;
+        sim.x[17] = 0x7171;
+        sim.x[18] = GS_BASE;
+        let f = regs::from_rflags(st.rflags);
+        (sim.nzcv, sim.x[19], sim.x[20], sim.x[21]) = (f.nzcv, f.other, f.af_src, f.pf_src);
+        sim.x[27] = TABLE_VA;
+        let given = (budget - retired).min(cap).max(64);
+        sim.x[28] = given;
+        sim.pc = HOST + (c.blocks[first].start + c.blocks[first].entry) as u64 * 4;
+        let stop = loop {
+            let mut mem = WithTable { guest, table: &c.table };
+            let before = sim.retired;
+            let stop = sim.run(&c.code, HOST, &mut mem, if irq == 0 { 1_000_000 } else { to_irq });
+            if irq == 0 {
+                break stop;
+            }
+            if stop == Stop::Limit {
+                // An IRQ: the kernel marks the budget (once).
+                if (sim.x[28] as i64) > -((regs::MARK / 2) as i64) {
+                    sim.x[28] = sim.x[28].wrapping_sub(regs::MARK);
+                }
+                counts.irqs += 1;
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                to_irq = irq + (seed >> 33) % 512;
+                continue;
+            }
+            to_irq = to_irq.saturating_sub(sim.retired - before).max(1);
+            break stop;
+        };
+        let mut left = sim.x[28];
+        if (left as i64) < -((regs::MARK / 2) as i64) {
+            left = left.wrapping_add(regs::MARK);
+        }
+        assert!((left as i64) >= 0 && left <= given, "budget {given} came back as {left:#x}");
+        let ran = given - left;
+        st.gpr.copy_from_slice(&sim.x[..16]);
+        let flags = |inverted| {
+            regs::to_rflags(
+                &FlagState {
+                    nzcv: sim.nzcv,
+                    other: sim.x[19],
+                    af_src: sim.x[20],
+                    pf_src: sim.x[21],
+                },
+                inverted,
+            )
+        };
+        // The block a pc is in, the point of a fault there, and the
+        // instructions of that block not run.
+        let fault_point = |pc: u64| {
+            let b = &c.blocks[c.block_at(pc)];
+            let off = ((pc - HOST) / 4) as usize - b.start;
+            let p = *translate::locate(&b.points, off as u32)
+                .expect("a fault inside a guest instruction");
+            let before = b.points.partition_point(|q| q.host < p.host) as u64;
+            (b.rip + u64::from(p.guest), p, u64::from(b.insns) - before)
+        };
+        match stop {
+            Stop::Svc(exit::NEXT) => {
+                retired += ran;
+                st.rip = sim.x[16];
+                st.rflags = flags(false);
+                // The exit's svc: a direct exit's (link it), else a miss
+                // of the table (fill its slot).
+                let word = ((sim.pc - 4 - HOST) / 4) as usize;
+                let from = (word > 0).then(|| c.block_at(sim.pc - 4));
+                let link = from.and_then(|b| {
+                    let blk = &c.blocks[b];
+                    (0..translate::MAX_LINKS)
+                        .find(|&i| blk.links[i].is_some_and(|l| blk.start + l.svc as usize == word))
+                        .map(|i| (b, i))
+                });
+                if let Some(t) = c.find(guest, st.rip, opt, counts) {
+                    let target = c.blocks[t].start + c.blocks[t].entry;
+                    match link {
+                        Some((b, i)) => {
+                            let l = c.blocks[b].links[i].expect("found");
+                            assert_eq!(l.target, st.rip, "a link's target");
+                            let at = c.blocks[b].start + l.patch as usize;
+                            assert_eq!(c.code[at], x64jit::a64::NOP, "an unlinked exit");
+                            c.code[at] = x64jit::a64::b(target as i32 - at as i32);
+                            counts.links += 1;
+                        }
+                        None => {
+                            let at = HOST + c.blocks[t].start as u64 * 4;
+                            c.table[regs::table_slot(st.rip)] = at;
+                            counts.fills += 1;
+                            if collide {
+                                // Collisions: every empty slot leads to
+                                // this block, whose check must send any
+                                // other rip to the miss.
+                                for slot in c.table.iter_mut().filter(|e| **e == HOST) {
+                                    *slot = at;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Stop::Svc(exit::BUDGET) => {
+                retired += ran;
+                st.rip = sim.x[16];
+                st.rflags = flags(false);
+                counts.budgets += 1;
+            }
+            Stop::Svc(exit::INTERP) => {
+                retired += ran;
+                st.rip = sim.x[16];
+                st.rflags = flags(false);
+                let (n, e) = interpret(&st, guest, 1);
+                st = n;
+                counts.interpreted += 1;
+                if let End::Exit(e) = e {
+                    return (st, End::Exit(e));
+                }
+            }
+            Stop::Svc(exit::SYSCALL) => {
+                st.rip = sim.x[16];
+                st.rflags = flags(false);
+                st.gpr[1] = st.rip;
+                st.gpr[11] = st.rflags;
+                return (st, End::Exit(Exit::Syscall));
+            }
+            Stop::Svc(exit::EXC) => {
+                st.rip = sim.x[16];
+                st.rflags = flags(false);
+                return (
+                    st,
+                    End::Exit(Exit::Exception { vector: sim.x[17] as u8, error: 0, cr2: None }),
+                );
+            }
+            Stop::Fault { pc, addr, write, present } => {
+                counts.faults += 1;
+                let (rip, p, not_run) = fault_point(pc);
+                assert!(ran >= not_run, "a fault's accounting");
+                st.rip = rip;
+                st.rflags = flags(p.inverted);
+                let error = u64::from(present) | u64::from(write) << 1 | 4;
+                return (st, End::Exit(Exit::Exception { vector: 14, error, cr2: Some(addr) }));
+            }
+            Stop::Align { pc, .. } => {
+                counts.aligns += 1;
+                let (rip, p, not_run) = fault_point(pc);
+                retired += ran - not_run;
+                st.rip = rip;
+                st.rflags = flags(p.inverted);
+                let (n, e) = interpret(&st, guest, 1);
+                st = n;
+                retired += 1;
+                counts.interpreted += 1;
+                if let End::Exit(e) = e {
+                    return (st, End::Exit(e));
+                }
+            }
+            other => {
+                panic!("simulator stopped: {other:x?} in a chain from {:#x}", c.blocks[first].rip)
+            }
+        }
+    }
+}
+
+/// Translated code, chained or not as `opt` says.
+fn run_jit(
+    s: &State,
+    guest: &mut Guest,
+    opt: Options,
+    budget: u64,
+    irq: u64,
+    counts: &mut Counts,
+) -> (State, End) {
+    if opt.chain {
+        let run = Run { budget, cap: u64::MAX, irq, collide: false };
+        jit_chained(s, guest, opt, run, counts)
+    } else {
+        jit(s, guest, opt, budget, counts)
     }
 }
 
@@ -726,8 +1078,8 @@ fn native() {
             let s = State { gpr, rip: CODE, rflags };
             let (want, we) = interpret(&s, &mut guest.clone(), 100);
             let mut counts = Counts::default();
-            let opt = Options { flagm: rng.below(2) == 0, max_insns: 64 };
-            let (got, ge) = jit(&s, &mut guest.clone(), opt, 100, &mut counts);
+            let opt = Options { flagm: rng.below(2) == 0, max_insns: 64, chain: rng.below(2) == 0 };
+            let (got, ge) = run_jit(&s, &mut guest.clone(), opt, 100, 0, &mut counts);
             // ADC and SBB of 8 and 16 bits are the interpreter's.
             let narrow_carry = (case.text.starts_with("adc") || case.text.starts_with("sbb"))
                 && [" al", " ah", " cx", " dh", " dl"].iter().any(|r| case.text.contains(r));
@@ -884,8 +1236,13 @@ fn random_programs() {
         let mut g1 = guest.clone();
         let (want, we) = interpret(&s, &mut g1, 2000);
         let mut g2 = guest.clone();
-        let opt = Options { flagm: rng.below(2) == 0, max_insns: 1 + rng.below(64) as u32 };
-        let (got, ge) = jit(&s, &mut g2, opt, 2000, &mut counts);
+        let opt = Options {
+            flagm: rng.below(2) == 0,
+            max_insns: 1 + rng.below(64) as u32,
+            chain: rng.below(2) == 0,
+        };
+        let irq = if rng.below(4) == 0 { 1 + rng.below(200) } else { 0 };
+        let (got, ge) = run_jit(&s, &mut g2, opt, 2000, irq, &mut counts);
         if we == End::Budget || ge == End::Budget {
             skipped += 1;
             continue;
@@ -911,4 +1268,109 @@ fn random_programs() {
     );
     assert!(compared > rounds * 2 / 3);
     assert!(counts.translated > 20 * counts.interpreted / 10, "{counts:?}");
+}
+
+/// Loop bodies for `chained_loops`: instructions on eax, edx, ebx, esi
+/// and memory at rdi (translated forms, a few the interpreter takes, a
+/// short forward Jcc), never touching ecx (the loop's count), r9 (a
+/// function's address), rdi or rsp.
+fn loop_insn(rng: &mut Rng, out: &mut Vec<u8>) {
+    let disp = (rng.below(32) * 4) as u8;
+    let imm = rng.below(256) as u8;
+    let insn: &[u8] = match rng.below(18) {
+        0 => &[0x01, 0xd8],
+        1 => &[0x29, 0xd0],
+        2 => &[0x31, 0xc2],
+        3 => &[0x21, 0xd3],
+        4 => &[0x09, 0xc6],
+        5 => &[0x8d, 0x74, 0x50, 0x05],
+        6 => &[0x89, 0x47, disp],
+        7 => &[0x03, 0x47, disp],
+        8 => &[0x83, 0xc0, imm],
+        9 => &[0x83, 0xfa, imm],
+        10 => &[0x0f, 0x4c, 0xc3],
+        11 => &[0x0f, 0x94, 0xc3],
+        12 => &[0x11, 0xd0],
+        13 => &[0x19, 0xde],
+        14 => &[0x48, 0xc1, 0xe0, 0x03],
+        15 => &[0xf7, 0xd0],
+        16 => &[0x48, 0x0f, 0xaf, 0xc2],
+        _ => &[0x70 | (imm & 0xf), 0x02, 0x01, 0xd8],
+    };
+    out.extend_from_slice(insn);
+}
+
+/// Loops of calls, chained (ROADMAP XT step 2's step 8): `mov ecx, K;
+/// lea r9, [F]; L: body; call r9; body; call F; dec ecx; jnz L; int3;
+/// F: body; ret`, so direct exits are linked and run again, returns and
+/// `call r9` go through the table, a small budget per chain ends chains
+/// by BUDGET and IRQs mark them: translated = interpreted.
+#[test]
+fn chained_loops() {
+    let mut rng = Rng(0x5eed_c4a1_2d3b_0001);
+    let mut counts = Counts::default();
+    let mut compared = 0;
+    for round in 0..1500 {
+        let mut code = Vec::new();
+        let k = 1 + rng.below(30) as u32;
+        code.push(0xb9);
+        code.extend_from_slice(&k.to_le_bytes());
+        // lea r9, [rip + F]: patched below.
+        code.extend_from_slice(&[0x4c, 0x8d, 0x0d, 0, 0, 0, 0]);
+        let lea_end = code.len();
+        let top = code.len();
+        for _ in 0..rng.below(12) {
+            loop_insn(&mut rng, &mut code);
+        }
+        code.extend_from_slice(&[0x41, 0xff, 0xd1]);
+        for _ in 0..rng.below(12) {
+            loop_insn(&mut rng, &mut code);
+        }
+        code.push(0xe8);
+        let call_at = code.len();
+        code.extend_from_slice(&[0; 4]);
+        code.extend_from_slice(&[0xff, 0xc9, 0x0f, 0x85]);
+        let back = top as i32 - (code.len() as i32 + 4);
+        code.extend_from_slice(&back.to_le_bytes());
+        code.push(0xcc);
+        let f = code.len();
+        for _ in 0..rng.below(10) {
+            loop_insn(&mut rng, &mut code);
+        }
+        code.push(0xc3);
+        code[lea_end - 4..lea_end].copy_from_slice(&((f - lea_end) as i32).to_le_bytes());
+        code[call_at..call_at + 4].copy_from_slice(&((f - (call_at + 4)) as i32).to_le_bytes());
+
+        let mut guest = layout();
+        guest.poke(CODE, &code);
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.operand();
+        }
+        gpr[7] = DATA + 0x100;
+        gpr[4] = STACK + 0x1000;
+        let s = State { gpr, rip: CODE, rflags: rng.status() };
+        let mut g1 = guest.clone();
+        let (want, we) = interpret(&s, &mut g1, 100_000);
+        let mut g2 = guest.clone();
+        let opt =
+            Options { flagm: rng.below(2) == 0, max_insns: 1 + rng.below(16) as u32, chain: true };
+        let cap = 64 + rng.below(400);
+        let irq = if rng.below(2) == 0 { 1 + rng.below(300) } else { 0 };
+        let run = Run { budget: 100_000, cap, irq, collide: rng.below(2) == 0 };
+        let (got, ge) = jit_chained(&s, &mut g2, opt, run, &mut counts);
+        let program: Vec<String> = code.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            we,
+            End::Exit(Exit::Exception { vector: 3, error: 0, cr2: None }),
+            "round {round}"
+        );
+        assert_eq!(ge, we, "round {round}: how it stopped; program {}", program.join(" "));
+        assert_eq!(got, want, "round {round}: state; program {}", program.join(" "));
+        assert!(g2.same(&g1).is_none(), "round {round}: memory; program {}", program.join(" "));
+        compared += 1;
+    }
+    eprintln!("chained_loops: {compared} compared; {counts:?}");
+    assert!(counts.links > 1000 && counts.fills > 1000, "{counts:?}");
+    assert!(counts.budgets > 100 && counts.irqs > 100, "{counts:?}");
 }
