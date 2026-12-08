@@ -1646,6 +1646,15 @@ Pitfalls:
   `x64jit <opcode> interpreted` rows (what to translate next, by hits).
   To tell a JIT bug from a program's, run the same twin without
   `x64jit=on` (`arm_x64_<name>`): the interpreter is the reference.
+- `x64jit=diff` tells a translator bug from a program's without a
+  second run: the `arm_x64_diff_*` twins, or any boot with it. Read
+  the `x64jit: diverged at` lines: what differed first, then both
+  sides' registers (`r0`..`r15` are rax..r15), the block's guest bytes
+  (disassemble them with `objdump -D -b binary -mi386:x86-64`) and its
+  host words (llvm-objdump of the words as AArch64). A store the shadow
+  makes is looked up by the frame's byte, not the guest address: keyed
+  by address, a load through a second mapping of the frame missed it
+  and reported a divergence that was the shadow's.
 - Chaining: `chain_test` runs on x86-64, natively and interpreted in
   gala-um, and in both twin lists; it prints `chain_test: work took N
   ms`, the number to compare between runs of one machine (interpreted,

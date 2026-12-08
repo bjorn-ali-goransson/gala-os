@@ -424,6 +424,12 @@ impl UserSpace {
         self.jit.place_probe(&mut self.mapper)
     }
 
+    /// `x64jit=diff`'s report of the block at `va` (`jit::Cache::describe`).
+    #[cfg(emulates_x64)]
+    pub(super) fn jit_describe(&self, va: u64, out: &mut [u32]) -> Option<(u64, u32, usize)> {
+        self.jit.describe(va, out)
+    }
+
     /// The guest rip of the translated code at `pc` (`jit::Cache::guest_rip_of`).
     #[cfg(emulates_x64)]
     pub fn jit_guest_rip(&self, pc: u64) -> Option<u64> {

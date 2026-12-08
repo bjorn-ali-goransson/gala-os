@@ -50,15 +50,17 @@ pub trait GuestSpace {
     }
     /// Runs the thread from `cpu` in the space's translated code (the x64
     /// JIT: the aarch64 kernel's, `x64jit=on`) for about `budget` guest
-    /// instructions, `interpret` running one instruction for it in the
-    /// interpreter (what the JIT leaves to it): how it stopped, its work
-    /// in `work`. None: no JIT here, the interpreter runs the budget.
+    /// instructions, `interpret` running `n` instructions for it in the
+    /// interpreter (what the JIT leaves to it; with a `StoreLog`, on a
+    /// shadow that writes nothing and logs its stores: `x64jit=diff`): how
+    /// it stopped, its work in `work`. None: no JIT here, the interpreter
+    /// runs the budget.
     fn run_translated(
         &self,
         _cpu: &mut Cpu,
         _budget: u64,
         _work: &mut JitWork,
-        _interpret: &mut dyn FnMut(&mut Cpu) -> Exit,
+        _interpret: &mut Interpret<'_>,
     ) -> Option<Exit> {
         None
     }
@@ -204,6 +206,12 @@ pub struct JitWork {
     /// Chains ended by the budget, and at the next block after an IRQ.
     pub budget_exits: u64,
     pub irq_exits: u64,
+    /// `x64jit=diff`: blocks run by the interpreter on a shadow too and
+    /// compared, those that diverged, those not compared (another thread
+    /// in the process, a store log too long).
+    pub compared: u64,
+    pub diverged: u64,
+    pub uncompared: u64,
 }
 
 impl JitWork {
@@ -212,7 +220,7 @@ impl JitWork {
     }
 }
 
-const JIT_FIELDS: usize = 20;
+const JIT_FIELDS: usize = 23;
 
 /// The JIT's counters of a process (`Counters`).
 #[derive(Debug, Default)]
@@ -245,6 +253,9 @@ impl JitCounters {
             w.fills,
             w.budget_exits,
             w.irq_exits,
+            w.compared,
+            w.diverged,
+            w.uncompared,
         ]
     }
 
@@ -280,6 +291,9 @@ impl JitCounters {
             fills: v(17),
             budget_exits: v(18),
             irq_exits: v(19),
+            compared: v(20),
+            diverged: v(21),
+            uncompared: v(22),
         }
     }
 }
@@ -387,11 +401,142 @@ impl Counters {
                 j.budget_exits,
                 j.irq_exits,
             );
+            if j.compared | j.uncompared != 0 {
+                crate::info!(
+                    "x64jit: {what}: x64jit=diff: {} blocks compared with the interpreter, {} \
+                     diverged, {} not compared",
+                    j.compared,
+                    j.diverged,
+                    j.uncompared,
+                );
+            }
         }
     }
 }
 
 /// The run's counters on the host platforms (one program at a time).
+/// `GuestSpace::run_translated`'s way into the interpreter: `n`
+/// instructions from `cpu`, on the shadow when a log is given.
+pub type Interpret<'a> = dyn FnMut(&mut Cpu, u64, Option<&mut StoreLog>) -> Exit + 'a;
+
+/// The stores of the interpreter's shadow run (`x64jit=diff`): what each
+/// byte it wrote would hold, in order (a later one wins), none written;
+/// by guest address and by the frame's byte (`host`), which is what its
+/// loads look up: two mappings of one frame see each other's stores.
+pub struct StoreLog {
+    pub bytes: alloc::vec::Vec<LoggedByte>,
+    /// More than `STORE_LOG_BYTES` (or no memory for them): not compared.
+    pub full: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LoggedByte {
+    pub addr: u64,
+    host: usize,
+    pub value: u8,
+}
+
+/// The most bytes a shadow run logs (a block's: 64 instructions).
+pub const STORE_LOG_BYTES: usize = 1024;
+
+/// Where `len` bytes of a span (`SpaceBus::span`) are in the frames.
+fn host_of(spans: [(usize, usize); 2], k: usize) -> usize {
+    let [(a, n), (b, _)] = spans;
+    if k < n { a + k } else { b + (k - n) }
+}
+
+impl StoreLog {
+    /// An empty log with room for `STORE_LOG_BYTES` (else full already).
+    pub fn new() -> Self {
+        let mut bytes = alloc::vec::Vec::new();
+        let full = bytes.try_reserve_exact(STORE_LOG_BYTES).is_err();
+        StoreLog { bytes, full }
+    }
+
+    fn put(&mut self, addr: u64, spans: [(usize, usize); 2], data: &[u8]) {
+        for (k, &value) in data.iter().enumerate() {
+            if self.bytes.len() == STORE_LOG_BYTES {
+                self.full = true;
+                return;
+            }
+            let b =
+                LoggedByte { addr: addr.wrapping_add(k as u64), host: host_of(spans, k), value };
+            // Within the room reserved by `new`.
+            let _ = crate::mm::heap::TryVec::try_push(&mut self.bytes, b);
+        }
+    }
+
+    fn overlay(&self, spans: [(usize, usize); 2], buf: &mut [u8]) {
+        if self.bytes.is_empty() {
+            return;
+        }
+        for (k, b) in buf.iter_mut().enumerate() {
+            let host = host_of(spans, k);
+            if let Some(e) = self.bytes.iter().rev().find(|e| e.host == host) {
+                *b = e.value;
+            }
+        }
+    }
+}
+
+impl Default for StoreLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The interpreter's bus as a shadow: reads and permission checks as the
+/// space's (faults included), stores only logged, reads seeing them.
+struct ShadowBus<'a, 'b, S: GuestSpace> {
+    bus: &'a mut SpaceBus<'b, S>,
+    log: &'a mut StoreLog,
+}
+
+impl<S: GuestSpace> Bus for ShadowBus<'_, '_, S> {
+    fn load(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), MemFault> {
+        self.bus.load(addr, buf)?;
+        let spans = self.bus.span(addr, buf.len(), Access::Read)?;
+        self.log.overlay(spans, buf);
+        Ok(())
+    }
+
+    fn store(&mut self, addr: u64, data: &[u8]) -> Result<(), MemFault> {
+        let spans = self.bus.span(addr, data.len(), Access::Write)?;
+        self.log.put(addr, spans, data);
+        Ok(())
+    }
+
+    fn fetch(&mut self, addr: u64, buf: &mut [u8]) -> (usize, Option<MemFault>) {
+        let (n, f) = self.bus.fetch(addr, buf);
+        if let Ok(spans) = self.bus.span(addr, n, Access::Fetch) {
+            self.log.overlay(spans, &mut buf[..n]);
+        }
+        (n, f)
+    }
+
+    fn cmpxchg(
+        &mut self,
+        addr: u64,
+        size: u8,
+        expected: u128,
+        new: u128,
+    ) -> Result<u128, MemFault> {
+        let n = usize::from(size).min(16);
+        let spans = self.bus.span(addr, n, Access::Write)?;
+        let mut b = [0u8; 16];
+        self.load(addr, &mut b[..n])?;
+        let old = u128::from_le_bytes(b);
+        if old == expected {
+            self.log.put(addr, spans, &new.to_le_bytes()[..n]);
+        }
+        Ok(old)
+    }
+
+    fn rdtsc(&mut self) -> u64 {
+        self.bus.rdtsc()
+    }
+}
+
 #[cfg(host_std)]
 static TOTALS: Counters = Counters::new();
 
@@ -744,12 +889,14 @@ pub fn run<S: GuestSpace, H: Host>(space: &S, regs: &UserRegs, gs_base: u64) -> 
         H::running_at(Some(cpu.rip));
         let started = crate::nt::platform::monotonic_ns();
         let mut jit = JitWork::default();
-        let exit = match space
-            .run_translated(&mut cpu, H::BUDGET, &mut jit, &mut |c| x64emu::run(c, &mut bus, 1))
-        {
-            Some(exit) => exit,
-            None => x64emu::run(&mut cpu, &mut bus, H::BUDGET),
-        };
+        let exit =
+            match space.run_translated(&mut cpu, H::BUDGET, &mut jit, &mut |c, n, log| match log {
+                None => x64emu::run(c, &mut bus, n),
+                Some(log) => x64emu::run(c, &mut ShadowBus { bus: &mut bus, log }, n),
+            }) {
+                Some(exit) => exit,
+                None => x64emu::run(&mut cpu, &mut bus, H::BUDGET),
+            };
         let s = cpu.stats;
         H::account(&Work {
             retired: s.retired - counted.retired,
@@ -943,7 +1090,7 @@ impl GuestSpace for crate::arch::user_space::SpaceLock {
         cpu: &mut Cpu,
         budget: u64,
         work: &mut JitWork,
-        interpret: &mut dyn FnMut(&mut Cpu) -> Exit,
+        interpret: &mut Interpret<'_>,
     ) -> Option<Exit> {
         crate::arch::jit::run(self, cpu, budget, work, interpret)
     }

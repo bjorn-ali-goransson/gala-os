@@ -6721,9 +6721,12 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       block's rip. `ARM64_X64_JIT_TWINS`: the x64 twins pass with
       `x64jit=on` (`arm_x64_jit_*`). Not yet: `x64jit=on` as the
       default (a decision for the owner now that step 9 is done).
-   6. `x64jit=diff`: each block also run by the interpreter on a
-      shadow, registers and stores compared, the first divergence
-      reported with its bytes.
+   6. Done: `x64jit=diff` (ARCHITECTURE "The x64 JIT on ARM64"): each
+      block also run by the interpreter on a shadow first, exit,
+      registers, RFLAGS and stores compared, divergences reported with
+      both sides' registers, guest bytes and host words;
+      `ARM64_X64_DIFF_TWINS` (the JIT twins but xmodify_test and
+      chain_test) agree on every block compared.
    7. Done (with step 8): the budget in x28, taken at each block's
       entry, and the IRQ's mark (an IRQ in translated code subtracts
       2^62 from the saved x28: the chain ends at its next block and the

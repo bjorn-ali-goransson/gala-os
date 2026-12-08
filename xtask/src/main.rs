@@ -6961,6 +6961,36 @@ const ARM64_X64_JIT_TWINS: &[&str] = &[
     "xmodify_test",
 ];
 
+/// The JIT twins also run with `x64jit=diff` (`arm_x64_diff_<name>`):
+/// blocks unchained, each run by the interpreter on a shadow first and
+/// compared, expecting the comparison's line with no divergence
+/// (ARCHITECTURE "The x64 JIT on ARM64"). Not here: xmodify_test (its
+/// threads leave nothing to compare: another thread could change memory
+/// between the two runs) and chain_test (5M instructions, each block
+/// interpreted beside its translation: past the scenario's 120 s).
+const ARM64_X64_DIFF_TWINS: &[&str] = &[
+    "hello",
+    "thread_test",
+    "wait_test",
+    "crash",
+    "abi_test",
+    "args_test",
+    "cow_test",
+    "async_test",
+    "dir_test",
+    "file_test",
+    "filemap_test",
+    "image_test",
+    "ledger_test",
+    "object_test",
+    "peb_test",
+    "section_test",
+    "smc_test",
+    "smp_test",
+    "vm_test",
+    "isa_test",
+];
+
 /// Where an ARM64 image keeps gala's x64 system DLLs, which an x64
 /// process loads in place of System32's ARM64 ones (the kernel's
 /// `nt::ntdll::PATH_X64`; ARCHITECTURE "x64 programs on ARM64").
@@ -6971,6 +7001,9 @@ const X64_ON_ARM64_SYSTEM_DIR: &str = "Windows/SysX8664";
 fn x64_twin_base(name: &str) -> Option<&'static str> {
     if let Some(base) = name.strip_prefix("arm_x64_jit_") {
         return ARM64_X64_JIT_TWINS.iter().copied().find(|t| *t == base);
+    }
+    if let Some(base) = name.strip_prefix("arm_x64_diff_") {
+        return ARM64_X64_DIFF_TWINS.iter().copied().find(|t| *t == base);
     }
     let base = name.strip_prefix("arm_x64_")?;
     ARM64_X64_TWINS.iter().copied().find(|t| *t == base)
@@ -7052,6 +7085,23 @@ fn scenarios() -> &'static [Scenario] {
             for program in run_programs(base.cmdline) {
                 expect.push(Box::leak(format!("x64jit: {program}.exe (pid ").into_boxed_str()));
             }
+            let base = *base;
+            all.push(Scenario { name, cmdline, expect: Vec::leak(expect), ..base });
+        }
+        for twin in ARM64_X64_DIFF_TWINS {
+            let Some(base) = all.iter().find(|s| s.name == format!("arm_x64_{twin}")) else {
+                panic!("ARM64_X64_DIFF_TWINS names {twin}, which is not in ARM64_X64_TWINS");
+            };
+            let name: &'static str = Box::leak(format!("arm_x64_diff_{twin}").into_boxed_str());
+            let cmdline: &'static str =
+                Box::leak(format!("{} x64jit=diff", base.cmdline).into_boxed_str());
+            // The twin's lines, and the comparison's for each program:
+            // blocks compared, none diverged.
+            let mut expect = base.expect.to_vec();
+            for program in run_programs(base.cmdline) {
+                expect.push(Box::leak(format!("x64jit: {program}.exe (pid ").into_boxed_str()));
+            }
+            expect.push("blocks compared with the interpreter, 0 diverged");
             let base = *base;
             all.push(Scenario { name, cmdline, expect: Vec::leak(expect), ..base });
         }

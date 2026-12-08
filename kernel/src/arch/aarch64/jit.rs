@@ -49,7 +49,7 @@ use super::interrupts::{
 use super::paging::{UserMapper, alloc_table};
 use super::syscall::{Gpr, UserRegs};
 use crate::arch::user_space::SpaceLock;
-use crate::arch::x64_interp::JitWork;
+use crate::arch::x64_interp::{Interpret, JitWork, StoreLog};
 use crate::mm::PAGE_SIZE;
 use crate::mm::frame::Frame;
 use crate::mm::heap::TryVec;
@@ -71,16 +71,20 @@ const MAX_INSNS: usize = 64;
 
 const OFF: u8 = 0;
 const ON: u8 = 1;
-/// `x64jit=`: off (the default: the interpreter alone) or on.
+const DIFF: u8 = 2;
+/// `x64jit=`: off (the default: the interpreter alone), on, or diff
+/// (blocks one at a time, each also run by the interpreter on a shadow
+/// and compared: `Shadow`).
 static MODE: AtomicU8 = AtomicU8::new(OFF);
 
-/// `x64jit=<on|off>` from the command line.
+/// `x64jit=<on|off|diff>` from the command line.
 pub fn set_mode(text: &str) {
     let mode = match text {
         "on" => ON,
         "off" => OFF,
+        "diff" => DIFF,
         _ => {
-            crate::warn!("x64jit: unknown mode {text:?} (on, off); the JIT stays off");
+            crate::warn!("x64jit: unknown mode {text:?} (on, off, diff); the JIT stays off");
             return;
         }
     };
@@ -89,7 +93,11 @@ pub fn set_mode(text: &str) {
 }
 
 fn enabled() -> bool {
-    MODE.load(Ordering::Relaxed) == ON
+    MODE.load(Ordering::Relaxed) != OFF
+}
+
+fn diffing() -> bool {
+    MODE.load(Ordering::Relaxed) == DIFF
 }
 
 /// Whether the probe ran (once a boot).
@@ -132,7 +140,8 @@ fn probe(space: &SpaceLock) {
 /// Whether the processor has FEAT_FlagM (ID_AA64ISAR0_EL1.TS: CFINV).
 fn options() -> Options {
     let flagm = (super::cpu::id_isar().0 >> 52) & 0xf != 0;
-    Options { flagm, max_insns: MAX_INSNS as u32, chain: true }
+    // Chained except under `x64jit=diff`, which compares block by block.
+    Options { flagm, max_insns: MAX_INSNS as u32, chain: !diffing() }
 }
 
 // ---- the code cache --------------------------------------------------------
@@ -252,6 +261,7 @@ pub(in crate::arch) enum Found {
     Block {
         va: u64,
         parity: u8,
+        insns: u32,
     },
     Interpret,
 }
@@ -376,7 +386,7 @@ impl Cache {
         let parity = (self.epoch & 1) as u8;
         self.inside[usize::from(parity)] += 1;
         let b = &self.blocks[index as usize];
-        Found::Block { va: BASE + u64::from(b.host + b.entry) * 4, parity }
+        Found::Block { va: BASE + u64::from(b.host + b.entry) * 4, parity, insns: b.insns }
     }
 
     /// The NEXT exit at `pc` (its `svc`) went to block `to`: a direct
@@ -482,6 +492,23 @@ impl Cache {
         *slot = slot.saturating_sub(1);
         self.reclaim();
         left
+    }
+
+    /// For `x64jit=diff`'s report: the block at `va` (its rip and guest
+    /// length), its words copied into `out` (as many as fit).
+    pub(in crate::arch) fn describe(&self, va: u64, out: &mut [u32]) -> Option<(u64, u32, usize)> {
+        let b = &self.blocks[self.block_of(va)? as usize];
+        let n = (b.words as usize).min(out.len());
+        for (k, w) in out[..n].iter_mut().enumerate() {
+            let at = b.host as usize + k;
+            let src = crate::mm::hhdm_offset()
+                + self.pages[at / WORDS_PER_PAGE].start()
+                + (at % WORDS_PER_PAGE) as u64 * 4;
+            // SAFETY: a word of a block in the cache's own frame
+            // (HHDM-mapped RAM), read under the space's lock.
+            *w = unsafe { core::ptr::with_exposed_provenance::<u32>(src as usize).read_volatile() };
+        }
+        Some((b.rip, b.len, n))
     }
 
     /// The block (live or retired) whose words hold `pc`.
@@ -1105,19 +1132,20 @@ pub fn run(
     cpu: &mut Cpu,
     budget: u64,
     work: &mut JitWork,
-    interpret: &mut dyn FnMut(&mut Cpu) -> Exit,
+    interpret: &mut Interpret<'_>,
 ) -> Option<Exit> {
     if !enabled() {
         return None;
     }
     probe(space);
     let mut left = budget;
+    let chained = !diffing();
     // One instruction in the interpreter; an exit other than the budget's
     // ends the run.
-    let mut one = |cpu: &mut Cpu, work: &mut JitWork, left: &mut u64| {
+    let one = |interpret: &mut Interpret<'_>, cpu: &mut Cpu, work: &mut JitWork, left: &mut u64| {
         work.interpreted += 1;
         *left = left.saturating_sub(1);
-        match interpret(cpu) {
+        match interpret(cpu, 1, None) {
             Exit::Budget => None,
             e => Some(e),
         }
@@ -1129,7 +1157,7 @@ pub fn run(
         // The trap flag: the interpreter traps after each instruction.
         if cpu.rflags() & x64emu::flags::TF != 0 {
             from = None;
-            if let Some(e) = one(cpu, work, &mut left) {
+            if let Some(e) = one(interpret, cpu, work, &mut left) {
                 return Some(e);
             }
             continue;
@@ -1138,14 +1166,17 @@ pub fn run(
             let mut s = space.lock();
             s.jit_find(cpu.rip, from.take(), work)
         };
-        let Found::Block { va, parity } = found else {
-            if let Some(e) = one(cpu, work, &mut left) {
+        let Found::Block { va, parity, insns } = found else {
+            if let Some(e) = one(interpret, cpu, work, &mut left) {
                 return Some(e);
             }
             continue;
         };
         // At least a whole block: a chain always makes progress.
         let given = left.max(MAX_INSNS as u64);
+        // `x64jit=diff`: the interpreter runs the block first, on a
+        // shadow (the translated block's stores would be its loads).
+        let shadow = if diffing() { Shadow::run(cpu, insns, interpret, work) } else { None };
         let mut frame = enter_frame(cpu, va, given);
         super::x64::running_block(cpu.rip);
         call(&mut frame);
@@ -1163,9 +1194,20 @@ pub fn run(
             rest = rest.wrapping_add(regs::MARK);
         }
         // Guest instructions the chain retired: what it took of the
-        // budget (a block takes its count at its entry).
-        let Some(ran) = given.checked_sub(rest) else {
-            return Some(broken(cpu, &frame, rip, "a budget it could not have"));
+        // budget (a block takes its count at its entry); unchained, the
+        // block's.
+        let ran = if chained {
+            let Some(ran) = given.checked_sub(rest) else {
+                return Some(broken(cpu, &frame, rip, "a budget it could not have"));
+            };
+            ran
+        } else {
+            out.as_ref().map_or(0, |o| u64::from(o.insns))
+        };
+        let check = |cpu: &Cpu, exit: Exit, work: &mut JitWork| {
+            if let Some(sh) = &shadow {
+                sh.check(space, cpu, exit, va, work);
+            }
         };
         match ec {
             EC_SVC64 => {
@@ -1179,6 +1221,7 @@ pub fn run(
                 }
                 match imm {
                     exit::NEXT => {
+                        check(cpu, Exit::Budget, work);
                         if marked {
                             return Some(Exit::Budget);
                         }
@@ -1191,7 +1234,8 @@ pub fn run(
                         return Some(Exit::Budget);
                     }
                     exit::INTERP => {
-                        if let Some(e) = one(cpu, work, &mut left) {
+                        check(cpu, Exit::Budget, work);
+                        if let Some(e) = one(interpret, cpu, work, &mut left) {
                             return Some(e);
                         }
                         if marked {
@@ -1204,12 +1248,15 @@ pub fn run(
                         cpu.gpr[x64emu::cpu::RCX] = cpu.rip;
                         cpu.gpr[11] = cpu.rflags();
                         cpu.stats.syscalls += 1;
+                        check(cpu, Exit::Syscall, work);
                         return Some(Exit::Syscall);
                     }
                     exit::EXC => {
                         cpu.stats.exceptions += 1;
                         let vector = w[regs::SCRATCH.0 as usize] as u8;
-                        return Some(Exit::Exception { vector, error: 0, cr2: None });
+                        let e = Exit::Exception { vector, error: 0, cr2: None };
+                        check(cpu, e, work);
+                        return Some(e);
                     }
                     _ => {
                         return Some(broken(cpu, &frame, rip, "an exit it has no use for"));
@@ -1242,11 +1289,15 @@ pub fn run(
                 let guarded = dfsc == DFSC_ALIGNMENT
                     || (write && is_permission_fault(dfsc) && space.lock().unguard_code(far));
                 if guarded {
+                    if shadow.is_some() {
+                        // The block stopped where the interpreter did not.
+                        work.uncompared += 1;
+                    }
                     if dfsc == DFSC_ALIGNMENT {
                         // An unaligned ordered access: the interpreter's.
                         work.unaligned += 1;
                     }
-                    if let Some(e) = one(cpu, work, &mut left) {
+                    if let Some(e) = one(interpret, cpu, work, &mut left) {
                         return Some(e);
                     }
                     if marked {
@@ -1260,7 +1311,9 @@ pub fn run(
                 let present = u64::from(is_permission_fault(dfsc));
                 // A user-mode page fault's error code (P, W/R, U/S).
                 let error = present | u64::from(write) << 1 | 4;
-                return Some(Exit::Exception { vector: x64emu::cpu::PF, error, cr2: Some(far) });
+                let e = Exit::Exception { vector: x64emu::cpu::PF, error, cr2: Some(far) };
+                check(cpu, e, work);
+                return Some(e);
             }
             EC_INSTRUCTION_ABORT_LOWER => {
                 return Some(broken(cpu, &frame, rip, "an instruction abort"));
@@ -1283,6 +1336,179 @@ pub(super) fn interrupted(frame: &mut TrapFrame) {
     if (budget as i64) > -((regs::MARK / 2) as i64) {
         r.set_gpr(Gpr::X28, budget.wrapping_sub(regs::MARK));
         frame.set_user_regs(r);
+    }
+}
+
+/// `x64jit=diff`: a block's run by the interpreter on a shadow (nothing
+/// written, its stores logged), before the translated block runs.
+struct Shadow {
+    cpu: Cpu,
+    exit: Exit,
+    log: StoreLog,
+}
+
+/// Divergences reported at length in a boot (the rest are counted).
+static REPORTED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+const REPORTS: u32 = 4;
+
+/// What a block and its shadow disagreed on first.
+#[derive(Clone, Copy)]
+enum Diff {
+    Exit,
+    Reg(usize),
+    Rip,
+    Flags,
+    /// A byte the shadow stored: what memory holds (None: unreadable),
+    /// what it stored.
+    Store(u64, Option<u8>, u8),
+}
+
+impl Shadow {
+    /// The interpreter's `insns` instructions from `cpu`; None (counted
+    /// as not compared) in a process with more than one thread, whose
+    /// other threads may change memory between the two runs.
+    fn run(
+        cpu: &Cpu,
+        insns: u32,
+        interpret: &mut Interpret<'_>,
+        work: &mut JitWork,
+    ) -> Option<Self> {
+        if crate::nt::process::current().is_some_and(|p| p.thread_count() > 1) {
+            work.uncompared += 1;
+            return None;
+        }
+        let mut shadow = cpu.clone();
+        let mut log = StoreLog::new();
+        let exit = interpret(&mut shadow, u64::from(insns), Some(&mut log));
+        Some(Shadow { cpu: shadow, exit, log })
+    }
+
+    /// The translated block's outcome (`cpu` after it, how it stopped)
+    /// against the shadow's: the exit, registers, rip, RFLAGS, and each
+    /// byte the shadow stored as memory now holds it.
+    fn check(&self, space: &SpaceLock, cpu: &Cpu, exit: Exit, va: u64, work: &mut JitWork) {
+        if self.log.full {
+            work.uncompared += 1;
+            return;
+        }
+        work.compared += 1;
+        let what = if exit != self.exit {
+            Some(Diff::Exit)
+        } else if let Some(r) = (0..16).find(|&r| cpu.gpr[r] != self.cpu.gpr[r]) {
+            Some(Diff::Reg(r))
+        } else if cpu.rip != self.cpu.rip {
+            Some(Diff::Rip)
+        } else if cpu.rflags() != self.cpu.rflags() {
+            Some(Diff::Flags)
+        } else {
+            let mut s = space.lock();
+            let bytes = &self.log.bytes;
+            // The last store to each byte.
+            bytes.iter().enumerate().find_map(|(k, e)| {
+                let (addr, want) = (e.addr, e.value);
+                if bytes[k + 1..].iter().any(|later| later.addr == addr) {
+                    return None;
+                }
+                let mut got = [0u8];
+                match s.read(addr, &mut got) {
+                    Ok(()) if got[0] == want => None,
+                    Ok(()) => Some(Diff::Store(addr, Some(got[0]), want)),
+                    Err(_) => Some(Diff::Store(addr, None, want)),
+                }
+            })
+        };
+        let Some(what) = what else { return };
+        work.diverged += 1;
+        if REPORTED.fetch_add(1, Ordering::Relaxed) < REPORTS {
+            self.report(space, cpu, exit, va, what);
+        }
+    }
+
+    /// The divergence said with what explains it: the difference, both
+    /// sides' registers, the block's guest bytes and its host words.
+    fn report(&self, space: &SpaceLock, cpu: &Cpu, exit: Exit, va: u64, what: Diff) {
+        let mut words = [0u32; 160];
+        let mut bytes = [0u8; 128];
+        let (rip, len, n, got) = {
+            let mut s = space.lock();
+            let Some((rip, len, n)) = s.jit_describe(va, &mut words) else { return };
+            let got = (len as usize).min(bytes.len());
+            let got = if s.read(rip, &mut bytes[..got]).is_ok() { got } else { 0 };
+            (rip, len, n, got)
+        };
+        let process = crate::nt::process::current();
+        let name = process.as_ref().map_or("?", |p| p.name);
+        match what {
+            Diff::Exit => crate::warn!(
+                "x64jit: diverged at {rip:#x} in {name}: the block stopped with {exit:?}, the \
+                 interpreter with {:?}",
+                self.exit
+            ),
+            Diff::Reg(r) => crate::warn!(
+                "x64jit: diverged at {rip:#x} in {name}: register {r} translated {:#x}, \
+                 interpreted {:#x}",
+                cpu.gpr[r],
+                self.cpu.gpr[r]
+            ),
+            Diff::Rip => crate::warn!(
+                "x64jit: diverged at {rip:#x} in {name}: rip translated {:#x}, interpreted {:#x}",
+                cpu.rip,
+                self.cpu.rip
+            ),
+            Diff::Flags => crate::warn!(
+                "x64jit: diverged at {rip:#x} in {name}: rflags translated {:#x}, interpreted \
+                 {:#x}",
+                cpu.rflags(),
+                self.cpu.rflags()
+            ),
+            Diff::Store(addr, got, want) => crate::warn!(
+                "x64jit: diverged at {rip:#x} in {name}: the byte at {addr:#x} holds {got:x?} \
+                 after the block, the interpreter stored {want:#x}"
+            ),
+        }
+        crate::info!("x64jit: diverged at {rip:#x}: translated {}", Regs(cpu));
+        crate::info!("x64jit: diverged at {rip:#x}: interpreted {}", Regs(&self.cpu));
+        crate::info!(
+            "x64jit: diverged at {rip:#x}: guest bytes ({len} in the block) {}",
+            Hex(&bytes[..got])
+        );
+        crate::info!("x64jit: diverged at {rip:#x}: host words ({n}) {}", Words(&words[..n]));
+    }
+}
+
+/// A thread's registers on one line.
+struct Regs<'a>(&'a Cpu);
+
+impl core::fmt::Display for Regs<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for (r, v) in self.0.gpr.iter().enumerate() {
+            write!(f, "r{r}={v:#x} ")?;
+        }
+        write!(f, "rip={:#x} rflags={:#x}", self.0.rip, self.0.rflags())
+    }
+}
+
+/// Bytes in hex.
+struct Hex<'a>(&'a [u8]);
+
+impl core::fmt::Display for Hex<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for b in self.0 {
+            write!(f, "{b:02x} ")?;
+        }
+        Ok(())
+    }
+}
+
+/// A64 words in hex.
+struct Words<'a>(&'a [u32]);
+
+impl core::fmt::Display for Words<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for w in self.0 {
+            write!(f, "{w:08x} ")?;
+        }
+        Ok(())
     }
 }
 

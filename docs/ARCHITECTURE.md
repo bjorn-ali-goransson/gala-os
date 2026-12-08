@@ -1043,6 +1043,20 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   that adds 1 to x0 and exits by NEXT, checked, else the kernel stops.
   Anything else stopping translated code is a translator bug: said with
   the block, ESR and FAR, then #UD at the block's rip.
+- **`x64jit=diff`** (step 6): blocks unchained, and before each
+  translated block runs, the interpreter runs its instructions from the
+  same state on a shadow (`x64_interp::ShadowBus`: loads and permission
+  checks as the space's, stores only logged, by guest address and by
+  the frame's byte, so two mappings of a frame see each other's
+  stores). After the block, its exit, x0-x15 (rax..r15), rip, RFLAGS
+  and every byte the shadow stored (as memory now holds it) must be the
+  shadow's (`jit::Shadow::check`); the first divergences are said at
+  length (`x64jit: diverged at <rip> in <program>: <what>`, both sides'
+  registers, the block's guest bytes and its host words), all counted.
+  A process with more than one thread is not compared (another thread
+  may write memory between the two runs), nor a block that stopped by
+  a write to guarded code or an unaligned access (the interpreter ran
+  that instruction), nor one storing over 1 KiB.
 - **Observability**: the per-process `x64jit: <name> (pid N): R
   instructions in translated code, I in the interpreter for it; B blocks
   translated (G instructions into H bytes, W words each), E entries; F
@@ -1052,7 +1066,8 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   interpreter for being written; K KiB of the cache reused; A links
   made, V undone, T lookup-table fills; Q instructions per entry
   (R / E: how long chains run); S chains ended by the budget, J at an
-  IRQ` at its end, beside `x64emu:` (which then counts the interpreted
+  IRQ` at its end (with `x64jit=diff`, a second line: `C blocks
+  compared with the interpreter, D diverged, N not compared`), beside `x64emu:` (which then counts the interpreted
   part, its time the whole program's); a ledger row per instruction left to the
   interpreter, at its translation (`x64jit 0f 57 /0 interpreted`); the
   EL0 probe's line at the first call; the tick (watchdog, profiler,
@@ -1102,7 +1117,9 @@ included), half of them chained (a harness that links, fills the
 table and marks the budget at random IRQs as the kernel does);
 `chained_loops`, 1500 loops of direct and indirect calls translated
 chained against interpreted, with small budgets, IRQs and a table
-whose every empty slot collides; the `arm_x64_jit_*` twins
+whose every empty slot collides; the `arm_x64_diff_*` twins
+(`ARM64_X64_DIFF_TWINS`, `x64jit=diff`, expecting no divergence); the
+`arm_x64_jit_*` twins
 (`ARM64_X64_JIT_TWINS`: `ARM64_X64_TWINS` with `x64jit=on`, expecting
 the `x64jit:` line).
 
