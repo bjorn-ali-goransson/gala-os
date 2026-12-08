@@ -19,8 +19,16 @@
 //! | `dump` | `dumped`: the kernel wrote its state dump to the log |
 //! | `end` | `ended`: the end-of-run report (the ledger, the clock) is in the log |
 //!
-//! or `error <why>`. A screen check's QEMU monitor input (`mouse_move`,
-//! `mouse_button`, `sendkey`) is translated into these by `web_input`, so
+//! or `error <why>`. The log and the replies are two pipes, read by two
+//! threads of xtask's, so a reply can reach xtask before the lines
+//! written ahead of it do: for `dump` and `end`, whose replies promise
+//! lines in the log, node-run first writes `web: page: command <n>
+//! answered; the log is whole up to here` (n counting the command lines
+//! from 1), and xtask reads the log up to that line before it goes on
+//! (`NodeRun::ask_logged`).
+//!
+//! A screen check's QEMU monitor input (`mouse_move`, `mouse_button`,
+//! `sendkey`) is translated into these by `web_input`, so
 //! one ScreenCheck serves QEMU and WebAssembly alike: the input reaches the
 //! desktop through SESSION_INPUT's path (`nt::desktop::inject`), as a
 //! browser's DOM events do.
@@ -29,7 +37,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -629,14 +637,38 @@ pub(crate) fn web_input(command: &str, at: &mut WebPointer) -> Result<Vec<String
     }
 }
 
+/// What xtask has read of node-run's standard error (the log), with its
+/// own lines (`NodeRun::note`) among them: the bytes as they came (a
+/// character split between two reads stays whole), and whether the pipe
+/// reached its end (node-run ended: nothing more will come).
+#[derive(Default)]
+struct LogRead {
+    bytes: Vec<u8>,
+    eof: bool,
+}
+
+/// The log as xtask reads it, and the signal of each read.
+#[derive(Default)]
+struct Log {
+    read: Mutex<LogRead>,
+    grew: Condvar,
+}
+
+/// Whether `haystack` holds `needle`.
+fn holds(haystack: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || haystack.windows(needle.len()).any(|w| w == needle)
+}
+
 /// A running node-run.mjs: its standard input, its replies, its log.
 struct NodeRun {
     child: std::process::Child,
     stdin: std::process::ChildStdin,
     replies: Receiver<String>,
-    log: Arc<Mutex<String>>,
+    log: Arc<Log>,
     log_file: PathBuf,
     started: Instant,
+    /// Command lines sent, as node-run numbers them (from 1).
+    commands: u64,
 }
 
 impl NodeRun {
@@ -666,7 +698,7 @@ impl NodeRun {
                 }
             }
         });
-        let log = Arc::new(Mutex::new(String::new()));
+        let log = Arc::new(Log::default());
         // Appending, as `note` does: a writer at its own offset would
         // write over xtask's lines.
         std::fs::File::create(log_file).map_err(|e| format!("{log_file:?}: {e}"))?;
@@ -678,13 +710,30 @@ impl NodeRun {
         thread::spawn(move || {
             let mut file = file;
             let mut buf = [0u8; 8192];
-            while let Ok(n) = stderr.read(&mut buf) {
+            loop {
+                let n = match stderr.read(&mut buf) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        let line = format!("xtask: reading node's standard error: {e}\n");
+                        let _ = file.write_all(line.as_bytes());
+                        if let Ok(mut log) = keep.read.lock() {
+                            log.bytes.extend_from_slice(line.as_bytes());
+                        }
+                        0
+                    }
+                };
+                if let Ok(mut log) = keep.read.lock() {
+                    if n == 0 {
+                        log.eof = true;
+                    } else {
+                        let _ = file.write_all(&buf[..n]);
+                        log.bytes.extend_from_slice(&buf[..n]);
+                    }
+                }
+                keep.grew.notify_all();
                 if n == 0 {
                     break;
-                }
-                let _ = file.write_all(&buf[..n]);
-                if let Ok(mut log) = keep.lock() {
-                    log.push_str(&String::from_utf8_lossy(&buf[..n]));
                 }
             }
         });
@@ -695,18 +744,58 @@ impl NodeRun {
             log,
             log_file: log_file.to_path_buf(),
             started: Instant::now(),
+            commands: 0,
         })
     }
 
+    /// The log as read so far.
     fn log(&self) -> String {
-        self.log.lock().map(|l| l.clone()).unwrap_or_default()
+        self.log
+            .read
+            .lock()
+            .map(|l| String::from_utf8_lossy(&l.bytes).into_owned())
+            .unwrap_or_default()
+    }
+
+    /// Waits until the log read so far holds `line` (a substring), or the
+    /// log ended without it, or the run's deadline passed: whether it holds
+    /// it, else why not.
+    fn read_until(&self, line: &str) -> Result {
+        let needle = line.as_bytes();
+        let mut log = self.log.read.lock().map_err(|_| "the log's reader panicked")?;
+        // Bytes before `from` were searched (each wake looks at what came).
+        let mut from = 0;
+        loop {
+            if holds(&log.bytes[from..], needle) {
+                return Ok(());
+            }
+            from = log.bytes.len().saturating_sub(needle.len().saturating_sub(1));
+            if log.eof {
+                return Err(format!("node's standard error ended without {line:?}"));
+            }
+            let left = self.left()?;
+            log = self.log.grew.wait_timeout(log, left).map_err(|_| "the log's reader panicked")?.0;
+        }
+    }
+
+    /// Waits until node-run's standard error ended (it exited) and xtask
+    /// read all of it.
+    fn read_to_end(&self) -> Result {
+        let mut log = self.log.read.lock().map_err(|_| "the log's reader panicked")?;
+        while !log.eof {
+            let left = self.left().map_err(|_| {
+                format!("the program did not end within {} s", WASM_TIMEOUT.as_secs())
+            })?;
+            log = self.log.grew.wait_timeout(log, left).map_err(|_| "the log's reader panicked")?.0;
+        }
+        Ok(())
     }
 
     /// Writes a line of xtask's own into the log (and its file).
     fn note(&self, line: &str) {
-        if let Ok(mut log) = self.log.lock() {
-            log.push_str(line);
-            log.push('\n');
+        if let Ok(mut log) = self.log.read.lock() {
+            log.bytes.extend_from_slice(line.as_bytes());
+            log.bytes.push(b'\n');
         }
         if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&self.log_file) {
             let _ = writeln!(f, "{line}");
@@ -721,6 +810,7 @@ impl NodeRun {
 
     /// Sends `command` and waits `wait` at most for its reply.
     fn ask(&mut self, command: &str, wait: Duration) -> Result<String> {
+        self.commands += 1;
         writeln!(self.stdin, "{command}")
             .and_then(|()| self.stdin.flush())
             .map_err(|e| format!("{command:?}: node's standard input: {e}"))?;
@@ -737,6 +827,17 @@ impl NodeRun {
         }
     }
 
+    /// `ask` for a command whose reply promises lines in the log (`dump`,
+    /// `end`): returns once xtask read the log up to node-run's line that
+    /// it answered, which node-run wrote after those lines and before the
+    /// reply (the module's comment).
+    fn ask_logged(&mut self, command: &str, wait: Duration) -> Result<String> {
+        let reply = self.ask(command, wait)?;
+        let marker = format!("web: page: command {} answered;", self.commands);
+        self.read_until(&marker).map_err(|e| format!("{command:?} answered {reply:?}, but {e}"))?;
+        Ok(reply)
+    }
+
     fn exit_status(&mut self) -> String {
         match self.child.try_wait() {
             Ok(Some(status)) => status.to_string(),
@@ -745,35 +846,18 @@ impl NodeRun {
     }
 
     /// Waits for node-run to exit by itself (a `run=` scenario): its exit
-    /// code, once its standard error is read to the end.
+    /// code, once its standard error is read to the end (its end is the
+    /// process's, so every line it wrote is in the log).
     fn finished(&mut self) -> Result<i32> {
-        loop {
-            if let Ok(Some(status)) = self.child.try_wait() {
-                // The rest of the log is on its way from the reader.
-                thread::sleep(Duration::from_millis(100));
-                return status.code().ok_or_else(|| format!("node-run ended by {status}"));
-            }
-            if self.left().is_err() {
-                return Err(format!("the program did not end within {} s", WASM_TIMEOUT.as_secs()));
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
+        self.read_to_end()?;
+        let status = self.child.wait().map_err(|e| format!("waiting for node-run: {e}"))?;
+        status.code().ok_or_else(|| format!("node-run ended by {status}"))
     }
 
     /// Waits for `line` (a substring) in the log.
     fn wait_for(&mut self, line: &str) -> Result {
-        loop {
-            if self.log().contains(line) {
-                return Ok(());
-            }
-            if let Ok(Some(status)) = self.child.try_wait() {
-                return Err(format!("node ended ({status}) before the log had {line:?}"));
-            }
-            if self.left().is_err() {
-                return Err(format!("no {line:?} in the log within {} s", WASM_TIMEOUT.as_secs()));
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
+        self.read_until(line)
+            .map_err(|e| format!("waiting for {line:?}: {e} (node: {})", self.exit_status()))
     }
 }
 
@@ -914,15 +998,15 @@ fn run_scenario(module: &Path, s: &Scenario) -> Result {
             None => run.wait_for(BOOT_OK_MARKER),
         });
         // The end-of-run report (the ledger, the clock), passed or not.
-        let ended = run.ask("end", ANSWER_WAIT);
+        let ended = run.ask_logged("end", ANSWER_WAIT);
         result.and_then(|()| ended.map(drop))
     };
     let result = result.and_then(|()| check_log(&run.log(), s));
     if let Err(e) = &result {
         // What explains it: the kernel's state dump, then the log and the
         // last frame kept.
-        if run.ask("dump", ANSWER_WAIT).is_err() {
-            run.note("xtask: the kernel did not answer `dump`");
+        if let Err(e) = run.ask_logged("dump", ANSWER_WAIT) {
+            run.note(&format!("xtask: no state dump: {e}"));
         }
         run.note(&format!("xtask: {} FAILED: {e}", s.name));
         let failed = target_dir().join("failed");

@@ -15,6 +15,11 @@
 // trapped (after its line in the log), 0 when standard input ends.
 // Programs' console output goes to standard error with the log, written
 // by their Workers (worker.mjs); standard output carries the replies.
+// The two are separate pipes, so a reader can see a reply before lines
+// written ahead of it: `dump` and `end`, whose replies promise lines in
+// the log, first write `web: page: command <n> answered; ...` to it (n
+// counting the command lines from 1), after every line the kernel wrote
+// for them, and xtask reads the log up to it (xtask/src/wasm.rs).
 
 import { Worker } from 'node:worker_threads';
 import { readFileSync, writeFileSync, writeSync } from 'node:fs';
@@ -60,8 +65,15 @@ log(`web: page: Node ${process.version}, memory ${gala.memory.buffer.byteLength 
 gala.start();
 
 const reply = (line) => writeSync(1, `${line}\n`);
+// The reply to command `n`, after the log's line that the log is whole up
+// to the answer (the kernel's lines for it were written, synchronously,
+// before it answered).
+const replyLogged = (n, line) => {
+  log(`web: page: command ${n} answered; the log is whole up to here (${line})\n`);
+  reply(line);
+};
 
-async function command(line) {
+async function command(n, line) {
   const [name, ...args] = line.trim().split(/\s+/);
   if (!name) return;
   await gala.whenBlock();
@@ -88,23 +100,25 @@ async function command(line) {
       return reply(`frame ${f.w}x${f.h} flushes ${f.flushes}`);
     }
     case 'dump':
-      return reply((await gala.control(CONTROL.dump, WAIT_MS)) ? 'dumped' : 'error no answer to dump');
+      return replyLogged(n, (await gala.control(CONTROL.dump, WAIT_MS)) ? 'dumped' : 'error no answer to dump');
     case 'end': {
       const ok = await gala.control(CONTROL.end, WAIT_MS);
       const s = gala.stats();
       log(`web: page: ${s.workersMade} Workers made (${s.poolTaken} threads started on the pool's, ${s.poolIdle} idle, ${s.rejoined} back to it after their thread), ${s.workers} running; memory ${(s.memoryBytes / 1048576).toFixed(1)} MiB\n`);
-      return reply(ok ? 'ended' : 'error no answer to end');
+      return replyLogged(n, ok ? 'ended' : 'error no answer to end');
     }
     default:
       return reply(`error ${name} is not a command`);
   }
 }
 
-// One command at a time, in order.
+// One command at a time, in order; numbered from 1 as they come.
 let queue = Promise.resolve();
+let commands = 0;
 const input = createInterface({ input: process.stdin });
 input.on('line', (line) => {
-  queue = queue.then(() => command(line)).catch((e) => reply(`error ${e?.message ?? e}`));
+  const n = ++commands;
+  queue = queue.then(() => command(n, line)).catch((e) => reply(`error ${e?.message ?? e}`));
 });
 // With run=, the run ends at its end (onDone), not here.
 input.on('close', () => queue.then(() => /(^|\s)run=/.test(cmdline) || process.exit(0)));

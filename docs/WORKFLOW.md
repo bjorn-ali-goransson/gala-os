@@ -1567,6 +1567,14 @@ on 127.0.0.1:8080; `--check` loads it in Playwright's Chromium.
   `run=`'s end; a burst of more threads than the pool's 4 is one.
 - **A Clippy check for wasm32 leaves `target/wasm32-unknown-unknown`**
   (about 250 MB) beside `target/wasm`; delete it when short of disk.
+- **A wasm-test check reads the log only where it is known whole**: a
+  reply on node-run's standard output says nothing of how much of its
+  standard error xtask has read (two pipes, two reader threads). After
+  `end` or `dump`, `ask_logged` waits for node-run's `web: page:
+  command N answered` line; after a `run=` program, `finished` waits for
+  the end of standard error. A check added after any other reply, or a
+  sleep in place of those, misses lines now and then under load (an
+  expected line "missing" that the kept log holds).
 - **A file the page's Workers import is in `PAGE_LOADER`** (and in
   `served()` for `wasm-serve`): a module a Worker imports that the page
   bundle lacks fails every thread (`a Worker failed`) in the browser

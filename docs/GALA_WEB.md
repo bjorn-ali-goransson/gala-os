@@ -272,6 +272,14 @@ desktop through `desktop::inject` and bumps `read`.
   Workers ...`) at `run=`'s end, in the end-of-run report and in the
   state dump (`statedump: web: ...`). The page's `end` line counts its
   Workers: made, threads started on the pool's, idle, back to it.
+- **node-run's replies and its log are two pipes** (standard output and
+  standard error), so a reply can reach a reader before the lines
+  written ahead of it. A reply that promises lines in the log (`dump`,
+  `end`) follows `web: page: command N answered; the log is whole up to
+  here (<reply>)`, written after the kernel's lines for it, and wasm-test
+  reads the log up to that line before it checks anything
+  (`NodeRun::ask_logged`); a `run=` scenario's log is complete when
+  standard error ends, which is the process's end (`NodeRun::finished`).
 - A GUI program's `window: <image> is input idle T ms after its start`
   marks its first paint done; wasm-test's screen steps note when their
   line came and when their pixels matched (`xtask: step N: ... S s
