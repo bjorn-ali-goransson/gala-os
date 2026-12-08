@@ -36,8 +36,13 @@
 //! anything it was computed from changes, which is every setter here and
 //! the eight of the format's that change how text is laid out.
 //!
-//! Not there yet, each recorded as it is reached: drawing (`Draw` and
-//! the renderer behind it), the alignments and the directions other than
+//! Drawing is `Draw`, which hands the caller's IDWriteTextRenderer the
+//! glyph runs the text broke into and rasterizes nothing itself: that
+//! is Direct2D's (`user/d2d1/src/text.rs`). See `layout_Draw` for what
+//! a run is and where it sits.
+//!
+//! Not there yet, each recorded as it is reached: an inline object's
+//! `Draw`, the alignments and the directions other than
 //! the defaults, trimming (the options are kept and the ellipsis sign is
 //! built, but no line is cut), line spacing methods other than DEFAULT,
 //! bidirectional text (`max_bidi_depth` is always 1 and every level 0),
@@ -54,8 +59,8 @@ use crate::format::{
     self, E_NOT_SUFFICIENT_BUFFER, STRETCH_MAX, STRETCH_MIN, STYLE_LAST, WEIGHT_MAX, WEIGHT_MIN,
 };
 use crate::{
-    E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, HResult, Iid, S_OK, VTable, answered, font,
-    guid, query, reached, vt,
+    E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, HResult, Iid, S_OK, VTable,
+    answered, font, guid, query, reached, vt,
 };
 
 pub const IID_TEXT_LAYOUT: Iid =
@@ -1717,16 +1722,336 @@ extern "system" fn layout_GetLocaleName(
 
 // ---- 58..=63: the measurements --------------------------------------------
 
-/// Draw(context, renderer, x, y) (58): nothing draws yet.
+/// What `Draw` hands a renderer for a stretch of text in one face at
+/// one size: `DWRITE_GLYPH_RUN`. gala shapes nothing, so a run holds one
+/// glyph per character and no offsets.
+#[repr(C)]
+struct GlyphRun {
+    face: *const c_void,
+    em: f32,
+    glyphs: u32,
+    indices: *const u16,
+    advances: *const f32,
+    offsets: *const GlyphOffset,
+    sideways: i32,
+    bidi: u32,
+}
+
+/// DWRITE_GLYPH_OFFSET: every one of gala's is zero.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GlyphOffset {
+    advance: f32,
+    ascender: f32,
+}
+
+/// DWRITE_UNDERLINE.
+#[repr(C)]
+struct Underline {
+    width: f32,
+    thickness: f32,
+    offset: f32,
+    run_height: f32,
+    reading: u32,
+    flow: u32,
+    locale: *const u16,
+    measuring: u32,
+}
+
+/// DWRITE_STRIKETHROUGH: an underline without the run height.
+#[repr(C)]
+struct Strikethrough {
+    width: f32,
+    thickness: f32,
+    offset: f32,
+    reading: u32,
+    flow: u32,
+    locale: *const u16,
+    measuring: u32,
+}
+
+/// IDWritePixelSnapping's three methods (slots 3, 4, 5) and
+/// IDWriteTextRenderer's four (6, 7, 8, 9).
+type AskSnapping = extern "system" fn(*const c_void, *const c_void, *mut i32) -> HResult;
+type AskTransform = extern "system" fn(*const c_void, *const c_void, *mut [f32; 6]) -> HResult;
+type AskDips = extern "system" fn(*const c_void, *const c_void, *mut f32) -> HResult;
+type DrawRun = extern "system" fn(
+    *const c_void,
+    *const c_void,
+    f32,
+    f32,
+    u32,
+    *const GlyphRun,
+    *const c_void,
+    *const c_void,
+) -> HResult;
+type DrawLine = extern "system" fn(
+    *const c_void,
+    *const c_void,
+    f32,
+    f32,
+    *const c_void,
+    *const c_void,
+) -> HResult;
+
+/// Method `slot` of a caller's COM object, as a function of type `F`.
+///
+/// # Safety
+/// `this` is a COM object whose vtable has that slot with that type.
+unsafe fn method<F: Copy>(this: *const c_void, slot: usize) -> F {
+    // SAFETY: as the caller promises.
+    unsafe {
+        let vtbl = *this.cast::<*const usize>();
+        core::mem::transmute_copy(&*vtbl.add(slot))
+    }
+}
+
+/// The face and em size the character at `pos` is drawn in, and the
+/// drawing effect over it: what breaks the text into runs. The face is
+/// picked the way `lay` picks it, because a run must advance the pen by
+/// what the same text was measured at.
+fn run_font(l: &Layout, pos: u32) -> (usize, f32, *const c_void) {
+    let own = l.fmt.values;
+    let size = l.ranges.size.at(pos).0.copied().unwrap_or(own.size);
+    let weight = l.ranges.weight.at(pos).0.copied().unwrap_or(own.weight);
+    let effect = l.ranges.effect.at(pos).0.map_or(core::ptr::null(), |h| h.0);
+    (font::nearest(weight), size, effect)
+}
+
+/// Whether the character at `pos` is underlined, and whether it is
+/// struck through.
+fn run_lines(l: &Layout, pos: u32) -> (bool, bool) {
+    (
+        l.ranges.underline.at(pos).0.copied().unwrap_or(0) != 0,
+        l.ranges.strikethrough.at(pos).0.copied().unwrap_or(0) != 0,
+    )
+}
+
+/// `v` rounded to the nearest whole pixel at `ppd` pixels per DIP,
+/// halves away from zero, and back into DIPs. What a renderer that
+/// snaps asks for.
+fn snapped(v: f32, ppd: f32) -> f32 {
+    if ppd <= 0.0 {
+        return v;
+    }
+    let s = v * ppd;
+    let r = if s >= 0.0 { (s + 0.5) as i64 } else { (s - 0.5) as i64 };
+    r as f32 / ppd
+}
+
+/// Draw(context, renderer, x, y) (58): the glyph runs the text broke
+/// into, handed to the caller's renderer line by line and left to right,
+/// which is the only place a layout's pixels are ever made -- the layout
+/// itself is a measurement and draws nothing.
+///
+/// `x` and `y` are the top left of the layout box. A run's baseline
+/// origin is that point moved down by the line's baseline and along by
+/// what the runs before it on the line advance the pen, and it is
+/// snapped to a whole pixel unless the renderer says it snaps to none
+/// (measured: the renderer is asked that, for its transform and for its
+/// pixels per DIP, once per Draw and before anything is drawn).
+///
+/// A run ends where the face, the em size or the drawing effect changes,
+/// and a line break is a run of its own with no glyphs in it (measured).
+/// After the runs of a line come its underlines and its strikethroughs,
+/// one call per stretch of the line that carries one.
+///
+/// What gala does not hand over is recorded: the glyph run description
+/// (the characters behind the glyphs, which a renderer that maps a hit
+/// back to the text needs and one that draws does not), and an inline
+/// object, which nothing makes yet.
 extern "system" fn layout_Draw(
-    _this: *const c_void,
-    _context: *const c_void,
-    _renderer: *const c_void,
-    _x: f32,
-    _y: f32,
+    this: *const c_void,
+    context: *const c_void,
+    renderer: *const c_void,
+    x: f32,
+    y: f32,
 ) -> HResult {
-    crate::missing(b"dwrite.dll!IDWriteTextLayout::Draw", 0);
-    E_NOTIMPL
+    reached!(b"IDWriteTextLayout::Draw");
+    if renderer.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY (whole block): the caller's IDWriteTextRenderer, through
+    // the slots the interface documents.
+    let (snap, ppd) = unsafe {
+        let ask_snapping: AskSnapping = method(renderer, 3);
+        let ask_transform: AskTransform = method(renderer, 4);
+        let ask_dips: AskDips = method(renderer, 5);
+        let mut disabled = 0i32;
+        ask_snapping(renderer, context, &mut disabled);
+        let mut m = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
+        ask_transform(renderer, context, &mut m);
+        let mut p = 1.0f32;
+        ask_dips(renderer, context, &mut p);
+        (disabled == 0, p)
+    };
+    // SAFETY: as above.
+    let (draw_run, draw_underline, draw_strike): (DrawRun, DrawLine, DrawLine) =
+        unsafe { (method(renderer, 6), method(renderer, 7), method(renderer, 8)) };
+
+    with_laid(this, E_FAIL, |l, laid| {
+        let own = l.fmt.values;
+        // A GDI-compatible layout measured the text as GDI measures it,
+        // so what it hands over is measured that way too.
+        let mode = u32::from(l.ppd.is_some());
+        let mut indices: Vec<u16> = Vec::new();
+        let mut advances: Vec<f32> = Vec::new();
+        let mut offsets: Vec<GlyphOffset> = Vec::new();
+        for line in &laid.lines {
+            let baseline = y + line.top + line.baseline;
+            let baseline = if snap { snapped(baseline, ppd) } else { baseline };
+            let mut pen = x;
+            let mut i = line.first;
+            while i < line.last {
+                let c = laid.clusters[i];
+                let (face, size, effect) = run_font(l, c.start);
+                let mut end = i + 1;
+                if !c.newline() {
+                    while end < line.last {
+                        let next = laid.clusters[end];
+                        if next.newline() || run_font(l, next.start) != (face, size, effect) {
+                            break;
+                        }
+                        end += 1;
+                    }
+                }
+                let glyphs = if c.newline() { 0 } else { end - i };
+                indices.clear();
+                advances.clear();
+                offsets.clear();
+                if indices.try_reserve(glyphs).is_err()
+                    || advances.try_reserve(glyphs).is_err()
+                    || offsets.try_reserve(glyphs).is_err()
+                {
+                    return E_OUTOFMEMORY;
+                }
+                let mut width = 0.0f32;
+                if glyphs > 0 {
+                    let Some(f) = font::face(face) else { return E_FAIL };
+                    for k in i..end {
+                        let g = laid.clusters[k];
+                        let id =
+                            f.glyph_index(g.c).or_else(|| f.glyph_index('?')).map_or(0, |id| id.0);
+                        indices.push(id);
+                        advances.push(g.width);
+                        offsets.push(GlyphOffset { advance: 0.0, ascender: 0.0 });
+                        width += g.width;
+                    }
+                } else {
+                    width = laid.clusters[i..end].iter().map(|g| g.width).sum();
+                }
+                let run = GlyphRun {
+                    face: font::face_object(face),
+                    em: size,
+                    glyphs: glyphs as u32,
+                    indices: indices.as_ptr(),
+                    advances: advances.as_ptr(),
+                    offsets: offsets.as_ptr(),
+                    sideways: 0,
+                    bidi: 0,
+                };
+                gap!(b"dwrite.dll!IDWriteTextLayout::Draw(no glyph run description)");
+                let hr = draw_run(
+                    renderer,
+                    context,
+                    pen,
+                    baseline,
+                    mode,
+                    &run,
+                    core::ptr::null(),
+                    effect,
+                );
+                if hr < 0 {
+                    return hr;
+                }
+                pen += width;
+                i = end;
+            }
+
+            // The underlines and the strikethroughs of the line, each a
+            // stretch of it that carries one, measured off the face of
+            // the stretch's first character.
+            for underline in [true, false] {
+                let mut pen = x;
+                let mut i = line.first;
+                while i < line.last {
+                    let c = laid.clusters[i];
+                    let on = {
+                        let (u, s) = run_lines(l, c.start);
+                        if underline { u } else { s }
+                    };
+                    let start_pen = pen;
+                    let mut end = i;
+                    let mut width = 0.0f32;
+                    while end < line.last {
+                        let g = laid.clusters[end];
+                        let (u, s) = run_lines(l, g.start);
+                        if (if underline { u } else { s }) != on {
+                            break;
+                        }
+                        width += g.width;
+                        end += 1;
+                    }
+                    pen += width;
+                    if on {
+                        let (face, size, effect) = run_font(l, c.start);
+                        let Some(f) = font::face(face) else { return E_FAIL };
+                        let upem = f32::from(f.units_per_em().max(1));
+                        let (position, thickness) = if underline {
+                            f.underline_metrics().map_or((0, 0), |m| (m.position, m.thickness))
+                        } else {
+                            f.strikeout_metrics().map_or((0, 0), |m| (m.position, m.thickness))
+                        };
+                        let offset = -f32::from(position) * size / upem;
+                        let thickness = f32::from(thickness) * size / upem;
+                        let hr = if underline {
+                            let u = Underline {
+                                width,
+                                thickness,
+                                offset,
+                                run_height: line.height,
+                                reading: own.reading,
+                                flow: own.flow,
+                                locale: l.locale.as_ptr(),
+                                measuring: mode,
+                            };
+                            draw_underline(
+                                renderer,
+                                context,
+                                start_pen,
+                                baseline,
+                                (&raw const u).cast(),
+                                effect,
+                            )
+                        } else {
+                            let st = Strikethrough {
+                                width,
+                                thickness,
+                                offset,
+                                reading: own.reading,
+                                flow: own.flow,
+                                locale: l.locale.as_ptr(),
+                                measuring: mode,
+                            };
+                            draw_strike(
+                                renderer,
+                                context,
+                                start_pen,
+                                baseline,
+                                (&raw const st).cast(),
+                                effect,
+                            )
+                        };
+                        if hr < 0 {
+                            return hr;
+                        }
+                    }
+                    i = end;
+                }
+            }
+        }
+        S_OK
+    })
 }
 
 /// GetLineMetrics(&lines, max, &count) (59): the count is written

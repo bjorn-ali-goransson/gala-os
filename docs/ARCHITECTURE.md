@@ -13734,9 +13734,31 @@ over a surface of one, the path Word takes instead).
   antialias mode at per-primitive the frame fails D2DERR_WRONG_STATE, and
   a mesh of another factory fails it D2DERR_WRONG_FACTORY (all measured,
   `d2d1_test`).
-- **Limits** (each recorded in the ledger, `d2d1.dll!...`): text
-  (DrawText, DrawTextLayout, DrawGlyphRun: DirectWrite has no text
-  layout yet), layers (PushLayer is counted, its mask not applied),
+- **Text** (`text.rs`): where a text layout becomes pixels, which is
+  the only place it ever does -- DirectWrite measures and breaks the
+  text and draws none of it ("DirectWrite"). DrawTextLayout hands the
+  layout an IDWriteTextRenderer of this file's and fills what it is
+  told: a glyph run is the face's outlines for the run's glyphs
+  (IDWriteFontFace::GetGlyphRunOutline into a sink that builds a path),
+  moved to the run's baseline origin and filled with the call's brush
+  through the target's transform, clip and antialias mode, which is
+  FillGeometry's own path and nothing more; an underline or a
+  strikethrough is a filled rectangle under the same brush. DrawText is
+  that over a layout made for the call, from the DirectWrite factory
+  this file asks `dwrite.dll` for the first time one is needed --
+  loaded then and not before, so a program that draws no text never
+  loads it -- the measuring mode picking the plain layout or a
+  GDI-compatible one at the target's own pixels per DIP. DrawGlyphRun,
+  on a render target or on a device context, fills one run on its own.
+  Glyphs go through the same rasterizer every other shape does, so they
+  are antialiased on the 4 x 4 grid rather than hinted or filtered for
+  subpixels, and Direct2D's text antialias mode and rendering
+  parameters are kept and do not change what is drawn. What is recorded
+  rather than done: a drawing effect (the call's brush is used
+  instead), an inline object, a sideways run, and the draw options
+  (a layout is clipped by the target's clip and nothing else).
+- **Limits** (each recorded in the ledger, `d2d1.dll!...`): layers
+  (PushLayer is counted, its mask not applied),
   opacity masks and FillGeometry's opacity brush, compatible render
   targets, shared bitmaps, transformed geometries, Simplify, Tessellate,
   Widen, Outline, CombineWithGeometry, dashes
@@ -14049,9 +14071,31 @@ face's own ellipsis, or three periods where it has none. The vtable is
 IDWriteTextLayout4's whole length for the reason the format's is
 IDWriteTextFormat3's.
 
-Not there yet, each recorded as it is reached: drawing, so `Draw` is
-refused on a layout as on an inline object and nothing here rasterizes;
-the alignments and the directions other than the defaults; trimming
+Drawing is `Draw`, and a layout does none of it: it hands the caller's
+IDWriteTextRenderer the glyph runs the text broke into, line by line
+and left to right, and Direct2D is where they become pixels. A run ends
+where the face, the em size or the drawing effect changes, and holds
+one glyph per cluster -- the face's own for the character, the
+missing-glyph box where it has none, as the advance was measured -- at
+the advances the clusters were measured at, with no offsets, no
+sideways and bidirectional level 0. A run's baseline origin is the
+point Draw was given moved down by the line's baseline and along by
+what the runs before it advance the pen, snapped to a whole pixel
+unless the renderer says it snaps to none; the renderer is asked that,
+for its transform and for its pixels per DIP, once per Draw and before
+anything is drawn. A line break is a run of its own with no glyphs in
+it, on the line it ends and at the pen it left. After a line's runs
+come its underlines and its strikethroughs, one call per stretch of the
+line that carries one, off the face's own `post` metrics. The measuring
+mode is GDI_CLASSIC for a GDI-compatible layout and NATURAL for the
+plain one, and a renderer that is not there is E_INVALIDARG (all
+measured, `dwrite_test` steps 70 and 71). What Draw does not hand over
+is the glyph run description -- the characters behind the glyphs, which
+a renderer that maps a hit back to the text needs and one that draws
+does not -- and it is recorded.
+
+Not there yet, each recorded as it is reached: an inline object, whose
+`Draw` is refused; the alignments and the directions other than the defaults; trimming
 (the options are kept and the sign is built, but no line is cut); line
 spacing methods other than DEFAULT; bidirectional text; shaping, a
 cluster being a character; the family name of a range choosing a face,

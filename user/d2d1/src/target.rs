@@ -56,6 +56,7 @@ use crate::device;
 use crate::geometry::{self, Ellipse, Path, RoundedRect};
 use crate::mesh;
 use crate::raster::{self, Clip, IRect, Rgba, Surface};
+use crate::text;
 use crate::{
     ALPHA_IGNORE, ALPHA_PREMULTIPLIED, ALPHA_STRAIGHT, ALPHA_UNKNOWN, ColorF, ComRef,
     D2DERR_INVALID_TARGET, D2DERR_PUSH_POP_UNBALANCED, D2DERR_UNSUPPORTED_PIXEL_FORMAT,
@@ -929,7 +930,7 @@ extern "system" fn t_CreateMesh(this: Obj, out: *mut Obj) -> HResult {
 // ---- Drawing --------------------------------------------------------------------------
 
 /// Fills `path` (built from DIPs) with `brush`.
-fn fill_path(this: Obj, path: Option<Path>, brush_obj: Obj) {
+pub(crate) fn fill_path(this: Obj, path: Option<Path>, brush_obj: Obj) {
     with(this, |s| {
         if !s.may_draw() {
             return;
@@ -1165,37 +1166,62 @@ extern "system" fn t_DrawBitmap(
     });
 }
 
+/// The target's transform and its dots per inch, which the renderer
+/// `text` hands a layout answers the layout's two questions from.
+pub(crate) fn transform_of(this: Obj) -> Matrix {
+    with(this, |s| s.transform)
+}
+
+pub(crate) fn target_dpi(this: Obj) -> (f32, f32) {
+    with(this, |s| s.dpi)
+}
+
+/// DrawText: the text laid out into the rectangle and drawn, through
+/// the DirectWrite factory `text` asks for when it is first needed.
+/// The clipping option is not one: the text is clipped by the target's
+/// own clip and nothing else.
 extern "system" fn t_DrawText(
-    _this: Obj,
-    _text: *const u16,
+    this: Obj,
+    text: *const u16,
     length: u32,
-    _format: Obj,
-    _rect: *const RectF,
-    _brush: Obj,
-    _options: u32,
-    _measuring: u32,
+    format: Obj,
+    rect: *const RectF,
+    brush: Obj,
+    options: u32,
+    measuring: u32,
 ) {
-    gap(b"ID2D1RenderTarget::DrawText(no text layout)", length.into());
+    if options != 0 {
+        gap(b"ID2D1RenderTarget::DrawText(the draw options)", options.into());
+    }
+    text::draw_text(this, text, length, format, rect, brush, measuring);
 }
 
+/// DrawTextLayout: the layout's own glyph runs, underlines and
+/// strikethroughs, filled with the brush.
 extern "system" fn t_DrawTextLayout(
-    _this: Obj,
-    _origin: Point,
-    _layout: Obj,
-    _brush: Obj,
-    _options: u32,
+    this: Obj,
+    origin: Point,
+    layout: Obj,
+    brush: Obj,
+    options: u32,
 ) {
-    gap(b"ID2D1RenderTarget::DrawTextLayout(no text layout)", 0);
+    if options != 0 {
+        gap(b"ID2D1RenderTarget::DrawTextLayout(the draw options)", options.into());
+    }
+    text::draw_layout(this, origin, layout, brush);
 }
 
+/// DrawGlyphRun: one run, at its baseline origin. The measuring mode
+/// reaches the outline and nothing else: gala rasterizes a glyph the
+/// same way whichever mode asks for it.
 extern "system" fn t_DrawGlyphRun(
-    _this: Obj,
-    _origin: Point,
-    _run: *const u8,
-    _brush: Obj,
+    this: Obj,
+    origin: Point,
+    run: *const text::GlyphRun,
+    brush: Obj,
     _mode: u32,
 ) {
-    gap(b"ID2D1RenderTarget::DrawGlyphRun", 0);
+    text::glyph_run(this, origin.x, origin.y, run, brush);
 }
 
 // ---- State ------------------------------------------------------------------------------
@@ -2066,15 +2092,18 @@ extern "system" fn dc1_GetUnitMode(this: Obj) -> u32 {
     with(this, |s| s.unit_mode)
 }
 
+/// A device context's own DrawGlyphRun, which is the render target's
+/// with the glyph run description beside it: gala draws the run's
+/// glyphs, and the description says nothing about them.
 extern "system" fn dc1_DrawGlyphRun(
-    _this: Obj,
-    _origin: Point,
-    _run: *const u8,
+    this: Obj,
+    origin: Point,
+    run: *const text::GlyphRun,
     _description: *const u8,
-    _brush: Obj,
+    brush: Obj,
     _measuring: u32,
 ) {
-    gap(b"ID2D1DeviceContext::DrawGlyphRun", 0);
+    text::glyph_run(this, origin.x, origin.y, run, brush);
 }
 
 extern "system" fn dc1_DrawImage(
@@ -2429,7 +2458,7 @@ pub(crate) mod traced {
     pub(super) extern "system" fn dc1_DrawGlyphRun(
         _this: Obj,
         _origin: Point,
-        _run: *const u8,
+        _run: *const text::GlyphRun,
         _description: *const u8,
         _brush: Obj,
         _measuring: u32,
@@ -2980,7 +3009,7 @@ pub(crate) mod traced {
     pub(super) extern "system" fn t_DrawGlyphRun(
         _this: Obj,
         _origin: Point,
-        _run: *const u8,
+        _run: *const text::GlyphRun,
         _brush: Obj,
         _mode: u32,
     ) {

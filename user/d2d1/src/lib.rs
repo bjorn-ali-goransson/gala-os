@@ -38,11 +38,16 @@
 //!   SaveDrawingState writes and RestoreDrawingState reads back. Word
 //!   makes two before it draws.
 //!
-//! What it does not do is recorded in the ledger (`d2d1.dll!...`): text
-//! (DrawText, DrawTextLayout, DrawGlyphRun: gala's DirectWrite has no
-//! text layout yet), layers, meshes, opacity masks, compatible render
-//! targets, effects, command lists, colour contexts, dashes, and the GDI
-//! interop interface.
+//! - Text (`text`): the glyph runs a DirectWrite layout breaks text
+//!   into, each filled as any other shape is -- the face's outlines for
+//!   the run's glyphs, moved to its baseline origin and filled with the
+//!   call's brush. DrawTextLayout draws a layout the caller has;
+//!   DrawText makes one first; DrawGlyphRun fills a run on its own.
+//!
+//! What it does not do is recorded in the ledger (`d2d1.dll!...`):
+//! layers, meshes, opacity masks, compatible render targets, effects,
+//! command lists, colour contexts, dashes, and the GDI interop
+//! interface.
 
 #![no_std]
 #![allow(non_snake_case)]
@@ -58,6 +63,7 @@ mod mesh;
 mod raster;
 mod state;
 mod target;
+mod text;
 // The DLL half of `trace_from=` and the records a generated vtable
 // wrapper leaves, one file shared with gala's other traced DLLs
 // (`user/trace_common.rs`, OBSERVABILITY "Call tracing").

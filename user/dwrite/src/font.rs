@@ -148,7 +148,7 @@ pub fn data(i: usize) -> Option<&'static [u8]> {
                         STATE[i].store(2, Ordering::Release);
                     }
                     None => {
-                        missing(b"dwrite.dll!font file (Windows\\Fonts\\selawk*.ttf)", i as u64);
+                        missing(b"dwrite.dll!font file (Windows/Fonts/selawk*.ttf)", i as u64);
                         STATE[i].store(3, Ordering::Release);
                     }
                 }
@@ -436,6 +436,14 @@ pub fn as_logfont(i: usize) -> (u32, bool, &'static [u16]) {
 }
 
 /// The face of a font file object of ours.
+/// Font `i`'s face object, which is a static and needs no reference.
+pub(crate) fn face_object(i: usize) -> *const c_void {
+    match FACE_OBJS.get(i) {
+        Some(f) => (f as *const Indexed).cast(),
+        None => core::ptr::null(),
+    }
+}
+
 pub fn face_for_file(file: *const c_void) -> Option<*const c_void> {
     let i = FILE_OBJS.iter().position(|f| core::ptr::eq((f as *const Indexed).cast(), file))?;
     Some((&raw const FACE_OBJS[i]).cast())

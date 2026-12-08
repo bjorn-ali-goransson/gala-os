@@ -222,6 +222,7 @@
 #![no_main]
 
 use core::ffi::c_void;
+use core::sync::atomic::Ordering::Relaxed;
 
 type HResult = i32;
 type Iid = [u8; 16];
@@ -541,6 +542,212 @@ mod sink {
     }
     extern "system" fn close(_: *mut c_void) -> HResult {
         CLOSED.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+}
+
+/// Step 70's renderer: what `IDWriteTextLayout::Draw` hands a program.
+/// A static object, as the sink above: AddRef and Release count nothing,
+/// and what it was told is read back out of these.
+mod renderer {
+    use super::{HResult, Iid, Obj, VTable};
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    /// DWRITE_GLYPH_OFFSET.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Offset {
+        pub advance: f32,
+        pub ascender: f32,
+    }
+
+    /// DWRITE_GLYPH_RUN.
+    #[repr(C)]
+    pub struct Run {
+        pub face: *mut c_void,
+        pub em: f32,
+        pub glyphs: u32,
+        pub indices: *const u16,
+        pub advances: *const f32,
+        pub offsets: *const Offset,
+        pub sideways: i32,
+        pub bidi: u32,
+    }
+
+    /// As many runs as are remembered; `RUNS` counts them all.
+    pub const MAX: usize = 8;
+
+    pub static RUNS: AtomicU32 = AtomicU32::new(0);
+    pub static UNDERLINES: AtomicU32 = AtomicU32::new(0);
+    pub static STRIKES: AtomicU32 = AtomicU32::new(0);
+    pub static INLINES: AtomicU32 = AtomicU32::new(0);
+    pub static SNAPPING: AtomicU32 = AtomicU32::new(0);
+    pub static TRANSFORMS: AtomicU32 = AtomicU32::new(0);
+    pub static DIPS: AtomicU32 = AtomicU32::new(0);
+
+    /// Per run, in the order they came.
+    pub static X: [AtomicU32; MAX] = [const { AtomicU32::new(0) }; MAX];
+    pub static Y: [AtomicU32; MAX] = [const { AtomicU32::new(0) }; MAX];
+    pub static EM: [AtomicU32; MAX] = [const { AtomicU32::new(0) }; MAX];
+    /// The run's advances added up.
+    pub static WIDTH: [AtomicU32; MAX] = [const { AtomicU32::new(0) }; MAX];
+    pub static GLYPHS: [AtomicU32; MAX] = [const { AtomicU32::new(0) }; MAX];
+    pub static MODE: [AtomicU32; MAX] = [const { AtomicU32::new(0) }; MAX];
+    pub static FIRST: [AtomicU32; MAX] = [const { AtomicU32::new(0) }; MAX];
+    pub static SIDEWAYS: [AtomicU32; MAX] = [const { AtomicU32::new(0) }; MAX];
+    pub static BIDI: [AtomicU32; MAX] = [const { AtomicU32::new(0) }; MAX];
+    pub static FACE: [AtomicUsize; MAX] = [const { AtomicUsize::new(0) }; MAX];
+
+    /// Forgets the last Draw, so the next one is read on its own.
+    pub fn forget() {
+        for s in [&RUNS, &UNDERLINES, &STRIKES, &INLINES, &SNAPPING, &TRANSFORMS, &DIPS] {
+            s.store(0, Ordering::Relaxed);
+        }
+    }
+
+    pub fn runs() -> u32 {
+        RUNS.load(Ordering::Relaxed)
+    }
+
+    /// A remembered float, and a remembered count.
+    pub fn f(of: &[AtomicU32; MAX], i: usize) -> f32 {
+        f32::from_bits(of[i].load(Ordering::Relaxed))
+    }
+    pub fn n(of: &[AtomicU32; MAX], i: usize) -> u32 {
+        of[i].load(Ordering::Relaxed)
+    }
+    pub fn face(i: usize) -> usize {
+        FACE[i].load(Ordering::Relaxed)
+    }
+
+    static VTBL: VTable<10> = VTable([
+        qi as *const (),
+        add_ref as *const (),
+        release as *const (),
+        snapping as *const (),
+        transform as *const (),
+        dips as *const (),
+        glyph_run as *const (),
+        underline as *const (),
+        strikethrough as *const (),
+        inline_object as *const (),
+    ]);
+    static RENDERER: Obj = Obj(VTBL.0.as_ptr().cast());
+
+    pub fn renderer() -> *mut c_void {
+        (&raw const RENDERER).cast_mut().cast()
+    }
+
+    /// IDWriteTextRenderer.
+    const IID_RENDERER: Iid =
+        super::guid(0xef8a8135, 0x5cc6, 0x45fe, [0x88, 0x25, 0xc5, 0xa0, 0x72, 0x4e, 0xb8, 0x19]);
+    extern "system" fn qi(this: *mut c_void, iid: *const Iid, out: *mut *mut c_void) -> HResult {
+        // SAFETY: QueryInterface's arguments.
+        unsafe { super::query(this, &IID_RENDERER, iid, out) }
+    }
+    extern "system" fn add_ref(_: *mut c_void) -> u32 {
+        1
+    }
+    extern "system" fn release(_: *mut c_void) -> u32 {
+        1
+    }
+
+    extern "system" fn snapping(_: *mut c_void, _: *mut c_void, out: *mut i32) -> HResult {
+        SNAPPING.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the caller's output.
+        unsafe { *out = 0 };
+        0
+    }
+
+    extern "system" fn transform(_: *mut c_void, _: *mut c_void, out: *mut [f32; 6]) -> HResult {
+        TRANSFORMS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the caller's DWRITE_MATRIX.
+        unsafe { *out = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] };
+        0
+    }
+
+    extern "system" fn dips(_: *mut c_void, _: *mut c_void, out: *mut f32) -> HResult {
+        DIPS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the caller's output.
+        unsafe { *out = 1.0 };
+        0
+    }
+
+    extern "system" fn glyph_run(
+        _: *mut c_void,
+        _: *mut c_void,
+        x: f32,
+        y: f32,
+        mode: u32,
+        run: *const Run,
+        _: *const c_void,
+        _: *mut c_void,
+    ) -> HResult {
+        let i = RUNS.fetch_add(1, Ordering::Relaxed) as usize;
+        if i >= MAX || run.is_null() {
+            return 0;
+        }
+        // SAFETY: the caller's glyph run, and its `glyphs` advances and
+        // indices.
+        unsafe {
+            let r = &*run;
+            X[i].store(x.to_bits(), Ordering::Relaxed);
+            Y[i].store(y.to_bits(), Ordering::Relaxed);
+            EM[i].store(r.em.to_bits(), Ordering::Relaxed);
+            GLYPHS[i].store(r.glyphs, Ordering::Relaxed);
+            MODE[i].store(mode, Ordering::Relaxed);
+            SIDEWAYS[i].store(r.sideways as u32, Ordering::Relaxed);
+            BIDI[i].store(r.bidi, Ordering::Relaxed);
+            FACE[i].store(r.face as usize, Ordering::Relaxed);
+            let mut width = 0.0f32;
+            if !r.advances.is_null() {
+                for k in 0..r.glyphs as usize {
+                    width += *r.advances.add(k);
+                }
+            }
+            WIDTH[i].store(width.to_bits(), Ordering::Relaxed);
+            let first = if r.indices.is_null() || r.glyphs == 0 { 0 } else { *r.indices };
+            FIRST[i].store(u32::from(first), Ordering::Relaxed);
+        }
+        0
+    }
+
+    extern "system" fn underline(
+        _: *mut c_void,
+        _: *mut c_void,
+        _: f32,
+        _: f32,
+        _: *const c_void,
+        _: *mut c_void,
+    ) -> HResult {
+        UNDERLINES.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    extern "system" fn strikethrough(
+        _: *mut c_void,
+        _: *mut c_void,
+        _: f32,
+        _: f32,
+        _: *const c_void,
+        _: *mut c_void,
+    ) -> HResult {
+        STRIKES.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    extern "system" fn inline_object(
+        _: *mut c_void,
+        _: *mut c_void,
+        _: f32,
+        _: f32,
+        _: *mut c_void,
+        _: i32,
+        _: i32,
+        _: *mut c_void,
+    ) -> HResult {
+        INLINES.fetch_add(1, Ordering::Relaxed);
         0
     }
 }
@@ -3347,6 +3554,116 @@ fn tests() {
         check(near(lines[0].height, (ascender + descender + gap) * 16.0 / upem), 69);
         check(near(lines[0].baseline, (ascender + gap) * 16.0 / upem), 69);
         check(near(plain_tm.height, lines[0].height), 69);
+        // 70. Draw hands a renderer the glyph runs the layout broke
+        // the text into, left to right and line by line, and nothing
+        // else draws: the layout is a measurement and the renderer is
+        // where the pixels are made. Measured on Windows over the
+        // layout step 64 left ranges on -- the first five characters
+        // bold, 24 point, underlined and struck through -- so a run
+        // ends where any of that changes.
+        //
+        // The baseline origin of every run on a line is the point Draw
+        // was given moved down by the line's baseline, and the first
+        // run of a line starts at the point's own x, each run after it
+        // one run's advances further along. The run carries the em size
+        // of its range, one glyph per character, the advances the
+        // clusters were measured at, no offsets, no sideways and
+        // bidirectional level 0, and the measuring mode the layout was
+        // made for: GDI_CLASSIC for a GDI-compatible layout made with
+        // use_gdi_natural FALSE, NATURAL for the plain one. The
+        // underline and the strikethrough of the range come as one call
+        // each, after the runs; nothing is an inline object. The
+        // renderer is asked once per Draw whether it snaps to pixels,
+        // for its transform and for its pixels per DIP.
+        type Draw = extern "system" fn(*mut c_void, *mut c_void, *mut c_void, f32, f32) -> HResult;
+        let layout_lines: GetLines = method(layout, 59);
+        count = 0;
+        check(layout_lines(layout, lines.as_mut_ptr(), 8, &mut count) == 0 && count == 1, 70);
+        let baseline = lines[0].baseline;
+
+        let draw: Draw = method(layout, 58);
+        renderer::forget();
+        check(draw(layout, core::ptr::null_mut(), renderer::renderer(), 7.0, 11.0) == 0, 70);
+        check(renderer::runs() == 2, 70);
+        check(renderer::SNAPPING.load(Relaxed) == 1, 70);
+        check(renderer::TRANSFORMS.load(Relaxed) == 1, 70);
+        check(renderer::DIPS.load(Relaxed) == 1, 70);
+        check(renderer::UNDERLINES.load(Relaxed) == 1, 70);
+        check(renderer::STRIKES.load(Relaxed) == 1, 70);
+        check(renderer::INLINES.load(Relaxed) == 0, 70);
+        check(near(renderer::f(&renderer::X, 0), 7.0), 70);
+        check(near(renderer::f(&renderer::Y, 0), 11.0 + baseline), 70);
+        check(near(renderer::f(&renderer::Y, 1), 11.0 + baseline), 70);
+        check(near(renderer::f(&renderer::X, 1), 7.0 + renderer::f(&renderer::WIDTH, 0)), 70);
+        check(near(renderer::f(&renderer::EM, 0), 24.0), 70);
+        check(near(renderer::f(&renderer::EM, 1), 16.0), 70);
+        check(renderer::n(&renderer::GLYPHS, 0) == 5, 70);
+        check(renderer::n(&renderer::GLYPHS, 1) == 6, 70);
+        for i in 0..2 {
+            check(renderer::n(&renderer::MODE, i) == 1, 70);
+            check(renderer::n(&renderer::SIDEWAYS, i) == 0, 70);
+            check(renderer::n(&renderer::BIDI, i) == 0, 70);
+            check(renderer::f(&renderer::WIDTH, i) > 0.0, 70);
+        }
+        // The bold range is another face; what no range covers is the
+        // format's own, which is step 4's face itself.
+        check(renderer::face(0) != face as usize, 70);
+        check(renderer::face(1) == face as usize, 70);
+
+        // 71. The plain layout, which no range touches, is one run of
+        // the whole text, measured naturally; a line break is a run of
+        // its own with no glyphs in it, on the line it ends, at the pen
+        // it left; the line after it starts again at the origin's x, a
+        // line height further down; a layout of no text at all draws
+        // nothing and still succeeds; and a renderer that is not there
+        // is E_INVALIDARG.
+        let plain_draw: Draw = method(plain, 58);
+        renderer::forget();
+        check(plain_draw(plain, core::ptr::null_mut(), renderer::renderer(), 0.0, 0.0) == 0, 71);
+        check(renderer::runs() == 1, 71);
+        check(renderer::n(&renderer::MODE, 0) == 0, 71);
+        check(renderer::n(&renderer::GLYPHS, 0) == HELLO, 71);
+
+        let mut tb = [0u16; 64];
+        let two = w("ab\ncd", &mut tb);
+        let (r, two_layout) = gdi_layout(two, 5, tfmt, 200.0, 100.0, 1.0);
+        check(r == 0 && !two_layout.is_null(), 71);
+        let two_draw: Draw = method(two_layout, 58);
+        let two_lines: GetLines = method(two_layout, 59);
+        count = 0;
+        check(two_lines(two_layout, lines.as_mut_ptr(), 8, &mut count) == 0 && count == 2, 71);
+        renderer::forget();
+        check(two_draw(two_layout, core::ptr::null_mut(), renderer::renderer(), 0.0, 0.0) == 0, 71);
+        check(renderer::runs() == 3, 71);
+        check(near(renderer::f(&renderer::X, 0), 0.0), 71);
+        check(renderer::n(&renderer::GLYPHS, 0) == 2, 71);
+        check(renderer::n(&renderer::GLYPHS, 1) == 0, 71);
+        check(near(renderer::f(&renderer::X, 1), renderer::f(&renderer::WIDTH, 0)), 71);
+        check(near(renderer::f(&renderer::Y, 1), renderer::f(&renderer::Y, 0)), 71);
+        check(near(renderer::f(&renderer::X, 2), 0.0), 71);
+        check(
+            near(renderer::f(&renderer::Y, 2), renderer::f(&renderer::Y, 0) + lines[0].height),
+            71,
+        );
+        check(renderer::n(&renderer::GLYPHS, 2) == 2, 71);
+        drop_com(two_layout);
+
+        let (r, empty_layout) = gdi_layout(hello, 0, tfmt, 200.0, 100.0, 1.0);
+        check(r == 0 && !empty_layout.is_null(), 71);
+        let empty_draw: Draw = method(empty_layout, 58);
+        renderer::forget();
+        check(
+            empty_draw(empty_layout, core::ptr::null_mut(), renderer::renderer(), 0.0, 0.0) == 0,
+            71,
+        );
+        check(renderer::runs() == 0, 71);
+        drop_com(empty_layout);
+
+        check(
+            draw(layout, core::ptr::null_mut(), core::ptr::null_mut(), 0.0, 0.0) == E_INVALIDARG,
+            71,
+        );
+
         drop_com(plain);
         drop_com(layout);
         drop_com(tfmt);

@@ -1077,6 +1077,310 @@ fn wic_target(c: &mut Checks, f: Obj, wic: Obj) -> Result<(), u32> {
 }
 
 /// Shapes, transforms and clips on a WIC target.
+const RT_DRAW_TEXT: usize = 27;
+const RT_DRAW_TEXT_LAYOUT: usize = 28;
+const RT_DRAW_GLYPH_RUN: usize = 29;
+
+/// IDWriteFactory, which the text section asks dwrite for.
+const IID_TEXT_FACTORY: Guid =
+    guid(0xb859ee5a, 0xd838, 0x4b5b, [0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48]);
+
+/// DWRITE_TEXT_RANGE.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Range {
+    start: u32,
+    length: u32,
+}
+
+/// DWRITE_GLYPH_OFFSET.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GlyphOffset {
+    advance: f32,
+    ascender: f32,
+}
+
+/// DWRITE_GLYPH_RUN.
+#[repr(C)]
+struct GlyphRun {
+    face: Obj,
+    em: f32,
+    glyphs: u32,
+    indices: *const u16,
+    advances: *const f32,
+    offsets: *const GlyphOffset,
+    sideways: i32,
+    bidi: u32,
+}
+
+/// What a canvas has drawn on it: how many pixels are not white, and
+/// the box they are in (empty where there are none).
+#[derive(Clone, Copy)]
+struct Ink {
+    n: u32,
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+}
+
+fn ink(cv: &Canvas, w: u32, h: u32) -> Ink {
+    let mut k = Ink { n: 0, left: w, top: h, right: 0, bottom: 0 };
+    for y in 0..h {
+        for x in 0..w {
+            if cv.at(x, y) != 0xffff_ffff {
+                k.n += 1;
+                k.left = k.left.min(x);
+                k.top = k.top.min(y);
+                k.right = k.right.max(x + 1);
+                k.bottom = k.bottom.max(y + 1);
+            }
+        }
+    }
+    k
+}
+
+/// The widest unbroken row of ink, which an underline leaves and glyphs
+/// do not.
+fn widest_row(cv: &Canvas, w: u32, h: u32) -> u32 {
+    let mut best = 0;
+    for y in 0..h {
+        let mut run = 0;
+        for x in 0..w {
+            if cv.at(x, y) == 0xffff_ffff {
+                run = 0;
+            } else {
+                run += 1;
+                best = best.max(run);
+            }
+        }
+    }
+    best
+}
+
+/// Text. Direct2D is where a layout becomes pixels, and what any
+/// rasterizer must give is what is checked here: the ink of a layout is
+/// inside the box the layout was drawn into, it moves with the origin,
+/// a clip cuts it, text of no characters leaves none, DrawText over a
+/// format inks exactly where a layout of the same text does, an
+/// underline adds one unbroken row as wide as the text, and a glyph run
+/// drawn on its own inks under its own baseline. The glyph shapes are
+/// the font's and differ between systems, so none of them is written
+/// down.
+fn text(c: &mut Checks, f: Obj, wic: Obj) -> Result<(), u32> {
+    section("text");
+    const W: u32 = 64;
+    const H: u32 = 28;
+    let mut dw: Obj = null_mut();
+    // SAFETY: DWriteCreateFactory's arguments; DWRITE_FACTORY_TYPE_SHARED.
+    c.hr(unsafe { DWriteCreateFactory(0, &IID_TEXT_FACTORY, &mut dw) }, S_OK)?;
+    c.ok(!dw.is_null(), 0)?;
+
+    let fb = wide::<8>("Arial");
+    let family = fb.as_ptr();
+    let lb = wide::<8>("en-us");
+    let locale = lb.as_ptr();
+    let tb = wide::<4>("Hi");
+    let hi = tb.as_ptr();
+
+    type MakeFormat =
+        extern "system" fn(Obj, *const u16, Obj, u32, u32, u32, f32, *const u16, *mut Obj) -> Hr;
+    type MakeLayout = extern "system" fn(Obj, *const u16, u32, Obj, f32, f32, *mut Obj) -> Hr;
+    // SAFETY: the factory's slots, as IDWriteFactory documents them.
+    let make_format: MakeFormat = unsafe { m(dw, 15) };
+    // SAFETY: as above.
+    let make_layout: MakeLayout = unsafe { m(dw, 18) };
+    let mut format: Obj = null_mut();
+    c.hr(make_format(dw, family, null_mut(), 400, 0, 5, 16.0, locale, &mut format), S_OK)?;
+
+    let layout_of = |text: *const u16, len: u32| {
+        let mut o: Obj = null_mut();
+        let r = make_layout(dw, text, len, format, 60.0, 24.0, &mut o);
+        (r, o)
+    };
+
+    // The layout drawn at (4, 2).
+    let (r, layout) = layout_of(hi, 2);
+    c.hr(r, S_OK)?;
+    let cv = Canvas::new(f, wic, W, H, ALIASED);
+    let black = solid(cv.rt, BLACK);
+    // SAFETY: the target's DrawTextLayout.
+    let dtl: extern "system" fn(Obj, Point, Obj, Obj, u32) =
+        unsafe { m(cv.rt, RT_DRAW_TEXT_LAYOUT) };
+    dtl(cv.rt, pt(4.0, 2.0), layout, black, 0);
+    c.hr(cv.end(), S_OK)?;
+    let first = ink(&cv, W, H);
+    info("text ink", first.n.into());
+    info("text left", first.left.into());
+    info("text top", first.top.into());
+    info("text right", first.right.into());
+    info("text bottom", first.bottom.into());
+    c.ok(first.n > 0, first.n.into())?;
+    c.ok(first.left >= 4, first.left.into())?;
+    c.ok(first.top >= 2, first.top.into())?;
+    c.ok(first.bottom <= 2 + 24, first.bottom.into())?;
+    c.ok(first.right <= 4 + 60, first.right.into())?;
+    release(black);
+    drop(cv);
+
+    // The same layout 20 further along and 4 further down: the ink
+    // moves with it and nothing else changes.
+    let cv = Canvas::new(f, wic, W, H, ALIASED);
+    let black = solid(cv.rt, BLACK);
+    // SAFETY: as above.
+    let dtl: extern "system" fn(Obj, Point, Obj, Obj, u32) =
+        unsafe { m(cv.rt, RT_DRAW_TEXT_LAYOUT) };
+    dtl(cv.rt, pt(24.0, 6.0), layout, black, 0);
+    c.hr(cv.end(), S_OK)?;
+    let moved = ink(&cv, W, H);
+    c.eq(moved.n.into(), first.n.into())?;
+    c.eq(moved.left.into(), (first.left + 20).into())?;
+    c.eq(moved.top.into(), (first.top + 4).into())?;
+    release(black);
+    drop(cv);
+
+    // A clip cuts the ink and leaves the rest of the target alone.
+    let cv = Canvas::new(f, wic, W, H, ALIASED);
+    let black = solid(cv.rt, BLACK);
+    let clip = rc(0.0, 0.0, f32::from(first.left as u16 + 2), f32::from(H as u16));
+    call2(cv.rt, RT_PUSH_CLIP, &clip as *const RectF, ALIASED);
+    // SAFETY: as above.
+    let dtl: extern "system" fn(Obj, Point, Obj, Obj, u32) =
+        unsafe { m(cv.rt, RT_DRAW_TEXT_LAYOUT) };
+    dtl(cv.rt, pt(4.0, 2.0), layout, black, 0);
+    call0(cv.rt, RT_POP_CLIP);
+    c.hr(cv.end(), S_OK)?;
+    let clipped = ink(&cv, W, H);
+    c.ok(clipped.n > 0 && clipped.n < first.n, clipped.n.into())?;
+    c.ok(clipped.right <= first.left + 2, clipped.right.into())?;
+    release(black);
+    drop(cv);
+
+    // Text of no characters leaves no ink at all.
+    let (r, empty) = layout_of(hi, 0);
+    c.hr(r, S_OK)?;
+    let cv = Canvas::new(f, wic, W, H, ALIASED);
+    let black = solid(cv.rt, BLACK);
+    // SAFETY: as above.
+    let dtl: extern "system" fn(Obj, Point, Obj, Obj, u32) =
+        unsafe { m(cv.rt, RT_DRAW_TEXT_LAYOUT) };
+    dtl(cv.rt, pt(4.0, 2.0), empty, black, 0);
+    c.hr(cv.end(), S_OK)?;
+    c.eq(ink(&cv, W, H).n.into(), 0)?;
+    release(black);
+    drop(cv);
+    release(empty);
+
+    // DrawText lays the text out itself and draws the same ink.
+    let cv = Canvas::new(f, wic, W, H, ALIASED);
+    let black = solid(cv.rt, BLACK);
+    let box_ = rc(4.0, 2.0, 64.0, 26.0);
+    let dt: extern "system" fn(Obj, *const u16, u32, Obj, *const RectF, Obj, u32, u32) =
+        // SAFETY: ID2D1RenderTarget::DrawText.
+        unsafe { m(cv.rt, RT_DRAW_TEXT) };
+    dt(cv.rt, hi, 2, format, &box_, black, 0, 0);
+    c.hr(cv.end(), S_OK)?;
+    let drawn = ink(&cv, W, H);
+    c.eq(drawn.n.into(), first.n.into())?;
+    c.eq(drawn.left.into(), first.left.into())?;
+    c.eq(drawn.top.into(), first.top.into())?;
+    release(black);
+    drop(cv);
+
+    // An underline is a row of its own, unbroken and as wide as the
+    // text, which the glyphs alone never leave.
+    let (r, underlined) = layout_of(hi, 2);
+    c.hr(r, S_OK)?;
+    let set_underline: extern "system" fn(Obj, i32, Range) -> Hr =
+        // SAFETY: IDWriteTextLayout::SetUnderline.
+        unsafe { m(underlined, 37) };
+    c.hr(set_underline(underlined, 1, Range { start: 0, length: 2 }), S_OK)?;
+    let cv = Canvas::new(f, wic, W, H, ALIASED);
+    let black = solid(cv.rt, BLACK);
+    // SAFETY: as above.
+    let dtl: extern "system" fn(Obj, Point, Obj, Obj, u32) =
+        unsafe { m(cv.rt, RT_DRAW_TEXT_LAYOUT) };
+    dtl(cv.rt, pt(4.0, 2.0), underlined, black, 0);
+    c.hr(cv.end(), S_OK)?;
+    let lined = ink(&cv, W, H);
+    let row = widest_row(&cv, W, H);
+    info("underline row", row.into());
+    c.ok(lined.n > first.n, lined.n.into())?;
+    c.ok(row >= first.right - first.left - 2, row.into())?;
+    release(black);
+    drop(cv);
+    release(underlined);
+    release(layout);
+
+    // A glyph run drawn on its own: the face's own glyphs for "Hi",
+    // under the baseline the call names.
+    let mut collection: Obj = null_mut();
+    let get_collection: extern "system" fn(Obj, *mut Obj, i32) -> Hr =
+        // SAFETY: IDWriteFactory::GetSystemFontCollection.
+        unsafe { m(dw, 3) };
+    c.hr(get_collection(dw, &mut collection, 0), S_OK)?;
+    let (mut index, mut exists) = (0u32, 0i32);
+    let find: extern "system" fn(Obj, *const u16, *mut u32, *mut i32) -> Hr =
+        // SAFETY: IDWriteFontCollection::FindFamilyName.
+        unsafe { m(collection, 5) };
+    c.hr(find(collection, family, &mut index, &mut exists), S_OK)?;
+    let mut fam: Obj = null_mut();
+    let get_family: extern "system" fn(Obj, u32, *mut Obj) -> Hr =
+        // SAFETY: IDWriteFontCollection::GetFontFamily.
+        unsafe { m(collection, 4) };
+    c.hr(get_family(collection, if exists != 0 { index } else { 0 }, &mut fam), S_OK)?;
+    let mut font: Obj = null_mut();
+    let first_font: extern "system" fn(Obj, u32, u32, u32, *mut Obj) -> Hr =
+        // SAFETY: IDWriteFontFamily::GetFirstMatchingFont.
+        unsafe { m(fam, 7) };
+    c.hr(first_font(fam, 400, 5, 0, &mut font), S_OK)?;
+    let mut face: Obj = null_mut();
+    let make_face: extern "system" fn(Obj, *mut Obj) -> Hr =
+        // SAFETY: IDWriteFont::CreateFontFace.
+        unsafe { m(font, 13) };
+    c.hr(make_face(font, &mut face), S_OK)?;
+    let codes = [u32::from(b'H'), u32::from(b'i')];
+    let mut glyphs = [0u16; 2];
+    let indices: extern "system" fn(Obj, *const u32, u32, *mut u16) -> Hr =
+        // SAFETY: IDWriteFontFace::GetGlyphIndices.
+        unsafe { m(face, 11) };
+    c.hr(indices(face, codes.as_ptr(), 2, glyphs.as_mut_ptr()), S_OK)?;
+    let advances = [10.0f32, 10.0];
+    let offsets = [GlyphOffset { advance: 0.0, ascender: 0.0 }; 2];
+    let run = GlyphRun {
+        face,
+        em: 16.0,
+        glyphs: 2,
+        indices: glyphs.as_ptr(),
+        advances: advances.as_ptr(),
+        offsets: offsets.as_ptr(),
+        sideways: 0,
+        bidi: 0,
+    };
+    let cv = Canvas::new(f, wic, W, H, ALIASED);
+    let black = solid(cv.rt, BLACK);
+    let dgr: extern "system" fn(Obj, Point, *const GlyphRun, Obj, u32) =
+        // SAFETY: ID2D1RenderTarget::DrawGlyphRun.
+        unsafe { m(cv.rt, RT_DRAW_GLYPH_RUN) };
+    dgr(cv.rt, pt(4.0, 20.0), &run, black, 0);
+    c.hr(cv.end(), S_OK)?;
+    let glyph_ink = ink(&cv, W, H);
+    info("glyph run ink", glyph_ink.n.into());
+    c.ok(glyph_ink.n > 0, glyph_ink.n.into())?;
+    // Its baseline is at y = 20, so the ink of these two letters is
+    // above it and to the right of x = 4.
+    c.ok(glyph_ink.bottom <= 21, glyph_ink.bottom.into())?;
+    c.ok(glyph_ink.left >= 4, glyph_ink.left.into())?;
+    release(black);
+    drop(cv);
+
+    for o in [face, font, fam, collection, format, dw] {
+        release(o);
+    }
+    Ok(())
+}
+
 fn drawing(c: &mut Checks, f: Obj, wic: Obj) -> Result<(), u32> {
     section("drawing");
     let cv = Canvas::new(f, wic, 32, 32, ALIASED);
@@ -2502,6 +2806,7 @@ fn run() -> Result<(), u32> {
     state_blocks(&mut c, f, wic)?;
     wic_target(&mut c, f, wic)?;
     drawing(&mut c, f, wic)?;
+    text(&mut c, f, wic)?;
     paints(&mut c, f, wic)?;
     brushes(&mut c, f, wic)?;
     meshes(&mut c, f, wic)?;
