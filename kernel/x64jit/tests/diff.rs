@@ -225,6 +225,10 @@ struct Counts {
     fills: u64,
     budgets: u64,
     irqs: u64,
+    /// Chained: RETs that took the return-address stack's entry.
+    predicted: u64,
+    /// Host instructions run.
+    executed: u64,
 }
 
 const HOST: u64 = 0x7000_0000_0000;
@@ -412,6 +416,11 @@ struct Run {
 /// the guest's pages, read through `Chained`'s memory).
 const TABLE_VA: u64 = 0x7100_0000_0000;
 
+/// The return-address stack's empty top (`regs::RAS_ALIGN`-aligned, the
+/// entries below it outside the guest's pages: as the kernel's in the
+/// TEB, translated code's alone).
+const RAS_VA: u64 = 0x7200_0000_0000;
+
 /// A block in the chained harness's cache.
 struct CBlock {
     rip: u64,
@@ -431,10 +440,22 @@ struct Chained {
     table: Vec<u64>,
 }
 
-/// The guest's memory with the table readable at `TABLE_VA`.
+/// The guest's memory with the table readable at `TABLE_VA` and the
+/// return-address stack below `RAS_VA`.
 struct WithTable<'a> {
     guest: &'a mut Guest,
     table: &'a [u64],
+    ras: &'a mut [u64; (regs::RAS_BYTES / 8) as usize],
+}
+
+impl WithTable<'_> {
+    fn ras_word(addr: u64, size: usize) -> Option<usize> {
+        let lo = RAS_VA - regs::RAS_BYTES;
+        (lo..RAS_VA).contains(&addr).then(|| {
+            assert!(size == 8 && addr.is_multiple_of(8), "a stack access of {size} at {addr:#x}");
+            ((addr - lo) / 8) as usize
+        })
+    }
 }
 
 impl SimMem for WithTable<'_> {
@@ -444,9 +465,16 @@ impl SimMem for WithTable<'_> {
             assert!(size == 8 && addr.is_multiple_of(8), "a table read of {size} at {addr:#x}");
             return Ok(self.table[((addr - TABLE_VA) / 8) as usize]);
         }
+        if let Some(i) = Self::ras_word(addr, size) {
+            return Ok(self.ras[i]);
+        }
         SimMem::load(self.guest, addr, size)
     }
     fn store(&mut self, addr: u64, size: usize, value: u64) -> Result<(), MemErr> {
+        if let Some(i) = Self::ras_word(addr, size) {
+            self.ras[i] = value;
+            return Ok(());
+        }
         SimMem::store(self.guest, addr, size, value)
     }
 }
@@ -526,6 +554,9 @@ fn jit_chained(
 ) -> (State, End) {
     let Run { budget, cap, irq, collide } = run;
     let mut c = Chained::new();
+    // Kept from one entry to the next, as the TEB's: an entry's empty
+    // stack must not reach what an earlier one left.
+    let mut ras = [0x5a5a_5a5a_5a5a_5a5au64; (regs::RAS_BYTES / 8) as usize];
     let mut st = *s;
     let mut retired = 0;
     // Host instructions to the next IRQ: `irq` plus a varying part, so a
@@ -569,13 +600,14 @@ fn jit_chained(
         let f = regs::from_rflags(st.rflags);
         (sim.nzcv, sim.x[19], sim.x[20], sim.x[21]) = (f.nzcv, f.other, f.af_src, f.pf_src);
         sim.x[27] = TABLE_VA;
+        sim.sp = RAS_VA;
         let given = (budget - retired).min(cap).max(64);
         sim.x[28] = given;
         (sim.fpcr, sim.fpsr) = (regs::fp::fpcr(st.mxcsr), regs::fp::fpsr(st.mxcsr));
         sim.x[regs::MXCSR.0 as usize] = u64::from(st.mxcsr);
         sim.pc = HOST + (c.blocks[first].start + c.blocks[first].entry) as u64 * 4;
         let stop = loop {
-            let mut mem = WithTable { guest, table: &c.table };
+            let mut mem = WithTable { guest, table: &c.table, ras: &mut ras };
             let before = sim.retired;
             let stop = sim.run(&c.code, HOST, &mut mem, if irq == 0 { 1_000_000 } else { to_irq });
             if irq == 0 {
@@ -600,6 +632,8 @@ fn jit_chained(
         }
         assert!((left as i64) >= 0 && left <= given, "budget {given} came back as {left:#x}");
         let ran = given - left;
+        counts.predicted += sim.rets;
+        counts.executed += sim.retired;
         st.gpr.copy_from_slice(&sim.x[..16]);
         st.xmm.copy_from_slice(&sim.v[..16]);
         st.mxcsr = regs::fp::mxcsr_after(sim.x[regs::MXCSR.0 as usize] as u32, sim.fpsr);
@@ -646,8 +680,8 @@ fn jit_chained(
                             let l = c.blocks[b].links[i].expect("found");
                             assert_eq!(l.target, st.rip, "a link's target");
                             let at = c.blocks[b].start + l.patch as usize;
-                            assert_eq!(c.code[at], x64jit::a64::NOP, "an unlinked exit");
-                            c.code[at] = x64jit::a64::b(target as i32 - at as i32);
+                            assert_eq!(c.code[at], l.unlinked, "an unlinked exit");
+                            c.code[at] = l.linked(target as i32 - at as i32);
                             counts.links += 1;
                         }
                         None => {
@@ -1289,6 +1323,7 @@ fn native() {
                 order: order(&mut rng),
                 fp: true,
                 liveness: true,
+                ret_stack: rng.below(2) == 0,
             };
             let (got, ge) = run_jit(&s, &mut guest.clone(), opt, 100, 0, &mut counts);
             if case.kind == Kind::Div {
@@ -1488,6 +1523,7 @@ fn random_programs() {
             order: order(&mut rng),
             fp: rng.below(8) != 0,
             liveness: rng.below(4) != 0,
+            ret_stack: rng.below(4) != 0,
         };
         let irq = if rng.below(4) == 0 { 1 + rng.below(200) } else { 0 };
         let (got, ge) = run_jit(&s, &mut g2, opt, 2000, irq, &mut counts);
@@ -1609,6 +1645,7 @@ fn chained_loops() {
             order: order(&mut rng),
             fp: true,
             liveness: true,
+            ret_stack: rng.below(4) != 0,
         };
         let cap = 64 + rng.below(400);
         let irq = if rng.below(2) == 0 { 1 + rng.below(300) } else { 0 };
@@ -2440,4 +2477,141 @@ fn flag_forms() {
     }
     eprintln!("flag_forms: {compared} compared, {translated} translated, {traps} #DB, {gps} #GP");
     assert!(traps > 50 && gps > 50 && translated > 2000, "{translated} {traps} {gps}");
+}
+
+/// The return-address stack (ROADMAP XT step 2's step 16): recursion
+/// deeper than the stack and not, by direct and indirect calls, whose
+/// returns now and then are not the calls' (a return address moved past
+/// the call's `nop`, a frame skipped, a return by POP and JMP, a CALL
+/// whose address is popped), chained against interpreted with the
+/// stack and without: a prediction is taken only when it holds.
+/// `mov ecx, K; L: call W; nop; dec ecx; jnz L; int3;
+/// W: mov r8d, DEPTH; call R; nop; ret;
+/// R: test r8d, r8d; jz B; dec r8d; call R (or through rax); nop; body;
+/// ret; B: body; the twist`.
+#[test]
+fn return_stack() {
+    let mut rng = Rng(0x7e70_57ac_0000_0016);
+    let mut counts = Counts::default();
+    let (mut compared, mut twisted) = (0, 0);
+    for round in 0..1500 {
+        let rel = |code: &mut Vec<u8>, at: usize, to: usize| {
+            let v = to as i32 - (at as i32 + 4);
+            code[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let mut code = vec![0xb9];
+        code.extend_from_slice(&(1 + rng.below(8) as u32).to_le_bytes());
+        let l = code.len();
+        code.extend_from_slice(&[0xe8, 0, 0, 0, 0, 0x90, 0xff, 0xc9, 0x0f, 0x85, 0, 0, 0, 0, 0xcc]);
+        rel(&mut code, l + 10, l);
+        let w = code.len();
+        rel(&mut code, l + 1, w);
+        code.extend_from_slice(&[0x41, 0xb8]);
+        code.extend_from_slice(&(rng.below(40) as u32).to_le_bytes());
+        let call_r = code.len();
+        code.extend_from_slice(&[0xe8, 0, 0, 0, 0, 0x90, 0xc3]);
+        let r = code.len();
+        rel(&mut code, call_r + 1, r);
+        code.extend_from_slice(&[0x45, 0x85, 0xc0, 0x0f, 0x84, 0, 0, 0, 0, 0x41, 0xff, 0xc8]);
+        let jz = r + 5;
+        if rng.below(2) == 0 {
+            let at = code.len();
+            code.extend_from_slice(&[0xe8, 0, 0, 0, 0]);
+            rel(&mut code, at + 1, r);
+        } else {
+            // lea rax, [rip + R]; call rax.
+            let at = code.len();
+            code.extend_from_slice(&[0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xff, 0xd0]);
+            rel(&mut code, at + 3, r);
+        }
+        code.push(0x90);
+        for _ in 0..rng.below(4) {
+            loop_insn(&mut rng, &mut code);
+        }
+        code.push(0xc3);
+        let base = code.len();
+        rel(&mut code, jz, base);
+        for _ in 0..rng.below(4) {
+            loop_insn(&mut rng, &mut code);
+        }
+        let twist = rng.below(6);
+        if twist != 0 {
+            twisted += 1;
+        }
+        match twist {
+            // add qword [rsp], 1 (past the call's nop); ret.
+            1 => code.extend_from_slice(&[0x48, 0x83, 0x04, 0x24, 0x01, 0xc3]),
+            // pop rax; jmp rax.
+            2 => code.extend_from_slice(&[0x58, 0xff, 0xe0]),
+            // call +0; pop rax; ret.
+            3 => code.extend_from_slice(&[0xe8, 0, 0, 0, 0, 0x58, 0xc3]),
+            // add rsp, 8; ret (the caller's frame skipped).
+            4 => code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x08, 0xc3]),
+            _ => code.push(0xc3),
+        }
+
+        let mut guest = layout();
+        guest.poke(CODE, &code);
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.operand();
+        }
+        gpr[7] = DATA + 0x100;
+        gpr[4] = STACK + 0x1000;
+        let s = State { gpr, rip: CODE, rflags: rng.status(), xmm: rng.xmm(), mxcsr: MXCSR };
+        let mut g1 = guest.clone();
+        let (want, we) = interpret(&s, &mut g1, 100_000);
+        let mut g2 = guest.clone();
+        let opt = Options {
+            flagm: rng.below(2) == 0,
+            max_insns: 1 + rng.below(16) as u32,
+            chain: true,
+            ret_stack: rng.below(4) != 0,
+            order: order(&mut rng),
+            ..Options::default()
+        };
+        let cap = 64 + rng.below(400);
+        let irq = if rng.below(2) == 0 { 1 + rng.below(300) } else { 0 };
+        let run = Run { budget: 100_000, cap, irq, collide: rng.below(2) == 0 };
+        let (got, ge) = jit_chained(&s, &mut g2, opt, run, &mut counts);
+        let program: Vec<String> = code.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(ge, we, "round {round}: how it stopped; {}", program.join(" "));
+        assert_eq!(got, want, "round {round}: state; {} from {s:x?}", program.join(" "));
+        assert!(g2.same(&g1).is_none(), "round {round}: memory; {}", program.join(" "));
+        assert_eq!(we, End::Exit(Exit::Exception { vector: 3, error: 0, cr2: None }));
+        compared += 1;
+    }
+    eprintln!("return_stack: {compared} compared, {twisted} with a twist; {counts:?}");
+    assert!(counts.predicted > 10_000 && counts.interpreted == 0, "{counts:?}");
+
+    // fib(15) recursively, with the stack and without: every return but
+    // those of an entry's first frames predicted, and what it costs.
+    #[rustfmt::skip]
+    let fib: &[u8] = &[
+        0xb9, 15, 0, 0, 0, 0xe8, 1, 0, 0, 0, 0xcc,
+        0x83, 0xf9, 0x02, 0x73, 0x03, 0x89, 0xc8, 0xc3,
+        0x51, 0xff, 0xc9, 0xe8, 0xf0, 0xff, 0xff, 0xff, 0x59, 0x50, 0x83, 0xe9, 0x02,
+        0xe8, 0xe6, 0xff, 0xff, 0xff, 0x5a, 0x01, 0xd0, 0xc3,
+    ];
+    let mut guest = layout();
+    guest.poke(CODE, fib);
+    let mut gpr = [0u64; 16];
+    gpr[4] = STACK + 0x1000;
+    let s = State { gpr, rip: CODE, rflags: 2, xmm: [0; 16], mxcsr: MXCSR };
+    let mut each = [(0, 0, 0); 2];
+    for (on, e) in each.iter_mut().enumerate() {
+        let mut c = Counts::default();
+        let opt = Options { chain: true, ret_stack: on == 1, ..Options::default() };
+        let run = Run { budget: 1_000_000, cap: 1_000_000, irq: 0, collide: false };
+        let (got, end) = jit_chained(&s, &mut guest.clone(), opt, run, &mut c);
+        assert_eq!(end, End::Exit(Exit::Exception { vector: 3, error: 0, cr2: None }));
+        assert_eq!(got.gpr[0], 610, "fib(15)");
+        *e = (c.executed, c.predicted, c.blocks);
+    }
+    eprintln!(
+        "return_stack: fib(15) without the stack {} host instructions in {} entries, with it {} \
+         in {} entries, {} returns predicted",
+        each[0].0, each[0].2, each[1].0, each[1].2, each[1].1
+    );
+    assert!(each[0].1 == 0 && each[1].1 > 1500, "{each:?}");
 }

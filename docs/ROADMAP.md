@@ -6909,7 +6909,6 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       0.3-0.5%, and the times move within run-to-run noise (TCG on a
       loaded host): between two flag writers there is nearly always a
       memory access, which must see exact flags in case it faults.
-      Not done: call/return prediction.
    15. Done: the integer and SSE forms the twins still ran in the
       interpreter (ARCHITECTURE "The x64 JIT on ARM64", "What is
       translated"): the SSE shifts by an immediate, PSHUFD/HW/LW,
@@ -6928,6 +6927,25 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       are its 143 unaligned accesses and 27 faults), 854 -> 907 ms;
       `xmodify_test` 3,853,638 -> 3,847,546 (CPUID and the pages it
       rewrites, `HOT_WRITES`), 88 -> 64 s.
+   16. Done: call/return prediction (ARCHITECTURE "The x64 JIT on
+      ARM64", "Return prediction"): a 16-entry return-address stack in
+      the TEB under SP, emptied at each entry; a CALL pushes its return
+      address and its exit's host address and is linked as a BL, a RET
+      whose popped address is the entry's returns to that exit (a host
+      RET), any other goes through the table; a dropped block's own
+      links are undone. `return_stack` in `tests/diff.rs` (1500
+      programs with altered returns, chained, the stack on and off).
+      Measured: on the simulator fib(15) predicts 1,956 of its 1,973
+      returns and runs 98,713 host instructions against 90,749 without
+      (+8.8%: the push and the compare cost more instructions than the
+      table's lookup and check they replace); the code grows 7.3 -> 8.0
+      words per guest instruction on `chain_test`. Under TCG its work
+      took 134-266 ms without and 151-204 ms with (three runs each,
+      interleaved): within noise, as TCG runs a RET and a BR alike. The
+      gain is the processor's return prediction (one indirect BR per
+      RET site through the table, a predicted RET with the stack), which
+      only hardware shows. Left: measuring it on ARM64 hardware, and
+      turning it off (`Options::ret_stack`) if it does not pay.
 3. Done: the boundary, measured and chosen (ARCHITECTURE "The
    boundary"): x64 DLLs loaded as on x86-64 and the system call
    translated, which the twins run. The system DLLs are 69-79% of the

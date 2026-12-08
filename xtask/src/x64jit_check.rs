@@ -69,8 +69,8 @@ fn elf_object(words: &[u32]) -> Vec<u8> {
 
 /// objdump's text of an instruction as the golden table spells it:
 /// spaces collapsed, its comment (`// =0x1000`) and symbol (`<.text+8>`)
-/// dropped, and a branch's target as the offset from the instruction
-/// (`0x10`, `0x-8`).
+/// dropped, and a branch's target (or ADR's address) as the offset from
+/// the instruction (`0x10`, `0x-8`).
 fn normalize(text: &str, at: u64) -> String {
     let text = text.split("//").next().unwrap_or("");
     let text = match text.find(" <") {
@@ -79,9 +79,10 @@ fn normalize(text: &str, at: u64) -> String {
     };
     let words: Vec<&str> = text.split_whitespace().collect();
     let mut line = words.join(" ");
-    let branch =
-        matches!(words.first().copied(), Some("b" | "bl" | "cbz" | "cbnz" | "tbz" | "tbnz"))
-            || words.first().is_some_and(|w| w.starts_with("b."));
+    let branch = matches!(
+        words.first().copied(),
+        Some("b" | "bl" | "cbz" | "cbnz" | "tbz" | "tbnz" | "adr")
+    ) || words.first().is_some_and(|w| w.starts_with("b."));
     if branch
         && let Some(target) = words.last().and_then(|t| t.strip_prefix("0x"))
         && let Ok(target) = u64::from_str_radix(target, 16)
@@ -164,5 +165,6 @@ mod tests {
             "add x13, x14, #0x1, lsl #12"
         );
         assert_eq!(normalize("tbz w2, #0x0, 0xc", 0), "tbz w2, #0x0, 0xc");
+        assert_eq!(normalize("adr\tx25, 0x330 <.text+0x330>", 0x31c), "adr x25, 0x14");
     }
 }

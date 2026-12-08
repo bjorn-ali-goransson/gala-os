@@ -13,11 +13,13 @@
 //!   and its memory reused once no thread can be inside it (epochs:
 //!   `reclaim`).
 //! - **Chaining**: a block's direct exit is a NOP the first use makes a
-//!   `B` to its target's entry (`link`); an indirect one looks its rip up
-//!   in the table at `TABLE_VA` (EL0 read-only) and lands on a block's
-//!   checked entry or the miss stub (`chain` fills the slot). Every
-//!   block's entry takes its instructions from the budget in x28 and
-//!   leaves by BUDGET when it runs out.
+//!   `B` to its target's entry (a CALL's, a B to its exit made a `BL`:
+//!   `link`); an indirect one looks its rip up in the table at
+//!   `TABLE_VA` (EL0 read-only) and lands on a block's checked entry or
+//!   the miss stub (`chain` fills the slot), except a RET whose
+//!   return-address stack entry holds (SP, in the TEB: `enter_frame`).
+//!   Every block's entry takes its instructions from the budget in x28
+//!   and leaves by BUDGET when it runs out.
 //! - **A call into translated code** (`call`): the thread's x64
 //!   registers go into a `TrapFrame` (`regs`' register map) which
 //!   `entry`'s `gala_aarch64_jit_call` enters EL0 with, its own registers
@@ -262,6 +264,7 @@ fn options() -> Options {
         order,
         fp,
         liveness: true,
+        ret_stack: true,
     }
 }
 
@@ -544,9 +547,10 @@ impl Cache {
     }
 
     /// Exit `i` of block `from` made a branch to block `to`'s entry (a
-    /// NOP made a B: one word, which the Arm ARM lets another processor
-    /// run while it changes; a thread that ran the NOP takes the exit,
-    /// one that runs the B enters `to`, published before).
+    /// NOP made a B, or a CALL's B to its exit a BL: one word, which the
+    /// Arm ARM lets another processor run while it changes; a thread that
+    /// ran the old word takes the exit, one that runs the new enters `to`,
+    /// published before).
     fn link(&mut self, from: u32, i: usize, to: u32, work: &mut JitWork) {
         if self.incoming.try_reserve(1).is_err() {
             return;
@@ -557,7 +561,7 @@ impl Cache {
         };
         let at = self.blocks[from as usize].host + l.patch;
         let target = t.host + t.entry;
-        self.write_word(at as usize, ::x64jit::a64::b(target as i32 - at as i32));
+        self.write_word(at as usize, l.linked(target as i32 - at as i32));
         self.blocks[from as usize].links[i] = Some((l, to));
         let k = self.incoming.partition_point(|e| e.0 <= to);
         let _ = self.incoming.try_insert(k, (to, from, i as u8));
@@ -565,8 +569,11 @@ impl Cache {
     }
 
     /// The links into the blocks `drop_range` retired undone (their
-    /// sources' exits NOPs again), their own links forgotten, and the
-    /// table's slots that held them emptied.
+    /// sources' exits unlinked again), their own links undone too (a
+    /// return-address stack's entry may still lead a thread inside to one
+    /// of their exits, which must then leave by its `svc`, not run on into
+    /// a block that may be dropped and stale), and the table's slots that
+    /// held them emptied.
     fn unlink_dropped(&mut self) {
         let dropped = core::mem::take(&mut self.dropped);
         for &d in &dropped {
@@ -575,6 +582,8 @@ impl Cache {
                     && to != NO_BLOCK
                 {
                     self.incoming.retain(|e| *e != (to, d, i as u8));
+                    let at = self.blocks[d as usize].host + l.patch;
+                    self.write_word(at as usize, l.unlinked);
                     self.blocks[d as usize].links[i] = Some((l, NO_BLOCK));
                 }
             }
@@ -586,7 +595,7 @@ impl Cache {
                 let (_, from, i) = self.incoming[k];
                 if let Some((l, _)) = self.blocks[from as usize].links[usize::from(i)] {
                     let at = self.blocks[from as usize].host + l.patch;
-                    self.write_word(at as usize, ::x64jit::a64::NOP);
+                    self.write_word(at as usize, l.unlinked);
                     self.blocks[from as usize].links[usize::from(i)] = Some((l, NO_BLOCK));
                     self.pending.unlinked += 1;
                 }
@@ -904,10 +913,10 @@ impl Cache {
             + self.pages[at / WORDS_PER_PAGE].start()
             + (at % WORDS_PER_PAGE) as u64 * 4;
         // SAFETY: an aligned word of a block in the cache's own frame
-        // (HHDM-mapped RAM): a single-copy atomic store, of a B or a NOP
-        // over the other, which a thread running that word meanwhile may
-        // see either of (Arm ARM, concurrent modification and execution
-        // of instructions).
+        // (HHDM-mapped RAM): a single-copy atomic store, of a B, a BL or
+        // a NOP over another of them, which a thread running that word
+        // meanwhile may see either of (Arm ARM, concurrent modification
+        // and execution of instructions).
         unsafe { core::ptr::with_exposed_provenance_mut::<u32>(dst as usize).write_volatile(word) };
         super::cpu::sync_code(dst, 4);
     }
@@ -1306,8 +1315,14 @@ fn enter_frame(cpu: &Cpu, va: u64, budget: u64) -> TrapFrame {
     w[regs::OTHER.0 as usize] = f.other;
     w[regs::AF_SRC.0 as usize] = f.af_src;
     w[regs::PF_SRC.0 as usize] = f.pf_src;
-    // sp unused; pc the block; PSTATE EL0t, interrupts unmasked, NZCV.
-    (w[31], w[32], w[33]) = (0, va, f.nzcv);
+    // sp the return-address stack's empty top in the thread's TEB
+    // (`regs::RAS_BYTES`; page-aligned, so `RAS_ALIGN`-aligned): what an
+    // earlier entry pushed is out of reach, so every entry a RET takes
+    // was pushed while this thread has been inside translated code, whose
+    // blocks' memory is not reused meanwhile (`Cache::reclaim`). pc the
+    // block; PSTATE EL0t, interrupts unmasked, NZCV.
+    let ras = (cpu.gs_base & !(PAGE_SIZE - 1)) + regs::RAS_TEB_TOP;
+    (w[31], w[32], w[33]) = (ras, va, f.nzcv);
     TrapFrame::to_user(UserRegs::from_words(&w))
 }
 

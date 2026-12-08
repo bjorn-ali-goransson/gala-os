@@ -48,6 +48,22 @@ pub const BUDGET: R = R(28);
 /// FPSR.IXC); LDMXCSR writes it, STMXCSR reads it. Its rounding and
 /// masks are FPCR's and FPSR's in translated code (`fp`).
 pub const MXCSR: R = R(29);
+/// The return-address stack (`translate`'s CALL and RET, chained): SP
+/// points at its top, 16-byte entries of a guest return address and the
+/// host address of the calling block's exit to it, growing down. The
+/// kernel gives SP an address `RAS_ALIGN`-aligned at each entry (an
+/// empty stack); the `RAS_BYTES` below it hold the entries, so SP's bit
+/// 8 is clear exactly when the stack is empty, and a push past the
+/// bottom wraps to the top (`RAS_WRAP`, ORR into SP), overwriting the
+/// oldest entry. Nothing in it is trusted: a RET takes an entry only when
+/// its guest address is the one it popped from the guest's stack.
+pub const RAS_BYTES: u64 = 0x100;
+pub const RAS_ALIGN: u64 = 0x200;
+pub const RAS_WRAP: u64 = 0x100;
+pub const RAS_EMPTY_BIT: u32 = 8;
+/// Where the kernel keeps it: below this offset in the thread's TEB,
+/// past the x64 TEB's structure (which ends before 0x1900).
+pub const RAS_TEB_TOP: u64 = 0x1a00;
 /// Slots of the table, and the slot of a rip: `(rip ^ rip >> 12)`'s low
 /// bits (the translated probe computes the same).
 pub const TABLE_BITS: u32 = 12;

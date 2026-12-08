@@ -21,8 +21,8 @@
 use x64emu::decode::{self, Insn, Map, Mem, Seg};
 
 use crate::a64::{
-    self, Asm, AtomicOp, Cond, FArith, FCmp, Fp, Full, Narrow, R, Shift, Size, VArith, VLogic,
-    VShift, W, XZR,
+    self, Asm, AtomicOp, Cond, FArith, FCmp, Fp, Full, Narrow, Pair, R, Shift, Size, VArith,
+    VLogic, VShift, W, XZR,
 };
 use crate::regs::{
     self, AF_SRC, BUDGET, OTHER, PF_SRC, RIP, SCRATCH, T0, T1, T2, T3, T4, TABLE, TEB, exit, gpr,
@@ -57,6 +57,10 @@ pub struct Options {
     /// Flag liveness (`Live`): a flag no later instruction of the block
     /// reads before another sets it is not computed.
     pub liveness: bool,
+    /// Chained, the return-address stack (`regs::RAS_BYTES`): a CALL
+    /// pushes its return address with its exit there, a RET whose
+    /// popped address is the entry's goes straight to that exit.
+    pub ret_stack: bool,
 }
 
 impl Default for Options {
@@ -69,6 +73,7 @@ impl Default for Options {
             order: Order::Rcsc,
             fp: true,
             liveness: true,
+            ret_stack: true,
         }
     }
 }
@@ -89,14 +94,25 @@ pub enum Order {
     Rcsc,
 }
 
-/// A direct exit of a chained block: the word at `patch` is a NOP the
-/// kernel may make a `B` to the entry of the block at `target`; `svc`
-/// is the exit's own `svc NEXT` (the word an unlinked exit stops at).
+/// A direct exit of a chained block: the word at `patch` is `unlinked`
+/// (a NOP, or a CALL's B to its exit) until the kernel makes it a `B` to
+/// the entry of the block at `target` (`BL` for a CALL's: x30 and the
+/// processor's return prediction then hold its return's exit); `svc` is
+/// the exit's own `svc NEXT` (the word an unlinked exit stops at).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Link {
     pub patch: u32,
     pub svc: u32,
     pub target: u64,
+    pub unlinked: u32,
+    pub call: bool,
+}
+
+impl Link {
+    /// The word at `patch` while it is linked to the entry `words` away.
+    pub const fn linked(&self, words: i32) -> u32 {
+        if self.call { a64::bl(words) } else { a64::b(words) }
+    }
 }
 
 /// The most direct exits of a block (Jcc's two).
@@ -914,23 +930,109 @@ impl Translator<'_> {
         self.a.mov_imm(RIP, rip)?;
         let svc = self.a.len();
         self.e(a64::svc(kind))?;
-        if link && let Some(free) = self.links.iter_mut().find(|l| l.is_none()) {
-            *free = Some(Link { patch: patch as u32, svc: svc as u32, target: rip });
+        if link {
+            let l = Link {
+                patch: patch as u32,
+                svc: svc as u32,
+                target: rip,
+                unlinked: a64::NOP,
+                call: false,
+            };
+            self.add_link(l);
         }
         Ok(())
     }
 
-    /// An exit to the rip already in x16. Chained: through the table
+    fn add_link(&mut self, l: Link) {
+        if let Some(free) = self.links.iter_mut().find(|l| l.is_none()) {
+            *free = Some(l);
+        }
+    }
+
+    /// Whether CALL and RET use the return-address stack.
+    fn ras(&self) -> bool {
+        self.opt.chain && self.opt.ret_stack
+    }
+
+    /// A CALL's push on the return-address stack (`regs::RAS_BYTES`):
+    /// SP down an entry (wrapping), then `ret` and the host address of the
+    /// return's exit, whose ADR (the returned word) `call_exits` patches.
+    /// Before the guest's own push: a fault there leaves no guest state
+    /// changed (the stack is the kernel's, emptied at each entry).
+    fn ras_push(&mut self, ret: u64) -> Result<usize, Unsupported> {
+        self.e(a64::sub_imm(W::X64, SCRATCH, a64::SP, 16))?;
+        let wrap = a64::logical_imm(W::X64, regs::RAS_WRAP).ok_or(Unsupported)?;
+        self.e(a64::orr_imm(W::X64, a64::SP, SCRATCH, wrap))?;
+        self.a.mov_imm(SCRATCH, ret)?;
+        let adr = self.a.len();
+        self.e(0)?;
+        self.e(a64::stp(Pair::Offset, SCRATCH, T3, a64::SP, 0))?;
+        Ok(adr)
+    }
+
+    /// A CALL's exits with the return-address stack: the transfer (a B
+    /// to the exit to `target` that the kernel makes a BL to its block,
+    /// or the table's lookup and a BLR), then the return's exit, at the
+    /// address `ras_push` pushed (and the BL's return address), linked
+    /// like any; then the exit to `target`.
+    fn call_exits(&mut self, target: Option<u64>, ret: u64, adr: usize) -> Tr {
+        self.normal()?;
+        let transfer = self.a.len();
+        match target {
+            Some(_) => self.e(0)?,
+            None => self.lookup(true)?,
+        }
+        let here = self.a.len();
+        self.a.patch(adr, a64::adr(T3, (here - adr) as i32));
+        self.exit_to(ret, exit::NEXT)?;
+        if let Some(target) = target {
+            let exit = self.a.len();
+            let unlinked = a64::b((exit - transfer) as i32);
+            self.a.patch(transfer, unlinked);
+            self.a.mov_imm(RIP, target)?;
+            let svc = self.a.len();
+            self.e(a64::svc(exit::NEXT))?;
+            let (patch, svc) = (transfer as u32, svc as u32);
+            self.add_link(Link { patch, svc, target, unlinked, call: true });
+        }
+        Ok(Flow::End)
+    }
+
+    /// The indirect exit's lookup of x16's rip in the table
     /// (`regs::table_slot`), whose slot holds a block's checked entry or
-    /// the miss stub; neither the lookup nor the branch touches NZCV.
-    fn exit_dynamic(&mut self) -> Result<Flow, Unsupported> {
+    /// the miss stub, then a BR to it (a BLR for a CALL's); neither
+    /// touches NZCV.
+    fn lookup(&mut self, call: bool) -> Result<(), Unsupported> {
+        self.e(a64::eor_shifted(W::X64, SCRATCH, RIP, RIP, Shift::Lsr, 12))?;
+        self.e(a64::ubfx(W::X64, SCRATCH, SCRATCH, 0, regs::TABLE_BITS))?;
+        self.e(a64::add_shifted(W::X64, SCRATCH, TABLE, SCRATCH, Shift::Lsl, 3))?;
+        self.e(a64::ldr(Size::D, SCRATCH, SCRATCH, 0))?;
+        self.e(if call { a64::blr(SCRATCH) } else { a64::br(SCRATCH) })
+    }
+
+    /// An exit to the rip already in x16. Chained: through the table
+    /// (`lookup`). A RET's (`ret`) first pops the return-address stack:
+    /// when it is not empty and its entry's guest address is x16, a RET
+    /// to the entry's exit (the processor predicts it from the CALL's
+    /// BL), else the lookup.
+    fn exit_dynamic(&mut self, ret: bool) -> Result<Flow, Unsupported> {
         self.normal()?;
         if self.opt.chain {
-            self.e(a64::eor_shifted(W::X64, SCRATCH, RIP, RIP, Shift::Lsr, 12))?;
-            self.e(a64::ubfx(W::X64, SCRATCH, SCRATCH, 0, regs::TABLE_BITS))?;
-            self.e(a64::add_shifted(W::X64, SCRATCH, TABLE, SCRATCH, Shift::Lsl, 3))?;
-            self.e(a64::ldr(Size::D, SCRATCH, SCRATCH, 0))?;
-            self.e(a64::br(SCRATCH))?;
+            if ret && self.ras() {
+                self.e(a64::add_imm(W::X64, SCRATCH, a64::SP, 0))?;
+                let empty = self.a.len();
+                self.e(0)?;
+                self.e(a64::ldp(Pair::Post, SCRATCH, T0, a64::SP, 16))?;
+                self.e(a64::eor_reg(W::X64, SCRATCH, SCRATCH, RIP))?;
+                let differs = self.a.len();
+                self.e(0)?;
+                self.e(a64::ret(T0))?;
+                let lookup = self.a.len();
+                let bit = regs::RAS_EMPTY_BIT;
+                self.a.patch(empty, a64::tbz(SCRATCH, bit, (lookup - empty) as i32));
+                self.a.patch(differs, a64::cbnz(W::X64, SCRATCH, (lookup - differs) as i32));
+            }
+            self.lookup(false)?;
         } else {
             self.e(a64::svc(exit::NEXT))?;
         }
@@ -1189,7 +1291,7 @@ impl Translator<'_> {
                     self.e(a64::add_reg(W::X64, gpr(4), gpr(4), SCRATCH))?;
                 }
                 self.e(a64::mov_reg(W::X64, RIP, T1))?;
-                self.exit_dynamic()
+                self.exit_dynamic(true)
             }
             0xc9 => {
                 // LEAVE: rsp = rbp, then pop rbp (the load first).
@@ -1211,10 +1313,17 @@ impl Translator<'_> {
                 Ok(Flow::Next)
             }
             0xe8 => {
+                let target = next.wrapping_add(insn.imm);
+                let adr = if self.ras() { Some(self.ras_push(next)?) } else { None };
                 self.a.mov_imm(T1, next)?;
                 self.push(T1)?;
-                self.exit_to(next.wrapping_add(insn.imm), exit::NEXT)?;
-                Ok(Flow::End)
+                match adr {
+                    Some(adr) => self.call_exits(Some(target), next, adr),
+                    None => {
+                        self.exit_to(target, exit::NEXT)?;
+                        Ok(Flow::End)
+                    }
+                }
             }
             0xe9 | 0xeb => {
                 self.exit_to(next.wrapping_add(insn.imm), exit::NEXT)?;
@@ -1274,16 +1383,20 @@ impl Translator<'_> {
                         let src = self.rm(insn, next)?;
                         let v = self.get(insn, src, 8, T1)?;
                         self.e(a64::mov_reg(W::X64, T2, v))?;
+                        let adr = if self.ras() { Some(self.ras_push(next)?) } else { None };
                         self.a.mov_imm(T1, next)?;
                         self.push(T1)?;
                         self.e(a64::mov_reg(W::X64, RIP, T2))?;
-                        self.exit_dynamic()
+                        match adr {
+                            Some(adr) => self.call_exits(None, next, adr),
+                            None => self.exit_dynamic(false),
+                        }
                     }
                     4 if op == 0xff => {
                         let src = self.rm(insn, next)?;
                         let v = self.get(insn, src, 8, T1)?;
                         self.e(a64::mov_reg(W::X64, RIP, v))?;
-                        self.exit_dynamic()
+                        self.exit_dynamic(false)
                     }
                     6 if op == 0xff && insn.osize64() == 8 => {
                         let src = self.rm(insn, next)?;

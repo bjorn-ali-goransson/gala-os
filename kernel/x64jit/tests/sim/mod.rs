@@ -64,6 +64,8 @@ pub struct Sim {
     /// PSTATE.NZCV in bits 31:28.
     pub nzcv: u64,
     pub retired: u64,
+    /// RETs run (the return-address stack's predictions taken).
+    pub rets: u64,
     /// V0-V31 (128 bits each).
     pub v: [u128; 32],
     /// FPCR and FPSR (`fp`).
@@ -466,6 +468,38 @@ impl Sim {
             self.set_xr(rd, r, ds);
             return Ok(());
         }
+        // LDP/STP of X registers: post-index, signed offset, pre-index.
+        // A base of SP must be 16-byte aligned (SCTLR_ELx.SA0).
+        if w & 0xfc00_0000 == 0xa800_0000 && (1..=3).contains(&bits(w, 25, 23)) {
+            let (mode, load) = (bits(w, 25, 23), bits(w, 22, 22) == 1);
+            let rt2 = bits(w, 14, 10);
+            let off = sign_extend(u64::from(bits(w, 21, 15)), 7) * 8;
+            let base = self.xs(rn);
+            if rn == 31 && !base.is_multiple_of(16) {
+                return Err(Stop::Align { pc, addr: base, write: !load });
+            }
+            let addr = if mode == 1 { base } else { base.wrapping_add(off as u64) };
+            if load {
+                let a = mem.load(addr, 8).map_err(|e| fault(pc, addr, false, e))?;
+                let b = mem.load(addr + 8, 8).map_err(|e| fault(pc, addr + 8, false, e))?;
+                self.set_xr(rd, a, 64);
+                self.set_xr(rt2, b, 64);
+            } else {
+                let (a, b) = (self.xr(rd), self.xr(rt2));
+                mem.store(addr, 8, a).map_err(|e| fault(pc, addr, true, e))?;
+                mem.store(addr + 8, 8, b).map_err(|e| fault(pc, addr + 8, true, e))?;
+            }
+            if mode != 2 {
+                self.set_xs(rn, base.wrapping_add(off as u64), 64);
+            }
+            return Ok(());
+        }
+        // ADR.
+        if w & 0x9f00_0000 == 0x1000_0000 {
+            let imm = u64::from(bits(w, 23, 5)) << 2 | u64::from(bits(w, 30, 29));
+            self.set_xr(rd, pc.wrapping_add(sign_extend(imm, 21) as u64), 64);
+            return Ok(());
+        }
         // Load/store (unsigned immediate).
         if w & 0x3b00_0000 == 0x3900_0000 && bits(w, 26, 26) == 0 {
             let size = bits(w, 31, 30);
@@ -848,6 +882,17 @@ impl Sim {
         }
         if w & 0xffff_fc1f == 0xd61f_0000 {
             self.pc = self.xr(rn);
+            return Ok(());
+        }
+        // BLR, RET.
+        if w & 0xffff_fc1f == 0xd63f_0000 {
+            self.pc = self.xr(rn);
+            self.x[30] = pc.wrapping_add(4);
+            return Ok(());
+        }
+        if w & 0xffff_fc1f == 0xd65f_0000 {
+            self.pc = self.xr(rn);
+            self.rets += 1;
             return Ok(());
         }
         if w & 0xffe0_001f == 0xd400_0001 {

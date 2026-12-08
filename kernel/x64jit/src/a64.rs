@@ -525,6 +525,31 @@ pub const fn ldrs(size: Size, t: R, n: R, offset: u32) -> u32 {
     ldst_uimm(size, 2, t, n, offset)
 }
 
+/// The addressing of a load or store pair (C6.2: LDP, STP).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pair {
+    /// [Xn|SP], #imm: the access at Xn, then Xn += imm.
+    Post = 0b001,
+    /// [Xn|SP, #imm]: no writeback.
+    Offset = 0b010,
+    /// [Xn|SP, #imm]!: Xn += imm, then the access there.
+    Pre = 0b011,
+}
+/// STP Xt1, Xt2 (8 bytes each) with `mode`'s addressing, `offset` bytes
+/// (a multiple of 8, -512..=504).
+pub const fn stp(mode: Pair, t1: R, t2: R, n: R, offset: i32) -> u32 {
+    0xa800_0000
+        | (mode as u32) << 23
+        | ((offset / 8) as u32 & 0x7f) << 15
+        | (t2.0 as u32) << 10
+        | rn(n)
+        | rd(t1)
+}
+/// LDP Xt1, Xt2 (8 bytes each) with `mode`'s addressing.
+pub const fn ldp(mode: Pair, t1: R, t2: R, n: R, offset: i32) -> u32 {
+    stp(mode, t1, t2, n, offset) | 1 << 22
+}
+
 /// LDAR (load-acquire) of 1, 2, 4 or 8 bytes, zero-extended: Wt or Xt.
 pub const fn ldar(size: Size, t: R, n: R) -> u32 {
     (size as u32) << 30 | 0x08df_fc00 | rn(n) | rd(t)
@@ -857,6 +882,11 @@ pub const fn tbz(t: R, bit: u32, words: i32) -> u32 {
 }
 pub const fn tbnz(t: R, bit: u32, words: i32) -> u32 {
     tbz(t, bit, words) | 1 << 24
+}
+/// ADR Xd, `words` instructions from here (signed: +-1 MiB).
+pub const fn adr(d: R, words: i32) -> u32 {
+    let bytes = (words * 4) as u32;
+    0x1000_0000 | (bytes & 3) << 29 | (bytes >> 2 & 0x7ffff) << 5 | rd(d)
 }
 pub const fn br(n: R) -> u32 {
     0xd61f_0000 | rn(n)

@@ -1210,7 +1210,8 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   temporaries; x27 the indirect-branch table's base, x28 the budget of
   guest instructions (below); x29 MXCSR (`regs::MXCSR`: `jit::run`
   puts the thread's in and takes it back, LDMXCSR writes it, STMXCSR
-  reads it); x30 scratch. SF, ZF, CF and OF are NZCV's
+  reads it); x30 scratch (a linked CALL's BL writes it); SP the
+  return-address stack (below). SF, ZF, CF and OF are NZCV's
   N, Z, C, V. Inside a block the translator tracks C's polarity (after
   SUBS, ARM's C is x86's borrow inverted) and makes it x86's again
   (CFINV, or MRS/EOR/MSR without FEAT_FlagM) at every exit, so at a
@@ -1260,6 +1261,37 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   slot the miss stub before it is retired (`Cache::unlink_dropped`); a
   thread already past them is still counted inside, so the block's
   memory outlives it (the epochs above).
+- **Return prediction** (step 16; `Options::ret_stack`,
+  `regs::RAS_BYTES`). A chained CALL pushes its return address and the
+  host address of its block's exit to it on a return-address stack of
+  16 entries that SP points at (16 bytes each, growing down, a push
+  past the bottom wrapping to the top over the oldest), before the
+  guest's own push. Its transfer is a B to its exit that the kernel's
+  link makes a BL to the target's entry (`Link::call`; an indirect
+  CALL's lookup ends in BLR), and the exit to the return address
+  comes right after it, an ordinary linked exit: so the processor's
+  own return prediction holds the same address. A RET pops the guest's
+  return address into x16, then, when the stack is not empty (SP's bit
+  8), pops an entry and compares: the same address, a RET to the
+  entry's exit (one B from the block); else the table's lookup. The
+  guest's value decides, so a program that changes return addresses,
+  returns by JMP, skips frames or switches stacks only loses the
+  prediction. The stack is in the thread's TEB at [0x1900, 0x1a00)
+  (past the x64 structure, below gala's WOW64 CPU area), and each entry
+  into translated code starts it empty (`jit::enter_frame`): an entry
+  a RET takes was pushed since, while the thread has been inside, so
+  the block it points into is not reused meanwhile (`reclaim`). A
+  dropped block's own links are undone too (`unlink_dropped`), so an
+  entry that leads into it leaves by the exit's `svc` instead of
+  running on into a stale target. Named limits: the stack is guest
+  memory (the TEB), so a program that writes it can send its own
+  translated code to another place in the cache, which it already
+  controls the guest side of (the kernel knows exits by their
+  address); a program that makes its TEB read-only faults at its
+  CALLs. The trade: about 9% more host instructions on recursive
+  code (the push and the compare against the lookup and the checked
+  entry) for a RET the processor predicts; under TCG it measures as
+  noise (ROADMAP XT step 2.16).
 - **The budget and IRQs** (step 7). A call gives the chain x28 = the
   interpreter loop's budget left (at least 64, a whole block: a chain
   always makes progress); a block takes its count at its entry, so
@@ -1651,8 +1683,11 @@ included), half of them chained (a harness that links, fills the
 table and marks the budget at random IRQs as the kernel does);
 `sse_forms`, the SSE moves and lane operations the same way (XMM
 registers compared, a store crossing into a read-only page);
-`string_forms`, MOVS and STOS of every size, REP or not, DF either
-way, overlapping, counts past a chunk, faulting in the middle on a
+`return_stack`, recursion deeper than the stack by direct and
+indirect calls with returns that are not the calls' (a moved return
+address, a skipped frame, POP and JMP, a popped CALL), chained with the
+stack and without; `string_forms`, MOVS and STOS of every size, REP
+or not, DF either way, overlapping, counts past a chunk, faulting in the middle on a
 read-only or a missing page; `flag_forms`, PUSHF/POPF (TF set by POPF
 included), LDMXCSR/STMXCSR (a reserved bit's #GP) among flag writers
 and floating point;
