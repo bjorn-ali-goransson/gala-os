@@ -1525,7 +1525,8 @@ runs `wasm::WASM_SCENARIOS` in Node: `wasm_desktop` is
 `desktop_at_boot`'s screen check (`SCREEN_SCENARIOS`, the same steps
 as QEMU's), its QEMU monitor input translated to page input by
 `wasm::web_input`; `wasm_hello` and `wasm_<program>` for each of
-`WASM_PROGRAMS` run programs interpreted from a bundle xtask makes
+`WASM_PROGRAMS` run programs (interpreted, translated with
+`x64wasm=on`: "The translator to WebAssembly" below) from a bundle xtask makes
 (`target/wasm/<scenario>.bundle.bin`), node-run.mjs exiting with the
 program's status, which the scenario compares; `wasm_gui_test` and
 `wasm_launch` are GUI programs' screen checks (a program's window,
@@ -1563,6 +1564,47 @@ on 127.0.0.1:8080; `--check` loads it in Playwright's Chromium.
   `run=`'s end; a burst of more threads than the pool's 4 is one.
 - **A Clippy check for wasm32 leaves `target/wasm32-unknown-unknown`**
   (about 250 MB) beside `target/wasm`; delete it when short of disk.
+- **A file the page's Workers import is in `PAGE_LOADER`** (and in
+  `served()` for `wasm-serve`): a module a Worker imports that the page
+  bundle lacks fails every thread (`a Worker failed`) in the browser
+  only, Node reading it from the tree. xtask's
+  `the_loaders_imports_are_published_and_served` checks it.
+
+### The translator to WebAssembly
+
+`kernel/x64wasm` and `kernel/src/web/jit.rs` (ARCHITECTURE "The
+translator to WebAssembly", ROADMAP WA milestone 6). Its checks:
+
+- `cargo test -p x64wasm --release` (Node on the PATH, or
+  `X64WASM_NODE=<node>`; run by `wasm-test` without a filter and so by
+  `cargo xtask test`): each translated form against x64emu from 40
+  states, random programs, loops, code on missing pages, the helpers;
+  every module through `WebAssembly.validate`. Debug builds take
+  minutes. A new translated instruction gets its forms in
+  `tests/diff.rs`'s lists; one left to the interpreter, its refusal.
+- `cargo xtask wasm-test --x64wasm=<off|on|diff> [filter]`: the
+  scenarios in that mode (appended to each command line that names
+  none). `diff` compares every block with the interpreter (about 5
+  min for the whole list; `on` about 4, `off` 3). A divergence is
+  `x64wasm: diverged at <rip> ...` with both register sets and the
+  block's bytes; every scenario fails on it (`FAILURE_LINES`).
+- Each process's `x64wasm:` line says how much ran translated, what
+  left translated code and what was dropped; the opcodes it ran most in
+  the interpreter (`x64emu:` top line) are what to translate next.
+
+Pitfalls:
+
+- **The crate's tests write their modules under `target/tmp`**
+  (`CARGO_TARGET_TMPDIR`, about 190 MB after a run): deleting it is
+  safe, the tests make it again.
+- **A compile pauses the thread** (0.2-2 ms, more on a loaded
+  machine): a test program that assumes two reads of the clock are at
+  most one tick apart fails now and then; it checks what Windows
+  promises instead (kernel32_sys_test's GetSystemTimeAsFileTime is
+  between two reads, not one of them).
+- **A program slower translated** compiles more than it runs (code
+  that changes, as smc_test's, or runs once): the `x64wasm:` line's
+  compile time and modules dropped show it.
 
 ### The x86-64 interpreter
 

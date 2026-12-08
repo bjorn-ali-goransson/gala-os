@@ -58,6 +58,13 @@ unsafe extern "C" {
     /// `run=` ended: `status` is the last program's exit status (Node's
     /// node-run.mjs exits with it, the page shows it).
     safe fn gala_run_done(status: u32);
+    /// Translated code (jit.rs, wasm/js/x64wasm.mjs): module `id`'s slot
+    /// in this Worker's function table, compiled from the `len` bytes at
+    /// `ptr` if the Worker has not compiled it; 0 if it does not compile
+    /// (the page logs why).
+    fn gala_jit_bind(id: u32, ptr: *const u8, len: usize) -> u32;
+    /// Module `id` is dropped: this Worker frees its slot.
+    safe fn gala_jit_drop(id: u32);
 }
 
 pub fn log(text: &str) {
@@ -170,6 +177,17 @@ pub fn bundle() -> Option<Vec<u8>> {
         }
     }
     Some(buf)
+}
+
+/// Module `id`'s `run` in this Worker's function table (`gala_jit_bind`):
+/// its slot, 0 if the Worker could not compile `bytes`.
+pub fn jit_bind(id: u32, bytes: &[u8]) -> u32 {
+    // SAFETY: a valid buffer of that length, read during the call.
+    unsafe { gala_jit_bind(id, bytes.as_ptr(), bytes.len()) }
+}
+
+pub fn jit_drop(id: u32) {
+    gala_jit_drop(id)
 }
 
 /// Tells the page `run=` ended with `status`.

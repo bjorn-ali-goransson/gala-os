@@ -6496,10 +6496,11 @@ programs in a debug build, 111 of them in the ratchet; the web platform
 runs programs: `wasm_hello` and 95 of gala-um's programs in Node, a
 third execution of the suite in CI's `wasm` job; threads start on a
 pool of started Workers; GUI programs on the canvas, started from the
-desktop: gui_test, File Explorer, Task Manager). The design below is
-ARCHITECTURE "The web platform", "The x86-64 interpreter" and
-docs/GALA_WEB.md; what stays to do is milestones 2, 4 and 6, and the
-page checked in Firefox and Safari.
+desktop: gui_test, File Explorer, Task Manager), 6 under way (hot code
+translated to WebAssembly with `x64wasm=on`). The design below
+is ARCHITECTURE "The web platform", "The translator to WebAssembly",
+"The x86-64 interpreter" and docs/GALA_WEB.md; what stays to do is
+milestones 2, 4 and 6, and the page checked in Firefox and Safari.
 
 **Design**:
 - A third platform beside bare metal and gala-um (`hosted`): a `web`
@@ -6620,11 +6621,11 @@ page checked in Firefox and Safari.
      console before the program runs. The fix: start the program once
      its console window is up (its host's `GalaConsoleHost` and first
      window), checked by `wasm_launch` with the Hello window's pixels.
-   - Speed (milestone 6's): Task Manager's client area takes about 22 s
-     to paint and its one-second refresh takes longer than a second, so
-     it never goes idle; File Explorer is idle after about 12 s. What
-     the instructions are spent on is the next measurement (an
-     interpreter-side sample of where program code runs).
+   - Speed (milestone 6's): File Explorer is idle after about 8 s with
+     the translator (12 s interpreted; 70 % of its start translated,
+     most of the rest SSE moves), the console host's first paint after
+     2 s (8.8 s); Task Manager's one-second refresh is the next to
+     measure.
    - Not yet: Linux programs through the interpreter. Not cheap now:
      the interpreter's part is there (a thread's SYSCALL goes to its
      personality's dispatcher, `lx::dispatch` for Linux), but neither
@@ -6648,9 +6649,39 @@ page checked in Firefox and Safari.
    in Chromium: isolated after Start, live, File Explorer from its
    tile, the analytics tag loaded, the home page outside the worker).
    Not checked yet: Firefox and Safari (the "Done when" below).
-6. Speed: Workers as CPUs; a block JIT from x86-64 to WebAssembly (XT
-   step 2's front end); gala's system DLLs built native, called from
-   emulated code (XT step 3's boundary).
+6. Speed. Under way, in this order (each test first):
+   1. Done: the translator to WebAssembly (ARCHITECTURE "The
+      translator to WebAssembly"): `kernel/x64wasm` makes a module of a
+      hot region (from a branch target reached 16 times), the Worker
+      compiles it into the kernel's function table, translated code
+      runs on the kernel's memory through a software TLB with the
+      interpreter's lazy flags, precise at every exit; code pages
+      guarded, written code dropped. `x64wasm=on`, `off` (the default
+      for now), `diff` (each block against the interpreter); `wasm-test --x64wasm=<mode>` runs
+      the list in a mode; the crate's tests in Node (2,730 forms
+      bit-exact against x64emu, random programs, loops, missing pages)
+      run by `wasm-test`. Measured in Node: fpu_test 10x faster,
+      chain_test, cxx_throw and kernel32_py_test 2-4x, the desktop's
+      start (`wasm_launch`) 23.5 s to 15 s; smc_test and isa_test
+      slower (their code is compiled and dropped or run once).
+   2. The translator's next pieces, by what the `x64wasm:` lines show
+      interpreted: SSE integer and move forms (File Explorer's
+      remaining interpreted work), LOCKed instructions as wasm atomics,
+      string instructions; compiling off the thread (a compile pause is
+      0.2-2 ms, beyond a 1 ms clock tick); TSO on weakly-ordered hosts;
+      the shootdown that closes the one-block window of a cross-thread
+      write to code being translated (the translator's open questions
+      1-7).
+   3. Workers as CPUs; gala's system DLLs built native, called from
+      emulated code (XT step 3's boundary).
+   - Known, not the translator's (seen in `off` too, under a load of
+     9 on 4 processors, about 1 run in 50): a thread's Worker traps in
+     `__wasm_init_tls` (memory access out of bounds) at boot, before
+     any program runs; not reproduced in isolation (a Worker woken
+     after another grew the shared memory, with plain and bulk
+     accesses, 600 tries). Cause unknown; to find. Its next occurrence
+     logs the thread's storage address and size and the memory's size
+     (`web: thread N trapped before it started: ...`).
 
 **Done when**: milestone 5's page boots gala and runs a GUI program in
 a current Chrome, Firefox and Safari.

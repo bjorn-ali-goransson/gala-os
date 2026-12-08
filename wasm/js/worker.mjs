@@ -12,6 +12,7 @@
 // Runs in Node's worker_threads and in a browser's module Worker alike.
 
 import { POOL, poolOffer, poolTake } from './gala.mjs';
+import { jitImports } from './x64wasm.mjs';
 
 const isNode = typeof process !== 'undefined' && !!process.versions?.node;
 let post;
@@ -75,7 +76,10 @@ function run(init) {
   const text = (p, n) => decoder.decode(u8().slice(p >>> 0, (p >>> 0) + (n >>> 0)));
   const encoded = new TextEncoder().encode(cmdline);
 
+  // Translated x86-64 code: modules in this Worker's function table.
+  const jit = jitImports({ memory, table: () => exports?.__indirect_function_table, log: writeLog });
   const gala = {
+    ...jit.imports,
     gala_log: (p, n) => writeLog(text(p, n)),
     gala_out: (p, n) => {
       const bytes = u8().slice(p >>> 0, (p >>> 0) + (n >>> 0));
@@ -152,6 +156,9 @@ function run(init) {
       ({ id, stackTop, tls, name } = poolTake(pool, () => post({ t: 'idle', worker })));
       post({ t: 'took', worker, id, name });
     }
+    // Where the thread's start stands, for a trap before it ran (its
+    // storage's address and size against the memory this Worker sees).
+    let started = false;
     try {
       if (boot) {
         // The module's own stack (the stack pointer's initial value) and a
@@ -164,12 +171,18 @@ function run(init) {
       } else {
         exports.__stack_pointer.value = stackTop;
         exports.__wasm_init_tls(tls);
+        started = true;
         exports.gala_thread_start(id);
       }
     } catch (e) {
       if (e !== EXIT) {
         const message = e instanceof Error ? `${e.message}\n${e.stack ?? ''}` : String(e);
         writeLog(`web: thread ${id} (${name}) trapped: ${message}\n`);
+        if (!boot && !started) {
+          writeLog(`web: thread ${id} trapped before it started: its storage at ${tls >>> 0}` +
+            ` (${exports.__tls_size.value} bytes), its stack's top at ${stackTop >>> 0},` +
+            ` the shared memory now ${memory.buffer.byteLength} bytes\n`);
+        }
         post({ t: 'trap', id, name, message });
         return;
       }

@@ -532,12 +532,16 @@ the desktop are the same code.
   the machine.
 - **User mode** (`web/entry.rs`): a program thread runs its x86-64
   code in the interpreter (`arch::x64_interp::run::<Unmirrored,
-  Interpreted>`, the next section) on the thread's own Worker; system
-  calls, exceptions and the user-return hook are the NT layer's, as on
-  gala-um. Another thread asks it to pass through the hook (an APC, a
-  suspension, its end) with a per-thread flag the interpreter reads
-  between budgets (`threads::interrupt`). RDTSC reads the platform's
-  monotonic clock in nanoseconds.
+  Interpreted>`, the next section) on the thread's own Worker, its hot
+  regions translated to WebAssembly modules with `x64wasm=on` ("The translator to
+  WebAssembly" below); system calls, exceptions and the user-return
+  hook are the NT layer's, as on gala-um. Another thread asks it to
+  pass through the hook (an APC, a suspension, its end) with a
+  per-thread flag the interpreter reads between budgets and a stop word
+  translated code reads at each block's entry (`threads::interrupt`).
+  RDTSC reads the platform's monotonic clock in nanoseconds. Each
+  process's end (and the end-of-run report, for those still running)
+  logs its `x64emu:` and `x64wasm:` lines.
 - **The bundle** (`web/bundle.rs`): the page's files, which the kernel
   takes as boot modules: a `u32` count, then per file three
   length-prefixed fields (its directory on C:, its name, its bytes).
@@ -591,8 +595,8 @@ the desktop are the same code.
   (`sched::INDEX_BITS`).
 
 Limits: no disk (programs come in the bundle), no network; programs are
-slow to paint interpreted (File Explorer about 12 s to its first idle,
-Task Manager's client area about 22 s: ROADMAP WA milestone 6); a
+slow to paint (File Explorer about 8 s to its first idle with the
+translator, 12 s interpreted: ROADMAP WA milestone 6); a
 console program started from the start menu (the Hello window tile)
 starts beside its console host, and while the host is slow its console
 window can show after the program's own and cover it (Windows makes the
@@ -601,6 +605,223 @@ stack is never freed; a thread made while no pool Worker is idle (the
 boot's, a burst of more than the pool's 4) waits tens of milliseconds
 for a new Worker; no processors to pin a thread to (the processor
 number does not follow the affinity).
+
+### The translator to WebAssembly
+
+ROADMAP WA milestone 6: a program thread's hot x86-64 code translated a
+region at a time into a WebAssembly module, which the thread's Worker
+compiles and instantiates on the kernel's own shared memory; the
+kernel calls it through its function table. The web counterpart of
+"The x64 JIT on ARM64", with that design's choices where the platform
+allows (the interpreter as reference and fallback, the lazy flags
+record, precise state at every exit, write-protected code, a diff
+mode). `x64wasm=on`, `x64wasm=off` (the interpreter alone; the
+default until the wasm scenarios pass translated), `x64wasm=diff` (each block compared with the interpreter).
+Sources: the WebAssembly Core Specification 2.0 (binary format,
+validation) and its threads proposal (shared memory, atomics), the
+Intel SDM and the AMD64 APM, and x64emu's observed behaviour (the
+oracle). No other translator was read; nothing is borrowed.
+
+- **Pieces.** `kernel/x64wasm` (safe, `no_std`, fallible allocation):
+  `wasm`, a WebAssembly binary encoder; `ctx`, the translated code's
+  ABI; `translate`, a region into a module, decoding with the
+  interpreter's own decoder (`x64emu::decode`). `kernel/src/web/jit.rs`,
+  the dispatcher (`GuestSpace::run_translated` of the web platform's
+  space, called by `x64_interp::run` before each budget).
+  `wasm/js/x64wasm.mjs`, the Worker's side (`gala_jit_bind`,
+  `gala_jit_drop`). The kernel is linked with `--export-table
+  --growable-table`.
+- **Memory.** A module imports the kernel's memory (`(memory 0 65536
+  shared)`: an import matches any memory whose limits lie within its
+  own, so one module fits the kernel's whatever its size). Guest pages
+  are frames of the 64 MiB block, so linear memory addresses; a guest
+  address goes through a software TLB per kernel thread (256 entries of
+  32 bytes, direct-mapped by page: a read tag, a write tag, the frame's
+  address minus the page's). An access of n bytes compares the tag with
+  the page of its *last* byte, so one crossing a page misses (the next
+  page is never in the same slot). Accesses are plain `i64.load*` /
+  `store*`.
+- **Registers and flags.** A context block per thread (`ctx::Ctx`, 240
+  bytes, its offsets asserted at compile time): the 16 registers, rip,
+  the interpreter's lazy flags record (op, size, a, b, res, carry,
+  bits: `x64emu::flags::Flags` field for field), the budget, FS/GS
+  bases, the TLB's address, the stop word's address, the MEM exit's
+  address and kind, the space's generation word's address and the
+  generation the TLB was filled under. `run(ctx, block)` loads
+  registers and the record into locals, runs, stores them at its one
+  exit. Arithmetic sets the record as `Flags::set` would; a condition
+  whose setter is in the same block is computed from its operands, else
+  through the module's `status` function (flags.rs's `status` in
+  WebAssembly); instructions that set flags wholesale store a `Bits`
+  record, undefined flags included. A program cannot tell where its
+  flags were computed.
+- **Exits** (`run`'s result, `ctx.rip` where to go on): NEXT (a rip
+  the module has no block for: a branch out of it, any indirect branch,
+  RET), INTERP (the instruction at rip is the interpreter's: not
+  translated, a division that faults or overflows, SYSCALL, INT3, UD2),
+  MEM (the access at rip missed the TLB: no entry, a page boundary, a
+  page it may not write; nothing of it ran), BUDGET (the block at rip
+  was about to run: budget spent, stop word set, generation moved), BAD
+  (an index the module does not have: a dispatcher bug). On INTERP and
+  MEM the dispatcher runs that one instruction in the interpreter,
+  which raises x86's fault with x86's error code; on MEM it first fills
+  the TLB entry when the page allows the access, so the block's next run
+  stays translated.
+- **Modules.** A module is a region: the entry block and the blocks
+  reachable from it by direct branches (Jcc's two targets, JMP, CALL's
+  target and return address, the fall-through at the block limit)
+  within one page either side of the entry's page, at most 64 blocks of
+  at most 64 instructions. `run` is a `loop` over a `br_table` switch, block
+  j's body nested j + 2 deep, so a body is emitted when its block is
+  found; a direct branch inside the module sets the index and goes
+  round the loop, registers staying in locals. A region is translated
+  where the interpreter reached a branch target 16 times (`HOT`):
+  compiling costs too much for code run a few times.
+- **The function table.** The Worker instantiates a module and puts its
+  `run` in the kernel instance's table (a freed slot, else
+  `table.grow`); the kernel calls it as an `extern "C" fn(u32, u32) ->
+  i32` built from the slot (`call_indirect`, type-checked at the call;
+  the one `unsafe` of the integration). Tables are per instance, so per
+  Worker: a thread asks its Worker for the slot of module id M
+  (`gala_jit_bind`), which compiles on the Worker's first use. Ids are
+  global and never reused, so a pool Worker that served one process's
+  thread and then another's never confuses them.
+- **Caches.** Per process (the space's `web::jit::Cache`, under the
+  space lock): modules' bytes, rip to (module, block), guarded page to
+  modules, the heat of branch targets, refused rips. Per Worker
+  (x64wasm.mjs): module id to compiled instance and slot. Per thread
+  (a thread local): the context block, the TLB, its generation, the
+  slots it knows, how much of the dropped-id list it has handed to its
+  Worker.
+- **Code that changes.** The pages a module was made from are guarded:
+  `SoftSpace::host_page` reports them read-only to the interpreter and
+  to TLB fills, and guarding moves the space's generation, which
+  empties every thread's TLBs (the interpreter's at its next access;
+  translated code compares the generation word at each block's entry).
+  The first write, from anyone, unguards the page and drops its
+  modules: translated code's store misses (MEM) and the interpreter's
+  store finds the page read-only and asks `code_written`; the kernel's
+  own writes (`copy_in`: the loader, NtWriteVirtualMemory) unguard
+  first. A mapping change of a page (unmap, protect, replace, move),
+  NtFlushInstructionCache and a full cache (32 MiB of module bytes per
+  process) drop modules too; a page written 8 times (`HOT_WRITES`) is
+  left to the interpreter. A dropped id is listed; each thread hands
+  the ids it has not seen to its Worker, which frees their slots.
+- **Code not there yet.** The translator never makes a block of code it
+  cannot fetch whole (its page not mapped yet: an image's page before
+  its first touch, or not executable): a branch to it and a fall-through
+  into it leave by NEXT, so the dispatcher translates it once demand
+  paging brought the page. A region entry refused for want of a page is
+  tried again when the page is mapped (`Cache::page_mapped`).
+- **Preemption.** The budget given is what is left of the
+  interpreter's (100,000); every block entry leaves by BUDGET when it
+  is spent, so a loop inside one module still returns to the
+  interpreter's loop and its user-return hook. `threads::interrupt`
+  sets the target's stop word beside its flag: latency one block. The
+  trap flag: the dispatcher interprets while TF is set; POPF ends its
+  block.
+
+Invariants:
+- Precise state: every instruction makes all its memory probes before
+  it changes a register or a flag local (a push probes and stores before
+  rsp moves, RET loads before), so an exit from inside an instruction
+  leaves the state before it, rip naming it, and the budget counts
+  exactly what retired.
+- Nothing in translated code traps in WebAssembly: no `unreachable`,
+  divisions tested for 0 and overflow first, every guest access through
+  a TLB entry the kernel filled. A trap is a translator or TLB bug (the
+  thread's `trapped:` line).
+- The interpreter's lazy flags record goes in and out unchanged
+  (`Ctx::load`, `Ctx::store`; a record the code cannot have written
+  turns the translator off with the module, block and value named).
+- A module's code is never newer than the guest's: its bytes are read
+  again after its pages are guarded (a write from another thread
+  between the read and the guard needed no lock), and a module whose
+  bytes changed is dropped at once.
+- Translated code runs only modules the current process made: rips are
+  looked up in the process's own cache.
+
+Observability: `x64wasm: <process> (pid N): ...` when a process ends and
+in the end-of-run report for those still running (`(pid N, running)`):
+instructions translated and interpreted and their rate together,
+modules, blocks, bytes, compiles and their time, calls, exits by kind,
+TLB fills, faults, modules dropped by write, mapping change, flush and
+a full cache; the opcodes run most in the interpreter (what to
+translate next); with `x64wasm=diff`, blocks compared, diverged and not
+compared (another thread in the process, an exit inside the block, a
+store log too long). A divergence: `x64wasm: diverged at <rip> in
+<process> (module M block B, N instructions): ...`, both register sets
+and the block's guest bytes. A refused module: `x64wasm: module M (N
+bytes) refused by this Worker: ...` (the Worker's reason). An
+instruction left to the interpreter: a ledger row `x64wasm <opcode>
+interpreted`. wasm-test fails a run with any of these
+(`FAILURE_LINES`).
+
+Tests: `kernel/x64wasm`'s own (`cargo test -p x64wasm --release`, Node
+on the PATH or `X64WASM_NODE`; run by `wasm-test` without a filter):
+2,730 instruction forms translated and run in Node from 40 edge-case
+states each, bit-exact against x64emu, the 53 it leaves to the
+interpreter checked refused; random programs over read-only and
+missing pages; loops (chaining, re-entry, budgets, the stop word and
+the generation); code on missing pages; the `status` and `mulhu`
+helpers; every module through `WebAssembly.validate`. The wasm
+scenarios run in the default mode; `wasm-test --x64wasm=<mode>` runs
+every scenario in a mode.
+
+Limits:
+- Not translated yet: SSE (XMM registers are not in the context
+  block), LOCKed instructions, string instructions, RCL/RCR, 16-bit
+  stack forms, SYSCALL; each runs in the interpreter, the module
+  leaving and coming back. File Explorer's start runs 70 % translated,
+  most of the rest SSE moves (MOVD, PSHUFD: the C runtime's string
+  loops).
+- Compiling is synchronous, in the thread's Worker: a new module pauses
+  its thread for 0.2-2 ms (more on a loaded machine). Code that assumes
+  it is not paused longer than a clock tick (1 ms here) sees it.
+- An access crossing a page is always interpreted (its MEM exit fills
+  nothing).
+- A thread's context block and TLB (8 KiB) live as long as its
+  thread-local storage, which is never freed (as its stack).
+- Each Worker compiles its own copy of a module it runs; the function
+  table never shrinks (slots of dropped modules are reused).
+- Translated code's plain accesses are not ordered between Workers on a
+  weakly-ordered host (open question 1).
+
+Open questions:
+1. Memory ordering on ARM hosts: x86 programs assume TSO; plain wasm
+   accesses are unordered between Workers on Apple silicon or an ARM
+   Chromebook (the interpreter's are atomics). Atomics for stores, or a
+   per-process mode once the process has a second thread (aligned
+   accesses atomic, a named limit for unaligned ones); measure on V8,
+   SpiderMonkey and JavaScriptCore.
+2. LOCKed instructions as `i64.atomic.rmw*` when aligned (they return the
+   old value the flags need), unaligned ones left to the interpreter's
+   striped-lock compare-exchange.
+3. Compiling off the thread: a compile Worker and a swap-in (the
+   thread's Worker never returns to its event loop, so the module has
+   to come back through something it polls), and sharing compiled
+   modules between Workers (a `WebAssembly.Module` can be posted).
+4. Chaining between modules: today every module change goes through
+   the dispatcher (a NEXT exit and a lookup); the tail-call proposal's
+   `return_call_indirect` (Chrome 112, Firefox 121, Safari 18.2) and an
+   inline cache of a module's own return addresses.
+5. SSE: integer and move forms are exact (XMM in the context block, v128
+   locals); floating point needs MXCSR's rounding and flags, which
+   WebAssembly does not give.
+6. The size of a module: about 90 bytes per guest instruction, the TLB
+   probe inline at every access; a probe function would halve it at a
+   call's cost.
+7. Cross-thread writes within one block: guarding a page (or unmapping
+   one) moves the generation, and every other thread drops its stale
+   TLB entries at its next block's entry; until then (one block, at most
+   64 instructions) another thread can still store to the page through
+   its old entry, after the module was made from it (or to a frame an
+   unmap just freed). The interpreter has the same window of one
+   instruction. The structural fix is a shootdown: the guarding or
+   unmapping thread waits until every thread of the process inside
+   translated code has passed a block entry (a per-thread epoch the
+   entry already reads, as the ARM64 cache's retired epochs), before it
+   translates or frees the frame.
 
 ## x64 programs on ARM64
 
@@ -1363,6 +1584,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `ledger_except=<text>[,<text>...]` | keep the gaps whose names hold one of the texts (without regard to case, a text being a part of a name) out of the missing-features ledger, so that its 512 records go to the rest: one text covers a family a program reports in every module it loads -- `register_frame` is 86 of the 409 records a Word startup leaves. An excluded gap takes no name, no record and no hit, and every dump says how many records each text kept out (`?except` lines), the texts that kept out none included, so that a name a dump does not carry reads as the filter's doing and not as a gap the program never hit. Sixteen texts at most, of 160 bytes of plain text each; a value that is not one is refused outright and every gap is recorded, as without it (OBSERVABILITY "Missing-features ledger"; scenario `ledger_except`) |
 | `wallpaper=<name>` | pin the desktop's wallpaper (`drawn` for the drawn one; screen checks pin one) |
 | `presenter=test`, `presenter=none` | a headless desktop: the console session's desktop is shown by a frame in memory (screen checks read it) or by nothing, with or without a screen; every session's desktop is live ("Presenters") |
+| `x64wasm=on`, `x64wasm=off`, `x64wasm=diff` | the web platform: program code translated to WebAssembly where hot, the interpreter alone (the default for now), or each translated block compared with the interpreter ("The translator to WebAssembly") |
 | `noscreen` | keep the console on the serial port only (no framebuffer text) |
 | `display=virtio` | the screen is the first virtio-gpu instead of the bootloader's framebuffer (`display=fb`, the default); without one the framebuffer is used ("Plan: graphics and GPU", G1) |
 | `profile=server` | never bring up the graphical interface: nothing draws a desktop even with a screen (each session's keeps its windows, shown by none), `console=` starts no console window (ROADMAP SD) |

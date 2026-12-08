@@ -4005,7 +4005,10 @@ commands:
   wasm         build the kernel's web platform for WebAssembly (the wasm/ crate,
                target/wasm; docs/GALA_WEB.md)
   wasm-test    build it and run its scenarios in Node (wasm::WASM_SCENARIOS):
-               wasm-test [filter]; `test --no-wasm` leaves it out of the gate
+               wasm-test [filter] [--x64wasm=<off|on|diff>: every scenario in that
+               mode of the translator to WebAssembly]; without a filter, the
+               translator's tests (kernel/x64wasm, in Node) first; `test
+               --no-wasm` leaves it out of the gate
   wasm-serve   build it and serve it to a browser on 127.0.0.1 (cross-origin
                isolated): wasm-serve [--port N] [--run=<program>.exe[,...]: serve
                their bundle; the URL it prints runs them] [--check: load it in
@@ -4142,9 +4145,10 @@ fn main() -> ExitCode {
         Some("wasm") => wasm::build().map(drop),
         Some("wasm-serve") => wasm::serve(&args[1..]),
         Some("wasm-page") => wasm::page(&args[1..]),
-        Some("wasm-test") => {
-            wasm::wasm_test(args.get(1).filter(|a| !a.starts_with("--")).map(String::as_str))
-        }
+        Some("wasm-test") => wasm::wasm_test_in(
+            args.get(1).filter(|a| !a.starts_with("--")).map(String::as_str),
+            args.iter().find_map(|a| a.strip_prefix("--x64wasm=")),
+        ),
         Some("replay-test") => replay_test(release),
         Some("fault-test") => fault_test(
             release,

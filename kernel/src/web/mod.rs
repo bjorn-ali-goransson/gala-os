@@ -12,7 +12,9 @@
 //! Workers). The NT layer itself is the same code as in the kernel.
 //!
 //! User mode (entry.rs): a program thread's x86-64 code runs in the
-//! interpreter (`arch::x64_interp`) on its own Worker. Its files come in
+//! interpreter (`arch::x64_interp`) on its own Worker, its hot regions
+//! translated to WebAssembly modules the Worker instantiates
+//! (jit.rs, `x64wasm=`). Its files come in
 //! the page's bundle (`bundle`: what `run=` runs and the DLLs it loads,
 //! added as the kernel's boot modules are). No disk, no network, no
 //! screen of its own (the console session's desktop is shown by the Test
@@ -26,6 +28,7 @@
 pub mod block;
 pub mod bundle;
 pub mod entry;
+pub mod jit;
 pub mod js;
 mod line;
 pub mod memory;
@@ -314,6 +317,10 @@ pub fn boot() -> ! {
     let cmdline = crate::cmdline::Cmdline::new(&cmdline);
     crate::info!("gala-os kernel {} (web: WebAssembly)", env!("CARGO_PKG_VERSION"));
     crate::info!("web: command line {:?}", cmdline.as_str());
+    // `x64wasm=<on|off|diff>`: programs' hot x86-64 code translated to
+    // WebAssembly (the default), interpreted alone, or translated and
+    // compared block by block with the interpreter (jit.rs).
+    jit::set_mode(cmdline.value("x64wasm"));
     if let Err(e) = memory::init() {
         panic!("web: memory: {e}");
     }
@@ -359,6 +366,15 @@ pub fn end_of_run() {
         block::BLOCK.refused.load(core::sync::atomic::Ordering::Relaxed),
     );
     crate::info!("web: {}", threads::STARTS);
+    // The processes still running (a desktop's): what the interpreter and
+    // the translator did for each so far, as a process's end reports it.
+    if let Ok(running) = crate::nt::process::running() {
+        for p in running {
+            if p.x64emu.retired() != 0 || p.x64emu.jit_retired() != 0 {
+                p.x64emu.report(format_args!("{} (pid {}, running)", p.name_now(), p.id));
+            }
+        }
+    }
 }
 
 /// The platform's part of the state dump: how its threads started.

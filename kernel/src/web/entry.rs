@@ -117,6 +117,14 @@ impl crate::arch::x64_interp::Host for Interpreted {
     fn take_interrupt() -> bool {
         super::threads::take_interrupt()
     }
+    /// The run's counters (`report`, at `run=`'s end) and the process's
+    /// (its `x64emu:` and `x64wasm:` lines when it ends).
+    fn account(work: &crate::arch::x64_interp::Work) {
+        crate::arch::x64_interp::account_run(work);
+        if let Some(process) = crate::nt::process::current() {
+            process.x64emu.add(work);
+        }
+    }
 }
 
 /// Enters the program's code with `regs`: the interpreter runs it on this

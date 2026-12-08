@@ -80,6 +80,14 @@ pub struct SoftSpace<M: Mirror> {
     /// protected, unmapped, moved): what the x86-64 interpreter's
     /// translations of this space are valid for (`arch::x64_interp`).
     generation: KArc<AtomicU64>,
+    /// Pages the web platform's translator holds modules of
+    /// (`guard_code`): read-only to the program's accesses (`host_page`),
+    /// so its first write reaches `unguard_code` and drops them.
+    #[cfg(feature = "web")]
+    guarded: BTreeSet<u64>,
+    /// The web platform's translations of this space (`web::jit`).
+    #[cfg(feature = "web")]
+    pub(crate) jit: crate::web::jit::Cache,
     mirror: PhantomData<M>,
 }
 
@@ -103,6 +111,14 @@ impl<M: Mirror> SpaceLock<M> {
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
+
+    /// The address of the generation's low half (little-endian), which
+    /// translated code compares at each block's entry
+    /// (`x64wasm::ctx::GEN_AT`); stable while the space lives.
+    #[cfg(feature = "web")]
+    pub fn generation_word(&self) -> usize {
+        self.generation.as_ptr() as usize
+    }
 }
 
 impl<M: Mirror> SoftSpace<M> {
@@ -112,6 +128,10 @@ impl<M: Mirror> SoftSpace<M> {
             pages: BTreeMap::new(),
             placed: BTreeSet::new(),
             generation,
+            #[cfg(feature = "web")]
+            guarded: BTreeSet::new(),
+            #[cfg(feature = "web")]
+            jit: crate::web::jit::Cache::default(),
             mirror: PhantomData,
         })
     }
@@ -121,11 +141,55 @@ impl<M: Mirror> SoftSpace<M> {
         self.generation.fetch_add(1, Ordering::Release);
     }
 
+    /// The mapping at `page` changed: translations of it are stale.
+    fn page_changed(&mut self, page: u64) {
+        #[cfg(feature = "web")]
+        if self.guarded.remove(&page) {
+            self.jit.page_changed(page);
+        }
+        let _ = page;
+        self.changed();
+    }
+
     /// The page at `virt` as the x86-64 interpreter reaches it: the
-    /// address of its frame's bytes in the HHDM, and its flags.
+    /// address of its frame's bytes in the HHDM, and its flags (a page
+    /// guarded for its translated code read-only: `guard_code`).
     pub fn host_page(&self, virt: u64) -> Option<(usize, PageFlags)> {
-        let p = self.pages.get(&(virt / PAGE_SIZE * PAGE_SIZE))?;
-        Some((hhdm_ptr(p.frame) as usize, p.flags))
+        let page = virt / PAGE_SIZE * PAGE_SIZE;
+        let p = self.pages.get(&page)?;
+        #[allow(unused_mut)]
+        let mut flags = p.flags;
+        #[cfg(feature = "web")]
+        if self.guarded.contains(&page) {
+            flags.writable = false;
+        }
+        Some((hhdm_ptr(p.frame) as usize, flags))
+    }
+
+    /// The web platform's translator made a module from `page`'s code:
+    /// the page is read-only to the program from now on, until its first
+    /// write (`unguard_code`). The generation moves, so no thread keeps
+    /// a TLB entry that writes it (translated code compares it at each
+    /// block's entry, the interpreter at each access).
+    #[cfg(feature = "web")]
+    pub fn guard_code(&mut self, page: u64) {
+        if self.pages.contains_key(&page) && self.guarded.insert(page) {
+            self.changed();
+        }
+    }
+
+    /// A write found `page` read-only: if it is guarded for translated
+    /// code, its modules are dropped and it is writable again (true:
+    /// look again).
+    #[cfg(feature = "web")]
+    pub fn unguard_code(&mut self, virt: u64) -> bool {
+        let page = virt / PAGE_SIZE * PAGE_SIZE;
+        if !self.guarded.remove(&page) {
+            return false;
+        }
+        self.jit.page_written(page);
+        self.changed();
+        true
     }
 
     /// Kernel API compatibility: there are no page tables.
@@ -137,11 +201,19 @@ impl<M: Mirror> SoftSpace<M> {
         M::place(page, entry.frame, entry.flags, self.placed.contains(&page))?;
         let _bookkeeping = M::bookkeeping();
         self.placed.insert(page);
-        if let Some(old) = self.pages.insert(page, entry) {
-            self.changed();
-            if !old.borrowed {
-                let _ = mm::free_frame(old.frame);
+        match self.pages.insert(page, entry) {
+            Some(old) => {
+                self.page_changed(page);
+                if !old.borrowed {
+                    let _ = mm::free_frame(old.frame);
+                }
             }
+            // A page where there was none (demand paging): code cut off
+            // by its absence can be translated now.
+            #[cfg(feature = "web")]
+            None => self.jit.page_mapped(page),
+            #[cfg(not(feature = "web"))]
+            None => {}
         }
         Ok(())
     }
@@ -159,10 +231,16 @@ impl<M: Mirror> SoftSpace<M> {
         self.pages.range(virt / PAGE_SIZE * PAGE_SIZE..end).next().map(|(&p, _)| p)
     }
 
-    /// NtFlushInstructionCache: nothing caches translations of code
-    /// here (the processor's own fetch is coherent, the interpreter reads
-    /// code afresh).
-    pub fn flush_code(&mut self, _base: u64, _len: u64) {}
+    /// NtFlushInstructionCache: the web platform's translations of
+    /// `[base, base + len)` are dropped (code written through another
+    /// mapping of its frames, which no guard sees); elsewhere nothing
+    /// caches translations of code here (the processor's own fetch is
+    /// coherent, the interpreter reads code afresh).
+    pub fn flush_code(&mut self, base: u64, len: u64) {
+        #[cfg(feature = "web")]
+        self.jit.flush(base, len);
+        let _ = (base, len);
+    }
 
     /// An owned frame another space shares (a fork's copy-on-write
     /// page) stays read-only (the kernel's `set_flags`).
@@ -173,7 +251,7 @@ impl<M: Mirror> SoftSpace<M> {
             flags.writable = false;
         }
         entry.flags = PageFlags { borrowed: entry.borrowed, ..flags };
-        self.changed();
+        self.page_changed(page);
         M::protect(page, flags)
     }
 
@@ -182,7 +260,7 @@ impl<M: Mirror> SoftSpace<M> {
         match self.pages.remove(&page) {
             Some(old) => {
                 M::remove(page);
-                self.changed();
+                self.page_changed(page);
                 if !old.borrowed {
                     let _ = mm::free_frame(old.frame);
                 }
@@ -305,7 +383,7 @@ impl<M: Mirror> SoftSpace<M> {
         self.insert(to, moved)?;
         self.pages.remove(&from);
         M::remove(from);
-        self.changed();
+        self.page_changed(from);
         Ok(true)
     }
 
@@ -417,6 +495,16 @@ impl<M: Mirror> SoftSpace<M> {
     }
 
     fn copy_in(&mut self, virt: u64, data: &[u8], check_writable: bool) -> Result<(), UserFault> {
+        // The kernel writing translated code for the program (a loader's,
+        // WriteProcessMemory's): its modules dropped first.
+        #[cfg(feature = "web")]
+        {
+            let mut page = virt / PAGE_SIZE * PAGE_SIZE;
+            while page < virt.saturating_add(data.len() as u64) {
+                self.unguard_code(page);
+                page += PAGE_SIZE;
+            }
+        }
         let src = data.as_ptr();
         // SAFETY: as in `read`, with source and destination swapped.
         self.for_each_piece(virt, data.len(), check_writable, |ptr, n, off| unsafe {

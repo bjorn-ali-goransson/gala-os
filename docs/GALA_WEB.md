@@ -8,8 +8,9 @@ files, the JavaScript side and what a failure leaves behind.
 Status: milestones 1 and 3 done, 2 and 4 under way, 5 done on its
 branch (live on gala-os.com/try/ once merged and published). The desktop
 boots, is drawn on a canvas and takes the page's pointer, keys and wheel;
-programs run, their x86-64 code in the interpreter (ARCHITECTURE "The
-x86-64 interpreter"), their files from the page's bundle: hello.exe and
+programs run, their x86-64 code in the interpreter or, with
+`x64wasm=on`, translated to WebAssembly where hot (ARCHITECTURE "The translator to WebAssembly",
+"The x86-64 interpreter"), their files from the page's bundle: hello.exe and
 95 of gala-um's test programs pass as wasm scenarios
 (`wasm_<program>`); GUI programs show their windows on the canvas
 (`wasm_gui_test`: gui_test_headless's screen check) and start from the
@@ -22,25 +23,29 @@ page").
 | Command | What it does |
 |---|---|
 | `cargo xtask wasm` | builds the module: `target/wasm/wasm32-unknown-unknown/wasm/gala_wasm.wasm` |
-| `cargo xtask wasm-test [filter]` | builds it and runs `wasm::WASM_SCENARIOS` in Node (`cargo xtask test` runs it too, `--no-wasm` leaves it out) |
+| `cargo xtask wasm-test [filter]` | builds it and runs `wasm::WASM_SCENARIOS` in Node (`cargo xtask test` runs it too, `--no-wasm` leaves it out); without a filter, the translator's own tests first (`cargo test -p x64wasm --release`, in Node) |
+| `cargo xtask wasm-test --x64wasm=<off\|on\|diff> [filter]` | the same with the translator in that mode (`x64wasm=` added to each command line that names none) |
 | `cargo xtask wasm-serve [--port N]` | builds it and serves the page on `http://127.0.0.1:8080/` (cross-origin isolated) |
 | `cargo xtask wasm-serve --run=<program>.exe[,...]` | the same with those programs in the page's bundle (`/bundle.bin`, always served: the start menu's programs); the URL it prints runs them (`run=` in `?cmdline=`) |
 | `cargo xtask wasm-serve --check` | the same in Playwright's Chromium: the desktop drawn, the start menu from the Windows key, closed by a click, its File Explorer tile starting explorer.exe from the bundle and its window painted, and `run=hello.exe` (or `--run=`) ending with status 0; prints the live time, the window's time, the copy cost, Workers and memory |
-| `cargo xtask wasm-page <dir>` | the page bundle the website publishes ("The published page"): the module, the start menu's programs (`bundle.bin`), the loader (`gala.mjs`, `worker.mjs`, `page.mjs`) and `manifest.json` (commit, build date, each file's size and SHA-256) |
+| `cargo xtask wasm-page <dir>` | the page bundle the website publishes ("The published page"): the module, the start menu's programs (`bundle.bin`), the loader (`PAGE_LOADER`: `gala.mjs`, `worker.mjs`, `x64wasm.mjs`, `page.mjs`) and `manifest.json` (commit, build date, each file's size and SHA-256) |
 | `node wasm/js/node-run.mjs --bundle=<file> <module> "run=<program>.exe"` | one program in Node (wasm-test's bundles are `target/wasm/<scenario>.bundle.bin`); exits with the program's status (its low byte, 1 when that is 0 and the status is not) |
 
 Needs Node 22 or later (`XTASK_NODE` names another binary) and, for
 `--check`, Playwright where Node's `require` finds it (a global install,
 `NODE_PATH`). The page's command line is `?cmdline=` (default
 `presenter=test`); `wallpaper=`, `presenter=` and the kernel's other
-options apply as at a kernel's boot where the platform has them.
+options apply as at a kernel's boot where the platform has them;
+`x64wasm=off|on|diff` is the web's own (the translator; `off` by
+default for now).
 
 The build is xtask's alone (`wasm::build`): `cargo build -p gala_wasm
 --target wasm32-unknown-unknown --profile wasm
 -Zbuild-std=std,panic_abort`, in `target/wasm`, with the code
 generation and link flags of `wasm::wasm_rustflags` (atomics, an
 imported shared memory of at most 1 GiB, the stack pointer and the
-thread-local storage's symbols exported). `-Zbuild-std` takes
+thread-local storage's symbols exported, the function table exported
+and growable for the translator's modules). `-Zbuild-std` takes
 `RUSTC_BOOTSTRAP=1` on the pinned stable toolchain, set there and
 nowhere else: a named stopgap (ROADMAP "Known issues and stopgaps").
 The toolchain file lists the `wasm32-unknown-unknown` target and the
@@ -52,7 +57,8 @@ The toolchain file lists the `wasm32-unknown-unknown` target and the
 - `kernel/src/web/`: the platform (`--features web`, wasm32 only):
   `mod.rs` (`Web`, `nt::platform`'s traits, the boot), `threads.rs`,
   `memory.rs`, `block.rs` (the web block), `js.rs` (the imports),
-  `entry.rs` (user mode through the interpreter), `bundle.rs` (the
+  `entry.rs` (user mode through the interpreter), `jit.rs` (the
+  translator's dispatcher, its caches and diff mode), `bundle.rs` (the
   page's files, `run=`), `line.rs` (the console's line discipline).
 - `kernel/src/arch/wasm/`: the architecture without a processor: what
   needs one panics naming it (`wasm: <what> has no WebAssembly
@@ -64,6 +70,12 @@ The toolchain file lists the `wasm32-unknown-unknown` target and the
   input ring, control requests), DOM key codes to scan codes.
 - `wasm/js/worker.mjs`: one kernel thread: the instance, its stack and
   storage, the imports.
+- `wasm/js/x64wasm.mjs`: the translator's Worker side: a module's
+  bytes compiled and instantiated on the shared memory, its `run` put
+  in the kernel's function table (`gala_jit_bind`), dropped modules'
+  slots freed (`gala_jit_drop`).
+- `kernel/x64wasm/`: the translator (x86-64 region to a WebAssembly
+  module), safe and `no_std`; its tests run modules in Node.
 - `wasm/js/node-run.mjs`: wasm-test's driver (Node).
 - `wasm/js/page.mjs`: what a page that shows the desktop does
   (`mount`: the kernel started, the frame copied to the canvas, the
@@ -164,7 +176,10 @@ Module `gala` (kernel/src/web/js.rs has each one's contract):
 `gala_cpus`, `gala_cmdline`, `gala_tls_size`, `gala_tls_align`,
 `gala_spawn`, `gala_thread_exit`, `gala_wait`, `gala_notify`,
 `gala_web_block`, `gala_bundle_size`, `gala_bundle_read` (the boot
-Worker's bundle), `gala_run_done` (the page's `onDone`); and
+Worker's bundle), `gala_run_done` (the page's `onDone`),
+`gala_jit_bind` (a module's bytes to its slot in this Worker's table,
+compiled on first use; 0 and a log line when the Worker refuses it),
+`gala_jit_drop` (ids of dropped modules, their slots freed); and
 `env.memory`, the shared memory. Bytes read from
 the shared memory are copied before `TextDecoder` or
 `crypto.getRandomValues` see them (neither takes a shared buffer).
@@ -239,21 +254,30 @@ desktop through `desktop::inject` and bumps `read`.
   marks its first paint done; wasm-test's screen steps note when their
   line came and when their pixels matched (`xtask: step N: ... S s
   after the start`), which is the time to a window. Measured on 4
-  processors (Node; Chromium about the same): gui_test 2.2 s, its
-  console window 8.5 s, File Explorer 12.6 s (11.3 s in Chromium from
-  the tile's click), Task Manager's client area about 22 s (its frame
-  at once; it repaints every second and never goes idle).
+  processors (Node; Chromium about the same), translated (`x64wasm=off`
+  in brackets): the console host's first paint 2.1 s (8.8 s), File
+  Explorer 7.9 s (12 s; in Chromium 5.8 s from the tile's click, 11.5 s
+  interpreted), Task Manager's client area about
+  22 s interpreted (its frame at once; it repaints every second and
+  never goes idle).
 - `web: booted in N ms; T threads` and `gala: boot ok` end the boot;
   `web: end of run: ...` (threads made, frames free, input read and
   refused) ends a run, after the ledger and the clock's statistics.
 - A failed wasm-test asks the kernel for its state dump (into the log),
   and keeps the log and the frames it compared in `target/failed/`.
 - The page's state-dump button asks for the same.
+- A thread that traps logs `web: thread N (name) trapped: ...` with the
+  WebAssembly stack; one that trapped before it started also logs its
+  storage's address and size, its stack's top and the memory's size.
 - A program's run ends with `process <name> (pid N) exited with status
-  ...`, `run: <name> finished with status ...` and `x64emu: <name>: N
-  instructions in T ms ...` (an unimplemented instruction: a warn line
-  with its bytes, `module+offset` and the branches it came by, and a
-  ledger row), then `web: page: run= ended with status ...; S s since
+  ...`, `run: <name> finished with status ...`, `x64emu: <name> (pid
+  N): ...` (instructions interpreted; an unimplemented instruction: a
+  warn line with its bytes, `module+offset` and the branches it came
+  by, and a ledger row) and `x64wasm: <name> (pid N): ...`
+  (instructions translated and interpreted, modules, compiles and
+  their time, exits, modules dropped: ARCHITECTURE "The translator to
+  WebAssembly"; processes still running at the end of a run report
+  theirs in the end-of-run report, `(pid N, running)`), then `web: page: run= ended with status ...; S s since
   the start; exit status C` (node-run.mjs).
 
 ## Pitfalls
@@ -283,6 +307,10 @@ desktop through `desktop::inject` and bumps `read`.
   `page.mjs`'s `mount` (its options, what it returns) must keep the
   published page's `web/src/try.ts` working with the bundle live at the
   time, or land with a change to try.ts once the new bundle is out.
+- **Translated code is the interpreter's twin**: a scenario that fails
+  only with `x64wasm=on` is the translator's; run it with
+  `--x64wasm=diff`, which names the first block that diverges, its
+  registers and its bytes. One that fails in both is not.
 - **The page's ids are the checks'**: `desktop-check.mjs` reads the
   canvas `#screen`, the log `#log` and `window.gala`; both pages keep
   them.

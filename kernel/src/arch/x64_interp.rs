@@ -212,6 +212,17 @@ pub struct JitWork {
     pub compared: u64,
     pub diverged: u64,
     pub uncompared: u64,
+    /// The web platform's translator (`web::jit`; the `x64wasm:` line):
+    /// modules made, modules a Worker compiled and instantiated and the
+    /// time that took (`gala_jit_bind`), and the module's exits by kind
+    /// (NEXT: a branch it has no block for; INTERP: an instruction left
+    /// to the interpreter; MEM: an access its TLB did not cover).
+    pub modules: u64,
+    pub compiles: u64,
+    pub compile_ns: u64,
+    pub next_exits: u64,
+    pub interp_exits: u64,
+    pub mem_exits: u64,
     /// The instructions left to the interpreter, by opcode, counted each
     /// time one runs (the ledger's rows count them once, at their
     /// block's translation): what to translate next.
@@ -272,8 +283,8 @@ impl Top {
 /// `Top`'s key of an instruction: its mandatory prefix, map, opcode and
 /// (for a group's opcode, where it names the operation) ModRM.reg, as
 /// `insn_name` spells them; `KEY_UNDECODED` when it does not decode.
-/// (The JIT's: only the aarch64 kernel has one.)
-#[cfg(emulates_x64)]
+/// (The JITs': the aarch64 kernel's and the web platform's.)
+#[cfg(any(emulates_x64, feature = "web"))]
 pub(crate) fn insn_key(bytes: &[u8; 15], len: u8) -> u32 {
     use x64emu::decode::Map;
     let Ok(i) = x64emu::decode::decode(&bytes[..usize::from(len.max(1))]) else {
@@ -304,7 +315,7 @@ pub(crate) fn insn_key(bytes: &[u8; 15], len: u8) -> u32 {
     KEY_VALID | prefix << 21 | map << 18 | u32::from(i.op) << 10 | ext
 }
 
-#[cfg(emulates_x64)]
+#[cfg(any(emulates_x64, feature = "web"))]
 const KEY_VALID: u32 = 1 << 23;
 const KEY_UNDECODED: u32 = 1;
 /// `Top`'s key of an instruction interpreted because its page is
@@ -370,7 +381,7 @@ impl JitWork {
     }
 }
 
-const JIT_FIELDS: usize = 23;
+const JIT_FIELDS: usize = 29;
 
 /// The JIT's counters of a process (`Counters`).
 #[derive(Debug, Default)]
@@ -406,6 +417,12 @@ impl JitCounters {
             w.compared,
             w.diverged,
             w.uncompared,
+            w.modules,
+            w.compiles,
+            w.compile_ns,
+            w.next_exits,
+            w.interp_exits,
+            w.mem_exits,
         ]
     }
 
@@ -444,6 +461,12 @@ impl JitCounters {
             compared: v(20),
             diverged: v(21),
             uncompared: v(22),
+            modules: v(23),
+            compiles: v(24),
+            compile_ns: v(25),
+            next_exits: v(26),
+            interp_exits: v(27),
+            mem_exits: v(28),
             top: Top::default(),
         }
     }
@@ -499,6 +522,11 @@ impl Counters {
         self.retired.load(Ordering::Relaxed)
     }
 
+    /// Instructions run so far in translated code.
+    pub fn jit_retired(&self) -> u64 {
+        self.jit.0[0].load(Ordering::Relaxed)
+    }
+
     /// The counters as one line (`x64emu: <what>: N instructions in T ms
     /// (M/s); ...`), T summed over the threads.
     pub fn report(&self, what: impl core::fmt::Display) {
@@ -522,53 +550,21 @@ impl Counters {
         );
         let j = self.jit.load();
         if j.any() {
-            // Tenths of a host word per translated guest instruction.
-            let per = j.words * 10 / j.translated.max(1);
-            crate::info!(
-                "x64jit: {what}: {} instructions in translated code, {} in the interpreter for \
-                 it; {} blocks translated ({} instructions into {} bytes, {}.{} words each), {} \
-                 entries; {} faults mapped, {} unaligned, {} not translated for want of room; {} \
-                 blocks dropped for writes to their code, {} for mapping changes, {} by \
-                 NtFlushInstructionCache, {} for a full cache; {} pages left to the interpreter \
-                 for being written; {} KiB of the cache reused; {} links made, {} undone, {} \
-                 lookup-table fills; {}.{} instructions per entry; {} chains ended by the \
-                 budget, {} at an IRQ",
-                j.retired,
-                j.interpreted,
-                j.blocks,
-                j.translated,
-                j.words * 4,
-                per / 10,
-                per % 10,
-                j.entries,
-                j.faults,
-                j.unaligned,
-                j.no_room,
-                j.by_write,
-                j.by_mapping,
-                j.by_flush,
-                j.by_full,
-                j.hot,
-                j.reused * 4 / 1024,
-                j.links,
-                j.unlinked,
-                j.fills,
-                j.retired / j.entries.max(1),
-                j.retired * 10 / j.entries.max(1) % 10,
-                j.budget_exits,
-                j.irq_exits,
-            );
+            #[cfg(not(feature = "web"))]
+            jit_line(&what, &j);
+            #[cfg(feature = "web")]
+            wasm_line(&what, &j, n, ns);
             let top = *self.top.lock();
             if !top.is_empty() {
                 crate::info!(
-                    "x64jit: {what}: run most in the interpreter (by opcode, times run): {}",
+                    "{JIT_LINE}: {what}: run most in the interpreter (by opcode, times run): {}",
                     TopList(&top)
                 );
             }
             if j.compared | j.uncompared != 0 {
                 crate::info!(
-                    "x64jit: {what}: x64jit=diff: {} blocks compared with the interpreter, {} \
-                     diverged, {} not compared",
+                    "{JIT_LINE}: {what}: {JIT_LINE}=diff: {} blocks compared with the \
+                     interpreter, {} diverged, {} not compared",
                     j.compared,
                     j.diverged,
                     j.uncompared,
@@ -576,6 +572,109 @@ impl Counters {
             }
         }
     }
+}
+
+/// The JIT's lines' name: the aarch64 kernel's `x64jit`, the web
+/// platform's `x64wasm` (as their command-line options).
+#[cfg(not(feature = "web"))]
+const JIT_LINE: &str = "x64jit";
+#[cfg(feature = "web")]
+const JIT_LINE: &str = "x64wasm";
+
+/// The aarch64 kernel's JIT's line.
+#[cfg(not(feature = "web"))]
+fn jit_line(what: &impl core::fmt::Display, j: &JitWork) {
+    // Tenths of a host word per translated guest instruction.
+    let per = j.words * 10 / j.translated.max(1);
+    crate::info!(
+        "x64jit: {what}: {} instructions in translated code, {} in the interpreter for it; {} \
+         blocks translated ({} instructions into {} bytes, {}.{} words each), {} entries; {} \
+         faults mapped, {} unaligned, {} not translated for want of room; {} blocks dropped \
+         for writes to their code, {} for mapping changes, {} by NtFlushInstructionCache, {} \
+         for a full cache; {} pages left to the interpreter for being written; {} KiB of the \
+         cache reused; {} links made, {} undone, {} lookup-table fills; {}.{} instructions per \
+         entry; {} chains ended by the budget, {} at an IRQ",
+        j.retired,
+        j.interpreted,
+        j.blocks,
+        j.translated,
+        j.words * 4,
+        per / 10,
+        per % 10,
+        j.entries,
+        j.faults,
+        j.unaligned,
+        j.no_room,
+        j.by_write,
+        j.by_mapping,
+        j.by_flush,
+        j.by_full,
+        j.hot,
+        j.reused * 4 / 1024,
+        j.links,
+        j.unlinked,
+        j.fills,
+        j.retired / j.entries.max(1),
+        j.retired * 10 / j.entries.max(1) % 10,
+        j.budget_exits,
+        j.irq_exits,
+    );
+}
+
+/// The web platform's translator's line (`web::jit`): what ran where,
+/// what was made and compiled, how the modules left, what was dropped.
+/// `interpreted` and `ns` are the `x64emu:` line's (the interpreter's
+/// instructions, the time of both).
+#[cfg(feature = "web")]
+fn wasm_line(what: &impl core::fmt::Display, j: &JitWork, interpreted: u64, ns: u64) {
+    let all = j.retired + interpreted;
+    // Thousandths: of a million instructions per second, of a percent.
+    let rate =
+        u64::try_from(u128::from(all) * 1_000_000 / u128::from(ns.max(1))).unwrap_or(u64::MAX);
+    let share = j.retired * 100_000 / all.max(1);
+    let per = j.words * 10 / j.translated.max(1);
+    let compile_us = j.compile_ns / 1000;
+    crate::info!(
+        "x64wasm: {what}: {} instructions in translated code ({}.{:03} %), {} in the \
+         interpreter, {}.{:03} M/s together; {} modules ({} blocks, {} instructions, {} bytes, \
+         {}.{} bytes each), {} compiled by a Worker in {}.{:03} ms; {} calls, {}.{} \
+         instructions each; exits: {} to a rip without a block, {} to the interpreter, {} for \
+         memory ({} TLB fills, {} faults), {} at the budget, {} at a stop; {} not translated \
+         for want of room; modules dropped: {} for writes to their code, {} for mapping \
+         changes, {} by NtFlushInstructionCache, {} for a full cache; {} pages left to the \
+         interpreter for being written",
+        j.retired,
+        share / 1000,
+        share % 1000,
+        interpreted,
+        rate / 1000,
+        rate % 1000,
+        j.modules,
+        j.blocks,
+        j.translated,
+        j.words,
+        per / 10,
+        per % 10,
+        j.compiles,
+        compile_us / 1000,
+        compile_us % 1000,
+        j.entries,
+        j.retired / j.entries.max(1),
+        j.retired * 10 / j.entries.max(1) % 10,
+        j.next_exits,
+        j.interp_exits,
+        j.mem_exits,
+        j.fills,
+        j.faults,
+        j.budget_exits,
+        j.irq_exits,
+        j.no_room,
+        j.by_write,
+        j.by_mapping,
+        j.by_flush,
+        j.by_full,
+        j.hot,
+    );
 }
 
 /// The run's counters on the host platforms (one program at a time).
@@ -703,6 +802,13 @@ impl<S: GuestSpace> Bus for ShadowBus<'_, '_, S> {
 
 #[cfg(host_std)]
 static TOTALS: Counters = Counters::new();
+
+/// Adds to the run's counters (`Host::account`'s default, and the web
+/// platform's beside the process's).
+#[cfg(host_std)]
+pub fn account_run(work: &Work) {
+    TOTALS.add(work);
+}
 
 /// The run's counters as one line, printed when the program has ended.
 #[cfg(host_std)]
@@ -1239,6 +1345,24 @@ impl<M: crate::arch::soft_space::Mirror> GuestSpace for crate::arch::soft_space:
 
     fn host_page(&self, page: u64) -> Option<(usize, PageFlags)> {
         self.lock().host_page(page)
+    }
+
+    /// The web platform's guard of translated code (`SoftSpace::guard_code`).
+    #[cfg(feature = "web")]
+    fn code_written(&self, page: u64) -> bool {
+        self.lock().unguard_code(page)
+    }
+
+    /// The web platform's translator to WebAssembly (`web::jit`).
+    #[cfg(feature = "web")]
+    fn run_translated(
+        &self,
+        cpu: &mut Cpu,
+        budget: u64,
+        work: &mut JitWork,
+        interpret: &mut Interpret<'_>,
+    ) -> Option<Exit> {
+        crate::web::jit::run(self, cpu, budget, work, interpret)
     }
 }
 

@@ -1345,6 +1345,7 @@ dependencies = [
  "wl_abi",
  "x64emu",
  "x64jit",
+ "x64wasm",
 ]
 
 [[package]]
@@ -3694,6 +3695,13 @@ version = "0.1.0"
 
 [[package]]
 name = "x64jit"
+version = "0.1.0"
+dependencies = [
+ "x64emu",
+]
+
+[[package]]
+name = "x64wasm"
 version = "0.1.0"
 dependencies = [
  "x64emu",

@@ -55,6 +55,10 @@ struct Slot {
     /// `Threads::interrupt` asked it to pass through the user-return hook
     /// (taken by its interpreter between budgets: `take_interrupt`).
     interrupted: AtomicBool,
+    /// The same request as translated code reads it (jit.rs: nonzero,
+    /// it leaves at its next block's entry): set and cleared with
+    /// `interrupted`, its address stable (a slot is never freed).
+    stop: AtomicU32,
     /// When `spawn` handed it to the page (`raw_ns`; 0: the boot thread)
     /// and how (`js::Started`).
     made_ns: AtomicU64,
@@ -76,6 +80,7 @@ fn new_slot(name: &'static str, start: Option<Start>, stack_low: usize) -> Threa
         start: Mutex::new(start),
         stack_low,
         interrupted: AtomicBool::new(false),
+        stop: AtomicU32::new(0),
         made_ns: AtomicU64::new(0),
         how: AtomicU32::new(0),
     }));
@@ -359,12 +364,33 @@ pub fn wake(id: ThreadId) {
 pub fn interrupt(id: ThreadId) {
     if let Some(s) = slot(id) {
         s.interrupted.store(true, Relaxed);
+        s.stop.store(1, Relaxed);
     }
 }
 
 /// Whether the calling thread was asked to (see `interrupt`), clearing it.
 pub fn take_interrupt() -> bool {
-    slot(current()).is_some_and(|s| s.interrupted.swap(false, Relaxed))
+    slot(current()).is_some_and(|s| {
+        s.stop.store(0, Relaxed);
+        s.interrupted.swap(false, Relaxed)
+    })
+}
+
+/// The address of the calling thread's stop word (`Slot::stop`), which
+/// translated code reads at each block's entry (`x64wasm::ctx::STOP_AT`).
+pub fn stop_word() -> usize {
+    // The current thread always has a slot (`current` makes one).
+    slot(current()).map_or(0, |s| s.stop.as_ptr() as usize)
+}
+
+/// Whether the calling thread's stop word is set (not cleared: the
+/// interpreter's loop takes it, `take_interrupt`). The word, not the
+/// flag: `interrupt` and `take_interrupt` racing can leave the word set
+/// with the flag taken, and translated code leaves at every block entry
+/// while the word is set, so the dispatcher must return to the loop that
+/// clears it (jit.rs) rather than call the module again.
+pub fn stop_requested() -> bool {
+    slot(current()).is_some_and(|s| s.stop.load(Relaxed) != 0)
 }
 
 /// Blocks for at least `ms` milliseconds.

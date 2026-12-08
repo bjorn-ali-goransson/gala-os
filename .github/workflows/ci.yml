@@ -204,6 +204,7 @@ jobs:
           cargo clippy -p x64emu --tests -- -D warnings
           cargo clippy -p x64jit --tests -- -D warnings
           cargo clippy -p x64jit --target aarch64-unknown-none-softfloat -- -D warnings
+          cargo clippy -p x64wasm --tests -- -D warnings
           cargo clippy -p lx_abi --target x86_64-unknown-none -- -D warnings
           cargo clippy -p wl_abi --target x86_64-unknown-none -- -D warnings
           cargo build --release --target x86_64-pc-windows-msvc -p testdll -p testdll2 -p testdll_gap -p hotswap_dll -p imagetrim_dll -p testntdll -p kernel32 -p bcryptprimitives
@@ -446,7 +447,7 @@ jobs:
           node-version: "22.23.4"
       - name: Install toolchain
         run: rustup show active-toolchain || rustup toolchain install
-      - name: Build the module and boot its scenarios in Node
+      - name: The translator's tests, then build the module and boot its scenarios in Node
         run: cargo xtask wasm-test
       - name: Keep what explains a failure (the log, the frames, the state dump)
         if: failure()

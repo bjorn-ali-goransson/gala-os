@@ -240,25 +240,36 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "xmllite_test",
 ];
 
+/// A wasm scenario of program `program` (its gala-um scenario's command
+/// line with `presenter=none` and `extra`, its expected lines with the
+/// interpreter's line and `more`): `wasm_<prefix><program>`.
+fn program_scenario(program: &str, prefix: &str, extra: &str, more: &[String]) -> Result<Scenario> {
+    let base = super::scenarios()
+        .iter()
+        .find(|s| s.name == program)
+        .ok_or(format!("wasm scenarios: no scenario {program}"))?;
+    let mut cmdline: Vec<&str> =
+        base.cmdline.split_whitespace().filter(|w| *w != "qemu_exit").collect();
+    cmdline.extend(extra.split_whitespace());
+    let mut expect: Vec<&'static str> =
+        base.expect.iter().copied().filter(|e| !super::kernel_only(e)).collect();
+    expect.push(Box::leak(format!("x64emu: {program}.exe: ").into_boxed_str()));
+    for line in more {
+        expect.push(Box::leak(line.clone().into_boxed_str()));
+    }
+    Ok(Scenario {
+        name: Box::leak(format!("wasm_{prefix}{program}").into_boxed_str()),
+        cmdline: Box::leak(format!("presenter=none {}", cmdline.join(" ")).into_boxed_str()),
+        exit_status: expected_exit(base.expect),
+        expect: Box::leak(expect.into_boxed_slice()),
+    })
+}
+
 /// WASM_SCENARIOS and the scenarios of WASM_PROGRAMS.
 pub(crate) fn wasm_scenarios() -> Result<Vec<Scenario>> {
     let mut all = WASM_SCENARIOS.to_vec();
     for &program in WASM_PROGRAMS {
-        let base = super::scenarios()
-            .iter()
-            .find(|s| s.name == program)
-            .ok_or(format!("WASM_PROGRAMS: no scenario {program}"))?;
-        let cmdline: Vec<&str> =
-            base.cmdline.split_whitespace().filter(|w| *w != "qemu_exit").collect();
-        let mut expect: Vec<&'static str> =
-            base.expect.iter().copied().filter(|e| !super::kernel_only(e)).collect();
-        expect.push(Box::leak(format!("x64emu: {program}.exe: ").into_boxed_str()));
-        all.push(Scenario {
-            name: Box::leak(format!("wasm_{program}").into_boxed_str()),
-            cmdline: Box::leak(format!("presenter=none {}", cmdline.join(" ")).into_boxed_str()),
-            exit_status: expected_exit(base.expect),
-            expect: Box::leak(expect.into_boxed_slice()),
-        });
+        all.push(program_scenario(program, "", "", &[])?);
     }
     Ok(all)
 }
@@ -439,6 +450,11 @@ fn wasm_rustflags() -> String {
         "-C link-arg=--export=__tls_size",
         "-C link-arg=--export=__tls_align",
         "-C link-arg=--export=__tls_base",
+        // Translated x86-64 code (kernel/src/web/jit.rs): the function
+        // table, exported to the Worker, which grows it by a slot for
+        // each module's `run` (wasm/js/x64wasm.mjs).
+        "-C link-arg=--export-table",
+        "-C link-arg=--growable-table",
     ]
     .join(" ")
 }
@@ -732,16 +748,38 @@ fn node() -> Result<PathBuf> {
     Ok(node)
 }
 
-/// `cargo xtask wasm-test [filter]`: builds the module and runs each
-/// scenario of WASM_SCENARIOS (those whose name contains `filter`) in
-/// Node. A failure keeps the log, the last frame and the state dump in
-/// `target/failed/`.
+/// `wasm_test_in` with no mode chosen (`cargo xtask test`'s).
 pub fn wasm_test(filter: Option<&str>) -> Result {
+    wasm_test_in(filter, None)
+}
+
+/// `cargo xtask wasm-test [filter] [--x64wasm=<off|on|diff>]`: builds the
+/// module and runs each scenario of WASM_SCENARIOS (those whose name
+/// contains `filter`) in Node. `--x64wasm=` runs them in that mode of the
+/// translator to WebAssembly (`x64wasm=` added to each command line that
+/// does not choose one itself). Without a filter, the
+/// translator's own tests run first (`translator_test`). A failure keeps
+/// the log, the last frame and the state dump in `target/failed/`.
+pub fn wasm_test_in(filter: Option<&str>, x64wasm: Option<&str>) -> Result {
+    if let Some(mode) = x64wasm
+        && !matches!(mode, "off" | "on" | "diff")
+    {
+        return Err(format!("wasm-test: --x64wasm={mode}: the modes are off, on and diff"));
+    }
+    if filter.is_none() {
+        translator_test()?;
+    }
     let module = build()?;
     let mut failed = Vec::new();
     for s in wasm_scenarios()?.iter().filter(|s| filter.is_none_or(|f| s.name.contains(f))) {
+        let mut s = *s;
+        if let Some(mode) = x64wasm
+            && !s.cmdline.split_whitespace().any(|w| w.starts_with("x64wasm="))
+        {
+            s.cmdline = Box::leak(format!("{} x64wasm={mode}", s.cmdline).into_boxed_str());
+        }
         let started = Instant::now();
-        match run_scenario(&module, s) {
+        match run_scenario(&module, &s) {
             Ok(()) => eprintln!(
                 "xtask: wasm-test: {} ok in {:.1} s",
                 s.name,
@@ -757,6 +795,25 @@ pub fn wasm_test(filter: Option<&str>) -> Result {
         Ok(())
     } else {
         Err(format!("wasm-test: failed: {}", failed.join(", ")))
+    }
+}
+
+/// The translator to WebAssembly's own tests (kernel/x64wasm: every
+/// module through `WebAssembly.validate`, translated code run in Node
+/// against x64emu), with wasm-test's Node. Release: the differential
+/// cases take minutes unoptimised.
+pub fn translator_test() -> Result {
+    let node = node()?;
+    eprintln!("xtask: wasm-test: the translator's tests (cargo test -p x64wasm, in Node)");
+    let status = cargo()
+        .args(["test", "--package", "x64wasm", "--release"])
+        .env("X64WASM_NODE", &node)
+        .status()
+        .map_err(|e| format!("running cargo: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("xtask: wasm-test: the translator's tests failed ({status})"))
     }
 }
 
@@ -898,11 +955,22 @@ fn frame_flushes(reply: &str) -> Result<u64> {
         .ok_or_else(|| format!("{reply:?} is not a frame reply"))
 }
 
-/// The scenario's expected lines are in the log, and no thread trapped
-/// or panicked.
+/// Lines no scenario may have: a thread trapped or panicked, or the
+/// translator to WebAssembly went wrong (a block diverged from the
+/// interpreter under `x64wasm=diff`, a Worker refused a module, a module
+/// returned what it cannot: kernel/src/web/jit.rs).
+const FAILURE_LINES: &[&str] = &[
+    " trapped: ",
+    "panicked at",
+    "x64wasm: diverged",
+    "refused by this Worker",
+    "x64wasm is off from now on",
+];
+
+/// The scenario's expected lines are in the log, and none of
+/// FAILURE_LINES.
 fn check_log(log: &str, s: &Scenario) -> Result {
-    if let Some(line) = log.lines().find(|l| l.contains(" trapped: ") || l.contains("panicked at"))
-    {
+    if let Some(line) = log.lines().find(|l| FAILURE_LINES.iter().any(|f| l.contains(f))) {
         return Err(format!("the log says {line:?}"));
     }
     let missing: Vec<&str> = s.expect.iter().copied().filter(|e| !log.contains(e)).collect();
@@ -963,6 +1031,25 @@ mod tests {
             }
         }
     }
+
+    /// Every module the loader's scripts import (`from './x.mjs'`) is one
+    /// the page bundle carries and wasm-serve serves: a Worker whose
+    /// import is missing fails before it says why ("a Worker failed").
+    #[test]
+    fn the_loaders_imports_are_published_and_served() {
+        let module = Path::new("gala_wasm.wasm");
+        for &file in PAGE_LOADER {
+            assert!(served(&format!("/{file}"), module, None).is_some(), "{file} is not served");
+            let text = std::fs::read_to_string(root().join("wasm/js").join(file)).unwrap();
+            for import in text.split("from './").skip(1) {
+                let name = import.split('\'').next().unwrap();
+                assert!(
+                    PAGE_LOADER.contains(&name),
+                    "{file} imports {name}, which PAGE_LOADER does not carry"
+                );
+            }
+        }
+    }
 }
 
 /// The files `wasm-serve` serves (and nothing else): the page, its
@@ -976,6 +1063,7 @@ fn served(path: &str, module: &Path, bundle: Option<&Path>) -> Option<(PathBuf, 
         "/gala.mjs" => (js.join("gala.mjs"), "text/javascript; charset=utf-8"),
         "/worker.mjs" => (js.join("worker.mjs"), "text/javascript; charset=utf-8"),
         "/page.mjs" => (js.join("page.mjs"), "text/javascript; charset=utf-8"),
+        "/x64wasm.mjs" => (js.join("x64wasm.mjs"), "text/javascript; charset=utf-8"),
         "/gala_wasm.wasm" => (module.to_path_buf(), "application/wasm"),
         _ => return None,
     })
@@ -1096,9 +1184,11 @@ pub fn serve(args: &[String]) -> Result {
 
 /// The loader's files the page bundle carries beside the module and the
 /// programs' bundle (`wasm-page`): the page's side, a thread's Worker,
-/// and what a page calls to show the desktop. wasm-serve's own page
-/// (index.html) is not among them: the website brings its own.
-const PAGE_LOADER: &[&str] = &["gala.mjs", "worker.mjs", "page.mjs"];
+/// the Worker's side of translated code (worker.mjs imports it), and
+/// what a page calls to show the desktop. wasm-serve's own page
+/// (index.html) is not among them: the website brings its own. Each is
+/// also one of `served`'s.
+const PAGE_LOADER: &[&str] = &["gala.mjs", "worker.mjs", "x64wasm.mjs", "page.mjs"];
 
 /// `cargo xtask wasm-page <dir>`: the page bundle, what the website
 /// publishes at gala-os.com/try/ (docs/GALA_WEB.md "The published page";

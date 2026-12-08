@@ -146,9 +146,11 @@ pub struct Process {
     /// x86-64 interpreter (`abi::Guest`; ARCHITECTURE "x64 programs on
     /// ARM64").
     pub guest: super::abi::Guest,
-    /// What the interpreter did for an x64 process (its `x64emu:` line
-    /// when it ends).
-    #[cfg(emulates_x64)]
+    /// What the interpreter (and the JIT) did for an x64 process (its
+    /// `x64emu:` and `x64jit:`/`x64wasm:` lines when it ends): on the
+    /// aarch64 kernel and the web platform, where its code is not run by
+    /// the processor.
+    #[cfg(any(emulates_x64, feature = "web"))]
     pub x64emu: crate::nt::platform::x64_guest::Counters,
 }
 
@@ -1175,7 +1177,7 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
         personality: Personality::Nt,
         wow64,
         guest,
-        #[cfg(emulates_x64)]
+        #[cfg(any(emulates_x64, feature = "web"))]
         x64emu: crate::nt::platform::x64_guest::Counters::new(),
     })?;
     prune();
@@ -1482,7 +1484,7 @@ pub fn create_bare(bare: Bare) -> Result<KArc<Process>, LoadError> {
         personality: bare.personality,
         wow64: None,
         guest: super::abi::Guest::Native,
-        #[cfg(emulates_x64)]
+        #[cfg(any(emulates_x64, feature = "web"))]
         x64emu: crate::nt::platform::x64_guest::Counters::new(),
     })?;
     prune();
@@ -1600,6 +1602,12 @@ pub fn finish(process: &KArc<Process>, last_status: NtStatus) {
     // unimplemented instructions, the software TLB's misses).
     #[cfg(emulates_x64)]
     if process.guest == super::abi::Guest::X64 {
+        process.x64emu.report(format_args!("{} (pid {})", process.name_now(), process.id));
+    }
+    // On the web platform every process's code is interpreted (and
+    // translated to WebAssembly where hot: the `x64wasm:` line).
+    #[cfg(feature = "web")]
+    if process.x64emu.retired() != 0 || process.x64emu.jit_retired() != 0 {
         process.x64emu.report(format_args!("{} (pid {})", process.name_now(), process.id));
     }
     info!(
@@ -1923,7 +1931,7 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
         personality: Personality::Nt,
         wow64: None,
         guest,
-        #[cfg(emulates_x64)]
+        #[cfg(any(emulates_x64, feature = "web"))]
         x64emu: crate::nt::platform::x64_guest::Counters::new(),
     })
     .map_err(|_| NtStatus::NO_MEMORY)?;

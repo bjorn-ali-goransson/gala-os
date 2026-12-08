@@ -22,7 +22,7 @@ hosted = ["dep:libc", "dep:x64emu"]
 # wasm32-unknown-unknown inside a web page or Node (kernel/src/web,
 # docs/GALA_WEB.md), driven by the top-level `wasm/` crate. Never set
 # with `hosted` or for the kernel binary.
-web = ["dep:x64emu"]
+web = ["dep:x64emu", "dep:x64wasm"]
 # R9 (d): a stand-in for the next release, with a changed handover state
 # format (handover::version: PROCESSES version 3, the WRITER section, the
 # CLOCK record's in-memory structure laid out differently). xtask builds
@@ -48,6 +48,10 @@ wl_abi = { path = "wl_abi" }
 # 2): program code run in software on the host platforms (gala-um's
 # `--interp`, the browser).
 x64emu = { path = "x64emu", optional = true }
+# Its translator to WebAssembly (kernel/x64wasm; ROADMAP WA milestone 6):
+# the browser's hot program code as modules the page instantiates
+# (kernel/src/web/jit.rs).
+x64wasm = { path = "x64wasm", optional = true }
 noto-sans-mono-bitmap = { version = "0.3.2", default-features = false, features = ["size_16", "size_24", "regular", "bold", "unicode-basic-latin", "unicode-specials"] }
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 spin = { version = "0.12.3", default-features = false, features = ["spin_mutex", "once"] }
