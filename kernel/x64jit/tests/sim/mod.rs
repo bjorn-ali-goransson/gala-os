@@ -14,6 +14,8 @@
 
 #![allow(dead_code)]
 
+pub mod fp;
+
 /// Why a memory access failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemErr {
@@ -64,6 +66,9 @@ pub struct Sim {
     pub retired: u64,
     /// V0-V31 (128 bits each).
     pub v: [u128; 32],
+    /// FPCR and FPSR (`fp`).
+    pub fpcr: u64,
+    pub fpsr: u64,
 }
 
 fn bits(w: u32, hi: u32, lo: u32) -> u32 {
@@ -600,6 +605,9 @@ impl Sim {
             }
             _ => {}
         }
+        if let Some(r) = self.float(w) {
+            return r.map_err(|()| undefined);
+        }
         // LDAPR (load-acquire RCpc register): an ordered access.
         if w & 0x3fff_fc00 == 0x38bf_c000 {
             let bytes = 1usize << bits(w, 31, 30);
@@ -751,6 +759,217 @@ impl Sim {
             }
             _ => Err(undefined),
         }
+    }
+}
+
+impl Sim {
+    /// The floating-point and other Advanced SIMD instructions of SSE's
+    /// translation (`fp`), and FPCR/FPSR: None when `w` is none of them,
+    /// Err when it is one under an FPCR the model does not cover.
+    fn float(&mut self, w: u32) -> Option<Result<(), ()>> {
+        use fp::{D, F, S};
+        let (rd, rn, rm) =
+            (bits(w, 4, 0) as usize, bits(w, 9, 5) as usize, bits(w, 20, 16) as usize);
+        // MRS/MSR FPCR, FPSR.
+        match w & 0xffff_ffe0 {
+            0xd53b_4400 => {
+                self.set_xr(rd as u32, self.fpcr, 64);
+                return Some(Ok(()));
+            }
+            0xd53b_4420 => {
+                self.set_xr(rd as u32, self.fpsr, 64);
+                return Some(Ok(()));
+            }
+            0xd51b_4400 => {
+                self.fpcr = self.xr(rd as u32);
+                return Some(Ok(()));
+            }
+            0xd51b_4420 => {
+                self.fpsr = self.xr(rd as u32) & 0xf800_009f;
+                return Some(Ok(()));
+            }
+            _ => {}
+        }
+        // The rest needs no FP unit or a supported FPCR.
+        // MVN Vd.16B; BSL; SXTL Vd.2D, Vn.2S; SQXTN Vd.2S, Vn.2D.
+        match w & 0xffff_fc00 {
+            0x6e20_5800 => {
+                self.v[rd] = !self.v[rn];
+                return Some(Ok(()));
+            }
+            0x0f20_a400 => {
+                let v = self.v[rn];
+                let lo = i64::from(v as u32 as i32) as u64;
+                let hi = i64::from((v >> 32) as u32 as i32) as u64;
+                self.v[rd] = u128::from(lo) | u128::from(hi) << 64;
+                return Some(Ok(()));
+            }
+            0x0ea1_4800 => {
+                let v = self.v[rn];
+                let mut out = 0u128;
+                for k in 0..2 {
+                    let x = (v >> (64 * k)) as u64 as i64;
+                    let s = x.clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+                    if s != x {
+                        self.fpsr |= fp::QC;
+                    }
+                    out |= u128::from(s as u32) << (32 * k);
+                }
+                self.v[rd] = out;
+                return Some(Ok(()));
+            }
+            _ => {}
+        }
+        if w & 0xffe0_fc00 == 0x6e60_1c00 {
+            let (d, n, m) = (self.v[rd], self.v[rn], self.v[rm]);
+            self.v[rd] = (d & n) | (!d & m);
+            return Some(Ok(()));
+        }
+        // What follows is floating point.
+        let ok = fp::supported(self.fpcr);
+        let fmt = |sz: u32| if sz == 0 { S } else { D };
+        let mut fpsr = self.fpsr;
+        let mut u = fp::Fpu { fpcr: self.fpcr, fpsr: &mut fpsr };
+        let (vn, vm) = (self.v[rn], self.v[rm]);
+        let scalar = |v: u128, f: F| fp::lane(v, f, 0);
+        let out: Option<u128>;
+        let mut gpr: Option<(u64, u32)> = None;
+        let mut nzcv: Option<u64> = None;
+        if w & 0xff20_0c00 == 0x1e20_0800 && bits(w, 15, 14) == 0 && bits(w, 23, 23) == 0 {
+            // FMUL/FDIV/FADD/FSUB (scalar).
+            let f = fmt(bits(w, 22, 22));
+            let r = u.arith(f, bits(w, 15, 12), scalar(vn, f), scalar(vm, f));
+            out = Some(u128::from(r));
+        } else if let op @ (0x4e20_d400 | 0x4ea0_d400 | 0x6e20_dc00 | 0x6e20_fc00) = w & 0xffa0_fc00
+        {
+            // FADD/FSUB/FMUL/FDIV (vector).
+            let f = fmt(bits(w, 22, 22));
+            let code = match op {
+                0x4e20_d400 => 2,
+                0x4ea0_d400 => 3,
+                0x6e20_dc00 => 0,
+                _ => 1,
+            };
+            let mut r = 0u128;
+            for k in 0..fp::lanes(f) {
+                let z = u.arith(f, code, fp::lane(vn, f, k), fp::lane(vm, f, k));
+                r = fp::with_lane(r, f, k, z);
+            }
+            out = Some(r);
+        } else if let op @ (0x5e20_e400 | 0x7e20_e400 | 0x7ea0_e400 | 0x4e20_e400 | 0x6e20_e400
+        | 0x6ea0_e400) = w & 0xffa0_fc00
+        {
+            // FCMEQ/FCMGE/FCMGT, scalar and vector.
+            use core::cmp::Ordering::{Equal, Greater};
+            let f = fmt(bits(w, 22, 22));
+            let vector = op & 0x1000_0000 == 0;
+            let kind = op & 0x2080_0000;
+            let n = if vector { fp::lanes(f) } else { 1 };
+            let mut r = 0u128;
+            for k in 0..n {
+                let (a, b) = (fp::lane(vn, f, k), fp::lane(vm, f, k));
+                let o = u.compare(f, a, b, kind != 0);
+                let t = match kind {
+                    0 => o == Some(Equal),
+                    0x2000_0000 => matches!(o, Some(Equal | Greater)),
+                    _ => o == Some(Greater),
+                };
+                r = fp::with_lane(r, f, k, if t { u64::MAX } else { 0 });
+            }
+            out = Some(r);
+        } else if w & 0xffbf_fc00 == 0x1e21_c000 {
+            let f = fmt(bits(w, 22, 22));
+            out = Some(u128::from(u.sqrt(f, scalar(vn, f))));
+        } else if w & 0xffbf_fc00 == 0x6ea1_f800 {
+            let f = fmt(bits(w, 22, 22));
+            let mut r = 0u128;
+            for k in 0..fp::lanes(f) {
+                r = fp::with_lane(r, f, k, u.sqrt(f, fp::lane(vn, f, k)));
+            }
+            out = Some(r);
+        } else if w & 0xffbf_fc00 == 0x1e27_4000 {
+            let f = fmt(bits(w, 22, 22));
+            out = Some(u128::from(u.frintx(f, scalar(vn, f))));
+        } else if w & 0xffbf_fc00 == 0x6e21_9800 {
+            let f = fmt(bits(w, 22, 22));
+            let mut r = 0u128;
+            for k in 0..fp::lanes(f) {
+                r = fp::with_lane(r, f, k, u.frintx(f, fp::lane(vn, f, k)));
+            }
+            out = Some(r);
+        } else if w & 0xffff_fc00 == 0x1e22_c000 {
+            out = Some(u128::from(u.convert(S, D, scalar(vn, S))));
+        } else if w & 0xffff_fc00 == 0x1e62_4000 {
+            out = Some(u128::from(u.convert(D, S, scalar(vn, D))));
+        } else if w & 0xffff_fc00 == 0x0e61_7800 {
+            // FCVTL Vd.2D, Vn.2S.
+            let lo = u.convert(S, D, fp::lane(vn, S, 0));
+            let hi = u.convert(S, D, fp::lane(vn, S, 1));
+            out = Some(u128::from(lo) | u128::from(hi) << 64);
+        } else if w & 0xffff_fc00 == 0x0e61_6800 {
+            // FCVTN Vd.2S, Vn.2D.
+            let lo = u.convert(D, S, fp::lane(vn, D, 0));
+            let hi = u.convert(D, S, fp::lane(vn, D, 1));
+            out = Some(u128::from(lo) | u128::from(hi) << 32);
+        } else if w & 0xffa0_fc1f == 0x1e20_2000 || w & 0xffa0_fc1f == 0x1e20_2010 {
+            // FCMP/FCMPE.
+            use core::cmp::Ordering::{Equal, Greater, Less};
+            let f = fmt(bits(w, 22, 22));
+            let o = u.compare(f, scalar(vn, f), scalar(vm, f), w & 0x10 != 0);
+            nzcv = Some(match o {
+                None => 0x3000_0000,
+                Some(Equal) => 0x6000_0000,
+                Some(Less) => 0x8000_0000,
+                Some(Greater) => 0x2000_0000,
+            });
+            out = None;
+        } else if w & 0x7fbf_fc00 == 0x1e22_0000 {
+            // SCVTF Sd/Dd, Wn/Xn.
+            let f = fmt(bits(w, 22, 22));
+            let x = self.xr(rn as u32);
+            let v = if w >> 31 == 1 { x as i64 } else { i64::from(x as u32 as i32) };
+            out = Some(u128::from(u.scvtf(f, v)));
+        } else if w & 0x7fbf_fc00 == 0x1e38_0000 {
+            // FCVTZS Wd/Xd, Sn/Dn.
+            let f = fmt(bits(w, 22, 22));
+            let b = if w >> 31 == 1 { 64 } else { 32 };
+            gpr = Some((u.fcvtzs(f, scalar(vn, f), b), b));
+            out = None;
+        } else if w & 0xffbf_fc00 == 0x4e21_d800 {
+            let f = fmt(bits(w, 22, 22));
+            let bits_ = if f == S { 32 } else { 64 };
+            let mut r = 0u128;
+            for k in 0..fp::lanes(f) {
+                let x = fp::lane(vn, f, k);
+                let v = if bits_ == 32 { i64::from(x as u32 as i32) } else { x as i64 };
+                r = fp::with_lane(r, f, k, u.scvtf(f, v));
+            }
+            out = Some(r);
+        } else if w & 0xffbf_fc00 == 0x4ea1_b800 {
+            let f = fmt(bits(w, 22, 22));
+            let bits_ = if f == S { 32 } else { 64 };
+            let mut r = 0u128;
+            for k in 0..fp::lanes(f) {
+                r = fp::with_lane(r, f, k, u.fcvtzs(f, fp::lane(vn, f, k), bits_));
+            }
+            out = Some(r);
+        } else {
+            return None;
+        }
+        if !ok {
+            return Some(Err(()));
+        }
+        self.fpsr = fpsr;
+        if let Some(r) = out {
+            self.v[rd] = r;
+        }
+        if let Some((x, _)) = gpr {
+            self.set_xr(rd as u32, x, 64);
+        }
+        if let Some(f) = nzcv {
+            self.nzcv = f;
+        }
+        Some(Ok(()))
     }
 }
 

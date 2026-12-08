@@ -2663,8 +2663,9 @@ its program through LdrInitializeThunk (`arm_startup_test`).
   process's `x64emu: <program> (pid ` and `x64jit: <program> (pid `
   lines (the instruction rate in M/s, and what ran translated). A
   second twin, `arm_x64_interp_<name>`, runs it with `x64jit=off`
-  (the interpreter alone, expecting only the `x64emu:` line), and one
-  named in `ARM64_X64_DIFF_TWINS` a third, `arm_x64_diff_<name>`. `plan_vms` never batches such an image
+  (the interpreter alone, expecting only the `x64emu:` line), except
+  for one in `ARM64_X64_JIT_ONLY` (the interpreter alone is past its
+  time: fpu_test), and one named in `ARM64_X64_DIFF_TWINS` a third, `arm_x64_diff_<name>`. `plan_vms` never batches such an image
   with another kind (`machine_of`). A ratchet: a scenario is added as it
   passes, and one left out for a reason says so beside the list.
 - The per-name lists (NET_SCENARIOS, HOST_PAGE_SCENARIOS, SSH_PORT_22,

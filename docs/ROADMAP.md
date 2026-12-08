@@ -6843,8 +6843,30 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       TCG: `chain_test` 0.37-0.41 s of work -> 0.22 s, 5,500
       instructions left to the interpreter -> 640 (PSRLW/PSLLD by an
       immediate, DIV, REP STOS); `vm_test` 65 -> 26.
-   13. SSE floating point through FPCR (FEAT_AFP), gated on isa_test.
-   14. Flag liveness, call/return prediction; the fpu_test twin.
+   13. Done: SSE floating point on the processor's (ARCHITECTURE "The
+      x64 JIT on ARM64", "Floating point"): ADD/SUB/MUL/DIV/SQRT/MIN/MAX
+      (SS/SD/PS/PD), CMPxx, (U)COMISS/SD, the CVT family (truncating
+      forms and the integer indefinite included) under FPCR = FZ and
+      MXCSR.RC's rounding, FPSR checked after each instruction: anything
+      but IXC falls back to the interpreter for that instruction (exit
+      FALLBACK), which makes the fast path bit-exact with `x64emu::fp`
+      without FEAT_AFP; DAZ, FTZ and the masks only matter in the
+      cases that fall back, an unmasked PE makes every one fall back;
+      PE merged into MXCSR; a boot-time probe of FZ, the NaN rules and
+      RMode. A new x64 thread now starts with x86-64's reset
+      floating-point state on the aarch64 kernel (it had MXCSR 0).
+      `fp_forms` in `tests/diff.rs` (64 forms, 2000 rounds of edge
+      cases under random MXCSR: 65,788 fast, 60,212 fallen back, 2,007
+      #XM) and the simulator's FPCR/FPSR model; the `arm_x64_fpu_test`
+      twin, translated only (`ARM64_X64_JIT_ONLY`): 36M instructions in
+      2.0 s in the kernel under TCG, about 106 s interpreted; the
+      `arm_x64_diff_*` twins 0 divergences (isa_test 910 blocks).
+      `arm_x64_isa_test`'s floating point now translated (what still
+      runs in the interpreter there is LDMXCSR/STMXCSR, PUSHF/POPF and
+      a few edge-case fallbacks). Left to the interpreter: RCP/RSQRT
+      (x86's approximations), HADD/ADDSUB, ROUNDxx, DPPS, float
+      shuffles and unpacks, MOVMSKPS/PD.
+   14. Flag liveness, call/return prediction.
 3. The boundary, measured before choosing: x64 DLLs loaded as on x86-64
    and the system call boundary translated (the NT layer stays native),
    or gala's system DLLs native with translated code calling into them

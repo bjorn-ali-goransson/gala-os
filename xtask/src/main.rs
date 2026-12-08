@@ -6902,15 +6902,15 @@ fn twin_base(name: &str) -> Option<&'static str> {
 ///   there (`missing dll`; ARCHITECTURE "x64 programs on ARM64", limits).
 /// - kuser_test: it takes the native machine from its own build
 ///   (0x8664 in an x64 one), where Windows on ARM reports 0xaa64.
-/// - fpu_test: 36 million instructions, about five minutes at the 0.12
-///   M/s the interpreter reaches on the aarch64 kernel under TCG.
 /// - the WOW64 scenarios (x86 code: ROADMAP XT step 4), and the rest of
 ///   the x64 scenarios, not tried yet.
 ///
 /// isa_test is here although its x64 scenario fails under TCG (a named
 /// defect: TCG's SSE NaN choice): the twin's SSE is the interpreter's own
-/// software floating point, so TCG's does not enter into it. It is the
-/// gate of the JIT's SSE work (ARCHITECTURE "The x64 JIT on ARM64").
+/// software floating point, or translated onto the processor's
+/// arithmetic only where that is SSE's exactly (every NaN falls back to
+/// the interpreter), so TCG's x86 does not enter into it. It is the gate
+/// of the JIT's SSE work (ARCHITECTURE "The x64 JIT on ARM64").
 const ARM64_X64_TWINS: &[&str] = &[
     "hello",
     "thread_test",
@@ -6937,7 +6937,17 @@ const ARM64_X64_TWINS: &[&str] = &[
     // The longest twin (about 75 s translated and 165 s interpreted under
     // TCG): code rewritten by another thread, the JIT's write-fault path.
     "xmodify_test",
+    // Translated only (`ARM64_X64_JIT_ONLY`).
+    "fpu_test",
 ];
+
+/// x64 twins with no `arm_x64_interp_<name>`: the interpreter alone is
+/// past the scenario's time. fpu_test: 36 million instructions (its
+/// threads spin with XMM registers and MXCSR held, preempted, then
+/// compared), about 106 s in the kernel interpreted under TCG against
+/// about 2 s translated: at the 120 s budget alone, past it beside other
+/// VMs.
+const ARM64_X64_JIT_ONLY: &[&str] = &["fpu_test"];
 
 /// The x64 twins also run with `x64jit=diff` (`arm_x64_diff_<name>`):
 /// blocks unchained, each run by the interpreter on a shadow first and
@@ -6979,7 +6989,10 @@ const X64_ON_ARM64_SYSTEM_DIR: &str = "Windows/SysX8664";
 /// diff twin `arm_x64_diff_<name>`.
 fn x64_twin_base(name: &str) -> Option<&'static str> {
     if let Some(base) = name.strip_prefix("arm_x64_interp_") {
-        return ARM64_X64_TWINS.iter().copied().find(|t| *t == base);
+        return ARM64_X64_TWINS
+            .iter()
+            .copied()
+            .find(|t| *t == base && !ARM64_X64_JIT_ONLY.contains(t));
     }
     if let Some(base) = name.strip_prefix("arm_x64_diff_") {
         return ARM64_X64_DIFF_TWINS.iter().copied().find(|t| *t == base);
@@ -7050,10 +7063,13 @@ fn scenarios() -> &'static [Scenario] {
                 expect.push(Box::leak(format!("x64emu: {program}.exe (pid ").into_boxed_str()));
             }
             // The interpreter alone (`x64jit=off`).
-            let name: &'static str = Box::leak(format!("arm_x64_interp_{twin}").into_boxed_str());
-            let cmdline: &'static str =
-                Box::leak(format!("{} x64jit=off", base.cmdline).into_boxed_str());
-            all.push(Scenario { name, cmdline, expect: Vec::leak(expect.clone()), ..*base });
+            if !ARM64_X64_JIT_ONLY.contains(twin) {
+                let name: &'static str =
+                    Box::leak(format!("arm_x64_interp_{twin}").into_boxed_str());
+                let cmdline: &'static str =
+                    Box::leak(format!("{} x64jit=off", base.cmdline).into_boxed_str());
+                all.push(Scenario { name, cmdline, expect: Vec::leak(expect.clone()), ..*base });
+            }
             // The default, translated: the JIT's line for each program too.
             for program in run_programs(base.cmdline) {
                 expect.push(Box::leak(format!("x64jit: {program}.exe (pid ").into_boxed_str()));

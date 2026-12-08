@@ -20,7 +20,9 @@
 
 use x64emu::decode::{self, Insn, Map, Mem, Seg};
 
-use crate::a64::{self, Asm, AtomicOp, Cond, Full, R, Shift, Size, VArith, VLogic, W, XZR};
+use crate::a64::{
+    self, Asm, AtomicOp, Cond, FArith, FCmp, Fp, Full, R, Shift, Size, VArith, VLogic, W, XZR,
+};
 use crate::regs::{
     self, AF_SRC, BUDGET, OTHER, PF_SRC, RIP, SCRATCH, T0, T1, T2, T3, T4, TABLE, TEB, exit, gpr,
 };
@@ -47,11 +49,22 @@ pub struct Options {
     pub lse: bool,
     /// How guest loads and stores are made (`Order`).
     pub order: Order,
+    /// SSE's floating point on the processor's arithmetic (`regs::fp`;
+    /// else the interpreter's): the kernel's probe found FPCR.FZ and
+    /// FPSR behaving as the Arm ARM says.
+    pub fp: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { flagm: true, max_insns: 64, chain: false, lse: true, order: Order::Rcsc }
+        Options {
+            flagm: true,
+            max_insns: 64,
+            chain: false,
+            lse: true,
+            order: Order::Rcsc,
+            fp: true,
+        }
     }
 }
 
@@ -1737,13 +1750,6 @@ impl Translator<'_> {
     /// floating-point arithmetic and conversions, MXCSR's business) is
     /// the interpreter's.
     fn sse(&mut self, insn: &Insn, next: u64) -> Tr0 {
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum Col {
-            None,
-            P66,
-            F3,
-            F2,
-        }
         // The mandatory prefix: F2/F3 (the last one) over 66 (the
         // interpreter's `column`).
         let col = match insn.rep {
@@ -1836,7 +1842,252 @@ impl Translator<'_> {
                 let b = self.v_operand(insn, next)?;
                 self.e(a64::varith(op, size, d, d, b))
             }
+            _ => self.sse_fp(insn, next, col),
+        }
+    }
+
+    // ---- SSE floating point ------------------------------------------------
+    //
+    // On the processor's arithmetic (`regs::fp`): each instruction computes
+    // into V17 (or a temporary), then FPSR is checked; anything but IXC
+    // there and it falls back to the interpreter (`fp_check`) before any
+    // of the guest's state is written.
+
+    fn sse_fp(&mut self, insn: &Insn, next: u64, col: Col) -> Tr0 {
+        if !self.opt.fp {
+            return Err(Unsupported);
+        }
+        let d = xmm(insn.reg());
+        let packed = matches!(col, Col::None | Col::P66);
+        let f = if matches!(col, Col::None | Col::F3) { Fp::S } else { Fp::D };
+        let bytes = if f == Fp::S { 4 } else { 8 };
+        match (insn.op, col) {
+            // SQRT, ADD, MUL, SUB, MIN, DIV, MAX: PS, PD, SS, SD.
+            (0x51 | 0x58 | 0x59 | 0x5c..=0x5f, _) => {
+                let b = self.fp_operand(insn, next, packed, bytes)?;
+                self.fp_begin()?;
+                let arith = |op| {
+                    if packed {
+                        a64::vfarith(op, f, VR, d, b)
+                    } else {
+                        a64::farith(op, f, VR, d, b)
+                    }
+                };
+                let cm = |op, n, m| {
+                    if packed { a64::vfcm(op, f, VR, n, m) } else { a64::fcm(op, f, VR, n, m) }
+                };
+                match insn.op {
+                    0x51 => {
+                        self.e(if packed { a64::vfsqrt(f, VR, b) } else { a64::fsqrt(f, VR, b) })?
+                    }
+                    0x58 => self.e(arith(FArith::Add))?,
+                    0x59 => self.e(arith(FArith::Mul))?,
+                    0x5c => self.e(arith(FArith::Sub))?,
+                    0x5e => self.e(arith(FArith::Div))?,
+                    // MIN: d < b ? d : b; MAX: d > b ? d : b (b where
+                    // they are equal, zeros of either sign included; a
+                    // NaN signals with GT and falls back).
+                    op => {
+                        self.e(if op == 0x5d { cm(FCmp::Gt, b, d) } else { cm(FCmp::Gt, d, b) })?;
+                        self.e(a64::bsl(VR, d, b))?;
+                    }
+                }
+                self.fp_check(None)?;
+                self.fp_result(packed, bytes, d)
+            }
+            // CMPPS/PD/SS/SD: EQ, LT, LE, UNORD, NEQ, NLT, NLE, ORD. EQ,
+            // NEQ, UNORD and ORD signal on an SNaN only (FCMEQ), the
+            // others on any NaN (FCMGT, FCMGE).
+            (0xc2, _) => {
+                let b = self.fp_operand(insn, next, packed, bytes)?;
+                let pred = insn.imm & 7;
+                let cm = |op, r, n, m| {
+                    if packed { a64::vfcm(op, f, r, n, m) } else { a64::fcm(op, f, r, n, m) }
+                };
+                self.fp_begin()?;
+                match pred & 3 {
+                    0 => self.e(cm(FCmp::Eq, VR, d, b))?,
+                    1 => self.e(cm(FCmp::Gt, VR, b, d))?,
+                    2 => self.e(cm(FCmp::Ge, VR, b, d))?,
+                    _ => {
+                        self.e(cm(FCmp::Eq, VR, d, d))?;
+                        self.e(cm(FCmp::Eq, VR2, b, b))?;
+                        self.e(a64::vlogic(VLogic::And, VR, VR, VR2))?;
+                    }
+                }
+                if matches!(pred, 3..=6) {
+                    self.e(a64::vnot(VR, VR))?;
+                }
+                self.fp_check(None)?;
+                self.fp_result(packed, bytes, d)
+            }
+            // UCOMISS/UCOMISD, COMISS/COMISD: ZF, PF, CF (unordered 111,
+            // less 001, equal 100, greater 000), OF, SF and AF cleared.
+            // FCMP signals on an SNaN, FCMPE on any NaN, as UCOMIS and
+            // COMIS. FCMP writes NZCV before the check: the fallback puts
+            // the guest's back.
+            (0x2e | 0x2f, Col::None | Col::P66) => {
+                let b = self.fp_operand(insn, next, false, bytes)?;
+                self.e(a64::mrs_nzcv(T1))?;
+                self.fp_begin()?;
+                self.e(a64::fcmp(f, d, b, insn.op == 0x2f))?;
+                self.fp_check(Some(T1))?;
+                // CF: less or unordered (LT); ZF: equal or unordered.
+                self.e(a64::cset(W::X64, T2, Cond::Lt))?;
+                self.e(a64::cset(W::X64, T3, Cond::Eq))?;
+                self.e(a64::csinc(W::X64, T3, T3, XZR, Cond::Vc))?;
+                // PF from an odd byte (1) when ordered, an even one (0)
+                // when not; AF 0.
+                self.e(a64::cset(W::X64, PF_SRC, Cond::Vc))?;
+                self.e(a64::mov_reg(W::X64, AF_SRC, PF_SRC))?;
+                self.e(a64::lsl_imm(W::X64, T2, T2, 29))?;
+                self.e(a64::orr_shifted(W::X64, T2, T2, T3, Shift::Lsl, 30))?;
+                self.e(a64::msr_nzcv(T2))?;
+                self.inv = false;
+                Ok(())
+            }
+            // CVTSI2SS/SD xmm, r/m32/64.
+            (0x2a, Col::F3 | Col::F2) => {
+                let size = if insn.rex_w() { 8 } else { 4 };
+                let src = match self.rm(insn, next)? {
+                    Loc::Reg(r) => gpr(r),
+                    Loc::Mem => {
+                        self.load(size, T1, T0)?;
+                        T1
+                    }
+                };
+                self.fp_begin()?;
+                self.e(a64::scvtf(width(size), f, VR, src))?;
+                self.fp_check(None)?;
+                self.fp_result(false, bytes, d)
+            }
+            // CVTTSS2SI/CVTSS2SI, CVTTSD2SI/CVTSD2SI r32/64, xmm/m: out of
+            // range or a NaN is x86's integer indefinite with IE, which
+            // FCVTZS's saturation (IOC) leaves to the interpreter.
+            (0x2c | 0x2d, Col::F3 | Col::F2) => {
+                let b = self.fp_operand(insn, next, false, bytes)?;
+                let size = if insn.rex_w() { 8 } else { 4 };
+                self.fp_begin()?;
+                let src = if insn.op == 0x2d {
+                    // MXCSR's rounding: to an integral value first (IXC
+                    // if inexact), then exact.
+                    self.e(a64::frintx(f, VR, b))?;
+                    VR
+                } else {
+                    b
+                };
+                self.e(a64::fcvtzs(width(size), f, T1, src))?;
+                self.fp_check(None)?;
+                self.e(a64::mov_reg(width(size), gpr(insn.reg()), T1))
+            }
+            // CVTPS2PD (m64), CVTPD2PS (the upper half zeroed), CVTSS2SD,
+            // CVTSD2SS.
+            (0x5a, _) => {
+                let (b, to) = match col {
+                    Col::None => (self.fp_operand(insn, next, false, 8)?, Fp::D),
+                    Col::P66 => (self.fp_operand(insn, next, true, 16)?, Fp::S),
+                    Col::F3 => (self.fp_operand(insn, next, false, 4)?, Fp::D),
+                    Col::F2 => (self.fp_operand(insn, next, false, 8)?, Fp::S),
+                };
+                self.fp_begin()?;
+                self.e(match col {
+                    Col::None => a64::fcvtl(VR, b),
+                    Col::P66 => a64::fcvtn(VR, b),
+                    _ => a64::fcvt(to, f, VR, b),
+                })?;
+                self.fp_check(None)?;
+                self.fp_result(packed, if to == Fp::S { 4 } else { 8 }, d)
+            }
+            // CVTDQ2PS, CVTPS2DQ, CVTTPS2DQ.
+            (0x5b, Col::None | Col::P66 | Col::F3) => {
+                let b = self.fp_operand(insn, next, true, 16)?;
+                self.fp_begin()?;
+                match col {
+                    Col::None => self.e(a64::vscvtf(Fp::S, VR, b))?,
+                    Col::P66 => {
+                        self.e(a64::vfrintx(Fp::S, VR, b))?;
+                        self.e(a64::vfcvtzs(Fp::S, VR, VR))?;
+                    }
+                    _ => self.e(a64::vfcvtzs(Fp::S, VR, b))?,
+                }
+                self.fp_check(None)?;
+                self.fp_result(true, 16, d)
+            }
+            // CVTDQ2PD (m64; exact: nothing to check).
+            (0xe6, Col::F3) => {
+                let b = self.fp_operand(insn, next, false, 8)?;
+                self.e(a64::sxtl(VR, b))?;
+                self.e(a64::vscvtf(Fp::D, VR, VR))?;
+                self.fp_result(true, 16, d)
+            }
+            // CVTTPD2DQ, CVTPD2DQ: the upper half zeroed; a lane out of
+            // int32's range saturates in SQXTN (QC: the interpreter's).
+            (0xe6, Col::P66 | Col::F2) => {
+                let b = self.fp_operand(insn, next, true, 16)?;
+                self.fp_begin()?;
+                if col == Col::F2 {
+                    self.e(a64::vfrintx(Fp::D, VR, b))?;
+                    self.e(a64::vfcvtzs(Fp::D, VR, VR))?;
+                } else {
+                    self.e(a64::vfcvtzs(Fp::D, VR, b))?;
+                }
+                self.e(a64::sqxtn(VR, VR))?;
+                self.fp_check(None)?;
+                self.fp_result(true, 16, d)
+            }
             _ => Err(Unsupported),
+        }
+    }
+
+    /// A floating-point source operand: the r/m register, or memory in
+    /// V16 (`packed`: 16 bytes, aligned; else `bytes`, the rest zeroed).
+    fn fp_operand(
+        &mut self,
+        insn: &Insn,
+        next: u64,
+        packed: bool,
+        bytes: u8,
+    ) -> Result<R, Unsupported> {
+        if insn.mem.is_none() {
+            return Ok(xmm(insn.rm()));
+        }
+        if packed {
+            return self.v_operand(insn, next);
+        }
+        self.v_load_low(insn, next, bytes, VT)?;
+        Ok(VT)
+    }
+
+    /// FPSR before the instruction, in x17 (what a fallback restores).
+    fn fp_begin(&mut self) -> Tr0 {
+        self.e(a64::mrs_fpsr(SCRATCH))
+    }
+
+    /// Falls back unless FPSR holds nothing but IXC (`regs::fp`): FPSR
+    /// (and NZCV from `nzcv`, if the instruction wrote it) as before,
+    /// then the `FALLBACK` exit, whose point is this instruction's. No
+    /// guest state has changed by then.
+    fn fp_check(&mut self, nzcv: Option<R>) -> Tr0 {
+        let mask = a64::logical_imm(W::X64, regs::fp::FALLS_BACK).ok_or(Unsupported)?;
+        self.e(a64::mrs_fpsr(RIP))?;
+        self.e(a64::and_imm(W::X64, RIP, RIP, mask))?;
+        // Past the fallback: its words and the svc.
+        let skip = if nzcv.is_some() { 4 } else { 3 };
+        self.e(a64::cbz(W::X64, RIP, skip))?;
+        if let Some(r) = nzcv {
+            self.e(a64::msr_nzcv(r))?;
+        }
+        self.e(a64::msr_fpsr(SCRATCH))?;
+        self.e(a64::svc(exit::FALLBACK))
+    }
+
+    /// The result in V17 written to `d`: whole (`packed`), or its low
+    /// `bytes` with the rest of `d` kept.
+    fn fp_result(&mut self, packed: bool, bytes: u8, d: R) -> Tr0 {
+        if packed {
+            self.e(a64::vlogic(VLogic::Orr, d, VR, VR))
+        } else {
+            self.e(a64::ins_low(u32::from(bytes), d, VR))
         }
     }
 
@@ -2004,9 +2255,37 @@ impl Translator<'_> {
 fn is_sse(op: u8) -> bool {
     matches!(
         op,
-        0x10 | 0x11 | 0x28 | 0x29 | 0x54..=0x57 | 0x6e | 0x6f | 0x74..=0x76 | 0x7e | 0x7f
-            | 0xd4 | 0xd6 | 0xdb | 0xdf | 0xeb | 0xef | 0xf8..=0xfe
+        0x10 | 0x11
+            | 0x28..=0x2a
+            | 0x2c..=0x2f
+            | 0x51
+            | 0x54..=0x59
+            | 0x5a..=0x5f
+            | 0x6e
+            | 0x6f
+            | 0x74..=0x76
+            | 0x7e
+            | 0x7f
+            | 0xc2
+            | 0xd4
+            | 0xd6
+            | 0xdb
+            | 0xdf
+            | 0xe6
+            | 0xeb
+            | 0xef
+            | 0xf8..=0xfe
     )
+}
+
+/// An SSE instruction's mandatory prefix (its column in the opcode
+/// tables).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Col {
+    None,
+    P66,
+    F3,
+    F2,
 }
 
 /// XMM `n`'s register.
@@ -2016,6 +2295,10 @@ fn xmm(n: u8) -> R {
 
 /// The SSE scratch register (a memory operand of a lane operation).
 const VT: R = R(16);
+/// A floating-point instruction's result before its check, and a second
+/// temporary (CMP's ORD).
+const VR: R = R(17);
+const VR2: R = R(18);
 
 /// The lane size of an SSE integer opcode's low two bits (B, W, D, Q).
 fn lane(k: u8) -> Size {

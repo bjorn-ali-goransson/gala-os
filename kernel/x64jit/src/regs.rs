@@ -69,8 +69,79 @@ pub mod exit {
     /// The budget ran out (or was marked) at a block's entry: x16 that
     /// block's rip, nothing of it run, the budget as before it.
     pub const BUDGET: u16 = 0xf004;
+    /// A floating-point instruction whose result the processor's
+    /// arithmetic cannot give exactly as SSE's (a NaN, a denormal, an
+    /// exception flag other than PE: `fp`): the interpreter runs it from
+    /// the state at its start, which the `svc`'s point names (as for a
+    /// fault). Nothing of it was written; FPSR is as before it.
+    pub const FALLBACK: u16 = 0xf005;
     pub const FIRST: u16 = NEXT;
-    pub const LAST: u16 = BUDGET;
+    pub const LAST: u16 = FALLBACK;
+}
+
+/// SSE's floating point on the processor's (ARCHITECTURE "The x64 JIT
+/// on ARM64", "Floating point"): FPCR from MXCSR at each entry into
+/// translated code, FPSR's cumulative flags checked after each
+/// instruction, PE taken back into MXCSR at the exit.
+///
+/// The processor computes with FZ set (a denormal source is flushed with
+/// IDC, a result tiny before rounding is flushed with UFC), DN and AH
+/// clear, and the rounding of MXCSR.RC. Its result is SSE's exactly
+/// when FPSR shows nothing but IXC: no SNaN (IOC), no invalid operation,
+/// no division by zero, no overflow, no tiny result, no denormal source;
+/// a QNaN source propagates as SSE's does (the first source's when both
+/// are, its payload kept). Anything else is the interpreter's (exit
+/// `FALLBACK`), and so are DAZ, FTZ and every unmasked exception, which
+/// only change what happens in those cases. Only an unmasked PE (the
+/// one flag the processor's result is kept with) must stop every
+/// instruction: the kernel enters with IDC already set, so each one
+/// falls back.
+pub mod fp {
+    /// FPSR's cumulative exception bits.
+    pub const IOC: u64 = 1 << 0;
+    pub const DZC: u64 = 1 << 1;
+    pub const OFC: u64 = 1 << 2;
+    pub const UFC: u64 = 1 << 3;
+    pub const IXC: u64 = 1 << 4;
+    pub const IDC: u64 = 1 << 7;
+    /// FPSR.QC (SQXTN saturated).
+    pub const QC: u64 = 1 << 27;
+    /// FPCR.FZ and the RMode field's shift.
+    pub const FZ: u64 = 1 << 24;
+    pub const RMODE_SHIFT: u32 = 22;
+    /// MXCSR's PE and PM.
+    const MXCSR_PE: u32 = 1 << 5;
+    const MXCSR_PM: u32 = 1 << 12;
+
+    /// FPCR for translated code under `mxcsr`: FZ, and RC's rounding
+    /// (x86's nearest, down, up, toward zero are Arm's RN, RM, RP, RZ:
+    /// 0, 2, 1, 3).
+    pub const fn fpcr(mxcsr: u32) -> u64 {
+        let rmode = match (mxcsr >> 13) & 3 {
+            0 => 0,
+            1 => 2,
+            2 => 1,
+            _ => 3,
+        };
+        FZ | rmode << RMODE_SHIFT
+    }
+
+    /// FPSR at an entry: clear, or IDC when PE is unmasked (every
+    /// floating-point instruction then falls back: the interpreter
+    /// raises #XM where it is inexact).
+    pub const fn fpsr(mxcsr: u32) -> u64 {
+        if mxcsr & MXCSR_PM == 0 { IDC } else { 0 }
+    }
+
+    /// MXCSR after translated code that left `fpsr`: PE where an
+    /// instruction kept was inexact.
+    pub const fn mxcsr_after(mxcsr: u32, fpsr: u64) -> u32 {
+        if fpsr & IXC != 0 { mxcsr | MXCSR_PE } else { mxcsr }
+    }
+
+    /// The bits that make a floating-point instruction fall back (an AND
+    /// mask: every bit but IXC, as a logical immediate).
+    pub const FALLS_BACK: u64 = !IXC;
 }
 
 /// PSTATE's NZCV bits as MRS NZCV and SPSR hold them.
@@ -150,6 +221,22 @@ mod tests {
             let flipped = FlagState { nzcv: s.nzcv ^ C, ..s };
             assert_eq!(to_rflags(&flipped, true), f, "{f:#x} inverted");
         }
+    }
+
+    #[test]
+    fn floating_point_control() {
+        // RC to RMode, FZ always.
+        assert_eq!(fp::fpcr(0x1f80), fp::FZ);
+        assert_eq!(fp::fpcr(0x1f80 | 1 << 13), fp::FZ | 2 << 22);
+        assert_eq!(fp::fpcr(0x1f80 | 2 << 13), fp::FZ | 1 << 22);
+        assert_eq!(fp::fpcr(0x1f80 | 3 << 13 | 1 << 6 | 1 << 15), fp::FZ | 3 << 22);
+        // Unmasked PE: every instruction falls back.
+        assert_eq!(fp::fpsr(0x1f80), 0);
+        assert_eq!(fp::fpsr(0x0f80), fp::IDC);
+        assert_ne!(fp::fpsr(0x0f80) & fp::FALLS_BACK, 0);
+        assert_eq!(fp::mxcsr_after(0x1f80, fp::IXC), 0x1fa0);
+        assert_eq!(fp::mxcsr_after(0x1f80, 0), 0x1f80);
+        assert!(crate::a64::logical_imm(crate::a64::W::X64, fp::FALLS_BACK).is_some());
     }
 
     #[test]

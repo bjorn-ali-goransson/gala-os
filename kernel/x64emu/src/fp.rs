@@ -13,28 +13,28 @@
 //! what it was observed to do (tests/native.rs, the oracle).
 
 /// MXCSR's flags, DAZ and FZ (SDM Vol. 1 10.2.3).
-pub(crate) const IE: u32 = 1 << 0;
-pub(crate) const DE: u32 = 1 << 1;
-pub(crate) const ZE: u32 = 1 << 2;
-pub(crate) const OE: u32 = 1 << 3;
-pub(crate) const UE: u32 = 1 << 4;
-pub(crate) const PE: u32 = 1 << 5;
-pub(crate) const DAZ: u32 = 1 << 6;
-pub(crate) const FZ: u32 = 1 << 15;
+pub const IE: u32 = 1 << 0;
+pub const DE: u32 = 1 << 1;
+pub const ZE: u32 = 1 << 2;
+pub const OE: u32 = 1 << 3;
+pub const UE: u32 = 1 << 4;
+pub const PE: u32 = 1 << 5;
+pub const DAZ: u32 = 1 << 6;
+pub const FZ: u32 = 1 << 15;
 /// The exception masks start at bit 7, in the flags' order.
 const MASK_SHIFT: u32 = 7;
 
 /// A binary format: exponent and fraction widths.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Fmt {
+pub struct Fmt {
     e: u32,
     m: u32,
 }
 
 /// binary32 (single).
-pub(crate) const S: Fmt = Fmt { e: 8, m: 23 };
+pub const S: Fmt = Fmt { e: 8, m: 23 };
 /// binary64 (double).
-pub(crate) const D: Fmt = Fmt { e: 11, m: 52 };
+pub const D: Fmt = Fmt { e: 11, m: 52 };
 
 impl Fmt {
     fn bias(self) -> i32 {
@@ -47,7 +47,7 @@ impl Fmt {
         (1 << self.e) - 1
     }
     /// The width in bits (32 or 64).
-    pub(crate) fn bits(self) -> u32 {
+    pub fn bits(self) -> u32 {
         1 + self.e + self.m
     }
     fn sign_bit(self) -> u64 {
@@ -65,7 +65,7 @@ impl Fmt {
     fn quiet_bit(self) -> u64 {
         1 << (self.m - 1)
     }
-    pub(crate) fn is_nan(self, v: u64) -> bool {
+    pub fn is_nan(self, v: u64) -> bool {
         self.efield(v) == self.emax_field() && self.frac(v) != 0
     }
     fn is_snan(self, v: u64) -> bool {
@@ -90,7 +90,7 @@ impl Fmt {
         self.inf(sign) - 1
     }
     /// The QNaN floating-point indefinite: sign set, the quiet bit only.
-    pub(crate) fn indefinite(self) -> u64 {
+    pub fn indefinite(self) -> u64 {
         self.inf(true) | self.quiet_bit()
     }
     /// A finite nonzero value as (sign, exponent, significand): the value
@@ -106,13 +106,13 @@ impl Fmt {
 }
 
 /// The MXCSR an instruction runs under, and the flags it raised.
-pub(crate) struct Env {
+pub struct Env {
     pub mxcsr: u32,
     pub flags: u32,
 }
 
 impl Env {
-    pub(crate) fn new(mxcsr: u32) -> Self {
+    pub fn new(mxcsr: u32) -> Self {
         Env { mxcsr, flags: 0 }
     }
 
@@ -125,7 +125,7 @@ impl Env {
     }
 
     /// A flag it raised that is not masked: the instruction ends in #XM.
-    pub(crate) fn unmasked(&self) -> bool {
+    pub fn unmasked(&self) -> bool {
         self.flags & !(self.mxcsr >> MASK_SHIFT) & 0x3f != 0
     }
 
@@ -228,7 +228,7 @@ impl Env {
     // ---- the operations ---------------------------------------------------
 
     /// a + b (`sub`: a - b).
-    pub(crate) fn add(&mut self, f: Fmt, a: u64, b: u64, sub: bool) -> u64 {
+    pub fn add(&mut self, f: Fmt, a: u64, b: u64, sub: bool) -> u64 {
         let (a, b) = self.operands(f, a, b, false);
         if f.is_nan(a) || f.is_nan(b) {
             return self.nan2(f, a, b);
@@ -283,7 +283,7 @@ impl Env {
         self.round(f, s, e, u128::from(m), false)
     }
 
-    pub(crate) fn mul(&mut self, f: Fmt, a: u64, b: u64) -> u64 {
+    pub fn mul(&mut self, f: Fmt, a: u64, b: u64) -> u64 {
         let (a, b) = self.operands(f, a, b, false);
         if f.is_nan(a) || f.is_nan(b) {
             return self.nan2(f, a, b);
@@ -303,7 +303,7 @@ impl Env {
         self.round(f, sign, ea + eb, u128::from(ma) * u128::from(mb), false)
     }
 
-    pub(crate) fn div(&mut self, f: Fmt, a: u64, b: u64) -> u64 {
+    pub fn div(&mut self, f: Fmt, a: u64, b: u64) -> u64 {
         let (a, b) = self.operands(f, a, b, true);
         if f.is_nan(a) || f.is_nan(b) {
             return self.nan2(f, a, b);
@@ -340,7 +340,7 @@ impl Env {
         self.round(f, sign, exp, q, r != 0)
     }
 
-    pub(crate) fn sqrt(&mut self, f: Fmt, a: u64) -> u64 {
+    pub fn sqrt(&mut self, f: Fmt, a: u64) -> u64 {
         // DE only for the root of a positive denormal (not for an invalid
         // negative one).
         let a = self.daz(f, a);
@@ -373,7 +373,7 @@ impl Env {
 
     /// MINSS/MINPD (`max`: MAXSS...): the second operand when either is a
     /// NaN (IE for a QNaN too) or both are zeros.
-    pub(crate) fn minmax(&mut self, f: Fmt, a: u64, b: u64, max: bool) -> u64 {
+    pub fn minmax(&mut self, f: Fmt, a: u64, b: u64, max: bool) -> u64 {
         let (a, b) = self.operands(f, a, b, false);
         if f.is_nan(a) || f.is_nan(b) {
             self.flags |= IE;
@@ -389,7 +389,7 @@ impl Env {
 
     /// A comparison: `None` unordered. IE for an SNaN, and for a QNaN when
     /// `signaling`.
-    pub(crate) fn compare(
+    pub fn compare(
         &mut self,
         f: Fmt,
         a: u64,
@@ -413,14 +413,14 @@ impl Env {
     }
 
     /// A signed integer to the format.
-    pub(crate) fn int_to_float(&mut self, f: Fmt, v: i64) -> u64 {
+    pub fn int_to_float(&mut self, f: Fmt, v: i64) -> u64 {
         self.round(f, v < 0, 0, u128::from(v.unsigned_abs()), false)
     }
 
     /// To a signed integer of `bits` (32 or 64), rounded by MXCSR or
     /// truncated: the integer indefinite (the sign bit alone) with IE for
     /// a NaN, an infinity or what does not fit.
-    pub(crate) fn float_to_int(&mut self, f: Fmt, v: u64, bits: u32, truncate: bool) -> u64 {
+    pub fn float_to_int(&mut self, f: Fmt, v: u64, bits: u32, truncate: bool) -> u64 {
         let v = self.daz(f, v);
         let indefinite = 1u64 << (bits - 1);
         if f.is_nan(v) || f.is_inf(v) {
@@ -451,7 +451,7 @@ impl Env {
     }
 
     /// From one format to the other (CVTSS2SD, CVTSD2SS).
-    pub(crate) fn convert(&mut self, from: Fmt, to: Fmt, v: u64) -> u64 {
+    pub fn convert(&mut self, from: Fmt, to: Fmt, v: u64) -> u64 {
         let v = self.operand(from, v);
         let sign = from.sign(v);
         if from.is_nan(v) {

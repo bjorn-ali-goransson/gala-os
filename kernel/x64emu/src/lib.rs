@@ -22,7 +22,9 @@ pub mod cpuid;
 pub mod decode;
 pub mod exec;
 pub mod flags;
-mod fp;
+/// Public for the x64 JIT's tests, whose AArch64 simulator models the
+/// processor's floating point with it (kernel/x64jit/tests/sim).
+pub mod fp;
 mod sse;
 mod x87;
 

@@ -1091,18 +1091,21 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   (CFINV, or MRS/EOR/MSR without FEAT_FlagM) at every exit, so at a
   block boundary NZCV holds x86's flags (`x64jit::flags`,
   `to_rflags`/`from_rflags`, host-tested). XMM0-XMM15 are V0-V15 in
-  translated code (V16 its scratch): `jit::run` loads them from the
+  translated code (V16-V18 its scratch): `jit::run` loads them from the
   thread's `Cpu::xmm` before each call into translated code and saves
   them after (`gala_aarch64_xmm_in`/`_out`; the kernel is soft-float
-  and a context switch saves V0-V31 with the thread). MXCSR and x87
-  stay the interpreter's.
+  and a context switch saves V0-V31, FPCR and FPSR with the thread).
+  MXCSR is FPCR and FPSR around the call ("Floating point" below); x87
+  stays the interpreter's.
 - **Blocks** end at a branch, an instruction the translator leaves to
   the interpreter, a page end, or 64 instructions. An exit is `mov x16,
   #rip` and a private `svc`: 0xf000 NEXT (the next block, x16 its rip),
   0xf001 SYSCALL (x16 the rip after it), 0xf002 INTERP (x16 the
   instruction the interpreter runs), 0xf003 EXC (x16 the rip the
   exception reports, x17 its vector: INT3, UD2), 0xf004 BUDGET (x16
-  the block's rip, nothing of it run). NT's
+  the block's rip, nothing of it run), 0xf005 FALLBACK (a
+  floating-point instruction the processor could not do exactly:
+  below; handled as a fault, its start found through the points). NT's
   system call numbers are below 0x1000, and an `svc` from an ARM64
   program is never taken for one of these: the kernel knows an exit by
   its address, which is in the process's code cache.
@@ -1165,8 +1168,8 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   the SSE moves (MOVAPS/MOVUPS and the PD forms, MOVSS, MOVSD,
   MOVDQA/MOVDQU, MOVD/MOVQ both ways), ANDPS/ANDNPS/ORPS/XORPS (and
   PD), PAND/PANDN/POR/PXOR, PADD and PSUB of every lane size and
-  PCMPEQB/W/D on NEON, exact (no rounding, no MXCSR: the floating-point
-  arithmetic stays the interpreter's). A 16-byte operand that must be
+  PCMPEQB/W/D on NEON, exact; SSE's floating point ("Floating point"
+  below). A 16-byte operand that must be
   aligned (MOVAPS, MOVDQA, a lane operation's m128) is tested first:
   misaligned, the code loads from the address's low four bits (a
   fault in the null page), and the interpreter, running the
@@ -1195,6 +1198,43 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   reaches an instruction the translator can start a block at.
   Undefined flags come out as the interpreter's (`x64emu::flags`), so
   a program cannot tell the two apart.
+- **Floating point** (step 13; `x64jit::regs::fp`, `Options::fp`):
+  ADD/SUB/MUL/DIV/SQRT/MIN/MAX in their SS, SD, PS and PD forms,
+  CMPxx (every predicate, as lane masks), COMISS/UCOMISS/COMISD/UCOMISD
+  (EFLAGS composed from FCMPE/FCMP: ZF PF CF, OF SF AF clear),
+  CVTSS2SD/CVTSD2SS/CVTPS2PD/CVTPD2PS, CVTSI2SS/SD, CVT(T)SS2SI and
+  CVT(T)SD2SI (32 and 64 bits), CVTDQ2PS/CVT(T)PS2DQ,
+  CVT(T)PD2DQ/CVTDQ2PD, bit-exact with the interpreter's soft float
+  (`x64emu::fp`). Translated code runs ARM's floating point with FPCR
+  = FZ and MXCSR.RC's rounding (DN, AH, FIZ clear), set with FPSR at
+  each call (`jit::fp_in`), and every floating-point instruction is
+  followed by a check of FPSR's cumulative bits: anything but IXC
+  (`regs::fp::FALLS_BACK`) puts FPSR back as before it (and NZCV, for
+  a compare) and leaves by FALLBACK, and the interpreter runs that
+  instruction. The processor's result is then SSE's exactly: a denormal
+  source (IDC, under FZ), a result tiny before rounding (UFC, flushed by
+  FZ), an SNaN or invalid operation (IOC), a division by zero (DZC),
+  an overflow (OFC), a saturated narrowing (QC) all fall back, and
+  what is left is one IEEE rounding in the same mode, with a QNaN
+  source propagated as x86's (the first source's, payload kept); the
+  integer indefinite of a conversion is the fallback's (IOC). DAZ, FTZ
+  and the exception masks only change what happens in those cases, so
+  the fast path ignores them, except an unmasked PE: the call then
+  enters with FPSR.IDC set, so every floating-point instruction falls
+  back and the interpreter raises #XM where it is inexact. MXCSR.PE is
+  FPSR.IXC merged back after the call (`regs::fp::mxcsr_after`). MIN
+  and MAX are FCMGT and BSL (x86's second-operand rule for NaNs and
+  equal zeros; FCMGT raises IOC on any NaN, which falls back); a
+  conversion to an integer is FRINTX (the rounding, IXC) then FCVTZS
+  (the truncating forms FCVTZS alone; IOC where x86 gives the
+  indefinite). The first call of a boot also probes the processor's
+  floating point (`fp_probe`: FZ's flushing of a denormal source with
+  IDC and of a tiny result with UFC, a QNaN pair's propagation, RMode's
+  rounding toward minus infinity); a processor that differs keeps it
+  all in the interpreter (`Options::fp` off), said on the probe's line.
+  Left to the interpreter: RCPPS/RSQRTPS and their SS forms (x86's
+  approximations are not Arm's), HADD/ADDSUB, ROUNDxx, DPPS, the
+  unpacks and shuffles of floats, MOVMSKPS/PD.
 - **Memory ordering** (`translate::Order`): x86's total store order
   is kept by the accesses themselves. Every guest load is LDAPR (FEAT_LRCPC:
   later loads and stores wait for it; it may be made before an earlier
@@ -1372,7 +1412,7 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   at (`jit::block_rip`), not the code cache's address (a chain blocks
   further on is not named: the tick takes no lock).
 - **Limits** (each a later step of ROADMAP XT step 2 unless named):
-  no SSE or x87 translation; a guest access to a non-canonical address
+  no x87 translation; a guest access to a non-canonical address
   faults as a #PF (an EL0 translation or permission fault), where x86
   raises #GP, except that a translated load from the lookup table's 32
   KiB at `TABLE_VA` (non-canonical for x86) reads it (a named limit of
@@ -1380,6 +1420,15 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   written through another mapping of the same frames runs its old
   translation until NtFlushInstructionCache; a page written
   `HOT_WRITES` times is interpreted until its mapping changes.
+
+- **A new x64 thread's floating point** is x86-64's reset state (FCW
+  0x37f, MXCSR 0x1f80, the registers zero), carried in the aarch64
+  state as any x64 thread's is (`nt::thread::default_fx` per
+  `abi::Guest`, restored at its first entry and the state a suspended
+  thread reports before it runs); an all-zero aarch64 state would read
+  as MXCSR 0, every exception unmasked (`fpu_test`'s check of a thread
+  made by NtCreateThread with a CONTEXT whose floating-point part must
+  be ignored).
 
 - **Built so far**: the crate `kernel/x64jit` (`no_std`,
   `forbid(unsafe_code)`, no allocation; it emits into a caller's `&mut
@@ -1416,6 +1465,13 @@ included), half of them chained (a harness that links, fills the
 table and marks the budget at random IRQs as the kernel does);
 `sse_forms`, the SSE moves and lane operations the same way (XMM
 registers compared, a store crossing into a read-only page);
+`fp_forms`, the floating-point forms from operands drawn among the
+edge cases (zeros, denormals, the smallest and largest normals,
+infinities, QNaNs and SNaNs with payloads, values near the integer
+limits and halfway between integers) under random MXCSR (RC, DAZ, FTZ,
+masks), MXCSR and #XM compared too, each run counted as fast, fallen
+back or faulted (the simulator's floating point, `tests/sim/fp.rs`, is
+the Arm ARM's FPCR/FPSR pseudocode over `x64emu::fp`'s IEEE core);
 `locked_forms`, the LOCKed forms, XCHG with memory and the fences
 from random registers and memory, aligned (each must be translated),
 unaligned, read-only and unmapped, with and without FEAT_LSE, LDAPR or

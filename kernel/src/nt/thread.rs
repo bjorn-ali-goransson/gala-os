@@ -1019,6 +1019,9 @@ fn thread_entry(id: usize) {
         platform::xrstor(&p.fx);
         enter_user(guest, &p.regs);
     }
+    // Its start: the reset floating-point state, whatever the CONTEXT it
+    // was created with says (NtCreateThread ignores its FP part).
+    platform::xrstor(&default_fx(guest));
     enter_user(guest, &regs)
 }
 
@@ -1729,7 +1732,7 @@ pub fn parked_state(object: &ObjectRef) -> Result<Parked, NtStatus> {
             let mut parked = t.parked.lock();
             let p = parked.get_or_insert_with(|| Parked {
                 regs: t.start,
-                fx: default_fx(),
+                fx: default_fx(t.process.guest),
                 changed: false,
                 compat: false,
             });
@@ -1742,7 +1745,12 @@ pub fn parked_state(object: &ObjectRef) -> Result<Parked, NtStatus> {
             // In a system call: the 64-bit code that made it, as it will
             // return (the result register 0, as `syscalls::caller_regs`).
             regs.set_syscall_result(0);
-            return Ok(Parked { regs, fx: default_fx(), changed: false, compat: false });
+            return Ok(Parked {
+                regs,
+                fx: default_fx(t.process.guest),
+                changed: false,
+                compat: false,
+            });
         }
         platform::sleep_ms(1);
     }
@@ -1942,9 +1950,19 @@ pub fn dump() {
     }
 }
 
-/// The floating-point state after reset (FCW 0x37f, MXCSR 0x1f80).
-fn default_fx() -> platform::XState {
-    platform::XState::initial()
+/// The floating-point state a thread of `guest` starts with, as the
+/// platform holds it: the processor's reset state (FCW 0x37f, MXCSR
+/// 0x1f80 on x86-64), or for an x64 thread on the aarch64 kernel x86-64's
+/// carried in the platform's (an all-zero aarch64 state would read as
+/// MXCSR 0 and FCW 0: every exception unmasked).
+fn default_fx(guest: super::abi::Guest) -> platform::XState {
+    match guest {
+        super::abi::Guest::Native => platform::XState::initial(),
+        #[cfg(emulates_x64)]
+        super::abi::Guest::X64 => {
+            platform::x64::xstate_to_carrier(&platform::x64_guest::XState::initial())
+        }
+    }
 }
 
 /// Replaces the parked user state of a suspended thread (applied when it

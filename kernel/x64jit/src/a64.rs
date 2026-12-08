@@ -637,6 +637,143 @@ pub const fn fmov_from_v(bytes: u32, d: R, n: R) -> u32 {
     (if bytes == 8 { 0x9e66_0000 } else { 0x1e26_0000 }) | rn(n) | rd(d)
 }
 
+// ---- floating point (C4.1.96: scalar; C4.1.95: Advanced SIMD) ---------
+
+/// A floating-point format: the scalar forms' `ftype`, the vector forms'
+/// `sz` (S: .4S lanes, D: .2D).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fp {
+    S = 0,
+    D = 1,
+}
+/// The two-source arithmetic (the scalar forms' opcode field).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FArith {
+    Mul = 0,
+    Div = 1,
+    Add = 2,
+    Sub = 3,
+}
+/// FMUL/FDIV/FADD/FSUB Sd, Sn, Sm (or D): the rest of Vd zeroed.
+pub const fn farith(op: FArith, f: Fp, d: R, n: R, m: R) -> u32 {
+    0x1e20_0800 | (f as u32) << 22 | rm(m) | (op as u32) << 12 | rn(n) | rd(d)
+}
+/// FMUL/FDIV/FADD/FSUB Vd.T, Vn.T, Vm.T (4S or 2D).
+pub const fn vfarith(op: FArith, f: Fp, d: R, n: R, m: R) -> u32 {
+    let base = match op {
+        FArith::Add => 0x4e20_d400,
+        FArith::Sub => 0x4ea0_d400,
+        FArith::Mul => 0x6e20_dc00,
+        FArith::Div => 0x6e20_fc00,
+    };
+    base | (f as u32) << 22 | rm(m) | rn(n) | rd(d)
+}
+/// The lane compares: all ones where Vn = Vm, Vn >= Vm, Vn > Vm. EQ
+/// signals (IOC) on an SNaN only, GE and GT on any NaN.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FCmp {
+    Eq,
+    Ge,
+    Gt,
+}
+/// FCMEQ/FCMGE/FCMGT Sd, Sn, Sm (or D; scalar: the rest of Vd zeroed).
+pub const fn fcm(op: FCmp, f: Fp, d: R, n: R, m: R) -> u32 {
+    let base = match op {
+        FCmp::Eq => 0x5e20_e400,
+        FCmp::Ge => 0x7e20_e400,
+        FCmp::Gt => 0x7ea0_e400,
+    };
+    base | (f as u32) << 22 | rm(m) | rn(n) | rd(d)
+}
+/// FCMEQ/FCMGE/FCMGT Vd.T, Vn.T, Vm.T (4S or 2D).
+pub const fn vfcm(op: FCmp, f: Fp, d: R, n: R, m: R) -> u32 {
+    fcm(op, f, d, n, m) & !(1 << 28) | 1 << 30
+}
+/// FSQRT Sd, Sn (or D).
+pub const fn fsqrt(f: Fp, d: R, n: R) -> u32 {
+    0x1e21_c000 | (f as u32) << 22 | rn(n) | rd(d)
+}
+/// FSQRT Vd.T, Vn.T.
+pub const fn vfsqrt(f: Fp, d: R, n: R) -> u32 {
+    0x6ea1_f800 | (f as u32) << 22 | rn(n) | rd(d)
+}
+/// FRINTX Sd, Sn (or D): to an integral value in FPCR's rounding mode,
+/// IXC when that is inexact.
+pub const fn frintx(f: Fp, d: R, n: R) -> u32 {
+    0x1e27_4000 | (f as u32) << 22 | rn(n) | rd(d)
+}
+/// FRINTX Vd.T, Vn.T.
+pub const fn vfrintx(f: Fp, d: R, n: R) -> u32 {
+    0x6e21_9800 | (f as u32) << 22 | rn(n) | rd(d)
+}
+/// FCVT between single and double: `to` from `from` (the other one).
+pub const fn fcvt(to: Fp, from: Fp, d: R, n: R) -> u32 {
+    0x1e20_4000 | (from as u32) << 22 | (0b100 | to as u32) << 15 | rn(n) | rd(d)
+}
+/// FCVTL Vd.2D, Vn.2S: the low two singles widened.
+pub const fn fcvtl(d: R, n: R) -> u32 {
+    0x0e61_7800 | rn(n) | rd(d)
+}
+/// FCVTN Vd.2S, Vn.2D: two doubles narrowed into the low half, the upper
+/// half zeroed.
+pub const fn fcvtn(d: R, n: R) -> u32 {
+    0x0e61_6800 | rn(n) | rd(d)
+}
+/// FCMP/FCMPE Sn, Sm (or D): NZCV from the comparison (unordered 0011,
+/// equal 0110, less 1000, greater 0010); FCMPE signals on any NaN, FCMP
+/// on an SNaN only.
+pub const fn fcmp(f: Fp, n: R, m: R, signaling: bool) -> u32 {
+    0x1e20_2000 | (f as u32) << 22 | rm(m) | rn(n) | if signaling { 0x10 } else { 0 }
+}
+/// SCVTF Sd/Dd, Wn/Xn: a signed integer converted in FPCR's rounding mode.
+pub const fn scvtf(w: W, f: Fp, d: R, n: R) -> u32 {
+    sf(w) | 0x1e22_0000 | (f as u32) << 22 | rn(n) | rd(d)
+}
+/// FCVTZS Wd/Xd, Sn/Dn: truncated, saturated with IOC out of range or
+/// for a NaN.
+pub const fn fcvtzs(w: W, f: Fp, d: R, n: R) -> u32 {
+    sf(w) | 0x1e38_0000 | (f as u32) << 22 | rn(n) | rd(d)
+}
+/// SCVTF Vd.T, Vn.T (4S or 2D).
+pub const fn vscvtf(f: Fp, d: R, n: R) -> u32 {
+    0x4e21_d800 | (f as u32) << 22 | rn(n) | rd(d)
+}
+/// FCVTZS Vd.T, Vn.T (4S or 2D).
+pub const fn vfcvtzs(f: Fp, d: R, n: R) -> u32 {
+    0x4ea1_b800 | (f as u32) << 22 | rn(n) | rd(d)
+}
+/// SQXTN Vd.2S, Vn.2D: saturated (FPSR.QC) into the low half, the upper
+/// half zeroed.
+pub const fn sqxtn(d: R, n: R) -> u32 {
+    0x0ea1_4800 | rn(n) | rd(d)
+}
+/// SXTL Vd.2D, Vn.2S (SSHLL #0): the low two words sign-extended.
+pub const fn sxtl(d: R, n: R) -> u32 {
+    0x0f20_a400 | rn(n) | rd(d)
+}
+/// MVN Vd.16B, Vn.16B.
+pub const fn vnot(d: R, n: R) -> u32 {
+    0x6e20_5800 | rn(n) | rd(d)
+}
+/// BSL Vd.16B, Vn.16B, Vm.16B: each bit Vn's where Vd's is set, else Vm's.
+pub const fn bsl(d: R, n: R, m: R) -> u32 {
+    0x6e60_1c00 | rm(m) | rn(n) | rd(d)
+}
+/// MRS Xt, FPSR / MSR FPSR, Xt (the cumulative exception bits, QC).
+pub const fn mrs_fpsr(t: R) -> u32 {
+    0xd53b_4420 | rd(t)
+}
+pub const fn msr_fpsr(t: R) -> u32 {
+    0xd51b_4420 | rd(t)
+}
+/// MRS Xt, FPCR / MSR FPCR, Xt.
+pub const fn mrs_fpcr(t: R) -> u32 {
+    0xd53b_4400 | rd(t)
+}
+pub const fn msr_fpcr(t: R) -> u32 {
+    0xd51b_4400 | rd(t)
+}
+
 // ---- branches, exceptions, system (C4.1.93) -----------------------------
 
 /// B to `words` instructions from here (signed, 26 bits).

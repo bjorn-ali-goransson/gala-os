@@ -131,14 +131,116 @@ fn probe(space: &SpaceLock) {
         w[0],
         w[16]
     );
+    FP.store(fp_probe(), Ordering::Relaxed);
     let opt = options();
     crate::info!(
         "x64jit: EL0 probe: the stub at {va:#x} returned by svc #{imm:#x} (x0 41 -> 42); FlagM {}; \
-         LSE {}; loads {}",
+         LSE {}; loads {}; SSE floating point {}",
         if opt.flagm { "yes" } else { "no (CFINV emulated)" },
         if opt.lse { "yes" } else { "no (LOCK interpreted)" },
-        if opt.order == Order::Rcpc { "LDAPR" } else { "LDAR (no FEAT_LRCPC)" }
+        if opt.order == Order::Rcpc { "LDAPR" } else { "LDAR (no FEAT_LRCPC)" },
+        if opt.fp { "translated" } else { "interpreted (the probe failed)" }
     );
+}
+
+/// The floating-point probe passed: SSE's floating point is translated
+/// (`Options::fp`).
+static FP: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" {
+    fn gala_aarch64_fp_probe(out: *mut u64);
+}
+
+core::arch::global_asm!(
+    r#"
+    .arch_extension fp
+    .arch_extension simd
+    .global gala_aarch64_fp_probe
+gala_aarch64_fp_probe:
+    // FPCR.FZ, round to nearest. A denormal source (2^-149) is flushed
+    // with IDC: 1.0 + it is 1.0 exactly.
+    movz x9, #0x100, lsl #16
+    msr fpcr, x9
+    msr fpsr, xzr
+    movz w9, #1
+    fmov s16, w9
+    fmov s17, #1.0
+    fadd s18, s17, s16
+    mrs x10, fpsr
+    fmov w11, s18
+    stp x10, x11, [x0]
+    // A result tiny before rounding (2^-126 * 0.5) is flushed with UFC.
+    msr fpsr, xzr
+    movz w9, #0x80, lsl #16
+    fmov s16, w9
+    fmov s17, #0.5
+    fmul s18, s16, s17
+    mrs x10, fpsr
+    fmov w11, s18
+    stp x10, x11, [x0, #16]
+    // Two QNaNs: the first, its payload kept, no flag.
+    msr fpsr, xzr
+    movz w9, #0x7fc0, lsl #16
+    movk w9, #1
+    fmov s16, w9
+    movz w9, #0xffc0, lsl #16
+    movk w9, #2
+    fmov s17, w9
+    fadd s18, s16, s17
+    mrs x10, fpsr
+    fmov w11, s18
+    stp x10, x11, [x0, #32]
+    // RMode: 1/3 toward minus infinity, inexact.
+    movz x9, #0x180, lsl #16
+    msr fpcr, x9
+    msr fpsr, xzr
+    fmov s16, #1.0
+    fmov s17, #3.0
+    fdiv s18, s16, s17
+    mrs x10, fpsr
+    fmov w11, s18
+    stp x10, x11, [x0, #48]
+    msr fpcr, xzr
+    msr fpsr, xzr
+    ret
+"#
+);
+
+/// What SSE's translation on the processor's arithmetic relies on
+/// (`x64jit::regs::fp`), checked once at EL1 at the first call: FZ
+/// flushes a denormal source with IDC and a result tiny before rounding
+/// with UFC, a pair of QNaNs gives the first, RMode rounds. If any does
+/// not hold, SSE's floating point stays the interpreter's (said, with
+/// what came back).
+fn fp_probe() -> bool {
+    let mut out = [0u64; 8];
+    // SAFETY: writes the 64 bytes of `out`; clobbers V16-V18, FPCR and
+    // FPSR, which are the thread's user state and scratch for an x64
+    // thread (`run` sets FPCR, FPSR and V0-V15 before each call into
+    // translated code); x9-x11 are caller-saved.
+    unsafe { gala_aarch64_fp_probe(out.as_mut_ptr()) };
+    use regs::fp::{IDC, IXC, UFC};
+    // (the FPSR bits that must be set, those that must be clear, the
+    // result): what the translation's check needs, no more (whether a
+    // flush also sets IXC does not matter: it falls back either way).
+    const ALL: u64 = 0x9f;
+    let want = [
+        (IDC, ALL & !IDC & !IXC, 0x3f80_0000),
+        (UFC, 0, 0),
+        (0, ALL, 0x7fc0_0001),
+        (IXC, ALL & !IXC, 0x3eaa_aaaa),
+    ];
+    let ok = want.iter().enumerate().all(|(k, &(set, clear, value))| {
+        out[2 * k] & set == set && out[2 * k] & clear == 0 && out[2 * k + 1] as u32 == value
+    });
+    if !ok {
+        crate::warn!(
+            "x64jit: the floating-point probe came back with (FPSR, result) {:#x?}, not {want:#x?}: \
+             SSE's floating point is left to the interpreter",
+            [(out[0], out[1]), (out[2], out[3]), (out[4], out[5]), (out[6], out[7])]
+        );
+    }
+    ok
 }
 
 /// What the processor offers: FEAT_FlagM (ID_AA64ISAR0_EL1.TS: CFINV),
@@ -151,7 +253,8 @@ fn options() -> Options {
     let lse = (isar0 >> 20) & 0xf >= 2;
     let order = if (isar1 >> 20) & 0xf != 0 { Order::Rcpc } else { Order::Rcsc };
     // Chained except under `x64jit=diff`, which compares block by block.
-    Options { flagm, max_insns: MAX_INSNS as u32, chain: !diffing(), lse, order }
+    let fp = FP.load(Ordering::Relaxed);
+    Options { flagm, max_insns: MAX_INSNS as u32, chain: !diffing(), lse, order, fp }
 }
 
 // ---- the code cache --------------------------------------------------------
@@ -1155,6 +1258,33 @@ fn xmm_out(xmm: &mut [u128; 16]) {
     unsafe { gala_aarch64_xmm_out(xmm.as_mut_ptr()) }
 }
 
+/// FPCR and FPSR for translated code under `mxcsr` (`regs::fp`).
+fn fp_in(mxcsr: u32) {
+    let (fpcr, fpsr) = (regs::fp::fpcr(mxcsr), regs::fp::fpsr(mxcsr));
+    // SAFETY: FPCR (S3_3_C4_C4_0) and FPSR (S3_3_C4_C4_1) are this
+    // thread's user floating-point state, which the context switch saves
+    // and restores with V0-V31; the soft-float kernel depends on neither.
+    unsafe {
+        core::arch::asm!(
+            "msr s3_3_c4_c4_0, {0}",
+            "msr s3_3_c4_c4_1, {1}",
+            in(reg) fpcr,
+            in(reg) fpsr,
+            options(nomem, nostack, preserves_flags)
+        )
+    };
+}
+
+/// FPSR after translated code.
+fn fpsr() -> u64 {
+    let v: u64;
+    // SAFETY: reads FPSR (S3_3_C4_C4_1), nothing else.
+    unsafe {
+        core::arch::asm!("mrs {0}, s3_3_c4_c4_1", out(reg) v, options(nomem, nostack, preserves_flags))
+    };
+    v
+}
+
 /// The frame that enters a block at `va` with the thread's state, the
 /// lookup table and `budget` guest instructions for the chain.
 fn enter_frame(cpu: &Cpu, va: u64, budget: u64) -> TrapFrame {
@@ -1258,18 +1388,25 @@ pub fn run(
         let mut frame = enter_frame(cpu, va, given);
         super::x64::running_block(cpu.rip);
         // XMM i is V i in translated code (`x64jit::translate`'s SSE):
-        // loaded before, saved after. Nothing between uses V0-V15 (the
-        // kernel is soft-float; a context switch saves and restores
+        // loaded before, saved after, and FPCR/FPSR from MXCSR, whose PE
+        // takes FPSR.IXC after (`regs::fp`). Nothing between uses them
+        // (the kernel is soft-float; a context switch saves and restores
         // them with the thread).
         xmm_in(&cpu.xmm);
+        fp_in(cpu.mxcsr);
         call(&mut frame);
+        cpu.mxcsr = regs::fp::mxcsr_after(cpu.mxcsr, fpsr());
         xmm_out(&mut cpu.xmm);
         work.entries += 1;
         let ec = u64::from(frame.vector());
         // An exit's `svc` (the return address is after it), a fault's
         // instruction.
         let pc = if ec == EC_SVC64 { frame.ip().wrapping_sub(4) } else { frame.ip() };
-        let out = space.lock().jit_left(parity, pc, ec == EC_DATA_ABORT_LOWER);
+        // A floating-point instruction the processor's arithmetic left
+        // to the interpreter: as a fault, at the instruction its `svc`
+        // is in, nothing of it done.
+        let fallback = ec == EC_SVC64 && (frame.error_code() & 0xffff) as u16 == exit::FALLBACK;
+        let out = space.lock().jit_left(parity, pc, ec == EC_DATA_ABORT_LOWER || fallback);
         let rip = out.as_ref().map_or(cpu.rip, |o| o.rip);
         let w = frame.user_regs().to_words();
         let mut rest = w[regs::BUDGET.0 as usize];
@@ -1294,7 +1431,7 @@ pub fn run(
             }
         };
         match ec {
-            EC_SVC64 => {
+            EC_SVC64 if !fallback => {
                 let imm = (frame.error_code() & 0xffff) as u16;
                 leave_frame(cpu, &frame, false);
                 cpu.rip = w[regs::RIP.0 as usize];
@@ -1348,11 +1485,16 @@ pub fn run(
                     }
                 }
             }
-            EC_DATA_ABORT_LOWER => {
+            EC_DATA_ABORT_LOWER | EC_SVC64 => {
                 let Some((at, point, before, insns)) =
                     out.and_then(|o| o.at.map(|(at, p, before)| (at, p, before, o.insns)))
                 else {
-                    return Some(broken(cpu, &frame, rip, "a data abort outside its block"));
+                    let what = if fallback {
+                        "a floating-point fallback outside its block"
+                    } else {
+                        "a data abort outside its block"
+                    };
+                    return Some(broken(cpu, &frame, rip, what));
                 };
                 // Its memory accesses come first: x0-x15 and the flags
                 // are the instruction's starting state. Its block took
@@ -1367,7 +1509,16 @@ pub fn run(
                 let dfsc = iss & 0x3f;
                 let write = iss & ISS_WNR != 0;
                 let far = frame.fault_address();
-                if dfsc == DFSC_ALIGNMENT {
+                if fallback {
+                    // Counted by opcode in the `x64jit:` line's "run most
+                    // in the interpreter".
+                    let mut bytes = [0u8; 15];
+                    let key = match space.lock().read(at, &mut bytes) {
+                        Ok(()) => insn_key(&bytes, 15),
+                        Err(_) => 0,
+                    };
+                    work.top.count(key, 1);
+                } else if dfsc == DFSC_ALIGNMENT {
                     // An unaligned ordered access or atomic.
                     work.unaligned += 1;
                 } else if write && is_permission_fault(dfsc) && space.lock().unguard_code(far) {
@@ -1439,6 +1590,7 @@ enum Diff {
     Xmm(usize),
     Rip,
     Flags,
+    Mxcsr,
     /// A byte the shadow stored: what memory holds (None: unreadable),
     /// what it stored.
     Store(u64, Option<u8>, u8),
@@ -1465,7 +1617,7 @@ impl Shadow {
     }
 
     /// The translated block's outcome (`cpu` after it, how it stopped)
-    /// against the shadow's: the exit, registers, rip, RFLAGS, and each
+    /// against the shadow's: the exit, registers, rip, RFLAGS, MXCSR, and each
     /// byte the shadow stored as memory now holds it.
     fn check(&self, space: &SpaceLock, cpu: &Cpu, exit: Exit, va: u64, work: &mut JitWork) {
         if self.log.full {
@@ -1483,6 +1635,8 @@ impl Shadow {
             Some(Diff::Rip)
         } else if cpu.rflags() != self.cpu.rflags() {
             Some(Diff::Flags)
+        } else if cpu.mxcsr != self.cpu.mxcsr {
+            Some(Diff::Mxcsr)
         } else {
             let mut s = space.lock();
             let bytes = &self.log.bytes;
@@ -1550,6 +1704,11 @@ impl Shadow {
                 cpu.rflags(),
                 self.cpu.rflags()
             ),
+            Diff::Mxcsr => crate::warn!(
+                "x64jit: diverged at {rip:#x} in {name}: mxcsr translated {:#x}, interpreted {:#x}",
+                cpu.mxcsr,
+                self.cpu.mxcsr
+            ),
             Diff::Store(addr, got, want) => crate::warn!(
                 "x64jit: diverged at {rip:#x} in {name}: the byte at {addr:#x} holds {got:x?} \
                  after the block, the interpreter stored {want:#x}"
@@ -1573,7 +1732,7 @@ impl core::fmt::Display for Regs<'_> {
         for (r, v) in self.0.gpr.iter().enumerate() {
             write!(f, "r{r}={v:#x} ")?;
         }
-        write!(f, "rip={:#x} rflags={:#x}", self.0.rip, self.0.rflags())
+        write!(f, "rip={:#x} rflags={:#x} mxcsr={:#x}", self.0.rip, self.0.rflags(), self.0.mxcsr)
     }
 }
 

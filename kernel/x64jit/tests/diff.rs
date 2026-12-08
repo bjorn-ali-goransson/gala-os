@@ -172,6 +172,7 @@ struct State {
     rip: u64,
     rflags: u64,
     xmm: [u128; 16],
+    mxcsr: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,6 +182,8 @@ enum End {
 }
 
 const GS_BASE: u64 = 0x2000_0800;
+/// MXCSR's default (every exception masked, round to nearest).
+const MXCSR: u32 = 0x1f80;
 
 fn cpu_of(s: &State) -> Cpu {
     let mut cpu = Cpu { gs_base: GS_BASE, ..Cpu::default() };
@@ -188,11 +191,12 @@ fn cpu_of(s: &State) -> Cpu {
     cpu.rip = s.rip;
     cpu.set_rflags(s.rflags);
     cpu.xmm = s.xmm;
+    cpu.mxcsr = s.mxcsr;
     cpu
 }
 
 fn state_of(cpu: &Cpu) -> State {
-    State { gpr: cpu.gpr, rip: cpu.rip, rflags: cpu.rflags(), xmm: cpu.xmm }
+    State { gpr: cpu.gpr, rip: cpu.rip, rflags: cpu.rflags(), xmm: cpu.xmm, mxcsr: cpu.mxcsr }
 }
 
 /// The interpreter alone.
@@ -213,6 +217,9 @@ struct Counts {
     interpreted: u64,
     faults: u64,
     aligns: u64,
+    /// Floating-point instructions the processor's arithmetic left to the
+    /// interpreter (`exit::FALLBACK`).
+    fallbacks: u64,
     /// Chained: links made, table slots filled, BUDGET exits, IRQs.
     links: u64,
     fills: u64,
@@ -294,10 +301,12 @@ fn jit(
         sim.x[18] = GS_BASE;
         let f = regs::from_rflags(st.rflags);
         (sim.nzcv, sim.x[19], sim.x[20], sim.x[21]) = (f.nzcv, f.other, f.af_src, f.pf_src);
+        (sim.fpcr, sim.fpsr) = (regs::fp::fpcr(st.mxcsr), regs::fp::fpsr(st.mxcsr));
         sim.pc = HOST;
         let stop = sim.run(&block.words, HOST, guest, 100_000);
         st.gpr.copy_from_slice(&sim.x[..16]);
         st.xmm.copy_from_slice(&sim.v[..16]);
+        st.mxcsr = regs::fp::mxcsr_after(st.mxcsr, sim.fpsr);
         let flags = |inverted| {
             regs::to_rflags(
                 &FlagState {
@@ -345,15 +354,25 @@ fn jit(
                     End::Exit(Exit::Exception { vector: sim.x[17] as u8, error: 0, cr2: None }),
                 );
             }
-            // A data abort (an unaligned ordered access, a page fault):
-            // the interpreter runs the instruction from its starting
-            // state, and raises x86's fault if there is one.
-            Stop::Fault { pc, .. } | Stop::Align { pc, .. } => {
-                if matches!(stop, Stop::Align { .. }) {
-                    counts.aligns += 1;
-                } else {
-                    counts.faults += 1;
-                }
+            // A data abort (an unaligned ordered access, a page fault), a
+            // floating-point instruction's fallback: the interpreter runs
+            // the instruction from its starting state, and raises x86's
+            // fault if there is one.
+            Stop::Fault { .. } | Stop::Align { .. } | Stop::Svc(exit::FALLBACK) => {
+                let pc = match stop {
+                    Stop::Align { pc, .. } => {
+                        counts.aligns += 1;
+                        pc
+                    }
+                    Stop::Fault { pc, .. } => {
+                        counts.faults += 1;
+                        pc
+                    }
+                    _ => {
+                        counts.fallbacks += 1;
+                        sim.pc - 4
+                    }
+                };
                 let p = point(pc);
                 st.rip = s_rip(&cache, &st, p);
                 st.rflags = flags(p.inverted);
@@ -551,6 +570,7 @@ fn jit_chained(
         sim.x[27] = TABLE_VA;
         let given = (budget - retired).min(cap).max(64);
         sim.x[28] = given;
+        (sim.fpcr, sim.fpsr) = (regs::fp::fpcr(st.mxcsr), regs::fp::fpsr(st.mxcsr));
         sim.pc = HOST + (c.blocks[first].start + c.blocks[first].entry) as u64 * 4;
         let stop = loop {
             let mut mem = WithTable { guest, table: &c.table };
@@ -580,6 +600,7 @@ fn jit_chained(
         let ran = given - left;
         st.gpr.copy_from_slice(&sim.x[..16]);
         st.xmm.copy_from_slice(&sim.v[..16]);
+        st.mxcsr = regs::fp::mxcsr_after(st.mxcsr, sim.fpsr);
         let flags = |inverted| {
             regs::to_rflags(
                 &FlagState {
@@ -676,12 +697,21 @@ fn jit_chained(
                 );
             }
             // As in `jit`: the interpreter's.
-            Stop::Fault { pc, .. } | Stop::Align { pc, .. } => {
-                if matches!(stop, Stop::Align { .. }) {
-                    counts.aligns += 1;
-                } else {
-                    counts.faults += 1;
-                }
+            Stop::Fault { .. } | Stop::Align { .. } | Stop::Svc(exit::FALLBACK) => {
+                let pc = match stop {
+                    Stop::Align { pc, .. } => {
+                        counts.aligns += 1;
+                        pc
+                    }
+                    Stop::Fault { pc, .. } => {
+                        counts.faults += 1;
+                        pc
+                    }
+                    _ => {
+                        counts.fallbacks += 1;
+                        sim.pc - 4
+                    }
+                };
                 let (rip, p, not_run) = fault_point(pc);
                 retired += ran - not_run;
                 st.rip = rip;
@@ -1216,7 +1246,7 @@ fn native() {
             }
             gpr[4] = STACK + 0x1000;
             let rflags = rng.status();
-            let s = State { gpr, rip: CODE, rflags, xmm: rng.xmm() };
+            let s = State { gpr, rip: CODE, rflags, xmm: rng.xmm(), mxcsr: MXCSR };
             let (want, we) = interpret(&s, &mut guest.clone(), 100);
             let mut counts = Counts::default();
             let opt = Options {
@@ -1225,6 +1255,7 @@ fn native() {
                 chain: rng.below(2) == 0,
                 lse: rng.below(2) == 0,
                 order: order(&mut rng),
+                fp: true,
             };
             let (got, ge) = run_jit(&s, &mut guest.clone(), opt, 100, 0, &mut counts);
             assert_eq!(
@@ -1279,7 +1310,7 @@ const SECOND: &[u8] = &[
     0xbe, 0xbf, 0xc8, 0xcb, 0xaf, 0xa3, 0xab, 0xb1, 0xc1, 0xbc, 0xb3, 0xbb, 0xba, 0xbd, 0x18, 0x1e,
     0x0d, 0xa3, 0xba, 0xb0, 0xc0, 0xc7, 0xae, 0x10, 0x11, 0x28, 0x29, 0x54, 0x55, 0x56, 0x57, 0x6e,
     0x6f, 0x7e, 0x7f, 0xd4, 0xd6, 0xdb, 0xdf, 0xeb, 0xef, 0xf8, 0xfb, 0xfc, 0xfe, 0x74, 0x76, 0x58,
-    0x70,
+    0x70, 0x2a, 0x2c, 0x2d, 0x2e, 0x2f, 0x51, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0xc2, 0xe6,
 ];
 
 /// One of the two ways of making guest loads (`Order`).
@@ -1392,7 +1423,15 @@ fn random_programs() {
         if rng.below(8) == 0 {
             rflags |= DF;
         }
-        let s = State { gpr, rip: CODE, rflags, xmm: rng.xmm() };
+        let mut xmm = rng.xmm();
+        for x in xmm.iter_mut() {
+            if rng.below(2) == 0 {
+                let double = rng.below(2) == 0;
+                *x = special_xmm(&mut rng, double);
+            }
+        }
+        let mxcsr = if rng.below(4) == 0 { mxcsr(&mut rng) } else { MXCSR };
+        let s = State { gpr, rip: CODE, rflags, xmm, mxcsr };
         let mut g1 = guest.clone();
         let (want, we) = interpret(&s, &mut g1, 2000);
         let mut g2 = guest.clone();
@@ -1402,6 +1441,7 @@ fn random_programs() {
             chain: rng.below(2) == 0,
             lse: rng.below(4) != 0,
             order: order(&mut rng),
+            fp: rng.below(8) != 0,
         };
         let irq = if rng.below(4) == 0 { 1 + rng.below(200) } else { 0 };
         let (got, ge) = run_jit(&s, &mut g2, opt, 2000, irq, &mut counts);
@@ -1511,7 +1551,7 @@ fn chained_loops() {
         }
         gpr[7] = DATA + 0x100;
         gpr[4] = STACK + 0x1000;
-        let s = State { gpr, rip: CODE, rflags: rng.status(), xmm: rng.xmm() };
+        let s = State { gpr, rip: CODE, rflags: rng.status(), xmm: rng.xmm(), mxcsr: MXCSR };
         let mut g1 = guest.clone();
         let (want, we) = interpret(&s, &mut g1, 100_000);
         let mut g2 = guest.clone();
@@ -1521,6 +1561,7 @@ fn chained_loops() {
             chain: true,
             lse: true,
             order: order(&mut rng),
+            fp: true,
         };
         let cap = 64 + rng.below(400);
         let irq = if rng.below(2) == 0 { 1 + rng.below(300) } else { 0 };
@@ -1630,7 +1671,7 @@ fn locked_forms() {
             if (DATA..DATA + 0x4000).contains(&at) {
                 guest.poke(at, &data);
             }
-            let s = State { gpr, rip: CODE, rflags: rng.status(), xmm: rng.xmm() };
+            let s = State { gpr, rip: CODE, rflags: rng.status(), xmm: rng.xmm(), mxcsr: MXCSR };
             let mut g1 = guest.clone();
             let (want, we) = interpret(&s, &mut g1, 10);
             let mut g2 = guest.clone();
@@ -1720,7 +1761,7 @@ fn sse_forms() {
         ("pcmpeqb xmm1, xmm2", &[0x66, 0x0f, 0x74, 0xca]),
         ("pcmpeqw xmm1, xmm2", &[0x66, 0x0f, 0x75, 0xca]),
         ("pcmpeqd xmm1, [rdi]", &[0x66, 0x0f, 0x76, 0x0f]),
-        ("interpreted: addps xmm1, xmm2", &[0x0f, 0x58, 0xca]),
+        ("interpreted: rcpps xmm1, xmm2", &[0x0f, 0x53, 0xca]),
         ("interpreted: pshufd xmm1, xmm2, 0x1b", &[0x66, 0x0f, 0x70, 0xca, 0x1b]),
     ];
     let mut rng = Rng(0x55e0_f0a1_7e57_0012);
@@ -1751,7 +1792,7 @@ fn sse_forms() {
             if (DATA..DATA + 0x3ff0).contains(&at) {
                 guest.poke(at, &data);
             }
-            let s = State { gpr, rip: CODE, rflags: rng.status(), xmm: rng.xmm() };
+            let s = State { gpr, rip: CODE, rflags: rng.status(), xmm: rng.xmm(), mxcsr: MXCSR };
             let mut g1 = guest.clone();
             let (want, we) = interpret(&s, &mut g1, 10);
             let mut g2 = guest.clone();
@@ -1774,4 +1815,234 @@ fn sse_forms() {
         }
     }
     assert!(translated > forms.len() * 150, "{translated}");
+}
+
+/// A binary32 or binary64 value drawn towards the cases SSE and the
+/// processor's arithmetic decide differently: NaNs of both kinds and
+/// signs with payloads, denormals, infinities, zeros, ties, the edges of
+/// int32 and int64, the largest and smallest normals; else any bits.
+fn special(rng: &mut Rng, double: bool) -> u64 {
+    let (pick, sign) = (rng.below(24), rng.below(2) == 1);
+    let s = |v: u64| if sign { v | if double { 1 << 63 } else { 1 << 31 } } else { v };
+    let pay = rng.next() & if double { 0x7_ffff_ffff_ffff } else { 0x3f_ffff };
+    if double {
+        s(match pick {
+            0 => 0,
+            1 => 0x3ff0_0000_0000_0000,                           // 1
+            2 => 0x3ff8_0000_0000_0000,                           // 1.5
+            3 => 0x4004_0000_0000_0000,                           // 2.5
+            4 => 1 + rng.below(0xf_ffff_ffff_ffff),               // denormal
+            5 => 0x0010_0000_0000_0000 + rng.below(4),            // smallest normals
+            6 => 0x7fef_ffff_ffff_ffff - rng.below(4),            // largest
+            7 => 0x7ff0_0000_0000_0000,                           // infinity
+            8 => 0x7ff8_0000_0000_0000 | pay,                     // QNaN
+            9 => 0x7ff0_0000_0000_0000 | pay.max(1) & !(1 << 51), // SNaN
+            10 => 0x41e0_0000_0000_0000,                          // 2^31
+            11 => 0x41df_ffff_ffe0_0000,                          // 2^31 - 0.5
+            12 => 0x41e0_0000_0010_0000,                          // 2^31 + 0.5
+            13 => 0x43e0_0000_0000_0000,                          // 2^63
+            14 => 0x3fe0_0000_0000_0000,                          // 0.5
+            15 => 0x0008_0000_0000_0000,                          // half the smallest normal
+            16 => 0x3ff0_0000_0000_0001,                          // 1 + ulp
+            17 => 0x36a0_0000_0000_0000 + rng.below(1 << 52),     // near single's smallest
+            18 => 0x47ef_ffff_e000_0000 + rng.below(1 << 30),     // near single's largest
+            _ => rng.next() & 0x7fff_ffff_ffff_ffff,
+        })
+    } else {
+        s(match pick {
+            0 => 0,
+            1 => 0x3f80_0000,
+            2 => 0x3fc0_0000,
+            3 => 0x4020_0000,
+            4 => 1 + rng.below(0x7f_ffff),
+            5 => 0x0080_0000 + rng.below(4),
+            6 => 0x7f7f_ffff - rng.below(4),
+            7 => 0x7f80_0000,
+            8 => 0x7fc0_0000 | pay,
+            9 => 0x7f80_0000 | pay.max(1) & !(1 << 22),
+            10 => 0x4f00_0000,
+            11 => 0x4eff_ffff,
+            12 => 0x5f00_0000,
+            13 => 0x3f00_0000,
+            14 => 0x0040_0000,
+            15 => 0x3f80_0001,
+            16 => 0x4b80_0000 + rng.below(4), // 2^24 and above
+            _ => rng.next() & 0x7fff_ffff,
+        })
+    }
+}
+
+/// A register of `double` or single lanes from `special`, or an integer
+/// one (for CVTDQ2PS/PD).
+fn special_xmm(rng: &mut Rng, double: bool) -> u128 {
+    if rng.below(6) == 0 {
+        return u128::from(rng.operand()) | u128::from(rng.operand()) << 64;
+    }
+    if double {
+        u128::from(special(rng, true)) | u128::from(special(rng, true)) << 64
+    } else {
+        (0..4).fold(0u128, |v, k| v | u128::from(special(rng, false)) << (32 * k))
+    }
+}
+
+/// MXCSR: each rounding, DAZ and FTZ; the flags already set or not; now
+/// and then an exception unmasked (#XM where it is raised).
+fn mxcsr(rng: &mut Rng) -> u32 {
+    let mut m = 0x1f80 | (rng.below(4) as u32) << 13;
+    if rng.below(3) == 0 {
+        m |= 1 << 6;
+    }
+    if rng.below(3) == 0 {
+        m |= 1 << 15;
+    }
+    if rng.below(3) == 0 {
+        m |= rng.below(64) as u32;
+    }
+    if rng.below(8) == 0 {
+        m &= !(1 << (7 + rng.below(6)));
+    }
+    m
+}
+
+#[test]
+fn fp_forms() {
+    // (text, bytes, double lanes): xmm1 and xmm2 (or [rdi]) the sources.
+    #[rustfmt::skip]
+    let forms: &[(&str, &[u8], bool)] = &[
+        ("addss xmm1, xmm2", &[0xf3, 0x0f, 0x58, 0xca], false),
+        ("addsd xmm1, xmm2", &[0xf2, 0x0f, 0x58, 0xca], true),
+        ("addps xmm1, xmm2", &[0x0f, 0x58, 0xca], false),
+        ("addpd xmm1, [rdi]", &[0x66, 0x0f, 0x58, 0x0f], true),
+        ("subss xmm1, [rdi]", &[0xf3, 0x0f, 0x5c, 0x0f], false),
+        ("subsd xmm1, xmm2", &[0xf2, 0x0f, 0x5c, 0xca], true),
+        ("subps xmm1, xmm2", &[0x0f, 0x5c, 0xca], false),
+        ("subpd xmm1, xmm2", &[0x66, 0x0f, 0x5c, 0xca], true),
+        ("mulss xmm1, xmm2", &[0xf3, 0x0f, 0x59, 0xca], false),
+        ("mulsd xmm1, [rdi]", &[0xf2, 0x0f, 0x59, 0x0f], true),
+        ("mulps xmm1, [rdi]", &[0x0f, 0x59, 0x0f], false),
+        ("mulpd xmm1, xmm2", &[0x66, 0x0f, 0x59, 0xca], true),
+        ("divss xmm1, xmm2", &[0xf3, 0x0f, 0x5e, 0xca], false),
+        ("divsd xmm1, xmm2", &[0xf2, 0x0f, 0x5e, 0xca], true),
+        ("divps xmm1, xmm2", &[0x0f, 0x5e, 0xca], false),
+        ("divpd xmm1, xmm2", &[0x66, 0x0f, 0x5e, 0xca], true),
+        ("sqrtss xmm1, xmm2", &[0xf3, 0x0f, 0x51, 0xca], false),
+        ("sqrtsd xmm1, [rdi]", &[0xf2, 0x0f, 0x51, 0x0f], true),
+        ("sqrtps xmm1, xmm2", &[0x0f, 0x51, 0xca], false),
+        ("sqrtpd xmm1, xmm2", &[0x66, 0x0f, 0x51, 0xca], true),
+        ("minss xmm1, xmm2", &[0xf3, 0x0f, 0x5d, 0xca], false),
+        ("minsd xmm1, xmm2", &[0xf2, 0x0f, 0x5d, 0xca], true),
+        ("minps xmm1, xmm2", &[0x0f, 0x5d, 0xca], false),
+        ("minpd xmm1, [rdi]", &[0x66, 0x0f, 0x5d, 0x0f], true),
+        ("maxss xmm1, [rdi]", &[0xf3, 0x0f, 0x5f, 0x0f], false),
+        ("maxsd xmm1, xmm2", &[0xf2, 0x0f, 0x5f, 0xca], true),
+        ("maxps xmm1, xmm2", &[0x0f, 0x5f, 0xca], false),
+        ("maxpd xmm1, xmm2", &[0x66, 0x0f, 0x5f, 0xca], true),
+        ("addss xmm9, xmm15", &[0xf3, 0x45, 0x0f, 0x58, 0xcf], false),
+        ("cmpeqss xmm1, xmm2", &[0xf3, 0x0f, 0xc2, 0xca, 0], false),
+        ("cmpltsd xmm1, xmm2", &[0xf2, 0x0f, 0xc2, 0xca, 1], true),
+        ("cmpleps xmm1, xmm2", &[0x0f, 0xc2, 0xca, 2], false),
+        ("cmpunordpd xmm1, xmm2", &[0x66, 0x0f, 0xc2, 0xca, 3], true),
+        ("cmpneqss xmm1, [rdi]", &[0xf3, 0x0f, 0xc2, 0x0f, 4], false),
+        ("cmpnltpd xmm1, xmm2", &[0x66, 0x0f, 0xc2, 0xca, 5], true),
+        ("cmpnleps xmm1, [rdi]", &[0x0f, 0xc2, 0x0f, 6], false),
+        ("cmpordsd xmm1, xmm2", &[0xf2, 0x0f, 0xc2, 0xca, 7], true),
+        ("cmpunordss xmm1, xmm2", &[0xf3, 0x0f, 0xc2, 0xca, 0x0b], false),
+        ("cmpeqpd xmm1, xmm2", &[0x66, 0x0f, 0xc2, 0xca, 0], true),
+        ("comiss xmm1, xmm2", &[0x0f, 0x2f, 0xca], false),
+        ("ucomiss xmm1, [rdi]", &[0x0f, 0x2e, 0x0f], false),
+        ("comisd xmm1, [rdi]", &[0x66, 0x0f, 0x2f, 0x0f], true),
+        ("ucomisd xmm1, xmm2", &[0x66, 0x0f, 0x2e, 0xca], true),
+        ("cvtsi2ss xmm1, ecx", &[0xf3, 0x0f, 0x2a, 0xc9], false),
+        ("cvtsi2ss xmm1, rcx", &[0xf3, 0x48, 0x0f, 0x2a, 0xc9], false),
+        ("cvtsi2sd xmm1, [rdi]", &[0xf2, 0x0f, 0x2a, 0x0f], true),
+        ("cvtsi2sd xmm1, qword [rdi]", &[0xf2, 0x48, 0x0f, 0x2a, 0x0f], true),
+        ("cvtss2si ecx, xmm2", &[0xf3, 0x0f, 0x2d, 0xca], false),
+        ("cvttss2si rcx, xmm2", &[0xf3, 0x48, 0x0f, 0x2c, 0xca], false),
+        ("cvtsd2si rcx, xmm2", &[0xf2, 0x48, 0x0f, 0x2d, 0xca], true),
+        ("cvttsd2si ecx, [rdi]", &[0xf2, 0x0f, 0x2c, 0x0f], true),
+        ("cvtss2sd xmm1, xmm2", &[0xf3, 0x0f, 0x5a, 0xca], false),
+        ("cvtsd2ss xmm1, xmm2", &[0xf2, 0x0f, 0x5a, 0xca], true),
+        ("cvtsd2ss xmm1, [rdi]", &[0xf2, 0x0f, 0x5a, 0x0f], true),
+        ("cvtps2pd xmm1, xmm2", &[0x0f, 0x5a, 0xca], false),
+        ("cvtps2pd xmm1, [rdi]", &[0x0f, 0x5a, 0x0f], false),
+        ("cvtpd2ps xmm1, xmm2", &[0x66, 0x0f, 0x5a, 0xca], true),
+        ("cvtdq2ps xmm1, xmm2", &[0x0f, 0x5b, 0xca], false),
+        ("cvtps2dq xmm1, xmm2", &[0x66, 0x0f, 0x5b, 0xca], false),
+        ("cvttps2dq xmm1, [rdi]", &[0xf3, 0x0f, 0x5b, 0x0f], false),
+        ("cvtdq2pd xmm1, xmm2", &[0xf3, 0x0f, 0xe6, 0xca], false),
+        ("cvttpd2dq xmm1, xmm2", &[0x66, 0x0f, 0xe6, 0xca], true),
+        ("cvtpd2dq xmm1, xmm2", &[0xf2, 0x0f, 0xe6, 0xca], true),
+        ("interpreted: rsqrtss xmm1, xmm2", &[0xf3, 0x0f, 0x52, 0xca], false),
+        ("interpreted: haddps xmm1, xmm2", &[0xf2, 0x0f, 0x7c, 0xca], false),
+    ];
+    let mut rng = Rng(0xf10a_7f0e_5e5e_0013);
+    let (mut fast, mut fell_back, mut xm) = (0u64, 0u64, 0u64);
+    for &(text, bytes, double) in forms {
+        let mut form_fast = 0;
+        for round in 0..2000 {
+            let mut guest = layout();
+            let mut code = bytes.to_vec();
+            // Two of them now and then: the second sees the first's MXCSR
+            // flags and results in a chain.
+            if rng.below(4) == 0 {
+                code.extend_from_slice(bytes);
+            }
+            code.push(0xcc);
+            guest.poke(CODE, &code);
+            let mut gpr = [0u64; 16];
+            for g in gpr.iter_mut() {
+                *g = rng.operand();
+            }
+            gpr[4] = STACK + 0x1000;
+            if rng.below(2) == 0 {
+                gpr[1] = special(&mut rng, double);
+            }
+            let at = DATA + rng.below(0x3fe) * 16;
+            gpr[7] = at;
+            let mem = special_xmm(&mut rng, double);
+            guest.poke(at, &mem.to_le_bytes());
+            let mut xmm = rng.xmm();
+            xmm[1] = special_xmm(&mut rng, double);
+            xmm[2] = special_xmm(&mut rng, double);
+            if rng.below(8) == 0 {
+                xmm[2] = xmm[1];
+            }
+            let s = State { gpr, rip: CODE, rflags: rng.status(), xmm, mxcsr: mxcsr(&mut rng) };
+            let mut g1 = guest.clone();
+            let (want, we) = interpret(&s, &mut g1, 10);
+            let mut g2 = guest.clone();
+            let mut counts = Counts::default();
+            let opt = Options {
+                flagm: rng.below(2) == 0,
+                order: order(&mut rng),
+                chain: rng.below(2) == 0,
+                ..Options::default()
+            };
+            let (got, ge) = run_jit(&s, &mut g2, opt, 10, 0, &mut counts);
+            assert_eq!(ge, we, "{text} (round {round}): how it stopped, from {s:x?}");
+            assert_eq!(got, want, "{text} (round {round}): translated vs interpreted, from {s:x?}");
+            if let Some(page) = g2.same(&g1) {
+                panic!("{text} (round {round}): memory differs at page {page:#x}, from {s:x?}");
+            }
+            if matches!(we, End::Exit(Exit::Exception { vector: 19, .. })) {
+                xm += 1;
+            }
+            if text.starts_with("interpreted") {
+                assert!(counts.interpreted > 0, "{text}: left to the interpreter");
+            } else if counts.interpreted == 0 {
+                form_fast += 1;
+            } else {
+                assert!(counts.fallbacks > 0, "{text}: interpreted without a fallback");
+                fell_back += 1;
+            }
+        }
+        if !text.starts_with("interpreted") {
+            assert!(form_fast > 100, "{text}: {form_fast} of 2000 on the processor's arithmetic");
+            fast += form_fast;
+        }
+    }
+    eprintln!(
+        "fp_forms: {fast} runs on the processor's arithmetic, {fell_back} fell back, {xm} #XM"
+    );
+    assert!(fell_back > 1000 && xm > 50, "{fast} fast, {fell_back} fell back, {xm} #XM");
 }
