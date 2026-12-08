@@ -1256,6 +1256,7 @@ fn native() {
                 lse: rng.below(2) == 0,
                 order: order(&mut rng),
                 fp: true,
+                liveness: true,
             };
             let (got, ge) = run_jit(&s, &mut guest.clone(), opt, 100, 0, &mut counts);
             assert_eq!(
@@ -1442,6 +1443,7 @@ fn random_programs() {
             lse: rng.below(4) != 0,
             order: order(&mut rng),
             fp: rng.below(8) != 0,
+            liveness: rng.below(4) != 0,
         };
         let irq = if rng.below(4) == 0 { 1 + rng.below(200) } else { 0 };
         let (got, ge) = run_jit(&s, &mut g2, opt, 2000, irq, &mut counts);
@@ -1562,6 +1564,7 @@ fn chained_loops() {
             lse: true,
             order: order(&mut rng),
             fp: true,
+            liveness: true,
         };
         let cap = 64 + rng.below(400);
         let irq = if rng.below(2) == 0 { 1 + rng.below(300) } else { 0 };
@@ -2045,4 +2048,117 @@ fn fp_forms() {
         "fp_forms: {fast} runs on the processor's arithmetic, {fell_back} fell back, {xm} #XM"
     );
     assert!(fell_back > 1000 && xm > 50, "{fast} fast, {fell_back} fell back, {xm} #XM");
+}
+
+/// Register-only flag writers and readers for `flag_liveness` (rax, rcx,
+/// rdx, rbx, rbp, rdi), with a load through rsi (which may fault), PUSHF
+/// (the interpreter's: an exit that reads every flag) and a short Jcc.
+fn flag_insn(rng: &mut Rng, out: &mut Vec<u8>) {
+    const REGS: [u8; 6] = [0, 1, 2, 3, 5, 7];
+    let mut r = || REGS[rng.below(6) as usize];
+    let (d, s) = (r(), r());
+    let modrm = 0xc0 | s << 3 | d;
+    match rng.below(16) {
+        // ADD/OR/ADC/SBB/AND/SUB/XOR/CMP, 64 and 32 bits.
+        0..=3 => {
+            let op = (rng.below(8) as u8) << 3 | 1;
+            if rng.below(2) == 0 {
+                out.push(0x48);
+            }
+            out.extend_from_slice(&[op, modrm]);
+        }
+        // The same of 8 bits (al, cl, dl, bl).
+        4 => out.extend_from_slice(&[(rng.below(8) as u8) << 3, 0xc0 | (s & 3) << 3 | (d & 3)]),
+        // An immediate.
+        5 => out.extend_from_slice(&[
+            0x48,
+            0x83,
+            0xc0 | (rng.below(8) as u8) << 3 | d,
+            rng.below(256) as u8,
+        ]),
+        // INC, DEC.
+        6 => out.extend_from_slice(&[0x48, 0xff, 0xc0 | (rng.below(2) as u8) << 3 | d]),
+        // TEST, MOV, LEA (no flags).
+        7 => out.extend_from_slice(&[0x48, 0x85, modrm]),
+        8 => out.extend_from_slice(&[0x48, 0x89, modrm]),
+        9 => out.extend_from_slice(&[0x48, 0x8d, 0x04 | d << 3, s << 3 | 3]),
+        // SETcc, CMOVcc.
+        10 => out.extend_from_slice(&[0x0f, 0x90 | rng.below(16) as u8, 0xc0 | (d & 3)]),
+        11 => out.extend_from_slice(&[0x48, 0x0f, 0x40 | rng.below(16) as u8, modrm]),
+        // A load through rsi: mov reg, [rsi].
+        12 => out.extend_from_slice(&[0x48, 0x8b, 0x06 | d << 3]),
+        // PUSHF; POP reg.
+        13 => out.extend_from_slice(&[0x9c, 0x58 | d]),
+        // Jcc over a XOR.
+        14 => out.extend_from_slice(&[0x70 | rng.below(16) as u8, 0x02, 0x31, modrm]),
+        // A shift by an immediate (not a liveness form).
+        _ => out.extend_from_slice(&[0x48, 0xc1, 0xe0 | d, 1 + rng.below(63) as u8]),
+    }
+}
+
+#[test]
+fn flag_liveness() {
+    // Flags no later instruction of the block reads before another sets
+    // them are not computed: translated against interpreted from the
+    // same state, every flag exact wherever the block stops (its end, a
+    // fault in the middle, the interpreter's PUSHF), and fewer words.
+    let mut rng = Rng(0x5eed_f1a6_0000_0001);
+    let (mut words_on, mut words_off, mut compared) = (0u64, 0u64, 0u64);
+    for round in 0..4000 {
+        let mut guest = layout();
+        let mut code = Vec::new();
+        for _ in 0..1 + rng.below(30) {
+            flag_insn(&mut rng, &mut code);
+        }
+        code.push(0xcc);
+        guest.poke(CODE, &code);
+        let mut data = vec![0u8; 0x4000];
+        for d in data.iter_mut() {
+            *d = rng.below(256) as u8;
+        }
+        guest.poke(DATA, &data);
+        let mut gpr = [0u64; 16];
+        for g in gpr.iter_mut() {
+            *g = rng.operand();
+        }
+        // rsi: data, or a missing page now and then (the load faults).
+        gpr[6] = if rng.below(8) == 0 { 0x10 } else { DATA + rng.below(0x3ff8) };
+        gpr[4] = STACK + 0x1000;
+        let s = State { gpr, rip: CODE, rflags: rng.status(), xmm: [0; 16], mxcsr: MXCSR };
+        let (want, we) = interpret(&s, &mut guest.clone(), 2000);
+        let program: Vec<String> = code.iter().map(|b| format!("{b:02x}")).collect();
+        let (chain, max_insns) = (rng.below(2) == 0, 1 + rng.below(64) as u32);
+        for liveness in [true, false] {
+            let opt = Options { chain, max_insns, liveness, ..Options::default() };
+            let mut c = Counts::default();
+            let (got, ge) = run_jit(&s, &mut guest.clone(), opt, 2000, 0, &mut c);
+            if we == End::Budget || ge == End::Budget {
+                continue;
+            }
+            assert_eq!(
+                ge,
+                we,
+                "round {round} (liveness {liveness}): how it stopped; {}",
+                program.join(" ")
+            );
+            assert_eq!(
+                got,
+                want,
+                "round {round} (liveness {liveness}): state; {}",
+                program.join(" ")
+            );
+            if liveness {
+                words_on += c.words;
+                compared += 1;
+            } else {
+                words_off += c.words;
+            }
+        }
+    }
+    eprintln!(
+        "flag_liveness: {compared} compared; {words_on} words with liveness, {words_off} without"
+    );
+    assert!(compared > 3000);
+    // Most blocks have a flag result overwritten before it is read.
+    assert!(words_on * 100 < words_off * 97, "{words_on} vs {words_off}");
 }

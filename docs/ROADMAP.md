@@ -6866,7 +6866,20 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       a few edge-case fallbacks). Left to the interpreter: RCP/RSQRT
       (x86's approximations), HADD/ADDSUB, ROUNDxx, DPPS, float
       shuffles and unpacks, MOVMSKPS/PD.
-   14. Flag liveness, call/return prediction.
+   14. Done in part: flag liveness (ARCHITECTURE "The x64 JIT on
+      ARM64", "Flag liveness"): flags set again before any read are not
+      computed, with every exit and every instruction that may stop a
+      block (memory operands, SSE, anything not a register-only form
+      the pass knows) reading them all; `flag_liveness` in
+      `tests/diff.rs`. Measured alone under TCG, before -> after (words
+      per guest instruction; instructions per entry; the process's
+      time): `chain_test` 7.5 -> 7.4, 6,398 -> 6,717, 823 -> 871 ms;
+      `vm_test` 7.7 -> 7.7, 175 -> 174, 454 -> 543 ms; `xmodify_test`
+      5.3 -> 5.2, 1,662 -> 2,072, 85 -> 94 s. The code shrinks by
+      0.3-0.5%, and the times move within run-to-run noise (TCG on a
+      loaded host): between two flag writers there is nearly always a
+      memory access, which must see exact flags in case it faults.
+      Not done: call/return prediction.
 3. The boundary, measured before choosing: x64 DLLs loaded as on x86-64
    and the system call boundary translated (the NT layer stays native),
    or gala's system DLLs native with translated code calling into them

@@ -254,7 +254,15 @@ fn options() -> Options {
     let order = if (isar1 >> 20) & 0xf != 0 { Order::Rcpc } else { Order::Rcsc };
     // Chained except under `x64jit=diff`, which compares block by block.
     let fp = FP.load(Ordering::Relaxed);
-    Options { flagm, max_insns: MAX_INSNS as u32, chain: !diffing(), lse, order, fp }
+    Options {
+        flagm,
+        max_insns: MAX_INSNS as u32,
+        chain: !diffing(),
+        lse,
+        order,
+        fp,
+        liveness: true,
+    }
 }
 
 // ---- the code cache --------------------------------------------------------

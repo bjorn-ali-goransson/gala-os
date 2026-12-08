@@ -53,6 +53,9 @@ pub struct Options {
     /// else the interpreter's): the kernel's probe found FPCR.FZ and
     /// FPSR behaving as the Arm ARM says.
     pub fp: bool,
+    /// Flag liveness (`Live`): a flag no later instruction of the block
+    /// reads before another sets it is not computed.
+    pub liveness: bool,
 }
 
 impl Default for Options {
@@ -64,6 +67,7 @@ impl Default for Options {
             lse: true,
             order: Order::Rcsc,
             fp: true,
+            liveness: true,
         }
     }
 }
@@ -235,6 +239,99 @@ struct Translator<'a> {
     check: usize,
     entry: usize,
     links: [Option<Link>; MAX_LINKS],
+    /// The flags of the instruction being translated that nothing reads
+    /// (`live`'s classes): not computed.
+    dead: u8,
+}
+
+/// Flag liveness over a block (ROADMAP XT step 2's step 14). The flags
+/// fall into classes an instruction sets whole: CF, OF, SF and ZF
+/// together, PF, AF. A class an instruction sets is dead when a later
+/// instruction of the same block sets it again before any reads it, and
+/// then it is not computed (no PF/AF source moved, ADD for ADDS, no
+/// test of a logical result).
+///
+/// Everything that can see the flags reads them all: an exit (the
+/// block's end, a branch, the interpreter's instruction), and any
+/// instruction that may stop in the middle of the block, since a fault
+/// or a floating-point fallback is mapped back to the state before it
+/// (a memory operand, SSE, LOCK, anything not in `effect`'s list). So
+/// the flags are exact wherever the block can stop.
+mod live {
+    pub const CF: u8 = 1;
+    pub const OF: u8 = 2;
+    pub const SZ: u8 = 4;
+    pub const PF: u8 = 8;
+    pub const AF: u8 = 16;
+    /// N, Z, C and V together.
+    pub const NZCV: u8 = CF | OF | SZ;
+    pub const ALL: u8 = NZCV | PF | AF;
+}
+
+/// The longest block the liveness pass looks at (`Options::max_insns`
+/// beyond it: later instructions compute every flag).
+const LIVE_INSNS: usize = 64;
+
+/// The flag classes an instruction reads and sets (`live`); reads
+/// `ALL` for anything that is not a register-only form known here.
+fn effect(insn: &Insn) -> (u8, u8) {
+    use live::{ALL, CF};
+    const NONE: (u8, u8) = (0, 0);
+    if insn.pfx & decode::LOCK != 0 || insn.rep != 0 || insn.seg != Seg::None {
+        return (ALL, 0);
+    }
+    let lea = insn.map == Map::Primary && insn.op == 0x8d;
+    if insn.mem.is_some() && !lea {
+        return (ALL, 0);
+    }
+    let alu = |n: u8| if matches!(n & 7, 2 | 3) { (CF, ALL) } else { (0, ALL) };
+    match (insn.map, insn.op) {
+        (Map::Primary, op @ 0x00..=0x3f) if op & 7 < 6 => alu(op >> 3),
+        (Map::Primary, 0x80 | 0x81 | 0x83) => alu(insn.ext()),
+        (Map::Primary, 0x84 | 0x85 | 0xa8 | 0xa9) => (0, ALL),
+        (Map::Primary, 0xfe | 0xff) if insn.ext() < 2 => (0, ALL & !CF),
+        (Map::Primary, 0x88..=0x8b | 0x8d | 0x63 | 0x90 | 0x98 | 0x99 | 0xb0..=0xbf) => NONE,
+        (Map::Primary, 0x86 | 0x87) => NONE,
+        (Map::Primary, 0xc6 | 0xc7) if insn.ext() == 0 => NONE,
+        (Map::M0F, 0xb6 | 0xb7 | 0xbe | 0xbf | 0xc8..=0xcf) => NONE,
+        _ => (ALL, 0),
+    }
+}
+
+/// The dead flags of each of the first instructions of the block at
+/// `rip` (as `translate` would decode them, at most `limit`), and how
+/// many were looked at: past them, every flag is taken as read.
+fn liveness(
+    code: &mut impl Code,
+    rip: u64,
+    opt: &Options,
+    limit: usize,
+) -> ([u8; LIVE_INSNS], usize) {
+    let mut fx = [(live::ALL, 0u8); LIVE_INSNS];
+    let mut n = 0;
+    let mut at = rip;
+    let limit = limit.min(LIVE_INSNS).min(opt.max_insns as usize);
+    while n < limit && (n == 0 || (at ^ rip) >> 12 == 0) {
+        let mut bytes = [0u8; 15];
+        let len = code.fetch(at, &mut bytes);
+        let Ok(insn) = decode::decode(&bytes[..len]) else { break };
+        fx[n] = effect(&insn);
+        n += 1;
+        at += u64::from(insn.len);
+        if fx[n - 1].0 == live::ALL {
+            // Everything before it is live there; nothing after it
+            // changes that.
+            break;
+        }
+    }
+    let mut dead = [0u8; LIVE_INSNS];
+    let mut after = live::ALL;
+    for k in (0..n).rev() {
+        let (reads, writes) = fx[k];
+        dead[k] = writes & !after;
+        after = reads | (after & !writes);
+    }
+    (dead, n)
 }
 
 /// Translates the block at `rip` into `out`, its points into `points`.
@@ -245,11 +342,51 @@ pub fn translate(
     points: &mut [Point],
     opt: Options,
 ) -> Result<Block, Refused> {
-    let mut t =
-        Translator { a: Asm::new(out), inv: false, opt, check: 0, entry: 0, links: [None; 2] };
+    let mut limit = if opt.liveness { LIVE_INSNS } else { 0 };
+    loop {
+        let (dead, looked) = liveness(code, rip, &opt, limit);
+        match translate_with(code, rip, out, points, opt, &dead[..looked]) {
+            // It ended before an instruction the pass took as run, with
+            // flags dropped for it: again, the pass told where it ends.
+            Err(Retry(n)) => limit = n,
+            Ok(r) => return r,
+        }
+    }
+}
+
+/// `translate_with` ended the block after `n` instructions where the
+/// liveness pass went on.
+struct Retry(usize);
+
+fn translate_with(
+    code: &mut impl Code,
+    rip: u64,
+    out: &mut [u32],
+    points: &mut [Point],
+    opt: Options,
+    dead: &[u8],
+) -> Result<Result<Block, Refused>, Retry> {
+    let mut t = Translator {
+        a: Asm::new(out),
+        inv: false,
+        opt,
+        check: 0,
+        entry: 0,
+        links: [None; 2],
+        dead: 0,
+    };
+    // A block that ends after `n` instructions is right if the pass
+    // looked at no more than those, or dropped nothing before them.
+    let ends = |n: u32| -> Result<(), Retry> {
+        let n = n as usize;
+        if n < dead.len() && dead[..n].iter().any(|&d| d != 0) {
+            return Err(Retry(n));
+        }
+        Ok(())
+    };
     let reserve = if opt.chain { CHAIN_WORDS } else { 0 };
-    if opt.chain {
-        t.chain_entry(rip).map_err(|_| Refused::NoRoom)?;
+    if opt.chain && t.chain_entry(rip).is_err() {
+        return Ok(Err(Refused::NoRoom));
     }
     let mut at = rip;
     let mut insns: u32 = 0;
@@ -261,11 +398,14 @@ pub fn translate(
             && (insns as usize) < points.len();
         let same_page = (at ^ rip) >> 12 == 0;
         if !first && (!room || !same_page || insns >= opt.max_insns) {
-            t.exit_to(at, exit::NEXT).map_err(|_| Refused::NoRoom)?;
-            return t.block(rip, insns, at - rip, None);
+            ends(insns)?;
+            if t.exit_to(at, exit::NEXT).is_err() {
+                return Ok(Err(Refused::NoRoom));
+            }
+            return Ok(t.block(rip, insns, at - rip, None));
         }
         if !room {
-            return Err(Refused::NoRoom);
+            return Ok(Err(Refused::NoRoom));
         }
         let insn = match decode::decode(&bytes[..n]) {
             Ok(i) => i,
@@ -273,30 +413,40 @@ pub fn translate(
                 // The rest is on a page the program may not execute: the
                 // interpreter raises its fault.
                 if first {
-                    return Err(Refused::Fetch);
+                    return Ok(Err(Refused::Fetch));
                 }
-                t.exit_to(at, exit::INTERP).map_err(|_| Refused::NoRoom)?;
-                return t.block(rip, insns, at - rip, None);
+                ends(insns)?;
+                if t.exit_to(at, exit::INTERP).is_err() {
+                    return Ok(Err(Refused::NoRoom));
+                }
+                return Ok(t.block(rip, insns, at - rip, None));
             }
             Err(_) => {
                 let stop = Stop { bytes, len: 0 };
                 if first {
-                    return Err(Refused::Interpret(stop));
+                    return Ok(Err(Refused::Interpret(stop)));
                 }
-                t.exit_to(at, exit::INTERP).map_err(|_| Refused::NoRoom)?;
-                return t.block(rip, insns, at - rip, Some(stop));
+                ends(insns)?;
+                if t.exit_to(at, exit::INTERP).is_err() {
+                    return Ok(Err(Refused::NoRoom));
+                }
+                return Ok(t.block(rip, insns, at - rip, Some(stop)));
             }
         };
         let next = at + u64::from(insn.len);
         let (start, inv) = (t.a.len(), t.inv);
         points[insns as usize] =
             Point { host: start as u32, guest: (at - rip) as u32, inverted: inv };
+        t.dead = dead.get(insns as usize).copied().unwrap_or(0);
         match t.insn(&insn, at, next) {
             Ok(Flow::Next) => {
                 insns += 1;
                 at = next;
             }
-            Ok(Flow::End) => return t.block(rip, insns + 1, next - rip, None),
+            Ok(Flow::End) => {
+                ends(insns + 1)?;
+                return Ok(t.block(rip, insns + 1, next - rip, None));
+            }
             Err(Unsupported) => {
                 t.a.truncate(start);
                 t.inv = inv;
@@ -308,10 +458,13 @@ pub fn translate(
                 }
                 let stop = Stop { bytes, len: insn.len };
                 if first {
-                    return Err(Refused::Interpret(stop));
+                    return Ok(Err(Refused::Interpret(stop)));
                 }
-                t.exit_to(at, exit::INTERP).map_err(|_| Refused::NoRoom)?;
-                return t.block(rip, insns, at - rip, Some(stop));
+                ends(insns)?;
+                if t.exit_to(at, exit::INTERP).is_err() {
+                    return Ok(Err(Refused::NoRoom));
+                }
+                return Ok(t.block(rip, insns, at - rip, Some(stop)));
             }
         }
     }
@@ -469,8 +622,15 @@ impl Translator<'_> {
     /// is not allowed: PF needs the result), AF's and PF's sources, and
     /// C's polarity.
     fn arith(&mut self, op: Alu, size: u8, d: R, a: R, b: R) -> Result<(), Unsupported> {
-        if !op.logic() {
+        let dead = self.dead;
+        if !op.logic() && dead & live::AF == 0 {
             self.e(a64::eor_reg(W::X64, AF_SRC, a, b))?;
+        }
+        if dead & live::NZCV == live::NZCV && size >= 4 && !matches!(op, Alu::Adc | Alu::Sbb) {
+            // N, Z, C and V are set again before anything reads them:
+            // the value alone (C's polarity stays as it was).
+            self.value(op, size, d, a, b)?;
+            return self.sources(op, d);
         }
         match op {
             Alu::Adc => self.normal()?,
@@ -514,28 +674,36 @@ impl Translator<'_> {
             }
             self.e(a64::lsr_imm(W::W32, d, T3, sh))?;
         }
-        self.e(a64::mov_reg(W::X64, PF_SRC, d))?;
-        if op.logic() {
+        self.inv = matches!(op, Alu::Sub | Alu::Cmp | Alu::Sbb);
+        self.sources(op, d)
+    }
+
+    /// PF's source (the result `d`) and, for a logical operation, AF's
+    /// (the same: AF 0), unless dead.
+    fn sources(&mut self, op: Alu, d: R) -> Result<(), Unsupported> {
+        if self.dead & live::PF == 0 {
+            self.e(a64::mov_reg(W::X64, PF_SRC, d))?;
+        }
+        if op.logic() && self.dead & live::AF == 0 {
             self.e(a64::mov_reg(W::X64, AF_SRC, d))?;
         }
-        self.inv = matches!(op, Alu::Sub | Alu::Cmp | Alu::Sbb);
         Ok(())
     }
 
     /// The flags of a logical result in `res` (`size` bytes): N and Z
     /// from it, C = V = 0, AF 0.
     fn logic_flags(&mut self, size: u8, res: R) -> Result<(), Unsupported> {
-        if size >= 4 {
-            self.e(a64::ands_reg(width(size), XZR, res, res))?;
-        } else {
-            let sh = 32 - 8 * u32::from(size);
-            self.e(a64::lsl_imm(W::W32, T3, res, sh))?;
-            self.e(a64::ands_reg(W::W32, XZR, T3, T3))?;
+        if self.dead & live::NZCV != live::NZCV {
+            if size >= 4 {
+                self.e(a64::ands_reg(width(size), XZR, res, res))?;
+            } else {
+                let sh = 32 - 8 * u32::from(size);
+                self.e(a64::lsl_imm(W::W32, T3, res, sh))?;
+                self.e(a64::ands_reg(W::W32, XZR, T3, T3))?;
+            }
+            self.inv = false;
         }
-        self.e(a64::mov_reg(W::X64, PF_SRC, res))?;
-        self.e(a64::mov_reg(W::X64, AF_SRC, res))?;
-        self.inv = false;
-        Ok(())
+        self.sources(Alu::And, res)
     }
 
     /// `d` = `a` op `b` without flags (low `size` bytes meaningful).
@@ -553,9 +721,18 @@ impl Translator<'_> {
 
     /// INC/DEC of `a` into `d`, CF kept (its polarity too).
     fn incdec(&mut self, dec: bool, size: u8, d: R, a: R) -> Result<(), Unsupported> {
-        self.e(a64::mrs_nzcv(SCRATCH))?;
         let one = a64::logical_imm(W::X64, 1).ok_or(Unsupported)?;
-        self.e(a64::eor_imm(W::X64, AF_SRC, a, one))?;
+        if self.dead & live::AF == 0 {
+            self.e(a64::eor_imm(W::X64, AF_SRC, a, one))?;
+        }
+        if self.dead & (live::OF | live::SZ) == live::OF | live::SZ && size >= 4 {
+            // OF, SF and ZF set again before anything reads them: NZCV
+            // is left alone (CF is kept as it must be).
+            let w = width(size);
+            self.e(if dec { a64::sub_imm(w, d, a, 1) } else { a64::add_imm(w, d, a, 1) })?;
+            return self.sources(Alu::Add, d);
+        }
+        self.e(a64::mrs_nzcv(SCRATCH))?;
         if size >= 4 {
             let w = width(size);
             self.e(if dec { a64::subs_imm(w, d, a, 1) } else { a64::adds_imm(w, d, a, 1) })?;
@@ -570,7 +747,7 @@ impl Translator<'_> {
             })?;
             self.e(a64::lsr_imm(W::W32, d, T3, sh))?;
         }
-        self.e(a64::mov_reg(W::X64, PF_SRC, d))?;
+        self.sources(Alu::Add, d)?;
         // C back as it was.
         self.e(a64::mrs_nzcv(T4))?;
         self.e(a64::lsr_imm(W::X64, SCRATCH, SCRATCH, 29))?;

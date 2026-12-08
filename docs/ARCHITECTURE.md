@@ -1235,6 +1235,24 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   Left to the interpreter: RCPPS/RSQRTPS and their SS forms (x86's
   approximations are not Arm's), HADD/ADDSUB, ROUNDxx, DPPS, the
   unpacks and shuffles of floats, MOVMSKPS/PD.
+- **Flag liveness** (step 14; `translate::liveness`, `Options::liveness`):
+  before a block is translated, a pass over its instructions finds the
+  flags each one sets that a later one sets again before any reads
+  them, in classes an instruction sets whole (CF, OF with SF and ZF,
+  PF, AF), and those are not computed: no PF or AF source moved, ADD
+  for ADDS (C's polarity left as it was), no test of a logical result,
+  INC/DEC without the save and restore of C. Invariant: the flags are
+  exact wherever a block can stop. Everything that can see them reads
+  them all: the block's exits, and every instruction that may stop it in
+  the middle (a memory operand, which may fault; SSE, which may fall
+  back; LOCK, a prefix, anything outside the pass's list of
+  register-only forms), so a fault's state is still the one before the
+  faulting instruction. When the translation ends a block earlier than
+  the pass assumed (an instruction it leaves to the interpreter, no
+  room) and something before that point was dropped, it translates the
+  block again with the pass stopped there. The gain is small in
+  practice (about 0.5% of the code of the twins measured): most
+  instructions between two flag writers touch memory.
 - **Memory ordering** (`translate::Order`): x86's total store order
   is kept by the accesses themselves. Every guest load is LDAPR (FEAT_LRCPC:
   later loads and stores wait for it; it may be made before an earlier
@@ -1465,7 +1483,10 @@ included), half of them chained (a harness that links, fills the
 table and marks the budget at random IRQs as the kernel does);
 `sse_forms`, the SSE moves and lane operations the same way (XMM
 registers compared, a store crossing into a read-only page);
-`fp_forms`, the floating-point forms from operands drawn among the
+`flag_liveness`, 4000 blocks of register flag writers and readers with
+loads that may fault, PUSHF and Jcc, exact with the pass and without
+and fewer words with it; `fp_forms`, the floating-point forms from
+operands drawn among the
 edge cases (zeros, denormals, the smallest and largest normals,
 infinities, QNaNs and SNaNs with payloads, values near the integer
 limits and halfway between integers) under random MXCSR (RC, DAZ, FTZ,
