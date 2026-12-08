@@ -72,10 +72,10 @@ const MAX_INSNS: usize = 64;
 const OFF: u8 = 0;
 const ON: u8 = 1;
 const DIFF: u8 = 2;
-/// `x64jit=`: off (the default: the interpreter alone), on, or diff
-/// (blocks one at a time, each also run by the interpreter on a shadow
-/// and compared: `Shadow`).
-static MODE: AtomicU8 = AtomicU8::new(OFF);
+/// `x64jit=`: on (the default: translated, the interpreter for the
+/// rest), off (the interpreter alone), or diff (blocks one at a time,
+/// each also run by the interpreter on a shadow and compared: `Shadow`).
+static MODE: AtomicU8 = AtomicU8::new(ON);
 
 /// `x64jit=<on|off|diff>` from the command line.
 pub fn set_mode(text: &str) {
@@ -84,7 +84,7 @@ pub fn set_mode(text: &str) {
         "off" => OFF,
         "diff" => DIFF,
         _ => {
-            crate::warn!("x64jit: unknown mode {text:?} (on, off, diff); the JIT stays off");
+            crate::warn!("x64jit: unknown mode {text:?} (on, off, diff); it stays on");
             return;
         }
     };

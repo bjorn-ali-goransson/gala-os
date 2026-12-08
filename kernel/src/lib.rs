@@ -430,9 +430,10 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     if let Some(text) = cmdline.value("stack_words") {
         nt::stack_at::scan_words(text);
     }
-    // `x64jit=<on|off>`: x64 programs' code translated to A64 and run
-    // natively, or interpreted (the default; ARCHITECTURE "The x64 JIT
-    // on ARM64").
+    // `x64jit=<on|off|diff>`: x64 programs' code translated to A64 and
+    // run natively (the default), interpreted alone, or translated and
+    // compared block by block with the interpreter (ARCHITECTURE "The
+    // x64 JIT on ARM64").
     #[cfg(emulates_x64)]
     if let Some(mode) = cmdline.value("x64jit") {
         arch::jit::set_mode(mode);

@@ -49,7 +49,7 @@ pub trait GuestSpace {
         false
     }
     /// Runs the thread from `cpu` in the space's translated code (the x64
-    /// JIT: the aarch64 kernel's, `x64jit=on`) for about `budget` guest
+    /// JIT: the aarch64 kernel's, on unless `x64jit=off`) for about `budget` guest
     /// instructions, `interpret` running `n` instructions for it in the
     /// interpreter (what the JIT leaves to it; with a `StoreLog`, on a
     /// shadow that writes nothing and logs its stores: `x64jit=diff`): how

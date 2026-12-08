@@ -6874,13 +6874,17 @@ fn twin_base(name: &str) -> Option<&'static str> {
 }
 
 /// x64 scenarios whose x64 programs also run on the aarch64 kernel, as
-/// `arm_x64_<name>` (ROADMAP XT step 1: x64 code through the kernel's
-/// x86-64 interpreter, ARCHITECTURE "x64 programs on ARM64"): the same
-/// command line, expected lines and files as the x64 scenario, with the
-/// aarch64 kernel, the programs' x64 builds as they are, and gala's x64
-/// DLLs where an x64 process on ARM64 finds them (System32's go to
+/// `arm_x64_<name>` (ROADMAP XT: x64 code translated by the kernel's x64
+/// JIT, the default, with its x86-64 interpreter for the rest,
+/// ARCHITECTURE "x64 programs on ARM64" and "The x64 JIT on ARM64"): the
+/// same command line, expected lines and files as the x64 scenario, with
+/// the aarch64 kernel, the programs' x64 builds as they are, and gala's
+/// x64 DLLs where an x64 process on ARM64 finds them (System32's go to
 /// `Windows/SysX8664`, `extra_modules`). Each also expects the
-/// interpreter's per-process line (`x64emu: <program> (pid ...`).
+/// interpreter's and the JIT's per-process lines (`x64emu: <program>
+/// (pid ...`, `x64jit: ...`). Each runs again as `arm_x64_interp_<name>`
+/// with `x64jit=off`, the interpreter alone (its reference), expecting
+/// the interpreter's line.
 ///
 /// A ratchet: each passes; one that stops passing is a regression. Not
 /// (yet) here, by reason:
@@ -6924,44 +6928,12 @@ const ARM64_X64_TWINS: &[&str] = &[
     "smp_test",
     "vm_test",
     "isa_test",
-    // The longest twin (about 150 s under TCG, in each list): code
-    // rewritten by another thread, the JIT's write-fault path at load.
+    // The longest twin (about 75 s translated and 165 s interpreted under
+    // TCG): code rewritten by another thread, the JIT's write-fault path.
     "xmodify_test",
 ];
 
-/// The x64-on-ARM64 twins that pass with the x64 JIT on: each is
-/// `arm_x64_jit_<name>`, `arm_x64_<name>` with `x64jit=on`, expecting the
-/// JIT's per-process line (`x64jit: <program> (pid ...`) beside the
-/// interpreter's (ROADMAP XT step 2; ARCHITECTURE "The x64 JIT on
-/// ARM64"). A ratchet as ARM64_X64_TWINS is, of its entries.
-const ARM64_X64_JIT_TWINS: &[&str] = &[
-    "hello",
-    "thread_test",
-    "wait_test",
-    "crash",
-    "abi_test",
-    "args_test",
-    "cow_test",
-    "async_test",
-    "dir_test",
-    "file_test",
-    "filemap_test",
-    "image_test",
-    "ledger_test",
-    "object_test",
-    "peb_test",
-    "section_test",
-    "smc_test",
-    "chain_test",
-    "smp_test",
-    "vm_test",
-    "isa_test",
-    // The longest twin (about 150 s under TCG, in each list): code
-    // rewritten by another thread, the JIT's write-fault path at load.
-    "xmodify_test",
-];
-
-/// The JIT twins also run with `x64jit=diff` (`arm_x64_diff_<name>`):
+/// The x64 twins also run with `x64jit=diff` (`arm_x64_diff_<name>`):
 /// blocks unchained, each run by the interpreter on a shadow first and
 /// compared, expecting the comparison's line with no divergence
 /// (ARCHITECTURE "The x64 JIT on ARM64"). Not here: xmodify_test (its
@@ -6997,10 +6969,11 @@ const ARM64_X64_DIFF_TWINS: &[&str] = &[
 const X64_ON_ARM64_SYSTEM_DIR: &str = "Windows/SysX8664";
 
 /// The x64 scenario an x64-on-ARM64 twin `arm_x64_<name>` is of.
-/// The same for a JIT twin `arm_x64_jit_<name>`.
+/// The same for its interpreter's twin `arm_x64_interp_<name>` and its
+/// diff twin `arm_x64_diff_<name>`.
 fn x64_twin_base(name: &str) -> Option<&'static str> {
-    if let Some(base) = name.strip_prefix("arm_x64_jit_") {
-        return ARM64_X64_JIT_TWINS.iter().copied().find(|t| *t == base);
+    if let Some(base) = name.strip_prefix("arm_x64_interp_") {
+        return ARM64_X64_TWINS.iter().copied().find(|t| *t == base);
     }
     if let Some(base) = name.strip_prefix("arm_x64_diff_") {
         return ARM64_X64_DIFF_TWINS.iter().copied().find(|t| *t == base);
@@ -7063,7 +7036,6 @@ fn scenarios() -> &'static [Scenario] {
             let Some(base) = BASE_SCENARIOS.iter().find(|s| s.name == *twin) else {
                 panic!("ARM64_X64_TWINS names {twin}, which is no scenario");
             };
-            let name: &'static str = Box::leak(format!("arm_x64_{twin}").into_boxed_str());
             // Its expected lines, and the interpreter's line for each of
             // its programs (`x64emu: <program> (pid ...`).
             let mut expect: Vec<&'static str> =
@@ -7071,30 +7043,27 @@ fn scenarios() -> &'static [Scenario] {
             for program in run_programs(base.cmdline) {
                 expect.push(Box::leak(format!("x64emu: {program}.exe (pid ").into_boxed_str()));
             }
-            all.push(Scenario { name, expect: Vec::leak(expect), ..*base });
-        }
-        for twin in ARM64_X64_JIT_TWINS {
-            let Some(base) = all.iter().find(|s| s.name == format!("arm_x64_{twin}")) else {
-                panic!("ARM64_X64_JIT_TWINS names {twin}, which is not in ARM64_X64_TWINS");
-            };
-            let name: &'static str = Box::leak(format!("arm_x64_jit_{twin}").into_boxed_str());
+            // The interpreter alone (`x64jit=off`).
+            let name: &'static str = Box::leak(format!("arm_x64_interp_{twin}").into_boxed_str());
             let cmdline: &'static str =
-                Box::leak(format!("{} x64jit=on", base.cmdline).into_boxed_str());
-            // The twin's lines, and the JIT's line for each program.
-            let mut expect = base.expect.to_vec();
+                Box::leak(format!("{} x64jit=off", base.cmdline).into_boxed_str());
+            all.push(Scenario { name, cmdline, expect: Vec::leak(expect.clone()), ..*base });
+            // The default, translated: the JIT's line for each program too.
             for program in run_programs(base.cmdline) {
                 expect.push(Box::leak(format!("x64jit: {program}.exe (pid ").into_boxed_str()));
             }
-            let base = *base;
-            all.push(Scenario { name, cmdline, expect: Vec::leak(expect), ..base });
+            let name: &'static str = Box::leak(format!("arm_x64_{twin}").into_boxed_str());
+            all.push(Scenario { name, expect: Vec::leak(expect), ..*base });
         }
         for twin in ARM64_X64_DIFF_TWINS {
-            let Some(base) = all.iter().find(|s| s.name == format!("arm_x64_{twin}")) else {
+            let Some(base) = all.iter().find(|s| s.name == format!("arm_x64_interp_{twin}")) else {
                 panic!("ARM64_X64_DIFF_TWINS names {twin}, which is not in ARM64_X64_TWINS");
             };
             let name: &'static str = Box::leak(format!("arm_x64_diff_{twin}").into_boxed_str());
-            let cmdline: &'static str =
-                Box::leak(format!("{} x64jit=diff", base.cmdline).into_boxed_str());
+            let cmdline: &'static str = Box::leak(
+                format!("{} x64jit=diff", base.cmdline.trim_end_matches(" x64jit=off"))
+                    .into_boxed_str(),
+            );
             // The twin's lines, and the comparison's for each program:
             // blocks compared, none diverged.
             let mut expect = base.expect.to_vec();

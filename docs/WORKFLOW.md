@@ -1638,14 +1638,17 @@ Pitfalls:
   long instruction over two lines) and its opcode in the random
   programs' lists. The simulator learns any A64 form it does not know
   from the Arm ARM's pseudocode, never from the encoder.
-- In the kernel: `x64jit=on` on the command line; the `arm_x64_jit_*`
-  twins (`ARM64_X64_JIT_TWINS`) run the x64 twins so. What a run did is
+- In the kernel the JIT is on by default (`x64jit=on`); `x64jit=off`
+  forces the interpreter alone. The x64 twins (`arm_x64_<name>`,
+  `ARM64_X64_TWINS`) run translated, and each again as
+  `arm_x64_interp_<name>` with `x64jit=off`. What a run did is
   the per-process `x64jit:` line (instructions in translated code and in
   the interpreter, blocks, faults, unaligned accesses, blocks dropped by
   cause, pages left to the interpreter, cache reused) and the ledger's
   `x64jit <opcode> interpreted` rows (what to translate next, by hits).
-  To tell a JIT bug from a program's, run the same twin without
-  `x64jit=on` (`arm_x64_<name>`): the interpreter is the reference.
+  To tell a JIT bug from a program's, run the same twin with
+  `x64jit=off` (`arm_x64_interp_<name>`): the interpreter is the
+  reference.
 - `x64jit=diff` tells a translator bug from a program's without a
   second run: the `arm_x64_diff_*` twins, or any boot with it. Read
   the `x64jit: diverged at` lines: what differed first, then both
@@ -2579,15 +2582,18 @@ its program through LdrInitializeThunk (`arm_startup_test`).
   they ship as files, `user/bin/<program>.exe`, plus
   `USER_PROGRAMS_ARM64`). An image refuses another x64 executable from
   user/bin (xtask's error says so): an ARM64 machine cannot run it.
-- An x64 scenario runs as x64 code on the aarch64 kernel (the
-  interpreter, ARCHITECTURE "x64 programs on ARM64") by naming it in
+- An x64 scenario runs as x64 code on the aarch64 kernel (the JIT and
+  the interpreter, ARCHITECTURE "x64 programs on ARM64") by naming it in
   `ARM64_X64_TWINS`: its twin `arm_x64_<name>` has the same command
   line, expected lines and files, the aarch64 kernel, the program's x64
   build as it is (`x64_twin_programs`), and gala's x64 DLLs bound for
   `Windows/System32` moved to `Windows/SysX8664`
   (`X64_ON_ARM64_SYSTEM_DIR`, `extra_modules`). It also expects the
-  process's `x64emu: <program> (pid ` line, which carries the
-  instruction rate (M/s) to read. `plan_vms` never batches such an image
+  process's `x64emu: <program> (pid ` and `x64jit: <program> (pid `
+  lines (the instruction rate in M/s, and what ran translated). A
+  second twin, `arm_x64_interp_<name>`, runs it with `x64jit=off`
+  (the interpreter alone, expecting only the `x64emu:` line), and one
+  named in `ARM64_X64_DIFF_TWINS` a third, `arm_x64_diff_<name>`. `plan_vms` never batches such an image
   with another kind (`machine_of`). A ratchet: a scenario is added as it
   passes, and one left out for a reason says so beside the list.
 - The per-name lists (NET_SCENARIOS, HOST_PAGE_SCENARIOS, SSH_PORT_22,

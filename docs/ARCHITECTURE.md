@@ -608,8 +608,9 @@ ROADMAP XT step 1: on the aarch64 kernel an x64 Windows program runs
 beside ARM64 ones, its code run by the x86-64 interpreter (the next
 section) in the kernel, as Windows on ARM runs one through its own
 emulator. The NT layer is the same; only the ABI it speaks to the
-process changes. With `x64jit=on` most of the code runs translated at
-EL0 instead (the section "The x64 JIT on ARM64"), from the same loop.
+process changes. Most of the code runs translated at EL0 instead (the
+section "The x64 JIT on ARM64", the default; `x64jit=off` interprets
+everything), from the same loop.
 
 - **The machine** (`arch::runs_machine`: ARM64 and AMD64 on aarch64).
   `abi::Guest::of_machine` makes an AMD64 image's process `Guest::X64`
@@ -685,7 +686,9 @@ EL0 instead (the section "The x64 JIT on ARM64"), from the same loop.
   x64 process; the x64 system DLLs other than ntdll are found through
   ntdll's search, which does not know SysX8664 yet (ROADMAP XT).
 - **Tests**: the `arm_x64_<name>` twins of x64 scenarios
-  (`ARM64_X64_TWINS` in xtask, a ratchet; WORKFLOW "ARM64 twins").
+  (`ARM64_X64_TWINS` in xtask, a ratchet; WORKFLOW "ARM64 twins"),
+  translated by default, and their `arm_x64_interp_<name>` twins with
+  `x64jit=off`.
 
 ## The x86-64 interpreter
 
@@ -837,8 +840,9 @@ translated a block at a time into ARM64 code and run at EL0, instead of
 interpreted one instruction at a time at EL1 (the previous two
 sections). The interpreter stays: whatever the translator does not
 translate is interpreted, so correctness never depends on how much the
-JIT covers, and `x64jit=off` (the default until the JIT's twins pass)
-runs everything interpreted as before. Sources: the Intel SDM and the
+JIT covers. The JIT is the default on aarch64 (`x64jit=on`);
+`x64jit=off` runs everything interpreted, and `x64jit=diff` translates
+and compares each block with the interpreter. Sources: the Intel SDM and the
 AMD64 APM for x86-64, the Arm ARM (DDI 0487) for AArch64 (encodings,
 the pseudocode of the flags, the translation tables), and observed
 behaviour (the native oracle, isa_test). No other translator is
@@ -1018,8 +1022,8 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   section) and the `xmodify_test` twins.
 - **A call into translated code** (`jit::call`): the interpreter's loop
   (`x64_interp::run`) asks the space to run translated code first
-  (`GuestSpace::run_translated`, `jit::run` on the aarch64 kernel with
-  `x64jit=on`). It finds or translates the block at rip under the
+  (`GuestSpace::run_translated`, `jit::run` on the aarch64 kernel
+  unless `x64jit=off`). It finds or translates the block at rip under the
   space's lock, puts the thread's state in a `TrapFrame` (the register
   map above, PSTATE EL0t with NZCV), and `entry`'s
   `gala_aarch64_jit_call` saves the callee-saved registers below the
@@ -1095,9 +1099,10 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   small; `locate` finds a host offset's point); the kernel's side
   above (`arch::aarch64::jit`, the emulated space, the execute-only
   cache, the call and its exits, invalidation and the cache's reuse,
-  chaining, the budget and the IRQ's mark). The `arm_x64_isa_test` twin runs
-  isa_test in the interpreter, the gate of the SSE steps; the
-  `arm_x64_jit_*` twins run the x64 twins with `x64jit=on`.
+  chaining, the budget and the IRQ's mark). The `arm_x64_interp_isa_test` twin
+  runs isa_test in the interpreter, the gate of the SSE steps; the
+  `arm_x64_<name>` twins run the x64 twins translated (the default),
+  the `arm_x64_interp_<name>` twins with `x64jit=off`.
 
 Its tests: `kernel/x64jit`'s unit tests (the encoder's words against
 the Arm ARM's encodings, checked again by `cargo xtask x64jit-check`
@@ -1119,9 +1124,9 @@ table and marks the budget at random IRQs as the kernel does);
 chained against interpreted, with small budgets, IRQs and a table
 whose every empty slot collides; the `arm_x64_diff_*` twins
 (`ARM64_X64_DIFF_TWINS`, `x64jit=diff`, expecting no divergence); the
-`arm_x64_jit_*` twins
-(`ARM64_X64_JIT_TWINS`: `ARM64_X64_TWINS` with `x64jit=on`, expecting
-the `x64jit:` line).
+`arm_x64_<name>` twins (`ARM64_X64_TWINS`, translated by default,
+expecting the `x64jit:` line) and their `arm_x64_interp_<name>`
+references (`x64jit=off`).
 
 ## Boot
 
