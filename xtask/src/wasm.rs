@@ -149,6 +149,7 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "advapi32_test",
     "apc_test",
     "args_test",
+    "chain_test",
     "async_test",
     "caps_test",
     "clusapi_test",
@@ -217,6 +218,7 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "setupapi_test",
     "setupcab_test",
     "slc_test",
+    "smc_test",
     "smpsem_test",
     "spi_test",
     "sspi_test",
@@ -231,6 +233,7 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "timer_test",
     "tls_test",
     "token_test",
+    "tso_test",
     "unimplemented_test",
     "vm_test",
     "wait_test",
@@ -238,6 +241,29 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "wofutil_test",
     "writeback_test",
     "xmllite_test",
+    "xmodify_test",
+];
+
+/// Programs of WASM_PROGRAMS that also run with `x64wasm=diff`
+/// (`wasm_diff_<name>`; ARCHITECTURE "The translator to WebAssembly"):
+/// each block the translator runs is run first by the interpreter on a
+/// shadow and compared, expecting the comparison's line (the run fails
+/// at any divergence: `FAILURE_LINES`). The translator's own test
+/// programs (chain_test: chaining, indirect branches; smc_test: code
+/// written under it; fpu_test: long loops) and programs whose code is
+/// mostly gala's DLLs. Not here: tso_test and xmodify_test (their
+/// threads leave nothing to compare: another thread could change memory
+/// between the two runs).
+pub(crate) const WASM_DIFF_TWINS: &[&str] = &[
+    "chain_test",
+    "smc_test",
+    "fpu_test",
+    "cxx_throw",
+    "exception_test",
+    "kernel32_py_test",
+    "comdlg32_test",
+    "registry_test",
+    "rtl_test",
 ];
 
 /// A wasm scenario of program `program` (its gala-um scenario's command
@@ -265,11 +291,21 @@ fn program_scenario(program: &str, prefix: &str, extra: &str, more: &[String]) -
     })
 }
 
-/// WASM_SCENARIOS and the scenarios of WASM_PROGRAMS.
+/// WASM_SCENARIOS, the scenarios of WASM_PROGRAMS and their twins.
 pub(crate) fn wasm_scenarios() -> Result<Vec<Scenario>> {
     let mut all = WASM_SCENARIOS.to_vec();
     for &program in WASM_PROGRAMS {
         all.push(program_scenario(program, "", "", &[])?);
+    }
+    for &program in WASM_DIFF_TWINS {
+        if !WASM_PROGRAMS.contains(&program) {
+            return Err(format!("WASM_DIFF_TWINS: {program} is not in WASM_PROGRAMS"));
+        }
+        let more = [
+            format!("x64wasm: {program}.exe (pid "),
+            format!("x64wasm: {program}.exe: x64wasm=diff: "),
+        ];
+        all.push(program_scenario(program, "diff_", "x64wasm=diff", &more)?);
     }
     Ok(all)
 }
@@ -757,7 +793,7 @@ pub fn wasm_test(filter: Option<&str>) -> Result {
 /// module and runs each scenario of WASM_SCENARIOS (those whose name
 /// contains `filter`) in Node. `--x64wasm=` runs them in that mode of the
 /// translator to WebAssembly (`x64wasm=` added to each command line that
-/// does not choose one itself). Without a filter, the
+/// does not choose one itself: the twins). Without a filter, the
 /// translator's own tests run first (`translator_test`). A failure keeps
 /// the log, the last frame and the state dump in `target/failed/`.
 pub fn wasm_test_in(filter: Option<&str>, x64wasm: Option<&str>) -> Result {
@@ -1048,6 +1084,15 @@ mod tests {
                     "{file} imports {name}, which PAGE_LOADER does not carry"
                 );
             }
+        }
+    }
+
+    /// The translator's twins name programs the wasm scenarios run.
+    #[test]
+    fn wasm_diff_twins_are_wasm_programs() {
+        let all = wasm_scenarios().unwrap();
+        for program in WASM_DIFF_TWINS {
+            assert!(all.iter().any(|s| s.name == format!("wasm_diff_{program}")));
         }
     }
 }

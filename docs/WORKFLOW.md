@@ -1585,7 +1585,8 @@ translator to WebAssembly", ROADMAP WA milestone 6). Its checks:
 - `cargo xtask wasm-test --x64wasm=<off|on|diff> [filter]`: the
   scenarios in that mode (appended to each command line that names
   none). `diff` compares every block with the interpreter (about 5
-  min for the whole list; `on` about 4, `off` 3). A divergence is
+  min for the whole list; `on` about 4, `off` 3); `wasm_diff_<program>`
+  (`WASM_DIFF_TWINS`) runs in diff mode always. A divergence is
   `x64wasm: diverged at <rip> ...` with both register sets and the
   block's bytes; every scenario fails on it (`FAILURE_LINES`).
 - Each process's `x64wasm:` line says how much ran translated, what

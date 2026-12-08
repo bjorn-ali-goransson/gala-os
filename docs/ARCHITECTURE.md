@@ -765,8 +765,9 @@ interpreter checked refused; random programs over read-only and
 missing pages; loops (chaining, re-entry, budgets, the stop word and
 the generation); code on missing pages; the `status` and `mulhu`
 helpers; every module through `WebAssembly.validate`. The wasm
-scenarios run in the default mode; `wasm-test --x64wasm=<mode>` runs
-every scenario in a mode.
+scenarios run in the default mode; `wasm_diff_<program>`
+(`WASM_DIFF_TWINS`) with `x64wasm=diff`; `wasm-test --x64wasm=<mode>`
+runs every scenario in a mode.
 
 Limits:
 - Not translated yet: SSE (XMM registers are not in the context

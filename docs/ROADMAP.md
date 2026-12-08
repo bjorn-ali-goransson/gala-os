@@ -6657,7 +6657,8 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
       runs on the kernel's memory through a software TLB with the
       interpreter's lazy flags, precise at every exit; code pages
       guarded, written code dropped. `x64wasm=on`, `off` (the default
-      for now), `diff` (each block against the interpreter); `wasm-test --x64wasm=<mode>` runs
+      for now), `diff` (each block against the interpreter: every wasm
+      scenario clean, `WASM_DIFF_TWINS` in CI); `wasm-test --x64wasm=<mode>` runs
       the list in a mode; the crate's tests in Node (2,730 forms
       bit-exact against x64emu, random programs, loops, missing pages)
       run by `wasm-test`. Measured in Node: fpu_test 10x faster,
