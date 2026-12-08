@@ -6709,6 +6709,17 @@ and every byte it writes is measured against Windows' writer.
   among its attributes, in `http://www.w3.org/2000/xmlns/`. Past the
   root element Read is S_FALSE with node type None, IsEOF is true and
   the ReadState EndOfFile.
+- **A Word package's content types**: the 1312-byte
+  `[Content_Types].xml` of Office's own `Default.dotx`, the part every
+  Word document is opened through, is walked whole in `xmllite_test`'s
+  `content_types` module -- every element's qualified name, every
+  attribute's name and value against the literal it must be, and every
+  value checked for being ASCII throughout. Word hands each `PartName`
+  it reads there to Office's name service, which refuses a part name
+  holding a character above 0x7f and reports the package as corrupt, so
+  a value this reader gets wrong is a template that will not open.
+  gala's answers are Windows' own, which is what ruled the reader out
+  of the package failure ROADMAP OF records.
 - **Attributes**: MoveToFirstAttribute, MoveToNextAttribute,
   MoveToAttributeByName (local name and namespace URI; no namespace
   asked for means the attributes in none) and MoveToElement, with the

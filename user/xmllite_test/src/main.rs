@@ -1115,10 +1115,215 @@ fn run() -> Result<u32, u32> {
     props::check(&mut c)?;
     writer::check(&mut c)?;
 
+    // The part a Word package is opened through.
+    content_types::check(&mut c)?;
+
     if c.1 != 0 {
         return Err(c.1);
     }
     Ok(c.0)
+}
+
+/// Office's own `[Content_Types].xml`, the part every Word package is
+/// opened through. Word's package reader parses it with XmlLite and
+/// hands each `PartName` it finds to Office's name service, which
+/// refuses a part name holding a character above 0x7f -- so a value this
+/// reader hands back wrong is a template Word reports as corrupt rather
+/// than a document it opens. The whole part is checked, string for
+/// string, because that is the granularity the failure has.
+mod content_types {
+    use super::*;
+
+    /// The part as a Word template carries it: UTF-8, CRLF after the
+    /// declaration, every element on the one line after it.
+    const DOC: &[u8] = b"\
+         <?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+         \r\n\
+         <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+         <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+         <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+         <Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml\"/>\
+         <Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>\
+         <Override PartName=\"/word/settings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml\"/>\
+         <Override PartName=\"/word/webSettings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.webSettings+xml\"/>\
+         <Override PartName=\"/word/fontTable.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml\"/>\
+         <Override PartName=\"/word/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>\
+         <Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>\
+         <Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/>\
+         </Types>";
+
+    /// Every element the reader hands out, in order, with its attributes
+    /// as (qualified name, value). A namespace declaration is an
+    /// attribute to XmlLite like any other, which is measured here.
+    const WANT: &[(&str, &[(&str, &str)])] = &[
+        ("Types", &[("xmlns", "http://schemas.openxmlformats.org/package/2006/content-types")]),
+        (
+            "Default",
+            &[
+                ("Extension", "rels"),
+                ("ContentType", "application/vnd.openxmlformats-package.relationships+xml"),
+            ],
+        ),
+        ("Default", &[("Extension", "xml"), ("ContentType", "application/xml")]),
+        (
+            "Override",
+            &[
+                ("PartName", "/word/document.xml"),
+                (
+                    "ContentType",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+                ),
+            ],
+        ),
+        (
+            "Override",
+            &[
+                ("PartName", "/word/styles.xml"),
+                (
+                    "ContentType",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml",
+                ),
+            ],
+        ),
+        (
+            "Override",
+            &[
+                ("PartName", "/word/settings.xml"),
+                (
+                    "ContentType",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml",
+                ),
+            ],
+        ),
+        (
+            "Override",
+            &[
+                ("PartName", "/word/webSettings.xml"),
+                (
+                    "ContentType",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.webSettings+xml",
+                ),
+            ],
+        ),
+        (
+            "Override",
+            &[
+                ("PartName", "/word/fontTable.xml"),
+                (
+                    "ContentType",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml",
+                ),
+            ],
+        ),
+        (
+            "Override",
+            &[
+                ("PartName", "/word/theme/theme1.xml"),
+                ("ContentType", "application/vnd.openxmlformats-officedocument.theme+xml"),
+            ],
+        ),
+        (
+            "Override",
+            &[
+                ("PartName", "/docProps/core.xml"),
+                ("ContentType", "application/vnd.openxmlformats-package.core-properties+xml"),
+            ],
+        ),
+        (
+            "Override",
+            &[
+                ("PartName", "/docProps/app.xml"),
+                (
+                    "ContentType",
+                    "application/vnd.openxmlformats-officedocument.extended-properties+xml",
+                ),
+            ],
+        ),
+    ];
+
+    /// Whether a NUL-terminated wide string is ASCII throughout, which
+    /// is what Office asserts of a part name.
+    fn ascii(p: *const u16) -> bool {
+        if p.is_null() {
+            return true;
+        }
+        let mut i = 0;
+        loop {
+            // SAFETY: a NUL-terminated string from the reader, read up
+            // to its NUL.
+            let c = unsafe { *p.add(i) };
+            if c == 0 {
+                return true;
+            }
+            if c >= 0x80 {
+                return false;
+            }
+            i += 1;
+        }
+    }
+
+    pub fn check(c: &mut Checks) -> Result<(), u32> {
+        let mut reader: Obj = null_mut();
+        // SAFETY: out pointers we own, and no malloc of our own.
+        c.hr(unsafe { CreateXmlReader(&IID_IXML_READER, &mut reader, null_mut()) }, S_OK)?;
+        let mut stream = Stream::new(DOC);
+        c.hr(call!(reader, SET_INPUT, fn(Obj) -> HResult, stream.obj()), S_OK)?;
+
+        let mut seen = 0usize;
+        let mut ends = 0u32;
+        loop {
+            let mut ty = 0u32;
+            let hr = call!(reader, READ, fn(*mut u32) -> HResult, &mut ty);
+            if hr == S_FALSE {
+                break;
+            }
+            c.hr(hr, S_OK)?;
+            if ty == NODE_END_ELEMENT {
+                ends += 1;
+                continue;
+            }
+            if ty != NODE_ELEMENT {
+                continue;
+            }
+            if seen >= WANT.len() {
+                c.ok(false, seen as u64)?;
+                break;
+            }
+            let (name, attrs) = WANT[seen];
+            let (hr, p, len) = string(reader, GET_QUALIFIED_NAME);
+            c.hr(hr, S_OK)?;
+            c.text(p, len, name)?;
+
+            let mut n = 0usize;
+            let mut hr = call!(reader, MOVE_TO_FIRST_ATTRIBUTE, fn() -> HResult,);
+            while hr == S_OK {
+                if n >= attrs.len() {
+                    c.ok(false, n as u64)?;
+                    break;
+                }
+                let (h, p, len) = string(reader, GET_QUALIFIED_NAME);
+                c.hr(h, S_OK)?;
+                c.text(p, len, attrs[n].0)?;
+                let (h, p, len) = string(reader, GET_VALUE);
+                c.hr(h, S_OK)?;
+                c.text(p, len, attrs[n].1)?;
+                c.ok(ascii(p), u64::from(len))?;
+                n += 1;
+                hr = call!(reader, MOVE_TO_NEXT_ATTRIBUTE, fn() -> HResult,);
+            }
+            c.hr(hr, S_FALSE)?;
+            c.eq(n as u64, attrs.len() as u64)?;
+            c.hr(call!(reader, MOVE_TO_ELEMENT, fn() -> HResult,), S_OK)?;
+            seen += 1;
+        }
+
+        // Ten parts and the root, and the root's end tag is the only one
+        // the document has: every other element closes itself.
+        c.eq(seen as u64, WANT.len() as u64)?;
+        c.eq(u64::from(ends), 1)?;
+        c.eq(u64::from(call!(reader, RELEASE, fn() -> u32,)), 0)?;
+        Ok(())
+    }
 }
 
 #[unsafe(no_mangle)]

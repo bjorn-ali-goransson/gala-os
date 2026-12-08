@@ -1733,7 +1733,15 @@ fn dump_node(shown: &str, volume_path: &str, depth: u32) {
     // A binary file (a NUL in its first 4 KiB, not UTF-16 text: ODT's
     // downloaded cabinets beside its log) is named, not printed.
     if !utf16 && data.iter().take(4096).any(|&b| b == 0) {
-        info!("dump: {shown}: {} bytes, binary, not shown", file.len());
+        // Named and summed rather than printed: a CRC is what tells a
+        // guest's copy of a package from the copy it was installed
+        // from, and a line that only says "binary" answers nothing when
+        // the question is whether the bytes are the same ones.
+        info!(
+            "dump: {shown}: {} bytes, binary, crc32 {:#010x}",
+            file.len(),
+            crate::fs::log::crc32(0, &file)
+        );
         return;
     }
     info!(

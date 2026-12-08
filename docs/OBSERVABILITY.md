@@ -3030,8 +3030,10 @@ directory (`office_install`: `dump=C:/gala/odtlog,C:/Users/Public`). A directory
 each file below it (4 levels deep), for logs whose names carry a date
 or machine name; UTF-16LE text (a byte-order mark, or ASCII's zero high
 bytes) is shown as text; a binary file (a NUL in the first 4 KiB of what
-the program wrote) is one line with its size (`binary, not shown`); a
-missing path is one line with its status.
+the program wrote) is one line with its size and the CRC-32 of its
+bytes (`binary, crc32 0x...`), which is what tells a guest's copy of a
+package from the copy it was installed from; a missing path is one line
+with its status.
 A file's padding -- the run of NUL from the last byte the program wrote
 to the end of a file it preallocated -- is counted and not printed
 (`(4192 bytes, the last 4096 of them NUL padding and not printed)`),
