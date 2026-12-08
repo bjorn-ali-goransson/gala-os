@@ -1020,8 +1020,8 @@ export const ar: Record<string, string> = {
     "مشغّلات Windows، مرحلية ومعزولة",
   "Run it in your browser":
     "شغّلها في متصفحك",
-  "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per thread, the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter. It runs on this site; making programs fast there is next.":
-    "منصة ثالثة إلى جانب العتاد المجرّد وLinux: النواة مترجمة إلى WebAssembly، لكل خيط Web Worker خاص به، وسطح المكتب مرسوم على canvas، وبرامج Windows يشغّلها مفسّر لتعليمات x86-64. تعمل على هذا الموقع، والخطوة التالية جعل البرامج سريعة فيها.",
+  "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per thread, the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly. It runs on this site; making programs fast there is under way.":
+    "منصة ثالثة إلى جانب العتاد المجرّد وLinux: النواة مترجمة إلى WebAssembly، لكل خيط Web Worker خاص به، وسطح المكتب مرسوم على canvas، وبرامج Windows يشغّلها مفسّر لتعليمات x86-64 وتُترجَم شيفرتها الأكثر تنفيذًا إلى WebAssembly. تعمل على هذا الموقع، والعمل جارٍ على جعل البرامج سريعة فيها.",
   "In your browser, or from bootable images of the latest build for a virtual machine or a PC. The images are early developer images: they show the kernel booting and running programs, not a desktop to use yet.":
     "في متصفحك، أو من صور قابلة للإقلاع لأحدث بناء، لآلة افتراضية أو لحاسوب شخصي. الصور نسخ مبكرة للمطوّرين: تُظهر النواة وهي تُقلع وتشغّل البرامج، لا سطح مكتب للاستخدام بعد.",
   "gala in your browser":
@@ -1066,10 +1066,10 @@ export const ar: Record<string, string> = {
     "أخفِ سجل النواة",
   "Home":
     "الرئيسية",
-  "This is the gala kernel itself, compiled to WebAssembly and running in this tab: the same NT layer, window manager and desktop that boot on a PC, drawn on a canvas. The programs on its start menu are real 64-bit Windows programs, run by an interpreter one x86-64 instruction at a time.":
-    "هذه نواة gala نفسها، مترجمة إلى WebAssembly وتعمل في هذا اللسان: طبقة NT نفسها، ومدير النوافذ وسطح المكتب نفسهما اللذان يُقلعان على الحاسوب، مرسومة على canvas. والبرامج في قائمة ابدأ برامج Windows حقيقية بـ64 بت، يشغّلها مفسّر تعليمةً تعليمةً من تعليمات x86-64.",
-  "Slow on purpose. The kernel and the desktop run as WebAssembly, close to native speed, but every instruction of a Windows program is interpreted: File Explorer takes ten seconds or more to open, and Task Manager longer. Translating x86-64 to WebAssembly instead is the next step.":
-    "بطيئة عن قصد. النواة وسطح المكتب يعملان بـWebAssembly بسرعة قريبة من السرعة الأصلية، أما كل تعليمة من برنامج Windows فتُفسَّر: يستغرق مستكشف الملفات عشر ثوانٍ أو أكثر ليفتح، ومدير المهام أطول. والخطوة التالية ترجمة x86-64 إلى WebAssembly بدل تفسيرها.",
+  "This is the gala kernel itself, compiled to WebAssembly and running in this tab: the same NT layer, window manager and desktop that boot on a PC, drawn on a canvas. The programs on its start menu are real 64-bit Windows programs, their x86-64 code interpreted one instruction at a time and, where it runs often, translated to WebAssembly.":
+    "هذه نواة gala نفسها، مترجمة إلى WebAssembly وتعمل في هذا اللسان: طبقة NT نفسها، ومدير النوافذ وسطح المكتب نفسهما اللذان يُقلعان على الحاسوب، مرسومة على canvas. والبرامج في قائمة ابدأ برامج Windows حقيقية بـ64 بت، يفسّر شيفرتها x86-64 مفسّرٌ تعليمةً تعليمةً، ويُترجَم ما يتكرر تنفيذه منها إلى WebAssembly.",
+  "Slow on purpose. The kernel and the desktop run as WebAssembly, close to native speed, but a Windows program's code is interpreted until it has run often enough to be translated to WebAssembly: File Explorer takes about eight seconds to open, and Task Manager longer. Translating more of x86-64, and off the program's thread, is next.":
+    "بطيئة عن قصد. النواة وسطح المكتب يعملان بـWebAssembly بسرعة قريبة من السرعة الأصلية، أما شيفرة برنامج Windows فتُفسَّر إلى أن يتكرر تنفيذها بما يكفي لتُترجَم إلى WebAssembly: يستغرق مستكشف الملفات نحو ثماني ثوانٍ ليفتح، ومدير المهام أطول. والخطوة التالية ترجمة المزيد من x86-64، وخارج خيط البرنامج.",
   "Start gala":
     "شغّل gala",
   "Downloads about {size} the first time.":

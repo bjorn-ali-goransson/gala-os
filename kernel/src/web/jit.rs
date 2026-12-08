@@ -9,10 +9,9 @@
 //! block leaves to it (an INTERP exit), the memory a block's TLB does not
 //! cover (a MEM exit), code under the trap flag.
 //!
-//! `x64wasm=<off|on|diff>` (off by default until `cargo xtask wasm-test`
-//! passes with it on): off, the interpreter alone; on; diff, one block at
-//! a time, each run first by the interpreter on a shadow (nothing
-//! written, its stores logged) and compared.
+//! `x64wasm=<off|on|diff>` (on by default): off, the interpreter alone;
+//! on; diff, one block at a time, each run first by the interpreter on a
+//! shadow (nothing written, its stores logged) and compared.
 //!
 //! Who holds what (ARCHITECTURE "The translator to WebAssembly", caches):
 //! - the process (its space, `SoftSpace::jit`): `Cache`, its modules'
@@ -49,7 +48,7 @@ const OFF: u8 = 0;
 const ON: u8 = 1;
 const DIFF: u8 = 2;
 
-static MODE: AtomicU8 = AtomicU8::new(OFF);
+static MODE: AtomicU8 = AtomicU8::new(ON);
 
 /// `x64wasm=<on|off|diff>` from the command line (`None`: not given, the
 /// default); the mode the boot runs with is logged either way.

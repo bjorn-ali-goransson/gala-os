@@ -1525,8 +1525,8 @@ runs `wasm::WASM_SCENARIOS` in Node: `wasm_desktop` is
 `desktop_at_boot`'s screen check (`SCREEN_SCENARIOS`, the same steps
 as QEMU's), its QEMU monitor input translated to page input by
 `wasm::web_input`; `wasm_hello` and `wasm_<program>` for each of
-`WASM_PROGRAMS` run programs (interpreted, translated with
-`x64wasm=on`: "The translator to WebAssembly" below) from a bundle xtask makes
+`WASM_PROGRAMS` run programs (translated: "The translator to
+WebAssembly" below) from a bundle xtask makes
 (`target/wasm/<scenario>.bundle.bin`), node-run.mjs exiting with the
 program's status, which the scenario compares; `wasm_gui_test` and
 `wasm_launch` are GUI programs' screen checks (a program's window,
@@ -1586,7 +1586,8 @@ translator to WebAssembly", ROADMAP WA milestone 6). Its checks:
   scenarios in that mode (appended to each command line that names
   none). `diff` compares every block with the interpreter (about 5
   min for the whole list; `on` about 4, `off` 3); `wasm_diff_<program>`
-  (`WASM_DIFF_TWINS`) runs in diff mode always. A divergence is
+  (`WASM_DIFF_TWINS`) runs in diff mode always, `wasm_interp_<program>`
+  (`WASM_INTERP_TWINS`) with the interpreter alone. A divergence is
   `x64wasm: diverged at <rip> ...` with both register sets and the
   block's bytes; every scenario fails on it (`FAILURE_LINES`).
 - Each process's `x64wasm:` line says how much ran translated, what

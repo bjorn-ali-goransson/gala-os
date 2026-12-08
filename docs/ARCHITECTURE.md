@@ -533,7 +533,7 @@ the desktop are the same code.
 - **User mode** (`web/entry.rs`): a program thread runs its x86-64
   code in the interpreter (`arch::x64_interp::run::<Unmirrored,
   Interpreted>`, the next section) on the thread's own Worker, its hot
-  regions translated to WebAssembly modules with `x64wasm=on` ("The translator to
+  regions translated to WebAssembly modules ("The translator to
   WebAssembly" below); system calls, exceptions and the user-return
   hook are the NT layer's, as on gala-um. Another thread asks it to
   pass through the hook (an APC, a suspension, its end) with a
@@ -615,8 +615,8 @@ kernel calls it through its function table. The web counterpart of
 "The x64 JIT on ARM64", with that design's choices where the platform
 allows (the interpreter as reference and fallback, the lazy flags
 record, precise state at every exit, write-protected code, a diff
-mode). `x64wasm=on`, `x64wasm=off` (the interpreter alone; the
-default until the wasm scenarios pass translated), `x64wasm=diff` (each block compared with the interpreter).
+mode). `x64wasm=on` (the default), `x64wasm=off` (the interpreter
+alone), `x64wasm=diff` (each block compared with the interpreter).
 Sources: the WebAssembly Core Specification 2.0 (binary format,
 validation) and its threads proposal (shared memory, atomics), the
 Intel SDM and the AMD64 APM, and x64emu's observed behaviour (the
@@ -765,9 +765,10 @@ interpreter checked refused; random programs over read-only and
 missing pages; loops (chaining, re-entry, budgets, the stop word and
 the generation); code on missing pages; the `status` and `mulhu`
 helpers; every module through `WebAssembly.validate`. The wasm
-scenarios run in the default mode; `wasm_diff_<program>`
-(`WASM_DIFF_TWINS`) with `x64wasm=diff`; `wasm-test --x64wasm=<mode>`
-runs every scenario in a mode.
+scenarios run translated; `wasm_diff_<program>` (`WASM_DIFF_TWINS`)
+with `x64wasm=diff`, `wasm_interp_<program>` (`WASM_INTERP_TWINS`, the
+translator's own test programs) with `x64wasm=off`; `wasm-test
+--x64wasm=<mode>` runs every scenario in a mode.
 
 Limits:
 - Not translated yet: SSE (XMM registers are not in the context
@@ -1585,7 +1586,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `ledger_except=<text>[,<text>...]` | keep the gaps whose names hold one of the texts (without regard to case, a text being a part of a name) out of the missing-features ledger, so that its 512 records go to the rest: one text covers a family a program reports in every module it loads -- `register_frame` is 86 of the 409 records a Word startup leaves. An excluded gap takes no name, no record and no hit, and every dump says how many records each text kept out (`?except` lines), the texts that kept out none included, so that a name a dump does not carry reads as the filter's doing and not as a gap the program never hit. Sixteen texts at most, of 160 bytes of plain text each; a value that is not one is refused outright and every gap is recorded, as without it (OBSERVABILITY "Missing-features ledger"; scenario `ledger_except`) |
 | `wallpaper=<name>` | pin the desktop's wallpaper (`drawn` for the drawn one; screen checks pin one) |
 | `presenter=test`, `presenter=none` | a headless desktop: the console session's desktop is shown by a frame in memory (screen checks read it) or by nothing, with or without a screen; every session's desktop is live ("Presenters") |
-| `x64wasm=on`, `x64wasm=off`, `x64wasm=diff` | the web platform: program code translated to WebAssembly where hot, the interpreter alone (the default for now), or each translated block compared with the interpreter ("The translator to WebAssembly") |
+| `x64wasm=on`, `x64wasm=off`, `x64wasm=diff` | the web platform: program code translated to WebAssembly where hot (the default), the interpreter alone, or each translated block compared with the interpreter ("The translator to WebAssembly") |
 | `noscreen` | keep the console on the serial port only (no framebuffer text) |
 | `display=virtio` | the screen is the first virtio-gpu instead of the bootloader's framebuffer (`display=fb`, the default); without one the framebuffer is used ("Plan: graphics and GPU", G1) |
 | `profile=server` | never bring up the graphical interface: nothing draws a desktop even with a screen (each session's keeps its windows, shown by none), `console=` starts no console window (ROADMAP SD) |

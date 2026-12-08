@@ -111,7 +111,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "In a web browser",
         path: "kernel/src/web",
         status: "building",
-        what: "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per thread, the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter. It runs on this site; making programs fast there is next.",
+        what: "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per thread, the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly. It runs on this site; making programs fast there is under way.",
       },
     ],
   },
@@ -970,8 +970,8 @@ export const browser = {
   link: "Run it in your browser",
   teaser:
     "The real kernel, compiled to WebAssembly, in a browser tab: its desktop on a canvas and real Windows programs on its start menu. Nothing to install.",
-  lede: "This is the gala kernel itself, compiled to WebAssembly and running in this tab: the same NT layer, window manager and desktop that boot on a PC, drawn on a canvas. The programs on its start menu are real 64-bit Windows programs, run by an interpreter one x86-64 instruction at a time.",
-  slow: "Slow on purpose. The kernel and the desktop run as WebAssembly, close to native speed, but every instruction of a Windows program is interpreted: File Explorer takes ten seconds or more to open, and Task Manager longer. Translating x86-64 to WebAssembly instead is the next step.",
+  lede: "This is the gala kernel itself, compiled to WebAssembly and running in this tab: the same NT layer, window manager and desktop that boot on a PC, drawn on a canvas. The programs on its start menu are real 64-bit Windows programs, their x86-64 code interpreted one instruction at a time and, where it runs often, translated to WebAssembly.",
+  slow: "Slow on purpose. The kernel and the desktop run as WebAssembly, close to native speed, but a Windows program's code is interpreted until it has run often enough to be translated to WebAssembly: File Explorer takes about eight seconds to open, and Task Manager longer. Translating more of x86-64, and off the program's thread, is next.",
   what: [
     "The start menu opens with the Windows key (or the button below the screen) or a click on the start button.",
     "Command Prompt, the Hello window, Task Manager and File Explorer start from its tiles; Win+E opens File Explorer.",

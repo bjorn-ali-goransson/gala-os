@@ -6497,7 +6497,7 @@ runs programs: `wasm_hello` and 95 of gala-um's programs in Node, a
 third execution of the suite in CI's `wasm` job; threads start on a
 pool of started Workers; GUI programs on the canvas, started from the
 desktop: gui_test, File Explorer, Task Manager), 6 under way (hot code
-translated to WebAssembly with `x64wasm=on`). The design below
+translated to WebAssembly: `x64wasm=on`, the default). The design below
 is ARCHITECTURE "The web platform", "The translator to WebAssembly",
 "The x86-64 interpreter" and docs/GALA_WEB.md; what stays to do is
 milestones 2, 4 and 6, and the page checked in Firefox and Safari.
@@ -6656,9 +6656,9 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
       compiles it into the kernel's function table, translated code
       runs on the kernel's memory through a software TLB with the
       interpreter's lazy flags, precise at every exit; code pages
-      guarded, written code dropped. `x64wasm=on`, `off` (the default
-      for now), `diff` (each block against the interpreter: every wasm
-      scenario clean, `WASM_DIFF_TWINS` in CI); `wasm-test --x64wasm=<mode>` runs
+      guarded, written code dropped. `x64wasm=on` (the default), `off`,
+      `diff` (each block against the interpreter: every wasm scenario
+      clean, `WASM_DIFF_TWINS` in CI); `wasm-test --x64wasm=<mode>` runs
       the list in a mode; the crate's tests in Node (2,730 forms
       bit-exact against x64emu, random programs, loops, missing pages)
       run by `wasm-test`. Measured in Node: fpu_test 10x faster,

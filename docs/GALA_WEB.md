@@ -8,8 +8,8 @@ files, the JavaScript side and what a failure leaves behind.
 Status: milestones 1 and 3 done, 2 and 4 under way, 5 done on its
 branch (live on gala-os.com/try/ once merged and published). The desktop
 boots, is drawn on a canvas and takes the page's pointer, keys and wheel;
-programs run, their x86-64 code in the interpreter or, with
-`x64wasm=on`, translated to WebAssembly where hot (ARCHITECTURE "The translator to WebAssembly",
+programs run, their hot x86-64 code translated to WebAssembly and the
+rest in the interpreter (ARCHITECTURE "The translator to WebAssembly",
 "The x86-64 interpreter"), their files from the page's bundle: hello.exe and
 95 of gala-um's test programs pass as wasm scenarios
 (`wasm_<program>`); GUI programs show their windows on the canvas
@@ -36,8 +36,8 @@ Needs Node 22 or later (`XTASK_NODE` names another binary) and, for
 `NODE_PATH`). The page's command line is `?cmdline=` (default
 `presenter=test`); `wallpaper=`, `presenter=` and the kernel's other
 options apply as at a kernel's boot where the platform has them;
-`x64wasm=off|on|diff` is the web's own (the translator; `off` by
-default for now).
+`x64wasm=off|on|diff` is the web's own (the translator; `on` by
+default).
 
 The build is xtask's alone (`wasm::build`): `cargo build -p gala_wasm
 --target wasm32-unknown-unknown --profile wasm

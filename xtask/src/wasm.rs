@@ -266,6 +266,15 @@ pub(crate) const WASM_DIFF_TWINS: &[&str] = &[
     "rtl_test",
 ];
 
+/// Programs of WASM_PROGRAMS that also run with `x64wasm=off`
+/// (`wasm_interp_<name>`): the interpreter alone, which the translator
+/// hands every instruction it leaves, keeps its own run of the programs
+/// that test the translator's ground (chaining, code that changes,
+/// memory ordering, floating point, the ISA's corners) now that the
+/// default translates them.
+pub(crate) const WASM_INTERP_TWINS: &[&str] =
+    &["chain_test", "smc_test", "tso_test", "xmodify_test", "fpu_test", "isa_test"];
+
 /// A wasm scenario of program `program` (its gala-um scenario's command
 /// line with `presenter=none` and `extra`, its expected lines with the
 /// interpreter's line and `more`): `wasm_<prefix><program>`.
@@ -306,6 +315,12 @@ pub(crate) fn wasm_scenarios() -> Result<Vec<Scenario>> {
             format!("x64wasm: {program}.exe: x64wasm=diff: "),
         ];
         all.push(program_scenario(program, "diff_", "x64wasm=diff", &more)?);
+    }
+    for &program in WASM_INTERP_TWINS {
+        if !WASM_PROGRAMS.contains(&program) {
+            return Err(format!("WASM_INTERP_TWINS: {program} is not in WASM_PROGRAMS"));
+        }
+        all.push(program_scenario(program, "interp_", "x64wasm=off", &[])?);
     }
     Ok(all)
 }
@@ -1093,6 +1108,9 @@ mod tests {
         let all = wasm_scenarios().unwrap();
         for program in WASM_DIFF_TWINS {
             assert!(all.iter().any(|s| s.name == format!("wasm_diff_{program}")));
+        }
+        for program in WASM_INTERP_TWINS {
+            assert!(all.iter().any(|s| s.name == format!("wasm_interp_{program}")));
         }
     }
 }
