@@ -16816,7 +16816,9 @@ File Explorer, with the WSL distributions beside the drives. Code:
 `kernel/src/nt/wslfs.rs` (`\\wsl.localhost`: "The WSL facade"),
 `user/shellns` (the namespace's model, host-tested with `cargo test -p
 shellns`), `user/shell32/src/namespace.rs` (IShellFolder, IShellItem and
-the item ID list functions), `user/explorer` (gala's `explorer.exe`: the
+the item ID list functions) with `props.rs` (property stores),
+`ctxmenu.rs` (context menus and data objects) and `recycle.rs` (the
+Recycle Bin's store), `user/explorer` (gala's `explorer.exe`: the
 library is the view's model, `cargo test -p explorer`; `main.rs` the
 window), `nt::desktop` (Win+E, the start menu's tile). Test:
 `explorer_test`, scenario `explorer` (screen check `EXPLORER_SCREEN`).
@@ -16825,13 +16827,21 @@ window), `nt::desktop` (Win+E, the start menu's tile). Test:
 
 - **The tree**: the desktop (the empty list) holds This PC
   (`::{20D04FE0-3AEA-1069-A2D8-08002B30309D}`, the drives
-  GetLogicalDrives names, each "<label> (C:)" or "Local Disk (C:)") and
+  GetLogicalDrives names, each "<label> (C:)" or "Local Disk (C:)"), the
+  Recycle Bin (`::{645FF040-5081-101B-9F08-00AA002F954E}`) and
   Linux (`::{B2B4A4D1-2754-4140-A2EB-9A76D9D7CDC6}`, WSL's folder: listed
   when a distribution is registered), which holds each distribution
   registered for the user (HKCU\...\Lxss, State 1) by name; below a
   drive or a distribution, its files. gala's UI says "Linux"; the
   parsing names keep WSL's (`\\wsl.localhost\<distro>\...`; `\\wsl$` is
   parsed too).
+- **The user's own Desktop**: after those roots the desktop lists the
+  files of the user's Desktop directory (CSIDL_DESKTOPDIRECTORY), each
+  one SHITEMID below the empty list (a file-system item with no root
+  above it: `shellns::fs_path` resolves it against that directory), and
+  ParseDisplayName of a bare name on the desktop folder gives that
+  item. The same file also parses through This PC, from its path, as it
+  does on Windows, where one file is reachable both ways.
 - **Item ID lists** are gala's own (Windows' formats are not
   documented): one SHITEMID per level, `cb`, `b"gala"`, a kind (a root's
   CLSID, a drive letter, a file-system item's attributes and name, a
@@ -16885,13 +16895,68 @@ window), `nt::desktop` (Win+E, the start menu's tile). Test:
   When the command's program is `wsl.exe` and the document is in a
   distribution (`\\wsl.localhost\<d>\...`), `%1` is its Linux path: an
   association can run a Linux program on a Linux file.
-- **Limits** (each ledgered where met): BindToStorage,
-  CreateViewObject and GetUIObjectOf (context menus, data objects,
-  icons, IShellView), handlers other than the folder and its items
-  (`shell32.dll!IShellItem::BindToHandler`), IShellItem2 and property
-  stores, the Recycle Bin, network locations and libraries; the desktop
-  does not list the files of the user's Desktop directory;
-  SHBrowseForFolderW and IFileDialog do not use it yet (step 2's rest).
+- **The Recycle Bin** (`recycle.rs`): a namespace folder over the
+  store Windows uses, `C:\$Recycle.Bin\<the user's SID>` (the SID from
+  the process token, ConvertSidToStringSidW), a deleted item in two
+  files there, `$R<6 chars><ext>` (the item itself, moved) and
+  `$I<the same 6 chars><ext>` (its record). Only the directory and the
+  name conventions are Windows': the record's bytes are gala's own
+  format (NT's is not documented) - a version, the size, the FILETIME
+  of the delete, the name's length in UTF-16 units including its NUL,
+  then the path it came from. SHFileOperationW's FO_DELETE with
+  FOF_ALLOWUNDO puts an item away (the record written first, so a
+  failed move leaves nothing behind), without it the item is deleted;
+  the bin lists every drive's store, pairing each record with its `$R`
+  file and passing over a record whose file is gone. A deleted item's
+  display name is the path it came from, its editing name and
+  System.ItemNameDisplay the base name, its parsing name and
+  FILESYSPATH the `$R` file; it can be moved or deleted, not copied or
+  renamed (SFGAO). Restoring and emptying are step 1's rest.
+- **Property stores** (`props.rs`): an item's own properties, two ways
+  in to the same store - IShellItem2 (GetPropertyStore, GetProperty and
+  the typed getters GetString, GetUInt32, GetUInt64, GetFileTime,
+  GetInt32, GetBool) and SHGetPropertyStoreFromParsingName /
+  SHGetPropertyStoreFromIDList / BindToHandler(BHID_PropertyStore).
+  IPropertyStore answers GetCount, GetAt and GetValue over a copy taken
+  when the store is made; it is read-only (SetValue and Commit are
+  STG_E_ACCESSDENIED, as Windows answers for a file system item's
+  store), and a key it has no value for is S_OK with VT_EMPTY. The keys
+  are the shell's own measured set: System.ItemNameDisplay, ItemName,
+  ItemType and ItemTypeText (`fileinfo.rs` names the kind), FileName,
+  FileExtension, FileAttributes, Size, DateModified/Created/Accessed,
+  ItemDate, IsFolder, ParsingName and ParsingPath,
+  ItemFolderNameDisplay and ItemFolderPathDisplay, ItemPathDisplay,
+  System.Recycle.DeletedFrom and DateDeleted for a deleted item.
+  GetString writes a number out in decimal and GetUInt32 of a string is
+  TYPE_E_TYPEMISMATCH, a value the item has not is
+  HRESULT_FROM_WIN32(ERROR_NOT_FOUND) - each measured. Strings are
+  VT_LPWSTR (Windows' BHID_PropertyStore store answers some as VT_BSTR;
+  the text is the same).
+- **Context menus and data objects** (`ctxmenu.rs`):
+  IShellFolder::GetUIObjectOf and BindToHandler's BHID_SFUIObject and
+  BHID_DataObject hand out an IContextMenu or an IDataObject over the
+  children named. The menu holds the shell's own verbs - open, cut,
+  copy, delete, rename, properties for a file-system item, open and
+  properties for a virtual folder, delete and properties for a deleted
+  one - with open the default item (SetMenuDefaultItem);
+  QueryContextMenu returns how many it added, InvokeCommand takes a
+  verb or an offset (open runs ShellExecuteW, copy and cut fill the
+  clipboard as explorer.exe does, delete puts the item in the Recycle
+  Bin) and GetCommandString answers GCS_VERBA/W and GCS_HELPTEXTA/W.
+  The data object offers CF_HDROP (a DROPFILES of the paths) and
+  CFSTR_SHELLIDLIST (a CIDA: the parent's list and each child's), so a
+  program that pastes or receives a drop from gala's shell sees the same
+  two formats Windows' does; QueryGetData of another format is S_FALSE
+  (measured), GetData of one DV_E_FORMATETC.
+- **Limits** (each ledgered where met): BindToStorage and
+  CreateViewObject (no IShellView: gala's explorer.exe draws its own
+  view), icons through GetUIObjectOf (IExtractIconW) and IDropTarget,
+  handlers of BindToHandler other than those above
+  (`shell32.dll!IShellItem::BindToHandler`),
+  IPropertyDescriptionList, restoring an item from the Recycle Bin or
+  emptying it, a deleted folder's children, network locations and
+  libraries; SHBrowseForFolderW and IFileDialog do not use the
+  namespace yet (step 2's rest).
 
 ### The program (step 2)
 
@@ -16922,8 +16987,9 @@ window), `nt::desktop` (Win+E, the start menu's tile). Test:
 - **Operations** (step 3's start): Copy (Ctrl+C: the file as CF_HDROP on
   the clipboard), Cut (Ctrl+X: as Copy, and the paste of exactly those
   files moves them, FO_MOVE), Paste (Ctrl+V: SHFileOperationW's FO_COPY
-  into the folder), Rename (F2: the name typed, Enter; MoveFileW), Delete (SHFileOperationW's FO_DELETE: for good, as gala has
-  no Recycle Bin), New folder (Ctrl+Shift+N: "New folder", "New folder
+  into the folder), Rename (F2: the name typed, Enter; MoveFileW), Delete
+  (SHFileOperationW's FO_DELETE with FOF_ALLOWUNDO: into the Recycle
+  Bin; Shift+Delete for good), New folder (Ctrl+Shift+N: "New folder", "New folder
   (2)", ...), Open in Terminal (cmd.exe in a Windows folder; `wsl -d
   <distro> -- cd <dir> && exec /bin/sh -l` in a Linux one, in a new
   console), Properties (name, type, location, size, time; for a Linux

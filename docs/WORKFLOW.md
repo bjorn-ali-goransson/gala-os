@@ -3279,9 +3279,11 @@ A root is what its workload opened on real 26.04, traced:
 
 - Scenario `explorer` (`cargo xtask boot-test 'explorer$'`): UEFI with
   `user/explorer_test`, which imports the busybox distribution `bb`,
-  checks `\\wsl.localhost` paths (part A) and shell32's namespace (part
-  B), registers `.galatxt` (HKCU\Software\Classes) to its own `open`
-  mode, writes `C:\explorer.d\files\notes.galatxt` and prints
+  checks `\\wsl.localhost` paths (part A), shell32's namespace (part B)
+  and the namespace's rest (part D: the desktop's own files, the
+  Recycle Bin and a delete into it, property stores, context menus and
+  data objects), registers `.galatxt` (HKCU\Software\Classes) to its
+  own `open` mode, writes `C:\explorer.d\files\notes.galatxt` and prints
   `explorer_test: ready`; EXPLORER_SCREEN presses Win+E, types
   `C:\explorer.d\files` in the address bar, copies the file (Ctrl+C),
   clicks the navigation pane's Linux node, opens `bb` and its `tmp`
@@ -3316,6 +3318,17 @@ A root is what its workload opened on real 26.04, traced:
   `explorer: closed`; the ledger's `shell32.dll!IShellFolder::...` and
   `explorer.exe!...` lines are what the namespace or the program could
   not do; `UNC path` is a UNC path to a server other than WSL's.
+- Part D runs on this host's real Windows too (build
+  `explorer_test.exe` and run it), which is the oracle for every answer
+  it checks; it uses the user's own Desktop and Recycle Bin, so it
+  takes away the file it put on the Desktop and both files (`$R` and
+  `$I`) of the item it deleted. Two of its answers are gala's own and
+  say so (`info: ... differs from gala`): Windows has a Rename item
+  whose canonical verb GetCommandString does not give, and an icon
+  handler from GetUIObjectOf, which gala has not. Part D needs no WSL
+  distribution; parts A and B do, so a differential run on a host
+  without a `bb` distribution reaches part D only with parts A and B
+  skipped.
 - Pitfalls: QEMU's monitor cannot double-click (each press comes 0.75 s
   after the command before it): steps select with a click and open
   with Enter. The steps' positions assume C: is the only drive (the

@@ -275,7 +275,7 @@ has a section under "Open items".
 | SU | Security updates: where fixes come from and how they reach machines | planned | gala's dependencies, its own code, Windows' advisories, vendors' security releases for installed applications; delivery through R8 |
 | CS | Crash-safe: no hard resets, a kind crash screen | planned | the kernel restarts itself through R9's handover; the last-resort path saves and explains |
 | TM | A task manager for Windows and Linux programs alike | in progress | steps 1-4 done (`taskmgr`: one list of both personalities, gala's taskmgr.exe ending one of each, "Not responding", every metric's last minute as a sparkline); inspection next, then statistics (p50/p95/p99, the busiest threads, where they wait) and a Copy button for pasting a view into an agent |
-| EX | A file explorer over every file system | in progress | steps 1-2 done (the drives and the WSL distributions in one tree) and part of 3-4 (`explorer`); next the namespace's rest (Desktop, Recycle Bin, context menus), file dialogs, drag and drop |
+| EX | A file explorer over every file system | in progress | steps 1-2 done (the drives and the WSL distributions in one tree, the user's Desktop, the Recycle Bin, property stores, context menus and data objects) and part of 3-4 (`explorer`, delete to the Recycle Bin); next restoring from the bin, file dialogs, drag and drop |
 | PK | `gala install` over winget manifests | in progress | zip/portable installs per user and machine-wide, NSIS installs and a real Inno Setup install (Inno Setup 7.1.1: installed with its Start menu shortcuts and `.iss` association, run, uninstalled), on the winget resolver (selection, dependencies, ARP matching); MSI and MSIX readers |
 | SN | Snapshots: whole machines, then single programs, from the command line | in progress | machine snapshots in xtask done (step 1); hot swapping gala's DLLs into a resumed snapshot done (step 1d: at your own risk, never a real run); the kernel too, alone or with DLLs in one plan (step 1e, the same rule); modules no process maps replaced whole and new ones added, every changed module taken by the flag alone (step 1f); next a failing CI run's snapshot as an artifact; program snapshots on R9's state format; `gala snapshot`, `restore`, `export`, `import` |
 | DR | Windows drivers, staged and isolated | later | |
@@ -8186,8 +8186,18 @@ check; ARCHITECTURE "The file explorer"):
   with paths and `\\wsl.localhost` names, Details and Icons views,
   sorting, search by name, opening with the association, Back and Up),
   Win+E and the start menu's tile.
+- Step 1's rest: the desktop lists the files of the user's Desktop
+  directory beside This PC and the Recycle Bin; the bin is a namespace
+  folder over a real store (`C:\$Recycle.Bin\<SID>`), which
+  SHFileOperationW's FOF_ALLOWUNDO fills; an item's property store two
+  ways in (IShellItem2 and SHGetPropertyStoreFromParsingName /
+  FromIDList); GetUIObjectOf's and BindToHandler's context menu
+  (IContextMenu: open, cut, copy, delete, rename, properties) and data
+  object (IDataObject: CF_HDROP and CFSTR_SHELLIDLIST, so another
+  program's drop and paste see gala's selection).
 - Of steps 3-4: copy (and cut) and paste through the clipboard
-  (CF_HDROP, SHFileOperationW), rename (F2), delete, new folder, Open in Terminal (cmd, or `wsl
+  (CF_HDROP, SHFileOperationW), rename (F2), delete (to the Recycle
+  Bin; Shift+Delete for good), new folder, Open in Terminal (cmd, or `wsl
   -d` in the Linux folder), Properties with the Linux permissions, and
   live updates (ReadDirectoryChangesW: a Linux process's new file shows
   without a refresh). The Done-when scenario runs: Explorer browses
@@ -8195,11 +8205,13 @@ check; ARCHITECTURE "The file explorer"):
   opens it with its program and sees a Linux-made file appear.
 
 **Next** (each test first, checked on the screen, screenshots):
-1. The namespace's rest: the files on the user's Desktop, the Recycle
-   Bin, IShellItem2 and property stores, GetUIObjectOf's context menus
-   and data objects (other programs' "Open folder" and drag sources);
-   Linux names Windows cannot hold mapped as WSL maps them; removable
-   and network volumes as they come.
+1. The namespace's rest: restoring a deleted item (the bin's Restore
+   verb and SHFileOperationW's undo) and emptying the bin
+   (SHEmptyRecycleBinW), a deleted folder's children below it in the
+   tree, CreateViewObject and IShellView (programs that host the
+   shell's own view), icons through GetUIObjectOf (IExtractIconW) and
+   IDropTarget; Linux names Windows cannot hold mapped as WSL maps
+   them; removable and network volumes as they come.
 2. The program's rest: SHBrowseForFolderW and IFileDialog as dialogs
    of this namespace (and "Open folder" in other programs), several
    selected items, rename in place, a tree that expands any folder.

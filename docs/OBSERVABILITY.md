@@ -145,6 +145,13 @@ port. Lines that tools and agents rely on:
   started it. What the namespace or the program cannot do is in the
   ledger (`shell32.dll!IShellFolder::<method>`,
   `shell32.dll!IShellItem::BindToHandler`,
+  `shell32.dll!IShellItem2::<method>`,
+  `shell32.dll!IPropertyStore::<method>`,
+  `shell32.dll!IContextMenu::<method>(<what>)`,
+  `shell32.dll!IDataObject::<method>`,
+  `shell32.dll!recycle(<step>)` (the Recycle Bin's store: the user's
+  SID, the store directory, a record gala cannot read, a move that
+  failed),
   `shell32.dll!ShellExecute(no association)`, `explorer.exe!<what>`);
   `UNC path` is a UNC path to a server other than WSL's.
 - `session` lines for a session made after boot; `window: pid P

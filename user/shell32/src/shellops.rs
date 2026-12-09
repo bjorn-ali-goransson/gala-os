@@ -1086,9 +1086,34 @@ fn wild(s: &[u16]) -> bool {
     s.iter().any(|&c| c == u16::from(b'*') || c == u16::from(b'?'))
 }
 
+/// Deletes `paths` to the Recycle Bin, as the shell's delete verb does
+/// (`ctxmenu.rs`). 0, or the Win32 error SHFileOperationW gave.
+pub(crate) fn delete_to_recycle_bin(paths: &[alloc::vec::Vec<u16>]) -> u32 {
+    let mut from: alloc::vec::Vec<u16> = alloc::vec::Vec::new();
+    for path in paths {
+        from.extend_from_slice(path);
+        from.push(0);
+    }
+    from.push(0);
+    let mut op = FileOp {
+        window: 0,
+        func: FO_DELETE,
+        from: from.as_ptr(),
+        to: core::ptr::null(),
+        flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION,
+        aborted: 0,
+        mappings: core::ptr::null_mut(),
+        title: core::ptr::null(),
+    };
+    SHFileOperationW(&mut op) as u32
+}
+
 /// One operation on one (expanded) source `from` to `to`.
 fn operate(func: u32, from: &Path, to: Option<&Path>, flags: u16) -> Result<(), u32> {
     match (func, to) {
+        // FOF_ALLOWUNDO: into the recycle store, which the Recycle Bin
+        // folder of the namespace lists (`recycle.rs`).
+        (FO_DELETE, _) if flags & FOF_ALLOWUNDO != 0 => super::recycle::put_away(from.text()),
         (FO_DELETE, _) => delete(from),
         (FO_COPY, Some(to)) => copy(from, to, flags & FOF_NORECURSION == 0),
         // SAFETY: NUL-terminated paths. MOVEFILE_COPY_ALLOWED (2):
@@ -1119,10 +1144,13 @@ fn file_operation(op: &mut FileOp) -> Result<(), u32> {
         // Windows would ask; gala has no dialogs and goes ahead.
         record(b"shell32.dll!SHFileOperationW(confirmation)", op.flags.into());
     }
-    if op.flags & (FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION) != 0 {
-        // No recycle bin, no renaming on collision: deleted and
-        // overwritten for good.
+    if op.flags & FOF_RENAMEONCOLLISION != 0 {
+        // No renaming on collision: overwritten.
         record(b"shell32.dll!SHFileOperationW(flags)", op.flags.into());
+    }
+    if op.flags & FOF_ALLOWUNDO != 0 && op.func != FO_DELETE {
+        // Only a delete can be undone: a copy or a move is for good.
+        record(b"shell32.dll!SHFileOperationW(undo)", op.func.into());
     }
     let sources = list(op.from).count();
     let destinations: [Option<&[u16]>; 1] = [list(op.to).next()];
@@ -1196,8 +1224,9 @@ fn file_operation(op: &mut FileOp) -> Result<(), u32> {
 /// directories in the double-NUL-terminated pFrom (wildcards allowed) to
 /// pTo; directories with what is in them. 0 on success, else an error
 /// code (Win32's; Microsoft documents that the old DE_* values must not
-/// be relied on). gala has no dialogs and no recycle bin: confirmation
-/// and FOF_ALLOWUNDO are recorded, and deletes are permanent.
+/// be relied on). gala has no dialogs, so a confirmation is recorded and
+/// the operation goes ahead; FOF_ALLOWUNDO puts a deleted item in the
+/// recycle store (`recycle.rs`), and without it a delete is for good.
 #[unsafe(no_mangle)]
 pub extern "system" fn SHFileOperationW(op: *mut FileOp) -> i32 {
     if op.is_null() {
