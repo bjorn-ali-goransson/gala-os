@@ -6985,7 +6985,7 @@ Two engines, in this order:
   form, which is also what covers the kinds no API on this machine
   reports: a path under a user profile, a local account's SID, a MAC
   address, an IPv6 or IPv4 address, a labelled number (`pid 1234`,
-  `handle 0x1c0`, `code page 1256`), a named path component (under
+  `handle 0x1c0`, `code page 1251`), a named path component (under
   `Sessions`, `WindowStations` or `Desktops`, and the desktop that
   follows `WinSta0`), a font file, a credential name, a screen size, a
   locale name and a `cp<n>` code page.

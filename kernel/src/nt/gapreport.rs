@@ -629,7 +629,7 @@ mod tests {
             (b"user32.dll!SetProcessWindowStation(WinSta0/Default)", "unsupported", 0),
             (b"crash report: pid 1704 thread 2208 handle 0x1a4 session 2", "other", 0),
             (b"advapi32.dll!CredReadW(git:https://majlis.example)", "not implemented", 0),
-            (b"gdi32.dll!GetDeviceCaps(3440x1440, ar-SA, cp1256)", "unsupported", 0),
+            (b"gdi32.dll!GetDeviceCaps(3440x1440, ar-SA, cp1251)", "unsupported", 0),
             (b"advapi32.dll!CredFree(a buffer gala did not hand out)", "other", 0x7ff6_1234_0000),
         ];
         for (name, what, detail) in rows {
@@ -671,7 +671,7 @@ mod tests {
             "majlis.example",
             "3440x1440",
             "ar-SA",
-            "1256",
+            "1251",
             // The address in the last row's detail, in hex.
             "7ff61234",
         ];

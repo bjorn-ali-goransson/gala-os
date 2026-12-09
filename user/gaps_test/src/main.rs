@@ -101,9 +101,9 @@ const PLANTED: &[Planted] = &[
     },
     // The screen, the language and the code page.
     Planted {
-        name: b"gaps_test.exe!GetDeviceCaps(3440x1440, ar-SA, cp1256)",
+        name: b"gaps_test.exe!GetDeviceCaps(3440x1440, ar-SA, cp1251)",
         redacted: "gaps_test.exe!GetDeviceCaps(<screen>, <locale>, <code page>)",
-        datum: &["3440x1440", "ar-SA", "cp1256"],
+        datum: &["3440x1440", "ar-SA", "cp1251"],
     },
     // A local SID: the machine's own id, with the RID kept.
     Planted {

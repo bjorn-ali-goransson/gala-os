@@ -720,7 +720,7 @@ const LABELS: [(&[u8], Kind); 11] = [
 ];
 
 /// A number a label names (`pid 1704`, `handle 0x1a4`, `code page
-/// 1256`). The label is kept, so the row still says what the number
+/// 1251`). The label is kept, so the row still says what the number
 /// was.
 fn labelled_number(text: &[u8], at: usize) -> Option<Hit> {
     if word_byte(before(text, at)) {
@@ -914,7 +914,7 @@ fn script_at(text: &[u8], at: usize) -> usize {
     if fits { 4 } else { 0 }
 }
 
-/// A code page written as `cp1256`, the form a converter's row uses
+/// A code page written as `cp1251`, the form a converter's row uses
 /// (the labelled form is in [`LABELS`]).
 fn code_page(text: &[u8], at: usize) -> Option<Hit> {
     if word_byte(before(text, at)) || !word_at(text, at, b"cp") {
@@ -1048,10 +1048,10 @@ mod tests {
             "kernel32.dll!GetUserDefaultLocaleName(<locale>)",
         ),
         (
-            "kernel32.dll!MultiByteToWideChar(cp1256)",
+            "kernel32.dll!MultiByteToWideChar(cp1251)",
             "kernel32.dll!MultiByteToWideChar(<code page>)",
         ),
-        ("kernel32.dll!GetACP(code page 1256)", "kernel32.dll!GetACP(code page <code page>)"),
+        ("kernel32.dll!GetACP(code page 1251)", "kernel32.dll!GetACP(code page <code page>)"),
     ];
 
     /// Each kind becomes what the table above says, and the row stays a
@@ -1095,7 +1095,7 @@ mod tests {
             "majlis.example",
             "3440x1440",
             "ar-SA",
-            "1256",
+            "1251",
         ];
         let mut whole = alloc::string::String::new();
         for (row, _) in CASES {
