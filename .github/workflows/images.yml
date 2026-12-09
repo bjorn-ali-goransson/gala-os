@@ -110,8 +110,8 @@ jobs:
             target/release/build
             target/release/.fingerprint
             target/cache-stamp
-          key: gala-target-images-${{ matrix.arch }}-${{ env.SHA }}
-          restore-keys: gala-target-images-${{ matrix.arch }}-
+          key: gala-target-images-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ env.SHA }}
+          restore-keys: gala-target-images-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Date the sources for cargo
         if: steps.head.outputs.current == 'true'
         run: .github/restore-mtimes.sh target/cache-stamp
@@ -163,7 +163,7 @@ jobs:
             target/release/build
             target/release/.fingerprint
             target/cache-stamp
-          key: gala-target-images-${{ matrix.arch }}-${{ env.SHA }}
+          key: gala-target-images-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ env.SHA }}
       - name: Upload (the image, then its checksum and commit)
         if: steps.head.outputs.current == 'true'
         # In the step, not the workflow's env: the R2 variables are the

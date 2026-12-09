@@ -1848,7 +1848,9 @@ rest.
 - Low on disk, a few user programs can be built alone into a scratch
   target directory with xtask's flags (`cargo build --release --target
   x86_64-pc-windows-msvc --config 'target.x86_64-pc-windows-msvc.rustflags=
-  ["--remap-path-prefix=<cargo home>=/cargo"]' -p gala -p ...`); the
+  ["--remap-path-prefix=<cargo home>=/cargo",
+  "--remap-path-prefix=<sysroot>/lib/rustlib/src/rust=/rustc/<commit>"]'
+  -p gala -p ...`); the
   output is byte-identical to `export-tests`'s when no other program of
   the batch shares a dependency with different features (`cargo tree
   --workspace -i <crate>` tells).
@@ -1925,9 +1927,17 @@ the Rust build (the cargo registry; `target/`'s per-triple directories,
 `target/next` and the host's deps, build scripts and fingerprints;
 `target/cache-stamp`) before any cargo command, and save it from main's
 pushes only (one boot shard; pull requests read it), keyed
-`gala-target-boot-<sha>` and `gala-target-images-<arch>-<sha>`, the newest
-restored by prefix. `CARGO_INCREMENTAL=0` there: no incremental data in
-the caches. Cargo's freshness is by file time, which a checkout sets to
+`gala-target-boot-<hash>-<sha>` and `gala-target-images-<arch>-<hash>-<sha>`, the newest
+restored by prefix. The key's prefix holds the hash of
+`rust-toolchain.toml` (`gala-target-boot-<hash>-<sha>`): what a crate
+compiles to depends on the toolchain's components as well as its version,
+and cargo's fingerprints do not see components, so a cache from another
+toolchain file is never restored (with `rust-src` installed, rustc writes
+the library's local paths into the panic locations of the generics it
+instantiates, without it `/rustc/<commit>/...`; dependencies cached from
+before `rust-src` and rebuilt ones then differ in those references, and
+the kernel hot swap scenarios find code changed that was not).
+`CARGO_INCREMENTAL=0` there: no incremental data in the caches. Cargo's freshness is by file time, which a checkout sets to
 now: `.github/restore-mtimes.sh` dates every tracked file 2000-01-01 and
 the files changed since the cache's commit (its stamp, `git diff`) now,
 so only those crates rebuild; without a stamp, or when that commit
@@ -3009,7 +3019,14 @@ compares it). Workspace crates get relative source paths, but crates.io
 dependencies (libm in msvcrt) get absolute paths under the cargo home,
 which end up in panic locations: xtask's `user_build` remaps the cargo
 home to `/cargo` (`--remap-path-prefix`, merged into the target's
-rustflags with `--config`). A new dependency needs nothing more.
+rustflags with `--config`). A new dependency needs nothing more. The
+toolchain's `rust-src` component (the web build needs it) is the same
+kind of path: with it installed, rustc writes the library's local paths
+(under the rustup home) into the panic locations of the generics a
+crate instantiates, so `user_build` also remaps
+`<sysroot>/lib/rustlib/src/rust` to `/rustc/<commit>` (`rust_src_remap`),
+the paths the precompiled library has: a binary is the same with the
+component or without it.
 Those locations carry line numbers, so **`export-tests` runs after
 `cargo fmt`, never before**: reformatting a source changes the bytes of
 every binary built from it while changing nothing it does. A `fmt` that

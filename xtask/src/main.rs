@@ -4397,8 +4397,31 @@ fn user_build_for(target: &str) -> Command {
     if let Some(home) = cargo_home {
         flags.push(format!("--remap-path-prefix={}=/cargo", home.display()));
     }
+    if let Some(remap) = rust_src_remap() {
+        flags.push(remap);
+    }
     cmd.arg("--config").arg(format!("target.{target}.rustflags={flags:?}"));
     cmd
+}
+
+/// The toolchain's `rust-src` component (the web build's `-Zbuild-std`
+/// needs it) is under the rustup home, which differs between machines,
+/// and with it installed rustc writes the library's local paths into the
+/// panic locations of the generics a crate instantiates (without it,
+/// `/rustc/<commit>/library/...`, as in the precompiled library). Mapped
+/// back to `/rustc/<commit>`: a build is then the same with the component
+/// or without it, wherever it is made. None when rustc cannot say its
+/// sysroot or commit (the build is then the machine's).
+fn rust_src_remap() -> Option<String> {
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let run = |args: &[&str]| -> Option<String> {
+        let out = Command::new(&rustc).current_dir(root()).args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let sysroot = run(&["--print", "sysroot"])?;
+    let version = run(&["-vV"])?;
+    let commit = version.lines().find_map(|l| l.strip_prefix("commit-hash: "))?.trim();
+    Some(format!("--remap-path-prefix={}/lib/rustlib/src/rust=/rustc/{commit}", sysroot.trim()))
 }
 
 /// The Debian package that provides a program the tests run on the host
