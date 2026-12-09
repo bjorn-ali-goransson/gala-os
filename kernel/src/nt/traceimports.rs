@@ -901,6 +901,16 @@ pub fn dll(out: &mut [u8]) -> usize {
 /// through a slot fault. A region that is neither is refused and named:
 /// a committed one would send the call into whatever the pages held.
 pub fn region(process: &Process, base: u64, size: u64, count: u64) -> bool {
+    // An x64 process on the aarch64 kernel: its faults come from the
+    // interpreter, whose trap frame this module does not answer.
+    if process.guest != super::abi::Guest::Native {
+        warn!(
+            "imports: {} runs as {} in the interpreter, where imports= is not offered: none is armed",
+            process.name,
+            process.guest.name()
+        );
+        return false;
+    }
     if count > u64::from(MAX_BUDGET) {
         warn!("imports: {count} imports reported at once, more than the {MAX_BUDGET} a run arms");
         return false;
@@ -951,7 +961,11 @@ pub fn region(process: &Process, base: u64, size: u64, count: u64) -> bool {
 /// its trap address goes. True once the slot holds that address, so that
 /// the next call through it faults here.
 pub fn arm(process: &Process, base: u64, index: u64, slot: u64, target: u64, name: &[u8]) -> bool {
-    if !program_wanted(process.name) || slot == 0 || target == 0 {
+    if !program_wanted(process.name)
+        || process.guest != super::abi::Guest::Native
+        || slot == 0
+        || target == 0
+    {
         return false;
     }
     // Named by `imports_except=`: the slot keeps the export's address,

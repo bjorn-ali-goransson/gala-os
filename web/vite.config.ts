@@ -8,5 +8,11 @@ export default defineConfig({
   base: "/",
   // The roadmap section reads docs/ROADMAP.md (src/roadmap.ts).
   server: { fs: { allow: [".", "../docs/ROADMAP.md"] } },
-  build: { outDir: "dist", emptyOutDir: true },
+  // Two pages: the home page and "gala in your browser" (try/index.html,
+  // whose script is src/try.ts); prerender.mjs fills both.
+  build: {
+    outDir: "dist",
+    emptyOutDir: true,
+    rollupOptions: { input: { main: "index.html", try: "try/index.html" } },
+  },
 });

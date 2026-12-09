@@ -78,7 +78,8 @@ cargo xtask gen-trace       # refresh gala's DLLs' traced slots (CI compares)
     --no-boot` (everything but the boots), `cargo xtask export-tests &&
     git diff --exit-code user/bin` (checked-in binaries and transcripts
     must match their sources) and `cargo xtask gen-trace && git diff
-    --exit-code user/d2d1` ("Generated code").
+    --exit-code user/d2d1 user/d3d10_1 user/xmllite` ("Generated
+    code").
 
 ### Generated code
 
@@ -100,7 +101,10 @@ everything from the marker to the end of the file is the generator's.
 Method names come from `// gen-trace` directives beside the slot lists
 (`prefix <p> <Interface>`, `fn <name> <Interface>::<Method>`, `skip
 <name>`, `records <module>` for a module whose stubs record themselves);
-a slot no directive explains is an error, which is the point.
+a slot no directive explains is an error, which is the point. A DLL
+whose slots are named in snake_case cannot derive its method names from
+a prefix and names each slot itself with `fn`, as xmllite's twenty-three
+do.
 Pitfall: do not edit below the marker -- the next `gen-trace` throws it
 away. Change the function it wraps, or the directives, instead.
   - `boot (i/6)`: every boot scenario, dealt out over six runners with
@@ -260,7 +264,7 @@ alone prints the usage.
 |---|---|
 | `build` | kernel, DLLs, programs, `target/<profile>/gala-os.iso` |
 | `run [--headless]` | build, then boot in QEMU (UEFI) with the serial log on stdio |
-| `test` | `stub-audit`, host unit tests, `alloc-audit`, `um-test`, `replay-test`, then every boot scenario not in `PENDING` or `MANUAL` |
+| `test` | `stub-audit`, host unit tests, `x64emu-decode-check`, `alloc-audit`, `um-test`, `um-test --interp`, `replay-test`, `wasm-test` (not with `--no-wasm`), then every boot scenario not in `PENDING` or `MANUAL` |
 | `boot-test [filter]` | boot scenarios only; a filter matches names containing it, `name$` exactly that one, `a,b,c` exactly those |
 | `export-tests` | copy the built test programs and DLLs to `user/bin/`, then remake derived test data |
 | `gen-trace` | generate the wrapper of every vtable slot of gala's DLLs ("Generated code") |
@@ -269,6 +273,9 @@ alone prints the usage.
 | `screenshot [--uefi] [--at 1,3,5] [--name N] [--scenario S] [cmdline...]` | PNGs of the screen ("Screenshots") |
 | `serve <scenario> [port]` | boot a network scenario and keep it running ("Serving to a browser", "SSH into a running gala") |
 | `um-test` | the program scenarios that `runs_in_um`, in gala-um |
+| `um-test --interp [filter]` | the same programs with their code interpreted (`um --interp`): the ratchet `INTERP_PROGRAMS`, or what the filter names |
+| `x64emu-decode-check [file...]` | the x86-64 interpreter's decoder against objdump on every instruction of gala's own x64 and x86 binaries in user/bin ("The x86-64 interpreter") |
+| `wasm`, `wasm-test [filter]`, `wasm-serve [--port N] [--run=<program>.exe] [--check]`, `wasm-page <dir>` | gala in WebAssembly: build the module, run its scenarios in Node, serve the page to a browser (`--run=`: with those programs' bundle; `--check`: in Playwright's Chromium), write the page bundle the website publishes ("gala in WebAssembly", "The website") |
 | `fault-test [filter] [--sweep[=frame\|net_tx]]` | gala-um under injected failures ("Fault injection") |
 | `sim-test [filter] [--seeds N] [--seed S] [--all]` | gala-um's deterministic simulation ("Deterministic simulation") |
 | `replay-test` | record programs' inputs in gala-um and replay them, live and simulated |
@@ -515,7 +522,16 @@ xtask that change how a scenario boots:
   client itself fetches at about 0.6 MB/s per connection under TCG
   (several connections, 256 KiB ranges, ROADMAP OF) and finishes its
   download in about 1650 s of TCG run time. Dump scenarios 25 s. A
-  `SINGLE_THREAD_TCG` scenario's limit doubles without KVM. Every limit
+  `SINGLE_THREAD_TCG` scenario's limit doubles on an x86-64 VM without
+  KVM (an aarch64 VM is always multi-threaded TCG, so never there). An
+  x64-on-ARM64 twin (`arm_x64_*`, `arm_wow64_*`: `x64_twin_base`) gets
+  twice its scenario's limit: it does that scenario's work as x64 code
+  translated or interpreted on an emulated aarch64 guest, while the
+  scenario's limit was set for an x86-64 guest under KVM, and CI's
+  runners take 1.4-2.3 times a workstation's run time for the same twin
+  (`scenario_timeout`). A twin whose interpreter-only run is past even
+  that goes in `ARM64_X64_JIT_ONLY`; measure a twin's time alone
+  (`boot-test '<twin>$'`) and allow for CI's factor. Every limit
   counts the VM's *run time*, not wall time (`xtask/src/vmtime.rs`): the
   wall time less the run-queue wait of its most-starved vCPU thread
   (`/proc/<pid>/task/<tid>/schedstat`). A VM starved by a loaded host is
@@ -1358,18 +1374,25 @@ ARM64 host); about 4 s to the kernel, most of it the firmware.
 
 ### QEMU
 
-xtask runs a pinned QEMU (`QEMU_VERSION` in xtask, 11.1.3), built by
-`cargo xtask qemu` into `~/.cache/gala-qemu/<version>` (downloaded from
-download.qemu.org, SHA-256 checked, `x86_64-softmmu` and
-`aarch64-softmmu` with user networking; a prefix with only the first is
-built again, and CI's cache key names both).
+xtask runs a pinned QEMU (`QEMU_VERSION` in xtask, 11.1.3) with gala's
+patches (`QEMU_PATCHES`, the files in `xtask/qemu/`), built by `cargo
+xtask qemu` into `~/.cache/gala-qemu/<QEMU_BUILD>` (`11.1.3-gala1`:
+downloaded from download.qemu.org, SHA-256 checked, patched,
+`x86_64-softmmu` and `aarch64-softmmu` with user networking; a prefix
+with only the first is built again, and CI's cache key names both).
+
+- A change to `QEMU_PATCHES` bumps `QEMU_BUILD`'s patch level and CI's
+  cache key with it: the prefix is looked up by name alone, so an old
+  build under the same name would be run as if it were patched. The
+  one patch, `aio-main-loop-wakeup`, fixes the lost main-loop wakeup
+  below (ROADMAP AR); it goes when a QEMU release with a fix is pinned.
 
 - `XTASK_QEMU=<path>` overrides it; without either, xtask uses
   `qemu-system-x86_64` from PATH and says so once. Every run prints which
   QEMU it uses.
 - Build dependencies (Ubuntu): `libglib2.0-dev libpixman-1-dev
   libslirp-dev flex bison ninja-build python3-venv libfdt-dev zlib1g-dev
-  pkg-config bzip2`. CI builds it once and caches it. `python3-venv` is
+  pkg-config bzip2 patch`. CI builds it once and caches it. `python3-venv` is
   what provides `ensurepip`, which configure's own venv needs, and
   `bzip2` is needed although nothing unpacks a `.bz2` here. Configure
   does report "Compiler for language cpp ... not found" and "Program
@@ -1395,6 +1418,22 @@ built again, and CI's cache key names both).
   distribution QEMU can produce what looks exactly like a kernel that
   never starts, and the first question about any such failure is which
   QEMU ran.
+- A guest halted in WFI whose timer expired long ago, with QEMU's main
+  thread asleep in `ppoll` with a timeout of about INT32_MAX seconds
+  (`/proc/<pid>/syscall`: 271, its third argument points at the
+  timespec), is a main-loop wakeup QEMU lost (ROADMAP AR "Next" 3), not
+  a guest that stopped ticking. The pinned build carries the fix for
+  the one path known (a vCPU's block write polling the main loop's
+  AioContext), so on it such a state is a new path, or a QEMU that is
+  not the pinned build. Anything that runs the main loop (a
+  monitor command, gdb's attach) ends the hang and hides it, so read the
+  state first without touching QEMU: the threads' `syscall` and `wchan`
+  under `/proc/<pid>/task`, the eventfd counts in `/proc/<pid>/fdinfo`,
+  and QEMU's own timer list (`main_loop_tlg`) and bottom halves
+  (`qemu_aio_context`) read from `/proc/<pid>/mem` at the pinned
+  binary's symbols (`nm`; it has debug info, so `gdb -batch -ex 'ptype
+  /o struct QEMUTimerList' <binary>` gives each layout without a
+  process).
 - QEMU TCG (8.x) has no x2APIC: boot tests exercise only the xAPIC path;
   the x2APIC path runs only under KVM.
 - A cloud container is ephemeral: run `cargo xtask qemu` in the
@@ -1490,6 +1529,312 @@ file>`, the scenario's DLLs from user/bin as
 `um --cpus=2 --dir=jdk/bin <modules> .../bin/java.exe C:/gala/Hello.java`:
 javac and the program in about 3.5 s, so hundreds of runs take minutes.
 
+### gala in WebAssembly
+
+The kernel's NT layer and desktop built for WebAssembly (`--features
+web`) and run in Node or a browser page (docs/GALA_WEB.md, ROADMAP WA).
+`cargo xtask wasm-test` builds the module (about a minute clean) and
+runs `wasm::WASM_SCENARIOS` in Node: `wasm_desktop` is
+`desktop_at_boot`'s screen check (`SCREEN_SCENARIOS`, the same steps
+as QEMU's), its QEMU monitor input translated to page input by
+`wasm::web_input`; `wasm_hello` and `wasm_<program>` for each of
+`WASM_PROGRAMS` run programs (translated: "The translator to
+WebAssembly" below) from a bundle xtask makes
+(`target/wasm/<scenario>.bundle.bin`), node-run.mjs exiting with the
+program's status, which the scenario compares; `wasm_gui_test` and
+`wasm_launch` are GUI programs' screen checks (a program's window,
+programs started from the desktop), with the page's bundle (about 100
+s for all of them on 4 processors). A failed program scenario's command
+is printed: rerun it as is. The bundle takes each program from
+`user/bin`, not from a fresh build: after changing a test program, run
+`cargo xtask export-tests` before `wasm-test`, or the web runs the
+checked-in binary.
+CI runs it in its own `wasm` job (the linux job's
+`cargo xtask test --no-wasm`). `cargo xtask wasm-serve` serves the page
+on 127.0.0.1:8080; `--check` loads it in Playwright's Chromium.
+
+- **A change to the NT layer or the desktop reaches WebAssembly too**:
+  `cargo clippy -p kernel --lib --features web --target
+  wasm32-unknown-unknown -- -D warnings` (CI's Clippy step) is the
+  quick check; `wasm-test` the real one. Every new `nt::platform`
+  method needs a web implementation (or a default), as a hosted one.
+- **Only xtask builds the module** (`wasm::build`: `-Zbuild-std`, its
+  flags, `RUSTC_BOOTSTRAP=1`, `target/wasm`); a plain `cargo build -p
+  gala_wasm` makes a module without shared memory, which the page
+  refuses (`the module's memory is not shared`).
+- **A program that passes in gala-um `--interp` but not as a wasm
+  scenario** is the web platform's to explain (its threads, clock,
+  Workers), not the interpreter's: they share it. Add a program to
+  `WASM_PROGRAMS` as it passes, or name why it is left out.
+- **A screen step waits for an event, not a time**: interpreted, a
+  window takes seconds to paint (Explorer about 12 s), and how many
+  depends on the machine. A step's `after` names the line that says the
+  program got there, a GUI program's `window: <image> is input idle`
+  for its first paint, and its pixels are then checked within
+  PIXELS_WAIT. The log notes when each step's line came and its pixels
+  matched (`xtask: step N: ...`).
+- **A program that gives a new thread a moment** (to block, to start)
+  depends on the pool of started Workers: a thread started on a new
+  Worker shows in the log (`web: thread N (...) started T ms after it
+  was made, on a new Worker`) and in `web: thread starts: ...` at
+  `run=`'s end; a burst of more threads than the pool's 4 is one.
+- **A Clippy check for wasm32 leaves `target/wasm32-unknown-unknown`**
+  (about 250 MB) beside `target/wasm`; delete it when short of disk.
+- **A wasm-test check reads the log only where it is known whole**: a
+  reply on node-run's standard output says nothing of how much of its
+  standard error xtask has read (two pipes, two reader threads). After
+  `end` or `dump`, `ask_logged` waits for node-run's `web: page:
+  command N answered` line; after a `run=` program, `finished` waits for
+  the end of standard error. A check added after any other reply, or a
+  sleep in place of those, misses lines now and then under load (an
+  expected line "missing" that the kept log holds).
+- **A file the page's Workers import is in `PAGE_LOADER`** (and in
+  `served()` for `wasm-serve`): a module a Worker imports that the page
+  bundle lacks fails every thread (`a Worker failed`) in the browser
+  only, Node reading it from the tree. xtask's
+  `the_loaders_imports_are_published_and_served` checks it.
+
+### The translator to WebAssembly
+
+`kernel/x64wasm` and `kernel/src/web/jit.rs` (ARCHITECTURE "The
+translator to WebAssembly", ROADMAP WA milestone 6). Its checks:
+
+- `cargo test -p x64wasm --release` (Node on the PATH, or
+  `X64WASM_NODE=<node>`; run by `wasm-test` without a filter and so by
+  `cargo xtask test`): each translated form against x64emu from 40
+  states, random programs, loops, code on missing pages, the helpers;
+  every module through `WebAssembly.validate`. Debug builds take
+  minutes. A new translated instruction gets its forms in
+  `tests/diff.rs`'s lists; one left to the interpreter, its refusal.
+- `cargo xtask wasm-test --x64wasm=<off|on|diff> [filter]`: the
+  scenarios in that mode (appended to each command line that names
+  none). `diff` compares every block with the interpreter (about 5
+  min for the whole list; `on` about 4, `off` 3); `wasm_diff_<program>`
+  (`WASM_DIFF_TWINS`) runs in diff mode always, `wasm_interp_<program>`
+  (`WASM_INTERP_TWINS`) with the interpreter alone. A divergence is
+  `x64wasm: diverged at <rip> ...` with both register sets and the
+  block's bytes; every scenario fails on it (`FAILURE_LINES`).
+- Each process's `x64wasm:` line says how much ran translated, what
+  left translated code and what was dropped; the opcodes it ran most in
+  the interpreter (`x64emu:` top line) are what to translate next.
+
+Pitfalls:
+
+- **The crate's tests write their modules under `target/tmp`**
+  (`CARGO_TARGET_TMPDIR`, about 190 MB after a run): deleting it is
+  safe, the tests make it again.
+- **A compile pauses the thread** (0.2-2 ms, more on a loaded
+  machine): a test program that assumes two reads of the clock are at
+  most one tick apart fails now and then; it checks what Windows
+  promises instead (kernel32_sys_test's GetSystemTimeAsFileTime is
+  between two reads, not one of them).
+- **A program slower translated** compiles more than it runs (code
+  that changes, as smc_test's, or runs once): the `x64wasm:` line's
+  compile time and modules dropped show it.
+
+### The x86-64 interpreter
+
+`kernel/x64emu` (ARCHITECTURE "The x86-64 interpreter", ROADMAP WA
+milestone 2). Its checks, all in `cargo xtask test`:
+
+- `cargo test -p x64emu`: the unit tests and `tests/native.rs`, the
+  oracle that runs each integer instruction natively and interpreted
+  (x86-64 hosts). A new instruction with flags gets its cases there
+  (its native `asm!` text and its bytes), with the flags the SDM leaves
+  undefined for it masked in `defined`; a floating-point one gets an
+  `fp!` case (`fp_cases`), run under random MXCSR settings; an x87 one
+  an `x87!` case (`x87_cases`), run from random FXSAVE images (operands,
+  RC, PC, masks, stack) and compared through the whole image.
+  `X87_RUNS=<n>` sets the runs per x87 case (3000 by default; before a
+  commit that touches `fp80.rs`, `fp80t.rs` or `x87.rs`, run it with
+  100000 or more in a release build: `cargo test --release -p x64emu
+  --test native x87`), `X87_ONLY=<text>` keeps the cases whose
+  instruction text has it. A mismatch prints the input, native and
+  interpreted images: the SDM leaves many corners open (ARCHITECTURE
+  "x86 programs on ARM64", x87), and the processor's answer is the one
+  to take.
+- `user/x87_test` (scenario `x87_test`, twin `arm_x87_test`): x87 cases
+  with the processor's results in `want.rs`. A case added to
+  `cases.rs` needs its row there, recorded by running `harness.rs` and
+  the cases natively on an x86-64 host (a small host program that
+  includes both and prints each case's `Want`). The x86-64 scenario
+  passes under KVM only: TCG's x87 is not the processor's (no
+  precision control, no C1, no stack faults, FSIN through binary64;
+  ROADMAP "Defects known").
+- `user/xm_test` (scenario `xm_test`, twins `arm_x64_xm_test`,
+  `arm_x64_interp_xm_test`, `arm_x64_diff_xm_test`, `wasm_xm_test`):
+  #XM as 64-bit code sees it; x87_test checks what 32-bit code sees.
+  TCG raises no #XM at all (the instruction completes as if masked), so
+  the x86-64 scenario passes under KVM only; on a TCG host,
+  `cargo xtask um-test` runs it on the host's own processor (gala-um),
+  and `um-test --interp xm_test` in the interpreter.
+- `user/isa_test` (the `isa_test` scenario, also in the ratchet and run
+  natively by gala-um): what the oracle cannot reach, with the
+  processor's results written in; a case added there passes natively
+  before it is expected of the interpreter.
+- `cargo xtask x64emu-decode-check [file...]`: every instruction GNU
+  objdump finds in gala's own x64 binaries in user/bin, and its x86
+  ones (decoded in 32-bit mode), must decode to objdump's length. Never point it at a Microsoft binary
+  (CLEAN_ROOM). A mismatch prints the bytes and both readings;
+  objdump's own quirks (a prefix it shows as an instruction of its own,
+  FWAIT merged with the next x87 instruction, VIA's PadLock) are
+  handled in `x64emu_check.rs`.
+- `cargo xtask um-test --interp [filter]`: gala-um scenarios with
+  `um --interp` (the filter as `boot-test`'s: a substring, `name$`, or
+  a comma list; `_` tries nearly all). Without a filter it runs the
+  ratchet `INTERP_PROGRAMS` (about 100 s in a debug build): a program
+  that passes is added there in the same commit as what made it pass;
+  one that takes seconds interpreted is left out, named in the list's
+  comment. A failure prints the repeat command line.
+
+When an interpreted program fails, look first for `x64emu:
+unimplemented instruction <bytes> (...) at <rip> (<module+offset>)` in
+its output (and the `ledger:` row `x64emu ...`): the instruction to
+implement, the branches it came by, then the #UD's crash report. The
+bytes are enough to find the instruction in the SDM; for gala's own
+binaries `objdump -d` around the offset is allowed, for Microsoft's
+never (CLEAN_ROOM).
+
+Pitfalls:
+
+- **An instruction that faults must leave no trace**: read and check
+  everything that can fault (loads, then the one store) before writing
+  a register or a flag; the tests of a new instruction include its
+  faulting form.
+- **Clean room**: the SDM, the APM and the processor's observed
+  behaviour only; no other emulator's source.
+
+### The x64 JIT
+
+`kernel/x64jit` (ARCHITECTURE "The x64 JIT on ARM64", ROADMAP XT step
+2). Its checks, all in `cargo xtask test`:
+
+- `cargo test -p x64jit`: the encoder's golden words (`golden.rs`: each
+  form's word as the Arm ARM encodes it, written out by hand) and the
+  logical-immediate encoder against the manual's DecodeBitMasks.
+- `cargo xtask x64jit-check`: the same golden words disassembled by
+  llvm-objdump (the toolchain's `llvm-tools`, else PATH's) must read as
+  the table's text. A new encoder form gets a golden row: its text as
+  the pinned toolchain's llvm-objdump spells it (it differs between
+  LLVM versions: `#0xc`, not `#12`) and its word from the manual.
+
+- `cargo test -p x64jit --test diff`: the translator on the AArch64
+  simulator (`tests/sim`) against the interpreter and the processor:
+  `native` (each translated form, as x64emu's oracle) and
+  `random_programs` (6000 random programs; `X64JIT_FUZZ_ROUNDS=<n>` and
+  `X64JIT_FUZZ_SEED=<n>` for a longer or another run, `--release` for
+  speed: 200,000 rounds take about 30 s). A failure prints the round
+  and the program's bytes; rerun with its seed.
+- A new translated instruction gets its native case (`CASES`, its
+  bytes from an assembler, e.g. `clang --target=x86_64-linux-gnu -c`,
+  then `objdump -d --insn-width=16`: without the width objdump splits a
+  long instruction over two lines) and its opcode in the random
+  programs' lists. The simulator learns any A64 form it does not know
+  from the Arm ARM's pseudocode, never from the encoder.
+- In the kernel the JIT is on by default (`x64jit=on`); `x64jit=off`
+  forces the interpreter alone. The x64 twins (`arm_x64_<name>`,
+  `ARM64_X64_TWINS`) run translated, and each again as
+  `arm_x64_interp_<name>` with `x64jit=off`. What a run did is
+  the per-process `x64jit:` line (instructions in translated code and in
+  the interpreter, blocks, faults, unaligned accesses, blocks dropped by
+  cause, pages left to the interpreter, cache reused), its second line
+  `run most in the interpreter` (the opcodes left to the interpreter,
+  counted each time one runs: what to translate next) and the ledger's
+  `x64jit <opcode> interpreted` rows (where: one row per block that
+  stops there, counted at translation, not per run).
+  To tell a JIT bug from a program's, run the same twin with
+  `x64jit=off` (`arm_x64_interp_<name>`): the interpreter is the
+  reference.
+- `x64jit=diff` tells a translator bug from a program's without a
+  second run: the `arm_x64_diff_*` twins, or any boot with it. Read
+  the `x64jit: diverged at` lines: what differed first, then both
+  sides' registers (`r0`..`r15` are rax..r15), the block's guest bytes
+  (disassemble them with `objdump -D -b binary -mi386:x86-64`) and its
+  host words (llvm-objdump of the words as AArch64). A store the shadow
+  makes is looked up by the frame's byte, not the guest address: keyed
+  by address, a load through a second mapping of the frame missed it
+  and reported a divergence that was the shadow's.
+- Chaining: `chain_test` runs on x86-64, natively and interpreted in
+  gala-um, and in both twin lists; it prints `chain_test: work took N
+  ms`, the number to compare between runs of one machine (interpreted,
+  translated). The `x64jit:` line's instructions per entry say how
+  long chains run, its links, undone links, table fills, budget and IRQ
+  ends what chaining did. `cargo test -p x64jit --test diff
+  chained_loops` is the host check of the chained harness.
+- Self-modifying code: `smc_test` runs on x86-64, in gala-um
+  (`um-test 'smc_test$'`, `--interp`) and in both twin lists. A stale
+  translation shows as a wrong return value (`check N got X want Y`);
+  the `x64jit:` line's drop counters say whether the write was seen.
+  The `xmodify_test` twins take about 150 s each under TCG (one vCPU
+  thread); filter with a substring (`boot-test x64_jit_xmodify`), the
+  filter is not a regex.
+- Memory ordering: `tso_test` runs on x86-64 and in the translated and
+  interpreted twins (two threads pinned to processors 0 and 1). Its
+  `sb:` line counts the store-to-load reorderings the machine showed
+  (allowed; 0 means the run could not have caught a missing fence),
+  the others the forbidden outcomes. `cargo test -p x64jit --test diff
+  locked_forms` checks each LOCKed form against the interpreter on the
+  host. The probe's line says what the processor gave the JIT (`LSE`,
+  `loads LDAPR` or `LDAR`).
+
+Pitfalls:
+
+- ADDS with a negated immediate is not SUBS (C and V differ); an x86
+  ADD of a negative immediate is an ADDS of the value in a register.
+- An instruction's memory accesses come before any change to the guest
+  state, a C polarity flip (CFINV) included: a fault maps back to the
+  state at the instruction's start. ADC and SBB with a memory
+  destination need C before their store, so they are the
+  interpreter's.
+- A branch patched after a flag fix-up: take its index after the
+  fix-up is emitted, not before.
+- An instruction that keeps some flags (a rotation, BT, a shift by a
+  CL that may be 0) makes C x86's (`normal`) after its store, and
+  nothing it still needs may sit in x17 then: without FEAT_FlagM the
+  flip is MRS/EOR/MSR through x17 (the random programs run both).
+- A failed CAS does not write; x86's failed CMPXCHG does (and faults
+  on a read-only page). The translated CMPXCHG adds 0 atomically when
+  the values differ, before the flags change, so the fault comes where
+  x86's would and the interpreter redoes the instruction.
+- Translated code owns V0-V15 only between `xmm_in` and `xmm_out`
+  around the call: anything the kernel reads of a thread's XMM state
+  (the interpreter, a context, a diff) reads `Cpu::xmm`, never V
+  registers. A plain LDR/STR Q needs its DMB for x86's order.
+- A data abort's ESR is not x86's error code: an atomic's says nothing
+  x86 would of read or write, an unaligned access crossing a page may
+  name its first byte. Every fault in translated code is the
+  interpreter's to raise; never build a #PF from the ESR.
+- `jit::is_call_frame` tells a JIT exit by where its frame is (below
+  the caller's registers, not at the kernel stack's top): anything that
+  returns to EL0 must keep SP_EL1 at the stack's top except
+  `gala_aarch64_jit_call`, and nothing may run the user-return hook on
+  such a frame (its registers are mid-block).
+- The cache's scratch buffers are shared by the translator and the
+  probe: allocate them whole (`scratch_ready`) before either writes.
+- Guard a page (`guard_code_4k`) before the translator reads its
+  bytes, never after: a write between the read and the guard would
+  leave a stale block nobody drops.
+- A kernel path that writes user memory other than through
+  `UserSpace::copy_in` must unguard first (`UserSpace::unguard_code`):
+  a guarded page is read-only for the processor, and the blocks of
+  that page must go before the bytes change.
+- An `svc` exit's frame holds the address after the `svc`
+  (`frame.ip() - 4` is the exit): `Cache::chain` and `Cache::left`
+  find the block and the link from it.
+- The budget in x28 is the chain's accounting: a block takes its count
+  at its entry, so a fault in it gives back the instructions of the
+  block from the faulting one on, and an IRQ's mark (2^62) is added
+  back before anything reads it. A translated sequence that touched
+  x28 (or x27) would break both; the translator never allocates them.
+- Undo a block's links and empty its table slot when it is retired,
+  not when it is freed: once retired nothing may reach it anew, and a
+  freed block's words are another block's.
+- A dropped block's memory is reused only two epochs later
+  (`Cache::reclaim`): a thread may still be inside it. Every return
+  from `jit::call` must reach `Cache::left` (through `jit_left`), or
+  the epoch never advances and no memory comes back (the `x64jit:`
+  line's `KiB of the cache reused` stays 0).
+
 ### Disk space
 
 ISOs of the runtime scenarios are 120-470 MB each, about 50 MB for the
@@ -1516,7 +1861,9 @@ rest.
 - Low on disk, a few user programs can be built alone into a scratch
   target directory with xtask's flags (`cargo build --release --target
   x86_64-pc-windows-msvc --config 'target.x86_64-pc-windows-msvc.rustflags=
-  ["--remap-path-prefix=<cargo home>=/cargo"]' -p gala -p ...`); the
+  ["--remap-path-prefix=<cargo home>=/cargo",
+  "--remap-path-prefix=<sysroot>/lib/rustlib/src/rust=/rustc/<commit>"]'
+  -p gala -p ...`); the
   output is byte-identical to `export-tests`'s when no other program of
   the batch shares a dependency with different features (`cargo tree
   --workspace -i <crate>` tells).
@@ -1593,9 +1940,17 @@ the Rust build (the cargo registry; `target/`'s per-triple directories,
 `target/next` and the host's deps, build scripts and fingerprints;
 `target/cache-stamp`) before any cargo command, and save it from main's
 pushes only (one boot shard; pull requests read it), keyed
-`gala-target-boot-<sha>` and `gala-target-images-<arch>-<sha>`, the newest
-restored by prefix. `CARGO_INCREMENTAL=0` there: no incremental data in
-the caches. Cargo's freshness is by file time, which a checkout sets to
+`gala-target-boot-<hash>-<sha>` and `gala-target-images-<arch>-<hash>-<sha>`, the newest
+restored by prefix. The key's prefix holds the hash of
+`rust-toolchain.toml` (`gala-target-boot-<hash>-<sha>`): what a crate
+compiles to depends on the toolchain's components as well as its version,
+and cargo's fingerprints do not see components, so a cache from another
+toolchain file is never restored (with `rust-src` installed, rustc writes
+the library's local paths into the panic locations of the generics it
+instantiates, without it `/rustc/<commit>/...`; dependencies cached from
+before `rust-src` and rebuilt ones then differ in those references, and
+the kernel hot swap scenarios find code changed that was not).
+`CARGO_INCREMENTAL=0` there: no incremental data in the caches. Cargo's freshness is by file time, which a checkout sets to
 now: `.github/restore-mtimes.sh` dates every tracked file 2000-01-01 and
 the files changed since the cache's commit (its stamp, `git diff`) now,
 so only those crates rebuild; without a stamp, or when that commit
@@ -1660,6 +2015,11 @@ built it (no `events_host`: no semihosting host need answer). The website's "Try
 them, with the QEMU commands that boot them (`images` in
 `web/src/content.ts`; a change to the image names or the demo changes it
 too).
+The same workflow's `page` job publishes the page bundle of "gala in
+your browser" (`cargo xtask wasm-page`) to `web/latest/` the same way:
+main's latest green commit, skipped when `web/latest/manifest.json`
+names it already, the files then manifest.json, read back as the
+website's build reads it ("The website").
 
 ### The update feed
 
@@ -1750,9 +2110,57 @@ where the site learns it.
 
 - `cd web && npm install` once, then `npm run dev` for the dev server,
   `npm run build` to build (client bundle, server bundle, then
-  `prerender.mjs` renders the page into `dist/index.html` and
-  `dist/ar/index.html` and deletes the server bundle), `npm run preview` to serve `dist/`, `npm run typecheck`
-  for `tsc --noEmit`.
+  `fetch-page.mjs` takes the published page bundle into `dist/try/`, then
+  `prerender.mjs` renders the pages into `dist/index.html`,
+  `dist/ar/index.html`, `dist/try/index.html` and `dist/ar/try/index.html`
+  and deletes the server bundle), `npm run preview` to serve `dist/`, `npm run typecheck`
+  for `tsc --noEmit`, `npm run check-try` for the browser page's check
+  (below).
+- **"gala in your browser" (`/try/`, `/ar/try/`; docs/GALA_WEB.md "The
+  published page") runs a page bundle the website does not build.** The
+  kernel compiled to WebAssembly is the system's to build, so the hand-off
+  goes one way, through a published file, and neither pipeline starts the
+  other: images.yml's `page` job (the system's pipeline, main's latest
+  green commit, nightly) runs `cargo xtask wasm-page` and uploads the
+  bundle to `https://updates.gala-os.com/web/latest/` (manifest.json
+  last); `npm run build` (`web/fetch-page.mjs`) takes it from there,
+  checks every file against the manifest's size and SHA-256 and fails
+  naming what is missing or different. Why this and not an artifact of
+  CI's run or a GitHub release: it is the scheme the downloadable images
+  already use (same bucket, same "latest of main's green commits", same
+  credentials), it needs no token to read (artifacts expire and need
+  one; a release would add a second kind of release beside the update
+  feed's), and it never makes a website change wait for a kernel build.
+  A newer bundle reaches the site through website.yml's nightly schedule
+  (04:41 UTC, after images.yml), which rebuilds and publishes only when
+  the published bundle's commit is not the live page's
+  (`gala-os.com/try/manifest.json`); a manual run of the Website workflow
+  does it at once.
+- **Building the site locally**: without network access to the bucket,
+  or to try a loader not published yet, `cargo xtask wasm-page
+  ../target/wasm/page` from the repository root and then
+  `GALA_PAGE_DIR=../target/wasm/page npm run build` in `web/`
+  (`GALA_PAGE_URL=<url>` names another published copy). A bundle built
+  from a tree with changes says so (`"dirty": true`), and website.yml
+  refuses one.
+- **The page's check**: `npm run check-try [-- <screenshot.png>]` after a
+  build serves `dist/` without COOP/COEP headers (as Pages does) and, in
+  Playwright's Chromium, presses Start, sees the service worker take the
+  page and the page come back cross-origin isolated, the desktop live and
+  File Explorer started from its tile (wasm/js/desktop-check.mjs, the
+  checks `wasm-serve --check` runs), the analytics tag loaded on the
+  isolated page, the home page outside the worker's scope, and the Arabic
+  page isolated by its own copy. About a minute. Playwright is taken from
+  where Node finds it (`NODE_PATH="$(npm root -g)"` after `npm i -g
+  playwright@1.63.0`, as website.yml does).
+- **The service worker** (`web/public/try/coi-sw.js`, copied to
+  `dist/ar/try/` by prerender.mjs: a worker's scope is at most its own
+  directory) rewrites only the page's own same-origin responses. A
+  cross-origin resource on the page must pass COEP itself: CORS (the
+  analytics tag carries `crossorigin="anonymous"`; its host answers
+  `Access-Control-Allow-Origin: *`) or a `Cross-Origin-Resource-Policy`
+  header. A new third-party resource on the try page that has neither is
+  blocked there, which the check's console errors show.
 - `web/public/` is copied verbatim into `dist/`. Two files there matter to
   Pages: `CNAME` (the custom domain; without it Pages serves the site at
   the project path and the apex domain 404s) and `.nojekyll` (Pages
@@ -1804,10 +2212,15 @@ where the site learns it.
 - **CI** (`.github/workflows/website.yml`): a pull request touching
   `web/` builds and typechecks the site; a merge to main builds it and
   publishes it to GitHub Pages (`actions/deploy-pages`; the repository's
-  Pages source is "GitHub Actions"). The build asserts what a silent
+  Pages source is "GitHub Actions"); the nightly schedule does the same
+  when a newer page bundle was published. The build asserts what a silent
   regression would cost: the domain files, real markup rather than an
-  empty shell, the Arabic page present and right to left, the crawler files agreeing with each other, and the
-  analytics script still carrying its site id.
+  empty shell, the Arabic page present and right to left, the crawler files agreeing with each other, the
+  analytics script still carrying its site id, and the browser page
+  published whole (both languages' pages, the service worker in both
+  scopes, the home pages' links, the sitemap entry, every file of the
+  bundle its manifest's and from a commit's tree), then runs
+  `check-try` on the result.
 
 ### API coverage
 
@@ -1985,6 +2398,14 @@ is arranged is easy to break:
   `if: needs.changes.outputs.code == 'true'`, so on a website-only pull
   request they are skipped (a skipped job reports a conclusion, which the
   ruleset accepts) and nothing expensive runs.
+
+- The one thing the website takes from the system is the published page
+  bundle of "gala in your browser" (above), and it takes it as a file
+  from the bucket, never by starting or waiting on a system run:
+  images.yml publishes it and does nothing to the site; website.yml's
+  schedule notices a newer one and rebuilds. A system change to the
+  loader (`wasm/js/`) therefore reaches the site a night later, or at
+  a manual run of the Website workflow.
 
 Adding a required check, or moving the website out of `web/`, means
 revisiting all three.
@@ -2343,15 +2764,58 @@ its program through LdrInitializeThunk (`arm_startup_test`).
   they ship as files, `user/bin/<program>.exe`, plus
   `USER_PROGRAMS_ARM64`). An image refuses another x64 executable from
   user/bin (xtask's error says so): an ARM64 machine cannot run it.
+- An x64 scenario runs as x64 code on the aarch64 kernel (the JIT and
+  the interpreter, ARCHITECTURE "x64 programs on ARM64") by naming it in
+  `ARM64_X64_TWINS`: its twin `arm_x64_<name>` has the same command
+  line, expected lines and files, the aarch64 kernel, the program's x64
+  build as it is (`x64_twin_programs`: its `run=` programs, and the
+  children it starts by name, `X64_TWIN_CHILDREN`, which an x86-64
+  image carries anyway), and gala's x64 DLLs bound for
+  `Windows/System32` moved to `Windows/SysX8664`
+  (`X64_ON_ARM64_SYSTEM_DIR`, `extra_modules`), which the x64 process
+  sees as System32 (the kernel's x64 view of System32, `nt::sysview`):
+  a test expects System32's paths, as on Windows on ARM, and
+  `events=file`'s `x64 view` events show each open the view served.
+  Only DLLs go to SysX8664; whatever else a scenario ships for System32
+  stays there, and the x64 process finds it through the view's
+  fall-through. It also expects the
+  process's `x64emu: <program> (pid ` and `x64jit: <program> (pid `
+  lines (the instruction rate in M/s, and what ran translated). A
+  second twin, `arm_x64_interp_<name>`, runs it with `x64jit=off`
+  (the interpreter alone, expecting only the `x64emu:` line), except
+  for one in `ARM64_X64_JIT_ONLY` (the interpreter alone is past its
+  time: fpu_test, win32_misc_test), and one named in `ARM64_X64_DIFF_TWINS` a third, `arm_x64_diff_<name>`. `plan_vms` never batches such an image
+  with another kind (`machine_of`). A ratchet: a scenario is added as it
+  passes, and one left out for a reason says so beside the list.
+- A WOW64 scenario runs its 32-bit program on the aarch64 kernel (the
+  JIT's 32-bit front end and the interpreter's 32-bit mode, ARCHITECTURE
+  "x86 programs on ARM64") by naming it in `ARM64_WOW64_TWINS`: its
+  twin `arm_<name>` (the scenario names already start with `wow64_`) is
+  an x64 twin's image (`x64_twin_base`): the x86 program as it is,
+  wow64.dll moved to `Windows/SysX8664` as every System32 DLL, the
+  32-bit DLLs in `Windows/SysWOW64` where the scenario puts them, and
+  the `x64emu:` and `x64jit:` lines expected besides the scenario's
+  own. One also named in `ARM64_WOW64_DIFF_TWINS` runs again as
+  `arm_wow64_diff_<name>` with `x64jit=diff`, expecting no divergence;
+  a diff run is several times slower, so a scenario near the budget
+  translated is past it there (the reasons beside the list). The start
+  line of each x64 or WOW64 process says what runs its code, which the
+  twins expect (`JIT_RUNS`: `translated by the JIT`, `in the
+  interpreter` for `arm_x64_interp_*`, `translated by the JIT, compared
+  with the interpreter` for the diff twins). A WOW64 twin of a MANUAL
+  scenario goes in `ARM64_WOW64_MANUAL_TWINS` (`arm_office_install`):
+  run by exact name only, as its scenario is.
 - The per-name lists (NET_SCENARIOS, HOST_PAGE_SCENARIOS, SSH_PORT_22,
   SLOW_SCENARIOS' run-time budget, `onecpu_*`'s single CPU) look a twin
-  up by its x64 scenario (`twin_base`); a new list keyed by scenario
-  name does the same. A twin left out of one gets the default on the
+  up by its x64 scenario (`twin_base`); MANUAL, NET_SCENARIOS,
+  DISK_SCENARIOS and the Office time limit look up an x64 or WOW64 twin
+  too (`scenario_base`); a new list keyed by scenario name does the
+  same. A twin left out of one gets the default on the
   slower machine, where its x64 scenario needed the exception.
 - A test's expectations stay real Windows': where ARM64 Windows answers
   differently (the native machine 0xaa64, PROCESSOR_ARCHITECTURE_ARM64,
   CONTEXT's offsets), the test picks by `cfg!(target_arch)`. What gala
-  cannot do on ARM64 (x86 code: WOW64, straddle_test's x86 instructions)
+  cannot do on ARM64 natively (x86 code: WOW64, straddle_test's x86 instructions)
   is x64's part of the test, or the scenario is left out of ARM64_TWINS
   with the reason beside the list.
 - `build_arm64_programs` builds USER_DLLS (but NOT_ARM64_DLLS) and
@@ -2568,7 +3032,14 @@ compares it). Workspace crates get relative source paths, but crates.io
 dependencies (libm in msvcrt) get absolute paths under the cargo home,
 which end up in panic locations: xtask's `user_build` remaps the cargo
 home to `/cargo` (`--remap-path-prefix`, merged into the target's
-rustflags with `--config`). A new dependency needs nothing more.
+rustflags with `--config`). A new dependency needs nothing more. The
+toolchain's `rust-src` component (the web build needs it) is the same
+kind of path: with it installed, rustc writes the library's local paths
+(under the rustup home) into the panic locations of the generics a
+crate instantiates, so `user_build` also remaps
+`<sysroot>/lib/rustlib/src/rust` to `/rustc/<commit>` (`rust_src_remap`),
+the paths the precompiled library has: a binary is the same with the
+component or without it.
 Those locations carry line numbers, so **`export-tests` runs after
 `cargo fmt`, never before**: reformatting a source changes the bytes of
 every binary built from it while changing nothing it does. A `fmt` that
@@ -5049,8 +5520,9 @@ each packet; a filter picks programs (`cargo xtask fault-test pipe_test
 --sweep`; a full heap sweep is about 14,800 runs in four minutes, a frame
 sweep about 3,500). A failed run's whole log is in
 `target/failed/fault-<program>-<rule>-<seed>.log`. In QEMU: the
-`failpoint_*` boot scenarios and `pagefile_fail` (`pageout:nth:1`: the
-page file's first write fails), or `failpoint=heap:every:97 failseed=7` on
+`failpoint_*` boot scenarios, `pagefile_fail` (`pageout:nth:1`: the
+page file's first write fails) and `onecpu_lx_unix_wait` (and its twin:
+`unix_wait:spin:30` widens every AF_UNIX wait on one CPU), or `failpoint=heap:every:97 failseed=7` on
 any command line (debug builds). Add a program to `FAULT_PROGRAMS` once
 its sweep passes.
 
@@ -5185,6 +5657,14 @@ formats.
   `replay: diverged at ...` names the first input the recording did not
   have (the run took another path, or a helper thread ran longer).
 - **A slow disk**: `failpoint=disk_io:delay:<ms>` (with `persist`).
+- **A wakeup lost inside a wait**: `failpoint=unix_wait:spin:<ms>` spins
+  in each AF_UNIX wait that would block, before `prepare` and after it,
+  so a peer's change lands while the waiter runs and the timer preempts
+  it between the halves; on one CPU (`onecpu_` scenarios) the peer is
+  what runs. `sched: preempted between prepare_wait and wait: N times`
+  after the summary says the window was hit. A hang then shows its
+  waiter in the state dump as `Waiting ... at <site>, off its CPU
+  before its wait` (ARCHITECTURE "Threads and scheduling").
 - Keep checked-in recordings (`user/replay_test/replay_test.rec`)
   readable: a format change bumps `replay::VERSION` and the reader keeps
   the previous version.

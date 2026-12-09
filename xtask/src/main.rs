@@ -58,8 +58,11 @@ mod lx_expect;
 mod stub_audit;
 mod telemetry;
 mod vmtime;
+mod wasm;
 mod wpt;
 mod wsl_rootfs;
+mod x64emu_check;
+mod x64jit_check;
 // The manifest's format and SHA-256 are the kernel's own code (one
 // definition for the writer and the reader).
 mod hotswap;
@@ -549,6 +552,7 @@ const WRITABLE_TREES: &[&str] = &["sql/data", "fzs", "ftp"];
 const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("startup_test", "ntdll.dll", "Windows/System32"),
     ("exception_test", "ntdll.dll", "Windows/System32"),
+    ("xm_test", "ntdll.dll", "Windows/System32"),
     ("seh_test", "ntdll.dll", "Windows/System32"),
     ("guard_test", "ntdll.dll", "Windows/System32"),
     ("guard_test", "kernel32.dll", "Windows/System32"),
@@ -1503,6 +1507,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("taskmgr", "user32.dll", "Windows/System32"),
     ("taskmgr", "gdi32.dll", "Windows/System32"),
     ("taskmgr", "target/wsl/bb-rootfs.tar", "gala"),
+    ("taskstats", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("taskstats", "user/bin/taskmgr.exe", "Windows/System32"),
+    ("taskstats", "ntdll.dll", "Windows/System32"),
+    ("taskstats", "kernel32.dll", "Windows/System32"),
+    ("taskstats", "advapi32.dll", "Windows/System32"),
+    ("taskstats", "bcryptprimitives.dll", "Windows/System32"),
+    ("taskstats", "user32.dll", "Windows/System32"),
+    ("taskstats", "gdi32.dll", "Windows/System32"),
     // The file explorer (ROADMAP EX): gala's explorer.exe where Windows
     // has it (Win+E, the start menu's tile), shell32's namespace, wsl.exe
     // and the busybox distribution explorer_test browses into.
@@ -2874,6 +2886,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_seh_test", "wow64.dll", "Windows/System32"),
     ("wow64_seh_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_seh_crash", "wow64.dll", "Windows/System32"),
+    // The x87 under WOW64: #MF through the 32-bit ntdll's dispatcher.
+    ("x87_test", "wow64.dll", "Windows/System32"),
+    ("x87_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_seh_crash", "x86/ntdll.dll", "Windows/SysWOW64"),
     // The file system redirector: both ntdlls (told apart by their
     // machine), a hosts file and markers in the exempt directories.
@@ -3123,6 +3138,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("pkgview_test", "secur32.dll", "Windows/System32"),
     ("pkgview_test", "bcryptprimitives.dll", "Windows/System32"),
     ("pkgview_test", "bcrypt.dll", "Windows/System32"),
+    // Where a 64-bit program finds the system directory and its DLLs
+    // (user/sysdir_test; its twin is an x64 process on ARM64, ROADMAP XT):
+    // version.dll loaded from System32 by path and by name, and a data
+    // file only System32 has.
+    ("sysdir_test", "ntdll.dll", "Windows/System32"),
+    ("sysdir_test", "kernel32.dll", "Windows/System32"),
+    ("sysdir_test", "version.dll", "Windows/System32"),
+    ("sysdir_test", "user/wow64_fs_test/hosts", "Windows/System32/drivers/etc"),
     ("wow64_office_k32_test", "wow64.dll", "Windows/System32"),
     ("wow64_office_k32_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_office_k32_test", "x86/kernel32.dll", "Windows/SysWOW64"),
@@ -3563,6 +3586,11 @@ const USER_PROGRAMS: &[&str] = &[
     "import_strings_test",
     "args_test",
     "fpu_test",
+    "isa_test",
+    "xm_test",
+    "smc_test",
+    "chain_test",
+    "tso_test",
     "sysinfo_test",
     "threadinfo_test",
     "threadinput_test",
@@ -3632,6 +3660,7 @@ const USER_PROGRAMS: &[&str] = &[
     "wsl_test",
     "taskmgr",
     "taskmgr_test",
+    "taskstats_test",
     "explorer",
     "explorer_test",
     "conpty_test",
@@ -3698,6 +3727,7 @@ const USER_PROGRAMS: &[&str] = &[
     "office_api_test",
     "office_k32_test",
     "pkgview_test",
+    "sysdir_test",
     "msi_test",
     "webservices_test",
     "rstrtmgr_test",
@@ -3753,6 +3783,7 @@ const USER_PROGRAMS_X86: &[&str] = &[
     "wow64_import_test",
     "wow64_hotswap_test",
     "wow64_seh_test",
+    "x87_test",
     "wow64_fs_test",
     "wow64_k32_test",
     "wow64_adv_test",
@@ -3852,6 +3883,7 @@ const BOOT_TEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// printed its marker at 141 s, after 120 s had ended its VM).
 const SLOW_SCENARIOS: &[&str] = &[
     "taskmgr",
+    "taskstats",
     "explorer",
     "memload_test",
     "java_version",
@@ -3922,7 +3954,7 @@ fn scenario_timeout(name: &str) -> Duration {
         DUMP_SCENARIO_TIMEOUT
     } else if name == "chromium_wpt" {
         WPT_TIMEOUT
-    } else if name.starts_with("office_install") {
+    } else if scenario_base(name).starts_with("office_install") {
         OFFICE_INSTALL_TIMEOUT
     } else if name == "office_word" || name == "office_excel" {
         OFFICE_APP_TIMEOUT
@@ -3944,11 +3976,24 @@ fn scenario_timeout(name: &str) -> Duration {
     }
     // One host thread for both processors (SINGLE_THREAD_TCG) is about
     // half as fast: java_hello and java_http ran out of 300 s in a full
-    // suite on a loaded 4-CPU host.
+    // suite on a loaded 4-CPU host. Only an x86-64 VM without KVM runs
+    // so (`qemu`); an aarch64 VM is always multi-threaded TCG (`qemu_aarch64`),
+    // so its name in the list (an xmodify_test twin) changes nothing.
     // A loaded host needs nothing here: the limit counts the VM's run
     // time (under a load of 33 on 4 CPUs sshd_shell's guest had run 58 s
     // when 120 s of wall time were up, 2026-11-03).
-    if single_thread_tcg(name) && !Path::new("/dev/kvm").exists() { limit * 2 } else { limit }
+    let single_thread =
+        single_thread_tcg(name) && !is_aarch64_scenario(name) && !Path::new("/dev/kvm").exists();
+    // An x64-on-ARM64 twin does its x64 scenario's work on a slower
+    // machine: the x64 code translated or interpreted on an aarch64
+    // guest that TCG emulates, where the scenario's own limit was set for
+    // an x86-64 guest under KVM. Measured: CI's runners take 1.4-2.3
+    // times this workstation's run time for the same twin
+    // (arm_x64_diff_advapi32_test 118 s against 63 s,
+    // arm_x64_kernel32_sync_test 63.5 s against 27 s), and twins that take
+    // 60-71 s here alone (arm_x64_xmodify_test, arm_x64_interp_commit_test,
+    // arm_x64_diff_hardlink_test) ran past 120 s there.
+    if single_thread || x64_twin_base(name).is_some() { limit * 2 } else { limit }
 }
 
 type Result<T = ()> = std::result::Result<T, String>;
@@ -3995,7 +4040,28 @@ commands:
                forwarded to 127.0.0.1:<port> (for a browser):
                serve <nginx|nginx_master|nginx_tls|go_http|...> [port, default 8080]
   um-test      run the program scenarios gala-um supports (runs_in_um) in gala-um,
-               the NT layer as a Linux process (docs/GALA_UM.md)
+               the NT layer as a Linux process (docs/GALA_UM.md);
+               um-test --interp [filter]: the programs of INTERP_PROGRAMS (or those
+               matching filter) with their code run by the x86-64 interpreter
+  x64emu-decode-check  the interpreter's decoder (kernel/x64emu) against objdump:
+               every instruction of gala's own x64 binaries in user/bin (or the
+               files given) must decode to objdump's length
+  x64jit-check the x64 JIT's A64 encoder (kernel/x64jit) against llvm-objdump:
+               every golden word must disassemble to its text
+  wasm         build the kernel's web platform for WebAssembly (the wasm/ crate,
+               target/wasm; docs/GALA_WEB.md)
+  wasm-test    build it and run its scenarios in Node (wasm::WASM_SCENARIOS):
+               wasm-test [filter] [--x64wasm=<off|on|diff>: every scenario in that
+               mode of the translator to WebAssembly]; without a filter, the
+               translator's tests (kernel/x64wasm, in Node) first; `test
+               --no-wasm` leaves it out of the gate
+  wasm-serve   build it and serve it to a browser on 127.0.0.1 (cross-origin
+               isolated): wasm-serve [--port N] [--run=<program>.exe[,...]: serve
+               their bundle; the URL it prints runs them] [--check: load it in
+               Playwright's Chromium, check the desktop is drawn and
+               run=hello.exe (or --run=) ends with status 0, then stop]
+  wasm-page    the page bundle the website publishes (module, the start menu's
+               programs, loader, manifest.json): wasm-page <dir>
   fault-test   run programs in gala-um with failures injected (failpoint=);
                each must end without a panic, abort or hang:
                fault-test [program filter] [--sweep[=frame|net_tx]: fail each heap
@@ -4071,130 +4137,154 @@ fn main() -> ExitCode {
     lint::enable_hook(&root());
     let release = args.iter().any(|a| a == "--release");
     let headless = args.iter().any(|a| a == "--headless");
-    let result =
-        match args.first().map(String::as_str) {
-            Some("build") => build(release, "gala-os", "").map(drop),
-            Some("run") => build(release, "gala-os", "").and_then(|iso| run(&iso, headless)),
-            // gala-um first: it fails in seconds, before minutes of boots.
-            Some("lint") => lint::cli(&root(), args.iter().any(|a| a == "--full")),
-            Some("test") => lint::cli(&root(), false)
-                .and_then(|()| stub_audit::stub_audit(&root()))
-                .and_then(|()| unit_tests())
-                .and_then(|()| alloc_audit(release, None, false))
-                .and_then(|()| um_test(release))
-                .and_then(|()| replay_test(release))
-                // `--no-boot`: everything but the boot scenarios (CI boots
-                // them in parallel jobs with XTASK_SHARD).
-                .and_then(|()| {
-                    if args.iter().any(|a| a == "--no-boot") {
-                        Ok(())
-                    } else {
-                        boot_tests(release, None)
-                    }
-                }),
-            Some("boot-test") => boot_test_command(release, &args),
-            Some("snapshots") => snapshot::cli(&target_dir(), &args[1..]),
-            Some("hotswap-diff") => hotswap_diff(&args[1..]),
-            Some("gen-trace") => gentrace::gen_trace(&root()),
-            Some("export-tests") => build_kernel(release)
-                .and_then(|()| build_arm64_programs())
-                .and_then(|()| export_tests()),
-            Some("report") => gala_report(release),
-            Some("docker-test") => docker_test(&args[1..]),
-            Some("screenshot") => screenshot(release, &args[1..]),
-            Some("bake-fonts") => bake_fonts(),
-            Some("bake-icons") => bake_icons(),
-            Some("iso") => iso(release, &args[1..]),
-            Some("serve") => serve(release, &args[1..]),
-            Some("um-test") => um_test(release),
-            Some("replay-test") => replay_test(release),
-            Some("fault-test") => fault_test(
-                release,
-                args.get(1).filter(|a| !a.starts_with("--")),
-                args.iter().find_map(|a| match a.as_str() {
-                    "--sweep" => Some("heap"),
-                    _ => a.strip_prefix("--sweep="),
-                }),
-            ),
-            Some("sim-test") => {
-                let value = |name: &str| -> Option<String> {
-                    let eq = format!("{name}=");
-                    args.iter().enumerate().find_map(|(i, a)| match a.strip_prefix(&eq) {
-                        Some(v) => Some(v.to_string()),
-                        None if a == name => args.get(i + 1).cloned(),
-                        None => None,
-                    })
-                };
-                let number = |name: &str| value(name).map(|v| v.parse::<u64>());
-                match (number("--seeds").transpose(), number("--seed").transpose()) {
-                    (Ok(seeds), Ok(seed)) => sim_test(
-                        release,
-                        args.get(1).filter(|a| !a.starts_with("--")),
-                        seeds.unwrap_or(SIM_SEEDS),
-                        seed,
-                        args.iter().any(|a| a == "--all"),
-                    ),
-                    _ => Err("usage: cargo xtask sim-test [filter] [--seeds N] [--seed S] [--all]"
-                        .into()),
+    let result = match args.first().map(String::as_str) {
+        Some("build") => build(release, "gala-os", "").map(drop),
+        Some("run") => build(release, "gala-os", "").and_then(|iso| run(&iso, headless)),
+        // gala-um first: it fails in seconds, before minutes of boots.
+        Some("lint") => lint::cli(&root(), args.iter().any(|a| a == "--full")),
+        Some("test") => lint::cli(&root(), false)
+            .and_then(|()| stub_audit::stub_audit(&root()))
+            .and_then(|()| unit_tests())
+            .and_then(|()| alloc_audit(release, None, false))
+            .and_then(|()| um_test(release))
+            // The programs the x86-64 interpreter runs (ROADMAP WA).
+            .and_then(|()| um_interp_test(release, None))
+            .and_then(|()| replay_test(release))
+            // gala in WebAssembly, in Node (CI's `wasm` job runs it on
+            // its own: `--no-wasm` there).
+            .and_then(|()| {
+                if args.iter().any(|a| a == "--no-wasm") { Ok(()) } else { wasm::wasm_test(None) }
+            })
+            // `--no-boot`: everything but the boot scenarios (CI boots
+            // them in parallel jobs with XTASK_SHARD).
+            .and_then(|()| {
+                if args.iter().any(|a| a == "--no-boot") {
+                    Ok(())
+                } else {
+                    boot_tests(release, None)
+                }
+            }),
+        Some("boot-test") => boot_test_command(release, &args),
+        Some("snapshots") => snapshot::cli(&target_dir(), &args[1..]),
+        Some("hotswap-diff") => hotswap_diff(&args[1..]),
+        Some("gen-trace") => gentrace::gen_trace(&root()),
+        Some("export-tests") => build_kernel(release)
+            .and_then(|()| build_arm64_programs())
+            .and_then(|()| export_tests()),
+        Some("report") => gala_report(release),
+        Some("docker-test") => docker_test(&args[1..]),
+        Some("screenshot") => screenshot(release, &args[1..]),
+        Some("bake-fonts") => bake_fonts(),
+        Some("bake-icons") => bake_icons(),
+        Some("iso") => iso(release, &args[1..]),
+        Some("serve") => serve(release, &args[1..]),
+        Some("um-test") if args.iter().any(|a| a == "--interp") => um_interp_test(
+            release,
+            args[1..].iter().find(|a| !a.starts_with("--")).map(String::as_str),
+        ),
+        Some("um-test") => um_test(release),
+        Some("x64emu-decode-check") => x64emu_check::decode_check(
+            &root(),
+            &args[1..].iter().filter(|a| !a.starts_with("--")).cloned().collect::<Vec<_>>(),
+        ),
+        Some("x64jit-check") => x64jit_check::check(&root()),
+        Some("wasm") => wasm::build().map(drop),
+        Some("wasm-serve") => wasm::serve(&args[1..]),
+        Some("wasm-page") => wasm::page(&args[1..]),
+        Some("wasm-test") => wasm::wasm_test_in(
+            args.get(1).filter(|a| !a.starts_with("--")).map(String::as_str),
+            args.iter().find_map(|a| a.strip_prefix("--x64wasm=")),
+        ),
+        Some("replay-test") => replay_test(release),
+        Some("fault-test") => fault_test(
+            release,
+            args.get(1).filter(|a| !a.starts_with("--")),
+            args.iter().find_map(|a| match a.as_str() {
+                "--sweep" => Some("heap"),
+                _ => a.strip_prefix("--sweep="),
+            }),
+        ),
+        Some("sim-test") => {
+            let value = |name: &str| -> Option<String> {
+                let eq = format!("{name}=");
+                args.iter().enumerate().find_map(|(i, a)| match a.strip_prefix(&eq) {
+                    Some(v) => Some(v.to_string()),
+                    None if a == name => args.get(i + 1).cloned(),
+                    None => None,
+                })
+            };
+            let number = |name: &str| value(name).map(|v| v.parse::<u64>());
+            match (number("--seeds").transpose(), number("--seed").transpose()) {
+                (Ok(seeds), Ok(seed)) => sim_test(
+                    release,
+                    args.get(1).filter(|a| !a.starts_with("--")),
+                    seeds.unwrap_or(SIM_SEEDS),
+                    seed,
+                    args.iter().any(|a| a == "--all"),
+                ),
+                _ => {
+                    Err("usage: cargo xtask sim-test [filter] [--seeds N] [--seed S] [--all]"
+                        .into())
                 }
             }
-            Some("bench") => {
-                // The file is the first argument that is not a flag,
-                // wherever it stands: --release is accepted anywhere for
-                // every other command, and taking position 1 alone made
-                // `bench --release <file>` print an empty Windows column
-                // instead of saying the file had been ignored.
-                bench(release, args[1..].iter().find(|a| !a.starts_with("--")).map(Path::new))
-            }
-            Some("lx-expect") => lx_expect::lx_expect(&args[1..]),
-            Some("qemu") => build_qemu(),
-            Some("fetch-debs") => fetch_debs(),
-            Some("stub-audit") => stub_audit::stub_audit(&root()),
-            Some("alloc-audit") => alloc_audit(
-                release,
-                args.get(1).filter(|a| !a.starts_with("--")).map(Path::new),
-                args.iter().any(|a| a == "--all"),
-            ),
-            Some("symbolize") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(log) => fs::read_to_string(log)
-                    .map_err(|e| format!("reading {log}: {e}"))
-                    .map(|text| print!("{}", symbolize(release, &text))),
-                None => Err("usage: cargo xtask symbolize <serial log> [--release]".into()),
-            },
-            Some("triage") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(log) => triage_command(Path::new(log), args.get(2).map(Path::new)),
-                None => Err("usage: cargo xtask triage <serial log> [<events.jsonl>]".into()),
-            },
-            Some("events") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(file) => fs::read_to_string(file)
-                    .map_err(|e| format!("reading {file}: {e}"))
-                    .map(|text| print!("{}", triage::events_summary(&text))),
-                None => Err("usage: cargo xtask events <events.jsonl>".into()),
-            },
-            Some("feed") => feed::cli(&args[1..]),
-            Some("disk-files") => diskimage::disk_files(&args[1..]),
-            Some("office-source") => office_source_command(&args[1..]),
-            Some("release-tree") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(dir) => release_tree(release, Path::new(dir)),
-                None => Err("usage: cargo xtask release-tree <dir> [--release]".into()),
-            },
-            Some("otel") => otel_cli(&args[1..]),
-            Some("profile") => profile_cli(&args[1..]),
-            Some("perfetto") => perfetto_cli(&args[1..]),
-            Some("serve-page") => serve_page(),
-            Some("wpt-compare") => wpt::compare(),
-            Some("relay") => {
-                wpt::relay(args.get(1).map_or("", String::as_str), args.get(2).map(String::as_str))
-            }
-            Some("compare") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(windows) => compare_reports(Path::new(windows), args.get(2).map(Path::new)),
-                None => Err("usage: cargo xtask compare <windows.json> [<gala.json>]".into()),
-            },
-            _ => {
-                eprint!("{USAGE}");
-                return ExitCode::from(2);
-            }
-        };
+        }
+        Some("bench") => {
+            // The file is the first argument that is not a flag,
+            // wherever it stands: --release is accepted anywhere for
+            // every other command, and taking position 1 alone made
+            // `bench --release <file>` print an empty Windows column
+            // instead of saying the file had been ignored.
+            bench(release, args[1..].iter().find(|a| !a.starts_with("--")).map(Path::new))
+        }
+        Some("lx-expect") => lx_expect::lx_expect(&args[1..]),
+        Some("qemu") => build_qemu(),
+        Some("fetch-debs") => fetch_debs(),
+        Some("stub-audit") => stub_audit::stub_audit(&root()),
+        Some("alloc-audit") => alloc_audit(
+            release,
+            args.get(1).filter(|a| !a.starts_with("--")).map(Path::new),
+            args.iter().any(|a| a == "--all"),
+        ),
+        Some("symbolize") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(log) => fs::read_to_string(log)
+                .map_err(|e| format!("reading {log}: {e}"))
+                .map(|text| print!("{}", symbolize(release, &text))),
+            None => Err("usage: cargo xtask symbolize <serial log> [--release]".into()),
+        },
+        Some("triage") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(log) => triage_command(Path::new(log), args.get(2).map(Path::new)),
+            None => Err("usage: cargo xtask triage <serial log> [<events.jsonl>]".into()),
+        },
+        Some("events") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(file) => fs::read_to_string(file)
+                .map_err(|e| format!("reading {file}: {e}"))
+                .map(|text| print!("{}", triage::events_summary(&text))),
+            None => Err("usage: cargo xtask events <events.jsonl>".into()),
+        },
+        Some("feed") => feed::cli(&args[1..]),
+        Some("disk-files") => diskimage::disk_files(&args[1..]),
+        Some("office-source") => office_source_command(&args[1..]),
+        Some("release-tree") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(dir) => release_tree(release, Path::new(dir)),
+            None => Err("usage: cargo xtask release-tree <dir> [--release]".into()),
+        },
+        Some("otel") => otel_cli(&args[1..]),
+        Some("profile") => profile_cli(&args[1..]),
+        Some("perfetto") => perfetto_cli(&args[1..]),
+        Some("serve-page") => serve_page(),
+        Some("wpt-compare") => wpt::compare(),
+        Some("relay") => {
+            wpt::relay(args.get(1).map_or("", String::as_str), args.get(2).map(String::as_str))
+        }
+        Some("compare") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(windows) => compare_reports(Path::new(windows), args.get(2).map(Path::new)),
+            None => Err("usage: cargo xtask compare <windows.json> [<gala.json>]".into()),
+        },
+        _ => {
+            eprint!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         // A hot-swapped run whose scenario printed what it expects: its own
@@ -4330,8 +4420,31 @@ fn user_build_for(target: &str) -> Command {
     if let Some(home) = cargo_home {
         flags.push(format!("--remap-path-prefix={}=/cargo", home.display()));
     }
+    if let Some(remap) = rust_src_remap() {
+        flags.push(remap);
+    }
     cmd.arg("--config").arg(format!("target.{target}.rustflags={flags:?}"));
     cmd
+}
+
+/// The toolchain's `rust-src` component (the web build's `-Zbuild-std`
+/// needs it) is under the rustup home, which differs between machines,
+/// and with it installed rustc writes the library's local paths into the
+/// panic locations of the generics a crate instantiates (without it,
+/// `/rustc/<commit>/library/...`, as in the precompiled library). Mapped
+/// back to `/rustc/<commit>`: a build is then the same with the component
+/// or without it, wherever it is made. None when rustc cannot say its
+/// sysroot or commit (the build is then the machine's).
+fn rust_src_remap() -> Option<String> {
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let run = |args: &[&str]| -> Option<String> {
+        let out = Command::new(&rustc).current_dir(root()).args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let sysroot = run(&["--print", "sysroot"])?;
+    let version = run(&["-vV"])?;
+    let commit = version.lines().find_map(|l| l.strip_prefix("commit-hash: "))?.trim();
+    Some(format!("--remap-path-prefix={}/lib/rustlib/src/rust=/rustc/{commit}", sysroot.trim()))
 }
 
 /// The Debian package that provides a program the tests run on the host
@@ -4437,7 +4550,21 @@ fn unit_tests() -> Result {
     // Schannel's TLS engine (both sides in memory; ROADMAP TLS).
     run_cmd(cargo().args(["test", "--package", "schannel_tls"]))?;
     // The update feed's TUF metadata and the client's refusals (R8).
-    run_cmd(cargo().args(["test", "--package", "tuf"]))
+    run_cmd(cargo().args(["test", "--package", "tuf"]))?;
+    // The x86-64 interpreter: its unit tests and the native oracle
+    // (ROADMAP WA milestone 2), then its decoder against objdump.
+    run_cmd(cargo().args(["test", "--package", "x64emu"]))?;
+    // The x64 JIT on ARM64: the encoder's golden words, the translator on
+    // the AArch64 simulator (ROADMAP XT step 2), then the encoder against
+    // llvm-objdump.
+    run_cmd(cargo().args(["test", "--package", "x64jit"]))?;
+    x64jit_check::check(&root())?;
+    if Command::new("objdump").arg("--version").output().is_ok() {
+        x64emu_check::decode_check(&root(), &[])
+    } else {
+        eprintln!("xtask: x64emu-decode-check skipped (no objdump)");
+        Ok(())
+    }
 }
 
 /// `cargo xtask alloc-audit`: disassembles the kernel (the debug build
@@ -4845,13 +4972,18 @@ fn make_iso_unchecked(
         copy_kernel(path, &boot.join(module))?;
         modules += &format!("    module_path: boot():/boot/{module}\n");
     }
-    // The aarch64 kernel's images carry the ARM64 builds alone.
-    let arm64 = aarch64_image(name);
-    let none = tree.is_some() || arm64;
+    // The aarch64 kernel's images carry the ARM64 builds alone, but an
+    // x64-on-ARM64 twin's (`arm_x64_*`), which carries its x64 programs
+    // and gala's x64 DLLs (ARCHITECTURE "x64 programs on ARM64").
+    let x64_on_arm64 = x64_on_arm64_image(name);
+    let arm64 = aarch64_image(name) && !x64_on_arm64;
+    let none = tree.is_some() || aarch64_image(name);
     let programs = if none { &[][..] } else { USER_PROGRAMS };
     let others = if none { &[][..] } else { GO_PROGRAMS };
     let x86 = if none { &[][..] } else { USER_PROGRAMS_X86 };
-    for program in programs.iter().chain(others).chain(x86) {
+    let x64_on_arm64_programs =
+        if x64_on_arm64 && tree.is_none() { x64_twin_programs() } else { &[][..] };
+    for program in programs.iter().chain(others).chain(x86).chain(x64_on_arm64_programs) {
         copy(&built_program(program), &boot.join(format!("{program}.exe")))?;
         modules += &format!("    module_path: boot():/boot/{program}.exe\n");
     }
@@ -5732,8 +5864,8 @@ fn qemu_aarch64(iso: &Path) -> Result<Command> {
     // 5 s by default) is taken from QEMU's splash time when the menu is
     // on (QemuBootOrderLib's GetFrontPageTimeoutFromQemu), and 0 skips
     // BdsWait. Nothing presses a key in a test boot; the countdown only
-    // cost each boot 5 s, and it is where the rare pre-kernel stall
-    // (ROADMAP AR) sat.
+    // cost each boot 5 s. (Its hang was QEMU's lost main-loop wakeup,
+    // fixed by QEMU_PATCHES, not by skipping it.)
     cmd.args(["-boot", "menu=on,splash-time=0"]);
     let fw = find_aavmf()?;
     cmd.arg("-drive")
@@ -6258,7 +6390,7 @@ const MANUAL: &[&str] = &[
 
 /// Whether scenario `name` runs only when named exactly (PENDING, MANUAL).
 fn named_only(name: &str) -> bool {
-    PENDING.contains(&name) || MANUAL.contains(&name)
+    PENDING.contains(&name) || MANUAL.contains(&name) || MANUAL.contains(&scenario_base(name))
 }
 
 /// Boot tests that boot through UEFI, so that path stays covered.
@@ -6299,6 +6431,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "start_menu",
     "desktop_at_boot",
     "taskmgr",
+    "taskstats",
     "explorer",
     "linux_menu",
     "tray_test",
@@ -6481,7 +6614,7 @@ const SSH_PORT_22: &[&str] =
 /// The listening marker and client of a NET_SCENARIOS entry (a twin's:
 /// its x64 scenario's).
 fn net_marker(name: &str) -> Option<(&'static str, NetClient)> {
-    let name = twin_base(name).unwrap_or(name);
+    let name = scenario_base(name);
     NET_SCENARIOS.iter().find(|(n, ..)| *n == name).map(|&(_, m, c)| (m, c))
 }
 
@@ -6698,6 +6831,7 @@ const ARM64_TWINS: &[&str] = &[
     "cert_test",
     "kernel32_misc_test",
     "onecpu_smp",
+    "onecpu_lx_unix_wait",
     "kernel32_env_test",
     "ledger_test",
     "smpsem_test",
@@ -6814,9 +6948,341 @@ fn twin_base(name: &str) -> Option<&'static str> {
     ARM64_TWINS.iter().copied().find(|t| *t == base)
 }
 
+/// x64 scenarios whose x64 programs also run on the aarch64 kernel, as
+/// `arm_x64_<name>` (ROADMAP XT: x64 code translated by the kernel's x64
+/// JIT, the default, with its x86-64 interpreter for the rest,
+/// ARCHITECTURE "x64 programs on ARM64" and "The x64 JIT on ARM64"): the
+/// same command line, expected lines and files as the x64 scenario, with
+/// the aarch64 kernel, the programs' x64 builds as they are, and gala's
+/// x64 DLLs where an x64 process on ARM64 finds them (System32's go to
+/// `Windows/SysX8664`, `extra_modules`, which the process sees as
+/// System32: the kernel's `nt::sysview`). Each also expects the
+/// interpreter's and the JIT's per-process lines (`x64emu: <program>
+/// (pid ...`, `x64jit: ...`). Each runs again as `arm_x64_interp_<name>`
+/// with `x64jit=off`, the interpreter alone (its reference), expecting
+/// the interpreter's line.
+///
+/// A ratchet: each passes; one that stops passing is a regression. Not
+/// (yet) here, by reason:
+/// - kuser_test: it takes the native machine from its own build
+///   (0x8664 in an x64 one), where Windows on ARM reports 0xaa64.
+/// - iat_trace_test: `imports=` arms no traps in an x64 process.
+/// - suspend_test: its scenario reads a state dump of a program that
+///   never ends, and a twin expects the lines a process's exit prints.
+/// - the WOW64 scenarios: their programs are x86 code, run as WOW64
+///   twins `arm_<name>` (ARM64_WOW64_TWINS).
+/// - the rest of the x64 scenarios, not tried yet.
+///
+/// isa_test is here although its x64 scenario fails under TCG (a named
+/// defect: TCG's SSE NaN choice): the twin's SSE is the interpreter's own
+/// software floating point, or translated onto the processor's
+/// arithmetic only where that is SSE's exactly (every NaN falls back to
+/// the interpreter), so TCG's x86 does not enter into it. It is the gate
+/// of the JIT's SSE work (ARCHITECTURE "The x64 JIT on ARM64").
+const ARM64_X64_TWINS: &[&str] = &[
+    "hello",
+    "thread_test",
+    "wait_test",
+    "crash",
+    "abi_test",
+    "args_test",
+    "cow_test",
+    "async_test",
+    "dir_test",
+    "file_test",
+    "filemap_test",
+    "image_test",
+    "ledger_test",
+    "object_test",
+    "peb_test",
+    "section_test",
+    "smc_test",
+    "chain_test",
+    "tso_test",
+    "smp_test",
+    "vm_test",
+    "isa_test",
+    "xm_test",
+    // The longest twin (about 75 s translated and 165 s interpreted under
+    // TCG): code rewritten by another thread, the JIT's write-fault path.
+    "xmodify_test",
+    "sysdir_test",
+    "kernel32_thread_test",
+    "kernel32_test",
+    "startup_test",
+    "exception_test",
+    "context_test",
+    "sync_test",
+    "apc_test",
+    "tls_test",
+    "guard_test",
+    "seh_test",
+    "rtl_test",
+    "loader_test",
+    "import_test",
+    "kernel32_misc_test",
+    "kernel32_env_test",
+    "kernel32_file_test",
+    "kernel32_pool_test",
+    "registry_test",
+    "timer_test",
+    "iocp_test",
+    "ioapc_test",
+    "threadinfo_test",
+    "keyed_event_test",
+    "lock_test",
+    "sysinfo_test",
+    "symlink_test",
+    "commit_test",
+    "missing_import_test",
+    "manifest_test",
+    "actctx_test",
+    "advapi32_test",
+    "token_test",
+    "security_test",
+    "hardlink_test",
+    "reparse_test",
+    "ucrt_test",
+    "msvcrt_test",
+    "kernel32_locale_test",
+    "kernel32_system_test",
+    "unimplemented_test",
+    "stack_at_test",
+    "kernel32_sync_test",
+    "process_test",
+    "threadpool_test",
+    "pipe_test",
+    // Translated only (`ARM64_X64_JIT_ONLY`); its 32-bit child
+    // (`X64_TWIN_CHILDREN`) is a WOW64 process on ARM64.
+    "win32_misc_test",
+    // Translated only (`ARM64_X64_JIT_ONLY`).
+    "fpu_test",
+];
+
+/// WOW64 scenarios whose 32-bit x86 programs also run on the aarch64
+/// kernel, as `arm_<name>` (ROADMAP XT step 4, ARCHITECTURE "x86 programs
+/// on ARM64"): the 32-bit code translated by the x64 JIT's 32-bit front
+/// end or in the kernel's x86-64 interpreter in its 32-bit mode, WOW64's
+/// 64-bit side (gala's wow64.dll, from `Windows/SysX8664` as every x64
+/// DLL there) translated or interpreted as any x64 code. The same command
+/// line, expected lines and files as the x86-64 scenario, with the
+/// interpreter's and the JIT's per-process lines (`x64emu: <program>
+/// (pid ...`, `x64jit: ...`); an x64-on-ARM64 image otherwise
+/// (`x64_twin_base`).
+///
+/// A ratchet: each passes; one that stops passing is a regression. Not
+/// (yet) here, by reason:
+/// - past the 120 s run-time budget under TCG with their 32-bit code
+///   translated: wow64_cert_test (still in its 32-bit code after 900 s)
+///   and wow64_schannel_test (its TLS work).
+/// - hotswap_wow64: a hot swap reaches the guest through fw_cfg, which
+///   the aarch64 kernel does not map (no hot swap there at all).
+/// - office_install: MANUAL, its twin `arm_office_install` too
+///   (ARM64_WOW64_MANUAL_TWINS).
+/// - win32_misc_test is an x64 scenario whose child is a WOW64 process:
+///   ARM64_X64_TWINS.
+const ARM64_WOW64_TWINS: &[&str] = &[
+    "wow64_test",
+    "wow64_thread_test",
+    "wow64_import_test",
+    "wow64_seh_test",
+    "wow64_seh_crash",
+    "wow64_crash",
+    "x87_test",
+    "wow64_fs_test",
+    "wow64_k32_test",
+    "wow64_c_test",
+    "wow64_adv_test",
+    "wow64_actctx_test",
+    "wow64_regnotify_test",
+    "wow64_hardlink_test",
+    "wow64_threadpool_test",
+    "wow64_knownfolder_test",
+    "wow64_combase_test",
+    "wow64_credman_test",
+    "wow64_runas_test",
+    "wow64_office_k32_test",
+    "wow64_setupcab_test",
+    "wow64_rstrtmgr_test",
+    "wow64_msi_test",
+    "wow64_webservices_test",
+    "wow64_svc_test",
+    "wow64_svcrun_test",
+    "wow64_shlwapi_test",
+    "wow64_waitidle_test",
+    "wow64_sock_test",
+    "wow64_gui_test",
+    "wow64_gdiplus_test",
+    "wow64_tray_test",
+    "wow64_winhttp_cb_test",
+    "wow64_crt_test",
+    "wow64_ucrt_test",
+    "wow64_office_api_test",
+    "wow64_uisettings_test",
+    // About 16 s, 28 s and 65 s of run time under TCG, their 32-bit
+    // code translated (117 s, and past 120 s twice, interpreted).
+    "wow64_msxml_test",
+    "wow64_wininet_test",
+    "wow64_wintrust_test",
+    // Inno Setup's x86 installer: about 100 s of run time under TCG
+    // (5 billion instructions translated), once an instruction's
+    // unaligned accesses are translated again plain (165 s before).
+    "wow64_inno",
+];
+
+/// WOW64 twins of MANUAL scenarios, run by hand only as their scenario
+/// is (`named_only`): `arm_office_install`, ROADMAP XT step 4's
+/// end-to-end target (Office's 32-bit x86 setup.exe), with its
+/// scenario's disk, network, files and time (`scenario_base`).
+const ARM64_WOW64_MANUAL_TWINS: &[&str] = &["office_install"];
+
+/// WOW64 twins also run with `x64jit=diff` (`arm_wow64_diff_<name>`):
+/// 32-bit code's blocks and wow64.dll's 64-bit ones unchained, each run
+/// by the interpreter on a shadow first and compared (in its mode),
+/// expecting the comparison's line with no divergence (ARCHITECTURE "The
+/// x64 JIT on ARM64"). Not here: wow64_thread_test (its threads leave
+/// nothing to compare); wow64_k32_test and wow64_ucrt_test, whose diff
+/// runs take 96 s to past 120 s of run time under TCG (no divergence in
+/// what they compared); the rest, not tried yet.
+const ARM64_WOW64_DIFF_TWINS: &[&str] = &[
+    "wow64_test",
+    "wow64_seh_test",
+    "wow64_import_test",
+    "wow64_crt_test",
+    "wow64_c_test",
+    "x87_test",
+];
+
+/// x64 twins with no `arm_x64_interp_<name>`: the interpreter alone is
+/// past the scenario's time. fpu_test: 36 million instructions (its
+/// threads spin with XMM registers and MXCSR held, preempted, then
+/// compared), about 106 s in the kernel interpreted under TCG against
+/// about 2 s translated: at the 120 s budget alone, past it beside other
+/// VMs. win32_misc_test: 19 million instructions, 16 s translated under
+/// TCG and past 120 s interpreted. xmodify_test: 161 s interpreted on a
+/// 4-CPU workstation (its rewritten pages' 3.8M instructions), past even
+/// a twin's doubled limit on CI's slower runners; 64 s translated.
+const ARM64_X64_JIT_ONLY: &[&str] = &["fpu_test", "win32_misc_test", "xmodify_test"];
+
+/// The x64 twins also run with `x64jit=diff` (`arm_x64_diff_<name>`):
+/// blocks unchained, each run by the interpreter on a shadow first and
+/// compared, expecting the comparison's line with no divergence
+/// (ARCHITECTURE "The x64 JIT on ARM64"). Not here: xmodify_test and
+/// tso_test (their threads leave nothing to compare: another thread
+/// could change memory between the two runs) and chain_test (5M instructions, each block
+/// interpreted beside its translation: past the scenario's 120 s).
+/// Also not here: kernel32_test, pipe_test, actctx_test, msvcrt_test,
+/// ucrt_test, commit_test, kernel32_misc_test, kernel32_sync_test and
+/// process_test, whose diff runs take 85 s to past 120 s of run time
+/// under TCG (no divergence in what they compared).
+const ARM64_X64_DIFF_TWINS: &[&str] = &[
+    "hello",
+    "thread_test",
+    "wait_test",
+    "crash",
+    "abi_test",
+    "args_test",
+    "cow_test",
+    "async_test",
+    "dir_test",
+    "file_test",
+    "filemap_test",
+    "image_test",
+    "ledger_test",
+    "object_test",
+    "peb_test",
+    "section_test",
+    "smc_test",
+    "smp_test",
+    "vm_test",
+    "isa_test",
+    "xm_test",
+    "sysdir_test",
+    "startup_test",
+    "exception_test",
+    "context_test",
+    "sync_test",
+    "apc_test",
+    "tls_test",
+    "guard_test",
+    "seh_test",
+    "rtl_test",
+    "loader_test",
+    "import_test",
+    "kernel32_env_test",
+    "kernel32_file_test",
+    "kernel32_pool_test",
+    "registry_test",
+    "timer_test",
+    "iocp_test",
+    "ioapc_test",
+    "threadinfo_test",
+    "keyed_event_test",
+    "lock_test",
+    "sysinfo_test",
+    "symlink_test",
+    "missing_import_test",
+    "manifest_test",
+    "advapi32_test",
+    "token_test",
+    "security_test",
+    "hardlink_test",
+    "reparse_test",
+    "kernel32_locale_test",
+    "kernel32_system_test",
+    "unimplemented_test",
+    "stack_at_test",
+    "threadpool_test",
+];
+
+/// Where an ARM64 image keeps gala's x64 system DLLs, which an x64
+/// process loads in place of System32's ARM64 ones, under System32's
+/// names (the kernel's `nt::sysview::X64_DIR`; ARCHITECTURE "x64
+/// programs on ARM64"). Only DLLs go here: what it holds is what the
+/// view serves, as Windows' ARM64X set is its DLLs, not its programs.
+const X64_ON_ARM64_SYSTEM_DIR: &str = "Windows/SysX8664";
+
+/// The x64 scenario an x64-on-ARM64 twin `arm_x64_<name>` is of.
+/// The same for its interpreter's twin `arm_x64_interp_<name>` and its
+/// diff twin `arm_x64_diff_<name>`, and the WOW64 scenario a WOW64 twin
+/// `arm_<name>` (ARM64_WOW64_TWINS) or its diff twin
+/// `arm_wow64_diff_<name>` is of.
+fn x64_twin_base(name: &str) -> Option<&'static str> {
+    if let Some(base) = name.strip_prefix("arm_x64_interp_") {
+        return ARM64_X64_TWINS
+            .iter()
+            .copied()
+            .find(|t| *t == base && !ARM64_X64_JIT_ONLY.contains(t));
+    }
+    if let Some(base) = name.strip_prefix("arm_x64_diff_") {
+        return ARM64_X64_DIFF_TWINS.iter().copied().find(|t| *t == base);
+    }
+    if let Some(base) = name.strip_prefix("arm_x64_") {
+        return ARM64_X64_TWINS.iter().copied().find(|t| *t == base);
+    }
+    if let Some(base) = name.strip_prefix("arm_wow64_diff_") {
+        return ARM64_WOW64_DIFF_TWINS.iter().copied().find(|t| *t == base);
+    }
+    // A WOW64 twin's image is an x64-on-ARM64 one too.
+    let base = name.strip_prefix("arm_")?;
+    ARM64_WOW64_TWINS.iter().chain(ARM64_WOW64_MANUAL_TWINS).copied().find(|t| *t == base)
+}
+
+/// The scenario whose lists (MANUAL, NET_SCENARIOS, DISK_SCENARIOS, the
+/// time allowed) a scenario follows: a twin's base scenario, or itself.
+fn scenario_base(name: &str) -> &str {
+    twin_base(name).or_else(|| x64_twin_base(name)).unwrap_or(name)
+}
+
 /// Whether scenario `name` runs on the aarch64 kernel.
 fn is_aarch64_scenario(name: &str) -> bool {
-    AARCH64_SCENARIOS.contains(&name) || twin_base(name).is_some()
+    AARCH64_SCENARIOS.contains(&name) || twin_base(name).is_some() || x64_twin_base(name).is_some()
+}
+
+/// The scenario an image is for (`test-<scenario>`, `batch-<first
+/// scenario>`), or the image's name.
+fn image_scenario(name: &str) -> &str {
+    name.strip_prefix("test-").or_else(|| name.strip_prefix("batch-")).unwrap_or(name)
 }
 
 /// Facts of the machine in an x64 scenario's expected lines and the
@@ -6824,6 +7290,27 @@ fn is_aarch64_scenario(name: &str) -> bool {
 /// kernel restores (handover negotiation: x86-64's XCR0 bits x87, SSE,
 /// AVX and AVX-512's; aarch64's FP/SIMD).
 const TWIN_MACHINE_FACTS: &[(&str, &str)] = &[("extended state 0xe7", "extended state 0x1")];
+
+/// A WOW64 process's machine in its start line, which a WOW64 twin's
+/// kernel follows with what runs its code (`JIT_RUNS`;
+/// `nt::process::announce_start`; not in a crash report,
+/// `nt::crashreport`).
+const WOW64_MACHINE: &str = "32-bit x86 (WOW64)";
+
+/// What the aarch64 kernel's start line says runs an x64 or WOW64
+/// process's code (`arch::jit::runs_code`), by `x64jit=`: on (the
+/// default), off and diff.
+const JIT_RUNS: [&str; 3] = [
+    "translated by the JIT",
+    "in the interpreter",
+    "translated by the JIT, compared with the interpreter",
+];
+
+/// An x64 twin's expected start line: an x64 process whose code `runs`
+/// (one of JIT_RUNS).
+fn x64_start_line(runs: &str) -> &'static str {
+    Box::leak(format!(", x64 {runs}").into_boxed_str())
+}
 
 /// Expected lines that are x86-64's machine alone, which a twin does not
 /// expect: the event stream through the virtio console (aarch64 writes
@@ -6857,6 +7344,154 @@ fn scenarios() -> &'static [Scenario] {
                 })
                 .collect();
             all.push(Scenario { name, expect: Vec::leak(expect), ..*base });
+        }
+        for twin in ARM64_X64_TWINS {
+            let Some(base) = BASE_SCENARIOS.iter().find(|s| s.name == *twin) else {
+                panic!("ARM64_X64_TWINS names {twin}, which is no scenario");
+            };
+            // Its expected lines, and the interpreter's line for each of
+            // its programs (`x64emu: <program> (pid ...`).
+            let mut expect: Vec<&'static str> =
+                base.expect.iter().filter(|line| !TWIN_X64_ONLY.contains(line)).copied().collect();
+            for program in run_programs(base.cmdline) {
+                expect.push(Box::leak(format!("x64emu: {program}.exe (pid ").into_boxed_str()));
+            }
+            // The interpreter alone (`x64jit=off`), which its start line
+            // says.
+            if !ARM64_X64_JIT_ONLY.contains(twin) {
+                let name: &'static str =
+                    Box::leak(format!("arm_x64_interp_{twin}").into_boxed_str());
+                let cmdline: &'static str =
+                    Box::leak(format!("{} x64jit=off", base.cmdline).into_boxed_str());
+                let mut expect = expect.clone();
+                expect.push(x64_start_line(JIT_RUNS[1]));
+                all.push(Scenario { name, cmdline, expect: Vec::leak(expect), ..*base });
+            }
+            // The default, translated: the JIT's line for each program too.
+            for program in run_programs(base.cmdline) {
+                expect.push(Box::leak(format!("x64jit: {program}.exe (pid ").into_boxed_str()));
+            }
+            let name: &'static str = Box::leak(format!("arm_x64_{twin}").into_boxed_str());
+            expect.push(x64_start_line(JIT_RUNS[0]));
+            all.push(Scenario { name, expect: Vec::leak(expect), ..*base });
+        }
+        for twin in ARM64_WOW64_TWINS.iter().chain(ARM64_WOW64_MANUAL_TWINS) {
+            let Some(base) = BASE_SCENARIOS.iter().find(|s| s.name == *twin) else {
+                panic!("ARM64_WOW64_TWINS names {twin}, which is no scenario");
+            };
+            // Its expected lines, the start line's machine as the aarch64
+            // kernel says it, with what runs its code (`32-bit x86 (WOW64)
+            // translated by the JIT`; a crash report's says the machine
+            // alone), and the interpreter's line and the JIT's (its 32-bit
+            // code translated, wow64.dll's 64-bit code too) for each
+            // program.
+            let expect_with = |runs: &str| -> Vec<&'static str> {
+                let mut expect: Vec<&'static str> = base
+                    .expect
+                    .iter()
+                    .filter(|line| !TWIN_X64_ONLY.contains(line))
+                    .map(|&line| {
+                        if line.contains(WOW64_MACHINE) && !line.starts_with("crash report:") {
+                            let arm = format!("{WOW64_MACHINE} {runs}");
+                            Box::leak(line.replace(WOW64_MACHINE, &arm).into_boxed_str())
+                        } else {
+                            line
+                        }
+                    })
+                    .collect();
+                for program in run_programs(base.cmdline) {
+                    expect.push(Box::leak(format!("x64emu: {program}.exe (pid ").into_boxed_str()));
+                    expect.push(Box::leak(format!("x64jit: {program}.exe (pid ").into_boxed_str()));
+                }
+                expect
+            };
+            if ARM64_WOW64_DIFF_TWINS.contains(twin) {
+                let name: &'static str =
+                    Box::leak(format!("arm_wow64_diff_{twin}").into_boxed_str());
+                let cmdline: &'static str =
+                    Box::leak(format!("{} x64jit=diff", base.cmdline).into_boxed_str());
+                let mut expect = expect_with(JIT_RUNS[2]);
+                expect.push("blocks compared with the interpreter, 0 diverged");
+                all.push(Scenario { name, cmdline, expect: Vec::leak(expect), ..*base });
+            }
+            let name: &'static str = Box::leak(format!("arm_{twin}").into_boxed_str());
+            all.push(Scenario { name, expect: Vec::leak(expect_with(JIT_RUNS[0])), ..*base });
+        }
+        for twin in ARM64_WOW64_DIFF_TWINS {
+            if !ARM64_WOW64_TWINS.contains(twin) {
+                panic!("ARM64_WOW64_DIFF_TWINS names {twin}, which is not in ARM64_WOW64_TWINS");
+            }
+        }
+        for twin in ARM64_X64_DIFF_TWINS {
+            let Some(base) = all.iter().find(|s| s.name == format!("arm_x64_interp_{twin}")) else {
+                panic!("ARM64_X64_DIFF_TWINS names {twin}, which is not in ARM64_X64_TWINS");
+            };
+            let name: &'static str = Box::leak(format!("arm_x64_diff_{twin}").into_boxed_str());
+            let cmdline: &'static str = Box::leak(
+                format!("{} x64jit=diff", base.cmdline.trim_end_matches(" x64jit=off"))
+                    .into_boxed_str(),
+            );
+            // The twin's lines, its start line's what runs the code, and
+            // the comparison's for each program: blocks compared, none
+            // diverged.
+            let interp = x64_start_line(JIT_RUNS[1]);
+            let mut expect: Vec<&'static str> =
+                base.expect.iter().copied().filter(|line| *line != interp).collect();
+            expect.push(x64_start_line(JIT_RUNS[2]));
+            for program in run_programs(base.cmdline) {
+                expect.push(Box::leak(format!("x64jit: {program}.exe (pid ").into_boxed_str()));
+            }
+            expect.push("blocks compared with the interpreter, 0 diverged");
+            let base = *base;
+            all.push(Scenario { name, cmdline, expect: Vec::leak(expect), ..base });
+        }
+        all
+    })
+}
+
+/// The programs a command line runs (`run=<program>.exe,...`), without
+/// their `.exe`.
+fn run_programs(cmdline: &str) -> impl Iterator<Item = &str> {
+    cmdline
+        .split_whitespace()
+        .filter_map(|w| w.strip_prefix("run="))
+        .flat_map(|run| run.split(','))
+        .filter_map(|p| p.strip_suffix(".exe"))
+}
+
+/// Test programs a scenario's program starts by name, beside its `run=`
+/// ones, which an x64-on-ARM64 twin's image carries too (an x86-64 image
+/// carries every test program): win32_misc_test's 32-bit child.
+const X64_TWIN_CHILDREN: &[(&str, &str)] = &[("win32_misc_test", "wow64_test")];
+
+/// The x64 test programs the x64-on-ARM64 twins' images carry: their
+/// `run=` programs, the children they start (`X64_TWIN_CHILDREN`) and the
+/// test programs they ship as files.
+fn x64_twin_programs() -> &'static [&'static str] {
+    static ALL: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut all: Vec<&'static str> = Vec::new();
+        for s in scenarios().iter().filter(|s| x64_twin_base(s.name).is_some()) {
+            let base = x64_twin_base(s.name);
+            let children = X64_TWIN_CHILDREN
+                .iter()
+                .filter(|(scenario, _)| base == Some(*scenario))
+                .map(|(_, child)| *child);
+            for program in run_programs(s.cmdline).chain(children) {
+                if let Some(p) =
+                    USER_PROGRAMS.iter().chain(USER_PROGRAMS_X86).copied().find(|p| *p == program)
+                    && !all.contains(&p)
+                {
+                    all.push(p);
+                }
+            }
+            for (file, _) in extra_modules(s.name) {
+                if let Some(program) = shipped_program(file)
+                    && !all.contains(&program)
+                {
+                    all.push(program);
+                }
+            }
         }
         all
     })
@@ -6911,21 +7546,39 @@ fn aarch64_image(name: &str) -> bool {
             .is_some_and(is_aarch64_scenario)
 }
 
+/// Whether the image `name` is an x64-on-ARM64 twin's (`arm_x64_*`): the
+/// aarch64 kernel with x64 programs and DLLs.
+fn x64_on_arm64_image(name: &str) -> bool {
+    x64_twin_base(image_scenario(name)).is_some()
+}
+
 fn single_thread_tcg(name: &str) -> bool {
     SINGLE_THREAD_TCG.iter().any(|s| name.contains(s))
 }
 
-/// The QEMU gala is tested with: QEMU_VERSION built by `cargo xtask qemu`
-/// into `~/.cache/gala-qemu/<version>`. QEMU 8.1.0-8.2.5 (Ubuntu 24.04's
+/// The QEMU gala is tested with: QEMU_VERSION with QEMU_PATCHES, built by
+/// `cargo xtask qemu` into `~/.cache/gala-qemu/<QEMU_BUILD>`. QEMU 8.1.0-8.2.5 (Ubuntu 24.04's
 /// 8.2.2) loses writes to the second page of a translated block that
 /// spans two pages, which corrupted JIT-compiled code (the JVM's heap
 /// "corruption", WORKFLOW "Known intermittent"); 8.2.6 fixed it.
 const QEMU_VERSION: &str = "11.1.3";
 const QEMU_SHA256: &str = "5a8289c7940dc77d3873c81a6c29ba3afe1446fc9d36e77fa1658cdbecb84b22";
+/// gala's patches to QEMU_VERSION, applied in order (`patch -p1`) before
+/// it is configured. `aio-main-loop-wakeup`: a vCPU's synchronous block
+/// write (the firmware's variable store) polled the main loop's AioContext
+/// and consumed the wakeup of a main-loop timer the guest then waited on
+/// alone (ROADMAP AR, the firmware countdown; WORKFLOW "QEMU"). Dropped
+/// when a QEMU release with a fix is pinned.
+const QEMU_PATCHES: &[(&str, &str)] =
+    &[("aio-main-loop-wakeup", include_str!("../qemu/aio-main-loop-wakeup.patch"))];
+/// The build's name, and its directory under `~/.cache/gala-qemu`: the
+/// version and gala's patch level, so a cache of the unpatched build (CI's
+/// included, whose key carries this) is never taken for the patched one.
+const QEMU_BUILD: &str = "11.1.3-gala1";
 
 fn qemu_prefix() -> PathBuf {
     let home = env::var_os("HOME").map_or_else(|| PathBuf::from("/root"), PathBuf::from);
-    home.join(".cache/gala-qemu").join(QEMU_VERSION)
+    home.join(".cache/gala-qemu").join(QEMU_BUILD)
 }
 
 /// `XTASK_QEMU` (a path), else the pinned build if present, else the one
@@ -6937,12 +7590,12 @@ fn qemu_binary() -> PathBuf {
     static WARNED: std::sync::Once = std::sync::Once::new();
     let pinned = qemu_prefix().join("bin/qemu-system-x86_64");
     if pinned.is_file() {
-        WARNED.call_once(|| eprintln!("xtask: QEMU {QEMU_VERSION} ({})", pinned.display()));
+        WARNED.call_once(|| eprintln!("xtask: QEMU {QEMU_BUILD} ({})", pinned.display()));
         return pinned;
     }
     WARNED.call_once(|| {
         eprintln!(
-            "xtask: QEMU {QEMU_VERSION} not built (`cargo xtask qemu`); using qemu-system-x86_64 from PATH"
+            "xtask: QEMU {QEMU_BUILD} not built (`cargo xtask qemu`); using qemu-system-x86_64 from PATH"
         );
     });
     PathBuf::from("qemu-system-x86_64")
@@ -6967,7 +7620,7 @@ fn build_qemu() -> Result {
     let bin = prefix.join("bin/qemu-system-x86_64");
     let bin_arm = prefix.join("bin/qemu-system-aarch64");
     if bin.is_file() && bin_arm.is_file() {
-        eprintln!("xtask: QEMU {QEMU_VERSION} already built at {}", prefix.display());
+        eprintln!("xtask: QEMU {QEMU_BUILD} already built at {}", prefix.display());
         return Ok(());
     }
     let work = target_dir().join("qemu-build");
@@ -6985,6 +7638,14 @@ fn build_qemu() -> Result {
     }
     run_cmd(Command::new("tar").arg("xf").arg(&tarball).arg("-C").arg(&work))?;
     let src = work.join(format!("qemu-{QEMU_VERSION}"));
+    for (name, patch) in QEMU_PATCHES {
+        let file = work.join(format!("{name}.patch"));
+        fs::write(&file, patch).map_err(|e| format!("{}: {e}", file.display()))?;
+        eprintln!("xtask: QEMU: applying {name}.patch");
+        run_cmd(
+            Command::new("patch").args(["-p1", "--forward", "-d"]).arg(&src).arg("-i").arg(&file),
+        )?;
+    }
     let build = work.join("build");
     fs::create_dir_all(&build).map_err(|e| format!("{}: {e}", build.display()))?;
     run_cmd(
@@ -7002,7 +7663,7 @@ fn build_qemu() -> Result {
     run_cmd(Command::new("make").current_dir(&build).args(["-j", &jobs]))?;
     run_cmd(Command::new("make").current_dir(&build).arg("install"))?;
     let _ = fs::remove_dir_all(&work);
-    eprintln!("xtask: QEMU {QEMU_VERSION} built at {}", prefix.display());
+    eprintln!("xtask: QEMU {QEMU_BUILD} built at {}", prefix.display());
     Ok(())
 }
 
@@ -9295,6 +9956,17 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // Where a 64-bit program finds the system directory and its DLLs
+        // (user/sysdir_test): System32, for ntdll, kernel32 and what
+        // LoadLibraryW maps, by every name the program sees. Its twin
+        // `arm_x64_sysdir_test` is the same for an x64 process on ARM64
+        // (ARCHITECTURE "x64 programs on ARM64").
+        name: "sysdir_test",
+        cmdline: "qemu_exit run=sysdir_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["sysdir_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         // The same through WOW64 (user/office_k32_test built for x86).
         name: "wow64_office_k32_test",
         cmdline: "qemu_exit run=wow64_office_k32_test.exe",
@@ -10146,12 +10818,21 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // their attributes (the namespace declarations among them),
         // text, an empty element, CDATA, a processing instruction and
         // end tags -- then end of file and a document that is not well
-        // formed. Word delay-loads CreateXmlReader and ends on
-        // 0xc06d007f without it (ROADMAP OF).
+        // formed. Then where every attribute is (its own line and the
+        // column of its own name, over a start tag four lines long),
+        // the base URI, a value read in chunks, and what the reader
+        // does with a document type declaration: Parse is refused and
+        // recorded, which the expected ledger row is. Word delay-loads
+        // CreateXmlReader and ends on 0xc06d007f without it
+        // (ROADMAP OF).
         name: "xmllite_test",
         cmdline: "qemu_exit run=xmllite_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["xmllite_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "xmllite_test: ok",
+            r#"ledger: {"service":"xmllite.dll!IXmlReader::SetProperty(DtdProcessing Parse)","what":"unsupported""#,
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // The Windows Imaging Component (user/windowscodecs_test): the
@@ -11334,7 +12015,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         // R4: the watchdog for a thread that stays in the kernel: the boot
-        // thread spins 25 s (`spintest`); it is reported after 20 s.
+        // thread spins until 25 s of ticks have found it there
+        // (`spintest`, the watchdog's own measure, not the clock); it is
+        // reported after 20 s of them.
         name: "kernel_watchdog",
         cmdline: "qemu_exit spintest run=hello.exe",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -11347,9 +12030,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         // R4: the hang watchdog. `hangtest` makes CPU 1 spin with
-        // interrupts off for 9 s, 3 s after its timer starts; another CPU
-        // reports it after 5 s with its flight-recorder events, and the
-        // system goes on (busybox sleeps through it).
+        // interrupts off, 3 s after its timer starts, until CPU 0 has
+        // reported it (after 5 s of CPU 0's ticks) with its flight-recorder
+        // events and CPU 1's backtrace; then the system goes on (busybox
+        // sleeps through it).
         name: "watchdog",
         cmdline: "qemu_exit hangtest run=busybox.exe args=sleep%2012",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -12815,6 +13499,42 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["fpu_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        name: "isa_test",
+        cmdline: "qemu_exit run=isa_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["isa_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // An SSE exception unmasked in MXCSR (#XM) as Windows reports it
+        // to 64-bit code: the STATUS_FLOAT_* of the exception, MXCSR in
+        // the record and the CONTEXT (user/xm_test). Under TCG this
+        // x86-64 scenario fails (TCG raises no #XM: ROADMAP's TCG item);
+        // its arm_x64 twins and gala-um run it on the interpreter and on
+        // the host's processor.
+        name: "xm_test",
+        cmdline: "qemu_exit run=xm_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["xm_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        name: "smc_test",
+        cmdline: "qemu_exit run=smc_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["smc_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        name: "chain_test",
+        cmdline: "qemu_exit run=chain_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["chain_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        name: "tso_test",
+        cmdline: "qemu_exit run=tso_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["tso_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         name: "args_test",
         // `args=` is percent-encoded: %20 space, %22 quote, %25 percent.
         cmdline: "qemu_exit run=args_test.exe args=alpha%20%22beta%20gamma%22",
@@ -13390,6 +14110,15 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=wow64_seh_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["wow64_seh_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The x87 as a 32-bit program sees it (ROADMAP XT step 4): the
+        // processor's results on x86-64, the interpreter's on ARM64
+        // (`arm_x87_test`), and #MF delivered as STATUS_FLOAT_*.
+        name: "x87_test",
+        cmdline: "qemu_exit run=x87_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["x87_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // WOW64 stage 3: the file system redirector (System32, Sysnative,
@@ -14477,6 +15206,29 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["personality linux", "run: end /lx/unix_test-pie", BOOT_OK_MARKER],
     },
     Scenario {
+        // user/lx/unix_test on one CPU with every AF_UNIX wait that would
+        // block widened (`failpoint=unix_wait:spin:30`, ARCHITECTURE
+        // "Fault injection"): 30 ms before `prepare`, so the peer's write
+        // lands while the reader still runs (its wake is lost), and 30 ms
+        // after, so the timer preempts the reader between `prepare` and
+        // its second look. Its ping-pong must end all the same, the
+        // transcript expected.txt's: preemption never blocks a thread
+        // between prepare_wait and wait (ARCHITECTURE "Threads and
+        // scheduling"; it hung here before that). The sched line says the
+        // window was hit.
+        name: "onecpu_lx_unix_wait",
+        cmdline: "qemu_exit lxrun=/lx/unix_test lxargs=./unix_test failpoint=unix_wait:spin:30",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "run: end /lx/unix_test",
+            "failpoint: unix_wait ",
+            "spun 30 ms around prepare",
+            "sched: preempted between prepare_wait and wait: ",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // user/lx/wl_test (LD step 2): a Wayland client over a raw AF_UNIX
         // socket against the kernel's Wayland server (`wayland=on`, at
         // /run/user/1000/wayland-0): the registry, wl_shm with a memfd
@@ -14992,6 +15744,35 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // The task manager's statistics and its Copy button (ROADMAP TM
+        // steps 3-4): taskstats_test starts four threads whose behaviour
+        // is known -- one spinning, one sleeping 50 ms at a time, one on
+        // an event nothing signals, one on a pipe nothing writes to --
+        // and checks the kernel's per-thread scheduling statistics
+        // (GalaTasks op 4) against them: the busiest thread, each
+        // metric's p50/p95/p99 and where every thread waits. Windows'
+        // own SystemProcessInformation answers the differential part
+        // (ThreadState, ContextSwitches, WaitReason). TASKSTATS_SCREEN
+        // then opens Task Manager, shows Statistics, picks the 10 s
+        // window, presses Copy and then Ctrl+C on one row, and the
+        // program reads back off the clipboard what the view shows.
+        name: "taskstats",
+        cmdline: "qemu_exit wallpaper=night events=process,window run=taskstats_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "(taskstats_test.exe) lists the threads:",
+            "taskstats_test: ready",
+            "desktop: Ctrl+Shift+Esc: Task Manager",
+            "(Taskmgr.exe) lists the threads:",
+            "taskstats_test: copy ok",
+            "taskstats_test: one row copied",
+            "taskstats_test: task manager closed",
+            "xtask: screen ok",
+            "taskstats_test: ok",
+            "process taskstats_test.exe (pid 4) exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // The file explorer (ROADMAP EX): explorer_test imports a busybox
         // distribution and checks `\\wsl.localhost` paths and shell32's
         // namespace over C: and the distribution.
@@ -15102,6 +15883,7 @@ fn events_flag() -> String {
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
     ("hook_match_test", "hook_test"),
+    ("onecpu_lx_unix_wait", "lx_unix"),
     ("d2d1_window", "d2d1_test"),
     ("d2d1_window", "d2d1_window"),
     ("office_install_gui", "office_install"),
@@ -15407,6 +16189,21 @@ const GLIBC_ARM64: &[(Module, Module)] = &[
 /// The boot modules (file, directory) scenario `name` ships besides the
 /// test programs.
 fn extra_modules(name: &str) -> Vec<(&'static str, &'static str)> {
+    // An x64-on-ARM64 twin ships its x64 scenario's files as they are,
+    // gala's DLLs that go to System32 in the x64 directory an x64 process
+    // on ARM64 loads them from (ARCHITECTURE "x64 programs on ARM64"):
+    // System32 is the native (ARM64) DLLs'.
+    if let Some(base) = x64_twin_base(name) {
+        let mut modules = extra_modules(base);
+        for m in &mut modules {
+            if m.1 == "Windows/System32" && !m.0.contains('/') && m.0.ends_with(".dll") {
+                m.1 = X64_ON_ARM64_SYSTEM_DIR;
+            }
+        }
+        modules.sort_unstable();
+        modules.dedup();
+        return modules;
+    }
     // A twin ships its x64 scenario's files (their ARM64 builds), glibc's
     // as aarch64's (GLIBC_ARM64).
     if let Some(base) = twin_base(name) {
@@ -15475,12 +16272,46 @@ fn extra_modules(name: &str) -> Vec<(&'static str, &'static str)> {
     modules
 }
 
+/// The system DLLs a program in user/bin loads by its import table,
+/// closed over theirs (`static_imports`), with ntdll and kernelbase
+/// beside kernel32 as `extra_modules` adds them: each as (its directory
+/// on C:, its name, the checked-in copy). What gala in WebAssembly's
+/// page bundle carries for a program no scenario lists the modules of
+/// (`wasm::page_files`). A DLL a program loads by name at run time is
+/// not in its import table: name it beside the program.
+pub(crate) fn program_dlls(exe: &Path) -> Result<Vec<(String, String, PathBuf)>> {
+    let image = fs::read(exe).map_err(|e| format!("{exe:?}: {e}"))?;
+    let names = import_names(&image);
+    let mut files: Vec<&'static str> = vec!["ntdll.dll"];
+    for d in USER_DLLS.iter().filter(|d| names.iter().any(|n| n.eq_ignore_ascii_case(d.file))) {
+        files.push(d.file);
+    }
+    let mut i = 0;
+    while i < files.len() {
+        let file = files[i];
+        i += 1;
+        let mut deps = static_imports(file);
+        if file == "kernel32.dll" {
+            deps.push("kernelbase.dll");
+        }
+        for dep in deps {
+            if !files.contains(&dep) {
+                files.push(dep);
+            }
+        }
+    }
+    Ok(files
+        .into_iter()
+        .map(|f| ("Windows/System32".to_string(), f.to_string(), shipped_dll(f)))
+        .collect())
+}
+
 /// Where the checked-in copy of the USER_DLLS file `file` is: user/bin
 /// holds it under its exported name, and `export-tests` keeps it equal to
 /// the build's (CI checks they match). This is the copy gala-um ships, and
 /// the one every checkout has whether or not the DLLs are built, so what
 /// a module set is read from does not depend on what was built before it.
-fn shipped_dll(file: &str) -> PathBuf {
+pub(crate) fn shipped_dll(file: &str) -> PathBuf {
     match USER_DLLS.iter().find(|d| d.file == file) {
         Some(d) => root().join("user/bin").join(d.exported_as),
         None => built_dll(file),
@@ -15576,6 +16407,19 @@ fn import_names(image: &[u8]) -> Vec<String> {
     names().unwrap_or_default()
 }
 
+/// Which kernel and which builds of the programs a scenario's machine
+/// has: 0 x86-64's, 1 aarch64's with ARM64 programs, 2 aarch64's with x64
+/// programs (`arm_x64_*`). Scenarios share a VM only with their own kind.
+fn machine_of(name: &str) -> u8 {
+    if x64_twin_base(name).is_some() {
+        2
+    } else if is_aarch64_scenario(name) {
+        1
+    } else {
+        0
+    }
+}
+
 /// `(program file, args)` if the scenario can share a VM: it only runs one
 /// program (no other kernel flags), expects success, boots by BIOS (or is
 /// the aarch64 kernel's: those share VMs of their own), and
@@ -15615,19 +16459,18 @@ fn batchable(s: &Scenario) -> Option<(&'static str, &'static str)> {
 /// boot modules share VMs (spread over the host CPUs), the rest boot alone.
 fn plan_vms<'a>(selected: &[&'a Scenario]) -> Vec<Vm<'a>> {
     use std::collections::BTreeMap;
-    // Grouped by architecture (aarch64 or not) and boot modules: a VM is
-    // one kernel's.
-    type Group = (bool, Vec<(&'static str, &'static str)>);
+    // Grouped by architecture and programs' machine (`machine_of`) and
+    // boot modules: a VM is one kernel's, with one build of the programs.
+    type Group = (u8, Vec<(&'static str, &'static str)>);
     let mut groups: BTreeMap<Group, Vec<&Scenario>> = BTreeMap::new();
     let mut vms = Vec::new();
     for &s in selected {
         match batchable(s) {
             // Its own image, whose name picks the emulation (`qemu`).
             Some(_) if single_thread_tcg(s.name) => vms.push(Vm::Single(s)),
-            Some(_) if env::var_os("XTASK_NO_BATCH").is_none() => groups
-                .entry((is_aarch64_scenario(s.name), extra_modules(s.name)))
-                .or_default()
-                .push(s),
+            Some(_) if env::var_os("XTASK_NO_BATCH").is_none() => {
+                groups.entry((machine_of(s.name), extra_modules(s.name))).or_default().push(s)
+            }
             _ => vms.push(Vm::Single(s)),
         }
     }
@@ -16181,6 +17024,7 @@ fn run_parallel_on<J: Sync, T: Send>(
 const NOT_IN_UM: &[(&str, &str)] = &[
     ("imagetrim_test", "memory pressure: gala-um's memory is the host's, never short"),
     ("taskmgr", "needs a screen (Task Manager's window) and Linux programs (no LX in gala-um yet)"),
+    ("taskstats", "needs a screen (Task Manager's window and the Copy button's clipboard)"),
     ("explorer", "needs a screen (Explorer's window) and Linux programs (no LX in gala-um yet)"),
     ("wsl", "Linux programs (the WSL facade's distributions): no LX in gala-um yet"),
     ("wsl_terminal", "Linux programs (the WSL facade's distributions): no LX in gala-um yet"),
@@ -16188,6 +17032,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wow64_thread_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_import_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_seh_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("x87_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_fs_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_k32_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_ucrt_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
@@ -16397,6 +17242,212 @@ fn um_test(release: bool) -> Result {
     if failed.is_empty() { Ok(()) } else { Err(format!("um tests failed: {failed:?}")) }
 }
 
+/// The programs `cargo xtask test` runs in gala-um with their code run
+/// by the x86-64 interpreter (`um --interp`; ROADMAP WA milestone 2): a
+/// ratchet, a program added as it passes (`um-test --interp <filter>`
+/// tries others; `um-test --interp _` tries those with an underscore in
+/// their name). Programs that
+/// pass but take seconds each interpreted in a debug build (the
+/// threading and windowing tests, kernel32_test, cab_probe, the go_*
+/// programs but go_hello, gdi32, user32, controls, richedit, d2d1,
+/// dwrite, oleaut32, msxml, uisettings, ...) are left to that, all but
+/// the tier-1 fpu_test and a few that cover SSE floating point
+/// (com, gdiplus, msvcrt, pdh, ucrt, windowscodecs, go_hello), to keep
+/// the gate's cost to about a minute. comctl32_test passes in a release
+/// build only (its tooltip's autopop timer outruns a debug build's
+/// interpreter).
+const INTERP_PROGRAMS: &[&str] = &[
+    "hello",
+    "crash",
+    "abi_test",
+    "access_test",
+    "actctx_test",
+    "advapi32_test",
+    "afd_poll_test",
+    "apc_test",
+    "args_test",
+    "async_test",
+    "caps_test",
+    "chain_test",
+    "clusapi_test",
+    "com_test",
+    "combase_test",
+    "comdlg32_test",
+    "console_test",
+    "context_test",
+    "cow_test",
+    "cxx_throw",
+    "d3dkmt_test",
+    "dbghelp_test",
+    "dir_test",
+    "dpapi_test",
+    "etw_test",
+    "etwarm_test",
+    "etwfields_test",
+    "etwlock_test",
+    "etwraw_test",
+    "exception_test",
+    "file_test",
+    "filemap_test",
+    "fpu_test",
+    "gdiplus_test",
+    "go_hello",
+    "gpu_stub_test",
+    "guard_test",
+    "hardlink_test",
+    "iat_ret_test",
+    "iat_unwind_test",
+    "image_test",
+    "import_cost_test",
+    "import_strings_test",
+    "import_test",
+    "ioapc_test",
+    "iocp_test",
+    "iphlpapi_test",
+    "ipv6_test",
+    "isa_test",
+    "xm_test",
+    "kernel32_clr_test",
+    "kernel32_env_test",
+    "kernel32_file_test",
+    "kernel32_locale_test",
+    "kernel32_pool_test",
+    "kernel32_py_test",
+    "kernel32_sys_test",
+    "kernel32_system_test",
+    "kernel32_thread_test",
+    "keyed_event_test",
+    "kuser_test",
+    "ledger_test",
+    "loader_test",
+    "lock_test",
+    "manifest_test",
+    "metrics_test",
+    "missing_import_test",
+    "moniker_test",
+    "msvcrt_test",
+    "netapi32_test",
+    "object_test",
+    "olelink_test",
+    "oleload_test",
+    "pdh_test",
+    "peb_test",
+    "prng_test",
+    "registry_test",
+    "replay_test",
+    "rpcrt4_test",
+    "rtl_test",
+    "section_test",
+    "security_test",
+    "setupapi_test",
+    "setupcab_test",
+    "slc_test",
+    "smc_test",
+    "smp_test",
+    "smpmem_test",
+    "smpsched_test",
+    "smpsem_test",
+    "spi_test",
+    "sshfwd_test",
+    "sspi_test",
+    "startup_test",
+    "straddle_test",
+    "symlink_test",
+    "sync_test",
+    "sysinfo_test",
+    "thread_test",
+    "threadinfo_test",
+    "threadinput_test",
+    "timer_test",
+    "tls_test",
+    "token_test",
+    "ucrt_test",
+    "udp_test",
+    "unimplemented_test",
+    "vm_test",
+    "wait_test",
+    "webservices_test",
+    "windowscodecs_test",
+    "wofutil_test",
+    "writeback_test",
+    "xmllite_test",
+];
+
+/// Seconds an interpreted program may run: interpreting costs about two
+/// orders of magnitude over the processor, so the native deadline
+/// (`UM_TIMEOUT_SECS`) is scaled by what was measured (ARCHITECTURE "The
+/// x86-64 interpreter").
+const INTERP_TIMEOUT_SECS: u32 = 60;
+
+/// The line an interpreted run ends with (`arch::x64_interp::report`).
+fn interp_marker(program: &str) -> String {
+    format!("x64emu: {program}.exe: ")
+}
+
+/// `cargo xtask um-test --interp [filter]`: the scenarios of
+/// `INTERP_PROGRAMS` (or those a filter matches: a substring, `name$`
+/// exactly, `a,b,c` those) in gala-um with `--interp`, checked against
+/// their `expect` lines and the interpreter's own report line.
+fn um_interp_test(release: bool, filter: Option<&str>) -> Result {
+    let um = build_um(release)?;
+    let selected: Vec<&Scenario> = scenarios()
+        .iter()
+        .filter(|s| runs_in_um(s) && scenario_program(s).is_some())
+        .filter(|s| match filter {
+            None => INTERP_PROGRAMS.contains(&s.name),
+            Some(f) if f.ends_with('$') => s.name == f.trim_end_matches('$'),
+            Some(f) if f.contains(',') => f.split(',').any(|n| n == s.name),
+            Some(f) => s.name.contains(f),
+        })
+        .collect();
+    if selected.is_empty() {
+        return Err("um-test --interp: no gala-um program scenario matches the filter".into());
+    }
+    let all = Instant::now();
+    let mut failed = Vec::new();
+    for s in &selected {
+        let started = Instant::now();
+        let run = run_um_with(&um, s, &["--interp".into()], INTERP_TIMEOUT_SECS)?;
+        let mut log = run.log;
+        if run.timed_out {
+            log += &format!(
+                "\nxtask: gala-um --interp timed out after {INTERP_TIMEOUT_SECS}s (SIGQUIT asked \
+                 for a state dump, SIGKILL {UM_DUMP_SECS}s later)\n"
+            );
+        }
+        let marker = interp_marker(scenario_program(s).unwrap_or(s.name));
+        let mut missing: Vec<&str> =
+            s.expect.iter().copied().filter(|e| !kernel_only(e) && !log.contains(*e)).collect();
+        if !log.contains(&marker) {
+            missing.push(&marker);
+        }
+        let report = log.lines().find(|l| l.contains(&marker)).unwrap_or("").trim().to_string();
+        if missing.is_empty() {
+            eprintln!(
+                "xtask: um test --interp {:<20} ok  ({:.1} ms) {}",
+                s.name,
+                started.elapsed().as_secs_f64() * 1e3,
+                report.split_once("x64emu: ").map_or("", |(_, r)| r)
+            );
+        } else {
+            let cmd = um_command(&um, s, &["--interp".into()])?;
+            eprintln!(
+                "xtask: um test --interp {:<20} FAILED, missing {missing:?}; repeat with: {}\n\
+                 output:\n{log}",
+                s.name,
+                shell_line(&cmd)
+            );
+            failed.push(s.name);
+        }
+    }
+    eprintln!(
+        "xtask: um-test --interp: {} programs in {:.2} s",
+        selected.len(),
+        all.elapsed().as_secs_f64()
+    );
+    if failed.is_empty() { Ok(()) } else { Err(format!("um tests --interp failed: {failed:?}")) }
+}
+
 /// Builds um/ for the host; returns the binary.
 fn build_um(release: bool) -> Result<PathBuf> {
     let mut build = cargo();
@@ -16592,13 +17643,25 @@ fn um_command(um: &Path, s: &Scenario, options: &[String]) -> Result<Command> {
         cmd.arg(format!("--quota={spec}"));
     }
     // Its boot modules, from user/bin (checked in) as `--module=`.
+    for (dir, file_name, host) in um_modules(name, program)? {
+        cmd.arg(format!("--module={dir}/{file_name}={}", host.display()));
+    }
+    cmd.arg(root().join("user/bin").join(format!("{program}.exe"))).arg(percent_decode(args));
+    Ok(cmd)
+}
+
+/// The boot modules of scenario `name` running `program` as gala-um and
+/// the web platform's bundle (`wasm::bundle`) give them: (directory on
+/// C:, file name, the host file), from user/bin (checked in) or the
+/// prebuilt trees (fetched and checked on first use). The program itself
+/// is not among them.
+pub(crate) fn um_modules(name: &str, program: &str) -> Result<Vec<(String, String, PathBuf)>> {
+    let mut out = Vec::new();
     for (file, dir) in extra_modules(name) {
-        // The program itself is added by um.
         if file.ends_with(&format!("/{program}.exe")) {
             continue;
         }
         if file.starts_with("target/prebuilt/") {
-            // As for the boot tests: fetched (and checked) on first use.
             fetch_prebuilt(file.trim_end_matches('/'))?;
         }
         let (host, file_name) = match file.rsplit_once('/') {
@@ -16614,10 +17677,9 @@ fn um_command(um: &Path, s: &Scenario, options: &[String]) -> Result<Command> {
                 (root().join("user/bin").join(dll.exported_as), file)
             }
         };
-        cmd.arg(format!("--module={dir}/{file_name}={}", host.display()));
+        out.push((dir.to_string(), file_name.to_string(), host));
     }
-    cmd.arg(root().join("user/bin").join(format!("{program}.exe"))).arg(percent_decode(args));
-    Ok(cmd)
+    Ok(out)
 }
 
 /// `cmd` as a shell command line.
@@ -19969,6 +21031,94 @@ const TASKMGR_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// Task Manager's Statistics view and its Copy button (ROADMAP TM steps
+/// 3-4), over user/taskstats_test's four threads of known behaviour. The
+/// window is 1040 x 700 at (120, 40), so its client area starts at (121,
+/// 73): the navigation entries are 40 apart from (201, 149), making
+/// Statistics the fourth at (201, 269); the window buttons (1 s, 10 s,
+/// 60 s) are 54 wide from (617, 133); Copy is at (891..1011, 129..161),
+/// left of End task; the rows start at y 201, 24 apart, and the waits
+/// under the list start at y 623 (the strip is 116 tall).
+const TASKSTATS_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "taskstats_test: ready",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &["sendkey ctrl-shift-esc"],
+            pixels: &[
+                PixelCheck::AnyIn(137, 87, 120, 20, 0x1b1b1b), // "Task Manager"
+                PixelCheck::At(271, 133, 0xe3e3e3),            // Processes, selected
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // Statistics (201, 269).
+            input: &[
+                "mouse_move -255 -131",
+                "mouse_move -184 0",
+                "mouse_button 1",
+                "mouse_button 0",
+            ],
+            pixels: &[
+                PixelCheck::At(271, 253, 0xe3e3e3), // Statistics, selected
+                PixelCheck::AnyIn(127, 259, 3, 16, 0x005fb8), // its accent bar
+                // The window buttons, each 54 x 24: the chosen one is
+                // filled with the accent and the others with the line
+                // colour, most of the button either way -- the label is
+                // drawn over the fill, so no single pixel will do.
+                PixelCheck::Most(617, 134, 54, 22, 0x005fb8, 60), // 1 s, chosen
+                PixelCheck::Most(675, 134, 54, 22, 0xe5e5e5, 60), // 10 s, not
+                PixelCheck::Most(733, 134, 54, 22, 0xe5e5e5, 60), // 60 s, not
+                PixelCheck::AnyIn(300, 175, 700, 22, 0x5d5d5d),   // the column headers
+                // The wait colour: the Wait, Waiting and Where cells of
+                // every thread that is waiting (the right three columns
+                // from x 925), and the bar of the busiest wait class
+                // under the list.
+                PixelCheck::AnyIn(925, 201, 216, 400, 0xa74f01),
+                PixelCheck::AnyIn(305, 629, 200, 16, 0x1b1b1b), // "Where they wait"
+                PixelCheck::AnyIn(461, 653, 300, 10, 0xa74f01), // its share's bar
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // The 10 s window (702, 145): the numbers are read over a
+            // longer span, which the button shows and the Copy text says.
+            input: &["mouse_move 255 -124", "mouse_move 246 0", "mouse_button 1", "mouse_button 0"],
+            pixels: &[
+                PixelCheck::Most(675, 134, 54, 22, 0x005fb8, 60), // 10 s chosen
+                PixelCheck::Most(617, 134, 54, 22, 0xe5e5e5, 60), // 1 s no longer
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // Copy (950, 145): the whole view onto the clipboard, which
+            // taskstats_test reads back ("copy ok").
+            input: &["mouse_move 248 0", "mouse_button 1", "mouse_button 0"],
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "taskstats_test: copy ok",
+            // A row (400, 213), then Ctrl+C: that row alone.
+            input: &[
+                "mouse_move -255 68",
+                "mouse_move -255 0",
+                "mouse_move -40 0",
+                "mouse_button 1",
+                "mouse_button 0",
+                "sendkey ctrl-c",
+            ],
+            pixels: &[
+                PixelCheck::At(700, 213, 0xcce4f7), // the selected row
+            ],
+        },
+        ScreenStep {
+            after: "taskstats_test: one row copied",
+            input: &["sendkey alt-f4"],
+            pixels: &[],
+        },
+    ],
+};
+
 /// The process list narrowed to one group: below the group's own
 /// rows the list is all background, where unfiltered it is rows
 /// (95% of this rectangle at its emptiest, the Details view).
@@ -20009,6 +21159,74 @@ const DESKTOP_AT_BOOT_SCREEN: ScreenCheck = ScreenCheck {
             pixels: &[
                 PixelCheck::AnyIn(590, 600, 20, 20, 0xf2f4f8), // the menu
                 PixelCheck::AnyIn(392, 182, 60, 18, 0x1b1b1b), // "Pinned"
+            ],
+        },
+    ],
+};
+
+/// gala in WebAssembly's page (`wasm_launch`, ROADMAP WA milestone 4):
+/// programs started from the desktop, from the page's bundle and
+/// interpreted. The start menu's "Hello window" tile starts gui_test, a
+/// console program: its console window and its own (which shows on top
+/// is a race while its console host is slow, ROADMAP WA, so the log says
+/// it painted); Win+E File Explorer's This PC, on top once it is input
+/// idle (painted); the "Task Manager" tile Task Manager's window, whose
+/// frame the desktop draws at once (its client area takes tens of
+/// seconds interpreted and it never goes idle: a repaint every second
+/// takes longer than that, ROADMAP WA).
+const WASM_LAUNCH_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "web: input thread reads the page's input",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &["sendkey meta_l"],
+            pixels: &[
+                PixelCheck::AnyIn(590, 600, 20, 20, 0xf2f4f8), // the start menu
+                PixelCheck::AnyIn(398, 226, 32, 32, 0x333333), // "Command Prompt"
+                PixelCheck::AnyIn(487, 226, 32, 32, 0x447cea), // "Hello window"
+                PixelCheck::AnyIn(576, 226, 32, 32, 0x287ac7), // "Task Manager"
+                PixelCheck::AnyIn(665, 226, 32, 32, 0xebb031), // "File Explorer"
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // From the middle to the Hello window tile (503, 242), a click.
+            input: &["mouse_move -137 -158", "mouse_button 1", "mouse_button 0"],
+            pixels: &[],
+        },
+        ScreenStep {
+            // Both windows shown and painted (the program's and its
+            // console's): Win+E.
+            after: "window: gui_test.exe is input idle",
+            input: &[],
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "window: conhost.exe is input idle",
+            input: &["sendkey meta_l-e"],
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "window: explorer.exe is input idle",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(201, 174, 0xe3e3e3),            // This PC, selected
+                PixelCheck::AnyIn(330, 185, 30, 24, 0x7a8694), // C:'s drive icon
+                PixelCheck::AnyIn(130, 76, 300, 30, 0x1b1b1b), // the caption's title
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // The start menu again, the Task Manager tile (592, 242).
+            input: &["sendkey meta_l", "mouse_move 89 0", "mouse_button 1", "mouse_button 0"],
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "desktop: shown window 'Task Manager'",
+            input: &[],
+            pixels: &[
+                PixelCheck::AnyIn(130, 48, 100, 16, 0x1b1b1b), // its caption's title
+                PixelCheck::AnyIn(1128, 48, 16, 16, 0x1b1b1b), // its close button
             ],
         },
     ],
@@ -20579,8 +21797,13 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("office_excel", OFFICE_EXCEL_SCREEN),
     ("start_menu", START_MENU_SCREEN),
     ("desktop_at_boot", DESKTOP_AT_BOOT_SCREEN),
+    // gala in WebAssembly (wasm::WASM_SCENARIOS): the same desktop, in Node.
+    ("wasm_desktop", DESKTOP_AT_BOOT_SCREEN),
+    ("wasm_gui_test", GUI_TEST_SCREEN),
+    ("wasm_launch", WASM_LAUNCH_SCREEN),
     ("install_to_disk", DESKTOP_AT_BOOT_SCREEN),
     ("taskmgr", TASKMGR_SCREEN),
+    ("taskstats", TASKSTATS_SCREEN),
     ("explorer", EXPLORER_SCREEN),
     ("wsl_terminal", WSL_TERMINAL_SCREEN),
     ("tray_test", TRAY_SCREEN),
@@ -21844,6 +23067,12 @@ fn dump_and_check(
     }
     let (w, h, rgb) = read_ppm(&ppm)?;
     let _ = ppm_to_png(&ppm, &iso.with_extension(format!("screen{n}.png")));
+    check_pixels(w, h, &rgb, step.pixels)
+}
+
+/// Checks `pixels` against a picture of `w` x `h` RGB bytes (a screendump,
+/// a Test frame's dump, gala in WebAssembly's frame: `wasm::wasm_test`).
+fn check_pixels(w: usize, h: usize, rgb: &[u8], pixels: &[PixelCheck]) -> Result {
     let at = |x: u32, y: u32| -> Option<u32> {
         if x as usize >= w || y as usize >= h {
             return None;
@@ -21854,7 +23083,7 @@ fn dump_and_check(
     let close = |a: u32, b: u32| {
         (0..3).all(|k| ((a >> (8 * k)) & 0xff).abs_diff((b >> (8 * k)) & 0xff) <= 0x40)
     };
-    for &p in step.pixels {
+    for &p in pixels {
         match p {
             PixelCheck::At(x, y, want) => {
                 let got = at(x, y);
@@ -22515,7 +23744,7 @@ fn disk_scenario(name: &str) -> Option<&'static DiskScenario> {
     DISK_SCENARIOS
         .iter()
         .find(|d| d.name == name)
-        .or_else(|| DISK_SCENARIOS.iter().find(|d| Some(d.name) == twin_base(name)))
+        .or_else(|| DISK_SCENARIOS.iter().find(|d| d.name == scenario_base(name)))
 }
 
 /// disk_test reads this at the start of sector 1.
@@ -26652,7 +27881,7 @@ fn docker_test(args: &[String]) -> Result {
     run_cmd(build.arg(root().join("docker")))?;
     // The container's HOME is /root, so the pinned QEMU is looked for in
     // /root/.cache/gala-qemu (qemu_prefix()): mount a cache there and
-    // build QEMU_VERSION into it first when it is missing, or the image,
+    // build QEMU_BUILD into it first when it is missing, or the image,
     // which carries no QEMU, has none to run. It is the container's own
     // cache, not the host's: QEMU links against the glibc and libslirp
     // of whatever built it, so a build made on a host newer than the
@@ -26689,9 +27918,9 @@ fn docker_test(args: &[String]) -> Result {
         }
         cmd.args([DOCKER_IMAGE, "cargo", "xtask"]);
     };
-    if !qemu_cache.join(QEMU_VERSION).join("bin/qemu-system-x86_64").is_file() {
+    if !qemu_cache.join(QEMU_BUILD).join("bin/qemu-system-x86_64").is_file() {
         eprintln!(
-            "xtask: QEMU {QEMU_VERSION} not in {}: building it in the container",
+            "xtask: QEMU {QEMU_BUILD} not in {}: building it in the container",
             qemu_cache.display()
         );
         let mut build_qemu = Command::new("docker");

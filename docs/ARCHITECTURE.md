@@ -57,6 +57,10 @@ kernel/                 the kernel (crate `kernel`, target x86_64-unknown-none)
   src/lx/               the Linux personality's groundwork (ROADMAP LX)
   src/lx/machine/       Linux's ABI on this architecture (x86_64.rs: registers, signal frame)
   src/hosted/           gala-um's platform (feature `hosted`; memfd, host threads, signals) [unsafe allowed]
+  src/web/              the browser's platform (feature `web`, wasm32; Workers, the web block) [unsafe allowed]
+  src/arch/x64_frames.rs  x86-64's register frames and XSAVE layout (x86_64 and wasm32's guest)
+  src/arch/soft_space.rs  a user address space as a software page table (gala-um, web)
+  src/scancode.rs       PC keyboard scan codes (set 1) to virtual keys
 user/                   freestanding Windows programs and DLLs (x86_64-pc-windows-msvc)
   ntrt/                 tiny runtime: ntdll-shaped syscall stubs, PEB access, and the
                         panic handler (`<program>: panic at <file>:<line>:<col>: <message>`,
@@ -67,6 +71,9 @@ user/                   freestanding Windows programs and DLLs (x86_64-pc-window
   <dll>/                gala's system DLLs ("gala's system DLLs" below)
   bin/                  the built test binaries, checked in (`cargo xtask export-tests`)
 um/                     gala-um: Windows programs in a Linux process (docs/GALA_UM.md)
+kernel/x64emu/          the x86-64 user-mode interpreter ("The x86-64 interpreter")
+kernel/x64jit/          x86-64 to ARM64 translation ("The x64 JIT on ARM64")
+wasm/                   gala in WebAssembly: the module's exports, wasm/js its loader and page (docs/GALA_WEB.md) [unsafe allowed]
 xtask/                  host tool: build ISO, run QEMU, boot tests, audits
 ```
 
@@ -79,7 +86,14 @@ block with a `SAFETY:` comment, and each exposing safe APIs:
 - `arch` and `boot` (hardware and bootloader);
 - `mm/heap.rs` (a global allocator cannot be safe);
 - `sched/switch.rs` (the context switch);
-- `hosted` (gala-um's platform, feature `hosted`).
+- `hosted` (gala-um's platform, feature `hosted`);
+- `web` (the browser's platform, feature `web`), and the top-level
+  `wasm/` crate (the module's exports, its boot thread's storage);
+- the x86-64 interpreter's native oracle (`kernel/x64emu/tests/native.rs`,
+  a test crate of its own: `asm!` blocks running one instruction on
+  rax, rcx, rdx and RFLAGS), and the x64 JIT's in the same way
+  (`kernel/x64jit/tests/diff.rs`); the interpreter and the translator
+  themselves forbid `unsafe`.
 
 The NT personality, including its system-call layer, is safe Rust today;
 its ABI layer is the one further place that may be allowed `unsafe`
@@ -92,11 +106,23 @@ line, calibration arithmetic, ...) is unit-tested on the host with
 
 Everything that depends on the processor architecture is in
 `kernel/src/arch`, behind one interface each architecture implements in
-its own module, selected by `target_arch` (x86_64; aarch64, a stub).
-The kernel's aarch64 check (CI's Clippy step: `cargo clippy -p kernel
---target aarch64-unknown-none-softfloat`) builds everything else against the stub,
-so code outside `arch` that names an x86-64 type, register, instruction,
-`asm!` or `core::arch::x86_64` fails to build. What an architecture
+its own module, selected by `target_arch` (x86_64, aarch64; wasm32, the
+web platform's, without a processor: "The web platform"). The kernel's
+aarch64 check (CI's Clippy step: `cargo clippy -p kernel --target
+aarch64-unknown-none-softfloat`) builds everything else for another
+architecture, so code outside `arch` that names an x86-64 type,
+register, instruction, `asm!` or `core::arch::x86_64` fails to build.
+
+The processor the kernel runs on and the one its programs run on are
+two things: on wasm32 the programs stay x86-64 code (run by an
+interpreter, ROADMAP WA). Code about the programs' instruction set (the
+`nt::abi` and `lx::machine` x64 modules, the CPUID the programs see)
+is selected by the `guest_x64` cfg (x86_64 or wasm32; kernel/build.rs),
+and x86-64's register frames, selectors, vectors and XSAVE layout live
+in `arch/x64_frames.rs`, which x86_64 and wasm32 share. A software
+page table (`arch/soft_space.rs`, `SoftSpace<M: Mirror>`) is the user
+address space of the platforms without the kernel's paging: gala-um's
+mirror places each page in the host process, the web's places none. What an architecture
 provides (the module names neutral code uses):
 
 - **Registers** (`syscall`, `interrupts`): `UserRegs` (a thread's user
@@ -140,8 +166,12 @@ KUSER_SHARED_DATA's processor fields, the registry's processor
 identity, the crash report's registers) and `lx::machine` (x86_64:
 argument registers, restart, start registers, AT_PLATFORM/AT_HWCAP, the
 signal frame; the system call table is `lx/syscalls.rs`). Their aarch64
-counterparts are stubs (`nt/abi/arm64.rs`, `lx/machine/aarch64.rs`,
-`lx/syscalls_aarch64.rs`).
+counterparts are `nt/abi/arm64`, `lx/machine/aarch64.rs` and
+`lx/syscalls_aarch64.rs`. The NT layer reaches its ABI through
+`nt::abi`'s facade, per process (`abi::Guest`, `Process::guest`, fixed
+at creation from the image's machine): the architecture's own
+(`native`), or on the aarch64 kernel x64's for an x64 process ("x64
+programs on ARM64").
 
 By nature x86-64 only: gala-um's host side (`hosted`, a Linux x86-64
 process's signal contexts; `compile_error!` elsewhere). WOW64's NT part
@@ -242,12 +272,13 @@ faults, its exit).
   TLS base. Invariant: every return to EL0 goes through
   `syscall::for_user` (EL0t, the condition flags only, and an NT
   thread's x18 its TEB), whatever set the registers: NtContinue's
-  CONTEXT, an exception handler, the hook. A process's image must be
-  the architecture's machine (`arch::runs_machine`: ARM64 here; x64 and
-  x86 wait for XT): the program's own (`PeImage::parse`) and a process
-  made from an image section (`process::spawn`, `ImageInfo::machine`:
+  CONTEXT, an exception handler, the hook. A process's image must be a
+  machine the architecture runs (`arch::runs_machine`: ARM64, and x64
+  through the interpreter, "x64 programs on ARM64" below; x86 waits for
+  XT step 4): the program's own (`PeImage::parse`) and a process made
+  from an image section (`process::spawn`, `ImageInfo::machine`:
   STATUS_INVALID_IMAGE_FORMAT, logged `its image is for machine ...`),
-  so x64 code is never jumped into. Invariant: a thread's saved
+  so x64 code is never jumped into at EL0. Invariant: a thread's saved
   registers while it is in a system call (`thread::set_in_syscall`) are
   those it made the call with, arguments included: ARM64's result
   register is x0, its first argument, so the registers it returns with
@@ -464,6 +495,1629 @@ faults, its exit).
   be EL2's (PPI 28); the image is not sealed for BOOTAA64.EFI (R8's
   enrollment is BOOTX64.EFI's).
 
+## The web platform
+
+ROADMAP WA; docs/GALA_WEB.md has the commands, the files and the
+JavaScript side. The kernel library with `--features web` for
+`wasm32-unknown-unknown` (std, no libc), loaded by a hand-written
+JavaScript loader (`wasm/js`, no wasm-bindgen, no npm dependencies) in
+Node or a browser page. A third implementation of `nt::platform`
+(`kernel/src/web`), beside the kernel's and gala-um's; the NT layer and
+the desktop are the same code.
+
+- **Threads**: one Web Worker per kernel thread (NT threads, the NT
+  layer's helper threads), every Worker an instance of the module on
+  one shared `WebAssembly.Memory`. A thread is made by the kernel (its
+  id, a 1 MiB stack with a canary checked at every wait, its
+  thread-local storage, from the heap) and started by the page's main
+  thread (`gala_spawn`: a Worker sets `__stack_pointer`, calls
+  `__wasm_init_tls` and `gala_thread_start(id)`): an idle Worker of the
+  page's pool (started Workers that instantiated the module and wait on
+  a SharedArrayBuffer of their own) takes it at once, else the page's
+  main thread makes a new one; a Worker whose thread ended goes back to
+  the pool. Each start's latency is measured (`threads::STARTS`).
+  Invariant: a Worker runs no thread before it joined the shared
+  memory (`joinMemory`: `memory.grow(0)` right after instantiating),
+  as an engine may leave a new Worker's view of the memory's size (what
+  bulk memory operations are bounds-checked against) behind other
+  Workers' grows for a while (GALA_WEB.md "Threads"). The boot Worker runs
+  on the module's own stack and a static storage block
+  (`gala_boot_tls`) and becomes the control thread after the boot.
+  Waits are the standard library's mutex and condition variable per
+  thread (`memory.atomic.wait32`), as gala-um's are a host thread's.
+  The page's main thread only draws, forwards input and makes Workers:
+  it never waits. Invariant: nothing in the kernel waits on the page's
+  main thread (it cannot run while a wait blocks it).
+- **Memory**: "physical memory" is a 64 MiB block of linear memory
+  (`web::memory::MEMORY_SIZE`) with the kernel's own frame allocator on
+  it; the HHDM is the block. The module's global allocator
+  (`web::memory::Allocator`, wasm/src/lib.rs) serves page-sized,
+  page-aligned allocations from frames, as the kernel heap does. User
+  spaces are `SoftSpace` with nothing mirrored: no program code runs on
+  the machine.
+- **User mode** (`web/entry.rs`): a program thread runs its x86-64
+  code in the interpreter (`arch::x64_interp::run::<Unmirrored,
+  Interpreted>`, the next section) on the thread's own Worker, its hot
+  regions translated to WebAssembly modules ("The translator to
+  WebAssembly" below); system calls, exceptions and the user-return
+  hook are the NT layer's, as on gala-um. Another thread asks it to
+  pass through the hook (an APC, a suspension, its end) with a
+  per-thread flag the interpreter reads between budgets and a stop word
+  translated code reads at each block's entry (`threads::interrupt`).
+  RDTSC reads the platform's monotonic clock in nanoseconds. Each
+  process's end (and the end-of-run report, for those still running)
+  logs its `x64emu:` and `x64wasm:` lines.
+- **The bundle** (`web/bundle.rs`): the page's files, which the kernel
+  takes as boot modules: a `u32` count, then per file three
+  length-prefixed fields (its directory on C:, its name, its bytes).
+  xtask makes it from the module resolution gala-um's runs use
+  (`um_modules`); the page hands it over through `gala_bundle_size` and
+  `gala_bundle_read`. `run=` (and `args=`) run its programs one after
+  another on a "run" thread, as the kernel's boot does; the page learns
+  the last one's exit status (`gala_run_done`). A malformed bundle is an
+  error line and a ledger row, and no file is added. The page's bundle
+  carries the start menu's own programs where its tiles look for them
+  (xtask `PAGE_PROGRAMS`), and the input thread starts what the start
+  menu asks for as SESSION_INPUT's path does (`action::start_from_menu`).
+- **The console's line discipline** (`web/line.rs`): the log and the
+  programs' output share one stream (Node: standard error), as they
+  share the serial port on the metal kernel, and the same rule keeps a
+  program's line whole: kernel lines wait while a program's line is
+  open, until it ends, its process exits, 100 ms pass or 4 KiB are
+  held.
+- **Clock**: `performance.timeOrigin + performance.now()` from a start
+  origin the page gives every Worker (each Worker's own `now()` starts
+  at its creation), made monotonic across Workers; a "tick" thread
+  calls the tick callback every millisecond.
+- **The screen**: the console session's desktop is shown by the Test
+  presenter (`presenter=test`, the default here); the frame tells the
+  platform where it is (`Display::frame_placed`, `frame_gone`) and the
+  web block publishes its address, size and flush count. The flush
+  count is boxed: the page reads it at the address the frame was placed
+  with (a field of the Frame moved with it). The page copies the frame
+  to a canvas when the count moves.
+- **Input**: the page writes DOM pointer, key (as set 1 scan codes,
+  turned into virtual keys by `scancode::vk_of`, as a PC keyboard's)
+  and wheel events into the web block's ring of 256; the "web input"
+  thread brings them to the console session's desktop through
+  SESSION_INPUT's path (`desktop::inject`).
+- **The web block** (`web/block.rs`, wasm/js/gala.mjs `BLOCK`): the
+  words the page and the kernel share besides the imports: magic,
+  version, the frame, the input ring, and control requests (a state
+  dump, the end-of-run report) the control thread answers.
+- **The pages** (wasm/js/page.mjs `mount`): what a page that shows the
+  desktop does (start the kernel, copy the frame, bring the canvas's
+  input) is one module, used by wasm-serve's page and by the published
+  one, gala-os.com/try/ (ROADMAP WA milestone 5; docs/GALA_WEB.md "The
+  published page"). The published page is cross-origin isolated by a
+  service worker of its own scope (GitHub Pages sends no COOP/COEP
+  headers), and asks before it downloads anything large. Invariant:
+  the website never builds the module; it takes the page bundle
+  (`cargo xtask wasm-page`) that images.yml published from main's latest
+  green commit, every file checked against the bundle's manifest.
+- **Width**: wasm32's `usize` is 32 bits; guest addresses stay `u64`.
+  `ThreadId` keeps 24 bits of slot under 32-bit addresses
+  (`sched::INDEX_BITS`).
+
+Limits: no disk (programs come in the bundle), no network; programs are
+slow to paint (File Explorer about 1.9 s to its first idle with the
+translator, 12 s interpreted: ROADMAP WA milestone 6); a
+console program started from the start menu (the Hello window tile)
+starts beside its console host, and while the host is slow its console
+window can show after the program's own and cover it (Windows makes the
+console before the program runs: ROADMAP WA); a thread's
+stack is never freed; a thread made while no pool Worker is idle (the
+boot's, a burst of more than the pool's 4) waits tens of milliseconds
+for a new Worker; no processors to pin a thread to (the processor
+number does not follow the affinity).
+
+### The translator to WebAssembly
+
+ROADMAP WA milestone 6: a program thread's hot x86-64 code translated a
+region at a time into a WebAssembly module, which the thread's Worker
+compiles and instantiates on the kernel's own shared memory; the
+kernel calls it through its function table. The web counterpart of
+"The x64 JIT on ARM64", with that design's choices where the platform
+allows (the interpreter as reference and fallback, the lazy flags
+record, precise state at every exit, write-protected code, a diff
+mode). `x64wasm=on` (the default), `x64wasm=off` (the interpreter
+alone), `x64wasm=diff` (each block compared with the interpreter).
+Sources: the WebAssembly Core Specification 2.0 (binary format,
+validation) and its threads proposal (shared memory, atomics), the
+Intel SDM and the AMD64 APM, and x64emu's observed behaviour (the
+oracle). No other translator was read; nothing is borrowed.
+
+- **Pieces.** `kernel/x64wasm` (safe, `no_std`, fallible allocation):
+  `wasm`, a WebAssembly binary encoder; `ctx`, the translated code's
+  ABI; `translate`, a region into a module, decoding with the
+  interpreter's own decoder (`x64emu::decode`). `kernel/src/web/jit.rs`,
+  the dispatcher (`GuestSpace::run_translated` of the web platform's
+  space, called by `x64_interp::run` before each budget).
+  `wasm/js/x64wasm.mjs`, the Worker's side (`gala_jit_bind`,
+  `gala_jit_drop`). The kernel is linked with `--export-table
+  --growable-table`.
+- **Memory.** A module imports the kernel's memory (`(memory 0 65536
+  shared)`: an import matches any memory whose limits lie within its
+  own, so one module fits the kernel's whatever its size). Guest pages
+  are frames of the 64 MiB block, so linear memory addresses; a guest
+  address goes through a software TLB per kernel thread (256 entries of
+  32 bytes, direct-mapped by page: a read tag, a write tag, the frame's
+  address minus the page's). An access of n bytes compares the tag with
+  the page of its *last* byte, so one crossing a page misses (the next
+  page is never in the same slot). Accesses are plain `i64.load*` /
+  `store*`.
+- **Registers and flags.** A context block per thread (`ctx::Ctx`, 512
+  bytes, its offsets asserted at compile time): the 16 registers, rip,
+  the interpreter's lazy flags record (op, size, a, b, res, carry,
+  bits: `x64emu::flags::Flags` field for field), the budget, FS/GS
+  bases, the TLB's address, the stop word's address, the MEM exit's
+  address and kind, the space's generation word's address and the
+  generation the TLB was filled under, XMM0-XMM15 and MXCSR.
+  `run(ctx, block)` loads registers and the record into locals, runs,
+  stores them at its one exit; the XMM registers are v128 locals
+  loaded and stored the same way, only those the module's code uses
+  (`Tr::xmm_used`). MXCSR stays in the block: an instruction that
+  depends on it reads it there, and one that raises a flag writes it
+  there after its accesses. Arithmetic sets the record as `Flags::set`
+  would; a condition whose setter is in the same block is computed from
+  its operands, else through the module's `status` function (flags.rs's
+  `status` in WebAssembly); instructions that set flags wholesale store
+  a `Bits` record, undefined flags included. A program cannot tell
+  where its flags were computed.
+- **SSE** (`translate::sse`, x64emu's `sse::exec_0f` the reference):
+  the moves (MOVAPS/MOVUPS and the PD forms, MOVDQA/MOVDQU, LDDQU, the
+  MOVNT stores, MOVSS/MOVSD, MOVLPS/MOVHPS and PD, MOVHLPS/MOVLHPS,
+  MOVSLDUP/MOVSHDUP/MOVDDUP, MOVD/MOVQ both ways, MOVNTI), the logic
+  (AND/ANDN/OR/XOR of PS, PD and the integer lanes), every SSE2
+  integer lane operation but PSADBW (PADD/PSUB with and without
+  saturation, PMULLW/PMULHW/PMULHUW/PMULUDQ/PMADDWD, PAVG, PMIN/PMAX,
+  PCMPEQ/PCMPGT, the packs and unpacks, PSHUFD/HW/LW, SHUFPS/PD,
+  UNPCKL/H PS/PD, PINSRW/PEXTRW, PMOVMSKB, MOVMSKPS/PD), the shifts by
+  an immediate and by a register, MFENCE/LFENCE/SFENCE, LDMXCSR and
+  STMXCSR: each one or a few WebAssembly vector instructions with
+  x86's result (a shuffle for every permutation; a shift count past the
+  lane gives zero or the sign as on x86, where WebAssembly's shifts
+  take it modulo the lane: saturated first). A 16-byte operand that
+  must be aligned is tested before its probe: misaligned, the
+  instruction leaves by INTERP and the interpreter raises #GP. A
+  16-byte access is one plain `v128.load`/`store` (WebAssembly has no
+  16-byte atomic, and x86 promises none).
+- **SSE floating point** (`translate::fp`): exact where WebAssembly's
+  one rounding is x86's, tested as the instruction runs and leaving by
+  INTERP (before any change) otherwise. A rounding instruction needs
+  MXCSR.RC = nearest with PE masked, sources that are neither NaN nor
+  denormal nor infinite, and a result that is normal above the smallest
+  normal or a zero that is exact; that leaves no flag but PE, which is
+  computed: a single's sum, product or quotient is made in f64 and
+  rounded once more (53 >= 2 * 24 + 2: the double rounding is
+  innocuous), the sum's error from Knuth's two-sum, the product exact,
+  the quotient inexact exactly when its f64 value is not a single; a
+  double's sum takes the two-sum with its sources below 2^1022.
+  Translated: ADD/SUB/MUL/DIV SS and PS (PS lane by lane in two f64x2
+  halves), ADDSD/SUBSD, UCOMIS/COMIS, CMP PS/PD/SS/SD, MIN/MAX in all
+  four forms (no rounding: only NaN- and denormal-free sources),
+  CVTDQ2PS, CVTSI2SS/SD, CVT(T)SS/SD2SI, CVTSS2SD, CVTSD2SS. The
+  interpreter keeps the double products and quotients, the packed
+  doubles' arithmetic, SQRT, RCP/RSQRT, the horizontal forms and the
+  other conversions.
+- **LOCKed instructions** (`Tr::locked`, `rmw_load`): a LOCKed
+  read-modify-write, and XCHG with memory, is a loop: the operand
+  loaded with an atomic load, the new value computed by the
+  instruction's ordinary code, stored with `i64.atomic.rmw*.cmpxchg`,
+  round again if another thread changed it meanwhile (the flags record
+  is set after the loop, so ADC's carry-in is the same each time
+  round); CMPXCHG is one `cmpxchg`. Translated: LOCK
+  ADD/OR/ADC/SBB/AND/SUB/XOR, INC/DEC, NOT/NEG, BTS/BTR/BTC, XADD,
+  CMPXCHG, XCHG (and CMPXCHG, XADD without LOCK). A WebAssembly atomic
+  access traps unless aligned, so a misaligned operand leaves by INTERP
+  for the interpreter's striped lock, as does CMPXCHG8B/16B; LOCK where
+  x86 raises #UD is the interpreter's. WebAssembly's atomics are
+  sequentially consistent: each is the full barrier a LOCKed
+  instruction is; MFENCE is `atomic.fence`.
+- **Memory ordering** (`Options::ordered`, `x64wasm_order=`): x86
+  programs assume total store order; WebAssembly's plain accesses have
+  none of their own between Workers, so they are ordered as the host's
+  processor orders them. On an x86-64 host that is TSO, and translated
+  code uses plain loads and stores. On another host the code orders
+  itself: every naturally aligned access of 1-8 bytes is an atomic one
+  (sequentially consistent, stronger than TSO: V8's LDAR/STLR on
+  ARM64), as the interpreter's always are; a 16-byte one (no 16-byte
+  atomic) has an `atomic.fence` after a load and before a store; a
+  misaligned one stays plain (unordered, as the interpreter's byte-wise
+  ones). The page chooses at boot (wasm/js/gala.mjs `hostArch`, logged
+  as `web: page: the host is ...`): plain only where it knows the host
+  is x86-64 (Node's `process.arch`, Chromium's
+  `userAgentData.architecture`, Firefox's user agent on Linux), atomic
+  everywhere else, Safari's ARM Macs (whose user agent says Intel) and
+  any host it cannot tell included; the kernel's own default is atomic.
+  Cost, measured on an x86-64 host (where an atomic store is an XCHG):
+  File Explorer's start unchanged within the noise (idle at 2.6-2.8 s
+  either way), a loop of nothing but loads and stores twice as slow;
+  on ARM64 not measured yet (open question 1).
+- **String instructions** (`Tr::rep_string`): REP MOVSB and REP STOSB
+  with 64-bit addresses and DF clear run as x64emu runs them, a step of
+  at most `REP_CHUNK` (4096) iterations at a time: the step's first and
+  last byte on each side probed before anything changes (4096 bytes
+  touch at most two pages, so a fault is taken with the registers as
+  they were and the interpreter takes the instruction from there, as
+  x86 restarts one), then pieces that end at each side's page end (the
+  address's, rsi's with its segment base): `memory.copy` (a memmove:
+  exact when the destination is behind the source or apart from it),
+  byte by byte when the destination is ahead of the source by less than
+  the piece (x86's forward copy repeats the pattern), `memory.fill` for
+  STOSB; rsi, rdi and rcx advanced by each piece. Each iteration counts
+  as an instruction (x64emu's `done.max(1)`), and with RCX not yet 0
+  the block leaves for the same instruction, so a long copy yields to
+  the budget, the stop word and the interpreter's own chunking alike.
+  Ordered (`x64wasm_order=atomic`), a step has an `atomic.fence` before
+  and after: x86's fast string stores are not ordered among themselves
+  either, only against the instructions round them. Other sizes, DF set,
+  32-bit addresses and the comparisons and loads (CMPS, SCAS, LODS) are
+  the interpreter's.
+- **Exits** (`run`'s result, `ctx.rip` where to go on): NEXT (a rip
+  the module has no block for: a branch out of it, any indirect branch,
+  RET), INTERP (the instruction at rip is the interpreter's: not
+  translated, a division that faults or overflows, SYSCALL, INT3, UD2),
+  MEM (the access at rip missed the TLB: no entry, a page boundary, a
+  page it may not write; nothing of it ran), BUDGET (the block at rip
+  was about to run: budget spent, stop word set, generation moved), BAD
+  (an index the module does not have: a dispatcher bug). On INTERP and
+  MEM the dispatcher runs that one instruction in the interpreter,
+  which raises x86's fault with x86's error code; on MEM it first fills
+  the TLB entry when the page allows the access, so the block's next run
+  stays translated.
+- **Modules.** A module is a region: the entry block and the blocks
+  reachable from it by direct branches (Jcc's two targets, JMP, CALL's
+  target and return address, the fall-through at the block limit)
+  within one page either side of the entry's page, at most 64 blocks of
+  at most 64 instructions. `run` is a `loop` over a `br_table` switch, block
+  j's body nested j + 2 deep, so a body is emitted when its block is
+  found; a direct branch inside the module sets the index and goes
+  round the loop, registers staying in locals. A region is translated
+  where the interpreter reached a branch target 16 times (`HOT`):
+  compiling costs too much for code run a few times.
+- **The function table.** The Worker instantiates a module and puts its
+  `run` in the kernel instance's table (a freed slot, else
+  `table.grow`); the kernel calls it as an `extern "C" fn(u32, u32) ->
+  i32` built from the slot (`call_indirect`, type-checked at the call;
+  the one `unsafe` of the integration). Tables are per instance, so per
+  Worker: a thread asks its Worker for the slot of module id M
+  (`gala_jit_bind`), which compiles on the Worker's first use. Ids are
+  global and never reused, so a pool Worker that served one process's
+  thread and then another's never confuses them.
+- **Caches.** Per process (the space's `web::jit::Cache`, under the
+  space lock): modules' bytes, rip to (module, block), guarded page to
+  modules, the heat of branch targets, refused rips. Per Worker
+  (x64wasm.mjs): module id to compiled instance and slot. Per thread
+  (a thread local): the context block, the TLB, its generation, the
+  slots it knows, how much of the dropped-id list it has handed to its
+  Worker.
+- **Code that changes.** The pages a module was made from are guarded:
+  `SoftSpace::host_page` reports them read-only to the interpreter and
+  to TLB fills, and guarding moves the space's generation, which
+  empties every thread's TLBs (the interpreter's at its next access;
+  translated code compares the generation word at each block's entry).
+  The generation a block is entered with is the one its lookup saw,
+  read under the same lock (`run_with`): a page unmapped after the
+  lookup, by another CPU, moves it past that, and the entry leaves
+  before the dropped module runs anything.
+- **Shootdown** (`x64wasm::shoot`, `jit::shootdown`): a thread already
+  inside a block when the generation moves would run on with its TLB
+  of before until its next entry, and could store to a page just
+  guarded (after its module was read from it) or to a frame just
+  freed. So each thread has a mark (`MARKS`: its count of entries and
+  exits, odd while inside, and its space): the dispatcher counts the
+  entry before the call (then a fence; the block reads the generation
+  after it) and the exit after it. `SoftSpace::changed`, under the
+  space's lock, moves the generation, fences, and waits for every
+  thread of the space it finds inside to leave, which it does at its
+  next block's entry (at most a block: 64 instructions or one REP
+  step). Either the thread's entry comes before the changer's read and
+  it is waited for, or the move comes before the thread's read of the
+  generation and its block leaves having run nothing. A thread leaves
+  translated code without taking a lock, so the wait under the space's
+  lock cannot deadlock; a wait past 2^26 spins is logged (`x64wasm:
+  shootdown: thread mark N still inside translated code ...`). The
+  interpreter keeps its window of one instruction (its TLB checked at
+  each access).
+  The first write, from anyone, unguards the page and drops its
+  modules: translated code's store misses (MEM) and the interpreter's
+  store finds the page read-only and asks `code_written`; the kernel's
+  own writes (`copy_in`: the loader, NtWriteVirtualMemory) unguard
+  first. A mapping change of a page (unmap, protect, replace, move),
+  NtFlushInstructionCache and a full cache (32 MiB of module bytes per
+  process) drop modules too; a page written 8 times (`HOT_WRITES`) is
+  left to the interpreter. A dropped id is listed; each thread hands
+  the ids it has not seen to its Worker, which frees their slots.
+- **Code not there yet.** The translator never makes a block of code it
+  cannot fetch whole (its page not mapped yet: an image's page before
+  its first touch, or not executable): a branch to it and a fall-through
+  into it leave by NEXT, so the dispatcher translates it once demand
+  paging brought the page. A region entry refused for want of a page is
+  tried again when the page is mapped (`Cache::page_mapped`).
+- **Preemption.** The budget given is what is left of the
+  interpreter's (100,000); every block entry leaves by BUDGET when it
+  is spent, so a loop inside one module still returns to the
+  interpreter's loop and its user-return hook. `threads::interrupt`
+  sets the target's stop word beside its flag: latency one block. The
+  trap flag: the dispatcher interprets while TF is set; POPF ends its
+  block.
+
+Invariants:
+- Precise state: every instruction makes all its memory probes before
+  it changes a register or a flag local (a push probes and stores before
+  rsp moves, RET loads before), so an exit from inside an instruction
+  leaves the state before it, rip naming it, and the budget counts
+  exactly what retired.
+- Nothing in translated code traps in WebAssembly: no `unreachable`,
+  divisions tested for 0 and overflow first, every guest access through
+  a TLB entry the kernel filled. A trap is a translator or TLB bug (the
+  thread's `trapped:` line).
+- The interpreter's lazy flags record goes in and out unchanged
+  (`Ctx::load`, `Ctx::store`; a record the code cannot have written
+  turns the translator off with the module, block and value named).
+- A module's code is never newer than the guest's: its bytes are read
+  again after its pages are guarded (a write from another thread
+  between the read and the guard needed no lock), and a module whose
+  bytes changed is dropped at once.
+- Translated code runs only modules the current process made: rips are
+  looked up in the process's own cache.
+
+Observability: `x64wasm: <process> (pid N): ...` when a process ends and
+in the end-of-run report for those still running (`(pid N, running)`):
+instructions translated and interpreted and their rate together,
+modules, blocks, bytes, compiles and their time, calls, exits by kind,
+TLB fills, faults, modules dropped by write, mapping change, flush and
+a full cache; the opcodes run most in the interpreter (what to
+translate next); with `x64wasm=diff`, blocks compared, diverged and not
+compared (another thread in the process, an exit inside the block (a
+REP's iterations count as instructions, so a block that ran at least
+its own count ran whole), a
+store log too long, a read of KUSER_SHARED_DATA's clocks, which the
+kernel moves between the two runs: `StoreLog::clock`, as in the ARM64
+JIT's diff mode). A divergence: `x64wasm: diverged at <rip> in
+<process> (module M block B, N instructions): ...`, both register sets
+and the block's guest bytes. A refused module: `x64wasm: module M (N
+bytes) refused by this Worker: ...` (the Worker's reason). An
+instruction left to the interpreter: a ledger row `x64wasm <opcode>
+interpreted`. wasm-test fails a run with any of these
+(`FAILURE_LINES`).
+
+Tests: `kernel/x64wasm`'s own (`cargo test -p x64wasm --release`, Node
+on the PATH or `X64WASM_NODE`; run by `wasm-test` without a filter):
+5,421 instruction forms translated (every other one with
+`Options::ordered`) and run in Node from 40 edge-case states each (XMM
+lanes at the edges of every width, singles and doubles at the edges of
+the formats, aligned and misaligned operands, MXCSR as LDMXCSR may set
+it), bit-exact against x64emu (registers, flags, XMM, MXCSR, memory),
+the 205 it leaves to the interpreter checked refused (the REP string
+forms with every count edge: 0, 1, a chunk, more, overlapping copies
+in both directions, segment bases off a page boundary; run.mjs places
+the pages in reverse order, so a piece that ran past its page's end
+shows); random programs
+(SSE forms among them) over read-only and missing pages; loops
+(chaining, re-entry, budgets, the stop word and the generation); LOCKed
+instructions' atomicity (four Workers run one loop at once, run.mjs's R
+record and race-worker.mjs, each iteration adding one to a counter
+through LOCK ADD/INC/DEC/SUB/ADC, XADD, a CMPXCHG loop, or an XCHG or
+BTS/BTR spinlock round a plain increment, plain and ordered: the counter
+ends exact); code on missing pages; the `status` and `mulhu` helpers; the
+shootdown's protocol (tests/shoot.rs: threads entering, reading the
+generation and leaving against a changer that moves it and waits; one
+still inside after the wait for a newer generation fails it);
+every module through `WebAssembly.validate`. The wasm scenarios run
+translated; `wasm_diff_<program>` (`WASM_DIFF_TWINS`) with
+`x64wasm=diff`, `wasm_interp_<program>` (`WASM_INTERP_TWINS`, the
+translator's own test programs) with `x64wasm=off`; `wasm-test
+--x64wasm=<mode>` runs every scenario in a mode.
+
+Limits:
+- Not translated yet: SSE floating point off its fast path (another
+  rounding mode, an unmasked PE, NaN, denormal or infinite sources, a
+  tiny or overflowing result) and the forms `translate::fp` leaves,
+  PSADBW, MMX, a LOCKed access that is misaligned, CMPXCHG8B/16B,
+  string instructions other than REP MOVSB/STOSB with DF clear and
+  64-bit addresses, RCL/RCR, 16-bit stack forms, SYSCALL; each runs
+  in the interpreter, the module leaving and coming back. File
+  Explorer's start runs 99.5 % translated (a REP's iterations counted
+  as instructions), what is left SYSCALL.
+- Compiling is synchronous, in the thread's Worker: a new module pauses
+  its thread for 0.2-2 ms (more on a loaded machine). Code that assumes
+  it is not paused longer than a clock tick (1 ms here) sees it.
+- An access crossing a page is always interpreted (its MEM exit fills
+  nothing).
+- A thread's context block and TLB (8 KiB) live as long as its
+  thread-local storage, which is never freed (as its stack).
+- Each Worker compiles its own copy of a module it runs; the function
+  table never shrinks (slots of dropped modules are reused).
+- With `x64wasm_order=atomic`, a misaligned access is not ordered (as
+  the interpreter's); with `plain`, ordering is the host's: x86's only
+  on an x86-64 host, which is why the page chooses it only there.
+
+Open questions:
+1. Memory ordering's cost on an ARM host (`x64wasm_order=atomic`):
+   measured only on x86-64 so far; on Apple silicon and an ARM
+   Chromebook, in V8, SpiderMonkey and JavaScriptCore. If it is high, a
+   per-process mode: plain accesses until the process has a second
+   thread.
+2. A misaligned LOCKed access (and CMPXCHG8B/16B) is the interpreter's;
+   none is in a measured start.
+3. Compiling off the thread: the thread's Worker never returns to its
+   event loop, and in a browser that is the only place a message (a
+   `WebAssembly.Module` posted by a compile Worker) or a promise
+   (`WebAssembly.compile`) arrives; Node's `receiveMessageOnPort` has
+   no browser counterpart. Left: one function per block (where the
+   engine compiles a function lazily, at its first call, as V8 can,
+   only blocks that run would cost; to be measured), or handing the thread to another Worker while its own
+   compiles; and sharing compiled modules between Workers.
+4. Chaining between modules: today every module change goes through
+   the dispatcher (a NEXT exit and a lookup); the tail-call proposal's
+   `return_call_indirect` (Chrome 112, Firefox 121, Safari 18.2) and an
+   inline cache of a module's own return addresses.
+5. SSE floating point beyond the fast path: WebAssembly rounds to
+   nearest only, raises no flags and may canonicalise a NaN's payload
+   and sign (spec 4.3.3, "NaN propagation"), so another rounding mode,
+   a NaN or a denormal stays the interpreter's. Double products and
+   quotients would need an exact error term (an FMA, which WebAssembly
+   has only as relaxed SIMD, not exact by the spec, or Dekker's split);
+   none is in a measured start.
+6. The size of a module: about 90 bytes per guest instruction, the TLB
+   probe inline at every access; a probe function would halve it at a
+   call's cost.
+7. The interpreter's window of one instruction: another thread's
+   interpreted store can still go through a TLB entry of before the
+   generation moved (it checks the generation at each access, not
+   during one). Translated code's window is closed ("Shootdown").
+
+## x64 programs on ARM64
+
+ROADMAP XT step 1: on the aarch64 kernel an x64 Windows program runs
+beside ARM64 ones, its code run by the x86-64 interpreter (the next
+section) in the kernel, as Windows on ARM runs one through its own
+emulator. The NT layer is the same; only the ABI it speaks to the
+process changes. Most of the code runs translated at EL0 instead (the
+section "The x64 JIT on ARM64", the default; `x64jit=off` interprets
+everything), from the same loop.
+
+- **The machine** (`arch::runs_machine`: ARM64 and AMD64 on aarch64).
+  `abi::Guest::of_machine` makes an AMD64 image's process `Guest::X64`
+  (`Process::guest`, fixed at creation; `Native` otherwise, x86 is
+  refused). The `process ... starting at` line says what runs its
+  code, by `x64jit=` (`arch::jit::runs_code`): `x64 translated by the
+  JIT` (the default), `x64 in the interpreter` (off) or `x64 translated
+  by the JIT, compared with the interpreter` (diff); the `process start`
+  event says `"machine":"x64"`.
+- **The per-process ABI** (`nt::abi`, as WOW64 has a per-process x86
+  ABI): the facade's functions take the guest (`syscall_arg`,
+  `saved_arg`, `call_regs`, `thread_start`, `context_size`) or read it
+  from the process or the call (`stub_return_address`,
+  `ldr_thunk_regs`, the CONTEXT services, APC delivery,
+  `GalaUnhandledException`, the crash report's registers through
+  `Note::guest`), and call `native` (ARM64's) or `x64`. The x64 module
+  is the x86-64 kernel's own code, built over `arch::x64_frames`'
+  types; what it takes from the platform goes through `abi::x64::host`
+  (identity on `guest_x64`; on aarch64 conversions from and to the
+  carrier below). User exceptions go through one handler generic over
+  `abi::UserTrap` (`process::on_user_exception`): the platform's trap
+  frame, and the interpreter's x86-64 one for an x64 thread. Built on
+  aarch64 only (`emulates_x64`, `kernel/build.rs`; it implies `metal`).
+- **The carrier**: between the interpreter and the NT layer, whose
+  platform types are aarch64's, an x64 thread's registers ride in
+  aarch64's `UserRegs` (`arch::x64::{to,from}_carrier`): x0-x15 hold
+  rax..r15 in CONTEXT order, sp rsp, pc rip, pstate rflags, so the
+  neutral accessors (instruction and stack pointer, the system call
+  result in x0 = rax, the flags) mean what they say and saved, parked
+  and continued registers need nothing new. Its x87/SSE state (an
+  FXSAVE image, 512 bytes) rides in the thread's V0-V31
+  (`xstate_{to,from}_carrier`): the kernel is soft-float, so those
+  registers are the thread's alone and the context switch keeps them.
+  `xstate_enabled` is x87 and SSE (the interpreter's profile), so an
+  x64 CONTEXT here has no XSTATE area.
+- **The interpreter on metal** (`arch::aarch64::x64`): `thread_entry`
+  enters an x64 process's thread through `platform::x64::enter`, which
+  runs `x64_interp::run::<SpaceLock, Metal>` in EL1 on the thread's own
+  kernel stack, interrupts on, its TEB the user GS base. It never enters
+  EL0. Memory goes through the process's page tables in software
+  (`UserSpace::host_page`: the frame through the HHDM and the page's
+  flags), a 256-entry software TLB checked against the space's
+  generation (`UserSpace::invalidate` bumps it), so PAN and the MMU's
+  own translation play no part; a missing or forbidden page is the
+  interpreter's #PF with its address, which the NT layer resolves
+  (demand paging, guard pages, copy-on-write: the instruction is run
+  again) or delivers. SYSCALL (rcx = the next rip, r11 = rflags, as the
+  SDM says) is dispatched as an ARM64 thread's `svc` is, its arguments
+  read by the x64 ABI (r10, rdx, r8, r9, then the stack), and returns
+  through the user-return hook; so does an exception (through the
+  registered handler, `set_exception_handler`) and every budget of
+  20,000 instructions (APCs, suspension, termination wait at most that
+  long). The tick preempts the interpreter as it does any kernel code.
+  Invariant: the interpreter holds no reference to the address space
+  of its own (it borrows the scheduler record's, which `sched::reap`
+  drops after the thread's last switch): a thread ends inside a system
+  call and its frames are never unwound.
+- **Where its DLLs are**: gala's x64 system DLLs are in
+  `C:\Windows\SysX8664` (gala's own name, after
+  IMAGE_FILE_MACHINE_AMD64, in the pattern of SysWOW64; no claim that
+  Windows has it), beside System32's ARM64 ones; the kernel maps the x64
+  ntdll from there into an x64 process (`ntdll::get_for`, `PATH_X64`,
+  checked to be an AMD64 image). The process sees them as System32's,
+  as Windows on ARM's x64 programs see its ARM64X DLLs, by **the x64
+  view of System32** (`nt::sysview`; ROADMAP XT step 3 chose the
+  boundary that needs it, "The boundary" below):
+  - *In*: an open by an x64 process of `\Windows\System32\<name>`
+    (after the object namespace: `\??\C:`, `\SystemRoot`, any spelling)
+    is served by `\Windows\SysX8664\<name>` when that exists, by
+    System32 otherwise (data files, `drivers`, `config`, a DLL with no
+    x64 build). One place, `Call::resolve_file_name`, after a package's
+    view (`nt::pkgview`), so every service that takes a file name gets
+    it: opens, attribute queries, image sections, the loader's search
+    (the x64 ntdll's System32 search needs nothing of its own). What
+    SysX8664 holds decides what is served, never a name or an extension:
+    the image puts gala's x64 DLLs there and not its programs, as
+    Windows' ARM64X set is DLLs while System32's programs are ARM64.
+  - *Out*: every name the kernel reports to an x64 process for a file in
+    SysX8664 is System32's: FileNameInformation (GetFinalPathNameByHandle),
+    ObjectNameInformation of a file, MemoryMappedFilenameInformation
+    (K32GetMappedFileName, ntrt's `find_ntdll`), the process whose view
+    it is deciding. The kernel keeps the true path inside (a section's
+    `file_name`, what a hot swap and FileProcessIdsUsingFileInformation
+    compare), so the view is only what is shown. SysX8664 and System32
+    have names of one length, so the rewrite is in place.
+  - The loader's own paths (PEB.Ldr, GetModuleFileName) were System32's
+    already: ntdll builds them from its search directory.
+  - An ARM64 process, and every process of the x86-64 kernel, sees the
+    volume as it is. `events=file` has one `x64 view` event per open the
+    view served (`asked`, `served`).
+  - Differences from Windows, by design: a System32 DLL read as a file
+    by an x64 process gives the x64 DLL's bytes (Windows gives the
+    ARM64X file, whose header says ARM64); a listing of System32 is
+    System32's own (the ARM64 files' sizes and times); SysX8664 itself is
+    visible to every process.
+- **CPUID, KUSER, TEB**: CPUID is the interpreter's profile; the TEB is
+  x64's (GS); KUSER_SHARED_DATA is the machine's (ARM64's processor
+  fields), shared by every process. So the x64 kernel32's
+  IsProcessorFeaturePresent answers the x86 instruction-set features
+  (SSE, SSE2, RDTSC, SSE3, CX16) from CPUID when KUSER's native machine
+  is not x86, that is from the translator's profile
+  (`kernel32_thread_test`); what Windows on ARM answers an x64 process
+  is inferred (an x64 program needs SSE2), to be observed there
+  (ROADMAP XT).
+- **Observability**: the interpreter's work is counted per process
+  (`Process::x64emu`, through `set_account`), printed when it ends:
+  `x64emu: <name> (pid N): N instructions in T ms (M/s); S system
+  calls, E exceptions (page faults included), U unimplemented; TLB
+  misses in L lookups`. An unimplemented instruction leaves its ledger
+  row and warn line (the next section). The tick counts an interpreted
+  thread's code as user progress (the watchdog) and keeps its rip
+  (`arch::x64::interpreted`, `time::user_ip`), so the state dump's
+  `in user mode at` names where an x64 thread is.
+- **Limits**: a kernel handover refuses a process with x64 threads
+  (`runs x64 code in the interpreter`); `imports=` arms no traps in an
+  x64 process; an x64 process that maps an ARM64-only DLL (one System32
+  has and SysX8664 does not) is not refused with
+  STATUS_INVALID_IMAGE_FORMAT as Windows refuses a non-ARM64X ARM64 DLL
+  (the section is made; nothing checks the machine against the
+  process's).
+- **Tests**: the `arm_x64_<name>` twins of x64 scenarios
+  (`ARM64_X64_TWINS` in xtask, a ratchet; WORKFLOW "ARM64 twins"),
+  translated by default, and their `arm_x64_interp_<name>` twins with
+  `x64jit=off`.
+
+### The boundary
+
+ROADMAP XT step 3: where translated x64 code stops and native ARM64
+code starts. Two designs:
+
+- **(a) x64 DLLs, the system call translated** (gala's, implemented):
+  an x64 process loads x64 builds of the system DLLs, as on x86-64
+  Windows; the program and its DLLs are all translated, and native code
+  starts at SYSCALL, where the NT layer takes the x64 ABI (`nt::abi`).
+- **(b) native DLLs called from translated code**: the system DLLs
+  ARM64EC (or ARM64X), as Windows on ARM ships them; translated code
+  calls their exports through entry and exit thunks that convert x64's
+  calling convention to ARM64EC's, and the emulator checks every
+  indirect call against the process's map of native code (Microsoft's
+  "Overview of ARM64EC ABI conventions", "Arm64X PE files").
+
+Measured under TCG (debug kernel, a loaded host, `events=sample`
+at `sample_hz=1000`, `cargo xtask profile`; `bench` run once as an
+`arm_x64_` twin):
+
+| | ucrt_test | kernel32_test |
+|---|---|---|
+| samples (time) | 5,148 (7.2 s) | 2,393 (3.4 s) |
+| in user mode (translated code) | 11% | 8% |
+| of which in system DLLs (ntdll, kernel32, ucrtbase...) | 79% | 69% |
+| in the kernel translating blocks (`jit_find`) | 28% | 27% |
+| in the kernel interpreting what is not translated | 26% | 29% |
+| in NT system services (`syscalls::dispatch`) | 2% | 8% |
+
+| bench, ns per operation | ARM64 process | x64 process, translated |
+|---|---|---|
+| null_syscall | 58,900 | 149,200 |
+| cpu_loop (a xorshift step) | 4 | 102 |
+
+- What the DLLs cost: the system DLLs are most of the translated code's
+  own time (69-79% of user mode), but that is 6-9% of these runs; their
+  time is the kernel's work for the translated code, translating blocks
+  as they are first run and interpreting what is not translated yet
+  (SSE packs in ucrtbase's string functions, unaligned accesses in
+  kernel32_test), which (b) would save for DLL code and (a) saves by
+  growing the translator, for the program's own code too. The profile
+  does not split that kernel work by guest module.
+- What a transition costs: under (a) a call into a DLL is translated
+  code calling translated code (a chained branch, no exit). The only
+  crossing to native code today is an exit from EL0's translated code
+  to the kernel: about 90 µs more than an ARM64 process's system call
+  (`null_syscall`). Under (b) every DLL call crosses; at that price a
+  DLL call would cost more than the translated function it replaces,
+  so (b) needs a crossing that stays at EL0 (ARM64EC's thunks in the
+  process), which gala does not have.
+- Programs that patch or hook DLLs: under (a) a hook is x64 code
+  patching x64 code, as on x86-64 (self-modifying code is caught,
+  "Self-modifying code"); detours, anti-cheat and DRM checks of a
+  function's first bytes see what they expect. Under (b) they patch an
+  ARM64EC function's x64-looking entry (Windows' "fast-forward
+  sequences"), which gala would have to produce in its own DLLs' builds
+  and keep exact.
+- Effort: (a) is what the twins run (`ARM64_X64_TWINS`): every DLL gala
+  builds for x86-64 is already an x64 DLL, tested on x86-64, and runs
+  unchanged; only the view of System32 was needed ("Where its DLLs
+  are"). (b) needs an ARM64EC toolchain (rustc's
+  `arm64ec-pc-windows-msvc`, ARM64X linking), the EC code map and
+  thunks in the loader and the translator, mixed x64/ARM64EC unwinding
+  and CONTEXT conversion at the crossings, and a second build of each
+  DLL to test.
+
+**Decision**: (a). It is complete and correct now, keeps hooking as
+x86-64 Windows has it, and its cost is the translator's, which every
+program needs anyway. (b) is a recommendation to revisit, not a
+rejection: when profiles of real programs, past their warm-up, show the
+system DLLs' translated code a large share of the whole, ARM64EC builds
+of the hottest DLLs (ntdll, kernelbase, ucrtbase) with an EL0 crossing
+are the step, behind (a) as the baseline that stays. The numbers are
+TCG's on a debug kernel; the ratios, not the times, carry the decision.
+
+## x86 programs on ARM64
+
+ROADMAP XT step 4: on the aarch64 kernel a 32-bit x86 program runs as
+it does on x86-64 gala ("Plan: WOW64 (32-bit x86 programs)"): the same
+32-bit system DLLs from SysWOW64, the same gala wow64.dll as its 64-bit
+side, the same CPU area, thunks and transitions. What changes is the
+processor under them: the 32-bit code is translated by the x64 JIT's
+32-bit front end ("The x64 JIT on ARM64", "32-bit code") or runs in the
+x86-64 interpreter's 32-bit mode, and wow64.dll, an x64 DLL, runs as
+any x64 code does on ARM64 ("x64 programs on ARM64": from
+`C:\Windows\SysX8664`, translated by the JIT or interpreted). Where Windows on ARM pairs an ARM64 WOW64
+layer with its x86 emulator, gala keeps its one x64 wow64.dll, tested
+on x86-64, unchanged.
+
+- **The machine**: `arch::runs_machine` accepts IMAGE_FILE_MACHINE_I386
+  on aarch64, and `abi::Guest::of_machine` makes an I386 image's
+  process `Guest::X64`: the kernel only ever speaks to wow64.dll's
+  64-bit side, whose ABI is x64's (system calls, APCs, exception
+  dispatch, CONTEXT), so a WOW64 process needs no third ABI.
+  `create_wow64_thread` dispatches by guest. The start line says
+  what runs its code as an x64 process's does (`32-bit x86 (WOW64)
+  translated by the JIT` by default); `nt::wow64::PATH` is
+  `\Windows\SysX8664\wow64.dll` there.
+- **The 32-bit front end** (`x64emu`, compatibility mode; Intel SDM
+  Vol. 1 3.3 and Vol. 3 5.2, AMD APM Vol. 2 "Compatibility mode"). The
+  mode is `Cpu::cs` (0x33 64-bit, 0x23 32-bit, Windows' selectors), kept
+  across host calls as the processor keeps CS. `decode::decode_in(bytes,
+  m32)`: no REX (40-4F are INC/DEC), C4/C5/62 VEX/EVEX only when the
+  next byte's top bits are 11 (else LES/LDS/BOUND), default operand and
+  address size 32 (67 selects 16-bit ModRM addressing), ModRM 00/101 an
+  absolute disp32 (no RIP-relative), the opcodes long mode removed
+  reinstated (PUSH/POP of ES/CS/SS/DS, PUSHA/POPA, CALL/JMP far direct,
+  the BCD ones decoded for their length). Execution: every linear
+  address is the segment base plus the offset, wrapped at 4 GiB, and an
+  access (or an instruction's bytes) that starts below 4 GiB and runs
+  past it wraps byte by byte to address 0 (`exec::Linear` around the
+  platform's `Bus` for a run in 32-bit code: two parts, a split store
+  whole or not at all). That is the processor's behaviour as observed
+  on an Intel Xeon (a 64-bit Linux process's 32-bit code, flat DS:
+  `mov eax, [0xfffffffe]`, its store and a 16-byte MOVUPS fault with #PF
+  at address 0, nothing written below 4 GiB, nothing read at 4 GiB);
+  the SDM leaves an effective limit of 4 GiB to the implementation
+  (Vol. 3A 5.3, "Limit Checking"). On Windows the first 64 KiB are never
+  mapped, so such an access faults at 0; no 32-bit access reaches past 4
+  GiB, the 64-bit half of a WOW64 process. Named limit: a LOCKed access
+  split so is not atomic; the
+  stack is esp (4-byte pushes, wrapping); branch targets are masked to
+  32 bits (16 with 66). FS's base is the TEB32 (the scheduler's
+  `set_teb32` -> `percpu::load_teb32` -> the thread's user FS base ->
+  `Host::fs_base`), GS's the TEB64 as for x64 code; the other segment
+  bases are 0 (flat). Segment registers read as Windows' selectors (CS
+  the mode's, FS 0x53, the others 0x2b); a load (MOV/POP to a segment
+  register) accepts the null selector or the one it holds and is
+  otherwise #GP(selector): there is no descriptor table to load from.
+  SYSCALL in 32-bit code is #UD, as on Windows.
+- **The transitions**: far transfers (RETF, CALL/JMP far, FF /3 and /5,
+  IRETQ/IRETD from 64-bit code) go to 0x23 or 0x33 only, any other
+  selector #GP(selector & ~3). wow64.dll's GalaWow64Start and
+  `gala_wow64_enter32` enter 32-bit code with IRETQ to CS 0x23;
+  GalaWow64Transition's RETF to 0x33 leaves it; each is one interpreted
+  instruction that changes `Cpu::cs`. `x64emu::run` returns
+  `Exit::Budget` at a mode change, and `x64_interp::run`'s loop, which
+  picks the engine for each stretch, gives both modes to the JIT where
+  the platform's translates 32-bit code (`GuestSpace::translates_compat`:
+  the aarch64 kernel's; the web platform's leaves 32-bit code to the
+  interpreter); the JIT's own loop runs the far transfer in the
+  interpreter and goes on in the new mode, its blocks keyed by mode; a
+  mode change does not count as the user-return hook's budget
+  (`since_hook`), so a program that crosses often still sees its APCs
+  and suspensions. System calls only ever come from 64-bit code.
+- **Exceptions and interrupts in 32-bit code**: `Host::exception_in`
+  and `interrupted_in` carry the mode: the trap frame gets the mode's
+  selectors (USER32_CS 0x23 with USER_SS), so `deliver_to_user`'s
+  `is_compat` sends a 32-bit fault to wow64.dll's GalaWow64Exception on
+  the 64-bit stack as on x86-64, and the frame's CS after delivery sets
+  the interpreter's mode. A parked thread keeps its mode
+  (`Parked::compat`, the user-return hook's `compat`), so a context read
+  of a thread stopped in 32-bit code says CS 0x23.
+- **x87** is the 32-bit ABI's floating point (a float or double result
+  in ST0; MSVC's x86 CRT and most compiled x86 code use it), so it is
+  the main FPU here, where x64 code uses SSE. The interpreter has all of
+  it (D8-DF and WAIT), exactly as the processor computes it:
+  - **State**: `X87` (`cpu.rs`) keeps the eight 80-bit registers in
+    physical order, TOP in FSW bits 11-13, the abridged tag word,
+    FCW, FOP, FIP and FDP; `Cpu::fxsave`/`fxrstor` rotate the registers
+    by TOP into FXSAVE's ST order, so the image the platform keeps (the
+    CONTEXT's FltSave, WOW64_CONTEXT's ExtendedRegisters and the
+    FloatSave wow64.dll derives from it) is the processor's.
+  - **Arithmetic** (`fp80.rs`): extended values in software (`Ext`:
+    sign-exponent and the 64-bit significand with its integer bit),
+    every result rounded once by RC to PC's 24, 53 or 64 bits with the
+    15-bit exponent kept (a PC 53 result is not a binary64 one); loads,
+    stores (single, double, extended, 16/32/64-bit integers, FISTTP,
+    18-digit BCD), FADD/FSUB/FMUL/FDIV and their R and P forms, FSQRT,
+    FPREM/FPREM1, FRNDINT, FSCALE, FXTRACT, FABS/FCHS, the compares
+    (FCOM, FUCOM, FCOMI, FUCOMI, FICOM, FTST, FXAM), FXCH, FCMOVcc,
+    FFREE, FINCSTP/FDECSTP, the constants, FLDCW/FSTCW/FSTSW,
+    FSTENV/FLDENV and FSAVE/FRSTOR (16- and 32-bit forms).
+  - **Exceptions**: IE (with SF and C1 for stack overflow and
+    underflow), DE, ZE, OE, UE and PE as the status word's sticky bits
+    with ES and B; the masked responses; the unmasked ones (no result
+    for an invalid, denormal or divide-by-zero operation; a register's
+    overflow or underflow wrapped by 2^24576; a store to memory leaves
+    it as it was); an unmasked exception pending raises #MF (vector 16)
+    at the next waiting x87 instruction or WAIT, before it runs (the
+    six FN forms do not wait; SDM Vol. 1 8.6). The NT layer delivers
+    #MF as the first unmasked exception pending in the SDM's priority:
+    STATUS_FLOAT_STACK_CHECK (IE with SF), FLOAT_INVALID_OPERATION,
+    FLOAT_DENORMAL_OPERAND, FLOAT_DIVIDE_BY_ZERO, FLOAT_OVERFLOW,
+    FLOAT_UNDERFLOW, FLOAT_INEXACT_RESULT (`nt::process::x87_status`,
+    the hardware's #MF on x86-64 too, CR0.NE set).
+  - **What the SDM leaves open, as the processor does it** (each found
+    by the oracle): a stack overflow or underflow is checked before an
+    operand's conversion, an unmasked DE stops arithmetic (DE alone, C1
+    clear) but not a load; a denormal result at PC 24 or 53 keeps that
+    precision's bits below the smallest normal exponent; tininess is
+    detected after rounding (a value that rounds up to the smallest
+    normal is no underflow); a memory operand's DE comes only when no
+    NaN decides and the stack does not underflow; FIST, FISTTP and
+    FBSTP raise no DE; the constants round by RC with no flag; FNOP,
+    FCMOVcc and FCOMI keep C1 (but for a stack fault); FCMOVcc with an
+    empty operand is an underflow whatever the condition; compares set
+    their condition codes or EFLAGS even when an unmasked exception
+    stops the pop; FPREM's quotient bits are C0 = Q2, C3 = Q1, C1 = Q0,
+    a partial remainder reduces by 2^(32 + (d - 32) mod 32); FSCALE by
+    ±0 normalizes a pseudo-denormal.
+  - **Transcendentals** (`fp80t.rs`: FSIN, FCOS, FSINCOS, FPTAN,
+    FPATAN, F2XM1, FYL2X, FYL2XP1): the SDM specifies them to an error
+    under one unit in the last place, not bit for bit. They are worked
+    out in a 128-bit software float (series, exact to about 2^-120) and
+    rounded once, so correctly rounded where the processor is within a
+    unit: the two can differ in the last bit and in C1. FSIN, FCOS,
+    FSINCOS and FPTAN reduce the argument by the processor's 66-bit pi
+    exactly (SDM Vol. 1 8.3.10), so near a multiple of pi they follow
+    the processor, not the true function. The special cases follow the
+    SDM's tables, and the processor where it says "undefined": below
+    2^-32 FSIN and FPTAN return the argument and FCOS 1 (inexact, C1
+    clear, whatever RC), F2XM1 beyond [-1, 1] and FYL2XP1 at x <= -1
+    return x (inexact), FYL2X of a power of two is exact but reported
+    inexact.
+  The oracle is `kernel/x64emu/tests/native.rs`'s `x87_matches_the_processor`:
+  127 instructions, each run natively on the x86-64 host and
+  interpreted from the same FXSAVE image (random and edge operands:
+  denormals, pseudo-denormals, unnormals, NaNs, ties at each
+  precision, under random RC, PC, masks and stack states), the image,
+  the memory and EFLAGS compared bit for bit, the transcendentals'
+  registers within one unit (`X87_RUNS` per instruction, 3000 by
+  default; `X87_ONLY` filters by name). `user/x87_test` is the end to
+  end test (below). The interpreter is in turn the oracle for any later
+  translation of x87 to NEON, which may take only the cases whose bits
+  binary64 arithmetic reproduces and leaves the rest to it, as the JIT
+  does for SSE ("The x64 JIT on ARM64", "Floating point").
+- **Observability**: the start line and the `process start` event's
+  machine (`x86`); an unimplemented 32-bit instruction is the
+  interpreter's ledger row and warn line with its bytes, module and the
+  branches it came by, as in 64-bit code (decoded as 32-bit code: 40-4F
+  are INC and DEC there, `insn_name_in`); the per-process `x64emu:` line
+  counts both modes' interpreted instructions, the `x64jit:` line both
+  modes' translated ones and, at its end, 32-bit code's share (`32-bit
+  code: <n> instructions in translated code, <n> blocks`); its "run most
+  in the interpreter" and the ledger's `x64jit ... interpreted` rows
+  name 32-bit code's instructions decoded as such.
+- **Limits**: x87 is interpreted only (a translated block leaves each
+  x87 instruction to the interpreter; the interpreter runs about 0.2 M
+  instructions/s under TCG); not implemented (an `Unimplemented`
+  exit, #UD): IRETD in 32-bit code, ARPL,
+  LES/LDS, BOUND, INTO and the BCD instructions (DAA, DAS, AAA, AAS,
+  AAM, AAD), MMX; no descriptor tables (only Windows' selectors exist,
+  every segment flat but FS).
+
+Its tests: `kernel/x64emu/tests/compat.rs` (the 32-bit encodings'
+lengths, the transitions through IRETQ and RETF, far transfers'
+selector checks, SYSCALL's #UD, esp's wrap, PUSHAD/POPAD, one-byte
+INC/DEC, 4 GiB wrap, accesses and code running past 4 GiB wrapping
+to 0, string instructions on esi/edi/ecx, the selectors'
+values, #MF at the next waiting x87 instruction); `tests/native.rs`'s
+x87 oracle (above); `user/x87_test` (scenario `x87_test` and its twin
+`arm_x87_test`: 46 exact cases and the transcendentals with the
+processor's results recorded in `want.rs`, and #MF through a vectored
+handler as STATUS_FLOAT_DIVIDE_BY_ZERO and FLOAT_STACK_CHECK);
+`cargo xtask x64emu-decode-check`, which decodes gala's x86
+images in 32-bit mode against objdump; `kernel/x64jit/tests/diff.rs`'s
+32-bit forms, random programs and mutation checks ("The x64 JIT on
+ARM64", "32-bit code"); and the WOW64 scenarios run as `arm_<name>`
+twins (`ARM64_WOW64_TWINS` in xtask, a ratchet), a subset again under
+`x64jit=diff` as `arm_wow64_diff_<name>` (`ARM64_WOW64_DIFF_TWINS`).
+
+## The x86-64 interpreter
+
+ROADMAP WA milestone 2 and XT step 1: a program's x86-64 code run in
+software, one instruction at a time, where the processor cannot run it
+(the web platform) or should not (gala-um's `--interp`, its test bed:
+the same programs, the same NT layer, a processor that can say what it
+did). Correctness first; speed (a block cache, then a JIT) comes after.
+Sources: the Intel SDM and the AMD64 APM, and the processor's observed
+behaviour (the native oracle below). No other emulator's source is read
+(QEMU, Bochs and Unicorn are not used as references); Microsoft binaries
+are never disassembled.
+
+- **The crate** `kernel/x64emu` (`no_std`, `forbid(unsafe_code)`, no
+  dependencies, no allocation, the kernel's `clippy.toml`): `decode`
+  (an instruction's length and parts: legacy prefixes, REX, the
+  one-byte, 0F, 0F38 and 0F3A maps, ModRM/SIB, RIP-relative and 32-bit
+  addressing, immediates; VEX, EVEX and XOP decoded for their length
+  only; 32-bit code with `decode_in(bytes, true)`, "x86 programs on
+  ARM64"), `exec` (integer, control flow, string, system), `sse` (SSE,
+  SSE2 and SSE3: moves, logic and integer lanes, the floating-point
+  arithmetic, comparisons and conversions, MXCSR, FXSAVE/FXRSTOR), `fp`
+  (IEEE 754 binary32 and binary64 in software), `x87` (the x87's
+  instructions, its stack, exceptions and #MF; "x86 programs on
+  ARM64"), `fp80` (80-bit extended arithmetic, the conversions and
+  their rounding), `fp80t` (the transcendentals), `flags`, `cpu` (`Cpu`: the
+  general registers, rip, flags, FS/GS bases, XMM, MXCSR, the x87
+  state as FXSAVE keeps it; the `Bus` trait; `Exit`) and `cpuid`.
+- **`run(cpu, bus, budget) -> Exit`**: instructions until one leaves
+  (`Syscall`: rip after it; `Exception { vector, error, cr2 }`: rip at
+  a fault, after a trap; `Budget`; `Unimplemented { bytes }`: rip at
+  it). Each instruction is fetched (`Bus::fetch`, at most 15 bytes,
+  stopping at a page the program cannot execute) and decoded every time
+  it runs.
+- **Memory** only through `Bus`: `load`, `store` (all of it or nothing:
+  the platform checks every page first), `fetch`, `cmpxchg` (1-16
+  bytes, atomic), `rdtsc`, `tsc_aux`, `rdrand`. A locked
+  read-modify-write (LOCK ADD, XCHG with memory, XADD, BTS...) is a
+  `cmpxchg` loop; CMPXCHG and CMPXCHG8B/16B are one `cmpxchg`.
+- **Invariant: an instruction that faults leaves no trace.** It reads
+  and checks everything that can fault (its loads, then its one store)
+  before it changes a register or a flag, so a page fault restarts it
+  as the processor would. A REP string instruction is restartable per
+  iteration (RCX, RSI, RDI move with each) and runs at most 4096
+  iterations per step.
+- **Flags are lazy** (`flags::Flags`): ADD/ADC/SUB/SBB/CMP/NEG, the
+  logic operations and INC/DEC record the operation, size, operands and
+  result; the six status flags are worked out when read (a condition,
+  PUSHF, LAHF, a system call's saved RFLAGS). The others compute theirs
+  at once.
+- **Exceptions** as the processor raises them in user mode: #DE
+  (divide by zero, quotient overflow), #UD (invalid encodings, UD2, LOCK
+  where it is not allowed), #GP(0) (misaligned SSE operands, CLI, STI,
+  HLT, IN/OUT, MXCSR reserved bits, an instruction longer than 15
+  bytes), #PF with its error code (P, W, U, I/D) and address, #BP after
+  INT3 or INT 3 (rip after it), #DB after an instruction run with TF set,
+  and for INT n other than 3 #GP with the error code (n << 3) | 2, as
+  the IDT's kernel-only gates make it (INT 0x29 is `__fastfail`).
+- **Floating point** (`fp`): every SSE floating-point result is worked
+  out exactly in software (integer significands and a sticky bit) and
+  rounded by MXCSR.RC, with the flags MXCSR collects: IE, DE, ZE, OE,
+  UE (tininess after rounding), PE. DAZ reads denormal operands as zero
+  (no DE); FZ flushes a tiny result to zero (UE and PE, even when it was
+  exact). An exception whose mask bit is clear is #XM (vector 19) with
+  its flag set and the destination not written (SDM Vol. 1 11.5.1).
+  Where the SDM leaves the detail to the processor, the processor's
+  behaviour (the oracle) is followed: DE is not raised when an operand
+  is a NaN, for a division by zero, or for the square root of a negative
+  denormal; a NaN result is the first operand's NaN made quiet (MIN and
+  MAX return the second operand when either is a NaN, with IE for a QNaN
+  too); a conversion to an integer that does not fit gives the integer
+  indefinite (IE). The host's floating point is never used.
+- **CPUID** is one profile (`x64emu::cpuid`), what is implemented and
+  nothing more: vendor "GalaWasmCPU ", family 6; FPU, TSC, CX8, CMOV,
+  CLFSH, MMX, FXSR, SSE, SSE2, CX16, POPCNT, RDRAND (the platform's
+  entropy through `Bus::rdrand`: the NT layer's, recorded and replayed),
+  LAHF/SAHF, SYSCALL, NX, RDTSCP, long mode; a brand string. No SSE3
+  bit: its SSE part is implemented (x64 code built for Rust's and MSVC's
+  baseline uses MOVSHDUP and MOVDDUP without asking CPUID, gala's own
+  gdi32 and dwrite do) and so is FISTTP, but setting it changes the
+  paths every program that asks takes, a step of its own. Nothing
+  later, no XSAVE (the enabled state is x87 and SSE), no RDSEED
+  (leaf 7 is beyond the highest leaf). A bit is added with its
+  instructions.
+- **The platform glue** `kernel/src/arch/x64_interp.rs` (`guest_x64`
+  with `host_std`: gala-um and the web platform; and the aarch64
+  kernel's x64 processes, `emulates_x64`, the previous section):
+  `run::<S: GuestSpace, H: Host>(space, regs, gs_base) -> !` keeps a
+  thread in `x64emu::run` with the host's budget (100,000 instructions
+  on the host platforms), and hands each
+  exit to the platform's `Host` (`syscall`, `exception`, `interrupted`,
+  each returning the registers the thread resumes with after the
+  user-return hook; `take_interrupt` between budgets). Memory is read
+  through the process's `SoftSpace`, never the program's own mapping: a
+  direct-mapped software TLB of 256 pages over the page map, the
+  frames' bytes through the HHDM with atomic loads (acquire) and stores
+  (release), flushed whenever the space's generation (bumped by every
+  replace, protection change, unmap and move) differs. CMPXCHG of 16
+  bytes or across a page holds one of 16 striped locks, atomic against
+  other such exchanges but not against plain stores (a named limit).
+  The thread's x87/SSE state is an FXSAVE image (`FX`) while the NT
+  layer runs, which is what `xsave`, `xrstor` and `set_mxcsr` read and
+  write; `xstate_enabled` is x87 and SSE; `nt::platform::cpuid` answers
+  from `x64emu::cpuid` (`UserEntry::cpuid`; the web platform's
+  `arch::wasm::cpu::cpuid` is the same profile).
+- **Observability:** an unimplemented instruction leaves a ledger row
+  (`x64emu [prefix] [map] op /ext`, `not implemented`, its rip), a warn
+  line with its bytes, `module+offset`, the process and the last 16
+  branches it came by (`came by ...`), then #UD as the processor would
+  raise it. At exit gala-um prints `x64emu: <image>: N instructions in T
+  ms (M/s); S system calls, E exceptions (page faults included), U
+  unimplemented; TLB misses in L lookups`, T summed over the process's
+  threads.
+- **Limits:** until the deferred frame frees (step 8), a frame another
+  thread unmaps and frees during one instruction's access to it can
+  still be written (each access checks the generation, the window is
+  the access itself). `--interp` does not run with `--sim` (whose
+  scheduling points are the processor's signals). Speed: about 25 million
+  instructions per second in a release build (median of the gala-um
+  programs; 20-29 between the quartiles), 2-4 in a debug build: no block
+  cache yet, every instruction decoded every time.
+- **Not yet** (an `Unimplemented` exit: a ledger row and #UD): RCPPS and
+  RSQRTPS, MMX, the 0F38/0F3A maps (SSSE3, SSE4.1), VEX, far control
+  transfers to selectors other than 0x23 and 0x33 (#GP), the 32-bit
+  mode's own gaps ("x86 programs on ARM64", limits).
+
+Its tests: unit tests per module, and `tests/native.rs`, the oracle:
+each integer instruction (the ALU operations, INC/DEC/NEG/NOT, shifts
+and rotates, MUL/IMUL/DIV/IDIV, BSF/BSR/POPCNT, the bit tests,
+SHLD/SHRD, XADD, CMPXCHG, the condition codes through SETcc and CMOVcc,
+the sign extensions) in every size, run natively by inline assembly
+and interpreted from the same registers and random or edge operands,
+3000 times each; the flags the SDM leaves undefined for the case are
+masked. The SSE floating-point instructions (75 forms: the arithmetic,
+comparisons, conversions and SSE3) the same way, 4000 runs over random
+MXCSR settings (rounding mode, DAZ, FZ, flags already set; every
+exception masked) and operands drawn towards the edges (zeros,
+denormals, the smallest normals, infinities, NaNs, values that round
+at a boundary). `user/isa_test` checks what the oracle does not reach
+(memory operands, the string instructions with DF, CMPXCHG16B, CPUID)
+the same on Windows, gala-um, `--interp` and the web platform. The decoder's lengths are checked against GNU objdump on every
+instruction of gala's own x64 binaries in user/bin, and of its x86
+ones decoded in 32-bit mode (`cargo xtask x64emu-decode-check`).
+The programs: `cargo xtask um-test --interp`, the gala-um scenarios run
+interpreted (`INTERP_PROGRAMS` in xtask, a ratchet: 111 programs, from
+hello and the tier-1 tests importing nothing to DLL-heavy ones).
+
+## The x64 JIT on ARM64
+
+ROADMAP XT step 2: an x64 process's code on the aarch64 kernel
+translated a block at a time into ARM64 code and run at EL0, instead of
+interpreted one instruction at a time at EL1 (the previous two
+sections). The interpreter stays: whatever the translator does not
+translate is interpreted, so correctness never depends on how much the
+JIT covers. The JIT is the default on aarch64 (`x64jit=on`);
+`x64jit=off` runs everything interpreted, and `x64jit=diff` translates
+and compares each block with the interpreter. Sources: the Intel SDM and the
+AMD64 APM for x86-64, the Arm ARM (DDI 0487) for AArch64 (encodings,
+the pseudocode of the flags, the translation tables), and observed
+behaviour (the native oracle, isa_test). No other translator is
+depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
+
+- **Where things run.** The translator runs at EL1, in safe Rust
+  (`kernel/x64jit`), on untrusted bytes: a bounded block, nothing it
+  reads can make it loop or index out of bounds. Translated code runs
+  at EL0 in the process's own TTBR0 tables, so a guest virtual address
+  is a real one: a guest load is an ARM load and its page fault an
+  ordinary data abort. Guest-controlled code never runs at EL1 (one
+  translator bug there would be a kernel compromise).
+- **Register state** (the translated code's ABI, `x64jit::regs`):
+  x0-x15 rax..r15 in CONTEXT order (the carrier's, so rsp is x4, not
+  SP); x16 the guest rip at an exit, x17 scratch; x18 the TEB (x64's GS
+  base, which is where an ARM64 thread has its TEB too); x19 RFLAGS' bits other than the six status flags (DF, TF, IF,
+  reserved bit 1...); x20 and x21 the sources of AF and PF (PF is the
+  parity of x21's low byte, AF bit 4 of x20 ^ x21); x22-x26
+  temporaries; x27 the indirect-branch table's base, x28 the budget of
+  guest instructions (below); x29 MXCSR (`regs::MXCSR`: `jit::run`
+  puts the thread's in and takes it back, LDMXCSR writes it, STMXCSR
+  reads it); x30 scratch (a linked CALL's BL writes it); SP the
+  return-address stack (below). SF, ZF, CF and OF are NZCV's
+  N, Z, C, V. Inside a block the translator tracks C's polarity (after
+  SUBS, ARM's C is x86's borrow inverted) and makes it x86's again
+  (CFINV, or MRS/EOR/MSR without FEAT_FlagM) at every exit, so at a
+  block boundary NZCV holds x86's flags (`x64jit::flags`,
+  `to_rflags`/`from_rflags`, host-tested). XMM0-XMM15 are V0-V15 in
+  translated code (V16-V18 its scratch): `jit::run` loads them from the
+  thread's `Cpu::xmm` before each call into translated code and saves
+  them after (`gala_aarch64_xmm_in`/`_out`; the kernel is soft-float
+  and a context switch saves V0-V31, FPCR and FPSR with the thread).
+  MXCSR is FPCR and FPSR around the call ("Floating point" below); x87
+  stays the interpreter's.
+- **Blocks** end at a branch, an instruction the translator leaves to
+  the interpreter, a page end, or 64 instructions. An exit is `mov x16,
+  #rip` and a private `svc`: 0xf000 NEXT (the next block, x16 its rip),
+  0xf001 SYSCALL (x16 the rip after it), 0xf002 INTERP (x16 the
+  instruction the interpreter runs), 0xf003 EXC (x16 the rip the
+  exception reports, x17 its vector: INT3, UD2), 0xf004 BUDGET (x16
+  the block's rip, nothing of it run), 0xf005 FALLBACK (an
+  instruction the translation leaves to the interpreter at run time: a
+  floating-point one the processor could not do exactly, below; a DIV
+  or IDIV that raises #DE or needs a 128-bit dividend; an LDMXCSR of a
+  reserved bit; handled as a fault, its start found through the
+  points). NT's
+  system call numbers are below 0x1000, and an `svc` from an ARM64
+  program is never taken for one of these: the kernel knows an exit by
+  its address, which is in the process's code cache.
+- **Chaining** (step 8; `Options::chain`, on in the kernel). A block
+  starts with a checked entry: x17 = its rip, `eor` with x16, `cbnz`
+  to its miss stub (`svc NEXT`, x16 the rip looked up); then its direct
+  entry: `sub x28, x28, #insns; tbnz x28, #63, budget`, whose stub adds
+  the count back and exits by BUDGET with x16 the block's rip. A
+  direct exit (a Jcc's two, a JMP, a CALL, the fall-through at the
+  block's end) is a NOP before its `mov x16; svc NEXT`
+  (`translate::Link`): at the first exit through it, the kernel
+  (`Cache::chain`) makes that NOP a `B` to the target's direct entry
+  (`Cache::link`; B and NOP are among the instructions the Arm ARM
+  lets one processor rewrite while another runs them). An indirect
+  exit (RET, JMP/CALL through a register or memory) is a lookup that
+  touches no flag: `eor x17, x16, x16, lsr #12; ubfx x17, x17, #0, #12;
+  add x17, x27, x17, lsl #3; ldr x17, [x17]; br x17`. The table
+  (`regs::TABLE_SLOTS`, 4096 slots of 8 bytes at `jit::TABLE_VA`, just
+  after the cache's 16 MiB, EL0 read-only: `Format::user_read_only`)
+  holds a block's checked entry or the miss stub; a miss's NEXT exit
+  fills the slot with the block found (`Cache::chain`). A slot holds a
+  host address only, and the check makes a stale or colliding one
+  harmless. A dropped block's incoming links become NOPs again and its
+  slot the miss stub before it is retired (`Cache::unlink_dropped`); a
+  thread already past them is still counted inside, so the block's
+  memory outlives it (the epochs above).
+- **Return prediction** (step 16; `Options::ret_stack`,
+  `regs::RAS_BYTES`). A chained CALL pushes its return address and the
+  host address of its block's exit to it on a return-address stack of
+  16 entries that SP points at (16 bytes each, growing down, a push
+  past the bottom wrapping to the top over the oldest), before the
+  guest's own push. Its transfer is a B to its exit that the kernel's
+  link makes a BL to the target's entry (`Link::call`; an indirect
+  CALL's lookup ends in BLR), and the exit to the return address
+  comes right after it, an ordinary linked exit: so the processor's
+  own return prediction holds the same address. A RET pops the guest's
+  return address into x16, then, when the stack is not empty (SP's bit
+  8), pops an entry and compares: the same address, a RET to the
+  entry's exit (one B from the block); else the table's lookup. The
+  guest's value decides, so a program that changes return addresses,
+  returns by JMP, skips frames or switches stacks only loses the
+  prediction. The stack is in the thread's TEB at [0x1900, 0x1a00)
+  (past the x64 structure, below gala's WOW64 CPU area), and each entry
+  into translated code starts it empty (`jit::enter_frame`): an entry
+  a RET takes was pushed since, while the thread has been inside, so
+  the block it points into is not reused meanwhile (`reclaim`). A
+  dropped block's own links are undone too (`unlink_dropped`), so an
+  entry that leads into it leaves by the exit's `svc` instead of
+  running on into a stale target. Named limits: the stack is guest
+  memory (the TEB), so a program that writes it can send its own
+  translated code to another place in the cache, which it already
+  controls the guest side of (the kernel knows exits by their
+  address); a program that makes its TEB read-only faults at its
+  CALLs. The trade: about 9% more host instructions on recursive
+  code (the push and the compare against the lookup and the checked
+  entry) for a RET the processor predicts; under TCG it measures as
+  noise (ROADMAP XT step 2.16).
+- **The budget and IRQs** (step 7). A call gives the chain x28 = the
+  interpreter loop's budget left (at least 64, a whole block: a chain
+  always makes progress); a block takes its count at its entry, so
+  what the chain retired is what it took (a fault subtracts the
+  instructions of its block not run). An IRQ taken in translated code
+  (`interrupts::irq` -> `jit::interrupted`) subtracts `regs::MARK`
+  (2^62) from the saved x28, once: the next block's entry leaves by
+  BUDGET, the kernel adds MARK back, and `jit::run` returns
+  `Exit::Budget` to the interpreter's loop, which runs the user-return
+  hook. A thread looping in translated code therefore meets APCs,
+  suspension and termination within a tick, as an ARM64 thread does,
+  and no chain outruns the budget between hooks (20,000 instructions).
+- **Invariant: an instruction's memory accesses come before any change
+  to the guest state** (x0-x15, NZCV, x19-x21): a read-modify-write
+  computes the value into a temporary, stores it, then sets the flags
+  (CMN/CMP/TST over the kept operands). So a fault inside a block maps
+  back to the state before the faulting guest instruction, from a side
+  table per block (each guest instruction's host offset and the C
+  polarity there); the NT layer gets a #PF at that rip with its address
+  and error code, as the interpreter would raise it. The one exception
+  is REP MOVS/STOS, which is restartable as x86's is: each iteration's
+  load and store come before its rsi, rdi and rcx move, so a fault
+  leaves them at the faulting element and the interpreter runs the
+  instruction on from there (raising the fault).
+- **What is translated** (the integer core): MOV and its immediate
+  forms, LEA, MOVZX/MOVSX/MOVSXD, ADD/SUB/ADC/SBB/CMP/AND/OR/XOR/TEST
+  (register, memory and immediate operands), INC/DEC/NEG/NOT,
+  PUSH/POP (POP to memory too, but for an address based on rsp, which
+  x86 computes after the pop), CALL/RET/JMP/Jcc (direct, and indirect through a register
+  or memory, which ends the block with the target in x16), LEAVE,
+  CMOVcc (32 and 64 bits), SETcc, NOP, XCHG of registers, BSWAP,
+  CWDE/CDQE/CDQ/CQO, CLD/STD, PUSHF/POPF (64-bit; a POPF ends its
+  block, and one that sets TF takes an unlinked exit, so the
+  interpreter's loop single-steps from there), DIV/IDIV of every size
+  (UDIV/SDIV in 64 bits after range checks: a zero divisor, a quotient
+  that does not fit and a 128-bit dividend that is not rax's extension
+  leave by FALLBACK, and the interpreter raises #DE or divides), MOVS
+  and STOS of every size, REP or not (below), SCAS of every size, alone
+  or with REPNE or REPE (below), SYSCALL, INT3, UD2;
+  SHL/SHR/SAR/ROL/ROR
+  by an immediate or 1 (every size) and by CL (every size; a zero
+  count branches around the flags, which it leaves; an 8 or 16-bit
+  shift, whose count may pass the width, is done in 64 bits, where the
+  bit CF takes is still there; an 8 or 16-bit rotation rotates the
+  operand repeated through a W register, four bytes or two halfwords,
+  which a 32-bit rotation by the count turns as the narrow one, by the
+  count modulo the width), IMUL of two and
+  three operands, MUL and IMUL into rdx:rax (32 and 64 bits),
+  BT/BTS/BTR/BTC (a register operand, or memory with an immediate bit
+  offset), SHLD/SHRD of 32 and 64 bits by an immediate (EXTR) or by CL
+  (the source's bits shifted in by one, then by width - 1 - count, so a
+  zero count needs no branch for the value; its flags are skipped),
+  BSF/BSR (and F3 0F BC/BD, which the profile runs as them),
+  the hint space (PREFETCH, NOP r/m, ENDBR64), MFENCE/LFENCE/SFENCE;
+  the SSE moves (MOVAPS/MOVUPS and the PD forms, MOVSS, MOVSD,
+  MOVDQA/MOVDQU, MOVD/MOVQ both ways), ANDPS/ANDNPS/ORPS/XORPS (and
+  PD), PAND/PANDN/POR/PXOR, PADD and PSUB of every lane size,
+  PCMPEQB/W/D and PCMPGTB/W/D, PMULUDQ (XTN, then UMULL), the
+  MOVLPS/MOVLPD stores (a register source is #UD, the interpreter's),
+  PUNPCKL/H of every lane size (ZIP1/2),
+  PACKSSWB/PACKSSDW/PACKUSWB (SQXTN/SQXTUN, FPSR saved around them:
+  QC is no x86 flag), PSHUFD/PSHUFHW/PSHUFLW (an INS per lane moved),
+  PSRLW/D/Q, PSRAW/D, PSLLW/D/Q and PSRLDQ/PSLLDQ by an immediate
+  (USHR/SSHR/SHL, EXT with zero; a count past the lane zeroes, SAR's
+  saturates), PMOVMSKB (the top bits gathered by a multiply per half),
+  MOVMSKPS/MOVMSKPD (the lanes' sign bits from the two halves)
+  on NEON, exact; SSE's floating point and LDMXCSR/STMXCSR
+  ("Floating point" below). MOVS and STOS are plain LDR/STR between
+  two DMB ISH ("Memory ordering"), DF's step in a register; a REP runs
+  at most `x64emu::exec::REP_CHUNK` iterations (as the interpreter's
+  step does) and exits to itself while rcx is not zero, so a long
+  string meets the budget and IRQs between chunks; it ends its block.
+  SCAS is built the same way (each element's load before its registers
+  move, so it is restartable) and compares as CMP does: a REPNE or
+  REPE leaves its loop when rcx reaches zero or the condition fails,
+  with the flags as they were when rcx was zero at the start. A 16-byte operand that must be
+  aligned (MOVAPS, MOVDQA, a lane operation's m128) is tested first:
+  misaligned, the code loads from the address's low four bits (a
+  fault in the null page), and the interpreter, running the
+  instruction, raises x86's #GP. A 16-byte load is LDR Q then DMB
+  ISHLD, a store DMB ISH then STR Q (neither is ordered by itself); an
+  unaligned 16-byte store that would cross a page faults the same way
+  first (a processor may write the first page's part before the
+  second faults; x86 writes nothing); 4 and 8-byte ones go through a
+  general register (LDAPR/STLR, then FMOV). And
+  with FEAT_LSE the LOCKed ADD/SUB/AND/OR/XOR/INC/DEC/NOT, XCHG with
+  memory, LOCK XADD, CMPXCHG and CMPXCHG16B (below). Flags an instruction sets
+  wholesale (a shift, a multiplication) are composed in a register and
+  written with MSR NZCV; one that changes CF alone (BT) or CF and OF (a
+  rotation) inserts them into NZCV's current value. 8 and 16-bit
+  arithmetic is computed on the operands shifted to the top of a 32-bit
+  register, which makes N, Z, C and V the narrow operation's. ADC and
+  SBB of 32 and 64 bits with a memory destination compute the value
+  from x86's CF read into a register (CSET: the flags and their
+  polarity untouched until the store), then the flags as a register's
+  ADCS/SBCS after it. ADC and SBB of 8 and 16 bits run on the operands
+  at the top of a W register, the bits below one's all ones for ADC
+  (so a carry in at bit 0 reaches the top) and zeros for SBB (so a
+  borrow does), then Z from the narrow result. SHLD/SHRD of 16 bits,
+  RCL/RCR,
+  a shift by an immediate 0 with a memory operand (the
+  interpreter writes it back), LOCK on ADC/SBB/NEG/BTS/BTR/BTC and
+  CMPXCHG8B (and every LOCK without FEAT_LSE), FS, MOVS/STOS with a
+  segment override or a 32-bit address size (SCAS's too), the other
+  string instructions (LODS, CMPS), the SSE shifts by a register,
+  PUSHF/POPF with a 66 prefix, and a 66 prefix on a branch are the
+  interpreter's. Anything
+  else is an INTERP exit: the interpreter runs from there until it
+  reaches an instruction the translator can start a block at.
+  Undefined flags come out as the interpreter's (`x64emu::flags`), so
+  a program cannot tell the two apart.
+- **32-bit code** (XT step 4.3; `Options::m32`): a WOW64 thread's
+  32-bit code goes through the same translator with x86-32's front end
+  (`decode_in(.., true)`: no REX, 40-4F INC/DEC, ModRM 00/101 an
+  absolute disp32, 82 an alias of 80). Every address, branch target and
+  stack slot is masked to 32 bits (a W-register operation or a
+  zero-extending copy into a temporary), the stack is esp with 4-byte
+  slots (PUSH/POP/CALL/RET/LEAVE/PUSHFD/POPFD and FF /2 /4 /6), MOV
+  moffs takes an absolute 32-bit address, and FS is the TEB32, whose
+  base the kernel puts in x15 (`regs::FS32`): 32-bit code cannot name
+  r8-r15, so `jit::enter_frame` sets it and `leave_frame` takes back
+  x0-x7 only, the thread's r8-r15 staying in its `Cpu`. Left to the
+  interpreter in 32-bit code: GS (the TEB64 there), 16-bit addressing,
+  PUSHA/POPA, ARPL (63), the far transfers (CALL/JMP far, RETF, IRETD:
+  the only way between the modes, so a mode change always happens in
+  the interpreter, between blocks), x87, LES/LDS/BOUND/INTO, the BCD
+  instructions, SYSCALL (#UD there), the string instructions with a
+  segment override or an address-size prefix, and an instruction whose
+  bytes could cross 4 GiB. Blocks are keyed by mode as well as rip
+  (`jit::key_of`: 32-bit code's rip with bit 63 in `Cache::by_rip`; a
+  64-bit rip at or above `USER_END` never reaches the cache), a direct
+  exit is linked only to a block of its own mode, and each mode has its
+  own indirect-branch table (`regs::TABLES`, `regs::table_of`: x27 is
+  the mode's table at each entry), because a block's checked entry
+  compares rips alone; a drop of a guest range drops both modes'
+  blocks in it. Chaining, the budget, the return-address stack (in the
+  TEB64, as for 64-bit code), self-modifying code and the faults'
+  mapping work as for 64-bit code. An access that runs past 4 GiB is
+  the interpreter's, which wraps it to address 0 (`exec::Linear`,
+  above): an ordered access or an atomic gets there by its alignment
+  fault (one that runs past 4 GiB crosses a 16-byte boundary, an
+  Alignment fault for LDAPR/LDAR/STLR and the LSE atomics with
+  FEAT_LSE2 or without), an unaligned 16-byte store by its
+  page-crossing test, and the plain accesses that have neither (a MOVS
+  or STOS element, an unaligned 16-byte load) by a test of their own in
+  32-bit code (`wrap_falls_back`: ADD and TBZ on bit 32, two
+  instructions run per access, else an exit FALLBACK).
+- **Floating point** (step 13; `x64jit::regs::fp`, `Options::fp`):
+  ADD/SUB/MUL/DIV/SQRT/MIN/MAX in their SS, SD, PS and PD forms,
+  CMPxx (every predicate, as lane masks), COMISS/UCOMISS/COMISD/UCOMISD
+  (EFLAGS composed from FCMPE/FCMP: ZF PF CF, OF SF AF clear),
+  CVTSS2SD/CVTSD2SS/CVTPS2PD/CVTPD2PS, CVTSI2SS/SD, CVT(T)SS2SI and
+  CVT(T)SD2SI (32 and 64 bits), CVTDQ2PS/CVT(T)PS2DQ,
+  CVT(T)PD2DQ/CVTDQ2PD, bit-exact with the interpreter's soft float
+  (`x64emu::fp`). Translated code runs ARM's floating point with FPCR
+  = FZ and MXCSR.RC's rounding (DN, AH, FIZ clear), set with FPSR at
+  each call (`jit::fp_in`), and every floating-point instruction is
+  followed by a check of FPSR's cumulative bits: anything but IXC
+  (`regs::fp::FALLS_BACK`) puts FPSR back as before it (and NZCV, for
+  a compare) and leaves by FALLBACK, and the interpreter runs that
+  instruction. The processor's result is then SSE's exactly: a denormal
+  source (IDC, under FZ), a result tiny before rounding (UFC, flushed by
+  FZ), an SNaN or invalid operation (IOC), a division by zero (DZC),
+  an overflow (OFC), a saturated narrowing (QC) all fall back, and
+  what is left is one IEEE rounding in the same mode, with a QNaN
+  source propagated as x86's (the first source's, payload kept); the
+  integer indefinite of a conversion is the fallback's (IOC). DAZ, FTZ
+  and the exception masks only change what happens in those cases, so
+  the fast path ignores them, except an unmasked PE: the call then
+  enters with FPSR.IDC set, so every floating-point instruction falls
+  back and the interpreter raises #XM where it is inexact. MXCSR.PE is
+  FPSR.IXC merged back after the call (`regs::fp::mxcsr_after`) into
+  x29's MXCSR. LDMXCSR sets x29, FPCR's rounding and FPSR (IXC = PE,
+  IDC = !PM) as the call's entry does; a reserved bit leaves by
+  FALLBACK (the interpreter's #GP); STMXCSR stores x29 with PE from
+  FPSR.IXC. MIN
+  and MAX are FCMGT and BSL (x86's second-operand rule for NaNs and
+  equal zeros; FCMGT raises IOC on any NaN, which falls back); a
+  conversion to an integer is FRINTX (the rounding, IXC) then FCVTZS
+  (the truncating forms FCVTZS alone; IOC where x86 gives the
+  indefinite). The first call of a boot also probes the processor's
+  floating point (`fp_probe`: FZ's flushing of a denormal source with
+  IDC and of a tiny result with UFC, a QNaN pair's propagation, RMode's
+  rounding toward minus infinity); a processor that differs keeps it
+  all in the interpreter (`Options::fp` off), said on the probe's line.
+  Left to the interpreter: RCPPS/RSQRTPS and their SS forms (x86's
+  approximations are not Arm's), HADD/ADDSUB, ROUNDxx, DPPS, the
+  unpacks and shuffles of floats.
+- **Flag liveness** (step 14; `translate::liveness`, `Options::liveness`):
+  before a block is translated, a pass over its instructions finds the
+  flags each one sets that a later one sets again before any reads
+  them, in classes an instruction sets whole (CF, OF with SF and ZF,
+  PF, AF), and those are not computed: no PF or AF source moved, ADD
+  for ADDS (C's polarity left as it was), no test of a logical result,
+  INC/DEC without the save and restore of C. Invariant: the flags are
+  exact wherever a block can stop. Everything that can see them reads
+  them all: the block's exits, and every instruction that may stop it in
+  the middle (a memory operand, which may fault; SSE, which may fall
+  back; LOCK, a prefix, anything outside the pass's list of
+  register-only forms), so a fault's state is still the one before the
+  faulting instruction. When the translation ends a block earlier than
+  the pass assumed (an instruction it leaves to the interpreter, no
+  room) and something before that point was dropped, it translates the
+  block again with the pass stopped there. The gain is small in
+  practice (about 0.5% of the code of the twins measured): most
+  instructions between two flag writers touch memory.
+- **Memory ordering** (`translate::Order`): x86's total store order
+  is kept by the accesses themselves. Every guest load is LDAPR (FEAT_LRCPC:
+  later loads and stores wait for it; it may be made before an earlier
+  STLR to another address, the one reordering TSO allows) or, without
+  FEAT_LRCPC, LDAR (stronger than needed); every store is STLR (after
+  every earlier access). MFENCE is DMB ISH (the only barrier TSO needs:
+  a store before a later load), LFENCE DMB ISHLD, SFENCE DMB ISHST. A
+  LOCKed instruction is one FEAT_LSE atomic with acquire and release
+  semantics (LDADDAL for ADD, SUB of the negation, INC, DEC, XADD;
+  LDCLRAL of the complement for AND; LDSETAL for OR; LDEORAL for XOR and
+  NOT; SWPAL for XCHG; CASAL for CMPXCHG; CASPAL for CMPXCHG16B, its
+  pairs in x25:x24 and x17:x16), which orders it with every access on
+  either side as x86's locked operations are; it is the instruction's
+  only access and comes before any change to the guest's state, and
+  the flags are computed after it from the old value it returns. A
+  failed CAS writes nothing where x86 writes the old value back, so
+  CMPXCHG adds 0 atomically when the values differ: the write faults
+  where x86's would. MOVS and STOS are the exception: plain LDR/STR
+  between a DMB ISH before and after the instruction, as x86's
+  fast-string operation may make a string's own stores in any order
+  but not with the accesses around it (Intel SDM Vol. 3A, Memory
+  Ordering, "Fast-String Operation and Out-of-Order Stores").
+  Otherwise the accesses are never plain LDR/STR, not even in
+  a process with one thread: its loads are ordered against writers
+  outside it too (the kernel's time in KUSER_SHARED_DATA, read high,
+  low, high again while another processor updates it; memory shared
+  with another process). The interpreter's loads are acquires and its
+  stores releases, which may pass each other the same way, so its
+  MFENCE is `Bus::fence`, a full barrier (`SpaceBus`). An access the
+  alignment rules refuse (an unaligned ordered access or atomic without
+  FEAT_LSE2, one across 16 bytes with it) faults, the interpreter runs
+  that instruction, and the kernel remembers its rip and drops the
+  blocks holding it (`jit::Cache::unaligned`, at most 4096 per space,
+  kept while it lives): translated again (`Code::plain`), its loads
+  are LDR then DMB ISHLD and its stores DMB ISH then STR, which order
+  them as an acquire and a release would (in 32-bit code with the
+  plain accesses' 4 GiB test). `unaligned_fixups` checks it faults
+  once, not at each pass (its mutation: without the fixups each pass
+  faults again). Named limits: a LOCKed instruction stays an atomic,
+  which faults again when unaligned and is then the interpreter's at
+  each run; a plain access, unlike an ordered one, is not single-copy
+  atomic when unaligned (neither is the interpreter's); a LOCKed access split
+  across two cache lines is atomic only as the interpreter's
+  compare-exchange loop makes it; a process that maps the null page
+  would turn the SSE alignment test's fault into a load (Windows
+  refuses that mapping). `user/tso_test` checks it on two
+  processors (store buffering with MFENCE, a LOCKed instruction and
+  XCHG between, message passing, the LOCKed counters' sums); under
+  TCG on an x86 host only the store-to-load reordering can show.
+- **Guest pages are never executable for the ARM processor**: an x64
+  space is emulated (`UserSpace::emulate_code`, set when the process is
+  created): every user leaf mapped or changed in it goes through
+  `Format::emulated`, which for VMSA sets UXN and records the guest's
+  execute permission in the software bit `SW_EXEC` (bit 57), which
+  `leaf_flags` reports, so `host_page`, the interpreter's fetch and the
+  translator's (`jit::Fetch`) see it as before; no code of such a space
+  is synced for instruction fetch (host-tested bit for bit:
+  `vmsa_emulated_code_is_never_executable_by_the_processor`).
+- **The code cache** (`arch::aarch64::jit::Cache`, in the space's
+  `UserSpace`): pages from `jit::BASE` (`USER_END`, above every user
+  mapping, inside TTBR0's 48 bits: T0SZ 16 and TBI0 0 are asserted at
+  boot, `paging::check_tcr`), each an execute-only leaf
+  (`Mapper::map_execute_only`: AP=10, EL1 read-only and EL0 no data
+  access; UXN 0, PXN 1, not global, borrowed), written only through the
+  frame's HHDM alias, which is never executable: W^X by two views.
+  Publishing a block: write it, `cpu::sync_code` over its HHDM bytes,
+  then record it (its rip, words and points; a rip the translator
+  refuses is recorded too, so it is not tried again). VMSA's
+  `USER_ROOT_ENTRIES` is the whole TTBR0 root, so the space's teardown
+  frees the cache's tables; the cache frees its frames after it. A
+  program address in it is an EL0 permission fault, a #PF like any
+  other. The cache is at most 16 MiB (`MAX_PAGES`); a block is placed
+  first-fit in the holes freed blocks left (coalesced), else after the
+  last; when nothing fits, every block is dropped (`Why::Full`) and
+  their memory comes back two epochs later.
+- **Self-modifying code** (step 9). Before the translator reads a
+  page's bytes, the page is guarded (`Mapper::guard_code_4k`,
+  `Format::guard_code`): a writable user leaf becomes read-only for
+  the processor (AP[2]) with the software bit `CODE_GUARD` (bit 58)
+  recording that the guest may write it, so `leaf_flags` and
+  `host_page` still report it writable for the NT layer (host-tested:
+  `vmsa_code_guard`). The TLB entry goes, and the space's generation
+  moves, which empties every interpreter's soft TLB of it. A block that
+  runs into the next page guards that one too. The first write to a
+  guarded page, from anyone, unguards it and drops its blocks
+  (`UserSpace::unguard_code` -> `Cache::page_written`, `Why::Written`):
+  - from translated code or a translated store: the EL0 permission
+    fault on a guarded page (`jit::run`) unguards and runs that one
+    instruction in the interpreter;
+  - from the interpreter: `SpaceBus::translate` sees a read-only
+    readable page, asks `GuestSpace::code_written`, and retries; a
+    store re-checks the generation after it writes and refills its
+    span (one store can unguard the page it lands on);
+  - from the kernel (`UserSpace::copy_in`, under `write` and
+    `write_initial`: the NT layer's copies out to user buffers,
+    NtWriteVirtualMemory, the loader) unguards the pages of its range
+    first.
+
+  Every change of a user leaf goes through `UserSpace::invalidate`,
+  which drops the blocks of that page (`Cache::page_changed`,
+  `Why::Mapping`: unmap, protect, a section view replaced at the same
+  base, copy-on-write, paging out) before the TLB invalidation. A
+  dropped block is retired, not freed: its by-rip entry goes at once,
+  so no new entry reaches it, and its memory is free once no thread
+  can still be inside it. That is an epoch scheme: each entry into a
+  block counts the thread in `inside[epoch & 1]` and `jit::run`'s
+  return from the call (`Cache::left`) takes it out; the epoch
+  advances when the other parity is empty, and a block retired in
+  epoch e is freed at e + 2 (`Cache::reclaim`). A page whose code was
+  dropped for writes `HOT_WRITES` (8) times is left to the interpreter
+  until its mapping changes (an info line says so; a JIT with code
+  and data on one page would otherwise translate after every store).
+  `NtFlushInstructionCache` (gala's 0x7f2e until the real number is
+  pinned; kernel32's `FlushInstructionCache` calls it on x64 and
+  ARM64) drops the blocks of its range (`Why::Flush`; base or length
+  0: all of them): the guard is per mapping, so code written through
+  another view of the same frames (a section mapped twice) is seen
+  only after a flush, which is what Windows asks of such a program.
+  Tests: `smc_test` (natively, interpreted and translated: code
+  patched in place by its own thread and another, a store into the
+  function running it, protections toggled, a region freed and
+  reallocated or a view remapped at the same base, two views of one
+  section) and the `xmodify_test` twins.
+- **A call into translated code** (`jit::call`): the interpreter's loop
+  (`x64_interp::run`) asks the space to run translated code first
+  (`GuestSpace::run_translated`, `jit::run` on the aarch64 kernel
+  unless `x64jit=off`). It finds or translates the block at rip under the
+  space's lock, puts the thread's state in a `TrapFrame` (the register
+  map above, PSTATE EL0t with NZCV), and `entry`'s
+  `gala_aarch64_jit_call` saves the callee-saved registers below the
+  current stack pointer and returns to EL0 from the frame, so SP_EL1 at
+  EL0 is just below them: the block's exit (its `svc`, a data abort)
+  saves its frame there and not at the top of the kernel stack, which
+  is how `lower_sync` tells it (`jit::is_call_frame`) and returns it to
+  the call (`gala_aarch64_jit_return`) without the NT layer seeing
+  anything. NEXT goes on with the next block; INTERP runs one
+  instruction in the interpreter; SYSCALL (rcx and r11 set as the
+  interpreter's) and EXC go back to the interpreter's loop as its own
+  exits, so system calls, exceptions, the user-return hook and the
+  accounting have one path; a data abort maps back through the points
+  of the block holding the pc (`Cache::left`: the chain may be blocks
+  away from where it entered) to the faulting instruction's start with
+  C's polarity there, and the interpreter runs that instruction (a
+  write to a guarded code page first drops its translations): it raises
+  x86's fault, with x86's error code and address, which a data abort's
+  are not always (an atomic's fault does not say x86's way whether its
+  read or its write faulted; an unaligned access crossing into a
+  missing page may report its first byte). An IRQ
+  taken in translated code is handled as any (the tick preempts it)
+  but runs no user-return hook (the registers are mid-block): it ends
+  the chain (above). The first call of a boot is a probe: a stub
+  that adds 1 to x0 and exits by NEXT, checked, else the kernel stops.
+  Anything else stopping translated code is a translator bug: said with
+  the block, ESR and FAR, then #UD at the block's rip.
+- **`x64jit=diff`** (step 6): blocks unchained, and before each
+  translated block runs, the interpreter runs its instructions from the
+  same state on a shadow (`x64_interp::ShadowBus`: loads and permission
+  checks as the space's, stores only logged, by guest address and by
+  the frame's byte, so two mappings of a frame see each other's
+  stores). After the block, its exit, x0-x15 (rax..r15), rip, RFLAGS
+  and every byte the shadow stored (as memory now holds it) must be the
+  shadow's (`jit::Shadow::check`); the first divergences are said at
+  length (`x64jit: diverged at <rip> in <program>: <what>`, both sides'
+  registers, the block's guest bytes and its host words), all counted.
+  A process with more than one thread is not compared (another thread
+  may write memory between the two runs), nor a block that stopped by
+  a write to guarded code or an unaligned access (the interpreter ran
+  that instruction), nor one storing over 1 KiB, nor one whose shadow
+  read KUSER_SHARED_DATA's clocks (InterruptTime, SystemTime,
+  TickCount: `x64_interp::StoreLog::clock`), which the kernel moves
+  between the two runs: such a block has no single right answer, and
+  the comparison of the rest of the program goes on: a program that
+  reads the time can be a diff twin (msvcrt_test, whose `time` reads
+  it, is out of `ARM64_X64_DIFF_TWINS` for its run time alone: over
+  120 s in this mode under TCG).
+- **Observability**: the per-process `x64jit: <name> (pid N): R
+  instructions in translated code, I in the interpreter for it; B blocks
+  translated (G instructions into H bytes, W words each), E entries; F
+  faults mapped, U unaligned (Y blocks dropped for them), N not
+  translated for want of room; D
+  blocks dropped for writes to their code, M for mapping changes, L by
+  NtFlushInstructionCache, X for a full cache; P pages left to the
+  interpreter for being written; K KiB of the cache reused; A links
+  made, V undone, T lookup-table fills; Q instructions per entry
+  (R / E: how long chains run); S chains ended by the budget, J at an
+  IRQ` at its end (with `x64jit=diff`, a second line: `C blocks
+  compared with the interpreter, D diverged, N not compared`), beside `x64emu:` (which then counts the interpreted
+  part, its time the whole program's); a ledger row per instruction left to the
+  interpreter, at its translation (`x64jit 0f 57 /0 interpreted`), and
+  a second line counting them each time one runs, by opcode (`x64jit:
+  <name> (pid N): run most in the interpreter (by opcode, times run): c1
+  /5 82786, 0f af 22079, ...`: `x64_interp::Top`, the 16 most run,
+  approximately -- the space-saving count, exact for any opcode run
+  more than a sixteenth of the time; `(a written page's)` counts the
+  instructions of pages left to the interpreter for being written); the
+  EL0 probe's line at the first call; the tick (watchdog, profiler,
+  state dump) names the rip of the block a thread's chain was entered
+  at (`jit::block_rip`), not the code cache's address (a chain blocks
+  further on is not named: the tick takes no lock).
+- **Limits** (each a later step of ROADMAP XT step 2 unless named):
+  no x87 translation; a guest access to a non-canonical address
+  faults as a #PF (an EL0 translation or permission fault), where x86
+  raises #GP, except that a translated load from the lookup table's 32
+  KiB at `TABLE_VA` (non-canonical for x86) reads it (a named limit of
+  step 8; the interpreter faults there). Named limits of step 9: code
+  written through another mapping of the same frames runs its old
+  translation until NtFlushInstructionCache; a page written
+  `HOT_WRITES` times is interpreted until its mapping changes.
+
+- **A new x64 thread's floating point** is x86-64's reset state (FCW
+  0x37f, MXCSR 0x1f80, the registers zero), carried in the aarch64
+  state as any x64 thread's is (`nt::thread::default_fx` per
+  `abi::Guest`, restored at its first entry and the state a suspended
+  thread reports before it runs); an all-zero aarch64 state would read
+  as MXCSR 0, every exception unmasked (`fpu_test`'s check of a thread
+  made by NtCreateThread with a CONTEXT whose floating-point part must
+  be ignored).
+
+- **Built so far**: the crate `kernel/x64jit` (`no_std`,
+  `forbid(unsafe_code)`, no allocation; it emits into a caller's `&mut
+  [u32]`): its A64 encoder (`a64`: a logical immediate encoder,
+  `Asm::mov_imm` in the fewest MOVZ/MOVN/MOVK), the register state and
+  RFLAGS conversions (`regs`), and the translator of the integer core
+  above (`translate::translate(code, rip, out, points, options)`: a
+  `Block`, or `Refused` when the first instruction is the
+  interpreter's, its code cannot be fetched or the buffers are too
+  small; `locate` finds a host offset's point); the kernel's side
+  above (`arch::aarch64::jit`, the emulated space, the execute-only
+  cache, the call and its exits, invalidation and the cache's reuse,
+  chaining, the budget and the IRQ's mark). The `arm_x64_interp_isa_test` twin
+  runs isa_test in the interpreter, the gate of the SSE steps; the
+  `arm_x64_<name>` twins run the x64 twins translated (the default),
+  the `arm_x64_interp_<name>` twins with `x64jit=off`.
+
+Its tests: `kernel/x64jit`'s unit tests (the encoder's words against
+the Arm ARM's encodings, checked again by `cargo xtask x64jit-check`
+through llvm-objdump), `tests/sim` (an AArch64 simulator of the emitted
+subset, from the Arm ARM's pseudocode, decoding the words itself; its
+ordered accesses and atomics fault when unaligned, as without
+FEAT_LSE2) and
+`tests/diff.rs`, which runs translated code on the simulator inside a
+harness doing what the kernel does at each exit (the next block, the
+interpreter for an instruction left to it, or at a fault mapped back
+through the points): each translated form (`CASES`, DIV and IDIV
+with dividends that raise #DE and fall back)
+natively, interpreted and translated from the same random registers
+and flags, and 6000 random programs (translated forms and others,
+memory through pointers, read-only and missing pages, random block
+lengths) translated against interpreted, exactly: registers, RFLAGS,
+memory and how they stopped (a fault's rip, error code and address
+included), half of them chained (a harness that links, fills the
+table and marks the budget at random IRQs as the kernel does);
+`sse_forms`, the SSE moves and lane operations the same way (XMM
+registers compared, a store crossing into a read-only page);
+`return_stack`, recursion deeper than the stack by direct and
+indirect calls with returns that are not the calls' (a moved return
+address, a skipped frame, POP and JMP, a popped CALL), chained with the
+stack and without; `string_forms`, MOVS and STOS of every size, REP
+or not, DF either way, overlapping, counts past a chunk, faulting in the middle on a
+read-only or a missing page; `flag_forms`, PUSHF/POPF (TF set by POPF
+included), LDMXCSR/STMXCSR (a reserved bit's #GP) among flag writers
+and floating point;
+`flag_liveness`, 4000 blocks of register flag writers and readers with
+loads that may fault, PUSHF and Jcc, exact with the pass and without
+and fewer words with it; `fp_forms`, the floating-point forms from
+operands drawn among the
+edge cases (zeros, denormals, the smallest and largest normals,
+infinities, QNaNs and SNaNs with payloads, values near the integer
+limits and halfway between integers) under random MXCSR (RC, DAZ, FTZ,
+masks), MXCSR and #XM compared too, each run counted as fast, fallen
+back or faulted (the simulator's floating point, `tests/sim/fp.rs`, is
+the Arm ARM's FPCR/FPSR pseudocode over `x64emu::fp`'s IEEE core);
+`accesses_across_4_gib`, 32-bit loads, stores, stack slots, atomics,
+SSE operands and string elements from the last 16 bytes below 4 GiB,
+the page at 4 GiB mapped and the null page not, translated against
+interpreted (its mutation: a processor without the alignment fault on
+ordered accesses must diverge);
+`locked_forms`, the LOCKed forms, XCHG with memory and the fences
+from random registers and memory, aligned (each must be translated),
+unaligned, read-only and unmapped, with and without FEAT_LSE, LDAPR or
+LDAR; `chained_loops`, 1500 loops of direct and indirect calls translated
+chained against interpreted, with small budgets, IRQs and a table
+whose every empty slot collides; the `arm_x64_diff_*` twins
+(`ARM64_X64_DIFF_TWINS`, `x64jit=diff`, expecting no divergence); the
+`arm_x64_<name>` twins (`ARM64_X64_TWINS`, translated by default,
+expecting the `x64jit:` line) and their `arm_x64_interp_<name>`
+references (`x64jit=off`).
+
 ## Boot
 
 1. UEFI firmware (OVMF in QEMU) loads Limine from the ISO's EFI system
@@ -623,6 +2277,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `ledger_except=<text>[,<text>...]` | keep the gaps whose names hold one of the texts (without regard to case, a text being a part of a name) out of the missing-features ledger, so that its 512 records go to the rest: one text covers a family a program reports in every module it loads -- `register_frame` is 86 of the 409 records a Word startup leaves. An excluded gap takes no name, no record and no hit, and every dump says how many records each text kept out (`?except` lines), the texts that kept out none included, so that a name a dump does not carry reads as the filter's doing and not as a gap the program never hit. Sixteen texts at most, of 160 bytes of plain text each; a value that is not one is refused outright and every gap is recorded, as without it (OBSERVABILITY "Missing-features ledger"; scenario `ledger_except`) |
 | `wallpaper=<name>` | pin the desktop's wallpaper (`drawn` for the drawn one; screen checks pin one) |
 | `presenter=test`, `presenter=none` | a headless desktop: the console session's desktop is shown by a frame in memory (screen checks read it) or by nothing, with or without a screen; every session's desktop is live ("Presenters") |
+| `x64wasm=on`, `x64wasm=off`, `x64wasm=diff` | the web platform: program code translated to WebAssembly where hot (the default), the interpreter alone, or each translated block compared with the interpreter ("The translator to WebAssembly") |
 | `noscreen` | keep the console on the serial port only (no framebuffer text) |
 | `display=virtio` | the screen is the first virtio-gpu instead of the bootloader's framebuffer (`display=fb`, the default); without one the framebuffer is used ("Plan: graphics and GPU", G1) |
 | `profile=server` | never bring up the graphical interface: nothing draws a desktop even with a screen (each session's keeps its windows, shown by none), `console=` starts no console window (ROADMAP SD) |
@@ -632,9 +2287,9 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `gputrace` | log every virtio-gpu command and its result (`gputrace: SET_SCANOUT -> Ok(())`) |
 | `gpureset=<n>` | the virtio-gpu is reset under the driver after the n-th flush (driver recovery test) |
 | `crashtest` | with `persist`: panic on purpose after mounting when the disk holds no crash record (the crash record's scenario) |
-| `spintest` | the boot thread spins in the kernel for 25 s (the kernel-thread watchdog's scenario) |
+| `spintest` | the boot thread spins in the kernel until 25 s of ticks have found it there, saying how far it got every 5 s of the clock (the kernel-thread watchdog's scenario) |
 | `bootstack` | the boot thread's stack painted early and its deepest use reported at the run's end (`qemu: ending the run (...); boot stack N bytes deep (deepest K KiB of 64 KiB)`: `boot::stack`) |
-| `hangtest` | CPU 1 spins with interrupts off for 9 s, 3 s after its timer starts, and the boot's end waits for it to go on (the hang watchdog's scenarios, `watchdog` and `arm_watchdog`) |
+| `hangtest` | CPU 1 spins with interrupts off (serving TLB flush requests, as a CPU spinning for a lock does), 3 s of its own ticks after its timer starts, until the watchdog has reported it (its backtrace printed), and the boot's end waits for it to go on (the hang watchdog's scenarios, `watchdog` and `arm_watchdog`) |
 | `checkuser` | every return to user mode checks that the CPU is set up for the thread (its kernel stack, CR3, user GS base; no other CPU running it) and panics if not |
 | `tlbparanoid` | every change to a user address space flushes every CPU's whole TLB and every context switch reloads CR3 (tells TLB bugs from others) |
 | `nomigrate` | a thread that runs user code stays on the CPU it first ran on (tells migration bugs from others) |
@@ -646,6 +2301,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `calwrong`, `calstall` | clock-calibration tests: the first calibration of the cycle counter 20x low (the RTC check must catch it; also on aarch64, `arm_clock`), or the boot CPU stalled inside the calibration (x86-64; scenarios `clockcal_*`; "Interrupts and time") |
 | `failpoint=<point>:<mode>:<n>[,...]` | fault injection while the `start=`/`run=` programs run (debug builds; "Fault injection"). Points `heap`, `frame`, `disk_io`, `net_tx`, `pageout`; modes `every:<n>` (the n-th, 2n-th, ... occurrence fails), `nth:<n>` (only the n-th), `random:<per-mille>` (from `failseed=`). Example: `failpoint=heap:every:97,net_tx:random:50` |
 | `failpoint=disk_io:delay:<ms>` | added latency: each disk request waits that long first, nothing fails (debug builds; R7) |
+| `failpoint=unix_wait:spin:<ms>` | a widened window: each AF_UNIX wait that would block spins that long (1-1000) before its `prepare` and again after it, interrupts on, nothing fails (debug builds; `onecpu_lx_unix_wait`) |
 | `failseed=<n>` | seed of the `random` failpoints (default 0): the same seed fails the same occurrences |
 | `failtrace` | log each injected failure with a backtrace (`cargo xtask symbolize` resolves it) |
 | `clock=<items>` | clock control while the programs run (debug builds; "Clock control"): `control` (the test-only GalaClockControl call is allowed), `freeze`, `rate:<n>[/<d>]`, `advance:<seconds>`, `system:<UNIX seconds>` (the system time when the programs start). Example: `clock=control,freeze,system:2147483648` |
@@ -879,6 +2535,44 @@ of the time, and the HPET still advanced exactly with host time). So:
   test limits therefore count the VM's run time (wall time less its
   vCPU threads' run-queue wait: `xtask/src/vmtime.rs`), not any guest
   clock.
+- It also slows the guest's *ticks*: a starved vCPU takes fewer timer
+  interrupts per second of the clock (TCG drops a periodic one while the
+  last is pending: 25 s of ticks took 26 s of the clock on an idle host
+  and 36 to 72 s next to four busy loops on four host CPUs). Invariant:
+  a test that makes a condition for something that counts ticks holds it
+  for the same ticks, or until the event itself, never for a span of the
+  clock. `spintest` spins until 25 s of ticks have found the boot thread
+  in the kernel (`flight::kernel_ticks`); `hangtest` spins until its
+  watcher's report is whole (CPU 1's NMI backtrace printed,
+  `statedump::traced`), and the boot's end waits for that with no limit
+  of its own. Bounded by the clock, both fell short of the watchdogs'
+  20 s and 5 s on a loaded host and the report the scenario expects
+  never came. A report that never comes ends in xtask's run-time limit,
+  which discounts the host's starvation, with the spinner's count of the
+  ticks so far every 5 or 10 s of the clock in the log. Likewise a test
+  never takes a span of the clock to mean another thread has got
+  somewhere (a new thread can stay unstarted for any time on a starved
+  host, the web's Workers included): it waits for the thread to be seen
+  there. `wait_test` pulses an event only once SystemProcessInformation
+  shows both of its new threads waiting with UserRequest ("Waits"); a
+  20 ms delay there let the pulse miss a thread next to four busy loops.
+  The same holds for iocp_test's worker (posted to once it is seen in
+  NtRemoveIoCompletion, WrQueue), kernel32_sync_test's contenders (seen
+  blocked on the lock), threadpool_test's callbacks that hold until
+  the main thread is seen inside the close or cancel under test, and
+  waitidle_test's children: their windows are waited for until FindWindow
+  finds them, owned by the child (a 5 s limit failed next to a loaded
+  host), and a child that must not be idle yet waits for a named event
+  the parent sets once it sees its own thread Waiting inside
+  WaitForInputIdle. A
+  test's joins and waits for a result have no give-up of their own:
+  they wait in 10 s steps, each printing what has happened so far
+  (hand-offs, entries, the child not yet ended), and a run that never
+  finishes ends at xtask's run-time limit. A timer is checked not to
+  fire early (from the interrupt time read before it is set, with a
+  tick of slack, since Windows counts a relative due time from the last
+  tick), never within a window; a cancel is expected to beat a timer
+  only when it came before the due time (kernel32_misc_test).
 - A machine stopped by QEMU (a whole-machine snapshot's save, WORKFLOW
   "Machine snapshots") stops these clocks with it, and a resumed
   snapshot goes on from the saved values: the kernel sees no jump, and
@@ -989,7 +2683,26 @@ Invariants:
   sleeper after `prepare` (`lx::wait::block`), and a shell preempted
   there, blocked as if in `wait`, slept through its children's SIGCHLD
   for good (`arm_lx_xdesktop`'s sh in `wait`; the selftest
-  `preempted_waiter_runs_on_to_wait`).
+  `preempted_waiter_runs_on_to_wait`), and a Wayland client preempted
+  between `prepare` and the second look of `lx::unix::wait_on`, its
+  answer come before `prepare`, slept with the answer in its socket
+  (`arm_lx_wl_popup`). End to end: `onecpu_lx_unix_wait` (and its twin)
+  widens that window in every AF_UNIX wait
+  (`failpoint=unix_wait:spin:30`, "Fault injection") on one CPU, where
+  the peer runs in the first half and preempts the waiter in the
+  second; unix_test must end (it hangs when preemption blocks).
+  What shows it: each such preemption is a `preempted-wait` flight
+  record (the thread, its wait site's line) and its next run a
+  `wait-resumed` one (waiting again, woken meanwhile, deadline passed);
+  `sched::preempted_waits` counts them (the state dump's `sched: ...
+  slots; preempted between prepare_wait and wait N times`, and after a
+  failpoint summary). The state dump's `sched: thread` line of a
+  `Waiting` thread says where it is in its wait: `in its wait`
+  (`Thread::in_wait`: off its CPU through its own `wait`), `running to
+  its wait` (on its CPU between the halves), or `off its CPU before its
+  wait (nothing runs it on to it)`, the shape this invariant rules
+  out; a ready thread preempted there reads `(preempted in its wait at
+  <site>: queued to run on to it)`.
 
 ## NT personality
 
@@ -1002,11 +2715,15 @@ real ones on Windows.
 **Platform seam** (U1, docs/GALA_UM.md): nt reaches time, threads, user
 entry and user memory only through `nt::platform` (traits `Clock`,
 `Threads`, `UserEntry`, `UserMemory`; implementation `P` =
-`platform::Kernel`, or `hosted::Um` with the `hosted` feature, which runs
-the same NT code in a Linux process). Invariant, checked by xtask's unit
-tests: no file in `nt/` but `platform.rs` names `crate::arch`, `sched`,
-`time` or the frame allocator. New machine needs go into a trait, not
-around it, and every new trait method needs a hosted implementation too.
+`platform::Kernel`, `hosted::Um` with the `hosted` feature, which runs
+the same NT code in a Linux process, or `web::Web` with the `web`
+feature, in a web page: "The web platform"). Invariant, checked by
+xtask's unit tests: no file in `nt/` but `platform.rs` names
+`crate::arch`, `sched`, `time` or the frame allocator. New machine needs
+go into a trait, not around it, and every new trait method needs a
+hosted and a web implementation too (or a default). The cfg aliases
+name the platforms: `metal` (the kernel), `host_std` (gala-um or web,
+on the standard library; `crate::host` is the one in use).
 `net::tcp` also uses `nt::platform` for its thread and clock.
 `Threads::interrupt(id)` makes a thread in user mode pass through the
 user-return hook soon (suspension, termination); the kernel's tick
@@ -1323,7 +3040,10 @@ current process, -2 = current thread.
   bytes, then SYSTEM_THREAD_INFORMATION entries of 0x50, then the image
   name; CreateTime, ImageName, UniqueProcessId,
   InheritedFromUniqueProcessId, HandleCount; base priority 8; threads
-  show as waiting; a thread's ContextSwitches is
+  in a dispatcher wait or delay show Waiting (5) with that wait's
+  KWAIT_REASON ("Waits"), any other Running (2) with reason 0 (gala
+  does not tell a ready thread from a running one); a
+  thread's ContextSwitches is
   `sched::context_switches`, 0 in gala-um where the host schedules). A
   short buffer gets STATUS_INFO_LENGTH_MISMATCH and the size needed.
 - **Toolhelp** (kernel32 `toolhelp.rs`) is built on it as on Windows:
@@ -1493,7 +3213,19 @@ holds the user's registers.
 not resolve becomes an NTSTATUS: #DE INTEGER_DIVIDE_BY_ZERO, #BP
 BREAKPOINT (with the int3's own address), #UD ILLEGAL_INSTRUCTION, #PF
 ACCESS_VIOLATION with information (0 read / 1 write / 8 execute,
-address), #GP PRIVILEGED_INSTRUCTION; guard pages raise their own codes
+address), #GP PRIVILEGED_INSTRUCTION, #MF the STATUS_FLOAT_* of the
+first unmasked x87 exception pending (from the live status and control
+words; "x86 programs on ARM64", x87), #XM (an SSE exception unmasked in
+MXCSR, `TrapKind::SimdFloatingPoint`) from MXCSR's flags and masks: in
+64-bit code the STATUS_FLOAT_* of the first unmasked exception flagged,
+in x87's order, in 32-bit code STATUS_FLOAT_MULTIPLE_TRAPS (invalid
+operation, denormal operand, divide by zero) or ..._FAULTS (overflow,
+underflow, inexact), each with parameters 0 and MXCSR, as Windows
+reports them (Wine's test_simd_exceptions, run on Windows; `xm_test`,
+`x87_test`; the denormal operand's class is the SDM's, unmeasured). The
+x86-64 kernel, gala-um (the signal frame's MXCSR), the interpreter and
+the JIT (which leave #XM to the interpreter) reach it through the same
+vector; guard pages raise their own codes
 ("Guard pages and stacks"). If the process's ntdll exports
 KiUserExceptionDispatcher, the kernel pushes the frame described in
 "x87/SSE/AVX state" (CONTEXT at a new aligned rsp, EXCEPTION_RECORD at
@@ -2232,6 +3964,28 @@ checks, so WaitAll sees a consistent state.
   Windows.
 - Timeouts: NT timeouts (negative = relative 100 ns, positive = absolute
   system time, 0 = poll) become tick deadlines rounded up.
+- A thread in a wait shows its KWAIT_REASON (`wait::WaitReason`:
+  UserRequest for NtWaitForSingleObject/MultipleObjects and for
+  NtDelayExecution, as Windows 11 shows a sleep, WrKeyedEvent, WrQueue
+  for NtRemoveIoCompletion, Executive for the kernel's own) in
+  SystemProcessInformation, set once it is registered on every object
+  and cleared under the lock before it unregisters, so a thread seen
+  waiting with UserRequest is one a signal from then on releases, as on
+  Windows, where the state changes as the thread enters the wait. That
+  is how a test knows a new thread has reached its wait (`wait_test`'s
+  pulse rounds), which no span of the clock says: a starved machine can
+  leave a new thread unstarted for any time ("What a guest's clock
+  follows"). ThreadState is the scheduler's (`sched::nt_thread_state`:
+  Running 2, Ready 1, Waiting 5, Terminated 4); a thread the scheduler
+  has waiting outside an NT wait shows Executive (0), so it is never
+  taken for one a signal reaches, and a thread in no wait keeps
+  UserRequest, the last wait's reason Windows 11 shows for a running
+  thread (`sysinfo::wait_reason`). So a test that cannot name the reason
+  Windows gives a wait still sees the thread in it: `waitidle_test`
+  lets its child go once its own thread is Waiting inside
+  WaitForInputIdle. Limit: gala's condition-variable, SRW and
+  WaitOnAddress waits show WrKeyedEvent where Windows shows
+  WrAlertByThreadId.
 - A pulse (NtPulseEvent) releases the waiters waiting at that moment and
   leaves the event unsignaled: all of them for a notification event, the
   one that has waited longest for a synchronization event (whose signal a
@@ -3898,6 +5652,12 @@ reads like a gap in the DLL and not a gap in the list.
   (`loader_test` over `testdll`'s gap at ordinal 2 and `testdll_gap`,
   which imports it). The kernel's PE parser (`nt/pe.rs` `find_export`)
   keeps the same rule, and bounds the ordinal by NumberOfFunctions.
+  A name is found by binary search of the export name pointer table,
+  which the PE format orders lexically for that ("to allow binary
+  searches"; Wine's loader searches it so too): a DLL whose names are
+  out of order finds some of them missing. A walk of every name was
+  most of an import's cost (870 names in kernel32), and most of an x64
+  process's start on ARM64 in `x64jit=diff`.
 - **Module table**: `LdrLoadDll`/`LdrGetProcedureAddress`/
   `LdrGetDllHandle`/`LdrUnloadDll`, 256 modules with up to 64
   dependencies each, with reference counts; a DLL not found, a full table
@@ -4255,7 +6015,13 @@ ntdll imports.
     wait (closed at once, the wait failed with ERROR_INVALID_HANDLE and
     stopped all the thread's waits, among them Crashpad's on the
     browser, which then kept the browser's process: `threadpool_test`
-    changes one wait 2000 times while another must still fire).
+    changes one wait 2000 times while another must still fire). A
+    SetThreadpoolWait that retires a duplicate the wait thread is
+    waiting on returns once that thread has left the wait (its pass
+    count, a condition variable under the waits' lock), as Windows's
+    change is done when the call returns: a release straight after
+    `SetThreadpoolWait(wait, NULL)` is not consumed by the old wait
+    (`threadpool_test`'s "NULL handle" check).
   - I/O: CreateThreadpoolIo binds the handle to the pool's port with the
     object as key; a completion runs the callback with the OVERLAPPED,
     the Win32 error of its status and the byte count, if a
@@ -6468,8 +8234,10 @@ webservices' reader refuse, in the same words.
   (4), a processing instruction (7) or an end tag (15) -- with its
   depth, line and position, whether the element is empty, and its
   qualified name, prefix, local name, namespace URI and value. Windows'
-  own answers, asserted node by node (`xmllite_test`, 659 checks, the
-  same transcript on Windows 11 and under gala): an empty element is
+  own answers, asserted node by node (`xmllite_test`, 863 checks under
+  gala and 862 on Windows 11 -- the one difference is the DtdProcessing
+  row below, where each system is checked against what it then does --
+  and the same transcript on both): an empty element is
   ONE node with IsEmptyElement set and no end tag; a start tag's depth
   is its element's and an end tag's is its content's, one more; a node's
   position is the column of its first character past the markup that
@@ -6482,7 +8250,13 @@ webservices' reader refuse, in the same words.
 - **Attributes**: MoveToFirstAttribute, MoveToNextAttribute,
   MoveToAttributeByName (local name and namespace URI; no namespace
   asked for means the attributes in none) and MoveToElement, with the
-  getters answering for the attribute the reader has moved to. A
+  getters answering for the attribute the reader has moved to. Each
+  attribute has a line and a position of its own, which are not the
+  element's: a start tag may be written over as many lines as it has
+  attributes, and the position is the column the attribute's *name*
+  starts at (`gala_xml`'s `Attr` keeps both, and the XML declaration's
+  pseudo-attributes are placed from where the scan says its data
+  starts). An attribute is also one deeper than its element. A
   fragment is read when ConformanceLevel is set to Fragment before
   SetInput (`gala_xml`'s `allow_fragment`): any number of root
   elements, every other rule unchanged.
@@ -6503,19 +8277,53 @@ webservices' reader refuse, in the same words.
   hands out no node made of text that is not well formed. The test
   carries both counts (`Bad::win`) rather than smoothing the
   difference over.
-- **Limits**, each recorded when a program meets it: ReadValueChunk and
-  GetBaseUri are not implemented, a DTD is never parsed (DtdProcessing
-  stays Prohibit, XmlLite's own default), the attribute getters answer
-  with the position of the element's node since the scan keeps none per
-  attribute, and the writer (`CreateXmlWriter`) ends the process
+- **A value a few units at a time**: ReadValueChunk writes up to the
+  room it is given from where the last chunk stopped, says how many
+  UTF-16 units it wrote, and answers S_FALSE having written nothing
+  once the value is exhausted -- and for a node with no value, a reader
+  with no input, one past the end and one that refused its document.
+  Room for nothing is S_OK and moves nothing; a surrogate pair is one
+  character and is never split, so a call with room for only its first
+  half writes neither. GetValue answers with what is left of the value
+  from that point and hands it out whole: it does not move the point --
+  a second GetValue answers the same again -- but every later
+  ReadValueChunk answers S_FALSE, the two being alternative ways of
+  reading one value rather than two readers of it. Moving to an
+  attribute, back to the element or on to the next node starts the
+  value over. All of it measured; a NULL buffer with room asked for is
+  gala's own answer (E_INVALIDARG, where Windows faults).
+- **GetBaseUri** is S_OK with an empty string of length 0, which is
+  what Windows answers for a reader whose input is a stream -- the only
+  kind of input gala's reader is given, so there is never a URI to
+  resolve against. An empty string rather than a refusal because a
+  caller reads the pointer it was handed, and a method that answered
+  E_NOTIMPL and left that pointer alone would be read through.
+- **Limits**, each recorded when a program meets it: a DTD is not
+  parsed, so DtdProcessing stays Prohibit (XmlLite's own default) and a
+  program that asks for Parse is refused and recorded
+  (`IXmlReader::SetProperty(DtdProcessing Parse)`) rather than being
+  handed a reader that says it parses declarations and does not. A
+  parsed one is a DocumentType node, entities expanded in content and
+  the attributes an ATTLIST gives their values (IsDefault true), all
+  measured on Windows and none of it in `gala_xml`'s scanner; a value
+  that is neither of XmlReaderDtdProcessing's two is E_INVALIDARG, as
+  on Windows. The writer (`CreateXmlWriter`) ends the process
   (`gala_stubs`) so the ledger names it when something wants one.
+- **Observed through**: every slot of `IXmlReader`'s vtable is wrapped
+  by a generated wrapper (`cargo xtask gen-trace`, OBSERVABILITY "Call
+  tracing"), so each method leaves a `reached` row the first time a
+  program calls it and reports every call after that to a trace armed
+  with `trace_from=xmllite.dll!IXmlReader::<Method>`. The names are the
+  ledger's own, so a value is read off a row; a slot no `// gen-trace`
+  directive explains fails the generator, so a method added to the
+  vtable cannot be left unobserved.
 
 ### RPC: rpcrt4
 
 The RPC runtime for local RPC (`user/rpcrt4`, `rpc_test`): string
 bindings and binding handles, servers and clients over ncalrpc and
 ncacn_np on the local machine, and the NDR engine's interpreter for
-MIDL's -Oif/-Oicf stubs (NdrClientCall2, NdrServerCall2), x64. What
+MIDL's -Oif/-Oicf stubs (NdrClientCall2, NdrServerCall2), x64 and ARM64. What
 Office's Click-to-Run client and its App-V pieces import (an RPC server
 of their own, clients of it) is the yardstick.
 
@@ -6610,13 +8418,24 @@ of their own, clients of it) is the yardstick.
   to (recorded). NdrClientCall2 is an assembly entry
   that spills the variadic arguments and raises the returned status
   itself (RpcRaiseException), so no Rust frame is unwound; a float
-  argument comes as a double. The server allocates [in] referents and
+  argument comes as a double (a variadic call's promotion; ARM64's
+  variadic floating-point arguments are in x2-x7 and on the stack, as
+  its integers are), and the return value's bytes are
+  CLIENT_CALL_RETURN's (x0, rax). The server allocates [in] referents and
   [out] slots with the stub's allocator and frees them, and what the
-  routine allocated for [out] data, after the reply. Not done
-  (recorded, RPC_X_BAD_STUB_DATA): object procedures, pipes, async,
+  routine allocated for [out] data, after the reply. The server
+  routine's call (`guard.rs`, `guard_arm64.rs`) places each 8-byte
+  stack slot by its parameter's type (`ndr::arg_kinds`): x64 by
+  position (the first four in rcx..r9 and xmm0-3 alike); ARM64 as
+  AAPCS64, integers in x0-x7 and floats and doubles in v0-v7 counted
+  apart, the rest on the stack in parameter order; a float or double
+  result is taken from xmm0 / d0 (`rpc_test`'s Mix and Half). A
+  structure by value is refused before the call (`NDR(server:
+  structure by value)`): ARM64 would pass an HFA in v registers. Not
+  done (recorded, RPC_X_BAD_STUB_DATA): object procedures, pipes, async,
   user_marshal, interface pointers, unions, conformant structures,
-  transmit_as/represent_as, expression callbacks, comm/fault status
-  parameters, the x86 build.
+  structures by value on the server, transmit_as/represent_as,
+  expression callbacks, comm/fault status parameters, the x86 build.
 
 ### Other DLLs and programs
 
@@ -13594,9 +15413,17 @@ under their own names: `testdll32.dll`).
   which 64-bit programs pass too): the kernel resolves key paths,
   including opens relative to a handle, where a user-mode rewrite of
   names would not see the full path ("Registry", "The 32-bit view").
-- **Answers**: IsWow64GuestMachineSupported: x86 only; IsWow64Process
+- **Answers**: which guests the machine runs is one table in kernel32
+  (`machine_attributes`, keyed by KUSER_SHARED_DATA's native machine):
+  IsWow64GuestMachineSupported: x86 only, on x64 and on ARM64 (x64 code
+  on ARM64 is emulated in its own process, no WOW64 guest);
+  GetMachineTypeAttributes (MACHINE_ATTRIBUTES): the native machine
+  UserEnabled | KernelEnabled, x86 UserEnabled | Wow64Container, x64 on
+  ARM64 UserEnabled, any other 0 (`win32_misc_test`'s `wow64`, its x64
+  build also as `arm_x64_win32_misc_test`); IsWow64Process
   and IsWow64Process2 (I386 for a WOW64 process, UNKNOWN for a native
-  one, AMD64 native) from ProcessWow64Information;
+  or an x64-on-ARM64 one, the native machine KUSER's: AMD64, or ARM64
+  on the aarch64 kernel) from ProcessWow64Information;
   GetSystemWow64Directory(W/A): `<Windows>\SysWOW64`; the 32-bit
   environment ("A 32-bit process"). The 32-bit kernel32's:
   GetSystemInfo reports PROCESSOR_ARCHITECTURE_INTEL (PROCESSOR_INTEL_PENTIUM)
@@ -16645,8 +18472,10 @@ runs, Windows and Linux together. Code: `kernel/src/nt/tasks.rs` (the
 query; host tests there), `user/taskmgr` (gala's `taskmgr.exe`: the
 library is the model, host-tested with `cargo test -p taskmgr`;
 `main.rs` the window), `nt::desktop` (Ctrl+Shift+Esc, the taskbar's
-context menu, the start menu's tile). Test: `taskmgr_test`, scenario
-`taskmgr` (screen check `TASKMGR_SCREEN`).
+context menu, the start menu's tile), `kernel/src/sched/stats.rs` (the
+scheduling statistics). Tests: `taskmgr_test`, scenario `taskmgr`
+(screen check `TASKMGR_SCREEN`); `taskstats_test`, scenario `taskstats`
+(`TASKSTATS_SCREEN`) for the statistics and Copy.
 
 ### The data (step 1)
 
@@ -16871,6 +18700,106 @@ context menu, the start menu's tile). Test: `taskmgr_test`, scenario
   is decided for Windows windows only (below); the Users, Services, Startup and App history pages are not
   there; End task waits for a distribution's end on the window's
   thread (up to `lx::distro`'s 10 s).
+
+### Statistics and Copy (step 5)
+
+Code: `kernel/src/sched/stats.rs` (the primitive and the wait classes,
+host tests there), `kernel/src/sched/mod.rs` (where they are counted),
+`kernel/src/nt/tasks.rs` (GalaTasks op 4 and its layout), `user/taskmgr`
+(`Stats`, `StatRow`, `copy_text`; the Statistics view in `main.rs`),
+`user/gala` (`gala stats`, `--copy`). Test: `taskstats_test`, scenario
+`taskstats` (screen check `TASKSTATS_SCREEN`).
+
+- **What is counted, and where.** Three spans per thread, each in its
+  own histogram, from the places the scheduler already passes through:
+  **latency** (`make_ready` to `took_cpu`: runnable until a processor
+  took it), **slice** (`switch_away` when another thread is picked: how
+  long it ran), and **blocked** (`began_wait` to `became_ready`: how
+  long it waited). Beside them a count of context switches and, per
+  wait class, the nanoseconds blocked in it. The counters live in
+  `sched::stats::Counters` on `Thread`, under the scheduler's lock
+  where the fields they are made of already are, and nothing in them
+  allocates or divides: an `add` is a bucket index and two increments.
+- **The histogram** (`sched::stats::Hist`) is 47 fixed buckets of
+  nanoseconds: bucket 0 everything under a microsecond, bucket 1 the
+  microsecond itself, then two buckets an octave (`2 * e + half`) up to
+  2^23 us (8.4 s), and one bucket for everything above. A bucket is
+  therefore at most a quarter above the values in it from a microsecond
+  up, which is the resolution the view's percentiles have. A percentile
+  reads the **top** of the bucket its rank falls in, so a reading never
+  understates a span -- a p99 of "2 ms" means at most 2 ms, never "it
+  was 2 ms on average". The scheme is the one OpenTelemetry's
+  exponential histograms use (ROADMAP OT), so the export is a
+  relabelling and not another counter.
+- **Cumulative, differenced by the reader.** The kernel keeps totals
+  and never windows them: op 4 hands over each thread's counts as they
+  stand, and the reader subtracts an older sample. A window of 1, 10 or
+  60 s therefore costs the kernel nothing, needs no decay logic and no
+  epoch, and any reader may choose its own window; the cost is the
+  payload (800 bytes a thread) and 576 bytes resident per thread.
+- **Where a thread waits** (`sched::stats::WaitClass`: None, Event,
+  Timer, Pipe, Socket, Disk, Lock, Input, Process, Other) is gala's own
+  account of itself, not an ABI. Windows' own answer is no use for it:
+  SYSTEM_THREAD_INFORMATION's WaitReason reads `UserRequest` (6) for a
+  thread blocked on an event and for one in a sleep alike, and keeps
+  the last wait's value while the thread runs (measured on a Windows 11
+  machine, build 26200). gala's class comes from the object the wait
+  names where the waiter knows it -- `nt::wait` maps the waited-on
+  `ObjectBody`, so a pipe handle is Pipe and a socket Socket -- and
+  otherwise from the module the wait was prepared in, which
+  `WaitClass::of_site` reads off the `#[track_caller]` wait site. The
+  site's own class wins over a class the waiter named, so a class left
+  by a wait that then did not block cannot be read as a later wait's.
+  Beside the class the view shows the site itself, `file:line` from
+  `src/` on (`tasks::site_tail`), which names the code without naming
+  anybody's build directory.
+- **The record** (op 4, the table in `nt/tasks.rs`): a header with the
+  layout's version, the record size, the processors, the monotonic time
+  the sample was taken at, and the bucket and class counts, so a
+  reader built against another kernel refuses the answer instead of
+  misreading it; then a record per thread with its scheduler id, its
+  process and thread ids (0 for a thread of the kernel's own), CPU
+  nanoseconds, how long it has been waiting now, switches, wait class,
+  wait line, flags (Linux, idle), three texts (name, state, wait file),
+  the three histograms and the per-class blocked nanoseconds. The
+  gatherer counts the threads under the scheduler's lock, reserves
+  outside it, fills under it without allocating, and resolves pids and
+  personality afterwards; threads made in between are counted and
+  logged (`left out N made while listing`) rather than silently
+  dropped.
+- **The view** (Statistics, the fourth navigation entry) is the rows
+  the window gives: CPU share, switches a second, p50/p95/p99 of
+  latency and blocked time, the slice's p50, the wait class, how long
+  the thread has been waiting now, and the wait site -- a waiting
+  thread's last three cells in the wait colour, so a stuck list reads
+  at a glance. Any column sorts it and the search box filters it by
+  what it shows. A processor's idle thread is listed, because where the
+  machine's time went is part of the answer, but always last: a
+  "busiest threads" list an idle processor heads would answer the wrong
+  question. Under the list, the window's blocked time by wait class
+  with each class's share as a bar and how many of the threads shown
+  are waiting in it now -- the half that makes a hang legible, since a
+  program that stops with its time in Pipe and three threads waiting
+  there is a different fault from one whose time is in Lock.
+- **The windows tumble.** `taskmgr::Stats` keeps one reference sample
+  per window and replaces it once it is older than the window, so the
+  span a window actually covers runs from the window's length down to
+  one refresh. The view and the Copy text both say the span they are
+  over ("over 9.4 s"), so a number is never read against a window it
+  did not cover. Sliding windows would need a sample per second per
+  thread; ROADMAP TM keeps them for later.
+- **Copy** (the button left of End task, or Ctrl+C) puts what the view
+  shows on the clipboard as CF_UNICODETEXT: the view's name, the gala
+  build, the uptime the sample was taken at, the window, the sort, the
+  filter, how many rows, then the rows as a Markdown table whose header
+  carries each column's unit (a span carries its own in the cell), and
+  in Statistics the waits as a second table. With a selection it is
+  that row alone, and the text says so. A pipe in a cell becomes `/`,
+  so a command line cannot break the table. The time is the monotonic
+  uptime and not a wall clock: two views are told apart by it without
+  any of the machine's own time leaving with the text. `gala ps --copy`
+  and `gala stats --copy` print the same text, which is how a view
+  reaches an agent on a machine with no screen.
 
 ## The file explorer
 
@@ -18346,6 +20275,7 @@ the caller then fails as it would for real.
 | `disk_io` | `disk::request` (each virtio-blk request) | `DiskError::Device` (or a delay: `delay` mode) |
 | `net_tx` | the transmit tokens of virtio-net and the loopback device | the packet is dropped (TCP retransmits) |
 | `pageout` | each write of a batch of pages to the page file (`nt::pagefile`) | the write fails as the disk's would: the batch stays in memory, its slots free again (`pagefile_fail`) |
+| `unix_wait` | each AF_UNIX wait that would block (`lx::unix::wait_on`) | nothing fails: `spin` mode only, `failpoint::spin_ms` |
 
 - **Syntax**: kernel command line `failpoint=<point>:<mode>:<n>[,...]`,
   `failseed=<n>`, `failtrace`; gala-um takes `um --failpoint=...
@@ -18356,7 +20286,14 @@ the caller then fails as it would for real.
   occurrences repeats; threads on several CPUs may reorder them), and
   `delay:<ms>` (`disk_io` only, at most 10000: nothing fails, each
   request first waits `ms` of real time; scenario
-  `failpoint_disk_delay`, persist_test on a slow disk). The NIC's
+  `failpoint_disk_delay`, persist_test on a slow disk), and `spin:<ms>`
+  (`unix_wait` only, 1 to 1000: nothing fails, each wait spins `ms` of
+  real time before `prepare` and again after it, interrupts on, so a
+  peer's change lands while the waiter runs and the timer preempts it
+  between the halves of its wait; `onecpu_lx_unix_wait`, "Threads and
+  scheduling"; the summary reads `unix_wait N checked, N spun <ms> ms
+  around prepare`, then `sched: preempted between prepare_wait and
+  wait: M times` when M is not 0). The NIC's
   transmit path holds the stack's lock, so `net_tx` has no delay mode;
   its faults are drops and `netreset=`.
 - **Armed only while programs run**: the kernel arms the rules before
@@ -18366,7 +20303,7 @@ the caller then fails as it would for real.
   its program. The boot itself (which may stop on an allocation failure:
   the frame bitmap, the scheduler) is not hit.
 - **Cost**: compiled in for debug builds and gala-um (`COMPILED_IN` is
-  `cfg!(any(debug_assertions, feature = "hosted"))`); in release builds
+  `cfg!(any(debug_assertions, host_std))`); in release builds
   `hit` is a constant `false` that folds away (no test hook in a release
   allocator). Compiled in but not armed, a check is one relaxed load of
   a bit mask. Counters are atomics; nothing allocates (`failtrace`
@@ -18392,7 +20329,8 @@ the caller then fails as it would for real.
   `failpoint_random` run hello, file_test, kernel32_test and
   process_test with failures injected; `failpoint_disk` runs
   persist_test with every other disk request failing; each requires a
-  clean end (boot ok, every address space freed).
+  clean end (boot ok, every address space freed). `onecpu_lx_unix_wait`
+  and its twin run unix_test with every AF_UNIX wait widened (above).
 - **Invariant**: an operation that cannot fail on Windows (ending one's
   own process, completing an I/O request that has finished) must not
   allocate on its way, or must allocate beforehand (ROADMAP R2 lists

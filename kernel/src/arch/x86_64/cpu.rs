@@ -150,9 +150,11 @@ pub fn rdtsc() -> u64 {
 }
 
 /// Enables the x87/SSE/AVX state for code that uses it (user mode; the
-/// kernel is soft-float): CR0.EM off, CR0.MP on, CR4.OSFXSR and
-/// CR4.OSXMMEXCPT on, then XSAVE (CR4.OSXSAVE, XCR0: `xstate`). Every
-/// CPU runs this in its own setup path (after a kernel handover too).
+/// kernel is soft-float): CR0.EM off, CR0.MP on, CR0.NE on (an unmasked
+/// x87 exception is #MF, as on Windows, not the legacy FERR# line),
+/// CR4.OSFXSR and CR4.OSXMMEXCPT on, then XSAVE (CR4.OSXSAVE, XCR0:
+/// `xstate`). Every CPU runs this in its own setup path (after a kernel
+/// handover too).
 pub fn enable_sse() {
     // SAFETY: these control bits only affect how SSE/x87 instructions
     // behave; the kernel itself executes none outside the state saves and
@@ -160,7 +162,7 @@ pub fn enable_sse() {
     unsafe {
         let mut cr0: u64;
         asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
-        cr0 = (cr0 & !(1 << 2)) | (1 << 1);
+        cr0 = (cr0 & !(1 << 2)) | (1 << 1) | (1 << 5);
         asm!("mov cr0, {}", in(reg) cr0, options(nostack, preserves_flags));
         let cr4 = read_cr4() | (1 << 9) | (1 << 10);
         asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));

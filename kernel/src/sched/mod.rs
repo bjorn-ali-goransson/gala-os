@@ -14,6 +14,7 @@
 //! preempted must be an `IrqMutex`. The timer interrupt can then only
 //! preempt code that holds no locks.
 
+pub mod stats;
 #[allow(unsafe_code)]
 mod switch;
 mod table;
@@ -34,18 +35,26 @@ use crate::personality::Personality;
 use crate::sync::IrqMutex;
 use crate::time;
 
+pub use stats::{Hist, ThreadStats, WaitClass};
+
 /// Timer ticks a thread may run before it is preempted.
 const QUANTUM_TICKS: u32 = 10;
 
-/// A thread's id: its slot in the scheduler's table (`index`, low 32
-/// bits) and that slot's generation (high bits), so that an id is never
-/// the id of a later thread in the same slot (`table`).
+/// A thread's id: its slot in the scheduler's table (`index`, the low
+/// `INDEX_BITS` bits) and that slot's generation (the bits above), so
+/// that an id is never the id of a later thread in the same slot
+/// (`table`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ThreadId(usize);
 
+/// Bits of a `ThreadId` that are its slot: 32 with 64-bit addresses; 24
+/// in WebAssembly's 32-bit ones (whose platform numbers its threads
+/// densely from 1, generation 0: kernel/src/web/threads.rs).
+const INDEX_BITS: u32 = if usize::BITS >= 64 { 32 } else { 24 };
+
 impl ThreadId {
     fn new(index: usize, generation: u32) -> Self {
-        Self((generation as usize) << 32 | index)
+        Self(((generation as usize) << INDEX_BITS) | index)
     }
 
     /// The whole id (unique while the thread's record exists; for atomics,
@@ -63,11 +72,11 @@ impl ThreadId {
     /// indexed by thread; two threads that ever lived may share one, so
     /// such a table checks the whole id.
     pub fn index(self) -> usize {
-        self.0 & 0xffff_ffff
+        self.0 & ((1 << INDEX_BITS) - 1)
     }
 
     fn generation(self) -> u32 {
-        (self.0 >> 32) as u32
+        (self.0 >> INDEX_BITS) as u32
     }
 }
 
@@ -129,6 +138,16 @@ struct Thread {
     /// thread, and is `Waiting` again when it does (`schedule`), unless a
     /// `wake` came meanwhile (`None` again).
     preempted_wait: Option<State>,
+    /// Preempted while `Waiting` (`switch_away`): its next run resumes the
+    /// wait (`resume_wait`, which records how it stands).
+    resumes_wait: bool,
+    /// Taken off its CPU while `Waiting` by its own `wait` (a `schedule`
+    /// after `prepare_wait`), until a CPU picks it again. The state dump
+    /// tells by it a thread blocked in its wait from one still running
+    /// toward it; a `Waiting` thread that is neither (off every CPU, not
+    /// in its wait) is what preemption must never make (ARCHITECTURE
+    /// "Threads and scheduling").
+    in_wait: bool,
     /// Some CPU is running on this thread's stack (see the module docs).
     on_cpu: bool,
     /// CPUs this thread may run on.
@@ -143,6 +162,10 @@ struct Thread {
     /// Nanoseconds it ran on a CPU before its current turn (the task
     /// manager's CPU time: `cpu_time_ns`).
     run_ns: u64,
+    /// Its scheduling distributions (`sched::stats`, the task manager's
+    /// Statistics view): written in place, never allocated after the
+    /// thread is made.
+    stats: stats::Counters,
 }
 
 /// Why a `prepare_wait`/`wait` ended.
@@ -259,8 +282,10 @@ impl Scheduler {
     }
 
     /// CPU `cpu`'s span since its last account, at `now`, goes to the
-    /// thread it ran (its CPU time) and to the CPU's busy or idle time.
-    fn account(&mut self, cpu: usize, now: u64) {
+    /// thread it ran (its CPU time) and to the CPU's busy or idle time;
+    /// the span, which is the turn `cpu`'s current thread has just had
+    /// (its run slice, if it gives the CPU up now).
+    fn account(&mut self, cpu: usize, now: u64) -> u64 {
         let c = &mut self.cpus[cpu];
         let span = now.saturating_sub(c.since);
         c.since = now;
@@ -273,6 +298,7 @@ impl Scheduler {
         if let Some(t) = self.threads.get_mut(cur) {
             t.run_ns += span;
         }
+        span
     }
 
     /// The thread running on this CPU.
@@ -281,7 +307,11 @@ impl Scheduler {
     }
 
     fn make_ready(&mut self, id: ThreadId) {
+        let now = time::raw_monotonic_ns();
         let t = self.thread(id);
+        // The wait it was in (if it was in one) is over and counted, and
+        // its wait for a processor starts here (`stats::Counters`).
+        t.stats.became_ready(now);
         t.state = State::Ready;
         if t.is_idle {
             return;
@@ -349,12 +379,15 @@ fn adopted(name: &'static str, is_idle: bool, affinity: u64) -> Result<Thread, S
         wake_reason: WakeReason::Woken,
         wait_site: None,
         preempted_wait: None,
+        resumes_wait: false,
+        in_wait: false,
         on_cpu: true,
         affinity,
         is_idle,
         pending_continue: None,
         switches: 0,
         run_ns: 0,
+        stats: stats::Counters::new(),
     })
 }
 
@@ -466,12 +499,15 @@ fn spawn_inner(
         wake_reason: WakeReason::Woken,
         wait_site: None,
         preempted_wait: None,
+        resumes_wait: false,
+        in_wait: false,
         on_cpu: false,
         affinity: ALL_CPUS,
         is_idle: false,
         pending_continue: None,
         switches: 0,
         run_ns: 0,
+        stats: stats::Counters::new(),
     };
     let thread = try_box(thread)?;
     let added = {
@@ -532,6 +568,17 @@ pub fn user_bases() -> (u64, u64) {
             u.fs_base = live;
         }
         (u.fs_base, u.gs_base)
+    })
+}
+
+/// The current thread's user address space; None for a kernel thread
+/// (the aarch64 kernel's x64 interpreter reaches a program's memory
+/// through it: `arch::aarch64::x64`).
+#[cfg_attr(not(emulates_x64), allow(dead_code))]
+pub fn current_user_space() -> Option<SharedUserSpace> {
+    with(|s| {
+        let id = s.current();
+        s.thread(id).user.as_ref().map(|u| u.space.clone())
     })
 }
 
@@ -765,20 +812,40 @@ fn switch_away(preempt: bool) {
         let s = guard.as_mut().expect("scheduler not initialized");
         let here = me();
         let cur = s.cpus[here].current;
-        s.account(here, time::raw_monotonic_ns());
+        let now = time::raw_monotonic_ns();
+        let slice = s.account(here, now);
         let state = s.thread(cur).state;
         if state == State::Running {
             s.make_ready(cur);
         } else if preempt && matches!(state, State::Waiting { .. }) {
             s.make_ready(cur);
-            s.thread(cur).preempted_wait = Some(state);
+            let t = s.thread(cur);
+            t.preempted_wait = Some(state);
+            t.resumes_wait = true;
+            PREEMPTED_WAITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let line = t.wait_site.map_or(0, |at| u64::from(at.line()));
+            crate::flight::record(crate::flight::Kind::PreemptedWait, cur.as_usize() as u64, line);
         } else {
             // It blocks (waits, sleeps, ends): the watchdog counts afresh
-            // when it runs again.
+            // when it runs again. What it is blocked on is what the
+            // waiter named (`wait_as`), else what its wait site says
+            // (`stats::WaitClass::of_site`).
             crate::flight::blocked(cur.as_usize());
+            if !preempt && matches!(state, State::Waiting { .. }) {
+                s.thread(cur).in_wait = true;
+            }
+            let t = s.thread(cur);
+            let fallback = wait_fallback(&t.state, t.wait_site);
+            t.stats.began_wait(now, fallback);
         }
         let next = s.pick(here).or(s.cpus[here].idle).unwrap_or(cur);
+        if next != cur {
+            // The turn that has just ended is `cur`'s run slice.
+            s.thread(cur).stats.slice.add(slice);
+        }
+        s.thread(next).stats.took_cpu(now);
         s.thread(next).state = State::Running;
+        s.thread(next).in_wait = false;
         if NO_MIGRATE.load(core::sync::atomic::Ordering::Relaxed) {
             let n = s.thread(next);
             if n.user.is_some() && n.affinity == ALL_CPUS {
@@ -838,21 +905,45 @@ fn switch_away(preempt: bool) {
     }
 }
 
+/// Times the timer preempted a thread between `prepare_wait` and `wait`
+/// (`switch_away`).
+static PREEMPTED_WAITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// How many times the timer has preempted a thread between `prepare_wait`
+/// and `wait` since boot (each queued to run on to its wait): logged
+/// beside a failpoint summary (`unix_wait`'s window) and in the state
+/// dump.
+pub fn preempted_waits() -> u64 {
+    PREEMPTED_WAITS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// A thread preempted while `Waiting` runs again: it is `Waiting` again
 /// (it has not called `wait` yet), unless it was woken meanwhile or its
-/// deadline has passed. Interrupts are off (`switch_away`).
+/// deadline has passed (a `wait-resumed` flight record says which).
+/// Interrupts are off (`switch_away`).
 fn resume_wait() {
     with(|s| {
         let id = s.current();
         let t = s.thread(id);
-        let Some(state) = t.preempted_wait.take() else { return };
-        t.state = state;
-        if let State::Waiting { until_tick: Some(d) } = state
-            && d <= time::ticks()
-        {
-            t.wake_reason = WakeReason::TimedOut;
-            s.make_ready(id);
+        if !core::mem::take(&mut t.resumes_wait) {
+            return;
         }
+        let outcome = match t.preempted_wait.take() {
+            None => crate::flight::RESUMED_WOKEN,
+            Some(state) => {
+                t.state = state;
+                if let State::Waiting { until_tick: Some(d) } = state
+                    && d <= time::ticks()
+                {
+                    t.wake_reason = WakeReason::TimedOut;
+                    s.make_ready(id);
+                    crate::flight::RESUMED_TIMED_OUT
+                } else {
+                    crate::flight::RESUMED_WAITING
+                }
+            }
+        };
+        crate::flight::record(crate::flight::Kind::WaitResumed, id.as_usize() as u64, outcome);
     });
 }
 
@@ -1152,17 +1243,23 @@ pub fn user_wait(id: ThreadId) -> (UserWait, Option<XState>) {
 /// Logs every thread's scheduling state (for hangs; see `nt::thread::dump`).
 pub fn dump() {
     let now = time::ticks();
+    let raw = time::raw_monotonic_ns();
     with(|s| {
         let (live, slots) = (s.threads.len(), s.threads.slots());
-        info!("sched: {live} threads (dead ones not reaped yet among them) in {slots} slots");
+        info!(
+            "sched: {live} threads (dead ones not reaped yet among them) in {slots} slots; \
+             preempted between prepare_wait and wait {} times",
+            preempted_waits()
+        );
         for (id, t) in s.threads.iter() {
             info!(
-                "sched: thread {} ({}) {:?}{} affinity {:#x} (now tick {now})",
+                "sched: thread {} ({}) {:?}{} affinity {:#x}{} (now tick {now})",
                 ThreadIdNumber(id),
                 t.name,
                 t.state,
-                WaitSite(&t.state, t.wait_site),
-                t.affinity
+                WaitSite(t),
+                t.affinity,
+                Waiting(&t.stats, raw)
             );
         }
     });
@@ -1201,15 +1298,67 @@ impl fmt::Display for ThreadIdNumber {
     }
 }
 
-/// ` at <file:line>` for a waiting thread whose wait site is known.
-struct WaitSite<'a>(&'a State, Option<&'static Location<'static>>);
+/// Where a waiting thread's wait began and how far it is in it: ` at
+/// <file:line>, in its wait` (blocked in `wait`), `, running to its wait`
+/// (on its CPU between `prepare_wait` and `wait`), `, off its CPU before
+/// its wait` (nothing runs it on to its `wait`: the lost wakeup that
+/// preemption must not make), and for a ready thread the timer preempted
+/// there, ` (preempted in its wait at <file:line>: queued to run on to
+/// it)`.
+struct WaitSite<'a>(&'a Thread);
 
 impl fmt::Display for WaitSite<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match (self.0, self.1) {
-            (State::Waiting { .. }, Some(at)) => write!(f, " at {}:{}", at.file(), at.line()),
+        let t = self.0;
+        match (&t.state, t.wait_site) {
+            (State::Waiting { .. }, Some(at)) => {
+                write!(f, " at {}:{}", at.file(), at.line())?;
+                f.write_str(match (t.in_wait, t.on_cpu) {
+                    (true, _) => ", in its wait",
+                    (false, true) => ", running to its wait",
+                    (false, false) => ", off its CPU before its wait (nothing runs it on to it)",
+                })
+            }
+            (_, Some(at)) if t.preempted_wait.is_some() => write!(
+                f,
+                " (preempted in its wait at {}:{}: queued to run on to it)",
+                at.file(),
+                at.line()
+            ),
             _ => Ok(()),
         }
+    }
+}
+
+/// ` waiting on <class> for <n> ms, p50/p99 <a>/<b> ms over <n>` for a
+/// thread that is in a wait: what it is blocked on now, how long this
+/// wait has already lasted, and what its waits usually cost -- the state
+/// dump's answer to "is this one stuck, or is this what it always does".
+struct Waiting<'a>(&'a stats::Counters, u64);
+
+impl fmt::Display for Waiting<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ms = |ns: u64| ns / 1_000_000;
+        let c = self.0;
+        if c.blocked_since == 0 {
+            return Ok(());
+        }
+        write!(
+            f,
+            " waiting on {} for {} ms",
+            c.wait.name(),
+            ms(self.1.saturating_sub(c.blocked_since))
+        )?;
+        if c.blocked.count() != 0 {
+            write!(
+                f,
+                ", p50/p99 {}/{} ms over {} waits",
+                ms(c.blocked.quantile(500)),
+                ms(c.blocked.quantile(990)),
+                c.blocked.count()
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -1249,6 +1398,82 @@ pub fn dump_space_holders(root: u64) -> usize {
         }
     });
     n
+}
+
+/// The class of a wait nobody named: a sleep is a timer, a `join` or an
+/// exit is another thread, and anything else is what the module the wait
+/// was prepared in is about (`stats::WaitClass::of_site`).
+fn wait_fallback(state: &State, site: Option<&'static Location<'static>>) -> WaitClass {
+    match (state, site) {
+        (State::Sleeping { .. }, _) => WaitClass::Timer,
+        (State::Blocked, _) => WaitClass::Process,
+        (_, Some(at)) => WaitClass::of_site(at.file()),
+        _ => WaitClass::Other,
+    }
+}
+
+/// Names what the current thread's next wait is on, for the statistics'
+/// Wait column: the waiter knows the object where the wait site does not
+/// (`nt::wait` serves every kind of object from one place). Taken by the
+/// wait that follows, so a class named and not waited on is dropped by
+/// the next wait rather than kept for it.
+pub fn wait_as(class: WaitClass) {
+    with(|s| {
+        let id = s.current();
+        s.thread(id).stats.next_wait = Some(class);
+    });
+}
+
+/// Every thread's scheduling statistics (`sched::stats`): the task
+/// manager's Statistics view and the state dump read them. `f` is called
+/// under the scheduler's lock, so it must not block or allocate.
+pub fn thread_stats(mut f: impl FnMut(&ThreadStats)) {
+    let now = time::raw_monotonic_ns();
+    with(|s| {
+        for (id, t) in s.threads.iter() {
+            let running = s.cpus.iter().find(|c| c.online && c.current == id);
+            let site = t.wait_site.filter(|_| t.stats.blocked_since != 0);
+            // Which thread idles a processor is the CPU's own record of
+            // it, not its state: an idle thread off its processor for a
+            // moment is still the idle thread.
+            let idle = s.cpus.iter().any(|c| c.idle == Some(id));
+            f(&ThreadStats {
+                id: id.as_usize(),
+                name: t.name,
+                cpu_ns: t.run_ns + running.map_or(0, |c| now.saturating_sub(c.since)),
+                switches: t.switches,
+                idle,
+                state: if idle && running.is_some() { "idle" } else { state_name(&t.state) },
+                wait: t.stats.wait,
+                wait_file: site.map_or("", |at| at.file()),
+                wait_line: site.map_or(0, Location::line),
+                waiting_ns: if t.stats.blocked_since == 0 {
+                    0
+                } else {
+                    now.saturating_sub(t.stats.blocked_since)
+                },
+                latency: t.stats.latency,
+                slice: t.stats.slice,
+                blocked: t.stats.blocked,
+                blocked_by_class: t.stats.blocked_by_class,
+            });
+        }
+    });
+}
+
+/// Thread `id`'s state as SYSTEM_THREAD_INFORMATION's ThreadState
+/// reports it (KTHREAD_STATE: 1 Ready, 2 Running, 4 Terminated, 5
+/// Waiting; 5 for an id that is gone, as a snapshot of a thread that has
+/// just ended shows). Measured on this host's Windows 11: the thread
+/// making the call reads 2 and a thread blocked on an event or in a
+/// sleep reads 5 (ARCHITECTURE "The task manager").
+pub fn nt_thread_state(id: ThreadId) -> u32 {
+    with(|s| match s.threads.get(id).map(|t| t.state) {
+        Some(State::Running) => 2,
+        Some(State::Ready) => 1,
+        Some(State::Dead) => 4,
+        _ => 5,
+    })
 }
 
 /// `(id, name, state)` for every thread, for diagnostics.

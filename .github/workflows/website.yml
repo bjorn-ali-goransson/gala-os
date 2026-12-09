@@ -7,6 +7,15 @@ name: Website
 # under `web/` never starts the kernel's QEMU and Windows runners, and a
 # change to the kernel never republishes the website. The other half of
 # that separation is in ci.yml (its `changes` job).
+#
+# The "gala in your browser" page (/try/) runs the kernel compiled to
+# WebAssembly, which this pipeline does not build: the system's pipeline
+# publishes it (images.yml's `page` job, under
+# https://updates.gala-os.com/web/latest/) and the build here takes it
+# (web/fetch-page.mjs, every file checked against its manifest). A newer
+# page bundle reaches the site through the nightly schedule below, which
+# rebuilds only when the published bundle's commit differs from the live
+# page's.
 
 on:
   push:
@@ -20,10 +29,18 @@ on:
       - web/**
       - docs/ROADMAP.md
       - .github/workflows/website.yml
+  # Nightly, after images.yml (02:23 UTC) has published main's page
+  # bundle: the site is rebuilt only when that bundle is newer than the
+  # live page's (the `newer` job).
+  schedule:
+    - cron: "41 4 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  PAGE_URL: https://updates.gala-os.com/web/latest
 
 # A newer push to the same pull request cancels the older run; pushes to
 # main queue instead, so a publish is never half-applied.
@@ -32,7 +49,38 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # A scheduled run only: is the published page bundle a newer commit's
+  # than the live /try/ page's? A quiet night rebuilds nothing.
+  newer:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-26.04
+    outputs:
+      build: ${{ steps.compare.outputs.build }}
+    steps:
+      - id: compare
+        name: The published page bundle against the live page's
+        run: |
+          set -uo pipefail
+          published=$(curl -sSfL "$PAGE_URL/manifest.json" | jq -r .commit)
+          live=$(curl -sSfL https://gala-os.com/try/manifest.json | jq -r .commit || true)
+          if [ -z "$published" ] || [ "$published" = null ]; then
+            echo "::error::no page bundle at $PAGE_URL (images.yml's page job publishes it)"
+            exit 1
+          fi
+          echo "published $published, live ${live:-none}"
+          if [ "$published" != "$live" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "The page bundle of $published replaces ${live:-none}." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "Not rebuilt: the live page is the published bundle's ($live)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   build:
+    needs: newer
+    # Every run but a schedule that found nothing newer (`newer` is
+    # skipped outside a schedule).
+    if: always() && (needs.newer.result == 'skipped' || needs.newer.outputs.build == 'true')
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
@@ -47,8 +95,11 @@ jobs:
       - name: Typecheck
         working-directory: web
         run: npm run typecheck
+      # Takes the published page bundle (fetch-page.mjs, from PAGE_URL).
       - name: Build and prerender
         working-directory: web
+        env:
+          GALA_PAGE_URL: ${{ env.PAGE_URL }}
         run: npm run build
       # The two files that make Pages serve the site at the apex domain
       # instead of the project path, and stop it running the output
@@ -94,6 +145,58 @@ jobs:
           test -n "$key"
           test "$(cat "web/dist/$key.txt")" = "$key"
           echo "indexnow key $key is served under its own name"
+      # "gala in your browser" (/try/ and /ar/try/): a build that lost the
+      # page, its files, the service worker that isolates it or the home
+      # page's link to it would publish a site whose page is gone or
+      # cannot start, which nobody would notice until a visitor did. The
+      # files must be the manifest's, a commit's (no uncommitted changes).
+      - name: The gala-in-browser page is published whole
+        run: |
+          set -euo pipefail
+          grep -q 'id="start"' web/dist/try/index.html
+          grep -q 'id="screen"' web/dist/try/index.html
+          grep -q '<html lang="ar" dir="rtl">' web/dist/ar/try/index.html
+          grep -q 'id="start"' web/dist/ar/try/index.html
+          grep -q 'Cross-Origin-Embedder-Policy' web/dist/try/coi-sw.js
+          cmp web/dist/try/coi-sw.js web/dist/ar/try/coi-sw.js
+          grep -q 'crossorigin="anonymous"' web/dist/try/index.html
+          grep -q 'data-site="OXB9WfDekt0itEyVxqio"' web/dist/try/index.html
+          grep -q 'href="/try/"' web/dist/index.html
+          grep -q 'href="/ar/try/"' web/dist/ar/index.html
+          grep -q "<loc>https://gala-os.com/try/</loc>" web/dist/sitemap.xml
+          node -e '
+            const fs = require("fs"), crypto = require("crypto");
+            const m = JSON.parse(fs.readFileSync("web/dist/try/manifest.json", "utf8"));
+            if (m.format !== 1 || m.dirty !== false) throw new Error(`manifest: format ${m.format}, dirty ${m.dirty}`);
+            for (const n of ["gala_wasm.wasm", "bundle.bin", "gala.mjs", "worker.mjs", "page.mjs"])
+              if (!m.files.some((f) => f.name === n)) throw new Error(`manifest lists no ${n}`);
+            for (const f of m.files) {
+              const d = fs.readFileSync(`web/dist/try/${f.name}`);
+              const h = crypto.createHash("sha256").update(d).digest("hex");
+              if (d.length !== f.bytes || h !== f.sha256) throw new Error(`${f.name}: differs from the manifest`);
+            }
+            console.log(`the page bundle of ${m.commit}: ${m.files.length} files, ${m.bytes} bytes`);
+          '
+      # The page as Pages serves it (no COOP/COEP headers), in Chromium:
+      # Start installs the service worker and the page comes back
+      # isolated, the desktop goes live and File Explorer starts from its
+      # tile (wasm-serve --check's checks), the analytics tag still loads,
+      # the home page is not under the worker, and the Arabic page is
+      # isolated by its own copy. web/check-try.mjs.
+      - name: Install Playwright's Chromium (pinned)
+        run: |
+          npm install -g playwright@1.63.0
+          npx playwright@1.63.0 install --with-deps chromium
+      - name: The page isolates itself, goes live and starts File Explorer
+        working-directory: web
+        run: NODE_PATH="$(npm root -g)" npm run check-try -- "$RUNNER_TEMP/check-try.png"
+      - name: Keep the page's screenshot (when the check failed)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: check-try
+          path: ${{ runner.temp }}/check-try.png
+          if-no-files-found: ignore
       - uses: actions/upload-pages-artifact@v3
         with:
           path: web/dist
@@ -101,7 +204,7 @@ jobs:
   # Only main publishes. A pull request is built and checked above, which
   # is what makes a broken site fail before it is live.
   deploy:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && needs.build.result == 'success'
     needs: build
     runs-on: ubuntu-26.04
     permissions:

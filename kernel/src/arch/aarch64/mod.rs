@@ -27,6 +27,9 @@ pub mod gic;
 pub mod handover;
 pub mod hotpatch;
 pub mod interrupts;
+/// The x64 JIT's kernel side (ARCHITECTURE "The x64 JIT on ARM64").
+#[cfg(emulates_x64)]
+pub mod jit;
 pub mod paging;
 pub mod pci_config;
 pub mod percpu;
@@ -38,6 +41,7 @@ pub mod serial;
 pub mod smp;
 pub mod syscall;
 pub mod timer;
+pub mod x64;
 pub mod xstate;
 
 /// Where the port has not been written yet: stops here.
@@ -55,10 +59,14 @@ pub const NAME: &str = "aarch64";
 /// (GalaRandom), which reads RNDR (`cpu::hw_random`).
 pub const USER_HW_RANDOM: bool = false;
 
-/// Whether a process of PE machine `machine` runs here: ARM64 (x64 and
-/// x86 programs wait for ROADMAP XT's translator).
+/// Whether a process of PE machine `machine` runs here: ARM64, x64
+/// through the x86-64 interpreter and JIT (`x64`), and x86 through WOW64,
+/// its 32-bit code in the interpreter's compatibility mode (ROADMAP XT
+/// step 4).
 pub fn runs_machine(machine: u16) -> bool {
     machine == crate::nt::pe::IMAGE_FILE_MACHINE_ARM64
+        || machine == crate::nt::pe::IMAGE_FILE_MACHINE_AMD64
+        || machine == crate::nt::pe::IMAGE_FILE_MACHINE_I386
 }
 
 /// The boot CPU's own state: its per-CPU block (TPIDR_EL1), its

@@ -17,7 +17,12 @@ bench = false
 [features]
 # gala-um: the kernel library as the NT layer inside a Linux process
 # (kernel/src/hosted, docs/GALA_UM.md). Never set for the kernel binary.
-hosted = ["dep:libc"]
+hosted = ["dep:libc", "dep:x64emu"]
+# The browser's platform (ROADMAP WA): the kernel library on
+# wasm32-unknown-unknown inside a web page or Node (kernel/src/web,
+# docs/GALA_WEB.md), driven by the top-level `wasm/` crate. Never set
+# with `hosted` or for the kernel binary.
+web = ["dep:x64emu", "dep:x64wasm"]
 # R9 (d): a stand-in for the next release, with a changed handover state
 # format (handover::version: PROCESSES version 3, the WRITER section, the
 # CLOCK record's in-memory structure laid out differently). xtask builds
@@ -39,6 +44,27 @@ afd_abi = { path = "afd_abi" }
 # The Wayland wire format (kernel/wl_abi: tables generated from the
 # protocol XML, host-tested), parsed by the in-kernel server.
 wl_abi = { path = "wl_abi" }
+# The x86-64 user-mode interpreter (kernel/x64emu; ROADMAP WA milestone
+# 2): program code run in software on the host platforms (gala-um's
+# `--interp`, the browser).
+x64emu = { path = "x64emu", optional = true }
+# Its translator to WebAssembly (kernel/x64wasm; ROADMAP WA milestone 6):
+# the browser's hot program code as modules the page instantiates
+# (kernel/src/web/jit.rs).
+x64wasm = { path = "x64wasm", optional = true }
 noto-sans-mono-bitmap = { version = "0.3.2", default-features = false, features = ["size_16", "size_24", "regular", "bold", "unicode-basic-latin", "unicode-specials"] }
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 spin = { version = "0.12.3", default-features = false, features = ["spin_mutex", "once"] }
+
+# The aarch64 kernel runs x64 programs through the same interpreter
+# (ROADMAP XT step 1; ARCHITECTURE "x64 programs on ARM64").
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+x64emu = { path = "x64emu" }
+# Its translator to A64 (kernel/x64jit; ARCHITECTURE "The x64 JIT on
+# ARM64"), the kernel's only (`emulates_x64`).
+x64jit = { path = "x64jit" }
+
+[dev-dependencies]
+# Host unit tests: arch::soft_space's tests map their "physical memory"
+# at a fixed address (the same pinned crate as the `hosted` feature's).
+libc = "=0.2.191"

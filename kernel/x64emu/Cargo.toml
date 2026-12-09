@@ -1,0 +1,15 @@
+[package]
+name = "x64emu"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The x86-64 user-mode interpreter (ROADMAP WA milestone 2, XT step 1;
+# ARCHITECTURE "The x86-64 interpreter"): the decoder, the instructions
+# and the guest's CPUID profile. Safe, no_std, no dependencies; it reaches
+# memory only through its `Bus` trait, which the kernel's platforms
+# implement (kernel/src/arch/x64_interp.rs). Host-tested, against the
+# processor itself where the host is x86-64 (tests/native.rs).
+[lib]
+bench = false
