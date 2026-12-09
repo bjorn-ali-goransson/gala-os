@@ -7601,10 +7601,13 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // accounted for. A scheduler really stuck still fails the
             // run: everything from `statedump: threads` down is read
             // with that lock taken properly, from the boot thread.
+            // All four locks come from one format string, so a line that
+            // is here at all names every one of them and there is
+            // nothing further to ask for. Asking in pieces would also
+            // ask gala-um for them, which has no kernel heap or frames
+            // to report and whose dump `kernel_only` therefore skips by
+            // this line's prefix.
             "statedump: locks: scheduler ",
-            ", heap ",
-            ", frames ",
-            ", console ",
             "statedump: heap ",
             "flight: the last",
             "statedump: NMI part done",
