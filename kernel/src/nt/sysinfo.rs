@@ -256,6 +256,9 @@ pub struct ThreadRecord {
     pub create_time: u64,
     /// ContextSwitches: times a processor switched to it.
     pub context_switches: u32,
+    /// ThreadState (KTHREAD_STATE: 2 Running, 1 Ready, 5 Waiting, 4
+    /// Terminated), from the scheduler (`platform::thread_state`).
+    pub state: u32,
 }
 
 /// SYSTEM_PROCESS_INFORMATION's size on x64; its SYSTEM_THREAD_INFORMATION
@@ -264,9 +267,14 @@ pub const PROCESS_ENTRY: usize = 0x100;
 pub const THREAD_ENTRY: usize = 0x50;
 /// KPRIORITY of a normal process / thread.
 const NORMAL_PRIORITY: u32 = 8;
-/// KTHREAD_STATE Waiting / KWAIT_REASON Executive: what a snapshot of a
-/// thread that is not running shows.
-const WAITING: u32 = 5;
+/// KWAIT_REASON UserRequest: what every waiting thread of a program
+/// reads on a Windows 11 machine (build 26200, measured), for a wait
+/// on an event and for a sleep alike. It is the *last* wait's reason, so
+/// a running thread keeps it too, which is why it says nothing about
+/// where a thread is stuck and gala's own answer is the task manager's
+/// Wait column instead (`sched::stats::WaitClass`; the ledger carries
+/// the reasons gala does not model).
+const USER_REQUEST: u32 = 6;
 
 /// Appends `p`'s entry (to be copied to user address `buffer`) to `out`
 /// and links the previous entry to it (NextEntryOffset; the last is 0).
@@ -309,7 +317,8 @@ pub fn push_process(
         put(e, at + 0x38, &NORMAL_PRIORITY.to_le_bytes()); // Priority
         put(e, at + 0x3c, &NORMAL_PRIORITY.to_le_bytes()); // BasePriority
         put(e, at + 0x40, &t.context_switches.to_le_bytes()); // ContextSwitches
-        put(e, at + 0x44, &WAITING.to_le_bytes()); // ThreadState
+        put(e, at + 0x44, &t.state.to_le_bytes()); // ThreadState
+        put(e, at + 0x48, &USER_REQUEST.to_le_bytes()); // WaitReason
     }
     // Link the previous entry to this one.
     let mut prev = 0;
@@ -377,8 +386,13 @@ mod tests {
         push_process(&mut out, &idle, &[], base).unwrap();
         let p =
             ProcessRecord { id: 8, parent_id: 4, create_time: 77, handle_count: 3, name: "a.exe" };
-        let threads =
-            [ThreadRecord { id: 12, start: 0x1400, create_time: 78, context_switches: 9 }];
+        let threads = [ThreadRecord {
+            id: 12,
+            start: 0x1400,
+            create_time: 78,
+            context_switches: 9,
+            state: 2,
+        }];
         push_process(&mut out, &p, &threads, base).unwrap();
         let u32_at = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
         let u64_at = |at: usize| u64::from_le_bytes(out[at..at + 8].try_into().unwrap());

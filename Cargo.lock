@@ -2842,6 +2842,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "taskstats_test"
+version = "0.1.0"
+dependencies = [
+ "gala_heap",
+ "taskmgr",
+]
+
+[[package]]
 name = "tds_test"
 version = "0.1.0"
 
