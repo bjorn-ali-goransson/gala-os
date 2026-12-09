@@ -10065,12 +10065,21 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // their attributes (the namespace declarations among them),
         // text, an empty element, CDATA, a processing instruction and
         // end tags -- then end of file and a document that is not well
-        // formed. Word delay-loads CreateXmlReader and ends on
-        // 0xc06d007f without it (ROADMAP OF).
+        // formed. Then where every attribute is (its own line and the
+        // column of its own name, over a start tag four lines long),
+        // the base URI, a value read in chunks, and what the reader
+        // does with a document type declaration: Parse is refused and
+        // recorded, which the expected ledger row is. Word delay-loads
+        // CreateXmlReader and ends on 0xc06d007f without it
+        // (ROADMAP OF).
         name: "xmllite_test",
         cmdline: "qemu_exit run=xmllite_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["xmllite_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "xmllite_test: ok",
+            r#"ledger: {"service":"xmllite.dll!IXmlReader::SetProperty(DtdProcessing Parse)","what":"unsupported""#,
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // The Windows Imaging Component (user/windowscodecs_test): the
