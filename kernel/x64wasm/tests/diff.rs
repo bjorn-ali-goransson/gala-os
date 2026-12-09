@@ -244,19 +244,178 @@ fn state(rng: &mut Rng) -> Cpu {
     for g in cpu.gpr.iter_mut() {
         *g = rng.operand();
     }
-    if rng.below(4) == 0 {
-        cpu.gpr[2] = rng.below(16);
+    if rng.below(3) == 0 {
+        // A small rdx: a 128-bit dividend that fits a 64-bit division.
+        cpu.gpr[2] = rng.below(4);
     }
     cpu.gpr[6] = DATA + 0x100 + rng.below(0x1c00);
+    if rng.below(2) == 0 {
+        // 16-aligned (with the forms' displacement 0x10): SSE's aligned
+        // operands, which are #GP otherwise.
+        cpu.gpr[6] &= !15;
+    }
     cpu.gpr[7] = DATA + 0x80 + rng.below(0x1e00);
     cpu.gpr[12] = rng.below(0x100);
+    if rng.below(2) == 0 {
+        // [rsi + r12*4 + 8] 16-aligned when rsi is.
+        cpu.gpr[12] = (cpu.gpr[12] & !3) | 2;
+    }
     cpu.gpr[4] = (STACK + 0x800 + rng.below(0x700)) & !7;
     if rng.below(2) == 0 {
         cpu.gpr[5] = (STACK + 0x100 + rng.below(0x600)) & !7;
     }
     cpu.rip = CODE;
     cpu.flags = flags(rng);
+    for x in cpu.xmm.iter_mut() {
+        *x = xmm_value(rng);
+    }
+    if rng.below(4) == 0 {
+        // MXCSR's flags, masks, rounding, DAZ and FZ, as LDMXCSR may set
+        // them (STMXCSR stores what is there).
+        cpu.mxcsr = rng.below(0x10000) as u32;
+    }
     cpu
+}
+
+/// An XMM register's value for the floating-point forms: singles or
+/// doubles, ordinary numbers of every rounding (exact and not, near the
+/// top of the range and the bottom of the normal one) and, now and then,
+/// the values their fast paths leave to the interpreter.
+fn float_value(rng: &mut Rng) -> u128 {
+    // A quarter of the vectors of singles draw every lane from one kind
+    // (all small integers: a packed result that is exact in every lane).
+    let kind = if rng.below(4) == 0 { Some(rng.below(8)) } else { None };
+    let single = |rng: &mut Rng| -> u32 {
+        let v = match kind.unwrap_or_else(|| rng.below(8)) {
+            // Small integers and halves: exact sums and products.
+            0 => (rng.below(64) as f32 * 0.5 - 8.0).to_bits(),
+            // Near the ends of the normal range.
+            1 => [0x0080_0000u32, 0x0080_0001, 0x0100_0000, 0x7f7f_ffff, 0x7f00_0000, 0x1f80_0000]
+                [rng.below(6) as usize],
+            // Now and then: zeros, infinities, NaNs, a denormal.
+            2 if rng.below(3) == 0 => {
+                [0u32, 0x8000_0000, 0x7f80_0000, 0xff80_0000, 0x7fc0_0000, 0x0000_0010]
+                    [rng.below(6) as usize]
+            }
+            // Integers past 2^24 and 2^31.
+            3 => (((rng.next() as i32) >> rng.below(16)) as f32).to_bits(),
+            // Random normal numbers of a nearby exponent.
+            _ => {
+                let e = (127 + rng.below(40) as i64 - 20) as u32;
+                (e << 23) | (rng.next() as u32 & 0x007f_ffff)
+            }
+        };
+        v ^ ((rng.below(2) as u32) << 31)
+    };
+    let double = |rng: &mut Rng| -> u64 {
+        let v = match rng.below(8) {
+            0 => (rng.below(64) as f64 * 0.5 - 8.0).to_bits(),
+            1 => [
+                0x0010_0000_0000_0000u64,
+                0x7fcf_ffff_ffff_ffff,
+                0x47ef_ffff_e000_0000,
+                0x3810_0000_0000_0000,
+            ][rng.below(4) as usize],
+            2 if rng.below(3) == 0 => {
+                [0u64, 0x7ff0_0000_0000_0000, 0x7ff8_0000_0000_0000, 1][rng.below(4) as usize]
+            }
+            3 => (((rng.next() as i64) >> rng.below(40)) as f64).to_bits(),
+            _ => {
+                let e = (1023 + rng.below(80) as i64 - 40) as u64;
+                (e << 52) | (rng.next() & 0x000f_ffff_ffff_ffff)
+            }
+        };
+        v ^ (rng.below(2) << 63)
+    };
+    if rng.below(2) == 0 {
+        (0..4).fold(0, |v, k| v | (u128::from(single(rng)) << (32 * k)))
+    } else {
+        u128::from(double(rng)) | (u128::from(double(rng)) << 64)
+    }
+}
+
+/// An XMM register's value: lanes towards the edges of every width, a
+/// small count with nothing above it (the shifts by a register), or
+/// random bytes.
+fn xmm_value(rng: &mut Rng) -> u128 {
+    match rng.below(8) {
+        5 | 6 => {
+            // Singles at the edges of the format: zeros, ones, values
+            // whose sums and products round, the smallest normal, the
+            // largest, a denormal, the infinities, NaNs.
+            let s = [
+                0u32,
+                0x8000_0000,
+                0x3f80_0000,
+                0xbf80_0000,
+                0x3dcc_cccd,
+                0x4040_0000,
+                0x4b80_0001,
+                0x0080_0000,
+                0x0080_0001,
+                0x7f7f_ffff,
+                0xff7f_fffe,
+                0x0000_0001,
+                0x7f80_0000,
+                0xff80_0000,
+                0x7fc0_0000,
+                0x7f80_0001,
+                0x3eaa_aaab,
+                0x4f00_0000,
+                0xcf00_0000,
+                0x1e3c_e508,
+                0x6142_0000,
+                0x3f00_0000,
+            ];
+            let mut v = 0u128;
+            for k in 0..4 {
+                let x = if rng.below(4) == 0 {
+                    rng.next() as u32
+                } else {
+                    s[rng.below(s.len() as u64) as usize] ^ ((rng.below(2) as u32) << 31)
+                };
+                v |= u128::from(x) << (32 * k);
+            }
+            v
+        }
+        7 => {
+            let d = [
+                0u64,
+                0x3ff0_0000_0000_0000,
+                0xbff0_0000_0000_0000,
+                0x3fb9_9999_9999_999a,
+                0x0010_0000_0000_0000,
+                0x0000_0000_0000_0001,
+                0x7fef_ffff_ffff_ffff,
+                0x7fd0_0000_0000_0001,
+                0x7ff0_0000_0000_0000,
+                0x7ff8_0000_0000_0000,
+                0x4340_0000_0000_0001,
+                0x41e0_0000_0000_0000,
+                0x43e0_0000_0000_0000,
+                0x3cb0_0000_0000_0000,
+                0x47ef_ffff_e000_0000,
+            ];
+            let mut lane = || {
+                if rng.below(4) == 0 {
+                    rng.next()
+                } else {
+                    d[rng.below(d.len() as u64) as usize] ^ (rng.below(2) << 63)
+                }
+            };
+            u128::from(lane()) | (u128::from(lane()) << 64)
+        }
+        0 => u128::from(rng.below(70)),
+        1 => {
+            let edges = [0u8, 1, 0x7f, 0x80, 0x81, 0xfe, 0xff];
+            (0..16).fold(0, |v, k| v | (u128::from(edges[rng.below(7) as usize]) << (8 * k)))
+        }
+        2 => {
+            let edges = [0u16, 1, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0x8001, 0xfffe, 0xffff];
+            (0..8).fold(0, |v, k| v | (u128::from(edges[rng.below(10) as usize]) << (16 * k)))
+        }
+        _ => u128::from(rng.operand()) | (u128::from(rng.operand()) << 64),
+    }
 }
 
 // ---- the batch run in Node ---------------------------------------------------------
@@ -483,6 +642,14 @@ fn check(case: &Case, out: &Outcome, tally: &mut Tally) -> Result<(), String> {
     if got.rflags() != want.rflags() {
         let _ = write!(diffs, " rflags: {:#x} want {:#x};", got.rflags(), want.rflags());
     }
+    for r in 0..16 {
+        if got.xmm[r] != want.xmm[r] {
+            let _ = write!(diffs, " xmm{r}: {:#034x} want {:#034x};", got.xmm[r], want.xmm[r]);
+        }
+    }
+    if got.mxcsr != want.mxcsr {
+        let _ = write!(diffs, " mxcsr: {:#x} want {:#x};", got.mxcsr, want.mxcsr);
+    }
     let mut mem = case.guest.clone();
     for &(a, v) in &out.changed {
         mem.pages.get_mut(&(a & !(PAGE - 1))).unwrap().bytes[(a % PAGE) as usize] = v;
@@ -503,8 +670,8 @@ fn check(case: &Case, out: &Outcome, tally: &mut Tally) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "after {retired} instructions (exit {}, {} calls):{diffs} from {:x?} flags {:x?}",
-            out.exit, out.calls, case.cpu.gpr, case.cpu.flags
+            "after {retired} instructions (exit {}, {} calls):{diffs} from {:x?} flags {:x?} xmm {:x?} mxcsr {:#x}",
+            out.exit, out.calls, case.cpu.gpr, case.cpu.flags, case.cpu.xmm, case.cpu.mxcsr
         ))
     }
 }
@@ -544,6 +711,13 @@ enum Rm {
 /// need; `rex` forces one), the opcode, ModRM (and SIB, displacement),
 /// the immediate.
 fn enc(p66: bool, w: bool, rex: bool, opcode: &[u8], reg: u8, rm: Rm, imm: &[u8]) -> Vec<u8> {
+    enc_p(if p66 { &[0x66] } else { &[] }, w, rex, opcode, reg, rm, imm)
+}
+
+/// `enc` with the legacy prefixes `pfx` (66, F3, F2: an SSE opcode's
+/// mandatory prefix) between the segment and address-size prefixes and
+/// REX.
+fn enc_p(pfx: &[u8], w: bool, rex: bool, opcode: &[u8], reg: u8, rm: Rm, imm: &[u8]) -> Vec<u8> {
     let mut b = Vec::new();
     match rm {
         Rm::Mem(M::Addr32) => b.push(0x67),
@@ -551,9 +725,7 @@ fn enc(p66: bool, w: bool, rex: bool, opcode: &[u8], reg: u8, rm: Rm, imm: &[u8]
         Rm::Mem(M::Gs) => b.push(0x65),
         _ => {}
     }
-    if p66 {
-        b.push(0x66);
-    }
+    b.extend_from_slice(pfx);
     let (rb, xb) = match rm {
         Rm::Reg(r) => (r >> 3, 0),
         Rm::Mem(M::Sib) => (0, 1),
@@ -1072,14 +1244,309 @@ fn forms() -> Vec<Form> {
     add("prefetch".into(), vec![0x0f, 0x18, 0x4e, 0x10], true);
     add("endbr64".into(), vec![0xf3, 0x0f, 0x1e, 0xfa], true);
     add("mov ah, imm; mov bh, ah".into(), vec![0xb4, 0x80, 0x88, 0xe7], true);
+    sse_forms(&mut add);
     // What stays the interpreter's.
     add("int3".into(), vec![0xcc], false);
     add("syscall".into(), vec![0x0f, 0x05], false);
     add("rep movsb".into(), vec![0xf3, 0xa4], false);
     add("cpuid".into(), vec![0x0f, 0xa2], false);
-    add("addps".into(), vec![0x0f, 0x58, 0xc1], false);
     add("ud2".into(), vec![0x0f, 0x0b], false);
     v
+}
+
+/// The SSE/SSE2 forms (`translate::sse`): every mandatory-prefix
+/// column the interpreter implements, register and memory operands
+/// (aligned and not), the immediates' edges; and the forms it leaves to
+/// the interpreter.
+#[allow(clippy::too_many_lines)]
+fn sse_forms(add: &mut impl FnMut(String, Vec<u8>, bool)) {
+    const XREGS: [(u8, u8); 4] = [(0, 1), (2, 2), (9, 14), (15, 3)];
+    const XMEMS: [M; 5] = [M::Rsi, M::Sib, M::RipRel, M::Fs, M::Addr32];
+    fn col(p: u8) -> &'static [u8] {
+        match p {
+            0x66 => &[0x66],
+            0xf3 => &[0xf3],
+            0xf2 => &[0xf2],
+            _ => &[],
+        }
+    }
+    // Both operand kinds of `op` in column `p`, with `imm`.
+    fn both(
+        add: &mut impl FnMut(String, Vec<u8>, bool),
+        name: &str,
+        p: u8,
+        op: u8,
+        imm: &[u8],
+        reg_ok: bool,
+        mem_ok: bool,
+    ) {
+        for (reg, rm) in XREGS {
+            add(
+                format!("{name} ({p:02x} 0f {op:02x}) x{reg},x{rm} {imm:02x?}"),
+                enc_p(col(p), false, false, &[0x0f, op], reg, Rm::Reg(rm), imm),
+                reg_ok,
+            );
+        }
+        for (k, m) in XMEMS.into_iter().enumerate() {
+            add(
+                format!("{name} ({p:02x} 0f {op:02x}) x5,m{k} {imm:02x?}"),
+                enc_p(col(p), false, false, &[0x0f, op], 5, Rm::Mem(m), imm),
+                mem_ok,
+            );
+        }
+    }
+    // Moves.
+    for (p, op) in [(0, 0x10), (0x66, 0x10), (0, 0x28), (0x66, 0x28), (0x66, 0x6f), (0xf3, 0x6f)] {
+        both(add, "load", p, op, &[], true, true);
+    }
+    for (p, op) in [(0, 0x11), (0x66, 0x11), (0, 0x29), (0x66, 0x29), (0x66, 0x7f), (0xf3, 0x7f)] {
+        both(add, "store", p, op, &[], true, true);
+    }
+    for (p, op) in [(0, 0x2b), (0x66, 0x2b), (0x66, 0xe7)] {
+        both(add, "movnt", p, op, &[], false, true);
+    }
+    both(add, "lddqu", 0xf2, 0xf0, &[], false, true);
+    for (p, op) in [(0xf3, 0x10), (0xf2, 0x10), (0xf3, 0x11), (0xf2, 0x11)] {
+        both(add, "movss/sd", p, op, &[], true, true);
+    }
+    for op in [0x12, 0x16] {
+        both(add, "movlps/hps", 0, op, &[], true, true);
+        both(add, "movlpd/hpd", 0x66, op, &[], false, true);
+    }
+    for op in [0x13, 0x17] {
+        both(add, "movlps/hps store", 0, op, &[], false, true);
+        both(add, "movlpd/hpd store", 0x66, op, &[], false, true);
+    }
+    both(add, "movsldup", 0xf3, 0x12, &[], true, true);
+    both(add, "movshdup", 0xf3, 0x16, &[], true, true);
+    both(add, "movddup", 0xf2, 0x12, &[], true, true);
+    for (p, op) in [(0, 0x14), (0, 0x15), (0x66, 0x14), (0x66, 0x15)] {
+        both(add, "unpck", p, op, &[], true, true);
+    }
+    for p in [0, 0x66] {
+        for op in 0x54..=0x57u8 {
+            both(add, "logic ps/pd", p, op, &[], true, true);
+        }
+        // MOVMSKPS/PD: a general register's destination.
+        for (reg, rm) in [(0u8, 1u8), (9, 3), (4, 15)] {
+            add(
+                format!("movmsk {p:02x} r{reg},x{rm}"),
+                enc_p(col(p), false, false, &[0x0f, 0x50], reg, Rm::Reg(rm), &[]),
+                true,
+            );
+        }
+        add(
+            format!("movmsk {p:02x} m"),
+            enc_p(col(p), false, false, &[0x0f, 0x50], 1, Rm::Mem(M::Rsi), &[]),
+            false,
+        );
+    }
+    // The integer lanes.
+    for op in (0x60..=0x6d).chain([0x74, 0x75, 0x76]) {
+        both(add, "lanes", 0x66, op, &[], true, true);
+    }
+    for op in [
+        0xd4, 0xd5, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe0, 0xe3, 0xe4, 0xe5, 0xe8,
+        0xe9, 0xea, 0xeb, 0xec, 0xed, 0xee, 0xef, 0xf4, 0xf5, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd,
+        0xfe,
+    ] {
+        both(add, "int", 0x66, op, &[], true, true);
+    }
+    both(add, "psadbw", 0x66, 0xf6, &[], false, false);
+    for op in [0xd1, 0xd2, 0xd3, 0xe1, 0xe2, 0xf1, 0xf2, 0xf3] {
+        both(add, "shift by xmm", 0x66, op, &[], true, true);
+    }
+    // MMX (no prefix): the interpreter's.
+    both(add, "mmx paddb", 0, 0xfc, &[], false, false);
+    // Shuffles.
+    for p in [0x66, 0xf3, 0xf2] {
+        for imm in [0x1bu8, 0xe4, 0x4e, 0x00, 0xff, 0x93] {
+            both(add, "pshuf", p, 0x70, &[imm], true, true);
+        }
+    }
+    for imm in [0x1bu8, 0xe4, 0x00, 0xff, 0x4e] {
+        both(add, "shufps", 0, 0xc6, &[imm], true, true);
+    }
+    for imm in [0u8, 1, 2, 3] {
+        both(add, "shufpd", 0x66, 0xc6, &[imm], true, true);
+    }
+    // Shifts by an immediate.
+    for (op, exts) in [(0x71u8, &[2u8, 4, 6][..]), (0x72, &[2, 4, 6]), (0x73, &[2, 3, 6, 7])] {
+        for &ext in exts {
+            for n in [0u8, 1, 7, 8, 15, 16, 17, 31, 32, 63, 64, 200] {
+                for rm in [0u8, 13] {
+                    add(
+                        format!("shift imm 66 0f {op:02x} /{ext} x{rm},{n}"),
+                        enc_p(&[0x66], false, false, &[0x0f, op], ext, Rm::Reg(rm), &[n]),
+                        true,
+                    );
+                }
+            }
+        }
+    }
+    add("psraq (66 0f 73 /4)".into(), vec![0x66, 0x0f, 0x73, 0xe0, 3], false);
+    add("66 0f 71 /3".into(), vec![0x66, 0x0f, 0x71, 0xd8, 3], false);
+    // MOVD/MOVQ with the general registers.
+    for w in [false, true] {
+        for (reg, rm) in [(0u8, 1u8), (9, 12), (7, 4)] {
+            add(
+                format!("movd/q x{reg},r{rm} w{w}"),
+                enc_p(&[0x66], w, false, &[0x0f, 0x6e], reg, Rm::Reg(rm), &[]),
+                true,
+            );
+            add(
+                format!("movd/q r{rm},x{reg} w{w}"),
+                enc_p(&[0x66], w, false, &[0x0f, 0x7e], reg, Rm::Reg(rm), &[]),
+                true,
+            );
+        }
+        for m in [M::Rsi, M::RipRel, M::Gs] {
+            add(
+                format!("movd/q x3,m w{w}"),
+                enc_p(&[0x66], w, false, &[0x0f, 0x6e], 3, Rm::Mem(m), &[]),
+                true,
+            );
+            add(
+                format!("movd/q m,x3 w{w}"),
+                enc_p(&[0x66], w, false, &[0x0f, 0x7e], 3, Rm::Mem(m), &[]),
+                true,
+            );
+        }
+        add(
+            format!("movnti w{w}"),
+            enc_p(&[], w, false, &[0x0f, 0xc3], 2, Rm::Mem(M::Sib), &[]),
+            true,
+        );
+    }
+    both(add, "movq f3 7e", 0xf3, 0x7e, &[], true, true);
+    both(add, "movq 66 d6", 0x66, 0xd6, &[], true, true);
+    // PINSRW, PEXTRW, PMOVMSKB.
+    for imm in [0u8, 3, 7, 9] {
+        for (reg, rm) in [(0u8, 1u8), (12, 9)] {
+            add(
+                format!("pinsrw x{reg},r{rm},{imm}"),
+                enc_p(&[0x66], false, false, &[0x0f, 0xc4], reg, Rm::Reg(rm), &[imm]),
+                true,
+            );
+            add(
+                format!("pextrw r{reg},x{rm},{imm}"),
+                enc_p(&[0x66], false, false, &[0x0f, 0xc5], reg, Rm::Reg(rm), &[imm]),
+                true,
+            );
+        }
+        add(
+            format!("pinsrw x2,m,{imm}"),
+            enc_p(&[0x66], false, false, &[0x0f, 0xc4], 2, Rm::Mem(M::Rsi), &[imm]),
+            true,
+        );
+    }
+    for (reg, rm) in [(0u8, 1u8), (12, 9)] {
+        add(
+            format!("pmovmskb r{reg},x{rm}"),
+            enc_p(&[0x66], false, false, &[0x0f, 0xd7], reg, Rm::Reg(rm), &[]),
+            true,
+        );
+    }
+    // Floating point: the fast paths (`translate::fp`) and the forms
+    // left to the interpreter.
+    for (p, op) in
+        [(0xf3, 0x58), (0xf3, 0x5c), (0xf3, 0x59), (0xf3, 0x5e), (0xf2, 0x58), (0xf2, 0x5c)]
+    {
+        both(add, "fp arith scalar", p, op, &[], true, true);
+    }
+    for op in [0x58, 0x5c, 0x59, 0x5e] {
+        both(add, "fp arith packed", 0, op, &[], true, true);
+    }
+    for (p, op) in [(0xf2, 0x59), (0xf2, 0x5e), (0x66, 0x58), (0x66, 0x59), (0xf3, 0x51), (0, 0x51)]
+    {
+        both(add, "arith interpreted", p, op, &[], false, false);
+    }
+    for p in [0, 0x66] {
+        for op in [0x2e, 0x2f] {
+            both(add, "fp comis", p, op, &[], true, true);
+        }
+    }
+    for p in [0, 0x66, 0xf3, 0xf2] {
+        for imm in [0u8, 1, 2, 3, 4, 5, 6, 7, 0x0c] {
+            both(add, "fp cmp", p, 0xc2, &[imm], true, true);
+        }
+        both(add, "fp min", p, 0x5d, &[], true, true);
+        both(add, "fp max", p, 0x5f, &[], true, true);
+    }
+    both(add, "fp cvtdq2ps", 0, 0x5b, &[], true, true);
+    both(add, "cvt(t)ps2dq", 0x66, 0x5b, &[], false, false);
+    both(add, "fp cvtss2sd", 0xf3, 0x5a, &[], true, true);
+    both(add, "fp cvtsd2ss", 0xf2, 0x5a, &[], true, true);
+    both(add, "cvtps2pd", 0, 0x5a, &[], false, false);
+    for w in [false, true] {
+        for p in [0xf3u8, 0xf2] {
+            let pfx: &[u8] = if p == 0xf3 { &[0xf3] } else { &[0xf2] };
+            for (reg, rm) in [(0u8, 1u8), (9, 12), (3, 0)] {
+                add(
+                    format!("fp cvtsi2s {p:02x} x{reg},r{rm} w{w}"),
+                    enc_p(pfx, w, false, &[0x0f, 0x2a], reg, Rm::Reg(rm), &[]),
+                    true,
+                );
+                for op in [0x2cu8, 0x2d] {
+                    add(
+                        format!("fp cvt(t)s2si {p:02x} {op:02x} r{reg},x{rm} w{w}"),
+                        enc_p(pfx, w, false, &[0x0f, op], reg, Rm::Reg(rm), &[]),
+                        true,
+                    );
+                }
+            }
+            for m in [M::Rsi, M::RipRel] {
+                add(
+                    format!("fp cvtsi2s {p:02x} x2,m w{w}"),
+                    enc_p(pfx, w, false, &[0x0f, 0x2a], 2, Rm::Mem(m), &[]),
+                    true,
+                );
+                for op in [0x2cu8, 0x2d] {
+                    add(
+                        format!("fp cvt(t)s2si {p:02x} {op:02x} r2,m w{w}"),
+                        enc_p(pfx, w, false, &[0x0f, op], 2, Rm::Mem(m), &[]),
+                        true,
+                    );
+                }
+            }
+        }
+    }
+    // The fences, LDMXCSR and STMXCSR.
+    add("mfence".into(), vec![0x0f, 0xae, 0xf0], true);
+    add("lfence".into(), vec![0x0f, 0xae, 0xe8], true);
+    add("sfence".into(), vec![0x0f, 0xae, 0xf8], true);
+    add("stmxcsr".into(), vec![0x0f, 0xae, 0x5e, 0x10], true);
+    for v in [0x1f80u32, 0x7fbf, 0x9fc0, 0x1_0000] {
+        let mut b = vec![0xc7, 0x46, 0x10];
+        b.extend_from_slice(&v.to_le_bytes());
+        b.extend_from_slice(&[0x0f, 0xae, 0x56, 0x10]);
+        add(format!("ldmxcsr {v:#x}"), b, true);
+    }
+    add("stmxcsr; ldmxcsr".into(), vec![0x0f, 0xae, 0x5e, 0x10, 0x0f, 0xae, 0x56, 0x10], true);
+    add("fxsave".into(), vec![0x0f, 0xae, 0x46, 0x10], false);
+    // Chains: a vector loop's body (a load, a compare, a mask, a test).
+    add(
+        "strlen body".into(),
+        vec![
+            0x66, 0x0f, 0xef, 0xc0, // pxor xmm0, xmm0
+            0x66, 0x0f, 0x6f, 0x0e, // movdqa xmm1, [rsi]
+            0x66, 0x0f, 0x74, 0xc8, // pcmpeqb xmm1, xmm0
+            0x66, 0x0f, 0xd7, 0xc1, // pmovmskb eax, xmm1
+            0x85, 0xc0, // test eax, eax
+            0x0f, 0x95, 0xc2, // setne dl
+        ],
+        true,
+    );
+    add(
+        "memset body".into(),
+        vec![
+            0x66, 0x0f, 0x6e, 0xc2, // movd xmm0, edx
+            0x66, 0x0f, 0x60, 0xc0, // punpcklbw xmm0, xmm0
+            0x66, 0x0f, 0x70, 0xc0, 0x00, // pshufd xmm0, xmm0, 0
+            0xf3, 0x0f, 0x7f, 0x47, 0x10, // movdqu [rdi + 0x10], xmm0
+        ],
+        true,
+    );
 }
 
 #[test]
@@ -1111,9 +1578,38 @@ fn forms_match_the_interpreter() {
         }
         let mi = batch.module(&m.bytes);
         names.push(k);
+        // A floating-point form runs on numbers its fast path takes, most
+        // of the time: XMM registers and memory (four variants of the
+        // data, for the operands at fixed addresses) of ordinary values.
+        let float = form.name.starts_with("fp ");
+        let variants: Vec<Guest> = if float {
+            (0..4)
+                .map(|_| {
+                    let mut g = guest.clone();
+                    let mut data = Vec::with_capacity(0x2000);
+                    while data.len() < 0x2000 {
+                        data.extend_from_slice(&float_value(&mut rng).to_le_bytes());
+                    }
+                    g.poke(DATA, &data);
+                    g
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         for _ in 0..states {
-            let cpu = state(&mut rng);
-            batch.case(k, mi, &m, cpu, &guest, 1000);
+            let mut cpu = state(&mut rng);
+            if float {
+                for x in cpu.xmm.iter_mut() {
+                    if rng.below(4) != 0 {
+                        *x = float_value(&mut rng);
+                    }
+                }
+                let g = &variants[rng.below(4) as usize];
+                batch.case(k, mi, &m, cpu, g, 1000);
+            } else {
+                batch.case(k, mi, &m, cpu, &guest, 1000);
+            }
         }
     }
     assert!(wrong_coverage.is_empty(), "coverage: {wrong_coverage:#?}");
@@ -1171,6 +1667,12 @@ const SECOND: &[u8] = &[
     0xbe, 0xbf, 0xc8, 0xcb, 0xaf, 0xa3, 0xab, 0xb1, 0xc1, 0xbc, 0xb3, 0xbb, 0xba, 0xbd, 0x18, 0x1e,
     0x0d, 0xa3, 0xba, 0xb0, 0xc0, 0xc7, 0xae, 0x10, 0x11, 0x28, 0x29, 0x58, 0xb8,
 ];
+/// SSE opcodes of the 0F map (a 66 prefix or F3/F2 added half the time).
+const SSE: &[u8] = &[
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x16, 0x28, 0x29, 0x50, 0x54, 0x57, 0x60, 0x61, 0x62, 0x63, 0x64,
+    0x67, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x76, 0x7e, 0x7f, 0xc4, 0xc5, 0xc6,
+    0xd2, 0xd4, 0xd6, 0xd7, 0xdb, 0xe4, 0xe5, 0xe7, 0xef, 0xf4, 0xf5, 0xfa, 0xfe, 0xae,
+];
 
 /// One random instruction (its bytes), or None if it does not decode.
 fn random_insn(rng: &mut Rng) -> Option<Vec<u8>> {
@@ -1193,7 +1695,16 @@ fn random_insn(rng: &mut Rng) -> Option<Vec<u8>> {
     if rng.below(2) == 0 {
         b.push(0x40 | rng.below(16) as u8);
     }
-    if rng.below(5) == 0 {
+    if rng.below(8) == 0 {
+        // An SSE form: its mandatory prefix before any REX.
+        let p = [0x66u8, 0x66, 0xf3, 0xf2, 0][rng.below(5) as usize];
+        if p != 0 {
+            let at = b.iter().position(|&x| x & 0xf0 == 0x40).unwrap_or(b.len());
+            b.insert(at, p);
+        }
+        b.push(0x0f);
+        b.push(SSE[rng.below(SSE.len() as u64) as usize]);
+    } else if rng.below(5) == 0 {
         b.push(0x0f);
         b.push(SECOND[rng.below(SECOND.len() as u64) as usize]);
     } else {

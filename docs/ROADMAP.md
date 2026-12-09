@@ -6627,11 +6627,11 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
      console before the program runs. The fix: start the program once
      its console window is up (its host's `GalaConsoleHost` and first
      window), checked by `wasm_launch` with the Hello window's pixels.
-   - Speed (milestone 6's): File Explorer is idle after about 8 s with
-     the translator (12 s interpreted; 70 % of its start translated,
-     most of the rest SSE moves), the console host's first paint after
-     2 s (8.8 s); Task Manager's one-second refresh is the next to
-     measure.
+   - Speed (milestone 6's): File Explorer is idle after about 2.3 s
+     with the translator (12 s interpreted; 86 % of its start
+     translated, most of the rest REP MOVSB and LOCK CMPXCHG), the
+     console host's first paint after 2 s (8.8 s); Task Manager's
+     one-second refresh is the next to measure.
    - Not yet: Linux programs through the interpreter. Not cheap now:
      the interpreter's part is there (a thread's SYSCALL goes to its
      personality's dispatcher, `lx::dispatch` for Linux), but neither
@@ -6672,13 +6672,26 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
       start (`wasm_launch`) 23.5 s to 15 s; smc_test and isa_test
       slower (their code is compiled and dropped or run once).
    2. The translator's next pieces, by what the `x64wasm:` lines show
-      interpreted: SSE integer and move forms (File Explorer's
-      remaining interpreted work), LOCKed instructions as wasm atomics,
-      string instructions; compiling off the thread (a compile pause is
-      0.2-2 ms, beyond a 1 ms clock tick); TSO on weakly-ordered hosts;
-      the shootdown that closes the one-block window of a cross-thread
-      write to code being translated (the translator's open questions
-      1-7).
+      interpreted (the translator's open questions 1-7), each committed
+      on its own:
+      1. Done: SSE's moves, logic, integer lanes, shuffles and shifts
+         (`translate::sse`, the XMM registers in the context block):
+         File Explorer's idle 8 s to 3.3 s (70 % to 84 % translated),
+         `wasm_launch` 14.1 s to 8.6 s, fpu_test unchanged (0.6 s; its
+         loops were integer already).
+      2. Done: SSE's floating point where it is exact under every
+         MXCSR (`translate::fp`: round to nearest, PE computed, the
+         interpreter for the rest): File Explorer's idle 3.3 s to
+         2.3 s (84 % to 86 % translated, none of its floating point
+         left interpreted), `wasm_launch` 8.6 s to 5.4 s, fpu_test
+         unchanged (0.4-0.6 s: x87).
+      3. LOCKed instructions as wasm atomics, and TSO on
+         weakly-ordered hosts.
+      4. REP MOVS/STOS, fault-exact, in chunks.
+      5. Compiling off the thread (a compile pause is 0.2-2 ms, beyond
+         a 1 ms clock tick).
+      6. The shootdown that closes the one-block window of a
+         cross-thread write to code being translated.
    3. Workers as CPUs; gala's system DLLs built native, called from
       emulated code (XT step 3's boundary).
 

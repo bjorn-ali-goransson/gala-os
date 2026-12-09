@@ -46,8 +46,13 @@ pub const EXIT_KIND: u32 = 224;
 /// Read with `i32.atomic.load`.
 pub const GEN_AT: u32 = 228;
 pub const GEN: u32 = 232;
+/// XMM0-XMM15, 16 bytes each (little-endian, `Cpu::xmm`'s values).
+pub const XMM: u32 = 240;
+/// MXCSR (u32): translated code reads it where an instruction depends
+/// on it and writes the flags it raises into it.
+pub const MXCSR: u32 = 496;
 /// The size of the block.
-pub const CTX_SIZE: usize = 240;
+pub const CTX_SIZE: usize = 512;
 
 /// `EXIT_KIND`'s write bit (the low byte is the access's size).
 pub const MEM_WRITE: u32 = 0x100;
@@ -147,6 +152,11 @@ pub struct Ctx {
     pub gen_at: u32,
     pub gen_: u32,
     pub pad: u32,
+    /// The XMM registers as two little-endian halves each (no u128
+    /// here: its alignment differs between targets).
+    pub xmm: [[u64; 2]; 16],
+    pub mxcsr: u32,
+    pub pad2: [u32; 3],
 }
 
 const _: () = {
@@ -168,6 +178,8 @@ const _: () = {
     assert!(offset_of!(Ctx, exit_kind) == EXIT_KIND as usize);
     assert!(offset_of!(Ctx, gen_at) == GEN_AT as usize);
     assert!(offset_of!(Ctx, gen_) == GEN as usize);
+    assert!(offset_of!(Ctx, xmm) == XMM as usize);
+    assert!(offset_of!(Ctx, mxcsr) == MXCSR as usize);
     assert!(size_of::<Ctx>() == CTX_SIZE);
 };
 
@@ -187,6 +199,10 @@ impl Ctx {
         self.f_bits = f.bits;
         self.fs_base = cpu.fs_base;
         self.gs_base = cpu.gs_base;
+        for (x, &v) in self.xmm.iter_mut().zip(&cpu.xmm) {
+            *x = [v as u64, (v >> 64) as u64];
+        }
+        self.mxcsr = cpu.mxcsr;
     }
 
     /// The block's state back into the interpreter's. Err: a flags
@@ -208,6 +224,10 @@ impl Ctx {
             carry: self.f_carry,
             bits: self.f_bits,
         };
+        for (v, x) in cpu.xmm.iter_mut().zip(&self.xmm) {
+            *v = u128::from(x[0]) | (u128::from(x[1]) << 64);
+        }
+        cpu.mxcsr = self.mxcsr;
         Ok(())
     }
 
@@ -235,6 +255,11 @@ impl Ctx {
         put(EXIT_KIND, &self.exit_kind.to_le_bytes());
         put(GEN_AT, &self.gen_at.to_le_bytes());
         put(GEN, &self.gen_.to_le_bytes());
+        for (k, x) in self.xmm.iter().enumerate() {
+            put(XMM + 16 * k as u32, &x[0].to_le_bytes());
+            put(XMM + 16 * k as u32 + 8, &x[1].to_le_bytes());
+        }
+        put(MXCSR, &self.mxcsr.to_le_bytes());
         b
     }
 
@@ -252,6 +277,10 @@ impl Ctx {
         let mut gpr = [0u64; 16];
         for (k, g) in gpr.iter_mut().enumerate() {
             *g = q(GPR + 8 * k as u32);
+        }
+        let mut xmm = [[0u64; 2]; 16];
+        for (k, x) in xmm.iter_mut().enumerate() {
+            *x = [q(XMM + 16 * k as u32), q(XMM + 16 * k as u32 + 8)];
         }
         Ctx {
             gpr,
@@ -273,6 +302,9 @@ impl Ctx {
             gen_at: d(GEN_AT),
             gen_: d(GEN),
             pad: 0,
+            xmm,
+            mxcsr: d(MXCSR),
+            pad2: [0; 3],
         }
     }
 }

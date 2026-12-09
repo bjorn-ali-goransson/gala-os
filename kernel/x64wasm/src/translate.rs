@@ -152,7 +152,17 @@ const STOPA: u32 = 40;
 /// (`ctx::GEN_AT`, `ctx::GEN`).
 const GENA: u32 = 41;
 const GEN: u32 = 42;
-const RUN_LOCALS: [(u32, Val); 2] = [(31, Val::I64), (10, Val::I32)];
+/// XMM0-XMM15 (v128 locals, loaded and stored only where the module
+/// uses them: `Tr::xmm_used`), then vector temporaries.
+const XMM0: u32 = 43;
+const V0: u32 = 59;
+const V1: u32 = 60;
+const V2: u32 = 61;
+/// f64 temporaries (SSE's floating point, `translate::fp`), then i32 ones.
+const D0: u32 = 67;
+const J0: u32 = 73;
+const RUN_LOCALS: [(u32, Val); 5] =
+    [(31, Val::I64), (10, Val::I32), (24, Val::V128), (6, Val::F64), (4, Val::I32)];
 
 const OUT: Label = Label::at(0);
 const TOP: Label = Label::at(1);
@@ -225,7 +235,12 @@ struct Tr<'a, C: Code> {
     /// The block's instructions retired before this one.
     k: u32,
     known: Known,
+    /// The XMM registers the module's code reads or writes (bit r).
+    xmm_used: u16,
 }
+
+mod fp;
+mod sse;
 
 /// Translates the region around `entry` into a module.
 pub fn translate<C: Code>(code: &mut C, entry: u64, opts: Options) -> Result<Module, Refused> {
@@ -242,6 +257,7 @@ pub fn translate<C: Code>(code: &mut C, entry: u64, opts: Options) -> Result<Mod
         next: entry,
         k: 0,
         known: Known::Unknown,
+        xmm_used: 0,
     };
     tr.blocks.try_reserve(1).map_err(|_| Refused::Oom)?;
     tr.blocks.extend([BlockInfo { rip: entry, insns: 0, guest_len: 0, stop: None }]);
@@ -327,6 +343,11 @@ impl<C: Code> Tr<'_, C> {
             f.i64_load(at);
             f.local_set(local);
         }
+        for r in (0..16u32).filter(|r| self.xmm_used & (1 << r) != 0) {
+            f.local_get(CTX);
+            f.v128_load(ctx::XMM + 16 * r);
+            f.local_set(XMM0 + r);
+        }
         let out = f.block();
         let top = f.loop_();
         debug_assert!(out == OUT && top == TOP);
@@ -367,6 +388,11 @@ impl<C: Code> Tr<'_, C> {
             f.local_get(CTX);
             f.local_get(local);
             f.i64_store(at);
+        }
+        for r in (0..16u32).filter(|r| self.xmm_used & (1 << r) != 0) {
+            f.local_get(CTX);
+            f.local_get(XMM0 + r);
+            f.v128_store(ctx::XMM + 16 * r);
         }
         f.local_get(EXIT);
         f.code.finish()
@@ -2272,7 +2298,7 @@ impl<C: Code> Tr<'_, C> {
                     f.local_set(r);
                 }
             }
-            _ => return Err(Unsup),
+            _ => return self.sse(i),
         }
         Ok(Flow::Next)
     }

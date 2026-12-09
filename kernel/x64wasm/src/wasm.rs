@@ -3,7 +3,8 @@
 //! translated code needs: function types, an imported shared memory
 //! (the threads proposal's `0x03` limits flag), functions, exports and
 //! code; the numeric, memory, local and control instructions of chapter
-//! 5.4.
+//! 5.4, the threads proposal's atomic accesses and the vector
+//! instructions (5.4.8, the `0xFD` prefix) translated SSE needs.
 //!
 //! Allocation is fallible: a builder that cannot grow remembers it
 //! (`failed`) and ignores what follows, and `finish` reports it, so the
@@ -20,6 +21,9 @@ pub struct Oom;
 pub enum Val {
     I32,
     I64,
+    F64,
+    /// The fixed-width SIMD proposal's 128-bit vector (spec 2.0, 5.3.2).
+    V128,
 }
 
 impl Val {
@@ -27,6 +31,8 @@ impl Val {
         match self {
             Val::I32 => 0x7f,
             Val::I64 => 0x7e,
+            Val::F64 => 0x7c,
+            Val::V128 => 0x7b,
         }
     }
 }
@@ -379,6 +385,125 @@ impl Func {
         }
     }
 
+    // ---- atomics (threads proposal: the 0xFE prefix) ----------------------
+
+    fn atomic(&mut self, op: u8, align: u32, offset: u32) {
+        self.code.byte(0xfe);
+        self.mem(op, MemArg { align, offset });
+    }
+
+    /// A sequentially consistent load of `size` bytes (1, 2, 4, 8),
+    /// zero-extended to i64: `i64.atomic.load{8,16,32}_u`/`i64.atomic.load`.
+    /// The address must be a multiple of `size` (else it traps).
+    pub fn i64_atomic_load_n(&mut self, size: u8, offset: u32) {
+        match size {
+            1 => self.atomic(0x14, 0, offset),
+            2 => self.atomic(0x15, 1, offset),
+            4 => self.atomic(0x16, 2, offset),
+            _ => self.atomic(0x11, 3, offset),
+        }
+    }
+
+    /// A sequentially consistent store of the i64's low `size` bytes.
+    pub fn i64_atomic_store_n(&mut self, size: u8, offset: u32) {
+        match size {
+            1 => self.atomic(0x1b, 0, offset),
+            2 => self.atomic(0x1c, 1, offset),
+            4 => self.atomic(0x1d, 2, offset),
+            _ => self.atomic(0x18, 3, offset),
+        }
+    }
+
+    /// An atomic read-modify-write of `size` bytes: `kind` 0 add, 1 sub,
+    /// 2 and, 3 or, 4 xor, 5 xchg (`i64.atomic.rmw*.{add,...}_u`); the old
+    /// value (zero-extended) is left on the stack.
+    pub fn i64_atomic_rmw_n(&mut self, kind: u8, size: u8, offset: u32) {
+        // i32.atomic.rmw.add is 0x1e; per operation 7 opcodes: i32, i64,
+        // i32 8_u, i32 16_u, i64 8_u, i64 16_u, i64 32_u.
+        let base = 0x1e + 7 * u32::from(kind);
+        let (op, align) = match size {
+            1 => (base + 4, 0),
+            2 => (base + 5, 1),
+            4 => (base + 6, 2),
+            _ => (base + 1, 3),
+        };
+        self.atomic(op as u8, align, offset);
+    }
+
+    /// An atomic compare-exchange of `size` bytes (expected, replacement
+    /// on the stack, i64): the old value, zero-extended.
+    pub fn i64_atomic_cmpxchg_n(&mut self, size: u8, offset: u32) {
+        match size {
+            1 => self.atomic(0x4c, 0, offset),
+            2 => self.atomic(0x4d, 1, offset),
+            4 => self.atomic(0x4e, 2, offset),
+            _ => self.atomic(0x49, 3, offset),
+        }
+    }
+
+    /// `atomic.fence` (0xFE 0x03 0x00).
+    pub fn atomic_fence(&mut self) {
+        self.code.bytes(&[0xfe, 0x03, 0x00]);
+    }
+
+    /// A saturating truncation (the 0xFC prefix): `i64.trunc_sat_f32_s`
+    /// (4), `i64.trunc_sat_f64_s` (6).
+    pub fn trunc_sat(&mut self, op: u32) {
+        self.code.byte(0xfc);
+        self.code.u32(op);
+    }
+
+    // ---- vectors (the 0xFD prefix, a LEB128 opcode) --------------------------
+
+    /// A vector instruction without immediates.
+    pub fn simd(&mut self, op: u32) {
+        self.code.byte(0xfd);
+        self.code.u32(op);
+    }
+
+    fn simd_mem(&mut self, op: u32, align: u32, offset: u32) {
+        self.simd(op);
+        self.code.u32(align);
+        self.code.u32(offset);
+    }
+
+    /// `v128.load` (unaligned allowed: the hint is 1 byte).
+    pub fn v128_load(&mut self, offset: u32) {
+        self.simd_mem(0x00, 0, offset);
+    }
+
+    pub fn v128_store(&mut self, offset: u32) {
+        self.simd_mem(0x0b, 0, offset);
+    }
+
+    /// `v128.load32_zero`, `v128.load64_zero`: the rest of the vector 0.
+    pub fn v128_load32_zero(&mut self, offset: u32) {
+        self.simd_mem(0x5c, 0, offset);
+    }
+
+    pub fn v128_load64_zero(&mut self, offset: u32) {
+        self.simd_mem(0x5d, 0, offset);
+    }
+
+    /// A 16-byte constant, little-endian.
+    pub fn v128_const(&mut self, v: u128) {
+        self.simd(0x0c);
+        self.code.bytes(&v.to_le_bytes());
+    }
+
+    /// `i8x16.shuffle`: lane k of the result is byte `lanes[k]` of the
+    /// two vectors (0-15 the first, 16-31 the second).
+    pub fn i8x16_shuffle(&mut self, lanes: [u8; 16]) {
+        self.simd(0x0d);
+        self.code.bytes(&lanes);
+    }
+
+    /// A lane instruction (`extract_lane`, `replace_lane`) and its lane.
+    pub fn simd_lane(&mut self, op: u32, lane: u8) {
+        self.simd(op);
+        self.code.byte(lane);
+    }
+
     simple! {
         unreachable = 0x00,
         nop = 0x01,
@@ -442,6 +567,34 @@ impl Func {
         i32_wrap_i64 = 0xa7,
         i64_extend_i32_s = 0xac,
         i64_extend_i32_u = 0xad,
+        f32_eq = 0x5b,
+        f32_ne = 0x5c,
+        f32_lt = 0x5d,
+        f32_gt = 0x5e,
+        f32_le = 0x5f,
+        f32_ge = 0x60,
+        f64_eq = 0x61,
+        f64_ne = 0x62,
+        f64_lt = 0x63,
+        f64_gt = 0x64,
+        f64_le = 0x65,
+        f64_ge = 0x66,
+        f64_neg = 0x9a,
+        f64_trunc = 0x9d,
+        f64_nearest = 0x9e,
+        f64_add = 0xa0,
+        f64_sub = 0xa1,
+        f64_mul = 0xa2,
+        f64_div = 0xa3,
+        i64_trunc_f64_s = 0xb0,
+        f32_convert_i64_s = 0xb4,
+        f32_demote_f64 = 0xb6,
+        f64_convert_i64_s = 0xb9,
+        f64_promote_f32 = 0xbb,
+        i32_reinterpret_f32 = 0xbc,
+        i64_reinterpret_f64 = 0xbd,
+        f32_reinterpret_i32 = 0xbe,
+        f64_reinterpret_i64 = 0xbf,
         i32_extend8_s = 0xc0,
         i32_extend16_s = 0xc1,
         i64_extend8_s = 0xc2,

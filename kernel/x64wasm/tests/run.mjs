@@ -25,7 +25,7 @@ const [inPath, outPath] = process.argv.slice(2);
 const lines = fs.readFileSync(inPath, 'utf8').split('\n');
 
 const CTX = 0x1000;
-const CTX_SIZE = 240;
+const CTX_SIZE = 512;
 const TLB = 0x2000;
 const TLB_ENTRIES = 256;
 const PAGES = 0x10000;

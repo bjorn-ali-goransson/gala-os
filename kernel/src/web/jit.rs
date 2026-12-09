@@ -811,6 +811,8 @@ enum Diff {
     Reg(usize),
     Rip,
     Flags,
+    Xmm(usize),
+    Mxcsr,
     /// A byte the shadow stored: what memory holds (None: unreadable),
     /// what it stored.
     Store(u64, Option<u8>, u8),
@@ -837,7 +839,7 @@ impl Shadow {
     }
 
     /// The module's result against the shadow's: registers, rip, RFLAGS
-    /// (the record converted) and each byte the shadow stored as memory
+    /// (the record converted), the XMM registers and MXCSR, and each byte the shadow stored as memory
     /// now holds it. Compared only when the block ran all of it (an exit
     /// inside it, MEM or INTERP before its end, leaves the shadow ahead)
     /// and read none of KUSER_SHARED_DATA's clocks.
@@ -869,6 +871,10 @@ impl Shadow {
             Some(Diff::Rip)
         } else if cpu.rflags() != self.cpu.rflags() {
             Some(Diff::Flags)
+        } else if let Some(r) = (0..16).find(|&r| cpu.xmm[r] != self.cpu.xmm[r]) {
+            Some(Diff::Xmm(r))
+        } else if cpu.mxcsr != self.cpu.mxcsr {
+            Some(Diff::Mxcsr)
         } else {
             let mut s = space.lock();
             let bytes = &self.log.bytes;
@@ -926,6 +932,20 @@ impl Shadow {
                 self.insns,
                 cpu.rflags(),
                 self.cpu.rflags()
+            ),
+            Diff::Xmm(r) => crate::warn!(
+                "x64wasm: diverged at {rip:#x} in {name} (module {id} block {index}, {} \
+                 instructions): xmm{r} translated {:#034x}, interpreted {:#034x}",
+                self.insns,
+                cpu.xmm[r],
+                self.cpu.xmm[r]
+            ),
+            Diff::Mxcsr => crate::warn!(
+                "x64wasm: diverged at {rip:#x} in {name} (module {id} block {index}, {} \
+                 instructions): mxcsr translated {:#x}, interpreted {:#x}",
+                self.insns,
+                cpu.mxcsr,
+                self.cpu.mxcsr
             ),
             Diff::Store(addr, got, want) => crate::warn!(
                 "x64wasm: diverged at {rip:#x} in {name} (module {id} block {index}, {} \

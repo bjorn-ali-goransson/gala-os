@@ -286,8 +286,8 @@ desktop through `desktop::inject` and bumps `read`.
   after the start`), which is the time to a window. Measured on 4
   processors (Node; Chromium about the same), translated (`x64wasm=off`
   in brackets): the console host's first paint 2.1 s (8.8 s), File
-  Explorer 7.9 s (12 s; in Chromium 5.8 s from the tile's click, 11.5 s
-  interpreted), Task Manager's client area about
+  Explorer 2.3 s (12 s; in Chromium 11.5 s interpreted from the tile's
+  click), Task Manager's client area about
   22 s interpreted (its frame at once; it repaints every second and
   never goes idle).
 - `web: booted in N ms; T threads` and `gala: boot ok` end the boot;

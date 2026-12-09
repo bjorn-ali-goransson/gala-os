@@ -600,7 +600,7 @@ the desktop are the same code.
   (`sched::INDEX_BITS`).
 
 Limits: no disk (programs come in the bundle), no network; programs are
-slow to paint (File Explorer about 8 s to its first idle with the
+slow to paint (File Explorer about 2.3 s to its first idle with the
 translator, 12 s interpreted: ROADMAP WA milestone 6); a
 console program started from the start menu (the Hello window tile)
 starts beside its console host, and while the host is slow its console
@@ -646,20 +646,60 @@ oracle). No other translator was read; nothing is borrowed.
   the page of its *last* byte, so one crossing a page misses (the next
   page is never in the same slot). Accesses are plain `i64.load*` /
   `store*`.
-- **Registers and flags.** A context block per thread (`ctx::Ctx`, 240
+- **Registers and flags.** A context block per thread (`ctx::Ctx`, 512
   bytes, its offsets asserted at compile time): the 16 registers, rip,
   the interpreter's lazy flags record (op, size, a, b, res, carry,
   bits: `x64emu::flags::Flags` field for field), the budget, FS/GS
   bases, the TLB's address, the stop word's address, the MEM exit's
   address and kind, the space's generation word's address and the
-  generation the TLB was filled under. `run(ctx, block)` loads
-  registers and the record into locals, runs, stores them at its one
-  exit. Arithmetic sets the record as `Flags::set` would; a condition
-  whose setter is in the same block is computed from its operands, else
-  through the module's `status` function (flags.rs's `status` in
-  WebAssembly); instructions that set flags wholesale store a `Bits`
-  record, undefined flags included. A program cannot tell where its
-  flags were computed.
+  generation the TLB was filled under, XMM0-XMM15 and MXCSR.
+  `run(ctx, block)` loads registers and the record into locals, runs,
+  stores them at its one exit; the XMM registers are v128 locals
+  loaded and stored the same way, only those the module's code uses
+  (`Tr::xmm_used`). MXCSR stays in the block: an instruction that
+  depends on it reads it there, and one that raises a flag writes it
+  there after its accesses. Arithmetic sets the record as `Flags::set`
+  would; a condition whose setter is in the same block is computed from
+  its operands, else through the module's `status` function (flags.rs's
+  `status` in WebAssembly); instructions that set flags wholesale store
+  a `Bits` record, undefined flags included. A program cannot tell
+  where its flags were computed.
+- **SSE** (`translate::sse`, x64emu's `sse::exec_0f` the reference):
+  the moves (MOVAPS/MOVUPS and the PD forms, MOVDQA/MOVDQU, LDDQU, the
+  MOVNT stores, MOVSS/MOVSD, MOVLPS/MOVHPS and PD, MOVHLPS/MOVLHPS,
+  MOVSLDUP/MOVSHDUP/MOVDDUP, MOVD/MOVQ both ways, MOVNTI), the logic
+  (AND/ANDN/OR/XOR of PS, PD and the integer lanes), every SSE2
+  integer lane operation but PSADBW (PADD/PSUB with and without
+  saturation, PMULLW/PMULHW/PMULHUW/PMULUDQ/PMADDWD, PAVG, PMIN/PMAX,
+  PCMPEQ/PCMPGT, the packs and unpacks, PSHUFD/HW/LW, SHUFPS/PD,
+  UNPCKL/H PS/PD, PINSRW/PEXTRW, PMOVMSKB, MOVMSKPS/PD), the shifts by
+  an immediate and by a register, MFENCE/LFENCE/SFENCE, LDMXCSR and
+  STMXCSR: each one or a few WebAssembly vector instructions with
+  x86's result (a shuffle for every permutation; a shift count past the
+  lane gives zero or the sign as on x86, where WebAssembly's shifts
+  take it modulo the lane: saturated first). A 16-byte operand that
+  must be aligned is tested before its probe: misaligned, the
+  instruction leaves by INTERP and the interpreter raises #GP. A
+  16-byte access is one plain `v128.load`/`store` (WebAssembly has no
+  16-byte atomic, and x86 promises none).
+- **SSE floating point** (`translate::fp`): exact where WebAssembly's
+  one rounding is x86's, tested as the instruction runs and leaving by
+  INTERP (before any change) otherwise. A rounding instruction needs
+  MXCSR.RC = nearest with PE masked, sources that are neither NaN nor
+  denormal nor infinite, and a result that is normal above the smallest
+  normal or a zero that is exact; that leaves no flag but PE, which is
+  computed: a single's sum, product or quotient is made in f64 and
+  rounded once more (53 >= 2 * 24 + 2: the double rounding is
+  innocuous), the sum's error from Knuth's two-sum, the product exact,
+  the quotient inexact exactly when its f64 value is not a single; a
+  double's sum takes the two-sum with its sources below 2^1022.
+  Translated: ADD/SUB/MUL/DIV SS and PS (PS lane by lane in two f64x2
+  halves), ADDSD/SUBSD, UCOMIS/COMIS, CMP PS/PD/SS/SD, MIN/MAX in all
+  four forms (no rounding: only NaN- and denormal-free sources),
+  CVTDQ2PS, CVTSI2SS/SD, CVT(T)SS/SD2SI, CVTSS2SD, CVTSD2SS. The
+  interpreter keeps the double products and quotients, the packed
+  doubles' arithmetic, SQRT, RCP/RSQRT, the horizontal forms and the
+  other conversions.
 - **Exits** (`run`'s result, `ctx.rip` where to go on): NEXT (a rip
   the module has no block for: a branch out of it, any indirect branch,
   RET), INTERP (the instruction at rip is the interpreter's: not
@@ -766,9 +806,13 @@ interpreted`. wasm-test fails a run with any of these
 
 Tests: `kernel/x64wasm`'s own (`cargo test -p x64wasm --release`, Node
 on the PATH or `X64WASM_NODE`; run by `wasm-test` without a filter):
-2,730 instruction forms translated and run in Node from 40 edge-case
-states each, bit-exact against x64emu, the 53 it leaves to the
-interpreter checked refused; random programs over read-only and
+4,756 instruction forms translated and run in Node from 40 edge-case
+states each (XMM lanes at the edges of every width, singles and
+doubles at the edges of the formats, aligned and misaligned 16-byte
+operands, MXCSR as LDMXCSR may set it), bit-exact against x64emu
+(registers, flags, XMM, MXCSR, memory), the 187 it
+leaves to the interpreter checked refused; random programs (SSE forms
+among them) over read-only and
 missing pages; loops (chaining, re-entry, budgets, the stop word and
 the generation); code on missing pages; the `status` and `mulhu`
 helpers; every module through `WebAssembly.validate`. The wasm
@@ -778,12 +822,14 @@ translator's own test programs) with `x64wasm=off`; `wasm-test
 --x64wasm=<mode>` runs every scenario in a mode.
 
 Limits:
-- Not translated yet: SSE (XMM registers are not in the context
-  block), LOCKed instructions, string instructions, RCL/RCR, 16-bit
-  stack forms, SYSCALL; each runs in the interpreter, the module
-  leaving and coming back. File Explorer's start runs 70 % translated,
-  most of the rest SSE moves (MOVD, PSHUFD: the C runtime's string
-  loops).
+- Not translated yet: SSE floating point off its fast path (another
+  rounding mode, an unmasked PE, NaN, denormal or infinite sources, a
+  tiny or overflowing result) and the forms `translate::fp` leaves,
+  PSADBW, MMX, LOCKed instructions, string instructions, RCL/RCR,
+  16-bit stack forms, SYSCALL; each runs in the interpreter, the module
+  leaving and coming back. File Explorer's start runs 86 % translated,
+  most of the rest REP MOVSB (the interpreter counts each byte an
+  instruction) and LOCK CMPXCHG.
 - Compiling is synchronous, in the thread's Worker: a new module pauses
   its thread for 0.2-2 ms (more on a loaded machine). Code that assumes
   it is not paused longer than a clock tick (1 ms here) sees it.
@@ -814,9 +860,13 @@ Open questions:
    the dispatcher (a NEXT exit and a lookup); the tail-call proposal's
    `return_call_indirect` (Chrome 112, Firefox 121, Safari 18.2) and an
    inline cache of a module's own return addresses.
-5. SSE: integer and move forms are exact (XMM in the context block, v128
-   locals); floating point needs MXCSR's rounding and flags, which
-   WebAssembly does not give.
+5. SSE floating point beyond the fast path: WebAssembly rounds to
+   nearest only, raises no flags and may canonicalise a NaN's payload
+   and sign (spec 4.3.3, "NaN propagation"), so another rounding mode,
+   a NaN or a denormal stays the interpreter's. Double products and
+   quotients would need an exact error term (an FMA, which WebAssembly
+   has only as relaxed SIMD, not exact by the spec, or Dekker's split);
+   none is in a measured start.
 6. The size of a module: about 90 bytes per guest instruction, the TLB
    probe inline at every access; a probe function would halve it at a
    call's cost.
