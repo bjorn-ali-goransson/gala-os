@@ -360,13 +360,25 @@ pub const PREBUILT: &[Prebuilt] = &[
     // Linux personality's milestone 2 target (ROADMAP LX); it runs only
     // inside gala.
     // aarch64's: Alpine's static busybox (musl, static PIE; busybox.net
-    // has no aarch64 build), from the release's pinned package (an apk:
-    // gzipped tar streams), for the WSL distribution of the aarch64
-    // images (make_wsl_rootfs).
+    // has no aarch64 build), for the WSL distribution of the aarch64
+    // images (make_wsl_rootfs). An apk: gzipped tar streams.
+    //
+    // STOPGAP, and the revision is the whole of it: Alpine's main
+    // repository serves only the package revision current for the
+    // release and deletes the one before it, so r31 became a 404 and
+    // every branch's boot shards failed at the fetch at once -- not a
+    // scenario failing, the download never completing. The comment here
+    // called it "the release's pinned package", which it is not: a
+    // release's packages keep being rebuilt under it. Alpine has no
+    // archive host to pin against either (`archive.alpinelinux.org`
+    // does not resolve), which is why the glibc pin below can name
+    // Ubuntu's pool and this one cannot. So this will rot again at the
+    // next rebuild, and the replacement is a source that does not move
+    // -- a build of our own, or a mirror we keep (ROADMAP LX).
     Prebuilt {
         name: "busybox-linux-aarch64",
-        url: "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/busybox-static-1.37.0-r31.apk",
-        checksum: "965777e06b94bf11981d5f4ecdfcd577879f4b0dda544294d1dd3f72b217bc75",
+        url: "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/busybox-static-1.37.0-r32.apk",
+        checksum: "677be92640c267bb276d96701dbda9c771fcfea7a08a8b7b43d3b2c67e520834",
         members: &["bin/busybox.static"],
         excludes: &[],
     },
