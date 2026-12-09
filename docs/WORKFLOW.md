@@ -1629,7 +1629,25 @@ milestone 2). Its checks, all in `cargo xtask test`:
   (x86-64 hosts). A new instruction with flags gets its cases there
   (its native `asm!` text and its bytes), with the flags the SDM leaves
   undefined for it masked in `defined`; a floating-point one gets an
-  `fp!` case (`fp_cases`), run under random MXCSR settings.
+  `fp!` case (`fp_cases`), run under random MXCSR settings; an x87 one
+  an `x87!` case (`x87_cases`), run from random FXSAVE images (operands,
+  RC, PC, masks, stack) and compared through the whole image.
+  `X87_RUNS=<n>` sets the runs per x87 case (3000 by default; before a
+  commit that touches `fp80.rs`, `fp80t.rs` or `x87.rs`, run it with
+  100000 or more in a release build: `cargo test --release -p x64emu
+  --test native x87`), `X87_ONLY=<text>` keeps the cases whose
+  instruction text has it. A mismatch prints the input, native and
+  interpreted images: the SDM leaves many corners open (ARCHITECTURE
+  "x86 programs on ARM64", x87), and the processor's answer is the one
+  to take.
+- `user/x87_test` (scenario `x87_test`, twin `arm_x87_test`): x87 cases
+  with the processor's results in `want.rs`. A case added to
+  `cases.rs` needs its row there, recorded by running `harness.rs` and
+  the cases natively on an x86-64 host (a small host program that
+  includes both and prints each case's `Want`). The x86-64 scenario
+  passes under KVM only: TCG's x87 is not the processor's (no
+  precision control, no C1, no stack faults, FSIN through binary64;
+  ROADMAP "Defects known").
 - `user/isa_test` (the `isa_test` scenario, also in the ratchet and run
   natively by gala-um): what the oracle cannot reach, with the
   processor's results written in; a case added there passes natively

@@ -744,3 +744,550 @@ fn sse_floating_point_matches_the_processor() {
         cases.len()
     );
 }
+
+// ---- x87 ----------------------------------------------------------------------
+
+/// An FXSAVE image (the x87 state an x87 case starts from and ends with).
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct Fx([u8; 512]);
+
+/// What a case's memory operand holds before it runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum XMem {
+    /// Random bytes (a store's destination, or no memory operand).
+    Junk,
+    F32,
+    F64,
+    F80,
+    I16,
+    I32,
+    I64,
+    Bcd,
+    /// A control word.
+    Cw,
+    /// An FSTENV/FSAVE image (28 or 14 bytes, then 80 of registers).
+    Env28,
+    Env14,
+}
+
+/// How a case's results are compared.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum XKind {
+    /// Bit for bit (but FOP, FIP and FDP, which say where the last
+    /// instruction was and differ by construction).
+    Exact,
+    /// An environment stored at [rcx] (`n` bytes): its instruction and
+    /// operand pointers and opcode not compared.
+    Env(usize),
+    /// A transcendental instruction: results within the documented error
+    /// (one unit in the last place), C1 only where the results agree.
+    Trans,
+}
+
+struct XCase {
+    text: &'static str,
+    mem: XMem,
+    kind: XKind,
+    native: fn(&mut Fx, &mut [u8; 128], &mut u64, &mut u64) -> (usize, usize),
+}
+
+macro_rules! x87 {
+    ($text:literal, $mem:ident, $kind:expr) => {
+        XCase {
+            text: $text,
+            mem: XMem::$mem,
+            kind: $kind,
+            native: {
+                fn f(
+                    img: &mut Fx,
+                    mem: &mut [u8; 128],
+                    rax: &mut u64,
+                    flags: &mut u64,
+                ) -> (usize, usize) {
+                    let mut save = Fx([0; 512]);
+                    let (s, e): (usize, usize);
+                    // SAFETY: the block saves the whole x87/SSE state,
+                    // loads the case's (no exception pending, so the
+                    // instruction cannot raise #MF; FXSAVE and FXRSTOR do
+                    // not wait), runs the one instruction on it, rax, the
+                    // status flags and the 128 bytes at rcx, saves the
+                    // result and restores the state it found. The labels
+                    // give the instruction's bytes, which are only read.
+                    unsafe {
+                        core::arch::asm!(
+                            "lea {s}, [rip + 2f]",
+                            "lea {e}, [rip + 3f]",
+                            "fxsave64 [{save}]",
+                            "fxrstor64 [{img}]",
+                            "push {f}", "popfq",
+                            "2:",
+                            $text,
+                            "3:",
+                            "pushfq", "pop {f}",
+                            "fxsave64 [{img}]",
+                            "fxrstor64 [{save}]",
+                            save = in(reg) save.0.as_mut_ptr(),
+                            img = in(reg) img.0.as_mut_ptr(),
+                            f = inout(reg) *flags,
+                            s = out(reg) s,
+                            e = out(reg) e,
+                            inout("rax") *rax,
+                            in("rcx") mem.as_mut_ptr(),
+                        )
+                    }
+                    (s, e)
+                }
+                f
+            },
+        }
+    };
+}
+
+fn x87_cases() -> Vec<XCase> {
+    use XKind::*;
+    let t = Trans;
+    vec![
+        // Loads.
+        x87!("fld dword ptr [rcx]", F32, Exact),
+        x87!("fld qword ptr [rcx]", F64, Exact),
+        x87!("fld tbyte ptr [rcx]", F80, Exact),
+        x87!("fld st(0)", Junk, Exact),
+        x87!("fld st(3)", Junk, Exact),
+        x87!("fild word ptr [rcx]", I16, Exact),
+        x87!("fild dword ptr [rcx]", I32, Exact),
+        x87!("fild qword ptr [rcx]", I64, Exact),
+        x87!("fbld tbyte ptr [rcx]", Bcd, Exact),
+        x87!("fld1", Junk, Exact),
+        x87!("fldl2t", Junk, Exact),
+        x87!("fldl2e", Junk, Exact),
+        x87!("fldpi", Junk, Exact),
+        x87!("fldlg2", Junk, Exact),
+        x87!("fldln2", Junk, Exact),
+        x87!("fldz", Junk, Exact),
+        // Stores.
+        x87!("fst dword ptr [rcx]", Junk, Exact),
+        x87!("fstp dword ptr [rcx]", Junk, Exact),
+        x87!("fst qword ptr [rcx]", Junk, Exact),
+        x87!("fstp qword ptr [rcx]", Junk, Exact),
+        x87!("fstp tbyte ptr [rcx]", Junk, Exact),
+        x87!("fst st(3)", Junk, Exact),
+        x87!("fstp st(3)", Junk, Exact),
+        x87!("fstp st(0)", Junk, Exact),
+        x87!("fist word ptr [rcx]", Junk, Exact),
+        x87!("fistp word ptr [rcx]", Junk, Exact),
+        x87!("fist dword ptr [rcx]", Junk, Exact),
+        x87!("fistp dword ptr [rcx]", Junk, Exact),
+        x87!("fistp qword ptr [rcx]", Junk, Exact),
+        x87!("fisttp word ptr [rcx]", Junk, Exact),
+        x87!("fisttp dword ptr [rcx]", Junk, Exact),
+        x87!("fisttp qword ptr [rcx]", Junk, Exact),
+        x87!("fbstp tbyte ptr [rcx]", Junk, Exact),
+        // Arithmetic: registers.
+        x87!("fadd st, st(1)", Junk, Exact),
+        x87!("fadd st(2), st", Junk, Exact),
+        x87!("faddp st(1), st", Junk, Exact),
+        x87!("fmul st, st(1)", Junk, Exact),
+        x87!("fmul st(2), st", Junk, Exact),
+        x87!("fmulp st(1), st", Junk, Exact),
+        x87!("fsub st, st(1)", Junk, Exact),
+        x87!("fsubr st, st(1)", Junk, Exact),
+        x87!(".byte 0xdc, 0xe2", Junk, Exact),
+        x87!(".byte 0xdc, 0xea", Junk, Exact),
+        x87!(".byte 0xde, 0xe1", Junk, Exact),
+        x87!(".byte 0xde, 0xe9", Junk, Exact),
+        x87!("fdiv st, st(1)", Junk, Exact),
+        x87!("fdivr st, st(1)", Junk, Exact),
+        x87!(".byte 0xdc, 0xf2", Junk, Exact),
+        x87!(".byte 0xdc, 0xfa", Junk, Exact),
+        x87!(".byte 0xde, 0xf1", Junk, Exact),
+        x87!(".byte 0xde, 0xf9", Junk, Exact),
+        // Arithmetic: memory.
+        x87!("fadd dword ptr [rcx]", F32, Exact),
+        x87!("fadd qword ptr [rcx]", F64, Exact),
+        x87!("fmul dword ptr [rcx]", F32, Exact),
+        x87!("fmul qword ptr [rcx]", F64, Exact),
+        x87!("fsub dword ptr [rcx]", F32, Exact),
+        x87!("fsubr qword ptr [rcx]", F64, Exact),
+        x87!("fdiv qword ptr [rcx]", F64, Exact),
+        x87!("fdivr dword ptr [rcx]", F32, Exact),
+        x87!("fiadd dword ptr [rcx]", I32, Exact),
+        x87!("fimul word ptr [rcx]", I16, Exact),
+        x87!("fisub dword ptr [rcx]", I32, Exact),
+        x87!("fisubr word ptr [rcx]", I16, Exact),
+        x87!("fidiv dword ptr [rcx]", I32, Exact),
+        x87!("fidivr word ptr [rcx]", I16, Exact),
+        // Others on ST(0).
+        x87!("fsqrt", Junk, Exact),
+        x87!("fabs", Junk, Exact),
+        x87!("fchs", Junk, Exact),
+        x87!("frndint", Junk, Exact),
+        x87!("fscale", Junk, Exact),
+        x87!("fxtract", Junk, Exact),
+        x87!("fprem", Junk, Exact),
+        x87!("fprem1", Junk, Exact),
+        // Comparisons.
+        x87!("fcom st(1)", Junk, Exact),
+        x87!("fcomp st(2)", Junk, Exact),
+        x87!("fcompp", Junk, Exact),
+        x87!("fucom st(1)", Junk, Exact),
+        x87!("fucomp st(2)", Junk, Exact),
+        x87!("fucompp", Junk, Exact),
+        x87!("fcom dword ptr [rcx]", F32, Exact),
+        x87!("fcomp qword ptr [rcx]", F64, Exact),
+        x87!("ficom word ptr [rcx]", I16, Exact),
+        x87!("ficomp dword ptr [rcx]", I32, Exact),
+        x87!("fcomi st, st(1)", Junk, Exact),
+        x87!("fucomi st, st(1)", Junk, Exact),
+        x87!("fcomip st, st(1)", Junk, Exact),
+        x87!("fucomip st, st(1)", Junk, Exact),
+        x87!("ftst", Junk, Exact),
+        x87!("fxam", Junk, Exact),
+        // The stack.
+        x87!("fxch st(1)", Junk, Exact),
+        x87!("fxch st(5)", Junk, Exact),
+        x87!("ffree st(2)", Junk, Exact),
+        x87!(".byte 0xdf, 0xc2", Junk, Exact),
+        x87!("fincstp", Junk, Exact),
+        x87!("fdecstp", Junk, Exact),
+        x87!("fnop", Junk, Exact),
+        x87!("fcmovb st, st(1)", Junk, Exact),
+        x87!("fcmove st, st(2)", Junk, Exact),
+        x87!("fcmovbe st, st(1)", Junk, Exact),
+        x87!("fcmovu st, st(1)", Junk, Exact),
+        x87!("fcmovnb st, st(1)", Junk, Exact),
+        x87!("fcmovne st, st(2)", Junk, Exact),
+        x87!("fcmovnbe st, st(1)", Junk, Exact),
+        x87!("fcmovnu st, st(1)", Junk, Exact),
+        // Control and environment.
+        x87!("fldcw [rcx]", Cw, Exact),
+        x87!("fnstcw [rcx]", Junk, Exact),
+        x87!("fnstsw [rcx]", Junk, Exact),
+        x87!("fnstsw ax", Junk, Exact),
+        x87!("fnclex", Junk, Exact),
+        x87!("fninit", Junk, Exact),
+        x87!("fnstenv [rcx]", Junk, Env(28)),
+        x87!(".byte 0x66, 0xd9, 0x31", Junk, Env(14)),
+        x87!("fldenv [rcx]", Env28, Exact),
+        x87!(".byte 0x66, 0xd9, 0x21", Env14, Exact),
+        x87!("fnsave [rcx]", Junk, Env(108)),
+        x87!(".byte 0x66, 0xdd, 0x31", Junk, Env(94)),
+        x87!("frstor [rcx]", Env28, Exact),
+        x87!(".byte 0x66, 0xdd, 0x21", Env14, Exact),
+        x87!("fwait", Junk, Exact),
+        // Transcendentals.
+        x87!("f2xm1", Junk, t),
+        x87!("fyl2x", Junk, t),
+        x87!("fyl2xp1", Junk, t),
+        x87!("fptan", Junk, t),
+        x87!("fpatan", Junk, t),
+        x87!("fsin", Junk, t),
+        x87!("fcos", Junk, t),
+        x87!("fsincos", Junk, t),
+    ]
+}
+
+/// An 80-bit value: the special encodings (zeros, denormals and
+/// pseudo-denormals, infinities, NaNs, the unsupported ones), values at
+/// the edges of the formats a store rounds to and of the integers,
+/// values that round at a precision's boundary, ordinary ones; sometimes
+/// `near` nudged or negated (cancellation, ties, equal compares).
+fn x87_value(rng: &mut Rng, near: [u8; 10]) -> [u8; 10] {
+    let s: u16 = if rng.next() & 1 == 0 { 0 } else { 0x8000 };
+    let r = rng.next();
+    let int = 1u64 << 63;
+    let (se, sig): (u16, u64) = match rng.next() % 24 {
+        0 => (s, 0),
+        1 => (s, r >> 1 | 1),
+        2 => (s, r | int),
+        3 => (s | 1, r | int),
+        4 => (s | 0x7fff, int),
+        5 => (s | 0x7fff, r | int | 1 << 62),
+        6 => (s | 0x7fff, (r & !(1 << 62)) | int | 1),
+        7 => (0xffff, 0xc000_0000_0000_0000),
+        // Pseudo-infinity, pseudo-NaN, unnormal.
+        8 => (s | if r & 1 == 0 { 0x7fff } else { 1 + (r >> 50) as u16 % 0x7ffe }, r >> 1),
+        9 => (s | (0x7ffe - (r % 4) as u16), r | int),
+        10 => (s | (1 + (r % 70) as u16), r | int),
+        11 | 12 => {
+            let v = u64::from_le_bytes(near[..8].try_into().unwrap());
+            let e = u16::from_le_bytes([near[8], near[9]]);
+            match rng.next() % 4 {
+                0 => (e, v.wrapping_add(1)),
+                1 => (e, v.wrapping_sub(1)),
+                2 => (e ^ 0x8000, v),
+                _ => (e, v),
+            }
+        }
+        // Integers and halves (FIST, FRNDINT, FBSTP).
+        13 => {
+            let k = (rng.next() % 66) as u16;
+            (s | (0x3fff + k), (r | int) & !(u64::MAX >> (k + 2).min(63)))
+        }
+        // A tail that ties or nearly ties at 24, 53 or 64 bits.
+        14 => {
+            let tail = [40, 11, 1][(rng.next() % 3) as usize];
+            let pat = match rng.next() % 3 {
+                0 => 1u64 << (tail - 1),
+                1 => (1u64 << (tail - 1)) - 1,
+                _ => (1u64 << (tail - 1)) + 1,
+            };
+            (
+                s | (0x3fff - 20 + (rng.next() % 40) as u16),
+                ((r | int) & !((1u64 << tail) - 1)) | pat,
+            )
+        }
+        // At the binary32 and binary64 ranges' ends.
+        15 => {
+            let edge: [i32; 8] = [127, 128, -126, -149, -150, 1023, -1022, -1074];
+            let e = edge[(rng.next() % 8) as usize] + (rng.next() % 3) as i32 - 1;
+            (s | (0x3fff + e) as u16, r | int)
+        }
+        // Exactly a binary32 or binary64 value.
+        16 => (s | (0x3fff - 30 + (rng.next() % 60) as u16), (r | int) & !0x7ff),
+        17 => (s | (0x3fff - 30 + (rng.next() % 60) as u16), (r | int) & !0xff_ffff_ffff),
+        // Small values (FSIN, F2XM1...) and moderate ones.
+        18 => (s | (0x3fff - (rng.next() % 70) as u16), r | int),
+        _ => (s | (0x3fff - 20 + (rng.next() % 40) as u16), r | int),
+    };
+    let mut b = [0u8; 10];
+    b[..8].copy_from_slice(&sig.to_le_bytes());
+    b[8..].copy_from_slice(&se.to_le_bytes());
+    b
+}
+
+/// A control word: rounding and precision random, the exceptions mostly
+/// masked (sometimes some not: their responses differ).
+fn x87_fcw(rng: &mut Rng) -> u16 {
+    let masks = if rng.next().is_multiple_of(4) { (rng.next() & 0x3f) as u16 } else { 0x3f };
+    let pc = [0u16, 2, 3, 3, 1][(rng.next() % 5) as usize];
+    let rc = (rng.next() & 3) as u16;
+    0x40 | masks | pc << 8 | rc << 10
+}
+
+/// A status word with nothing pending: flags only where masked, TOP and
+/// the condition codes random.
+fn x87_fsw(rng: &mut Rng, fcw: u16) -> u16 {
+    let flags = (rng.next() as u16) & fcw & 0x3f;
+    let sf = if flags & 1 != 0 && rng.next() & 1 == 0 { 0x40 } else { 0 };
+    let cc = (rng.next() as u16) & 0x4700;
+    let top = (rng.next() as u16 & 7) << 11;
+    flags | sf | cc | top
+}
+
+/// A random x87 state as FXSAVE keeps it (MXCSR at its default).
+fn x87_state(rng: &mut Rng) -> Fx {
+    let mut img = Fx([0; 512]);
+    let fcw = x87_fcw(rng);
+    let fsw = x87_fsw(rng, fcw);
+    let ftw = match rng.next() % 5 {
+        0 | 1 => 0xff,
+        2 => !(1 << ((fsw >> 11) & 7)),
+        _ => rng.next() as u8,
+    };
+    img.0[0..2].copy_from_slice(&fcw.to_le_bytes());
+    img.0[2..4].copy_from_slice(&fsw.to_le_bytes());
+    img.0[4] = ftw;
+    img.0[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+    let mut prev = [0u8; 10];
+    for k in 0..8 {
+        prev = x87_value(rng, prev);
+        img.0[32 + 16 * k..42 + 16 * k].copy_from_slice(&prev);
+    }
+    img
+}
+
+/// The memory a case starts with.
+fn x87_memory(rng: &mut Rng, kind: XMem, img: &Fx) -> [u8; 128] {
+    let mut m = [0u8; 128];
+    for b in m.iter_mut() {
+        *b = rng.next() as u8;
+    }
+    let st0: [u8; 10] = img.0[32..42].try_into().unwrap();
+    match kind {
+        XMem::Junk => {}
+        XMem::F32 => m[..4].copy_from_slice(&(rng.float(false, 0) as u32).to_le_bytes()),
+        XMem::F64 => m[..8].copy_from_slice(&rng.float(true, 0).to_le_bytes()),
+        XMem::F80 => m[..10].copy_from_slice(&x87_value(rng, st0)),
+        XMem::I16 | XMem::I32 | XMem::I64 => m[..8].copy_from_slice(&rng.operand().to_le_bytes()),
+        XMem::Bcd => {
+            let digits = rng.next() % 19;
+            for k in 0..9 {
+                let lo = if 2 * k < digits { rng.next() % 10 } else { 0 };
+                let hi = if 2 * k + 1 < digits { rng.next() % 10 } else { 0 };
+                m[k as usize] = (lo | hi << 4) as u8;
+            }
+            m[9] = if rng.next() & 1 == 0 { 0 } else { 0x80 };
+        }
+        XMem::Cw => m[..2].copy_from_slice(&x87_fcw(rng).to_le_bytes()),
+        XMem::Env28 | XMem::Env14 => {
+            let fcw = x87_fcw(rng);
+            let fsw = x87_fsw(rng, fcw);
+            let ftw = match rng.next() % 3 {
+                0 => 0u16,
+                1 => 0xffff,
+                _ => rng.next() as u16,
+            };
+            let n = if kind == XMem::Env28 { 28 } else { 14 };
+            let step = if n == 28 { 4 } else { 2 };
+            m[0..2].copy_from_slice(&fcw.to_le_bytes());
+            m[step..step + 2].copy_from_slice(&fsw.to_le_bytes());
+            m[2 * step..2 * step + 2].copy_from_slice(&ftw.to_le_bytes());
+            let mut prev = st0;
+            for k in 0..8 {
+                prev = x87_value(rng, prev);
+                m[n + 10 * k..n + 10 * k + 10].copy_from_slice(&prev);
+            }
+        }
+    }
+    m
+}
+
+/// A description of an x87 state for a failure's report: control,
+/// status, tags and the registers from ST(0).
+fn x87_show(img: &[u8; 512]) -> String {
+    let w = |k: usize| u16::from_le_bytes([img[k], img[k + 1]]);
+    let top = usize::from((img[3] >> 3) & 7);
+    let mut s = format!("fcw={:04x} fsw={:04x} ftw={:02x}", w(0), w(2), img[4]);
+    for i in 0..8 {
+        let p = (top + i) & 7;
+        let r = &img[32 + 16 * i..42 + 16 * i];
+        let sig = u64::from_le_bytes(r[..8].try_into().unwrap());
+        let se = u16::from_le_bytes([r[8], r[9]]);
+        let empty = if img[4] & (1 << p) == 0 { "e" } else { "" };
+        s += &format!(" st{i}{empty}={se:04x}:{sig:016x}");
+    }
+    s
+}
+
+/// The x87 part of two FXSAVE images, FOP, FIP and FDP aside.
+fn x87_same(a: &[u8; 512], b: &[u8; 512]) -> bool {
+    a[0..6] == b[0..6] && a[32..160] == b[32..160]
+}
+
+/// A transcendental case's comparison: the registers each within one
+/// unit in the last place, the status words alike but C1. C1 then tells
+/// which way the processor's own approximation was rounded, which a more
+/// accurate value need not share; it is compared where it reports a stack
+/// fault (SF raised by the instruction).
+fn x87_close(input: &[u8; 512], a: &[u8; 512], b: &[u8; 512]) -> bool {
+    if a[0..2] != b[0..2] || a[4] != b[4] {
+        return false;
+    }
+    let mut differ = false;
+    for k in 0..8 {
+        let ra = &a[32 + 16 * k..42 + 16 * k];
+        let rb = &b[32 + 16 * k..42 + 16 * k];
+        if ra == rb {
+            continue;
+        }
+        differ = true;
+        let va = u128::from_le_bytes([ra, &[0u8; 6]].concat().try_into().unwrap());
+        let vb = u128::from_le_bytes([rb, &[0u8; 6]].concat().try_into().unwrap());
+        // Same sign, adjacent encodings (a carry into the exponent
+        // included): the integer bit set on both sides.
+        let mag = |v: u128| {
+            let se = (v >> 64) as u64 & 0x7fff;
+            let sig = v as u64 & !(1 << 63);
+            (se << 63) | sig
+        };
+        if (va ^ vb) >> 79 != 0 || mag(va).abs_diff(mag(vb)) > 1 {
+            return false;
+        }
+    }
+    let fa = u16::from_le_bytes([a[2], a[3]]);
+    let fb = u16::from_le_bytes([b[2], b[3]]);
+    let fin = u16::from_le_bytes([input[2], input[3]]);
+    let stack_fault = fa & !fin & 0x40 != 0;
+    let mask = if differ || !stack_fault { !0x200u16 } else { !0 };
+    fa & mask == fb & mask
+}
+
+#[test]
+fn x87_matches_the_processor() {
+    const MEM: u64 = 0x2000;
+    let mut rng = Rng(0x5851_f42d_4c95_7f2d);
+    let mut failures = Vec::new();
+    let cases = x87_cases();
+    let runs: usize = std::env::var("X87_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
+    let only = std::env::var("X87_ONLY").ok();
+    for case in &cases {
+        if only.as_deref().is_some_and(|o| !case.text.contains(o)) {
+            continue;
+        }
+        for _ in 0..runs {
+            let img = x87_state(&mut rng);
+            let mem = x87_memory(&mut rng, case.mem, &img);
+            let rax = rng.next();
+            let flags_in = (rng.next() & STATUS) | 0x202;
+            // The processor.
+            let (mut nimg, mut nmem, mut nrax, mut nflags) = (img, mem, rax, flags_in);
+            let (s, e) = (case.native)(&mut nimg, &mut nmem, &mut nrax, &mut nflags);
+            // SAFETY: s..e are the bytes of the instruction the block ran
+            // (its own code, mapped and readable).
+            let bytes = unsafe { core::slice::from_raw_parts(s as *const u8, e - s) };
+            // The interpreter.
+            let mut flat = vec![0u8; 0x3000];
+            flat[CODE as usize..CODE as usize + bytes.len()].copy_from_slice(bytes);
+            flat[MEM as usize..MEM as usize + 128].copy_from_slice(&mem);
+            let mut bus = Flat(flat);
+            let mut cpu = Cpu { rip: CODE, ..Cpu::default() };
+            cpu.gpr[0] = rax;
+            cpu.gpr[1] = MEM;
+            cpu.set_rflags(flags_in);
+            cpu.fxrstor(&img.0);
+            let exit = x64emu::run(&mut cpu, &mut bus, 1);
+            let mut ours = [0u8; 512];
+            cpu.fxsave(&mut ours);
+            let omem = &bus.0[MEM as usize..MEM as usize + 128];
+            let mem_ok = match case.kind {
+                XKind::Env(n) => {
+                    // The environment's pointers and opcode aside.
+                    let (from, to) = if n == 28 || n == 108 { (12, 28) } else { (6, 14) };
+                    omem[..from] == nmem[..from] && omem[to..] == nmem[to..]
+                }
+                _ => omem == nmem,
+            };
+            let state_ok = match case.kind {
+                XKind::Trans => x87_close(&img.0, &nimg.0, &ours),
+                _ => x87_same(&nimg.0, &ours),
+            };
+            if exit != Exit::Budget
+                || cpu.rip != CODE + bytes.len() as u64
+                || !state_ok
+                || !mem_ok
+                || cpu.gpr[0] != nrax
+                || cpu.rflags() & STATUS != nflags & STATUS
+            {
+                failures.push(format!(
+                    "{}:\n  in      {} mem={:02x?} flags={:#x}\n  native  {} mem={:02x?} rax={:#x} \
+                     flags={:#x}\n  interp  {} mem={:02x?} rax={:#x} flags={:#x} ({exit:?})",
+                    case.text,
+                    x87_show(&img.0),
+                    &mem[..16],
+                    flags_in & STATUS,
+                    x87_show(&nimg.0),
+                    &nmem[..16],
+                    nrax,
+                    nflags & STATUS,
+                    x87_show(&ours),
+                    &omem[..16],
+                    cpu.gpr[0],
+                    cpu.rflags() & STATUS,
+                ));
+            }
+        }
+    }
+    let mut per: std::collections::BTreeMap<&str, usize> = Default::default();
+    for f in &failures {
+        *per.entry(f.split(':').next().unwrap()).or_default() += 1;
+    }
+    let shown: Vec<_> = failures.iter().take(30).collect();
+    assert!(
+        failures.is_empty(),
+        "{} mismatches of {} cases; per case {per:?}:\n{}",
+        failures.len(),
+        cases.len(),
+        shown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n")
+    );
+}

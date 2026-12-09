@@ -337,3 +337,52 @@ fn segment_registers_read_as_windows_selectors() {
     cpu.gpr[RAX] = 0x63;
     assert_eq!(run(&mut cpu, &mut mem, 1), Exit::Exception { vector: GP, error: 0x60, cr2: None });
 }
+
+/// An unmasked x87 exception is raised as #MF by the next waiting x87
+/// instruction or WAIT, at that instruction, and not by the non-waiting
+/// FN forms (SDM Vol. 1 8.6, 8.7): the status word keeps it until FNCLEX.
+#[test]
+fn x87_exceptions_fault_at_the_next_waiting_instruction() {
+    use x64emu::cpu::MF;
+    let cw = 0x3000u32.to_le_bytes();
+    let mut code = vec![
+        0xdb, 0xe3, // fninit
+        0xd9, 0x2d, cw[0], cw[1], cw[2], cw[3], // fldcw [0x3000]: ZE unmasked
+        0xd9, 0xe8, // fld1
+        0xd9, 0xee, // fldz
+        0xde, 0xf9, // fdivp st(1), st: 1 / 0, ZE pending
+        0xdf, 0xe0, // fnstsw ax: does not wait
+    ];
+    let fnop = CODE + code.len() as u64;
+    code.extend_from_slice(&[0xd9, 0xd0]); // fnop: waits, #MF
+    let (mut cpu, mut mem) = compat(&code);
+    mem.put(0x3000, &0x037bu16.to_le_bytes());
+    match go(&mut cpu, &mut mem, 100) {
+        Exit::Exception { vector, .. } => assert_eq!(vector, MF),
+        e => panic!("{e:?}"),
+    }
+    assert_eq!(cpu.rip, fnop, "#MF is reported at the waiting instruction");
+    // ZE, ES and B in the status word FNSTSW read.
+    assert_eq!(cpu.gpr[RAX] as u16 & 0x8084, 0x8084);
+
+    // WAIT faults the same way; FNCLEX clears what is pending.
+    let mut code = code[..code.len() - 2].to_vec();
+    let wait = CODE + code.len() as u64;
+    code.push(0x9b); // wait
+    let (mut cpu, mut mem) = compat(&code);
+    mem.put(0x3000, &0x037bu16.to_le_bytes());
+    match go(&mut cpu, &mut mem, 100) {
+        Exit::Exception { vector, .. } => assert_eq!((vector, cpu.rip), (MF, wait)),
+        e => panic!("{e:?}"),
+    }
+    code.pop();
+    code.extend_from_slice(&[0xdb, 0xe2, 0x9b, 0xd9, 0xd0]); // fnclex; wait; fnop
+    let ud2 = CODE + code.len() as u64;
+    code.extend_from_slice(&[0x0f, 0x0b]); // ud2
+    let (mut cpu, mut mem) = compat(&code);
+    mem.put(0x3000, &0x037bu16.to_le_bytes());
+    match go(&mut cpu, &mut mem, 100) {
+        Exit::Exception { vector, .. } => assert_eq!((vector, cpu.rip), (UD, ud2)),
+        e => panic!("{e:?}"),
+    }
+}

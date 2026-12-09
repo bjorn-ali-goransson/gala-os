@@ -9137,6 +9137,19 @@ Each entry: what, why it matters, the structural fix, the owning item.
   not the test), found by bisecting QEMU's releases, not by reading its
   source for gala's interpreter (CLEAN_ROOM). Item WA.
 
+- **`x87_test`'s boot scenario fails under TCG** (open): QEMU 11.1.3's
+  TCG x87 is not the processor's: it ignores the precision control,
+  leaves C1 clear where the processor reports a rounding up, detects no
+  stack overflow or underflow (so no FLOAT_STACK_CHECK), stores and
+  pops where an unmasked overflow stores nothing, and computes FSIN,
+  FCOS and FPTAN through binary64. The test's results are the
+  processor's (`want.rs`), which the guest gets under KVM, as CI's
+  boots run, and the interpreter gets on ARM64 (`arm_x87_test`
+  passes): the emulated processor is wrong, not the test. Structural
+  fix: as for `isa_test`, a QEMU whose TCG follows the processor (found
+  by trying releases, not by reading its source for the interpreter;
+  CLEAN_ROOM). Item XT.
+
 - **`arm_lx_gimp`'s key release came about 940 ms late** (open): GTK
   took the late release for its autorepeat and typed a key twice. A
   client's input waits while the Wayland server is in a round, so a

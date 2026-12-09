@@ -2870,6 +2870,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_seh_test", "wow64.dll", "Windows/System32"),
     ("wow64_seh_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_seh_crash", "wow64.dll", "Windows/System32"),
+    // The x87 under WOW64: #MF through the 32-bit ntdll's dispatcher.
+    ("x87_test", "wow64.dll", "Windows/System32"),
+    ("x87_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_seh_crash", "x86/ntdll.dll", "Windows/SysWOW64"),
     // The file system redirector: both ntdlls (told apart by their
     // machine), a hosts file and markers in the exempt directories.
@@ -3761,6 +3764,7 @@ const USER_PROGRAMS_X86: &[&str] = &[
     "wow64_import_test",
     "wow64_hotswap_test",
     "wow64_seh_test",
+    "x87_test",
     "wow64_fs_test",
     "wow64_k32_test",
     "wow64_adv_test",
@@ -13839,6 +13843,15 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["wow64_seh_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // The x87 as a 32-bit program sees it (ROADMAP XT step 4): the
+        // processor's results on x86-64, the interpreter's on ARM64
+        // (`arm_x87_test`), and #MF delivered as STATUS_FLOAT_*.
+        name: "x87_test",
+        cmdline: "qemu_exit run=x87_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["x87_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         // WOW64 stage 3: the file system redirector (System32, Sysnative,
         // an exemption, turned off per thread) and the 32-bit environment.
         name: "wow64_fs_test",
@@ -16720,6 +16733,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wow64_thread_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_import_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_seh_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("x87_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_fs_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_k32_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_ucrt_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
