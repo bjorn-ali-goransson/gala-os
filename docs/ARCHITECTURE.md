@@ -2410,8 +2410,13 @@ of the time, and the HPET still advanced exactly with host time). So:
   20 ms delay there let the pulse miss a thread next to four busy loops.
   The same holds for iocp_test's worker (posted to once it is seen in
   NtRemoveIoCompletion, WrQueue), kernel32_sync_test's contenders (seen
-  blocked on the lock), and threadpool_test's callbacks that hold until
-  the main thread is seen inside the close or cancel under test. A
+  blocked on the lock), threadpool_test's callbacks that hold until
+  the main thread is seen inside the close or cancel under test, and
+  waitidle_test's children: their windows are waited for until FindWindow
+  finds them, owned by the child (a 5 s limit failed next to a loaded
+  host), and a child that must not be idle yet waits for a named event
+  the parent sets once it sees its own thread Waiting inside
+  WaitForInputIdle. A
   test's joins and waits for a result have no give-up of their own:
   they wait in 10 s steps, each printing what has happened so far
   (hand-offs, entries, the child not yet ended), and a run that never
@@ -2887,9 +2892,9 @@ current process, -2 = current thread.
   bytes, then SYSTEM_THREAD_INFORMATION entries of 0x50, then the image
   name; CreateTime, ImageName, UniqueProcessId,
   InheritedFromUniqueProcessId, HandleCount; base priority 8; threads
-  show as waiting, with the KWAIT_REASON of the dispatcher wait or
-  delay a thread is in ("Waits"; Executive for any other, running or
-  ready ones included: gala reports no Running or Ready yet); a
+  in a dispatcher wait or delay show Waiting (5) with that wait's
+  KWAIT_REASON ("Waits"), any other Running (2) with reason 0 (gala
+  does not tell a ready thread from a running one); a
   thread's ContextSwitches is
   `sched::context_switches`, 0 in gala-um where the host schedules). A
   short buffer gets STATUS_INFO_LENGTH_MISMATCH and the size needed.
@@ -3812,11 +3817,14 @@ checks, so WaitAll sees a consistent state.
   is how a test knows a new thread has reached its wait (`wait_test`'s
   pulse rounds), which no span of the clock says: a starved machine can
   leave a new thread unstarted for any time ("What a guest's clock
-  follows"). ThreadState is Waiting (5) for every thread, running or
-  not, so "seen waiting" is Waiting with a reason other than Executive
-  (`ntrt::nt64::thread_state`). Limit: gala's condition-variable, SRW
-  and WaitOnAddress waits show WrKeyedEvent where Windows shows
-  WrAlertByThreadId, and no thread shows Running or Ready.
+  follows"). ThreadState is Waiting (5) exactly while the reason is
+  set, Running (2) otherwise (`ntrt::nt64::thread_state`), so a test
+  that cannot name the reason Windows gives a wait still sees the
+  thread in it: `waitidle_test` lets its child go once its own thread
+  is Waiting inside WaitForInputIdle (Executive here). Limit: gala's
+  condition-variable, SRW and WaitOnAddress waits show WrKeyedEvent
+  where Windows shows WrAlertByThreadId, a thread blocked anywhere but
+  a dispatcher wait or a delay shows Running, and none shows Ready.
 - A pulse (NtPulseEvent) releases the waiters waiting at that moment and
   leaves the event unsignaled: all of them for a notification event, the
   one that has waited longest for a synchronization event (whose signal a

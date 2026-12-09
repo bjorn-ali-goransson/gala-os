@@ -267,12 +267,16 @@ pub const PROCESS_ENTRY: usize = 0x100;
 pub const THREAD_ENTRY: usize = 0x50;
 /// KPRIORITY of a normal process / thread.
 const NORMAL_PRIORITY: u32 = 8;
-/// KTHREAD_STATE Waiting: what a snapshot shows of every thread. One in
-/// a dispatcher wait or a delay has that wait's reason (UserRequest for
-/// NtWaitFor*, DelayExecution, WrKeyedEvent), as on Windows; any other
-/// shows Executive (0), running or ready ones included: gala does not
-/// report Running or Ready yet.
+/// KTHREAD_STATE of a thread in a dispatcher wait or a delay: Waiting,
+/// with that wait's reason (UserRequest for NtWaitFor*, DelayExecution,
+/// WrKeyedEvent, Executive for the kernel's own), as on Windows, from the
+/// moment a signal reaches it (`wait::WaitReason`). Any other thread shows
+/// Running and WaitReason 0: gala does not tell a ready thread from a
+/// running one, but a thread that is not Waiting is one no signal is
+/// waking (waitidle_test lets its child go once it sees its own thread
+/// Waiting inside WaitForInputIdle).
 const WAITING: u32 = 5;
+const RUNNING: u32 = 2;
 
 /// Appends `p`'s entry (to be copied to user address `buffer`) to `out`
 /// and links the previous entry to it (NextEntryOffset; the last is 0).
@@ -315,7 +319,8 @@ pub fn push_process(
         put(e, at + 0x38, &NORMAL_PRIORITY.to_le_bytes()); // Priority
         put(e, at + 0x3c, &NORMAL_PRIORITY.to_le_bytes()); // BasePriority
         put(e, at + 0x40, &t.context_switches.to_le_bytes()); // ContextSwitches
-        put(e, at + 0x44, &WAITING.to_le_bytes()); // ThreadState
+        let state = if t.wait_reason.is_some() { WAITING } else { RUNNING };
+        put(e, at + 0x44, &state.to_le_bytes()); // ThreadState
         put(e, at + 0x48, &u32::from(t.wait_reason.unwrap_or(0)).to_le_bytes()); // WaitReason
     }
     // Link the previous entry to this one.
@@ -411,10 +416,11 @@ mod tests {
         assert_eq!(u64_at(t + 0x30), 12);
         assert_eq!(u64_at(t + 0x20), 0x1400);
         assert_eq!(u32_at(t + 0x40), 9);
-        // ThreadState Waiting; WaitReason UserRequest, then Executive.
+        // Waiting with UserRequest; then Running, reason 0.
         assert_eq!(u32_at(t + 0x44), 5);
         assert_eq!(u32_at(t + 0x48), 6);
         assert_eq!(u64_at(t + THREAD_ENTRY + 0x30), 13);
+        assert_eq!(u32_at(t + THREAD_ENTRY + 0x44), 2);
         assert_eq!(u32_at(t + THREAD_ENTRY + 0x48), 0);
         assert_eq!(out[e + 0x38], 10);
         let name = (u64_at(e + 0x40) - base) as usize;
