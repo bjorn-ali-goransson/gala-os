@@ -2456,18 +2456,18 @@ pub(crate) mod traced {
     }
     /// ID2D1DeviceContext::DrawGlyphRun, traced.
     pub(super) extern "system" fn dc1_DrawGlyphRun(
-        _this: Obj,
-        _origin: Point,
-        _run: *const text::GlyphRun,
+        this: Obj,
+        origin: Point,
+        run: *const text::GlyphRun,
         _description: *const u8,
-        _brush: Obj,
+        brush: Obj,
         _measuring: u32,
     ) {
         crate::traced!(
             b"ID2D1DeviceContext::DrawGlyphRun",
-            [_this, _origin, _run, _description, _brush, _measuring]
+            [this, origin, run, _description, brush, _measuring]
         );
-        super::dc1_DrawGlyphRun(_this, _origin, _run, _description, _brush, _measuring)
+        super::dc1_DrawGlyphRun(this, origin, run, _description, brush, _measuring)
     }
     /// ID2D1DeviceContext::DrawImage, traced.
     pub(super) extern "system" fn dc1_DrawImage(
@@ -3007,14 +3007,14 @@ pub(crate) mod traced {
     }
     /// ID2D1RenderTarget::DrawGlyphRun, traced.
     pub(super) extern "system" fn t_DrawGlyphRun(
-        _this: Obj,
-        _origin: Point,
-        _run: *const text::GlyphRun,
-        _brush: Obj,
+        this: Obj,
+        origin: Point,
+        run: *const text::GlyphRun,
+        brush: Obj,
         _mode: u32,
     ) {
-        crate::traced!(b"ID2D1RenderTarget::DrawGlyphRun", [_this, _origin, _run, _brush, _mode]);
-        super::t_DrawGlyphRun(_this, _origin, _run, _brush, _mode)
+        crate::traced!(b"ID2D1RenderTarget::DrawGlyphRun", [this, origin, run, brush, _mode]);
+        super::t_DrawGlyphRun(this, origin, run, brush, _mode)
     }
     /// ID2D1RenderTarget::DrawLine, traced.
     pub(super) extern "system" fn t_DrawLine(
@@ -3052,34 +3052,34 @@ pub(crate) mod traced {
     }
     /// ID2D1RenderTarget::DrawText, traced.
     pub(super) extern "system" fn t_DrawText(
-        _this: Obj,
-        _text: *const u16,
+        this: Obj,
+        text: *const u16,
         length: u32,
-        _format: Obj,
-        _rect: *const RectF,
-        _brush: Obj,
-        _options: u32,
-        _measuring: u32,
+        format: Obj,
+        rect: *const RectF,
+        brush: Obj,
+        options: u32,
+        measuring: u32,
     ) {
         crate::traced!(
             b"ID2D1RenderTarget::DrawText",
-            [_this, _text, length, _format, _rect, _brush, _options, _measuring]
+            [this, text, length, format, rect, brush, options, measuring]
         );
-        super::t_DrawText(_this, _text, length, _format, _rect, _brush, _options, _measuring)
+        super::t_DrawText(this, text, length, format, rect, brush, options, measuring)
     }
     /// ID2D1RenderTarget::DrawTextLayout, traced.
     pub(super) extern "system" fn t_DrawTextLayout(
-        _this: Obj,
-        _origin: Point,
-        _layout: Obj,
-        _brush: Obj,
-        _options: u32,
+        this: Obj,
+        origin: Point,
+        layout: Obj,
+        brush: Obj,
+        options: u32,
     ) {
         crate::traced!(
             b"ID2D1RenderTarget::DrawTextLayout",
-            [_this, _origin, _layout, _brush, _options]
+            [this, origin, layout, brush, options]
         );
-        super::t_DrawTextLayout(_this, _origin, _layout, _brush, _options)
+        super::t_DrawTextLayout(this, origin, layout, brush, options)
     }
     /// ID2D1RenderTarget::EndDraw, traced.
     pub(super) extern "system" fn t_EndDraw(this: Obj, tag1: *mut u64, tag2: *mut u64) -> HResult {

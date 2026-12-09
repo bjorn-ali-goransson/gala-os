@@ -134,17 +134,29 @@ unsafe fn sink<'a>(this: *mut c_void) -> &'a mut Sink {
     unsafe { &mut *this.cast::<Sink>() }
 }
 
+// The sink dwrite calls back into while it turns a laid-out text into
+// geometry; `gen-trace` names each wrapper's method from these
+// (xtask/src/gentrace.rs). Spelled out one by one rather than by a
+// prefix, because these are named for what they do and not for the
+// slots they fill. QueryInterface, AddRef and Release name themselves.
+// gen-trace fn sink_fill_mode ID2D1SimplifiedGeometrySink::SetFillMode
+// gen-trace fn sink_segment_flags ID2D1SimplifiedGeometrySink::SetSegmentFlags
+// gen-trace fn sink_begin ID2D1SimplifiedGeometrySink::BeginFigure
+// gen-trace fn sink_lines ID2D1SimplifiedGeometrySink::AddLines
+// gen-trace fn sink_beziers ID2D1SimplifiedGeometrySink::AddBeziers
+// gen-trace fn sink_end ID2D1SimplifiedGeometrySink::EndFigure
+// gen-trace fn sink_close ID2D1SimplifiedGeometrySink::Close
 static SINK_VTBL: VTable<10> = VTable([
     sink_qi as *const (),
     sink_add_ref as *const (),
     sink_release as *const (),
-    sink_fill_mode as *const (),
-    sink_segment_flags as *const (),
-    sink_begin as *const (),
-    sink_lines as *const (),
-    sink_beziers as *const (),
-    sink_end as *const (),
-    sink_close as *const (),
+    traced::sink_fill_mode as *const (),
+    traced::sink_segment_flags as *const (),
+    traced::sink_begin as *const (),
+    traced::sink_lines as *const (),
+    traced::sink_beziers as *const (),
+    traced::sink_end as *const (),
+    traced::sink_close as *const (),
 ]);
 
 extern "system" fn sink_qi(
@@ -160,11 +172,11 @@ extern "system" fn sink_qi(
     S_OK
 }
 
-extern "system" fn sink_add_ref(_: *mut c_void) -> u32 {
+extern "system" fn sink_add_ref(_this: *mut c_void) -> u32 {
     1
 }
 
-extern "system" fn sink_release(_: *mut c_void) -> u32 {
+extern "system" fn sink_release(_this: *mut c_void) -> u32 {
     1
 }
 
@@ -175,7 +187,7 @@ extern "system" fn sink_fill_mode(this: *mut c_void, mode: u32) {
     unsafe { (*s.path).winding = mode == 1 };
 }
 
-extern "system" fn sink_segment_flags(_: *mut c_void, _: u32) {}
+extern "system" fn sink_segment_flags(_this: *mut c_void, _flags: u32) {}
 
 extern "system" fn sink_begin(this: *mut c_void, start: Point, _begin: u32) {
     // SAFETY: one of our sinks.
@@ -227,7 +239,7 @@ extern "system" fn sink_end(this: *mut c_void, end: u32) {
     }
 }
 
-extern "system" fn sink_close(_: *mut c_void) -> HResult {
+extern "system" fn sink_close(_this: *mut c_void) -> HResult {
     S_OK
 }
 
@@ -318,20 +330,30 @@ unsafe fn renderer<'a>(this: *mut c_void) -> &'a mut Renderer {
     unsafe { &mut *this.cast::<Renderer>() }
 }
 
+// The renderer dwrite draws a laid-out text through. The first three
+// methods are IDWritePixelSnapping's, which IDWriteTextRenderer
+// inherits, and the four Draw ones are its own.
+// gen-trace fn r_snapping IDWritePixelSnapping::IsPixelSnappingDisabled
+// gen-trace fn r_transform IDWritePixelSnapping::GetCurrentTransform
+// gen-trace fn r_dips IDWritePixelSnapping::GetPixelsPerDip
+// gen-trace fn r_glyph_run IDWriteTextRenderer::DrawGlyphRun
+// gen-trace fn r_underline IDWriteTextRenderer::DrawUnderline
+// gen-trace fn r_strikethrough IDWriteTextRenderer::DrawStrikethrough
+// gen-trace fn r_inline IDWriteTextRenderer::DrawInlineObject
 static RENDERER_VTBL: VTable<10> = VTable([
     sink_qi as *const (),
     sink_add_ref as *const (),
     sink_release as *const (),
-    r_snapping as *const (),
-    r_transform as *const (),
-    r_dips as *const (),
-    r_glyph_run as *const (),
-    r_underline as *const (),
-    r_strikethrough as *const (),
-    r_inline as *const (),
+    traced::r_snapping as *const (),
+    traced::r_transform as *const (),
+    traced::r_dips as *const (),
+    traced::r_glyph_run as *const (),
+    traced::r_underline as *const (),
+    traced::r_strikethrough as *const (),
+    traced::r_inline as *const (),
 ]);
 
-extern "system" fn r_snapping(_: *mut c_void, _: *mut c_void, out: *mut i32) -> HResult {
+extern "system" fn r_snapping(_this: *mut c_void, _ctx: *mut c_void, out: *mut i32) -> HResult {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -341,7 +363,7 @@ extern "system" fn r_snapping(_: *mut c_void, _: *mut c_void, out: *mut i32) -> 
     S_OK
 }
 
-extern "system" fn r_transform(this: *mut c_void, _: *mut c_void, out: *mut Matrix) -> HResult {
+extern "system" fn r_transform(this: *mut c_void, _ctx: *mut c_void, out: *mut Matrix) -> HResult {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -354,7 +376,7 @@ extern "system" fn r_transform(this: *mut c_void, _: *mut c_void, out: *mut Matr
     S_OK
 }
 
-extern "system" fn r_dips(this: *mut c_void, _: *mut c_void, out: *mut f32) -> HResult {
+extern "system" fn r_dips(this: *mut c_void, _ctx: *mut c_void, out: *mut f32) -> HResult {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -414,14 +436,14 @@ extern "system" fn r_strikethrough(
 }
 
 extern "system" fn r_inline(
-    _: *mut c_void,
-    _: *mut c_void,
-    _: f32,
-    _: f32,
-    _: *mut c_void,
-    _: i32,
-    _: i32,
-    _: *mut c_void,
+    _this: *mut c_void,
+    _ctx: *mut c_void,
+    _x: f32,
+    _y: f32,
+    _object: *mut c_void,
+    _sideways: i32,
+    _rtl: i32,
+    _effect: *mut c_void,
 ) -> HResult {
     gap(b"ID2D1RenderTarget::DrawTextLayout(an inline object)", 0);
     S_OK
@@ -573,4 +595,158 @@ pub fn draw_text(
     }
     draw_layout(this, pt(r.left, r.top), layout, brush);
     release(layout);
+}
+
+// ==== generated by `cargo xtask gen-trace`: do not edit ====
+/// The wrapper of every vtable slot of this module: each records
+/// the first call that reaches its method, and every call at all
+/// once `trace_from=` has armed one (`cargo xtask gen-trace`).
+pub(crate) mod traced {
+    use super::*;
+    /// IDWritePixelSnapping::GetPixelsPerDip, traced.
+    pub(super) extern "system" fn r_dips(
+        this: *mut c_void,
+        _ctx: *mut c_void,
+        out: *mut f32,
+    ) -> HResult {
+        crate::traced!(b"IDWritePixelSnapping::GetPixelsPerDip", [this, _ctx, out]);
+        let answer = super::r_dips(this, _ctx, out);
+        crate::answered_status!(b"IDWritePixelSnapping::GetPixelsPerDip", answer);
+        answer
+    }
+    /// IDWriteTextRenderer::DrawGlyphRun, traced.
+    pub(super) extern "system" fn r_glyph_run(
+        this: *mut c_void,
+        _ctx: *mut c_void,
+        x: f32,
+        y: f32,
+        _mode: u32,
+        run: *const GlyphRun,
+        _desc: *const c_void,
+        effect: *mut c_void,
+    ) -> HResult {
+        crate::traced!(
+            b"IDWriteTextRenderer::DrawGlyphRun",
+            [this, _ctx, x, y, _mode, run, _desc, effect]
+        );
+        let answer = super::r_glyph_run(this, _ctx, x, y, _mode, run, _desc, effect);
+        crate::answered_status!(b"IDWriteTextRenderer::DrawGlyphRun", answer);
+        answer
+    }
+    /// IDWriteTextRenderer::DrawInlineObject, traced.
+    pub(super) extern "system" fn r_inline(
+        _this: *mut c_void,
+        _ctx: *mut c_void,
+        _x: f32,
+        _y: f32,
+        _object: *mut c_void,
+        _sideways: i32,
+        _rtl: i32,
+        _effect: *mut c_void,
+    ) -> HResult {
+        crate::traced!(
+            b"IDWriteTextRenderer::DrawInlineObject",
+            [_this, _ctx, _x, _y, _object, _sideways, _rtl, _effect]
+        );
+        let answer = super::r_inline(_this, _ctx, _x, _y, _object, _sideways, _rtl, _effect);
+        crate::answered_status!(b"IDWriteTextRenderer::DrawInlineObject", answer);
+        answer
+    }
+    /// IDWritePixelSnapping::IsPixelSnappingDisabled, traced.
+    pub(super) extern "system" fn r_snapping(
+        _this: *mut c_void,
+        _ctx: *mut c_void,
+        out: *mut i32,
+    ) -> HResult {
+        crate::traced!(b"IDWritePixelSnapping::IsPixelSnappingDisabled", [_this, _ctx, out]);
+        let answer = super::r_snapping(_this, _ctx, out);
+        crate::answered_status!(b"IDWritePixelSnapping::IsPixelSnappingDisabled", answer);
+        answer
+    }
+    /// IDWriteTextRenderer::DrawStrikethrough, traced.
+    pub(super) extern "system" fn r_strikethrough(
+        this: *mut c_void,
+        _ctx: *mut c_void,
+        x: f32,
+        y: f32,
+        strikethrough: *const c_void,
+        _effect: *mut c_void,
+    ) -> HResult {
+        crate::traced!(
+            b"IDWriteTextRenderer::DrawStrikethrough",
+            [this, _ctx, x, y, strikethrough, _effect]
+        );
+        let answer = super::r_strikethrough(this, _ctx, x, y, strikethrough, _effect);
+        crate::answered_status!(b"IDWriteTextRenderer::DrawStrikethrough", answer);
+        answer
+    }
+    /// IDWritePixelSnapping::GetCurrentTransform, traced.
+    pub(super) extern "system" fn r_transform(
+        this: *mut c_void,
+        _ctx: *mut c_void,
+        out: *mut Matrix,
+    ) -> HResult {
+        crate::traced!(b"IDWritePixelSnapping::GetCurrentTransform", [this, _ctx, out]);
+        let answer = super::r_transform(this, _ctx, out);
+        crate::answered_status!(b"IDWritePixelSnapping::GetCurrentTransform", answer);
+        answer
+    }
+    /// IDWriteTextRenderer::DrawUnderline, traced.
+    pub(super) extern "system" fn r_underline(
+        this: *mut c_void,
+        _ctx: *mut c_void,
+        x: f32,
+        y: f32,
+        underline: *const c_void,
+        _effect: *mut c_void,
+    ) -> HResult {
+        crate::traced!(
+            b"IDWriteTextRenderer::DrawUnderline",
+            [this, _ctx, x, y, underline, _effect]
+        );
+        let answer = super::r_underline(this, _ctx, x, y, underline, _effect);
+        crate::answered_status!(b"IDWriteTextRenderer::DrawUnderline", answer);
+        answer
+    }
+    /// ID2D1SimplifiedGeometrySink::BeginFigure, traced.
+    pub(super) extern "system" fn sink_begin(this: *mut c_void, start: Point, _begin: u32) {
+        crate::traced!(b"ID2D1SimplifiedGeometrySink::BeginFigure", [this, start, _begin]);
+        super::sink_begin(this, start, _begin)
+    }
+    /// ID2D1SimplifiedGeometrySink::AddBeziers, traced.
+    pub(super) extern "system" fn sink_beziers(
+        this: *mut c_void,
+        beziers: *const [Point; 3],
+        count: u32,
+    ) {
+        crate::traced!(b"ID2D1SimplifiedGeometrySink::AddBeziers", [this, beziers, count]);
+        super::sink_beziers(this, beziers, count)
+    }
+    /// ID2D1SimplifiedGeometrySink::Close, traced.
+    pub(super) extern "system" fn sink_close(_this: *mut c_void) -> HResult {
+        crate::traced!(b"ID2D1SimplifiedGeometrySink::Close", [_this]);
+        let answer = super::sink_close(_this);
+        crate::answered_status!(b"ID2D1SimplifiedGeometrySink::Close", answer);
+        answer
+    }
+    /// ID2D1SimplifiedGeometrySink::EndFigure, traced.
+    pub(super) extern "system" fn sink_end(this: *mut c_void, end: u32) {
+        crate::traced!(b"ID2D1SimplifiedGeometrySink::EndFigure", [this, end]);
+        super::sink_end(this, end)
+    }
+    /// ID2D1SimplifiedGeometrySink::SetFillMode, traced.
+    pub(super) extern "system" fn sink_fill_mode(this: *mut c_void, mode: u32) {
+        crate::traced!(b"ID2D1SimplifiedGeometrySink::SetFillMode", [this, mode]);
+        super::sink_fill_mode(this, mode)
+    }
+    /// ID2D1SimplifiedGeometrySink::AddLines, traced.
+    pub(super) extern "system" fn sink_lines(this: *mut c_void, points: *const Point, count: u32) {
+        crate::traced!(b"ID2D1SimplifiedGeometrySink::AddLines", [this, points, count]);
+        super::sink_lines(this, points, count)
+    }
+    /// ID2D1SimplifiedGeometrySink::SetSegmentFlags, traced.
+    pub(super) extern "system" fn sink_segment_flags(_this: *mut c_void, _flags: u32) {
+        crate::traced!(b"ID2D1SimplifiedGeometrySink::SetSegmentFlags", [_this, _flags]);
+        super::sink_segment_flags(_this, _flags)
+    }
 }
