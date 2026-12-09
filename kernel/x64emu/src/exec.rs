@@ -780,7 +780,8 @@ fn exec<B: Bus>(
             let neg = c.gpr[RAX] & sign(size) != 0;
             set_reg(c, RDX as u8, size, if neg { u64::MAX } else { 0 }, true);
         }
-        0x9b => {} // FWAIT: no unmasked x87 exceptions pending here.
+        // WAIT: #MF for a pending unmasked x87 exception.
+        0x9b => crate::x87::wait(c)?,
         0x9c => {
             // PUSHF: VM and RF read as 0.
             let f = status_bits(c) & !((1 << 16) | (1 << 17));

@@ -23,6 +23,10 @@ pub enum TrapKind {
     FastFail,
     /// A page fault (#PF).
     PageFault,
+    /// An unmasked x87 floating-point exception (#MF): raised by the
+    /// next waiting x87 instruction after the one that caused it, the
+    /// status word telling which (SDM Vol. 1 8.6).
+    X87FloatingPoint,
     /// Anything else.
     Other,
 }

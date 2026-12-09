@@ -1698,6 +1698,32 @@ fn release_space(process: &KArc<Process>) {
     drop(space);
 }
 
+/// An x87 exception's status (#MF), from the status word `fsw` and the
+/// control word `fcw`: the first unmasked exception pending in the SDM's
+/// order of priority (Vol. 1 8.7: invalid operation, a stack fault among
+/// them, then denormal operand, divide by zero, overflow, underflow,
+/// inexact result).
+fn x87_status(fsw: u16, fcw: u16) -> NtStatus {
+    let pending = fsw & !fcw & 0x3f;
+    if pending & 0x01 != 0 {
+        if fsw & 0x40 != 0 {
+            NtStatus::FLOAT_STACK_CHECK
+        } else {
+            NtStatus::FLOAT_INVALID_OPERATION
+        }
+    } else if pending & 0x02 != 0 {
+        NtStatus::FLOAT_DENORMAL_OPERAND
+    } else if pending & 0x04 != 0 {
+        NtStatus::FLOAT_DIVIDE_BY_ZERO
+    } else if pending & 0x08 != 0 {
+        NtStatus::FLOAT_OVERFLOW
+    } else if pending & 0x10 != 0 {
+        NtStatus::FLOAT_UNDERFLOW
+    } else {
+        NtStatus::FLOAT_INEXACT_RESULT
+    }
+}
+
 /// User-mode CPU exceptions: resolved (demand paging, guard pages, COW),
 /// delivered to the process's exception dispatcher, or fatal. The
 /// platform's, and on the aarch64 kernel an x64 thread's from the
@@ -1784,6 +1810,14 @@ fn on_user_exception<T: super::abi::UserTrap>(frame: &mut T, cr2: Option<u64>) {
             );
             terminate_current(status);
             return;
+        }
+        TrapKind::X87FloatingPoint => {
+            // The live x87 state is the program's (the trap changed none
+            // of it): the interpreter's on the aarch64 kernel too, which
+            // keeps it where its FXSAVE image lives.
+            let fx = platform::xstate::save();
+            let fx = fx.legacy();
+            x87_status(u16::from_le_bytes([fx[2], fx[3]]), u16::from_le_bytes([fx[0], fx[1]]))
         }
         TrapKind::PageFault | TrapKind::Other => NtStatus::ACCESS_VIOLATION,
     };
@@ -2105,7 +2139,23 @@ pub fn launch_service(
 
 #[cfg(test)]
 mod tests {
-    use super::{environment_with, expand_environment, number_variable};
+    use super::{NtStatus, environment_with, expand_environment, number_variable, x87_status};
+
+    /// #MF's status: the unmasked exception pending, the first in the
+    /// SDM's priority; a stack fault is the invalid operation with SF.
+    #[test]
+    fn x87_exceptions_have_their_float_status() {
+        // ZE pending, unmasked (the default control word less ZE's mask).
+        assert_eq!(x87_status(0x8084, 0x037b), NtStatus::FLOAT_DIVIDE_BY_ZERO);
+        assert_eq!(x87_status(0x80c1, 0x037e), NtStatus::FLOAT_STACK_CHECK);
+        assert_eq!(x87_status(0x8081, 0x037e), NtStatus::FLOAT_INVALID_OPERATION);
+        // PE and OE pending, both unmasked: overflow first.
+        assert_eq!(x87_status(0x80a8, 0x0350), NtStatus::FLOAT_OVERFLOW);
+        // A masked exception pending with an unmasked one.
+        assert_eq!(x87_status(0x80b0, 0x036f), NtStatus::FLOAT_UNDERFLOW);
+        assert_eq!(x87_status(0x80a2, 0x035d), NtStatus::FLOAT_DENORMAL_OPERAND);
+        assert_eq!(x87_status(0x80a0, 0x035f), NtStatus::FLOAT_INEXACT_RESULT);
+    }
 
     #[test]
     fn environment_variables_expand_as_the_boot_users() {

@@ -59,6 +59,14 @@ impl NtStatus {
     pub const INVALID_SYSTEM_SERVICE: NtStatus = NtStatus(0xc000_001c);
     pub const OBJECT_TYPE_MISMATCH: NtStatus = NtStatus(0xc000_0024);
     pub const INTEGER_DIVIDE_BY_ZERO: NtStatus = NtStatus(0xc000_0094);
+    /// An x87 exception's (#MF), by the unmasked exception pending.
+    pub const FLOAT_DENORMAL_OPERAND: NtStatus = NtStatus(0xc000_008d);
+    pub const FLOAT_DIVIDE_BY_ZERO: NtStatus = NtStatus(0xc000_008e);
+    pub const FLOAT_INEXACT_RESULT: NtStatus = NtStatus(0xc000_008f);
+    pub const FLOAT_INVALID_OPERATION: NtStatus = NtStatus(0xc000_0090);
+    pub const FLOAT_OVERFLOW: NtStatus = NtStatus(0xc000_0091);
+    pub const FLOAT_STACK_CHECK: NtStatus = NtStatus(0xc000_0092);
+    pub const FLOAT_UNDERFLOW: NtStatus = NtStatus(0xc000_0093);
     pub const PRIVILEGED_INSTRUCTION: NtStatus = NtStatus(0xc000_0096);
     pub const BREAKPOINT: NtStatus = NtStatus(0x8000_0003);
     pub const ASSERTION_FAILURE: NtStatus = NtStatus(0xc000_0420);

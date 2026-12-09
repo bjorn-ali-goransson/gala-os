@@ -13,9 +13,11 @@ pub const RBP: usize = 5;
 pub const RSI: usize = 6;
 pub const RDI: usize = 7;
 
-/// The x87 unit's state as FXSAVE stores it: registers as 80-bit values
-/// (in physical order), control, status, the abridged tag word, the last
-/// instruction's opcode and pointers.
+/// The x87 unit's state: the registers as 80-bit values in physical order
+/// (R0-R7; ST(i) is R((TOP + i) mod 8), TOP in the status word's bits
+/// 11-13), control, status, the abridged tag word (bit i: Ri in use), the
+/// last instruction's opcode and pointers. FXSAVE's image has the
+/// registers in stack order.
 #[derive(Clone, Copy, Debug)]
 pub struct X87 {
     pub regs: [[u8; 10]; 8],
@@ -128,9 +130,10 @@ impl Cpu {
         out[16..24].copy_from_slice(&x.fdp.to_le_bytes());
         out[24..28].copy_from_slice(&self.mxcsr.to_le_bytes());
         out[28..32].copy_from_slice(&MXCSR_MASK.to_le_bytes());
-        for (i, r) in x.regs.iter().enumerate() {
+        let top = usize::from((x.fsw >> 11) & 7);
+        for i in 0..8 {
             let at = 32 + 16 * i;
-            out[at..at + 10].copy_from_slice(r);
+            out[at..at + 10].copy_from_slice(&x.regs[(top + i) & 7]);
             out[at + 10..at + 16].fill(0);
         }
         for (i, v) in self.xmm.iter().enumerate() {
@@ -154,8 +157,9 @@ impl Cpu {
         self.x87.fip = q(8);
         self.x87.fdp = q(16);
         self.mxcsr = u32::from_le_bytes([img[24], img[25], img[26], img[27]]) & MXCSR_MASK;
-        for (i, r) in self.x87.regs.iter_mut().enumerate() {
-            r.copy_from_slice(&img[32 + 16 * i..42 + 16 * i]);
+        let top = usize::from((self.x87.fsw >> 11) & 7);
+        for i in 0..8 {
+            self.x87.regs[(top + i) & 7].copy_from_slice(&img[32 + 16 * i..42 + 16 * i]);
         }
         for (i, v) in self.xmm.iter_mut().enumerate() {
             let mut b = [0u8; 16];

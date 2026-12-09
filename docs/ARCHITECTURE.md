@@ -1152,32 +1152,66 @@ on x86-64, unchanged.
   of a thread stopped in 32-bit code says CS 0x23.
 - **x87** is the 32-bit ABI's floating point (a float or double result
   in ST0; MSVC's x86 CRT and most compiled x86 code use it), so it is
-  the main FPU here, where x64 code uses SSE. The interpreter has only
-  the control and status words (FLDCW/FSTCW/FSTSW/FNCLEX/FNINIT): no
-  loads, stores or arithmetic yet, each an `Unimplemented` exit. The
-  design, the interpreter first and exact: the register stack as the
-  FXSAVE image keeps it (eight 80-bit registers, TOP, the abridged tag
-  word: the state CONTEXT's FLOATING_SAVE_AREA and EXTENDED_REGISTERS
-  already convert), 80-bit extended arithmetic in software in `fp`
-  (64-bit significand with its explicit integer bit, 15-bit exponent)
-  rounded by the control word's RC and PC (24, 53 or 64 bits, with the
-  wide exponent range kept: a PC 53 result is not a binary64 one),
-  C0-C3, stack overflow and underflow (IE with SF, C1), the flags IE,
-  DE, ZE, OE, UE, PE and the masks; an unmasked exception pending
-  raises #MF (vector 16) at the next waiting x87 instruction (SDM Vol.
-  1 8.6). Pseudo-denormal, pseudo-infinity, pseudo-NaN and unnormal
-  encodings are invalid operands as the SDM says. FSQRT, FPREM/FPREM1,
-  FSCALE, FXTRACT, FRNDINT and the integer and BCD conversions have
-  exactly defined results; the transcendental ones (FSIN, FCOS,
-  FSINCOS, FPTAN, FPATAN, F2XM1, FYL2X, FYL2XP1) are specified to an
-  accuracy, not bit for bit, and follow the processor (the oracle).
-  The oracle is `tests/native.rs` extended to x87: each instruction run
-  natively on the x86-64 host and interpreted from the same state,
-  results, C0-C3 and flags compared bit for bit under every RC and PC.
-  The interpreter is in turn the oracle for any later translation of
-  x87 to NEON, which may take only the cases whose bits binary64
-  arithmetic reproduces and leaves the rest to it, as the JIT does for
-  SSE ("The x64 JIT on ARM64", "Floating point").
+  the main FPU here, where x64 code uses SSE. The interpreter has all of
+  it (D8-DF and WAIT), exactly as the processor computes it:
+  - **State**: `X87` (`cpu.rs`) keeps the eight 80-bit registers in
+    physical order, TOP in FSW bits 11-13, the abridged tag word,
+    FCW, FOP, FIP and FDP; `Cpu::fxsave`/`fxrstor` rotate the registers
+    by TOP into FXSAVE's ST order, so the image the platform keeps (the
+    CONTEXT's FltSave, WOW64_CONTEXT's ExtendedRegisters and the
+    FloatSave wow64.dll derives from it) is the processor's.
+  - **Arithmetic** (`fp80.rs`): extended values in software (`Ext`:
+    sign-exponent and the 64-bit significand with its integer bit),
+    every result rounded once by RC to PC's 24, 53 or 64 bits with the
+    15-bit exponent kept (a PC 53 result is not a binary64 one); loads,
+    stores (single, double, extended, 16/32/64-bit integers, FISTTP,
+    18-digit BCD), FADD/FSUB/FMUL/FDIV and their R and P forms, FSQRT,
+    FPREM/FPREM1, FRNDINT, FSCALE, FXTRACT, FABS/FCHS, the compares
+    (FCOM, FUCOM, FCOMI, FUCOMI, FICOM, FTST, FXAM), FXCH, FCMOVcc,
+    FFREE, FINCSTP/FDECSTP, the constants, FLDCW/FSTCW/FSTSW,
+    FSTENV/FLDENV and FSAVE/FRSTOR (16- and 32-bit forms).
+  - **Exceptions**: IE (with SF and C1 for stack overflow and
+    underflow), DE, ZE, OE, UE and PE as the status word's sticky bits
+    with ES and B; the masked responses; the unmasked ones (no result
+    for an invalid, denormal or divide-by-zero operation; a register's
+    overflow or underflow wrapped by 2^24576; a store to memory leaves
+    it as it was); an unmasked exception pending raises #MF (vector 16)
+    at the next waiting x87 instruction or WAIT, before it runs (the
+    six FN forms do not wait; SDM Vol. 1 8.6). The NT layer delivers
+    #MF as the first unmasked exception pending in the SDM's priority:
+    STATUS_FLOAT_STACK_CHECK (IE with SF), FLOAT_INVALID_OPERATION,
+    FLOAT_DENORMAL_OPERAND, FLOAT_DIVIDE_BY_ZERO, FLOAT_OVERFLOW,
+    FLOAT_UNDERFLOW, FLOAT_INEXACT_RESULT (`nt::process::x87_status`,
+    the hardware's #MF on x86-64 too, CR0.NE set).
+  - **What the SDM leaves open, as the processor does it** (each found
+    by the oracle): a stack overflow or underflow is checked before an
+    operand's conversion, an unmasked DE stops arithmetic (DE alone, C1
+    clear) but not a load; a denormal result at PC 24 or 53 keeps that
+    precision's bits below the smallest normal exponent; tininess is
+    detected after rounding (a value that rounds up to the smallest
+    normal is no underflow); a memory operand's DE comes only when no
+    NaN decides and the stack does not underflow; FIST, FISTTP and
+    FBSTP raise no DE; the constants round by RC with no flag; FNOP,
+    FCMOVcc and FCOMI keep C1 (but for a stack fault); FCMOVcc with an
+    empty operand is an underflow whatever the condition; compares set
+    their condition codes or EFLAGS even when an unmasked exception
+    stops the pop; FPREM's quotient bits are C0 = Q2, C3 = Q1, C1 = Q0,
+    a partial remainder reduces by 2^(32 + (d - 32) mod 32); FSCALE by
+    ±0 normalizes a pseudo-denormal.
+  - **Transcendentals** (FSIN, FCOS, FSINCOS, FPTAN, FPATAN, F2XM1,
+    FYL2X, FYL2XP1): not yet, an `Unimplemented` exit.
+  The oracle is `kernel/x64emu/tests/native.rs`'s `x87_matches_the_processor`:
+  127 instructions, each run natively on the x86-64 host and
+  interpreted from the same FXSAVE image (random and edge operands:
+  denormals, pseudo-denormals, unnormals, NaNs, ties at each
+  precision, under random RC, PC, masks and stack states), the image,
+  the memory and EFLAGS compared bit for bit, the transcendentals'
+  registers within one unit (`X87_RUNS` per instruction, 3000 by
+  default; `X87_ONLY` filters by name). `user/x87_test` is the end to
+  end test (below). The interpreter is in turn the oracle for any later
+  translation of x87 to NEON, which may take only the cases whose bits
+  binary64 arithmetic reproduces and leaves the rest to it, as the JIT
+  does for SSE ("The x64 JIT on ARM64", "Floating point").
 - **Observability**: the start line and the `process start` event's
   machine (`x86`); an unimplemented 32-bit instruction is the
   interpreter's ledger row and warn line with its bytes, module and the
@@ -1185,7 +1219,7 @@ on x86-64, unchanged.
   counts both modes' instructions, the `x64jit:` line wow64.dll's.
 - **Limits**: no translation of 32-bit code (interpreted only, about
   0.2 M instructions/s under TCG); not implemented (an `Unimplemented`
-  exit, #UD): x87 beyond its control words, IRETD in 32-bit code, ARPL,
+  exit, #UD): IRETD in 32-bit code, ARPL,
   LES/LDS, BOUND, INTO and the BCD instructions (DAA, DAS, AAA, AAS,
   AAM, AAD), MMX; no descriptor tables (only Windows' selectors exist,
   every segment flat but FS).
@@ -1194,7 +1228,12 @@ Its tests: `kernel/x64emu/tests/compat.rs` (the 32-bit encodings'
 lengths, the transitions through IRETQ and RETF, far transfers'
 selector checks, SYSCALL's #UD, esp's wrap, PUSHAD/POPAD, one-byte
 INC/DEC, 4 GiB wrap, string instructions on esi/edi/ecx, the selectors'
-values); `cargo xtask x64emu-decode-check`, which decodes gala's x86
+values, #MF at the next waiting x87 instruction); `tests/native.rs`'s
+x87 oracle (above); `user/x87_test` (scenario `x87_test` and its twin
+`arm_x87_test`: 46 exact cases and the transcendentals with the
+processor's results recorded in `want.rs`, and #MF through a vectored
+handler as STATUS_FLOAT_DIVIDE_BY_ZERO and FLOAT_STACK_CHECK);
+`cargo xtask x64emu-decode-check`, which decodes gala's x86
 images in 32-bit mode against objdump; and the WOW64 scenarios run as
 `arm_<name>` twins (`ARM64_WOW64_TWINS` in xtask, a ratchet).
 
@@ -1219,8 +1258,10 @@ are never disassembled.
   ARM64"), `exec` (integer, control flow, string, system), `sse` (SSE,
   SSE2 and SSE3: moves, logic and integer lanes, the floating-point
   arithmetic, comparisons and conversions, MXCSR, FXSAVE/FXRSTOR), `fp`
-  (IEEE 754 binary32 and binary64 in software), `x87`
-  (control and status words, FNINIT), `flags`, `cpu` (`Cpu`: the
+  (IEEE 754 binary32 and binary64 in software), `x87` (the x87's
+  instructions, its stack, exceptions and #MF; "x86 programs on
+  ARM64"), `fp80` (80-bit extended arithmetic, the conversions and
+  their rounding), `fp80t` (the transcendentals), `flags`, `cpu` (`Cpu`: the
   general registers, rip, flags, FS/GS bases, XMM, MXCSR, the x87
   state as FXSAVE keeps it; the `Bus` trait; `Exit`) and `cpuid`.
 - **`run(cpu, bus, budget) -> Exit`**: instructions until one leaves
@@ -1274,7 +1315,8 @@ are never disassembled.
   LAHF/SAHF, SYSCALL, NX, RDTSCP, long mode; a brand string. No SSE3
   bit: its SSE part is implemented (x64 code built for Rust's and MSVC's
   baseline uses MOVSHDUP and MOVDDUP without asking CPUID, gala's own
-  gdi32 and dwrite do), FISTTP waits for the x87 arithmetic. Nothing
+  gdi32 and dwrite do) and so is FISTTP, but setting it changes the
+  paths every program that asks takes, a step of its own. Nothing
   later, no XSAVE (the enabled state is x87 and SSE), no RDSEED
   (leaf 7 is beyond the highest leaf). A bit is added with its
   instructions.
@@ -1315,8 +1357,7 @@ are never disassembled.
   instructions per second in a release build (median of the gala-um
   programs; 20-29 between the quartiles), 2-4 in a debug build: no block
   cache yet, every instruction decoded every time.
-- **Not yet** (an `Unimplemented` exit: a ledger row and #UD): x87
-  arithmetic and value loads and stores (FISTTP with them), RCPPS and
+- **Not yet** (an `Unimplemented` exit: a ledger row and #UD): RCPPS and
   RSQRTPS, MMX, the 0F38/0F3A maps (SSSE3, SSE4.1), VEX, far control
   transfers to selectors other than 0x23 and 0x33 (#GP), the 32-bit
   mode's own gaps ("x86 programs on ARM64", limits). #XM reaches the program as STATUS_ACCESS_VIOLATION: the
@@ -2966,7 +3007,9 @@ holds the user's registers.
 not resolve becomes an NTSTATUS: #DE INTEGER_DIVIDE_BY_ZERO, #BP
 BREAKPOINT (with the int3's own address), #UD ILLEGAL_INSTRUCTION, #PF
 ACCESS_VIOLATION with information (0 read / 1 write / 8 execute,
-address), #GP PRIVILEGED_INSTRUCTION; guard pages raise their own codes
+address), #GP PRIVILEGED_INSTRUCTION, #MF the STATUS_FLOAT_* of the
+first unmasked x87 exception pending (from the live status and control
+words; "x86 programs on ARM64", x87); guard pages raise their own codes
 ("Guard pages and stacks"). If the process's ntdll exports
 KiUserExceptionDispatcher, the kernel pushes the frame described in
 "x87/SSE/AVX state" (CONTEXT at a new aligned rsp, EXCEPTION_RECORD at

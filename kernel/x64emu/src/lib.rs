@@ -25,6 +25,7 @@ pub mod flags;
 /// Public for the x64 JIT's tests, whose AArch64 simulator models the
 /// processor's floating point with it (kernel/x64jit/tests/sim).
 pub mod fp;
+mod fp80;
 mod sse;
 mod x87;
 
