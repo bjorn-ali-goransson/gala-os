@@ -121,6 +121,14 @@ pub mod wow64 {
     /// Where gala keeps the CPU area: in the 64-bit TEB's second page,
     /// past the structure (which ends before 0x1900).
     pub const TEB64_CPU_AREA: u64 = 0x1a00;
+    /// Below it, [0x1900, 0x1a00): the x64 JIT's return-address stack
+    /// on ARM64 (`x64jit::regs::RAS_TEB_TOP`), past the x64 TEB's
+    /// structure too.
+    #[cfg(target_arch = "aarch64")]
+    const _: () = assert!(
+        ::x64jit::regs::RAS_TEB_TOP <= TEB64_CPU_AREA
+            && ::x64jit::regs::RAS_TEB_TOP - ::x64jit::regs::RAS_BYTES >= 0x1900
+    );
 
     /// The CPU area (gala's layout but for the WOW64_CPURESERVED header):
     /// the thread's 32-bit registers while it is not running 32-bit code

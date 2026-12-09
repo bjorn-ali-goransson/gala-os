@@ -1,0 +1,17 @@
+[package]
+name = "gala_wasm"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# gala in WebAssembly (ROADMAP WA; docs/GALA_WEB.md): the kernel library's
+# `web` platform as a module for wasm32-unknown-unknown with threads.
+# Built only by `cargo xtask wasm` (the flags and the rebuilt standard
+# library are there); wasm/js loads it in Node or a browser page.
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+kernel = { path = "../kernel", default-features = false, features = ["web"] }

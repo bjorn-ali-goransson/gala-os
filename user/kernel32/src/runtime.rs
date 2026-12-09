@@ -285,29 +285,62 @@ pub extern "system" fn QueryMemoryResourceNotification(h: Handle, state: *mut Bo
 }
 
 /// IsWow64GuestMachineSupported(machine, *supported): whether WOW64 runs
-/// programs of that machine type: x86 (IMAGE_FILE_MACHINE_I386) on an x64
-/// machine, as on 64-bit Windows on x64 (ARCHITECTURE "Plan: WOW64"); no
-/// other, and none on ARM64 (gala has no x86 emulation there).
+/// programs of that machine type here: those `machine_attributes` puts in
+/// WOW64's container (x86 on an x64 or an ARM64 machine).
 #[unsafe(no_mangle)]
 pub extern "system" fn IsWow64GuestMachineSupported(machine: u16, supported: *mut Bool) -> i32 {
-    const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
     if supported.is_null() {
         return E_INVALIDARG;
     }
+    let wow64 = machine_attributes(native_machine(), machine) & WOW64_CONTAINER != 0;
     // SAFETY: the caller's output.
-    unsafe {
-        *supported = Bool::from(
-            machine == IMAGE_FILE_MACHINE_I386 && native_machine() == IMAGE_FILE_MACHINE_AMD64,
-        )
-    };
+    unsafe { *supported = Bool::from(wow64) };
     0
 }
 
+/// GetMachineTypeAttributes(machine, *attributes): how this machine runs
+/// code of that machine type (MACHINE_ATTRIBUTES, `machine_attributes`);
+/// S_OK, with 0 for a machine it does not run.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetMachineTypeAttributes(machine: u16, attributes: *mut u32) -> i32 {
+    if attributes.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the caller's output.
+    unsafe { *attributes = machine_attributes(native_machine(), machine) };
+    0
+}
+
+const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 const IMAGE_FILE_MACHINE_I386: u16 = 0x14c;
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
+/// MACHINE_ATTRIBUTES (winnt.h): code of the machine runs in user mode,
+/// in kernel mode, through WOW64 (its file system redirection).
+const USER_ENABLED: u32 = 1;
+const KERNEL_ENABLED: u32 = 2;
+const WOW64_CONTAINER: u32 = 4;
+
+/// Which guests a machine runs, and how: the one place kernel32 answers
+/// it. The native machine's code in both modes; x86 through WOW64 on x64
+/// and on ARM64 (Windows on ARM's WOW64, gala's aarch64 kernel since
+/// ARCHITECTURE "x86 programs on ARM64"); x64 user code on ARM64, which
+/// is emulated in its own process and so no WOW64 guest; nothing else
+/// (32-bit Arm, which Windows 11 24H2 on ARM no longer runs, included).
+fn machine_attributes(native: u16, machine: u16) -> u32 {
+    match (native, machine) {
+        (n, m) if n == m => USER_ENABLED | KERNEL_ENABLED,
+        (IMAGE_FILE_MACHINE_AMD64 | IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386) => {
+            USER_ENABLED | WOW64_CONTAINER
+        }
+        (IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_AMD64) => USER_ENABLED,
+        _ => 0,
+    }
+}
 
 /// The machine the system runs on: KUSER_SHARED_DATA's ImageNumberLow
-/// (0x7ffe0000 + 0x2c; AMD64 0x8664, ARM64 0xaa64).
+/// (0x7ffe0000 + 0x2c; AMD64 0x8664, ARM64 0xaa64), whatever the
+/// process's own machine (an x64 or x86 process on ARM64 is told ARM64).
 fn native_machine() -> u16 {
     // SAFETY: KUSER_SHARED_DATA is mapped read-only in every process.
     unsafe { (0x7ffe_002c as *const u16).read_volatile() }
@@ -603,11 +636,15 @@ pub extern "system" fn WerUnregisterRuntimeExceptionModule(
 }
 
 /// FlushInstructionCache: x86 keeps instruction caches coherent with
-/// stores, nothing to do; ARM64 does not: for this process's code the
-/// range is cleaned to the point of unification and invalidated in the
-/// instruction cache (`arch::sync_code`). Another process's code is
-/// written by the kernel (WriteProcessMemory), whose writes on ARM64 do no
-/// such maintenance yet (ROADMAP AR): recorded.
+/// stores, so the processor needs nothing; NtFlushInstructionCache tells
+/// what else caches code (gala's x64 JIT on ARM64 drops its translations
+/// of the range: code written through another mapping of its memory, a
+/// W^X JIT's double mapping, is seen only so). ARM64 also needs the
+/// range cleaned to the point of unification and invalidated in the
+/// instruction cache (`arch::sync_code`) for this process's code.
+/// Another process's code is written by the kernel (WriteProcessMemory),
+/// whose writes on ARM64 do no such maintenance yet (ROADMAP AR):
+/// recorded.
 #[unsafe(no_mangle)]
 pub extern "system" fn FlushInstructionCache(
     process: Handle,
@@ -624,9 +661,26 @@ pub extern "system" fn FlushInstructionCache(
             super::arch::sync_code(base as usize, size);
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    // 32-bit programs: their WOW64 thunks have no such service yet (and
+    // nothing of theirs is translated).
+    #[cfg(not(target_arch = "x86"))]
+    {
+        // SAFETY: plain values; the kernel validates the handle and the
+        // range.
+        let status = unsafe { NtFlushInstructionCache(process as isize, base as usize, size) };
+        if status != STATUS_SUCCESS {
+            return fail(status, FALSE);
+        }
+    }
+    #[cfg(target_arch = "x86")]
     let _ = (process, base, size);
     TRUE
+}
+
+#[cfg(not(target_arch = "x86"))]
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn NtFlushInstructionCache(process: isize, base: usize, size: usize) -> u32;
 }
 
 /// HRESULT_FROM_NT of a failed status (the NTSTATUS with FACILITY_NT_BIT).

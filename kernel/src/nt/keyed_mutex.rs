@@ -331,7 +331,8 @@ pub fn acquire(
     };
     event("waiting", process, handle, key, 0, 0);
     let objects = [wake];
-    let status = wait::wait_for_alertable(&objects, false, timeout, false);
+    let status =
+        wait::wait_for_alertable(&objects, false, timeout, false, wait::WaitReason::Executive);
     let mut table = TABLE.lock();
     let Some((i, j)) = table.find_waiter(&objects[0]) else {
         // Nothing withdraws an entry but the waiter itself, so this

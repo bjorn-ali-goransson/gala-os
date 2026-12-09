@@ -76,6 +76,9 @@ const WAIT_SITES: &[(&str, &str)] = &[
     ("hosted/mod.rs", "*"),
     ("hosted/sim.rs", "*"),
     ("hosted/threads.rs", "*"),
+    // The web platform's host side (its Threads wrappers).
+    ("web/mod.rs", "prepare_wait"),
+    ("web/threads.rs", "*"),
 ];
 
 /// Walks a function body for calls, remembering the enclosing function and

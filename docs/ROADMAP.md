@@ -64,11 +64,16 @@ The ordering rules in force (set by the owner):
 
 ## Current focus
 
+**In flight (the owner): item WA, gala in a web browser, then item XT.**
+WA's milestones in order, published on gala-os.com when programs run;
+then XT goes on from WA's interpreter to the ARM64 JIT.
+
 **Next (the owner): a laptop that runs gala and takes every release by
 itself.** In order:
 1. **The desktop on ARM** (item AR, "Next" 0): the downloadable
-   aarch64 image boots to a desktop that keyboard and mouse can use,
-   GTK programs on aarch64, `arm_lx_wl_popup`'s hang.
+   aarch64 image boots to a desktop that keyboard and mouse can use
+   (done), GTK programs on aarch64 (done), `arm_lx_wl_popup`'s hang
+   (done: AR "Next" 1).
 2. **The installer** (item IN): gala installed from its USB image onto
    a machine's disk, which then boots by itself.
 3. **Live update working end to end** (items R8 and R9, on item HW's
@@ -187,6 +192,7 @@ has a section under "Open items".
 | LN | Lints before every commit | in progress | `cargo xtask lint` from a committed pre-commit hook: architecture code, check-then-sleep, split atomic operations, hard-coded answers |
 | PT | Portability seams for a second architecture | in progress | the kernel's seam done (`arch`'s interface, the per-architecture ABIs `nt::abi`/`lx::machine`, an aarch64 stub CI checks); gala's DLLs built for ARM64 in CI (stubs where the port is needed); ntrt and the test programs with AR; the ARM64 port itself is in "Later" |
 | HS | Hygiene sweeps | parked | first sweep and its four leftovers done; no further sweeps until gala runs live (the owner) |
+| PS | Performance sweeps | later | wanted, not scheduled (the owner); reads of existing code for one class of performance defect at a time, each finding measured before it is fixed; beside item 12's profile against Windows |
 
 ### NT core services (done, by test)
 
@@ -215,6 +221,7 @@ has a section under "Open items".
 | N1 | Networking: virtio-net, TCP/IP, AFD, ws2_32, UDP | done | `net_echo`, `winsock_test` (also many listeners, a full backlog), `winsock_async_test`, `go_http`, `udp_test`, `udp_echo`; UDP limits, listeners and the socket limit in ARCHITECTURE "Networking" |
 | N2 | Nginx (x64 build, master/worker, zlib, PCRE2, OpenSSL) | done | `nginx`, `nginx_master`, `nginx_tls`; WORKFLOW "Nginx" |
 | N3 | IPv6 sockets: loopback ::1, IPV6_V6ONLY and dual stack, the card's addresses | parked (steps 1 and 2 done: `ipv6_test`: ::1, IPv4-mapped addresses and dual stack, IPV6_V6ONLY, ports per family, AF_UNSPEC localhost; step 3, the card's addresses and AAAA queries, out of scope for now: ARCHITECTURE "Plan: IPv6") | ARCHITECTURE "Plan: IPv6"; Chromium probes AF_INET6 (BR) |
+| N4 | TCP buffers that grow: receive window auto-tuning | later | wanted, not scheduled (the owner); a socket's buffers are fixed at 64 KiB each way when it is made, which caps one download at 64 KiB per round trip (about 1.3 MB/s at 50 ms) where Windows grows the window; measure first |
 | H1-H10 | Toward self-hosting: pipes, busybox, scripts, TinyCC (and itself), make, Lua, build speed, SQLite, file locks | done | `busybox*`, `tcc`, `tcc_self`, `tcc_make`, `lua`, `sqlite`; PERF.md |
 | H11 | busybox httpd and wget over loopback | in progress | Linux busybox done (`lx_httpd`); busybox-w32 and the Winsock client open |
 | WOW | 32-bit x86 programs (WOW64) | done (follow-ups listed) | stages 1-2 done: `wow64_test`, `wow64_thread_test`, `wow64_crash`, `win32_misc_test`'s WOW64 answers; stage 3's 32-bit ntdll, exceptions, APCs, redirection and environment: `wow64_import_test`, `wow64_seh_test`, `wow64_seh_crash`, `wow64_fs_test`; the 32-bit kernel32: `wow64_k32_test`, `wow64_c_test`; the 32-bit msvcrt: `wow64_crt_test`; the 32-bit advapi32 and the registry's 32-bit view: `wow64_adv_test`; the 32-bit crypt32 and ncrypt: `wow64_cert_test`; msi: `wow64_msi_test`; stage 4's 32-bit user32 and gdi32: `wow64_gui_test`; an x86 Inno Setup installer: `wow64_inno`, under `gala install`: `pk_install_inno32`; ARCHITECTURE "Plan: WOW64". Follow-up: import tracing (`imports=`) is unavailable to a 32-bit process, because `GalaImports` (0x7f2c) has no WOW64 descriptor -- its operations pass 64-bit-shaped buffers, so it needs a conversion of its own and not a row of argument kinds; the process is told STATUS_NOT_IMPLEMENTED, lives with it, and leaves `wow64.dll!service 0x7f2c` in the ledger to say so (OBSERVABILITY "Import tracing") |
@@ -228,9 +235,10 @@ has a section under "Open items".
 | LX | Linux personality | in progress | seams 2, 3, 6 and milestone 1 done, seam 4's Linux side (links, case-sensitive directories, modes kept); static busybox runs (milestone 2), TCP sockets, threads, futex, epoll; file mappings, glibc's dynamic programs (LD step 1); seam 5's first core object, AF_UNIX sockets, and memfd (LD step 2)  The aarch64 busybox pin is a **stopgap**: Alpine's main repository serves only the revision current for the release and deletes the one before it, so `busybox-static-1.37.0-r31` became a 404 and every branch's boot shards failed at the fetch at once -- thirteen Linux-personality and WSL scenarios across five of the six shards, none of them a scenario that ran and failed. It is bumped to r32, and it will rot again at the next rebuild: Alpine has no archive host to pin against (`archive.alpinelinux.org` does not resolve), which is why the glibc pin can name Ubuntu's pool and this one cannot. The replacement is a source that does not move -- a static aarch64 busybox we build, or a mirror we keep. |
 | CT | Linux containers: Podman and Docker on Linux, reached from Windows | in progress | the WSL facade's core (`wsl`, `wsl_terminal`); next the Linux side first: rootless Podman, then cgroups, networking, rootful Podman and Docker Engine, nesting, then Kubernetes (k3s, kind); then Docker's Windows CLI over a relayed `\\.\pipe\docker_engine` and Podman for Windows; Docker Desktop in "Later" |
 | LD | Desktop Linux applications | in progress | step 1: dynamically linked glibc programs run through ld.so (`lx_dyn`); step 2: memfd and AF_UNIX sockets with SCM_RIGHTS (`lx_memfd`, `lx_unix`), the Wayland wire format (`wl_abi`) and the first in-kernel Wayland server (wl_compositor, wl_shm, xdg_wm_base, wl_output; toplevels as desktop windows: `lx_wl`), wl_seat input and window control (`lx_wl_input`), weston-simple-shm (`lx_simple_shm`), popups (`lx_wl_popup`); step 3: the first GTK program, its window drawn and clicked (`lx_gtk`, GTK 3 on a Linux root of Ubuntu's packages); step 5: X11 programs through rootless Xwayland, gala its window manager, xterm on a pty (`lx_xterm`), GTK under X11 (`lx_gtk_x11`); step 6's first part: a distribution's desktop in one window (`lx_xdesktop`); step 7: Linux distributions in the start menu (`linux_menu`); step 9: GIMP 3.2 in batch mode, its saved file Ubuntu 26.04's byte for byte (`lx_gimp_batch`; System V shared memory: `lx_shm`; sysinfo: `lx_sysinfo`), and on the desktop: its window, in.png opened, Colors > Invert and File > Export, the exported file Ubuntu 26.04's byte for byte (`lx_gimp`); next: all of GIMP's plug-ins |
-| AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 156 x64 scenarios run on it as ARM64 twins; state dumps at a timeout; Linux programs run on aarch64 too (40 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; next (the owner) the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`) and GTK runs (`arm_lx_gtk`); the popup hang left; `arm_gui_test` wedges about 2.8 s in on an idle host, once or twice in a run and then passes, CPU 0 stopped below the kernel's image and CPU 1 at `PC=0` with no answer to the NMI, so no state dump reaches it (WORKFLOW "An `arm_*` failure on an idle host") |
+| AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 186 x64 scenarios run on it as ARM64 twins, 18 more as x64 code in the interpreter (`arm_x64_*`, XT); state dumps at a timeout; Linux programs run on aarch64 too (50 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: a real ARM64 machine |
 | VM | Virtual machines on gala | later | wanted, not scheduled (the owner); step 1: QEMU's emulation (TCG) as an ordinary program, a small Linux guest booted inside gala; step 2: gala as the hypervisor (VT-x/AMD-V, ARM's EL2) behind Linux's `/dev/kvm`, then the Windows Hypervisor Platform (`WinHvPlatform.dll`) |
-| XT | 64-bit Windows programs on ARM64 | planned | dynamic binary translation of x64 code, then 32-bit x86 (WOW64 on ARM; Office's x86 installer); after AR |
+| WA | gala in a web browser: a WebAssembly backend | in progress | milestones 1 and 3 done (the NT layer and desktop built for WebAssembly, in Node and a browser page; gala's test programs in Node in CI); 2 and 4 under way (the x86-64 interpreter; GUI programs on the canvas, started from the desktop); 5 done on its branch: the page at gala-os.com/try/, live once merged and its bundle published |
+| XT | 64-bit Windows programs on ARM64 | in progress | x64 programs run on the aarch64 kernel, translated by the x64 JIT or in the interpreter (`arm_x64_*` twins); 32-bit x86 programs run there through WOW64, their code translated by the JIT's 32-bit front end, x87 in the interpreter's 32-bit mode (`arm_wow64_*` twins, `arm_x87_test`); next: x87 on NEON, the installers (Office's x86 installer) |
 | AN | Android applications | planned | binder, ART, SwiftShader graphics; x86_64 images first |
 
 ### Desktop, sessions and remote access
@@ -557,6 +565,41 @@ Windows first):
 **Done when**: each leftover has a test whose results match Windows and
 passes on gala and gala-um.
 
+### PS. Performance sweeps
+
+**Goal**: regular reads of existing code for one class of performance
+defect at a time, as HS does for correctness, instead of waiting for a
+slow scenario or a profile to point at each one. It complements "Current
+focus" item 12, which starts from workloads (`bench`, the scenarios'
+programs, Chromium, Python profiled against Windows) and fixes gaps in
+order of size; a sweep starts from the code and finds what those
+workloads do not exercise yet.
+
+**Rules**: a finding is fixed only after a measurement shows it: a
+`bench` entry run on Windows and gala (PERF.md "How to measure"), or a
+scenario's `nt:` line or profile, with the numbers in PERF.md. A finding
+nothing measurable confirms is recorded with why and left alone.
+
+**Classes to sweep** (each a sweep of its own; candidates already known
+in brackets):
+1. Work that grows with the system's size on a hot path: scans of every
+   thread, handle, socket or mapping (the profiler's earlier find:
+   `nt::thread::current` scanned every thread on each system call).
+2. Polling where an event would do (the `net` thread's 1 ms poll while a
+   card exists; virtio devices without interrupts: ARCHITECTURE
+   "Known limits").
+3. Fixed sizes that cap throughput or waste memory (TCP buffers: item
+   N4; virtqueue slot counts).
+4. Copies on data paths (frames copied in and out of virtqueue slots;
+   pixels copied in software on the desktop paths).
+5. Global locks under contention with several CPUs (the network stack's
+   single `STACK` lock; the shared run queue: item S4).
+6. Allocation on fast paths, and memory allocated up front that is
+   mostly unused.
+
+**Done when**: each class has had one sweep, its findings fixed or
+recorded, and its checklist kept in WORKFLOW for new code.
+
 ### S4. SMP, the rest
 
 **Goal**: the remaining multiprocessor pieces, each when a benchmark or
@@ -590,6 +633,43 @@ Linux sockets on the kernel's TCP stack (`lx::socket`, `lx_socket`).
 
 **Next**: busybox-w32's httpd and wget on the NT side, and the tcc-built
 Winsock client.
+
+### N4. TCP buffers that grow: receive window auto-tuning
+
+**Goal**: a TCP connection's buffers sized by its traffic, as Windows
+sizes them: the receive window grows with the connection's
+bandwidth-delay product (Windows' receive window auto-tuning, on by
+default), and a socket that carries little holds little.
+
+**Today**: a socket's buffers are allocated whole when it is made, 64
+KiB each way unless SO_RCVBUF/SO_SNDBUF ask for more (ARCHITECTURE "TCP:
+`net::tcp`"). TCP carries at most one window per round trip, so a
+download on one connection is capped at 64 KiB per round trip: about 64
+MB/s at 1 ms, 3.2 MB/s at 20 ms, 1.3 MB/s at 50 ms. QEMU's user network
+hides it (its round trips are short); a real network (item HW, the
+Office download, Edge) would show it. The same fixed size makes an idle
+connection hold 128 KiB and a listener on 0.0.0.0 256 KiB, against the
+stack's budget of a quarter of memory; that matters only to a workload
+holding thousands of connections, which none of the current targets do.
+
+**Steps**:
+1. Measure: a test program downloading a large file over a link with
+   added latency (about 50 ms) on gala and Windows; if gala's
+   throughput sits at the window-per-round-trip ceiling and Windows'
+   does not, this item is confirmed. If not, it is closed with the
+   numbers.
+2. smoltcp fixes a socket's buffers when it is made and advertises its
+   window from them; a gala patch to the vendored crate (between the
+   `gala: begin`/`gala: end` markers, THIRD_PARTY.md) lets a socket's
+   buffers grow, fallibly and charged to the owner (R6), with window
+   scaling negotiated for the largest size it may reach.
+3. Growth driven by the connection's measured bandwidth and round trip,
+   up to a limit; `events=net` logs each growth with its reason.
+4. Later, if a workload needs it: sockets that start small and grow on
+   demand, so idle connections and listeners cost little.
+
+**Design**: ARCHITECTURE "Networking" (the stack, TCP, the buffer
+budget).
 
 ### P1. Unmodified prebuilt programs
 
@@ -6385,7 +6465,7 @@ on the seams item PT prepared: native ARM64 Windows programs
   arguments (the registers it made the call with: ARM64's x0 is both
   the first argument and the result).
 - The x64 test programs run on ARM64 as twins (`ARM64_TWINS`:
-  `arm_<name>`, the x64 scenario's expectations; 156 of them, with the
+  `arm_<name>`, the x64 scenario's expectations; 186 of them, with the
   network, single-CPU and shipped-program cases): ProcessPrng from the
   kernel (RNDR), RtlCaptureStackBackTrace, NdrClientCall2 and rpcrt4's
   guarded calls, the native machine (KUSER_SHARED_DATA, IsWow64Process2)
@@ -6409,7 +6489,7 @@ on the seams item PT prepared: native ARM64 Windows programs
   argument order, the open flags, `struct stat` and `struct
   epoll_event`, AT_HWCAP, seccomp's architecture and strict mode, the
   signal frame (fpsimd_context), the thread pointer kept across
-  switches; the Linux test programs built for aarch64 (40 `arm_lx_*`
+  switches; the Linux test programs built for aarch64 (50 `arm_lx_*`
   twins, their transcripts real Linux's). Copy-on-write fork now works
   wherever frames are numbered above the managed count (QEMU `virt`'s
   memory starts at 1 GiB).
@@ -6455,43 +6535,331 @@ on the seams item PT prepared: native ARM64 Windows programs
    on x64: their console programs never made it live);
    `desktop_at_boot` and `arm_desktop_at_boot` boot as the images do and
    check the desktop, the start menu from the Windows key and from a
-   click. Left: item 1 below (the popup hang),
-   and the hardware a real machine has (item HW). The aarch64 image's
-   command line is the twin's; x64's adds the Go programs.
-1. `arm_lx_wl_popup`'s hang (open): once on CI, wl_popup_test blocked
-   reading its socket in a roundtrip after the "anchor bottom" popup's
-   commit while the server's thread waited too (a wakeup lost, or a
-   request answered with nothing; the server had served 79 requests
-   and had no events waiting); not reproduced locally (0 of 224 boots
-   with 4 at once beside 2-3 busy host loops), nor on CI since. The
-   state dump now says which (`a round would find work`, each
-   client's socket) and names Linux calls in the flight records.
-2. User mode, the rest: the desktop Linux applications run on aarch64
-   from their roots' arm64 builds (`DEBS_ARM64`): GTK (`arm_lx_gtk`,
-   `arm_lx_gtk_x11`), xterm, a distribution's desktop, GIMP and
-   Inkscape (`arm_lx_xterm`, `arm_lx_xdesktop`, `arm_lx_gimp(_batch)`,
-   `arm_lx_inkscape(_batch)`). arch_prctl_test and signal_test stay x86_64's (the
+   click. Left: the hardware a real machine has (item HW). The
+   aarch64 image's command line is the twin's; x64's adds the Go
+   programs.
+1. `arm_lx_wl_popup`'s hang (done): wl_popup_test blocked for good
+   reading its socket in a roundtrip whose answer the server had
+   written. The cause its state dump fits: the timer preempted the
+   client between `prepare` and the second look of
+   `lx::unix::wait_on` (the answer had come before `prepare`, its wake
+   finding the thread running), and preemption then blocked it as
+   `wait` would. Fixed by the invariant "preemption never
+   blocks a thread" (ARCHITECTURE "Threads and scheduling"). Regression:
+   `onecpu_lx_unix_wait` and its twin widen that window in every
+   AF_UNIX wait (`failpoint=unix_wait:spin:30`, one CPU, unix_test's
+   ping-pong with a forked peer) and must end; with preemption blocking
+   waiters again they hang at the run's limit. A hang of this shape
+   shows in the state dump as `Waiting ... at <site>, off its CPU
+   before its wait`; the flight records carry each preemption there
+   (`preempted-wait`, `wait-resumed`).
+2. User mode, the rest. Done: the desktop Linux applications run on
+   aarch64 from their roots' arm64 builds (`DEBS_ARM64`) and pass in
+   CI's gate: GTK (`arm_lx_gtk`, `arm_lx_gtk_x11`), xterm, a
+   distribution's desktop, GIMP and Inkscape (`arm_lx_xterm`,
+   `arm_lx_xdesktop`, `arm_lx_gimp(_batch)`,
+   `arm_lx_inkscape(_batch)`); their open flakes are under "Known
+   issues and stopgaps". Stay x86-64's by design: arch_prctl_test and signal_test stay x86_64's (the
    call and the sigcontext fields they check are x86's; the aarch64
    signal frame is pipe_test's, id_test's, altstack_test's and
    seccomp_test's).
    xstate_test stays x64's (AVX; ARM64's SVE state is not in
-   gala's ARM64 context). rpcrt4's server routine call puts every
-   argument in integer registers: ARM64 passes floating-point ones in
-   v0-v7 apart, which needs the format string's types.
-3. The firmware's boot-menu countdown (EDK2's BdsWait, 5 s) stalled
-   about one aarch64 boot in 150 under multi-threaded TCG on a loaded
-   host, before the boot loader ran: CPU 0 kept taking its timer tick
-   with nothing held for it (gdb's record: `interrupt_request` 0, the
-   virtual timer re-armed), the countdown did not end, and xtask's
-   timeout handling later woke it. Stopgap: xtask skips the countdown
-   (`-boot menu=on,splash-time=0`; 0 stalls in 1000 boots, and each
-   boot is 5 s shorter). Not found: why the countdown's timer event
-   stops firing (EDK2's TimerDxe and DXE core timer list against QEMU's
-   virtual timer); a debug build of the firmware with its DEBUG_INFO
-   log is the way in.
+   gala's ARM64 context). rpcrt4's server routine takes no structure
+   by value (refused and recorded; ARM64 would pass an HFA in v
+   registers); floats and doubles are placed by the format string's
+   types (`arm_rpc_test`'s Mix and Half).
+3. The firmware's boot-menu countdown hang is QEMU's: a lost main-loop
+   wakeup (QEMU 11.1.3; the code is the same in 11.1.4 and on master).
+   EDK2 writes its variable store just before the countdown (BdsWait,
+   5 s), and pflash_cfi01 writes the store's file synchronously on the
+   vCPU thread with the BQL held (`blk_pwrite`), which polls the main
+   loop's AioContext (`AIO_WAIT_WHILE` -> `aio_poll(qemu_aio_context)`)
+   while the main loop sleeps in its own `ppoll` on the same eventfd
+   with the BQL dropped. That poll drains the wakeup the guest's
+   virtual-timer re-arm sent (`timer_mod` -> `qemu_notify_event`), and
+   `aio_poll` never runs the main loop's `QEMU_CLOCK_VIRTUAL` timers:
+   the expired timer stays queued, CPU 0 sits in WFI, and the
+   countdown, which waits on nothing else, never ends. Anything that
+   runs the main loop ends it (a monitor command, gdb's attach, a disk
+   read), which is why only the countdown showed it. A hung QEMU, read
+   without running its main loop (WORKFLOW "QEMU"): the virtual timer
+   expired 37-57 s before, the main loop in `ppoll` with a timeout of
+   INT32_MAX s (computed while the timer was parked at INT64_MAX between
+   its expiry and the re-arm), bottom halves pending on
+   `qemu_aio_context` with `notified` set and its eventfd at 0; the
+   trace ends with the re-arm and the store's writes (`blk_co_pwritev`).
+   Reproducer: the firmware alone, xtask's aarch64 command line with the
+   countdown on (no `-boot`) and an empty CD, `-trace arm_gt_* -trace
+   blk_co_pwritev`, a deadline on the serial line `BdsDxe: failed to
+   load Boot0001` (8 s idle): 10 of 830 boots hang (2-6 at a time on 4
+   CPUs); with QEMU's main thread at SCHED_IDLE beside busy loops (a
+   main thread slow to run once woken, the race's window), 20 of 42.
+   Under the same two conditions: no file behind the variable store (no
+   `unit=1` drive, so no block writes), 0 of 600 and 0 of 60; QEMU with
+   a fix (after a vCPU thread's `AIO_WAIT_WHILE` on the main context,
+   leave the main loop's notify bottom half pending), 0 of 598 and 0 of
+   60. Done: the pinned QEMU carries that fix (`QEMU_PATCHES`,
+   `xtask/qemu/aio-main-loop-wakeup.patch`, built as `11.1.3-gala1`),
+   checked with the reproducer at SCHED_IDLE on the build `cargo xtask
+   qemu` makes. Test boots still skip the countdown (`-boot
+   menu=on,splash-time=0`), for its 5 s, not for the hang. The patch
+   goes when a QEMU release with a fix is pinned; it was not reported
+   upstream.
+
+4. A real ARM64 machine: every aarch64 scenario so far runs under
+   QEMU's emulation (TCG), which keeps instruction fetch coherent by
+   itself and orders memory more strongly than hardware may, so a
+   missing cache flush or barrier shows only on hardware. First KVM on
+   an ARM64 host (the same `virt` machine, real cores: the scenarios
+   as they are, with `-accel kvm`), then an ARM64 laptop through item
+   HW (its firmware's devices: HW step 4).
 
 **Done when**: the boot scenarios of the native ARM64 test programs pass
 on aarch64 in CI.
+
+### WA. gala in a web browser: a WebAssembly backend
+
+**Goal** (the owner): the real gala kernel in a browser tab, for anyone
+to try from gala-os.com: the NT layer and its desktop compiled to
+WebAssembly, drawn on a canvas, Windows programs run by an x86-64
+user-mode interpreter. Slow on purpose where it must be (the programs),
+native where it can be (the kernel and the shell): a demonstration that
+it is the same system.
+
+**Status**: milestones 1 and 3 done, 5 done on its branch (the page
+at gala-os.com/try/, live once merged), 2 and 4 under way (the interpreter
+crate: its decoder, the integer instructions and SSE/SSE2/SSE3 with
+their oracles; gala-um's `--interp` runs 152 of the 161 gala-um
+programs in a debug build, 111 of them in the ratchet; the web platform
+runs programs: `wasm_hello` and 95 of gala-um's programs in Node, a
+third execution of the suite in CI's `wasm` job; threads start on a
+pool of started Workers; GUI programs on the canvas, started from the
+desktop: gui_test, File Explorer, Task Manager), 6 under way (hot code
+translated to WebAssembly: `x64wasm=on`, the default). The design below
+is ARCHITECTURE "The web platform", "The translator to WebAssembly",
+"The x86-64 interpreter" and docs/GALA_WEB.md; what stays to do is
+milestones 2, 4 and 6, and the page checked in Firefox and Safari.
+
+**Design**:
+- A third platform beside bare metal and gala-um (`hosted`): a `web`
+  feature of the kernel crate on `wasm32-unknown-unknown` (std, no
+  libc), its seams in `kernel/src/web` (threads, waits, clock, memory,
+  console, entropy) as `kernel/src/hosted` implements them for Linux,
+  an `arch` stub for wasm32 with x86-64's register frames shared (the
+  guest stays x86-64: `guest_x64`), and a top-level `wasm/` crate with
+  the exports a hand-written JavaScript loader calls (no wasm-bindgen,
+  no npm dependencies). Not in `web/`: the website's pipeline stays
+  apart and fetches the published bundle.
+- Threads: one Web Worker per NT thread on one shared
+  `WebAssembly.Memory`, waits through `Atomics.wait`/`notify` (gala-um's
+  host thread per NT thread); the browser's main thread only draws and
+  forwards input. Later, Workers as CPUs with gala's own scheduler,
+  once WebAssembly's stack switching (JSPI) is in the browsers.
+- The desktop drawn by the Test presenter into a frame in shared
+  memory, copied to a canvas when it changes; DOM input injected
+  through SESSION_INPUT's path.
+- Shared memory needs cross-origin isolation (COOP/COEP): `cargo xtask
+  wasm-serve` sends the headers; GitHub Pages sets none, so the
+  published page (milestone 5) gets them from a service worker (the
+  coi-serviceworker pattern, written for the page: `web/public/try/
+  coi-sw.js`, scoped to the page's directory). The page explains itself
+  when it is not isolated.
+- Stopgap (named): the standard library is rebuilt with atomics
+  (`-Zbuild-std`), which the pinned stable toolchain allows only with
+  `RUSTC_BOOTSTRAP=1`, set in xtask's wasm build alone; replaced when
+  build-std is stable (the owner chose this over a second, nightly
+  toolchain).
+- wasm32 rather than memory64: guest addresses are `u64` in the NT
+  layer already and the interpreter maps them in software; the cost is
+  the 4 GiB linear memory, revisited if a workload needs more. The
+  code stays width-clean (`try_from` where a `u64` guest size meets a
+  host `usize`) so the switch is a change of target.
+
+**Milestones** (each test first):
+1. Done. The desktop on a canvas, no programs: `wasm_desktop` boots the
+   wasm kernel in Node and runs `desktop_at_boot`'s screen check
+   (taskbar, the start menu from the Windows key and from a click)
+   through SESSION_INPUT; `cargo xtask wasm`, `wasm-test`,
+   `wasm-serve` (`--check`: the same in Playwright's Chromium); CI's
+   `wasm` job.
+2. The x86-64 user-mode interpreter (XT step 1), developed and tested
+   in gala-um first (its tests: the existing x64 test programs), then
+   hello.exe in Node. Under way, in this order (each test first):
+   1. Done: `kernel/x64emu` (decoder; `cargo xtask x64emu-decode-check`
+      against objdump on gala's own binaries).
+   2. Done: the integer instructions and lazy flags, with the native
+      oracle (`kernel/x64emu/tests/native.rs`).
+   3. Done: the platform glue (`kernel/src/arch/x64_interp.rs`) and
+      `um --interp`; CPUID from x64emu's one profile on both platforms
+      (the web platform's gained CX8, CX16 and LAHF).
+   4. Done: `cargo xtask um-test --interp [filter]` and its ratchet
+      (`INTERP_PROGRAMS`, run by `cargo xtask test`): the tier-1
+      programs (abi, args, startup, straddle, kuser, peb, exception,
+      crash, context, fpu) and most of those with DLLs; left out, named
+      in its comment: the ones taking seconds interpreted in a debug
+      build. Still failing: statedump_test and suspend_test (time out:
+      they stop and inspect a thread the processor runs); xstate_test
+      (AVX state; the profile has no XSAVE); wintrust_test (over the
+      60 s deadline even in a release build, computing, not waiting,
+      when it is stopped); in a debug build only (they pass
+      in a release build): cert_test, bcrypt_test, d3d10_1_test and
+      smpcow_test over the deadline, and comctl32_test (its tooltip's
+      autopop timer outruns the interpreter).
+   5. Done: SSE/SSE2 floating point (`x64emu::fp`, exact in software
+      under every MXCSR setting: rounding, DAZ, FZ, the six flags,
+      #XM) and SSE3's SSE part, with the native oracle extended to them;
+      `user/isa_test` (SSE corners and memory forms, the string
+      instructions with DF, CMPXCHG16B, CPUID), the same on Windows,
+      gala-um, `--interp` and the web platform. x87 came with WOW64 on
+      ARM64 (XT step 4.2). Left for when a program needs it: the SSE3
+      bit in CPUID, RCPPS/RSQRTPS, MMX, SSSE3 and SSE4.1. #XM reaches
+      programs as Windows reports it (`xm_test`, `x87_test`).
+   6. The memory and APC programs; 7. atomics and SMP; 8. `user/smc_test`,
+      the block cache and deferred frame frees; 9. kernel32 and the C
+      runtimes.
+   10. Done: the web platform's user mode (spawn and entry through the
+      interpreter, the file bundle, `run=`, the console's line
+      discipline), `wasm_hello` in Node (about 0.2 s from the start to
+      the program's end), and the seed of milestone 3: gala-um's
+      programs as `wasm_<program>` scenarios (`WASM_PROGRAMS`; left
+      out, named in its comment: the network programs, access_test, the
+      processor-pinning ones).
+      `wasm-serve --run=` serves a bundle to the browser page;
+      `--check` runs hello.exe there.
+   11. Go.
+3. Done. gala's test programs headless in Node in CI, a third
+   execution of the suite beside QEMU and gala-um: `WASM_PROGRAMS` (104,
+   about a minute in all on 4 processors), run by `wasm-test` in CI's
+   `wasm` job; a pool of started Workers (docs/GALA_WEB.md "Threads"),
+   so a new thread starts in a millisecond or two instead of tens,
+   each start's latency in the log, the end-of-run report and
+   the state dump. Every Worker joins the shared memory before it runs
+   a thread (`joinMemory`): V8 leaves a new Worker's view of the
+   memory's size behind other Workers' grows for a while, and its
+   bulk memory operations trapped on what the heap had handed out
+   meanwhile (`memory access out of bounds` in `__wasm_init_tls` or a
+   `memcpy`, about 1 run in 50 under load); `memory-check.mjs` in
+   wasm-test holds it, and a trap logs the Worker's view against the
+   heap's.
+4. GUI programs on the canvas (gui_test, taskmgr, explorer); Linux
+   programs through the same interpreter. Under way:
+   - Done: `wasm_gui_test` (gui_test interpreted, gui_test_headless's
+     screen check through the page's input: its window, the start menu,
+     clicks, keys, menus, a combo box, a tooltip, the window menu, the
+     close button; about 18 s); programs start from the desktop on the
+     page (the start menu's Launch, Win+E, Ctrl+Shift+Esc:
+     `action::start_from_menu`), from the page's bundle, which carries
+     the start menu's own programs (`PAGE_PROGRAMS`: Command Prompt,
+     Hello window, Task Manager, File Explorer; 17 files, 4.2 MiB);
+     `wasm_launch` starts gui_test, File Explorer and Task Manager from
+     the desktop and checks their windows, waiting for each program's
+     first idle (`window: <image> is input idle ...`) rather than a
+     time; `wasm-serve --check` starts File Explorer from its tile in
+     Chromium and sees its window (11 s). Task Manager and File Explorer
+     run on the web although their QEMU scenarios do not run in gala-um
+     (those need a screen and Linux programs).
+   - Known: a console program started from the start menu starts beside
+     its console host (`action::start_in_window`), and while the host is
+     slow (interpreted: 8.5 s to its first paint) its console window
+     shows after the program's own and covers it; Windows makes the
+     console before the program runs. The fix: start the program once
+     its console window is up (its host's `GalaConsoleHost` and first
+     window), checked by `wasm_launch` with the Hello window's pixels.
+   - Speed (milestone 6's): File Explorer is idle after about 1.9 s
+     with the translator (12 s interpreted; 99.5 % of its start
+     translated, the rest SYSCALL), the console host's first
+     paint after 2 s (8.8 s); Task Manager's one-second refresh is the
+     next to measure.
+   - Not yet: Linux programs through the interpreter. Not cheap now:
+     the interpreter's part is there (a thread's SYSCALL goes to its
+     personality's dispatcher, `lx::dispatch` for Linux), but neither
+     host platform starts a Linux process yet (gala-um's NOT_IN_UM: "no
+     LX in gala-um"): ELF loading from the bundle and a distribution's
+     root on C: come first, in gala-um, then here.
+5. Done on its branch (live once merged and its page bundle published):
+   "gala in your browser" on gala-os.com/try/ (and /ar/try/).
+   `cargo xtask wasm-page` writes the page bundle (module, the start
+   menu's programs, loader, manifest with sizes, SHA-256s, commit and
+   date; 7.4 MB); images.yml's `page` job publishes main's latest green
+   one to `updates.gala-os.com/web/latest/`, and the website's build
+   takes it (`web/fetch-page.mjs`, every file checked), so neither
+   pipeline starts the other. The page explains itself, downloads
+   nothing until Start, isolates itself through a service worker of its
+   own scope (GitHub Pages sends no COOP/COEP), shows the download's
+   progress, the canvas, where the keyboard goes, a Windows key button
+   and the kernel's log behind a toggle, and says which piece a browser
+   lacks when it cannot run. website.yml fails a build that lost it and
+   runs `npm run check-try` (the built site served without COOP/COEP,
+   in Chromium: isolated after Start, live, File Explorer from its
+   tile, the analytics tag loaded, the home page outside the worker).
+   Not checked yet: Firefox and Safari (the "Done when" below).
+6. Speed. Under way, in this order (each test first):
+   1. Done: the translator to WebAssembly (ARCHITECTURE "The
+      translator to WebAssembly"): `kernel/x64wasm` makes a module of a
+      hot region (from a branch target reached 16 times), the Worker
+      compiles it into the kernel's function table, translated code
+      runs on the kernel's memory through a software TLB with the
+      interpreter's lazy flags, precise at every exit; code pages
+      guarded, written code dropped. `x64wasm=on` (the default), `off`,
+      `diff` (each block against the interpreter: every wasm scenario
+      clean, `WASM_DIFF_TWINS` in CI); `wasm-test --x64wasm=<mode>` runs
+      the list in a mode; the crate's tests in Node (2,730 forms
+      bit-exact against x64emu, random programs, loops, missing pages)
+      run by `wasm-test`. Measured in Node: fpu_test 10x faster,
+      chain_test, cxx_throw and kernel32_py_test 2-4x, the desktop's
+      start (`wasm_launch`) 23.5 s to 15 s; smc_test and isa_test
+      slower (their code is compiled and dropped or run once).
+   2. The translator's next pieces, by what the `x64wasm:` lines show
+      interpreted (the translator's open questions 1-7), each committed
+      on its own:
+      1. Done: SSE's moves, logic, integer lanes, shuffles and shifts
+         (`translate::sse`, the XMM registers in the context block):
+         File Explorer's idle 8 s to 3.3 s (70 % to 84 % translated),
+         `wasm_launch` 14.1 s to 8.6 s, fpu_test unchanged (0.6 s; its
+         loops were integer already).
+      2. Done: SSE's floating point where it is exact under every
+         MXCSR (`translate::fp`: round to nearest, PE computed, the
+         interpreter for the rest): File Explorer's idle 3.3 s to
+         2.3 s (84 % to 86 % translated, none of its floating point
+         left interpreted), `wasm_launch` 8.6 s to 5.4 s, fpu_test
+         unchanged (0.4-0.6 s: x87).
+      3. Done: LOCKed instructions as wasm atomics (a compare-and-exchange
+         loop; misaligned ones interpreted), and the memory-ordering
+         policy: plain accesses on a host the page knows is x86-64,
+         atomic ones (aligned) elsewhere (`x64wasm_order=`). File
+         Explorer's idle 2.3 s to 1.9 s (LOCK CMPXCHG no longer
+         interpreted); atomic accesses cost nothing measurable on its
+         start on an x86-64 host, twice the time on a loop of loads and
+         stores. Next: their cost on an ARM host (ARCHITECTURE's open
+         question 1).
+      4. Done: REP MOVSB/STOSB (64-bit addresses, DF clear) in
+         x64emu's chunks of 4096, probed first and last byte so a fault
+         leaves them to the interpreter untouched, `memory.copy` and
+         `memory.fill` by page: File Explorer's start 86 % to 99.5 %
+         translated (only SYSCALL left interpreted), its idle about
+         the same (1.86 s, 1.81 s), fpu_test unchanged (0.7 s).
+      5. Compiling off the thread (a compile pause is 0.2-2 ms, beyond
+         a 1 ms clock tick; File Explorer's start compiles 462 modules
+         in 138 ms, 0.3 ms each). Not started: a thread's Worker never
+         returns to its event loop, and a browser Worker takes a
+         message, so a Module compiled elsewhere, only there (Node's
+         `receiveMessageOnPort` has no browser counterpart), so
+         `WebAssembly.compile`'s promise and a compile Worker's reply
+         both never arrive. The ways left: a module of one function per
+         block, so that an engine compiling lazily (V8 can) compiles
+         only the blocks that run, or the thread handed to another Worker while its own
+         compiles (ARCHITECTURE's open question 3).
+      6. Done: the shootdown that closes the one-block window of a
+         cross-thread write to code being translated (`x64wasm::shoot`:
+         a mapping change waits for every thread of the space inside
+         translated code to leave at its next block's entry), and the
+         block entered with the generation of its lookup (a dropped
+         module ran when a page was unmapped between the two).
+   3. Workers as CPUs; gala's system DLLs built native, called from
+      emulated code (XT step 3's boundary).
+
+**Done when**: milestone 5's page boots gala and runs a GUI program in
+a current Chrome, Firefox and Safari.
 
 ### XT. 64-bit Windows programs on ARM64
 
@@ -6500,27 +6868,372 @@ since most Windows programs ship for x64 only), through dynamic binary
 translation as Windows' own Prism does: x64 code translated to ARM64
 when it first runs, and cached. After AR runs native programs.
 
+**Done so far** (step 1's start): an x64 program runs on the aarch64
+kernel beside ARM64 ones, its code in the x86-64 interpreter in the
+kernel (`kernel/x64emu`, built for item WA), the NT layer's ABI chosen
+per process (`abi::Guest`), its x64 system DLLs gala's own x64 builds
+from `C:\Windows\SysX8664`, which an x64 process sees as System32 as
+Windows on ARM's x64 programs see its ARM64X DLLs (`nt::sysview`, the
+x64 view of System32: opens below System32 served from SysX8664 where
+it has the name, every name reported back System32's; ARCHITECTURE "x64
+programs on ARM64"; `user/sysdir_test`). The boundary is chosen (step 3
+below): x64 DLLs, the system call boundary translated. 72 x64
+scenarios pass as `arm_x64_*` twins (`ARM64_X64_TWINS`, a ratchet:
+hello, crash, threads, waits, files, sections, copy-on-write, images,
+the ledger, SMP, isa_test, whose SSE is the interpreter's own floating
+point there, and the programs importing gala's DLLs: kernel32_test,
+startup_test, exception_test, context_test, sync_test, apc_test, the
+loader's, the registry's, security, the C runtimes and more). The
+interpreter reaches about 0.12 M instructions/s there under TCG (a
+debug kernel; 2-6 M/s in gala-um's debug build on the host).
+
 **Next**:
-1. An interpreter of user-mode x86-64 for correctness first (the x86-64
-   manuals and Arm's Architecture Reference Manual as the sources); its
-   tests are the existing x64 test programs.
+1. The rest of the interpreter step, on ARM64. Done: x64 DLLs found
+   where an x64 process looks for them and ntdll's path as Windows on
+   ARM reports it (the x64 view of System32, above), and the twins of
+   the programs that import DLLs. Left out of `ARM64_X64_TWINS`, each
+   for its reason (beside the list in xtask):
+   - Diff twins (`ARM64_X64_DIFF_TWINS`) of kernel32_test, pipe_test,
+     actctx_test, msvcrt_test, ucrt_test, commit_test,
+     kernel32_misc_test, kernel32_sync_test, process_test: 85 s to over
+     120 s of run time in `x64jit=diff` (no divergence in what they
+     compared).
+   - kuser_test: it takes the native machine from its own build.
+   - iat_trace_test: `imports=` arms no traps in an x64 process.
+   - suspend_test: its scenario checks a state dump of a program that
+     never ends, and a twin expects the per-process lines of its exit.
+   - The rest of the x86-64 scenarios, not tried yet; WOW64's run as
+     step 4's twins.
+   An x64 process mapping an ARM64-only DLL is not refused as Windows
+   refuses it (ARCHITECTURE "x64 programs on ARM64", limits).
+   IsProcessorFeaturePresent in an x64 process on ARM64 answers the x86
+   instruction-set features from CPUID, the translator's profile (SSE,
+   SSE2, RDTSC, CX16), as an x64 program needs them; what Windows on ARM
+   answers there is still to be observed on its hardware.
 2. A block-at-a-time JIT to ARM64 with a translation cache, lazy flags,
    x87/SSE on NEON, self-modifying code caught through write protection,
    and x64's strong memory ordering kept on ARM64's weaker one (the
-   classic source of multithreaded bugs in translators).
-3. The boundary, measured before choosing: x64 DLLs loaded as on x86-64
-   and the system call boundary translated (the NT layer stays native),
-   or gala's system DLLs native with translated code calling into them
-   (Windows' documented ARM64EC/ARM64X design).
-4. 32-bit x86 programs on ARM64 (WOW64 on ARM): the same translator
-   with a 32-bit x86 front end (its encoding, a 32-bit address space,
-   x87 as the main FPU). On x86-64 gala WOW64 enters 32-bit code
+   classic source of multithreaded bugs in translators). The design:
+   ARCHITECTURE "The x64 JIT on ARM64" (translator at EL1 in safe Rust,
+   translated code at EL0 in the process's own tables, the interpreter
+   for whatever is not translated; the JIT the default, `x64jit=off`
+   the interpreter alone). Its steps, each test first:
+   1. Done: the design written down; the `arm_x64_isa_test` twin
+      (isa_test in the interpreter: the gate of the SSE steps).
+   2. Done: `kernel/x64jit`: the A64 encoder, its 129 golden words
+      checked against the Arm ARM's encodings and by llvm-objdump
+      (`cargo xtask x64jit-check`).
+   3. Done: an AArch64 simulator of the emitted subset (`tests/sim`)
+      and the integer-core translator into a buffer, with differential
+      tests on the host (`tests/diff.rs`): 233 forms natively, by
+      `x64emu` and translated on the simulator; random programs
+      translated against interpreted, faults included (200,000 rounds
+      clean; about 10 host words per guest instruction with the exits,
+      8% of executed instructions left to the interpreter in the random
+      mix). Not done: running the words under qemu-aarch64 user mode
+      (it needs aarch64-linux-user in the pinned QEMU's build).
+   4. Done: the kernel's side: an x64 space's pages always UXN, the
+      guest's execute permission the software bit `SW_EXEC`
+      (host-tested bit for bit); the per-process code cache
+      (execute-only at EL0 above `USER_END`, written through the HHDM,
+      synced for instruction fetch); the EL0 probe (a stub entered as a
+      block is and left by `svc`, checked at the first call of a boot);
+      the boot assertion of T0SZ 16 and TBI0 0. The EL0-readable lookup
+      table waits for step 8, which is what reads it.
+   5. Done: the call into translated code from the interpreter's loop
+      (`jit::call`: the exit's frame saved below the caller's registers
+      and returned to it), the exits (NEXT, SYSCALL, INTERP, EXC; BUDGET
+      is step 7's), the interpreter for what is not translated (a
+      refused rip remembered), the fault mapping through per-block
+      points, an alignment fault interpreted; the tick names the
+      block's rip. The JIT is the default on aarch64: every x64 twin
+      (`arm_x64_<name>`) runs translated and expects the `x64jit:`
+      line; `arm_x64_interp_<name>` runs it again with `x64jit=off`,
+      the interpreter alone.
+   6. Done: `x64jit=diff` (ARCHITECTURE "The x64 JIT on ARM64"): each
+      block also run by the interpreter on a shadow first, exit,
+      registers, RFLAGS and stores compared, divergences reported with
+      both sides' registers, guest bytes and host words;
+      `ARM64_X64_DIFF_TWINS` (the x64 twins but xmodify_test and
+      chain_test) agree on every block compared.
+   7. Done (with step 8): the budget in x28, taken at each block's
+      entry, and the IRQ's mark (an IRQ in translated code subtracts
+      2^62 from the saved x28: the chain ends at its next block and the
+      user-return hook runs, at every IRQ as for an ARM64 thread, so no
+      `user_return_pending` flag is needed); `chain_test` terminates a
+      thread spinning in a translated loop.
+   8. Done: chaining (ARCHITECTURE "The x64 JIT on ARM64",
+      "Chaining"): direct exits linked at their first use (a NOP made a
+      B), undone when the target is dropped; indirect exits through a
+      4096-slot table read at EL0 (each block's entry checks x16, so a
+      slot holds a host address only); `user/chain_test` (fib,
+      sieve, CRC-32, a bytecode interpreter, calls through pointers, a
+      spinner terminated), `chained_loops` in `tests/diff.rs`. Measured
+      under TCG on `chain_test`'s 5.0M instructions (`chain_test: work
+      took`): interpreted 32.8 s, translated unchained 23.0 s (3.6
+      instructions per kernel entry), chained 5.0 s (35.8 per entry,
+      most entries now INTERP exits: 142,700 instructions left to the
+      interpreter, steps 10-14); `xmodify_test` 145 s -> 76 s in the
+      kernel. Named limit: a translated load from the table's 32 KiB
+      (non-canonical for x86) reads it instead of faulting.
+   9. Done: self-modifying code (ARCHITECTURE "The x64 JIT on ARM64",
+      "Self-modifying code"): a translated page guarded read-only with
+      the software bit `CODE_GUARD`, its blocks dropped at the first
+      write (translated, interpreted or the kernel's), every leaf
+      change dropping its page's blocks (`UserSpace::invalidate`),
+      NtFlushInstructionCache (gala's 0x7f2e, unverified against
+      Windows), retired blocks freed by epochs and their memory
+      reused, a page written 8 times left to the interpreter;
+      `user/smc_test` (x64 natively, interpreted, translated) and the
+      translated `xmodify_test` twin (64 s alone under TCG; its
+      interpreter-only twin, 161 s, is past even a twin's doubled limit
+      on CI: `ARM64_X64_JIT_ONLY`).
+      Named limit: code written through a second mapping of the same
+      frames needs NtFlushInstructionCache, as Windows asks.
+   10. Done: broader integer coverage, chosen by how often the twins run
+      each instruction in the interpreter (the `x64jit:` line's "run
+      most in the interpreter", counted at each run, ARCHITECTURE "The
+      x64 JIT on ARM64"): shifts and rotations (RCL/RCR and narrow
+      shifts by CL left), IMUL of two and three operands, MUL/IMUL into
+      rdx:rax, BT/BTS/BTR/BTC, BSF/BSR, the hint space; their native
+      cases in `tests/diff.rs` (the simulator learned MADD/SMULH/UMULH,
+      SMADDL/UMADDL, UDIV/SDIV, EXTR, RBIT, CLZ). Measured under TCG
+      (debug kernel): `chain_test` 3.9 s of work -> 0.4 s, 143,800
+      instructions left to the interpreter -> 5,500, 35.7 instructions
+      per entry -> 6,460 (its spinning thread now retires 13M in the
+      time); `vm_test` unchanged (65 interpreted, all SSE);
+      `xmodify_test` 66-92 s either way: its time is the 3.8M
+      instructions of the pages it rewrites, which step 9 leaves to the
+      interpreter (`HOT_WRITES`). What is left: RCL/RCR (SSE: steps
+      12, 13; DIV/IDIV, MOVS/STOS: step 15).
+   11. Done: x86's memory ordering (ARCHITECTURE "The x64 JIT on
+      ARM64", "Memory ordering"): loads LDAPR (LDAR without
+      FEAT_LRCPC), stores STLR, MFENCE/LFENCE/SFENCE as DMB
+      ISH/ISHLD/ISHST, LOCKed ADD/SUB/AND/OR/XOR/INC/DEC/NOT, XCHG with
+      memory, XADD, CMPXCHG and CMPXCHG16B as one FEAT_LSE atomic each
+      (CAS, CASP; a failed compare adds 0 to fault where x86's write
+      back would); every data abort in translated code now runs its
+      instruction in the interpreter, which raises x86's fault; the
+      interpreter's MFENCE a full barrier (`Bus::fence`).
+      `user/tso_test` (SB with MFENCE, a LOCKed instruction and XCHG,
+      MP, LOCK XADD/INC/ADD/CMPXCHG/CMPXCHG16B and an XCHG lock counted
+      by two threads on two processors) natively and in both twins;
+      `locked_forms` in `tests/diff.rs`. Under TCG on the x86 host the
+      store-to-load reordering shows (tens of the 10000 unfenced SB
+      rounds translated) and a translated MFENCE left out fails
+      (191 forbidden outcomes of 10000); MP's reorderings cannot show
+      there. Measured: `arm_x64_tso_test` 4.4 s -> 0.3 s in the
+      process, 144,700 instructions left to the interpreter -> 170.
+      Not done, by design: plain accesses for a process with one thread
+      (its loads are ordered against the kernel's writes to
+      KUSER_SHARED_DATA and other processes' to shared memory). Named
+      limits: LOCK on ADC/SBB/NEG/BTS/BTR/BTC and CMPXCHG8B, and an
+      access the alignment rules refuse, run in the interpreter each
+      time (no alignment fixups).
+   12. Done: SSE moves and integer lanes on NEON (ARCHITECTURE "The x64
+      JIT on ARM64", "What is translated"): XMM0-15 in V0-V15 around
+      each call, the moves (MOVAPS/MOVUPS/MOVSS/MOVSD/MOVDQA/MOVDQU/
+      MOVD/MOVQ), the logical operations, PADD/PSUB of every lane,
+      PCMPEQB/W/D; 16-byte accesses ordered by DMB, the alignment #GP
+      and a page-crossing store given to the interpreter by a fault in
+      the null page; `sse_forms` in `tests/diff.rs`, the simulator's
+      NEON subset, the diff mode comparing XMM registers. Measured under
+      TCG: `chain_test` 0.37-0.41 s of work -> 0.22 s, 5,500
+      instructions left to the interpreter -> 640 (PSRLW/PSLLD by an
+      immediate, DIV, REP STOS); `vm_test` 65 -> 26.
+   13. Done: SSE floating point on the processor's (ARCHITECTURE "The
+      x64 JIT on ARM64", "Floating point"): ADD/SUB/MUL/DIV/SQRT/MIN/MAX
+      (SS/SD/PS/PD), CMPxx, (U)COMISS/SD, the CVT family (truncating
+      forms and the integer indefinite included) under FPCR = FZ and
+      MXCSR.RC's rounding, FPSR checked after each instruction: anything
+      but IXC falls back to the interpreter for that instruction (exit
+      FALLBACK), which makes the fast path bit-exact with `x64emu::fp`
+      without FEAT_AFP; DAZ, FTZ and the masks only matter in the
+      cases that fall back, an unmasked PE makes every one fall back;
+      PE merged into MXCSR; a boot-time probe of FZ, the NaN rules and
+      RMode. A new x64 thread now starts with x86-64's reset
+      floating-point state on the aarch64 kernel (it had MXCSR 0).
+      `fp_forms` in `tests/diff.rs` (64 forms, 2000 rounds of edge
+      cases under random MXCSR: 65,788 fast, 60,212 fallen back, 2,007
+      #XM) and the simulator's FPCR/FPSR model; the `arm_x64_fpu_test`
+      twin, translated only (`ARM64_X64_JIT_ONLY`): 36M instructions in
+      2.0 s in the kernel under TCG, about 106 s interpreted; the
+      `arm_x64_diff_*` twins 0 divergences (isa_test 910 blocks).
+      `arm_x64_isa_test`'s floating point now translated (its
+      LDMXCSR/STMXCSR and PUSHF/POPF too since step 15; what runs in the
+      interpreter there is a few edge-case fallbacks). Left to the interpreter: RCP/RSQRT
+      (x86's approximations), HADD/ADDSUB, ROUNDxx, DPPS, float
+      shuffles and unpacks.
+   14. Done in part: flag liveness (ARCHITECTURE "The x64 JIT on
+      ARM64", "Flag liveness"): flags set again before any read are not
+      computed, with every exit and every instruction that may stop a
+      block (memory operands, SSE, anything not a register-only form
+      the pass knows) reading them all; `flag_liveness` in
+      `tests/diff.rs`. Measured alone under TCG, before -> after (words
+      per guest instruction; instructions per entry; the process's
+      time): `chain_test` 7.5 -> 7.4, 6,398 -> 6,717, 823 -> 871 ms;
+      `vm_test` 7.7 -> 7.7, 175 -> 174, 454 -> 543 ms; `xmodify_test`
+      5.3 -> 5.2, 1,662 -> 2,072, 85 -> 94 s. The code shrinks by
+      0.3-0.5%, and the times move within run-to-run noise (TCG on a
+      loaded host): between two flag writers there is nearly always a
+      memory access, which must see exact flags in case it faults.
+   15. Done: the integer and SSE forms the twins still ran in the
+      interpreter (ARCHITECTURE "The x64 JIT on ARM64", "What is
+      translated"): the SSE shifts by an immediate, PSHUFD/HW/LW,
+      PUNPCK*, PACK*, PCMPGT*, PMOVMSKB; DIV/IDIV (#DE and a 128-bit
+      dividend by FALLBACK); PUSHF/POPF; LDMXCSR/STMXCSR (MXCSR now in
+      x29); MOVS/STOS, REP or not, restartable at a fault and chunked as
+      the interpreter's step. `string_forms` and `flag_forms` in
+      `tests/diff.rs`, DIV/IDIV in `native`, the new lane forms in
+      `sse_forms`; 15 more golden words. Measured alone under TCG,
+      before -> after (instructions the interpreter ran for the JIT;
+      the process's time): `chain_test` 642 -> 62 (what is left: the
+      faults and unaligned accesses each run one), 357 -> 431 ms
+      (its work 282 ms -> 215-357 over three runs: noise, its spinning
+      thread retires what the time allows); `vm_test` 26 -> 26, 98 ->
+      79 ms; `fpu_test` 232 -> 189 (nothing left by opcode: the rest
+      are its 143 unaligned accesses and 27 faults), 854 -> 907 ms;
+      `xmodify_test` 3,853,638 -> 3,847,546 (CPUID and the pages it
+      rewrites, `HOT_WRITES`), 88 -> 64 s.
+   16. Done: call/return prediction (ARCHITECTURE "The x64 JIT on
+      ARM64", "Return prediction"): a 16-entry return-address stack in
+      the TEB under SP, emptied at each entry; a CALL pushes its return
+      address and its exit's host address and is linked as a BL, a RET
+      whose popped address is the entry's returns to that exit (a host
+      RET), any other goes through the table; a dropped block's own
+      links are undone. `return_stack` in `tests/diff.rs` (1500
+      programs with altered returns, chained, the stack on and off).
+      Measured: on the simulator fib(15) predicts 1,956 of its 1,973
+      returns and runs 98,713 host instructions against 90,749 without
+      (+8.8%: the push and the compare cost more instructions than the
+      table's lookup and check they replace); the code grows 7.3 -> 8.0
+      words per guest instruction on `chain_test`. Under TCG its work
+      took 134-266 ms without and 151-204 ms with (three runs each,
+      interleaved): within noise, as TCG runs a RET and a BR alike. The
+      gain is the processor's return prediction (one indirect BR per
+      RET site through the table, a predicted RET with the stack), which
+      only hardware shows. Left: measuring it on ARM64 hardware, and
+      turning it off (`Options::ret_stack`) if it does not pay.
+3. Done: the boundary, measured and chosen (ARCHITECTURE "The
+   boundary"): x64 DLLs loaded as on x86-64 and the system call
+   translated, which the twins run. The system DLLs are 69-79% of the
+   translated code's time but 6-9% of a run under TCG, where the
+   kernel's translating and interpreting dominate, and a crossing from
+   translated code to native code costs about 90 µs over a native
+   system call. Native ARM64EC DLLs (Windows on ARM's design) are a
+   recommendation to revisit, for the hottest DLLs and with a crossing
+   that stays at EL0, when profiles of real programs past their warm-up
+   show the DLLs a large share of the whole; (a) stays the baseline.
+4. 32-bit x86 programs on ARM64 (WOW64 on ARM; ARCHITECTURE "x86
+   programs on ARM64"). On x86-64 gala WOW64 enters 32-bit code
    natively (compatibility mode); ARM64 has no such mode, so only the
-   CPU layer changes: WOW64's NT part (`nt/wow64.rs`, already built for
-   every architecture) and the 32-bit system DLLs (x86 code, translated
-   like the program) stay as they are. The end-to-end target: Office's
+   CPU layer changes: WOW64's NT part, gala's x64 wow64.dll and the
+   32-bit system DLLs stay as they are. The end-to-end target: Office's
    installer, whose `setup.exe` is 32-bit x86 (Microsoft ships that
-   bootstrapper as x86 for ARM64 Windows too).
+   bootstrapper as x86 for ARM64 Windows too). Its steps:
+   1. Done: the interpreter's 32-bit mode (`Cpu::cs`, `decode_in`:
+      x86-32's encoding, 4 GiB wrap, a 32-bit stack, FS on the TEB32,
+      far transfers between CS 0x23 and 0x33), the mode carried
+      through the interpreter's loop, exceptions and parked threads;
+      `tests/compat.rs`; the decoder checked against objdump on gala's
+      x86 images. The WOW64 scenarios run as `arm_<name>` twins
+      (`ARM64_WOW64_TWINS`, a ratchet: 40 of the 42 `wow64_*` scenarios
+      pass, and `x87_test`). Left out, by reason:
+      - Past the 120 s run-time budget under TCG with their 32-bit code
+        translated (step 3): wow64_cert_test (still in its 32-bit code
+        after 900 s) and wow64_schannel_test.
+      - hotswap_wow64: a hot swap reaches the guest through fw_cfg,
+        which the aarch64 kernel does not map (ARCHITECTURE "Hot
+        swapping DLLs into a resumed machine", limits: x64 and x86
+        only); its twin waits for the hot swap on aarch64, not for
+        WOW64.
+      - office_install: MANUAL as its scenario is (`arm_office_install`,
+        `ARM64_WOW64_MANUAL_TWINS`). Run once, for about 1750 s of run
+        time (bounded by this host's 2.5 GB of free disk and the
+        session's time): setup.exe's 32-bit code translated did all of
+        its part (its configuration from officeclient.microsoft.com,
+        whose TLS fails against the agent sandbox's intercepting egress
+        as on x86-64; the version descriptor cabinet over http, verified
+        and extracted; the product cabinets; the catalogs, with the same
+        `CryptCATAdminAcquireContext` missing export) and at about
+        1690 s started the x64 Click-to-Run client, which created and
+        started ClickToRunSvc (RUNNING, the service's x64 code
+        translated too), where x86-64 is at about 450 s. Nothing gala
+        lacks stopped it in that time: no missing import, no
+        unimplemented instruction, the ledger x86-64's. Left: the
+        download (4.44 GB, 1650-2100 s of run time on x86-64) and the
+        install, which need a host with 6 GiB free and a longer run than
+        OFFICE_INSTALL_TIMEOUT's 3600 s at this speed (not measured
+        yet). Seen in the run: each 32-bit MOVLPD store (66 0F 13) site
+        the JIT leaves to the interpreter is a ledger row of its own
+        (460 rows).
+      - win32_misc_test is an x64 scenario whose child is a WOW64
+        process: an x64 twin (step 4).
+   2. Done: x87 in the interpreter, exact (ARCHITECTURE "x86 programs
+      on ARM64", x87): every D8-DF instruction and WAIT, 80-bit
+      arithmetic in software under the control word's rounding and
+      precision, the exceptions with their masked and unmasked
+      responses, #MF at the next waiting instruction delivered as
+      STATUS_FLOAT_* (on x86-64's own #MF too), the transcendentals
+      within the SDM's unit in the last place. `tests/native.rs`
+      compares 127 instructions with the processor bit for bit;
+      `user/x87_test` (`x87_test`, `arm_x87_test`) runs them as a
+      32-bit program with the processor's results; the x87 twins
+      joined the ratchet (wow64_crt_test, wow64_ucrt_test,
+      wow64_office_api_test, wow64_uisettings_test, and
+      wow64_msxml_test once step 3 translated its 32-bit code;
+      wow64_inno runs without a gap but past the run-time budget).
+      Left: the SSE3 bit in CPUID (FISTTP is there).
+   3. Done: 32-bit code translated by the JIT (ARCHITECTURE "The x64
+      JIT on ARM64", "32-bit code"): the same translator with x86-32's
+      front end (`Options::m32`: no REX, INC/DEC, every address, branch
+      target and stack slot wrapped at 4 GiB, esp's 4-byte slots, MOV
+      moffs, FS on the TEB32 in x15), blocks keyed by mode, a lookup
+      table per mode, r8-r15 kept out of 32-bit blocks; far transfers,
+      PUSHA/POPA, GS, 16-bit addressing and x87 left to the
+      interpreter. `tests/diff.rs`: 108 32-bit forms against
+      `x64emu` in 32-bit mode (wraps at 4 GiB included), random 32-bit
+      programs crossing between the modes at the same addresses, and
+      five mutations of the kernel's side (decoded as 64-bit code,
+      keyed by rip alone, one table, a wrong FS base, r8-r15 taken
+      back) that each must diverge; an access that runs past 4 GiB
+      wraps to address 0 in both engines, as the processor does
+      (`exec::Linear`; translated, the interpreter's by an alignment
+      fault or a test of the plain accesses: `accesses_across_4_gib`,
+      +0.4% host words on random 32-bit programs);
+      `ARM64_WOW64_DIFF_TWINS` (six
+      twins under `x64jit=diff`, 0 divergences). The forms the twins
+      ran most in the interpreter then translated: SHLD/SHRD, ADC/SBB
+      with a memory destination, 8 and 16-bit shifts by CL, POP to
+      memory, MOVMSKPS/PD. Measured under TCG, interpreted -> translated
+      (run time; instructions the interpreter ran): wow64_msxml_test
+      117 s -> 16 s (19.2M -> 21,000); wow64_wininet_test timed out
+      at 120 s -> 28 s (123,000 left); wow64_wintrust_test timed out
+      -> 65 s (5.9 billion instructions translated, 28,000 left);
+      wow64_inno timed out -> 165 s -> 101 s once an instruction that
+      took an alignment fault is translated again with plain accesses
+      (`Code::plain`, `unaligned_fixups`; its .tmp's alignment faults,
+      each a kernel round trip, 1,185,081 -> 616, its entries 1.57M ->
+      383,000), and it joined the twins. REPNE/REPE SCAS, PMULUDQ, the
+      MOVLPS/MOVLPD stores, ADC/SBB and ROL/ROR by CL of 8 and 16 bits
+      are translated too. Left: x87 on NEON where binary64 reproduces its
+      bits (the installers' x87 is most of what the interpreter runs for
+      them now).
+   4. Done: what kernel32 says this machine runs (ARCHITECTURE "Plan:
+      WOW64", answers): IsWow64GuestMachineSupported(x86) 1 on ARM64 as
+      on x64, GetMachineTypeAttributes (it was a kernelbase forwarder to
+      no kernel32 export), both from one table keyed by the native
+      machine; `win32_misc_test`'s `wow64` checks them on both machines,
+      and its x64 build joined `ARM64_X64_TWINS` with its 32-bit child
+      a WOW64 process on ARM64 (`X64_TWIN_CHILDREN`; translated only,
+      `ARM64_X64_JIT_ONLY`: 19M instructions, past 120 s interpreted
+      under TCG). The start line of
+      an x64 or WOW64 process on aarch64 says what runs its code
+      (`translated by the JIT`, `in the interpreter` under
+      `x64jit=off`, `..., compared with the interpreter` under diff),
+      which the twins expect.
+   5. Then: the WOW64 scenarios that install (wow64_inno, office_install;
+      step 1's list).
 
 Open-source translators (FEX-Emu, Box64; MIT) may be read, and anything
 borrowed is recorded in THIRD_PARTY; the clean-room rule is about
@@ -8586,6 +9299,15 @@ Each entry: what, why it matters, the structural fix, the owning item.
 
 ### Stopgaps (to replace)
 
+- **The wasm build uses `RUSTC_BOOTSTRAP=1`** (xtask `wasm::build`
+  only): Web Workers sharing one memory need the standard library
+  rebuilt with atomics (`-Zbuild-std=std,panic_abort`), which stable
+  Rust allows only so; everything else builds on the pinned stable
+  toolchain as before. The owner chose this over a second, nightly
+  toolchain. Structural fix: stable build-std (or a stable
+  `wasm32-wasip1-threads`-like target for unknown-unknown with
+  atomics), then the variable goes. Item WA.
+
 - **`image_test` embeds the build's `testdll.dll`** (`include_bytes!` of
   `target/<target>/release/testdll.dll`, for x64 and for ARM64), which
   WORKFLOW "Reproducible user binaries" forbids of anything under
@@ -8709,6 +9431,33 @@ Each entry: what, why it matters, the structural fix, the owning item.
   the whole kernel. Item R1 (invariants).
 
 ### Defects known, not yet fixed
+- **`isa_test`'s boot scenario fails under TCG** (open): its case
+  `addsd SNaN+QNaN` (an SNaN first operand, a QNaN second) gets the
+  second operand's QNaN from QEMU 11.1.3's TCG, where the processor
+  (gala-um natively, and the guest under KVM, as CI's boots run) gives
+  the first operand's NaN made quiet, as the SDM's table for SSE says.
+  The test is right; the emulated processor is not, so a run without
+  KVM fails that scenario alone. Structural fix: a QEMU whose TCG
+  follows the processor here (the JVM precedent: pin or patch QEMU,
+  not the test), found by bisecting QEMU's releases, not by reading its
+  source for gala's interpreter (CLEAN_ROOM). Item WA.
+
+- **`x87_test`'s and `xm_test`'s boot scenarios fail under TCG**
+  (open): QEMU 11.1.3's TCG x87 is not the processor's: it ignores the
+  precision control, leaves C1 clear where the processor reports a
+  rounding up, detects no stack overflow or underflow (so no
+  FLOAT_STACK_CHECK), stores and pops where an unmasked overflow stores
+  nothing, and computes FSIN, FCOS and FPTAN through binary64. Nor does
+  it raise #XM: an SSE exception unmasked in MXCSR completes as if
+  masked, so `xm_test` (and x87_test's #XM checks) fail too. The tests'
+  results are the processor's (`want.rs`, Windows' codes), which the
+  guest gets under KVM, as CI's boots run, and the interpreter gets on
+  ARM64 (`arm_x87_test`, `arm_x64_xm_test` pass; gala-um runs xm_test
+  on the host's own processor): the emulated processor is wrong, not
+  the tests. Structural fix: as for `isa_test`, a QEMU whose TCG
+  follows the processor (found by trying releases, not by reading its
+  source for the interpreter; CLEAN_ROOM). Item XT.
+
 - **`arm_lx_gimp`'s key release came about 940 ms late** (open): GTK
   took the late release for its autorepeat and typed a key twice. A
   client's input waits while the Wayland server is in a round, so a

@@ -213,7 +213,7 @@ pub fn pending(category: Category) -> Option<u64> {
 /// that many seconds after boot by a kernel thread, which logs the start
 /// (`events: the stream starts now`). Events before then are not written,
 /// except those written whatever the mask (`emit_always`).
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 pub fn start_later(secs: u64) {
     let mask = MASK.swap(0, Ordering::Relaxed);
     if mask == 0 {
@@ -228,7 +228,7 @@ pub fn start_later(secs: u64) {
     }
 }
 
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 fn start_at(arg: usize) {
     let (secs, mask) = ((arg as u64) >> 32, arg as u32);
     let now_ms = crate::time::raw_monotonic_ns() / 1_000_000;
@@ -241,7 +241,7 @@ fn start_at(arg: usize) {
     );
 }
 
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn start_later(_secs: u64) {}
 
 /// Whether events of `category` are wanted (one relaxed load).
@@ -256,12 +256,12 @@ pub fn written() -> u64 {
 
 /// The client id of the running thread (0: a kernel thread; and in host
 /// tests and gala-um, which write no stream).
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 pub fn current_client() -> u64 {
     crate::arch::percpu::client()
 }
 
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn current_client() -> u64 {
     0
 }
@@ -269,7 +269,7 @@ pub fn current_client() -> u64 {
 /// Writes one event: `{"t":..,"cpu":..,"by":..,"ev":"<name>",<fields>}`. `fields`
 /// are the remaining JSON members (without braces); strings in them must
 /// be wrapped in [`Str`].
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 pub fn emit(category: Category, name: &str, fields: fmt::Arguments) {
     if !enabled(category) {
         return;
@@ -282,13 +282,13 @@ pub fn emit(category: Category, name: &str, fields: fmt::Arguments) {
 }
 
 /// Host unit tests and gala-um have no debug console.
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn emit(_category: Category, _name: &str, _fields: fmt::Arguments) {}
 
 /// As [`emit`] for an event that happened earlier, at `t`, on behalf of
 /// client `by` (a profiler sample taken in an NMI, written at the next
 /// tick).
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 pub fn emit_at(category: Category, name: &str, t: u64, by: u64, fields: fmt::Arguments) {
     if !enabled(category) {
         return;
@@ -299,13 +299,13 @@ pub fn emit_at(category: Category, name: &str, t: u64, by: u64, fields: fmt::Arg
     WRITTEN.fetch_add(1, Ordering::Relaxed);
 }
 
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn emit_at(_category: Category, _name: &str, _t: u64, _by: u64, _fields: fmt::Arguments) {}
 
 /// Writes one event whatever the mask (something going wrong that the
 /// stream must show: a wrong clock): `{"t":..,"cpu":..,"by":..,<fields>}`,
 /// `fields` naming the event (`"ev":"..."`) themselves.
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 pub fn emit_always(fields: fmt::Arguments) {
     let t = crate::time::raw_monotonic_ns();
     let (cpu, by) = (crate::arch::percpu::cpu_index(), crate::arch::percpu::client());
@@ -314,18 +314,18 @@ pub fn emit_always(fields: fmt::Arguments) {
     WRITTEN.fetch_add(1, Ordering::Relaxed);
 }
 
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn emit_always(_fields: fmt::Arguments) {}
 
 /// (gala-um records to a file instead: hosted::record_to.)
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn emit_record(_bytes: &[u8]) {}
 
 /// A piece of a recording (`record`, kernel/src/replay.rs) on the debug
 /// console: `{"t":..,"cpu":..,"ev":"rec","hex":"<bytes>"}`, whatever the
 /// event mask; xtask joins the pieces into `<iso>.rec`. Written without
 /// allocating.
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 pub fn emit_record(bytes: &[u8]) {
     let t = crate::time::raw_monotonic_ns();
     let cpu = crate::arch::percpu::cpu_index();

@@ -552,6 +552,9 @@ fn run() -> Result<(), u32> {
 
         // GetSystemTimeAsFileTime is KUSER_SHARED_DATA's SystemTime
         // (+0x14, updated each clock tick); the precise time is at least it.
+        // Its value lies between the field's reads before and after it
+        // (equal to both when no tick came between), however many ticks
+        // passed while the thread was paused in between.
         let kuser_time = || {
             let p = 0x7ffe_0014 as *const u32;
             loop {
@@ -567,7 +570,7 @@ fn run() -> Result<(), u32> {
             let mut t = 0;
             GetSystemTimeAsFileTime(&mut t);
             let after = kuser_time();
-            c.ok(t == before || t == after, t)?;
+            c.ok(before <= t && t <= after, t)?;
             let mut precise = 0;
             GetSystemTimePreciseAsFileTime(&mut precise);
             c.ok(precise >= t, precise)?;

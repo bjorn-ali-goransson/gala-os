@@ -618,7 +618,8 @@ pub fn fence_wait(global: u32, value: u64, timeout: Timeout) -> NtStatus {
     };
     event("fence waiting", global, value);
     let objects = [wake];
-    let status = wait::wait_for_alertable(&objects, false, timeout, false);
+    let status =
+        wait::wait_for_alertable(&objects, false, timeout, false, wait::WaitReason::Executive);
     let mut table = TABLE.lock();
     let Some((i, j)) = table.find_fence_waiter(&objects[0]) else {
         // Nothing withdraws an entry but the waiter itself, so this

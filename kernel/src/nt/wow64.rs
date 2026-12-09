@@ -25,7 +25,13 @@ use crate::mm::heap::TryVec;
 use crate::sync::IrqMutex;
 use alloc::vec::Vec;
 
+/// Where gala's wow64.dll is: System32, or on the aarch64 kernel the x64
+/// DLLs' directory (`nt::sysview`, which shows it to the process under
+/// System32's name), as it is x64 code there too.
+#[cfg(not(emulates_x64))]
 const PATH: &str = "\\Windows\\System32\\wow64.dll";
+#[cfg(emulates_x64)]
+const PATH: &str = "\\Windows\\SysX8664\\wow64.dll";
 /// IMAGE_FILE_MACHINE_I386: WOW64_CPURESERVED.Machine.
 pub const MACHINE_I386: u16 = 0x14c;
 

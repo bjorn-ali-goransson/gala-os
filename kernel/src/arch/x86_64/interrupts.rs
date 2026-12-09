@@ -8,266 +8,13 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use super::gdt::{self, KERNEL_CS};
 use super::sync::HwCell;
 
-pub const VECTOR_NMI: u8 = 2;
-pub const VECTOR_BREAKPOINT: u8 = 3;
-pub const VECTOR_DOUBLE_FAULT: u8 = 8;
-pub const VECTOR_PAGE_FAULT: u8 = 14;
+pub use crate::arch::trap::{CpuMode, Fault, FaultAccess, TrapKind};
+pub use crate::arch::x64_frames::{
+    TrapFrame, VECTOR_BREAKPOINT, VECTOR_DOUBLE_FAULT, VECTOR_NMI, VECTOR_PAGE_FAULT,
+};
+
 /// First vector available for device and IPI interrupts.
 pub const FIRST_EXTERNAL_VECTOR: u8 = 32;
-
-/// Register state saved by the entry stubs, in stack order.
-#[repr(C)]
-#[derive(Debug)]
-pub struct TrapFrame {
-    pub(in crate::arch) r15: u64,
-    pub(in crate::arch) r14: u64,
-    pub(in crate::arch) r13: u64,
-    pub(in crate::arch) r12: u64,
-    pub(in crate::arch) r11: u64,
-    pub(in crate::arch) r10: u64,
-    pub(in crate::arch) r9: u64,
-    pub(in crate::arch) r8: u64,
-    pub(in crate::arch) rbp: u64,
-    pub(in crate::arch) rdi: u64,
-    pub(in crate::arch) rsi: u64,
-    pub(in crate::arch) rdx: u64,
-    pub(in crate::arch) rcx: u64,
-    pub(in crate::arch) rbx: u64,
-    pub(in crate::arch) rax: u64,
-    pub(in crate::arch) vector: u64,
-    /// CPU-pushed error code, or 0 for vectors without one.
-    pub(in crate::arch) error_code: u64,
-    // Hardware interrupt frame.
-    pub(in crate::arch) rip: u64,
-    pub(in crate::arch) cs: u64,
-    pub(in crate::arch) rflags: u64,
-    pub(in crate::arch) rsp: u64,
-    pub(in crate::arch) ss: u64,
-}
-
-pub use crate::arch::trap::{CpuMode, Fault, FaultAccess, TrapKind};
-
-impl TrapFrame {
-    /// x86-64: the frame of a trap from 64- or 32-bit user code with the
-    /// registers `regs` (gala-um's faults).
-    pub fn from_user(
-        regs: &super::syscall::UserRegs,
-        vector: u64,
-        error_code: u64,
-        cs: u64,
-        ss: u64,
-    ) -> TrapFrame {
-        use super::syscall::Gpr::*;
-        let g = |r| regs.gpr(r);
-        TrapFrame {
-            r15: g(R15),
-            r14: g(R14),
-            r13: g(R13),
-            r12: g(R12),
-            r11: g(R11),
-            r10: g(R10),
-            r9: g(R9),
-            r8: g(R8),
-            rbp: g(Rbp),
-            rdi: g(Rdi),
-            rsi: g(Rsi),
-            rdx: g(Rdx),
-            rcx: g(Rcx),
-            rbx: g(Rbx),
-            rax: g(Rax),
-            vector,
-            error_code,
-            rip: regs.ip(),
-            cs,
-            rflags: regs.flags(),
-            rsp: regs.sp(),
-            ss,
-        }
-    }
-
-    pub fn from_user_mode(&self) -> bool {
-        self.cs & 3 != 0
-    }
-
-    /// The interrupted code's mode.
-    pub fn mode(&self) -> CpuMode {
-        if !self.from_user_mode() {
-            CpuMode::Kernel
-        } else if self.cs == u64::from(gdt::USER32_CS) {
-            CpuMode::User32
-        } else {
-            CpuMode::User
-        }
-    }
-
-    /// The interrupted instruction pointer (for a trap, the instruction
-    /// after the trapping one; for a fault, the faulting one).
-    pub fn ip(&self) -> u64 {
-        self.rip
-    }
-
-    pub fn set_ip(&mut self, ip: u64) {
-        self.rip = ip;
-    }
-
-    /// The interrupted stack pointer.
-    pub fn sp(&self) -> u64 {
-        self.rsp
-    }
-
-    pub fn set_sp(&mut self, sp: u64) {
-        self.rsp = sp;
-    }
-
-    /// The interrupted flags.
-    pub fn flags(&self) -> u64 {
-        self.rflags
-    }
-
-    /// The interrupted code's registers.
-    pub fn user_regs(&self) -> super::syscall::UserRegs {
-        super::syscall::trap_regs(self)
-    }
-
-    /// The trap's number (the vector) and its error code (0 when it has
-    /// none), as fault events and logs show them.
-    pub fn vector(&self) -> u8 {
-        self.vector as u8
-    }
-
-    pub fn error_code(&self) -> u64 {
-        self.error_code
-    }
-
-    /// What the trap was.
-    pub fn kind(&self) -> TrapKind {
-        match self.vector as u8 {
-            0 => TrapKind::DivideError,
-            VECTOR_BREAKPOINT => TrapKind::Breakpoint,
-            6 => TrapKind::InvalidOpcode,
-            13 => TrapKind::Protection,
-            VECTOR_PAGE_FAULT => TrapKind::PageFault,
-            _ => TrapKind::Other,
-        }
-    }
-
-    /// The address of the breakpoint instruction of a breakpoint trap
-    /// (int3 leaves rip after its one byte).
-    pub fn breakpoint_address(&self) -> u64 {
-        self.rip.wrapping_sub(1)
-    }
-
-    /// A fast fail's code (`__fastfail`'s argument: rcx). x86-64's `int
-    /// 0x29` is not told apart yet (it raises #GP: TrapKind::Protection).
-    pub fn fast_fail_code(&self) -> u64 {
-        self.rcx
-    }
-
-    /// The registers a call's first four integer arguments arrive in
-    /// (x86-64: rcx, rdx, r8, r9). An import trap takes a call at the
-    /// callee's entry, before any of its own code has run, so these are
-    /// that call's arguments. An argument past the fourth is on the
-    /// stack and a floating-point one is in an SSE register: neither is
-    /// read (docs/OBSERVABILITY.md, "Import tracing").
-    pub fn arg_regs(&self) -> [u64; 4] {
-        [self.rcx, self.rdx, self.r8, self.r9]
-    }
-
-    /// The register a call's answer comes back in. Read at a fault on a
-    /// return, where the callee has run nothing since its `ret`, so it
-    /// still holds what the call gave back (`imports_answers=`,
-    /// nt::traceimports).
-    pub fn answer(&self) -> u64 {
-        self.rax
-    }
-
-    /// Where the call this frame is in left its return address: on
-    /// x86-64 the call pushed it, so it is the word at the stack
-    /// pointer and `read` is what fetches it from the program's memory.
-    /// None when that word cannot be read.
-    pub fn return_address(&self, read: impl FnOnce(u64) -> Option<u64>) -> Option<u64> {
-        read(self.rsp)
-    }
-
-    /// Puts `value` where the call left its return address, so that it
-    /// returns there instead; true when it did. `write` is the
-    /// program's memory, for the same reason as above.
-    pub fn set_return_address(&mut self, value: u64, write: impl FnOnce(u64, u64) -> bool) -> bool {
-        write(self.rsp, value)
-    }
-
-    /// The stack pointer a return from the call this frame is in will
-    /// arrive with: on x86-64 the `ret` pops the address the call
-    /// pushed, so it is eight bytes above this one. What matches a
-    /// return to the call it belongs to (`imports_answers=`).
-    pub fn call_return_sp(&self) -> u64 {
-        self.rsp.wrapping_add(8)
-    }
-
-    /// Replaces every integer register holding `find` with `put`; true
-    /// when at least one did. For a fault at an address a register holds
-    /// a stale copy of (`imports=`: an import's value read as data,
-    /// nt::traceimports), which the right value in the register and the
-    /// instruction taken again answer. rsp and rip are not registers an
-    /// address operand is read from, and are left alone.
-    pub fn swap_reg(&mut self, find: u64, put: u64) -> bool {
-        let mut swapped = false;
-        for reg in [
-            &mut self.rax,
-            &mut self.rbx,
-            &mut self.rcx,
-            &mut self.rdx,
-            &mut self.rsi,
-            &mut self.rdi,
-            &mut self.rbp,
-            &mut self.r8,
-            &mut self.r9,
-            &mut self.r10,
-            &mut self.r11,
-            &mut self.r12,
-            &mut self.r13,
-            &mut self.r14,
-            &mut self.r15,
-        ] {
-            if *reg == find {
-                *reg = put;
-                swapped = true;
-            }
-        }
-        swapped
-    }
-
-    /// A page fault's access (the error code's bits: 1 write, 4
-    /// instruction fetch); None for other traps.
-    pub fn page_fault_access(&self) -> Option<FaultAccess> {
-        (self.vector as u8 == VECTOR_PAGE_FAULT).then(|| self.access())
-    }
-
-    /// The access the error code describes, read as a page fault's.
-    pub fn access(&self) -> FaultAccess {
-        match self.error_code {
-            e if e & (1 << 4) != 0 => FaultAccess::Execute,
-            e if e & (1 << 1) != 0 => FaultAccess::Write,
-            _ => FaultAccess::Read,
-        }
-    }
-
-    /// x86-64: the code and stack segment selectors.
-    pub fn segments(&self) -> (u64, u64) {
-        (self.cs, self.ss)
-    }
-
-    pub fn set_segments(&mut self, cs: u64, ss: u64) {
-        (self.cs, self.ss) = (cs, ss);
-    }
-
-    /// The frame pointer and stack pointer a kernel backtrace starts from.
-    pub(in crate::arch) fn frame_pointers(&self) -> (u64, u64) {
-        (self.rbp, self.rsp)
-    }
-}
-
-const _: () = assert!(size_of::<TrapFrame>() == 22 * 8);
 
 // 256 stubs, each padded to 16 bytes so that stub N is at `isr_stubs + 16 * N`.
 // Vectors where the CPU pushes no error code push a 0 to keep the frame uniform.
@@ -434,10 +181,7 @@ static NMI_HANDLER: AtomicUsize = AtomicUsize::new(0);
 /// it may only use atomics and `try_lock`.
 pub type NmiHandler = fn(&TrapFrame);
 
-/// The names of the instruction and stack pointers in the state dump's
-/// lines.
-pub const IP_NAME: &str = "rip";
-pub const SP_NAME: &str = "rsp";
+pub use crate::arch::x64_frames::{IP_NAME, SP_NAME, exception_name};
 
 /// Routes NMIs to `handler` (without one they are ignored).
 pub fn set_nmi_handler(handler: NmiHandler) {
@@ -544,49 +288,11 @@ fn nmi(frame: &TrapFrame) {
 
 /// Runs the user-return hook on an interrupt frame from user mode.
 fn user_return(frame: &mut TrapFrame) {
-    let mut regs = super::syscall::trap_regs(frame);
+    let mut regs = crate::arch::x64_frames::trap_regs(frame);
     let compat = frame.cs == u64::from(super::gdt::USER32_CS);
     if super::syscall::run_user_return_hook(&mut regs, compat) {
-        super::syscall::set_trap_regs(frame, &regs);
+        crate::arch::x64_frames::set_trap_regs(frame, &regs);
     }
-}
-
-pub fn exception_name(vector: u8) -> &'static str {
-    const NAMES: [&str; 32] = [
-        "divide error (#DE)",
-        "debug (#DB)",
-        "non-maskable interrupt",
-        "breakpoint (#BP)",
-        "overflow (#OF)",
-        "bound range exceeded (#BR)",
-        "invalid opcode (#UD)",
-        "device not available (#NM)",
-        "double fault (#DF)",
-        "coprocessor segment overrun",
-        "invalid TSS (#TS)",
-        "segment not present (#NP)",
-        "stack-segment fault (#SS)",
-        "general protection (#GP)",
-        "page fault (#PF)",
-        "reserved (15)",
-        "x87 floating-point (#MF)",
-        "alignment check (#AC)",
-        "machine check (#MC)",
-        "SIMD floating-point (#XM)",
-        "virtualization (#VE)",
-        "control protection (#CP)",
-        "reserved (22)",
-        "reserved (23)",
-        "reserved (24)",
-        "reserved (25)",
-        "reserved (26)",
-        "reserved (27)",
-        "hypervisor injection (#HV)",
-        "VMM communication (#VC)",
-        "security (#SX)",
-        "reserved (31)",
-    ];
-    NAMES.get(usize::from(vector)).copied().unwrap_or("external interrupt")
 }
 
 struct ExceptionReport<'a> {

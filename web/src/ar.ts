@@ -1024,4 +1024,86 @@ export const ar: Record<string, string> = {
     "اللقطات: أجهزة كاملة، ثم برامج مفردة، من سطر الأوامر",
   "Windows drivers, staged and isolated":
     "مشغّلات Windows، مرحلية ومعزولة",
+  "Run it in your browser":
+    "شغّلها في متصفحك",
+  "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per thread, the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly. It runs on this site; making programs fast there is under way.":
+    "منصة ثالثة إلى جانب العتاد المجرّد وLinux: النواة مترجمة إلى WebAssembly، لكل خيط Web Worker خاص به، وسطح المكتب مرسوم على canvas، وبرامج Windows يشغّلها مفسّر لتعليمات x86-64 وتُترجَم شيفرتها الأكثر تنفيذًا إلى WebAssembly. تعمل على هذا الموقع، والعمل جارٍ على جعل البرامج سريعة فيها.",
+  "In your browser, or from bootable images of the latest build for a virtual machine or a PC. The images are early developer images: they show the kernel booting and running programs, not a desktop to use yet.":
+    "في متصفحك، أو من صور قابلة للإقلاع لأحدث بناء، لآلة افتراضية أو لحاسوب شخصي. الصور نسخ مبكرة للمطوّرين: تُظهر النواة وهي تُقلع وتشغّل البرامج، لا سطح مكتب للاستخدام بعد.",
+  "gala in your browser":
+    "gala في متصفحك",
+  "The real kernel, compiled to WebAssembly, in a browser tab: its desktop on a canvas and real Windows programs on its start menu. Nothing to install.":
+    "النواة الحقيقية، مترجمة إلى WebAssembly، في لسان من ألسنة المتصفح: سطح مكتبها على canvas، وبرامج Windows حقيقية في قائمة ابدأ. لا شيء لتثبيته.",
+  "Performance sweeps":
+    "مسوح الأداء",
+  "TCP buffers that grow: receive window auto-tuning":
+    "مخازن TCP تكبر: الضبط التلقائي لنافذة الاستقبال",
+  "gala in a web browser: a WebAssembly backend":
+    "gala في متصفح الويب: واجهة خلفية بـWebAssembly",
+  "The gala kernel compiled to WebAssembly, running in a browser tab: its desktop on a canvas and real 64-bit Windows programs on its start menu, interpreted. Nothing to install.":
+    "نواة gala مترجمة إلى WebAssembly، تعمل في لسان من ألسنة المتصفح: سطح مكتبها على canvas، وبرامج Windows حقيقية بـ64 بت في قائمة ابدأ، تعمل بالتفسير. لا شيء لتثبيته.",
+  "The real gala kernel in a browser tab, compiled to WebAssembly, running real Windows programs. Slow on purpose.":
+    "نواة gala الحقيقية في لسان متصفح، مترجمة إلى WebAssembly، تشغّل برامج Windows حقيقية. بطيئة عن قصد.",
+  "Installing the page's service worker, then reloading once…":
+    "تثبيت عامل الخدمة (service worker) الخاص بالصفحة، ثم إعادة تحميلها مرة واحدة…",
+  "Downloading: {got} of {total}":
+    "التنزيل: {got} من {total}",
+  "Starting the kernel…":
+    "تشغيل النواة…",
+  "Live: the desktop was up {ms} after the download.":
+    "تعمل: ظهر سطح المكتب بعد {ms} من انتهاء التنزيل.",
+  "gala stopped: {why}":
+    "توقفت gala: {why}",
+  "This browser cannot run gala here:":
+    "لا يستطيع هذا المتصفح تشغيل gala هنا:",
+  "it has no service workers on this page (a private window in Firefox turns them off, and so can a browser's settings), so the page cannot be made cross-origin isolated.":
+    "لا يتيح عمّال الخدمة (service workers) في هذه الصفحة (النافذة الخاصة في Firefox تعطّلها، وكذلك قد تفعل إعدادات المتصفح)، فلا يمكن جعل الصفحة معزولة عن المصادر الأخرى (cross-origin isolated).",
+  "the page was reloaded under its service worker but is still not cross-origin isolated, which this browser has not done for it.":
+    "أُعيد تحميل الصفحة تحت عامل الخدمة الخاص بها، لكنها ما زالت غير معزولة عن المصادر الأخرى (cross-origin isolated)، ولم يفعل هذا المتصفح ذلك لها.",
+  "it lacks {what}.":
+    "ينقصه {what}.",
+  "The desktop has the keyboard. Click outside it to give the keyboard back to the page.":
+    "لوحة المفاتيح الآن لسطح المكتب. انقر خارجه لتعيدها إلى الصفحة.",
+  "Click the desktop to type into it.":
+    "انقر سطح المكتب لتكتب فيه.",
+  "Show the kernel's log":
+    "أظهر سجل النواة",
+  "Hide the kernel's log":
+    "أخفِ سجل النواة",
+  "Home":
+    "الرئيسية",
+  "This is the gala kernel itself, compiled to WebAssembly and running in this tab: the same NT layer, window manager and desktop that boot on a PC, drawn on a canvas. The programs on its start menu are real 64-bit Windows programs, their x86-64 code interpreted one instruction at a time and, where it runs often, translated to WebAssembly.":
+    "هذه نواة gala نفسها، مترجمة إلى WebAssembly وتعمل في هذا اللسان: طبقة NT نفسها، ومدير النوافذ وسطح المكتب نفسهما اللذان يُقلعان على الحاسوب، مرسومة على canvas. والبرامج في قائمة ابدأ برامج Windows حقيقية بـ64 بت، يفسّر شيفرتها x86-64 مفسّرٌ تعليمةً تعليمةً، ويُترجَم ما يتكرر تنفيذه منها إلى WebAssembly.",
+  "Slow on purpose. The kernel and the desktop run as WebAssembly, close to native speed, but a Windows program's code is interpreted until it has run often enough to be translated to WebAssembly: File Explorer takes about eight seconds to open, and Task Manager longer. Translating more of x86-64, and off the program's thread, is next.":
+    "بطيئة عن قصد. النواة وسطح المكتب يعملان بـWebAssembly بسرعة قريبة من السرعة الأصلية، أما شيفرة برنامج Windows فتُفسَّر إلى أن يتكرر تنفيذها بما يكفي لتُترجَم إلى WebAssembly: يستغرق مستكشف الملفات نحو ثماني ثوانٍ ليفتح، ومدير المهام أطول. والخطوة التالية ترجمة المزيد من x86-64، وخارج خيط البرنامج.",
+  "Start gala":
+    "شغّل gala",
+  "Downloads about {size} the first time.":
+    "تُنزّل نحو {size} في المرة الأولى.",
+  "Built from commit {commit} on {date}.":
+    "مبنية من الإيداع (commit) {commit} في {date}.",
+  "gala's desktop. Click it to give it the keyboard.":
+    "سطح مكتب gala. انقره لتعطيه لوحة المفاتيح.",
+  "Windows key":
+    "مفتاح Windows",
+  "State dump to the log":
+    "تفريغ الحالة إلى السجل",
+  "What you can do":
+    "ما يمكنك فعله",
+  "The start menu opens with the Windows key (or the button below the screen) or a click on the start button.":
+    "تُفتح قائمة ابدأ بمفتاح Windows (أو بالزر تحت الشاشة) أو بنقرة على زر ابدأ.",
+  "Command Prompt, the Hello window, Task Manager and File Explorer start from its tiles; Win+E opens File Explorer.":
+    "موجّه الأوامر ونافذة الترحيب ومدير المهام ومستكشف الملفات تبدأ من مربعاتها، وWin+E يفتح مستكشف الملفات.",
+  "Everything runs in your browser: no server runs anything for the page, and gala's disk lives in the tab's memory, gone when you close it.":
+    "كل شيء يعمل في متصفحك: لا خادم يشغّل شيئًا للصفحة، وقرص gala يعيش في ذاكرة اللسان ويزول حين تغلقه.",
+  "What it needs":
+    "ما تحتاج إليه",
+  "A current Chrome, Edge or Firefox on a computer, with a few hundred megabytes of memory to spare. Tested in Chromium; Firefox and Safari are not checked yet, and phones are not expected to manage.":
+    "إصدار حديث من Chrome أو Edge أو Firefox على حاسوب، مع بضع مئات من الميغابايتات من الذاكرة المتاحة. جُرّبت في Chromium، ولم يُتحقق بعد من Firefox وSafari، ولا يُتوقع أن تقدر عليها الهواتف.",
+  "Why a service worker":
+    "لماذا عامل خدمة",
+  "The kernel's threads share one memory, which browsers allow only on a page that is cross-origin isolated. The server has to ask for that with two headers, and GitHub Pages, which serves this site, cannot send them. So the page installs a small service worker that adds them to this page's own files, and reloads once. It covers this page only, nothing else on gala-os.com.":
+    "خيوط النواة تتشارك ذاكرة واحدة، ولا تسمح المتصفحات بذلك إلا في صفحة معزولة عن المصادر الأخرى (cross-origin isolated). وعلى الخادم أن يطلب ذلك بترويستين، وGitHub Pages التي تخدم هذا الموقع لا تستطيع إرسالهما. لذلك تثبّت الصفحة عامل خدمة (service worker) صغيرًا يضيفهما إلى ملفات هذه الصفحة وحدها، ثم تُعيد تحميلها مرة واحدة. ولا يشمل إلا هذه الصفحة، لا شيء غيرها على gala-os.com.",
+  "In a web browser":
+    "في متصفح الويب",
 };

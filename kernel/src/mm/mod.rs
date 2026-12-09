@@ -63,13 +63,26 @@ pub fn init(info: &BootInfo) -> Result<(), InitError> {
     Ok(())
 }
 
-/// gala-um: frames are the pages of a memfd of `size` bytes, mapped whole
-/// at `hhdm_offset` (frame 0 stays unused, like low memory on a PC).
-#[cfg(feature = "hosted")]
+/// A host platform's frames (`host_std`): gala-um's are the pages of a
+/// memfd of `size` bytes, mapped whole at `hhdm_offset`; the browser's a
+/// region of linear memory (frame 0 stays unused, like low memory on a
+/// PC).
+#[cfg(host_std)]
 pub fn init_hosted(hhdm_offset: u64, size: u64, bitmap: &'static mut [u64]) {
     HHDM_OFFSET.store(hhdm_offset, Ordering::Relaxed);
     let usable =
         memmap::MemoryRegion { base: PAGE_SIZE, len: size - PAGE_SIZE, kind: RegionKind::Usable };
+    *FRAMES.lock() = Some(FrameAllocator::from_memory_map(bitmap, [usable], &[]));
+}
+
+/// Host unit tests (`arch::soft_space`): the frames are the test
+/// process's own pages at `base..base + len`, which the test mapped there,
+/// and the HHDM is the identity (offset 0, as the other host tests take
+/// a heap page's address for its frame's).
+#[cfg(test)]
+pub fn init_identity_for_tests(base: u64, len: u64, bitmap: &'static mut [u64]) {
+    HHDM_OFFSET.store(0, Ordering::Relaxed);
+    let usable = memmap::MemoryRegion { base, len, kind: RegionKind::Usable };
     *FRAMES.lock() = Some(FrameAllocator::from_memory_map(bitmap, [usable], &[]));
 }
 
