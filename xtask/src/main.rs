@@ -13099,10 +13099,18 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // OT3b: a trace of a window and not of a whole run --
         // `imports=` with `events_from=`. The program makes a batch of
         // calls through its one armed import, waits 7 s, then makes
-        // the same batch again; the stream starts 4 s after boot, in
-        // the wait, with margin either side (the first batch is over
-        // within a second of boot on both arches, the second begins
-        // after 7). So the whole budget is there for the second batch
+        // the same batch again; the stream opens at the first
+        // NtDelayExecution, which is that wait and the program's only
+        // delay, so the window falls between the batches whatever the
+        // machine did with the time. A clock placed it before -- four
+        // seconds, on the assumption that the first batch was over
+        // inside a second of boot -- and a CI runner that had to build
+        // QEMU from source spent longer than that getting there, so
+        // the window opened inside the first batch and every count
+        // below came out wrong. The assumption was the defect, not the
+        // margin: the window wanted is the program's wait, and the
+        // program is the only thing that knows when it has reached it.
+        // So the whole budget is there for the second batch
         // although the first faulted a thousand times before it: a
         // fault whose record is not written takes none of the budget
         // and leaves the slot armed, the cost being the record and not
@@ -13110,14 +13118,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // of the second batch is the first recorded call, and the
         // other 999 come from the repeat budget.
         name: "import_window",
-        cmdline: "qemu_exit events=call events_from=4 run=import_window_test.exe \
+        cmdline: "qemu_exit events=call events_from=call:NtDelayExecution run=import_window_test.exe \
                   imports=import_window_test.exe!testdll.dll imports_repeat=1024 \
                   imports_strings=4096",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "import_window_test: ok",
             "exited with status 0x00000000",
-            "events: the stream starts 4 s after boot (events_from=)",
+            "events: the stream starts at the first NtDelayExecution (events_from=)",
             "imports: first calls recorded: 1 of 1 slots armed (imports=)",
             "imports: 999 later calls recorded of 1024 (imports_repeat=)",
             "imports: 2000 quotes of 4096, carried by 1000 calls \

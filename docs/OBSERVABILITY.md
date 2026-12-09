@@ -249,6 +249,22 @@ write says that (`the stream does not start until 170 s after boot
 (events_from=) and the run ended first`) rather than blaming the mask
 it was given.
 
+`events_from=call:<service>` opens the stream at the first such system
+call instead of at a second of the clock, and logs `events: the stream
+starts at the first <service> (events_from=)` when it is armed and
+`events: the stream starts now (the first <service>, uptime_ms=)` when
+it opens. This is the form for a window over what a program does after
+some point of its own: how long a run takes to reach that point is the
+machine's business, so a clock placed window is a guess about the
+machine's speed, and a loaded one turns the margin into none
+(`import_window` pins exact call counts and opened its window inside
+the wrong batch on a CI runner that had to build QEMU from source). The
+name must match whole and the case is ignored; only the processes
+`events_pid=` and `events_match=` choose can open it. A run that never
+makes the call never opens the stream, and the same instruments say so
+(`the stream waits for a system call the run never made
+(events_from=call:)`).
+
 Writing an import slot is three steps -- the page is made writable, the
 slot written, the protection put back -- and a warning about one names
 which of the three failed, because they do not leave the same thing

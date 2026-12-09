@@ -40,10 +40,12 @@ unsafe extern "C" {
 const CALLS: u64 = 1_000;
 
 /// The wait between the batches, in the 100 ns units NtDelayExecution
-/// takes, negative for a relative time: 7 s, with the scenario's
-/// `events_from=4` inside it: the first batch is over within a second
-/// of boot and the second begins after the seven, so the window has
-/// margin on either side of it.
+/// takes, negative for a relative time: 7 s. This is the program's only
+/// delay, which is what lets the scenario open the stream on it
+/// (`events_from=call:NtDelayExecution`) rather than at a second of the
+/// clock: the window is wanted between the batches, and no clock knows
+/// when a machine has got that far. Keep it the only delay -- another
+/// one before it would move the window to that one.
 const WAIT: i64 = -70_000_000;
 
 /// A narrow string, as a `*A` call is handed one, and a wide one, as a

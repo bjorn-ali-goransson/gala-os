@@ -122,6 +122,17 @@ static SYSCALL_PIDS: [AtomicU64; PIDS] = [const { AtomicU64::new(0) }; PIDS];
 static MATCH: crate::sync::IrqMutex<([u8; 63], usize)> = crate::sync::IrqMutex::new(([0; 63], 0));
 static MATCHING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// The `events_from=call:<service>` system call, whose first occurrence
+/// opens the stream (at most 47 bytes; empty: none). A window over what a
+/// program does after a point of its own is a window no clock can place:
+/// how long the run takes to reach that point is the machine's business,
+/// and on a loaded one the margin a second of slack buys is none. The
+/// call is the program's own, so the stream opens where the program is.
+static START_CALL: crate::sync::IrqMutex<([u8; 47], usize)> =
+    crate::sync::IrqMutex::new(([0; 47], 0));
+static START_CALL_ARMED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// Sets the `events_pid=` list (unparsable entries are ignored).
 pub fn set_syscall_pids(value: &str) {
     for pid in value.split(',').filter_map(|p| p.parse::<u64>().ok()) {
@@ -243,6 +254,84 @@ fn start_at(arg: usize) {
 
 #[cfg(any(test, feature = "hosted"))]
 pub fn start_later(_secs: u64) {}
+
+/// The `events_from=call:<service>` name the stream waits for.
+pub fn set_start_call(service: &str) {
+    let mut c = START_CALL.lock();
+    let n = service.len().min(c.0.len());
+    c.0[..n].copy_from_slice(&service.as_bytes()[..n]);
+    c.1 = n;
+    START_CALL_ARMED.store(n > 0, Ordering::Relaxed);
+}
+
+/// Whether a call is still being waited for: one relaxed load, so the
+/// system-call path can ask on every call.
+pub fn start_call_armed() -> bool {
+    START_CALL_ARMED.load(Ordering::Relaxed)
+}
+
+/// Whether `name` is the call the stream is waiting for. The case is
+/// ignored because the name is typed on a command line, and the whole
+/// name must match: a prefix would arm `NtDelayExecution` on
+/// `NtDelayExecutionEx` as well, and the window would open a call early.
+pub fn start_call_matches(name: &str) -> bool {
+    if !start_call_armed() {
+        return false;
+    }
+    let c = START_CALL.lock();
+    let want = &c.0[..c.1];
+    name.len() == want.len()
+        && name.as_bytes().iter().zip(want).all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// Whether the stream that has not opened is waiting for a call rather
+/// than for a second of the clock, so an instrument that wrote nothing
+/// says which of the two it was waiting for.
+pub fn pending_on_call() -> bool {
+    start_call_armed()
+}
+
+/// `events_from=call:<service>`: the mask set so far is put aside and set
+/// again at the first such system call. Nothing is put aside when no
+/// category was asked for, as with the seconds form.
+#[cfg(not(any(test, feature = "hosted")))]
+pub fn start_at_call(service: &str) {
+    let mask = MASK.swap(0, Ordering::Relaxed);
+    if mask == 0 {
+        return;
+    }
+    put_aside(mask, 0);
+    set_start_call(service);
+    crate::info!("events: the stream starts at the first {service} (events_from=)");
+}
+
+/// A `service` system call is about to run: where it is the one
+/// `events_from=` waits for, the stream opens here, so that call is the
+/// first the stream can carry and everything the program did before it
+/// is outside the window.
+#[cfg(not(any(test, feature = "hosted")))]
+pub fn note_call(service: &str) {
+    if !start_call_matches(service) {
+        return;
+    }
+    START_CALL_ARMED.store(false, Ordering::Relaxed);
+    let mask = take_up();
+    MASK.store(mask, Ordering::Relaxed);
+    crate::info!(
+        "events: the stream starts now (the first {service}, uptime_ms={})",
+        crate::time::raw_monotonic_ns() / 1_000_000
+    );
+}
+
+#[cfg(any(test, feature = "hosted"))]
+pub fn start_at_call(service: &str) {
+    set_start_call(service);
+}
+
+/// gala-um has no stream to open and no kernel thread to open it, but it
+/// builds the same system-call path, so the hook has to be here too.
+#[cfg(any(test, feature = "hosted"))]
+pub fn note_call(_service: &str) {}
 
 /// Whether events of `category` are wanted (one relaxed load).
 pub fn enabled(category: Category) -> bool {
@@ -376,6 +465,34 @@ impl fmt::Display for Utf16<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One test and not three, because they would share `START_CALL`:
+    /// tests run in parallel, and a window that opens on a name another
+    /// test has just overwritten is the kind of result this whole change
+    /// exists to stop.
+    #[test]
+    fn the_stream_waits_for_a_whole_call_name_whatever_its_case() {
+        set_start_call("NtDelayExecution");
+        assert!(start_call_armed());
+        assert!(pending_on_call());
+        assert!(start_call_matches("NtDelayExecution"));
+        assert!(start_call_matches("ntdelayexecution"));
+        assert!(start_call_matches("NTDELAYEXECUTION"));
+        // A prefix must not match. `NtDelayExecution` armed on
+        // `NtDelayExecutionEx` as well would open the window at
+        // whichever came first, which is the guess being removed.
+        assert!(!start_call_matches("NtDelayExecutionEx"));
+        assert!(!start_call_matches("NtDelay"));
+        assert!(!start_call_matches("NtClose"));
+        assert!(!start_call_matches(""));
+        // An empty name arms nothing, so a run that gave the form
+        // without a service waits for nothing rather than for the
+        // first call of any kind.
+        set_start_call("");
+        assert!(!start_call_armed());
+        assert!(!pending_on_call());
+        assert!(!start_call_matches("NtDelayExecution"));
+    }
 
     #[test]
     fn a_put_aside_mask_is_pending_until_it_is_taken_up() {
