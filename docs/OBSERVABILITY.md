@@ -726,17 +726,36 @@ took.
   DirectWrite (dwrite) keeps the same two halves:
   `dwrite.dll!IDWriteFactory::<method>`, "unsupported", for the factory
   methods not built (CreateTextFormat, CreateTextLayout,
-  CreateTextAnalyzer, GetGdiInterop, ...) and for the cases a built one
-  turns away (`CreateGlyphRunAnalysis(sideways)`, `CreateFontFace(file
-  or options)`, and `font file (Windows\Fonts\selawk*.ttf)` with the
+  CreateTextAnalyzer, ...) and for the cases a built one
+  turns away (`CreateGlyphRunAnalysis(sideways)` and
+  `font file (Windows\Fonts\selawk*.ttf)` with the
   font's index when gala's own font cannot be read, so a text run with
-  no font behind it says so), and `QueryInterface(refused)` with the
-  IID's first dword for an interface it does not answer; while the
+  no font behind it says so), and `QueryInterface(<interface> {IID}):
+  refused` for an interface it does not answer -- the name from the
+  public SDK headers when dwrite knows the IID, so a row says
+  IDWriteFactory2 and not a GUID to match by hand; while the
   factory, the font collection, a family, a font, a face, a font file,
   its loader and its stream record the first time a program reaches
   each of their methods, so a program's way from
   GetSystemFontCollection to a glyph run's alpha texture is in the
   ledger whether or not it ends in a gap.
+  A font file a program references by path (ARCHITECTURE "DirectWrite")
+  answers for itself the same way, and each row's detail is the piece
+  that says which file it was about:
+  `CreateFontFileReference(no such file)` and `(file not opened)` carry
+  the Win32 error of the open, `(file not read)` is a handle that opened
+  and gave no bytes, `(font file table full)` carries the cap,
+  `(out of memory)` says the slot could not be made and
+  `(path length)` carries the length; `IDWriteFontFile::Analyze(no font in the
+  file)` and `CreateFontFace(no font in the file)` carry the tag the
+  file begins with (`0x4d5a9000` is a program, `0x4f54544f` a CFF font
+  gala does not read yet), `(the font did not parse)` the same tag for a
+  file whose sfnt tag promised a font the parser then refused,
+  `(a face past the file's first)` the face index, and
+  `CreateFontFace(no bold or oblique simulation)` the simulations asked
+  for, which the face does not apply. One row per reason and not per
+  file: a Word startup references 484 of them, whose paths are in the
+  run's `file` events instead, since the call opens each one.
   Direct3D 10.1 (d3d10_1): `d3d10_1.dll!ID3D10Device1::<method>`, "not
   implemented", for each of the eighty-seven methods not built (the
   pipeline, the views, the states, the queries), so a run names the ones
