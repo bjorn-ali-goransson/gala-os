@@ -2711,13 +2711,17 @@ its program through LdrInitializeThunk (`arm_startup_test`).
   with another kind (`machine_of`). A ratchet: a scenario is added as it
   passes, and one left out for a reason says so beside the list.
 - A WOW64 scenario runs its 32-bit program on the aarch64 kernel (the
-  interpreter's 32-bit mode, ARCHITECTURE "x86 programs on ARM64") by
-  naming it in `ARM64_WOW64_TWINS`: its twin `arm_<name>` (the scenario
-  names already start with `wow64_`) is an x64 twin's image
-  (`x64_twin_base`): the x86 program as it is, wow64.dll moved to
-  `Windows/SysX8664` as every System32 DLL, the 32-bit DLLs in
-  `Windows/SysWOW64` where the scenario puts them, and the `x64emu:`
-  line expected besides the scenario's own.
+  JIT's 32-bit front end and the interpreter's 32-bit mode, ARCHITECTURE
+  "x86 programs on ARM64") by naming it in `ARM64_WOW64_TWINS`: its
+  twin `arm_<name>` (the scenario names already start with `wow64_`) is
+  an x64 twin's image (`x64_twin_base`): the x86 program as it is,
+  wow64.dll moved to `Windows/SysX8664` as every System32 DLL, the
+  32-bit DLLs in `Windows/SysWOW64` where the scenario puts them, and
+  the `x64emu:` and `x64jit:` lines expected besides the scenario's
+  own. One also named in `ARM64_WOW64_DIFF_TWINS` runs again as
+  `arm_wow64_diff_<name>` with `x64jit=diff`, expecting no divergence;
+  a diff run is several times slower, so a scenario near the budget
+  translated is past it there (the reasons beside the list).
 - The per-name lists (NET_SCENARIOS, HOST_PAGE_SCENARIOS, SSH_PORT_22,
   SLOW_SCENARIOS' run-time budget, `onecpu_*`'s single CPU) look a twin
   up by its x64 scenario (`twin_base`); a new list keyed by scenario

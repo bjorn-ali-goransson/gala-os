@@ -354,13 +354,15 @@ impl UserSpace {
         self.mapper.emulate_code();
     }
 
-    /// The x64 JIT's block at `rip` (`jit::Cache::find`), the pages of its
+    /// The x64 JIT's block at `rip` in 32-bit code (`m32`) or 64-bit
+    /// code (`jit::Cache::find`), the pages of its
     /// code write-protected (`jit_wp`: `Mapper::guard_code_4k`) before
     /// the translator reads them.
     #[cfg(emulates_x64)]
     pub(super) fn jit_find(
         &mut self,
         rip: u64,
+        m32: bool,
         from: Option<u64>,
         work: &mut crate::arch::x64_interp::JitWork,
     ) -> super::jit::Found {
@@ -377,7 +379,7 @@ impl UserSpace {
                 *changed_on = Some(crate::arch::percpu::cpu_index());
             }
         };
-        self.jit.find(&mut self.mapper, rip, from, work, &mut guard)
+        self.jit.find(&mut self.mapper, rip, m32, from, work, &mut guard)
     }
 
     /// A thread has left translated code at `pc` (`jit::Cache::left`).

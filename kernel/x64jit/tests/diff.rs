@@ -25,6 +25,7 @@ mod sim;
 use std::collections::{BTreeMap, HashMap};
 
 use sim::{MemErr, Sim, SimMem, Stop};
+use x64emu::cpu::{CS32, CS64};
 use x64emu::flags::{AF, CF, DF, OF, PF, SF, STATUS, TF, ZF};
 use x64emu::{Bus, Cpu, Exit, MemFault};
 use x64jit::regs::{self, FlagState, exit};
@@ -173,6 +174,9 @@ struct State {
     rflags: u64,
     xmm: [u128; 16],
     mxcsr: u32,
+    /// The code segment: `CS64`, or `CS32` (32-bit code, a WOW64
+    /// thread's).
+    cs: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,11 +186,13 @@ enum End {
 }
 
 const GS_BASE: u64 = 0x2000_0800;
+/// FS's base, 32-bit code's TEB32 (`regs::FS32` in its blocks).
+const FS_BASE: u64 = 0x2000_1000;
 /// MXCSR's default (every exception masked, round to nearest).
 const MXCSR: u32 = 0x1f80;
 
 fn cpu_of(s: &State) -> Cpu {
-    let mut cpu = Cpu { gs_base: GS_BASE, ..Cpu::default() };
+    let mut cpu = Cpu { gs_base: GS_BASE, fs_base: FS_BASE, cs: s.cs, ..Cpu::default() };
     cpu.gpr = s.gpr;
     cpu.rip = s.rip;
     cpu.set_rflags(s.rflags);
@@ -196,13 +202,29 @@ fn cpu_of(s: &State) -> Cpu {
 }
 
 fn state_of(cpu: &Cpu) -> State {
-    State { gpr: cpu.gpr, rip: cpu.rip, rflags: cpu.rflags(), xmm: cpu.xmm, mxcsr: cpu.mxcsr }
+    State {
+        gpr: cpu.gpr,
+        rip: cpu.rip,
+        rflags: cpu.rflags(),
+        xmm: cpu.xmm,
+        mxcsr: cpu.mxcsr,
+        cs: cpu.cs,
+    }
 }
 
 /// The interpreter alone.
 fn interpret(s: &State, guest: &mut Guest, budget: u64) -> (State, End) {
     let mut cpu = cpu_of(s);
-    let e = x64emu::run(&mut cpu, guest, budget);
+    // `x64emu::run` stops at a change of mode (the platform's choice);
+    // the reference goes on in the other mode, as the kernel does.
+    let mut e;
+    loop {
+        let (mode, before) = (cpu.cs, cpu.stats.retired);
+        e = x64emu::run(&mut cpu, guest, budget - before.min(budget));
+        if e != Exit::Budget || cpu.cs == mode || cpu.stats.retired >= budget {
+            break;
+        }
+    }
     (state_of(&cpu), if e == Exit::Budget { End::Budget } else { End::Exit(e) })
 }
 
@@ -233,6 +255,60 @@ struct Counts {
 
 const HOST: u64 = 0x7000_0000_0000;
 
+/// Ways the kernel's side of 32-bit code could be wrong, each of which
+/// the comparisons must catch (`m32_mutations`): the harnesses below do
+/// what the kernel does unless one is set (for this test's thread).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mutant {
+    None,
+    /// 32-bit code translated as 64-bit code.
+    DecodeAs64,
+    /// Blocks keyed by rip alone, not by mode too.
+    KeyByRip,
+    /// One indirect-branch table for both modes.
+    OneTable,
+    /// FS's base (x15) not the TEB32.
+    WrongFsBase,
+    /// x8-x15 taken back after a 32-bit block (the thread's r8-r15
+    /// overwritten by FS's base).
+    TakeR8R15,
+}
+
+thread_local! {
+    static MUTANT: std::cell::Cell<Mutant> = const { std::cell::Cell::new(Mutant::None) };
+}
+
+fn mutant() -> Mutant {
+    MUTANT.with(|m| m.get())
+}
+
+/// A block's key: its rip and its mode (as the kernel's `Cache`).
+fn block_key(st: &State) -> (u64, u16) {
+    (st.rip, if mutant() == Mutant::KeyByRip { 0 } else { st.cs })
+}
+
+/// The options of a block of the state's mode.
+fn options_for(st: &State, opt: Options) -> Options {
+    Options { m32: st.cs == CS32 && mutant() != Mutant::DecodeAs64, ..opt }
+}
+
+/// The simulator's registers at an entry into a block of the state's
+/// mode: x0-x15 the thread's, but x15 FS's base in 32-bit code
+/// (`regs::FS32`).
+fn sim_in(sim: &mut Sim, st: &State) {
+    sim.x[..16].copy_from_slice(&st.gpr);
+    if st.cs == CS32 {
+        sim.x[15] = if mutant() == Mutant::WrongFsBase { FS_BASE + 0x40 } else { FS_BASE };
+    }
+}
+
+/// The thread's registers back from the simulator: x0-x7 alone after
+/// 32-bit code (its r8-r15 were never the block's).
+fn sim_out(sim: &Sim, st: &mut State) {
+    let n = if st.cs == CS32 && mutant() != Mutant::TakeR8R15 { 8 } else { 16 };
+    st.gpr[..n].copy_from_slice(&sim.x[..n]);
+}
+
 struct Translated {
     words: Vec<u32>,
     points: Vec<Point>,
@@ -248,7 +324,7 @@ fn jit(
     budget: u64,
     counts: &mut Counts,
 ) -> (State, End) {
-    let mut cache: HashMap<u64, Translated> = HashMap::new();
+    let mut cache: HashMap<(u64, u16), Translated> = HashMap::new();
     let mut st = *s;
     let mut retired = 0;
     loop {
@@ -267,16 +343,17 @@ fn jit(
             continue;
         }
         #[allow(clippy::map_entry)] // the interpreter may run instead of an insert
-        if !cache.contains_key(&st.rip) {
+        if !cache.contains_key(&block_key(&st)) {
             let mut words = vec![0u32; 4096];
             let mut points = vec![Point::default(); 64];
-            match translate::translate(guest, st.rip, &mut words, &mut points, opt) {
+            let o = options_for(&st, opt);
+            match translate::translate(guest, st.rip, &mut words, &mut points, o) {
                 Ok(b) => {
                     words.truncate(b.words);
                     points.truncate(b.insns as usize);
                     counts.translated += u64::from(b.insns);
                     counts.words += b.words as u64;
-                    cache.insert(st.rip, Translated { words, points, insns: b.insns });
+                    cache.insert(block_key(&st), Translated { words, points, insns: b.insns });
                 }
                 Err(Refused::Interpret(_) | Refused::Fetch) => {
                     let (n, e) = interpret(&st, guest, 1);
@@ -291,10 +368,10 @@ fn jit(
                 Err(Refused::NoRoom) => panic!("no room for one instruction at {:#x}", st.rip),
             }
         }
-        let block = &cache[&st.rip];
+        let block = &cache[&block_key(&st)];
         counts.blocks += 1;
         let mut sim = Sim::default();
-        sim.x[..16].copy_from_slice(&st.gpr);
+        sim_in(&mut sim, &st);
         sim.v[..16].copy_from_slice(&st.xmm);
         // Garbage in the temporaries: nothing may depend on them.
         for r in 22..31 {
@@ -309,7 +386,7 @@ fn jit(
         sim.x[regs::MXCSR.0 as usize] = u64::from(st.mxcsr);
         sim.pc = HOST;
         let stop = sim.run(&block.words, HOST, guest, 100_000);
-        st.gpr.copy_from_slice(&sim.x[..16]);
+        sim_out(&sim, &mut st);
         st.xmm.copy_from_slice(&sim.v[..16]);
         st.mxcsr = regs::fp::mxcsr_after(sim.x[regs::MXCSR.0 as usize] as u32, sim.fpsr);
         let flags = |inverted| {
@@ -424,6 +501,7 @@ const RAS_VA: u64 = 0x7200_0000_0000;
 /// A block in the chained harness's cache.
 struct CBlock {
     rip: u64,
+    cs: u16,
     start: usize,
     entry: usize,
     insns: u32,
@@ -436,8 +514,17 @@ struct CBlock {
 struct Chained {
     code: Vec<u32>,
     blocks: Vec<CBlock>,
-    by_rip: HashMap<u64, Option<usize>>,
+    by_rip: HashMap<(u64, u16), Option<usize>>,
+    /// The tables of both modes (`regs::TABLES`).
     table: Vec<u64>,
+}
+
+/// The first slot of the state's mode's table (`regs::table_of`).
+fn table_base(st: &State) -> usize {
+    if mutant() == Mutant::OneTable {
+        return 0;
+    }
+    (regs::table_of(st.cs == CS32) / 8) as usize
 }
 
 /// The guest's memory with the table readable at `TABLE_VA` and the
@@ -485,7 +572,7 @@ impl Chained {
             code: vec![a64_svc_next()],
             blocks: Vec::new(),
             by_rip: HashMap::new(),
-            table: vec![HOST; regs::TABLE_SLOTS],
+            table: vec![HOST; regs::TABLE_SLOTS * regs::TABLES],
         }
     }
 
@@ -494,19 +581,21 @@ impl Chained {
     fn find(
         &mut self,
         guest: &mut Guest,
-        rip: u64,
+        st: &State,
         opt: Options,
         counts: &mut Counts,
     ) -> Option<usize> {
-        if let Some(&b) = self.by_rip.get(&rip) {
+        let rip = st.rip;
+        if let Some(&b) = self.by_rip.get(&block_key(st)) {
             return b;
         }
         let mut words = vec![0u32; 4096];
         let mut points = vec![Point::default(); 64];
-        let b = match translate::translate(guest, rip, &mut words, &mut points, opt) {
+        let o = options_for(st, opt);
+        let b = match translate::translate(guest, rip, &mut words, &mut points, o) {
             Ok(b) => b,
             Err(Refused::Interpret(_) | Refused::Fetch) => {
-                self.by_rip.insert(rip, None);
+                self.by_rip.insert(block_key(st), None);
                 return None;
             }
             Err(Refused::NoRoom) => panic!("no room for one instruction at {rip:#x}"),
@@ -518,13 +607,14 @@ impl Chained {
         points.truncate(b.insns as usize);
         self.blocks.push(CBlock {
             rip,
+            cs: st.cs,
             start,
             entry: b.entry as usize,
             insns: b.insns,
             points,
             links: b.links,
         });
-        self.by_rip.insert(rip, Some(self.blocks.len() - 1));
+        self.by_rip.insert(block_key(st), Some(self.blocks.len() - 1));
         Some(self.blocks.len() - 1)
     }
 
@@ -577,7 +667,7 @@ fn jit_chained(
             }
             continue;
         }
-        let Some(first) = c.find(guest, st.rip, opt, counts) else {
+        let Some(first) = c.find(guest, &st, opt, counts) else {
             let (n, e) = interpret(&st, guest, 1);
             st = n;
             retired += 1;
@@ -589,7 +679,7 @@ fn jit_chained(
         };
         counts.blocks += 1;
         let mut sim = Sim::default();
-        sim.x[..16].copy_from_slice(&st.gpr);
+        sim_in(&mut sim, &st);
         sim.v[..16].copy_from_slice(&st.xmm);
         for r in 22..31 {
             sim.x[r] = 0xdead_beef_0000_0000 | r as u64;
@@ -599,7 +689,7 @@ fn jit_chained(
         sim.x[18] = GS_BASE;
         let f = regs::from_rflags(st.rflags);
         (sim.nzcv, sim.x[19], sim.x[20], sim.x[21]) = (f.nzcv, f.other, f.af_src, f.pf_src);
-        sim.x[27] = TABLE_VA;
+        sim.x[27] = TABLE_VA + table_base(&st) as u64 * 8;
         sim.sp = RAS_VA;
         let given = (budget - retired).min(cap).max(64);
         sim.x[28] = given;
@@ -634,7 +724,7 @@ fn jit_chained(
         let ran = given - left;
         counts.predicted += sim.rets;
         counts.executed += sim.retired;
-        st.gpr.copy_from_slice(&sim.x[..16]);
+        sim_out(&sim, &mut st);
         st.xmm.copy_from_slice(&sim.v[..16]);
         st.mxcsr = regs::fp::mxcsr_after(sim.x[regs::MXCSR.0 as usize] as u32, sim.fpsr);
         let flags = |inverted| {
@@ -673,12 +763,13 @@ fn jit_chained(
                         .find(|&i| blk.links[i].is_some_and(|l| blk.start + l.svc as usize == word))
                         .map(|i| (b, i))
                 });
-                if let Some(t) = c.find(guest, st.rip, opt, counts) {
+                if let Some(t) = c.find(guest, &st, opt, counts) {
                     let target = c.blocks[t].start + c.blocks[t].entry;
                     match link {
                         Some((b, i)) => {
                             let l = c.blocks[b].links[i].expect("found");
                             assert_eq!(l.target, st.rip, "a link's target");
+                            assert_eq!(c.blocks[b].cs, st.cs, "a link within one mode");
                             let at = c.blocks[b].start + l.patch as usize;
                             assert_eq!(c.code[at], l.unlinked, "an unlinked exit");
                             c.code[at] = l.linked(target as i32 - at as i32);
@@ -686,13 +777,16 @@ fn jit_chained(
                         }
                         None => {
                             let at = HOST + c.blocks[t].start as u64 * 4;
-                            c.table[regs::table_slot(st.rip)] = at;
+                            let base = table_base(&st);
+                            c.table[base + regs::table_slot(st.rip)] = at;
                             counts.fills += 1;
                             if collide {
-                                // Collisions: every empty slot leads to
-                                // this block, whose check must send any
-                                // other rip to the miss.
-                                for slot in c.table.iter_mut().filter(|e| **e == HOST) {
+                                // Collisions: every empty slot of the
+                                // mode's table leads to this block, whose
+                                // check must send any other rip to the
+                                // miss.
+                                let table = &mut c.table[base..base + regs::TABLE_SLOTS];
+                                for slot in table.iter_mut().filter(|e| **e == HOST) {
                                     *slot = at;
                                 }
                             }
@@ -785,7 +879,7 @@ fn run_jit(
 }
 
 /// The guest rip of a point of the block the state is at.
-fn s_rip(_cache: &HashMap<u64, Translated>, st: &State, p: Point) -> u64 {
+fn s_rip(_cache: &HashMap<(u64, u16), Translated>, st: &State, p: Point) -> u64 {
     st.rip + u64::from(p.guest)
 }
 
@@ -883,15 +977,13 @@ impl Kind {
 }
 
 /// The cases the interpreter takes over: ADC and SBB of 8 and 16 bits,
-/// RCL and RCR, a shift of 8 or 16 bits by CL.
+/// RCL and RCR, a rotation of 8 or 16 bits by CL.
 fn left_to_interpreter(text: &str) -> bool {
     let narrow = [" al", " ah", " cx", " dh", " dl", " ch"].iter().any(|r| text.contains(r));
     ((text.starts_with("adc") || text.starts_with("sbb")) && narrow)
         || text.starts_with("rcl")
         || text.starts_with("rcr")
-        || (["shl", "shr", "sar", "rol", "ror"].iter().any(|s| text.starts_with(s))
-            && text.ends_with(", cl")
-            && narrow)
+        || (["rol", "ror"].iter().any(|s| text.starts_with(s)) && text.ends_with(", cl") && narrow)
 }
 
 struct Case {
@@ -1220,6 +1312,24 @@ static CASES: &[Case] = &[
     case!("ror eax, cl", Kind::Rotate, [0xd3, 0xc8]),
     case!("shl ecx, cl", Kind::Shift, [0xd3, 0xe1]),
     case!("shl dl, cl", Kind::Shift, [0xd2, 0xe2]),
+    case!("shl ah, cl", Kind::Shift, [0xd2, 0xe4]),
+    case!("shr dl, cl", Kind::Shift, [0xd2, 0xea]),
+    case!("shr dh, cl", Kind::Shift, [0xd2, 0xee]),
+    case!("sar al, cl", Kind::Shift, [0xd2, 0xf8]),
+    case!("shl dx, cl", Kind::Shift, [0x66, 0xd3, 0xe2]),
+    case!("shr ax, cl", Kind::Shift, [0x66, 0xd3, 0xe8]),
+    case!("sar dx, cl", Kind::Shift, [0x66, 0xd3, 0xfa]),
+    case!("rol dl, cl", Kind::Rotate, [0xd2, 0xc2]),
+    case!("shld eax, ecx, 5", Kind::Shift, [0x0f, 0xa4, 0xc8, 0x05]),
+    case!("shld rax, rdx, 13", Kind::Shift, [0x48, 0x0f, 0xa4, 0xd0, 0x0d]),
+    case!("shrd edx, eax, 31", Kind::Shift, [0x0f, 0xac, 0xc2, 0x1f]),
+    case!("shrd rdx, rcx, 1", Kind::Shift, [0x48, 0x0f, 0xac, 0xca, 0x01]),
+    case!("shrd eax, edx, 0", Kind::Shift, [0x0f, 0xac, 0xd0, 0x00]),
+    case!("shld rdx, rax, 63", Kind::Shift, [0x48, 0x0f, 0xa4, 0xc2, 0x3f]),
+    case!("shld edx, eax, cl", Kind::Shift, [0x0f, 0xa5, 0xc2]),
+    case!("shld eax, ecx, cl", Kind::Shift, [0x0f, 0xa5, 0xc8]),
+    case!("shrd rax, rdx, cl", Kind::Shift, [0x48, 0x0f, 0xad, 0xd0]),
+    case!("shrd edx, ecx, cl", Kind::Shift, [0x0f, 0xad, 0xca]),
     case!("rcl eax, 1", Kind::Exact, [0xd1, 0xd0]),
     case!("rcr rdx, 1", Kind::Exact, [0x48, 0xd1, 0xda]),
     case!("imul rax, rcx", Kind::Mul, [0x48, 0x0f, 0xaf, 0xc1]),
@@ -1312,7 +1422,7 @@ fn native() {
                 }
             }
             let rflags = rng.status();
-            let s = State { gpr, rip: CODE, rflags, xmm: rng.xmm(), mxcsr: MXCSR };
+            let s = State { gpr, rip: CODE, rflags, xmm: rng.xmm(), mxcsr: MXCSR, cs: CS64 };
             let (want, we) = interpret(&s, &mut guest.clone(), 100);
             let mut counts = Counts::default();
             let opt = Options {
@@ -1324,6 +1434,7 @@ fn native() {
                 fp: true,
                 liveness: true,
                 ret_stack: rng.below(2) == 0,
+                m32: false,
             };
             let (got, ge) = run_jit(&s, &mut guest.clone(), opt, 100, 0, &mut counts);
             if case.kind == Kind::Div {
@@ -1381,7 +1492,7 @@ const PRIMARY: &[u8] = &[
     0x7f, 0x80, 0x81, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8d, 0x90, 0x91, 0x92,
     0x98, 0x99, 0xa8, 0xa9, 0xb0, 0xb4, 0xb8, 0xbb, 0xc6, 0xc7, 0xc9, 0xf6, 0xf7, 0xfe, 0xff, 0xfc,
     0xfd, 0xc1, 0xd1, 0xd3, 0x69, 0x6b, 0xa4, 0xa5, 0xaa, 0xab, 0xeb, 0xe8, 0xc3, 0x9c, 0x9d, 0xf5,
-    0xf8, 0xf9, 0xc0, 0xd0, 0xd2, 0xc1, 0xd3,
+    0xf8, 0xf9, 0xc0, 0xd0, 0xd2, 0xc1, 0xd3, 0x8f,
 ];
 const SECOND: &[u8] = &[
     0x1f, 0x40, 0x42, 0x44, 0x45, 0x46, 0x47, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x84, 0x85, 0x86,
@@ -1390,7 +1501,7 @@ const SECOND: &[u8] = &[
     0x0d, 0xa3, 0xba, 0xb0, 0xc0, 0xc7, 0xae, 0x10, 0x11, 0x28, 0x29, 0x54, 0x55, 0x56, 0x57, 0x6e,
     0x6f, 0x7e, 0x7f, 0xd4, 0xd6, 0xdb, 0xdf, 0xeb, 0xef, 0xf8, 0xfb, 0xfc, 0xfe, 0x74, 0x76, 0x58,
     0x70, 0x2a, 0x2c, 0x2d, 0x2e, 0x2f, 0x51, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0xc2, 0xe6,
-    0x60, 0x63, 0x64, 0x67, 0x69, 0x6c, 0x71, 0x72, 0x73, 0xd7,
+    0x60, 0x63, 0x64, 0x67, 0x69, 0x6c, 0x71, 0x72, 0x73, 0xd7, 0xa4, 0xa5, 0xac, 0xad,
 ];
 
 /// One of the two ways of making guest loads (`Order`).
@@ -1511,7 +1622,7 @@ fn random_programs() {
             }
         }
         let mxcsr = if rng.below(4) == 0 { mxcsr(&mut rng) } else { MXCSR };
-        let s = State { gpr, rip: CODE, rflags, xmm, mxcsr };
+        let s = State { gpr, rip: CODE, rflags, xmm, mxcsr, cs: CS64 };
         let mut g1 = guest.clone();
         let (want, we) = interpret(&s, &mut g1, 2000);
         let mut g2 = guest.clone();
@@ -1524,6 +1635,7 @@ fn random_programs() {
             fp: rng.below(8) != 0,
             liveness: rng.below(4) != 0,
             ret_stack: rng.below(4) != 0,
+            m32: false,
         };
         let irq = if rng.below(4) == 0 { 1 + rng.below(200) } else { 0 };
         let (got, ge) = run_jit(&s, &mut g2, opt, 2000, irq, &mut counts);
@@ -1633,7 +1745,8 @@ fn chained_loops() {
         }
         gpr[7] = DATA + 0x100;
         gpr[4] = STACK + 0x1000;
-        let s = State { gpr, rip: CODE, rflags: rng.status(), xmm: rng.xmm(), mxcsr: MXCSR };
+        let s =
+            State { gpr, rip: CODE, rflags: rng.status(), xmm: rng.xmm(), mxcsr: MXCSR, cs: CS64 };
         let mut g1 = guest.clone();
         let (want, we) = interpret(&s, &mut g1, 100_000);
         let mut g2 = guest.clone();
@@ -1646,6 +1759,7 @@ fn chained_loops() {
             fp: true,
             liveness: true,
             ret_stack: rng.below(4) != 0,
+            m32: false,
         };
         let cap = 64 + rng.below(400);
         let irq = if rng.below(2) == 0 { 1 + rng.below(300) } else { 0 };
@@ -1755,7 +1869,14 @@ fn locked_forms() {
             if (DATA..DATA + 0x4000).contains(&at) {
                 guest.poke(at, &data);
             }
-            let s = State { gpr, rip: CODE, rflags: rng.status(), xmm: rng.xmm(), mxcsr: MXCSR };
+            let s = State {
+                gpr,
+                rip: CODE,
+                rflags: rng.status(),
+                xmm: rng.xmm(),
+                mxcsr: MXCSR,
+                cs: CS64,
+            };
             let mut g1 = guest.clone();
             let (want, we) = interpret(&s, &mut g1, 10);
             let mut g2 = guest.clone();
@@ -1882,6 +2003,10 @@ fn sse_forms() {
         ("pmovmskb ecx, xmm2", &[0x66, 0x0f, 0xd7, 0xca]),
         ("pmovmskb r9, xmm15", &[0x66, 0x45, 0x0f, 0xd7, 0xcf]),
         ("pmovmskb rax, xmm1", &[0x66, 0x48, 0x0f, 0xd7, 0xc1]),
+        ("movmskps eax, xmm1", &[0x0f, 0x50, 0xc1]),
+        ("movmskps r10, xmm14", &[0x4d, 0x0f, 0x50, 0xd6]),
+        ("movmskpd ecx, xmm2", &[0x66, 0x0f, 0x50, 0xca]),
+        ("movmskpd rdx, xmm9", &[0x66, 0x49, 0x0f, 0x50, 0xd1]),
         ("interpreted: rcpps xmm1, xmm2", &[0x0f, 0x53, 0xca]),
         ("interpreted: psrlw xmm1, xmm2", &[0x66, 0x0f, 0xd1, 0xca]),
         ("interpreted: 66 0f 73 /4", &[0x66, 0x0f, 0x73, 0xe1, 0x03]),
@@ -1914,7 +2039,14 @@ fn sse_forms() {
             if (DATA..DATA + 0x3ff0).contains(&at) {
                 guest.poke(at, &data);
             }
-            let s = State { gpr, rip: CODE, rflags: rng.status(), xmm: rng.xmm(), mxcsr: MXCSR };
+            let s = State {
+                gpr,
+                rip: CODE,
+                rflags: rng.status(),
+                xmm: rng.xmm(),
+                mxcsr: MXCSR,
+                cs: CS64,
+            };
             let mut g1 = guest.clone();
             let (want, we) = interpret(&s, &mut g1, 10);
             let mut g2 = guest.clone();
@@ -2129,7 +2261,14 @@ fn fp_forms() {
             if rng.below(8) == 0 {
                 xmm[2] = xmm[1];
             }
-            let s = State { gpr, rip: CODE, rflags: rng.status(), xmm, mxcsr: mxcsr(&mut rng) };
+            let s = State {
+                gpr,
+                rip: CODE,
+                rflags: rng.status(),
+                xmm,
+                mxcsr: mxcsr(&mut rng),
+                cs: CS64,
+            };
             let mut g1 = guest.clone();
             let (want, we) = interpret(&s, &mut g1, 10);
             let mut g2 = guest.clone();
@@ -2243,7 +2382,8 @@ fn flag_liveness() {
         // rsi: data, or a missing page now and then (the load faults).
         gpr[6] = if rng.below(8) == 0 { 0x10 } else { DATA + rng.below(0x3ff8) };
         gpr[4] = STACK + 0x1000;
-        let s = State { gpr, rip: CODE, rflags: rng.status(), xmm: [0; 16], mxcsr: MXCSR };
+        let s =
+            State { gpr, rip: CODE, rflags: rng.status(), xmm: [0; 16], mxcsr: MXCSR, cs: CS64 };
         let (want, we) = interpret(&s, &mut guest.clone(), 2000);
         let program: Vec<String> = code.iter().map(|b| format!("{b:02x}")).collect();
         let (chain, max_insns) = (rng.below(2) == 0, 1 + rng.below(64) as u32);
@@ -2351,7 +2491,7 @@ fn string_forms() {
             if rng.below(3) == 0 {
                 rflags |= DF;
             }
-            let s = State { gpr, rip: CODE, rflags, xmm: rng.xmm(), mxcsr: MXCSR };
+            let s = State { gpr, rip: CODE, rflags, xmm: rng.xmm(), mxcsr: MXCSR, cs: CS64 };
             let mut g1 = guest.clone();
             let (want, we) = interpret(&s, &mut g1, 1_000_000);
             let mut g2 = guest.clone();
@@ -2449,7 +2589,8 @@ fn flag_forms() {
         let mut xmm = rng.xmm();
         xmm[1] = special_xmm(&mut rng, false);
         xmm[2] = special_xmm(&mut rng, false);
-        let s = State { gpr, rip: CODE, rflags: rng.status(), xmm, mxcsr: mxcsr(&mut rng) };
+        let s =
+            State { gpr, rip: CODE, rflags: rng.status(), xmm, mxcsr: mxcsr(&mut rng), cs: CS64 };
         let mut g1 = guest.clone();
         let (want, we) = interpret(&s, &mut g1, 1000);
         let mut g2 = guest.clone();
@@ -2558,7 +2699,8 @@ fn return_stack() {
         }
         gpr[7] = DATA + 0x100;
         gpr[4] = STACK + 0x1000;
-        let s = State { gpr, rip: CODE, rflags: rng.status(), xmm: rng.xmm(), mxcsr: MXCSR };
+        let s =
+            State { gpr, rip: CODE, rflags: rng.status(), xmm: rng.xmm(), mxcsr: MXCSR, cs: CS64 };
         let mut g1 = guest.clone();
         let (want, we) = interpret(&s, &mut g1, 100_000);
         let mut g2 = guest.clone();
@@ -2597,7 +2739,7 @@ fn return_stack() {
     guest.poke(CODE, fib);
     let mut gpr = [0u64; 16];
     gpr[4] = STACK + 0x1000;
-    let s = State { gpr, rip: CODE, rflags: 2, xmm: [0; 16], mxcsr: MXCSR };
+    let s = State { gpr, rip: CODE, rflags: 2, xmm: [0; 16], mxcsr: MXCSR, cs: CS64 };
     let mut each = [(0, 0, 0); 2];
     for (on, e) in each.iter_mut().enumerate() {
         let mut c = Counts::default();
@@ -2614,4 +2756,515 @@ fn return_stack() {
         each[0].0, each[0].2, each[1].0, each[1].2, each[1].1
     );
     assert!(each[0].1 == 0 && each[1].1 > 1500, "{each:?}");
+}
+
+// ---- 32-bit code (ROADMAP XT step 4) ------------------------------------------
+
+/// `low` (below 4 GiB), with garbage in the upper half half the time:
+/// what a register can hold in 32-bit code (64-bit code left it there),
+/// which no 32-bit address, stack slot or branch target may see.
+fn upper(rng: &mut Rng, low: u64) -> u64 {
+    if rng.below(2) == 0 { low } else { low | rng.next() << 32 }
+}
+
+/// Where 32-bit programs' branches land: the second code page, all
+/// int3 (as is the first past the program).
+const PAD: u64 = CODE + 0x1000;
+/// A code page just below 4 GiB, where a relative branch wraps.
+const HIGH: u64 = 0xffff_e000;
+
+/// Memory for a 32-bit program at `at`: the code pages int3 but the
+/// program; the data's dwords random or addresses in the pad (a CALL
+/// through memory lands there), the stack's all addresses in the pad (a
+/// RET lands there); a code page below 4 GiB.
+fn layout32(rng: &mut Rng, at: u64, code: &[u8]) -> Guest {
+    let mut g = layout();
+    g.map(HIGH, 1, false, true);
+    g.poke(CODE, &[0xcc; 0x2000]);
+    g.poke(HIGH, &[0xcc; 0x1000]);
+    g.poke(at, code);
+    let mut data = vec![0u8; 0x4000];
+    for w in data.chunks_mut(4) {
+        let v = if rng.below(2) == 0 { PAD + rng.below(0x1000) } else { rng.next() };
+        w.copy_from_slice(&(v as u32).to_le_bytes());
+    }
+    g.poke(DATA, &data);
+    let mut ro = vec![0u8; 0x1000];
+    for d in ro.iter_mut() {
+        *d = rng.below(256) as u8;
+    }
+    g.poke(RO, &ro);
+    let mut stack = vec![0u8; 0x2000];
+    for w in stack.chunks_mut(4) {
+        w.copy_from_slice(&((PAD + rng.below(0x1000)) as u32).to_le_bytes());
+    }
+    g.poke(STACK, &stack);
+    g
+}
+
+/// A random 32-bit thread at `rip`: registers pointing into the data,
+/// the read-only page or the pad (branch targets), or random operands,
+/// most with garbage upper halves; esp on the stack.
+fn state32(rng: &mut Rng, rip: u64) -> State {
+    let mut gpr = [0u64; 16];
+    for g in gpr.iter_mut() {
+        let low = match rng.below(6) {
+            0 | 1 => DATA + 0x100 + rng.below(0x3e00),
+            2 => PAD + rng.below(0x1000),
+            3 => RO + rng.below(0x1000),
+            _ => {
+                *g = rng.operand();
+                continue;
+            }
+        };
+        *g = upper(rng, low);
+    }
+    let sp = STACK + 0x800 + rng.below(0x800) / 4 * 4;
+    gpr[4] = upper(rng, sp);
+    let mut rflags = rng.status();
+    if rng.below(8) == 0 {
+        rflags |= DF;
+    }
+    State { gpr, rip, rflags, xmm: rng.xmm(), mxcsr: MXCSR, cs: CS32 }
+}
+
+/// A 32-bit instruction form: its bytes, whether the translator takes
+/// it, where it runs, and a register it needs (number, value).
+struct Form32 {
+    text: &'static str,
+    bytes: &'static [u8],
+    translated: bool,
+    at: u64,
+    reg: Option<(usize, u64)>,
+}
+
+const fn f32(text: &'static str, bytes: &'static [u8], translated: bool) -> Form32 {
+    Form32 { text, bytes, translated, at: CODE, reg: None }
+}
+
+#[rustfmt::skip]
+static FORMS32: &[Form32] = &[
+    f32("inc eax", &[0x40], true),
+    f32("dec ebx", &[0x4b], true),
+    f32("inc cx", &[0x66, 0x41], true),
+    f32("dec esp", &[0x4c], true),
+    f32("push eax", &[0x50], true),
+    f32("push esp", &[0x54], true),
+    f32("pop ebx", &[0x5b], true),
+    f32("pop esp", &[0x5c], true),
+    f32("push 0x7f", &[0x6a, 0x7f], true),
+    f32("push imm32", &[0x68, 0x78, 0x56, 0x34, 0x92], true),
+    f32("push dword [ebx]", &[0xff, 0x33], true),
+    f32("push dword [esp+4]", &[0xff, 0x74, 0x24, 0x04], true),
+    f32("pushfd", &[0x9c], true),
+    f32("popfd", &[0x9d], true),
+    f32("leave", &[0xc9], true),
+    f32("ret", &[0xc3], true),
+    f32("ret 8", &[0xc2, 0x08, 0x00], true),
+    f32("call rel32", &[0xe8, 0x0b, 0x10, 0x00, 0x00], true),
+    f32("jmp rel32", &[0xe9, 0x2b, 0x10, 0x00, 0x00], true),
+    f32("jmp rel8", &[0xeb, 0x30], true),
+    f32("jz rel32", &[0x0f, 0x84, 0x40, 0x10, 0x00, 0x00], true),
+    f32("jl rel8", &[0x7c, 0x20], true),
+    f32("call eax", &[0xff, 0xd0], true),
+    f32("jmp ecx", &[0xff, 0xe1], true),
+    f32("call dword [ebx]", &[0xff, 0x13], true),
+    f32("jmp dword [esi+8]", &[0xff, 0x66, 0x08], true),
+    f32("mov eax, [ebx]", &[0x8b, 0x03], true),
+    f32("mov [esp+8], ecx", &[0x89, 0x4c, 0x24, 0x08], true),
+    f32("mov ah, [edx]", &[0x8a, 0x22], true),
+    f32("lea eax, [ebx+ecx*4+0x10]", &[0x8d, 0x44, 0x8b, 0x10], true),
+    f32("lea ax, [ebx+ecx]", &[0x66, 0x8d, 0x04, 0x0b], true),
+    f32("add eax, [abs32]", &[0x03, 0x05, 0x10, 0x02, 0x00, 0x20], true),
+    f32("mov dword [abs32], 0x55", &[0xc7, 0x05, 0x20, 0x02, 0x00, 0x20, 0x55, 0, 0, 0], true),
+    f32("add al, 5 (82)", &[0x82, 0xc0, 0x05], true),
+    f32("sub byte [ebx], 7 (82)", &[0x82, 0x2b, 0x07], true),
+    f32("mov eax, [moffs]", &[0xa1, 0x00, 0x03, 0x00, 0x20], true),
+    f32("mov al, [moffs]", &[0xa0, 0x01, 0x03, 0x00, 0x20], true),
+    f32("mov [moffs], eax", &[0xa3, 0x04, 0x03, 0x00, 0x20], true),
+    f32("mov [moffs], ax", &[0x66, 0xa3, 0x06, 0x03, 0x00, 0x20], true),
+    f32("mov [moffs], al", &[0xa2, 0x08, 0x03, 0x00, 0x20], true),
+    f32("mov eax, fs:[0x18]", &[0x64, 0xa1, 0x18, 0x00, 0x00, 0x00], true),
+    f32("mov ecx, fs:[0]", &[0x64, 0x8b, 0x0d, 0x00, 0x00, 0x00, 0x00], true),
+    f32("mov fs:[0], esp", &[0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00], true),
+    f32("mov eax, fs:[ebx]", &[0x64, 0x8b, 0x03], true),
+    f32("add fs:[0x30], ecx", &[0x64, 0x01, 0x0d, 0x30, 0x00, 0x00, 0x00], true),
+    f32("movzx eax, byte [ebx]", &[0x0f, 0xb6, 0x03], true),
+    f32("imul eax, ebx", &[0x0f, 0xaf, 0xc3], true),
+    f32("mul ebx", &[0xf7, 0xe3], true),
+    f32("cmovz eax, [ebx]", &[0x0f, 0x44, 0x03], true),
+    f32("setnz [edi]", &[0x0f, 0x95, 0x07], true),
+    f32("shl dword [ebx], 3", &[0xc1, 0x23, 0x03], true),
+    f32("bt eax, ecx", &[0x0f, 0xa3, 0xc8], true),
+    f32("bswap edx", &[0x0f, 0xca], true),
+    f32("shld eax, ebx, 7", &[0x0f, 0xa4, 0xd8, 0x07], true),
+    f32("shrd [ebx], ecx, 9", &[0x0f, 0xac, 0x0b, 0x09], true),
+    f32("shld [ebx], edx, cl", &[0x0f, 0xa5, 0x13], true),
+    f32("shrd esi, edi, cl", &[0x0f, 0xad, 0xfe], true),
+    f32("shld ax, bx, 3", &[0x66, 0x0f, 0xa4, 0xd8, 0x03], false),
+    f32("adc [ebx], eax", &[0x11, 0x03], true),
+    f32("sbb [ebx], ecx", &[0x19, 0x0b], true),
+    f32("adc dword [ebx], 0 (83 /2)", &[0x83, 0x13, 0x00], true),
+    f32("sbb dword [esi+4], 1 (83 /3)", &[0x83, 0x5e, 0x04, 0x01], true),
+    f32("adc byte [ebx], al", &[0x10, 0x03], false),
+    f32("movmskps eax, xmm1", &[0x0f, 0x50, 0xc1], true),
+    f32("movmskpd edx, xmm7", &[0x66, 0x0f, 0x50, 0xd7], true),
+    f32("shl byte [ebx], cl", &[0xd2, 0x23], true),
+    f32("shr dh, cl", &[0xd2, 0xee], true),
+    f32("sar word [esi], cl", &[0x66, 0xd3, 0x3e], true),
+    f32("ror byte [ebx], cl", &[0xd2, 0x0b], false),
+    f32("pop dword [ebx]", &[0x8f, 0x03], true),
+    f32("pop dword [abs32]", &[0x8f, 0x05, 0x40, 0x02, 0x00, 0x20], true),
+    f32("pop dword [esp+8]", &[0x8f, 0x44, 0x24, 0x08], false),
+    f32("pop fs:[0]", &[0x64, 0x8f, 0x05, 0x00, 0x00, 0x00, 0x00], true),
+    f32("cdq", &[0x99], true),
+    f32("cwde", &[0x98], true),
+    f32("xchg eax, ebx", &[0x93], true),
+    f32("xchg [ebx], eax", &[0x87, 0x03], true),
+    f32("lock xadd [ebx], eax", &[0xf0, 0x0f, 0xc1, 0x03], true),
+    f32("lock cmpxchg [esi], ecx", &[0xf0, 0x0f, 0xb1, 0x0e], true),
+    f32("lock inc dword [ebx]", &[0xf0, 0xff, 0x03], true),
+    f32("movsb", &[0xa4], true),
+    f32("movsd", &[0xa5], true),
+    f32("stosb", &[0xaa], true),
+    f32("rep movsd", &[0xf3, 0xa5], true),
+    f32("rep stosd", &[0xf3, 0xab], true),
+    f32("rep stosw", &[0x66, 0xf3, 0xab], true),
+    f32("movd xmm0, eax", &[0x66, 0x0f, 0x6e, 0xc0], true),
+    f32("movd [ebx], xmm1", &[0x66, 0x0f, 0x7e, 0x0b], true),
+    f32("movq xmm2, [ebx]", &[0xf3, 0x0f, 0x7e, 0x13], true),
+    f32("pxor xmm0, xmm1", &[0x66, 0x0f, 0xef, 0xc1], true),
+    f32("addsd xmm0, [ebx]", &[0xf2, 0x0f, 0x58, 0x03], true),
+    f32("cvtsi2sd xmm1, eax", &[0xf2, 0x0f, 0x2a, 0xc8], true),
+    // An address past 4 GiB wraps: ebx + 0x30000000 is the data.
+    Form32 {
+        text: "mov eax, [ebx+0x30000000] (wraps)",
+        bytes: &[0x8b, 0x83, 0x00, 0x00, 0x00, 0x30],
+        translated: true,
+        at: CODE,
+        reg: Some((3, 0xf000_0100)),
+    },
+    // A relative branch past 4 GiB wraps into the pad.
+    Form32 {
+        text: "jmp rel32 (wraps)",
+        bytes: &[0xe9, 0x0b, 0x30, 0x00, 0x10],
+        translated: true,
+        at: HIGH,
+        reg: None,
+    },
+    Form32 {
+        text: "call rel32 (wraps)",
+        bytes: &[0xe8, 0x0b, 0x30, 0x00, 0x10],
+        translated: true,
+        at: HIGH,
+        reg: None,
+    },
+    // The interpreter's: no SYSCALL in 32-bit code (#UD), ARPL, PUSHA,
+    // POPA, x87, GS, 16-bit addressing, far transfers, BOUND's kin.
+    f32("syscall", &[0x0f, 0x05], false),
+    f32("arpl", &[0x63, 0xd8], false),
+    f32("pushad", &[0x60], false),
+    f32("popad", &[0x61], false),
+    f32("fld dword [ebx]", &[0xd9, 0x03], false),
+    f32("fstp qword [ebx]", &[0xdd, 0x1b], false),
+    f32("mov eax, gs:[ebx]", &[0x65, 0x8b, 0x03], false),
+    f32("mov eax, [bx]", &[0x67, 0x8b, 0x07], false),
+    f32("retf", &[0xcb], false),
+    f32("call far ptr", &[0x9a, 0x00, 0x10, 0x00, 0x10, 0x33, 0x00], false),
+    f32("jmp far [ebx]", &[0xff, 0x2b], false),
+    f32("movsd (a32 in 16 bits)", &[0x67, 0xa5], false),
+    f32("movsd fs:", &[0x64, 0xa5], false),
+];
+
+/// Enough for a string instruction's every element (the interpreter
+/// counts each), as the 64-bit strings' test: a form ends at an int3.
+const BUDGET32: u64 = 1_000_000;
+
+/// Each 32-bit form translated (or left to the interpreter, as the list
+/// says), run translated and interpreted in 32-bit mode from the same
+/// random states: the same registers (r8-r15 untouched), RFLAGS, memory
+/// and how it stopped.
+#[test]
+fn forms_32() {
+    let mut rng = Rng(0x3232_3232_0bad_cafe);
+    let mut counts = Counts::default();
+    let mut ran = 0;
+    for form in FORMS32 {
+        // Translated or not, as the list says.
+        let mut g = layout32(&mut rng, form.at, form.bytes);
+        let mut words = vec![0u32; 4096];
+        let mut points = vec![Point::default(); 64];
+        let opt = Options { m32: true, ..Options::default() };
+        let r = translate::translate(&mut g, form.at, &mut words, &mut points, opt);
+        assert_eq!(
+            matches!(r, Ok(b) if b.insns >= 1),
+            form.translated,
+            "{}: translated or not ({r:?})",
+            form.text
+        );
+        for round in 0..300 {
+            let guest = layout32(&mut rng, form.at, form.bytes);
+            let mut s = state32(&mut rng, form.at);
+            if let Some((r, v)) = form.reg {
+                s.gpr[r] = upper(&mut rng, v);
+            }
+            if rng.below(2) == 0 {
+                // A short string.
+                let n = rng.below(70);
+                s.gpr[1] = upper(&mut rng, n);
+            }
+            let (want, we) = interpret(&s, &mut guest.clone(), BUDGET32);
+            let opt = Options {
+                flagm: rng.below(2) == 0,
+                chain: rng.below(2) == 0,
+                lse: rng.below(4) != 0,
+                order: order(&mut rng),
+                ret_stack: rng.below(2) == 0,
+                ..Options::default()
+            };
+            let mut g2 = guest.clone();
+            let (got, ge) = run_jit(&s, &mut g2, opt, BUDGET32, 0, &mut counts);
+            assert_eq!(ge, we, "{} round {round}: how it stopped, from {s:x?}", form.text);
+            assert_eq!(
+                got, want,
+                "{} round {round}: translated vs interpreted, from {s:x?}",
+                form.text
+            );
+            let mut g1 = guest.clone();
+            interpret(&s, &mut g1, BUDGET32);
+            assert!(g2.same(&g1).is_none(), "{} round {round}: memory, from {s:x?}", form.text);
+            ran += 1;
+        }
+    }
+    eprintln!("forms_32: {ran} runs; {counts:?}");
+}
+
+/// Opcodes 32-bit random programs draw from beyond 64-bit code's: INC
+/// and DEC (40-4F), PUSHA/POPA, 82, MOV moffs, and FS (64) as a prefix.
+const PRIMARY32: &[u8] = &[0x40, 0x43, 0x47, 0x4a, 0x4e, 0x60, 0x61, 0x82, 0xa0, 0xa1, 0xa2, 0xa3];
+
+/// One random 32-bit instruction, or None if it does not decode.
+fn random_insn32(rng: &mut Rng) -> Option<Vec<u8>> {
+    // Now and then the TEB's own forms: `mov eax, fs:[off]`, `mov
+    // fs:[off], ecx`, `add edx, fs:[off]` (what a wrong FS base shows).
+    if rng.below(16) == 0 {
+        let off = (rng.below(0x200) as u32).to_le_bytes();
+        let mut b = match rng.below(3) {
+            0 => vec![0x64, 0xa1],
+            1 => vec![0x64, 0x89, 0x0d],
+            _ => vec![0x64, 0x03, 0x15],
+        };
+        b.extend_from_slice(&off);
+        return Some(b);
+    }
+    let mut b = Vec::new();
+    for (p, byte) in
+        [(10, 0x66), (12, 0xf0), (8, 0x64), (40, 0x65), (30, 0xf3), (30, 0xf2), (60, 0x67)]
+    {
+        if rng.below(p) == 0 {
+            b.push(byte);
+        }
+    }
+    match rng.below(10) {
+        0 | 1 => {
+            b.push(0x0f);
+            b.push(SECOND[rng.below(SECOND.len() as u64) as usize]);
+        }
+        2 => b.push(PRIMARY32[rng.below(PRIMARY32.len() as u64) as usize]),
+        _ => b.push(PRIMARY[rng.below(PRIMARY.len() as u64) as usize]),
+    }
+    let mut modrm = rng.below(256) as u8;
+    if modrm >> 6 == 2 && rng.below(2) == 0 {
+        modrm &= 0x7f;
+    }
+    b.push(modrm);
+    for _ in 0..10 {
+        b.push(match rng.below(4) {
+            0 => 0,
+            1 => 0xff,
+            _ => rng.below(256) as u8,
+        });
+    }
+    let insn = x64emu::decode::decode32(&b).ok()?;
+    b.truncate(usize::from(insn.len));
+    use x64emu::decode::Map;
+    // MOV moffs and an absolute disp32 (mod 00 rm 101): mostly into the
+    // data (FS's base among it).
+    let abs = match (insn.map, insn.op) {
+        (Map::Primary, 0xa0..=0xa3) if insn.pfx & x64emu::decode::ADDRSIZE == 0 => {
+            Some(b.len() - 4)
+        }
+        _ if insn.has_modrm && insn.modrm & 0xc7 == 0x05 && insn.mem.is_some_and(|m| !m.addr16) => {
+            let at = b.iter().position(|&x| x == insn.modrm).map(|k| k + 1);
+            at.filter(|&k| k + 4 <= b.len())
+        }
+        _ => None,
+    };
+    if let Some(at) = abs
+        && rng.below(4) != 0
+    {
+        let a = if insn.seg == x64emu::decode::Seg::Fs {
+            rng.below(0x200)
+        } else {
+            DATA + rng.below(0x3f00)
+        };
+        b[at..at + 4].copy_from_slice(&(a as u32).to_le_bytes());
+    }
+    let rel = match (insn.map, insn.op) {
+        (Map::Primary, 0x70..=0x7f | 0xeb) => 1,
+        (Map::Primary, 0xe8 | 0xe9) | (Map::M0F, 0x80..=0x8f) if insn.pfx & 2 == 0 => 4,
+        _ => 0,
+    };
+    if rel != 0 && rng.below(8) != 0 {
+        let at = b.len() - rel;
+        b[at] = rng.below(24) as u8;
+        for x in &mut b[at + 1..] {
+            *x = 0;
+        }
+    }
+    Some(b)
+}
+
+/// Programs that cross between the modes at the same addresses: 64-bit
+/// code far-returns to 32-bit code at W (`jmp ebx`, ebx = X), X tells
+/// the modes apart (`xor eax, eax; inc eax` in 32-bit code is `xor eax,
+/// eax; rex nop` in 64-bit code) and in 32-bit code far-returns to
+/// 64-bit code at W (`jmp rbx` there), which runs X again as 64-bit code
+/// to an int3. The same rips in both modes: blocks keyed by mode, an
+/// indirect branch's table per mode.
+fn mode_switch_program() -> (Vec<u8>, u64) {
+    const W: u64 = CODE + 0x40;
+    const X: u64 = CODE + 0x80;
+    let mut code = vec![0x90u8; 0x100];
+    let w = (W as u32).to_le_bytes();
+    // mov dword [rsp-8], W; mov dword [rsp-4], 0x23; sub rsp, 8; retf.
+    let start = [
+        [0xc7, 0x44, 0x24, 0xf8].as_slice(),
+        &w,
+        &[0xc7, 0x44, 0x24, 0xfc, 0x23, 0, 0, 0],
+        &[0x48, 0x83, 0xec, 0x08, 0xcb],
+    ]
+    .concat();
+    code[..start.len()].copy_from_slice(&start);
+    // W: jmp ebx / jmp rbx.
+    code[0x40..0x42].copy_from_slice(&[0xff, 0xe3]);
+    // X: xor eax, eax; inc eax (rex nop); test eax, eax; jnz Z; int3.
+    // Z: push 0x33; push W; retf.
+    let x = [
+        [0x31, 0xc0, 0x40, 0x90, 0x85, 0xc0, 0x75, 0x01, 0xcc, 0x6a, 0x33, 0x68].as_slice(),
+        &w,
+        &[0xcb],
+    ]
+    .concat();
+    code[0x80..0x80 + x.len()].copy_from_slice(&x);
+    (code, X)
+}
+
+/// Runs 32-bit random programs and the mode switches, translated against
+/// interpreted: how many disagreed (with the first's report), how many
+/// were compared, and the harness's counts.
+fn check_32(rounds: u64, seed: u64) -> (u64, u64, Option<String>, Counts) {
+    let mut rng = Rng(seed | 1);
+    let mut counts = Counts::default();
+    let (mut diverged, mut compared, mut first) = (0, 0, None);
+    for round in 0..rounds {
+        let (code, s, budget) = if round % 8 == 0 {
+            // The mode switches (from 64-bit code at CODE).
+            let (code, x) = mode_switch_program();
+            let mut s = state32(&mut rng, CODE);
+            s.cs = CS64;
+            s.gpr[3] = x;
+            s.gpr[4] = STACK + 0x1000;
+            (code, s, 200)
+        } else {
+            let mut code = Vec::new();
+            for _ in 0..1 + rng.below(40) {
+                if let Some(i) = random_insn32(&mut rng) {
+                    code.extend_from_slice(&i);
+                }
+            }
+            code.push(0xcc);
+            (code, state32(&mut rng, CODE), 2000)
+        };
+        let guest = layout32(&mut rng, CODE, &code);
+        let mut g1 = guest.clone();
+        let (want, we) = interpret(&s, &mut g1, budget);
+        let opt = Options {
+            flagm: rng.below(2) == 0,
+            max_insns: 1 + rng.below(64) as u32,
+            chain: rng.below(2) == 0,
+            lse: rng.below(4) != 0,
+            order: order(&mut rng),
+            fp: rng.below(8) != 0,
+            liveness: rng.below(4) != 0,
+            ret_stack: rng.below(4) != 0,
+            m32: false,
+        };
+        let irq = if rng.below(4) == 0 { 1 + rng.below(200) } else { 0 };
+        let mut g2 = guest.clone();
+        let (got, ge) = run_jit(&s, &mut g2, opt, budget, irq, &mut counts);
+        if we == End::Budget || ge == End::Budget {
+            if we != ge && round % 8 == 0 {
+                diverged += 1;
+                first.get_or_insert_with(|| format!("round {round}: the mode switches ran on"));
+            }
+            continue;
+        }
+        compared += 1;
+        let program: Vec<String> = code.iter().take(0x100).map(|b| format!("{b:02x}")).collect();
+        let what = if ge != we {
+            Some(format!("how it stopped: {ge:x?} against {we:x?}"))
+        } else if got != want {
+            Some(format!("state: {got:x?} against {want:x?}"))
+        } else {
+            g2.same(&g1).map(|page| format!("memory at page {page:#x}"))
+        };
+        if let Some(what) = what {
+            diverged += 1;
+            first.get_or_insert_with(|| {
+                format!("round {round}: {what}; from {s:x?}; program {}", program.join(" "))
+            });
+        }
+    }
+    (diverged, compared, first, counts)
+}
+
+/// 32-bit random programs (INC/DEC, PUSHA, MOV moffs, FS, 16-bit
+/// addressing, far returns and the 64-bit forms' 32-bit meanings among
+/// them) and the mode switches, translated (`Options::m32`) against the
+/// interpreter's 32-bit mode, chained and not: the same in every way.
+#[test]
+fn random_programs_32() {
+    let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    let rounds = env("X64JIT_FUZZ_ROUNDS").unwrap_or(6000);
+    let seed = env("X64JIT_FUZZ_SEED").unwrap_or(0x3232_7654_3210_fedc);
+    let (diverged, compared, first, counts) = check_32(rounds, seed);
+    eprintln!(
+        "random_programs_32: {compared} compared; {:.1} host words per guest instruction; \
+         {counts:?}",
+        counts.words as f64 / counts.translated.max(1) as f64
+    );
+    assert_eq!(diverged, 0, "{}", first.unwrap_or_default());
+    assert!(compared > rounds * 2 / 3, "{compared} of {rounds}");
+    assert!(counts.translated > 2 * counts.interpreted, "{counts:?}");
+}
+
+/// The comparisons catch what the kernel's side of 32-bit code could get
+/// wrong (`Mutant`): each mutation of the harness makes some program
+/// disagree with the interpreter.
+#[test]
+fn mutations_32() {
+    for m in [
+        Mutant::DecodeAs64,
+        Mutant::KeyByRip,
+        Mutant::OneTable,
+        Mutant::WrongFsBase,
+        Mutant::TakeR8R15,
+    ] {
+        MUTANT.with(|c| c.set(m));
+        let (diverged, compared, _, _) = check_32(400, 0x6d75_7461_6e74);
+        MUTANT.with(|c| c.set(Mutant::None));
+        eprintln!("mutations_32: {m:?}: {diverged} of {compared} diverged");
+        assert!(diverged > 0, "{m:?} went unnoticed in {compared} programs");
+    }
 }

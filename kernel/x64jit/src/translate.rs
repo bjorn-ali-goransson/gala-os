@@ -61,6 +61,12 @@ pub struct Options {
     /// pushes its return address with its exit there, a RET whose
     /// popped address is the entry's goes straight to that exit.
     pub ret_stack: bool,
+    /// The block is 32-bit code (compatibility mode, a WOW64 thread's:
+    /// `x64emu::Cpu::cs` 0x23): decoded as x86-32's (`decode_in`), every
+    /// address wrapped at 4 GiB, a 4-byte stack slot on esp, FS's base
+    /// in x15 (`regs::FS32`), r8-r15 left alone (32-bit code cannot
+    /// name them). The kernel keys blocks by mode as well as rip.
+    pub m32: bool,
 }
 
 impl Default for Options {
@@ -74,6 +80,7 @@ impl Default for Options {
             fp: true,
             liveness: true,
             ret_stack: true,
+            m32: false,
         }
     }
 }
@@ -180,6 +187,8 @@ const MAX_EXIT_WORDS: usize = 24;
 /// A chained block's entry (the check of x16, the budget) and its stubs
 /// (the budget's exit, the check's miss).
 const CHAIN_WORDS: usize = 16;
+/// 32-bit code's last address: every address wraps here (`Options::m32`).
+const LAST32: u64 = 0xffff_ffff;
 
 /// An instruction the translator leaves to the interpreter.
 #[derive(Clone, Copy, Debug)]
@@ -297,6 +306,10 @@ fn effect(insn: &Insn) -> (u8, u8) {
     if insn.pfx & decode::LOCK != 0 || insn.rep != 0 || insn.seg != Seg::None {
         return (ALL, 0);
     }
+    // 63 is ARPL in 32-bit code (it writes ZF; the interpreter's).
+    if insn.m32 && insn.map == Map::Primary && insn.op == 0x63 {
+        return (ALL, 0);
+    }
     let lea = insn.map == Map::Primary && insn.op == 0x8d;
     if insn.mem.is_some() && !lea {
         return (ALL, 0);
@@ -331,7 +344,7 @@ fn liveness(
     while n < limit && (n == 0 || (at ^ rip) >> 12 == 0) {
         let mut bytes = [0u8; 15];
         let len = code.fetch(at, &mut bytes);
-        let Ok(insn) = decode::decode(&bytes[..len]) else { break };
+        let Ok(insn) = decode::decode_in(&bytes[..len], opt.m32) else { break };
         fx[n] = effect(&insn);
         n += 1;
         at += u64::from(insn.len);
@@ -424,9 +437,13 @@ fn translate_with(
         if !room {
             return Ok(Err(Refused::NoRoom));
         }
-        let insn = match decode::decode(&bytes[..n]) {
-            Ok(i) => i,
-            Err(decode::DecodeError::Truncated(k)) if k >= n && n < 15 => {
+        // 32-bit code whose bytes may run past 4 GiB (where they wrap to
+        // address 0) is the interpreter's, as code that cannot be
+        // fetched is.
+        let wraps = opt.m32 && at > LAST32 - (decode::MAX_LEN as u64 - 1);
+        let insn = match (wraps, decode::decode_in(&bytes[..n], opt.m32)) {
+            (false, Ok(i)) => i,
+            (false, Err(decode::DecodeError::Truncated(k))) if k >= n && n < 15 => {
                 // The rest is on a page the program may not execute: the
                 // interpreter raises its fault.
                 if first {
@@ -438,7 +455,17 @@ fn translate_with(
                 }
                 return Ok(t.block(rip, insns, at - rip, None));
             }
-            Err(_) => {
+            (true, _) => {
+                if first {
+                    return Ok(Err(Refused::Fetch));
+                }
+                ends(insns)?;
+                if t.exit_to(at, exit::INTERP).is_err() {
+                    return Ok(Err(Refused::NoRoom));
+                }
+                return Ok(t.block(rip, insns, at - rip, None));
+            }
+            (false, Err(_)) => {
                 let stop = Stop { bytes, len: 0 };
                 if first {
                     return Ok(Err(Refused::Interpret(stop)));
@@ -863,7 +890,9 @@ impl Translator<'_> {
         d: R,
         segment: bool,
     ) -> Result<(), Unsupported> {
-        if segment && insn.seg == Seg::Fs {
+        // 16-bit addressing (67 in 32-bit code), and a segment the mode
+        // has no base register for: the interpreter's.
+        if m.addr16 || segment && !self.has_segment(insn) {
             return Err(Unsupported);
         }
         let disp = i64::from(m.disp) as u64;
@@ -901,10 +930,37 @@ impl Translator<'_> {
                 self.e(a64::mov_reg(W::W32, d, d))?;
             }
         }
-        if segment && insn.seg == Seg::Gs {
-            self.e(a64::add_reg(W::X64, d, d, TEB))?;
+        if segment {
+            self.segment(insn, d)?;
         }
         Ok(())
+    }
+
+    /// Whether the translation has the base of `insn`'s segment: GS's
+    /// (the TEB) in 64-bit code, FS's (the TEB32, `regs::FS32`) in
+    /// 32-bit code; the other segments' bases are 0.
+    fn has_segment(&self, insn: &Insn) -> bool {
+        match insn.seg {
+            Seg::None => true,
+            Seg::Gs => !self.opt.m32,
+            Seg::Fs => self.opt.m32,
+        }
+    }
+
+    /// The segment's base added to the offset in `d` (32-bit code's
+    /// linear address wraps at 4 GiB).
+    fn segment(&mut self, insn: &Insn, d: R) -> Tr0 {
+        if !self.has_segment(insn) {
+            return Err(Unsupported);
+        }
+        match insn.seg {
+            Seg::None => Ok(()),
+            Seg::Gs => self.e(a64::add_reg(W::X64, d, d, TEB)),
+            Seg::Fs => {
+                self.e(a64::add_reg(W::W32, d, d, regs::FS32))?;
+                Ok(())
+            }
+        }
     }
 
     /// `d` = the immediate `value` (an A64 register holding it).
@@ -1076,11 +1132,46 @@ impl Translator<'_> {
         Ok(Flow::End)
     }
 
-    /// Pushes `value` (8 bytes): the store first, then rsp.
+    /// Pushes `value` (a stack slot's bytes: `slot`): the store first,
+    /// then rsp (esp in 32-bit code: 32 bits, wrapping, zero-extended).
     fn push(&mut self, value: R) -> Result<(), Unsupported> {
-        self.e(a64::sub_imm(W::X64, T0, gpr(4), 8))?;
-        self.store(8, value, T0)?;
+        let n = self.slot();
+        self.e(a64::sub_imm(width(n), T0, gpr(4), u32::from(n)))?;
+        self.store(n, value, T0)?;
         self.e(a64::mov_reg(W::X64, gpr(4), T0))
+    }
+
+    /// A stack slot's bytes: 8, or 4 in 32-bit code.
+    fn slot(&self) -> u8 {
+        if self.opt.m32 { 4 } else { 8 }
+    }
+
+    /// A register holding the top of the stack's address: rsp, or esp
+    /// zero-extended into `d` in 32-bit code (the register's upper half
+    /// is no part of the address there).
+    fn sp_addr(&mut self, d: R) -> Result<R, Unsupported> {
+        if self.opt.m32 {
+            self.e(a64::mov_reg(W::W32, d, gpr(4)))?;
+            Ok(d)
+        } else {
+            Ok(gpr(4))
+        }
+    }
+
+    /// rsp moved up by `bytes` (esp: wrapping at 4 GiB in 32-bit code).
+    fn sp_up(&mut self, bytes: u64) -> Tr0 {
+        let w = width(self.slot());
+        if bytes < 4096 {
+            self.e(a64::add_imm(w, gpr(4), gpr(4), bytes as u32))
+        } else {
+            self.a.mov_imm(SCRATCH, bytes)?;
+            self.e(a64::add_reg(w, gpr(4), gpr(4), SCRATCH))
+        }
+    }
+
+    /// A branch target: 32-bit code's wraps at 4 GiB.
+    fn target(&self, t: u64) -> u64 {
+        if self.opt.m32 { t & LAST32 } else { t }
     }
 
     // ---- instructions --------------------------------------------------
@@ -1152,10 +1243,31 @@ impl Translator<'_> {
                 }?;
                 Ok(Flow::Next)
             }
-            0x80 | 0x81 | 0x83 => {
-                let size = if op == 0x80 { 1 } else { size };
+            // 82 is 80's alias in 32-bit code (and no instruction in
+            // 64-bit code: the decoder refuses it there).
+            0x80..=0x83 => {
+                let size = if op & 1 == 0 { 1 } else { size };
                 let dst = self.rm(insn, next)?;
                 self.alu_to(insn, Alu::from(insn.ext()), size, dst, Src::Imm(insn.imm))?;
+                Ok(Flow::Next)
+            }
+            // INC/DEC r16/r32: 32-bit code's (64-bit code's REX).
+            0x40..=0x4f if self.opt.m32 => {
+                let dst = Loc::Reg(op & 7);
+                let v = self.get(insn, dst, size, T1)?;
+                self.incdec(op >= 0x48, size, T2, v)?;
+                self.put(insn, dst, size, T2)?;
+                Ok(Flow::Next)
+            }
+            // MOV AL/eAX, moffs and back.
+            0xa0..=0xa3 => {
+                let size = if op & 1 == 0 { 1 } else { size };
+                self.a.mov_imm(T0, insn.imm)?;
+                self.segment(insn, T0)?;
+                let (from, to) =
+                    if op < 0xa2 { (Loc::Mem, Loc::Reg(0)) } else { (Loc::Reg(0), Loc::Mem) };
+                let v = self.get(insn, from, size, T1)?;
+                self.put(insn, to, size, v)?;
                 Ok(Flow::Next)
             }
             0x84 | 0x85 => {
@@ -1184,6 +1296,8 @@ impl Translator<'_> {
                 self.put(insn, Loc::Reg(insn.reg()), size, T0)?;
                 Ok(Flow::Next)
             }
+            // ARPL in 32-bit code: the interpreter's.
+            0x63 if self.opt.m32 => Err(Unsupported),
             0x63 => {
                 let src = self.rm(insn, next)?;
                 let v = self.get(insn, src, 4, T1)?;
@@ -1194,17 +1308,35 @@ impl Translator<'_> {
                 }
                 Ok(Flow::Next)
             }
-            0x50..=0x57 if insn.osize64() == 8 => {
+            0x50..=0x57 if insn.osize64() == self.slot() => {
                 self.push(gpr(insn.op_reg()))?;
                 Ok(Flow::Next)
             }
-            0x58..=0x5f if insn.osize64() == 8 => {
-                self.load(8, T1, gpr(4))?;
-                self.e(a64::add_imm(W::X64, gpr(4), gpr(4), 8))?;
-                self.e(a64::mov_reg(W::X64, gpr(insn.op_reg()), T1))?;
+            0x58..=0x5f if insn.osize64() == self.slot() => {
+                let n = self.slot();
+                let at = self.sp_addr(T0)?;
+                self.load(n, T1, at)?;
+                self.sp_up(u64::from(n))?;
+                self.e(a64::mov_reg(width(n), gpr(insn.op_reg()), T1))?;
                 Ok(Flow::Next)
             }
-            0x68 | 0x6a if insn.osize64() == 8 => {
+            // POP to memory (8F /0): the stack's value loaded, the
+            // destination's address computed as after the pop (one based
+            // on rsp, which would see it moved, is the interpreter's),
+            // stored, then rsp moved.
+            0x8f if insn.ext() == 0
+                && insn.osize64() == self.slot()
+                && insn.mem.is_some_and(|m| m.base != 4 && m.index != 4) =>
+            {
+                let n = self.slot();
+                let at = self.sp_addr(T1)?;
+                self.load(n, T1, at)?;
+                let dst = self.rm(insn, next)?;
+                self.put(insn, dst, n, T1)?;
+                self.sp_up(u64::from(n))?;
+                Ok(Flow::Next)
+            }
+            0x68 | 0x6a if insn.osize64() == self.slot() => {
                 let v = self.imm(T1, insn.imm)?;
                 self.push(v)?;
                 Ok(Flow::Next)
@@ -1225,7 +1357,7 @@ impl Translator<'_> {
                 self.shift(insn, size, dst, count)?;
                 Ok(Flow::Next)
             }
-            0x70..=0x7f => self.jcc(op & 15, next.wrapping_add(insn.imm), next),
+            0x70..=0x7f => self.jcc(op & 15, self.target(next.wrapping_add(insn.imm)), next),
             0x90 if insn.rex & 1 == 0 => Ok(Flow::Next),
             0x90..=0x97 => {
                 let r = insn.op_reg();
@@ -1242,11 +1374,11 @@ impl Translator<'_> {
                 self.locked(insn, next)?;
                 Ok(Flow::Next)
             }
-            0x9c if insn.osize64() == 8 => {
+            0x9c if insn.osize64() == self.slot() => {
                 self.pushf()?;
                 Ok(Flow::Next)
             }
-            0x9d if insn.osize64() == 8 => self.popf(next),
+            0x9d if insn.osize64() == self.slot() => self.popf(next),
             0xa4 | 0xa5 | 0xaa | 0xab => self.string(insn, rip, next),
             0x98 => {
                 match size {
@@ -1282,22 +1414,26 @@ impl Translator<'_> {
                 Ok(Flow::Next)
             }
             0xc2 | 0xc3 => {
-                self.load(8, T1, gpr(4))?;
-                let pop = 8 + if op == 0xc2 { insn.imm & 0xffff } else { 0 };
-                if pop < 4096 {
-                    self.e(a64::add_imm(W::X64, gpr(4), gpr(4), pop as u32))?;
-                } else {
-                    self.a.mov_imm(SCRATCH, pop)?;
-                    self.e(a64::add_reg(W::X64, gpr(4), gpr(4), SCRATCH))?;
-                }
+                let n = self.slot();
+                let at = self.sp_addr(T0)?;
+                self.load(n, T1, at)?;
+                self.sp_up(u64::from(n) + if op == 0xc2 { insn.imm & 0xffff } else { 0 })?;
                 self.e(a64::mov_reg(W::X64, RIP, T1))?;
                 self.exit_dynamic(true)
             }
             0xc9 => {
-                // LEAVE: rsp = rbp, then pop rbp (the load first).
-                self.load(8, T1, gpr(5))?;
-                self.e(a64::add_imm(W::X64, gpr(4), gpr(5), 8))?;
-                self.e(a64::mov_reg(W::X64, gpr(5), T1))?;
+                // LEAVE: rsp = rbp, then pop rbp (the load first); ebp
+                // and esp in 32-bit code.
+                let n = self.slot();
+                let at = if self.opt.m32 {
+                    self.e(a64::mov_reg(W::W32, T0, gpr(5)))?;
+                    T0
+                } else {
+                    gpr(5)
+                };
+                self.load(n, T1, at)?;
+                self.e(a64::add_imm(width(n), gpr(4), gpr(5), u32::from(n)))?;
+                self.e(a64::mov_reg(width(n), gpr(5), T1))?;
                 Ok(Flow::Next)
             }
             0xcc => self.exception(next, x64emu::cpu::BP),
@@ -1313,7 +1449,7 @@ impl Translator<'_> {
                 Ok(Flow::Next)
             }
             0xe8 => {
-                let target = next.wrapping_add(insn.imm);
+                let target = self.target(next.wrapping_add(insn.imm));
                 let adr = if self.ras() { Some(self.ras_push(next)?) } else { None };
                 self.a.mov_imm(T1, next)?;
                 self.push(T1)?;
@@ -1326,7 +1462,7 @@ impl Translator<'_> {
                 }
             }
             0xe9 | 0xeb => {
-                self.exit_to(next.wrapping_add(insn.imm), exit::NEXT)?;
+                self.exit_to(self.target(next.wrapping_add(insn.imm)), exit::NEXT)?;
                 Ok(Flow::End)
             }
             0xf6 | 0xf7 => {
@@ -1378,11 +1514,12 @@ impl Translator<'_> {
                         Ok(Flow::Next)
                     }
                     2 if op == 0xff => {
-                        // CALL r/m64: the target first (its load may
-                        // fault), then the push.
+                        // CALL r/m64 (r/m32 in 32-bit code): the target
+                        // first (its load may fault), then the push.
+                        let n = self.slot();
                         let src = self.rm(insn, next)?;
-                        let v = self.get(insn, src, 8, T1)?;
-                        self.e(a64::mov_reg(W::X64, T2, v))?;
+                        let v = self.get(insn, src, n, T1)?;
+                        self.e(a64::mov_reg(width(n), T2, v))?;
                         let adr = if self.ras() { Some(self.ras_push(next)?) } else { None };
                         self.a.mov_imm(T1, next)?;
                         self.push(T1)?;
@@ -1393,14 +1530,16 @@ impl Translator<'_> {
                         }
                     }
                     4 if op == 0xff => {
+                        let n = self.slot();
                         let src = self.rm(insn, next)?;
-                        let v = self.get(insn, src, 8, T1)?;
-                        self.e(a64::mov_reg(W::X64, RIP, v))?;
+                        let v = self.get(insn, src, n, T1)?;
+                        self.e(a64::mov_reg(width(n), RIP, v))?;
                         self.exit_dynamic(false)
                     }
-                    6 if op == 0xff && insn.osize64() == 8 => {
+                    6 if op == 0xff && insn.osize64() == self.slot() => {
+                        let n = self.slot();
                         let src = self.rm(insn, next)?;
-                        let v = self.get(insn, src, 8, T1)?;
+                        let v = self.get(insn, src, n, T1)?;
                         self.e(a64::mov_reg(W::X64, T2, v))?;
                         self.push(T2)?;
                         Ok(Flow::Next)
@@ -1416,7 +1555,8 @@ impl Translator<'_> {
         let op = insn.op;
         let size = insn.osize();
         match op {
-            0x05 => {
+            // SYSCALL: #UD in 32-bit code (the interpreter's).
+            0x05 if !self.opt.m32 => {
                 self.exit_to(next, exit::SYSCALL)?;
                 Ok(Flow::End)
             }
@@ -1452,6 +1592,12 @@ impl Translator<'_> {
                 self.bit_test(insn, size, next)?;
                 Ok(Flow::Next)
             }
+            0xa4 | 0xa5 | 0xac | 0xad if size >= 4 => {
+                let dst = self.rm(insn, next)?;
+                let count = (op & 1 == 0).then_some(insn.imm as u8);
+                self.double_shift(insn, size, dst, op < 0xa8, count)?;
+                Ok(Flow::Next)
+            }
             0xbc | 0xbd => {
                 let src = self.rm(insn, next)?;
                 self.bit_scan(insn, size, src, op == 0xbd)?;
@@ -1475,7 +1621,7 @@ impl Translator<'_> {
                 }
                 Ok(Flow::Next)
             }
-            0x80..=0x8f => self.jcc(op & 15, next.wrapping_add(insn.imm), next),
+            0x80..=0x8f => self.jcc(op & 15, self.target(next.wrapping_add(insn.imm)), next),
             0x90..=0x9f => {
                 let dst = self.rm(insn, next)?;
                 self.cond_value(op & 15, T2)?;
@@ -1656,16 +1802,50 @@ impl Translator<'_> {
     /// bits): a zero count leaves the flags (the operand is still written
     /// back).
     fn shift_cl(&mut self, insn: &Insn, size: u8, dst: Loc) -> Tr0 {
-        if size < 4 {
+        let op = insn.ext();
+        let narrow = size < 4;
+        // 8 and 16-bit rotations (by the count modulo the width): the
+        // interpreter's.
+        if narrow && op < 4 {
             return Err(Unsupported);
         }
-        let op = insn.ext();
         let bits = 8 * u32::from(size);
         let w = width(size);
         let (res, cf, of, cnt) = (T2, T4, T1, T3);
-        let m = a64::logical_imm(W::W32, u64::from(bits - 1)).ok_or(Unsupported)?;
+        let m = a64::logical_imm(W::W32, if narrow { 0x1f } else { u64::from(bits - 1) })
+            .ok_or(Unsupported)?;
         self.e(a64::and_imm(W::W32, cnt, gpr(1), m))?;
         let a = self.get(insn, dst, size, T1)?;
+        if narrow {
+            // 8 and 16 bits by a count up to 31, past the width: in 64
+            // bits, where the operand (zero-extended) shifted by it still
+            // holds the bit CF takes, and SAR's sign fills.
+            match op {
+                4 | 6 => {
+                    self.e(a64::lslv(W::X64, cf, a, cnt))?;
+                    self.e(a64::ubfx(W::X64, res, cf, 0, bits))?;
+                    self.e(a64::ubfx(W::X64, cf, cf, bits, 1))?;
+                    self.e(a64::ubfx(W::X64, of, res, bits - 1, 1))?;
+                    self.e(a64::eor_reg(W::X64, of, of, cf))?;
+                }
+                5 => {
+                    self.e(a64::lsrv(W::X64, res, a, cnt))?;
+                    self.e(a64::sub_imm(W::W32, cf, cnt, 1))?;
+                    self.e(a64::lsrv(W::X64, cf, a, cf))?;
+                    self.e(a64::ubfx(W::X64, cf, cf, 0, 1))?;
+                    self.e(a64::ubfx(W::X64, of, a, bits - 1, 1))?;
+                }
+                _ => {
+                    self.e(a64::sbfx(W::X64, res, a, 0, bits))?;
+                    self.e(a64::sub_imm(W::W32, cf, cnt, 1))?;
+                    self.e(a64::asrv(W::X64, cf, res, cf))?;
+                    self.e(a64::ubfx(W::X64, cf, cf, 0, 1))?;
+                    self.e(a64::asrv(W::X64, res, res, cnt))?;
+                    self.e(a64::ubfx(W::X64, res, res, 0, bits))?;
+                }
+            }
+            return self.shift_cl_end(insn, size, dst, op, (res, cf, of, cnt));
+        }
         match op {
             4 | 6 => {
                 self.e(a64::lslv(w, res, a, cnt))?;
@@ -1701,6 +1881,19 @@ impl Translator<'_> {
                 self.e(a64::eor_reg(W::X64, of, of, cf))?;
             }
         }
+        self.shift_cl_end(insn, size, dst, op, (res, cf, of, cnt))
+    }
+
+    /// A shift by CL's end: the result stored, then its flags unless the
+    /// count (in `cnt`) is zero.
+    fn shift_cl_end(
+        &mut self,
+        insn: &Insn,
+        size: u8,
+        dst: Loc,
+        op: u8,
+        (res, cf, of, cnt): (R, R, R, R),
+    ) -> Tr0 {
         self.put(insn, dst, size, res)?;
         // Both paths (a zero count or not) with C as x86's, after the
         // store.
@@ -1711,6 +1904,97 @@ impl Translator<'_> {
             0 | 1 => self.set_cv(cf, of)?,
             _ => self.set_flags(size, res, cf, (op != 7).then_some(of))?,
         }
+        let to = self.a.len();
+        self.a.patch(skip, a64::cbz(W::W32, cnt, (to - skip) as i32));
+        Ok(())
+    }
+
+    /// SHLD (`left`) and SHRD (0F A4 A5 AC AD) of 32 and 64 bits, by an
+    /// immediate (`count`) or CL: `dst` shifted, the register operand's
+    /// bits shifted in. The flags as the interpreter's
+    /// (`x64emu::exec::double_shift`): a zero count changes none (a
+    /// register is still written back), else CF the last bit out, OF
+    /// whether the sign changed, SF ZF PF from the result, AF clear. The
+    /// count, masked to 5 or 6 bits, is always below the width (16 bits,
+    /// where it is not, are the interpreter's).
+    fn double_shift(
+        &mut self,
+        insn: &Insn,
+        size: u8,
+        dst: Loc,
+        left: bool,
+        count: Option<u8>,
+    ) -> Tr0 {
+        let bits = 8 * u32::from(size);
+        let w = width(size);
+        let src = gpr(insn.reg());
+        let (res, cf, of) = (T2, T4, T1);
+        let Some(count) = count else {
+            return self.double_shift_cl(insn, size, dst, left);
+        };
+        let c = u32::from(count) & (bits - 1);
+        if c == 0 {
+            if let Loc::Mem = dst {
+                return Err(Unsupported);
+            }
+            let a = self.get(insn, dst, size, T1)?;
+            return self.put(insn, dst, size, a);
+        }
+        let a = self.get(insn, dst, size, T1)?;
+        // dst:src >> (bits - c) to the left, src:dst >> c to the right.
+        if left {
+            self.e(a64::extr(w, res, a, src, bits - c))?;
+            self.e(a64::ubfx(W::X64, cf, a, bits - c, 1))?;
+        } else {
+            self.e(a64::extr(w, res, src, a, c))?;
+            self.e(a64::ubfx(W::X64, cf, a, c - 1, 1))?;
+        }
+        self.e(a64::eor_reg(w, of, res, a))?;
+        self.e(a64::ubfx(W::X64, of, of, bits - 1, 1))?;
+        self.put(insn, dst, size, res)?;
+        self.set_flags(size, res, cf, Some(of))
+    }
+
+    /// `double_shift` by CL: the register's bits come in by a shift of
+    /// one then of bits - 1 - count, which is 0 for a zero count, whose
+    /// flags are skipped (the operand is still written back).
+    fn double_shift_cl(&mut self, insn: &Insn, size: u8, dst: Loc, left: bool) -> Tr0 {
+        let bits = 8 * u32::from(size);
+        let w = width(size);
+        let src = gpr(insn.reg());
+        let (res, cf, of, cnt) = (T2, T4, T1, T3);
+        let m = a64::logical_imm(W::W32, u64::from(bits - 1)).ok_or(Unsupported)?;
+        self.e(a64::and_imm(W::W32, cnt, gpr(1), m))?;
+        let a = self.get(insn, dst, size, T1)?;
+        self.e(a64::movz(W::X64, cf, bits - 1, 0))?;
+        self.e(a64::sub_reg(W::W32, cf, cf, cnt))?;
+        if left {
+            self.e(a64::lsr_imm(w, res, src, 1))?;
+            self.e(a64::lsrv(w, res, res, cf))?;
+            self.e(a64::lslv(w, cf, a, cnt))?;
+            self.e(a64::orr_reg(w, res, res, cf))?;
+            // CF: bit bits - count, a right shift by -count.
+            self.e(a64::sub_reg(W::W32, cf, XZR, cnt))?;
+            self.e(a64::lsrv(w, cf, a, cf))?;
+        } else {
+            self.e(a64::lsl_imm(w, res, src, 1))?;
+            self.e(a64::lslv(w, res, res, cf))?;
+            self.e(a64::lsrv(w, cf, a, cnt))?;
+            self.e(a64::orr_reg(w, res, res, cf))?;
+            // CF: bit count - 1.
+            self.e(a64::sub_imm(W::W32, cf, cnt, 1))?;
+            self.e(a64::lsrv(w, cf, a, cf))?;
+        }
+        self.e(a64::ubfx(W::X64, cf, cf, 0, 1))?;
+        self.e(a64::eor_reg(w, of, res, a))?;
+        self.e(a64::ubfx(W::X64, of, of, bits - 1, 1))?;
+        self.put(insn, dst, size, res)?;
+        // Both paths (a zero count or not) with C as x86's, after the
+        // store.
+        self.normal()?;
+        let skip = self.a.len();
+        self.e(0)?;
+        self.set_flags(size, res, cf, Some(of))?;
         let to = self.a.len();
         self.a.patch(skip, a64::cbz(W::W32, cnt, (to - skip) as i32));
         Ok(())
@@ -1835,11 +2119,13 @@ impl Translator<'_> {
     /// never linked.
     fn popf(&mut self, next: u64) -> Tr {
         let v = T1;
-        let writable = x64emu::flags::USER_WRITABLE & !x64emu::flags::STATUS;
+        let n = self.slot();
+        let writable = x64emu::flags::USER_WRITABLE & !x64emu::flags::STATUS & mask(n);
         let one = a64::logical_imm(W::X64, 1).ok_or(Unsupported)?;
         let af = a64::logical_imm(W::X64, x64emu::flags::AF).ok_or(Unsupported)?;
-        self.load(8, v, gpr(4))?;
-        self.e(a64::add_imm(W::X64, gpr(4), gpr(4), 8))?;
+        let at = self.sp_addr(T0)?;
+        self.load(n, v, at)?;
+        self.sp_up(u64::from(n))?;
         self.a.mov_imm(T3, writable)?;
         self.e(a64::and_reg(W::X64, T2, v, T3))?;
         self.e(a64::bic_reg(W::X64, OTHER, OTHER, T3))?;
@@ -1929,7 +2215,9 @@ impl Translator<'_> {
     /// the interpreter's step does, by an exit to itself (a NEXT linked
     /// like any: the budget and the IRQ's mark are taken at that block's
     /// entry), and ends its block. A segment override or a 32-bit address
-    /// size is the interpreter's.
+    /// size is the interpreter's. In 32-bit code esi, edi and ecx are
+    /// the registers (32 bits, wrapping; each element's address their
+    /// zero-extension).
     fn string(&mut self, insn: &Insn, rip: u64, next: u64) -> Tr {
         if insn.seg != Seg::None || insn.pfx & decode::ADDRSIZE != 0 {
             return Err(Unsupported);
@@ -1939,6 +2227,17 @@ impl Translator<'_> {
         let rep = insn.rep != 0;
         let (rsi, rdi, rcx) = (gpr(6), gpr(7), gpr(1));
         let (v, chunk, step) = (T1, T2, T4);
+        // The registers' width, and an element's address: the register,
+        // or in 32-bit code its low half zero-extended into T0.
+        let aw = if self.opt.m32 { W::W32 } else { W::X64 };
+        let addr = |me: &mut Self, r: R| -> Result<R, Unsupported> {
+            if me.opt.m32 {
+                me.e(a64::mov_reg(W::W32, T0, r))?;
+                Ok(T0)
+            } else {
+                Ok(r)
+            }
+        };
         // The step: the size, its negation when DF.
         self.e(a64::ubfx(W::X64, T3, OTHER, 10, 1))?;
         self.e(a64::movz(W::X64, step, u32::from(size), 0))?;
@@ -1963,23 +2262,26 @@ impl Translator<'_> {
         }
         let at = Size::of(size);
         if movs {
-            self.e(a64::ldr(at, v, rsi, 0))?;
-            self.e(a64::str(at, v, rdi, 0))?;
-            self.e(a64::add_reg(W::X64, rsi, rsi, step))?;
+            let src = addr(self, rsi)?;
+            self.e(a64::ldr(at, v, src, 0))?;
+            let dst = addr(self, rdi)?;
+            self.e(a64::str(at, v, dst, 0))?;
+            self.e(a64::add_reg(aw, rsi, rsi, step))?;
         } else {
-            self.e(a64::str(at, gpr(0), rdi, 0))?;
+            let dst = addr(self, rdi)?;
+            self.e(a64::str(at, gpr(0), dst, 0))?;
         }
-        self.e(a64::add_reg(W::X64, rdi, rdi, step))?;
+        self.e(a64::add_reg(aw, rdi, rdi, step))?;
         if !rep {
             self.e(a64::DMB_ISH)?;
             return Ok(Flow::Next);
         }
-        self.e(a64::sub_imm(W::X64, rcx, rcx, 1))?;
+        self.e(a64::sub_imm(aw, rcx, rcx, 1))?;
         self.e(a64::sub_imm(W::X64, chunk, chunk, 1))?;
         let back = self.a.len();
         self.e(a64::b(top as i32 - back as i32))?;
         let end = self.a.len();
-        self.a.patch(top, a64::cbz(W::X64, rcx, (end - top) as i32));
+        self.a.patch(top, a64::cbz(aw, rcx, (end - top) as i32));
         self.a.patch(top + 1, a64::cbz(W::X64, chunk, (end - top - 1) as i32));
         self.e(a64::DMB_ISH)?;
         // A chunk done with rcx left: the instruction again; else on.
@@ -1988,7 +2290,7 @@ impl Translator<'_> {
         self.e(0)?;
         self.exit_to(next, exit::NEXT)?;
         let to = self.a.len();
-        self.a.patch(again, a64::cbnz(W::X64, rcx, (to - again) as i32));
+        self.a.patch(again, a64::cbnz(aw, rcx, (to - again) as i32));
         self.inv = inv;
         self.exit_to(rip, exit::NEXT)?;
         Ok(Flow::End)
@@ -2527,6 +2829,10 @@ impl Translator<'_> {
             }
             // PMOVMSKB r32/64, xmm: each byte's top bit.
             (0xd7, Col::P66) if insn.mem.is_none() => self.pmovmskb(insn),
+            // MOVMSKPS, MOVMSKPD r32/64, xmm: each lane's sign bit.
+            (0x50, Col::None | Col::P66) if insn.mem.is_none() => {
+                self.movmsk(insn, col == Col::P66)
+            }
             _ => self.sse_fp(insn, next, col),
         }
     }
@@ -2846,6 +3152,27 @@ impl Translator<'_> {
         self.e(a64::orr_shifted(W::X64, gpr(insn.reg()), T1, T2, Shift::Lsl, 8))
     }
 
+    /// MOVMSKPS (`pd` false: the four dwords' sign bits) and MOVMSKPD
+    /// (the two qwords'), zero-extended into the register.
+    fn movmsk(&mut self, insn: &Insn, pd: bool) -> Tr0 {
+        let v = xmm(insn.rm());
+        let d = gpr(insn.reg());
+        self.e(a64::fmov_from_v(8, T1, v))?;
+        self.e(a64::umov_d(T2, v, 1))?;
+        if pd {
+            self.e(a64::lsr_imm(W::X64, T1, T1, 63))?;
+            self.e(a64::lsr_imm(W::X64, T2, T2, 63))?;
+            return self.e(a64::orr_shifted(W::X64, d, T1, T2, Shift::Lsl, 1));
+        }
+        self.e(a64::ubfx(W::X64, T3, T1, 31, 1))?;
+        self.e(a64::lsr_imm(W::X64, T1, T1, 63))?;
+        self.e(a64::orr_shifted(W::X64, T3, T3, T1, Shift::Lsl, 1))?;
+        self.e(a64::ubfx(W::X64, T1, T2, 31, 1))?;
+        self.e(a64::orr_shifted(W::X64, T3, T3, T1, Shift::Lsl, 2))?;
+        self.e(a64::lsr_imm(W::X64, T2, T2, 63))?;
+        self.e(a64::orr_shifted(W::X64, d, T3, T2, Shift::Lsl, 3))
+    }
+
     /// AND, ANDN (`d` = NOT `d` AND `b`), OR, XOR of `d` with `b`.
     fn v_logic(&mut self, k: u8, d: R, b: R) -> Tr0 {
         self.e(match k {
@@ -2982,8 +3309,23 @@ impl Translator<'_> {
                     return self.arith(op, size, RESULT, a, b);
                 }
                 if matches!(op, Alu::Adc | Alu::Sbb) {
-                    // Their value needs C before the store.
-                    return Err(Unsupported);
+                    // The value from x86's CF read into a register (the
+                    // flags and their polarity untouched until after the
+                    // store), then the flags as a register's ADC/SBB.
+                    if size < 4 {
+                        return Err(Unsupported);
+                    }
+                    let w = width(size);
+                    self.cond_value(2, T3)?;
+                    if matches!(op, Alu::Adc) {
+                        self.e(a64::add_reg(w, T4, a, b))?;
+                        self.e(a64::add_reg(w, T4, T4, T3))?;
+                    } else {
+                        self.e(a64::sub_reg(w, T4, a, b))?;
+                        self.e(a64::sub_reg(w, T4, T4, T3))?;
+                    }
+                    self.put(insn, dst, size, T4)?;
+                    return self.arith(op, size, RESULT, a, b);
                 }
                 self.value(op, size, T4, a, b)?;
                 self.put(insn, dst, size, T4)?;
@@ -3012,6 +3354,7 @@ fn is_sse(op: u8) -> bool {
         op,
         0x10 | 0x11
             | 0x28..=0x2a
+            | 0x50
             | 0x2c..=0x2f
             | 0x51
             | 0x54..=0x59

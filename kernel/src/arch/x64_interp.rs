@@ -64,6 +64,11 @@ pub trait GuestSpace {
     ) -> Option<Exit> {
         None
     }
+    /// Whether `run_translated` takes 32-bit code (a WOW64 thread's) as
+    /// well; else the interpreter runs it.
+    fn translates_compat(&self) -> bool {
+        false
+    }
 }
 
 /// What the platform does when interpreted code leaves the interpreter.
@@ -192,8 +197,10 @@ pub struct Work {
 /// ARM64"; the `x64jit:` line).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct JitWork {
-    /// Guest instructions retired in translated code.
+    /// Guest instructions retired in translated code; of them, in 32-bit
+    /// code's blocks (a WOW64 thread's).
     pub retired: u64,
+    pub retired32: u64,
     /// Entries into translated code (each a chain of blocks, until an
     /// exit the kernel must see).
     pub entries: u64,
@@ -202,6 +209,8 @@ pub struct JitWork {
     pub blocks: u64,
     pub translated: u64,
     pub words: u64,
+    /// Of the blocks, 32-bit code's.
+    pub blocks32: u64,
     /// Instructions the interpreter ran for it: left to it by a block
     /// (an INTERP exit, a refused first instruction, an unaligned
     /// ordered access, a trap flag).
@@ -310,10 +319,17 @@ impl Top {
 /// (for a group's opcode, where it names the operation) ModRM.reg, as
 /// `insn_name` spells them; `KEY_UNDECODED` when it does not decode.
 /// (The JITs': the aarch64 kernel's and the web platform's.)
-#[cfg(any(emulates_x64, feature = "web"))]
+#[cfg(feature = "web")]
 pub(crate) fn insn_key(bytes: &[u8; 15], len: u8) -> u32 {
+    insn_key_in(bytes, len, false)
+}
+
+/// `insn_key` of an instruction of 32-bit code (`m32`: decoded as such,
+/// where 40-4F are INC and DEC) or 64-bit code.
+#[cfg(any(emulates_x64, feature = "web"))]
+pub(crate) fn insn_key_in(bytes: &[u8; 15], len: u8, m32: bool) -> u32 {
     use x64emu::decode::Map;
-    let Ok(i) = x64emu::decode::decode(&bytes[..usize::from(len.max(1))]) else {
+    let Ok(i) = x64emu::decode::decode_in(&bytes[..usize::from(len.max(1))], m32) else {
         return KEY_UNDECODED;
     };
     let prefix = match (i.rep, i.pfx & x64emu::decode::OPSIZE != 0) {
@@ -407,7 +423,7 @@ impl JitWork {
     }
 }
 
-const JIT_FIELDS: usize = 29;
+const JIT_FIELDS: usize = 31;
 
 /// The JIT's counters of a process (`Counters`).
 #[derive(Debug, Default)]
@@ -449,6 +465,8 @@ impl JitCounters {
             w.next_exits,
             w.interp_exits,
             w.mem_exits,
+            w.retired32,
+            w.blocks32,
         ]
     }
 
@@ -493,6 +511,8 @@ impl JitCounters {
             next_exits: v(26),
             interp_exits: v(27),
             mem_exits: v(28),
+            retired32: v(29),
+            blocks32: v(30),
             top: Top::default(),
         }
     }
@@ -619,7 +639,8 @@ fn jit_line(what: &impl core::fmt::Display, j: &JitWork) {
          for writes to their code, {} for mapping changes, {} by NtFlushInstructionCache, {} \
          for a full cache; {} pages left to the interpreter for being written; {} KiB of the \
          cache reused; {} links made, {} undone, {} lookup-table fills; {}.{} instructions per \
-         entry; {} chains ended by the budget, {} at an IRQ",
+         entry; {} chains ended by the budget, {} at an IRQ; 32-bit code: {} instructions in \
+         translated code, {} blocks",
         j.retired,
         j.interpreted,
         j.blocks,
@@ -644,6 +665,8 @@ fn jit_line(what: &impl core::fmt::Display, j: &JitWork) {
         j.retired * 10 / j.entries.max(1) % 10,
         j.budget_exits,
         j.irq_exits,
+        j.retired32,
+        j.blocks32,
     );
 }
 
@@ -1197,8 +1220,9 @@ fn save_regs<H: Host>(cpu: &Cpu) -> UserRegs {
 /// code by a far transfer (`Cpu::cs`, kept here as the processor keeps CS
 /// across the NT layer's work: a system call or exception that changes the
 /// registers leaves the mode, but for an exception the NT layer hands to
-/// 64-bit code). 32-bit code is always interpreted: the JIT translates
-/// 64-bit code only (ARCHITECTURE "x86 programs on ARM64").
+/// 64-bit code). The JIT translates 32-bit code where it says so
+/// (`GuestSpace::translates_compat`: the aarch64 kernel's); else the
+/// interpreter runs it (ARCHITECTURE "x86 programs on ARM64").
 pub fn run<S: GuestSpace, H: Host>(space: &S, regs: &UserRegs, gs_base: u64) -> ! {
     let mut cpu = Cpu { gs_base, fs_base: H::fs_base(), ..Cpu::default() };
     load_regs::<H>(&mut cpu, regs);
@@ -1222,7 +1246,7 @@ pub fn run<S: GuestSpace, H: Host>(space: &S, regs: &UserRegs, gs_base: u64) -> 
         let started = crate::nt::platform::monotonic_ns();
         let mut jit = JitWork::default();
         let mode = cpu.cs;
-        let translated = if cpu.compat() {
+        let translated = if cpu.compat() && !space.translates_compat() {
             None
         } else {
             space.run_translated(&mut cpu, H::BUDGET, &mut jit, &mut |c, n, log| match log {
@@ -1288,11 +1312,23 @@ fn set_mode(cpu: &mut Cpu, cs: u16) {
 /// The ledger's name of an instruction: `who` ("x64emu", "x64jit") and
 /// its mandatory prefix, map and opcode bytes, with ModRM.reg as "/n"
 /// (its group's operation), e.g. `x64emu 66 0f 38 00 /3`.
+#[cfg(feature = "web")]
 pub(crate) fn insn_name(who: &str, bytes: &[u8; 15], len: u8, out: &mut [u8; 40]) -> usize {
+    insn_name_in(who, bytes, len, false, out)
+}
+
+/// `insn_name` of an instruction of 32-bit code (`m32`) or 64-bit code.
+pub(crate) fn insn_name_in(
+    who: &str,
+    bytes: &[u8; 15],
+    len: u8,
+    m32: bool,
+    out: &mut [u8; 40],
+) -> usize {
     use core::fmt::Write;
     let mut w = Buf { out, len: 0 };
     let _ = w.write_str(who);
-    match x64emu::decode::decode(&bytes[..usize::from(len.max(1))]) {
+    match x64emu::decode::decode_in(&bytes[..usize::from(len.max(1))], m32) {
         Ok(i) => {
             let mandatory = if i.rep != 0 {
                 Some(i.rep)
@@ -1333,7 +1369,7 @@ pub(crate) fn insn_name(who: &str, bytes: &[u8; 15], len: u8, out: &mut [u8; 40]
 /// its bytes and the branches that led there. #UD follows.
 fn report_gap(cpu: &Cpu, bytes: &[u8; 15], len: u8, last_gap: &mut u64) {
     let mut name = [0u8; 40];
-    let n = insn_name("x64emu", bytes, len, &mut name);
+    let n = insn_name_in("x64emu", bytes, len, cpu.compat(), &mut name);
     crate::nt::ledger::record_user(&name[..n], "not implemented", cpu.rip);
     let key = u64::from_le_bytes([
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
@@ -1467,5 +1503,9 @@ impl GuestSpace for crate::arch::user_space::SpaceLock {
         interpret: &mut Interpret<'_>,
     ) -> Option<Exit> {
         crate::arch::jit::run(self, cpu, budget, work, interpret)
+    }
+
+    fn translates_compat(&self) -> bool {
+        true
     }
 }

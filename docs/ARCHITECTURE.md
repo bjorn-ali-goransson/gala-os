@@ -1181,10 +1181,11 @@ ROADMAP XT step 4: on the aarch64 kernel a 32-bit x86 program runs as
 it does on x86-64 gala ("Plan: WOW64 (32-bit x86 programs)"): the same
 32-bit system DLLs from SysWOW64, the same gala wow64.dll as its 64-bit
 side, the same CPU area, thunks and transitions. What changes is the
-processor under them: the 32-bit code runs in the x86-64 interpreter's
-32-bit mode, and wow64.dll, an x64 DLL, runs as any x64 code does on
-ARM64 ("x64 programs on ARM64": from `C:\Windows\SysX8664`, translated
-by the JIT or interpreted). Where Windows on ARM pairs an ARM64 WOW64
+processor under them: the 32-bit code is translated by the x64 JIT's
+32-bit front end ("The x64 JIT on ARM64", "32-bit code") or runs in the
+x86-64 interpreter's 32-bit mode, and wow64.dll, an x64 DLL, runs as
+any x64 code does on ARM64 ("x64 programs on ARM64": from
+`C:\Windows\SysX8664`, translated by the JIT or interpreted). Where Windows on ARM pairs an ARM64 WOW64
 layer with its x86 emulator, gala keeps its one x64 wow64.dll, tested
 on x86-64, unchanged.
 
@@ -1223,9 +1224,11 @@ on x86-64, unchanged.
   GalaWow64Transition's RETF to 0x33 leaves it; each is one interpreted
   instruction that changes `Cpu::cs`. `x64emu::run` returns
   `Exit::Budget` at a mode change, and `x64_interp::run`'s loop, which
-  picks the engine for each stretch, sends 64-bit code to the JIT and
-  keeps 32-bit code in the interpreter (`run_translated` is skipped in
-  32-bit mode, and the JIT's own loop hands a 32-bit `cs` back); a
+  picks the engine for each stretch, gives both modes to the JIT where
+  the platform's translates 32-bit code (`GuestSpace::translates_compat`:
+  the aarch64 kernel's; the web platform's leaves 32-bit code to the
+  interpreter); the JIT's own loop runs the far transfer in the
+  interpreter and goes on in the new mode, its blocks keyed by mode; a
   mode change does not count as the user-return hook's budget
   (`since_hook`), so a program that crosses often still sees its APCs
   and suspensions. System calls only ever come from 64-bit code.
@@ -1314,10 +1317,16 @@ on x86-64, unchanged.
 - **Observability**: the start line and the `process start` event's
   machine (`x86`); an unimplemented 32-bit instruction is the
   interpreter's ledger row and warn line with its bytes, module and the
-  branches it came by, as in 64-bit code; the per-process `x64emu:` line
-  counts both modes' instructions, the `x64jit:` line wow64.dll's.
-- **Limits**: no translation of 32-bit code (interpreted only, about
-  0.2 M instructions/s under TCG); not implemented (an `Unimplemented`
+  branches it came by, as in 64-bit code (decoded as 32-bit code: 40-4F
+  are INC and DEC there, `insn_name_in`); the per-process `x64emu:` line
+  counts both modes' interpreted instructions, the `x64jit:` line both
+  modes' translated ones and, at its end, 32-bit code's share (`32-bit
+  code: <n> instructions in translated code, <n> blocks`); its "run most
+  in the interpreter" and the ledger's `x64jit ... interpreted` rows
+  name 32-bit code's instructions decoded as such.
+- **Limits**: x87 is interpreted only (a translated block leaves each
+  x87 instruction to the interpreter; the interpreter runs about 0.2 M
+  instructions/s under TCG); not implemented (an `Unimplemented`
   exit, #UD): IRETD in 32-bit code, ARPL,
   LES/LDS, BOUND, INTO and the BCD instructions (DAA, DAS, AAA, AAS,
   AAM, AAD), MMX; no descriptor tables (only Windows' selectors exist,
@@ -1333,8 +1342,11 @@ x87 oracle (above); `user/x87_test` (scenario `x87_test` and its twin
 processor's results recorded in `want.rs`, and #MF through a vectored
 handler as STATUS_FLOAT_DIVIDE_BY_ZERO and FLOAT_STACK_CHECK);
 `cargo xtask x64emu-decode-check`, which decodes gala's x86
-images in 32-bit mode against objdump; and the WOW64 scenarios run as
-`arm_<name>` twins (`ARM64_WOW64_TWINS` in xtask, a ratchet).
+images in 32-bit mode against objdump; `kernel/x64jit/tests/diff.rs`'s
+32-bit forms, random programs and mutation checks ("The x64 JIT on
+ARM64", "32-bit code"); and the WOW64 scenarios run as `arm_<name>`
+twins (`ARM64_WOW64_TWINS` in xtask, a ratchet), a subset again under
+`x64jit=diff` as `arm_wow64_diff_<name>` (`ARM64_WOW64_DIFF_TWINS`).
 
 ## The x86-64 interpreter
 
@@ -1622,7 +1634,8 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
 - **What is translated** (the integer core): MOV and its immediate
   forms, LEA, MOVZX/MOVSX/MOVSXD, ADD/SUB/ADC/SBB/CMP/AND/OR/XOR/TEST
   (register, memory and immediate operands), INC/DEC/NEG/NOT,
-  PUSH/POP, CALL/RET/JMP/Jcc (direct, and indirect through a register
+  PUSH/POP (POP to memory too, but for an address based on rsp, which
+  x86 computes after the pop), CALL/RET/JMP/Jcc (direct, and indirect through a register
   or memory, which ends the block with the target in x16), LEAVE,
   CMOVcc (32 and 64 bits), SETcc, NOP, XCHG of registers, BSWAP,
   CWDE/CDQE/CDQ/CQO, CLD/STD, PUSHF/POPF (64-bit; a POPF ends its
@@ -1633,11 +1646,16 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   leave by FALLBACK, and the interpreter raises #DE or divides), MOVS
   and STOS of every size, REP or not (below), SYSCALL, INT3, UD2;
   SHL/SHR/SAR/ROL/ROR
-  by an immediate or 1 (every size) and by CL (32 and 64 bits: a zero
-  count branches around the flags, which it leaves), IMUL of two and
+  by an immediate or 1 (every size) and by CL (every size but 8 and
+  16-bit rotations; a zero count branches around the flags, which it
+  leaves; an 8 or 16-bit shift, whose count may pass the width, is
+  done in 64 bits, where the bit CF takes is still there), IMUL of two and
   three operands, MUL and IMUL into rdx:rax (32 and 64 bits),
   BT/BTS/BTR/BTC (a register operand, or memory with an immediate bit
-  offset), BSF/BSR (and F3 0F BC/BD, which the profile runs as them),
+  offset), SHLD/SHRD of 32 and 64 bits by an immediate (EXTR) or by CL
+  (the source's bits shifted in by one, then by width - 1 - count, so a
+  zero count needs no branch for the value; its flags are skipped),
+  BSF/BSR (and F3 0F BC/BD, which the profile runs as them),
   the hint space (PREFETCH, NOP r/m, ENDBR64), MFENCE/LFENCE/SFENCE;
   the SSE moves (MOVAPS/MOVUPS and the PD forms, MOVSS, MOVSD,
   MOVDQA/MOVDQU, MOVD/MOVQ both ways), ANDPS/ANDNPS/ORPS/XORPS (and
@@ -1647,7 +1665,8 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   QC is no x86 flag), PSHUFD/PSHUFHW/PSHUFLW (an INS per lane moved),
   PSRLW/D/Q, PSRAW/D, PSLLW/D/Q and PSRLDQ/PSLLDQ by an immediate
   (USHR/SSHR/SHL, EXT with zero; a count past the lane zeroes, SAR's
-  saturates), PMOVMSKB (the top bits gathered by a multiply per half)
+  saturates), PMOVMSKB (the top bits gathered by a multiply per half),
+  MOVMSKPS/MOVMSKPD (the lanes' sign bits from the two halves)
   on NEON, exact; SSE's floating point and LDMXCSR/STMXCSR
   ("Floating point" below). MOVS and STOS are plain LDR/STR between
   two DMB ISH ("Memory ordering"), DF's step in a register; a REP runs
@@ -1669,10 +1688,14 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   written with MSR NZCV; one that changes CF alone (BT) or CF and OF (a
   rotation) inserts them into NZCV's current value. 8 and 16-bit
   arithmetic is computed on the operands shifted to the top of a 32-bit
-  register, which makes N, Z, C and V the narrow operation's; ADC and
-  SBB of 8 and 16 bits (a carry in at bit 0 does not reach the top) and
-  with a memory destination (their value needs C before the store),
-  RCL/RCR, a shift of 8 or 16 bits by CL (a count past the width),
+  register, which makes N, Z, C and V the narrow operation's. ADC and
+  SBB of 32 and 64 bits with a memory destination compute the value
+  from x86's CF read into a register (CSET: the flags and their
+  polarity untouched until the store), then the flags as a register's
+  ADCS/SBCS after it. ADC and SBB of 8 and 16 bits (a carry in at bit
+  0 does not reach the top), SHLD/SHRD of 16 bits,
+  RCL/RCR, a rotation of 8 or 16 bits by CL (by the count modulo the
+  width),
   a shift by an immediate 0 with a memory operand (the
   interpreter writes it back), LOCK on ADC/SBB/NEG/BTS/BTR/BTC and
   CMPXCHG8B (and every LOCK without FEAT_LSE), FS, MOVS/STOS with a
@@ -1684,6 +1707,36 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   reaches an instruction the translator can start a block at.
   Undefined flags come out as the interpreter's (`x64emu::flags`), so
   a program cannot tell the two apart.
+- **32-bit code** (XT step 4.3; `Options::m32`): a WOW64 thread's
+  32-bit code goes through the same translator with x86-32's front end
+  (`decode_in(.., true)`: no REX, 40-4F INC/DEC, ModRM 00/101 an
+  absolute disp32, 82 an alias of 80). Every address, branch target and
+  stack slot is masked to 32 bits (a W-register operation or a
+  zero-extending copy into a temporary), the stack is esp with 4-byte
+  slots (PUSH/POP/CALL/RET/LEAVE/PUSHFD/POPFD and FF /2 /4 /6), MOV
+  moffs takes an absolute 32-bit address, and FS is the TEB32, whose
+  base the kernel puts in x15 (`regs::FS32`): 32-bit code cannot name
+  r8-r15, so `jit::enter_frame` sets it and `leave_frame` takes back
+  x0-x7 only, the thread's r8-r15 staying in its `Cpu`. Left to the
+  interpreter in 32-bit code: GS (the TEB64 there), 16-bit addressing,
+  PUSHA/POPA, ARPL (63), the far transfers (CALL/JMP far, RETF, IRETD:
+  the only way between the modes, so a mode change always happens in
+  the interpreter, between blocks), x87, LES/LDS/BOUND/INTO, the BCD
+  instructions, SYSCALL (#UD there), the string instructions with a
+  segment override or an address-size prefix, and an instruction whose
+  bytes could cross 4 GiB. Blocks are keyed by mode as well as rip
+  (`jit::key_of`: 32-bit code's rip with bit 63 in `Cache::by_rip`; a
+  64-bit rip at or above `USER_END` never reaches the cache), a direct
+  exit is linked only to a block of its own mode, and each mode has its
+  own indirect-branch table (`regs::TABLES`, `regs::table_of`: x27 is
+  the mode's table at each entry), because a block's checked entry
+  compares rips alone; a drop of a guest range drops both modes'
+  blocks in it. Chaining, the budget, the return-address stack (in the
+  TEB64, as for 64-bit code), self-modifying code and the faults'
+  mapping work as for 64-bit code. Named limit: a translated access
+  that straddles 4 GiB (an operand starting in the last bytes below
+  it) reads or writes past it instead of wrapping to address 0 as the
+  interpreter does.
 - **Floating point** (step 13; `x64jit::regs::fp`, `Options::fp`):
   ADD/SUB/MUL/DIV/SQRT/MIN/MAX in their SS, SD, PS and PD forms,
   CMPxx (every predicate, as lane masks), COMISS/UCOMISS/COMISD/UCOMISD
@@ -1724,7 +1777,7 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   all in the interpreter (`Options::fp` off), said on the probe's line.
   Left to the interpreter: RCPPS/RSQRTPS and their SS forms (x86's
   approximations are not Arm's), HADD/ADDSUB, ROUNDxx, DPPS, the
-  unpacks and shuffles of floats, MOVMSKPS/PD.
+  unpacks and shuffles of floats.
 - **Flag liveness** (step 14; `translate::liveness`, `Options::liveness`):
   before a block is translated, a pass over its instructions finds the
   flags each one sets that a later one sets again before any reads

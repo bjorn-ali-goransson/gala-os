@@ -37,6 +37,11 @@
 //!   exception goes back to the interpreter's loop, which hands it to the
 //!   NT layer as it does its own; the user-return hook runs between
 //!   budgets and after an IRQ, as for interpreted code.
+//! - **32-bit code** (a WOW64 thread's, XT step 4): translated with
+//!   `Options::m32`, its blocks keyed apart (`key_of`), its own lookup
+//!   table (`slot_of`), FS's base in x15 and r8-r15 left in the `Cpu`
+//!   (`enter_frame`, `leave_frame`); the far transfers between the modes
+//!   are the interpreter's, so a chain never changes mode.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -51,7 +56,7 @@ use super::interrupts::{
 use super::paging::{UserMapper, alloc_table};
 use super::syscall::{Gpr, UserRegs};
 use crate::arch::user_space::SpaceLock;
-use crate::arch::x64_interp::{Interpret, JitWork, KEY_HOT_PAGE, StoreLog, insn_key};
+use crate::arch::x64_interp::{Interpret, JitWork, KEY_HOT_PAGE, StoreLog, insn_key_in};
 use crate::mm::PAGE_SIZE;
 use crate::mm::frame::Frame;
 use crate::mm::heap::TryVec;
@@ -65,7 +70,23 @@ const MAX_PAGES: usize = 4096;
 /// pages, EL0 read-only (`Mapper::map_user_read_only`), written through
 /// the HHDM.
 const TABLE_VA: u64 = BASE + MAX_PAGES as u64 * PAGE_SIZE;
-const TABLE_PAGES: usize = regs::TABLE_SLOTS * 8 / PAGE_SIZE as usize;
+const TABLE_PAGES: usize = regs::TABLE_SLOTS * regs::TABLES * 8 / PAGE_SIZE as usize;
+/// `Cache::by_rip`'s key of a 32-bit block (a WOW64 thread's 32-bit
+/// code): its rip with this bit. The same rip in the two modes is two
+/// blocks (the bytes decode otherwise), and a 64-bit rip never has it
+/// (`find` leaves any at or above `USER_END` to the interpreter).
+const M32_KEY: u64 = 1 << 63;
+
+/// The cache's key of the block at `rip` in a mode.
+const fn key_of(rip: u64, m32: bool) -> u64 {
+    if m32 { rip | M32_KEY } else { rip }
+}
+
+/// The table's slot of a block (each mode has its table:
+/// `regs::table_of`).
+const fn slot_of(rip: u64, m32: bool) -> usize {
+    regs::table_slot(rip) + if m32 { regs::TABLE_SLOTS } else { 0 }
+}
 const WORDS_PER_PAGE: usize = PAGE_SIZE as usize / 4;
 /// The translator's buffers: a block's words and points.
 const SCRATCH_WORDS: usize = 4096;
@@ -134,7 +155,7 @@ fn probe(space: &SpaceLock) {
         w[16]
     );
     FP.store(fp_probe(), Ordering::Relaxed);
-    let opt = options();
+    let opt = options(false);
     crate::info!(
         "x64jit: EL0 probe: the stub at {va:#x} returned by svc #{imm:#x} (x0 41 -> 42); FlagM {}; \
          LSE {}; loads {}; SSE floating point {}",
@@ -249,7 +270,7 @@ fn fp_probe() -> bool {
 /// FEAT_LSE (ID_AA64ISAR0_EL1.Atomic 2: the atomics LOCK becomes),
 /// FEAT_LRCPC (ID_AA64ISAR1_EL1.LRCPC: LDAPR, the loads TSO needs and no
 /// more; else LDAR).
-fn options() -> Options {
+fn options(m32: bool) -> Options {
     let (isar0, isar1) = super::cpu::id_isar();
     let flagm = (isar0 >> 52) & 0xf != 0;
     let lse = (isar0 >> 20) & 0xf >= 2;
@@ -265,6 +286,7 @@ fn options() -> Options {
         fp,
         liveness: true,
         ret_stack: true,
+        m32,
     }
 }
 
@@ -296,6 +318,8 @@ enum State {
 #[derive(Debug)]
 struct Rec {
     rip: u64,
+    /// 32-bit code's (`Options::m32`; keyed `key_of`).
+    m32: bool,
     /// The guest bytes it was translated from: `[rip, rip + len)`.
     len: u32,
     /// Its first word (the checked entry the table holds), from `BASE`;
@@ -362,7 +386,8 @@ pub struct Cache {
     /// Blocks by slot (`State`); a free slot is reused.
     blocks: Vec<Rec>,
     free_slots: Vec<u32>,
-    /// (rip, slot) of the live blocks and the interpreter's rips, by rip.
+    /// (key, slot) of the live blocks and the interpreter's rips, by key
+    /// (`key_of`: the rip, and the mode's bit; 64-bit code's first).
     by_rip: Vec<(u64, u32)>,
     /// (first word, slot) of the live and retired blocks, by word: what
     /// a host pc is in.
@@ -481,7 +506,8 @@ impl Cache {
         }
     }
 
-    /// The block at `rip`, translated now if it is not yet (`guard`
+    /// The block at `rip` in 32-bit code (`m32`) or 64-bit code,
+    /// translated now if it is not yet (`guard`
     /// write-protects a page of its code first: `Mapper::guard_code_4k`
     /// and the TLB flush, which the caller owns).
     /// `from`: the `svc` of the NEXT exit that asks, whose direct exit
@@ -491,20 +517,26 @@ impl Cache {
         &mut self,
         mapper: &mut UserMapper,
         rip: u64,
+        m32: bool,
         from: Option<u64>,
         work: &mut JitWork,
         guard: &mut dyn FnMut(&mut UserMapper, u64),
     ) -> Found {
         self.take_pending(work);
+        // Not user code (the interpreter raises the fault), and never a
+        // key of 32-bit code's.
+        if rip >= USER_END {
+            return Found::Interpret(0);
+        }
         if self.is_hot(page_of(rip)) {
             return Found::Interpret(KEY_HOT_PAGE);
         }
         if !self.ready(mapper) {
             return Found::Interpret(0);
         }
-        let index = match self.by_rip.binary_search_by_key(&rip, |e| e.0) {
+        let index = match self.by_rip.binary_search_by_key(&key_of(rip, m32), |e| e.0) {
             Ok(i) => self.by_rip[i].1,
-            Err(_) => match self.translate(mapper, rip, work, guard) {
+            Err(_) => match self.translate(mapper, rip, m32, work, guard) {
                 Ok(index) => index,
                 Err(key) => return Found::Interpret(key),
             },
@@ -530,10 +562,10 @@ impl Cache {
             let b = &self.blocks[from as usize];
             let rel = word as u32 - b.host;
             if let Some(i) = b.links.iter().position(|l| l.is_some_and(|(l, _)| l.svc == rel)) {
+                let t = &self.blocks[to as usize];
                 if b.state == State::Live
-                    && b.links[i].is_some_and(|(l, t)| {
-                        t == NO_BLOCK && l.target == self.blocks[to as usize].rip
-                    })
+                    && b.m32 == t.m32
+                    && b.links[i].is_some_and(|(l, k)| k == NO_BLOCK && l.target == t.rip)
                 {
                     self.link(from, i, to, work);
                 }
@@ -542,7 +574,7 @@ impl Cache {
         }
         // The table's miss stub, or a block's check that missed.
         let t = &self.blocks[to as usize];
-        self.set_slot(regs::table_slot(t.rip), BASE + u64::from(t.host) * 4);
+        self.set_slot(slot_of(t.rip, t.m32), BASE + u64::from(t.host) * 4);
         work.fills += 1;
     }
 
@@ -602,7 +634,7 @@ impl Cache {
             }
             self.incoming.drain(lo..hi);
             let b = &self.blocks[d as usize];
-            let (slot, va) = (regs::table_slot(b.rip), BASE + u64::from(b.host) * 4);
+            let (slot, va) = (slot_of(b.rip, b.m32), BASE + u64::from(b.host) * 4);
             if self.slot(slot) == va {
                 self.set_slot(slot, BASE + u64::from(self.miss) * 4);
             }
@@ -686,7 +718,7 @@ impl Cache {
             let _ = self.table.try_push(frame);
         }
         let miss = BASE + u64::from(self.miss) * 4;
-        for slot in 0..regs::TABLE_SLOTS {
+        for slot in 0..regs::TABLE_SLOTS * regs::TABLES {
             self.set_slot(slot, miss);
         }
         true
@@ -740,6 +772,7 @@ impl Cache {
         &mut self,
         mapper: &mut UserMapper,
         rip: u64,
+        m32: bool,
         work: &mut JitWork,
         guard: &mut dyn FnMut(&mut UserMapper, u64),
     ) -> Result<u32, u32> {
@@ -760,17 +793,18 @@ impl Cache {
             rip,
             &mut self.scratch,
             &mut self.scratch_points,
-            options(),
+            options(m32),
         ) {
             Ok(b) => b,
             Err(Refused::Interpret(stop)) => {
-                ledger_row(&stop, rip);
-                let key = insn_key(&stop.bytes, stop.len);
+                ledger_row(&stop, rip, m32);
+                let key = insn_key_in(&stop.bytes, stop.len, m32);
                 // Remembered: the interpreter runs it from now on (until
                 // its page changes).
                 if self.by_rip.try_reserve(1).is_ok() {
-                    let at = self.by_rip.partition_point(|e| e.0 < rip);
-                    let _ = self.by_rip.try_insert(at, (rip, INTERPRETED | key));
+                    let k = key_of(rip, m32);
+                    let at = self.by_rip.partition_point(|e| e.0 < k);
+                    let _ = self.by_rip.try_insert(at, (k, INTERPRETED | key));
                 }
                 return Err(key);
             }
@@ -784,8 +818,9 @@ impl Cache {
         };
         let stop = match &block.stop {
             Some(stop) => {
-                ledger_row(stop, rip + u64::from(block.guest_len));
-                insn_key(&stop.bytes, stop.len)
+                let at = rip + u64::from(block.guest_len);
+                ledger_row(stop, if m32 { at & 0xffff_ffff } else { at }, m32);
+                insn_key_in(&stop.bytes, stop.len, m32)
             }
             None => 0,
         };
@@ -814,6 +849,7 @@ impl Cache {
         let _ = points.try_extend_from_slice(&self.scratch_points[..insns]);
         let rec = Rec {
             rip,
+            m32,
             len: block.guest_len,
             host: start as u32,
             entry: block.entry,
@@ -835,12 +871,16 @@ impl Cache {
                 (self.blocks.len() - 1) as u32
             }
         };
-        let at = self.by_rip.partition_point(|e| e.0 < rip);
-        let _ = self.by_rip.try_insert(at, (rip, index));
+        let k = key_of(rip, m32);
+        let at = self.by_rip.partition_point(|e| e.0 < k);
+        let _ = self.by_rip.try_insert(at, (k, index));
         let at = self.by_host.partition_point(|e| e.0 < start as u32);
         let _ = self.by_host.try_insert(at, (start as u32, index));
         work.blocks += 1;
         work.translated += u64::from(block.insns);
+        if m32 {
+            work.blocks32 += 1;
+        }
         work.words += block.words as u64;
         Ok(index)
     }
@@ -924,41 +964,16 @@ impl Cache {
     // ---- invalidation ----------------------------------------------------
 
     /// Drops the blocks made from guest bytes in `[lo, hi)` (and the
-    /// interpreter's rips there): they are found no more, their code is
-    /// retired. Whether any was.
+    /// interpreter's rips there), of either mode: they are found no more,
+    /// their code is retired. Whether any was.
     fn drop_range(&mut self, lo: u64, hi: u64, why: Why) -> bool {
-        // A block's instructions start on one page, its last may end 14
-        // bytes into the next: blocks overlapping `lo` start after this.
-        let from = lo.saturating_sub(PAGE_SIZE + 16);
-        let first = self.by_rip.partition_point(|e| e.0 < from);
-        let overlaps = |rip: u64, slot: u32, blocks: &[Rec]| {
-            if slot & INTERPRETED != 0 {
-                return (lo..hi).contains(&rip);
-            }
-            let end = rip + u64::from(blocks[slot as usize].len.max(1));
-            rip < hi && end > lo
-        };
-        let any = self.by_rip[first..]
-            .iter()
-            .take_while(|e| e.0 < hi)
-            .any(|&(rip, slot)| overlaps(rip, slot, &self.blocks));
-        if !any {
+        // 64-bit code's keys, then (below 4 GiB) 32-bit code's.
+        let wide = self.drop_keys(lo, hi.min(M32_KEY), 0);
+        let narrow = if lo < 1 << 32 { self.drop_keys(lo, hi.min(1 << 33), M32_KEY) } else { None };
+        if wide.is_none() && narrow.is_none() {
             return false;
         }
-        let (blocks, epoch, list) = (&mut self.blocks, self.epoch, &mut self.dropped);
-        let mut dropped = 0u64;
-        self.by_rip.retain(|&(rip, slot)| {
-            if rip < from || rip >= hi || !overlaps(rip, slot, blocks) {
-                return true;
-            }
-            if slot & INTERPRETED == 0 {
-                blocks[slot as usize].state = State::Retired(epoch);
-                // Room for every block was reserved (`translate`).
-                let _ = list.try_push(slot);
-                dropped += 1;
-            }
-            false
-        });
+        let dropped = wide.unwrap_or(0) + narrow.unwrap_or(0);
         self.retired += dropped as u32;
         self.unlink_dropped();
         let p = &mut self.pending;
@@ -970,6 +985,46 @@ impl Cache {
         } += dropped;
         self.reclaim();
         dropped != 0
+    }
+
+    /// `drop_range`'s work on the keys `off` + `[lo, hi)` (one mode's):
+    /// None if nothing was there, else the blocks retired (added to
+    /// `dropped`).
+    fn drop_keys(&mut self, lo: u64, hi: u64, off: u64) -> Option<u64> {
+        // A block's instructions start on one page, its last may end 14
+        // bytes into the next: blocks overlapping `lo` start after this.
+        let from = lo.saturating_sub(PAGE_SIZE + 16);
+        let first = self.by_rip.partition_point(|e| e.0 < from + off);
+        let overlaps = |key: u64, slot: u32, blocks: &[Rec]| {
+            let rip = key - off;
+            if slot & INTERPRETED != 0 {
+                return (lo..hi).contains(&rip);
+            }
+            let end = rip + u64::from(blocks[slot as usize].len.max(1));
+            rip < hi && end > lo
+        };
+        let any = self.by_rip[first..]
+            .iter()
+            .take_while(|e| e.0 < hi + off)
+            .any(|&(key, slot)| overlaps(key, slot, &self.blocks));
+        if !any {
+            return None;
+        }
+        let (blocks, epoch, list) = (&mut self.blocks, self.epoch, &mut self.dropped);
+        let mut dropped = 0u64;
+        self.by_rip.retain(|&(key, slot)| {
+            if key < from + off || key >= hi + off || !overlaps(key, slot, blocks) {
+                return true;
+            }
+            if slot & INTERPRETED == 0 {
+                blocks[slot as usize].state = State::Retired(epoch);
+                // Room for every block was reserved (`translate`).
+                let _ = list.try_push(slot);
+                dropped += 1;
+            }
+            false
+        });
+        Some(dropped)
     }
 
     /// Every block dropped (a full cache, NtFlushInstructionCache of
@@ -1180,9 +1235,9 @@ impl Drop for Cache {
 /// A ledger row for an instruction a block leaves to the interpreter
 /// (`x64jit 0f a2 interpreted`), counted per opcode as the interpreter's
 /// own gaps are.
-fn ledger_row(stop: &translate::Stop, rip: u64) {
+fn ledger_row(stop: &translate::Stop, rip: u64, m32: bool) {
     let mut name = [0u8; 40];
-    let n = crate::arch::x64_interp::insn_name("x64jit", &stop.bytes, stop.len, &mut name);
+    let n = crate::arch::x64_interp::insn_name_in("x64jit", &stop.bytes, stop.len, m32, &mut name);
     crate::nt::ledger::record_user(&name[..n], "interpreted", rip);
 }
 
@@ -1302,13 +1357,19 @@ fn fpsr() -> u64 {
     v
 }
 
-/// The frame that enters a block at `va` with the thread's state, the
-/// lookup table and `budget` guest instructions for the chain.
+/// The frame that enters a block at `va` with the thread's state, its
+/// mode's lookup table and `budget` guest instructions for the chain. In
+/// 32-bit code x15 is FS's base (`regs::FS32`, the 32-bit TEB): r8-r15
+/// stay in `cpu`, which 32-bit code cannot name.
 fn enter_frame(cpu: &Cpu, va: u64, budget: u64) -> TrapFrame {
     let mut w = [0u64; UserRegs::WORDS];
     w[..16].copy_from_slice(&cpu.gpr);
+    let m32 = cpu.compat();
+    if m32 {
+        w[regs::FS32.0 as usize] = cpu.fs_base;
+    }
     w[regs::TEB.0 as usize] = cpu.gs_base;
-    w[regs::TABLE.0 as usize] = TABLE_VA;
+    w[regs::TABLE.0 as usize] = TABLE_VA + regs::table_of(m32);
     w[regs::BUDGET.0 as usize] = budget;
     w[regs::MXCSR.0 as usize] = u64::from(cpu.mxcsr);
     let f = regs::from_rflags(cpu.rflags());
@@ -1326,11 +1387,13 @@ fn enter_frame(cpu: &Cpu, va: u64, budget: u64) -> TrapFrame {
     TrapFrame::to_user(UserRegs::from_words(&w))
 }
 
-/// The thread's state from an exit's frame: x0-x15, and RFLAGS with C in
-/// x86's sense unless `inverted`.
+/// The thread's state from an exit's frame: x0-x15 (x0-x7 in 32-bit
+/// code: `enter_frame`), and RFLAGS with C in x86's sense unless
+/// `inverted`.
 fn leave_frame(cpu: &mut Cpu, frame: &TrapFrame, inverted: bool) {
     let w = frame.user_regs().to_words();
-    cpu.gpr.copy_from_slice(&w[..16]);
+    let n = if cpu.compat() { 8 } else { 16 };
+    cpu.gpr[..n].copy_from_slice(&w[..n]);
     let s = FlagState {
         nzcv: w[33] & regs::NZCV,
         other: w[regs::OTHER.0 as usize],
@@ -1382,12 +1445,10 @@ pub fn run(
     // filling the table with) the block it goes to.
     let mut from = None;
     while left > 0 {
-        // 32-bit code (a WOW64 thread past a far transfer, which the
-        // interpreter ran): never translated. The run ends for the
-        // interpreter to take it (`x64_interp::run`).
-        if cpu.compat() {
-            return Some(Exit::Budget);
-        }
+        // The mode (a WOW64 thread's 32-bit code or 64-bit code) is the
+        // block's: a far transfer, which the interpreter runs, changes it
+        // between blocks and the loop goes on in the other.
+        let m32 = cpu.compat();
         // The trap flag: the interpreter traps after each instruction.
         if cpu.rflags() & x64emu::flags::TF != 0 {
             from = None;
@@ -1398,7 +1459,7 @@ pub fn run(
         }
         let found = {
             let mut s = space.lock();
-            s.jit_find(cpu.rip, from.take(), work)
+            s.jit_find(cpu.rip, m32, from.take(), work)
         };
         let (va, parity, insns) = match found {
             Found::Block { va, parity, insns } => (va, parity, insns),
@@ -1471,6 +1532,9 @@ pub fn run(
                 leave_frame(cpu, &frame, false);
                 cpu.rip = w[regs::RIP.0 as usize];
                 work.retired += ran;
+                if m32 {
+                    work.retired32 += ran;
+                }
                 left = left.saturating_sub(ran);
                 if marked {
                     work.irq_exits += 1;
@@ -1539,6 +1603,9 @@ pub fn run(
                 cpu.rip = at;
                 let ran = ran.saturating_sub(u64::from(insns - before));
                 work.retired += ran;
+                if m32 {
+                    work.retired32 += ran;
+                }
                 left = left.saturating_sub(ran.max(1));
                 let iss = frame.error_code();
                 let dfsc = iss & 0x3f;
@@ -1549,7 +1616,7 @@ pub fn run(
                     // in the interpreter".
                     let mut bytes = [0u8; 15];
                     let key = match space.lock().read(at, &mut bytes) {
-                        Ok(()) => insn_key(&bytes, 15),
+                        Ok(()) => insn_key_in(&bytes, 15, m32),
                         Err(_) => 0,
                     };
                     work.top.count(key, 1);

@@ -7005,22 +7005,21 @@ const ARM64_X64_TWINS: &[&str] = &[
 
 /// WOW64 scenarios whose 32-bit x86 programs also run on the aarch64
 /// kernel, as `arm_<name>` (ROADMAP XT step 4, ARCHITECTURE "x86 programs
-/// on ARM64"): the 32-bit code in the kernel's x86-64 interpreter in its
-/// 32-bit mode, WOW64's 64-bit side (gala's wow64.dll, from
-/// `Windows/SysX8664` as every x64 DLL there) translated or interpreted
-/// as any x64 code. The same command line, expected lines and files as
-/// the x86-64 scenario, with the interpreter's per-process line
-/// (`x64emu: <program> (pid ...`); an x64-on-ARM64 image otherwise
+/// on ARM64"): the 32-bit code translated by the x64 JIT's 32-bit front
+/// end or in the kernel's x86-64 interpreter in its 32-bit mode, WOW64's
+/// 64-bit side (gala's wow64.dll, from `Windows/SysX8664` as every x64
+/// DLL there) translated or interpreted as any x64 code. The same command
+/// line, expected lines and files as the x86-64 scenario, with the
+/// interpreter's and the JIT's per-process lines (`x64emu: <program>
+/// (pid ...`, `x64jit: ...`); an x64-on-ARM64 image otherwise
 /// (`x64_twin_base`).
 ///
 /// A ratchet: each passes; one that stops passing is a regression. Not
 /// (yet) here, by reason:
-/// - past the 120 s run-time budget, 32-bit code being interpreted only
-///   (about 0.2 M instructions/s under TCG): wow64_cert_test and
-///   wow64_wintrust_test (certificate and hash work), wow64_schannel_test
-///   and wow64_wininet_test (TLS), wow64_inno (still in the installer's
-///   32-bit code at the limit); wow64_msxml_test passes in about 116 s,
-///   too near the budget for a ratchet.
+/// - past the 120 s run-time budget under TCG with their 32-bit code
+///   translated: wow64_inno (it passes in about 165 s: 5.2 billion
+///   instructions, nearly all translated), wow64_cert_test (still in its
+///   32-bit code after 900 s) and wow64_schannel_test (its TLS work).
 /// - the WOW64 scenarios not named `wow64_*` (hotswap_wow64,
 ///   office_install, win32_misc_test), not tried yet.
 const ARM64_WOW64_TWINS: &[&str] = &[
@@ -7061,6 +7060,28 @@ const ARM64_WOW64_TWINS: &[&str] = &[
     "wow64_ucrt_test",
     "wow64_office_api_test",
     "wow64_uisettings_test",
+    // About 16 s, 28 s and 65 s of run time under TCG, their 32-bit
+    // code translated (117 s, and past 120 s twice, interpreted).
+    "wow64_msxml_test",
+    "wow64_wininet_test",
+    "wow64_wintrust_test",
+];
+
+/// WOW64 twins also run with `x64jit=diff` (`arm_wow64_diff_<name>`):
+/// 32-bit code's blocks and wow64.dll's 64-bit ones unchained, each run
+/// by the interpreter on a shadow first and compared (in its mode),
+/// expecting the comparison's line with no divergence (ARCHITECTURE "The
+/// x64 JIT on ARM64"). Not here: wow64_thread_test (its threads leave
+/// nothing to compare); wow64_k32_test and wow64_ucrt_test, whose diff
+/// runs take 96 s to past 120 s of run time under TCG (no divergence in
+/// what they compared); the rest, not tried yet.
+const ARM64_WOW64_DIFF_TWINS: &[&str] = &[
+    "wow64_test",
+    "wow64_seh_test",
+    "wow64_import_test",
+    "wow64_crt_test",
+    "wow64_c_test",
+    "x87_test",
 ];
 
 /// x64 twins with no `arm_x64_interp_<name>`: the interpreter alone is
@@ -7152,7 +7173,8 @@ const X64_ON_ARM64_SYSTEM_DIR: &str = "Windows/SysX8664";
 /// The x64 scenario an x64-on-ARM64 twin `arm_x64_<name>` is of.
 /// The same for its interpreter's twin `arm_x64_interp_<name>` and its
 /// diff twin `arm_x64_diff_<name>`, and the WOW64 scenario a WOW64 twin
-/// `arm_<name>` is of (ARM64_WOW64_TWINS).
+/// `arm_<name>` (ARM64_WOW64_TWINS) or its diff twin
+/// `arm_wow64_diff_<name>` is of.
 fn x64_twin_base(name: &str) -> Option<&'static str> {
     if let Some(base) = name.strip_prefix("arm_x64_interp_") {
         return ARM64_X64_TWINS
@@ -7165,6 +7187,9 @@ fn x64_twin_base(name: &str) -> Option<&'static str> {
     }
     if let Some(base) = name.strip_prefix("arm_x64_") {
         return ARM64_X64_TWINS.iter().copied().find(|t| *t == base);
+    }
+    if let Some(base) = name.strip_prefix("arm_wow64_diff_") {
+        return ARM64_WOW64_DIFF_TWINS.iter().copied().find(|t| *t == base);
     }
     // A WOW64 twin's image is an x64-on-ARM64 one too.
     let base = name.strip_prefix("arm_")?;
@@ -7272,11 +7297,28 @@ fn scenarios() -> &'static [Scenario] {
                     }
                 })
                 .collect();
+            // The interpreter's line and the JIT's (its 32-bit code
+            // translated, wow64.dll's 64-bit code too) for each program.
             for program in run_programs(base.cmdline) {
                 expect.push(Box::leak(format!("x64emu: {program}.exe (pid ").into_boxed_str()));
+                expect.push(Box::leak(format!("x64jit: {program}.exe (pid ").into_boxed_str()));
+            }
+            if ARM64_WOW64_DIFF_TWINS.contains(twin) {
+                let name: &'static str =
+                    Box::leak(format!("arm_wow64_diff_{twin}").into_boxed_str());
+                let cmdline: &'static str =
+                    Box::leak(format!("{} x64jit=diff", base.cmdline).into_boxed_str());
+                let mut expect = expect.clone();
+                expect.push("blocks compared with the interpreter, 0 diverged");
+                all.push(Scenario { name, cmdline, expect: Vec::leak(expect), ..*base });
             }
             let name: &'static str = Box::leak(format!("arm_{twin}").into_boxed_str());
             all.push(Scenario { name, expect: Vec::leak(expect), ..*base });
+        }
+        for twin in ARM64_WOW64_DIFF_TWINS {
+            if !ARM64_WOW64_TWINS.contains(twin) {
+                panic!("ARM64_WOW64_DIFF_TWINS names {twin}, which is not in ARM64_WOW64_TWINS");
+            }
         }
         for twin in ARM64_X64_DIFF_TWINS {
             let Some(base) = all.iter().find(|s| s.name == format!("arm_x64_interp_{twin}")) else {

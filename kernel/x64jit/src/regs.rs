@@ -13,6 +13,11 @@ use crate::a64::R;
 pub const fn gpr(x86: u8) -> R {
     R(x86 & 15)
 }
+/// In a block of 32-bit code (`translate::Options::m32`): FS's base,
+/// the TEB32, in x15. 32-bit code cannot name r8-r15, so its blocks
+/// never touch x8-x15: the kernel keeps the thread's r8-r15 aside while
+/// they run and puts FS's base in x15 at each entry.
+pub const FS32: R = R(15);
 /// The guest rip at an exit (and an indirect branch's target).
 pub const RIP: R = R(16);
 /// Scratch for one instruction (an immediate, a flag fix-up).
@@ -36,8 +41,18 @@ pub const T4: R = R(26);
 
 /// The indirect-branch table's base (a chained block's lookup, ROADMAP
 /// XT step 2's step 8): `TABLE_SLOTS` words, each the address of a
-/// block's checked entry or of the cache's miss stub (`svc NEXT`).
+/// block's checked entry or of the cache's miss stub (`svc NEXT`). One
+/// table per mode (`TABLES`, 32-bit code's after 64-bit code's): a
+/// block's check compares rips alone, so an indirect exit must only
+/// ever find blocks of its own mode, which the kernel gives each chain
+/// by its mode's table.
 pub const TABLE: R = R(27);
+/// The tables: 64-bit code's, then 32-bit code's (`table_of`).
+pub const TABLES: usize = 2;
+/// The offset of a mode's table from the first.
+pub const fn table_of(m32: bool) -> u64 {
+    if m32 { (TABLE_SLOTS * 8) as u64 } else { 0 }
+}
 /// The budget of guest instructions left: each block subtracts its count
 /// at its entry and leaves by BUDGET when the result is negative (the
 /// count added back). The kernel marks it at an IRQ (`MARK`) so a chain

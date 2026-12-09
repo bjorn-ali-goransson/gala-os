@@ -236,7 +236,7 @@ has a section under "Open items".
 | AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 186 x64 scenarios run on it as ARM64 twins, 18 more as x64 code in the interpreter (`arm_x64_*`, XT); state dumps at a timeout; Linux programs run on aarch64 too (50 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: a real ARM64 machine |
 | VM | Virtual machines on gala | later | wanted, not scheduled (the owner); step 1: QEMU's emulation (TCG) as an ordinary program, a small Linux guest booted inside gala; step 2: gala as the hypervisor (VT-x/AMD-V, ARM's EL2) behind Linux's `/dev/kvm`, then the Windows Hypervisor Platform (`WinHvPlatform.dll`) |
 | WA | gala in a web browser: a WebAssembly backend | in progress | milestones 1 and 3 done (the NT layer and desktop built for WebAssembly, in Node and a browser page; gala's test programs in Node in CI); 2 and 4 under way (the x86-64 interpreter; GUI programs on the canvas, started from the desktop); 5 done on its branch: the page at gala-os.com/try/, live once merged and its bundle published |
-| XT | 64-bit Windows programs on ARM64 | in progress | x64 programs run on the aarch64 kernel, translated by the x64 JIT or in the interpreter (`arm_x64_*` twins); 32-bit x86 programs run there through WOW64 in the interpreter's 32-bit mode, x87 included (`arm_wow64_*` twins, `arm_x87_test`); next: 32-bit code translated (Office's x86 installer) |
+| XT | 64-bit Windows programs on ARM64 | in progress | x64 programs run on the aarch64 kernel, translated by the x64 JIT or in the interpreter (`arm_x64_*` twins); 32-bit x86 programs run there through WOW64, their code translated by the JIT's 32-bit front end, x87 in the interpreter's 32-bit mode (`arm_wow64_*` twins, `arm_x87_test`); next: x87 on NEON, the installers (Office's x86 installer) |
 | AN | Android applications | planned | binder, ART, SwiftShader graphics; x86_64 images first |
 
 ### Desktop, sessions and remote access
@@ -6926,7 +6926,7 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       LDMXCSR/STMXCSR and PUSHF/POPF too since step 15; what runs in the
       interpreter there is a few edge-case fallbacks). Left to the interpreter: RCP/RSQRT
       (x86's approximations), HADD/ADDSUB, ROUNDxx, DPPS, float
-      shuffles and unpacks, MOVMSKPS/PD.
+      shuffles and unpacks.
    14. Done in part: flag liveness (ARCHITECTURE "The x64 JIT on
       ARM64", "Flag liveness"): flags set again before any read are not
       computed, with every exit and every instruction that may stop a
@@ -6997,19 +6997,15 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
    1. Done: the interpreter's 32-bit mode (`Cpu::cs`, `decode_in`:
       x86-32's encoding, 4 GiB wrap, a 32-bit stack, FS on the TEB32,
       far transfers between CS 0x23 and 0x33), the mode carried
-      through the interpreter's loop, exceptions and parked threads,
-      32-bit code kept out of the JIT; `tests/compat.rs`; the decoder
-      checked against objdump on gala's x86 images. The WOW64 scenarios
-      run as `arm_<name>` twins (`ARM64_WOW64_TWINS`, a ratchet: 36
-      of the 42 `wow64_*` scenarios pass, and `x87_test`). Left out, by
-      reason:
-      - Past the 120 s run-time budget, interpreted 32-bit code being
-        about 0.2 M instructions/s under TCG (step 3): wow64_cert_test
-        and wow64_wintrust_test (their certificate and hash work),
-        wow64_schannel_test and wow64_wininet_test (TLS), wow64_inno
-        (the installer), each still working in 32-bit code at the
-        limit; wow64_msxml_test passes in about 116 s, too near it for
-        the ratchet.
+      through the interpreter's loop, exceptions and parked threads;
+      `tests/compat.rs`; the decoder checked against objdump on gala's
+      x86 images. The WOW64 scenarios run as `arm_<name>` twins
+      (`ARM64_WOW64_TWINS`, a ratchet: 39 of the 42 `wow64_*` scenarios
+      pass, and `x87_test`). Left out, by reason:
+      - Past the 120 s run-time budget under TCG with their 32-bit code
+        translated (step 3): wow64_inno (it passes in about 165 s, 5.2
+        billion instructions, nearly all translated), wow64_cert_test
+        (still in its 32-bit code after 900 s) and wow64_schannel_test.
       - Not tried yet: hotswap_wow64, office_install, win32_misc_test.
    2. Done: x87 in the interpreter, exact (ARCHITECTURE "x86 programs
       on ARM64", x87): every D8-DF instruction and WAIT, 80-bit
@@ -7022,13 +7018,34 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       `user/x87_test` (`x87_test`, `arm_x87_test`) runs them as a
       32-bit program with the processor's results; the x87 twins
       joined the ratchet (wow64_crt_test, wow64_ucrt_test,
-      wow64_office_api_test, wow64_uisettings_test); wow64_msxml_test
-      and wow64_inno run without a gap but are held by the run-time
-      budget (step 3). Left: the SSE3 bit in CPUID (FISTTP is there).
-   3. 32-bit code translated by the JIT (the same translator with the
-      32-bit front end: no REX, 4 GiB wrap of every address, esp), the
-      interpreter its oracle (`x64jit=diff`), then x87 on NEON where
-      binary64 reproduces its bits.
+      wow64_office_api_test, wow64_uisettings_test, and
+      wow64_msxml_test once step 3 translated its 32-bit code;
+      wow64_inno runs without a gap but past the run-time budget).
+      Left: the SSE3 bit in CPUID (FISTTP is there).
+   3. Done: 32-bit code translated by the JIT (ARCHITECTURE "The x64
+      JIT on ARM64", "32-bit code"): the same translator with x86-32's
+      front end (`Options::m32`: no REX, INC/DEC, every address, branch
+      target and stack slot wrapped at 4 GiB, esp's 4-byte slots, MOV
+      moffs, FS on the TEB32 in x15), blocks keyed by mode, a lookup
+      table per mode, r8-r15 kept out of 32-bit blocks; far transfers,
+      PUSHA/POPA, GS, 16-bit addressing and x87 left to the
+      interpreter. `tests/diff.rs`: 108 32-bit forms against
+      `x64emu` in 32-bit mode (wraps at 4 GiB included), random 32-bit
+      programs crossing between the modes at the same addresses, and
+      five mutations of the kernel's side (decoded as 64-bit code,
+      keyed by rip alone, one table, a wrong FS base, r8-r15 taken
+      back) that each must diverge; `ARM64_WOW64_DIFF_TWINS` (six
+      twins under `x64jit=diff`, 0 divergences). The forms the twins
+      ran most in the interpreter then translated: SHLD/SHRD, ADC/SBB
+      with a memory destination, 8 and 16-bit shifts by CL, POP to
+      memory, MOVMSKPS/PD. Measured under TCG, interpreted -> translated
+      (run time; instructions the interpreter ran): wow64_msxml_test
+      117 s -> 16 s (19.2M -> 21,000); wow64_wininet_test timed out
+      at 120 s -> 28 s (123,000 left); wow64_wintrust_test timed out
+      -> 65 s (5.9 billion instructions translated, 28,000 left);
+      wow64_inno timed out -> 165 s. Left: x87 on NEON where binary64
+      reproduces its bits (the installers' x87 is most of what the
+      interpreter runs for them now, with REPNE SCAS and PMULUDQ).
    4. Then: win32_misc_test's IsWow64GuestMachineSupported(x86), 1 on
       ARM64 now (kernel32's answer still says x64 only), and the WOW64
       scenarios that install (wow64_inno, office_install).
