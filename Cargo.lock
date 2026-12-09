@@ -1031,6 +1031,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "getprocaddress_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.2.17"
 dependencies = [
@@ -2860,6 +2867,10 @@ version = "0.1.0"
 
 [[package]]
 name = "testdll_gap"
+version = "0.1.0"
+
+[[package]]
+name = "testgpa"
 version = "0.1.0"
 
 [[package]]
