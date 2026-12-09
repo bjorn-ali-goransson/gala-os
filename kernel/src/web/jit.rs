@@ -685,6 +685,13 @@ fn run_with<M: Mirror>(
             let mut s = space.lock();
             let found = Cache::find(&mut *s, cpu.rip, branched, work);
             s.jit.take_pending(work);
+            // The generation the block is entered with, taken while the
+            // lookup's lock holds it: a mapping change after the lookup
+            // (another CPU unmapping the block's page, which drops its
+            // module) moves it, and the block's entry check leaves
+            // before running anything. Taken after the lock, a change
+            // between the two went unseen and a dropped module ran.
+            t.sync(space);
             found
         };
         let (id, index, insns, bytes) = match found {
@@ -710,7 +717,6 @@ fn run_with<M: Mirror>(
             branched = cpu.branch_at != at;
             continue;
         };
-        t.sync(space);
         // `x64wasm=diff`: one block, the interpreter's run of it first.
         let shadow = if diffing() { Shadow::run(cpu, insns, interpret, work) } else { None };
         let given: i64 = if diffing() { 1 } else { left.min(i64::MAX as u64) as i64 };

@@ -777,6 +777,10 @@ oracle). No other translator was read; nothing is borrowed.
   to TLB fills, and guarding moves the space's generation, which
   empties every thread's TLBs (the interpreter's at its next access;
   translated code compares the generation word at each block's entry).
+  The generation a block is entered with is the one its lookup saw,
+  read under the same lock (`run_with`): a page unmapped after the
+  lookup, by another CPU, moves it past that, and the entry leaves
+  before the dropped module runs anything.
   The first write, from anyone, unguards the page and drops its
   modules: translated code's store misses (MEM) and the interpreter's
   store finds the page read-only and asks `code_written`; the kernel's
