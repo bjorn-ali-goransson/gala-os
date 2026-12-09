@@ -125,6 +125,7 @@ fn the_32_bit_encodings_decode_to_their_lengths() {
     assert_eq!(len32(&[0x60]), 1); // pushad
     assert_eq!(len32(&[0x06]), 1); // push es
     assert_eq!(len32(&[0xd4, 0x0a]), 2); // aam
+    assert_eq!(len32(&[0xd6]), 1); // salc
     assert_eq!(len32(&[0x82, 0xc0, 1]), 3); // add al, 1 (82's alias)
     assert_eq!(len32(&[0x0f, 0x84, 1, 2, 3, 4]), 6); // je rel32
     assert_eq!(len32(&[0x66, 0x0f, 0x84, 1, 2]), 5); // je rel16
@@ -132,6 +133,7 @@ fn the_32_bit_encodings_decode_to_their_lengths() {
     // The same bytes in 64-bit mode: REX, RIP-relative, invalid opcodes.
     assert_eq!(decode_in(&[0x48, 0x89, 0xe5], false).unwrap().len, 3);
     assert!(decode_in(&[0x60], false).is_err());
+    assert!(decode_in(&[0xd6], false).is_err());
     let abs = decode32(&[0x8b, 0x05, 1, 2, 3, 4]).unwrap().mem.unwrap();
     assert_eq!(abs.base, x64emu::decode::NONE);
     assert!(abs.addr32);

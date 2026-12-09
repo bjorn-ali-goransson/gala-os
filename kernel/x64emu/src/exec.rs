@@ -908,6 +908,10 @@ fn exec<B: Bus>(
             let f = c.flags.get() & 0xff;
             set_reg(c, 4, 1, (f & (CF | FLAG_PF | AF | ZF | SF)) | 2, false);
         }
+        0xd6 => {
+            // SALC (32-bit only; the decoder refuses it in 64-bit mode).
+            set_reg(c, 0, 1, if c.flags.cf() { 0xff } else { 0 }, false);
+        }
         0xa0..=0xa3 => {
             let size = bsize(i);
             // The offset is of the address size (the decoder's).

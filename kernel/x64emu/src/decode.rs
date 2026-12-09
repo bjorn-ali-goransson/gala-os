@@ -287,7 +287,9 @@ fn primary32(op: u8) -> Option<(bool, Imm)> {
         0x9a | 0xea => (false, Ptr),
         // LES, LDS (as VEX: the caller's).
         0xc4 | 0xc5 => (true, None),
-        0xce => (false, None),
+        // INTO; SALC (undocumented: AL = CF ? 0xff : 0, in 32-bit code
+        // that some compilers' runtimes still carry).
+        0xce | 0xd6 => (false, None),
         // AAM, AAD.
         0xd4 | 0xd5 => (false, B),
         _ => return primary(op),
