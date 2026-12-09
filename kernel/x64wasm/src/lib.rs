@@ -9,6 +9,8 @@
 //! - `ctx`: the translated code's ABI (the context block, the software
 //!   TLB, the exit codes), and its conversions to and from `x64emu::Cpu`.
 //! - `translate`: a region of x86-64 code into a module.
+//! - `shoot`: the wait that closes the window of a thread still inside
+//!   a block when a mapping changes.
 //!
 //! Safe code only; allocation is fallible (a failure is `Oom`, never a
 //! panic).
@@ -19,5 +21,6 @@
 extern crate alloc;
 
 pub mod ctx;
+pub mod shoot;
 pub mod translate;
 pub mod wasm;

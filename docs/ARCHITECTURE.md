@@ -801,6 +801,25 @@ oracle). No other translator was read; nothing is borrowed.
   read under the same lock (`run_with`): a page unmapped after the
   lookup, by another CPU, moves it past that, and the entry leaves
   before the dropped module runs anything.
+- **Shootdown** (`x64wasm::shoot`, `jit::shootdown`): a thread already
+  inside a block when the generation moves would run on with its TLB
+  of before until its next entry, and could store to a page just
+  guarded (after its module was read from it) or to a frame just
+  freed. So each thread has a mark (`MARKS`: its count of entries and
+  exits, odd while inside, and its space): the dispatcher counts the
+  entry before the call (then a fence; the block reads the generation
+  after it) and the exit after it. `SoftSpace::changed`, under the
+  space's lock, moves the generation, fences, and waits for every
+  thread of the space it finds inside to leave, which it does at its
+  next block's entry (at most a block: 64 instructions or one REP
+  step). Either the thread's entry comes before the changer's read and
+  it is waited for, or the move comes before the thread's read of the
+  generation and its block leaves having run nothing. A thread leaves
+  translated code without taking a lock, so the wait under the space's
+  lock cannot deadlock; a wait past 2^26 spins is logged (`x64wasm:
+  shootdown: thread mark N still inside translated code ...`). The
+  interpreter keeps its window of one instruction (its TLB checked at
+  each access).
   The first write, from anyone, unguards the page and drops its
   modules: translated code's store misses (MEM) and the interpreter's
   store finds the page read-only and asks `code_written`; the kernel's
@@ -882,7 +901,10 @@ instructions' atomicity (four Workers run one loop at once, run.mjs's R
 record and race-worker.mjs, each iteration adding one to a counter
 through LOCK ADD/INC/DEC/SUB/ADC, XADD, a CMPXCHG loop, or an XCHG or
 BTS/BTR spinlock round a plain increment, plain and ordered: the counter
-ends exact); code on missing pages; the `status` and `mulhu` helpers;
+ends exact); code on missing pages; the `status` and `mulhu` helpers; the
+shootdown's protocol (tests/shoot.rs: threads entering, reading the
+generation and leaving against a changer that moves it and waits; one
+still inside after the wait for a newer generation fails it);
 every module through `WebAssembly.validate`. The wasm scenarios run
 translated; `wasm_diff_<program>` (`WASM_DIFF_TWINS`) with
 `x64wasm=diff`, `wasm_interp_<program>` (`WASM_INTERP_TWINS`, the
@@ -920,10 +942,14 @@ Open questions:
    thread.
 2. A misaligned LOCKed access (and CMPXCHG8B/16B) is the interpreter's;
    none is in a measured start.
-3. Compiling off the thread: a compile Worker and a swap-in (the
-   thread's Worker never returns to its event loop, so the module has
-   to come back through something it polls), and sharing compiled
-   modules between Workers (a `WebAssembly.Module` can be posted).
+3. Compiling off the thread: the thread's Worker never returns to its
+   event loop, and in a browser that is the only place a message (a
+   `WebAssembly.Module` posted by a compile Worker) or a promise
+   (`WebAssembly.compile`) arrives; Node's `receiveMessageOnPort` has
+   no browser counterpart. Left: one function per block (where the
+   engine compiles a function lazily, at its first call, as V8 can,
+   only blocks that run would cost; to be measured), or handing the thread to another Worker while its own
+   compiles; and sharing compiled modules between Workers.
 4. Chaining between modules: today every module change goes through
    the dispatcher (a NEXT exit and a lookup); the tail-call proposal's
    `return_call_indirect` (Chrome 112, Firefox 121, Safari 18.2) and an
@@ -938,17 +964,10 @@ Open questions:
 6. The size of a module: about 90 bytes per guest instruction, the TLB
    probe inline at every access; a probe function would halve it at a
    call's cost.
-7. Cross-thread writes within one block: guarding a page (or unmapping
-   one) moves the generation, and every other thread drops its stale
-   TLB entries at its next block's entry; until then (one block, at most
-   64 instructions) another thread can still store to the page through
-   its old entry, after the module was made from it (or to a frame an
-   unmap just freed). The interpreter has the same window of one
-   instruction. The structural fix is a shootdown: the guarding or
-   unmapping thread waits until every thread of the process inside
-   translated code has passed a block entry (a per-thread epoch the
-   entry already reads, as the ARM64 cache's retired epochs), before it
-   translates or frees the frame.
+7. The interpreter's window of one instruction: another thread's
+   interpreted store can still go through a TLB entry of before the
+   generation moved (it checks the generation at each access, not
+   during one). Translated code's window is closed ("Shootdown").
 
 ## x64 programs on ARM64
 

@@ -6701,9 +6701,22 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
          translated (only SYSCALL left interpreted), its idle about
          the same (1.86 s, 1.81 s), fpu_test unchanged (0.7 s).
       5. Compiling off the thread (a compile pause is 0.2-2 ms, beyond
-         a 1 ms clock tick).
-      6. The shootdown that closes the one-block window of a
-         cross-thread write to code being translated.
+         a 1 ms clock tick; File Explorer's start compiles 462 modules
+         in 138 ms, 0.3 ms each). Not started: a thread's Worker never
+         returns to its event loop, and a browser Worker takes a
+         message, so a Module compiled elsewhere, only there (Node's
+         `receiveMessageOnPort` has no browser counterpart), so
+         `WebAssembly.compile`'s promise and a compile Worker's reply
+         both never arrive. The ways left: a module of one function per
+         block, so that an engine compiling lazily (V8 can) compiles
+         only the blocks that run, or the thread handed to another Worker while its own
+         compiles (ARCHITECTURE's open question 3).
+      6. Done: the shootdown that closes the one-block window of a
+         cross-thread write to code being translated (`x64wasm::shoot`:
+         a mapping change waits for every thread of the space inside
+         translated code to leave at its next block's entry), and the
+         block entered with the generation of its lookup (a dropped
+         module ran when a page was unmapped between the two).
    3. Workers as CPUs; gala's system DLLs built native, called from
       emulated code (XT step 3's boundary).
 

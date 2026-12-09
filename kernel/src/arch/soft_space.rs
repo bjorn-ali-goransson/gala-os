@@ -139,6 +139,10 @@ impl<M: Mirror> SoftSpace<M> {
     /// A mapped page changed: translations made before are stale.
     fn changed(&self) {
         self.generation.fetch_add(1, Ordering::Release);
+        // No thread still inside translated code entered before: what
+        // changed is reached by no stale TLB entry once this returns.
+        #[cfg(feature = "web")]
+        crate::web::jit::shootdown(self.generation.as_ptr() as usize);
     }
 
     /// The mapping at `page` changed: translations of it are stale.

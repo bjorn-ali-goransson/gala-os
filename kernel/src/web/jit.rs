@@ -38,6 +38,7 @@ use crate::mm::heap::TryVec;
 
 use x64emu::{Cpu, Exit};
 use x64wasm::ctx::{self, Ctx};
+use x64wasm::shoot::{self, Mark};
 use x64wasm::translate::{self, Code, Options, Refused};
 
 use crate::arch::x64_interp::{GuestSpace, Interpret, JitWork, StoreLog, insn_key};
@@ -136,6 +137,30 @@ static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 /// seen to its Worker to free (`THREAD.dead_seen`). A limit: 4 bytes per
 /// module ever dropped, for the page's life.
 static DEAD: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Every thread's mark (`x64wasm::shoot`): whether it is inside
+/// translated code, and of which space. A mark lives as long as its
+/// thread's storage (never freed, as its context block); 8 bytes of list
+/// per thread that ever ran translated code.
+static MARKS: Mutex<Vec<&'static Mark>> = Mutex::new(Vec::new());
+
+/// The space whose generation word is at `gen_word` changed a mapping
+/// (`SoftSpace::changed`, under its lock, the generation moved): waits
+/// until no thread is still inside a block it entered before (each
+/// leaves at its next block's entry). A page guarded for its code is
+/// then written by no stale TLB entry, a frame unmapped is no longer
+/// reached through one. The interpreter keeps its window of one
+/// instruction (its TLB is checked at each access).
+pub fn shootdown(gen_word: usize) {
+    let marks = MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    shoot::wait_out(gen_word, marks.iter().copied(), |k| {
+        crate::warn!(
+            "x64wasm: shootdown: thread mark {k} still inside translated code after {} spins \
+             (a block that does not reach its next entry?); waiting on",
+            shoot::SLOW
+        );
+    });
+}
 
 fn page_of(va: u64) -> u64 {
     va & !(ctx::PAGE - 1)
@@ -500,6 +525,8 @@ struct Thread {
     slots: BTreeMap<u32, u32>,
     /// How much of `DEAD` it has handed to its Worker.
     dead_seen: usize,
+    /// Its mark in `MARKS`: inside translated code or not.
+    mark: &'static Mark,
 }
 
 std::thread_local! {
@@ -510,7 +537,16 @@ impl Thread {
     fn new() -> Option<Thread> {
         let ctx = crate::mm::heap::try_box(Ctx::default()).ok()?;
         let tlb = crate::mm::heap::try_box([0u8; ctx::TLB_BYTES]).ok()?;
-        let mut t = Thread { ctx, tlb, generation: u64::MAX, slots: BTreeMap::new(), dead_seen: 0 };
+        // Listed before it runs any: a thread `shootdown` cannot see
+        // runs no translated code.
+        let mark: &'static Mark =
+            alloc::boxed::Box::leak(crate::mm::heap::try_box(Mark::new()).ok()?);
+        {
+            let mut marks = MARKS.lock().unwrap_or_else(|e| e.into_inner());
+            marks.try_push(mark).ok()?;
+        }
+        let mut t =
+            Thread { ctx, tlb, generation: u64::MAX, slots: BTreeMap::new(), dead_seen: 0, mark };
         t.clear_tlb();
         Some(t)
     }
@@ -726,7 +762,9 @@ fn run_with<M: Mirror>(
         t.ctx.stop_at = super::threads::stop_word() as u32;
         t.ctx.gen_at = space.generation_word() as u32;
         t.ctx.gen_ = t.generation as u32;
+        t.mark.enter(space.generation_word());
         let code = call(slot, core::ptr::addr_of_mut!(*t.ctx), index);
+        t.mark.leave();
         work.entries += 1;
         let ran = given.saturating_sub(t.ctx.budget).max(0) as u64;
         if let Err(bad) = t.ctx.store(cpu) {
