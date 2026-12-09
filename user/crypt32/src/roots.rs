@@ -178,6 +178,31 @@ fn add_crl(store: *mut c_void, der: &[u8]) -> i32 {
     i32::from(ok != 0 || unsafe { GetLastError() } == CRYPT_E_EXISTS)
 }
 
+/// Adds the CRLs in `bytes` to `store`: one DER CRL, or every `X509 CRL`
+/// PEM block, which is what a CRL distribution point answers (`fetch`);
+/// how many it added.
+pub(crate) fn add_crls(store: *mut c_void, bytes: &[u8]) -> u32 {
+    if bytes.first() == Some(&0x30) {
+        return u32::from(add_crl(store, bytes) != 0);
+    }
+    const BEGIN: &[u8] = b"-----BEGIN X509 CRL-----";
+    const END: &[u8] = b"-----END X509 CRL-----";
+    let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
+    let mut added = 0;
+    let mut rest = bytes;
+    while let Some(start) = find(rest, BEGIN) {
+        let body = &rest[start + BEGIN.len()..];
+        let Some(end) = find(body, END) else { break };
+        if let Some(der) = Buffer::new(end * 3 / 4 + 3)
+            && let Some(n) = base64(&body[..end], &der)
+        {
+            added += u32::from(add_crl(store, &der.bytes()[..n]) != 0);
+        }
+        rest = &body[end + END.len()..];
+    }
+    added
+}
+
 /// The certificates of one file (NUL-terminated `path`).
 fn load_file(store: *mut c_void, path: &[u16]) -> u32 {
     // SAFETY: a NUL-terminated path; GENERIC_READ, FILE_SHARE_READ,

@@ -5222,17 +5222,23 @@ definition for both layouts, "Plan: WOW64").
   (not evaluated: INVALID_NAME_CONSTRAINTS |
   HAS_NOT_SUPPORTED_NAME_CONSTRAINT, fails closed, ROADMAP "Known issues
   and stopgaps"); revocation with a CERT_CHAIN_REVOCATION_CHECK_* flag
-  (END_CERT, CHAIN, CHAIN_EXCLUDE_ROOT; never a self-signed root),
-  offline from the CRLs in hAdditionalStore and the engine's stores
-  ("CRLs and revocation" below): IS_REVOKED, REVOCATION_STATUS_UNKNOWN
-  | IS_OFFLINE_REVOCATION (out-of-date CRLs, or the CRL or OCSP
-  responder the certificate names is not there),
-  REVOCATION_STATUS_UNKNOWN alone (it names no CRL distribution
-  point); the
+  (END_CERT, CHAIN, CHAIN_EXCLUDE_ROOT; never a self-signed root), from
+  the CRLs in hAdditionalStore and the engine's stores, then the ones
+  already fetched in this process, then a fetch from the distribution
+  points the certificate names (CACHE_ONLY: no fetch; "CRLs and
+  revocation" below): IS_REVOKED, REVOCATION_STATUS_UNKNOWN |
+  IS_OFFLINE_REVOCATION (out-of-date CRLs, or nothing from the
+  distribution points or the OCSP responder it names),
+  REVOCATION_STATUS_UNKNOWN alone (it names neither and no CRL at hand
+  covers it); the chain's and the simple chain's
+  dwRevocationFreshnessTime is the largest age (the present time less
+  thisUpdate) of the CRLs that decided; the
   policies' CRYPT_E_REVOKED, CRYPT_E_REVOCATION_OFFLINE,
   CRYPT_E_NO_REVOCATION_CHECK, each element kind ignorable with
   CERT_CHAIN_POLICY_IGNORE_*_REV_UNKNOWN_FLAG and all with
-  SECURITY_FLAG_IGNORE_REVOCATION; pRevocationInfo stays NULL. Info: the issuer match
+  SECURITY_FLAG_IGNORE_REVOCATION; an element whose revocation was out
+  of reach outranks one that had nothing to check it by, whichever is
+  lower in the chain (measured); pRevocationInfo stays NULL. Info: the issuer match
   (KEY/NAME_MATCH_ISSUER), IS_SELF_SIGNED, HAS_PREFERRED_ISSUER and
   IS_FROM_EXCLUSIVE_TRUST_STORE on a trusted root; the chain's status
   is the elements' (info without the bottom nibble).
@@ -5256,9 +5262,11 @@ definition for both layouts, "Plan: WOW64").
   element indexes are those Wine's conformance tests record on Windows.
   A failed policy is recorded as `crypt32.dll!<policy>: <error>` with
   the chain's error bits, so a refused certificate says why.
-- **CRLs and revocation** (`crl.rs`; `cert_test` crl.rs and chain.rs,
-  CRLs made by `user/cert_test/chain/make.sh`; `schannel_test`,
-  `curl_schannel`): CertCreateCRLContext decodes a DER CRL (v1/v2) into
+- **CRLs and revocation** (`crl.rs`, `fetch.rs`; `revocation_test`,
+  whose certificates and CRLs `user/revocation_test/certs/make.sh` makes
+  and whose own HTTP server answers their distribution points;
+  `cert_test` crl.rs and chain.rs, CRLs made by
+  `user/cert_test/chain/make.sh`; `schannel_test`, `curl_schannel`): CertCreateCRLContext decodes a DER CRL (v1/v2) into
   CRL_CONTEXT and CRL_INFO in one heap block with a copy of the encoding,
   the entries (serials little-endian), their and the CRL's extensions
   and OID strings; reference-counted, and a context a caller holds holds
@@ -5270,32 +5278,57 @@ definition for both layouts, "Plan: WOW64").
   CertDeleteCRLFromStore. CertFindCertificateInCRL,
   CertVerifyCRLRevocation, CertVerifyCRLTimeValidity. **The revocation
   decision** (`check`, shared by the chain engine and
-  CertVerifyRevocation's default provider) is **offline only**: the
-  issuer's CRLs in the stores given whose signature verifies with the
-  issuer's key (which must allow cRLSign), current at the present time
-  (not the chain's pTime, as documented), and whose scope covers the
-  certificate (RFC 5280: a delta CRL, an issuing distribution point for
-  other kinds of certificate, some reasons only or an indirect CRL is not
-  used, recorded; the distribution point's name is not compared). Listed:
-  revoked (the entry's reason code). A current CRL that does not list it:
-  good. Only out-of-date ones: offline. None: offline (not fetched,
-  recorded `crypt32.dll!revocation: CRL not fetched (offline only)`).
-  Only a certificate that names a CRL distribution point is checked by
-  CRL: one naming only an OCSP responder is offline (recorded), one
-  naming neither has no check (CRYPT_E_NO_REVOCATION_CHECK) whatever
-  the stores hold, as Windows' default provider answers even with the
-  issuer's CRL in hCrlStore (Wine's tests, testVerifyRevocation).
-  Nothing is fetched (no cryptnet, no OCSP):
-  CRLs come from gala's CA store (`gala\ca`), the caller's stores and
-  hAdditionalStore; fetching from the distribution point over winhttp is
-  the next step (ROADMAP TLS). CertVerifyRevocation: the issuer is
+  CertVerifyRevocation's default provider): the issuer's CRLs whose
+  signature verifies with the issuer's key (which must allow cRLSign),
+  current at the present time (not the chain's pTime, as documented),
+  and whose scope covers the certificate (RFC 5280: a delta CRL, an
+  issuing distribution point for other kinds of certificate, some
+  reasons only or an indirect CRL is not used, recorded; the
+  distribution point's name is not compared). They are looked for where
+  Windows looks (measured, `user/revocation_test`): the stores given
+  (gala's CA store `gala\ca`, the caller's stores, hAdditionalStore),
+  then the CRLs fetched earlier in this process, then a fetch from the
+  distribution points the certificate names. Listed: revoked (the
+  entry's reason code) -- whether or not the certificate names a
+  distribution point, because a point says where a CRL is published, not
+  whether one at hand decides. A current CRL that does not list it:
+  good. Only out-of-date ones: offline. None, and the certificate names
+  a distribution point, or only an OCSP responder (which is not asked,
+  recorded): offline. None, and it names neither: no check
+  (CRYPT_E_NO_REVOCATION_CHECK). Every outcome is recorded, with the URL
+  where there is one, so a certificate refused or accepted says in the
+  ledger what decided it (OBSERVABILITY
+  "Missing-features ledger"). **The fetch** (`fetch.rs`): `GET` over winhttp, loaded on
+  first use so crypt32 keeps no import on it, with the User-Agent
+  Windows sends (`Microsoft-CryptoAPI/10.0`, measured); the answer is
+  taken as DER or as PEM `X509 CRL` blocks, at most 4 MiB; each URL is
+  given CERT_CHAIN_PARA's dwUrlRetrievalTimeout, else the engine
+  configuration's, else 15 s (the documented default). Every
+  distributionPoint's fullName URI is asked in the order they are
+  encoded until one answers a CRL the cache takes; an https, ldap or
+  other scheme is not fetched (recorded, and the next URL is asked).
+  What is fetched goes into one memory store per process, and every URL
+  asked for is remembered, so neither a CRL nor a failure is asked for
+  twice; a CRL in that cache decides for every certificate of its
+  issuer, as on Windows. Limits, each named in ROADMAP TLS: the cache
+  goes with the process, where Windows keeps a per-user on-disk one
+  (CryptnetUrlCache) that other processes see; an https or ldap
+  distribution point is not fetched; a cached CRL that has gone out of
+  date is not revalidated (the certificate is offline until the process
+  ends) where Windows asks again with `Cache-Control: no-cache`;
+  pRevocationInfo stays NULL where Windows fills it; OCSP is not asked
+  at all, so a certificate with an OCSP responder and no CRL
+  distribution point is offline. CertVerifyRevocation: the issuer is
   pIssuerCert, the next context with CERT_VERIFY_REV_CHAIN_FLAG, else
   one in the given stores whose key signed it; CRLs from hCrlStore,
   rgCertStore and the CA store; the first context revoked or unchecked
   gives FALSE with its index, the CRYPT_E_* status and the reason (a
   status of another size than 16 or 24 bytes E_INVALIDARG, an encoding
   without X509_ASN_ENCODING CRYPT_E_NO_REVOCATION_DLL, as Wine's tests
-  record), recorded as `crypt32.dll!CertVerifyRevocation: CRYPT_E_...`.
+  record), recorded as `crypt32.dll!CertVerifyRevocation: CRYPT_E_...`;
+  CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION fetches nothing, and a status
+  of 24 bytes gets fHasFreshnessTime and dwFreshnessTime, the age of the
+  CRL that decided.
 - **DPAPI** (`dpapi.rs`; `dpapi_test`): CryptProtectData/
   CryptUnprotectData with a per-machine master key (32 random bytes kept
   in `HKLM\SOFTWARE\gala\DPAPI` MasterKey, made on first use). gala's own
