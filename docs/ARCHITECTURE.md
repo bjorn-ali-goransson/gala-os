@@ -6721,6 +6721,22 @@ and every byte it writes is measured against Windows' writer.
   gala's answers are Windows' own, string for string -- so what the
   reader got wrong was never a value but how long it lived (see **How
   long the strings live**).
+- **A Word package's relationships**: the 590-byte `_rels/.rels` of the
+  same template, which Word reads 90 ms after its content types and
+  which names the main document part, is walked whole in
+  `xmllite_test`'s `relationships` module -- seven nodes with their
+  type, depth, line, position and empty flag, each one's qualified
+  name, namespace and value, and every attribute's name and value,
+  ASCII-checked like the content types'. Those two parts are the whole
+  of what Word's package reader asks of XmlLite before it has a
+  document, and gala answers both exactly as Windows does. Walking
+  nodes and not only elements pins two things the content-types case
+  cannot see: the declaration's qualified name is the only string
+  XmlLite hands out that is **not NUL-terminated** (a space follows
+  its three characters), so a caller has to believe the length it was
+  given; and MoveToElement answers S_FALSE on a node the reader was
+  never moved off, S_OK after a walk of attributes that ended in
+  S_FALSE.
 - **Attributes**: MoveToFirstAttribute, MoveToNextAttribute,
   MoveToAttributeByName (local name and namespace URI; no namespace
   asked for means the attributes in none) and MoveToElement, with the
@@ -6767,6 +6783,7 @@ and every byte it writes is measured against Windows' writer.
   hands out no node made of text that is not well formed. The test
   carries both counts (`Bad::win`) rather than smoothing the
   difference over.
+  A refused read's ledger row says what the document says where it was refused -- up to 48 characters from the character the scan stopped at, line ends written out -- since a program that writes a document with this library and reads it straight back is refused by text of its own making, which nothing else in a run holds.
 - **Limits**, each recorded when a program meets it: ReadValueChunk is
   not implemented, a DTD is never parsed (DtdProcessing
   Parse is taken all the same, and the declaration is still refused as

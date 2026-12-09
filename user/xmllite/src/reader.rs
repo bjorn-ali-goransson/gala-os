@@ -269,6 +269,55 @@ impl Names {
     }
 }
 
+/// How much of the document a refused read quotes.
+const REFUSED_SHOWN: usize = 48;
+
+/// The byte the line and character a refusal names start at, both
+/// counted from 1, or the end of the text.
+fn offset_of(text: &str, line: u32, column: u32) -> usize {
+    let mut at = 0;
+    for _ in 1..line {
+        match text[at..].find('\n') {
+            Some(n) => at += n + 1,
+            None => return text.len(),
+        }
+    }
+    for _ in 1..column {
+        match text[at..].chars().next() {
+            Some(c) => at += c.len_utf8(),
+            None => return text.len(),
+        }
+    }
+    at
+}
+
+/// A refused read's message with what the document says where it was
+/// refused: up to [`REFUSED_SHOWN`] characters from there, line ends
+/// written out, so the row names the markup and not only the rule.
+/// A program that writes a document with this library and reads it
+/// straight back -- which Word does, three times, in its startup -- is
+/// refused by text of its own making, and nothing else in a run holds
+/// that text.
+fn refusal(text: &str, msg: &str, line: u32, column: u32) -> String {
+    let mut s = String::new();
+    if s.try_reserve(msg.len() + REFUSED_SHOWN * 2 + 8).is_err() {
+        return String::new();
+    }
+    s.push_str(msg);
+    s.push_str(" at \"");
+    for c in text[offset_of(text, line, column)..].chars().take(REFUSED_SHOWN) {
+        match c {
+            '\n' => s.push_str("\\n"),
+            '\r' => s.push_str("\\r"),
+            '\t' => s.push_str("\\t"),
+            '"' => s.push_str("\\\""),
+            c => s.push(c),
+        }
+    }
+    s.push('"');
+    s
+}
+
 /// The five strings of a node that has none of its own, which is where
 /// index 0 of the store points: a getter answers with an empty string
 /// and never with a dangling pointer, whatever a program asks of a node
@@ -412,7 +461,8 @@ impl Reader {
             return S_FALSE;
         };
         let hr = error_code(e.reason);
-        record_head("IXmlReader::Read", &e.msg, LEDGER_OTHER, u64::from(e.line));
+        let says = refusal(&self.text, &e.msg, e.line, e.column);
+        record_head("IXmlReader::Read", &says, LEDGER_OTHER, u64::from(e.line));
         self.node = Node { line: e.line, pos: e.column, ..Node::default() };
         self.attr = None;
         self.state = STATE_ERROR;
@@ -452,7 +502,8 @@ impl Reader {
                     // What the document was refused for: a program that
                     // stops on a document gala's reader will not read
                     // leaves this line behind.
-                    record_head("IXmlReader::Read", &e.msg, LEDGER_OTHER, u64::from(e.line));
+                    let says = refusal(&self.text, &e.msg, e.line, e.column);
+                    record_head("IXmlReader::Read", &says, LEDGER_OTHER, u64::from(e.line));
                     // Where the document was refused, as `gala_xml`
                     // counts it, so a caller that asks after a failed
                     // read is told the place and not nothing.

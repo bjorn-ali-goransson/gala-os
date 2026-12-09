@@ -1117,6 +1117,7 @@ fn run() -> Result<u32, u32> {
 
     // The part a Word package is opened through.
     content_types::check(&mut c)?;
+    relationships::check(&mut c)?;
 
     // And how long what it hands back lives.
     lifetime::check(&mut c)?;
@@ -1223,6 +1224,265 @@ mod lifetime {
         let mut n = 0u32;
         call!(reader, GET_ATTRIBUTE_COUNT, fn(*mut u32) -> HResult, &mut n);
         n
+    }
+}
+
+/// A Word package's relationships, the part Word reads straight after
+/// its content types.
+///
+/// `_rels/.rels` names the main document part, and an `office_word`
+/// startup reads it 90 ms after `[Content_Types].xml` -- the two
+/// `SetInput`s, 1312 bytes and 590, are the whole of what the package
+/// reader asks of XmlLite before Word has a document. Every node is
+/// checked against what Windows' own reader answers for these bytes,
+/// because a package part read differently is a template that will not
+/// open and the failure carries no other sign.
+mod relationships {
+    use super::*;
+
+    /// The part as the template carries it: UTF-8, CRLF after the
+    /// declaration, every element on the one line after it.
+    const DOC: &[u8] = b"\
+         <?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+         \r\n\
+         <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+         <Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties\" Target=\"docProps/app.xml\"/>\
+         <Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/>\
+         <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>\
+         </Relationships>";
+
+    /// The namespace every element of the part is in.
+    const NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+
+    /// One node the reader must hand out, in order: its type, depth,
+    /// line, position, whether it is an empty element, its qualified
+    /// name, its namespace and its value. Windows' own answers.
+    struct Node {
+        ty: u32,
+        depth: u32,
+        line: u32,
+        pos: u32,
+        empty: bool,
+        qname: &'static str,
+        ns: &'static str,
+        value: &'static str,
+        attrs: &'static [(&'static str, &'static str)],
+    }
+
+    const WANT: &[Node] = &[
+        Node {
+            ty: NODE_XML_DECLARATION,
+            depth: 0,
+            line: 1,
+            pos: 3,
+            empty: false,
+            qname: "xml",
+            ns: "",
+            value: "",
+            attrs: &[("version", "1.0"), ("encoding", "UTF-8"), ("standalone", "yes")],
+        },
+        Node {
+            ty: NODE_WHITESPACE,
+            depth: 0,
+            line: 1,
+            pos: 56,
+            empty: false,
+            qname: "",
+            ns: "",
+            value: "\n",
+            attrs: &[],
+        },
+        Node {
+            ty: NODE_ELEMENT,
+            depth: 0,
+            line: 2,
+            pos: 2,
+            empty: false,
+            qname: "Relationships",
+            ns: NS,
+            value: "",
+            attrs: &[("xmlns", NS)],
+        },
+        Node {
+            ty: NODE_ELEMENT,
+            depth: 1,
+            line: 2,
+            pos: 86,
+            empty: true,
+            qname: "Relationship",
+            ns: NS,
+            value: "",
+            attrs: &[
+                ("Id", "rId3"),
+                (
+                    "Type",
+                    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties",
+                ),
+                ("Target", "docProps/app.xml"),
+            ],
+        },
+        Node {
+            ty: NODE_ELEMENT,
+            depth: 1,
+            line: 2,
+            pos: 232,
+            empty: true,
+            qname: "Relationship",
+            ns: NS,
+            value: "",
+            attrs: &[
+                ("Id", "rId2"),
+                (
+                    "Type",
+                    "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties",
+                ),
+                ("Target", "docProps/core.xml"),
+            ],
+        },
+        Node {
+            ty: NODE_ELEMENT,
+            depth: 1,
+            line: 2,
+            pos: 377,
+            empty: true,
+            qname: "Relationship",
+            ns: NS,
+            value: "",
+            attrs: &[
+                ("Id", "rId1"),
+                (
+                    "Type",
+                    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
+                ),
+                ("Target", "word/document.xml"),
+            ],
+        },
+        Node {
+            ty: NODE_END_ELEMENT,
+            depth: 1,
+            line: 2,
+            pos: 520,
+            empty: false,
+            qname: "Relationships",
+            ns: NS,
+            value: "",
+            attrs: &[],
+        },
+    ];
+
+    pub fn check(c: &mut Checks) -> Result<(), u32> {
+        c.eq(DOC.len() as u64, 590)?;
+        let mut reader: Obj = null_mut();
+        // SAFETY: out pointers we own, and no malloc of our own.
+        c.hr(unsafe { CreateXmlReader(&IID_IXML_READER, &mut reader, null_mut()) }, S_OK)?;
+        let mut stream = Stream::new(DOC);
+        c.hr(call!(reader, SET_INPUT, fn(Obj) -> HResult, stream.obj()), S_OK)?;
+
+        let mut seen = 0usize;
+        loop {
+            let mut ty = 0u32;
+            let hr = call!(reader, READ, fn(*mut u32) -> HResult, &mut ty);
+            if hr == S_FALSE {
+                break;
+            }
+            c.hr(hr, S_OK)?;
+            if seen >= WANT.len() {
+                c.ok(false, seen as u64)?;
+                break;
+            }
+            let want = &WANT[seen];
+            c.eq(u64::from(ty), u64::from(want.ty))?;
+            c.eq(u64::from(u32_at(reader, GET_DEPTH).1), u64::from(want.depth))?;
+            c.eq(u64::from(u32_at(reader, GET_LINE_NUMBER).1), u64::from(want.line))?;
+            c.eq(u64::from(u32_at(reader, GET_LINE_POSITION).1), u64::from(want.pos))?;
+            c.eq(u64::from(empty_element(reader)), u64::from(want.empty))?;
+
+            let (hr, p, len) = string(reader, GET_QUALIFIED_NAME);
+            c.hr(hr, S_OK)?;
+            // By length and not to a NUL: the declaration's qualified
+            // name is the only string XmlLite hands out that is not
+            // NUL-terminated (measured), a space following its three
+            // characters.
+            named(c, p, len, want.qname)?;
+            let (hr, p, len) = string(reader, GET_NAMESPACE_URI);
+            c.hr(hr, S_OK)?;
+            c.text(p, len, want.ns)?;
+            let (hr, p, len) = string(reader, GET_VALUE);
+            c.hr(hr, S_OK)?;
+            c.text(p, len, want.value)?;
+            c.eq(u64::from(u32_at(reader, GET_ATTRIBUTE_COUNT).1), want.attrs.len() as u64)?;
+
+            // Every attribute, in order, and every one of them ASCII:
+            // Office's name service refuses a part name that is not.
+            let mut n = 0usize;
+            let mut hr = call!(reader, MOVE_TO_FIRST_ATTRIBUTE, fn() -> HResult,);
+            while hr == S_OK {
+                if n >= want.attrs.len() {
+                    c.ok(false, n as u64)?;
+                    break;
+                }
+                let (h, p, len) = string(reader, GET_QUALIFIED_NAME);
+                c.hr(h, S_OK)?;
+                c.text(p, len, want.attrs[n].0)?;
+                let (h, p, len) = string(reader, GET_VALUE);
+                c.hr(h, S_OK)?;
+                c.text(p, len, want.attrs[n].1)?;
+                c.ok(ascii(p), u64::from(len))?;
+                n += 1;
+                hr = call!(reader, MOVE_TO_NEXT_ATTRIBUTE, fn() -> HResult,);
+            }
+            c.hr(hr, S_FALSE)?;
+            c.eq(n as u64, want.attrs.len() as u64)?;
+            // The walk leaves the reader on the last attribute, where
+            // MoveToElement takes it back; a node with none was never
+            // moved off, and answers S_FALSE (measured).
+            let back = if want.attrs.is_empty() { S_FALSE } else { S_OK };
+            c.hr(call!(reader, MOVE_TO_ELEMENT, fn() -> HResult,), back)?;
+            seen += 1;
+        }
+        c.eq(seen as u64, WANT.len() as u64)?;
+        c.eq(u64::from(call!(reader, RELEASE, fn() -> u32,)), 0)
+    }
+
+    /// A string the reader answered, compared over the length it
+    /// answered with and no further.
+    #[track_caller]
+    fn named(c: &mut Checks, p: *const u16, len: u32, want: &str) -> Result<(), u32> {
+        let mut same = len as usize == want.chars().count();
+        if same && !p.is_null() {
+            for (i, ch) in want.encode_utf16().enumerate() {
+                // SAFETY: the reader answered with `len` units here.
+                if unsafe { *p.add(i) } != ch {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        c.ok(same, u64::from(len))
+    }
+
+    /// Whether a NUL-terminated wide string is ASCII throughout.
+    fn ascii(p: *const u16) -> bool {
+        if p.is_null() {
+            return true;
+        }
+        let mut i = 0;
+        loop {
+            // SAFETY: a NUL-terminated string the reader handed out.
+            let c = unsafe { *p.add(i) };
+            if c == 0 {
+                return true;
+            }
+            if c >= 0x80 {
+                return false;
+            }
+            i += 1;
+        }
+    }
+
+    /// IsEmptyElement, as 0 or 1.
+    fn empty_element(reader: Obj) -> u32 {
+        u32::from(call!(reader, IS_EMPTY_ELEMENT, fn() -> i32,) != 0)
     }
 }
 
