@@ -26,6 +26,7 @@ pub mod flags;
 /// processor's floating point with it (kernel/x64jit/tests/sim).
 pub mod fp;
 mod fp80;
+mod fp80t;
 mod sse;
 mod x87;
 

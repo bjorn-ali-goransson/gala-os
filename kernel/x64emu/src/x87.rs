@@ -330,8 +330,17 @@ pub(crate) fn exec<B: Bus>(
             0xfa => unary(&mut x, &mut env, |e, v| e.sqrt(v, e.pc())),
             0xfc => unary(&mut x, &mut env, |e, v| e.rndint(v)),
             0xfd => fscale(&mut x, &mut env),
-            // The transcendentals: not yet.
-            0xf0 | 0xf1 | 0xf2 | 0xf3 | 0xf9 | 0xfb | 0xfe | 0xff => return unimpl(),
+            0xf0 | 0xf1 | 0xf2 | 0xf3 | 0xf9 | 0xfb | 0xfe | 0xff => {
+                match crate::fp80t::exec(&mut x, &mut env, i.modrm) {
+                    // C2: the argument's range; C1 the rounding; C0, C3
+                    // kept.
+                    Some(Some(c2)) => {
+                        cc = Some((x.fsw & (C0 | C3)) | c2 | if env.up { C1 } else { 0 });
+                    }
+                    Some(None) => {}
+                    None => return unimpl(),
+                }
+            }
             _ => return Err(ud()),
         },
         // ---- DA, DB: FCMOVcc, FUCOMPP, FCOMI, integer loads and stores ---

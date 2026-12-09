@@ -1198,8 +1198,20 @@ on x86-64, unchanged.
     stops the pop; FPREM's quotient bits are C0 = Q2, C3 = Q1, C1 = Q0,
     a partial remainder reduces by 2^(32 + (d - 32) mod 32); FSCALE by
     ±0 normalizes a pseudo-denormal.
-  - **Transcendentals** (FSIN, FCOS, FSINCOS, FPTAN, FPATAN, F2XM1,
-    FYL2X, FYL2XP1): not yet, an `Unimplemented` exit.
+  - **Transcendentals** (`fp80t.rs`: FSIN, FCOS, FSINCOS, FPTAN,
+    FPATAN, F2XM1, FYL2X, FYL2XP1): the SDM specifies them to an error
+    under one unit in the last place, not bit for bit. They are worked
+    out in a 128-bit software float (series, exact to about 2^-120) and
+    rounded once, so correctly rounded where the processor is within a
+    unit: the two can differ in the last bit and in C1. FSIN, FCOS,
+    FSINCOS and FPTAN reduce the argument by the processor's 66-bit pi
+    exactly (SDM Vol. 1 8.3.10), so near a multiple of pi they follow
+    the processor, not the true function. The special cases follow the
+    SDM's tables, and the processor where it says "undefined": below
+    2^-32 FSIN and FPTAN return the argument and FCOS 1 (inexact, C1
+    clear, whatever RC), F2XM1 beyond [-1, 1] and FYL2XP1 at x <= -1
+    return x (inexact), FYL2X of a power of two is exact but reported
+    inexact.
   The oracle is `kernel/x64emu/tests/native.rs`'s `x87_matches_the_processor`:
   127 instructions, each run natively on the x86-64 host and
   interpreted from the same FXSAVE image (random and edge operands:

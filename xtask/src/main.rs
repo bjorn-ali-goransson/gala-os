@@ -7012,13 +7012,12 @@ const ARM64_X64_TWINS: &[&str] = &[
 ///
 /// A ratchet: each passes; one that stops passing is a regression. Not
 /// (yet) here, by reason:
-/// - x87 arithmetic, not in the interpreter yet (an unimplemented
-///   instruction, #UD): wow64_crt_test, wow64_ucrt_test, wow64_msxml_test,
-///   wow64_office_api_test, wow64_uisettings_test, wow64_inno.
 /// - past the 120 s run-time budget, 32-bit code being interpreted only
 ///   (about 0.2 M instructions/s under TCG): wow64_cert_test and
 ///   wow64_wintrust_test (certificate and hash work), wow64_schannel_test
-///   and wow64_wininet_test (TLS).
+///   and wow64_wininet_test (TLS), wow64_inno (still in the installer's
+///   32-bit code at the limit); wow64_msxml_test passes in about 116 s,
+///   too near the budget for a ratchet.
 /// - the WOW64 scenarios not named `wow64_*` (hotswap_wow64,
 ///   office_install, win32_misc_test), not tried yet.
 const ARM64_WOW64_TWINS: &[&str] = &[
@@ -7028,6 +7027,7 @@ const ARM64_WOW64_TWINS: &[&str] = &[
     "wow64_seh_test",
     "wow64_seh_crash",
     "wow64_crash",
+    "x87_test",
     "wow64_fs_test",
     "wow64_k32_test",
     "wow64_c_test",
@@ -7054,6 +7054,10 @@ const ARM64_WOW64_TWINS: &[&str] = &[
     "wow64_gdiplus_test",
     "wow64_tray_test",
     "wow64_winhttp_cb_test",
+    "wow64_crt_test",
+    "wow64_ucrt_test",
+    "wow64_office_api_test",
+    "wow64_uisettings_test",
 ];
 
 /// x64 twins with no `arm_x64_interp_<name>`: the interpreter alone is
