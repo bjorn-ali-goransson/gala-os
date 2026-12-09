@@ -17,7 +17,7 @@
 //! method a program wanted next.
 //!
 //! What the four `Analyze*` methods report is measured on Windows 11
-//! 24H2 (dwrite_test step 12):
+//! 24H2 (dwrite_test step 13):
 //!
 //! * Script itemization runs over code points, not units. A run holds
 //!   while characters repeat its script or join (space, digits and
@@ -360,7 +360,7 @@ static ANALYZER: Analyzer = Analyzer(vt(&ANALYZER_VTBL));
 /// the first interface's ten slots: a program that asked for a revision
 /// and called past them would read past this array, which is why
 /// QueryInterface answering those IIDs is only sound while the methods
-/// a caller reaches are these (dwrite_test step 12).
+/// a caller reaches are these (dwrite_test step 13).
 static ANALYZER_VTBL: VTable<10> = VTable([
     analyzer_qi as *const (),
     crate::static_add_ref as *const (),

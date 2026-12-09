@@ -41,8 +41,8 @@ use crate::codepages::{
 };
 use crate::{
     E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, Guid, HResult, IID_IUNKNOWN, LEDGER_REACHED,
-    LEDGER_UNSUPPORTED, Obj, S_OK, VTable, data1, free_box, guid, put, record, record_head, text,
-    try_box,
+    LEDGER_UNSUPPORTED, Obj, S_OK, VTable, data1, free_box, guid, put, record_head, record_kind,
+    text, try_box,
 };
 
 /// `IXmlWriterOutput`, which is in no public header: the writer is what
@@ -371,7 +371,7 @@ extern "system" fn query_interface(this: Obj, iid: *const Guid, out: *mut Obj) -
         put(out, (&raw const o.tear) as Obj);
         return S_OK;
     }
-    record(b"IXmlWriterOutput::QueryInterface(iid)", LEDGER_UNSUPPORTED, data1(&iid));
+    record_kind(b"IXmlWriterOutput::QueryInterface(iid)", LEDGER_UNSUPPORTED, data1(&iid));
     E_NOINTERFACE
 }
 
@@ -438,7 +438,7 @@ fn create(
     if !malloc.is_null() {
         // The allocator a program offers, which gala's own heap stands
         // in for.
-        record(b"CreateXmlWriterOutput(IMalloc)", LEDGER_UNSUPPORTED, 0);
+        record_kind(b"CreateXmlWriterOutput(IMalloc)", LEDGER_UNSUPPORTED, 0);
     }
     if !encoding.known() {
         // Not a refusal -- XmlLite makes an output of an encoding it
@@ -526,7 +526,7 @@ pub fn taken(output: Obj) -> Option<(Obj, Encoding, Says)> {
         // be given up -- Windows' own answer there is no IUnknown (see
         // [`Output`]) -- so the reference stays where it is and the
         // writer goes on to ask this object for a stream.
-        record(b"IXmlWriter::SetOutput(another output)", LEDGER_UNSUPPORTED, 0);
+        record_kind(b"IXmlWriter::SetOutput(another output)", LEDGER_UNSUPPORTED, 0);
         return None;
     }
     let o = obj(outer(q));

@@ -14,6 +14,7 @@
 //! preempted must be an `IrqMutex`. The timer interrupt can then only
 //! preempt code that holds no locks.
 
+pub mod stats;
 #[allow(unsafe_code)]
 mod switch;
 mod table;
@@ -33,6 +34,8 @@ use crate::mm::heap::{AllocError, TryVec, try_box};
 use crate::personality::Personality;
 use crate::sync::IrqMutex;
 use crate::time;
+
+pub use stats::{Hist, ThreadStats, WaitClass};
 
 /// Timer ticks a thread may run before it is preempted.
 const QUANTUM_TICKS: u32 = 10;
@@ -143,6 +146,10 @@ struct Thread {
     /// Nanoseconds it ran on a CPU before its current turn (the task
     /// manager's CPU time: `cpu_time_ns`).
     run_ns: u64,
+    /// Its scheduling distributions (`sched::stats`, the task manager's
+    /// Statistics view): written in place, never allocated after the
+    /// thread is made.
+    stats: stats::Counters,
 }
 
 /// Why a `prepare_wait`/`wait` ended.
@@ -259,8 +266,10 @@ impl Scheduler {
     }
 
     /// CPU `cpu`'s span since its last account, at `now`, goes to the
-    /// thread it ran (its CPU time) and to the CPU's busy or idle time.
-    fn account(&mut self, cpu: usize, now: u64) {
+    /// thread it ran (its CPU time) and to the CPU's busy or idle time;
+    /// the span, which is the turn `cpu`'s current thread has just had
+    /// (its run slice, if it gives the CPU up now).
+    fn account(&mut self, cpu: usize, now: u64) -> u64 {
         let c = &mut self.cpus[cpu];
         let span = now.saturating_sub(c.since);
         c.since = now;
@@ -273,6 +282,7 @@ impl Scheduler {
         if let Some(t) = self.threads.get_mut(cur) {
             t.run_ns += span;
         }
+        span
     }
 
     /// The thread running on this CPU.
@@ -281,7 +291,11 @@ impl Scheduler {
     }
 
     fn make_ready(&mut self, id: ThreadId) {
+        let now = time::raw_monotonic_ns();
         let t = self.thread(id);
+        // The wait it was in (if it was in one) is over and counted, and
+        // its wait for a processor starts here (`stats::Counters`).
+        t.stats.became_ready(now);
         t.state = State::Ready;
         if t.is_idle {
             return;
@@ -355,6 +369,7 @@ fn adopted(name: &'static str, is_idle: bool, affinity: u64) -> Result<Thread, S
         pending_continue: None,
         switches: 0,
         run_ns: 0,
+        stats: stats::Counters::new(),
     })
 }
 
@@ -472,6 +487,7 @@ fn spawn_inner(
         pending_continue: None,
         switches: 0,
         run_ns: 0,
+        stats: stats::Counters::new(),
     };
     let thread = try_box(thread)?;
     let added = {
@@ -765,7 +781,8 @@ fn switch_away(preempt: bool) {
         let s = guard.as_mut().expect("scheduler not initialized");
         let here = me();
         let cur = s.cpus[here].current;
-        s.account(here, time::raw_monotonic_ns());
+        let now = time::raw_monotonic_ns();
+        let slice = s.account(here, now);
         let state = s.thread(cur).state;
         if state == State::Running {
             s.make_ready(cur);
@@ -774,10 +791,20 @@ fn switch_away(preempt: bool) {
             s.thread(cur).preempted_wait = Some(state);
         } else {
             // It blocks (waits, sleeps, ends): the watchdog counts afresh
-            // when it runs again.
+            // when it runs again. What it is blocked on is what the
+            // waiter named (`wait_as`), else what its wait site says
+            // (`stats::WaitClass::of_site`).
             crate::flight::blocked(cur.as_usize());
+            let t = s.thread(cur);
+            let fallback = wait_fallback(&t.state, t.wait_site);
+            t.stats.began_wait(now, fallback);
         }
         let next = s.pick(here).or(s.cpus[here].idle).unwrap_or(cur);
+        if next != cur {
+            // The turn that has just ended is `cur`'s run slice.
+            s.thread(cur).stats.slice.add(slice);
+        }
+        s.thread(next).stats.took_cpu(now);
         s.thread(next).state = State::Running;
         if NO_MIGRATE.load(core::sync::atomic::Ordering::Relaxed) {
             let n = s.thread(next);
@@ -1152,17 +1179,19 @@ pub fn user_wait(id: ThreadId) -> (UserWait, Option<XState>) {
 /// Logs every thread's scheduling state (for hangs; see `nt::thread::dump`).
 pub fn dump() {
     let now = time::ticks();
+    let raw = time::raw_monotonic_ns();
     with(|s| {
         let (live, slots) = (s.threads.len(), s.threads.slots());
         info!("sched: {live} threads (dead ones not reaped yet among them) in {slots} slots");
         for (id, t) in s.threads.iter() {
             info!(
-                "sched: thread {} ({}) {:?}{} affinity {:#x} (now tick {now})",
+                "sched: thread {} ({}) {:?}{} affinity {:#x}{} (now tick {now})",
                 ThreadIdNumber(id),
                 t.name,
                 t.state,
                 WaitSite(&t.state, t.wait_site),
-                t.affinity
+                t.affinity,
+                Waiting(&t.stats, raw)
             );
         }
     });
@@ -1209,6 +1238,38 @@ impl fmt::Display for WaitSite<'_> {
     }
 }
 
+/// ` waiting on <class> for <n> ms, p50/p99 <a>/<b> ms over <n>` for a
+/// thread that is in a wait: what it is blocked on now, how long this
+/// wait has already lasted, and what its waits usually cost -- the state
+/// dump's answer to "is this one stuck, or is this what it always does".
+struct Waiting<'a>(&'a stats::Counters, u64);
+
+impl fmt::Display for Waiting<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ms = |ns: u64| ns / 1_000_000;
+        let c = self.0;
+        if c.blocked_since == 0 {
+            return Ok(());
+        }
+        write!(
+            f,
+            " waiting on {} for {} ms",
+            c.wait.name(),
+            ms(self.1.saturating_sub(c.blocked_since))
+        )?;
+        if c.blocked.count() != 0 {
+            write!(
+                f,
+                ", p50/p99 {}/{} ms over {} waits",
+                ms(c.blocked.quantile(500)),
+                ms(c.blocked.quantile(990)),
+                c.blocked.count()
+            )?;
+        }
+        Ok(())
+    }
+}
+
 fn state_name(state: &State) -> &'static str {
     match state {
         State::Running => "running",
@@ -1245,6 +1306,82 @@ pub fn dump_space_holders(root: u64) -> usize {
         }
     });
     n
+}
+
+/// The class of a wait nobody named: a sleep is a timer, a `join` or an
+/// exit is another thread, and anything else is what the module the wait
+/// was prepared in is about (`stats::WaitClass::of_site`).
+fn wait_fallback(state: &State, site: Option<&'static Location<'static>>) -> WaitClass {
+    match (state, site) {
+        (State::Sleeping { .. }, _) => WaitClass::Timer,
+        (State::Blocked, _) => WaitClass::Process,
+        (_, Some(at)) => WaitClass::of_site(at.file()),
+        _ => WaitClass::Other,
+    }
+}
+
+/// Names what the current thread's next wait is on, for the statistics'
+/// Wait column: the waiter knows the object where the wait site does not
+/// (`nt::wait` serves every kind of object from one place). Taken by the
+/// wait that follows, so a class named and not waited on is dropped by
+/// the next wait rather than kept for it.
+pub fn wait_as(class: WaitClass) {
+    with(|s| {
+        let id = s.current();
+        s.thread(id).stats.next_wait = Some(class);
+    });
+}
+
+/// Every thread's scheduling statistics (`sched::stats`): the task
+/// manager's Statistics view and the state dump read them. `f` is called
+/// under the scheduler's lock, so it must not block or allocate.
+pub fn thread_stats(mut f: impl FnMut(&ThreadStats)) {
+    let now = time::raw_monotonic_ns();
+    with(|s| {
+        for (id, t) in s.threads.iter() {
+            let running = s.cpus.iter().find(|c| c.online && c.current == id);
+            let site = t.wait_site.filter(|_| t.stats.blocked_since != 0);
+            // Which thread idles a processor is the CPU's own record of
+            // it, not its state: an idle thread off its processor for a
+            // moment is still the idle thread.
+            let idle = s.cpus.iter().any(|c| c.idle == Some(id));
+            f(&ThreadStats {
+                id: id.as_usize(),
+                name: t.name,
+                cpu_ns: t.run_ns + running.map_or(0, |c| now.saturating_sub(c.since)),
+                switches: t.switches,
+                idle,
+                state: if idle && running.is_some() { "idle" } else { state_name(&t.state) },
+                wait: t.stats.wait,
+                wait_file: site.map_or("", |at| at.file()),
+                wait_line: site.map_or(0, Location::line),
+                waiting_ns: if t.stats.blocked_since == 0 {
+                    0
+                } else {
+                    now.saturating_sub(t.stats.blocked_since)
+                },
+                latency: t.stats.latency,
+                slice: t.stats.slice,
+                blocked: t.stats.blocked,
+                blocked_by_class: t.stats.blocked_by_class,
+            });
+        }
+    });
+}
+
+/// Thread `id`'s state as SYSTEM_THREAD_INFORMATION's ThreadState
+/// reports it (KTHREAD_STATE: 1 Ready, 2 Running, 4 Terminated, 5
+/// Waiting; 5 for an id that is gone, as a snapshot of a thread that has
+/// just ended shows). Measured on this host's Windows 11: the thread
+/// making the call reads 2 and a thread blocked on an event or in a
+/// sleep reads 5 (ARCHITECTURE "The task manager").
+pub fn nt_thread_state(id: ThreadId) -> u32 {
+    with(|s| match s.threads.get(id).map(|t| t.state) {
+        Some(State::Running) => 2,
+        Some(State::Ready) => 1,
+        Some(State::Dead) => 4,
+        _ => 5,
+    })
 }
 
 /// `(id, name, state)` for every thread, for diagnostics.

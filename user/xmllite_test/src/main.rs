@@ -33,7 +33,15 @@
 //!   meets it answers, how many Reads it takes to get there and that
 //!   the reader is then in the Error read state. The codes are
 //!   Windows', and so are the counts but for the one row that says why
-//!   (`Bad::win`).
+//!   (`Bad::win`);
+//! - where every attribute is -- its own line and the column its own
+//!   name starts at, over a start tag written across four lines -- and
+//!   what GetBaseUri answers (`places`);
+//! - a value read a few UTF-16 units at a time, and how GetValue and
+//!   ReadValueChunk share one value between them (`chunks`);
+//! - what the reader does with a document type declaration, which is
+//!   the one place the two systems part company: each is checked
+//!   against what it then does (`dtd`).
 //!
 //! Prints `xmllite_test: ok (N checks)`, or `xmllite_test: check N got
 //! X (line L)` and exits with N.
@@ -1122,6 +1130,13 @@ fn run() -> Result<u32, u32> {
     // And how long what it hands back lives.
     lifetime::check(&mut c)?;
 
+    // Where every attribute is and what a node's base URI is
+    // (`places`), a value read in chunks (`chunks`), and what a reader
+    // does with a document type declaration (`dtd`): each over a
+    // document and a reader of its own.
+    places::check(&mut c)?;
+    chunks::check(&mut c)?;
+    dtd::check(&mut c)?;
     if c.1 != 0 {
         return Err(c.1);
     }
@@ -1685,6 +1700,370 @@ mod content_types {
         c.eq(u64::from(ends), 1)?;
         c.eq(u64::from(call!(reader, RELEASE, fn() -> u32,)), 0)?;
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------
+// Where an attribute is, and the base URI.
+// ---------------------------------------------------------------------
+
+/// Every attribute has a line and a position of its own, which are not
+/// the element's: a start tag may be written over as many lines as it
+/// has attributes, and the position is the column its *name* starts at.
+/// Measured on Windows over the document below, whose root's tag is
+/// spread over four lines, one of them indented with a tab (which
+/// counts as one character like any other).
+///
+/// The XML declaration's pseudo-attributes have places too, counted in
+/// the declaration's own line: `version` at 7, `encoding` at 21 and
+/// `standalone` at 38 of `<?xml version="1.0" encoding="utf-8"
+/// standalone="yes"?>`.
+///
+/// GetBaseUri is here as well, because it is the other thing a caller
+/// asks about where a node came from: Windows answers S_OK with an
+/// empty string of length 0 for a reader whose input is a stream, which
+/// is the only kind of input either reader is given.
+mod places {
+    use super::*;
+
+    const GET_BASE_URI: usize = 18;
+
+    /// One literal line: a `\` at the end of a Rust string literal eats
+    /// the line end *and* the next line's indentation, which would take
+    /// the very line breaks under test out of the document.
+    const DOC: &[u8] = b"<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?>\n<r xmlns=\"urn:d\"\n   xmlns:a=\"urn:a\"\n   k=\"v\"\n\ta:j=\"w\">text</r>\n";
+
+    /// An attribute and where it is, as the reader answers.
+    struct Place {
+        qname: &'static str,
+        line: u32,
+        pos: u32,
+    }
+
+    /// The declaration's pseudo-attributes, in MoveToNextAttribute's
+    /// order.
+    const DECL: &[Place] = &[
+        Place { qname: "version", line: 1, pos: 7 },
+        Place { qname: "encoding", line: 1, pos: 21 },
+        Place { qname: "standalone", line: 1, pos: 38 },
+    ];
+
+    /// The root's attributes: one per line of its start tag.
+    const ROOT: &[Place] = &[
+        Place { qname: "xmlns", line: 2, pos: 4 },
+        Place { qname: "xmlns:a", line: 3, pos: 4 },
+        Place { qname: "k", line: 4, pos: 4 },
+        Place { qname: "a:j", line: 5, pos: 2 },
+    ];
+
+    /// Where the reader says it is.
+    fn at(c: &mut Checks, reader: Obj, line: u32, pos: u32) -> Result<(), u32> {
+        let (hr, got) = u32_at(reader, GET_LINE_NUMBER);
+        c.hr(hr, S_OK)?;
+        c.eq(u64::from(got), u64::from(line))?;
+        let (hr, got) = u32_at(reader, GET_LINE_POSITION);
+        c.hr(hr, S_OK)?;
+        c.eq(u64::from(got), u64::from(pos))
+    }
+
+    /// GetBaseUri: S_OK, the empty string, length 0.
+    fn no_base_uri(c: &mut Checks, reader: Obj) -> Result<(), u32> {
+        let (hr, p, len) = string(reader, GET_BASE_URI);
+        c.hr(hr, S_OK)?;
+        c.text(p, len, "")
+    }
+
+    /// Walks `want`'s attributes and comes back to the element, which
+    /// is at `line`/`pos` itself.
+    fn attrs(c: &mut Checks, reader: Obj, want: &[Place], line: u32, pos: u32) -> Result<(), u32> {
+        for (i, a) in want.iter().enumerate() {
+            let slot = if i == 0 { MOVE_TO_FIRST_ATTRIBUTE } else { MOVE_TO_NEXT_ATTRIBUTE };
+            c.hr(call!(reader, slot, fn() -> HResult,), S_OK)?;
+            let (hr, p, qlen) = string(reader, GET_QUALIFIED_NAME);
+            c.hr(hr, S_OK)?;
+            c.text(p, qlen, a.qname)?;
+            at(c, reader, a.line, a.pos)?;
+            // A base URI is as empty on an attribute as on the node.
+            no_base_uri(c, reader)?;
+        }
+        c.hr(call!(reader, MOVE_TO_NEXT_ATTRIBUTE, fn() -> HResult,), S_FALSE)?;
+        // Back on the element: its own place again, not the last
+        // attribute's.
+        c.hr(call!(reader, MOVE_TO_ELEMENT, fn() -> HResult,), S_OK)?;
+        at(c, reader, line, pos)
+    }
+
+    pub fn check(c: &mut Checks) -> Result<(), u32> {
+        let mut reader: Obj = null_mut();
+        // SAFETY: a plain call; the IID and the out pointer are ours.
+        c.hr(unsafe { CreateXmlReader(&IID_IXML_READER, &mut reader, null_mut()) }, S_OK)?;
+        // A reader with no input has no base URI either.
+        no_base_uri(c, reader)?;
+        let mut input = Stream::new(DOC);
+        c.hr(call!(reader, SET_INPUT, fn(Obj) -> HResult, input.obj()), S_OK)?;
+
+        // The declaration, and its three pseudo-attributes.
+        let mut ty = 0xdead_beefu32;
+        c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
+        c.eq(u64::from(ty), u64::from(NODE_XML_DECLARATION))?;
+        at(c, reader, 1, 3)?;
+        no_base_uri(c, reader)?;
+        attrs(c, reader, DECL, 1, 3)?;
+
+        // The line end after it, then the root element, whose start tag
+        // is four lines long.
+        c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
+        c.eq(u64::from(ty), u64::from(NODE_WHITESPACE))?;
+        at(c, reader, 1, 56)?;
+        c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
+        c.eq(u64::from(ty), u64::from(NODE_ELEMENT))?;
+        at(c, reader, 2, 2)?;
+        attrs(c, reader, ROOT, 2, 2)?;
+
+        // The text on the last of those lines, and the end tag.
+        c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
+        c.eq(u64::from(ty), u64::from(NODE_TEXT))?;
+        at(c, reader, 5, 10)?;
+        c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
+        c.eq(u64::from(ty), u64::from(NODE_END_ELEMENT))?;
+        at(c, reader, 5, 16)?;
+        c.eq(u64::from(call!(reader, RELEASE, fn() -> u32,)), 0)
+    }
+}
+
+// ---------------------------------------------------------------------
+// ReadValueChunk.
+// ---------------------------------------------------------------------
+
+/// ReadValueChunk: a node's or an attribute's value a few UTF-16 units
+/// at a time. Every answer below is measured on Windows:
+///
+/// - it writes up to the room it is given, says how many units it
+///   wrote, and answers S_FALSE having written nothing once the value
+///   is exhausted -- and for a node with no value at all (an element,
+///   an end tag), a reader with no input, one past the end of its
+///   document and one that refused it;
+/// - room for nothing is S_OK having written nothing, and leaves the
+///   value where it was;
+/// - a surrogate pair is one character and is never split: a call with
+///   room for only its first half writes neither and stops short;
+/// - GetValue answers with what is left of the value from where the
+///   chunks have got to, and hands it out whole: it does not move that
+///   point -- a second GetValue answers the same again -- but every
+///   later ReadValueChunk on that value answers S_FALSE, the two being
+///   alternative ways of reading one value rather than two readers of
+///   it;
+/// - moving to an attribute, back to the element, or on to the next
+///   node starts the value over, so an attribute read in chunks and
+///   moved back to is read again from its start.
+///
+/// A NULL buffer with room asked for is not here: Windows faults on it,
+/// and this program runs on Windows.
+mod chunks {
+    use super::*;
+
+    const READ_VALUE_CHUNK: usize = 17;
+
+    /// The root carries an attribute to read in chunks, then text, then
+    /// an element whose text holds a character outside the BMP (a
+    /// surrogate pair in UTF-16), then an empty element.
+    const DOC: &[u8] = b"<r k=\"attrvalue\">abcdefgh<e>a\xf0\x9f\x98\x80b</e><f/></r>";
+
+    /// The character that document holds outside the BMP, which is two
+    /// UTF-16 units.
+    const PAIR: &str = "\u{1f600}";
+
+    /// One ReadValueChunk, with the room it is given and what it must
+    /// answer: the HRESULT, the count and the units themselves.
+    fn chunk(c: &mut Checks, reader: Obj, room: u32, hr: HResult, want: &str) -> Result<(), u32> {
+        let mut buf = [0xffffu16; 16];
+        let mut got = 0xdead_beefu32;
+        let answer = call!(
+            reader,
+            READ_VALUE_CHUNK,
+            fn(*mut u16, u32, *mut u32) -> HResult,
+            buf.as_mut_ptr(),
+            room,
+            &mut got
+        );
+        c.hr(answer, hr)?;
+        c.eq(u64::from(got), want.encode_utf16().count() as u64)?;
+        let same = (got as usize) <= buf.len()
+            && buf[..got as usize].iter().copied().eq(want.encode_utf16());
+        c.ok(same, u64::from(got))
+    }
+
+    /// GetValue, which answers with what the chunks have left.
+    fn value_is(c: &mut Checks, reader: Obj, want: &str) -> Result<(), u32> {
+        let (hr, p, len) = string(reader, GET_VALUE);
+        c.hr(hr, S_OK)?;
+        c.text(p, len, want)
+    }
+
+    pub fn check(c: &mut Checks) -> Result<(), u32> {
+        let mut reader: Obj = null_mut();
+        // SAFETY: a plain call; the IID and the out pointer are ours.
+        c.hr(unsafe { CreateXmlReader(&IID_IXML_READER, &mut reader, null_mut()) }, S_OK)?;
+        // A reader with no input has no value to read in chunks.
+        chunk(c, reader, 4, S_FALSE, "")?;
+
+        let mut input = Stream::new(DOC);
+        c.hr(call!(reader, SET_INPUT, fn(Obj) -> HResult, input.obj()), S_OK)?;
+        let mut ty = 0xdead_beefu32;
+
+        // The root element: a node with no value of its own.
+        c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
+        c.eq(u64::from(ty), u64::from(NODE_ELEMENT))?;
+        chunk(c, reader, 4, S_FALSE, "")?;
+
+        // Its attribute, four units at a time, then exhausted -- and
+        // GetValue has nothing left to answer with.
+        c.hr(call!(reader, MOVE_TO_FIRST_ATTRIBUTE, fn() -> HResult,), S_OK)?;
+        chunk(c, reader, 4, S_OK, "attr")?;
+        chunk(c, reader, 4, S_OK, "valu")?;
+        chunk(c, reader, 4, S_OK, "e")?;
+        chunk(c, reader, 4, S_FALSE, "")?;
+        value_is(c, reader, "")?;
+        // Moving to it again reads it from the start.
+        c.hr(call!(reader, MOVE_TO_FIRST_ATTRIBUTE, fn() -> HResult,), S_OK)?;
+        chunk(c, reader, 4, S_OK, "attr")?;
+        // And back on the element there is nothing to read again.
+        c.hr(call!(reader, MOVE_TO_ELEMENT, fn() -> HResult,), S_OK)?;
+        chunk(c, reader, 4, S_FALSE, "")?;
+
+        // The text: room for nothing moves nothing, three units at a
+        // time, and GetValue then answers with the rest of it -- twice,
+        // and without moving on -- after which the chunks are done.
+        c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
+        c.eq(u64::from(ty), u64::from(NODE_TEXT))?;
+        chunk(c, reader, 0, S_OK, "")?;
+        chunk(c, reader, 3, S_OK, "abc")?;
+        value_is(c, reader, "defgh")?;
+        value_is(c, reader, "defgh")?;
+        chunk(c, reader, 3, S_FALSE, "")?;
+        value_is(c, reader, "defgh")?;
+
+        // The element whose text holds a surrogate pair: two units of
+        // room write the one unit before it, then the pair whole, then
+        // the one after it.
+        c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
+        c.eq(u64::from(ty), u64::from(NODE_ELEMENT))?;
+        c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
+        c.eq(u64::from(ty), u64::from(NODE_TEXT))?;
+        chunk(c, reader, 2, S_OK, "a")?;
+        chunk(c, reader, 2, S_OK, PAIR)?;
+        chunk(c, reader, 2, S_OK, "b")?;
+        chunk(c, reader, 2, S_FALSE, "")?;
+
+        // To the end of the document, and past it.
+        loop {
+            let hr = call!(reader, READ, fn(*mut u32) -> HResult, &mut ty);
+            if hr != S_OK {
+                c.hr(hr, S_FALSE)?;
+                break;
+            }
+        }
+        chunk(c, reader, 4, S_FALSE, "")?;
+
+        // A document that is not well formed: the reader is in the
+        // Error read state and has no value either.
+        let mut bad = Stream::new(b"<a></b>");
+        c.hr(call!(reader, SET_INPUT, fn(Obj) -> HResult, bad.obj()), S_OK)?;
+        c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
+        c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), WC_E_ELEMENTMATCH)?;
+        let (hr, state) = property(reader, PROP_READ_STATE);
+        c.hr(hr, S_OK)?;
+        c.eq(state as u64, READ_STATE_ERROR as u64)?;
+        chunk(c, reader, 4, S_FALSE, "")?;
+        c.eq(u64::from(call!(reader, RELEASE, fn() -> u32,)), 0)
+    }
+}
+
+// ---------------------------------------------------------------------
+// DtdProcessing.
+// ---------------------------------------------------------------------
+
+/// What a reader does with a document type declaration. DtdProcessing
+/// is Prohibit by default on both systems, and a DOCTYPE is then
+/// WC_E_DTDPROHIBITED (`BADS` has that row).
+///
+/// DtdProcessing_Parse is where the two part company, and the test says
+/// so rather than smoothing it over. Windows takes the property (S_OK)
+/// and then reads the whole declaration: a DocumentType node (type 10),
+/// entities expanded in content, and the attributes an ATTLIST gives
+/// their values, IsDefault true -- all measured. gala's scanner reads
+/// none of it, so gala's reader refuses the property (E_NOTIMPL,
+/// recorded as `xmllite.dll!IXmlReader::SetProperty(DtdProcessing
+/// Parse)`) rather than taking it and going on prohibiting DTDs, which
+/// would be a reader that says it parses them and does not (ROADMAP
+/// OF). Each check below holds on both systems *because* it reads the
+/// property back: a reader that took Parse reports Parse and reads the
+/// declaration, and one that refused it reports Prohibit and refuses
+/// the document.
+mod dtd {
+    use super::*;
+
+    const DTD_PROHIBIT: isize = 0;
+    const DTD_PARSE: isize = 1;
+    const E_INVALIDARG: HResult = 0x8007_0057u32 as HResult;
+    /// XmlNodeType_DocumentType, which only a reader that parses a DTD
+    /// hands out.
+    const NODE_DOCUMENT_TYPE: u32 = 10;
+
+    const DOC: &[u8] = b"<!DOCTYPE r [<!ELEMENT r (#PCDATA)>]>\n<r/>\n";
+
+    pub fn check(c: &mut Checks) -> Result<(), u32> {
+        let mut reader: Obj = null_mut();
+        // SAFETY: a plain call; the IID and the out pointer are ours.
+        c.hr(unsafe { CreateXmlReader(&IID_IXML_READER, &mut reader, null_mut()) }, S_OK)?;
+
+        // The default, set again: taken.
+        c.hr(
+            call!(
+                reader,
+                SET_PROPERTY,
+                fn(u32, isize) -> HResult,
+                PROP_DTD_PROCESSING,
+                DTD_PROHIBIT
+            ),
+            S_OK,
+        )?;
+        // A value that is neither: E_INVALIDARG, and the property is
+        // left as it was (measured).
+        c.hr(
+            call!(reader, SET_PROPERTY, fn(u32, isize) -> HResult, PROP_DTD_PROCESSING, 2),
+            E_INVALIDARG,
+        )?;
+        let (hr, dtd) = property(reader, PROP_DTD_PROCESSING);
+        c.hr(hr, S_OK)?;
+        c.eq(dtd as u64, DTD_PROHIBIT as u64)?;
+
+        // Parse: taken by Windows, refused by gala, and the property
+        // read back says which happened.
+        let asked =
+            call!(reader, SET_PROPERTY, fn(u32, isize) -> HResult, PROP_DTD_PROCESSING, DTD_PARSE);
+        c.ok(asked == S_OK || asked == E_NOTIMPL, asked as u32 as u64)?;
+        let parses = asked == S_OK;
+        let (hr, dtd) = property(reader, PROP_DTD_PROCESSING);
+        c.hr(hr, S_OK)?;
+        c.eq(dtd as u64, if parses { DTD_PARSE as u64 } else { DTD_PROHIBIT as u64 })?;
+
+        // And the document: a DocumentType node for the reader that
+        // took Parse, WC_E_DTDPROHIBITED for the one that did not.
+        let mut input = Stream::new(DOC);
+        c.hr(call!(reader, SET_INPUT, fn(Obj) -> HResult, input.obj()), S_OK)?;
+        let mut ty = 0xdead_beefu32;
+        let hr = call!(reader, READ, fn(*mut u32) -> HResult, &mut ty);
+        if parses {
+            c.hr(hr, S_OK)?;
+            c.eq(u64::from(ty), u64::from(NODE_DOCUMENT_TYPE))?;
+        } else {
+            c.hr(hr, WC_E_DTDPROHIBITED)?;
+            let (hr, state) = property(reader, PROP_READ_STATE);
+            c.hr(hr, S_OK)?;
+            c.eq(state as u64, READ_STATE_ERROR as u64)?;
+        }
+        c.eq(u64::from(call!(reader, RELEASE, fn() -> u32,)), 0)
     }
 }
 

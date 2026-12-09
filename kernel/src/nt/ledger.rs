@@ -468,7 +468,13 @@ pub fn record(service: &'static str, what: &'static str, detail: u64) {
 /// program which stops in the middle of a path leaves the path it took,
 /// and neither is an "answered" row whose detail is zero: that is a call
 /// gala served, and this is the one kind whose own detail decides
-/// whether it is a gap (OBSERVABILITY "Missing-features ledger").
+/// whether it is a gap.
+/// Nor is "looked up": it is one export a program asked GetProcAddress
+/// for, found or not (`<dll>!<export>(looked up by <module>)`), so that a
+/// run lists a program's dynamic imports the way its import table lists
+/// the static ones -- an import table names none of them, and the gap
+/// list and the coverage figures are read off import tables
+/// (OBSERVABILITY "Missing-features ledger").
 pub fn user_what(code: u32) -> &'static str {
     match code {
         1 => "missing export",
@@ -485,6 +491,10 @@ pub fn user_what(code: u32) -> &'static str {
         // thread holding it, or re-entered it (`user/gala_lock`). It is
         // what a DLL writes down instead of spinning silently.
         10 => "waited",
+        // One run-time lookup, which is not a gap either: a found export
+        // as much as an absent one, because the row exists to list what
+        // a program asks for and not what gala lacks.
+        12 => "looked up",
         // An exception a program's own handler took: the row names where
         // it was raised and what was thrown, and its detail is the
         // exception code. Like "reached" it is not a gap -- nothing in
@@ -494,7 +504,7 @@ pub fn user_what(code: u32) -> &'static str {
         // row is written per report, and the reports are the first of a
         // kind and then each tenfold (ntdll's `handled` module,
         // OBSERVABILITY "Handled exceptions").
-        12 => "handled",
+        13 => "handled",
         // A call gala answered, with the HRESULT as its detail (0 for
         // success): what a DLL records where a working call would
         // otherwise leave nothing behind, so that a program stopping in
@@ -505,7 +515,7 @@ pub fn user_what(code: u32) -> &'static str {
         // when its detail is a failing status, which is what lets a
         // triage rank the gaps and not the successes (`is_gap` in
         // `xtask/src/triage.rs`).
-        13 => "answered",
+        14 => "answered",
         // 5 and anything else: a gap a DLL reports without a kind of its
         // own (gala's DLLs pass 5).
         _ => "other",

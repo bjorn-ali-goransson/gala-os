@@ -9,6 +9,7 @@ use super::platform;
 use alloc::vec::Vec;
 
 use super::object::{EventType, ObjectBody, ObjectRef};
+use super::platform::WaitClass;
 use super::platform::{ThreadId, WakeReason};
 use super::status::NtStatus;
 use crate::mm::heap::{KArc, TryVec};
@@ -362,6 +363,34 @@ pub fn with_dispatcher_lock<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// What a wait on `objects` is about, for the statistics' Wait column
+/// (`sched::stats::WaitClass`): the object the wait names, since one
+/// place here serves every kind of them and the wait site cannot tell
+/// them apart. A wait on several takes the first object's class, which
+/// is what a program waiting on a set is waiting for first.
+fn class_of(objects: &[ObjectRef]) -> WaitClass {
+    let Some(first) = objects.first() else { return WaitClass::Timer };
+    match &first.body {
+        ObjectBody::Pipe(_) | ObjectBody::NamedPipeDevice => WaitClass::Pipe,
+        ObjectBody::Socket(_) | ObjectBody::AfdDevice => WaitClass::Socket,
+        ObjectBody::File(_)
+        | ObjectBody::Volume
+        | ObjectBody::VolumeFile(_)
+        | ObjectBody::Disk(_)
+        | ObjectBody::DiskDevice(_) => WaitClass::Disk,
+        ObjectBody::KeyedEvent(_) => WaitClass::Lock,
+        ObjectBody::Timer(_) => WaitClass::Timer,
+        ObjectBody::Process(_) | ObjectBody::Thread(_) => WaitClass::Process,
+        ObjectBody::Desktop(_) | ObjectBody::WindowStation(_) => WaitClass::Input,
+        ObjectBody::Event(_)
+        | ObjectBody::Mutant(_)
+        | ObjectBody::Semaphore(_)
+        | ObjectBody::IoCompletion(_)
+        | ObjectBody::Job(_) => WaitClass::Event,
+        _ => WaitClass::Other,
+    }
+}
+
 /// `wait_for`; an alertable wait also ends, with STATUS_USER_APC, when the
 /// thread has a user APC to run.
 pub fn wait_for_alertable(
@@ -372,6 +401,7 @@ pub fn wait_for_alertable(
 ) -> NtStatus {
     debug_assert!(!wait_all || !has_duplicates(objects), "WaitAll with an object twice");
     let me = platform::current();
+    platform::wait_as(class_of(objects));
     let mut timed_out = false;
     // The object whose signal satisfied the last sleep (`unregister`).
     let mut satisfied: Option<usize> = None;
@@ -462,6 +492,7 @@ fn unregister(objects: &[ObjectRef], me: ThreadId) -> Option<usize> {
 /// it slept (garbage collectors and Go's preemption do that) woke early
 /// (smprace_test).
 pub fn delay(timeout: Timeout, alertable: bool) -> NtStatus {
+    platform::wait_as(WaitClass::Timer);
     let apc = || alertable && super::thread::has_user_apc();
     if timeout == Timeout::Poll {
         let guard = DISPATCHER.lock();

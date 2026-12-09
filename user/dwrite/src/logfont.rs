@@ -7,7 +7,7 @@
 //! first window.
 //!
 //! The LOGFONT is of a font and not of a size (measured on the pinned
-//! Windows, `dwrite_test` step 13): the height, the width, the
+//! Windows, `dwrite_test` step 14): the height, the width, the
 //! escapement and the orientation are all zero, because a DirectWrite
 //! font has no size of its own -- the em size belongs to the text
 //! format, and a program that wants one fills the height in itself.

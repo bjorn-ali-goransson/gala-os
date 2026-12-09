@@ -152,7 +152,7 @@ const LEDGER_REACHED: u32 = 9;
 /// told from `other`, which is a gap whatever its detail, so that a
 /// call that worked is not ranked among the gaps (`user_what` in
 /// `kernel/src/nt/ledger.rs`).
-const LEDGER_ANSWERED: u32 = 13;
+const LEDGER_ANSWERED: u32 = 14;
 
 /// This DLL's name as the ledger spells it: the prefix of every row
 /// it writes and of every name a trace reports (`trace_common.rs`).

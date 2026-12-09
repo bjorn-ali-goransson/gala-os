@@ -69,7 +69,7 @@ use crate::{
     E_ACCESSDENIED, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, Guid, HResult,
     IID_ISEQUENTIAL_STREAM, IID_ISTREAM, IID_IUNKNOWN, LEDGER_OTHER, LEDGER_REACHED,
     LEDGER_UNSUPPORTED, Obj, S_OK, VTable, add_ref_of, data1, free_box, guid, not_implemented, put,
-    record, record_head, release_of, text, try_box,
+    record_head, record_kind, release_of, text, try_box,
 };
 
 /// `IXmlWriter` (xmllite.idl).
@@ -234,7 +234,7 @@ fn stream_of(output: Obj) -> Result<(Obj, bool), HResult> {
     // Neither a stream nor the stream inside an output: there is
     // nowhere for the document to go. Every write answers
     // E_UNEXPECTED, and Flush answers S_OK (measured).
-    record(b"IXmlWriter::SetOutput(not a stream)", LEDGER_UNSUPPORTED, 0);
+    record_kind(b"IXmlWriter::SetOutput(not a stream)", LEDGER_UNSUPPORTED, 0);
     Err(E_NOINTERFACE)
 }
 
@@ -741,7 +741,7 @@ impl Writer {
         let Ok(text) = core::str::from_utf8(&buf) else {
             // Nothing the writer emits is anything but UTF-8, so this
             // is the writer being wrong and not the document.
-            record(b"IXmlWriter::Flush(buffer is not UTF-8)", LEDGER_OTHER, 0);
+            record_kind(b"IXmlWriter::Flush(buffer is not UTF-8)", LEDGER_OTHER, 0);
             return E_UNEXPECTED;
         };
         for c in text.chars() {
@@ -792,13 +792,13 @@ impl Writer {
         let handed = self.kept.len() as u64;
         self.kept.clear();
         if hr < 0 {
-            record(b"IXmlWriter::Flush(stream write)", LEDGER_OTHER, hr as u32 as u64);
+            record_kind(b"IXmlWriter::Flush(stream write)", LEDGER_OTHER, hr as u32 as u64);
             return hr;
         }
         // Not a gap: what a program actually got out of the writer, so a
         // run that ends elsewhere still says a document was written and
         // how long it was.
-        record(b"IXmlWriter hands its bytes over", LEDGER_REACHED, handed);
+        record_kind(b"IXmlWriter hands its bytes over", LEDGER_REACHED, handed);
         if self.committable {
             // SAFETY: slot 8 is IStream::Commit, which the output
             // answered QueryInterface for.
@@ -1309,7 +1309,7 @@ impl Writer {
                 if system.is_none() {
                     // A public identifier comes with a system one in
                     // every document this was measured against.
-                    record(b"IXmlWriter::WriteDocType(public, no system)", LEDGER_OTHER, 0);
+                    record_kind(b"IXmlWriter::WriteDocType(public, no system)", LEDGER_OTHER, 0);
                 }
                 self.emit(b" PUBLIC \"");
                 self.emit(public.as_bytes());
@@ -1511,14 +1511,14 @@ pub extern "system" fn CreateXmlWriter(riid: *const Guid, out: *mut Obj, malloc:
     // SAFETY: the caller's IID.
     let iid = unsafe { *riid };
     if iid != IID_IXML_WRITER && iid != IID_IUNKNOWN {
-        record(b"CreateXmlWriter(iid)", LEDGER_UNSUPPORTED, data1(&iid));
+        record_kind(b"CreateXmlWriter(iid)", LEDGER_UNSUPPORTED, data1(&iid));
         return E_NOINTERFACE;
     }
     if !malloc.is_null() {
         // A caller's IMalloc: the writer allocates from gala's heap
         // instead, which the ledger says rather than leaving it to be
         // guessed at.
-        record(b"CreateXmlWriter(IMalloc)", LEDGER_UNSUPPORTED, 0);
+        record_kind(b"CreateXmlWriter(IMalloc)", LEDGER_UNSUPPORTED, 0);
     }
     match try_box(Writer::new()) {
         Some(p) => {
@@ -1526,7 +1526,7 @@ pub extern "system" fn CreateXmlWriter(riid: *const Guid, out: *mut Obj, malloc:
             // Not a gap: a writer was made. Without this row a run says
             // nothing about a program that asked for one and then wrote
             // nothing, which is the shape a failure here takes.
-            record(b"CreateXmlWriter", LEDGER_REACHED, 0);
+            record_kind(b"CreateXmlWriter", LEDGER_REACHED, 0);
             S_OK
         }
         None => E_OUTOFMEMORY,
@@ -1541,7 +1541,7 @@ extern "system" fn query_interface(this: Obj, riid: *const Guid, out: *mut Obj) 
     // SAFETY: the caller's IID.
     let iid = unsafe { *riid };
     if iid != IID_IXML_WRITER && iid != IID_IUNKNOWN {
-        record(b"IXmlWriter::QueryInterface(iid)", LEDGER_UNSUPPORTED, data1(&iid));
+        record_kind(b"IXmlWriter::QueryInterface(iid)", LEDGER_UNSUPPORTED, data1(&iid));
         return E_NOINTERFACE;
     }
     add_ref(this);
@@ -1648,7 +1648,11 @@ extern "system" fn set_property(this: Obj, property: u32, value: isize) -> HResu
             let old = core::mem::replace(&mut w.props[PROP_MULTI_LANGUAGE], value);
             release_of(old as Obj);
             if value != 0 {
-                record(b"IXmlWriter::SetProperty(MultiLanguage)", LEDGER_UNSUPPORTED, value as u64);
+                record_kind(
+                    b"IXmlWriter::SetProperty(MultiLanguage)",
+                    LEDGER_UNSUPPORTED,
+                    value as u64,
+                );
             }
             return S_OK;
         }
@@ -1658,7 +1662,7 @@ extern "system" fn set_property(this: Obj, property: u32, value: isize) -> HResu
             return E_INVALIDARG;
         }
         PROP_UNDOCUMENTED if value != 0 => {
-            record(b"IXmlWriter::SetProperty(5)", LEDGER_UNSUPPORTED, value as u64);
+            record_kind(b"IXmlWriter::SetProperty(5)", LEDGER_UNSUPPORTED, value as u64);
         }
         _ => {}
     }

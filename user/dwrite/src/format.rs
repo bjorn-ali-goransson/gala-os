@@ -14,7 +14,7 @@
 //! name, a weight outside 1..=999, a style or stretch past its
 //! enumeration, a size that is not a positive number, and a locale name
 //! that is not BCP-47's shape (measured on the pinned Windows,
-//! `dwrite_test` step 13).
+//! `dwrite_test` step 14).
 //!
 //! Each format is a counted object of its own, as a program holds it
 //! past the call that made it and sets the paragraph's values on it
@@ -417,7 +417,7 @@ pub(crate) fn drop_held(o: *const c_void) {
 /// The object a method here answers for. A format and a layout answer
 /// for themselves; a layout's view of IDWriteTextFormat1 answers for
 /// the layout it stands in front of, which is what makes the view a
-/// view and not a copy (measured, `dwrite_test` step 15).
+/// view and not a copy (measured, `dwrite_test` step 16).
 pub(crate) fn target(this: *const c_void) -> *const c_void {
     match crate::layout::view_owner(this) {
         Some(owner) => owner,
@@ -897,7 +897,7 @@ pub(crate) extern "system" fn format1_SetFontFallback(
     S_OK
 }
 
-/// A divergence, measured and not asserted (`dwrite_test` step 15):
+/// A divergence, measured and not asserted (`dwrite_test` step 16):
 /// real DirectWrite faults on a NULL slot where this answers E_POINTER,
 /// as the getters here do.
 pub(crate) extern "system" fn format1_GetFontFallback(

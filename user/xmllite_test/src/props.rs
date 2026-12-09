@@ -15,7 +15,9 @@
 //!   somewhere to put it is E_INVALIDARG without);
 //! - what each one takes: a conformance level and a DTD setting are
 //!   refused with E_INVALIDARG outside their enumerations and the old
-//!   value stays, ReadState is read-only (E_ACCESSDENIED), and the two
+//!   value stays, DtdProcessing Parse is refused inside its own
+//!   enumeration (E_NOTIMPL, recorded) because no declaration is
+//!   parsed, ReadState is read-only (E_ACCESSDENIED), and the two
 //!   limits take any value and read back as set;
 //! - the two properties that are objects: the reader AddRefs what it is
 //!   given and never asks it for an interface, GetProperty hands the
@@ -292,10 +294,18 @@ fn taken(c: &mut Checks) -> Result<(), u32> {
         get(c, r, PROP_CONFORMANCE_LEVEL, LEVEL_DOCUMENT)?;
     }
     // DtdProcessing has two values and no more.
-    c.hr(set(r, PROP_DTD_PROCESSING, DTD_PARSE), S_OK)?;
-    get(c, r, PROP_DTD_PROCESSING, DTD_PARSE)?;
+    // Parse is refused and recorded rather than taken: gala's scanner
+    // reads no document type declaration, and a reader that took the
+    // value would be telling the program it parses one. Windows takes
+    // it and prohibits the DTD at the read instead, which `dtd` in
+    // main.rs measures; the divergence is the ledger's row
+    // (`IXmlReader::SetProperty(DtdProcessing Parse)`, ARCHITECTURE
+    // "xmllite"). The property is left as it was, so it still reads
+    // Prohibit.
+    c.hr(set(r, PROP_DTD_PROCESSING, DTD_PARSE), E_NOTIMPL)?;
+    get(c, r, PROP_DTD_PROCESSING, DTD_PROHIBIT)?;
     c.hr(set(r, PROP_DTD_PROCESSING, 2), E_INVALIDARG)?;
-    get(c, r, PROP_DTD_PROCESSING, DTD_PARSE)?;
+    get(c, r, PROP_DTD_PROCESSING, DTD_PROHIBIT)?;
     c.hr(set(r, PROP_DTD_PROCESSING, DTD_PROHIBIT), S_OK)?;
     // RandomAccess takes either way round.
     for v in [1, 0] {

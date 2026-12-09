@@ -140,6 +140,14 @@ pub struct Attr {
     /// The name as written (with its prefix).
     pub qname: String,
     pub value: String,
+    /// The line its name is on, counted from 1. An attribute has a
+    /// place of its own, which is not the element's: a start tag may be
+    /// written over as many lines as it has attributes, and XmlLite's
+    /// reader reports each attribute's own (`user/xmllite_test`).
+    pub line: u32,
+    /// The character its name starts at within that line, counted from
+    /// 1 (as [`Scan::line_position`] counts).
+    pub pos: u32,
 }
 
 /// A piece of an element's content (or of the document outside the
@@ -342,6 +350,15 @@ impl<'t> Parser<'t> {
         Error { line, column, msg: msg.into(), reason: Reason::Syntax }
     }
 
+    /// Where reading has got to: the line and the character within it,
+    /// both counted from 1, as [`Scan::line_position`] counts them.
+    /// What a node's and an attribute's place are reported as.
+    fn line_position(&self) -> (u32, u32) {
+        let end = self.pos.min(self.text.len());
+        let chars = self.text.get(self.line_start..end).map_or(0, |s| s.chars().count());
+        (self.line, chars as u32 + 1)
+    }
+
     fn starts(&self, p: &str) -> bool {
         self.s[self.pos..].starts_with(p.as_bytes())
     }
@@ -456,7 +473,7 @@ impl<'t> Parser<'t> {
             if self.starts("<!--") {
                 out.push(Content::Comment(self.comment()?));
             } else if self.starts("<?") {
-                let (target, data) = self.pi()?;
+                let (target, data, _, _) = self.pi()?;
                 out.push(Content::Pi { target, data });
             } else if self.starts("<!DOCTYPE") {
                 return self
@@ -474,24 +491,37 @@ impl<'t> Parser<'t> {
     }
 
     /// A processing instruction's target and data (at `<?`), its
-    /// leading white space dropped.
-    fn pi(&mut self) -> Result<(String, String), Error> {
+    /// leading white space dropped, and where that data starts (the
+    /// line and the character within it). A reader positions the XML
+    /// declaration's pseudo-attributes from there, since they are
+    /// written in the data and not read by the scan.
+    fn pi(&mut self) -> Result<(String, String, u32, u32), Error> {
         self.advance(2);
         let target = self.name()?;
+        let (mut line, mut pos) = self.line_position();
         let body = self.skip_past("?>", "a processing instruction", Reason::Pi)?;
         if !body.is_empty() && !body.starts_with([' ', '\t', '\n']) {
             return self
                 .err_for(Reason::Pi, alloc::format!("white space expected after <?{target}"));
         }
         let data = body.trim_start_matches([' ', '\t', '\n']);
-        Ok((target.into(), data.into()))
+        // Past the white space the data was found behind.
+        for c in body[..body.len() - data.len()].chars() {
+            if c == '\n' {
+                line += 1;
+                pos = 1;
+            } else {
+                pos += 1;
+            }
+        }
+        Ok((target.into(), data.into(), line, pos))
     }
 
     fn document(mut self) -> Result<Document, Error> {
         let mut prolog = Vec::new();
         // The XML declaration may only come first.
         if self.starts("<?xml") && !self.starts("<?xml-") {
-            let (target, data) = self.pi()?;
+            let (target, data, _, _) = self.pi()?;
             prolog.push(Content::Pi { target, data });
         }
         self.misc(&mut prolog)?;
@@ -599,7 +629,7 @@ impl<'t> Parser<'t> {
                     None => return self.err("CDATA outside the root"),
                 }
             } else if self.starts("<?") {
-                let (target, data) = self.pi()?;
+                let (target, data, _, _) = self.pi()?;
                 if target.eq_ignore_ascii_case("xml") {
                     return self.err_for(Reason::XmlDecl, "an XML declaration not at the start");
                 }
@@ -646,7 +676,9 @@ impl<'t> Parser<'t> {
         let line = self.line;
         self.advance(1);
         let qname = self.name()?;
-        let mut raw: Vec<(&'t str, String, u32)> = Vec::new();
+        // Each attribute as written: its name, its value, and the line
+        // and column its name starts at (which a reader reports).
+        let mut raw: Vec<(&'t str, String, u32, u32)> = Vec::new();
         let empty = loop {
             let had_space = self.pos < self.s.len() && self.s[self.pos].is_ascii_whitespace();
             self.skip_space();
@@ -670,7 +702,7 @@ impl<'t> Parser<'t> {
                     alloc::format!("white space expected in <{qname}>"),
                 );
             }
-            let aline = self.line;
+            let (aline, apos) = self.line_position();
             let an = self.name()?;
             self.skip_space();
             if !self.starts("=") {
@@ -703,17 +735,17 @@ impl<'t> Parser<'t> {
                 .chars()
                 .map(|c| if matches!(c, '\t' | '\n' | '\r') { ' ' } else { c })
                 .collect();
-            if raw.iter().any(|(n, _, _)| *n == an) {
+            if raw.iter().any(|(n, _, _, _)| *n == an) {
                 return Err(self.error_for(
                     aline,
                     Reason::UniqueAttribute,
                     alloc::format!("attribute {an} given twice in <{qname}>"),
                 ));
             }
-            raw.push((an, value, aline));
+            raw.push((an, value, aline, apos));
         };
         let mut bindings = Vec::new();
-        for (n, v, _) in &raw {
+        for (n, v, _, _) in &raw {
             if *n == "xmlns" {
                 bindings.push((String::new(), v.clone()));
             } else if let Some(p) = n.strip_prefix("xmlns:") {
@@ -734,7 +766,7 @@ impl<'t> Parser<'t> {
         let (prefix, local) = split(qname);
         let ns = self.resolve(stack, &bindings, prefix, line)?;
         let mut attrs = Vec::new();
-        for (n, value, aline) in raw {
+        for (n, value, aline, apos) in raw {
             if n == "xmlns" || n.starts_with("xmlns:") {
                 let local = n.strip_prefix("xmlns:").unwrap_or(n);
                 attrs.push(Attr {
@@ -742,6 +774,8 @@ impl<'t> Parser<'t> {
                     name: local.into(),
                     qname: n.into(),
                     value,
+                    line: aline,
+                    pos: apos,
                 });
                 continue;
             }
@@ -759,7 +793,14 @@ impl<'t> Parser<'t> {
                     alloc::format!("attribute {{{ans}}}{l} given twice in <{qname}>"),
                 ));
             }
-            attrs.push(Attr { ns: ans, name: l.into(), qname: n.into(), value });
+            attrs.push(Attr {
+                ns: ans,
+                name: l.into(),
+                qname: n.into(),
+                value,
+                line: aline,
+                pos: apos,
+            });
         }
         let el = Element {
             ns,
@@ -806,10 +847,17 @@ pub enum Event {
     CData(String),
     Comment(String),
     /// A processing instruction (the XML declaration is one, target
-    /// `xml`): its target and its data, leading white space dropped.
+    /// `xml`): its target and its data, leading white space dropped,
+    /// and where that data starts -- the line and the character within
+    /// it, both counted from 1. A reader needs the data's own place to
+    /// give the XML declaration's pseudo-attributes (`version`,
+    /// `encoding`, `standalone`) theirs, since they are written in the
+    /// data and the scan does not read them.
     Pi {
         target: String,
         data: String,
+        data_line: u32,
+        data_pos: u32,
     },
     /// Past the root element, nothing left: every later call gives this
     /// again.
@@ -1004,11 +1052,11 @@ impl Scan {
                 return Ok(Event::Comment(p.comment()?));
             }
             if p.starts("<?") {
-                let (target, data) = p.pi()?;
+                let (target, data, data_line, data_pos) = p.pi()?;
                 if target.eq_ignore_ascii_case("xml") && !at_start {
                     return p.err_for(Reason::XmlDecl, "an XML declaration not at the start");
                 }
-                return Ok(Event::Pi { target, data });
+                return Ok(Event::Pi { target, data, data_line, data_pos });
             }
             if p.starts("<!DOCTYPE") {
                 return p
@@ -1080,11 +1128,11 @@ impl Scan {
             return Ok(Event::CData(data.into()));
         }
         if p.starts("<?") {
-            let (target, data) = p.pi()?;
+            let (target, data, data_line, data_pos) = p.pi()?;
             if target.eq_ignore_ascii_case("xml") {
                 return p.err_for(Reason::XmlDecl, "an XML declaration not at the start");
             }
-            return Ok(Event::Pi { target, data });
+            return Ok(Event::Pi { target, data, data_line, data_pos });
         }
         if p.starts("<!") {
             return p.err("markup declarations are not allowed");
@@ -1409,6 +1457,48 @@ mod tests {
         assert_eq!(scan.next_event(text), Ok(Event::EndElement));
     }
 
+    /// Every attribute has a place of its own, which is not its
+    /// element's: a start tag written over several lines gives each
+    /// attribute the line and the column its own name starts at, which
+    /// is what XmlLite's reader reports (`user/xmllite_test` measures
+    /// it on Windows). A tab counts as one character, as every other
+    /// character does.
+    #[test]
+    fn every_attribute_has_its_own_place() {
+        let text = "<r a='1' b='2'
+   c='3'
+	d='4'/>";
+        let mut scan = Scan::new();
+        let Ok(Event::StartElement { attrs, .. }) = scan.next_event(text) else {
+            panic!("a start tag");
+        };
+        let places: Vec<(u32, u32)> = attrs.iter().map(|a| (a.line, a.pos)).collect();
+        assert_eq!(places, vec![(1, 4), (1, 10), (2, 4), (3, 2)]);
+    }
+
+    /// A processing instruction's data says where it starts, which is
+    /// what positions the XML declaration's pseudo-attributes.
+    #[test]
+    fn a_pi_says_where_its_data_starts() {
+        let text = "<?xml  version='1.0'?><r><?p
+  d?></r>";
+        let mut scan = Scan::new();
+        assert_eq!(
+            scan.next_event(text),
+            Ok(Event::Pi {
+                target: "xml".into(),
+                data: "version='1.0'".into(),
+                data_line: 1,
+                data_pos: 8,
+            })
+        );
+        assert!(matches!(scan.next_event(text), Ok(Event::StartElement { .. })));
+        assert_eq!(
+            scan.next_event(text),
+            Ok(Event::Pi { target: "p".into(), data: "d".into(), data_line: 2, data_pos: 3 })
+        );
+    }
+
     /// Every node of a document, in order, as a scan hands them out.
     #[test]
     fn scan_events_in_order() {
@@ -1427,7 +1517,12 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                Event::Pi { target: "xml".into(), data: "version='1.0'".into() },
+                Event::Pi {
+                    target: "xml".into(),
+                    data: "version='1.0'".into(),
+                    data_line: 1,
+                    data_pos: 7,
+                },
                 Event::Comment("before".into()),
                 // The line end between the comment and the root: white
                 // space outside the root is a node like any other.
@@ -1442,12 +1537,16 @@ mod tests {
                             name: "xmlns".into(),
                             qname: "xmlns".into(),
                             value: "u".into(),
+                            line: 2,
+                            pos: 4,
                         },
                         Attr {
                             ns: String::new(),
                             name: "a".into(),
                             qname: "a".into(),
                             value: "1".into(),
+                            line: 2,
+                            pos: 14,
                         },
                     ],
                     line: 2,
@@ -1463,7 +1562,7 @@ mod tests {
                 Event::EndElement,
                 Event::Text("hi".into()),
                 Event::CData("<raw>".into()),
-                Event::Pi { target: "p".into(), data: "d".into() },
+                Event::Pi { target: "p".into(), data: "d".into(), data_line: 2, data_pos: 47 },
                 Event::EndElement,
                 Event::End,
             ]

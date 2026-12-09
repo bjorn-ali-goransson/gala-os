@@ -28,6 +28,20 @@
 //! - **Details**: every process in one flat list with the full columns
 //!   (CPU time, commit size, threads, handles or fds, platform with the
 //!   distribution, command line), sortable and searchable too.
+//! - **Statistics**: the busiest threads of both personalities over a
+//!   chosen window (1, 10 or 60 s) with their CPU share, context
+//!   switches a second and the p50/p95/p99 of how long they wait for a
+//!   processor, how long they keep one and how long they stay blocked;
+//!   what each is waiting on now and where in the kernel it is waiting;
+//!   and under the list the window's blocked time split by what was
+//!   waited on, which is what makes a hang legible. The percentiles come
+//!   from the kernel's cumulative histograms differenced over the
+//!   window (`taskmgr::Stats`).
+//! - **Copy** (the button, or Ctrl+C) in every view: what the view shows
+//!   as text on the clipboard -- the view, the build, the window, the
+//!   sort and the filter, then the rows as a Markdown table -- ready to
+//!   paste to a person or an agent (`taskmgr::copy_text`). With a row
+//!   selected it is that row alone.
 //!
 //! One instance: a second start brings the first one's window forward.
 //! Not shown (the kernel has no counter for them: recorded in the
@@ -46,7 +60,10 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::fmt::Write;
 
-use taskmgr::{Column, End, Group, History, Perf, Proc, Row, Shares, Sort, Trails};
+use taskmgr::{
+    Column, CopyHead, End, Group, History, Perf, Proc, Row, Shares, Sort, StatColumn, StatRow,
+    StatSort, Stats, Trails, Window,
+};
 
 type Bool = i32;
 type Handle = *mut c_void;
@@ -103,10 +120,19 @@ unsafe extern "system" {
     fn OpenProcess(access: u32, inherit: Bool, id: u32) -> Handle;
     fn TerminateProcess(h: Handle, code: u32) -> Bool;
     fn GetTickCount() -> u32;
+    fn GlobalAlloc(flags: u32, bytes: usize) -> Handle;
+    fn GlobalLock(mem: Handle) -> *mut c_void;
+    fn GlobalUnlock(mem: Handle) -> Bool;
+    fn GlobalFree(mem: Handle) -> Handle;
 }
 
 #[link(name = "user32", kind = "raw-dylib")]
 unsafe extern "system" {
+    fn OpenClipboard(owner: Hwnd) -> Bool;
+    fn EmptyClipboard() -> Bool;
+    fn SetClipboardData(format: u32, memory: usize) -> usize;
+    fn CloseClipboard() -> Bool;
+    fn GetKeyState(vk: i32) -> i16;
     fn RegisterClassW(class: *const WndClassW) -> u16;
     #[allow(clippy::too_many_arguments)]
     fn CreateWindowExW(
@@ -205,6 +231,11 @@ const WM_TIMER: u32 = 0x0113;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_MOUSEWHEEL: u32 = 0x020a;
 const VK_DELETE: usize = 0x2e;
+const VK_C: usize = 0x43;
+const VK_CONTROL: i32 = 0x11;
+/// GMEM_MOVEABLE, and CF_UNICODETEXT: what the clipboard takes text in.
+const GMEM_MOVEABLE: u32 = 0x0002;
+const CF_UNICODETEXT: u32 = 13;
 const VK_UP: usize = 0x26;
 const VK_DOWN: usize = 0x28;
 const TRANSPARENT: i32 = 1;
@@ -261,6 +292,35 @@ const MEMORY_FLOOR: u32 = 10;
 const GRAPH_SHADE: u32 = 600;
 const CELL_SHADE: u32 = 820;
 
+/// The Copy button, left of End task, and how long it says it has
+/// copied (ms).
+const COPIED_MS: u32 = 1500;
+/// The Statistics view: the window buttons, and the strip under the list
+/// that splits the window's blocked time by what was waited on.
+const WINDOW_X: i32 = NAV_W + 320;
+const WINDOW_W: i32 = 54;
+const WAITS_H: i32 = 116;
+const WAITS_ROW_H: i32 = 18;
+/// The widest bar a wait class's share is drawn as.
+const WAITS_BAR_W: i32 = 300;
+
+const STAT_COLUMNS: &[(StatColumn, i32)] = &[
+    (StatColumn::Thread, 130),
+    (StatColumn::Pid, 42),
+    (StatColumn::Cpu, 44),
+    (StatColumn::Switches, 50),
+    (StatColumn::LatencyP50, 50),
+    (StatColumn::LatencyP95, 50),
+    (StatColumn::LatencyP99, 50),
+    (StatColumn::SliceP50, 54),
+    (StatColumn::BlockedP50, 50),
+    (StatColumn::BlockedP95, 50),
+    (StatColumn::BlockedP99, 50),
+    (StatColumn::Wait, 52),
+    (StatColumn::Waiting, 52),
+    (StatColumn::Site, 112),
+];
+
 const PROCESS_COLUMNS: &[(Column, i32)] = &[
     (Column::Name, 300),
     (Column::Pid, 70),
@@ -289,20 +349,24 @@ enum View {
     Processes,
     Performance,
     Details,
+    Statistics,
 }
 
-const VIEWS: [(View, &str); 3] = [
+const VIEWS: [(View, &str); 4] = [
     (View::Processes, "Processes"),
     (View::Performance, "Performance"),
     (View::Details, "Details"),
+    (View::Statistics, "Statistics"),
 ];
 
-/// What is selected: a process (by PID) or a group's heading.
+/// What is selected: a process (by PID), a group's heading, or a thread
+/// of the Statistics view (by the scheduler's id).
 #[derive(Clone, PartialEq, Eq)]
 enum Selection {
     None,
     Process(u64),
     Group(Group),
+    Thread(u64),
 }
 
 struct State {
@@ -330,6 +394,19 @@ struct State {
     trails: Trails,
     /// Linux processes sent SIGTERM: (pid, when SIGKILL follows).
     pending: Vec<(u64, u32)>,
+    /// The Statistics view: the samples, the processors they were taken
+    /// on, the window and the sort.
+    stats: Stats,
+    stat_cpus: u32,
+    window: Window,
+    stat_sort: StatSort,
+    /// The build the kernel's load answer names (the Copy text says
+    /// which build a pasted view came from).
+    build: String,
+    /// GetTickCount when Copy last put a view on the clipboard, and
+    /// whether it worked: the button says so for `COPIED_MS`.
+    copied_at: u32,
+    copied_ok: bool,
     font: Handle,
     bold: Handle,
     title_font: Handle,
@@ -397,7 +474,23 @@ impl State {
             self.shares = self.sampler.update(now, cpus, &procs);
             self.procs = procs;
         }
-        if let Some(perf) = query(1).as_deref().and_then(taskmgr::parse_perf) {
+        if let Some((now, cpus, threads)) = query(4).as_deref().and_then(taskmgr::parse_threads) {
+            self.stats.update(now, threads);
+            self.stat_cpus = cpus;
+        }
+        let load = query(1);
+        // The build, from the free bytes of the load's header
+        // (`nt::tasks`: PERF_BUILD, NUL-padded UTF-8). It does not
+        // change, so it is read once.
+        if self.build.is_empty()
+            && let Some(bytes) = load.as_deref().and_then(|raw| raw.get(88..120))
+        {
+            let n = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            if let Ok(text) = core::str::from_utf8(&bytes[..n]) {
+                self.build.push_str(text);
+            }
+        }
+        if let Some(perf) = load.as_deref().and_then(taskmgr::parse_perf) {
             if let Some(before) = &self.perf {
                 let secs_ms = perf.now_ns.saturating_sub(before.now_ns) / 1_000_000;
                 let mut total = 0u32;
@@ -466,10 +559,18 @@ impl State {
         taskmgr::details(&self.procs, &self.shares, self.detail_sort, &self.search)
     }
 
+    /// The Statistics view's rows for the window it shows.
+    fn stat_rows(&self) -> Vec<StatRow> {
+        self.stats.rows(self.window, self.stat_cpus, self.stat_sort, &self.search)
+    }
+
     /// The selected row, if it is still listed.
     fn selected_row(&self) -> Option<Row> {
         match &self.selection {
-            Selection::None => None,
+            // A thread of the Statistics view is no row to end: End task
+            // ends a process, and a thread is not one (its process is
+            // ended from the Processes or Details view).
+            Selection::None | Selection::Thread(_) => None,
             Selection::Process(pid) => {
                 self.procs.iter().position(|p| p.pid == *pid).map(Row::Process)
             }
@@ -520,6 +621,223 @@ impl State {
         }
         self.selection = Selection::None;
         self.refresh();
+    }
+}
+
+/// Puts `text` on the clipboard as CF_UNICODETEXT; whether it worked.
+/// The block is the clipboard's once SetClipboardData takes it, so it is
+/// freed only when it does not (Windows' rule, which gala's clipboard
+/// keeps: `nt::clipboard`).
+fn to_clipboard(hwnd: Hwnd, text: &str) -> bool {
+    let wide: Vec<u16> = text.encode_utf16().chain(core::iter::once(0)).collect();
+    // SAFETY: the clipboard is opened, filled and closed here; the block
+    // is the size the copy below writes.
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let bytes = core::mem::size_of_val(&wide[..]);
+        let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if mem.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let at = GlobalLock(mem);
+        if at.is_null() {
+            GlobalFree(mem);
+            CloseClipboard();
+            return false;
+        }
+        core::ptr::copy_nonoverlapping(wide.as_ptr(), at.cast::<u16>(), wide.len());
+        GlobalUnlock(mem);
+        let taken = SetClipboardData(CF_UNICODETEXT, mem as usize) != 0;
+        if !taken {
+            GlobalFree(mem);
+        }
+        CloseClipboard();
+        taken
+    }
+}
+
+impl State {
+    /// The Copy text of the view that is showing: its header, its
+    /// columns with their units and its rows (only the selected row when
+    /// one is selected, as Windows' own Ctrl+C copies the selection).
+    fn copy_view(&self) -> String {
+        // What "the selection" is belongs to the view: a thread in
+        // Statistics, a process or a group in the lists, nothing in
+        // Performance. A selection the view does not use leaves the
+        // text saying what it shows, not "the selection".
+        let selected_only = matches!(
+            (self.view, &self.selection),
+            (View::Statistics, Selection::Thread(_))
+                | (View::Processes | View::Details, Selection::Process(_) | Selection::Group(_))
+        );
+        let (view, sort) = match self.view {
+            View::Processes => {
+                ("Processes", taskmgr::sort_text(self.sort.column.title(), self.sort.descending))
+            }
+            View::Details => (
+                "Details",
+                taskmgr::sort_text(self.detail_sort.column.title(), self.detail_sort.descending),
+            ),
+            View::Performance => ("Performance", String::from("(the metrics' own order)")),
+            View::Statistics => (
+                "Statistics",
+                taskmgr::sort_text(self.stat_sort.column.title(), self.stat_sort.descending),
+            ),
+        };
+        let span = if self.view == View::Statistics { self.stats.span_ns(self.window) } else { 0 };
+        let head = CopyHead {
+            view,
+            build: &self.build,
+            at_ns: self.stats.now_ns(),
+            span_ns: span,
+            sort: &sort,
+            filter: &self.search,
+            selected_only,
+        };
+        match self.view {
+            View::Statistics => {
+                let columns: Vec<(&str, &str)> =
+                    STAT_COLUMNS.iter().map(|&(c, _)| (c.title(), c.unit())).collect();
+                let rows: Vec<Vec<String>> = self
+                    .stat_rows()
+                    .iter()
+                    .filter(|r| match &self.selection {
+                        Selection::Thread(id) => r.sched_id == *id,
+                        _ => true,
+                    })
+                    .map(|r| STAT_COLUMNS.iter().map(|&(c, _)| taskmgr::stat_cell(r, c)).collect())
+                    .collect();
+                let mut text = taskmgr::copy_text(&head, &columns, &rows);
+                // The waits under the list are part of what the view
+                // shows, so they are part of what it copies.
+                let shown = self.stat_rows();
+                let waits = self.stats.waits(self.window, &shown);
+                if !waits.is_empty() {
+                    text.push_str("\nWhere they wait (the window's blocked time):\n\n");
+                    text.push_str(
+                        "| Wait | Blocked | Share (%) | Waiting now |\n| --- | --- | --- | --- |\n",
+                    );
+                    for w in &waits {
+                        let _ = writeln!(
+                            text,
+                            "| {} | {} | {} | {} |",
+                            taskmgr::wait_name(w.class),
+                            taskmgr::span(w.ns),
+                            taskmgr::percent(w.share),
+                            w.waiting
+                        );
+                    }
+                }
+                text
+            }
+            View::Performance => {
+                let columns = [("Metric", ""), ("Value", ""), ("Peak", "")];
+                let rows = self.performance_rows();
+                taskmgr::copy_text(&head, &columns, &rows)
+            }
+            _ => {
+                let processes_view = self.view == View::Processes;
+                let columns: Vec<(&str, &str)> = if processes_view {
+                    PROCESS_COLUMNS.iter().map(|&(c, _)| (c.title(), "")).collect()
+                } else {
+                    DETAIL_COLUMNS.iter().map(|&(c, _)| (c.title(), "")).collect()
+                };
+                let mut rows: Vec<Vec<String>> = Vec::new();
+                let cells = |i: usize| -> Vec<String> {
+                    let p = &self.procs[i];
+                    let share = self.shares.get(i).copied().unwrap_or(0);
+                    let set = if processes_view { PROCESS_COLUMNS } else { DETAIL_COLUMNS };
+                    set.iter().map(|&(c, _)| taskmgr::cell(p, share, c, processes_view)).collect()
+                };
+                if processes_view {
+                    for row in self.rows() {
+                        match row {
+                            Row::Heading(g, n) => {
+                                if selected_only && self.selection != Selection::Group(g.clone()) {
+                                    continue;
+                                }
+                                let mut head = g.heading();
+                                let _ = write!(head, " ({n})");
+                                rows.push(alloc::vec![head]);
+                            }
+                            Row::Process(i) => {
+                                if selected_only
+                                    && self.selection != Selection::Process(self.procs[i].pid)
+                                {
+                                    continue;
+                                }
+                                rows.push(cells(i));
+                            }
+                        }
+                    }
+                } else {
+                    for i in self.details() {
+                        if selected_only && self.selection != Selection::Process(self.procs[i].pid)
+                        {
+                            continue;
+                        }
+                        rows.push(cells(i));
+                    }
+                }
+                taskmgr::copy_text(&head, &columns, &rows)
+            }
+        }
+    }
+
+    /// Performance's metrics as the Copy text lists them: the same rows
+    /// its list on the left shows, with their values behind the lines.
+    fn performance_rows(&self) -> Vec<Vec<String>> {
+        let mut out: Vec<Vec<String>> = Vec::new();
+        let mut row =
+            |name: String, value: String, peak: String| out.push(alloc::vec![name, value, peak]);
+        let Some(perf) = &self.perf else { return out };
+        row(
+            String::from("CPU"),
+            taskmgr::percent(self.cpu_total.last()),
+            taskmgr::percent(self.cpu_total.max()),
+        );
+        for (i, history) in self.cpus.iter().enumerate() {
+            let mut name = String::from("CPU ");
+            let _ = write!(name, "{i}");
+            row(name, taskmgr::percent(history.last()), taskmgr::percent(history.max()));
+        }
+        let mut used = taskmgr::percent(self.memory.last());
+        let _ = write!(used, " ({})", taskmgr::memory(perf.memory_used));
+        row(String::from("Memory"), used, taskmgr::memory(perf.memory_total));
+        for (name, history, present) in
+            [("Disk", &self.disk, perf.has_disk), ("Network", &self.network, perf.has_network)]
+        {
+            let value = if present {
+                taskmgr::speed(u64::from(history.last()))
+            } else {
+                String::from("not there")
+            };
+            row(String::from(name), value, taskmgr::speed(u64::from(history.max())));
+        }
+        for (name, history) in
+            [("Processes", &self.processes), ("Threads", &self.threads), ("Handles", &self.handles)]
+        {
+            let mut value = String::new();
+            let _ = write!(value, "{}", history.last());
+            let mut peak = String::new();
+            let _ = write!(peak, "{}", history.max());
+            row(String::from(name), value, peak);
+        }
+        out
+    }
+
+    /// Copy: the view's text on the clipboard. Says so on the button for
+    /// `COPIED_MS`, and logs a refusal, which is the only way a user
+    /// would know the clipboard said no.
+    fn copy(&mut self) {
+        let text = self.copy_view();
+        self.copied_ok = to_clipboard(self.hwnd, &text);
+        // SAFETY: a plain call.
+        self.copied_at = unsafe { GetTickCount() };
     }
 }
 
@@ -630,11 +948,39 @@ fn paint(s: &State, dc: &Dc) {
     dc.fill(NAV_W, TOP_H, w - NAV_W, 1, LINE);
     let title = VIEWS.iter().find(|(v, _)| *v == s.view).map_or("", |(_, n)| n);
     dc.text(NAV_W + 20, PAGE_Y + 4, 300, title, s.title_font, TEXT, false);
+    paint_copy_button(s, dc);
     match s.view {
         View::Processes => paint_processes(s, dc),
         View::Details => paint_details(s, dc),
         View::Performance => paint_performance(s, dc),
+        View::Statistics => paint_statistics(s, dc),
     }
+}
+
+/// The Copy button, left of End task in every view: it says what it did
+/// for `COPIED_MS` after a copy, so a refusal by the clipboard is seen
+/// and not silently taken for a copy.
+fn paint_copy_button(s: &State, dc: &Dc) {
+    let (w, _) = s.size;
+    let x = copy_button_x(w);
+    // SAFETY: a plain call.
+    let now = unsafe { GetTickCount() };
+    let said = now.wrapping_sub(s.copied_at) < COPIED_MS && s.copied_at != 0;
+    let label = match (said, s.copied_ok) {
+        (true, true) => "Copied",
+        (true, false) => "No clipboard",
+        _ => "Copy",
+    };
+    let face = if said && !s.copied_ok { HUNG } else { LINE };
+    let color = if said && !s.copied_ok { rgb(0xff, 0xff, 0xff) } else { TEXT };
+    dc.fill(x, PAGE_Y, BUTTON_W, 32, face);
+    dc.text(x + 20, PAGE_Y + 8, BUTTON_W - 24, label, s.font, color, false);
+}
+
+/// Where the Copy button starts in a client area `w` wide (End task is
+/// right of it, where it has always been).
+fn copy_button_x(w: i32) -> i32 {
+    w - 2 * BUTTON_W - 28
 }
 
 /// The End task button (enabled with a selection that can end).
@@ -1112,6 +1458,128 @@ fn paint_performance(s: &State, dc: &Dc) {
     }
 }
 
+/// The Statistics view (ROADMAP TM step 3): the window's buttons, the
+/// busiest threads with their percentiles, and under them the window's
+/// blocked time split by what was waited on.
+fn paint_statistics(s: &State, dc: &Dc) {
+    let (w, h) = s.size;
+    let x0 = NAV_W + 8;
+    // The window: three buttons, the chosen one in the accent colour,
+    // and the span the numbers really cover beside them (a window takes
+    // its length to fill: `taskmgr::Stats`).
+    for (i, window) in taskmgr::WINDOWS.iter().enumerate() {
+        let x = WINDOW_X + (WINDOW_W + 4) * i as i32;
+        let chosen = *window == s.window;
+        dc.fill(x, PAGE_Y + 4, WINDOW_W, 24, if chosen { ACCENT } else { LINE });
+        let color = if chosen { rgb(0xff, 0xff, 0xff) } else { TEXT };
+        dc.text(x + 12, PAGE_Y + 8, WINDOW_W - 14, window.label(), s.font, color, false);
+    }
+    let span = s.stats.span_ns(s.window);
+    let mut over = String::from("over ");
+    over.push_str(&taskmgr::span(span));
+    dc.text(WINDOW_X + 3 * (WINDOW_W + 4) + 8, PAGE_Y + 8, 90, &over, s.font, TEXT_DIM, false);
+    paint_stat_header(s, dc, x0);
+    let rows = s.stat_rows();
+    let bottom = h - WAITS_H;
+    let visible = ((bottom - ROWS_Y) / ROW_H).max(0) as usize;
+    for (k, row) in rows.iter().skip(s.scroll).take(visible).enumerate() {
+        let y = ROWS_Y + ROW_H * k as i32;
+        let selected = s.selection == Selection::Thread(row.sched_id);
+        if selected {
+            dc.fill(NAV_W + 1, y, w - NAV_W - 1, ROW_H, SELECTED);
+        }
+        let mut x = x0;
+        for &(column, width) in STAT_COLUMNS {
+            if x >= w {
+                break;
+            }
+            let width = width.min(w - x);
+            // The CPU cell tinted by its weight, as the other views'.
+            if column == StatColumn::Cpu && row.cpu > 0 {
+                let cell = mix(rgb(0xff, 0xf4, 0xc4), rgb(0xff, 0xd3, 0x4f), row.cpu * 4);
+                dc.fill(x, y, width, ROW_H, cell);
+            }
+            let mut text = taskmgr::stat_cell(row, column);
+            if text.is_empty() {
+                text.push(' ');
+            }
+            // A thread that is waiting has its wait class and its site
+            // in the wait colour, so a stuck list is read at a glance.
+            let color = match column {
+                StatColumn::Wait | StatColumn::Site | StatColumn::Waiting
+                    if row.waiting_ns != 0 =>
+                {
+                    NETWORK_COLOR
+                }
+                _ => TEXT,
+            };
+            dc.text(x + 6, y + 4, width - 12, &text, s.font, color, column.is_number());
+            x += width;
+        }
+    }
+    if rows.is_empty() {
+        dc.text(x0 + 6, ROWS_Y + 8, 400, "No results", s.font, TEXT_DIM, false);
+    }
+    paint_waits(s, dc, x0, bottom, &rows);
+}
+
+fn paint_stat_header(s: &State, dc: &Dc, x0: i32) {
+    let (w, _) = s.size;
+    dc.fill(NAV_W + 1, COLS_Y, w - NAV_W - 1, COLS_H, CONTENT);
+    dc.fill(NAV_W + 1, COLS_Y + COLS_H - 1, w - NAV_W - 1, 1, LINE);
+    let mut x = x0;
+    for &(column, width) in STAT_COLUMNS {
+        if x >= w {
+            break;
+        }
+        let mut t = String::from(column.title());
+        if s.stat_sort.column == column {
+            t.push_str(if s.stat_sort.descending { " v" } else { " ^" });
+        }
+        dc.text(x + 6, COLS_Y + 6, width - 12, &t, s.font, TEXT_DIM, column.is_number());
+        dc.fill(x + width - 1, COLS_Y + 4, 1, COLS_H - 8, LINE);
+        x += width;
+    }
+}
+
+/// Under the list: the window's blocked time by wait class, each with a
+/// bar of its share and how many of the threads shown are waiting in it
+/// now. This is the half that makes a hang legible -- a program that
+/// stops with its time in Pipe and three threads waiting there is a
+/// different fault from one whose time is in Lock.
+fn paint_waits(s: &State, dc: &Dc, x0: i32, top: i32, rows: &[StatRow]) {
+    let (w, _) = s.size;
+    dc.fill(NAV_W + 1, top, w - NAV_W - 1, 1, LINE);
+    let waits = s.stats.waits(s.window, rows);
+    let mut title = String::from("Where they wait");
+    let _ = write!(title, " (over {})", taskmgr::span(s.stats.span_ns(s.window)));
+    dc.text(x0 + 6, top + 6, 360, &title, s.bold, TEXT, false);
+    if waits.is_empty() {
+        dc.text(x0 + 6, top + 26, 400, "Nothing waited", s.font, TEXT_DIM, false);
+        return;
+    }
+    for (k, row) in waits.iter().take(5).enumerate() {
+        let y = top + 26 + WAITS_ROW_H * k as i32;
+        dc.text(x0 + 6, y, 70, taskmgr::wait_name(row.class), s.font, TEXT, false);
+        dc.text(x0 + 76, y, 70, &taskmgr::span(row.ns), s.font, TEXT, true);
+        let bar = (WAITS_BAR_W * row.share as i32 / 1000).max(if row.ns > 0 { 1 } else { 0 });
+        dc.fill(x0 + 156, y + 4, WAITS_BAR_W, 10, mix(CONTENT, LINE, 600));
+        dc.fill(x0 + 156, y + 4, bar, 10, NETWORK_COLOR);
+        dc.text(
+            x0 + 156 + WAITS_BAR_W + 8,
+            y,
+            50,
+            &taskmgr::percent(row.share),
+            s.font,
+            TEXT,
+            true,
+        );
+        let mut now = String::new();
+        let _ = write!(now, "{} waiting now", row.waiting);
+        dc.text(x0 + 156 + WAITS_BAR_W + 66, y, 140, &now, s.font, TEXT_DIM, false);
+    }
+}
+
 // ---- Input ------------------------------------------------------------------
 
 /// A click at (x, y).
@@ -1124,6 +1592,40 @@ fn click(s: &mut State, x: i32, y: i32) {
             s.scroll = 0;
             return;
         }
+    }
+    let bx = copy_button_x(w);
+    if (bx..bx + BUTTON_W).contains(&x) && (PAGE_Y..PAGE_Y + 32).contains(&y) {
+        s.copy();
+        return;
+    }
+    if s.view == View::Statistics {
+        for (i, window) in taskmgr::WINDOWS.iter().enumerate() {
+            let wx = WINDOW_X + (WINDOW_W + 4) * i as i32;
+            if (wx..wx + WINDOW_W).contains(&x) && (PAGE_Y + 4..PAGE_Y + 28).contains(&y) {
+                s.window = *window;
+                return;
+            }
+        }
+        if (COLS_Y..COLS_Y + COLS_H).contains(&y) {
+            let mut cx = NAV_W + 8;
+            for &(column, width) in STAT_COLUMNS {
+                if x >= cx && x < cx + width {
+                    s.stat_sort = s.stat_sort.clicked(column);
+                    return;
+                }
+                cx += width;
+            }
+            return;
+        }
+        let (_, h) = s.size;
+        if y >= ROWS_Y && y < h - WAITS_H && x > NAV_W {
+            let k = ((y - ROWS_Y) / ROW_H) as usize + s.scroll;
+            s.selection = match s.stat_rows().get(k) {
+                Some(row) => Selection::Thread(row.sched_id),
+                None => Selection::None,
+            };
+        }
+        return;
     }
     if s.view == View::Performance {
         return;
@@ -1168,6 +1670,7 @@ fn row_count(s: &State) -> usize {
     match s.view {
         View::Processes => s.rows().len(),
         View::Details => s.details().len(),
+        View::Statistics => s.stat_rows().len(),
         View::Performance => 0,
     }
 }
@@ -1224,6 +1727,8 @@ extern "system" fn window_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isiz
         WM_KEYDOWN => {
             let s = state();
             match wparam {
+                // SAFETY: a plain call.
+                VK_C if unsafe { GetKeyState(VK_CONTROL) } < 0 => s.copy(),
                 VK_DELETE => s.end_task(),
                 VK_UP => s.scroll = s.scroll.saturating_sub(1),
                 VK_DOWN => s.scroll = (s.scroll + 1).min(row_count(s).saturating_sub(1)),
@@ -1307,6 +1812,13 @@ pub extern "C" fn mainCRTStartup() -> ! {
             handles: History::new(HISTORY),
             trails: Trails::new(HISTORY),
             pending: Vec::new(),
+            stats: Stats::default(),
+            stat_cpus: 1,
+            window: Window::Second,
+            stat_sort: StatSort::default(),
+            build: String::new(),
+            copied_at: 0,
+            copied_ok: false,
             font: font(-13, 400),
             bold: font(-13, 600),
             title_font: font(-20, 600),

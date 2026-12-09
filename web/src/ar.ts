@@ -304,8 +304,8 @@ export const ar: Record<string, string> = {
     "shasha (بالعربية «شاشة») هي الواجهة الرسومية لـ gala. كل ما تفعله يمكن فعله أيضًا بالأمر gala، ولا يشغّلها الخادم أبدًا.",
   "Windows, a taskbar, a start menu with search, snapping, wallpapers, UI Automation for testers and screen readers.":
     "النوافذ، وشريط المهام، وقائمة ابدأ مع البحث، والإلصاق، وخلفيات الشاشة، وUI Automation للمختبرين وقارئات الشاشة.",
-  "One list for Windows and Linux processes alike, Linux ones grouped by distribution, with CPU, memory, performance graphs and “Not responding”, and an End task button that works on either kind.":
-    "قائمة واحدة لعمليات Windows وLinux على حدّ سواء، تُجمَّع عمليات Linux حسب التوزيعة، مع المعالج والذاكرة ورسوم الأداء و«لا يستجيب»، وزر «إنهاء المهمة» يعمل على النوعين.",
+  "One list for Windows and Linux processes alike, Linux ones grouped by distribution, with CPU, memory, performance graphs and “Not responding”, an End task button that works on either kind, a Statistics view with every thread's percentiles and what it is waiting on, and a Copy button that puts a view on the clipboard as text.":
+    "قائمة واحدة لعمليات Windows وLinux على حدّ سواء، تُجمّع عمليات Linux حسب التوزيعة، مع المعالج والذاكرة ورسوم الأداء و«لا يستجيب»، وزر «إنهاء المهمة» يعمل على النوعين، وعرض «الإحصائيات» مع مئينات كل خيط وما ينتظره، وزر «نسخ» ينقل العرض إلى الحافظة نصًا.",
   "A process's threads with their stacks, its open handles, and a dump file, from the task manager.":
     "خيوط العملية مع مكدساتها، ومقابضها المفتوحة، وملف تفريغ، من مدير المهام.",
   "One tree for the Windows drives and each Linux distribution, with search, copy, paste, rename, delete, properties with Linux permissions, and folders that update live.":

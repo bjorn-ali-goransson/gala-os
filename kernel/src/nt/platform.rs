@@ -39,6 +39,8 @@ pub use crate::mm::paging::{Age, CacheMode, PageFlags, USER_END};
 /// persist's low-memory line.
 pub use crate::mm::{FrameUses, frame_uses};
 pub use crate::personality::Personality;
+pub use crate::sched::stats::{BUCKETS as WAIT_BUCKETS, CLASSES as WAIT_CLASSES};
+pub use crate::sched::stats::{Hist, ThreadStats, WaitClass};
 pub use crate::sched::thread_counts;
 pub use crate::sched::{SpawnError, ThreadId, WakeReason};
 
@@ -102,6 +104,20 @@ pub trait Threads {
     /// The next `wait` ends at `deadline` (in ticks) if not woken first.
     #[track_caller]
     fn prepare_wait(deadline: Option<u64>);
+    /// `thread`'s state as SYSTEM_THREAD_INFORMATION's ThreadState
+    /// reports it (KTHREAD_STATE). A platform whose host schedules
+    /// answers Waiting, which is what a snapshot usually shows.
+    fn thread_state(_thread: ThreadId) -> u32 {
+        5
+    }
+    /// Names what the current thread's next wait is on, for the task
+    /// manager's statistics (`sched::stats`). A platform that does not
+    /// schedule keeps no statistics and ignores it.
+    fn wait_as(_class: crate::sched::WaitClass) {}
+    /// Every thread's scheduling statistics; `f` runs under the
+    /// scheduler's lock and must not block or allocate. A platform whose
+    /// host schedules has none (gala-um).
+    fn thread_stats(_f: &mut dyn FnMut(&crate::sched::ThreadStats)) {}
     fn wait() -> WakeReason;
     fn wake(id: ThreadId);
     /// Makes `id`, if it is running user code, pass through the
@@ -339,6 +355,18 @@ pub fn sleep_ms(ms: u64) {
 #[track_caller]
 pub fn prepare_wait(deadline: Option<u64>) {
     <P as Threads>::prepare_wait(deadline)
+}
+#[inline]
+pub fn thread_state(thread: ThreadId) -> u32 {
+    <P as Threads>::thread_state(thread)
+}
+#[inline]
+pub fn wait_as(class: crate::sched::WaitClass) {
+    <P as Threads>::wait_as(class)
+}
+#[inline]
+pub fn thread_stats(f: &mut dyn FnMut(&crate::sched::ThreadStats)) {
+    <P as Threads>::thread_stats(f)
 }
 #[inline]
 pub fn wait() -> WakeReason {

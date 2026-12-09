@@ -794,7 +794,7 @@ fn copy_of(from: (*const u16, usize)) -> Option<Vec<u16>> {
 /// through it is read back on the layout, the revision's four values and
 /// the format's 25 alike, and a set that changes how the text is laid
 /// out throws the measurement away as a set on the layout would
-/// (measured, `dwrite_test` step 15). `format::target` is where the
+/// (measured, `dwrite_test` step 16). `format::target` is where the
 /// methods in `format.rs` resolve it to its layout.
 ///
 /// It is a field of the layout and keeps no count of its own: every ask

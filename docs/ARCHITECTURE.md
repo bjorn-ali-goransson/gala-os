@@ -6698,8 +6698,10 @@ and every byte it writes is measured against Windows' writer.
   (4), a processing instruction (7) or an end tag (15) -- with its
   depth, line and position, whether the element is empty, and its
   qualified name, prefix, local name, namespace URI and value. Windows'
-  own answers, asserted node by node (`xmllite_test`, 659 checks, the
-  same transcript on Windows 11 and under gala): an empty element is
+  own answers, asserted node by node (`xmllite_test`, 863 checks under
+  gala and 862 on Windows 11 -- the one difference is the DtdProcessing
+  row below, where each system is checked against what it then does --
+  and the same transcript on both): an empty element is
   ONE node with IsEmptyElement set and no end tag; a start tag's depth
   is its element's and an end tag's is its content's, one more; a node's
   position is the column of its first character past the markup that
@@ -6740,7 +6742,13 @@ and every byte it writes is measured against Windows' writer.
 - **Attributes**: MoveToFirstAttribute, MoveToNextAttribute,
   MoveToAttributeByName (local name and namespace URI; no namespace
   asked for means the attributes in none) and MoveToElement, with the
-  getters answering for the attribute the reader has moved to. A
+  getters answering for the attribute the reader has moved to. Each
+  attribute has a line and a position of its own, which are not the
+  element's: a start tag may be written over as many lines as it has
+  attributes, and the position is the column the attribute's *name*
+  starts at (`gala_xml`'s `Attr` keeps both, and the XML declaration's
+  pseudo-attributes are placed from where the scan says its data
+  starts). An attribute is also one deeper than its element. A
   fragment is read when ConformanceLevel is set to Fragment or Auto
   before SetInput (`gala_xml`'s `allow_fragment`): any number of root
   elements, and character data outside them -- the content of an entity
@@ -6784,16 +6792,50 @@ and every byte it writes is measured against Windows' writer.
   carries both counts (`Bad::win`) rather than smoothing the
   difference over.
   A refused read's ledger row says what the document says where it was refused -- up to 48 characters from the character the scan stopped at, line ends written out -- since a program that writes a document with this library and reads it straight back is refused by text of its own making, which nothing else in a run holds.
-- **Limits**, each recorded when a program meets it: ReadValueChunk is
-  not implemented, a DTD is never parsed (DtdProcessing
-  Parse is taken all the same, and the declaration is still refused as
+- **A value a few units at a time**: ReadValueChunk writes up to the
+  room it is given from where the last chunk stopped, says how many
+  UTF-16 units it wrote, and answers S_FALSE having written nothing
+  once the value is exhausted -- and for a node with no value, a reader
+  with no input, one past the end and one that refused its document.
+  Room for nothing is S_OK and moves nothing; a surrogate pair is one
+  character and is never split, so a call with room for only its first
+  half writes neither. GetValue answers with what is left of the value
+  from that point and hands it out whole: it does not move the point --
+  a second GetValue answers the same again -- but every later
+  ReadValueChunk answers S_FALSE, the two being alternative ways of
+  reading one value rather than two readers of it. Moving to an
+  attribute, back to the element or on to the next node starts the
+  value over. All of it measured; a NULL buffer with room asked for is
+  gala's own answer (E_INVALIDARG, where Windows faults).
+- **GetBaseUri** is S_OK with an empty string of length 0, which is
+  what Windows answers for a reader whose input is a stream -- the only
+  kind of input gala's reader is given, so there is never a URI to
+  resolve against. An empty string rather than a refusal because a
+  caller reads the pointer it was handed, and a method that answered
+  E_NOTIMPL and left that pointer alone would be read through.
+- **Limits**, each recorded when a program meets it: a DTD is not
+  parsed, so DtdProcessing stays Prohibit (XmlLite's own default) and a
+  program that asks for Parse is refused and recorded
+  (`IXmlReader::SetProperty(DtdProcessing Parse)`) rather than being
+  handed a reader that says it parses declarations and does not. A
+  parsed one is a DocumentType node, entities expanded in content and
+  the attributes an ATTLIST gives their values (IsDefault true), all
+  measured on Windows and none of it in `gala_xml`'s scanner; a value
+  that is neither of XmlReaderDtdProcessing's two is E_INVALIDARG, as
   Prohibit refuses it), the encoding an XML declaration names is never
   read -- where it is one gala's decoder does not know, Windows asks
   the MultiLanguage object for the character set
   (`IMultiLanguage2::GetCharsetInfo`) and answers MX_E_ENCODING, or
   MX_E_ENCODINGSIGNATURE with no object to ask -- and the attribute
   getters answer with the position of the element's node since the scan
-  keeps none per attribute.
+- **Observed through**: every slot of `IXmlReader`'s vtable is wrapped
+  by a generated wrapper (`cargo xtask gen-trace`, OBSERVABILITY "Call
+  tracing"), so each method leaves a `reached` row the first time a
+  program calls it and reports every call after that to a trace armed
+  with `trace_from=xmllite.dll!IXmlReader::<Method>`. The names are the
+  ledger's own, so a value is read off a row; a slot no `// gen-trace`
+  directive explains fails the generator, so a method added to the
+  vtable cannot be left unobserved.
 
 The writer is `writer.rs`: `CreateXmlWriter(IID_IXmlWriter, &writer,
 NULL)` and the 32 methods of `IXmlWriter`. What it writes is measured,
@@ -14030,12 +14072,13 @@ metrics, font tables in place), files with the local file loader (paths)
 and streams, localized strings (en-us). Each method not built yet
 records its own name, interface and all
 (`dwrite.dll!IDWriteFactory3::GetSystemFontSet`), and a call about an
-interface gala has not got names the whole IID
-(`dwrite.dll!IDWriteFactory::QueryInterface({GUID}): refused`) under
-the name of the interface that was asked, there being a dozen objects
-in this DLL and the IID alone saying only what was wanted; the first
-dword names an interface only to a reader who already has the list to
-match it against, so the record keeps the whole of it.
+interface gala has not got names the interface and its whole IID
+(`dwrite.dll!IDWriteFactory::QueryInterface(IDWriteFactory2
+{GUID}): refused`) from the
+89 interfaces of the public SDK headers (`dwrite.h`, `dwrite_1.h`,
+`dwrite_2.h`, `dwrite_3.h`; `IDWriteFont2/3` is one entry because the
+headers give both the same IID), an IID alone naming an interface only
+to a reader who already has the list to match it against.
 
 The factory's later revisions (IDWriteFactory1 through 7, each only
 adding methods to the one before) are on Windows the same object, which
@@ -14063,6 +14106,39 @@ takes either answer for a revision -- Windows' object or gala's refusal
 -- because that program runs on Windows too (`user/windows/ci-passing.txt`);
 the refusal itself is pinned by the `dwrite_test` scenario, which expects
 the ledger row with the IID in it.
+
+A font file a program references by its path
+(CreateFontFileReference, which a Word startup makes 484 of -- one per
+font its own install put in `C:\Windows\Fonts`, which a process of an
+Office package sees through its VFS view) is any file the machine has,
+as on Windows: the call opens the path and does nothing else with it,
+and what is in the file decides the rest. Every answer measured
+(`dwrite_test` step 12): a path that is not there is
+DWRITE_E_FILENOTFOUND -- the font's own file name in a directory that
+has not got it included, because the name decides nothing -- a path
+that cannot be opened is DWRITE_E_FILEACCESS (a directory), a null path
+E_INVALIDARG, and every file that opens is a reference. Analyze reads
+the first 12 bytes: sfnt 1.0 or `true` is
+DWRITE_FONT_FILE_TYPE_TRUETYPE with one TrueType face, `ttcf` is
+DWRITE_FONT_FILE_TYPE_OPENTYPE_COLLECTION with its header's face count,
+a file too short for the table directory it declares holds no font, and
+a file with no font in it is S_OK all the same with
+isSupportedFontFile FALSE, the unknown file and face types and no faces
+(a file with nothing in it is HRESULT_FROM_WIN32(ERROR_FILE_INVALID)) --
+the row carries the tag the file begins with, so a run says what kind
+of file a program handed DirectWrite instead. CreateFontFace gives that
+file's face, read with ttf-parser as gala's own fonts are, for the
+file's own face type and for CFF and UNKNOWN as Windows takes them; the
+other sfnt face type is DWRITE_E_FILEFORMAT, TYPE1, VECTOR, BITMAP and
+anything past the enumeration are E_INVALIDARG, RAW_CFF is
+DWRITE_E_UNSUPPORTEDOPERATION, and a face index past the faces the file
+holds is E_INVALIDARG. Such a file keeps a slot of its own, one heap
+block per path holding its three objects (the file, its face and its
+stream) and never freed, with its contents read when a face wants
+glyphs; 1024 slots, past which a reference is E_OUTOFMEMORY with a row
+of its own. The paths themselves are not in the ledger -- 484 rows of
+one name each would crowd out every other gap of a run -- but the call
+opens each path, so `events=file` names them.
 
 Custom font files and collections (the renderer's font proxy: its
 collection loader enumerates the browser's handles to the system's font
@@ -14265,7 +14341,7 @@ the text's box and not the glyphs' ink, and the metrics' bidi depth is
 always 1. Unmeasured choices, kept until a program reads them: a text
 ending in a newline has an empty last line, and tab stops are measured
 from the paragraph's start rather than from the line's. Test:
-`dwrite_test` step 14, eighteen checks of the numbers real DirectWrite
+`dwrite_test` step 15, eighteen checks of the numbers real DirectWrite
 answers; the last of them lays the same string out through gdi32's own
 device context and requires the two to agree, which is the guard
 against this file and gdi32 drifting apart -- they carry the same
@@ -14287,7 +14363,7 @@ gala's is of the system collection, so the system flag is always set; a
 font of another collection is a ledger row and E_INVALIDARG, and a
 refusal clears the whole structure first as Windows' does, so nothing of
 a font a program was not given can be read back out of it. Test:
-`dwrite_test` step 13.
+`dwrite_test` step 14.
 
 ### Diagnosis
 
@@ -14302,8 +14378,13 @@ snapshot's own PDBs (WORKFLOW "Chromium (BR)").
 - Direct2D: software only (a device context's frame is drawn on the
   CPU and written into the program's DXGI surface), no text, layers,
   compatible targets, effects or command lists ("Direct2D" lists them).
-- DirectWrite: custom collections and files hold only the system's
-  fonts (gala's font objects are static); glyph run analysis without
+- DirectWrite: a custom collection holds only the system's fonts (a
+  file referenced by path is a font of its own and no family of one);
+  of a file referenced by path, only its first face (a second face of a
+  collection is DWRITE_E_UNSUPPORTEDOPERATION with a row) and no CFF
+  font (`OTTO` holds no font gala reads yet, which its row's tag says),
+  and a bold or oblique simulation is taken and not applied, so such a
+  face draws in its own weight and says so; glyph run analysis without
   rotation, skew or sideways runs. Text layouts measure but do not
   draw; they lay text out in the default alignments and directions
   only, do not cut a line to its trimming, keep one cluster per
@@ -17840,8 +17921,10 @@ runs, Windows and Linux together. Code: `kernel/src/nt/tasks.rs` (the
 query; host tests there), `user/taskmgr` (gala's `taskmgr.exe`: the
 library is the model, host-tested with `cargo test -p taskmgr`;
 `main.rs` the window), `nt::desktop` (Ctrl+Shift+Esc, the taskbar's
-context menu, the start menu's tile). Test: `taskmgr_test`, scenario
-`taskmgr` (screen check `TASKMGR_SCREEN`).
+context menu, the start menu's tile), `kernel/src/sched/stats.rs` (the
+scheduling statistics). Tests: `taskmgr_test`, scenario `taskmgr`
+(screen check `TASKMGR_SCREEN`); `taskstats_test`, scenario `taskstats`
+(`TASKSTATS_SCREEN`) for the statistics and Copy.
 
 ### The data (step 1)
 
@@ -18066,6 +18149,106 @@ context menu, the start menu's tile). Test: `taskmgr_test`, scenario
   is decided for Windows windows only (below); the Users, Services, Startup and App history pages are not
   there; End task waits for a distribution's end on the window's
   thread (up to `lx::distro`'s 10 s).
+
+### Statistics and Copy (step 5)
+
+Code: `kernel/src/sched/stats.rs` (the primitive and the wait classes,
+host tests there), `kernel/src/sched/mod.rs` (where they are counted),
+`kernel/src/nt/tasks.rs` (GalaTasks op 4 and its layout), `user/taskmgr`
+(`Stats`, `StatRow`, `copy_text`; the Statistics view in `main.rs`),
+`user/gala` (`gala stats`, `--copy`). Test: `taskstats_test`, scenario
+`taskstats` (screen check `TASKSTATS_SCREEN`).
+
+- **What is counted, and where.** Three spans per thread, each in its
+  own histogram, from the places the scheduler already passes through:
+  **latency** (`make_ready` to `took_cpu`: runnable until a processor
+  took it), **slice** (`switch_away` when another thread is picked: how
+  long it ran), and **blocked** (`began_wait` to `became_ready`: how
+  long it waited). Beside them a count of context switches and, per
+  wait class, the nanoseconds blocked in it. The counters live in
+  `sched::stats::Counters` on `Thread`, under the scheduler's lock
+  where the fields they are made of already are, and nothing in them
+  allocates or divides: an `add` is a bucket index and two increments.
+- **The histogram** (`sched::stats::Hist`) is 47 fixed buckets of
+  nanoseconds: bucket 0 everything under a microsecond, bucket 1 the
+  microsecond itself, then two buckets an octave (`2 * e + half`) up to
+  2^23 us (8.4 s), and one bucket for everything above. A bucket is
+  therefore at most a quarter above the values in it from a microsecond
+  up, which is the resolution the view's percentiles have. A percentile
+  reads the **top** of the bucket its rank falls in, so a reading never
+  understates a span -- a p99 of "2 ms" means at most 2 ms, never "it
+  was 2 ms on average". The scheme is the one OpenTelemetry's
+  exponential histograms use (ROADMAP OT), so the export is a
+  relabelling and not another counter.
+- **Cumulative, differenced by the reader.** The kernel keeps totals
+  and never windows them: op 4 hands over each thread's counts as they
+  stand, and the reader subtracts an older sample. A window of 1, 10 or
+  60 s therefore costs the kernel nothing, needs no decay logic and no
+  epoch, and any reader may choose its own window; the cost is the
+  payload (800 bytes a thread) and 576 bytes resident per thread.
+- **Where a thread waits** (`sched::stats::WaitClass`: None, Event,
+  Timer, Pipe, Socket, Disk, Lock, Input, Process, Other) is gala's own
+  account of itself, not an ABI. Windows' own answer is no use for it:
+  SYSTEM_THREAD_INFORMATION's WaitReason reads `UserRequest` (6) for a
+  thread blocked on an event and for one in a sleep alike, and keeps
+  the last wait's value while the thread runs (measured on a Windows 11
+  machine, build 26200). gala's class comes from the object the wait
+  names where the waiter knows it -- `nt::wait` maps the waited-on
+  `ObjectBody`, so a pipe handle is Pipe and a socket Socket -- and
+  otherwise from the module the wait was prepared in, which
+  `WaitClass::of_site` reads off the `#[track_caller]` wait site. The
+  site's own class wins over a class the waiter named, so a class left
+  by a wait that then did not block cannot be read as a later wait's.
+  Beside the class the view shows the site itself, `file:line` from
+  `src/` on (`tasks::site_tail`), which names the code without naming
+  anybody's build directory.
+- **The record** (op 4, the table in `nt/tasks.rs`): a header with the
+  layout's version, the record size, the processors, the monotonic time
+  the sample was taken at, and the bucket and class counts, so a
+  reader built against another kernel refuses the answer instead of
+  misreading it; then a record per thread with its scheduler id, its
+  process and thread ids (0 for a thread of the kernel's own), CPU
+  nanoseconds, how long it has been waiting now, switches, wait class,
+  wait line, flags (Linux, idle), three texts (name, state, wait file),
+  the three histograms and the per-class blocked nanoseconds. The
+  gatherer counts the threads under the scheduler's lock, reserves
+  outside it, fills under it without allocating, and resolves pids and
+  personality afterwards; threads made in between are counted and
+  logged (`left out N made while listing`) rather than silently
+  dropped.
+- **The view** (Statistics, the fourth navigation entry) is the rows
+  the window gives: CPU share, switches a second, p50/p95/p99 of
+  latency and blocked time, the slice's p50, the wait class, how long
+  the thread has been waiting now, and the wait site -- a waiting
+  thread's last three cells in the wait colour, so a stuck list reads
+  at a glance. Any column sorts it and the search box filters it by
+  what it shows. A processor's idle thread is listed, because where the
+  machine's time went is part of the answer, but always last: a
+  "busiest threads" list an idle processor heads would answer the wrong
+  question. Under the list, the window's blocked time by wait class
+  with each class's share as a bar and how many of the threads shown
+  are waiting in it now -- the half that makes a hang legible, since a
+  program that stops with its time in Pipe and three threads waiting
+  there is a different fault from one whose time is in Lock.
+- **The windows tumble.** `taskmgr::Stats` keeps one reference sample
+  per window and replaces it once it is older than the window, so the
+  span a window actually covers runs from the window's length down to
+  one refresh. The view and the Copy text both say the span they are
+  over ("over 9.4 s"), so a number is never read against a window it
+  did not cover. Sliding windows would need a sample per second per
+  thread; ROADMAP TM keeps them for later.
+- **Copy** (the button left of End task, or Ctrl+C) puts what the view
+  shows on the clipboard as CF_UNICODETEXT: the view's name, the gala
+  build, the uptime the sample was taken at, the window, the sort, the
+  filter, how many rows, then the rows as a Markdown table whose header
+  carries each column's unit (a span carries its own in the cell), and
+  in Statistics the waits as a second table. With a selection it is
+  that row alone, and the text says so. A pipe in a cell becomes `/`,
+  so a command line cannot break the table. The time is the monotonic
+  uptime and not a wall clock: two views are told apart by it without
+  any of the machine's own time leaving with the text. `gala ps --copy`
+  and `gala stats --copy` print the same text, which is how a view
+  reaches an agent on a machine with no screen.
 
 ## The file explorer
 

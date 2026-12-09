@@ -71,15 +71,24 @@
 //! program's to set, and everything past the enumeration is E_NOTIMPL
 //! both ways.
 //!
-//! Limits, each recorded in the ledger when a program meets it:
-//! ReadValueChunk and GetBaseUri are not implemented, DtdProcessing
-//! Parse is taken and the declaration is still not parsed, the
-//! MultiLanguage object is kept and never asked for an encoding (where
-//! gala's decoder does not know one, Windows calls
+//! Every attribute has a line and a position of its own, which is not
+//! the element's: a start tag may be written over as many lines as it
+//! has attributes, and the position is the column its name starts at
+//! ([`gala_xml::Attr`]'s `line` and `pos`; the XML declaration's
+//! pseudo-attributes are placed from where the scan says its data
+//! starts).
+//!
+//! Limits, each recorded in the ledger when a program meets it: a DTD
+//! is not parsed, so DtdProcessing stays Prohibit (XmlLite's own
+//! default) and a program that asks for Parse is told -- a parsed DTD
+//! is a DocumentType node, entity expansion and the attributes an
+//! ATTLIST gives their values, measured on Windows and none of it in
+//! gala's scanner (ROADMAP OF).
+//! The MultiLanguage object is kept and never asked for an
+//! encoding: where gala's decoder does not know the one an XML
+//! declaration names, Windows calls
 //! IMultiLanguage2::GetCharsetInfo on that object and answers
-//! MX_E_ENCODING when the call fails), and the attribute getters answer
-//! with the position of the element's own node, since the scan does not
-//! keep one per attribute.
+//! MX_E_ENCODING when the call fails.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -91,8 +100,7 @@ use crate::{
     E_ACCESSDENIED, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, Guid,
     HResult, IID_ISEQUENTIAL_STREAM, IID_ISTREAM, IID_IUNKNOWN, LEDGER_NOT_IMPLEMENTED,
     LEDGER_OTHER, LEDGER_REACHED, LEDGER_UNSUPPORTED, Obj, S_FALSE, S_OK, VTable, add_ref_of,
-    data1, free_box, guid, not_implemented, push, put, record, record_head, release_of, text,
-    try_box,
+    data1, free_box, guid, push, put, record_head, record_kind, release_of, text, try_box,
 };
 
 /// `IXmlReader` (xmllite.idl).
@@ -137,6 +145,8 @@ const LEVEL_AUTO: isize = 0;
 const LEVEL_FRAGMENT: isize = 1;
 const LEVEL_DOCUMENT: isize = 2;
 const DTD_PROHIBIT: isize = 0;
+/// XmlReaderDtdProcessing_Parse: the whole document type declaration,
+/// which gala's scanner does not read. Refused and recorded.
 const DTD_PARSE: isize = 1;
 
 /// What MaxElementDepth and MaxEntityExpansion are on a reader nobody
@@ -391,6 +401,14 @@ struct Reader {
     /// the same: a document read whole holds the strings of every node
     /// in it until the input is set anew.
     kept: Vec<Names>,
+    /// How far into the value of the node (or the attribute) the reader
+    /// is on ReadValueChunk has got, in UTF-16 units. Every Read and
+    /// every move to an attribute or back starts it over.
+    value_at: usize,
+    /// GetValue has handed this value out whole, so ReadValueChunk has
+    /// nothing left to give (measured: the two are alternative ways of
+    /// reading one value). Cleared with `value_at`.
+    value_whole: bool,
     /// The elements the scan is inside, outermost first, as (namespace,
     /// qualified name, local name): an end tag's event carries no names
     /// and a reader answers for them.
@@ -433,6 +451,8 @@ impl Reader {
             attr: None,
             attr_names: 0,
             kept: Vec::new(),
+            value_at: 0,
+            value_whole: false,
             open: Vec::new(),
             drop_end: false,
             level: LEVEL_DOCUMENT,
@@ -509,6 +529,7 @@ impl Reader {
                     // read is told the place and not nothing.
                     self.node = Node { line: e.line, pos: e.column, ..Node::default() };
                     self.attr = None;
+                    self.restart_value();
                     self.state = STATE_ERROR;
                     self.failed = hr;
                     return hr;
@@ -528,6 +549,8 @@ impl Reader {
     /// The node an event describes, as the reader answers for it.
     fn on(&mut self, event: Event, line: u32, pos: u32) -> HResult {
         self.attr = None;
+        // A new node's value has not been read in chunks yet.
+        self.restart_value();
         self.node = Node { line, ..Node::default() };
         let depth = self.scan.depth() as u32;
         let ok = match event {
@@ -576,7 +599,7 @@ impl Reader {
                 self.node.pos = pos + 4;
                 self.set_node_names("", "", "", &value)
             }
-            Event::Pi { target, data } => {
+            Event::Pi { target, data, data_line, data_pos } => {
                 // The scan refuses an `xml` instruction anywhere but at
                 // the start of the document, so this one is the XML
                 // declaration.
@@ -586,7 +609,7 @@ impl Reader {
                 // Past the '<?', at the target.
                 self.node.pos = pos + 2;
                 if declaration {
-                    self.node.attrs = decl_attrs(&data);
+                    self.node.attrs = decl_attrs(&data, data_line, data_pos);
                     self.set_node_names(&target, &target, "", "")
                 } else {
                     self.set_node_names(&target, &target, "", &data)
@@ -612,7 +635,7 @@ impl Reader {
         {
             // How deep the limit was, for a program stopped by one it
             // did not mean to set.
-            record(b"IXmlReader::Read(MaxElementDepth)", LEDGER_OTHER, self.max_depth as u64);
+            record_kind(b"IXmlReader::Read(MaxElementDepth)", LEDGER_OTHER, self.max_depth as u64);
             self.node = Node { line, pos, ..Node::default() };
             self.attr = None;
             self.state = STATE_ERROR;
@@ -680,23 +703,56 @@ impl Reader {
         self.attr = Some(i);
         S_OK
     }
+
+    /// The value the getters answer with is another one, so
+    /// ReadValueChunk starts it over: every Read, every move to an
+    /// attribute and every move back (measured -- a move back to an
+    /// attribute already read in chunks hands it out again).
+    fn restart_value(&mut self) {
+        self.value_at = 0;
+        self.value_whole = false;
+    }
+
+    /// Where the getters answer from: the attribute the reader has
+    /// moved to, or the node itself. An attribute's own line and
+    /// position, which Windows keeps per attribute and `gala_xml`'s
+    /// scan now does too.
+    fn line_position(&self) -> (u32, u32) {
+        match self.attr.and_then(|i| self.node.attrs.get(i)) {
+            Some(a) => (a.line, a.pos),
+            None => (self.node.line, self.node.pos),
+        }
+    }
 }
 
 /// The XML declaration's pseudo-attributes (`version`, `encoding`,
 /// `standalone`), which a reader hands out as the attributes of the
-/// declaration node: its data as the scan read it, `name="value"` pairs.
+/// declaration node: its data as the scan read it, `name="value"`
+/// pairs. `line` and `pos` are where that data starts, so each
+/// pseudo-attribute is given the line and the column of its own name,
+/// as Windows gives one (measured: `version` at position 7 of
+/// `<?xml version="1.0" encoding="utf-8" standalone="yes"?>`).
 ///
 /// A declaration gala's scanner accepted but cannot be read as pairs
 /// yields none rather than failing the read: the scanner does not check
 /// what a declaration says, which XmlLite does (it has codes of its own
 /// for a declaration's version and encoding; none is measured).
-fn decl_attrs(data: &str) -> Vec<Attr> {
+fn decl_attrs(data: &str, line: u32, pos: u32) -> Vec<Attr> {
     let mut out = Vec::new();
-    let mut rest = data.trim();
-    while !rest.is_empty() {
+    // Where `rest` starts, counted as the document counts characters.
+    let mut at = (line, pos);
+    let mut rest = data;
+    loop {
+        at = step_over(at, rest.len() - rest.trim_start().len(), rest);
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
         let Some((name, tail)) = rest.split_once('=') else {
             break;
         };
+        // The name's own place, before the '=' and anything after it.
+        let name_at = at;
         let tail = tail.trim_start();
         let Some(quote) = tail.chars().next() else {
             break;
@@ -704,15 +760,20 @@ fn decl_attrs(data: &str) -> Vec<Attr> {
         if quote != '"' && quote != '\'' {
             break;
         }
-        let Some((value, tail)) = tail[1..].split_once(quote) else {
+        let Some((value, after)) = tail[1..].split_once(quote) else {
             break;
         };
-        let name = name.trim();
+        // Past `name`, the '=', the white space the value's quote was
+        // found past, the quote, the value and the closing quote.
+        at = step_over(at, rest.len() - after.len(), rest);
+        let name = name.trim_end();
         let mut attr = Attr {
             ns: String::new(),
             name: String::new(),
             qname: String::new(),
             value: String::new(),
+            line: name_at.0,
+            pos: name_at.1,
         };
         // An attribute whose strings do not fit in memory is left out,
         // as is everything after it.
@@ -729,9 +790,23 @@ fn decl_attrs(data: &str) -> Vec<Attr> {
         if !push(&mut out, attr) {
             break;
         }
-        rest = tail.trim_start();
+        rest = after;
     }
     out
+}
+
+/// `at` moved over the first `bytes` bytes of `s`, as the document
+/// counts a place: the line, and the character within it from 1.
+fn step_over((mut line, mut pos): (u32, u32), bytes: usize, s: &str) -> (u32, u32) {
+    for c in s[..bytes.min(s.len())].chars() {
+        if c == '\n' {
+            line += 1;
+            pos = 1;
+        } else {
+            pos += 1;
+        }
+    }
+    (line, pos)
 }
 
 // ---------------------------------------------------------------------
@@ -761,7 +836,7 @@ fn stream_of(input: Obj) -> Result<Obj, HResult> {
     // An input that is not a stream: XmlLite also takes an
     // IXmlReaderInput (CreateXmlReaderInputWithEncodingName), which
     // gala does not make.
-    record(b"IXmlReader::SetInput(not a stream)", LEDGER_UNSUPPORTED, 0);
+    record_kind(b"IXmlReader::SetInput(not a stream)", LEDGER_UNSUPPORTED, 0);
     Err(E_NOINTERFACE)
 }
 
@@ -789,7 +864,7 @@ fn read_all(stream: Obj) -> Result<Vec<u8>, HResult> {
         };
         bytes.truncate(had + (got as usize).min(CHUNK));
         if hr < 0 {
-            record(b"IXmlReader::SetInput(stream read)", LEDGER_OTHER, hr as u32 as u64);
+            record_kind(b"IXmlReader::SetInput(stream read)", LEDGER_OTHER, hr as u32 as u64);
             return Err(hr);
         }
         if got == 0 {
@@ -820,16 +895,16 @@ pub extern "system" fn CreateXmlReader(riid: *const Guid, out: *mut Obj, malloc:
     // SAFETY: the caller's IID.
     let iid = unsafe { *riid };
     if iid != IID_IXML_READER && iid != IID_IUNKNOWN {
-        record(b"CreateXmlReader(iid)", LEDGER_UNSUPPORTED, data1(&iid));
+        record_kind(b"CreateXmlReader(iid)", LEDGER_UNSUPPORTED, data1(&iid));
         return E_NOINTERFACE;
     }
     if !malloc.is_null() {
         // A caller's IMalloc: the reader allocates from gala's heap
         // instead, which the ledger says rather than leaving it to be
         // guessed at.
-        record(b"CreateXmlReader(IMalloc)", LEDGER_UNSUPPORTED, 0);
+        record_kind(b"CreateXmlReader(IMalloc)", LEDGER_UNSUPPORTED, 0);
     }
-    record(b"CreateXmlReader", LEDGER_REACHED, 0);
+    record_kind(b"CreateXmlReader", LEDGER_REACHED, 0);
     match try_box(Reader::new()) {
         Some(p) => {
             put(out, p.cast());
@@ -847,7 +922,7 @@ extern "system" fn query_interface(this: Obj, riid: *const Guid, out: *mut Obj) 
     // SAFETY: the caller's IID.
     let iid = unsafe { *riid };
     if iid != IID_IXML_READER && iid != IID_IUNKNOWN {
-        record(b"IXmlReader::QueryInterface(iid)", LEDGER_UNSUPPORTED, data1(&iid));
+        record_kind(b"IXmlReader::QueryInterface(iid)", LEDGER_UNSUPPORTED, data1(&iid));
         return E_NOINTERFACE;
     }
     add_ref(this);
@@ -876,6 +951,7 @@ extern "system" fn release(this: Obj) -> u32 {
 extern "system" fn set_input(this: Obj, input: Obj) -> HResult {
     let r = obj(this);
     r.reset();
+    r.restart_value();
     if input.is_null() {
         // SetInput(NULL) gives the input up. The reader is Initial, as
         // one given a stream is, and has nothing to read (measured).
@@ -895,7 +971,7 @@ extern "system" fn set_input(this: Obj, input: Obj) -> HResult {
     // reader's successful parses leave nothing behind, so a program that
     // read a document and then called it corrupt could not be told from
     // one that never got the bytes.
-    record(b"IXmlReader::SetInput", LEDGER_REACHED, bytes.len() as u64);
+    record_kind(b"IXmlReader::SetInput", LEDGER_REACHED, bytes.len() as u64);
     match gala_xml::decode(&bytes) {
         Ok(text) => r.text = text,
         // Bytes that are not the encoding they are taken for: the input
@@ -930,7 +1006,7 @@ extern "system" fn get_property(this: Obj, property: u32, value: *mut isize) -> 
         PROP_MAX_ELEMENT_DEPTH => r.max_depth,
         PROP_MAX_ENTITY_EXPANSION => r.max_entity,
         _ => {
-            record(
+            record_kind(
                 b"IXmlReader::GetProperty(property)",
                 LEDGER_NOT_IMPLEMENTED,
                 u64::from(property),
@@ -947,7 +1023,7 @@ extern "system" fn set_property(this: Obj, property: u32, value: isize) -> HResu
     if property > PROP_MAX_ENTITY_EXPANSION {
         // The property and the value it was given, as one detail.
         let detail = (u64::from(property) << 32) | (value as u64 & 0xffff_ffff);
-        record(b"IXmlReader::SetProperty(property)", LEDGER_UNSUPPORTED, detail);
+        record_kind(b"IXmlReader::SetProperty(property)", LEDGER_UNSUPPORTED, detail);
         return E_NOTIMPL;
     }
     // ReadState is the reader's own, and once a read has happened
@@ -976,7 +1052,7 @@ extern "system" fn set_property(this: Obj, property: u32, value: isize) -> HResu
                 // does not know an encoding, Windows asks this object
                 // for the character set, so a document in one is
                 // refused here and read there.
-                record(b"IXmlReader::SetProperty(MultiLanguage)", LEDGER_UNSUPPORTED, 0);
+                record_kind(b"IXmlReader::SetProperty(MultiLanguage)", LEDGER_UNSUPPORTED, 0);
             }
             S_OK
         }
@@ -995,18 +1071,23 @@ extern "system" fn set_property(this: Obj, property: u32, value: isize) -> HResu
             r.random_access = value;
             S_OK
         }
+        // A DTD is not parsed, and a program that asks for one is
+        // told so under the name it asked by: Parse is a whole
+        // document type declaration -- a DocumentType node, entity
+        // expansion and the attributes an ATTLIST gives their values
+        // (IsDefault true), measured on Windows -- and gala's scanner
+        // reads none of it. Its own row rather than the general one,
+        // because this is the limit a program asked for and not a
+        // property nobody has implemented (ROADMAP OF, ARCHITECTURE
+        // "xmllite").
         PROP_DTD_PROCESSING => match value {
-            DTD_PROHIBIT | DTD_PARSE => {
-                if value == DTD_PARSE {
-                    // Taken, and a document type declaration is still
-                    // not parsed: a program that asked for one gets
-                    // WC_E_DTDPROHIBITED at the read that meets it,
-                    // where Windows hands out the declaration as a node
-                    // and expands its entities.
-                    record(b"IXmlReader::SetProperty(DtdProcessing) parse", LEDGER_UNSUPPORTED, 0);
-                }
+            DTD_PROHIBIT => {
                 r.dtd = value;
                 S_OK
+            }
+            DTD_PARSE => {
+                record_kind(b"IXmlReader::SetProperty(DtdProcessing Parse)", LEDGER_UNSUPPORTED, 0);
+                E_NOTIMPL
             }
             _ => E_INVALIDARG,
         },
@@ -1058,11 +1139,14 @@ extern "system" fn get_node_type(this: Obj, ty: *mut u32) -> HResult {
 }
 
 extern "system" fn move_to_first_attribute(this: Obj) -> HResult {
-    obj(this).move_to(0)
+    let r = obj(this);
+    r.restart_value();
+    r.move_to(0)
 }
 
 extern "system" fn move_to_next_attribute(this: Obj) -> HResult {
     let r = obj(this);
+    r.restart_value();
     let next = r.attr.map_or(0, |i| i + 1);
     r.move_to(next)
 }
@@ -1079,6 +1163,7 @@ extern "system" fn move_to_attribute_by_name(
     // No namespace asked for means the attributes in none, which is
     // where an unprefixed attribute is.
     let ns = text(ns).unwrap_or_default();
+    r.restart_value();
     let found = r.node.attrs.iter().position(|a| a.name == local && a.ns == ns);
     match found {
         Some(i) => r.move_to(i),
@@ -1092,51 +1177,132 @@ extern "system" fn move_to_element(this: Obj) -> HResult {
         // Not on an attribute: nothing to go back from.
         return S_FALSE;
     }
+    // The element's own value again, from its start.
+    r.restart_value();
     S_OK
 }
 
-/// One of the five string getters: the string of the attribute the
-/// reader has moved to, or of the node itself.
-macro_rules! getter {
-    ($name:ident, $field:ident) => {
-        extern "system" fn $name(this: Obj, out: *mut *const u16, len: *mut u32) -> HResult {
-            if out.is_null() {
-                return E_INVALIDARG;
-            }
-            let names = obj(this).names();
-            put(out, names.$field.ptr());
-            put(len, names.$field.len());
-            S_OK
-        }
-    };
+/// One of the four name getters: the string of the attribute the reader
+/// has moved to, or of the node itself. Each slot is a function of its
+/// own rather than a macro's expansion, so that the generator reading
+/// this file's `extern "system" fn`s finds every one of them (`cargo
+/// xtask gen-trace`).
+fn name_of(this: Obj, out: *mut *const u16, len: *mut u32, of: fn(&Names) -> &Wide) -> HResult {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let s = of(obj(this).names());
+    put(out, s.ptr());
+    put(len, s.len());
+    S_OK
 }
 
-getter!(get_qualified_name, qname);
-getter!(get_namespace_uri, ns);
-getter!(get_local_name, local);
-getter!(get_prefix, prefix);
-getter!(get_value, value);
-
-extern "system" fn read_value_chunk(
-    _this: Obj,
-    _buf: *mut u16,
-    _len: u32,
-    _read: *mut u32,
-) -> HResult {
-    // A value is handed out whole by GetValue; nothing gala runs reads
-    // one in chunks.
-    not_implemented(b"IXmlReader::ReadValueChunk")
+extern "system" fn get_qualified_name(this: Obj, out: *mut *const u16, len: *mut u32) -> HResult {
+    name_of(this, out, len, |n| &n.qname)
 }
 
+extern "system" fn get_namespace_uri(this: Obj, out: *mut *const u16, len: *mut u32) -> HResult {
+    name_of(this, out, len, |n| &n.ns)
+}
+
+extern "system" fn get_local_name(this: Obj, out: *mut *const u16, len: *mut u32) -> HResult {
+    name_of(this, out, len, |n| &n.local)
+}
+
+extern "system" fn get_prefix(this: Obj, out: *mut *const u16, len: *mut u32) -> HResult {
+    name_of(this, out, len, |n| &n.prefix)
+}
+
+/// GetValue: what is left of the value from where ReadValueChunk has
+/// got to, and the whole of it when no chunk has been read (measured).
+/// It does not move that cursor -- a second GetValue answers the same
+/// again -- but it hands the value out whole, so every later
+/// ReadValueChunk on this node answers S_FALSE: the two are alternative
+/// ways of reading one value, not two readers of it.
+extern "system" fn get_value(this: Obj, out: *mut *const u16, len: *mut u32) -> HResult {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let r = obj(this);
+    r.value_whole = true;
+    let s = &r.names().value;
+    let at = r.value_at.min(s.len() as usize);
+    // SAFETY: `at` units into a NUL-terminated string of at least that
+    // many units, so the result is still NUL-terminated.
+    let p = unsafe { s.ptr().add(at) };
+    put(out, p);
+    put(len, s.len() - at as u32);
+    S_OK
+}
+
+/// ReadValueChunk: up to `len` UTF-16 units of the value from where the
+/// last chunk stopped, and S_FALSE having read nothing once it is
+/// exhausted. All of it measured on Windows (`user/xmllite_test`):
+///
+/// - a chunk size of 0 is S_OK having read nothing, and leaves the
+///   cursor where it was;
+/// - a surrogate pair is one character and is never split -- a call
+///   with room for only its first half writes neither and stops short,
+///   so the next call hands the pair over whole;
+/// - a node with no value (an element, an end tag), a reader with no
+///   input, one past the end and one that refused its document all
+///   answer S_FALSE, which falls out of there being no value to read
+///   rather than being tested for;
+/// - a value GetValue has handed out whole answers S_FALSE as well, and
+///   moving to another attribute or reading the next node starts over.
+///
+/// A NULL buffer with room asked for is gala's own answer
+/// (E_INVALIDARG): Windows faults on it, and a fault is not a contract
+/// worth copying.
+extern "system" fn read_value_chunk(this: Obj, buf: *mut u16, len: u32, read: *mut u32) -> HResult {
+    let r = obj(this);
+    put(read, 0);
+    if len == 0 {
+        // Room for nothing is read as nothing, and the cursor stays.
+        return S_OK;
+    }
+    if buf.is_null() {
+        return E_INVALIDARG;
+    }
+    if r.value_whole {
+        return S_FALSE;
+    }
+    let value = &r.names().value;
+    let (base, total) = (value.ptr(), value.len() as usize);
+    let at = r.value_at.min(total);
+    let mut n = (total - at).min(len as usize);
+    // Stop before a pair this chunk has room for only half of.
+    // SAFETY: unit `at + n - 1` of `total` the value holds.
+    if n > 0 && at + n < total && is_high_surrogate(unsafe { *base.add(at + n - 1) }) {
+        n -= 1;
+    }
+    if n == 0 {
+        return S_FALSE;
+    }
+    // SAFETY: the caller's buffer holds `len` units and `n` is at most
+    // that; the source is `n` units from `at` of the `total` the value
+    // holds, which is this reader's own memory and so does not overlap
+    // the caller's buffer.
+    unsafe { core::ptr::copy_nonoverlapping(base.add(at), buf, n) };
+    r.value_at = at + n;
+    put(read, n as u32);
+    S_OK
+}
+
+/// The first half of a surrogate pair.
+fn is_high_surrogate(unit: u16) -> bool {
+    (0xd800..0xdc00).contains(&unit)
+}
+
+/// GetBaseUri: the empty string, which is what Windows answers for a
+/// reader whose input is a stream (measured: S_OK, length 0) -- and
+/// gala's reader is only ever given a stream, never a URI to resolve
+/// against. An empty string rather than a refusal because a caller
+/// reads the pointer it was handed: a method that answered E_NOTIMPL
+/// and left that pointer alone would be read through, and the
+/// uninitialized value there is a crash in the program rather than a
+/// gap in the ledger.
 extern "system" fn get_base_uri(_this: Obj, out: *mut *const u16, len: *mut u32) -> HResult {
-    // The reader is given a stream, not a URI to resolve against, so it
-    // has no base URI -- and Windows' reader answers that with S_OK and
-    // an empty string in every state, not with a refusal (measured in
-    // `xmllite_test`). The difference is what the program reads: a
-    // refusal that leaves the caller's pointer alone hands it whatever
-    // its own stack held where a URI was meant to be, and one that reads
-    // to the NUL without looking at the HRESULT walks off into it. An
-    // empty string is read as an empty string.
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -1155,12 +1321,12 @@ extern "system" fn is_empty_element(this: Obj) -> i32 {
 }
 
 extern "system" fn get_line_number(this: Obj, line: *mut u32) -> HResult {
-    put(line, obj(this).node.line);
+    put(line, obj(this).line_position().0);
     S_OK
 }
 
 extern "system" fn get_line_position(this: Obj, position: *mut u32) -> HResult {
-    put(position, obj(this).node.pos);
+    put(position, obj(this).line_position().1);
     S_OK
 }
 
@@ -1180,33 +1346,270 @@ extern "system" fn is_eof(this: Obj) -> i32 {
     i32::from(obj(this).state == STATE_END_OF_FILE)
 }
 
+// IXmlReader's twenty-six methods, as the ledger spells them and so as
+// a `trace_from=` value names them. This DLL's slots are named in
+// snake_case, so each names its own method rather than deriving it from
+// a prefix, and a slot no directive explains fails `cargo xtask
+// gen-trace` -- which is how a method added to the vtable cannot be
+// left untraced. QueryInterface, AddRef and Release are not wrapped:
+// every program calls them on every object and they say nothing about
+// what it is trying to do.
+// gen-trace fn set_input IXmlReader::SetInput
+// gen-trace fn get_property IXmlReader::GetProperty
+// gen-trace fn set_property IXmlReader::SetProperty
+// gen-trace fn read IXmlReader::Read
+// gen-trace fn get_node_type IXmlReader::GetNodeType
+// gen-trace fn move_to_first_attribute IXmlReader::MoveToFirstAttribute
+// gen-trace fn move_to_next_attribute IXmlReader::MoveToNextAttribute
+// gen-trace fn move_to_attribute_by_name IXmlReader::MoveToAttributeByName
+// gen-trace fn move_to_element IXmlReader::MoveToElement
+// gen-trace fn get_qualified_name IXmlReader::GetQualifiedName
+// gen-trace fn get_namespace_uri IXmlReader::GetNamespaceUri
+// gen-trace fn get_local_name IXmlReader::GetLocalName
+// gen-trace fn get_prefix IXmlReader::GetPrefix
+// gen-trace fn get_value IXmlReader::GetValue
+// gen-trace fn read_value_chunk IXmlReader::ReadValueChunk
+// gen-trace fn get_base_uri IXmlReader::GetBaseUri
+// gen-trace fn is_default IXmlReader::IsDefault
+// gen-trace fn is_empty_element IXmlReader::IsEmptyElement
+// gen-trace fn get_line_number IXmlReader::GetLineNumber
+// gen-trace fn get_line_position IXmlReader::GetLinePosition
+// gen-trace fn get_attribute_count IXmlReader::GetAttributeCount
+// gen-trace fn get_depth IXmlReader::GetDepth
+// gen-trace fn is_eof IXmlReader::IsEOF
 /// IXmlReader's vtable, in xmllite.h's order (`user/xmllite_test` calls
 /// every slot by its number).
 static READER_VTABLE: VTable<26> = VTable([
     query_interface as *const (),
     add_ref as *const (),
     release as *const (),
-    set_input as *const (),
-    get_property as *const (),
-    set_property as *const (),
-    read as *const (),
-    get_node_type as *const (),
-    move_to_first_attribute as *const (),
-    move_to_next_attribute as *const (),
-    move_to_attribute_by_name as *const (),
-    move_to_element as *const (),
-    get_qualified_name as *const (),
-    get_namespace_uri as *const (),
-    get_local_name as *const (),
-    get_prefix as *const (),
-    get_value as *const (),
-    read_value_chunk as *const (),
-    get_base_uri as *const (),
-    is_default as *const (),
-    is_empty_element as *const (),
-    get_line_number as *const (),
-    get_line_position as *const (),
-    get_attribute_count as *const (),
-    get_depth as *const (),
-    is_eof as *const (),
+    traced::set_input as *const (),
+    traced::get_property as *const (),
+    traced::set_property as *const (),
+    traced::read as *const (),
+    traced::get_node_type as *const (),
+    traced::move_to_first_attribute as *const (),
+    traced::move_to_next_attribute as *const (),
+    traced::move_to_attribute_by_name as *const (),
+    traced::move_to_element as *const (),
+    traced::get_qualified_name as *const (),
+    traced::get_namespace_uri as *const (),
+    traced::get_local_name as *const (),
+    traced::get_prefix as *const (),
+    traced::get_value as *const (),
+    traced::read_value_chunk as *const (),
+    traced::get_base_uri as *const (),
+    traced::is_default as *const (),
+    traced::is_empty_element as *const (),
+    traced::get_line_number as *const (),
+    traced::get_line_position as *const (),
+    traced::get_attribute_count as *const (),
+    traced::get_depth as *const (),
+    traced::is_eof as *const (),
 ]);
+
+// ==== generated by `cargo xtask gen-trace`: do not edit ====
+/// The wrapper of every vtable slot of this module: each records
+/// the first call that reaches its method, and every call at all
+/// once `trace_from=` has armed one (`cargo xtask gen-trace`).
+pub(crate) mod traced {
+    use super::*;
+    /// IXmlReader::GetAttributeCount, traced.
+    pub(super) extern "system" fn get_attribute_count(this: Obj, count: *mut u32) -> HResult {
+        crate::traced!(b"IXmlReader::GetAttributeCount", [this, count]);
+        let answer = super::get_attribute_count(this, count);
+        crate::answered_call!(b"IXmlReader::GetAttributeCount", answer);
+        answer
+    }
+    /// IXmlReader::GetBaseUri, traced.
+    pub(super) extern "system" fn get_base_uri(
+        _this: Obj,
+        out: *mut *const u16,
+        len: *mut u32,
+    ) -> HResult {
+        crate::traced!(b"IXmlReader::GetBaseUri", [_this, out, len]);
+        let answer = super::get_base_uri(_this, out, len);
+        crate::answered_call!(b"IXmlReader::GetBaseUri", answer);
+        answer
+    }
+    /// IXmlReader::GetDepth, traced.
+    pub(super) extern "system" fn get_depth(this: Obj, depth: *mut u32) -> HResult {
+        crate::traced!(b"IXmlReader::GetDepth", [this, depth]);
+        let answer = super::get_depth(this, depth);
+        crate::answered_call!(b"IXmlReader::GetDepth", answer);
+        answer
+    }
+    /// IXmlReader::GetLineNumber, traced.
+    pub(super) extern "system" fn get_line_number(this: Obj, line: *mut u32) -> HResult {
+        crate::traced!(b"IXmlReader::GetLineNumber", [this, line]);
+        let answer = super::get_line_number(this, line);
+        crate::answered_call!(b"IXmlReader::GetLineNumber", answer);
+        answer
+    }
+    /// IXmlReader::GetLinePosition, traced.
+    pub(super) extern "system" fn get_line_position(this: Obj, position: *mut u32) -> HResult {
+        crate::traced!(b"IXmlReader::GetLinePosition", [this, position]);
+        let answer = super::get_line_position(this, position);
+        crate::answered_call!(b"IXmlReader::GetLinePosition", answer);
+        answer
+    }
+    /// IXmlReader::GetLocalName, traced.
+    pub(super) extern "system" fn get_local_name(
+        this: Obj,
+        out: *mut *const u16,
+        len: *mut u32,
+    ) -> HResult {
+        crate::traced!(b"IXmlReader::GetLocalName", [this, out, len]);
+        let answer = super::get_local_name(this, out, len);
+        crate::answered_call!(b"IXmlReader::GetLocalName", answer);
+        answer
+    }
+    /// IXmlReader::GetNamespaceUri, traced.
+    pub(super) extern "system" fn get_namespace_uri(
+        this: Obj,
+        out: *mut *const u16,
+        len: *mut u32,
+    ) -> HResult {
+        crate::traced!(b"IXmlReader::GetNamespaceUri", [this, out, len]);
+        let answer = super::get_namespace_uri(this, out, len);
+        crate::answered_call!(b"IXmlReader::GetNamespaceUri", answer);
+        answer
+    }
+    /// IXmlReader::GetNodeType, traced.
+    pub(super) extern "system" fn get_node_type(this: Obj, ty: *mut u32) -> HResult {
+        crate::traced!(b"IXmlReader::GetNodeType", [this, ty]);
+        let answer = super::get_node_type(this, ty);
+        crate::answered_call!(b"IXmlReader::GetNodeType", answer);
+        answer
+    }
+    /// IXmlReader::GetPrefix, traced.
+    pub(super) extern "system" fn get_prefix(
+        this: Obj,
+        out: *mut *const u16,
+        len: *mut u32,
+    ) -> HResult {
+        crate::traced!(b"IXmlReader::GetPrefix", [this, out, len]);
+        let answer = super::get_prefix(this, out, len);
+        crate::answered_call!(b"IXmlReader::GetPrefix", answer);
+        answer
+    }
+    /// IXmlReader::GetProperty, traced.
+    pub(super) extern "system" fn get_property(
+        this: Obj,
+        property: u32,
+        value: *mut isize,
+    ) -> HResult {
+        crate::traced!(b"IXmlReader::GetProperty", [this, property, value]);
+        let answer = super::get_property(this, property, value);
+        crate::answered_call!(b"IXmlReader::GetProperty", answer);
+        answer
+    }
+    /// IXmlReader::GetQualifiedName, traced.
+    pub(super) extern "system" fn get_qualified_name(
+        this: Obj,
+        out: *mut *const u16,
+        len: *mut u32,
+    ) -> HResult {
+        crate::traced!(b"IXmlReader::GetQualifiedName", [this, out, len]);
+        let answer = super::get_qualified_name(this, out, len);
+        crate::answered_call!(b"IXmlReader::GetQualifiedName", answer);
+        answer
+    }
+    /// IXmlReader::GetValue, traced.
+    pub(super) extern "system" fn get_value(
+        this: Obj,
+        out: *mut *const u16,
+        len: *mut u32,
+    ) -> HResult {
+        crate::traced!(b"IXmlReader::GetValue", [this, out, len]);
+        let answer = super::get_value(this, out, len);
+        crate::answered_call!(b"IXmlReader::GetValue", answer);
+        answer
+    }
+    /// IXmlReader::IsDefault, traced.
+    pub(super) extern "system" fn is_default(_this: Obj) -> i32 {
+        crate::traced!(b"IXmlReader::IsDefault", [_this]);
+        let answer = super::is_default(_this);
+        crate::answered_call!(b"IXmlReader::IsDefault", answer);
+        answer
+    }
+    /// IXmlReader::IsEmptyElement, traced.
+    pub(super) extern "system" fn is_empty_element(this: Obj) -> i32 {
+        crate::traced!(b"IXmlReader::IsEmptyElement", [this]);
+        let answer = super::is_empty_element(this);
+        crate::answered_call!(b"IXmlReader::IsEmptyElement", answer);
+        answer
+    }
+    /// IXmlReader::IsEOF, traced.
+    pub(super) extern "system" fn is_eof(this: Obj) -> i32 {
+        crate::traced!(b"IXmlReader::IsEOF", [this]);
+        let answer = super::is_eof(this);
+        crate::answered_call!(b"IXmlReader::IsEOF", answer);
+        answer
+    }
+    /// IXmlReader::MoveToAttributeByName, traced.
+    pub(super) extern "system" fn move_to_attribute_by_name(
+        this: Obj,
+        local: *const u16,
+        ns: *const u16,
+    ) -> HResult {
+        crate::traced!(b"IXmlReader::MoveToAttributeByName", [this, local, ns]);
+        let answer = super::move_to_attribute_by_name(this, local, ns);
+        crate::answered_call!(b"IXmlReader::MoveToAttributeByName", answer);
+        answer
+    }
+    /// IXmlReader::MoveToElement, traced.
+    pub(super) extern "system" fn move_to_element(this: Obj) -> HResult {
+        crate::traced!(b"IXmlReader::MoveToElement", [this]);
+        let answer = super::move_to_element(this);
+        crate::answered_call!(b"IXmlReader::MoveToElement", answer);
+        answer
+    }
+    /// IXmlReader::MoveToFirstAttribute, traced.
+    pub(super) extern "system" fn move_to_first_attribute(this: Obj) -> HResult {
+        crate::traced!(b"IXmlReader::MoveToFirstAttribute", [this]);
+        let answer = super::move_to_first_attribute(this);
+        crate::answered_call!(b"IXmlReader::MoveToFirstAttribute", answer);
+        answer
+    }
+    /// IXmlReader::MoveToNextAttribute, traced.
+    pub(super) extern "system" fn move_to_next_attribute(this: Obj) -> HResult {
+        crate::traced!(b"IXmlReader::MoveToNextAttribute", [this]);
+        let answer = super::move_to_next_attribute(this);
+        crate::answered_call!(b"IXmlReader::MoveToNextAttribute", answer);
+        answer
+    }
+    /// IXmlReader::Read, traced.
+    pub(super) extern "system" fn read(this: Obj, ty: *mut u32) -> HResult {
+        crate::traced!(b"IXmlReader::Read", [this, ty]);
+        let answer = super::read(this, ty);
+        crate::answered_call!(b"IXmlReader::Read", answer);
+        answer
+    }
+    /// IXmlReader::ReadValueChunk, traced.
+    pub(super) extern "system" fn read_value_chunk(
+        this: Obj,
+        buf: *mut u16,
+        len: u32,
+        read: *mut u32,
+    ) -> HResult {
+        crate::traced!(b"IXmlReader::ReadValueChunk", [this, buf, len, read]);
+        let answer = super::read_value_chunk(this, buf, len, read);
+        crate::answered_call!(b"IXmlReader::ReadValueChunk", answer);
+        answer
+    }
+    /// IXmlReader::SetInput, traced.
+    pub(super) extern "system" fn set_input(this: Obj, input: Obj) -> HResult {
+        crate::traced!(b"IXmlReader::SetInput", [this, input]);
+        let answer = super::set_input(this, input);
+        crate::answered_call!(b"IXmlReader::SetInput", answer);
+        answer
+    }
+    /// IXmlReader::SetProperty, traced.
+    pub(super) extern "system" fn set_property(this: Obj, property: u32, value: isize) -> HResult {
+        crate::traced!(b"IXmlReader::SetProperty", [this, property, value]);
+        let answer = super::set_property(this, property, value);
+        crate::answered_call!(b"IXmlReader::SetProperty", answer);
+        answer
+    }
+}

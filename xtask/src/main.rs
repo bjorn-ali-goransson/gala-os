@@ -217,6 +217,9 @@ struct Dll {
 const USER_DLLS: &[Dll] = &[
     Dll { package: "testdll", file: "testdll.dll", exported_as: "testdll.dll" },
     Dll { package: "testdll2", file: "testdll2.dll", exported_as: "testdll2.dll" },
+    // Looks an export up on its caller's behalf, so that one row of a
+    // run names a caller that is not the program (getprocaddress_test).
+    Dll { package: "testgpa", file: "testgpa.dll", exported_as: "testgpa.dll" },
     // Imports testdll's ordinal 2, which has no export (loader_test).
     Dll { package: "testdll_gap", file: "testdll_gap.dll", exported_as: "testdll_gap.dll" },
     // imagetrim_test's DLL of known contents.
@@ -676,6 +679,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("kernel32_test", "combase.dll", "Windows/System32"),
     ("kernel32_test", "testdll.dll", "gala"),
     ("kernel32_test", "testdll2.dll", "gala/lib"),
+    ("getprocaddress_test", "ntdll.dll", "Windows/System32"),
+    ("getprocaddress_test", "kernel32.dll", "Windows/System32"),
+    ("getprocaddress_test", "testdll.dll", "gala"),
+    ("getprocaddress_test", "testgpa.dll", "gala"),
     ("missing_import_test", "ntdll.dll", "Windows/System32"),
     ("missing_import_test", "kernel32.dll", "Windows/System32"),
     ("dpapi_test", "ntdll.dll", "Windows/System32"),
@@ -1670,6 +1677,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("taskmgr", "user32.dll", "Windows/System32"),
     ("taskmgr", "gdi32.dll", "Windows/System32"),
     ("taskmgr", "target/wsl/bb-rootfs.tar", "gala"),
+    ("taskstats", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("taskstats", "user/bin/taskmgr.exe", "Windows/System32"),
+    ("taskstats", "ntdll.dll", "Windows/System32"),
+    ("taskstats", "kernel32.dll", "Windows/System32"),
+    ("taskstats", "advapi32.dll", "Windows/System32"),
+    ("taskstats", "bcryptprimitives.dll", "Windows/System32"),
+    ("taskstats", "user32.dll", "Windows/System32"),
+    ("taskstats", "gdi32.dll", "Windows/System32"),
     // The file explorer (ROADMAP EX): gala's explorer.exe where Windows
     // has it (Win+E, the start menu's tile), shell32's namespace, wsl.exe
     // and the busybox distribution explorer_test browses into.
@@ -3788,6 +3803,7 @@ const USER_PROGRAMS: &[&str] = &[
     "handover_k32_test",
     "handover_net_test",
     "loader_test",
+    "getprocaddress_test",
     "smp_test",
     "smpsched_test",
     "smpmem_test",
@@ -3840,6 +3856,7 @@ const USER_PROGRAMS: &[&str] = &[
     "wsl_test",
     "taskmgr",
     "taskmgr_test",
+    "taskstats_test",
     "explorer",
     "explorer_test",
     "conpty_test",
@@ -4063,6 +4080,7 @@ const BOOT_TEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// printed its marker at 141 s, after 120 s had ended its VM).
 const SLOW_SCENARIOS: &[&str] = &[
     "taskmgr",
+    "taskstats",
     "explorer",
     "memload_test",
     "java_version",
@@ -6522,6 +6540,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "start_menu",
     "desktop_at_boot",
     "taskmgr",
+    "taskstats",
     "explorer",
     "linux_menu",
     "tray_test",
@@ -7633,6 +7652,58 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // told the name is absent, which is the work.
             r#"ledger: {"service":"testdll.dll!gala_no_body","what":"stub refused""#,
             "loader_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // What a program finds with GetProcAddress, and the ledger rows
+        // that make those lookups as visible as an import table's
+        // entries (ROADMAP AG step 9, `tools/lookup_survey.py`): each row
+        // names the module the export was looked for in, the export, and
+        // the module that asked, with `: not found` and the loader's
+        // status when nothing was handed back.
+        name: "getprocaddress_test",
+        cmdline: "qemu_exit run=getprocaddress_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            // A lookup that found its export. Nothing recorded these
+            // before, so every export a program found this way was
+            // invisible to the gap lists read off import tables.
+            r#"ledger: {"service":"testdll.dll!gala_add(looked up by getprocaddress_test.exe)","what":"looked up","detail":0,"#,
+            // The same export asked for by ordinal is a row of its own:
+            // a program that looks up by number names nothing a reader
+            // could grep for, and `#1` is what a report can show instead.
+            r#"ledger: {"service":"testdll.dll!#1(looked up by getprocaddress_test.exe)","what":"looked up","detail":0,"#,
+            // A name testdll does not export: `: not found`, with
+            // STATUS_ENTRYPOINT_NOT_FOUND (0xc0000139) as the detail.
+            r#"ledger: {"service":"testdll.dll!gala_absent_from_exe(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225785,"#,
+            // The same question asked from inside testgpa.dll. The
+            // caller's module is what groups a run's lookups by the
+            // program (or the DLL) that wanted them, so this row must
+            // name testgpa.dll and not the program that called it.
+            r#"ledger: {"service":"testdll.dll!gala_absent_from_dll(looked up by testgpa.dll): not found","what":"looked up","detail":3221225785,"#,
+            // An ordinal with no export: STATUS_ORDINAL_NOT_FOUND
+            // (0xc0000138), a different gap from a missing name.
+            r#"ledger: {"service":"testdll.dll!#2(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225784,"#,
+            // Ordinal 0, which a null name pointer is: refused before
+            // the loader is asked at all (STATUS_INVALID_PARAMETER,
+            // 0xc000000d). Both calls are the one row, hit twice.
+            r#"ledger: {"service":"testdll.dll!#0(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225485,"hits":2,"#,
+            // A handle the loader knows no module at: the module cannot
+            // be named (`?`) and the row says that much rather than
+            // nothing (STATUS_DLL_NOT_FOUND, 0xc0000135).
+            r#"ledger: {"service":"?!gala_add(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225781,"#,
+            // kernel32 exports GetProcAddress and no wide or ANSI twin:
+            // the row that says the argument is ANSI and nothing else.
+            r#"ledger: {"service":"kernel32.dll!GetProcAddressW(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225785,"#,
+            // A `.gstub` export is refused, so the lookup's own row says
+            // not found while the loader's row beside it says the export
+            // is there and only the body is unwritten -- the two rows
+            // together are what name the work.
+            r#"ledger: {"service":"testdll.dll!gala_no_body(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225785,"#,
+            r#"ledger: {"service":"testdll.dll!gala_no_body","what":"stub refused""#,
+            r#"ledger: {"service":"testdll.dll!gala_absent_from_exe","what":"missing export""#,
+            "getprocaddress_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -9027,12 +9098,16 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // The refusal of IDWriteFactory1 is expected here because the
         // test program itself cannot be: it runs on Windows as well,
         // where every revision is answered, so gala's side of that one
-        // deliberate divergence is pinned by this row.
+        // deliberate divergence is pinned by this row -- which names the
+        // interface as well as its IID. The second row is the detail
+        // nothing else checks: a file that holds no font leaves the tag
+        // it begins with (step 12 hands DirectWrite its own executable).
         name: "dwrite_test",
         cmdline: "qemu_exit run=dwrite_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
-            "dwrite.dll!IDWriteFactory::QueryInterface({30572F99-DAC6-41DB-A16E-0486307E606A}): refused",
+            "dwrite.dll!IDWriteFactory::QueryInterface(IDWriteFactory1 {30572F99-DAC6-41DB-A16E-0486307E606A}): refused",
+            "dwrite.dll!IDWriteFontFile::Analyze(no font in the file)",
             "dwrite_test: ok",
             "exited with status 0x00000000",
         ],
@@ -10608,23 +10683,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
-        // XmlLite's reader and writer (user/xmllite_test). The
-        // reader: CreateXmlReader, an IStream of the program's own as
-        // the input, and the whole document node by node -- the
+        // XmlLite's reader and writer (user/xmllite_test). The reader:
+        // CreateXmlReader, an IStream of the program's own as the
+        // input, and the whole document node by node -- the
         // declaration, white space, a comment, elements in a default
         // and a prefixed namespace with their attributes (the namespace
         // declarations among them), text, an empty element, CDATA, a
         // processing instruction and end tags -- then end of file and a
-        // document that is not well formed. Its properties: the whole
-        // enumeration, what each one defaults to and takes, when they
-        // lock (the first Read, not SetInput), the two that hold an
-        // object with a reference of the reader's own, and what the
-        // kept values do -- a conformance level that reads character
-        // data outside the root elements, an element depth that stops
-        // the read that would go past it. The writer: CreateXmlWriter
-        // and all 32 methods of IXmlWriter, fifty cases compared byte
-        // for byte with what Windows' own writer wrote, the properties,
-        // the namespaces it declares, the place of the XML declaration
+        // document that is not well formed. Then where every attribute
+        // is (its own line and the column of its own name, over a start
+        // tag four lines long), the base URI, a value read in chunks,
+        // and what the reader does with a document type declaration:
+        // Parse is refused and recorded, which the expected ledger row
+        // is. The writer: CreateXmlWriter and all 32 methods of
+        // IXmlWriter, fifty cases compared byte for byte with what
+        // Windows' own writer wrote, the properties, the namespaces it
+        // declares, the place of the XML declaration
         // (WriteStartDocument's call and no other's) and the refusals
         // that kill a writer among them. The outputs:
         // CreateXmlWriterOutputWithEncodingName and
@@ -10645,14 +10719,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
             r#"ledger: {"service":"xmllite.dll!CreateXmlReader","what":"reached""#,
             r#"ledger: {"service":"xmllite.dll!IXmlReader::SetInput","what":"reached""#,
             // The reader's properties: the two past the end of the
-            // enumeration, the two values gala keeps and acts on
+            // enumeration, the value gala keeps and acts on
             // nowhere (the MultiLanguage object it never asks for an
-            // encoding, DtdProcessing Parse with no declaration
-            // parsed), and the depth that stopped a read.
+            // encoding), a document type declaration asked to be
+            // parsed and refused, and the depth that stopped a read.
             r#"ledger: {"service":"xmllite.dll!IXmlReader::GetProperty(property)","what":"not implemented""#,
             r#"ledger: {"service":"xmllite.dll!IXmlReader::SetProperty(property)","what":"unsupported""#,
             r#"ledger: {"service":"xmllite.dll!IXmlReader::SetProperty(MultiLanguage)","what":"unsupported""#,
-            r#"ledger: {"service":"xmllite.dll!IXmlReader::SetProperty(DtdProcessing) parse","what":"unsupported""#,
+            r#"ledger: {"service":"xmllite.dll!IXmlReader::SetProperty(DtdProcessing Parse)","what":"unsupported""#,
             r#"ledger: {"service":"xmllite.dll!IXmlReader::Read(MaxElementDepth)","what":"other""#,
             // The writer on the stream: a document handed over, an
             // interface it does not answer for, and an output that is
@@ -15680,6 +15754,35 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // The task manager's statistics and its Copy button (ROADMAP TM
+        // steps 3-4): taskstats_test starts four threads whose behaviour
+        // is known -- one spinning, one sleeping 50 ms at a time, one on
+        // an event nothing signals, one on a pipe nothing writes to --
+        // and checks the kernel's per-thread scheduling statistics
+        // (GalaTasks op 4) against them: the busiest thread, each
+        // metric's p50/p95/p99 and where every thread waits. Windows'
+        // own SystemProcessInformation answers the differential part
+        // (ThreadState, ContextSwitches, WaitReason). TASKSTATS_SCREEN
+        // then opens Task Manager, shows Statistics, picks the 10 s
+        // window, presses Copy and then Ctrl+C on one row, and the
+        // program reads back off the clipboard what the view shows.
+        name: "taskstats",
+        cmdline: "qemu_exit wallpaper=night events=process,window run=taskstats_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "(taskstats_test.exe) lists the threads:",
+            "taskstats_test: ready",
+            "desktop: Ctrl+Shift+Esc: Task Manager",
+            "(Taskmgr.exe) lists the threads:",
+            "taskstats_test: copy ok",
+            "taskstats_test: one row copied",
+            "taskstats_test: task manager closed",
+            "xtask: screen ok",
+            "taskstats_test: ok",
+            "process taskstats_test.exe (pid 4) exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // The file explorer (ROADMAP EX): explorer_test imports a busybox
         // distribution and checks `\\wsl.localhost` paths and shell32's
         // namespace over C: and the distribution.
@@ -16869,6 +16972,7 @@ fn run_parallel_on<J: Sync, T: Send>(
 const NOT_IN_UM: &[(&str, &str)] = &[
     ("imagetrim_test", "memory pressure: gala-um's memory is the host's, never short"),
     ("taskmgr", "needs a screen (Task Manager's window) and Linux programs (no LX in gala-um yet)"),
+    ("taskstats", "needs a screen (Task Manager's window and the Copy button's clipboard)"),
     ("explorer", "needs a screen (Explorer's window) and Linux programs (no LX in gala-um yet)"),
     ("wsl", "Linux programs (the WSL facade's distributions): no LX in gala-um yet"),
     ("wsl_terminal", "Linux programs (the WSL facade's distributions): no LX in gala-um yet"),
@@ -20720,6 +20824,94 @@ const TASKMGR_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// Task Manager's Statistics view and its Copy button (ROADMAP TM steps
+/// 3-4), over user/taskstats_test's four threads of known behaviour. The
+/// window is 1040 x 700 at (120, 40), so its client area starts at (121,
+/// 73): the navigation entries are 40 apart from (201, 149), making
+/// Statistics the fourth at (201, 269); the window buttons (1 s, 10 s,
+/// 60 s) are 54 wide from (617, 133); Copy is at (891..1011, 129..161),
+/// left of End task; the rows start at y 201, 24 apart, and the waits
+/// under the list start at y 623 (the strip is 116 tall).
+const TASKSTATS_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "taskstats_test: ready",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &["sendkey ctrl-shift-esc"],
+            pixels: &[
+                PixelCheck::AnyIn(137, 87, 120, 20, 0x1b1b1b), // "Task Manager"
+                PixelCheck::At(271, 133, 0xe3e3e3),            // Processes, selected
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // Statistics (201, 269).
+            input: &[
+                "mouse_move -255 -131",
+                "mouse_move -184 0",
+                "mouse_button 1",
+                "mouse_button 0",
+            ],
+            pixels: &[
+                PixelCheck::At(271, 253, 0xe3e3e3), // Statistics, selected
+                PixelCheck::AnyIn(127, 259, 3, 16, 0x005fb8), // its accent bar
+                // The window buttons, each 54 x 24: the chosen one is
+                // filled with the accent and the others with the line
+                // colour, most of the button either way -- the label is
+                // drawn over the fill, so no single pixel will do.
+                PixelCheck::Most(617, 134, 54, 22, 0x005fb8, 60), // 1 s, chosen
+                PixelCheck::Most(675, 134, 54, 22, 0xe5e5e5, 60), // 10 s, not
+                PixelCheck::Most(733, 134, 54, 22, 0xe5e5e5, 60), // 60 s, not
+                PixelCheck::AnyIn(300, 175, 700, 22, 0x5d5d5d),   // the column headers
+                // The wait colour: the Wait, Waiting and Where cells of
+                // every thread that is waiting (the right three columns
+                // from x 925), and the bar of the busiest wait class
+                // under the list.
+                PixelCheck::AnyIn(925, 201, 216, 400, 0xa74f01),
+                PixelCheck::AnyIn(305, 629, 200, 16, 0x1b1b1b), // "Where they wait"
+                PixelCheck::AnyIn(461, 653, 300, 10, 0xa74f01), // its share's bar
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // The 10 s window (702, 145): the numbers are read over a
+            // longer span, which the button shows and the Copy text says.
+            input: &["mouse_move 255 -124", "mouse_move 246 0", "mouse_button 1", "mouse_button 0"],
+            pixels: &[
+                PixelCheck::Most(675, 134, 54, 22, 0x005fb8, 60), // 10 s chosen
+                PixelCheck::Most(617, 134, 54, 22, 0xe5e5e5, 60), // 1 s no longer
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // Copy (950, 145): the whole view onto the clipboard, which
+            // taskstats_test reads back ("copy ok").
+            input: &["mouse_move 248 0", "mouse_button 1", "mouse_button 0"],
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "taskstats_test: copy ok",
+            // A row (400, 213), then Ctrl+C: that row alone.
+            input: &[
+                "mouse_move -255 68",
+                "mouse_move -255 0",
+                "mouse_move -40 0",
+                "mouse_button 1",
+                "mouse_button 0",
+                "sendkey ctrl-c",
+            ],
+            pixels: &[
+                PixelCheck::At(700, 213, 0xcce4f7), // the selected row
+            ],
+        },
+        ScreenStep {
+            after: "taskstats_test: one row copied",
+            input: &["sendkey alt-f4"],
+            pixels: &[],
+        },
+    ],
+};
+
 /// The process list narrowed to one group: below the group's own
 /// rows the list is all background, where unfiltered it is rows
 /// (95% of this rectangle at its emptiest, the Details view).
@@ -21332,6 +21524,7 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("desktop_at_boot", DESKTOP_AT_BOOT_SCREEN),
     ("install_to_disk", DESKTOP_AT_BOOT_SCREEN),
     ("taskmgr", TASKMGR_SCREEN),
+    ("taskstats", TASKSTATS_SCREEN),
     ("explorer", EXPLORER_SCREEN),
     ("wsl_terminal", WSL_TERMINAL_SCREEN),
     ("tray_test", TRAY_SCREEN),

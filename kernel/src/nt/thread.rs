@@ -545,6 +545,15 @@ impl NtThread {
         tid.map_or(0, platform::context_switches)
     }
 
+    /// SYSTEM_THREAD_INFORMATION's ThreadState (KTHREAD_STATE: 2
+    /// Running, 1 Ready, 5 Waiting, 4 Terminated), from the scheduler;
+    /// Waiting for a thread whose scheduler record is gone, which is
+    /// what a snapshot of one that has just ended shows.
+    pub fn nt_state(&self) -> u32 {
+        let tid = *self.sched_id.lock();
+        tid.map_or(5, platform::thread_state)
+    }
+
     /// Nanoseconds it has run on a processor (0 once its scheduler
     /// record is gone, or kept from before a handover).
     pub fn cpu_time_ns(&self) -> u64 {
@@ -646,6 +655,23 @@ pub fn current() -> Option<ObjectRef> {
         return Some(o);
     }
     THREADS.lock().iter().find(|o| *as_thread(o).sched_id.lock() == Some(me)).cloned()
+}
+
+/// The process and thread ids of the thread the scheduler knows as
+/// `sched` (its `ThreadId::as_usize`), for the task manager's per-thread
+/// statistics; None for a thread of the kernel's own, which belongs to
+/// no process. The id is checked against the object found, since a
+/// scheduler slot is reused once its thread is gone.
+pub fn ids_of_sched(sched: usize) -> Option<(u64, u64)> {
+    let id = ThreadId::from_raw(sched);
+    let indexed = BY_SCHED.lock().get(id.index()).cloned().flatten();
+    let object = match indexed {
+        Some(o) if *as_thread(&o).sched_id.lock() == Some(id) => Some(o),
+        _ => THREADS.lock().iter().find(|o| *as_thread(o).sched_id.lock() == Some(id)).cloned(),
+    };
+    let object = object?;
+    let t = as_thread(&object);
+    Some((t.process.id, t.id))
 }
 
 /// The running thread's number in its process (`NtThread::ordinal`; 0 for
