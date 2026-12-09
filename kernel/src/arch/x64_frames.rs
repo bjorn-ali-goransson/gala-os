@@ -427,6 +427,7 @@ impl TrapFrame {
             13 => TrapKind::Protection,
             VECTOR_PAGE_FAULT => TrapKind::PageFault,
             16 => TrapKind::X87FloatingPoint,
+            19 => TrapKind::SimdFloatingPoint,
             _ => TrapKind::Other,
         }
     }

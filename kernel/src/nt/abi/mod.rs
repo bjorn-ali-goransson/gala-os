@@ -290,6 +290,12 @@ pub(in crate::nt) trait UserTrap {
     /// The instruction pointer's name in logs ("rip", "pc").
     fn ip_name(&self) -> &'static str;
     fn exception_name(&self) -> &'static str;
+    /// Whether the trap came from 32-bit code (a WOW64 thread's, CS 0x23),
+    /// which Windows reports some exceptions differently for (#XM).
+    fn compat(&self) -> bool;
+    /// The interrupted thread's x87 and SSE controls and flags, through
+    /// the thread's own state as its ABI keeps it (#MF, #XM).
+    fn float_state(&self) -> crate::nt::process::FloatState;
     /// Hands the exception to the process's dispatcher (false: it cannot).
     fn deliver(&mut self, process: &Process, status: NtStatus, cr2: Option<u64>) -> bool;
     /// Keeps it for the crash report.
@@ -323,6 +329,19 @@ impl UserTrap for crate::nt::platform::TrapFrame {
     }
     fn exception_name(&self) -> &'static str {
         crate::nt::platform::exception_name(self.vector())
+    }
+    fn compat(&self) -> bool {
+        #[cfg(guest_x64)]
+        return x64::is_compat(self);
+        #[cfg(not(guest_x64))]
+        false
+    }
+    fn float_state(&self) -> crate::nt::process::FloatState {
+        // An x86-64 thread's (ARM64 code raises neither #MF nor #XM).
+        #[cfg(guest_x64)]
+        return x64::float_state();
+        #[cfg(not(guest_x64))]
+        crate::nt::process::FloatState::default()
     }
     fn deliver(&mut self, process: &Process, status: NtStatus, cr2: Option<u64>) -> bool {
         native::deliver_to_user(process, self, status, cr2)
@@ -362,6 +381,12 @@ impl UserTrap for crate::nt::platform::x64_guest::TrapFrame {
     }
     fn exception_name(&self) -> &'static str {
         crate::nt::platform::x64_guest::exception_name(self.vector())
+    }
+    fn compat(&self) -> bool {
+        x64::is_compat(self)
+    }
+    fn float_state(&self) -> crate::nt::process::FloatState {
+        x64::float_state()
     }
     fn deliver(&mut self, process: &Process, status: NtStatus, cr2: Option<u64>) -> bool {
         x64::deliver_to_user(process, self, status, cr2)

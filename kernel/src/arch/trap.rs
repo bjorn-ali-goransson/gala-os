@@ -27,6 +27,10 @@ pub enum TrapKind {
     /// next waiting x87 instruction after the one that caused it, the
     /// status word telling which (SDM Vol. 1 8.6).
     X87FloatingPoint,
+    /// An unmasked SSE/AVX floating-point exception (#XM): raised by the
+    /// instruction that caused it, MXCSR's flags telling which (SDM Vol. 1
+    /// 11.5).
+    SimdFloatingPoint,
     /// Anything else.
     Other,
 }

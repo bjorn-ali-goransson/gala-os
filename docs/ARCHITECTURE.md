@@ -1413,8 +1413,7 @@ are never disassembled.
 - **Not yet** (an `Unimplemented` exit: a ledger row and #UD): RCPPS and
   RSQRTPS, MMX, the 0F38/0F3A maps (SSSE3, SSE4.1), VEX, far control
   transfers to selectors other than 0x23 and 0x33 (#GP), the 32-bit
-  mode's own gaps ("x86 programs on ARM64", limits). #XM reaches the program as STATUS_ACCESS_VIOLATION: the
-  NT layer's trap mapping has no SIMD floating-point case yet.
+  mode's own gaps ("x86 programs on ARM64", limits).
 
 Its tests: unit tests per module, and `tests/native.rs`, the oracle:
 each integer instruction (the ALU operations, INC/DEC/NEG/NOT, shifts
@@ -3067,7 +3066,17 @@ BREAKPOINT (with the int3's own address), #UD ILLEGAL_INSTRUCTION, #PF
 ACCESS_VIOLATION with information (0 read / 1 write / 8 execute,
 address), #GP PRIVILEGED_INSTRUCTION, #MF the STATUS_FLOAT_* of the
 first unmasked x87 exception pending (from the live status and control
-words; "x86 programs on ARM64", x87); guard pages raise their own codes
+words; "x86 programs on ARM64", x87), #XM (an SSE exception unmasked in
+MXCSR, `TrapKind::SimdFloatingPoint`) from MXCSR's flags and masks: in
+64-bit code the STATUS_FLOAT_* of the first unmasked exception flagged,
+in x87's order, in 32-bit code STATUS_FLOAT_MULTIPLE_TRAPS (invalid
+operation, denormal operand, divide by zero) or ..._FAULTS (overflow,
+underflow, inexact), each with parameters 0 and MXCSR, as Windows
+reports them (Wine's test_simd_exceptions, run on Windows; `xm_test`,
+`x87_test`; the denormal operand's class is the SDM's, unmeasured). The
+x86-64 kernel, gala-um (the signal frame's MXCSR), the interpreter and
+the JIT (which leave #XM to the interpreter) reach it through the same
+vector; guard pages raise their own codes
 ("Guard pages and stacks"). If the process's ntdll exports
 KiUserExceptionDispatcher, the kernel pushes the frame described in
 "x87/SSE/AVX state" (CONTEXT at a new aligned rsp, EXCEPTION_RECORD at

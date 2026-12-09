@@ -67,6 +67,10 @@ impl NtStatus {
     pub const FLOAT_OVERFLOW: NtStatus = NtStatus(0xc000_0091);
     pub const FLOAT_STACK_CHECK: NtStatus = NtStatus(0xc000_0092);
     pub const FLOAT_UNDERFLOW: NtStatus = NtStatus(0xc000_0093);
+    /// An SSE exception's (#XM) in 32-bit code: one found before the
+    /// result (MULTIPLE_TRAPS) or in it (MULTIPLE_FAULTS).
+    pub const FLOAT_MULTIPLE_FAULTS: NtStatus = NtStatus(0xc000_02b4);
+    pub const FLOAT_MULTIPLE_TRAPS: NtStatus = NtStatus(0xc000_02b5);
     pub const PRIVILEGED_INSTRUCTION: NtStatus = NtStatus(0xc000_0096);
     pub const BREAKPOINT: NtStatus = NtStatus(0x8000_0003);
     pub const ASSERTION_FAILURE: NtStatus = NtStatus(0xc000_0420);

@@ -549,6 +549,7 @@ const WRITABLE_TREES: &[&str] = &["sql/data", "fzs", "ftp"];
 const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("startup_test", "ntdll.dll", "Windows/System32"),
     ("exception_test", "ntdll.dll", "Windows/System32"),
+    ("xm_test", "ntdll.dll", "Windows/System32"),
     ("seh_test", "ntdll.dll", "Windows/System32"),
     ("guard_test", "ntdll.dll", "Windows/System32"),
     ("guard_test", "kernel32.dll", "Windows/System32"),
@@ -3571,6 +3572,7 @@ const USER_PROGRAMS: &[&str] = &[
     "args_test",
     "fpu_test",
     "isa_test",
+    "xm_test",
     "smc_test",
     "chain_test",
     "tso_test",
@@ -6947,6 +6949,7 @@ const ARM64_X64_TWINS: &[&str] = &[
     "smp_test",
     "vm_test",
     "isa_test",
+    "xm_test",
     // The longest twin (about 75 s translated and 165 s interpreted under
     // TCG): code rewritten by another thread, the JIT's write-fault path.
     "xmodify_test",
@@ -7100,6 +7103,7 @@ const ARM64_X64_DIFF_TWINS: &[&str] = &[
     "smp_test",
     "vm_test",
     "isa_test",
+    "xm_test",
     "sysdir_test",
     "startup_test",
     "exception_test",
@@ -13260,6 +13264,18 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["isa_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // An SSE exception unmasked in MXCSR (#XM) as Windows reports it
+        // to 64-bit code: the STATUS_FLOAT_* of the exception, MXCSR in
+        // the record and the CONTEXT (user/xm_test). Under TCG this
+        // x86-64 scenario fails (TCG raises no #XM: ROADMAP's TCG item);
+        // its arm_x64 twins and gala-um run it on the interpreter and on
+        // the host's processor.
+        name: "xm_test",
+        cmdline: "qemu_exit run=xm_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["xm_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         name: "smc_test",
         cmdline: "qemu_exit run=smc_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -17011,6 +17027,7 @@ const INTERP_PROGRAMS: &[&str] = &[
     "iphlpapi_test",
     "ipv6_test",
     "isa_test",
+    "xm_test",
     "kernel32_clr_test",
     "kernel32_env_test",
     "kernel32_file_test",

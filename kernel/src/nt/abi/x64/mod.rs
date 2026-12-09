@@ -141,7 +141,13 @@ pub fn thread_start(ctx: &[u8]) -> (UserRegs, u64) {
 }
 
 /// A trap in 32-bit code (CS 0x23: a WOW64 thread's).
-fn is_compat(frame: &TrapFrame) -> bool {
+/// The calling thread's x87 and SSE controls and flags, from its state
+/// as this ABI keeps it (`UserTrap::float_state`).
+pub(in crate::nt) fn float_state() -> crate::nt::process::FloatState {
+    crate::nt::process::FloatState::from_fxsave(platform::xsave().legacy())
+}
+
+pub(in crate::nt) fn is_compat(frame: &TrapFrame) -> bool {
     frame.segments().0 == u64::from(crate::nt::layout::wow64::CS32)
 }
 
@@ -696,11 +702,16 @@ pub(in crate::nt) fn deliver_to_user(
     };
     // Breakpoints report the int3 itself (the trap left rip after it).
     let rip = if status == NtStatus::BREAKPOINT { frame.breakpoint_address() } else { frame.ip() };
+    let state = platform::xsave();
+    // #XM's two parameters (32-bit code's too): 0 and MXCSR at the fault,
+    // flags and all (the CONTEXT's MxCsr), as Windows passes them.
+    let simd = [0, u64::from(crate::nt::process::FloatState::from_fxsave(state.legacy()).mxcsr)];
     let info: &[u64] = match status {
         NtStatus::BREAKPOINT => &[0],
         NtStatus::ACCESS_VIOLATION | NtStatus::GUARD_PAGE_VIOLATION | NtStatus::STACK_OVERFLOW => {
             &[access_kind(frame), cr2.unwrap_or(u64::MAX)]
         }
+        _ if frame.kind() == crate::nt::platform::TrapKind::SimdFloatingPoint => &simd,
         _ => &[],
     };
     keep_note(process, frame, status, rip, cr2);
@@ -708,7 +719,6 @@ pub(in crate::nt) fn deliver_to_user(
     let mut regs = frame.user_regs();
     regs.set_ip(rip);
     use self::context as c;
-    let state = platform::xsave();
     let mut context = c::to_bytes(&regs, Some(&state));
     if x86 {
         let flags = c::flags(&context);

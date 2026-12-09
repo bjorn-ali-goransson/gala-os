@@ -251,6 +251,7 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "webservices_test",
     "wofutil_test",
     "writeback_test",
+    "xm_test",
     "xmllite_test",
     "xmodify_test",
 ];

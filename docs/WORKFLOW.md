@@ -1648,6 +1648,13 @@ milestone 2). Its checks, all in `cargo xtask test`:
   passes under KVM only: TCG's x87 is not the processor's (no
   precision control, no C1, no stack faults, FSIN through binary64;
   ROADMAP "Defects known").
+- `user/xm_test` (scenario `xm_test`, twins `arm_x64_xm_test`,
+  `arm_x64_interp_xm_test`, `arm_x64_diff_xm_test`, `wasm_xm_test`):
+  #XM as 64-bit code sees it; x87_test checks what 32-bit code sees.
+  TCG raises no #XM at all (the instruction completes as if masked), so
+  the x86-64 scenario passes under KVM only; on a TCG host,
+  `cargo xtask um-test` runs it on the host's own processor (gala-um),
+  and `um-test --interp xm_test` in the interpreter.
 - `user/isa_test` (the `isa_test` scenario, also in the ratchet and run
   natively by gala-um): what the oracle cannot reach, with the
   processor's results written in; a case added there passes natively

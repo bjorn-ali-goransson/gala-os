@@ -6574,8 +6574,8 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
       instructions with DF, CMPXCHG16B, CPUID), the same on Windows,
       gala-um, `--interp` and the web platform. x87 came with WOW64 on
       ARM64 (XT step 4.2). Left for when a program needs it: the SSE3
-      bit in CPUID, RCPPS/RSQRTPS, MMX, SSSE3 and SSE4.1; #XM's own NT status (the
-      trap mapping reports STATUS_ACCESS_VIOLATION).
+      bit in CPUID, RCPPS/RSQRTPS, MMX, SSSE3 and SSE4.1. #XM reaches
+      programs as Windows reports it (`xm_test`, `x87_test`).
    6. The memory and APC programs; 7. atomics and SMP; 8. `user/smc_test`,
       the block cache and deferred frame frees; 9. kernel32 and the C
       runtimes.
@@ -9153,18 +9153,21 @@ Each entry: what, why it matters, the structural fix, the owning item.
   not the test), found by bisecting QEMU's releases, not by reading its
   source for gala's interpreter (CLEAN_ROOM). Item WA.
 
-- **`x87_test`'s boot scenario fails under TCG** (open): QEMU 11.1.3's
-  TCG x87 is not the processor's: it ignores the precision control,
-  leaves C1 clear where the processor reports a rounding up, detects no
-  stack overflow or underflow (so no FLOAT_STACK_CHECK), stores and
-  pops where an unmasked overflow stores nothing, and computes FSIN,
-  FCOS and FPTAN through binary64. The test's results are the
-  processor's (`want.rs`), which the guest gets under KVM, as CI's
-  boots run, and the interpreter gets on ARM64 (`arm_x87_test`
-  passes): the emulated processor is wrong, not the test. Structural
-  fix: as for `isa_test`, a QEMU whose TCG follows the processor (found
-  by trying releases, not by reading its source for the interpreter;
-  CLEAN_ROOM). Item XT.
+- **`x87_test`'s and `xm_test`'s boot scenarios fail under TCG**
+  (open): QEMU 11.1.3's TCG x87 is not the processor's: it ignores the
+  precision control, leaves C1 clear where the processor reports a
+  rounding up, detects no stack overflow or underflow (so no
+  FLOAT_STACK_CHECK), stores and pops where an unmasked overflow stores
+  nothing, and computes FSIN, FCOS and FPTAN through binary64. Nor does
+  it raise #XM: an SSE exception unmasked in MXCSR completes as if
+  masked, so `xm_test` (and x87_test's #XM checks) fail too. The tests'
+  results are the processor's (`want.rs`, Windows' codes), which the
+  guest gets under KVM, as CI's boots run, and the interpreter gets on
+  ARM64 (`arm_x87_test`, `arm_x64_xm_test` pass; gala-um runs xm_test
+  on the host's own processor): the emulated processor is wrong, not
+  the tests. Structural fix: as for `isa_test`, a QEMU whose TCG
+  follows the processor (found by trying releases, not by reading its
+  source for the interpreter; CLEAN_ROOM). Item XT.
 
 - **`arm_lx_gimp`'s key release came about 940 ms late** (open): GTK
   took the late release for its autorepeat and typed a key twice. A

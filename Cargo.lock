@@ -3722,6 +3722,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "xm_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "xmllite"
 version = "0.1.0"
 dependencies = [

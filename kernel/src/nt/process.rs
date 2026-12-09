@@ -1724,6 +1724,46 @@ fn x87_status(fsw: u16, fcw: u16) -> NtStatus {
     }
 }
 
+/// What the floating-point exceptions are told from, in an x87/SSE
+/// state's FXSAVE image: x87's control and status words and MXCSR.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::nt) struct FloatState {
+    pub fcw: u16,
+    pub fsw: u16,
+    pub mxcsr: u32,
+}
+
+impl FloatState {
+    pub fn from_fxsave(fx: &[u8]) -> Self {
+        let u16_at = |at: usize| fx.get(at..at + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+        let mxcsr = fx.get(24..28).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        Self { fcw: u16_at(0), fsw: u16_at(2), mxcsr }
+    }
+}
+
+/// An SSE/AVX exception's status (#XM), from MXCSR: in 64-bit code the
+/// STATUS_FLOAT_* of the first unmasked exception flagged, in x87's order
+/// of priority (`x87_status`; SDM Vol. 1 4.9.2); in 32-bit code (WOW64)
+/// STATUS_FLOAT_MULTIPLE_TRAPS for the exceptions found before computing
+/// (invalid operation, denormal operand, divide by zero) and
+/// STATUS_FLOAT_MULTIPLE_FAULTS for those of the result (overflow,
+/// underflow, inexact), which is what Windows reports there (Wine's
+/// test_simd_exceptions, run on Windows; the denormal operand is placed
+/// by the SDM's pre-computation class, unmeasured).
+fn simd_status(mxcsr: u32, compat: bool) -> NtStatus {
+    let pending = (mxcsr & !(mxcsr >> 7) & 0x3f) as u16;
+    if compat {
+        return if pending & 0x07 != 0 || pending == 0 {
+            NtStatus::FLOAT_MULTIPLE_TRAPS
+        } else {
+            NtStatus::FLOAT_MULTIPLE_FAULTS
+        };
+    }
+    // x87's control word masks in the same bits as the flags; the stack
+    // fault bit (SF) is no MXCSR flag.
+    x87_status(pending, !pending & 0x3f)
+}
+
 /// User-mode CPU exceptions: resolved (demand paging, guard pages, COW),
 /// delivered to the process's exception dispatcher, or fatal. The
 /// platform's, and on the aarch64 kernel an x64 thread's from the
@@ -1812,12 +1852,16 @@ fn on_user_exception<T: super::abi::UserTrap>(frame: &mut T, cr2: Option<u64>) {
             return;
         }
         TrapKind::X87FloatingPoint => {
-            // The live x87 state is the program's (the trap changed none
-            // of it): the interpreter's on the aarch64 kernel too, which
-            // keeps it where its FXSAVE image lives.
-            let fx = platform::xstate::save();
-            let fx = fx.legacy();
-            x87_status(u16::from_le_bytes([fx[2], fx[3]]), u16::from_le_bytes([fx[0], fx[1]]))
+            // The interrupted thread's x87 state, which the trap changed
+            // none of: the processor's, the signal frame's in gala-um, the
+            // interpreter's on the aarch64 kernel and the web platform.
+            let fp = frame.float_state();
+            x87_status(fp.fsw, fp.fcw)
+        }
+        TrapKind::SimdFloatingPoint => {
+            // MXCSR holds the flags the faulting instruction raised (the
+            // interpreter's and the JIT's too, which set them first).
+            simd_status(frame.float_state().mxcsr, frame.compat())
         }
         TrapKind::PageFault | TrapKind::Other => NtStatus::ACCESS_VIOLATION,
     };
@@ -2139,7 +2183,27 @@ pub fn launch_service(
 
 #[cfg(test)]
 mod tests {
-    use super::{NtStatus, environment_with, expand_environment, number_variable, x87_status};
+    use super::{
+        NtStatus, environment_with, expand_environment, number_variable, simd_status, x87_status,
+    };
+
+    /// #XM's status: the specific one in 64-bit code (Windows' answers
+    /// for divide by zero, invalid operation and overflow), the two
+    /// multiple ones in 32-bit code.
+    #[test]
+    fn simd_exceptions_have_their_float_status() {
+        // The default MXCSR (0x1f80) with ZE unmasked and flagged.
+        assert_eq!(simd_status(0x1d84, false), NtStatus::FLOAT_DIVIDE_BY_ZERO);
+        // IE unmasked; PE flagged too but masked.
+        assert_eq!(simd_status(0x1f21, false), NtStatus::FLOAT_INVALID_OPERATION);
+        // OE and PE flagged, OE unmasked.
+        assert_eq!(simd_status(0x1ba8, false), NtStatus::FLOAT_OVERFLOW);
+        assert_eq!(simd_status(0x1d84, true), NtStatus::FLOAT_MULTIPLE_TRAPS);
+        assert_eq!(simd_status(0x1f21, true), NtStatus::FLOAT_MULTIPLE_TRAPS);
+        assert_eq!(simd_status(0x1ba8, true), NtStatus::FLOAT_MULTIPLE_FAULTS);
+        // Every exception unmasked, underflow and inexact flagged.
+        assert_eq!(simd_status(0x0030, false), NtStatus::FLOAT_UNDERFLOW);
+    }
 
     /// #MF's status: the unmasked exception pending, the first in the
     /// SDM's priority; a stack fault is the invalid operation with SF.
