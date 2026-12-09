@@ -267,7 +267,9 @@ pub mod lockdep {
         ON.store(true, Ordering::Release);
         // Not only in debug builds: a lock records its holder in every
         // build, and cannot ask which CPU it is on before this point.
-        super::OWNERS_KNOWN.store(true, Ordering::Release);
+        // Spelled in full because this module's `Ordering` is imported
+        // for lockdep's own statics, which a release build leaves out.
+        super::OWNERS_KNOWN.store(true, core::sync::atomic::Ordering::Release);
     }
 
     #[cfg(debug_assertions)]
