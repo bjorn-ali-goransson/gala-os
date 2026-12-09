@@ -565,8 +565,100 @@ impl fmt::Display for Json<'_> {
     }
 }
 
+/// How many rows of a dump a gap report keeps (`nt::gapreport`). A
+/// report is one program's gaps and not the whole boot's, and the
+/// dump's order is the order the gaps were first hit, so the rows a
+/// report keeps are the earliest ones and it says how many it left out.
+pub const REPORT_ROWS: usize = 256;
+
+/// One line of a dump, as a gap report keeps it: the name's own bytes,
+/// so that the report needs nothing of these tables, or their locks,
+/// after the dump is over.
+#[derive(Clone, Copy)]
+pub struct Row {
+    name: [u8; USER_NAME_LEN],
+    name_len: usize,
+    /// The kind, as a dump's `what` prints it.
+    pub what: &'static str,
+    pub detail: u64,
+    pub hits: u64,
+    pub first: u64,
+    pub last: u64,
+}
+
+impl Row {
+    pub fn new(
+        name: &[u8],
+        what: &'static str,
+        detail: u64,
+        hits: u64,
+        first: u64,
+        last: u64,
+    ) -> Row {
+        let mut row =
+            Row { name: [0; USER_NAME_LEN], name_len: 0, what, detail, hits, first, last };
+        row.set_name(name);
+        row
+    }
+
+    fn set_name(&mut self, name: &[u8]) {
+        let name = &name[..name.len().min(USER_NAME_LEN)];
+        self.name[..name.len()].copy_from_slice(name);
+        self.name_len = name.len();
+    }
+
+    /// The row's service name, as the dump's `service` prints it.
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.name_len]
+    }
+}
+
+/// The lines of one dump, kept for the gap report written beside it.
+/// Both come from the one snapshot [`dump_keeping`] takes, so a report
+/// can never disagree with the `ledger:` lines in the log next to it.
+#[derive(Default)]
+pub struct Kept {
+    pub rows: Vec<Row>,
+    /// Rows the cap or the heap left out, so a report says how much of
+    /// the dump it carries.
+    pub left_out: usize,
+}
+
+impl Kept {
+    pub fn new() -> Self {
+        Kept::default()
+    }
+
+    fn keep(&mut self, row: Row) {
+        if self.rows.len() == REPORT_ROWS || self.rows.try_push(row).is_err() {
+            self.left_out += 1;
+        }
+    }
+}
+
+/// An entry as a kept row, with the name it prints under.
+fn row_of(entry: &Entry) -> Row {
+    let mut row =
+        Row::new(&[], entry.key.what, entry.key.detail, entry.hits, entry.first, entry.last);
+    match entry.key.service {
+        Service::Kernel(name) => row.set_name(name.as_bytes()),
+        Service::User(i) => {
+            let table = USER.lock();
+            row.set_name(table.name(i).map_or(&[][..], Name::text));
+        }
+    }
+    row
+}
+
 /// Prints every entry as a `ledger: {...}` line and clears the table.
 pub fn dump() {
+    dump_keeping(None);
+}
+
+/// [`dump`], keeping its lines in `keep` for the gap report written
+/// beside it (`nt::gapreport`): the `?except` lines are not among them,
+/// being a developer's boot option and no gap of the program's.
+pub fn dump_keeping(mut keep: Option<&mut Kept>) {
     PRINTING.fetch_add(1, Ordering::SeqCst);
     let (entries, more, dropped, overflow) = {
         let mut ledger = LEDGER.lock();
@@ -580,6 +672,9 @@ pub fn dump() {
     };
     for entry in entries.iter().flatten().chain(more.iter()) {
         crate::kprintln!("ledger: {}", Json(entry));
+        if let Some(kept) = &mut keep {
+            kept.keep(row_of(entry));
+        }
     }
     // What was dropped, by kind, so that a lost gap is told from the
     // bulk reports the caps are there to drop: "?full" is a table with
@@ -595,6 +690,9 @@ pub fn dump() {
         crate::kprintln!(
             r#"ledger: {{"service":"{service}","what":"{what}","detail":0,"hits":{hits},"first":0,"last":0}}"#
         );
+        if let Some(kept) = &mut keep {
+            kept.keep(Row::new(service.as_bytes(), what, 0, hits, 0, 0));
+        }
     }
     // What each text of `ledger_except=` kept out of this dump, the
     // texts that kept out nothing included: a name a dump does not
@@ -628,6 +726,9 @@ pub fn dump() {
         crate::kprintln!(
             r#"ledger: {{"service":"?","what":"ledger full","detail":0,"hits":{rest},"first":0,"last":0}}"#
         );
+        if let Some(kept) = &mut keep {
+            kept.keep(Row::new(b"?", "ledger full", 0, rest, 0, 0));
+        }
     }
     // The last dump out gives back the names only its copy used. A dump
     // that starts later takes its copy under LEDGER after this, so it
