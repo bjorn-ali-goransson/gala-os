@@ -1845,9 +1845,61 @@ and does not count):
   ```
 
   The JSON records the date and gala's commit, which the page shows.
-- Neither figure sees GetProcAddress lookups or COM methods, and an
-  export that exists may do only part of its job; the page says so.
-  Recording the lookups is ROADMAP AG step 9.
+- **What a program looks up at run time**: an import table names
+  nothing a program finds with GetProcAddress, so the two figures above
+  would miss every export it finds that way. kernel32's GetProcAddress
+  records each lookup, found or not, as a ledger row
+  (`<dll>!<export>(looked up by <module>)`, OBSERVABILITY
+  "Missing-features ledger"), and `tools/lookup_survey.py` turns a run's
+  rows into the answer `import_survey.py` gives for a PE file: which
+  modules the program asked for exports in, which names it asked for,
+  which were found, grouped by the module that asked. The input is a
+  boot scenario's serial log:
+
+  ```sh
+  XTASK_TIMEOUT=300 cargo xtask boot-test '<scenario>$'
+  python3 -I tools/lookup_survey.py target/debug/test-<scenario>.serial.log
+  python3 -I tools/lookup_survey.py --names <log>   # the found names too
+  ```
+
+  Pass `ledger_except=register_frame` in the scenario's command line
+  when the run is only for this: libgcc's
+  `__register_frame`/`__deregister_frame` probe is a pair of rows per
+  module loaded (90 of the 132 a Word startup leaves) and is no gap.
+  Two things the report says about the log and not about gala: a name
+  that was not found is `absent` or a `stub` by the gap row the loader
+  left beside the lookup (`missing export`, `stub refused`), which is
+  the difference between adding an export and writing its body; and gap
+  rows with no lookup row of their own are listed apart -- a lookup made
+  through ntdll's LdrGetProcedureAddress instead of GetProcAddress, or a
+  log older than the lookup rows, neither of which records a caller.
+- A run's lookups go into a program's measure with `--lookups
+  <key>=<log>`, the key its `target/prebuilt` directory (`chromium`,
+  `python`, ...) or `office`:
+
+  ```sh
+  python3 -I tools/api_coverage.py target/x86_64-pc-windows-msvc/release \
+      <windows-exports dir> target/prebuilt <office-survey dir> \
+      --lookups office=target/failed/office_word.log > web/src/coverage.json
+  ```
+
+  Every (dll, export) pair the import tables did not already hold counts
+  as a `dynamic` import of that program, scored by the same rules, and
+  the program's entry gains a `dynamic` block with how many there were
+  and how many the run itself found nothing for. The program's own DLLs,
+  lookups by ordinal and a module handle the loader could not name are
+  left out; a key whose log holds no `looked up` row is an error, so a
+  log from the wrong scenario cannot pass for a program with no dynamic
+  imports. A program with no `--lookups` keeps the import-table measure
+  alone and has no `dynamic` block, which is how the JSON says the run
+  was not measured rather than measured as zero. One caveat: a DLL of
+  the program's own that the import dumps do not hold -- Office's
+  c2r64.dll, which is installed outside the Office tree and holds 28 of
+  the names a Word startup looks up -- cannot be told from a system DLL
+  here and counts as one gala lacks. `lookup_survey.py` names it, which
+  is where to look before reading a `dynamic` block.
+- COM methods are seen by none of these, and an export that exists may
+  do only part of its job; the page says so.
 
 ### Being found
 

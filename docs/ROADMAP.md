@@ -4986,7 +4986,39 @@ StackBuilder find every msvcrt, oleaut32 and ole32 import; version and
 msvcrt have nothing left the surveyed programs import. The survey
 (`tools/import_survey.py` over user/bin, the JDK, PostgreSQL, FileZilla
 Server and LocalDB) finds no missing static import in these DLLs: what
-is left is delay-loaded or stubbed.
+is left is delay-loaded or stubbed. What a program looks up at run time
+is no longer invisible (step 9): kernel32's GetProcAddress records every
+lookup, found or not, as a ledger row naming the module, the export and
+the caller's module, `tools/lookup_survey.py` reports a run's rows the
+way `import_survey.py` reports a PE's imports, and `tools/api_coverage.py
+--lookups <key>=<log>` adds them to a program's measure (WORKFLOW "API
+coverage"). `getprocaddress_test` is the test, its answers real
+Windows': ERROR_MOD_NOT_FOUND for a handle the loader does not know,
+decided before the name is read; ERROR_INVALID_PARAMETER for ordinal 0,
+which a null name pointer is; ERROR_INVALID_ORDINAL for an ordinal with
+no export and ERROR_PROC_NOT_FOUND for a missing name, told apart; a
+case-sensitive name; no GetProcAddressW or A; and a successful lookup
+leaving the thread's last error as it was. Two of those were gaps the
+test found (a bad handle answered ERROR_PROC_NOT_FOUND, ordinal 0
+ERROR_INVALID_ORDINAL) and are now answered in kernel32, which is also
+what keeps the loader from reading an export table at an address that is
+no image. One limit named: for a module with no export directory at all
+Windows answers ERROR_INVALID_ORDINAL to ordinal 0 where gala answers
+ERROR_INVALID_PARAMETER -- programs ask this of DLLs, which have a
+directory. And in a WOW64 process the caller reads `?`: the 32-bit walk
+follows the chain of saved frame pointers, which the x86 builds do not
+keep, so a row there names the module and the export and not who asked
+(`wow64_k32_test`'s rows; the 64-bit rows carry the caller). A Word startup's rows (before the lookup rows existed, so its
+gaps carry no caller) are 132: 90 are libgcc's
+`__register_frame`/`__deregister_frame` probe in 45 modules, and 42 are
+names in 8 modules it looked for and gala has not got -- c2r64's 28
+Click-to-Run entry points, ntdll's NtDeleteFile,
+NtQueryDirectoryFileEx, NtQueryFullAttributesFile and
+RtlConvertDeviceFamilyInfoToString, kernel32's GetCurrentDirectoryA and
+OOBEComplete, ole32's CoGetInstanceFromFile and OleRegEnumFormatEtc,
+userenv's DeriveAppContainerSidFromAppContainerName and
+GetAppContainerFolderPath, kernelbase's WerRegisterCustomMetadata,
+sppc's SLSetAuthenticationData and user32's InheritWindowMonitor.
 
 **Next** (what is left, by DLL):
 1. ole32: CoRegisterMallocSpy (sqlmin; the task allocator would call the
@@ -5016,16 +5048,16 @@ is left is delay-loaded or stubbed.
    DrawEdge/DrawFrameControl, window placement), gdi32 (16: metafiles,
    font enumeration), kernel32 (13), comdlg32 (4), oleacc, winmm's
    PlaySoundW, ws2_32's inet_pton/inet_ntop (GnuTLS).
-9. What programs look up at run time: the website's coverage figures
-   (WORKFLOW "API coverage") and the gap list above come from import
-   tables, which name nothing a program finds with GetProcAddress. gala's
-   GetProcAddress records every lookup, found or not, as a ledger row
-   (module, name, caller's module), so a run of a program lists its
-   dynamic imports the way its import table lists the static ones; a
-   test first (`getprocaddress_test`: lookups by name and by ordinal, of
-   a stub, of a missing name, each leaving its row), then a
-   `tools/import_survey.py`-style report of a scenario's rows that
-   `tools/api_coverage.py` can add to a program's measure.
+9. The 42 run-time lookups the Word startup above names, now that they
+   are recorded: c2r64's 28 Click-to-Run entry points are Office's own
+   DLL and belong with the Click-to-Run work, and the rest are ordinary
+   exports (ntdll's four, kernel32's GetCurrentDirectoryA and
+   OOBEComplete, ole32's CoGetInstanceFromFile and OleRegEnumFormatEtc,
+   userenv's two app-container functions, kernelbase's
+   WerRegisterCustomMetadata, sppc's SLSetAuthenticationData, user32's
+   InheritWindowMonitor). A run of each of the other programs
+   (`--lookups`) would name theirs the same way; no run but Word's has
+   been read yet.
 
 
 ### WD. Windows divergences: the test programs on real Windows

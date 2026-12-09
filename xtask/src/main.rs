@@ -217,6 +217,9 @@ struct Dll {
 const USER_DLLS: &[Dll] = &[
     Dll { package: "testdll", file: "testdll.dll", exported_as: "testdll.dll" },
     Dll { package: "testdll2", file: "testdll2.dll", exported_as: "testdll2.dll" },
+    // Looks an export up on its caller's behalf, so that one row of a
+    // run names a caller that is not the program (getprocaddress_test).
+    Dll { package: "testgpa", file: "testgpa.dll", exported_as: "testgpa.dll" },
     // Imports testdll's ordinal 2, which has no export (loader_test).
     Dll { package: "testdll_gap", file: "testdll_gap.dll", exported_as: "testdll_gap.dll" },
     // imagetrim_test's DLL of known contents.
@@ -654,6 +657,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("kernel32_test", "combase.dll", "Windows/System32"),
     ("kernel32_test", "testdll.dll", "gala"),
     ("kernel32_test", "testdll2.dll", "gala/lib"),
+    ("getprocaddress_test", "ntdll.dll", "Windows/System32"),
+    ("getprocaddress_test", "kernel32.dll", "Windows/System32"),
+    ("getprocaddress_test", "testdll.dll", "gala"),
+    ("getprocaddress_test", "testgpa.dll", "gala"),
     ("missing_import_test", "ntdll.dll", "Windows/System32"),
     ("missing_import_test", "kernel32.dll", "Windows/System32"),
     ("dpapi_test", "ntdll.dll", "Windows/System32"),
@@ -3574,6 +3581,7 @@ const USER_PROGRAMS: &[&str] = &[
     "handover_k32_test",
     "handover_net_test",
     "loader_test",
+    "getprocaddress_test",
     "smp_test",
     "smpsched_test",
     "smpmem_test",
@@ -7401,6 +7409,58 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // told the name is absent, which is the work.
             r#"ledger: {"service":"testdll.dll!gala_no_body","what":"stub refused""#,
             "loader_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // What a program finds with GetProcAddress, and the ledger rows
+        // that make those lookups as visible as an import table's
+        // entries (ROADMAP AG step 9, `tools/lookup_survey.py`): each row
+        // names the module the export was looked for in, the export, and
+        // the module that asked, with `: not found` and the loader's
+        // status when nothing was handed back.
+        name: "getprocaddress_test",
+        cmdline: "qemu_exit run=getprocaddress_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            // A lookup that found its export. Nothing recorded these
+            // before, so every export a program found this way was
+            // invisible to the gap lists read off import tables.
+            r#"ledger: {"service":"testdll.dll!gala_add(looked up by getprocaddress_test.exe)","what":"looked up","detail":0,"#,
+            // The same export asked for by ordinal is a row of its own:
+            // a program that looks up by number names nothing a reader
+            // could grep for, and `#1` is what a report can show instead.
+            r#"ledger: {"service":"testdll.dll!#1(looked up by getprocaddress_test.exe)","what":"looked up","detail":0,"#,
+            // A name testdll does not export: `: not found`, with
+            // STATUS_ENTRYPOINT_NOT_FOUND (0xc0000139) as the detail.
+            r#"ledger: {"service":"testdll.dll!gala_absent_from_exe(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225785,"#,
+            // The same question asked from inside testgpa.dll. The
+            // caller's module is what groups a run's lookups by the
+            // program (or the DLL) that wanted them, so this row must
+            // name testgpa.dll and not the program that called it.
+            r#"ledger: {"service":"testdll.dll!gala_absent_from_dll(looked up by testgpa.dll): not found","what":"looked up","detail":3221225785,"#,
+            // An ordinal with no export: STATUS_ORDINAL_NOT_FOUND
+            // (0xc0000138), a different gap from a missing name.
+            r#"ledger: {"service":"testdll.dll!#2(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225784,"#,
+            // Ordinal 0, which a null name pointer is: refused before
+            // the loader is asked at all (STATUS_INVALID_PARAMETER,
+            // 0xc000000d). Both calls are the one row, hit twice.
+            r#"ledger: {"service":"testdll.dll!#0(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225485,"hits":2,"#,
+            // A handle the loader knows no module at: the module cannot
+            // be named (`?`) and the row says that much rather than
+            // nothing (STATUS_DLL_NOT_FOUND, 0xc0000135).
+            r#"ledger: {"service":"?!gala_add(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225781,"#,
+            // kernel32 exports GetProcAddress and no wide or ANSI twin:
+            // the row that says the argument is ANSI and nothing else.
+            r#"ledger: {"service":"kernel32.dll!GetProcAddressW(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225785,"#,
+            // A `.gstub` export is refused, so the lookup's own row says
+            // not found while the loader's row beside it says the export
+            // is there and only the body is unwritten -- the two rows
+            // together are what name the work.
+            r#"ledger: {"service":"testdll.dll!gala_no_body(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225785,"#,
+            r#"ledger: {"service":"testdll.dll!gala_no_body","what":"stub refused""#,
+            r#"ledger: {"service":"testdll.dll!gala_absent_from_exe","what":"missing export""#,
+            "getprocaddress_test: ok",
             "exited with status 0x00000000",
         ],
     },
