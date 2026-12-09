@@ -861,8 +861,15 @@ took.
   `IXmlReader::SetInput(stream read)` ("other", the stream's HRESULT as
   detail), `IXmlReader::SetProperty(property)` (unsupported, the
   property << 32 | the value) and `GetProperty(property)` (not
-  implemented, the property), `IXmlReader::ReadValueChunk` and
-  `IXmlReader::GetBaseUri` (not implemented). A panic in the reader is
+  implemented, the property), and
+  `IXmlReader::SetProperty(DtdProcessing Parse)` (unsupported): a
+  program that asks for a parsed document type declaration is told so
+  under the name it asked by, since gala's scanner reads none of one.
+  Every method of `IXmlReader` also leaves a `reached` row the first
+  time a program calls it, and reports every call after that to an
+  armed trace, because the whole vtable is wrapped (`cargo xtask
+  gen-trace`, "Call tracing"): a `trace_from=` value is read straight
+  off one of those rows. A panic in the reader is
   `xmllite.dll!panic <file>` with the line as detail, and ends the
   process with 0xc0000409.
   The RPC runtime (rpcrt4): `rpcrt4.dll!NdrClientCall2 raised`, "other",
@@ -1944,9 +1951,9 @@ method that answers records a second line a call:
   Answers come out of the same budget as calls, so a trace can end
   between a call and its answer -- never the other way about, which
   would read as an answer to a call the program never made.
-- **Limits**: the DLLs whose slots `cargo xtask gen-trace` wraps (d2d1
-  and d3d10_1 today: `DLLS` in `xtask/src/gentrace.rs`), and one armed
-  method a run.
+- **Limits**: the DLLs whose slots `cargo xtask gen-trace` wraps (d2d1,
+  d3d10_1 and xmllite today: `DLLS` in `xtask/src/gentrace.rs`), and one
+  armed method a run.
   QueryInterface, AddRef and Release are not among the wrapped slots:
   every object shares one implementation of each, so they are written by
   hand and the generator does not reach them. A slot that already
