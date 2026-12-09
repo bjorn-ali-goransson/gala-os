@@ -733,6 +733,11 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("paint_thread_test", "kernel32.dll", "Windows/System32"),
     ("paint_thread_test", "user32.dll", "Windows/System32"),
     ("paint_thread_test", "gdi32.dll", "Windows/System32"),
+    ("usb_input", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("usb_input", "ntdll.dll", "Windows/System32"),
+    ("usb_input", "kernel32.dll", "Windows/System32"),
+    ("usb_input", "user32.dll", "Windows/System32"),
+    ("usb_input", "gdi32.dll", "Windows/System32"),
     ("console_window", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
     ("sshd_server", "user/sshd/logs-placeholder.txt", "ProgramData/ssh/logs"),
     ("sshd_sftp", "target/prebuilt/openssh/OpenSSH-Win64/sftp-server.exe", "Windows/System32"),
@@ -3191,6 +3196,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("msi_test", "ntdll.dll", "Windows/System32"),
     ("msi_test", "kernel32.dll", "Windows/System32"),
     ("msi_test", "msi.dll", "Windows/System32"),
+    ("msi_test", "user/msi_test/components.regseed", "registry"),
     ("wow64_rstrtmgr_test", "wow64.dll", "Windows/System32"),
     ("wow64_rstrtmgr_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_rstrtmgr_test", "x86/kernel32.dll", "Windows/SysWOW64"),
@@ -3201,6 +3207,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_msi_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_msi_test", "x86/kernel32.dll", "Windows/SysWOW64"),
     ("wow64_msi_test", "x86/msi.dll", "Windows/SysWOW64"),
+    ("wow64_msi_test", "user/msi_test/components.regseed", "registry"),
     // webservices' XML reader (user/webservices_test), x64 and x86.
     ("webservices_test", "ntdll.dll", "Windows/System32"),
     ("webservices_test", "kernel32.dll", "Windows/System32"),
@@ -3610,6 +3617,7 @@ const USER_PROGRAMS: &[&str] = &[
     "rtl_test",
     "gui_test",
     "paint_thread_test",
+    "usbinput_test",
     "conhost",
     "console_window_test",
     "wsl",
@@ -6274,6 +6282,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "hook_test",
     "hook_match_test",
     "paint_thread_test",
+    "usb_input",
     "virtio_gpu",
     "virtio_gpu_reset",
     "filezilla",
@@ -6356,6 +6365,7 @@ enum NetClient {
 /// xtask then runs.
 const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("net_echo", "net: echo listening on port 7", NetClient::Echo),
+    ("usb_net", "net: echo listening on port 7", NetClient::Echo),
     ("arm_net_echo", "net: echo listening on port 7", NetClient::Echo),
     ("winsock_test", "winsock_test: listening on port 7", NetClient::Echo),
     ("udp_echo", "udp_test: listening on port 7", NetClient::Udp),
@@ -7041,6 +7051,15 @@ fn qemu(iso: &Path, boot: Boot) -> Result<Command> {
         if NO_I8042_SCENARIOS.contains(&iso_scenario(iso)) { "q35,i8042=off" } else { "q35" };
     cmd.args(["-machine", machine, "-cpu", "max", "-m", &format!("{memory}M"), "-smp", &cpus]);
     cmd.args(["-name", &vmtime::qemu_name(iso_scenario(iso))]);
+    // A USB keyboard and mouse on QEMU's xHCI controller.
+    if USB_INPUT_SCENARIOS.contains(&iso_scenario(iso)) {
+        cmd.args(["-device", "qemu-xhci,id=xhci"]).args([
+            "-device",
+            "usb-kbd,bus=xhci.0",
+            "-device",
+            "usb-mouse,bus=xhci.0",
+        ]);
+    }
     // KVM when available, otherwise software emulation; an `-accel` in
     // XTASK_QEMU_ARGS replaces both (`-accel tcg,thread=multi` reproduces
     // what SINGLE_THREAD_TCG avoids).
@@ -7765,6 +7784,21 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "net: virtio-net",
+            "net: link up, 10.0.2.15/24",
+            "net_echo: echoed 65536 bytes",
+            "xtask: net client: echo ok",
+        ],
+    },
+    Scenario {
+        // net_echo's echo server over a USB Ethernet adapter instead of
+        // virtio-net: QEMU's usb-net (a CDC-ECM function) on its xHCI
+        // controller, no PCI network card (ROADMAP HW step 3).
+        name: "usb_net",
+        cmdline: "qemu_exit net_echo",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "usb: CDC-ECM on port",
+            "net: usb CDC-ECM",
             "net: link up, 10.0.2.15/24",
             "net_echo: echoed 65536 bytes",
             "xtask: net client: echo ok",
@@ -8627,6 +8661,29 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // Keys, a click and the wheel from QEMU's usb-kbd and usb-mouse
+        // on xHCI, on a machine with no PS/2 controller
+        // (USB_INPUT_SCENARIOS): the kernel's xHCI and HID boot-protocol
+        // drivers (kernel/src/usb) feed the same input path PS/2 does
+        // (user/usbinput_test). SCREEN_SCENARIOS types and clicks.
+        name: "usb_input",
+        cmdline: "qemu_exit wallpaper=night run=usbinput_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "usb: xhci at ",
+            "read as a keyboard",
+            "read as a mouse",
+            "input: usb reports read at ",
+            "usbinput_test: ready",
+            "usbinput_test: typed a",
+            "usbinput_test: typed A",
+            "usbinput_test: clicked",
+            "usbinput_test: wheel",
+            "usbinput_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // gui_test on a headless desktop (ROADMAP RS B3a): BIOS, no
         // screen; `presenter=test` shows the console session's desktop in
         // a frame in memory, which the same screen check reads (QEMU's
@@ -8883,6 +8940,47 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // HW step 1: disk_test on an ATA disk behind an AHCI controller
+        // (DISK_CONTROLLERS), the kernel's AHCI driver.
+        name: "disk_test_ahci",
+        cmdline: "qemu_exit as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["disk: AHCI at ", "disk_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // disk_reset on AHCI: an HBA reset (GHC.HR) under the driver.
+        name: "disk_reset_ahci",
+        cmdline: "qemu_exit diskreset=3 as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "disk: AHCI at ",
+            "disk: the device was reset or gave up; setting it up again",
+            "disk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // HW step 1: disk_test on namespace 1 of an NVMe controller
+        // (DISK_CONTROLLERS), the kernel's NVMe driver.
+        name: "disk_test_nvme",
+        cmdline: "qemu_exit as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["disk: NVMe at ", "disk_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // disk_reset on NVMe: the controller disabled (CC.EN = 0) under
+        // the driver.
+        name: "disk_reset_nvme",
+        cmdline: "qemu_exit diskreset=3 as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "disk: NVMe at ",
+            "disk: the device was reset or gave up; setting it up again",
+            "disk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // R4: the crash record kept across reboots (DISK_SCENARIOS: the
         // first boot panics on purpose and leaves it; this one prints and
         // clears it, then runs normally).
@@ -8948,6 +9046,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit persist run=persist_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["persist_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // persist_test with C: on an NVMe disk (DISK_CONTROLLERS): the
+        // volume, its flushes and a reboot through the NVMe driver.
+        name: "persist_nvme",
+        cmdline: "qemu_exit persist run=persist_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["disk: NVMe at ", "persist_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // IN step 2: C: kept in a partition. persist_test's two boots on a
@@ -14964,6 +15070,11 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("gala_cli", "gala_cli_test"),
     ("net_reset", "go_http"),
     ("disk_reset", "disk_test"),
+    ("disk_test_ahci", "disk_test"),
+    ("disk_reset_ahci", "disk_test"),
+    ("disk_test_nvme", "disk_test"),
+    ("disk_reset_nvme", "disk_test"),
+    ("persist_nvme", "persist_test"),
     ("runas_declined", "runas_test"),
     ("reparse_test_user", "reparse_test"),
     ("handover_disk", "persist_test"),
@@ -15714,7 +15825,8 @@ fn history_path() -> PathBuf {
 const HISTORY_KEEP: usize = 20_000;
 
 /// Appends this run's outcomes to target/report/history.jsonl (one JSON
-/// line per scenario: time, commit, host load, outcome, duration).
+/// line per scenario: time, commit, whether the tree matched it, host
+/// load, outcome, duration).
 fn record_history(runs: &[HistoryRun]) {
     if runs.is_empty() {
         return;
@@ -15729,6 +15841,14 @@ fn record_history(runs: &[HistoryRun]) {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
+    // Whether the run was built from `commit` or from edits on top of
+    // it. Without git's answer the run is recorded as not matching, the
+    // reading that claims the least: see history_findings.
+    let dirty = Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=no"])
+        .current_dir(root())
+        .output()
+        .map_or(true, |o| !o.stdout.is_empty());
     let load = fs::read_to_string("/proc/loadavg")
         .ok()
         .and_then(|l| l.split_whitespace().next().map(str::to_string))
@@ -15746,7 +15866,7 @@ fn record_history(runs: &[HistoryRun]) {
             })
             .collect();
         text += &format!(
-            "{{\"t\":{t},\"commit\":\"{commit}\",\"load\":{load},\"scenario\":\"{}\",\"ok\":{},\"secs\":{:.1},\"shared\":{},\"reason\":\"{reason}\"}}\n",
+            "{{\"t\":{t},\"commit\":\"{commit}\",\"dirty\":{dirty},\"load\":{load},\"scenario\":\"{}\",\"ok\":{},\"secs\":{:.1},\"shared\":{},\"reason\":\"{reason}\"}}\n",
             r.scenario, r.ok, r.secs, r.shared
         );
     }
@@ -15768,57 +15888,91 @@ fn record_history(runs: &[HistoryRun]) {
 /// Runs of one scenario looked at for flakiness.
 const HISTORY_WINDOW: usize = 30;
 
+/// One run of one scenario, as a history line records it.
+struct HistoryLine<'a> {
+    ok: bool,
+    /// The VM's whole time (a shared VM's for each of its scenarios).
+    secs: f64,
+    shared: bool,
+    reason: &'a str,
+    load: &'a str,
+    /// The tree had uncommitted changes, so the run was not of the
+    /// commit the line names. A line from before the field was recorded
+    /// counts as matching, which is what it was.
+    dirty: bool,
+}
+
 /// What the history says about `scenarios` (this run's): those that both
 /// passed and failed in their last HISTORY_WINDOW runs (flaky, with the
 /// last failure's reason), and those whose latest run (alone in its VM)
 /// took over 1.5 times, and 10 s more than, the median of their previous
 /// ten passes.
+///
+/// Flakiness is counted over the runs whose tree matched their commit.
+/// A run built from uncommitted edits says nothing about the commit it
+/// is recorded against: a scenario being worked on test-first fails
+/// until it passes, and counting those made every scenario under the
+/// hand look flaky -- which is how `sppc_test` came to be reported as
+/// having failed 5 of 23 runs while its code was never at fault. Those
+/// failures are still named, as what they are, so a real break cannot
+/// hide behind the rule. The slower finding keeps every run: a dirty
+/// tree's time is still time the host spent.
 fn history_findings(history: &str, scenarios: &[&str]) -> Vec<String> {
     use std::collections::BTreeMap;
     use triage::field;
-    // Per scenario: (ok, secs, shared, reason, load).
-    type Run<'a> = (bool, f64, bool, &'a str, &'a str);
-    let mut runs: BTreeMap<&str, Vec<Run>> = BTreeMap::new();
+    let mut runs: BTreeMap<&str, Vec<HistoryLine>> = BTreeMap::new();
     for line in history.lines() {
         let Some(name) = field(line, "scenario") else { continue };
-        let ok = field(line, "ok") == Some("true");
-        let secs = field(line, "secs").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-        let shared = field(line, "shared") == Some("true");
-        let reason = field(line, "reason").unwrap_or("");
-        let load = field(line, "load").unwrap_or("?");
-        runs.entry(name).or_default().push((ok, secs, shared, reason, load));
+        runs.entry(name).or_default().push(HistoryLine {
+            ok: field(line, "ok") == Some("true"),
+            secs: field(line, "secs").and_then(|v| v.parse().ok()).unwrap_or(0.0),
+            shared: field(line, "shared") == Some("true"),
+            reason: field(line, "reason").unwrap_or(""),
+            load: field(line, "load").unwrap_or("?"),
+            dirty: field(line, "dirty") == Some("true"),
+        });
     }
     let mut out = Vec::new();
     for name in scenarios {
         let Some(all) = runs.get(name) else { continue };
         let recent = &all[all.len().saturating_sub(HISTORY_WINDOW)..];
-        let failures = recent.iter().filter(|r| !r.0).count();
-        if failures > 0 && failures < recent.len() {
-            let last = recent.iter().rev().find(|r| !r.0).map_or("", |r| r.3);
+        let last_failure = |r: &HistoryLine| r.reason.chars().take(120).collect::<String>();
+        let clean = recent.iter().filter(|r| !r.dirty).count();
+        let failures = recent.iter().filter(|r| !r.ok && !r.dirty).count();
+        let dirty_failures = recent.iter().filter(|r| !r.ok && r.dirty).count();
+        if failures > 0 && failures < clean {
+            let last = recent.iter().rev().find(|r| !r.ok).map_or(String::new(), last_failure);
             out.push(format!(
-                "{name} is flaky: failed {failures} of its last {} runs (last failure: {})",
-                recent.len(),
-                last.chars().take(120).collect::<String>()
+                "{name} is flaky: failed {failures} of its last {clean} runs \
+                 (last failure: {last})"
+            ));
+        } else if failures == 0 && dirty_failures > 0 {
+            let last = recent.iter().rev().find(|r| !r.ok).map_or(String::new(), last_failure);
+            out.push(format!(
+                "{name} failed {dirty_failures} of its last {} runs, every one of them on a \
+                 tree with uncommitted changes: not flakiness, and not about the commit \
+                 (last failure: {last})",
+                recent.len()
             ));
         }
         let Some((latest, earlier)) = all.split_last() else { continue };
-        if latest.2 || !latest.0 {
+        if latest.shared || !latest.ok {
             continue;
         }
         let mut passes: Vec<f64> =
-            earlier.iter().rev().filter(|r| r.0 && !r.2).take(10).map(|r| r.1).collect();
+            earlier.iter().rev().filter(|r| r.ok && !r.shared).take(10).map(|r| r.secs).collect();
         if passes.len() < 3 {
             continue;
         }
         passes.sort_by(f64::total_cmp);
         let median = passes[passes.len() / 2];
-        if latest.1 > 1.5 * median && latest.1 - median > 10.0 {
+        if latest.secs > 1.5 * median && latest.secs - median > 10.0 {
             out.push(format!(
                 "{name} is slower: {:.1}s against a median of {median:.1}s over its last {} \
                  passes (host load {})",
-                latest.1,
+                latest.secs,
                 passes.len(),
-                latest.4
+                latest.load
             ));
         }
     }
@@ -16023,6 +16177,8 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("hook_test", "needs a screen (the hook's screendumps come from QEMU's monitor)"),
     ("hook_match_test", "needs a screen (the hook's screendumps come from QEMU's monitor)"),
     ("paint_thread_test", "needs a screen (the square must reach the desktop)"),
+    ("usb_input", "needs a screen (QEMU's sendkey and mouse_move) and xHCI"),
+    ("usb_net", "needs xHCI and a USB network adapter"),
     ("gala_cli", "needs a screen (shasha) and child processes"),
     ("console_window", "needs a screen (the console window is on the desktop)"),
     ("start_menu", "needs a screen (the start menu is on the desktop)"),
@@ -17165,6 +17321,8 @@ fn run_vm_once(
             let _ = fs::remove_file(iso.with_extension("serve.log"));
             let guestfwd = host_page_fwd(&mut cmd, &iso.with_extension("serve.log"))?;
             add_net_with(&mut cmd, port, guest_port(iso_scenario(iso)), &guestfwd);
+        } else if USB_NET_SCENARIOS.contains(&iso_scenario(iso)) {
+            add_usb_net(&mut cmd, port, guest_port(iso_scenario(iso)));
         } else {
             add_net_to(&mut cmd, port, guest_port(iso_scenario(iso)));
         }
@@ -17175,7 +17333,7 @@ fn run_vm_once(
         add_card(&mut cmd);
     }
     if let Some(disk) = disk {
-        add_disk(&mut cmd, disk);
+        add_disk(&mut cmd, disk, disk_controller(iso_scenario(iso)));
     }
     if GPU_SCENARIOS.contains(&iso_scenario(iso)) {
         add_gpu(&mut cmd);
@@ -20288,6 +20446,46 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
             ],
         },
     ),
+    (
+        // A key, Shift+key, a click at screen (300, 250) and a wheel notch,
+        // each after the program has taken the one before, from QEMU's
+        // usb-kbd and usb-mouse (user/usbinput_test). Relative moves stay
+        // within one USB report each (QEMU splits a move beyond +-127
+        // into several): from the middle of the screen (640, 400) to
+        // (300, 250).
+        "usb_input",
+        ScreenCheck {
+            marker: "usbinput_test: ready",
+            steps: &[
+                ScreenStep {
+                    after: "",
+                    input: &["sendkey a"],
+                    pixels: &[PixelCheck::At(101 + 200, 133 + 100, 0x336699)],
+                },
+                ScreenStep {
+                    after: "usbinput_test: typed a",
+                    input: &["sendkey shift-a"],
+                    pixels: &[],
+                },
+                ScreenStep {
+                    after: "usbinput_test: typed A",
+                    input: &[
+                        "mouse_move -120 -75",
+                        "mouse_move -120 -75",
+                        "mouse_move -100 0",
+                        "mouse_button 1",
+                        "mouse_button 0",
+                    ],
+                    pixels: &[],
+                },
+                ScreenStep {
+                    after: "usbinput_test: clicked",
+                    input: &["mouse_move 0 0 1"],
+                    pixels: &[],
+                },
+            ],
+        },
+    ),
     ("office_word", OFFICE_WORD_SCREEN),
     ("office_excel", OFFICE_EXCEL_SCREEN),
     ("start_menu", START_MENU_SCREEN),
@@ -20972,7 +21170,9 @@ fn monitor_closed(monitor: &std::os::unix::net::UnixStream) -> bool {
 /// the input goes to virtio-input devices, whose queue the guest also
 /// empties as it polls: there the guest counts the events it reads
 /// (`input: virtio events read at <address>`), and what QEMU queues for
-/// each command is `virtio_events`.
+/// each command is `virtio_events`. A USB keyboard and mouse (xHCI,
+/// `usb_input`) are counted in HID reports (`input: usb reports read
+/// at <address>`, `usb_reports`).
 #[derive(Default)]
 struct InputPace {
     /// The guest's counters' physical address and the devices they
@@ -21001,6 +21201,8 @@ enum Counted {
     Ps2Bytes(u64),
     /// virtio-input events.
     VirtioEvents,
+    /// USB HID reports.
+    UsbReports,
 }
 
 impl InputPace {
@@ -21038,7 +21240,11 @@ impl InputPace {
                 self.want.0,
                 read.1,
                 self.want.1,
-                if self.unit() == "bytes" { "ps2_bytes" } else { "virtio_events" }
+                match self.guest {
+                    Some((_, Counted::VirtioEvents)) => "virtio_events",
+                    Some((_, Counted::UsbReports)) => "usb_reports",
+                    _ => "ps2_bytes",
+                }
             ));
         }
         Ok(())
@@ -21048,6 +21254,7 @@ impl InputPace {
     fn unit(&self) -> &'static str {
         match self.guest {
             Some((_, Counted::VirtioEvents)) => "events",
+            Some((_, Counted::UsbReports)) => "reports",
             _ => "bytes",
         }
     }
@@ -21063,22 +21270,26 @@ impl InputPace {
         if let Some(g) = self.guest {
             return Ok(g);
         }
-        // The input thread logs one of the two once its devices are set up.
+        // The input thread logs one of these once its devices are set up.
         const PS2: &str = "input: bytes read at ";
         const VIRTIO: &str = "input: virtio events read at ";
+        const USB: &str = "input: usb reports read at ";
         let began = ScreenWait::start(clock);
-        let (rest, virtio) = loop {
+        let (rest, kind) = loop {
             let text = String::from_utf8_lossy(&fs::read(log).unwrap_or_default()).into_owned();
             let found = text.lines().rev().find_map(|l| {
                 l.split_once(VIRTIO)
-                    .map(|(_, r)| (r.to_string(), true))
-                    .or_else(|| l.split_once(PS2).map(|(_, r)| (r.to_string(), false)))
+                    .map(|(_, r)| (r.to_string(), Some(Counted::VirtioEvents)))
+                    .or_else(|| {
+                        l.split_once(USB).map(|(_, r)| (r.to_string(), Some(Counted::UsbReports)))
+                    })
+                    .or_else(|| l.split_once(PS2).map(|(_, r)| (r.to_string(), None)))
             });
             if let Some(f) = found {
                 break f;
             }
             if let Some(why) = began.over(clock, SCREEN_STEP_WAIT) {
-                return Err(format!("no {PS2:?} or {VIRTIO:?} in the serial log {why}"));
+                return Err(format!("no {PS2:?}, {VIRTIO:?} or {USB:?} in the serial log {why}"));
             }
             thread::sleep(Duration::from_millis(100));
         };
@@ -21088,14 +21299,13 @@ impl InputPace {
             .and_then(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok())
             .filter(|&a| a != 0)
             .ok_or_else(|| format!("no physical address in the input counters line `{rest}`"))?;
-        let counted = if virtio {
-            Counted::VirtioEvents
-        } else {
-            Counted::Ps2Bytes(
+        let counted = match kind {
+            Some(k) => k,
+            None => Counted::Ps2Bytes(
                 rest.split_once("mouse packets of ")
                     .and_then(|(_, r)| r.split_whitespace().next()?.parse().ok())
                     .ok_or_else(|| format!("unreadable `{PS2}{rest}`"))?,
-            )
+            ),
         };
         self.guest = Some((at, counted));
         self.file = std::path::absolute(log.with_extension("input-counters"))
@@ -21110,6 +21320,7 @@ impl InputPace {
         let (keyboard, mouse) = match counted {
             Counted::Ps2Bytes(packet) => ps2_bytes(command, packet, &mut self.buttons)?,
             Counted::VirtioEvents => virtio_events(command, &mut self.buttons)?,
+            Counted::UsbReports => usb_reports(command, &mut self.buttons)?,
         };
         self.want.0 += keyboard;
         self.want.1 += mouse;
@@ -21149,6 +21360,35 @@ fn virtio_events(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
         _ => Err(format!("input command {command:?}: what it queues is not known (virtio_events)")),
     }
 }
+
+/// The HID reports QEMU's usb-kbd and usb-mouse send for monitor command
+/// `command` (keyboard reports, mouse reports), with `buttons` the
+/// monitor's button state (updated), while the guest keeps transfers
+/// queued on both (the kernel keeps 16): a key is one report per
+/// keycode QEMU queues (pressed and released, the E0 prefix a keycode of
+/// its own, as `ps2_bytes`' bytes); a move is a report per 127 on the
+/// longer axis (at least one), a wheel notch USB_WHEEL_REPORTS more; a
+/// change of the buttons is one report. A command this does not know is
+/// refused.
+fn usb_reports(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    match words.first().copied() {
+        Some("mouse_move") => {
+            // The move without its wheel, then the wheel's.
+            let wheel = words.len() > 3 && words[3] != "0";
+            let moved = words.iter().take(3).copied().collect::<Vec<_>>().join(" ");
+            let (_, packets) =
+                ps2_bytes(&moved, 1, &mut 0).map_err(|e| e.replace("ps2_bytes", "usb_reports"))?;
+            Ok((0, packets + if wheel { USB_WHEEL_REPORTS } else { 0 }))
+        }
+        Some("mouse_button") => ps2_bytes(command, 1, buttons),
+        Some("sendkey") => ps2_bytes(command, 1, &mut 0),
+        _ => Err(format!("input command {command:?}: what it queues is not known (usb_reports)")),
+    }
+}
+
+/// The reports a wheel notch adds to a move's (`usb_reports`).
+const USB_WHEEL_REPORTS: u64 = 2;
 
 /// What QEMU's PS/2 devices queue for monitor command `command`
 /// (keyboard bytes, mouse bytes), with `packet`-byte mouse packets and
@@ -21616,10 +21856,29 @@ fn add_net_with(cmd: &mut Command, port: u16, guest: u16, extra: &str) {
         .args(["-device", "virtio-net-pci,netdev=n0"]);
 }
 
+/// Scenarios whose network card is QEMU's usb-net (a CDC-ECM function)
+/// on an xHCI controller instead of virtio-net (ROADMAP HW step 3).
+const USB_NET_SCENARIOS: &[&str] = &["usb_net"];
+
+/// add_net_to with the user network behind a USB Ethernet adapter on
+/// its own xHCI controller.
+fn add_usb_net(cmd: &mut Command, port: u16, guest: u16) {
+    cmd.arg("-netdev")
+        .arg(format!(
+            "user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:{guest},hostfwd=udp:127.0.0.1:{port}-:{guest}"
+        ))
+        .args(["-device", "qemu-xhci,id=xhci", "-device", "usb-net,netdev=n0,bus=xhci.0"]);
+}
+
 /// Scenarios booted on a machine with no i8042 (`-machine
 /// q35,i8042=off`): every read of port 0x64 is 0xff, as on a machine
 /// whose keyboard and mouse are USB alone.
-const NO_I8042_SCENARIOS: &[&str] = &["no_i8042"];
+const NO_I8042_SCENARIOS: &[&str] = &["no_i8042", "usb_input"];
+
+/// Scenarios whose keyboard and mouse are QEMU's usb-kbd and usb-mouse on
+/// an xHCI controller (ROADMAP HW step 2): on the root hub's ports, no hub
+/// between (the kernel drives none).
+const USB_INPUT_SCENARIOS: &[&str] = &["usb_input"];
 
 /// Scenarios that get a virtio-net card on QEMU's user network and no
 /// client: the card is found and set up, nothing connects
@@ -21752,19 +22011,51 @@ fn add_gpu(cmd: &mut Command) {
 }
 
 /// A virtio-blk disk backed by the raw image `path`.
-fn add_disk(cmd: &mut Command, path: &Path) {
+/// The controller a scenario's disk is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Controller {
+    VirtioBlk,
+    /// An ATA disk on a second AHCI controller (q35's own, at 00:1f.2,
+    /// has the CD).
+    Ahci,
+    Nvme,
+}
+
+/// Scenarios whose disk is not on virtio-blk (the kernel's AHCI and NVMe
+/// drivers, ROADMAP HW step 1).
+const DISK_CONTROLLERS: &[(&str, Controller)] = &[
+    ("disk_test_ahci", Controller::Ahci),
+    ("disk_reset_ahci", Controller::Ahci),
+    ("disk_test_nvme", Controller::Nvme),
+    ("disk_reset_nvme", Controller::Nvme),
+    ("persist_nvme", Controller::Nvme),
+];
+
+fn disk_controller(scenario: &str) -> Controller {
+    DISK_CONTROLLERS
+        .iter()
+        .find(|(name, _)| *name == scenario)
+        .map_or(Controller::VirtioBlk, |(_, c)| *c)
+}
+
+fn add_disk(cmd: &mut Command, path: &Path, controller: Controller) {
     // A run resumed from a machine snapshot has a qcow2 layer of its own
     // over the snapshot's disk (snapshot.rs); the rest are raw images.
     let format = if path.extension().is_some_and(|e| e == "qcow2") { "qcow2" } else { "raw" };
     // A host error (the host's disk full under a sparse image) reaches the
     // guest as a failed request, which it logs, rather than pausing the VM
     // (QEMU's default for ENOSPC) until the scenario times out.
-    cmd.arg("-drive")
-        .arg(format!(
-            "if=none,id=d0,format={format},werror=report,rerror=report,file={}",
-            path.display()
-        ))
-        .args(["-device", "virtio-blk-pci,drive=d0"]);
+    cmd.arg("-drive").arg(format!(
+        "if=none,id=d0,format={format},werror=report,rerror=report,file={}",
+        path.display()
+    ));
+    match controller {
+        Controller::VirtioBlk => cmd.args(["-device", "virtio-blk-pci,drive=d0"]),
+        Controller::Ahci => {
+            cmd.args(["-device", "ahci,id=ahci", "-device", "ide-hd,drive=d0,bus=ahci.0"])
+        }
+        Controller::Nvme => cmd.args(["-device", "nvme,serial=gala0,drive=d0"]),
+    };
 }
 
 /// A scenario that gets a disk.
@@ -21837,6 +22128,55 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         setup: disk_test_setup,
         check: disk_test_check,
         earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_test_ahci",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_reset_ahci",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_test_nvme",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_reset_nvme",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "persist_nvme",
+        size: 32 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "disk: NVMe at ",
+            "persist_test: first boot",
+            "exited with status 0x00000000",
+        ]],
         earlier_fail: false,
     },
     DiskScenario {
@@ -26953,6 +27293,22 @@ mod ps2_pace {
     }
 
     #[test]
+    fn usb_reports_are_what_qemu_sends() {
+        let mut b = 0;
+        assert_eq!(usb_reports("mouse_move 0 0", &mut b), Ok((0, 1)));
+        assert_eq!(usb_reports("mouse_move -120 -75", &mut b), Ok((0, 1)));
+        assert_eq!(usb_reports("mouse_move 116 255", &mut b), Ok((0, 3)));
+        assert_eq!(usb_reports("mouse_move 0 0 1", &mut b), Ok((0, 1 + USB_WHEEL_REPORTS)));
+        assert_eq!(usb_reports("mouse_button 1", &mut b), Ok((0, 1)));
+        assert_eq!(usb_reports("mouse_button 1", &mut b), Ok((0, 0)));
+        assert_eq!(usb_reports("mouse_button 0", &mut b), Ok((0, 1)));
+        assert_eq!(usb_reports("sendkey a", &mut b), Ok((2, 0)));
+        assert_eq!(usb_reports("sendkey shift-a", &mut b), Ok((4, 0)));
+        assert_eq!(usb_reports("sendkey meta_l-left", &mut b), Ok((8, 0)));
+        assert!(usb_reports("screendump x", &mut b).is_err());
+    }
+
+    #[test]
     fn commands_queue_what_qemu_queues() {
         let mut b = 0;
         assert_eq!(ps2_bytes("mouse_move 0 0", 4, &mut b), Ok((0, 4)));
@@ -27007,6 +27363,14 @@ mod health {
         )
     }
 
+    /// The same row with uncommitted changes in the tree it was built
+    /// from.
+    fn dirty(name: &str, ok: bool, secs: f64) -> String {
+        format!(
+            r#"{{"t":1,"commit":"abc","dirty":true,"load":2.5,"scenario":"{name}","ok":{ok},"secs":{secs},"shared":false,"reason":"check 125 got 0x4e"}}"#
+        )
+    }
+
     #[test]
     fn flaky_and_slower_scenarios_are_found() {
         let mut h = Vec::new();
@@ -27027,6 +27391,39 @@ mod health {
         assert!(found[2].starts_with("shared is flaky"));
         // Only this run's scenarios.
         assert!(history_findings(&h.join("\n"), &["steady"]).is_empty());
+    }
+
+    /// A run of a tree with uncommitted changes in it is not evidence
+    /// about the commit it is recorded against: its failures are the red
+    /// half of test-first work, not flakiness. They are still said out
+    /// loud, so a real break is not hidden by the rule.
+    #[test]
+    fn failures_of_a_dirty_tree_are_not_flakiness() {
+        let mut h = Vec::new();
+        for i in 0..10 {
+            h.push(line("worked_on", true, 5.0, false));
+            h.push(line("really_flaky", i != 3, 5.0, false));
+        }
+        // Two red iterations on an uncommitted tree, then the commit.
+        h.push(dirty("worked_on", false, 5.0));
+        h.push(dirty("worked_on", false, 5.0));
+        h.push(line("worked_on", true, 5.0, false));
+        h.push(dirty("really_flaky", false, 5.0));
+        let found = history_findings(&h.join("\n"), &["worked_on", "really_flaky"]);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found[0].starts_with(
+                "worked_on failed 2 of its last 13 runs, every one of them on a tree with \
+                 uncommitted changes: not flakiness"
+            ),
+            "{found:?}"
+        );
+        assert!(found[0].contains("check 125 got 0x4e"), "{found:?}");
+        // The dirty failure neither adds to the count nor to the window.
+        assert!(
+            found[1].starts_with("really_flaky is flaky: failed 1 of its last 10 runs"),
+            "{found:?}"
+        );
     }
 
     /// A watchdog report in the log fails the run, however complete its

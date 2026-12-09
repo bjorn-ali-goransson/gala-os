@@ -48,6 +48,7 @@ kernel/                 the kernel (crate `kernel`, target x86_64-unknown-none)
   src/unix.rs           AF_UNIX sockets as core objects (seam 5): names, connections, rights in flight
   src/display/          virtio-gpu (`display=virtio`): protocol, driver (host-tested), PCI transport
   src/input.rs          PS/2 keyboard and mouse polling for the desktop
+  src/usb/              xHCI host controller and HID keyboards and mice (host-tested)
   src/nt/               NT personality: PE loader, processes, objects, syscalls, registry, ...
   src/nt/platform.rs    the seam: traits for what nt needs from the machine
   src/nt/abi/           Windows' ABI on this architecture (x64/: CONTEXT, frames, ...)
@@ -5921,6 +5922,25 @@ What CoreCLR imports, and what UI Automation needs (`com_test`,
   and RoGetAgileReference are built on it. CoRegisterMessageFilter keeps
   an STA's filter (CO_E_NOT_SUPPORTED elsewhere); with no calls between
   apartments it is never called.
+- **The OLE clipboard**: gala has a window station's clipboard ("The
+  clipboard") but no OLE one -- no process has handed ole32 an
+  IDataObject to publish -- so OleIsCurrentClipboard answers S_FALSE,
+  which is what Windows answers about any object that is not the current
+  one. Measured in every initialisation state, including none at all,
+  where the documented OLE_E_NOTRUNNING never came; the pointer is not
+  read, as on Windows, where `(IDataObject *)1` is answered rather than
+  faulted on (`ole32_test`). It matters that this one is an export and
+  not a stub: Word's OART.DLL delay-loads it, and a delay load that
+  resolves to nothing is not a recorded gap but an unhandled 0xc06d007f.
+  OleGetClipboard, OleSetClipboard and OleFlushClipboard open the
+  clipboard and stay unimplemented until they can be measured from a
+  desktop -- the window station the host probes run on refuses it
+  (OpenClipboard fails with ERROR_ACCESS_DENIED however often it is
+  retried), so what they answer there is the station's answer and not
+  the contract. Two edges did survive that, because the argument check
+  precedes the clipboard: OleGetClipboard(NULL) is E_INVALIDARG in every
+  state and OleSetClipboard(NULL) CO_E_NOTINITIALIZED without an
+  apartment.
 - **Windows Runtime** (`winrt.rs`, `roerror.rs`; `api-ms-win-core-winrt-*`
   and combase.dll's forwarders). HSTRINGs: the header is laid out as
   Windows lays it out (flags, length, two unused words, the text
@@ -7648,8 +7668,8 @@ that removal parks harmlessly.
 
 ## Networking
 
-The network stack, bottom up: PCI and virtio devices, the virtio-net
-card and the loopback device, smoltcp (`net::stack`), the kernel's own
+The network stack, bottom up: PCI and virtio devices, the card (a
+virtio-net card or a USB Ethernet adapter) and the loopback device, smoltcp (`net::stack`), the kernel's own
 TCP and UDP socket API (`net::tcp`, `net::udp`), the AFD driver that
 gives Windows programs sockets (`nt::afd`), and gala's ws2_32.dll. IPv4
 only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
@@ -7689,6 +7709,14 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   `num_buffers`; no offloads); features MAC (and VERSION_1). It is a smoltcp `Device`; a received frame is copied out
   and its slot reposted at once, a sent frame is copied into a free
   transmit slot (counted as dropped when none is free; TCP retransmits).
+- `net::card`: the card the stack sends on, one smoltcp `Device` over
+  either a virtio-net card or the USB CDC-ECM/NCM adapter `usb` set up
+  ("USB"); `net::init` takes a virtio-net card first, else the adapter
+  (`net: usb CDC-ECM|CDC-NCM adapter, mac ...`). The frame and byte
+  counters (`card::RX_FRAMES` etc.) are the card's, whichever it is.
+  The adapter's frames go through the controller's lock, taken inside
+  the stack's (STACK before USB, never the reverse). Either card has
+  the same address and interface (index 2, "Network interfaces").
 - `net::loopback`: a smoltcp `Device` (medium IP, MTU 16 KiB) whose
   transmitted packets come back as received ones, from a fixed ring of
   buffers. 127.0.0.1/8 lives on its own interface: smoltcp has no
@@ -8083,7 +8111,7 @@ a caller with room for fewer bytes gets STATUS_INFO_LENGTH_MISMATCH.
 | Index | Interface | Address | NetLuidIndex |
 |---|---|---|---|
 | 1 | IF_TYPE_SOFTWARE_LOOPBACK, always | 127.0.0.1/8 | 0 (as Windows numbers it) |
-| 2 | Ethernet, the virtio-net card if present, its MAC | 10.0.2.15/24 | 32768 |
+| 2 | Ethernet, the card if present (virtio-net or the USB adapter), its MAC | 10.0.2.15/24 | 32768 |
 
 gala's iphlpapi (`user/iphlpapi`; `iphlpapi_test`) builds the documented
 netioapi.h tables from them: GetIfTable2(Ex), GetIfEntry2 (MIB_IF_ROW2:
@@ -8285,9 +8313,103 @@ reading the echo, half-closes, checks every byte and appends `xtask: net
 client: echo ok` (or the error) to the serial log, which the scenario
 expects.
 
+## USB
+
+gala's own xHCI driver (`usb::xhci`, from the xHCI 1.2 specification
+and USB 2.0 chapter 9), HID (`usb::hid`, HID 1.11 and its usage
+tables), for USB keyboards and mice where a machine has no PS/2 ones,
+and a USB Ethernet adapter (`usb::cdc`, CDC 1.2, ECM 1.2, NCM 1.0), a
+real machine's wired network without a vendor driver (ROADMAP USB, HW).
+
+- **Controller** (`usb::init`): the first PCI function of class
+  0c/03/30. The capability registers give the window's length (the
+  doorbells, the runtime registers, the ports, at least 8 KiB); the
+  driver resets the controller, gives
+  it a device context array (scratchpad buffers as HCSPARAMS2 asks),
+  one command ring and one event ring of one segment, each a page of
+  256 TRBs (transfer and command rings end in a Link TRB with Toggle
+  Cycle). Polled: no interrupter is enabled, `Xhci::poll` reads the
+  event ring and moves its dequeue pointer. Every wait is bounded in
+  time (`hw::Platform`'s clock), so `usb::init` needs a calibrated
+  clock and says so when there is none.
+- **Devices**: those on root ports when the controller starts (no
+  hubs, no hotplug), at most `MAX_DEVICES` (8). Each port is
+  reset, given a slot (Enable Slot, Address Device with the port's
+  default max packet size), read (device, then configuration
+  descriptor; every configuration it has, in order), configured, and
+  either its first HID interface with an interrupt IN endpoint taken
+  (Set Configuration) or, where no configuration has one, its first
+  CDC Ethernet function (below): a keyboard (protocol
+  1) is put in the boot protocol, a mouse is read in the report
+  protocol through its report descriptor (`hid::MouseLayout`: buttons,
+  X, Y, wheel, the report ID; the boot layout where the descriptor
+  gives none). Logged per port (`usb: port N: device connected, speed
+  S`, `usb: port N: device V:P on slot S`,
+  `usb: port N: read as a keyboard|mouse`, or why not).
+- **Reports**: each interrupt endpoint keeps 16 transfers queued; a
+  completed one is decoded and queued again. A boot keyboard report is
+  diffed against the one before (modifiers as usages 0xe0..=0xe7, the
+  six keys; a rollover report is ignored), giving `hid::Event::Key`; a
+  mouse report gives `hid::Event::Pointer`. `usb::poll` takes a few
+  reports at a time under the controller's lock and hands their events
+  on with the lock released (the desktop may start a program).
+- **Ethernet adapter** (`usb::cdc`, `Hc::configure_net`): a
+  configuration with a communications interface of subclass ECM (06) or
+  NCM (0d), its union's data interface, the Ethernet functional
+  descriptor (the MAC's string, wMaxSegmentSize) and the data
+  interface's alternate setting with a bulk IN and a bulk OUT endpoint
+  (an adapter's first configuration is often RNDIS: the next is read).
+  Setup: Configure Endpoint for both bulk endpoints (one ring each),
+  SET_CONFIGURATION, the MAC string (twelve hex digits), for NCM
+  GET_NTB_PARAMETERS and SET_NTB_INPUT_SIZE (blocks in no larger than a
+  slot; a datagram alignment gala's blocks do not meet is logged),
+  SET_INTERFACE to that setting, SET_ETHERNET_PACKET_FILTER (directed,
+  broadcast, multicast; a device that stalls it keeps its default,
+  logged, and endpoint 0 is reset: Reset Endpoint, Set TR Dequeue
+  Pointer). Logged as `usb: CDC-ECM|CDC-NCM on port N, mac ..., bulk in
+  A/MPS out A/MPS`. Frames: 8 receive and 8 transmit slots of 2 KiB;
+  every receive slot is queued; a send takes the next free transmit slot
+  (none free: not taken, counted by the stack as dropped). ECM: one
+  frame per transfer, a frame that is a whole number of packets
+  followed by a zero-length packet. NCM: one frame per NTB16 out
+  (`ntb16_build`: header, frame at 12, NDP); a block in is walked with
+  every index and length checked against it (`ntb16_frames`), a bad
+  one counted in `usb::stats` errors and passed over (logged). A failed
+  bulk transfer (any completion code but success or short packet)
+  stops using the adapter (logged with the code); the stack's card is
+  then silent.
+- **Limits**: one controller; root ports only; the first HID interface
+  of a device; one Ethernet adapter, used only when there is no
+  virtio-net card, set up at boot (no unplug or replug), no interrupt
+  endpoint (the link is taken as up), one frame per NCM block out; the default port speed IDs; control transfers of at most
+  `DATA_LEN` (2 KiB), in or none; no interrupts. Before the reset the
+  USB Legacy Support capability, where the firmware has one, is asked
+  for the controller (a second's wait; a firmware that does not let go
+  is logged, `the firmware did not hand the controller over`, and the
+  controller taken anyway) and its SMIs are turned off; the walk of the
+  extended capabilities stops at the end of the mapped window (two pages
+  at least). `usb::stats` keeps the counters and the events no one
+  asked for (`strays`).
+- **Tests**: host tests drive the driver against a model of a
+  controller (`usb/xhci/tests.rs`: enumeration, reports, rings that
+  wrap, a failed transfer, a device that stalls, no devices, a firmware
+  that hands the controller over and one that holds on; an ECM and an
+  NCM adapter: set up in their CDC configuration, frames each way round
+  the rings, the zero-length packet, full slots, bad blocks, a failed
+  transfer, a stalled filter, an adapter beside a keyboard), HID's
+  parsing (`usb/hid.rs`) and CDC's (`usb/cdc/tests.rs`: descriptors,
+  the MAC string, NTB16 blocks good and bad);
+  the boot scenario `usb_input` runs `usbinput_test` on q35 with
+  `qemu-xhci`, `usb-kbd` and `usb-mouse` and no PS/2 controller
+  (`i8042=off`), typing and clicking through QEMU's monitor, paced by
+  the reports the guest read (WORKFLOW "Screen checks"); `usb_net` boots
+  with `qemu-xhci` and QEMU's `usb-net` (a CDC-ECM function in its
+  second configuration) on user networking and no virtio-net card, and
+  runs `net_echo` against xtask's client.
+
 ## Disk
 
-A virtio-blk disk, and with the boot option `persist` C: on it: the
+A disk (virtio-blk, NVMe or AHCI), and with the boot option `persist` C: on it: the
 changes to C: and to the registry kept across reboots, and files'
 contents in the disk's data area rather than in memory. Four layers
 (D1-D3 named in docs/SECURITY.md): the device (D1), C: kept as a change
@@ -8306,8 +8428,56 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   which implies any layout); one queue with one slot of 64 KiB
   of data. A request is the 16-byte header (type IN/OUT/FLUSH, sector),
   the data and a status byte.
+- **The controller** (`disk::Backend`): `disk::init` takes the first
+  found of a virtio-blk function, an NVMe controller and an AHCI
+  controller with an ATA disk, and logs it (`disk: <kind> at <PCI
+  address> ...`: model, serial, firmware, sectors, MiB; NVMe also its
+  version, write cache and bytes per command). A controller that is
+  found but not usable says why (`disk: NVMe at ...: not usable: ...`)
+  and the next kind is tried. The AHCI and NVMe drivers need the
+  calibrated clock for the specifications' timeouts (without it they are
+  not looked for, logged). Both are generic over `disk::hw::Platform`
+  (32-bit register access, DMA memory, a clock; the kernel's is
+  `KernelPlatform` over `arch::mmio::Mmio` and `arch::dma::DmaRegion`,
+  which fences before every register write so a doorbell follows the
+  memory it announces), and their host unit tests run them against
+  models of the controllers that assert the specifications' order of
+  operations.
+- `disk::nvme` (NVM Express Base and NVM Command Set specifications):
+  class 01/08 prog-if 02, BAR0 (0x2000 bytes: the registers and two
+  queue pairs' doorbells; a CAP.DSTRD that puts them further is
+  refused). Setup: CC.EN = 0 and CSTS.RDY = 0 within CAP.TO (whatever a
+  firmware or a previous kernel left running stops here), an admin
+  queue pair of up to 8 entries, enable, Identify Controller and
+  Identify Namespace 1, Set Features (one I/O queue pair), Create I/O
+  Completion Queue (contiguous, no interrupts) and Submission Queue. Only
+  4 KiB pages (CAP.MPSMIN 0), 512-byte blocks without metadata (another
+  LBA format is refused with what it is), namespace 1. I/O: Read, Write
+  and Flush (only with a volatile write cache, VWC) on namespace 1, the
+  data in one 64 KiB buffer described by PRP1, PRP2 or a PRP list
+  (`nvme::prps`); the transfer is the smaller of 64 KiB and MDTS. A
+  completion is found by its phase tag; an error status is logged with
+  its type, code and the specification's name for it, and fails that
+  request only.
+- `disk::ahci` (Serial ATA AHCI 1.3.1, ATA/ATAPI Command Set): class
+  01/06 prog-if 01, ABAR (BAR5). Setup: GHC.AE, the BIOS/OS handoff when
+  the HBA offers it (CAP2.BOH), then the first implemented port with a
+  device present (PxSSTS.DET 3) and an ATA signature (or none yet) whose
+  IDENTIFY DEVICE answers: its engine stopped (ST then CR, FRE then FR,
+  500 ms each; an HBA reset if it will not stop), the command list and
+  received-FIS area given, FIS receive on, a COMRESET if the device does
+  not come ready (FIS receive is on before it, or the device's first
+  register FIS that clears BSY is never received), then ST. Ports with
+  an ATAPI or other signature (the CD) are left alone, and the HBA is
+  not reset at setup. LBA48 is required; only 512-byte logical sectors.
+  I/O: READ/WRITE DMA EXT and FLUSH CACHE EXT in command slot 0, one
+  PRDT entry for a 64 KiB buffer; memory above 4 GiB is refused without
+  CAP.S64A. A failed command (PxIS.TFES) is logged with the task file's
+  status and error and the port recovered as section 6.2.2.1 says (stop,
+  clear, COMRESET if still busy, start).
 - `disk` (the kernel's API, independent of NT): `read`/`write` of whole
-  512-byte sectors (split into 64 KiB requests), `flush`, `sectors`.
+  512-byte sectors (split into requests of the controller's largest
+  transfer), `flush`, `sectors`.
   One request is on the device at a time: a caller takes the turn (an
   atomic flag; others yield), posts under the device's `IrqMutex`, then
   polls for completion with the lock dropped between polls and yields,
@@ -8346,8 +8516,11 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   Other IOCTLs are recorded.
 - Tests: `disk_test` (as SYSTEM) on a 16 MiB image xtask creates for it
   (`DISK_SCENARIOS`: size, what to write into the fresh image, what the
-  image must hold after the run, checked on the host); host unit tests
-  for the IOCTL outputs and sector checks.
+  image must hold after the run, checked on the host), and the same on
+  AHCI and NVMe (`disk_test_ahci`, `disk_test_nvme`; xtask's
+  `DISK_CONTROLLERS` puts a scenario's disk on another controller);
+  `persist_nvme` keeps C: on an NVMe disk across a reboot; host unit
+  tests for the IOCTL outputs, sector checks and both drivers.
 - **Partition tables** (`nt::gpt`, pure and host-tested; ROADMAP IN
   step 1): the UEFI specification's GPT (protective MBR, primary header
   and 128-entry array at LBA 1-33, backup array and header at the end,
@@ -8379,7 +8552,15 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   partitions are `\Device\HarddiskVolume<N>` with these names as links,
   and an open handle keeps the range it was opened with across a new
   table.
-- TODO: device interrupts, more than one request in flight.
+- Limits: no device interrupts and one request in flight (one command
+  slot, one I/O queue entry in use); one disk (the first controller
+  found, and on it the first AHCI port or NVMe namespace 1); 512-byte
+  sectors only (a 4Kn disk is refused, logged); no ATAPI, port
+  multipliers or hot plug; a handover does not quiesce the controller
+  (the next kernel stops it before reprogramming it, which a DMA still
+  in flight into the old kernel's memory would precede).
+- TODO: device interrupts, more than one request in flight, more than
+  one disk.
 
 ### Installing gala onto a disk
 
@@ -8866,8 +9047,8 @@ session's is shown by nothing unless GalaSession attaches a presenter
   so a byte looks ready forever -- and each read is a VM exit a hundred
   times slower than a real one. A machine with no controller is left in
   milliseconds with `input: the PS/2 controller (ports 0x60 and 0x64)
-  never answered`, which names USB HID (ROADMAP USB) as what such a
-  machine needs. Mouse packets with the buttons held are
+  never answered`, which points at the `usb:` lines (a machine whose
+  keyboard and mouse are USB reads them through "USB"). Mouse packets with the buttons held are
   summed per poll (`Coalescer`); a packet that changes the buttons goes
   to the desktop at once with its own move, so a press or release taken
   late still lands where it happened (a later move is never folded into
@@ -8902,6 +9083,14 @@ session's is shown by nothing unless GalaSession attaches a presenter
   reads (`EVENTS_READ`, every event, SYN_REPORT included) and logs
   their address (`input: virtio events read at <address>`) for xtask's
   pacing, as `BYTES_READ`.
+  USB keyboards and mice ("USB"): the input thread polls the xHCI
+  driver too; a key's HID usage becomes its set 1 code
+  (`hid::scan_code`) and then the same virtual key, a mouse report goes
+  the PS/2 packet's way. It counts the reports it takes
+  (`USB_REPORTS_READ`) and logs their address (`input: usb reports
+  read at <address>`). `usb::init` runs before `nt::init`, whose
+  desktop starts the input thread: the thread looks for its devices
+  once, when it starts.
 - **Boot splash** (`console.rs`): from when the kernel takes the
   framebuffer until the desktop does, the screen shows the fortress
   (160 px) over the wordmark (220 px) on a dark gradient, with a
@@ -11895,9 +12084,14 @@ stations and desktops a program creates are refused until stage 3).
 ### Other DLLs
 
 - msi (`user/msi`, x64 and x86; `msi_test`, `wow64_msi_test`): Windows
-  Installer's queries as Windows answers them for products and
-  components it has not installed, which on gala is all of them (no
-  installer database, no installer service): MsiQueryProductStateW,
+  Installer's queries. gala has no installer database of its own and no
+  installer service, so nothing here installs anything and no product
+  is known. A component an installer registered before is another
+  matter: that registration lives in the registry, and gala reads it
+  back out of there ("Registered components" below), which is how Word
+  finds its own resource files. Everything else is answered as Windows
+  answers it for a product or component it has not installed:
+  MsiQueryProductStateW,
   MsiGetComponentPathW and MsiLocateComponentW INSTALLSTATE_UNKNOWN,
   MsiEnumProductsW none, MsiConfigureProductExW ERROR_UNKNOWN_PRODUCT,
   MsiProvideQualifiedComponentExW, MsiProvideQualifiedComponentW,
@@ -11950,6 +12144,51 @@ stations and desktops a program creates are refused until stage 3).
   reason an open can fail, ERROR_INSTALL_PACKAGE_INVALID for a file that
   is no package. The other installing functions stay absent until a run
   shows one imported.
+
+  **Registered components** (`user/msi/src/components.rs`): what an
+  installer registered is a key of its own under
+  `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Components`,
+  named for the component's squished GUID, holding a value per product
+  that registered it, named for the product's squished GUID, whose data
+  is the component's key path -- the file the component installed, or a
+  `02:\Software\...` registry key path. (Squished is MSI's packed form
+  of a GUID: each of the first three groups reversed, then each
+  remaining pair of digits swapped, the spelling's case kept. The
+  permutation is its own inverse, so one function packs and unpacks.)
+  msi.dll reads that key: MsiGetProductCodeW, MsiGetProductCodeA and
+  MsiEnumClientsW name the products that registered a component, one per
+  index, in the order the key lists them (which Windows does not lay
+  down); MsiGetComponentPathW, MsiGetComponentPathA and
+  MsiLocateComponentW answer where it is, INSTALLSTATE_LOCAL, with
+  INSTALLSTATE_MOREDATA and the length needed where the buffer is too
+  small and the length alone where there is none, as Windows does. A
+  product code comes back exactly as it is stored, case and all, and a
+  component or product code is looked up without regard to case, as
+  Windows looks it up. The `?` some registrations mark a path with is
+  stripped, Windows stripping it too; a registry key path comes back
+  verbatim. The reading is in the 64-bit view whatever the process:
+  WOW64 redirects that Installer key and a 32-bit process's redirected
+  view holds no registrations at all, and yet Windows' own 32-bit
+  msi.dll answers a 32-bit caller out of the machine's -- measured,
+  which is what `wow64_msi_test` holds to. The fixtures are a regseed
+  (`user/msi_test/components.regseed`), so the checks run against
+  gala's own registry and are skipped on Windows.
+
+  **Limits of that reading**, each named where it bites: only the
+  per-machine registrations are read, not the per-user
+  `HKCU\Software\Microsoft\Installer\Components`, and which of the
+  two wins where both carry a component is not measured. Whether the
+  registered file is still there is not asked, so a registration whose
+  file is gone answers INSTALLSTATE_LOCAL where Windows would answer
+  INSTALLSTATE_ABSENT -- the absent answer could not be measured
+  read-only, every one of the 27886 plain file registrations on the
+  machine measured naming a file that is there. A registration longer
+  than 512 characters is not handed back but recorded
+  (`msi.dll!MsiGetComponentPathW: a registration too long to read`,
+  kind unsupported, the length as detail), rather than answered as
+  nothing installed. The ANSI forms narrow a path's units to bytes,
+  anything outside ASCII `?`, where Windows converts by the process's
+  code page.
 
   A database on disk is another matter, since reading one asks nothing
   of an installer: `user/msi/src/db.rs` is the API over galapkg's MSI
@@ -17942,6 +18181,17 @@ New code follows them; old code is brought in line (ROADMAP R1).
      place (`ModernDevice::reinit`: a second device value would reset it
      again when dropped) and posts the request again, up to 3 times
      (scenario `disk_reset`).
+   - NVMe: a fatal status (CSTS.CFS), a controller disabled under the
+     driver (CSTS.RDY or CC.EN 0, as `diskreset=` does) or a command
+     not completed in 30 s sets the controller up again (disable,
+     admin queues, the I/O queue pair; Identify is not repeated) and the
+     request is submitted again (`disk_reset_nvme`).
+   - AHCI: an HBA reset (GHC.AE 0), a stopped engine or lost command
+     list (an HBA reset under the driver, as `diskreset=` does with
+     GHC.HR), a fatal port error, a failed error recovery or a command
+     not finished in 30 s sets the port up again (AHCI mode, engine
+     stopped, COMRESET, engine started) and the command is issued again
+     (`disk_reset_ahci`).
    - virtio-net: before receiving or sending it checks the device and
      sets it up again in place (new queues, every receive buffer posted
      again); frames in flight are lost and TCP sends them again
