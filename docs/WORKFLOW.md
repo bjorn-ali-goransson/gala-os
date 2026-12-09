@@ -78,7 +78,8 @@ cargo xtask gen-trace       # refresh gala's DLLs' traced slots (CI compares)
     --no-boot` (everything but the boots), `cargo xtask export-tests &&
     git diff --exit-code user/bin` (checked-in binaries and transcripts
     must match their sources) and `cargo xtask gen-trace && git diff
-    --exit-code user/d2d1` ("Generated code").
+    --exit-code user/d2d1 user/d3d10_1 user/xmllite` ("Generated
+    code").
 
 ### Generated code
 
@@ -100,7 +101,10 @@ everything from the marker to the end of the file is the generator's.
 Method names come from `// gen-trace` directives beside the slot lists
 (`prefix <p> <Interface>`, `fn <name> <Interface>::<Method>`, `skip
 <name>`, `records <module>` for a module whose stubs record themselves);
-a slot no directive explains is an error, which is the point.
+a slot no directive explains is an error, which is the point. A DLL
+whose slots are named in snake_case cannot derive its method names from
+a prefix and names each slot itself with `fn`, as xmllite's twenty-three
+do.
 Pitfall: do not edit below the marker -- the next `gen-trace` throws it
 away. Change the function it wraps, or the directives, instead.
   - `boot (i/6)`: every boot scenario, dealt out over six runners with

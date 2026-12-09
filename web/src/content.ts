@@ -228,7 +228,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Task manager",
         path: "user/taskmgr",
         status: "works",
-        what: "One list for Windows and Linux processes alike, Linux ones grouped by distribution, with CPU, memory, performance graphs and “Not responding”, and an End task button that works on either kind.",
+        what: "One list for Windows and Linux processes alike, Linux ones grouped by distribution, with CPU, memory, performance graphs and “Not responding”, an End task button that works on either kind, a Statistics view with every thread's percentiles and what it is waiting on, and a Copy button that puts a view on the clipboard as text.",
       },
       {
         name: "Inspecting a process",

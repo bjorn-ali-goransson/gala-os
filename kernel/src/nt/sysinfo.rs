@@ -259,6 +259,9 @@ pub struct ThreadRecord {
     /// WaitReason (KWAIT_REASON) of the dispatcher wait or delay it is
     /// in (`NtThread::wait_reason`); None: in none.
     pub wait_reason: Option<u8>,
+    /// ThreadState (KTHREAD_STATE: 2 Running, 1 Ready, 5 Waiting, 4
+    /// Terminated), from the scheduler (`platform::thread_state`).
+    pub state: u32,
 }
 
 /// SYSTEM_PROCESS_INFORMATION's size on x64; its SYSTEM_THREAD_INFORMATION
@@ -267,16 +270,32 @@ pub const PROCESS_ENTRY: usize = 0x100;
 pub const THREAD_ENTRY: usize = 0x50;
 /// KPRIORITY of a normal process / thread.
 const NORMAL_PRIORITY: u32 = 8;
-/// KTHREAD_STATE of a thread in a dispatcher wait or a delay: Waiting,
-/// with that wait's reason (UserRequest for NtWaitFor*, DelayExecution,
-/// WrKeyedEvent, Executive for the kernel's own), as on Windows, from the
-/// moment a signal reaches it (`wait::WaitReason`). Any other thread shows
-/// Running and WaitReason 0: gala does not tell a ready thread from a
-/// running one, but a thread that is not Waiting is one no signal is
-/// waking (waitidle_test lets its child go once it sees its own thread
-/// Waiting inside WaitForInputIdle).
+/// KTHREAD_STATE Waiting.
 const WAITING: u32 = 5;
-const RUNNING: u32 = 2;
+/// KWAIT_REASON UserRequest: what every waiting thread of a program
+/// reads on a Windows 11 machine (build 26200, measured), for a wait
+/// on an event and for a sleep alike. It is the *last* wait's reason, so
+/// a running thread keeps it too, which is why it says nothing about
+/// where a thread is stuck and gala's own answer is the task manager's
+/// Wait column instead (`sched::stats::WaitClass`; the ledger carries
+/// the reasons gala does not model).
+const USER_REQUEST: u32 = 6;
+
+/// A thread's WaitReason: the reason of the NT wait it is in, from the
+/// moment a signal reaches it (`wait::WaitReason`: UserRequest, WrQueue
+/// for an I/O completion port, WrKeyedEvent; iocp_test waits for its
+/// worker to show WrQueue); Executive (0) for a thread the scheduler has
+/// waiting in none (a wait of the kernel's own: a signal to an NT object
+/// does not reach it, so wait_test, pulsing once its workers show
+/// UserRequest, does not take it for one); UserRequest otherwise, the
+/// last wait's reason a running thread keeps.
+fn wait_reason(t: &ThreadRecord) -> u32 {
+    match t.wait_reason {
+        Some(r) => u32::from(r),
+        None if t.state == WAITING => 0,
+        None => USER_REQUEST,
+    }
+}
 
 /// Appends `p`'s entry (to be copied to user address `buffer`) to `out`
 /// and links the previous entry to it (NextEntryOffset; the last is 0).
@@ -319,9 +338,8 @@ pub fn push_process(
         put(e, at + 0x38, &NORMAL_PRIORITY.to_le_bytes()); // Priority
         put(e, at + 0x3c, &NORMAL_PRIORITY.to_le_bytes()); // BasePriority
         put(e, at + 0x40, &t.context_switches.to_le_bytes()); // ContextSwitches
-        let state = if t.wait_reason.is_some() { WAITING } else { RUNNING };
-        put(e, at + 0x44, &state.to_le_bytes()); // ThreadState
-        put(e, at + 0x48, &u32::from(t.wait_reason.unwrap_or(0)).to_le_bytes()); // WaitReason
+        put(e, at + 0x44, &t.state.to_le_bytes()); // ThreadState
+        put(e, at + 0x48, &wait_reason(t).to_le_bytes()); // WaitReason
     }
     // Link the previous entry to this one.
     let mut prev = 0;
@@ -389,15 +407,16 @@ mod tests {
         push_process(&mut out, &idle, &[], base).unwrap();
         let p =
             ProcessRecord { id: 8, parent_id: 4, create_time: 77, handle_count: 3, name: "a.exe" };
-        let thread = |id, wait_reason| ThreadRecord {
+        let thread = |id, state, wait_reason| ThreadRecord {
             id,
             start: 0x1400,
             create_time: 78,
             context_switches: 9,
             wait_reason,
+            state,
         };
-        // One in NtWaitForSingleObject (UserRequest), one in no wait.
-        let threads = [thread(12, Some(6)), thread(13, None)];
+        // One in NtWaitForSingleObject (UserRequest), one running.
+        let threads = [thread(12, 5, Some(6)), thread(13, 2, None)];
         push_process(&mut out, &p, &threads, base).unwrap();
         let u32_at = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
         let u64_at = |at: usize| u64::from_le_bytes(out[at..at + 8].try_into().unwrap());
@@ -416,12 +435,13 @@ mod tests {
         assert_eq!(u64_at(t + 0x30), 12);
         assert_eq!(u64_at(t + 0x20), 0x1400);
         assert_eq!(u32_at(t + 0x40), 9);
-        // Waiting with UserRequest; then Running, reason 0.
+        // Waiting with UserRequest; then Running, keeping UserRequest (the
+        // last wait's reason, as on Windows 11).
         assert_eq!(u32_at(t + 0x44), 5);
         assert_eq!(u32_at(t + 0x48), 6);
         assert_eq!(u64_at(t + THREAD_ENTRY + 0x30), 13);
         assert_eq!(u32_at(t + THREAD_ENTRY + 0x44), 2);
-        assert_eq!(u32_at(t + THREAD_ENTRY + 0x48), 0);
+        assert_eq!(u32_at(t + THREAD_ENTRY + 0x48), 6);
         assert_eq!(out[e + 0x38], 10);
         let name = (u64_at(e + 0x40) - base) as usize;
         assert_eq!(name, t + 2 * THREAD_ENTRY);

@@ -4913,6 +4913,7 @@ fn process_information(buffer: u64) -> Result<Vec<u8>, NtStatus> {
                     create_time: t.create_time,
                     context_switches: t.context_switches(),
                     wait_reason: t.wait_reason(),
+                    state: t.nt_state(),
                 };
                 threads.try_push(record).map_err(no_memory)?;
             }
@@ -4930,9 +4931,10 @@ fn process_information(buffer: u64) -> Result<Vec<u8>, NtStatus> {
 }
 
 /// GalaTasks(op, arg, buffer, length, *returned) (`nt::tasks`): op 0
-/// lists every process of both personalities, op 1 the machine's load
+/// lists every process of both personalities, op 1 the machine's load,
+/// op 4 every thread with its scheduling statistics
 /// (each into `buffer`, `*returned` the size it takes:
-/// STATUS_BUFFER_TOO_SMALL when it does not fit, as the list changes
+/// STATUS_BUFFER_TOO_SMALL when it does not fit, as the lists change
 /// between calls); op 2 signals Linux process `arg` with signal
 /// `length`; op 3 ends the WSL distribution named by the
 /// UTF-8 `buffer` (`*returned` how many processes ended).
@@ -4954,6 +4956,7 @@ fn gala_tasks(call: &mut Call<'_>) -> NtStatus {
     let data = match op {
         0 => tri!(super::tasks::processes(&call.process)),
         1 => tri!(super::tasks::perf()),
+        4 => tri!(super::tasks::threads(&call.process)),
         2 => return super::tasks::signal(&call.process, arg, length),
         3 => {
             let mut name = [0u8; 256];
