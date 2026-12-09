@@ -522,7 +522,16 @@ xtask that change how a scenario boots:
   client itself fetches at about 0.6 MB/s per connection under TCG
   (several connections, 256 KiB ranges, ROADMAP OF) and finishes its
   download in about 1650 s of TCG run time. Dump scenarios 25 s. A
-  `SINGLE_THREAD_TCG` scenario's limit doubles without KVM. Every limit
+  `SINGLE_THREAD_TCG` scenario's limit doubles on an x86-64 VM without
+  KVM (an aarch64 VM is always multi-threaded TCG, so never there). An
+  x64-on-ARM64 twin (`arm_x64_*`, `arm_wow64_*`: `x64_twin_base`) gets
+  twice its scenario's limit: it does that scenario's work as x64 code
+  translated or interpreted on an emulated aarch64 guest, while the
+  scenario's limit was set for an x86-64 guest under KVM, and CI's
+  runners take 1.4-2.3 times a workstation's run time for the same twin
+  (`scenario_timeout`). A twin whose interpreter-only run is past even
+  that goes in `ARM64_X64_JIT_ONLY`; measure a twin's time alone
+  (`boot-test '<twin>$'`) and allow for CI's factor. Every limit
   counts the VM's *run time*, not wall time (`xtask/src/vmtime.rs`): the
   wall time less the run-queue wait of its most-starved vCPU thread
   (`/proc/<pid>/task/<tid>/schedstat`). A VM starved by a loaded host is

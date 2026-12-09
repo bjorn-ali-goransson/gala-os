@@ -3976,11 +3976,24 @@ fn scenario_timeout(name: &str) -> Duration {
     }
     // One host thread for both processors (SINGLE_THREAD_TCG) is about
     // half as fast: java_hello and java_http ran out of 300 s in a full
-    // suite on a loaded 4-CPU host.
+    // suite on a loaded 4-CPU host. Only an x86-64 VM without KVM runs
+    // so (`qemu`); an aarch64 VM is always multi-threaded TCG (`qemu_aarch64`),
+    // so its name in the list (an xmodify_test twin) changes nothing.
     // A loaded host needs nothing here: the limit counts the VM's run
     // time (under a load of 33 on 4 CPUs sshd_shell's guest had run 58 s
     // when 120 s of wall time were up, 2026-11-03).
-    if single_thread_tcg(name) && !Path::new("/dev/kvm").exists() { limit * 2 } else { limit }
+    let single_thread =
+        single_thread_tcg(name) && !is_aarch64_scenario(name) && !Path::new("/dev/kvm").exists();
+    // An x64-on-ARM64 twin does its x64 scenario's work on a slower
+    // machine: the x64 code translated or interpreted on an aarch64
+    // guest that TCG emulates, where the scenario's own limit was set for
+    // an x86-64 guest under KVM. Measured: CI's runners take 1.4-2.3
+    // times this workstation's run time for the same twin
+    // (arm_x64_diff_advapi32_test 118 s against 63 s,
+    // arm_x64_kernel32_sync_test 63.5 s against 27 s), and twins that take
+    // 60-71 s here alone (arm_x64_xmodify_test, arm_x64_interp_commit_test,
+    // arm_x64_diff_hardlink_test) ran past 120 s there.
+    if single_thread || x64_twin_base(name).is_some() { limit * 2 } else { limit }
 }
 
 type Result<T = ()> = std::result::Result<T, String>;
@@ -7146,8 +7159,10 @@ const ARM64_WOW64_DIFF_TWINS: &[&str] = &[
 /// compared), about 106 s in the kernel interpreted under TCG against
 /// about 2 s translated: at the 120 s budget alone, past it beside other
 /// VMs. win32_misc_test: 19 million instructions, 16 s translated under
-/// TCG and past 120 s interpreted.
-const ARM64_X64_JIT_ONLY: &[&str] = &["fpu_test", "win32_misc_test"];
+/// TCG and past 120 s interpreted. xmodify_test: 161 s interpreted on a
+/// 4-CPU workstation (its rewritten pages' 3.8M instructions), past even
+/// a twin's doubled limit on CI's slower runners; 64 s translated.
+const ARM64_X64_JIT_ONLY: &[&str] = &["fpu_test", "win32_misc_test", "xmodify_test"];
 
 /// The x64 twins also run with `x64jit=diff` (`arm_x64_diff_<name>`):
 /// blocks unchained, each run by the interpreter on a shadow first and

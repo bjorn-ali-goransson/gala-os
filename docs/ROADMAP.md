@@ -6879,7 +6879,9 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       Windows), retired blocks freed by epochs and their memory
       reused, a page written 8 times left to the interpreter;
       `user/smc_test` (x64 natively, interpreted, translated) and the
-      `xmodify_test` twins (both lists: about 150 s each under TCG).
+      translated `xmodify_test` twin (64 s alone under TCG; its
+      interpreter-only twin, 161 s, is past even a twin's doubled limit
+      on CI: `ARM64_X64_JIT_ONLY`).
       Named limit: code written through a second mapping of the same
       frames needs NtFlushInstructionCache, as Windows asks.
    10. Done: broader integer coverage, chosen by how often the twins run
