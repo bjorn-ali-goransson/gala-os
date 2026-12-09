@@ -4432,7 +4432,8 @@ fn gala_imports(call: &mut Call<'_>) -> NtStatus {
 /// GalaRecordMissing(Name, NameLength, What, Detail): counts a gap that
 /// gala's user-mode DLLs ran into (ASCII name such as
 /// `kernel32.dll!CreateFileW`; What: 1 missing export, 2 unsupported, 3
-/// not implemented) in the missing-features ledger.
+/// not implemented, 12 a run-time lookup; `ledger::user_what` has them
+/// all) in the missing-features ledger.
 fn gala_record_missing(call: &mut Call<'_>) -> NtStatus {
     let (ptr, len) = (arg!(call, 0), arg!(call, 1) as usize);
     // As long as the ledger itself keeps: a shorter buffer here would
@@ -4464,7 +4465,20 @@ fn gala_record_missing(call: &mut Call<'_>) -> NtStatus {
             arg!(call, 3)
         );
     }
-    super::ledger::record_user(&name[..len], what, arg!(call, 3));
+    // A run-time lookup comes in bulk -- a DLL probes for a dozen
+    // optional exports as it initializes, and every DLL of a program
+    // does -- and it is not a gap, so it takes the bulk share of the
+    // ledger's tables like the registry's absent keys: a rarer gap (a
+    // missing DLL) still finds room for its name between two dumps, and
+    // a lookup the cap keeps out is one the `?bulk` line accounts for.
+    // The gap behind a lookup that found nothing has a row of its own
+    // from the loader (`missing export`, `stub refused`), which is not
+    // bulk and is not lost with it.
+    if what == "looked up" {
+        super::ledger::record_user_bulk(&name[..len], what, arg!(call, 3));
+    } else {
+        super::ledger::record_user(&name[..len], what, arg!(call, 3));
+    }
     NtStatus::SUCCESS
 }
 
