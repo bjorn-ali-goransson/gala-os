@@ -41,6 +41,9 @@ pub use crate::arch::xstate::{self, XState};
 /// WebAssembly: `web::jit`).
 #[cfg(any(emulates_x64, feature = "web"))]
 pub mod x64_guest {
+    /// What runs an x64 process's code (`x64jit=`), for its start line.
+    #[cfg(emulates_x64)]
+    pub use crate::arch::jit::runs_code;
     #[cfg(emulates_x64)]
     pub use crate::arch::x64_frames::xstate::{self, XState};
     #[cfg(emulates_x64)]

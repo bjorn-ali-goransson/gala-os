@@ -2693,7 +2693,9 @@ its program through LdrInitializeThunk (`arm_startup_test`).
   the interpreter, ARCHITECTURE "x64 programs on ARM64") by naming it in
   `ARM64_X64_TWINS`: its twin `arm_x64_<name>` has the same command
   line, expected lines and files, the aarch64 kernel, the program's x64
-  build as it is (`x64_twin_programs`), and gala's x64 DLLs bound for
+  build as it is (`x64_twin_programs`: its `run=` programs, and the
+  children it starts by name, `X64_TWIN_CHILDREN`, which an x86-64
+  image carries anyway), and gala's x64 DLLs bound for
   `Windows/System32` moved to `Windows/SysX8664`
   (`X64_ON_ARM64_SYSTEM_DIR`, `extra_modules`), which the x64 process
   sees as System32 (the kernel's x64 view of System32, `nt::sysview`):
@@ -2707,7 +2709,7 @@ its program through LdrInitializeThunk (`arm_startup_test`).
   second twin, `arm_x64_interp_<name>`, runs it with `x64jit=off`
   (the interpreter alone, expecting only the `x64emu:` line), except
   for one in `ARM64_X64_JIT_ONLY` (the interpreter alone is past its
-  time: fpu_test), and one named in `ARM64_X64_DIFF_TWINS` a third, `arm_x64_diff_<name>`. `plan_vms` never batches such an image
+  time: fpu_test, win32_misc_test), and one named in `ARM64_X64_DIFF_TWINS` a third, `arm_x64_diff_<name>`. `plan_vms` never batches such an image
   with another kind (`machine_of`). A ratchet: a scenario is added as it
   passes, and one left out for a reason says so beside the list.
 - A WOW64 scenario runs its 32-bit program on the aarch64 kernel (the
@@ -2721,11 +2723,19 @@ its program through LdrInitializeThunk (`arm_startup_test`).
   own. One also named in `ARM64_WOW64_DIFF_TWINS` runs again as
   `arm_wow64_diff_<name>` with `x64jit=diff`, expecting no divergence;
   a diff run is several times slower, so a scenario near the budget
-  translated is past it there (the reasons beside the list).
+  translated is past it there (the reasons beside the list). The start
+  line of each x64 or WOW64 process says what runs its code, which the
+  twins expect (`JIT_RUNS`: `translated by the JIT`, `in the
+  interpreter` for `arm_x64_interp_*`, `translated by the JIT, compared
+  with the interpreter` for the diff twins). A WOW64 twin of a MANUAL
+  scenario goes in `ARM64_WOW64_MANUAL_TWINS` (`arm_office_install`):
+  run by exact name only, as its scenario is.
 - The per-name lists (NET_SCENARIOS, HOST_PAGE_SCENARIOS, SSH_PORT_22,
   SLOW_SCENARIOS' run-time budget, `onecpu_*`'s single CPU) look a twin
-  up by its x64 scenario (`twin_base`); a new list keyed by scenario
-  name does the same. A twin left out of one gets the default on the
+  up by its x64 scenario (`twin_base`); MANUAL, NET_SCENARIOS,
+  DISK_SCENARIOS and the Office time limit look up an x64 or WOW64 twin
+  too (`scenario_base`); a new list keyed by scenario name does the
+  same. A twin left out of one gets the default on the
   slower machine, where its x64 scenario needed the exception.
 - A test's expectations stay real Windows': where ARM64 Windows answers
   differently (the native machine 0xaa64, PROCESSOR_ARCHITECTURE_ARM64,

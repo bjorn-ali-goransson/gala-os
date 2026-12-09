@@ -6739,7 +6739,7 @@ Windows on ARM's x64 programs see its ARM64X DLLs (`nt::sysview`, the
 x64 view of System32: opens below System32 served from SysX8664 where
 it has the name, every name reported back System32's; ARCHITECTURE "x64
 programs on ARM64"; `user/sysdir_test`). The boundary is chosen (step 3
-below): x64 DLLs, the system call boundary translated. 70 x64
+below): x64 DLLs, the system call boundary translated. 72 x64
 scenarios pass as `arm_x64_*` twins (`ARM64_X64_TWINS`, a ratchet:
 hello, crash, threads, waits, files, sections, copy-on-write, images,
 the ledger, SMP, isa_test, whose SSE is the interpreter's own floating
@@ -6761,9 +6761,6 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
      120 s of run time in `x64jit=diff` (no divergence in what they
      compared).
    - kuser_test: it takes the native machine from its own build.
-   - win32_misc_test: IsWow64GuestMachineSupported(x86) is 0 on ARM64
-     gala (kernel32 not yet told that step 4 runs x86 code), 1 on
-     Windows on ARM.
    - iat_trace_test: `imports=` arms no traps in an x64 process.
    - suspend_test: its scenario checks a state dump of a program that
      never ends, and a twin expects the per-process lines of its exit.
@@ -7006,7 +7003,33 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
         translated (step 3): wow64_inno (it passes in about 165 s, 5.2
         billion instructions, nearly all translated), wow64_cert_test
         (still in its 32-bit code after 900 s) and wow64_schannel_test.
-      - Not tried yet: hotswap_wow64, office_install, win32_misc_test.
+      - hotswap_wow64: a hot swap reaches the guest through fw_cfg,
+        which the aarch64 kernel does not map (ARCHITECTURE "Hot
+        swapping DLLs into a resumed machine", limits: x64 and x86
+        only); its twin waits for the hot swap on aarch64, not for
+        WOW64.
+      - office_install: MANUAL as its scenario is (`arm_office_install`,
+        `ARM64_WOW64_MANUAL_TWINS`). Run once, for about 1750 s of run
+        time (bounded by this host's 2.5 GB of free disk and the
+        session's time): setup.exe's 32-bit code translated did all of
+        its part (its configuration from officeclient.microsoft.com,
+        whose TLS fails against the agent sandbox's intercepting egress
+        as on x86-64; the version descriptor cabinet over http, verified
+        and extracted; the product cabinets; the catalogs, with the same
+        `CryptCATAdminAcquireContext` missing export) and at about
+        1690 s started the x64 Click-to-Run client, which created and
+        started ClickToRunSvc (RUNNING, the service's x64 code
+        translated too), where x86-64 is at about 450 s. Nothing gala
+        lacks stopped it in that time: no missing import, no
+        unimplemented instruction, the ledger x86-64's. Left: the
+        download (4.44 GB, 1650-2100 s of run time on x86-64) and the
+        install, which need a host with 6 GiB free and a longer run than
+        OFFICE_INSTALL_TIMEOUT's 3600 s at this speed (not measured
+        yet). Seen in the run: each 32-bit MOVLPD store (66 0F 13) site
+        the JIT leaves to the interpreter is a ledger row of its own
+        (460 rows).
+      - win32_misc_test is an x64 scenario whose child is a WOW64
+        process: an x64 twin (step 4).
    2. Done: x87 in the interpreter, exact (ARCHITECTURE "x86 programs
       on ARM64", x87): every D8-DF instruction and WAIT, 80-bit
       arithmetic in software under the control word's rounding and
@@ -7051,9 +7074,21 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       wow64_inno timed out -> 165 s. Left: x87 on NEON where binary64
       reproduces its bits (the installers' x87 is most of what the
       interpreter runs for them now, with REPNE SCAS and PMULUDQ).
-   4. Then: win32_misc_test's IsWow64GuestMachineSupported(x86), 1 on
-      ARM64 now (kernel32's answer still says x64 only), and the WOW64
-      scenarios that install (wow64_inno, office_install).
+   4. Done: what kernel32 says this machine runs (ARCHITECTURE "Plan:
+      WOW64", answers): IsWow64GuestMachineSupported(x86) 1 on ARM64 as
+      on x64, GetMachineTypeAttributes (it was a kernelbase forwarder to
+      no kernel32 export), both from one table keyed by the native
+      machine; `win32_misc_test`'s `wow64` checks them on both machines,
+      and its x64 build joined `ARM64_X64_TWINS` with its 32-bit child
+      a WOW64 process on ARM64 (`X64_TWIN_CHILDREN`; translated only,
+      `ARM64_X64_JIT_ONLY`: 19M instructions, past 120 s interpreted
+      under TCG). The start line of
+      an x64 or WOW64 process on aarch64 says what runs its code
+      (`translated by the JIT`, `in the interpreter` under
+      `x64jit=off`, `..., compared with the interpreter` under diff),
+      which the twins expect.
+   5. Then: the WOW64 scenarios that install (wow64_inno, office_install;
+      step 1's list).
 
 Open-source translators (FEX-Emu, Box64; MIT) may be read, and anything
 borrowed is recorded in THIRD_PARTY; the clean-room rule is about

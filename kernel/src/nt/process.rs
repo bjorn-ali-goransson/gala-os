@@ -1259,22 +1259,25 @@ pub fn announce_start(process: &Process, rip: u64, command_line: &str) {
     };
     crate::events::note_process(id, command_line);
     set_command_line(process, command_line);
-    let (machine, wow64) = if process.wow64.is_some() && process.guest != super::abi::Guest::Native
-    {
-        ("x86", ", 32-bit x86 (WOW64) in the interpreter")
-    } else if process.wow64.is_some() {
-        ("x86", ", 32-bit x86 (WOW64)")
-    } else if process.guest != super::abi::Guest::Native {
-        (process.guest.name(), ", x64 in the interpreter")
-    } else {
-        (process.guest.name(), "")
+    // An emulated process's line says what runs its code: translated by
+    // the x64 JIT or interpreted (`x64jit=`).
+    #[cfg(emulates_x64)]
+    let runs = platform::x64_guest::runs_code();
+    #[cfg(not(emulates_x64))]
+    let runs = "";
+    let emulated = process.guest != super::abi::Guest::Native;
+    let (machine, wow64, runs) = match (process.wow64.is_some(), emulated) {
+        (true, true) => ("x86", ", 32-bit x86 (WOW64) ", runs),
+        (true, false) => ("x86", ", 32-bit x86 (WOW64)", ""),
+        (false, true) => (process.guest.name(), ", x64 ", runs),
+        (false, false) => (process.guest.name(), "", ""),
     };
     // An elevated primary token (an administrator's full token: SYSTEM's,
     // or what ShellExecute's "runas" starts) is named on the line.
     let elevated = process.elevated();
     info!(
         "process {} (pid {id}, session {session}): starting at {rip:#x}, personality \
-         {personality}{wow64}{}",
+         {personality}{wow64}{runs}{}",
         process.name,
         if elevated { ", elevated token" } else { "" }
     );

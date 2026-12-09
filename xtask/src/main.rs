@@ -3936,7 +3936,7 @@ fn scenario_timeout(name: &str) -> Duration {
         DUMP_SCENARIO_TIMEOUT
     } else if name == "chromium_wpt" {
         WPT_TIMEOUT
-    } else if name.starts_with("office_install") {
+    } else if scenario_base(name).starts_with("office_install") {
         OFFICE_INSTALL_TIMEOUT
     } else if name == "office_word" || name == "office_excel" {
         OFFICE_APP_TIMEOUT
@@ -6336,7 +6336,7 @@ const MANUAL: &[&str] = &[
 
 /// Whether scenario `name` runs only when named exactly (PENDING, MANUAL).
 fn named_only(name: &str) -> bool {
-    PENDING.contains(&name) || MANUAL.contains(&name)
+    PENDING.contains(&name) || MANUAL.contains(&name) || MANUAL.contains(&scenario_base(name))
 }
 
 /// Boot tests that boot through UEFI, so that path stays covered.
@@ -6559,7 +6559,7 @@ const SSH_PORT_22: &[&str] =
 /// The listening marker and client of a NET_SCENARIOS entry (a twin's:
 /// its x64 scenario's).
 fn net_marker(name: &str) -> Option<(&'static str, NetClient)> {
-    let name = twin_base(name).unwrap_or(name);
+    let name = scenario_base(name);
     NET_SCENARIOS.iter().find(|(n, ..)| *n == name).map(|&(_, m, c)| (m, c))
 }
 
@@ -6911,8 +6911,6 @@ fn twin_base(name: &str) -> Option<&'static str> {
 /// (yet) here, by reason:
 /// - kuser_test: it takes the native machine from its own build
 ///   (0x8664 in an x64 one), where Windows on ARM reports 0xaa64.
-/// - win32_misc_test: IsWow64GuestMachineSupported(x86) is 0 on ARM64
-///   gala (kernel32's answer predates XT step 4), 1 on Windows on ARM.
 /// - iat_trace_test: `imports=` arms no traps in an x64 process.
 /// - suspend_test: its scenario reads a state dump of a program that
 ///   never ends, and a twin expects the lines a process's exit prints.
@@ -6999,6 +6997,9 @@ const ARM64_X64_TWINS: &[&str] = &[
     "process_test",
     "threadpool_test",
     "pipe_test",
+    // Translated only (`ARM64_X64_JIT_ONLY`); its 32-bit child
+    // (`X64_TWIN_CHILDREN`) is a WOW64 process on ARM64.
+    "win32_misc_test",
     // Translated only (`ARM64_X64_JIT_ONLY`).
     "fpu_test",
 ];
@@ -7020,8 +7021,12 @@ const ARM64_X64_TWINS: &[&str] = &[
 ///   translated: wow64_inno (it passes in about 165 s: 5.2 billion
 ///   instructions, nearly all translated), wow64_cert_test (still in its
 ///   32-bit code after 900 s) and wow64_schannel_test (its TLS work).
-/// - the WOW64 scenarios not named `wow64_*` (hotswap_wow64,
-///   office_install, win32_misc_test), not tried yet.
+/// - hotswap_wow64: a hot swap reaches the guest through fw_cfg, which
+///   the aarch64 kernel does not map (no hot swap there at all).
+/// - office_install: MANUAL, its twin `arm_office_install` too
+///   (ARM64_WOW64_MANUAL_TWINS).
+/// - win32_misc_test is an x64 scenario whose child is a WOW64 process:
+///   ARM64_X64_TWINS.
 const ARM64_WOW64_TWINS: &[&str] = &[
     "wow64_test",
     "wow64_thread_test",
@@ -7067,6 +7072,12 @@ const ARM64_WOW64_TWINS: &[&str] = &[
     "wow64_wintrust_test",
 ];
 
+/// WOW64 twins of MANUAL scenarios, run by hand only as their scenario
+/// is (`named_only`): `arm_office_install`, ROADMAP XT step 4's
+/// end-to-end target (Office's 32-bit x86 setup.exe), with its
+/// scenario's disk, network, files and time (`scenario_base`).
+const ARM64_WOW64_MANUAL_TWINS: &[&str] = &["office_install"];
+
 /// WOW64 twins also run with `x64jit=diff` (`arm_wow64_diff_<name>`):
 /// 32-bit code's blocks and wow64.dll's 64-bit ones unchained, each run
 /// by the interpreter on a shadow first and compared (in its mode),
@@ -7089,8 +7100,9 @@ const ARM64_WOW64_DIFF_TWINS: &[&str] = &[
 /// threads spin with XMM registers and MXCSR held, preempted, then
 /// compared), about 106 s in the kernel interpreted under TCG against
 /// about 2 s translated: at the 120 s budget alone, past it beside other
-/// VMs.
-const ARM64_X64_JIT_ONLY: &[&str] = &["fpu_test"];
+/// VMs. win32_misc_test: 19 million instructions, 16 s translated under
+/// TCG and past 120 s interpreted.
+const ARM64_X64_JIT_ONLY: &[&str] = &["fpu_test", "win32_misc_test"];
 
 /// The x64 twins also run with `x64jit=diff` (`arm_x64_diff_<name>`):
 /// blocks unchained, each run by the interpreter on a shadow first and
@@ -7193,7 +7205,13 @@ fn x64_twin_base(name: &str) -> Option<&'static str> {
     }
     // A WOW64 twin's image is an x64-on-ARM64 one too.
     let base = name.strip_prefix("arm_")?;
-    ARM64_WOW64_TWINS.iter().copied().find(|t| *t == base)
+    ARM64_WOW64_TWINS.iter().chain(ARM64_WOW64_MANUAL_TWINS).copied().find(|t| *t == base)
+}
+
+/// The scenario whose lists (MANUAL, NET_SCENARIOS, DISK_SCENARIOS, the
+/// time allowed) a scenario follows: a twin's base scenario, or itself.
+fn scenario_base(name: &str) -> &str {
+    twin_base(name).or_else(|| x64_twin_base(name)).unwrap_or(name)
 }
 
 /// Whether scenario `name` runs on the aarch64 kernel.
@@ -7214,9 +7232,25 @@ fn image_scenario(name: &str) -> &str {
 const TWIN_MACHINE_FACTS: &[(&str, &str)] = &[("extended state 0xe7", "extended state 0x1")];
 
 /// A WOW64 process's machine in its start line, which a WOW64 twin's
-/// kernel follows with ` in the interpreter` (`nt::process::announce_start`;
-/// not in a crash report, `nt::crashreport`).
+/// kernel follows with what runs its code (`JIT_RUNS`;
+/// `nt::process::announce_start`; not in a crash report,
+/// `nt::crashreport`).
 const WOW64_MACHINE: &str = "32-bit x86 (WOW64)";
+
+/// What the aarch64 kernel's start line says runs an x64 or WOW64
+/// process's code (`arch::jit::runs_code`), by `x64jit=`: on (the
+/// default), off and diff.
+const JIT_RUNS: [&str; 3] = [
+    "translated by the JIT",
+    "in the interpreter",
+    "translated by the JIT, compared with the interpreter",
+];
+
+/// An x64 twin's expected start line: an x64 process whose code `runs`
+/// (one of JIT_RUNS).
+fn x64_start_line(runs: &str) -> &'static str {
+    Box::leak(format!(", x64 {runs}").into_boxed_str())
+}
 
 /// Expected lines that are x86-64's machine alone, which a twin does not
 /// expect: the event stream through the virtio console (aarch64 writes
@@ -7262,58 +7296,66 @@ fn scenarios() -> &'static [Scenario] {
             for program in run_programs(base.cmdline) {
                 expect.push(Box::leak(format!("x64emu: {program}.exe (pid ").into_boxed_str()));
             }
-            // The interpreter alone (`x64jit=off`).
+            // The interpreter alone (`x64jit=off`), which its start line
+            // says.
             if !ARM64_X64_JIT_ONLY.contains(twin) {
                 let name: &'static str =
                     Box::leak(format!("arm_x64_interp_{twin}").into_boxed_str());
                 let cmdline: &'static str =
                     Box::leak(format!("{} x64jit=off", base.cmdline).into_boxed_str());
-                all.push(Scenario { name, cmdline, expect: Vec::leak(expect.clone()), ..*base });
+                let mut expect = expect.clone();
+                expect.push(x64_start_line(JIT_RUNS[1]));
+                all.push(Scenario { name, cmdline, expect: Vec::leak(expect), ..*base });
             }
             // The default, translated: the JIT's line for each program too.
             for program in run_programs(base.cmdline) {
                 expect.push(Box::leak(format!("x64jit: {program}.exe (pid ").into_boxed_str()));
             }
             let name: &'static str = Box::leak(format!("arm_x64_{twin}").into_boxed_str());
+            expect.push(x64_start_line(JIT_RUNS[0]));
             all.push(Scenario { name, expect: Vec::leak(expect), ..*base });
         }
-        for twin in ARM64_WOW64_TWINS {
+        for twin in ARM64_WOW64_TWINS.iter().chain(ARM64_WOW64_MANUAL_TWINS) {
             let Some(base) = BASE_SCENARIOS.iter().find(|s| s.name == *twin) else {
                 panic!("ARM64_WOW64_TWINS names {twin}, which is no scenario");
             };
             // Its expected lines, the start line's machine as the aarch64
-            // kernel says it (`32-bit x86 (WOW64) in the interpreter`; a
-            // crash report's says the machine alone).
-            let mut expect: Vec<&'static str> = base
-                .expect
-                .iter()
-                .filter(|line| !TWIN_X64_ONLY.contains(line))
-                .map(|&line| {
-                    if line.contains(WOW64_MACHINE) && !line.starts_with("crash report:") {
-                        let arm = format!("{WOW64_MACHINE} in the interpreter");
-                        Box::leak(line.replace(WOW64_MACHINE, &arm).into_boxed_str())
-                    } else {
-                        line
-                    }
-                })
-                .collect();
-            // The interpreter's line and the JIT's (its 32-bit code
-            // translated, wow64.dll's 64-bit code too) for each program.
-            for program in run_programs(base.cmdline) {
-                expect.push(Box::leak(format!("x64emu: {program}.exe (pid ").into_boxed_str()));
-                expect.push(Box::leak(format!("x64jit: {program}.exe (pid ").into_boxed_str()));
-            }
+            // kernel says it, with what runs its code (`32-bit x86 (WOW64)
+            // translated by the JIT`; a crash report's says the machine
+            // alone), and the interpreter's line and the JIT's (its 32-bit
+            // code translated, wow64.dll's 64-bit code too) for each
+            // program.
+            let expect_with = |runs: &str| -> Vec<&'static str> {
+                let mut expect: Vec<&'static str> = base
+                    .expect
+                    .iter()
+                    .filter(|line| !TWIN_X64_ONLY.contains(line))
+                    .map(|&line| {
+                        if line.contains(WOW64_MACHINE) && !line.starts_with("crash report:") {
+                            let arm = format!("{WOW64_MACHINE} {runs}");
+                            Box::leak(line.replace(WOW64_MACHINE, &arm).into_boxed_str())
+                        } else {
+                            line
+                        }
+                    })
+                    .collect();
+                for program in run_programs(base.cmdline) {
+                    expect.push(Box::leak(format!("x64emu: {program}.exe (pid ").into_boxed_str()));
+                    expect.push(Box::leak(format!("x64jit: {program}.exe (pid ").into_boxed_str()));
+                }
+                expect
+            };
             if ARM64_WOW64_DIFF_TWINS.contains(twin) {
                 let name: &'static str =
                     Box::leak(format!("arm_wow64_diff_{twin}").into_boxed_str());
                 let cmdline: &'static str =
                     Box::leak(format!("{} x64jit=diff", base.cmdline).into_boxed_str());
-                let mut expect = expect.clone();
+                let mut expect = expect_with(JIT_RUNS[2]);
                 expect.push("blocks compared with the interpreter, 0 diverged");
                 all.push(Scenario { name, cmdline, expect: Vec::leak(expect), ..*base });
             }
             let name: &'static str = Box::leak(format!("arm_{twin}").into_boxed_str());
-            all.push(Scenario { name, expect: Vec::leak(expect), ..*base });
+            all.push(Scenario { name, expect: Vec::leak(expect_with(JIT_RUNS[0])), ..*base });
         }
         for twin in ARM64_WOW64_DIFF_TWINS {
             if !ARM64_WOW64_TWINS.contains(twin) {
@@ -7329,9 +7371,13 @@ fn scenarios() -> &'static [Scenario] {
                 format!("{} x64jit=diff", base.cmdline.trim_end_matches(" x64jit=off"))
                     .into_boxed_str(),
             );
-            // The twin's lines, and the comparison's for each program:
-            // blocks compared, none diverged.
-            let mut expect = base.expect.to_vec();
+            // The twin's lines, its start line's what runs the code, and
+            // the comparison's for each program: blocks compared, none
+            // diverged.
+            let interp = x64_start_line(JIT_RUNS[1]);
+            let mut expect: Vec<&'static str> =
+                base.expect.iter().copied().filter(|line| *line != interp).collect();
+            expect.push(x64_start_line(JIT_RUNS[2]));
             for program in run_programs(base.cmdline) {
                 expect.push(Box::leak(format!("x64jit: {program}.exe (pid ").into_boxed_str()));
             }
@@ -7353,14 +7399,25 @@ fn run_programs(cmdline: &str) -> impl Iterator<Item = &str> {
         .filter_map(|p| p.strip_suffix(".exe"))
 }
 
+/// Test programs a scenario's program starts by name, beside its `run=`
+/// ones, which an x64-on-ARM64 twin's image carries too (an x86-64 image
+/// carries every test program): win32_misc_test's 32-bit child.
+const X64_TWIN_CHILDREN: &[(&str, &str)] = &[("win32_misc_test", "wow64_test")];
+
 /// The x64 test programs the x64-on-ARM64 twins' images carry: their
-/// `run=` programs and the test programs they ship as files.
+/// `run=` programs, the children they start (`X64_TWIN_CHILDREN`) and the
+/// test programs they ship as files.
 fn x64_twin_programs() -> &'static [&'static str] {
     static ALL: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
     ALL.get_or_init(|| {
         let mut all: Vec<&'static str> = Vec::new();
         for s in scenarios().iter().filter(|s| x64_twin_base(s.name).is_some()) {
-            for program in run_programs(s.cmdline) {
+            let base = x64_twin_base(s.name);
+            let children = X64_TWIN_CHILDREN
+                .iter()
+                .filter(|(scenario, _)| base == Some(*scenario))
+                .map(|(_, child)| *child);
+            for program in run_programs(s.cmdline).chain(children) {
                 if let Some(p) =
                     USER_PROGRAMS.iter().chain(USER_PROGRAMS_X86).copied().find(|p| *p == program)
                     && !all.contains(&p)
@@ -23418,7 +23475,7 @@ fn disk_scenario(name: &str) -> Option<&'static DiskScenario> {
     DISK_SCENARIOS
         .iter()
         .find(|d| d.name == name)
-        .or_else(|| DISK_SCENARIOS.iter().find(|d| Some(d.name) == twin_base(name)))
+        .or_else(|| DISK_SCENARIOS.iter().find(|d| d.name == scenario_base(name)))
 }
 
 /// disk_test reads this at the start of sector 1.

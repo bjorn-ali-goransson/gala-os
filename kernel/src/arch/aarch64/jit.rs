@@ -123,6 +123,18 @@ fn diffing() -> bool {
     MODE.load(Ordering::Relaxed) == DIFF
 }
 
+/// What runs an x64 or WOW64 process's code under `x64jit=`, as its
+/// start line says it (`nt::process::announce_start`): translated (the
+/// interpreter for what is not), the interpreter alone, or translated
+/// and compared.
+pub fn runs_code() -> &'static str {
+    match MODE.load(Ordering::Relaxed) {
+        OFF => "in the interpreter",
+        DIFF => "translated by the JIT, compared with the interpreter",
+        _ => "translated by the JIT",
+    }
+}
+
 /// Whether the probe ran (once a boot).
 static PROBED: AtomicBool = AtomicBool::new(false);
 const PROBE_RIP: u64 = 0x5151;

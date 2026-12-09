@@ -982,8 +982,11 @@ everything), from the same loop.
 - **The machine** (`arch::runs_machine`: ARM64 and AMD64 on aarch64).
   `abi::Guest::of_machine` makes an AMD64 image's process `Guest::X64`
   (`Process::guest`, fixed at creation; `Native` otherwise, x86 is
-  refused). The `process ... starting at` line says `x64 in the
-  interpreter`, the `process start` event `"machine":"x64"`.
+  refused). The `process ... starting at` line says what runs its
+  code, by `x64jit=` (`arch::jit::runs_code`): `x64 translated by the
+  JIT` (the default), `x64 in the interpreter` (off) or `x64 translated
+  by the JIT, compared with the interpreter` (diff); the `process start`
+  event says `"machine":"x64"`.
 - **The per-process ABI** (`nt::abi`, as WOW64 has a per-process x86
   ABI): the facade's functions take the guest (`syscall_arg`,
   `saved_arg`, `call_regs`, `thread_start`, `context_size`) or read it
@@ -1195,7 +1198,8 @@ on x86-64, unchanged.
   64-bit side, whose ABI is x64's (system calls, APCs, exception
   dispatch, CONTEXT), so a WOW64 process needs no third ABI.
   `create_wow64_thread` dispatches by guest. The start line says
-  `32-bit x86 (WOW64) in the interpreter`; `nt::wow64::PATH` is
+  what runs its code as an x64 process's does (`32-bit x86 (WOW64)
+  translated by the JIT` by default); `nt::wow64::PATH` is
   `\Windows\SysX8664\wow64.dll` there.
 - **The 32-bit front end** (`x64emu`, compatibility mode; Intel SDM
   Vol. 1 3.3 and Vol. 3 5.2, AMD APM Vol. 2 "Compatibility mode"). The
@@ -15279,9 +15283,17 @@ under their own names: `testdll32.dll`).
   which 64-bit programs pass too): the kernel resolves key paths,
   including opens relative to a handle, where a user-mode rewrite of
   names would not see the full path ("Registry", "The 32-bit view").
-- **Answers**: IsWow64GuestMachineSupported: x86 only; IsWow64Process
+- **Answers**: which guests the machine runs is one table in kernel32
+  (`machine_attributes`, keyed by KUSER_SHARED_DATA's native machine):
+  IsWow64GuestMachineSupported: x86 only, on x64 and on ARM64 (x64 code
+  on ARM64 is emulated in its own process, no WOW64 guest);
+  GetMachineTypeAttributes (MACHINE_ATTRIBUTES): the native machine
+  UserEnabled | KernelEnabled, x86 UserEnabled | Wow64Container, x64 on
+  ARM64 UserEnabled, any other 0 (`win32_misc_test`'s `wow64`, its x64
+  build also as `arm_x64_win32_misc_test`); IsWow64Process
   and IsWow64Process2 (I386 for a WOW64 process, UNKNOWN for a native
-  one, AMD64 native) from ProcessWow64Information;
+  or an x64-on-ARM64 one, the native machine KUSER's: AMD64, or ARM64
+  on the aarch64 kernel) from ProcessWow64Information;
   GetSystemWow64Directory(W/A): `<Windows>\SysWOW64`; the 32-bit
   environment ("A 32-bit process"). The 32-bit kernel32's:
   GetSystemInfo reports PROCESSOR_ARCHITECTURE_INTEL (PROCESSOR_INTEL_PENTIUM)
