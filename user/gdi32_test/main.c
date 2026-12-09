@@ -1151,7 +1151,10 @@ static struct {
     LONG weight;
     BYTE italic;
     BYTE pitch;
+    BYTE charset;
     DWORD type;
+    DWORD csb0;
+    DWORD usb_set;
 } seen[MAX_FACES];
 static int seen_n;
 
@@ -1163,7 +1166,18 @@ static int CALLBACK collect(const LOGFONTW *lf, const TEXTMETRICW *tm, DWORD typ
         seen[seen_n].weight = lf->lfWeight;
         seen[seen_n].italic = lf->lfItalic;
         seen[seen_n].pitch = tm->tmPitchAndFamily;
+        seen[seen_n].charset = lf->lfCharSet;
         seen[seen_n].type = type;
+        /* A TrueType face's metrics are a NEWTEXTMETRICEXW, whose
+         * ntmFontSig says which Unicode ranges and code pages the face
+         * covers. A raster face has no such tail, so it is not read. */
+        seen[seen_n].csb0 = 0;
+        seen[seen_n].usb_set = 0;
+        if (type == TRUETYPE_FONTTYPE) {
+            const NEWTEXTMETRICEXW *ne = (const NEWTEXTMETRICEXW *)tm;
+            seen[seen_n].csb0 = ne->ntmFontSig.fsCsb[0];
+            for (int k = 0; k < 4; k++) seen[seen_n].usb_set |= ne->ntmFontSig.fsUsb[k];
+        }
         seen_n++;
     }
     return 1;
@@ -1307,6 +1321,40 @@ static void font_families(void) {
      * for: the enumeration succeeds and says nothing. */
     CHECK(enumerate(dc, L"No Such Font Family", ANSI_CHARSET) != 0 && seen_n == 0);
     CHECK(enumerate(dc, L"Segoe UI", SYMBOL_CHARSET) != 0 && seen_n == 0);
+
+    /* The symbol families. Word's startup asks after Times New Roman,
+     * Arial and Symbol with DEFAULT_CHARSET, in that order, and a name
+     * that answers with nothing there is a name it is given no font for.
+     * Measured on Windows 11 24H2: one face each under the name asked
+     * for, lfCharSet SYMBOL_CHARSET, style "Regular", TrueType, and a
+     * font signature claiming no Unicode range at all with the symbol
+     * bit set in fsCsb[0]. They answer nothing for ANSI_CHARSET -- a
+     * symbol face is not an ANSI one -- and a SYMBOL_CHARSET
+     * enumeration answers with them and with no Latin family (the
+     * Segoe UI check above). ntmFlags' DSIG and OpenType bits and
+     * lfPitchAndFamily's family bits differ per font file and are a
+     * property of Microsoft's own, which is not what either system is
+     * asked for here. */
+    static const WCHAR *const symbolic[] = {L"Symbol", L"Wingdings", L"Webdings", L"Marlett"};
+    for (size_t i = 0; i < sizeof symbolic / sizeof *symbolic; i++) {
+        CHECK(enumerate(dc, symbolic[i], DEFAULT_CHARSET) != 0 && seen_n == 1);
+        CHECK(lstrcmpiW(seen[0].face, symbolic[i]) == 0);
+        CHECK(seen[0].charset == SYMBOL_CHARSET);
+        CHECK(lstrcmpW(seen[0].style, L"Regular") == 0);
+        CHECK(!seen[0].italic && seen[0].type == TRUETYPE_FONTTYPE);
+        CHECK(seen[0].csb0 == 0x80000000u && seen[0].usb_set == 0);
+        CHECK(enumerate(dc, symbolic[i], ANSI_CHARSET) != 0 && seen_n == 0);
+        CHECK(enumerate(dc, symbolic[i], SYMBOL_CHARSET) != 0 && seen_n == 1);
+    }
+
+    /* A character set no face is: 3 is not assigned to one, and Windows
+     * answers with nothing for it whatever name is asked -- a family's
+     * own, or none at all (measured for 3, 4, 5, 100, 123, 200 and 250
+     * alike). It is how a program that will find no font at all is
+     * told so, and gala records a row of its own for it. */
+    CHECK(enumerate(dc, NULL, 3) != 0 && seen_n == 0);
+    CHECK(enumerate(dc, L"Segoe UI", 3) != 0 && seen_n == 0);
+    CHECK(enumerate(dc, L"Symbol", 3) != 0 && seen_n == 0);
 
     /* An empty name: every family once, under its own name. */
     CHECK(enumerate(dc, NULL, ANSI_CHARSET) != 0 && seen_n >= 1);

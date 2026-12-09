@@ -448,16 +448,30 @@ fn weight_name(family: &font::Family, weight: i32) -> &'static str {
 
 /// A row saying what a program enumerated and how many faces it was
 /// given: the filter's face name ("*" for the empty name that asks for
-/// every family) and the count. First seen only, by a hash of the name
-/// over 64 buckets. Read it to see which families a program looked for
-/// before it laid text out -- and a count of 0 is a family it wanted and
-/// gala has not got.
-fn note_enum(name: &[u16], faces: u32) {
+/// every family), the character set it asked with, and the count. First
+/// seen only, by a hash of the name and the character set over 64
+/// buckets. Read it to see which families a program looked for before it
+/// laid text out -- and a count of 0 is a family it wanted and gala has
+/// not got.
+///
+/// The character set belongs in the row because without it the count
+/// cannot be held against Windows at all: Windows answers a named
+/// family's four faces for ANSI_CHARSET and all thirty-four of them for
+/// DEFAULT_CHARSET (one per character set the face covers), and answers
+/// a symbol family -- Symbol, Wingdings, Webdings, Marlett -- with
+/// nothing for ANSI_CHARSET and one face for DEFAULT_CHARSET. A row
+/// saying only "0 faces" is as consistent with gala missing a family as
+/// with gala answering exactly as Windows does.
+fn note_enum(name: &[u16], char_set: u8, faces: u32) {
     static SEEN: AtomicU64 = AtomicU64::new(0);
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for &c in name {
         hash = (hash ^ u64::from(c)).wrapping_mul(0x100_0000_01b3);
     }
+    // The character set is part of the key: the same family asked for
+    // with two of them is two answers, and the second must not be lost
+    // to the first's bucket.
+    hash = (hash ^ u64::from(char_set)).wrapping_mul(0x100_0000_01b3);
     let mask = 1u64 << (hash % 64);
     if SEEN.fetch_or(mask, Ordering::Relaxed) & mask != 0 {
         return;
@@ -480,6 +494,16 @@ fn note_enum(name: &[u16], faces: u32) {
         for &c in name.iter().take(32) {
             put(&[if (0x20..0x7f).contains(&c) { c as u8 } else { b'?' }]);
         }
+        put(b" charset ");
+        let digits = [char_set / 100 + b'0', char_set / 10 % 10 + b'0', char_set % 10 + b'0'];
+        let from = if char_set >= 100 {
+            0
+        } else if char_set >= 10 {
+            1
+        } else {
+            2
+        };
+        put(&digits[from..]);
         put(b")");
     }
     crate::reached(&what[..n], u64::from(faces));
@@ -509,9 +533,17 @@ fn note_charset(char_set: u8) {
 /// each family's Regular; a family's own name enumerates each of its
 /// faces, its upright weights first and then its italics where it has
 /// them (GDI promises no order). A name no family has matches nothing
-/// (no callback), and so does any character set but ANSI_CHARSET or
-/// DEFAULT_CHARSET, gala's faces being Latin. The last callback's value,
-/// or 1 when there was none.
+/// (no callback).
+///
+/// The character set chooses which families answer, as Windows' does:
+/// ANSI_CHARSET the Latin ones, SYMBOL_CHARSET the symbol ones (Symbol,
+/// Wingdings, Webdings, Marlett), DEFAULT_CHARSET both. Any other
+/// character set matches nothing, gala having no face that is one.
+/// Which of them a program asked with is the whole meaning of the
+/// answer: Word asks after Times New Roman, Arial and Symbol with
+/// DEFAULT_CHARSET, and a Symbol that answered nothing there would be a
+/// name Word is given no font for. The last callback's value, or 1 when
+/// there was none.
 #[unsafe(no_mangle)]
 pub extern "system" fn EnumFontFamiliesExW(
     hdc: Handle,
@@ -526,7 +558,8 @@ pub extern "system" fn EnumFontFamiliesExW(
     }
     // SAFETY: the caller's LOGFONTW.
     let filter = unsafe { &*filter };
-    if !matches!(filter.char_set, 0 | 1) {
+    if !matches!(filter.char_set, font::ANSI_CHARSET | font::DEFAULT_CHARSET | font::SYMBOL_CHARSET)
+    {
         note_charset(filter.char_set);
         return 1;
     }
@@ -537,7 +570,7 @@ pub extern "system" fn EnumFontFamiliesExW(
         match font::family_named(name) {
             Some(family) => Some(family),
             None => {
-                note_enum(name, 0);
+                note_enum(name, filter.char_set, 0);
                 return 1;
             }
         }
@@ -546,6 +579,10 @@ pub extern "system" fn EnumFontFamiliesExW(
     let mut faces = 0;
     for family in font::FAMILIES {
         if one.is_some_and(|o| !core::ptr::eq(family, o)) {
+            continue;
+        }
+        // The character set asked for, where it was not left open.
+        if filter.char_set != font::DEFAULT_CHARSET && filter.char_set != family.charset {
             continue;
         }
         for italic in [false, true] {
@@ -562,7 +599,7 @@ pub extern "system" fn EnumFontFamiliesExW(
                 put_str(&mut face, &[family.name]);
                 let mut lf = LogFont {
                     weight,
-                    char_set: 0,
+                    char_set: family.charset,
                     pitch_and_family: if family.fixed { 0x31 } else { 0x22 },
                     face,
                     ..*filter
@@ -610,7 +647,11 @@ pub extern "system" fn EnumFontFamiliesExW(
                     flags: (if weight >= 700 { NTM_BOLD } else { NTM_REGULAR })
                         | if italic { NTM_ITALIC } else { 0 },
                     size_em: em,
-                    signature: font::LATIN_SIGNATURE,
+                    signature: if family.charset == font::SYMBOL_CHARSET {
+                        font::SYMBOL_SIGNATURE
+                    } else {
+                        font::LATIN_SIGNATURE
+                    },
                 };
                 // A fixed-pitch family's faces are Noto Sans Mono's
                 // bitmaps, which is what their metrics say too
@@ -620,12 +661,12 @@ pub extern "system" fn EnumFontFamiliesExW(
                 faces += 1;
                 result = callback(&e, &m, kind, param);
                 if result == 0 {
-                    note_enum(name, faces);
+                    note_enum(name, filter.char_set, faces);
                     return result;
                 }
             }
         }
     }
-    note_enum(name, faces);
+    note_enum(name, filter.char_set, faces);
     result
 }

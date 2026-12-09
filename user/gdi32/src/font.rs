@@ -93,6 +93,13 @@ pub struct Family {
     pub fixed: bool,
     pub weights: &'static [i32],
     pub italic: bool,
+    /// The character set the family's faces are, which decides which
+    /// enumerations answer with it: ANSI_CHARSET for a Latin family,
+    /// SYMBOL_CHARSET for one whose code points are its own pictures.
+    /// Windows answers a symbol family for DEFAULT_CHARSET and for
+    /// SYMBOL_CHARSET and never for ANSI_CHARSET, and a Latin family
+    /// the other way about (measured, `user/gdi32_test`).
+    pub charset: u8,
 }
 
 /// Regular and Bold, the weights most families have.
@@ -102,18 +109,30 @@ const ONE: &[i32] = &[400];
 
 /// A family of four faces: Regular and Bold, upright and italic.
 const fn four(name: &'static str, fixed: bool) -> Family {
-    Family { name, fixed, weights: BOTH, italic: true }
+    Family { name, fixed, weights: BOTH, italic: true, charset: ANSI_CHARSET }
 }
 
 /// A family of one face, at `weight`, with an italic of its own.
 const fn weight_of(name: &'static str, weight: &'static [i32]) -> Family {
-    Family { name, fixed: false, weights: weight, italic: true }
+    Family { name, fixed: false, weights: weight, italic: true, charset: ANSI_CHARSET }
 }
 
 /// A family of a single upright face.
 const fn single(name: &'static str, fixed: bool, weights: &'static [i32]) -> Family {
-    Family { name, fixed, weights, italic: false }
+    Family { name, fixed, weights, italic: false, charset: ANSI_CHARSET }
 }
+
+/// A family of one symbol-charset face, at `weight`: a face whose code
+/// points are pictures of its own rather than a character set anyone
+/// else's font shares. Windows gives each of them a single Regular
+/// face, which is what is measured here; the weight is the family's own
+/// (`user/gdi32_test`).
+const fn symbol(name: &'static str, weights: &'static [i32]) -> Family {
+    Family { name, fixed: false, weights, italic: false, charset: SYMBOL_CHARSET }
+}
+
+/// Marlett's one face, which is Medium and not Regular (measured).
+const MEDIUM: &[i32] = &[500];
 
 /// The families a program finds here, with the faces each answers for as
 /// measured on Windows 11 24H2 for ANSI_CHARSET (user/gdi32_test's
@@ -144,6 +163,7 @@ pub static FAMILIES: &[Family] = &[
     single("Lucida Console", true, ONE),
     single("Lucida Sans Unicode", false, ONE),
     four("Lucida Sans Typewriter", true),
+    symbol("Marlett", MEDIUM),
     single("MS Shell Dlg", false, ONE),
     single("MS Shell Dlg 2", false, BOTH),
     single("MS UI Gothic", false, ONE),
@@ -156,11 +176,14 @@ pub static FAMILIES: &[Family] = &[
     weight_of("Segoe UI Semilight", &[350]),
     single("Segoe UI Symbol", false, ONE),
     single("Sylfaen", false, ONE),
+    symbol("Symbol", ONE),
     single("Tahoma", false, BOTH),
     four("Times", false),
     four("Times New Roman", false),
     four("Trebuchet MS", false),
     four("Verdana", false),
+    symbol("Webdings", ONE),
+    symbol("Wingdings", ONE),
 ];
 
 /// Names that ask for a fixed-pitch face which gala does not enumerate:
@@ -820,6 +843,18 @@ pub const ANSI_CHARSET: u8 = 0;
 /// realizes, and what EnumFontFamiliesExW reports for them.
 pub const LATIN_SIGNATURE: [u32; 6] = [1, 0, 0, 0, 1, 0];
 
+/// SYMBOL_CHARSET, the character set of a face whose code points are
+/// pictures of its own.
+pub const SYMBOL_CHARSET: u8 = 2;
+
+/// The Unicode ranges and code pages a symbol face covers: none of the
+/// ranges, and the symbol bit alone of the code pages. Measured on
+/// Windows 11 24H2 for Symbol, Wingdings, Webdings and Marlett alike,
+/// all four of which answer fsUsb all zero and fsCsb[0] 0x80000000 --
+/// which is how a program tells a symbol face from one whose code
+/// points mean what everyone else's do.
+pub const SYMBOL_SIGNATURE: [u32; 6] = [0, 0, 0, 0, 0x8000_0000, 0];
+
 /// The character set the font is realized with, which GetTextCharsetInfo,
 /// GetTextCharset and GetTextMetricsW's tmCharSet all report. A LOGFONT
 /// asking for DEFAULT_CHARSET only asks the mapper to choose, so the
@@ -830,7 +865,17 @@ pub const LATIN_SIGNATURE: [u32; 6] = [1, 0, 0, 0, 1, 0];
 /// set the LOGFONT names is kept, as real Windows keeps it by
 /// substituting a face that has it.
 pub fn realized_charset(f: &LogFont) -> u8 {
-    if f.char_set == DEFAULT_CHARSET { ANSI_CHARSET } else { f.char_set }
+    if f.char_set != DEFAULT_CHARSET {
+        return f.char_set;
+    }
+    // A name gala has answers with its family's character set, as
+    // Windows' mapper answers with the chosen face's: a symbol family
+    // realizes SYMBOL_CHARSET even where the LOGFONT left the choice
+    // open. A name it has not falls to the Latin faces it does have.
+    match family_named(f.name()) {
+        Some(family) => family.charset,
+        None => ANSI_CHARSET,
+    }
 }
 
 /// The Unicode ranges and code pages the font's face covers. A font
@@ -839,7 +884,11 @@ pub fn realized_charset(f: &LogFont) -> u8 {
 /// carries none (its System and Terminal among them): all six words
 /// zero.
 pub fn signature(f: &LogFont) -> [u32; 6] {
-    if realized_charset(f) == ANSI_CHARSET { LATIN_SIGNATURE } else { [0; 6] }
+    match realized_charset(f) {
+        ANSI_CHARSET => LATIN_SIGNATURE,
+        SYMBOL_CHARSET => SYMBOL_SIGNATURE,
+        _ => [0; 6],
+    }
 }
 
 pub fn text_metrics(f: &LogFont) -> TextMetricW {

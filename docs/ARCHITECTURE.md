@@ -11251,9 +11251,10 @@ then riched20.dll).
   blit sizes are not scaled yet. Drawing clips to the surface and the
   DC's clip.
 - **Text** (`font.rs`): a table, `FAMILIES`, decides which font
-  families exist here -- 35 of them, each with the weights and styles it
-  answers for, measured on Windows 11 24H2 (`gdi32_test`'s
-  `font_families`) -- and two fonts draw them all. The table is what both
+  families exist here -- 39 of them, each with the weights and styles it
+  answers for and the character set its faces are, measured on
+  Windows 11 24H2 (`gdi32_test`'s `font_families`) -- and two fonts draw
+  them all. The table is what both
   the realizer (`family_of`, which `metrics` reads) and the enumerator
   (`EnumFontFamiliesExW` in `state.rs`) answer from, so **the face a
   program is given is always a face the system enumerates**; keeping
@@ -11275,7 +11276,27 @@ then riched20.dll).
   families besides these which it does not enumerate for ANSI_CHARSET
   either -- its raster Courier, Terminal, Fixedsys, MS Sans Serif, MS
   Serif and System, whose faces are OEM -- and gala, whose faces are
-  Latin, has none of them. The two fonts:
+  Latin, has none of them.
+
+  Four of the 39 are **symbol families**: Symbol, Wingdings, Webdings and
+  Marlett, whose code points are pictures of their own rather than a
+  character set anyone else's font shares. Each answers a single upright
+  face (Marlett's at weight 500, the others' at 400), realizes
+  SYMBOL_CHARSET even where the LOGFONT left the character set open, and
+  carries `SYMBOL_SIGNATURE` -- no Unicode range bits at all and the
+  symbol bit alone in `fsCsb[0]`, which is how a program tells a symbol
+  face from one whose code points mean what everyone else's do (measured
+  the same for all four). They exist because **which character set a
+  program asked with is the whole meaning of the answer**: Word's
+  startup asks after Times New Roman, Arial and Symbol with
+  DEFAULT_CHARSET, and a table that could not express a symbol family
+  answered the third with nothing -- a name Word is given no font for.
+  Their *glyphs* are another question: gala ships Selawik and Noto Sans
+  Mono and no symbol font, so a symbol family enumerates and realizes
+  but draws Latin outlines. Enumerating a face and drawing it are two
+  steps here, and only the first is answered (ROADMAP **OF**).
+
+  The two fonts:
   - Proportional families (Segoe UI, MS Shell Dlg, Arial, the default,
     every family not marked fixed pitch) are Selawik (Segoe UI's metrics; four
     weights embedded in gdi32.dll), rasterized at the font's em by
@@ -11381,16 +11402,27 @@ then riched20.dll).
   gives no callback at all, as Windows gives none for a family it does
   not have. Every enumeration leaves a "reached" row with the name it
   asked for and the faces it was given as the detail
-  (`gdi32.dll!EnumFontFamiliesExW(<name>)`, `(*)` for the whole table),
+  (`gdi32.dll!EnumFontFamiliesExW(<name> charset <n>)`, `(* charset
+  <n>)` for the whole table; the character set is in the row because
+  Windows answers a named family four faces for ANSI_CHARSET and
+  thirty-four for DEFAULT_CHARSET, one per character set the face
+  covers, and answers a symbol family nothing for ANSI_CHARSET and one
+  face for DEFAULT_CHARSET, so a count without it cannot be held
+  against Windows at all),
   so a program's idea of the font list is readable and a name that was
-  answered with nothing is a row with detail 0, not a silence. A
-  character set other than ANSI_CHARSET or DEFAULT_CHARSET enumerates
-  nothing and leaves an "unsupported" row
-  (`gdi32.dll!EnumFontFamiliesExW(charset <n>)`): gala's faces are Latin,
-  and Windows would list the faces covering that set. (A named family asked with DEFAULT_CHARSET repeats its faces once
-  per character set it covers on Windows -- Arial 34 times -- which one
-  Latin family does not; a test must ask a named family with
-  ANSI_CHARSET.) EnumFontsW is EnumFontFamiliesExW with DEFAULT_CHARSET
+  answered with nothing is a row with detail 0, not a silence. The
+  character set chooses which families answer, as Windows' does:
+  ANSI_CHARSET the Latin ones, SYMBOL_CHARSET the symbol ones,
+  DEFAULT_CHARSET both. Any other enumerates nothing and leaves an
+  "unsupported" row (`gdi32.dll!EnumFontFamiliesExW(charset <n>)`):
+  Windows would list the faces covering that set and gala has none that
+  is one -- and Windows answers nothing either for a value no character
+  set is assigned (measured for 3, 4, 5, 100, 123, 200 and 250 alike,
+  which is the case `gdi32_test` pins). (A named Latin family asked with
+  DEFAULT_CHARSET repeats its faces once per character set it covers on
+  Windows -- Arial 34 times, against gala's 4 -- which one Latin family
+  cannot; a test that counts a Latin family's faces must ask with
+  ANSI_CHARSET. A symbol family's one face is the same count on both.) EnumFontsW is EnumFontFamiliesExW with DEFAULT_CHARSET
   (ENUMLOGFONTEXW and NEWTEXTMETRICEXW start with what FONTENUMPROCW
   takes).
   GetOutlineTextMetricsW and GetOutlineTextMetricsA answer the metrics a

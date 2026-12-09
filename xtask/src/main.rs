@@ -11021,11 +11021,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "gdi32_test: ok",
             // The font table answering for itself: every family it has,
-            // the substitution a name it has not takes, and the character
-            // set it cannot enumerate (user/gdi32/src/font.rs).
-            r#"ledger: {"service":"gdi32.dll!EnumFontFamiliesExW(*)","what":"reached""#,
+            // the substitution a name it has not takes, the symbol
+            // families a DEFAULT_CHARSET enumeration answers with (which
+            // is how Word asks), and the character set it cannot
+            // enumerate (user/gdi32/src/font.rs).
+            r#"ledger: {"service":"gdi32.dll!EnumFontFamiliesExW(* charset 1)","what":"reached""#,
             r#"ledger: {"service":"gdi32.dll!font(No Such Font Family -> Arial)","what":"reached""#,
-            r#"ledger: {"service":"gdi32.dll!EnumFontFamiliesExW(charset 002)","what":"unsupported""#,
+            r#"ledger: {"service":"gdi32.dll!EnumFontFamiliesExW(Symbol charset 1)","what":"reached","detail":1"#,
+            r#"ledger: {"service":"gdi32.dll!EnumFontFamiliesExW(charset 003)","what":"unsupported""#,
             "exited with status 0x00000000",
         ],
     },
