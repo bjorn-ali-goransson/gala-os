@@ -52,6 +52,22 @@
 //!     whole IID, so a run says which revision was wanted. This
 //!     program runs on Windows too, so it takes either answer here and
 //!     the `dwrite_test` scenario pins gala's;
+//! 12. a font file by its path (CreateFontFileReference), which Word's
+//!     font enumeration makes 484 of in one startup. Measured on
+//!     Windows, where a file's contents decide what it is and its name
+//!     decides nothing: the path must be there (a file that is not is
+//!     DWRITE_E_FILENOTFOUND -- the font's own file name in a directory
+//!     that has not got it among them -- a directory is
+//!     DWRITE_E_FILEACCESS and a null path E_INVALIDARG), and whatever
+//!     is there is a reference. Analyze says what it holds (the system
+//!     font's own file: supported, TrueType, one TrueType face; the
+//!     test program's own executable: S_OK with nothing supported, the
+//!     unknown file and face types and no faces) and CreateFontFace
+//!     gives the face of a font file -- the same face the system
+//!     collection gives for that file, as many glyphs and the same
+//!     'cmap' -- and DWRITE_E_FILEFORMAT for a file that holds no
+//!     font, for the sfnt face type the file has not got and for a face
+//!     index past the one face it holds (E_INVALIDARG);
 
 #![no_std]
 #![no_main]
@@ -72,6 +88,7 @@ unsafe extern "system" {
         ov: *mut c_void,
     ) -> i32;
     fn ExitProcess(code: u32) -> !;
+    fn GetModuleFileNameW(module: *mut c_void, buf: *mut u16, size: u32) -> u32;
 }
 
 #[link(name = "dwrite", kind = "raw-dylib")]
@@ -610,6 +627,11 @@ fn tests() {
         check(found != 0 && size > 4 && !data.is_null(), 4);
         let release_table: extern "system" fn(*mut c_void, *mut c_void) = method(face, 13);
         release_table(face, context);
+        // The system face's 'cmap' size and the tag, which step 12
+        // compares the face of the same file by path against (`size` is
+        // a texture's by then).
+        let system_cmap = size;
+        let cmap_tag = cmap;
 
         // 5. The file (GetFiles, 4), its key (3) and loader (4).
         let files: extern "system" fn(*mut c_void, *mut u32, *mut *mut c_void) -> HResult =
@@ -977,10 +999,147 @@ fn tests() {
         let release: GetU32 = method(interop, 2);
         release(interop);
 
+        // 12. A font file by its path (CreateFontFileReference, 7), as
+        // Word's font enumeration makes them: 484 in one startup, one
+        // per font its install put in the font directory. The paths are
+        // built from step 5's, which is the system font's own file.
+        const DWRITE_E_FILEFORMAT: HResult = 0x8898_5000_u32 as i32;
+        const DWRITE_E_FILENOTFOUND: HResult = 0x8898_5003_u32 as i32;
+        const DWRITE_E_FILEACCESS: HResult = 0x8898_5004_u32 as i32;
+        type Reference =
+            extern "system" fn(*mut c_void, *const u16, *const u64, *mut *mut c_void) -> HResult;
+        type CreateFace = extern "system" fn(
+            *mut c_void,
+            u32,
+            u32,
+            *const *mut c_void,
+            u32,
+            u32,
+            *mut *mut c_void,
+        ) -> HResult;
+        type Analyze =
+            extern "system" fn(*mut c_void, *mut i32, *mut u32, *mut u32, *mut u32) -> HResult;
+        let reference: Reference = method(factory, 7);
+        let create_face_of: CreateFace = method(factory, 9);
+        let sep = u16::from(b'\\');
+        let dir = path[..len].iter().rposition(|&c| c == sep).unwrap_or(0);
+        let up = path[..dir].iter().rposition(|&c| c == sep).unwrap_or(0);
+        check(up > 0 && dir > up && len > dir + 1, 12);
+        // The directory itself, the font's own file name one directory
+        // up (where it is not), and a file name no directory has.
+        let mut folder = [0u16; 300];
+        folder[..dir].copy_from_slice(&path[..dir]);
+        let mut elsewhere = [0u16; 300];
+        elsewhere[..=up].copy_from_slice(&path[..=up]);
+        let name = &path[dir + 1..len];
+        elsewhere[up + 1..=up + name.len()].copy_from_slice(name);
+        let mut absent = [0u16; 300];
+        absent[..=dir].copy_from_slice(&path[..=dir]);
+        for (k, c) in b"no-such-font.ttf".iter().enumerate() {
+            absent[dir + 1 + k] = u16::from(*c);
+        }
+        let mut got: *mut c_void = core::ptr::null_mut();
+        check(
+            reference(factory, core::ptr::null(), core::ptr::null(), &mut got) == E_INVALIDARG,
+            12,
+        );
+        for (p, want) in [
+            (absent.as_ptr(), DWRITE_E_FILENOTFOUND),
+            (elsewhere.as_ptr(), DWRITE_E_FILENOTFOUND),
+            (folder.as_ptr(), DWRITE_E_FILEACCESS),
+        ] {
+            // A pointer that is neither answer, so the call wrote it.
+            got = factory;
+            check(reference(factory, p, core::ptr::null(), &mut got) == want, 12);
+            check(got.is_null(), 12);
+        }
+        // The system font's own file, by path: the font that is in it.
+        let mut by_path: *mut c_void = core::ptr::null_mut();
+        check(reference(factory, path.as_ptr(), core::ptr::null(), &mut by_path) == 0, 12);
+        check(!by_path.is_null(), 12);
+        let analyze: Analyze = method(by_path, 5);
+        let (mut supported, mut file_kind, mut face_kind, mut faces) = (0i32, 9u32, 9u32, 9u32);
+        check(
+            analyze(by_path, &mut supported, &mut file_kind, &mut face_kind, &mut faces) == 0,
+            12,
+        );
+        check(supported != 0 && file_kind == 2 && face_kind == 1 && faces == 1, 12);
+        let one = [by_path];
+        let mut by_path_face: *mut c_void = core::ptr::null_mut();
+        check(create_face_of(factory, 1, 1, one.as_ptr(), 0, 0, &mut by_path_face) == 0, 12);
+        check(!by_path_face.is_null(), 12);
+        let glyphs: extern "system" fn(*mut c_void) -> u16 = method(face, 9);
+        let mine: extern "system" fn(*mut c_void) -> u16 = method(by_path_face, 9);
+        check(glyphs(face) > 0 && mine(by_path_face) == glyphs(face), 12);
+        let its_table: extern "system" fn(
+            *mut c_void,
+            u32,
+            *mut *const u8,
+            *mut u32,
+            *mut *mut c_void,
+            *mut i32,
+        ) -> HResult = method(by_path_face, 12);
+        let (mut bytes, mut cmap_size, mut held, mut there) =
+            (core::ptr::null(), 0u32, core::ptr::null_mut(), 0i32);
+        check(
+            its_table(by_path_face, cmap_tag, &mut bytes, &mut cmap_size, &mut held, &mut there)
+                == 0,
+            12,
+        );
+        check(there != 0 && cmap_size == system_cmap, 12);
+        let release_its: extern "system" fn(*mut c_void, *mut c_void) = method(by_path_face, 13);
+        release_its(by_path_face, held);
+        let its_type: GetU32 = method(by_path_face, 3);
+        check(its_type(by_path_face) == 1, 12);
+        // Its files: the one reference it was made from.
+        let its_files: extern "system" fn(*mut c_void, *mut u32, *mut *mut c_void) -> HResult =
+            method(by_path_face, 4);
+        let (mut count, mut same) = (0u32, core::ptr::null_mut());
+        check(its_files(by_path_face, &mut count, core::ptr::null_mut()) == 0 && count == 1, 12);
+        check(its_files(by_path_face, &mut count, &mut same) == 0 && same == by_path, 12);
+        // A face the file has not got, and a face type it is not.
+        let mut none: *mut c_void = core::ptr::null_mut();
+        check(create_face_of(factory, 1, 1, one.as_ptr(), 1, 0, &mut none) == E_INVALIDARG, 12);
+        check(
+            create_face_of(factory, 2, 1, one.as_ptr(), 0, 0, &mut none) == DWRITE_E_FILEFORMAT,
+            12,
+        );
+        check(create_face_of(factory, 3, 1, one.as_ptr(), 0, 0, &mut none) == E_INVALIDARG, 12);
+        check(create_face_of(factory, 1, 0, one.as_ptr(), 0, 0, &mut none) == E_INVALIDARG, 12);
+        // A file that is no font: a reference all the same, and no face.
+        let mut own = [0u16; 300];
+        let own_len = GetModuleFileNameW(core::ptr::null_mut(), own.as_mut_ptr(), 300);
+        check(own_len > 0 && own_len < 300, 12);
+        let mut not_a_font: *mut c_void = core::ptr::null_mut();
+        check(reference(factory, own.as_ptr(), core::ptr::null(), &mut not_a_font) == 0, 12);
+        check(!not_a_font.is_null(), 12);
+        let analyze: Analyze = method(not_a_font, 5);
+        let (mut no, mut no_file, mut no_face, mut no_faces) = (1i32, 9u32, 9u32, 9u32);
+        check(analyze(not_a_font, &mut no, &mut no_file, &mut no_face, &mut no_faces) == 0, 12);
+        check(no == 0 && no_file == 0 && no_face == 6 && no_faces == 0, 12);
+        let other = [not_a_font];
+        check(
+            create_face_of(factory, 1, 1, other.as_ptr(), 0, 0, &mut none) == DWRITE_E_FILEFORMAT,
+            12,
+        );
+
         // Release what we were given (each Release is slot 2).
-        for o in
-            [again, stream, local, loader, file, face, font, names, family, collection, factory]
-        {
+        for o in [
+            by_path_face,
+            by_path,
+            not_a_font,
+            again,
+            stream,
+            local,
+            loader,
+            file,
+            face,
+            font,
+            names,
+            family,
+            collection,
+            factory,
+        ] {
             let release: GetU32 = method(o, 2);
             release(o);
         }

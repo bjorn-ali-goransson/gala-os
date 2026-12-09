@@ -465,7 +465,12 @@ pub fn record(service: &'static str, what: &'static str, detail: u64) {
 /// export table carries it and only the body is unwritten, which is the
 /// readiest work of the three. "reached" is not a gap at all: it is the
 /// first call that reached a method gala answers, recorded so that a
-/// program which stops in the middle of a path leaves the path it took
+/// program which stops in the middle of a path leaves the path it took.
+/// Nor is "looked up": it is one export a program asked GetProcAddress
+/// for, found or not (`<dll>!<export>(looked up by <module>)`), so that a
+/// run lists a program's dynamic imports the way its import table lists
+/// the static ones -- an import table names none of them, and the gap
+/// list and the coverage figures are read off import tables
 /// (OBSERVABILITY "Missing-features ledger").
 pub fn user_what(code: u32) -> &'static str {
     match code {
@@ -483,6 +488,10 @@ pub fn user_what(code: u32) -> &'static str {
         // thread holding it, or re-entered it (`user/gala_lock`). It is
         // what a DLL writes down instead of spinning silently.
         10 => "waited",
+        // One run-time lookup, which is not a gap either: a found export
+        // as much as an absent one, because the row exists to list what
+        // a program asks for and not what gala lacks.
+        12 => "looked up",
         // 5 and anything else: a gap a DLL reports without a kind of its
         // own (gala's DLLs pass 5).
         _ => "other",
