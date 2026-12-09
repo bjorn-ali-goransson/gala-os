@@ -456,8 +456,17 @@ fn wait_on<T>(
             return Err(EAGAIN);
         }
         on.add(me).map_err(|_| ENOMEM)?;
+        // Fault injection (`failpoint=unix_wait:spin:<ms>`): a peer's
+        // change lands before `prepare` (its wake finds this thread
+        // running, and is lost), then the timer preempts it between
+        // `prepare` and the look that would find the change: preemption
+        // must not block it there (ARCHITECTURE "Threads and scheduling";
+        // scenario `onecpu_lx_unix_wait`).
+        let spin = crate::failpoint::spin_ms(crate::failpoint::Point::UnixWait);
+        spin_for(spin);
         // From here a change wakes the thread: look once more, then block.
         wait::prepare(call, None);
+        spin_for(spin);
         match attempt() {
             Err(Error::WouldBlock | Error::Full(_)) => {}
             r => {
@@ -469,6 +478,18 @@ fn wait_on<T>(
         let r = wait::block(call);
         on.remove(me);
         r?;
+    }
+}
+
+/// Spins `ms` milliseconds of real time, interrupts on (`wait_on`'s
+/// failpoint; nothing when 0).
+fn spin_for(ms: u64) {
+    if ms == 0 {
+        return;
+    }
+    let until = platform::monotonic_ns().saturating_add(ms.saturating_mul(1_000_000));
+    while platform::monotonic_ns() < until {
+        core::hint::spin_loop();
     }
 }
 

@@ -62,6 +62,9 @@ pub const NT_OPEN_KEY_EX: u32 = 0x7f06;
 pub const NT_DELETE_KEY: u32 = 0x7f07;
 pub const NT_DELETE_VALUE_KEY: u32 = 0x7f08;
 pub const NT_FLUSH_KEY: u32 = 0x7f09;
+/// gala's number for NtFlushInstructionCache until verified (reached
+/// through ntdll's export).
+pub const NT_FLUSH_INSTRUCTION_CACHE: u32 = 0x7f2e;
 /// gala's number for NtSetInformationKey until verified.
 pub const NT_SET_INFORMATION_KEY: u32 = 0x7fd6;
 /// gala's numbers for the registry's change notification and rename
@@ -548,6 +551,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (NT_OPEN_PROCESS, "NtOpenProcess", 4, nt_open_process),
     (NT_OPEN_THREAD, "NtOpenThread", 4, nt_open_thread),
     (NT_PROTECT_VIRTUAL_MEMORY, "NtProtectVirtualMemory", 5, nt_protect_virtual_memory),
+    (NT_FLUSH_INSTRUCTION_CACHE, "NtFlushInstructionCache", 3, nt_flush_instruction_cache),
     (NT_OPEN_KEY, "NtOpenKey", 3, registry_calls::nt_open_key),
     (NT_OPEN_KEY_EX, "NtOpenKeyEx", 4, registry_calls::nt_open_key_ex),
     (NT_CREATE_KEY, "NtCreateKey", 7, registry_calls::nt_create_key),
@@ -663,7 +667,7 @@ impl Call<'_> {
     /// Argument `i` (0-based), where the architecture's ABI has it
     /// (`abi::syscall_arg`; x64: r10, rdx, r8, r9, then the user stack).
     pub(in crate::nt) fn arg(&self, i: usize) -> Result<u64, NtStatus> {
-        Ok(match super::abi::syscall_arg(self.frame, i) {
+        Ok(match super::abi::syscall_arg(self.process.guest, self.frame, i) {
             ArgSlot::Value(v) => v,
             ArgSlot::Stack(addr) => {
                 self.process.read_u64(addr).map_err(|_| NtStatus::ACCESS_VIOLATION)?
@@ -1516,6 +1520,20 @@ fn nt_protect_virtual_memory(call: &mut Call<'_>) -> NtStatus {
     NtStatus::SUCCESS
 }
 
+/// NtFlushInstructionCache(ProcessHandle, BaseAddress, Length): code in
+/// the process changed in a way its processor's instruction fetch may not
+/// see by itself. What caches code for a process is the platform's
+/// (`UserSpace::flush_code`: the x64 JIT's translations on the aarch64
+/// kernel); a NULL BaseAddress or a zero Length is the whole process.
+fn nt_flush_instruction_cache(call: &mut Call<'_>) -> NtStatus {
+    let target = tri!(call.dup_process(arg!(call, 0), PROCESS_VM_WRITE));
+    let (base, length) = (arg!(call, 1), arg!(call, 2));
+    if let Some(space) = target.space_now() {
+        space.lock().flush_code(base, length);
+    }
+    NtStatus::SUCCESS
+}
+
 const MEMORY_BASIC_INFORMATION: u64 = 0;
 const MEMORY_MAPPED_FILENAME_INFORMATION: u64 = 2;
 
@@ -1538,6 +1556,9 @@ fn query_mapped_file_name(
             tri!(call.process.image_nt_path())
         }
     };
+    // As the process whose view it is sees the file (nt::sysview).
+    let mut name = name;
+    super::sysview::shown(call.process.guest, &mut name);
     let bytes = name.len() * 2;
     let needed = 16 + bytes + 2;
     if ret_ptr != 0 {
@@ -2827,12 +2848,23 @@ fn gala_window_send_wait(call: &mut Call<'_>) -> NtStatus {
 /// GalaWindowIdle(): the calling process has waited on an empty message
 /// queue, so it is "input idle" from now on and the threads waiting for
 /// it wake (user32's message wait reports it once per process; the latch
-/// is never cleared, as on Windows). STATUS_NO_MEMORY is the only
-/// failure.
+/// is never cleared, as on Windows). The first report is logged with the
+/// time since the process started: a GUI program's time to be ready for
+/// input (its first paint done), which a screen check can wait for.
+/// STATUS_NO_MEMORY is the only failure.
 fn gala_window_idle(call: &mut Call<'_>) -> NtStatus {
     let pid = call.process.id as u32;
     match call.process.desk.windows.mark_idle(pid) {
-        Ok(()) => NtStatus::SUCCESS,
+        Ok(first) => {
+            if first {
+                let ms = platform::system_time().saturating_sub(call.process.create_time) / 10_000;
+                crate::info!(
+                    "window: {} is input idle {ms} ms after its start (pid {pid})",
+                    call.process.name
+                );
+            }
+            NtStatus::SUCCESS
+        }
         Err(e) => e,
     }
 }
@@ -3240,7 +3272,12 @@ fn nt_query_object(call: &mut Call<'_>) -> NtStatus {
             }
         }
         OBJECT_NAME_INFORMATION => {
-            let Ok(name) = namespace::full_name(&entry.object) else { return NtStatus::NO_MEMORY };
+            let Ok(mut name) = namespace::full_name(&entry.object) else {
+                return NtStatus::NO_MEMORY;
+            };
+            if matches!(entry.object.body, ObjectBody::File(_)) {
+                super::sysview::shown(call.process.guest, &mut name);
+            }
             // OBJECT_NAME_INFORMATION { UNICODE_STRING Name; } followed by
             // the NUL-terminated string the Buffer field points to.
             let bytes = name.len() * 2;
@@ -3405,7 +3442,13 @@ fn nt_wait_for_single_object(call: &mut Call<'_>) -> NtStatus {
     let timeout = tri!(call.timeout(arg!(call, 2)));
     let alertable = arg!(call, 1) as u8 != 0;
     let objects = [object];
-    let status = wait::wait_for_alertable(&objects, false, timeout, alertable);
+    let status = wait::wait_for_alertable(
+        &objects,
+        false,
+        timeout,
+        alertable,
+        wait::WaitReason::UserRequest,
+    );
     drop(objects);
     deliver_apc_after(call, status)
 }
@@ -3440,7 +3483,13 @@ fn nt_wait_for_multiple_objects(call: &mut Call<'_>) -> NtStatus {
         return NtStatus::INVALID_PARAMETER_MIX;
     }
     let alertable = arg!(call, 3) as u8 != 0;
-    let status = wait::wait_for_alertable(&objects, wait_all, timeout, alertable);
+    let status = wait::wait_for_alertable(
+        &objects,
+        wait_all,
+        timeout,
+        alertable,
+        wait::WaitReason::UserRequest,
+    );
     drop(objects);
     deliver_apc_after(call, status)
 }
@@ -3786,17 +3835,20 @@ fn nt_create_thread(call: &mut Call<'_>) -> NtStatus {
     if ctx_ptr == 0 || teb_ptr == 0 {
         return NtStatus::INVALID_PARAMETER;
     }
-    let mut ctx = [0u8; super::abi::context::SIZE];
-    if call.process.read(ctx_ptr, &mut ctx).is_err() {
+    // The CONTEXT of the process's ABI (`abi::Guest`).
+    let mut ctx = [0u8; super::abi::MAX_CONTEXT_SIZE];
+    let ctx = &mut ctx[..super::abi::context_size(call.process.guest)];
+    if call.process.read(ctx_ptr, ctx).is_err() {
         return NtStatus::ACCESS_VIOLATION;
     }
-    let (regs, win32_start) = super::abi::thread_start(&ctx);
+    let ctx = &*ctx;
+    let (regs, win32_start) = super::abi::thread_start(call.process.guest, ctx);
     // INITIAL_TEB { OldStackBase, OldStackLimit, StackBase, StackLimit, StackAllocationBase }
     let stack_base = tri!(call.read_u64(teb_ptr + 16));
     let stack_limit = tri!(call.read_u64(teb_ptr + 24));
     let stack_bottom = tri!(call.read_u64(teb_ptr + 32));
     let object = if call.process.wow64.is_some() {
-        tri!(create_wow64_thread(call, &ctx, (stack_base, stack_limit, stack_bottom), suspended))
+        tri!(create_wow64_thread(call, ctx, (stack_base, stack_limit, stack_bottom), suspended))
     } else {
         tri!(thread::create(
             &call.process,
@@ -4576,7 +4628,9 @@ pub fn restart_as(process: &Process, number: u32, regs: &UserRegs) -> bool {
     if number != NT_READ_FILE {
         return true;
     }
-    let ArgSlot::Value(handle) = super::abi::saved_arg(regs, 0) else { return false };
+    let ArgSlot::Value(handle) = super::abi::saved_arg(process.guest, regs, 0) else {
+        return false;
+    };
     let entry = process.handles.lock().get(Handle(handle));
     matches!(entry.map(|e| e.object), Some(o) if matches!(&o.body, ObjectBody::Pipe(end) if end.synchronous))
 }
@@ -4858,6 +4912,7 @@ fn process_information(buffer: u64) -> Result<Vec<u8>, NtStatus> {
                     start: t.win32_start,
                     create_time: t.create_time,
                     context_switches: t.context_switches(),
+                    wait_reason: t.wait_reason(),
                     state: t.nt_state(),
                 };
                 threads.try_push(record).map_err(no_memory)?;
@@ -5768,6 +5823,11 @@ impl Call<'_> {
         if let Some(root) = self.process.package
             && let Some(served) = super::pkgview::redirect(root, &path, self.process.id)
         {
+            return Ok(served);
+        }
+        // An x64 process on the aarch64 kernel finds the system's x64
+        // DLLs under System32's names (nt::sysview).
+        if let Some(served) = super::sysview::redirect(self.process.guest, &path, self.process.id) {
             return Ok(served);
         }
         Ok(path)
@@ -7420,7 +7480,7 @@ fn nt_remove_io_completion(call: &mut Call<'_>) -> NtStatus {
         if port.handle_count() == 0 {
             return NtStatus::ABANDONED_WAIT_0;
         }
-        match wait::wait_for(&objects, false, timeout) {
+        match wait::wait_for_alertable(&objects, false, timeout, false, wait::WaitReason::WrQueue) {
             NtStatus::TIMEOUT => return NtStatus::TIMEOUT,
             NtStatus::SUCCESS => {}
             other => return other,
@@ -7653,7 +7713,8 @@ fn nt_query_information_file(call: &mut Call<'_>) -> NtStatus {
     }
     let ObjectBody::File(file) = &entry.object.body else { return NtStatus::OBJECT_TYPE_MISMATCH };
     if class == FILE_NAME_INFORMATION {
-        let name = tri!(file::handle_path(file));
+        let mut name = tri!(file::handle_path(file));
+        super::sysview::shown(call.process.guest, &mut name);
         return return_file_name(call, &name, buffer, length, iosb);
     }
     if class == FILE_PROCESS_IDS_USING_FILE_INFORMATION {

@@ -49,15 +49,15 @@ pub fn decode(area: &[u8]) -> Option<&[u8]> {
 }
 
 /// The crash area's first sector (0: none, no version 2 volume mounted).
-#[cfg_attr(any(test, feature = "hosted"), allow(dead_code))]
+#[cfg_attr(any(test, host_std), allow(dead_code))]
 static AREA: AtomicU64 = AtomicU64::new(0);
 
 /// The record being built in a panic (no allocation there).
-#[cfg_attr(any(test, feature = "hosted"), allow(dead_code))]
+#[cfg_attr(any(test, host_std), allow(dead_code))]
 static BUFFER: spin::Mutex<([u8; SIZE], usize)> = spin::Mutex::new(([0; SIZE], 0));
 
 /// Text into BUFFER's text part (cut when full).
-#[cfg_attr(any(test, feature = "hosted"), allow(dead_code))]
+#[cfg_attr(any(test, host_std), allow(dead_code))]
 struct Text<'a>(&'a mut ([u8; SIZE], usize));
 
 impl Write for Text<'_> {
@@ -73,7 +73,7 @@ impl Write for Text<'_> {
 
 /// The volume's crash area starts at sector `first`; prints and clears a
 /// record the previous boot left there. Whether there was one.
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 pub fn mounted(first: u64) -> bool {
     AREA.store(first, Ordering::Release);
     let Some(mut guard) = BUFFER.try_lock() else { return false };
@@ -96,7 +96,7 @@ pub fn mounted(first: u64) -> bool {
 
 /// From the panic handler: the record goes to the crash area, if there is
 /// one and the disk is free (it never waits: the panic may hold anything).
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 pub fn save(info: &core::panic::PanicInfo, backtrace: &dyn fmt::Display) {
     let first = AREA.load(Ordering::Acquire);
     if first == 0 {
@@ -124,13 +124,13 @@ pub fn save(info: &core::panic::PanicInfo, backtrace: &dyn fmt::Display) {
 }
 
 /// gala-um and host tests keep no crash record (no virtio disk).
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn mounted(_first: u64) -> bool {
     let _ = Ordering::Relaxed;
     false
 }
 
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn save(_info: &core::panic::PanicInfo, _backtrace: &dyn fmt::Display) {}
 
 #[cfg(test)]

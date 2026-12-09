@@ -14,10 +14,10 @@ Installers:
 - Architecture: x64
   Scope: machine
   InstallerUrl: https://packages.gala.invalid/pkscoped-1.0.0-machine.zip
-  InstallerSha256: C1130FC8C5A0F120537D9DD38F51BD23DBFA5904B84AF934BD6368611110CDC4
+  InstallerSha256: 531A3EB3D60C8A01FDD2B207C4424DB220E49108FD21880925147C3DEA995C16
 - Architecture: x64
   Scope: user
   InstallerUrl: https://packages.gala.invalid/pkscoped-1.0.0-user.zip
-  InstallerSha256: C1130FC8C5A0F120537D9DD38F51BD23DBFA5904B84AF934BD6368611110CDC4
+  InstallerSha256: 531A3EB3D60C8A01FDD2B207C4424DB220E49108FD21880925147C3DEA995C16
 ManifestType: singleton
 ManifestVersion: 1.6.0

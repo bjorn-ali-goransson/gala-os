@@ -136,6 +136,8 @@ pub struct Note {
     /// It happened in 32-bit code (a WOW64 process's): the registers are
     /// those of x86, in their low halves.
     pub wow64: bool,
+    /// The ABI of the process's code (its registers' meaning).
+    pub guest: super::abi::Guest,
     /// For an MSVC C++ exception no handler took: what was thrown.
     pub cxx: Option<CxxThrow>,
     /// For a delay-load failure no handler took: the DLL and function.
@@ -237,8 +239,18 @@ impl Note {
         // aarch64's registers are not shown yet (its report has none).
         #[cfg(not(target_arch = "aarch64"))]
         let gprs = regs.gprs();
+        // An x64 process's registers are carried in x0-x15 (`abi::Guest`,
+        // `platform::x64`): rax.. in x64's numbering. ARM64's are not
+        // dumped.
         #[cfg(target_arch = "aarch64")]
-        let gprs = [0u64; 8];
+        let gprs: [u64; 8] = match process.guest {
+            super::abi::Guest::Native => [0; 8],
+            #[cfg(emulates_x64)]
+            super::abi::Guest::X64 => {
+                let w = regs.to_words();
+                core::array::from_fn(|i| w[i])
+            }
+        };
         let mut mem = [[0u64; REG_WORDS]; REG_DUMPED.len()];
         let mut mem_len = [0usize; REG_DUMPED.len()];
         for (k, &r) in REG_DUMPED.iter().enumerate() {
@@ -265,6 +277,7 @@ impl Note {
             mem,
             mem_len,
             wow64,
+            guest: process.guest,
             cxx: None,
             delay: None,
             flags: 0,
@@ -960,7 +973,7 @@ pub fn report(process: &Process, note: &Note, status: NtStatus) {
             process.name, process.id, status.0, note.tid
         );
     }
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(metal)]
     if crate::hotswap::swapped() {
         info!("crash report:   {}", crate::hotswap::Mark);
     }
@@ -1252,7 +1265,13 @@ fn report_memory(process: &Process, note: &Note) {
         if let Some(m) = module_at(process, v) {
             info!(
                 "crash report:   [{}+{:#05x}] {}",
-                if note.wow64 { "esp" } else { super::platform::SP_NAME },
+                if note.wow64 {
+                    "esp"
+                } else if note.guest != super::abi::Guest::Native {
+                    "rsp"
+                } else {
+                    super::platform::SP_NAME
+                },
                 width * (STACK_WORDS + i),
                 At(v, Some(m))
             );

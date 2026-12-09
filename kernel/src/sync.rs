@@ -2,10 +2,19 @@
 
 use core::ops::{Deref, DerefMut};
 
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 use crate::arch::cpu;
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 use host_cpu as cpu;
+
+/// One turn of a loop that spins with interrupts off, as `IrqMutex` does
+/// while it waits for a lock: serves what another CPU may be waiting for
+/// this one to do (its TLB flush, on x86-64), so that CPU is not stopped
+/// with it.
+pub fn spin_with_interrupts_off() {
+    cpu::lock_contended();
+    core::hint::spin_loop();
+}
 
 /// A spinlock that keeps interrupts disabled on this CPU while it is held,
 /// so an interrupt handler on the same CPU can never deadlock on it.
@@ -138,7 +147,7 @@ impl<T: Default> Default for IrqMutex<T> {
 
 /// Host unit tests and gala-um run in user mode, where `cli`/`sti` would
 /// fault.
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 mod host_cpu {
     /// gala-um's simulation (`--sim`) counts the locks a thread holds, as
     /// the kernel's interrupt flag does: when the last is released, a
@@ -167,6 +176,9 @@ mod host_cpu {
             }
             std::thread::yield_now();
         }
+        // The browser: the holder is another Worker, running.
+        #[cfg(feature = "web")]
+        core::hint::spin_loop();
     }
 }
 
@@ -187,7 +199,7 @@ pub mod lockdep {
     /// Lockdep runs (the kernel turns it on once each CPU's per-CPU data,
     /// which says which CPU it is, exists).
     #[cfg(debug_assertions)]
-    static ON: AtomicBool = AtomicBool::new(cfg!(any(test, feature = "hosted")));
+    static ON: AtomicBool = AtomicBool::new(cfg!(any(test, host_std)));
 
     pub fn enable() {
         #[cfg(debug_assertions)]
@@ -233,7 +245,7 @@ pub mod lockdep {
     fn class_of(name: &'static str) -> u16 {
         let (ptr, len) = (name.as_ptr() as usize, name.len());
         // Open addressing from the name's address (classes never go).
-        let start = ptr.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 7;
+        let start = ((ptr as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 7) as usize;
         for k in 0..MAX_CLASSES {
             let i = (start + k) % MAX_CLASSES;
             match NAMES[i].load(Ordering::Acquire) {
@@ -477,7 +489,7 @@ pub mod lockdep {
         }
     }
 
-    #[cfg(all(debug_assertions, not(any(test, feature = "hosted"))))]
+    #[cfg(all(debug_assertions, not(any(test, host_std))))]
     mod held {
         use super::{MAX_HELD, Slots};
         use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
@@ -528,7 +540,7 @@ pub mod lockdep {
         }
     }
 
-    #[cfg(all(debug_assertions, any(test, feature = "hosted")))]
+    #[cfg(all(debug_assertions, any(test, host_std)))]
     mod held {
         use super::{MAX_HELD, Slots};
         use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
@@ -626,7 +638,7 @@ pub mod lockdep {
     /// (debug kernel builds), which would then be held with interrupts on:
     /// locks released out of order (hygiene sweep, 2026-11-03).
     pub fn none_held(class: u16) {
-        #[cfg(all(debug_assertions, not(any(test, feature = "hosted"))))]
+        #[cfg(all(debug_assertions, not(any(test, host_std))))]
         if ON.load(Ordering::Acquire) {
             let still = held::with(|slots| slots.find(|c, _| c != 0));
             if let Some((other, by)) = still {

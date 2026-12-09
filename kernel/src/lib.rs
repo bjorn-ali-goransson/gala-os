@@ -11,7 +11,7 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
 extern crate alloc;
-#[cfg(feature = "hosted")]
+#[cfg(host_std)]
 extern crate std;
 
 #[allow(unsafe_code)]
@@ -37,11 +37,24 @@ pub mod handover;
 #[cfg(feature = "hosted")]
 #[allow(unsafe_code)]
 pub mod hosted;
-#[cfg(not(feature = "hosted"))]
+/// The browser's platform: the NT layer and its desktop in a web page
+/// (wasm32-unknown-unknown; docs/GALA_WEB.md).
+#[cfg(feature = "web")]
+#[allow(unsafe_code)]
+pub mod web;
+#[cfg(all(feature = "web", not(target_arch = "wasm32")))]
+compile_error!("the browser's platform (the `web` feature) is built for wasm32-unknown-unknown");
+/// The host platform the kernel library runs on when it is not the kernel
+/// (`host_std`): what `runtime`, `console` and `failpoint` call there.
+#[cfg(feature = "hosted")]
+use hosted as host;
+#[cfg(feature = "web")]
+use web as host;
+#[cfg(metal)]
 pub mod hotswap;
 #[cfg(all(feature = "hosted", not(target_arch = "x86_64")))]
 compile_error!("gala-um (the `hosted` feature) runs on Linux x86_64 hosts only");
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 pub mod input;
 /// The Linux personality's groundwork (ROADMAP LX): not wired in yet.
 pub mod lx;
@@ -49,15 +62,16 @@ pub mod mm;
 pub mod net;
 pub mod nt;
 pub mod personality;
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 pub mod platform;
 pub mod quota;
 pub mod replay;
 pub mod runtime;
+pub mod scancode;
 pub mod sched;
 mod selftest;
 /// Deterministic simulation's scheduler and clock (gala-um `--sim`).
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub mod sim;
 pub mod statedump;
 pub mod sync;
@@ -215,7 +229,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // layer can be asked for it (GetSystemFirmwareTable; ARCHITECTURE
     // "Firmware tables"). gala-um boots through no firmware and keeps no
     // table (`Firmware::smbios` is None there), so this is the kernel's.
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(metal)]
     if let Some(e) = info.smbios {
         match boot::copy_smbios_table(&info) {
             Ok(table) => {
@@ -371,12 +385,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // The kernel watchdog's test: this thread stays in the kernel 25 s
     // (interrupts on, never blocking).
     if cmdline.flag("spintest") {
-        info!("spintest: the boot thread spins in the kernel for 25 s");
-        let until = time::raw_monotonic_ns() + 25_000_000_000;
-        while time::raw_monotonic_ns() < until {
-            core::hint::spin_loop();
-        }
-        info!("spintest: done");
+        spin_test();
     }
     events::set_mask(cmdline.value("events").map_or(0, events::parse_mask));
     // `events_from=<seconds>`: the stream starts that long after boot (a
@@ -415,6 +424,14 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // for a service whose own frame hides the caller (nt::stack_at).
     if let Some(text) = cmdline.value("stack_words") {
         nt::stack_at::scan_words(text);
+    }
+    // `x64jit=<on|off|diff>`: x64 programs' code translated to A64 and
+    // run natively (the default), interpreted alone, or translated and
+    // compared block by block with the interpreter (ARCHITECTURE "The
+    // x64 JIT on ARM64").
+    #[cfg(emulates_x64)]
+    if let Some(mode) = cmdline.value("x64jit") {
+        arch::jit::set_mode(mode);
     }
     // `hook=<event>[/<text>][:<n>]=<action>[+<secs>]`: what the kernel
     // does when something happens on the screen, where the host cannot
@@ -654,6 +671,12 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     failpoint::disarm();
     if failpoint::configured() {
         info!("failpoint: {}", failpoint::Summary);
+        // Whether a widened window (`unix_wait:spin`) was hit: preemption
+        // there, each waiter queued to run on to its wait.
+        let n = sched::preempted_waits();
+        if n > 0 {
+            info!("sched: preempted between prepare_wait and wait: {n} times");
+        }
     }
     replay::finish();
 
@@ -702,7 +725,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     }
     net::log_stats();
     display::log_stats();
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(metal)]
     input::log_stats();
     nt::desktop::log_clock_stats();
     nt::stack_at::log_stats();
@@ -744,7 +767,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
         heap.slab_pages,
         heap.large_pages
     );
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(metal)]
     {
         let (threads, dead, slots) = sched::thread_counts();
         info!(
@@ -865,6 +888,44 @@ fn sched_selftest() {
 /// check a boot up to one phase (the aarch64 port's `arm_boot`, while the
 /// phases after it are not ported) and for quick checks of early boot.
 /// Not `stop`: nothing it flushes or ends exists this early.
+/// `spintest` (scenario `kernel_watchdog`): the boot thread stays in the
+/// kernel, interrupts on and never blocking, for SECONDS of the watchdog's
+/// own measure -- ticks that found it there (`flight::kernel_ticks`) --
+/// so its report at `flight::KERNEL_RUN_SECONDS` falls inside the spin
+/// however the host runs the machine. Spinning by the clock did not: under
+/// TCG the clock follows the host's while a starved vCPU takes fewer
+/// ticks (ARCHITECTURE "What a guest's clock follows"), and on a loaded
+/// host 25 s of the clock held under 20 s of ticks. Every 5 s of the clock
+/// it says how far it got, so a machine whose ticks stop reaching it ends
+/// in xtask's timeout with the count in the log.
+fn spin_test() {
+    const SECONDS: u64 = 25;
+    const SAY_EVERY_NS: u64 = 5_000_000_000;
+    let me = sched::current().as_usize();
+    let want = SECONDS * time::TICK_HZ;
+    info!("spintest: the boot thread spins in the kernel for {SECONDS} s of its own ticks");
+    let (clock0, ticks0, reports0) =
+        (time::raw_monotonic_ns(), flight::kernel_ticks(me), flight::kernel_reports());
+    let (mut ticks, mut clock, mut said) = (0, 0, 0);
+    while ticks < want {
+        core::hint::spin_loop();
+        ticks = flight::kernel_ticks(me).wrapping_sub(ticks0);
+        clock = time::raw_monotonic_ns().saturating_sub(clock0);
+        if clock / SAY_EVERY_NS > said {
+            said = clock / SAY_EVERY_NS;
+            info!("spintest: {ticks} of {want} ticks after {} s of the clock", said * 5);
+        }
+    }
+    let reports = flight::kernel_reports().wrapping_sub(reports0);
+    info!(
+        "spintest: done: {ticks} ticks ({} ms at {} Hz) found it in the kernel over {} ms of \
+         the clock; the watchdog reported a thread in the kernel {reports} time(s)",
+        ticks * 1000 / time::TICK_HZ,
+        time::TICK_HZ,
+        clock / 1_000_000
+    );
+}
+
 fn phase(cmdline: &Cmdline, name: &str) {
     arch::bootphase::mark(name);
     if cmdline.value("stop_after") == Some(name) {
@@ -956,7 +1017,7 @@ fn wait_real_secs_any(objects: &[nt::object::ObjectRef], secs: u64) -> Option<us
         }
         // A hot swap the NMI found (ROADMAP SN step 1d), from a thread
         // that may wait and take locks.
-        #[cfg(not(feature = "hosted"))]
+        #[cfg(metal)]
         if hotswap::requested() {
             hotswap::run();
         }

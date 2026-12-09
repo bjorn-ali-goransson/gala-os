@@ -39,16 +39,16 @@ pub fn take_request() -> bool {
 /// Part 2: everything that needs locks, from a thread that may wait.
 pub fn full_dump() {
     info!("statedump: threads (NT, then scheduler), the ledger, the statistics:");
-    #[cfg(not(any(test, feature = "hosted")))]
+    #[cfg(not(any(test, host_std)))]
     ticks_since_nmi_part();
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(metal)]
     if crate::hotswap::swapped() {
         info!("statedump: {}", crate::hotswap::Mark);
     }
     crate::nt::thread::dump();
     // Each process's commit and its pool and handle quotas (nt::quota).
     crate::nt::process::dump();
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(metal)]
     crate::sched::dump();
     crate::nt::ledger::dump();
     // Armed registry change notifications and who waits on them.
@@ -65,8 +65,11 @@ pub fn full_dump() {
     crate::wayland::dump();
     // Each session's windows (RS step B2).
     crate::nt::session::dump();
+    // The web platform: its threads' starts on the page's Workers.
+    #[cfg(feature = "web")]
+    crate::web::dump();
     // gala-um: the host's allocator, no frame figures worth printing.
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(metal)]
     {
         let heap = crate::mm::heap::stats();
         stats_line(Some(heap), crate::mm::try_frame_stats());
@@ -114,10 +117,10 @@ pub fn stats_line(heap: Option<crate::mm::heap::HeapStats>, frames: Option<(u64,
     }
 }
 
-#[cfg(not(any(test, feature = "hosted")))]
-pub use nmi::{init, on_nmi, ticks_since_nmi_part, trace_cpu};
+#[cfg(not(any(test, host_std)))]
+pub use nmi::{init, on_nmi, ticks_since_nmi_part, trace_cpu, traced};
 
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 mod nmi {
     use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
@@ -159,6 +162,14 @@ mod nmi {
     static BEATS_AT_END: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
     /// CPUs asked for their own backtrace only (`trace_cpu`), not a dump.
     static TRACE_ONLY: AtomicU64 = AtomicU64::new(0);
+    /// CPUs that have printed such a backtrace since boot (`traced`).
+    static TRACED: AtomicU64 = AtomicU64::new(0);
+
+    /// Whether CPU `cpu` has printed the backtrace the hang watchdog asked
+    /// of it (`hangtest`'s CPU spins until it has: the report is whole).
+    pub fn traced(cpu: usize) -> bool {
+        TRACED.load(Ordering::Acquire) & (1 << cpu) != 0
+    }
 
     /// Asks CPU `cpu` (by NMI, which reaches it with interrupts off) to
     /// print where it is: the hang watchdog's stuck CPU.
@@ -219,6 +230,7 @@ mod nmi {
         }
         if TRACE_ONLY.fetch_and(!(1 << cpu), Ordering::AcqRel) & (1 << cpu) != 0 {
             print_cpu("watchdog: CPU", cpu, snap);
+            TRACED.fetch_or(1 << cpu, Ordering::AcqRel);
             return;
         }
         ANSWERED.fetch_or(1 << cpu, Ordering::AcqRel);
@@ -365,5 +377,10 @@ mod nmi {
 }
 
 /// Host builds: no NMIs.
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn init() {}
+
+#[cfg(any(test, host_std))]
+pub fn traced(_cpu: usize) -> bool {
+    false
+}

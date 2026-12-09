@@ -153,5 +153,8 @@ dgram MSG_TRUNC = -11 (EAGAIN)
 poll dgram after peer closed = 1, revents OUT
 dgram read after peer closed = -11 (EAGAIN)
 dgram write after peer closed = -111 (ECONNREFUSED)
+socketpair for ping-pong = 0
+ping-pong rounds answered = 16
+ping-pong peer: exited 0
 unix_test: ok
 -- exit status 0

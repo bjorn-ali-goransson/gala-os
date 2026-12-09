@@ -22,7 +22,7 @@ use super::paging::{
 };
 use crate::mm::PAGE_SIZE;
 use crate::mm::frame::Frame;
-use crate::mm::heap::TryVec;
+use crate::mm::heap::{KArc, TryVec};
 use crate::mm::paging::{MapError, Mapper, PageFlags};
 use crate::sync::IrqMutex;
 
@@ -45,15 +45,30 @@ pub type SharedUserSpace = crate::mm::heap::KArc<SpaceLock>;
 /// changes made under it: CPUs that may cache the old translations are
 /// flushed (TLB shootdown), then the frames those changes unmapped are
 /// freed. Threads of the space may run on other CPUs meanwhile.
-pub struct SpaceLock(IrqMutex<UserSpace>);
+pub struct SpaceLock {
+    space: IrqMutex<UserSpace>,
+    /// The space's generation (`UserSpace::generation`), read without
+    /// the lock.
+    generation: KArc<AtomicU64>,
+}
 
 impl SpaceLock {
     pub fn new(space: UserSpace) -> Self {
-        SpaceLock(IrqMutex::new(space))
+        let generation = space.generation.clone();
+        SpaceLock { space: IrqMutex::new(space), generation }
     }
 
     pub fn lock(&self) -> SpaceGuard<'_> {
-        SpaceGuard { guard: Some(self.0.lock()) }
+        SpaceGuard { guard: Some(self.space.lock()) }
+    }
+
+    /// Moves with every change to a page that was mapped (each
+    /// `invalidate`): what the x86-64 interpreter's software
+    /// translations of this space are valid for (`arch::x64_interp`, the
+    /// aarch64 kernel's x64 processes).
+    #[cfg_attr(not(emulates_x64), allow(dead_code))]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 }
 
@@ -108,6 +123,16 @@ pub struct UserSpace {
     /// (`invalidate_user_page` under the lock, with interrupts off: one
     /// CPU per hold).
     changed_on: Option<u32>,
+    /// Moves at every change to a mapped page (`invalidate`), before the
+    /// frames it unmapped are freed (`SpaceGuard`'s drop): software
+    /// translations of the space (the x86-64 interpreter's) made before
+    /// it are stale.
+    generation: KArc<AtomicU64>,
+    /// The x64 JIT's code cache (an x64 process's space; ARCHITECTURE
+    /// "The x64 JIT on ARM64"). Dropped after `drop` below has torn the
+    /// tables down.
+    #[cfg(emulates_x64)]
+    jit: super::jit::Cache,
 }
 
 /// A kernel-owned page that is also mapped into user address spaces
@@ -163,8 +188,20 @@ pub struct UserFault {
 impl UserSpace {
     /// Drops this CPU's entry for `virt` after a change, and records that
     /// the CPUs with the space loaded must be flushed when the lock goes.
+    /// The x64 JIT's translations of the page's code go with it (ARCHITECTURE
+    /// "The x64 JIT on ARM64": every replace, protect, unmap and move of a
+    /// mapped page comes here).
     fn invalidate(&mut self, virt: u64) {
+        #[cfg(emulates_x64)]
+        self.jit.page_changed(virt / PAGE_SIZE * PAGE_SIZE);
+        self.invalidate_tlb(virt);
+    }
+
+    /// `invalidate` for a change that leaves the page's contents and
+    /// permissions as they were (the page file's accessed bit).
+    fn invalidate_tlb(&mut self, virt: u64) {
         invalidate_user_page(virt);
+        self.generation.fetch_add(1, Ordering::Release);
         self.dirty = true;
         self.changed_on = Some(crate::arch::percpu::cpu_index());
     }
@@ -295,7 +332,117 @@ impl UserSpace {
 
     pub fn new() -> Result<Self, PagingError> {
         let mapper = user_mapper()?;
-        Ok(Self { mapper, dirty: false, freed: alloc::vec::Vec::new(), changed_on: None })
+        let generation = KArc::try_new(AtomicU64::new(0))
+            .map_err(|_| PagingError::Map(MapError::OutOfMemory))?;
+        Ok(Self {
+            mapper,
+            dirty: false,
+            freed: alloc::vec::Vec::new(),
+            changed_on: None,
+            generation,
+            #[cfg(emulates_x64)]
+            jit: super::jit::Cache::new(),
+        })
+    }
+
+    /// The space's code is x64's, emulated (an x64 process on aarch64):
+    /// its pages are never executable by the processor, the program's
+    /// execute permission a software bit (`Mapper::emulate_code`). Called
+    /// on a new space, before anything is mapped.
+    #[cfg(emulates_x64)]
+    pub fn emulate_code(&mut self) {
+        self.mapper.emulate_code();
+    }
+
+    /// The x64 JIT's block at `rip` in 32-bit code (`m32`) or 64-bit
+    /// code (`jit::Cache::find`), the pages of its
+    /// code write-protected (`jit_wp`: `Mapper::guard_code_4k`) before
+    /// the translator reads them.
+    #[cfg(emulates_x64)]
+    pub(super) fn jit_find(
+        &mut self,
+        rip: u64,
+        m32: bool,
+        from: Option<u64>,
+        work: &mut crate::arch::x64_interp::JitWork,
+    ) -> super::jit::Found {
+        let (generation, dirty, changed_on) =
+            (&self.generation, &mut self.dirty, &mut self.changed_on);
+        let mut guard = |mapper: &mut UserMapper, page: u64| {
+            if mapper.guard_code_4k(page) {
+                // Every CPU's entry dropped before the code is read, and
+                // the interpreter's software TLBs (which cache the write
+                // permission) with it.
+                invalidate_user_page(page);
+                generation.fetch_add(1, Ordering::Release);
+                *dirty = true;
+                *changed_on = Some(crate::arch::percpu::cpu_index());
+            }
+        };
+        self.jit.find(&mut self.mapper, rip, m32, from, work, &mut guard)
+    }
+
+    /// A thread has left translated code at `pc` (`jit::Cache::left`).
+    #[cfg(emulates_x64)]
+    pub(super) fn jit_left(
+        &mut self,
+        parity: u8,
+        pc: u64,
+        fault: bool,
+    ) -> Option<super::jit::Left> {
+        self.jit.left(parity, pc, fault)
+    }
+
+    /// An instruction of translated code at `rip` took an alignment
+    /// fault (`jit::Cache::unaligned`).
+    #[cfg(emulates_x64)]
+    pub(super) fn jit_unaligned(&mut self, rip: u64, m32: bool) {
+        self.jit.unaligned(rip, m32);
+    }
+
+    /// A write to the page at `virt` (the program's, or the kernel's for
+    /// it) found it write-protected for the JIT's translations: they are
+    /// dropped and the page writable again. False if it was not guarded
+    /// (the write is refused for another reason).
+    pub fn unguard_code(&mut self, virt: u64) -> bool {
+        let page = virt / PAGE_SIZE * PAGE_SIZE;
+        if !self.mapper.unguard_code_4k(page) {
+            return false;
+        }
+        #[cfg(emulates_x64)]
+        self.jit.page_written(page);
+        self.invalidate_tlb(page);
+        true
+    }
+
+    /// NtFlushInstructionCache of `[base, base + len)` in this space: the
+    /// x64 JIT's translations of that code are dropped (code written
+    /// through another mapping of its frames, which no guard sees). The
+    /// processor's own caches need nothing: the kernel syncs what it
+    /// writes, and an ARM64 program syncs its own writes in user mode.
+    pub fn flush_code(&mut self, base: u64, len: u64) {
+        #[cfg(emulates_x64)]
+        self.jit.flush(base, len);
+        #[cfg(not(emulates_x64))]
+        let _ = (base, len);
+    }
+
+    /// The JIT's EL0 probe stub (`jit::probe`).
+    #[cfg(emulates_x64)]
+    pub(super) fn jit_probe(&mut self) -> Option<u64> {
+        self.jit.place_probe(&mut self.mapper)
+    }
+
+    /// `x64jit=diff`'s report of the block at `va` (`jit::Cache::describe`).
+    #[cfg(emulates_x64)]
+    pub(super) fn jit_describe(&self, va: u64, out: &mut [u32]) -> Option<(u64, u32, usize)> {
+        self.jit.describe(va, out)
+    }
+
+    /// The guest rip of the translated code at `pc` (`jit::Cache::guest_rip_of`).
+    #[cfg(emulates_x64)]
+    pub fn jit_guest_rip(&self, pc: u64) -> Option<u64> {
+        self.jit.guest_rip_of(pc)
     }
 
     pub fn root(&self) -> u64 {
@@ -390,6 +537,19 @@ impl UserSpace {
     }
 
     fn copy_in(&mut self, virt: u64, data: &[u8], check_writable: bool) -> Result<(), UserFault> {
+        // Code the x64 JIT translated (its page write-protected): the
+        // translations go first, as at the program's own write.
+        #[cfg(emulates_x64)]
+        {
+            let end = virt.saturating_add(data.len() as u64);
+            let mut page = virt / PAGE_SIZE * PAGE_SIZE;
+            while page < end {
+                if self.mapper.code_guarded_4k(page) {
+                    self.unguard_code(page);
+                }
+                page += PAGE_SIZE;
+            }
+        }
         let src = data.as_ptr();
         self.for_each_piece(virt, data.len(), check_writable, |phys, n, off| {
             // SAFETY: as in `read`, with source and destination swapped.
@@ -493,6 +653,16 @@ impl UserSpace {
         Ok(true)
     }
 
+    /// The page at `virt` as the x86-64 interpreter reaches it: the
+    /// address of its frame's bytes in the HHDM, and its flags (as
+    /// `SoftSpace::host_page`; a page in the page file is not there).
+    #[cfg_attr(not(emulates_x64), allow(dead_code))]
+    pub fn host_page(&mut self, virt: u64) -> Option<(usize, PageFlags)> {
+        let t = self.mapper.translate(virt / PAGE_SIZE * PAGE_SIZE)?;
+        let frame = Frame::containing(t.phys);
+        Some((hhdm_ptr(frame.start()) as usize, t.flags))
+    }
+
     /// The frame mapped at `virt` and whether it is borrowed.
     pub fn mapping(&mut self, virt: u64) -> Option<(Frame, bool)> {
         let t = self.mapper.translate(virt)?;
@@ -556,7 +726,7 @@ impl UserSpace {
         if !recent {
             self.mapper.set_dirty_4k(virt, false);
         }
-        self.invalidate(virt);
+        self.invalidate_tlb(virt);
         if recent { Age::Recent } else { Age::Old(frame) }
     }
 
