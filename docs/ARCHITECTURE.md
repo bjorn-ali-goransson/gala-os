@@ -1847,10 +1847,20 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   low, high again while another processor updates it; memory shared
   with another process). The interpreter's loads are acquires and its
   stores releases, which may pass each other the same way, so its
-  MFENCE is `Bus::fence`, a full barrier (`SpaceBus`). Named limits:
-  an access the alignment rules refuse (an unaligned ordered access or
-  atomic without FEAT_LSE2) is the interpreter's at each run (the
-  alignment fixups' retranslation is not done); a LOCKed access split
+  MFENCE is `Bus::fence`, a full barrier (`SpaceBus`). An access the
+  alignment rules refuse (an unaligned ordered access or atomic without
+  FEAT_LSE2, one across 16 bytes with it) faults, the interpreter runs
+  that instruction, and the kernel remembers its rip and drops the
+  blocks holding it (`jit::Cache::unaligned`, at most 4096 per space,
+  kept while it lives): translated again (`Code::plain`), its loads
+  are LDR then DMB ISHLD and its stores DMB ISH then STR, which order
+  them as an acquire and a release would (in 32-bit code with the
+  plain accesses' 4 GiB test). `unaligned_fixups` checks it faults
+  once, not at each pass (its mutation: without the fixups each pass
+  faults again). Named limits: a LOCKed instruction stays an atomic,
+  which faults again when unaligned and is then the interpreter's at
+  each run; a plain access, unlike an ordered one, is not single-copy
+  atomic when unaligned (neither is the interpreter's); a LOCKed access split
   across two cache lines is atomic only as the interpreter's
   compare-exchange loop makes it; a process that maps the null page
   would turn the SSE alignment test's fault into a load (Windows
@@ -1987,7 +1997,8 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
 - **Observability**: the per-process `x64jit: <name> (pid N): R
   instructions in translated code, I in the interpreter for it; B blocks
   translated (G instructions into H bytes, W words each), E entries; F
-  faults mapped, U unaligned, N not translated for want of room; D
+  faults mapped, U unaligned (Y blocks dropped for them), N not
+  translated for want of room; D
   blocks dropped for writes to their code, M for mapping changes, L by
   NtFlushInstructionCache, X for a full cache; P pages left to the
   interpreter for being written; K KiB of the cache reused; A links

@@ -32,6 +32,14 @@ use crate::regs::{
 /// the program may execute (fewer before a page it may not).
 pub trait Code {
     fn fetch(&mut self, rip: u64, buf: &mut [u8; 15]) -> usize;
+
+    /// Whether the instruction at `rip` took an alignment fault in
+    /// translated code (an unaligned ordered access): its loads and
+    /// stores are then plain LDR/STR with the barriers that keep x86's
+    /// order (`Translator::load`, `Translator::store`). None by default.
+    fn plain(&mut self, _rip: u64) -> bool {
+        false
+    }
 }
 
 /// What the processor offers the translated code.
@@ -268,6 +276,8 @@ struct Translator<'a> {
     /// The flags of the instruction being translated that nothing reads
     /// (`live`'s classes): not computed.
     dead: u8,
+    /// The instruction being translated has plain accesses (`Code::plain`).
+    plain: bool,
 }
 
 /// Flag liveness over a block (ROADMAP XT step 2's step 14). The flags
@@ -404,6 +414,7 @@ fn translate_with(
         entry: 0,
         links: [None; 2],
         dead: 0,
+        plain: false,
     };
     // A block that ends after `n` instructions is right if the pass
     // looked at no more than those, or dropped nothing before them.
@@ -482,6 +493,7 @@ fn translate_with(
         points[insns as usize] =
             Point { host: start as u32, guest: (at - rip) as u32, inverted: inv };
         t.dead = dead.get(insns as usize).copied().unwrap_or(0);
+        t.plain = code.plain(at);
         match t.insn(&insn, at, next) {
             Ok(Flow::Next) => {
                 insns += 1;
@@ -849,8 +861,18 @@ impl Translator<'_> {
     }
 
     /// A guest load of `size` bytes at `[n]` into `t`, zero-extended, as
-    /// `Options::order` says.
+    /// `Options::order` says; in an instruction with plain accesses
+    /// (`Code::plain`: it took an alignment fault, which an ordered
+    /// access takes when unaligned without FEAT_LSE2, or across 16 bytes
+    /// with it) LDR then DMB ISHLD, which orders it before every later
+    /// access as an acquire does (and, in 32-bit code, the test of an
+    /// access running past 4 GiB that plain accesses need).
     fn load(&mut self, size: u8, t: R, n: R) -> Result<(), Unsupported> {
+        if self.plain {
+            self.wrap_falls_back(n, u32::from(size))?;
+            self.e(a64::ldr(Size::of(size), t, n, 0))?;
+            return self.e(a64::DMB_ISHLD);
+        }
         let size = Size::of(size);
         self.e(match self.opt.order {
             Order::Rcpc => a64::ldapr(size, t, n),
@@ -860,8 +882,15 @@ impl Translator<'_> {
 
     /// A guest store of the low `size` bytes of `t` at `[n]`: STLR
     /// whatever the order (x86 keeps stores in order, and after the
-    /// loads before them).
+    /// loads before them); in an instruction with plain accesses DMB ISH
+    /// then STR, which orders every earlier access before it as a
+    /// release does (`load`).
     fn store(&mut self, size: u8, t: R, n: R) -> Result<(), Unsupported> {
+        if self.plain {
+            self.wrap_falls_back(n, u32::from(size))?;
+            self.e(a64::DMB_ISH)?;
+            return self.e(a64::str(Size::of(size), t, n, 0));
+        }
         self.e(a64::stlr(Size::of(size), t, n))
     }
 

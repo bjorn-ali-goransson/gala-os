@@ -22,7 +22,7 @@
 
 mod sim;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use sim::{MemErr, Sim, SimMem, Stop};
 use x64emu::cpu::{CS32, CS64};
@@ -40,10 +40,13 @@ struct Page {
     exec: bool,
 }
 
-/// The guest's memory: pages with their permissions.
+/// The guest's memory: pages with their permissions; and, as the
+/// kernel's cache keeps them, the rips of the instructions that took an
+/// alignment fault in translated code (`Code::plain`, `fixed`).
 #[derive(Clone, Default)]
 struct Guest {
     pages: BTreeMap<u64, Page>,
+    plain: BTreeSet<u64>,
 }
 
 impl Guest {
@@ -164,6 +167,19 @@ impl Code for Guest {
     fn fetch(&mut self, rip: u64, buf: &mut [u8; 15]) -> usize {
         Bus::fetch(self, rip, buf).0
     }
+
+    fn plain(&mut self, rip: u64) -> bool {
+        self.plain.contains(&rip)
+    }
+}
+
+/// An alignment fault at the instruction at `rip`, as the kernel takes
+/// one (`jit::Cache::unaligned`): its rip remembered, and true (its
+/// blocks to be dropped and translated again with plain accesses) the
+/// first time; the next time it is the interpreter's as before (a
+/// LOCKed access stays an atomic, which faults again).
+fn fixed(guest: &mut Guest, rip: u64) -> bool {
+    mutant() != Mutant::NoFixup && guest.plain.insert(rip)
 }
 
 /// An x64 thread's state.
@@ -276,6 +292,9 @@ enum Mutant {
     /// through (`Sim::align_lax`): its alignment fault is what sends a
     /// straddling one to the interpreter (`accesses_across_4_gib`).
     AlignLax,
+    /// No instruction retranslated with plain accesses after its
+    /// alignment fault (`unaligned_fixups`).
+    NoFixup,
 }
 
 thread_local! {
@@ -462,6 +481,9 @@ fn jit(
                 let p = point(pc);
                 st.rip = s_rip(&cache, &st, p);
                 st.rflags = flags(p.inverted);
+                if matches!(stop, Stop::Align { .. }) && fixed(guest, st.rip) {
+                    cache.clear();
+                }
                 let (n, e) = interpret(&st, guest, 1);
                 st = n;
                 retired += 1;
@@ -850,6 +872,11 @@ fn jit_chained(
                 retired += ran - not_run;
                 st.rip = rip;
                 st.rflags = flags(p.inverted);
+                // Every block dropped (the next entry's return-address
+                // stack is empty: nothing reaches the old code).
+                if matches!(stop, Stop::Align { .. }) && fixed(guest, rip) {
+                    c = Chained::new();
+                }
                 let (n, e) = interpret(&st, guest, 1);
                 st = n;
                 retired += 1;
@@ -3416,4 +3443,110 @@ fn accesses_across_4_gib_mutation() {
     MUTANT.with(|c| c.set(Mutant::None));
     eprintln!("accesses_across_4_gib_mutation: {diverged} diverged");
     assert!(diverged > 0, "AlignLax went unnoticed");
+}
+
+/// A loop of unaligned accesses (a load, a read-modify-write, a 16-bit
+/// store, a push from memory) moving 7 bytes on each pass; `esi` counts.
+const UNALIGNED_LOOP: &[u8] = &[
+    0x8b, 0x43, 0x01, // mov eax, [ebx+1]
+    0x01, 0x43, 0x05, // add [ebx+5], eax
+    0x66, 0x89, 0x4b, 0x09, // mov [ebx+9], cx
+    0xff, 0x73, 0x0d, // push dword [ebx+13] (qword in 64-bit code)
+    0x58, // pop eax
+    0x83, 0xc3, 0x07, // add ebx, 7
+    0xff, 0xce, // dec esi
+    0x75, 0xeb, // jnz to the top
+    0xcc,
+];
+
+/// The accesses `UNALIGNED_LOOP` makes in a pass.
+const UNALIGNED_ACCESSES: u64 = 4;
+
+/// Runs `UNALIGNED_LOOP` in both modes, translated (chained or not)
+/// against interpreted, from random addresses: in 64-bit code in the
+/// data, in 32-bit code also running up to and past 4 GiB (where the
+/// plain accesses' own test sends them to the interpreter, which wraps
+/// them to address 0 and faults there). How many runs disagreed, the
+/// first's report, and the counts.
+fn check_unaligned(rounds: u64) -> (u64, Option<String>, Counts) {
+    let mut rng = Rng(0x0a11_9e0d_f1c5);
+    let mut counts = Counts::default();
+    let (mut diverged, mut first) = (0, None);
+    for round in 0..rounds {
+        let m32 = round % 2 == 1;
+        let passes = 1 + rng.below(12);
+        let (guest, mut s) = if m32 {
+            let g = layout_edges(&mut rng, UNALIGNED_LOOP);
+            let mut s = state32(&mut rng, CODE);
+            let at = if rng.below(2) == 0 {
+                ABOVE - 13 - rng.below(7 * passes + 8)
+            } else {
+                DATA + 0x100 + rng.below(0x1000)
+            };
+            s.gpr[3] = upper(&mut rng, at);
+            (g, s)
+        } else {
+            let mut g = layout();
+            g.poke(CODE, UNALIGNED_LOOP);
+            let mut s = state32(&mut rng, CODE);
+            s.cs = CS64;
+            s.gpr[3] = DATA + 0x100 + rng.below(0x1000);
+            s.gpr[4] = STACK + 0x800 + rng.below(0x800) / 8 * 8;
+            (g, s)
+        };
+        s.gpr[6] = passes;
+        let (want, we) = interpret(&s, &mut guest.clone(), BUDGET32);
+        let mut g1 = guest.clone();
+        interpret(&s, &mut g1, BUDGET32);
+        let opt = Options {
+            chain: round % 4 >= 2,
+            lse: rng.below(2) == 0,
+            order: order(&mut rng),
+            ..Options::default()
+        };
+        let mut g2 = guest.clone();
+        let (got, ge) = run_jit(&s, &mut g2, opt, BUDGET32, 0, &mut counts);
+        let what = if ge != we {
+            Some(format!("how it stopped: {ge:x?} against {we:x?}"))
+        } else if got != want {
+            Some(format!("state: {got:x?} against {want:x?}"))
+        } else {
+            g2.same(&g1).map(|page| format!("memory at page {page:#x}"))
+        };
+        if let Some(what) = what {
+            diverged += 1;
+            first.get_or_insert_with(|| format!("round {round}: {what}; from {s:x?}"));
+        }
+    }
+    (diverged, first, counts)
+}
+
+/// An instruction whose ordered access took an alignment fault is
+/// translated again with plain accesses (`Code::plain`): it faults once
+/// per run, not at each pass, and still runs as the interpreter does
+/// (the barriers keep the order, the 4 GiB wrap its test).
+#[test]
+fn unaligned_fixups() {
+    let rounds = 400;
+    let (diverged, first, counts) = check_unaligned(rounds);
+    eprintln!("unaligned_fixups: {counts:?}");
+    assert_eq!(diverged, 0, "{}", first.unwrap_or_default());
+    assert!(counts.aligns > 0, "no access was unaligned");
+    assert!(
+        counts.aligns <= UNALIGNED_ACCESSES * rounds,
+        "{} alignment faults in {rounds} runs: the fixups do not hold",
+        counts.aligns
+    );
+}
+
+/// Its mutation: without the fixups every pass faults again.
+#[test]
+fn unaligned_fixups_mutation() {
+    MUTANT.with(|c| c.set(Mutant::NoFixup));
+    let rounds = 100;
+    let (diverged, _, counts) = check_unaligned(rounds);
+    MUTANT.with(|c| c.set(Mutant::None));
+    eprintln!("unaligned_fixups_mutation: {} alignment faults", counts.aligns);
+    assert_eq!(diverged, 0);
+    assert!(counts.aligns > UNALIGNED_ACCESSES * rounds, "NoFixup went unnoticed");
 }

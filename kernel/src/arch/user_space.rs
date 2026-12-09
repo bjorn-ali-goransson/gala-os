@@ -393,6 +393,13 @@ impl UserSpace {
         self.jit.left(parity, pc, fault)
     }
 
+    /// An instruction of translated code at `rip` took an alignment
+    /// fault (`jit::Cache::unaligned`).
+    #[cfg(emulates_x64)]
+    pub(super) fn jit_unaligned(&mut self, rip: u64, m32: bool) {
+        self.jit.unaligned(rip, m32);
+    }
+
     /// A write to the page at `virt` (the program's, or the kernel's for
     /// it) found it write-protected for the JIT's translations: they are
     /// dropped and the page writable again. False if it was not guarded

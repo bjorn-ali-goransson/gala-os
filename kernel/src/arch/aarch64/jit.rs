@@ -315,6 +315,9 @@ const INTERPRETED: u32 = 1 << 31;
 /// be translated and dropped at every write. A named limit: such a page
 /// stays interpreted until its mapping changes.
 const HOT_WRITES: u32 = 8;
+/// The most instructions `Cache::plain` remembers (past them, an
+/// unaligned one is the interpreter's at each run, as before).
+const MAX_PLAIN: usize = 4096;
 
 /// A block's life: live (found by its rip), retired (dropped, its code
 /// kept until every thread that may still run it has left translated
@@ -363,6 +366,8 @@ pub(in crate::arch) enum Why {
     Flush,
     /// The cache was full: everything dropped to make room.
     Full,
+    /// An instruction in them took an alignment fault (`unaligned`).
+    Unaligned,
 }
 
 /// What the cache did since a thread last took it into its `JitWork`
@@ -373,6 +378,7 @@ struct Pending {
     by_mapping: u64,
     by_flush: u64,
     by_full: u64,
+    by_unaligned: u64,
     hot: u64,
     reused: u64,
     unlinked: u64,
@@ -414,6 +420,11 @@ pub struct Cache {
     inside: [u32; 2],
     /// (page, writes that dropped its code), by page (`HOT_WRITES`).
     hot: Vec<(u64, u32)>,
+    /// The keys (`key_of`) of the instructions that took an alignment
+    /// fault (an unaligned ordered access or atomic), by key: translated
+    /// with plain accesses from then on (`Code::plain`); at most
+    /// `MAX_PLAIN`, kept while the space lives.
+    plain: Vec<u64>,
     pending: Pending,
     scratch: Vec<u32>,
     scratch_points: Vec<Point>,
@@ -447,6 +458,9 @@ pub(in crate::arch) struct Left {
 /// program may execute (the software bit of an emulated space).
 struct Fetch<'a> {
     mapper: &'a mut UserMapper,
+    /// `Cache::plain`, and the mode of the block.
+    plain: &'a [u64],
+    m32: bool,
 }
 
 impl Code for Fetch<'_> {
@@ -480,6 +494,10 @@ impl Code for Fetch<'_> {
         }
         n
     }
+
+    fn plain(&mut self, rip: u64) -> bool {
+        self.plain.binary_search(&key_of(rip, self.m32)).is_ok()
+    }
 }
 
 fn page_of(va: u64) -> u64 {
@@ -504,11 +522,13 @@ impl Cache {
             epoch: 0,
             inside: [0; 2],
             hot: Vec::new(),
+            plain: Vec::new(),
             pending: Pending {
                 by_write: 0,
                 by_mapping: 0,
                 by_flush: 0,
                 by_full: 0,
+                by_unaligned: 0,
                 hot: 0,
                 reused: 0,
                 unlinked: 0,
@@ -764,6 +784,7 @@ impl Cache {
         work.by_mapping += p.by_mapping;
         work.by_flush += p.by_flush;
         work.by_full += p.by_full;
+        work.by_unaligned += p.by_unaligned;
         work.hot += p.hot;
         work.reused += p.reused;
         work.unlinked += p.unlinked;
@@ -801,7 +822,7 @@ impl Cache {
             guard(mapper, page_of(rip) + PAGE_SIZE);
         }
         let block = match translate::translate(
-            &mut Fetch { mapper },
+            &mut Fetch { mapper, plain: &self.plain, m32 },
             rip,
             &mut self.scratch,
             &mut self.scratch_points,
@@ -994,6 +1015,7 @@ impl Cache {
             Why::Mapping => &mut p.by_mapping,
             Why::Flush => &mut p.by_flush,
             Why::Full => &mut p.by_full,
+            Why::Unaligned => &mut p.by_unaligned,
         } += dropped;
         self.reclaim();
         dropped != 0
@@ -1070,6 +1092,23 @@ impl Cache {
                 let _ = self.hot.try_insert(at, (page, 1));
             }
         }
+    }
+
+    /// The instruction at `rip` took an alignment fault (an unaligned
+    /// ordered access or atomic, which LDAPR/LDAR/STLR and the LSE
+    /// atomics refuse without FEAT_LSE2, or across 16 bytes with it): it
+    /// is remembered and the blocks holding it dropped, so the next
+    /// translation makes its loads and stores plain, with barriers
+    /// (`x64jit::translate::Code::plain`). Once only: a LOCKed
+    /// instruction stays an atomic, which faults again and is then the
+    /// interpreter's each time (ARCHITECTURE's named limit).
+    pub(in crate::arch) fn unaligned(&mut self, rip: u64, m32: bool) {
+        let k = key_of(rip, m32);
+        let Err(at) = self.plain.binary_search(&k) else { return };
+        if self.plain.len() >= MAX_PLAIN || self.plain.try_insert(at, k).is_err() {
+            return;
+        }
+        self.drop_range(rip, rip + 1, Why::Unaligned);
     }
 
     /// The mapping of `page` changed (unmapped, replaced, protected,
@@ -1633,8 +1672,10 @@ pub fn run(
                     };
                     work.top.count(key, 1);
                 } else if dfsc == DFSC_ALIGNMENT {
-                    // An unaligned ordered access or atomic.
+                    // An unaligned ordered access or atomic: translated
+                    // again with plain accesses (`Cache::unaligned`).
                     work.unaligned += 1;
+                    space.lock().jit_unaligned(at, m32);
                 } else if write && is_permission_fault(dfsc) && space.lock().unguard_code(far) {
                     // A write to code the JIT holds translations of: they
                     // are dropped and the page writable again (`jit_wp`).

@@ -6997,12 +6997,11 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       through the interpreter's loop, exceptions and parked threads;
       `tests/compat.rs`; the decoder checked against objdump on gala's
       x86 images. The WOW64 scenarios run as `arm_<name>` twins
-      (`ARM64_WOW64_TWINS`, a ratchet: 39 of the 42 `wow64_*` scenarios
+      (`ARM64_WOW64_TWINS`, a ratchet: 40 of the 42 `wow64_*` scenarios
       pass, and `x87_test`). Left out, by reason:
       - Past the 120 s run-time budget under TCG with their 32-bit code
-        translated (step 3): wow64_inno (it passes in about 165 s, 5.2
-        billion instructions, nearly all translated), wow64_cert_test
-        (still in its 32-bit code after 900 s) and wow64_schannel_test.
+        translated (step 3): wow64_cert_test (still in its 32-bit code
+        after 900 s) and wow64_schannel_test.
       - hotswap_wow64: a hot swap reaches the guest through fw_cfg,
         which the aarch64 kernel does not map (ARCHITECTURE "Hot
         swapping DLLs into a resumed machine", limits: x64 and x86
@@ -7071,7 +7070,11 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       117 s -> 16 s (19.2M -> 21,000); wow64_wininet_test timed out
       at 120 s -> 28 s (123,000 left); wow64_wintrust_test timed out
       -> 65 s (5.9 billion instructions translated, 28,000 left);
-      wow64_inno timed out -> 165 s. Left: x87 on NEON where binary64
+      wow64_inno timed out -> 165 s -> 101 s once an instruction that
+      took an alignment fault is translated again with plain accesses
+      (`Code::plain`, `unaligned_fixups`; its .tmp's alignment faults,
+      each a kernel round trip, 1,185,081 -> 616, its entries 1.57M ->
+      383,000), and it joined the twins. Left: x87 on NEON where binary64
       reproduces its bits (the installers' x87 is most of what the
       interpreter runs for them now, with REPNE SCAS and PMULUDQ).
    4. Done: what kernel32 says this machine runs (ARCHITECTURE "Plan:

@@ -217,8 +217,11 @@ pub struct JitWork {
     pub interpreted: u64,
     /// Faults in translated code mapped back to a guest instruction.
     pub faults: u64,
-    /// Unaligned ordered accesses (each then interpreted).
+    /// Alignment faults of ordered accesses and atomics (each then
+    /// interpreted), and the blocks dropped to be translated again with
+    /// the faulting instruction's accesses plain (`jit::Cache::unaligned`).
     pub unaligned: u64,
+    pub by_unaligned: u64,
     /// Blocks not translated for want of room (the cache full) or memory.
     pub no_room: u64,
     /// Blocks dropped because their code was written (the page's write
@@ -423,7 +426,7 @@ impl JitWork {
     }
 }
 
-const JIT_FIELDS: usize = 31;
+const JIT_FIELDS: usize = 32;
 
 /// The JIT's counters of a process (`Counters`).
 #[derive(Debug, Default)]
@@ -467,6 +470,7 @@ impl JitCounters {
             w.mem_exits,
             w.retired32,
             w.blocks32,
+            w.by_unaligned,
         ]
     }
 
@@ -513,6 +517,7 @@ impl JitCounters {
             mem_exits: v(28),
             retired32: v(29),
             blocks32: v(30),
+            by_unaligned: v(31),
             top: Top::default(),
         }
     }
@@ -635,7 +640,7 @@ fn jit_line(what: &impl core::fmt::Display, j: &JitWork) {
     crate::info!(
         "x64jit: {what}: {} instructions in translated code, {} in the interpreter for it; {} \
          blocks translated ({} instructions into {} bytes, {}.{} words each), {} entries; {} \
-         faults mapped, {} unaligned, {} not translated for want of room; {} blocks dropped \
+         faults mapped, {} unaligned ({} blocks dropped for them), {} not translated for want of room; {} blocks dropped \
          for writes to their code, {} for mapping changes, {} by NtFlushInstructionCache, {} \
          for a full cache; {} pages left to the interpreter for being written; {} KiB of the \
          cache reused; {} links made, {} undone, {} lookup-table fills; {}.{} instructions per \
@@ -651,6 +656,7 @@ fn jit_line(what: &impl core::fmt::Display, j: &JitWork) {
         j.entries,
         j.faults,
         j.unaligned,
+        j.by_unaligned,
         j.no_room,
         j.by_write,
         j.by_mapping,

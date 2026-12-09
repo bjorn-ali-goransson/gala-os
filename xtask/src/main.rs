@@ -7018,9 +7018,8 @@ const ARM64_X64_TWINS: &[&str] = &[
 /// A ratchet: each passes; one that stops passing is a regression. Not
 /// (yet) here, by reason:
 /// - past the 120 s run-time budget under TCG with their 32-bit code
-///   translated: wow64_inno (it passes in about 165 s: 5.2 billion
-///   instructions, nearly all translated), wow64_cert_test (still in its
-///   32-bit code after 900 s) and wow64_schannel_test (its TLS work).
+///   translated: wow64_cert_test (still in its 32-bit code after 900 s)
+///   and wow64_schannel_test (its TLS work).
 /// - hotswap_wow64: a hot swap reaches the guest through fw_cfg, which
 ///   the aarch64 kernel does not map (no hot swap there at all).
 /// - office_install: MANUAL, its twin `arm_office_install` too
@@ -7070,6 +7069,10 @@ const ARM64_WOW64_TWINS: &[&str] = &[
     "wow64_msxml_test",
     "wow64_wininet_test",
     "wow64_wintrust_test",
+    // Inno Setup's x86 installer: about 100 s of run time under TCG
+    // (5 billion instructions translated), once an instruction's
+    // unaligned accesses are translated again plain (165 s before).
+    "wow64_inno",
 ];
 
 /// WOW64 twins of MANUAL scenarios, run by hand only as their scenario
