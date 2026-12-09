@@ -1661,12 +1661,16 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   (UDIV/SDIV in 64 bits after range checks: a zero divisor, a quotient
   that does not fit and a 128-bit dividend that is not rax's extension
   leave by FALLBACK, and the interpreter raises #DE or divides), MOVS
-  and STOS of every size, REP or not (below), SYSCALL, INT3, UD2;
+  and STOS of every size, REP or not (below), SCAS of every size, alone
+  or with REPNE or REPE (below), SYSCALL, INT3, UD2;
   SHL/SHR/SAR/ROL/ROR
-  by an immediate or 1 (every size) and by CL (every size but 8 and
-  16-bit rotations; a zero count branches around the flags, which it
-  leaves; an 8 or 16-bit shift, whose count may pass the width, is
-  done in 64 bits, where the bit CF takes is still there), IMUL of two and
+  by an immediate or 1 (every size) and by CL (every size; a zero
+  count branches around the flags, which it leaves; an 8 or 16-bit
+  shift, whose count may pass the width, is done in 64 bits, where the
+  bit CF takes is still there; an 8 or 16-bit rotation rotates the
+  operand repeated through a W register, four bytes or two halfwords,
+  which a 32-bit rotation by the count turns as the narrow one, by the
+  count modulo the width), IMUL of two and
   three operands, MUL and IMUL into rdx:rax (32 and 64 bits),
   BT/BTS/BTR/BTC (a register operand, or memory with an immediate bit
   offset), SHLD/SHRD of 32 and 64 bits by an immediate (EXTR) or by CL
@@ -1677,7 +1681,9 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   the SSE moves (MOVAPS/MOVUPS and the PD forms, MOVSS, MOVSD,
   MOVDQA/MOVDQU, MOVD/MOVQ both ways), ANDPS/ANDNPS/ORPS/XORPS (and
   PD), PAND/PANDN/POR/PXOR, PADD and PSUB of every lane size,
-  PCMPEQB/W/D and PCMPGTB/W/D, PUNPCKL/H of every lane size (ZIP1/2),
+  PCMPEQB/W/D and PCMPGTB/W/D, PMULUDQ (XTN, then UMULL), the
+  MOVLPS/MOVLPD stores (a register source is #UD, the interpreter's),
+  PUNPCKL/H of every lane size (ZIP1/2),
   PACKSSWB/PACKSSDW/PACKUSWB (SQXTN/SQXTUN, FPSR saved around them:
   QC is no x86 flag), PSHUFD/PSHUFHW/PSHUFLW (an INS per lane moved),
   PSRLW/D/Q, PSRAW/D, PSLLW/D/Q and PSRLDQ/PSLLDQ by an immediate
@@ -1689,7 +1695,11 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   two DMB ISH ("Memory ordering"), DF's step in a register; a REP runs
   at most `x64emu::exec::REP_CHUNK` iterations (as the interpreter's
   step does) and exits to itself while rcx is not zero, so a long
-  string meets the budget and IRQs between chunks; it ends its block. A 16-byte operand that must be
+  string meets the budget and IRQs between chunks; it ends its block.
+  SCAS is built the same way (each element's load before its registers
+  move, so it is restartable) and compares as CMP does: a REPNE or
+  REPE leaves its loop when rcx reaches zero or the condition fails,
+  with the flags as they were when rcx was zero at the start. A 16-byte operand that must be
   aligned (MOVAPS, MOVDQA, a lane operation's m128) is tested first:
   misaligned, the code loads from the address's low four bits (a
   fault in the null page), and the interpreter, running the
@@ -1709,15 +1719,16 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   SBB of 32 and 64 bits with a memory destination compute the value
   from x86's CF read into a register (CSET: the flags and their
   polarity untouched until the store), then the flags as a register's
-  ADCS/SBCS after it. ADC and SBB of 8 and 16 bits (a carry in at bit
-  0 does not reach the top), SHLD/SHRD of 16 bits,
-  RCL/RCR, a rotation of 8 or 16 bits by CL (by the count modulo the
-  width),
+  ADCS/SBCS after it. ADC and SBB of 8 and 16 bits run on the operands
+  at the top of a W register, the bits below one's all ones for ADC
+  (so a carry in at bit 0 reaches the top) and zeros for SBB (so a
+  borrow does), then Z from the narrow result. SHLD/SHRD of 16 bits,
+  RCL/RCR,
   a shift by an immediate 0 with a memory operand (the
   interpreter writes it back), LOCK on ADC/SBB/NEG/BTS/BTR/BTC and
   CMPXCHG8B (and every LOCK without FEAT_LSE), FS, MOVS/STOS with a
-  segment override or a 32-bit address size, the other string
-  instructions (LODS, SCAS, CMPS), the SSE shifts by a register,
+  segment override or a 32-bit address size (SCAS's too), the other
+  string instructions (LODS, CMPS), the SSE shifts by a register,
   PUSHF/POPF with a 66 prefix, and a 66 prefix on a branch are the
   interpreter's. Anything
   else is an INTERP exit: the interpreter runs from there until it

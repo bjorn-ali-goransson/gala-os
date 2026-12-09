@@ -7106,9 +7106,11 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       took an alignment fault is translated again with plain accesses
       (`Code::plain`, `unaligned_fixups`; its .tmp's alignment faults,
       each a kernel round trip, 1,185,081 -> 616, its entries 1.57M ->
-      383,000), and it joined the twins. Left: x87 on NEON where binary64
-      reproduces its bits (the installers' x87 is most of what the
-      interpreter runs for them now, with REPNE SCAS and PMULUDQ).
+      383,000), and it joined the twins. REPNE/REPE SCAS, PMULUDQ, the
+      MOVLPS/MOVLPD stores, ADC/SBB and ROL/ROR by CL of 8 and 16 bits
+      are translated too. Left: x87 on NEON where binary64 reproduces its
+      bits (the installers' x87 is most of what the interpreter runs for
+      them now).
    4. Done: what kernel32 says this machine runs (ARCHITECTURE "Plan:
       WOW64", answers): IsWow64GuestMachineSupported(x86) 1 on ARM64 as
       on x64, GetMachineTypeAttributes (it was a kernelbase forwarder to

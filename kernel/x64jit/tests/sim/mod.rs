@@ -729,6 +729,19 @@ impl Sim {
             };
             return Ok(());
         }
+        // XTN Vd.2S, Vn.2D: the 64-bit lanes' low halves.
+        if w & 0xffff_fc00 == 0x0ea1_2800 {
+            let n = self.v[rn as usize];
+            self.v[rd as usize] = (n & 0xffff_ffff) | ((n >> 64) & 0xffff_ffff) << 32;
+            return Ok(());
+        }
+        // UMULL Vd.2D, Vn.2S, Vm.2S.
+        if w & 0xffe0_fc00 == 0x2ea0_c000 {
+            let (n, m) = (self.v[rn as usize], self.v[rm as usize]);
+            let lane = |v: u128, k: u32| (v >> (32 * k)) as u32 as u128;
+            self.v[rd as usize] = (lane(n, 0) * lane(m, 0)) | ((lane(n, 1) * lane(m, 1)) << 64);
+            return Ok(());
+        }
         // FMOV: D to D, and between general and SIMD registers.
         match w & 0xffff_fc00 {
             0x1e60_4000 => {

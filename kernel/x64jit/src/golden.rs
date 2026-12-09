@@ -201,6 +201,8 @@ pub const GOLDEN: &[Golden] = &[
     g("sqxtn2 v3.8h, v4.4s", narrow(Narrow::Sqxtn, true, Size::H, R(3), R(4)), 0x4e61_4883),
     g("sqxtun v5.8b, v6.8h", narrow(Narrow::Sqxtun, false, Size::B, R(5), R(6)), 0x2e21_28c5),
     g("sqxtun2 v7.16b, v8.8h", narrow(Narrow::Sqxtun, true, Size::B, R(7), R(8)), 0x6e21_2907),
+    g("xtn v1.2s, v2.2d", xtn_2s(R(1), R(2)), 0x0ea1_2841),
+    g("umull v3.2d, v4.2s, v5.2s", umull_2d(R(3), R(4), R(5)), 0x2ea5_c083),
     g("fmov d4, d5", fmov_d(R(4), R(5)), 0x1e60_40a4),
     g("fmov d6, x7", fmov_to_v(8, R(6), R(7)), 0x9e67_00e6),
     g("fmov s8, w9", fmov_to_v(4, R(8), R(9)), 0x1e27_0128),

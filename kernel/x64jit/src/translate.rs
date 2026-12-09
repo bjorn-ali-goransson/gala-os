@@ -707,12 +707,29 @@ impl Translator<'_> {
             if matches!(op, Alu::Or | Alu::Xor) {
                 self.e(a64::ands_reg(w, XZR, d, d))?;
             }
-        } else {
-            if matches!(op, Alu::Adc | Alu::Sbb) {
-                // A carry in at bit 0 does not reach the top: the
-                // interpreter's.
-                return Err(Unsupported);
+        } else if matches!(op, Alu::Adc | Alu::Sbb) {
+            // The operands at the top of a W register, the bits below
+            // one's all ones for ADC (a carry in at bit 0 reaches the
+            // top through them) and zeros for SBB (a borrow does): N, C
+            // and V come out as the narrow operation's, Z then from the
+            // narrow result, as the bits below may not be zero.
+            let sh = 32 - 8 * u32::from(size);
+            self.e(a64::lsl_imm(W::W32, T3, a, sh))?;
+            self.e(a64::lsl_imm(W::W32, T4, b, sh))?;
+            if matches!(op, Alu::Adc) {
+                let low = a64::logical_imm(W::W32, (1 << sh) - 1).ok_or(Unsupported)?;
+                self.e(a64::orr_imm(W::W32, T3, T3, low))?;
+                self.e(a64::adcs(W::W32, T3, T3, T4))?;
+            } else {
+                self.e(a64::sbcs(W::W32, T3, T3, T4))?;
             }
+            self.e(a64::lsr_imm(W::W32, d, T3, sh))?;
+            self.e(a64::mrs_nzcv(T3))?;
+            self.e(a64::subs_imm(W::W32, XZR, d, 0))?;
+            self.e(a64::cset(W::W32, T4, Cond::Eq))?;
+            self.e(a64::bfi(W::X64, T3, T4, 30, 1))?;
+            self.e(a64::msr_nzcv(T3))?;
+        } else {
             // The operands at the top of a W register: N, Z, C, V come
             // out as the narrow operation's.
             let sh = 32 - 8 * u32::from(size);
@@ -1220,8 +1237,11 @@ impl Translator<'_> {
         // F2/F3 change what some instructions are; only the ones they
         // do not change are taken (REP RET, PAUSE).
         let ignores_rep = match insn.map {
-            // REP RET, PAUSE; MOVS and STOS take it (`string`).
-            Map::Primary => matches!(insn.op, 0xc3 | 0xc2 | 0x90 | 0xa4 | 0xa5 | 0xaa | 0xab),
+            // REP RET, PAUSE; MOVS and STOS take it (`string`), SCAS
+            // as REPNE or REPE (`scas`).
+            Map::Primary => {
+                matches!(insn.op, 0xc3 | 0xc2 | 0x90 | 0xa4 | 0xa5 | 0xaa | 0xab | 0xae | 0xaf)
+            }
             // The hint space (ENDBR64 is F3 0F 1E FA); TZCNT and LZCNT,
             // which the profile does not have, are BSF and BSR.
             Map::M0F => matches!(insn.op, 0x0d | 0x18..=0x1f | 0xbc | 0xbd) && insn.rep == 0xf3,
@@ -1409,6 +1429,7 @@ impl Translator<'_> {
             }
             0x9d if insn.osize64() == self.slot() => self.popf(next),
             0xa4 | 0xa5 | 0xaa | 0xab => self.string(insn, rip, next),
+            0xae | 0xaf => self.scas(insn, rip, next),
             0x98 => {
                 match size {
                     8 => self.e(a64::sxt(W::X64, gpr(0), gpr(0), 32))?,
@@ -1833,9 +1854,8 @@ impl Translator<'_> {
     fn shift_cl(&mut self, insn: &Insn, size: u8, dst: Loc) -> Tr0 {
         let op = insn.ext();
         let narrow = size < 4;
-        // 8 and 16-bit rotations (by the count modulo the width): the
-        // interpreter's.
-        if narrow && op < 4 {
+        // RCL, RCR: the interpreter's.
+        if op == 2 || op == 3 {
             return Err(Unsupported);
         }
         let bits = 8 * u32::from(size);
@@ -1845,6 +1865,30 @@ impl Translator<'_> {
             .ok_or(Unsupported)?;
         self.e(a64::and_imm(W::W32, cnt, gpr(1), m))?;
         let a = self.get(insn, dst, size, T1)?;
+        if narrow && op < 2 {
+            // ROL, ROR of 8 and 16 bits (by the count modulo the width):
+            // the operand repeated through a W register (four bytes, two
+            // halfwords), which a 32-bit rotation by the count rotates as
+            // the narrow one in its low bits; CF and OF as the wide ones'.
+            let rep = cf;
+            self.e(a64::mov_reg(W::W32, rep, a))?;
+            if bits == 8 {
+                self.e(a64::bfi(W::W32, rep, rep, 8, 8))?;
+            }
+            self.e(a64::bfi(W::W32, rep, rep, 16, 16))?;
+            if op == 0 {
+                self.e(a64::sub_reg(W::W32, of, XZR, cnt))?;
+                self.e(a64::rorv(W::W32, res, rep, of))?;
+                self.e(a64::ubfx(W::X64, cf, res, 0, 1))?;
+                self.e(a64::ubfx(W::X64, of, res, bits - 1, 1))?;
+            } else {
+                self.e(a64::rorv(W::W32, res, rep, cnt))?;
+                self.e(a64::ubfx(W::X64, cf, res, bits - 1, 1))?;
+                self.e(a64::ubfx(W::X64, of, res, bits - 2, 1))?;
+            }
+            self.e(a64::eor_reg(W::X64, of, of, cf))?;
+            return self.shift_cl_end(insn, size, dst, op, (res, cf, of, cnt));
+        }
         if narrow {
             // 8 and 16 bits by a count up to 31, past the width: in 64
             // bits, where the operand (zero-extended) shifted by it still
@@ -2331,6 +2375,109 @@ impl Translator<'_> {
         Ok(Flow::End)
     }
 
+    /// SCAS (AE, AF) of every size, with REPNE (F2: while not equal) or
+    /// REPE (F3: while equal) or neither: al/ax/eax/rax compared with
+    /// the element at rdi as CMP does (the interpreter's flags), rdi
+    /// stepping by the size (down when DF), rcx counting down; a REP
+    /// stops when rcx is 0 (the flags as they were if it was 0 at the
+    /// start) or the condition fails. As MOVS's: plain loads between two
+    /// DMB ISH, restartable (each element's load before its registers
+    /// move, and C kept in the polarity it had at the instruction's
+    /// start, which its point records), `REP_CHUNK` elements at a time
+    /// by an exit to itself, the end of its block; a segment override or
+    /// a 32-bit address size is the interpreter's.
+    fn scas(&mut self, insn: &Insn, rip: u64, next: u64) -> Tr {
+        if insn.seg != Seg::None || insn.pfx & decode::ADDRSIZE != 0 {
+            return Err(Unsupported);
+        }
+        let size = if insn.op & 1 == 0 { 1 } else { insn.osize() };
+        let rep = insn.rep;
+        let (rdi, rcx) = (gpr(7), gpr(1));
+        // The step in x16 (free until an exit sets it), the chunk's count
+        // in T3, the element in T1, al's bits at the top of a W register
+        // (8 and 16 bits) in T2.
+        let (step, chunk, v, acc) = (RIP, T3, T1, T2);
+        let aw = if self.opt.m32 { W::W32 } else { W::X64 };
+        let w = width(size);
+        let sh = 32 - 8 * u32::from(size.min(4));
+        let start_inv = self.inv;
+        self.e(a64::ubfx(W::X64, T4, OTHER, 10, 1))?;
+        self.e(a64::movz(W::X64, step, u32::from(size), 0))?;
+        self.e(a64::sub_shifted(
+            W::X64,
+            step,
+            step,
+            T4,
+            Shift::Lsl,
+            u32::from(size).trailing_zeros() + 1,
+        ))?;
+        let a = if size < 4 {
+            self.e(a64::lsl_imm(W::W32, acc, gpr(0), sh))?;
+            acc
+        } else {
+            gpr(0)
+        };
+        self.e(a64::DMB_ISH)?;
+        if rep != 0 {
+            self.e(a64::movz(W::X64, chunk, x64emu::exec::REP_CHUNK as u32, 0))?;
+        }
+        // `cbz rcx, end; cbz chunk, again` (patched), the element, the
+        // counts, the comparison, back while its condition holds.
+        let top = self.a.len();
+        if rep != 0 {
+            self.e(0)?;
+            self.e(0)?;
+        }
+        let at = if self.opt.m32 {
+            self.e(a64::mov_reg(W::W32, T0, rdi))?;
+            T0
+        } else {
+            rdi
+        };
+        self.wrap_falls_back(at, u32::from(size))?;
+        self.e(a64::ldr(Size::of(size), v, at, 0))?;
+        self.e(a64::add_reg(aw, rdi, rdi, step))?;
+        if rep != 0 {
+            self.e(a64::sub_imm(aw, rcx, rcx, 1))?;
+            self.e(a64::sub_imm(W::X64, chunk, chunk, 1))?;
+        }
+        // CMP's flags: AF's source a ^ b (bit 4 of it with the result's),
+        // PF's the result, NZCV from SUBS (C inverted), at the top of a W
+        // register for 8 and 16 bits.
+        self.e(a64::eor_reg(W::X64, AF_SRC, gpr(0), v))?;
+        if size < 4 {
+            self.e(a64::lsl_imm(W::W32, T4, v, sh))?;
+            self.e(a64::subs_reg(W::W32, T4, a, T4))?;
+            self.e(a64::lsr_imm(W::W32, PF_SRC, T4, sh))?;
+        } else {
+            self.e(a64::subs_reg(w, PF_SRC, a, v))?;
+        }
+        self.inv = true;
+        if !start_inv {
+            self.flip()?;
+        }
+        if rep == 0 {
+            self.e(a64::DMB_ISH)?;
+            return Ok(Flow::Next);
+        }
+        let back = self.a.len();
+        let cond = if rep == 0xf2 { Cond::Ne } else { Cond::Eq };
+        self.e(a64::b_cond(cond, top as i32 - back as i32))?;
+        // Ended: rcx 0 or the condition failed.
+        let end = self.a.len();
+        self.e(a64::DMB_ISH)?;
+        self.exit_to(next, exit::NEXT)?;
+        // A chunk done with rcx left and the condition holding: the
+        // instruction again.
+        let again = self.a.len();
+        self.inv = start_inv;
+        self.e(a64::DMB_ISH)?;
+        self.exit_to(rip, exit::NEXT)?;
+        self.a.patch(top, a64::cbz(aw, rcx, (end - top) as i32));
+        self.a.patch(top + 1, a64::cbz(W::X64, chunk, (again - top - 1) as i32));
+        Ok(Flow::End)
+    }
+
     /// DIV and IDIV (F6 /6 /7, F7 /6 /7): rdx:rax (AX for 8 bits) by
     /// r/m, the quotient into rax (AL), the remainder into rdx (AH); no
     /// flag changes (the interpreter leaves them). The dividend is formed
@@ -2756,6 +2903,11 @@ impl Translator<'_> {
                     self.e(a64::fmov_d(d, xmm(insn.rm())))
                 }
             }
+            // MOVLPS/MOVLPD m64, xmm: the low quadword stored (a
+            // register operand is #UD, the interpreter's).
+            (0x13, Col::None | Col::P66) if insn.mem.is_some() => {
+                self.v_store_low(insn, next, 8, d)
+            }
             (0xd6, Col::P66) => {
                 if insn.mem.is_some() {
                     self.v_store_low(insn, next, 8, d)
@@ -2806,6 +2958,14 @@ impl Translator<'_> {
                 };
                 let b = self.v_operand(insn, next)?;
                 self.e(a64::varith(op, size, d, d, b))
+            }
+            // PMULUDQ: the low dwords of each quadword multiplied into
+            // it, unsigned (XTN gathers lanes 0 and 2, UMULL widens).
+            (0xf4, Col::P66) => {
+                let b = self.v_operand(insn, next)?;
+                self.e(a64::xtn_2s(VR, b))?;
+                self.e(a64::xtn_2s(VT, d))?;
+                self.e(a64::umull_2d(d, VT, VR))
             }
             // PCMPGTB/W/D: signed lanes.
             (0x64..=0x66, Col::P66) => {
@@ -3367,9 +3527,6 @@ impl Translator<'_> {
                     // The value from x86's CF read into a register (the
                     // flags and their polarity untouched until after the
                     // store), then the flags as a register's ADC/SBB.
-                    if size < 4 {
-                        return Err(Unsupported);
-                    }
                     let w = width(size);
                     self.cond_value(2, T3)?;
                     if matches!(op, Alu::Adc) {
@@ -3408,6 +3565,7 @@ fn is_sse(op: u8) -> bool {
     matches!(
         op,
         0x10 | 0x11
+            | 0x13
             | 0x28..=0x2a
             | 0x50
             | 0x2c..=0x2f
@@ -3421,6 +3579,7 @@ fn is_sse(op: u8) -> bool {
             | 0x7f
             | 0xc2
             | 0xd4
+            | 0xf4
             | 0xd6
             | 0xd7
             | 0xdb

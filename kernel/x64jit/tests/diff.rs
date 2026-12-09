@@ -1007,14 +1007,9 @@ impl Kind {
     }
 }
 
-/// The cases the interpreter takes over: ADC and SBB of 8 and 16 bits,
-/// RCL and RCR, a rotation of 8 or 16 bits by CL.
+/// The cases the interpreter takes over: RCL and RCR.
 fn left_to_interpreter(text: &str) -> bool {
-    let narrow = [" al", " ah", " cx", " dh", " dl", " ch"].iter().any(|r| text.contains(r));
-    ((text.starts_with("adc") || text.starts_with("sbb")) && narrow)
-        || text.starts_with("rcl")
-        || text.starts_with("rcr")
-        || (["rol", "ror"].iter().any(|s| text.starts_with(s)) && text.ends_with(", cl") && narrow)
+    text.starts_with("rcl") || text.starts_with("rcr")
 }
 
 struct Case {
@@ -1079,6 +1074,9 @@ static CASES: &[Case] = &[
     case!("sbb al, cl", Kind::Arith, [0x18, 0xc8]),
     case!("sbb ah, dl", Kind::Arith, [0x18, 0xd4]),
     case!("sbb dh, cl", Kind::Arith, [0x18, 0xce]),
+    case!("sbb dx, 0x8000", Kind::Arith, [0x66, 0x81, 0xda, 0x00, 0x80]),
+    case!("sbb al, 0x7f", Kind::Arith, [0x1c, 0x7f]),
+    case!("sbb cl, -1", Kind::Arith, [0x80, 0xd9, 0xff]),
     case!("and rax, rcx", Kind::Logic, [0x48, 0x21, 0xc8]),
     case!("and eax, ecx", Kind::Logic, [0x21, 0xc8]),
     case!("and cx, dx", Kind::Logic, [0x66, 0x21, 0xd1]),
@@ -1351,6 +1349,12 @@ static CASES: &[Case] = &[
     case!("shr ax, cl", Kind::Shift, [0x66, 0xd3, 0xe8]),
     case!("sar dx, cl", Kind::Shift, [0x66, 0xd3, 0xfa]),
     case!("rol dl, cl", Kind::Rotate, [0xd2, 0xc2]),
+    case!("ror dh, cl", Kind::Rotate, [0xd2, 0xce]),
+    case!("ror al, cl", Kind::Rotate, [0xd2, 0xc8]),
+    case!("rol ah, cl", Kind::Rotate, [0xd2, 0xc4]),
+    case!("rol cx, cl", Kind::Rotate, [0x66, 0xd3, 0xc1]),
+    case!("ror ax, cl", Kind::Rotate, [0x66, 0xd3, 0xc8]),
+    case!("ror dx, cl", Kind::Rotate, [0x66, 0xd3, 0xca]),
     case!("shld eax, ecx, 5", Kind::Shift, [0x0f, 0xa4, 0xc8, 0x05]),
     case!("shld rax, rdx, 13", Kind::Shift, [0x48, 0x0f, 0xa4, 0xd0, 0x0d]),
     case!("shrd edx, eax, 31", Kind::Shift, [0x0f, 0xac, 0xc2, 0x1f]),
@@ -2000,6 +2004,12 @@ fn sse_forms() {
         ("pcmpgtb xmm1, xmm2", &[0x66, 0x0f, 0x64, 0xca]),
         ("pcmpgtw xmm1, [rdi]", &[0x66, 0x0f, 0x65, 0x0f]),
         ("pcmpgtd xmm1, xmm2", &[0x66, 0x0f, 0x66, 0xca]),
+        ("pmuludq xmm1, xmm2", &[0x66, 0x0f, 0xf4, 0xca]),
+        ("movlpd [rdi], xmm1", &[0x66, 0x0f, 0x13, 0x0f]),
+        ("movlps [rdi], xmm9", &[0x44, 0x0f, 0x13, 0x0f]),
+        ("interpreted: movlpd xmm1, xmm2 (#UD)", &[0x66, 0x0f, 0x13, 0xca]),
+        ("pmuludq xmm1, [rdi]", &[0x66, 0x0f, 0xf4, 0x0f]),
+        ("pmuludq xmm9, xmm9", &[0x66, 0x45, 0x0f, 0xf4, 0xc9]),
         ("punpcklbw xmm1, xmm2", &[0x66, 0x0f, 0x60, 0xca]),
         ("punpcklwd xmm1, [rdi]", &[0x66, 0x0f, 0x61, 0x0f]),
         ("punpckldq xmm1, xmm2", &[0x66, 0x0f, 0x62, 0xca]),
@@ -2475,6 +2485,15 @@ fn string_forms() {
         ("movsq", &[0x48, 0xa5]),
         ("stosw", &[0x66, 0xab]),
         ("stosq", &[0x48, 0xab]),
+        ("scasb", &[0xae]),
+        ("scasq", &[0x48, 0xaf]),
+        ("repne scasb", &[0xf2, 0xae]),
+        ("repne scasw", &[0x66, 0xf2, 0xaf]),
+        ("repne scasd", &[0xf2, 0xaf]),
+        ("repne scasq", &[0xf2, 0x48, 0xaf]),
+        ("repe scasb", &[0xf3, 0xae]),
+        ("repe scasd", &[0xf3, 0xaf]),
+        ("interpreted: repne scasb with fs", &[0x64, 0xf2, 0xae]),
         ("interpreted: rep movsb fs:", &[0x64, 0xf3, 0xa4]),
         ("interpreted: rep stosb, 32-bit addresses", &[0x67, 0xf3, 0xaa]),
     ];
@@ -2508,6 +2527,14 @@ fn string_forms() {
                 6 => 4090 + rng.below(12),
                 _ => 4096 + rng.below(6000),
             };
+            // A SCAS over a run of one byte: rax all that byte (REPE goes
+            // on) or another (REPNE goes on), past a chunk at times.
+            if text.contains("scas") && rng.below(2) == 0 {
+                let b = rng.below(256) as u8;
+                guest.poke(DATA, &[b; 0x4000]);
+                let a = if text.starts_with("repe") { b } else { b ^ 1 };
+                gpr[0] = u64::from(a) * 0x0101_0101_0101_0101;
+            }
             gpr[6] = DATA + rng.below(0x4000);
             gpr[7] = match rng.below(8) {
                 // Overlapping the source, either side.
@@ -2545,7 +2572,10 @@ fn string_forms() {
             } else if trapped {
                 assert_eq!(counts.interpreted, 0, "{text}: translated");
                 translated += 1;
-                if s.gpr[1] > x64emu::exec::REP_CHUNK && text.starts_with("rep") {
+                if s.gpr[1] > x64emu::exec::REP_CHUNK
+                    && text.starts_with("rep")
+                    && !text.contains("scas")
+                {
                     chunks += 1;
                 }
             } else {
@@ -2937,13 +2967,20 @@ static FORMS32: &[Form32] = &[
     f32("sbb [ebx], ecx", &[0x19, 0x0b], true),
     f32("adc dword [ebx], 0 (83 /2)", &[0x83, 0x13, 0x00], true),
     f32("sbb dword [esi+4], 1 (83 /3)", &[0x83, 0x5e, 0x04, 0x01], true),
-    f32("adc byte [ebx], al", &[0x10, 0x03], false),
+    f32("adc byte [ebx], al", &[0x10, 0x03], true),
+    f32("sbb word [esi], cx", &[0x66, 0x19, 0x0e], true),
+    f32("adc dl, bh", &[0x10, 0xfa], true),
+    f32("sbb ax, 0x8001", &[0x66, 0x1d, 0x01, 0x80], true),
+    f32("adc byte [ebx+1], 0x7f", &[0x80, 0x53, 0x01, 0x7f], true),
     f32("movmskps eax, xmm1", &[0x0f, 0x50, 0xc1], true),
     f32("movmskpd edx, xmm7", &[0x66, 0x0f, 0x50, 0xd7], true),
     f32("shl byte [ebx], cl", &[0xd2, 0x23], true),
     f32("shr dh, cl", &[0xd2, 0xee], true),
     f32("sar word [esi], cl", &[0x66, 0xd3, 0x3e], true),
-    f32("ror byte [ebx], cl", &[0xd2, 0x0b], false),
+    f32("ror byte [ebx], cl", &[0xd2, 0x0b], true),
+    f32("rol word [ebx], cl", &[0x66, 0xd3, 0x03], true),
+    f32("rol ah, cl", &[0xd2, 0xc4], true),
+    f32("ror di, cl", &[0x66, 0xd3, 0xcf], true),
     f32("pop dword [ebx]", &[0x8f, 0x03], true),
     f32("pop dword [abs32]", &[0x8f, 0x05, 0x40, 0x02, 0x00, 0x20], true),
     f32("pop dword [esp+8]", &[0x8f, 0x44, 0x24, 0x08], false),
@@ -2961,6 +2998,15 @@ static FORMS32: &[Form32] = &[
     f32("rep movsd", &[0xf3, 0xa5], true),
     f32("rep stosd", &[0xf3, 0xab], true),
     f32("rep stosw", &[0x66, 0xf3, 0xab], true),
+    f32("scasb", &[0xae], true),
+    f32("repne scasb", &[0xf2, 0xae], true),
+    f32("repne scasw", &[0x66, 0xf2, 0xaf], true),
+    f32("repne scasd", &[0xf2, 0xaf], true),
+    f32("repe scasd", &[0xf3, 0xaf], true),
+    f32("pmuludq xmm0, xmm1", &[0x66, 0x0f, 0xf4, 0xc1], true),
+    f32("movlpd [ebx], xmm2", &[0x66, 0x0f, 0x13, 0x13], true),
+    f32("movlps [esi+4], xmm0", &[0x0f, 0x13, 0x46, 0x04], true),
+    f32("pmuludq xmm3, [ebx]", &[0x66, 0x0f, 0xf4, 0x1b], true),
     f32("movd xmm0, eax", &[0x66, 0x0f, 0x6e, 0xc0], true),
     f32("movd [ebx], xmm1", &[0x66, 0x0f, 0x7e, 0x0b], true),
     f32("movq xmm2, [ebx]", &[0xf3, 0x0f, 0x7e, 0x13], true),

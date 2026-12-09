@@ -704,6 +704,16 @@ pub enum Narrow {
 pub const fn narrow(op: Narrow, upper: bool, size: Size, d: R, n: R) -> u32 {
     op as u32 | (upper as u32) << 30 | (size as u32) << 22 | rn(n) | rd(d)
 }
+/// XTN Vd.2S, Vn.2D: each 64-bit lane's low half, into the low 64 bits
+/// (the upper half zeroed).
+pub const fn xtn_2s(d: R, n: R) -> u32 {
+    0x0ea1_2800 | rn(n) | rd(d)
+}
+/// UMULL Vd.2D, Vn.2S, Vm.2S: the low two 32-bit lanes multiplied,
+/// unsigned, into 64-bit lanes.
+pub const fn umull_2d(d: R, n: R, m: R) -> u32 {
+    0x2ea0_c000 | rm(m) | rn(n) | rd(d)
+}
 /// FMOV Dd, Dn: the low 64 bits, the rest zeroed.
 pub const fn fmov_d(d: R, n: R) -> u32 {
     0x1e60_4000 | rn(n) | rd(d)
