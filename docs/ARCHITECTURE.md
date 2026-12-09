@@ -734,6 +734,26 @@ oracle). No other translator was read; nothing is borrowed.
   File Explorer's start unchanged within the noise (idle at 2.6-2.8 s
   either way), a loop of nothing but loads and stores twice as slow;
   on ARM64 not measured yet (open question 1).
+- **String instructions** (`Tr::rep_string`): REP MOVSB and REP STOSB
+  with 64-bit addresses and DF clear run as x64emu runs them, a step of
+  at most `REP_CHUNK` (4096) iterations at a time: the step's first and
+  last byte on each side probed before anything changes (4096 bytes
+  touch at most two pages, so a fault is taken with the registers as
+  they were and the interpreter takes the instruction from there, as
+  x86 restarts one), then pieces that end at each side's page end (the
+  address's, rsi's with its segment base): `memory.copy` (a memmove:
+  exact when the destination is behind the source or apart from it),
+  byte by byte when the destination is ahead of the source by less than
+  the piece (x86's forward copy repeats the pattern), `memory.fill` for
+  STOSB; rsi, rdi and rcx advanced by each piece. Each iteration counts
+  as an instruction (x64emu's `done.max(1)`), and with RCX not yet 0
+  the block leaves for the same instruction, so a long copy yields to
+  the budget, the stop word and the interpreter's own chunking alike.
+  Ordered (`x64wasm_order=atomic`), a step has an `atomic.fence` before
+  and after: x86's fast string stores are not ordered among themselves
+  either, only against the instructions round them. Other sizes, DF set,
+  32-bit addresses and the comparisons and loads (CMPS, SCAS, LODS) are
+  the interpreter's.
 - **Exits** (`run`'s result, `ctx.rip` where to go on): NEXT (a rip
   the module has no block for: a branch out of it, any indirect branch,
   RET), INTERP (the instruction at rip is the interpreter's: not
@@ -831,7 +851,9 @@ modules, blocks, bytes, compiles and their time, calls, exits by kind,
 TLB fills, faults, modules dropped by write, mapping change, flush and
 a full cache; the opcodes run most in the interpreter (what to
 translate next); with `x64wasm=diff`, blocks compared, diverged and not
-compared (another thread in the process, an exit inside the block, a
+compared (another thread in the process, an exit inside the block (a
+REP's iterations count as instructions, so a block that ran at least
+its own count ran whole), a
 store log too long, a read of KUSER_SHARED_DATA's clocks, which the
 kernel moves between the two runs: `StoreLog::clock`, as in the ARM64
 JIT's diff mode). A divergence: `x64wasm: diverged at <rip> in
@@ -844,12 +866,16 @@ interpreted`. wasm-test fails a run with any of these
 
 Tests: `kernel/x64wasm`'s own (`cargo test -p x64wasm --release`, Node
 on the PATH or `X64WASM_NODE`; run by `wasm-test` without a filter):
-5,388 instruction forms translated (every other one with
+5,421 instruction forms translated (every other one with
 `Options::ordered`) and run in Node from 40 edge-case states each (XMM
 lanes at the edges of every width, singles and doubles at the edges of
 the formats, aligned and misaligned operands, MXCSR as LDMXCSR may set
 it), bit-exact against x64emu (registers, flags, XMM, MXCSR, memory),
-the 199 it leaves to the interpreter checked refused; random programs
+the 205 it leaves to the interpreter checked refused (the REP string
+forms with every count edge: 0, 1, a chunk, more, overlapping copies
+in both directions, segment bases off a page boundary; run.mjs places
+the pages in reverse order, so a piece that ran past its page's end
+shows); random programs
 (SSE forms among them) over read-only and missing pages; loops
 (chaining, re-entry, budgets, the stop word and the generation); LOCKed
 instructions' atomicity (four Workers run one loop at once, run.mjs's R
@@ -868,10 +894,11 @@ Limits:
   rounding mode, an unmasked PE, NaN, denormal or infinite sources, a
   tiny or overflowing result) and the forms `translate::fp` leaves,
   PSADBW, MMX, a LOCKed access that is misaligned, CMPXCHG8B/16B,
-  string instructions, RCL/RCR, 16-bit stack forms, SYSCALL; each runs
+  string instructions other than REP MOVSB/STOSB with DF clear and
+  64-bit addresses, RCL/RCR, 16-bit stack forms, SYSCALL; each runs
   in the interpreter, the module leaving and coming back. File
-  Explorer's start runs 86 % translated, most of the rest REP MOVSB
-  (the interpreter counts each byte an instruction).
+  Explorer's start runs 99.5 % translated (a REP's iterations counted
+  as instructions), what is left SYSCALL.
 - Compiling is synchronous, in the thread's Worker: a new module pauses
   its thread for 0.2-2 ms (more on a loaded machine). Code that assumes
   it is not paused longer than a clock tick (1 ms here) sees it.

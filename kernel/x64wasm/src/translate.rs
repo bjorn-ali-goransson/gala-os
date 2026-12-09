@@ -34,6 +34,7 @@
 use alloc::vec::Vec;
 
 use x64emu::decode::{self, Insn, Map, NONE, RIP, Seg};
+use x64emu::exec::REP_CHUNK;
 use x64emu::flags::{AF, CF, DF, OF, PF, SF, STATUS, USER_WRITABLE, ZF};
 
 use crate::ctx::{self, MEM_WRITE, exit};
@@ -153,6 +154,8 @@ const T5: u32 = 29;
 /// A LOCKed read-modify-write's value as loaded: what its
 /// compare-and-exchange expects (`rmw_load`).
 const LK: u32 = 30;
+/// i32 temporaries (beside `translate::fp`'s use of them).
+const J1: u32 = J0 + 1;
 const VA: u32 = 32;
 const FOP: u32 = 33;
 const FSIZE: u32 = 34;
@@ -1468,6 +1471,7 @@ impl<C: Code> Tr<'_, C> {
                 self.f.local_set(T1);
                 self.logic_flags(size);
             }
+            0xa4 | 0xaa if i.rep != 0 => return self.rep_string(i),
             0xb0..=0xb7 => {
                 self.f.u64_const(i.imm);
                 self.f.local_set(T0);
@@ -1563,6 +1567,214 @@ impl<C: Code> Tr<'_, C> {
             _ => return Err(Unsup),
         }
         Ok(Flow::Next)
+    }
+
+    /// REP MOVSB, REP STOSB (F3 or F2: both repeat): x64emu's `string`
+    /// step, min(rcx, `REP_CHUNK`) bytes forward, then on to the next
+    /// instruction, or back to this one while rcx is not zero (so a long
+    /// string meets the stop word and the budget between steps, as the
+    /// interpreter's does); it ends its block. Every page the step
+    /// touches (two at most each side) is probed before any change, so a
+    /// fault, DF set (backwards) or a 32-bit address leaves the whole
+    /// instruction to the interpreter, which raises the fault at its
+    /// byte. The bytes go in pieces that stay inside a page on both
+    /// sides: `memory.copy`, or byte by byte (x86's result) where the
+    /// destination overlaps the source ahead of it; `memory.fill`. The
+    /// budget takes the step's iterations (at least one), as the
+    /// interpreter counts them.
+    fn rep_string(&mut self, i: &Insn) -> T {
+        if i.asize() != 8 {
+            return Err(Unsup);
+        }
+        let movs = i.op == 0xa4;
+        let (rcx, rsi, rdi) = (reg(1), reg(6), reg(7));
+        let f = &mut self.f;
+        f.local_get(FBITS);
+        f.u64_const(DF);
+        f.i64_and();
+        f.i64_const(0);
+        f.i64_ne();
+        self.interp_if();
+        // T0 = n, the step's bytes.
+        let f = &mut self.f;
+        f.local_get(rcx);
+        f.u64_const(REP_CHUNK);
+        f.local_get(rcx);
+        f.u64_const(REP_CHUNK);
+        f.i64_lt_u();
+        f.select();
+        f.local_set(T0);
+        // Probes: each side's first and last byte.
+        self.f.local_get(T0);
+        self.f.i64_const(0);
+        self.f.i64_ne();
+        self.f.if_();
+        for last in [false, true] {
+            if movs {
+                self.string_va(i, rsi, last);
+                self.probe(1, false, H);
+            }
+            self.string_va(i, rdi, last);
+            self.probe(1, true, H1);
+        }
+        self.f.end();
+        if self.opts.ordered {
+            self.f.atomic_fence();
+        }
+        // The pieces: T1 bytes left, J0 this piece's.
+        let f = &mut self.f;
+        f.local_get(T0);
+        f.local_set(T1);
+        let out = f.block();
+        let again = f.loop_();
+        f.local_get(T1);
+        f.i64_eqz();
+        f.br_if(out);
+        // T2 = min(T1, the bytes to the end of each side's page: the
+        // address's, rsi's with its segment base).
+        f.local_get(T1);
+        f.local_set(T2);
+        let sides: &[u32] = if movs { &[rsi, rdi] } else { &[rdi] };
+        for &r in sides {
+            self.string_va(i, r, false);
+            let f = &mut self.f;
+            f.i64_const(ctx::PAGE as i64);
+            f.local_get(VA);
+            f.u64_const(ctx::PAGE - 1);
+            f.i64_and();
+            f.i64_sub();
+            f.local_tee(T3);
+            f.local_get(T2);
+            f.local_get(T3);
+            f.local_get(T2);
+            f.i64_lt_u();
+            f.select();
+            f.local_set(T2);
+        }
+        let f = &mut self.f;
+        f.local_get(T2);
+        f.i32_wrap_i64();
+        f.local_set(J0);
+        // The piece's host addresses (the probes above made them hit).
+        if movs {
+            self.string_va(i, rsi, false);
+            self.probe(1, false, H);
+        }
+        self.string_va(i, rdi, false);
+        self.probe(1, true, H1);
+        let f = &mut self.f;
+        if movs {
+            // J1 = H1 - H: the destination ahead of the source by less
+            // than the piece, byte by byte.
+            f.local_get(H1);
+            f.local_get(H);
+            f.i32_sub();
+            f.local_tee(J1);
+            f.i32_eqz();
+            f.i32_eqz();
+            f.local_get(J1);
+            f.local_get(J0);
+            f.i32_lt_u();
+            f.i32_and();
+            f.if_();
+            f.i32_const(0);
+            f.local_set(J1);
+            let bytes = f.loop_();
+            f.local_get(H1);
+            f.local_get(J1);
+            f.i32_add();
+            f.local_get(H);
+            f.local_get(J1);
+            f.i32_add();
+            f.i64_load8_u(0);
+            f.i64_store8(0);
+            f.local_get(J1);
+            f.i32_const(1);
+            f.i32_add();
+            f.local_tee(J1);
+            f.local_get(J0);
+            f.i32_lt_u();
+            f.br_if(bytes);
+            f.end();
+            f.else_();
+            f.local_get(H1);
+            f.local_get(H);
+            f.local_get(J0);
+            f.memory_copy();
+            f.end();
+        } else {
+            f.local_get(H1);
+            f.local_get(reg(0));
+            f.i32_wrap_i64();
+            f.local_get(J0);
+            f.memory_fill();
+        }
+        // On: rsi, rdi by the piece, rcx and what is left down.
+        let f = &mut self.f;
+        for (r, add) in [(rsi, movs), (rdi, true), (rcx, false), (T1, false)] {
+            if r == rsi && !add {
+                continue;
+            }
+            f.local_get(r);
+            f.local_get(T2);
+            if add {
+                f.i64_add();
+            } else {
+                f.i64_sub();
+            }
+            f.local_set(r);
+        }
+        f.br(again);
+        f.end();
+        f.end();
+        if self.opts.ordered {
+            self.f.atomic_fence();
+        }
+        // The budget: the step's iterations, the instruction's own one
+        // taken as any instruction's (`goto_after`).
+        let f = &mut self.f;
+        f.local_get(BUD);
+        f.local_get(T0);
+        f.local_get(T0);
+        f.i64_eqz();
+        f.i64_extend_i32_u();
+        f.i64_add();
+        f.i64_const(1);
+        f.i64_sub();
+        f.i64_sub();
+        f.local_set(BUD);
+        f.local_get(rcx);
+        f.i64_const(0);
+        f.i64_ne();
+        f.if_();
+        self.goto_after(self.rip, true);
+        self.f.end();
+        self.goto_after(self.next, true);
+        Ok(Flow::Ended)
+    }
+
+    /// VA = the address in string register `r` (rsi with the source's
+    /// segment base, rdi without: ES's is 0), or with `last` of the
+    /// step's last byte (T0 bytes on).
+    fn string_va(&mut self, i: &Insn, r: u32, last: bool) {
+        self.f.local_get(r);
+        if last {
+            self.f.local_get(T0);
+            self.f.i64_add();
+            self.f.i64_const(1);
+            self.f.i64_sub();
+        }
+        if r == reg(6) {
+            self.seg_base(i);
+        }
+        self.f.local_set(VA);
+    }
+
+    /// Leaves for the interpreter when the i32 on the stack is not 0.
+    fn interp_if(&mut self) {
+        self.f.if_();
+        self.interp_here();
+        self.f.end();
     }
 
     /// CMPXCHG (x64emu's): the accumulator compared with r/m, which gets

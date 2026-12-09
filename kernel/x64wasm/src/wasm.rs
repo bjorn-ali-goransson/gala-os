@@ -453,6 +453,17 @@ impl Func {
         self.code.u32(op);
     }
 
+    /// `memory.copy` (dst, src, len: i32), memory 0 to memory 0: as if
+    /// through a buffer (overlap allowed).
+    pub fn memory_copy(&mut self) {
+        self.code.bytes(&[0xfc, 0x0a, 0x00, 0x00]);
+    }
+
+    /// `memory.fill` (dst, byte, len: i32), memory 0.
+    pub fn memory_fill(&mut self) {
+        self.code.bytes(&[0xfc, 0x0b, 0x00]);
+    }
+
     // ---- vectors (the 0xFD prefix, a LEB128 opcode) --------------------------
 
     /// A vector instruction without immediates.

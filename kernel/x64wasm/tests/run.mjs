@@ -112,8 +112,12 @@ for (const line of lines) {
       dv.setBigUint64(TLB + e * 32 + 8, 1n, true);
       dv.setUint32(TLB + e * 32 + 16, 0, true);
     }
+    // The pages in reverse order: guest neighbours are not the host's,
+    // so an access running past its page's end reads or writes the
+    // wrong page (and shows).
+    const hostSlot = (k) => pages.length - 1 - k;
     pages.forEach((p, k) => {
-      const host = PAGES + k * PAGE;
+      const host = PAGES + hostSlot(k) * PAGE;
       u8.set(p.bytes, host);
       const slot = TLB + Number((p.va >> 12n) & 255n) * 32;
       dv.setBigUint64(slot, p.r ? p.va : 1n, true);
@@ -171,7 +175,7 @@ for (const line of lines) {
       if (now32[w] === was32[w]) continue;
       for (let i = 4 * w; i < 4 * w + 4; i++) {
         if (u8[PAGES + i] !== before[i]) {
-          const k = Math.floor(i / PAGE);
+          const k = hostSlot(Math.floor(i / PAGE));
           changed.push(`${(pages[k].va + BigInt(i % PAGE)).toString(16)}:${u8[PAGES + i]}`);
         }
       }

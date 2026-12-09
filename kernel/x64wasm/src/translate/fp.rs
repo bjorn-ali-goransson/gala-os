@@ -142,13 +142,6 @@ impl<C: Code> Tr<'_, C> {
         f.i32_store(ctx::MXCSR);
     }
 
-    /// Leaves for the interpreter when the i32 on the stack is not 0.
-    fn interp_if(&mut self) {
-        self.f.if_();
-        self.interp_here();
-        self.f.end();
-    }
-
     /// Pushes 1 if the bits in i64 local `v` (a value of format `fmt`)
     /// are a source the fast path refuses: a NaN, a denormal, and as
     /// `range` says an infinity or a large double.

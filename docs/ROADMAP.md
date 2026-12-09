@@ -6628,8 +6628,8 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
      its console window is up (its host's `GalaConsoleHost` and first
      window), checked by `wasm_launch` with the Hello window's pixels.
    - Speed (milestone 6's): File Explorer is idle after about 1.9 s
-     with the translator (12 s interpreted; 86 % of its start
-     translated, most of the rest REP MOVSB), the console host's first
+     with the translator (12 s interpreted; 99.5 % of its start
+     translated, the rest SYSCALL), the console host's first
      paint after 2 s (8.8 s); Task Manager's one-second refresh is the
      next to measure.
    - Not yet: Linux programs through the interpreter. Not cheap now:
@@ -6694,7 +6694,12 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
          start on an x86-64 host, twice the time on a loop of loads and
          stores. Next: their cost on an ARM host (ARCHITECTURE's open
          question 1).
-      4. REP MOVS/STOS, fault-exact, in chunks.
+      4. Done: REP MOVSB/STOSB (64-bit addresses, DF clear) in
+         x64emu's chunks of 4096, probed first and last byte so a fault
+         leaves them to the interpreter untouched, `memory.copy` and
+         `memory.fill` by page: File Explorer's start 86 % to 99.5 %
+         translated (only SYSCALL left interpreted), its idle about
+         the same (1.86 s, 1.81 s), fpu_test unchanged (0.7 s).
       5. Compiling off the thread (a compile pause is 0.2-2 ms, beyond
          a 1 ms clock tick).
       6. The shootdown that closes the one-block window of a

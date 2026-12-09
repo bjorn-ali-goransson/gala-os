@@ -1265,13 +1265,66 @@ fn forms() -> Vec<Form> {
     add("mov ah, imm; mov bh, ah".into(), vec![0xb4, 0x80, 0x88, 0xe7], true);
     sse_forms(&mut add);
     lock_forms(&mut add);
+    string_forms(&mut add);
     // What stays the interpreter's.
     add("int3".into(), vec![0xcc], false);
     add("syscall".into(), vec![0x0f, 0x05], false);
-    add("rep movsb".into(), vec![0xf3, 0xa4], false);
     add("cpuid".into(), vec![0x0f, 0xa2], false);
     add("ud2".into(), vec![0x0f, 0x0b], false);
     v
+}
+
+/// REP MOVSB and REP STOSB (translated: `Tr::rep_string`) from the
+/// states' rsi, rdi and rcx and from counts at the edges of a page and
+/// of `x64emu::exec::REP_CHUNK`, copies that overlap ahead and behind,
+/// DF set (left to the interpreter), a segment override; and the string
+/// forms that stay the interpreter's.
+fn string_forms(add: &mut impl FnMut(String, Vec<u8>, bool)) {
+    let mov_ecx = |n: u32| [vec![0xb9], n.to_le_bytes().to_vec()].concat();
+    // lea rdi, [rsi + d]
+    let lea_rdi = |d: i32| [vec![0x48, 0x8d, 0xbe], d.to_le_bytes().to_vec()].concat();
+    for (name, op) in [("movsb", 0xa4u8), ("stosb", 0xaa)] {
+        add(format!("rep {name}"), vec![0xf3, op], true);
+        add(format!("repne {name}"), vec![0xf2, op], true);
+        add(format!("std; rep {name}"), vec![0xfd, 0xf3, op], true);
+        for n in [0u32, 1, 7, 300, 4095, 4096, 4097, 9000] {
+            add(
+                format!("cld; mov ecx, {n}; rep {name}"),
+                [vec![0xfc], mov_ecx(n), vec![0xf3, op]].concat(),
+                true,
+            );
+        }
+    }
+    for d in [1i32, 3, 0, -1, -300, 300, 1000, 4096] {
+        add(
+            format!("cld; mov ecx, 1000; lea rdi, [rsi{d:+}]; rep movsb"),
+            [vec![0xfc], mov_ecx(1000), lea_rdi(d), vec![0xf3, 0xa4]].concat(),
+            true,
+        );
+    }
+    add("rep movsb fs:".into(), vec![0x64, 0xf3, 0xa4], true);
+    add(
+        "cld; mov ecx, 600; rep movsb gs:".into(),
+        [vec![0xfc], mov_ecx(600), vec![0x65, 0xf3, 0xa4]].concat(),
+        true,
+    );
+    // gs: (its base 0x800 into the data) with esi = 0x700: the source's
+    // address crosses a page where rsi alone does not.
+    add(
+        "cld; mov esi, 0x700; mov ecx, 0x200; rep movsb gs:".into(),
+        [vec![0xfc, 0xbe], 0x700u32.to_le_bytes().to_vec(), mov_ecx(0x200), vec![0x65, 0xf3, 0xa4]]
+            .concat(),
+        true,
+    );
+    // The interpreter's: other sizes, no REP, 32-bit addresses, the
+    // comparisons and loads.
+    add("rep movsd".into(), vec![0xf3, 0xa5], false);
+    add("rep stosq".into(), vec![0xf3, 0x48, 0xab], false);
+    add("movsb".into(), vec![0xa4], false);
+    add("stosb".into(), vec![0xaa], false);
+    add("addr32 rep movsb".into(), vec![0x67, 0xf3, 0xa4], false);
+    add("rep cmpsb".into(), vec![0xf3, 0xa6], false);
+    add("rep lodsb".into(), vec![0xf3, 0xac], false);
 }
 
 /// LOCKed read-modify-writes (atomic in translated code: a misaligned
