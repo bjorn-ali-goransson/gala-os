@@ -574,7 +574,22 @@ took.
   saying whether the thread waited for it, found another thread
   holding it, or re-entered it -- `user/gala_lock`, what a DLL writes
   down instead of spinning silently, and the row that would have
-  named the holder of the trace lock Word's main thread hung in) and
+  named the holder of the trace lock Word's main thread hung in),
+  `looked up` (not a gap either: one export a program asked
+  GetProcAddress for, found or not, named `<dll>!<export>(looked up by
+  <module>)`, with `: not found` and the loader's status as the detail
+  when nothing was handed back, and `?` for a module or a caller that
+  could not be named. An import table names none of them, so without
+  these rows every export a program finds at run time is invisible to
+  the gap list and to the coverage figures, both of which are read off
+  import tables; `tools/lookup_survey.py` is the report and WORKFLOW
+  "API coverage" how to run it, `getprocaddress_test` the test. They are
+  recorded in bulk, like the registry's absent keys -- a DLL probes for
+  a dozen optional exports as it initializes and every DLL of a program
+  does -- so they take at most three quarters of the tables and a rarer
+  gap still finds room for its name between two dumps. The gap behind a
+  lookup that found nothing has a `missing export` or `stub refused` row
+  of its own, which is not bulk and is not lost with them) and
   `other`. `stub`,
   `stub refused` and `not implemented` are also logged as they happen,
   because a run cut short by a snapshot never dumps the ledger; only
