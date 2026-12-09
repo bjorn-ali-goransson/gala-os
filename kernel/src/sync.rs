@@ -1,6 +1,16 @@
 //! Locks for kernel data shared with interrupt handlers.
 
 use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+/// Whether a lock may ask which CPU is taking it. The index lives in
+/// that CPU's own per-CPU data, so asking before the data exists reads
+/// through an unset segment base and triple-faults the boot. The kernel
+/// says when it is there, at the same point it starts lockdep, which
+/// needs the index for the same reason. Until then a take records no
+/// holder, which costs nothing: early boot is one CPU and there is no
+/// state dump yet to ask who holds what.
+static OWNERS_KNOWN: AtomicBool = AtomicBool::new(cfg!(any(test, feature = "hosted")));
 
 #[cfg(not(any(test, feature = "hosted")))]
 use crate::arch::cpu;
@@ -14,18 +24,43 @@ pub struct IrqMutex<T> {
     /// The lock-order class (`lockdep`): a name given, else the type the
     /// lock protects.
     class: Option<&'static str>,
+    /// The CPU holding the lock, plus one; 0 when it is free. Recorded in
+    /// every build and not only where lockdep runs, because a diagnostic
+    /// that cannot take a lock has two very different things to report
+    /// and this is what tells them apart: another CPU is stuck holding
+    /// it, or the code this CPU's own NMI interrupted holds it, in which
+    /// case no waiting will ever take it (`statedump`). Host builds and
+    /// gala-um record 0, there being no CPU to name.
+    owner: AtomicU32,
 }
 
 impl<T> IrqMutex<T> {
     pub const fn new(value: T) -> Self {
-        Self { inner: spin::Mutex::new(value), class: None }
+        Self { inner: spin::Mutex::new(value), class: None, owner: AtomicU32::new(0) }
     }
 
     /// A lock with a lock-order class of its own: for locks that protect
     /// a plain type (a number, an Option of an id), whose type says
     /// nothing about which lock it is.
     pub const fn named(class: &'static str, value: T) -> Self {
-        Self { inner: spin::Mutex::new(value), class: Some(class) }
+        Self { inner: spin::Mutex::new(value), class: Some(class), owner: AtomicU32::new(0) }
+    }
+
+    /// The CPU holding the lock, if it is held. A diagnostic that failed
+    /// to take it asks this to find out whether waiting could ever help:
+    /// a lock held by the CPU running the diagnostic cannot be released
+    /// until the diagnostic returns.
+    pub fn owner_cpu(&self) -> Option<u32> {
+        self.owner.load(Ordering::Relaxed).checked_sub(1)
+    }
+
+    /// Records this CPU as the holder. Called with the lock just taken,
+    /// so no other CPU can be writing it.
+    fn note_taken(&self) {
+        if !OWNERS_KNOWN.load(Ordering::Relaxed) {
+            return;
+        }
+        self.owner.store(this_cpu() + 1, Ordering::Relaxed);
     }
 
     fn class_name(&self) -> &'static str {
@@ -46,7 +81,8 @@ impl<T> IrqMutex<T> {
             cpu::lock_contended();
             core::hint::spin_loop();
         };
-        IrqGuard { guard: Some(guard), restore, class }
+        self.note_taken();
+        IrqGuard { guard: Some(guard), restore, class, owner: &self.owner }
     }
 }
 
@@ -57,11 +93,15 @@ impl<T> IrqMutex<T> {
         let restore = cpu::disable_interrupts();
         match self.inner.try_lock() {
             // Trying cannot deadlock: no order check, but it is held.
-            Some(guard) => Some(IrqGuard {
-                guard: Some(guard),
-                restore,
-                class: lockdep::acquire(self.class_name(), false),
-            }),
+            Some(guard) => {
+                self.note_taken();
+                Some(IrqGuard {
+                    guard: Some(guard),
+                    restore,
+                    class: lockdep::acquire(self.class_name(), false),
+                    owner: &self.owner,
+                })
+            }
             None => {
                 if restore {
                     cpu::enable_interrupts();
@@ -82,7 +122,10 @@ impl<T> IrqMutex<T> {
     pub fn try_lock_untracked(&self) -> Option<IrqGuard<'_, T>> {
         let restore = cpu::disable_interrupts();
         match self.inner.try_lock() {
-            Some(guard) => Some(IrqGuard { guard: Some(guard), restore, class: 0 }),
+            Some(guard) => {
+                self.note_taken();
+                Some(IrqGuard { guard: Some(guard), restore, class: 0, owner: &self.owner })
+            }
             None => {
                 if restore {
                     cpu::enable_interrupts();
@@ -98,6 +141,21 @@ pub struct IrqGuard<'a, T> {
     restore: bool,
     /// The lock's class while lockdep tracks it (0: untracked).
     class: u16,
+    /// The lock's holder field, cleared before the lock is released.
+    owner: &'a AtomicU32,
+}
+
+/// The CPU a holder is recorded as. Host builds and gala-um hold locks on
+/// host threads rather than CPUs, and the one thing that reads the holder
+/// -- the NMI state dump -- is kernel-only, so 0 is enough there.
+#[cfg(not(any(test, feature = "hosted")))]
+fn this_cpu() -> u32 {
+    crate::arch::percpu::cpu_index()
+}
+
+#[cfg(any(test, feature = "hosted"))]
+fn this_cpu() -> u32 {
+    0
 }
 
 impl<T> Deref for IrqGuard<'_, T> {
@@ -116,6 +174,9 @@ impl<T> DerefMut for IrqGuard<'_, T> {
 
 impl<T> Drop for IrqGuard<'_, T> {
     fn drop(&mut self) {
+        // Forget the holder before releasing, so the next CPU to take the
+        // lock never reads the last one as its holder.
+        self.owner.store(0, Ordering::Relaxed);
         // Release the lock before re-enabling interrupts.
         self.guard = None;
         lockdep::release(self.class);
@@ -192,6 +253,9 @@ pub mod lockdep {
     pub fn enable() {
         #[cfg(debug_assertions)]
         ON.store(true, Ordering::Release);
+        // Not only in debug builds: a lock records its holder in every
+        // build, and cannot ask which CPU it is on before this point.
+        super::OWNERS_KNOWN.store(true, Ordering::Release);
     }
 
     #[cfg(debug_assertions)]
@@ -945,5 +1009,36 @@ pub mod lockdep {
             let text = message.downcast_ref::<std::string::String>().unwrap();
             assert!(text.contains("lockdep:") && text.contains("First") && text.contains("Second"));
         }
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    /// The state dump tells "another CPU is stuck holding this" from "the
+    /// code this NMI interrupted holds it" by the recorded holder, so a
+    /// take must record one and a release must forget it -- by every one
+    /// of the three ways a lock is taken.
+    #[test]
+    fn a_lock_records_its_holder_and_forgets_it_on_release() {
+        let m = IrqMutex::new(5u32);
+        assert_eq!(m.owner_cpu(), None);
+        {
+            let g = m.lock();
+            assert_eq!(*g, 5);
+            assert_eq!(m.owner_cpu(), Some(this_cpu()));
+        }
+        assert_eq!(m.owner_cpu(), None);
+        {
+            let _g = m.try_lock().expect("the lock is free");
+            assert_eq!(m.owner_cpu(), Some(this_cpu()));
+        }
+        assert_eq!(m.owner_cpu(), None);
+        {
+            let _g = m.try_lock_untracked().expect("the lock is free");
+            assert_eq!(m.owner_cpu(), Some(this_cpu()));
+        }
+        assert_eq!(m.owner_cpu(), None);
     }
 }

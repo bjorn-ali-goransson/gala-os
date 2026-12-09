@@ -1168,7 +1168,14 @@ a new line, since QEMU's end can cut the guest's last one off):
    backtrace (`statedump: cpu N ...`, symbolized in the failed log;
    `user 32-bit` for a CPU interrupted in a WOW64 thread's 32-bit code), the
    thread each CPU runs, whether the scheduler, heap, frame and console
-   locks are free (a lock held for the whole dump is the deadlock), heap
+   locks are free and, where one is not, which CPU holds it: `held by
+   cpu N, which this NMI interrupted` means the NMI landed inside that
+   CPU's own critical section, so nothing can release the lock before
+   the dump returns and that structure cannot be read this time (an
+   idle CPU in the scheduler's lock, scanning for work, is the common
+   way in); `HELD` means another CPU held it for the whole dump, which
+   is the deadlock. Only the second is a fault, and the dump does not
+   wait out its budget on the first, which cannot come free. Heap
    and frame figures, the flight recorder.
 2. From the boot thread (may take locks): first whether every CPU took
    timer interrupts since part 1 (20 ms at least; `statedump: every CPU

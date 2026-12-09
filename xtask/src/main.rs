@@ -7590,7 +7590,21 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "statedump: begin (NMI",
             "statedump: cpu 0 ",
             "statedump: cpu 1 ",
-            "statedump: locks: scheduler free",
+            // The NMI lands at an arbitrary instruction, and where it
+            // lands inside the interrupted CPU's own critical section
+            // that lock cannot be taken here at all: what would release
+            // it is what this handler interrupted. CPU 0 idle in the
+            // scheduler's lock, scanning for work, is the common way in,
+            // and asking for `scheduler free` asked the NMI to miss it.
+            // The dump now names the holding CPU instead of waiting the
+            // budget out, and what is asked here is that every lock be
+            // accounted for. A scheduler really stuck still fails the
+            // run: everything from `statedump: threads` down is read
+            // with that lock taken properly, from the boot thread.
+            "statedump: locks: scheduler ",
+            ", heap ",
+            ", frames ",
+            ", console ",
             "statedump: heap ",
             "flight: the last",
             "statedump: NMI part done",

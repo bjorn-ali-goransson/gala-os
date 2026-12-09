@@ -329,3 +329,9 @@ pub fn try_frame_stats() -> Option<(u64, u64, u64)> {
     let guard = FRAMES.try_lock_untracked()?;
     guard.as_ref().map(|a| (a.free_frames(), a.total_frames(), a.low_free_frames()))
 }
+
+/// The CPU holding the frame allocator's lock, for a dump that could not
+/// take it.
+pub fn frame_lock_owner() -> Option<u32> {
+    FRAMES.owner_cpu()
+}
