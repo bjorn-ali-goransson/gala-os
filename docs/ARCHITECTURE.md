@@ -600,7 +600,7 @@ the desktop are the same code.
   (`sched::INDEX_BITS`).
 
 Limits: no disk (programs come in the bundle), no network; programs are
-slow to paint (File Explorer about 2.3 s to its first idle with the
+slow to paint (File Explorer about 1.9 s to its first idle with the
 translator, 12 s interpreted: ROADMAP WA milestone 6); a
 console program started from the start menu (the Hello window tile)
 starts beside its console host, and while the host is slow its console
@@ -700,6 +700,40 @@ oracle). No other translator was read; nothing is borrowed.
   interpreter keeps the double products and quotients, the packed
   doubles' arithmetic, SQRT, RCP/RSQRT, the horizontal forms and the
   other conversions.
+- **LOCKed instructions** (`Tr::locked`, `rmw_load`): a LOCKed
+  read-modify-write, and XCHG with memory, is a loop: the operand
+  loaded with an atomic load, the new value computed by the
+  instruction's ordinary code, stored with `i64.atomic.rmw*.cmpxchg`,
+  round again if another thread changed it meanwhile (the flags record
+  is set after the loop, so ADC's carry-in is the same each time
+  round); CMPXCHG is one `cmpxchg`. Translated: LOCK
+  ADD/OR/ADC/SBB/AND/SUB/XOR, INC/DEC, NOT/NEG, BTS/BTR/BTC, XADD,
+  CMPXCHG, XCHG (and CMPXCHG, XADD without LOCK). A WebAssembly atomic
+  access traps unless aligned, so a misaligned operand leaves by INTERP
+  for the interpreter's striped lock, as does CMPXCHG8B/16B; LOCK where
+  x86 raises #UD is the interpreter's. WebAssembly's atomics are
+  sequentially consistent: each is the full barrier a LOCKed
+  instruction is; MFENCE is `atomic.fence`.
+- **Memory ordering** (`Options::ordered`, `x64wasm_order=`): x86
+  programs assume total store order; WebAssembly's plain accesses have
+  none of their own between Workers, so they are ordered as the host's
+  processor orders them. On an x86-64 host that is TSO, and translated
+  code uses plain loads and stores. On another host the code orders
+  itself: every naturally aligned access of 1-8 bytes is an atomic one
+  (sequentially consistent, stronger than TSO: V8's LDAR/STLR on
+  ARM64), as the interpreter's always are; a 16-byte one (no 16-byte
+  atomic) has an `atomic.fence` after a load and before a store; a
+  misaligned one stays plain (unordered, as the interpreter's byte-wise
+  ones). The page chooses at boot (wasm/js/gala.mjs `hostArch`, logged
+  as `web: page: the host is ...`): plain only where it knows the host
+  is x86-64 (Node's `process.arch`, Chromium's
+  `userAgentData.architecture`, Firefox's user agent on Linux), atomic
+  everywhere else, Safari's ARM Macs (whose user agent says Intel) and
+  any host it cannot tell included; the kernel's own default is atomic.
+  Cost, measured on an x86-64 host (where an atomic store is an XCHG):
+  File Explorer's start unchanged within the noise (idle at 2.6-2.8 s
+  either way), a loop of nothing but loads and stores twice as slow;
+  on ARM64 not measured yet (open question 1).
 - **Exits** (`run`'s result, `ctx.rip` where to go on): NEXT (a rip
   the module has no block for: a branch out of it, any indirect branch,
   RET), INTERP (the instruction at rip is the interpreter's: not
@@ -806,18 +840,22 @@ interpreted`. wasm-test fails a run with any of these
 
 Tests: `kernel/x64wasm`'s own (`cargo test -p x64wasm --release`, Node
 on the PATH or `X64WASM_NODE`; run by `wasm-test` without a filter):
-4,756 instruction forms translated and run in Node from 40 edge-case
-states each (XMM lanes at the edges of every width, singles and
-doubles at the edges of the formats, aligned and misaligned 16-byte
-operands, MXCSR as LDMXCSR may set it), bit-exact against x64emu
-(registers, flags, XMM, MXCSR, memory), the 187 it
-leaves to the interpreter checked refused; random programs (SSE forms
-among them) over read-only and
-missing pages; loops (chaining, re-entry, budgets, the stop word and
-the generation); code on missing pages; the `status` and `mulhu`
-helpers; every module through `WebAssembly.validate`. The wasm
-scenarios run translated; `wasm_diff_<program>` (`WASM_DIFF_TWINS`)
-with `x64wasm=diff`, `wasm_interp_<program>` (`WASM_INTERP_TWINS`, the
+5,388 instruction forms translated (every other one with
+`Options::ordered`) and run in Node from 40 edge-case states each (XMM
+lanes at the edges of every width, singles and doubles at the edges of
+the formats, aligned and misaligned operands, MXCSR as LDMXCSR may set
+it), bit-exact against x64emu (registers, flags, XMM, MXCSR, memory),
+the 199 it leaves to the interpreter checked refused; random programs
+(SSE forms among them) over read-only and missing pages; loops
+(chaining, re-entry, budgets, the stop word and the generation); LOCKed
+instructions' atomicity (four Workers run one loop at once, run.mjs's R
+record and race-worker.mjs, each iteration adding one to a counter
+through LOCK ADD/INC/DEC/SUB/ADC, XADD, a CMPXCHG loop, or an XCHG or
+BTS/BTR spinlock round a plain increment, plain and ordered: the counter
+ends exact); code on missing pages; the `status` and `mulhu` helpers;
+every module through `WebAssembly.validate`. The wasm scenarios run
+translated; `wasm_diff_<program>` (`WASM_DIFF_TWINS`) with
+`x64wasm=diff`, `wasm_interp_<program>` (`WASM_INTERP_TWINS`, the
 translator's own test programs) with `x64wasm=off`; `wasm-test
 --x64wasm=<mode>` runs every scenario in a mode.
 
@@ -825,11 +863,11 @@ Limits:
 - Not translated yet: SSE floating point off its fast path (another
   rounding mode, an unmasked PE, NaN, denormal or infinite sources, a
   tiny or overflowing result) and the forms `translate::fp` leaves,
-  PSADBW, MMX, LOCKed instructions, string instructions, RCL/RCR,
-  16-bit stack forms, SYSCALL; each runs in the interpreter, the module
-  leaving and coming back. File Explorer's start runs 86 % translated,
-  most of the rest REP MOVSB (the interpreter counts each byte an
-  instruction) and LOCK CMPXCHG.
+  PSADBW, MMX, a LOCKed access that is misaligned, CMPXCHG8B/16B,
+  string instructions, RCL/RCR, 16-bit stack forms, SYSCALL; each runs
+  in the interpreter, the module leaving and coming back. File
+  Explorer's start runs 86 % translated, most of the rest REP MOVSB
+  (the interpreter counts each byte an instruction).
 - Compiling is synchronous, in the thread's Worker: a new module pauses
   its thread for 0.2-2 ms (more on a loaded machine). Code that assumes
   it is not paused longer than a clock tick (1 ms here) sees it.
@@ -839,19 +877,18 @@ Limits:
   thread-local storage, which is never freed (as its stack).
 - Each Worker compiles its own copy of a module it runs; the function
   table never shrinks (slots of dropped modules are reused).
-- Translated code's plain accesses are not ordered between Workers on a
-  weakly-ordered host (open question 1).
+- With `x64wasm_order=atomic`, a misaligned access is not ordered (as
+  the interpreter's); with `plain`, ordering is the host's: x86's only
+  on an x86-64 host, which is why the page chooses it only there.
 
 Open questions:
-1. Memory ordering on ARM hosts: x86 programs assume TSO; plain wasm
-   accesses are unordered between Workers on Apple silicon or an ARM
-   Chromebook (the interpreter's are atomics). Atomics for stores, or a
-   per-process mode once the process has a second thread (aligned
-   accesses atomic, a named limit for unaligned ones); measure on V8,
-   SpiderMonkey and JavaScriptCore.
-2. LOCKed instructions as `i64.atomic.rmw*` when aligned (they return the
-   old value the flags need), unaligned ones left to the interpreter's
-   striped-lock compare-exchange.
+1. Memory ordering's cost on an ARM host (`x64wasm_order=atomic`):
+   measured only on x86-64 so far; on Apple silicon and an ARM
+   Chromebook, in V8, SpiderMonkey and JavaScriptCore. If it is high, a
+   per-process mode: plain accesses until the process has a second
+   thread.
+2. A misaligned LOCKed access (and CMPXCHG8B/16B) is the interpreter's;
+   none is in a measured start.
 3. Compiling off the thread: a compile Worker and a swap-in (the
    thread's Worker never returns to its event loop, so the module has
    to come back through something it polls), and sharing compiled

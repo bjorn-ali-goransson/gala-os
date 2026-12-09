@@ -321,6 +321,10 @@ pub fn boot() -> ! {
     // WebAssembly (the default), interpreted alone, or translated and
     // compared block by block with the interpreter (jit.rs).
     jit::set_mode(cmdline.value("x64wasm"));
+    // `x64wasm_order=<plain|atomic>`: translated code's memory accesses
+    // as plain ones (the host's ordering) or atomic ones (x86's ordering
+    // on any host; jit.rs).
+    jit::set_order(cmdline.value("x64wasm_order"));
     if let Err(e) = memory::init() {
         panic!("web: memory: {e}");
     }

@@ -24,7 +24,7 @@
 import { Worker } from 'node:worker_threads';
 import { readFileSync, writeFileSync, writeSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { Gala, CONTROL, toPPM } from './gala.mjs';
+import { Gala, CONTROL, hostArch, toPPM } from './gala.mjs';
 
 const argv = process.argv.slice(2);
 const bundleArg = argv.find((a) => a.startsWith('--bundle='));
@@ -62,7 +62,7 @@ const gala = new Gala({
   },
 });
 log(`web: page: Node ${process.version}, memory ${gala.memory.buffer.byteLength >> 20} MiB at start, ${gala.cpus} CPUs${bundle ? `, a bundle of ${bundle.byteLength} bytes` : ''}\n`);
-gala.start();
+gala.start(await hostArch());
 
 const reply = (line) => writeSync(1, `${line}\n`);
 // The reply to command `n`, after the log's line that the log is whole up

@@ -10,7 +10,7 @@
 // `window.gala = { gala, stats }` for the console and the checks
 // (browser-check.mjs reads it).
 
-import { Gala, CONTROL, toRGBA } from './gala.mjs';
+import { Gala, CONTROL, hostArch, toRGBA } from './gala.mjs';
 
 export { CONTROL };
 
@@ -91,7 +91,7 @@ export function mount({ canvas, bytes, bundle, cmdline, log, onFrame, onLive, on
     onTrap: (m) => onTrap?.(`thread ${m.id} (${m.name}) trapped: the kernel stopped (see the log)`),
   });
   globalThis.gala = { gala, stats };
-  gala.start();
+  hostArch().then((host) => gala.start(host));
 
   // The frame: copied when the kernel flushed (its flush count moved).
   let shown = { generation: -1, flushes: -1 };

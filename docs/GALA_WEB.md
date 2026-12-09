@@ -37,7 +37,10 @@ Needs Node 22 or later (`XTASK_NODE` names another binary) and, for
 `presenter=test`); `wallpaper=`, `presenter=` and the kernel's other
 options apply as at a kernel's boot where the platform has them;
 `x64wasm=off|on|diff` is the web's own (the translator; `on` by
-default).
+default), and so is `x64wasm_order=plain|atomic` (translated code's
+memory accesses: the page adds `plain` on a host it knows is x86-64,
+`atomic` elsewhere, and logs `web: page: the host is ...`; ARCHITECTURE
+"The translator to WebAssembly", memory ordering).
 
 The build is xtask's alone (`wasm::build`): `cargo build -p gala_wasm
 --target wasm32-unknown-unknown --profile wasm
@@ -286,7 +289,7 @@ desktop through `desktop::inject` and bumps `read`.
   after the start`), which is the time to a window. Measured on 4
   processors (Node; Chromium about the same), translated (`x64wasm=off`
   in brackets): the console host's first paint 2.1 s (8.8 s), File
-  Explorer 2.3 s (12 s; in Chromium 11.5 s interpreted from the tile's
+  Explorer 1.9 s (12 s; in Chromium 11.5 s interpreted from the tile's
   click), Task Manager's client area about
   22 s interpreted (its frame at once; it repaints every second and
   never goes idle).

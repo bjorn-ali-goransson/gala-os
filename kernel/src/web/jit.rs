@@ -73,6 +73,30 @@ pub fn set_mode(text: Option<&str>) {
     crate::info!("x64wasm: {name}{given}");
 }
 
+/// Translated code's memory accesses ordered by the code itself
+/// (`Options::ordered`: x86's ordering on a weakly-ordered host), from
+/// `x64wasm_order=<plain|atomic>`.
+static ORDERED: AtomicU8 = AtomicU8::new(0);
+
+/// `x64wasm_order=<plain|atomic>` from the command line (`None`: the
+/// default, plain); logged either way.
+pub fn set_order(text: Option<&str>) {
+    let ordered = match text {
+        Some("atomic") => true,
+        Some("plain") | None => false,
+        Some(other) => {
+            crate::warn!("x64wasm: unknown order {other:?} (plain, atomic); plain");
+            false
+        }
+    };
+    ORDERED.store(u8::from(ordered), Ordering::Relaxed);
+    crate::info!(
+        "x64wasm: memory accesses {}{}",
+        if ordered { "atomic (ordered by the code)" } else { "plain (ordered by the host)" },
+        if text.is_some() { "" } else { " (the default)" }
+    );
+}
+
 fn enabled() -> bool {
     MODE.load(Ordering::Relaxed) != OFF
 }
@@ -97,7 +121,11 @@ const MAX_BYTES: usize = 32 << 20;
 const MAX_INSNS: u32 = 64;
 
 fn options() -> Options {
-    Options { max_insns: MAX_INSNS, ..Options::default() }
+    Options {
+        max_insns: MAX_INSNS,
+        ordered: ORDERED.load(Ordering::Relaxed) != 0,
+        ..Options::default()
+    }
 }
 
 /// Module ids: global, never reused (a Worker's table maps them to its

@@ -6627,11 +6627,11 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
      console before the program runs. The fix: start the program once
      its console window is up (its host's `GalaConsoleHost` and first
      window), checked by `wasm_launch` with the Hello window's pixels.
-   - Speed (milestone 6's): File Explorer is idle after about 2.3 s
+   - Speed (milestone 6's): File Explorer is idle after about 1.9 s
      with the translator (12 s interpreted; 86 % of its start
-     translated, most of the rest REP MOVSB and LOCK CMPXCHG), the
-     console host's first paint after 2 s (8.8 s); Task Manager's
-     one-second refresh is the next to measure.
+     translated, most of the rest REP MOVSB), the console host's first
+     paint after 2 s (8.8 s); Task Manager's one-second refresh is the
+     next to measure.
    - Not yet: Linux programs through the interpreter. Not cheap now:
      the interpreter's part is there (a thread's SYSCALL goes to its
      personality's dispatcher, `lx::dispatch` for Linux), but neither
@@ -6685,8 +6685,15 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
          2.3 s (84 % to 86 % translated, none of its floating point
          left interpreted), `wasm_launch` 8.6 s to 5.4 s, fpu_test
          unchanged (0.4-0.6 s: x87).
-      3. LOCKed instructions as wasm atomics, and TSO on
-         weakly-ordered hosts.
+      3. Done: LOCKed instructions as wasm atomics (a compare-and-exchange
+         loop; misaligned ones interpreted), and the memory-ordering
+         policy: plain accesses on a host the page knows is x86-64,
+         atomic ones (aligned) elsewhere (`x64wasm_order=`). File
+         Explorer's idle 2.3 s to 1.9 s (LOCK CMPXCHG no longer
+         interpreted); atomic accesses cost nothing measurable on its
+         start on an x86-64 host, twice the time on a loop of loads and
+         stores. Next: their cost on an ARM host (ARCHITECTURE's open
+         question 1).
       4. REP MOVS/STOS, fault-exact, in chunks.
       5. Compiling off the thread (a compile pause is 0.2-2 ms, beyond
          a 1 ms clock tick).

@@ -11,7 +11,7 @@
 //! interpreter raises #GP) before any register changes, so every exit
 //! leaves the state before the instruction.
 
-use super::{Flow, H, T, T0, Tr, Unsup, V0, V1, V2, VA, XMM0};
+use super::{Flow, H, T, T0, T2, Tr, Unsup, V0, V1, V2, VA, XMM0};
 use crate::translate::Code;
 use x64emu::decode::{self, Insn};
 
@@ -101,6 +101,11 @@ impl<C: Code> Tr<'_, C> {
             self.probe(16, false, H);
             self.f.local_get(H);
             self.f.v128_load(0);
+            if self.opts.ordered {
+                // No 16-byte atomic: a fence after the load orders it
+                // before what follows (`Options::ordered`).
+                self.f.atomic_fence();
+            }
         } else {
             let r = self.xmm(i.rm());
             self.f.local_get(r);
@@ -115,11 +120,17 @@ impl<C: Code> Tr<'_, C> {
         if i.mem.is_some() {
             self.ea(i, true);
             self.probe(size, false, H);
-            self.f.local_get(H);
-            if size == 4 {
-                self.f.v128_load32_zero(0);
+            if self.opts.ordered {
+                self.f.v128_const(0);
+                self.load_at(H, size);
+                self.f.simd_lane(I64X2_REPLACE_LANE, 0);
             } else {
-                self.f.v128_load64_zero(0);
+                self.f.local_get(H);
+                if size == 4 {
+                    self.f.v128_load32_zero(0);
+                } else {
+                    self.f.v128_load64_zero(0);
+                }
             }
         } else {
             let r = self.xmm(i.rm());
@@ -139,6 +150,10 @@ impl<C: Code> Tr<'_, C> {
                 self.check_aligned16();
             }
             self.probe(16, true, H);
+            if self.opts.ordered {
+                // A fence before the store orders what came before it.
+                self.f.atomic_fence();
+            }
             self.f.local_get(H);
             self.f.local_get(val);
             self.f.v128_store(0);
@@ -219,10 +234,10 @@ impl<C: Code> Tr<'_, C> {
                 if mem {
                     self.ea(i, true);
                     self.probe(size, true, H);
-                    self.f.local_get(H);
                     self.f.local_get(d);
                     self.f.simd_lane(I64X2_EXTRACT_LANE, 0);
-                    self.f.i64_store_n(size, 0);
+                    self.f.local_set(T2);
+                    self.store_at(H, size, T2);
                 } else {
                     let r = self.xmm(i.rm());
                     let n = usize::from(size);
@@ -262,10 +277,10 @@ impl<C: Code> Tr<'_, C> {
             (0x13 | 0x17, Col::None | Col::P66) if mem => {
                 self.ea(i, true);
                 self.probe(8, true, H);
-                self.f.local_get(H);
                 self.f.local_get(d);
                 self.f.simd_lane(I64X2_EXTRACT_LANE, u8::from(i.op == 0x17));
-                self.f.i64_store(0);
+                self.f.local_set(T2);
+                self.store_at(H, 8, T2);
             }
             // MOVSLDUP, MOVSHDUP: the even or odd singles, each twice.
             (0x12 | 0x16, Col::F3) => {
@@ -452,10 +467,10 @@ impl<C: Code> Tr<'_, C> {
                 if mem {
                     self.ea(i, true);
                     self.probe(8, true, H);
-                    self.f.local_get(H);
                     self.f.local_get(d);
                     self.f.simd_lane(I64X2_EXTRACT_LANE, 0);
-                    self.f.i64_store(0);
+                    self.f.local_set(T2);
+                    self.store_at(H, 8, T2);
                 } else {
                     let r = self.xmm(i.rm());
                     self.f.local_get(d);

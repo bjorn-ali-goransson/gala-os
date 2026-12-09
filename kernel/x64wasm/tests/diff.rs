@@ -487,6 +487,23 @@ impl Batch {
         budget: i64,
         stop: u32,
     ) {
+        self.case_threads(name, module, m, cpu, guest, budget, stop, 1);
+    }
+
+    /// A case run by `threads` Workers at once (run.mjs's R record): its
+    /// outcome is thread 0's, with the pages as all of them left them.
+    #[allow(clippy::too_many_arguments)]
+    fn case_threads(
+        &mut self,
+        name: usize,
+        module: usize,
+        m: &translate::Module,
+        cpu: Cpu,
+        guest: &Guest,
+        budget: i64,
+        stop: u32,
+        threads: u32,
+    ) {
         let mut c = Ctx::default();
         c.load(&cpu);
         c.budget = budget;
@@ -508,9 +525,10 @@ impl Batch {
             }
             pages.push(format!("{va:x}:{}:{}:{id}", u8::from(p.read), u8::from(p.write)));
         }
+        let kind = if threads > 1 { format!("R {threads} C") } else { "C".into() };
         let _ = writeln!(
             self.input,
-            "C {module} {entry} {} {} {} {} {}",
+            "{kind} {module} {entry} {} {} {} {} {}",
             hex(&c.to_bytes()),
             blocks.join(","),
             pages.join(";"),
@@ -873,11 +891,12 @@ fn forms() -> Vec<Form> {
                     true,
                 );
             }
-            // LOCK: the interpreter's.
+            // LOCK before 66 (any order is the same instruction); LOCK
+            // CMP is #UD, the interpreter's.
             add(
                 format!("lock alu{op} m,r {size}"),
                 [vec![0xf0], enc(p66, w, false, &[op * 8 + odd], 2, Rm::Mem(M::Rsi), &[])].concat(),
-                false,
+                op != 7,
             );
         }
     }
@@ -1038,7 +1057,7 @@ fn forms() -> Vec<Form> {
         add(
             format!("xchg {size} m,r"),
             enc(p66, w, false, &[0x86 + odd], 2, Rm::Mem(M::Rsi), &[]),
-            false,
+            true,
         );
         // MOVSX/MOVZX (destinations of 16, 32, 64 bits).
         if size != 1 {
@@ -1245,6 +1264,7 @@ fn forms() -> Vec<Form> {
     add("endbr64".into(), vec![0xf3, 0x0f, 0x1e, 0xfa], true);
     add("mov ah, imm; mov bh, ah".into(), vec![0xb4, 0x80, 0x88, 0xe7], true);
     sse_forms(&mut add);
+    lock_forms(&mut add);
     // What stays the interpreter's.
     add("int3".into(), vec![0xcc], false);
     add("syscall".into(), vec![0x0f, 0x05], false);
@@ -1252,6 +1272,130 @@ fn forms() -> Vec<Form> {
     add("cpuid".into(), vec![0x0f, 0xa2], false);
     add("ud2".into(), vec![0x0f, 0x0b], false);
     v
+}
+
+/// LOCKed read-modify-writes (atomic in translated code: a misaligned
+/// operand leaves for the interpreter, so every memory form runs both
+/// aligned and not, `state`'s rsi), XCHG with memory (always locked),
+/// CMPXCHG and XADD with and without LOCK, and the LOCK forms that are
+/// #UD (the interpreter's).
+#[allow(clippy::too_many_lines)]
+fn lock_forms(add: &mut impl FnMut(String, Vec<u8>, bool)) {
+    for (p66, w, size) in SIZES {
+        let odd = u8::from(size != 1);
+        let lock: Vec<u8> = if p66 { vec![0x66, 0xf0] } else { vec![0xf0] };
+        let none: Vec<u8> = if p66 { vec![0x66] } else { vec![] };
+        for (k, m) in [M::Rsi, M::Sib, M::RipRel, M::Fs].into_iter().enumerate() {
+            let at = Rm::Mem(m);
+            for op in 0..8u8 {
+                add(
+                    format!("lock alu{op} m{k},r {size}"),
+                    enc_p(&lock, w, false, &[op * 8 + odd], 3, at, &[]),
+                    op != 7,
+                );
+                let opc = if size == 1 { 0x80 } else { 0x83 };
+                add(
+                    format!("lock alu{op} m{k},imm8 {size}"),
+                    enc_p(&lock, w, false, &[opc], op, at, &[0x81]),
+                    op != 7,
+                );
+            }
+            for ext in [2u8, 3] {
+                add(
+                    format!("lock not/neg /{ext} m{k} {size}"),
+                    enc_p(&lock, w, false, &[0xf6 + odd], ext, at, &[]),
+                    true,
+                );
+            }
+            for ext in [0u8, 1] {
+                add(
+                    format!("lock inc/dec /{ext} m{k} {size}"),
+                    enc_p(&lock, w, false, &[0xfe + odd], ext, at, &[]),
+                    true,
+                );
+            }
+            for (name, pfx) in [("", &none), ("lock ", &lock)] {
+                add(
+                    format!("{name}xchg m{k},r {size}"),
+                    enc_p(pfx, w, false, &[0x86 + odd], 3, at, &[]),
+                    true,
+                );
+                add(
+                    format!("{name}xadd m{k},r {size}"),
+                    enc_p(pfx, w, false, &[0x0f, 0xc0 + odd], 3, at, &[]),
+                    true,
+                );
+                add(
+                    format!("{name}cmpxchg m{k},r {size}"),
+                    enc_p(pfx, w, false, &[0x0f, 0xb0 + odd], 3, at, &[]),
+                    true,
+                );
+                // The accumulator loaded from the operand first: the
+                // exchange made.
+                add(
+                    format!("{name}cmpxchg m{k},r {size} equal"),
+                    [
+                        enc(p66, w, false, &[0x8a + odd], 0, at, &[]),
+                        enc_p(pfx, w, false, &[0x0f, 0xb0 + odd], 3, at, &[]),
+                    ]
+                    .concat(),
+                    true,
+                );
+                if size != 1 {
+                    for op in [0xabu8, 0xb3, 0xbb] {
+                        add(
+                            format!("{name}bt {op:#x} m{k},r {size}"),
+                            enc_p(pfx, w, false, &[0x0f, op], 1, at, &[]),
+                            true,
+                        );
+                    }
+                    for ext in 5..8u8 {
+                        add(
+                            format!("{name}bt imm/{ext} m{k} {size}"),
+                            enc_p(pfx, w, false, &[0x0f, 0xba], ext, at, &[0x25]),
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+        // CMPXCHG and XADD between registers (no LOCK: with it, #UD).
+        for (reg, rm) in reg_pairs(size) {
+            add(
+                format!("cmpxchg {size} r{rm},r{reg}"),
+                enc(p66, w, false, &[0x0f, 0xb0 + odd], reg, Rm::Reg(rm), &[]),
+                true,
+            );
+            add(
+                format!("xadd {size} r{rm},r{reg}"),
+                enc(p66, w, false, &[0x0f, 0xc0 + odd], reg, Rm::Reg(rm), &[]),
+                true,
+            );
+        }
+        add(
+            format!("cmpxchg {size} r0,r3 equal"),
+            [
+                enc(p66, w, false, &[0x8a + odd], 0, Rm::Reg(1), &[]),
+                enc(p66, w, false, &[0x0f, 0xb0 + odd], 3, Rm::Reg(1), &[]),
+            ]
+            .concat(),
+            true,
+        );
+        add(
+            format!("lock add r,r {size} (#UD)"),
+            enc_p(&lock, w, false, &[odd], 3, Rm::Reg(1), &[]),
+            false,
+        );
+        add(
+            format!("lock cmpxchg r,r {size} (#UD)"),
+            enc_p(&lock, w, false, &[0x0f, 0xb0 + odd], 3, Rm::Reg(1), &[]),
+            false,
+        );
+    }
+    add("lock mov (#UD)".into(), vec![0xf0, 0x89, 0x5e, 0x10], false);
+    add("lock bt m,r (#UD)".into(), vec![0xf0, 0x0f, 0xa3, 0x4e, 0x10], false);
+    add("lock cmpxchg8b".into(), vec![0xf0, 0x0f, 0xc7, 0x4e, 0x10], false);
+    add("lock cmpxchg16b".into(), vec![0xf0, 0x48, 0x0f, 0xc7, 0x4e, 0x10], false);
 }
 
 /// The SSE/SSE2 forms (`translate::sse`): every mandatory-prefix
@@ -1563,7 +1707,9 @@ fn forms_match_the_interpreter() {
         let mut code = form.bytes.clone();
         code.push(0xcc);
         guest.poke(CODE, &code);
-        let m = match translate::translate(&mut guest, CODE, opts()) {
+        // Every other form with `Options::ordered`'s atomic accesses.
+        let o = Options { ordered: k % 2 == 1, ..opts() };
+        let m = match translate::translate(&mut guest, CODE, o) {
             Ok(m) => m,
             Err(Refused::Interpret(_)) => {
                 if form.translated {
@@ -1600,6 +1746,11 @@ fn forms_match_the_interpreter() {
         for _ in 0..states {
             let mut cpu = state(&mut rng);
             if float {
+                // rsi on a 16-byte value of the data three times in four
+                // (`state`: half), so a memory operand is one of its lanes.
+                if rng.below(2) == 0 {
+                    cpu.gpr[6] &= !0xf;
+                }
                 for x in cpu.xmm.iter_mut() {
                     if rng.below(4) != 0 {
                         *x = float_value(&mut rng);
@@ -1779,6 +1930,7 @@ fn random_programs() {
         let o = Options {
             max_insns: 1 + rng.below(64) as u32,
             max_blocks: 1 + rng.below(64) as u32,
+            ordered: rng.below(2) == 0,
             ..opts()
         };
         let m = match translate::translate(&mut guest, CODE, o) {
@@ -1904,6 +2056,116 @@ fn loops() {
 /// fetched instead of keeping a block that only sends it to the
 /// interpreter. An instruction cut off by such a page ends the block the
 /// same way, and a region entered at it is refused (len 0).
+/// LOCKed instructions are atomic in translated code: four Workers run
+/// the same loop at once (run.mjs's R record, on the host's cores), each
+/// iteration adding one to a counter through the instruction under test
+/// or through a lock it implements (XCHG, BTS/BTR around a plain
+/// increment), and the counter ends exact. A lost update is a
+/// read-modify-write that was not atomic.
+#[test]
+fn locked_operations_are_atomic() {
+    const THREADS: u32 = 4;
+    const N: u64 = 20_000;
+    let counter = DATA + 0x100;
+    // (name, loop body, the counter's offset from rsi, its size, what an
+    // iteration adds).
+    let programs: Vec<(&str, Vec<u8>, u64, u8, i64)> = vec![
+        ("lock add qword [rsi], 1", vec![0xf0, 0x48, 0x83, 0x06, 0x01], 0, 8, 1),
+        ("lock inc dword [rsi]", vec![0xf0, 0xff, 0x06], 0, 4, 1),
+        ("lock dec qword [rsi]", vec![0xf0, 0x48, 0xff, 0x0e], 0, 8, -1),
+        ("lock sub word [rsi], -1", vec![0x66, 0xf0, 0x83, 0x2e, 0xff], 0, 2, 1),
+        ("stc; lock adc qword [rsi], 0", vec![0xf9, 0xf0, 0x48, 0x83, 0x16, 0x00], 0, 8, 1),
+        ("lock add byte [rsi], 1", vec![0xf0, 0x80, 0x06, 0x01], 0, 1, 1),
+        (
+            "mov edx, 1; lock xadd dword [rsi], edx",
+            vec![0xba, 0x01, 0, 0, 0, 0xf0, 0x0f, 0xc1, 0x16],
+            0,
+            4,
+            1,
+        ),
+        (
+            // retry: mov rax, [rsi]; lea rdx, [rax + 1];
+            // lock cmpxchg [rsi], rdx; jnz retry
+            "a lock cmpxchg loop",
+            vec![
+                0x48, 0x8b, 0x06, 0x48, 0x8d, 0x50, 0x01, 0xf0, 0x48, 0x0f, 0xb1, 0x16, 0x75, 0xf2,
+            ],
+            0,
+            8,
+            1,
+        ),
+        (
+            // spin: mov eax, 1; xchg [rsi], eax; test eax, eax; jnz spin;
+            // inc qword [rsi + 8]; mov dword [rsi], 0
+            "an xchg spinlock",
+            vec![
+                0xb8, 0x01, 0, 0, 0, 0x87, 0x06, 0x85, 0xc0, 0x75, 0xf5, 0x48, 0xff, 0x46, 0x08,
+                0xc7, 0x06, 0, 0, 0, 0,
+            ],
+            8,
+            8,
+            1,
+        ),
+        (
+            // spin: lock bts dword [rsi], 0; jc spin; inc qword [rsi + 8];
+            // lock btr dword [rsi], 0
+            "a lock bts/btr spinlock",
+            vec![
+                0xf0, 0x0f, 0xba, 0x2e, 0x00, 0x72, 0xf9, 0x48, 0xff, 0x46, 0x08, 0xf0, 0x0f, 0xba,
+                0x36, 0x00,
+            ],
+            8,
+            8,
+            1,
+        ),
+    ];
+    // Each with plain accesses and with `Options::ordered`'s atomic ones.
+    let runs: Vec<_> = programs.iter().flat_map(|p| [(p, false), (p, true)]).collect();
+    let mut batch = Batch::default();
+    for (k, &((name, body, _, _, _), ordered)) in runs.iter().enumerate() {
+        // body; dec ecx; jnz body; int3
+        let back = -(body.len() as i64 + 4);
+        assert!(back >= -128, "{name}: a short jump");
+        let code = [body.clone(), vec![0xff, 0xc9, 0x75, back as u8, 0xcc]].concat();
+        let mut guest = layout(5000 + k as u32);
+        guest.poke(CODE, &code);
+        guest.poke(counter, &[0; 16]);
+        let m = translate::translate(&mut guest, CODE, Options { ordered, ..opts() })
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let mi = batch.module(&m.bytes);
+        let mut cpu = Cpu { rip: CODE, ..Cpu::default() };
+        cpu.gpr[1] = N;
+        cpu.gpr[6] = counter;
+        // A budget far above what a thread takes, spinning included
+        // (up to about 400,000 instructions measured): a lock left held by
+        // a lost update ends the case by BUDGET, not by spinning for ever.
+        batch.case_threads(k, mi, &m, cpu, &guest, 1 << 28, 0, THREADS);
+    }
+    let mut wrong = Vec::new();
+    for (o, &((name, body, at, size, per), ordered)) in batch.run("race").iter().zip(&runs) {
+        let name = format!("{name}{}", if ordered { " (ordered)" } else { "" });
+        let mut value = [0u8; 8];
+        for &(va, b) in &o.changed {
+            if let Some(i) = va.checked_sub(counter + at).filter(|&i| i < u64::from(*size)) {
+                value[i as usize] = b;
+            }
+        }
+        let value = u64::from_le_bytes(value);
+        let want = (i64::from(THREADS) * N as i64 * per) as u64 & mask(*size);
+        let end = CODE + body.len() as u64 + 4;
+        if o.exit != exit::INTERP || o.ctx.rip != end || o.ctx.gpr[1] != 0 {
+            wrong.push(format!(
+                "{name}: thread 0 left by exit {} at {:#x} with rcx {:#x} (want INTERP at the \
+                 int3, {end:#x}, rcx 0)",
+                o.exit, o.ctx.rip, o.ctx.gpr[1]
+            ));
+        } else if value != want {
+            wrong.push(format!("{name}: the counter is {value:#x}, {want:#x} expected"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn code_on_missing_pages() {
     let one_page = |code_at: u64, code: &[u8]| {

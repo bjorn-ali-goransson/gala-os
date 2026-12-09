@@ -200,6 +200,33 @@ export function memoryLimits(bytes) {
   throw new Error('the module imports no memory');
 }
 
+// The host's CPU as far as the page can tell, for the order of
+// translated code's memory accesses (`x64wasm_order=`, ARCHITECTURE "The
+// translator to WebAssembly", memory ordering): 'x86-64' or 'arm' where
+// it is known, else 'unknown'. Node: process.arch. Chromium:
+// navigator.userAgentData's architecture (its user agent string says
+// x64 on an ARM Windows too). Firefox on Linux: the user agent's. Else
+// unknown (Safari's says Intel on Apple's ARM Macs).
+export async function hostArch() {
+  const arch = globalThis.process?.arch;
+  if (arch) return arch === 'x64' ? 'x86-64' : arch.startsWith('arm') ? 'arm' : 'unknown';
+  const uad = globalThis.navigator?.userAgentData;
+  if (uad?.getHighEntropyValues) {
+    try {
+      const v = await uad.getHighEntropyValues(['architecture', 'bitness']);
+      if (v.architecture === 'x86' && v.bitness === '64') return 'x86-64';
+      if (v.architecture === 'arm') return 'arm';
+    } catch {
+      // Not given: unknown.
+    }
+    return 'unknown';
+  }
+  const ua = globalThis.navigator?.userAgent ?? '';
+  const linux = /\bLinux (x86_64|aarch64)\b/.exec(ua);
+  if (linux && /\bFirefox\//.test(ua)) return linux[1] === 'x86_64' ? 'x86-64' : 'arm';
+  return 'unknown';
+}
+
 export class Gala {
   // bytes: the module's; cmdline: the boot's command line; bundle: the
   // files `run=` runs and loads (a Uint8Array, kernel/src/web/bundle.rs),
@@ -255,8 +282,16 @@ export class Gala {
     return Atomics.load(this.words(), (this.block >>> 2) + i) >>> 0;
   }
 
-  // Starts the kernel: the boot Worker runs gala_boot.
-  start() {
+  // Starts the kernel: the boot Worker runs gala_boot. host: hostArch()'s
+  // answer. Translated code's accesses are plain (the host's ordering)
+  // only on an x86-64 host, whose ordering is x86's; atomic elsewhere,
+  // the unknown included, unless the command line says.
+  start(host = 'unknown') {
+    if (!/(^|\s)x64wasm_order=/.test(this.cmdline)) {
+      const order = host === 'x86-64' ? 'plain' : 'atomic';
+      this.cmdline = `${this.cmdline} x64wasm_order=${order}`.trim();
+      this.log(`web: page: the host is ${host}: x64wasm_order=${order}\n`);
+    }
     this.started = performance.now();
     this.spawn({ id: 0, boot: true, name: 'boot' });
     this.refill();

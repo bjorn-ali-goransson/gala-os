@@ -58,11 +58,23 @@ pub struct Options {
     /// The imported memory's declared maximum (64 KiB pages): at least
     /// the kernel's memory's maximum.
     pub memory_max_pages: u32,
+    /// x86's ordering made by the code itself (a weakly-ordered host:
+    /// ARCHITECTURE "The translator to WebAssembly", memory ordering): a
+    /// naturally aligned access of 1, 2, 4 or 8 bytes is a WebAssembly
+    /// atomic one (sequentially consistent), as the interpreter's are;
+    /// else every access is a plain one, ordered by the host.
+    pub ordered: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { max_blocks: 64, max_insns: 64, span_pages: 1, memory_max_pages: 65536 }
+        Options {
+            max_blocks: 64,
+            max_insns: 64,
+            span_pages: 1,
+            memory_max_pages: 65536,
+            ordered: false,
+        }
     }
 }
 
@@ -138,6 +150,9 @@ const T2: u32 = 26;
 const T3: u32 = 27;
 const T4: u32 = 28;
 const T5: u32 = 29;
+/// A LOCKed read-modify-write's value as loaded: what its
+/// compare-and-exchange expects (`rmw_load`).
+const LK: u32 = 30;
 const VA: u32 = 32;
 const FOP: u32 = 33;
 const FSIZE: u32 = 34;
@@ -237,6 +252,11 @@ struct Tr<'a, C: Code> {
     known: Known,
     /// The XMM registers the module's code reads or writes (bit r).
     xmm_used: u16,
+    /// The instruction is atomic: LOCKed, or XCHG with memory.
+    locked: bool,
+    /// The compare-and-exchange loop `rmw_load` opened for it, which
+    /// `write_rm` closes.
+    lock_loop: Option<Label>,
 }
 
 mod fp;
@@ -258,6 +278,8 @@ pub fn translate<C: Code>(code: &mut C, entry: u64, opts: Options) -> Result<Mod
         k: 0,
         known: Known::Unknown,
         xmm_used: 0,
+        locked: false,
+        lock_loop: None,
     };
     tr.blocks.try_reserve(1).map_err(|_| Refused::Oom)?;
     tr.blocks.extend([BlockInfo { rip: entry, insns: 0, guest_len: 0, stop: None }]);
@@ -653,17 +675,55 @@ impl<C: Code> Tr<'_, C> {
         f.local_set(host);
     }
 
-    /// Pushes the `size` bytes at `host` (zero-extended).
+    /// Pushes the `size` bytes at `host` (zero-extended): an atomic load
+    /// where `Options::ordered` asks for one and they are aligned.
     fn load_at(&mut self, host: u32, size: u8) {
-        self.f.local_get(host);
-        self.f.i64_load_n(size, 0);
+        let f = &mut self.f;
+        if !self.opts.ordered {
+            f.local_get(host);
+            f.i64_load_n(size, 0);
+        } else if size == 1 {
+            f.local_get(host);
+            f.i64_atomic_load_n(1, 0);
+        } else {
+            f.local_get(host);
+            f.i32_const(i32::from(size) - 1);
+            f.i32_and();
+            f.if_val(Val::I64);
+            f.local_get(host);
+            f.i64_load_n(size, 0);
+            f.else_();
+            f.local_get(host);
+            f.i64_atomic_load_n(size, 0);
+            f.end();
+        }
     }
 
-    /// Stores `val`'s low `size` bytes at `host`.
+    /// Stores `val`'s low `size` bytes at `host` (as `load_at`).
     fn store_at(&mut self, host: u32, size: u8, val: u32) {
-        self.f.local_get(host);
-        self.f.local_get(val);
-        self.f.i64_store_n(size, 0);
+        let f = &mut self.f;
+        if !self.opts.ordered {
+            f.local_get(host);
+            f.local_get(val);
+            f.i64_store_n(size, 0);
+        } else if size == 1 {
+            f.local_get(host);
+            f.local_get(val);
+            f.i64_atomic_store_n(1, 0);
+        } else {
+            f.local_get(host);
+            f.i32_const(i32::from(size) - 1);
+            f.i32_and();
+            f.if_();
+            f.local_get(host);
+            f.local_get(val);
+            f.i64_store_n(size, 0);
+            f.else_();
+            f.local_get(host);
+            f.local_get(val);
+            f.i64_atomic_store_n(size, 0);
+            f.end();
+        }
     }
 
     // ---- registers -----------------------------------------------------------------
@@ -747,16 +807,59 @@ impl<C: Code> Tr<'_, C> {
         if i.mem.is_some() {
             self.ea(i, true);
             self.probe(size, true, H);
-            self.load_at(H, size);
+            self.rmw_load(size);
         } else {
             self.get(i.rm(), size, i.rex != 0);
         }
         self.f.local_set(dst);
     }
 
+    /// Pushes the `size` bytes at H (probed for writing) for a
+    /// read-modify-write. An atomic one (`locked`) needs them aligned (a
+    /// WebAssembly atomic access traps otherwise; misaligned, or split
+    /// across pages, x86's lock is the interpreter's) and opens a loop
+    /// here: the value loaded atomically, kept in LK, the new one stored
+    /// by `write_rm` with a compare-and-exchange that goes round again
+    /// if another thread changed it meanwhile. Between the two only
+    /// locals change (the flags record is set after `write_rm`).
+    fn rmw_load(&mut self, size: u8) {
+        if !self.locked {
+            self.load_at(H, size);
+            return;
+        }
+        self.need_aligned(size);
+        let l = self.f.loop_();
+        self.lock_loop = Some(l);
+        self.f.local_get(H);
+        self.f.i64_atomic_load_n(size, 0);
+        self.f.local_tee(LK);
+    }
+
+    /// Leaves for the interpreter unless H is a multiple of `size`.
+    fn need_aligned(&mut self, size: u8) {
+        if size > 1 {
+            self.f.local_get(H);
+            self.f.i32_const(i32::from(size) - 1);
+            self.f.i32_and();
+            self.f.if_();
+            self.interp_here();
+            self.f.end();
+        }
+    }
+
     /// Writes `val` to r/m after `read_rm_for_write` (or `probe_rm_write`).
     fn write_rm(&mut self, i: &Insn, size: u8, val: u32) {
-        if i.mem.is_some() {
+        if let Some(l) = self.lock_loop.take() {
+            let f = &mut self.f;
+            f.local_get(H);
+            f.local_get(LK);
+            f.local_get(val);
+            f.i64_atomic_cmpxchg_n(size, 0);
+            f.local_get(LK);
+            f.i64_ne();
+            f.br_if(l);
+            f.end();
+        } else if i.mem.is_some() {
             self.store_at(H, size, val);
         } else {
             self.set(i.rm(), size, i.rex != 0, val);
@@ -1055,17 +1158,43 @@ impl<C: Code> Tr<'_, C> {
     // ---- the instructions --------------------------------------------------------
 
     fn insn(&mut self, i: &Insn) -> T {
-        if i.pfx & decode::LOCK != 0 {
-            // Atomic read-modify-writes are the interpreter's for now
-            // (ARCHITECTURE "The translator to WebAssembly", open
-            // questions: LOCKed instructions).
+        // XCHG with memory is atomic without LOCK.
+        self.locked = i.pfx & decode::LOCK != 0
+            || (i.map == Map::Primary && matches!(i.op, 0x86 | 0x87) && i.mem.is_some());
+        if i.pfx & decode::LOCK != 0 && !Self::lockable(i) {
+            // #UD: the interpreter's.
             return Err(Unsup);
         }
-        match i.map {
+        let r = match i.map {
             Map::Primary => self.primary(i),
             Map::M0F => self.map0f(i),
             _ => Err(Unsup),
-        }
+        };
+        // Only a refused instruction (its code undone) leaves one open.
+        self.lock_loop = None;
+        r
+    }
+
+    /// Whether LOCK is allowed on `i` (SDM "LOCK": these, with a memory
+    /// destination; x64emu's `check_lock`).
+    fn lockable(i: &Insn) -> bool {
+        i.mem.is_some()
+            && match i.map {
+                Map::Primary => match i.op {
+                    0x00..=0x3f => i.op & 7 < 2 && i.op >> 3 != 7,
+                    0x80 | 0x81 | 0x83 => i.ext() != 7,
+                    0x86 | 0x87 => true,
+                    0xf6 | 0xf7 => matches!(i.ext(), 2 | 3),
+                    0xfe | 0xff => i.ext() < 2,
+                    _ => false,
+                },
+                Map::M0F => match i.op {
+                    0xab | 0xb3 | 0xbb | 0xb0 | 0xb1 | 0xc0 | 0xc1 => true,
+                    0xba => i.ext() >= 5,
+                    _ => false,
+                },
+                _ => false,
+            }
     }
 
     fn bsize(i: &Insn) -> u8 {
@@ -1173,11 +1302,17 @@ impl<C: Code> Tr<'_, C> {
                 self.f.local_set(T1);
                 self.logic_flags(size);
             }
+            0x86 | 0x87 if i.mem.is_some() => {
+                // Atomic (`locked`): the register's value stored in the
+                // loop `rmw_load` opens.
+                let size = Self::bsize(i);
+                self.get(i.reg(), size, rex);
+                self.f.local_set(T1);
+                self.read_rm_for_write(i, size, T0);
+                self.write_rm(i, size, T1);
+                self.set(i.reg(), size, rex, T0);
+            }
             0x86 | 0x87 => {
-                // XCHG with memory is always locked: the interpreter's.
-                if i.mem.is_some() {
-                    return Err(Unsup);
-                }
                 let size = Self::bsize(i);
                 self.get(i.reg(), size, rex);
                 self.f.local_set(T1);
@@ -1428,6 +1563,57 @@ impl<C: Code> Tr<'_, C> {
             _ => return Err(Unsup),
         }
         Ok(Flow::Next)
+    }
+
+    /// CMPXCHG (x64emu's): the accumulator compared with r/m, which gets
+    /// the source if they are equal and is written either way (with
+    /// itself when not); the flags are CMP's; the accumulator gets r/m's
+    /// value when they differ. LOCKed, one compare-and-exchange.
+    fn cmpxchg(&mut self, i: &Insn) {
+        let size = Self::bsize(i);
+        let rex = i.rex != 0;
+        self.get(0, size, true);
+        self.f.local_set(T0);
+        self.get(i.reg(), size, rex);
+        self.f.local_set(T3);
+        if self.locked {
+            self.ea(i, true);
+            self.probe(size, true, H);
+            self.need_aligned(size);
+            let f = &mut self.f;
+            f.local_get(H);
+            f.local_get(T0);
+            f.local_get(T3);
+            f.i64_atomic_cmpxchg_n(size, 0);
+            f.local_set(T1);
+        } else {
+            self.read_rm_for_write(i, size, T1);
+            let f = &mut self.f;
+            f.local_get(T3);
+            f.local_get(T1);
+            f.local_get(T0);
+            f.local_get(T1);
+            f.i64_eq();
+            f.select();
+            f.local_set(T2);
+            self.write_rm(i, size, T2);
+        }
+        let f = &mut self.f;
+        f.local_get(T0);
+        f.local_get(T1);
+        f.i64_sub();
+        if size < 8 {
+            f.u64_const(mask(size));
+            f.i64_and();
+        }
+        f.local_set(T2);
+        self.set_lazy(FOpK::Sub, size, None);
+        self.f.local_get(T0);
+        self.f.local_get(T1);
+        self.f.i64_ne();
+        self.f.if_();
+        self.set(0, size, true, T1);
+        self.f.end();
     }
 
     /// The ALU operation `alu` on T0 (r/m's value) and T1: the result
@@ -2188,6 +2374,29 @@ impl<C: Code> Tr<'_, C> {
                 self.write_rm(i, 1, T0);
             }
             0xa3 | 0xab | 0xb3 | 0xbb | 0xba => return self.bit_test(i),
+            0xb0 | 0xb1 => self.cmpxchg(i),
+            0xc0 | 0xc1 => {
+                // XADD: the old value to the source register, the sum to
+                // r/m (a register r/m that is the source keeps the sum).
+                let size = Self::bsize(i);
+                self.get(i.reg(), size, rex);
+                self.f.local_set(T1);
+                self.read_rm_for_write(i, size, T0);
+                self.f.local_get(T0);
+                self.f.local_get(T1);
+                self.f.i64_add();
+                if size < 8 {
+                    self.f.u64_const(mask(size));
+                    self.f.i64_and();
+                }
+                self.f.local_set(T2);
+                self.write_rm(i, size, T2);
+                self.set(i.reg(), size, rex, T0);
+                if i.mem.is_none() {
+                    self.set(i.rm(), size, rex, T2);
+                }
+                self.set_lazy(FOpK::Add, size, None);
+            }
             0xaf => {
                 let size = i.osize();
                 self.read_rm(i, size, T0);
@@ -2340,7 +2549,11 @@ impl<C: Code> Tr<'_, C> {
                 self.f.local_set(VA);
             }
             self.probe(size, kind != 0, H);
-            self.load_at(H, size);
+            if kind != 0 {
+                self.rmw_load(size);
+            } else {
+                self.load_at(H, size);
+            }
         } else {
             self.get(i.rm(), size, i.rex != 0);
         }
