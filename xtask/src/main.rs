@@ -1496,6 +1496,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("taskmgr", "user32.dll", "Windows/System32"),
     ("taskmgr", "gdi32.dll", "Windows/System32"),
     ("taskmgr", "target/wsl/bb-rootfs.tar", "gala"),
+    ("taskstats", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("taskstats", "user/bin/taskmgr.exe", "Windows/System32"),
+    ("taskstats", "ntdll.dll", "Windows/System32"),
+    ("taskstats", "kernel32.dll", "Windows/System32"),
+    ("taskstats", "advapi32.dll", "Windows/System32"),
+    ("taskstats", "bcryptprimitives.dll", "Windows/System32"),
+    ("taskstats", "user32.dll", "Windows/System32"),
+    ("taskstats", "gdi32.dll", "Windows/System32"),
     // The file explorer (ROADMAP EX): gala's explorer.exe where Windows
     // has it (Win+E, the start menu's tile), shell32's namespace, wsl.exe
     // and the busybox distribution explorer_test browses into.
@@ -3624,6 +3632,7 @@ const USER_PROGRAMS: &[&str] = &[
     "wsl_test",
     "taskmgr",
     "taskmgr_test",
+    "taskstats_test",
     "explorer",
     "explorer_test",
     "conpty_test",
@@ -3844,6 +3853,7 @@ const BOOT_TEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// printed its marker at 141 s, after 120 s had ended its VM).
 const SLOW_SCENARIOS: &[&str] = &[
     "taskmgr",
+    "taskstats",
     "explorer",
     "memload_test",
     "java_version",
@@ -6291,6 +6301,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "start_menu",
     "desktop_at_boot",
     "taskmgr",
+    "taskstats",
     "explorer",
     "linux_menu",
     "tray_test",
@@ -14903,6 +14914,35 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // The task manager's statistics and its Copy button (ROADMAP TM
+        // steps 3-4): taskstats_test starts four threads whose behaviour
+        // is known -- one spinning, one sleeping 50 ms at a time, one on
+        // an event nothing signals, one on a pipe nothing writes to --
+        // and checks the kernel's per-thread scheduling statistics
+        // (GalaTasks op 4) against them: the busiest thread, each
+        // metric's p50/p95/p99 and where every thread waits. Windows'
+        // own SystemProcessInformation answers the differential part
+        // (ThreadState, ContextSwitches, WaitReason). TASKSTATS_SCREEN
+        // then opens Task Manager, shows Statistics, picks the 10 s
+        // window, presses Copy and then Ctrl+C on one row, and the
+        // program reads back off the clipboard what the view shows.
+        name: "taskstats",
+        cmdline: "qemu_exit wallpaper=night events=process,window run=taskstats_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "(taskstats_test.exe) lists the threads:",
+            "taskstats_test: ready",
+            "desktop: Ctrl+Shift+Esc: Task Manager",
+            "(Taskmgr.exe) lists the threads:",
+            "taskstats_test: copy ok",
+            "taskstats_test: one row copied",
+            "taskstats_test: task manager closed",
+            "xtask: screen ok",
+            "taskstats_test: ok",
+            "process taskstats_test.exe (pid 4) exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // The file explorer (ROADMAP EX): explorer_test imports a busybox
         // distribution and checks `\\wsl.localhost` paths and shell32's
         // namespace over C: and the distribution.
@@ -16092,6 +16132,7 @@ fn run_parallel_on<J: Sync, T: Send>(
 const NOT_IN_UM: &[(&str, &str)] = &[
     ("imagetrim_test", "memory pressure: gala-um's memory is the host's, never short"),
     ("taskmgr", "needs a screen (Task Manager's window) and Linux programs (no LX in gala-um yet)"),
+    ("taskstats", "needs a screen (Task Manager's window and the Copy button's clipboard)"),
     ("explorer", "needs a screen (Explorer's window) and Linux programs (no LX in gala-um yet)"),
     ("wsl", "Linux programs (the WSL facade's distributions): no LX in gala-um yet"),
     ("wsl_terminal", "Linux programs (the WSL facade's distributions): no LX in gala-um yet"),
@@ -19880,6 +19921,94 @@ const TASKMGR_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// Task Manager's Statistics view and its Copy button (ROADMAP TM steps
+/// 3-4), over user/taskstats_test's four threads of known behaviour. The
+/// window is 1040 x 700 at (120, 40), so its client area starts at (121,
+/// 73): the navigation entries are 40 apart from (201, 149), making
+/// Statistics the fourth at (201, 269); the window buttons (1 s, 10 s,
+/// 60 s) are 54 wide from (617, 133); Copy is at (891..1011, 129..161),
+/// left of End task; the rows start at y 201, 24 apart, and the waits
+/// under the list start at y 623 (the strip is 116 tall).
+const TASKSTATS_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "taskstats_test: ready",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &["sendkey ctrl-shift-esc"],
+            pixels: &[
+                PixelCheck::AnyIn(137, 87, 120, 20, 0x1b1b1b), // "Task Manager"
+                PixelCheck::At(271, 133, 0xe3e3e3),            // Processes, selected
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // Statistics (201, 269).
+            input: &[
+                "mouse_move -255 -131",
+                "mouse_move -184 0",
+                "mouse_button 1",
+                "mouse_button 0",
+            ],
+            pixels: &[
+                PixelCheck::At(271, 253, 0xe3e3e3), // Statistics, selected
+                PixelCheck::AnyIn(127, 259, 3, 16, 0x005fb8), // its accent bar
+                // The window buttons, each 54 x 24: the chosen one is
+                // filled with the accent and the others with the line
+                // colour, most of the button either way -- the label is
+                // drawn over the fill, so no single pixel will do.
+                PixelCheck::Most(617, 134, 54, 22, 0x005fb8, 60), // 1 s, chosen
+                PixelCheck::Most(675, 134, 54, 22, 0xe5e5e5, 60), // 10 s, not
+                PixelCheck::Most(733, 134, 54, 22, 0xe5e5e5, 60), // 60 s, not
+                PixelCheck::AnyIn(300, 175, 700, 22, 0x5d5d5d),   // the column headers
+                // The wait colour: the Wait, Waiting and Where cells of
+                // every thread that is waiting (the right three columns
+                // from x 925), and the bar of the busiest wait class
+                // under the list.
+                PixelCheck::AnyIn(925, 201, 216, 400, 0xa74f01),
+                PixelCheck::AnyIn(305, 629, 200, 16, 0x1b1b1b), // "Where they wait"
+                PixelCheck::AnyIn(461, 653, 300, 10, 0xa74f01), // its share's bar
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // The 10 s window (702, 145): the numbers are read over a
+            // longer span, which the button shows and the Copy text says.
+            input: &["mouse_move 255 -124", "mouse_move 246 0", "mouse_button 1", "mouse_button 0"],
+            pixels: &[
+                PixelCheck::Most(675, 134, 54, 22, 0x005fb8, 60), // 10 s chosen
+                PixelCheck::Most(617, 134, 54, 22, 0xe5e5e5, 60), // 1 s no longer
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // Copy (950, 145): the whole view onto the clipboard, which
+            // taskstats_test reads back ("copy ok").
+            input: &["mouse_move 248 0", "mouse_button 1", "mouse_button 0"],
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "taskstats_test: copy ok",
+            // A row (400, 213), then Ctrl+C: that row alone.
+            input: &[
+                "mouse_move -255 68",
+                "mouse_move -255 0",
+                "mouse_move -40 0",
+                "mouse_button 1",
+                "mouse_button 0",
+                "sendkey ctrl-c",
+            ],
+            pixels: &[
+                PixelCheck::At(700, 213, 0xcce4f7), // the selected row
+            ],
+        },
+        ScreenStep {
+            after: "taskstats_test: one row copied",
+            input: &["sendkey alt-f4"],
+            pixels: &[],
+        },
+    ],
+};
+
 /// The process list narrowed to one group: below the group's own
 /// rows the list is all background, where unfiltered it is rows
 /// (95% of this rectangle at its emptiest, the Details view).
@@ -20492,6 +20621,7 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("desktop_at_boot", DESKTOP_AT_BOOT_SCREEN),
     ("install_to_disk", DESKTOP_AT_BOOT_SCREEN),
     ("taskmgr", TASKMGR_SCREEN),
+    ("taskstats", TASKSTATS_SCREEN),
     ("explorer", EXPLORER_SCREEN),
     ("wsl_terminal", WSL_TERMINAL_SCREEN),
     ("tray_test", TRAY_SCREEN),

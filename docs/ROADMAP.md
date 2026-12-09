@@ -274,7 +274,7 @@ has a section under "Open items".
 | GR | Gap reports from real runs, straight to GitHub | planned | the ledger of a run that hit a gap or ended badly kept as a report, redacted, sent with the owner's consent, and turned into (or counted on) a `gap` issue; `gala gaps`, an intake beside the update feed |
 | SU | Security updates: where fixes come from and how they reach machines | planned | gala's dependencies, its own code, Windows' advisories, vendors' security releases for installed applications; delivery through R8 |
 | CS | Crash-safe: no hard resets, a kind crash screen | planned | the kernel restarts itself through R9's handover; the last-resort path saves and explains |
-| TM | A task manager for Windows and Linux programs alike | in progress | steps 1-4 done (`taskmgr`: one list of both personalities, gala's taskmgr.exe ending one of each, "Not responding", every metric's last minute as a sparkline); inspection next, then statistics (p50/p95/p99, the busiest threads, where they wait) and a Copy button for pasting a view into an agent |
+| TM | A task manager for Windows and Linux programs alike | in progress | steps 1-5 done (`taskmgr`, `taskstats`: one list of both personalities, gala's taskmgr.exe ending one of each, "Not responding", every metric's last minute as a sparkline, a Statistics view with each thread's p50/p95/p99 and where it waits, a Copy button that puts a view on the clipboard as text for an agent); inspection next (a process's threads with their stacks, its handles, Create dump file), then the statistics the kernel does not count yet (per-system-call latency, page faults, leak trends, lock contention) |
 | EX | A file explorer over every file system | in progress | steps 1-2 done (the drives and the WSL distributions in one tree) and part of 3-4 (`explorer`); next the namespace's rest (Desktop, Recycle Bin, context menus), file dialogs, drag and drop |
 | PK | `gala install` over winget manifests | in progress | zip/portable installs per user and machine-wide, NSIS installs and a real Inno Setup install (Inno Setup 7.1.1: installed with its Start menu shortcuts and `.iss` association, run, uninstalled), on the winget resolver (selection, dependencies, ARP matching); MSI and MSIX readers |
 | SN | Snapshots: whole machines, then single programs, from the command line | in progress | machine snapshots in xtask done (step 1); hot swapping gala's DLLs into a resumed snapshot done (step 1d: at your own risk, never a real run); the kernel too, alone or with DLLs in one plan (step 1e, the same rule); modules no process maps replaced whole and new ones added, every changed module taken by the flag alone (step 1f); next a failing CI run's snapshot as an artifact; program snapshots on R9's state format; `gala snapshot`, `restore`, `export`, `import` |
@@ -8112,6 +8112,39 @@ tests in `nt::tasks`, `nt::desktop` and `cargo test -p taskmgr`):
   drawn, the busy window's CPU cell risen, and an idle `cat`'s flat on
   its floor. Not covered: no Disk or Network column per process to draw
   in (no per-process counters: ledgered), and no Statistics view yet.
+- Step 5, statistics and Copy (scenario `taskstats`, test
+  `user/taskstats_test`, host tests in `sched::stats`, `nt::tasks` and
+  `cargo test -p taskmgr`): the scheduler counts per thread, as fixed
+  log-bucket histograms that never allocate (`sched::stats`: 47
+  buckets, each at most a quarter above its values from a microsecond
+  up), how long it waited for a processor, how long each run slice
+  lasted and how long each blocked span lasted, and it splits blocked
+  time by a wait class of its own -- Event, Timer, Pipe, Socket, Disk,
+  Lock, Input, Process, Other -- taken from the object a wait names
+  where the waiter knows it (`nt::wait`) and otherwise from the module
+  the wait was prepared in, with the wait site's `file:line` beside it.
+  GalaTasks op 4 hands that table over as cumulative counters, and the
+  Statistics view and `gala stats` difference two samples, so a window
+  of 1, 10 or 60 s costs the kernel nothing: the busiest threads with
+  their CPU share, switches a second, and p50/p95/p99 of latency, slice
+  and blocked time, sortable by any column and searchable, and under
+  the list the window's blocked time by wait class with each class's
+  share and how many of the threads shown are waiting in it now -- the
+  half that makes a hang legible. Copy (and Ctrl+C) in every view puts
+  what the view shows on the clipboard as text: the view, the build,
+  the uptime it was taken at, the window, the sort, the filter and the
+  rows as a Markdown table with their units, the selected row alone
+  when there is one; `gala ps --copy` and `gala stats --copy` print the
+  same text. NtQuerySystemInformation's ThreadState now comes from the
+  scheduler, and its WaitReason answers UserRequest as Windows' does,
+  which is why where a thread waits is gala's own account and not
+  Windows' field. Not covered: the windows tumble rather than slide (a
+  reference sample is replaced once it is older than its window, so a
+  window covers from its length down to one refresh -- said in the view
+  and in the Copy text); no per-row sparkline of p50 and p99; a Linux
+  thread is flagged as one but no boot scenario reads a Linux row yet
+  (the flag's encoding and parsing are host-tested); the counters are
+  always on and their cost is not measured with `bench`.
 
 **Next** (each test first, checked on the screen, screenshots):
 1. Inspection: open file location, a process's threads with their
@@ -8120,34 +8153,24 @@ tests in `nt::tasks`, `nt::desktop` and `cargo test -p taskmgr`):
 2. Images: `taskmgr.exe` in System32 of every desktop image (it ships
    per scenario now, as `wsl.exe`), and ProcessTimes/GetSystemTimes
    from the same CPU accounting.
-3. Statistics: distributions over time, not only totals, in a
-   Statistics view beside Performance (top lists, sortable, p50/p95/p99
-   columns, each row's p50 and p99 over time as a sparkline beside it,
-   a chosen window of 1, 10 or 60 s) and `gala stats`:
-   - per thread and process: CPU over the window (the busiest threads
-     now, by name), scheduling latency (runnable to running), run-slice
-     length, context switches per second, and blocked time split by
-     what is waited on (event, pipe, socket, disk, lock) with the top
-     objects named;
+3. The statistics the kernel does not count yet, in the same view and
+   the same histograms (step 5 built the primitive and the view; these
+   are rows it cannot fill, each ledgered under `tasks`):
    - per system call and per file, disk or socket: latency
      percentiles; page faults per second, served from memory or read
      from disk and the page file;
    - trends: working set, commit, handles or GDI objects that only grow
      (leak suspects, from the quota accounting); the kernel locks with
-     the most contention and wait (lockdep knows each); how long a hung
-     window's input has waited.
-   Built as fixed-size log-bucket histograms per CPU (no allocation on
-   the hot path), percentiles read from them on demand, exported as
-   OpenTelemetry exponential histograms (item OT); the cost measured
-   with `bench`, and each counter switchable at run time.
-4. Copy: a Copy button (and Ctrl+C) in every view that puts what the
-   view shows on the clipboard as text, ready to paste to a person or
-   an agent: the view's name, the time and window, the gala build, the
-   sort and filter, then the visible rows as a Markdown table with
-   their units (selected rows only when there is a selection), the
-   values behind each sparkline, and in Statistics the percentiles'
-   sample counts. The same text from `gala ps --copy` and `gala stats
-   --copy`; the scenario checks the clipboard's text against the view.
+     the most contention and wait (lockdep knows each);
+   - the top objects a wait names, beside the class it is counted in,
+     and how long a hung window's input has waited.
+   With them: each row's p50 and p99 over time as a sparkline beside
+   it, sliding windows in place of the tumbling ones, the counters
+   switchable at run time, their cost measured with `bench`, and the
+   histograms exported as OpenTelemetry exponential histograms (item
+   OT, which the bucket scheme was chosen for).
+4. Copy, the rest: the values behind each sparkline, and in Statistics
+   the sample count each percentile was read from.
 5. Per-process I/O: Disk and Network columns in Processes and Details,
    each with its sparkline as CPU and Memory have (gala counts disk and
    network bytes for the machine, not per process: ledgered

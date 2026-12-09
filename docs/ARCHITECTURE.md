@@ -16582,8 +16582,10 @@ runs, Windows and Linux together. Code: `kernel/src/nt/tasks.rs` (the
 query; host tests there), `user/taskmgr` (gala's `taskmgr.exe`: the
 library is the model, host-tested with `cargo test -p taskmgr`;
 `main.rs` the window), `nt::desktop` (Ctrl+Shift+Esc, the taskbar's
-context menu, the start menu's tile). Test: `taskmgr_test`, scenario
-`taskmgr` (screen check `TASKMGR_SCREEN`).
+context menu, the start menu's tile), `kernel/src/sched/stats.rs` (the
+scheduling statistics). Tests: `taskmgr_test`, scenario `taskmgr`
+(screen check `TASKMGR_SCREEN`); `taskstats_test`, scenario `taskstats`
+(`TASKSTATS_SCREEN`) for the statistics and Copy.
 
 ### The data (step 1)
 
@@ -16808,6 +16810,106 @@ context menu, the start menu's tile). Test: `taskmgr_test`, scenario
   is decided for Windows windows only (below); the Users, Services, Startup and App history pages are not
   there; End task waits for a distribution's end on the window's
   thread (up to `lx::distro`'s 10 s).
+
+### Statistics and Copy (step 5)
+
+Code: `kernel/src/sched/stats.rs` (the primitive and the wait classes,
+host tests there), `kernel/src/sched/mod.rs` (where they are counted),
+`kernel/src/nt/tasks.rs` (GalaTasks op 4 and its layout), `user/taskmgr`
+(`Stats`, `StatRow`, `copy_text`; the Statistics view in `main.rs`),
+`user/gala` (`gala stats`, `--copy`). Test: `taskstats_test`, scenario
+`taskstats` (screen check `TASKSTATS_SCREEN`).
+
+- **What is counted, and where.** Three spans per thread, each in its
+  own histogram, from the places the scheduler already passes through:
+  **latency** (`make_ready` to `took_cpu`: runnable until a processor
+  took it), **slice** (`switch_away` when another thread is picked: how
+  long it ran), and **blocked** (`began_wait` to `became_ready`: how
+  long it waited). Beside them a count of context switches and, per
+  wait class, the nanoseconds blocked in it. The counters live in
+  `sched::stats::Counters` on `Thread`, under the scheduler's lock
+  where the fields they are made of already are, and nothing in them
+  allocates or divides: an `add` is a bucket index and two increments.
+- **The histogram** (`sched::stats::Hist`) is 47 fixed buckets of
+  nanoseconds: bucket 0 everything under a microsecond, bucket 1 the
+  microsecond itself, then two buckets an octave (`2 * e + half`) up to
+  2^23 us (8.4 s), and one bucket for everything above. A bucket is
+  therefore at most a quarter above the values in it from a microsecond
+  up, which is the resolution the view's percentiles have. A percentile
+  reads the **top** of the bucket its rank falls in, so a reading never
+  understates a span -- a p99 of "2 ms" means at most 2 ms, never "it
+  was 2 ms on average". The scheme is the one OpenTelemetry's
+  exponential histograms use (ROADMAP OT), so the export is a
+  relabelling and not another counter.
+- **Cumulative, differenced by the reader.** The kernel keeps totals
+  and never windows them: op 4 hands over each thread's counts as they
+  stand, and the reader subtracts an older sample. A window of 1, 10 or
+  60 s therefore costs the kernel nothing, needs no decay logic and no
+  epoch, and any reader may choose its own window; the cost is the
+  payload (800 bytes a thread) and 576 bytes resident per thread.
+- **Where a thread waits** (`sched::stats::WaitClass`: None, Event,
+  Timer, Pipe, Socket, Disk, Lock, Input, Process, Other) is gala's own
+  account of itself, not an ABI. Windows' own answer is no use for it:
+  SYSTEM_THREAD_INFORMATION's WaitReason reads `UserRequest` (6) for a
+  thread blocked on an event and for one in a sleep alike, and keeps
+  the last wait's value while the thread runs (measured on a Windows 11
+  machine, build 26200). gala's class comes from the object the wait
+  names where the waiter knows it -- `nt::wait` maps the waited-on
+  `ObjectBody`, so a pipe handle is Pipe and a socket Socket -- and
+  otherwise from the module the wait was prepared in, which
+  `WaitClass::of_site` reads off the `#[track_caller]` wait site. The
+  site's own class wins over a class the waiter named, so a class left
+  by a wait that then did not block cannot be read as a later wait's.
+  Beside the class the view shows the site itself, `file:line` from
+  `src/` on (`tasks::site_tail`), which names the code without naming
+  anybody's build directory.
+- **The record** (op 4, the table in `nt/tasks.rs`): a header with the
+  layout's version, the record size, the processors, the monotonic time
+  the sample was taken at, and the bucket and class counts, so a
+  reader built against another kernel refuses the answer instead of
+  misreading it; then a record per thread with its scheduler id, its
+  process and thread ids (0 for a thread of the kernel's own), CPU
+  nanoseconds, how long it has been waiting now, switches, wait class,
+  wait line, flags (Linux, idle), three texts (name, state, wait file),
+  the three histograms and the per-class blocked nanoseconds. The
+  gatherer counts the threads under the scheduler's lock, reserves
+  outside it, fills under it without allocating, and resolves pids and
+  personality afterwards; threads made in between are counted and
+  logged (`left out N made while listing`) rather than silently
+  dropped.
+- **The view** (Statistics, the fourth navigation entry) is the rows
+  the window gives: CPU share, switches a second, p50/p95/p99 of
+  latency and blocked time, the slice's p50, the wait class, how long
+  the thread has been waiting now, and the wait site -- a waiting
+  thread's last three cells in the wait colour, so a stuck list reads
+  at a glance. Any column sorts it and the search box filters it by
+  what it shows. A processor's idle thread is listed, because where the
+  machine's time went is part of the answer, but always last: a
+  "busiest threads" list an idle processor heads would answer the wrong
+  question. Under the list, the window's blocked time by wait class
+  with each class's share as a bar and how many of the threads shown
+  are waiting in it now -- the half that makes a hang legible, since a
+  program that stops with its time in Pipe and three threads waiting
+  there is a different fault from one whose time is in Lock.
+- **The windows tumble.** `taskmgr::Stats` keeps one reference sample
+  per window and replaces it once it is older than the window, so the
+  span a window actually covers runs from the window's length down to
+  one refresh. The view and the Copy text both say the span they are
+  over ("over 9.4 s"), so a number is never read against a window it
+  did not cover. Sliding windows would need a sample per second per
+  thread; ROADMAP TM keeps them for later.
+- **Copy** (the button left of End task, or Ctrl+C) puts what the view
+  shows on the clipboard as CF_UNICODETEXT: the view's name, the gala
+  build, the uptime the sample was taken at, the window, the sort, the
+  filter, how many rows, then the rows as a Markdown table whose header
+  carries each column's unit (a span carries its own in the cell), and
+  in Statistics the waits as a second table. With a selection it is
+  that row alone, and the text says so. A pipe in a cell becomes `/`,
+  so a command line cannot break the table. The time is the monotonic
+  uptime and not a wall clock: two views are told apart by it without
+  any of the machine's own time leaving with the text. `gala ps --copy`
+  and `gala stats --copy` print the same text, which is how a view
+  reaches an agent on a machine with no screen.
 
 ## The file explorer
 
