@@ -7034,7 +7034,12 @@ debug kernel; 2-6 M/s in gala-um's debug build on the host).
       programs crossing between the modes at the same addresses, and
       five mutations of the kernel's side (decoded as 64-bit code,
       keyed by rip alone, one table, a wrong FS base, r8-r15 taken
-      back) that each must diverge; `ARM64_WOW64_DIFF_TWINS` (six
+      back) that each must diverge; an access that runs past 4 GiB
+      wraps to address 0 in both engines, as the processor does
+      (`exec::Linear`; translated, the interpreter's by an alignment
+      fault or a test of the plain accesses: `accesses_across_4_gib`,
+      +0.4% host words on random 32-bit programs);
+      `ARM64_WOW64_DIFF_TWINS` (six
       twins under `x64jit=diff`, 0 divergences). The forms the twins
       ran most in the interpreter then translated: SHLD/SHRD, ADC/SBB
       with a memory destination, 8 and 16-bit shifts by CL, POP to

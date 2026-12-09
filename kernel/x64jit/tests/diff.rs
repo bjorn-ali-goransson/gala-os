@@ -272,6 +272,10 @@ enum Mutant {
     /// x8-x15 taken back after a 32-bit block (the thread's r8-r15
     /// overwritten by FS's base).
     TakeR8R15,
+    /// A processor that lets an unaligned ordered access or atomic
+    /// through (`Sim::align_lax`): its alignment fault is what sends a
+    /// straddling one to the interpreter (`accesses_across_4_gib`).
+    AlignLax,
 }
 
 thread_local! {
@@ -370,7 +374,7 @@ fn jit(
         }
         let block = &cache[&block_key(&st)];
         counts.blocks += 1;
-        let mut sim = Sim::default();
+        let mut sim = Sim { align_lax: mutant() == Mutant::AlignLax, ..Sim::default() };
         sim_in(&mut sim, &st);
         sim.v[..16].copy_from_slice(&st.xmm);
         // Garbage in the temporaries: nothing may depend on them.
@@ -678,7 +682,7 @@ fn jit_chained(
             continue;
         };
         counts.blocks += 1;
-        let mut sim = Sim::default();
+        let mut sim = Sim { align_lax: mutant() == Mutant::AlignLax, ..Sim::default() };
         sim_in(&mut sim, &st);
         sim.v[..16].copy_from_slice(&st.xmm);
         for r in 22..31 {
@@ -3267,4 +3271,149 @@ fn mutations_32() {
         eprintln!("mutations_32: {m:?}: {diverged} of {compared} diverged");
         assert!(diverged > 0, "{m:?} went unnoticed in {compared} programs");
     }
+}
+
+/// The page below 4 GiB, and the one at 4 GiB (the 64-bit half of a
+/// WOW64 process, where no 32-bit access may reach).
+const TOP: u64 = 0xffff_f000;
+const ABOVE: u64 = 0x1_0000_0000;
+
+/// A 32-bit access form near 4 GiB: its bytes, the registers (x86
+/// numbers) that hold the address it starts at.
+struct Edge {
+    text: &'static str,
+    bytes: &'static [u8],
+    regs: &'static [usize],
+}
+
+#[rustfmt::skip]
+static EDGES: &[Edge] = &[
+    Edge { text: "mov eax, [ebx]", bytes: &[0x8b, 0x03], regs: &[3] },
+    Edge { text: "mov [ebx], eax", bytes: &[0x89, 0x03], regs: &[3] },
+    Edge { text: "mov ax, [ebx]", bytes: &[0x66, 0x8b, 0x03], regs: &[3] },
+    Edge { text: "mov [ebx], cx", bytes: &[0x66, 0x89, 0x0b], regs: &[3] },
+    Edge { text: "add [ebx], eax", bytes: &[0x01, 0x03], regs: &[3] },
+    Edge { text: "movzx eax, word [ebx]", bytes: &[0x0f, 0xb7, 0x03], regs: &[3] },
+    Edge { text: "push dword [ebx]", bytes: &[0xff, 0x33], regs: &[3] },
+    Edge { text: "pop dword [ebx]", bytes: &[0x8f, 0x03], regs: &[3] },
+    Edge { text: "push eax (esp)", bytes: &[0x50], regs: &[4] },
+    Edge { text: "pop eax (esp)", bytes: &[0x58], regs: &[4] },
+    Edge { text: "ret (esp)", bytes: &[0xc3], regs: &[4] },
+    Edge { text: "call dword [ebx]", bytes: &[0xff, 0x13], regs: &[3] },
+    Edge { text: "xchg [ebx], eax", bytes: &[0x87, 0x03], regs: &[3] },
+    Edge { text: "lock xadd [ebx], eax", bytes: &[0xf0, 0x0f, 0xc1, 0x03], regs: &[3] },
+    Edge { text: "lock cmpxchg [ebx], ecx", bytes: &[0xf0, 0x0f, 0xb1, 0x0b], regs: &[3] },
+    Edge { text: "lock or [ebx], eax", bytes: &[0xf0, 0x09, 0x03], regs: &[3] },
+    Edge { text: "movd xmm0, [ebx]", bytes: &[0x66, 0x0f, 0x6e, 0x03], regs: &[3] },
+    Edge { text: "movq xmm0, [ebx]", bytes: &[0xf3, 0x0f, 0x7e, 0x03], regs: &[3] },
+    Edge { text: "movq [ebx], xmm1", bytes: &[0x66, 0x0f, 0xd6, 0x0b], regs: &[3] },
+    Edge { text: "addsd xmm0, [ebx]", bytes: &[0xf2, 0x0f, 0x58, 0x03], regs: &[3] },
+    Edge { text: "movups xmm0, [ebx]", bytes: &[0x0f, 0x10, 0x03], regs: &[3] },
+    Edge { text: "movdqu xmm2, [ebx]", bytes: &[0xf3, 0x0f, 0x6f, 0x13], regs: &[3] },
+    Edge { text: "movups [ebx], xmm0", bytes: &[0x0f, 0x11, 0x03], regs: &[3] },
+    Edge { text: "movdqa xmm0, [ebx]", bytes: &[0x66, 0x0f, 0x6f, 0x03], regs: &[3] },
+    Edge { text: "movsd (esi)", bytes: &[0xa5], regs: &[6] },
+    Edge { text: "movsd (edi)", bytes: &[0xa5], regs: &[7] },
+    Edge { text: "movsw (esi, edi)", bytes: &[0x66, 0xa5], regs: &[6, 7] },
+    Edge { text: "stosd", bytes: &[0xab], regs: &[7] },
+    Edge { text: "stosw", bytes: &[0x66, 0xab], regs: &[7] },
+    Edge { text: "rep movsd", bytes: &[0xf3, 0xa5], regs: &[6, 7] },
+    Edge { text: "rep stosd", bytes: &[0xf3, 0xab], regs: &[7] },
+    Edge { text: "rep movsb", bytes: &[0xf3, 0xa4], regs: &[6] },
+];
+
+/// Memory for an `Edge`: `layout32`'s, the page below 4 GiB (writable)
+/// and the one at 4 GiB (writable, as a WOW64 process's 64-bit data may
+/// be) with random bytes; the null page unmapped, as Windows keeps the
+/// first 64 KiB, so an access that wraps faults at address 0 (the
+/// translation's alignment and page-crossing tests fault there too).
+fn layout_edges(rng: &mut Rng, code: &[u8]) -> Guest {
+    let mut g = layout32(rng, CODE, code);
+    g.map(TOP, 1, true, false);
+    g.map(ABOVE, 1, true, false);
+    for page in [TOP, ABOVE] {
+        let bytes: Vec<u8> = (0..PAGE).map(|_| rng.below(256) as u8).collect();
+        g.poke(page, &bytes);
+    }
+    g
+}
+
+/// Runs the edge forms from addresses in the last 16 bytes below 4 GiB
+/// (and the first above 0 for a string going down), translated against
+/// interpreted: how many disagreed, with the first's report.
+fn check_edges(rounds: u64) -> (u64, Option<String>, Counts) {
+    let mut rng = Rng(0x4_0000_0000_1157);
+    let mut counts = Counts::default();
+    let (mut diverged, mut first) = (0, None);
+    let mut forms = Vec::new();
+    for form in EDGES {
+        let mut code = form.bytes.to_vec();
+        code.push(0xcc);
+        for round in 0..rounds {
+            let guest = layout_edges(&mut rng, &code);
+            let mut s = state32(&mut rng, CODE);
+            for &r in form.regs {
+                let at = ABOVE - 1 - rng.below(16);
+                s.gpr[r] = upper(&mut rng, at);
+            }
+            // A string's count: a few elements, up or down.
+            let n = rng.below(6);
+            s.gpr[1] = upper(&mut rng, n);
+            let (want, we) = interpret(&s, &mut guest.clone(), BUDGET32);
+            let opt = Options {
+                flagm: rng.below(2) == 0,
+                chain: rng.below(2) == 0,
+                lse: rng.below(4) != 0,
+                order: order(&mut rng),
+                ..Options::default()
+            };
+            let mut g1 = guest.clone();
+            interpret(&s, &mut g1, BUDGET32);
+            let mut g2 = guest.clone();
+            let (got, ge) = run_jit(&s, &mut g2, opt, BUDGET32, 0, &mut counts);
+            let what = if ge != we {
+                Some(format!("how it stopped: {ge:x?} against {we:x?}"))
+            } else if got != want {
+                Some(format!("state: {got:x?} against {want:x?}"))
+            } else {
+                g2.same(&g1).map(|page| format!("memory at page {page:#x}"))
+            };
+            if let Some(what) = what {
+                diverged += 1;
+                if !forms.contains(&form.text) {
+                    forms.push(form.text);
+                }
+                first.get_or_insert_with(|| {
+                    format!("{} round {round}: {what}; from {s:x?}", form.text)
+                });
+            }
+        }
+    }
+    let first = first.map(|f| format!("forms {forms:?}; the first: {f}"));
+    (diverged, first, counts)
+}
+
+/// 32-bit accesses that start in the last bytes below 4 GiB and run past
+/// it wrap to address 0 translated as interpreted (x64emu's `Linear`, the
+/// processor's behaviour): never a byte at 4 GiB. Ordered accesses and
+/// atomics get there by their alignment fault (a straddling access
+/// crosses a 16-byte boundary), plain ones (string elements, unaligned
+/// 16-byte loads and stores) by their own test.
+#[test]
+fn accesses_across_4_gib() {
+    let (diverged, first, counts) = check_edges(200);
+    eprintln!("accesses_across_4_gib: {counts:?}");
+    assert_eq!(diverged, 0, "{}", first.unwrap_or_default());
+}
+
+/// The edges' mutation: on a processor that let unaligned ordered
+/// accesses and atomics through, the straddling ones would reach past 4
+/// GiB, which the comparison sees.
+#[test]
+fn accesses_across_4_gib_mutation() {
+    MUTANT.with(|c| c.set(Mutant::AlignLax));
+    let (diverged, _, _) = check_edges(40);
+    MUTANT.with(|c| c.set(Mutant::None));
+    eprintln!("accesses_across_4_gib_mutation: {diverged} diverged");
+    assert!(diverged > 0, "AlignLax went unnoticed");
 }

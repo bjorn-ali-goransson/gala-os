@@ -62,6 +62,9 @@ pub(crate) fn gp0() -> Exit {
 /// a far transfer changed the mode (`Exit::Budget` then too: the
 /// platform chooses how the other mode's code runs).
 pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u64) -> Exit {
+    // A run stays in one mode: compatibility mode's accesses wrap at
+    // 4 GiB (`Linear`).
+    let bus = &mut Linear { bus, m32: cpu.compat() };
     let mut left = budget;
     let mode = cpu.cs;
     while left > 0 && cpu.cs == mode {
@@ -91,6 +94,108 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u64) -> Exit {
         }
     }
     Exit::Budget
+}
+
+/// 32-bit code's linear addresses: 4 GiB, past which an address wraps.
+const WRAP: u64 = 1 << 32;
+
+/// The platform's memory as the mode's linear addresses reach it. In
+/// compatibility mode an access (or code) that starts below 4 GiB and
+/// runs past it wraps byte by byte to address 0, as the processor's
+/// linear address does there (observed on an Intel Xeon: such a load or
+/// store faults at address 0, ARCHITECTURE "x86 programs on ARM64"):
+/// it is made in two parts, the bytes below 4 GiB and the rest at 0.
+/// Nothing of it reaches past 4 GiB, the 64-bit half of a WOW64 process.
+/// The `Bus` keeps its contract: a split store writes both parts or
+/// neither (the first part is put back as it was when the second
+/// faults). Named limit: a LOCKed access split this way is not atomic
+/// (its compare and its two stores are separate accesses).
+struct Linear<'a, B: Bus> {
+    bus: &'a mut B,
+    m32: bool,
+}
+
+impl<B: Bus> Linear<'_, B> {
+    /// The bytes below 4 GiB of an access of `len` at `addr` that
+    /// wraps (None when it does not).
+    fn split(&self, addr: u64, len: usize) -> Option<usize> {
+        let below = WRAP.checked_sub(addr)?;
+        (self.m32 && below < len as u64).then_some(below as usize)
+    }
+}
+
+impl<B: Bus> Bus for Linear<'_, B> {
+    fn load(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), MemFault> {
+        let Some(n) = self.split(addr, buf.len()) else { return self.bus.load(addr, buf) };
+        let (low, high) = buf.split_at_mut(n);
+        self.bus.load(addr, low)?;
+        self.bus.load(0, high)
+    }
+
+    fn store(&mut self, addr: u64, data: &[u8]) -> Result<(), MemFault> {
+        let Some(n) = self.split(addr, data.len()) else { return self.bus.store(addr, data) };
+        // The first part's old bytes (at most an FXSAVE image's, 512),
+        // to put back if the second part faults.
+        let mut old = [0u8; 512];
+        let old = &mut old[..n.min(512)];
+        self.bus.load(addr, old)?;
+        self.bus.store(addr, &data[..n])?;
+        if let Err(f) = self.bus.store(0, &data[n..]) {
+            if old.len() == n {
+                self.bus.store(addr, old)?;
+            }
+            return Err(f);
+        }
+        Ok(())
+    }
+
+    fn fetch(&mut self, addr: u64, buf: &mut [u8]) -> (usize, Option<MemFault>) {
+        let Some(n) = self.split(addr, buf.len()) else { return self.bus.fetch(addr, buf) };
+        let (low, high) = buf.split_at_mut(n);
+        match self.bus.fetch(addr, low) {
+            (k, f) if k < n => (k, f),
+            _ => {
+                let (k, f) = self.bus.fetch(0, high);
+                (n + k, f)
+            }
+        }
+    }
+
+    fn cmpxchg(
+        &mut self,
+        addr: u64,
+        size: u8,
+        expected: u128,
+        new: u128,
+    ) -> Result<u128, MemFault> {
+        if self.split(addr, usize::from(size)).is_none() {
+            return self.bus.cmpxchg(addr, size, expected, new);
+        }
+        let len = usize::from(size);
+        let mut b = [0u8; 16];
+        self.load(addr, &mut b[..len])?;
+        let old = u128::from_le_bytes(b);
+        // x86 writes the old value back when the compare fails.
+        let put = if old == expected { new } else { old };
+        self.store(addr, &put.to_le_bytes()[..len])?;
+        Ok(old)
+    }
+
+    fn fence(&mut self) {
+        self.bus.fence();
+    }
+
+    fn rdtsc(&mut self) -> u64 {
+        self.bus.rdtsc()
+    }
+
+    fn tsc_aux(&mut self) -> u32 {
+        self.bus.tsc_aux()
+    }
+
+    fn rdrand(&mut self) -> Option<u64> {
+        self.bus.rdrand()
+    }
 }
 
 /// Executes one instruction; how many retired (REP iterations).

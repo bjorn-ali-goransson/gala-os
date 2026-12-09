@@ -91,7 +91,7 @@ fn compat(code: &[u8]) -> (Cpu, Flat) {
 
 /// Runs until an exit other than the budget's (a far transfer between
 /// the modes ends a run with `Exit::Budget`), at most `n` runs.
-fn go(cpu: &mut Cpu, mem: &mut Flat, n: u64) -> Exit {
+fn go<B: Bus>(cpu: &mut Cpu, mem: &mut B, n: u64) -> Exit {
     for _ in 0..n {
         match run(cpu, mem, n) {
             Exit::Budget => continue,
@@ -385,4 +385,191 @@ fn x87_exceptions_fault_at_the_next_waiting_instruction() {
         Exit::Exception { vector, .. } => assert_eq!((vector, cpu.rip), (UD, ud2)),
         e => panic!("{e:?}"),
     }
+}
+
+/// Memory at both ends of 32-bit code's 4 GiB and past it: the low 1
+/// MiB (from 0x1000 when `null` is unmapped), the page below 4 GiB and
+/// the page at 4 GiB, each byte its address's low byte plus a tag (0x10
+/// low, 0x20 below 4 GiB, 0x40 at 4 GiB), so a load says where it read.
+struct Ends {
+    low: Vec<u8>,
+    top: Vec<u8>,
+    above: Vec<u8>,
+    null: bool,
+}
+
+const TOP: u64 = 0xffff_f000;
+const ABOVE: u64 = 0x1_0000_0000;
+
+impl Ends {
+    fn new(null: bool) -> Self {
+        let fill = |tag: u8, n: usize| (0..n).map(|k| (k as u8).wrapping_add(tag)).collect();
+        Ends {
+            low: fill(0x10, 0x10_0000),
+            top: fill(0x20, 0x1000),
+            above: fill(0x40, 0x1000),
+            null,
+        }
+    }
+    fn byte(&mut self, a: u64, write: bool) -> Result<&mut u8, MemFault> {
+        let fault = MemFault { addr: a, present: false, write, fetch: false };
+        match a {
+            _ if a < 0x1000 && !self.null => Err(fault),
+            _ if a < 0x10_0000 => Ok(&mut self.low[a as usize]),
+            TOP..ABOVE => Ok(&mut self.top[(a - TOP) as usize]),
+            _ if (ABOVE..ABOVE + 0x1000).contains(&a) => Ok(&mut self.above[(a - ABOVE) as usize]),
+            _ => Err(fault),
+        }
+    }
+}
+
+impl Bus for Ends {
+    // The interpreter hands the platform linear addresses: an access is
+    // its bytes at `addr` on, as a 64-bit platform's memory has them.
+    fn load(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), MemFault> {
+        for k in 0..buf.len() {
+            self.byte(addr + k as u64, false)?;
+        }
+        for (k, b) in buf.iter_mut().enumerate() {
+            *b = *self.byte(addr + k as u64, false)?;
+        }
+        Ok(())
+    }
+    fn store(&mut self, addr: u64, data: &[u8]) -> Result<(), MemFault> {
+        for k in 0..data.len() {
+            self.byte(addr + k as u64, true)?;
+        }
+        for (k, &b) in data.iter().enumerate() {
+            *self.byte(addr + k as u64, true)? = b;
+        }
+        Ok(())
+    }
+    fn fetch(&mut self, addr: u64, buf: &mut [u8]) -> (usize, Option<MemFault>) {
+        for (k, slot) in buf.iter_mut().enumerate() {
+            match self.byte(addr + k as u64, false) {
+                Ok(b) => *slot = *b,
+                Err(f) => return (k, Some(MemFault { fetch: true, ..f })),
+            }
+        }
+        (buf.len(), None)
+    }
+    fn cmpxchg(
+        &mut self,
+        addr: u64,
+        size: u8,
+        expected: u128,
+        new: u128,
+    ) -> Result<u128, MemFault> {
+        let mut b = [0u8; 16];
+        self.load(addr, &mut b[..usize::from(size)])?;
+        let old = u128::from_le_bytes(b);
+        let put = if old == expected { new } else { old };
+        self.store(addr, &put.to_le_bytes()[..usize::from(size)])?;
+        Ok(old)
+    }
+    fn rdtsc(&mut self) -> u64 {
+        0
+    }
+}
+
+/// Compatibility mode at `CODE` with `code` there over `Ends`.
+fn ends(code: &[u8], null: bool) -> (Cpu, Ends) {
+    let mut mem = Ends::new(null);
+    mem.low[CODE as usize..CODE as usize + code.len()].copy_from_slice(code);
+    let mut cpu = Cpu { cs: CS32, rip: CODE, ..Cpu::default() };
+    cpu.gpr[RSP] = STACK;
+    (cpu, mem)
+}
+
+/// An access that starts below 4 GiB and runs past it wraps byte by byte
+/// to address 0, as the processor's linear address does in
+/// compatibility mode: observed on an Intel Xeon (a 64-bit Linux process
+/// in its 32-bit code segment, flat DS, the page below 4 GiB and the one
+/// at 4 GiB mapped, the null page not): `mov eax, [0xfffffffe]` and its
+/// store, 4 and 16-byte, fault with #PF at address 0 (error code 4 and
+/// 6, nothing written below 4 GiB), and touch nothing at 4 GiB; the SDM
+/// leaves an effective limit of 4 GiB to the implementation (Vol. 3A
+/// 5.3, #GP or not). Nothing of such an access reaches past 4 GiB, which
+/// is the 64-bit half of a WOW64 process.
+#[test]
+fn accesses_straddling_4_gib_wrap_to_0() {
+    let edge = 0xffff_fffe;
+    // mov eax, [ebx]: two bytes below 4 GiB, two at 0.
+    let (mut cpu, mut mem) = ends(&[0x8b, 0x03, 0x0f, 0x0b], true);
+    cpu.gpr[RBX] = edge;
+    go(&mut cpu, &mut mem, 10);
+    assert_eq!(cpu.gpr[RAX], 0x1110_1f1e);
+    // mov [ebx], eax.
+    let (mut cpu, mut mem) = ends(&[0x89, 0x03, 0x0f, 0x0b], true);
+    (cpu.gpr[RBX], cpu.gpr[RAX]) = (edge, 0xaabb_ccdd);
+    go(&mut cpu, &mut mem, 10);
+    assert_eq!((&mem.top[0xffe..], &mem.low[..2]), (&[0xdd, 0xcc][..], &[0xbb, 0xaa][..]));
+    assert_eq!(mem.above[..2], [0x40, 0x41]);
+    // movups xmm0, [ebx] eight bytes short of 4 GiB.
+    let (mut cpu, mut mem) = ends(&[0x0f, 0x10, 0x03, 0x0f, 0x0b], true);
+    cpu.gpr[RBX] = 0xffff_fff8;
+    go(&mut cpu, &mut mem, 10);
+    assert_eq!(cpu.xmm[0], 0x1716_1514_1312_1110_1f1e_1d1c_1b1a_1918);
+    // push eax with esp 2: the slot is 0xfffffffe.
+    let (mut cpu, mut mem) = ends(&[0x50, 0x0f, 0x0b], true);
+    (cpu.gpr[RSP], cpu.gpr[RAX]) = (2, 0x1234_5678);
+    go(&mut cpu, &mut mem, 10);
+    assert_eq!(
+        (cpu.gpr[RSP], &mem.top[0xffe..], &mem.low[..2]),
+        (edge, &[0x78, 0x56][..], &[0x34, 0x12][..])
+    );
+    // lock xadd [ebx], eax.
+    let (mut cpu, mut mem) = ends(&[0xf0, 0x0f, 0xc1, 0x03, 0x0f, 0x0b], true);
+    (cpu.gpr[RBX], cpu.gpr[RAX]) = (0xffff_ffff, 1);
+    go(&mut cpu, &mut mem, 10);
+    assert_eq!(cpu.gpr[RAX], 0x1211_101f);
+    assert_eq!((mem.top[0xfff], &mem.low[..3]), (0x20, &[0x10, 0x11, 0x12][..]));
+    // rep movsd from the edge into the low memory: the second element
+    // wraps.
+    let (mut cpu, mut mem) = ends(&[0xf3, 0xa5, 0x0f, 0x0b], true);
+    (cpu.gpr[RSI], cpu.gpr[RDI], cpu.gpr[RCX]) = (0xffff_fffa, 0x5000, 2);
+    go(&mut cpu, &mut mem, 10);
+    assert_eq!(mem.low[0x5000..0x5008], [0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x10, 0x11]);
+    assert_eq!((cpu.gpr[RSI], cpu.gpr[RDI]), (2, 0x5008));
+    // fld qword [ebx] (x87's operands wrap too), then fstp to the low
+    // memory.
+    let (mut cpu, mut mem) = ends(&[0xdd, 0x03, 0xdd, 0x1e, 0x0f, 0x0b], true);
+    (cpu.gpr[RBX], cpu.gpr[RSI]) = (0xffff_fffc, 0x6000);
+    go(&mut cpu, &mut mem, 10);
+    assert_eq!(mem.low[0x6000..0x6008], [0x1c, 0x1d, 0x1e, 0x1f, 0x10, 0x11, 0x12, 0x13]);
+    // Code across 4 GiB: mov eax, imm32 at 0xfffffffd takes its last two
+    // bytes from address 0; rip wraps to 2.
+    let (mut cpu, mut mem) = ends(&[], true);
+    mem.top[0xffd..].copy_from_slice(&[0xb8, 0xaa, 0xbb]);
+    mem.low[..4].copy_from_slice(&[0xcc, 0xdd, 0x0f, 0x0b]);
+    cpu.rip = 0xffff_fffd;
+    match go(&mut cpu, &mut mem, 10) {
+        Exit::Exception { vector, .. } => assert_eq!((vector, cpu.rip), (UD, 2)),
+        e => panic!("{e:?}"),
+    }
+    assert_eq!(cpu.gpr[RAX], 0xddcc_bbaa);
+
+    // The null page unmapped: #PF at 0, and a store writes nothing.
+    let (mut cpu, mut mem) = ends(&[0x8b, 0x03], false);
+    cpu.gpr[RBX] = edge;
+    match go(&mut cpu, &mut mem, 10) {
+        Exit::Exception { vector, error, cr2 } => {
+            assert_eq!((vector, error, cr2), (PF, 4, Some(0)))
+        }
+        e => panic!("{e:?}"),
+    }
+    let (mut cpu, mut mem) = ends(&[0x89, 0x03], false);
+    (cpu.gpr[RBX], cpu.gpr[RAX]) = (edge, 0xaabb_ccdd);
+    match go(&mut cpu, &mut mem, 10) {
+        Exit::Exception { vector, error, cr2 } => {
+            assert_eq!((vector, error, cr2), (PF, 6, Some(0)))
+        }
+        e => panic!("{e:?}"),
+    }
+    assert_eq!(mem.top[0xffe..], [0x1e, 0x1f]);
+    // 64-bit code does not wrap: the same load reads past 4 GiB.
+    let (mut cpu, mut mem) = ends(&[0x8b, 0x03, 0x0f, 0x0b], false);
+    (cpu.cs, cpu.gpr[RBX]) = (CS64, edge);
+    go(&mut cpu, &mut mem, 10);
+    assert_eq!(cpu.gpr[RAX], 0x4140_1f1e);
 }

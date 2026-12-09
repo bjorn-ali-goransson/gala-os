@@ -71,6 +71,10 @@ pub struct Sim {
     /// FPCR and FPSR (`fp`).
     pub fpcr: u64,
     pub fpsr: u64,
+    /// Ordered accesses and atomics may be unaligned (no alignment
+    /// fault): a processor unlike the Arm ARM's, which the 4 GiB test's
+    /// mutation runs on (`diff.rs`, `accesses_across_4_gib`).
+    pub align_lax: bool,
 }
 
 fn bits(w: u32, hi: u32, lo: u32) -> u32 {
@@ -758,7 +762,7 @@ impl Sim {
         if w & 0x3fff_fc00 == 0x38bf_c000 {
             let bytes = 1usize << bits(w, 31, 30);
             let addr = self.xs(rn);
-            if !addr.is_multiple_of(bytes as u64) {
+            if !self.align_lax && !addr.is_multiple_of(bytes as u64) {
                 return Err(Stop::Align { pc, addr, write: false });
             }
             let v = mem.load(addr, bytes).map_err(|e| fault(pc, addr, false, e))?;
@@ -779,7 +783,7 @@ impl Sim {
                 (1, 0) => 4,
                 _ => return Err(undefined),
             };
-            if !addr.is_multiple_of(bytes as u64) {
+            if !self.align_lax && !addr.is_multiple_of(bytes as u64) {
                 return Err(Stop::Align { pc, addr, write: true });
             }
             let old = mem.load(addr, bytes).map_err(|e| fault(pc, addr, true, e))?;
@@ -799,7 +803,7 @@ impl Sim {
             let bytes = 1usize << bits(w, 31, 30);
             let m = ones(8 * bytes as u32);
             let addr = self.xs(rn);
-            if !addr.is_multiple_of(bytes as u64) {
+            if !self.align_lax && !addr.is_multiple_of(bytes as u64) {
                 return Err(Stop::Align { pc, addr, write: true });
             }
             let old = mem.load(addr, bytes).map_err(|e| fault(pc, addr, true, e))?;
@@ -815,7 +819,7 @@ impl Sim {
                 return Err(undefined);
             }
             let addr = self.xs(rn);
-            if !addr.is_multiple_of(16) {
+            if !self.align_lax && !addr.is_multiple_of(16) {
                 return Err(Stop::Align { pc, addr, write: true });
             }
             let lo = mem.load(addr, 8).map_err(|e| fault(pc, addr, true, e))?;
@@ -835,7 +839,7 @@ impl Sim {
             let bytes = 1usize << size;
             let load = bits(w, 22, 22) == 1;
             let addr = self.xs(rn);
-            if !addr.is_multiple_of(bytes as u64) {
+            if !self.align_lax && !addr.is_multiple_of(bytes as u64) {
                 return Err(Stop::Align { pc, addr, write: !load });
             }
             if load {

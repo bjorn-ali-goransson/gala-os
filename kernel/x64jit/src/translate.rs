@@ -2261,14 +2261,20 @@ impl Translator<'_> {
             self.e(0)?;
         }
         let at = Size::of(size);
+        // An element is a plain access: in 32-bit code it is tested for
+        // running past 4 GiB (`wrap_falls_back`).
+        let bytes = u32::from(size);
         if movs {
             let src = addr(self, rsi)?;
+            self.wrap_falls_back(src, bytes)?;
             self.e(a64::ldr(at, v, src, 0))?;
             let dst = addr(self, rdi)?;
+            self.wrap_falls_back(dst, bytes)?;
             self.e(a64::str(at, v, dst, 0))?;
             self.e(a64::add_reg(aw, rsi, rsi, step))?;
         } else {
             let dst = addr(self, rdi)?;
+            self.wrap_falls_back(dst, bytes)?;
             self.e(a64::str(at, gpr(0), dst, 0))?;
         }
         self.e(a64::add_reg(aw, rdi, rdi, step))?;
@@ -3202,6 +3208,8 @@ impl Translator<'_> {
         self.rm(insn, next)?;
         if aligned {
             self.misaligned_faults(15)?;
+        } else {
+            self.wrap_falls_back(T0, 16)?;
         }
         // LDR Q is not ordered: the barrier keeps later loads and stores
         // after it, as an acquire would.
@@ -3261,6 +3269,24 @@ impl Translator<'_> {
         self.e(a64::tbz(SCRATCH, 12, 3))?;
         self.e(a64::movz(W::X64, SCRATCH, 1, 0))?;
         self.e(a64::ldr(Size::B, SCRATCH, SCRATCH, 0))
+    }
+
+    /// In 32-bit code, exit FALLBACK where a plain access of `bytes` at
+    /// `addr` (an address below 4 GiB, zero-extended) would run past 4
+    /// GiB: the interpreter makes it wrap to address 0, as the processor
+    /// does (ARCHITECTURE "The x64 JIT on ARM64", "32-bit code"). Only
+    /// plain accesses need it: an ordered access or an atomic that runs
+    /// past 4 GiB crosses a 16-byte boundary, an alignment fault (Arm
+    /// ARM, with FEAT_LSE2 or without), which the interpreter runs the
+    /// same way; an unaligned 16-byte store has `page_crossing_faults`.
+    /// No flags change.
+    fn wrap_falls_back(&mut self, addr: R, bytes: u32) -> Tr0 {
+        if !self.opt.m32 || bytes < 2 {
+            return Ok(());
+        }
+        self.e(a64::add_imm(W::X64, SCRATCH, addr, bytes - 1))?;
+        self.e(a64::tbz(SCRATCH, 32, 2))?;
+        self.e(a64::svc(exit::FALLBACK))
     }
 
     /// XCHG of register `b` (x86 number) with `a`.

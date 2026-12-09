@@ -1207,7 +1207,19 @@ on x86-64, unchanged.
   absolute disp32 (no RIP-relative), the opcodes long mode removed
   reinstated (PUSH/POP of ES/CS/SS/DS, PUSHA/POPA, CALL/JMP far direct,
   the BCD ones decoded for their length). Execution: every linear
-  address is the segment base plus the offset, wrapped at 4 GiB; the
+  address is the segment base plus the offset, wrapped at 4 GiB, and an
+  access (or an instruction's bytes) that starts below 4 GiB and runs
+  past it wraps byte by byte to address 0 (`exec::Linear` around the
+  platform's `Bus` for a run in 32-bit code: two parts, a split store
+  whole or not at all). That is the processor's behaviour as observed
+  on an Intel Xeon (a 64-bit Linux process's 32-bit code, flat DS:
+  `mov eax, [0xfffffffe]`, its store and a 16-byte MOVUPS fault with #PF
+  at address 0, nothing written below 4 GiB, nothing read at 4 GiB);
+  the SDM leaves an effective limit of 4 GiB to the implementation
+  (Vol. 3A 5.3, "Limit Checking"). On Windows the first 64 KiB are never
+  mapped, so such an access faults at 0; no 32-bit access reaches past 4
+  GiB, the 64-bit half of a WOW64 process. Named limit: a LOCKed access
+  split so is not atomic; the
   stack is esp (4-byte pushes, wrapping); branch targets are masked to
   32 bits (16 with 66). FS's base is the TEB32 (the scheduler's
   `set_teb32` -> `percpu::load_teb32` -> the thread's user FS base ->
@@ -1335,7 +1347,8 @@ on x86-64, unchanged.
 Its tests: `kernel/x64emu/tests/compat.rs` (the 32-bit encodings'
 lengths, the transitions through IRETQ and RETF, far transfers'
 selector checks, SYSCALL's #UD, esp's wrap, PUSHAD/POPAD, one-byte
-INC/DEC, 4 GiB wrap, string instructions on esi/edi/ecx, the selectors'
+INC/DEC, 4 GiB wrap, accesses and code running past 4 GiB wrapping
+to 0, string instructions on esi/edi/ecx, the selectors'
 values, #MF at the next waiting x87 instruction); `tests/native.rs`'s
 x87 oracle (above); `user/x87_test` (scenario `x87_test` and its twin
 `arm_x87_test`: 46 exact cases and the transcendentals with the
@@ -1733,10 +1746,16 @@ depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
   compares rips alone; a drop of a guest range drops both modes'
   blocks in it. Chaining, the budget, the return-address stack (in the
   TEB64, as for 64-bit code), self-modifying code and the faults'
-  mapping work as for 64-bit code. Named limit: a translated access
-  that straddles 4 GiB (an operand starting in the last bytes below
-  it) reads or writes past it instead of wrapping to address 0 as the
-  interpreter does.
+  mapping work as for 64-bit code. An access that runs past 4 GiB is
+  the interpreter's, which wraps it to address 0 (`exec::Linear`,
+  above): an ordered access or an atomic gets there by its alignment
+  fault (one that runs past 4 GiB crosses a 16-byte boundary, an
+  Alignment fault for LDAPR/LDAR/STLR and the LSE atomics with
+  FEAT_LSE2 or without), an unaligned 16-byte store by its
+  page-crossing test, and the plain accesses that have neither (a MOVS
+  or STOS element, an unaligned 16-byte load) by a test of their own in
+  32-bit code (`wrap_falls_back`: ADD and TBZ on bit 32, two
+  instructions run per access, else an exit FALLBACK).
 - **Floating point** (step 13; `x64jit::regs::fp`, `Options::fp`):
   ADD/SUB/MUL/DIV/SQRT/MIN/MAX in their SS, SD, PS and PD forms,
   CMPxx (every predicate, as lane masks), COMISS/UCOMISS/COMISD/UCOMISD
@@ -2057,6 +2076,11 @@ limits and halfway between integers) under random MXCSR (RC, DAZ, FTZ,
 masks), MXCSR and #XM compared too, each run counted as fast, fallen
 back or faulted (the simulator's floating point, `tests/sim/fp.rs`, is
 the Arm ARM's FPCR/FPSR pseudocode over `x64emu::fp`'s IEEE core);
+`accesses_across_4_gib`, 32-bit loads, stores, stack slots, atomics,
+SSE operands and string elements from the last 16 bytes below 4 GiB,
+the page at 4 GiB mapped and the null page not, translated against
+interpreted (its mutation: a processor without the alignment fault on
+ordered accesses must diverge);
 `locked_forms`, the LOCKed forms, XCHG with memory and the fences
 from random registers and memory, aligned (each must be translated),
 unaligned, read-only and unmapped, with and without FEAT_LSE, LDAPR or
