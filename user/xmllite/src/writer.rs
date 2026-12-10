@@ -1673,15 +1673,23 @@ extern "system" fn set_property(this: Obj, property: u32, value: isize) -> HResu
 /// WriteAttributes, WriteNode and WriteNodeShallow copy a reader's node
 /// into the document, which gala does not do: the ledger names the
 /// method and the program gets E_NOTIMPL.
-extern "system" fn write_attributes(_: Obj, _: Obj, _: i32) -> HResult {
+extern "system" fn write_attributes(
+    _this: Obj,
+    _reader: Obj,
+    _write_default_attributes: i32,
+) -> HResult {
     not_implemented(b"IXmlWriter::WriteAttributes")
 }
 
-extern "system" fn write_node(_: Obj, _: Obj, _: i32) -> HResult {
+extern "system" fn write_node(_this: Obj, _reader: Obj, _write_default_attributes: i32) -> HResult {
     not_implemented(b"IXmlWriter::WriteNode")
 }
 
-extern "system" fn write_node_shallow(_: Obj, _: Obj, _: i32) -> HResult {
+extern "system" fn write_node_shallow(
+    _this: Obj,
+    _reader: Obj,
+    _write_default_attributes: i32,
+) -> HResult {
     not_implemented(b"IXmlWriter::WriteNodeShallow")
 }
 
@@ -1832,39 +1840,345 @@ extern "system" fn flush(this: Obj) -> HResult {
     obj(this).hand_over()
 }
 
+// IXmlWriter's twenty-nine methods, as the ledger spells them and so
+// as a `trace_from=` value names them. The slots are named in
+// snake_case, as the reader's are, so each names its own method
+// rather than deriving it from a prefix, and a slot no directive
+// explains fails `cargo xtask gen-trace` -- which is how a method
+// added to the vtable cannot be left untraced. QueryInterface,
+// AddRef and Release are not wrapped: every program calls them on
+// every object and they say nothing about what it is trying to do.
+// gen-trace fn set_output IXmlWriter::SetOutput
+// gen-trace fn get_property IXmlWriter::GetProperty
+// gen-trace fn set_property IXmlWriter::SetProperty
+// gen-trace fn write_attributes IXmlWriter::WriteAttributes
+// gen-trace fn write_attribute_string IXmlWriter::WriteAttributeString
+// gen-trace fn write_cdata IXmlWriter::WriteCData
+// gen-trace fn write_char_entity IXmlWriter::WriteCharEntity
+// gen-trace fn write_chars IXmlWriter::WriteChars
+// gen-trace fn write_comment IXmlWriter::WriteComment
+// gen-trace fn write_doc_type IXmlWriter::WriteDocType
+// gen-trace fn write_element_string IXmlWriter::WriteElementString
+// gen-trace fn write_end_document IXmlWriter::WriteEndDocument
+// gen-trace fn write_end_element IXmlWriter::WriteEndElement
+// gen-trace fn write_entity_ref IXmlWriter::WriteEntityRef
+// gen-trace fn write_full_end_element IXmlWriter::WriteFullEndElement
+// gen-trace fn write_name IXmlWriter::WriteName
+// gen-trace fn write_nmtoken IXmlWriter::WriteNmToken
+// gen-trace fn write_node IXmlWriter::WriteNode
+// gen-trace fn write_node_shallow IXmlWriter::WriteNodeShallow
+// gen-trace fn write_pi IXmlWriter::WriteProcessingInstruction
+// gen-trace fn write_qualified_name IXmlWriter::WriteQualifiedName
+// gen-trace fn write_raw IXmlWriter::WriteRaw
+// gen-trace fn write_raw_chars IXmlWriter::WriteRawChars
+// gen-trace fn write_start_document IXmlWriter::WriteStartDocument
+// gen-trace fn write_start_element IXmlWriter::WriteStartElement
+// gen-trace fn write_string IXmlWriter::WriteString
+// gen-trace fn write_surrogate_char_entity IXmlWriter::WriteSurrogateCharEntity
+// gen-trace fn write_whitespace IXmlWriter::WriteWhitespace
+// gen-trace fn flush IXmlWriter::Flush
 /// IXmlWriter's vtable, in xmllite.h's order (`user/xmllite_test` calls
 /// every slot that takes no reader by its number).
 static WRITER_VTABLE: VTable<32> = VTable([
     query_interface as *const (),
     add_ref as *const (),
     release as *const (),
-    set_output as *const (),
-    get_property as *const (),
-    set_property as *const (),
-    write_attributes as *const (),
-    write_attribute_string as *const (),
-    write_cdata as *const (),
-    write_char_entity as *const (),
-    write_chars as *const (),
-    write_comment as *const (),
-    write_doc_type as *const (),
-    write_element_string as *const (),
-    write_end_document as *const (),
-    write_end_element as *const (),
-    write_entity_ref as *const (),
-    write_full_end_element as *const (),
-    write_name as *const (),
-    write_nmtoken as *const (),
-    write_node as *const (),
-    write_node_shallow as *const (),
-    write_pi as *const (),
-    write_qualified_name as *const (),
-    write_raw as *const (),
-    write_raw_chars as *const (),
-    write_start_document as *const (),
-    write_start_element as *const (),
-    write_string as *const (),
-    write_surrogate_char_entity as *const (),
-    write_whitespace as *const (),
-    flush as *const (),
+    traced::set_output as *const (),
+    traced::get_property as *const (),
+    traced::set_property as *const (),
+    traced::write_attributes as *const (),
+    traced::write_attribute_string as *const (),
+    traced::write_cdata as *const (),
+    traced::write_char_entity as *const (),
+    traced::write_chars as *const (),
+    traced::write_comment as *const (),
+    traced::write_doc_type as *const (),
+    traced::write_element_string as *const (),
+    traced::write_end_document as *const (),
+    traced::write_end_element as *const (),
+    traced::write_entity_ref as *const (),
+    traced::write_full_end_element as *const (),
+    traced::write_name as *const (),
+    traced::write_nmtoken as *const (),
+    traced::write_node as *const (),
+    traced::write_node_shallow as *const (),
+    traced::write_pi as *const (),
+    traced::write_qualified_name as *const (),
+    traced::write_raw as *const (),
+    traced::write_raw_chars as *const (),
+    traced::write_start_document as *const (),
+    traced::write_start_element as *const (),
+    traced::write_string as *const (),
+    traced::write_surrogate_char_entity as *const (),
+    traced::write_whitespace as *const (),
+    traced::flush as *const (),
 ]);
+
+// ==== generated by `cargo xtask gen-trace`: do not edit ====
+/// The wrapper of every vtable slot of this module: each records
+/// the first call that reaches its method, and every call at all
+/// once `trace_from=` has armed one (`cargo xtask gen-trace`).
+pub(crate) mod traced {
+    use super::*;
+    /// IXmlWriter::Flush, traced.
+    pub(super) extern "system" fn flush(this: Obj) -> HResult {
+        crate::traced!(b"IXmlWriter::Flush", [this]);
+        let answer = super::flush(this);
+        crate::answered_status!(b"IXmlWriter::Flush", answer);
+        answer
+    }
+    /// IXmlWriter::GetProperty, traced.
+    pub(super) extern "system" fn get_property(
+        this: Obj,
+        property: u32,
+        value: *mut isize,
+    ) -> HResult {
+        crate::traced!(b"IXmlWriter::GetProperty", [this, property, value]);
+        let answer = super::get_property(this, property, value);
+        crate::answered_status!(b"IXmlWriter::GetProperty", answer);
+        answer
+    }
+    /// IXmlWriter::SetOutput, traced.
+    pub(super) extern "system" fn set_output(this: Obj, output: Obj) -> HResult {
+        crate::traced!(b"IXmlWriter::SetOutput", [this, output]);
+        let answer = super::set_output(this, output);
+        crate::answered_status!(b"IXmlWriter::SetOutput", answer);
+        answer
+    }
+    /// IXmlWriter::SetProperty, traced.
+    pub(super) extern "system" fn set_property(this: Obj, property: u32, value: isize) -> HResult {
+        crate::traced!(b"IXmlWriter::SetProperty", [this, property, value]);
+        let answer = super::set_property(this, property, value);
+        crate::answered_status!(b"IXmlWriter::SetProperty", answer);
+        answer
+    }
+    /// IXmlWriter::WriteAttributeString, traced.
+    pub(super) extern "system" fn write_attribute_string(
+        this: Obj,
+        prefix: *const u16,
+        local: *const u16,
+        uri: *const u16,
+        value: *const u16,
+    ) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteAttributeString", [this, prefix, local, uri, value]);
+        let answer = super::write_attribute_string(this, prefix, local, uri, value);
+        crate::answered_status!(b"IXmlWriter::WriteAttributeString", answer);
+        answer
+    }
+    /// IXmlWriter::WriteAttributes, traced.
+    pub(super) extern "system" fn write_attributes(
+        _this: Obj,
+        _reader: Obj,
+        _write_default_attributes: i32,
+    ) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteAttributes", [_this, _reader, _write_default_attributes]);
+        let answer = super::write_attributes(_this, _reader, _write_default_attributes);
+        crate::answered_status!(b"IXmlWriter::WriteAttributes", answer);
+        answer
+    }
+    /// IXmlWriter::WriteCData, traced.
+    pub(super) extern "system" fn write_cdata(this: Obj, value: *const u16) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteCData", [this, value]);
+        let answer = super::write_cdata(this, value);
+        crate::answered_status!(b"IXmlWriter::WriteCData", answer);
+        answer
+    }
+    /// IXmlWriter::WriteCharEntity, traced.
+    pub(super) extern "system" fn write_char_entity(this: Obj, ch: u16) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteCharEntity", [this, ch]);
+        let answer = super::write_char_entity(this, ch);
+        crate::answered_status!(b"IXmlWriter::WriteCharEntity", answer);
+        answer
+    }
+    /// IXmlWriter::WriteChars, traced.
+    pub(super) extern "system" fn write_chars(this: Obj, chars: *const u16, count: u32) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteChars", [this, chars, count]);
+        let answer = super::write_chars(this, chars, count);
+        crate::answered_status!(b"IXmlWriter::WriteChars", answer);
+        answer
+    }
+    /// IXmlWriter::WriteComment, traced.
+    pub(super) extern "system" fn write_comment(this: Obj, value: *const u16) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteComment", [this, value]);
+        let answer = super::write_comment(this, value);
+        crate::answered_status!(b"IXmlWriter::WriteComment", answer);
+        answer
+    }
+    /// IXmlWriter::WriteDocType, traced.
+    pub(super) extern "system" fn write_doc_type(
+        this: Obj,
+        name: *const u16,
+        public: *const u16,
+        system: *const u16,
+        subset: *const u16,
+    ) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteDocType", [this, name, public, system, subset]);
+        let answer = super::write_doc_type(this, name, public, system, subset);
+        crate::answered_status!(b"IXmlWriter::WriteDocType", answer);
+        answer
+    }
+    /// IXmlWriter::WriteElementString, traced.
+    pub(super) extern "system" fn write_element_string(
+        this: Obj,
+        prefix: *const u16,
+        local: *const u16,
+        uri: *const u16,
+        value: *const u16,
+    ) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteElementString", [this, prefix, local, uri, value]);
+        let answer = super::write_element_string(this, prefix, local, uri, value);
+        crate::answered_status!(b"IXmlWriter::WriteElementString", answer);
+        answer
+    }
+    /// IXmlWriter::WriteEndDocument, traced.
+    pub(super) extern "system" fn write_end_document(this: Obj) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteEndDocument", [this]);
+        let answer = super::write_end_document(this);
+        crate::answered_status!(b"IXmlWriter::WriteEndDocument", answer);
+        answer
+    }
+    /// IXmlWriter::WriteEndElement, traced.
+    pub(super) extern "system" fn write_end_element(this: Obj) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteEndElement", [this]);
+        let answer = super::write_end_element(this);
+        crate::answered_status!(b"IXmlWriter::WriteEndElement", answer);
+        answer
+    }
+    /// IXmlWriter::WriteEntityRef, traced.
+    pub(super) extern "system" fn write_entity_ref(this: Obj, name: *const u16) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteEntityRef", [this, name]);
+        let answer = super::write_entity_ref(this, name);
+        crate::answered_status!(b"IXmlWriter::WriteEntityRef", answer);
+        answer
+    }
+    /// IXmlWriter::WriteFullEndElement, traced.
+    pub(super) extern "system" fn write_full_end_element(this: Obj) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteFullEndElement", [this]);
+        let answer = super::write_full_end_element(this);
+        crate::answered_status!(b"IXmlWriter::WriteFullEndElement", answer);
+        answer
+    }
+    /// IXmlWriter::WriteName, traced.
+    pub(super) extern "system" fn write_name(this: Obj, value: *const u16) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteName", [this, value]);
+        let answer = super::write_name(this, value);
+        crate::answered_status!(b"IXmlWriter::WriteName", answer);
+        answer
+    }
+    /// IXmlWriter::WriteNmToken, traced.
+    pub(super) extern "system" fn write_nmtoken(this: Obj, value: *const u16) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteNmToken", [this, value]);
+        let answer = super::write_nmtoken(this, value);
+        crate::answered_status!(b"IXmlWriter::WriteNmToken", answer);
+        answer
+    }
+    /// IXmlWriter::WriteNode, traced.
+    pub(super) extern "system" fn write_node(
+        _this: Obj,
+        _reader: Obj,
+        _write_default_attributes: i32,
+    ) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteNode", [_this, _reader, _write_default_attributes]);
+        let answer = super::write_node(_this, _reader, _write_default_attributes);
+        crate::answered_status!(b"IXmlWriter::WriteNode", answer);
+        answer
+    }
+    /// IXmlWriter::WriteNodeShallow, traced.
+    pub(super) extern "system" fn write_node_shallow(
+        _this: Obj,
+        _reader: Obj,
+        _write_default_attributes: i32,
+    ) -> HResult {
+        crate::traced!(
+            b"IXmlWriter::WriteNodeShallow",
+            [_this, _reader, _write_default_attributes]
+        );
+        let answer = super::write_node_shallow(_this, _reader, _write_default_attributes);
+        crate::answered_status!(b"IXmlWriter::WriteNodeShallow", answer);
+        answer
+    }
+    /// IXmlWriter::WriteProcessingInstruction, traced.
+    pub(super) extern "system" fn write_pi(
+        this: Obj,
+        name: *const u16,
+        value: *const u16,
+    ) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteProcessingInstruction", [this, name, value]);
+        let answer = super::write_pi(this, name, value);
+        crate::answered_status!(b"IXmlWriter::WriteProcessingInstruction", answer);
+        answer
+    }
+    /// IXmlWriter::WriteQualifiedName, traced.
+    pub(super) extern "system" fn write_qualified_name(
+        this: Obj,
+        local: *const u16,
+        uri: *const u16,
+    ) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteQualifiedName", [this, local, uri]);
+        let answer = super::write_qualified_name(this, local, uri);
+        crate::answered_status!(b"IXmlWriter::WriteQualifiedName", answer);
+        answer
+    }
+    /// IXmlWriter::WriteRaw, traced.
+    pub(super) extern "system" fn write_raw(this: Obj, value: *const u16) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteRaw", [this, value]);
+        let answer = super::write_raw(this, value);
+        crate::answered_status!(b"IXmlWriter::WriteRaw", answer);
+        answer
+    }
+    /// IXmlWriter::WriteRawChars, traced.
+    pub(super) extern "system" fn write_raw_chars(
+        this: Obj,
+        chars: *const u16,
+        count: u32,
+    ) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteRawChars", [this, chars, count]);
+        let answer = super::write_raw_chars(this, chars, count);
+        crate::answered_status!(b"IXmlWriter::WriteRawChars", answer);
+        answer
+    }
+    /// IXmlWriter::WriteStartDocument, traced.
+    pub(super) extern "system" fn write_start_document(this: Obj, standalone: u32) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteStartDocument", [this, standalone]);
+        let answer = super::write_start_document(this, standalone);
+        crate::answered_status!(b"IXmlWriter::WriteStartDocument", answer);
+        answer
+    }
+    /// IXmlWriter::WriteStartElement, traced.
+    pub(super) extern "system" fn write_start_element(
+        this: Obj,
+        prefix: *const u16,
+        local: *const u16,
+        uri: *const u16,
+    ) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteStartElement", [this, prefix, local, uri]);
+        let answer = super::write_start_element(this, prefix, local, uri);
+        crate::answered_status!(b"IXmlWriter::WriteStartElement", answer);
+        answer
+    }
+    /// IXmlWriter::WriteString, traced.
+    pub(super) extern "system" fn write_string(this: Obj, value: *const u16) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteString", [this, value]);
+        let answer = super::write_string(this, value);
+        crate::answered_status!(b"IXmlWriter::WriteString", answer);
+        answer
+    }
+    /// IXmlWriter::WriteSurrogateCharEntity, traced.
+    pub(super) extern "system" fn write_surrogate_char_entity(
+        this: Obj,
+        low: u16,
+        high: u16,
+    ) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteSurrogateCharEntity", [this, low, high]);
+        let answer = super::write_surrogate_char_entity(this, low, high);
+        crate::answered_status!(b"IXmlWriter::WriteSurrogateCharEntity", answer);
+        answer
+    }
+    /// IXmlWriter::WriteWhitespace, traced.
+    pub(super) extern "system" fn write_whitespace(this: Obj, value: *const u16) -> HResult {
+        crate::traced!(b"IXmlWriter::WriteWhitespace", [this, value]);
+        let answer = super::write_whitespace(this, value);
+        crate::answered_status!(b"IXmlWriter::WriteWhitespace", answer);
+        answer
+    }
+}

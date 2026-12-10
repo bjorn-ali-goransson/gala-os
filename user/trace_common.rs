@@ -365,6 +365,14 @@ impl<T> Arg for *mut T {
     }
 }
 
+// A WCHAR, which a character a program writes one at a time arrives as
+// (IXmlWriter::WriteCharEntity and the two halves of a surrogate pair).
+impl Arg for u16 {
+    fn word(&self) -> u64 {
+        u64::from(*self)
+    }
+}
+
 impl Arg for u32 {
     fn word(&self) -> u64 {
         u64::from(*self)

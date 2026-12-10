@@ -1418,7 +1418,7 @@ pub(crate) mod traced {
     pub(super) extern "system" fn get_attribute_count(this: Obj, count: *mut u32) -> HResult {
         crate::traced!(b"IXmlReader::GetAttributeCount", [this, count]);
         let answer = super::get_attribute_count(this, count);
-        crate::answered_call!(b"IXmlReader::GetAttributeCount", answer);
+        crate::answered_status!(b"IXmlReader::GetAttributeCount", answer);
         answer
     }
     /// IXmlReader::GetBaseUri, traced.
@@ -1429,28 +1429,28 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"IXmlReader::GetBaseUri", [_this, out, len]);
         let answer = super::get_base_uri(_this, out, len);
-        crate::answered_call!(b"IXmlReader::GetBaseUri", answer);
+        crate::answered_status!(b"IXmlReader::GetBaseUri", answer);
         answer
     }
     /// IXmlReader::GetDepth, traced.
     pub(super) extern "system" fn get_depth(this: Obj, depth: *mut u32) -> HResult {
         crate::traced!(b"IXmlReader::GetDepth", [this, depth]);
         let answer = super::get_depth(this, depth);
-        crate::answered_call!(b"IXmlReader::GetDepth", answer);
+        crate::answered_status!(b"IXmlReader::GetDepth", answer);
         answer
     }
     /// IXmlReader::GetLineNumber, traced.
     pub(super) extern "system" fn get_line_number(this: Obj, line: *mut u32) -> HResult {
         crate::traced!(b"IXmlReader::GetLineNumber", [this, line]);
         let answer = super::get_line_number(this, line);
-        crate::answered_call!(b"IXmlReader::GetLineNumber", answer);
+        crate::answered_status!(b"IXmlReader::GetLineNumber", answer);
         answer
     }
     /// IXmlReader::GetLinePosition, traced.
     pub(super) extern "system" fn get_line_position(this: Obj, position: *mut u32) -> HResult {
         crate::traced!(b"IXmlReader::GetLinePosition", [this, position]);
         let answer = super::get_line_position(this, position);
-        crate::answered_call!(b"IXmlReader::GetLinePosition", answer);
+        crate::answered_status!(b"IXmlReader::GetLinePosition", answer);
         answer
     }
     /// IXmlReader::GetLocalName, traced.
@@ -1461,7 +1461,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"IXmlReader::GetLocalName", [this, out, len]);
         let answer = super::get_local_name(this, out, len);
-        crate::answered_call!(b"IXmlReader::GetLocalName", answer);
+        crate::answered_status!(b"IXmlReader::GetLocalName", answer);
         answer
     }
     /// IXmlReader::GetNamespaceUri, traced.
@@ -1472,14 +1472,14 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"IXmlReader::GetNamespaceUri", [this, out, len]);
         let answer = super::get_namespace_uri(this, out, len);
-        crate::answered_call!(b"IXmlReader::GetNamespaceUri", answer);
+        crate::answered_status!(b"IXmlReader::GetNamespaceUri", answer);
         answer
     }
     /// IXmlReader::GetNodeType, traced.
     pub(super) extern "system" fn get_node_type(this: Obj, ty: *mut u32) -> HResult {
         crate::traced!(b"IXmlReader::GetNodeType", [this, ty]);
         let answer = super::get_node_type(this, ty);
-        crate::answered_call!(b"IXmlReader::GetNodeType", answer);
+        crate::answered_status!(b"IXmlReader::GetNodeType", answer);
         answer
     }
     /// IXmlReader::GetPrefix, traced.
@@ -1490,7 +1490,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"IXmlReader::GetPrefix", [this, out, len]);
         let answer = super::get_prefix(this, out, len);
-        crate::answered_call!(b"IXmlReader::GetPrefix", answer);
+        crate::answered_status!(b"IXmlReader::GetPrefix", answer);
         answer
     }
     /// IXmlReader::GetProperty, traced.
@@ -1501,7 +1501,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"IXmlReader::GetProperty", [this, property, value]);
         let answer = super::get_property(this, property, value);
-        crate::answered_call!(b"IXmlReader::GetProperty", answer);
+        crate::answered_status!(b"IXmlReader::GetProperty", answer);
         answer
     }
     /// IXmlReader::GetQualifiedName, traced.
@@ -1512,7 +1512,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"IXmlReader::GetQualifiedName", [this, out, len]);
         let answer = super::get_qualified_name(this, out, len);
-        crate::answered_call!(b"IXmlReader::GetQualifiedName", answer);
+        crate::answered_status!(b"IXmlReader::GetQualifiedName", answer);
         answer
     }
     /// IXmlReader::GetValue, traced.
@@ -1523,7 +1523,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"IXmlReader::GetValue", [this, out, len]);
         let answer = super::get_value(this, out, len);
-        crate::answered_call!(b"IXmlReader::GetValue", answer);
+        crate::answered_status!(b"IXmlReader::GetValue", answer);
         answer
     }
     /// IXmlReader::IsDefault, traced.
@@ -1555,35 +1555,35 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"IXmlReader::MoveToAttributeByName", [this, local, ns]);
         let answer = super::move_to_attribute_by_name(this, local, ns);
-        crate::answered_call!(b"IXmlReader::MoveToAttributeByName", answer);
+        crate::answered_status!(b"IXmlReader::MoveToAttributeByName", answer);
         answer
     }
     /// IXmlReader::MoveToElement, traced.
     pub(super) extern "system" fn move_to_element(this: Obj) -> HResult {
         crate::traced!(b"IXmlReader::MoveToElement", [this]);
         let answer = super::move_to_element(this);
-        crate::answered_call!(b"IXmlReader::MoveToElement", answer);
+        crate::answered_status!(b"IXmlReader::MoveToElement", answer);
         answer
     }
     /// IXmlReader::MoveToFirstAttribute, traced.
     pub(super) extern "system" fn move_to_first_attribute(this: Obj) -> HResult {
         crate::traced!(b"IXmlReader::MoveToFirstAttribute", [this]);
         let answer = super::move_to_first_attribute(this);
-        crate::answered_call!(b"IXmlReader::MoveToFirstAttribute", answer);
+        crate::answered_status!(b"IXmlReader::MoveToFirstAttribute", answer);
         answer
     }
     /// IXmlReader::MoveToNextAttribute, traced.
     pub(super) extern "system" fn move_to_next_attribute(this: Obj) -> HResult {
         crate::traced!(b"IXmlReader::MoveToNextAttribute", [this]);
         let answer = super::move_to_next_attribute(this);
-        crate::answered_call!(b"IXmlReader::MoveToNextAttribute", answer);
+        crate::answered_status!(b"IXmlReader::MoveToNextAttribute", answer);
         answer
     }
     /// IXmlReader::Read, traced.
     pub(super) extern "system" fn read(this: Obj, ty: *mut u32) -> HResult {
         crate::traced!(b"IXmlReader::Read", [this, ty]);
         let answer = super::read(this, ty);
-        crate::answered_call!(b"IXmlReader::Read", answer);
+        crate::answered_status!(b"IXmlReader::Read", answer);
         answer
     }
     /// IXmlReader::ReadValueChunk, traced.
@@ -1595,21 +1595,21 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"IXmlReader::ReadValueChunk", [this, buf, len, read]);
         let answer = super::read_value_chunk(this, buf, len, read);
-        crate::answered_call!(b"IXmlReader::ReadValueChunk", answer);
+        crate::answered_status!(b"IXmlReader::ReadValueChunk", answer);
         answer
     }
     /// IXmlReader::SetInput, traced.
     pub(super) extern "system" fn set_input(this: Obj, input: Obj) -> HResult {
         crate::traced!(b"IXmlReader::SetInput", [this, input]);
         let answer = super::set_input(this, input);
-        crate::answered_call!(b"IXmlReader::SetInput", answer);
+        crate::answered_status!(b"IXmlReader::SetInput", answer);
         answer
     }
     /// IXmlReader::SetProperty, traced.
     pub(super) extern "system" fn set_property(this: Obj, property: u32, value: isize) -> HResult {
         crate::traced!(b"IXmlReader::SetProperty", [this, property, value]);
         let answer = super::set_property(this, property, value);
-        crate::answered_call!(b"IXmlReader::SetProperty", answer);
+        crate::answered_status!(b"IXmlReader::SetProperty", answer);
         answer
     }
 }

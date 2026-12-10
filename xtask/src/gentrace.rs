@@ -77,6 +77,7 @@ fn is_plumbing(name: &str) -> bool {
         "_query_fn",
         "_release_fn",
         "_qi",
+        "_query_interface",
         "_QueryInterface",
         "_AddRef",
         "_Release",

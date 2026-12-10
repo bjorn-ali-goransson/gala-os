@@ -43,6 +43,14 @@ debug = true
 # SN step 1d; xtask `hotswap_variant`): release with a feature, in a
 # directory of their own (target/<triple>/hotswap-v2/), so the first
 # build's file is never overwritten by them.
+# gala in WebAssembly (ROADMAP WA; `cargo xtask wasm`, target/wasm):
+# optimized, without DWARF (megabytes a browser would download), with the
+# name section kept (strip none), so a trap's stack names its functions.
+[profile.wasm]
+inherits = "release"
+debug = false
+strip = "none"
+
 [profile.hotswap-v2]
 inherits = "release"
 
