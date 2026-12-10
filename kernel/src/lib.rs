@@ -354,6 +354,9 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
             warn!("desktop: presenter={name} is not a presenter (test, none); ignored");
         }
     }
+    if let Some(size) = cmdline.value("presenter_size") {
+        nt::desktop::set_local_presenter_size(size);
+    }
     // `profile=server` (ROADMAP SD): no graphical interface, ever.
     if cmdline.value("profile") == Some("server") {
         nt::desktop::set_server_profile();

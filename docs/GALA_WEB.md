@@ -129,10 +129,18 @@ downloads the module and the programs with progress (`fetchBytes`), and
 calls `mount`. Where it cannot run, it says which piece is missing
 (`missingFeatures`: SharedArrayBuffer, Atomics.wait, Workers, a shared
 memory, isolation; no service workers; a page still not isolated after
-the reload) instead of failing silently. Keys reach the kernel only
-while the canvas has the focus, which a line beside it says; a button
-sends the Windows key, which browsers and systems tend to keep; the
-kernel's log is behind a toggle (and the state dump writes to it).
+the reload) instead of failing silently. The page is the whole window:
+before Start, one button in its middle and a line of text; then gala's
+desktop fills the window at the window's size (`presenter_size=WxH` on
+the kernel's command line, no smaller than 1024x640: a smaller window
+gets the same shape, scaled down), keeping the frame's shape if the
+window changes later (the desktop is not resized while it runs; a
+kernel that does not take `presenter_size=` draws 1280x800, and the
+canvas takes that shape). Keys reach the kernel only while the canvas
+has the focus (its outline says so); a bar that waits above the top
+edge, coming down under the pointer or the keyboard's focus, sends the
+Windows key, which browsers and systems tend to keep, and holds the
+kernel's log behind a toggle (the state dump writes to it).
 
 Checks: `npm run check-try` in `web/` (website.yml runs it) serves the
 built `dist/` without COOP/COEP, as Pages does, and in Playwright's

@@ -1606,10 +1606,13 @@ code.cov-name {
 }
 
 /*
- * "gala in your browser" (/try/, Try.tsx): the explanation, then the
- * stage (Start, the download's progress, the canvas and its bar, the
- * kernel's log). The canvas keeps the desktop's 16:10 and scales to the
- * column; it is gala's own pixels, so it is never themed.
+ * "gala in your browser" (/try/, Try.tsx): the whole window. Before
+ * Start, one button in its middle; then the download's progress there,
+ * and gala's desktop filling the window, at the window's size (try.ts),
+ * its shape kept (--shape) if the window changes afterwards. The canvas
+ * is gala's own pixels, so it is never themed. The bar (the Windows key,
+ * the log) waits above the top edge and comes down under the pointer or
+ * the keyboard's focus, so it covers nothing of the desktop meanwhile.
  */
 button.btn {
   border: 0;
@@ -1626,51 +1629,71 @@ button.btn:disabled {
   cursor: default;
 }
 .try {
-  padding-top: clamp(2rem, 6vw, 4rem);
-  padding-bottom: 3rem;
-}
-.try h1 {
-  font-size: clamp(2rem, 5vw, 3rem);
-  font-weight: 650;
-  letter-spacing: -0.02em;
-}
-.try-slow {
-  margin-top: 1rem;
-  max-width: 70ch;
-  color: var(--ink-soft);
-}
-.try-stage {
-  margin-top: 2rem;
-  padding: 1.25rem;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--surface);
-}
-.try-start {
+  position: fixed;
+  inset: 0;
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
   align-items: center;
-  gap: 0.75rem 1.25rem;
+  justify-content: center;
+  gap: 1rem;
+  padding: var(--gutter);
+  background: var(--bg);
+  text-align: center;
 }
-.try-note {
+.try-launch {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1.25rem;
+}
+.try-launch .brand {
+  font-size: 1.5rem;
+}
+.try-launch .logo {
+  width: 2.5rem;
+}
+.try-go {
+  padding: 0.9rem 2.25rem;
+  font-size: 1.125rem;
+  border-radius: 999px;
+}
+.try-note,
+.try-links {
   margin: 0;
   color: var(--ink-soft);
   font-size: 0.875rem;
+}
+.try-links {
+  display: flex;
+  gap: 1.25rem;
+}
+.try-links a {
+  color: var(--ink-soft);
+}
+.try-center {
+  position: relative;
+  z-index: 2;
+  width: min(28rem, 100%);
+  transition: opacity 0.6s 2s;
+}
+.try-center.done {
+  opacity: 0;
+  pointer-events: none;
 }
 .try-blocked {
   padding: 0.75rem 1rem;
   border-inline-start: 4px solid var(--building);
   background: var(--building-soft);
   border-radius: 6px;
+  text-align: start;
 }
 .try-blocked p {
   margin: 0;
 }
-.try-stage progress {
+.try progress {
   display: block;
   width: 100%;
   height: 0.5rem;
-  margin-top: 0.75rem;
   accent-color: var(--accent);
 }
 .try-status {
@@ -1680,46 +1703,68 @@ button.btn:disabled {
   font-size: 0.875rem;
   font-variant-numeric: tabular-nums;
 }
-.try-screen {
-  margin-top: 0.75rem;
+.try-screen:not([hidden]) + .try-launch + .try-center .try-status {
+  display: inline-block;
+  padding: 0.35rem 0.75rem;
   border-radius: 6px;
-  outline: 2px solid transparent;
-  outline-offset: 2px;
+  background: rgb(0 0 0 / 0.6);
+  color: #fff;
 }
-.try-screen.has-keys {
-  outline-color: var(--accent);
+.try-screen {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--navy);
 }
 .try-screen canvas {
   display: block;
-  width: 100%;
-  height: auto;
-  aspect-ratio: 1280 / 800;
-  background: var(--navy);
-  border-radius: 6px;
+  width: min(100vw, 100dvh * var(--shape, 1.6));
+  height: min(100dvh, 100vw / var(--shape, 1.6));
   cursor: none;
   outline: none;
   touch-action: none;
 }
+.try-screen.has-keys canvas {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
 .try-bar {
+  position: fixed;
+  top: 0;
+  left: 50%;
+  z-index: 3;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 0.5rem 1rem;
-  margin-top: 0.75rem;
+  gap: 0.5rem;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--line);
+  border-top: 0;
+  border-radius: 0 0 10px 10px;
+  background: var(--surface);
+  transform: translate(-50%, calc(-100% + 6px));
+  transition: transform 0.2s;
+}
+.try-bar:hover,
+.try-bar:focus-within {
+  transform: translate(-50%, 0);
 }
 .try-bar .btn {
-  padding: 0.4rem 0.8rem;
-  font-size: 0.875rem;
+  padding: 0.35rem 0.75rem;
+  font-size: 0.8125rem;
 }
-.try-keys {
-  flex: 1 1 14rem;
-  color: var(--ink-soft);
-  font-size: 0.875rem;
+.try-bar .logo {
+  width: 1.4rem;
 }
 .try-log {
-  max-height: 40vh;
+  position: fixed;
+  inset-block: 3.25rem 1rem;
+  inset-inline-end: 1rem;
+  z-index: 3;
+  width: min(46rem, calc(100vw - 2rem));
   overflow: auto;
-  margin: 0.75rem 0 0;
+  margin: 0;
   padding: 0.75rem;
   border: 1px solid var(--line);
   border-radius: 6px;
@@ -1728,14 +1773,6 @@ button.btn:disabled {
   line-height: 1.35;
   white-space: pre-wrap;
   text-align: start;
-}
-.try .explain ul {
-  margin: 0;
-  padding-inline-start: 1.1rem;
-}
-.try-more {
-  margin-top: 2rem;
-  color: var(--ink-soft);
 }
 .try-teaser {
   display: flex;
