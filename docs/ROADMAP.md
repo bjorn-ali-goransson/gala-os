@@ -414,21 +414,26 @@ the source (parsed with `syn` in xtask), not by tests that hope to hit
 its symptom hours later; the scenarios then verify, they are not the
 only defence. Each analyzer has fixtures of its own (code it must flag
 and code it must not), which verify the analyzer. One entry point, `cargo xtask lint`, run by
-a committed git pre-commit hook (`core.hooksPath` to a tracked `hooks/`
-directory, set by xtask on first use), so every commit (a session's or
-a sub-agent's) passes through it; also what `cargo xtask test` runs
-first.
+the committed git pre-commit and pre-push hooks (`core.hooksPath` to a
+tracked `hooks/` directory, set by xtask on first use), so every commit
+(a session's or a sub-agent's) passes through it; also what `cargo
+xtask test` runs first. Neither hook runs anything heavier than that:
+nothing may depend on a hook having run -- it is one machine's, off
+until an xtask run enables it, and `--no-verify` turns it off -- so CI
+is where a change's conditions are kept, and the hooks stay cheap
+enough that skipping them is never worth it.
 
 **Next** (each lint with a test of its own: a fixture that must be
 flagged and one that must not):
 1. Done: `cargo xtask lint` (also first in `cargo xtask test`) and the
-   committed pre-commit hook, which any xtask run enables; the
-   analyzers and `cargo fmt --check`; `cargo xtask lint --full` adds
-   CI's Clippy commands, read from ci.yml's Clippy step (one list), and
-   the committed pre-push hook runs it.
+   committed pre-commit and pre-push hooks, which any xtask run
+   enables; the analyzers and `cargo fmt --check`. `cargo xtask lint
+   --full` adds CI's Clippy commands, read from ci.yml's Clippy step
+   (one list); it is run by hand before a pull request, not by a hook.
 2. Architecture code only in `kernel/src/arch`: done, the kernel's
    clippy for `aarch64-unknown-none-softfloat` and gala's DLLs' clippy and build
-   for `aarch64-pc-windows-msvc` (item PT; in the pre-push run).
+   for `aarch64-pc-windows-msvc` (item PT; in `cargo xtask lint --full`
+   and in CI).
 3. No check-then-sleep: `wait-site` (done) allows the kernel's raw
    `prepare_wait` only at the reviewed sites (each registers and tests
    its condition under the lock its waker takes); a new one needs a

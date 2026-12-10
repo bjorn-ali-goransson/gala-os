@@ -224,10 +224,13 @@ pub fn analyze(root: &Path) -> Result<Vec<Finding>> {
     Ok(findings)
 }
 
-/// Points git at the committed hooks (`hooks/pre-commit` runs `cargo xtask
-/// lint`), once: any xtask run in a checkout enables it, so every commit,
-/// a session's or a sub-agent's, is checked. A checkout without git, or
+/// Points git at the committed hooks (both `hooks/pre-commit` and
+/// `hooks/pre-push` run `cargo xtask lint`, and nothing heavier), once:
+/// any xtask run in a checkout enables them, so every commit, a
+/// session's or a sub-agent's, is checked. A checkout without git, or
 /// one whose hooks path was set to something else, is left alone.
+/// Nothing may depend on a hook having run -- CI is where a change's
+/// conditions are kept -- which is why `--full` is not in one.
 pub fn enable_hook(root: &Path) {
     let git = |args: &[&str]| {
         std::process::Command::new("git").args(args).current_dir(root).output().ok()
@@ -244,7 +247,8 @@ pub fn enable_hook(root: &Path) {
 
 /// The commands of CI's Clippy step (`.github/workflows/ci.yml`, the
 /// `run: |` block under `- name: Clippy`): one list, which CI and
-/// `cargo xtask lint --full` both run.
+/// `cargo xtask lint --full` both run (by hand before a pull request:
+/// no git hook runs the full list).
 pub fn ci_clippy(workflow: &str) -> Vec<String> {
     let mut lines = workflow.lines();
     let mut out = Vec::new();
