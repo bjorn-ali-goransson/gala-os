@@ -32,9 +32,9 @@
 //!   return while the callback goes on, but not the cleanup group's wait.
 //! - Timers (test_tp_timer): IsThreadpoolTimerSet is TRUE from
 //!   SetThreadpoolTimer until a NULL due time, also after a one-shot fired;
-//!   relative, absolute and zero due times; a 200 ms period fires three
-//!   times in about 600 ms; SetThreadpoolTimerEx says whether the timer
-//!   was set.
+//!   relative, absolute and zero due times, none before its time; a
+//!   200 ms period fires three times, each not before its 200 ms more;
+//!   SetThreadpoolTimerEx says whether the timer was set.
 //! - Waits (test_tp_wait, test_tp_wait_early_closure): the callback's
 //!   result is WAIT_OBJECT_0 (the wait took the semaphore's count) or
 //!   WAIT_TIMEOUT; a zero timeout fires at once; a NULL handle stops the
@@ -52,6 +52,14 @@
 //! it (a pool thread's description, the default pool's
 //! CallbackMayRunLong).
 //!
+//! No check takes a span of the clock to mean something happened (ARCHITECTURE
+//! "What a guest's clock follows"): what must come is waited for with no
+//! limit (`Checks::comes`, progress every 10 s), timers and timeouts are
+//! checked not to come early (`Checks::not_early`, with the times on a
+//! failure), and a callback that must be running while the main thread is
+//! in a call holds until SystemProcessInformation shows the main thread
+//! waiting there (`until_main_waits`).
+//!
 //! The same source builds `wow64_threadpool_test`, the 32-bit (x86)
 //! program. Prints `threadpool_test: ok` (`wow64_threadpool_test: ok`),
 //! or `<name>: check N got X (line L)` and exits with N.
@@ -60,7 +68,7 @@
 #![no_main]
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use ntrt as _;
 
 #[cfg(not(target_arch = "x86"))]
@@ -90,7 +98,10 @@ unsafe extern "system" {
     fn SetLastError(e: u32);
     fn CloseHandle(h: Handle) -> i32;
     fn Sleep(ms: u32);
-    fn GetTickCount() -> u32;
+    fn GetCurrentProcessId() -> u32;
+    fn QueryUnbiasedInterruptTime(t: *mut u64) -> i32;
+    fn VirtualAlloc(at: usize, size: usize, kind: u32, protect: u32) -> usize;
+    fn VirtualFree(at: usize, size: usize, kind: u32) -> i32;
     fn GetCurrentThreadId() -> u32;
     fn GetCurrentThread() -> Handle;
     fn GetModuleHandleW(name: *const u16) -> usize;
@@ -162,6 +173,15 @@ unsafe extern "system" {
     fn DisassociateCurrentThreadFromCallback(instance: Ptr);
     fn ReleaseSemaphoreWhenCallbackReturns(instance: Ptr, sem: Handle, count: u32);
     fn SetEventWhenCallbackReturns(instance: Ptr, event: Handle);
+}
+
+#[cfg_attr(
+    target_arch = "x86",
+    link(name = "ntdll", kind = "raw-dylib", import_name_type = "undecorated")
+)]
+#[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
+unsafe extern "system" {
+    fn NtQuerySystemInformation(class: u32, buf: *mut u8, len: u32, ret: *mut u32) -> i32;
 }
 
 const WAIT_OBJECT_0: u32 = 0;
@@ -284,6 +304,162 @@ fn info(what: &str, v: u64) {
         .print();
 }
 
+/// The interrupt time in 100 ns units: what a due time is counted in.
+fn now() -> u64 {
+    let mut t = 0;
+    // SAFETY: a valid output pointer.
+    unsafe { QueryUnbiasedInterruptTime(&mut t) };
+    t
+}
+
+/// 100 ns units per millisecond.
+const MS: u64 = 10_000;
+/// Windows' default tick (15.625 ms): how early a due time can be
+/// against the interrupt time read before it was set, as the system
+/// counts it from the last tick's time.
+const TICK: u64 = 156_250;
+
+/// Waits for `h` with no limit of the clock (what comes, comes when the
+/// machine gets to it: Windows promises no time), saying every 10 s how
+/// long it has waited and for which line. WaitForSingleObject's result.
+fn wait_long(h: Handle, line: u32) -> u32 {
+    let mut waited = 0;
+    loop {
+        // SAFETY: a handle of ours.
+        match unsafe { WaitForSingleObject(h, 10_000) } {
+            WAIT_TIMEOUT => {
+                waited += 10;
+                Line::new()
+                    .s(NAME.as_bytes())
+                    .s(b": still waiting (line ")
+                    .dec(line.into())
+                    .s(b") after ")
+                    .dec(waited)
+                    .s(b" s\r\n")
+                    .print();
+            }
+            r => return r,
+        }
+    }
+}
+
+/// KTHREAD_STATE Waiting.
+const WAITING: u32 = 5;
+
+/// Thread `tid`'s KTHREAD_STATE and KWAIT_REASON as
+/// SystemProcessInformation shows them (None: not listed, or the query
+/// failed). The x86 build reads WOW64's 32-bit records.
+fn thread_state(tid: u32) -> Option<(u32, u32)> {
+    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xc000_0004u32 as i32;
+    // Record sizes, and offsets of UniqueProcessId, a thread's
+    // UniqueThread and its ThreadState.
+    #[cfg(target_pointer_width = "64")]
+    const LAYOUT: [usize; 5] = [0x100, 0x50, 0x50, 0x30, 0x44];
+    #[cfg(target_pointer_width = "32")]
+    const LAYOUT: [usize; 5] = [0xb8, 0x40, 0x44, 0x24, 0x34];
+    // WaitReason follows ThreadState.
+    let [process_entry, thread_entry, pid_at, tid_at, state_at] = LAYOUT;
+    // SAFETY: plain call.
+    let pid = unsafe { GetCurrentProcessId() };
+    let mut size = 1 << 20;
+    loop {
+        // SAFETY: a new committed region, ours until freed below.
+        let at = unsafe { VirtualAlloc(0, size, 0x3000, 4) };
+        if at == 0 {
+            return None;
+        }
+        let mut ret = 0u32;
+        // SAFETY: the region, `size` bytes.
+        let st = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION,
+                at as *mut u8,
+                size as u32,
+                &mut ret,
+            )
+        };
+        // SAFETY: as above.
+        let buf = unsafe { core::slice::from_raw_parts(at as *const u8, size) };
+        let read = |at: usize| -> u32 {
+            buf.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        let mut found = None;
+        let mut rec = 0;
+        if st == 0 {
+            loop {
+                if read(rec + pid_at) == pid {
+                    found = (0..read(rec + 4) as usize)
+                        .map(|i| rec + process_entry + thread_entry * i)
+                        .find(|&t| read(t + tid_at) == tid)
+                        .map(|t| (read(t + state_at), read(t + state_at + 4)));
+                    break;
+                }
+                match read(rec) {
+                    0 => break,
+                    next => rec += next as usize,
+                }
+            }
+        }
+        // SAFETY: the region allocated above.
+        unsafe { VirtualFree(at, 0, 0x8000) };
+        if st == STATUS_INFO_LENGTH_MISMATCH && ret as usize > size {
+            size = ret as usize + (1 << 16);
+            continue;
+        }
+        return found;
+    }
+}
+
+/// The main thread, and whether it is entering the call a held callback
+/// waits for (`entering`).
+static MAIN_TID: AtomicU32 = AtomicU32::new(0);
+static ENTERING: AtomicU32 = AtomicU32::new(0);
+
+/// Runs `call` (on the main thread) with ENTERING set: a callback that
+/// must be running while the main thread is in that call
+/// (CloseThreadpoolCleanupGroupMembers, WaitForThreadpoolWorkCallbacks)
+/// holds in `until_main_waits` until it is.
+fn entering<R>(call: impl FnOnce() -> R) -> R {
+    ENTERING.store(1, Ordering::SeqCst);
+    let r = call();
+    ENTERING.store(0, Ordering::SeqCst);
+    r
+}
+
+/// In a callback: returns once the main thread has said it is entering
+/// the call under test and SystemProcessInformation shows it waiting
+/// there, however long that takes (a span of the clock, 100 ms here once,
+/// promises nothing about another thread having got somewhere). Says
+/// every 5 s how long it has held.
+fn until_main_waits() {
+    let began = now();
+    let mut said = began;
+    let main = MAIN_TID.load(Ordering::SeqCst);
+    loop {
+        // Waiting, for a reason (a thread that runs or is ready shows
+        // Running or Ready on Windows; gala shows Waiting for every
+        // thread and the reason only of one in a wait, Executive (0)
+        // otherwise).
+        if ENTERING.load(Ordering::SeqCst) != 0
+            && thread_state(main).is_some_and(|(state, reason)| state == WAITING && reason != 0)
+        {
+            return;
+        }
+        if now() - said >= 5_000 * MS {
+            said = now();
+            Line::new()
+                .s(NAME.as_bytes())
+                .s(b": a callback still waits for the main thread to wait in the call under test, after ")
+                .dec((said - began) / MS)
+                .s(b" ms\r\n")
+                .print();
+        }
+        // SAFETY: plain call.
+        unsafe { Sleep(1) };
+    }
+}
+
 struct Checks(u32);
 
 impl Checks {
@@ -319,12 +495,47 @@ impl Checks {
         self.ok(ret == 0 && e == error, ((ret as u64) << 32) | u64::from(e))
     }
 
-    /// `h` signaled within `ms` (or, with `want` WAIT_TIMEOUT, not).
+    /// `h` (not) signaled within `ms`: for what cannot come in any time
+    /// (WAIT_TIMEOUT), or a poll (0).
     #[track_caller]
     fn wait(&mut self, h: Handle, ms: u32, want: u32) -> Result<(), u32> {
         // SAFETY: a handle of ours.
         let r = unsafe { WaitForSingleObject(h, ms) };
         self.eq(r, want)
+    }
+
+    /// `h` signaled: what must come, waited for with no limit of the
+    /// clock (`wait_long`).
+    #[track_caller]
+    fn comes(&mut self, h: Handle) -> Result<(), u32> {
+        let r = wait_long(h, core::panic::Location::caller().line());
+        self.eq(r, WAIT_OBJECT_0)
+    }
+
+    /// `what` (a timer or a wait's timeout, due `due` after `set`) came
+    /// at `fired`, not early: the lower bound Windows promises, less a
+    /// tick. How late is the machine's. A failure prints the times.
+    #[track_caller]
+    fn not_early(&mut self, what: &[u8], set: u64, fired: u64, due: u64) -> Result<(), u32> {
+        let after = fired.wrapping_sub(set);
+        let ok = fired >= set && after + TICK >= due;
+        if !ok {
+            Line::new()
+                .s(NAME.as_bytes())
+                .s(b": ")
+                .s(what)
+                .s(b" came ")
+                .dec(after / 10)
+                .s(b" us after it was set, due after ")
+                .dec(due / 10)
+                .s(b" us (interrupt times ")
+                .dec(set)
+                .s(b", ")
+                .dec(fired)
+                .s(b")\r\n")
+                .print();
+        }
+        self.ok(ok, after / MS)
     }
 }
 
@@ -356,10 +567,17 @@ extern "system" fn release_cb(_i: Ptr, sem: Ptr) {
     release(sem as Handle, 1);
 }
 
+/// With HOLD set, busy_cb holds until the main thread waits in the call
+/// that cancels the rest (`until_main_waits`).
+static HOLD: AtomicU32 = AtomicU32::new(0);
+
 /// Counts runs and the most running at once; 30 ms each.
 extern "system" fn busy_cb(_i: Ptr, _context: Ptr, _work: Ptr) {
     let now = RUNNING.fetch_add(1, Ordering::SeqCst) + 1;
     MOST.fetch_max(now, Ordering::SeqCst);
+    if HOLD.load(Ordering::SeqCst) != 0 {
+        until_main_waits();
+    }
     // SAFETY: plain call.
     unsafe { Sleep(30) };
     RUNNING.fetch_sub(1, Ordering::SeqCst);
@@ -429,14 +647,14 @@ fn environments(c: &mut Checks) -> Result<(), u32> {
         // environment, the new pool, version 3's three priorities.
         let env = Env::v1(core::ptr::null_mut());
         c.eq(TrySubmitThreadpoolCallback(release_cb, sem as Ptr, &env) as u32, 1)?;
-        c.wait(sem, 1000, WAIT_OBJECT_0)?;
+        c.comes(sem)?;
         let env = Env::v1(pool);
         c.eq(TrySubmitThreadpoolCallback(release_cb, sem as Ptr, &env) as u32, 1)?;
-        c.wait(sem, 1000, WAIT_OBJECT_0)?;
+        c.comes(sem)?;
         for priority in 0..3 {
             let env = Env { priority, ..Env::v3(pool) };
             c.eq(TrySubmitThreadpoolCallback(release_cb, sem as Ptr, &env) as u32, 1)?;
-            c.wait(sem, 1000, WAIT_OBJECT_0)?;
+            c.comes(sem)?;
         }
         let env = Env { priority: 10, ..Env::v3(pool) };
         SetLastError(0);
@@ -449,7 +667,7 @@ fn environments(c: &mut Checks) -> Result<(), u32> {
         // expects ntdll's TpSimpleTryPost to refuse it).
         let env = Env { version: 9999, ..Env::v1(pool) };
         c.eq(TrySubmitThreadpoolCallback(release_cb, sem as Ptr, &env) as u32, 1)?;
-        c.wait(sem, 1000, WAIT_OBJECT_0)?;
+        c.comes(sem)?;
         // Not measured: whether such a version's priority is read.
         let env = Env { version: 9999, priority: 10, ..Env::v1(pool) };
         SetLastError(0);
@@ -459,7 +677,7 @@ fn environments(c: &mut Checks) -> Result<(), u32> {
             (r as u32 as u64) << 32 | u64::from(GetLastError()),
         );
         if r != 0 {
-            c.wait(sem, 1000, WAIT_OBJECT_0)?;
+            c.comes(sem)?;
         }
         // Not measured: an object made with such an environment.
         SetLastError(0);
@@ -519,28 +737,32 @@ fn one_thread(c: &mut Checks) -> Result<(), u32> {
         WaitForThreadpoolWorkCallbacks(work, 0);
         c.eq(COUNT.load(Ordering::SeqCst), 5)?;
         c.eq(MOST.load(Ordering::SeqCst), 1)?;
-        // Ten more, cancelled: fewer run.
+        // Ten more, cancelled: fewer run. The first holds until this
+        // thread waits in WaitForThreadpoolWorkCallbacks, which has
+        // cancelled the others by then.
         COUNT.store(0, Ordering::SeqCst);
+        HOLD.store(1, Ordering::SeqCst);
         for _ in 0..10 {
             SubmitThreadpoolWork(work);
         }
-        WaitForThreadpoolWorkCallbacks(work, 1);
+        entering(|| WaitForThreadpoolWorkCallbacks(work, 1));
+        HOLD.store(0, Ordering::SeqCst);
         c.ok(COUNT.load(Ordering::SeqCst) < 10, COUNT.load(Ordering::SeqCst).into())?;
         CloseThreadpoolWork(work);
         // test_tp_group_cancel: no other thread for a long callback.
         VALUE.store(7, Ordering::SeqCst);
         c.eq(TrySubmitThreadpoolCallback(may_run_long_cb, sem as Ptr, &env) as u32, 1)?;
-        c.wait(sem, 1000, WAIT_OBJECT_0)?;
+        c.comes(sem)?;
         c.eq(VALUE.load(Ordering::SeqCst), 0)?;
         info("CallbackMayRunLong at the maximum: error", SEEN.load(Ordering::SeqCst) as u64);
         // Not measured: the default pool's answer, a pool thread's name.
         VALUE.store(7, Ordering::SeqCst);
         TrySubmitThreadpoolCallback(may_run_long_cb, sem as Ptr, core::ptr::null());
-        c.wait(sem, 1000, WAIT_OBJECT_0)?;
+        c.comes(sem)?;
         info("CallbackMayRunLong in the default pool", VALUE.load(Ordering::SeqCst).into());
         VALUE.store(0, Ordering::SeqCst);
         TrySubmitThreadpoolCallback(describe_cb, sem as Ptr, &env);
-        c.wait(sem, 1000, WAIT_OBJECT_0)?;
+        c.comes(sem)?;
         info("pool thread description length", VALUE.load(Ordering::SeqCst).into());
         info("pool thread GetThreadDescription", SEEN.load(Ordering::SeqCst) as u64);
         CloseThreadpool(pool);
@@ -549,13 +771,13 @@ fn one_thread(c: &mut Checks) -> Result<(), u32> {
     Ok(())
 }
 
-/// test_tp_group_wait's callbacks: signal, give the main thread time to
-/// reach CloseThreadpoolCleanupGroupMembers, close their own object.
+/// test_tp_group_wait's callbacks: signal, hold until the main thread
+/// waits in CloseThreadpoolCleanupGroupMembers, close their own object.
 extern "system" fn work_close_cb(_i: Ptr, sem: Ptr, work: Ptr) {
     release(sem as Handle, 1);
     // SAFETY: plain calls; the object of this callback.
     unsafe {
-        Sleep(100);
+        until_main_waits();
         CloseThreadpoolWork(work);
     }
 }
@@ -564,7 +786,7 @@ extern "system" fn timer_close_cb(_i: Ptr, sem: Ptr, timer: Ptr) {
     release(sem as Handle, 1);
     // SAFETY: plain calls; the object of this callback.
     unsafe {
-        Sleep(100);
+        until_main_waits();
         CloseThreadpoolTimer(timer);
     }
 }
@@ -573,7 +795,7 @@ extern "system" fn wait_close_cb(_i: Ptr, sem: Ptr, wait: Ptr, _result: u32) {
     release(sem as Handle, 1);
     // SAFETY: plain calls; the object of this callback.
     unsafe {
-        Sleep(100);
+        until_main_waits();
         CloseThreadpoolWait(wait);
     }
 }
@@ -603,7 +825,7 @@ extern "system" fn hold_cb(instance: Ptr, sems: Ptr) {
         VALUE.store(CallbackMayRunLong(instance) as u32, Ordering::SeqCst);
         release((*sems)[1], 1);
         for _ in 0..4 {
-            if WaitForSingleObject((*sems)[0], 1000) != WAIT_OBJECT_0 {
+            if wait_long((*sems)[0], line!()) != WAIT_OBJECT_0 {
                 BAD.fetch_add(0x100, Ordering::SeqCst);
             }
         }
@@ -640,21 +862,22 @@ extern "system" fn cancel_count_cb(_object: Ptr, counter: Ptr) {
     unsafe { (*counter.cast::<AtomicU32>()).fetch_add(1, Ordering::SeqCst) };
 }
 
-/// Signals, then (still running when the members are closed) its wait
-/// must time out: the cancel callbacks come after it returns.
+/// Signals, holds until the main thread waits in
+/// CloseThreadpoolCleanupGroupMembers, then its wait must time out: the
+/// cancel callbacks come after it returns.
 extern "system" fn work_cancel_cb(_i: Ptr, sems: Ptr, _work: Ptr) {
     // SAFETY: the caller's semaphores.
     unsafe {
         let sems = sems.cast::<[Handle; 2]>();
         release((*sems)[1], 1);
+        until_main_waits();
         VALUE.store(WaitForSingleObject((*sems)[0], 200), Ordering::SeqCst);
     }
 }
 
 extern "system" fn simple_close_cb(_i: Ptr, sem: Ptr) {
     release(sem as Handle, 1);
-    // SAFETY: plain call.
-    unsafe { Sleep(100) };
+    until_main_waits();
 }
 
 fn groups(c: &mut Checks) -> Result<(), u32> {
@@ -672,25 +895,25 @@ fn groups(c: &mut Checks) -> Result<(), u32> {
         let work = CreateThreadpoolWork(work_close_cb, sem as Ptr, &env);
         c.ok(!work.is_null(), 0)?;
         SubmitThreadpoolWork(work);
-        c.wait(sem, 1000, WAIT_OBJECT_0)?;
-        CloseThreadpoolCleanupGroupMembers(group, 0, core::ptr::null_mut());
+        c.comes(sem)?;
+        entering(|| CloseThreadpoolCleanupGroupMembers(group, 0, core::ptr::null_mut()));
         let timer = CreateThreadpoolTimer(timer_close_cb, sem as Ptr, &env);
         c.ok(!timer.is_null(), 0)?;
         SetThreadpoolTimer(timer, &0, 0, 0);
-        c.wait(sem, 1000, WAIT_OBJECT_0)?;
-        CloseThreadpoolCleanupGroupMembers(group, 0, core::ptr::null_mut());
+        c.comes(sem)?;
+        entering(|| CloseThreadpoolCleanupGroupMembers(group, 0, core::ptr::null_mut()));
         let wait = CreateThreadpoolWait(wait_close_cb, sem as Ptr, &env);
         c.ok(!wait.is_null(), 0)?;
         SetThreadpoolWait(wait, INVALID_HANDLE_VALUE, &0);
-        c.wait(sem, 1000, WAIT_OBJECT_0)?;
-        CloseThreadpoolCleanupGroupMembers(group, 0, core::ptr::null_mut());
+        c.comes(sem)?;
+        entering(|| CloseThreadpoolCleanupGroupMembers(group, 0, core::ptr::null_mut()));
         // Without cancellation the members' queued callbacks run first.
         COUNT.store(0, Ordering::SeqCst);
         let work = CreateThreadpoolWork(busy_cb, core::ptr::null_mut(), &env);
         for _ in 0..3 {
             SubmitThreadpoolWork(work);
         }
-        CloseThreadpoolCleanupGroupMembers(group, 0, core::ptr::null_mut());
+        entering(|| CloseThreadpoolCleanupGroupMembers(group, 0, core::ptr::null_mut()));
         c.eq(COUNT.load(Ordering::SeqCst), 3)?;
 
         CloseThreadpool(pool);
@@ -701,7 +924,7 @@ fn groups(c: &mut Checks) -> Result<(), u32> {
         BAD.store(0, Ordering::SeqCst);
         let env = Env::v3(pool);
         c.eq(TrySubmitThreadpoolCallback(hold_cb, p(&sems), &env) as u32, 1)?;
-        c.wait(sem, 1000, WAIT_OBJECT_0)?;
+        c.comes(sem)?;
         c.eq(VALUE.load(Ordering::SeqCst), 0)?;
         let env = Env::v3(pool).group(group, Some(cancel_release_cb));
         let context = 0xdead_beef as Ptr;
@@ -710,8 +933,8 @@ fn groups(c: &mut Checks) -> Result<(), u32> {
         c.ok(!CreateThreadpoolTimer(unexpected_work, context, &env).is_null(), 0)?;
         c.ok(!CreateThreadpoolWait(unexpected_wait, context, &env).is_null(), 0)?;
         TID.store(0, Ordering::SeqCst);
-        CloseThreadpoolCleanupGroupMembers(group, 1, p(&sems));
-        c.wait(sem, 1000, WAIT_OBJECT_0)?;
+        entering(|| CloseThreadpoolCleanupGroupMembers(group, 1, p(&sems)));
+        c.comes(sem)?;
         c.eq(TID.load(Ordering::SeqCst), me)?;
         c.eq(BAD.load(Ordering::SeqCst), 0)?;
 
@@ -722,10 +945,10 @@ fn groups(c: &mut Checks) -> Result<(), u32> {
         VALUE.store(7, Ordering::SeqCst);
         SubmitThreadpoolWork(work);
         SubmitThreadpoolWork(work);
-        c.wait(sem, 1000, WAIT_OBJECT_0)?;
+        c.comes(sem)?;
         TID.store(0, Ordering::SeqCst);
-        CloseThreadpoolCleanupGroupMembers(group, 1, p(&sems));
-        c.wait(sems[0], 1000, WAIT_OBJECT_0)?;
+        entering(|| CloseThreadpoolCleanupGroupMembers(group, 1, p(&sems)));
+        c.comes(sems[0])?;
         c.eq(TID.load(Ordering::SeqCst), me)?;
         c.eq(VALUE.load(Ordering::SeqCst), WAIT_TIMEOUT)?;
         c.eq(BAD.load(Ordering::SeqCst), 0)?;
@@ -735,11 +958,11 @@ fn groups(c: &mut Checks) -> Result<(), u32> {
         let env = Env::v3(pool).group(group, Some(unexpected_cancel));
         let work = CreateThreadpoolWork(work_close_cb, sem as Ptr, &env);
         SubmitThreadpoolWork(work);
-        c.wait(sem, 1000, WAIT_OBJECT_0)?;
-        CloseThreadpoolCleanupGroupMembers(group, 1, core::ptr::null_mut());
+        c.comes(sem)?;
+        entering(|| CloseThreadpoolCleanupGroupMembers(group, 1, core::ptr::null_mut()));
         c.eq(TrySubmitThreadpoolCallback(simple_close_cb, sem as Ptr, &env) as u32, 1)?;
-        c.wait(sem, 1000, WAIT_OBJECT_0)?;
-        CloseThreadpoolCleanupGroupMembers(group, 1, p(&sems));
+        c.comes(sem)?;
+        entering(|| CloseThreadpoolCleanupGroupMembers(group, 1, p(&sems)));
         c.eq(BAD.load(Ordering::SeqCst), 0)?;
 
         // One cancel callback for an object with many queued callbacks.
@@ -747,11 +970,13 @@ fn groups(c: &mut Checks) -> Result<(), u32> {
         let env = Env::v3(pool).group(group, Some(cancel_count_cb));
         COUNT.store(0, Ordering::SeqCst);
         let work = CreateThreadpoolWork(busy_cb, core::ptr::null_mut(), &env);
+        HOLD.store(1, Ordering::SeqCst);
         for _ in 0..10 {
             SubmitThreadpoolWork(work);
         }
         TID.store(0, Ordering::SeqCst);
-        CloseThreadpoolCleanupGroupMembers(group, 1, p(&counter));
+        entering(|| CloseThreadpoolCleanupGroupMembers(group, 1, p(&counter)));
+        HOLD.store(0, Ordering::SeqCst);
         c.ok(COUNT.load(Ordering::SeqCst) < 10, COUNT.load(Ordering::SeqCst).into())?;
         c.eq(counter.load(Ordering::SeqCst), 1)?;
         c.eq(TID.load(Ordering::SeqCst), me)?;
@@ -780,14 +1005,22 @@ extern "system" fn event_on_return_cb(instance: Ptr, event: Ptr, _work: Ptr) {
 }
 
 /// Disassociates, then waits for the main thread's release (or, with
-/// `TIMEOUT` set, expects none within 100 ms).
+/// COUNT2 set, expects none within 100 ms).
 extern "system" fn disassociate_cb(instance: Ptr, sems: Ptr, _work: Ptr) {
     // SAFETY: the instance of this callback; the caller's semaphores.
     unsafe {
         let sems = sems.cast::<[Handle; 2]>();
         DisassociateCurrentThreadFromCallback(instance);
-        let ms = if COUNT2.load(Ordering::SeqCst) != 0 { 100 } else { 1000 };
-        VALUE.store(WaitForSingleObject((*sems)[0], ms), Ordering::SeqCst);
+        // In a group the main thread releases only after closing the
+        // members, which waits for this callback: the 100 ms run out
+        // whatever the machine's speed. Alone it releases after
+        // WaitForThreadpoolWorkCallbacks returned: that comes.
+        let r = if COUNT2.load(Ordering::SeqCst) != 0 {
+            WaitForSingleObject((*sems)[0], 100)
+        } else {
+            wait_long((*sems)[0], line!())
+        };
+        VALUE.store(r, Ordering::SeqCst);
         release((*sems)[1], 1);
     }
 }
@@ -800,11 +1033,11 @@ fn instances(c: &mut Checks) -> Result<(), u32> {
         // test_tp_instance.
         let env = Env::v3(pool);
         c.eq(TrySubmitThreadpoolCallback(semaphore_on_return_cb, p(&sems), &env) as u32, 1)?;
-        c.wait(sems[0], 1000, WAIT_OBJECT_0)?;
+        c.comes(sems[0])?;
         let env = Env { finalization: Some(finalization_cb), ..Env::v3(pool) };
         c.eq(TrySubmitThreadpoolCallback(semaphore_on_return_cb, p(&sems), &env) as u32, 1)?;
-        c.wait(sems[0], 1000, WAIT_OBJECT_0)?;
-        c.wait(sems[1], 1000, WAIT_OBJECT_0)?;
+        c.comes(sems[0])?;
+        c.comes(sems[1])?;
         let event = CreateEventW(0, 1, 0, core::ptr::null());
         let work = CreateThreadpoolWork(event_on_return_cb, event as Ptr, &Env::v3(pool));
         SubmitThreadpoolWork(work);
@@ -821,7 +1054,7 @@ fn instances(c: &mut Checks) -> Result<(), u32> {
         WaitForThreadpoolWorkCallbacks(work, 0);
         c.wait(sems[1], 100, WAIT_TIMEOUT)?;
         release(sems[0], 1);
-        c.wait(sems[1], 1000, WAIT_OBJECT_0)?;
+        c.comes(sems[1])?;
         c.eq(VALUE.load(Ordering::SeqCst), WAIT_OBJECT_0)?;
         CloseThreadpoolWork(work);
         // In a cleanup group, closing the members waits for it.
@@ -830,11 +1063,11 @@ fn instances(c: &mut Checks) -> Result<(), u32> {
         let env = Env::v3(pool).group(group, None);
         let work = CreateThreadpoolWork(disassociate_cb, p(&sems), &env);
         SubmitThreadpoolWork(work);
-        CloseThreadpoolCleanupGroupMembers(group, 0, core::ptr::null_mut());
+        entering(|| CloseThreadpoolCleanupGroupMembers(group, 0, core::ptr::null_mut()));
         release(sems[0], 1);
-        c.wait(sems[1], 1000, WAIT_OBJECT_0)?;
+        c.comes(sems[1])?;
         c.eq(VALUE.load(Ordering::SeqCst), WAIT_TIMEOUT)?;
-        c.wait(sems[0], 1000, WAIT_OBJECT_0)?;
+        c.comes(sems[0])?;
         CloseThreadpoolCleanupGroup(group);
         CloseThreadpool(pool);
         CloseHandle(sems[0]);
@@ -843,8 +1076,20 @@ fn instances(c: &mut Checks) -> Result<(), u32> {
     Ok(())
 }
 
+/// When timer_cb ran (the interrupt time), by run since FIRES was reset.
+static FIRES: AtomicUsize = AtomicUsize::new(0);
+static FIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 extern "system" fn timer_cb(_i: Ptr, sem: Ptr, _timer: Ptr) {
+    let n = FIRES.fetch_add(1, Ordering::SeqCst);
+    if let Some(at) = FIRED.get(n) {
+        at.store(now(), Ordering::SeqCst);
+    }
     release(sem as Handle, 1);
+}
+
+fn fired(n: usize) -> u64 {
+    FIRED[n].load(Ordering::SeqCst)
 }
 
 fn timers(c: &mut Checks) -> Result<(), u32> {
@@ -856,37 +1101,44 @@ fn timers(c: &mut Checks) -> Result<(), u32> {
         let timer = CreateThreadpoolTimer(timer_cb, sem as Ptr, &env);
         c.ok(!timer.is_null(), 0)?;
         c.eq(IsThreadpoolTimerSet(timer) as u32, 0)?;
-        // Relative: not within 100 ms, then within 200 more; still set.
+        // Relative: not before its 200 ms (when after them is the
+        // machine's: a window of the clock is no promise of Windows'); still
+        // set once it fired.
+        FIRES.store(0, Ordering::SeqCst);
+        let set = now();
         SetThreadpoolTimer(timer, &(-200 * 10_000), 0, 0);
         c.eq(IsThreadpoolTimerSet(timer) as u32, 1)?;
         WaitForThreadpoolTimerCallbacks(timer, 0);
-        c.wait(sem, 100, WAIT_TIMEOUT)?;
-        c.wait(sem, 200, WAIT_OBJECT_0)?;
+        c.comes(sem)?;
+        c.not_early(b"a relative 200 ms timer", set, fired(0), 200 * MS)?;
         c.eq(IsThreadpoolTimerSet(timer) as u32, 1)?;
         // Absolute.
-        let mut now = 0i64;
-        GetSystemTimeAsFileTime(&mut now);
-        SetThreadpoolTimer(timer, &(now + 200 * 10_000), 0, 0);
+        FIRES.store(0, Ordering::SeqCst);
+        let set = now();
+        let mut system = 0i64;
+        GetSystemTimeAsFileTime(&mut system);
+        SetThreadpoolTimer(timer, &(system + 200 * 10_000), 0, 0);
         c.eq(IsThreadpoolTimerSet(timer) as u32, 1)?;
-        c.wait(sem, 100, WAIT_TIMEOUT)?;
-        c.wait(sem, 200, WAIT_OBJECT_0)?;
+        c.comes(sem)?;
+        c.not_early(b"an absolute timer 200 ms ahead", set, fired(0), 200 * MS)?;
         c.eq(IsThreadpoolTimerSet(timer) as u32, 1)?;
         // Zero: at once.
         SetThreadpoolTimer(timer, &0, 0, 0);
         c.eq(IsThreadpoolTimerSet(timer) as u32, 1)?;
-        c.wait(sem, 50, WAIT_OBJECT_0)?;
+        c.comes(sem)?;
         SetThreadpoolTimer(timer, core::ptr::null(), 0, 0);
         c.eq(IsThreadpoolTimerSet(timer) as u32, 0)?;
         WaitForThreadpoolTimerCallbacks(timer, 1);
-        // Periodic: three times in about 600 ms.
+        // Periodic: three times, each not before its 200 ms more (about
+        // 600 ms for the three on an idle machine: printed).
+        FIRES.store(0, Ordering::SeqCst);
+        let set = now();
         SetThreadpoolTimer(timer, &(-200 * 10_000), 200, 0);
-        let start = GetTickCount();
-        for _ in 0..3 {
-            c.wait(sem, 1000, WAIT_OBJECT_0)?;
+        for n in 0..3 {
+            c.comes(sem)?;
+            c.not_early(b"a 200 ms period", set, fired(n), 200 * MS * (n as u64 + 1))?;
         }
-        let ticks = GetTickCount().wrapping_sub(start);
-        c.ok(ticks >= 500, ticks.into())?;
-        info("three periods of 200 ms took (ms)", ticks.into());
+        info("three periods of 200 ms took (ms)", (fired(2) - set) / MS);
         SetThreadpoolTimer(timer, core::ptr::null(), 0, 0);
         c.eq(IsThreadpoolTimerSet(timer) as u32, 0)?;
         WaitForThreadpoolTimerCallbacks(timer, 1);
@@ -905,6 +1157,9 @@ fn timers(c: &mut Checks) -> Result<(), u32> {
     Ok(())
 }
 
+/// When wait_cb last ran (the interrupt time).
+static WAIT_FIRED: AtomicU64 = AtomicU64::new(0);
+
 /// test_tp_wait's callback: 1 per WAIT_OBJECT_0, 0x10000 per timeout.
 extern "system" fn wait_cb(_i: Ptr, sem: Ptr, _wait: Ptr, result: u32) {
     match result {
@@ -912,6 +1167,7 @@ extern "system" fn wait_cb(_i: Ptr, sem: Ptr, _wait: Ptr, result: u32) {
         WAIT_TIMEOUT => COUNT.fetch_add(0x10000, Ordering::SeqCst),
         _ => BAD.fetch_add(1, Ordering::SeqCst),
     };
+    WAIT_FIRED.store(now(), Ordering::SeqCst);
     release(sem as Handle, 1);
 }
 
@@ -930,55 +1186,86 @@ fn waits(c: &mut Checks) -> Result<(), u32> {
         COUNT.store(0, Ordering::SeqCst);
         SetThreadpoolWait(wait1, sem, core::ptr::null());
         release(sem, 1);
-        c.wait(done, 1000, WAIT_OBJECT_0)?;
+        c.comes(done)?;
         c.eq(COUNT.load(Ordering::SeqCst), 1)?;
         c.wait(sem, 0, WAIT_TIMEOUT)?;
-        // A relative timeout.
+        // A relative timeout: WAIT_TIMEOUT, not before its 200 ms.
         COUNT.store(0, Ordering::SeqCst);
+        let set = now();
         SetThreadpoolWait(wait1, sem, &(-200 * 10_000));
-        c.wait(done, 100, WAIT_TIMEOUT)?;
-        c.wait(done, 300, WAIT_OBJECT_0)?;
+        c.comes(done)?;
         c.eq(COUNT.load(Ordering::SeqCst), 0x10000)?;
-        // An absolute timeout, signaled first.
+        c.not_early(
+            b"a wait's relative 200 ms timeout",
+            set,
+            WAIT_FIRED.load(Ordering::SeqCst),
+            200 * MS,
+        )?;
+        // An absolute timeout: the same.
         COUNT.store(0, Ordering::SeqCst);
-        let mut now = 0i64;
-        GetSystemTimeAsFileTime(&mut now);
-        SetThreadpoolWait(wait1, sem, &(now + 200 * 10_000));
-        c.wait(done, 100, WAIT_TIMEOUT)?;
+        let set = now();
+        let mut system = 0i64;
+        GetSystemTimeAsFileTime(&mut system);
+        SetThreadpoolWait(wait1, sem, &(system + 200 * 10_000));
+        c.comes(done)?;
+        c.eq(COUNT.load(Ordering::SeqCst), 0x10000)?;
+        c.not_early(
+            b"a wait's absolute timeout 200 ms ahead",
+            set,
+            WAIT_FIRED.load(Ordering::SeqCst),
+            200 * MS,
+        )?;
+        // An absolute timeout, signaled first: WAIT_OBJECT_0, the count
+        // taken. Signaled straight away; should the machine hold this
+        // thread past the due time first, the timeout comes first
+        // (Windows' answer too), the count stays, and the times on each
+        // side say it did.
+        COUNT.store(0, Ordering::SeqCst);
+        let set = now();
+        GetSystemTimeAsFileTime(&mut system);
+        SetThreadpoolWait(wait1, sem, &(system + 200 * 10_000));
         release(sem, 1);
-        c.wait(done, 100, WAIT_OBJECT_0)?;
-        c.eq(COUNT.load(Ordering::SeqCst), 1)?;
-        c.wait(sem, 0, WAIT_TIMEOUT)?;
+        let released = now();
+        c.comes(done)?;
+        if COUNT.load(Ordering::SeqCst) == 1 {
+            c.wait(sem, 0, WAIT_TIMEOUT)?;
+        } else {
+            info("the timeout came before the release (ms after set)", (released - set) / MS);
+            c.eq(COUNT.load(Ordering::SeqCst), 0x10000)?;
+            c.ok(released - set + TICK >= 200 * MS, (released - set) / MS)?;
+            c.wait(sem, 0, WAIT_OBJECT_0)?;
+        }
         // A zero timeout fires at once.
         COUNT.store(0, Ordering::SeqCst);
         SetThreadpoolWait(wait1, sem, &0);
-        c.wait(done, 100, WAIT_OBJECT_0)?;
+        c.comes(done)?;
         c.eq(COUNT.load(Ordering::SeqCst), 0x10000)?;
-        // A NULL handle stops the wait (the timeout argument unused).
-        SetThreadpoolWait(wait1, sem, &(-250 * 10_000));
+        // A NULL handle stops the wait (the timeout argument unused): a
+        // release once the call has returned is not taken, with no pause
+        // between the two (Windows' change is done when the call returns).
+        SetThreadpoolWait(wait1, sem, core::ptr::null());
         c.wait(done, 100, WAIT_TIMEOUT)?;
         SetThreadpoolWait(wait1, 0, 0xdead_beef as *const i64);
-        Sleep(50);
         release(sem, 1);
         c.wait(done, 100, WAIT_TIMEOUT)?;
         c.wait(sem, 0, WAIT_OBJECT_0)?;
         // INVALID_HANDLE_VALUE (the process) with a zero timeout.
         SetThreadpoolWait(wait1, INVALID_HANDLE_VALUE, &0);
-        c.wait(done, 100, WAIT_OBJECT_0)?;
-        // Two waits on one semaphore released once: one callback.
+        c.comes(done)?;
+        // Two waits on one semaphore released once: one callback (whether
+        // the waits have begun when it is released or not).
         CloseHandle(sem);
         sem = semaphore(2);
         COUNT.store(0, Ordering::SeqCst);
         SetThreadpoolWait(wait1, sem, core::ptr::null());
         SetThreadpoolWait(wait2, sem, core::ptr::null());
-        Sleep(50);
         release(sem, 1);
-        c.wait(done, 100, WAIT_OBJECT_0)?;
+        c.comes(done)?;
         c.wait(done, 100, WAIT_TIMEOUT)?;
         c.wait(sem, 0, WAIT_TIMEOUT)?;
         // ... and released twice: two.
         release(sem, 1);
-        c.wait(done, 100, WAIT_OBJECT_0)?;
+        c.comes(done)?;
         c.eq(COUNT.load(Ordering::SeqCst), 2)?;
         // A wait goes on while another wait's settings change many times
         // (each change ends the wait the last one began).
@@ -990,14 +1277,14 @@ fn waits(c: &mut Checks) -> Result<(), u32> {
             SetThreadpoolWait(wait1, 0, core::ptr::null());
         }
         release(sem, 1);
-        c.wait(done, 1000, WAIT_OBJECT_0)?;
+        c.comes(done)?;
         c.eq(COUNT.load(Ordering::SeqCst), 1)?;
         // Not measured: whether a wait that is over holds a handle.
         let mut before = 0u32;
         GetProcessHandleCount(GetCurrentProcess(), &mut before);
         SetThreadpoolWait(wait1, event, core::ptr::null());
         SetEvent(event);
-        c.wait(done, 1000, WAIT_OBJECT_0)?;
+        c.comes(done)?;
         WaitForThreadpoolWaitCallbacks(wait1, 0);
         let mut after = 0u32;
         GetProcessHandleCount(GetCurrentProcess(), &mut after);
@@ -1013,7 +1300,7 @@ fn waits(c: &mut Checks) -> Result<(), u32> {
         COUNT.store(0, Ordering::SeqCst);
         SetThreadpoolWait(wait1, timer, core::ptr::null());
         CloseHandle(timer);
-        c.wait(done, 300, WAIT_OBJECT_0)?;
+        c.comes(done)?;
         c.eq(COUNT.load(Ordering::SeqCst), 1)?;
         // SetThreadpoolWaitEx: TRUE when it stopped a pending wait.
         SetThreadpoolWait(wait1, sem, core::ptr::null());
@@ -1187,6 +1474,8 @@ fn io(c: &mut Checks) -> Result<(), u32> {
 
 fn run() -> Result<(), u32> {
     let mut c = Checks(0);
+    // SAFETY: plain call.
+    MAIN_TID.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
     pools(&mut c)?;
     environments(&mut c)?;
     one_thread(&mut c)?;

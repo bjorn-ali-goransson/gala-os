@@ -15,20 +15,39 @@ followed, an export in a `.gstub` section is a stub and does not count):
   load), and how many of those gala's DLLs export for real. A program's
   own DLLs are followed, not counted.
 
-Neither sees what a program looks up at run time (GetProcAddress) or the
-methods of COM interfaces, and an export that exists may still do only
-part of its job: these are upper bounds of what loads, not of what works.
+An import table names nothing a program finds with GetProcAddress, so
+with `--lookups <key>=<log>` a run's own lookups are added to that
+program's measure: the `looked up` ledger rows of a boot scenario's
+serial log (`tools/lookup_survey.py`, WORKFLOW "API coverage"), each
+(dll, export) pair the import tables did not already hold counted as a
+"dynamic" import of the program. Without a log the program keeps the
+import-table measure alone, and what it misses is in its `dynamic` block
+being absent rather than being zero.
+
+Nothing here sees the methods of COM interfaces, and an export that
+exists may still do only part of its job: these are upper bounds of what
+loads, not of what works.
 
 usage: python3 -I tools/api_coverage.py <gala dll dir> <windows-exports dir>
-           <prebuilt dir> [<office-survey dir>] > web/src/coverage.json
+           <prebuilt dir> [<office-survey dir>]
+           [--lookups <key>=<log> ...] > web/src/coverage.json
+       (<key> is a program's directory key below, or `office`)
 """
 import datetime, importlib.util, json, os, re, subprocess, sys
 from collections import defaultdict
 
 here = os.path.dirname(os.path.abspath(__file__))
-spec = importlib.util.spec_from_file_location("import_survey", os.path.join(here, "import_survey.py"))
-survey = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(survey)
+
+
+def sibling(name):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(here, name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+survey = sibling("import_survey")
+lookups = sibling("lookup_survey")
 
 # The programs measured: the prebuilt ones the boot scenarios run
 # (`target/prebuilt/<dir>`), each from the files named. A program that
@@ -56,6 +75,8 @@ REDIST = re.compile(r"(vcruntime|msvcp1|concrt|vccorlib|vcomp|mfc1)\d")
 # engines (WWLIB.DLL, PPCORE.DLL) with LoadLibrary.
 OFFICE = ("Microsoft Office (Word, Excel, PowerPoint)",
           ["WINWORD.EXE", "WWLIB.DLL", "EXCEL.EXE", "POWERPNT.EXE", "PPCORE.DLL"])
+# Office's key for `--lookups`; the others are PROGRAMS' directory keys.
+OFFICE_KEY = "office"
 
 
 def parse_imports(text):
@@ -115,6 +136,30 @@ def measure(files, roots):
     return need, seen
 
 
+def add_lookups(need, files, log):
+    """Adds a run's GetProcAddress lookups to `need` as "dynamic": every
+    (dll, export) pair of the log's `looked up` rows that is not already
+    an import of the program, the program's own DLLs left out as
+    `measure` leaves them out. Returns how many pairs the run added and
+    how many of those the run itself found nothing for."""
+    survey_of_run = lookups.Survey().read(log)
+    added, absent = 0, 0
+    for (dll, name), found in survey_of_run.names().items():
+        # A lookup in one of the program's own DLLs is the program
+        # asking itself; an ordinal names no function to count; and `?`
+        # is a module handle the loader knew nothing about, which says
+        # nothing about any DLL's exports.
+        if dll in files or dll == "?" or name.startswith("#") or not name or REDIST.match(dll):
+            continue
+        key = (survey.resolve(dll), name)
+        if key in need:
+            continue
+        need[key] = "dynamic"
+        added += 1
+        absent += not found
+    return added, absent
+
+
 def score(need):
     real = stub = 0
     absent = defaultdict(int)
@@ -127,21 +172,43 @@ def score(need):
     return real, stub, missing_dlls
 
 
-def program_entry(name, need, files_loaded, version=None):
+def program_entry(name, need, files_loaded, version=None, dynamic=None):
     real, stub, missing_dlls = score(need)
     static = {k: v for k, v in need.items() if v == "static"}
     sreal, sstub, _ = score(static)
     e = {"name": name, "files": len(files_loaded), "imports": len(need), "real": real, "stubs": stub,
          "static": {"imports": len(static), "real": sreal, "stubs": sstub},
          "missingDlls": missing_dlls[:8]}
+    if dynamic:
+        run = {k: v for k, v in need.items() if v == "dynamic"}
+        dreal, dstub, _ = score(run)
+        # `notFound` is the run's own answer and not gala's export
+        # tables': an export a later build has may still have been
+        # missing when the program asked for it.
+        e["dynamic"] = {"imports": len(run), "real": dreal, "stubs": dstub,
+                        "notFound": dynamic[1], "log": os.path.basename(dynamic[0])}
     if version: e["version"] = version
     return e
 
 
 def main():
-    gala_dir, win_dir, prebuilt = sys.argv[1:4]
-    office = sys.argv[4] if len(sys.argv) > 4 else None
+    args, logs = [], {}
+    rest = sys.argv[1:]
+    while rest:
+        a = rest.pop(0)
+        if a == "--lookups":
+            key, _, log = rest.pop(0).partition("=")
+            if not log:
+                sys.exit("api_coverage: --lookups takes <key>=<log>")
+            logs[key] = log
+        else:
+            args.append(a)
+    gala_dir, win_dir, prebuilt = args[0:3]
+    office = args[3] if len(args) > 3 else None
     survey.dlldir = gala_dir
+    unknown = set(logs) - {d for _, d, _ in PROGRAMS} - {OFFICE_KEY}
+    if unknown:
+        sys.exit(f"api_coverage: --lookups names no program: {' '.join(sorted(unknown))}")
 
     windows = defaultdict(set)
     with open(os.path.join(win_dir, "exports.tsv"), encoding="utf-8") as f:
@@ -170,7 +237,13 @@ def main():
         need, loaded = measure(files, roots)
         if not need:
             sys.exit(f"api_coverage: {name}: none of {roots} under {prebuilt}/{d}")
-        programs.append(program_entry(name, need, loaded))
+        dynamic = None
+        if d in logs:
+            added, absent = add_lookups(need, files, logs[d])
+            dynamic = (logs[d], absent)
+            if not added:
+                sys.exit(f"api_coverage: {name}: {logs[d]} holds no `looked up` ledger rows")
+        programs.append(program_entry(name, need, loaded, dynamic=dynamic))
     if office:
         files = dump_files(os.path.join(office, "imports"))
         need, loaded = measure(files, OFFICE[1])
@@ -179,7 +252,13 @@ def main():
             for line in f:
                 k, _, v = line.rstrip("\r\n").partition("\t")
                 over[k] = v
-        programs.append(program_entry(OFFICE[0], need, loaded, over.get("VersionToReport")))
+        dynamic = None
+        if OFFICE_KEY in logs:
+            added, absent = add_lookups(need, files, logs[OFFICE_KEY])
+            dynamic = (logs[OFFICE_KEY], absent)
+            if not added:
+                sys.exit(f"api_coverage: Office: {logs[OFFICE_KEY]} holds no `looked up` rows")
+        programs.append(program_entry(OFFICE[0], need, loaded, over.get("VersionToReport"), dynamic))
     programs.sort(key=lambda p: -p["real"] / p["imports"])
 
     for p in programs:

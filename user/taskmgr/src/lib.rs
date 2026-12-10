@@ -17,7 +17,14 @@
 //! - [`History`], a fixed ring of samples, [`line`], its points in a
 //!   box (a Performance graph's, a row's sparkline), and [`Trails`],
 //!   one ring pair per process behind the CPU and Memory columns'
-//!   sparklines.
+//!   sparklines;
+//! - [`parse_threads`], [`Hist`] and [`Stats`]: the kernel's per-thread
+//!   scheduling statistics (GalaTasks op 4), the percentiles read out of
+//!   its cumulative histograms over a chosen [`Window`], and
+//!   [`Stats::waits`], the blocked time split by what is waited on --
+//!   the Statistics view's model;
+//! - [`copy_text`]: what a view's Copy button puts on the clipboard, so
+//!   a view can be pasted to a person or an agent.
 //!
 //! `no_std` with `alloc`: `taskmgr.exe` is freestanding (`gala_heap`).
 
@@ -785,6 +792,744 @@ pub fn end_of(row: &Row, procs: &[Proc]) -> End {
 /// How long a Linux process has after SIGTERM before SIGKILL, in ms.
 pub const SIGTERM_GRACE_MS: u64 = 3000;
 
+// ---- Statistics (ROADMAP TM step 3) ----------------------------------------
+
+/// How many buckets a histogram the kernel sends has
+/// (`sched::stats::BUCKETS`), and how many wait classes there are.
+pub const BUCKETS: usize = 47;
+pub const CLASSES: usize = 10;
+/// A thread record's flags (`nt::tasks`).
+pub const TFLAG_LINUX: u32 = 1;
+pub const TFLAG_IDLE: u32 = 2;
+/// A thread record's size and the offsets inside it (`nt::tasks`).
+const THREAD_HEADER: usize = 32;
+const THREAD_FIXED: usize = 96;
+const HIST_BYTES: usize = 208;
+
+/// What a thread waits on, by the index the kernel sends
+/// (`sched::stats::WaitClass`).
+pub const WAIT_NAMES: [&str; CLASSES] =
+    ["-", "Event", "Timer", "Pipe", "Socket", "Disk", "Lock", "Input", "Process", "Other"];
+
+/// The name of wait class `k` ("?" for one this build does not know).
+pub fn wait_name(k: u32) -> &'static str {
+    WAIT_NAMES.get(k as usize).copied().unwrap_or("?")
+}
+
+/// A distribution of nanosecond spans as the kernel keeps it: counts in
+/// fixed log buckets, cumulative for the thread's life. Two samples are
+/// differenced ([`Hist::since`]) for the window a view shows, and the
+/// percentiles are read from the difference exactly as the kernel would
+/// read them from its own buckets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hist {
+    pub count: u64,
+    pub total_ns: u64,
+    pub buckets: [u32; BUCKETS],
+}
+
+impl Default for Hist {
+    fn default() -> Self {
+        Hist { count: 0, total_ns: 0, buckets: [0; BUCKETS] }
+    }
+}
+
+/// The largest span bucket `k` holds, in nanoseconds; `u64::MAX` for the
+/// last one, which has no top. The same reading as the kernel's
+/// (`sched::stats::Hist::top_of`): one bucket under a microsecond, one
+/// for the microsecond itself, then two an octave.
+pub fn bucket_top(k: usize) -> u64 {
+    match k {
+        0 => 1023,
+        1 => 2047,
+        k if k >= BUCKETS - 1 => u64::MAX,
+        k => {
+            let (e, half) = (k as u32 / 2, k as u32 % 2);
+            let step = 1u64 << (e - 1);
+            (((1u64 << e) + (half as u64 + 1) * step) << 10) - 1
+        }
+    }
+}
+
+impl Hist {
+    /// What this sample holds that `before` did not: the window between
+    /// the two. A counter that went backwards (a thread whose slot was
+    /// reused) contributes nothing rather than a huge count.
+    pub fn since(&self, before: &Hist) -> Hist {
+        let mut out = Hist {
+            count: self.count.saturating_sub(before.count),
+            total_ns: self.total_ns.saturating_sub(before.total_ns),
+            buckets: [0; BUCKETS],
+        };
+        for (k, b) in out.buckets.iter_mut().enumerate() {
+            *b = self.buckets[k].saturating_sub(before.buckets[k]);
+        }
+        out
+    }
+
+    /// How many spans the buckets hold (the count field is the kernel's
+    /// own and matches it unless a counter saturated).
+    pub fn counted(&self) -> u64 {
+        self.buckets.iter().map(|&c| u64::from(c)).sum()
+    }
+
+    /// The `per_mille`th percentile in nanoseconds: the top of the
+    /// bucket the sample at that rank falls in, so a reading never
+    /// understates. 0 when nothing is counted.
+    pub fn quantile(&self, per_mille: u32) -> u64 {
+        let total = self.counted();
+        if total == 0 {
+            return 0;
+        }
+        let rank = (total * u64::from(per_mille.min(1000))).div_ceil(1000).max(1);
+        let mut seen = 0u64;
+        for (k, &c) in self.buckets.iter().enumerate() {
+            seen += u64::from(c);
+            if seen >= rank {
+                return bucket_top(k);
+            }
+        }
+        bucket_top(BUCKETS - 1)
+    }
+
+    /// The mean span, in nanoseconds (0 with nothing counted).
+    pub fn mean_ns(&self) -> u64 {
+        self.total_ns.checked_div(self.count).unwrap_or(0)
+    }
+}
+
+/// One thread as the kernel lists it (GalaTasks op 4).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Thread {
+    /// The scheduler's id, which names the thread in the kernel's own
+    /// log lines and state dumps.
+    pub sched_id: u64,
+    /// 0 for a thread of the kernel's own.
+    pub pid: u64,
+    pub tid: u64,
+    pub cpu_ns: u64,
+    /// How long it has been in the wait it is in now (0: not waiting).
+    pub waiting_ns: u64,
+    pub switches: u32,
+    pub wait: u32,
+    pub wait_line: u32,
+    pub flags: u32,
+    /// The kernel's name for it.
+    pub name: String,
+    pub state: String,
+    /// The wait site's file, from `src/` on (empty: not waiting).
+    pub wait_file: String,
+    pub latency: Hist,
+    pub slice: Hist,
+    pub blocked: Hist,
+    pub blocked_by_class: [u64; CLASSES],
+}
+
+impl Thread {
+    pub fn is_linux(&self) -> bool {
+        self.flags & TFLAG_LINUX != 0
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.flags & TFLAG_IDLE != 0
+    }
+
+    /// `nt/pipe.rs:1234`, or empty when it is not waiting.
+    pub fn where_waiting(&self) -> String {
+        let mut s = String::new();
+        if self.wait_file.is_empty() {
+            return s;
+        }
+        s.push_str(&self.wait_file);
+        let _ = write!(s, ":{}", self.wait_line);
+        s
+    }
+}
+
+/// The threads' answer: (the monotonic time in ns, the processors, the
+/// threads). None for another layout, another bucket count or a short
+/// buffer: a program built against one layout never reads another's
+/// numbers as its own.
+pub fn parse_threads(b: &[u8]) -> Option<(u64, u32, Vec<Thread>)> {
+    if u32_at(b, 0)? != VERSION {
+        return None;
+    }
+    let count = u32_at(b, 4)? as usize;
+    let size = u32_at(b, 8)? as usize;
+    let cpus = u32_at(b, 12)?;
+    let now = u64_at(b, 16)?;
+    if u32_at(b, 24)? as usize != BUCKETS || u32_at(b, 28)? as usize != CLASSES {
+        return None;
+    }
+    let mut out = Vec::new();
+    for i in 0..count {
+        let r = THREAD_HEADER + size * i;
+        let text = |k: usize| -> Option<String> {
+            let at = u32_at(b, r + 56 + 8 * k)? as usize;
+            let n = u32_at(b, r + 60 + 8 * k)? as usize;
+            Some(String::from_utf8_lossy(b.get(at..at + n)?).into_owned())
+        };
+        let hist = |k: usize| -> Option<Hist> {
+            let at = r + THREAD_FIXED + HIST_BYTES * k;
+            let mut h =
+                Hist { count: u64_at(b, at)?, total_ns: u64_at(b, at + 8)?, ..Hist::default() };
+            for (j, bucket) in h.buckets.iter_mut().enumerate() {
+                *bucket = u32_at(b, at + 16 + 4 * j)?;
+            }
+            Some(h)
+        };
+        let classes = r + THREAD_FIXED + 3 * HIST_BYTES;
+        let mut by_class = [0u64; CLASSES];
+        for (k, ns) in by_class.iter_mut().enumerate() {
+            *ns = u64_at(b, classes + 8 * k)?;
+        }
+        out.push(Thread {
+            sched_id: u64_at(b, r)?,
+            pid: u64_at(b, r + 8)?,
+            tid: u64_at(b, r + 16)?,
+            cpu_ns: u64_at(b, r + 24)?,
+            waiting_ns: u64_at(b, r + 32)?,
+            switches: u32_at(b, r + 40)?,
+            wait: u32_at(b, r + 44)?,
+            wait_line: u32_at(b, r + 48)?,
+            flags: u32_at(b, r + 52)?,
+            name: text(0)?,
+            state: text(1)?,
+            wait_file: text(2)?,
+            latency: hist(0)?,
+            slice: hist(1)?,
+            blocked: hist(2)?,
+            blocked_by_class: by_class,
+        });
+    }
+    Some((now, cpus, out))
+}
+
+/// The window the Statistics view reads its numbers over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Window {
+    Second,
+    TenSeconds,
+    Minute,
+}
+
+/// Every window, in the order the view offers them.
+pub const WINDOWS: [Window; 3] = [Window::Second, Window::TenSeconds, Window::Minute];
+
+impl Window {
+    pub fn label(self) -> &'static str {
+        match self {
+            Window::Second => "1 s",
+            Window::TenSeconds => "10 s",
+            Window::Minute => "60 s",
+        }
+    }
+
+    /// How long it asks for, in nanoseconds.
+    pub fn ns(self) -> u64 {
+        match self {
+            Window::Second => 1_000_000_000,
+            Window::TenSeconds => 10_000_000_000,
+            Window::Minute => 60_000_000_000,
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Window::Second => 0,
+            Window::TenSeconds => 1,
+            Window::Minute => 2,
+        }
+    }
+}
+
+/// One thread's row of the Statistics view, over a window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StatRow {
+    pub sched_id: u64,
+    pub pid: u64,
+    pub tid: u64,
+    pub name: String,
+    pub state: String,
+    /// Its share of all the processors over the window, in per mille.
+    pub cpu: u32,
+    /// Context switches a second over the window.
+    pub switches: u32,
+    pub latency: Hist,
+    pub slice: Hist,
+    pub blocked: Hist,
+    /// What it waits on now, and for how long.
+    pub wait: u32,
+    pub waiting_ns: u64,
+    /// `nt/pipe.rs:1234` (empty: not waiting).
+    pub site: String,
+    pub flags: u32,
+}
+
+impl StatRow {
+    pub fn is_linux(&self) -> bool {
+        self.flags & TFLAG_LINUX != 0
+    }
+
+    /// A processor's idle thread: it runs when nothing else can, so its
+    /// processor time is the machine's idleness and not a busy thread.
+    pub fn is_idle(&self) -> bool {
+        self.flags & TFLAG_IDLE != 0
+    }
+}
+
+/// Blocked time by wait class over a window: the "where they wait" half.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WaitRow {
+    pub class: u32,
+    /// Nanoseconds the threads shown spent blocked in this class.
+    pub ns: u64,
+    /// Its share of all their blocked time, in per mille.
+    pub share: u32,
+    /// How many of them are waiting in it now.
+    pub waiting: u32,
+}
+
+/// The Statistics view's samples: the newest one, and one reference per
+/// window to difference it against.
+///
+/// The kernel's counters are cumulative, so a window is one subtraction
+/// (`Hist::since`) and the program keeps no ring of samples. A reference
+/// is replaced once it is older than its window, so the span a window
+/// actually covers runs from the window's length down to one refresh and
+/// is always said in the view and in the Copy text
+/// ([`Stats::rows`] returns it): the windows tumble rather than slide,
+/// which is what keeps the cost one sample per window instead of sixty.
+#[derive(Default)]
+pub struct Stats {
+    now_ns: u64,
+    threads: Vec<Thread>,
+    /// Per window: when the reference was taken, and it.
+    refs: [(u64, Vec<Thread>); 3],
+}
+
+impl Stats {
+    /// A new sample. The reference of every window older than it is
+    /// replaced by the sample it replaces, so each window keeps the
+    /// oldest sample still inside it.
+    pub fn update(&mut self, now_ns: u64, threads: Vec<Thread>) {
+        for window in WINDOWS {
+            let slot = &mut self.refs[window.index()];
+            let stale = slot.1.is_empty() || now_ns.saturating_sub(slot.0) > window.ns();
+            if stale {
+                *slot = (self.now_ns, core::mem::take(&mut self.threads));
+            }
+        }
+        // The first sample is every window's reference, so nothing is
+        // read over a span of zero.
+        for window in WINDOWS {
+            if self.refs[window.index()].1.is_empty() {
+                self.refs[window.index()] = (now_ns, threads.clone());
+            }
+        }
+        self.now_ns = now_ns;
+        self.threads = threads;
+    }
+
+    /// The newest sample's threads.
+    pub fn threads(&self) -> &[Thread] {
+        &self.threads
+    }
+
+    pub fn now_ns(&self) -> u64 {
+        self.now_ns
+    }
+
+    /// The span `window` actually covers now, in nanoseconds (0 before
+    /// the second sample).
+    pub fn span_ns(&self, window: Window) -> u64 {
+        self.now_ns.saturating_sub(self.refs[window.index()].0)
+    }
+
+    /// The rows for `window` on `cpus` processors, sorted by `sort` and
+    /// filtered by `filter` (a thread's name, its process's PID or its
+    /// TID, its state, its wait class or its wait site).
+    pub fn rows(&self, window: Window, cpus: u32, sort: StatSort, filter: &str) -> Vec<StatRow> {
+        let span = self.span_ns(window);
+        let before = &self.refs[window.index()].1;
+        let mut out: Vec<StatRow> = Vec::new();
+        for t in &self.threads {
+            let was = before.iter().find(|b| b.sched_id == t.sched_id);
+            let zero = Thread::default();
+            let was = was.unwrap_or(&zero);
+            let cpu_ns = t.cpu_ns.saturating_sub(was.cpu_ns);
+            let all = span.saturating_mul(u64::from(cpus.max(1)));
+            let row = StatRow {
+                sched_id: t.sched_id,
+                pid: t.pid,
+                tid: t.tid,
+                name: t.name.clone(),
+                state: t.state.clone(),
+                cpu: (cpu_ns * 1000).checked_div(all).unwrap_or(0).min(1000) as u32,
+                switches: (u64::from(t.switches.wrapping_sub(was.switches)) * 1_000_000_000)
+                    .checked_div(span)
+                    .unwrap_or(0)
+                    .min(u64::from(u32::MAX)) as u32,
+                latency: t.latency.since(&was.latency),
+                slice: t.slice.since(&was.slice),
+                blocked: t.blocked.since(&was.blocked),
+                wait: t.wait,
+                waiting_ns: t.waiting_ns,
+                site: t.where_waiting(),
+                flags: t.flags,
+            };
+            if stat_matches(&row, filter) {
+                out.push(row);
+            }
+        }
+        sort_stats(&mut out, sort);
+        out
+    }
+
+    /// Blocked time by wait class over `window`, for the threads in
+    /// `rows`: every class that has any, largest first, with its share
+    /// and how many of the rows are waiting in it now.
+    pub fn waits(&self, window: Window, rows: &[StatRow]) -> Vec<WaitRow> {
+        let before = &self.refs[window.index()].1;
+        let mut ns = [0u64; CLASSES];
+        let mut waiting = [0u32; CLASSES];
+        for row in rows {
+            let Some(t) = self.threads.iter().find(|t| t.sched_id == row.sched_id) else {
+                continue;
+            };
+            let zero = Thread::default();
+            let was = before.iter().find(|b| b.sched_id == t.sched_id).unwrap_or(&zero);
+            for (k, total) in ns.iter_mut().enumerate() {
+                *total = total
+                    .saturating_add(t.blocked_by_class[k].saturating_sub(was.blocked_by_class[k]));
+            }
+            if t.waiting_ns != 0 {
+                let k = (t.wait as usize).min(CLASSES - 1);
+                waiting[k] += 1;
+            }
+        }
+        let total: u64 = ns.iter().sum();
+        let mut out: Vec<WaitRow> = (0..CLASSES)
+            .filter(|&k| ns[k] != 0 || waiting[k] != 0)
+            .map(|k| WaitRow {
+                class: k as u32,
+                ns: ns[k],
+                share: (ns[k] * 1000).checked_div(total).unwrap_or(0) as u32,
+                waiting: waiting[k],
+            })
+            .collect();
+        out.sort_by(|a, b| b.ns.cmp(&a.ns).then(a.class.cmp(&b.class)));
+        out
+    }
+}
+
+/// The Statistics view's columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatColumn {
+    Thread,
+    Pid,
+    Cpu,
+    Switches,
+    LatencyP50,
+    LatencyP95,
+    LatencyP99,
+    SliceP50,
+    BlockedP50,
+    BlockedP95,
+    BlockedP99,
+    Wait,
+    Waiting,
+    Site,
+}
+
+impl StatColumn {
+    pub fn title(self) -> &'static str {
+        match self {
+            StatColumn::Thread => "Thread",
+            StatColumn::Pid => "PID",
+            StatColumn::Cpu => "CPU",
+            StatColumn::Switches => "Switch/s",
+            StatColumn::LatencyP50 => "Lat p50",
+            StatColumn::LatencyP95 => "Lat p95",
+            StatColumn::LatencyP99 => "Lat p99",
+            StatColumn::SliceP50 => "Slice p50",
+            StatColumn::BlockedP50 => "Blk p50",
+            StatColumn::BlockedP95 => "Blk p95",
+            StatColumn::BlockedP99 => "Blk p99",
+            StatColumn::Wait => "Wait",
+            StatColumn::Waiting => "Waiting",
+            StatColumn::Site => "Where",
+        }
+    }
+
+    /// The unit the column's numbers are in, for the Copy text's header.
+    /// A span carries its own in the cell (`span`: "400 us", "1.5 ms",
+    /// "2.3 s"), since a thread's waits run from microseconds to
+    /// minutes and one unit for the column would print either zeroes or
+    /// a wall of digits.
+    pub fn unit(self) -> &'static str {
+        match self {
+            StatColumn::Cpu => "%",
+            StatColumn::Switches => "per second",
+            _ => "",
+        }
+    }
+
+    /// Numbers sort largest first at the first click, as Windows does.
+    pub fn descending_first(self) -> bool {
+        !matches!(self, StatColumn::Thread | StatColumn::Wait | StatColumn::Site)
+    }
+
+    pub fn is_number(self) -> bool {
+        !matches!(self, StatColumn::Thread | StatColumn::Wait | StatColumn::Site)
+    }
+}
+
+/// Every column, in the order the view shows them.
+pub const STAT_COLUMNS: [StatColumn; 14] = [
+    StatColumn::Thread,
+    StatColumn::Pid,
+    StatColumn::Cpu,
+    StatColumn::Switches,
+    StatColumn::LatencyP50,
+    StatColumn::LatencyP95,
+    StatColumn::LatencyP99,
+    StatColumn::SliceP50,
+    StatColumn::BlockedP50,
+    StatColumn::BlockedP95,
+    StatColumn::BlockedP99,
+    StatColumn::Wait,
+    StatColumn::Waiting,
+    StatColumn::Site,
+];
+
+/// How the Statistics view's rows are sorted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatSort {
+    pub column: StatColumn,
+    pub descending: bool,
+}
+
+impl Default for StatSort {
+    /// The busiest threads first, which is what the view is for.
+    fn default() -> Self {
+        StatSort { column: StatColumn::Cpu, descending: true }
+    }
+}
+
+impl StatSort {
+    pub fn clicked(self, column: StatColumn) -> StatSort {
+        if self.column == column {
+            StatSort { column, descending: !self.descending }
+        } else {
+            StatSort { column, descending: column.descending_first() }
+        }
+    }
+}
+
+/// A thread's name as a row shows it: the kernel's name for it with its
+/// TID, or its scheduler id for a thread of the kernel's own (which has
+/// no TID).
+pub fn thread_label(row: &StatRow) -> String {
+    let mut s = String::from(if row.name.is_empty() { "?" } else { &row.name });
+    if row.tid != 0 {
+        let _ = write!(s, " ({})", row.tid);
+    } else {
+        let _ = write!(s, " [#{}]", row.sched_id & 0xffff_ffff);
+    }
+    s
+}
+
+/// The text a Statistics cell shows.
+pub fn stat_cell(row: &StatRow, column: StatColumn) -> String {
+    let mut s = String::new();
+    match column {
+        StatColumn::Thread => s = thread_label(row),
+        StatColumn::Pid => {
+            let _ = write!(s, "{}", row.pid);
+        }
+        StatColumn::Cpu => s = percent(row.cpu),
+        StatColumn::Switches => {
+            let _ = write!(s, "{}", row.switches);
+        }
+        StatColumn::LatencyP50 => s = span(row.latency.quantile(500)),
+        StatColumn::LatencyP95 => s = span(row.latency.quantile(950)),
+        StatColumn::LatencyP99 => s = span(row.latency.quantile(990)),
+        StatColumn::SliceP50 => s = span(row.slice.quantile(500)),
+        StatColumn::BlockedP50 => s = span(row.blocked.quantile(500)),
+        StatColumn::BlockedP95 => s = span(row.blocked.quantile(950)),
+        StatColumn::BlockedP99 => s = span(row.blocked.quantile(990)),
+        StatColumn::Wait => s.push_str(wait_name(row.wait)),
+        StatColumn::Waiting => s = span(row.waiting_ns),
+        StatColumn::Site => s.push_str(&row.site),
+    }
+    s
+}
+
+/// What a column sorts by.
+fn stat_key(row: &StatRow, column: StatColumn) -> u64 {
+    match column {
+        StatColumn::Thread | StatColumn::Site | StatColumn::Wait => 0,
+        StatColumn::Pid => row.pid,
+        StatColumn::Cpu => u64::from(row.cpu),
+        StatColumn::Switches => u64::from(row.switches),
+        StatColumn::LatencyP50 => row.latency.quantile(500),
+        StatColumn::LatencyP95 => row.latency.quantile(950),
+        StatColumn::LatencyP99 => row.latency.quantile(990),
+        StatColumn::SliceP50 => row.slice.quantile(500),
+        StatColumn::BlockedP50 => row.blocked.quantile(500),
+        StatColumn::BlockedP95 => row.blocked.quantile(950),
+        StatColumn::BlockedP99 => row.blocked.quantile(990),
+        StatColumn::Waiting => row.waiting_ns,
+    }
+}
+
+fn sort_stats(rows: &mut [StatRow], sort: StatSort) {
+    let lower = |s: &str| -> String { s.chars().flat_map(char::to_lowercase).collect() };
+    rows.sort_by(|a, b| {
+        let by = match sort.column {
+            StatColumn::Thread => lower(&a.name).cmp(&lower(&b.name)),
+            StatColumn::Wait => wait_name(a.wait).cmp(wait_name(b.wait)),
+            StatColumn::Site => a.site.cmp(&b.site),
+            c => stat_key(a, c).cmp(&stat_key(b, c)),
+        };
+        // Ties by the scheduler's id, which is fixed while a thread
+        // lives, so two rows with the same number keep their order
+        // between refreshes (the Processes view's ties are its PIDs).
+        let o = by.then(a.sched_id.cmp(&b.sched_id));
+        let o = if sort.descending { o.reverse() } else { o };
+        // A processor's idle thread goes last whichever way the rest is
+        // sorted: its processor time is the machine's idleness, and a
+        // "busiest threads" list that an idle processor heads would
+        // answer the wrong question. It is listed all the same, since
+        // where the machine's time went is part of the answer.
+        a.is_idle().cmp(&b.is_idle()).then(o)
+    });
+}
+
+/// Whether `row` matches the search `filter` (empty: everything): a part
+/// of its thread name, state, wait class or wait site (any case), or the
+/// start of its PID or TID.
+pub fn stat_matches(row: &StatRow, filter: &str) -> bool {
+    if filter.is_empty() {
+        return true;
+    }
+    let lower = |s: &str| -> String { s.chars().flat_map(char::to_lowercase).collect() };
+    let f = lower(filter);
+    if lower(&row.name).contains(&f)
+        || lower(&row.state).contains(&f)
+        || lower(wait_name(row.wait)).contains(&f)
+        || lower(&row.site).contains(&f)
+    {
+        return true;
+    }
+    let mut ids = String::new();
+    let _ = write!(ids, "{} {}", row.pid, row.tid);
+    ids.split(' ').any(|id| id.starts_with(&f))
+}
+
+/// A span as the Statistics view shows it: microseconds under a
+/// millisecond, then milliseconds with a decimal, then seconds. Nothing
+/// counted is "-", so an empty distribution is not read as a fast one.
+pub fn span(ns: u64) -> String {
+    let mut s = String::new();
+    if ns == 0 {
+        s.push('-');
+    } else if ns < 1_000_000 {
+        let _ = write!(s, "{} us", ns / 1000);
+    } else if ns < 1_000_000_000 {
+        let _ = write!(s, "{}.{} ms", ns / 1_000_000, ns / 100_000 % 10);
+    } else {
+        let _ = write!(s, "{}.{} s", ns / 1_000_000_000, ns / 100_000_000 % 10);
+    }
+    s
+}
+
+// ---- Copy (ROADMAP TM step 4) -----------------------------------------------
+
+/// What a view says about itself at the top of its Copy text.
+pub struct CopyHead<'a> {
+    /// The view's name ("Processes", "Statistics", ...).
+    pub view: &'a str,
+    /// The build the view came from (the perf answer's `BUILD`).
+    pub build: &'a str,
+    /// The machine's uptime when the view was taken, in nanoseconds (the
+    /// monotonic time: no wall clock is needed to tell two views apart,
+    /// and none of the machine's own time leaves with the text).
+    pub at_ns: u64,
+    /// The window the numbers cover, in nanoseconds (0: none, the view
+    /// shows what is true now).
+    pub span_ns: u64,
+    pub sort: &'a str,
+    pub filter: &'a str,
+    /// Only the selected rows are in the text.
+    pub selected_only: bool,
+}
+
+/// The text a view's Copy button puts on the clipboard: what the view
+/// is, when it was taken and over what window, which build, how it is
+/// sorted and filtered, then its visible rows as a Markdown table with
+/// their units in the header -- ready to paste to a person or an agent,
+/// which is what this is for (ROADMAP TM step 4).
+///
+/// `columns` are `(title, unit)`; a unit is written in the header as
+/// `Title (unit)`. `rows` are the cells in the columns' order, and a row
+/// shorter than the columns is padded, so a caller cannot write a table
+/// whose rows and header disagree.
+pub fn copy_text(head: &CopyHead<'_>, columns: &[(&str, &str)], rows: &[Vec<String>]) -> String {
+    let mut s = String::new();
+    let _ = write!(s, "# gala Task Manager -- {}\n\n", head.view);
+    let _ = writeln!(s, "- build: {}", head.build);
+    let _ = writeln!(s, "- at: {} since boot", span(head.at_ns.max(1)));
+    if head.span_ns != 0 {
+        let _ = writeln!(s, "- window: {}", span(head.span_ns));
+    }
+    let _ = writeln!(s, "- sort: {}", head.sort);
+    let _ =
+        writeln!(s, "- filter: {}", if head.filter.is_empty() { "(none)" } else { head.filter });
+    let _ = write!(
+        s,
+        "- rows: {} {}\n\n",
+        rows.len(),
+        if head.selected_only { "(the selection)" } else { "(what the view shows)" }
+    );
+    if columns.is_empty() {
+        return s;
+    }
+    s.push('|');
+    for (title, unit) in columns {
+        if unit.is_empty() {
+            let _ = write!(s, " {title} |");
+        } else {
+            let _ = write!(s, " {title} ({unit}) |");
+        }
+    }
+    s.push_str("\n|");
+    for _ in columns {
+        s.push_str(" --- |");
+    }
+    s.push('\n');
+    for row in rows {
+        s.push('|');
+        for i in 0..columns.len() {
+            let cell = row.get(i).map(String::as_str).unwrap_or("");
+            // A pipe in a cell would end the column early (a command
+            // line has them); an empty cell keeps the table's shape.
+            let escaped: String = cell.chars().map(|c| if c == '|' { '/' } else { c }).collect();
+            let _ = write!(s, " {} |", if escaped.is_empty() { " " } else { &escaped });
+        }
+        s.push('\n');
+    }
+    s
+}
+
+/// How a sort reads in the Copy text ("CPU, descending").
+pub fn sort_text(column: &str, descending: bool) -> String {
+    let mut s = String::from(column);
+    s.push_str(if descending { ", descending" } else { ", ascending" });
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1194,5 +1939,405 @@ mod tests {
         assert_eq!(t.memory_scale(procs.iter(), 10), 100);
         assert_eq!(t.memory_scale(procs[1..].iter(), 10), 10);
         assert_eq!(t.memory_scale(core::iter::empty(), 10), 10);
+    }
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+    use alloc::vec;
+
+    const THREAD_RECORD: usize = THREAD_FIXED + 3 * HIST_BYTES + 8 * CLASSES;
+
+    fn put32(b: &mut [u8], at: usize, v: u32) {
+        b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn put64(b: &mut [u8], at: usize, v: u64) {
+        b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// The kernel's op-4 bytes for `threads` (`nt::tasks::encode_threads`),
+    /// so the parser is tested against the layout it documents.
+    fn encode(now: u64, cpus: u32, threads: &[Thread]) -> Vec<u8> {
+        let fixed = THREAD_HEADER + THREAD_RECORD * threads.len();
+        let mut b = vec![0u8; fixed];
+        put32(&mut b, 0, VERSION);
+        put32(&mut b, 4, threads.len() as u32);
+        put32(&mut b, 8, THREAD_RECORD as u32);
+        put32(&mut b, 12, cpus);
+        put64(&mut b, 16, now);
+        put32(&mut b, 24, BUCKETS as u32);
+        put32(&mut b, 28, CLASSES as u32);
+        for (i, t) in threads.iter().enumerate() {
+            let r = THREAD_HEADER + THREAD_RECORD * i;
+            put64(&mut b, r, t.sched_id);
+            put64(&mut b, r + 8, t.pid);
+            put64(&mut b, r + 16, t.tid);
+            put64(&mut b, r + 24, t.cpu_ns);
+            put64(&mut b, r + 32, t.waiting_ns);
+            put32(&mut b, r + 40, t.switches);
+            put32(&mut b, r + 44, t.wait);
+            put32(&mut b, r + 48, t.wait_line);
+            put32(&mut b, r + 52, t.flags);
+            for (k, text) in [&t.name, &t.state, &t.wait_file].into_iter().enumerate() {
+                let at = b.len();
+                b.extend_from_slice(text.as_bytes());
+                put32(&mut b, r + 56 + 8 * k, at as u32);
+                put32(&mut b, r + 60 + 8 * k, text.len() as u32);
+            }
+            for (k, h) in [&t.latency, &t.slice, &t.blocked].into_iter().enumerate() {
+                let at = r + THREAD_FIXED + HIST_BYTES * k;
+                put64(&mut b, at, h.count);
+                put64(&mut b, at + 8, h.total_ns);
+                for (j, &c) in h.buckets.iter().enumerate() {
+                    put32(&mut b, at + 16 + 4 * j, c);
+                }
+            }
+            let at = r + THREAD_FIXED + 3 * HIST_BYTES;
+            for (k, &ns) in t.blocked_by_class.iter().enumerate() {
+                put64(&mut b, at + 8 * k, ns);
+            }
+        }
+        b
+    }
+
+    fn hist(spans: &[u64]) -> Hist {
+        let mut h = Hist::default();
+        for &ns in spans {
+            let mut k = 0;
+            while k < BUCKETS - 1 && ns > bucket_top(k) {
+                k += 1;
+            }
+            h.buckets[k] += 1;
+            h.count += 1;
+            h.total_ns += ns;
+        }
+        h
+    }
+
+    fn thread(sched: u64, pid: u64, tid: u64, name: &str) -> Thread {
+        Thread {
+            sched_id: sched,
+            pid,
+            tid,
+            name: name.into(),
+            state: "running".into(),
+            ..Thread::default()
+        }
+    }
+
+    /// A bucket's top is the kernel's (`sched::stats::Hist::top_of`):
+    /// rising, a microsecond at the bottom, and seconds at the top.
+    #[test]
+    fn bucket_tops_match_the_kernels() {
+        assert_eq!(bucket_top(0), 1023);
+        assert_eq!(bucket_top(1), 2047);
+        assert_eq!(bucket_top(2), 3071);
+        assert_eq!(bucket_top(3), 4095);
+        assert_eq!(bucket_top(4), 6143);
+        assert_eq!(bucket_top(BUCKETS - 1), u64::MAX);
+        let mut last = 0;
+        for k in 0..BUCKETS - 1 {
+            assert!(bucket_top(k) > last);
+            last = bucket_top(k);
+        }
+        assert!(last > 8_000_000_000, "the last octave reaches seconds");
+    }
+
+    #[test]
+    fn a_distribution_reads_its_percentiles() {
+        let h = hist(&[50_000_000; 100]);
+        let top = bucket_top(h.buckets.iter().position(|&c| c != 0).unwrap());
+        assert_eq!((h.quantile(500), h.quantile(950), h.quantile(990)), (top, top, top));
+        assert!((50_000_000..75_000_000).contains(&top));
+        // Nothing counted has no percentile, and `span` says so rather
+        // than showing a zero that reads as "fast".
+        assert_eq!(Hist::default().quantile(500), 0);
+        assert_eq!(span(0), "-");
+    }
+
+    /// Differencing two samples gives the window's distribution, and a
+    /// counter that went backwards gives nothing instead of a huge count.
+    #[test]
+    fn a_window_is_one_subtraction() {
+        let before = hist(&[1_000_000; 50]);
+        let mut after = before;
+        for _ in 0..50 {
+            let k = (0..BUCKETS).find(|&k| 100_000_000 <= bucket_top(k)).unwrap();
+            after.buckets[k] += 1;
+            after.count += 1;
+            after.total_ns += 100_000_000;
+        }
+        let window = after.since(&before);
+        assert_eq!(window.count, 50);
+        assert_eq!(
+            window.quantile(500),
+            bucket_top(Hist::default().buckets.len() - 1)
+                .min(bucket_top((0..BUCKETS).find(|&k| 100_000_000 <= bucket_top(k)).unwrap()))
+        );
+        assert_eq!(before.since(&after).count, 0);
+        assert!(before.since(&after).buckets.iter().all(|&c| c == 0));
+    }
+
+    /// The parser reads back what the kernel wrote, and refuses a buffer
+    /// of another layout rather than reading its numbers as its own.
+    #[test]
+    fn threads_are_parsed_back() {
+        let mut t = thread(9, 4, 8, "nt thread");
+        t.cpu_ns = 1_234_000;
+        t.waiting_ns = 9_000_000;
+        t.switches = 77;
+        t.wait = 3;
+        t.wait_line = 1234;
+        t.flags = TFLAG_LINUX;
+        t.state = "waiting".into();
+        t.wait_file = "nt/pipe.rs".into();
+        t.latency = hist(&[400_000]);
+        t.blocked = hist(&[50_000_000]);
+        t.blocked_by_class[3] = 50_000_000;
+        let idle = Thread { flags: TFLAG_IDLE, ..thread(1, 0, 0, "idle") };
+        let b = encode(55, 2, &[t.clone(), idle.clone()]);
+        let (now, cpus, got) = parse_threads(&b).expect("the threads");
+        assert_eq!((now, cpus), (55, 2));
+        assert_eq!(got, vec![t.clone(), idle.clone()]);
+        assert_eq!(got[0].where_waiting(), "nt/pipe.rs:1234");
+        assert!(got[0].is_linux() && !got[0].is_idle());
+        assert!(got[1].is_idle() && got[1].where_waiting().is_empty());
+        // Another version, another bucket count, another class count, a
+        // short buffer: none of them is read.
+        let mut other = b.clone();
+        put32(&mut other, 0, VERSION + 1);
+        assert!(parse_threads(&other).is_none());
+        let mut other = b.clone();
+        put32(&mut other, 24, BUCKETS as u32 + 1);
+        assert!(parse_threads(&other).is_none());
+        let mut other = b.clone();
+        put32(&mut other, 28, CLASSES as u32 - 1);
+        assert!(parse_threads(&other).is_none());
+        assert!(parse_threads(&b[..b.len() - 4]).is_none());
+        assert!(parse_threads(&[]).is_none());
+    }
+
+    /// The window's CPU share, switch rate and percentiles come from the
+    /// difference between the sample and the window's reference.
+    #[test]
+    fn rows_are_read_over_the_window() {
+        let mut stats = Stats::default();
+        let mut a = thread(9, 4, 8, "nt thread");
+        a.cpu_ns = 1_000_000_000;
+        a.switches = 100;
+        a.latency = hist(&[20_000; 10]);
+        let idle = thread(1, 0, 0, "idle");
+        stats.update(0, vec![a.clone(), idle.clone()]);
+        // The first sample is every window's reference: nothing is read
+        // over a span of zero.
+        assert_eq!(stats.span_ns(Window::Second), 0);
+        assert_eq!(stats.rows(Window::Second, 2, StatSort::default(), "")[0].cpu, 0);
+        // A second later: half a processor of two is 25%.
+        let mut b = a.clone();
+        b.cpu_ns += 500_000_000;
+        b.switches += 50;
+        b.latency = hist(&[20_000; 10]);
+        for _ in 0..5 {
+            let k = (0..BUCKETS).find(|&k| 3_000_000 <= bucket_top(k)).unwrap();
+            b.latency.buckets[k] += 1;
+            b.latency.count += 1;
+        }
+        stats.update(1_000_000_000, vec![b, idle]);
+        assert_eq!(stats.span_ns(Window::Second), 1_000_000_000);
+        let rows = stats.rows(Window::Second, 2, StatSort::default(), "");
+        // The busiest first (the default sort).
+        assert_eq!(rows[0].tid, 8);
+        assert_eq!(rows[0].cpu, 250);
+        assert_eq!(rows[0].switches, 50);
+        // Only the five slow latencies are in the window.
+        assert_eq!(rows[0].latency.count, 5);
+        assert_eq!(
+            rows[0].latency.quantile(500),
+            bucket_top((0..BUCKETS).find(|&k| 3_000_000 <= bucket_top(k)).unwrap())
+        );
+        assert_eq!(rows[1].cpu, 0);
+        assert_eq!(stat_cell(&rows[0], StatColumn::Cpu), "25.0%");
+        assert_eq!(stat_cell(&rows[0], StatColumn::Thread), "nt thread (8)");
+        // A thread of the kernel's own has no TID: its scheduler id,
+        // which is what the kernel's own lines name it by.
+        assert_eq!(stat_cell(&rows[1], StatColumn::Thread), "idle [#1]");
+    }
+
+    /// A window's reference is replaced only once it is older than the
+    /// window, so the span runs up to the window's length and the view
+    /// can say what it really covers.
+    #[test]
+    fn a_window_keeps_its_reference_until_it_ages_out() {
+        let mut stats = Stats::default();
+        let t = thread(9, 4, 8, "nt thread");
+        stats.update(0, vec![t.clone()]);
+        for k in 1..=5u64 {
+            stats.update(k * 1_000_000_000, vec![t.clone()]);
+            assert_eq!(stats.span_ns(Window::Second), 1_000_000_000, "the 1 s window at {k} s");
+            assert_eq!(stats.span_ns(Window::TenSeconds), k * 1_000_000_000);
+            assert_eq!(stats.span_ns(Window::Minute), k * 1_000_000_000);
+        }
+        // Past ten seconds the ten-second window takes a new reference
+        // and covers one refresh again.
+        for k in 6..=12u64 {
+            stats.update(k * 1_000_000_000, vec![t.clone()]);
+        }
+        assert!(stats.span_ns(Window::TenSeconds) <= 10_000_000_000);
+        assert!(stats.span_ns(Window::TenSeconds) >= 1_000_000_000);
+        assert_eq!(stats.span_ns(Window::Minute), 12_000_000_000);
+    }
+
+    /// Blocked time split by what is waited on: the classes that have
+    /// any, largest first, with their share and who waits in them now.
+    #[test]
+    fn waits_split_the_blocked_time_by_class() {
+        let mut stats = Stats::default();
+        let mut a = thread(9, 4, 8, "reader");
+        a.wait = 3; // Pipe
+        a.waiting_ns = 5_000_000;
+        a.state = "waiting".into();
+        let mut b = thread(10, 4, 12, "waiter");
+        b.wait = 1; // Event
+        b.waiting_ns = 1_000_000;
+        stats.update(0, vec![a.clone(), b.clone()]);
+        a.blocked_by_class[3] = 900_000_000;
+        b.blocked_by_class[1] = 100_000_000;
+        b.blocked_by_class[2] = 0;
+        stats.update(1_000_000_000, vec![a, b]);
+        let rows = stats.rows(Window::Second, 1, StatSort::default(), "");
+        let waits = stats.waits(Window::Second, &rows);
+        assert_eq!(waits.len(), 2);
+        assert_eq!((waits[0].class, waits[0].ns, waits[0].share), (3, 900_000_000, 900));
+        assert_eq!((waits[1].class, waits[1].ns, waits[1].share), (1, 100_000_000, 100));
+        assert_eq!((waits[0].waiting, waits[1].waiting), (1, 1));
+        assert_eq!(wait_name(waits[0].class), "Pipe");
+        assert_eq!(wait_name(99), "?");
+    }
+
+    /// The search keeps the threads whose name, state, wait class or
+    /// wait site has the text, or whose PID or TID starts with it.
+    #[test]
+    fn the_search_finds_a_thread_by_what_it_shows() {
+        let mut stats = Stats::default();
+        let mut a = thread(9, 400, 812, "nt thread");
+        a.wait = 3;
+        a.wait_file = "nt/pipe.rs".into();
+        a.wait_line = 77;
+        a.state = "waiting".into();
+        let b = thread(10, 500, 912, "reaper");
+        stats.update(0, vec![a.clone(), b.clone()]);
+        stats.update(1_000_000_000, vec![a, b]);
+        let found = |f: &str| -> Vec<u64> {
+            stats
+                .rows(Window::Second, 1, StatSort::default(), f)
+                .into_iter()
+                .map(|r| r.tid)
+                .collect()
+        };
+        // The default sort is CPU, descending; neither has run, so the
+        // tie is their scheduler ids, the newer one first.
+        assert_eq!(found(""), vec![912, 812]);
+        assert_eq!(found("reap"), vec![912]);
+        assert_eq!(found("PIPE"), vec![812]);
+        assert_eq!(found("pipe.rs:77"), vec![812]);
+        assert_eq!(found("waiting"), vec![812]);
+        assert_eq!(found("40"), vec![812]);
+        assert_eq!(found("912"), vec![912]);
+        assert_eq!(found("nothing"), Vec::<u64>::new());
+    }
+
+    /// A processor's idle thread is listed, but after every thread that
+    /// runs, whichever way the list is sorted: a "busiest threads" list
+    /// an idle processor heads would answer the wrong question.
+    #[test]
+    fn the_idle_threads_come_last() {
+        let mut stats = Stats::default();
+        let mut idle = Thread { flags: TFLAG_IDLE, ..thread(1, 0, 0, "idle") };
+        let mut busy = thread(9, 4, 8, "nt thread");
+        stats.update(0, vec![idle.clone(), busy.clone()]);
+        // A second in which the idle thread had a whole processor and
+        // the other half of one.
+        idle.cpu_ns = 1_000_000_000;
+        busy.cpu_ns = 500_000_000;
+        stats.update(1_000_000_000, vec![idle, busy]);
+        for descending in [true, false] {
+            let sort = StatSort { column: StatColumn::Cpu, descending };
+            let rows = stats.rows(Window::Second, 1, sort, "");
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].tid, 8, "the thread that ran is first");
+            assert!(rows[1].is_idle());
+            assert_eq!(rows[1].cpu, 1000, "the idle thread's own time is still shown");
+        }
+    }
+
+    #[test]
+    fn a_click_sorts_by_the_column_then_the_other_way() {
+        let sort = StatSort::default();
+        assert_eq!(sort, StatSort { column: StatColumn::Cpu, descending: true });
+        let sort = sort.clicked(StatColumn::Cpu);
+        assert!(!sort.descending);
+        let sort = sort.clicked(StatColumn::Thread);
+        assert_eq!(sort, StatSort { column: StatColumn::Thread, descending: false });
+        let sort = sort.clicked(StatColumn::BlockedP99);
+        assert_eq!(sort, StatSort { column: StatColumn::BlockedP99, descending: true });
+        for c in STAT_COLUMNS {
+            assert!(!c.title().is_empty());
+            assert_eq!(c.is_number(), c.descending_first());
+        }
+    }
+
+    #[test]
+    fn spans_read_in_the_unit_that_fits() {
+        assert_eq!(span(0), "-");
+        assert_eq!(span(999), "0 us");
+        assert_eq!(span(400_000), "400 us");
+        assert_eq!(span(1_500_000), "1.5 ms");
+        assert_eq!(span(50_000_000), "50.0 ms");
+        assert_eq!(span(2_300_000_000), "2.3 s");
+    }
+
+    /// The Copy text: what the view is, the build, the window, the sort
+    /// and the filter, then a Markdown table whose header carries the
+    /// units. A pipe in a cell cannot break the table.
+    #[test]
+    fn the_copy_text_is_a_markdown_table_with_its_units() {
+        let head = CopyHead {
+            view: "Statistics",
+            build: "gala-os 0.1.0",
+            at_ns: 12_300_000_000,
+            span_ns: 10_000_000_000,
+            sort: "CPU, descending",
+            filter: "pipe",
+            selected_only: false,
+        };
+        let columns = [("Thread", ""), ("CPU", "%"), ("Blk p99", "ms")];
+        let rows = vec![
+            vec!["nt thread (8)".into(), "25.0%".into(), "50.0 ms".into()],
+            vec!["sh | cat".into()],
+        ];
+        let text = copy_text(&head, &columns, &rows);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "# gala Task Manager -- Statistics");
+        assert!(text.contains("- build: gala-os 0.1.0\n"));
+        assert!(text.contains("- at: 12.3 s since boot\n"));
+        assert!(text.contains("- window: 10.0 s\n"));
+        assert!(text.contains("- sort: CPU, descending\n"));
+        assert!(text.contains("- filter: pipe\n"));
+        assert!(text.contains("- rows: 2 (what the view shows)\n"));
+        assert!(text.contains("| Thread | CPU (%) | Blk p99 (ms) |\n"));
+        assert!(text.contains("| --- | --- | --- |\n"));
+        assert!(text.contains("| nt thread (8) | 25.0% | 50.0 ms |\n"));
+        // A short row is padded, and a pipe in a cell becomes a slash.
+        assert!(text.contains("| sh / cat |   |   |\n"));
+        // No window and no filter say so rather than being left out.
+        let head = CopyHead { span_ns: 0, filter: "", selected_only: true, ..head };
+        let text = copy_text(&head, &columns, &rows);
+        assert!(!text.contains("- window:"));
+        assert!(text.contains("- filter: (none)\n"));
+        assert!(text.contains("- rows: 2 (the selection)\n"));
+        assert_eq!(sort_text("CPU", true), "CPU, descending");
+        assert_eq!(sort_text("Name", false), "Name, ascending");
     }
 }

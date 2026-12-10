@@ -12,12 +12,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::sync::HwCell;
 
-pub const KERNEL_CS: u16 = 0x10;
-pub const KERNEL_SS: u16 = 0x18;
-/// 32-bit compatibility-mode user code (RPL 3).
-pub const USER32_CS: u16 = 0x20 | 3;
-pub const USER_SS: u16 = 0x28 | 3;
-pub const USER_CS: u16 = 0x30 | 3;
+pub use crate::arch::x64_frames::{KERNEL_CS, KERNEL_SS, USER_CS, USER_SS, USER32_CS};
 pub const TSS_SELECTOR: u16 = 0x40;
 /// The 32-bit TEB of the thread running here, as FS for 32-bit code (WOW64:
 /// ARCHITECTURE "Plan: WOW64"): a 4 KiB data segment whose base the

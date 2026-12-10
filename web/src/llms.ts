@@ -3,6 +3,7 @@
 // `content.ts` at build time, so it is the same set of facts the page shows
 // and cannot drift from it. Written by prerender.mjs into dist/llms.txt.
 import {
+  browser,
   componentGroups,
   debugCapabilities,
   decisions,
@@ -156,6 +157,18 @@ export function llmsText(): string {
   out.push("");
 
   out.push("## Try it");
+  out.push("");
+  out.push(`### ${browser.title}: https://gala-os.com/try/`);
+  out.push("");
+  out.push(browser.lede);
+  out.push("");
+  out.push(browser.slow);
+  out.push("");
+  for (const w of browser.what) out.push(`- ${w}`);
+  out.push("");
+  out.push(`${browser.needs} ${browser.isolation}`);
+  out.push("");
+  out.push("### Bootable images");
   out.push("");
   out.push(imageDemo);
   out.push("");

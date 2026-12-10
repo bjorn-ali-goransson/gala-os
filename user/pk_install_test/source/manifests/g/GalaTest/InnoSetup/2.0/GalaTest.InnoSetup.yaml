@@ -9,6 +9,6 @@ Installers:
 - Architecture: x64
   InstallerType: inno
   InstallerUrl: https://packages.gala.invalid/innosetup-2.0.exe
-  InstallerSha256: FA15CEEF564450683ACEC7A0D98AC8741ADB9C41D44FC7B19780CDE26EB3177C
+  InstallerSha256: 27CB5CE161CFC538E14BC45E6B5DF31E8409964020D9775E10B05D77D8747FD7
 ManifestType: singleton
 ManifestVersion: 1.6.0

@@ -29,7 +29,10 @@ wget.
 The project's website is [gala-os.com](https://gala-os.com): what gala
 is, what runs on it, and the design decisions behind it. It is built from
 `web/` in this repository and published by its own pipeline, separate
-from the system's CI.
+from the system's CI. [gala-os.com/try/](https://gala-os.com/try/) runs
+gala itself in a browser tab: the kernel compiled to WebAssembly, its
+desktop on a canvas, Windows programs interpreted (docs/GALA_WEB.md "The
+published page").
 
 ## Documentation
 
@@ -42,6 +45,7 @@ from the system's CI.
 | [`docs/SECURITY.md`](docs/SECURITY.md) | The security model: tokens, descriptors, access checks, logons |
 | [`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md) | Logs, events, the ledger, what a failure leaves behind |
 | [`docs/GALA_UM.md`](docs/GALA_UM.md) | gala-um: the NT layer as a Linux process |
+| [`docs/GALA_WEB.md`](docs/GALA_WEB.md) | gala in WebAssembly: the NT layer and desktop in Node and a browser |
 | [`docs/WORKFLOW.md`](docs/WORKFLOW.md) | How work is done: commands, tools, recipes, pitfalls, debugging |
 | [`docs/PERF.md`](docs/PERF.md) | Performance measurements |
 | [`THIRD_PARTY.md`](THIRD_PARTY.md) | Third-party code and binaries, with provenance and licenses |

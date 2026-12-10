@@ -8,7 +8,10 @@
 //! ERROR_ABANDONED_WAIT_0); a bad output pointer fails with
 //! STATUS_ACCESS_VIOLATION and leaves the packet queued;
 //! NtQueryIoCompletion reports the
-//! depth; an I/O that fails at once posts nothing. Prints `iocp_test: ok`
+//! depth; an I/O that fails at once posts nothing. The post and the close
+//! happen once SystemProcessInformation shows the waiter in its wait
+//! (Waiting, WrQueue), and packets that must come are waited for with no
+//! limit of the clock (ARCHITECTURE "What a guest's clock follows"). Prints `iocp_test: ok`
 //! or exits with the number of the failing check.
 
 #![no_std]
@@ -61,6 +64,89 @@ fn depth(api: &Api, port: Handle) -> u64 {
     let mut ret = 0;
     (api.query)(port, 0, b.as_mut_ptr(), 4, &mut ret);
     u32::from_le_bytes(b).into()
+}
+
+/// A packet that must come: dequeued with no limit of the clock (the
+/// completion of an I/O takes what the machine gives it, and Windows
+/// promises no time), saying every 10 s how long it has waited. A packet
+/// that never comes is a hang the scenario's limit reports.
+fn packet(api: &Api, port: Handle) -> (NtStatus, usize, usize, IoStatusBlock) {
+    let mut waited = 0;
+    loop {
+        let got = remove(api, port, Some(10 * SECOND));
+        if got.0 != STATUS_TIMEOUT {
+            return got;
+        }
+        waited += 10;
+        print("iocp_test: no packet after ");
+        print_dec(waited);
+        print(" s of waiting\r\n");
+    }
+}
+
+/// Waits until thread `tid` is seen waiting in NtRemoveIoCompletion
+/// (SystemProcessInformation: Waiting, WrQueue, as Windows shows a thread
+/// in GetQueuedCompletionStatus) or has exited, however long that takes:
+/// only then do a post and a close reach a waiter. A span of the clock
+/// promises nothing about another thread having started (20 ms here once
+/// stood for it). Says every 5 s how long it has waited; Err: the query's
+/// failure.
+fn until_waiting(tid: usize, what: &str) -> Result<(), NtStatus> {
+    let began = now_ms();
+    let mut said = began;
+    let mut last: Option<(u32, u32)>;
+    loop {
+        match thread_state(tid)? {
+            None => return Ok(()),
+            Some(s) if s == (THREAD_WAITING, WAIT_REASON_WR_QUEUE) => return Ok(()),
+            seen => last = seen,
+        }
+        if now_ms() - said >= 5_000 {
+            said = now_ms();
+            print("iocp_test: ");
+            print(what);
+            print(": the waiter not yet seen in NtRemoveIoCompletion after ");
+            print_dec((said - began) as u64);
+            print(" ms (state, reason ");
+            let (state, reason) = last.unwrap_or((0, 0));
+            print_dec(state.into());
+            print(", ");
+            print_dec(reason.into());
+            print(")\r\n");
+        }
+        delay(SECOND / 1000);
+    }
+}
+
+/// Waits for thread `t` to end, with no limit of the clock (progress
+/// every 10 s).
+fn join(t: Handle) -> NtStatus {
+    let mut waited = 0;
+    loop {
+        let s = wait(t, Some(10 * SECOND));
+        if s != STATUS_TIMEOUT {
+            return s;
+        }
+        waited += 10;
+        print("iocp_test: the waiter not ended after ");
+        print_dec(waited);
+        print(" s\r\n");
+    }
+}
+
+/// Prints `v` in decimal.
+fn print_dec(v: u64) {
+    let mut b = [0u8; 20];
+    let (mut n, mut at) = (v, b.len());
+    loop {
+        at -= 1;
+        b[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    write_file(stdout(), &b[at..]);
 }
 
 struct Checks(u32);
@@ -165,7 +251,7 @@ fn run() -> Result<(), u32> {
     // A write posts (key, context, status, count).
     let mut w = IoStatusBlock { status: 0xdead, information: 0xdead };
     c.ok(started(write_file_context(file, DATA, 0, 0x1000, &mut w)), 0)?;
-    let (s, key, context, iosb) = remove(&api, port, Some(SECOND));
+    let (s, key, context, iosb) = packet(&api, port);
     c.st(s, ok)?;
     c.ok(key == 0x77 && context == 0x1000, key as u64)?;
     c.eq(iosb.status as u64, 0)?;
@@ -177,8 +263,8 @@ fn run() -> Result<(), u32> {
     let mut rb = IoStatusBlock { status: 0, information: 0 };
     c.ok(started(read_file_context(file, &mut a, 0, 1, &mut ra)), 1)?;
     c.ok(started(read_file_context(file, &mut b, 4, 2, &mut rb)), 2)?;
-    let (s1, _, c1, _) = remove(&api, port, Some(SECOND));
-    let (s2, _, c2, i2) = remove(&api, port, Some(SECOND));
+    let (s1, _, c1, _) = packet(&api, port);
+    let (s2, _, c2, i2) = packet(&api, port);
     c.ok(s1 == ok && s2 == ok, s1.into())?;
     c.ok(c1 == 1 && c2 == 2, c1 as u64)?;
     c.eq(i2.information as u64, 4)?;
@@ -200,7 +286,7 @@ fn run() -> Result<(), u32> {
     let mut r = IoStatusBlock { status: 0, information: 0 };
     let s = read_file_context(file, &mut buf, 1000, 3, &mut r);
     if s == STATUS_PENDING {
-        let (s, _, context, iosb) = remove(&api, port, Some(SECOND));
+        let (s, _, context, iosb) = packet(&api, port);
         c.ok(
             s == ok && context == 3 && iosb.status as u32 == STATUS_END_OF_FILE,
             iosb.status as u64,
@@ -213,12 +299,13 @@ fn run() -> Result<(), u32> {
     // A post wakes a thread blocked in NtRemoveIoCompletion.
     PORT.store(port.0, Ordering::SeqCst);
     REMOVE_FN.store(remove_fn, Ordering::SeqCst);
-    let (s, t, _) = create_thread(waiter, 0, false);
+    let (s, t, tid) = create_thread(waiter, 0, false);
     c.st(s, ok)?;
-    delay(SECOND / 50);
+    let seen = until_waiting(tid, "post");
+    c.ok(seen.is_ok(), seen.err().unwrap_or(0).into())?;
     c.eq(WORKER_KEY.load(Ordering::SeqCst), 0)?;
     c.st((api.set)(port, 0x99, 0, ok, 0), ok)?;
-    c.st(wait(t, Some(5 * SECOND)), ok)?;
+    c.st(join(t), ok)?;
     c.eq(WORKER_KEY.load(Ordering::SeqCst), 0x99)?;
     close(t);
 
@@ -242,11 +329,12 @@ fn run() -> Result<(), u32> {
     let mut port2 = Handle(0);
     c.st((api.create)(&mut port2, IO_COMPLETION_ALL_ACCESS, core::ptr::null(), 0), ok)?;
     PORT.store(port2.0, Ordering::SeqCst);
-    let (s, t2, _) = create_thread(waiter, 0, false);
+    let (s, t2, tid) = create_thread(waiter, 0, false);
     c.st(s, ok)?;
-    delay(SECOND / 50);
+    let seen = until_waiting(tid, "close");
+    c.ok(seen.is_ok(), seen.err().unwrap_or(0).into())?;
     close(port2);
-    c.st(wait(t2, Some(5 * SECOND)), ok)?;
+    c.st(join(t2), ok)?;
     c.eq(WORKER_STATUS.load(Ordering::SeqCst), u64::from(STATUS_ABANDONED_WAIT_0))?;
     close(t2);
 

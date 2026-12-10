@@ -116,8 +116,11 @@ struct Aligned([u8; 256]);
 fn heap_exhaustion_is_an_error() {
     let (free_before, _) = mm::frame_stats();
     let mut v: Vec<u8> = Vec::new();
-    // More than all RAM: must fail cleanly instead of panicking.
-    assert!(v.try_reserve(1 << 40).is_err());
+    // More than all RAM (1 TiB; with 32-bit addresses, the largest
+    // allocation there is, beyond WebAssembly's memory): must fail
+    // cleanly instead of panicking.
+    let huge = (1u64 << 40).min(isize::MAX as u64) as usize;
+    assert!(v.try_reserve(huge).is_err());
     assert_eq!(mm::frame_stats().0, free_before, "failed reservation leaks nothing");
 }
 

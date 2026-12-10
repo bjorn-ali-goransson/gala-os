@@ -30,6 +30,10 @@
 //!   long Named([in] handle_t h, [in] NAMED *n);
 //!   long SumVec([in] handle_t h, [in] VEC *s);
 //!   long SumNamed([in] handle_t h, [in] long n, [in, size_is(n)] NAMED *a);
+//!   double Mix([in] handle_t h, [in] long i0, [in] float f0,
+//!              [in] double d0, ... [in] long i9, [in] float f9,
+//!              [in] double d9);
+//!   float Half([in] handle_t h, [in] float x);
 //! }
 //! ```
 //!
@@ -58,6 +62,16 @@
 //!   fields (pointer conformance), a conformant array whose elements are
 //!   themselves a complex type, and context handles, on ncalrpc and
 //!   ncacn_np, and from another process;
+//! - floating-point parameters reach the server routine as its calling
+//!   convention passes them (C semantics, nothing measured): Mix's 31
+//!   parameters, integers, floats and doubles interleaved, are more than
+//!   either register file holds (x64: the first four by position, in
+//!   rcx..r9 or xmm0-3; ARM64: x0-x7 and v0-v7 counted apart, the rest on
+//!   the stack in order), the routine checks each one and returns their
+//!   sum as a double; Half returns a float. The client passes a float as
+//!   a double, as a variadic call promotes it, and NdrClientCall2's
+//!   CLIENT_CALL_RETURN (an integer union) holds the return value's bytes
+//!   (assumed: what the engine unmarshals into it);
 //! - in a call over ncalrpc RpcBindingInqAuthClient says RPC_S_OK, packet
 //!   privacy, NTLM (RPC_C_AUTHN_WINNT), the client "DOMAIN\user" as
 //!   GetUserNameEx(NameSamCompatible) gives it, and RpcImpersonateClient
@@ -322,7 +336,7 @@ const NDR: SyntaxId = SyntaxId {
     minor: 0,
 };
 
-const PROCS: usize = 12;
+const PROCS: usize = 14;
 
 // ---- The format strings (MIDL's /Oicf /robust output for x64) ----
 
@@ -416,9 +430,11 @@ const OUT_CTX_REF: u16 = 0x110; // out, simple ref
 const INOUT_CTX_REF: u16 = 0x118; // in, out, simple ref
 
 const FC_LONG: u16 = 0x08;
+const FC_FLOAT: u16 = 0x0a;
+const FC_DOUBLE: u16 = 0x0c;
 
 /// The procedure format string, built at start-up (`build_procs`).
-static mut PROC_STRING: [u8; 768] = [0; 768];
+static mut PROC_STRING: [u8; 1280] = [0; 1280];
 static mut PROC_OFFSETS: [u16; PROCS] = [0; PROCS];
 
 struct ProcWriter {
@@ -445,8 +461,21 @@ impl ProcWriter {
     /// The Oi header (explicit handle, Oi_HAS_RPCFLAGS |
     /// Oi_USE_NEW_INIT_ROUTINES), `handle` (the explicit handle's
     /// description), then the Oif header and its x64 extensions (10 bytes,
-    /// new correlation descriptors).
+    /// new correlation descriptors, the FloatArgMask: 2 bits for each of
+    /// the first four arguments, 1 a float and 2 a double).
     fn header(&mut self, number: u16, stack: u16, handle: &[u8], has_return: bool, params: u8) {
+        self.header_fp(number, stack, handle, has_return, params, 0);
+    }
+
+    fn header_fp(
+        &mut self,
+        number: u16,
+        stack: u16,
+        handle: &[u8],
+        has_return: bool,
+        params: u8,
+        float_mask: u16,
+    ) {
         // SAFETY: as in `b`.
         unsafe { (*addr_of_mut!(PROC_OFFSETS))[usize::from(number)] = self.at as u16 };
         self.b(0x00);
@@ -468,7 +497,7 @@ impl ProcWriter {
         self.w(0);
         self.w(0);
         self.w(0);
-        self.w(0); // FloatArgMask
+        self.w(float_mask);
     }
 
     fn param(&mut self, attributes: u16, stack_offset: u16, kind: u16) {
@@ -538,6 +567,26 @@ fn build_procs() {
     p.param(IN_BASE, 8, FC_LONG);
     p.param(IN_REF, 16, T_NAMED_ARRAY);
     p.param(RETURN_BASE, 24, FC_LONG);
+    // 12: double Mix(h, i0, f0, d0, ..., i9, f9, d9): f0 is the third
+    // argument (a float), d0 the fourth (a double).
+    p.header_fp(
+        12,
+        8 * (2 + 3 * MIX_GROUPS as u16),
+        &PRIMITIVE,
+        true,
+        1 + 3 * MIX_GROUPS as u8,
+        0x90,
+    );
+    for k in 0..MIX_GROUPS as u16 {
+        p.param(IN_BASE, 8 + 24 * k, FC_LONG);
+        p.param(IN_BASE, 16 + 24 * k, FC_FLOAT);
+        p.param(IN_BASE, 24 + 24 * k, FC_DOUBLE);
+    }
+    p.param(RETURN_BASE, 8 * (1 + 3 * MIX_GROUPS as u16), FC_DOUBLE);
+    // 13: float Half(h, x): x the second argument.
+    p.header_fp(13, 0x18, &PRIMITIVE, true, 2, 0x04);
+    p.param(IN_BASE, 8, FC_FLOAT);
+    p.param(RETURN_BASE, 16, FC_FLOAT);
 }
 
 fn proc_format(n: usize) -> *const u8 {
@@ -625,6 +674,8 @@ static ROUTINES: Routines = Routines([
     named as *const c_void,
     sum_vec as *const c_void,
     sum_named as *const c_void,
+    mix as *const c_void,
+    half as *const c_void,
 ]);
 
 static SERVER_INFO: ServerInfo = ServerInfo {
@@ -723,6 +774,96 @@ unsafe extern "system" fn close(ctx: *mut *mut c_void) {
         midl_user_free(*ctx);
         *ctx = null_mut();
     }
+}
+
+/// Mix's groups of (long, float, double) parameters.
+const MIX_GROUPS: usize = 10;
+
+/// Mix's arguments, group `k`: none of them a value another could be
+/// mistaken for (a double no float can hold, a float no integer is).
+fn mix_args(k: usize) -> (i32, f32, f64) {
+    let k = k as i32;
+    (-1000 * (k + 1) - k, 1.5 + 2.25 * k as f32, 1.0e10 + 3.0 * f64::from(k) + 0.125)
+}
+
+/// Their sum, as Mix returns it: exact in a double.
+fn mix_sum() -> f64 {
+    let mut s = 0.0f64;
+    for k in 0..MIX_GROUPS {
+        let (i, f, d) = mix_args(k);
+        s += f64::from(i) + f64::from(f) + d;
+    }
+    s
+}
+
+/// The sum of its arguments when each is what `mix_args` gives, else
+/// minus the (1-based) number of the first that is not.
+#[allow(clippy::too_many_arguments)]
+extern "system" fn mix(
+    _h: Handle,
+    i0: i32,
+    f0: f32,
+    d0: f64,
+    i1: i32,
+    f1: f32,
+    d1: f64,
+    i2: i32,
+    f2: f32,
+    d2: f64,
+    i3: i32,
+    f3: f32,
+    d3: f64,
+    i4: i32,
+    f4: f32,
+    d4: f64,
+    i5: i32,
+    f5: f32,
+    d5: f64,
+    i6: i32,
+    f6: f32,
+    d6: f64,
+    i7: i32,
+    f7: f32,
+    d7: f64,
+    i8: i32,
+    f8: f32,
+    d8: f64,
+    i9: i32,
+    f9: f32,
+    d9: f64,
+) -> f64 {
+    let got = [
+        (i0, f0, d0),
+        (i1, f1, d1),
+        (i2, f2, d2),
+        (i3, f3, d3),
+        (i4, f4, d4),
+        (i5, f5, d5),
+        (i6, f6, d6),
+        (i7, f7, d7),
+        (i8, f8, d8),
+        (i9, f9, d9),
+    ];
+    for (k, &(i, f, d)) in got.iter().enumerate() {
+        let (wi, wf, wd) = mix_args(k);
+        let wrong = if i != wi {
+            Some(0)
+        } else if f.to_bits() != wf.to_bits() {
+            Some(1)
+        } else if d.to_bits() != wd.to_bits() {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(j) = wrong {
+            return -((3 * k + j + 1) as f64);
+        }
+    }
+    mix_sum()
+}
+
+extern "system" fn half(_h: Handle, x: f32) -> f32 {
+    x * 0.5
 }
 
 unsafe extern "system" fn ctx_rundown(ctx: *mut c_void) {
@@ -1238,6 +1379,50 @@ fn calls(c: &mut Checks, h: Handle, lrpc: bool) -> Result<(), u32> {
             NdrClientCall2(d, proc_format(11), h, 1, items.as_ptr() as *mut c_void) as i32 as i64,
             13,
         )?;
+
+        // Floating-point parameters and return values: a float goes as a
+        // double (the variadic promotion), the return value's bytes come
+        // back in CLIENT_CALL_RETURN.
+        let a: [(i32, f32, f64); MIX_GROUPS] = core::array::from_fn(mix_args);
+        let got = NdrClientCall2(
+            d,
+            proc_format(12),
+            h,
+            a[0].0,
+            f64::from(a[0].1),
+            a[0].2,
+            a[1].0,
+            f64::from(a[1].1),
+            a[1].2,
+            a[2].0,
+            f64::from(a[2].1),
+            a[2].2,
+            a[3].0,
+            f64::from(a[3].1),
+            a[3].2,
+            a[4].0,
+            f64::from(a[4].1),
+            a[4].2,
+            a[5].0,
+            f64::from(a[5].1),
+            a[5].2,
+            a[6].0,
+            f64::from(a[6].1),
+            a[6].2,
+            a[7].0,
+            f64::from(a[7].1),
+            a[7].2,
+            a[8].0,
+            f64::from(a[8].1),
+            a[8].2,
+            a[9].0,
+            f64::from(a[9].1),
+            a[9].2,
+        ) as u64;
+        // A negative result names the parameter the routine got wrong.
+        c.ok(got == mix_sum().to_bits(), got)?;
+        let got = NdrClientCall2(d, proc_format(13), h, f64::from(-6.75f32)) as u64 as u32;
+        c.ok(got == (-3.375f32).to_bits(), got.into())?;
 
         let (mut inq, mut level, mut svc, mut imp) = (0i32, 0i32, 0i32, 0i32);
         let same =
