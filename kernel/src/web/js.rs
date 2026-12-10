@@ -65,6 +65,11 @@ unsafe extern "C" {
     fn gala_jit_bind(id: u32, ptr: *const u8, len: usize) -> u32;
     /// Module `id` is dropped: this Worker frees its slot.
     safe fn gala_jit_drop(id: u32);
+    /// Asks the page's main thread for HTTP operation `op` on the exchange
+    /// at `x` (`super::http`; wasm/js/http.mjs answers in its words): the
+    /// `len` bytes at `data` (copied before the call returns), and `n`
+    /// bytes of room at `p`.
+    fn gala_http(op: u32, x: usize, data: *const u8, len: usize, p: usize, n: usize);
 }
 
 pub fn log(text: &str) {
@@ -191,6 +196,12 @@ pub fn jit_drop(id: u32) {
 }
 
 /// Tells the page `run=` ended with `status`.
+pub fn http(op: u32, x: usize, data: &[u8], p: usize, n: usize) {
+    // SAFETY: `data` is read during the call; `x` and `p` are the
+    // caller's to keep valid until the answer (super::http).
+    unsafe { gala_http(op, x, data.as_ptr(), data.len(), p, n) }
+}
+
 pub fn run_done(status: u32) {
     gala_run_done(status)
 }

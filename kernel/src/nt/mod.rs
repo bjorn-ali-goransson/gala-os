@@ -14,6 +14,7 @@ pub mod etw;
 pub mod file;
 pub mod gpt;
 pub mod hooks;
+pub mod hosthttp;
 pub mod hotswap_probe;
 pub mod job;
 pub mod keyed_event;

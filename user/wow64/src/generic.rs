@@ -402,8 +402,10 @@ pub static TABLE: &[(u32, &[K])] = &[
     (0x7f28, &[Sd, Sd, U, U, H, U, U, U, U]),   // GalaNewSecurityObject
     (0x7f29, &[U, Sd, Sd, U, H, U, U, U, U]),   // GalaSetSecurityObject
     // Console: a mode and what to do with it; *Seen (a ULONG).
-    (0x7f3f, &[U, U]), // GalaConsoleMode
-    (0x7f40, &[U]),    // GalaConsoleCtrl
+    (0x7f3f, &[U, U]),              // GalaConsoleMode
+    (0x7f60, &[Oh, U, U, U, U, U]), // GalaHttpOpen
+    (0x7f61, &[H, U, U, U, U]),     // GalaHttpRead
+    (0x7f40, &[U]),                 // GalaConsoleCtrl
     // gala's window, console and desktop services (user32, gdi32): their
     // records are fixed-width little-endian bytes, alike for both
     // bitnesses; a u64 by value (an HWND, a WPARAM) takes two words.

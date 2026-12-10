@@ -134,6 +134,30 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
             "x64emu: gui_test.exe: ",
         ],
     },
+    Scenario {
+        // HTTP carried by the host (nt::hosthttp, wasm/js/http.mjs): WinHTTP
+        // and WinINet requests made by the page's fetch, against
+        // node-run's test server (`{http_port}`): a GET with its length, a
+        // 404, a POST with a header and a body echoed, a redirect
+        // followed, a HEAD, a port nobody listens on refused at the send,
+        // and WinINet's InternetOpenUrlW.
+        name: "wasm_hosthttp",
+        cmdline: "presenter=none run=hosthttp_test.exe args={http_port}",
+        exit_status: 0,
+        expect: &[
+            "web: page: test server: GET /hello (0 body bytes)",
+            "web: page: test server: POST /echo (4 body bytes)",
+            "web: page: test server: GET /redirect (0 body bytes)",
+            "web: page: test server: HEAD /hello (0 body bytes)",
+            "http: GET http://127.0.0.1:",
+            "/hello (host): 200 OK, 20 body bytes",
+            "/missing (host): 404 Not Found, 13 body bytes",
+            "http: GET http://127.0.0.1:1/: the browser gave no answer this page may read",
+            "web: page: http: GET http://127.0.0.1:1/ not carried (failure -1)",
+            "hosthttp_test: ok",
+            "run: hosthttp_test.exe finished with status 0x00000000",
+        ],
+    },
 ];
 
 /// gala-um programs also run as wasm scenarios (`wasm_<name>`, ROADMAP WA
@@ -1233,6 +1257,7 @@ fn served(path: &str, module: &Path, bundle: Option<&Path>) -> Option<(PathBuf, 
         "/worker.mjs" => (js.join("worker.mjs"), "text/javascript; charset=utf-8"),
         "/page.mjs" => (js.join("page.mjs"), "text/javascript; charset=utf-8"),
         "/x64wasm.mjs" => (js.join("x64wasm.mjs"), "text/javascript; charset=utf-8"),
+        "/http.mjs" => (js.join("http.mjs"), "text/javascript; charset=utf-8"),
         "/gala_wasm.wasm" => (module.to_path_buf(), "application/wasm"),
         _ => return None,
     })
@@ -1357,7 +1382,7 @@ pub fn serve(args: &[String]) -> Result {
 /// what a page calls to show the desktop. wasm-serve's own page
 /// (index.html) is not among them: the website brings its own. Each is
 /// also one of `served`'s.
-const PAGE_LOADER: &[&str] = &["gala.mjs", "worker.mjs", "x64wasm.mjs", "page.mjs"];
+const PAGE_LOADER: &[&str] = &["gala.mjs", "worker.mjs", "x64wasm.mjs", "http.mjs", "page.mjs"];
 
 /// `cargo xtask wasm-page <dir>`: the page bundle, what the website
 /// publishes at gala-os.com/try/ (docs/GALA_WEB.md "The published page";

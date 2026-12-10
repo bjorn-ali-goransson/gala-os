@@ -133,6 +133,13 @@ function run(init) {
       return 1;
     },
     gala_run_done: (status) => post({ t: 'done', status: status >>> 0 }),
+    // HTTP the page's fetch carries (http.mjs, on the main thread): the
+    // request's bytes copied now; the answer comes in the exchange's
+    // words, which the kernel thread waits on.
+    gala_http: (op, x, data, len, p, n) => {
+      const bytes = len >>> 0 ? u8().slice(data >>> 0, (data >>> 0) + (len >>> 0)) : null;
+      post({ t: 'http', op: op >>> 0, x: x >>> 0, bytes, p: p >>> 0, n: n >>> 0 });
+    },
   };
 
   let instance;

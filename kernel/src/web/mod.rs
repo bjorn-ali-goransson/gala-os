@@ -16,7 +16,8 @@
 //! translated to WebAssembly modules the Worker instantiates
 //! (jit.rs, `x64wasm=`). Its files come in
 //! the page's bundle (`bundle`: what `run=` runs and the DLLs it loads,
-//! added as the kernel's boot modules are). No disk, no network, no
+//! added as the kernel's boot modules are). No disk, no sockets (HTTP
+//! is the page's fetch: http.rs, nt::hosthttp), no
 //! screen of its own (the console session's desktop is shown by the Test
 //! presenter, whose frame the page copies to a canvas).
 
@@ -28,6 +29,7 @@
 pub mod block;
 pub mod bundle;
 pub mod entry;
+pub mod http;
 pub mod jit;
 pub mod js;
 mod line;
@@ -51,6 +53,30 @@ use crate::sched::{SpawnError, ThreadId, WakeReason};
 pub struct Web;
 
 impl crate::nt::platform::Firmware for Web {}
+
+/// No network of its own: the page's fetch carries HTTP requests
+/// (`http`, nt::hosthttp).
+impl crate::nt::platform::Network for Web {
+    fn http_offered() -> bool {
+        true
+    }
+    fn http_start(
+        request: &[u8],
+        timeout_ms: u32,
+    ) -> Result<(usize, alloc::vec::Vec<u8>), crate::nt::hosthttp::Failure> {
+        http::start(request, timeout_ms)
+    }
+    fn http_read(
+        id: usize,
+        buf: &mut [u8],
+        timeout_ms: u32,
+    ) -> Result<usize, crate::nt::hosthttp::Failure> {
+        http::read(id, buf, timeout_ms)
+    }
+    fn http_close(id: usize) {
+        http::close(id)
+    }
+}
 
 /// No screen of its own: `presenter=test` shows the console session's
 /// desktop in a frame the page copies (`block`).

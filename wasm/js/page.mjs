@@ -65,9 +65,12 @@ export async function fetchBytes(url, onProgress, expected) {
 // the boot's command line. log(text): the kernel's log and the page's
 // own lines; onFrame(stats, galaStats, frame): each frame copied;
 // onLive(ms): the first frame the desktop flushed is on the canvas;
-// onTrap(message): the kernel stopped; onDone(status): run= ended.
-// Returns { gala, stats, dump() }.
-export function mount({ canvas, bytes, bundle, cmdline, log, onFrame, onLive, onTrap, onDone }) {
+// onTrap(message): the kernel stopped; onDone(status): run= ended;
+// onHttpFailure({ method, url, failure }): a program's HTTP request the
+// page's fetch could not carry (http.mjs: its failure says why, for the
+// person to act on); httpProxy: a URL prefix the requests go through.
+// Returns { gala, stats, press(code), dump(), setHttpProxy(prefix) }.
+export function mount({ canvas, bytes, bundle, cmdline, log, onFrame, onLive, onTrap, onDone, onHttpFailure, httpProxy }) {
   const ctx = canvas.getContext('2d');
   // The page's measurements; runStatus: run='s exit status, once it ended.
   const stats = { frames: 0, blitMs: 0, lastBlitMs: 0, liveMs: 0, bootStarted: performance.now(), runStatus: null };
@@ -89,6 +92,8 @@ export function mount({ canvas, bytes, bundle, cmdline, log, onFrame, onLive, on
     log,
     out: (b) => log(new TextDecoder().decode(b)),
     onTrap: (m) => onTrap?.(`thread ${m.id} (${m.name}) trapped: the kernel stopped (see the log)`),
+    onHttpFailure,
+    httpProxy,
   });
   globalThis.gala = { gala, stats };
   hostArch().then((host) => gala.start(host));
@@ -174,6 +179,12 @@ export function mount({ canvas, bytes, bundle, cmdline, log, onFrame, onLive, on
       await gala.key(code, false);
     },
     dump: () => gala.control(CONTROL.dump, 10000),
+    // The CORS proxy the person chose ('' for none), for the requests
+    // made from now on.
+    setHttpProxy(prefix) {
+      gala.http.proxy = prefix;
+      log(`web: page: HTTP requests go ${prefix ? `through ${prefix}` : 'straight to their servers'}\n`);
+    },
   };
 }
 
