@@ -1,6 +1,9 @@
 #!/bin/sh
-# gala's pre-push check (ROADMAP LN): the analyzers, cargo fmt and CI's
-# Clippy commands (read from .github/workflows/ci.yml), so nothing reaches
-# the remote that CI's Clippy step would refuse.
+# gala's pre-push check (ROADMAP LN): the analyzers and cargo fmt, the
+# same as before a commit and nothing heavier -- a hook is a
+# convenience, not a gate anything may depend on, so it stays cheap
+# enough that skipping it is never worth it. CI's Clippy step is the
+# authority for the Clippy commands; `cargo xtask lint --full` runs
+# that list by hand.
 # Enabled by `git config core.hooksPath hooks` (xtask sets it on first use).
-exec cargo xtask lint --full
+exec cargo xtask lint
