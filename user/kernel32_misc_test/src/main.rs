@@ -165,6 +165,8 @@ unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> u64;
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
     fn GetTickCount64() -> u64;
+    fn QueryPerformanceCounter(count: *mut i64) -> Bool;
+    fn QueryPerformanceFrequency(freq: *mut i64) -> Bool;
     fn GetModuleHandleA(name: *const u8) -> Handle;
     fn GetVersionExW(info: *mut u32) -> Bool;
     fn GetVersion() -> u32;
@@ -281,6 +283,57 @@ fn hex(v: u32) -> [u8; 8] {
         *c = if d < 10 { b'0' + d as u8 } else { b'a' + d as u8 - 10 };
     }
     s
+}
+
+/// Windows' default tick (15.625 ms), the most a due time counted from
+/// the last tick's interrupt time can be early by, in microseconds.
+const TICK_US: i64 = 15_625;
+
+/// The performance counter in microseconds.
+fn qpc_us() -> i64 {
+    let (mut count, mut freq) = (0i64, 0i64);
+    // SAFETY: valid output pointers.
+    unsafe {
+        QueryPerformanceCounter(&mut count);
+        QueryPerformanceFrequency(&mut freq);
+    }
+    if freq == 0 { 0 } else { (count as i128 * 1_000_000 / freq as i128) as i64 }
+}
+
+/// Prints `v` in decimal.
+fn dec(v: u64) {
+    let mut b = [0u8; 20];
+    let (mut n, mut at) = (v, b.len());
+    loop {
+        at -= 1;
+        b[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out(&b[at..]);
+}
+
+/// Waits for `h` with no limit of the clock (a timer fires when the
+/// machine gets to it; Windows promises only that it is not early),
+/// saying every 10 s how long it has waited. WaitForSingleObject's result.
+fn wait_long(h: Handle, what: &[u8]) -> u32 {
+    let mut waited = 0;
+    loop {
+        // SAFETY: a handle of ours.
+        match unsafe { WaitForSingleObject(h, 10_000) } {
+            0x102 => {
+                waited += 10;
+                out(b"kernel32_misc_test: ");
+                out(what);
+                out(b" not signaled after ");
+                dec(waited);
+                out(b" s\r\n");
+            }
+            r => return r,
+        }
+    }
 }
 
 struct Checks(u32);
@@ -419,9 +472,18 @@ fn heaps(c: &mut Checks) -> Result<(), u32> {
         c.eq(timeBeginPeriod(1).into(), 0)?;
         c.eq(timeEndPeriod(1).into(), 0)?;
         c.eq(timeBeginPeriod(0).into(), TIMERR_NOCANDO.into())?;
-        let (t1, ticks) = (timeGetTime(), GetTickCount64() as u32);
-        let t2 = timeGetTime();
-        c.ok(t2.wrapping_sub(t1) < 1000 && t1.abs_diff(ticks) < 1000, u64::from(t1))?;
+        // timeGetTime does not go back, and agrees with the tick count
+        // read on each side of it (within a second: the two clocks are
+        // Windows' interrupt time and tick count). Bracketed reads, not a
+        // span of the clock: a loaded host may pause anywhere in between.
+        let before = GetTickCount64() as u32;
+        let (t1, t2) = (timeGetTime(), timeGetTime());
+        let after = GetTickCount64() as u32;
+        c.ok(t2.wrapping_sub(t1) < 0x8000_0000, u64::from(t2.wrapping_sub(t1)))?;
+        c.ok(
+            t1.wrapping_sub(before.wrapping_sub(1000)) <= after.wrapping_sub(before) + 2000,
+            u64::from(t1),
+        )?;
         // Without a compatibility manifest: version 6.2, build 9200 (as
         // Windows answers programs that do not declare Windows 10).
         let mut v = [0u32; 71];
@@ -528,15 +590,23 @@ fn run() -> Result<(), u32> {
         let timer =
             CreateWaitableTimerExW(core::ptr::null_mut(), core::ptr::null(), 0, TIMER_ALL_ACCESS);
         c.ok(!timer.is_null(), 0)?;
+        // Never early is the promise (less a tick: Windows counts a
+        // relative due time from the last tick's interrupt time, and the
+        // tick count moves in ticks); how late is the machine's.
         let start = GetTickCount64();
         let due = -300_000i64; // 30 ms
         c.ok(
             SetWaitableTimer(timer, &due, 0, core::ptr::null_mut(), core::ptr::null_mut(), 0) != 0,
             0,
         )?;
-        c.eq(WaitForSingleObject(timer, 5000).into(), 0)?;
+        c.eq(wait_long(timer, b"the 30 ms timer").into(), 0)?;
         let elapsed = GetTickCount64() - start;
-        c.ok((10..3000).contains(&elapsed), elapsed)?;
+        if elapsed < 10 {
+            out(b"kernel32_misc_test: a 30 ms timer fired after ");
+            dec(elapsed);
+            out(b" ms of the tick count\r\n");
+        }
+        c.ok(elapsed >= 10, elapsed)?;
         CloseHandle(timer);
         // CreateWaitableTimerA/W: a manual-reset timer stays signaled.
         let timer = CreateWaitableTimerA(core::ptr::null_mut(), 1, core::ptr::null());
@@ -546,19 +616,35 @@ fn run() -> Result<(), u32> {
             SetWaitableTimer(timer, &due, 0, core::ptr::null_mut(), core::ptr::null_mut(), 0) != 0,
             0,
         )?;
-        c.eq(WaitForSingleObject(timer, 5000).into(), 0)?;
+        c.eq(wait_long(timer, b"the 1 ms timer").into(), 0)?;
         c.eq(WaitForSingleObject(timer, 0).into(), 0)?; // still signaled
         CloseHandle(timer);
         let timer = CreateWaitableTimerW(core::ptr::null_mut(), 0, core::ptr::null());
         c.ok(!timer.is_null(), GetLastError().into())?;
-        // CancelWaitableTimer: a set timer that is cancelled never fires.
+        // CancelWaitableTimer: a set timer cancelled before its due time
+        // never fires (nor does the cancel reset one that already fired).
+        // Whether the cancel came first is read from the performance
+        // counter on each side, not assumed of 20 ms: a 20 ms timer fires
+        // first when a loaded host (or x64jit=diff's speed) holds this
+        // thread between the two calls, on Windows as here.
         let due = -200_000i64; // 20 ms
+        let set_at = qpc_us();
         c.ok(
             SetWaitableTimer(timer, &due, 0, core::ptr::null_mut(), core::ptr::null_mut(), 0) != 0,
             0,
         )?;
         c.ok(CancelWaitableTimer(timer) != 0, GetLastError().into())?;
-        c.eq(WaitForSingleObject(timer, 300).into(), 0x102)?; // WAIT_TIMEOUT
+        let cancelled = qpc_us() - set_at;
+        let fired = WaitForSingleObject(timer, 300);
+        // The due time can have passed only after 20 ms less a tick
+        // (Windows counts it from the last tick's interrupt time).
+        let could_fire = cancelled + TICK_US >= 20_000;
+        if fired != 0x102 {
+            out(b"kernel32_misc_test: a 20 ms timer fired though cancelled ");
+            dec(cancelled as u64);
+            out(b" us after it was set\r\n");
+        }
+        c.ok(fired == 0x102 || (fired == 0 && could_fire), fired.into())?; // WAIT_TIMEOUT
         CloseHandle(timer);
 
         // Vectored handlers: a breakpoint handled, execution continues.

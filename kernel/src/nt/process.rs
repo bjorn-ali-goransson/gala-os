@@ -141,6 +141,17 @@ pub struct Process {
     /// A 32-bit (x86) process's WOW64 state (`nt::wow64`); None for a
     /// 64-bit one.
     pub wow64: Option<super::wow64::Wow64Process>,
+    /// The ABI its code runs under, from its image's machine: the
+    /// architecture's own, or on the aarch64 kernel x64's, run by the
+    /// x86-64 interpreter (`abi::Guest`; ARCHITECTURE "x64 programs on
+    /// ARM64").
+    pub guest: super::abi::Guest,
+    /// What the interpreter (and the JIT) did for an x64 process (its
+    /// `x64emu:` and `x64jit:`/`x64wasm:` lines when it ends): on the
+    /// aarch64 kernel and the web platform, where its code is not run by
+    /// the processor.
+    #[cfg(any(emulates_x64, feature = "web"))]
+    pub x64emu: crate::nt::platform::x64_guest::Counters,
 }
 
 impl core::ops::Deref for Process {
@@ -940,7 +951,8 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
         return Err(LoadError::Pe(PeError::UnsupportedMachine(info.machine)));
     }
     // Binding imports is the user-mode loader's job (ntdll), as on Windows.
-    if info.has_imports && !info.x86 && super::ntdll::get().is_none() {
+    let guest = super::abi::Guest::of_machine(info.machine);
+    if info.has_imports && !info.x86 && super::ntdll::get_for(guest).is_none() {
         return Err(LoadError::ImportsNotSupported);
     }
     // A 32-bit program runs through WOW64 (nt::wow64); its imports are
@@ -950,6 +962,12 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
         return Err(LoadError::ImportsNotSupported);
     }
     let mut space = UserSpace::new()?;
+    // An x64 process on aarch64: its pages never executable by the
+    // processor (the JIT's code runs from its own cache).
+    #[cfg(emulates_x64)]
+    if guest == super::abi::Guest::X64 {
+        space.emulate_code();
+    }
     let mut vad = Vad::default();
     if info.x86 {
         vad.set_limit(super::wow64::limit(info.large_address_aware));
@@ -1158,6 +1176,9 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
         // A PE image: the NT personality (an ELF loader would choose Linux).
         personality: Personality::Nt,
         wow64,
+        guest,
+        #[cfg(any(emulates_x64, feature = "web"))]
+        x64emu: crate::nt::platform::x64_guest::Counters::new(),
     })?;
     prune();
     PROCESSES.lock().try_push(process.clone())?;
@@ -1203,7 +1224,8 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
     // Main thread: starts at the entry point with the PEB as its argument,
     // as if called (`abi::call_regs`); with an ntdll, at its
     // LdrInitializeThunk with that as the context.
-    let start = super::abi::call_regs(base + u64::from(info.entry_rva), peb_addr, stack_top);
+    let start =
+        super::abi::call_regs(process.guest, base + u64::from(info.entry_rva), peb_addr, stack_top);
     let started = through_ntdll(&process, &start, stack_top).and_then(|regs| {
         thread::create(
             &process,
@@ -1237,15 +1259,25 @@ pub fn announce_start(process: &Process, rip: u64, command_line: &str) {
     };
     crate::events::note_process(id, command_line);
     set_command_line(process, command_line);
-    let native = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
-    let (machine, wow64) =
-        if process.wow64.is_some() { ("x86", ", 32-bit x86 (WOW64)") } else { (native, "") };
+    // An emulated process's line says what runs its code: translated by
+    // the x64 JIT or interpreted (`x64jit=`).
+    #[cfg(emulates_x64)]
+    let runs = platform::x64_guest::runs_code();
+    #[cfg(not(emulates_x64))]
+    let runs = "";
+    let emulated = process.guest != super::abi::Guest::Native;
+    let (machine, wow64, runs) = match (process.wow64.is_some(), emulated) {
+        (true, true) => ("x86", ", 32-bit x86 (WOW64) ", runs),
+        (true, false) => ("x86", ", 32-bit x86 (WOW64)", ""),
+        (false, true) => (process.guest.name(), ", x64 ", runs),
+        (false, false) => (process.guest.name(), "", ""),
+    };
     // An elevated primary token (an administrator's full token: SYSTEM's,
     // or what ShellExecute's "runas" starts) is named on the line.
     let elevated = process.elevated();
     info!(
         "process {} (pid {id}, session {session}): starting at {rip:#x}, personality \
-         {personality}{wow64}{}",
+         {personality}{wow64}{runs}{}",
         process.name,
         if elevated { ", elevated token" } else { "" }
     );
@@ -1457,6 +1489,9 @@ pub fn create_bare(bare: Bare) -> Result<KArc<Process>, LoadError> {
         ui: super::winsta::Connection::new(),
         personality: bare.personality,
         wow64: None,
+        guest: super::abi::Guest::Native,
+        #[cfg(any(emulates_x64, feature = "web"))]
+        x64emu: crate::nt::platform::x64_guest::Counters::new(),
     })?;
     prune();
     PROCESSES.lock().try_push(process.clone())?;
@@ -1478,7 +1513,7 @@ fn through_ntdll(
     start: &UserRegs,
     stack_top: u64,
 ) -> Result<UserRegs, NtStatus> {
-    let Some(ntdll) = super::ntdll::get() else { return Ok(*start) };
+    let Some(ntdll) = super::ntdll::get_for(process.guest) else { return Ok(*start) };
     let view = super::section::map_view(
         process,
         &ntdll.section,
@@ -1568,6 +1603,19 @@ pub fn finish(process: &KArc<Process>, last_status: NtStatus) {
     // times a program by on Windows (`cargo xtask compare` sets them side
     // by side).
     let lived_ms = process.exit_time.lock().saturating_sub(process.create_time) / 10_000;
+    // An x64 process on the aarch64 kernel: what the interpreter did for
+    // it (instructions and their rate, system calls, exceptions,
+    // unimplemented instructions, the software TLB's misses).
+    #[cfg(emulates_x64)]
+    if process.guest == super::abi::Guest::X64 {
+        process.x64emu.report(format_args!("{} (pid {})", process.name_now(), process.id));
+    }
+    // On the web platform every process's code is interpreted (and
+    // translated to WebAssembly where hot: the `x64wasm:` line).
+    #[cfg(feature = "web")]
+    if process.x64emu.retired() != 0 || process.x64emu.jit_retired() != 0 {
+        process.x64emu.report(format_args!("{} (pid {})", process.name_now(), process.id));
+    }
     info!(
         "process {} (pid {}) exited with status {:#010x} after {} ms",
         process.name_now(),
@@ -1653,9 +1701,77 @@ fn release_space(process: &KArc<Process>) {
     drop(space);
 }
 
+/// An x87 exception's status (#MF), from the status word `fsw` and the
+/// control word `fcw`: the first unmasked exception pending in the SDM's
+/// order of priority (Vol. 1 8.7: invalid operation, a stack fault among
+/// them, then denormal operand, divide by zero, overflow, underflow,
+/// inexact result).
+fn x87_status(fsw: u16, fcw: u16) -> NtStatus {
+    let pending = fsw & !fcw & 0x3f;
+    if pending & 0x01 != 0 {
+        if fsw & 0x40 != 0 {
+            NtStatus::FLOAT_STACK_CHECK
+        } else {
+            NtStatus::FLOAT_INVALID_OPERATION
+        }
+    } else if pending & 0x02 != 0 {
+        NtStatus::FLOAT_DENORMAL_OPERAND
+    } else if pending & 0x04 != 0 {
+        NtStatus::FLOAT_DIVIDE_BY_ZERO
+    } else if pending & 0x08 != 0 {
+        NtStatus::FLOAT_OVERFLOW
+    } else if pending & 0x10 != 0 {
+        NtStatus::FLOAT_UNDERFLOW
+    } else {
+        NtStatus::FLOAT_INEXACT_RESULT
+    }
+}
+
+/// What the floating-point exceptions are told from, in an x87/SSE
+/// state's FXSAVE image: x87's control and status words and MXCSR.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::nt) struct FloatState {
+    pub fcw: u16,
+    pub fsw: u16,
+    pub mxcsr: u32,
+}
+
+impl FloatState {
+    pub fn from_fxsave(fx: &[u8]) -> Self {
+        let u16_at = |at: usize| fx.get(at..at + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+        let mxcsr = fx.get(24..28).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        Self { fcw: u16_at(0), fsw: u16_at(2), mxcsr }
+    }
+}
+
+/// An SSE/AVX exception's status (#XM), from MXCSR: in 64-bit code the
+/// STATUS_FLOAT_* of the first unmasked exception flagged, in x87's order
+/// of priority (`x87_status`; SDM Vol. 1 4.9.2); in 32-bit code (WOW64)
+/// STATUS_FLOAT_MULTIPLE_TRAPS for the exceptions found before computing
+/// (invalid operation, denormal operand, divide by zero) and
+/// STATUS_FLOAT_MULTIPLE_FAULTS for those of the result (overflow,
+/// underflow, inexact), which is what Windows reports there (Wine's
+/// test_simd_exceptions, run on Windows; the denormal operand is placed
+/// by the SDM's pre-computation class, unmeasured).
+fn simd_status(mxcsr: u32, compat: bool) -> NtStatus {
+    let pending = (mxcsr & !(mxcsr >> 7) & 0x3f) as u16;
+    if compat {
+        return if pending & 0x07 != 0 || pending == 0 {
+            NtStatus::FLOAT_MULTIPLE_TRAPS
+        } else {
+            NtStatus::FLOAT_MULTIPLE_FAULTS
+        };
+    }
+    // x87's control word masks in the same bits as the flags; the stack
+    // fault bit (SF) is no MXCSR flag.
+    x87_status(pending, !pending & 0x3f)
+}
+
 /// User-mode CPU exceptions: resolved (demand paging, guard pages, COW),
-/// delivered to the process's exception dispatcher, or fatal.
-fn on_user_exception(frame: &mut TrapFrame, cr2: Option<u64>) {
+/// delivered to the process's exception dispatcher, or fatal. The
+/// platform's, and on the aarch64 kernel an x64 thread's from the
+/// interpreter (`abi::UserTrap`).
+fn on_user_exception<T: super::abi::UserTrap>(frame: &mut T, cr2: Option<u64>) {
     let vector = frame.vector();
     crate::events::emit(
         crate::events::Category::Fault,
@@ -1691,7 +1807,7 @@ fn on_user_exception(frame: &mut TrapFrame, cr2: Option<u64>) {
         // repairing the register (nt::traceimports). Before the fault is
         // resolved, because the trap page is reserved on purpose:
         // resolving it could only deny it.
-        if super::traceimports::resolve(&process, frame, addr, kind == AccessKind::Execute) {
+        if frame.trace_imports(&process, addr, kind == AccessKind::Execute) {
             return;
         }
         let started = platform::monotonic_ns();
@@ -1700,12 +1816,12 @@ fn on_user_exception(frame: &mut TrapFrame, cr2: Option<u64>) {
         match resolved {
             vm::Fault::Resolved => return, // retry the instruction
             vm::Fault::Raise(status) => {
-                if !super::abi::deliver_to_user(&process, frame, status, cr2) {
-                    super::abi::keep_note(&process, frame, status, frame.ip(), cr2);
+                if !frame.deliver(&process, status, cr2) {
+                    frame.keep_note(&process, status, cr2);
                     warn!(
                         "user exception: {:#x} at {} {:#x} (cr2 {addr:#x})",
                         status.0,
-                        platform::IP_NAME,
+                        frame.ip_name(),
                         frame.ip()
                     );
                     terminate_current(status);
@@ -1727,31 +1843,43 @@ fn on_user_exception(frame: &mut TrapFrame, cr2: Option<u64>) {
             // where and the log the code.
             let status = NtStatus::STACK_BUFFER_OVERRUN;
             if let Some(process) = current() {
-                super::abi::keep_note(&process, frame, status, frame.ip(), None);
+                frame.keep_note(&process, status, None);
             }
             warn!(
                 "user exception: fast fail (code {}) at {} {:#x}: the process ends, no handler runs",
                 frame.fast_fail_code(),
-                platform::IP_NAME,
+                frame.ip_name(),
                 frame.ip()
             );
             terminate_current(status);
             return;
         }
+        TrapKind::X87FloatingPoint => {
+            // The interrupted thread's x87 state, which the trap changed
+            // none of: the processor's, the signal frame's in gala-um, the
+            // interpreter's on the aarch64 kernel and the web platform.
+            let fp = frame.float_state();
+            x87_status(fp.fsw, fp.fcw)
+        }
+        TrapKind::SimdFloatingPoint => {
+            // MXCSR holds the flags the faulting instruction raised (the
+            // interpreter's and the JIT's too, which set them first).
+            simd_status(frame.float_state().mxcsr, frame.compat())
+        }
         TrapKind::PageFault | TrapKind::Other => NtStatus::ACCESS_VIOLATION,
     };
     if let Some(process) = current()
-        && super::abi::deliver_to_user(&process, frame, status, cr2)
+        && frame.deliver(&process, status, cr2)
     {
         return;
     }
     if let Some(process) = current() {
-        super::abi::keep_note(&process, frame, status, frame.ip(), cr2);
+        frame.keep_note(&process, status, cr2);
     }
     warn!(
         "user exception: {} at {} {:#x} (cr2 {:#x}, error {:#x})",
-        platform::exception_name(vector),
-        platform::IP_NAME,
+        frame.exception_name(),
+        frame.ip_name(),
         frame.ip(),
         cr2.unwrap_or(0),
         frame.error_code()
@@ -1761,8 +1889,26 @@ fn on_user_exception(frame: &mut TrapFrame, cr2: Option<u64>) {
 }
 
 pub fn init() {
-    platform::set_user_exception_handler(on_user_exception);
+    platform::set_user_exception_handler(on_user_exception::<TrapFrame>);
+    // An x64 thread's exceptions and its interpreter's work, on the
+    // aarch64 kernel (`platform::x64`).
+    #[cfg(emulates_x64)]
+    {
+        platform::x64::set_exception_handler(
+            on_user_exception::<crate::nt::platform::x64_guest::TrapFrame>,
+        );
+        platform::x64::set_account(account_x64);
+    }
     thread::init();
+}
+
+/// Adds the interpreter's work to the current process's counters (its
+/// `x64emu:` line, `finish`).
+#[cfg(emulates_x64)]
+fn account_x64(work: &crate::nt::platform::x64_guest::Work) {
+    if let Some(process) = current() {
+        process.x64emu.add(work);
+    }
 }
 
 /// Opens the executable at Win32 path `path` (`C:\...`) for reading.
@@ -1825,6 +1971,7 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
     let quota = super::quota::new_block(a.id, a.name).map_err(|_| NtStatus::NO_MEMORY)?;
     let mut handles = HandleTable::default();
     handles.attach_quota(quota.clone());
+    let guest = super::abi::Guest::of_machine(a.layout.info.machine);
     let process = KArc::try_new(Process {
         core: Core {
             id: a.id,
@@ -1867,6 +2014,9 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
         // the only one with processes (a second needs a record version).
         personality: Personality::Nt,
         wow64: None,
+        guest,
+        #[cfg(any(emulates_x64, feature = "web"))]
+        x64emu: crate::nt::platform::x64_guest::Counters::new(),
     })
     .map_err(|_| NtStatus::NO_MEMORY)?;
     {
@@ -2036,7 +2186,43 @@ pub fn launch_service(
 
 #[cfg(test)]
 mod tests {
-    use super::{environment_with, expand_environment, number_variable};
+    use super::{
+        NtStatus, environment_with, expand_environment, number_variable, simd_status, x87_status,
+    };
+
+    /// #XM's status: the specific one in 64-bit code (Windows' answers
+    /// for divide by zero, invalid operation and overflow), the two
+    /// multiple ones in 32-bit code.
+    #[test]
+    fn simd_exceptions_have_their_float_status() {
+        // The default MXCSR (0x1f80) with ZE unmasked and flagged.
+        assert_eq!(simd_status(0x1d84, false), NtStatus::FLOAT_DIVIDE_BY_ZERO);
+        // IE unmasked; PE flagged too but masked.
+        assert_eq!(simd_status(0x1f21, false), NtStatus::FLOAT_INVALID_OPERATION);
+        // OE and PE flagged, OE unmasked.
+        assert_eq!(simd_status(0x1ba8, false), NtStatus::FLOAT_OVERFLOW);
+        assert_eq!(simd_status(0x1d84, true), NtStatus::FLOAT_MULTIPLE_TRAPS);
+        assert_eq!(simd_status(0x1f21, true), NtStatus::FLOAT_MULTIPLE_TRAPS);
+        assert_eq!(simd_status(0x1ba8, true), NtStatus::FLOAT_MULTIPLE_FAULTS);
+        // Every exception unmasked, underflow and inexact flagged.
+        assert_eq!(simd_status(0x0030, false), NtStatus::FLOAT_UNDERFLOW);
+    }
+
+    /// #MF's status: the unmasked exception pending, the first in the
+    /// SDM's priority; a stack fault is the invalid operation with SF.
+    #[test]
+    fn x87_exceptions_have_their_float_status() {
+        // ZE pending, unmasked (the default control word less ZE's mask).
+        assert_eq!(x87_status(0x8084, 0x037b), NtStatus::FLOAT_DIVIDE_BY_ZERO);
+        assert_eq!(x87_status(0x80c1, 0x037e), NtStatus::FLOAT_STACK_CHECK);
+        assert_eq!(x87_status(0x8081, 0x037e), NtStatus::FLOAT_INVALID_OPERATION);
+        // PE and OE pending, both unmasked: overflow first.
+        assert_eq!(x87_status(0x80a8, 0x0350), NtStatus::FLOAT_OVERFLOW);
+        // A masked exception pending with an unmasked one.
+        assert_eq!(x87_status(0x80b0, 0x036f), NtStatus::FLOAT_UNDERFLOW);
+        assert_eq!(x87_status(0x80a2, 0x035d), NtStatus::FLOAT_DENORMAL_OPERAND);
+        assert_eq!(x87_status(0x80a0, 0x035f), NtStatus::FLOAT_INEXACT_RESULT);
+    }
 
     #[test]
     fn environment_variables_expand_as_the_boot_users() {

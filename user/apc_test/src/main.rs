@@ -113,11 +113,12 @@ static PATIENT_STATUS: AtomicU64 = AtomicU64::new(0xffff_ffff);
 static PATIENT_SEEN: AtomicU64 = AtomicU64::new(0xffff_ffff);
 static PATIENT_EVENT: AtomicUsize = AtomicUsize::new(0);
 
-/// Waits a fifth of a second without being alertable: a special APC must
-/// run on the way out of that wait, before this thread goes on.
+/// Waits without being alertable until the main thread sets the event,
+/// which it does after queueing a special APC: the APC must have run by
+/// the time this thread goes on, and the wait end with its own status.
 extern "C" fn patient(_: usize) -> ! {
     let event = Handle(PATIENT_EVENT.load(Ordering::SeqCst));
-    let s = wait(event, Some(SECOND / 5));
+    let s = wait(event, None);
     PATIENT_SEEN.store(calls(), Ordering::SeqCst);
     PATIENT_STATUS.store(s.into(), Ordering::SeqCst);
     exit_thread(0)
@@ -271,16 +272,22 @@ fn run() -> Result<(), u32> {
     c.eq(wait_alertable(event, Some(SECOND / 100)).into(), STATUS_TIMEOUT.into())?;
     c.eq(calls(), 5)?;
 
-    // One queued to a thread waiting without being alertable runs when
-    // that wait ends; the wait keeps its own status (STATUS_TIMEOUT, not
-    // STATUS_USER_APC), and the thread sees the APC as already run.
+    // One queued to a thread waiting without being alertable has run by
+    // the time that wait ends, and the wait keeps its own status (the
+    // event's, not STATUS_USER_APC). The wait ends on the event alone,
+    // set after the APC is queued, so nothing here depends on how long
+    // either thread takes: whether the APC comes before the wait starts
+    // (the delay only makes "during" the likely case) or during it, the
+    // thread sees it as already run.
     PATIENT_EVENT.store(event.0, Ordering::SeqCst);
     let (s, t, tid) = create_thread(patient, 0, false);
     c.eq(s.into(), ok)?;
-    delay(SECOND / 50); // let it block
+    delay(SECOND / 50); // most likely blocked by now
     c.eq(queue_apc_ex2(t, NO_RESERVE, SPECIAL, apc, 50, 51, 52).into(), ok)?;
+    c.eq(set_event(event).0.into(), ok)?;
+    // A give-up only: the thread ends as soon as the event is set.
     c.eq(wait(t, Some(5 * SECOND)).into(), ok)?;
-    c.eq(PATIENT_STATUS.load(Ordering::SeqCst), STATUS_TIMEOUT.into())?;
+    c.eq(PATIENT_STATUS.load(Ordering::SeqCst), u64::from(STATUS_SUCCESS))?;
     c.eq(PATIENT_SEEN.load(Ordering::SeqCst), 6)?;
     c.eq(calls(), 6)?;
     c.ok(logged(5) == [50, 51, 52], logged(5)[0])?;

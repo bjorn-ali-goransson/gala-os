@@ -41,7 +41,42 @@
 //! monotonic time, physical memory and what is in use, the commit
 //! charge, disk bytes read and written, network bytes received and sent,
 //! whether a disk and a network card exist, the process, thread and
-//! handle counts), then per processor its busy and idle ns (two u64).
+//! handle counts, and at offset `PERF_BUILD` the kernel's build as the
+//! boot banner names it, `BUILD_BYTES` of UTF-8 padded with NULs: what
+//! the task manager's Copy text says a pasted view came from), then per
+//! processor its busy and idle ns (two u64).
+//!
+//! **Threads** (op 4, ROADMAP TM step 3): `THREAD_HEADER` bytes
+//! (version, count, the record size, processors, the monotonic time,
+//! how many buckets a histogram has, how many wait classes there are),
+//! then a record of `THREAD_RECORD` bytes per thread the scheduler
+//! holds, then the texts they point at. A record:
+//!
+//! | Offset | Field |
+//! |---|---|
+//! | 0 | the scheduler's id (u64) |
+//! | 8 | pid (u64; 0 for a thread of the kernel's own) |
+//! | 16 | tid (u64: an NT thread id, a Linux tid; 0 for the same) |
+//! | 24 | CPU time in ns (u64, its turn in progress included) |
+//! | 32 | how long it has been in the wait it is in now, in ns (u64; 0: not waiting) |
+//! | 40 | context switches (u32, wraps) |
+//! | 44 | what it waits on (u32: `sched::WaitClass`'s index) |
+//! | 48 | the line of the wait site (u32; 0: none) |
+//! | 52 | flags (u32: `TFLAG_*`) |
+//! | 56 | the kernel's name for it (offset u32, length u32) |
+//! | 64 | its state (`running`, `ready`, `waiting`, `sleeping`, `blocked`, `idle`) |
+//! | 72 | the wait site's file, from `src/` on (empty: not waiting) |
+//! | 80 | reserved (u64 x 2) |
+//! | 96 | the scheduling-latency histogram (`HIST_BYTES`) |
+//! | 304 | the run-slice histogram |
+//! | 512 | the blocked histogram |
+//! | 720 | blocked ns per wait class (u64 x `CLASSES`) |
+//!
+//! A histogram block is its count (u64), its total ns (u64) and then
+//! `BUCKETS` counters (u32), cumulative for the thread's life: the
+//! viewer differences two samples for the window it shows (`taskmgr`'s
+//! 1, 10 and 60 s), as OpenTelemetry's cumulative exponential histograms
+//! are read (ROADMAP OT), and the kernel keeps no epochs of its own.
 //!
 //! **End task**: Windows processes end through TerminateProcess (the
 //! caller's own handle and its access check); op 2 signals a Linux
@@ -58,6 +93,7 @@
 
 use alloc::vec::Vec;
 
+use super::platform::{ThreadStats, WAIT_BUCKETS as BUCKETS, WAIT_CLASSES as CLASSES};
 use crate::mm::heap::{AllocError, TryVec};
 use crate::nt::status::NtStatus;
 
@@ -68,6 +104,29 @@ pub const HEADER: usize = 32;
 pub const RECORD: usize = 128;
 /// The performance header's size (the processors' pairs follow).
 pub const PERF_HEADER: usize = 128;
+/// Where the kernel's build string sits in that header, and how many
+/// bytes it has (NUL-padded UTF-8).
+pub const PERF_BUILD: usize = 88;
+pub const BUILD_BYTES: usize = 32;
+/// The kernel's build as its boot banner names it (`kernel/src/lib.rs`).
+pub const BUILD: &str = concat!("gala-os ", env!("CARGO_PKG_VERSION"));
+
+/// The threads' header and record sizes (op 4), and the size of one
+/// histogram block in a record: its count, its total and its buckets,
+/// rounded up so that the blocks after it stay 16-byte aligned.
+pub const THREAD_HEADER: usize = 32;
+pub const HIST_BYTES: usize = (16 + 4 * BUCKETS).next_multiple_of(16);
+/// A thread record's fields before its histograms.
+pub const THREAD_FIXED: usize = 96;
+pub const THREAD_RECORD: usize = THREAD_FIXED + 3 * HIST_BYTES + 8 * CLASSES;
+/// The texts of a thread record, in the order of their slots (56 to 72):
+/// its name, its state, its wait site's file.
+pub const THREAD_TEXTS: usize = 3;
+
+/// A thread of a Linux process.
+pub const TFLAG_LINUX: u32 = 1;
+/// A processor's idle thread (it runs when nothing else can).
+pub const TFLAG_IDLE: u32 = 2;
 
 /// A Linux process (the Linux personality).
 pub const FLAG_LINUX: u32 = 1;
@@ -142,6 +201,96 @@ pub fn encode(now_ns: u64, cpus: u32, tasks: &[Task]) -> Result<Vec<u8>, AllocEr
     Ok(out)
 }
 
+/// One thread's record before it is encoded: its scheduling statistics
+/// as the scheduler gives them, and which process it belongs to.
+pub struct ThreadRow {
+    pub stats: ThreadStats,
+    /// 0 for a thread of the kernel's own, which belongs to no process.
+    pub pid: u64,
+    pub tid: u64,
+    pub flags: u32,
+}
+
+/// The part of a wait site's path a program is shown: from `src/` on
+/// (`nt/wait.rs`), else the last two components. The kernel's own build
+/// directory is nobody's business and is not in the answer.
+pub fn site_tail(file: &str) -> &str {
+    let b = file.as_bytes();
+    let sep = |i: usize| b[i] == b'/' || b[i] == b'\\';
+    // After the last `src/`, if there is one.
+    let mut after_src = None;
+    for i in 0..b.len().saturating_sub(3) {
+        if &b[i..i + 3] == b"src" && sep(i + 3) && (i == 0 || sep(i - 1)) {
+            after_src = Some(i + 4);
+        }
+    }
+    if let Some(at) = after_src {
+        return &file[at..];
+    }
+    // Else the last two components.
+    let mut seen = 0;
+    for i in (0..b.len()).rev() {
+        if sep(i) {
+            seen += 1;
+            if seen == 2 {
+                return &file[i + 1..];
+            }
+        }
+    }
+    file
+}
+
+/// The threads' answer (op 4): the header, the records, their texts.
+pub fn encode_threads(now_ns: u64, cpus: u32, rows: &[ThreadRow]) -> Result<Vec<u8>, AllocError> {
+    let fixed = THREAD_HEADER + THREAD_RECORD * rows.len();
+    let texts: usize = rows
+        .iter()
+        .map(|r| r.stats.name.len() + r.stats.state.len() + site_tail(r.stats.wait_file).len())
+        .sum();
+    let mut out = Vec::new();
+    out.try_reserve_exact(fixed + texts).map_err(|_| AllocError)?;
+    out.resize(fixed, 0);
+    put32(&mut out, 0, VERSION);
+    put32(&mut out, 4, rows.len() as u32);
+    put32(&mut out, 8, THREAD_RECORD as u32);
+    put32(&mut out, 12, cpus);
+    put64(&mut out, 16, now_ns);
+    put32(&mut out, 24, BUCKETS as u32);
+    put32(&mut out, 28, CLASSES as u32);
+    for (i, row) in rows.iter().enumerate() {
+        let r = THREAD_HEADER + THREAD_RECORD * i;
+        let t = &row.stats;
+        put64(&mut out, r, t.id as u64);
+        put64(&mut out, r + 8, row.pid);
+        put64(&mut out, r + 16, row.tid);
+        put64(&mut out, r + 24, t.cpu_ns);
+        put64(&mut out, r + 32, t.waiting_ns);
+        put32(&mut out, r + 40, t.switches);
+        put32(&mut out, r + 44, t.wait.index() as u32);
+        put32(&mut out, r + 48, t.wait_line);
+        put32(&mut out, r + 52, row.flags);
+        for (k, text) in [t.name, t.state, site_tail(t.wait_file)].into_iter().enumerate() {
+            let at = out.len();
+            out.try_extend_from_slice(text.as_bytes())?;
+            put32(&mut out, r + 56 + 8 * k, at as u32);
+            put32(&mut out, r + 60 + 8 * k, text.len() as u32);
+        }
+        for (k, h) in [&t.latency, &t.slice, &t.blocked].into_iter().enumerate() {
+            let at = r + THREAD_FIXED + HIST_BYTES * k;
+            put64(&mut out, at, h.count());
+            put64(&mut out, at + 8, h.total_ns());
+            for (b, &count) in h.buckets().iter().enumerate() {
+                put32(&mut out, at + 16 + 4 * b, count);
+            }
+        }
+        let at = r + THREAD_FIXED + 3 * HIST_BYTES;
+        for (k, &ns) in t.blocked_by_class.iter().enumerate() {
+            put64(&mut out, at + 8 * k, ns);
+        }
+    }
+    Ok(out)
+}
+
 /// The machine's load (op 1) before it is encoded.
 #[derive(Default)]
 pub struct Perf {
@@ -181,6 +330,9 @@ pub fn encode_perf(p: &Perf) -> Result<Vec<u8>, AllocError> {
     put32(&mut out, 76, p.processes);
     put32(&mut out, 80, p.threads);
     put32(&mut out, 84, p.handles);
+    let build = BUILD.as_bytes();
+    let n = build.len().min(BUILD_BYTES);
+    out[PERF_BUILD..PERF_BUILD + n].copy_from_slice(&build[..n]);
     for (i, (busy, idle)) in p.cpus.iter().enumerate() {
         put64(&mut out, PERF_HEADER + 16 * i, *busy);
         put64(&mut out, PERF_HEADER + 16 * i + 8, *idle);
@@ -474,6 +626,98 @@ mod live {
         Ok(())
     }
 
+    /// The callers whose first thread query was logged.
+    static LOGGED_THREADS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    static NEXT_THREADS: AtomicU64 = AtomicU64::new(0);
+
+    /// Every thread the scheduler holds, with its scheduling statistics
+    /// (GalaTasks op 4; ROADMAP TM step 3).
+    ///
+    /// The statistics are read under the scheduler's lock, which nothing
+    /// may allocate under, so the room for them is taken first: one pass
+    /// counts the threads and the next fills the buffer. A thread made
+    /// between the two passes is left out and said so, which is what a
+    /// row missing from the view would be explained by.
+    pub fn threads(caller: &Process) -> Result<Vec<u8>, NtStatus> {
+        let mut count = 0usize;
+        platform::thread_stats(&mut |_| count += 1);
+        let mut rows: Vec<ThreadRow> = Vec::new();
+        rows.try_reserve_exact(count).map_err(|_| NtStatus::NO_MEMORY)?;
+        let mut late = 0usize;
+        platform::thread_stats(&mut |t| {
+            if rows.len() == count {
+                late += 1;
+                return;
+            }
+            // The capacity was reserved above, so this allocates
+            // nothing; a refusal would mean the count and the fill
+            // disagreed, which `late` says.
+            if rows.try_push(ThreadRow { stats: *t, pid: 0, tid: 0, flags: 0 }).is_err() {
+                late += 1;
+            }
+        });
+        // The ids and the personality outside the lock: both take locks
+        // of their own (the thread registry, the process list).
+        let linux: Vec<u64> = {
+            let mut v = Vec::new();
+            for p in process::running().map_err(no_memory)? {
+                if p.personality == Personality::Linux {
+                    v.try_push(p.id).map_err(no_memory)?;
+                }
+            }
+            v
+        };
+        for row in &mut rows {
+            if let Some((pid, tid)) = crate::nt::thread::ids_of_sched(row.stats.id) {
+                row.pid = pid;
+                row.tid = tid;
+                if linux.contains(&pid) {
+                    row.flags |= TFLAG_LINUX;
+                }
+            }
+            if row.stats.idle {
+                row.flags |= TFLAG_IDLE;
+            }
+        }
+        let waiting = rows.iter().filter(|r| r.stats.waiting_ns != 0).count();
+        if first_in(&LOGGED_THREADS, &NEXT_THREADS, caller.id) {
+            crate::info!(
+                "tasks: pid {} ({}) lists the threads: {} threads, {waiting} waiting, {} buckets",
+                caller.id,
+                caller.name,
+                rows.len(),
+                BUCKETS
+            );
+            // What the Statistics view cannot show yet (ROADMAP TM step 3).
+            for what in [
+                "system call latency percentiles",
+                "page faults per second",
+                "growing working set, commit and handles (leak suspects)",
+                "kernel lock contention and wait",
+                "the objects a wait names",
+            ] {
+                crate::nt::ledger::record("tasks", what, 0);
+            }
+        }
+        if late != 0 {
+            crate::info!(
+                "tasks: pid {} ({}) lists the threads: left out {late} made while listing",
+                caller.id,
+                caller.name
+            );
+        }
+        crate::events::emit(
+            crate::events::Category::Process,
+            "tasks threads",
+            format_args!(
+                r#""by":{},"threads":{},"waiting":{waiting},"late":{late}"#,
+                caller.id,
+                rows.len()
+            ),
+        );
+        encode_threads(platform::monotonic_ns(), platform::online_count(), &rows).map_err(no_memory)
+    }
+
     /// The machine's load (GalaTasks op 1).
     pub fn perf() -> Result<Vec<u8>, NtStatus> {
         let (free, total) = platform::frame_stats();
@@ -749,6 +993,13 @@ mod tests {
         assert_eq!((u64_at(&b, 40), u64_at(&b, 48), u64_at(&b, 56), u64_at(&b, 64)), (1, 2, 3, 4));
         assert_eq!(u32_at(&b, 72), 2);
         assert_eq!((u32_at(&b, 76), u32_at(&b, 80), u32_at(&b, 84)), (6, 20, 300));
+        // The build, NUL-padded, so a reader of the old layout is not
+        // hurt and the Copy text can say what a view came from.
+        let build = &b[PERF_BUILD..PERF_BUILD + BUILD_BYTES];
+        assert!(BUILD.len() <= BUILD_BYTES, "the build string fits: {BUILD}");
+        assert_eq!(&build[..BUILD.len()], BUILD.as_bytes());
+        assert!(build[BUILD.len()..].iter().all(|&b| b == 0));
+        assert!(BUILD.starts_with("gala-os "));
         assert_eq!((u64_at(&b, PERF_HEADER + 16), u64_at(&b, PERF_HEADER + 24)), (50, 50));
     }
 
@@ -786,6 +1037,101 @@ mod tests {
     fn a_failed_read_fails_the_list() {
         let r = still_themselves(&[1u64], |_| false, |_| Err(NtStatus::NO_MEMORY));
         assert!(matches!(r, Err(s) if s == NtStatus::NO_MEMORY));
+    }
+
+    /// A wait site is shown from `src/` on, so no build directory of
+    /// anyone's reaches a program or a log.
+    #[test]
+    fn a_wait_site_is_shown_from_src_on() {
+        assert_eq!(site_tail("kernel/src/nt/pipe.rs"), "nt/pipe.rs");
+        assert_eq!(site_tail("/home/someone/gala-os/kernel/src/nt/wait.rs"), "nt/wait.rs");
+        assert_eq!(site_tail(r"C:\x\gala\kernel\src\sched\mod.rs"), r"sched\mod.rs");
+        // No `src` component: the last two parts, which name no
+        // directory above them either.
+        assert_eq!(site_tail("/a/b/c/d.rs"), "c/d.rs");
+        assert_eq!(site_tail("d.rs"), "d.rs");
+        assert_eq!(site_tail("c/d.rs"), "c/d.rs");
+    }
+
+    /// The threads' layout (op 4): the header's sizes, a record's
+    /// fields, its texts and its three histograms with the per-class
+    /// totals after them.
+    #[test]
+    fn thread_records_carry_their_histograms() {
+        use super::super::platform::{Hist, WaitClass};
+        let mut latency = Hist::new();
+        latency.add(400_000);
+        let mut blocked = Hist::new();
+        blocked.add(50_000_000);
+        let mut by_class = [0u64; CLASSES];
+        by_class[WaitClass::Pipe.index()] = 50_000_000;
+        let stats = ThreadStats {
+            id: 9,
+            name: "nt thread",
+            cpu_ns: 1_234_000,
+            switches: 77,
+            idle: false,
+            state: "waiting",
+            wait: WaitClass::Pipe,
+            wait_file: "kernel/src/nt/pipe.rs",
+            wait_line: 1234,
+            waiting_ns: 9_000_000,
+            latency,
+            slice: Hist::new(),
+            blocked,
+            blocked_by_class: by_class,
+        };
+        let rows = [ThreadRow { stats, pid: 4, tid: 8, flags: TFLAG_LINUX }];
+        let b = encode_threads(55, 2, &rows).unwrap();
+        assert_eq!(
+            (u32_at(&b, 0), u32_at(&b, 4), u32_at(&b, 8), u32_at(&b, 12)),
+            (VERSION, 1, THREAD_RECORD as u32, 2)
+        );
+        assert_eq!(
+            (u64_at(&b, 16), u32_at(&b, 24), u32_at(&b, 28)),
+            (55, BUCKETS as u32, CLASSES as u32)
+        );
+        let r = THREAD_HEADER;
+        assert_eq!((u64_at(&b, r), u64_at(&b, r + 8), u64_at(&b, r + 16)), (9, 4, 8));
+        assert_eq!((u64_at(&b, r + 24), u64_at(&b, r + 32)), (1_234_000, 9_000_000));
+        assert_eq!(u32_at(&b, r + 40), 77);
+        assert_eq!(u32_at(&b, r + 44), WaitClass::Pipe.index() as u32);
+        assert_eq!((u32_at(&b, r + 48), u32_at(&b, r + 52)), (1234, TFLAG_LINUX));
+        let text = |k: usize| {
+            let at = u32_at(&b, r + 56 + 8 * k) as usize;
+            let n = u32_at(&b, r + 60 + 8 * k) as usize;
+            core::str::from_utf8(&b[at..at + n]).unwrap()
+        };
+        assert_eq!((text(0), text(1), text(2)), ("nt thread", "waiting", "nt/pipe.rs"));
+        // The histograms: count, total, then the buckets.
+        let at = r + THREAD_FIXED;
+        assert_eq!((u64_at(&b, at), u64_at(&b, at + 8)), (1, 400_000));
+        assert_eq!(u32_at(&b, at + 16 + 4 * Hist::bucket_of(400_000)), 1);
+        let slice = at + HIST_BYTES;
+        assert_eq!(u64_at(&b, slice), 0);
+        let blocked_at = at + 2 * HIST_BYTES;
+        assert_eq!((u64_at(&b, blocked_at), u64_at(&b, blocked_at + 8)), (1, 50_000_000));
+        let classes = r + THREAD_FIXED + 3 * HIST_BYTES;
+        assert_eq!(u64_at(&b, classes + 8 * WaitClass::Pipe.index()), 50_000_000);
+        assert_eq!(u64_at(&b, classes + 8 * WaitClass::Event.index()), 0);
+        // The texts follow the records, nothing after them.
+        assert_eq!(b.len(), THREAD_HEADER + THREAD_RECORD + 9 + 7 + 10);
+    }
+
+    /// A histogram block has room for its counters, and the blocks after
+    /// it stay 16-byte aligned in the record.
+    #[test]
+    fn a_histogram_block_holds_every_bucket() {
+        const { assert!(HIST_BYTES >= 16 + 4 * BUCKETS) };
+        assert_eq!(HIST_BYTES % 16, 0);
+        assert_eq!(THREAD_FIXED % 16, 0);
+    }
+
+    #[test]
+    fn no_threads_is_a_header() {
+        let b = encode_threads(1, 1, &[]).unwrap();
+        assert_eq!(b.len(), THREAD_HEADER);
+        assert_eq!(u32_at(&b, 4), 0);
     }
 
     #[test]

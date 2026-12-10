@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gala in WebAssembly</title>
+<!--
+  gala in a web browser (ROADMAP WA; docs/GALA_WEB.md): the kernel's NT
+  layer and desktop as a WebAssembly module, one Worker per kernel thread
+  on a shared memory (which needs this page cross-origin isolated:
+  `cargo xtask wasm-serve` sends the COOP/COEP headers). The console
+  session's desktop is drawn on the canvas; the canvas's pointer, keys
+  and wheel are brought to it through SESSION_INPUT's path.
+-->
+<style>
+  :root { color-scheme: light dark; --bg: #f3f3f3; --fg: #1b1b1b; --muted: #666; --line: #d0d0d0; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #1e1e1e; --fg: #e8e8e8; --muted: #9a9a9a; --line: #3a3a3a; } }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.4 system-ui, sans-serif; }
+  header { display: flex; gap: 16px; align-items: baseline; padding: 8px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  header b { font-size: 14px; }
+  #status { color: var(--muted); font-variant-numeric: tabular-nums; }
+  main { padding: 16px; }
+  canvas { display: block; max-width: 100%; height: auto; outline: none; background: #000; cursor: none; }
+  canvas:focus { box-shadow: 0 0 0 2px #3b82f6; }
+  details { margin-top: 12px; }
+  #log { max-height: 40vh; overflow: auto; white-space: pre-wrap; font: 12px/1.35 ui-monospace, monospace; border: 1px solid var(--line); padding: 8px; }
+  button { font: inherit; }
+</style>
+</head>
+<body>
+<header>
+  <b>gala</b>
+  <span id="status">loading the module...</span>
+  <button id="dump" type="button" disabled>State dump to the log</button>
+</header>
+<main>
+  <canvas id="screen" width="1280" height="800" tabindex="0" aria-label="The gala desktop"></canvas>
+  <details open>
+    <summary>Kernel log</summary>
+    <div id="log"></div>
+  </details>
+</main>
+<script type="module">
+// The page's own surroundings; the desktop itself is page.mjs's `mount`
+// (shared with the published page, web/try/).
+import { fetchBytes, missingFeatures, mount, statusLine } from './page.mjs';
+
+const status = document.getElementById('status');
+const logPane = document.getElementById('log');
+const canvas = document.getElementById('screen');
+const lines = [];
+function log(text) {
+  console.log(text.trimEnd());
+  lines.push(text);
+  if (lines.length > 2000) lines.splice(0, lines.length - 2000);
+  const atEnd = logPane.scrollTop + logPane.clientHeight >= logPane.scrollHeight - 4;
+  logPane.textContent = lines.join('');
+  if (atEnd) logPane.scrollTop = logPane.scrollHeight;
+}
+
+const missing = missingFeatures();
+if (missing.length) {
+  status.textContent = `This page cannot run gala here: no ${missing.join(', no ')} (serve it with \`cargo xtask wasm-serve\`, which sends the COOP/COEP headers).`;
+  throw new Error(`missing: ${missing.join(', ')}`);
+}
+
+const params = new URLSearchParams(location.search);
+const bytes = await fetchBytes('./gala_wasm.wasm');
+// The programs' files (the start menu's, and `cargo xtask wasm-serve
+// --run=`'s), if served: run= in the command line runs them.
+const served = await fetch('./bundle.bin');
+const bundle = served.ok ? new Uint8Array(await served.arrayBuffer()) : null;
+const page = mount({
+  canvas,
+  bytes,
+  bundle,
+  cmdline: params.get('cmdline') ?? 'presenter=test',
+  log,
+  onFrame: (stats, s, f) => { status.textContent = statusLine(stats, s, f); },
+  onTrap: (why) => { status.textContent = why; },
+});
+canvas.focus();
+await page.gala.whenBlock();
+document.getElementById('dump').disabled = false;
+document.getElementById('dump').onclick = () => page.dump();
+</script>
+</body>
+</html>

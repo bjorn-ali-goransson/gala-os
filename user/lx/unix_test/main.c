@@ -10,10 +10,12 @@
  * files (a memfd both map, a pipe's write end the child reads from), the
  * truncation flags (MSG_CTRUNC), MSG_CMSG_CLOEXEC, and where a stream
  * read stops around a message carrying descriptors; SOCK_SEQPACKET and
- * SOCK_DGRAM socket pairs (message boundaries, MSG_TRUNC).
+ * SOCK_DGRAM socket pairs (message boundaries, MSG_TRUNC); a forked peer
+ * answering byte by byte (ping-pong), where each side's read waits for
+ * the other's write (scenario onecpu_lx_unix_wait widens those waits).
  *
- * Everything the peer sends is in place before the parent reads it (a
- * pipe tells it so), fd numbers are fixed by lx_init and printed; pids
+ * Until the ping-pong, everything the peer sends is in place before the
+ * parent reads it (a pipe tells it so); fd numbers are fixed by lx_init and printed; pids
  * only as relations. The test works in a directory of its own, which it
  * removes (with its socket files) first and last. */
 #define _GNU_SOURCE
@@ -723,6 +725,36 @@ int main(void)
 	say_recv("dgram read after peer closed", sv[1], sizeof buf, MSG_DONTWAIT_);
 	say_ret("dgram write after peer closed", sys6(SYS_sendto, sv[1], (i64)"x", 1, MSG_NOSIGNAL_, 0, 0));
 	sys1(SYS_close, sv[1]);
+
+	/* Ping-pong with a forked peer: each read blocks until the other
+	 * side's write, which comes from the other process. */
+	say_ret("socketpair for ping-pong", sys4(SYS_socketpair, AF_UNIX_, SOCK_STREAM_, 0, sv));
+	{
+		i64 pid = lx_fork();
+		if (pid == 0) {
+			sys1(SYS_close, sv[0]);
+			char c;
+			while (sys3(SYS_read, sv[1], &c, 1) == 1) {
+				c++;
+				if (sys3(SYS_write, sv[1], &c, 1) != 1)
+					lx_exit(21);
+			}
+			lx_exit(0);
+		}
+		sys1(SYS_close, sv[1]);
+		int rounds = 0;
+		for (int i = 0; i < 16; i++) {
+			char c = (char)(2 * i);
+			if (sys3(SYS_write, sv[0], &c, 1) != 1)
+				break;
+			if (sys3(SYS_read, sv[0], &c, 1) != 1 || c != (char)(2 * i + 1))
+				break;
+			rounds++;
+		}
+		say("ping-pong rounds answered", rounds);
+		sys1(SYS_close, sv[0]);
+		say_status("ping-pong peer", wait_for(pid, 0));
+	}
 
 	say_text("unix_test: ok");
 	return 0;

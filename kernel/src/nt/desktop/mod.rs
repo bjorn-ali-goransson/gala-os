@@ -3500,10 +3500,12 @@ fn local_presenter() -> Result<Presenter, NtStatus> {
 }
 
 /// Logs a Test frame's place (xtask's screen checks read it there with
-/// QEMU's `memsave`).
+/// QEMU's `memsave`) and tells the platform (the browser's page shows the
+/// console session's).
 fn note_frame(session: u32, presenter: &Presenter) {
     if let Presenter::Test(f) = presenter {
         let (w, h) = f.size();
+        platform::frame_placed(session, f.address(), w, h, f.flush_counter());
         crate::info!(
             "presenter: test frame for session {session}: {w}x{h} at {:#x} ({} bytes, 0x00RRGGBB rows)",
             f.address(),

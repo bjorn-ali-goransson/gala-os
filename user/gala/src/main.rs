@@ -12,7 +12,8 @@
 //! gala snap left|right|up|down <window>
 //! gala move <window> <x> <y> <width> <height>
 //! gala wallpaper <name>              dunes, ribbons, najdi, night or drawn
-//! gala ps                            list the processes, Windows and Linux
+//! gala ps [--copy]                   list the processes, Windows and Linux
+//! gala stats [--copy]                the busiest threads over a second, and where they wait
 //! gala kill <pid|name>               end a process (all of that name; a Linux one: SIGTERM, then SIGKILL)
 //! gala attach <session>              the console (screen, keyboard, mouse) shows that session
 //! gala install <id> [--version v] [--source dir] [--location dir]
@@ -81,6 +82,7 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
     fn GetCurrentProcessId() -> u32;
     fn Sleep(ms: u32);
+    fn GetTickCount() -> u32;
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -134,7 +136,9 @@ const USAGE: &str = "usage: gala <command> [arguments]
   tray click <hwnd> <id> [right]
                                 click an icon (its program gets what a click
                                 with the mouse sends it)
-  ps                            list the processes, Windows and Linux
+  ps [--copy]                   list the processes, Windows and Linux
+  stats [--copy]                the busiest threads over a second, with their
+                                p50/p95/p99 and what each waits on
   kill <pid|name>               end a process (every one of that name; Linux: SIGTERM, then SIGKILL)
   attach <session>              the console shows that session (its desktop on the
                                 screen, the keyboard and mouse to it; SYSTEM only)
@@ -163,6 +167,10 @@ Packages come from a winget-pkgs tree: --source <dir> (a local snapshot,
 installers in its installers\\ directory) or %GALA_WINGET_SOURCE%; the
 repository over HTTPS is not supported yet. The install log is
 %LOCALAPPDATA%\\gala\\logs\\install.log (--verbose shows it as it runs).
+
+--copy prints what Task Manager's Copy button puts on the clipboard: the
+view, the build, the window, the sort and the rows as a Markdown table,
+ready to paste to a person or an agent.
 
 A window is its HWND (as `gala windows` prints it) or its title (whole,
 or a part only one title has; any case).
@@ -917,13 +925,50 @@ fn all_processes() -> Result<alloc::vec::Vec<taskmgr::Proc>, u32> {
     }
 }
 
-/// `gala ps`: every process, Windows and Linux (a WSL distribution's
-/// named after its platform), as Task Manager's Details view lists them.
-fn ps() -> u32 {
+/// The columns `gala ps --copy` writes, which are the ones its table has.
+const PS_COLUMNS: &[taskmgr::Column] = &[
+    taskmgr::Column::Pid,
+    taskmgr::Column::Name,
+    taskmgr::Column::Threads,
+    taskmgr::Column::Platform,
+    taskmgr::Column::CpuTime,
+    taskmgr::Column::Memory,
+    taskmgr::Column::CommandLine,
+];
+
+/// `gala ps [--copy]`: every process, Windows and Linux (a WSL
+/// distribution's named after its platform), as Task Manager's Details
+/// view lists them; `--copy` prints the view's text instead of the
+/// table (the same text its Copy button puts on the clipboard).
+fn ps(a: &Args) -> u32 {
+    let copy = (2..a.count).any(|i| a.is(i, "--copy"));
+    if a.count > 3 || (a.count == 3 && !copy) {
+        return fail(EXIT_USAGE, &["gala ps [--copy]"]);
+    }
     let procs = match all_processes() {
         Ok(p) => p,
         Err(code) => return code,
     };
+    if copy {
+        let columns: alloc::vec::Vec<(&str, &str)> =
+            PS_COLUMNS.iter().map(|c| (c.title(), "")).collect();
+        let cells: alloc::vec::Vec<alloc::vec::Vec<alloc::string::String>> = procs
+            .iter()
+            .map(|p| PS_COLUMNS.iter().map(|&c| taskmgr::cell(p, 0, c, false)).collect())
+            .collect();
+        let sort_text = taskmgr::sort_text("(the kernel's order)", false);
+        let head = taskmgr::CopyHead {
+            view: "Details",
+            build: &build_string(),
+            at_ns: 0,
+            span_ns: 0,
+            sort: &sort_text,
+            filter: "",
+            selected_only: false,
+        };
+        print_text(&taskmgr::copy_text(&head, &columns, &cells));
+        return 0;
+    }
     Line::new()
         .s("PID")
         .to(7)
@@ -943,6 +988,198 @@ fn ps() -> u32 {
         l.print();
     }
     0
+}
+
+/// Every thread with its scheduling statistics (GalaTasks op 4:
+/// ARCHITECTURE "The task manager", Statistics), or the error code once
+/// said.
+fn all_threads() -> Result<alloc::vec::Vec<taskmgr::Thread>, u32> {
+    let mut size = 256 * 1024;
+    loop {
+        let mut buf = alloc::vec![0u8; size];
+        let mut needed = 0u32;
+        // SAFETY: a buffer of its stated size and an out pointer.
+        let status = unsafe { GalaTasks(4, 0, buf.as_mut_ptr(), size as u32, &mut needed) };
+        if status == STATUS_BUFFER_TOO_SMALL && (needed as usize) >= size {
+            size = needed as usize + 4096;
+            continue;
+        }
+        if status != STATUS_SUCCESS {
+            return Err(status_error(status, "listed"));
+        }
+        buf.truncate(needed as usize);
+        return taskmgr::parse_threads(&buf)
+            .map(|(_, _, t)| t)
+            .ok_or_else(|| fail(EXIT_FAILED, &["the kernel's thread list has another layout"]));
+    }
+}
+
+/// The kernel's build, from the load answer's header (`nt::tasks`:
+/// PERF_BUILD); empty when the answer cannot be read.
+fn build_string() -> alloc::string::String {
+    let mut buf = alloc::vec![0u8; 4096];
+    let mut needed = 0u32;
+    // SAFETY: a buffer of its stated size and an out pointer.
+    let status = unsafe { GalaTasks(1, 0, buf.as_mut_ptr(), buf.len() as u32, &mut needed) };
+    if status != STATUS_SUCCESS {
+        return alloc::string::String::new();
+    }
+    let bytes = buf.get(88..120).unwrap_or(&[]);
+    let n = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    alloc::string::String::from_utf8_lossy(&bytes[..n]).into_owned()
+}
+
+/// How many processors the load answer says there are (1 when it cannot
+/// be read: a CPU share is then of one processor, not of none).
+fn processors() -> u32 {
+    let mut buf = alloc::vec![0u8; 4096];
+    let mut needed = 0u32;
+    // SAFETY: a buffer of its stated size and an out pointer.
+    let status = unsafe { GalaTasks(1, 0, buf.as_mut_ptr(), buf.len() as u32, &mut needed) };
+    if status != STATUS_SUCCESS {
+        return 1;
+    }
+    taskmgr::parse_perf(&buf).map_or(1, |p| p.cpus.len().max(1) as u32)
+}
+
+/// How long `gala stats` watches before it says anything: the window its
+/// numbers cover (Task Manager's shortest).
+const STATS_WINDOW_MS: u32 = 1000;
+/// How many threads it lists.
+const STATS_ROWS: usize = 15;
+
+/// The columns `gala stats` shows, which are the Statistics view's
+/// without the ones a terminal has no room for.
+const STATS_COLUMNS: &[taskmgr::StatColumn] = &[
+    taskmgr::StatColumn::Thread,
+    taskmgr::StatColumn::Pid,
+    taskmgr::StatColumn::Cpu,
+    taskmgr::StatColumn::Switches,
+    taskmgr::StatColumn::LatencyP50,
+    taskmgr::StatColumn::LatencyP99,
+    taskmgr::StatColumn::BlockedP50,
+    taskmgr::StatColumn::BlockedP99,
+    taskmgr::StatColumn::Wait,
+    taskmgr::StatColumn::Waiting,
+    taskmgr::StatColumn::Site,
+];
+
+/// `gala stats [--copy]`: the busiest threads over a one-second window
+/// with their percentiles and what they wait on, as Task Manager's
+/// Statistics view shows them; `--copy` prints the view's text instead
+/// of the table (the same text its Copy button puts on the clipboard),
+/// ready to paste to a person or an agent.
+fn stats(a: &Args) -> u32 {
+    let copy = (2..a.count).any(|i| a.is(i, "--copy"));
+    if a.count > 3 || (a.count == 3 && !copy) {
+        return fail(EXIT_USAGE, &["gala stats [--copy]"]);
+    }
+    let cpus = processors();
+    let mut samples = taskmgr::Stats::default();
+    // Two samples a window apart: the kernel's counters are cumulative,
+    // so the window is the difference between them.
+    for step in 0..2 {
+        let threads = match all_threads() {
+            Ok(t) => t,
+            Err(code) => return code,
+        };
+        // The monotonic time the threads were read at is the answer's
+        // own (op 4's header), which `all_threads` drops; a tick count
+        // in nanoseconds is the same span and needs no second call.
+        // SAFETY: a plain call.
+        let now_ns = u64::from(unsafe { GetTickCount() }) * 1_000_000;
+        samples.update(now_ns, threads);
+        if step == 0 {
+            // SAFETY: a plain call.
+            unsafe { Sleep(STATS_WINDOW_MS) };
+        }
+    }
+    let window = taskmgr::Window::Second;
+    let sort = taskmgr::StatSort::default();
+    let rows = samples.rows(window, cpus, sort, "");
+    let shown: alloc::vec::Vec<&taskmgr::StatRow> = rows.iter().take(STATS_ROWS).collect();
+    if copy {
+        let columns: alloc::vec::Vec<(&str, &str)> =
+            STATS_COLUMNS.iter().map(|c| (c.title(), c.unit())).collect();
+        let cells: alloc::vec::Vec<alloc::vec::Vec<alloc::string::String>> = shown
+            .iter()
+            .map(|r| STATS_COLUMNS.iter().map(|&c| taskmgr::stat_cell(r, c)).collect())
+            .collect();
+        let sort_text = taskmgr::sort_text(sort.column.title(), sort.descending);
+        let head = taskmgr::CopyHead {
+            view: "Statistics",
+            build: &build_string(),
+            at_ns: samples.now_ns(),
+            span_ns: samples.span_ns(window),
+            sort: &sort_text,
+            filter: "",
+            selected_only: false,
+        };
+        print_text(&taskmgr::copy_text(&head, &columns, &cells));
+        print_waits(&samples, window, &rows, true);
+        return 0;
+    }
+    let mut head = Line::new();
+    head.s("THREAD").to(22).s("PID").to(29).s("CPU").to(36).s("SW/S").to(43);
+    head.s("LAT50").to(52).s("LAT99").to(61).s("BLK50").to(70).s("BLK99").to(79);
+    head.s("WAIT").to(87).s("WAITING").to(96).s("WHERE");
+    head.print();
+    for r in &shown {
+        let mut l = Line::new();
+        let cell = |c: taskmgr::StatColumn| taskmgr::stat_cell(r, c);
+        l.s(&cell(taskmgr::StatColumn::Thread)).to(22);
+        l.dec(r.pid as i64).to(29);
+        l.s(&cell(taskmgr::StatColumn::Cpu)).to(36);
+        l.dec(i64::from(r.switches)).to(43);
+        l.s(&cell(taskmgr::StatColumn::LatencyP50)).to(52);
+        l.s(&cell(taskmgr::StatColumn::LatencyP99)).to(61);
+        l.s(&cell(taskmgr::StatColumn::BlockedP50)).to(70);
+        l.s(&cell(taskmgr::StatColumn::BlockedP99)).to(79);
+        l.s(taskmgr::wait_name(r.wait)).to(87);
+        l.s(&cell(taskmgr::StatColumn::Waiting)).to(96);
+        l.s(&r.site);
+        l.print();
+    }
+    print_waits(&samples, window, &rows, false);
+    0
+}
+
+/// The window's blocked time split by what was waited on, under the
+/// list: as a table for `--copy`, else as lines.
+fn print_waits(
+    samples: &taskmgr::Stats,
+    window: taskmgr::Window,
+    rows: &[taskmgr::StatRow],
+    copy: bool,
+) {
+    let waits = samples.waits(window, rows);
+    if copy {
+        print_text("\nWhere they wait (the window's blocked time):\n\n");
+        print_text("| Wait | Blocked | Share (%) | Waiting now |\n| --- | --- | --- | --- |\n");
+    } else {
+        Line::new().print();
+        Line::new().s("WHERE THEY WAIT").print();
+    }
+    for w in &waits {
+        let mut l = Line::new();
+        if copy {
+            l.s("| ").s(taskmgr::wait_name(w.class)).s(" | ").s(&taskmgr::span(w.ns));
+            l.s(" | ").s(&taskmgr::percent(w.share)).s(" | ").dec(i64::from(w.waiting)).s(" |");
+        } else {
+            l.s(taskmgr::wait_name(w.class)).to(10).s(&taskmgr::span(w.ns)).to(22);
+            l.s(&taskmgr::percent(w.share)).to(30).dec(i64::from(w.waiting)).s(" waiting now");
+        }
+        l.print();
+    }
+    if waits.is_empty() {
+        Line::new().s(if copy { "| - | - | - | 0 |" } else { "nothing waited" }).print();
+    }
+}
+
+/// Text to standard output as it is (a Copy text is longer than a
+/// `Line`'s buffer and carries its own newlines).
+fn print_text(text: &str) {
+    write_to(-11i32 as u32, text.as_bytes());
 }
 
 /// Ends Linux process `pid` as Task Manager does: SIGTERM, then SIGKILL
@@ -1193,7 +1430,9 @@ fn run() -> u32 {
     } else if a.is(1, "setup") {
         setup::run(&a)
     } else if a.is(1, "ps") {
-        ps()
+        ps(&a)
+    } else if a.is(1, "stats") {
+        stats(&a)
     } else if a.is(1, "kill") {
         kill(&a)
     } else if a.is(1, "attach") {
