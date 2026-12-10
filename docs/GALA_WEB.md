@@ -79,6 +79,8 @@ The toolchain file lists the `wasm32-unknown-unknown` target and the
   slots freed (`gala_jit_drop`).
 - `kernel/x64wasm/`: the translator (x86-64 region to a WebAssembly
   module), safe and `no_std`; its tests run modules in Node.
+- `kernel/src/web/http.rs` and `wasm/js/http.mjs`: HTTP carried by
+  the host ("HTTP"); `wasm/js/test-server.mjs` the test's HTTP server.
 - `wasm/js/node-run.mjs`: wasm-test's driver (Node).
 - `wasm/js/memory-check.mjs`: the shared memory as newly made Workers
   see it while another grows it, joined and not (wasm-test runs it;
@@ -150,6 +152,36 @@ tile (`desktop-check.mjs`, wasm-serve --check's checks), the analytics
 tag load, the home page stay outside the worker, and the Arabic page
 isolated by its own copy and live.
 
+## HTTP
+
+WinHTTP's and WinINet's requests are the page's `fetch` (ARCHITECTURE
+"HTTP carried by the host" has the kernel's side). A thread's
+`gala_http(op, x, data, len, p, n)` posts the op to the page's main
+thread (`{t: 'http'}`), where `HttpHost` (http.mjs) answers in the
+exchange's two words at `x` (state, result) and notifies: start (the
+request "METHOD URL\nname: value\n...\n\nbody"; the result is the
+head's length, or a failure: -1 REFUSED, -3 INSECURE, -4 ABORTED),
+head (the head, "status reason\nname: value..." copied to `p`), read
+(the body's next bytes, at most `n`; 0 at its end), close (abort; no
+answer). The fetch follows redirects, sends no credentials and skips
+the cache. Under COEP require-corp a response without CORS headers is
+no answer to the page, and the browser does not say whether it was
+CORS or no answer at all: both are REFUSED.
+
+The person can act on a refusal: `mount`'s `onHttpFailure({method,
+url, failure})` is told each, and `httpProxy` / `setHttpProxy(prefix)`
+put a prefix (a CORS proxy) before every URL from then on. The
+published page shows a notice naming the URL and the reason, with a
+field for the proxy (kept for the tab's session, never in the URL); a
+plain http request from the https page is never made (INSECURE: the
+program needs the https address).
+
+Test: `wasm_hosthttp` runs `hosthttp_test` (GET, 404, POST with a
+header both ways, a redirect, HEAD, a refused port, WinINet's
+InternetOpenUrlW) against `test-server.mjs` on a free port
+(`{http_port}` in the command line); Node's fetch has no CORS, so the
+refusal is a closed port.
+
 ## Threads
 
 Every kernel thread is a Worker running the module on the one shared
@@ -212,7 +244,9 @@ Module `gala` (kernel/src/web/js.rs has each one's contract):
 Worker's bundle), `gala_run_done` (the page's `onDone`),
 `gala_jit_bind` (a module's bytes to its slot in this Worker's table,
 compiled on first use; 0 and a log line when the Worker refuses it),
-`gala_jit_drop` (ids of dropped modules, their slots freed); and
+`gala_jit_drop` (ids of dropped modules, their slots freed),
+`gala_http` (an op of an HTTP exchange, posted to the page's main
+thread: "HTTP"); and
 `env.memory`, the shared memory. Bytes read from
 the shared memory are copied before `TextDecoder` or
 `crypto.getRandomValues` see them (neither takes a shared buffer).

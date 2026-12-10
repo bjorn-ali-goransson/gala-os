@@ -224,6 +224,9 @@ pub fn init_firmware(table: Smbios) {
     *SMBIOS.lock() = Some(table);
 }
 
+/// The machine's network is AFD's (nt::afd): no host carries requests.
+impl crate::nt::platform::Network for Kernel {}
+
 impl Firmware for Kernel {
     fn smbios() -> Option<Smbios> {
         *SMBIOS.lock()

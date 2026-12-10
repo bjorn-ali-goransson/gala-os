@@ -599,7 +599,9 @@ the desktop are the same code.
   `ThreadId` keeps 24 bits of slot under 32-bit addresses
   (`sched::INDEX_BITS`).
 
-Limits: no disk (programs come in the bundle), no network; programs are
+Limits: no disk (programs come in the bundle); no network below HTTP
+(WinHTTP and WinINet requests are the browser's `fetch`, "HTTP carried
+by the host"; Winsock has no network); programs are
 slow to paint (File Explorer about 1.9 s to its first idle with the
 translator, 12 s interpreted: ROADMAP WA milestone 6); a
 console program started from the start menu (the Hello window tile)
@@ -10064,6 +10066,62 @@ HTTP on 127.0.0.1:8080.
   authentication, cookies, decompression, HTTP/2, client certificates,
   FLAG_SYSTEMTIME. A handle must not be closed while another thread
   uses it.
+
+### HTTP carried by the host
+
+ROADMAP WA "Networking". Where the platform can make HTTP requests but
+not open sockets (the web platform: a page has `fetch`, not TCP),
+WinHTTP's and WinINet's requests are carried whole by the host. The
+seam is in `user/http_client`, under both DLLs, so their APIs, handles,
+options and error codes are unchanged; only the connection differs.
+
+- **The probe**: `host::offered()` calls `GalaHttpOpen` with no message
+  once per process; STATUS_NOT_SUPPORTED (the kernel's and gala-um's
+  platforms, `nt::platform::Network`'s default) keeps the Winsock path.
+- **The exchange** (`user/http_client/src/host.rs`): an offered
+  `Conn::open` makes no socket. The request's bytes the engine writes
+  are kept until they are one whole HTTP/1.1 message (the head, and a
+  body of its Content-Length), then sent in one `GalaHttpOpen`
+  (Origin = scheme://host:port, the message, the time-out); the
+  response is read with `GalaHttpRead`. A chunked request body is not
+  supported (the engine sends Content-Length).
+- **The kernel** (`nt::hosthttp`): parses the message (method, target,
+  headers, body; at most 64 MiB), drops the headers the host sets or
+  undoes itself (Host, Connection, Keep-Alive, Content-Length,
+  Transfer-Encoding, Expect, Upgrade, TE, Trailer, Proxy-Connection),
+  hands the host "METHOD URL",
+  the headers and the body, and makes the answer an HTTP/1.1 response
+  again: the status line, the headers but Connection, Keep-Alive,
+  Transfer-Encoding and Content-Encoding (the host decoded the body),
+  `Transfer-Encoding: chunked` unless the answer has no body (HEAD, 204,
+  304), and `Connection: close`; the body read from the host in chunks.
+  The handle is a File object (`ObjectBody::HostHttp`); handover refuses
+  one. Its close logs `http: METHOD URL (host): <status> <reason>, <n>
+  body bytes`.
+- **Failures**, each logged with its explanation (`Failure::explain`):
+  the host gave no answer the page may read (CORS, or no answer at all;
+  a browser does not tell the two apart) or the request was plain http
+  from a secure page: STATUS_CONNECTION_REFUSED, which the engine makes
+  ERROR_WINHTTP_CANNOT_CONNECT (12029, = ERROR_INTERNET_CANNOT_CONNECT);
+  a time-out (the request's receive time-out; none when it is
+  infinite):
+  STATUS_IO_TIMEOUT, ERROR_WINHTTP_TIMEOUT (12002); a malformed message
+  STATUS_INVALID_NETWORK_RESPONSE.
+- **The web platform** (`kernel/src/web/http.rs`, `wasm/js/http.mjs`,
+  GALA_WEB "HTTP"): an exchange is two words in the shared memory
+  (state, result); the thread posts an op (start, head, read, close) to
+  the page's main thread and waits on the state. Invariant: one op is
+  outstanding per exchange, and its words are freed only after the op's
+  answer: a time-out sends close (which aborts the fetch) and waits for
+  the aborted op's answer.
+
+Limits: the browser follows redirects itself (WINHTTP_OPTION_URL is the
+first URL, the redirect policy is not honored, no redirect status
+callback); the resolve and connect status callbacks do not fire;
+Content-Length is the server's, which is the encoded size when the
+browser decoded a Content-Encoding; a header the browser does not let a
+page set is left out; a thread waiting on the host is not interrupted
+before its time-out; no sockets (Winsock, FTP, SFTP).
 
 ## Processors
 

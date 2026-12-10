@@ -1066,6 +1066,18 @@ export const ar: Record<string, string> = {
     "ينقصه {what}.",
   "The real kernel, running in this tab. Slow for now.":
     "النواة الحقيقية، تعمل في هذا التبويب. بطيئة حاليًا.",
+  "A program asked for {url}, but the browser gave this page no answer it may read: the server does not let other sites' pages read its answers (CORS), or there was no answer at all.":
+    "طلب برنامج {url}، لكن المتصفح لم يعطِ هذه الصفحة جوابًا يحق لها قراءته: إما أن الخادم لا يسمح لصفحات المواقع الأخرى بقراءة أجوبته (CORS)، وإما أنه لم يكن ثمة جواب أصلًا.",
+  "A program asked for {url}, but a secure page may not make plain http requests; the program would need the https address.":
+    "طلب برنامج {url}، لكن الصفحة الآمنة لا يحق لها إرسال طلبات http غير المشفرة؛ يحتاج البرنامج إلى عنوان https.",
+  "Send every request through a CORS proxy:":
+    "مرّر كل الطلبات عبر وسيط CORS:",
+  "Use":
+    "استخدم",
+  "Close":
+    "أغلق",
+  "Requests now go through {proxy}.":
+    "تمر الطلبات الآن عبر {proxy}.",
   "What is gala?":
     "ما gala؟",
   "Show the kernel's log":

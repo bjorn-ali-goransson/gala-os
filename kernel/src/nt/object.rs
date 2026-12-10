@@ -523,6 +523,9 @@ pub enum ObjectBody {
     SharedGpuFile(super::sharedgpu::File),
     /// `\Device\Mup` (`\??\UNC`): UNC paths; WSL's servers (nt::wslfs).
     MupDevice,
+    /// An HTTP request the host carries (GalaHttpOpen's handle;
+    /// nt::hosthttp).
+    HostHttp(super::hosthttp::Exchange),
     /// `\Device\Harddisk0\DR0` (`\??\PhysicalDrive0`): the disk, or
     /// `\Device\Harddisk0\PartitionN`: one of its partitions (nt::disk).
     DiskDevice(super::disk::Range),
@@ -675,6 +678,7 @@ impl KObject {
             ObjectBody::SharedGpuDevice => "Device",
             ObjectBody::SharedGpuFile(_) => "File",
             ObjectBody::MupDevice => "Device",
+            ObjectBody::HostHttp(_) => "File",
             ObjectBody::Null(_) => "File",
             ObjectBody::DiskDevice(_) => "Device",
             ObjectBody::Disk(_) => "File",
@@ -732,6 +736,7 @@ impl KObject {
             | ObjectBody::NullDevice
             | ObjectBody::SharedGpuDevice
             | ObjectBody::MupDevice
+            | ObjectBody::HostHttp(_)
             | ObjectBody::DiskDevice(_)
             | ObjectBody::Key(_)
             | ObjectBody::Job(_)
@@ -763,6 +768,7 @@ impl KObject {
             | ObjectBody::Pipe(_)
             | ObjectBody::NullDevice
             | ObjectBody::MupDevice
+            | ObjectBody::HostHttp(_)
             | ObjectBody::Null(_)
             | ObjectBody::DiskDevice(_)
             | ObjectBody::Disk(_)

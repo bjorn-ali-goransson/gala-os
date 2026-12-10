@@ -992,6 +992,17 @@ export const browser = {
   showLog: "Show the kernel's log",
   hideLog: "Hide the kernel's log",
   dump: "State dump to the log",
+  /** A program's HTTP request the browser would not carry (try.ts). */
+  net: {
+    refused:
+      "A program asked for {url}, but the browser gave this page no answer it may read: the server does not let other sites' pages read its answers (CORS), or there was no answer at all.",
+    insecure:
+      "A program asked for {url}, but a secure page may not make plain http requests; the program would need the https address.",
+    proxy: "Send every request through a CORS proxy:",
+    use: "Use",
+    close: "Close",
+    using: "Requests now go through {proxy}.",
+  },
   /** What the page says while it works (try.ts). */
   messages: {
     isolating: "Installing the page's service worker, then reloading once…",

@@ -132,6 +132,9 @@ pub const GALA_CONSOLE_INPUT_EVENTS: u32 = 0x7f3d;
 pub const GALA_WINDOW_SET_ICON: u32 = 0x7f3e;
 pub const GALA_CONSOLE_MODE: u32 = 0x7f3f;
 pub const GALA_CONSOLE_CTRL: u32 = 0x7f40;
+/// HTTP carried by the host (nt::hosthttp): the browser's fetch.
+pub const GALA_HTTP_OPEN: u32 = 0x7f60;
+pub const GALA_HTTP_READ: u32 = 0x7f61;
 /// Pseudo consoles (ConPTY; nt::conhost): a session made by a program
 /// (kernel32's CreatePseudoConsole, conhost.exe --headless), its size,
 /// its end, and the host's VT trace (`conpty=trace`).
@@ -461,6 +464,8 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (GALA_CONSOLE_INPUT_EVENTS, "GalaConsoleInputEvents", 4, gala_console_input_events),
     (GALA_WINDOW_SET_ICON, "GalaWindowSetIcon", 3, gala_window_set_icon),
     (GALA_CONSOLE_MODE, "GalaConsoleMode", 2, gala_console_mode),
+    (GALA_HTTP_OPEN, "GalaHttpOpen", 6, gala_http_open),
+    (GALA_HTTP_READ, "GalaHttpRead", 5, gala_http_read),
     (GALA_CONSOLE_CTRL, "GalaConsoleCtrl", 1, gala_console_ctrl),
     (GALA_CONSOLE_CREATE, "GalaConsoleCreate", 3, gala_console_create),
     (GALA_CONSOLE_SIZE, "GalaConsoleSize", 3, gala_console_size),
@@ -2008,6 +2013,67 @@ fn hosted_session(call: &Call<'_>, id: u32) -> Result<KArc<super::conhost::Sessi
         return Err(NtStatus::ACCESS_DENIED);
     }
     Ok(session)
+}
+
+/// GalaHttpOpen(*Handle, Origin, OriginLength, Message, MessageLength,
+/// TimeoutMs): has the host carry an HTTP/1.1 request message for the
+/// origin (`https://host:port`), waiting at most TimeoutMs for the
+/// response's head; the handle reads the response (GalaHttpRead). With no
+/// Handle and no Message: STATUS_SUCCESS if the host carries requests at
+/// all, else STATUS_NOT_SUPPORTED (nt::hosthttp).
+fn gala_http_open(call: &mut Call<'_>) -> NtStatus {
+    let (out, origin, origin_len) = (arg!(call, 0), arg!(call, 1), arg!(call, 2) as u32 as usize);
+    let (message, message_len) = (arg!(call, 3), arg!(call, 4) as u32 as usize);
+    let timeout_ms = arg!(call, 5) as u32;
+    if !super::platform::http_offered() {
+        return NtStatus::NOT_SUPPORTED;
+    }
+    if out == 0 && message == 0 {
+        return NtStatus::SUCCESS;
+    }
+    if out == 0 || origin_len > 300 || message_len > super::hosthttp::MAX_MESSAGE {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(origin_len + message_len).is_err() {
+        return NtStatus::NO_MEMORY;
+    }
+    bytes.resize(origin_len + message_len, 0u8);
+    let (o, m) = bytes.split_at_mut(origin_len);
+    if call.process.read(origin, o).is_err() || call.process.read(message, m).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    let exchange =
+        tri!(super::hosthttp::open(&bytes[..origin_len], &bytes[origin_len..], timeout_ms));
+    let Ok(object) = KObject::new(ObjectBody::HostHttp(exchange)) else {
+        return NtStatus::NO_MEMORY;
+    };
+    // FILE_ALL_ACCESS: the request is the caller's own.
+    call.return_handle(out, object, 0x001f_01ff, 0)
+}
+
+/// GalaHttpRead(Handle, *Buffer, Length, *Count, TimeoutMs): the next of
+/// the response (its head, then its body chunked) as HTTP/1.1 bytes;
+/// *Count 0 at its end. Waits at most TimeoutMs for the host.
+fn gala_http_read(call: &mut Call<'_>) -> NtStatus {
+    let entry = tri!(call.handle(Handle(arg!(call, 0))));
+    let ObjectBody::HostHttp(exchange) = &entry.object.body else {
+        return NtStatus::OBJECT_TYPE_MISMATCH;
+    };
+    let (buf, length, count) =
+        (arg!(call, 1), (arg!(call, 2) as u32 as usize).min(1 << 20), arg!(call, 3));
+    let timeout_ms = arg!(call, 4) as u32;
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(length).is_err() {
+        return NtStatus::NO_MEMORY;
+    }
+    bytes.resize(length, 0u8);
+    let n = tri!(exchange.read(&mut bytes, timeout_ms));
+    if n > 0 && call.process.write(buf, &bytes[..n]).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    tri!(call.write_u32(count, n as u32));
+    NtStatus::SUCCESS
 }
 
 /// GalaConsoleRead(id, *Buffer, Length, *Count): takes the session's

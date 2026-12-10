@@ -18,6 +18,13 @@ const BUNDLE = "/try/";
 // happened (so a page still not isolated after it explains why instead
 // of reloading again).
 const START_AFTER_RELOAD = "gala-try-start";
+// The CORS proxy the visitor chose, kept for the tab's session (not in
+// the URL: a link someone shares does not route their requests through
+// a stranger's proxy).
+const HTTP_PROXY = "gala-try-proxy";
+// http.mjs's failure for plain http from a secure page (the other,
+// REFUSED, is CORS or no answer: the browser does not tell them apart).
+const INSECURE = -3;
 const RELOADED = "gala-try-reloaded";
 
 type Loader = {
@@ -32,7 +39,16 @@ type Loader = {
     onLive?: (ms: number) => void;
     onTrap?: (why: string) => void;
     onFrame?: () => void;
-  }): { gala: { whenBlock(): Promise<void> }; press(code: string): Promise<void>; dump(): Promise<boolean> };
+    onHttpFailure?: (f: { method: string; url: string; failure: number }) => void;
+    httpProxy?: string;
+  }): {
+    gala: { whenBlock(): Promise<void> };
+    press(code: string): Promise<void>;
+    dump(): Promise<boolean>;
+    // Absent from a page bundle older than HTTP carried by the host
+    // (the site can publish before the nightly bundle does).
+    setHttpProxy?(prefix: string): void;
+  };
 };
 
 type Manifest = {
@@ -61,6 +77,10 @@ const center = $("center");
 const logToggle = $<HTMLButtonElement>("logtoggle");
 const logPane = $("log");
 const dumpButton = $<HTMLButtonElement>("dump");
+const net = $("net");
+const netText = $("net-text");
+const netForm = $<HTMLFormElement>("net-form");
+const netProxy = $<HTMLInputElement>("net-proxy");
 
 function session(key: string, value?: string | null): string | null {
   // Storage can be refused (a browser's privacy settings): then the page
@@ -226,7 +246,25 @@ async function start() {
       onTrap: (why) => {
         status.textContent = fill(m.failed, { why });
       },
+      onHttpFailure: ({ url, failure }) => {
+        // Said to the person, who can act on it: the server's CORS is
+        // theirs to change or route around, the page's is not.
+        netText.textContent = fill(failure === INSECURE ? texts.net.insecure : texts.net.refused, { url });
+        netForm.hidden = failure === INSECURE;
+        net.hidden = false;
+      },
+      httpProxy: session(HTTP_PROXY) ?? "",
     });
+    netProxy.value = session(HTTP_PROXY) ?? "";
+    netForm.onsubmit = (e) => {
+      e.preventDefault();
+      const proxy = netProxy.value.trim();
+      session(HTTP_PROXY, proxy || null);
+      page.setHttpProxy?.(proxy);
+      netText.textContent = proxy ? fill(texts.net.using, { proxy }) : "";
+      if (!proxy) net.hidden = true;
+      canvas.focus();
+    };
     canvas.focus();
     $<HTMLButtonElement>("winkey").onclick = () => {
       void page.press("MetaLeft");
@@ -250,6 +288,11 @@ async function start() {
 // desktop's outline says when it has.
 canvas.addEventListener("focus", () => screenWrap.classList.add("has-keys"));
 canvas.addEventListener("blur", () => screenWrap.classList.remove("has-keys"));
+
+$("net-close").addEventListener("click", () => {
+  net.hidden = true;
+  canvas.focus();
+});
 
 logToggle.addEventListener("click", () => {
   const open = logPane.hidden;

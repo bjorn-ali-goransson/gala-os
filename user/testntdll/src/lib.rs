@@ -400,6 +400,12 @@ syscall_stubs! {
     GalaConsoleInputEvents = 0x7f3d, fn(records: *mut u8, max: u32, count: *mut u32, flags: u32);
     GalaWindowSetIcon = 0x7f3e, fn(id: u32, pixels: *const u32, size: usize);
     GalaConsoleMode = 0x7f3f, fn(mode: u32, set: u32);
+    // HTTP carried by the host (nt::hosthttp): the browser's fetch.
+    GalaHttpOpen = 0x7f60, fn(
+        handle: *mut usize, origin: *const u8, origin_len: u32, message: *const u8,
+        message_len: u32, timeout_ms: u32
+    );
+    GalaHttpRead = 0x7f61, fn(h: usize, buf: *mut u8, len: u32, count: *mut u32, timeout_ms: u32);
     GalaConsoleCtrl = 0x7f40, fn(seen: *mut u32);
     GalaConsoleCreate = 0x7f80, fn(flags: u32, size: u32, info: *mut [u32; 2]);
     GalaConsoleSize = 0x7f81, fn(id: u32, size: *mut u32, set: u32);
