@@ -9899,8 +9899,12 @@ HTTP on 127.0.0.1:8080.
   InternetAttemptConnect (ERROR_SUCCESS: no dial-up). The A functions
   ODT's setup.exe imports (`ansi.rs`): InternetOpenA (which Office's
   shared runtime looks up before the W one), InternetConnectA,
-  HttpOpenRequestA and HttpAddRequestHeadersA through the ANSI code page
-  into the W ones; InternetCrackUrlA on the caller's bytes (the
+  HttpOpenRequestA, HttpAddRequestHeadersA and HttpSendRequestA
+  through the ANSI code page into the W ones -- Office's shared
+  runtime builds its request out of the A functions end to end and
+  delay-loads the send, and a delay load that is not found has no
+  fallback, so an A function missing beside its W is a dead process
+  and not a fallback taken; InternetCrackUrlA on the caller's bytes (the
   delimiters are ASCII, so a URL widened byte by byte has its
   components at the same offsets whatever the code page); HttpQueryInfoA
   answers the header's bytes (the length without the NUL, or the bytes
