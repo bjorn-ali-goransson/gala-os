@@ -4097,9 +4097,10 @@ const BOOT_TEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// 133 s of run time under TCG, 2.5 s on the host) and its window
 /// (`lx_gimp`: GTK, its UI's data and icons, its plug-ins; about 180 s
 /// before its screen check). They
-/// get this much instead of BOOT_TEST_TIMEOUT, an ARM64 twin with its
-/// x64 scenario (whose work it does on the slower machine: arm_taskmgr
-/// printed its marker at 141 s, after 120 s had ended its VM).
+/// get this much instead of BOOT_TEST_TIMEOUT, and an ARM64 twin twice
+/// its scenario's limit (`scenario_timeout`: it does that work on the
+/// slower machine; arm_taskmgr printed its marker at 141 s, after 120 s
+/// had ended its VM, and later took 304 s against 300 s on CI).
 const SLOW_SCENARIOS: &[&str] = &[
     "taskmgr",
     "taskstats",
@@ -4203,16 +4204,19 @@ fn scenario_timeout(name: &str) -> Duration {
     // when 120 s of wall time were up, 2026-11-03).
     let single_thread =
         single_thread_tcg(name) && !is_aarch64_scenario(name) && !Path::new("/dev/kvm").exists();
-    // An x64-on-ARM64 twin does its x64 scenario's work on a slower
-    // machine: the x64 code translated or interpreted on an aarch64
-    // guest that TCG emulates, where the scenario's own limit was set for
-    // an x86-64 guest under KVM. Measured: CI's runners take 1.4-2.3
-    // times this workstation's run time for the same twin
-    // (arm_x64_diff_advapi32_test 118 s against 63 s,
-    // arm_x64_kernel32_sync_test 63.5 s against 27 s), and twins that take
-    // 60-71 s here alone (arm_x64_xmodify_test, arm_x64_interp_commit_test,
-    // arm_x64_diff_hardlink_test) ran past 120 s there.
-    if single_thread || x64_twin_base(name).is_some() { limit * 2 } else { limit }
+    // An ARM64 twin does its x86-64 scenario's work on a slower machine:
+    // an aarch64 guest TCG emulates (the x64 twins also translating or
+    // interpreting the x64 code), where the scenario's own limit holds
+    // for an x86-64 guest that CI runs under KVM. Measured: CI's runners
+    // take 1.25-2.3 times this workstation's run time for the same twin,
+    // with the load of the VMs beside it (arm_lx_gimp 138-149 s here
+    // alone, 172-316 s there against 300 s; arm_x64_diff_advapi32_test
+    // 118 s against 63 s; arm_x64_kernel32_sync_test 63.5 s against 27 s),
+    // and x64 twins that take 60-71 s here alone (arm_x64_xmodify_test,
+    // arm_x64_interp_commit_test, arm_x64_diff_hardlink_test) ran past
+    // 120 s there.
+    let arm64_twin = twin_base(name).is_some() || x64_twin_base(name).is_some();
+    if single_thread || arm64_twin { limit * 2 } else { limit }
 }
 
 type Result<T = ()> = std::result::Result<T, String>;
@@ -8510,7 +8514,24 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "statedump: begin (NMI",
             "statedump: cpu 0 ",
             "statedump: cpu 1 ",
-            "statedump: locks: scheduler free",
+            // The NMI lands at an arbitrary instruction, and where it
+            // lands inside the interrupted CPU's own critical section
+            // that lock cannot be taken here at all: what would release
+            // it is what this handler interrupted. CPU 0 idle in the
+            // scheduler's lock, scanning for work, is the common way in,
+            // and asking for `scheduler free` asked the NMI to miss it.
+            // The dump now names the holding CPU instead of waiting the
+            // budget out, and what is asked here is that every lock be
+            // accounted for. A scheduler really stuck still fails the
+            // run: everything from `statedump: threads` down is read
+            // with that lock taken properly, from the boot thread.
+            // All four locks come from one format string, so a line that
+            // is here at all names every one of them and there is
+            // nothing further to ask for. Asking in pieces would also
+            // ask gala-um for them, which has no kernel heap or frames
+            // to report and whose dump `kernel_only` therefore skips by
+            // this line's prefix.
+            "statedump: locks: scheduler ",
             "statedump: heap ",
             "flight: the last",
             "statedump: NMI part done",
@@ -10323,21 +10344,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         name: "kernel32_locale_test",
         cmdline: "qemu_exit run=kernel32_locale_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &[
-            "kernel32_locale_test: ok",
-            // gala's ANSI code page is UTF-8 where the pinned Windows'
-            // is 1252, so a conversion of anything past ASCII answers
-            // differently, and each such call says so in the ledger
-            // (user/kernel32/src/text.rs). The test makes three on
-            // purpose: three bytes past ASCII read under Latin-1, which
-            // is both a code page read as UTF-8 and a run cut at the
-            // first bad byte where Windows would yield U+FFFD for each
-            // of the three, and a euro sign written under Latin-1.
-            r#"ledger: {"service":"kernel32.dll!MultiByteToWideChar(code page read as UTF-8)","what":"unsupported","detail":1252,"hits":1"#,
-            r#"ledger: {"service":"kernel32.dll!MultiByteToWideChar(bad byte cuts the run, no U+FFFD)","what":"unsupported","detail":3,"hits":1"#,
-            r#"ledger: {"service":"kernel32.dll!WideCharToMultiByte(code page written as UTF-8)","what":"unsupported","detail":1252,"hits":1"#,
-            "exited with status 0x00000000",
-        ],
+        expect: &["kernel32_locale_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // P1 (JDK): SRW locks, condition variables, InitOnce, FLS, SLists,
@@ -14472,10 +14479,18 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // OT3b: a trace of a window and not of a whole run --
         // `imports=` with `events_from=`. The program makes a batch of
         // calls through its one armed import, waits 7 s, then makes
-        // the same batch again; the stream starts 4 s after boot, in
-        // the wait, with margin either side (the first batch is over
-        // within a second of boot on both arches, the second begins
-        // after 7). So the whole budget is there for the second batch
+        // the same batch again; the stream opens at the first
+        // NtDelayExecution, which is that wait and the program's only
+        // delay, so the window falls between the batches whatever the
+        // machine did with the time. A clock placed it before -- four
+        // seconds, on the assumption that the first batch was over
+        // inside a second of boot -- and a CI runner that had to build
+        // QEMU from source spent longer than that getting there, so
+        // the window opened inside the first batch and every count
+        // below came out wrong. The assumption was the defect, not the
+        // margin: the window wanted is the program's wait, and the
+        // program is the only thing that knows when it has reached it.
+        // So the whole budget is there for the second batch
         // although the first faulted a thousand times before it: a
         // fault whose record is not written takes none of the budget
         // and leaves the slot armed, the cost being the record and not
@@ -14483,14 +14498,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // of the second batch is the first recorded call, and the
         // other 999 come from the repeat budget.
         name: "import_window",
-        cmdline: "qemu_exit events=call events_from=4 run=import_window_test.exe \
+        cmdline: "qemu_exit events=call events_from=call:NtDelayExecution run=import_window_test.exe \
                   imports=import_window_test.exe!testdll.dll imports_repeat=1024 \
                   imports_strings=4096",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "import_window_test: ok",
             "exited with status 0x00000000",
-            "events: the stream starts 4 s after boot (events_from=)",
+            "events: the stream starts at the first NtDelayExecution (events_from=)",
             "imports: first calls recorded: 1 of 1 slots armed (imports=)",
             "imports: 999 later calls recorded of 1024 (imports_repeat=)",
             "imports: 2000 quotes of 4096, carried by 1000 calls \
@@ -29817,7 +29832,7 @@ mod health {
     }
 
     #[test]
-    fn an_arm64_twin_gets_its_x64_scenario_s_run_time() {
+    fn an_arm64_twin_gets_twice_its_x64_scenario_s_run_time() {
         let twins: Vec<&str> =
             ARM64_TWINS.iter().copied().filter(|t| SLOW_SCENARIOS.contains(t)).collect();
         assert!(twins.contains(&"taskmgr"), "{twins:?}");
@@ -29825,8 +29840,8 @@ mod health {
             let twin = format!("arm_{base}");
             assert_eq!(
                 scenario_timeout(&twin),
-                scenario_timeout(base),
-                "{twin} has less run time than {base}"
+                scenario_timeout(base) * 2,
+                "{twin} has not twice {base}'s run time"
             );
         }
     }

@@ -21,6 +21,19 @@
 //! - GetUserGeoID (244, United States), GetGeoInfoA (GEO_ISO2 "US").
 //! - Get{User,System}PreferredUILanguages: en-US, by name or id.
 //! - GetCPInfoExW of CP_ACP (the ANSI code page and its name).
+//! - Code pages: GetCPInfo and GetCPInfoExW of the page asked about
+//!   (MaxCharSize, '?' as the default, U+FFFD for UTF-8's Unicode
+//!   default, the page's name; UTF-16 and an unknown number refused),
+//!   IsValidCodePage, IsDBCSLeadByte(Ex), and MultiByteToWideChar /
+//!   WideCharToMultiByte in the page they are given: 1252, 437 and
+//!   20127's tables, every byte of a single-byte page a character and
+//!   back again, UTF-8's U+FFFD for a bad byte without truncating,
+//!   MB_ERR_INVALID_CHARS and WC_ERR_INVALID_CHARS refusing,
+//!   MB_COMPOSITE, WC_COMPOSITECHECK, lpDefaultChar and
+//!   lpUsedDefaultChar, the size query and the output too small.
+//! - The narrow surface speaks the ANSI code page: GetEnvironmentVariableA
+//!   of a wide value gives WideCharToMultiByte(CP_ACP)'s bytes.
+//! - GetStringTypeW CT_CTYPE2 and CT_CTYPE3.
 //! - The en-US Gregorian calendar: GetCalendarInfoEx (names, formats, the
 //!   two-digit year window 2049, the era), EnumCalendarInfoExEx and
 //!   EnumCalendarInfoW (by LCID: the era, as Delphi reads it);
@@ -111,8 +124,9 @@ unsafe extern "system" {
         handle: isize,
     ) -> i32;
     fn GetCPInfoExW(code_page: u32, flags: u32, info: *mut u8) -> Bool;
-    fn GetACP() -> u32;
-    fn GetOEMCP() -> u32;
+    fn GetCPInfo(code_page: u32, info: *mut u8) -> Bool;
+    fn IsValidCodePage(code_page: u32) -> Bool;
+    fn IsDBCSLeadByteEx(code_page: u32, byte: u8) -> Bool;
     fn MultiByteToWideChar(
         code_page: u32,
         flags: u32,
@@ -131,6 +145,10 @@ unsafe extern "system" {
         default_char: *const u8,
         used_default: *mut Bool,
     ) -> i32;
+    fn SetEnvironmentVariableW(name: *const u16, value: *const u16) -> Bool;
+    fn GetEnvironmentVariableA(name: *const u8, buf: *mut u8, n: u32) -> u32;
+    fn GetACP() -> u32;
+    fn GetOEMCP() -> u32;
     fn GetLastError() -> u32;
     fn SetLastError(e: u32);
     fn GetStdHandle(which: u32) -> Handle;
@@ -239,6 +257,8 @@ const CSTR_LESS_THAN: i32 = 1;
 const CSTR_EQUAL: i32 = 2;
 const CSTR_GREATER_THAN: i32 = 3;
 const CT_CTYPE1: u32 = 1;
+const CT_CTYPE2: u32 = 2;
+const CT_CTYPE3: u32 = 4;
 const DATE_SHORTDATE: u32 = 1;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const GEOCLASS_NATION: u32 = 16;
@@ -612,7 +632,8 @@ fn ui_languages(c: &mut Checks) -> Result<(), u32> {
 }
 
 /// GetCPInfoExW of CP_ACP: the ANSI code page itself, its "?" default
-/// character, U+003F as the Unicode default, a name starting with its
+/// character, U+003F as the Unicode default (U+FFFD when the ANSI code
+/// page is UTF-8, which is its own answer), a name starting with its
 /// number. (CPINFOEXW: MaxCharSize, DefaultChar[2], LeadByte[12],
 /// UnicodeDefaultChar, CodePage, CodePageName[260].)
 fn code_page_info(c: &mut Checks) -> Result<(), u32> {
@@ -625,7 +646,8 @@ fn code_page_info(c: &mut Checks) -> Result<(), u32> {
         c.eq(at(20).into(), acp.into())?;
         c.ok(at(0) >= 1, at(0).into())?;
         c.eq(info[4].into(), u64::from(b'?'))?;
-        c.eq(u16::from_le_bytes([info[18], info[19]]).into(), 0x3f)?;
+        let unicode_default = if acp == 65001 { 0xfffd } else { 0x3f };
+        c.eq(u16::from_le_bytes([info[18], info[19]]).into(), unicode_default)?;
         // The name begins with the number ("65001 (UTF-8)", "1252  (ANSI - Latin I)").
         let mut digits = [0u16; 10];
         let mut n = acp;
@@ -637,6 +659,484 @@ fn code_page_info(c: &mut Checks) -> Result<(), u32> {
         }
         let name: &[u16] = core::slice::from_raw_parts(info.as_ptr().add(24).cast(), 10 - k);
         c.ok(name == &digits[k..], name[0].into())?;
+    }
+    Ok(())
+}
+
+const MB_COMPOSITE: u32 = 2;
+const MB_ERR_INVALID_CHARS: u32 = 8;
+const WC_ERR_INVALID_CHARS: u32 = 0x80;
+const WC_COMPOSITECHECK: u32 = 0x200;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INVALID_FLAGS: u32 = 1004;
+const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113;
+
+/// GetCPInfo, GetCPInfoExW, IsValidCodePage and the two converters in the
+/// code page they are given, with real Windows' answers. Every page is
+/// named here, so none of this depends on the machine's own ANSI code
+/// page (which differs between this test's two hosts).
+fn code_pages(c: &mut Checks) -> Result<(), u32> {
+    // SAFETY: plain kernel32 calls with buffers of ours.
+    unsafe {
+        // CPINFO (MaxCharSize, DefaultChar[2], LeadByte[12]) of the page
+        // asked about: one byte a character for a single-byte page, four
+        // for UTF-8, '?' and no lead bytes for both.
+        let mut info = [0xffu8; 20];
+        for (cp, max) in [(1252u32, 1u64), (437, 1), (20127, 1), (28591, 1), (65001, 4)] {
+            info = [0xff; 20];
+            c.ok(GetCPInfo(cp, info.as_mut_ptr()) != 0, cp.into())?;
+            let size = u32::from_le_bytes(info[..4].try_into().unwrap_or([0; 4]));
+            c.eq(size.into(), max)?;
+            c.eq(info[4].into(), u64::from(b'?'))?;
+            c.ok(info[6..18].iter().all(|&b| b == 0), cp.into())?;
+        }
+        // UTF-16 is not a code page a conversion can use, and an unknown
+        // number is not one either: ERROR_INVALID_PARAMETER for both.
+        for cp in [1200u32, 1201, 99999] {
+            SetLastError(0);
+            c.eq(GetCPInfo(cp, info.as_mut_ptr()) as u64, 0)?;
+            c.eq(GetLastError().into(), ERROR_INVALID_PARAMETER.into())?;
+        }
+        // GetCPInfoExW of a named page: its own number, its name, and
+        // U+003F as the Unicode default against UTF-8's U+FFFD.
+        let mut ex;
+        for (cp, name, udef) in [
+            (1252u32, "1252  (ANSI - Latin I)", 0x3fu64),
+            (437, "437   (OEM - United States)", 0x3f),
+            (65001, "65001 (UTF-8)", 0xfffd),
+        ] {
+            ex = [0; 24 + 520];
+            c.ok(GetCPInfoExW(cp, 0, ex.as_mut_ptr()) != 0, cp.into())?;
+            c.eq(u32::from_le_bytes(ex[20..24].try_into().unwrap_or([0; 4])).into(), cp.into())?;
+            c.eq(u16::from_le_bytes([ex[18], ex[19]]).into(), udef)?;
+            let text: &[u16] = core::slice::from_raw_parts(ex.as_ptr().add(24).cast(), name.len());
+            c.ok(text.iter().zip(name.bytes()).all(|(&a, b)| a == u16::from(b)), cp.into())?;
+        }
+        // IsValidCodePage says yes to exactly the pages the converters
+        // serve; CP_ACP, CP_OEMCP, CP_MACCP and CP_THREAD_ACP are not
+        // code page numbers and are refused, as are UTF-16's.
+        for cp in [
+            65001u32, 1250, 1251, 1252, 1253, 1254, 1255, 1256, 1257, 1258, 437, 850, 852, 866,
+            874, 20127, 28591, 28592, 28605,
+        ] {
+            c.ok(IsValidCodePage(cp) != 0, cp.into())?;
+        }
+        for cp in [0u32, 1, 2, 3, 1200, 1201, 12000, 12001, 99999] {
+            c.eq(IsValidCodePage(cp) as u64, 0)?;
+        }
+        // No single-byte page has lead bytes.
+        c.eq(IsDBCSLeadByteEx(1252, 0x81) as u64, 0)?;
+        c.eq(IsDBCSLeadByteEx(65001, 0xc3) as u64, 0)?;
+        c.eq(IsDBCSLeadByte(0x81) as u64, 0)?;
+
+        // Widening in the page given. 1252's 0x80 is the euro sign and
+        // its 0xff is U+00FF; 437's 0x80 is C-cedilla; 20127 masks the
+        // high bit (0x80 is U+0000, 0xff U+007F).
+        let mut w = [0xbeefu16; 8];
+        c.eq(MultiByteToWideChar(1252, 0, b"\x80\xff".as_ptr(), 2, w.as_mut_ptr(), 8) as u64, 2)?;
+        c.eq(w[0].into(), 0x20ac)?;
+        c.eq(w[1].into(), 0xff)?;
+        c.eq(w[2].into(), 0xbeef)?; // the unit past the run is untouched
+        c.eq(MultiByteToWideChar(437, 0, b"\x80".as_ptr(), 1, w.as_mut_ptr(), 8) as u64, 1)?;
+        c.eq(w[0].into(), 0xc7)?;
+        c.eq(MultiByteToWideChar(20127, 0, b"\x80\xff".as_ptr(), 2, w.as_mut_ptr(), 8) as u64, 2)?;
+        c.eq(w[0].into(), 0)?;
+        c.eq(w[1].into(), 0x7f)?;
+        // Every byte of a single-byte page is a character, and the
+        // narrowing gives the byte back.
+        for b in 0..=255u8 {
+            let n = MultiByteToWideChar(1252, 0, [b].as_ptr(), 1, w.as_mut_ptr(), 8);
+            c.eq(n as u64, 1)?;
+            let mut back = [0u8; 4];
+            let m = WideCharToMultiByte(
+                1252,
+                0,
+                w.as_ptr(),
+                1,
+                back.as_mut_ptr(),
+                4,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+            );
+            c.eq(m as u64, 1)?;
+            c.eq(back[0].into(), b.into())?;
+        }
+        // UTF-8: a byte that is not UTF-8 costs one U+FFFD and the rest
+        // of the string still converts; a negative count writes the NUL.
+        w = [0xbeef; 8];
+        c.eq(
+            MultiByteToWideChar(65001, 0, c"a\xffb".as_ptr().cast(), -1, w.as_mut_ptr(), 8) as u64,
+            4,
+        )?;
+        c.eq(w[0].into(), u64::from(b'a'))?;
+        c.eq(w[1].into(), 0xfffd)?;
+        c.eq(w[2].into(), u64::from(b'b'))?;
+        c.eq(w[3].into(), 0)?;
+        c.eq(w[4].into(), 0xbeef)?;
+        // MB_ERR_INVALID_CHARS refuses it instead.
+        SetLastError(0);
+        c.eq(
+            MultiByteToWideChar(
+                65001,
+                MB_ERR_INVALID_CHARS,
+                b"a\xffb".as_ptr(),
+                3,
+                w.as_mut_ptr(),
+                8,
+            ) as u64,
+            0,
+        )?;
+        c.eq(GetLastError().into(), ERROR_NO_UNICODE_TRANSLATION.into())?;
+        // How many U+FFFD an ill-formed sequence costs, measured: the
+        // lead byte takes the continuation bytes after it that its own
+        // second-byte range allows, and the byte that ended the sequence
+        // early is consumed rather than read again -- so `e0 80 80` is
+        // two and not the three Unicode's recommendation would give.
+        for (bytes, want) in [
+            (b"\xe0\x80\x80".as_slice(), "..".as_bytes()),
+            (b"\xe0\x80A", b".A"),
+            (b"\xe0\xa0A", b".A"),
+            (b"\xed\xa0\x80", b".."),
+            (b"\xc0\x80", b".."),
+            (b"\xc2A", b".A"),
+            (b"\xf4\x90\x80\x80", b"..."),
+            (b"\xf5\x80\x80\x80", b"...."),
+            (b"\x80\x80", b".."),
+            (b"\xe0\xa0", b"."),
+            (b"\xf0\x90\x80", b"."),
+        ] {
+            w = [0xbeef; 8];
+            let n = MultiByteToWideChar(
+                65001,
+                0,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+                w.as_mut_ptr(),
+                8,
+            );
+            // The first byte of the input, so a report names the case.
+            c.ok(n as usize == want.len(), (u64::from(bytes[0]) << 16) | n as u64)?;
+            for (i, &k) in want.iter().enumerate() {
+                let expect = if k == b'.' { 0xfffd } else { u64::from(k) };
+                c.ok(u64::from(w[i]) == expect, (u64::from(bytes[0]) << 16) | u64::from(w[i]))?;
+            }
+            // And MB_ERR_INVALID_CHARS refuses every one of them.
+            SetLastError(0);
+            let n = MultiByteToWideChar(
+                65001,
+                MB_ERR_INVALID_CHARS,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+                w.as_mut_ptr(),
+                8,
+            );
+            c.eq(n as u64, 0)?;
+            c.eq(GetLastError().into(), ERROR_NO_UNICODE_TRANSLATION.into())?;
+        }
+        // A well-formed four-byte sequence is a surrogate pair.
+        w = [0xbeef; 8];
+        c.eq(
+            MultiByteToWideChar(65001, 0, b"\xf0\x90\x80\x80".as_ptr(), 4, w.as_mut_ptr(), 8)
+                as u64,
+            2,
+        )?;
+        c.eq(w[0].into(), 0xd800)?;
+        c.eq(w[1].into(), 0xdc00)?;
+        // A zero destination size is a size query; one too small keeps
+        // what fitted and answers 0 with ERROR_INSUFFICIENT_BUFFER.
+        c.eq(
+            MultiByteToWideChar(1252, 0, b"abcd".as_ptr(), 4, core::ptr::null_mut(), 0) as u64,
+            4,
+        )?;
+        w = [0xbeef; 8];
+        SetLastError(0);
+        c.eq(MultiByteToWideChar(1252, 0, b"abcd".as_ptr(), 4, w.as_mut_ptr(), 2) as u64, 0)?;
+        c.eq(GetLastError().into(), ERROR_INSUFFICIENT_BUFFER.into())?;
+        c.eq(w[0].into(), u64::from(b'a'))?;
+        c.eq(w[1].into(), u64::from(b'b'))?;
+        c.eq(w[2].into(), 0xbeef)?;
+        // A zero source length is ERROR_INVALID_PARAMETER, as is a
+        // negative destination size.
+        SetLastError(0);
+        c.eq(MultiByteToWideChar(1252, 0, b"ab".as_ptr(), 0, w.as_mut_ptr(), 8) as u64, 0)?;
+        c.eq(GetLastError().into(), ERROR_INVALID_PARAMETER.into())?;
+        SetLastError(0);
+        c.eq(MultiByteToWideChar(1252, 0, b"ab".as_ptr(), 2, w.as_mut_ptr(), -1) as u64, 0)?;
+        c.eq(GetLastError().into(), ERROR_INVALID_PARAMETER.into())?;
+        // MB_COMPOSITE asks for the decomposition: 1252's 0xe9 is
+        // U+0065 U+0301. MB_PRECOMPOSED and MB_COMPOSITE together are
+        // ERROR_INVALID_FLAGS for a single-byte page and ignored by
+        // UTF-8, and a flag neither takes is ERROR_INVALID_FLAGS.
+        c.eq(
+            MultiByteToWideChar(1252, MB_COMPOSITE, b"\xe9".as_ptr(), 1, w.as_mut_ptr(), 8) as u64,
+            2,
+        )?;
+        c.eq(w[0].into(), 0x65)?;
+        c.eq(w[1].into(), 0x301)?;
+        SetLastError(0);
+        c.eq(MultiByteToWideChar(1252, 3, b"ab".as_ptr(), 2, w.as_mut_ptr(), 8) as u64, 0)?;
+        c.eq(GetLastError().into(), ERROR_INVALID_FLAGS.into())?;
+        c.eq(MultiByteToWideChar(65001, 3, b"ab".as_ptr(), 2, w.as_mut_ptr(), 8) as u64, 2)?;
+        SetLastError(0);
+        c.eq(MultiByteToWideChar(1252, 0x10, b"ab".as_ptr(), 2, w.as_mut_ptr(), 8) as u64, 0)?;
+        c.eq(GetLastError().into(), ERROR_INVALID_FLAGS.into())?;
+
+        // Narrowing: a character the page holds is its byte, one it does
+        // not is the default character with lpUsedDefaultChar set, and
+        // lpDefaultChar replaces it.
+        let mut b = [0u8; 8];
+        let mut used: Bool = 7;
+        let e9 = [0xe9u16];
+        c.eq(
+            WideCharToMultiByte(
+                1252,
+                0,
+                e9.as_ptr(),
+                1,
+                b.as_mut_ptr(),
+                8,
+                core::ptr::null(),
+                &mut used,
+            ) as u64,
+            1,
+        )?;
+        c.eq(b[0].into(), 0xe9)?;
+        c.eq(used as u64, 0)?;
+        let han = [0x4e00u16];
+        c.eq(
+            WideCharToMultiByte(
+                1252,
+                0,
+                han.as_ptr(),
+                1,
+                b.as_mut_ptr(),
+                8,
+                core::ptr::null(),
+                &mut used,
+            ) as u64,
+            1,
+        )?;
+        c.eq(b[0].into(), u64::from(b'?'))?;
+        c.eq(used as u64, 1)?;
+        c.eq(
+            WideCharToMultiByte(
+                1252,
+                0,
+                han.as_ptr(),
+                1,
+                b.as_mut_ptr(),
+                8,
+                b"X".as_ptr(),
+                &mut used,
+            ) as u64,
+            1,
+        )?;
+        c.eq(b[0].into(), u64::from(b'X'))?;
+        c.eq(used as u64, 1)?;
+        // 437's C-cedilla is 0x80 again, the other way round.
+        let c7 = [0xc7u16];
+        c.eq(
+            WideCharToMultiByte(
+                437,
+                0,
+                c7.as_ptr(),
+                1,
+                b.as_mut_ptr(),
+                8,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+            ) as u64,
+            1,
+        )?;
+        c.eq(b[0].into(), 0x80)?;
+        // WC_COMPOSITECHECK composes a starter and the mark after it:
+        // "A" and U+0301 are 1252's 0xc1.
+        let a_acute = [0x41u16, 0x301];
+        c.eq(
+            WideCharToMultiByte(
+                1252,
+                WC_COMPOSITECHECK,
+                a_acute.as_ptr(),
+                2,
+                b.as_mut_ptr(),
+                8,
+                core::ptr::null(),
+                &mut used,
+            ) as u64,
+            1,
+        )?;
+        c.eq(b[0].into(), 0xc1)?;
+        // WC_ERR_INVALID_CHARS is UTF-8's alone: a single-byte page
+        // refuses it, and UTF-8 refuses an unpaired surrogate with it.
+        SetLastError(0);
+        c.eq(
+            WideCharToMultiByte(
+                1252,
+                WC_ERR_INVALID_CHARS,
+                e9.as_ptr(),
+                1,
+                b.as_mut_ptr(),
+                8,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+            ) as u64,
+            0,
+        )?;
+        c.eq(GetLastError().into(), ERROR_INVALID_FLAGS.into())?;
+        let lone = [0xd800u16];
+        SetLastError(0);
+        c.eq(
+            WideCharToMultiByte(
+                65001,
+                WC_ERR_INVALID_CHARS,
+                lone.as_ptr(),
+                1,
+                b.as_mut_ptr(),
+                8,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+            ) as u64,
+            0,
+        )?;
+        c.eq(GetLastError().into(), ERROR_NO_UNICODE_TRANSLATION.into())?;
+        // A narrowing output too small keeps the bytes that fitted.
+        let abc = [0x41u16, 0x42, 0x43];
+        b = [0xee; 8];
+        SetLastError(0);
+        c.eq(
+            WideCharToMultiByte(
+                1252,
+                0,
+                abc.as_ptr(),
+                3,
+                b.as_mut_ptr(),
+                2,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+            ) as u64,
+            0,
+        )?;
+        c.eq(GetLastError().into(), ERROR_INSUFFICIENT_BUFFER.into())?;
+        c.eq(b[0].into(), u64::from(b'A'))?;
+        c.eq(b[1].into(), u64::from(b'B'))?;
+        c.eq(b[2].into(), 0xee)?;
+    }
+    Ok(())
+}
+
+/// The narrow surface and the ANSI code page say the same thing: the
+/// bytes an `A` function gives back for a wide value are the bytes
+/// WideCharToMultiByte(CP_ACP) makes of it. True on Windows whatever its
+/// ANSI code page is, and what gala's answer of UTF-8 for CP_ACP rests
+/// on: its A functions, environment block and command line are UTF-8, so
+/// an ANSI code page that was not UTF-8 would make these two disagree
+/// (ROADMAP OF).
+fn ansi_surface(c: &mut Checks) -> Result<(), u32> {
+    let name = w("GalaNlsProbe");
+    // "café" as UTF-16 and a NUL (`w` takes ASCII only: it widens bytes).
+    let value: [u16; 5] = [0x63, 0x61, 0x66, 0xe9, 0];
+    // SAFETY: plain kernel32 calls with buffers of ours.
+    unsafe {
+        c.ok(SetEnvironmentVariableW(name.as_ptr(), value.as_ptr()) != 0, GetLastError().into())?;
+        let mut want = [0u8; 32];
+        let n = WideCharToMultiByte(
+            0, // CP_ACP
+            0,
+            value.as_ptr(),
+            4,
+            want.as_mut_ptr(),
+            32,
+            core::ptr::null(),
+            core::ptr::null_mut(),
+        );
+        c.ok(n > 0, GetLastError().into())?;
+        let mut got = [0u8; 32];
+        let m = GetEnvironmentVariableA(c"GalaNlsProbe".as_ptr().cast(), got.as_mut_ptr(), 32);
+        c.eq(m.into(), n as u64)?;
+        c.ok(got[..n as usize] == want[..n as usize], got[0].into())?;
+    }
+    Ok(())
+}
+
+/// GetStringTypeW's CT_CTYPE2 (the bidirectional class) and CT_CTYPE3,
+/// with real Windows' answers (measured; neither depends on the locale).
+fn char_types(c: &mut Checks) -> Result<(), u32> {
+    // CT_CTYPE2: 1 LEFTTORIGHT, 2 RIGHTTOLEFT, 3 EUROPENUMBER,
+    // 4 EUROPESEPARATOR, 5 EUROPETERMINATOR, 7 COMMONSEPARATOR,
+    // 8 BLOCKSEPARATOR, 9 SEGMENTSEPARATOR, 10 WHITESPACE,
+    // 11 OTHERNEUTRAL, 0 for a character Windows' tables do not place.
+    let two: &[(u16, u16)] = &[
+        (b'A' as u16, 1),
+        (b'z' as u16, 1),
+        (b'5' as u16, 3),
+        (b'+' as u16, 4),
+        (b'-' as u16, 4),
+        (b'$' as u16, 5),
+        (b'%' as u16, 5),
+        (b'#' as u16, 5),
+        (b'.' as u16, 7),
+        (b',' as u16, 7),
+        (b'/' as u16, 7),
+        (b':' as u16, 7),
+        (b'\r' as u16, 8),
+        (b'\n' as u16, 8),
+        (b'\t' as u16, 9),
+        (b' ' as u16, 10),
+        (b'!' as u16, 11),
+        (b';' as u16, 11),
+        (b'_' as u16, 11),
+        (b'(' as u16, 11),
+        (0x01, 0),   // a control character
+        (0xad, 0),   // the soft hyphen
+        (0xa0, 7),   // the no-break space
+        (0x5d0, 2),  // Hebrew alef
+        (0x200e, 1), // the left-to-right mark
+        (0x200f, 2), // the right-to-left mark
+        (0x20ac, 5), // the euro sign
+        (0x3000, 10),
+    ];
+    // CT_CTYPE3: C3_NONSPACING 1, C3_DIACRITIC 2, C3_SYMBOL 8,
+    // C3_HALFWIDTH 0x40, C3_FULLWIDTH 0x80, C3_LEXICAL 0x400,
+    // C3_ALPHA 0x8000.
+    let three: &[(u16, u16)] = &[
+        (b'A' as u16, 0x8040),
+        (b'z' as u16, 0x8040),
+        (b'5' as u16, 0x0040),
+        (b' ' as u16, 0x0048),
+        (b'.' as u16, 0x0048),
+        (b'!' as u16, 0x0048),
+        (b'"' as u16, 0x0448),
+        (b'/' as u16, 0x0448),
+        (b'_' as u16, 0x0448),
+        (b'-' as u16, 0x0440),
+        (b'\'' as u16, 0x0440),
+        (0x01, 0),
+        (0xad, 0x0408),
+        (0xc0, 0x8003),
+        (0xdf, 0x8000),
+        (0x301, 0x0003),
+        (0x2013, 0x0400),
+        (0x2018, 0x0080),
+        (0xff21, 0x8080),
+    ];
+    // SAFETY: plain kernel32 calls with buffers of ours.
+    unsafe {
+        for (kind, table) in [(CT_CTYPE2, two), (CT_CTYPE3, three)] {
+            for &(ch, want) in table {
+                let src = [ch];
+                let mut got = [0xbeefu16; 2];
+                c.ok(GetStringTypeW(kind, src.as_ptr(), 1, got.as_mut_ptr()) != 0, ch.into())?;
+                // The failing character and what it answered, so a report
+                // names both (`<character><class>`, four digits each).
+                c.ok(got[0] == want, (u64::from(ch) << 16) | u64::from(got[0]))?;
+            }
+        }
+        // A type there is no such thing as is ERROR_INVALID_FLAGS.
+        let src = [b'a' as u16];
+        let mut got = [0u16; 2];
+        SetLastError(0);
+        c.eq(GetStringTypeW(8, src.as_ptr(), 1, got.as_mut_ptr()) as u64, 0)?;
+        c.eq(GetLastError().into(), ERROR_INVALID_FLAGS.into())?;
     }
     Ok(())
 }
@@ -1022,32 +1522,11 @@ fn conversions(c: &mut Checks) -> Result<(), u32> {
         )?;
         c.ok(back[..name.len()] == name[..], back[0].into())?;
         // The ANSI and OEM code pages are a number each, and both are
-        // valid to convert under; which number is the divergence the
-        // rows below carry, so neither is asserted here.
+        // valid to convert under; gala's ANSI page is UTF-8 (65001), a
+        // configuration Windows itself ships, so the number itself is
+        // not asserted here. What each page converts is `code_pages`.
         c.ok(GetACP() > 0, GetACP().into())?;
         c.ok(GetOEMCP() > 0, GetOEMCP().into())?;
-        // The three divergent calls, for the rows they leave: a high
-        // byte read under Latin-1 (and the bad bytes it cuts the run
-        // at), and a character past ASCII written under Latin-1.
-        MultiByteToWideChar(
-            LATIN1,
-            0,
-            bad.as_ptr(),
-            bad.len() as i32,
-            wide.as_mut_ptr(),
-            wide.len() as i32,
-        );
-        let euro = [0x20acu16];
-        WideCharToMultiByte(
-            LATIN1,
-            0,
-            euro.as_ptr(),
-            1,
-            back.as_mut_ptr(),
-            back.len() as i32,
-            core::ptr::null(),
-            core::ptr::null_mut(),
-        );
     }
     Ok(())
 }
@@ -1060,6 +1539,9 @@ fn run() -> Result<(), u32> {
     calendars(&mut c)?;
     code_page_info(&mut c)?;
     conversions(&mut c)?;
+    code_pages(&mut c)?;
+    ansi_surface(&mut c)?;
+    char_types(&mut c)?;
     ui_languages(&mut c)?;
     locales(&mut c)?;
     strings(&mut c)?;

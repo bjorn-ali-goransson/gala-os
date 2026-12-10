@@ -6171,14 +6171,115 @@ ntdll imports.
   block installed in the process parameters under a lock), the current
   and temporary directories, LoadLibrary(A/W/ExW)/GetProcAddress/
   FreeLibrary over the loader.
+- **Code pages** (`text.rs`, `codepages.rs`, `codepages/tables.rs`;
+  `kernel32_locale_test`): every conversion is done in the code page it is
+  given. The single-byte pages served are the nine Windows ANSI pages
+  (1250-1258), the OEM pages 437, 850, 852 and 866, Thai 874, US-ASCII
+  20127 and ISO 8859-1, -2 and -15 (28591, 28592, 28605), each a table of
+  the characters of bytes 0x80-0xff and the sorted reverse map of them;
+  bytes below 0x80 are themselves in every one of them, measured, and
+  20127 maps 0x80-0xff to U+0000-U+007F (it masks the high bit).
+  `tools/nls_codepages.py` writes those tables and the character classes
+  below from `tools/nls_codepages.json`, which its `--measure` mode
+  records by calling real Windows (CLEAN_ROOM "Allowed sources"; WORKFLOW
+  "Generated code"). CP_ACP (0) and CP_THREAD_ACP (3) resolve to the ANSI
+  code page and CP_OEMCP (1) to the OEM one; CP_MACCP (2) is left
+  unresolved, so it is refused and recorded rather than quietly answered
+  as the ANSI page.
+  - MultiByteToWideChar and WideCharToMultiByte keep Windows' measured
+    semantics: without MB_ERR_INVALID_CHARS the widening never fails and
+    never truncates -- a byte that is not UTF-8 costs exactly one U+FFFD
+    and the rest of the string still converts, and a single-byte page maps
+    all 256 of its bytes. How much an ill-formed UTF-8 sequence costs is
+    measured too (`utf8_into`): the lead byte takes the continuation bytes
+    after it that its own second-byte range allows, no more than it
+    announces, one U+FFFD for the lot, and the byte that ended the
+    sequence early is consumed rather than read again -- so `e0 80 80` is
+    two U+FFFD and not the three Unicode's own recommendation gives, which
+    is why `str::utf8_chunks` cannot stand in for it. A negative source
+    length counts and writes the NUL, a zero destination size is a size
+    query, a destination too small
+    keeps the units or bytes that fitted and answers 0 with
+    ERROR_INSUFFICIENT_BUFFER, a zero source length or a negative
+    destination size is ERROR_INVALID_PARAMETER, and the unit past the
+    written run is left untouched. The flags are the measured ones:
+    widening takes MB_PRECOMPOSED, MB_COMPOSITE (the canonical
+    decomposition: 1252's 0xe9 is U+0065 U+0301), MB_USEGLYPHCHARS and
+    MB_ERR_INVALID_CHARS, the first two together only for UTF-8, which
+    ignores them; narrowing takes WC_COMPOSITECHECK and
+    WC_NO_BEST_FIT_CHARS, the three composition modifiers (WC_SEPCHARS,
+    WC_DISCARDNS, WC_DEFAULTCHAR) only beside WC_COMPOSITECHECK, and
+    WC_ERR_INVALID_CHARS only for UTF-8, which refuses an unpaired
+    surrogate with it and writes U+FFFD's bytes without it; everything
+    else is ERROR_INVALID_FLAGS. Narrowing writes `lpDefaultChar` (or the
+    page's own '?') for a character the page does not hold and sets
+    `lpUsedDefaultChar`.
+  - **No best-fit tables** (ROADMAP OF): Windows narrows a character
+    outside the page's repertoire through a per-page best-fit table first
+    -- 452 characters map to a substitute in 1252 and 483 in 437,
+    measured, mostly an accented Latin letter to its base letter -- and
+    only then uses the default character. gala has none of those tables
+    and no rule stands in for them, because none works: narrowing to the
+    base of the canonical decomposition instead is right for most of 1252
+    and wrong for about 300 characters of every page (measured against
+    Windows, which best-fits U+00C0 to "A" in 1256 but not U+00C1). Such
+    a character becomes the default character with the ledger row
+    `kernel32.dll!WideCharToMultiByte(no best-fit table)`.
+  - GetCPInfo and GetCPInfoExW answer for the page asked about: one byte a
+    character and no lead bytes for a single-byte page, four for UTF-8,
+    '?' as the default character for both, U+003F as CPINFOEXW's
+    UnicodeDefaultChar (U+FFFD for UTF-8), and the page's own name. A page
+    gala has no table for is ERROR_INVALID_PARAMETER with the ledger row
+    `kernel32.dll!code page not served` (the page as detail): claiming
+    MaxCharSize 2 for a double-byte page the converters cannot convert
+    would only move the failure one call later. Windows refuses UTF-16
+    (1200, 1201) the same way, and an unknown number. IsValidCodePage says
+    yes to exactly what the converters serve, which is what keeps those
+    two answers one fact rather than two; CP_ACP, CP_OEMCP, CP_MACCP and
+    CP_THREAD_ACP are not page numbers and are FALSE there, as on Windows
+    (measured), and it records nothing, because asking whether a page
+    exists is not asking gala to do anything. The double-byte pages (932,
+    936, 949, 950) are therefore invalid here, which is a divergence taken
+    on purpose, and IsDBCSLeadByte and IsDBCSLeadByteEx are always FALSE
+    -- no page served has lead bytes -- with the row for a page that is
+    not served.
+  - **The ANSI code page is UTF-8** (65001), which Windows 11 itself
+    offers ("Use Unicode UTF-8 for worldwide language support"), and not a
+    stand-in for a page the converters cannot do. It is what every narrow
+    surface here speaks: `ansi_to_wide` and the `A` file functions
+    (`ansi.rs`), the A command line and environment block, the console's A
+    input and output, advapi32's A registry values, user32's CF_TEXT. The
+    invariant that ties them together is that an `A` function's bytes for
+    a wide value are WideCharToMultiByte(CP_ACP)'s bytes of it, which
+    `kernel32_locale_test` checks against gala and against Windows. The
+    locale's own pages are answered where the locale is asked rather than
+    the system (LOCALE_IDEFAULTANSICODEPAGE 1252, LOCALE_IDEFAULTCODEPAGE
+    437, en-US's). Moving GetACP to 1252 means moving that whole surface
+    with it (ROADMAP OF): GetACP alone at 1252 breaks the invariant in one
+    run, where GetEnvironmentVariableA of "café" gives five UTF-8 bytes
+    and WideCharToMultiByte(CP_ACP) makes four.
+  - **Character classes**: GetStringTypeW's CT_CTYPE2 (the Unicode
+    bidirectional class, as Windows numbers it: 1 LEFTTORIGHT ... 11
+    OTHERNEUTRAL, 0 for a character its tables do not place) and CT_CTYPE3
+    come from the same measurement, as runs over the whole Basic
+    Multilingual Plane (1150 and 1477 of them). Neither is derivable:
+    Windows' tables are a frozen Unicode version, and 2261 characters fall
+    in a different bidirectional class there than in today's data. Neither
+    depends on the locale (measured under five thread locales), which is
+    why GetStringTypeExW ignores its LCID; GetStringTypeA reads its bytes
+    in the ANSI code page and classes the units. CT_CTYPE1 stays derived
+    from Unicode properties (`locale.rs` `ctype1`), which matches Windows
+    for all 128 ASCII characters, measured.
 - **Locale** (`locale.rs`, `calendar.rs`): one locale, en-US (0x409), also
   for the defaults and LOCALE_INVARIANT; IsValidLocaleName accepts any
   well-formed `language[-Script][-REGION]` tag, as Windows 10 and later
   do (an unknown language names a custom locale: "xx-QQ" is valid on
   24H2), while LocaleNameToLCID knows en-US alone; linguistic order compares
   letters without case first, then puts lower case first; character
-  types from Unicode properties. The en-US localized Gregorian calendar
-  (calendar 1) for GetCalendarInfoEx/W and EnumCalendarInfoExEx (names,
+  types from Unicode properties for CT_CTYPE1 and from the measured
+  tables for CT_CTYPE2 and CT_CTYPE3 ("Code pages"). The en-US
+  localized Gregorian calendar (calendar 1) for GetCalendarInfoEx/W
+  and EnumCalendarInfoExEx (names,
   formats, eras, the two-digit year window 2049), the en-US time and
   date format lists (EnumTimeFormatsEx, EnumDateFormatsExEx),
   FindNLSStringEx (prefix, suffix, first and last occurrence, compared

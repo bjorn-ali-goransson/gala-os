@@ -3,10 +3,11 @@
 //! IsNormalizedString (Unicode normalization from the tables
 //! `tools/nls_tables.py` writes), number and currency formats (GetNumberFormat*, GetCurrencyFormat*), ResolveLocaleName and
 //! the ANSI CompareStringA, GetStringTypeA and GetStringTypeExA. gala has
-//! one locale, en-US (locale.rs); its ANSI code page is UTF-8.
+//! one locale, en-US (locale.rs); its ANSI code page is UTF-8 (text.rs),
+//! which is what the `A` functions here read their bytes as.
 
 use super::locale::{
-    GetLocaleInfoW, LANG_EN_US, compare_units, ctype1, is_en_us, known_lcid, put, units,
+    GetLocaleInfoW, LANG_EN_US, compare_units, is_en_us, known_lcid, put, string_type, units,
 };
 use super::*;
 
@@ -101,15 +102,12 @@ pub extern "system" fn GetStringTypeA(
     n: i32,
     out: *mut u16,
 ) -> Bool {
-    if s.is_null() || out.is_null() || !matches!(kind, 1 | 2 | 4) {
+    if s.is_null() || out.is_null() {
         return fail_with(ERROR_INVALID_PARAMETER, FALSE);
     }
     for (i, c) in utf16_of(ansi_bytes(s, n, true)).enumerate() {
-        let t = match kind {
-            1 => ctype1(c),
-            2 => 0,
-            _ if ctype1(c) & 0x100 != 0 => 0x8000, // C3_ALPHA
-            _ => 0,
+        let Some(t) = string_type(kind, c) else {
+            return fail_with(ERROR_INVALID_PARAMETER, FALSE);
         };
         // SAFETY: the caller's output, one type for each character.
         unsafe { *out.add(i) = t };
@@ -300,8 +298,9 @@ const T_COUNT: u32 = 28;
 const N_COUNT: u32 = V_COUNT * T_COUNT;
 const S_COUNT: u32 = L_COUNT * N_COUNT;
 
-/// A character's canonical combining class.
-fn ccc(c: u32) -> u8 {
+/// A character's canonical combining class (non-zero for a combining
+/// mark, which is what WC_COMPOSITECHECK composes, text.rs).
+pub(crate) fn ccc(c: u32) -> u8 {
     let Ok(c) = u16::try_from(c) else { return 0 };
     tables::CCC.binary_search_by_key(&c, |e| e.0).map_or(0, |i| tables::CCC[i].1)
 }
@@ -317,7 +316,7 @@ fn decomposition(c: u32, compat: bool) -> Option<&'static [u16]> {
 }
 
 /// The primary composite of `a` and `b`, if there is one.
-fn composite(a: u32, b: u32) -> Option<u32> {
+pub(crate) fn composite(a: u32, b: u32) -> Option<u32> {
     if (L_BASE..L_BASE + L_COUNT).contains(&a) && (V_BASE..V_BASE + V_COUNT).contains(&b) {
         return Some(S_BASE + ((a - L_BASE) * V_COUNT + (b - V_BASE)) * T_COUNT);
     }
@@ -472,7 +471,7 @@ impl Composer {
 /// Unicode's full decomposition of `c`, canonical or (with `compat`)
 /// compatibility, one character at a time; `c` itself where it has none.
 /// Hangul syllables are arithmetic rather than tabled (chapter 3.12).
-fn decompose(c: u32, compat: bool, mut emit: impl FnMut(u32)) {
+pub(crate) fn decompose(c: u32, compat: bool, mut emit: impl FnMut(u32)) {
     if let Some(units) = decomposition(c, compat) {
         for d in char::decode_utf16(units.iter().copied()) {
             emit(d.map_or_else(|e| u32::from(e.unpaired_surrogate()), u32::from));

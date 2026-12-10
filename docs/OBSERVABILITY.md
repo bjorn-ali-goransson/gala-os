@@ -251,6 +251,22 @@ write says that (`the stream does not start until 170 s after boot
 (events_from=) and the run ended first`) rather than blaming the mask
 it was given.
 
+`events_from=call:<service>` opens the stream at the first such system
+call instead of at a second of the clock, and logs `events: the stream
+starts at the first <service> (events_from=)` when it is armed and
+`events: the stream starts now (the first <service>, uptime_ms=)` when
+it opens. This is the form for a window over what a program does after
+some point of its own: how long a run takes to reach that point is the
+machine's business, so a clock placed window is a guess about the
+machine's speed, and a loaded one turns the margin into none
+(`import_window` pins exact call counts and opened its window inside
+the wrong batch on a CI runner that had to build QEMU from source). The
+name must match whole and the case is ignored; only the processes
+`events_pid=` and `events_match=` choose can open it. A run that never
+makes the call never opens the stream, and the same instruments say so
+(`the stream waits for a system call the run never made
+(events_from=call:)`).
+
 Writing an import slot is three steps -- the page is made writable, the
 slot written, the protection put back -- and a warning about one names
 which of the three failed, because they do not leave the same thing
@@ -1070,6 +1086,20 @@ took.
   record. Neither is a gap of gala's: the answer is Windows' own
   (NULL, ERROR_MOD_NOT_FOUND), and the line is there because nothing
   else says which module a program wanted.
+  Code pages (kernel32's `codepages.rs`), "other":
+  `kernel32.dll!code page not served` with the code page as detail, for a
+  conversion, GetCPInfo, GetCPInfoExW or IsDBCSLeadByteEx asked about a
+  page gala has no table for (ARCHITECTURE "Code pages"); and
+  `kernel32.dll!WideCharToMultiByte(no best-fit table)` with the character
+  as detail, for a narrowing that wrote the default character where
+  Windows' per-page best-fit table would have found a substitute. Both are
+  capped: the ledger folds rows by name *and* detail, so a program
+  narrowing a whole alphabet the page does not hold would otherwise spend
+  the ledger's entries on one row a character -- the first sixteen reports
+  of each carry their detail and the rest fold into one row with detail 0,
+  which still counts them. IsValidCodePage records nothing: FALSE is
+  Windows' answer too for what is not a page number, and the row belongs
+  to the call that wanted the page.
   Activation contexts (kernel32's `actctx.rs`), "other": every manifest
   CreateActCtxW refuses, `kernel32.dll!CreateActCtxW: <reason>` (`root is
   not asm.v1 <assembly>`, `unknown element in <file>`, `<file> hash is
@@ -1353,7 +1383,14 @@ a new line, since QEMU's end can cut the guest's last one off):
    backtrace (`statedump: cpu N ...`, symbolized in the failed log;
    `user 32-bit` for a CPU interrupted in a WOW64 thread's 32-bit code), the
    thread each CPU runs, whether the scheduler, heap, frame and console
-   locks are free (a lock held for the whole dump is the deadlock), heap
+   locks are free and, where one is not, which CPU holds it: `held by
+   cpu N, which this NMI interrupted` means the NMI landed inside that
+   CPU's own critical section, so nothing can release the lock before
+   the dump returns and that structure cannot be read this time (an
+   idle CPU in the scheduler's lock, scanning for work, is the common
+   way in); `HELD` means another CPU held it for the whole dump, which
+   is the deadlock. Only the second is a fault, and the dump does not
+   wait out its budget on the first, which cannot come free. Heap
    and frame figures, the flight recorder.
 2. From the boot thread (may take locks): first whether every CPU took
    timer interrupts since part 1 (20 ms at least; `statedump: every CPU
