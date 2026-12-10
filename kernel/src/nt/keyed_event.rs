@@ -123,7 +123,13 @@ pub fn meet(
         wake
     };
     let objects = [wake];
-    let status = wait::wait_for_alertable(&objects, false, timeout, alertable);
+    let status = wait::wait_for_alertable(
+        &objects,
+        false,
+        timeout,
+        alertable,
+        wait::WaitReason::WrKeyedEvent,
+    );
     if status == NtStatus::SUCCESS {
         return status;
     }

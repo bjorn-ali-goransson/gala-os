@@ -73,6 +73,15 @@ mod unimplemented;
 ///   these empty: its registration list is reported from the TEB32.
 /// - `ended`: why the walk stopped, which tells the stack's end from a
 ///   chain that derailed.
+/// - `vectored`, `continued`: vectored exception handlers asked before
+///   the frames, and vectored continue handlers asked after them. Each
+///   was asked and none took it -- one that had would have continued
+///   execution, and there would be no report -- so what the counts add
+///   is that nothing registering any is a different thing from all of
+///   them declining, and the frames look the same either way.
+/// - `filter`: whether a top-level filter is registered. It is asked
+///   after the report is written, so this says there is one, not what
+///   it did.
 ///
 /// A raise nothing handles is what Office's shared code ends a process
 /// with (0xe0000002, ROADMAP OF), where which of the three it is decides
@@ -94,6 +103,12 @@ pub struct Walk {
     pub asked: u32,
     /// Why the search stopped: `END_*`.
     pub ended: u32,
+    /// Vectored exception handlers asked, before the frames.
+    pub vectored: u32,
+    /// Vectored continue handlers asked, after them.
+    pub continued: u32,
+    /// 1: a top-level filter is registered (asked after the report).
+    pub filter: u32,
 }
 
 /// Frames of the walk kept in the record (the rest are counted only).
@@ -294,6 +309,8 @@ syscall_stubs! {
     NtProtectVirtualMemory = 0x50, fn(
         process: isize, base: *mut usize, size: *mut usize, protect: u32, old: *mut u32
     );
+    // gala's number, unverified.
+    NtFlushInstructionCache = 0x7f2e, fn(process: isize, base: usize, size: usize);
     // Mutants and semaphores. 0x0a and 0x20 are long-stable on x64; the
     // others vary by build: gala's choices (kernel/src/nt/syscalls.rs).
     NtReleaseSemaphore = 0x0a, fn(h: usize, count: i32, previous: *mut i32);
@@ -454,6 +471,10 @@ syscall_stubs! {
     GalaWindowResize = 0x7f55, fn(id: u32, edges: u32);
     // UIPI's message filters (ChangeWindowMessageFilter(Ex)).
     GalaWindowFilter = 0x7f6a, fn(hwnd: u64, message: u32, action: u32, ext_status: *mut u32);
+    // Input idleness (WaitForInputIdle): reported by a message wait,
+    // waited for through a process handle.
+    GalaWindowIdle = 0x7f6b, fn();
+    GalaWindowWaitIdle = 0x7f6c, fn(process: usize, ms: u32);
     // WinEvents across processes (SetWinEventHook, NotifyWinEvent).
     GalaWinEventHook = 0x7f70, fn(min: u32, max: u32, pid: u32, tid: u32, flags: u32, id: *mut u32);
     GalaWinEventUnhook = 0x7f71, fn(id: u32);
@@ -720,8 +741,24 @@ fn export_at_depth(base: usize, name: &[u8], ordinal: u32, depth: u32) -> Option
     } else {
         let names = base + rd32(dir + 32) as usize;
         let ordinals = base + rd32(dir + 36) as usize;
-        let i = (0..rd32(dir + 24) as usize)
-            .find(|&i| c_str(base + rd32(names + 4 * i) as usize) == name)?;
+        // The name pointer table is in lexical order, "to allow binary
+        // searches" (the PE format's documentation; Wine's loader searches
+        // it so too): a walk of every name was most of the time of
+        // binding a large DLL's imports (kernel32's 870 names per
+        // imported function), and of an x64 process's start on ARM64.
+        let mut lo = 0;
+        let mut hi = rd32(dir + 24) as usize;
+        let i = loop {
+            if lo >= hi {
+                return None;
+            }
+            let mid = lo + (hi - lo) / 2;
+            match c_str(base + rd32(names + 4 * mid) as usize).cmp(name) {
+                core::cmp::Ordering::Equal => break mid,
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
+            }
+        };
         // SAFETY: inside the export directory.
         usize::from(unsafe { ((ordinals + 2 * i) as *const u16).read_unaligned() })
     };
@@ -1948,6 +1985,7 @@ fn bind_imports(base: usize, slot: Option<usize>) -> Result<(), u32> {
                         name,
                         ordinal,
                         Some(&who[..who_len]),
+                        MISSING_IMPORT,
                     );
                     missing.get_or_insert(if name.is_empty() {
                         STATUS_ORDINAL_NOT_FOUND
@@ -1977,7 +2015,24 @@ fn bind_imports(base: usize, slot: Option<usize>) -> Result<(), u32> {
 /// it is an import that did not bind, which ends the load and is named
 /// with the module whose import it is; without, a program's own lookup at
 /// run time, which the program is told about and lives with.
-fn report_missing_export(dll: &[u8], name: &[u8], ordinal: u32, importer: Option<&[u8]>) {
+/// The ledger kinds the loader reports under (`ledger::user_what`):
+/// a name the DLL does not have and the program lives without, one the
+/// loader could not bind (which ends the load), and one the DLL exports
+/// and gala has not implemented, whose address is refused.
+const MISSING_EXPORT: u32 = 1;
+const MISSING_IMPORT: u32 = 8;
+const STUB_REFUSED: u32 = 11;
+
+/// Counts a gap in `dll`'s exports in the missing-features ledger under
+/// `what`, as `dll!name` (or `dll!#ordinal`), naming the module whose
+/// import it is when it is an import.
+fn report_missing_export(
+    dll: &[u8],
+    name: &[u8],
+    ordinal: u32,
+    importer: Option<&[u8]>,
+    what: u32,
+) {
     let mut text = [0u8; 128];
     let mut n = import_name(dll, name, ordinal, &mut text);
     if let Some(importer) = importer {
@@ -1990,7 +2045,6 @@ fn report_missing_export(dll: &[u8], name: &[u8], ordinal: u32, importer: Option
             }
         }
     }
-    let what = if importer.is_some() { 8 } else { 1 };
     GalaRecordMissing(text.as_ptr(), n, what, u64::from(ordinal));
 }
 
@@ -2411,13 +2465,28 @@ unsafe extern "system" fn ldr_get_procedure_address(
             _ => export(module, name, 0).ok_or(STATUS_ENTRYPOINT_NOT_FOUND),
         }
     };
+    // An export whose body is a `.gstub` stub is refused like an absent
+    // one, so that a program probing for an optional function takes its
+    // fallback (`gala_stubs`). It is not the same gap, though, and the
+    // ledger must not spell it the same: the name is in the export table
+    // and only its body is unwritten, which is the difference between
+    // implementing a function and adding an export. A program that binds
+    // such a name by delay load does not probe at all -- it ends on
+    // 0xc06d007f -- and then the row is the whole explanation.
+    let mut stub = false;
     let found = found.and_then(|target| {
         let missing =
             if name.is_null() { STATUS_ORDINAL_NOT_FOUND } else { STATUS_ENTRYPOINT_NOT_FOUND };
-        if is_unimplemented_stub(target) { Err(missing) } else { Ok(target) }
+        if is_unimplemented_stub(target) {
+            stub = true;
+            Err(missing)
+        } else {
+            Ok(target)
+        }
     });
     // Programs probe for optional functions this way: every miss goes to
-    // the missing-features ledger (`dll!name`).
+    // the missing-features ledger (`dll!name`), under the kind that says
+    // which miss it was.
     if found.is_err() {
         let mut dll = [0u8; MAX_NAME];
         let len = with_modules(|m| {
@@ -2432,7 +2501,13 @@ unsafe extern "system" fn ldr_get_procedure_address(
             // SAFETY: the caller passes a valid ANSI_STRING.
             unsafe { core::slice::from_raw_parts((*name).buffer, usize::from((*name).length)) }
         };
-        report_missing_export(&dll[..len], wanted, ordinal, None);
+        report_missing_export(
+            &dll[..len],
+            wanted,
+            ordinal,
+            None,
+            if stub { STUB_REFUSED } else { MISSING_EXPORT },
+        );
     }
     match found {
         Ok(target) => {
@@ -3014,12 +3089,20 @@ pub extern "system" fn RtlRemoveVectoredContinueHandler(cookie: *mut core::ffi::
 }
 
 /// Calls the handlers of one table in order; whether one of them returned
-/// EXCEPTION_CONTINUE_EXECUTION. The exception dispatchers'.
-fn call_handlers(table: &[(usize, usize)], pointers: &mut ExceptionPointers) -> bool {
+/// EXCEPTION_CONTINUE_EXECUTION. The exception dispatchers'. `asked`
+/// counts the handlers it reached, which the crash report needs to tell
+/// a table nothing registered from one whose handlers all declined
+/// (`Walk`).
+fn call_handlers(
+    table: &[(usize, usize)],
+    pointers: &mut ExceptionPointers,
+    asked: &mut u32,
+) -> bool {
     for &(cookie, raw) in table {
         if cookie == 0 {
             break;
         }
+        *asked += 1;
         // SAFETY: handlers were registered as `VectoredHandler`s.
         let handler: VectoredHandler = unsafe { core::mem::transmute(raw) };
         if handler(pointers) == EXCEPTION_CONTINUE_EXECUTION {

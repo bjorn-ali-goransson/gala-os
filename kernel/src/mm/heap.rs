@@ -423,7 +423,7 @@ fn unmap_run(base: u64, pages: usize) {
     }
 }
 
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 mod global {
     use core::alloc::{GlobalAlloc, Layout};
 
@@ -534,26 +534,36 @@ mod global {
     pub fn try_stats() -> Option<HeapStats> {
         HEAP.0.try_lock_untracked().map(|h| h.stats())
     }
+
+    /// The CPU holding the heap's lock, for a dump that could not take it.
+    pub fn lock_owner() -> Option<u32> {
+        HEAP.0.owner_cpu()
+    }
 }
 
-#[cfg(not(any(test, feature = "hosted")))]
-pub use global::{self_check, stats, try_stats};
+#[cfg(not(any(test, host_std)))]
+pub use global::{lock_owner, self_check, stats, try_stats};
 
 /// Host builds use std's allocator; there are no kernel heap statistics.
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn stats() -> HeapStats {
     HeapStats::default()
 }
 
 /// Host builds use std's allocator; there is no kernel heap to check, and
 /// a caller is told so rather than given an answer about another heap.
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn self_check() -> Option<SelfCheck> {
     None
 }
 
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn try_stats() -> Option<HeapStats> {
+    None
+}
+
+#[cfg(any(test, host_std))]
+pub fn lock_owner() -> Option<u32> {
     None
 }
 

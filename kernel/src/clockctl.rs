@@ -28,7 +28,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 /// Whether clock control exists in this build (see the module comment).
-pub const COMPILED_IN: bool = cfg!(any(debug_assertions, feature = "hosted", test));
+pub const COMPILED_IN: bool = cfg!(any(debug_assertions, host_std, test));
 
 /// Virtual nanoseconds per raw nanosecond: `num / den`; 0 is frozen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

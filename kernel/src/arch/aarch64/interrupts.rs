@@ -13,11 +13,11 @@ const EC_ILLEGAL_STATE: u64 = 0x0e;
 /// An MSR, MRS or system instruction EL0 may not use (a register the
 /// kernel keeps from it): an illegal instruction, as an undefined one.
 const EC_SYSREG: u64 = 0x18;
-const EC_INSTRUCTION_ABORT_LOWER: u64 = 0x20;
-const EC_DATA_ABORT_LOWER: u64 = 0x24;
+pub(super) const EC_INSTRUCTION_ABORT_LOWER: u64 = 0x20;
+pub(super) const EC_DATA_ABORT_LOWER: u64 = 0x24;
 const EC_INSTRUCTION_ABORT_SAME: u64 = 0x21;
 const EC_DATA_ABORT_SAME: u64 = 0x25;
-const EC_SVC64: u64 = 0x15;
+pub(super) const EC_SVC64: u64 = 0x15;
 const EC_BRK: u64 = 0x3c;
 /// ESR_EL1.ISS's WnR bit for data aborts.
 const ISS_WNR: u64 = 1 << 6;
@@ -217,7 +217,12 @@ pub fn init() {
 /// "on" before the `eret`.
 pub(super) extern "C" fn irq(frame: &mut TrapFrame) {
     if super::gic::dispatch(frame) == super::gic::Taken::Irq {
-        if frame.from_user_mode() {
+        // In the x64 JIT's translated code the registers are mid-block,
+        // not the thread's: the chain is told to end at its next block,
+        // and the hook runs there (`jit::interrupted`, `jit::run`).
+        if super::jit::is_call_frame(frame) {
+            super::jit::interrupted(frame);
+        } else if frame.from_user_mode() {
             user_return(frame);
         }
         super::cpu::irq_exit();
@@ -228,7 +233,12 @@ pub(super) extern "C" fn irq(frame: &mut TrapFrame) {
 /// interrupts on), else the user-exception handler (an abort's faulting
 /// address from FAR; interrupts off by priority, NMIs let through), then
 /// the user-return hook; back to EL0 with PSTATE.I set and the mask "on".
-pub(super) extern "C" fn lower_sync(frame: &mut TrapFrame) {
+/// Non-zero (nothing done, interrupts still off) for an exit of the x64
+/// JIT's translated code, which the vectors return to its `jit::call`.
+pub(super) extern "C" fn lower_sync(frame: &mut TrapFrame) -> u64 {
+    if super::jit::is_call_frame(frame) {
+        return 1;
+    }
     if u64::from(frame.vector()) == EC_SVC64 {
         super::syscall::from_svc(frame);
     } else {
@@ -253,6 +263,7 @@ pub(super) extern "C" fn lower_sync(frame: &mut TrapFrame) {
         user_return(frame);
     }
     super::cpu::irq_exit();
+    0
 }
 
 /// Runs the user-return hook on a frame from EL0 and leaves it as user

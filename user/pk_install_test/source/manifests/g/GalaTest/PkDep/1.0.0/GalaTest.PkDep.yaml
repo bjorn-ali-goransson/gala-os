@@ -13,7 +13,7 @@ Installers:
   - RelativeFilePath: pkdep-1.0.0\pkdep.exe
     PortableCommandAlias: pkdep
   InstallerUrl: https://packages.gala.invalid/pkdep-1.0.0.zip
-  InstallerSha256: 8E60F5A4D8035C43143AEFAC8117ECB34E7816DB2B9F1CE5A2261E938B2FF079
+  InstallerSha256: A668679E4AFD81CE3755DA69CD560BB5F85804BEB80E4A58652FD34721A1B3EF
   Dependencies:
     PackageDependencies:
     - PackageIdentifier: GalaTest.PkLib

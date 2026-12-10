@@ -64,11 +64,16 @@ The ordering rules in force (set by the owner):
 
 ## Current focus
 
+**In flight (the owner): item WA, gala in a web browser, then item XT.**
+WA's milestones in order, published on gala-os.com when programs run;
+then XT goes on from WA's interpreter to the ARM64 JIT.
+
 **Next (the owner): a laptop that runs gala and takes every release by
 itself.** In order:
 1. **The desktop on ARM** (item AR, "Next" 0): the downloadable
-   aarch64 image boots to a desktop that keyboard and mouse can use,
-   GTK programs on aarch64, `arm_lx_wl_popup`'s hang.
+   aarch64 image boots to a desktop that keyboard and mouse can use
+   (done), GTK programs on aarch64 (done), `arm_lx_wl_popup`'s hang
+   (done: AR "Next" 1).
 2. **The installer** (item IN): gala installed from its USB image onto
    a machine's disk, which then boots by itself.
 3. **Live update working end to end** (items R8 and R9, on item HW's
@@ -185,6 +190,7 @@ has a section under "Open items".
 | LN | Lints before every commit | in progress | `cargo xtask lint` from a committed pre-commit hook: architecture code, check-then-sleep, split atomic operations, hard-coded answers |
 | PT | Portability seams for a second architecture | in progress | the kernel's seam done (`arch`'s interface, the per-architecture ABIs `nt::abi`/`lx::machine`, an aarch64 stub CI checks); gala's DLLs built for ARM64 in CI (stubs where the port is needed); ntrt and the test programs with AR; the ARM64 port itself is in "Later" |
 | HS | Hygiene sweeps | parked | first sweep and its four leftovers done; no further sweeps until gala runs live (the owner) |
+| PS | Performance sweeps | later | wanted, not scheduled (the owner); reads of existing code for one class of performance defect at a time, each finding measured before it is fixed; beside item 12's profile against Windows |
 
 ### NT core services (done, by test)
 
@@ -213,22 +219,24 @@ has a section under "Open items".
 | N1 | Networking: virtio-net, TCP/IP, AFD, ws2_32, UDP | done | `net_echo`, `winsock_test` (also many listeners, a full backlog), `winsock_async_test`, `go_http`, `udp_test`, `udp_echo`; UDP limits, listeners and the socket limit in ARCHITECTURE "Networking" |
 | N2 | Nginx (x64 build, master/worker, zlib, PCRE2, OpenSSL) | done | `nginx`, `nginx_master`, `nginx_tls`; WORKFLOW "Nginx" |
 | N3 | IPv6 sockets: loopback ::1, IPV6_V6ONLY and dual stack, the card's addresses | parked (steps 1 and 2 done: `ipv6_test`: ::1, IPv4-mapped addresses and dual stack, IPV6_V6ONLY, ports per family, AF_UNSPEC localhost; step 3, the card's addresses and AAAA queries, out of scope for now: ARCHITECTURE "Plan: IPv6") | ARCHITECTURE "Plan: IPv6"; Chromium probes AF_INET6 (BR) |
+| N4 | TCP buffers that grow: receive window auto-tuning | later | wanted, not scheduled (the owner); a socket's buffers are fixed at 64 KiB each way when it is made, which caps one download at 64 KiB per round trip (about 1.3 MB/s at 50 ms) where Windows grows the window; measure first |
 | H1-H10 | Toward self-hosting: pipes, busybox, scripts, TinyCC (and itself), make, Lua, build speed, SQLite, file locks | done | `busybox*`, `tcc`, `tcc_self`, `tcc_make`, `lua`, `sqlite`; PERF.md |
 | H11 | busybox httpd and wget over loopback | in progress | Linux busybox done (`lx_httpd`); busybox-w32 and the Winsock client open |
-| WOW | 32-bit x86 programs (WOW64) | done (follow-ups listed) | stages 1-2 done: `wow64_test`, `wow64_thread_test`, `wow64_crash`, `win32_misc_test`'s WOW64 answers; stage 3's 32-bit ntdll, exceptions, APCs, redirection and environment: `wow64_import_test`, `wow64_seh_test`, `wow64_seh_crash`, `wow64_fs_test`; the 32-bit kernel32: `wow64_k32_test`, `wow64_c_test`; the 32-bit msvcrt: `wow64_crt_test`; the 32-bit advapi32 and the registry's 32-bit view: `wow64_adv_test`; the 32-bit crypt32 and ncrypt: `wow64_cert_test`; msi: `wow64_msi_test`; stage 4's 32-bit user32 and gdi32: `wow64_gui_test`; an x86 Inno Setup installer: `wow64_inno`, under `gala install`: `pk_install_inno32`; ARCHITECTURE "Plan: WOW64" |
+| WOW | 32-bit x86 programs (WOW64) | done (follow-ups listed) | stages 1-2 done: `wow64_test`, `wow64_thread_test`, `wow64_crash`, `win32_misc_test`'s WOW64 answers; stage 3's 32-bit ntdll, exceptions, APCs, redirection and environment: `wow64_import_test`, `wow64_seh_test`, `wow64_seh_crash`, `wow64_fs_test`; the 32-bit kernel32: `wow64_k32_test`, `wow64_c_test`; the 32-bit msvcrt: `wow64_crt_test`; the 32-bit advapi32 and the registry's 32-bit view: `wow64_adv_test`; the 32-bit crypt32 and ncrypt: `wow64_cert_test`; msi: `wow64_msi_test`; stage 4's 32-bit user32 and gdi32: `wow64_gui_test`; an x86 Inno Setup installer: `wow64_inno`, under `gala install`: `pk_install_inno32`; ARCHITECTURE "Plan: WOW64". Follow-up: import tracing (`imports=`) is unavailable to a 32-bit process, because `GalaImports` (0x7f2c) has no WOW64 descriptor -- its operations pass 64-bit-shaped buffers, so it needs a conversion of its own and not a row of argument kinds; the process is told STATUS_NOT_IMPLEMENTED, lives with it, and leaves `wow64.dll!service 0x7f2c` in the ledger to say so (OBSERVABILITY "Import tracing") |
 | P1 | Unmodified prebuilt programs | in progress | Caddy, JDK, .NET, PowerShell, Elasticsearch, LocalDB, OpenSSH, PostgreSQL, MinGit, FileZilla Server, Python (pip, venv, asyncio, multiprocessing, numpy) done; Git Bash parked |
 | SEC | Security model: tokens, descriptors, access checks, logons, integrity, UIPI | done | SECURITY "Status": phases S1-S6 (leftovers listed there) |
 | UAC | User Account Control: the consent prompt | planned | an administrator account (the boot user or a second one) logs on with a filtered token linked to its full one (TokenLinkedToken, elevation types 2/3); `runas`, `requireAdministrator` manifests and COM elevation (`Elevation:Administrator!new:`) go to an AppInfo-like service that shows a consent prompt (or a credential prompt for a standard user) on a secure desktop the user's programs cannot reach (with SH step 3's trusted process) and creates the process with the full token; CreateProcess's ERROR_ELEVATION_REQUIRED; UAC virtualization of Program Files and HKLM for legacy programs; a scenario that drives the prompt through input and screen checks. Today an elevated caller's `runas` runs without a prompt and everyone else's is declined as a cancelled prompt (SECURITY "Elevation") |
-| D1-D4 | Disk: virtio-blk, C: kept (`persist`), the registry kept, files' contents in the disk's data area (a disk-backed C:: free space is the disk's, files larger than memory), written back lazily as Windows' cache manager does (FlushFileBuffers, write-through and unbuffered handles at once; a dirty limit throttling writers) | done | `disk_test`, `persist_test`, `volume_test`, `sqllocaldb_persist`, `writeback_test`, `writeback_crash`, `writeback_lazy`; ARCHITECTURE "Disk", "A disk-backed C:" |
+| D1-D4 | Disk: virtio-blk, a C: kept on disk, written back lazily | done | virtio-blk, C: kept (`persist`), the registry kept, files' contents in the disk's data area (a disk-backed C:: free space is the disk's, files larger than memory), written back lazily as Windows' cache manager does (FlushFileBuffers, write-through and unbuffered handles at once; a dirty limit throttling writers); `disk_test`, `persist_test`, `volume_test`, `sqllocaldb_persist`, `writeback_test`, `writeback_crash`, `writeback_lazy`; ARCHITECTURE "Disk", "A disk-backed C:" |
 | TLS | Schannel and the HTTP stacks on it | in progress | Schannel, winhttp and wininet (synchronous, one engine, redirects), curl and Git's https remotes (curl's `--cacert` too), `gala install`'s downloads with a public CA bundle, crypt32's chain engine (Schannel's trust decision), ECDSA server keys, session resumption, client certificates, revocation from CRLs (offline) done; fetching CRLs next |
 | AG | API gaps in the shell and runtime DLLs | in progress | 13 groups done; filler |
 | WD | Windows divergences: the test programs on real Windows | in progress | triage in `user/windows/` (build 26200); the first fixes done; probes to come back |
-| LX | Linux personality | in progress | seams 2, 3, 6 and milestone 1 done, seam 4's Linux side (links, case-sensitive directories, modes kept); static busybox runs (milestone 2), TCP sockets, threads, futex, epoll; file mappings, glibc's dynamic programs (LD step 1); seam 5's first core object, AF_UNIX sockets, and memfd (LD step 2) |
+| LX | Linux personality | in progress | seams 2, 3, 6 and milestone 1 done, seam 4's Linux side (links, case-sensitive directories, modes kept); static busybox runs (milestone 2), TCP sockets, threads, futex, epoll; file mappings, glibc's dynamic programs (LD step 1); seam 5's first core object, AF_UNIX sockets, and memfd (LD step 2)  The aarch64 busybox pin is a **stopgap**: Alpine's main repository serves only the revision current for the release and deletes the one before it, so `busybox-static-1.37.0-r31` became a 404 and every branch's boot shards failed at the fetch at once -- thirteen Linux-personality and WSL scenarios across five of the six shards, none of them a scenario that ran and failed. It is bumped to r32, and it will rot again at the next rebuild: Alpine has no archive host to pin against (`archive.alpinelinux.org` does not resolve), which is why the glibc pin can name Ubuntu's pool and this one cannot. The replacement is a source that does not move -- a static aarch64 busybox we build, or a mirror we keep. |
 | CT | Linux containers: Podman and Docker on Linux, reached from Windows | in progress | the WSL facade's core (`wsl`, `wsl_terminal`); next the Linux side first: rootless Podman, then cgroups, networking, rootful Podman and Docker Engine, nesting, then Kubernetes (k3s, kind); then Docker's Windows CLI over a relayed `\\.\pipe\docker_engine` and Podman for Windows; Docker Desktop in "Later" |
 | LD | Desktop Linux applications | in progress | step 1: dynamically linked glibc programs run through ld.so (`lx_dyn`); step 2: memfd and AF_UNIX sockets with SCM_RIGHTS (`lx_memfd`, `lx_unix`), the Wayland wire format (`wl_abi`) and the first in-kernel Wayland server (wl_compositor, wl_shm, xdg_wm_base, wl_output; toplevels as desktop windows: `lx_wl`), wl_seat input and window control (`lx_wl_input`), weston-simple-shm (`lx_simple_shm`), popups (`lx_wl_popup`); step 3: the first GTK program, its window drawn and clicked (`lx_gtk`, GTK 3 on a Linux root of Ubuntu's packages); step 5: X11 programs through rootless Xwayland, gala its window manager, xterm on a pty (`lx_xterm`), GTK under X11 (`lx_gtk_x11`); step 6's first part: a distribution's desktop in one window (`lx_xdesktop`); step 7: Linux distributions in the start menu (`linux_menu`); step 9: GIMP 3.2 in batch mode, its saved file Ubuntu 26.04's byte for byte (`lx_gimp_batch`; System V shared memory: `lx_shm`; sysinfo: `lx_sysinfo`), and on the desktop: its window, in.png opened, Colors > Invert and File > Export, the exported file Ubuntu 26.04's byte for byte (`lx_gimp`); next: all of GIMP's plug-ins |
-| AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 156 x64 scenarios run on it as ARM64 twins; state dumps at a timeout; Linux programs run on aarch64 too (40 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; next (the owner) the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`) and GTK runs (`arm_lx_gtk`); the popup hang left |
+| AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 186 x64 scenarios run on it as ARM64 twins, 18 more as x64 code in the interpreter (`arm_x64_*`, XT); state dumps at a timeout; Linux programs run on aarch64 too (50 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: a real ARM64 machine |
 | VM | Virtual machines on gala | later | wanted, not scheduled (the owner); step 1: QEMU's emulation (TCG) as an ordinary program, a small Linux guest booted inside gala; step 2: gala as the hypervisor (VT-x/AMD-V, ARM's EL2) behind Linux's `/dev/kvm`, then the Windows Hypervisor Platform (`WinHvPlatform.dll`) |
-| XT | 64-bit Windows programs on ARM64 | planned | dynamic binary translation of x64 code, then 32-bit x86 (WOW64 on ARM; Office's x86 installer); after AR |
+| WA | gala in a web browser: a WebAssembly backend | in progress | milestones 1 and 3 done (the NT layer and desktop built for WebAssembly, in Node and a browser page; gala's test programs in Node in CI); 2 and 4 under way (the x86-64 interpreter; GUI programs on the canvas, started from the desktop); 5 done on its branch: the page at gala-os.com/try/, live once merged and its bundle published |
+| XT | 64-bit Windows programs on ARM64 | in progress | x64 programs run on the aarch64 kernel, translated by the x64 JIT or in the interpreter (`arm_x64_*` twins); 32-bit x86 programs run there through WOW64, their code translated by the JIT's 32-bit front end, x87 in the interpreter's 32-bit mode (`arm_wow64_*` twins, `arm_x87_test`); next: x87 on NEON, the installers (Office's x86 installer) |
 | AN | Android applications | planned | binder, ART, SwiftShader graphics; x86_64 images first |
 
 ### Desktop, sessions and remote access
@@ -250,12 +258,12 @@ has a section under "Open items".
 | RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b, the RDP server, next |
 | GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done); G3 parked |
 | SND | Sound | later | nothing yet; virtio-sound with a WAV-file check first, then WASAPI; not urgent |
-| USB | USB: xHCI, keyboards, mice and storage | later | nothing yet; device interrupts first, then xHCI on `qemu-xhci`, HID, storage; HID is what a laptop with no PS/2 devices needs to be touched at all |
+| USB | USB: xHCI, keyboards, mice and storage | in progress | xHCI and HID keyboards and mice done (polled, root ports at boot: `usb_input`), a CDC-ECM/NCM Ethernet adapter (`usb_net`); next device interrupts, hubs and hot plug, the tablet, storage |
 | IN | The installer: gala onto a machine's disk | in progress (steps 1-4's command: `gala setup` installs, the disk boots: `install_to_disk`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
-| HW | A real laptop: gala on hardware, waiting for updates | planned | the target of IN and R8/R9 (the owner): AHCI and NVMe disks, USB input (item USB), a network (a wired USB adapter, then item WF), the firmware's framebuffer, power; the owner's laptop is the first machine |
+| HW | A real laptop: gala on hardware, waiting for updates | in progress | the target of IN and R8/R9 (the owner): AHCI and NVMe disks (drivers done in QEMU, step 1), USB keyboards and mice (done in QEMU, item USB), a network (a wired USB adapter, then item WF), the firmware's framebuffer, power; the owner's laptop is the first machine |
 | WF | Wi-Fi: a dynamic interface, 802.11 and the Windows APIs | later | nothing yet; four layers (DHCP and address changes, the Windows wireless APIs, 802.11 and a WPA2/WPA3 supplicant, the card's driver through DR); a wired USB adapter is the cheap way to a network on real hardware |
 | BR | A web browser: stock Edge | in progress | stage 1 done: chromium_version, chromium_dump (a page's script runs), chromium_https (a page from the guest's nginx over TLS) and chromium_host (a page from the host network) pass in the gate; stage 2 (a window) under way: chromium_window |
-| OF | Microsoft 365 apps and the new Outlook | in progress | the gap analysis done; the Click-to-Run install completes (`office_install_local`); the AppV shim's virtual environment comes up and WINWORD loads Word, Office's shared code and its resources and puts an untitled window on the screen; with DXVK beside WINWORD.EXE it creates a feature level 11_0 Direct3D 11 device on lavapipe and no longer raises; Direct2D 1.1 and 1.2 are there (ID2D1Factory1 and ID2D1Factory2, their devices, device contexts, geometry realizations and target bitmaps over DXGI surfaces: `d2d1_device_test`), and so is the 1.0 path Word actually takes: a feature level 10.1 device of gala's own `d3d10_1.dll` over that Direct3D 11, its textures and Direct2D render targets over them, each of those targets a device context whose own device Word takes to make a context of its own (`d3d10_1_test`), every call of which Word gets S_OK from, and so are the steps it stopped on next: Direct2D's drawing state blocks, DirectWrite's text-rendering parameters, a target bitmap over Word's own surface and the meshes it draws tessellated shapes with, so the whole Direct2D and DirectWrite path Word walks is answered and its ledger ends on a solid-colour brush over that target, every call of the path S_OK (`d2d1_test`, `dwrite_test`, `d2d1_device_test`); the display is answered as far as Word and DXVK ask for it (EnumDisplayDevicesW's monitor level, a Plug and Play device tree setupapi reads out of the registry, and the panel's EDID the kernel writes into the monitor's device key at boot, which is what DXVK's `getMonitorEdid` wanted: `display_test`); the system metrics a program lays its windows out from are measured on Windows and answered, 73 indices having answered a silent 0 before, sixteen of them among the 34 Word reads (SM_MOUSEPRESENT, both scroll bars, all four frames, the double-click slop, the menu buttons and the window edge), and every index a program asks for leaving a reached row now (`metrics_test`); the device caps a program lays text out from are measured on Windows and answered, sixteen indices having answered a silent 0 before (TEXTCAPS, the curve, line and polygon caps and the pixel's aspect among them), one of them among the ten Word reads (RASTERCAPS, 10889 where Windows answers 32409), and every index a program asks for leaving a reached row now (`caps_test`); the settings a program asks the desktop for are measured on Windows and answered, nine of the answers having been values no Windows gives (every animation and fade off, UI effects off and client-area animation off, where a Windows desktop answers TRUE for all nine), two of them the first two settings Word reads, the non-client metrics now read from the system metrics so two copies of a desktop's sizes cannot drift (a caption button was 32 wide against the metric's 46), and every action a program is answered leaving a reached row now (`spi_test`); Word shows its untitled window and still ends on "Word was unable to start. (13)" with status 0 after 32.3 s and no document drawn, the decision its own, in wwlib, by a stack capture over MessageBoxW (`office_word`); the hardware graphics path is ruled out from Office's own side, with `DisableHardwareAcceleration` seeded Word raising the same box with the same (13), and the silent seconds before it are Word walking its own address space and not a wait; the multisample answer Word reads 197 ms before the box is measured against Windows and is wrong without being the cause -- gala's renderer offers no quality level for 2 samples on B8G8R8A8_UNORM where Windows offers one, which the ledger records now, and answering it as offered leaves the box unchanged (`d3d10_1_test`); every file Word opens is read and none it needs is missing (`events=file`: 482 opens, 225 refusals Windows refuses too, the eight before the box the message box's own side-by-side probe), and so is Word's own 401-byte exit record (`events_data=512`), which is a session record with no reason in it, filed under GracefulExit rather than CrashPersistence; gdi32 answers the two adapter calls DXVK and the Vulkan loader ask for as a machine with no adapter does, measured on Windows with a GPU and without (`D3DKMTEnumAdapters2` succeeds and writes none, `D3DKMTQueryAdapterInfo` refuses every handle offered it: `d3dkmt_test`), DXVK associating the monitor with the adapter by its own fallback either way; cfgmgr32 answers the configuration manager's device lists out of the registry's device tree instead of claiming there is none -- the class, enumerator and service filters, the devnodes their ids name, their properties and the errors for each edge, all measured on Windows (`cfgmgr32_test`) -- and every list a program asks for leaves a row naming the class it wanted with the number of devices it was given, which on its first run found a divergence and a stack capture then named its owner: the display class is asked for sixteen times and each answer is followed by CM_Get_Child on the adapter's devnode, sixteen refusals, and with `stack_at=NtOpenKey stack_from=cfgmgr32` every capture is DXVK's `dxgi.dll` (gala's own dxgi never calls cfgmgr32), so those refusals are what DXVK's three "monitors not associated with any adapter, using fallback" warnings are -- it wants the monitor as the adapter's child, the one thing `Enum` cannot hold (Windows keeps it in its PnP manager, not the registry), which makes a kernel-kept device tree an item-USB-step-5 piece and not a cause of the box, DXVK coping by its fallback; the asynchronous WinINet session Word opens is served now and its request goes out (`wininet.dll!HttpSendRequestW(in the background)`, 34.0 s) with the box unchanged, so the refusal it used to meet is not what the box is about, and the box is not a deadline either, a run slowed to 64.0 s by carrying its own event stream reaching the same box after 22 s more of the same work; the decision itself is 754 ms wide and one thread (tid 16, the thread that writes the box), Word spending no call into any DLL gala wrote after its last brush and asking gala for its text-rendering settings last of all before giving up (font smoothing, its type, the window edge, the caret width); Word's own telemetry is measured rather than hoped for: a startup registers 20 ETW providers and writes not one event, because TraceLogging builds no payload for a provider no session enabled, so the registrations and the name each provider's traits give it are what the ledger carries now and reading the events themselves needs gala to be the session, and the provider side they go through answers as Windows does, measured function by function including the orders it validates in and the traits a provider may set once (`advapi32_test`); Excel takes the same path, not rerun since (`office_excel`) |
+| OF | Microsoft 365 apps and the new Outlook | in progress | the gap analysis done; the Click-to-Run install completes (`office_install_local`); the AppV shim's virtual environment comes up and WINWORD loads Word, Office's shared code and its resources and puts an untitled window on the screen; with DXVK beside WINWORD.EXE it creates a feature level 11_0 Direct3D 11 device on lavapipe and no longer raises; Direct2D 1.1 and 1.2 are there (ID2D1Factory1 and ID2D1Factory2, their devices, device contexts, geometry realizations and target bitmaps over DXGI surfaces: `d2d1_device_test`), and so is the 1.0 path Word actually takes: a feature level 10.1 device of gala's own `d3d10_1.dll` over that Direct3D 11, its textures and Direct2D render targets over them, each of those targets a device context whose own device Word takes to make a context of its own (`d3d10_1_test`), every call of which Word gets S_OK from, and so are the steps it stopped on next: Direct2D's drawing state blocks, DirectWrite's text-rendering parameters, a target bitmap over Word's own surface and the meshes it draws tessellated shapes with, so the whole Direct2D and DirectWrite path Word walks is answered and its ledger ends on a solid-colour brush over that target, every call of the path S_OK (`d2d1_test`, `dwrite_test`, `d2d1_device_test`); the step after those, which Word's window walked into, is answered too: `GetGdiInterop` gives the factory's own interop object, which answers both GDI interop interfaces, over a vtable of IDWriteFactory7's whole length (`dwrite_test` step 11); the interop methods themselves are not built, each recording its own name, so the next run names the one Word wants rather than stopping with nothing said. (13)" with status 0 after 32.3 s and no document drawn, the decision its own, in wwlib, by a stack capture over MessageBoxW (`office_word`); the hardware graphics path is ruled out from Office's own side, with `DisableHardwareAcceleration` seeded Word raising the same box with the same (13), and the silent seconds before it are Word walking its own address space and not a wait; the multisample answer Word reads 197 ms before the box is measured against Windows and is wrong without being the cause -- gala's renderer offers no quality level for 2 samples on B8G8R8A8_UNORM where Windows offers one, which the ledger records now, and answering it as offered leaves the box unchanged (`d3d10_1_test`); every file Word opens is read and none it needs is missing (`events=file`: 482 opens, 225 refusals Windows refuses too, the eight before the box the message box's own side-by-side probe), and so is Word's own 401-byte exit record (`events_data=512`), which is a session record with no reason in it, filed under GracefulExit rather than CrashPersistence; gdi32 answers the two adapter calls DXVK and the Vulkan loader ask for as a machine with no adapter does, measured on Windows with a GPU and without (`D3DKMTEnumAdapters2` succeeds and writes none, `D3DKMTQueryAdapterInfo` refuses every handle offered it: `d3dkmt_test`), DXVK associating the monitor with the adapter by its own fallback either way; cfgmgr32 answers the configuration manager's device lists out of the registry's device tree instead of claiming there is none -- the class, enumerator and service filters, the devnodes their ids name, their properties and the errors for each edge, all measured on Windows (`cfgmgr32_test`) -- and every list a program asks for leaves a row naming the class it wanted with the number of devices it was given, which on its first run found a divergence and a stack capture then named its owner: the display class is asked for sixteen times and each answer is followed by CM_Get_Child on the adapter's devnode, sixteen refusals, and with `stack_at=NtOpenKey stack_from=cfgmgr32` every capture is DXVK's `dxgi.dll` (gala's own dxgi never calls cfgmgr32), so those refusals are what DXVK's three "monitors not associated with any adapter, using fallback" warnings are -- it wants the monitor as the adapter's child, the one thing `Enum` cannot hold (Windows keeps it in its PnP manager, not the registry), which makes a kernel-kept device tree an item-USB-step-5 piece and not a cause of the box, DXVK coping by its fallback; the asynchronous WinINet session Word opens is served now and its request goes out (`wininet.dll!HttpSendRequestW(in the background)`, 34.0 s) with the box unchanged, so the refusal it used to meet is not what the box is about, and the box is not a deadline either, a run slowed to 64.0 s by carrying its own event stream reaching the same box after 22 s more of the same work; the decision itself is 754 ms wide and one thread (tid 16, the thread that writes the box), Word spending no call into any DLL gala wrote after its last brush and asking gala for its text-rendering settings last of all before giving up (font smoothing, its type, the window edge, the caret width); Word's own telemetry is measured rather than hoped for: a startup registers 20 ETW providers and writes not one event, because TraceLogging builds no payload for a provider no session enabled, so the registrations and the name each provider's traits give it are what the ledger carries now and reading the events themselves needs gala to be the session, and the provider side they go through answers as Windows does, measured function by function including the orders it validates in and the traits a provider may set once (`advapi32_test`); Excel takes the same path, not rerun since (`office_excel`) | The factory's later revisions, which Word also asked for, are refused on purpose until the methods they add exist, and that is measured: answered, IDWriteFactory2 took Chromium's font fallback from a refusal it plans for to a CHECK on the E_NOTIMPL of its first call, and ended the browser in all six `chromium_*` scenarios; a program asks for the revision it would like, so the refusal is the kinder answer, and it now records the whole IID instead of the IID's first dword; the display is answered as far as Word and DXVK ask for it (EnumDisplayDevicesW's monitor level, a Plug and Play device tree setupapi reads out of the registry, and the panel's EDID the kernel writes into the monitor's device key at boot, which is what DXVK's `getMonitorEdid` wanted: `display_test`); the system metrics a program lays its windows out from are measured on Windows and answered, 73 indices having answered a silent 0 before, sixteen of them among the 34 Word reads (SM_MOUSEPRESENT, both scroll bars, all four frames, the double-click slop, the menu buttons and the window edge), and every index a program asks for leaving a reached row now (`metrics_test`); the device caps a program lays text out from are measured on Windows and answered, sixteen indices having answered a silent 0 before (TEXTCAPS, the curve, line and polygon caps and the pixel's aspect among them), one of them among the ten Word reads (RASTERCAPS, 10889 where Windows answers 32409), and every index a program asks for leaving a reached row now (`caps_test`); the settings a program asks the desktop for are measured on Windows and answered, nine of the answers having been values no Windows gives (every animation and fade off, UI effects off and client-area animation off, where a Windows desktop answers TRUE for all nine), two of them the first two settings Word reads, the non-client metrics now read from the system metrics so two copies of a desktop's sizes cannot drift (a caption button was 32 wide against the metric's 46), and every action a program is answered leaving a reached row now (`spi_test`); Word's window classes are answered: its startup registers more than the 32 a fixed table held, which is measured now because each doubling leaves a row (the table grows to 64), and with a table that grows to the atom space instead `IfrRegisterWndClasses` is passed -- no `ErrorEid`, no `SHIP ASSERT`, no `BootRun {"SH_ErrorId": 13, "BootTask": "IfrRegisterWndClasses"}` and no "Word was unable to start. (13)" box, where that startup ran 36.6 s against 32.3 s before and wrote 393 events from 10 providers against 353 from 8, measured on a fresh disk (`wndclass_test`, `office_word`); the exception that ended Word next is taken by Office's own handler now: `Mso30win32client.dll` raised 0xe0000002 through kernel32's RaiseException **inside a user APC**, and gala's dispatch asked 0 handlers because the walk stopped at gala's own `KiUserApcDispatcher` -- a `naked` Rust function, which has no prologue for the compiler to describe and so no `.pdata` entry, the only entry point of ntdll's that lacked one -- so an exception Office raises for a handler below the alertable wait ended the process instead; the dispatcher is assembly with its unwind directives by hand now (x64 `.seh_pushframe` over a machine frame the kernel writes into the APC frame at 0x500, ARM64 `.seh_context`), the frame a walk out of an APC continues through (`apc_test`, `arm_apc_test`, which reproduce Word's crash shape -- 3 frames, the third with no unwind data, 0 handlers asked -- in 280 ms without it); Word runs past it and puts **its own splash window on the screen**, the Office splash with "Word" and "Starting...", Word's icon in the taskbar (`target/screenshots/office_word-desktop-shown-window-1s.png`), 7 windows of its own with `MsoSplash` among them, no exception anywhere in the run; what it does not do is finish: the run ends at about 31 s on the next missing export, with no window titled `Document1 - Word`; one refusal behind that fail-fast is still open -- Word asks for the WinRT identity factory `Windows.Security.Authentication.OnlineId.OnlineIdSystemAuthenticator` and RoGetActivationFactory refuses it with REGDB_E_CLASSNOTREG, the loader then looking for `windows.security.authentication*.dll`, which are not there, and a build whose threads stayed on the splash to the 900 s limit recorded nothing else after 41 s; nothing mysterious stops Word's main thread either: every raise and drop of a suspend count keeps a mark naming who asked, and tid 16's only suspension is the pair every CreateThread makes -- created suspended by consolerun's CreateProcess, resumed at once (`suspend_test`); a reused disk also makes Word ask "start in safe mode?" after a run that crashed, which the ledger records and Word is given no answer to (WORKFLOW "Word's own crash state"); the hardware graphics path is ruled out from Office's own side, with `DisableHardwareAcceleration` seeded Word raising the same box with the same (13), and the silent seconds before it are Word walking its own address space and not a wait; the multisample answer Word reads 197 ms before the box is measured against Windows and is wrong without being the cause -- gala's renderer offers no quality level for 2 samples on B8G8R8A8_UNORM where Windows offers one, which the ledger records now, and answering it as offered leaves the box unchanged (`d3d10_1_test`); every file Word opens is read and none it needs is missing (`events=file`: 482 opens, 225 refusals Windows refuses too, the eight before the box the message box's own side-by-side probe), and so is Word's own 401-byte exit record (`events_data=512`), which is a session record with no reason in it, filed under GracefulExit rather than CrashPersistence; gdi32 answers the two adapter calls DXVK and the Vulkan loader ask for as a machine with no adapter does, measured on Windows with a GPU and without (`D3DKMTEnumAdapters2` succeeds and writes none, `D3DKMTQueryAdapterInfo` refuses every handle offered it: `d3dkmt_test`), DXVK associating the monitor with the adapter by its own fallback either way; cfgmgr32 answers the configuration manager's device lists out of the registry's device tree instead of claiming there is none -- the class, enumerator and service filters, the devnodes their ids name, their properties and the errors for each edge, all measured on Windows (`cfgmgr32_test`) -- and every list a program asks for leaves a row naming the class it wanted with the number of devices it was given, which on its first run found a divergence and a stack capture then named its owner: the display class is asked for sixteen times and each answer is followed by CM_Get_Child on the adapter's devnode, sixteen refusals, and with `stack_at=NtOpenKey stack_from=cfgmgr32` every capture is DXVK's `dxgi.dll` (gala's own dxgi never calls cfgmgr32), so those refusals are what DXVK's three "monitors not associated with any adapter, using fallback" warnings are -- it wants the monitor as the adapter's child, the one thing `Enum` cannot hold (Windows keeps it in its PnP manager, not the registry), which makes a kernel-kept device tree an item-USB-step-5 piece and not a cause of the box, DXVK coping by its fallback; Word's own telemetry names the failure in Word's own words: with gala as the session (`etw=*:255:0:4096 etw_from=WINWORD`, OT4) the startup writes 353 events from 8 providers, every one of them a manifest provider's, whose field names are in no part of the event -- so each line carries the text its bytes held (`kernel/src/nt/etw/strings.rs`), and that text is `ErrorEid {"SH_ErrorId": 66, "SH_ErrorCode": 13}`, then `SHIP ASSERT FAILED! {"wzTag": "qsqk"}`, then the box, then `BootRun {"SH_ErrorId": 13, "BootTask": "IfrRegisterWndClasses"}`: the (13) is Word's own SH_ErrorId and the boot task it died in is Word registering its window classes, which is answered now (above) and was no part of the graphics path the measurements above ruled out one at a time, and the provider side the events go through answers as Windows does, measured function by function including the orders it validates in and the traits a provider may set once (`advapi32_test`); the 0xe0000002 that ends the run is Office's own cross-thread fail-fast -- a worker thread suspends the victim from `Mso30win32client.dll+0x8e4a70` and queues a user APC whose routine, `Mso30win32client.dll+0x8e4ac0`, raises it in the victim's context -- which a crash report of the victim alone cannot explain, so every report now names the user APC a thread was last given, who queued it and that thread's last calls (`crash_apc`), the thread that decides is Office's own code in `Mso30win32client`, one function at `+0x8e4a70` doing the suspend, the queue and the resume, while the victim sits in gala's `advapi32!EventRegister` in this run and in a C++ wait in an earlier one, so the place is incidental while the point in Word's own startup repeats to within two seconds across three builds (31-32.5 s, 33.0 s, 33.7 s), while the three gaps before the fail-fast -- WaitForInputIdle, InternetOpenA, CredEnumerateW -- are not all probes with a fallback: two of them are **delay loads**, and a refused delay load has none, which the exception notes name as the end of the run -- thread 272 takes an unhandled 0xc06d007f for `ADVAPI32.dll!CredEnumerateW` and thread 276 one for `USER32.dll!WaitForInputIdle`, and whichever thread reaches its import first is what fires the fail-fast (the APC is queued by tid 276 in one run and by tid 272 in another); `WaitForInputIdle` is one of gala's `.gstub` exports, which a static or delay-load import binds to but GetProcAddress refuses -- right for a probe, fatal for a delay load, so the fix is to implement them and not to let a delay load take a stub, which would hand Office a process-ending stub instead -- and `CredEnumerateW` is absent outright; the run before it reached 2 s further and died instead on the delay load of USER32!SetUserObjectInformationW, which has no fallback, and both that export and the `wininet.dll!InternetOpenA` probe beside it are answered now, each measured on Windows before gala saw it: the window-station information setter with the two disjoint routes its handle tells apart (a station or desktop handle takes UOI_FLAGS alone, `GetCurrentProcess()`'s pseudo handle the TIMERPROC exception suppression alone) and WinINet's ANSI session opener with its access type validated as Windows validates it, which found three divergences gala had and a fourth in msvcrt (`user32_test`, `wininet_test`, `wow64_wininet_test`), the suspensions those threads take also found the one defect of gala's own on that path: advapi32 took three spin locks per `EventWrite`, so a thread stopped inside one stopped every other writer for good, which is where Word's main thread sat, and `user/etwlock_test` holds that shape as a test now while both read paths are lock-free of it (OT4, ARCHITECTURE "ETW, what a write may not wait for"); with that lock gone the armed startup writes 436 events from 10 providers and not one `waited` row, against 393 from 10 before, and the wall is unchanged either way, which an A/B on the same disk settles -- `origin/main` without the lock commit dies at 30.7 s and the branch with it at 31.1 s, both with the splash up and both in the fail-fast -- so what stops Word is the two refused delay loads above and not a lock; both of those delay loads are answered now, each measured on Windows before gala saw it: `user32!WaitForInputIdle` over an input-idle latch the kernel keeps per process, which is what Windows answers from -- a latch set the first time a thread waits on an empty message queue and never cleared, not a reading of how busy the process is, and a non-GUI image refused by its PE subsystem byte alone however well it pumps (`waitidle_test`, `wow64_waitidle_test`, ARCHITECTURE "Windows across processes: input idleness"), and `advapi32!CredEnumerateW`, which validates its flags and filter as Windows does and then answers as a machine with no credentials does (FALSE, ERROR_NOT_FOUND, Count 0, Credentials NULL), leaving a row that carries the flags and the filter's length and nothing of a credential (`credman_test`, `wow64_credman_test`); writing their test programs found three gaps of gala's own on the way, which is what a test program is for: msvcrt lacked `_snwprintf` and `wcsrchr`, and its `_vsnwprintf` refused the NULL-and-0 measurement `_vsnprintf` already answered (`msvcrt_test`); run from boot with both of them answered, Word gets past both: the ledger has Office calling each -- `user32.dll!WaitForInputIdle(timed out)` five times, which is the Click-to-Run service waiting for a process that never pumps, and `advapi32.dll!CredEnumerateW(no credential store)` once -- and Word itself reporting input idle at 27.3 s, pumping its queue and putting an untitled 439x248 window on the screen. The wall is one function further on: the delay load of `ole32!CoRegisterActivationFilter`, which gala's ole32 does not export at all (combase's own entry forwards the name to it), raised as 0xc06d007f at 31.0 s in WINWORD's thread 16. Nothing in that run is a mystery, because the crash report carries the whole path: kernel32's delay-load helper under `Mso30win32client`, `Mso40UIwin32client`, `Mso50win32client`, `Mso98win32client`, `MSO.DLL` and `WWLIB.DLL`, so the function, its caller and the module that wanted it are one line apart. No 0xe0000002 anywhere in the run. That export is answered now, its whole contract measured on Windows before gala saw it (`ole32_test`): the filter belongs to the process and not to an apartment, so it registers before any CoInitializeEx and outlives CoUninitialize, nothing asks it for an interface or holds a reference on it, the first one registered wins (the same pointer again S_OK, a different one CO_E_NOT_SUPPORTED) and a NULL filter is E_INVALIDARG and unregisters nothing; it is consulted on every activation, CoGetClassObject as well as CoCreateInstance and before the context is read, and may refuse the class (the activation is then E_ACCESSDENIED whatever the filter returned) or name another, which is activated instead and put to it in turn, every answer leaving a row (OBSERVABILITY "Activation filters"). Running that test program on Windows for the first time -- it had been written from the documentation and Wine's tests, with no Windows machine to run it on -- found five of its answers wrong, all five measured and answered now: revoking a bind-context object parameter that is not registered is E_FAIL and not S_FALSE, CreateBindCtx takes a reserved 1 as well as 0, PropVariantCopy answers an invalid type with DISP_E_BADVARTYPE where PropVariantClear gives STG_E_INVALIDPARAMETER, a stream whose block was freed under it faults (STG_E_READFAULT, STG_E_WRITEFAULT) rather than reading as empty and leaves a count of 0 behind, and CoFileTimeNow comes at a SYSTEMTIME's resolution -- whole milliseconds, so it can sit behind a GetSystemTimeAsFileTime taken just before it. The program passes on Windows 11 and under gala, and run from boot Word gets past that delay load: `ole32.dll!CoRegisterActivationFilter(registered)` is a reached row, no 0xc06d007f is anywhere in the run, and Word draws **its own Office splash** -- the logo, "Word", the progress dots and "Starting...", with Word's icon in the taskbar (`target/screenshots/office_word-hook-winword-exe-w6.png`), loading WWLIB, OART, MSO and the Mso20/30/40UI/98 client DLLs with their resources. The wall after it is an unhandled `0x1e198795` raised at `Mso20win32client.dll+0x4678ad` under MSO.DLL and WWLIB.DLL in WINWORD's thread 16, about a second after the filter registers, reproduced to the same frame in two runs; it is Office's own fail-fast and not a dispatch of gala's -- 12 frames unwound and 7 handlers asked, each of the five frames without a handler one that carries none -- and this time Word's own telemetry names nothing (`etw=*:255:0:4096 etw_from=WINWORD`: 1299 events from 12 providers, no `ErrorEid`, no `SHIP ASSERT`, the last Office events four `FGimmeFileFull {"failureCode": 3974850}` resource loads of a code six earlier survived calls also carry). What the ledger's own ordering gives -- its rows sorted by the time each was last hit, which is the cheap way to a timeline before a crash, where the triage's top-5 and busiest-30 lists hide a one-hit row -- is the neighbourhood of that raise. The gap 44 ms before it in one run was `kernel32!LoadLibraryExW` refusing LOAD_LIBRARY_REQUIRE_SIGNED_TARGET, which is answered now: Windows takes that flag beside the whole LOAD_LIBRARY_SEARCH_* set and gives the signed module, and refuses an unsigned target with ERROR_INVALID_IMAGE_HASH (measured on Windows 11, `kernel32_sys_test`), so gala takes it and loads, and because gala's loader verifies no signature the row says whose signature nothing checked: a requirement taken without being met, to be met by the Authenticode path wintrust already has. Every row a load leaves names the library it was asked for now, which that row did not -- `kernel32.dll!LoadLibraryExW(flags)` named only the flags, so the one thing needed to act on it was the one thing missing. Run from boot with it answered the wall is exactly where it was, the same code at the same frame in thread 16, and that run's ledger carries no LoadLibraryExW row at all, nor the absent `MACHINE/SOFTWARE/Microsoft/Office/Word` key that sat beside it: the pair is a branch Word takes in some runs, so that gap is closed on its own merits and was not this wall. What does repeat in every run is the shape of the raise, which the crash report gives: Office raises it itself through kernel32's RaiseException -- the code in rcx, the helper's return address beside it on the stack -- with two parameters 0x1 and 0x0, for a handler of its own that never takes it (12 frames unwound, 7 handlers asked, every one passing it on, the walk ending at the stack's end). The report says now what those frames alone cannot -- whether anything outside them was asked: the vectored exception handlers before the frames, the continue handlers after them, and whether a top-level filter is set at all, so a program that registered nothing is told from one whose handlers all declined (`crash_vectored`, `crash_raise`). What a run armed to answer that gives is the gap before the raise, and it is a missing function after all: at 78.452 s `webservices.dll!WsReadType` refuses a type description of ws_type 26, WS_STRUCT_TYPE -- the Web Services reader deserializing an XML element into a described C struct, which gala reads for the two scalar types the Office Deployment Tool's answer is made of and for nothing else -- 4 ms after two `WsReadToStartElement` calls with a null namespace, and nothing of Word's own is recorded between it and the raise at 82.6 s (the signed-target load of `aitrx.dll` at 82.3 s and the 21 `WaitForInputIdle(timed out)` rows at 82.4 s are the Click-to-Run service's). `OfficeClickToRun.exe` is refused on the same call at 41.96 s, and in earlier runs two processes ended with the same 0x1e198795, so the described-struct reader is required on Word's path whether or not it is this raise's whole cause. It is there now, its whole contract measured on Windows before gala read one struct (31 cases in `webservices_test`: the four field mappings, both read options, the optional and ignore bits, the repeating field inside its wrapper, and every mistake in a description answered with Windows' own code; ARCHITECTURE "Other DLLs", webservices). Run from boot with it there, that wall is gone -- no `WsReadType` row anywhere in the run -- and the gap before the raise is `ole32.dll!OleLoadFromStream`, a missing export asked for exactly once, 95 ms before it: Word loading an object it had saved. That is answered now, together with the table of class objects a process registers for itself that the load reads through (CoRegisterClassObject and CoRevokeClassObject had no table behind them, so a program was never handed back its own class), both contracts measured on Windows before gala kept either -- the order of the calls each makes on the object, what every refusal leaves behind, which apartment owns a registration, and that an in-process activation is the only thing that reads one, whatever context the registration named (ARCHITECTURE "COM: ole32 and oleaut32"). Run from boot with those there that gap is gone and the raise has moved one step later: the gap before it is `ole32.dll!MkParseDisplayName`, a missing export asked for exactly once, and the crash report's own list of the thread's last calls settles that it is the cause rather than a neighbour -- four `NtProtectVirtualMemory` calls patching an import table, then the kernel's record of the absent export, then `NtTerminateProcess`: a delay load of that export is the last thing the thread does. Monikers and the running object table are there now, the whole contract measured on Windows 11 before a line of gala read one (`moniker_test`: what MkParseDisplayName eats and how it refuses the rest, the four kinds of moniker and what composing them gives, Inverse, CommonPrefixWith, RelativePathTo, and registering, finding, enumerating and revoking a running object), including three answers the documentation does not give and programs depend on -- a refusal that still hands back a moniker, a refusal that leaves the caller's count alone where MkParseDisplayName writes 0, and an S_OK with no object at all when an anti moniker annihilates what it is composed onto. Run from boot with them there that gap is gone and Word draws its Office splash again, and the gap before the end has moved one call further on: `ole32.dll!OleLoad`, a missing export asked for exactly once at 313.1 s, 39 ms before an access violation at address 0 in WINWORD's thread 16 -- a delay load gala cannot answer hands the program a null and it calls through it -- after which Word carries on 13 s and ends on `ntdll.dll!unhandled exception` at 332.7 s, that last record immediately after two `NtProtectVirtualMemory` import-table patches and immediately before `NtTerminateProcess`. OleLoad is there now, the embedded object a storage holds activated and loaded, its whole contract measured on Windows 11 before gala read one storage (`oleload_test`, 90 checks): the one Stat that precedes everything, the class activated for the caller's own interface, IPersistStorage::Load, and what a client site adds -- IOleObject required, the OLEMISC bits whose refusal is no error and whose bytes are then not read, the site before the load or after it as those bits ask and fatal either way if it refuses, and the link asked to bind to a running source with its answer ignored -- including four answers the documentation contradicts, and the reference counts each path leaves behind. Its one limit is named in ARCHITECTURE and left out of the test deliberately: a class nobody registered gets ole32's own default handler on Windows, which reads the storage's 'Ole', 'CompObj' and 'OlePres000' streams and hands back the cached presentation, where gala has none and records the class that went unanswered. Run from boot with it there that gap is gone -- no `OleLoad` row anywhere in the run, nor the `OleLoadFromStream` and `MkParseDisplayName` rows before it -- and Word draws its Office splash again, 439x248, caught by the window hook a second after it is shown (`target/screenshots/office_word-hook-winword-exe-w6.png`). The wall has moved one call further on, to `ole32.dll!OleCreateLinkEx`: a missing export asked for exactly once at 38.528 s, 135 ms before `ntdll.dll!unhandled exception`, and the crash report's own list of the thread's last calls settles that it is the cause rather than a neighbour -- four `NtProtectVirtualMemory` calls patching an import table, then the kernel's record of the absent export, then `NtTerminateProcess`: a delay load of that export is the last thing the thread does. What it ends on is Office's own fail-fast again, 0x1e198791 raised at `Mso20win32client.dll+0x4678ad` under MSO.DLL and WWLIB.DLL in thread 16 with 12 frames unwound and 7 handlers asked, and this report says what those frames alone cannot: no vectored handler is registered and a top-level filter is set, so nothing of Office's outside the frames took it either. Linking an object into a document is there now, measured first as the rest were (`olelink_test`, 278 checks): `OleCreateLinkEx` and `OleCreateLink`, and gala's own standard link object behind them, whose whole contract was measured on Windows 11 before gala made one link -- the arguments refused in one pass and the one (a NULL `riid`) that is refused only after a call has been made, the order of the calls a create makes and which single storage refusal among them is fatal, the eleven interfaces the object answers and the seven it refuses cleanly, the three errors an unbound link divides its methods between (MK_E_UNAVAILABLE for anything that would bind, OLE_E_NOTRUNNING for anything that would ask the source for data, REGDB_E_CLASSNOTREG for anything that would read its registration), the two refusals that differ in the caller's pointer rather than the HRESULT, and the one stream Save writes -- 96 + L bytes around the L the source moniker saves, whose size field counts itself, so it is 20 + L and not the 16 + L the documentation reads like. Its one limit is named in ARCHITECTURE and left out of the test deliberately: there is no cached presentation, so a bound source, a Draw, a GetColorSet or an InitCache records its own row instead of answering with a lie. Run from boot with it there that gap is gone -- no `OleCreateLinkEx` row anywhere in the run -- and Word draws its Office splash again, caught by the window hook (`target/screenshots/office_word-hook-winword-exe-w6.png`). The wall has moved one call further on, to `urlmon.dll!MkParseDisplayNameEx`: a missing export asked for exactly once at 36.8 s, 169 ms before the end, and the crash report's own list of the thread's last calls settles that it is the cause rather than a neighbour -- four `NtProtectVirtualMemory` calls patching an import table, then the kernel's record of the absent export, then `NtTerminateProcess`: a delay load of that export is the last thing the thread does. What it ends on is Office's own fail-fast again, 0x1e19878f raised at `Mso20win32client.dll+0x4678ad` under MSO.DLL and WWLIB.DLL in thread 16 with 12 frames unwound and 7 handlers asked, no vectored handler registered and a top-level filter set, so nothing of Office's outside the frames took it either. Measuring that export first found a gap of ole32's own behind it, because Windows' URL moniker composes through `CreateGenericComposite`, which gala did not export at all, and because two file monikers make no composite there: a relative right-hand path merges into the left one (each leading `..` taking a component) where gala joined the two names into a composite, and an absolute one is MK_E_SYNTAX. Both are gala's now, measured and tested (`moniker.rs`, `moniker_test`, 360 checks). urlmon's own parser -- the one that reads a URL where ole32's reads a file path -- is there now, measured first as the rest were (`urlmon_test`, 1013 checks on Windows 11 and under gala): the URL moniker itself behind MkParseDisplayNameEx, CreateURLMoniker and CreateURLMonikerEx, the fourteen schemes urlmon claims and the forwarding of every other name to ole32, every rule a name is canonicalised by, the moniker's 23 methods and the stream it saves itself in. Writing it found two more gaps of ole32's, both now fixed and tested (`moniker_test`, 385 checks): `CreateGenericComposite` composed by asking the left moniker's ComposeWith with a generic composite *allowed*, which for a moniker from another DLL -- urlmon's, which leaves the composite to ole32 -- is an endless recursion, where Windows asks with it refused and joins the two names itself; and `MkParseDisplayName` took `H:\x` on a machine with no `H:` drive for a path it could not open, where Windows takes it for no path at all -- a drive-shaped name is a path only while that drive is mounted, and the error GetFileAttributesW leaves behind plays no part in the difference (both that and `C:\nosuchdir\x` are ERROR_PATH_NOT_FOUND, with different answers). Past that moniker wall Word lays its first text out and stops on a delay load of `GDI32.dll!GetTextCharsetInfo`, an export gala did not have at all: the delay-load helper's 0xc06d007f, raised under eleven WWLIB.DLL frames whose handlers each passed it on, with a top-level filter set and no vectored handler. That export is gala's now, GetTextCharset beside it and the realized character set GetTextMetricsW's tmCharSet shares, measured on Windows first (`gdi32_test`, 21 checks; what a DEFAULT_CHARSET font is realized with follows the machine's ANSI code page -- 178 where GetACP is 1256, 0 where it is 1252 -- so the checks pin the three calls' agreement and the sets a LOGFONT names, not the value). Where Word's startup goes is measured too, and by Office's own log rather than by sampling: c2r64.dll's DllMain takes 23.9 s of it, 10.1 s before it takes the package lock for read and 13.8 s inside EnsureConnection, which is the 87 `rpcrt4.dll!no server at pipe(LRPC-C2RClientAPI_Server_System16)` hits waiting for ClickToRunSvc to register that endpoint -- it does, 23 s after Word first asks. An uninstrumented Word does not live that long, and with XmlLite's reader and AttachThreadInput in place it no longer dies at all: both of the ends it used to meet are gone from the log -- the 0xe0000002 cross-thread fail-fast Office answered the missing `CreateXmlReader` with, and the 0xc06d007f delay load of `USER32.dll!AttachThreadInput` that Mso40UIwin32client asks for by way of WWLIB, which gala now answers with an input state per thread, measured two threads at a time (`threadinput_test`, 43 checks, the same transcript on Windows 11 and under gala; ARCHITECTURE "user32") -- and Word lives 34.2 s and paints its splash -- Office's "Word", its dots and "Starting...", drawn by gala, which `office_word`'s window hook catches twice, an unpainted frame at the instant the window goes up and the finished splash two seconds later -- and then gives up in its own words, in a box the ledger keeps now that its tables grow onto the heap (`user32.dll!MessageBoxW(Sorry, something went wrong and Word was unable to start. (47))`, one hit), so the sentence Word gives up with and the second it does are in the same record as the rest of the run. The reader is the whole `IXmlReader` over gala's own XML scanner, measured against Windows node by node and refusal by refusal (`xmllite_test`, 659 checks, the same transcript and the same 24 error codes on Windows 11 and under gala; ARCHITECTURE "xmllite"), with ReadValueChunk, GetBaseUri and the writer left to the ledger. Licensing is a second gap the same run names, and it is not what raises the box: `sppc.dll!SLGetPKeyId` is a missing export, two hits at 44.902 s and 47.026 s, and in each of Office's two validation passes `SppBridge::InitializeOSPP - Loading storage` answers `0x8007007f` -- ERROR_PROC_NOT_FOUND, what a failed GetProcAddress becomes -- which `LIC::FPopulateLicense` finishes with unchanged (44.926 s, 47.153 s) and `Office.Licensing.FullValidation` ends on (`Success: false, Result.Code: -2147024769`, 47.159 s). sppc answers that function now, SL_E_PKEY_NOT_INSTALLED for an algorithm whose store holds no key as Windows does (measured; ARCHITECTURE "sppc"), and the run after it walked one step further -- `LIC::FPopulateLicense` reached two `GetProductCode Result` lines it had never reached -- and named the next missing export, `sppc.dll!SLGetPolicyInformation`, two hits at 46.813 s and 47.785 s, the exact milliseconds of that run's two `InitializeOSPP ... 0x8007007f` lines. That one is answered too, SL_E_RIGHT_NOT_GRANTED, what Windows answers for any value name on a handle that consumed no right (measured, and the code gala's own SLGetPolicyInformationDWORD was corrected to). Office's bridge probes SPP by GetProcAddress, so a missing export costs a run and names only itself; the run after that one named `sppc.dll!SLGetApplicationPolicy` (two hits, 44.688 s and 46.727 s), and its family is answered too: nothing persists application policies, so SLLoadApplicationPolicies is SL_E_APPLICATION_POLICIES_MISSING and the two that need its context SL_E_APPLICATION_POLICIES_NOT_LOADED. Sixteen of the thirty-one functions `user/slc/exports.txt` forwards to sppc are still unimplemented, and the walk reaches them one at a time. The resource loading that used to stop the boot does not any more. Word resolves a resource file by catalog id and file id through Windows Installer -- MSO's Gimme asks which product registered the component whose key file is WINWORD.EXE, then where that component is -- and msi.dll now reads that registration out of the registry Click-to-Run wrote it into (ARCHITECTURE "Other DLLs" under "Registered components"; `msi_test`, `wow64_msi_test`). Where every `FGimmeFileFull` failed before and `IfrLoadPTLS6` raised the `(6)` box, the run now has four of them answering `failureCode 0`, no PTLS failure at all, and Word reaching `Initialization completed` -- its whole boot. The components it asks about that gala's registry really has no registration for are answered "nothing installed" as before, each one an absent-key row under `Installer/UserData/Components/<squished guid>` beside the msi.dll row naming the GUIDs, so the two together say which registration is missing rather than that something was asked. Two keys Gimme reads are absent too, `SOFTWARE/Microsoft/Office/ProductCodeListForC2RGimme` and `FeatureListForC2RGimme`, and it resolves its files without them. What Word stops on now is the same box with a different number, `(47)`, with nine `SHIP ASSERT FAILED {"wzTag": "af1pb"}` on the main thread in six milliseconds shortly before it and `oartgrfserver.dll` not found 64 ms before it; the process then ended on a delay load gala could not resolve, `ole32.dll!OleIsCurrentClipboard`, which OART.DLL delay-loads while it tears down -- 0xc06d007f, the crash report naming the function and the six OART and five WWLIB frames above it, and the only delay load in the whole run that failed. That export is there now, answering what Windows answers about an object that is not on the clipboard in every initialisation state (ARCHITECTURE "COM: ole32 and oleaut32" under "The OLE clipboard", `ole32_test`), so the teardown runs to its end instead of killing the process: WINWORD.EXE exits 0x00000000 after 35.1 s where it was killed at 31.6 s, and the run reads what it was tearing down from. `(47)` is a boot task of Word's own, named in its trace: `BootRun {"SH_ErrorId": 47, "BootTask": "IfrInitPrint"}`. `af1pb` is a ship assert after `Office.Diagnostics.UIFlows.InAppSupportLibletInit` ends unsuccessfully, nine times, 1.4 s earlier, and survivable -- as the licensing failure before it is (`SppBridge::InitializeOSPP` 0x8007007f, `DoLicenseFailureActions` "Unrecognized error while attempting to repair", and Word boots on for another second). Print initialisation is what stops the boot: with no default printer Word takes its emergency DC, reads ten device capabilities off it -- every one answered, NUMCOLORS -1 as Windows answers above 8bpp and 96 logical pixels per inch -- and then fails in `Word Font 4j751` with nothing lacked in that whole window, every ledger row in it `reached`. The box itself never becomes a window, because `user32.dll!MessageBoxW` is unsupported and the text reaches the console instead, but Word's startup window does: 439x248 at 420,276, three seconds earlier, caught by the window hook (`hook=window/winword:12=shot+2`). Next: a user-mode stack capture on the font call print initialisation fails in (OBSERVABILITY "Stack captures"), since what is left is a wrong value and not a gap. Open beside it: the 47 calls Word makes into `c2r64.dll` exports gala's loader does not resolve are no gap at all, because the shipped DLL has no such export: its table names 101 functions, among them the `EnsureConnection`, `GetProperty` and `HrGetDeviceBasedLicensing` Word's own `WINWORD.EXE_c2rdll` log shows succeeding, and not one of the 26 MSO asks for (`SaveRecording`, `StartProgressAgent`, `MarkFinalIntegrateComplete`, `EnsureFile`, `LoadRange`, the `HandleLoad*` family), so Windows answers those GetProcAddress calls with NULL as gala does and they are MSO probing for streaming hooks a locally installed build does not carry (read off the export table, `tools/office_survey.py`); `user32.dll!SetThreadDpiHostingBehavior`; the Authenticode trio that verifies a target before the box (`CertOpenStore` skipping an attribute certificate, the CRL not fetched, revocation unknown accepted under WTPF_OFFLINEOK), `kernelbase!WerRegisterCustomMetadata`, 36 `CoGetClassObject(class not registered)` hits, 34 of them for one class ({DCB00C01-570F-4A9B-8D69-199FDBA5723B}), and the one pattern brush Word makes near the end, which gdi32 draws solid. Word's licensing no longer stops on a name gala does not export: `sppc.dll!SLRegisterPlugin`, which no public header declares, was recorded missing twice 480 ms before the box in the run that caught Word's own startup window, and Office's own telemetry named what it cost -- `Office.Licensing.FullValidation` failing with -2147024769, the ERROR_PROC_NOT_FOUND a delay load that resolves to nothing raises, with every licence field empty behind it. Both halves of the registration now answer what Windows answers the standard user Office runs as, measured by calling its exports and never by reading them (ARCHITECTURE "sppc"): SL_E_LUA_ACCESSDENIED once the pointers and the handle are good, E_INVALIDARG for a NULL one, the pointers first, and RPC_NT_SS_CONTEXT_MISMATCH for a handle that is not one. `sppc_test` carries those ten answers and passes against Windows' own sppc.dll as well as gala's. The run after it read the next two names: `sppc.dll!SLGenerateOfflineInstallationId` missing twice at 38.2 s, 390 ms before the box, and `sppc.dll!SLClose(not a handle)` answering 0x80070057 at 39.8 s. Both are closed. The four offline-activation calls are exported and answer what Windows answers while no product key is installed, and every sppc call that takes a handle now tells a handle no SLOpen gave from a NULL argument the way Windows' RPC context handles do (RPC_NT_SS_CONTEXT_MISMATCH, not E_INVALIDARG), which is what the SLClose row was. Measuring that turned up two more divergences, both fixed in the same chunk: SL_E_PRODUCT_SKU_NOT_INSTALLED was 0xC004F069, the header's SL_E_MISMATCHED_PRODUCT_SKU, where Windows answers 0xC004F015, and SLGetLicensingStatusInformation took a NULL application id where Windows requires one. `sppc_test` covers all of it -- the seventeen stale-handle answers and the offline calls' argument order among them -- and passes against Windows' own sppc.dll as well as gala's; what Word asks for past licensing is what the next `office_word` run reads. kernel32's code pages are no longer a pretence that every page is UTF-8: the single-byte pages gala serves -- the nine Windows ANSI pages, the OEM pages 437, 850, 852 and 866, Thai 874, US-ASCII and three ISO 8859 parts -- come from tables `tools/nls_codepages.py` measured on real Windows, MultiByteToWideChar and WideCharToMultiByte convert in the page they are given with Windows' own flag set and its never-fail, never-truncate semantics (a bad UTF-8 byte costs one U+FFFD instead of cutting the run short, which is what Office's 4746 MultiByteToWideChar(CP_ACP) calls per startup rested on), GetCPInfo and GetCPInfoExW answer for the page asked about, and IsValidCodePage, IsDBCSLeadByte and IsDBCSLeadByteEx say exactly what the converters serve; GetStringTypeW's CT_CTYPE2 and CT_CTYPE3, which Word's startup asks 253 and part of its 592 GetStringType calls for, answer from the same measurement instead of 0 and C3_ALPHA (`kernel32_locale_test`, which passes against Windows' own kernel32 too; ARCHITECTURE "Code pages"). Two pieces are left, each with a ledger row rather than a silence. **Best-fit narrowing**: Windows maps a character outside a page's repertoire through a per-page best-fit table (452 characters in 1252, 483 in 437, measured) before falling back to '?', and gala has no such tables, so those characters become '?' with `kernel32.dll!WideCharToMultiByte(no best-fit table)`; no rule substitutes for the tables, because the obvious one (the canonical decomposition's base) is wrong for about 300 characters of every page. **The ANSI code page stays UTF-8** (65001), the configuration Windows ships as "Use Unicode UTF-8 for worldwide language support", rather than en-US's 1252: what it waits on is the narrow surface that speaks UTF-8 by construction -- `ansi_to_wide` and kernel32's A file functions, the A command line and environment block, the console's A I/O, msvcrt's `_getmbcp` and `setlocale`, advapi32's A registry values, user32's CF_TEXT -- which must move to the ANSI code page in the same chunk. Measured, not assumed: with GetACP alone moved to 1252 the one invariant tying the two together fails in a `kernel32_locale_test` run, GetEnvironmentVariableA of "café" giving five UTF-8 bytes where WideCharToMultiByte(CP_ACP) makes four. The double-byte pages (932, 936, 949, 950) are refused by IsValidCodePage and GetCPInfo on purpose until the converters can do them, each asking recorded as `kernel32.dll!code page not served`. `sppc_test` covers all of it -- the seventeen stale-handle answers and the offline calls' argument order among them -- and passes against Windows' own sppc.dll as well as gala's. The name that walk read next is `sppc.dll!SLSetAuthenticationData`, missing twice, and it is answered: the order its three arguments are looked at in is the whole of what gala can promise, there being no service to authenticate to and no getter beside it to read the data back (ARCHITECTURE "sppc"). `sppc_test` carries its nine order cases; what Word asks for past licensing is what the next `office_word` run reads. Excel takes the same path, not rerun since (`office_excel`) | The factory's later revisions, which Word also asked for, are refused on purpose until the methods they add exist, and that is measured: answered, IDWriteFactory2 took Chromium's font fallback from a refusal it plans for to a CHECK on the E_NOTIMPL of its first call, and ended the browser in all six `chromium_*` scenarios; a program asks for the revision it would like, so the refusal is the kinder answer, and it records the interface's name beside the whole IID now (the 89 interfaces of the public dwrite headers), so a row says IDWriteFactory2 rather than a GUID to match by hand; a font file a program references by path is any file the machine has, as on Windows: the 484 `CreateFontFileReference(not a gala font)` refusals of a Word startup were gala matching the file name against the four Selawik files it ships, where Windows opens the path and lets the file's contents decide, so Word's whole font enumeration was turned away -- the call opens the path now (a file that is not there DWRITE_E_FILENOTFOUND, one that cannot be opened DWRITE_E_FILEACCESS, a file that is no font a reference all the same, each measured), Analyze reads what the file holds and CreateFontFace gives its face through ttf-parser, so a font of Office's own install is a face a program can draw with, and what is left of that call is named in ARCHITECTURE's limits (the first face of a collection only, no CFF font, a simulation taken and not applied) (`dwrite_test` step 12, ARCHITECTURE "DirectWrite") -- what Word makes of the fonts it is given now is for the next `office_word` run to say, since this was measured in `dwrite_test` and that run has not been taken since; the display is answered as far as Word and DXVK ask for it (EnumDisplayDevicesW's monitor level, a Plug and Play device tree setupapi reads out of the registry, and the panel's EDID the kernel writes into the monitor's device key at boot, which is what DXVK's `getMonitorEdid` wanted: `display_test`); the system metrics a program lays its windows out from are measured on Windows and answered, 73 indices having answered a silent 0 before, sixteen of them among the 34 Word reads (SM_MOUSEPRESENT, both scroll bars, all four frames, the double-click slop, the menu buttons and the window edge), and every index a program asks for leaving a reached row now (`metrics_test`); the device caps a program lays text out from are measured on Windows and answered, sixteen indices having answered a silent 0 before (TEXTCAPS, the curve, line and polygon caps and the pixel's aspect among them), one of them among the ten Word reads (RASTERCAPS, 10889 where Windows answers 32409), and every index a program asks for leaving a reached row now (`caps_test`); the settings a program asks the desktop for are measured on Windows and answered, nine of the answers having been values no Windows gives (every animation and fade off, UI effects off and client-area animation off, where a Windows desktop answers TRUE for all nine), two of them the first two settings Word reads, the non-client metrics now read from the system metrics so two copies of a desktop's sizes cannot drift (a caption button was 32 wide against the metric's 46), and every action a program is answered leaving a reached row now (`spi_test`); Word's window classes are answered: its startup registers more than the 32 a fixed table held, which is measured now because each doubling leaves a row (the table grows to 64), and with a table that grows to the atom space instead `IfrRegisterWndClasses` is passed -- no `ErrorEid`, no `SHIP ASSERT`, no `BootRun {"SH_ErrorId": 13, "BootTask": "IfrRegisterWndClasses"}` and no "Word was unable to start. The reader is the whole `IXmlReader` over gala's own XML scanner, measured against Windows node by node and refusal by refusal (`xmllite_test`, 863 checks under gala and 862 on Windows 11, the same transcript and the same 24 error codes on both; ARCHITECTURE "xmllite"), ReadValueChunk and GetBaseUri among them, every attribute carrying the line and the column of its own name as Windows reports them, and every slot of the vtable wrapped so a run can be read through `trace_from=xmllite.dll!IXmlReader::<Method>` (OBSERVABILITY "Call tracing"). Two limits are left, each recorded where the program meets it: a parsed document type declaration -- DtdProcessing_Parse is refused and recorded (`IXmlReader::SetProperty(DtdProcessing Parse)`) rather than taken and ignored, because a parsed DTD is a DocumentType node, entities expanded in content and the attributes an ATTLIST gives their values, measured on Windows and none of it in `gala_xml`'s scanner -- and the writer.
 
 ### Robustness, live update, tooling
 
@@ -270,11 +278,11 @@ has a section under "Open items".
 | R7 | Live mocking: clock control, record/replay, device faults | in progress | clock control, record/replay of time and randomness, disk latency done |
 | R8 | Chain of trust for updates | in progress | steps 2-6 built; Secure Boot next |
 | R9 | Live update, kernel included | in progress | handover milestones (a)-(e) done |
-| OT | OpenTelemetry as the telemetry model | in progress | OT1 done; OT2: threads on every event, the process tree; next OT6's one query path for every session (`xtask observe`, `xtask query`) |
+| OT | OpenTelemetry as the telemetry model | in progress | OT1 done; OT2: threads on every event, the process tree; the kernel's own hooks take a screendump of each window as it goes up (`hook=window=shot`); next OT6's one query path for every session (`xtask observe`, `xtask query`) |
 | GR | Gap reports from real runs, straight to GitHub | planned | the ledger of a run that hit a gap or ended badly kept as a report, redacted, sent with the owner's consent, and turned into (or counted on) a `gap` issue; `gala gaps`, an intake beside the update feed |
 | SU | Security updates: where fixes come from and how they reach machines | planned | gala's dependencies, its own code, Windows' advisories, vendors' security releases for installed applications; delivery through R8 |
 | CS | Crash-safe: no hard resets, a kind crash screen | planned | the kernel restarts itself through R9's handover; the last-resort path saves and explains |
-| TM | A task manager for Windows and Linux programs alike | in progress | steps 1-4 done (`taskmgr`: one list of both personalities, gala's taskmgr.exe ending one of each, "Not responding", every metric's last minute as a sparkline); inspection next, then statistics (p50/p95/p99, the busiest threads, where they wait) and a Copy button for pasting a view into an agent |
+| TM | A task manager for Windows and Linux programs alike | in progress | steps 1-5 done (`taskmgr`, `taskstats`: one list of both personalities, gala's taskmgr.exe ending one of each, "Not responding", every metric's last minute as a sparkline, a Statistics view with each thread's p50/p95/p99 and where it waits, a Copy button that puts a view on the clipboard as text for an agent); inspection next (a process's threads with their stacks, its handles, Create dump file), then the statistics the kernel does not count yet (per-system-call latency, page faults, leak trends, lock contention) |
 | EX | A file explorer over every file system | in progress | steps 1-2 done (the drives and the WSL distributions in one tree) and part of 3-4 (`explorer`); next the namespace's rest (Desktop, Recycle Bin, context menus), file dialogs, drag and drop |
 | PK | `gala install` over winget manifests | in progress | zip/portable installs per user and machine-wide, NSIS installs and a real Inno Setup install (Inno Setup 7.1.1: installed with its Start menu shortcuts and `.iss` association, run, uninstalled), on the winget resolver (selection, dependencies, ARP matching); MSI and MSIX readers |
 | SN | Snapshots: whole machines, then single programs, from the command line | in progress | machine snapshots in xtask done (step 1); hot swapping gala's DLLs into a resumed snapshot done (step 1d: at your own risk, never a real run); the kernel too, alone or with DLLs in one plan (step 1e, the same rule); modules no process maps replaced whole and new ones added, every changed module taken by the flag alone (step 1f); next a failing CI run's snapshot as an artifact; program snapshots on R9's state format; `gala snapshot`, `restore`, `export`, `import` |
@@ -525,7 +533,8 @@ time, instead of waiting for flaky scenarios to point at each one.
   itself: `sched::schedule` panics when the thread giving up its CPU
   still holds a lock.
 - Checked and found sound: the scheduler's `prepare_wait`/`wait`/`wake`
-  protocol (preemption between them included), `on_cpu`, KArc's counts,
+  protocol (preemption between them: it does not block the thread,
+  ARCHITECTURE "Threads and scheduling"), `on_cpu`, KArc's counts,
   the heap's and frame allocator's single locks, keyed events,
   semaphores (`update_signal`), APC queueing against the alertable
   flag, termination requests against `wake_if_terminating`,
@@ -553,6 +562,41 @@ Windows first):
 
 **Done when**: each leftover has a test whose results match Windows and
 passes on gala and gala-um.
+
+### PS. Performance sweeps
+
+**Goal**: regular reads of existing code for one class of performance
+defect at a time, as HS does for correctness, instead of waiting for a
+slow scenario or a profile to point at each one. It complements "Current
+focus" item 12, which starts from workloads (`bench`, the scenarios'
+programs, Chromium, Python profiled against Windows) and fixes gaps in
+order of size; a sweep starts from the code and finds what those
+workloads do not exercise yet.
+
+**Rules**: a finding is fixed only after a measurement shows it: a
+`bench` entry run on Windows and gala (PERF.md "How to measure"), or a
+scenario's `nt:` line or profile, with the numbers in PERF.md. A finding
+nothing measurable confirms is recorded with why and left alone.
+
+**Classes to sweep** (each a sweep of its own; candidates already known
+in brackets):
+1. Work that grows with the system's size on a hot path: scans of every
+   thread, handle, socket or mapping (the profiler's earlier find:
+   `nt::thread::current` scanned every thread on each system call).
+2. Polling where an event would do (the `net` thread's 1 ms poll while a
+   card exists; virtio devices without interrupts: ARCHITECTURE
+   "Known limits").
+3. Fixed sizes that cap throughput or waste memory (TCP buffers: item
+   N4; virtqueue slot counts).
+4. Copies on data paths (frames copied in and out of virtqueue slots;
+   pixels copied in software on the desktop paths).
+5. Global locks under contention with several CPUs (the network stack's
+   single `STACK` lock; the shared run queue: item S4).
+6. Allocation on fast paths, and memory allocated up front that is
+   mostly unused.
+
+**Done when**: each class has had one sweep, its findings fixed or
+recorded, and its checklist kept in WORKFLOW for new code.
 
 ### S4. SMP, the rest
 
@@ -587,6 +631,43 @@ Linux sockets on the kernel's TCP stack (`lx::socket`, `lx_socket`).
 
 **Next**: busybox-w32's httpd and wget on the NT side, and the tcc-built
 Winsock client.
+
+### N4. TCP buffers that grow: receive window auto-tuning
+
+**Goal**: a TCP connection's buffers sized by its traffic, as Windows
+sizes them: the receive window grows with the connection's
+bandwidth-delay product (Windows' receive window auto-tuning, on by
+default), and a socket that carries little holds little.
+
+**Today**: a socket's buffers are allocated whole when it is made, 64
+KiB each way unless SO_RCVBUF/SO_SNDBUF ask for more (ARCHITECTURE "TCP:
+`net::tcp`"). TCP carries at most one window per round trip, so a
+download on one connection is capped at 64 KiB per round trip: about 64
+MB/s at 1 ms, 3.2 MB/s at 20 ms, 1.3 MB/s at 50 ms. QEMU's user network
+hides it (its round trips are short); a real network (item HW, the
+Office download, Edge) would show it. The same fixed size makes an idle
+connection hold 128 KiB and a listener on 0.0.0.0 256 KiB, against the
+stack's budget of a quarter of memory; that matters only to a workload
+holding thousands of connections, which none of the current targets do.
+
+**Steps**:
+1. Measure: a test program downloading a large file over a link with
+   added latency (about 50 ms) on gala and Windows; if gala's
+   throughput sits at the window-per-round-trip ceiling and Windows'
+   does not, this item is confirmed. If not, it is closed with the
+   numbers.
+2. smoltcp fixes a socket's buffers when it is made and advertises its
+   window from them; a gala patch to the vendored crate (between the
+   `gala: begin`/`gala: end` markers, THIRD_PARTY.md) lets a socket's
+   buffers grow, fallibly and charged to the owner (R6), with window
+   scaling negotiated for the largest size it may reach.
+3. Growth driven by the connection's measured bandwidth and round trip,
+   up to a limit; `events=net` logs each growth with its reason.
+4. Later, if a workload needs it: sockets that start small and grow on
+   demand, so idle connections and listeners cost little.
+
+**Design**: ARCHITECTURE "Networking" (the stack, TCP, the buffer
+budget).
 
 ### P1. Unmodified prebuilt programs
 
@@ -1369,19 +1450,13 @@ the kernel.
   Word draws with (ROADMAP OF).
 
 **Next**:
-1. `virtio_gpu_reset`'s QEMU wedge (open): once on CI, QEMU stopped
-   answering its monitor (no `x`, no `info registers`, no NMI) after the
-   guest started its program; not reproduced locally. A failed log now
-   carries every QEMU thread's stack when the monitor gives nothing:
-   the next occurrence says which thread holds QEMU, and whether the
-   device reset (`gpureset=`) is in it.
-2. G1's rest: shasha's pointer on the hardware cursor,
+1. G1's rest: shasha's pointer on the hardware cursor,
    WM_DISPLAYCHANGE and refitting maximized windows on a resize (a test
    resizing the display through QEMU's monitor), several scanouts as
    monitors, device interrupts instead of spinning, the boot splash on
    virtio-gpu (the screen is black from the driver's start until the
    desktop draws).
-3. G2's rest: a drawn triangle in `d3d11_test` (DXVK is in, but
+2. G2's rest: a drawn triangle in `d3d11_test` (DXVK is in, but
    nothing is drawn through the pipeline yet), then DXVK's d3d9 and
    d3d10core and its own tests, then vkd3d-proton 3.1 (d3d12,
    d3d12core) beside the program the same way. Drawing needs DXBC
@@ -1401,9 +1476,9 @@ the kernel.
    expects Windows' S_OK on Windows). It is replaced by a real compiler
    with DXVK: vkd3d-shader's HLSL compiler (Wine's d3dcompiler is built
    on it) behind this DLL's exports, PREBUILT.
-4. G4, GPU presentation: DXGI flip-model swap chains as resources shasha
+3. G4, GPU presentation: DXGI flip-model swap chains as resources shasha
    composes; then BR stage 5.
-5. G3, virtio-gpu 3D through Venus: **parked** (deferred by the owner
+4. G3, virtio-gpu 3D through Venus: **parked** (deferred by the owner
    until there is spare capacity; hardware partitioning and passthrough
    are out of scope).
 
@@ -1467,37 +1542,38 @@ use. Wanted next (the owner), its HID part first: it is what stands
 between gala and a machine of the owner's own, where the desktop comes
 up and cannot be touched.
 
-**Today**: nothing. The keyboard and mouse are PS/2, every device is
-polled, and xHCI is only listed among gala's own drivers under
-"Later". (The image boots from a USB stick through the firmware, not
-through gala.) What a machine without PS/2 devices gets is the
-diagnosis and nothing more: the input thread says `input: the PS/2
-controller (ports 0x60 and 0x64) never answered` (or which of the two
-devices answered, when one did) and stops, while the desktop keeps its
-clock, its windows and whatever input a presenter brings (scenario
-`no_i8042`, QEMU's `-machine q35,i8042=off`; ARCHITECTURE "Screen,
-devices and boot splash"). A laptop is the usual case: many have a
-PS/2 keyboard and touchpad behind the firmware's emulation, and the
-newest have neither.
+**Today**: USB keyboards and mice work, through gala's own polled
+xHCI driver and HID (ARCHITECTURE "USB"): the devices on the root
+ports at boot are enumerated, a keyboard is read in the boot protocol,
+a mouse through its report descriptor, and both go into the desktop's
+input as the PS/2 driver's events do. Scenario `usb_input`
+(`usbinput_test` on q35 with `qemu-xhci`, `usb-kbd`, `usb-mouse` and
+no PS/2 controller) types and clicks through QEMU's monitor. A USB
+Ethernet adapter (CDC-ECM or NCM) is the network card where there is
+no virtio-net card (scenario `usb_net`: QEMU's `usb-net`, an echo
+over TCP). Host tests drive the driver against a model of a
+controller. A machine with
+no PS/2 devices and no USB ones still gets the diagnosis (`input: the
+PS/2 controller (ports 0x60 and 0x64) never answered`, scenario
+`no_i8042`). The image boots from a USB stick through the firmware,
+not through gala.
 
 **Next** (each step test first):
 1. Device interrupts: MSI/MSI-X for PCI devices, the virtio devices
-   moved off polling first (their scenarios unchanged), as xHCI's
-   event rings need them.
-2. The xHCI driver and hubs, from Intel's published xHCI
-   specification and the USB 2.0/3.x specifications: rings, slots,
-   enumeration, control and interrupt transfers, hot plug, a device
-   unplugged mid-transfer. Host tests against a fake controller; a
-   scenario with QEMU's `qemu-xhci`, devices plugged and unplugged
-   through the monitor.
-3. HID: the boot protocol for `usb-kbd` and `usb-mouse`, then report
-   descriptors; `usb-tablet` gives an absolute pointer, into the
-   desktop's input as the PS/2 driver's events are (scripted screen
-   tests can then click by position). With steps 1 and 2 this is all a
-   real machine needs to be used: it comes before storage, and the
-   first test on hardware is the owner's own laptop (its internal
-   keyboard and touchpad are USB on the newest machines, and an
-   external keyboard and mouse are USB on every machine).
+   moved off polling first (their scenarios unchanged), then xHCI's
+   event ring (the driver polls it today, from the input thread).
+2. The rest of the xHCI driver (steps done: rings, slots, enumeration
+   of root ports, control and interrupt transfers, a stalled or failed
+   transfer, the USB Legacy Support handoff): hubs, hot plug, a device
+   unplugged mid-transfer, more than one controller, an
+   `events=usb` category; a scenario with devices plugged and
+   unplugged through the monitor.
+3. HID (done: the boot keyboard, the report-descriptor mouse): the
+   `usb-tablet`'s absolute pointer (scripted screen tests can then
+   click by position), composite devices whose HID interface is not
+   the first, and the first test on hardware, the owner's own laptop
+   (its internal keyboard and touchpad are USB on the newest machines;
+   a touchpad behind I2C-HID is not USB at all).
 4. Mass storage (bulk-only transport, SCSI commands) as a disk under
    gala's file systems; `usb-storage` in a scenario.
 5. What Windows programs see: `hid.dll` and HID collections, device
@@ -1513,9 +1589,9 @@ newest have neither.
 unplug, transfer errors and stalls in an `events=usb` category; the
 device tree in the state dump and in `gala devices`.
 
-**Design**: to be written in ARCHITECTURE with step 2 (the driver,
-the device tree, handover: the controller reset and devices enumerated
-again by the next kernel).
+**Design**: ARCHITECTURE "USB" (the controller, devices, reports and
+their limits); the device tree and handover (the controller reset and
+devices enumerated again by the next kernel) are written with step 2.
 
 ### WF. Wi-Fi: a dynamic interface, 802.11 and the Windows APIs
 
@@ -1577,10 +1653,10 @@ waits on DR):
 
 **The cheap way to a network on real hardware** meanwhile, which this
 item does not need: a USB Ethernet adapter over CDC-ECM or NCM on item
-USB's stack, both documented class specifications and no vendor driver
-at all. It gives a real machine a wired network as soon as USB's steps
-1 and 2 are in, and it exercises layer 1 above (a second interface
-that comes and goes).
+USB's stack, done in QEMU (`usb_net`, ARCHITECTURE "USB"; set up at
+boot, used when there is no virtio-net card, the static address until
+layer 1's DHCP). Left: a real adapter on the owner's laptop, and layer
+1 above (an interface that comes and goes).
 
 **Done when** (each layer): its tests pass; the lease, the scan
 results, the supplicant's state machine and every association failure
@@ -1636,7 +1712,8 @@ samples).
    the profile's top items on a release kernel (`cargo xtask profile
    --release`: the kernel is 22% of samples, 124 s in the kernel
    against 215 s for the debug kernel the gate boots, whose lockdep
-   alone is 13% of kernel samples). Done: the run edits of
+   alone was 13% of kernel samples before it read only the locks
+   held). Done: the run edits of
    `Vad::commit`, one status read per serial FIFO, demand-paged image
    views (they were the longest interrupts-off stretches). What is left
    is about 1% of a run each: demand-zero faults zeroing frames
@@ -1946,21 +2023,372 @@ need gala's.
    `ForcedXDpi` and `ForcedYDpi` in `Word\Options\Debug` -- every one a
    drawing or typing knob a fresh profile lacks as well, with no log
    among them, and the run ends at the same message at the same second.
-   Nor does Word trace: its ETW providers are the account of its own
-   work it would write down, and a startup registers 20 of them and
-   writes not one event, which the ledger says now -- an
-   `advapi32.dll!EventRegister(<guid>)` row for each, the name each
-   provider's traits give it beside it, and no write row of any of the
-   four forms (OBSERVABILITY "Missing-features ledger", ARCHITECTURE
-   "advapi32"). That is not a gap: TraceLogging builds an event's
-   payload only once a session has enabled the provider, so Office's
-   instrumentation is silent here for want of a listener and not for
-   want of anything gala owes it. Reading it therefore means gala
-   being that session -- keeping each registration's enable callback,
-   calling it for the providers a boot option names, and decoding
-   TraceLogging's self-describing events into the log -- which is the
-   next step on this question and the one thing in the run that would
-   carry Word's own words about the exit.
+   Word does trace, and its own words about the exit are in what it
+   traces. A startup registers 20 ETW providers and writes nothing of
+   its own accord, because TraceLogging builds an event's payload only
+   once a session has enabled the provider -- so gala is the session
+   (`etw=`, OT4, OBSERVABILITY "A session gala starts"), and under
+   `etw=*:255:0:4096 etw_from=WINWORD` the startup writes **353 events
+   from 8 providers**, every one of them WINWORD.EXE's. Every event is
+   a manifest provider's, whose field names live in a resource outside
+   the program, so what a line reads of one is the text its bytes
+   carried (`kernel/src/nt/etw/strings.rs`) -- and that text is Word's
+   account of its own failure, in this order:
+   `ErrorEid {"SH_ErrorId": 66, "SH_ErrorCode": 13}`, then
+   `SHIP ASSERT FAILED! {"wzTag": "qsqk"}`, then the message box, then
+   `BootRun {"SH_ErrorId": 13, "BootTask": "IfrRegisterWndClasses"}`.
+   The `(13)` the box shows is Word's own SH_ErrorId, and the boot task
+   it died in is `IfrRegisterWndClasses`: **Word registering its window
+   classes**. That is why nothing in the Direct2D ladder above explains
+   the box -- the drawing path Word walked is answered to its last
+   call, and the step it stopped on is a window class rather than a
+   frame -- and it is why the graphics measurements ruled themselves
+   out one at a time. The rest of the 353 is Office narrating the same
+   stretch: the virtual registry naming WINWORD.EXE's own path,
+   `Office.Performance.Boot` and six further activities started and
+   detached, 7 `Failed to register WER metadata` errors, 27
+   `RegistryWrapper::ReadFromOrapi > Registry read failed` lines, a
+   `Use of CForegroundDispatcher outside of liblet initialization`, and
+   after the box `WordShutdown` and AirSpace's compositor finishing its
+   device. That boot task is answered. The table those
+   classes went in held a fixed 32 of them -- eight already spent on
+   the built-in control classes `controls.rs` registers, though those
+   are registered lazily and a program gets all 32 until it asks for
+   one -- and a full table answered 0 with ERROR_NOT_ENOUGH_MEMORY and
+   said nothing at all, which is why the ledger carried no row while
+   Word died of it. The table grows now: 32 slots on the process heap,
+   doubled as they fill, bounded by the application atom space
+   (16384) because every class has an atom, which is Windows' own
+   bound and not a number gala chose; a slot's index is its class's
+   atom, so register and unregister no longer leak atoms and no two
+   live classes can share one; a refusal records the class name with
+   the slots held, and each doubling records the size it reached
+   (ARCHITECTURE, OBSERVABILITY, `wndclass_test`: 200 classes, their
+   atoms distinct, the table growing 32-64-128-256). What Word needed
+   is measured by that row: **the table grows to 64**, so Word's
+   startup registers more than 32 classes and the 33rd was the one
+   refused. With it, `IfrRegisterWndClasses` is passed -- the
+   `ErrorEid`, the `SHIP ASSERT`, the `BootRun` and the (13) box are
+   all gone from the run, which lasts 36.6 s where it lasted 32.3 s and
+   writes 393 events from 10 providers where it wrote 353 from 8. That
+   is measured on a fresh disk, not a reused one: Word's own crash
+   state makes the run after a crashed one open with its safe-mode
+   question instead (WORKFLOW "Word's own crash state").
+   The exception that stopped Word next is answered: an exception
+   raised inside a user APC reaches the handler of the frame the APC
+   interrupted, as it does on Windows. `Mso30win32client.dll` raised
+   0xe0000002 through kernel32's RaiseException (record flags 0x80,
+   EXCEPTION_SOFTWARE_ORIGINATE) from an APC routine, and gala's
+   dispatch asked **0 handlers** before ending the process: the walk
+   stopped at `ntdll.dll+0xca85` with **no unwind data found**, inside
+   `KiUserApcDispatcher`, which was a `naked` Rust function. A naked
+   function has no prologue for the compiler to describe, so LLVM emits
+   no `.seh_proc` and no `.pdata` entry, and a walk that reaches such a
+   frame ends there -- it was the only entry point of ntdll's without
+   one, which is why an exception raised in ordinary code unwound and
+   one raised under an APC did not. The fix is in two halves, both
+   needed: the dispatcher is assembly in `testntdll/src/seh.rs` and
+   `seh_arm64.rs` beside KiUserExceptionDispatcher, with its unwind
+   directives by hand, and the kernel's x64 APC frame carries a machine
+   frame at `APC_MACHINE_FRAME_AT` (0x500) built from the CONTEXT it
+   resumes, which `.seh_pushframe` reads -- the CONTEXT alone cannot
+   serve, because the frame is aligned down and the interrupted rsp is
+   at no fixed distance from it. ARM64 needs no machine frame: one
+   unwind code, MSFT_OP_CONTEXT, says a whole CONTEXT is at sp.
+   `user/apc_test` raises an exception in an APC and catches it below
+   the alertable wait that ran it, checking that the handler is asked
+   once, with the APC's code, for apc_guard's establisher frame, and
+   that RtlUnwindEx resumes it: without the fix it dies in 280 ms with
+   Word's own crash shape (3 frames unwound, 1 with no unwind data, 0
+   handlers asked).
+
+   The delay load that ended Word next is answered: gala's wtsapi32
+   exports `WTSRegisterSessionNotificationEx` and
+   `WTSUnRegisterSessionNotificationEx` beside the pair without the
+   `Ex`, which is the one WWLIB delay-loads. `hServer` is ignored:
+   WTS_CURRENT_SERVER_HANDLE is the only handle a caller can hold while
+   WTSOpenServer, which is what hands out any other, is not exported.
+   Every registration leaves a ledger line of its own ("unsupported",
+   the caller's dwFlags as the detail), because gala sends no
+   WM_WTSSESSION_CHANGE -- its session never connects, disconnects or
+   locks -- so a program whose startup waits for one has that line and
+   nothing else to say why. `office_api_test` registers and unregisters
+   a window of its own in both forms, for NOTIFY_FOR_THIS_SESSION and
+   NOTIFY_FOR_ALL_SESSIONS; without the implementation the program does
+   not load at all (STATUS_ENTRYPOINT_NOT_FOUND in 66 ms, both missing
+   imports in the ledger). The run that follows holds no 0xc06d007f
+   anywhere: both forms are reached, at 37.0 s and 41.0 s, and recorded.
+
+   What ends Word now is 400 ms after that registration and is Word's
+   own report: `Mso30win32client.dll` raises 0xe0000002 through
+   kernel32's RaiseException from a user APC, 24 frames unwind and 9
+   handlers are asked -- four of them passing it on -- and none takes
+   it, so WINWORD ends 33.0 s into its own run with consolerun behind
+   it. One window of Word's own reaches the screen, unnamed; the run
+   ends before the splash. The unwind itself is sound this time: the
+   single frame with `no unwind data found` is `NtQuerySystemTime`'s
+   16-byte syscall stub, the rip the APC interrupted, a leaf that needs
+   no entry (ntdll's `.pdata` starts above its 209 stubs).
+
+   The nearest named gap, 127 ms before the raise, is **not** what
+   Office is reporting: `advapi32.dll!CredEnumerateW`, a missing export
+   at the end of a long identity stretch
+   (`Identity/ServiceAuthInfoCache`, `IdentityCRL`,
+   `CredStoreKeyToAuthScheme`, and `WebAuthenticationCoreManager`, which
+   RoGetActivationFactory refuses). A throwaway export that answers as
+   Windows answers a user with nothing stored -- FALSE with
+   ERROR_NOT_FOUND -- was measured against the whole run: the function
+   leaves the list of functions gala lacks, Office asks it and goes on,
+   and the same 0xe0000002 is raised 650 ms later than before (33.7 s
+   against 33.0 s into Word's own run). A gap next to a crash is a
+   suspect, not a cause, and a probe run costs less than a credential
+   store would have. What raises it is named now, and the decision was not the
+   dying thread's. kernel32's RaiseException is no system call, so
+   `stack_at=` cannot be armed on it -- but the suspension beside it
+   can: with `stack_at=NtSuspendThread:4 stack_words=400` the two worker
+   threads that suspend the dying thread both call from
+   `Mso30win32client.dll+0x8e4a70`, and the report's own APC record
+   names the routine that raises in its context,
+   `Mso30win32client.dll+0x8e4ac0` (the unwind's frame above the raise,
+   `+0x8e4aac`, is *below* that entry, so it is another function and
+   reading the routine off the stack would have named the wrong one). **This is Office's own cross-thread fail-fast**: a
+   worker suspends the victim, queues a user APC that raises 0xe0000002
+   there, and resumes it. The victim's stack and last calls then
+   describe the victim -- its main thread was in a C++ wait
+   (`msvcp140.dll+0x12adf` under `Mso20win32client`, `MSO.DLL` and
+   `Mso40UIwin32client`), which is what 24 of those frames are -- so a
+   report that prints only the dying thread's calls cannot explain a
+   death another thread decided. Every report now names the user APC a
+   thread was last given, who queued it and where from, and prints
+   **that** thread's last calls as well (OBSERVABILITY "Who queued a
+   user APC", scenario `crash_apc`). Word's own report now reads
+   `routine 0x3ff7f8734ac0 (Mso30win32client.dll+0x8e4ac0), queued by
+   pid 12 tid 272, called from 0x3ff7fff8b67b (kernel32.dll+0x4b67b) at
+   40599 ms`, and tid 272's last calls are `NtProtectVirtualMemory`,
+   `NtQueueApcThreadEx2`, `NtResumeThread`, `NtSetInformationThread`
+   refused 0xc0000022, `NtWaitForSingleObject`,
+   `NtQueryInformationProcess`, `NtDelayExecution` -- the queue and the
+   resume of the fail-fast in order, from a thread that reaches it
+   through gala's own `QueueUserAPC`. Two things follow. The refused
+   `NtSetInformationThread` is a gap with no record of its own -- the
+   only 0xc0000022 that call can return is an access check on the thread
+   handle, and a refused check leaves nothing in the ledger, which is a
+   piece of work of its own. And the address the record can hold is the
+   wrapper's, so the whole stack of that one call is what names the code
+   that decided, which `stack_at=NtQueueApcThreadEx2:16
+   stack_from=mso30win32client stack_words=400` asks: the run's only
+   such call is Word's own (pid 12, tid 276), and the words nearest its
+   stack pointer are `kernel32.dll+0x4b67b`,
+   `Mso30win32client.dll+0xd9b398`, `+0x8e4a70` -- the address the
+   suspension's mark names as well -- `+0x8e4be5` and `+0x652686`.
+   **The thread that ends Word is Office's own code in
+   `Mso30win32client`**, reached from `+0x652686`, and the suspend, the
+   queue and the resume all leave from the one function at `+0x8e4a70`.
+   The capture is a scan and not an unwind (OBSERVABILITY "Scanned, not
+   unwound"), so a value further up is one this stack held at some point
+   rather than a live frame -- `advapi32.dll+0x1b86b` at `rsp+0x180`,
+   `WWLIB.DLL+0x1e6abb1` at `rsp+0x570` -- and plain data is named too
+   (`user32.dll+0x0` is that module's base).
+
+   Where the victim was *is* an unwind, and it is in gala's own code:
+   frames 4 and 5 of this run's report are `advapi32.dll+0x1cb05` and
+   `+0x1b952`, called from Office's `Mso40UIwin32client` under
+   `Mso50win32client`, `Mso98win32client` and `MSO.DLL`, and that
+   thread's last calls are registry ones (`NtOpenKey`,
+   `NtQueryValueKey` answering 0x80000005, `NtSetValueKey`, `NtClose`).
+   Read against the binary's own tables, `+0x1b952` is 0x112 into
+   advapi32's exported `EventRegister` (one function, 0x1b840..0x1baa3
+   in `.pdata`, no other export at that entry) and `+0x1cb05` is 0x245
+   into an unexported function just after `TraceEvent`: **Word's main
+   thread is registering an ETW provider when the fail-fast reaches
+   it.** That is where it was and not what it waited for: the
+   ledger dates that provider's registration to `first` 41292 and
+   `last` 41292, the millisecond of the kill, so the thread had just
+   stepped into it, and an earlier run was killed in a C++ wait
+   (`msvcp140.dll+0x12adf`) instead.
+
+   What repeats is the point of Word's own startup. The two clock lines
+   around consolerun's launch put Word's start between 8773 ms and
+   10161 ms of uptime, so this kill at 41292 ms is 31 to 32.5 s into
+   Word's run, beside the 33.0 s and 33.7 s of the two runs before it --
+   three builds apart, the same place in the sequence. And Word gets
+   further than any report of the crash suggests: it creates a D3D10
+   device, registers 64 window classes and reaches
+   `desktop: shown window ''` one line before the suspension, so the
+   window exists and has no title yet.
+
+   What the last second holds is one wall. Office asks for an identity:
+   `IdentityCRL` and six `ServiceAuthInfoCache` keys are absent,
+   WinRT's `Windows.ApplicationModel.Core.CoreApplication` and
+   `Windows.Security.Authentication.Web.Core.WebAuthenticationCoreManager`
+   have no DLL to come from, `SetWindowsHookExW(global)` is
+   unsupported, and then the last three gaps of the run arrive in
+   order: `user32.dll!WaitForInputIdle` at 40856 ms,
+   `wininet.dll!InternetOpenA` at 40986 ms and
+   `advapi32.dll!CredEnumerateW` at 41205 ms, each a missing export and
+   each its only hit. The fail-fast follows 87 ms after the last of
+   them.
+
+   Those three lines are probes and not calls. An export that exists
+   only as a poison stub lives in `.gstub`, which gala's ntdll keeps
+   out of GetProcAddress on purpose, so a program asking for an
+   optional function gets NULL and takes its fallback instead of dying
+   (`user/gala_stubs/src/lib.rs`). A `missing export` line is therefore
+   weaker evidence than it looks -- **except when the program binds it
+   by delay load**, where the same absent export ends the process with
+   0xc06d007f and the crash report names it. Which of the two a row is
+   no longer has to be guessed: a name gala exports and has not
+   written is a `stub refused` row and a name gala has not got is a
+   `missing export` one (`loader_test`). Both are on triage's
+   "functions gala lacks" line, since each is a function to write; the
+   first says the export is already there.
+
+   Which is what the run before this one did. With the same scenario
+   and the fail-fast absent, Word ran 2 s further and died at 35479 ms
+   of its own run on `delay load of USER32.dll!SetUserObjectInformationW`,
+   having probed `wininet.dll!InternetOpenA` 236 ms earlier. So Word
+   has two walls at the same point of its startup, and which one it
+   reaches first varies between runs: Office's watchdog ends it from
+   another thread, or its main thread gets a little further and the
+   delay load ends it. The second is the one with a name, no fallback
+   and no store behind it, and both it and the probe beside it are
+   answered now, each measured on this machine's Windows before gala
+   saw it: `SetUserObjectInformationW` and `SetUserObjectInformationA`
+   (`user32_test`, whose 60 new checks were validated against real
+   Windows by a probe built from the same source, 0 of them failing
+   there, before gala ran one) with `InternetOpenA` beside them
+   (`wininet_test` and its WOW64 twin).
+
+   Three things the measurement settled that gala had wrong, none of
+   them guessable from the documentation: `UOI_IO` is a desktop's alone
+   and a window station answers ERROR_INVALID_FUNCTION, where gala
+   answered the flag for both; the setter has two disjoint routes told
+   apart by the handle, the TIMERPROC exception suppression taking
+   `GetCurrentProcess()`'s pseudo handle and refusing a real handle to
+   the same process with ERROR_INVALID_PARAMETER; and WinINet validates
+   its access type, so INTERNET_OPEN_TYPE_PROXY without a proxy name
+   and a number that is no access type are both
+   ERROR_INVALID_PARAMETER, where gala refused the two together as
+   unsupported proxies. Measuring the setter also cost a crashed
+   PowerShell: real user32 does not probe `pvInfo`, so a NULL one
+   faults the caller, which is the one case the test leaves out (gala
+   answers ERROR_INVALID_PARAMETER there, its own choice).
+
+   Rebuilding the 32-bit twin named a fourth divergence, in msvcrt:
+   today's mingw-w64 i686 runtime reaches stdio, MB_CUR_MAX and the
+   environment through `__p__iob`, `__p___mb_cur_max` and
+   `__p___initenv`, three exports real msvcrt has and gala's lacked, so
+   `wow64_wininet_test.exe` could not be rebuilt from its own source
+   and run until they were added -- a gap that would have met anyone
+   rebuilding a 32-bit C test with the packages WORKFLOW names
+   ("A 32-bit C program on msvcrt").
+
+   What gala still will not do it says instead of guessing: a session
+   with a proxy to route through, and INTERNET_FLAG_ASYNC, which
+   Windows gives a handle for and gala refuses rather than hand out a
+   session whose operations complete before returning and so never
+   report completion to a callback waiting for it -- a refusal the
+   caller sees at once where a handle would hang it. If Office turns
+   out to open its session asynchronously, that refusal is the next
+   thing to revisit, and the measurement it needs is what a request on
+   an async session returns on Windows.
+
+   Word's startup is rerun next to see which of its two walls it
+   reaches now. What the deciding thread polled before it gave up stays
+   open behind that, and the system-call event stream is the instrument
+   for it, since the flight recorder's 24 calls are shared by every
+   thread and tid 276's had already been pushed out of the ring by the
+   victim's own registry work.
+
+   One hazard to know before using that stream on Word: with
+   `events_match=<text>` set, `syscall_pid_wanted` answers no for every
+   process until some process's command line matches, so a needle that
+   matches nothing disables the stream and every `stack_at=` capture at
+   once, and `0 captures of the n asked for, 0 calls passed over` reads
+   the same as "nobody called it" (`kernel/src/events.rs`). The two
+   probe runs above were read that way for a while before the crash
+   reports said otherwise.
+
+   Naming the function behind a `module+offset` is hand work today, and
+   the nearest export below an address names the wrong one whenever the
+   right one is not exported: `+0x1cb05` reads as `TraceEvent+0x245`
+   that way, 0x10 past a stub a few bytes long, while `.pdata` places
+   it in a 590-byte function of its own. gala builds these DLLs, so the
+   tables are at hand -- teaching `cargo xtask triage` to name the
+   function behind every address in gala's own modules is a piece of
+   work of its own, and the one that makes the reports above readable
+   without a script on the side.
+
+   The credential store is answered as a machine with no credentials
+   (`user/advapi32/src/cred.rs`, `credman_test`, ARCHITECTURE
+   "advapi32"): CredEnumerateW validates its arguments as Windows does
+   -- an unknown flag bit beats the known one
+   (ERROR_INVALID_PARAMETER), CRED_ENUMERATE_ALL_CREDENTIALS with a
+   filter is ERROR_INVALID_FLAGS, an empty filter is not a missing one
+   -- and then answers FALSE with ERROR_NOT_FOUND, Count 0 and
+   Credentials NULL, leaving a row that carries the flags and the
+   filter's length. CredFree frees nothing, because nothing was handed
+   out, and records the buffer it is given. What is still a gap is a
+   store: CredReadW, CredWriteW and CredDeleteW are in advapi32's
+   `unimplemented_exports!` and end the process when called, which is
+   right for a probe and fatal for a delay load. The program that needs
+   one of them is what decides their shape, and `credman_test` is where
+   it is measured.
+
+   That this gap cost a run to find is why the triage names every
+   missing export and import the ledger holds, however few its hits
+   (the busiest thirty, named in full). A function gala lacks is not
+   like the other gaps: it is always one gala should have, never the
+   program's own doing, and a single hit is enough to end a program.
+   The line counts every `missing export` the ledger holds, including
+   exports of DLLs gala did not write: thirty of the 133 entries in a
+   later run are Office probing its own `c2r64.dll` for functions a
+   newer Click-to-Run has (`SaveRecording`, `StartProgressAgent`,
+   `HandleLoadIconW`), which are no gap of gala's. Nothing in the ledger
+   says whose a module is, so telling them apart is a piece of work of
+   its own.
+
+   The line is 131 entries long in this run and
+   `advapi32.dll!CredEnumerateW x1` is on it, while the ledger's top
+   five by hits, out of 463 entries, names none of the three functions
+   that have ended Word so far.
+
+   Who suspended a thread is now recorded (`nt/thread.rs`,
+   OBSERVABILITY "Suspensions", `user/suspend_test`): every raise and
+   every drop of a suspend count keeps a mark on the thread -- who
+   asked, where that thread called from, the count the call left behind
+   -- which every thread dump prints beside a thread that is suspended
+   or parked, together with the rip it is parked at, and a refused
+   suspension or resume is recorded with the status the caller is
+   answered with. What it says about Word so far is that nothing
+   mysterious stops its main thread: tid 16 is created suspended by
+   consolerun's CreateProcess (kernel32+0x30d5d) and resumed at once,
+   and OfficeClickToRun starts 25 threads of its own the same way --
+   which is why that pair is counted and not printed. The suspended main
+   thread the 900 s run's dump showed has a culprit of its own shape
+   now: tid 276 suspends tid 16 through kernel32's SuspendThread
+   (+0x6fd7) and resumes it at once (+0x62d7), 400 ms before the crash
+   above, and tid 272 suspends itself the same way -- so a run that
+   parks tid 16 for good names the thread that did it instead of
+   leaving a bare count. Loud in
+   the same stretch, and not yet tied to anything: Word asks again and
+   again for the WinRT identity factory
+   `Windows.Security.Authentication.OnlineId.OnlineIdSystemAuthenticator`,
+   which RoGetActivationFactory refuses with REGDB_E_CLASSNOTREG (the
+   loader then looking for `windows.security.authentication*.dll`,
+   which are not there), at 138 s, 348 s and 770 s -- a retry that
+   spreads out rather than a wait that ends. A program whose own
+   handler never gets asked was a gap of the same kind the class table
+   was, one layer down; what is left here is a handful of named
+   functions and no record of their absence.
+   The same silent-refusal shape is still in user32's other fixed
+   tables, each to be measured against a real program rather than
+   widened: `accel.rs` 32 accelerator tables (`MAX_TABLES`), `menu.rs`
+   64 items per menu (`MAX_ITEMS`, which a Word menu passes on its
+   own) and 512 menus, `timer.rs` 128 timers, `surface.rs` 16 foreign
+   surfaces. All four answer 0 or false when full and record nothing,
+   so a program they stop leaves a run with no trace of why -- the row
+   is the cheap half of that work and comes first.
    An absent key names nothing it was asked for, so a key seeded empty
    is how a program is made to say what it wanted: the `value` events of
    `events=file` then carry each name. Office's own logging switch,
@@ -2056,8 +2484,9 @@ need gala's.
    only a dead word on those stacks. Excel's ends with EXCEL.EXE raising 0xc06d007f after 30 s: the
    delay-load helper's "not found" for user32's WaitForInputIdle, the
    one gap its run names -- nothing of Office's shared code fails in
-   it, so Excel's next step is that function and a rerun. The ledger's
-   25 missing `c2r64.dll!` exports are not a gap: they are the AppV ISV
+   it, and that function is answered now (the OF cell), so Excel's next
+   step is a rerun. The ledger's 25 missing `c2r64.dll!` exports are not
+   a gap: they are the AppV ISV
    shim's optional hooks (`EnsureFile`, `LoadRange`, `StreamFault`,
    `HandleLoadIconW`, ...), and the real `C2R64.dll` the ClickToRun
    directory holds exports none of the 25 either (101 exports,
@@ -4019,7 +4448,11 @@ need gala's.
      codes; the round trip of an unsigned license is gala's own, which
      Windows refuses). Integrator.exe now installs Office's licenses
      through it (SLInstallLicense, SLGetSLIDList, SLGetLicenseInformation
-     in the ledger) and exits 0. The next integrator.exe died of
+     in the ledger) and exits 0. WINWORD resolves one more of the API by
+     name, `SLGetProductSkuInformation` (named by a stack capture at the
+     ledger's missing-export row: MSO 3.0's client through
+     GetProcAddress), which answers out of the SKU's generic public
+     end-user license. The next integrator.exe died of
      0xc06d007f (delay-loaded function not found):
      `CRYPT32.dll!CryptSIPAddProvider`, a named stub. Done: crypt32's
      CryptSIPAddProvider and CryptSIPRemoveProvider (ARCHITECTURE
@@ -4074,8 +4507,10 @@ need gala's.
      setup.exe delay-loads are the XML reader subset alone (heaps, error
      objects, a reader over a buffer of text with its settings and its
      position, WsReadToStartElement, WsReadStartElement,
-     WsReadEndElement and WsReadType under both element mappings; no
-     channel, no service proxy, no security binding), reading the
+     WsReadEndElement and WsReadType under both element mappings, for a
+     string, a number and a struct described by its
+     WS_STRUCT_DESCRIPTION; no channel, no service proxy, no security
+     binding), reading the
      document node by node with `gala_xml`'s `Scan` so that a malformed
      one fails at the read that reaches it, as Windows' reader does, and
      reading one node ahead as Windows' reader does, which is what its
@@ -4688,7 +5123,39 @@ StackBuilder find every msvcrt, oleaut32 and ole32 import; version and
 msvcrt have nothing left the surveyed programs import. The survey
 (`tools/import_survey.py` over user/bin, the JDK, PostgreSQL, FileZilla
 Server and LocalDB) finds no missing static import in these DLLs: what
-is left is delay-loaded or stubbed.
+is left is delay-loaded or stubbed. What a program looks up at run time
+is no longer invisible (step 9): kernel32's GetProcAddress records every
+lookup, found or not, as a ledger row naming the module, the export and
+the caller's module, `tools/lookup_survey.py` reports a run's rows the
+way `import_survey.py` reports a PE's imports, and `tools/api_coverage.py
+--lookups <key>=<log>` adds them to a program's measure (WORKFLOW "API
+coverage"). `getprocaddress_test` is the test, its answers real
+Windows': ERROR_MOD_NOT_FOUND for a handle the loader does not know,
+decided before the name is read; ERROR_INVALID_PARAMETER for ordinal 0,
+which a null name pointer is; ERROR_INVALID_ORDINAL for an ordinal with
+no export and ERROR_PROC_NOT_FOUND for a missing name, told apart; a
+case-sensitive name; no GetProcAddressW or A; and a successful lookup
+leaving the thread's last error as it was. Two of those were gaps the
+test found (a bad handle answered ERROR_PROC_NOT_FOUND, ordinal 0
+ERROR_INVALID_ORDINAL) and are now answered in kernel32, which is also
+what keeps the loader from reading an export table at an address that is
+no image. One limit named: for a module with no export directory at all
+Windows answers ERROR_INVALID_ORDINAL to ordinal 0 where gala answers
+ERROR_INVALID_PARAMETER -- programs ask this of DLLs, which have a
+directory. And in a WOW64 process the caller reads `?`: the 32-bit walk
+follows the chain of saved frame pointers, which the x86 builds do not
+keep, so a row there names the module and the export and not who asked
+(`wow64_k32_test`'s rows; the 64-bit rows carry the caller). A Word startup's rows (before the lookup rows existed, so its
+gaps carry no caller) are 132: 90 are libgcc's
+`__register_frame`/`__deregister_frame` probe in 45 modules, and 42 are
+names in 8 modules it looked for and gala has not got -- c2r64's 28
+Click-to-Run entry points, ntdll's NtDeleteFile,
+NtQueryDirectoryFileEx, NtQueryFullAttributesFile and
+RtlConvertDeviceFamilyInfoToString, kernel32's GetCurrentDirectoryA and
+OOBEComplete, ole32's CoGetInstanceFromFile and OleRegEnumFormatEtc,
+userenv's DeriveAppContainerSidFromAppContainerName and
+GetAppContainerFolderPath, kernelbase's WerRegisterCustomMetadata,
+sppc's SLSetAuthenticationData and user32's InheritWindowMonitor.
 
 **Next** (what is left, by DLL):
 1. ole32: CoRegisterMallocSpy (sqlmin; the task allocator would call the
@@ -4718,6 +5185,16 @@ is left is delay-loaded or stubbed.
    DrawEdge/DrawFrameControl, window placement), gdi32 (16: metafiles,
    font enumeration), kernel32 (13), comdlg32 (4), oleacc, winmm's
    PlaySoundW, ws2_32's inet_pton/inet_ntop (GnuTLS).
+9. The 42 run-time lookups the Word startup above names, now that they
+   are recorded: c2r64's 28 Click-to-Run entry points are Office's own
+   DLL and belong with the Click-to-Run work, and the rest are ordinary
+   exports (ntdll's four, kernel32's GetCurrentDirectoryA and
+   OOBEComplete, ole32's CoGetInstanceFromFile and OleRegEnumFormatEtc,
+   userenv's two app-container functions, kernelbase's
+   WerRegisterCustomMetadata, sppc's SLSetAuthenticationData, user32's
+   InheritWindowMonitor). A run of each of the other programs
+   (`--lookups`) would name theirs the same way; no run but Word's has
+   been read yet.
 
 
 ### WD. Windows divergences: the test programs on real Windows
@@ -5764,19 +6241,11 @@ the next breakthroughs).
    GIO's mount monitor), inotify (`lx_inotify`: GIO's file monitors),
    setfsuid and setfsgid (`lx_fsid`), a process's name after execve in
    the log (`lx_gimp_batch`: `process gimp-console-3.2`), seccomp: strict
-   mode, filters enforced, the probes (`lx_seccomp`). Open: once, in a
-   full parallel run of the `lx_` scenarios, `lx_gimp_batch`'s file-png
-   plug-in (the load of in.png, its result right) printed "gimp_flush():
-   error: Broken pipe" at its end: it wrote after GIMP had closed its
-   pipe. Seen once more, in CI on a host at load 5.9 for 4 CPUs: that
-   time two plug-ins at once, file-png and script-fu, each of which had
-   taken far longer than on an idle host (521 ms and 1670 ms), while
-   gimp-console was still running (it exited 5.7 s later). A third
-   sighting, again in CI (host load 5.6 for 4 CPUs), was file-png alone,
-   so two plug-ins at once is not what it takes. Every sighting is a
-   slow plug-in on a loaded host, which puts the question at the
-   plug-in's last write and not at a reader that had gone; the cause is
-   not found yet.
+   mode, filters enforced, the probes (`lx_seccomp`). `lx_gimp_batch`'s
+   file-png plug-in sometimes ends with "gimp_flush(): error: Broken
+   pipe" on Linux too: GIMP 3.2 closes a plug-in's pipes when its
+   procedure returns, while the plug-in still writes GP_QUIT; the
+   comparison accepts that line (WORKFLOW "GIMP").
 10. Inkscape (the owner): Ubuntu 26.04's Inkscape 1.4.3 (LINUX_ROOTS
    "inkscape"), first in batch mode (`lx_inkscape_batch`: in.svg rendered
    to a PNG Ubuntu's byte for byte; WORKFLOW "Inkscape") and its window
@@ -5823,14 +6292,22 @@ site answers on `https://gala-os.com` and nothing else. The feed has its
 own name as well: `updates.gala-os.com` is a proxied R2 custom domain in
 front of the release bucket, and `FEED_URL` in release.yml points at it
 rather than at R2's rate-limited development URL.
+The page also shows the roadmap, read from this file's "Status at a
+glance" tables when the site is built (so a change here republishes
+it), and the API coverage: how many of Windows' named functions gala's
+DLLs export, and how many of what each prebuilt program imports
+(WORKFLOW "API coverage").
 
 **Next**:
 1. Verify ownership in Google Search Console and Bing Webmaster Tools,
    which is a sign-in and so is done by hand. Search Console's DNS method
    wants a TXT record on the apex, in the same Cloudflare zone.
-2. The owner's own screenshots of gala running, replacing the two crash
+2. Refresh the API coverage figures as DLLs gain exports (they are
+   measured, not computed by the build: WORKFLOW "API coverage"), and
+   add the dynamic imports once AG step 9 records them.
+3. The owner's own screenshots of gala running, replacing the two crash
    screens the site shows now (`web/public/shots/`, listed in `App.tsx`).
-3. Open: whether the ARCHITECTURE map is generated from the document's
+4. Open: whether the ARCHITECTURE map is generated from the document's
    headings instead of restated in `web/src/content.ts`, which would stop
    the two drifting apart.
 
@@ -5939,7 +6416,7 @@ on the seams item PT prepared: native ARM64 Windows programs
   arguments (the registers it made the call with: ARM64's x0 is both
   the first argument and the result).
 - The x64 test programs run on ARM64 as twins (`ARM64_TWINS`:
-  `arm_<name>`, the x64 scenario's expectations; 156 of them, with the
+  `arm_<name>`, the x64 scenario's expectations; 186 of them, with the
   network, single-CPU and shipped-program cases): ProcessPrng from the
   kernel (RNDR), RtlCaptureStackBackTrace, NdrClientCall2 and rpcrt4's
   guarded calls, the native machine (KUSER_SHARED_DATA, IsWow64Process2)
@@ -5963,7 +6440,7 @@ on the seams item PT prepared: native ARM64 Windows programs
   argument order, the open flags, `struct stat` and `struct
   epoll_event`, AT_HWCAP, seccomp's architecture and strict mode, the
   signal frame (fpsimd_context), the thread pointer kept across
-  switches; the Linux test programs built for aarch64 (40 `arm_lx_*`
+  switches; the Linux test programs built for aarch64 (50 `arm_lx_*`
   twins, their transcripts real Linux's). Copy-on-write fork now works
   wherever frames are numbered above the managed count (QEMU `virt`'s
   memory starts at 1 GiB).
@@ -5998,7 +6475,7 @@ on the seams item PT prepared: native ARM64 Windows programs
   (14: the handover, idle, busy and blocked programs, versions with
   the `handover_next` build for aarch64, sockets).
 - The event stream on aarch64: a host file written through semihosting
-  (`events_file=`); session_test runs there.
+  the host names per run (`events_host`); session_test runs there.
 - CI runs the aarch64 scenarios in its boot shards, under QEMU's
   emulation (TCG on GitHub's x86-64 runners).
 
@@ -6009,43 +6486,331 @@ on the seams item PT prepared: native ARM64 Windows programs
    on x64: their console programs never made it live);
    `desktop_at_boot` and `arm_desktop_at_boot` boot as the images do and
    check the desktop, the start menu from the Windows key and from a
-   click. Left: item 1 below (the popup hang),
-   and the hardware a real machine has (item HW). The aarch64 image's
-   command line is the twin's; x64's adds the Go programs.
-1. `arm_lx_wl_popup`'s hang (open): once on CI, wl_popup_test blocked
-   reading its socket in a roundtrip after the "anchor bottom" popup's
-   commit while the server's thread waited too (a wakeup lost, or a
-   request answered with nothing; the server had served 79 requests
-   and had no events waiting); not reproduced locally (0 of 224 boots
-   with 4 at once beside 2-3 busy host loops), nor on CI since. The
-   state dump now says which (`a round would find work`, each
-   client's socket) and names Linux calls in the flight records.
-2. User mode, the rest: the desktop Linux applications run on aarch64
-   from their roots' arm64 builds (`DEBS_ARM64`): GTK (`arm_lx_gtk`,
-   `arm_lx_gtk_x11`), xterm, a distribution's desktop, GIMP and
-   Inkscape (`arm_lx_xterm`, `arm_lx_xdesktop`, `arm_lx_gimp(_batch)`,
-   `arm_lx_inkscape(_batch)`). arch_prctl_test and signal_test stay x86_64's (the
+   click. Left: the hardware a real machine has (item HW). The
+   aarch64 image's command line is the twin's; x64's adds the Go
+   programs.
+1. `arm_lx_wl_popup`'s hang (done): wl_popup_test blocked for good
+   reading its socket in a roundtrip whose answer the server had
+   written. The cause its state dump fits: the timer preempted the
+   client between `prepare` and the second look of
+   `lx::unix::wait_on` (the answer had come before `prepare`, its wake
+   finding the thread running), and preemption then blocked it as
+   `wait` would. Fixed by the invariant "preemption never
+   blocks a thread" (ARCHITECTURE "Threads and scheduling"). Regression:
+   `onecpu_lx_unix_wait` and its twin widen that window in every
+   AF_UNIX wait (`failpoint=unix_wait:spin:30`, one CPU, unix_test's
+   ping-pong with a forked peer) and must end; with preemption blocking
+   waiters again they hang at the run's limit. A hang of this shape
+   shows in the state dump as `Waiting ... at <site>, off its CPU
+   before its wait`; the flight records carry each preemption there
+   (`preempted-wait`, `wait-resumed`).
+2. User mode, the rest. Done: the desktop Linux applications run on
+   aarch64 from their roots' arm64 builds (`DEBS_ARM64`) and pass in
+   CI's gate: GTK (`arm_lx_gtk`, `arm_lx_gtk_x11`), xterm, a
+   distribution's desktop, GIMP and Inkscape (`arm_lx_xterm`,
+   `arm_lx_xdesktop`, `arm_lx_gimp(_batch)`,
+   `arm_lx_inkscape(_batch)`); their open flakes are under "Known
+   issues and stopgaps". Stay x86-64's by design: arch_prctl_test and signal_test stay x86_64's (the
    call and the sigcontext fields they check are x86's; the aarch64
    signal frame is pipe_test's, id_test's, altstack_test's and
    seccomp_test's).
    xstate_test stays x64's (AVX; ARM64's SVE state is not in
-   gala's ARM64 context). rpcrt4's server routine call puts every
-   argument in integer registers: ARM64 passes floating-point ones in
-   v0-v7 apart, which needs the format string's types.
-3. The firmware's boot-menu countdown (EDK2's BdsWait, 5 s) stalled
-   about one aarch64 boot in 150 under multi-threaded TCG on a loaded
-   host, before the boot loader ran: CPU 0 kept taking its timer tick
-   with nothing held for it (gdb's record: `interrupt_request` 0, the
-   virtual timer re-armed), the countdown did not end, and xtask's
-   timeout handling later woke it. Stopgap: xtask skips the countdown
-   (`-boot menu=on,splash-time=0`; 0 stalls in 1000 boots, and each
-   boot is 5 s shorter). Not found: why the countdown's timer event
-   stops firing (EDK2's TimerDxe and DXE core timer list against QEMU's
-   virtual timer); a debug build of the firmware with its DEBUG_INFO
-   log is the way in.
+   gala's ARM64 context). rpcrt4's server routine takes no structure
+   by value (refused and recorded; ARM64 would pass an HFA in v
+   registers); floats and doubles are placed by the format string's
+   types (`arm_rpc_test`'s Mix and Half).
+3. The firmware's boot-menu countdown hang is QEMU's: a lost main-loop
+   wakeup (QEMU 11.1.3; the code is the same in 11.1.4 and on master).
+   EDK2 writes its variable store just before the countdown (BdsWait,
+   5 s), and pflash_cfi01 writes the store's file synchronously on the
+   vCPU thread with the BQL held (`blk_pwrite`), which polls the main
+   loop's AioContext (`AIO_WAIT_WHILE` -> `aio_poll(qemu_aio_context)`)
+   while the main loop sleeps in its own `ppoll` on the same eventfd
+   with the BQL dropped. That poll drains the wakeup the guest's
+   virtual-timer re-arm sent (`timer_mod` -> `qemu_notify_event`), and
+   `aio_poll` never runs the main loop's `QEMU_CLOCK_VIRTUAL` timers:
+   the expired timer stays queued, CPU 0 sits in WFI, and the
+   countdown, which waits on nothing else, never ends. Anything that
+   runs the main loop ends it (a monitor command, gdb's attach, a disk
+   read), which is why only the countdown showed it. A hung QEMU, read
+   without running its main loop (WORKFLOW "QEMU"): the virtual timer
+   expired 37-57 s before, the main loop in `ppoll` with a timeout of
+   INT32_MAX s (computed while the timer was parked at INT64_MAX between
+   its expiry and the re-arm), bottom halves pending on
+   `qemu_aio_context` with `notified` set and its eventfd at 0; the
+   trace ends with the re-arm and the store's writes (`blk_co_pwritev`).
+   Reproducer: the firmware alone, xtask's aarch64 command line with the
+   countdown on (no `-boot`) and an empty CD, `-trace arm_gt_* -trace
+   blk_co_pwritev`, a deadline on the serial line `BdsDxe: failed to
+   load Boot0001` (8 s idle): 10 of 830 boots hang (2-6 at a time on 4
+   CPUs); with QEMU's main thread at SCHED_IDLE beside busy loops (a
+   main thread slow to run once woken, the race's window), 20 of 42.
+   Under the same two conditions: no file behind the variable store (no
+   `unit=1` drive, so no block writes), 0 of 600 and 0 of 60; QEMU with
+   a fix (after a vCPU thread's `AIO_WAIT_WHILE` on the main context,
+   leave the main loop's notify bottom half pending), 0 of 598 and 0 of
+   60. Done: the pinned QEMU carries that fix (`QEMU_PATCHES`,
+   `xtask/qemu/aio-main-loop-wakeup.patch`, built as `11.1.3-gala1`),
+   checked with the reproducer at SCHED_IDLE on the build `cargo xtask
+   qemu` makes. Test boots still skip the countdown (`-boot
+   menu=on,splash-time=0`), for its 5 s, not for the hang. The patch
+   goes when a QEMU release with a fix is pinned; it was not reported
+   upstream.
+
+4. A real ARM64 machine: every aarch64 scenario so far runs under
+   QEMU's emulation (TCG), which keeps instruction fetch coherent by
+   itself and orders memory more strongly than hardware may, so a
+   missing cache flush or barrier shows only on hardware. First KVM on
+   an ARM64 host (the same `virt` machine, real cores: the scenarios
+   as they are, with `-accel kvm`), then an ARM64 laptop through item
+   HW (its firmware's devices: HW step 4).
 
 **Done when**: the boot scenarios of the native ARM64 test programs pass
 on aarch64 in CI.
+
+### WA. gala in a web browser: a WebAssembly backend
+
+**Goal** (the owner): the real gala kernel in a browser tab, for anyone
+to try from gala-os.com: the NT layer and its desktop compiled to
+WebAssembly, drawn on a canvas, Windows programs run by an x86-64
+user-mode interpreter. Slow on purpose where it must be (the programs),
+native where it can be (the kernel and the shell): a demonstration that
+it is the same system.
+
+**Status**: milestones 1 and 3 done, 5 done on its branch (the page
+at gala-os.com/try/, live once merged), 2 and 4 under way (the interpreter
+crate: its decoder, the integer instructions and SSE/SSE2/SSE3 with
+their oracles; gala-um's `--interp` runs 152 of the 161 gala-um
+programs in a debug build, 111 of them in the ratchet; the web platform
+runs programs: `wasm_hello` and 95 of gala-um's programs in Node, a
+third execution of the suite in CI's `wasm` job; threads start on a
+pool of started Workers; GUI programs on the canvas, started from the
+desktop: gui_test, File Explorer, Task Manager), 6 under way (hot code
+translated to WebAssembly: `x64wasm=on`, the default). The design below
+is ARCHITECTURE "The web platform", "The translator to WebAssembly",
+"The x86-64 interpreter" and docs/GALA_WEB.md; what stays to do is
+milestones 2, 4 and 6, and the page checked in Firefox and Safari.
+
+**Design**:
+- A third platform beside bare metal and gala-um (`hosted`): a `web`
+  feature of the kernel crate on `wasm32-unknown-unknown` (std, no
+  libc), its seams in `kernel/src/web` (threads, waits, clock, memory,
+  console, entropy) as `kernel/src/hosted` implements them for Linux,
+  an `arch` stub for wasm32 with x86-64's register frames shared (the
+  guest stays x86-64: `guest_x64`), and a top-level `wasm/` crate with
+  the exports a hand-written JavaScript loader calls (no wasm-bindgen,
+  no npm dependencies). Not in `web/`: the website's pipeline stays
+  apart and fetches the published bundle.
+- Threads: one Web Worker per NT thread on one shared
+  `WebAssembly.Memory`, waits through `Atomics.wait`/`notify` (gala-um's
+  host thread per NT thread); the browser's main thread only draws and
+  forwards input. Later, Workers as CPUs with gala's own scheduler,
+  once WebAssembly's stack switching (JSPI) is in the browsers.
+- The desktop drawn by the Test presenter into a frame in shared
+  memory, copied to a canvas when it changes; DOM input injected
+  through SESSION_INPUT's path.
+- Shared memory needs cross-origin isolation (COOP/COEP): `cargo xtask
+  wasm-serve` sends the headers; GitHub Pages sets none, so the
+  published page (milestone 5) gets them from a service worker (the
+  coi-serviceworker pattern, written for the page: `web/public/try/
+  coi-sw.js`, scoped to the page's directory). The page explains itself
+  when it is not isolated.
+- Stopgap (named): the standard library is rebuilt with atomics
+  (`-Zbuild-std`), which the pinned stable toolchain allows only with
+  `RUSTC_BOOTSTRAP=1`, set in xtask's wasm build alone; replaced when
+  build-std is stable (the owner chose this over a second, nightly
+  toolchain).
+- wasm32 rather than memory64: guest addresses are `u64` in the NT
+  layer already and the interpreter maps them in software; the cost is
+  the 4 GiB linear memory, revisited if a workload needs more. The
+  code stays width-clean (`try_from` where a `u64` guest size meets a
+  host `usize`) so the switch is a change of target.
+
+**Milestones** (each test first):
+1. Done. The desktop on a canvas, no programs: `wasm_desktop` boots the
+   wasm kernel in Node and runs `desktop_at_boot`'s screen check
+   (taskbar, the start menu from the Windows key and from a click)
+   through SESSION_INPUT; `cargo xtask wasm`, `wasm-test`,
+   `wasm-serve` (`--check`: the same in Playwright's Chromium); CI's
+   `wasm` job.
+2. The x86-64 user-mode interpreter (XT step 1), developed and tested
+   in gala-um first (its tests: the existing x64 test programs), then
+   hello.exe in Node. Under way, in this order (each test first):
+   1. Done: `kernel/x64emu` (decoder; `cargo xtask x64emu-decode-check`
+      against objdump on gala's own binaries).
+   2. Done: the integer instructions and lazy flags, with the native
+      oracle (`kernel/x64emu/tests/native.rs`).
+   3. Done: the platform glue (`kernel/src/arch/x64_interp.rs`) and
+      `um --interp`; CPUID from x64emu's one profile on both platforms
+      (the web platform's gained CX8, CX16 and LAHF).
+   4. Done: `cargo xtask um-test --interp [filter]` and its ratchet
+      (`INTERP_PROGRAMS`, run by `cargo xtask test`): the tier-1
+      programs (abi, args, startup, straddle, kuser, peb, exception,
+      crash, context, fpu) and most of those with DLLs; left out, named
+      in its comment: the ones taking seconds interpreted in a debug
+      build. Still failing: statedump_test and suspend_test (time out:
+      they stop and inspect a thread the processor runs); xstate_test
+      (AVX state; the profile has no XSAVE); wintrust_test (over the
+      60 s deadline even in a release build, computing, not waiting,
+      when it is stopped); in a debug build only (they pass
+      in a release build): cert_test, bcrypt_test, d3d10_1_test and
+      smpcow_test over the deadline, and comctl32_test (its tooltip's
+      autopop timer outruns the interpreter).
+   5. Done: SSE/SSE2 floating point (`x64emu::fp`, exact in software
+      under every MXCSR setting: rounding, DAZ, FZ, the six flags,
+      #XM) and SSE3's SSE part, with the native oracle extended to them;
+      `user/isa_test` (SSE corners and memory forms, the string
+      instructions with DF, CMPXCHG16B, CPUID), the same on Windows,
+      gala-um, `--interp` and the web platform. x87 came with WOW64 on
+      ARM64 (XT step 4.2). Left for when a program needs it: the SSE3
+      bit in CPUID, RCPPS/RSQRTPS, MMX, SSSE3 and SSE4.1. #XM reaches
+      programs as Windows reports it (`xm_test`, `x87_test`).
+   6. The memory and APC programs; 7. atomics and SMP; 8. `user/smc_test`,
+      the block cache and deferred frame frees; 9. kernel32 and the C
+      runtimes.
+   10. Done: the web platform's user mode (spawn and entry through the
+      interpreter, the file bundle, `run=`, the console's line
+      discipline), `wasm_hello` in Node (about 0.2 s from the start to
+      the program's end), and the seed of milestone 3: gala-um's
+      programs as `wasm_<program>` scenarios (`WASM_PROGRAMS`; left
+      out, named in its comment: the network programs, access_test, the
+      processor-pinning ones).
+      `wasm-serve --run=` serves a bundle to the browser page;
+      `--check` runs hello.exe there.
+   11. Go.
+3. Done. gala's test programs headless in Node in CI, a third
+   execution of the suite beside QEMU and gala-um: `WASM_PROGRAMS` (104,
+   about a minute in all on 4 processors), run by `wasm-test` in CI's
+   `wasm` job; a pool of started Workers (docs/GALA_WEB.md "Threads"),
+   so a new thread starts in a millisecond or two instead of tens,
+   each start's latency in the log, the end-of-run report and
+   the state dump. Every Worker joins the shared memory before it runs
+   a thread (`joinMemory`): V8 leaves a new Worker's view of the
+   memory's size behind other Workers' grows for a while, and its
+   bulk memory operations trapped on what the heap had handed out
+   meanwhile (`memory access out of bounds` in `__wasm_init_tls` or a
+   `memcpy`, about 1 run in 50 under load); `memory-check.mjs` in
+   wasm-test holds it, and a trap logs the Worker's view against the
+   heap's.
+4. GUI programs on the canvas (gui_test, taskmgr, explorer); Linux
+   programs through the same interpreter. Under way:
+   - Done: `wasm_gui_test` (gui_test interpreted, gui_test_headless's
+     screen check through the page's input: its window, the start menu,
+     clicks, keys, menus, a combo box, a tooltip, the window menu, the
+     close button; about 18 s); programs start from the desktop on the
+     page (the start menu's Launch, Win+E, Ctrl+Shift+Esc:
+     `action::start_from_menu`), from the page's bundle, which carries
+     the start menu's own programs (`PAGE_PROGRAMS`: Command Prompt,
+     Hello window, Task Manager, File Explorer; 17 files, 4.2 MiB);
+     `wasm_launch` starts gui_test, File Explorer and Task Manager from
+     the desktop and checks their windows, waiting for each program's
+     first idle (`window: <image> is input idle ...`) rather than a
+     time; `wasm-serve --check` starts File Explorer from its tile in
+     Chromium and sees its window (11 s). Task Manager and File Explorer
+     run on the web although their QEMU scenarios do not run in gala-um
+     (those need a screen and Linux programs).
+   - Known: a console program started from the start menu starts beside
+     its console host (`action::start_in_window`), and while the host is
+     slow (interpreted: 8.5 s to its first paint) its console window
+     shows after the program's own and covers it; Windows makes the
+     console before the program runs. The fix: start the program once
+     its console window is up (its host's `GalaConsoleHost` and first
+     window), checked by `wasm_launch` with the Hello window's pixels.
+   - Speed (milestone 6's): File Explorer is idle after about 1.9 s
+     with the translator (12 s interpreted; 99.5 % of its start
+     translated, the rest SYSCALL), the console host's first
+     paint after 2 s (8.8 s); Task Manager's one-second refresh is the
+     next to measure.
+   - Not yet: Linux programs through the interpreter. Not cheap now:
+     the interpreter's part is there (a thread's SYSCALL goes to its
+     personality's dispatcher, `lx::dispatch` for Linux), but neither
+     host platform starts a Linux process yet (gala-um's NOT_IN_UM: "no
+     LX in gala-um"): ELF loading from the bundle and a distribution's
+     root on C: come first, in gala-um, then here.
+5. Done on its branch (live once merged and its page bundle published):
+   "gala in your browser" on gala-os.com/try/ (and /ar/try/).
+   `cargo xtask wasm-page` writes the page bundle (module, the start
+   menu's programs, loader, manifest with sizes, SHA-256s, commit and
+   date; 7.4 MB); images.yml's `page` job publishes main's latest green
+   one to `updates.gala-os.com/web/latest/`, and the website's build
+   takes it (`web/fetch-page.mjs`, every file checked), so neither
+   pipeline starts the other. The page explains itself, downloads
+   nothing until Start, isolates itself through a service worker of its
+   own scope (GitHub Pages sends no COOP/COEP), shows the download's
+   progress, the canvas, where the keyboard goes, a Windows key button
+   and the kernel's log behind a toggle, and says which piece a browser
+   lacks when it cannot run. website.yml fails a build that lost it and
+   runs `npm run check-try` (the built site served without COOP/COEP,
+   in Chromium: isolated after Start, live, File Explorer from its
+   tile, the analytics tag loaded, the home page outside the worker).
+   Not checked yet: Firefox and Safari (the "Done when" below).
+6. Speed. Under way, in this order (each test first):
+   1. Done: the translator to WebAssembly (ARCHITECTURE "The
+      translator to WebAssembly"): `kernel/x64wasm` makes a module of a
+      hot region (from a branch target reached 16 times), the Worker
+      compiles it into the kernel's function table, translated code
+      runs on the kernel's memory through a software TLB with the
+      interpreter's lazy flags, precise at every exit; code pages
+      guarded, written code dropped. `x64wasm=on` (the default), `off`,
+      `diff` (each block against the interpreter: every wasm scenario
+      clean, `WASM_DIFF_TWINS` in CI); `wasm-test --x64wasm=<mode>` runs
+      the list in a mode; the crate's tests in Node (2,730 forms
+      bit-exact against x64emu, random programs, loops, missing pages)
+      run by `wasm-test`. Measured in Node: fpu_test 10x faster,
+      chain_test, cxx_throw and kernel32_py_test 2-4x, the desktop's
+      start (`wasm_launch`) 23.5 s to 15 s; smc_test and isa_test
+      slower (their code is compiled and dropped or run once).
+   2. The translator's next pieces, by what the `x64wasm:` lines show
+      interpreted (the translator's open questions 1-7), each committed
+      on its own:
+      1. Done: SSE's moves, logic, integer lanes, shuffles and shifts
+         (`translate::sse`, the XMM registers in the context block):
+         File Explorer's idle 8 s to 3.3 s (70 % to 84 % translated),
+         `wasm_launch` 14.1 s to 8.6 s, fpu_test unchanged (0.6 s; its
+         loops were integer already).
+      2. Done: SSE's floating point where it is exact under every
+         MXCSR (`translate::fp`: round to nearest, PE computed, the
+         interpreter for the rest): File Explorer's idle 3.3 s to
+         2.3 s (84 % to 86 % translated, none of its floating point
+         left interpreted), `wasm_launch` 8.6 s to 5.4 s, fpu_test
+         unchanged (0.4-0.6 s: x87).
+      3. Done: LOCKed instructions as wasm atomics (a compare-and-exchange
+         loop; misaligned ones interpreted), and the memory-ordering
+         policy: plain accesses on a host the page knows is x86-64,
+         atomic ones (aligned) elsewhere (`x64wasm_order=`). File
+         Explorer's idle 2.3 s to 1.9 s (LOCK CMPXCHG no longer
+         interpreted); atomic accesses cost nothing measurable on its
+         start on an x86-64 host, twice the time on a loop of loads and
+         stores. Next: their cost on an ARM host (ARCHITECTURE's open
+         question 1).
+      4. Done: REP MOVSB/STOSB (64-bit addresses, DF clear) in
+         x64emu's chunks of 4096, probed first and last byte so a fault
+         leaves them to the interpreter untouched, `memory.copy` and
+         `memory.fill` by page: File Explorer's start 86 % to 99.5 %
+         translated (only SYSCALL left interpreted), its idle about
+         the same (1.86 s, 1.81 s), fpu_test unchanged (0.7 s).
+      5. Compiling off the thread (a compile pause is 0.2-2 ms, beyond
+         a 1 ms clock tick; File Explorer's start compiles 462 modules
+         in 138 ms, 0.3 ms each). Not started: a thread's Worker never
+         returns to its event loop, and a browser Worker takes a
+         message, so a Module compiled elsewhere, only there (Node's
+         `receiveMessageOnPort` has no browser counterpart), so
+         `WebAssembly.compile`'s promise and a compile Worker's reply
+         both never arrive. The ways left: a module of one function per
+         block, so that an engine compiling lazily (V8 can) compiles
+         only the blocks that run, or the thread handed to another Worker while its own
+         compiles (ARCHITECTURE's open question 3).
+      6. Done: the shootdown that closes the one-block window of a
+         cross-thread write to code being translated (`x64wasm::shoot`:
+         a mapping change waits for every thread of the space inside
+         translated code to leave at its next block's entry), and the
+         block entered with the generation of its lookup (a dropped
+         module ran when a page was unmapped between the two).
+   3. Workers as CPUs; gala's system DLLs built native, called from
+      emulated code (XT step 3's boundary).
+
+**Done when**: milestone 5's page boots gala and runs a GUI program in
+a current Chrome, Firefox and Safari.
 
 ### XT. 64-bit Windows programs on ARM64
 
@@ -6054,27 +6819,372 @@ since most Windows programs ship for x64 only), through dynamic binary
 translation as Windows' own Prism does: x64 code translated to ARM64
 when it first runs, and cached. After AR runs native programs.
 
+**Done so far** (step 1's start): an x64 program runs on the aarch64
+kernel beside ARM64 ones, its code in the x86-64 interpreter in the
+kernel (`kernel/x64emu`, built for item WA), the NT layer's ABI chosen
+per process (`abi::Guest`), its x64 system DLLs gala's own x64 builds
+from `C:\Windows\SysX8664`, which an x64 process sees as System32 as
+Windows on ARM's x64 programs see its ARM64X DLLs (`nt::sysview`, the
+x64 view of System32: opens below System32 served from SysX8664 where
+it has the name, every name reported back System32's; ARCHITECTURE "x64
+programs on ARM64"; `user/sysdir_test`). The boundary is chosen (step 3
+below): x64 DLLs, the system call boundary translated. 72 x64
+scenarios pass as `arm_x64_*` twins (`ARM64_X64_TWINS`, a ratchet:
+hello, crash, threads, waits, files, sections, copy-on-write, images,
+the ledger, SMP, isa_test, whose SSE is the interpreter's own floating
+point there, and the programs importing gala's DLLs: kernel32_test,
+startup_test, exception_test, context_test, sync_test, apc_test, the
+loader's, the registry's, security, the C runtimes and more). The
+interpreter reaches about 0.12 M instructions/s there under TCG (a
+debug kernel; 2-6 M/s in gala-um's debug build on the host).
+
 **Next**:
-1. An interpreter of user-mode x86-64 for correctness first (the x86-64
-   manuals and Arm's Architecture Reference Manual as the sources); its
-   tests are the existing x64 test programs.
+1. The rest of the interpreter step, on ARM64. Done: x64 DLLs found
+   where an x64 process looks for them and ntdll's path as Windows on
+   ARM reports it (the x64 view of System32, above), and the twins of
+   the programs that import DLLs. Left out of `ARM64_X64_TWINS`, each
+   for its reason (beside the list in xtask):
+   - Diff twins (`ARM64_X64_DIFF_TWINS`) of kernel32_test, pipe_test,
+     actctx_test, msvcrt_test, ucrt_test, commit_test,
+     kernel32_misc_test, kernel32_sync_test, process_test: 85 s to over
+     120 s of run time in `x64jit=diff` (no divergence in what they
+     compared).
+   - kuser_test: it takes the native machine from its own build.
+   - iat_trace_test: `imports=` arms no traps in an x64 process.
+   - suspend_test: its scenario checks a state dump of a program that
+     never ends, and a twin expects the per-process lines of its exit.
+   - The rest of the x86-64 scenarios, not tried yet; WOW64's run as
+     step 4's twins.
+   An x64 process mapping an ARM64-only DLL is not refused as Windows
+   refuses it (ARCHITECTURE "x64 programs on ARM64", limits).
+   IsProcessorFeaturePresent in an x64 process on ARM64 answers the x86
+   instruction-set features from CPUID, the translator's profile (SSE,
+   SSE2, RDTSC, CX16), as an x64 program needs them; what Windows on ARM
+   answers there is still to be observed on its hardware.
 2. A block-at-a-time JIT to ARM64 with a translation cache, lazy flags,
    x87/SSE on NEON, self-modifying code caught through write protection,
    and x64's strong memory ordering kept on ARM64's weaker one (the
-   classic source of multithreaded bugs in translators).
-3. The boundary, measured before choosing: x64 DLLs loaded as on x86-64
-   and the system call boundary translated (the NT layer stays native),
-   or gala's system DLLs native with translated code calling into them
-   (Windows' documented ARM64EC/ARM64X design).
-4. 32-bit x86 programs on ARM64 (WOW64 on ARM): the same translator
-   with a 32-bit x86 front end (its encoding, a 32-bit address space,
-   x87 as the main FPU). On x86-64 gala WOW64 enters 32-bit code
+   classic source of multithreaded bugs in translators). The design:
+   ARCHITECTURE "The x64 JIT on ARM64" (translator at EL1 in safe Rust,
+   translated code at EL0 in the process's own tables, the interpreter
+   for whatever is not translated; the JIT the default, `x64jit=off`
+   the interpreter alone). Its steps, each test first:
+   1. Done: the design written down; the `arm_x64_isa_test` twin
+      (isa_test in the interpreter: the gate of the SSE steps).
+   2. Done: `kernel/x64jit`: the A64 encoder, its 129 golden words
+      checked against the Arm ARM's encodings and by llvm-objdump
+      (`cargo xtask x64jit-check`).
+   3. Done: an AArch64 simulator of the emitted subset (`tests/sim`)
+      and the integer-core translator into a buffer, with differential
+      tests on the host (`tests/diff.rs`): 233 forms natively, by
+      `x64emu` and translated on the simulator; random programs
+      translated against interpreted, faults included (200,000 rounds
+      clean; about 10 host words per guest instruction with the exits,
+      8% of executed instructions left to the interpreter in the random
+      mix). Not done: running the words under qemu-aarch64 user mode
+      (it needs aarch64-linux-user in the pinned QEMU's build).
+   4. Done: the kernel's side: an x64 space's pages always UXN, the
+      guest's execute permission the software bit `SW_EXEC`
+      (host-tested bit for bit); the per-process code cache
+      (execute-only at EL0 above `USER_END`, written through the HHDM,
+      synced for instruction fetch); the EL0 probe (a stub entered as a
+      block is and left by `svc`, checked at the first call of a boot);
+      the boot assertion of T0SZ 16 and TBI0 0. The EL0-readable lookup
+      table waits for step 8, which is what reads it.
+   5. Done: the call into translated code from the interpreter's loop
+      (`jit::call`: the exit's frame saved below the caller's registers
+      and returned to it), the exits (NEXT, SYSCALL, INTERP, EXC; BUDGET
+      is step 7's), the interpreter for what is not translated (a
+      refused rip remembered), the fault mapping through per-block
+      points, an alignment fault interpreted; the tick names the
+      block's rip. The JIT is the default on aarch64: every x64 twin
+      (`arm_x64_<name>`) runs translated and expects the `x64jit:`
+      line; `arm_x64_interp_<name>` runs it again with `x64jit=off`,
+      the interpreter alone.
+   6. Done: `x64jit=diff` (ARCHITECTURE "The x64 JIT on ARM64"): each
+      block also run by the interpreter on a shadow first, exit,
+      registers, RFLAGS and stores compared, divergences reported with
+      both sides' registers, guest bytes and host words;
+      `ARM64_X64_DIFF_TWINS` (the x64 twins but xmodify_test and
+      chain_test) agree on every block compared.
+   7. Done (with step 8): the budget in x28, taken at each block's
+      entry, and the IRQ's mark (an IRQ in translated code subtracts
+      2^62 from the saved x28: the chain ends at its next block and the
+      user-return hook runs, at every IRQ as for an ARM64 thread, so no
+      `user_return_pending` flag is needed); `chain_test` terminates a
+      thread spinning in a translated loop.
+   8. Done: chaining (ARCHITECTURE "The x64 JIT on ARM64",
+      "Chaining"): direct exits linked at their first use (a NOP made a
+      B), undone when the target is dropped; indirect exits through a
+      4096-slot table read at EL0 (each block's entry checks x16, so a
+      slot holds a host address only); `user/chain_test` (fib,
+      sieve, CRC-32, a bytecode interpreter, calls through pointers, a
+      spinner terminated), `chained_loops` in `tests/diff.rs`. Measured
+      under TCG on `chain_test`'s 5.0M instructions (`chain_test: work
+      took`): interpreted 32.8 s, translated unchained 23.0 s (3.6
+      instructions per kernel entry), chained 5.0 s (35.8 per entry,
+      most entries now INTERP exits: 142,700 instructions left to the
+      interpreter, steps 10-14); `xmodify_test` 145 s -> 76 s in the
+      kernel. Named limit: a translated load from the table's 32 KiB
+      (non-canonical for x86) reads it instead of faulting.
+   9. Done: self-modifying code (ARCHITECTURE "The x64 JIT on ARM64",
+      "Self-modifying code"): a translated page guarded read-only with
+      the software bit `CODE_GUARD`, its blocks dropped at the first
+      write (translated, interpreted or the kernel's), every leaf
+      change dropping its page's blocks (`UserSpace::invalidate`),
+      NtFlushInstructionCache (gala's 0x7f2e, unverified against
+      Windows), retired blocks freed by epochs and their memory
+      reused, a page written 8 times left to the interpreter;
+      `user/smc_test` (x64 natively, interpreted, translated) and the
+      translated `xmodify_test` twin (64 s alone under TCG; its
+      interpreter-only twin, 161 s, is past even a twin's doubled limit
+      on CI: `ARM64_X64_JIT_ONLY`).
+      Named limit: code written through a second mapping of the same
+      frames needs NtFlushInstructionCache, as Windows asks.
+   10. Done: broader integer coverage, chosen by how often the twins run
+      each instruction in the interpreter (the `x64jit:` line's "run
+      most in the interpreter", counted at each run, ARCHITECTURE "The
+      x64 JIT on ARM64"): shifts and rotations (RCL/RCR and narrow
+      shifts by CL left), IMUL of two and three operands, MUL/IMUL into
+      rdx:rax, BT/BTS/BTR/BTC, BSF/BSR, the hint space; their native
+      cases in `tests/diff.rs` (the simulator learned MADD/SMULH/UMULH,
+      SMADDL/UMADDL, UDIV/SDIV, EXTR, RBIT, CLZ). Measured under TCG
+      (debug kernel): `chain_test` 3.9 s of work -> 0.4 s, 143,800
+      instructions left to the interpreter -> 5,500, 35.7 instructions
+      per entry -> 6,460 (its spinning thread now retires 13M in the
+      time); `vm_test` unchanged (65 interpreted, all SSE);
+      `xmodify_test` 66-92 s either way: its time is the 3.8M
+      instructions of the pages it rewrites, which step 9 leaves to the
+      interpreter (`HOT_WRITES`). What is left: RCL/RCR (SSE: steps
+      12, 13; DIV/IDIV, MOVS/STOS: step 15).
+   11. Done: x86's memory ordering (ARCHITECTURE "The x64 JIT on
+      ARM64", "Memory ordering"): loads LDAPR (LDAR without
+      FEAT_LRCPC), stores STLR, MFENCE/LFENCE/SFENCE as DMB
+      ISH/ISHLD/ISHST, LOCKed ADD/SUB/AND/OR/XOR/INC/DEC/NOT, XCHG with
+      memory, XADD, CMPXCHG and CMPXCHG16B as one FEAT_LSE atomic each
+      (CAS, CASP; a failed compare adds 0 to fault where x86's write
+      back would); every data abort in translated code now runs its
+      instruction in the interpreter, which raises x86's fault; the
+      interpreter's MFENCE a full barrier (`Bus::fence`).
+      `user/tso_test` (SB with MFENCE, a LOCKed instruction and XCHG,
+      MP, LOCK XADD/INC/ADD/CMPXCHG/CMPXCHG16B and an XCHG lock counted
+      by two threads on two processors) natively and in both twins;
+      `locked_forms` in `tests/diff.rs`. Under TCG on the x86 host the
+      store-to-load reordering shows (tens of the 10000 unfenced SB
+      rounds translated) and a translated MFENCE left out fails
+      (191 forbidden outcomes of 10000); MP's reorderings cannot show
+      there. Measured: `arm_x64_tso_test` 4.4 s -> 0.3 s in the
+      process, 144,700 instructions left to the interpreter -> 170.
+      Not done, by design: plain accesses for a process with one thread
+      (its loads are ordered against the kernel's writes to
+      KUSER_SHARED_DATA and other processes' to shared memory). Named
+      limits: LOCK on ADC/SBB/NEG/BTS/BTR/BTC and CMPXCHG8B, and an
+      access the alignment rules refuse, run in the interpreter each
+      time (no alignment fixups).
+   12. Done: SSE moves and integer lanes on NEON (ARCHITECTURE "The x64
+      JIT on ARM64", "What is translated"): XMM0-15 in V0-V15 around
+      each call, the moves (MOVAPS/MOVUPS/MOVSS/MOVSD/MOVDQA/MOVDQU/
+      MOVD/MOVQ), the logical operations, PADD/PSUB of every lane,
+      PCMPEQB/W/D; 16-byte accesses ordered by DMB, the alignment #GP
+      and a page-crossing store given to the interpreter by a fault in
+      the null page; `sse_forms` in `tests/diff.rs`, the simulator's
+      NEON subset, the diff mode comparing XMM registers. Measured under
+      TCG: `chain_test` 0.37-0.41 s of work -> 0.22 s, 5,500
+      instructions left to the interpreter -> 640 (PSRLW/PSLLD by an
+      immediate, DIV, REP STOS); `vm_test` 65 -> 26.
+   13. Done: SSE floating point on the processor's (ARCHITECTURE "The
+      x64 JIT on ARM64", "Floating point"): ADD/SUB/MUL/DIV/SQRT/MIN/MAX
+      (SS/SD/PS/PD), CMPxx, (U)COMISS/SD, the CVT family (truncating
+      forms and the integer indefinite included) under FPCR = FZ and
+      MXCSR.RC's rounding, FPSR checked after each instruction: anything
+      but IXC falls back to the interpreter for that instruction (exit
+      FALLBACK), which makes the fast path bit-exact with `x64emu::fp`
+      without FEAT_AFP; DAZ, FTZ and the masks only matter in the
+      cases that fall back, an unmasked PE makes every one fall back;
+      PE merged into MXCSR; a boot-time probe of FZ, the NaN rules and
+      RMode. A new x64 thread now starts with x86-64's reset
+      floating-point state on the aarch64 kernel (it had MXCSR 0).
+      `fp_forms` in `tests/diff.rs` (64 forms, 2000 rounds of edge
+      cases under random MXCSR: 65,788 fast, 60,212 fallen back, 2,007
+      #XM) and the simulator's FPCR/FPSR model; the `arm_x64_fpu_test`
+      twin, translated only (`ARM64_X64_JIT_ONLY`): 36M instructions in
+      2.0 s in the kernel under TCG, about 106 s interpreted; the
+      `arm_x64_diff_*` twins 0 divergences (isa_test 910 blocks).
+      `arm_x64_isa_test`'s floating point now translated (its
+      LDMXCSR/STMXCSR and PUSHF/POPF too since step 15; what runs in the
+      interpreter there is a few edge-case fallbacks). Left to the interpreter: RCP/RSQRT
+      (x86's approximations), HADD/ADDSUB, ROUNDxx, DPPS, float
+      shuffles and unpacks.
+   14. Done in part: flag liveness (ARCHITECTURE "The x64 JIT on
+      ARM64", "Flag liveness"): flags set again before any read are not
+      computed, with every exit and every instruction that may stop a
+      block (memory operands, SSE, anything not a register-only form
+      the pass knows) reading them all; `flag_liveness` in
+      `tests/diff.rs`. Measured alone under TCG, before -> after (words
+      per guest instruction; instructions per entry; the process's
+      time): `chain_test` 7.5 -> 7.4, 6,398 -> 6,717, 823 -> 871 ms;
+      `vm_test` 7.7 -> 7.7, 175 -> 174, 454 -> 543 ms; `xmodify_test`
+      5.3 -> 5.2, 1,662 -> 2,072, 85 -> 94 s. The code shrinks by
+      0.3-0.5%, and the times move within run-to-run noise (TCG on a
+      loaded host): between two flag writers there is nearly always a
+      memory access, which must see exact flags in case it faults.
+   15. Done: the integer and SSE forms the twins still ran in the
+      interpreter (ARCHITECTURE "The x64 JIT on ARM64", "What is
+      translated"): the SSE shifts by an immediate, PSHUFD/HW/LW,
+      PUNPCK*, PACK*, PCMPGT*, PMOVMSKB; DIV/IDIV (#DE and a 128-bit
+      dividend by FALLBACK); PUSHF/POPF; LDMXCSR/STMXCSR (MXCSR now in
+      x29); MOVS/STOS, REP or not, restartable at a fault and chunked as
+      the interpreter's step. `string_forms` and `flag_forms` in
+      `tests/diff.rs`, DIV/IDIV in `native`, the new lane forms in
+      `sse_forms`; 15 more golden words. Measured alone under TCG,
+      before -> after (instructions the interpreter ran for the JIT;
+      the process's time): `chain_test` 642 -> 62 (what is left: the
+      faults and unaligned accesses each run one), 357 -> 431 ms
+      (its work 282 ms -> 215-357 over three runs: noise, its spinning
+      thread retires what the time allows); `vm_test` 26 -> 26, 98 ->
+      79 ms; `fpu_test` 232 -> 189 (nothing left by opcode: the rest
+      are its 143 unaligned accesses and 27 faults), 854 -> 907 ms;
+      `xmodify_test` 3,853,638 -> 3,847,546 (CPUID and the pages it
+      rewrites, `HOT_WRITES`), 88 -> 64 s.
+   16. Done: call/return prediction (ARCHITECTURE "The x64 JIT on
+      ARM64", "Return prediction"): a 16-entry return-address stack in
+      the TEB under SP, emptied at each entry; a CALL pushes its return
+      address and its exit's host address and is linked as a BL, a RET
+      whose popped address is the entry's returns to that exit (a host
+      RET), any other goes through the table; a dropped block's own
+      links are undone. `return_stack` in `tests/diff.rs` (1500
+      programs with altered returns, chained, the stack on and off).
+      Measured: on the simulator fib(15) predicts 1,956 of its 1,973
+      returns and runs 98,713 host instructions against 90,749 without
+      (+8.8%: the push and the compare cost more instructions than the
+      table's lookup and check they replace); the code grows 7.3 -> 8.0
+      words per guest instruction on `chain_test`. Under TCG its work
+      took 134-266 ms without and 151-204 ms with (three runs each,
+      interleaved): within noise, as TCG runs a RET and a BR alike. The
+      gain is the processor's return prediction (one indirect BR per
+      RET site through the table, a predicted RET with the stack), which
+      only hardware shows. Left: measuring it on ARM64 hardware, and
+      turning it off (`Options::ret_stack`) if it does not pay.
+3. Done: the boundary, measured and chosen (ARCHITECTURE "The
+   boundary"): x64 DLLs loaded as on x86-64 and the system call
+   translated, which the twins run. The system DLLs are 69-79% of the
+   translated code's time but 6-9% of a run under TCG, where the
+   kernel's translating and interpreting dominate, and a crossing from
+   translated code to native code costs about 90 µs over a native
+   system call. Native ARM64EC DLLs (Windows on ARM's design) are a
+   recommendation to revisit, for the hottest DLLs and with a crossing
+   that stays at EL0, when profiles of real programs past their warm-up
+   show the DLLs a large share of the whole; (a) stays the baseline.
+4. 32-bit x86 programs on ARM64 (WOW64 on ARM; ARCHITECTURE "x86
+   programs on ARM64"). On x86-64 gala WOW64 enters 32-bit code
    natively (compatibility mode); ARM64 has no such mode, so only the
-   CPU layer changes: WOW64's NT part (`nt/wow64.rs`, already built for
-   every architecture) and the 32-bit system DLLs (x86 code, translated
-   like the program) stay as they are. The end-to-end target: Office's
+   CPU layer changes: WOW64's NT part, gala's x64 wow64.dll and the
+   32-bit system DLLs stay as they are. The end-to-end target: Office's
    installer, whose `setup.exe` is 32-bit x86 (Microsoft ships that
-   bootstrapper as x86 for ARM64 Windows too).
+   bootstrapper as x86 for ARM64 Windows too). Its steps:
+   1. Done: the interpreter's 32-bit mode (`Cpu::cs`, `decode_in`:
+      x86-32's encoding, 4 GiB wrap, a 32-bit stack, FS on the TEB32,
+      far transfers between CS 0x23 and 0x33), the mode carried
+      through the interpreter's loop, exceptions and parked threads;
+      `tests/compat.rs`; the decoder checked against objdump on gala's
+      x86 images. The WOW64 scenarios run as `arm_<name>` twins
+      (`ARM64_WOW64_TWINS`, a ratchet: 40 of the 42 `wow64_*` scenarios
+      pass, and `x87_test`). Left out, by reason:
+      - Past the 120 s run-time budget under TCG with their 32-bit code
+        translated (step 3): wow64_cert_test (still in its 32-bit code
+        after 900 s) and wow64_schannel_test.
+      - hotswap_wow64: a hot swap reaches the guest through fw_cfg,
+        which the aarch64 kernel does not map (ARCHITECTURE "Hot
+        swapping DLLs into a resumed machine", limits: x64 and x86
+        only); its twin waits for the hot swap on aarch64, not for
+        WOW64.
+      - office_install: MANUAL as its scenario is (`arm_office_install`,
+        `ARM64_WOW64_MANUAL_TWINS`). Run once, for about 1750 s of run
+        time (bounded by this host's 2.5 GB of free disk and the
+        session's time): setup.exe's 32-bit code translated did all of
+        its part (its configuration from officeclient.microsoft.com,
+        whose TLS fails against the agent sandbox's intercepting egress
+        as on x86-64; the version descriptor cabinet over http, verified
+        and extracted; the product cabinets; the catalogs, with the same
+        `CryptCATAdminAcquireContext` missing export) and at about
+        1690 s started the x64 Click-to-Run client, which created and
+        started ClickToRunSvc (RUNNING, the service's x64 code
+        translated too), where x86-64 is at about 450 s. Nothing gala
+        lacks stopped it in that time: no missing import, no
+        unimplemented instruction, the ledger x86-64's. Left: the
+        download (4.44 GB, 1650-2100 s of run time on x86-64) and the
+        install, which need a host with 6 GiB free and a longer run than
+        OFFICE_INSTALL_TIMEOUT's 3600 s at this speed (not measured
+        yet). Seen in the run: each 32-bit MOVLPD store (66 0F 13) site
+        the JIT leaves to the interpreter is a ledger row of its own
+        (460 rows).
+      - win32_misc_test is an x64 scenario whose child is a WOW64
+        process: an x64 twin (step 4).
+   2. Done: x87 in the interpreter, exact (ARCHITECTURE "x86 programs
+      on ARM64", x87): every D8-DF instruction and WAIT, 80-bit
+      arithmetic in software under the control word's rounding and
+      precision, the exceptions with their masked and unmasked
+      responses, #MF at the next waiting instruction delivered as
+      STATUS_FLOAT_* (on x86-64's own #MF too), the transcendentals
+      within the SDM's unit in the last place. `tests/native.rs`
+      compares 127 instructions with the processor bit for bit;
+      `user/x87_test` (`x87_test`, `arm_x87_test`) runs them as a
+      32-bit program with the processor's results; the x87 twins
+      joined the ratchet (wow64_crt_test, wow64_ucrt_test,
+      wow64_office_api_test, wow64_uisettings_test, and
+      wow64_msxml_test once step 3 translated its 32-bit code;
+      wow64_inno runs without a gap but past the run-time budget).
+      Left: the SSE3 bit in CPUID (FISTTP is there).
+   3. Done: 32-bit code translated by the JIT (ARCHITECTURE "The x64
+      JIT on ARM64", "32-bit code"): the same translator with x86-32's
+      front end (`Options::m32`: no REX, INC/DEC, every address, branch
+      target and stack slot wrapped at 4 GiB, esp's 4-byte slots, MOV
+      moffs, FS on the TEB32 in x15), blocks keyed by mode, a lookup
+      table per mode, r8-r15 kept out of 32-bit blocks; far transfers,
+      PUSHA/POPA, GS, 16-bit addressing and x87 left to the
+      interpreter. `tests/diff.rs`: 108 32-bit forms against
+      `x64emu` in 32-bit mode (wraps at 4 GiB included), random 32-bit
+      programs crossing between the modes at the same addresses, and
+      five mutations of the kernel's side (decoded as 64-bit code,
+      keyed by rip alone, one table, a wrong FS base, r8-r15 taken
+      back) that each must diverge; an access that runs past 4 GiB
+      wraps to address 0 in both engines, as the processor does
+      (`exec::Linear`; translated, the interpreter's by an alignment
+      fault or a test of the plain accesses: `accesses_across_4_gib`,
+      +0.4% host words on random 32-bit programs);
+      `ARM64_WOW64_DIFF_TWINS` (six
+      twins under `x64jit=diff`, 0 divergences). The forms the twins
+      ran most in the interpreter then translated: SHLD/SHRD, ADC/SBB
+      with a memory destination, 8 and 16-bit shifts by CL, POP to
+      memory, MOVMSKPS/PD. Measured under TCG, interpreted -> translated
+      (run time; instructions the interpreter ran): wow64_msxml_test
+      117 s -> 16 s (19.2M -> 21,000); wow64_wininet_test timed out
+      at 120 s -> 28 s (123,000 left); wow64_wintrust_test timed out
+      -> 65 s (5.9 billion instructions translated, 28,000 left);
+      wow64_inno timed out -> 165 s -> 101 s once an instruction that
+      took an alignment fault is translated again with plain accesses
+      (`Code::plain`, `unaligned_fixups`; its .tmp's alignment faults,
+      each a kernel round trip, 1,185,081 -> 616, its entries 1.57M ->
+      383,000), and it joined the twins. REPNE/REPE SCAS, PMULUDQ, the
+      MOVLPS/MOVLPD stores, ADC/SBB and ROL/ROR by CL of 8 and 16 bits
+      are translated too. Left: x87 on NEON where binary64 reproduces its
+      bits (the installers' x87 is most of what the interpreter runs for
+      them now).
+   4. Done: what kernel32 says this machine runs (ARCHITECTURE "Plan:
+      WOW64", answers): IsWow64GuestMachineSupported(x86) 1 on ARM64 as
+      on x64, GetMachineTypeAttributes (it was a kernelbase forwarder to
+      no kernel32 export), both from one table keyed by the native
+      machine; `win32_misc_test`'s `wow64` checks them on both machines,
+      and its x64 build joined `ARM64_X64_TWINS` with its 32-bit child
+      a WOW64 process on ARM64 (`X64_TWIN_CHILDREN`; translated only,
+      `ARM64_X64_JIT_ONLY`: 19M instructions, past 120 s interpreted
+      under TCG). The start line of
+      an x64 or WOW64 process on aarch64 says what runs its code
+      (`translated by the JIT`, `in the interpreter` under
+      `x64jit=off`, `..., compared with the interpreter` under diff),
+      which the twins expect.
+   5. Then: the WOW64 scenarios that install (wow64_inno, office_install;
+      step 1's list).
 
 Open-source translators (FEX-Emu, Box64; MIT) may be read, and anything
 borrowed is recorded in THIRD_PARTY; the clean-room rule is about
@@ -6978,24 +8088,12 @@ among the slowest hand-offs.
    (the unwind tables of x64 images). Still open of OT1's gaps: an
    entry event for every system call; times on serial lines; the boot's
    wall-clock start.
-   The rings are now also what the measurement asks for. An event
-   costs its bytes' crossing out of the guest and nothing else, about
-   12 us a byte: 2.1 ms for a 162-byte `import` event, the figure
-   `user/import_cost_test` and the `import_cost` scenario measure
-   (OBSERVABILITY "What the stream costs"). It is the crossing and not
-   the device -- the same stream to a port with no device behind it
-   costs the same -- and not the instruction either: a line written in
-   one `rep outsb` costs what its bytes cost, KVM leaving the guest
-   once a byte for string I/O. So a traced Word run is ten to thirty
-   times its own length, its events 2 ms apart, and every question
-   asked of the stream is first a question about what one can afford to
-   write. The way out is to stop crossing a byte at a time: the rings
-   handed to the host by DMA (virtio-serial, which QEMU writes to the
-   same `<image>.events.jsonl`), one exit a line or a batch of lines
-   rather than one an event's every byte. The debug console already
-   holds whole lines (`arch::x86_64::debugcon::Line`, with the host
-   tests that count the writes a line costs), which is what a batched
-   transport needs.
+   The stream already leaves x86-64 by DMA, a line a notify, through
+   a virtio console (ARCHITECTURE "The event stream's transport"):
+   through port 0xe9 an event cost its bytes' crossing, about 12 us a
+   byte under KVM (OBSERVABILITY "What the stream costs"). What the
+   rings add is no shared lock between CPUs, and batching several
+   lines into one notify.
 2. OT3: trace context carried through ntdll/kernel32 (a TEB slot) and
    ALPC/RPC; sockets and events signaled across processes as links like
    pipes and completion ports.
@@ -7006,8 +8104,8 @@ among the slowest hand-offs.
    program's own address space: the kernel cannot see it, and the
    `reached` records that found Word's last call are typed by hand, so
    the gap is always the method nobody instrumented. Three pieces:
-   - **A wrapper per vtable slot, generated.** Done for d2d1 and
-     d3d10_1:
+   - **A wrapper per vtable slot, generated.** Done for d2d1,
+     d3d10_1 and xmllite:
      `cargo xtask gen-trace` reads each slot list and the interface each
      slot belongs to (`// gen-trace` directives beside the list), and
      writes a wrapper per slot into the DLL's own source -- a generated
@@ -7029,10 +8127,22 @@ among the slowest hand-offs.
      (OBSERVABILITY "Call tracing"). The runtime both DLLs report
      through is one file, `user/trace_common.rs`, declared as each DLL's
      own `trace` module; a DLL brings its ledger name and its own `Arg`
-     impls to it. Next: dwrite, whose functions are named in snake_case
-     (`collection_family_count`), so they are renamed to d2d1's
-     `<prefix>_<Method>` convention first and the generator then derives
-     their names like the rest.
+     impls to it. xmllite followed, the whole of `IXmlReader` -- its
+     twenty-three slots besides IUnknown's three -- which cost a boot
+     run to find missing: `trace_from=xmllite.dll!IXmlReader::SetProperty`
+     answered `was never reached: no call recorded` on a run whose
+     ledger proves SetProperty ran. Its functions are named in
+     snake_case, so each slot names its own method with a
+     `fn <name> <Interface>::<Method>` directive rather than deriving
+     it from a prefix, which is the pattern for any DLL named that way.
+     Next by what a run of Word reaches: dwrite (163 slots, 58 ledger
+     rows of Word's, and on the text path it stops on), then ole32
+     (218) and msxml6 (264); windowscodecs, uiautomationcore and
+     oleaut32 have slot lists and no wrappers either. dwrite's
+     functions are named in snake_case too
+     (`collection_family_count`), so they either take xmllite's `fn`
+     directives or are renamed to d2d1's `<prefix>_<Method>`
+     convention first.
    - **A trigger, so a long run records only what is wanted.** Done.
      The one-shot record a slot leaves is free (a relaxed atomic a
      call), but a record of every call needs a system call per call,
@@ -7265,7 +8375,12 @@ among the slowest hand-offs.
    that points into a loaded image named `<module>+<offset>`, and
    `stack_from=<module>` keeps the captures to the calls that module is
    on the stack of -- without it a service another thread reaches in a
-   loop spends any count before the call in question
+   loop spends any count before the call in question. A capture says
+   what the call was made with as well as who made it: its first eight
+   arguments, and each of them that points at text a second time as
+   that text -- `NtWriteFile`'s buffer being its sixth, and
+   `GalaRecordMissing`'s name of a gap its first -- which is what tells
+   twenty-four captures of the same service apart from one another
    (`kernel/src/nt/stack_at.rs`, scenarios `stack_at_test` and
    `stack_at_from_test`, OBSERVABILITY "Stack captures"). The wrappers
    say what happened inside a DLL gala wrote; this says who called, in
@@ -7275,6 +8390,53 @@ among the slowest hand-offs.
    trace armed. Its gaps: a scan, not an unwind, so dead words of
    earlier frames come with the call path, and a 32-bit program's
    frames are above the WOW64 thunk the capture is taken at.
+
+   The screen's half of it is a hook: `hook=window=shot` takes a
+   screendump of the desktop as each top-level window becomes visible,
+   a second or two later as well if asked (`+<secs>` leaves two
+   pictures, the instant and the second, a window that dies inside the
+   wait being in the first alone), of the windows whose
+   program or title holds a text if asked (`/text`), four times by
+   default. The kernel writes the request to the log as the window goes
+   up and xtask takes the picture -- the kernel knows the moment and
+   cannot encode a PNG, the host can and cannot know the moment, and a
+   serial-log line only works as a trigger when the line is known in
+   advance, which the first window of a run is and the splash that
+   follows it is not (`kernel/src/nt/hooks.rs`, scenarios `hook_test`
+   and `hook_match_test`, OBSERVABILITY "Hooks"). What is left of it:
+   one event (a window becoming visible) and one action (a picture of
+   the whole screen).
+
+   An exception a program swallows is a gap too, and used to be a
+   silent one: a top-level filter that returns
+   EXCEPTION_CONTINUE_EXECUTION has ntdll withdraw the note the kernel
+   keeps, no crash report is ever written and ntdll's own ledger row
+   sits on its death path, so nothing in the run said an exception had
+   happened -- Office's shared code swallows them. The withdrawal is
+   where it can be said, so it says it: a line naming the code, the
+   thread, the address as module+offset and what was read or written,
+   and a ledger row beside it (`nt::crashreport::continued`, scenarios
+   `crash_continued` and `crash_continued_other` and their ARM64 twins,
+   OBSERVABILITY "Crash reports"). A thread keeps its own notes, made
+   the first time it takes an exception (a note is large and most
+   threads never take one), so a withdrawal has only its own note to
+   reach and two threads' exceptions do not write over one another: the
+   report is written from the notes of the thread whose exception ends
+   the process, moved into the process as it is ended, and another
+   thread's unhandled exception gets a line of its own saying the report
+   is not written from it, carrying the same clause the withdrawal does
+   -- what the parameters describe (the verb and address of an access
+   violation, the type a C++ throw held, the DLL and the function or
+   ordinal a delay load wanted) and where it happened -- because the
+   code and its name alone leave a reader of the second line looking
+   for nothing in particular (scenarios `crash_unhandled_both` and
+   `crash_delay`). What the parameters mean is decoded in one place for
+   both ABIs (`nt::crashreport::decode_params`), so an ARM64 note says
+   as much as an x64 one. The process's own
+   slots are what is left for the kernel's own context and for a thread
+   whose notes could not be allocated, where one slot serves every
+   thread and a second exception does write over the first -- which it
+   says.
 
    What this is for: every program whose compatibility is worked on
    next runs into the same wall Word did, and the answer should not be
@@ -7296,6 +8458,16 @@ among the slowest hand-offs.
    contract was measured on the pinned build as a standard user and is
    checked on both systems by `user/etw_test` (scenario `etw_test`,
    `ci-passing.txt`).
+
+   Nothing on a program's write path waits: both read paths are
+   lock-free and the two `GalaEtw` calls are made with no lock held,
+   because Office suspends its own threads while the process traces
+   and a lock there is one a stopped thread can be holding -- which
+   is where Word's main thread sat. `user/etwlock_test` is that shape
+   as a test (scenarios `etwlock_test` and `etwlock_armed`;
+   ARCHITECTURE "ETW, what a write may not wait for" for the
+   invariants it rests on and for the one cost taken, a session's
+   buffer that is never freed).
 
    A run can also ask for a session itself, without the program asking
    for one: `etw=<provider or name>[:<level>[:<keyword>[:<n>]]]`
@@ -7327,10 +8499,15 @@ among the slowest hand-offs.
    cut to fit gala's record from one whose description does not read.
    An event whose metadata is not TraceLogging's -- a manifest
    provider's, whose field names are in no part of it -- leaves the
-   line it can, with its size and which of the two it was. Scenarios
-   `etwfields_test` (the program's own account of every field shape it
-   wrote, which is real Windows') and `etwfields_armed` (those same
-   events decoded).
+   line it can: its size, which of the two it was, and the strings its
+   bytes carried (`kernel/src/nt/etw/strings.rs`, host unit tests),
+   which is what a payload's message, path or reason is and all there
+   is to read of one without its manifest. Scenarios `etwfields_test`
+   (the program's own account of every field shape it wrote, which is
+   real Windows') and `etwfields_armed` (those same events decoded);
+   `etwraw_test` and `etwraw_armed` are the manifest provider's four
+   events and the strings read out of them, the longest one cut, the
+   seventh counted, and a payload of numbers said to hold none.
 
    Next: OTel, the decoded events as logs and spans, by the mapping
    OT5 uses for everything else.
@@ -7753,6 +8930,39 @@ tests in `nt::tasks`, `nt::desktop` and `cargo test -p taskmgr`):
   drawn, the busy window's CPU cell risen, and an idle `cat`'s flat on
   its floor. Not covered: no Disk or Network column per process to draw
   in (no per-process counters: ledgered), and no Statistics view yet.
+- Step 5, statistics and Copy (scenario `taskstats`, test
+  `user/taskstats_test`, host tests in `sched::stats`, `nt::tasks` and
+  `cargo test -p taskmgr`): the scheduler counts per thread, as fixed
+  log-bucket histograms that never allocate (`sched::stats`: 47
+  buckets, each at most a quarter above its values from a microsecond
+  up), how long it waited for a processor, how long each run slice
+  lasted and how long each blocked span lasted, and it splits blocked
+  time by a wait class of its own -- Event, Timer, Pipe, Socket, Disk,
+  Lock, Input, Process, Other -- taken from the object a wait names
+  where the waiter knows it (`nt::wait`) and otherwise from the module
+  the wait was prepared in, with the wait site's `file:line` beside it.
+  GalaTasks op 4 hands that table over as cumulative counters, and the
+  Statistics view and `gala stats` difference two samples, so a window
+  of 1, 10 or 60 s costs the kernel nothing: the busiest threads with
+  their CPU share, switches a second, and p50/p95/p99 of latency, slice
+  and blocked time, sortable by any column and searchable, and under
+  the list the window's blocked time by wait class with each class's
+  share and how many of the threads shown are waiting in it now -- the
+  half that makes a hang legible. Copy (and Ctrl+C) in every view puts
+  what the view shows on the clipboard as text: the view, the build,
+  the uptime it was taken at, the window, the sort, the filter and the
+  rows as a Markdown table with their units, the selected row alone
+  when there is one; `gala ps --copy` and `gala stats --copy` print the
+  same text. NtQuerySystemInformation's ThreadState now comes from the
+  scheduler, and its WaitReason answers UserRequest as Windows' does,
+  which is why where a thread waits is gala's own account and not
+  Windows' field. Not covered: the windows tumble rather than slide (a
+  reference sample is replaced once it is older than its window, so a
+  window covers from its length down to one refresh -- said in the view
+  and in the Copy text); no per-row sparkline of p50 and p99; a Linux
+  thread is flagged as one but no boot scenario reads a Linux row yet
+  (the flag's encoding and parsing are host-tested); the counters are
+  always on and their cost is not measured with `bench`.
 
 **Next** (each test first, checked on the screen, screenshots):
 1. Inspection: open file location, a process's threads with their
@@ -7761,34 +8971,24 @@ tests in `nt::tasks`, `nt::desktop` and `cargo test -p taskmgr`):
 2. Images: `taskmgr.exe` in System32 of every desktop image (it ships
    per scenario now, as `wsl.exe`), and ProcessTimes/GetSystemTimes
    from the same CPU accounting.
-3. Statistics: distributions over time, not only totals, in a
-   Statistics view beside Performance (top lists, sortable, p50/p95/p99
-   columns, each row's p50 and p99 over time as a sparkline beside it,
-   a chosen window of 1, 10 or 60 s) and `gala stats`:
-   - per thread and process: CPU over the window (the busiest threads
-     now, by name), scheduling latency (runnable to running), run-slice
-     length, context switches per second, and blocked time split by
-     what is waited on (event, pipe, socket, disk, lock) with the top
-     objects named;
+3. The statistics the kernel does not count yet, in the same view and
+   the same histograms (step 5 built the primitive and the view; these
+   are rows it cannot fill, each ledgered under `tasks`):
    - per system call and per file, disk or socket: latency
      percentiles; page faults per second, served from memory or read
      from disk and the page file;
    - trends: working set, commit, handles or GDI objects that only grow
      (leak suspects, from the quota accounting); the kernel locks with
-     the most contention and wait (lockdep knows each); how long a hung
-     window's input has waited.
-   Built as fixed-size log-bucket histograms per CPU (no allocation on
-   the hot path), percentiles read from them on demand, exported as
-   OpenTelemetry exponential histograms (item OT); the cost measured
-   with `bench`, and each counter switchable at run time.
-4. Copy: a Copy button (and Ctrl+C) in every view that puts what the
-   view shows on the clipboard as text, ready to paste to a person or
-   an agent: the view's name, the time and window, the gala build, the
-   sort and filter, then the visible rows as a Markdown table with
-   their units (selected rows only when there is a selection), the
-   values behind each sparkline, and in Statistics the percentiles'
-   sample counts. The same text from `gala ps --copy` and `gala stats
-   --copy`; the scenario checks the clipboard's text against the view.
+     the most contention and wait (lockdep knows each);
+   - the top objects a wait names, beside the class it is counted in,
+     and how long a hung window's input has waited.
+   With them: each row's p50 and p99 over time as a sparkline beside
+   it, sliding windows in place of the tumbling ones, the counters
+   switchable at run time, their cost measured with `bench`, and the
+   histograms exported as OpenTelemetry exponential histograms (item
+   OT, which the bucket scheme was chosen for).
+4. Copy, the rest: the values behind each sparkline, and in Statistics
+   the sample count each percentile was read from.
 5. Per-process I/O: Disk and Network columns in Processes and Details,
    each with its sparkline as CPU and Memory have (gala counts disk and
    network bytes for the machine, not per process: ledgered
@@ -7922,9 +9122,9 @@ volume instead).
       prompt, item CP, and the boot menu's command line is sealed, R8).
       With a and b, a downloaded image installs onto a virtual disk in
       QEMU.
-   c. On a laptop: its disk (NVMe, or AHCI: item HW step 1) and its
-      keyboard and touchpad (USB HID: item USB); gala sees only virtio
-      disks today.
+   c. On a laptop: its disk (NVMe, or AHCI: item HW step 1, whose
+      drivers work in QEMU) and its keyboard and touchpad (USB HID:
+      item USB, keyboards and mice working in QEMU).
 5. Beside Windows: the Windows-side tool shrinks C:, the installer uses
    the space; the boot menu offers both.
 
@@ -7982,18 +9182,30 @@ QEMU with `/dev/kvm` and with `whpx`.
 and takes every release from the update feed by itself (R8's updater,
 R9's live update).
 
-**Today**: gala runs in QEMU only (virtio disk, network, GPU and input;
-PS/2 on x86-64). On a machine without PS/2 the input thread says so and
-stops (item USB).
+**Today**: gala runs in QEMU only (virtio network, GPU and input; PS/2
+on x86-64). The disk is virtio-blk, NVMe or AHCI (step 1's drivers,
+tested in QEMU: `disk_test_ahci`, `disk_test_nvme`, their resets,
+`persist_nvme`; not yet on a real machine). USB keyboards and mice
+work through gala's xHCI driver (item USB, `usb_input`; polled, root
+ports at boot), and a USB Ethernet adapter is the network card where
+there is no virtio-net one (`usb_net`); with neither PS/2 nor USB
+input devices the input thread says so and stops.
 
 **Next** (each test first, in QEMU with the same device, then on the
 owner's laptop):
 1. Disks: AHCI (`-device ahci`) and NVMe (`-device nvme`) drivers from
    their published specifications, as disks under gala's file systems
-   and `\\.\PhysicalDrive<n>`.
-2. Input: item USB's device interrupts, xHCI and HID.
-3. A network: a wired USB Ethernet adapter (CDC-ECM/NCM) first, with
-   WF layer 1's DHCP; then Wi-Fi (item WF).
+   and `\\.\PhysicalDrive<n>`. Done in QEMU (ARCHITECTURE "Disk":
+   polled, one request in flight, the first disk found, 512-byte
+   sectors); left: the owner's laptop's disk (its controller's log line
+   is the first check), and what a real disk brings (4Kn formats,
+   interrupts, a second disk).
+2. Input: item USB's xHCI and HID keyboards and mice, done in QEMU;
+   left: its device interrupts, hubs and hot plug, and the owner's
+   laptop's keyboard and touchpad.
+3. A network: a wired USB Ethernet adapter (CDC-ECM/NCM), done in
+   QEMU (`usb_net`); left: WF layer 1's DHCP (the address is still
+   QEMU's static one), a real adapter on the laptop; then Wi-Fi (item WF).
 4. The screen: the firmware's framebuffer (GOP) on x86-64; on ARM
    laptops what their firmware gives.
 5. Power: the lid, the battery's state, the backlight, sleep (ACPI).
@@ -8007,6 +9219,26 @@ owner's laptop):
 Each entry: what, why it matters, the structural fix, the owning item.
 
 ### Stopgaps (to replace)
+
+- **The wasm build uses `RUSTC_BOOTSTRAP=1`** (xtask `wasm::build`
+  only): Web Workers sharing one memory need the standard library
+  rebuilt with atomics (`-Zbuild-std=std,panic_abort`), which stable
+  Rust allows only so; everything else builds on the pinned stable
+  toolchain as before. The owner chose this over a second, nightly
+  toolchain. Structural fix: stable build-std (or a stable
+  `wasm32-wasip1-threads`-like target for unknown-unknown with
+  atomics), then the variable goes. Item WA.
+
+- **`image_test` embeds the build's `testdll.dll`** (`include_bytes!` of
+  `target/<target>/release/testdll.dll`, for x64 and for ARM64), which
+  WORKFLOW "Reproducible user binaries" forbids of anything under
+  `target/`: the program's bytes then change with that DLL and with
+  whatever an earlier build left there, which is how an exported
+  `user/bin/arm64/image_test.exe` came to differ from a cold build's.
+  The build order carries it for now (`build_arm64_programs` builds the
+  DLLs first, as the x64 pass does), so a cold tree builds and two
+  trees agree. Structural fix: image_test makes its own test DLL, as
+  `bench` does since it embedded kernel32.dll. Item HS.
 
 - **`d3d11_test`'s screen check expects red and blue swapped**
   (`0x336699` reaches the screen as `0x996633`): DXVK asks for a
@@ -8120,22 +9352,47 @@ Each entry: what, why it matters, the structural fix, the owning item.
   the whole kernel. Item R1 (invariants).
 
 ### Defects known, not yet fixed
+- **`isa_test`'s boot scenario fails under TCG** (open): its case
+  `addsd SNaN+QNaN` (an SNaN first operand, a QNaN second) gets the
+  second operand's QNaN from QEMU 11.1.3's TCG, where the processor
+  (gala-um natively, and the guest under KVM, as CI's boots run) gives
+  the first operand's NaN made quiet, as the SDM's table for SSE says.
+  The test is right; the emulated processor is not, so a run without
+  KVM fails that scenario alone. Structural fix: a QEMU whose TCG
+  follows the processor here (the JVM precedent: pin or patch QEMU,
+  not the test), found by bisecting QEMU's releases, not by reading its
+  source for gala's interpreter (CLEAN_ROOM). Item WA.
 
-- **CI caches keyed on what every branch changes**: every cache key in
-  `ci.yml` ends in `hashFiles('xtask/src/main.rs')`, and test-first makes
-  a new boot scenario change that file, so each branch writes its own
-  set -- six prebuilt caches of about 900 MiB and the Linux roots'
-  packages at 320 MiB, over 5 GiB of a repository limit of 10 GiB. The
-  limit is therefore always met and eviction always running: one
-  branch's caches push out the last branch's, and a rerun of a run's
-  failed jobs can find that the packages the `debs` job wrote are gone
-  (which is why the boot shards fetch for themselves what their restore
-  did not hold, instead of demanding the key). What the keys should name
-  is what decides the contents: the pins. They sit among the scenarios
-  in a file of 29 777 lines, so the fix is to move them to their own
-  module and hash that -- the packages' pins for `gala-debs-`, the
-  prebuilt programs' for `gala-prebuilt-` -- after which a branch that
-  adds a scenario shares both caches instead of replacing them.
+- **`x87_test`'s and `xm_test`'s boot scenarios fail under TCG**
+  (open): QEMU 11.1.3's TCG x87 is not the processor's: it ignores the
+  precision control, leaves C1 clear where the processor reports a
+  rounding up, detects no stack overflow or underflow (so no
+  FLOAT_STACK_CHECK), stores and pops where an unmasked overflow stores
+  nothing, and computes FSIN, FCOS and FPTAN through binary64. Nor does
+  it raise #XM: an SSE exception unmasked in MXCSR completes as if
+  masked, so `xm_test` (and x87_test's #XM checks) fail too. The tests'
+  results are the processor's (`want.rs`, Windows' codes), which the
+  guest gets under KVM, as CI's boots run, and the interpreter gets on
+  ARM64 (`arm_x87_test`, `arm_x64_xm_test` pass; gala-um runs xm_test
+  on the host's own processor): the emulated processor is wrong, not
+  the tests. Structural fix: as for `isa_test`, a QEMU whose TCG
+  follows the processor (found by trying releases, not by reading its
+  source for the interpreter; CLEAN_ROOM). Item XT.
+
+- **`arm_lx_gimp`'s key release came about 940 ms late** (open): GTK
+  took the late release for its autorepeat and typed a key twice. A
+  client's input waits while the Wayland server is in a round, so a
+  slow round holds it: the server warns when input waited more than
+  half the autorepeat delay (`wayland: pid N's input waited ...`, event
+  `wayland input late`), naming whether the server was busy and what
+  the round composed. Under TCG on the debug kernel, rounds of about
+  2 million composed pixels ran 0.5 to 1.4 s, nearly all of it lockdep
+  scanning every held-lock slot on each take; the compositor now copies
+  the pixels nothing covers straight from the window
+  (ARCHITECTURE "Compositor and look") and lockdep reads only the locks
+  held (R3), and `lx_gimp` then logged no late input. What is left is
+  to see the warning stay quiet on CI's `arm_lx_gimp`.
+
 - **Three more tables scanned for a free slot**, the pattern the
   registry's arena no longer has (ARCHITECTURE "Registry"):
   `fs::ramfs`'s `slot`, `nt::object`'s handle tables and `net::tcp`'s
@@ -8160,30 +9417,31 @@ Each entry: what, why it matters, the structural fix, the owning item.
   wakeup. The state dump now lists each Linux process's children
   (running, zombies) and its wait4/waitid waiters with the pid each
   wants, so the next stall names what the threads waited for.
-- **`arm_lx_xdesktop` timed out once on CI** (its siblings
-  `arm_lx_gtk`, 27 s, and `arm_lx_xterm`, 29.8 s, passed in the same
-  job, as did the longer `arm_lx_inkscape` and `arm_lx_gimp_batch`):
-  after the desktop showed its window (`desktop: shown window
-  'Xwayland on :1'`), a shell forked a child that ran `/usr/bin/xkbcomp`
-  to exit 0 and did it again, three times over, and then the watchdog
-  said `thread 9 (sh) has been in the kernel for 20 s without blocking
-  or reaching user mode (CPU 1, rip 0xffffffff8030b608)`. The flight
-  recorder's last records are that process's `read` calls, one every
-  3 ms or so, to the end of the run. **That watchdog line was the
-  instrument's own fault**: the Linux dispatcher credited no progress
-  when a call ended, so a thread whose work is nearly all kernel time
-  -- and a `read` every 3 ms is a call ending every 3 ms -- was
-  reported as stuck, because the only other thing that counted was a
-  timer tick landing in user mode. A finished Linux call is progress
-  now (OBSERVABILITY "Hang watchdog"), and a watchdog report fails its
-  run, so a report here would be real. What is still unexplained is the
-  timeout itself, 300 s with both CPUs idle: the host was loaded (load
-  8.11 on 4 CPUs, 40.4 s of the run waiting for a host CPU), and what
-  the `read` answers in that loop -- a pipe whose writer is gone,
-  answering 0 forever -- is where to start.
+- **`arm_lx_xdesktop` hangs on CI** (3 of its runs on one day, none
+  of 8 locally): the X root shows with no twm frame and no xterm; xterm
+  has written a 16-byte request and waits in `ppoll` for the reply,
+  while Xwayland's `epoll_pwait`, both clients' connections in its set
+  (`EPOLLIN|EPOLLET`), never returns until the 300 s limit. Reading
+  `unix::Socket::send` and its wake, epoll's `collect` and
+  `Interest::report`, `poll::wait` and the scheduler's
+  `prepare_wait`/`wake` found no window for a lost wakeup. The state
+  dump now shows every connected unix fd (records and bytes queued each
+  way, the arrivals count) and each epoll entry's readiness and count
+  now beside its `seen`, so the next hang tells a lost wakeup (bytes
+  queued, the count past `seen`) from a request that never reached the
+  socket. A unix socket's EPOLLOUT edge was missing (a peer's read that
+  left room moved no count, so an EPOLLET writer waiting for room slept
+  on; `room` now counts it, epoll_test "EPOLLET|EPOLLOUT on a unix
+  stream socket"), but the hung entries asked for EPOLLIN only, so that
+  is not this hang's explanation.
+- **An inet socket has no EPOLLOUT edges** (open): `socket::arrivals`
+  counts bytes and connections received, not send-buffer room coming
+  back, so an EPOLLET writer on a full TCP socket is not woken again;
+  the unix socket's `room` count is the shape of the fix, with an
+  epoll_test case on a loopback TCP pair first.
 - **`arm_lx_gimp` failed its screen check once on CI** (shard 5; not a
-  timeout, and the same false watchdog report as `arm_lx_xdesktop`
-  above): the line named `thread 4294967304 (sh)`, which is
+  timeout, and a watchdog report from before a finished Linux call
+  counted as progress, OBSERVABILITY "Hang watchdog"): the line named `thread 4294967304 (sh)`, which is
   `0x1_0000_0008`, scheduler slot 8 generation 1, which the thread dump
   gives as `pid 20 tid 24 (gimp-3.2)` -- the scheduler's name is the
   shell's because an `execve` does not rename the thread. The flight
@@ -8196,7 +9454,23 @@ Each entry: what, why it matters, the structural fix, the owning item.
   cost two wrong turns, both of them the instruments': the log's
   addresses were symbolized against the x86-64 kernel (fixed,
   OBSERVABILITY "Symbolized backtraces") and a Linux thread's dump
-  names no system call (below).
+  naming no system call (fixed: the dump names the Linux call, its
+  arguments and how long the thread has been in it, OBSERVABILITY
+  "State dump").
+- **Input waits behind a commit's composition** (open; `arm_lx_gimp`'s
+  step 8): the Wayland server takes a client's input after the round's
+  requests are dispatched (`Connection::pump`), and a commit composes
+  the window's damage on that thread. With the guest slowed by a loaded
+  host, a round holding GIMP's full-window commit took 1.3 s; the key
+  release behind it reached GIMP after its client-side repeat's 500 ms
+  (`repeat_info`), so the typed search said "invvvv..." and Invert never
+  ran (statedump: `taken after 1188 ms`; every late key taken in one
+  round). Composition now skips what lies under an opaque window
+  (ARCHITECTURE "Invariants and limits": a full window 5x cheaper),
+  which makes such a round rare but does not bound it: a press and its
+  release are still as far apart as one round, however long. The cure
+  is input that does not queue behind drawing: taking it between a
+  round's requests, or composing off the server's thread.
 - **A starved vCPU cannot be told from one with interrupts off**
   (open): the hang watchdog's CPU report (`watchdog: CPU N has taken no
   timer interrupt for 5 s`) is the one of its two that cannot fail a
@@ -8209,18 +9483,6 @@ Each entry: what, why it matters, the structural fix, the owning item.
   told how much host time it was given -- KVM's steal-time page, which
   gala does not read -- and then the report could fail a run like the
   thread's (OBSERVABILITY "Hang watchdog", `xtask::WATCHDOG_REPORT`).
-- **A Linux thread's state dump names no system call** (open): the NT
-  thread lines say `in a system call false`, with no call name, no
-  arguments, no wait object and no handle detail, for every Linux
-  thread, because `lx/dispatch.rs` never calls
-  `nt::thread::set_in_syscall` and the detail those lines print is the
-  NT path's (`syscalls::service_name`, the handle tables, the keyed
-  events). A thread in the middle of a `read` therefore reads as a
-  thread doing nothing, which is how `arm_lx_gimp` above was misread
-  twice. The fix is to record the Linux call number and name it from
-  `lx`'s own table while skipping the NT-only detail; the scheduler's
-  `prepare_wait` caller is the only clue until then (OBSERVABILITY
-  "State dump").
 - **A lock can be marked held by a thread that is not running**
   (`sync::lockdep`): a held-lock slot belongs to the CPU and carries the
   thread that took it, and `none_held_at_switch` panics if a thread

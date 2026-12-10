@@ -8,8 +8,11 @@
 //! entry and the crash report's registers.
 
 pub mod context;
+mod host;
+#[cfg(guest_x64)]
 mod kuser;
 
+#[cfg(guest_x64)]
 pub use kuser::write_kuser_processor;
 
 use core::sync::atomic::Ordering;
@@ -18,12 +21,18 @@ use super::ArgSlot;
 use crate::mm::heap::KArc;
 use crate::nt::crashreport::Note;
 use crate::nt::object::{ObjectBody, ObjectRef};
-use crate::nt::platform::{self, Gpr, Gpr::*, SyscallFrame, TrapFrame, UserRegs};
 use crate::nt::process::Process;
+#[cfg(guest_x64)]
 use crate::nt::registry::Processor;
 use crate::nt::status::NtStatus;
-use crate::nt::syscalls::{Call, THREAD_SET_CONTEXT, caller_regs, thread_object};
+use crate::nt::syscalls::{Call, THREAD_SET_CONTEXT, thread_object};
 use crate::nt::thread;
+// The platform's registers and state in x86-64's terms (`host`: the
+// platform's own, or converted from the aarch64 kernel's carrier).
+use host::Gpr;
+#[cfg(guest_x64)]
+use host::SyscallFrame;
+use host::{self as platform, Gpr::*, TrapFrame, UserRegs, caller_regs};
 
 const THREAD_GET_CONTEXT: u32 = 0x0008;
 
@@ -53,6 +62,7 @@ macro_rules! arg {
 /// Where system call argument `i` (0-based) of the call in `frame` is:
 /// r10, rdx, r8, r9, then the user stack above the return address and
 /// the 32-byte shadow area.
+#[cfg(guest_x64)]
 pub fn syscall_arg(frame: &SyscallFrame, i: usize) -> ArgSlot {
     match i {
         0 => ArgSlot::Value(frame.gpr(R10)),
@@ -131,7 +141,13 @@ pub fn thread_start(ctx: &[u8]) -> (UserRegs, u64) {
 }
 
 /// A trap in 32-bit code (CS 0x23: a WOW64 thread's).
-fn is_compat(frame: &TrapFrame) -> bool {
+/// The calling thread's x87 and SSE controls and flags, from its state
+/// as this ABI keeps it (`UserTrap::float_state`).
+pub(in crate::nt) fn float_state() -> crate::nt::process::FloatState {
+    crate::nt::process::FloatState::from_fxsave(platform::xsave().legacy())
+}
+
+pub(in crate::nt) fn is_compat(frame: &TrapFrame) -> bool {
     frame.segments().0 == u64::from(crate::nt::layout::wow64::CS32)
 }
 
@@ -149,7 +165,8 @@ fn access_kind(frame: &TrapFrame) -> u64 {
 /// x86's in their low halves, then the top of the stack (`stack`, already
 /// named by module).
 pub fn report_registers<T: core::fmt::Display>(note: &Note, stack: &[Option<T>]) {
-    let r = note.regs.gprs();
+    let regs = host::note_regs(note);
+    let r = regs.gprs();
     if note.wow64 {
         let r = r.map(|v| v as u32);
         info!(
@@ -160,7 +177,7 @@ pub fn report_registers<T: core::fmt::Display>(note: &Note, stack: &[Option<T>])
             "crash report:   esi={:#010x} edi={:#010x} ebp={:#010x} esp={:#010x}",
             r[6], r[7], r[5], r[4]
         );
-        info!("crash report:   eip={:#010x}", note.regs.ip() as u32);
+        info!("crash report:   eip={:#010x}", regs.ip() as u32);
         for (i, v) in stack.iter().enumerate() {
             match v {
                 Some(v) => info!("crash report:   [esp+{:#04x}] {v}", 4 * i),
@@ -261,7 +278,7 @@ pub(in crate::nt) fn nt_get_context_thread(call: &mut Call<'_>) -> NtStatus {
     let (regs, fx, compat) = if is_current_thread(&object) {
         (caller_regs(call), platform::xsave(), false)
     } else {
-        let p = tri!(thread::parked_state(&object));
+        let p = tri!(host::parked_state(&object));
         (p.regs, p.fx, p.compat)
     };
     c::fill(&mut ctx, flags, &regs, Some(&fx));
@@ -309,14 +326,14 @@ pub(in crate::nt) fn nt_set_context_thread(call: &mut Call<'_>) -> NtStatus {
         platform::continue_with(regs);
         return NtStatus::SUCCESS;
     }
-    let parked = tri!(thread::parked_state(&object));
+    let parked = tri!(host::parked_state(&object));
     let mut regs = parked.regs;
     c::apply(&mut regs, &ctx, flags);
     if !regs.is_valid() {
         return NtStatus::INVALID_PARAMETER;
     }
     let (state, changed) = tri!(resume_state(call, ptr, &ctx, parked.fx));
-    match thread::set_parked_state(&object, regs, changed.then_some(state)) {
+    match host::set_parked_state(&object, regs, changed.then_some(state)) {
         Ok(()) => NtStatus::SUCCESS,
         Err(e) => e,
     }
@@ -330,11 +347,11 @@ pub(in crate::nt) fn deliver_apc_after(call: &Call<'_>, status: NtStatus) -> NtS
         return status;
     }
     // SYSCALL left the return address in rcx and the flags in r11.
-    let mut regs = call.frame.return_regs();
+    let mut regs = host::return_regs(call);
     regs.set_syscall_result(u64::from(status.0));
     let state = platform::xsave();
     let context = self::context::to_bytes(&regs, Some(&state));
-    deliver_apc(call, context, call.frame.sp(), &state, false);
+    deliver_apc(call, context, regs.sp(), &state, false);
     status
 }
 
@@ -342,16 +359,25 @@ pub(in crate::nt) fn deliver_apc_after(call: &Call<'_>, status: NtStatus) -> NtS
 /// a system call that returned `status`: the thread runs it and the
 /// CONTEXT it resumes returns `status` from the call, as it would have.
 pub(in crate::nt) fn deliver_special_apc(call: &Call<'_>, status: NtStatus) {
-    let mut regs = call.frame.return_regs();
+    let mut regs = host::return_regs(call);
     regs.set_syscall_result(u64::from(status.0));
     let state = platform::xsave();
     let context = self::context::to_bytes(&regs, Some(&state));
-    deliver_apc(call, context, call.frame.sp(), &state, true);
+    deliver_apc(call, context, regs.sp(), &state, true);
 }
 
-/// Where an APC frame has its XSTATE area: after the CONTEXT and its
-/// CONTEXT_EX, 64-byte aligned (the frame is).
-const APC_XSTATE_AT: usize = 0x500;
+/// Where an APC frame has the machine frame (rip, cs, rflags, rsp and ss
+/// of the code the APC interrupted): after the CONTEXT and its CONTEXT_EX.
+/// gala's ntdll's KiUserApcDispatcher names this offset in its unwind data,
+/// so a walk out of an APC continues into the frames the APC interrupted
+/// instead of ending at the dispatcher, which is what lets a handler below
+/// an alertable wait take an exception an APC raised (`apc_test`). The
+/// CONTEXT alone cannot serve: the frame is aligned down, so the
+/// interrupted rsp is not a fixed distance from it.
+const APC_MACHINE_FRAME_AT: usize = 0x500;
+/// Where an APC frame has its XSTATE area: after the machine frame,
+/// 64-byte aligned (the frame is).
+const APC_XSTATE_AT: usize = 0x540;
 
 /// Runs the next user APC, if any, by resuming the thread in
 /// ntdll!KiUserApcDispatcher with `context` (the state to return to, with
@@ -360,9 +386,11 @@ const APC_XSTATE_AT: usize = 0x500;
 /// the CONTEXT, whose P1Home..P4Home hold NormalContext, SystemArgument1,
 /// SystemArgument2 and NormalRoutine; the dispatcher calls the routine and
 /// NtContinues the CONTEXT with TestAlert set, which delivers the next
-/// APC. With extended features the CONTEXT has CONTEXT_XSTATE, its
-/// CONTEXT_EX after it and the XSTATE area at APC_XSTATE_AT, so the
-/// routine's use of the YMM registers does not reach the resumed code.
+/// APC. A machine frame at APC_MACHINE_FRAME_AT says where the interrupted
+/// code was, which the dispatcher's unwind data reads. With extended
+/// features the CONTEXT has CONTEXT_XSTATE, its CONTEXT_EX after it and
+/// the XSTATE area at APC_XSTATE_AT, so the routine's use of the YMM
+/// registers does not reach the resumed code.
 // TODO: verify the frame against the pinned build's ntdll.
 pub(in crate::nt) fn deliver_apc(
     call: &Call<'_>,
@@ -381,13 +409,20 @@ pub(in crate::nt) fn deliver_apc(
         context[8 * i..8 * i + 8].copy_from_slice(&v.to_le_bytes());
     }
     let xlen = c::xstate_len();
-    let size = if xlen == 0 { c::SIZE } else { APC_XSTATE_AT + xlen };
+    let size =
+        if xlen == 0 { APC_MACHINE_FRAME_AT + c::MACHINE_FRAME_SIZE } else { APC_XSTATE_AT + xlen };
     let frame = (rsp.wrapping_sub(size as u64)) & !0x3f;
     if xlen != 0 {
         let flags = c::flags(&context) | c::CONTEXT_XSTATE;
         c::set_flags(&mut context, flags);
     }
-    if frame >= rsp || call.process.write(frame, &context).is_err() {
+    if frame >= rsp
+        || call.process.write(frame, &context).is_err()
+        || call
+            .process
+            .write(frame + APC_MACHINE_FRAME_AT as u64, &c::machine_frame(&context))
+            .is_err()
+    {
         return false;
     }
     if xlen != 0 {
@@ -478,9 +513,25 @@ pub(in crate::nt) fn create_wow64_thread(
 /// process's crash report, printed when it ends (nt::crashreport).
 pub(in crate::nt) fn gala_unhandled_exception(call: &mut Call<'_>) -> NtStatus {
     let (record, context) = (arg!(call, 0), arg!(call, 1));
+    let status = unhandled_note(call);
+    // ntdll's dispatcher does not look at the status, so a report the
+    // kernel could not read would leave no trace of itself.
+    if status != NtStatus::SUCCESS && record != 0 {
+        crate::nt::crashreport::unread(&call.process, record, context, "part");
+    }
+    status
+}
+
+/// The note itself (`gala_unhandled_exception`, which records what this
+/// refuses to read).
+fn unhandled_note(call: &mut Call<'_>) -> NtStatus {
+    let (record, context) = (arg!(call, 0), arg!(call, 1));
     let walk = arg!(call, 2);
     if record == 0 {
-        *call.process.unhandled_exception.lock() = None;
+        // The top-level filter continued execution, so the process
+        // carries on: the note goes, and the exception it swallowed is
+        // recorded now or never (nt::crashreport::continued).
+        crate::nt::crashreport::continued(&call.process);
         return NtStatus::SUCCESS;
     }
     // EXCEPTION_RECORD: code +0, address +0x10, parameter count +0x18,
@@ -503,8 +554,7 @@ pub(in crate::nt) fn gala_unhandled_exception(call: &mut Call<'_>) -> NtStatus {
     let mut cs = [0u8; 2];
     tri!(call.process.read(context + 0x38, &mut cs).map_err(|_| NtStatus::ACCESS_VIOLATION));
     let x86 = u32::from(u16::from_le_bytes(cs)) == crate::nt::layout::wow64::CS32;
-    let mut note =
-        crate::nt::crashreport::Note::new(&call.process, NtStatus(code), access, regs, x86);
+    let mut note = host::note(&call.process, NtStatus(code), access, regs, x86);
     // The parameters, read once: the decoders below take theirs from
     // the note, and a code none of them knows shows them as they are.
     note.params_count = count as usize;
@@ -513,20 +563,13 @@ pub(in crate::nt) fn gala_unhandled_exception(call: &mut Call<'_>) -> NtStatus {
     for (i, p) in note.params.iter_mut().take(kept).enumerate() {
         *p = tri!(call.read_u64(record + 0x20 + 8 * i as u64));
     }
-    // A C++ throw: what was thrown, read now (the object and the
-    // runtime's type data are gone once the process has ended).
-    if code == crate::nt::crashreport::CXX_EXCEPTION {
-        let read = |addr: u64, out: &mut [u8]| call.process.read(addr, out).is_ok();
-        let params = &note.params[..note.params_len.min(4)];
-        note.cxx = crate::nt::crashreport::CxxThrow::decode(params, x86, &read);
-    }
-    // A delay-load failure: the DLL and function it was looking for.
-    use crate::nt::crashreport::{DELAY_DLL, DELAY_PROC, DelayLoad};
-    if matches!(code, DELAY_DLL | DELAY_PROC) && note.params_len >= 1 {
-        let info = note.params[0];
-        let read = |addr: u64, out: &mut [u8]| call.process.read(addr, out).is_ok();
-        note.delay = DelayLoad::decode(info, x86, &read);
-    }
+    // What the parameters describe, for the codes a report knows (a C++
+    // throw's thrown type, a delay load's DLL and function), read now:
+    // the thrown object, the runtime's type data and the DelayLoadInfo
+    // are all gone once the process has ended. The one decoder serves
+    // both ABIs (crashreport::decode_params).
+    let read = |addr: u64, out: &mut [u8]| call.process.read(addr, out).is_ok();
+    crate::nt::crashreport::decode_params(&mut note, &read);
     note.flags = tri!(call.read_u64(record)).wrapping_shr(32) as u32;
     note.walk = crate::nt::abi::walk_of(call, walk);
     // 32-bit code: the SEH registrations the dispatcher walked (the list
@@ -553,7 +596,7 @@ pub(in crate::nt) fn gala_unhandled_exception(call: &mut Call<'_>) -> NtStatus {
         }
         note.seh_end |= frame == u32::MAX;
     }
-    *call.process.unhandled_exception.lock() = Some(note);
+    crate::nt::crashreport::keep_unhandled(&call.process, note);
     NtStatus::SUCCESS
 }
 
@@ -573,8 +616,8 @@ pub(in crate::nt) fn keep_note(
     .then(|| (cr2.unwrap_or(u64::MAX), access_kind(frame)));
     let mut regs = frame.user_regs();
     regs.set_ip(rip);
-    let note = crate::nt::crashreport::Note::new(process, status, access, regs, is_compat(frame));
-    *process.last_exception.lock() = Some(note);
+    let note = host::note(process, status, access, regs, is_compat(frame));
+    crate::nt::crashreport::keep_fault(process, note);
 }
 
 /// The dispatcher frame on the user stack: the CONTEXT at the new rsp,
@@ -659,11 +702,16 @@ pub(in crate::nt) fn deliver_to_user(
     };
     // Breakpoints report the int3 itself (the trap left rip after it).
     let rip = if status == NtStatus::BREAKPOINT { frame.breakpoint_address() } else { frame.ip() };
+    let state = platform::xsave();
+    // #XM's two parameters (32-bit code's too): 0 and MXCSR at the fault,
+    // flags and all (the CONTEXT's MxCsr), as Windows passes them.
+    let simd = [0, u64::from(crate::nt::process::FloatState::from_fxsave(state.legacy()).mxcsr)];
     let info: &[u64] = match status {
         NtStatus::BREAKPOINT => &[0],
         NtStatus::ACCESS_VIOLATION | NtStatus::GUARD_PAGE_VIOLATION | NtStatus::STACK_OVERFLOW => {
             &[access_kind(frame), cr2.unwrap_or(u64::MAX)]
         }
+        _ if frame.kind() == crate::nt::platform::TrapKind::SimdFloatingPoint => &simd,
         _ => &[],
     };
     keep_note(process, frame, status, rip, cr2);
@@ -671,7 +719,6 @@ pub(in crate::nt) fn deliver_to_user(
     let mut regs = frame.user_regs();
     regs.set_ip(rip);
     use self::context as c;
-    let state = platform::xsave();
     let mut context = c::to_bytes(&regs, Some(&state));
     if x86 {
         let flags = c::flags(&context);
@@ -742,8 +789,9 @@ pub(in crate::nt) fn deliver_to_user(
 /// What the registry's CentralProcessor key says about this processor:
 /// CPUID's vendor (leaf 0), family, model and stepping (leaf 1), brand
 /// string (0x80000002-4) and base frequency (0x16).
+#[cfg(guest_x64)]
 pub fn processor() -> Processor {
-    use crate::nt::platform::cpuid;
+    use host::cpuid;
     let (max, b, c, d) = cpuid(0, 0);
     let mut vendor = [0u8; 12];
     vendor[..4].copy_from_slice(&b.to_le_bytes());

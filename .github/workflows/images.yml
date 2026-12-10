@@ -8,6 +8,13 @@ name: Images
 # its SHA-256 and the commit it was built from, the image first so the
 # checksum never names a file not there yet. Public at
 # https://updates.gala-os.com/images/latest/.
+#
+# Beside them, the page bundle of "gala in your browser" (the `page` job;
+# WORKFLOW "The website"): `cargo xtask wasm-page`, the kernel compiled to
+# WebAssembly with the start menu's programs and the loader, uploaded under
+# web/latest/ (manifest.json last). The website's build takes it from
+# there: the website never builds the kernel, and this workflow never
+# publishes the website.
 
 on:
   schedule:
@@ -29,6 +36,9 @@ permissions:
 
 env:
   IMAGES_URL: https://updates.gala-os.com/images/latest
+  # Where the website's build takes the page bundle from (web/fetch-page.mjs
+  # has the same default).
+  PAGE_URL: https://updates.gala-os.com/web/latest
 
 jobs:
   image:
@@ -100,8 +110,8 @@ jobs:
             target/release/build
             target/release/.fingerprint
             target/cache-stamp
-          key: gala-target-images-${{ matrix.arch }}-${{ env.SHA }}
-          restore-keys: gala-target-images-${{ matrix.arch }}-
+          key: gala-target-images-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ env.SHA }}
+          restore-keys: gala-target-images-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Date the sources for cargo
         if: steps.head.outputs.current == 'true'
         run: .github/restore-mtimes.sh target/cache-stamp
@@ -153,7 +163,7 @@ jobs:
             target/release/build
             target/release/.fingerprint
             target/cache-stamp
-          key: gala-target-images-${{ matrix.arch }}-${{ env.SHA }}
+          key: gala-target-images-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ env.SHA }}
       - name: Upload (the image, then its checksum and commit)
         if: steps.head.outputs.current == 'true'
         # In the step, not the workflow's env: the R2 variables are the
@@ -183,3 +193,97 @@ jobs:
           curl -sSfL -o "check.iso" "$IMAGES_URL/$f.iso"
           curl -sSfL "$IMAGES_URL/$f.iso.sha256" | sed "s/$f.iso/check.iso/" | sha256sum -c -
           echo "$IMAGES_URL/$f.iso" >> "$GITHUB_STEP_SUMMARY"
+
+  # The page bundle of gala-os.com/try/ (`cargo xtask wasm-page`): main's
+  # latest green commit, unless the published bundle is that commit's
+  # already. No QEMU and no Windows targets: the module (about a minute
+  # clean) and the checked-in programs.
+  page:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    environment: release
+    timeout-minutes: 30
+    steps:
+      - name: Main's latest green commit, unless already built
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main \
+            --event push --status success --limit 1 --json headSha --jq '.[0].headSha')
+          if [ -z "$sha" ]; then
+            echo "::error::no green CI run on main found"
+            exit 1
+          fi
+          echo "SHA=$sha" >> "$GITHUB_ENV"
+          built=$(curl -sSfL "$PAGE_URL/manifest.json" 2>/dev/null | jq -r .commit || true)
+          if [ "$built" = "$sha" ]; then
+            echo "current=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::the page bundle is $sha's already: nothing to build"
+            echo "Not built: the page bundle is already $sha's." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "current=true" >> "$GITHUB_OUTPUT"
+            echo "Building the page bundle of $sha (it was ${built:-none})." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.head.outputs.current == 'true'
+        with:
+          ref: ${{ env.SHA }}
+      - name: Install toolchain
+        if: steps.head.outputs.current == 'true'
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Build the page bundle
+        if: steps.head.outputs.current == 'true'
+        run: |
+          cargo xtask wasm-page out/page
+          if jq -e '.dirty' out/page/manifest.json > /dev/null; then
+            echo "::error::the page bundle was built from a tree with changes ($SHA)"
+            exit 1
+          fi
+          {
+            echo "### The page bundle"
+            echo '```'
+            cat out/page/manifest.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload (the files, then manifest.json)
+        if: steps.head.outputs.current == 'true'
+        # In the step, not the workflow's env: the R2 variables are the
+        # release environment's (see the image job's upload).
+        env:
+          AWS_ENDPOINT_URL: https://${{ vars.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          PAGE: s3://${{ vars.R2_BUCKET }}/web/latest
+        run: |
+          if [ -z "${{ vars.R2_ACCOUNT_ID }}" ] || [ -z "${{ vars.R2_BUCKET }}" ]; then
+            echo "::error::R2_ACCOUNT_ID or R2_BUCKET is empty in this job (the release environment's variables)"
+            exit 1
+          fi
+          ctype() {
+            case "$1" in
+              *.wasm) echo application/wasm ;;
+              *.mjs) echo text/javascript ;;
+              *.json) echo application/json ;;
+              *) echo application/octet-stream ;;
+            esac
+          }
+          for f in $(jq -r '.files[].name' out/page/manifest.json); do
+            aws s3 cp "out/page/$f" "$PAGE/$f" --content-type "$(ctype "$f")" --cache-control no-cache --no-progress
+          done
+          aws s3 cp out/page/manifest.json "$PAGE/manifest.json" --content-type application/json --cache-control no-cache --no-progress
+      - uses: actions/setup-node@v4
+        if: steps.head.outputs.current == 'true'
+        with:
+          node-version: "24"
+      # The public copy, read the way the website's build reads it (every
+      # file against the manifest's size and SHA-256).
+      - name: Check the public page bundle as the website reads it
+        if: steps.head.outputs.current == 'true'
+        run: |
+          GALA_PAGE_URL="$PAGE_URL" node web/fetch-page.mjs
+          test "$(jq -r .commit web/dist/try/manifest.json)" = "$SHA"
+          echo "$PAGE_URL/manifest.json: commit $SHA" >> "$GITHUB_STEP_SUMMARY"

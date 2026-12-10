@@ -34,7 +34,7 @@ ARG http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ovmf xorriso git make gcc libc6-dev curl ca-certificates \
-        python3 python3-venv ninja-build pkg-config flex bison bzip2 xz-utils \
+        python3 python3-venv ninja-build pkg-config flex bison bzip2 xz-utils patch \
         libglib2.0-dev libpixman-1-dev libslirp-dev libfdt-dev zlib1g-dev \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y \
         7zip unzip openssh-client postgresql-client msitools musl-tools \

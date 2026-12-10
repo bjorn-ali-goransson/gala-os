@@ -1,4 +1,40 @@
 fn main() {
+    // The platform the kernel library is built for, as two cfg aliases
+    // (docs/ARCHITECTURE.md "Platforms"): `metal` is the kernel itself on
+    // a machine (neither gala-um's `hosted` nor the browser's `web`), and
+    // `host_std` is a platform inside a host that has the standard library
+    // (`hosted` or `web`; host unit tests write `any(test, host_std)`).
+    // Code says which it means instead of naming one platform's feature.
+    println!("cargo:rustc-check-cfg=cfg(metal)");
+    println!("cargo:rustc-check-cfg=cfg(host_std)");
+    let hosted = std::env::var_os("CARGO_FEATURE_HOSTED").is_some();
+    let web = std::env::var_os("CARGO_FEATURE_WEB").is_some();
+    if hosted && web {
+        panic!("the `hosted` and `web` features are two platforms: build one at a time");
+    }
+    // The guest's instruction set where it is not the host's processor's:
+    // the WebAssembly build runs x86-64 programs (ROADMAP WA), so its NT
+    // and Linux ABIs are x86-64's, as on an x86-64 machine. Code that is
+    // about the programs' registers says `guest_x64`; code about the
+    // processor it runs on says `target_arch`.
+    println!("cargo:rustc-check-cfg=cfg(guest_x64)");
+    if matches!(std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(), Ok("x86_64" | "wasm32")) {
+        println!("cargo:rustc-cfg=guest_x64");
+    }
+    // x64 programs beside the native ones, run by the kernel's x86-64
+    // interpreter (ROADMAP XT; ARCHITECTURE "x64 programs on ARM64"): on
+    // aarch64 the guest ABI is a process's (ARM64's or x64's), so the NT
+    // layer's x64 ABI is built there too and chosen per process. The
+    // kernel's only (it implies `metal`).
+    println!("cargo:rustc-check-cfg=cfg(emulates_x64)");
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") && !hosted && !web {
+        println!("cargo:rustc-cfg=emulates_x64");
+    }
+    if hosted || web {
+        println!("cargo:rustc-cfg=host_std");
+    } else {
+        println!("cargo:rustc-cfg=metal");
+    }
     // Only the bare-metal kernel binary uses the linker script; host unit-test
     // builds of the library link normally.
     let target = std::env::var("TARGET");

@@ -1,0 +1,232 @@
+//! RFLAGS, computed lazily: an arithmetic instruction records its
+//! operation, operand size, operands and result, and the six status flags
+//! (CF, PF, AF, ZF, SF, OF) are worked out only when something reads them
+//! (a condition, PUSHF, LAHF, a system call's saved flags). The SDM's
+//! definitions of each flag per instruction (Vol. 1 3.4.3, Vol. 2 each
+//! instruction's "Flags Affected") are the source; flags it leaves
+//! undefined are what the processor was observed to give where that is
+//! cheap (tests/native.rs masks them).
+
+pub const CF: u64 = 1 << 0;
+pub const PF: u64 = 1 << 2;
+pub const AF: u64 = 1 << 4;
+pub const ZF: u64 = 1 << 6;
+pub const SF: u64 = 1 << 7;
+pub const TF: u64 = 1 << 8;
+pub const IF: u64 = 1 << 9;
+pub const DF: u64 = 1 << 10;
+pub const OF: u64 = 1 << 11;
+pub const AC: u64 = 1 << 18;
+pub const ID: u64 = 1 << 21;
+/// The status flags.
+pub const STATUS: u64 = CF | PF | AF | ZF | SF | OF;
+/// What user mode can change with POPF (IOPL, VM, VIF and VIP are not
+/// changeable at CPL 3; IF is ignored there with IOPL 0).
+pub const USER_WRITABLE: u64 = STATUS | TF | DF | AC | ID | (1 << 14) /* NT */;
+
+/// The operation the status flags come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    /// `bits` holds them.
+    Bits,
+    Add,
+    /// ADC: `carry` is the carry in.
+    Adc,
+    Sub,
+    /// SBB: `carry` is the borrow in.
+    Sbb,
+    /// AND, OR, XOR, TEST: CF = OF = 0.
+    Logic,
+    /// INC: `carry` is the CF it keeps.
+    Inc,
+    /// DEC: `carry` is the CF it keeps.
+    Dec,
+}
+
+/// RFLAGS: the status flags as `op` left them, and the other bits.
+#[derive(Clone, Copy, Debug)]
+pub struct Flags {
+    pub op: Op,
+    /// Operand size in bytes.
+    pub size: u8,
+    pub a: u64,
+    pub b: u64,
+    pub res: u64,
+    pub carry: u64,
+    /// The status flags when `op` is `Bits`, and always every other bit
+    /// (DF, TF, AC, ID, the reserved bit 1).
+    pub bits: u64,
+}
+
+pub fn mask(size: u8) -> u64 {
+    if size >= 8 { u64::MAX } else { (1u64 << (size * 8)) - 1 }
+}
+
+pub fn sign(size: u8) -> u64 {
+    1u64 << (size * 8 - 1)
+}
+
+fn parity(v: u64) -> u64 {
+    if (v as u8).count_ones().is_multiple_of(2) { PF } else { 0 }
+}
+
+impl Default for Flags {
+    fn default() -> Self {
+        Self::new(0x202)
+    }
+}
+
+impl Flags {
+    pub const fn new(rflags: u64) -> Flags {
+        Flags { op: Op::Bits, size: 8, a: 0, b: 0, res: 0, carry: 0, bits: rflags | 2 }
+    }
+
+    /// Records an operation's result (operands masked to `size`).
+    #[inline]
+    pub fn set(&mut self, op: Op, size: u8, a: u64, b: u64, res: u64) {
+        let m = mask(size);
+        self.op = op;
+        self.size = size;
+        self.a = a & m;
+        self.b = b & m;
+        self.res = res & m;
+    }
+
+    #[inline]
+    pub fn set_carry(&mut self, op: Op, size: u8, a: u64, b: u64, res: u64, carry: bool) {
+        self.set(op, size, a, b, res);
+        self.carry = u64::from(carry);
+    }
+
+    /// The status flags.
+    pub fn status(&self) -> u64 {
+        let (size, a, b, res) = (self.size, self.a, self.b, self.res);
+        let s = sign(size);
+        let zf_sf_pf = |res: u64| {
+            (if res == 0 { ZF } else { 0 }) | (if res & s != 0 { SF } else { 0 }) | parity(res)
+        };
+        match self.op {
+            Op::Bits => self.bits & STATUS,
+            Op::Add | Op::Adc => {
+                let cf = res < a || (self.op == Op::Adc && self.carry != 0 && res == a);
+                let of = (a ^ res) & (b ^ res) & s != 0;
+                zf_sf_pf(res)
+                    | (if cf { CF } else { 0 })
+                    | (if of { OF } else { 0 })
+                    | ((a ^ b ^ res) & AF)
+            }
+            Op::Sub | Op::Sbb => {
+                let cf = a < b || (self.op == Op::Sbb && self.carry != 0 && a == b);
+                let of = (a ^ b) & (a ^ res) & s != 0;
+                zf_sf_pf(res)
+                    | (if cf { CF } else { 0 })
+                    | (if of { OF } else { 0 })
+                    | ((a ^ b ^ res) & AF)
+            }
+            Op::Logic => zf_sf_pf(res),
+            Op::Inc => {
+                zf_sf_pf(res)
+                    | self.carry
+                    | (if res == s { OF } else { 0 })
+                    | (if res & 0xf == 0 { AF } else { 0 })
+            }
+            Op::Dec => {
+                zf_sf_pf(res)
+                    | self.carry
+                    | (if res == s - 1 { OF } else { 0 })
+                    | (if res & 0xf == 0xf { AF } else { 0 })
+            }
+        }
+    }
+
+    /// CF alone (cheaper than `status`).
+    #[inline]
+    pub fn cf(&self) -> bool {
+        match self.op {
+            Op::Add => self.res < self.a,
+            Op::Adc => self.res < self.a || (self.carry != 0 && self.res == self.a),
+            Op::Sub => self.a < self.b,
+            Op::Sbb => self.a < self.b || (self.carry != 0 && self.a == self.b),
+            Op::Logic => false,
+            Op::Inc | Op::Dec => self.carry != 0,
+            Op::Bits => self.bits & CF != 0,
+        }
+    }
+
+    #[inline]
+    pub fn zf(&self) -> bool {
+        match self.op {
+            Op::Bits => self.bits & ZF != 0,
+            _ => self.res == 0,
+        }
+    }
+
+    /// RFLAGS as a whole.
+    pub fn get(&self) -> u64 {
+        (self.bits & !STATUS) | self.status() | 2
+    }
+
+    /// Sets RFLAGS as a whole (bit 1 always reads 1).
+    pub fn put(&mut self, rflags: u64) {
+        self.op = Op::Bits;
+        self.bits = rflags | 2;
+    }
+
+    /// Replaces the status flags in `which` with those of `value`, the
+    /// others staying as they are.
+    pub fn put_status(&mut self, which: u64, value: u64) {
+        let now = self.get();
+        self.put((now & !which) | (value & which));
+    }
+
+    /// The condition of a Jcc/SETcc/CMOVcc (its low four opcode bits).
+    pub fn cond(&self, cc: u8) -> bool {
+        let r = match cc >> 1 {
+            0 => self.status() & OF != 0,
+            1 => self.cf(),
+            2 => self.zf(),
+            3 => self.cf() || self.zf(),
+            4 => self.status() & SF != 0,
+            5 => self.status() & PF != 0,
+            6 => {
+                let s = self.status();
+                (s & SF != 0) != (s & OF != 0)
+            }
+            _ => {
+                let s = self.status();
+                s & ZF != 0 || (s & SF != 0) != (s & OF != 0)
+            }
+        };
+        r != (cc & 1 != 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_sub_flags() {
+        let mut f = Flags::default();
+        f.set(Op::Add, 1, 0xff, 1, 0x100);
+        assert_eq!(f.status() & (CF | ZF | AF | OF | SF), CF | ZF | AF);
+        f.set(Op::Add, 1, 0x7f, 1, 0x80);
+        assert_eq!(f.status() & (CF | ZF | OF | SF), OF | SF);
+        f.set(Op::Sub, 4, 1, 2, 1u64.wrapping_sub(2));
+        assert_eq!(f.status() & (CF | ZF | OF | SF), CF | SF);
+        assert!(f.cond(0x2)); // B
+        assert!(f.cond(0xc)); // L
+        f.set(Op::Sub, 8, 5, 5, 0);
+        assert!(f.cond(0x4) && f.cond(0x6) && f.cond(0xd) && !f.cond(0xf));
+    }
+
+    #[test]
+    fn put_and_get() {
+        let mut f = Flags::new(0);
+        assert_eq!(f.get(), 2);
+        f.put(CF | DF | ZF);
+        assert_eq!(f.get(), CF | DF | ZF | 2);
+        f.set(Op::Logic, 8, 0, 0, 0);
+        assert_eq!(f.get(), DF | ZF | PF | 2);
+    }
+}

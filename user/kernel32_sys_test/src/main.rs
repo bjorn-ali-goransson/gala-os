@@ -9,7 +9,9 @@
 //! WER flags, priority boost and console control handlers are kept;
 //! GetSystemInfo, GetSystemDirectoryA, GetProcessAffinityMask,
 //! GetEnvironmentStringsW, CreateEventA, LoadLibraryW/LoadLibraryExW (with
-//! LOAD_LIBRARY_SEARCH_SYSTEM32; a path with forward slashes), DuplicateHandle (also through a process
+//! LOAD_LIBRARY_SEARCH_SYSTEM32, with every LOAD_LIBRARY_SEARCH_* flag and
+//! LOAD_LIBRARY_REQUIRE_SIGNED_TARGET as Office loads its own DLLs; a path
+//! with forward slashes), DuplicateHandle (also through a process
 //! handle, which needs PROCESS_DUP_HANDLE), VirtualQuery,
 //! WaitForMultipleObjects and SwitchToThread; GetSystemTimeAsFileTime
 //! (KUSER_SHARED_DATA's tick-updated SystemTime) and the precise time.
@@ -169,6 +171,10 @@ const ERROR_INVALID_FUNCTION: u32 = 1;
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const WAIT_TIMEOUT: u32 = 258;
 const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+/// Every LOAD_LIBRARY_SEARCH_* flag: the DLL's own directory, the
+/// application's, LdrAddDllDirectory's, System32 and the default set.
+const LOAD_LIBRARY_SEARCH_FLAGS: u32 = 0x1f00;
+const LOAD_LIBRARY_REQUIRE_SIGNED_TARGET: u32 = 0x80;
 
 /// UTF-16 for an ASCII literal, NUL-terminated.
 macro_rules! w {
@@ -443,6 +449,20 @@ fn run() -> Result<(), u32> {
         )?;
         c.eq(GetLastError().into(), ERROR_MOD_NOT_FOUND.into())?;
 
+        // LOAD_LIBRARY_REQUIRE_SIGNED_TARGET, with the whole search set:
+        // the flags Office loads its own DLLs with. Windows takes the
+        // flag and gives the module already loaded. An unsigned target
+        // is ERROR_INVALID_IMAGE_HASH there, which gala's loader --
+        // which verifies no signature (ROADMAP OF) -- cannot answer, so
+        // it is measured and not asked for here.
+        let signed = LoadLibraryExW(
+            w!("kernel32.dll"),
+            core::ptr::null_mut(),
+            LOAD_LIBRARY_REQUIRE_SIGNED_TARGET | LOAD_LIBRARY_SEARCH_FLAGS,
+        );
+        c.eq(signed as u64, k32 as u64)?;
+        c.ok(FreeLibrary(signed) != 0, 0)?;
+
         // VirtualQuery.
         let p = VirtualAlloc(core::ptr::null_mut(), 0x10000, 0x3000, 4);
         let mut mbi = MemoryBasicInformation::default();
@@ -504,6 +524,9 @@ fn run() -> Result<(), u32> {
 
         // GetSystemTimeAsFileTime is KUSER_SHARED_DATA's SystemTime
         // (+0x14, updated each clock tick); the precise time is at least it.
+        // Its value lies between the field's reads before and after it
+        // (equal to both when no tick came between), however many ticks
+        // passed while the thread was paused in between.
         let kuser_time = || {
             let p = 0x7ffe_0014 as *const u32;
             loop {
@@ -519,7 +542,7 @@ fn run() -> Result<(), u32> {
             let mut t = 0;
             GetSystemTimeAsFileTime(&mut t);
             let after = kuser_time();
-            c.ok(t == before || t == after, t)?;
+            c.ok(before <= t && t <= after, t)?;
             let mut precise = 0;
             GetSystemTimePreciseAsFileTime(&mut precise);
             c.ok(precise >= t, precise)?;

@@ -134,7 +134,7 @@ pub(crate) const FILE_SIZE: usize = size_of::<File>();
 
 /// _iob: msvcrt's FILE array (_IOB_ENTRIES, 20), stdin, stdout and stderr
 /// first: 32-bit programs reach the console streams through this data
-/// export, 64-bit ones through `__iob_func`.
+/// export or through `__p__iob`, 64-bit ones through `__iob_func`.
 #[unsafe(no_mangle)]
 pub static mut _iob: [File; 20] = {
     let mut iob = [File::on(-1); 20];
@@ -216,9 +216,9 @@ pub extern "C" fn __iob_func() -> *mut u8 {
     (&raw mut _iob).cast()
 }
 
-/// __p__iob(): the same array, under the name 32-bit msvcrt.dll exports
-/// beside `__iob_func` (`__p___initenv` in lib.rs says why).
-#[cfg(all(target_arch = "x86", not(ucrt)))]
+/// __p__iob(): `_iob` as well. mingw-w64's i686 headers reach the
+/// console streams through this accessor, where its x64 headers take
+/// `__iob_func`.
 #[unsafe(no_mangle)]
 pub extern "C" fn __p__iob() -> *mut u8 {
     (&raw mut _iob).cast()
@@ -1698,14 +1698,20 @@ pub extern "C" fn _vsnprintf(buf: *mut u8, count: usize, fmt: *const u8, args: V
 }
 
 /// _vsnwprintf(buf, count, fmt, args): the wide version (counts in
-/// characters).
+/// characters), with `_vsnprintf`'s rules: the length, or -1 if it did
+/// not fit (then without a terminator), and a null buffer with a count of
+/// 0 measures. A count of 0 with a buffer of its own is a truncation like
+/// any other, which `msvcrt_test` measures.
 #[unsafe(no_mangle)]
 pub extern "C" fn _vsnwprintf(buf: *mut u16, count: usize, fmt: *const u16, args: VaList) -> i32 {
     with_utf8_format(fmt, |f| {
         let mut out = Out::wide(buf, count);
         format(&mut out, f, args, Style::msvcrt(true));
         let w = out.total;
-        if w < count {
+        if buf.is_null() && count == 0 {
+            // The documented way to measure: the length the output needs.
+            w as i32
+        } else if w < count {
             // SAFETY: room for the terminator.
             unsafe { *buf.add(w) = 0 };
             w as i32

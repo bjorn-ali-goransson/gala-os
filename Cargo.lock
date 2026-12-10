@@ -37,6 +37,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 name = "advapi32"
 version = "0.1.0"
 dependencies = [
+ "gala_lock",
  "gala_stubs",
  "ntrt",
 ]
@@ -301,6 +302,13 @@ dependencies = [
  "cipher",
  "poly1305",
  "zeroize",
+]
+
+[[package]]
+name = "chain_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
 ]
 
 [[package]]
@@ -818,6 +826,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "etwlock_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
+name = "etwraw_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "euclid"
 version = "0.22.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -952,12 +974,23 @@ name = "gala_heap"
 version = "0.1.0"
 
 [[package]]
+name = "gala_lock"
+version = "0.1.0"
+
+[[package]]
 name = "gala_pnp"
 version = "0.1.0"
 
 [[package]]
 name = "gala_stubs"
 version = "0.1.0"
+
+[[package]]
+name = "gala_wasm"
+version = "0.1.0"
+dependencies = [
+ "kernel",
+]
 
 [[package]]
 name = "gala_xml"
@@ -1009,6 +1042,13 @@ dependencies = [
  "typenum",
  "version_check",
  "zeroize",
+]
+
+[[package]]
+name = "getprocaddress_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
 ]
 
 [[package]]
@@ -1292,6 +1332,13 @@ name = "ipv6_test"
 version = "0.1.0"
 
 [[package]]
+name = "isa_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "kernel"
 version = "0.1.0"
 dependencies = [
@@ -1303,6 +1350,9 @@ dependencies = [
  "smoltcp",
  "spin 0.12.3",
  "wl_abi",
+ "x64emu",
+ "x64jit",
+ "x64wasm",
 ]
 
 [[package]]
@@ -1726,6 +1776,7 @@ dependencies = [
 name = "ole32"
 version = "0.1.0"
 dependencies = [
+ "gala_lock",
  "gala_stubs",
  "ntrt",
 ]
@@ -2555,6 +2606,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
 
 [[package]]
+name = "smc_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "smoltcp"
 version = "0.12.0"
 dependencies = [
@@ -2722,6 +2780,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "suspend_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "svc_test"
 version = "0.1.0"
 dependencies = [
@@ -2782,6 +2847,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sysdir_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "sysinfo_test"
 version = "0.1.0"
 dependencies = [
@@ -2808,6 +2880,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "taskstats_test"
+version = "0.1.0"
+dependencies = [
+ "gala_heap",
+ "taskmgr",
+]
+
+[[package]]
 name = "tds_test"
 version = "0.1.0"
 
@@ -2825,6 +2905,10 @@ version = "0.1.0"
 
 [[package]]
 name = "testdll_gap"
+version = "0.1.0"
+
+[[package]]
+name = "testgpa"
 version = "0.1.0"
 
 [[package]]
@@ -2860,6 +2944,13 @@ dependencies = [
 
 [[package]]
 name = "threadinfo_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
+name = "threadinput_test"
 version = "0.1.0"
 dependencies = [
  "ntrt",
@@ -2926,6 +3017,13 @@ dependencies = [
 
 [[package]]
 name = "tray_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
+name = "tso_test"
 version = "0.1.0"
 dependencies = [
  "ntrt",
@@ -3025,6 +3123,10 @@ dependencies = [
  "gala_stubs",
  "ntrt",
 ]
+
+[[package]]
+name = "usbinput_test"
+version = "0.1.0"
 
 [[package]]
 name = "user32"
@@ -3307,6 +3409,13 @@ dependencies = [
 
 [[package]]
 name = "wldp"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
+name = "wndclass_test"
 version = "0.1.0"
 dependencies = [
  "ntrt",
@@ -3607,10 +3716,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "x64emu"
+version = "0.1.0"
+
+[[package]]
+name = "x64jit"
+version = "0.1.0"
+dependencies = [
+ "x64emu",
+]
+
+[[package]]
+name = "x64wasm"
+version = "0.1.0"
+dependencies = [
+ "x64emu",
+]
+
+[[package]]
+name = "x87_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
+name = "xm_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "xmllite"
 version = "0.1.0"
 dependencies = [
+ "gala_heap",
  "gala_stubs",
+ "gala_xml",
+]
+
+[[package]]
+name = "xmllite_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
 ]
 
 [[package]]
@@ -3644,6 +3794,8 @@ dependencies = [
  "resvg",
  "syn 2.0.119",
  "tuf",
+ "x64emu",
+ "x64jit",
 ]
 
 [[package]]

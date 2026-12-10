@@ -1,11 +1,30 @@
 //! Locks for kernel data shared with interrupt handlers.
 
 use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-#[cfg(not(any(test, feature = "hosted")))]
+/// Whether a lock may ask which CPU is taking it. The index lives in
+/// that CPU's own per-CPU data, so asking before the data exists reads
+/// through an unset segment base and triple-faults the boot. The kernel
+/// says when it is there, at the same point it starts lockdep, which
+/// needs the index for the same reason. Until then a take records no
+/// holder, which costs nothing: early boot is one CPU and there is no
+/// state dump yet to ask who holds what.
+static OWNERS_KNOWN: AtomicBool = AtomicBool::new(cfg!(any(test, feature = "hosted")));
+
+#[cfg(not(any(test, host_std)))]
 use crate::arch::cpu;
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 use host_cpu as cpu;
+
+/// One turn of a loop that spins with interrupts off, as `IrqMutex` does
+/// while it waits for a lock: serves what another CPU may be waiting for
+/// this one to do (its TLB flush, on x86-64), so that CPU is not stopped
+/// with it.
+pub fn spin_with_interrupts_off() {
+    cpu::lock_contended();
+    core::hint::spin_loop();
+}
 
 /// A spinlock that keeps interrupts disabled on this CPU while it is held,
 /// so an interrupt handler on the same CPU can never deadlock on it.
@@ -14,18 +33,43 @@ pub struct IrqMutex<T> {
     /// The lock-order class (`lockdep`): a name given, else the type the
     /// lock protects.
     class: Option<&'static str>,
+    /// The CPU holding the lock, plus one; 0 when it is free. Recorded in
+    /// every build and not only where lockdep runs, because a diagnostic
+    /// that cannot take a lock has two very different things to report
+    /// and this is what tells them apart: another CPU is stuck holding
+    /// it, or the code this CPU's own NMI interrupted holds it, in which
+    /// case no waiting will ever take it (`statedump`). Host builds and
+    /// gala-um record 0, there being no CPU to name.
+    owner: AtomicU32,
 }
 
 impl<T> IrqMutex<T> {
     pub const fn new(value: T) -> Self {
-        Self { inner: spin::Mutex::new(value), class: None }
+        Self { inner: spin::Mutex::new(value), class: None, owner: AtomicU32::new(0) }
     }
 
     /// A lock with a lock-order class of its own: for locks that protect
     /// a plain type (a number, an Option of an id), whose type says
     /// nothing about which lock it is.
     pub const fn named(class: &'static str, value: T) -> Self {
-        Self { inner: spin::Mutex::new(value), class: Some(class) }
+        Self { inner: spin::Mutex::new(value), class: Some(class), owner: AtomicU32::new(0) }
+    }
+
+    /// The CPU holding the lock, if it is held. A diagnostic that failed
+    /// to take it asks this to find out whether waiting could ever help:
+    /// a lock held by the CPU running the diagnostic cannot be released
+    /// until the diagnostic returns.
+    pub fn owner_cpu(&self) -> Option<u32> {
+        self.owner.load(Ordering::Relaxed).checked_sub(1)
+    }
+
+    /// Records this CPU as the holder. Called with the lock just taken,
+    /// so no other CPU can be writing it.
+    fn note_taken(&self) {
+        if !OWNERS_KNOWN.load(Ordering::Relaxed) {
+            return;
+        }
+        self.owner.store(this_cpu() + 1, Ordering::Relaxed);
     }
 
     fn class_name(&self) -> &'static str {
@@ -46,7 +90,8 @@ impl<T> IrqMutex<T> {
             cpu::lock_contended();
             core::hint::spin_loop();
         };
-        IrqGuard { guard: Some(guard), restore, class }
+        self.note_taken();
+        IrqGuard { guard: Some(guard), restore, class, owner: &self.owner }
     }
 }
 
@@ -57,11 +102,15 @@ impl<T> IrqMutex<T> {
         let restore = cpu::disable_interrupts();
         match self.inner.try_lock() {
             // Trying cannot deadlock: no order check, but it is held.
-            Some(guard) => Some(IrqGuard {
-                guard: Some(guard),
-                restore,
-                class: lockdep::acquire(self.class_name(), false),
-            }),
+            Some(guard) => {
+                self.note_taken();
+                Some(IrqGuard {
+                    guard: Some(guard),
+                    restore,
+                    class: lockdep::acquire(self.class_name(), false),
+                    owner: &self.owner,
+                })
+            }
             None => {
                 if restore {
                     cpu::enable_interrupts();
@@ -82,7 +131,10 @@ impl<T> IrqMutex<T> {
     pub fn try_lock_untracked(&self) -> Option<IrqGuard<'_, T>> {
         let restore = cpu::disable_interrupts();
         match self.inner.try_lock() {
-            Some(guard) => Some(IrqGuard { guard: Some(guard), restore, class: 0 }),
+            Some(guard) => {
+                self.note_taken();
+                Some(IrqGuard { guard: Some(guard), restore, class: 0, owner: &self.owner })
+            }
             None => {
                 if restore {
                     cpu::enable_interrupts();
@@ -98,6 +150,21 @@ pub struct IrqGuard<'a, T> {
     restore: bool,
     /// The lock's class while lockdep tracks it (0: untracked).
     class: u16,
+    /// The lock's holder field, cleared before the lock is released.
+    owner: &'a AtomicU32,
+}
+
+/// The CPU a holder is recorded as. Host builds and gala-um hold locks on
+/// host threads rather than CPUs, and the one thing that reads the holder
+/// -- the NMI state dump -- is kernel-only, so 0 is enough there.
+#[cfg(not(any(test, feature = "hosted")))]
+fn this_cpu() -> u32 {
+    crate::arch::percpu::cpu_index()
+}
+
+#[cfg(any(test, feature = "hosted"))]
+fn this_cpu() -> u32 {
+    0
 }
 
 impl<T> Deref for IrqGuard<'_, T> {
@@ -116,6 +183,9 @@ impl<T> DerefMut for IrqGuard<'_, T> {
 
 impl<T> Drop for IrqGuard<'_, T> {
     fn drop(&mut self) {
+        // Forget the holder before releasing, so the next CPU to take the
+        // lock never reads the last one as its holder.
+        self.owner.store(0, Ordering::Relaxed);
         // Release the lock before re-enabling interrupts.
         self.guard = None;
         lockdep::release(self.class);
@@ -138,7 +208,7 @@ impl<T: Default> Default for IrqMutex<T> {
 
 /// Host unit tests and gala-um run in user mode, where `cli`/`sti` would
 /// fault.
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 mod host_cpu {
     /// gala-um's simulation (`--sim`) counts the locks a thread holds, as
     /// the kernel's interrupt flag does: when the last is released, a
@@ -167,6 +237,9 @@ mod host_cpu {
             }
             std::thread::yield_now();
         }
+        // The browser: the holder is another Worker, running.
+        #[cfg(feature = "web")]
+        core::hint::spin_loop();
     }
 }
 
@@ -187,11 +260,16 @@ pub mod lockdep {
     /// Lockdep runs (the kernel turns it on once each CPU's per-CPU data,
     /// which says which CPU it is, exists).
     #[cfg(debug_assertions)]
-    static ON: AtomicBool = AtomicBool::new(cfg!(any(test, feature = "hosted")));
+    static ON: AtomicBool = AtomicBool::new(cfg!(any(test, host_std)));
 
     pub fn enable() {
         #[cfg(debug_assertions)]
         ON.store(true, Ordering::Release);
+        // Not only in debug builds: a lock records its holder in every
+        // build, and cannot ask which CPU it is on before this point.
+        // Spelled in full because this module's `Ordering` is imported
+        // for lockdep's own statics, which a release build leaves out.
+        super::OWNERS_KNOWN.store(true, core::sync::atomic::Ordering::Release);
     }
 
     #[cfg(debug_assertions)]
@@ -233,7 +311,7 @@ pub mod lockdep {
     fn class_of(name: &'static str) -> u16 {
         let (ptr, len) = (name.as_ptr() as usize, name.len());
         // Open addressing from the name's address (classes never go).
-        let start = ptr.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 7;
+        let start = ((ptr as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 7) as usize;
         for k in 0..MAX_CLASSES {
             let i = (start + k) % MAX_CLASSES;
             match NAMES[i].load(Ordering::Acquire) {
@@ -345,40 +423,59 @@ pub mod lockdep {
     }
 
     /// The edge table is open-addressed: a key's slots start at its hash
-    /// and go on until it or an empty slot (keys are never removed).
+    /// and go on until it or an empty slot (keys are never removed). The
+    /// probes are plain loops: lockdep runs at every lock taken, and the
+    /// kernel's debug build (opt-level 1) does not flatten iterator
+    /// chains, which made lockdep half of the kernel's time in lx_gimp.
     #[cfg(debug_assertions)]
-    fn slots(key: u32) -> impl Iterator<Item = &'static AtomicU32> {
-        let start = (key.wrapping_mul(0x9e37_79b1) as usize) % MAX_EDGES;
-        (0..MAX_EDGES).map(move |i| &EDGES[(start + i) % MAX_EDGES])
+    const _: () = assert!(MAX_EDGES.is_power_of_two());
+
+    #[cfg(debug_assertions)]
+    fn first_slot(key: u32) -> usize {
+        key.wrapping_mul(0x9e37_79b1) as usize & (MAX_EDGES - 1)
     }
 
     #[cfg(debug_assertions)]
     fn edge_seen(a: u16, b: u16) -> bool {
         let key = (u32::from(a) << 16) | u32::from(b);
-        for e in slots(key) {
-            match e.load(Ordering::Acquire) {
+        let mut i = first_slot(key);
+        for _ in 0..MAX_EDGES {
+            match EDGES[i].load(Ordering::Acquire) {
                 0 => return false,
                 k if k == key => return true,
-                _ => {}
+                _ => i = (i + 1) & (MAX_EDGES - 1),
             }
         }
         false
     }
 
+    /// Records "a held when b was taken". Nearly every order has been
+    /// seen before: it is read first, and only an empty slot is
+    /// claimed (a compare-exchange on every take would have each CPU
+    /// writing the table's lines).
     #[cfg(debug_assertions)]
     fn add_edge(a: u16, b: u16) {
         let key = (u32::from(a) << 16) | u32::from(b);
-        for e in slots(key) {
-            match e.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return,
-                Err(k) if k == key => return,
-                Err(_) => {}
+        let mut i = first_slot(key);
+        for _ in 0..MAX_EDGES {
+            let e = &EDGES[i];
+            match e.load(Ordering::Acquire) {
+                k if k == key => return,
+                0 => match e.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => return,
+                    Err(k) if k == key => return,
+                    Err(_) => {}
+                },
+                _ => {}
             }
+            i = (i + 1) & (MAX_EDGES - 1);
         }
     }
 
     /// The locks one CPU (one host thread, in tests and gala-um) holds:
-    /// the class in each slot and the thread that took it. The holder is
+    /// the class in each slot and the thread that took it, packed in the
+    /// first `depth` slots (a release moves the last into the gap), so
+    /// that a take, a release and the checks read only the held ones. The holder is
     /// kept because the slots belong to the CPU, not to the thread: a
     /// lock left held across a wait or a switch is found by whatever runs
     /// next, and only the holder says whose it was.
@@ -386,6 +483,7 @@ pub mod lockdep {
     struct Slots<'a> {
         class: &'a [AtomicU16; MAX_HELD],
         holder: &'a [AtomicU64; MAX_HELD],
+        depth: &'a AtomicU8,
     }
 
     #[cfg(debug_assertions)]
@@ -406,13 +504,63 @@ pub mod lockdep {
             self.class[i].store(0, Ordering::Relaxed);
             self.holder[i].store(0, Ordering::Relaxed);
         }
+
+        /// How many slots are taken (slots 0..depth).
+        fn depth(&self) -> usize {
+            usize::from(self.depth.load(Ordering::Relaxed)).min(MAX_HELD)
+        }
+
+        /// The first held lock that `keep` accepts (class, holder).
+        fn find(&self, keep: impl Fn(u16, u64) -> bool) -> Option<(u16, u64)> {
+            let mut i = 0;
+            while i < self.depth() {
+                let (class, by) = self.get(i);
+                if keep(class, by) {
+                    return Some((class, by));
+                }
+                i += 1;
+            }
+            None
+        }
+
+        /// Takes the next slot; false when all are taken.
+        fn push(&self, class: u16, holder: u64) -> bool {
+            let depth = self.depth();
+            if depth == MAX_HELD {
+                return false;
+            }
+            self.take(depth, class, holder);
+            self.depth.store(depth as u8 + 1, Ordering::Relaxed);
+            true
+        }
+
+        /// Frees the latest slot holding `class`, the last slot moving
+        /// into it.
+        fn remove(&self, class: u16) {
+            let depth = self.depth();
+            let mut i = depth;
+            while i > 0 {
+                i -= 1;
+                if self.get(i).0 == class {
+                    let last = depth - 1;
+                    if i != last {
+                        let (moved, by) = self.get(last);
+                        self.take(i, moved, by);
+                    }
+                    self.free(last);
+                    self.depth.store(last as u8, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
     }
 
-    #[cfg(all(debug_assertions, not(any(test, feature = "hosted"))))]
+    #[cfg(all(debug_assertions, not(any(test, host_std))))]
     mod held {
         use super::{MAX_HELD, Slots};
-        use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+        use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
         const CPUS: usize = crate::arch::smp::MAX_CPUS;
+        static DEPTH: [AtomicU8; CPUS] = [const { AtomicU8::new(0) }; CPUS];
         static HELD: [[AtomicU16; MAX_HELD]; CPUS] =
             [const { [const { AtomicU16::new(0) }; MAX_HELD] }; CPUS];
         static HOLDER: [[AtomicU64; MAX_HELD]; CPUS] =
@@ -431,7 +579,7 @@ pub mod lockdep {
         /// IrqMutex is held, so the CPU does not change under it).
         pub fn with<R>(f: impl FnOnce(&Slots<'_>) -> R) -> R {
             let cpu = here();
-            f(&Slots { class: &HELD[cpu], holder: &HOLDER[cpu] })
+            f(&Slots { class: &HELD[cpu], holder: &HOLDER[cpu], depth: &DEPTH[cpu] })
         }
 
         /// The thread taking a lock here: whoever the scheduler last put
@@ -458,13 +606,17 @@ pub mod lockdep {
         }
     }
 
-    #[cfg(all(debug_assertions, any(test, feature = "hosted")))]
+    #[cfg(all(debug_assertions, any(test, host_std)))]
     mod held {
         use super::{MAX_HELD, Slots};
-        use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+        use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
         std::thread_local! {
-            static HELD: ([AtomicU16; MAX_HELD], [AtomicU64; MAX_HELD]) = const {
-                ([const { AtomicU16::new(0) }; MAX_HELD], [const { AtomicU64::new(0) }; MAX_HELD])
+            static HELD: ([AtomicU16; MAX_HELD], [AtomicU64; MAX_HELD], AtomicU8) = const {
+                (
+                    [const { AtomicU16::new(0) }; MAX_HELD],
+                    [const { AtomicU64::new(0) }; MAX_HELD],
+                    AtomicU8::new(0),
+                )
             };
             /// This host thread's number: here a kernel thread is a host
             /// thread, so the holder needs no word from the scheduler.
@@ -474,7 +626,7 @@ pub mod lockdep {
         static NEXT: AtomicU64 = AtomicU64::new(0);
 
         pub fn with<R>(f: impl FnOnce(&Slots<'_>) -> R) -> R {
-            HELD.with(|h| f(&Slots { class: &h.0, holder: &h.1 }))
+            HELD.with(|h| f(&Slots { class: &h.0, holder: &h.1, depth: &h.2 }))
         }
 
         pub fn current() -> u64 {
@@ -508,7 +660,7 @@ pub mod lockdep {
         }
         let me = held::current();
         held::with(|slots| {
-            for i in 0..MAX_HELD {
+            for i in 0..slots.depth() {
                 let (a, by) = slots.get(i);
                 if a == 0 || a == class {
                     continue;
@@ -527,13 +679,8 @@ pub mod lockdep {
                 }
                 add_edge(a, class);
             }
-            match (0..MAX_HELD).find(|&i| slots.get(i).0 == 0) {
-                Some(free) => {
-                    slots.take(free, class, me);
-                    class
-                }
-                None => 0, // nested too deep to track
-            }
+            // Nested too deep: untracked.
+            if slots.push(class, me) { class } else { 0 }
         })
     }
 
@@ -546,11 +693,7 @@ pub mod lockdep {
     pub fn release(class: u16) {
         #[cfg(debug_assertions)]
         if class != 0 {
-            held::with(|slots| {
-                if let Some(i) = (0..MAX_HELD).rev().find(|&i| slots.get(i).0 == class) {
-                    slots.free(i);
-                }
-            });
+            held::with(|slots| slots.remove(class));
         }
         #[cfg(not(debug_assertions))]
         let _ = class;
@@ -561,10 +704,9 @@ pub mod lockdep {
     /// (debug kernel builds), which would then be held with interrupts on:
     /// locks released out of order (hygiene sweep, 2026-11-03).
     pub fn none_held(class: u16) {
-        #[cfg(all(debug_assertions, not(any(test, feature = "hosted"))))]
+        #[cfg(all(debug_assertions, not(any(test, host_std))))]
         if ON.load(Ordering::Acquire) {
-            let still =
-                held::with(|slots| (0..MAX_HELD).map(|i| slots.get(i)).find(|&(c, _)| c != 0));
+            let still = held::with(|slots| slots.find(|c, _| c != 0));
             if let Some((other, by)) = still {
                 // `by` is the thread that took the lock and `me` the one
                 // releasing: when they differ, the lock was held across a
@@ -595,8 +737,7 @@ pub mod lockdep {
     pub fn none_held_at_switch() {
         #[cfg(debug_assertions)]
         if ON.load(Ordering::Acquire) {
-            let still =
-                held::with(|slots| (0..MAX_HELD).map(|i| slots.get(i)).find(|&(c, _)| c != 0));
+            let still = held::with(|slots| slots.find(|c, _| c != 0));
             if let Some((class, by)) = still {
                 panic!(
                     "lockdep: {} gives up its CPU while holding {} (taken by {}): \
@@ -628,9 +769,7 @@ pub mod lockdep {
         #[cfg(debug_assertions)]
         if ON.load(Ordering::Acquire) && held::unchecked() == 0 {
             let me = held::current();
-            let mine = held::with(|slots| {
-                (0..MAX_HELD).map(|i| slots.get(i)).find(|&(c, by)| c != 0 && by == me)
-            });
+            let mine = held::with(|slots| slots.find(|c, by| c != 0 && by == me));
             if let Some((class, _)) = mine {
                 panic!(
                     "lockdep: {} copies user memory while holding {}: the copy waits \
@@ -687,15 +826,13 @@ pub mod lockdep {
     /// The thread recorded as holding `class` on this CPU (0: not held).
     #[cfg(test)]
     fn holder_of(class: u16) -> u64 {
-        held::with(|slots| {
-            (0..MAX_HELD).map(|i| slots.get(i)).find(|&(c, _)| c == class).map_or(0, |(_, by)| by)
-        })
+        held::with(|slots| slots.find(|c, _| c == class).map_or(0, |(_, by)| by))
     }
 
     #[cfg(test)]
     mod tests {
         use super::super::IrqMutex;
-        use super::{MAX_CLASSES, NAME_MAX, class_of, held, holder_of, name};
+        use super::{MAX_CLASSES, MAX_HELD, NAME_MAX, class_of, edge_seen, held, holder_of, name};
         use std::boxed::Box;
         use std::{format, vec::Vec};
 
@@ -765,6 +902,55 @@ pub mod lockdep {
             let message = held.unwrap_err();
             let text = message.downcast_ref::<std::string::String>().unwrap();
             assert!(text.contains("gives up its CPU while holding lockdep_switch_test"), "{text}");
+        }
+
+        /// Locks released out of order leave exactly the others held,
+        /// and the next lock records an order under each of those and
+        /// none under the released one; a CPU's slots fill to MAX_HELD
+        /// and are all free again after.
+        #[test]
+        fn locks_released_out_of_order_leave_the_rest_held() {
+            std::thread::spawn(|| {
+                let names: [&'static str; 4] =
+                    ["lockdep_ooo_a", "lockdep_ooo_b", "lockdep_ooo_c", "lockdep_ooo_d"];
+                let [a, b, c, d] = names.map(|n| IrqMutex::named(n, ()));
+                let [ca, cb, cc, cd] = names.map(class_of);
+                let (ga, gb, gc) = (a.lock(), b.lock(), c.lock());
+                drop(gb);
+                assert_eq!(holder_of(cb), 0, "the released lock is still held");
+                assert_ne!(holder_of(ca), 0);
+                assert_ne!(holder_of(cc), 0);
+                let gd = d.lock();
+                assert!(edge_seen(ca, cd) && edge_seen(cc, cd));
+                assert!(!edge_seen(cb, cd), "an order under a lock no longer held");
+                drop(ga);
+                drop(gd);
+                assert_eq!(holder_of(ca), 0);
+                assert_eq!(holder_of(cd), 0);
+                assert_ne!(holder_of(cc), 0);
+                drop(gc);
+                super::none_held_at_switch();
+
+                // Every slot, released from the middle out.
+                let many: Vec<&'static str> = (0..MAX_HELD)
+                    .map(|i| -> &'static str {
+                        Box::leak(format!("lockdep_ooo_{i}").into_boxed_str())
+                    })
+                    .collect();
+                let locks: Vec<IrqMutex<()>> =
+                    many.iter().map(|n| IrqMutex::named(n, ())).collect();
+                let mut guards: Vec<Option<_>> = locks.iter().map(|l| Some(l.lock())).collect();
+                for n in &many {
+                    assert_ne!(holder_of(class_of(n)), 0, "{n} untracked");
+                }
+                for i in (0..MAX_HELD).map(|k| (k * 7 + 3) % MAX_HELD) {
+                    guards[i] = None;
+                    assert_eq!(holder_of(class_of(many[i])), 0, "{} still held", many[i]);
+                }
+                super::none_held_at_switch();
+            })
+            .join()
+            .unwrap();
         }
 
         #[test]
@@ -837,5 +1023,36 @@ pub mod lockdep {
             let text = message.downcast_ref::<std::string::String>().unwrap();
             assert!(text.contains("lockdep:") && text.contains("First") && text.contains("Second"));
         }
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    /// The state dump tells "another CPU is stuck holding this" from "the
+    /// code this NMI interrupted holds it" by the recorded holder, so a
+    /// take must record one and a release must forget it -- by every one
+    /// of the three ways a lock is taken.
+    #[test]
+    fn a_lock_records_its_holder_and_forgets_it_on_release() {
+        let m = IrqMutex::new(5u32);
+        assert_eq!(m.owner_cpu(), None);
+        {
+            let g = m.lock();
+            assert_eq!(*g, 5);
+            assert_eq!(m.owner_cpu(), Some(this_cpu()));
+        }
+        assert_eq!(m.owner_cpu(), None);
+        {
+            let _g = m.try_lock().expect("the lock is free");
+            assert_eq!(m.owner_cpu(), Some(this_cpu()));
+        }
+        assert_eq!(m.owner_cpu(), None);
+        {
+            let _g = m.try_lock_untracked().expect("the lock is free");
+            assert_eq!(m.owner_cpu(), Some(this_cpu()));
+        }
+        assert_eq!(m.owner_cpu(), None);
     }
 }

@@ -71,19 +71,19 @@ export const componentGroups: ComponentGroup[] = [
         name: "Files and disk",
         path: "kernel/src/fs, kernel/src/disk",
         status: "works",
-        what: "C: as a case-insensitive file system with Windows' share modes, kept on a virtio disk as a log that is replayed at the next boot, written back lazily.",
+        what: "C: as a case-insensitive file system with Windows' share modes, kept on a virtio, NVMe or AHCI disk as a log that is replayed at the next boot, written back lazily.",
       },
       {
         name: "Networking",
         path: "kernel/src/net",
         status: "works",
-        what: "A virtio network card and a TCP/IP stack (smoltcp), with loopback. TCP and UDP, IPv4 and the IPv6 loopback.",
+        what: "A virtio network card or a USB Ethernet adapter (CDC-ECM or NCM) and a TCP/IP stack (smoltcp), with loopback. TCP and UDP, IPv4 and the IPv6 loopback.",
       },
       {
         name: "Screen and input",
         path: "kernel/src/display",
         status: "works",
-        what: "The bootloader's framebuffer or a virtio-gpu, a PS/2 keyboard and mouse.",
+        what: "The bootloader's framebuffer or a virtio-gpu, a PS/2 or USB keyboard and mouse.",
       },
       {
         name: "Kernel handover",
@@ -106,6 +106,12 @@ export const componentGroups: ComponentGroup[] = [
         name: "Secure Boot",
         status: "planned",
         what: "The chain of trust started from the firmware's own keys, and a release signing key.",
+      },
+      {
+        name: "In a web browser",
+        path: "kernel/src/web",
+        status: "building",
+        what: "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per thread, the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly. It runs on this site; making programs fast there is under way.",
       },
     ],
   },
@@ -222,7 +228,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Task manager",
         path: "user/taskmgr",
         status: "works",
-        what: "One list for Windows and Linux processes alike, Linux ones grouped by distribution, with CPU, memory, performance graphs and “Not responding”, and an End task button that works on either kind.",
+        what: "One list for Windows and Linux processes alike, Linux ones grouped by distribution, with CPU, memory, performance graphs and “Not responding”, an End task button that works on either kind, a Statistics view with every thread's percentiles and what it is waiting on, and a Copy button that puts a view on the clipboard as text.",
       },
       {
         name: "Inspecting a process",
@@ -357,8 +363,8 @@ export const focus: Focus[] = [
       },
       {
         label: "x64 programs on ARM",
-        status: "planned",
-        detail: "binary translation",
+        status: "building",
+        detail: "72 x64 test programs and 41 32-bit x86 ones run on ARM64, translated by the kernel's JIT, chained block to block and kept right when code changes, with its interpreter for the rest",
       },
     ],
   },
@@ -639,7 +645,7 @@ export const planned: Planned[] = [
   },
   {
     name: "Sound and USB",
-    what: "virtio-sound with WASAPI on top; xHCI with keyboards, mice and storage",
+    what: "virtio-sound with WASAPI on top; USB storage, hubs and hot plug (USB keyboards and mice already work)",
   },
   {
     name: "An installer",
@@ -950,3 +956,132 @@ export const images: Image[] = [
 /** What a downloaded image does when it boots (xtask DEMO_CMDLINE*). */
 export const imageDemo =
   "Each image is a developer build of main's latest commit that passed every test, rebuilt nightly. It boots the kernel, assembles C:, and runs a few demonstration programs: a minimal Windows program on both machines, and on x86_64 also a Go program and one that starts a thousand goroutines across both processors. Their output and the kernel's log go to the serial console, which the command's serial option shows in your terminal: expect lines such as “Hello from user mode!” and “gala: boot ok”. Then QEMU's window shows gala's desktop: the taskbar, the clock, and the start menu, which the Windows key or a click on the start button opens. Close QEMU's window, or press Ctrl+C in the terminal, to stop it.";
+
+// ---------------------------------------------------------------------------
+// gala in the browser (ROADMAP WA; docs/GALA_WEB.md "The published page"):
+// the page at /try/ and its link from the home page. The files it runs
+// (the module, the programs, the loader) are not in web/: the build takes
+// the page bundle the system's pipeline published (WORKFLOW "The
+// website"), and its manifest gives the page its size and commit.
+
+export const browser = {
+  title: "gala in your browser",
+  /** The home page's link to it. */
+  link: "Run it in your browser",
+  teaser:
+    "The real kernel, compiled to WebAssembly, in a browser tab: its desktop on a canvas and real Windows programs on its start menu. Nothing to install.",
+  lede: "This is the gala kernel itself, compiled to WebAssembly and running in this tab: the same NT layer, window manager and desktop that boot on a PC, drawn on a canvas. The programs on its start menu are real 64-bit Windows programs, their x86-64 code interpreted one instruction at a time and, where it runs often, translated to WebAssembly.",
+  slow: "Slow on purpose. The kernel and the desktop run as WebAssembly, close to native speed, but a Windows program's code is interpreted until it has run often enough to be translated to WebAssembly: File Explorer takes about eight seconds to open, and Task Manager longer. Translating more of x86-64, and off the program's thread, is next.",
+  what: [
+    "The start menu opens with the Windows key (or the button below the screen) or a click on the start button.",
+    "Command Prompt, the Hello window, Task Manager and File Explorer start from its tiles; Win+E opens File Explorer.",
+    "Everything runs in your browser: no server runs anything for the page, and gala's disk lives in the tab's memory, gone when you close it.",
+  ],
+  needs:
+    "A current Chrome, Edge or Firefox on a computer, with a few hundred megabytes of memory to spare. Tested in Chromium; Firefox and Safari are not checked yet, and phones are not expected to manage.",
+  isolation:
+    "The kernel's threads share one memory, which browsers allow only on a page that is cross-origin isolated. The server has to ask for that with two headers, and GitHub Pages, which serves this site, cannot send them. So the page installs a small service worker that adds them to this page's own files, and reloads once. It covers this page only, nothing else on gala-os.com.",
+  start: "Start gala",
+  download: "Downloads about {size} the first time.",
+  built: "Built from commit {commit} on {date}.",
+  keyboard: {
+    focused: "The desktop has the keyboard. Click outside it to give the keyboard back to the page.",
+    blurred: "Click the desktop to type into it.",
+  },
+  winKey: "Windows key",
+  showLog: "Show the kernel's log",
+  hideLog: "Hide the kernel's log",
+  dump: "State dump to the log",
+  /** What the page says while it works (try.ts). */
+  messages: {
+    isolating: "Installing the page's service worker, then reloading once…",
+    downloading: "Downloading: {got} of {total}",
+    booting: "Starting the kernel…",
+    live: "Live: the desktop was up {ms} after the download.",
+    failed: "gala stopped: {why}",
+    cannot: "This browser cannot run gala here:",
+    noWorker:
+      "it has no service workers on this page (a private window in Firefox turns them off, and so can a browser's settings), so the page cannot be made cross-origin isolated.",
+    notIsolated:
+      "the page was reloaded under its service worker but is still not cross-origin isolated, which this browser has not done for it.",
+    missing: "it lacks {what}.",
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Booting a PC from a USB stick (README "Booting a PC from a USB stick").
+// The image boots as a USB stick under BIOS and UEFI in QEMU (a raw disk
+// under SeaBIOS and OVMF, and a USB mass-storage device behind xHCI); no
+// physical PC is in the tests yet, which `limits` says.
+
+export type UsbWay = {
+  /** The system the stick is written from. */
+  name: string;
+  how: string;
+  /** Commands, in order; `<device>` stands for the stick. */
+  cmds?: string[];
+};
+
+export type UsbStep = { title: string; body: string; ways?: UsbWay[] };
+
+export const usb: {
+  intro: string;
+  needs: string[];
+  steps: UsbStep[];
+  limits: string[];
+} = {
+  intro:
+    "The x86_64 image boots a PC directly, by BIOS or UEFI. Written to a USB stick, it runs entirely from memory: nothing is installed, and gala has no driver yet for the computer's own disks, so they are left as they were.",
+  needs: [
+    "A USB stick of 1 GB or more whose contents you can lose: writing the image erases it.",
+    "A 64-bit Intel or AMD PC with 512 MB of memory or more (Intel from 2012 or AMD from 2015 onwards, for its random-number instruction).",
+    "gala-x86_64.iso from the download above, its SHA-256 checked.",
+  ],
+  steps: [
+    {
+      title: "Write the image to the stick",
+      body: "The image is written byte for byte to the whole stick, not copied onto it as a file. Check the stick's name twice: the wrong one erases another disk.",
+      ways: [
+        {
+          name: "Windows",
+          how: "With Rufus: choose the stick under Device, choose the image with SELECT, then START. When Rufus asks how to write it, choose DD Image mode. balenaEtcher works too: Flash from file, Select target, Flash.",
+        },
+        {
+          name: "macOS",
+          how: "Find the stick in the list (say /dev/disk4), unmount it, write the image to its raw device (rdisk), then eject it. Or use balenaEtcher.",
+          cmds: [
+            "diskutil list",
+            "diskutil unmountDisk /dev/disk4",
+            "sudo dd if=gala-x86_64.iso of=/dev/rdisk4 bs=4m",
+            "diskutil eject /dev/disk4",
+          ],
+        },
+        {
+          name: "Linux",
+          how: "Find the stick in the list (say /dev/sdb: the whole device, not a partition such as /dev/sdb1), then write the image to it.",
+          cmds: [
+            "lsblk",
+            "sudo dd if=gala-x86_64.iso of=/dev/sdb bs=4M conv=fsync status=progress",
+          ],
+        },
+      ],
+    },
+    {
+      title: "Turn Secure Boot off",
+      body: "On a UEFI PC, open the firmware's settings (a key at power-on, often F2, Del or F10), find Secure Boot under Security or Boot and disable it: the bootloader on the image is not signed yet. If Windows on that PC uses BitLocker, have its recovery key at hand, as changing Secure Boot can make Windows ask for it. Turn Secure Boot back on when you are done.",
+    },
+    {
+      title: "Start the PC from the stick",
+      body: "Plug the stick in, power the PC on and press its boot menu key (often F12, F11, F10, F9 or Esc), then choose the USB stick; where it is listed twice, the UEFI entry. On an Intel Mac, hold the Option key at power-on. Macs with Apple silicon cannot start it.",
+    },
+    {
+      title: "What you will see",
+      body: "gala's boot screen, then its log scrolling as it starts, and then its desktop with the taskbar and the start menu. To leave, hold the power button until the PC turns off and take the stick out: the PC then starts its usual system.",
+    },
+  ],
+  limits: [
+    "It is tested in virtual machines, booted from a USB stick under BIOS and UEFI, but not yet on physical PCs: expect some not to start it. What the screen shows when one stops is worth reporting.",
+    "The keyboard and mouse work as PS/2 devices, or as USB ones plugged in before gala starts (gala's own USB driver reads them, tested in virtual machines; no USB hubs yet, so a keyboard behind a hub or a dock is not seen unless the firmware presents it as PS/2).",
+    "There is no network on a physical PC yet (a USB Ethernet adapter is driven, tested in virtual machines, but gala does not yet ask for an address by DHCP), and no sound.",
+  ],
+};

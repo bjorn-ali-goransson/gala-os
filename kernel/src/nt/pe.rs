@@ -4,12 +4,13 @@
 //! maps them (WOW64, IL-only .NET assemblies); processes run only PE32+.
 //! Machines: x64 (AMD64), x86 (I386) and ARM64; which an executable may
 //! be is the architecture's (`platform::runs_machine`: x86-64 runs x64 and,
-//! through WOW64, x86; aarch64 runs ARM64).
+//! through WOW64, x86; aarch64 runs ARM64, and x64 through its x86-64
+//! interpreter).
 
 use core::fmt;
 
-const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
-const IMAGE_FILE_MACHINE_I386: u16 = 0x14c;
+pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+pub const IMAGE_FILE_MACHINE_I386: u16 = 0x14c;
 pub const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
 const PE32_MAGIC: u16 = 0x10b;
 const PE32_PLUS_MAGIC: u16 = 0x20b;
