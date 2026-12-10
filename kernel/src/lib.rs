@@ -390,8 +390,21 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     events::set_mask(cmdline.value("events").map_or(0, events::parse_mask));
     // `events_from=<seconds>`: the stream starts that long after boot (a
     // failure late in a long run, without the run's whole stream).
-    if let Some(secs) = cmdline.value("events_from").and_then(|v| v.parse::<u64>().ok()) {
-        events::start_later(secs);
+    // `events_from=call:<service>`: it starts at the first such system
+    // call instead, for a window a clock cannot place -- what a program
+    // does after a point of its own, where how long the run takes to
+    // reach that point is the machine's business.
+    if let Some(text) = cmdline.value("events_from") {
+        if let Some(service) = text.strip_prefix("call:") {
+            events::start_at_call(service);
+        } else if let Ok(secs) = text.parse::<u64>() {
+            events::start_later(secs);
+        } else {
+            warn!(
+                "events: events_from={text} is not <seconds> or call:<service>, \
+                 so the stream starts now (events_from=)"
+            );
+        }
     }
     if let Some(pids) = cmdline.value("events_pid") {
         events::set_syscall_pids(pids);

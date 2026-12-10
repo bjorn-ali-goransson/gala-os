@@ -1268,6 +1268,10 @@ pub fn dump() {
 /// For a state dump that must not wait (an NMI): each online CPU's
 /// current thread `(cpu, thread id, name, state)` if the scheduler's lock
 /// is free; false if it is held.
+pub fn lock_owner() -> Option<u32> {
+    SCHED.owner_cpu()
+}
+
 pub fn try_cpu_threads(mut f: impl FnMut(usize, usize, &'static str, &'static str)) -> bool {
     let Some(guard) = SCHED.try_lock_untracked() else { return false };
     if let Some(s) = guard.as_ref() {

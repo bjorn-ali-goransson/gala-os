@@ -341,30 +341,62 @@ mod nmi {
                 "statedump: cpu {cpu} did not answer the NMI within half a second"
             ));
         }
-        // The other CPUs went on after their snapshot: a lock still held
-        // after 100 ms of trying is probably what everything waits for.
-        let held = |try_it: &dyn Fn() -> bool| {
+        // A lock another CPU still holds after 100 ms of trying is
+        // probably what everything waits for: those CPUs went on after
+        // their snapshot, so one that was going to let go has let go.
+        // A lock this CPU holds is a different report altogether. What
+        // would release it is the code this NMI interrupted, so no
+        // amount of waiting takes it: the budget goes on learning
+        // nothing, and the lock is then named the way a stuck kernel is
+        // named. CPU 0 idle in the scheduler's own critical section,
+        // scanning for work, is the common way in. Ask the lock who
+        // holds it and say so instead.
+        enum Lock {
+            Free,
+            Interrupted(usize),
+            Stuck,
+        }
+        impl core::fmt::Display for Lock {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                match self {
+                    Lock::Free => f.write_str("free"),
+                    Lock::Interrupted(cpu) => {
+                        write!(f, "held by cpu {cpu}, which this NMI interrupted")
+                    }
+                    Lock::Stuck => f.write_str("HELD"),
+                }
+            }
+        }
+        let held = |try_it: &dyn Fn() -> bool, owner: &dyn Fn() -> Option<u32>| {
+            if owner().is_some_and(|cpu| cpu as usize == me) {
+                return Lock::Interrupted(me);
+            }
             let start = crate::time::raw_monotonic_ns();
             loop {
                 if try_it() {
-                    return "free";
+                    return Lock::Free;
                 }
                 if crate::time::raw_monotonic_ns().saturating_sub(start) > NS / 10 {
-                    return "HELD";
+                    return Lock::Stuck;
                 }
                 core::hint::spin_loop();
             }
         };
-        let sched = held(&|| {
-            crate::sched::try_cpu_threads(|cpu, id, name, state| {
-                emergency_line(format_args!(
-                    "statedump: cpu {cpu} runs thread {id} ({name}) {state}"
-                ));
-            })
+        let sched = held(
+            &|| {
+                crate::sched::try_cpu_threads(|cpu, id, name, state| {
+                    emergency_line(format_args!(
+                        "statedump: cpu {cpu} runs thread {id} ({name}) {state}"
+                    ));
+                })
+            },
+            &crate::sched::lock_owner,
+        );
+        let heap = held(&|| crate::mm::heap::try_stats().is_some(), &crate::mm::heap::lock_owner);
+        let frames = held(&|| crate::mm::try_frame_stats().is_some(), &crate::mm::frame_lock_owner);
+        let console = held(&|| crate::arch::serial::COM1.try_lock_untracked().is_some(), &|| {
+            crate::arch::serial::COM1.owner_cpu()
         });
-        let heap = held(&|| crate::mm::heap::try_stats().is_some());
-        let frames = held(&|| crate::mm::try_frame_stats().is_some());
-        let console = held(&|| crate::arch::serial::COM1.try_lock_untracked().is_some());
         emergency_line(format_args!(
             "statedump: locks: scheduler {sched}, heap {heap}, frames {frames}, console {console}"
         ));

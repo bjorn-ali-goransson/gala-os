@@ -2090,7 +2090,13 @@ pub fn log_stats() {
         return;
     }
     if done == 0 && !events::enabled(Category::Call) {
-        if let Some(secs) = events::pending(Category::Call) {
+        if events::pending_on_call() {
+            info!(
+                "imports: {armed} slots armed and nothing written: the stream waits for \
+                 a system call the run never made (events_from=call:), so no call was \
+                 recorded (imports=)"
+            );
+        } else if let Some(secs) = events::pending(Category::Call) {
             info!(
                 "imports: {armed} slots armed and nothing written: the stream does not \
                  start until {secs} s after boot (events_from=) and the run ended first, \

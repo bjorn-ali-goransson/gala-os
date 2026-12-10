@@ -792,6 +792,16 @@ fn dispatch(frame: &mut SyscallFrame) {
     {
         super::stack_at::on_call(&call, name);
     }
+    // `events_from=call:<service>`: the stream opens at the first such
+    // call, which is a place in the program's own run and not a second
+    // of the clock (crate::events). The armed check is one relaxed load,
+    // and it is false for every run that did not ask for the form.
+    if crate::events::start_call_armed()
+        && let Some(&(_, name, ..)) = service
+        && crate::events::syscall_pid_wanted(call.process.id)
+    {
+        crate::events::note_call(name);
+    }
     let status = match service {
         Some((.., handler)) => handler(&mut call),
         None => {
