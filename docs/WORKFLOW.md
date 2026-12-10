@@ -2241,7 +2241,11 @@ where the site learns it.
   published whole (both languages' pages, the service worker in both
   scopes, the home pages' links, the sitemap entry, every file of the
   bundle its manifest's and from a commit's tree), then runs
-  `check-try` on the result.
+  `check-try` on the result. Every job after `newer` (which runs only on
+  the schedule) needs `always()` in its condition: GitHub skips a job
+  when any job before it in the chain was skipped unless its condition
+  names a status function, so without it a merge builds the site and
+  never deploys it.
 
 ### API coverage
 
