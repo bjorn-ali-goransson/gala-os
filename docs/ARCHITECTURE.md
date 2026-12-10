@@ -8871,6 +8871,119 @@ of their own, clients of it) is the yardstick.
   exception 0xC06D007F with `dll!function` in the ledger as a missing
   export.
 
+### Gap reports
+
+A gap is only useful if someone reads it, and on a machine that is not
+ours the ledger's dump goes into a serial log nobody will ever see. So
+the kernel keeps it: after a `run=` program that hit a gap or did not
+end well, `nt::gapreport::after_program` writes one report -- the
+ledger's rows for that program, what the run was and how it ended -- as
+a JSON file in `C:\gala\reports`, which `gala gaps` reads (ROADMAP
+GR step 1). **Nothing sends it anywhere**: the sending half needs the
+machine owner's consent and a design of its own (GR steps 2-4), and a
+report is redacted when it is *written*, not when it is sent, so the
+file on disk is already what could be posted.
+
+- **One snapshot feeds both.** `ledger::dump_keeping` prints the
+  `ledger:` lines and hands the same rows to the report, so the file
+  and the log cannot disagree about what a program asked for. The dump
+  clears the table, which is what makes a report one program's. The
+  `?except` rows are left out of the report: a developer's
+  `ledger_except=` is about the table they are reading, not about what
+  the machine asked for.
+- **What a report holds**: its id, gala's version, the uptime at which
+  it was written, the program's name, the outcome (exited with a
+  status, ended without one, or could not be started), the machine's
+  shape (CPU count, memory, firmware -- no name), the number of gaps,
+  the ledger's rows (service, what, detail, hits, first and last tick)
+  and what redaction took out, by kind. One JSON object per line, so
+  the file is both postable and readable, and a row that would not fit
+  the byte cap is counted (`rows_left_out`) rather than written
+  half-way.
+- **A clean run leaves nothing.** A report is written when the program
+  did not exit 0 or when some row is a gap; `reached`, `other` and
+  `waited` are not gaps (OBSERVABILITY "Missing-features ledger"), so
+  a program that only walked paths gala answers leaves no file.
+- **Bounded, like every other record here**: 8 reports and 192 KiB
+  together, the oldest dropped first and each drop logged and counted;
+  one report at most 32 KiB. `no_gap_reports` turns the whole thing
+  off.
+
+### What a gap report must not carry
+
+A report is built for strangers to read, so it has to say what a
+program asked for without saying whose machine asked. `nt::redact` is
+what makes that true, and it is a transformation of a row's text and
+not a filter over whole rows: the machine-local datum is almost always
+*inside* the useful string -- the owner's name in a path a program
+opened, a screen size in the capabilities a text layout read -- so
+dropping the row would drop the gap with it. The rule that decides the
+hard cases: **over-redaction costs a row some of its use;
+under-redaction is a defect.**
+
+Two engines, in this order:
+
+- **By value.** What this machine knows about itself
+  (`redact::Machine::here()`) is matched literally, longest value
+  first, and as a whole word where the value reads as one -- so the
+  owner's name is taken out of a path whatever surrounds it. This is
+  the only engine that can tell a machine's GUID from a CLSID: the two
+  have the same shape and only one of them may go. Today `here()`
+  reads the local accounts (`accounts::local_users()`), because gala
+  has no machine GUID, no volume GUID and no adapter names of its own
+  and its computer name is a compile-time constant. **Any such value
+  gala gains must be added there**: that is the one place the list
+  grows. A value the table has no room for is counted
+  (`values_left_out`) and the report says so, because redaction that
+  could not do all of its job must not look like redaction that did.
+- **By shape.** What the kernel cannot know by value it recognizes by
+  form, which is also what covers the kinds no API on this machine
+  reports: a path under a user profile, a local account's SID, a MAC
+  address, an IPv6 or IPv4 address, a labelled number (`pid 1234`,
+  `handle 0x1c0`, `code page 1251`), a named path component (under
+  `Sessions`, `WindowStations` or `Desktops`, and the desktop that
+  follows `WinSta0`), a font file, a credential name, a screen size, a
+  locale name and a `cp<n>` code page.
+
+Each kind, what it becomes, and why it is on the list:
+
+| Kind | Becomes | Why it must go |
+|---|---|---|
+| user name | `<user>` | names a person; the datum most often inside a path a program opened, and the one a reader of an issue would see first |
+| machine id | `<machine>` | a local SID's account-domain part, or a machine GUID, identifies one installation across every report it sends |
+| volume id | `<volume>` | a volume GUID is as good as a serial number for the disk the machine boots |
+| adapter name | `<adapter>` | the host's hardware, with its vendor and model |
+| MAC address | `<mac>` | a globally unique hardware id tied to one machine |
+| IP address | `<ip>` | names the machine's network, and a v6 address often the machine |
+| network name | `<network>` | an SSID or a domain name locates the machine and its owner's organization |
+| font | `<font>` | the installed-font inventory is a fingerprint; the row's point is that a font load failed, not which font it was |
+| handle, pid, thread id, session id | `<handle n>`, `<pid n>`, `<thread n>`, `<session n>` | local to one boot and worthless to a reader, but with the values in them two runs of the same program look like two different gaps |
+| window station, desktop | `<window station>`, `<desktop>` | a desktop name carries the logon session and sometimes the user's name |
+| credential name | `<credential>` | names a service the owner has an account with, and usually the account |
+| screen metrics | `<screen>` | a screen size, with a font list and a locale, is a fingerprint |
+| locale, code page | `<locale>`, `<code page>` | the owner's language and country |
+| address | `<address n>` | a user-mode address is one run's layout, and is kept stable only within a report |
+
+A numbered placeholder is **stable per report**: the first pid becomes
+`<pid 1>` and stays `<pid 1>` wherever it appears, so the report keeps
+the shape of the failure -- this handle is that handle, these two rows
+are the same thread -- without the value. 64 of each kind are
+remembered; past that the number is `?`, which is a reader's cue that
+the run was busier than the report can say.
+
+Two things to know when reading one:
+
+- **A named stopgap**: the ledger does not record what *kind* a row's
+  `detail` is, so a detail that holds a user-mode address cannot be
+  found by shape. The two rows that put one there are listed by name
+  (`gapreport::ADDRESS_DETAILS`); the structural fix is for
+  `ledger::record` to carry the detail's kind, tracked in ROADMAP GR.
+- **Over-redaction, in a real run**: gala's own boot account is named
+  `gala`, so `C:/gala/...` in a row reads as a path under that
+  account's name and comes out `C:/<user>/...`. That is the rule above
+  doing its job, not a defect to patch with an exception for one
+  value.
+
 ## The event stream's transport
 
 `events=` writes JSON lines (`events.rs`); how they leave the machine

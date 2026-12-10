@@ -31,6 +31,7 @@ rather than free text.
 | Event stream (JSON lines) | `kernel/src/events.rs` | `events=` / `XTASK_EVENTS`; `<iso>.events.jsonl`; `cargo xtask events` |
 | OpenTelemetry export | `xtask/src/otel.rs` | `cargo xtask otel`, `XTASK_OTEL=1` |
 | Missing-features ledger | `kernel/src/nt/ledger.rs` | `ledger:` lines; `cargo xtask report`; `ledger_except=<text>[,<text>...]` for the gaps to leave out of the table, each dump saying how many records every text kept out (`?except` lines) |
+| Gap reports (one program's ledger, kept) | `kernel/src/nt/gapreport.rs`, `kernel/src/nt/redact.rs` | `gap report:` lines; `C:\gala\reports\<id>.json`; `gala gaps`; `no_gap_reports` turns it off |
 | Triage of a failed log | `xtask/src/triage.rs` | end of every failed log; `cargo xtask triage` |
 | Run history, health | `xtask/src/main.rs` (`record_history`) | `target/report/history.jsonl`, `xtask: health:` lines |
 | Backtraces, panic output | `arch::backtrace`, `cargo xtask symbolize` | `backtrace:` lines, symbolized in failed logs |
@@ -1031,6 +1032,39 @@ took.
   vfork's CLONE_VM, its memory being a copy). ARCHITECTURE "The lx
   module", "Observability", lists them with the `lx:` log lines (`lx:
   pid <p> execve <path>`, `lx: pid <p> vfork: child pid <c> ...`).
+
+### Gap reports
+
+What the ledger says about one program, kept on the machine that ran
+it. After a `run=` program that hit a gap or did not end well, the
+kernel writes `C:\gala\reports\<id>.json` from the same dump that
+printed that program's `ledger:` lines, redacted as it is written
+(ARCHITECTURE "Gap reports" and "What a gap report must not carry").
+Nothing is sent anywhere: `gala gaps` lists the reports, `gala gaps
+show <id>` renders one (`--json` prints the file as it is) and `gala
+gaps rm <id>|--all` removes one.
+
+- One line per report written, which is the line to read when a run
+  should have left one: `gap report: \gala\reports\1.json:
+  gaps_test.exe exited with a status, 9 gaps of 9 rows (0 left out),
+  2016 bytes; 16 values redacted (2 user name, 1 machine id, ...), 0
+  values the machine knew of found no room, 0 reports dropped to make
+  room since boot`. It says what the report covers, what redaction
+  did, and -- through "found no room" -- when redaction could not do
+  all of it.
+- A report that could not be written says so (`warn`) with the reason:
+  which step of the file write failed, the byte budget, or out of
+  memory. A silent absence would read as a clean run.
+- Each report dropped to make room is logged with its id and size, so
+  a boot busy enough to lose reports says which it lost.
+- At the end of a boot, when there were any: `gap report: 1 written
+  this boot, 0 dropped to make room, in C:\gala\reports (`gala
+  gaps`)`.
+- One event per report (`gap report`, `Category::Process`) with the
+  program, how it ended, the gaps and the bytes.
+- `no_gap_reports` on the kernel command line turns reports off and
+  leaves the ledger untouched -- for a scenario whose point is the
+  file system, or a machine whose owner wants none.
 
 ### Failed logs: triage and history
 

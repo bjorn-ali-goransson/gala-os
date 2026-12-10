@@ -2756,6 +2756,38 @@ kernel32 through `raw-dylib`), run under gala and under Windows
   go in `kernel/src/nt/registry.seed` with Windows' values; keys a clean
   Windows lacks too (policies, other products) stay absent.
 
+### Gap reports (ROADMAP GR)
+
+A gap a run hits is kept on the machine as a report
+(`C:\gala\reports\<id>.json`), redacted when it is written;
+OBSERVABILITY "Gap reports" has the log lines, ARCHITECTURE "What a gap
+report must not carry" the rules. In a boot scenario:
+
+- `gala gaps`, `gala gaps show <id> [--json]` and `gala gaps rm
+  <id>|--all` read them from a guest program; the scenario needs
+  `ntdll.dll` and `kernel32.dll` in EXTRA_MODULES to start `gala.exe`.
+- `gap report:` lines in the serial log say which reports a boot wrote
+  and what redaction took out of each; `no_gap_reports` turns the
+  whole thing off when a scenario's point is the file system.
+- `cargo xtask boot-test gaps_test` is the test: the program runs
+  twice in one boot (`args=make,check`), planting one gap for each
+  kind of machine-local datum the redaction list names and then
+  reading the report back to assert every planted value is gone and
+  the row that carried it is still useful. **Every value in it is
+  invented** -- a fixture must never carry a real datum of the machine
+  it was written on.
+
+Two rules when you touch either side:
+
+- A value this machine learns about itself (a machine GUID, a volume
+  GUID, an adapter name, a real computer name) must be added to
+  `redact::Machine::here()` in the same commit that makes gala able to
+  read it. By-shape redaction will not catch it: a GUID gala keeps is
+  shaped exactly like a CLSID that must survive.
+- A new ledger row whose `detail` is a user-mode address must be named
+  in `gapreport::ADDRESS_DETAILS`, until `ledger::record` carries the
+  detail's kind (the stopgap tracked in ROADMAP GR).
+
 ### Tests in C, C++ and C#
 
 - **DLL tests in C** (`user/<dll>_test/main.c`, mingw; oleaut32_test,

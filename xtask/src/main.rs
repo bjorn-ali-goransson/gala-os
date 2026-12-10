@@ -1815,6 +1815,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("windows_across_test", "gdi32.dll", "Windows/System32"),
     ("windows_across_test", "user/bin/windows_across_test.exe", "gala"),
     // gala_cli_test lowers a token (advapi32) to run `gala` at Low.
+    // `gala gaps` reads the reports directory on C:; gala.exe
+    // imports kernel32 and ntdll and nothing else.
+    ("gaps_test", "ntdll.dll", "Windows/System32"),
+    ("gaps_test", "kernel32.dll", "Windows/System32"),
     ("gala_cli_test", "advapi32.dll", "Windows/System32"),
     ("gala_cli_test", "bcryptprimitives.dll", "Windows/System32"),
     // pk_install_test: `gala install` writes the registry (advapi32) and
@@ -3702,6 +3706,7 @@ const USER_PROGRAMS: &[&str] = &[
     "cmd_test",
     "gala",
     "gala_cli_test",
+    "gaps_test",
     "start_menu_test",
     "linux_menu_test",
     "pk_install_test",
@@ -13131,6 +13136,45 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=lock_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["lock_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // Gap reports (ROADMAP GR): a program that hits gaps and does
+        // not end well leaves one report in C:\gala\reports, holding
+        // the ledger's lines of that program and nothing that says
+        // which machine it came from or whose it was. The program runs
+        // twice: the first run reports a gap for each kind of
+        // machine-local datum the redaction list names (every value
+        // invented) and exits 0x9a95; the second reads the file the
+        // kernel wrote and asserts that the datum is gone and the row
+        // that carried it is still there. `gala gaps` then lists the
+        // reports and shows one, and its own last line is the one that
+        // says nothing has been sent anywhere: there is no sending
+        // half, and a user must not have to guess whether there is.
+        name: "gaps_test",
+        cmdline: "qemu_exit run=gaps_test.exe,gaps_test.exe,gala.exe,gala.exe,gala.exe,gala.exe \
+                  args=make,check,gaps,gaps%20show%201,gaps%20rm%201,gaps",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "gaps_test: gaps reported",
+            "exited with status 0x00009a95",
+            // The report the first run left, and what it took out of it.
+            "gap report: \\gala\\reports\\1.json: gaps_test.exe exited with a status, ",
+            " values redacted (",
+            "gaps_test: ok",
+            // The listing, and the sentence that keeps it honest.
+            "1  gaps_test.exe  exited with a status 0x00009a95",
+            "Nothing has been sent anywhere: sending a report needs your consent and is not built yet (ROADMAP GR).",
+            // One report shown: its head, and a row whose path kept
+            // everything but the name of whoever owns the machine.
+            "program   gaps_test.exe",
+            "unsupported          gaps_test.exe!CreateFileW(C:/Users/<user>/Desktop/notes.docx)",
+            // Removed, and the machine then says it has none: the
+            // `gala.exe` runs leave no report of their own, because
+            // they end well and hit no gap.
+            "1 gap report(s) removed",
+            "no gap reports on this machine",
+            "written this boot",
+        ],
     },
     Scenario {
         name: "ledger_test",
