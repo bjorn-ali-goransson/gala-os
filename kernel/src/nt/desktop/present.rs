@@ -206,10 +206,59 @@ pub fn set_local(name: &str) -> bool {
     true
 }
 
+/// `presenter_size=WxH` on the command line: the Test frame's size, as
+/// `w << 16 | h` (0: none given, `DEFAULT_SIZE`). Sides fit 16 bits
+/// (`MAX_SIDE`).
+static LOCAL_SIZE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The boot option `presenter_size=WxH`: the Test frame `presenter=test`
+/// makes is that size, and so the console session's desktop and its
+/// screen metrics, as a monitor of that size would make them (the
+/// browser's page asks for its window's). The size, or None for text that
+/// is not two sides of 1 to `MAX_SIDE`.
+pub fn set_local_size(text: &str) -> Option<(u32, u32)> {
+    let (w, h) = parse_size(text)?;
+    LOCAL_SIZE.store(w << 16 | h, core::sync::atomic::Ordering::Relaxed);
+    Some((w, h))
+}
+
+/// `WxH` with each side 1 to `MAX_SIDE`.
+fn parse_size(text: &str) -> Option<(u32, u32)> {
+    let (w, h) = text.split_once('x')?;
+    let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
+    let side = 1..=MAX_SIDE;
+    (side.contains(&w) && side.contains(&h)).then_some((w, h))
+}
+
+/// The size `presenter_size=` asked for, if any.
+pub fn local_size() -> Option<(u32, u32)> {
+    match LOCAL_SIZE.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        n => Some((n >> 16, n & 0xffff)),
+    }
+}
+
 /// The kind `presenter=` asked for, if any.
 pub fn local() -> Option<Kind> {
     match LOCAL.load(core::sync::atomic::Ordering::Relaxed) {
         0 => None,
         n => Kind::from_number(u64::from(n - 1)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presenter_size_takes_two_sides_of_1_to_max_side() {
+        assert_eq!(parse_size("1024x640"), Some((1024, 640)));
+        assert_eq!(parse_size("1x4096"), Some((1, 4096)));
+        for bad in [
+            "", "1024", "x640", "1024x", "0x640", "1024x0", "4097x640", "1024X640", "-1x5",
+            "10x20x30",
+        ] {
+            assert_eq!(parse_size(bad), None, "{bad}");
+        }
     }
 }

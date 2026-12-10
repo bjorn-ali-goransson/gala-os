@@ -1064,16 +1064,14 @@ export const ar: Record<string, string> = {
     "أُعيد تحميل الصفحة تحت عامل الخدمة الخاص بها، لكنها ما زالت غير معزولة عن المصادر الأخرى (cross-origin isolated)، ولم يفعل هذا المتصفح ذلك لها.",
   "it lacks {what}.":
     "ينقصه {what}.",
-  "The desktop has the keyboard. Click outside it to give the keyboard back to the page.":
-    "لوحة المفاتيح الآن لسطح المكتب. انقر خارجه لتعيدها إلى الصفحة.",
-  "Click the desktop to type into it.":
-    "انقر سطح المكتب لتكتب فيه.",
+  "The real kernel, running in this tab. Slow for now.":
+    "النواة الحقيقية، تعمل في هذا التبويب. بطيئة حاليًا.",
+  "What is gala?":
+    "ما gala؟",
   "Show the kernel's log":
     "أظهر سجل النواة",
   "Hide the kernel's log":
     "أخفِ سجل النواة",
-  "Home":
-    "الرئيسية",
   "This is the gala kernel itself, compiled to WebAssembly and running in this tab: the same NT layer, window manager and desktop that boot on a PC, drawn on a canvas. The programs on its start menu are real 64-bit Windows programs, their x86-64 code interpreted one instruction at a time and, where it runs often, translated to WebAssembly.":
     "هذه نواة gala نفسها، مترجمة إلى WebAssembly وتعمل في هذا اللسان: طبقة NT نفسها، ومدير النوافذ وسطح المكتب نفسهما اللذان يُقلعان على الحاسوب، مرسومة على canvas. والبرامج في قائمة ابدأ برامج Windows حقيقية بـ64 بت، يفسّر شيفرتها x86-64 مفسّرٌ تعليمةً تعليمةً، ويُترجَم ما يتكرر تنفيذه منها إلى WebAssembly.",
   "Slow on purpose. The kernel and the desktop run as WebAssembly, close to native speed, but a Windows program's code is interpreted until it has run often enough to be translated to WebAssembly: File Explorer takes about eight seconds to open, and Task Manager longer. Translating more of x86-64, and off the program's thread, is next.":
@@ -1090,20 +1088,14 @@ export const ar: Record<string, string> = {
     "مفتاح Windows",
   "State dump to the log":
     "تفريغ الحالة إلى السجل",
-  "What you can do":
-    "ما يمكنك فعله",
   "The start menu opens with the Windows key (or the button below the screen) or a click on the start button.":
     "تُفتح قائمة ابدأ بمفتاح Windows (أو بالزر تحت الشاشة) أو بنقرة على زر ابدأ.",
   "Command Prompt, the Hello window, Task Manager and File Explorer start from its tiles; Win+E opens File Explorer.":
     "موجّه الأوامر ونافذة الترحيب ومدير المهام ومستكشف الملفات تبدأ من مربعاتها، وWin+E يفتح مستكشف الملفات.",
   "Everything runs in your browser: no server runs anything for the page, and gala's disk lives in the tab's memory, gone when you close it.":
     "كل شيء يعمل في متصفحك: لا خادم يشغّل شيئًا للصفحة، وقرص gala يعيش في ذاكرة اللسان ويزول حين تغلقه.",
-  "What it needs":
-    "ما تحتاج إليه",
   "A current Chrome, Edge or Firefox on a computer, with a few hundred megabytes of memory to spare. Tested in Chromium; Firefox and Safari are not checked yet, and phones are not expected to manage.":
     "إصدار حديث من Chrome أو Edge أو Firefox على حاسوب، مع بضع مئات من الميغابايتات من الذاكرة المتاحة. جُرّبت في Chromium، ولم يُتحقق بعد من Firefox وSafari، ولا يُتوقع أن تقدر عليها الهواتف.",
-  "Why a service worker":
-    "لماذا عامل خدمة",
   "The kernel's threads share one memory, which browsers allow only on a page that is cross-origin isolated. The server has to ask for that with two headers, and GitHub Pages, which serves this site, cannot send them. So the page installs a small service worker that adds them to this page's own files, and reloads once. It covers this page only, nothing else on gala-os.com.":
     "خيوط النواة تتشارك ذاكرة واحدة، ولا تسمح المتصفحات بذلك إلا في صفحة معزولة عن المصادر الأخرى (cross-origin isolated). وعلى الخادم أن يطلب ذلك بترويستين، وGitHub Pages التي تخدم هذا الموقع لا تستطيع إرسالهما. لذلك تثبّت الصفحة عامل خدمة (service worker) صغيرًا يضيفهما إلى ملفات هذه الصفحة وحدها، ثم تُعيد تحميلها مرة واحدة. ولا يشمل إلا هذه الصفحة، لا شيء غيرها على gala-os.com.",
   "In a web browser":

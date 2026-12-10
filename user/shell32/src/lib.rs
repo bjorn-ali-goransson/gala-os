@@ -8,6 +8,10 @@
 //! running programs, dropped files and file operations (`shellops.rs`),
 //! and shell links (`link.rs`: CLSID_ShellLink, `.lnk` files,
 //! SHAddToRecentDocs).
+//! The shell namespace is `namespace.rs` (IShellFolder, IShellItem and
+//! the item ID lists), with an item's property store in `props.rs`, its
+//! context menu and data object in `ctxmenu.rs` and the Recycle Bin's
+//! store in `recycle.rs`.
 
 #![no_std]
 #![allow(non_snake_case)]
@@ -20,10 +24,13 @@ use gala_heap as _;
 mod browser;
 #[macro_use]
 mod fileinfo;
+mod ctxmenu;
 mod icons;
 mod knownfolder;
 mod link;
 mod namespace;
+mod props;
+mod recycle;
 mod shellops;
 mod tray;
 mod unimplemented;

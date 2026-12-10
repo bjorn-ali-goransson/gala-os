@@ -984,10 +984,10 @@ export const browser = {
   start: "Start gala",
   download: "Downloads about {size} the first time.",
   built: "Built from commit {commit} on {date}.",
-  keyboard: {
-    focused: "The desktop has the keyboard. Click outside it to give the keyboard back to the page.",
-    blurred: "Click the desktop to type into it.",
-  },
+  /** The page's one line about itself, under Start. */
+  short: "The real kernel, running in this tab. Slow for now.",
+  /** The page's link to the home page. */
+  about: "What is gala?",
   winKey: "Windows key",
   showLog: "Show the kernel's log",
   hideLog: "Hide the kernel's log",

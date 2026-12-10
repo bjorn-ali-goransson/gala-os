@@ -460,6 +460,18 @@ unusual), Linux 5.11+ for gala-um. The first build fetches the pinned
 Limine into `target/`. The `handover_next` kernel is built into
 `target/next`.
 
+Both `handover_next` builds -- that kernel and the host unit tests
+`cargo xtask test` runs with the feature -- are made without the
+incremental cache (xtask sets `CARGO_INCREMENTAL=0` for them). They are
+built seldom, so their caches are always many commits behind the
+sources, and an incremental rebuild of the kernel's 1024 codegen units
+has produced objects referring to LLVM anonymous constants no unit
+defines: the link fails with `undefined hidden symbol:
+anon.<hash>.<n>.llvm.<id>` while the same sources build clean. Codegen
+is cached and the link is not, so a build that lands in that state fails
+the same way on every rerun; `rm -rf` of that unit's directory under
+`target/debug/incremental` is the way out.
+
 ### Environment variables
 
 | Variable | Effect |
@@ -2853,6 +2865,38 @@ kernel32 through `raw-dylib`), run under gala and under Windows
   go in `kernel/src/nt/registry.seed` with Windows' values; keys a clean
   Windows lacks too (policies, other products) stay absent.
 
+### Gap reports (ROADMAP GR)
+
+A gap a run hits is kept on the machine as a report
+(`C:\gala\reports\<id>.json`), redacted when it is written;
+OBSERVABILITY "Gap reports" has the log lines, ARCHITECTURE "What a gap
+report must not carry" the rules. In a boot scenario:
+
+- `gala gaps`, `gala gaps show <id> [--json]` and `gala gaps rm
+  <id>|--all` read them from a guest program; the scenario needs
+  `ntdll.dll` and `kernel32.dll` in EXTRA_MODULES to start `gala.exe`.
+- `gap report:` lines in the serial log say which reports a boot wrote
+  and what redaction took out of each; `no_gap_reports` turns the
+  whole thing off when a scenario's point is the file system.
+- `cargo xtask boot-test gaps_test` is the test: the program runs
+  twice in one boot (`args=make,check`), planting one gap for each
+  kind of machine-local datum the redaction list names and then
+  reading the report back to assert every planted value is gone and
+  the row that carried it is still useful. **Every value in it is
+  invented** -- a fixture must never carry a real datum of the machine
+  it was written on.
+
+Two rules when you touch either side:
+
+- A value this machine learns about itself (a machine GUID, a volume
+  GUID, an adapter name, a real computer name) must be added to
+  `redact::Machine::here()` in the same commit that makes gala able to
+  read it. By-shape redaction will not catch it: a GUID gala keeps is
+  shaped exactly like a CLSID that must survive.
+- A new ledger row whose `detail` is a user-mode address must be named
+  in `gapreport::ADDRESS_DETAILS`, until `ledger::record` carries the
+  detail's kind (the stopgap tracked in ROADMAP GR).
+
 ### Tests in C, C++ and C#
 
 - **DLL tests in C** (`user/<dll>_test/main.c`, mingw; oleaut32_test,
@@ -4001,9 +4045,11 @@ A root is what its workload opened on real 26.04, traced:
 
 - Scenario `explorer` (`cargo xtask boot-test 'explorer$'`): UEFI with
   `user/explorer_test`, which imports the busybox distribution `bb`,
-  checks `\\wsl.localhost` paths (part A) and shell32's namespace (part
-  B), registers `.galatxt` (HKCU\Software\Classes) to its own `open`
-  mode, writes `C:\explorer.d\files\notes.galatxt` and prints
+  checks `\\wsl.localhost` paths (part A), shell32's namespace (part B)
+  and the namespace's rest (part D: the desktop's own files, the
+  Recycle Bin and a delete into it, property stores, context menus and
+  data objects), registers `.galatxt` (HKCU\Software\Classes) to its
+  own `open` mode, writes `C:\explorer.d\files\notes.galatxt` and prints
   `explorer_test: ready`; EXPLORER_SCREEN presses Win+E, types
   `C:\explorer.d\files` in the address bar, copies the file (Ctrl+C),
   clicks the navigation pane's Linux node, opens `bb` and its `tmp`
@@ -4038,6 +4084,17 @@ A root is what its workload opened on real 26.04, traced:
   `explorer: closed`; the ledger's `shell32.dll!IShellFolder::...` and
   `explorer.exe!...` lines are what the namespace or the program could
   not do; `UNC path` is a UNC path to a server other than WSL's.
+- Part D runs on this host's real Windows too (build
+  `explorer_test.exe` and run it), which is the oracle for every answer
+  it checks; it uses the user's own Desktop and Recycle Bin, so it
+  takes away the file it put on the Desktop and both files (`$R` and
+  `$I`) of the item it deleted. Two of its answers are gala's own and
+  say so (`info: ... differs from gala`): Windows has a Rename item
+  whose canonical verb GetCommandString does not give, and an icon
+  handler from GetUIObjectOf, which gala has not. Part D needs no WSL
+  distribution; parts A and B do, so a differential run on a host
+  without a `bb` distribution reaches part D only with parts A and B
+  skipped.
 - Pitfalls: QEMU's monitor cannot double-click (each press comes 0.75 s
   after the command before it): steps select with a click and open
   with Enter. The steps' positions assume C: is the only drive (the

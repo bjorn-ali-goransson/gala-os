@@ -12,26 +12,29 @@
 //! - A parse checks every level exists (FindFirstFileW, which also gives
 //!   each name's case as stored); a missing one is
 //!   HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND).
-//! - An item's properties (SHGetPropertyStoreFromParsingName) are a
-//!   read-only IPropertyStore over those same readings: the name, the
-//!   kind, the size, the attributes and the times. A property gala does
-//!   not keep is VT_EMPTY and a row in the ledger.
-//! - Not there (each recorded, E_NOTIMPL): IShellFolder's BindToStorage,
-//!   CreateViewObject and GetUIObjectOf (context menus, data objects,
-//!   icons: gala's explorer.exe does without), the handlers of
-//!   BindToHandler other than the folder and its items, IShellItem2.
-//! - The desktop lists This PC and Linux (when a distribution is
-//!   registered), not the files of the user's Desktop directory.
+//! - GetUIObjectOf and BindToHandler(BHID_SFUIObject, BHID_DataObject)
+//!   hand out the context menu and the data object (`ctxmenu.rs`), and
+//!   IShellItem2 and BindToHandler(BHID_PropertyStore) the item's
+//!   property store (`props.rs`).
+//! - Not there (each recorded, E_NOTIMPL): IShellFolder's BindToStorage
+//!   and CreateViewObject (no IShellView: gala's explorer.exe draws its
+//!   own), icons through GetUIObjectOf, the other handlers of
+//!   BindToHandler.
+//! - The desktop lists This PC, the Recycle Bin, Linux (when a
+//!   distribution is registered) and the files of the user's Desktop
+//!   directory, each of those one item below the desktop (`shellns`:
+//!   a file-system item with no root above it). A path under that
+//!   directory still parses through This PC, as it does on Windows,
+//!   where the same file is reachable both ways.
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use shellns::{CLSID_LINUX, CLSID_MY_COMPUTER, Guid, Item};
+use shellns::{CLSID_LINUX, CLSID_MY_COMPUTER, CLSID_RECYCLE_BIN, Guid, Item};
 
-use super::fileinfo::{extension, type_name};
-use super::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, S_OK, reached, unsupported};
-use crate::link::{VT_EMPTY, VT_FILETIME, VT_LPWSTR, VT_UI4, VT_UI8, VTable, write_variant};
+use super::{E_INVALIDARG, E_OUTOFMEMORY, S_OK, unsupported};
+use crate::link::VTable;
 
 #[cfg_attr(
     target_arch = "x86",
@@ -62,23 +65,23 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-type HResult = i32;
-const S_FALSE: HResult = 1;
-const E_NOTIMPL: HResult = 0x8000_4001u32 as i32;
-const E_NOINTERFACE: HResult = 0x8000_4002u32 as i32;
-const E_POINTER: HResult = 0x8000_4003u32 as i32;
+pub(crate) type HResult = i32;
+pub(crate) const S_FALSE: HResult = 1;
+pub(crate) const E_NOTIMPL: HResult = 0x8000_4001u32 as i32;
+pub(crate) const E_NOINTERFACE: HResult = 0x8000_4002u32 as i32;
+pub(crate) const E_POINTER: HResult = 0x8000_4003u32 as i32;
 const MK_E_NOOBJECT: HResult = 0x8004_01e5u32 as i32;
 const S_NO_MORE: HResult = S_FALSE;
 
 /// HRESULT_FROM_WIN32.
-const fn from_win32(e: u32) -> HResult {
+pub(crate) const fn from_win32(e: u32) -> HResult {
     (0x8007_0000 | (e & 0xffff)) as i32
 }
 const E_FILE_NOT_FOUND: HResult = from_win32(2);
 const E_PATH_NOT_FOUND: HResult = from_win32(3);
 
-const OLE: [u8; 8] = [0xc0, 0, 0, 0, 0, 0, 0, 0x46];
-const IID_IUNKNOWN: Guid = shellns::guid(0, 0, 0, OLE);
+pub(crate) const OLE: [u8; 8] = [0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+pub(crate) const IID_IUNKNOWN: Guid = shellns::guid(0, 0, 0, OLE);
 const IID_IPERSIST: Guid = shellns::guid(0x10c, 0, 0, OLE);
 const IID_ISHELLFOLDER: Guid = shellns::guid(0x0002_14e6, 0, 0, OLE);
 const IID_IENUMIDLIST: Guid = shellns::guid(0x0002_14f2, 0, 0, OLE);
@@ -104,6 +107,9 @@ const FOLDERID_DESKTOP: Guid =
     shellns::guid(0xb4bf_cc3a, 0xdb2c, 0x424c, [0xb0, 0x29, 0x7f, 0xe9, 0x9a, 0x87, 0xc6, 0x41]);
 const FOLDERID_COMPUTER: Guid =
     shellns::guid(0x0ac0_837c, 0xbbf8, 0x452a, [0x85, 0x0d, 0x79, 0xd0, 0x8e, 0x66, 0x7c, 0xa7]);
+/// FOLDERID_RecycleBinFolder: the Recycle Bin's own list.
+const FOLDERID_RECYCLE_BIN: Guid =
+    shellns::guid(0xb753_4046, 0x3ecb, 0x4c18, [0xbe, 0x4e, 0x64, 0xcd, 0x4c, 0xb7, 0xd6, 0xac]);
 
 // SFGAO_* bits.
 const SFGAO_CANCOPY: u32 = 0x1;
@@ -133,10 +139,10 @@ const SHGDN_FORADDRESSBAR: u32 = 0x4000;
 const SHGDN_FORPARSING: u32 = 0x8000;
 
 // SIGDN values.
-const SIGDN_NORMALDISPLAY: u32 = 0;
-const SIGDN_PARENTRELATIVEPARSING: u32 = 0x8001_8001;
-const SIGDN_DESKTOPABSOLUTEPARSING: u32 = 0x8002_8000;
-const SIGDN_PARENTRELATIVEEDITING: u32 = 0x8003_1001;
+pub(crate) const SIGDN_NORMALDISPLAY: u32 = 0;
+pub(crate) const SIGDN_PARENTRELATIVEPARSING: u32 = 0x8001_8001;
+pub(crate) const SIGDN_DESKTOPABSOLUTEPARSING: u32 = 0x8002_8000;
+pub(crate) const SIGDN_PARENTRELATIVEEDITING: u32 = 0x8003_1001;
 const SIGDN_DESKTOPABSOLUTEEDITING: u32 = 0x8004_c000;
 const SIGDN_FILESYSPATH: u32 = 0x8005_8000;
 const SIGDN_PARENTRELATIVEFORADDRESSBAR: u32 = 0x8007_c001;
@@ -163,12 +169,12 @@ fn zeroed_find() -> FindData {
     }
 }
 
-fn units(z: &[u16]) -> &[u16] {
+pub(crate) fn units(z: &[u16]) -> &[u16] {
     &z[..z.iter().position(|&c| c == 0).unwrap_or(z.len())]
 }
 
 /// `s` with a NUL.
-fn z(s: &[u16]) -> Vec<u16> {
+pub(crate) fn z(s: &[u16]) -> Vec<u16> {
     let mut v = Vec::new();
     if v.try_reserve_exact(s.len() + 1).is_ok() {
         v.extend_from_slice(s);
@@ -178,7 +184,7 @@ fn z(s: &[u16]) -> Vec<u16> {
 }
 
 /// A NUL-terminated string of the caller's.
-fn wstr<'a>(p: *const u16) -> &'a [u16] {
+pub(crate) fn wstr<'a>(p: *const u16) -> &'a [u16] {
     if p.is_null() {
         return &[];
     }
@@ -192,19 +198,19 @@ fn wstr<'a>(p: *const u16) -> &'a [u16] {
     }
 }
 
-fn put<T>(out: *mut T, v: T) {
+pub(crate) fn put<T>(out: *mut T, v: T) {
     if !out.is_null() {
         // SAFETY: the caller's output (null checked).
         unsafe { out.write_unaligned(v) };
     }
 }
 
-fn iid(p: *const Guid) -> Guid {
+pub(crate) fn iid(p: *const Guid) -> Guid {
     // SAFETY: the caller's GUID (null checked).
     if p.is_null() { [0; 16] } else { unsafe { p.read_unaligned() } }
 }
 
-fn data1(g: &Guid) -> u64 {
+pub(crate) fn data1(g: &Guid) -> u64 {
     u64::from(u32::from_le_bytes([g[0], g[1], g[2], g[3]]))
 }
 
@@ -233,7 +239,7 @@ pub fn items_of(p: *const u8) -> Option<Vec<Item>> {
 }
 
 /// `bytes` copied to the process heap (a list for the caller to free).
-fn heap_copy(bytes: &[u8]) -> *mut u8 {
+pub(crate) fn heap_copy(bytes: &[u8]) -> *mut u8 {
     // SAFETY: plain call.
     let p = unsafe { HeapAlloc(GetProcessHeap(), 0, bytes.len().max(2)) };
     if !p.is_null() {
@@ -249,7 +255,7 @@ pub fn new_list(items: &[Item]) -> *mut u8 {
 }
 
 /// A task-allocated copy of `s` (CoTaskMemAlloc's heap) with its NUL.
-fn task_string(s: &[u16]) -> *mut u16 {
+pub(crate) fn task_string(s: &[u16]) -> *mut u16 {
     // SAFETY: plain call.
     let p = unsafe { HeapAlloc(GetProcessHeap(), 0, 2 * (s.len() + 1)) }.cast::<u16>();
     if !p.is_null() {
@@ -265,7 +271,7 @@ fn task_string(s: &[u16]) -> *mut u16 {
 // ---- What the file systems and the registry say -------------------------------
 
 /// The user's Desktop directory (the desktop's own path).
-fn desktop_dir() -> Vec<u16> {
+pub(crate) fn desktop_dir() -> Vec<u16> {
     let mut path = [0u16; super::MAX_PATH];
     // CSIDL_DESKTOPDIRECTORY.
     if super::SHGetFolderPathW(0, 0x10, 0, 0, path.as_mut_ptr()) != S_OK {
@@ -376,7 +382,7 @@ pub fn distros() -> Vec<Vec<u16>> {
 
 /// The find data of the file at `path` (FindFirstFileW: its name as the
 /// file system stores it, its attributes), or the error.
-fn find_one(path: &[u16]) -> Result<FindData, u32> {
+pub(crate) fn find_one(path: &[u16]) -> Result<FindData, u32> {
     let p = z(path);
     let mut fd = zeroed_find();
     // SAFETY: a NUL-terminated name and our buffer.
@@ -390,10 +396,43 @@ fn find_one(path: &[u16]) -> Result<FindData, u32> {
     Ok(fd)
 }
 
+/// The names FindFirstFileW lists for `pattern` (no `.` or `..`).
+pub(crate) fn names_matching(pattern: &[u16]) -> Vec<Vec<u16>> {
+    let p = z(pattern);
+    let mut fd = zeroed_find();
+    let mut out = Vec::new();
+    // SAFETY: a NUL-terminated pattern and our buffer.
+    let h = unsafe { FindFirstFileW(p.as_ptr(), &mut fd) };
+    if h == usize::MAX {
+        return out;
+    }
+    loop {
+        let name = units(&fd.name);
+        if name != [46] && name != [46, 46] {
+            out.push(name.to_vec());
+        }
+        // SAFETY: our handle and buffer.
+        if unsafe { FindNextFileW(h, &mut fd) } == 0 {
+            break;
+        }
+    }
+    // SAFETY: our handle.
+    unsafe { FindClose(h) };
+    out
+}
+
 /// The items `name` (a desktop-absolute parsing name) names, each level
 /// checked: names as stored, the last one's attributes.
 pub fn resolve(name: &[u16]) -> Result<Vec<Item>, HResult> {
     let mut items = shellns::parse(name).ok_or(E_INVALIDARG)?;
+    resolve_items(&mut items)?;
+    Ok(items)
+}
+
+/// Checks every level of `items` and fills in what the file systems say
+/// (names as they are stored, the last one's attributes).
+fn resolve_items(items: &mut [Item]) -> Result<(), HResult> {
+    let desktop = desktop_dir();
     let count = items.len();
     for i in 0..count {
         match &items[i] {
@@ -414,7 +453,7 @@ pub fn resolve(name: &[u16]) -> Result<Vec<Item>, HResult> {
                 items[i] = Item::Distro(stored.clone());
             }
             Item::Fs { .. } => {
-                let path = shellns::fs_path(&items[..=i]).ok_or(E_INVALIDARG)?;
+                let path = shellns::fs_path(&items[..=i], &desktop).ok_or(E_INVALIDARG)?;
                 let fd = find_one(&path)
                     .map_err(|e| if i + 1 == count { from_win32(e) } else { E_PATH_NOT_FOUND })?;
                 if i + 1 < count && fd.attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
@@ -422,8 +461,34 @@ pub fn resolve(name: &[u16]) -> Result<Vec<Item>, HResult> {
                 }
                 items[i] = Item::Fs { attributes: fd.attributes, name: units(&fd.name).to_vec() };
             }
+            // A deleted item is its file in the recycle store.
+            Item::Recycled { store, .. } => {
+                if i + 1 != count {
+                    return Err(E_PATH_NOT_FOUND);
+                }
+                find_one(store).map_err(from_win32)?;
+            }
         }
     }
+    Ok(())
+}
+
+/// The item of `name`, a child of the user's Desktop directory
+/// (IShellFolder::ParseDisplayName of the desktop, which Windows answers
+/// with the desktop's own child and not with the path below This PC).
+pub fn resolve_desktop_child(name: &[u16]) -> Result<Vec<Item>, HResult> {
+    let desktop = desktop_dir();
+    if desktop.is_empty() || name.is_empty() {
+        return Err(E_INVALIDARG);
+    }
+    let mut items: Vec<Item> = Vec::new();
+    for part in name.split(|&c| c == u16::from(b'\\')).filter(|p| !p.is_empty()) {
+        items.push(Item::folder(part));
+    }
+    if items.is_empty() {
+        return Err(E_INVALIDARG);
+    }
+    resolve_items(&mut items)?;
     Ok(items)
 }
 
@@ -437,13 +502,19 @@ fn eq_ignore_ascii_case(a: &[u16], b: &[u16]) -> bool {
 pub fn children(items: &[Item], flags: u32) -> Vec<Item> {
     let mut out = Vec::new();
     let folders = flags & SHCONTF_FOLDERS != 0;
+    let desktop = desktop_dir();
     match items {
         [] => {
             if folders {
                 out.push(Item::Root(CLSID_MY_COMPUTER));
+                out.push(Item::Root(CLSID_RECYCLE_BIN));
                 if !distros().is_empty() {
                     out.push(Item::Root(CLSID_LINUX));
                 }
+            }
+            // The user's own Desktop directory, below the roots.
+            if !desktop.is_empty() {
+                out.extend(entries_of(&desktop, flags));
             }
         }
         [Item::Root(CLSID_MY_COMPUTER)] => {
@@ -451,43 +522,61 @@ pub fn children(items: &[Item], flags: u32) -> Vec<Item> {
                 out.extend(drives().into_iter().map(Item::Drive));
             }
         }
+        [Item::Root(CLSID_RECYCLE_BIN)] => {
+            // Everything the recycle store holds (a deleted folder is a
+            // folder, so SHCONTF asks for both kinds).
+            out.extend(super::recycle::items(&drives()).into_iter().filter(|item| {
+                if item.is_folder() { folders } else { flags & SHCONTF_NONFOLDERS != 0 }
+            }));
+        }
         [Item::Root(CLSID_LINUX)] => {
             if folders {
                 out.extend(distros().into_iter().map(Item::Distro));
             }
         }
         _ => {
-            let Some(mut pattern) = shellns::fs_path(items) else { return out };
-            if pattern.last() != Some(&u16::from(b'\\')) {
-                pattern.push(u16::from(b'\\'));
-            }
-            pattern.push(u16::from(b'*'));
-            let p = z(&pattern);
-            let mut fd = zeroed_find();
-            // SAFETY: a NUL-terminated pattern and our buffer.
-            let h = unsafe { FindFirstFileW(p.as_ptr(), &mut fd) };
-            if h == usize::MAX {
-                return out;
-            }
-            loop {
-                let name = units(&fd.name);
-                let dots = name == [46] || name == [46, 46];
-                let dir = fd.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-                let hidden = fd.attributes & FILE_ATTRIBUTE_HIDDEN != 0;
-                let wanted = if dir { folders } else { flags & SHCONTF_NONFOLDERS != 0 };
-                if !dots && wanted && (!hidden || flags & SHCONTF_INCLUDEHIDDEN != 0) {
-                    out.push(Item::Fs { attributes: fd.attributes, name: name.to_vec() });
-                }
-                // SAFETY: our handle and buffer.
-                if unsafe { FindNextFileW(h, &mut fd) } == 0 {
-                    break;
-                }
-            }
-            // SAFETY: our handle.
-            unsafe { FindClose(h) };
+            let Some(pattern) = shellns::fs_path(items, &desktop) else { return out };
+            out.extend(entries_of(&pattern, flags));
         }
     }
     out.sort_by(shellns::compare_items);
+    out
+}
+
+/// The entries of the directory `dir` that `flags` (SHCONTF_*) asks for.
+fn entries_of(dir: &[u16], flags: u32) -> Vec<Item> {
+    let folders = flags & SHCONTF_FOLDERS != 0;
+    let mut out = Vec::new();
+    {
+        let mut pattern = dir.to_vec();
+        if pattern.last() != Some(&u16::from(b'\\')) {
+            pattern.push(u16::from(b'\\'));
+        }
+        pattern.push(u16::from(b'*'));
+        let p = z(&pattern);
+        let mut fd = zeroed_find();
+        // SAFETY: a NUL-terminated pattern and our buffer.
+        let h = unsafe { FindFirstFileW(p.as_ptr(), &mut fd) };
+        if h == usize::MAX {
+            return out;
+        }
+        loop {
+            let name = units(&fd.name);
+            let dots = name == [46] || name == [46, 46];
+            let is_dir = fd.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+            let hidden = fd.attributes & FILE_ATTRIBUTE_HIDDEN != 0;
+            let wanted = if is_dir { folders } else { flags & SHCONTF_NONFOLDERS != 0 };
+            if !dots && wanted && (!hidden || flags & SHCONTF_INCLUDEHIDDEN != 0) {
+                out.push(Item::Fs { attributes: fd.attributes, name: name.to_vec() });
+            }
+            // SAFETY: our handle and buffer.
+            if unsafe { FindNextFileW(h, &mut fd) } == 0 {
+                break;
+            }
+        }
+        // SAFETY: our handle.
+        unsafe { FindClose(h) };
+    }
     out
 }
 
@@ -502,11 +591,55 @@ pub fn attributes_of(items: &[Item]) -> u32 {
         | SFGAO_HASPROPSHEET;
     const MOVABLE: u32 =
         SFGAO_CANCOPY | SFGAO_CANMOVE | SFGAO_CANLINK | SFGAO_CANRENAME | SFGAO_CANDELETE;
+    // Each root's own bits, as Windows 11 answers for it.
+    const VIRTUAL: u32 = SFGAO_FOLDER | SFGAO_HASPROPSHEET;
     match items.last() {
-        None => FOLDER | SFGAO_HASPROPSHEET,
+        // The desktop is the user's Desktop directory as well.
+        None => {
+            SFGAO_FOLDER
+                | SFGAO_HASSUBFOLDER
+                | SFGAO_FILESYSANCESTOR
+                | SFGAO_FILESYSTEM
+                | SFGAO_STORAGE
+                | SFGAO_STORAGEANCESTOR
+                | SFGAO_HASPROPSHEET
+        }
+        Some(Item::Root(CLSID_MY_COMPUTER)) => {
+            VIRTUAL
+                | SFGAO_HASSUBFOLDER
+                | SFGAO_FILESYSANCESTOR
+                | SFGAO_DROPTARGET
+                | SFGAO_CANLINK
+                | SFGAO_CANRENAME
+                | SFGAO_CANDELETE
+        }
+        // The Recycle Bin has no HASSUBFOLDER even when it holds items,
+        // and nothing in it is in the file system's own tree.
+        Some(Item::Root(CLSID_RECYCLE_BIN)) => {
+            VIRTUAL | SFGAO_DROPTARGET | SFGAO_CANLINK | SFGAO_CANRENAME
+        }
+        Some(Item::Root(CLSID_LINUX)) => {
+            VIRTUAL
+                | SFGAO_HASSUBFOLDER
+                | SFGAO_STORAGE
+                | SFGAO_STORAGEANCESTOR
+                | SFGAO_CANCOPY
+                | SFGAO_CANLINK
+        }
         Some(Item::Root(_)) => FOLDER | SFGAO_HASPROPSHEET,
         Some(Item::Drive(_)) => FS_FOLDER | SFGAO_CANLINK,
         Some(Item::Distro(_)) => FS_FOLDER,
+        // A deleted item can be moved out of the bin or deleted for
+        // good, and nothing else.
+        Some(Item::Recycled { attributes, .. }) => {
+            let mut a = SFGAO_FILESYSTEM | SFGAO_HASPROPSHEET | SFGAO_CANMOVE | SFGAO_CANDELETE;
+            if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                a |= SFGAO_FOLDER | SFGAO_FILESYSANCESTOR | SFGAO_STORAGE | SFGAO_STORAGEANCESTOR;
+            } else {
+                a |= SFGAO_STREAM;
+            }
+            a
+        }
         Some(Item::Fs { attributes, name }) => {
             let mut a = if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
                 FS_FOLDER | MOVABLE
@@ -541,25 +674,36 @@ pub fn name_of(items: &[Item], sigdn: u32) -> Option<Vec<u16>> {
             shellns::display_name(item, &label)
         }
     };
+    let editing = || match last {
+        None => "Desktop".encode_utf16().collect(),
+        Some(item) => {
+            let label = if let Item::Drive(l) = item { drive_label(*l) } else { Vec::new() };
+            shellns::editing_name(item, &label)
+        }
+    };
+    let desktop = desktop_dir();
     let absolute = || {
-        if items.is_empty() { desktop_dir() } else { shellns::parsing_name(items) }
+        if items.is_empty() { desktop.clone() } else { shellns::parsing_name(items, &desktop) }
     };
     match sigdn {
-        SIGDN_NORMALDISPLAY
-        | SIGDN_PARENTRELATIVEEDITING
+        SIGDN_NORMALDISPLAY => Some(display()),
+        SIGDN_PARENTRELATIVEEDITING
         | SIGDN_PARENTRELATIVEFORADDRESSBAR
         | SIGDN_PARENTRELATIVE
-        | SIGDN_PARENTRELATIVEFORUI => Some(display()),
-        SIGDN_PARENTRELATIVEPARSING => {
-            Some(last.map_or_else(desktop_dir, shellns::relative_parsing_name))
-        }
+        | SIGDN_PARENTRELATIVEFORUI => Some(editing()),
+        // The desktop's own name in its (absent) parent is "Desktop".
+        SIGDN_PARENTRELATIVEPARSING => Some(
+            last.map_or_else(|| "Desktop".encode_utf16().collect(), shellns::relative_parsing_name),
+        ),
         SIGDN_DESKTOPABSOLUTEPARSING => Some(absolute()),
-        SIGDN_DESKTOPABSOLUTEEDITING => Some(shellns::fs_path(items).unwrap_or_else(display)),
+        SIGDN_DESKTOPABSOLUTEEDITING => {
+            Some(shellns::fs_path(items, &desktop).unwrap_or_else(display))
+        }
         SIGDN_FILESYSPATH => {
             if items.is_empty() {
-                Some(desktop_dir())
+                Some(desktop.clone())
             } else {
-                shellns::fs_path(items)
+                shellns::fs_path(items, &desktop)
             }
         }
         _ => {
@@ -587,14 +731,14 @@ fn sigdn_of(flags: u32) -> u32 {
 /// The parts every object here has: its interface pointers (`N` vtables,
 /// the first the identity), a reference count.
 #[repr(C)]
-struct Head<const N: usize> {
-    vtables: [*const (); N],
-    refs: AtomicU32,
+pub(crate) struct Head<const N: usize> {
+    pub(crate) vtables: [*const (); N],
+    pub(crate) refs: AtomicU32,
 }
 
 /// `T` on the process heap with one reference (it starts with its
 /// interface pointers).
-fn boxed<T>(value: T) -> *mut T {
+pub(crate) fn boxed<T>(value: T) -> *mut T {
     // SAFETY: plain call.
     let p = unsafe { HeapAlloc(GetProcessHeap(), 0, core::mem::size_of::<T>()) }.cast::<T>();
     if !p.is_null() {
@@ -604,7 +748,7 @@ fn boxed<T>(value: T) -> *mut T {
     p
 }
 
-fn free<T>(p: *mut T) {
+pub(crate) fn free<T>(p: *mut T) {
     // SAFETY: an object `boxed` made, no longer referenced.
     unsafe {
         core::ptr::drop_in_place(p);
@@ -614,14 +758,19 @@ fn free<T>(p: *mut T) {
 
 /// The object an interface pointer belongs to (its vtable `slot`
 /// pointers into the object).
-fn this<'a, T>(p: *mut c_void, slot: usize) -> &'a mut T {
+pub(crate) fn this<'a, T>(p: *mut c_void, slot: usize) -> &'a mut T {
     // SAFETY: COM calls a method with the interface pointer we gave out,
     // `slot` pointers into a live T.
     unsafe { &mut *(p.cast::<*const ()>().sub(slot).cast::<T>()) }
 }
 
 /// Hands out interface `slot` of object `base` (one more reference).
-fn give(base: *mut c_void, refs: &AtomicU32, slot: usize, out: *mut *mut c_void) -> HResult {
+pub(crate) fn give(
+    base: *mut c_void,
+    refs: &AtomicU32,
+    slot: usize,
+    out: *mut *mut c_void,
+) -> HResult {
     refs.fetch_add(1, Ordering::Relaxed);
     // SAFETY: an interface slot at the object's start.
     put(out, unsafe { base.cast::<*const ()>().add(slot) }.cast());
@@ -629,7 +778,7 @@ fn give(base: *mut c_void, refs: &AtomicU32, slot: usize, out: *mut *mut c_void)
 }
 
 /// QueryInterface of an object whose interfaces are `table` (IID, slot).
-fn query(
+pub(crate) fn query(
     base: *mut c_void,
     refs: &AtomicU32,
     table: &[(Guid, usize)],
@@ -751,7 +900,7 @@ extern "system" fn folder_parse(
     let full: Vec<u16> = if me.items.is_empty() {
         name.to_vec()
     } else {
-        let mut f = shellns::parsing_name(&me.items);
+        let mut f = shellns::parsing_name(&me.items, &desktop_dir());
         if f.last() != Some(&u16::from(b'\\')) {
             f.push(u16::from(b'\\'));
         }
@@ -760,7 +909,12 @@ extern "system" fn folder_parse(
     };
     let items = match resolve(&full) {
         Ok(i) => i,
-        Err(e) => return e,
+        // A name of no root's: below the desktop it is one of the user's
+        // own Desktop files, as it is on Windows.
+        Err(e) => match me.items.is_empty().then(|| resolve_desktop_child(name)) {
+            Some(Ok(i)) => i,
+            _ => return e,
+        },
     };
     if items.len() < me.items.len() || items[..me.items.len()] != me.items[..] {
         return E_INVALIDARG;
@@ -892,18 +1046,24 @@ extern "system" fn folder_attributes(
     S_OK
 }
 
+/// IShellFolder::GetUIObjectOf(hwnd, count, lists, riid, reserved, *out):
+/// the context menu or the data object of the children named
+/// (`ctxmenu.rs`).
 extern "system" fn folder_ui(
-    _p: *mut c_void,
+    p: *mut c_void,
     _hwnd: usize,
-    _count: u32,
-    _lists: *const *const u8,
+    count: u32,
+    lists: *const *const u8,
     riid: *const Guid,
     _reserved: *mut u32,
     out: *mut *mut c_void,
 ) -> HResult {
     put(out, core::ptr::null_mut());
-    unsupported(b"shell32.dll!IShellFolder::GetUIObjectOf", data1(&iid(riid)));
-    E_NOTIMPL
+    let me = folder(p, 0);
+    let Some(selection) = super::ctxmenu::selection_of(&me.items, count, lists) else {
+        return E_INVALIDARG;
+    };
+    super::ctxmenu::ui_object(selection, riid, out)
 }
 
 /// STRRET: uType, then the union (pOleStr, uOffset, cStr[260]) at the
@@ -949,7 +1109,9 @@ extern "system" fn folder_set_name(
     put(out, core::ptr::null_mut());
     let me = folder(p, 0);
     let Some(items) = below(me, list) else { return E_INVALIDARG };
-    let (Some(from), Some(Item::Fs { attributes, .. })) = (shellns::fs_path(&items), items.last())
+    let desktop = desktop_dir();
+    let (Some(from), Some(Item::Fs { attributes, .. })) =
+        (shellns::fs_path(&items, &desktop), items.last())
     else {
         return E_INVALIDARG;
     };
@@ -959,7 +1121,7 @@ extern "system" fn folder_set_name(
     if let Some(last) = renamed.last_mut() {
         *last = Item::Fs { attributes, name: new_name.to_vec() };
     }
-    let Some(to) = shellns::fs_path(&renamed) else { return E_INVALIDARG };
+    let Some(to) = shellns::fs_path(&renamed, &desktop) else { return E_INVALIDARG };
     let (f, t) = (z(&from), z(&to));
     // SAFETY: NUL-terminated paths.
     if unsafe { MoveFileW(f.as_ptr(), t.as_ptr()) } == 0 {
@@ -1171,14 +1333,19 @@ struct ShellItem {
     items: Vec<Item>,
 }
 
-const ITEM_IIDS: &[(Guid, usize)] =
-    &[(IID_ISHELLITEM, 0), (IID_IPERSIST, 1), (IID_IPERSISTIDLIST, 1)];
+/// IShellItem2 derives from IShellItem, so one vtable serves both.
+const ITEM_IIDS: &[(Guid, usize)] = &[
+    (IID_ISHELLITEM, 0),
+    (super::props::IID_ISHELLITEM2, 0),
+    (IID_IPERSIST, 1),
+    (IID_IPERSISTIDLIST, 1),
+];
 
 fn new_item(items: Vec<Item>) -> *mut ShellItem {
     boxed(ShellItem {
         head: Head {
             vtables: [
-                (&ITEM_VTABLE as *const VTable<8>).cast(),
+                (&ITEM_VTABLE as *const VTable<21>).cast(),
                 (&PERSIST_IDLIST_VTABLE as *const VTable<6>).cast(),
             ],
             refs: AtomicU32::new(1),
@@ -1237,6 +1404,22 @@ extern "system" fn item_bind(
     put(out, core::ptr::null_mut());
     let me = this::<ShellItem>(p, 0);
     let h = iid(handler);
+    // The UI object, the data object and the property store are an
+    // item's whether or not it is a folder.
+    if h == super::ctxmenu::BHID_SFUIOBJECT || h == super::ctxmenu::BHID_DATAOBJECT {
+        let want = if h == super::ctxmenu::BHID_DATAOBJECT {
+            super::ctxmenu::IID_IDATAOBJECT
+        } else {
+            iid(riid)
+        };
+        if h == super::ctxmenu::BHID_DATAOBJECT && iid(riid) != want {
+            return E_NOINTERFACE;
+        }
+        return super::ctxmenu::ui_object(super::ctxmenu::one(&me.items), riid, out);
+    }
+    if h == super::props::BHID_PROPERTYSTORE {
+        return super::props::store_as(&me.items, riid, out);
+    }
     if !me.items.last().is_none_or(Item::is_folder) {
         return E_INVALIDARG;
     }
@@ -1327,7 +1510,129 @@ extern "system" fn item_compare(
     if o == core::cmp::Ordering::Equal { S_OK } else { S_FALSE }
 }
 
-static ITEM_VTABLE: VTable<8> = VTable([
+// ---- IShellItem2's own methods (the property store) -------------------------
+
+use super::props::{PropVariant, PropertyKey};
+
+/// IShellItem2::GetPropertyStore(flags, riid, *out).
+extern "system" fn item_store(
+    p: *mut c_void,
+    flags: u32,
+    riid: *const Guid,
+    out: *mut *mut c_void,
+) -> HResult {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    super::props::store_with_flags(&this::<ShellItem>(p, 0).items, flags, riid, out)
+}
+/// GetPropertyStoreWithCreateObject: the same store (gala has no
+/// handlers to create).
+extern "system" fn item_store_with_object(
+    p: *mut c_void,
+    flags: u32,
+    _create: *mut c_void,
+    riid: *const Guid,
+    out: *mut *mut c_void,
+) -> HResult {
+    item_store(p, flags, riid, out)
+}
+/// GetPropertyStoreForKeys: the whole store (its values are a copy, so
+/// narrowing it would only hide keys).
+extern "system" fn item_store_for_keys(
+    p: *mut c_void,
+    _keys: *const PropertyKey,
+    _count: u32,
+    flags: u32,
+    riid: *const Guid,
+    out: *mut *mut c_void,
+) -> HResult {
+    item_store(p, flags, riid, out)
+}
+extern "system" fn item_descriptions(
+    _p: *mut c_void,
+    _key_type: *const PropertyKey,
+    riid: *const Guid,
+    out: *mut *mut c_void,
+) -> HResult {
+    put(out, core::ptr::null_mut());
+    unsupported(b"shell32.dll!IShellItem2::GetPropertyDescriptionList", data1(&iid(riid)));
+    E_NOTIMPL
+}
+/// IShellItem2::Update: the item is read afresh on every call, so there
+/// is nothing to refresh.
+extern "system" fn item_update(_p: *mut c_void, _bind: *mut c_void) -> HResult {
+    S_OK
+}
+extern "system" fn item_property(
+    p: *mut c_void,
+    key: *const PropertyKey,
+    out: *mut PropVariant,
+) -> HResult {
+    super::props::item_property(&this::<ShellItem>(p, 0).items, key, out)
+}
+extern "system" fn item_clsid(_p: *mut c_void, key: *const PropertyKey, out: *mut Guid) -> HResult {
+    put(out, [0; 16]);
+    let pid = if key.is_null() {
+        0
+    } else {
+        // SAFETY: the caller's key.
+        unsafe { key.read_unaligned() }.pid
+    };
+    // No property of gala's store is a CLSID, which is what Windows
+    // answers E_INVALIDARG for.
+    unsupported(b"shell32.dll!IShellItem2::GetCLSID", u64::from(pid));
+    E_INVALIDARG
+}
+extern "system" fn item_file_time(
+    p: *mut c_void,
+    key: *const PropertyKey,
+    out: *mut u64,
+) -> HResult {
+    number(p, key, out, |v| v)
+}
+extern "system" fn item_int32(p: *mut c_void, key: *const PropertyKey, out: *mut i32) -> HResult {
+    number(p, key, out, |v| v as i32)
+}
+extern "system" fn item_string(
+    p: *mut c_void,
+    key: *const PropertyKey,
+    out: *mut *mut u16,
+) -> HResult {
+    super::props::item_string(&this::<ShellItem>(p, 0).items, key, out)
+}
+extern "system" fn item_uint32(p: *mut c_void, key: *const PropertyKey, out: *mut u32) -> HResult {
+    number(p, key, out, |v| v as u32)
+}
+extern "system" fn item_uint64(p: *mut c_void, key: *const PropertyKey, out: *mut u64) -> HResult {
+    number(p, key, out, |v| v)
+}
+/// IShellItem2::GetBool: a BOOL, not a VARIANT_BOOL (1 for a folder).
+extern "system" fn item_bool(p: *mut c_void, key: *const PropertyKey, out: *mut i32) -> HResult {
+    number(p, key, out, |v| i32::from(v != 0))
+}
+
+/// One of IShellItem2's number getters: the value as `cast` makes it.
+fn number<T>(
+    p: *mut c_void,
+    key: *const PropertyKey,
+    out: *mut T,
+    cast: impl Fn(u64) -> T,
+) -> HResult {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    put(out, cast(0));
+    match super::props::item_number(&this::<ShellItem>(p, 0).items, key) {
+        Ok(v) => {
+            put(out, cast(v));
+            S_OK
+        }
+        Err(e) => e,
+    }
+}
+
+static ITEM_VTABLE: VTable<21> = VTable([
     item_qi as *const (),
     item_add_ref as *const (),
     item_release as *const (),
@@ -1336,6 +1641,19 @@ static ITEM_VTABLE: VTable<8> = VTable([
     item_name as *const (),
     item_attributes as *const (),
     item_compare as *const (),
+    item_store as *const (),
+    item_store_with_object as *const (),
+    item_store_for_keys as *const (),
+    item_descriptions as *const (),
+    item_update as *const (),
+    item_property as *const (),
+    item_clsid as *const (),
+    item_file_time as *const (),
+    item_int32 as *const (),
+    item_string as *const (),
+    item_uint32 as *const (),
+    item_uint64 as *const (),
+    item_bool as *const (),
 ]);
 
 extern "system" fn pi_qi(p: *mut c_void, riid: *const Guid, out: *mut *mut c_void) -> HResult {
@@ -1612,6 +1930,9 @@ fn known_items(id: &Guid, flags: u32) -> Result<Vec<Item>, HResult> {
     if *id == FOLDERID_COMPUTER {
         return Ok(alloc::vec![Item::Root(CLSID_MY_COMPUTER)]);
     }
+    if *id == FOLDERID_RECYCLE_BIN {
+        return Ok(alloc::vec![Item::Root(CLSID_RECYCLE_BIN)]);
+    }
     let mut path = core::ptr::null_mut();
     let r = super::SHGetKnownFolderPath(id, flags, 0, &mut path);
     if r != S_OK {
@@ -1685,6 +2006,7 @@ pub extern "system" fn SHGetSpecialFolderLocation(
     out: *mut *mut u8,
 ) -> HResult {
     const CSIDL_DESKTOP: i32 = 0;
+    const CSIDL_BITBUCKET: i32 = 0xa;
     const CSIDL_DRIVES: i32 = 0x11;
     if out.is_null() {
         return E_INVALIDARG;
@@ -1692,6 +2014,7 @@ pub extern "system" fn SHGetSpecialFolderLocation(
     put(out, core::ptr::null_mut());
     let items = match csidl & 0xff {
         CSIDL_DESKTOP => Vec::new(),
+        CSIDL_BITBUCKET => alloc::vec![Item::Root(CLSID_RECYCLE_BIN)],
         CSIDL_DRIVES => alloc::vec![Item::Root(CLSID_MY_COMPUTER)],
         c => {
             let mut path = [0u16; super::MAX_PATH];
@@ -1789,368 +2112,6 @@ pub extern "system" fn SHGetPathFromIDListEx(
     i32::from(n == name.len())
 }
 
-// ---- IPropertyStore of an item (SHGetPropertyStoreFromParsingName) ------------
-
-/// A PROPERTYKEY: a property set's GUID and the property's number in it.
-type PropKey = (Guid, u32);
-
-const IID_IPROPERTYSTORE: Guid =
-    shellns::guid(0x886d_8eeb, 0x8cf2, 0x4446, [0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99]);
-
-/// The property sets the store answers from.
-const PSET_STORAGE: Guid =
-    shellns::guid(0xb725_f130, 0x47ef, 0x101a, [0xa5, 0xf1, 0x02, 0x60, 0x8c, 0x9e, 0xeb, 0xac]);
-const PSET_SHELL_DETAILS: Guid =
-    shellns::guid(0x2863_6aa6, 0x953d, 0x11d2, [0xb5, 0xd6, 0x00, 0xc0, 0x4f, 0xd9, 0x18, 0xd0]);
-const PSET_FILE_NAME: Guid =
-    shellns::guid(0x41cf_5ae0, 0xf75a, 0x4806, [0xbd, 0x87, 0x59, 0xc7, 0xd9, 0x24, 0x8e, 0xb9]);
-const PSET_FOLDER_PATH: Guid =
-    shellns::guid(0xe3e0_584c, 0xb788, 0x4a5a, [0xbb, 0x20, 0x7f, 0x5a, 0x44, 0xc9, 0xac, 0xdd]);
-const PSET_SUMMARY: Guid =
-    shellns::guid(0xf29f_85e0, 0x4ff9, 0x1068, [0xab, 0x91, 0x08, 0x00, 0x2b, 0x27, 0xb3, 0xd9]);
-
-/// The properties the store answers.
-const PK_ITEM_TYPE_TEXT: PropKey = (PSET_STORAGE, 4);
-const PK_ITEM_NAME_DISPLAY: PropKey = (PSET_STORAGE, 10);
-const PK_SIZE: PropKey = (PSET_STORAGE, 12);
-const PK_FILE_ATTRIBUTES: PropKey = (PSET_STORAGE, 13);
-const PK_DATE_MODIFIED: PropKey = (PSET_STORAGE, 14);
-const PK_DATE_CREATED: PropKey = (PSET_STORAGE, 15);
-const PK_DATE_ACCESSED: PropKey = (PSET_STORAGE, 16);
-const PK_ITEM_TYPE: PropKey = (PSET_SHELL_DETAILS, 11);
-const PK_FILE_NAME: PropKey = (PSET_FILE_NAME, 100);
-const PK_ITEM_FOLDER_PATH_DISPLAY: PropKey = (PSET_FOLDER_PATH, 6);
-
-/// The properties Windows answers VT_EMPTY for as well, which a program
-/// asking after them has not been refused anything by: they are not
-/// recorded. System.ParsingPath is one of them (the store of a file as
-/// much as of a folder has no value for it) and System.Title is another
-/// (it comes from a handler for the file's format, which is what
-/// GPS_HANDLERPROPERTIESONLY asks for).
-const EMPTY_KEYS: &[PropKey] = &[(PSET_STORAGE, 30), (PSET_SUMMARY, 2)];
-
-/// GETPROPERTYSTOREFLAGS.
-const GPS_HANDLERPROPERTIESONLY: u32 = 0x1;
-const GPS_READWRITE: u32 = 0x2;
-const GPS_TEMPORARY: u32 = 0x4;
-const GPS_EXTRINSICPROPERTIESONLY: u32 = 0x400;
-const GPS_VOLATILEPROPERTIESONLY: u32 = 0x1000;
-const GPS_MASK_VALID: u32 = 0x1fff;
-
-const STG_E_ACCESSDENIED: HResult = 0x8003_0005u32 as i32;
-
-/// What a property the store answers holds, as the variant GetValue
-/// writes for it.
-enum PropValue {
-    /// VT_LPWSTR, a string from the task allocator.
-    Str(Vec<u16>),
-    /// VT_UI4, FILE_ATTRIBUTE_*.
-    Attributes(u32),
-    /// VT_UI8, a file's size in bytes.
-    Size(u64),
-    /// VT_FILETIME, a time as the file system keeps it.
-    Time(u64),
-}
-
-/// The read-only property store of one item.
-#[repr(C)]
-struct PropStore {
-    head: Head<1>,
-    /// The properties it has, in the order GetAt gives them.
-    props: Vec<(PropKey, PropValue)>,
-}
-
-const STORE_IIDS: &[(Guid, usize)] = &[(IID_IPROPERTYSTORE, 0)];
-
-/// One of FindFirstFileW's times (`at`: 0 created, 2 accessed, 4
-/// written), as the 64-bit FILETIME a VT_FILETIME holds.
-fn file_time(times: &[u32; 6], at: usize) -> u64 {
-    u64::from(times[at]) | u64::from(times[at + 1]) << 32
-}
-
-/// The properties of `items`: what the shell answers for a file, a
-/// folder, a drive or a virtual folder. A file's size and times are the
-/// file system's (FindFirstFileW, the same reading SHGetFileInfoW and
-/// the enumerators take), so a program that compares them with its own
-/// find data sees the same numbers.
-fn props_of(items: &[Item]) -> Vec<(PropKey, PropValue)> {
-    let mut props: Vec<(PropKey, PropValue)> = Vec::new();
-    if let Some(name) = name_of(items, SIGDN_NORMALDISPLAY) {
-        props.push((PK_ITEM_NAME_DISPLAY, PropValue::Str(name)));
-    }
-    match items.last() {
-        // The desktop and the roots below it: a folder with no file of
-        // its own, which only its name and its kind are answered for.
-        None | Some(Item::Root(_)) => {
-            props.push((
-                PK_ITEM_TYPE_TEXT,
-                PropValue::Str("System Folder".encode_utf16().collect()),
-            ));
-        }
-        Some(Item::Drive(_)) => {
-            props.push((PK_ITEM_TYPE_TEXT, PropValue::Str(type_name(true, 0, None))));
-            props.push((PK_FILE_NAME, PropValue::Str(shellns::parsing_name(items))));
-        }
-        Some(Item::Distro(name)) => {
-            props.push((
-                PK_ITEM_TYPE_TEXT,
-                PropValue::Str(type_name(false, FILE_ATTRIBUTE_DIRECTORY, None)),
-            ));
-            props.push((PK_FILE_NAME, PropValue::Str(name.clone())));
-        }
-        Some(Item::Fs { attributes, name }) => {
-            let directory = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-            let ext = extension(name);
-            let kind = if directory {
-                Some("Directory".encode_utf16().collect::<Vec<u16>>())
-            } else {
-                ext.filter(|e| !e.is_empty())
-                    .map(|e| core::iter::once(u16::from(b'.')).chain(e.iter().copied()).collect())
-            };
-            if let Some(kind) = kind {
-                props.push((PK_ITEM_TYPE, PropValue::Str(kind)));
-            }
-            props.push((PK_ITEM_TYPE_TEXT, PropValue::Str(type_name(false, *attributes, ext))));
-            props.push((PK_FILE_NAME, PropValue::Str(name.clone())));
-            if let Some(parent) = shellns::fs_path(&items[..items.len() - 1]) {
-                props.push((PK_ITEM_FOLDER_PATH_DISPLAY, PropValue::Str(parent)));
-            }
-            props.push((PK_FILE_ATTRIBUTES, PropValue::Attributes(*attributes)));
-            if let Some(fd) = shellns::fs_path(items).and_then(|p| find_one(&p).ok()) {
-                if !directory {
-                    let size = u64::from(fd.size_high) << 32 | u64::from(fd.size_low);
-                    props.push((PK_SIZE, PropValue::Size(size)));
-                }
-                props.push((PK_DATE_MODIFIED, PropValue::Time(file_time(&fd.times, 4))));
-                props.push((PK_DATE_CREATED, PropValue::Time(file_time(&fd.times, 0))));
-                props.push((PK_DATE_ACCESSED, PropValue::Time(file_time(&fd.times, 2))));
-            }
-        }
-    }
-    props
-}
-
-/// A new store of `items`, as interface `riid`.
-fn store_as(items: &[Item], riid: *const Guid, out: *mut *mut c_void) -> HResult {
-    let s = boxed(PropStore {
-        head: Head {
-            vtables: [(&STORE_VTABLE as *const VTable<8>).cast()],
-            refs: AtomicU32::new(1),
-        },
-        props: props_of(items),
-    });
-    if s.is_null() {
-        return E_OUTOFMEMORY;
-    }
-    // SAFETY: the new object.
-    let me = unsafe { &mut *s };
-    let r = query(
-        s.cast(),
-        &me.head.refs,
-        STORE_IIDS,
-        riid,
-        out,
-        b"shell32.dll!IPropertyStore(QueryInterface)",
-    );
-    store_release(s.cast());
-    r
-}
-
-extern "system" fn store_qi(p: *mut c_void, riid: *const Guid, out: *mut *mut c_void) -> HResult {
-    let me = this::<PropStore>(p, 0);
-    let base = (me as *mut PropStore).cast();
-    query(base, &me.head.refs, STORE_IIDS, riid, out, b"shell32.dll!IPropertyStore(QueryInterface)")
-}
-extern "system" fn store_add_ref(p: *mut c_void) -> u32 {
-    this::<PropStore>(p, 0).head.refs.fetch_add(1, Ordering::Relaxed) + 1
-}
-extern "system" fn store_release(p: *mut c_void) -> u32 {
-    let me = this::<PropStore>(p, 0);
-    let left = me.head.refs.fetch_sub(1, Ordering::AcqRel) - 1;
-    if left == 0 {
-        free(me as *mut PropStore);
-    }
-    left
-}
-
-/// IPropertyStore::GetCount(*count): how many properties the item has
-/// (on Windows the shell's whole list for its kind, here the ones gala
-/// answers).
-extern "system" fn store_get_count(p: *mut c_void, out: *mut u32) -> HResult {
-    if out.is_null() {
-        return E_POINTER;
-    }
-    put(out, this::<PropStore>(p, 0).props.len() as u32);
-    S_OK
-}
-
-/// IPropertyStore::GetAt(index, *key): the key at `index` (E_FAIL past
-/// the last one).
-extern "system" fn store_get_at(p: *mut c_void, index: u32, out: *mut u8) -> HResult {
-    if out.is_null() {
-        return E_POINTER;
-    }
-    match this::<PropStore>(p, 0).props.get(index as usize) {
-        Some(((set, pid), _)) => {
-            // SAFETY: the caller's PROPERTYKEY (16 bytes of FMTID, then
-            // the property's number, neither of them aligned here).
-            unsafe {
-                core::ptr::copy_nonoverlapping(set.as_ptr(), out, 16);
-                out.add(16).cast::<u32>().write_unaligned(*pid);
-            }
-            S_OK
-        }
-        None => E_FAIL,
-    }
-}
-
-/// The key the caller passed (a PROPERTYKEY: 20 bytes, unaligned).
-fn read_key(key: *const u8) -> PropKey {
-    let mut set = [0u8; 16];
-    // SAFETY: the caller's PROPERTYKEY.
-    let pid = unsafe {
-        core::ptr::copy_nonoverlapping(key, set.as_mut_ptr(), 16);
-        key.add(16).cast::<u32>().read_unaligned()
-    };
-    (set, pid)
-}
-
-/// IPropertyStore::GetValue(key, *value): the property's value, or S_OK
-/// with VT_EMPTY for one the item has not got -- which is what Windows
-/// answers for a key nothing names, and what gala answers for a
-/// property it does not keep. A key of the second kind is recorded
-/// (once per key, the set's first word and the property's number as the
-/// detail), so that a program which wanted a property gala has not got
-/// says so in the ledger instead of quietly reading nothing.
-extern "system" fn store_get_value(p: *mut c_void, key: *const u8, pv: *mut u8) -> HResult {
-    if key.is_null() || pv.is_null() {
-        return E_POINTER;
-    }
-    write_variant(pv, VT_EMPTY, 0);
-    let want = read_key(key);
-    let me = this::<PropStore>(p, 0);
-    let Some((_, value)) = me.props.iter().find(|(k, _)| *k == want) else {
-        if !EMPTY_KEYS.contains(&want) {
-            unsupported(
-                b"shell32.dll!IPropertyStore::GetValue(property)",
-                data1(&want.0) << 32 | u64::from(want.1),
-            );
-        }
-        return S_OK;
-    };
-    match value {
-        PropValue::Str(s) => {
-            let text = task_string(s);
-            if text.is_null() {
-                return E_OUTOFMEMORY;
-            }
-            write_variant(pv, VT_LPWSTR, text as u64);
-        }
-        PropValue::Attributes(a) => write_variant(pv, VT_UI4, u64::from(*a)),
-        PropValue::Size(n) => write_variant(pv, VT_UI8, *n),
-        PropValue::Time(t) => write_variant(pv, VT_FILETIME, *t),
-    }
-    S_OK
-}
-
-/// IPropertyStore::SetValue(key, value) and Commit(): the item's own
-/// store is read-only, as on Windows.
-extern "system" fn store_set_value(_p: *mut c_void, _key: *const u8, _pv: *const u8) -> HResult {
-    STG_E_ACCESSDENIED
-}
-extern "system" fn store_commit(_p: *mut c_void) -> HResult {
-    STG_E_ACCESSDENIED
-}
-
-static STORE_VTABLE: VTable<8> = VTable([
-    store_qi as *const (),
-    store_add_ref as *const (),
-    store_release as *const (),
-    store_get_count as *const (),
-    store_get_at as *const (),
-    store_get_value as *const (),
-    store_set_value as *const (),
-    store_commit as *const (),
-]);
-
-/// SHGetPropertyStoreFromParsingName(name, bind context, flags, riid,
-/// *out): the read-only IPropertyStore of the item a desktop-absolute
-/// parsing name names -- a file, a folder, a drive (with or without its
-/// trailing separator) or the desktop itself for the empty name -- and
-/// the bind context makes no difference. The store answers
-/// System.ItemNameDisplay, System.FileName,
-/// System.ItemFolderPathDisplay, System.ItemType (the extension with
-/// its dot, "Directory" for a folder), System.ItemTypeText, System.Size
-/// (a file's only), System.FileAttributes and the three times, of which
-/// System.DateModified is FindFirstFileW's ftLastWriteTime to the tick.
-/// GetCount and GetAt walk those, E_FAIL past the last; a property the
-/// item has not got is S_OK with VT_EMPTY; SetValue and Commit are
-/// STG_E_ACCESSDENIED. A name that is not there is
-/// HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) and a name that is no
-/// parsing name is E_INVALIDARG, with *out NULL either way.
-/// GPS_HANDLERPROPERTIESONLY and GPS_READWRITE want a property
-/// handler's store, which is the file format's business and nothing gala
-/// has (E_FAIL for a file, E_NOINTERFACE for a folder, as on Windows),
-/// and GPS_EXTRINSICPROPERTIESONLY wants the shell's extrinsic one
-/// (E_FAIL for both).
-///
-/// Limits, each recorded rather than worked around (ARCHITECTURE "The
-/// file explorer", ROADMAP EX): GPS_TEMPORARY and
-/// GPS_VOLATILEPROPERTIESONLY (and so GPS_MASK_VALID, which holds the
-/// first) ask for an empty store of their own, writable in the one case
-/// and not in the other, which gala has not got and answers E_NOTIMPL
-/// for; System.ItemTypeText is `fileinfo::type_name`, not the registry's
-/// description of the extension; a relative name is no parsing name
-/// here, where Windows reads one against the desktop folder, and a DOS
-/// device name is E_INVALIDARG rather than
-/// HRESULT_FROM_WIN32(ERROR_BAD_PATHNAME); the call does not want an
-/// initialized apartment, where Windows answers CO_E_NOTINITIALIZED
-/// without one; and a riid of IPropertyStoreCapabilities, which Windows
-/// answers, is E_NOINTERFACE and a row of its own. The first call is
-/// recorded with its flags, so that a program which stops after it
-/// leaves behind what it asked for.
-#[unsafe(no_mangle)]
-pub extern "system" fn SHGetPropertyStoreFromParsingName(
-    name: *const u16,
-    _bc: *mut c_void,
-    flags: u32,
-    riid: *const Guid,
-    out: *mut *mut c_void,
-) -> HResult {
-    // (Windows faults on a NULL out parameter; gala says no instead,
-    // which no caller can tell from a fault it survived.)
-    if out.is_null() {
-        return E_POINTER;
-    }
-    put(out, core::ptr::null_mut());
-    if name.is_null() {
-        return E_INVALIDARG;
-    }
-    reached(b"shell32.dll!SHGetPropertyStoreFromParsingName(flags)", u64::from(flags));
-    if flags & !GPS_MASK_VALID != 0 {
-        return E_INVALIDARG;
-    }
-    let items = match resolve(wstr(name)) {
-        Ok(items) => items,
-        Err(e) => return e,
-    };
-    if flags & (GPS_HANDLERPROPERTIESONLY | GPS_READWRITE) != 0 {
-        let folder = items.last().is_none_or(Item::is_folder);
-        return if folder { E_NOINTERFACE } else { E_FAIL };
-    }
-    if flags & GPS_EXTRINSICPROPERTIESONLY != 0 {
-        return E_FAIL;
-    }
-    if flags & (GPS_TEMPORARY | GPS_VOLATILEPROPERTIESONLY) != 0 {
-        unsupported(
-            b"shell32.dll!SHGetPropertyStoreFromParsingName(store of its own)",
-            u64::from(flags),
-        );
-        return E_NOTIMPL;
-    }
-    store_as(&items, riid, out)
-}
-
 /// ILCreateFromPathW(path): the list of an existing path (NULL otherwise).
 pub fn list_from_path(path: &[u16]) -> *mut u8 {
     match resolve(path) {
@@ -2162,6 +2123,7 @@ pub fn list_from_path(path: &[u16]) -> *mut u8 {
 /// The list of `path` without looking at the file system (its last item
 /// a file); NULL for a path outside the namespace.
 pub fn simple_list(path: &[u16]) -> *mut u8 {
+    // A desktop-relative list is never made without looking.
     let Some(mut items) = shellns::parse(path) else { return core::ptr::null_mut() };
     if let Some(Item::Fs { attributes, .. }) = items.last_mut() {
         *attributes = 0;

@@ -31,6 +31,7 @@ type Loader = {
     log: (text: string) => void;
     onLive?: (ms: number) => void;
     onTrap?: (why: string) => void;
+    onFrame?: () => void;
   }): { gala: { whenBlock(): Promise<void> }; press(code: string): Promise<void>; dump(): Promise<boolean> };
 };
 
@@ -56,7 +57,7 @@ const status = $("status");
 const screenWrap = $("screen-wrap");
 const canvas = $<HTMLCanvasElement>("screen");
 const bar = $("bar");
-const keyHint = $("keyhint");
+const center = $("center");
 const logToggle = $<HTMLButtonElement>("logtoggle");
 const logPane = $("log");
 const dumpButton = $<HTMLButtonElement>("dump");
@@ -137,6 +138,22 @@ async function isolate(): Promise<true | false | string> {
   return false;
 }
 
+// The desktop's size: the window's, as a monitor of that size would make
+// it (the kernel's `presenter_size=`), never under 1024x640 (a small
+// window gets the same shape, larger, scaled down to fit) nor over the
+// kernel's largest frame side. The canvas keeps that shape when the
+// window changes later (styles.css's --shape): gala's desktop is not
+// resized while it runs.
+const MIN_W = 1024;
+const MIN_H = 640;
+const MAX_SIDE = 4096;
+function desktopSize(): [number, number] {
+  const w = Math.max(1, Math.round(innerWidth));
+  const h = Math.max(1, Math.round(innerHeight));
+  const scale = Math.min(Math.max(1, MIN_W / w, MIN_H / h), MAX_SIDE / Math.max(w, h));
+  return [Math.min(MAX_SIDE, Math.round(w * scale)), Math.min(MAX_SIDE, Math.round(h * scale))];
+}
+
 function megabytes(bytes: number) {
   return `${(bytes / 1e6).toFixed(1)} MB`;
 }
@@ -182,16 +199,29 @@ async function start() {
     );
     progress.hidden = true;
     status.textContent = m.booting;
+    const [w, h] = desktopSize();
+    canvas.width = w;
+    canvas.height = h;
+    // The shape is the frame's (page.mjs sizes the canvas to it): a
+    // kernel that does not take presenter_size= draws its own size.
+    const shape = () => canvas.style.setProperty("--shape", String(canvas.width / canvas.height));
+    shape();
     screenWrap.hidden = false;
     bar.hidden = false;
     const downloaded = performance.now();
+    log(`web: page: the desktop is ${w}x${h} (a window of ${innerWidth}x${innerHeight})\n`);
     const page = loader.mount({
       canvas,
       bytes,
       bundle,
+      cmdline: `presenter=test presenter_size=${w}x${h}`,
       log,
+      onFrame: shape,
       onLive: () => {
         status.textContent = fill(m.live, { ms: `${((performance.now() - downloaded) / 1000).toFixed(1)} s` });
+        // Said, then out of the desktop's way (still the status line's
+        // text, for a screen reader and the checks).
+        center.classList.add("done");
       },
       onTrap: (why) => {
         status.textContent = fill(m.failed, { why });
@@ -217,15 +247,9 @@ async function start() {
 }
 
 // The keyboard goes to gala only while the canvas has the focus; the
-// hint says which, so a visitor is never left wondering where keys go.
-canvas.addEventListener("focus", () => {
-  keyHint.textContent = texts.keyboard.focused;
-  screenWrap.classList.add("has-keys");
-});
-canvas.addEventListener("blur", () => {
-  keyHint.textContent = texts.keyboard.blurred;
-  screenWrap.classList.remove("has-keys");
-});
+// desktop's outline says when it has.
+canvas.addEventListener("focus", () => screenWrap.classList.add("has-keys"));
+canvas.addEventListener("blur", () => screenWrap.classList.remove("has-keys"));
 
 logToggle.addEventListener("click", () => {
   const open = logPane.hidden;

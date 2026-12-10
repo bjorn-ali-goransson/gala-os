@@ -21,6 +21,9 @@
 //! gala list [<text>]
 //! gala upgrade [<id>|--all] [--version v] [--source dir]
 //! gala uninstall <id>|--product-code <key>
+//! gala gaps                          the gap reports this machine has kept
+//! gala gaps show <id> [--json]       one of them (--json: the file as it is)
+//! gala gaps rm <id>|--all            remove a report
 //! gala linux-install <name> <url>    fetch a Linux distribution and import it (the start menu's)
 //! gala setup <disk> --erase [--from <release.tar>]   install gala onto a disk (module `setup`)
 //! gala help
@@ -56,6 +59,7 @@ extern crate alloc;
 use gala_heap as _;
 
 mod fetch;
+mod gaps;
 mod linux;
 mod pkg;
 mod setup;
@@ -147,6 +151,12 @@ const USAGE: &str = "usage: gala <command> [arguments]
                                 list or install newer versions
   uninstall <id>                remove a package (its files, commands, record;
                                 or run its uninstaller silently)
+  gaps                          the gap reports this machine has kept: what a
+                                program asked for that gala has not, kept when
+                                a program hits a gap or does not end well
+  gaps show <id> [--json]       one report (--json: the file as it is, which is
+                                what a sender would post; nothing is sent yet)
+  gaps rm <id>|--all            remove a report
   linux-install <name> <url>    fetch a Linux distribution's rootfs and import it
   setup <disk> --erase [--from <release.tar>]
                                 install gala onto a disk (everything on it is lost)
@@ -1408,6 +1418,8 @@ fn run() -> u32 {
         0
     } else if PACKAGE_COMMANDS.iter().any(|w| a.is(1, w)) {
         pkg::run(&a)
+    } else if a.is(1, "gaps") {
+        gaps::run(&a)
     } else if a.is(1, "linux-install") {
         if a.count != 4 {
             return fail(EXIT_USAGE, &["gala linux-install <name> <url>"]);

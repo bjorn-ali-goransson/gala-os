@@ -5,8 +5,7 @@
 //! program and a drive. Without SHGFI_USEFILEATTRIBUTES the file's
 //! attributes are read (GetFileAttributesW). Type names are "File
 //! folder", "Application" for .exe, "<EXT> File" otherwise (no registry
-//! of file types yet): `type_name`, which the property store of the
-//! namespace's items answers System.ItemTypeText from as well.
+//! of file types yet).
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -31,40 +30,6 @@ const SHGFI_OPENICON: u32 = 0x2;
 const SHGFI_USEFILEATTRIBUTES: u32 = 0x10;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const INVALID_FILE_ATTRIBUTES: u32 = 0xffff_ffff;
-
-/// The extension of `name` without its dot (None for a name with no
-/// dot in it).
-pub(crate) fn extension(name: &[u16]) -> Option<&[u16]> {
-    name.iter().rposition(|&c| c == u16::from(b'.')).map(|i| &name[i + 1..])
-}
-
-/// Whether `ext` is a program's extension.
-pub(crate) fn is_program(ext: Option<&[u16]>) -> bool {
-    let lower = |c: u16| if (0x41..=0x5a).contains(&c) { c + 32 } else { c };
-    ext.is_some_and(|e| e.len() == 3 && e.iter().map(|&c| lower(c)).eq("exe".encode_utf16()))
-}
-
-/// The kind of thing an item is, as the shell says it (SHGFI_TYPENAME,
-/// System.ItemTypeText): a drive's "Local Disk", a directory's "File
-/// folder", "Application" for a program, "<EXT> File" for anything else
-/// with an extension and "File" without one. Windows reads the
-/// registry's description of the extension here -- "Text Document"
-/// where gala says "TXT File" -- which gala has no registry of file
-/// types for yet (ROADMAP EX).
-pub(crate) fn type_name(is_drive: bool, attributes: u32, ext: Option<&[u16]>) -> Vec<u16> {
-    let upper = |c: u16| if (0x61..=0x7a).contains(&c) { c - 32 } else { c };
-    if is_drive {
-        "Local Disk".encode_utf16().collect()
-    } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-        "File folder".encode_utf16().collect()
-    } else if is_program(ext) {
-        "Application".encode_utf16().collect()
-    } else if let Some(e) = ext.filter(|e| !e.is_empty()) {
-        e.iter().map(|&c| upper(c)).chain(" File".encode_utf16()).collect()
-    } else {
-        "File".encode_utf16().collect()
-    }
-}
 
 /// The images, in their order in the system image lists.
 const DOCUMENT: i32 = 0;
@@ -198,6 +163,47 @@ fn name_part(path: &[u16]) -> &[u16] {
     &path[start.map_or(0, |i| i + 1)..]
 }
 
+/// What Explorer calls the kind of an item ("Local Disk", "File
+/// folder", "Application", "TXT File"): SHGetFileInfoW's SHGFI_TYPENAME
+/// and the property store's System.ItemTypeText.
+pub(crate) fn type_name(path: &[u16], folder: bool) -> Vec<u16> {
+    let name = name_part(path);
+    let ext = extension_of(name);
+    let lower = |c: u16| if (0x41..=0x5a).contains(&c) { c + 32 } else { c };
+    let upper = |c: u16| if (0x61..=0x7a).contains(&c) { c - 32 } else { c };
+    if path.len() <= 3 && path.get(1) == Some(&u16::from(b':')) {
+        return "Local Disk".encode_utf16().collect();
+    }
+    if folder {
+        return "File folder".encode_utf16().collect();
+    }
+    if ext.is_some_and(|e| e.len() == 3 && e.iter().map(|&c| lower(c)).eq("exe".encode_utf16())) {
+        return "Application".encode_utf16().collect();
+    }
+    match ext.filter(|e| !e.is_empty()) {
+        Some(e) => e.iter().map(|&c| upper(c)).chain(" File".encode_utf16()).collect(),
+        None => "File".encode_utf16().collect(),
+    }
+}
+
+/// The property store's System.ItemType: the extension with its dot for
+/// a file, "Directory" for a folder, as Windows' store answers.
+pub(crate) fn item_type(path: &[u16], folder: bool) -> Vec<u16> {
+    if folder {
+        return "Directory".encode_utf16().collect();
+    }
+    let name = name_part(path);
+    match name.iter().rposition(|&c| c == u16::from(b'.')) {
+        Some(i) if i > 0 => name[i..].to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// A name's extension, without its dot.
+fn extension_of(name: &[u16]) -> Option<&[u16]> {
+    name.iter().rposition(|&c| c == u16::from(b'.')).map(|i| &name[i + 1..])
+}
+
 fn copy(out: &mut [u16], s: impl Iterator<Item = u16>) {
     let mut n = 0;
     for c in s.take(out.len() - 1) {
@@ -235,8 +241,10 @@ pub extern "system" fn SHGetFileInfoW(
         a
     };
     let name = name_part(path);
-    let ext = extension(name);
-    let is_exe = is_program(ext);
+    let ext = extension_of(name);
+    let lower = |c: u16| if (0x41..=0x5a).contains(&c) { c + 32 } else { c };
+    let is_exe =
+        ext.is_some_and(|e| e.len() == 3 && e.iter().map(|&c| lower(c)).eq("exe".encode_utf16()));
     let is_drive = path.len() <= 3 && path.get(1) == Some(&u16::from(b':'));
     let index = if is_drive {
         DRIVE
@@ -274,7 +282,8 @@ pub extern "system" fn SHGetFileInfoW(
             copy(&mut fi.display_name, name.iter().copied());
         }
         if flags & SHGFI_TYPENAME != 0 {
-            copy(&mut fi.type_name, type_name(is_drive, attributes, ext).into_iter());
+            let folder = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+            copy(&mut fi.type_name, type_name(path, folder).into_iter());
         }
     }
     if flags & SHGFI_SYSICONINDEX != 0 { list } else { 1 }
