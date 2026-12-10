@@ -384,6 +384,8 @@ export const ar: Record<string, string> = {
     "وضع المستخدم",
   "156 x64 test programs and 40 Linux ones pass as ARM64 builds":
     "156 برنامج اختبار x64 و40 برنامجًا لـ Linux تنجح كبُنى ARM64",
+  "72 x64 test programs and 41 32-bit x86 ones run on ARM64, translated by the kernel's JIT, chained block to block and kept right when code changes, with its interpreter for the rest":
+    "72 برنامج اختبار x64 و41 برنامجًا لـ x86 بـ 32 بت تعمل على ARM64، يترجمها JIT النواة كتلةً بكتلة وتبقى صحيحة حين تتغيّر الشيفرة، ومفسّرها لما تبقّى",
   "x64 programs on ARM":
     "برامج x64 على ARM",
   "binary translation":

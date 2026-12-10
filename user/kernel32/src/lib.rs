@@ -43,6 +43,8 @@ mod appmodel;
 mod atom;
 mod buf;
 mod calendar;
+// The code page tables the converters and GetStringTypeW work from.
+mod codepages;
 mod console;
 // CONTEXT buffers and the XState functions (the architecture's layout).
 mod context;

@@ -249,6 +249,8 @@ jobs:
         run: cargo xtask export-tests && git diff --exit-code user/bin
       - name: Generated vtable tracing matches its sources
         run: cargo xtask gen-trace && git diff --exit-code user/d2d1 user/d3d10_1 user/xmllite
+      - name: Generated code page tables match their measurement
+        run: python3 -I tools/nls_codepages.py > user/kernel32/src/codepages/tables.rs && git diff --exit-code user/kernel32/src/codepages
 
   # The Linux roots' Ubuntu packages, fetched once for all boot shards
   # (`cargo xtask fetch-debs`) and kept in one cache they restore: six
