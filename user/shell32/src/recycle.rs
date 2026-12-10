@@ -47,7 +47,6 @@ unsafe extern "system" {
     fn GetFileAttributesW(path: *const u16) -> u32;
     fn GetSystemTimeAsFileTime(out: *mut u64);
     fn GetLastError() -> u32;
-    fn OpenProcessToken(process: usize, access: u32, token: *mut usize) -> i32;
     fn GetCurrentProcess() -> usize;
     fn LocalFree(p: *mut u16) -> *mut u16;
 }
@@ -95,18 +94,26 @@ fn attributes(path: &[u16]) -> u32 {
 pub(crate) fn user_sid() -> Vec<u16> {
     type GetInfo = extern "system" fn(usize, u32, *mut u8, u32, *mut u32) -> i32;
     type ToText = extern "system" fn(*const u8, *mut *mut u16) -> i32;
+    type OpenToken = extern "system" fn(usize, u32, *mut usize) -> i32;
     const TOKEN_QUERY: u32 = 8;
     const TOKEN_USER: u32 = 1;
-    let (Some(info), Some(to_text)) = (
+    // All three are advapi32's, loaded when the store is first named:
+    // a static import of any of them is an entry point shell32 cannot
+    // bind, and the whole DLL then fails to load where advapi32 is not
+    // in the image (STATUS_ENTRYPOINT_NOT_FOUND, taking every program
+    // that loads shell32 with it -- the desktop's own, so the
+    // notification area and the tray tests with them).
+    let (Some(info), Some(to_text), Some(open_token)) = (
         import!("advapi32.dll", "GetTokenInformation", GetInfo),
         import!("advapi32.dll", "ConvertSidToStringSidW", ToText),
+        import!("advapi32.dll", "OpenProcessToken", OpenToken),
     ) else {
         unsupported(b"shell32.dll!recycle(advapi32)", 0);
         return Vec::new();
     };
     let mut token = 0usize;
     // SAFETY: plain calls with our out pointer.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+    if unsafe { open_token(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         unsupported(b"shell32.dll!recycle(token)", u64::from(last_error()));
         return Vec::new();
     }
