@@ -3890,9 +3890,10 @@ const BOOT_TEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// 133 s of run time under TCG, 2.5 s on the host) and its window
 /// (`lx_gimp`: GTK, its UI's data and icons, its plug-ins; about 180 s
 /// before its screen check). They
-/// get this much instead of BOOT_TEST_TIMEOUT, an ARM64 twin with its
-/// x64 scenario (whose work it does on the slower machine: arm_taskmgr
-/// printed its marker at 141 s, after 120 s had ended its VM).
+/// get this much instead of BOOT_TEST_TIMEOUT, and an ARM64 twin twice
+/// its scenario's limit (`scenario_timeout`: it does that work on the
+/// slower machine; arm_taskmgr printed its marker at 141 s, after 120 s
+/// had ended its VM, and later took 304 s against 300 s on CI).
 const SLOW_SCENARIOS: &[&str] = &[
     "taskmgr",
     "taskstats",
@@ -3996,16 +3997,19 @@ fn scenario_timeout(name: &str) -> Duration {
     // when 120 s of wall time were up, 2026-11-03).
     let single_thread =
         single_thread_tcg(name) && !is_aarch64_scenario(name) && !Path::new("/dev/kvm").exists();
-    // An x64-on-ARM64 twin does its x64 scenario's work on a slower
-    // machine: the x64 code translated or interpreted on an aarch64
-    // guest that TCG emulates, where the scenario's own limit was set for
-    // an x86-64 guest under KVM. Measured: CI's runners take 1.4-2.3
-    // times this workstation's run time for the same twin
-    // (arm_x64_diff_advapi32_test 118 s against 63 s,
-    // arm_x64_kernel32_sync_test 63.5 s against 27 s), and twins that take
-    // 60-71 s here alone (arm_x64_xmodify_test, arm_x64_interp_commit_test,
-    // arm_x64_diff_hardlink_test) ran past 120 s there.
-    if single_thread || x64_twin_base(name).is_some() { limit * 2 } else { limit }
+    // An ARM64 twin does its x86-64 scenario's work on a slower machine:
+    // an aarch64 guest TCG emulates (the x64 twins also translating or
+    // interpreting the x64 code), where the scenario's own limit holds
+    // for an x86-64 guest that CI runs under KVM. Measured: CI's runners
+    // take 1.25-2.3 times this workstation's run time for the same twin,
+    // with the load of the VMs beside it (arm_lx_gimp 138-149 s here
+    // alone, 172-316 s there against 300 s; arm_x64_diff_advapi32_test
+    // 118 s against 63 s; arm_x64_kernel32_sync_test 63.5 s against 27 s),
+    // and x64 twins that take 60-71 s here alone (arm_x64_xmodify_test,
+    // arm_x64_interp_commit_test, arm_x64_diff_hardlink_test) ran past
+    // 120 s there.
+    let arm64_twin = twin_base(name).is_some() || x64_twin_base(name).is_some();
+    if single_thread || arm64_twin { limit * 2 } else { limit }
 }
 
 type Result<T = ()> = std::result::Result<T, String>;
@@ -28844,7 +28848,7 @@ mod health {
     }
 
     #[test]
-    fn an_arm64_twin_gets_its_x64_scenario_s_run_time() {
+    fn an_arm64_twin_gets_twice_its_x64_scenario_s_run_time() {
         let twins: Vec<&str> =
             ARM64_TWINS.iter().copied().filter(|t| SLOW_SCENARIOS.contains(t)).collect();
         assert!(twins.contains(&"taskmgr"), "{twins:?}");
@@ -28852,8 +28856,8 @@ mod health {
             let twin = format!("arm_{base}");
             assert_eq!(
                 scenario_timeout(&twin),
-                scenario_timeout(base),
-                "{twin} has less run time than {base}"
+                scenario_timeout(base) * 2,
+                "{twin} has not twice {base}'s run time"
             );
         }
     }

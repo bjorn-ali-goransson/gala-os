@@ -941,6 +941,20 @@ took.
   record. Neither is a gap of gala's: the answer is Windows' own
   (NULL, ERROR_MOD_NOT_FOUND), and the line is there because nothing
   else says which module a program wanted.
+  Code pages (kernel32's `codepages.rs`), "other":
+  `kernel32.dll!code page not served` with the code page as detail, for a
+  conversion, GetCPInfo, GetCPInfoExW or IsDBCSLeadByteEx asked about a
+  page gala has no table for (ARCHITECTURE "Code pages"); and
+  `kernel32.dll!WideCharToMultiByte(no best-fit table)` with the character
+  as detail, for a narrowing that wrote the default character where
+  Windows' per-page best-fit table would have found a substitute. Both are
+  capped: the ledger folds rows by name *and* detail, so a program
+  narrowing a whole alphabet the page does not hold would otherwise spend
+  the ledger's entries on one row a character -- the first sixteen reports
+  of each carry their detail and the rest fold into one row with detail 0,
+  which still counts them. IsValidCodePage records nothing: FALSE is
+  Windows' answer too for what is not a page number, and the row belongs
+  to the call that wanted the page.
   Activation contexts (kernel32's `actctx.rs`), "other": every manifest
   CreateActCtxW refuses, `kernel32.dll!CreateActCtxW: <reason>` (`root is
   not asm.v1 <assembly>`, `unknown element in <file>`, `<file> hash is
