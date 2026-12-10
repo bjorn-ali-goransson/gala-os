@@ -359,6 +359,14 @@ const USER_DLLS: &[Dll] = &[
     // Windows.UI.dll: the Windows Runtime class UISettings, the system's
     // colours and UI preferences (uisettings_test; ODT's setup.exe).
     Dll { package: "windows_ui", file: "windows.ui.dll", exported_as: "testwindows.ui.dll" },
+    // windows.storage.dll: the Windows Runtime class
+    // ProtectionPolicyManager, which Windows registers from this DLL and
+    // Word's start-up asks for (combase_test).
+    Dll {
+        package: "windows_storage",
+        file: "windows.storage.dll",
+        exported_as: "testwindows.storage.dll",
+    },
     // msxml6.dll: MSXML 6's DOM, DOMDocument60 (msxml_test).
     Dll { package: "msxml6", file: "msxml6.dll", exported_as: "testmsxml6.dll" },
     // WindowsCodecs.dll: the Windows Imaging Component, its factory,
@@ -487,6 +495,13 @@ const USER_DLLS_X86: &[Dll] = &[
     // Windows.UI.dll (ODT's setup.exe asks UISettings for its window's
     // colours; wow64_uisettings_test).
     Dll { package: "windows_ui", file: "windows.ui.dll", exported_as: "testwindows.ui32.dll" },
+    // windows.storage.dll (ProtectionPolicyManager;
+    // wow64_combase_test).
+    Dll {
+        package: "windows_storage",
+        file: "windows.storage.dll",
+        exported_as: "testwindows.storage32.dll",
+    },
     // rstrtmgr (32-bit installers: Inno Setup's; wow64_rstrtmgr_test).
     Dll { package: "rstrtmgr", file: "rstrtmgr.dll", exported_as: "testrstrtmgr32.dll" },
     // wintrust (ODT's setup.exe delay-loads it; wow64_wintrust_test).
@@ -3561,6 +3576,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("combase_test", "oleaut32.dll", "Windows/System32"),
     ("combase_test", "combase.dll", "Windows/System32"),
     ("combase_test", "appxdeploymentclient.dll", "Windows/System32"),
+    ("combase_test", "windows.storage.dll", "Windows/System32"),
     ("wow64_combase_test", "wow64.dll", "Windows/System32"),
     ("wow64_combase_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_combase_test", "x86/kernel32.dll", "Windows/SysWOW64"),
@@ -3569,6 +3585,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_combase_test", "x86/oleaut32.dll", "Windows/SysWOW64"),
     ("wow64_combase_test", "x86/combase.dll", "Windows/SysWOW64"),
     ("wow64_combase_test", "x86/appxdeploymentclient.dll", "Windows/SysWOW64"),
+    ("wow64_combase_test", "x86/windows.storage.dll", "Windows/SysWOW64"),
 ];
 /// Go programs in `user/<name>/`, built for windows/amd64 with this Go
 /// toolchain (when `go` is installed; otherwise the checked-in binary in
