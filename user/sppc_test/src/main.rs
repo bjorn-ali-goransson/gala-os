@@ -230,6 +230,7 @@ unsafe extern "system" {
     fn SLRegisterPlugin(h: Handle, plugin: *const u8, out: *mut u8) -> i32;
     fn SLUnregisterPlugin(h: Handle, plugin: *const u8) -> i32;
     fn SLSetAuthenticationData(h: Handle, cb: u32, data: *const u8) -> i32;
+    fn SLGetAuthenticationResult(h: Handle, size: *mut u32, data: *mut *mut u8) -> i32;
     fn SLConsumeRight(
         h: Handle,
         app: *const Guid,
@@ -277,6 +278,8 @@ const SL_E_PKEY_NOT_INSTALLED: i32 = 0xc004_f014u32 as i32;
 const SL_E_PRODUCT_SKU_NOT_INSTALLED: i32 = 0xc004_f015u32 as i32;
 /// SL_E_APPLICATION_POLICIES_MISSING.
 const SL_E_APPLICATION_POLICIES_MISSING: i32 = 0xc004_f072u32 as i32;
+/// The challenge an SLAPI call would have set is not set (slpublic.h).
+const SL_E_AUTHN_CHALLENGE_NOT_SET: i32 = 0xc004_f079u32 as i32;
 /// SL_E_APPLICATION_POLICIES_NOT_LOADED.
 const SL_E_APPLICATION_POLICIES_NOT_LOADED: i32 = 0xc004_f073u32 as i32;
 /// SL_E_LUA_ACCESSDENIED (slerror.h): the caller is not elevated.
@@ -871,6 +874,35 @@ fn run() -> Result<(), u32> {
     // SAFETY: our buffer; a NULL handle, which is looked at first of all.
     let hr = unsafe { SLSetAuthenticationData(0, 1025, data) };
     c.code(b"authentication data on a NULL handle", hr, E_INVALIDARG)?;
+    // The result of that authentication, which slpublic.h does declare:
+    // the out parameters are looked at before the handle, and on a
+    // machine where nothing has deposited a challenge the answer is
+    // that the challenge is not set, with neither out parameter
+    // written -- the sentinels below survive the call.
+    let mut size = 0xdead_beefu32;
+    let mut got = 0xcafe_f00du64 as *mut u8;
+    // SAFETY: our handle and two out parameters of our own.
+    let hr = unsafe { SLGetAuthenticationResult(h, &mut size, &mut got) };
+    c.code(b"the authentication result nothing set", hr, SL_E_AUTHN_CHALLENGE_NOT_SET)?;
+    c.ok(size == 0xdead_beef, u64::from(size))?;
+    c.ok(got as u64 == 0xcafe_f00d, got as u64)?;
+    // SAFETY: our handle; one out parameter missing, then the other.
+    let hr = unsafe { SLGetAuthenticationResult(h, &mut size, null_mut()) };
+    c.code(b"an authentication result with no buffer out", hr, E_INVALIDARG)?;
+    // SAFETY: our handle; the size out missing.
+    let hr = unsafe { SLGetAuthenticationResult(h, null_mut(), &mut got) };
+    c.code(b"an authentication result with no size out", hr, E_INVALIDARG)?;
+    // SAFETY: a NULL handle with both out parameters of our own.
+    let hr = unsafe { SLGetAuthenticationResult(0, &mut size, &mut got) };
+    c.code(b"an authentication result on a NULL handle", hr, E_INVALIDARG)?;
+    // SAFETY: not a handle, with no out parameters: they are looked at
+    // first, so this is not the context mismatch the handle would earn.
+    let hr = unsafe { SLGetAuthenticationResult(STALE, null_mut(), null_mut()) };
+    c.code(b"no out parameters on what is not a handle", hr, E_INVALIDARG)?;
+    // SAFETY: not a handle, with both out parameters of our own.
+    let hr = unsafe { SLGetAuthenticationResult(STALE, &mut size, &mut got) };
+    c.code(b"an authentication result on what is not a handle", hr, RPC_NT_SS_CONTEXT_MISMATCH)?;
+
     // SAFETY: not a handle; our buffer and a length it reads.
     let hr = unsafe { SLSetAuthenticationData(STALE, 64, data) };
     c.code(b"authentication data on what is not a handle", hr, RPC_NT_SS_CONTEXT_MISMATCH)?;

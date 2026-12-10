@@ -15536,12 +15536,28 @@ stations and desktops a program creates are refused until stage 3).
   caller's context without a probe. 1024 bytes are read and 1025 are
   not. Windows reads a blob of that size and its service refuses
   filler with ERROR_INVALID_DATA; gala has no such service and takes
-  it, because there is no SLGetAuthenticationData and no other call
-  reads the data back (measured: the name does not resolve), so a blob
-  gala accepts and keeps nothing of leaves no state a caller can
-  observe to be wrong, where a refusal would be gala inventing a
-  verdict on bytes it never looked at. That one case is the only
-  answer the two do not share, and `sppc_test` leaves it to either. XrML
+  it, where a refusal would be gala inventing a verdict on bytes it
+  never looked at. That one case is the only answer the two do not
+  share, and `sppc_test` leaves it to either. One call does read that
+  authentication back, and it is not the name this paragraph used to
+  rule out: SLGetAuthenticationData does not resolve on Windows
+  (measured), but SLGetAuthenticationResult does, and slpublic.h
+  declares it -- a handle and two out parameters, the size and the
+  bytes, for the result an earlier SLAPI call set so that a caller can
+  check the integrity of that call's return data. Office's licensing
+  looks it up through Mso30win32client. Measured the same way: either
+  out parameter NULL is E_INVALIDARG before the handle is looked at (a
+  handle that was never opened, with both NULL, is E_INVALIDARG and
+  not the context mismatch it earns with them), a handle that is not
+  one past that is RPC_NT_SS_CONTEXT_MISMATCH, and a handle SLOpen
+  gave, on a machine where nothing has deposited a challenge, is
+  SL_E_AUTHN_CHALLENGE_NOT_SET with neither out parameter written --
+  a sentinel in each survives the call. gala keeps no blob and has no
+  service to verify one with, so the challenge is not set here by
+  construction and that answer is the true one rather than a stand in
+  for it; the mismatched key and the verification that could not be
+  done, the other two errors slpublic.h names, belong to a deposited
+  challenge and gala reaches neither. XrML
   signatures are not verified, where Windows refuses a license that is
   not signed (`sppc_test` runs its round trip only where its unsigned
   license is taken). A license file's id is a hash of its bytes (what
