@@ -38,6 +38,7 @@ mod bitmap;
 mod dispatch;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod ftable;
+mod handled;
 mod heap;
 mod rtl;
 #[cfg(target_arch = "x86_64")]
@@ -309,6 +310,8 @@ syscall_stubs! {
     NtProtectVirtualMemory = 0x50, fn(
         process: isize, base: *mut usize, size: *mut usize, protect: u32, old: *mut u32
     );
+    // gala's number, unverified.
+    NtFlushInstructionCache = 0x7f2e, fn(process: isize, base: usize, size: usize);
     // Mutants and semaphores. 0x0a and 0x20 are long-stable on x64; the
     // others vary by build: gala's choices (kernel/src/nt/syscalls.rs).
     NtReleaseSemaphore = 0x0a, fn(h: usize, count: i32, previous: *mut i32);
@@ -397,6 +400,12 @@ syscall_stubs! {
     GalaConsoleInputEvents = 0x7f3d, fn(records: *mut u8, max: u32, count: *mut u32, flags: u32);
     GalaWindowSetIcon = 0x7f3e, fn(id: u32, pixels: *const u32, size: usize);
     GalaConsoleMode = 0x7f3f, fn(mode: u32, set: u32);
+    // HTTP carried by the host (nt::hosthttp): the browser's fetch.
+    GalaHttpOpen = 0x7f60, fn(
+        handle: *mut usize, origin: *const u8, origin_len: u32, message: *const u8,
+        message_len: u32, timeout_ms: u32
+    );
+    GalaHttpRead = 0x7f61, fn(h: usize, buf: *mut u8, len: u32, count: *mut u32, timeout_ms: u32);
     GalaConsoleCtrl = 0x7f40, fn(seen: *mut u32);
     GalaConsoleCreate = 0x7f80, fn(flags: u32, size: u32, info: *mut [u32; 2]);
     GalaConsoleSize = 0x7f81, fn(id: u32, size: *mut u32, set: u32);
@@ -480,6 +489,11 @@ syscall_stubs! {
     GalaWinEventTake = 0x7f73, fn(records: *mut u8, max: u32, count: *mut u32);
     // The notification area (Shell_NotifyIcon, Shell_NotifyIconGetRect).
     GalaTrayIcon = 0x7f74, fn(op: u32, request: *const u8, length: usize, rect: *mut i32);
+    // The keyed mutex a Direct3D runtime hands a shared surface over
+    // with (gdi32's nine D3DKMT calls; nt::keyed_mutex). One service
+    // for all of them: the op is its first argument.
+    GalaKeyedMutex = 0x7f78,
+        fn(op: usize, args: *mut u8, timeout: *const i64, private: *mut u8);
     // gala's test-only clock control and its mocked random source (R7).
     GalaClockControl = 0x7f4c, fn(operation: u32, a: i64, b: i64, state: *mut u8);
     GalaRandom = 0x7f4d, fn(buffer: *mut u8, length: usize);
@@ -586,6 +600,17 @@ syscall_stubs! {
         record: *const u8,
         context: *const u8,
         walk: *const crate::Walk
+    );
+    // gala's own: an exception the program's own handlers took, which
+    // the dispatcher is about to resume the thread past -- reported for
+    // the first of a (code, place) pair and then at each tenfold of its
+    // count (`handled`). Scalars, not a u64 count: a 32-bit stub would
+    // pass a u64 as two stack slots.
+    GalaHandledException = 0x7f5d, fn(
+        record: *const u8,
+        resume: usize,
+        count: usize,
+        ptr32: usize
     );
     // Waitable timers (gala's numbers, unverified).
     NtCreateTimer = 0xd9, fn(
@@ -739,8 +764,24 @@ fn export_at_depth(base: usize, name: &[u8], ordinal: u32, depth: u32) -> Option
     } else {
         let names = base + rd32(dir + 32) as usize;
         let ordinals = base + rd32(dir + 36) as usize;
-        let i = (0..rd32(dir + 24) as usize)
-            .find(|&i| c_str(base + rd32(names + 4 * i) as usize) == name)?;
+        // The name pointer table is in lexical order, "to allow binary
+        // searches" (the PE format's documentation; Wine's loader searches
+        // it so too): a walk of every name was most of the time of
+        // binding a large DLL's imports (kernel32's 870 names per
+        // imported function), and of an x64 process's start on ARM64.
+        let mut lo = 0;
+        let mut hi = rd32(dir + 24) as usize;
+        let i = loop {
+            if lo >= hi {
+                return None;
+            }
+            let mid = lo + (hi - lo) / 2;
+            match c_str(base + rd32(names + 4 * mid) as usize).cmp(name) {
+                core::cmp::Ordering::Equal => break mid,
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
+            }
+        };
         // SAFETY: inside the export directory.
         usize::from(unsafe { ((ordinals + 2 * i) as *const u16).read_unaligned() })
     };

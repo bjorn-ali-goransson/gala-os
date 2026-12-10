@@ -55,7 +55,19 @@
 //!   Close, a second Close D2DERR_WRONG_STATE), its figure and segment
 //!   counts (a closed figure's closing line counted), the fill modes
 //!   (FillContainsPoint and pixels), Béziers, an ellipse's bounds, a
-//!   rectangle geometry's GetRect.
+//!   rectangle geometry's GetRect, and the area a fill would cover
+//!   under each fill mode (concentric figures wound the same way and
+//!   against each other, a figure that crosses itself), against the
+//!   perimeter ComputeLength answers whatever the mode.
+//! - Geometry groups: the creation errors (a fill mode past WINDING
+//!   E_INVALIDARG, another factory's source D2DERR_WRONG_FACTORY), the
+//!   reference a group takes to each source and hands back through
+//!   GetSourceGeometries (the slots past them zeroed, a count of 0
+//!   untouched), its own fill mode over the sources' figures (a hole
+//!   under alternate, filled under winding), the union bounds, the sum
+//!   of the lengths, a group of groups, an empty group's
+//!   nothing-to-measure bounds, and a source whose sink is still open
+//!   (the figures built so far).
 //! - A DC target: the unsupported formats, size 0 before BindDC, EndDraw
 //!   without a DC D2DERR_WRONG_STATE, BindDC's argument errors (keeping
 //!   the old binding), pixels through GetPixel, content kept across an
@@ -169,6 +181,7 @@ unsafe extern "system" {
 
 const S_OK: Hr = 0;
 const E_INVALIDARG: Hr = 0x8007_0057_u32 as i32;
+const E_NOINTERFACE: Hr = 0x8000_4002_u32 as i32;
 const D2DERR_WRONG_STATE: Hr = 0x8899_0001_u32 as i32;
 const D2DERR_WRONG_FACTORY: Hr = 0x8899_0012_u32 as i32;
 const D2DERR_UNSUPPORTED_PIXEL_FORMAT: Hr = 0x8898_2f80_u32 as i32;
@@ -204,6 +217,12 @@ const IID_MULTITHREAD: Guid =
     guid(0x31e6_e7bc, 0xe0ff, 0x4d46, [0x8c, 0x64, 0xa0, 0xa8, 0xc4, 0x1c, 0x15, 0xd3]);
 const IID_RENDER_TARGET: Guid =
     guid(0x2cd9_0694, 0x12e2, 0x11dc, [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9]);
+const IID_GEOMETRY: Guid =
+    guid(0x2cd9_06a1, 0x12e2, 0x11dc, [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9]);
+const IID_RECT_GEOMETRY: Guid =
+    guid(0x2cd9_06a2, 0x12e2, 0x11dc, [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9]);
+const IID_GEOMETRY_GROUP: Guid =
+    guid(0x2cd9_06a6, 0x12e2, 0x11dc, [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9]);
 
 const fn wic_format(last: u8) -> Guid {
     guid(0x6fdd_c324, 0x4e03, 0x4bfe, [0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, last])
@@ -688,12 +707,20 @@ fn ret<T: Default>(o: Obj, i: usize) -> T {
 const F_GET_DESKTOP_DPI: usize = 4;
 const F_CREATE_RECT_GEOMETRY: usize = 5;
 const F_CREATE_ELLIPSE_GEOMETRY: usize = 7;
+const F_CREATE_GEOMETRY_GROUP: usize = 8;
 const F_CREATE_PATH_GEOMETRY: usize = 10;
 const F_CREATE_STROKE_STYLE: usize = 11;
 const F_CREATE_STATE_BLOCK: usize = 12;
 const F_CREATE_WIC_TARGET: usize = 13;
 const F_CREATE_HWND_TARGET: usize = 14;
 const F_CREATE_DC_TARGET: usize = 16;
+
+// ID2D1Geometry's slots, and ID2D1GeometryGroup's own after them.
+const GEO_COMPUTE_AREA: usize = 13;
+const GEO_COMPUTE_LENGTH: usize = 14;
+const GG_GET_FILL_MODE: usize = 17;
+const GG_GET_SOURCE_COUNT: usize = 18;
+const GG_GET_SOURCES: usize = 19;
 
 // ID2D1RenderTarget's slots.
 const RT_CREATE_BITMAP: usize = 4;
@@ -1050,6 +1077,310 @@ fn wic_target(c: &mut Checks, f: Obj, wic: Obj) -> Result<(), u32> {
 }
 
 /// Shapes, transforms and clips on a WIC target.
+const RT_DRAW_TEXT: usize = 27;
+const RT_DRAW_TEXT_LAYOUT: usize = 28;
+const RT_DRAW_GLYPH_RUN: usize = 29;
+
+/// IDWriteFactory, which the text section asks dwrite for.
+const IID_TEXT_FACTORY: Guid =
+    guid(0xb859ee5a, 0xd838, 0x4b5b, [0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48]);
+
+/// DWRITE_TEXT_RANGE.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Range {
+    start: u32,
+    length: u32,
+}
+
+/// DWRITE_GLYPH_OFFSET.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GlyphOffset {
+    advance: f32,
+    ascender: f32,
+}
+
+/// DWRITE_GLYPH_RUN.
+#[repr(C)]
+struct GlyphRun {
+    face: Obj,
+    em: f32,
+    glyphs: u32,
+    indices: *const u16,
+    advances: *const f32,
+    offsets: *const GlyphOffset,
+    sideways: i32,
+    bidi: u32,
+}
+
+/// What a canvas has drawn on it: how many pixels are not white, and
+/// the box they are in (empty where there are none).
+#[derive(Clone, Copy)]
+struct Ink {
+    n: u32,
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+}
+
+fn ink(cv: &Canvas, w: u32, h: u32) -> Ink {
+    let mut k = Ink { n: 0, left: w, top: h, right: 0, bottom: 0 };
+    for y in 0..h {
+        for x in 0..w {
+            if cv.at(x, y) != 0xffff_ffff {
+                k.n += 1;
+                k.left = k.left.min(x);
+                k.top = k.top.min(y);
+                k.right = k.right.max(x + 1);
+                k.bottom = k.bottom.max(y + 1);
+            }
+        }
+    }
+    k
+}
+
+/// The widest unbroken row of ink, which an underline leaves and glyphs
+/// do not.
+fn widest_row(cv: &Canvas, w: u32, h: u32) -> u32 {
+    let mut best = 0;
+    for y in 0..h {
+        let mut run = 0;
+        for x in 0..w {
+            if cv.at(x, y) == 0xffff_ffff {
+                run = 0;
+            } else {
+                run += 1;
+                best = best.max(run);
+            }
+        }
+    }
+    best
+}
+
+/// Text. Direct2D is where a layout becomes pixels, and what any
+/// rasterizer must give is what is checked here: the ink of a layout is
+/// inside the box the layout was drawn into, it moves with the origin,
+/// a clip cuts it, text of no characters leaves none, DrawText over a
+/// format inks exactly where a layout of the same text does, an
+/// underline adds one unbroken row as wide as the text, and a glyph run
+/// drawn on its own inks under its own baseline. The glyph shapes are
+/// the font's and differ between systems, so none of them is written
+/// down.
+fn text(c: &mut Checks, f: Obj, wic: Obj) -> Result<(), u32> {
+    section("text");
+    const W: u32 = 64;
+    const H: u32 = 28;
+    let mut dw: Obj = null_mut();
+    // SAFETY: DWriteCreateFactory's arguments; DWRITE_FACTORY_TYPE_SHARED.
+    c.hr(unsafe { DWriteCreateFactory(0, &IID_TEXT_FACTORY, &mut dw) }, S_OK)?;
+    c.ok(!dw.is_null(), 0)?;
+
+    let fb = wide::<8>("Arial");
+    let family = fb.as_ptr();
+    let lb = wide::<8>("en-us");
+    let locale = lb.as_ptr();
+    let tb = wide::<4>("Hi");
+    let hi = tb.as_ptr();
+
+    type MakeFormat =
+        extern "system" fn(Obj, *const u16, Obj, u32, u32, u32, f32, *const u16, *mut Obj) -> Hr;
+    type MakeLayout = extern "system" fn(Obj, *const u16, u32, Obj, f32, f32, *mut Obj) -> Hr;
+    // SAFETY: the factory's slots, as IDWriteFactory documents them.
+    let make_format: MakeFormat = unsafe { m(dw, 15) };
+    // SAFETY: as above.
+    let make_layout: MakeLayout = unsafe { m(dw, 18) };
+    let mut format: Obj = null_mut();
+    c.hr(make_format(dw, family, null_mut(), 400, 0, 5, 16.0, locale, &mut format), S_OK)?;
+
+    let layout_of = |text: *const u16, len: u32| {
+        let mut o: Obj = null_mut();
+        let r = make_layout(dw, text, len, format, 60.0, 24.0, &mut o);
+        (r, o)
+    };
+
+    // The layout drawn at (4, 2).
+    let (r, layout) = layout_of(hi, 2);
+    c.hr(r, S_OK)?;
+    let cv = Canvas::new(f, wic, W, H, ALIASED);
+    let black = solid(cv.rt, BLACK);
+    // SAFETY: the target's DrawTextLayout.
+    let dtl: extern "system" fn(Obj, Point, Obj, Obj, u32) =
+        unsafe { m(cv.rt, RT_DRAW_TEXT_LAYOUT) };
+    dtl(cv.rt, pt(4.0, 2.0), layout, black, 0);
+    c.hr(cv.end(), S_OK)?;
+    let first = ink(&cv, W, H);
+    info("text ink", first.n.into());
+    info("text left", first.left.into());
+    info("text top", first.top.into());
+    info("text right", first.right.into());
+    info("text bottom", first.bottom.into());
+    c.ok(first.n > 0, first.n.into())?;
+    c.ok(first.left >= 4, first.left.into())?;
+    c.ok(first.top >= 2, first.top.into())?;
+    c.ok(first.bottom <= 2 + 24, first.bottom.into())?;
+    c.ok(first.right <= 4 + 60, first.right.into())?;
+    release(black);
+    drop(cv);
+
+    // The same layout 20 further along and 4 further down: the ink
+    // moves with it and nothing else changes.
+    let cv = Canvas::new(f, wic, W, H, ALIASED);
+    let black = solid(cv.rt, BLACK);
+    // SAFETY: as above.
+    let dtl: extern "system" fn(Obj, Point, Obj, Obj, u32) =
+        unsafe { m(cv.rt, RT_DRAW_TEXT_LAYOUT) };
+    dtl(cv.rt, pt(24.0, 6.0), layout, black, 0);
+    c.hr(cv.end(), S_OK)?;
+    let moved = ink(&cv, W, H);
+    c.eq(moved.n.into(), first.n.into())?;
+    c.eq(moved.left.into(), (first.left + 20).into())?;
+    c.eq(moved.top.into(), (first.top + 4).into())?;
+    release(black);
+    drop(cv);
+
+    // A clip cuts the ink and leaves the rest of the target alone.
+    let cv = Canvas::new(f, wic, W, H, ALIASED);
+    let black = solid(cv.rt, BLACK);
+    let clip = rc(0.0, 0.0, f32::from(first.left as u16 + 2), f32::from(H as u16));
+    call2(cv.rt, RT_PUSH_CLIP, &clip as *const RectF, ALIASED);
+    // SAFETY: as above.
+    let dtl: extern "system" fn(Obj, Point, Obj, Obj, u32) =
+        unsafe { m(cv.rt, RT_DRAW_TEXT_LAYOUT) };
+    dtl(cv.rt, pt(4.0, 2.0), layout, black, 0);
+    call0(cv.rt, RT_POP_CLIP);
+    c.hr(cv.end(), S_OK)?;
+    let clipped = ink(&cv, W, H);
+    c.ok(clipped.n > 0 && clipped.n < first.n, clipped.n.into())?;
+    c.ok(clipped.right <= first.left + 2, clipped.right.into())?;
+    release(black);
+    drop(cv);
+
+    // Text of no characters leaves no ink at all.
+    let (r, empty) = layout_of(hi, 0);
+    c.hr(r, S_OK)?;
+    let cv = Canvas::new(f, wic, W, H, ALIASED);
+    let black = solid(cv.rt, BLACK);
+    // SAFETY: as above.
+    let dtl: extern "system" fn(Obj, Point, Obj, Obj, u32) =
+        unsafe { m(cv.rt, RT_DRAW_TEXT_LAYOUT) };
+    dtl(cv.rt, pt(4.0, 2.0), empty, black, 0);
+    c.hr(cv.end(), S_OK)?;
+    c.eq(ink(&cv, W, H).n.into(), 0)?;
+    release(black);
+    drop(cv);
+    release(empty);
+
+    // DrawText lays the text out itself and draws the same ink.
+    let cv = Canvas::new(f, wic, W, H, ALIASED);
+    let black = solid(cv.rt, BLACK);
+    let box_ = rc(4.0, 2.0, 64.0, 26.0);
+    let dt: extern "system" fn(Obj, *const u16, u32, Obj, *const RectF, Obj, u32, u32) =
+        // SAFETY: ID2D1RenderTarget::DrawText.
+        unsafe { m(cv.rt, RT_DRAW_TEXT) };
+    dt(cv.rt, hi, 2, format, &box_, black, 0, 0);
+    c.hr(cv.end(), S_OK)?;
+    let drawn = ink(&cv, W, H);
+    c.eq(drawn.n.into(), first.n.into())?;
+    c.eq(drawn.left.into(), first.left.into())?;
+    c.eq(drawn.top.into(), first.top.into())?;
+    release(black);
+    drop(cv);
+
+    // An underline is a row of its own, unbroken and as wide as the
+    // text, which the glyphs alone never leave.
+    let (r, underlined) = layout_of(hi, 2);
+    c.hr(r, S_OK)?;
+    let set_underline: extern "system" fn(Obj, i32, Range) -> Hr =
+        // SAFETY: IDWriteTextLayout::SetUnderline.
+        unsafe { m(underlined, 37) };
+    c.hr(set_underline(underlined, 1, Range { start: 0, length: 2 }), S_OK)?;
+    let cv = Canvas::new(f, wic, W, H, ALIASED);
+    let black = solid(cv.rt, BLACK);
+    // SAFETY: as above.
+    let dtl: extern "system" fn(Obj, Point, Obj, Obj, u32) =
+        unsafe { m(cv.rt, RT_DRAW_TEXT_LAYOUT) };
+    dtl(cv.rt, pt(4.0, 2.0), underlined, black, 0);
+    c.hr(cv.end(), S_OK)?;
+    let lined = ink(&cv, W, H);
+    let row = widest_row(&cv, W, H);
+    info("underline row", row.into());
+    c.ok(lined.n > first.n, lined.n.into())?;
+    c.ok(row >= first.right - first.left - 2, row.into())?;
+    release(black);
+    drop(cv);
+    release(underlined);
+    release(layout);
+
+    // A glyph run drawn on its own: the face's own glyphs for "Hi",
+    // under the baseline the call names.
+    let mut collection: Obj = null_mut();
+    let get_collection: extern "system" fn(Obj, *mut Obj, i32) -> Hr =
+        // SAFETY: IDWriteFactory::GetSystemFontCollection.
+        unsafe { m(dw, 3) };
+    c.hr(get_collection(dw, &mut collection, 0), S_OK)?;
+    let (mut index, mut exists) = (0u32, 0i32);
+    let find: extern "system" fn(Obj, *const u16, *mut u32, *mut i32) -> Hr =
+        // SAFETY: IDWriteFontCollection::FindFamilyName.
+        unsafe { m(collection, 5) };
+    c.hr(find(collection, family, &mut index, &mut exists), S_OK)?;
+    let mut fam: Obj = null_mut();
+    let get_family: extern "system" fn(Obj, u32, *mut Obj) -> Hr =
+        // SAFETY: IDWriteFontCollection::GetFontFamily.
+        unsafe { m(collection, 4) };
+    c.hr(get_family(collection, if exists != 0 { index } else { 0 }, &mut fam), S_OK)?;
+    let mut font: Obj = null_mut();
+    let first_font: extern "system" fn(Obj, u32, u32, u32, *mut Obj) -> Hr =
+        // SAFETY: IDWriteFontFamily::GetFirstMatchingFont.
+        unsafe { m(fam, 7) };
+    c.hr(first_font(fam, 400, 5, 0, &mut font), S_OK)?;
+    let mut face: Obj = null_mut();
+    let make_face: extern "system" fn(Obj, *mut Obj) -> Hr =
+        // SAFETY: IDWriteFont::CreateFontFace.
+        unsafe { m(font, 13) };
+    c.hr(make_face(font, &mut face), S_OK)?;
+    let codes = [u32::from(b'H'), u32::from(b'i')];
+    let mut glyphs = [0u16; 2];
+    let indices: extern "system" fn(Obj, *const u32, u32, *mut u16) -> Hr =
+        // SAFETY: IDWriteFontFace::GetGlyphIndices.
+        unsafe { m(face, 11) };
+    c.hr(indices(face, codes.as_ptr(), 2, glyphs.as_mut_ptr()), S_OK)?;
+    let advances = [10.0f32, 10.0];
+    let offsets = [GlyphOffset { advance: 0.0, ascender: 0.0 }; 2];
+    let run = GlyphRun {
+        face,
+        em: 16.0,
+        glyphs: 2,
+        indices: glyphs.as_ptr(),
+        advances: advances.as_ptr(),
+        offsets: offsets.as_ptr(),
+        sideways: 0,
+        bidi: 0,
+    };
+    let cv = Canvas::new(f, wic, W, H, ALIASED);
+    let black = solid(cv.rt, BLACK);
+    let dgr: extern "system" fn(Obj, Point, *const GlyphRun, Obj, u32) =
+        // SAFETY: ID2D1RenderTarget::DrawGlyphRun.
+        unsafe { m(cv.rt, RT_DRAW_GLYPH_RUN) };
+    dgr(cv.rt, pt(4.0, 20.0), &run, black, 0);
+    c.hr(cv.end(), S_OK)?;
+    let glyph_ink = ink(&cv, W, H);
+    info("glyph run ink", glyph_ink.n.into());
+    c.ok(glyph_ink.n > 0, glyph_ink.n.into())?;
+    // Its baseline is at y = 20, so the ink of these two letters is
+    // above it and to the right of x = 4.
+    c.ok(glyph_ink.bottom <= 21, glyph_ink.bottom.into())?;
+    c.ok(glyph_ink.left >= 4, glyph_ink.left.into())?;
+    release(black);
+    drop(cv);
+
+    for o in [face, font, fam, collection, format, dw] {
+        release(o);
+    }
+    Ok(())
+}
+
 fn drawing(c: &mut Checks, f: Obj, wic: Obj) -> Result<(), u32> {
     section("drawing");
     let cv = Canvas::new(f, wic, 32, 32, ALIASED);
@@ -1483,6 +1814,34 @@ fn fill_contains(g: Obj, p: Point) -> (Hr, i32) {
     (f(g, p, null(), 0.25, &mut v), v)
 }
 
+/// ID2D1Geometry::ComputeArea, untransformed.
+fn area(g: Obj) -> (Hr, f32) {
+    let mut v = -1.0;
+    let f: extern "system" fn(Obj, *const Matrix, f32, *mut f32) -> Hr =
+        unsafe { m(g, GEO_COMPUTE_AREA) };
+    (f(g, null(), 0.25, &mut v), v)
+}
+
+/// ID2D1Geometry::ComputeLength, untransformed.
+fn length(g: Obj) -> (Hr, f32) {
+    let mut v = -1.0;
+    let f: extern "system" fn(Obj, *const Matrix, f32, *mut f32) -> Hr =
+        unsafe { m(g, GEO_COMPUTE_LENGTH) };
+    (f(g, null(), 0.25, &mut v), v)
+}
+
+/// How many references `o` holds: AddRef, then what Release answers.
+fn refs(o: Obj) -> u32 {
+    let f: extern "system" fn(Obj) -> u32 = unsafe { m(o, 1) };
+    f(o);
+    release(o)
+}
+
+/// ID2D1Factory::CreateGeometryGroup over `src` in fill mode `mode`.
+fn geometry_group(f: Obj, mode: u32, src: &[Obj]) -> (Hr, Obj) {
+    obj3(f, F_CREATE_GEOMETRY_GROUP, mode, src.as_ptr(), src.len() as u32)
+}
+
 /// Meshes: what a tessellation sink takes, and how FillMesh draws it.
 fn meshes(c: &mut Checks, f: Obj, wic: Obj) -> Result<(), u32> {
     section("meshes");
@@ -1873,6 +2232,35 @@ fn geometries(c: &mut Checks, f: Obj, wic: Obj) -> Result<(), u32> {
     release(alternate);
     release(winding);
 
+    // ComputeArea is the area a fill would cover, so the fill mode
+    // governs it and summing the figures' own areas is not it: two
+    // concentric squares wound the same way leave a hole under
+    // alternate but not under winding, and wound against each other
+    // leave one under either; a figure that crosses itself counts each
+    // lobe once. ComputeLength is the figures' perimeters whatever the
+    // mode (all measured).
+    let big = [pt(0.0, 0.0), pt(40.0, 0.0), pt(40.0, 40.0), pt(0.0, 40.0)];
+    let small = [pt(10.0, 10.0), pt(30.0, 10.0), pt(30.0, 30.0), pt(10.0, 30.0)];
+    let against = [pt(10.0, 10.0), pt(10.0, 30.0), pt(30.0, 30.0), pt(30.0, 10.0)];
+    let bow = [pt(0.0, 0.0), pt(40.0, 40.0), pt(40.0, 0.0), pt(0.0, 40.0)];
+    for (figs, mode, want) in [
+        (&[(&big[..], true), (&small[..], true)][..], false, 1200.0),
+        (&[(&big[..], true), (&small[..], true)][..], true, 1600.0),
+        (&[(&big[..], true), (&against[..], true)][..], false, 1200.0),
+        (&[(&big[..], true), (&against[..], true)][..], true, 1200.0),
+        (&[(&bow[..], true)][..], false, 800.0),
+        (&[(&bow[..], true)][..], true, 800.0),
+    ] {
+        let g = path(f, figs, mode);
+        let (r, a) = area(g);
+        c.hr(r, S_OK)?;
+        c.near(a, want, 1.0)?;
+        let (r, l) = length(g);
+        c.hr(r, S_OK)?;
+        c.near(l, if figs.len() == 1 { 193.137 } else { 240.0 }, 0.01)?;
+        release(g);
+    }
+
     // DrawGeometry and DrawEllipse strokes.
     let cv2 = Canvas::new(f, wic, 32, 32, ALIASED);
     let (_, rg) = obj1(f, F_CREATE_RECT_GEOMETRY, &rc(4.0, 4.0, 12.0, 12.0) as *const RectF);
@@ -1904,6 +2292,182 @@ fn geometries(c: &mut Checks, f: Obj, wic: Obj) -> Result<(), u32> {
     release(eg);
     release(rg);
     release(black);
+    Ok(())
+}
+
+/// Geometry groups: what a group of geometries answers, and how its own
+/// fill mode governs the figures its sources bring.
+fn geometry_groups(c: &mut Checks, f: Obj, wic: Obj) -> Result<(), u32> {
+    section("geometry groups");
+    // Two concentric squares, 40 x 40 around 20 x 20, each its own
+    // rectangle geometry: the group is what makes one figure of each.
+    let (_, outer) = obj1(f, F_CREATE_RECT_GEOMETRY, &rc(0.0, 0.0, 40.0, 40.0) as *const RectF);
+    let (_, inner) = obj1(f, F_CREATE_RECT_GEOMETRY, &rc(10.0, 10.0, 30.0, 30.0) as *const RectF);
+    let src = [outer, inner];
+    c.eq(refs(outer).into(), 1)?;
+
+    // A fill mode past WINDING is E_INVALIDARG and a source another
+    // factory made is D2DERR_WRONG_FACTORY, neither leaving an object.
+    let (r, none) = geometry_group(f, 7, &src);
+    c.hr(r, E_INVALIDARG)?;
+    c.eq(none as u64, 0)?;
+    let mut f2 = null_mut();
+    // SAFETY: valid arguments.
+    unsafe { c.hr(D2D1CreateFactory(0, &IID_FACTORY, null(), &mut f2), S_OK)? };
+    let (_, foreign) = obj1(f2, F_CREATE_RECT_GEOMETRY, &rc(0.0, 0.0, 4.0, 4.0) as *const RectF);
+    let (r, none) = geometry_group(f, 0, &[outer, foreign]);
+    c.hr(r, D2DERR_WRONG_FACTORY)?;
+    c.eq(none as u64, 0)?;
+    release(foreign);
+    release(f2);
+
+    // The group takes a reference to each source.
+    let (r, alt) = geometry_group(f, 0, &src);
+    c.hr(r, S_OK)?;
+    c.eq(refs(outer).into(), 2)?;
+    c.eq(refs(inner).into(), 2)?;
+    c.eq(refs(alt).into(), 1)?;
+
+    // One object answers IUnknown, ID2D1Resource, ID2D1Geometry and
+    // ID2D1GeometryGroup at the same pointer, and no other geometry.
+    for iid in [&IID_IUNKNOWN, &IID_RESOURCE, &IID_GEOMETRY, &IID_GEOMETRY_GROUP] {
+        let (r, q) = qi(alt, iid);
+        c.hr(r, S_OK)?;
+        c.eq(q as u64, alt as u64)?;
+        release(q);
+    }
+    let (r, q) = qi(alt, &IID_RECT_GEOMETRY);
+    c.hr(r, E_NOINTERFACE)?;
+    c.eq(q as u64, 0)?;
+    let mut fac = null_mut();
+    call1(alt, 3, &mut fac as *mut Obj); // GetFactory
+    c.eq(fac as u64, f as u64)?;
+    release(fac);
+
+    // Its fill mode and its sources: GetSourceGeometries writes as many
+    // as the group has, adds a reference to each, and zeroes the slots
+    // past them; a count of zero writes none at all.
+    c.eq(u32_0(alt, GG_GET_FILL_MODE).into(), 0)?;
+    c.eq(u32_0(alt, GG_GET_SOURCE_COUNT).into(), 2)?;
+    let mut back = [f; 4];
+    call2(alt, GG_GET_SOURCES, back.as_mut_ptr(), 4u32);
+    c.eq(back[0] as u64, outer as u64)?;
+    c.eq(back[1] as u64, inner as u64)?;
+    c.eq(back[2] as u64, 0)?;
+    c.eq(back[3] as u64, 0)?;
+    c.eq(refs(outer).into(), 3)?;
+    release(outer);
+    release(inner);
+    let mut one = [f; 4];
+    call2(alt, GG_GET_SOURCES, one.as_mut_ptr(), 1u32);
+    c.eq(one[0] as u64, outer as u64)?;
+    c.eq(one[1] as u64, f as u64)?;
+    release(outer);
+    let mut keep = [f; 4];
+    call2(alt, GG_GET_SOURCES, keep.as_mut_ptr(), 0u32);
+    c.eq(keep[0] as u64, f as u64)?;
+
+    // The group measures the two squares as one geometry: the bounds are
+    // their union and the length their sum, and the group's own fill
+    // mode decides the middle -- alternate leaves it a hole, winding
+    // fills it (all measured).
+    let (r, b) = get_bounds(alt, null());
+    c.hr(r, S_OK)?;
+    c.ok(b == rc(0.0, 0.0, 40.0, 40.0), u64::from(b.r.to_bits()))?;
+    c.ok(fill_contains(alt, pt(20.0, 20.0)) == (S_OK, 0), 0)?;
+    c.ok(fill_contains(alt, pt(5.0, 5.0)) == (S_OK, 1), 0)?;
+    let (r, a) = area(alt);
+    c.hr(r, S_OK)?;
+    c.near(a, 1200.0, 1.0)?;
+    let (r, l) = length(alt);
+    c.hr(r, S_OK)?;
+    c.near(l, 240.0, 0.5)?;
+    let (r, wind) = geometry_group(f, 1, &src);
+    c.hr(r, S_OK)?;
+    c.eq(u32_0(wind, GG_GET_FILL_MODE).into(), 1)?;
+    let (r, wb) = get_bounds(wind, null());
+    c.hr(r, S_OK)?;
+    c.ok(wb == rc(0.0, 0.0, 40.0, 40.0), u64::from(wb.r.to_bits()))?;
+    c.ok(fill_contains(wind, pt(20.0, 20.0)) == (S_OK, 1), 0)?;
+    c.near(area(wind).1, 1600.0, 1.0)?;
+    c.near(length(wind).1, 240.0, 0.5)?;
+
+    // A group of groups is one source, and the outer group's fill mode
+    // is the one that counts: the winding group inside an alternate one
+    // has the hole back.
+    let (r, nest) = geometry_group(f, 0, &[wind]);
+    c.hr(r, S_OK)?;
+    c.eq(u32_0(nest, GG_GET_SOURCE_COUNT).into(), 1)?;
+    let (r, nb) = get_bounds(nest, null());
+    c.hr(r, S_OK)?;
+    c.ok(nb == rc(0.0, 0.0, 40.0, 40.0), u64::from(nb.r.to_bits()))?;
+    c.ok(fill_contains(nest, pt(20.0, 20.0)) == (S_OK, 0), 0)?;
+    c.near(area(nest).1, 1200.0, 1.0)?;
+    c.near(length(nest).1, 240.0, 0.5)?;
+    release(nest);
+
+    // A group of nothing is a geometry with nothing to measure: the same
+    // +inf corners and +FLT_MAX extents a path of hollow figures gives.
+    let nothing: [Obj; 0] = [];
+    let (r, empty) = geometry_group(f, 0, &nothing);
+    c.hr(r, S_OK)?;
+    c.eq(u32_0(empty, GG_GET_SOURCE_COUNT).into(), 0)?;
+    let (r, eb) = get_bounds(empty, null());
+    c.hr(r, S_OK)?;
+    c.ok(
+        eb.l.to_bits() == 0x7f80_0000
+            && eb.t.to_bits() == 0x7f80_0000
+            && eb.r.to_bits() == 0x7f7f_ffff
+            && eb.b.to_bits() == 0x7f7f_ffff,
+        u64::from(eb.r.to_bits()),
+    )?;
+    c.ok(fill_contains(empty, pt(20.0, 20.0)) == (S_OK, 0), 0)?;
+    c.near(area(empty).1, 0.0, 0.01)?;
+    c.near(length(empty).1, 0.0, 0.01)?;
+    release(empty);
+
+    // A path geometry whose sink is still open is a source all the same,
+    // and the group measures the figures built so far -- where the path
+    // geometry itself would answer D2DERR_WRONG_STATE (measured).
+    let (_, part) = obj0(f, F_CREATE_PATH_GEOMETRY);
+    let (_, psink) = obj0(part, 17);
+    call2(psink, 5, pt(0.0, 0.0), 0u32); // BeginFigure, filled
+    call1(psink, 10, pt(10.0, 10.0)); // AddLine
+    let (r, half) = geometry_group(f, 0, &[part]);
+    c.hr(r, S_OK)?;
+    let (r, hb) = get_bounds(half, null());
+    c.hr(r, S_OK)?;
+    c.ok(hb == rc(0.0, 0.0, 10.0, 10.0), u64::from(hb.r.to_bits()))?;
+    call1(psink, 8, 0u32); // EndFigure, open
+    c.hr(hr0(psink, 9), S_OK)?; // Close (a figure left open would refuse it)
+    release(psink);
+    release(half);
+    release(part);
+
+    // FillGeometry draws a group: the hole under alternate, filled under
+    // winding, each at the group's own coordinates.
+    let cv = Canvas::new(f, wic, 80, 40, ALIASED);
+    let black = solid(cv.rt, BLACK);
+    fill_geometry(cv.rt, alt, black);
+    let t = translate(40.0, 0.0);
+    call1(cv.rt, RT_SET_TRANSFORM, &t as *const Matrix);
+    fill_geometry(cv.rt, wind, black);
+    c.hr(cv.end(), S_OK)?;
+    c.px(cv.at(5, 5), 0xff00_0000)?;
+    c.px(cv.at(20, 20), 0xffff_ffff)?;
+    c.px(cv.at(45, 5), 0xff00_0000)?;
+    c.px(cv.at(60, 20), 0xff00_0000)?;
+    release(black);
+    release(wind);
+
+    // The group outlives the sources it holds: it still measures them
+    // once every reference but its own is gone (measured).
+    release(outer);
+    release(inner);
+    let (r, after) = get_bounds(alt, null());
+    c.hr(r, S_OK)?;
+    c.ok(after == rc(0.0, 0.0, 40.0, 40.0), u64::from(after.r.to_bits()))?;
+    release(alt);
     Ok(())
 }
 
@@ -2242,10 +2806,12 @@ fn run() -> Result<(), u32> {
     state_blocks(&mut c, f, wic)?;
     wic_target(&mut c, f, wic)?;
     drawing(&mut c, f, wic)?;
+    text(&mut c, f, wic)?;
     paints(&mut c, f, wic)?;
     brushes(&mut c, f, wic)?;
     meshes(&mut c, f, wic)?;
     geometries(&mut c, f, wic)?;
+    geometry_groups(&mut c, f, wic)?;
     dc_target(&mut c, f)?;
     hwnd_target(&mut c, f)?;
     release(f);

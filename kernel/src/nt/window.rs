@@ -503,16 +503,14 @@ impl Windows {
         }
     }
 
-    /// Up to `out.len()` of the top-level windows (the state dump); how
-    /// many were copied.
-    pub fn top_level(&self, out: &mut [Info]) -> usize {
-        let r = self.0.lock();
-        let mut n = 0;
-        for (o, w) in out.iter_mut().zip(r.windows.iter().filter(|w| w.parent == 0)) {
-            *o = *w;
-            n += 1;
-        }
-        n
+    /// The window at index `i`, in the order they were registered, for a
+    /// reader that takes them one at a time: the state dump prints every
+    /// window of a session (a dialog's text is in its children, which a
+    /// list of the top-level ones never shows), and a record is over 700
+    /// bytes -- an array of a whole session's would be more stack than a
+    /// dump may take. `None` past the end.
+    pub fn at(&self, i: usize) -> Option<Info> {
+        self.0.lock().windows.get(i).copied()
     }
 
     /// Whether window `hwnd` is in this registry (whose process, if so).
@@ -637,12 +635,12 @@ impl Windows {
     /// idle from now on and every thread waiting for it wakes
     /// (GalaWindowIdle). Reporting it again is no error and costs
     /// nothing: the latch is already set.
-    pub fn mark_idle(&self, pid: u32) -> Result<(), NtStatus> {
+    pub fn mark_idle(&self, pid: u32) -> Result<bool, NtStatus> {
         let fresh = notification_event()?;
         let event = {
             let mut r = self.0.lock();
             match r.idle.iter_mut().find(|i| i.pid == pid) {
-                Some(i) if i.idle => return Ok(()),
+                Some(i) if i.idle => return Ok(false),
                 Some(i) => {
                     i.idle = true;
                     i.event.clone()
@@ -657,7 +655,7 @@ impl Windows {
         };
         // Outside the registry's lock, as every other wake here is.
         super::wait::set_signal(&event, 1);
-        Ok(())
+        Ok(true)
     }
 
     /// Queues a sent message for its window's thread: its id and the
@@ -826,6 +824,15 @@ impl Windows {
     /// its hooks set it (nt::winevent).
     pub fn listener(&self, pid: u32) -> Option<ObjectRef> {
         self.0.lock().listeners.iter().find(|(p, _)| *p == pid).map(|(_, e)| e.clone())
+    }
+
+    /// `pid`'s queue event where the registry's lock is free, for the
+    /// state dump: `None` when the lock was held (a dump waits on no lock
+    /// a thread it is describing may be holding), `Some(None)` when the
+    /// process registered none.
+    pub fn listener_now(&self, pid: u32) -> Option<Option<ObjectRef>> {
+        let r = self.0.try_lock()?;
+        Some(r.listeners.iter().find(|(p, _)| *p == pid).map(|(_, e)| e.clone()))
     }
 
     /// Thread `tid` of process `pid` has a message queue (it created a
@@ -1449,21 +1456,21 @@ mod tests {
         crate::nt::wait::set_signal(&again, 1);
         assert_eq!(event.dispatcher().map(|d| d.signal_state()), Some(1));
         crate::nt::wait::set_signal(&again, 0);
-        // The report sets the latch and that event.
-        reg.mark_idle(901).unwrap();
+        // The report sets the latch and that event (the first: logged).
+        assert!(reg.mark_idle(901).unwrap());
         assert!(reg.is_idle(901));
         assert_eq!(event.dispatcher().map(|d| d.signal_state()), Some(1));
         // A thread arriving afterwards is told so at once: no wait.
         assert!(reg.idle_event(901).unwrap().1);
         // Reporting twice is no error and clears nothing (user32 reports
         // once per process, and the kernel does not depend on that).
-        reg.mark_idle(901).unwrap();
+        assert!(!reg.mark_idle(901).unwrap());
         assert!(reg.is_idle(901));
         // A process that never reported is not idle because another is.
         assert!(!reg.is_idle(902));
         // Its first report makes the entry, with no waiter to have made
         // one, and is readable at once.
-        reg.mark_idle(902).unwrap();
+        assert!(reg.mark_idle(902).unwrap());
         assert!(reg.is_idle(902));
         // The process ends: the latch goes and its waiters wake, to find
         // it gone rather than idle.

@@ -353,7 +353,11 @@ pub static TABLE: &[(u32, &[K])] = &[
     (0x01c5, &[H, U, U, U, U]),                      // NtUnlockFile
     (0x7f00, &[U, U, U, U, Hi]),                     // GalaRecordMissing
     (0x7f2d, &[U, U, U, U]),                         // GalaEtw
-    (0x7f01, &[H, U, U]),                            // NtCancelIoFileEx
+    // GalaHandledException: the record is the 32-bit one ntdll dispatched
+    // (the kernel is told the width), and the count and the resume are
+    // scalars for this: a u64 count would arrive as two stack slots.
+    (0x7f5d, &[U, U, U, U]), // GalaHandledException
+    (0x7f01, &[H, U, U]),    // NtCancelIoFileEx
     // GalaCreateProcess: its block has fixed 8-byte fields whatever the
     // caller's bitness (ARCHITECTURE "Processes started by programs").
     (GALA_CREATE_PROCESS, &[U]),
@@ -402,8 +406,10 @@ pub static TABLE: &[(u32, &[K])] = &[
     (0x7f28, &[Sd, Sd, U, U, H, U, U, U, U]),   // GalaNewSecurityObject
     (0x7f29, &[U, Sd, Sd, U, H, U, U, U, U]),   // GalaSetSecurityObject
     // Console: a mode and what to do with it; *Seen (a ULONG).
-    (0x7f3f, &[U, U]), // GalaConsoleMode
-    (0x7f40, &[U]),    // GalaConsoleCtrl
+    (0x7f3f, &[U, U]),              // GalaConsoleMode
+    (0x7f60, &[Oh, U, U, U, U, U]), // GalaHttpOpen
+    (0x7f61, &[H, U, U, U, U]),     // GalaHttpRead
+    (0x7f40, &[U]),                 // GalaConsoleCtrl
     // gala's window, console and desktop services (user32, gdi32): their
     // records are fixed-width little-endian bytes, alike for both
     // bitnesses; a u64 by value (an HWND, a WPARAM) takes two words.
@@ -448,6 +454,7 @@ pub static TABLE: &[(u32, &[K])] = &[
     (0x7f72, &[U, U, Hi, U, U]),         // GalaWinEventNotify
     (0x7f73, &[U, U, U]),                // GalaWinEventTake
     (0x7f74, &[U, U, U, U]),             // GalaTrayIcon
+    (0x7f78, &[U, U, U, U]),             // GalaKeyedMutex
     // Window stations and desktops: their handles are kernel handles.
     (0x7fa0, &[U, U, U, U, U, Oh]), // GalaUserObjectOpen
     (0x7fa1, &[U, U, Oh]),          // GalaUserObjectConnection

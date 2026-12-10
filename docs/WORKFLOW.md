@@ -78,18 +78,21 @@ cargo xtask gen-trace       # refresh gala's DLLs' traced slots (CI compares)
     --no-boot` (everything but the boots), `cargo xtask export-tests &&
     git diff --exit-code user/bin` (checked-in binaries and transcripts
     must match their sources) and `cargo xtask gen-trace && git diff
-    --exit-code user/d2d1` ("Generated code").
+    --exit-code user/d2d1 user/d3d10_1 user/xmllite` ("Generated
+    code").
 
 ### Generated code
 
 Some of what is checked in is generated from the rest of it, so that a
 property holds by construction rather than by everyone remembering: the
 test binaries in `user/bin` (`export-tests`), the Linux transcripts in
-`user/lx` (`lx-expect`), and the traced vtable slots of gala's DLLs
-(`gen-trace`). Each has the same shape. The generator writes into the
-working tree, the result is committed with the change that caused it, and
-CI runs the generator again and fails on a diff -- so a generated file
-that does not match its source is a failed build, not a silence.
+`user/lx` (`lx-expect`), the traced vtable slots of gala's DLLs
+(`gen-trace`), and kernel32's code page and character-class tables
+(`tools/nls_codepages.py`). Each has the same shape. The generator
+writes into the working tree, the result is committed with the change
+that caused it, and CI runs the generator again and fails on a diff --
+so a generated file that does not match its source is a failed build,
+not a silence.
 
 `gen-trace` (`xtask/src/gentrace.rs`) is the newest: it reads each DLL's
 vtable slot lists, writes a wrapper per slot that records the first call
@@ -100,9 +103,29 @@ everything from the marker to the end of the file is the generator's.
 Method names come from `// gen-trace` directives beside the slot lists
 (`prefix <p> <Interface>`, `fn <name> <Interface>::<Method>`, `skip
 <name>`, `records <module>` for a module whose stubs record themselves);
-a slot no directive explains is an error, which is the point.
+a slot no directive explains is an error, which is the point. A DLL
+whose slots are named in snake_case cannot derive its method names from
+a prefix and names each slot itself with `fn`, as xmllite's twenty-three
+do.
 Pitfall: do not edit below the marker -- the next `gen-trace` throws it
 away. Change the function it wraps, or the directives, instead.
+
+`tools/nls_codepages.py` writes `user/kernel32/src/codepages/tables.rs`:
+the single-byte code pages kernel32 converts through and
+GetStringTypeW's CT_CTYPE2/CT_CTYPE3 classes, from
+`tools/nls_codepages.json`. Both are checked in, and the JSON is the
+measurement: `python -I tools/nls_codepages.py --measure` on a Windows
+machine calls MultiByteToWideChar for all 256 bytes of every page the
+script's `PAGES` names, GetCPInfoExW for each page's name and
+GetStringTypeW over the whole Basic Multilingual Plane, and rewrites it.
+That mode is the only part that needs Windows, so writing the Rust runs
+anywhere and CI re-runs it and diffs (`python3 -I
+tools/nls_codepages.py > user/kernel32/src/codepages/tables.rs`). Adding
+a page is a line in `PAGES` and a `--measure` run. Nothing in the JSON is
+the measuring machine's own configuration: every page is named there and
+none is read from GetACP or GetOEMCP, so a machine with another ANSI code
+page measures the same bytes.
+
   - `boot (i/6)`: every boot scenario, dealt out over six runners with
     `XTASK_SHARD=i/n` (`cargo xtask boot-test` boots the i-th of n
     round-robin shares of the planned VMs; a batch stays in one share,
@@ -136,6 +159,20 @@ away. Change the function it wraps, or the directives, instead.
     (a debugger: exception code, module+offset, address, the first-chance
     exceptions before it), into the summary and `faults.md` in the
     artifact; one that does not crash again says so.
+    When that failure line is all you have, do not wait out another
+    run: the programs in `user/bin` are ordinary Windows .exe files, so
+    the one that failed runs on the development machine's own Windows
+    and prints the same check number in a second
+    (`user/bin/<program>.exe`, exit status the check number). The
+    verdict the job reached is reproduced locally with
+    `python user/windows/ci_summary.py <the artifact's windows.json>
+    --baseline user/windows/ci-passing.txt`, which names the programs
+    the baseline expects to pass and which of them did not. Two
+    cautions: the development machine is usually not the pinned build,
+    so an answer that differs between builds is only settled by the
+    job; and a COM or locale answer can depend on what the process did
+    before the call, so reproduce the program, not a probe of the one
+    call.
 - Commit messages pass through the shell: do not put backticks in a
   double-quoted `-m`; use a heredoc with `-F -`.
 - Borrowed code or a new dependency gets a `THIRD_PARTY.md` entry in the
@@ -260,7 +297,7 @@ alone prints the usage.
 |---|---|
 | `build` | kernel, DLLs, programs, `target/<profile>/gala-os.iso` |
 | `run [--headless]` | build, then boot in QEMU (UEFI) with the serial log on stdio |
-| `test` | `stub-audit`, host unit tests, `alloc-audit`, `um-test`, `replay-test`, then every boot scenario not in `PENDING` or `MANUAL` |
+| `test` | `stub-audit`, host unit tests, `x64emu-decode-check`, `alloc-audit`, `um-test`, `um-test --interp`, `replay-test`, `wasm-test` (not with `--no-wasm`), then every boot scenario not in `PENDING` or `MANUAL` |
 | `boot-test [filter]` | boot scenarios only; a filter matches names containing it, `name$` exactly that one, `a,b,c` exactly those |
 | `export-tests` | copy the built test programs and DLLs to `user/bin/`, then remake derived test data |
 | `gen-trace` | generate the wrapper of every vtable slot of gala's DLLs ("Generated code") |
@@ -269,6 +306,9 @@ alone prints the usage.
 | `screenshot [--uefi] [--at 1,3,5] [--name N] [--scenario S] [cmdline...]` | PNGs of the screen ("Screenshots") |
 | `serve <scenario> [port]` | boot a network scenario and keep it running ("Serving to a browser", "SSH into a running gala") |
 | `um-test` | the program scenarios that `runs_in_um`, in gala-um |
+| `um-test --interp [filter]` | the same programs with their code interpreted (`um --interp`): the ratchet `INTERP_PROGRAMS`, or what the filter names |
+| `x64emu-decode-check [file...]` | the x86-64 interpreter's decoder against objdump on every instruction of gala's own x64 and x86 binaries in user/bin ("The x86-64 interpreter") |
+| `wasm`, `wasm-test [filter]`, `wasm-serve [--port N] [--run=<program>.exe] [--check]`, `wasm-page <dir>` | gala in WebAssembly: build the module, run its scenarios in Node, serve the page to a browser (`--run=`: with those programs' bundle; `--check`: in Playwright's Chromium), write the page bundle the website publishes ("gala in WebAssembly", "The website") |
 | `fault-test [filter] [--sweep[=frame\|net_tx]]` | gala-um under injected failures ("Fault injection") |
 | `sim-test [filter] [--seeds N] [--seed S] [--all]` | gala-um's deterministic simulation ("Deterministic simulation") |
 | `replay-test` | record programs' inputs in gala-um and replay them, live and simulated |
@@ -434,6 +474,18 @@ unusual), Linux 5.11+ for gala-um. The first build fetches the pinned
 Limine into `target/`. The `handover_next` kernel is built into
 `target/next`.
 
+Both `handover_next` builds -- that kernel and the host unit tests
+`cargo xtask test` runs with the feature -- are made without the
+incremental cache (xtask sets `CARGO_INCREMENTAL=0` for them). They are
+built seldom, so their caches are always many commits behind the
+sources, and an incremental rebuild of the kernel's 1024 codegen units
+has produced objects referring to LLVM anonymous constants no unit
+defines: the link fails with `undefined hidden symbol:
+anon.<hash>.<n>.llvm.<id>` while the same sources build clean. Codegen
+is cached and the link is not, so a build that lands in that state fails
+the same way on every rerun; `rm -rf` of that unit's directory under
+`target/debug/incremental` is the way out.
+
 ### Environment variables
 
 | Variable | Effect |
@@ -493,8 +545,9 @@ xtask that change how a scenario boots:
 | `UEFI_SCENARIOS` | boot by UEFI (the rest by BIOS) |
 | `NET_SCENARIOS` | a network card and a host-side client ("Network tests") |
 | `HOST_PAGE_SCENARIOS` | a network card whose 10.0.2.100:80 is a page served from the host (`xtask serve-page`; "Network tests") |
+| `USB_NET_SCENARIOS` | the net scenario's user network behind QEMU's `usb-net` (a CDC-ECM function) on a `qemu-xhci`, no virtio-net card (`usb_net`) |
 | `CARD_SCENARIOS` | a network card and nothing connecting to it (the driver's set-up alone: `arm_boot`) |
-| `DISK_SCENARIOS` | a virtio-blk disk, sparse, with the most it may take on the host ("Disk tests") |
+| `DISK_SCENARIOS` | a disk, sparse, with the most it may take on the host; on virtio-blk unless `DISK_CONTROLLERS` names AHCI or NVMe ("Disk tests") |
 | `GPU_SCENARIOS` | a virtio-gpu screen ("GPU tests") |
 | `NO_I8042_SCENARIOS` | `-machine q35,i8042=off`: no PS/2 controller at all, as on a machine whose keyboard and mouse are USB alone (`no_i8042`) |
 | `SCREEN_SCENARIOS` | pixel checks through the QEMU monitor ("Screenshots") |
@@ -514,7 +567,18 @@ xtask that change how a scenario boots:
   client itself fetches at about 0.6 MB/s per connection under TCG
   (several connections, 256 KiB ranges, ROADMAP OF) and finishes its
   download in about 1650 s of TCG run time. Dump scenarios 25 s. A
-  `SINGLE_THREAD_TCG` scenario's limit doubles without KVM. Every limit
+  `SINGLE_THREAD_TCG` scenario's limit doubles on an x86-64 VM without
+  KVM (an aarch64 VM is always multi-threaded TCG, so never there). An
+  ARM64 twin (`arm_<name>`: `twin_base`; and the x64 ones, `arm_x64_*`,
+  `arm_wow64_*`: `x64_twin_base`) gets twice its scenario's limit: it
+  does that scenario's work on an emulated aarch64 guest (an x64 twin
+  translating or interpreting the x64 code as well), while CI runs the
+  scenario itself under KVM, and CI's runners take 1.25-2.3 times a
+  workstation's run time for the same twin, with the load beside it
+  (`scenario_timeout`: arm_lx_gimp 138-149 s alone here, 172-316 s on
+  CI). A twin whose interpreter-only run is past even
+  that goes in `ARM64_X64_JIT_ONLY`; measure a twin's time alone
+  (`boot-test '<twin>$'`) and allow for CI's factor. Every limit
   counts the VM's *run time*, not wall time (`xtask/src/vmtime.rs`): the
   wall time less the run-queue wait of its most-starved vCPU thread
   (`/proc/<pid>/task/<tid>/schedstat`). A VM starved by a loaded host is
@@ -728,6 +792,54 @@ imports or anything resolved with GetProcAddress; a function's slot read
 as data is disarmed where it is read, which ends its repeat
 (OBSERVABILITY "Import tracing").
 
+### Comparing a run with Windows
+
+A test program in `user/` is a freestanding Windows .exe, so the same
+binary runs on the machine you are working on. When a failure is inside
+the third-party stack -- DXVK, the Vulkan loader, Mesa's lavapipe -- that
+is the cheapest way to tell a gap of gala's from one of theirs, because
+everything except gala is the same. `d3d11_inline_copy_test` is the
+worked example, and its expected colours are what the host gives.
+
+Three runs answer three different questions. Put the exe in an empty
+directory and run it: that is real Windows, real Direct3D, and whatever
+it prints is the expected result. Copy
+`target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll` and `dxgi.dll` beside it,
+together with the Vulkan loader's `vulkan-1.dll`, Mesa's
+`vulkan_lvp.dll` and `lvp_icd.x86_64.json`, and point the loader at the
+ICD with `VK_DRIVER_FILES=<full path to the json>`: that is the same
+third-party stack gala ships, without gala, and it says whether the
+stack alone does it. Then the boot scenario says what gala adds. DXVK
+writes `<program>_d3d11.log` and `<program>_dxgi.log` beside the
+program in each case, which is what the two are compared through.
+
+gala's Vulkan layer can be added to the host run as well --
+`vk_layer_gala.dll` and its `.json` beside the program, with
+`VK_LAYER_PATH=<that directory>` and
+`VK_INSTANCE_LAYERS=VK_LAYER_GALA_shared_memory` -- because the layer
+and `gala_lock` look gala's ledger up with `GetProcAddress` instead of
+importing it, so the one binary loads in both places. Where there is no
+ledger the rows are dropped, and what records such a run is the
+program's own output.
+
+Two limits are worth knowing before reaching for this:
+
+- Without gala's layer, DXVK refuses to make a shared texture at all,
+  because lavapipe has no `VK_KHR_external_memory_win32`
+  (`Failed to create shared resource` in its log, and `GetSharedHandle`
+  answers `E_INVALIDARG`). Every shared-texture path of DXVK over
+  lavapipe is therefore reachable only where gala's layer provides that
+  extension -- which is also why a fault on one of those paths is not a
+  fault anyone else can have met.
+- With the layer but off gala, the export has no memory type to come
+  from, because the layer's handles come from
+  `\Device\SharedGpuResource` and the host has no such device: DXVK's
+  allocator fails (`Mem types: 0`) and the run dies there. A shared
+  timeline semaphore has nowhere to live there either, and says so once
+  per run (`vk_layer_gala.dll!no shared gpu device`). A host run can
+  therefore compare everything up to the first shared allocation, and
+  no further.
+
 ### Network tests
 
 VMs have no network card unless the scenario is in `NET_SCENARIOS`,
@@ -742,7 +854,9 @@ VMs have no network card unless the scenario is in `NET_SCENARIOS`,
 - A net scenario gets a virtio-net card on QEMU's user network with a
   host port forwarded to guest port 7 (TCP and UDP, the same port number
   on both; sshd's 22 for `SSH_PORT_22`). User networking needs no
-  privileges, so this works in containers and CI.
+  privileges, so this works in containers and CI. A scenario also in `USB_NET_SCENARIOS`
+  gets the same network behind a USB Ethernet adapter (`usb-net` on its
+  own `qemu-xhci`) instead of the virtio-net card.
 - Each VM leases its own host port (`PortLease`: free for both
   protocols, below the host's ephemeral range so no outgoing connection
   takes it before QEMU binds it, never given to another VM of the same
@@ -778,8 +892,13 @@ what it may take on the host, what xtask writes into the fresh raw
 image, what the image must hold afterwards).
 
 - The image is `target/.../<scenario>.disk.img` next to the ISO,
-  attached as a virtio-blk device; such scenarios boot alone and
-  not in gala-um.
+  attached as a virtio-blk device, or on the controller
+  `DISK_CONTROLLERS` names for the scenario (AHCI: a second `ahci`
+  controller with an `ide-hd`, since q35's own has the CD; NVMe:
+  `nvme,serial=gala0`); such scenarios boot alone and not in gala-um.
+  A driver change runs the scenarios of each controller
+  (`disk_test,disk_test_ahci,disk_test_nvme`, their `disk_reset*`, and
+  `persist_test,persist_nvme`).
 - Raw disk access needs an administrator, so their programs run
   `as=system`.
 - `earlier_boots` boots the same image first (each with the lines its
@@ -1172,7 +1291,12 @@ Vulkan-Headers) Vulkan on lavapipe through the Khronos loader (PREBUILT
 (user/d3d11_test, C, `build.sh`: mingw-w64's own Direct3D headers,
 nothing fetched) is Direct3D 11 on the same stack through DXVK
 (PREBUILT `dxvk`), whose `d3d11.dll` and `dxgi.dll` the scenario puts
-beside the program, never in System32. When one fails:
+beside the program, never in System32. `vk_share_test`
+(user/vk_share_test, C, `build.sh`, the same headers as `vk_test`) is
+the win32 sharing a shared Direct3D texture needs, driven from Vulkan
+alone: gala's layer and `\\.\SharedGpuResource` (ARCHITECTURE
+"Sharing a texture"), about 2 s, and `skipped` on a Windows machine.
+When one fails:
 
 - Read the ledger first: `missing export` stops a load; `missing dll`
   for d3d12/vulkan-1 is Mesa looking for drivers, D3DKMT* and
@@ -1182,6 +1306,24 @@ beside the program, never in System32. When one fails:
   0x180000000+<offset>` names the loader's source line (its PDB is
   unpacked beside it; the loader's source is
   github.com/KhronosGroup/Vulkan-Loader at the same version).
+- A captured frame inside the shipped `d3d11.dll` is an offset into a
+  stripped binary, so the name comes from building DXVK from source and
+  resolving the RVA against its symbol table: clone the tag with its
+  submodules (`git clone --branch v3.2 --recurse-submodules`, since the
+  release snapshot under `target/prebuilt` carries none), build it with
+  meson and the mingw-w64 cross file, and `objcopy --strip-debug` the
+  result, which takes it from about 380 MB to something a scenario can
+  ship. Swap in only `d3d11.dll`: DXVK's own release is built against
+  the UCRT apisets while Ubuntu's mingw targets `msvcrt.dll`, so a
+  self-built `dxgi.dll` asks gala's `msvcrt` for `ceil`/`ceilf` and
+  `_wfopen_s`, none of which it exports, though the real `msvcrt.dll`
+  exports all three (`ceil`/`ceilf` are unwritten; `_wfopen_s` is
+  written, but in `user/msvcrt/src/ucrt/`, which is `cfg(ucrt)` and so
+  builds gala's `ucrtbase.dll` rather than its `msvcrt.dll`) -- the DLL
+  fails to load and the program dies with
+  `0xc06d007e` before it ever has a device. A self-built `d3d11.dll`
+  imports neither and runs beside the release `dxgi.dll`. Such a run
+  measures DXVK and is never a pass; put the release DLL back after it.
 - `d3d11_test: skipped (no device, hr ...)` means DXVK found no Vulkan
   device: read the Vulkan points below first, since DXVK is above the
   same loader. DXVK's own messages are in the serial log, and its
@@ -1191,6 +1333,19 @@ beside the program, never in System32. When one fails:
   no driver: the Drivers key (the scenario's `registry` module), the
   manifest and `vulkan_lvp.dll` in System32, and `dxgi.dll` (the loader
   takes no driver from the key without a DXGI factory).
+- Sharing that refuses (a texture made unshared, E_INVALIDARG where a
+  shared handle belonged) is read out of the ledger's
+  `vk_layer_gala.dll!...` rows, in the order the layer goes through:
+  no `layer negotiated` means the loader never loaded the layer (the
+  `ImplicitLayers` value, the manifest and the DLL in System32 -- the
+  scenario's `registry` module and its two files); `shared image
+  format refused` means the driver refused the query below the layer;
+  `no shared gpu device` means `\\.\SharedGpuResource` did not open
+  (the kernel's device, `nt::sharedgpu`); `host pointer refused` means
+  lavapipe would not import the section; and `allocation chain
+  structure` carries the sType the layer did not expect, which is what
+  a newer DXVK sending something else looks like. `vk_share_test`
+  fails on its own before `office_word` does.
 - Mesa's own `MESA:` lines are in the serial log.
 - A frame that renders (the read-back pixels are right) but is not on
   the screen is user32's presentation of a kept DC (ARCHITECTURE
@@ -1293,7 +1448,26 @@ beside the program, never in System32. When one fails:
   (`XTASK_SHARD` splits the set but each shard still fills the host), so
   on a machine that size check such a scenario with `boot-test '<name>$'`,
   which always boots it alone, and read a suite run's timeouts against
-  that.
+  that. The `arm_*` scenarios are the same thing for a different reason:
+  they have no KVM and every guest instruction is translated, so they
+  cost far more host CPU than the time they are given. On the i9 above
+  `arm_start_menu` reached its 120s limit in a suite run at load 18.21
+  and passed alone in 19.4s in the kernel; `boot-test` prints a health
+  line for the scenario it ran (how many of its last 30 runs failed)
+  which says whether to believe a suite verdict at all.
+- **An `arm_*` failure on an idle host is not that.** `arm_gui_test`
+  reached its 120s limit twice at load 0.15 and passed alone at 24.6s in
+  the kernel on the next run, so the translation cost above does not
+  cover it: the guest wedges about 2.8 seconds in, right after the
+  clock's RTC check, with CPU 0 stopped below the kernel's image, CPU 1
+  at `PC=0` and no answer to the NMI, which is why no state dump reaches
+  it. The serial log holds the very line the scenario waits for
+  (`gui_test: painted`) because the check is a screen check and the
+  machine died before the console reached the framebuffer, so read the
+  log before calling such a failure the screen's. Whose it is comes from
+  `target/report/history.jsonl`, which carries every run's verdict with
+  its commit: the same failure sits at an older commit there, so it is
+  not the branch in hand. ROADMAP AR tracks it.
 - **A scenario can want more CPU than a small host has.**
   `winsock_async_test` runs 1000 non-blocking connects while four threads
   keep every CPU busy, and on the i9 above it wants more than its 120s
@@ -1350,18 +1524,25 @@ ARM64 host); about 4 s to the kernel, most of it the firmware.
 
 ### QEMU
 
-xtask runs a pinned QEMU (`QEMU_VERSION` in xtask, 11.1.3), built by
-`cargo xtask qemu` into `~/.cache/gala-qemu/<version>` (downloaded from
-download.qemu.org, SHA-256 checked, `x86_64-softmmu` and
-`aarch64-softmmu` with user networking; a prefix with only the first is
-built again, and CI's cache key names both).
+xtask runs a pinned QEMU (`QEMU_VERSION` in xtask, 11.1.3) with gala's
+patches (`QEMU_PATCHES`, the files in `xtask/qemu/`), built by `cargo
+xtask qemu` into `~/.cache/gala-qemu/<QEMU_BUILD>` (`11.1.3-gala1`:
+downloaded from download.qemu.org, SHA-256 checked, patched,
+`x86_64-softmmu` and `aarch64-softmmu` with user networking; a prefix
+with only the first is built again, and CI's cache key names both).
+
+- A change to `QEMU_PATCHES` bumps `QEMU_BUILD`'s patch level and CI's
+  cache key with it: the prefix is looked up by name alone, so an old
+  build under the same name would be run as if it were patched. The
+  one patch, `aio-main-loop-wakeup`, fixes the lost main-loop wakeup
+  below (ROADMAP AR); it goes when a QEMU release with a fix is pinned.
 
 - `XTASK_QEMU=<path>` overrides it; without either, xtask uses
   `qemu-system-x86_64` from PATH and says so once. Every run prints which
   QEMU it uses.
 - Build dependencies (Ubuntu): `libglib2.0-dev libpixman-1-dev
   libslirp-dev flex bison ninja-build python3-venv libfdt-dev zlib1g-dev
-  pkg-config bzip2`. CI builds it once and caches it. `python3-venv` is
+  pkg-config bzip2 patch`. CI builds it once and caches it. `python3-venv` is
   what provides `ensurepip`, which configure's own venv needs, and
   `bzip2` is needed although nothing unpacks a `.bz2` here. Configure
   does report "Compiler for language cpp ... not found" and "Program
@@ -1387,6 +1568,22 @@ built again, and CI's cache key names both).
   distribution QEMU can produce what looks exactly like a kernel that
   never starts, and the first question about any such failure is which
   QEMU ran.
+- A guest halted in WFI whose timer expired long ago, with QEMU's main
+  thread asleep in `ppoll` with a timeout of about INT32_MAX seconds
+  (`/proc/<pid>/syscall`: 271, its third argument points at the
+  timespec), is a main-loop wakeup QEMU lost (ROADMAP AR "Next" 3), not
+  a guest that stopped ticking. The pinned build carries the fix for
+  the one path known (a vCPU's block write polling the main loop's
+  AioContext), so on it such a state is a new path, or a QEMU that is
+  not the pinned build. Anything that runs the main loop (a
+  monitor command, gdb's attach) ends the hang and hides it, so read the
+  state first without touching QEMU: the threads' `syscall` and `wchan`
+  under `/proc/<pid>/task`, the eventfd counts in `/proc/<pid>/fdinfo`,
+  and QEMU's own timer list (`main_loop_tlg`) and bottom halves
+  (`qemu_aio_context`) read from `/proc/<pid>/mem` at the pinned
+  binary's symbols (`nm`; it has debug info, so `gdb -batch -ex 'ptype
+  /o struct QEMUTimerList' <binary>` gives each layout without a
+  process).
 - QEMU TCG (8.x) has no x2APIC: boot tests exercise only the xAPIC path;
   the x2APIC path runs only under KVM.
 - A cloud container is ephemeral: run `cargo xtask qemu` in the
@@ -1482,6 +1679,312 @@ file>`, the scenario's DLLs from user/bin as
 `um --cpus=2 --dir=jdk/bin <modules> .../bin/java.exe C:/gala/Hello.java`:
 javac and the program in about 3.5 s, so hundreds of runs take minutes.
 
+### gala in WebAssembly
+
+The kernel's NT layer and desktop built for WebAssembly (`--features
+web`) and run in Node or a browser page (docs/GALA_WEB.md, ROADMAP WA).
+`cargo xtask wasm-test` builds the module (about a minute clean) and
+runs `wasm::WASM_SCENARIOS` in Node: `wasm_desktop` is
+`desktop_at_boot`'s screen check (`SCREEN_SCENARIOS`, the same steps
+as QEMU's), its QEMU monitor input translated to page input by
+`wasm::web_input`; `wasm_hello` and `wasm_<program>` for each of
+`WASM_PROGRAMS` run programs (translated: "The translator to
+WebAssembly" below) from a bundle xtask makes
+(`target/wasm/<scenario>.bundle.bin`), node-run.mjs exiting with the
+program's status, which the scenario compares; `wasm_gui_test` and
+`wasm_launch` are GUI programs' screen checks (a program's window,
+programs started from the desktop), with the page's bundle (about 100
+s for all of them on 4 processors). A failed program scenario's command
+is printed: rerun it as is. The bundle takes each program from
+`user/bin`, not from a fresh build: after changing a test program, run
+`cargo xtask export-tests` before `wasm-test`, or the web runs the
+checked-in binary.
+CI runs it in its own `wasm` job (the linux job's
+`cargo xtask test --no-wasm`). `cargo xtask wasm-serve` serves the page
+on 127.0.0.1:8080; `--check` loads it in Playwright's Chromium.
+
+- **A change to the NT layer or the desktop reaches WebAssembly too**:
+  `cargo clippy -p kernel --lib --features web --target
+  wasm32-unknown-unknown -- -D warnings` (CI's Clippy step) is the
+  quick check; `wasm-test` the real one. Every new `nt::platform`
+  method needs a web implementation (or a default), as a hosted one.
+- **Only xtask builds the module** (`wasm::build`: `-Zbuild-std`, its
+  flags, `RUSTC_BOOTSTRAP=1`, `target/wasm`); a plain `cargo build -p
+  gala_wasm` makes a module without shared memory, which the page
+  refuses (`the module's memory is not shared`).
+- **A program that passes in gala-um `--interp` but not as a wasm
+  scenario** is the web platform's to explain (its threads, clock,
+  Workers), not the interpreter's: they share it. Add a program to
+  `WASM_PROGRAMS` as it passes, or name why it is left out.
+- **A screen step waits for an event, not a time**: interpreted, a
+  window takes seconds to paint (Explorer about 12 s), and how many
+  depends on the machine. A step's `after` names the line that says the
+  program got there, a GUI program's `window: <image> is input idle`
+  for its first paint, and its pixels are then checked within
+  PIXELS_WAIT. The log notes when each step's line came and its pixels
+  matched (`xtask: step N: ...`).
+- **A program that gives a new thread a moment** (to block, to start)
+  depends on the pool of started Workers: a thread started on a new
+  Worker shows in the log (`web: thread N (...) started T ms after it
+  was made, on a new Worker`) and in `web: thread starts: ...` at
+  `run=`'s end; a burst of more threads than the pool's 4 is one.
+- **A Clippy check for wasm32 leaves `target/wasm32-unknown-unknown`**
+  (about 250 MB) beside `target/wasm`; delete it when short of disk.
+- **A wasm-test check reads the log only where it is known whole**: a
+  reply on node-run's standard output says nothing of how much of its
+  standard error xtask has read (two pipes, two reader threads). After
+  `end` or `dump`, `ask_logged` waits for node-run's `web: page:
+  command N answered` line; after a `run=` program, `finished` waits for
+  the end of standard error. A check added after any other reply, or a
+  sleep in place of those, misses lines now and then under load (an
+  expected line "missing" that the kept log holds).
+- **A file the page's Workers import is in `PAGE_LOADER`** (and in
+  `served()` for `wasm-serve`): a module a Worker imports that the page
+  bundle lacks fails every thread (`a Worker failed`) in the browser
+  only, Node reading it from the tree. xtask's
+  `the_loaders_imports_are_published_and_served` checks it.
+
+### The translator to WebAssembly
+
+`kernel/x64wasm` and `kernel/src/web/jit.rs` (ARCHITECTURE "The
+translator to WebAssembly", ROADMAP WA milestone 6). Its checks:
+
+- `cargo test -p x64wasm --release` (Node on the PATH, or
+  `X64WASM_NODE=<node>`; run by `wasm-test` without a filter and so by
+  `cargo xtask test`): each translated form against x64emu from 40
+  states, random programs, loops, code on missing pages, the helpers;
+  every module through `WebAssembly.validate`. Debug builds take
+  minutes. A new translated instruction gets its forms in
+  `tests/diff.rs`'s lists; one left to the interpreter, its refusal.
+- `cargo xtask wasm-test --x64wasm=<off|on|diff> [filter]`: the
+  scenarios in that mode (appended to each command line that names
+  none). `diff` compares every block with the interpreter (about 5
+  min for the whole list; `on` about 4, `off` 3); `wasm_diff_<program>`
+  (`WASM_DIFF_TWINS`) runs in diff mode always, `wasm_interp_<program>`
+  (`WASM_INTERP_TWINS`) with the interpreter alone. A divergence is
+  `x64wasm: diverged at <rip> ...` with both register sets and the
+  block's bytes; every scenario fails on it (`FAILURE_LINES`).
+- Each process's `x64wasm:` line says how much ran translated, what
+  left translated code and what was dropped; the opcodes it ran most in
+  the interpreter (`x64emu:` top line) are what to translate next.
+
+Pitfalls:
+
+- **The crate's tests write their modules under `target/tmp`**
+  (`CARGO_TARGET_TMPDIR`, about 190 MB after a run): deleting it is
+  safe, the tests make it again.
+- **A compile pauses the thread** (0.2-2 ms, more on a loaded
+  machine): a test program that assumes two reads of the clock are at
+  most one tick apart fails now and then; it checks what Windows
+  promises instead (kernel32_sys_test's GetSystemTimeAsFileTime is
+  between two reads, not one of them).
+- **A program slower translated** compiles more than it runs (code
+  that changes, as smc_test's, or runs once): the `x64wasm:` line's
+  compile time and modules dropped show it.
+
+### The x86-64 interpreter
+
+`kernel/x64emu` (ARCHITECTURE "The x86-64 interpreter", ROADMAP WA
+milestone 2). Its checks, all in `cargo xtask test`:
+
+- `cargo test -p x64emu`: the unit tests and `tests/native.rs`, the
+  oracle that runs each integer instruction natively and interpreted
+  (x86-64 hosts). A new instruction with flags gets its cases there
+  (its native `asm!` text and its bytes), with the flags the SDM leaves
+  undefined for it masked in `defined`; a floating-point one gets an
+  `fp!` case (`fp_cases`), run under random MXCSR settings; an x87 one
+  an `x87!` case (`x87_cases`), run from random FXSAVE images (operands,
+  RC, PC, masks, stack) and compared through the whole image.
+  `X87_RUNS=<n>` sets the runs per x87 case (3000 by default; before a
+  commit that touches `fp80.rs`, `fp80t.rs` or `x87.rs`, run it with
+  100000 or more in a release build: `cargo test --release -p x64emu
+  --test native x87`), `X87_ONLY=<text>` keeps the cases whose
+  instruction text has it. A mismatch prints the input, native and
+  interpreted images: the SDM leaves many corners open (ARCHITECTURE
+  "x86 programs on ARM64", x87), and the processor's answer is the one
+  to take.
+- `user/x87_test` (scenario `x87_test`, twin `arm_x87_test`): x87 cases
+  with the processor's results in `want.rs`. A case added to
+  `cases.rs` needs its row there, recorded by running `harness.rs` and
+  the cases natively on an x86-64 host (a small host program that
+  includes both and prints each case's `Want`). The x86-64 scenario
+  passes under KVM only: TCG's x87 is not the processor's (no
+  precision control, no C1, no stack faults, FSIN through binary64;
+  ROADMAP "Defects known").
+- `user/xm_test` (scenario `xm_test`, twins `arm_x64_xm_test`,
+  `arm_x64_interp_xm_test`, `arm_x64_diff_xm_test`, `wasm_xm_test`):
+  #XM as 64-bit code sees it; x87_test checks what 32-bit code sees.
+  TCG raises no #XM at all (the instruction completes as if masked), so
+  the x86-64 scenario passes under KVM only; on a TCG host,
+  `cargo xtask um-test` runs it on the host's own processor (gala-um),
+  and `um-test --interp xm_test` in the interpreter.
+- `user/isa_test` (the `isa_test` scenario, also in the ratchet and run
+  natively by gala-um): what the oracle cannot reach, with the
+  processor's results written in; a case added there passes natively
+  before it is expected of the interpreter.
+- `cargo xtask x64emu-decode-check [file...]`: every instruction GNU
+  objdump finds in gala's own x64 binaries in user/bin, and its x86
+  ones (decoded in 32-bit mode), must decode to objdump's length. Never point it at a Microsoft binary
+  (CLEAN_ROOM). A mismatch prints the bytes and both readings;
+  objdump's own quirks (a prefix it shows as an instruction of its own,
+  FWAIT merged with the next x87 instruction, VIA's PadLock) are
+  handled in `x64emu_check.rs`.
+- `cargo xtask um-test --interp [filter]`: gala-um scenarios with
+  `um --interp` (the filter as `boot-test`'s: a substring, `name$`, or
+  a comma list; `_` tries nearly all). Without a filter it runs the
+  ratchet `INTERP_PROGRAMS` (about 100 s in a debug build): a program
+  that passes is added there in the same commit as what made it pass;
+  one that takes seconds interpreted is left out, named in the list's
+  comment. A failure prints the repeat command line.
+
+When an interpreted program fails, look first for `x64emu:
+unimplemented instruction <bytes> (...) at <rip> (<module+offset>)` in
+its output (and the `ledger:` row `x64emu ...`): the instruction to
+implement, the branches it came by, then the #UD's crash report. The
+bytes are enough to find the instruction in the SDM; for gala's own
+binaries `objdump -d` around the offset is allowed, for Microsoft's
+never (CLEAN_ROOM).
+
+Pitfalls:
+
+- **An instruction that faults must leave no trace**: read and check
+  everything that can fault (loads, then the one store) before writing
+  a register or a flag; the tests of a new instruction include its
+  faulting form.
+- **Clean room**: the SDM, the APM and the processor's observed
+  behaviour only; no other emulator's source.
+
+### The x64 JIT
+
+`kernel/x64jit` (ARCHITECTURE "The x64 JIT on ARM64", ROADMAP XT step
+2). Its checks, all in `cargo xtask test`:
+
+- `cargo test -p x64jit`: the encoder's golden words (`golden.rs`: each
+  form's word as the Arm ARM encodes it, written out by hand) and the
+  logical-immediate encoder against the manual's DecodeBitMasks.
+- `cargo xtask x64jit-check`: the same golden words disassembled by
+  llvm-objdump (the toolchain's `llvm-tools`, else PATH's) must read as
+  the table's text. A new encoder form gets a golden row: its text as
+  the pinned toolchain's llvm-objdump spells it (it differs between
+  LLVM versions: `#0xc`, not `#12`) and its word from the manual.
+
+- `cargo test -p x64jit --test diff`: the translator on the AArch64
+  simulator (`tests/sim`) against the interpreter and the processor:
+  `native` (each translated form, as x64emu's oracle) and
+  `random_programs` (6000 random programs; `X64JIT_FUZZ_ROUNDS=<n>` and
+  `X64JIT_FUZZ_SEED=<n>` for a longer or another run, `--release` for
+  speed: 200,000 rounds take about 30 s). A failure prints the round
+  and the program's bytes; rerun with its seed.
+- A new translated instruction gets its native case (`CASES`, its
+  bytes from an assembler, e.g. `clang --target=x86_64-linux-gnu -c`,
+  then `objdump -d --insn-width=16`: without the width objdump splits a
+  long instruction over two lines) and its opcode in the random
+  programs' lists. The simulator learns any A64 form it does not know
+  from the Arm ARM's pseudocode, never from the encoder.
+- In the kernel the JIT is on by default (`x64jit=on`); `x64jit=off`
+  forces the interpreter alone. The x64 twins (`arm_x64_<name>`,
+  `ARM64_X64_TWINS`) run translated, and each again as
+  `arm_x64_interp_<name>` with `x64jit=off`. What a run did is
+  the per-process `x64jit:` line (instructions in translated code and in
+  the interpreter, blocks, faults, unaligned accesses, blocks dropped by
+  cause, pages left to the interpreter, cache reused), its second line
+  `run most in the interpreter` (the opcodes left to the interpreter,
+  counted each time one runs: what to translate next) and the ledger's
+  `x64jit <opcode> interpreted` rows (where: one row per block that
+  stops there, counted at translation, not per run).
+  To tell a JIT bug from a program's, run the same twin with
+  `x64jit=off` (`arm_x64_interp_<name>`): the interpreter is the
+  reference.
+- `x64jit=diff` tells a translator bug from a program's without a
+  second run: the `arm_x64_diff_*` twins, or any boot with it. Read
+  the `x64jit: diverged at` lines: what differed first, then both
+  sides' registers (`r0`..`r15` are rax..r15), the block's guest bytes
+  (disassemble them with `objdump -D -b binary -mi386:x86-64`) and its
+  host words (llvm-objdump of the words as AArch64). A store the shadow
+  makes is looked up by the frame's byte, not the guest address: keyed
+  by address, a load through a second mapping of the frame missed it
+  and reported a divergence that was the shadow's.
+- Chaining: `chain_test` runs on x86-64, natively and interpreted in
+  gala-um, and in both twin lists; it prints `chain_test: work took N
+  ms`, the number to compare between runs of one machine (interpreted,
+  translated). The `x64jit:` line's instructions per entry say how
+  long chains run, its links, undone links, table fills, budget and IRQ
+  ends what chaining did. `cargo test -p x64jit --test diff
+  chained_loops` is the host check of the chained harness.
+- Self-modifying code: `smc_test` runs on x86-64, in gala-um
+  (`um-test 'smc_test$'`, `--interp`) and in both twin lists. A stale
+  translation shows as a wrong return value (`check N got X want Y`);
+  the `x64jit:` line's drop counters say whether the write was seen.
+  The `xmodify_test` twins take about 150 s each under TCG (one vCPU
+  thread); filter with a substring (`boot-test x64_jit_xmodify`), the
+  filter is not a regex.
+- Memory ordering: `tso_test` runs on x86-64 and in the translated and
+  interpreted twins (two threads pinned to processors 0 and 1). Its
+  `sb:` line counts the store-to-load reorderings the machine showed
+  (allowed; 0 means the run could not have caught a missing fence),
+  the others the forbidden outcomes. `cargo test -p x64jit --test diff
+  locked_forms` checks each LOCKed form against the interpreter on the
+  host. The probe's line says what the processor gave the JIT (`LSE`,
+  `loads LDAPR` or `LDAR`).
+
+Pitfalls:
+
+- ADDS with a negated immediate is not SUBS (C and V differ); an x86
+  ADD of a negative immediate is an ADDS of the value in a register.
+- An instruction's memory accesses come before any change to the guest
+  state, a C polarity flip (CFINV) included: a fault maps back to the
+  state at the instruction's start. ADC and SBB with a memory
+  destination need C before their store, so they are the
+  interpreter's.
+- A branch patched after a flag fix-up: take its index after the
+  fix-up is emitted, not before.
+- An instruction that keeps some flags (a rotation, BT, a shift by a
+  CL that may be 0) makes C x86's (`normal`) after its store, and
+  nothing it still needs may sit in x17 then: without FEAT_FlagM the
+  flip is MRS/EOR/MSR through x17 (the random programs run both).
+- A failed CAS does not write; x86's failed CMPXCHG does (and faults
+  on a read-only page). The translated CMPXCHG adds 0 atomically when
+  the values differ, before the flags change, so the fault comes where
+  x86's would and the interpreter redoes the instruction.
+- Translated code owns V0-V15 only between `xmm_in` and `xmm_out`
+  around the call: anything the kernel reads of a thread's XMM state
+  (the interpreter, a context, a diff) reads `Cpu::xmm`, never V
+  registers. A plain LDR/STR Q needs its DMB for x86's order.
+- A data abort's ESR is not x86's error code: an atomic's says nothing
+  x86 would of read or write, an unaligned access crossing a page may
+  name its first byte. Every fault in translated code is the
+  interpreter's to raise; never build a #PF from the ESR.
+- `jit::is_call_frame` tells a JIT exit by where its frame is (below
+  the caller's registers, not at the kernel stack's top): anything that
+  returns to EL0 must keep SP_EL1 at the stack's top except
+  `gala_aarch64_jit_call`, and nothing may run the user-return hook on
+  such a frame (its registers are mid-block).
+- The cache's scratch buffers are shared by the translator and the
+  probe: allocate them whole (`scratch_ready`) before either writes.
+- Guard a page (`guard_code_4k`) before the translator reads its
+  bytes, never after: a write between the read and the guard would
+  leave a stale block nobody drops.
+- A kernel path that writes user memory other than through
+  `UserSpace::copy_in` must unguard first (`UserSpace::unguard_code`):
+  a guarded page is read-only for the processor, and the blocks of
+  that page must go before the bytes change.
+- An `svc` exit's frame holds the address after the `svc`
+  (`frame.ip() - 4` is the exit): `Cache::chain` and `Cache::left`
+  find the block and the link from it.
+- The budget in x28 is the chain's accounting: a block takes its count
+  at its entry, so a fault in it gives back the instructions of the
+  block from the faulting one on, and an IRQ's mark (2^62) is added
+  back before anything reads it. A translated sequence that touched
+  x28 (or x27) would break both; the translator never allocates them.
+- Undo a block's links and empty its table slot when it is retired,
+  not when it is freed: once retired nothing may reach it anew, and a
+  freed block's words are another block's.
+- A dropped block's memory is reused only two epochs later
+  (`Cache::reclaim`): a thread may still be inside it. Every return
+  from `jit::call` must reach `Cache::left` (through `jit_left`), or
+  the epoch never advances and no memory comes back (the `x64jit:`
+  line's `KiB of the cache reused` stays 0).
+
 ### Disk space
 
 ISOs of the runtime scenarios are 120-470 MB each, about 50 MB for the
@@ -1508,7 +2011,9 @@ rest.
 - Low on disk, a few user programs can be built alone into a scratch
   target directory with xtask's flags (`cargo build --release --target
   x86_64-pc-windows-msvc --config 'target.x86_64-pc-windows-msvc.rustflags=
-  ["--remap-path-prefix=<cargo home>=/cargo"]' -p gala -p ...`); the
+  ["--remap-path-prefix=<cargo home>=/cargo",
+  "--remap-path-prefix=<sysroot>/lib/rustlib/src/rust=/rustc/<commit>"]'
+  -p gala -p ...`); the
   output is byte-identical to `export-tests`'s when no other program of
   the batch shares a dependency with different features (`cargo tree
   --workspace -i <crate>` tells).
@@ -1585,9 +2090,17 @@ the Rust build (the cargo registry; `target/`'s per-triple directories,
 `target/next` and the host's deps, build scripts and fingerprints;
 `target/cache-stamp`) before any cargo command, and save it from main's
 pushes only (one boot shard; pull requests read it), keyed
-`gala-target-boot-<sha>` and `gala-target-images-<arch>-<sha>`, the newest
-restored by prefix. `CARGO_INCREMENTAL=0` there: no incremental data in
-the caches. Cargo's freshness is by file time, which a checkout sets to
+`gala-target-boot-<hash>-<sha>` and `gala-target-images-<arch>-<hash>-<sha>`, the newest
+restored by prefix. The key's prefix holds the hash of
+`rust-toolchain.toml` (`gala-target-boot-<hash>-<sha>`): what a crate
+compiles to depends on the toolchain's components as well as its version,
+and cargo's fingerprints do not see components, so a cache from another
+toolchain file is never restored (with `rust-src` installed, rustc writes
+the library's local paths into the panic locations of the generics it
+instantiates, without it `/rustc/<commit>/...`; dependencies cached from
+before `rust-src` and rebuilt ones then differ in those references, and
+the kernel hot swap scenarios find code changed that was not).
+`CARGO_INCREMENTAL=0` there: no incremental data in the caches. Cargo's freshness is by file time, which a checkout sets to
 now: `.github/restore-mtimes.sh` dates every tracked file 2000-01-01 and
 the files changed since the cache's commit (its stamp, `git diff`) now,
 so only those crates rebuild; without a stamp, or when that commit
@@ -1652,6 +2165,11 @@ built it (no `events_host`: no semihosting host need answer). The website's "Try
 them, with the QEMU commands that boot them (`images` in
 `web/src/content.ts`; a change to the image names or the demo changes it
 too).
+The same workflow's `page` job publishes the page bundle of "gala in
+your browser" (`cargo xtask wasm-page`) to `web/latest/` the same way:
+main's latest green commit, skipped when `web/latest/manifest.json`
+names it already, the files then manifest.json, read back as the
+website's build reads it ("The website").
 
 ### The update feed
 
@@ -1742,9 +2260,57 @@ where the site learns it.
 
 - `cd web && npm install` once, then `npm run dev` for the dev server,
   `npm run build` to build (client bundle, server bundle, then
-  `prerender.mjs` renders the page into `dist/index.html` and
-  `dist/ar/index.html` and deletes the server bundle), `npm run preview` to serve `dist/`, `npm run typecheck`
-  for `tsc --noEmit`.
+  `fetch-page.mjs` takes the published page bundle into `dist/try/`, then
+  `prerender.mjs` renders the pages into `dist/index.html`,
+  `dist/ar/index.html`, `dist/try/index.html` and `dist/ar/try/index.html`
+  and deletes the server bundle), `npm run preview` to serve `dist/`, `npm run typecheck`
+  for `tsc --noEmit`, `npm run check-try` for the browser page's check
+  (below).
+- **"gala in your browser" (`/try/`, `/ar/try/`; docs/GALA_WEB.md "The
+  published page") runs a page bundle the website does not build.** The
+  kernel compiled to WebAssembly is the system's to build, so the hand-off
+  goes one way, through a published file, and neither pipeline starts the
+  other: images.yml's `page` job (the system's pipeline, main's latest
+  green commit, nightly) runs `cargo xtask wasm-page` and uploads the
+  bundle to `https://updates.gala-os.com/web/latest/` (manifest.json
+  last); `npm run build` (`web/fetch-page.mjs`) takes it from there,
+  checks every file against the manifest's size and SHA-256 and fails
+  naming what is missing or different. Why this and not an artifact of
+  CI's run or a GitHub release: it is the scheme the downloadable images
+  already use (same bucket, same "latest of main's green commits", same
+  credentials), it needs no token to read (artifacts expire and need
+  one; a release would add a second kind of release beside the update
+  feed's), and it never makes a website change wait for a kernel build.
+  A newer bundle reaches the site through website.yml's nightly schedule
+  (04:41 UTC, after images.yml), which rebuilds and publishes only when
+  the published bundle's commit is not the live page's
+  (`gala-os.com/try/manifest.json`); a manual run of the Website workflow
+  does it at once.
+- **Building the site locally**: without network access to the bucket,
+  or to try a loader not published yet, `cargo xtask wasm-page
+  ../target/wasm/page` from the repository root and then
+  `GALA_PAGE_DIR=../target/wasm/page npm run build` in `web/`
+  (`GALA_PAGE_URL=<url>` names another published copy). A bundle built
+  from a tree with changes says so (`"dirty": true`), and website.yml
+  refuses one.
+- **The page's check**: `npm run check-try [-- <screenshot.png>]` after a
+  build serves `dist/` without COOP/COEP headers (as Pages does) and, in
+  Playwright's Chromium, presses Start, sees the service worker take the
+  page and the page come back cross-origin isolated, the desktop live and
+  File Explorer started from its tile (wasm/js/desktop-check.mjs, the
+  checks `wasm-serve --check` runs), the analytics tag loaded on the
+  isolated page, the home page outside the worker's scope, and the Arabic
+  page isolated by its own copy. About a minute. Playwright is taken from
+  where Node finds it (`NODE_PATH="$(npm root -g)"` after `npm i -g
+  playwright@1.63.0`, as website.yml does).
+- **The service worker** (`web/public/try/coi-sw.js`, copied to
+  `dist/ar/try/` by prerender.mjs: a worker's scope is at most its own
+  directory) rewrites only the page's own same-origin responses. A
+  cross-origin resource on the page must pass COEP itself: CORS (the
+  analytics tag carries `crossorigin="anonymous"`; its host answers
+  `Access-Control-Allow-Origin: *`) or a `Cross-Origin-Resource-Policy`
+  header. A new third-party resource on the try page that has neither is
+  blocked there, which the check's console errors show.
 - `web/public/` is copied verbatim into `dist/`. Two files there matter to
   Pages: `CNAME` (the custom domain; without it Pages serves the site at
   the project path and the apex domain 404s) and `.nojekyll` (Pages
@@ -1760,7 +2326,13 @@ where the site learns it.
   in `ar.ts` like any English text, so keep titles short and put the
   detail in the Note column. `website.yml` runs on changes to
   `docs/ROADMAP.md` for this reason, and ci.yml's `changes` job already
-  counts the roadmap as website-only.
+  counts the roadmap as website-only. **The data module `roadmap.ts` and
+  the component `Roadmap.tsx` differ only in case**, so a Windows
+  checkout cannot hold both files and neither `npm run typecheck` nor
+  `npm run build` can run there (tsc reports the two paths as one file
+  in two casings): on a Windows machine, run the website's checks from a
+  Linux checkout with a Linux Node, and expect `git status` in the
+  Windows checkout to disagree about one of the two.
 - **The API coverage section draws `web/src/coverage.json`**
   (`src/Coverage.tsx`), which is measured, not built: see "API coverage"
   below.
@@ -1796,10 +2368,19 @@ where the site learns it.
 - **CI** (`.github/workflows/website.yml`): a pull request touching
   `web/` builds and typechecks the site; a merge to main builds it and
   publishes it to GitHub Pages (`actions/deploy-pages`; the repository's
-  Pages source is "GitHub Actions"). The build asserts what a silent
+  Pages source is "GitHub Actions"); the nightly schedule does the same
+  when a newer page bundle was published. The build asserts what a silent
   regression would cost: the domain files, real markup rather than an
-  empty shell, the Arabic page present and right to left, the crawler files agreeing with each other, and the
-  analytics script still carrying its site id.
+  empty shell, the Arabic page present and right to left, the crawler files agreeing with each other, the
+  analytics script still carrying its site id, and the browser page
+  published whole (both languages' pages, the service worker in both
+  scopes, the home pages' links, the sitemap entry, every file of the
+  bundle its manifest's and from a commit's tree), then runs
+  `check-try` on the result. Every job after `newer` (which runs only on
+  the schedule) needs `always()` in its condition: GitHub skips a job
+  when any job before it in the chain was skipped unless its condition
+  names a status function, so without it a merge builds the site and
+  never deploys it.
 
 ### API coverage
 
@@ -1837,9 +2418,61 @@ and does not count):
   ```
 
   The JSON records the date and gala's commit, which the page shows.
-- Neither figure sees GetProcAddress lookups or COM methods, and an
-  export that exists may do only part of its job; the page says so.
-  Recording the lookups is ROADMAP AG step 9.
+- **What a program looks up at run time**: an import table names
+  nothing a program finds with GetProcAddress, so the two figures above
+  would miss every export it finds that way. kernel32's GetProcAddress
+  records each lookup, found or not, as a ledger row
+  (`<dll>!<export>(looked up by <module>)`, OBSERVABILITY
+  "Missing-features ledger"), and `tools/lookup_survey.py` turns a run's
+  rows into the answer `import_survey.py` gives for a PE file: which
+  modules the program asked for exports in, which names it asked for,
+  which were found, grouped by the module that asked. The input is a
+  boot scenario's serial log:
+
+  ```sh
+  XTASK_TIMEOUT=300 cargo xtask boot-test '<scenario>$'
+  python3 -I tools/lookup_survey.py target/debug/test-<scenario>.serial.log
+  python3 -I tools/lookup_survey.py --names <log>   # the found names too
+  ```
+
+  Pass `ledger_except=register_frame` in the scenario's command line
+  when the run is only for this: libgcc's
+  `__register_frame`/`__deregister_frame` probe is a pair of rows per
+  module loaded (90 of the 132 a Word startup leaves) and is no gap.
+  Two things the report says about the log and not about gala: a name
+  that was not found is `absent` or a `stub` by the gap row the loader
+  left beside the lookup (`missing export`, `stub refused`), which is
+  the difference between adding an export and writing its body; and gap
+  rows with no lookup row of their own are listed apart -- a lookup made
+  through ntdll's LdrGetProcedureAddress instead of GetProcAddress, or a
+  log older than the lookup rows, neither of which records a caller.
+- A run's lookups go into a program's measure with `--lookups
+  <key>=<log>`, the key its `target/prebuilt` directory (`chromium`,
+  `python`, ...) or `office`:
+
+  ```sh
+  python3 -I tools/api_coverage.py target/x86_64-pc-windows-msvc/release \
+      <windows-exports dir> target/prebuilt <office-survey dir> \
+      --lookups office=target/failed/office_word.log > web/src/coverage.json
+  ```
+
+  Every (dll, export) pair the import tables did not already hold counts
+  as a `dynamic` import of that program, scored by the same rules, and
+  the program's entry gains a `dynamic` block with how many there were
+  and how many the run itself found nothing for. The program's own DLLs,
+  lookups by ordinal and a module handle the loader could not name are
+  left out; a key whose log holds no `looked up` row is an error, so a
+  log from the wrong scenario cannot pass for a program with no dynamic
+  imports. A program with no `--lookups` keeps the import-table measure
+  alone and has no `dynamic` block, which is how the JSON says the run
+  was not measured rather than measured as zero. One caveat: a DLL of
+  the program's own that the import dumps do not hold -- Office's
+  c2r64.dll, which is installed outside the Office tree and holds 28 of
+  the names a Word startup looks up -- cannot be told from a system DLL
+  here and counts as one gala lacks. `lookup_survey.py` names it, which
+  is where to look before reading a `dynamic` block.
+- COM methods are seen by none of these, and an export that exists may
+  do only part of its job; the page says so.
 
 ### Being found
 
@@ -1925,6 +2558,14 @@ is arranged is easy to break:
   `if: needs.changes.outputs.code == 'true'`, so on a website-only pull
   request they are skipped (a skipped job reports a conclusion, which the
   ruleset accepts) and nothing expensive runs.
+
+- The one thing the website takes from the system is the published page
+  bundle of "gala in your browser" (above), and it takes it as a file
+  from the bucket, never by starting or waiting on a system run:
+  images.yml publishes it and does nothing to the site; website.yml's
+  schedule notices a newer one and rebuilds. A system change to the
+  loader (`wasm/js/`) therefore reaches the site a night later, or at
+  a manual run of the Website workflow.
 
 Adding a required check, or moving the website out of `web/`, means
 revisiting all three.
@@ -2238,6 +2879,38 @@ kernel32 through `raw-dylib`), run under gala and under Windows
   go in `kernel/src/nt/registry.seed` with Windows' values; keys a clean
   Windows lacks too (policies, other products) stay absent.
 
+### Gap reports (ROADMAP GR)
+
+A gap a run hits is kept on the machine as a report
+(`C:\gala\reports\<id>.json`), redacted when it is written;
+OBSERVABILITY "Gap reports" has the log lines, ARCHITECTURE "What a gap
+report must not carry" the rules. In a boot scenario:
+
+- `gala gaps`, `gala gaps show <id> [--json]` and `gala gaps rm
+  <id>|--all` read them from a guest program; the scenario needs
+  `ntdll.dll` and `kernel32.dll` in EXTRA_MODULES to start `gala.exe`.
+- `gap report:` lines in the serial log say which reports a boot wrote
+  and what redaction took out of each; `no_gap_reports` turns the
+  whole thing off when a scenario's point is the file system.
+- `cargo xtask boot-test gaps_test` is the test: the program runs
+  twice in one boot (`args=make,check`), planting one gap for each
+  kind of machine-local datum the redaction list names and then
+  reading the report back to assert every planted value is gone and
+  the row that carried it is still useful. **Every value in it is
+  invented** -- a fixture must never carry a real datum of the machine
+  it was written on.
+
+Two rules when you touch either side:
+
+- A value this machine learns about itself (a machine GUID, a volume
+  GUID, an adapter name, a real computer name) must be added to
+  `redact::Machine::here()` in the same commit that makes gala able to
+  read it. By-shape redaction will not catch it: a GUID gala keeps is
+  shaped exactly like a CLSID that must survive.
+- A new ledger row whose `detail` is a user-mode address must be named
+  in `gapreport::ADDRESS_DETAILS`, until `ledger::record` carries the
+  detail's kind (the stopgap tracked in ROADMAP GR).
+
 ### Tests in C, C++ and C#
 
 - **DLL tests in C** (`user/<dll>_test/main.c`, mingw; oleaut32_test,
@@ -2283,15 +2956,58 @@ its program through LdrInitializeThunk (`arm_startup_test`).
   they ship as files, `user/bin/<program>.exe`, plus
   `USER_PROGRAMS_ARM64`). An image refuses another x64 executable from
   user/bin (xtask's error says so): an ARM64 machine cannot run it.
+- An x64 scenario runs as x64 code on the aarch64 kernel (the JIT and
+  the interpreter, ARCHITECTURE "x64 programs on ARM64") by naming it in
+  `ARM64_X64_TWINS`: its twin `arm_x64_<name>` has the same command
+  line, expected lines and files, the aarch64 kernel, the program's x64
+  build as it is (`x64_twin_programs`: its `run=` programs, and the
+  children it starts by name, `X64_TWIN_CHILDREN`, which an x86-64
+  image carries anyway), and gala's x64 DLLs bound for
+  `Windows/System32` moved to `Windows/SysX8664`
+  (`X64_ON_ARM64_SYSTEM_DIR`, `extra_modules`), which the x64 process
+  sees as System32 (the kernel's x64 view of System32, `nt::sysview`):
+  a test expects System32's paths, as on Windows on ARM, and
+  `events=file`'s `x64 view` events show each open the view served.
+  Only DLLs go to SysX8664; whatever else a scenario ships for System32
+  stays there, and the x64 process finds it through the view's
+  fall-through. It also expects the
+  process's `x64emu: <program> (pid ` and `x64jit: <program> (pid `
+  lines (the instruction rate in M/s, and what ran translated). A
+  second twin, `arm_x64_interp_<name>`, runs it with `x64jit=off`
+  (the interpreter alone, expecting only the `x64emu:` line), except
+  for one in `ARM64_X64_JIT_ONLY` (the interpreter alone is past its
+  time: fpu_test, win32_misc_test), and one named in `ARM64_X64_DIFF_TWINS` a third, `arm_x64_diff_<name>`. `plan_vms` never batches such an image
+  with another kind (`machine_of`). A ratchet: a scenario is added as it
+  passes, and one left out for a reason says so beside the list.
+- A WOW64 scenario runs its 32-bit program on the aarch64 kernel (the
+  JIT's 32-bit front end and the interpreter's 32-bit mode, ARCHITECTURE
+  "x86 programs on ARM64") by naming it in `ARM64_WOW64_TWINS`: its
+  twin `arm_<name>` (the scenario names already start with `wow64_`) is
+  an x64 twin's image (`x64_twin_base`): the x86 program as it is,
+  wow64.dll moved to `Windows/SysX8664` as every System32 DLL, the
+  32-bit DLLs in `Windows/SysWOW64` where the scenario puts them, and
+  the `x64emu:` and `x64jit:` lines expected besides the scenario's
+  own. One also named in `ARM64_WOW64_DIFF_TWINS` runs again as
+  `arm_wow64_diff_<name>` with `x64jit=diff`, expecting no divergence;
+  a diff run is several times slower, so a scenario near the budget
+  translated is past it there (the reasons beside the list). The start
+  line of each x64 or WOW64 process says what runs its code, which the
+  twins expect (`JIT_RUNS`: `translated by the JIT`, `in the
+  interpreter` for `arm_x64_interp_*`, `translated by the JIT, compared
+  with the interpreter` for the diff twins). A WOW64 twin of a MANUAL
+  scenario goes in `ARM64_WOW64_MANUAL_TWINS` (`arm_office_install`):
+  run by exact name only, as its scenario is.
 - The per-name lists (NET_SCENARIOS, HOST_PAGE_SCENARIOS, SSH_PORT_22,
   SLOW_SCENARIOS' run-time budget, `onecpu_*`'s single CPU) look a twin
-  up by its x64 scenario (`twin_base`); a new list keyed by scenario
-  name does the same. A twin left out of one gets the default on the
+  up by its x64 scenario (`twin_base`); MANUAL, NET_SCENARIOS,
+  DISK_SCENARIOS and the Office time limit look up an x64 or WOW64 twin
+  too (`scenario_base`); a new list keyed by scenario name does the
+  same. A twin left out of one gets the default on the
   slower machine, where its x64 scenario needed the exception.
 - A test's expectations stay real Windows': where ARM64 Windows answers
   differently (the native machine 0xaa64, PROCESSOR_ARCHITECTURE_ARM64,
   CONTEXT's offsets), the test picks by `cfg!(target_arch)`. What gala
-  cannot do on ARM64 (x86 code: WOW64, straddle_test's x86 instructions)
+  cannot do on ARM64 natively (x86 code: WOW64, straddle_test's x86 instructions)
   is x64's part of the test, or the scenario is left out of ARM64_TWINS
   with the reason beside the list.
 - `build_arm64_programs` builds USER_DLLS (but NOT_ARM64_DLLS) and
@@ -2508,7 +3224,14 @@ compares it). Workspace crates get relative source paths, but crates.io
 dependencies (libm in msvcrt) get absolute paths under the cargo home,
 which end up in panic locations: xtask's `user_build` remaps the cargo
 home to `/cargo` (`--remap-path-prefix`, merged into the target's
-rustflags with `--config`). A new dependency needs nothing more.
+rustflags with `--config`). A new dependency needs nothing more. The
+toolchain's `rust-src` component (the web build needs it) is the same
+kind of path: with it installed, rustc writes the library's local paths
+(under the rustup home) into the panic locations of the generics a
+crate instantiates, so `user_build` also remaps
+`<sysroot>/lib/rustlib/src/rust` to `/rustc/<commit>` (`rust_src_remap`),
+the paths the precompiled library has: a binary is the same with the
+component or without it.
 Those locations carry line numbers, so **`export-tests` runs after
 `cargo fmt`, never before**: reformatting a source changes the bytes of
 every binary built from it while changing nothing it does. A `fmt` that
@@ -2547,6 +3270,71 @@ target/x86_64-pc-windows-msvc/release --dumps <artifact>/imports
 <artifact>/exports`; `--roots WINWORD.EXE,EXCEL.EXE,POWERPNT.EXE` keeps only
 what those programs load (static imports through Office's own DLLs,
 then delay imports), `--static` after it only what loading needs.
+
+**The survey's build is not the installed build.** The workflow installs
+whatever the Current channel serves the day it runs; `office_install_local`
+installs the pinned cache (`OFFICE_SOURCE_VERSION`). They drift apart --
+16.0.20625.20142 against the pinned 16.0.20527.20196 -- and a module's
+imports change between builds, so a static gap can be one no run will
+ever reach. The one measured this way: six kernel32 functions
+(CreateBoundaryDescriptorW, CreatePrivateNamespaceW,
+AddSIDToBoundaryDescriptor and their three companions) that the surveyed
+Click-to-Run AppV shim imports statically and the pinned one does not --
+the run loads `AppvIsvSubsystems64.dll` and leaves no missing-import row
+for them. So read `version.txt` out of the artifact, compare it with
+`OFFICE_SOURCE_VERSION`, and take a static gap the run contradicts as
+drift rather than work.
+
+### Ranking a run's gaps (ROADMAP OF)
+
+A run's missing-features ledger (OBSERVABILITY) is the measured list of
+what a program asked for and did not get; `tools/gap_rank.py` puts it in
+the order the work wants it in and says how broad each gap is:
+
+```
+python3 -I tools/gap_rank.py target/release/test-office_word.serial.log \
+    --dumps <artifact>/imports --roots WINWORD.EXE,WWLIB.DLL
+```
+
+It takes a boot-test serial log (or its `ledger: {...}` lines on their
+own), prints every gap that names a module with its hits and the time it
+was last hit, latest first, then the same by module. A gap whose name an
+import table carries also gets `[Ns/Md]`: how many of the program's
+start-up modules import it statically (a module does not load without
+it) and how many by delay load (only a call wants it). One module
+importing a function is one program's path; twelve is the platform's,
+and the ledger cannot tell them apart.
+
+**A row is read by its kind, not by its count.** The ranking takes only
+the kinds that name work (`missing export`, `missing dll`, `unsupported`,
+`stub`, `not implemented`, `load failed`). "other" is not one of them: it
+is the kind a DLL records an answer or a note under -- dwrite's
+`answered` puts every method's HRESULT there, S_OK included, and
+kernel32 notes each doubling of the atom table there -- so a triage's
+"top 5", which folds all the kinds together by hits, can show 361 text
+layouts that every one of them succeeded above the gap that actually
+stopped the program. `--other` lists those rows on their own, for when
+the question is what a DLL answered rather than what it refused.
+
+**So the stages are: survey, one run, rank, implement a batch, verify.**
+The survey (above) says what loading needs before a run is spent on it.
+One run then leaves the ledger. The ranking turns it into the order to
+work in -- an `office_word` run leaves some 260 gaps naming a module
+across some 50 modules, which is tens of chunks of work from one run, not
+one. A run from boot after each is the expensive way round: it belongs at
+the end, as the verification that the window is further along than it
+was (and remember a hot-swapped run is never a pass).
+
+**What no survey ranks, and what therefore needs the run**: a COM class
+or an interface method. A class is sixteen bytes of data; no import table
+names it, and reading those bytes out of a program is not something the
+clean room allows. The ledger is the only source -- and it is enough,
+because the row's `detail` is the first dword of the CLSID or IID, which
+a public header names (`ole32.dll!CoGetClassObject(class not
+registered)` with detail `0x275c23e2` is mlang.h's CLSID_CMultiLanguage,
+`0xdcb00c01` netlistmgr.h's CLSID_NetworkListManager). Those rows come
+out of the ranking with no breadth beside them, which is the sign to go
+to the headers rather than the survey.
 
 ### Office's fast path (ROADMAP OF)
 
@@ -3271,9 +4059,11 @@ A root is what its workload opened on real 26.04, traced:
 
 - Scenario `explorer` (`cargo xtask boot-test 'explorer$'`): UEFI with
   `user/explorer_test`, which imports the busybox distribution `bb`,
-  checks `\\wsl.localhost` paths (part A) and shell32's namespace (part
-  B), registers `.galatxt` (HKCU\Software\Classes) to its own `open`
-  mode, writes `C:\explorer.d\files\notes.galatxt` and prints
+  checks `\\wsl.localhost` paths (part A), shell32's namespace (part B)
+  and the namespace's rest (part D: the desktop's own files, the
+  Recycle Bin and a delete into it, property stores, context menus and
+  data objects), registers `.galatxt` (HKCU\Software\Classes) to its
+  own `open` mode, writes `C:\explorer.d\files\notes.galatxt` and prints
   `explorer_test: ready`; EXPLORER_SCREEN presses Win+E, types
   `C:\explorer.d\files` in the address bar, copies the file (Ctrl+C),
   clicks the navigation pane's Linux node, opens `bb` and its `tmp`
@@ -3308,6 +4098,17 @@ A root is what its workload opened on real 26.04, traced:
   `explorer: closed`; the ledger's `shell32.dll!IShellFolder::...` and
   `explorer.exe!...` lines are what the namespace or the program could
   not do; `UNC path` is a UNC path to a server other than WSL's.
+- Part D runs on this host's real Windows too (build
+  `explorer_test.exe` and run it), which is the oracle for every answer
+  it checks; it uses the user's own Desktop and Recycle Bin, so it
+  takes away the file it put on the Desktop and both files (`$R` and
+  `$I`) of the item it deleted. Two of its answers are gala's own and
+  say so (`info: ... differs from gala`): Windows has a Rename item
+  whose canonical verb GetCommandString does not give, and an icon
+  handler from GetUIObjectOf, which gala has not. Part D needs no WSL
+  distribution; parts A and B do, so a differential run on a host
+  without a `bb` distribution reaches part D only with parts A and B
+  skipped.
 - Pitfalls: QEMU's monitor cannot double-click (each press comes 0.75 s
   after the command before it): steps select with a click and open
   with Enter. The steps' positions assume C: is the only drive (the
@@ -3453,20 +4254,34 @@ on `user/http_client`: a change to the engine boots both scenarios.
   A file of `gala\roots` or `gala\ca` crypt32 cannot decode is
   recorded as `crypt32.dll!machine store (a certificate or CRL that
   does not decode)`.
-- Revocation is checked offline: crypt32 takes CRLs from gala's CA
-  store, `C:\Windows\System32\gala\ca` (a scenario ships its CRLs
-  there with an EXTRA_MODULES line, as schannel_test does `ca.crl`), the
-  caller's stores and hAdditionalStore, and fetches nothing. A refused
-  certificate leaves `crypt32.dll!SSL: CRYPT_E_REVOKED` (or
+- Revocation: crypt32 looks for the issuer's CRLs in gala's CA store,
+  `C:\Windows\System32\gala\ca` (a scenario ships its CRLs there with
+  an EXTRA_MODULES line, as schannel_test does `ca.crl`), the caller's
+  stores and hAdditionalStore, then among those already fetched in the
+  process, and then fetches from the distribution points the certificate
+  names (http only, over winhttp; nothing is fetched with a cache-only
+  flag). A CRL at hand decides for a certificate that names no
+  distribution point too, in either direction (measured): a point says
+  where a CRL is published, not whether one that is there counts. A
+  refused certificate leaves `crypt32.dll!SSL: CRYPT_E_REVOKED` (or
   CRYPT_E_REVOCATION_OFFLINE: 0x1000040 in the bits; or
-  CRYPT_E_NO_REVOCATION_CHECK: 0x40, a certificate naming no CRL
-  distribution point, which is never checked by CRL);
-  `crypt32.dll!revocation: CRL not fetched (offline only)` says no CRL of
-  its issuer was there (OCSP: `OCSP not asked`); `crypt32.dll!revocation:
-  a CRL whose signature does not verify` (or of another scope) says a CRL
-  there was not used.
-  Schannel returns the CRYPT_E_* status itself (curl prints
-  `CRYPT_E_REVOKED (0x80092010)`, exit 35).
+  CRYPT_E_NO_REVOCATION_CHECK: 0x40, nothing said where to look and no
+  CRL at hand covered it); the `crypt32.dll!revocation: ...` rows say
+  what decided it and, where there was a fetch, which URL answered what
+  (OBSERVABILITY "Missing-features ledger"). Schannel returns the
+  CRYPT_E_* status itself (curl prints `CRYPT_E_REVOKED (0x80092010)`,
+  exit 35).
+- `revocation_test` is the fetching test, and needs nothing of the
+  scenario: it runs its own HTTP server on 127.0.0.1:8460 over ws2_32
+  and answers the distribution points of its own certificates
+  (`user/revocation_test/certs/make.sh`, host openssl 3.x: four CAs,
+  because a CRL once fetched decides for every certificate of its issuer
+  afterwards, so a case that must see the fetch itself needs an issuer
+  the cache has not seen; fixed validity 2025-2125, keys not kept). Its
+  expectations were measured against this host's crypt32 one case at a
+  time (`certutil -urlcache * delete` between runs, since Windows'
+  retrieval cache is on disk and per user), and its cases run in a fixed
+  order: moving one changes what the cache holds for the next.
 - The chain engine's own tests are `cert_test`'s chain part
   (`user/cert_test/src/chain.rs`) with certificates made once by
   `user/cert_test/chain/make.sh` (RSA root, ECDSA P-384 intermediate,
@@ -3668,7 +4483,9 @@ it on first use.
   faulting address, the thread's stack, the memory map); the boot option
   `dump=C:/hs_err_pid4.log` (comma-separated, percent-encoded paths;
   a directory gives every file below it) prints such files to the
-  serial log as `dump:` lines once the `run=` programs have ended, and a
+  serial log as `dump:` lines once the `run=` programs have ended -- a
+  run cut short by a timeout gets the same files from its state dump
+  instead, that dump's last step -- and a
   failed scenario's dumped files are written back out under
   `target/failed/<name>.dump/` (OBSERVABILITY "Guest files"). The Java
   scenarios have it, so a crash's report is in `target/failed/<name>.log`;
@@ -4290,6 +5107,26 @@ there. What no file came of is said in the run's own log
 (`xtask: screenshot: ... never came in the serial log`), so a misspelt
 line does not read as a run that was asked for nothing.
 
+#### A window's own pixels (no screen needed)
+
+Both ways above photograph the screen, so both need one: a UEFI boot, a
+framebuffer, a desktop composing the window and the host pressing the
+shutter at the right moment. A window's pixels are not the screen's,
+though -- they are its own, in a section it keeps whether anything shows
+it -- and a state dump copies them where the host can read them
+(OBSERVABILITY "Window pictures"). Any run that ends in a dump leaves a
+PNG per top-level window beside its log:
+
+    XTASK_TIMEOUT=20 cargo xtask boot-test <scenario>   # the timeout's dump
+    target/failed/<scenario>.window1.png                # what each window looked like
+
+Nothing has to be armed, the scenario needs no screen or presenter, and
+a run in gala-um (`cargo xtask um-test`, SIGQUIT at the deadline) says
+the same of its windows. The run's own log names each file and what is
+in it (`xtask:   session 1's window 0x20000, 64x32 (top left 0x101010,
+5 colours): ...`), so a window that never drew reads as one colour
+without opening anything. Scenario: `winshot_test`.
+
 #### Watching the screen live
 
 The pinned QEMU is built `--disable-gtk --disable-sdl`, so its only
@@ -4363,7 +5200,11 @@ UEFI (BIOS boots have no framebuffer), unless their desktop is headless
   black-box: a move is REL_X, REL_Y and SYN whatever its size, a wheel
   notch three more, a button change one event per button changed and a
   SYN, a key four: down, SYN, up, SYN); the same host test refuses a
-  twin's command it does not know. A twin is screen-checked as its x64
+  twin's command it does not know. USB keyboards and mice (`usb_input`)
+  are counted in HID reports (`input: usb reports read at <address>`;
+  `usb_reports`, measured black-box: a key is a report per keycode QEMU
+  queues, as `ps2_bytes`' bytes, a move a report per 127 on the longer
+  axis, a wheel notch two more, a change of the buttons one). A twin is screen-checked as its x64
   scenario (`screen_check` looks through `twin_base`). Under the
   `events=window` mask, each button change the desktop takes is an
   event `pointer` (where, and what got it: `Start`, `LinuxEntry(0)`,
@@ -4677,6 +5518,12 @@ Prometheus or Grafana.
   last 30 runs, or got much slower. A known-flaky scenario's failure is
   still a bug; its history line has the reason of each failure (`jq
   'select(.scenario=="java_http")' target/report/history.jsonl`).
+  Flakiness counts only the runs whose tree matched their commit
+  (`"dirty":false`), because the red runs of writing a test are not
+  flakiness; they are reported as `every one of them on a tree with
+  uncommitted changes` instead. Two scenarios failing in the same second
+  on both architectures and passing a minute later at the same commit is
+  that, not a race.
 - **The event stream**: `XTASK_EVENTS=all cargo xtask boot-test <name>`,
   then `cargo xtask events target/debug/test-<name>.events.jsonl` (or
   the copy in `target/failed/`) for system calls by time, failing
@@ -4808,6 +5655,35 @@ Scenarios that fail now and then, and what is known.
   thing to widen -- the ratio has to be measured against time the guest
   ran, which the guest cannot see today; until it can, run it with the
   host quiet (`XTASK_VMS=1`).
+- **arm_taskmgr taking three times its usual time**: it spends 143 s in
+  the kernel run alone on an idle host and 146 s on CI, against its
+  300 s limit (`SLOW_SCENARIOS`), and one run took 413.6 s of run time
+  with nothing waiting for a host CPU and was killed. What is big enough
+  to vary that much is the step that waits for 400 execves in the
+  busybox distribution: it samples `tasks.processes()` in a loop as fast
+  as the queries come, against the churn it is waiting on, over two
+  emulated processors (the failing run: the churn shell alone 87124 ms,
+  23934 samples). Why that run cost three times the others is not
+  explained -- the serial log has no timestamps, so what there is to go
+  on is the `after <n> ms` on the process lines -- and `XTASK_REPEAT` is
+  the way to hunt it. The limit is not the thing to widen ("Test speed
+  and environments"): CI finishes it in half of it. The step's own bound
+  is, though -- `END_WAIT_MS` in `user/taskmgr_test` is 300 s, the whole
+  scenario's limit, so a step that ever really waits it out is killed
+  before it can say which bound it missed. Owner: TM.
+- **A line in a failed run's log may have printed after its deadline**:
+  the marker the screen check waits for is looked for in the log while
+  the machine runs ("Screen checks"), and a timeout ends that looking,
+  not the machine -- xtask then asks the guest for a state dump over an
+  NMI, and the guest runs on while it waits. Lines printed in that
+  window still reach the serial log, where they sit in the guest's own
+  order, above xtask's lines, with nothing to say they came late. The
+  arm_taskmgr run above ends `taskmgr_test: ready` at log line 3465 of
+  3550 and `xtask: screen: nothing printed "taskmgr_test: ready"` at
+  3472, and both are right: the marker printed in the 113 s the machine
+  ran past the kill. The `xtask: vm time:` line is what says there was
+  such a window (413.6 s against the 300 s it timed out at); a marker
+  below a timeout is evidence of nothing until that line is read.
 
 #### Reproducing the Java corruption: `java_stress`
 
@@ -4979,8 +5855,9 @@ each packet; a filter picks programs (`cargo xtask fault-test pipe_test
 --sweep`; a full heap sweep is about 14,800 runs in four minutes, a frame
 sweep about 3,500). A failed run's whole log is in
 `target/failed/fault-<program>-<rule>-<seed>.log`. In QEMU: the
-`failpoint_*` boot scenarios and `pagefile_fail` (`pageout:nth:1`: the
-page file's first write fails), or `failpoint=heap:every:97 failseed=7` on
+`failpoint_*` boot scenarios, `pagefile_fail` (`pageout:nth:1`: the
+page file's first write fails) and `onecpu_lx_unix_wait` (and its twin:
+`unix_wait:spin:30` widens every AF_UNIX wait on one CPU), or `failpoint=heap:every:97 failseed=7` on
 any command line (debug builds). Add a program to `FAULT_PROGRAMS` once
 its sweep passes.
 
@@ -5115,6 +5992,14 @@ formats.
   `replay: diverged at ...` names the first input the recording did not
   have (the run took another path, or a helper thread ran longer).
 - **A slow disk**: `failpoint=disk_io:delay:<ms>` (with `persist`).
+- **A wakeup lost inside a wait**: `failpoint=unix_wait:spin:<ms>` spins
+  in each AF_UNIX wait that would block, before `prepare` and after it,
+  so a peer's change lands while the waiter runs and the timer preempts
+  it between the halves; on one CPU (`onecpu_` scenarios) the peer is
+  what runs. `sched: preempted between prepare_wait and wait: N times`
+  after the summary says the window was hit. A hang then shows its
+  waiter in the state dump as `Waiting ... at <site>, off its CPU
+  before its wait` (ARCHITECTURE "Threads and scheduling").
 - Keep checked-in recordings (`user/replay_test/replay_test.rec`)
   readable: a format change bumps `replay::VERSION` and the reader keeps
   the previous version.
@@ -5371,6 +6256,18 @@ programs", harness ones under "Scenarios", FlaUI's under "FlaUI".
 
 ### Kernel code
 
+- **A kernel build takes no incremental cache**: with a codegen unit per
+  module (the root Cargo.toml says why), an incremental rebuild has
+  produced an rlib whose unit for one module refers to another module's
+  private statics and anonymous constants under names no unit defines,
+  and the link fails with `undefined hidden symbol:
+  kernel::nt::<module>::<STATIC> (.llvm.<id>)` (or
+  `anon.<hash>.<n>.llvm.<id>`) while the same sources link clean --
+  `cargo check` sees none of it, the failure being the linker's. Every
+  kernel build `cargo xtask` makes sets `CARGO_INCREMENTAL=0`
+  (`trust::kernel_env`); a `cargo build -p kernel --bin kernel --target
+  x86_64-unknown-none` run by hand needs it in front, and a tree that has
+  already hit this links again once it is there (no clean needed).
 - **A file's data may be on the disk only** (a disk-backed C:, ARCHITECTURE
   "A disk-backed C:"): `RamFs::read`, `write`, `set_size` and
   `page_address` can fail with `FsError::NotResident`, and only a caller
@@ -5846,7 +6743,7 @@ ARCHITECTURE "Waits".
 | Linux personality (exec, system calls, mmap/brk, ELF loader, initial stack, syscall/errno tables) | `kernel/src/lx/` |
 | Linux ABI data (signal frames, sigsets, termios, struct layouts) | `kernel/lx_abi/` |
 | Ramfs, boot-module tar trees | `kernel/src/fs/` |
-| Disk (virtio-blk) | `kernel/src/disk/` |
+| Disk (virtio-blk, NVMe, AHCI; `hw.rs` the drivers' platform and host fakes) | `kernel/src/disk/` |
 | Display (virtio-gpu; the protocol and driver host-tested) | `kernel/src/display/` |
 | Kernel handover record | `kernel/src/handover/` |
 | gala-um's platform | `kernel/src/hosted/`, `um/` |

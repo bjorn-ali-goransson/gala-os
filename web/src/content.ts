@@ -71,19 +71,19 @@ export const componentGroups: ComponentGroup[] = [
         name: "Files and disk",
         path: "kernel/src/fs, kernel/src/disk",
         status: "works",
-        what: "C: as a case-insensitive file system with Windows' share modes, kept on a virtio disk as a log that is replayed at the next boot, written back lazily.",
+        what: "C: as a case-insensitive file system with Windows' share modes, kept on a virtio, NVMe or AHCI disk as a log that is replayed at the next boot, written back lazily.",
       },
       {
         name: "Networking",
         path: "kernel/src/net",
         status: "works",
-        what: "A virtio network card and a TCP/IP stack (smoltcp), with loopback. TCP and UDP, IPv4 and the IPv6 loopback.",
+        what: "A virtio network card or a USB Ethernet adapter (CDC-ECM or NCM) and a TCP/IP stack (smoltcp), with loopback. TCP and UDP, IPv4 and the IPv6 loopback.",
       },
       {
         name: "Screen and input",
         path: "kernel/src/display",
         status: "works",
-        what: "The bootloader's framebuffer or a virtio-gpu, a PS/2 keyboard and mouse.",
+        what: "The bootloader's framebuffer or a virtio-gpu, a PS/2 or USB keyboard and mouse.",
       },
       {
         name: "Kernel handover",
@@ -106,6 +106,12 @@ export const componentGroups: ComponentGroup[] = [
         name: "Secure Boot",
         status: "planned",
         what: "The chain of trust started from the firmware's own keys, and a release signing key.",
+      },
+      {
+        name: "In a web browser",
+        path: "kernel/src/web",
+        status: "building",
+        what: "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per thread, the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly. It runs on this site; making programs fast there is under way.",
       },
     ],
   },
@@ -163,7 +169,7 @@ export const componentGroups: ComponentGroup[] = [
       {
         name: "Direct3D 9 to 12",
         status: "building",
-        what: "Direct3D over Vulkan through DXVK and vkd3d-proton, in software first. Direct3D 11 works through DXVK on lavapipe: a device and a swap chain clear, copy and present into a window on the desktop. Drawing with shaders comes next, then Direct3D 9, 10 and 12.",
+        what: "Direct3D over Vulkan through DXVK and vkd3d-proton, in software first. Direct3D 11 works through DXVK on lavapipe: a device and a swap chain clear, copy and present into a window on the desktop, and one device can hand a texture to another the way Office draws its panes. Drawing with shaders comes next, then Direct3D 9, 10 and 12.",
       },
       {
         name: "GPU acceleration",
@@ -222,7 +228,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Task manager",
         path: "user/taskmgr",
         status: "works",
-        what: "One list for Windows and Linux processes alike, Linux ones grouped by distribution, with CPU, memory, performance graphs and “Not responding”, and an End task button that works on either kind.",
+        what: "One list for Windows and Linux processes alike, Linux ones grouped by distribution, with CPU, memory, performance graphs and “Not responding”, an End task button that works on either kind, a Statistics view with every thread's percentiles and what it is waiting on, and a Copy button that puts a view on the clipboard as text.",
       },
       {
         name: "Inspecting a process",
@@ -296,7 +302,7 @@ export const focus: Focus[] = [
       {
         label: "Word and Excel windows",
         status: "building",
-        detail: "Word puts its window up, then stops for want of a rendering device",
+        detail: "Word's frame and its dialog are on screen; the dialog's own picture is still not carried onto it",
       },
       {
         label: "Shapes and images",
@@ -311,7 +317,7 @@ export const focus: Focus[] = [
       {
         label: "Direct3D 11 in software",
         status: "building",
-        detail: "DXVK over Mesa's lavapipe presents to a window; shaders next",
+        detail: "DXVK over Mesa's lavapipe presents and shares textures; shaders next",
       },
       {
         label: "The new Outlook",
@@ -357,8 +363,8 @@ export const focus: Focus[] = [
       },
       {
         label: "x64 programs on ARM",
-        status: "planned",
-        detail: "binary translation",
+        status: "building",
+        detail: "72 x64 test programs and 41 32-bit x86 ones run on ARM64, translated by the kernel's JIT, chained block to block and kept right when code changes, with its interpreter for the rest",
       },
     ],
   },
@@ -639,7 +645,7 @@ export const planned: Planned[] = [
   },
   {
     name: "Sound and USB",
-    what: "virtio-sound with WASAPI on top; xHCI with keyboards, mice and storage",
+    what: "virtio-sound with WASAPI on top; USB storage, hubs and hot plug (USB keyboards and mice already work)",
   },
   {
     name: "An installer",
@@ -952,6 +958,68 @@ export const imageDemo =
   "Each image is a developer build of main's latest commit that passed every test, rebuilt nightly. It boots the kernel, assembles C:, and runs a few demonstration programs: a minimal Windows program on both machines, and on x86_64 also a Go program and one that starts a thousand goroutines across both processors. Their output and the kernel's log go to the serial console, which the command's serial option shows in your terminal: expect lines such as “Hello from user mode!” and “gala: boot ok”. Then QEMU's window shows gala's desktop: the taskbar, the clock, and the start menu, which the Windows key or a click on the start button opens. Close QEMU's window, or press Ctrl+C in the terminal, to stop it.";
 
 // ---------------------------------------------------------------------------
+// gala in the browser (ROADMAP WA; docs/GALA_WEB.md "The published page"):
+// the page at /try/ and its link from the home page. The files it runs
+// (the module, the programs, the loader) are not in web/: the build takes
+// the page bundle the system's pipeline published (WORKFLOW "The
+// website"), and its manifest gives the page its size and commit.
+
+export const browser = {
+  title: "gala in your browser",
+  /** The home page's link to it. */
+  link: "Run it in your browser",
+  teaser:
+    "The real kernel, compiled to WebAssembly, in a browser tab: its desktop on a canvas and real Windows programs on its start menu. Nothing to install.",
+  lede: "This is the gala kernel itself, compiled to WebAssembly and running in this tab: the same NT layer, window manager and desktop that boot on a PC, drawn on a canvas. The programs on its start menu are real 64-bit Windows programs, their x86-64 code interpreted one instruction at a time and, where it runs often, translated to WebAssembly.",
+  slow: "Slow on purpose. The kernel and the desktop run as WebAssembly, close to native speed, but a Windows program's code is interpreted until it has run often enough to be translated to WebAssembly: File Explorer takes about eight seconds to open, and Task Manager longer. Translating more of x86-64, and off the program's thread, is next.",
+  what: [
+    "The start menu opens with the Windows key (or the button below the screen) or a click on the start button.",
+    "Command Prompt, the Hello window, Task Manager and File Explorer start from its tiles; Win+E opens File Explorer.",
+    "Everything runs in your browser: no server runs anything for the page, and gala's disk lives in the tab's memory, gone when you close it.",
+  ],
+  needs:
+    "A current Chrome, Edge or Firefox on a computer, with a few hundred megabytes of memory to spare. Tested in Chromium; Firefox and Safari are not checked yet, and phones are not expected to manage.",
+  isolation:
+    "The kernel's threads share one memory, which browsers allow only on a page that is cross-origin isolated. The server has to ask for that with two headers, and GitHub Pages, which serves this site, cannot send them. So the page installs a small service worker that adds them to this page's own files, and reloads once. It covers this page only, nothing else on gala-os.com.",
+  start: "Start gala",
+  download: "Downloads about {size} the first time.",
+  built: "Built from commit {commit} on {date}.",
+  /** The page's one line about itself, under Start. */
+  short: "The real kernel, running in this tab. Slow for now.",
+  /** The page's link to the home page. */
+  about: "What is gala?",
+  winKey: "Windows key",
+  showLog: "Show the kernel's log",
+  hideLog: "Hide the kernel's log",
+  dump: "State dump to the log",
+  /** A program's HTTP request the browser would not carry (try.ts). */
+  net: {
+    refused:
+      "A program asked for {url}, but the browser gave this page no answer it may read: the server does not let other sites' pages read its answers (CORS), or there was no answer at all.",
+    insecure:
+      "A program asked for {url}, but a secure page may not make plain http requests; the program would need the https address.",
+    proxy: "Send every request through a CORS proxy:",
+    use: "Use",
+    close: "Close",
+    using: "Requests now go through {proxy}.",
+  },
+  /** What the page says while it works (try.ts). */
+  messages: {
+    isolating: "Installing the page's service worker, then reloading once…",
+    downloading: "Downloading: {got} of {total}",
+    booting: "Starting the kernel…",
+    live: "Live: the desktop was up {ms} after the download.",
+    failed: "gala stopped: {why}",
+    cannot: "This browser cannot run gala here:",
+    noWorker:
+      "it has no service workers on this page (a private window in Firefox turns them off, and so can a browser's settings), so the page cannot be made cross-origin isolated.",
+    notIsolated:
+      "the page was reloaded under its service worker but is still not cross-origin isolated, which this browser has not done for it.",
+    missing: "it lacks {what}.",
+  },
+};
+
+// ---------------------------------------------------------------------------
 // Booting a PC from a USB stick (README "Booting a PC from a USB stick").
 // The image boots as a USB stick under BIOS and UEFI in QEMU (a raw disk
 // under SeaBIOS and OVMF, and a USB mass-storage device behind xHCI); no
@@ -1024,7 +1092,7 @@ export const usb: {
   ],
   limits: [
     "It is tested in virtual machines, booted from a USB stick under BIOS and UEFI, but not yet on physical PCs: expect some not to start it. What the screen shows when one stops is worth reporting.",
-    "The keyboard and mouse work where they reach gala as PS/2 devices: a laptop's built-in keyboard often does, and many PCs present USB ones that way while their firmware's USB legacy support is on. gala's own USB driver is planned.",
-    "There is no network on a physical PC yet, and no sound.",
+    "The keyboard and mouse work as PS/2 devices, or as USB ones plugged in before gala starts (gala's own USB driver reads them, tested in virtual machines; no USB hubs yet, so a keyboard behind a hub or a dock is not seen unless the firmware presents it as PS/2).",
+    "There is no network on a physical PC yet (a USB Ethernet adapter is driven, tested in virtual machines, but gala does not yet ask for an address by DHCP), and no sound.",
   ],
 };

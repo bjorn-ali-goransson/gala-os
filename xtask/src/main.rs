@@ -58,8 +58,11 @@ mod lx_expect;
 mod stub_audit;
 mod telemetry;
 mod vmtime;
+mod wasm;
 mod wpt;
 mod wsl_rootfs;
+mod x64emu_check;
+mod x64jit_check;
 // The manifest's format and SHA-256 are the kernel's own code (one
 // definition for the writer and the reader).
 mod hotswap;
@@ -217,6 +220,9 @@ struct Dll {
 const USER_DLLS: &[Dll] = &[
     Dll { package: "testdll", file: "testdll.dll", exported_as: "testdll.dll" },
     Dll { package: "testdll2", file: "testdll2.dll", exported_as: "testdll2.dll" },
+    // Looks an export up on its caller's behalf, so that one row of a
+    // run names a caller that is not the program (getprocaddress_test).
+    Dll { package: "testgpa", file: "testgpa.dll", exported_as: "testgpa.dll" },
     // Imports testdll's ordinal 2, which has no export (loader_test).
     Dll { package: "testdll_gap", file: "testdll_gap.dll", exported_as: "testdll_gap.dll" },
     // imagetrim_test's DLL of known contents.
@@ -315,6 +321,16 @@ const USER_DLLS: &[Dll] = &[
     Dll { package: "d3d11", file: "d3d11.dll", exported_as: "testd3d11.dll" },
     Dll { package: "d3d12", file: "d3d12.dll", exported_as: "testd3d12.dll" },
     Dll { package: "dcomp", file: "dcomp.dll", exported_as: "testdcomp.dll" },
+    // gala's Vulkan layer (G2): the win32 external memory extension
+    // over a software ICD that has not got it, which is what a shared
+    // Direct3D texture needs (ARCHITECTURE "Sharing a texture"). The
+    // loader loads it from its own implicit layer key, so it is a DLL
+    // of gala's own in System32, not a third party's beside a program.
+    Dll {
+        package: "vk_layer_gala",
+        file: "vk_layer_gala.dll",
+        exported_as: "testvk_layer_gala.dll",
+    },
     // The HLSL compiler's DLL: D3DCreateBlob; no compiler yet (G2).
     Dll {
         package: "d3dcompiler_47",
@@ -353,6 +369,10 @@ const USER_DLLS: &[Dll] = &[
     // Windows.UI.dll: the Windows Runtime class UISettings, the system's
     // colours and UI preferences (uisettings_test; ODT's setup.exe).
     Dll { package: "windows_ui", file: "windows.ui.dll", exported_as: "testwindows.ui.dll" },
+    // mlang.dll: Multi Language Support, the code-page and font-link
+    // tables (mlang_test; MSO asks for its class on the way to laying
+    // text out).
+    Dll { package: "mlang", file: "mlang.dll", exported_as: "testmlang.dll" },
     // msxml6.dll: MSXML 6's DOM, DOMDocument60 (msxml_test).
     Dll { package: "msxml6", file: "msxml6.dll", exported_as: "testmsxml6.dll" },
     // WindowsCodecs.dll: the Windows Imaging Component, its factory,
@@ -546,6 +566,7 @@ const WRITABLE_TREES: &[&str] = &["sql/data", "fzs", "ftp"];
 const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("startup_test", "ntdll.dll", "Windows/System32"),
     ("exception_test", "ntdll.dll", "Windows/System32"),
+    ("xm_test", "ntdll.dll", "Windows/System32"),
     ("seh_test", "ntdll.dll", "Windows/System32"),
     ("guard_test", "ntdll.dll", "Windows/System32"),
     ("guard_test", "kernel32.dll", "Windows/System32"),
@@ -613,6 +634,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("xstate_test", "ntdll.dll", "Windows/System32"),
     ("straddle_test", "ntdll.dll", "Windows/System32"),
     ("statedump_test", "ntdll.dll", "Windows/System32"),
+    ("winshot_test", "ntdll.dll", "Windows/System32"),
+    ("winshot_test", "kernel32.dll", "Windows/System32"),
+    ("winshot_test", "user32.dll", "Windows/System32"),
+    ("winshot_test", "gdi32.dll", "Windows/System32"),
+    ("layered_test", "ntdll.dll", "Windows/System32"),
+    ("layered_test", "kernel32.dll", "Windows/System32"),
+    ("layered_test", "user32.dll", "Windows/System32"),
+    ("layered_test", "gdi32.dll", "Windows/System32"),
     ("suspend_test", "ntdll.dll", "Windows/System32"),
     ("snapshot_machine", "ntdll.dll", "Windows/System32"),
     ("hotswap_machine", "ntdll.dll", "Windows/System32"),
@@ -654,6 +683,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("kernel32_test", "combase.dll", "Windows/System32"),
     ("kernel32_test", "testdll.dll", "gala"),
     ("kernel32_test", "testdll2.dll", "gala/lib"),
+    ("getprocaddress_test", "ntdll.dll", "Windows/System32"),
+    ("getprocaddress_test", "kernel32.dll", "Windows/System32"),
+    ("getprocaddress_test", "testdll.dll", "gala"),
+    ("getprocaddress_test", "testgpa.dll", "gala"),
     ("missing_import_test", "ntdll.dll", "Windows/System32"),
     ("missing_import_test", "kernel32.dll", "Windows/System32"),
     ("dpapi_test", "ntdll.dll", "Windows/System32"),
@@ -670,6 +703,17 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("cert_test", "bcrypt.dll", "Windows/System32"),
     ("cert_test", "bcryptprimitives.dll", "Windows/System32"),
     ("cert_test", "ncrypt.dll", "Windows/System32"),
+    // revocation_test: crypt32 fetching CRLs from the distribution
+    // points its certificates name, served by the test's own HTTP server
+    // on 127.0.0.1:8460 (winhttp over ws2_32; no network card needed).
+    ("revocation_test", "ntdll.dll", "Windows/System32"),
+    ("revocation_test", "kernel32.dll", "Windows/System32"),
+    ("revocation_test", "ws2_32.dll", "Windows/System32"),
+    ("revocation_test", "mswsock.dll", "Windows/System32"),
+    ("revocation_test", "crypt32.dll", "Windows/System32"),
+    ("revocation_test", "winhttp.dll", "Windows/System32"),
+    ("revocation_test", "bcrypt.dll", "Windows/System32"),
+    ("revocation_test", "bcryptprimitives.dll", "Windows/System32"),
     ("sspi_test", "ntdll.dll", "Windows/System32"),
     ("sspi_test", "kernel32.dll", "Windows/System32"),
     ("sspi_test", "secur32.dll", "Windows/System32"),
@@ -733,6 +777,11 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("paint_thread_test", "kernel32.dll", "Windows/System32"),
     ("paint_thread_test", "user32.dll", "Windows/System32"),
     ("paint_thread_test", "gdi32.dll", "Windows/System32"),
+    ("usb_input", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("usb_input", "ntdll.dll", "Windows/System32"),
+    ("usb_input", "kernel32.dll", "Windows/System32"),
+    ("usb_input", "user32.dll", "Windows/System32"),
+    ("usb_input", "gdi32.dll", "Windows/System32"),
     ("console_window", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
     ("sshd_server", "user/sshd/logs-placeholder.txt", "ProgramData/ssh/logs"),
     ("sshd_sftp", "target/prebuilt/openssh/OpenSSH-Win64/sftp-server.exe", "Windows/System32"),
@@ -1022,6 +1071,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("process_test", "kernel32.dll", "Windows/System32"),
     ("commit_test", "ntdll.dll", "Windows/System32"),
     ("commit_test", "kernel32.dll", "Windows/System32"),
+    ("heap_test", "ntdll.dll", "Windows/System32"),
+    ("heap_test", "kernel32.dll", "Windows/System32"),
     ("pagefile_test", "ntdll.dll", "Windows/System32"),
     ("pagefile_test", "kernel32.dll", "Windows/System32"),
     ("pagefile_fail", "ntdll.dll", "Windows/System32"),
@@ -1086,7 +1137,44 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("vk_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
     ("vk_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("vk_test", "user/mesa/lavapipe.regseed", "registry"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("vk_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("vk_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("vk_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("vk_test", "user/bin/vk_test.exe", "gala"),
+    // vk_share_test (GPU G2): the same stack as vk_test, plus gala's
+    // Vulkan layer, which gives the software driver the win32 external
+    // memory DXVK needs for a shared texture, and the kernel's
+    // shared-resource device (ARCHITECTURE "Sharing a texture").
+    ("vk_share_test", "ntdll.dll", "Windows/System32"),
+    ("vk_share_test", "kernel32.dll", "Windows/System32"),
+    ("vk_share_test", "msvcrt.dll", "Windows/System32"),
+    ("vk_share_test", "user32.dll", "Windows/System32"),
+    ("vk_share_test", "gdi32.dll", "Windows/System32"),
+    ("vk_share_test", "advapi32.dll", "Windows/System32"),
+    ("vk_share_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("vk_share_test", "cfgmgr32.dll", "Windows/System32"),
+    ("vk_share_test", "dxgi.dll", "Windows/System32"),
+    ("vk_share_test", "shell32.dll", "Windows/System32"),
+    ("vk_share_test", "shlwapi.dll", "Windows/System32"),
+    ("vk_share_test", "ole32.dll", "Windows/System32"),
+    (
+        "vk_share_test",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("vk_share_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
+    ("vk_share_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
+    ("vk_share_test", "user/mesa/lavapipe.regseed", "registry"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("vk_share_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("vk_share_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("vk_share_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("vk_share_test", "user/bin/vk_share_test.exe", "gala"),
     // d3d11_test (GPU G2): Direct3D 11 through DXVK (PREBUILT dxvk) over
     // the same Vulkan stack as vk_test. DXVK's d3d11.dll and dxgi.dll go
     // beside the program, where a game ships them, not into System32:
@@ -1117,9 +1205,89 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d3d11_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
     ("d3d11_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("d3d11_test", "user/mesa/lavapipe.regseed", "registry"),
-    ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.1.1/x64/d3d11.dll", "gala"),
-    ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.1.1/x64/dxgi.dll", "gala"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("d3d11_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("d3d11_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("d3d11_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
+    ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d3d11_test", "user/dxvk/dxvk.conf", "gala"),
     ("d3d11_test", "user/bin/d3d11_test.exe", "gala"),
+    // d3d11_keyedmutex_test (GPU G2): one keyed mutex seen from both
+    // sides of a shared texture, which is the synchronisation Word's
+    // compositor runs on every frame. The same stack as d3d11_test.
+    ("d3d11_keyedmutex_test", "ntdll.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "kernel32.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "msvcrt.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "ucrtbase.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "user32.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "gdi32.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "advapi32.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "version.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "setupapi.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "cfgmgr32.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "dxgi.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "shell32.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "shlwapi.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "ole32.dll", "Windows/System32"),
+    (
+        "d3d11_keyedmutex_test",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("d3d11_keyedmutex_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "user/mesa/lavapipe.regseed", "registry"),
+    ("d3d11_keyedmutex_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("d3d11_keyedmutex_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
+    ("d3d11_keyedmutex_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d3d11_keyedmutex_test", "user/dxvk/dxvk.conf", "gala"),
+    ("d3d11_keyedmutex_test", "user/bin/d3d11_keyedmutex_test.exe", "gala"),
+    // d3d11_inline_copy_test (GPU G2): a copy out of the bound render
+    // target while a render pass is open, including one whose render
+    // target is a keyed-mutex texture shared between two devices --
+    // which is the shape Word's drawing takes. Same stack as
+    // d3d11_test, and the same binary runs on a real Windows, which is
+    // where its expected results come from.
+    ("d3d11_inline_copy_test", "ntdll.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "kernel32.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "msvcrt.dll", "Windows/System32"),
+    // DXVK's CRT is the UCRT, through the api-ms-win-crt-* sets.
+    ("d3d11_inline_copy_test", "ucrtbase.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "user32.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "gdi32.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "advapi32.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "version.dll", "Windows/System32"),
+    // DXVK reads the adapter's devnode properties through setupapi.
+    ("d3d11_inline_copy_test", "setupapi.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "cfgmgr32.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "dxgi.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "shell32.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "shlwapi.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "ole32.dll", "Windows/System32"),
+    (
+        "d3d11_inline_copy_test",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("d3d11_inline_copy_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
+    ("d3d11_inline_copy_test", "user/mesa/lavapipe.regseed", "registry"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("d3d11_inline_copy_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("d3d11_inline_copy_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("d3d11_inline_copy_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
+    ("d3d11_inline_copy_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d3d11_inline_copy_test", "user/bin/d3d11_inline_copy_test.exe", "gala"),
     // d2d1_device_test (GPU G2): Direct2D on the program's own Direct3D
     // 11 device, so it ships d3d11_test's stack (DXVK beside the program,
     // the Vulkan stack in System32) plus gala's d2d1.dll.
@@ -1147,8 +1315,15 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d2d1_device_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
     ("d2d1_device_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("d2d1_device_test", "user/mesa/lavapipe.regseed", "registry"),
-    ("d2d1_device_test", "target/prebuilt/dxvk/dxvk-3.1.1/x64/d3d11.dll", "gala"),
-    ("d2d1_device_test", "target/prebuilt/dxvk/dxvk-3.1.1/x64/dxgi.dll", "gala"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("d2d1_device_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("d2d1_device_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("d2d1_device_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("d2d1_device_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
+    ("d2d1_device_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d2d1_device_test", "user/dxvk/dxvk.conf", "gala"),
     ("d2d1_device_test", "user/bin/d2d1_device_test.exe", "gala"),
     // d3d10_1_test (GPU G2): Direct3D 10.1 over the program's own
     // Direct3D 11 and Direct2D 1.0 over that, the path Word takes when
@@ -1179,8 +1354,15 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d3d10_1_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
     ("d3d10_1_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("d3d10_1_test", "user/mesa/lavapipe.regseed", "registry"),
-    ("d3d10_1_test", "target/prebuilt/dxvk/dxvk-3.1.1/x64/d3d11.dll", "gala"),
-    ("d3d10_1_test", "target/prebuilt/dxvk/dxvk-3.1.1/x64/dxgi.dll", "gala"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("d3d10_1_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("d3d10_1_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("d3d10_1_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("d3d10_1_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
+    ("d3d10_1_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d3d10_1_test", "user/dxvk/dxvk.conf", "gala"),
     ("d3d10_1_test", "user/bin/d3d10_1_test.exe", "gala"),
     // trace_from_d3d10_test: d3d10_1_test's disk, with the trace armed.
     ("trace_from_d3d10_test", "ntdll.dll", "Windows/System32"),
@@ -1208,8 +1390,15 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("trace_from_d3d10_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
     ("trace_from_d3d10_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("trace_from_d3d10_test", "user/mesa/lavapipe.regseed", "registry"),
-    ("trace_from_d3d10_test", "target/prebuilt/dxvk/dxvk-3.1.1/x64/d3d11.dll", "gala"),
-    ("trace_from_d3d10_test", "target/prebuilt/dxvk/dxvk-3.1.1/x64/dxgi.dll", "gala"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("trace_from_d3d10_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("trace_from_d3d10_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("trace_from_d3d10_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("trace_from_d3d10_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
+    ("trace_from_d3d10_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("trace_from_d3d10_test", "user/dxvk/dxvk.conf", "gala"),
     ("trace_from_d3d10_test", "user/bin/d3d10_1_test.exe", "gala"),
     // trace_from_across_test: the same disk, with the trace armed in
     // the other DLL of the two the program calls into.
@@ -1238,16 +1427,28 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("trace_from_across_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
     ("trace_from_across_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("trace_from_across_test", "user/mesa/lavapipe.regseed", "registry"),
-    ("trace_from_across_test", "target/prebuilt/dxvk/dxvk-3.1.1/x64/d3d11.dll", "gala"),
-    ("trace_from_across_test", "target/prebuilt/dxvk/dxvk-3.1.1/x64/dxgi.dll", "gala"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("trace_from_across_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("trace_from_across_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("trace_from_across_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("trace_from_across_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
+    ("trace_from_across_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("trace_from_across_test", "user/dxvk/dxvk.conf", "gala"),
     ("trace_from_across_test", "user/bin/d3d10_1_test.exe", "gala"),
     ("dwrite_test", "ntdll.dll", "Windows/System32"),
     ("dwrite_test", "kernel32.dll", "Windows/System32"),
     ("dwrite_test", "dwrite.dll", "Windows/System32"),
+    ("dwrite_test", "gdi32.dll", "Windows/System32"),
     ("dwrite_test", "fonts/selawik/selawk.ttf", "Windows/Fonts"),
     ("dwrite_test", "fonts/selawik/selawksl.ttf", "Windows/Fonts"),
     ("dwrite_test", "fonts/selawik/selawksb.ttf", "Windows/Fonts"),
     ("dwrite_test", "fonts/selawik/selawkb.ttf", "Windows/Fonts"),
+    ("d2d1_test", "fonts/selawik/selawk.ttf", "Windows/Fonts"),
+    ("d2d1_test", "fonts/selawik/selawksl.ttf", "Windows/Fonts"),
+    ("d2d1_test", "fonts/selawik/selawksb.ttf", "Windows/Fonts"),
+    ("d2d1_test", "fonts/selawik/selawkb.ttf", "Windows/Fonts"),
     ("chromium", "fonts/selawik/selawk.ttf", "Windows/Fonts"),
     ("chromium", "fonts/selawik/selawksl.ttf", "Windows/Fonts"),
     ("chromium", "fonts/selawik/selawksb.ttf", "Windows/Fonts"),
@@ -1491,6 +1692,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("taskmgr", "user32.dll", "Windows/System32"),
     ("taskmgr", "gdi32.dll", "Windows/System32"),
     ("taskmgr", "target/wsl/bb-rootfs.tar", "gala"),
+    ("taskstats", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("taskstats", "user/bin/taskmgr.exe", "Windows/System32"),
+    ("taskstats", "ntdll.dll", "Windows/System32"),
+    ("taskstats", "kernel32.dll", "Windows/System32"),
+    ("taskstats", "advapi32.dll", "Windows/System32"),
+    ("taskstats", "bcryptprimitives.dll", "Windows/System32"),
+    ("taskstats", "user32.dll", "Windows/System32"),
+    ("taskstats", "gdi32.dll", "Windows/System32"),
     // The file explorer (ROADMAP EX): gala's explorer.exe where Windows
     // has it (Win+E, the start menu's tile), shell32's namespace, wsl.exe
     // and the busybox distribution explorer_test browses into.
@@ -1566,6 +1775,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_schannel_test", "x86/ncrypt.dll", "Windows/SysWOW64"),
     ("wow64_schannel_test", "x86/secur32.dll", "Windows/SysWOW64"),
     ("wow64_schannel_test", "x86/schannel.dll", "Windows/SysWOW64"),
+    // HTTP carried by the host (user/hosthttp_test; the wasm scenario
+    // wasm_hosthttp: the page's fetch).
+    ("hosthttp_test", "winhttp.dll", "Windows/System32"),
+    ("hosthttp_test", "wininet.dll", "Windows/System32"),
     ("wininet_test", "msvcrt.dll", "Windows/System32"),
     ("wininet_test", "wininet.dll", "Windows/System32"),
     ("wininet_test", "user/bin/wininet_test.exe", "gala"),
@@ -1645,6 +1858,25 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("ole32_test", "user32.dll", "Windows/System32"),
     ("ole32_test", "gdi32.dll", "Windows/System32"),
     ("ole32_test", "user/bin/ole32_test.exe", "gala"),
+    ("mlang_test", "ntdll.dll", "Windows/System32"),
+    ("mlang_test", "kernel32.dll", "Windows/System32"),
+    ("mlang_test", "msvcrt.dll", "Windows/System32"),
+    ("mlang_test", "ole32.dll", "Windows/System32"),
+    ("mlang_test", "advapi32.dll", "Windows/System32"),
+    ("mlang_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("mlang_test", "user32.dll", "Windows/System32"),
+    ("mlang_test", "gdi32.dll", "Windows/System32"),
+    // mlang.dll is loaded by the class CoCreateInstance asks for, not
+    // imported: it is here because the registry points at it.
+    ("mlang_test", "mlang.dll", "Windows/System32"),
+    ("mlang_test", "user/bin/mlang_test.exe", "gala"),
+    ("stg_test", "ntdll.dll", "Windows/System32"),
+    ("stg_test", "kernel32.dll", "Windows/System32"),
+    ("stg_test", "msvcrt.dll", "Windows/System32"),
+    ("stg_test", "ole32.dll", "Windows/System32"),
+    ("stg_test", "advapi32.dll", "Windows/System32"),
+    ("stg_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("stg_test", "user/bin/stg_test.exe", "gala"),
     ("moniker_test", "ntdll.dll", "Windows/System32"),
     ("moniker_test", "kernel32.dll", "Windows/System32"),
     ("moniker_test", "msvcrt.dll", "Windows/System32"),
@@ -1780,6 +2012,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("windows_across_test", "gdi32.dll", "Windows/System32"),
     ("windows_across_test", "user/bin/windows_across_test.exe", "gala"),
     // gala_cli_test lowers a token (advapi32) to run `gala` at Low.
+    // `gala gaps` reads the reports directory on C:; gala.exe
+    // imports kernel32 and ntdll and nothing else.
+    ("gaps_test", "ntdll.dll", "Windows/System32"),
+    ("gaps_test", "kernel32.dll", "Windows/System32"),
     ("gala_cli_test", "advapi32.dll", "Windows/System32"),
     ("gala_cli_test", "bcryptprimitives.dll", "Windows/System32"),
     // pk_install_test: `gala install` writes the registry (advapi32) and
@@ -2862,6 +3098,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_seh_test", "wow64.dll", "Windows/System32"),
     ("wow64_seh_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_seh_crash", "wow64.dll", "Windows/System32"),
+    // The x87 under WOW64: #MF through the 32-bit ntdll's dispatcher.
+    ("x87_test", "wow64.dll", "Windows/System32"),
+    ("x87_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_seh_crash", "x86/ntdll.dll", "Windows/SysWOW64"),
     // The file system redirector: both ntdlls (told apart by their
     // machine), a hosts file and markers in the exempt directories.
@@ -3015,14 +3254,19 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // and Mesa's lavapipe in System32, lavapipe registered.
     (
         "office_word",
-        "target/prebuilt/dxvk/dxvk-3.1.1/x64/d3d11.dll",
+        "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll",
         "Program Files/Microsoft Office/root/Office16",
     ),
     (
         "office_word",
-        "target/prebuilt/dxvk/dxvk-3.1.1/x64/dxgi.dll",
+        "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll",
         "Program Files/Microsoft Office/root/Office16",
     ),
+    // DXVK reads dxvk.conf from the working directory, which is the
+    // launching program's rather than Word's own, so it goes both
+    // beside the DLLs it configures and where the scenario runs from.
+    ("office_word", "user/dxvk/dxvk.conf", "Program Files/Microsoft Office/root/Office16"),
+    ("office_word", "user/dxvk/dxvk.conf", "gala"),
     (
         "office_word",
         "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
@@ -3031,6 +3275,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("office_word", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
     ("office_word", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("office_word", "user/mesa/lavapipe.regseed", "registry"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("office_word", "vk_layer_gala.dll", "Windows/System32"),
+    ("office_word", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("office_word", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("office_word", "user/office_install/uls_logging.regseed", "registry"),
     // office_install_gui: office_install's files (MODULE_SETS) and the
     // configuration that shows ODT's and Click-to-Run's windows.
@@ -3111,6 +3361,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("pkgview_test", "secur32.dll", "Windows/System32"),
     ("pkgview_test", "bcryptprimitives.dll", "Windows/System32"),
     ("pkgview_test", "bcrypt.dll", "Windows/System32"),
+    // Where a 64-bit program finds the system directory and its DLLs
+    // (user/sysdir_test; its twin is an x64 process on ARM64, ROADMAP XT):
+    // version.dll loaded from System32 by path and by name, and a data
+    // file only System32 has.
+    ("sysdir_test", "ntdll.dll", "Windows/System32"),
+    ("sysdir_test", "kernel32.dll", "Windows/System32"),
+    ("sysdir_test", "version.dll", "Windows/System32"),
+    ("sysdir_test", "user/wow64_fs_test/hosts", "Windows/System32/drivers/etc"),
     ("wow64_office_k32_test", "wow64.dll", "Windows/System32"),
     ("wow64_office_k32_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_office_k32_test", "x86/kernel32.dll", "Windows/SysWOW64"),
@@ -3191,6 +3449,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("msi_test", "ntdll.dll", "Windows/System32"),
     ("msi_test", "kernel32.dll", "Windows/System32"),
     ("msi_test", "msi.dll", "Windows/System32"),
+    ("msi_test", "user/msi_test/components.regseed", "registry"),
     ("wow64_rstrtmgr_test", "wow64.dll", "Windows/System32"),
     ("wow64_rstrtmgr_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_rstrtmgr_test", "x86/kernel32.dll", "Windows/SysWOW64"),
@@ -3201,6 +3460,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_msi_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_msi_test", "x86/kernel32.dll", "Windows/SysWOW64"),
     ("wow64_msi_test", "x86/msi.dll", "Windows/SysWOW64"),
+    ("wow64_msi_test", "user/msi_test/components.regseed", "registry"),
     // webservices' XML reader (user/webservices_test), x64 and x86.
     ("webservices_test", "ntdll.dll", "Windows/System32"),
     ("webservices_test", "kernel32.dll", "Windows/System32"),
@@ -3243,6 +3503,15 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d3dkmt_test", "ntdll.dll", "Windows/System32"),
     ("d3dkmt_test", "kernel32.dll", "Windows/System32"),
     ("d3dkmt_test", "gdi32.dll", "Windows/System32"),
+    // The keyed mutex a Direct3D runtime hands a texture over with
+    // (user/keyedmutex_test).
+    ("keyedmutex_test", "ntdll.dll", "Windows/System32"),
+    ("keyedmutex_test", "kernel32.dll", "Windows/System32"),
+    ("keyedmutex_test", "gdi32.dll", "Windows/System32"),
+    // The process's local atom table and how much of it there is
+    // (user/atom_test).
+    ("atom_test", "ntdll.dll", "Windows/System32"),
+    ("atom_test", "kernel32.dll", "Windows/System32"),
     // The system metrics (user/metrics_test).
     ("metrics_test", "ntdll.dll", "Windows/System32"),
     ("metrics_test", "kernel32.dll", "Windows/System32"),
@@ -3407,7 +3676,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("msxml_test", "ole32.dll", "Windows/System32"),
     ("msxml_test", "oleaut32.dll", "Windows/System32"),
     ("msxml_test", "msxml6.dll", "Windows/System32"),
-    // XmlLite's reader (user/xmllite_test).
+    // XmlLite's reader, writer and writer outputs
+    // (user/xmllite_test).
     ("xmllite_test", "ntdll.dll", "Windows/System32"),
     ("xmllite_test", "kernel32.dll", "Windows/System32"),
     ("xmllite_test", "xmllite.dll", "Windows/System32"),
@@ -3549,6 +3819,11 @@ const USER_PROGRAMS: &[&str] = &[
     "import_strings_test",
     "args_test",
     "fpu_test",
+    "isa_test",
+    "xm_test",
+    "smc_test",
+    "chain_test",
+    "tso_test",
     "sysinfo_test",
     "threadinfo_test",
     "threadinput_test",
@@ -3567,6 +3842,7 @@ const USER_PROGRAMS: &[&str] = &[
     "handover_k32_test",
     "handover_net_test",
     "loader_test",
+    "getprocaddress_test",
     "smp_test",
     "smpsched_test",
     "smpmem_test",
@@ -3579,6 +3855,8 @@ const USER_PROGRAMS: &[&str] = &[
     "xstate_test",
     "straddle_test",
     "statedump_test",
+    "winshot_test",
+    "layered_test",
     "snapshot_test",
     "hotswap_test",
     "clockcal_test",
@@ -3599,6 +3877,7 @@ const USER_PROGRAMS: &[&str] = &[
     "schannel_test",
     "dpapi_test",
     "cert_test",
+    "revocation_test",
     "tds_test",
     "kernel32_sys_test",
     "kernel32_thread_test",
@@ -3610,12 +3889,14 @@ const USER_PROGRAMS: &[&str] = &[
     "rtl_test",
     "gui_test",
     "paint_thread_test",
+    "usbinput_test",
     "conhost",
     "console_window_test",
     "wsl",
     "wsl_test",
     "taskmgr",
     "taskmgr_test",
+    "taskstats_test",
     "explorer",
     "explorer_test",
     "conpty_test",
@@ -3645,6 +3926,7 @@ const USER_PROGRAMS: &[&str] = &[
     "cmd_test",
     "gala",
     "gala_cli_test",
+    "gaps_test",
     "start_menu_test",
     "linux_menu_test",
     "pk_install_test",
@@ -3672,6 +3954,7 @@ const USER_PROGRAMS: &[&str] = &[
     "udp_test",
     "process_test",
     "commit_test",
+    "heap_test",
     "pagefile_test",
     "quota_test",
     "kernel32_file_test",
@@ -3682,6 +3965,7 @@ const USER_PROGRAMS: &[&str] = &[
     "office_api_test",
     "office_k32_test",
     "pkgview_test",
+    "sysdir_test",
     "msi_test",
     "webservices_test",
     "rstrtmgr_test",
@@ -3698,6 +3982,8 @@ const USER_PROGRAMS: &[&str] = &[
     "uisettings_test",
     "display_test",
     "d3dkmt_test",
+    "keyedmutex_test",
+    "atom_test",
     "metrics_test",
     "wndclass_test",
     "spi_test",
@@ -3719,6 +4005,7 @@ const USER_PROGRAMS: &[&str] = &[
     "windowscodecs_test",
     "d2d1_test",
     "trace_from_test",
+    "hosthttp_test",
     "winhttp_cb_test",
     "runas_test",
     "combase_test",
@@ -3737,6 +4024,7 @@ const USER_PROGRAMS_X86: &[&str] = &[
     "wow64_import_test",
     "wow64_hotswap_test",
     "wow64_seh_test",
+    "x87_test",
     "wow64_fs_test",
     "wow64_k32_test",
     "wow64_adv_test",
@@ -3831,11 +4119,13 @@ const BOOT_TEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// 133 s of run time under TCG, 2.5 s on the host) and its window
 /// (`lx_gimp`: GTK, its UI's data and icons, its plug-ins; about 180 s
 /// before its screen check). They
-/// get this much instead of BOOT_TEST_TIMEOUT, an ARM64 twin with its
-/// x64 scenario (whose work it does on the slower machine: arm_taskmgr
-/// printed its marker at 141 s, after 120 s had ended its VM).
+/// get this much instead of BOOT_TEST_TIMEOUT, and an ARM64 twin twice
+/// its scenario's limit (`scenario_timeout`: it does that work on the
+/// slower machine; arm_taskmgr printed its marker at 141 s, after 120 s
+/// had ended its VM, and later took 304 s against 300 s on CI).
 const SLOW_SCENARIOS: &[&str] = &[
     "taskmgr",
+    "taskstats",
     "explorer",
     "memload_test",
     "java_version",
@@ -3906,7 +4196,7 @@ fn scenario_timeout(name: &str) -> Duration {
         DUMP_SCENARIO_TIMEOUT
     } else if name == "chromium_wpt" {
         WPT_TIMEOUT
-    } else if name.starts_with("office_install") {
+    } else if scenario_base(name).starts_with("office_install") {
         OFFICE_INSTALL_TIMEOUT
     } else if name == "office_word" || name == "office_excel" {
         OFFICE_APP_TIMEOUT
@@ -3928,11 +4218,27 @@ fn scenario_timeout(name: &str) -> Duration {
     }
     // One host thread for both processors (SINGLE_THREAD_TCG) is about
     // half as fast: java_hello and java_http ran out of 300 s in a full
-    // suite on a loaded 4-CPU host.
+    // suite on a loaded 4-CPU host. Only an x86-64 VM without KVM runs
+    // so (`qemu`); an aarch64 VM is always multi-threaded TCG (`qemu_aarch64`),
+    // so its name in the list (an xmodify_test twin) changes nothing.
     // A loaded host needs nothing here: the limit counts the VM's run
     // time (under a load of 33 on 4 CPUs sshd_shell's guest had run 58 s
     // when 120 s of wall time were up, 2026-11-03).
-    if single_thread_tcg(name) && !Path::new("/dev/kvm").exists() { limit * 2 } else { limit }
+    let single_thread =
+        single_thread_tcg(name) && !is_aarch64_scenario(name) && !Path::new("/dev/kvm").exists();
+    // An ARM64 twin does its x86-64 scenario's work on a slower machine:
+    // an aarch64 guest TCG emulates (the x64 twins also translating or
+    // interpreting the x64 code), where the scenario's own limit holds
+    // for an x86-64 guest that CI runs under KVM. Measured: CI's runners
+    // take 1.25-2.3 times this workstation's run time for the same twin,
+    // with the load of the VMs beside it (arm_lx_gimp 138-149 s here
+    // alone, 172-316 s there against 300 s; arm_x64_diff_advapi32_test
+    // 118 s against 63 s; arm_x64_kernel32_sync_test 63.5 s against 27 s),
+    // and x64 twins that take 60-71 s here alone (arm_x64_xmodify_test,
+    // arm_x64_interp_commit_test, arm_x64_diff_hardlink_test) ran past
+    // 120 s there.
+    let arm64_twin = twin_base(name).is_some() || x64_twin_base(name).is_some();
+    if single_thread || arm64_twin { limit * 2 } else { limit }
 }
 
 type Result<T = ()> = std::result::Result<T, String>;
@@ -3979,7 +4285,28 @@ commands:
                forwarded to 127.0.0.1:<port> (for a browser):
                serve <nginx|nginx_master|nginx_tls|go_http|...> [port, default 8080]
   um-test      run the program scenarios gala-um supports (runs_in_um) in gala-um,
-               the NT layer as a Linux process (docs/GALA_UM.md)
+               the NT layer as a Linux process (docs/GALA_UM.md);
+               um-test --interp [filter]: the programs of INTERP_PROGRAMS (or those
+               matching filter) with their code run by the x86-64 interpreter
+  x64emu-decode-check  the interpreter's decoder (kernel/x64emu) against objdump:
+               every instruction of gala's own x64 binaries in user/bin (or the
+               files given) must decode to objdump's length
+  x64jit-check the x64 JIT's A64 encoder (kernel/x64jit) against llvm-objdump:
+               every golden word must disassemble to its text
+  wasm         build the kernel's web platform for WebAssembly (the wasm/ crate,
+               target/wasm; docs/GALA_WEB.md)
+  wasm-test    build it and run its scenarios in Node (wasm::WASM_SCENARIOS):
+               wasm-test [filter] [--x64wasm=<off|on|diff>: every scenario in that
+               mode of the translator to WebAssembly]; without a filter, the
+               translator's tests (kernel/x64wasm, in Node) first; `test
+               --no-wasm` leaves it out of the gate
+  wasm-serve   build it and serve it to a browser on 127.0.0.1 (cross-origin
+               isolated): wasm-serve [--port N] [--run=<program>.exe[,...]: serve
+               their bundle; the URL it prints runs them] [--check: load it in
+               Playwright's Chromium, check the desktop is drawn and
+               run=hello.exe (or --run=) ends with status 0, then stop]
+  wasm-page    the page bundle the website publishes (module, the start menu's
+               programs, loader, manifest.json): wasm-page <dir>
   fault-test   run programs in gala-um with failures injected (failpoint=);
                each must end without a panic, abort or hang:
                fault-test [program filter] [--sweep[=frame|net_tx]: fail each heap
@@ -4055,130 +4382,154 @@ fn main() -> ExitCode {
     lint::enable_hook(&root());
     let release = args.iter().any(|a| a == "--release");
     let headless = args.iter().any(|a| a == "--headless");
-    let result =
-        match args.first().map(String::as_str) {
-            Some("build") => build(release, "gala-os", "").map(drop),
-            Some("run") => build(release, "gala-os", "").and_then(|iso| run(&iso, headless)),
-            // gala-um first: it fails in seconds, before minutes of boots.
-            Some("lint") => lint::cli(&root(), args.iter().any(|a| a == "--full")),
-            Some("test") => lint::cli(&root(), false)
-                .and_then(|()| stub_audit::stub_audit(&root()))
-                .and_then(|()| unit_tests())
-                .and_then(|()| alloc_audit(release, None, false))
-                .and_then(|()| um_test(release))
-                .and_then(|()| replay_test(release))
-                // `--no-boot`: everything but the boot scenarios (CI boots
-                // them in parallel jobs with XTASK_SHARD).
-                .and_then(|()| {
-                    if args.iter().any(|a| a == "--no-boot") {
-                        Ok(())
-                    } else {
-                        boot_tests(release, None)
-                    }
-                }),
-            Some("boot-test") => boot_test_command(release, &args),
-            Some("snapshots") => snapshot::cli(&target_dir(), &args[1..]),
-            Some("hotswap-diff") => hotswap_diff(&args[1..]),
-            Some("gen-trace") => gentrace::gen_trace(&root()),
-            Some("export-tests") => build_kernel(release)
-                .and_then(|()| build_arm64_programs())
-                .and_then(|()| export_tests()),
-            Some("report") => gala_report(release),
-            Some("docker-test") => docker_test(&args[1..]),
-            Some("screenshot") => screenshot(release, &args[1..]),
-            Some("bake-fonts") => bake_fonts(),
-            Some("bake-icons") => bake_icons(),
-            Some("iso") => iso(release, &args[1..]),
-            Some("serve") => serve(release, &args[1..]),
-            Some("um-test") => um_test(release),
-            Some("replay-test") => replay_test(release),
-            Some("fault-test") => fault_test(
-                release,
-                args.get(1).filter(|a| !a.starts_with("--")),
-                args.iter().find_map(|a| match a.as_str() {
-                    "--sweep" => Some("heap"),
-                    _ => a.strip_prefix("--sweep="),
-                }),
-            ),
-            Some("sim-test") => {
-                let value = |name: &str| -> Option<String> {
-                    let eq = format!("{name}=");
-                    args.iter().enumerate().find_map(|(i, a)| match a.strip_prefix(&eq) {
-                        Some(v) => Some(v.to_string()),
-                        None if a == name => args.get(i + 1).cloned(),
-                        None => None,
-                    })
-                };
-                let number = |name: &str| value(name).map(|v| v.parse::<u64>());
-                match (number("--seeds").transpose(), number("--seed").transpose()) {
-                    (Ok(seeds), Ok(seed)) => sim_test(
-                        release,
-                        args.get(1).filter(|a| !a.starts_with("--")),
-                        seeds.unwrap_or(SIM_SEEDS),
-                        seed,
-                        args.iter().any(|a| a == "--all"),
-                    ),
-                    _ => Err("usage: cargo xtask sim-test [filter] [--seeds N] [--seed S] [--all]"
-                        .into()),
+    let result = match args.first().map(String::as_str) {
+        Some("build") => build(release, "gala-os", "").map(drop),
+        Some("run") => build(release, "gala-os", "").and_then(|iso| run(&iso, headless)),
+        // gala-um first: it fails in seconds, before minutes of boots.
+        Some("lint") => lint::cli(&root(), args.iter().any(|a| a == "--full")),
+        Some("test") => lint::cli(&root(), false)
+            .and_then(|()| stub_audit::stub_audit(&root()))
+            .and_then(|()| unit_tests())
+            .and_then(|()| alloc_audit(release, None, false))
+            .and_then(|()| um_test(release))
+            // The programs the x86-64 interpreter runs (ROADMAP WA).
+            .and_then(|()| um_interp_test(release, None))
+            .and_then(|()| replay_test(release))
+            // gala in WebAssembly, in Node (CI's `wasm` job runs it on
+            // its own: `--no-wasm` there).
+            .and_then(|()| {
+                if args.iter().any(|a| a == "--no-wasm") { Ok(()) } else { wasm::wasm_test(None) }
+            })
+            // `--no-boot`: everything but the boot scenarios (CI boots
+            // them in parallel jobs with XTASK_SHARD).
+            .and_then(|()| {
+                if args.iter().any(|a| a == "--no-boot") {
+                    Ok(())
+                } else {
+                    boot_tests(release, None)
+                }
+            }),
+        Some("boot-test") => boot_test_command(release, &args),
+        Some("snapshots") => snapshot::cli(&target_dir(), &args[1..]),
+        Some("hotswap-diff") => hotswap_diff(&args[1..]),
+        Some("gen-trace") => gentrace::gen_trace(&root()),
+        Some("export-tests") => build_kernel(release)
+            .and_then(|()| build_arm64_programs())
+            .and_then(|()| export_tests()),
+        Some("report") => gala_report(release),
+        Some("docker-test") => docker_test(&args[1..]),
+        Some("screenshot") => screenshot(release, &args[1..]),
+        Some("bake-fonts") => bake_fonts(),
+        Some("bake-icons") => bake_icons(),
+        Some("iso") => iso(release, &args[1..]),
+        Some("serve") => serve(release, &args[1..]),
+        Some("um-test") if args.iter().any(|a| a == "--interp") => um_interp_test(
+            release,
+            args[1..].iter().find(|a| !a.starts_with("--")).map(String::as_str),
+        ),
+        Some("um-test") => um_test(release),
+        Some("x64emu-decode-check") => x64emu_check::decode_check(
+            &root(),
+            &args[1..].iter().filter(|a| !a.starts_with("--")).cloned().collect::<Vec<_>>(),
+        ),
+        Some("x64jit-check") => x64jit_check::check(&root()),
+        Some("wasm") => wasm::build().map(drop),
+        Some("wasm-serve") => wasm::serve(&args[1..]),
+        Some("wasm-page") => wasm::page(&args[1..]),
+        Some("wasm-test") => wasm::wasm_test_in(
+            args.get(1).filter(|a| !a.starts_with("--")).map(String::as_str),
+            args.iter().find_map(|a| a.strip_prefix("--x64wasm=")),
+        ),
+        Some("replay-test") => replay_test(release),
+        Some("fault-test") => fault_test(
+            release,
+            args.get(1).filter(|a| !a.starts_with("--")),
+            args.iter().find_map(|a| match a.as_str() {
+                "--sweep" => Some("heap"),
+                _ => a.strip_prefix("--sweep="),
+            }),
+        ),
+        Some("sim-test") => {
+            let value = |name: &str| -> Option<String> {
+                let eq = format!("{name}=");
+                args.iter().enumerate().find_map(|(i, a)| match a.strip_prefix(&eq) {
+                    Some(v) => Some(v.to_string()),
+                    None if a == name => args.get(i + 1).cloned(),
+                    None => None,
+                })
+            };
+            let number = |name: &str| value(name).map(|v| v.parse::<u64>());
+            match (number("--seeds").transpose(), number("--seed").transpose()) {
+                (Ok(seeds), Ok(seed)) => sim_test(
+                    release,
+                    args.get(1).filter(|a| !a.starts_with("--")),
+                    seeds.unwrap_or(SIM_SEEDS),
+                    seed,
+                    args.iter().any(|a| a == "--all"),
+                ),
+                _ => {
+                    Err("usage: cargo xtask sim-test [filter] [--seeds N] [--seed S] [--all]"
+                        .into())
                 }
             }
-            Some("bench") => {
-                // The file is the first argument that is not a flag,
-                // wherever it stands: --release is accepted anywhere for
-                // every other command, and taking position 1 alone made
-                // `bench --release <file>` print an empty Windows column
-                // instead of saying the file had been ignored.
-                bench(release, args[1..].iter().find(|a| !a.starts_with("--")).map(Path::new))
-            }
-            Some("lx-expect") => lx_expect::lx_expect(&args[1..]),
-            Some("qemu") => build_qemu(),
-            Some("fetch-debs") => fetch_debs(),
-            Some("stub-audit") => stub_audit::stub_audit(&root()),
-            Some("alloc-audit") => alloc_audit(
-                release,
-                args.get(1).filter(|a| !a.starts_with("--")).map(Path::new),
-                args.iter().any(|a| a == "--all"),
-            ),
-            Some("symbolize") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(log) => fs::read_to_string(log)
-                    .map_err(|e| format!("reading {log}: {e}"))
-                    .map(|text| print!("{}", symbolize(release, &text))),
-                None => Err("usage: cargo xtask symbolize <serial log> [--release]".into()),
-            },
-            Some("triage") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(log) => triage_command(Path::new(log), args.get(2).map(Path::new)),
-                None => Err("usage: cargo xtask triage <serial log> [<events.jsonl>]".into()),
-            },
-            Some("events") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(file) => fs::read_to_string(file)
-                    .map_err(|e| format!("reading {file}: {e}"))
-                    .map(|text| print!("{}", triage::events_summary(&text))),
-                None => Err("usage: cargo xtask events <events.jsonl>".into()),
-            },
-            Some("feed") => feed::cli(&args[1..]),
-            Some("disk-files") => diskimage::disk_files(&args[1..]),
-            Some("office-source") => office_source_command(&args[1..]),
-            Some("release-tree") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(dir) => release_tree(release, Path::new(dir)),
-                None => Err("usage: cargo xtask release-tree <dir> [--release]".into()),
-            },
-            Some("otel") => otel_cli(&args[1..]),
-            Some("profile") => profile_cli(&args[1..]),
-            Some("perfetto") => perfetto_cli(&args[1..]),
-            Some("serve-page") => serve_page(),
-            Some("wpt-compare") => wpt::compare(),
-            Some("relay") => {
-                wpt::relay(args.get(1).map_or("", String::as_str), args.get(2).map(String::as_str))
-            }
-            Some("compare") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(windows) => compare_reports(Path::new(windows), args.get(2).map(Path::new)),
-                None => Err("usage: cargo xtask compare <windows.json> [<gala.json>]".into()),
-            },
-            _ => {
-                eprint!("{USAGE}");
-                return ExitCode::from(2);
-            }
-        };
+        }
+        Some("bench") => {
+            // The file is the first argument that is not a flag,
+            // wherever it stands: --release is accepted anywhere for
+            // every other command, and taking position 1 alone made
+            // `bench --release <file>` print an empty Windows column
+            // instead of saying the file had been ignored.
+            bench(release, args[1..].iter().find(|a| !a.starts_with("--")).map(Path::new))
+        }
+        Some("lx-expect") => lx_expect::lx_expect(&args[1..]),
+        Some("qemu") => build_qemu(),
+        Some("fetch-debs") => fetch_debs(),
+        Some("stub-audit") => stub_audit::stub_audit(&root()),
+        Some("alloc-audit") => alloc_audit(
+            release,
+            args.get(1).filter(|a| !a.starts_with("--")).map(Path::new),
+            args.iter().any(|a| a == "--all"),
+        ),
+        Some("symbolize") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(log) => fs::read_to_string(log)
+                .map_err(|e| format!("reading {log}: {e}"))
+                .map(|text| print!("{}", symbolize(release, &text))),
+            None => Err("usage: cargo xtask symbolize <serial log> [--release]".into()),
+        },
+        Some("triage") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(log) => triage_command(Path::new(log), args.get(2).map(Path::new)),
+            None => Err("usage: cargo xtask triage <serial log> [<events.jsonl>]".into()),
+        },
+        Some("events") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(file) => fs::read_to_string(file)
+                .map_err(|e| format!("reading {file}: {e}"))
+                .map(|text| print!("{}", triage::events_summary(&text))),
+            None => Err("usage: cargo xtask events <events.jsonl>".into()),
+        },
+        Some("feed") => feed::cli(&args[1..]),
+        Some("disk-files") => diskimage::disk_files(&args[1..]),
+        Some("office-source") => office_source_command(&args[1..]),
+        Some("release-tree") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(dir) => release_tree(release, Path::new(dir)),
+            None => Err("usage: cargo xtask release-tree <dir> [--release]".into()),
+        },
+        Some("otel") => otel_cli(&args[1..]),
+        Some("profile") => profile_cli(&args[1..]),
+        Some("perfetto") => perfetto_cli(&args[1..]),
+        Some("serve-page") => serve_page(),
+        Some("wpt-compare") => wpt::compare(),
+        Some("relay") => {
+            wpt::relay(args.get(1).map_or("", String::as_str), args.get(2).map(String::as_str))
+        }
+        Some("compare") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(windows) => compare_reports(Path::new(windows), args.get(2).map(Path::new)),
+            None => Err("usage: cargo xtask compare <windows.json> [<gala.json>]".into()),
+        },
+        _ => {
+            eprint!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         // A hot-swapped run whose scenario printed what it expects: its own
@@ -4314,8 +4665,31 @@ fn user_build_for(target: &str) -> Command {
     if let Some(home) = cargo_home {
         flags.push(format!("--remap-path-prefix={}=/cargo", home.display()));
     }
+    if let Some(remap) = rust_src_remap() {
+        flags.push(remap);
+    }
     cmd.arg("--config").arg(format!("target.{target}.rustflags={flags:?}"));
     cmd
+}
+
+/// The toolchain's `rust-src` component (the web build's `-Zbuild-std`
+/// needs it) is under the rustup home, which differs between machines,
+/// and with it installed rustc writes the library's local paths into the
+/// panic locations of the generics a crate instantiates (without it,
+/// `/rustc/<commit>/library/...`, as in the precompiled library). Mapped
+/// back to `/rustc/<commit>`: a build is then the same with the component
+/// or without it, wherever it is made. None when rustc cannot say its
+/// sysroot or commit (the build is then the machine's).
+fn rust_src_remap() -> Option<String> {
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let run = |args: &[&str]| -> Option<String> {
+        let out = Command::new(&rustc).current_dir(root()).args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let sysroot = run(&["--print", "sysroot"])?;
+    let version = run(&["-vV"])?;
+    let commit = version.lines().find_map(|l| l.strip_prefix("commit-hash: "))?.trim();
+    Some(format!("--remap-path-prefix={}/lib/rustlib/src/rust=/rustc/{commit}", sysroot.trim()))
 }
 
 /// The Debian package that provides a program the tests run on the host
@@ -4390,7 +4764,15 @@ fn unit_tests() -> Result {
     run_cmd(
         cargo()
             .args(["test", "--package", "kernel", "--lib", "--features", "handover_next"])
-            .arg("handover::"),
+            .arg("handover::")
+            // Without the incremental cache, for the reason
+            // `build_next_kernel_unlocked` gives: this build is made
+            // nowhere else, so its cache is always many commits behind the
+            // sources, and the link then fails with `undefined hidden
+            // symbol: anon.<hash>.<n>.llvm.<id>` -- codegen is cached, the
+            // link is not, so every rerun fails the same way until the
+            // cache is cleared.
+            .env("CARGO_INCREMENTAL", "0"),
     )?;
     run_cmd(cargo().args(["test", "--package", "xtask"]))?;
     // gala's wsl.exe's tar, gzip, command line and -l -v (ROADMAP CT).
@@ -4421,7 +4803,21 @@ fn unit_tests() -> Result {
     // Schannel's TLS engine (both sides in memory; ROADMAP TLS).
     run_cmd(cargo().args(["test", "--package", "schannel_tls"]))?;
     // The update feed's TUF metadata and the client's refusals (R8).
-    run_cmd(cargo().args(["test", "--package", "tuf"]))
+    run_cmd(cargo().args(["test", "--package", "tuf"]))?;
+    // The x86-64 interpreter: its unit tests and the native oracle
+    // (ROADMAP WA milestone 2), then its decoder against objdump.
+    run_cmd(cargo().args(["test", "--package", "x64emu"]))?;
+    // The x64 JIT on ARM64: the encoder's golden words, the translator on
+    // the AArch64 simulator (ROADMAP XT step 2), then the encoder against
+    // llvm-objdump.
+    run_cmd(cargo().args(["test", "--package", "x64jit"]))?;
+    x64jit_check::check(&root())?;
+    if Command::new("objdump").arg("--version").output().is_ok() {
+        x64emu_check::decode_check(&root(), &[])
+    } else {
+        eprintln!("xtask: x64emu-decode-check skipped (no objdump)");
+        Ok(())
+    }
 }
 
 /// `cargo xtask alloc-audit`: disassembles the kernel (the debug build
@@ -4651,15 +5047,7 @@ fn build_next_kernel_unlocked(release: bool, target: &str) -> Result<PathBuf> {
     let mut cmd = cargo();
     cmd.args(["build", "--package", "kernel", "--bin", "kernel", "--target", target])
         .args(["--features", "handover_next", "--target-dir"])
-        .arg(next_target_dir())
-        // Without the incremental cache: the kernel is built in 1024
-        // codegen units (the root Cargo.toml says why), and an
-        // incremental rebuild of it has produced an rlib whose LLVM
-        // anonymous constants no unit defines -- the link then fails with
-        // `undefined hidden symbol: anon.<hash>.<n>.llvm.<id>` while the
-        // same sources build clean. This kernel is built once per profile
-        // and process, so the cache saves little here.
-        .env("CARGO_INCREMENTAL", "0");
+        .arg(next_target_dir());
     trust::kernel_env(&mut cmd)?;
     if release {
         cmd.arg("--release");
@@ -4829,13 +5217,18 @@ fn make_iso_unchecked(
         copy_kernel(path, &boot.join(module))?;
         modules += &format!("    module_path: boot():/boot/{module}\n");
     }
-    // The aarch64 kernel's images carry the ARM64 builds alone.
-    let arm64 = aarch64_image(name);
-    let none = tree.is_some() || arm64;
+    // The aarch64 kernel's images carry the ARM64 builds alone, but an
+    // x64-on-ARM64 twin's (`arm_x64_*`), which carries its x64 programs
+    // and gala's x64 DLLs (ARCHITECTURE "x64 programs on ARM64").
+    let x64_on_arm64 = x64_on_arm64_image(name);
+    let arm64 = aarch64_image(name) && !x64_on_arm64;
+    let none = tree.is_some() || aarch64_image(name);
     let programs = if none { &[][..] } else { USER_PROGRAMS };
     let others = if none { &[][..] } else { GO_PROGRAMS };
     let x86 = if none { &[][..] } else { USER_PROGRAMS_X86 };
-    for program in programs.iter().chain(others).chain(x86) {
+    let x64_on_arm64_programs =
+        if x64_on_arm64 && tree.is_none() { x64_twin_programs() } else { &[][..] };
+    for program in programs.iter().chain(others).chain(x86).chain(x64_on_arm64_programs) {
         copy(&built_program(program), &boot.join(format!("{program}.exe")))?;
         modules += &format!("    module_path: boot():/boot/{program}.exe\n");
     }
@@ -5716,8 +6109,8 @@ fn qemu_aarch64(iso: &Path) -> Result<Command> {
     // 5 s by default) is taken from QEMU's splash time when the menu is
     // on (QemuBootOrderLib's GetFrontPageTimeoutFromQemu), and 0 skips
     // BdsWait. Nothing presses a key in a test boot; the countdown only
-    // cost each boot 5 s, and it is where the rare pre-kernel stall
-    // (ROADMAP AR) sat.
+    // cost each boot 5 s. (Its hang was QEMU's lost main-loop wakeup,
+    // fixed by QEMU_PATCHES, not by skipping it.)
     cmd.args(["-boot", "menu=on,splash-time=0"]);
     let fw = find_aavmf()?;
     cmd.arg("-drive")
@@ -6190,6 +6583,26 @@ const EVENT_EXPECT: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        // A keyed mutex's whole life (see EVENT_EXPECT): the first
+        // create's two handles, which say how the tags work -- a
+        // process handle 0x40000001, a shared handle 0x80000002, so
+        // neither can be offered where the other belongs -- and then
+        // the handover the object exists for: a thread waiting at a
+        // key, and the wake that carries the releaser's fence to it.
+        // A mutex whose holding handle was destroyed is abandoned,
+        // which is the one end a program cannot undo, so the stream
+        // says so too.
+        "keyedmutex_test",
+        &[
+            r#""ev":"keyed mutex","what":"created","pid":4,"handle":1073741825,"#,
+            r#","shared":2147483650}"#,
+            r#""ev":"keyed mutex","what":"waiting","pid":4,"#,
+            r#""ev":"keyed mutex","what":"woke","pid":4,"#,
+            r#""key":7,"fence":22,"#,
+            r#""ev":"keyed mutex","what":"abandoned","pid":4,"#,
+        ],
+    ),
+    (
         "events",
         &[
             r#""ev":"process start","pid":4,"session":1,"name":"import_test.exe","personality":"nt""#,
@@ -6242,7 +6655,7 @@ const MANUAL: &[&str] = &[
 
 /// Whether scenario `name` runs only when named exactly (PENDING, MANUAL).
 fn named_only(name: &str) -> bool {
-    PENDING.contains(&name) || MANUAL.contains(&name)
+    PENDING.contains(&name) || MANUAL.contains(&name) || MANUAL.contains(&scenario_base(name))
 }
 
 /// Boot tests that boot through UEFI, so that path stays covered.
@@ -6274,6 +6687,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "hook_test",
     "hook_match_test",
     "paint_thread_test",
+    "usb_input",
     "virtio_gpu",
     "virtio_gpu_reset",
     "filezilla",
@@ -6282,6 +6696,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "start_menu",
     "desktop_at_boot",
     "taskmgr",
+    "taskstats",
     "explorer",
     "linux_menu",
     "tray_test",
@@ -6356,6 +6771,7 @@ enum NetClient {
 /// xtask then runs.
 const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("net_echo", "net: echo listening on port 7", NetClient::Echo),
+    ("usb_net", "net: echo listening on port 7", NetClient::Echo),
     ("arm_net_echo", "net: echo listening on port 7", NetClient::Echo),
     ("winsock_test", "winsock_test: listening on port 7", NetClient::Echo),
     ("udp_echo", "udp_test: listening on port 7", NetClient::Udp),
@@ -6463,7 +6879,7 @@ const SSH_PORT_22: &[&str] =
 /// The listening marker and client of a NET_SCENARIOS entry (a twin's:
 /// its x64 scenario's).
 fn net_marker(name: &str) -> Option<(&'static str, NetClient)> {
-    let name = twin_base(name).unwrap_or(name);
+    let name = scenario_base(name);
     NET_SCENARIOS.iter().find(|(n, ..)| *n == name).map(|&(_, m, c)| (m, c))
 }
 
@@ -6649,6 +7065,7 @@ const ARM64_TWINS: &[&str] = &[
     "prng_test",
     "replay_test",
     "commit_test",
+    "heap_test",
     "process_test",
     "udp_test",
     "udp_echo",
@@ -6680,6 +7097,7 @@ const ARM64_TWINS: &[&str] = &[
     "cert_test",
     "kernel32_misc_test",
     "onecpu_smp",
+    "onecpu_lx_unix_wait",
     "kernel32_env_test",
     "ledger_test",
     "smpsem_test",
@@ -6796,9 +7214,341 @@ fn twin_base(name: &str) -> Option<&'static str> {
     ARM64_TWINS.iter().copied().find(|t| *t == base)
 }
 
+/// x64 scenarios whose x64 programs also run on the aarch64 kernel, as
+/// `arm_x64_<name>` (ROADMAP XT: x64 code translated by the kernel's x64
+/// JIT, the default, with its x86-64 interpreter for the rest,
+/// ARCHITECTURE "x64 programs on ARM64" and "The x64 JIT on ARM64"): the
+/// same command line, expected lines and files as the x64 scenario, with
+/// the aarch64 kernel, the programs' x64 builds as they are, and gala's
+/// x64 DLLs where an x64 process on ARM64 finds them (System32's go to
+/// `Windows/SysX8664`, `extra_modules`, which the process sees as
+/// System32: the kernel's `nt::sysview`). Each also expects the
+/// interpreter's and the JIT's per-process lines (`x64emu: <program>
+/// (pid ...`, `x64jit: ...`). Each runs again as `arm_x64_interp_<name>`
+/// with `x64jit=off`, the interpreter alone (its reference), expecting
+/// the interpreter's line.
+///
+/// A ratchet: each passes; one that stops passing is a regression. Not
+/// (yet) here, by reason:
+/// - kuser_test: it takes the native machine from its own build
+///   (0x8664 in an x64 one), where Windows on ARM reports 0xaa64.
+/// - iat_trace_test: `imports=` arms no traps in an x64 process.
+/// - suspend_test: its scenario reads a state dump of a program that
+///   never ends, and a twin expects the lines a process's exit prints.
+/// - the WOW64 scenarios: their programs are x86 code, run as WOW64
+///   twins `arm_<name>` (ARM64_WOW64_TWINS).
+/// - the rest of the x64 scenarios, not tried yet.
+///
+/// isa_test is here although its x64 scenario fails under TCG (a named
+/// defect: TCG's SSE NaN choice): the twin's SSE is the interpreter's own
+/// software floating point, or translated onto the processor's
+/// arithmetic only where that is SSE's exactly (every NaN falls back to
+/// the interpreter), so TCG's x86 does not enter into it. It is the gate
+/// of the JIT's SSE work (ARCHITECTURE "The x64 JIT on ARM64").
+const ARM64_X64_TWINS: &[&str] = &[
+    "hello",
+    "thread_test",
+    "wait_test",
+    "crash",
+    "abi_test",
+    "args_test",
+    "cow_test",
+    "async_test",
+    "dir_test",
+    "file_test",
+    "filemap_test",
+    "image_test",
+    "ledger_test",
+    "object_test",
+    "peb_test",
+    "section_test",
+    "smc_test",
+    "chain_test",
+    "tso_test",
+    "smp_test",
+    "vm_test",
+    "isa_test",
+    "xm_test",
+    // The longest twin (about 75 s translated and 165 s interpreted under
+    // TCG): code rewritten by another thread, the JIT's write-fault path.
+    "xmodify_test",
+    "sysdir_test",
+    "kernel32_thread_test",
+    "kernel32_test",
+    "startup_test",
+    "exception_test",
+    "context_test",
+    "sync_test",
+    "apc_test",
+    "tls_test",
+    "guard_test",
+    "seh_test",
+    "rtl_test",
+    "loader_test",
+    "import_test",
+    "kernel32_misc_test",
+    "kernel32_env_test",
+    "kernel32_file_test",
+    "kernel32_pool_test",
+    "registry_test",
+    "timer_test",
+    "iocp_test",
+    "ioapc_test",
+    "threadinfo_test",
+    "keyed_event_test",
+    "lock_test",
+    "sysinfo_test",
+    "symlink_test",
+    "commit_test",
+    "missing_import_test",
+    "manifest_test",
+    "actctx_test",
+    "advapi32_test",
+    "token_test",
+    "security_test",
+    "hardlink_test",
+    "reparse_test",
+    "ucrt_test",
+    "msvcrt_test",
+    "kernel32_locale_test",
+    "kernel32_system_test",
+    "unimplemented_test",
+    "stack_at_test",
+    "kernel32_sync_test",
+    "process_test",
+    "threadpool_test",
+    "pipe_test",
+    // Translated only (`ARM64_X64_JIT_ONLY`); its 32-bit child
+    // (`X64_TWIN_CHILDREN`) is a WOW64 process on ARM64.
+    "win32_misc_test",
+    // Translated only (`ARM64_X64_JIT_ONLY`).
+    "fpu_test",
+];
+
+/// WOW64 scenarios whose 32-bit x86 programs also run on the aarch64
+/// kernel, as `arm_<name>` (ROADMAP XT step 4, ARCHITECTURE "x86 programs
+/// on ARM64"): the 32-bit code translated by the x64 JIT's 32-bit front
+/// end or in the kernel's x86-64 interpreter in its 32-bit mode, WOW64's
+/// 64-bit side (gala's wow64.dll, from `Windows/SysX8664` as every x64
+/// DLL there) translated or interpreted as any x64 code. The same command
+/// line, expected lines and files as the x86-64 scenario, with the
+/// interpreter's and the JIT's per-process lines (`x64emu: <program>
+/// (pid ...`, `x64jit: ...`); an x64-on-ARM64 image otherwise
+/// (`x64_twin_base`).
+///
+/// A ratchet: each passes; one that stops passing is a regression. Not
+/// (yet) here, by reason:
+/// - past the 120 s run-time budget under TCG with their 32-bit code
+///   translated: wow64_cert_test (still in its 32-bit code after 900 s)
+///   and wow64_schannel_test (its TLS work).
+/// - hotswap_wow64: a hot swap reaches the guest through fw_cfg, which
+///   the aarch64 kernel does not map (no hot swap there at all).
+/// - office_install: MANUAL, its twin `arm_office_install` too
+///   (ARM64_WOW64_MANUAL_TWINS).
+/// - win32_misc_test is an x64 scenario whose child is a WOW64 process:
+///   ARM64_X64_TWINS.
+const ARM64_WOW64_TWINS: &[&str] = &[
+    "wow64_test",
+    "wow64_thread_test",
+    "wow64_import_test",
+    "wow64_seh_test",
+    "wow64_seh_crash",
+    "wow64_crash",
+    "x87_test",
+    "wow64_fs_test",
+    "wow64_k32_test",
+    "wow64_c_test",
+    "wow64_adv_test",
+    "wow64_actctx_test",
+    "wow64_regnotify_test",
+    "wow64_hardlink_test",
+    "wow64_threadpool_test",
+    "wow64_knownfolder_test",
+    "wow64_combase_test",
+    "wow64_credman_test",
+    "wow64_runas_test",
+    "wow64_office_k32_test",
+    "wow64_setupcab_test",
+    "wow64_rstrtmgr_test",
+    "wow64_msi_test",
+    "wow64_webservices_test",
+    "wow64_svc_test",
+    "wow64_svcrun_test",
+    "wow64_shlwapi_test",
+    "wow64_waitidle_test",
+    "wow64_sock_test",
+    "wow64_gui_test",
+    "wow64_gdiplus_test",
+    "wow64_tray_test",
+    "wow64_winhttp_cb_test",
+    "wow64_crt_test",
+    "wow64_ucrt_test",
+    "wow64_office_api_test",
+    "wow64_uisettings_test",
+    // About 16 s, 28 s and 65 s of run time under TCG, their 32-bit
+    // code translated (117 s, and past 120 s twice, interpreted).
+    "wow64_msxml_test",
+    "wow64_wininet_test",
+    "wow64_wintrust_test",
+    // Inno Setup's x86 installer: about 100 s of run time under TCG
+    // (5 billion instructions translated), once an instruction's
+    // unaligned accesses are translated again plain (165 s before).
+    "wow64_inno",
+];
+
+/// WOW64 twins of MANUAL scenarios, run by hand only as their scenario
+/// is (`named_only`): `arm_office_install`, ROADMAP XT step 4's
+/// end-to-end target (Office's 32-bit x86 setup.exe), with its
+/// scenario's disk, network, files and time (`scenario_base`).
+const ARM64_WOW64_MANUAL_TWINS: &[&str] = &["office_install"];
+
+/// WOW64 twins also run with `x64jit=diff` (`arm_wow64_diff_<name>`):
+/// 32-bit code's blocks and wow64.dll's 64-bit ones unchained, each run
+/// by the interpreter on a shadow first and compared (in its mode),
+/// expecting the comparison's line with no divergence (ARCHITECTURE "The
+/// x64 JIT on ARM64"). Not here: wow64_thread_test (its threads leave
+/// nothing to compare); wow64_k32_test and wow64_ucrt_test, whose diff
+/// runs take 96 s to past 120 s of run time under TCG (no divergence in
+/// what they compared); the rest, not tried yet.
+const ARM64_WOW64_DIFF_TWINS: &[&str] = &[
+    "wow64_test",
+    "wow64_seh_test",
+    "wow64_import_test",
+    "wow64_crt_test",
+    "wow64_c_test",
+    "x87_test",
+];
+
+/// x64 twins with no `arm_x64_interp_<name>`: the interpreter alone is
+/// past the scenario's time. fpu_test: 36 million instructions (its
+/// threads spin with XMM registers and MXCSR held, preempted, then
+/// compared), about 106 s in the kernel interpreted under TCG against
+/// about 2 s translated: at the 120 s budget alone, past it beside other
+/// VMs. win32_misc_test: 19 million instructions, 16 s translated under
+/// TCG and past 120 s interpreted. xmodify_test: 161 s interpreted on a
+/// 4-CPU workstation (its rewritten pages' 3.8M instructions), past even
+/// a twin's doubled limit on CI's slower runners; 64 s translated.
+const ARM64_X64_JIT_ONLY: &[&str] = &["fpu_test", "win32_misc_test", "xmodify_test"];
+
+/// The x64 twins also run with `x64jit=diff` (`arm_x64_diff_<name>`):
+/// blocks unchained, each run by the interpreter on a shadow first and
+/// compared, expecting the comparison's line with no divergence
+/// (ARCHITECTURE "The x64 JIT on ARM64"). Not here: xmodify_test and
+/// tso_test (their threads leave nothing to compare: another thread
+/// could change memory between the two runs) and chain_test (5M instructions, each block
+/// interpreted beside its translation: past the scenario's 120 s).
+/// Also not here: kernel32_test, pipe_test, actctx_test, msvcrt_test,
+/// ucrt_test, commit_test, kernel32_misc_test, kernel32_sync_test and
+/// process_test, whose diff runs take 85 s to past 120 s of run time
+/// under TCG (no divergence in what they compared).
+const ARM64_X64_DIFF_TWINS: &[&str] = &[
+    "hello",
+    "thread_test",
+    "wait_test",
+    "crash",
+    "abi_test",
+    "args_test",
+    "cow_test",
+    "async_test",
+    "dir_test",
+    "file_test",
+    "filemap_test",
+    "image_test",
+    "ledger_test",
+    "object_test",
+    "peb_test",
+    "section_test",
+    "smc_test",
+    "smp_test",
+    "vm_test",
+    "isa_test",
+    "xm_test",
+    "sysdir_test",
+    "startup_test",
+    "exception_test",
+    "context_test",
+    "sync_test",
+    "apc_test",
+    "tls_test",
+    "guard_test",
+    "seh_test",
+    "rtl_test",
+    "loader_test",
+    "import_test",
+    "kernel32_env_test",
+    "kernel32_file_test",
+    "kernel32_pool_test",
+    "registry_test",
+    "timer_test",
+    "iocp_test",
+    "ioapc_test",
+    "threadinfo_test",
+    "keyed_event_test",
+    "lock_test",
+    "sysinfo_test",
+    "symlink_test",
+    "missing_import_test",
+    "manifest_test",
+    "advapi32_test",
+    "token_test",
+    "security_test",
+    "hardlink_test",
+    "reparse_test",
+    "kernel32_locale_test",
+    "kernel32_system_test",
+    "unimplemented_test",
+    "stack_at_test",
+    "threadpool_test",
+];
+
+/// Where an ARM64 image keeps gala's x64 system DLLs, which an x64
+/// process loads in place of System32's ARM64 ones, under System32's
+/// names (the kernel's `nt::sysview::X64_DIR`; ARCHITECTURE "x64
+/// programs on ARM64"). Only DLLs go here: what it holds is what the
+/// view serves, as Windows' ARM64X set is its DLLs, not its programs.
+const X64_ON_ARM64_SYSTEM_DIR: &str = "Windows/SysX8664";
+
+/// The x64 scenario an x64-on-ARM64 twin `arm_x64_<name>` is of.
+/// The same for its interpreter's twin `arm_x64_interp_<name>` and its
+/// diff twin `arm_x64_diff_<name>`, and the WOW64 scenario a WOW64 twin
+/// `arm_<name>` (ARM64_WOW64_TWINS) or its diff twin
+/// `arm_wow64_diff_<name>` is of.
+fn x64_twin_base(name: &str) -> Option<&'static str> {
+    if let Some(base) = name.strip_prefix("arm_x64_interp_") {
+        return ARM64_X64_TWINS
+            .iter()
+            .copied()
+            .find(|t| *t == base && !ARM64_X64_JIT_ONLY.contains(t));
+    }
+    if let Some(base) = name.strip_prefix("arm_x64_diff_") {
+        return ARM64_X64_DIFF_TWINS.iter().copied().find(|t| *t == base);
+    }
+    if let Some(base) = name.strip_prefix("arm_x64_") {
+        return ARM64_X64_TWINS.iter().copied().find(|t| *t == base);
+    }
+    if let Some(base) = name.strip_prefix("arm_wow64_diff_") {
+        return ARM64_WOW64_DIFF_TWINS.iter().copied().find(|t| *t == base);
+    }
+    // A WOW64 twin's image is an x64-on-ARM64 one too.
+    let base = name.strip_prefix("arm_")?;
+    ARM64_WOW64_TWINS.iter().chain(ARM64_WOW64_MANUAL_TWINS).copied().find(|t| *t == base)
+}
+
+/// The scenario whose lists (MANUAL, NET_SCENARIOS, DISK_SCENARIOS, the
+/// time allowed) a scenario follows: a twin's base scenario, or itself.
+fn scenario_base(name: &str) -> &str {
+    twin_base(name).or_else(|| x64_twin_base(name)).unwrap_or(name)
+}
+
 /// Whether scenario `name` runs on the aarch64 kernel.
 fn is_aarch64_scenario(name: &str) -> bool {
-    AARCH64_SCENARIOS.contains(&name) || twin_base(name).is_some()
+    AARCH64_SCENARIOS.contains(&name) || twin_base(name).is_some() || x64_twin_base(name).is_some()
+}
+
+/// The scenario an image is for (`test-<scenario>`, `batch-<first
+/// scenario>`), or the image's name.
+fn image_scenario(name: &str) -> &str {
+    name.strip_prefix("test-").or_else(|| name.strip_prefix("batch-")).unwrap_or(name)
 }
 
 /// Facts of the machine in an x64 scenario's expected lines and the
@@ -6806,6 +7556,27 @@ fn is_aarch64_scenario(name: &str) -> bool {
 /// kernel restores (handover negotiation: x86-64's XCR0 bits x87, SSE,
 /// AVX and AVX-512's; aarch64's FP/SIMD).
 const TWIN_MACHINE_FACTS: &[(&str, &str)] = &[("extended state 0xe7", "extended state 0x1")];
+
+/// A WOW64 process's machine in its start line, which a WOW64 twin's
+/// kernel follows with what runs its code (`JIT_RUNS`;
+/// `nt::process::announce_start`; not in a crash report,
+/// `nt::crashreport`).
+const WOW64_MACHINE: &str = "32-bit x86 (WOW64)";
+
+/// What the aarch64 kernel's start line says runs an x64 or WOW64
+/// process's code (`arch::jit::runs_code`), by `x64jit=`: on (the
+/// default), off and diff.
+const JIT_RUNS: [&str; 3] = [
+    "translated by the JIT",
+    "in the interpreter",
+    "translated by the JIT, compared with the interpreter",
+];
+
+/// An x64 twin's expected start line: an x64 process whose code `runs`
+/// (one of JIT_RUNS).
+fn x64_start_line(runs: &str) -> &'static str {
+    Box::leak(format!(", x64 {runs}").into_boxed_str())
+}
 
 /// Expected lines that are x86-64's machine alone, which a twin does not
 /// expect: the event stream through the virtio console (aarch64 writes
@@ -6839,6 +7610,154 @@ fn scenarios() -> &'static [Scenario] {
                 })
                 .collect();
             all.push(Scenario { name, expect: Vec::leak(expect), ..*base });
+        }
+        for twin in ARM64_X64_TWINS {
+            let Some(base) = BASE_SCENARIOS.iter().find(|s| s.name == *twin) else {
+                panic!("ARM64_X64_TWINS names {twin}, which is no scenario");
+            };
+            // Its expected lines, and the interpreter's line for each of
+            // its programs (`x64emu: <program> (pid ...`).
+            let mut expect: Vec<&'static str> =
+                base.expect.iter().filter(|line| !TWIN_X64_ONLY.contains(line)).copied().collect();
+            for program in run_programs(base.cmdline) {
+                expect.push(Box::leak(format!("x64emu: {program}.exe (pid ").into_boxed_str()));
+            }
+            // The interpreter alone (`x64jit=off`), which its start line
+            // says.
+            if !ARM64_X64_JIT_ONLY.contains(twin) {
+                let name: &'static str =
+                    Box::leak(format!("arm_x64_interp_{twin}").into_boxed_str());
+                let cmdline: &'static str =
+                    Box::leak(format!("{} x64jit=off", base.cmdline).into_boxed_str());
+                let mut expect = expect.clone();
+                expect.push(x64_start_line(JIT_RUNS[1]));
+                all.push(Scenario { name, cmdline, expect: Vec::leak(expect), ..*base });
+            }
+            // The default, translated: the JIT's line for each program too.
+            for program in run_programs(base.cmdline) {
+                expect.push(Box::leak(format!("x64jit: {program}.exe (pid ").into_boxed_str()));
+            }
+            let name: &'static str = Box::leak(format!("arm_x64_{twin}").into_boxed_str());
+            expect.push(x64_start_line(JIT_RUNS[0]));
+            all.push(Scenario { name, expect: Vec::leak(expect), ..*base });
+        }
+        for twin in ARM64_WOW64_TWINS.iter().chain(ARM64_WOW64_MANUAL_TWINS) {
+            let Some(base) = BASE_SCENARIOS.iter().find(|s| s.name == *twin) else {
+                panic!("ARM64_WOW64_TWINS names {twin}, which is no scenario");
+            };
+            // Its expected lines, the start line's machine as the aarch64
+            // kernel says it, with what runs its code (`32-bit x86 (WOW64)
+            // translated by the JIT`; a crash report's says the machine
+            // alone), and the interpreter's line and the JIT's (its 32-bit
+            // code translated, wow64.dll's 64-bit code too) for each
+            // program.
+            let expect_with = |runs: &str| -> Vec<&'static str> {
+                let mut expect: Vec<&'static str> = base
+                    .expect
+                    .iter()
+                    .filter(|line| !TWIN_X64_ONLY.contains(line))
+                    .map(|&line| {
+                        if line.contains(WOW64_MACHINE) && !line.starts_with("crash report:") {
+                            let arm = format!("{WOW64_MACHINE} {runs}");
+                            Box::leak(line.replace(WOW64_MACHINE, &arm).into_boxed_str())
+                        } else {
+                            line
+                        }
+                    })
+                    .collect();
+                for program in run_programs(base.cmdline) {
+                    expect.push(Box::leak(format!("x64emu: {program}.exe (pid ").into_boxed_str()));
+                    expect.push(Box::leak(format!("x64jit: {program}.exe (pid ").into_boxed_str()));
+                }
+                expect
+            };
+            if ARM64_WOW64_DIFF_TWINS.contains(twin) {
+                let name: &'static str =
+                    Box::leak(format!("arm_wow64_diff_{twin}").into_boxed_str());
+                let cmdline: &'static str =
+                    Box::leak(format!("{} x64jit=diff", base.cmdline).into_boxed_str());
+                let mut expect = expect_with(JIT_RUNS[2]);
+                expect.push("blocks compared with the interpreter, 0 diverged");
+                all.push(Scenario { name, cmdline, expect: Vec::leak(expect), ..*base });
+            }
+            let name: &'static str = Box::leak(format!("arm_{twin}").into_boxed_str());
+            all.push(Scenario { name, expect: Vec::leak(expect_with(JIT_RUNS[0])), ..*base });
+        }
+        for twin in ARM64_WOW64_DIFF_TWINS {
+            if !ARM64_WOW64_TWINS.contains(twin) {
+                panic!("ARM64_WOW64_DIFF_TWINS names {twin}, which is not in ARM64_WOW64_TWINS");
+            }
+        }
+        for twin in ARM64_X64_DIFF_TWINS {
+            let Some(base) = all.iter().find(|s| s.name == format!("arm_x64_interp_{twin}")) else {
+                panic!("ARM64_X64_DIFF_TWINS names {twin}, which is not in ARM64_X64_TWINS");
+            };
+            let name: &'static str = Box::leak(format!("arm_x64_diff_{twin}").into_boxed_str());
+            let cmdline: &'static str = Box::leak(
+                format!("{} x64jit=diff", base.cmdline.trim_end_matches(" x64jit=off"))
+                    .into_boxed_str(),
+            );
+            // The twin's lines, its start line's what runs the code, and
+            // the comparison's for each program: blocks compared, none
+            // diverged.
+            let interp = x64_start_line(JIT_RUNS[1]);
+            let mut expect: Vec<&'static str> =
+                base.expect.iter().copied().filter(|line| *line != interp).collect();
+            expect.push(x64_start_line(JIT_RUNS[2]));
+            for program in run_programs(base.cmdline) {
+                expect.push(Box::leak(format!("x64jit: {program}.exe (pid ").into_boxed_str()));
+            }
+            expect.push("blocks compared with the interpreter, 0 diverged");
+            let base = *base;
+            all.push(Scenario { name, cmdline, expect: Vec::leak(expect), ..base });
+        }
+        all
+    })
+}
+
+/// The programs a command line runs (`run=<program>.exe,...`), without
+/// their `.exe`.
+fn run_programs(cmdline: &str) -> impl Iterator<Item = &str> {
+    cmdline
+        .split_whitespace()
+        .filter_map(|w| w.strip_prefix("run="))
+        .flat_map(|run| run.split(','))
+        .filter_map(|p| p.strip_suffix(".exe"))
+}
+
+/// Test programs a scenario's program starts by name, beside its `run=`
+/// ones, which an x64-on-ARM64 twin's image carries too (an x86-64 image
+/// carries every test program): win32_misc_test's 32-bit child.
+const X64_TWIN_CHILDREN: &[(&str, &str)] = &[("win32_misc_test", "wow64_test")];
+
+/// The x64 test programs the x64-on-ARM64 twins' images carry: their
+/// `run=` programs, the children they start (`X64_TWIN_CHILDREN`) and the
+/// test programs they ship as files.
+fn x64_twin_programs() -> &'static [&'static str] {
+    static ALL: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut all: Vec<&'static str> = Vec::new();
+        for s in scenarios().iter().filter(|s| x64_twin_base(s.name).is_some()) {
+            let base = x64_twin_base(s.name);
+            let children = X64_TWIN_CHILDREN
+                .iter()
+                .filter(|(scenario, _)| base == Some(*scenario))
+                .map(|(_, child)| *child);
+            for program in run_programs(s.cmdline).chain(children) {
+                if let Some(p) =
+                    USER_PROGRAMS.iter().chain(USER_PROGRAMS_X86).copied().find(|p| *p == program)
+                    && !all.contains(&p)
+                {
+                    all.push(p);
+                }
+            }
+            for (file, _) in extra_modules(s.name) {
+                if let Some(program) = shipped_program(file)
+                    && !all.contains(&program)
+                {
+                    all.push(program);
+                }
+            }
         }
         all
     })
@@ -6893,21 +7812,39 @@ fn aarch64_image(name: &str) -> bool {
             .is_some_and(is_aarch64_scenario)
 }
 
+/// Whether the image `name` is an x64-on-ARM64 twin's (`arm_x64_*`): the
+/// aarch64 kernel with x64 programs and DLLs.
+fn x64_on_arm64_image(name: &str) -> bool {
+    x64_twin_base(image_scenario(name)).is_some()
+}
+
 fn single_thread_tcg(name: &str) -> bool {
     SINGLE_THREAD_TCG.iter().any(|s| name.contains(s))
 }
 
-/// The QEMU gala is tested with: QEMU_VERSION built by `cargo xtask qemu`
-/// into `~/.cache/gala-qemu/<version>`. QEMU 8.1.0-8.2.5 (Ubuntu 24.04's
+/// The QEMU gala is tested with: QEMU_VERSION with QEMU_PATCHES, built by
+/// `cargo xtask qemu` into `~/.cache/gala-qemu/<QEMU_BUILD>`. QEMU 8.1.0-8.2.5 (Ubuntu 24.04's
 /// 8.2.2) loses writes to the second page of a translated block that
 /// spans two pages, which corrupted JIT-compiled code (the JVM's heap
 /// "corruption", WORKFLOW "Known intermittent"); 8.2.6 fixed it.
 const QEMU_VERSION: &str = "11.1.3";
 const QEMU_SHA256: &str = "5a8289c7940dc77d3873c81a6c29ba3afe1446fc9d36e77fa1658cdbecb84b22";
+/// gala's patches to QEMU_VERSION, applied in order (`patch -p1`) before
+/// it is configured. `aio-main-loop-wakeup`: a vCPU's synchronous block
+/// write (the firmware's variable store) polled the main loop's AioContext
+/// and consumed the wakeup of a main-loop timer the guest then waited on
+/// alone (ROADMAP AR, the firmware countdown; WORKFLOW "QEMU"). Dropped
+/// when a QEMU release with a fix is pinned.
+const QEMU_PATCHES: &[(&str, &str)] =
+    &[("aio-main-loop-wakeup", include_str!("../qemu/aio-main-loop-wakeup.patch"))];
+/// The build's name, and its directory under `~/.cache/gala-qemu`: the
+/// version and gala's patch level, so a cache of the unpatched build (CI's
+/// included, whose key carries this) is never taken for the patched one.
+const QEMU_BUILD: &str = "11.1.3-gala1";
 
 fn qemu_prefix() -> PathBuf {
     let home = env::var_os("HOME").map_or_else(|| PathBuf::from("/root"), PathBuf::from);
-    home.join(".cache/gala-qemu").join(QEMU_VERSION)
+    home.join(".cache/gala-qemu").join(QEMU_BUILD)
 }
 
 /// `XTASK_QEMU` (a path), else the pinned build if present, else the one
@@ -6919,12 +7856,12 @@ fn qemu_binary() -> PathBuf {
     static WARNED: std::sync::Once = std::sync::Once::new();
     let pinned = qemu_prefix().join("bin/qemu-system-x86_64");
     if pinned.is_file() {
-        WARNED.call_once(|| eprintln!("xtask: QEMU {QEMU_VERSION} ({})", pinned.display()));
+        WARNED.call_once(|| eprintln!("xtask: QEMU {QEMU_BUILD} ({})", pinned.display()));
         return pinned;
     }
     WARNED.call_once(|| {
         eprintln!(
-            "xtask: QEMU {QEMU_VERSION} not built (`cargo xtask qemu`); using qemu-system-x86_64 from PATH"
+            "xtask: QEMU {QEMU_BUILD} not built (`cargo xtask qemu`); using qemu-system-x86_64 from PATH"
         );
     });
     PathBuf::from("qemu-system-x86_64")
@@ -6949,7 +7886,7 @@ fn build_qemu() -> Result {
     let bin = prefix.join("bin/qemu-system-x86_64");
     let bin_arm = prefix.join("bin/qemu-system-aarch64");
     if bin.is_file() && bin_arm.is_file() {
-        eprintln!("xtask: QEMU {QEMU_VERSION} already built at {}", prefix.display());
+        eprintln!("xtask: QEMU {QEMU_BUILD} already built at {}", prefix.display());
         return Ok(());
     }
     let work = target_dir().join("qemu-build");
@@ -6967,6 +7904,14 @@ fn build_qemu() -> Result {
     }
     run_cmd(Command::new("tar").arg("xf").arg(&tarball).arg("-C").arg(&work))?;
     let src = work.join(format!("qemu-{QEMU_VERSION}"));
+    for (name, patch) in QEMU_PATCHES {
+        let file = work.join(format!("{name}.patch"));
+        fs::write(&file, patch).map_err(|e| format!("{}: {e}", file.display()))?;
+        eprintln!("xtask: QEMU: applying {name}.patch");
+        run_cmd(
+            Command::new("patch").args(["-p1", "--forward", "-d"]).arg(&src).arg("-i").arg(&file),
+        )?;
+    }
     let build = work.join("build");
     fs::create_dir_all(&build).map_err(|e| format!("{}: {e}", build.display()))?;
     run_cmd(
@@ -6984,7 +7929,7 @@ fn build_qemu() -> Result {
     run_cmd(Command::new("make").current_dir(&build).args(["-j", &jobs]))?;
     run_cmd(Command::new("make").current_dir(&build).arg("install"))?;
     let _ = fs::remove_dir_all(&work);
-    eprintln!("xtask: QEMU {QEMU_VERSION} built at {}", prefix.display());
+    eprintln!("xtask: QEMU {QEMU_BUILD} built at {}", prefix.display());
     Ok(())
 }
 
@@ -7041,6 +7986,15 @@ fn qemu(iso: &Path, boot: Boot) -> Result<Command> {
         if NO_I8042_SCENARIOS.contains(&iso_scenario(iso)) { "q35,i8042=off" } else { "q35" };
     cmd.args(["-machine", machine, "-cpu", "max", "-m", &format!("{memory}M"), "-smp", &cpus]);
     cmd.args(["-name", &vmtime::qemu_name(iso_scenario(iso))]);
+    // A USB keyboard and mouse on QEMU's xHCI controller.
+    if USB_INPUT_SCENARIOS.contains(&iso_scenario(iso)) {
+        cmd.args(["-device", "qemu-xhci,id=xhci"]).args([
+            "-device",
+            "usb-kbd,bus=xhci.0",
+            "-device",
+            "usb-mouse,bus=xhci.0",
+        ]);
+    }
     // KVM when available, otherwise software emulation; an `-accel` in
     // XTASK_QEMU_ARGS replaces both (`-accel tcg,thread=multi` reproduces
     // what SINGLE_THREAD_TCG avoids).
@@ -7386,6 +8340,58 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // What a program finds with GetProcAddress, and the ledger rows
+        // that make those lookups as visible as an import table's
+        // entries (ROADMAP AG step 9, `tools/lookup_survey.py`): each row
+        // names the module the export was looked for in, the export, and
+        // the module that asked, with `: not found` and the loader's
+        // status when nothing was handed back.
+        name: "getprocaddress_test",
+        cmdline: "qemu_exit run=getprocaddress_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            // A lookup that found its export. Nothing recorded these
+            // before, so every export a program found this way was
+            // invisible to the gap lists read off import tables.
+            r#"ledger: {"service":"testdll.dll!gala_add(looked up by getprocaddress_test.exe)","what":"looked up","detail":0,"#,
+            // The same export asked for by ordinal is a row of its own:
+            // a program that looks up by number names nothing a reader
+            // could grep for, and `#1` is what a report can show instead.
+            r#"ledger: {"service":"testdll.dll!#1(looked up by getprocaddress_test.exe)","what":"looked up","detail":0,"#,
+            // A name testdll does not export: `: not found`, with
+            // STATUS_ENTRYPOINT_NOT_FOUND (0xc0000139) as the detail.
+            r#"ledger: {"service":"testdll.dll!gala_absent_from_exe(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225785,"#,
+            // The same question asked from inside testgpa.dll. The
+            // caller's module is what groups a run's lookups by the
+            // program (or the DLL) that wanted them, so this row must
+            // name testgpa.dll and not the program that called it.
+            r#"ledger: {"service":"testdll.dll!gala_absent_from_dll(looked up by testgpa.dll): not found","what":"looked up","detail":3221225785,"#,
+            // An ordinal with no export: STATUS_ORDINAL_NOT_FOUND
+            // (0xc0000138), a different gap from a missing name.
+            r#"ledger: {"service":"testdll.dll!#2(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225784,"#,
+            // Ordinal 0, which a null name pointer is: refused before
+            // the loader is asked at all (STATUS_INVALID_PARAMETER,
+            // 0xc000000d). Both calls are the one row, hit twice.
+            r#"ledger: {"service":"testdll.dll!#0(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225485,"hits":2,"#,
+            // A handle the loader knows no module at: the module cannot
+            // be named (`?`) and the row says that much rather than
+            // nothing (STATUS_DLL_NOT_FOUND, 0xc0000135).
+            r#"ledger: {"service":"?!gala_add(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225781,"#,
+            // kernel32 exports GetProcAddress and no wide or ANSI twin:
+            // the row that says the argument is ANSI and nothing else.
+            r#"ledger: {"service":"kernel32.dll!GetProcAddressW(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225785,"#,
+            // A `.gstub` export is refused, so the lookup's own row says
+            // not found while the loader's row beside it says the export
+            // is there and only the body is unwritten -- the two rows
+            // together are what name the work.
+            r#"ledger: {"service":"testdll.dll!gala_no_body(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225785,"#,
+            r#"ledger: {"service":"testdll.dll!gala_no_body","what":"stub refused""#,
+            r#"ledger: {"service":"testdll.dll!gala_absent_from_exe","what":"missing export""#,
+            "getprocaddress_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         name: "smp_test",
         // QEMU runs with -smp 2 (see `qemu`).
         cmdline: "qemu_exit run=smp_test.exe args=cpus=2",
@@ -7498,20 +8504,64 @@ const BASE_SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         // A boot test that times out explains itself: statedump_test hangs
-        // on purpose (one thread waits for ever, one spins in user code);
-        // at the timeout xtask injects an NMI and the kernel's state dump
-        // must show every CPU, the flight recorder, both threads and the
-        // statistics (kernel/src/statedump.rs). In gala-um the same dump
-        // comes on SIGQUIT (um-test checks the lines both have).
+        // on purpose (one thread waits for ever, one spins in user code,
+        // one has taken faults its handler continued past, one has raised
+        // exceptions of its own that it continued past); at the
+        // timeout xtask injects an NMI and the kernel's state dump must
+        // show every CPU, the flight recorder, every thread and the
+        // statistics (kernel/src/statedump.rs), and print the files
+        // `dump=` names, the note the program leaves among them, and
+        // what the run armed and what it saw. gala-um does not run
+        // this scenario: it applies no `dump=` (UM_FLAGS), and the
+        // dump SIGQUIT prints there is held to by no scenario.
         name: "statedump_test",
-        cmdline: "qemu_exit run=statedump_test.exe",
+        cmdline: "qemu_exit run=statedump_test.exe dump=C:/Users/Public/statedump_test.note \
+                  stack_at=NtWriteFile:1 stack_match=nothing_writes_this",
         exit_status: XTASK_DUMPS,
         expect: &[
             "statedump_test: waiting",
+            // The files `dump=` names, printed by the state dump. A run
+            // cut short never reaches the end-of-run step that prints
+            // them, and a program's own log is what explains a program
+            // the kernel cannot see the inside of -- Word's trace of its
+            // own start-up is the case this is for.
+            "dump: begin C:/Users/Public/statedump_test.note (",
+            ", the last 4096 of them NUL padding and not printed)",
+            "dump: statedump_test: the note a timed-out run must still print",
+            "dump: statedump_test: and its second line",
+            "dump: end C:/Users/Public/statedump_test.note",
+            // What the run armed and what it saw, printed by the state
+            // dump for the same reason as the files above
+            // (nt::log_armed_stats). The capture here is armed on a
+            // call the program makes many times and filtered on text no
+            // write of it holds, so it takes nothing -- which is the
+            // case the line exists for: an arming that matched nothing
+            // and one on a service never reached read alike without it,
+            // and a run cut short never reaches the end-of-run step
+            // that used to be the only place it was printed.
+            "stack: NtWriteFile: 0 captures of the 1 asked for, ",
+            " calls passed over by stack_match=nothing_writes_this",
             "statedump: begin (NMI",
             "statedump: cpu 0 ",
             "statedump: cpu 1 ",
-            "statedump: locks: scheduler free",
+            // The NMI lands at an arbitrary instruction, and where it
+            // lands inside the interrupted CPU's own critical section
+            // that lock cannot be taken here at all: what would release
+            // it is what this handler interrupted. CPU 0 idle in the
+            // scheduler's lock, scanning for work, is the common way in,
+            // and asking for `scheduler free` asked the NMI to miss it.
+            // The dump now names the holding CPU instead of waiting the
+            // budget out, and what is asked here is that every lock be
+            // accounted for. A scheduler really stuck still fails the
+            // run: everything from `statedump: threads` down is read
+            // with that lock taken properly, from the boot thread.
+            // All four locks come from one format string, so a line that
+            // is here at all names every one of them and there is
+            // nothing further to ask for. Asking in pieces would also
+            // ask gala-um for them, which has no kernel heap or frames
+            // to report and whose dump `kernel_only` therefore skips by
+            // this line's prefix.
+            "statedump: locks: scheduler ",
             "statedump: heap ",
             "flight: the last",
             "statedump: NMI part done",
@@ -7522,13 +8572,138 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "statedump: every CPU took timer interrupts since the NMI part",
             "NtWaitForSingleObject from rip",
             "Event signal 0",
+            // The sixth thread: a wait on several objects, whose handles
+            // are in an array the call points at and not in its first
+            // argument, so every one of them is named here (the
+            // semaphore it made, signalled, and the event nobody sets).
+            "NtWaitForMultipleObjects from rip",
+            "waiting for all 2 objects",
+            "Semaphore signal 1",
+            // What a wait means to do: the main thread waits for ever,
+            // the seventh thread until its deadline, and the two are
+            // told apart by the timeout the call points at and nothing
+            // else.
+            "its wait has no deadline",
+            "its wait gives up after 1000000 ms",
+            // The call path above the system call stub: the words on a
+            // parked thread's stack that point into one of its images,
+            // which is the dump's answer to "who called this" (the line
+            // above it names the one function that made the call).
+            "words above its stack pointer are in an image",
             "in user mode at rip",
             // The keyed-event waiter: its caller and its key.
             "NtWaitForKeyedEvent from rip",
             "(statedump_test.exe+0x",
             "(value there 0x6a1a); queued for it: (waiters, releasers, all entries) Some((1, 0, 1))",
+            // The fourth thread's faults. An exception a handler takes
+            // ends nothing and leaves no crash report, so the dump's
+            // account of them and ntdll's report of the first of each
+            // (code, place) pair are all there is of them.
+            "4 exceptions handed to it, the last 0xc0000005 (access violation: writing address 0x",
+            "3 of them in a row the same exception there",
+            "handled exception: statedump_test.exe raised 0xc0000005 (access violation) at 0x",
+            // The fifth thread's raises. Nothing faulted for them and no
+            // report is written from them, so NtContinue's account is
+            // the only trace of the loop they went round -- the loop
+            // WINWORD's main thread sits in.
+            "17 contexts resumed (NtContinue), the last 17 of them to 0x",
+            // And ntdll's reports of the same loop: the first of the pair
+            // and then each tenfold of its count, so that a loop of
+            // millions costs a handful of lines.
+            "handled exception: statedump_test.exe raised 0xe0a1a000 (exception) at 0x",
+            "handled exception: statedump_test.exe has raised 0xe0a1a000 at 0x",
             "statedump: end",
             "the guest's state dump (NMI) took",
+        ],
+    },
+    Scenario {
+        // What a window looked like, with nothing showing it: winshot_test
+        // paints a known pattern in a 64x32 window and hangs, and at the
+        // timeout the state dump must copy that window's pixels where the
+        // host can read them (nt/winshot.rs) and say where, after which
+        // xtask reads them out with the monitor's `memsave` and writes a
+        // PNG beside the log. No presenter, no screen check and no shell
+        // take part -- which is why it also runs in gala-um, the case a
+        // server boot from a USB has.
+        name: "winshot_test",
+        cmdline: "qemu_exit run=winshot_test.exe",
+        exit_status: XTASK_DUMPS,
+        expect: &[
+            "winshot_test: painted 64x32",
+            "winshot_test: waiting",
+            "statedump: begin (NMI",
+            // Its main thread is in GetMessageW, which is a wait on two
+            // unnamed auto-reset events nobody has set: the process's
+            // queue wake and the thread's own. That is the shape Word's
+            // main thread is parked in, so the dump has to say which of
+            // the two kinds of wait it is -- by naming the queue wake
+            // (the kernel knows it: GalaWindowListen registered it) and
+            // by the call path above kernel32, which no handle can give.
+            "waiting for any of 2 objects",
+            "its process's queue wake",
+            "its wait has no deadline",
+            "(user32.dll+0x",
+            // Both windows are in the registry and one of them is
+            // top-level: the child is never shown, so a list made from
+            // the screen would not have it.
+            "2 windows (1 top-level)",
+            // What each hangs from: the parent's line (no parent, no
+            // owner, no menu) and the child's text and control id, which
+            // a list of the top-level windows alone never showed.
+            "parent 0x0 owner 0x0 id 0x0",
+            "text winshot child",
+            "id 0x2b",
+            // The kernel's half. Not how many pictures: on a boot with a
+            // shell its windows have theirs too.
+            "pixels: 64x32 at 0x",
+            "statedump: end",
+            // xtask's half, and what is in the picture: the corner block
+            // in the top left says the rows and the bytes came out the
+            // way round the program painted them, and five colours say
+            // the window drew at all (one that never did is one colour).
+            "xtask: the state dump's",
+            "(top left 0x101010, 5 colours)",
+        ],
+    },
+    Scenario {
+        // A window whose picture its own thread never painted:
+        // layered_test checks what UpdateLayeredWindow answers for every
+        // argument shape real Windows was measured on, that it places and
+        // sizes the window with no message of any kind, that showing a
+        // WS_EX_LAYERED window sends no WM_PAINT and no WM_ERASEBKGND --
+        // so nothing of gala's may erase the picture the program gave --
+        // and then leaves a known pattern on the screen and hangs. The
+        // state dump reads the picture out, as winshot_test's does, so
+        // the pixels are checked with no screen in the scenario at all.
+        // This is the shape Word's dialog has: a Direct2D frame drawn
+        // into a texture, carried to a window by this one call, and a
+        // thread idle in GetMessageW afterwards.
+        name: "layered_test",
+        cmdline: "qemu_exit run=layered_test.exe",
+        exit_status: XTASK_DUMPS,
+        expect: &[
+            "layered_test: shown 64x32",
+            "layered_test: waiting",
+            "statedump: begin (NMI",
+            // Four top-level windows: the layered one carrying the
+            // picture, the one that was never layered until the end, the
+            // one SetLayeredWindowAttributes claimed, and the one that
+            // is layered and was given neither (which nothing paints).
+            "4 windows (4 top-level)",
+            // Only one of them is 64x32, so the picture below is that
+            // window's and no other's.
+            "pixels: 64x32 at 0x",
+            "statedump: end",
+            // The bit that kept gala's hands off the picture, as the
+            // dump prints it: three of the four windows are layered
+            // (`window::system_paints`).
+            "ex-style 0x80000",
+            // The corner block says the rows and the bytes came out the
+            // way round the program wrote them into its DIB, and five
+            // colours say the bitmap reached the window at all (a window
+            // whose picture never arrived is one colour).
+            "xtask: the state dump's",
+            "(top left 0x112233, 5 colours)",
         ],
     },
     Scenario {
@@ -7771,6 +8946,21 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // net_echo's echo server over a USB Ethernet adapter instead of
+        // virtio-net: QEMU's usb-net (a CDC-ECM function) on its xHCI
+        // controller, no PCI network card (ROADMAP HW step 3).
+        name: "usb_net",
+        cmdline: "qemu_exit net_echo",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "usb: CDC-ECM on port",
+            "net: usb CDC-ECM",
+            "net: link up, 10.0.2.15/24",
+            "net_echo: echoed 65536 bytes",
+            "xtask: net client: echo ok",
+        ],
+    },
+    Scenario {
         // N1b: Winsock over gala's ws2_32 and AFD: loopback checks, then
         // (`serve`) an echo server on port 7 for xtask's client.
         // The far ends of `sshd_forward` without ssh: both ends of a
@@ -7951,6 +9141,16 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=cert_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["cert_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // Revocation when the CRL has to be fetched: the chain engine
+        // against the distribution points of revocation_test's
+        // certificates, served by the test's own HTTP server on
+        // 127.0.0.1:8460 (ROADMAP TLS).
+        name: "revocation_test",
+        cmdline: "qemu_exit run=revocation_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["revocation_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         name: "sspi_test",
@@ -8461,6 +9661,70 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // GPU G2: sharing a Vulkan allocation between two devices of one
+        // process by a win32 KMT handle, and DXVK's metadata channel
+        // beside it. This is the sequence DXVK performs for a D3D11
+        // shared texture, which is how Office's compositor gets the
+        // frames Word draws, and the descriptor write that turns one of
+        // those textures into something a draw can read. The expected
+        // answers were measured on a current Windows GPU driver
+        // (user/vk_share_test/main.c).
+        name: "vk_share_test",
+        cmdline: "qemu_exit run=vk_share_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "KMT result 0 features 0x6 compatible 0x4",
+            "vk_share_test: kmt handle given",
+            "vk_share_test: kmt handle shape global",
+            // VK_EXT_descriptor_heap is the descriptor path DXVK 3.2
+            // takes over a software driver, so the shared image a
+            // compositor samples is described through it and never
+            // gets a VkImageView of its own.
+            "vk_share_test: VK_EXT_descriptor_heap offered",
+            "vk_share_test: sampled descriptor of a shared image -> 0",
+            // And a storage descriptor of a shared image the usage of
+            // which asked for one: lavapipe builds the descriptor for
+            // an imported image as readily as for its own.
+            "vk_share_test: storage descriptor of a shared image -> 0",
+            // The layer's check of the descriptor invariant, in its legal
+            // direction: a sampled descriptor of an image created
+            // COLOR_ATTACHMENT|SAMPLED (0x14, type 2) and a storage one of
+            // an image created COLOR_ATTACHMENT|SAMPLED|STORAGE (0x1c,
+            // type 3). A row only carries these details when the usage the
+            // image was created with held every bit its descriptor needed,
+            // so their presence is the check passing, not merely running.
+            "\"service\":\"vk_layer_gala.dll!descriptor of an image\",\"what\":\"reached\",\"detail\":8589934612",
+            "\"service\":\"vk_layer_gala.dll!descriptor of an image\",\"what\":\"reached\",\"detail\":12884901916",
+            // The specification's own exception, which the check must
+            // not call a mistake: a sampled descriptor of an image
+            // created TRANSFER_SRC|COLOR_ATTACHMENT (0x11) with
+            // VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, which says it may be
+            // viewed that way. The write is legal and succeeds; the row
+            // carries the extended-usage bit (1 << 48) above the bit
+            // the type needed (4 << 40) and its type (2 << 32), which
+            // is how the ledger tells a driver's limit from a
+            // program's error.
+            "vk_share_test: extended-usage sampled descriptor of a shared image -> 0",
+            "\"service\":\"vk_layer_gala.dll!descriptor of an image the driver must widen\",\"what\":\"unsupported\",\"detail\":285881613156369",
+            // And which image of that shape the descriptor named, which
+            // is what counting the twins cannot say. The case keeps a
+            // widened image of the shape alive across the write, so
+            // there are two: the shared image the descriptor named,
+            // seventh created (7 << 40) with the KMT handle type
+            // (4 << 32) and usage TRANSFER_SRC|COLOR_ATTACHMENT (0x11),
+            // and a local twin, eighth created (8 << 40) with no handle
+            // type and the sampled usage added (0x15). The aggregate
+            // row counts the one twin (1 << 32) and ORs its usage. The
+            // creation numbers are the test's own count of the images
+            // it makes, so adding one to the test moves them.
+            "\"service\":\"vk_layer_gala.dll!the image a descriptor named, of that shape\",\"what\":\"reached\",\"detail\":7713761263633",
+            "\"service\":\"vk_layer_gala.dll!another live image of that shape\",\"what\":\"reached\",\"detail\":4294967317",
+            "\"service\":\"vk_layer_gala.dll!a live image of that shape\",\"what\":\"reached\",\"detail\":8796093022229",
+            "vk_share_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // GPU G2: Direct3D 11 through DXVK over the Vulkan stack vk_test
         // uses (Mesa's lavapipe): a device and a DXGI swap chain on a
         // window, the back buffer cleared and a second render target
@@ -8482,6 +9746,49 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // GPU G2: a keyed mutex has to be one object seen from both
+        // sides of a share. Real Windows answers every line below (the
+        // same binary runs on the machine gala is built on, WORKFLOW
+        // "Comparing a run with Windows"); the third-party stack
+        // without gala cannot be asked at all, GetSharedHandle giving
+        // E_INVALIDARG where DXVK has no external memory over lavapipe.
+        // Every acquire meant to succeed has a bounded timeout, so a
+        // stack that cannot do this fails rather than hangs.
+        name: "d3d11_keyedmutex_test",
+        cmdline: "qemu_exit run=d3d11_keyedmutex_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "d3d11_keyedmutex_test: opened the shared texture",
+            "d3d11_keyedmutex_test: both sides have a keyed mutex",
+            "d3d11_keyedmutex_test: held key 0 keeps the other side out",
+            "d3d11_keyedmutex_test: the other side took key 1",
+            "d3d11_keyedmutex_test: handed over bgra 192 128 64 255",
+            "d3d11_keyedmutex_test: round trip back to key 0",
+            "d3d11_keyedmutex_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // GPU G2: a copy out of the bound render target while the render
+        // pass is still open -- plain, and with the render target a
+        // keyed-mutex texture shared between two devices, which is the
+        // shape Word's drawing takes. The expected colours are the ones
+        // the same binary gives on a real Windows (WORKFLOW "Comparing a
+        // run with Windows").
+        name: "d3d11_inline_copy_test",
+        cmdline: "qemu_exit run=d3d11_inline_copy_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "d3d11_inline_copy_test: open copy gives bgra 192 128 64 255",
+            "d3d11_inline_copy_test: closed copy gives bgra 192 128 64 255",
+            "d3d11_inline_copy_test: repeated copy gives bgra 192 128 64 255",
+            "d3d11_inline_copy_test: opened the shared texture",
+            "d3d11_inline_copy_test: shared copy gives bgra 192 128 64 255",
+            "d3d11_inline_copy_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // GPU G2: OpenGL on Mesa's llvmpipe (WGL: a pixel format, a
         // context, a frame read back and presented), on a headless desktop
         // (`presenter=test`, BIOS) whose frame the screen check reads.
@@ -8499,10 +9806,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
     Scenario {
         // BR stage 1: DirectWrite's system font collection (gala's
         // dwrite.dll over Selawik), as Chromium's browser and Skia use it.
+        // The refusal of IDWriteFactory1 is expected here because the
+        // test program itself cannot be: it runs on Windows as well,
+        // where every revision is answered, so gala's side of that one
+        // deliberate divergence is pinned by this row -- which names the
+        // interface as well as its IID. The second row is the detail
+        // nothing else checks: a file that holds no font leaves the tag
+        // it begins with (step 12 hands DirectWrite its own executable).
         name: "dwrite_test",
         cmdline: "qemu_exit run=dwrite_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["dwrite_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "dwrite.dll!IDWriteFactory::QueryInterface(IDWriteFactory1 {30572F99-DAC6-41DB-A16E-0486307E606A}): refused",
+            "dwrite.dll!IDWriteFontFile::Analyze(no font in the file)",
+            "dwrite_test: ok",
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // Pseudo consoles (ConPTY): conpty_test plays a terminal for a
@@ -8615,6 +9934,29 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "paint_thread_test: drew from another thread",
             "xtask: screen ok",
             "paint_thread_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // Keys, a click and the wheel from QEMU's usb-kbd and usb-mouse
+        // on xHCI, on a machine with no PS/2 controller
+        // (USB_INPUT_SCENARIOS): the kernel's xHCI and HID boot-protocol
+        // drivers (kernel/src/usb) feed the same input path PS/2 does
+        // (user/usbinput_test). SCREEN_SCENARIOS types and clicks.
+        name: "usb_input",
+        cmdline: "qemu_exit wallpaper=night run=usbinput_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "usb: xhci at ",
+            "read as a keyboard",
+            "read as a mouse",
+            "input: usb reports read at ",
+            "usbinput_test: ready",
+            "usbinput_test: typed a",
+            "usbinput_test: typed A",
+            "usbinput_test: clicked",
+            "usbinput_test: wheel",
+            "usbinput_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -8875,6 +10217,47 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // HW step 1: disk_test on an ATA disk behind an AHCI controller
+        // (DISK_CONTROLLERS), the kernel's AHCI driver.
+        name: "disk_test_ahci",
+        cmdline: "qemu_exit as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["disk: AHCI at ", "disk_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // disk_reset on AHCI: an HBA reset (GHC.HR) under the driver.
+        name: "disk_reset_ahci",
+        cmdline: "qemu_exit diskreset=3 as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "disk: AHCI at ",
+            "disk: the device was reset or gave up; setting it up again",
+            "disk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // HW step 1: disk_test on namespace 1 of an NVMe controller
+        // (DISK_CONTROLLERS), the kernel's NVMe driver.
+        name: "disk_test_nvme",
+        cmdline: "qemu_exit as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["disk: NVMe at ", "disk_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // disk_reset on NVMe: the controller disabled (CC.EN = 0) under
+        // the driver.
+        name: "disk_reset_nvme",
+        cmdline: "qemu_exit diskreset=3 as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "disk: NVMe at ",
+            "disk: the device was reset or gave up; setting it up again",
+            "disk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // R4: the crash record kept across reboots (DISK_SCENARIOS: the
         // first boot panics on purpose and leaves it; this one prints and
         // clears it, then runs normally).
@@ -8940,6 +10323,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit persist run=persist_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["persist_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // persist_test with C: on an NVMe disk (DISK_CONTROLLERS): the
+        // volume, its flushes and a reboot through the NVMe driver.
+        name: "persist_nvme",
+        cmdline: "qemu_exit persist run=persist_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["disk: NVMe at ", "persist_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // IN step 2: C: kept in a partition. persist_test's two boots on a
@@ -9100,6 +10491,17 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // Where a 64-bit program finds the system directory and its DLLs
+        // (user/sysdir_test): System32, for ntdll, kernel32 and what
+        // LoadLibraryW maps, by every name the program sees. Its twin
+        // `arm_x64_sysdir_test` is the same for an x64 process on ARM64
+        // (ARCHITECTURE "x64 programs on ARM64").
+        name: "sysdir_test",
+        cmdline: "qemu_exit run=sysdir_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["sysdir_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         // The same through WOW64 (user/office_k32_test built for x86).
         name: "wow64_office_k32_test",
         cmdline: "qemu_exit run=wow64_office_k32_test.exe",
@@ -9246,6 +10648,11 @@ const BASE_SCENARIOS: &[Scenario] = &[
             r#""service":"msi.dll!MsiGetProductCodeW({A9D5E2C4-31B7-4F0E-9C6A-2E8D7B1F4A03}): nothing installed""#,
             r#""service":"msi.dll!MsiGetComponentPathW({6700E8CF-95AB-4D9C-BC2C-15840DEA7A5D} {A9D5E2C4-31B7-4F0E-9C6A-2E8D7B1F4A03}): nothing installed""#,
             r#""service":"msi.dll!MsiProvideQualifiedComponentW({A9D5E2C4-31B7-4F0E-9C6A-2E8D7B1F4A03} qualifier): nothing installed""#,
+            // A qualifier carrying the two characters a ledger name may
+            // not hold still names itself in its row: msi puts a `?` in
+            // their place, rather than leaving the kernel to refuse the
+            // whole name and record a row that says nothing.
+            r#""service":"msi.dll!MsiProvideQualifiedComponentExW({A9D5E2C4-31B7-4F0E-9C6A-2E8D7B1F4A03} x64?10?33): nothing installed""#,
             r#""service":"msi.dll!MsiQueryFeatureStateW({6700E8CF-95AB-4D9C-BC2C-15840DEA7A5D} Feature): nothing installed""#,
             r#""service":"msi.dll!MsiGetProductCodeA({A9D5E2C4-31B7-4F0E-9C6A-2E8D7B1F4A03}): nothing installed""#,
             "exited with status 0x00000000",
@@ -9374,6 +10781,46 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // The keyed mutex a Direct3D 11 runtime hands a shared texture
+        // between two devices with: the key and the fence travelling
+        // from a release to the acquire that waits for it, the handle
+        // (not the thread) that owns it, what destroying the holding
+        // handle abandons, and the private runtime data whose size is
+        // fixed when it is created (user/keyedmutex_test). The
+        // `display` stream is armed because the events are the whole
+        // account of who holds a surface and where the other side
+        // waits for it (EVENT_EXPECT).
+        name: "keyedmutex_test",
+        cmdline: "qemu_exit events=display run=keyedmutex_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "keyedmutex_test: info checks 152",
+            "keyedmutex_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The atom tables: what an atom's value says (an integer atom
+        // is its own, a string atom is 0xC000 plus its slot), the
+        // case-insensitive match, the reference count each add and
+        // delete moves, the 255-character name and what GetAtomName
+        // copies of it, and how many string atoms a table holds --
+        // 16384, which is every value left for them and what a real
+        // Windows holds (user/atom_test). The ledger row pins the wall
+        // the test fills the table to.
+        name: "atom_test",
+        cmdline: "qemu_exit run=atom_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "atom_test: info atoms added 16382",
+            "atom_test: info checks 39",
+            "atom_test: ok",
+            r#"ledger: {"service":"kernel32.dll!AddAtomW(the atom table grew to 16384)","what":"other""#,
+            r#"ledger: {"service":"kernel32.dll!AddAtomW(table full)","what":"unsupported","detail":16384"#,
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // The system metrics: the sizes and switches GetSystemMetrics
         // answers, against what a real Windows answers for each, and
         // the ledger row an index gala has no answer for leaves
@@ -9385,6 +10832,23 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "metrics_test: ok",
             r#"ledger: {"service":"user32.dll!GetSystemMetrics(0)","what":"reached""#,
             r#"ledger: {"service":"user32.dll!GetSystemMetrics(32767)","what":"unsupported""#,
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The Test presenter's frame at a size of the command line's
+        // (`presenter_size=WxH`): the console session's desktop is laid
+        // out at it and the screen metrics say it, as a monitor of that
+        // size would. The browser's page sizes gala's desktop to its
+        // window this way (web/src/try.ts).
+        name: "presenter_size",
+        cmdline: "qemu_exit presenter=test presenter_size=1024x640 run=metrics_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "desktop: session 1 is live (1024x640), shown by test",
+            "presenter: test frame for session 1: 1024x640 at",
+            "metrics_test: 0=1024 1=640 ",
+            "metrics_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -9944,19 +11408,65 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
-        // XmlLite's reader (user/xmllite_test): CreateXmlReader, an
-        // IStream of the program's own as the input, and the whole
-        // document node by node -- the declaration, white space, a
-        // comment, elements in a default and a prefixed namespace with
-        // their attributes (the namespace declarations among them),
-        // text, an empty element, CDATA, a processing instruction and
-        // end tags -- then end of file and a document that is not well
-        // formed. Word delay-loads CreateXmlReader and ends on
-        // 0xc06d007f without it (ROADMAP OF).
+        // XmlLite's reader and writer (user/xmllite_test). The reader:
+        // CreateXmlReader, an IStream of the program's own as the
+        // input, and the whole document node by node -- the
+        // declaration, white space, a comment, elements in a default
+        // and a prefixed namespace with their attributes (the namespace
+        // declarations among them), text, an empty element, CDATA, a
+        // processing instruction and end tags -- then end of file and a
+        // document that is not well formed. Then where every attribute
+        // is (its own line and the column of its own name, over a start
+        // tag four lines long), the base URI, a value read in chunks,
+        // and what the reader does with a document type declaration:
+        // Parse is refused and recorded, which the expected ledger row
+        // is. The writer: CreateXmlWriter and all 32 methods of
+        // IXmlWriter, fifty cases compared byte for byte with what
+        // Windows' own writer wrote, the properties, the namespaces it
+        // declares, the place of the XML declaration
+        // (WriteStartDocument's call and no other's) and the refusals
+        // that kill a writer among them. The outputs:
+        // CreateXmlWriterOutputWithEncodingName and
+        // ...WithEncodingCodePage, the encodings XmlLite takes and what
+        // an encoding nothing knows leaves behind. Word delay-loads the
+        // reader, the writer and the first of the two creators, and
+        // ends on 0xc06d007f without any of them (ROADMAP OF).
         name: "xmllite_test",
         cmdline: "qemu_exit run=xmllite_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["xmllite_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "xmllite_test: ok",
+            // The reader got a document and read it: the row that says
+            // a parse happened at all, with the bytes it was handed as
+            // the detail. Without it a successful parse leaves nothing
+            // behind, and a program that read a document and then called
+            // it corrupt cannot be told from one that never got it.
+            r#"ledger: {"service":"xmllite.dll!CreateXmlReader","what":"reached""#,
+            r#"ledger: {"service":"xmllite.dll!IXmlReader::SetInput","what":"reached""#,
+            // The reader's properties: the two past the end of the
+            // enumeration, the value gala keeps and acts on
+            // nowhere (the MultiLanguage object it never asks for an
+            // encoding), a document type declaration asked to be
+            // parsed and refused, and the depth that stopped a read.
+            r#"ledger: {"service":"xmllite.dll!IXmlReader::GetProperty(property)","what":"not implemented""#,
+            r#"ledger: {"service":"xmllite.dll!IXmlReader::SetProperty(property)","what":"unsupported""#,
+            r#"ledger: {"service":"xmllite.dll!IXmlReader::SetProperty(MultiLanguage)","what":"unsupported""#,
+            r#"ledger: {"service":"xmllite.dll!IXmlReader::SetProperty(DtdProcessing Parse)","what":"unsupported""#,
+            r#"ledger: {"service":"xmllite.dll!IXmlReader::Read(MaxElementDepth)","what":"other""#,
+            // The writer on the stream: a document handed over, an
+            // interface it does not answer for, and an output that is
+            // no stream at all.
+            r#"ledger: {"service":"xmllite.dll!IXmlWriter hands its bytes over","what":"reached""#,
+            r#"ledger: {"service":"xmllite.dll!CreateXmlWriter(iid)","what":"unsupported""#,
+            r#"ledger: {"service":"xmllite.dll!IXmlWriter::SetOutput(not a stream)","what":"unsupported""#,
+            // The output: the encoding a document was asked to be
+            // written in, an encoding nothing knows, and the one
+            // interface the object has.
+            r#"ledger: {"service":"xmllite.dll!CreateXmlWriterOutput utf-8","what":"reached""#,
+            r#"ledger: {"service":"xmllite.dll!CreateXmlWriterOutput(encoding) bogus","what":"unsupported""#,
+            r#"ledger: {"service":"xmllite.dll!IXmlWriterOutput::QueryInterface(iid)","what":"unsupported""#,
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // The Windows Imaging Component (user/windowscodecs_test): the
@@ -9973,7 +11483,20 @@ const BASE_SCENARIOS: &[Scenario] = &[
         name: "d2d1_test",
         cmdline: "qemu_exit run=d2d1_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["d2d1_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "d2d1_test: ok",
+            // A refused call leaves a ledger row of its own, armed or
+            // not, or a slot that turns every program away reads
+            // exactly like one that serves them all (OBSERVABILITY
+            // "Call tracing"). The test's deliberate refusals are the
+            // rows to hold it to: a fill mode past WINDING and a source
+            // another factory made, each refused once, and a device
+            // context bound to no DC and then to an invalid one.
+            r#"ledger: {"service":"d2d1.dll!ID2D1Factory::CreateGeometryGroup","what":"answered","detail":2147942487,"hits":1"#,
+            r#"ledger: {"service":"d2d1.dll!ID2D1Factory::CreateGeometryGroup","what":"answered","detail":2291728402,"hits":1"#,
+            r#"ledger: {"service":"d2d1.dll!ID2D1DCRenderTarget::BindDC","what":"answered","detail":2147942487,"hits":2"#,
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // Direct3D 10.1 over the program's own Direct3D 11, and Direct2D
@@ -10026,9 +11549,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // (OBSERVABILITY "Missing-features ledger"): what says how
             // far a program that stops on this path got, so a run of
             // this test has to leave them.
-            r#"ledger: {"service":"d2d1.dll!ID2D1Factory2::CreateDevice","what":"other","detail":0"#,
-            r#"ledger: {"service":"d2d1.dll!ID2D1Device1::CreateDeviceContext","what":"other","detail":0"#,
-            r#"ledger: {"service":"d2d1.dll!ID2D1RenderTarget::EndDraw","what":"other","detail":0"#,
+            r#"ledger: {"service":"d2d1.dll!ID2D1Factory2::CreateDevice","what":"answered","detail":0"#,
+            r#"ledger: {"service":"d2d1.dll!ID2D1Device1::CreateDeviceContext","what":"answered","detail":0"#,
+            r#"ledger: {"service":"d2d1.dll!ID2D1RenderTarget::EndDraw","what":"answered","detail":0"#,
             "exited with status 0x00000000",
         ],
     },
@@ -10164,6 +11687,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=commit_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["commit_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // OF: what the heap leaves behind when a block is freed,
+        // which WINWORD's DXVK writes into after freeing it.
+        name: "heap_test",
+        cmdline: "qemu_exit run=heap_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["heap_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // R6: pool and handle quotas: a process leaking handles, then
@@ -10302,7 +11833,19 @@ const BASE_SCENARIOS: &[Scenario] = &[
         name: "gdi32_test",
         cmdline: "qemu_exit run=gdi32_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["gdi32_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "gdi32_test: ok",
+            // The font table answering for itself: every family it has,
+            // the substitution a name it has not takes, the symbol
+            // families a DEFAULT_CHARSET enumeration answers with (which
+            // is how Word asks), and the character set it cannot
+            // enumerate (user/gdi32/src/font.rs).
+            r#"ledger: {"service":"gdi32.dll!EnumFontFamiliesExW(* charset 1)","what":"reached""#,
+            r#"ledger: {"service":"gdi32.dll!font(No Such Font Family -> Arial)","what":"reached""#,
+            r#"ledger: {"service":"gdi32.dll!EnumFontFamiliesExW(Symbol charset 1)","what":"reached","detail":1"#,
+            r#"ledger: {"service":"gdi32.dll!EnumFontFamiliesExW(charset 003)","what":"unsupported""#,
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // W3: gala's comctl32 (image lists) against documented behaviour,
@@ -10409,6 +11952,32 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=ole32_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["ole32_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // OF: Multi Language Support (mlang.dll) as Windows serves it --
+        // the class object and factory, the interfaces its object answers
+        // and the tear-offs they come back on, the code-page and script
+        // tables, and the code pages of a font in a DC. Word's
+        // Mso20win32client.dll asks CoCreateInstance for the class on the
+        // way to laying text out, and an unregistered class ends it
+        // (user/mlang_test/main.c, mingw).
+        name: "mlang_test",
+        cmdline: "qemu_exit run=mlang_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["mlang_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // AG: ole32's compound files (MS-CFB) as Windows reads them --
+        // StgOpenStorage's modes and errors, a root storage's Stat and
+        // interfaces, lookups and enumeration in the directory tree,
+        // streams on both the FAT and the mini FAT chain -- on a file
+        // the test builds byte by byte. Office's Mso20win32client.dll
+        // delay-loads StgOpenStorage and WWLIB.DLL calls it on start-up
+        // (user/stg_test/main.c, mingw).
+        name: "stg_test",
+        cmdline: "qemu_exit run=stg_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["stg_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // AG: shell32's ShellExecuteExW, dropped files, DragAcceptFiles
@@ -11139,7 +12708,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         // R4: the watchdog for a thread that stays in the kernel: the boot
-        // thread spins 25 s (`spintest`); it is reported after 20 s.
+        // thread spins until 25 s of ticks have found it there
+        // (`spintest`, the watchdog's own measure, not the clock); it is
+        // reported after 20 s of them.
         name: "kernel_watchdog",
         cmdline: "qemu_exit spintest run=hello.exe",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -11152,9 +12723,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         // R4: the hang watchdog. `hangtest` makes CPU 1 spin with
-        // interrupts off for 9 s, 3 s after its timer starts; another CPU
-        // reports it after 5 s with its flight-recorder events, and the
-        // system goes on (busybox sleeps through it).
+        // interrupts off, 3 s after its timer starts, until CPU 0 has
+        // reported it (after 5 s of CPU 0's ticks) with its flight-recorder
+        // events and CPU 1's backtrace; then the system goes on (busybox
+        // sleeps through it).
         name: "watchdog",
         cmdline: "qemu_exit hangtest run=busybox.exe args=sleep%2012",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -12203,6 +13775,45 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["lock_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // Gap reports (ROADMAP GR): a program that hits gaps and does
+        // not end well leaves one report in C:\gala\reports, holding
+        // the ledger's lines of that program and nothing that says
+        // which machine it came from or whose it was. The program runs
+        // twice: the first run reports a gap for each kind of
+        // machine-local datum the redaction list names (every value
+        // invented) and exits 0x9a95; the second reads the file the
+        // kernel wrote and asserts that the datum is gone and the row
+        // that carried it is still there. `gala gaps` then lists the
+        // reports and shows one, and its own last line is the one that
+        // says nothing has been sent anywhere: there is no sending
+        // half, and a user must not have to guess whether there is.
+        name: "gaps_test",
+        cmdline: "qemu_exit run=gaps_test.exe,gaps_test.exe,gala.exe,gala.exe,gala.exe,gala.exe \
+                  args=make,check,gaps,gaps%20show%201,gaps%20rm%201,gaps",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "gaps_test: gaps reported",
+            "exited with status 0x00009a95",
+            // The report the first run left, and what it took out of it.
+            "gap report: \\gala\\reports\\1.json: gaps_test.exe exited with a status, ",
+            " values redacted (",
+            "gaps_test: ok",
+            // The listing, and the sentence that keeps it honest.
+            "1  gaps_test.exe  exited with a status 0x00009a95",
+            "Nothing has been sent anywhere: sending a report needs your consent and is not built yet (ROADMAP GR).",
+            // One report shown: its head, and a row whose path kept
+            // everything but the name of whoever owns the machine.
+            "program   gaps_test.exe",
+            "unsupported          gaps_test.exe!CreateFileW(C:/Users/<user>/Desktop/notes.docx)",
+            // Removed, and the machine then says it has none: the
+            // `gala.exe` runs leave no report of their own, because
+            // they end well and hit no gap.
+            "1 gap report(s) removed",
+            "no gap reports on this machine",
+            "written this boot",
+        ],
+    },
+    Scenario {
         name: "ledger_test",
         cmdline: "qemu_exit run=ledger_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -12224,6 +13835,13 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // apart from a name the table had no room for (`?user`),
             // which is a cap of the ledger's and not a caller's bug.
             r#"ledger: {"service":"?text","what":"other","detail":2989,"hits":1,"#,
+            // And the name itself, which the row could not carry and
+            // the log must: a `?text` row with nothing else said is a
+            // gap whose identity the one facility for naming gaps threw
+            // away. The bytes go out as the caller passed them, the
+            // ones that are not text escaped, so the name it meant
+            // reads in front of whatever followed it.
+            r#"ledger: a name that is not text, counted under ?text: "ledger_test.exe!\x00\x00bad" (21 bytes, other, detail 0xbad)"#,
             // The table filled up; how many records it then dropped
             // depends on what the boot itself recorded, but their kind
             // does not.
@@ -12620,6 +14238,42 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["fpu_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        name: "isa_test",
+        cmdline: "qemu_exit run=isa_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["isa_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // An SSE exception unmasked in MXCSR (#XM) as Windows reports it
+        // to 64-bit code: the STATUS_FLOAT_* of the exception, MXCSR in
+        // the record and the CONTEXT (user/xm_test). Under TCG this
+        // x86-64 scenario fails (TCG raises no #XM: ROADMAP's TCG item);
+        // its arm_x64 twins and gala-um run it on the interpreter and on
+        // the host's processor.
+        name: "xm_test",
+        cmdline: "qemu_exit run=xm_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["xm_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        name: "smc_test",
+        cmdline: "qemu_exit run=smc_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["smc_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        name: "chain_test",
+        cmdline: "qemu_exit run=chain_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["chain_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        name: "tso_test",
+        cmdline: "qemu_exit run=tso_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["tso_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         name: "args_test",
         // `args=` is percent-encoded: %20 space, %22 quote, %25 percent.
         cmdline: "qemu_exit run=args_test.exe args=alpha%20%22beta%20gamma%22",
@@ -12921,10 +14575,18 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // OT3b: a trace of a window and not of a whole run --
         // `imports=` with `events_from=`. The program makes a batch of
         // calls through its one armed import, waits 7 s, then makes
-        // the same batch again; the stream starts 4 s after boot, in
-        // the wait, with margin either side (the first batch is over
-        // within a second of boot on both arches, the second begins
-        // after 7). So the whole budget is there for the second batch
+        // the same batch again; the stream opens at the first
+        // NtDelayExecution, which is that wait and the program's only
+        // delay, so the window falls between the batches whatever the
+        // machine did with the time. A clock placed it before -- four
+        // seconds, on the assumption that the first batch was over
+        // inside a second of boot -- and a CI runner that had to build
+        // QEMU from source spent longer than that getting there, so
+        // the window opened inside the first batch and every count
+        // below came out wrong. The assumption was the defect, not the
+        // margin: the window wanted is the program's wait, and the
+        // program is the only thing that knows when it has reached it.
+        // So the whole budget is there for the second batch
         // although the first faulted a thousand times before it: a
         // fault whose record is not written takes none of the budget
         // and leaves the slot armed, the cost being the record and not
@@ -12932,14 +14594,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // of the second batch is the first recorded call, and the
         // other 999 come from the repeat budget.
         name: "import_window",
-        cmdline: "qemu_exit events=call events_from=4 run=import_window_test.exe \
+        cmdline: "qemu_exit events=call events_from=call:NtDelayExecution run=import_window_test.exe \
                   imports=import_window_test.exe!testdll.dll imports_repeat=1024 \
                   imports_strings=4096",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "import_window_test: ok",
             "exited with status 0x00000000",
-            "events: the stream starts 4 s after boot (events_from=)",
+            "events: the stream starts at the first NtDelayExecution (events_from=)",
             "imports: first calls recorded: 1 of 1 slots armed (imports=)",
             "imports: 999 later calls recorded of 1024 (imports_repeat=)",
             "imports: 2000 quotes of 4096, carried by 1000 calls \
@@ -13124,13 +14786,57 @@ const BASE_SCENARIOS: &[Scenario] = &[
         name: "seh_test",
         cmdline: "qemu_exit events=fault run=seh_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["seh_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "seh_test: ok",
+            // The account of what its handlers took (OBSERVABILITY
+            // "Handled exceptions"), which is here because this is the
+            // program that reaches the thread again by both resumes: the
+            // first exception is continued where it was raised (the
+            // dispatcher's NtContinue) and the rest are unwound to the
+            // handler that took them (RtlUnwindEx's), which is the
+            // resume a C++ catch arrives by and the only one a throw
+            // DXVK's loop catches ever reaches.
+            "handled exception: seh_test.exe raised 0xe0000001 (exception) at 0x",
+            "handled exception: seh_test.exe raised 0xe0000002 (exception) at 0x",
+            "handled exception: seh_test.exe raised 0xc0000005 (access violation) at 0x",
+            // The unwind of the consolidate case carries a record of its
+            // own, which is what a catch of MSVC's runs its block by.
+            "handled exception: seh_test.exe raised 0x80000029 (unwind consolidation) at 0x",
+            r#": handled exception 0xe0000002","what":"handled","detail":3758096386"#,
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
+        // The vectored handler's checks, and the account of what it took:
+        // an exception a handler takes ends nothing and leaves no fault,
+        // no note and no crash report, so ntdll's report where it resumes
+        // the thread is the only thing in the system that names one
+        // (docs/OBSERVABILITY.md, "Handled exceptions"). The last of them
+        // is a GCC C++ throw this program builds itself, whose thrown
+        // type the kernel must read out of the Itanium-mangled name in
+        // front of the exception -- what DXVK's d3d11.dll throws in a
+        // loop, which nothing named until this (ROADMAP OF).
         name: "exception_test",
         cmdline: "qemu_exit run=exception_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["exception_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "exception_test: ok",
+            "handled exception: exception_test.exe raised 0x80000003 (breakpoint) at 0x",
+            "handled exception: exception_test.exe raised 0xc0000005 (access violation) at 0x",
+            "handled exception: exception_test.exe raised 0x20474343 (GCC C++ exception) at 0x",
+            "handled and resumed at 0x",
+            "handled exception:   C++ throw of gala::ThrownOne (N4gala9ThrownOneE), by GCC's runtime",
+            "handled exception:   object at 0x",
+            ", a size the throw does not say: ",
+            "handled exception:     word 1 (0x",
+            r#" -> "thrown by exception_test""#,
+            // Ranked with every other gap of the run, by the place the
+            // exception is raised at and not by the address it happens
+            // to be at in this run.
+            r#": handled throw of gala::ThrownOne","what":"handled","detail":541541187"#,
+            r#": handled exception 0x80000003","what":"handled","detail":2147483651"#,
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         name: "startup_test",
@@ -13186,7 +14892,23 @@ const BASE_SCENARIOS: &[Scenario] = &[
         name: "wow64_seh_test",
         cmdline: "qemu_exit run=wow64_seh_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["wow64_seh_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "wow64_seh_test: ok",
+            // The 32-bit RtlUnwind resumes its caller, which goes on to
+            // the handler's block, so a 32-bit program's handled
+            // exceptions are accounted for there.
+            "handled exception: wow64_seh_test.exe raised 0xe0001234 (exception) at 0x",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The x87 as a 32-bit program sees it (ROADMAP XT step 4): the
+        // processor's results on x86-64, the interpreter's on ARM64
+        // (`arm_x87_test`), and #MF delivered as STATUS_FLOAT_*.
+        name: "x87_test",
+        cmdline: "qemu_exit run=x87_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["x87_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // WOW64 stage 3: the file system redirector (System32, Sysnative,
@@ -13329,6 +15051,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
                   Office16\\1033\\QuickStyles\\Default.dotx%22 \
                   dump=C:/Users/Public,C:/Windows/Temp,\
                   C:/Users/gala/AppData/Local/Temp,\
+                  C:/Program%20Files/Microsoft%20Office/root/Office16/1033/\
+                  QuickStyles/Default.dotx,\
                   C:/gala/winword_d3d11.log,C:/gala/winword_dxgi.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
@@ -13496,11 +15220,64 @@ const BASE_SCENARIOS: &[Scenario] = &[
              (access violation) in thread",
             "(crash.exe+0x",
             "writing address 0x0",
+            // What is at the address: nothing, which is what says the
+            // pointer was never memory (`crash_region` is the other
+            // answer).
+            "nothing is mapped at 0x0: free for 0x",
+            "from this page onwards, with nothing mapped below it",
             // The personality (ROADMAP LX seam 2) and session.
             "crash report:   personality nt, session ",
             "crash report:   rax=",
             "crash report:   [rsp+0x00]",
             "stack values above those point into an image)",
+            "process crash.exe (pid 4) exited with status 0xc0000005",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // What is at the address a fault touched (nt::crashreport::Region,
+        // read out of the kernel's own map): a write to a page committed
+        // for reading only, inside a reservation larger than it, so the
+        // report has a protection that is not the reservation's, a run
+        // smaller than it and a base that is not the faulting page. The
+        // `crash` scenario above is the same line for an address nothing
+        // is mapped at. Which of the two a crash is decides where to look
+        // and the registers do not say (ROADMAP OF: Word's write to
+        // 0x11e0040 inside d3d11.dll).
+        name: "crash_region",
+        cmdline: "qemu_exit run=crash.exe args=region",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "crash: writing to a read-only page inside a larger reservation",
+            "crash report: crash.exe (pid 4) ended by an unhandled exception 0xc0000005 \
+             (access violation) in thread",
+            "is committed in private memory, and allows reading (0x1000 bytes of it from this \
+             page); reserved at 0x",
+            " for reading and writing",
+            "process crash.exe (pid 4) exited with status 0xc0000005",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // Memory the program had and released, then wrote to: the shape
+        // of Word's own stop (ROADMAP OF). The region line says only that
+        // nothing is mapped there, which an address that was never memory
+        // says too; the map's record of the unmapping (nt::vad::Gone)
+        // names the range, that it was released and whose call released
+        // it, which is the difference between the two.
+        name: "crash_freed",
+        cmdline: "qemu_exit run=crash.exe args=freed",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "crash: writing to memory this program released",
+            "crash report: crash.exe (pid 4) ended by an unhandled exception 0xc0000005 \
+             (access violation) in thread",
+            "nothing is mapped at 0x",
+            " was released ",
+            // The test programs are based at 0x140000000: this says the
+            // release was attributed to a call in the program itself and
+            // not to the kernel, which says so in words instead.
+            " ms before this report, by 0x1400",
             "process crash.exe (pid 4) exited with status 0xc0000005",
             BOOT_OK_MARKER,
         ],
@@ -13619,6 +15396,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "(crash.exe+0x",
             "too, and the crash report is not written from it: the process ends \
              with 0xe0000044 (exception), which thread",
+            // And the frames that note came through, which no report
+            // prints: an address inside a DLL names nothing on its own,
+            // and Word dies of a fault inside the Vulkan driver whose
+            // caller is the whole question (ROADMAP OF).
+            "exception note:   thread",
+            "came through ",
+            ", the walk stopping at ",
+            "exception note:     frame 0: ",
             // And the report, from the note of the exception that ended it.
             "crash report: crash.exe (pid 4) ended by an unhandled exception 0xe0000044 \
              (exception) in thread",
@@ -14274,6 +16059,29 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["personality linux", "run: end /lx/unix_test-pie", BOOT_OK_MARKER],
     },
     Scenario {
+        // user/lx/unix_test on one CPU with every AF_UNIX wait that would
+        // block widened (`failpoint=unix_wait:spin:30`, ARCHITECTURE
+        // "Fault injection"): 30 ms before `prepare`, so the peer's write
+        // lands while the reader still runs (its wake is lost), and 30 ms
+        // after, so the timer preempts the reader between `prepare` and
+        // its second look. Its ping-pong must end all the same, the
+        // transcript expected.txt's: preemption never blocks a thread
+        // between prepare_wait and wait (ARCHITECTURE "Threads and
+        // scheduling"; it hung here before that). The sched line says the
+        // window was hit.
+        name: "onecpu_lx_unix_wait",
+        cmdline: "qemu_exit lxrun=/lx/unix_test lxargs=./unix_test failpoint=unix_wait:spin:30",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "run: end /lx/unix_test",
+            "failpoint: unix_wait ",
+            "spun 30 ms around prepare",
+            "sched: preempted between prepare_wait and wait: ",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // user/lx/wl_test (LD step 2): a Wayland client over a raw AF_UNIX
         // socket against the kernel's Wayland server (`wayland=on`, at
         // /run/user/1000/wayland-0): the registry, wl_shm with a memfd
@@ -14789,6 +16597,35 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // The task manager's statistics and its Copy button (ROADMAP TM
+        // steps 3-4): taskstats_test starts four threads whose behaviour
+        // is known -- one spinning, one sleeping 50 ms at a time, one on
+        // an event nothing signals, one on a pipe nothing writes to --
+        // and checks the kernel's per-thread scheduling statistics
+        // (GalaTasks op 4) against them: the busiest thread, each
+        // metric's p50/p95/p99 and where every thread waits. Windows'
+        // own SystemProcessInformation answers the differential part
+        // (ThreadState, ContextSwitches, WaitReason). TASKSTATS_SCREEN
+        // then opens Task Manager, shows Statistics, picks the 10 s
+        // window, presses Copy and then Ctrl+C on one row, and the
+        // program reads back off the clipboard what the view shows.
+        name: "taskstats",
+        cmdline: "qemu_exit wallpaper=night events=process,window run=taskstats_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "(taskstats_test.exe) lists the threads:",
+            "taskstats_test: ready",
+            "desktop: Ctrl+Shift+Esc: Task Manager",
+            "(Taskmgr.exe) lists the threads:",
+            "taskstats_test: copy ok",
+            "taskstats_test: one row copied",
+            "taskstats_test: task manager closed",
+            "xtask: screen ok",
+            "taskstats_test: ok",
+            "process taskstats_test.exe (pid 4) exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // The file explorer (ROADMAP EX): explorer_test imports a busybox
         // distribution and checks `\\wsl.localhost` paths and shell32's
         // namespace over C: and the distribution.
@@ -14799,6 +16636,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "wsl: bb: imported",
             "explorer_test: plumbing ok",
             "explorer_test: namespace ok",
+            "explorer_test: rest ok",
             "explorer_test: ready",
             "desktop: Win+E: File Explorer",
             "explorer: navigate ::{20D04FE0-3AEA-1069-A2D8-08002B30309D} (",
@@ -14898,7 +16736,9 @@ fn events_flag() -> String {
 /// (the same set: they share a VM); a scenario listed more than once
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
+    ("presenter_size", "metrics_test"),
     ("hook_match_test", "hook_test"),
+    ("onecpu_lx_unix_wait", "lx_unix"),
     ("d2d1_window", "d2d1_test"),
     ("d2d1_window", "d2d1_window"),
     ("office_install_gui", "office_install"),
@@ -14956,6 +16796,11 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("gala_cli", "gala_cli_test"),
     ("net_reset", "go_http"),
     ("disk_reset", "disk_test"),
+    ("disk_test_ahci", "disk_test"),
+    ("disk_reset_ahci", "disk_test"),
+    ("disk_test_nvme", "disk_test"),
+    ("disk_reset_nvme", "disk_test"),
+    ("persist_nvme", "persist_test"),
     ("runas_declined", "runas_test"),
     ("reparse_test_user", "reparse_test"),
     ("handover_disk", "persist_test"),
@@ -15199,6 +17044,21 @@ const GLIBC_ARM64: &[(Module, Module)] = &[
 /// The boot modules (file, directory) scenario `name` ships besides the
 /// test programs.
 fn extra_modules(name: &str) -> Vec<(&'static str, &'static str)> {
+    // An x64-on-ARM64 twin ships its x64 scenario's files as they are,
+    // gala's DLLs that go to System32 in the x64 directory an x64 process
+    // on ARM64 loads them from (ARCHITECTURE "x64 programs on ARM64"):
+    // System32 is the native (ARM64) DLLs'.
+    if let Some(base) = x64_twin_base(name) {
+        let mut modules = extra_modules(base);
+        for m in &mut modules {
+            if m.1 == "Windows/System32" && !m.0.contains('/') && m.0.ends_with(".dll") {
+                m.1 = X64_ON_ARM64_SYSTEM_DIR;
+            }
+        }
+        modules.sort_unstable();
+        modules.dedup();
+        return modules;
+    }
     // A twin ships its x64 scenario's files (their ARM64 builds), glibc's
     // as aarch64's (GLIBC_ARM64).
     if let Some(base) = twin_base(name) {
@@ -15267,12 +17127,46 @@ fn extra_modules(name: &str) -> Vec<(&'static str, &'static str)> {
     modules
 }
 
+/// The system DLLs a program in user/bin loads by its import table,
+/// closed over theirs (`static_imports`), with ntdll and kernelbase
+/// beside kernel32 as `extra_modules` adds them: each as (its directory
+/// on C:, its name, the checked-in copy). What gala in WebAssembly's
+/// page bundle carries for a program no scenario lists the modules of
+/// (`wasm::page_files`). A DLL a program loads by name at run time is
+/// not in its import table: name it beside the program.
+pub(crate) fn program_dlls(exe: &Path) -> Result<Vec<(String, String, PathBuf)>> {
+    let image = fs::read(exe).map_err(|e| format!("{exe:?}: {e}"))?;
+    let names = import_names(&image);
+    let mut files: Vec<&'static str> = vec!["ntdll.dll"];
+    for d in USER_DLLS.iter().filter(|d| names.iter().any(|n| n.eq_ignore_ascii_case(d.file))) {
+        files.push(d.file);
+    }
+    let mut i = 0;
+    while i < files.len() {
+        let file = files[i];
+        i += 1;
+        let mut deps = static_imports(file);
+        if file == "kernel32.dll" {
+            deps.push("kernelbase.dll");
+        }
+        for dep in deps {
+            if !files.contains(&dep) {
+                files.push(dep);
+            }
+        }
+    }
+    Ok(files
+        .into_iter()
+        .map(|f| ("Windows/System32".to_string(), f.to_string(), shipped_dll(f)))
+        .collect())
+}
+
 /// Where the checked-in copy of the USER_DLLS file `file` is: user/bin
 /// holds it under its exported name, and `export-tests` keeps it equal to
 /// the build's (CI checks they match). This is the copy gala-um ships, and
 /// the one every checkout has whether or not the DLLs are built, so what
 /// a module set is read from does not depend on what was built before it.
-fn shipped_dll(file: &str) -> PathBuf {
+pub(crate) fn shipped_dll(file: &str) -> PathBuf {
     match USER_DLLS.iter().find(|d| d.file == file) {
         Some(d) => root().join("user/bin").join(d.exported_as),
         None => built_dll(file),
@@ -15368,6 +17262,19 @@ fn import_names(image: &[u8]) -> Vec<String> {
     names().unwrap_or_default()
 }
 
+/// Which kernel and which builds of the programs a scenario's machine
+/// has: 0 x86-64's, 1 aarch64's with ARM64 programs, 2 aarch64's with x64
+/// programs (`arm_x64_*`). Scenarios share a VM only with their own kind.
+fn machine_of(name: &str) -> u8 {
+    if x64_twin_base(name).is_some() {
+        2
+    } else if is_aarch64_scenario(name) {
+        1
+    } else {
+        0
+    }
+}
+
 /// `(program file, args)` if the scenario can share a VM: it only runs one
 /// program (no other kernel flags), expects success, boots by BIOS (or is
 /// the aarch64 kernel's: those share VMs of their own), and
@@ -15407,19 +17314,18 @@ fn batchable(s: &Scenario) -> Option<(&'static str, &'static str)> {
 /// boot modules share VMs (spread over the host CPUs), the rest boot alone.
 fn plan_vms<'a>(selected: &[&'a Scenario]) -> Vec<Vm<'a>> {
     use std::collections::BTreeMap;
-    // Grouped by architecture (aarch64 or not) and boot modules: a VM is
-    // one kernel's.
-    type Group = (bool, Vec<(&'static str, &'static str)>);
+    // Grouped by architecture and programs' machine (`machine_of`) and
+    // boot modules: a VM is one kernel's, with one build of the programs.
+    type Group = (u8, Vec<(&'static str, &'static str)>);
     let mut groups: BTreeMap<Group, Vec<&Scenario>> = BTreeMap::new();
     let mut vms = Vec::new();
     for &s in selected {
         match batchable(s) {
             // Its own image, whose name picks the emulation (`qemu`).
             Some(_) if single_thread_tcg(s.name) => vms.push(Vm::Single(s)),
-            Some(_) if env::var_os("XTASK_NO_BATCH").is_none() => groups
-                .entry((is_aarch64_scenario(s.name), extra_modules(s.name)))
-                .or_default()
-                .push(s),
+            Some(_) if env::var_os("XTASK_NO_BATCH").is_none() => {
+                groups.entry((machine_of(s.name), extra_modules(s.name))).or_default().push(s)
+            }
             _ => vms.push(Vm::Single(s)),
         }
     }
@@ -15706,7 +17612,8 @@ fn history_path() -> PathBuf {
 const HISTORY_KEEP: usize = 20_000;
 
 /// Appends this run's outcomes to target/report/history.jsonl (one JSON
-/// line per scenario: time, commit, host load, outcome, duration).
+/// line per scenario: time, commit, whether the tree matched it, host
+/// load, outcome, duration).
 fn record_history(runs: &[HistoryRun]) {
     if runs.is_empty() {
         return;
@@ -15721,6 +17628,14 @@ fn record_history(runs: &[HistoryRun]) {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
+    // Whether the run was built from `commit` or from edits on top of
+    // it. Without git's answer the run is recorded as not matching, the
+    // reading that claims the least: see history_findings.
+    let dirty = Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=no"])
+        .current_dir(root())
+        .output()
+        .map_or(true, |o| !o.stdout.is_empty());
     let load = fs::read_to_string("/proc/loadavg")
         .ok()
         .and_then(|l| l.split_whitespace().next().map(str::to_string))
@@ -15738,7 +17653,7 @@ fn record_history(runs: &[HistoryRun]) {
             })
             .collect();
         text += &format!(
-            "{{\"t\":{t},\"commit\":\"{commit}\",\"load\":{load},\"scenario\":\"{}\",\"ok\":{},\"secs\":{:.1},\"shared\":{},\"reason\":\"{reason}\"}}\n",
+            "{{\"t\":{t},\"commit\":\"{commit}\",\"dirty\":{dirty},\"load\":{load},\"scenario\":\"{}\",\"ok\":{},\"secs\":{:.1},\"shared\":{},\"reason\":\"{reason}\"}}\n",
             r.scenario, r.ok, r.secs, r.shared
         );
     }
@@ -15760,57 +17675,91 @@ fn record_history(runs: &[HistoryRun]) {
 /// Runs of one scenario looked at for flakiness.
 const HISTORY_WINDOW: usize = 30;
 
+/// One run of one scenario, as a history line records it.
+struct HistoryLine<'a> {
+    ok: bool,
+    /// The VM's whole time (a shared VM's for each of its scenarios).
+    secs: f64,
+    shared: bool,
+    reason: &'a str,
+    load: &'a str,
+    /// The tree had uncommitted changes, so the run was not of the
+    /// commit the line names. A line from before the field was recorded
+    /// counts as matching, which is what it was.
+    dirty: bool,
+}
+
 /// What the history says about `scenarios` (this run's): those that both
 /// passed and failed in their last HISTORY_WINDOW runs (flaky, with the
 /// last failure's reason), and those whose latest run (alone in its VM)
 /// took over 1.5 times, and 10 s more than, the median of their previous
 /// ten passes.
+///
+/// Flakiness is counted over the runs whose tree matched their commit.
+/// A run built from uncommitted edits says nothing about the commit it
+/// is recorded against: a scenario being worked on test-first fails
+/// until it passes, and counting those made every scenario under the
+/// hand look flaky -- which is how `sppc_test` came to be reported as
+/// having failed 5 of 23 runs while its code was never at fault. Those
+/// failures are still named, as what they are, so a real break cannot
+/// hide behind the rule. The slower finding keeps every run: a dirty
+/// tree's time is still time the host spent.
 fn history_findings(history: &str, scenarios: &[&str]) -> Vec<String> {
     use std::collections::BTreeMap;
     use triage::field;
-    // Per scenario: (ok, secs, shared, reason, load).
-    type Run<'a> = (bool, f64, bool, &'a str, &'a str);
-    let mut runs: BTreeMap<&str, Vec<Run>> = BTreeMap::new();
+    let mut runs: BTreeMap<&str, Vec<HistoryLine>> = BTreeMap::new();
     for line in history.lines() {
         let Some(name) = field(line, "scenario") else { continue };
-        let ok = field(line, "ok") == Some("true");
-        let secs = field(line, "secs").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-        let shared = field(line, "shared") == Some("true");
-        let reason = field(line, "reason").unwrap_or("");
-        let load = field(line, "load").unwrap_or("?");
-        runs.entry(name).or_default().push((ok, secs, shared, reason, load));
+        runs.entry(name).or_default().push(HistoryLine {
+            ok: field(line, "ok") == Some("true"),
+            secs: field(line, "secs").and_then(|v| v.parse().ok()).unwrap_or(0.0),
+            shared: field(line, "shared") == Some("true"),
+            reason: field(line, "reason").unwrap_or(""),
+            load: field(line, "load").unwrap_or("?"),
+            dirty: field(line, "dirty") == Some("true"),
+        });
     }
     let mut out = Vec::new();
     for name in scenarios {
         let Some(all) = runs.get(name) else { continue };
         let recent = &all[all.len().saturating_sub(HISTORY_WINDOW)..];
-        let failures = recent.iter().filter(|r| !r.0).count();
-        if failures > 0 && failures < recent.len() {
-            let last = recent.iter().rev().find(|r| !r.0).map_or("", |r| r.3);
+        let last_failure = |r: &HistoryLine| r.reason.chars().take(120).collect::<String>();
+        let clean = recent.iter().filter(|r| !r.dirty).count();
+        let failures = recent.iter().filter(|r| !r.ok && !r.dirty).count();
+        let dirty_failures = recent.iter().filter(|r| !r.ok && r.dirty).count();
+        if failures > 0 && failures < clean {
+            let last = recent.iter().rev().find(|r| !r.ok).map_or(String::new(), last_failure);
             out.push(format!(
-                "{name} is flaky: failed {failures} of its last {} runs (last failure: {})",
-                recent.len(),
-                last.chars().take(120).collect::<String>()
+                "{name} is flaky: failed {failures} of its last {clean} runs \
+                 (last failure: {last})"
+            ));
+        } else if failures == 0 && dirty_failures > 0 {
+            let last = recent.iter().rev().find(|r| !r.ok).map_or(String::new(), last_failure);
+            out.push(format!(
+                "{name} failed {dirty_failures} of its last {} runs, every one of them on a \
+                 tree with uncommitted changes: not flakiness, and not about the commit \
+                 (last failure: {last})",
+                recent.len()
             ));
         }
         let Some((latest, earlier)) = all.split_last() else { continue };
-        if latest.2 || !latest.0 {
+        if latest.shared || !latest.ok {
             continue;
         }
         let mut passes: Vec<f64> =
-            earlier.iter().rev().filter(|r| r.0 && !r.2).take(10).map(|r| r.1).collect();
+            earlier.iter().rev().filter(|r| r.ok && !r.shared).take(10).map(|r| r.secs).collect();
         if passes.len() < 3 {
             continue;
         }
         passes.sort_by(f64::total_cmp);
         let median = passes[passes.len() / 2];
-        if latest.1 > 1.5 * median && latest.1 - median > 10.0 {
+        if latest.secs > 1.5 * median && latest.secs - median > 10.0 {
             out.push(format!(
                 "{name} is slower: {:.1}s against a median of {median:.1}s over its last {} \
                  passes (host load {})",
-                latest.1,
+                latest.secs,
                 passes.len(),
-                latest.4
+                latest.load
             ));
         }
     }
@@ -15930,6 +17879,7 @@ fn run_parallel_on<J: Sync, T: Send>(
 const NOT_IN_UM: &[(&str, &str)] = &[
     ("imagetrim_test", "memory pressure: gala-um's memory is the host's, never short"),
     ("taskmgr", "needs a screen (Task Manager's window) and Linux programs (no LX in gala-um yet)"),
+    ("taskstats", "needs a screen (Task Manager's window and the Copy button's clipboard)"),
     ("explorer", "needs a screen (Explorer's window) and Linux programs (no LX in gala-um yet)"),
     ("wsl", "Linux programs (the WSL facade's distributions): no LX in gala-um yet"),
     ("wsl_terminal", "Linux programs (the WSL facade's distributions): no LX in gala-um yet"),
@@ -15937,6 +17887,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wow64_thread_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_import_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_seh_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("x87_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_fs_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_k32_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_ucrt_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
@@ -16015,6 +17966,8 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("hook_test", "needs a screen (the hook's screendumps come from QEMU's monitor)"),
     ("hook_match_test", "needs a screen (the hook's screendumps come from QEMU's monitor)"),
     ("paint_thread_test", "needs a screen (the square must reach the desktop)"),
+    ("usb_input", "needs a screen (QEMU's sendkey and mouse_move) and xHCI"),
+    ("usb_net", "needs xHCI and a USB network adapter"),
     ("gala_cli", "needs a screen (shasha) and child processes"),
     ("console_window", "needs a screen (the console window is on the desktop)"),
     ("start_menu", "needs a screen (the start menu is on the desktop)"),
@@ -16088,6 +18041,11 @@ fn kernel_only(line: &str) -> bool {
         || line.starts_with("flight:")
         || line == "in user mode at rip"
         || line.starts_with("the guest's state dump")
+        // The window pictures xtask reads out of the guest with the
+        // monitor's `memsave` (nt/winshot.rs): gala-um has no monitor, so
+        // there the kernel's `pixels:` line is checked and these are not.
+        || line.starts_with("xtask: the state dump's")
+        || line.starts_with("(top left 0x")
         // The machine's clock: calibration, the RTC check, xtask's timing.
         || ["clockcal:", "tsc: ", "clock: ", "xtask: clock"].iter().any(|p| line.starts_with(p))
 }
@@ -16142,6 +18100,212 @@ fn um_test(release: bool) -> Result {
         }
     }
     if failed.is_empty() { Ok(()) } else { Err(format!("um tests failed: {failed:?}")) }
+}
+
+/// The programs `cargo xtask test` runs in gala-um with their code run
+/// by the x86-64 interpreter (`um --interp`; ROADMAP WA milestone 2): a
+/// ratchet, a program added as it passes (`um-test --interp <filter>`
+/// tries others; `um-test --interp _` tries those with an underscore in
+/// their name). Programs that
+/// pass but take seconds each interpreted in a debug build (the
+/// threading and windowing tests, kernel32_test, cab_probe, the go_*
+/// programs but go_hello, gdi32, user32, controls, richedit, d2d1,
+/// dwrite, oleaut32, msxml, uisettings, ...) are left to that, all but
+/// the tier-1 fpu_test and a few that cover SSE floating point
+/// (com, gdiplus, msvcrt, pdh, ucrt, windowscodecs, go_hello), to keep
+/// the gate's cost to about a minute. comctl32_test passes in a release
+/// build only (its tooltip's autopop timer outruns a debug build's
+/// interpreter).
+const INTERP_PROGRAMS: &[&str] = &[
+    "hello",
+    "crash",
+    "abi_test",
+    "access_test",
+    "actctx_test",
+    "advapi32_test",
+    "afd_poll_test",
+    "apc_test",
+    "args_test",
+    "async_test",
+    "caps_test",
+    "chain_test",
+    "clusapi_test",
+    "com_test",
+    "combase_test",
+    "comdlg32_test",
+    "console_test",
+    "context_test",
+    "cow_test",
+    "cxx_throw",
+    "d3dkmt_test",
+    "dbghelp_test",
+    "dir_test",
+    "dpapi_test",
+    "etw_test",
+    "etwarm_test",
+    "etwfields_test",
+    "etwlock_test",
+    "etwraw_test",
+    "exception_test",
+    "file_test",
+    "filemap_test",
+    "fpu_test",
+    "gdiplus_test",
+    "go_hello",
+    "gpu_stub_test",
+    "guard_test",
+    "hardlink_test",
+    "iat_ret_test",
+    "iat_unwind_test",
+    "image_test",
+    "import_cost_test",
+    "import_strings_test",
+    "import_test",
+    "ioapc_test",
+    "iocp_test",
+    "iphlpapi_test",
+    "ipv6_test",
+    "isa_test",
+    "xm_test",
+    "kernel32_clr_test",
+    "kernel32_env_test",
+    "kernel32_file_test",
+    "kernel32_locale_test",
+    "kernel32_pool_test",
+    "kernel32_py_test",
+    "kernel32_sys_test",
+    "kernel32_system_test",
+    "kernel32_thread_test",
+    "keyed_event_test",
+    "kuser_test",
+    "ledger_test",
+    "loader_test",
+    "lock_test",
+    "manifest_test",
+    "metrics_test",
+    "missing_import_test",
+    "moniker_test",
+    "msvcrt_test",
+    "netapi32_test",
+    "object_test",
+    "olelink_test",
+    "oleload_test",
+    "pdh_test",
+    "peb_test",
+    "prng_test",
+    "registry_test",
+    "replay_test",
+    "rpcrt4_test",
+    "rtl_test",
+    "section_test",
+    "security_test",
+    "setupapi_test",
+    "setupcab_test",
+    "slc_test",
+    "smc_test",
+    "smp_test",
+    "smpmem_test",
+    "smpsched_test",
+    "smpsem_test",
+    "spi_test",
+    "sshfwd_test",
+    "sspi_test",
+    "startup_test",
+    "straddle_test",
+    "symlink_test",
+    "sync_test",
+    "sysinfo_test",
+    "thread_test",
+    "threadinfo_test",
+    "threadinput_test",
+    "timer_test",
+    "tls_test",
+    "token_test",
+    "ucrt_test",
+    "udp_test",
+    "unimplemented_test",
+    "vm_test",
+    "wait_test",
+    "webservices_test",
+    "windowscodecs_test",
+    "wofutil_test",
+    "writeback_test",
+    "xmllite_test",
+];
+
+/// Seconds an interpreted program may run: interpreting costs about two
+/// orders of magnitude over the processor, so the native deadline
+/// (`UM_TIMEOUT_SECS`) is scaled by what was measured (ARCHITECTURE "The
+/// x86-64 interpreter").
+const INTERP_TIMEOUT_SECS: u32 = 60;
+
+/// The line an interpreted run ends with (`arch::x64_interp::report`).
+fn interp_marker(program: &str) -> String {
+    format!("x64emu: {program}.exe: ")
+}
+
+/// `cargo xtask um-test --interp [filter]`: the scenarios of
+/// `INTERP_PROGRAMS` (or those a filter matches: a substring, `name$`
+/// exactly, `a,b,c` those) in gala-um with `--interp`, checked against
+/// their `expect` lines and the interpreter's own report line.
+fn um_interp_test(release: bool, filter: Option<&str>) -> Result {
+    let um = build_um(release)?;
+    let selected: Vec<&Scenario> = scenarios()
+        .iter()
+        .filter(|s| runs_in_um(s) && scenario_program(s).is_some())
+        .filter(|s| match filter {
+            None => INTERP_PROGRAMS.contains(&s.name),
+            Some(f) if f.ends_with('$') => s.name == f.trim_end_matches('$'),
+            Some(f) if f.contains(',') => f.split(',').any(|n| n == s.name),
+            Some(f) => s.name.contains(f),
+        })
+        .collect();
+    if selected.is_empty() {
+        return Err("um-test --interp: no gala-um program scenario matches the filter".into());
+    }
+    let all = Instant::now();
+    let mut failed = Vec::new();
+    for s in &selected {
+        let started = Instant::now();
+        let run = run_um_with(&um, s, &["--interp".into()], INTERP_TIMEOUT_SECS)?;
+        let mut log = run.log;
+        if run.timed_out {
+            log += &format!(
+                "\nxtask: gala-um --interp timed out after {INTERP_TIMEOUT_SECS}s (SIGQUIT asked \
+                 for a state dump, SIGKILL {UM_DUMP_SECS}s later)\n"
+            );
+        }
+        let marker = interp_marker(scenario_program(s).unwrap_or(s.name));
+        let mut missing: Vec<&str> =
+            s.expect.iter().copied().filter(|e| !kernel_only(e) && !log.contains(*e)).collect();
+        if !log.contains(&marker) {
+            missing.push(&marker);
+        }
+        let report = log.lines().find(|l| l.contains(&marker)).unwrap_or("").trim().to_string();
+        if missing.is_empty() {
+            eprintln!(
+                "xtask: um test --interp {:<20} ok  ({:.1} ms) {}",
+                s.name,
+                started.elapsed().as_secs_f64() * 1e3,
+                report.split_once("x64emu: ").map_or("", |(_, r)| r)
+            );
+        } else {
+            let cmd = um_command(&um, s, &["--interp".into()])?;
+            eprintln!(
+                "xtask: um test --interp {:<20} FAILED, missing {missing:?}; repeat with: {}\n\
+                 output:\n{log}",
+                s.name,
+                shell_line(&cmd)
+            );
+            failed.push(s.name);
+        }
+    }
+    eprintln!(
+        "xtask: um-test --interp: {} programs in {:.2} s",
+        selected.len(),
+        all.elapsed().as_secs_f64()
+    );
+    if failed.is_empty() { Ok(()) } else { Err(format!("um tests --interp failed: {failed:?}")) }
 }
 
 /// Builds um/ for the host; returns the binary.
@@ -16339,13 +18503,25 @@ fn um_command(um: &Path, s: &Scenario, options: &[String]) -> Result<Command> {
         cmd.arg(format!("--quota={spec}"));
     }
     // Its boot modules, from user/bin (checked in) as `--module=`.
+    for (dir, file_name, host) in um_modules(name, program)? {
+        cmd.arg(format!("--module={dir}/{file_name}={}", host.display()));
+    }
+    cmd.arg(root().join("user/bin").join(format!("{program}.exe"))).arg(percent_decode(args));
+    Ok(cmd)
+}
+
+/// The boot modules of scenario `name` running `program` as gala-um and
+/// the web platform's bundle (`wasm::bundle`) give them: (directory on
+/// C:, file name, the host file), from user/bin (checked in) or the
+/// prebuilt trees (fetched and checked on first use). The program itself
+/// is not among them.
+pub(crate) fn um_modules(name: &str, program: &str) -> Result<Vec<(String, String, PathBuf)>> {
+    let mut out = Vec::new();
     for (file, dir) in extra_modules(name) {
-        // The program itself is added by um.
         if file.ends_with(&format!("/{program}.exe")) {
             continue;
         }
         if file.starts_with("target/prebuilt/") {
-            // As for the boot tests: fetched (and checked) on first use.
             fetch_prebuilt(file.trim_end_matches('/'))?;
         }
         let (host, file_name) = match file.rsplit_once('/') {
@@ -16361,10 +18537,9 @@ fn um_command(um: &Path, s: &Scenario, options: &[String]) -> Result<Command> {
                 (root().join("user/bin").join(dll.exported_as), file)
             }
         };
-        cmd.arg(format!("--module={dir}/{file_name}={}", host.display()));
+        out.push((dir.to_string(), file_name.to_string(), host));
     }
-    cmd.arg(root().join("user/bin").join(format!("{program}.exe"))).arg(percent_decode(args));
-    Ok(cmd)
+    Ok(out)
 }
 
 /// `cmd` as a shell command line.
@@ -17157,6 +19332,8 @@ fn run_vm_once(
             let _ = fs::remove_file(iso.with_extension("serve.log"));
             let guestfwd = host_page_fwd(&mut cmd, &iso.with_extension("serve.log"))?;
             add_net_with(&mut cmd, port, guest_port(iso_scenario(iso)), &guestfwd);
+        } else if USB_NET_SCENARIOS.contains(&iso_scenario(iso)) {
+            add_usb_net(&mut cmd, port, guest_port(iso_scenario(iso)));
         } else {
             add_net_to(&mut cmd, port, guest_port(iso_scenario(iso)));
         }
@@ -17167,7 +19344,7 @@ fn run_vm_once(
         add_card(&mut cmd);
     }
     if let Some(disk) = disk {
-        add_disk(&mut cmd, disk);
+        add_disk(&mut cmd, disk, disk_controller(iso_scenario(iso)));
     }
     if GPU_SCENARIOS.contains(&iso_scenario(iso)) {
         add_gpu(&mut cmd);
@@ -17276,8 +19453,15 @@ fn run_vm_once(
             // the guest's state dump first, as at a timeout.
             if let Some(e) = failed {
                 let why = format!("stopped: the screen check failed ({e})");
-                dump_note =
-                    Some(ask_for_state_dump(&socket, &log, &mut child, &mut vm_clock, &why, boot));
+                dump_note = Some(ask_for_state_dump(
+                    &socket,
+                    &log,
+                    iso,
+                    &mut child,
+                    &mut vm_clock,
+                    &why,
+                    boot,
+                ));
                 end_qemu(&mut child);
                 break None;
             }
@@ -17374,7 +19558,7 @@ fn run_vm_once(
             };
             let why = format!("timed out after {what}; {}", now.describe());
             dump_note =
-                Some(ask_for_state_dump(&socket, &log, &mut child, &mut vm_clock, &why, boot));
+                Some(ask_for_state_dump(&socket, &log, iso, &mut child, &mut vm_clock, &why, boot));
             end_qemu(&mut child);
             break None;
         }
@@ -18096,9 +20280,16 @@ fn monitor_socket() -> PathBuf {
 const STATEDUMP_BEGIN: &str = "statedump: begin";
 const STATEDUMP_NMI_DONE: &str = "statedump: NMI part done";
 const STATEDUMP_END: &str = "statedump: end";
-/// How long a timed-out guest gets to finish its state dump (TCG on a
-/// loaded host prints slowly).
+/// How long a timed-out guest's state dump may print nothing before
+/// xtask gives up on it (TCG on a loaded host prints slowly). Not how
+/// long the dump may take: one that is still printing is working, and
+/// the part that prints the files `dump=` names prints a program's whole
+/// log.
 const STATEDUMP_WAIT: Duration = Duration::from_secs(20);
+/// What a state dump may take in all, however much it prints: a guest
+/// that never stops printing (a program writing its log as fast as the
+/// dump reads it) must not hold the run open.
+const STATEDUMP_CAP: Duration = Duration::from_secs(180);
 
 /// Every CPU's instruction pointer and state as QEMU sees it (the
 /// monitor's `info registers -a`), one line each for the log: what a
@@ -18307,6 +20498,7 @@ fn cpu_register_lines(text: &str) -> String {
 fn ask_for_state_dump(
     socket: &Path,
     log: &Path,
+    iso: &Path,
     child: &mut std::process::Child,
     vm_clock: &mut vmtime::VmClock,
     why: &str,
@@ -18327,7 +20519,7 @@ fn ask_for_state_dump(
     };
     // Kept open while the guest dumps (QEMU may drop a command whose
     // connection closed before it read it).
-    let monitor = std::os::unix::net::UnixStream::connect(socket).and_then(|mut m| {
+    let mut monitor = std::os::unix::net::UnixStream::connect(socket).and_then(|mut m| {
         // `-serial file:` is the first serial port's chardev, serial0.
         let ask: &[u8] =
             if boot == Boot::UefiAarch64 { b"chardev-send-break serial0\n" } else { b"nmi\n" };
@@ -18338,40 +20530,83 @@ fn ask_for_state_dump(
     let sent = monitor.as_ref().map(|_| ()).map_err(|e| e.to_string());
     let asked = Instant::now();
     let run_at_ask = vm_clock.sample().run_ms();
-    // STATEDUMP_WAIT of the VM's run time, as its limit (vmtime.rs).
-    let mut waited_enough = || {
-        let ran = vm_clock.sample().run_ms().saturating_sub(run_at_ask);
-        ran > STATEDUMP_WAIT.as_millis() as u64
-            || asked.elapsed() > STATEDUMP_WAIT * vmtime::BACKSTOP
-    };
+    let log_len = || fs::metadata(log).map(|m| m.len()).unwrap_or(0);
+    let len_at_ask = log_len();
+    // The dump is given STATEDUMP_WAIT of the VM's run time *without a
+    // line* (vmtime.rs), and STATEDUMP_CAP in all: what says a dump is
+    // working is that the log is still growing, not a budget guessed in
+    // advance -- the part that prints the files `dump=` names prints as
+    // much as those files hold.
+    let mut capped = false;
     if sent.is_ok() {
-        while !waited_enough() && !seen(STATEDUMP_END) {
+        let mut len = len_at_ask;
+        let mut grown_at = run_at_ask;
+        while !seen(STATEDUMP_END) {
             if child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            let ran = vm_clock.sample().run_ms();
+            let now = log_len();
+            if now > len {
+                len = now;
+                grown_at = ran;
+            }
+            if ran.saturating_sub(grown_at) > STATEDUMP_WAIT.as_millis() as u64 {
+                break;
+            }
+            capped = ran.saturating_sub(run_at_ask) > STATEDUMP_CAP.as_millis() as u64
+                || asked.elapsed() > STATEDUMP_CAP * vmtime::BACKSTOP;
+            if capped {
                 break;
             }
             thread::sleep(Duration::from_millis(100));
         }
     }
     let wait = STATEDUMP_WAIT.as_secs();
+    let cap = STATEDUMP_CAP.as_secs();
+    // Which rule ran out, so that a cut-off dump is not read as a stuck
+    // machine (and the other way round).
+    let gave_up = if capped {
+        format!("and was still printing after {cap}s of run time, the cap on a dump")
+    } else {
+        format!("and printed nothing for {wait}s of run time")
+    };
+    // Why the threads part is missing. A dump still printing when its
+    // cap ran out says nothing about the boot thread, which was plainly
+    // running: naming the scheduler there sent one investigation after a
+    // lock the same dump reported free.
+    let why_missing = if capped {
+        ""
+    } else {
+        " (the boot thread could not run: the scheduler or a lock stuck?)"
+    };
+    let printed = log_len().saturating_sub(len_at_ask);
     let said = match sent {
         Err(e) => format!("\nxtask: {why}; no state dump (monitor: {e})\n"),
         Ok(()) if seen(STATEDUMP_END) => format!(
-            "\nxtask: {why}; the guest's state dump (NMI) took {:.1}s\n",
-            asked.elapsed().as_secs_f64()
+            "\nxtask: {why}; the guest's state dump (NMI) took {:.1}s and printed {} KiB\n",
+            asked.elapsed().as_secs_f64(),
+            printed / 1024
         ),
         Ok(()) if seen(STATEDUMP_NMI_DONE) => format!(
             "\nxtask: {why}; the state dump's NMI part came, its threads part \
-             did not within {wait}s of run time (the boot thread could not run: the scheduler or a lock stuck?)\n"
+             did not {gave_up}{why_missing}\n"
         ),
-        Ok(()) if seen(STATEDUMP_BEGIN) => format!(
-            "\nxtask: {why}; the state dump began but did not end within {wait}s of run time\n"
-        ),
+        Ok(()) if seen(STATEDUMP_BEGIN) => {
+            format!("\nxtask: {why}; the state dump began, did not end {gave_up}\n")
+        }
         Ok(()) => format!(
-            "\nxtask: {why}; the guest did not answer the NMI within {wait}s of run time \
+            "\nxtask: {why}; the guest did not answer the NMI {gave_up} \
              (no NMI handler yet: early boot, or the machine is wedged)\n"
         ),
     };
-    said + &registers
+    // The pictures the dump put on the kernel's heap, while the machine
+    // still runs and the monitor that asked for the dump is still open.
+    let pictures = match &mut monitor {
+        Ok(m) => dump_windows(m, log, iso),
+        Err(_) => String::new(),
+    };
+    said + &pictures + &registers
 }
 
 /// Joins the `{"ev":"rec","hex":...}` lines of an event stream into the
@@ -19714,6 +21949,94 @@ const TASKMGR_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// Task Manager's Statistics view and its Copy button (ROADMAP TM steps
+/// 3-4), over user/taskstats_test's four threads of known behaviour. The
+/// window is 1040 x 700 at (120, 40), so its client area starts at (121,
+/// 73): the navigation entries are 40 apart from (201, 149), making
+/// Statistics the fourth at (201, 269); the window buttons (1 s, 10 s,
+/// 60 s) are 54 wide from (617, 133); Copy is at (891..1011, 129..161),
+/// left of End task; the rows start at y 201, 24 apart, and the waits
+/// under the list start at y 623 (the strip is 116 tall).
+const TASKSTATS_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "taskstats_test: ready",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &["sendkey ctrl-shift-esc"],
+            pixels: &[
+                PixelCheck::AnyIn(137, 87, 120, 20, 0x1b1b1b), // "Task Manager"
+                PixelCheck::At(271, 133, 0xe3e3e3),            // Processes, selected
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // Statistics (201, 269).
+            input: &[
+                "mouse_move -255 -131",
+                "mouse_move -184 0",
+                "mouse_button 1",
+                "mouse_button 0",
+            ],
+            pixels: &[
+                PixelCheck::At(271, 253, 0xe3e3e3), // Statistics, selected
+                PixelCheck::AnyIn(127, 259, 3, 16, 0x005fb8), // its accent bar
+                // The window buttons, each 54 x 24: the chosen one is
+                // filled with the accent and the others with the line
+                // colour, most of the button either way -- the label is
+                // drawn over the fill, so no single pixel will do.
+                PixelCheck::Most(617, 134, 54, 22, 0x005fb8, 60), // 1 s, chosen
+                PixelCheck::Most(675, 134, 54, 22, 0xe5e5e5, 60), // 10 s, not
+                PixelCheck::Most(733, 134, 54, 22, 0xe5e5e5, 60), // 60 s, not
+                PixelCheck::AnyIn(300, 175, 700, 22, 0x5d5d5d),   // the column headers
+                // The wait colour: the Wait, Waiting and Where cells of
+                // every thread that is waiting (the right three columns
+                // from x 925), and the bar of the busiest wait class
+                // under the list.
+                PixelCheck::AnyIn(925, 201, 216, 400, 0xa74f01),
+                PixelCheck::AnyIn(305, 629, 200, 16, 0x1b1b1b), // "Where they wait"
+                PixelCheck::AnyIn(461, 653, 300, 10, 0xa74f01), // its share's bar
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // The 10 s window (702, 145): the numbers are read over a
+            // longer span, which the button shows and the Copy text says.
+            input: &["mouse_move 255 -124", "mouse_move 246 0", "mouse_button 1", "mouse_button 0"],
+            pixels: &[
+                PixelCheck::Most(675, 134, 54, 22, 0x005fb8, 60), // 10 s chosen
+                PixelCheck::Most(617, 134, 54, 22, 0xe5e5e5, 60), // 1 s no longer
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // Copy (950, 145): the whole view onto the clipboard, which
+            // taskstats_test reads back ("copy ok").
+            input: &["mouse_move 248 0", "mouse_button 1", "mouse_button 0"],
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "taskstats_test: copy ok",
+            // A row (400, 213), then Ctrl+C: that row alone.
+            input: &[
+                "mouse_move -255 68",
+                "mouse_move -255 0",
+                "mouse_move -40 0",
+                "mouse_button 1",
+                "mouse_button 0",
+                "sendkey ctrl-c",
+            ],
+            pixels: &[
+                PixelCheck::At(700, 213, 0xcce4f7), // the selected row
+            ],
+        },
+        ScreenStep {
+            after: "taskstats_test: one row copied",
+            input: &["sendkey alt-f4"],
+            pixels: &[],
+        },
+    ],
+};
+
 /// The process list narrowed to one group: below the group's own
 /// rows the list is all background, where unfiltered it is rows
 /// (95% of this rectangle at its emptiest, the Details view).
@@ -19754,6 +22077,74 @@ const DESKTOP_AT_BOOT_SCREEN: ScreenCheck = ScreenCheck {
             pixels: &[
                 PixelCheck::AnyIn(590, 600, 20, 20, 0xf2f4f8), // the menu
                 PixelCheck::AnyIn(392, 182, 60, 18, 0x1b1b1b), // "Pinned"
+            ],
+        },
+    ],
+};
+
+/// gala in WebAssembly's page (`wasm_launch`, ROADMAP WA milestone 4):
+/// programs started from the desktop, from the page's bundle and
+/// interpreted. The start menu's "Hello window" tile starts gui_test, a
+/// console program: its console window and its own (which shows on top
+/// is a race while its console host is slow, ROADMAP WA, so the log says
+/// it painted); Win+E File Explorer's This PC, on top once it is input
+/// idle (painted); the "Task Manager" tile Task Manager's window, whose
+/// frame the desktop draws at once (its client area takes tens of
+/// seconds interpreted and it never goes idle: a repaint every second
+/// takes longer than that, ROADMAP WA).
+const WASM_LAUNCH_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "web: input thread reads the page's input",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &["sendkey meta_l"],
+            pixels: &[
+                PixelCheck::AnyIn(590, 600, 20, 20, 0xf2f4f8), // the start menu
+                PixelCheck::AnyIn(398, 226, 32, 32, 0x333333), // "Command Prompt"
+                PixelCheck::AnyIn(487, 226, 32, 32, 0x447cea), // "Hello window"
+                PixelCheck::AnyIn(576, 226, 32, 32, 0x287ac7), // "Task Manager"
+                PixelCheck::AnyIn(665, 226, 32, 32, 0xebb031), // "File Explorer"
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // From the middle to the Hello window tile (503, 242), a click.
+            input: &["mouse_move -137 -158", "mouse_button 1", "mouse_button 0"],
+            pixels: &[],
+        },
+        ScreenStep {
+            // Both windows shown and painted (the program's and its
+            // console's): Win+E.
+            after: "window: gui_test.exe is input idle",
+            input: &[],
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "window: conhost.exe is input idle",
+            input: &["sendkey meta_l-e"],
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "window: explorer.exe is input idle",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(201, 174, 0xe3e3e3),            // This PC, selected
+                PixelCheck::AnyIn(330, 185, 30, 24, 0x7a8694), // C:'s drive icon
+                PixelCheck::AnyIn(130, 76, 300, 30, 0x1b1b1b), // the caption's title
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // The start menu again, the Task Manager tile (592, 242).
+            input: &["sendkey meta_l", "mouse_move 89 0", "mouse_button 1", "mouse_button 0"],
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "desktop: shown window 'Task Manager'",
+            input: &[],
+            pixels: &[
+                PixelCheck::AnyIn(130, 48, 100, 16, 0x1b1b1b), // its caption's title
+                PixelCheck::AnyIn(1128, 48, 16, 16, 0x1b1b1b), // its close button
             ],
         },
     ],
@@ -20280,12 +22671,57 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
             ],
         },
     ),
+    (
+        // A key, Shift+key, a click at screen (300, 250) and a wheel notch,
+        // each after the program has taken the one before, from QEMU's
+        // usb-kbd and usb-mouse (user/usbinput_test). Relative moves stay
+        // within one USB report each (QEMU splits a move beyond +-127
+        // into several): from the middle of the screen (640, 400) to
+        // (300, 250).
+        "usb_input",
+        ScreenCheck {
+            marker: "usbinput_test: ready",
+            steps: &[
+                ScreenStep {
+                    after: "",
+                    input: &["sendkey a"],
+                    pixels: &[PixelCheck::At(101 + 200, 133 + 100, 0x336699)],
+                },
+                ScreenStep {
+                    after: "usbinput_test: typed a",
+                    input: &["sendkey shift-a"],
+                    pixels: &[],
+                },
+                ScreenStep {
+                    after: "usbinput_test: typed A",
+                    input: &[
+                        "mouse_move -120 -75",
+                        "mouse_move -120 -75",
+                        "mouse_move -100 0",
+                        "mouse_button 1",
+                        "mouse_button 0",
+                    ],
+                    pixels: &[],
+                },
+                ScreenStep {
+                    after: "usbinput_test: clicked",
+                    input: &["mouse_move 0 0 1"],
+                    pixels: &[],
+                },
+            ],
+        },
+    ),
     ("office_word", OFFICE_WORD_SCREEN),
     ("office_excel", OFFICE_EXCEL_SCREEN),
     ("start_menu", START_MENU_SCREEN),
     ("desktop_at_boot", DESKTOP_AT_BOOT_SCREEN),
+    // gala in WebAssembly (wasm::WASM_SCENARIOS): the same desktop, in Node.
+    ("wasm_desktop", DESKTOP_AT_BOOT_SCREEN),
+    ("wasm_gui_test", GUI_TEST_SCREEN),
+    ("wasm_launch", WASM_LAUNCH_SCREEN),
     ("install_to_disk", DESKTOP_AT_BOOT_SCREEN),
     ("taskmgr", TASKMGR_SCREEN),
+    ("taskstats", TASKSTATS_SCREEN),
     ("explorer", EXPLORER_SCREEN),
     ("wsl_terminal", WSL_TERMINAL_SCREEN),
     ("tray_test", TRAY_SCREEN),
@@ -20964,7 +23400,9 @@ fn monitor_closed(monitor: &std::os::unix::net::UnixStream) -> bool {
 /// the input goes to virtio-input devices, whose queue the guest also
 /// empties as it polls: there the guest counts the events it reads
 /// (`input: virtio events read at <address>`), and what QEMU queues for
-/// each command is `virtio_events`.
+/// each command is `virtio_events`. A USB keyboard and mouse (xHCI,
+/// `usb_input`) are counted in HID reports (`input: usb reports read
+/// at <address>`, `usb_reports`).
 #[derive(Default)]
 struct InputPace {
     /// The guest's counters' physical address and the devices they
@@ -20993,6 +23431,8 @@ enum Counted {
     Ps2Bytes(u64),
     /// virtio-input events.
     VirtioEvents,
+    /// USB HID reports.
+    UsbReports,
 }
 
 impl InputPace {
@@ -21030,7 +23470,11 @@ impl InputPace {
                 self.want.0,
                 read.1,
                 self.want.1,
-                if self.unit() == "bytes" { "ps2_bytes" } else { "virtio_events" }
+                match self.guest {
+                    Some((_, Counted::VirtioEvents)) => "virtio_events",
+                    Some((_, Counted::UsbReports)) => "usb_reports",
+                    _ => "ps2_bytes",
+                }
             ));
         }
         Ok(())
@@ -21040,6 +23484,7 @@ impl InputPace {
     fn unit(&self) -> &'static str {
         match self.guest {
             Some((_, Counted::VirtioEvents)) => "events",
+            Some((_, Counted::UsbReports)) => "reports",
             _ => "bytes",
         }
     }
@@ -21055,22 +23500,26 @@ impl InputPace {
         if let Some(g) = self.guest {
             return Ok(g);
         }
-        // The input thread logs one of the two once its devices are set up.
+        // The input thread logs one of these once its devices are set up.
         const PS2: &str = "input: bytes read at ";
         const VIRTIO: &str = "input: virtio events read at ";
+        const USB: &str = "input: usb reports read at ";
         let began = ScreenWait::start(clock);
-        let (rest, virtio) = loop {
+        let (rest, kind) = loop {
             let text = String::from_utf8_lossy(&fs::read(log).unwrap_or_default()).into_owned();
             let found = text.lines().rev().find_map(|l| {
                 l.split_once(VIRTIO)
-                    .map(|(_, r)| (r.to_string(), true))
-                    .or_else(|| l.split_once(PS2).map(|(_, r)| (r.to_string(), false)))
+                    .map(|(_, r)| (r.to_string(), Some(Counted::VirtioEvents)))
+                    .or_else(|| {
+                        l.split_once(USB).map(|(_, r)| (r.to_string(), Some(Counted::UsbReports)))
+                    })
+                    .or_else(|| l.split_once(PS2).map(|(_, r)| (r.to_string(), None)))
             });
             if let Some(f) = found {
                 break f;
             }
             if let Some(why) = began.over(clock, SCREEN_STEP_WAIT) {
-                return Err(format!("no {PS2:?} or {VIRTIO:?} in the serial log {why}"));
+                return Err(format!("no {PS2:?}, {VIRTIO:?} or {USB:?} in the serial log {why}"));
             }
             thread::sleep(Duration::from_millis(100));
         };
@@ -21080,14 +23529,13 @@ impl InputPace {
             .and_then(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok())
             .filter(|&a| a != 0)
             .ok_or_else(|| format!("no physical address in the input counters line `{rest}`"))?;
-        let counted = if virtio {
-            Counted::VirtioEvents
-        } else {
-            Counted::Ps2Bytes(
+        let counted = match kind {
+            Some(k) => k,
+            None => Counted::Ps2Bytes(
                 rest.split_once("mouse packets of ")
                     .and_then(|(_, r)| r.split_whitespace().next()?.parse().ok())
                     .ok_or_else(|| format!("unreadable `{PS2}{rest}`"))?,
-            )
+            ),
         };
         self.guest = Some((at, counted));
         self.file = std::path::absolute(log.with_extension("input-counters"))
@@ -21102,6 +23550,7 @@ impl InputPace {
         let (keyboard, mouse) = match counted {
             Counted::Ps2Bytes(packet) => ps2_bytes(command, packet, &mut self.buttons)?,
             Counted::VirtioEvents => virtio_events(command, &mut self.buttons)?,
+            Counted::UsbReports => usb_reports(command, &mut self.buttons)?,
         };
         self.want.0 += keyboard;
         self.want.1 += mouse;
@@ -21141,6 +23590,35 @@ fn virtio_events(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
         _ => Err(format!("input command {command:?}: what it queues is not known (virtio_events)")),
     }
 }
+
+/// The HID reports QEMU's usb-kbd and usb-mouse send for monitor command
+/// `command` (keyboard reports, mouse reports), with `buttons` the
+/// monitor's button state (updated), while the guest keeps transfers
+/// queued on both (the kernel keeps 16): a key is one report per
+/// keycode QEMU queues (pressed and released, the E0 prefix a keycode of
+/// its own, as `ps2_bytes`' bytes); a move is a report per 127 on the
+/// longer axis (at least one), a wheel notch USB_WHEEL_REPORTS more; a
+/// change of the buttons is one report. A command this does not know is
+/// refused.
+fn usb_reports(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    match words.first().copied() {
+        Some("mouse_move") => {
+            // The move without its wheel, then the wheel's.
+            let wheel = words.len() > 3 && words[3] != "0";
+            let moved = words.iter().take(3).copied().collect::<Vec<_>>().join(" ");
+            let (_, packets) =
+                ps2_bytes(&moved, 1, &mut 0).map_err(|e| e.replace("ps2_bytes", "usb_reports"))?;
+            Ok((0, packets + if wheel { USB_WHEEL_REPORTS } else { 0 }))
+        }
+        Some("mouse_button") => ps2_bytes(command, 1, buttons),
+        Some("sendkey") => ps2_bytes(command, 1, &mut 0),
+        _ => Err(format!("input command {command:?}: what it queues is not known (usb_reports)")),
+    }
+}
+
+/// The reports a wheel notch adds to a move's (`usb_reports`).
+const USB_WHEEL_REPORTS: u64 = 2;
 
 /// What QEMU's PS/2 devices queue for monitor command `command`
 /// (keyboard bytes, mouse bytes), with `packet`-byte mouse packets and
@@ -21424,12 +23902,25 @@ fn frame_place(log: &Path) -> Result<(u64, usize, usize)> {
     parse().ok_or_else(|| format!("cannot read the frame's place from {rest:?}"))
 }
 
-/// The guest's Test frame as a PPM at `ppm`: its 0x00RRGGBB pixels read
-/// with the monitor's `memsave` (virtual addresses: the kernel's heap is
-/// mapped in every address space) and turned into RGB.
+/// The guest's Test frame as a PPM at `ppm` (its place from the serial
+/// log, its pixels through the monitor).
 fn dump_frame(monitor: &mut std::os::unix::net::UnixStream, iso: &Path, ppm: &Path) -> Result {
-    use std::io::Write;
     let (address, w, h) = frame_place(&iso.with_extension("serial.log"))?;
+    memsave_ppm(monitor, address, w, h, ppm)
+}
+
+/// `w` by `h` 0x00RRGGBB pixels at `address` in the guest, as a PPM at
+/// `ppm`: read with the monitor's `memsave` (a virtual address, which
+/// works whatever process is current because the kernel's heap is mapped
+/// in every address space) and turned into RGB.
+fn memsave_ppm(
+    monitor: &mut std::os::unix::net::UnixStream,
+    address: u64,
+    w: usize,
+    h: usize,
+    ppm: &Path,
+) -> Result {
+    use std::io::Write;
     let raw = ppm.with_extension("frame");
     let _ = fs::remove_file(&raw);
     let size = 4 * w * h;
@@ -21451,7 +23942,7 @@ fn dump_frame(monitor: &mut std::os::unix::net::UnixStream, iso: &Path, ppm: &Pa
         // addr ...").
         let said = monitor_reply(monitor);
         return Err(format!(
-            "memsave of the frame at {address:#x} gave no {size} bytes; the monitor: {said:?}"
+            "memsave of the {size} bytes at {address:#x} gave no file; the monitor: {said:?}"
         ));
     }
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
@@ -21459,6 +23950,112 @@ fn dump_frame(monitor: &mut std::os::unix::net::UnixStream, iso: &Path, ppm: &Pa
         out.extend_from_slice(&[p[2], p[1], p[0]]);
     }
     fs::write(ppm, out).map_err(|e| format!("writing {ppm:?}: {e}"))
+}
+
+/// A window picture a state dump took: where the kernel put the pixels
+/// of one top-level window (kernel/src/nt/winshot.rs logs the line this
+/// is read from).
+struct WindowShot {
+    session: u64,
+    hwnd: u64,
+    address: u64,
+    w: usize,
+    h: usize,
+}
+
+/// The pictures the newest state dump in `serial` took, in its order
+/// (the console session's windows first, each session's highest window
+/// first). Only the newest dump's: the kernel drops a dump's buffers
+/// when the next one begins, so an older line's address holds nothing
+/// to read.
+fn window_shots(serial: &str) -> Vec<WindowShot> {
+    let newest = serial.rfind(STATEDUMP_BEGIN).map_or(serial, |at| &serial[at..]);
+    newest
+        .lines()
+        .filter_map(|line| {
+            // "statedump: session 1 window 0x10044 pixels: 1024x768 at
+            // 0xffff800002a40000 (3145728 bytes)"
+            let (_, rest) = line.split_once("statedump: session ")?;
+            let (session, rest) = rest.split_once(" window 0x")?;
+            let (hwnd, rest) = rest.split_once(" pixels: ")?;
+            let (size, rest) = rest.split_once(" at 0x")?;
+            let (w, h) = size.split_once('x')?;
+            Some(WindowShot {
+                session: session.parse().ok()?,
+                hwnd: u64::from_str_radix(hwnd, 16).ok()?,
+                address: u64::from_str_radix(rest.split_whitespace().next()?, 16).ok()?,
+                w: w.parse().ok()?,
+                h: h.parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+/// The newest state dump's window pictures as PNGs beside the ISO
+/// (`<iso>.window<n>.png`, kept next to a failed boot's log by
+/// [`save_pictures`]), read out of the guest with the monitor that asked
+/// for the dump. Returns the lines for the log saying what it wrote, and
+/// nothing at all when the dump took no pictures (a run with no windows,
+/// or a kernel that fell over before it listed them).
+///
+/// A picture the host could not read is named here too: a dump that says
+/// where a window's pixels are and leaves no file would otherwise send
+/// its reader looking for one that was never written.
+/// What is in the picture at `ppm`, in the few words a log can carry: its
+/// top left pixel and how many colours it has. Enough to see from the log
+/// alone that the bytes came out the right way round (a known pattern's
+/// corner), and that a window drew at all -- one that never did is one
+/// colour.
+fn picture_gist(ppm: &Path) -> String {
+    let Ok(bytes) = fs::read(ppm) else { return String::new() };
+    // "P6\n{w} {h}\n255\n": three lines, and then three bytes a pixel.
+    let mut pixels = bytes.as_slice();
+    for _ in 0..3 {
+        let Some(at) = pixels.iter().position(|&b| b == b'\n') else { return String::new() };
+        pixels = &pixels[at + 1..];
+    }
+    if pixels.len() < 3 {
+        return String::new();
+    }
+    let corner = u32::from(pixels[0]) << 16 | u32::from(pixels[1]) << 8 | u32::from(pixels[2]);
+    let mut colours = std::collections::HashSet::new();
+    for pixel in pixels.chunks_exact(3) {
+        colours.insert([pixel[0], pixel[1], pixel[2]]);
+        if colours.len() > 256 {
+            return format!(" (top left {corner:#08x}, over 256 colours)");
+        }
+    }
+    match colours.len() {
+        1 => format!(" (top left {corner:#08x}, 1 colour)"),
+        n => format!(" (top left {corner:#08x}, {n} colours)"),
+    }
+}
+
+fn dump_windows(monitor: &mut std::os::unix::net::UnixStream, log: &Path, iso: &Path) -> String {
+    let shots = window_shots(&read_log(log));
+    if shots.is_empty() {
+        return String::new();
+    }
+    let mut said = format!("xtask: the state dump's {} window picture(s):\n", shots.len());
+    for (i, shot) in shots.iter().enumerate() {
+        let ppm = iso.with_extension(format!("window{}.ppm", i + 1));
+        let png = iso.with_extension(format!("window{}.png", i + 1));
+        let _ = fs::remove_file(&ppm);
+        let _ = fs::remove_file(&png);
+        let made = memsave_ppm(monitor, shot.address, shot.w, shot.h, &ppm);
+        let gist = if made.is_ok() { picture_gist(&ppm) } else { String::new() };
+        let made = made.and_then(|()| ppm_to_png(&ppm, &png));
+        let _ = fs::remove_file(&ppm);
+        let (session, hwnd, w, h) = (shot.session, shot.hwnd, shot.w, shot.h);
+        said += &match made {
+            Ok(()) => format!(
+                "xtask:   session {session}'s window {hwnd:#x}, {w}x{h}{gist}: {}\n",
+                png.display()
+            ),
+            Err(e) => format!("xtask:   session {session}'s window {hwnd:#x}, {w}x{h}: {e}\n"),
+        };
+    }
+    said
 }
 
 /// What the monitor has written and not been read (its replies: the last
@@ -21507,6 +24104,12 @@ fn dump_and_check(
     }
     let (w, h, rgb) = read_ppm(&ppm)?;
     let _ = ppm_to_png(&ppm, &iso.with_extension(format!("screen{n}.png")));
+    check_pixels(w, h, &rgb, step.pixels)
+}
+
+/// Checks `pixels` against a picture of `w` x `h` RGB bytes (a screendump,
+/// a Test frame's dump, gala in WebAssembly's frame: `wasm::wasm_test`).
+fn check_pixels(w: usize, h: usize, rgb: &[u8], pixels: &[PixelCheck]) -> Result {
     let at = |x: u32, y: u32| -> Option<u32> {
         if x as usize >= w || y as usize >= h {
             return None;
@@ -21517,7 +24120,7 @@ fn dump_and_check(
     let close = |a: u32, b: u32| {
         (0..3).all(|k| ((a >> (8 * k)) & 0xff).abs_diff((b >> (8 * k)) & 0xff) <= 0x40)
     };
-    for &p in step.pixels {
+    for &p in pixels {
         match p {
             PixelCheck::At(x, y, want) => {
                 let got = at(x, y);
@@ -21608,10 +24211,29 @@ fn add_net_with(cmd: &mut Command, port: u16, guest: u16, extra: &str) {
         .args(["-device", "virtio-net-pci,netdev=n0"]);
 }
 
+/// Scenarios whose network card is QEMU's usb-net (a CDC-ECM function)
+/// on an xHCI controller instead of virtio-net (ROADMAP HW step 3).
+const USB_NET_SCENARIOS: &[&str] = &["usb_net"];
+
+/// add_net_to with the user network behind a USB Ethernet adapter on
+/// its own xHCI controller.
+fn add_usb_net(cmd: &mut Command, port: u16, guest: u16) {
+    cmd.arg("-netdev")
+        .arg(format!(
+            "user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:{guest},hostfwd=udp:127.0.0.1:{port}-:{guest}"
+        ))
+        .args(["-device", "qemu-xhci,id=xhci", "-device", "usb-net,netdev=n0,bus=xhci.0"]);
+}
+
 /// Scenarios booted on a machine with no i8042 (`-machine
 /// q35,i8042=off`): every read of port 0x64 is 0xff, as on a machine
 /// whose keyboard and mouse are USB alone.
-const NO_I8042_SCENARIOS: &[&str] = &["no_i8042"];
+const NO_I8042_SCENARIOS: &[&str] = &["no_i8042", "usb_input"];
+
+/// Scenarios whose keyboard and mouse are QEMU's usb-kbd and usb-mouse on
+/// an xHCI controller (ROADMAP HW step 2): on the root hub's ports, no hub
+/// between (the kernel drives none).
+const USB_INPUT_SCENARIOS: &[&str] = &["usb_input"];
 
 /// Scenarios that get a virtio-net card on QEMU's user network and no
 /// client: the card is found and set up, nothing connects
@@ -21744,19 +24366,51 @@ fn add_gpu(cmd: &mut Command) {
 }
 
 /// A virtio-blk disk backed by the raw image `path`.
-fn add_disk(cmd: &mut Command, path: &Path) {
+/// The controller a scenario's disk is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Controller {
+    VirtioBlk,
+    /// An ATA disk on a second AHCI controller (q35's own, at 00:1f.2,
+    /// has the CD).
+    Ahci,
+    Nvme,
+}
+
+/// Scenarios whose disk is not on virtio-blk (the kernel's AHCI and NVMe
+/// drivers, ROADMAP HW step 1).
+const DISK_CONTROLLERS: &[(&str, Controller)] = &[
+    ("disk_test_ahci", Controller::Ahci),
+    ("disk_reset_ahci", Controller::Ahci),
+    ("disk_test_nvme", Controller::Nvme),
+    ("disk_reset_nvme", Controller::Nvme),
+    ("persist_nvme", Controller::Nvme),
+];
+
+fn disk_controller(scenario: &str) -> Controller {
+    DISK_CONTROLLERS
+        .iter()
+        .find(|(name, _)| *name == scenario)
+        .map_or(Controller::VirtioBlk, |(_, c)| *c)
+}
+
+fn add_disk(cmd: &mut Command, path: &Path, controller: Controller) {
     // A run resumed from a machine snapshot has a qcow2 layer of its own
     // over the snapshot's disk (snapshot.rs); the rest are raw images.
     let format = if path.extension().is_some_and(|e| e == "qcow2") { "qcow2" } else { "raw" };
     // A host error (the host's disk full under a sparse image) reaches the
     // guest as a failed request, which it logs, rather than pausing the VM
     // (QEMU's default for ENOSPC) until the scenario times out.
-    cmd.arg("-drive")
-        .arg(format!(
-            "if=none,id=d0,format={format},werror=report,rerror=report,file={}",
-            path.display()
-        ))
-        .args(["-device", "virtio-blk-pci,drive=d0"]);
+    cmd.arg("-drive").arg(format!(
+        "if=none,id=d0,format={format},werror=report,rerror=report,file={}",
+        path.display()
+    ));
+    match controller {
+        Controller::VirtioBlk => cmd.args(["-device", "virtio-blk-pci,drive=d0"]),
+        Controller::Ahci => {
+            cmd.args(["-device", "ahci,id=ahci", "-device", "ide-hd,drive=d0,bus=ahci.0"])
+        }
+        Controller::Nvme => cmd.args(["-device", "nvme,serial=gala0,drive=d0"]),
+    };
 }
 
 /// A scenario that gets a disk.
@@ -21829,6 +24483,55 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         setup: disk_test_setup,
         check: disk_test_check,
         earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_test_ahci",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_reset_ahci",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_test_nvme",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_reset_nvme",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "persist_nvme",
+        size: 32 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "disk: NVMe at ",
+            "persist_test: first boot",
+            "exited with status 0x00000000",
+        ]],
         earlier_fail: false,
     },
     DiskScenario {
@@ -22078,7 +24781,7 @@ fn disk_scenario(name: &str) -> Option<&'static DiskScenario> {
     DISK_SCENARIOS
         .iter()
         .find(|d| d.name == name)
-        .or_else(|| DISK_SCENARIOS.iter().find(|d| Some(d.name) == twin_base(name)))
+        .or_else(|| DISK_SCENARIOS.iter().find(|d| d.name == scenario_base(name)))
 }
 
 /// disk_test reads this at the start of sector 1.
@@ -24045,7 +26748,15 @@ fn save_dumps(serial: &str, dir: &Path) -> Vec<PathBuf> {
         }
     };
     for line in serial.lines() {
-        let Some(rest) = line.split_once("dump: ").map(|(_, r)| r) else { continue };
+        // `dump: ` has to be the whole of what follows the log level:
+        // `statedump:` ends in it too, so matching it anywhere in the
+        // line read the state dump's lines as a guest file -- a file
+        // named `(NMI` with every CPU in it, and the program's own log
+        // of the failure lost behind it.
+        let Some((before, rest)) = line.split_once("dump: ") else { continue };
+        if !(before.is_empty() || before.ends_with("] ")) {
+            continue;
+        }
         if let Some(begin) = rest.strip_prefix("begin ") {
             flush(current.take(), &mut saved);
             let guest = begin.rsplit_once(" (").map_or(begin, |(p, _)| p);
@@ -24077,6 +26788,8 @@ fn dumps_become_files() {
                   [info ] dump: begin C:/gala/odtlog/A-1.log (12 bytes)\n\
                   [info ] dump: one\n[info ] dump: two\n\
                   [info ] dump: end C:/gala/odtlog/A-1.log\n\
+                  [info ] statedump: begin (NMI on cpu 0)\n\
+                  [info ] statedump: cpu 0 in user mode at rip 0x140001000\n\
                   [info ] dump: begin C:/../x.log (1 bytes)\n[info ] dump: cut";
     let saved = save_dumps(serial, &dir);
     assert_eq!(saved, [dir.join("gala/odtlog/A-1.log"), dir.join("x.log")]);
@@ -24189,7 +26902,7 @@ fn judge(
         // The screen check's screendumps, beside the log: CI uploads
         // `target/failed/` alone, and a wrong screen is read from the
         // picture, not guessed from the serial log.
-        let shots = save_screens(run.iso.as_deref(), &dir, &name);
+        let shots = save_pictures(run.iso.as_deref(), &dir, &name, "screen");
         let shots = match shots.len() {
             0 => String::new(),
             n => format!(
@@ -24197,19 +26910,33 @@ fn judge(
                 dir.join(format!("{name}.screen*.png")).display()
             ),
         };
+        // What each window looked like, whether or not anything showed it
+        // (the state dump's pictures; kernel/src/nt/winshot.rs).
+        let windows = save_pictures(run.iso.as_deref(), &dir, &name, "window");
+        let windows = match windows.len() {
+            0 => String::new(),
+            n => format!(
+                "; {n} window picture(s) as {}",
+                dir.join(format!("{name}.window*.png")).display()
+            ),
+        };
         match fs::create_dir_all(&dir).and_then(|()| fs::write(&path, kept)) {
             Ok(()) => {
-                format!("{e} (serial log: {}; it ends with a triage{dumps}{shots})", path.display())
+                format!(
+                    "{e} (serial log: {}; it ends with a triage{dumps}{shots}{windows})",
+                    path.display()
+                )
             }
             Err(_) => e,
         }
     })
 }
 
-/// The screendumps a scenario's screen check wrote
-/// (`<iso>.screen<n>.png`), copied next to a failed boot's log as
-/// `<name>.screen<n>.png`.
-fn save_screens(iso: Option<&Path>, dir: &Path, name: &str) -> Vec<PathBuf> {
+/// The PNGs a boot wrote beside its ISO whose names begin `<stem>.<kind>`
+/// -- its screen check's screendumps (`screen<n>`) and its state dump's
+/// window pictures (`window<n>`) -- copied next to a failed boot's log as
+/// `<name>.<kind>...`.
+fn save_pictures(iso: Option<&Path>, dir: &Path, name: &str, kind: &str) -> Vec<PathBuf> {
     let Some(iso) = iso else { return Vec::new() };
     let (Some(parent), Some(stem)) = (iso.parent(), iso.file_stem().and_then(|s| s.to_str()))
     else {
@@ -24219,14 +26946,14 @@ fn save_screens(iso: Option<&Path>, dir: &Path, name: &str) -> Vec<PathBuf> {
     let mut saved = Vec::new();
     for entry in entries.flatten() {
         let file = entry.file_name();
-        let Some(rest) = file.to_str().and_then(|f| f.strip_prefix(&format!("{stem}.screen")))
+        let Some(rest) = file.to_str().and_then(|f| f.strip_prefix(&format!("{stem}.{kind}")))
         else {
             continue;
         };
         if !rest.ends_with(".png") {
             continue;
         }
-        let to = dir.join(format!("{name}.screen{rest}"));
+        let to = dir.join(format!("{name}.{kind}{rest}"));
         if fs::create_dir_all(dir).and_then(|()| fs::copy(entry.path(), &to)).is_ok() {
             saved.push(to);
         }
@@ -25790,6 +28517,19 @@ fn is_test_dll(file: &str) -> bool {
 /// (THIRD_PARTY.md: Mozilla's, as curl.se publishes them), which Schannel
 /// and crypt32's ROOT store read: a full image trusts the public web, as
 /// Windows does.
+/// The fonts a full image ships in `C:\Windows\Fonts`: Selawik, the
+/// metric-compatible face gdi32 embeds (`user/gdi32/src/font.rs`) and
+/// dwrite reads from the file system, because DirectWrite hands a program
+/// the file and its path (`IDWriteFontFile::GetReferenceKey`,
+/// `GetFilePathW`) and an embedded copy would make those a lie. An image
+/// without them leaves DirectWrite with no font at all.
+const FONT_FILES: [&str; 4] = [
+    "fonts/selawik/selawksl.ttf",
+    "fonts/selawik/selawk.ttf",
+    "fonts/selawik/selawksb.ttf",
+    "fonts/selawik/selawkb.ttf",
+];
+
 fn system_modules() -> Vec<(&'static str, &'static str)> {
     let mut modules: Vec<(&str, &str)> = USER_DLLS
         .iter()
@@ -25798,6 +28538,7 @@ fn system_modules() -> Vec<(&'static str, &'static str)> {
         .collect();
     modules.push(("user/roots/public-roots.pem", "Windows/System32/gala/roots"));
     modules.push(("user/roots/microsoft-roots.pem", "Windows/System32/gala/roots"));
+    modules.extend(FONT_FILES.iter().map(|&f| (f, "Windows/Fonts")));
     modules
 }
 
@@ -25891,8 +28632,8 @@ mod shard_tests {
 mod release_tree_tests {
     use super::*;
 
-    /// A release is the system: gala's DLLs in System32 and the root
-    /// store, no test DLL or program.
+    /// A release is the system: gala's DLLs in System32, the root store
+    /// and the fonts, no test DLL or program.
     #[test]
     fn release_modules_are_the_system() {
         let m = system_modules();
@@ -25900,6 +28641,14 @@ mod release_tree_tests {
             assert!(m.contains(&(dll, "Windows/System32")), "{dll}");
         }
         assert!(m.contains(&("user/roots/public-roots.pem", "Windows/System32/gala/roots")));
+        // DirectWrite reads its fonts from the file system (gdi32 embeds its
+        // copies), so a full image ships them: without them a program that
+        // lays its text out with dwrite has no font at all, which is what
+        // Word's error 47 was.
+        for font in ["selawksl.ttf", "selawk.ttf", "selawksb.ttf", "selawkb.ttf"] {
+            let path = format!("fonts/selawik/{font}");
+            assert!(m.iter().any(|&(f, d)| f == path && d == "Windows/Fonts"), "{font}");
+        }
         for (file, _) in &m {
             assert!(!is_test_dll(file) && !file.ends_with(".exe"), "{file}");
             assert!(!USER_PROGRAMS.iter().any(|p| file.starts_with(p)), "{file}");
@@ -26215,7 +28964,7 @@ fn docker_test(args: &[String]) -> Result {
     run_cmd(build.arg(root().join("docker")))?;
     // The container's HOME is /root, so the pinned QEMU is looked for in
     // /root/.cache/gala-qemu (qemu_prefix()): mount a cache there and
-    // build QEMU_VERSION into it first when it is missing, or the image,
+    // build QEMU_BUILD into it first when it is missing, or the image,
     // which carries no QEMU, has none to run. It is the container's own
     // cache, not the host's: QEMU links against the glibc and libslirp
     // of whatever built it, so a build made on a host newer than the
@@ -26252,9 +29001,9 @@ fn docker_test(args: &[String]) -> Result {
         }
         cmd.args([DOCKER_IMAGE, "cargo", "xtask"]);
     };
-    if !qemu_cache.join(QEMU_VERSION).join("bin/qemu-system-x86_64").is_file() {
+    if !qemu_cache.join(QEMU_BUILD).join("bin/qemu-system-x86_64").is_file() {
         eprintln!(
-            "xtask: QEMU {QEMU_VERSION} not in {}: building it in the container",
+            "xtask: QEMU {QEMU_BUILD} not in {}: building it in the container",
             qemu_cache.display()
         );
         let mut build_qemu = Command::new("docker");
@@ -26945,6 +29694,22 @@ mod ps2_pace {
     }
 
     #[test]
+    fn usb_reports_are_what_qemu_sends() {
+        let mut b = 0;
+        assert_eq!(usb_reports("mouse_move 0 0", &mut b), Ok((0, 1)));
+        assert_eq!(usb_reports("mouse_move -120 -75", &mut b), Ok((0, 1)));
+        assert_eq!(usb_reports("mouse_move 116 255", &mut b), Ok((0, 3)));
+        assert_eq!(usb_reports("mouse_move 0 0 1", &mut b), Ok((0, 1 + USB_WHEEL_REPORTS)));
+        assert_eq!(usb_reports("mouse_button 1", &mut b), Ok((0, 1)));
+        assert_eq!(usb_reports("mouse_button 1", &mut b), Ok((0, 0)));
+        assert_eq!(usb_reports("mouse_button 0", &mut b), Ok((0, 1)));
+        assert_eq!(usb_reports("sendkey a", &mut b), Ok((2, 0)));
+        assert_eq!(usb_reports("sendkey shift-a", &mut b), Ok((4, 0)));
+        assert_eq!(usb_reports("sendkey meta_l-left", &mut b), Ok((8, 0)));
+        assert!(usb_reports("screendump x", &mut b).is_err());
+    }
+
+    #[test]
     fn commands_queue_what_qemu_queues() {
         let mut b = 0;
         assert_eq!(ps2_bytes("mouse_move 0 0", 4, &mut b), Ok((0, 4)));
@@ -26999,6 +29764,14 @@ mod health {
         )
     }
 
+    /// The same row with uncommitted changes in the tree it was built
+    /// from.
+    fn dirty(name: &str, ok: bool, secs: f64) -> String {
+        format!(
+            r#"{{"t":1,"commit":"abc","dirty":true,"load":2.5,"scenario":"{name}","ok":{ok},"secs":{secs},"shared":false,"reason":"check 125 got 0x4e"}}"#
+        )
+    }
+
     #[test]
     fn flaky_and_slower_scenarios_are_found() {
         let mut h = Vec::new();
@@ -27019,6 +29792,39 @@ mod health {
         assert!(found[2].starts_with("shared is flaky"));
         // Only this run's scenarios.
         assert!(history_findings(&h.join("\n"), &["steady"]).is_empty());
+    }
+
+    /// A run of a tree with uncommitted changes in it is not evidence
+    /// about the commit it is recorded against: its failures are the red
+    /// half of test-first work, not flakiness. They are still said out
+    /// loud, so a real break is not hidden by the rule.
+    #[test]
+    fn failures_of_a_dirty_tree_are_not_flakiness() {
+        let mut h = Vec::new();
+        for i in 0..10 {
+            h.push(line("worked_on", true, 5.0, false));
+            h.push(line("really_flaky", i != 3, 5.0, false));
+        }
+        // Two red iterations on an uncommitted tree, then the commit.
+        h.push(dirty("worked_on", false, 5.0));
+        h.push(dirty("worked_on", false, 5.0));
+        h.push(line("worked_on", true, 5.0, false));
+        h.push(dirty("really_flaky", false, 5.0));
+        let found = history_findings(&h.join("\n"), &["worked_on", "really_flaky"]);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found[0].starts_with(
+                "worked_on failed 2 of its last 13 runs, every one of them on a tree with \
+                 uncommitted changes: not flakiness"
+            ),
+            "{found:?}"
+        );
+        assert!(found[0].contains("check 125 got 0x4e"), "{found:?}");
+        // The dirty failure neither adds to the count nor to the window.
+        assert!(
+            found[1].starts_with("really_flaky is flaky: failed 1 of its last 10 runs"),
+            "{found:?}"
+        );
     }
 
     /// A watchdog report in the log fails the run, however complete its
@@ -27084,6 +29890,31 @@ mod health {
         assert!(judge_log(&s, Some(QEMU_EXIT_SUCCESS), false, "statedump: end").is_err());
     }
 
+    /// The window pictures read out of a dump are the newest dump's: an
+    /// older line's buffers are gone, and reading its address would give
+    /// a picture of whatever took its place.
+    #[test]
+    fn a_dumps_window_pictures_are_read_from_the_newest_dump_alone() {
+        let log = concat!(
+            "[info ] statedump: begin (NMI)\n",
+            "[info ] statedump: sessions (the console shows session 1; windows asked for: 0):\n",
+            "[info ] statedump: session 1 window 0x1002c pixels: 8x4 at 0xffff800002a40000 (128 bytes)\n",
+            "[info ] statedump: end\n",
+            "[info ] statedump: begin (NMI)\n",
+            "[info ] statedump: session 1 window 0x10044 pixels: 1024x768 at 0xffff800002b00000 (3145728 bytes)\n",
+            "[info ] statedump: session 2 window 0x20010 pixels: none (the window keeps no pixels of its own)\n",
+            "[info ] statedump: end\n",
+        );
+        let shots = window_shots(log);
+        assert_eq!(shots.len(), 1, "only the newest dump's, and only the windows that have one");
+        assert_eq!(shots[0].session, 1);
+        assert_eq!(shots[0].hwnd, 0x10044);
+        assert_eq!(shots[0].address, 0xffff_8000_02b0_0000);
+        assert_eq!((shots[0].w, shots[0].h), (1024, 768));
+        // A log with no dump in it promises no pictures.
+        assert!(window_shots("[info ] boot: hello\n").is_empty());
+    }
+
     /// A twin does its x64 scenario's work on the slower machine
     /// (aarch64 under TCG), so it cannot have less run time than the
     /// scenario that needed more than the default.
@@ -27099,7 +29930,7 @@ mod health {
     }
 
     #[test]
-    fn an_arm64_twin_gets_its_x64_scenario_s_run_time() {
+    fn an_arm64_twin_gets_twice_its_x64_scenario_s_run_time() {
         let twins: Vec<&str> =
             ARM64_TWINS.iter().copied().filter(|t| SLOW_SCENARIOS.contains(t)).collect();
         assert!(twins.contains(&"taskmgr"), "{twins:?}");
@@ -27107,8 +29938,8 @@ mod health {
             let twin = format!("arm_{base}");
             assert_eq!(
                 scenario_timeout(&twin),
-                scenario_timeout(base),
-                "{twin} has less run time than {base}"
+                scenario_timeout(base) * 2,
+                "{twin} has not twice {base}'s run time"
             );
         }
     }

@@ -516,8 +516,16 @@ pub enum ObjectBody {
     Pipe(super::pipe::PipeEnd),
     /// `\Device\Null` (`\??\NUL`, the DOS device NUL).
     NullDevice,
+    /// `\Device\SharedGpuResource` (`\\.\SharedGpuResource`): the
+    /// shared textures a Direct3D runtime hands over (nt::sharedgpu).
+    SharedGpuDevice,
+    /// An open of it, which one shared resource answers through.
+    SharedGpuFile(super::sharedgpu::File),
     /// `\Device\Mup` (`\??\UNC`): UNC paths; WSL's servers (nt::wslfs).
     MupDevice,
+    /// An HTTP request the host carries (GalaHttpOpen's handle;
+    /// nt::hosthttp).
+    HostHttp(super::hosthttp::Exchange),
     /// `\Device\Harddisk0\DR0` (`\??\PhysicalDrive0`): the disk, or
     /// `\Device\Harddisk0\PartitionN`: one of its partitions (nt::disk).
     DiskDevice(super::disk::Range),
@@ -667,7 +675,10 @@ impl KObject {
             ObjectBody::NamedPipeDevice => "Device",
             ObjectBody::Pipe(_) => "File",
             ObjectBody::NullDevice => "Device",
+            ObjectBody::SharedGpuDevice => "Device",
+            ObjectBody::SharedGpuFile(_) => "File",
             ObjectBody::MupDevice => "Device",
+            ObjectBody::HostHttp(_) => "File",
             ObjectBody::Null(_) => "File",
             ObjectBody::DiskDevice(_) => "Device",
             ObjectBody::Disk(_) => "File",
@@ -713,6 +724,7 @@ impl KObject {
             ObjectBody::Null(d) => Some(d),
             ObjectBody::Disk(d) => Some(&d.dispatcher),
             ObjectBody::VolumeFile(d) => Some(d),
+            ObjectBody::SharedGpuFile(f) => Some(&f.dispatcher),
             ObjectBody::ConsoleInput
             | ObjectBody::ConsoleOutput
             | ObjectBody::Directory(_)
@@ -722,7 +734,9 @@ impl KObject {
             | ObjectBody::AfdDevice
             | ObjectBody::NamedPipeDevice
             | ObjectBody::NullDevice
+            | ObjectBody::SharedGpuDevice
             | ObjectBody::MupDevice
+            | ObjectBody::HostHttp(_)
             | ObjectBody::DiskDevice(_)
             | ObjectBody::Key(_)
             | ObjectBody::Job(_)
@@ -754,9 +768,12 @@ impl KObject {
             | ObjectBody::Pipe(_)
             | ObjectBody::NullDevice
             | ObjectBody::MupDevice
+            | ObjectBody::HostHttp(_)
             | ObjectBody::Null(_)
             | ObjectBody::DiskDevice(_)
             | ObjectBody::Disk(_)
+            | ObjectBody::SharedGpuDevice
+            | ObjectBody::SharedGpuFile(_)
             | ObjectBody::VolumeFile(_) => FILE_MAPPING,
             ObjectBody::Process(_) => PROCESS_MAPPING,
             ObjectBody::Key(_) => super::registry::KEY_MAPPING,

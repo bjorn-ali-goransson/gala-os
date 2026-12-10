@@ -7,7 +7,7 @@ use crate::{
     vt,
 };
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 const IID_COLLECTION: Iid =
     guid(0xa84cee02, 0x3eea, 0x4eee, [0xa8, 0x27, 0x87, 0xc1, 0xa0, 0x2a, 0x0f, 0xcc]);
@@ -53,6 +53,7 @@ unsafe extern "system" {
     fn GetFileSizeEx(h: isize, size: *mut i64) -> i32;
     fn ReadFile(h: isize, buf: *mut u8, len: u32, read: *mut u32, ov: *mut c_void) -> i32;
     fn CloseHandle(h: isize) -> i32;
+    fn GetLastError() -> u32;
     fn SwitchToThread() -> i32;
 }
 
@@ -74,15 +75,113 @@ const WEIGHTS: [u32; FONTS] = [350, 400, 600, 700];
 /// The regular face: what a family's best match falls back to.
 const REGULAR: usize = 1;
 
-// ---- Font data --------------------------------------------------------
+// ---- Font files -------------------------------------------------------
 
-/// Per font: 0 not read, 1 being read, 2 read, 3 unreadable.
-static STATE: [AtomicU8; FONTS] = [const { AtomicU8::new(0) }; FONTS];
-static DATA: [AtomicPtr<u8>; FONTS] = [const { AtomicPtr::new(core::ptr::null_mut()) }; FONTS];
-static LEN: [AtomicUsize; FONTS] = [const { AtomicUsize::new(0) }; FONTS];
+/// The longest path a font file is kept under, its NUL included.
+const PATH_MAX: usize = 280;
 
-/// `%SystemRoot%\Fonts\<file>` of font `i`, NUL-terminated; its length.
-fn path(i: usize, out: &mut [u16; 280]) -> usize {
+/// How many files a program may reference by path. A Word startup
+/// references 484 of them, one per font its own install put in the
+/// font directory (ARCHITECTURE "DirectWrite"); past this the table is
+/// full and says so with a row of its own, rather than growing with
+/// every call a program makes.
+const REFERENCED_FILES: usize = 1024;
+
+/// What a file holds, as `Analyze` reports it: not looked at yet, a
+/// TrueType font, an OpenType/TrueType collection (`ttcf`), a file with
+/// no font gala can read in it, or a file with nothing in it at all.
+const KIND_UNREAD: u8 = 0;
+const KIND_TRUETYPE: u8 = 1;
+const KIND_COLLECTION: u8 = 2;
+const KIND_NOT_A_FONT: u8 = 3;
+const KIND_EMPTY: u8 = 4;
+
+/// The Win32 errors an open fails with when the file is not there;
+/// Windows answers DWRITE_E_FILENOTFOUND for each of them and
+/// DWRITE_E_FILEACCESS for every other error, a directory's included
+/// (measured, `dwrite_test` step 12).
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PATH_NOT_FOUND: u32 = 3;
+
+/// A slot's bookkeeping: whether its data is read (0 not read, 1 being
+/// read, 2 read, 3 unreadable) and where it is, what the file holds and
+/// with how many faces, and the tag the file begins with -- which is
+/// the detail of the row for a file that is no font, so a run says what
+/// kind of file a program handed DirectWrite instead.
+struct Cells {
+    state: AtomicU8,
+    data: AtomicPtr<u8>,
+    len: AtomicUsize,
+    kind: AtomicU8,
+    faces: AtomicU32,
+    tag: AtomicU32,
+}
+
+impl Cells {
+    const fn new() -> Self {
+        Cells {
+            state: AtomicU8::new(0),
+            data: AtomicPtr::new(core::ptr::null_mut()),
+            len: AtomicUsize::new(0),
+            kind: AtomicU8::new(KIND_UNREAD),
+            faces: AtomicU32::new(0),
+            tag: AtomicU32::new(0),
+        }
+    }
+}
+
+/// Gala's own four fonts: slots 0..FONTS, whose objects are static.
+static OWN: [Cells; FONTS] = [const { Cells::new() }; FONTS];
+
+/// A file a program referenced by path: the three objects that stand for
+/// it (each one's `index` is this slot, as every object of a font's is),
+/// its reference key, its bookkeeping and the path itself. One block per
+/// path, never freed -- as nothing gala's DirectWrite hands out is.
+#[repr(C)]
+struct Referenced {
+    file: Indexed,
+    face: Indexed,
+    stream: Indexed,
+    key: u32,
+    cells: Cells,
+    path_len: usize,
+    path: [u16; PATH_MAX],
+}
+
+static REFERENCED: [AtomicPtr<Referenced>; REFERENCED_FILES] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; REFERENCED_FILES];
+/// How many slots of `REFERENCED` are taken, and the lock a reference
+/// takes one under (`file_by_path` is the only writer).
+static TAKEN: AtomicUsize = AtomicUsize::new(0);
+static TAKING: AtomicBool = AtomicBool::new(false);
+
+/// Slot `i`'s referenced file, if it is one (`i >= FONTS`).
+fn referenced(i: usize) -> Option<&'static Referenced> {
+    let p = REFERENCED.get(i.checked_sub(FONTS)?)?.load(Ordering::Acquire);
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: a block this module allocated, wrote whole and never frees.
+    Some(unsafe { &*p })
+}
+
+/// Slot `i`'s bookkeeping.
+fn cells(i: usize) -> Option<&'static Cells> {
+    match OWN.get(i) {
+        Some(c) => Some(c),
+        None => Some(&referenced(i)?.cells),
+    }
+}
+
+/// Slot `i`'s path, NUL-terminated; its length in characters. Gala's own
+/// fonts are `%SystemRoot%\Fonts\<file>`; a referenced file keeps the
+/// path it was referenced with.
+fn path(i: usize, out: &mut [u16; PATH_MAX]) -> usize {
+    if i >= FONTS {
+        let Some(r) = referenced(i) else { return 0 };
+        out[..=r.path_len].copy_from_slice(&r.path[..=r.path_len]);
+        return r.path_len;
+    }
     // SAFETY: our buffer.
     let mut n = unsafe { GetWindowsDirectoryW(out.as_mut_ptr(), 200) } as usize;
     if n == 0 || n >= 200 {
@@ -100,17 +199,25 @@ fn path(i: usize, out: &mut [u16; 280]) -> usize {
     n
 }
 
-/// Reads font `i`'s file whole into the process heap.
-fn read(i: usize) -> Option<(*mut u8, usize)> {
-    let mut p = [0u16; 280];
-    path(i, &mut p);
+/// Opens `path` for reading, or the Win32 error that says why not.
+fn open_path(path: *const u16) -> Result<isize, u32> {
     const GENERIC_READ: u32 = 0x8000_0000;
-    // SAFETY: a NUL-terminated path; plain calls on our handle and buffer.
+    // SAFETY: a NUL-terminated path; plain calls.
     unsafe {
-        let h = CreateFileW(p.as_ptr(), GENERIC_READ, 1, core::ptr::null(), 3, 0x80, 0);
-        if h == -1 {
-            return None;
-        }
+        let h = CreateFileW(path, GENERIC_READ, 1, core::ptr::null(), 3, 0x80, 0);
+        if h == -1 { Err(GetLastError()) } else { Ok(h) }
+    }
+}
+
+/// Reads slot `i`'s file whole into the process heap.
+fn read(i: usize) -> Option<(*mut u8, usize)> {
+    let mut p = [0u16; PATH_MAX];
+    if path(i, &mut p) == 0 {
+        return None;
+    }
+    let h = open_path(p.as_ptr()).ok()?;
+    // SAFETY: plain calls on our handle and buffer.
+    unsafe {
         let mut size = 0i64;
         let ok = GetFileSizeEx(h, &mut size) != 0 && (1..64 << 20).contains(&size);
         let buf =
@@ -130,26 +237,37 @@ fn read(i: usize) -> Option<(*mut u8, usize)> {
     }
 }
 
-/// Font `i`'s file contents (read on first use).
+/// Slot `i`'s file contents (read on first use).
 pub fn data(i: usize) -> Option<&'static [u8]> {
+    let c = cells(i)?;
     loop {
-        match STATE[i].load(Ordering::Acquire) {
+        match c.state.load(Ordering::Acquire) {
             2 => {
-                let (p, n) = (DATA[i].load(Ordering::Acquire), LEN[i].load(Ordering::Acquire));
+                let (p, n) = (c.data.load(Ordering::Acquire), c.len.load(Ordering::Acquire));
                 // SAFETY: a heap block of `n` bytes, never freed or written.
                 return Some(unsafe { core::slice::from_raw_parts(p, n) });
             }
             3 => return None,
-            0 if STATE[i].compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() => {
+            0 if c.state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() => {
                 match read(i) {
                     Some((p, n)) => {
-                        DATA[i].store(p, Ordering::Release);
-                        LEN[i].store(n, Ordering::Release);
-                        STATE[i].store(2, Ordering::Release);
+                        c.data.store(p, Ordering::Release);
+                        c.len.store(n, Ordering::Release);
+                        c.state.store(2, Ordering::Release);
                     }
                     None => {
-                        missing(b"dwrite.dll!font file (Windows\\Fonts\\selawk*.ttf)", i as u64);
-                        STATE[i].store(3, Ordering::Release);
+                        if i < FONTS {
+                            missing(
+                                b"dwrite.dll!font file (Windows\\Fonts\\selawk*.ttf)",
+                                i as u64,
+                            );
+                        } else {
+                            // The path was opened when it was referenced,
+                            // so this is the file changing under the
+                            // program: `events=file` names it.
+                            missing(b"dwrite.dll!font file could not be read", 0);
+                        }
+                        c.state.store(3, Ordering::Release);
                     }
                 }
             }
@@ -163,6 +281,278 @@ pub fn data(i: usize) -> Option<&'static [u8]> {
 
 pub(crate) fn face(i: usize) -> Option<ttf_parser::Face<'static>> {
     ttf_parser::Face::parse(data(i)?, 0).ok()
+}
+
+/// What a file holds, by its first 12 bytes and its length: a TrueType
+/// font (sfnt version 1.0, or `true`), an OpenType/TrueType collection
+/// (`ttcf`, whose header counts its faces), a file with nothing in it,
+/// or no font at all -- with the number of faces and the tag it begins
+/// with. Measured on Windows: a file's contents decide what it is and
+/// its name decides nothing (a font under any name is taken, a file
+/// that is no font is taken as a reference and refused as a face), and
+/// a file too short to hold the table directory it declares is no font
+/// either.
+fn sniff(header: &[u8], size: i64) -> (u8, u32, u32) {
+    if size == 0 {
+        return (KIND_EMPTY, 0, 0);
+    }
+    let mut first = [0u8; 4];
+    for (k, b) in header.iter().take(4).enumerate() {
+        first[k] = *b;
+    }
+    let tag = u32::from_be_bytes(first);
+    if header.len() < 12 {
+        return (KIND_NOT_A_FONT, 0, tag);
+    }
+    let be16 = |at: usize| u32::from(u16::from_be_bytes([header[at], header[at + 1]]));
+    let be32 = |at: usize| {
+        u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
+    };
+    match tag {
+        // DWRITE_FONT_FILE_TYPE_TRUETYPE: a table directory of
+        // `numTables` 16-byte records must fit in the file.
+        0x0001_0000 | 0x7472_7565 => {
+            let need = 12 + 16 * i64::from(be16(4));
+            if need <= size { (KIND_TRUETYPE, 1, tag) } else { (KIND_NOT_A_FONT, 0, tag) }
+        }
+        // DWRITE_FONT_FILE_TYPE_OPENTYPE_COLLECTION: `numFonts` offsets.
+        0x7474_6366 => {
+            let faces = be32(8);
+            let need = 12 + 4 * i64::from(faces);
+            if faces >= 1 && need <= size {
+                (KIND_COLLECTION, faces, tag)
+            } else {
+                (KIND_NOT_A_FONT, 0, tag)
+            }
+        }
+        _ => (KIND_NOT_A_FONT, 0, tag),
+    }
+}
+
+/// What slot `i`'s file holds, how many faces it has and the tag it
+/// begins with. Gala's own fonts are TrueType with one face; a
+/// referenced file was looked at when it was referenced.
+fn kind_of(i: usize) -> (u8, u32, u32) {
+    if i < FONTS {
+        return (KIND_TRUETYPE, 1, 0x0001_0000);
+    }
+    match cells(i) {
+        Some(c) => (
+            c.kind.load(Ordering::Acquire),
+            c.faces.load(Ordering::Acquire),
+            c.tag.load(Ordering::Acquire),
+        ),
+        None => (KIND_NOT_A_FONT, 0, 0),
+    }
+}
+
+/// `path`'s length in characters, up to `PATH_MAX`.
+fn path_length(p: *const u16) -> usize {
+    let mut n = 0;
+    // SAFETY: the caller's NUL-terminated path.
+    while n < PATH_MAX && unsafe { *p.add(n) } != 0 {
+        n += 1;
+    }
+    n
+}
+
+/// Whether `p` (of `n` characters) and `other` are the same path, as
+/// Windows compares them (case-insensitively, ASCII).
+fn same_path(other: &[u16], p: *const u16, n: usize) -> bool {
+    if other.len() != n {
+        return false;
+    }
+    // SAFETY: the caller's path of `n` characters.
+    other.iter().enumerate().all(|(k, &c)| lower(c) == lower(unsafe { *p.add(k) }))
+}
+
+/// The font file object for `path`, which may be any file the machine
+/// has: `CreateFontFileReference` opens the path and takes whatever is
+/// there, and the file's contents decide what it is later, at `Analyze`
+/// and `CreateFontFace` (measured on Windows, `dwrite_test` step 12).
+/// A path one of gala's own fonts is at gives that font's static file;
+/// any other takes a slot of its own, keyed by the path, whose file is
+/// opened now -- so the run's `file` events name every font file a
+/// program asked for -- and read when a face wants its glyphs.
+pub fn file_by_path(p: *const u16) -> Result<*const c_void, HResult> {
+    let n = path_length(p);
+    if n == 0 || n >= PATH_MAX {
+        // An empty path is DWRITE_E_FILENOTFOUND on Windows (its open
+        // fails with ERROR_PATH_NOT_FOUND), and one longer than any
+        // path gala keeps cannot be opened here at all.
+        missing(b"dwrite.dll!CreateFontFileReference(path length)", n as u64);
+        return Err(crate::DWRITE_E_FILENOTFOUND);
+    }
+    let h = match open_path(p) {
+        Ok(h) => h,
+        Err(e) => {
+            // The row counts them by Win32 error; `events=file` names
+            // the paths, one event per open this call made.
+            return Err(if e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND {
+                missing(b"dwrite.dll!CreateFontFileReference(no such file)", u64::from(e));
+                crate::DWRITE_E_FILENOTFOUND
+            } else {
+                missing(b"dwrite.dll!CreateFontFileReference(file not opened)", u64::from(e));
+                crate::DWRITE_E_FILEACCESS
+            });
+        }
+    };
+    let mut header = [0u8; 12];
+    let mut size = 0i64;
+    let mut done = 0u32;
+    // SAFETY: plain calls on our handle and buffer.
+    let looked = unsafe {
+        let sized = GetFileSizeEx(h, &mut size) != 0;
+        let read = ReadFile(h, header.as_mut_ptr(), 12, &mut done, core::ptr::null_mut()) != 0;
+        CloseHandle(h);
+        sized && read
+    };
+    if !looked {
+        // A handle that is open and gives no bytes is not a file whose
+        // contents can decide anything: a directory on Windows never
+        // opens at all (DWRITE_E_FILEACCESS), which is the answer here.
+        missing(b"dwrite.dll!CreateFontFileReference(file not read)", 0);
+        return Err(crate::DWRITE_E_FILEACCESS);
+    }
+    for i in 0..FONTS {
+        let mut own = [0u16; PATH_MAX];
+        let len = path(i, &mut own);
+        if same_path(&own[..len], p, n) {
+            return Ok(file_obj(i));
+        }
+    }
+    let (kind, faces, tag) = sniff(&header[..done as usize], size);
+    slot_for_path(p, n, kind, faces, tag)
+}
+
+/// The slot of the file at `path` (`n` characters), taking a new one
+/// with that file's kind if no slot has that path yet.
+fn slot_for_path(
+    p: *const u16,
+    n: usize,
+    kind: u8,
+    faces: u32,
+    tag: u32,
+) -> Result<*const c_void, HResult> {
+    // SAFETY (the two): a plain call while another thread holds the lock.
+    while TAKING.compare_exchange_weak(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        unsafe { SwitchToThread() };
+    }
+    let found = (0..TAKEN.load(Ordering::Acquire)).find_map(|k| {
+        let r = referenced(FONTS + k)?;
+        same_path(&r.path[..r.path_len], p, n).then_some(FONTS + k)
+    });
+    let taken = match found {
+        Some(i) => Ok(i),
+        None => take_slot(p, n, kind, faces, tag),
+    };
+    TAKING.store(false, Ordering::Release);
+    taken.map(file_obj)
+}
+
+/// Takes the next free slot for the file at `path`, or says why not.
+/// Called with `TAKING` held.
+fn take_slot(p: *const u16, n: usize, kind: u8, faces: u32, tag: u32) -> Result<usize, HResult> {
+    let k = TAKEN.load(Ordering::Acquire);
+    if k >= REFERENCED_FILES {
+        missing(
+            b"dwrite.dll!CreateFontFileReference(font file table full)",
+            REFERENCED_FILES as u64,
+        );
+        return Err(crate::E_OUTOFMEMORY);
+    }
+    let slot = FONTS + k;
+    let mut kept = [0u16; PATH_MAX];
+    // SAFETY: the caller's path of `n` characters, with room for its NUL.
+    for (i, c) in kept.iter_mut().take(n).enumerate() {
+        *c = unsafe { *p.add(i) };
+    }
+    // SAFETY: a block of exactly one `Referenced`, written whole below.
+    let block = unsafe { HeapAlloc(GetProcessHeap(), 0, core::mem::size_of::<Referenced>()) }
+        .cast::<Referenced>();
+    if block.is_null() {
+        missing(b"dwrite.dll!CreateFontFileReference(out of memory)", 0);
+        return Err(crate::E_OUTOFMEMORY);
+    }
+    let cells = Cells::new();
+    cells.kind.store(kind, Ordering::Relaxed);
+    cells.faces.store(faces, Ordering::Relaxed);
+    cells.tag.store(tag, Ordering::Relaxed);
+    // SAFETY: a fresh block of that type's size and alignment (the heap's
+    // is 16), written before anything can reach it.
+    unsafe {
+        block.write(Referenced {
+            file: Indexed { vtbl: vt(&FILE_VTBL), index: slot },
+            face: Indexed { vtbl: vt(&FACE_VTBL), index: slot },
+            stream: Indexed { vtbl: vt(&STREAM_VTBL), index: slot },
+            key: slot as u32,
+            cells,
+            path_len: n,
+            path: kept,
+        });
+    }
+    REFERENCED[k].store(block, Ordering::Release);
+    TAKEN.store(k + 1, Ordering::Release);
+    Ok(slot)
+}
+
+/// Slot `i`'s font file object.
+fn file_obj(i: usize) -> *const c_void {
+    match FILE_OBJS.get(i) {
+        Some(o) => (o as *const Indexed).cast(),
+        None => match referenced(i) {
+            Some(r) => (&raw const r.file).cast(),
+            None => core::ptr::null(),
+        },
+    }
+}
+
+/// Slot `i`'s font face object.
+fn face_obj(i: usize) -> *const c_void {
+    match FACE_OBJS.get(i) {
+        Some(o) => (o as *const Indexed).cast(),
+        None => match referenced(i) {
+            Some(r) => (&raw const r.face).cast(),
+            None => core::ptr::null(),
+        },
+    }
+}
+
+/// Slot `i`'s file stream object.
+fn stream_obj(i: usize) -> *const c_void {
+    match STREAM_OBJS.get(i) {
+        Some(o) => (o as *const Indexed).cast(),
+        None => match referenced(i) {
+            Some(r) => (&raw const r.stream).cast(),
+            None => core::ptr::null(),
+        },
+    }
+}
+
+/// Slot `i`'s reference key (a UINT32: the slot).
+fn key_obj(i: usize) -> *const c_void {
+    match KEYS.get(i) {
+        Some(k) => (k as *const u32).cast(),
+        None => match referenced(i) {
+            Some(r) => (&raw const r.key).cast(),
+            None => core::ptr::null(),
+        },
+    }
+}
+
+/// The slot a font file object of ours stands for.
+fn slot_of_file(file: *const c_void) -> Option<usize> {
+    if let Some(i) =
+        FILE_OBJS.iter().position(|f| core::ptr::eq((f as *const Indexed).cast(), file))
+    {
+        return Some(i);
+    }
+    (0..TAKEN.load(Ordering::Acquire))
+        .find(|&k| {
+            referenced(FONTS + k)
+                .is_some_and(|r| core::ptr::eq((&raw const r.file).cast::<c_void>(), file))
+        })
+        .map(|k| FONTS + k)
 }
 
 // ---- Static objects ---------------------------------------------------
@@ -260,30 +650,6 @@ static PS_NAMES: [Strings; FONTS] = strings!(PS_NAME_TEXT, PS_NAME_LEN);
 pub fn collection() -> Option<*const c_void> {
     data(REGULAR)?;
     Some((&raw const COLLECTION).cast())
-}
-
-/// The font file object for `path` if it names one of gala's font files
-/// (by file name).
-pub fn file_by_path(path: *const u16) -> Option<*const c_void> {
-    let mut n = 0;
-    let mut start = 0;
-    // SAFETY: the caller's NUL-terminated path.
-    unsafe {
-        while *path.add(n) != 0 {
-            if *path.add(n) == u16::from(b'\\') || *path.add(n) == u16::from(b'/') {
-                start = n + 1;
-            }
-            n += 1;
-        }
-    }
-    // SAFETY: as above, characters start..n.
-    let name = unsafe { core::slice::from_raw_parts(path.add(start), n - start) };
-    let i = FILE_NAMES.iter().position(|f| {
-        f.len() == name.len()
-            && f.bytes().zip(name).all(|(a, &b)| u16::from(a.to_ascii_lowercase()) == lower(b))
-    })?;
-    data(i)?;
-    Some((&raw const FILE_OBJS[i]).cast())
 }
 
 fn lower(c: u16) -> u16 {
@@ -403,7 +769,9 @@ pub fn custom_collection(
                 others += 1;
                 continue;
             }
-            if face_for_file(file).is_some() {
+            // One of the system's own fonts: a file referenced by path
+            // is a font of its own and no family of this collection.
+            if slot_of_file(file).is_some_and(|i| i < FONTS) {
                 ours += 1;
             } else {
                 others += 1;
@@ -422,10 +790,72 @@ pub fn font_of_face(face: *const c_void) -> Option<usize> {
     FACE_OBJS.iter().position(|f| core::ptr::eq((f as *const Indexed).cast(), face))
 }
 
-/// The face of a font file object of ours.
-pub fn face_for_file(file: *const c_void) -> Option<*const c_void> {
-    let i = FILE_OBJS.iter().position(|f| core::ptr::eq((f as *const Indexed).cast(), file))?;
-    Some((&raw const FACE_OBJS[i]).cast())
+/// The font index of a font object of ours.
+pub fn index_of_font(font: *const c_void) -> Option<usize> {
+    FONT_OBJS.iter().position(|f| core::ptr::eq((f as *const Indexed).cast(), font))
+}
+
+/// What one of gala's fonts is as a GDI logical font: its weight,
+/// whether it is italic (no face of Selawik's is) and the name GDI
+/// knows it by, which is the family's name -- a LOGFONT names a family
+/// and says the rest in its own fields.
+pub fn as_logfont(i: usize) -> (u32, bool, &'static [u16]) {
+    (WEIGHTS[i], false, &FAMILY_NAME)
+}
+
+/// Font `i`'s face object, which is a static and needs no reference.
+pub(crate) fn face_object(i: usize) -> *const c_void {
+    match FACE_OBJS.get(i) {
+        Some(f) => (f as *const Indexed).cast(),
+        None => core::ptr::null(),
+    }
+}
+
+/// The face of a font file object of ours, as `CreateFontFace` asks for
+/// it. Measured on Windows (`dwrite_test` step 12): the file's own face
+/// type gives the face, and so do CFF (0) and UNKNOWN (6); the other
+/// sfnt face type is DWRITE_E_FILEFORMAT, TYPE1, VECTOR, BITMAP and
+/// anything past the enumeration are E_INVALIDARG and RAW_CFF is
+/// DWRITE_E_UNSUPPORTEDOPERATION; a face index past the faces the file
+/// holds is E_INVALIDARG. A file with no font gala can read in it is
+/// DWRITE_E_FILEFORMAT, with the tag it begins with in the row.
+pub fn face_for_file(
+    file: *const c_void,
+    face_type: u32,
+    index: u32,
+) -> Result<*const c_void, HResult> {
+    let Some(i) = slot_of_file(file) else { return Err(E_INVALIDARG) };
+    let (kind, faces, tag) = kind_of(i);
+    let own = match kind {
+        KIND_TRUETYPE => 1,
+        KIND_COLLECTION => 2,
+        _ => {
+            missing(b"dwrite.dll!CreateFontFace(no font in the file)", u64::from(tag));
+            return Err(crate::DWRITE_E_FILEFORMAT);
+        }
+    };
+    match face_type {
+        t if t == own || t == 0 || t == 6 => {}
+        1 | 2 => return Err(crate::DWRITE_E_FILEFORMAT),
+        7 => return Err(crate::DWRITE_E_UNSUPPORTEDOPERATION),
+        _ => return Err(E_INVALIDARG),
+    }
+    if index >= faces {
+        return Err(E_INVALIDARG);
+    }
+    if index > 0 {
+        // Every object of a file is that file's one face, so a second
+        // face of a collection has nothing to be.
+        missing(b"dwrite.dll!CreateFontFace(a face past the file's first)", u64::from(index));
+        return Err(crate::DWRITE_E_UNSUPPORTEDOPERATION);
+    }
+    if face(i).is_none() {
+        // The tag said a font and the file does not parse as one: a
+        // truncated or damaged file, which Windows refuses here too.
+        missing(b"dwrite.dll!CreateFontFace(the font did not parse)", u64::from(tag));
+        return Err(crate::DWRITE_E_FILEFORMAT);
+    }
+    Ok(face_obj(i))
 }
 
 // ---- IDWriteFontCollection ------------------------------------------------
@@ -445,7 +875,7 @@ extern "system" fn collection_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, &[IID_COLLECTION], riid, out)
+    query(this, b"dwrite.dll!IDWriteFontCollection::QueryInterface", &[IID_COLLECTION], riid, out)
 }
 
 extern "system" fn collection_family_count(_this: *const c_void) -> u32 {
@@ -542,7 +972,13 @@ extern "system" fn family_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, &[IID_FAMILY, IID_FONT_LIST], riid, out)
+    query(
+        this,
+        b"dwrite.dll!IDWriteFontFamily::QueryInterface",
+        &[IID_FAMILY, IID_FONT_LIST],
+        riid,
+        out,
+    )
 }
 
 extern "system" fn family_collection(_this: *const c_void, out: *mut *const c_void) -> HResult {
@@ -573,7 +1009,7 @@ extern "system" fn family_names(_this: *const c_void, out: *mut *const c_void) -
 }
 
 /// The font nearest weight `weight` (all are upright and of normal width).
-fn nearest(weight: u32) -> usize {
+pub(crate) fn nearest(weight: u32) -> usize {
     (0..FONTS).min_by_key(|&i| WEIGHTS[i].abs_diff(weight)).unwrap_or(REGULAR)
 }
 
@@ -625,7 +1061,7 @@ extern "system" fn font_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, &[IID_FONT], riid, out)
+    query(this, b"dwrite.dll!IDWriteFont::QueryInterface", &[IID_FONT], riid, out)
 }
 
 extern "system" fn font_family(_this: *const c_void, out: *mut *const c_void) -> HResult {
@@ -722,23 +1158,34 @@ extern "system" fn font_create_face(this: *const c_void, out: *mut *const c_void
     give(out, (&raw const FACE_OBJS[i]).cast())
 }
 
+/// The four numbers a line of text is built from, in design units: the
+/// em, the Windows ascent and descent (OS/2, the face's own ascender and
+/// descender where it has no OS/2 table) and the line gap (hhea). Taking
+/// the parsed face rather than an index so that a caller which already
+/// has one does not parse it twice; `layout` measures with these.
+pub(crate) fn design(f: &ttf_parser::Face<'_>) -> (i32, i32, i32, i32) {
+    let (ascent, descent) = match f.tables().os2 {
+        Some(os2) => (os2.windows_ascender(), os2.windows_descender().unsigned_abs() as i16),
+        None => (f.ascender(), f.descender().abs()),
+    };
+    (i32::from(f.units_per_em()), i32::from(ascent), i32::from(descent), i32::from(f.line_gap()))
+}
+
 /// DWRITE_FONT_METRICS of font `i` (design units): the Windows ascent and
 /// descent (OS/2), the line gap (hhea), cap and x heights, underline
 /// (post) and strikethrough (OS/2).
 fn metrics(i: usize) -> [u8; 20] {
     let mut m = [0u8; 20];
     let Some(f) = face(i) else { return m };
-    let (ascent, descent) = match f.tables().os2 {
-        Some(os2) => (os2.windows_ascender(), os2.windows_descender().unsigned_abs() as i16),
-        None => (f.ascender(), f.descender().abs()),
-    };
+    let (upem, ascent, descent, line_gap) = design(&f);
+    let (ascent, descent) = (ascent as i16, descent as i16);
     let under = f.underline_metrics();
     let strike = f.strikeout_metrics();
     let fields: [i16; 10] = [
-        f.units_per_em() as i16,
+        upem as i16,
         ascent,
         descent,
-        f.line_gap(),
+        line_gap as i16,
         f.capital_height().unwrap_or(ascent),
         f.x_height().unwrap_or(ascent / 2),
         under.map_or(-(ascent / 10), |u| u.position),
@@ -773,7 +1220,7 @@ extern "system" fn strings_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, &[IID_STRINGS], riid, out)
+    query(this, b"dwrite.dll!IDWriteLocalizedStrings::QueryInterface", &[IID_STRINGS], riid, out)
 }
 
 extern "system" fn strings_count(_this: *const c_void) -> u32 {
@@ -909,13 +1356,17 @@ extern "system" fn face_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, &[IID_FACE], riid, out)
+    query(this, b"dwrite.dll!IDWriteFontFace::QueryInterface", &[IID_FACE], riid, out)
 }
 
-/// DWRITE_FONT_FACE_TYPE_TRUETYPE.
-extern "system" fn face_type(_this: *const c_void) -> u32 {
+/// The face type of the file this face is of: TrueType, or
+/// DWRITE_FONT_FACE_TYPE_OPENTYPE_COLLECTION for a collection.
+extern "system" fn face_type(this: *const c_void) -> u32 {
     reached!(b"IDWriteFontFace::GetType");
-    1
+    match kind_of(index_of(this)).0 {
+        KIND_COLLECTION => 2,
+        _ => 1,
+    }
 }
 
 extern "system" fn face_files(
@@ -933,7 +1384,7 @@ extern "system" fn face_files(
             if *count < 1 {
                 return E_INVALIDARG;
             }
-            *files = (&raw const FILE_OBJS[index_of(this)]).cast();
+            *files = file_obj(index_of(this));
         }
         *count = 1;
     }
@@ -1140,7 +1591,7 @@ extern "system" fn file_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, &[IID_FILE], riid, out)
+    query(this, b"dwrite.dll!IDWriteFontFile::QueryInterface", &[IID_FILE], riid, out)
 }
 
 extern "system" fn file_reference_key(
@@ -1154,7 +1605,7 @@ extern "system" fn file_reference_key(
     }
     // SAFETY: the caller's outputs.
     unsafe {
-        *key = (&raw const KEYS[index_of(this)]).cast();
+        *key = key_obj(index_of(this));
         *size = 4;
     }
     S_OK
@@ -1165,10 +1616,20 @@ extern "system" fn file_loader(_this: *const c_void, out: *mut *const c_void) ->
     give(out, (&raw const LOADER).cast())
 }
 
-/// Analyze: a supported TrueType file (DWRITE_FONT_FILE_TYPE_TRUETYPE, 2)
-/// with one TrueType face.
+/// Analyze: what the file holds, which its contents decide and its name
+/// does not -- a TrueType font (DWRITE_FONT_FILE_TYPE_TRUETYPE, one
+/// TrueType face), an OpenType/TrueType collection (its header's face
+/// count), or no font gala can read: then S_OK all the same, with
+/// isSupportedFontFile FALSE, the unknown file and face types and no
+/// faces, as Windows answers for a file that is no font. An empty file
+/// is HRESULT_FROM_WIN32(ERROR_FILE_INVALID), Windows' answer too. All
+/// measured (`dwrite_test` step 12).
+///
+/// The unsupported answer is written before the branch: Windows writes
+/// it even for the call it fails, and a refusal that leaves the
+/// caller's outputs untouched tells it nothing at all.
 extern "system" fn file_analyze(
-    _this: *const c_void,
+    this: *const c_void,
     supported: *mut i32,
     file_type: *mut u32,
     face_type: *mut u32,
@@ -1178,14 +1639,38 @@ extern "system" fn file_analyze(
     if supported.is_null() || file_type.is_null() || faces.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: the caller's outputs (the face type is optional).
+    let (kind, count, tag) = kind_of(index_of(this));
+    // SAFETY (both blocks): the caller's outputs (the face type is
+    // optional, as Analyze documents it).
+    unsafe {
+        *supported = 0;
+        *file_type = 0;
+        if !face_type.is_null() {
+            *face_type = 6;
+        }
+        *faces = 0;
+    }
+    let (file_kind, face_kind) = match kind {
+        KIND_TRUETYPE => (2, 1),
+        KIND_COLLECTION => (3, 2),
+        KIND_EMPTY => {
+            missing(b"dwrite.dll!IDWriteFontFile::Analyze(nothing in the file)", 0);
+            return crate::E_FILE_INVALID;
+        }
+        _ => {
+            // The tag says what the program handed DirectWrite instead
+            // (`OTTO`, a CFF font gala does not read yet, among them).
+            missing(b"dwrite.dll!IDWriteFontFile::Analyze(no font in the file)", u64::from(tag));
+            return S_OK;
+        }
+    };
     unsafe {
         *supported = 1;
-        *file_type = 2;
+        *file_type = file_kind;
         if !face_type.is_null() {
-            *face_type = 1;
+            *face_type = face_kind;
         }
-        *faces = 1;
+        *faces = count.max(1);
     }
     S_OK
 }
@@ -1205,17 +1690,24 @@ extern "system" fn loader_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, &[IID_FILE_LOADER, IID_LOCAL_LOADER], riid, out)
+    query(
+        this,
+        b"dwrite.dll!IDWriteFontFileLoader::QueryInterface",
+        &[IID_FILE_LOADER, IID_LOCAL_LOADER],
+        riid,
+        out,
+    )
 }
 
-/// The font a reference key names (our keys are a UINT32 index).
+/// The slot a reference key names (our keys are a UINT32 slot: one of
+/// gala's own fonts, or a file referenced by path).
 fn key_index(key: *const c_void, size: u32) -> Option<usize> {
     if key.is_null() || size != 4 {
         return None;
     }
     // SAFETY: a 4-byte key.
     let i = unsafe { key.cast::<u32>().read_unaligned() } as usize;
-    (i < FONTS).then_some(i)
+    (i < FONTS || referenced(i).is_some()).then_some(i)
 }
 
 extern "system" fn loader_create_stream(
@@ -1229,7 +1721,7 @@ extern "system" fn loader_create_stream(
     if data(i).is_none() {
         return crate::DWRITE_E_FILENOTFOUND;
     }
-    give(out, (&raw const STREAM_OBJS[i]).cast())
+    give(out, stream_obj(i))
 }
 
 extern "system" fn loader_path_length(
@@ -1243,7 +1735,7 @@ extern "system" fn loader_path_length(
     if len.is_null() {
         return E_INVALIDARG;
     }
-    let mut p = [0u16; 280];
+    let mut p = [0u16; PATH_MAX];
     // SAFETY: the caller's output.
     unsafe { *len = path(i, &mut p) as u32 };
     S_OK
@@ -1258,7 +1750,7 @@ extern "system" fn loader_path(
 ) -> HResult {
     reached!(b"IDWriteLocalFontFileLoader::GetFilePathFromKey");
     let Some(i) = key_index(key, size) else { return E_INVALIDARG };
-    let mut p = [0u16; 280];
+    let mut p = [0u16; PATH_MAX];
     let n = path(i, &mut p);
     copy_string(&p[..n], buf, len)
 }
@@ -1293,7 +1785,7 @@ extern "system" fn stream_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, &[IID_STREAM], riid, out)
+    query(this, b"dwrite.dll!IDWriteFontFileStream::QueryInterface", &[IID_STREAM], riid, out)
 }
 
 /// ReadFileFragment: a pointer into the file's data (it stays valid: the

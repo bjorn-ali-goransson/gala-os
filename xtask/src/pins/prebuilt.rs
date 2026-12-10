@@ -360,13 +360,25 @@ pub const PREBUILT: &[Prebuilt] = &[
     // Linux personality's milestone 2 target (ROADMAP LX); it runs only
     // inside gala.
     // aarch64's: Alpine's static busybox (musl, static PIE; busybox.net
-    // has no aarch64 build), from the release's pinned package (an apk:
-    // gzipped tar streams), for the WSL distribution of the aarch64
-    // images (make_wsl_rootfs).
+    // has no aarch64 build), for the WSL distribution of the aarch64
+    // images (make_wsl_rootfs). An apk: gzipped tar streams.
+    //
+    // STOPGAP, and the revision is the whole of it: Alpine's main
+    // repository serves only the package revision current for the
+    // release and deletes the one before it, so r31 became a 404 and
+    // every branch's boot shards failed at the fetch at once -- not a
+    // scenario failing, the download never completing. The comment here
+    // called it "the release's pinned package", which it is not: a
+    // release's packages keep being rebuilt under it. Alpine has no
+    // archive host to pin against either (`archive.alpinelinux.org`
+    // does not resolve), which is why the glibc pin below can name
+    // Ubuntu's pool and this one cannot. So this will rot again at the
+    // next rebuild, and the replacement is a source that does not move
+    // -- a build of our own, or a mirror we keep (ROADMAP LX).
     Prebuilt {
         name: "busybox-linux-aarch64",
-        url: "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/busybox-static-1.37.0-r31.apk",
-        checksum: "965777e06b94bf11981d5f4ecdfcd577879f4b0dda544294d1dd3f72b217bc75",
+        url: "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/busybox-static-1.37.0-r32.apk",
+        checksum: "677be92640c267bb276d96701dbda9c771fcfea7a08a8b7b43d3b2c67e520834",
         members: &["bin/busybox.static"],
         excludes: &[],
     },
@@ -535,17 +547,25 @@ pub const PREBUILT: &[Prebuilt] = &[
         ],
         excludes: &[],
     },
-    // DXVK 3.1.1 for x64 (github.com/doitsujin/dxvk, zlib/libpng;
+    // DXVK 3.2 for x64 (github.com/doitsujin/dxvk, zlib/libpng;
     // THIRD_PARTY.md): Direct3D over Vulkan. It ships beside the program
     // that uses it, never in System32, so that System32's dxgi stays
     // gala's -- the Vulkan loader calls that one (GPU G2, `d3d11_test`).
     // d3d9, d3d8 and d3d10core are in the release too and follow with
     // the programs that want them.
+    //
+    // Not 3.1.1: on a Vulkan driver without VK_KHR_external_memory_win32
+    // -- lavapipe, the driver gala runs it on -- 3.1.1 dies with an
+    // access violation inside d3d11.dll when a program asks for a
+    // shared texture, where 3.2 creates the texture and answers
+    // E_INVALIDARG for its shared handle. Both measured on Windows 11
+    // with these binaries over the pinned lavapipe; the crash is what
+    // `office_word` stopped on (ROADMAP G2).
     Prebuilt {
         name: "dxvk",
-        url: "https://github.com/doitsujin/dxvk/releases/download/v3.1.1/dxvk-3.1.1.tar.gz",
-        checksum: "40565b4a724aadc4433fa4e010b4b23916d9b1f1baeee64e17186db94f54e608",
-        members: &["dxvk-3.1.1/x64/d3d11.dll", "dxvk-3.1.1/x64/dxgi.dll"],
+        url: "https://github.com/doitsujin/dxvk/releases/download/v3.2/dxvk-3.2.tar.gz",
+        checksum: "17449ed21602377971289eb2984750699825ac1bac3bbfa2426b2bba0f355692",
+        members: &["dxvk-3.2/x64/d3d11.dll", "dxvk-3.2/x64/dxgi.dll"],
         excludes: &[],
     },
 ];

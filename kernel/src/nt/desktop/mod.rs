@@ -3463,6 +3463,19 @@ pub fn set_local_presenter(name: &str) -> bool {
     present::set_local(name)
 }
 
+/// `presenter_size=WxH`: the size of the Test frame `presenter=test`
+/// makes, so of the console session's desktop. Logs what it took or why
+/// not; one place for both platforms that read it (metal and the web).
+pub fn set_local_presenter_size(text: &str) {
+    match present::set_local_size(text) {
+        Some((w, h)) => crate::info!("desktop: a test frame is {w}x{h} (presenter_size=)"),
+        None => crate::warn!(
+            "desktop: presenter_size={text} is not WxH with sides 1 to {}; ignored",
+            present::MAX_SIDE
+        ),
+    }
+}
+
 /// Why nothing can show this machine's desktops, if so: the server
 /// profile (it never draws), or no screen and no `presenter=` (BIOS boots,
 /// gala-um). Then every session's desktop is bare: the window state alone,
@@ -3493,17 +3506,19 @@ fn local_presenter() -> Result<Presenter, NtStatus> {
         None | Some(Kind::Console) => Presenter::Console,
         Some(Kind::None) => Presenter::None,
         Some(Kind::Test) => {
-            let (w, h) = DEFAULT_SIZE;
+            let (w, h) = present::local_size().unwrap_or(DEFAULT_SIZE);
             Presenter::Test(Frame::new(w, h).ok_or(NtStatus::NO_MEMORY)?)
         }
     })
 }
 
 /// Logs a Test frame's place (xtask's screen checks read it there with
-/// QEMU's `memsave`).
+/// QEMU's `memsave`) and tells the platform (the browser's page shows the
+/// console session's).
 fn note_frame(session: u32, presenter: &Presenter) {
     if let Presenter::Test(f) = presenter {
         let (w, h) = f.size();
+        platform::frame_placed(session, f.address(), w, h, f.flush_counter());
         crate::info!(
             "presenter: test frame for session {session}: {w}x{h} at {:#x} ({} bytes, 0x00RRGGBB rows)",
             f.address(),

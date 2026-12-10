@@ -130,6 +130,10 @@ const IS_FROM_EXCLUSIVE_TRUST_STORE: u32 = 0x2000;
 const REVOCATION_CHECK_END_CERT: u32 = 0x1000_0000;
 const REVOCATION_CHECK_CHAIN: u32 = 0x2000_0000;
 const REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT: u32 = 0x4000_0000;
+/// CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY (the SDK's
+/// ..._CACHE_ONLY_URL_RETRIEVAL): decide from the stores and what is
+/// cached, fetch nothing.
+const REVOCATION_CHECK_CACHE_ONLY: u32 = 0x8000_0000;
 
 /// The most elements a chain has (deeper ones are partial).
 const MAX_ELEMENTS: usize = 8;
@@ -231,6 +235,10 @@ struct Engine {
     world: *mut c_void,
     /// The roots are hExclusiveRoot.
     exclusive: bool,
+    /// dwUrlRetrievalTimeout, in milliseconds: what one CRL distribution
+    /// point is given when CERT_CHAIN_PARA names no timeout of its own (0:
+    /// `fetch::DEFAULT_TIMEOUT`).
+    timeout: u32,
 }
 
 /// The default engine (HCCE_CURRENT_USER, HCCE_LOCAL_MACHINE).
@@ -244,7 +252,12 @@ fn new_collection() -> *mut c_void {
 
 /// An engine trusting `root` (a reference it keeps), finding issuers also
 /// in CA, MY and `additional`.
-fn new_engine(root: *mut c_void, additional: &[*mut c_void], exclusive: bool) -> *mut Engine {
+fn new_engine(
+    root: *mut c_void,
+    additional: &[*mut c_void],
+    exclusive: bool,
+    timeout: u32,
+) -> *mut Engine {
     let world = new_collection();
     if root.is_null() || world.is_null() {
         CertCloseStore(root, 0);
@@ -274,7 +287,14 @@ fn new_engine(root: *mut c_void, additional: &[*mut c_void], exclusive: bool) ->
     }
     // SAFETY: a fresh block of the engine's size.
     unsafe {
-        p.write(Engine { magic: ENGINE_MAGIC, refs: AtomicU32::new(1), root, world, exclusive })
+        p.write(Engine {
+            magic: ENGINE_MAGIC,
+            refs: AtomicU32::new(1),
+            root,
+            world,
+            exclusive,
+            timeout,
+        })
     };
     p
 }
@@ -299,7 +319,7 @@ fn engine<'a>(h: *mut c_void) -> Option<&'a Engine> {
     if (h as usize) <= 2 {
         let mut e = DEFAULT.load(Ordering::Acquire);
         if e.is_null() {
-            let made = new_engine(CertOpenSystemStoreA(0, c"ROOT".as_ptr().cast()), &[], false);
+            let made = new_engine(CertOpenSystemStoreA(0, c"ROOT".as_ptr().cast()), &[], false, 0);
             if made.is_null() {
                 return None;
             }
@@ -360,6 +380,11 @@ pub extern "system" fn CertCreateCertificateChainEngine(
     ];
     let count = get!(config, EngineConfig, additional_count);
     let stores = get!(config, EngineConfig, additional);
+    let url_retrieval_timeout = if has!(size, EngineConfig, url_retrieval_timeout) {
+        get!(config, EngineConfig, url_retrieval_timeout)
+    } else {
+        0
+    };
     let (exclusive_root, people, exclusive_flags): (*mut c_void, *mut c_void, u32) = (
         if has!(size, EngineConfig, exclusive_root) {
             get!(config, EngineConfig, exclusive_root)
@@ -398,7 +423,7 @@ pub extern "system" fn CertCreateCertificateChainEngine(
     } else {
         (CertOpenSystemStoreA(0, c"ROOT".as_ptr().cast()), false)
     };
-    let e = new_engine(root, &additional[..n], exclusive);
+    let e = new_engine(root, &additional[..n], exclusive, url_retrieval_timeout);
     if e.is_null() {
         // SAFETY: plain call.
         unsafe { SetLastError(ERROR_NOT_ENOUGH_MEMORY) };
@@ -837,7 +862,8 @@ pub extern "system" fn CertGetCertificateChain(
         b.status[0].error |= IS_NOT_VALID_FOR_USAGE;
     }
     // Revocation, where it was asked for (never for a self-signed root):
-    // offline, from the CRLs in hAdditionalStore and the engine's stores
+    // from the CRLs in hAdditionalStore and the engine's stores, then the
+    // ones already fetched, then the certificate's distribution points
     // (crl.rs), at the current time (pTime does not apply to revocation).
     let checked = if flags & REVOCATION_CHECK_END_CERT != 0 {
         1
@@ -849,12 +875,31 @@ pub extern "system" fn CertGetCertificateChain(
         0
     };
     let current = if checked > 0 { crl::now() } else { 0 };
+    // What a distribution point is given: CERT_CHAIN_PARA's timeout where
+    // the caller's cbSize covers it and it is not 0, else the engine's.
+    let asked = if has!(size_of_caller(para), ChainPara, url_retrieval_timeout) {
+        get!(para, ChainPara, url_retrieval_timeout)
+    } else {
+        0
+    };
+    let fetch = crl::Fetch {
+        allowed: flags & REVOCATION_CHECK_CACHE_ONLY == 0,
+        timeout: if asked != 0 { asked } else { e.timeout },
+    };
+    // dwRevocationFreshnessTime: the largest age of the revocation
+    // information any element rested on (Windows fills it on the chain and
+    // on the simple chain: measured).
+    let mut fresh: Option<u32> = None;
     for i in 0..checked.min(b.n) {
         if i == b.n - 1 && self_signed(b.certs[i]).is_some() {
             continue;
         }
         let issuer = if i + 1 < b.n { b.certs[i + 1] } else { core::ptr::null() };
-        let status = crl::check(b.certs[i], issuer, &[additional, e.world], current);
+        let status = crl::check(b.certs[i], issuer, &[additional, e.world], current, fetch);
+        if let crl::Status::Good(t) | crl::Status::Revoked(_, t) = status {
+            let age = crl::freshness(current, t);
+            fresh = Some(fresh.map_or(age, |had| had.max(age)));
+        }
         b.status[i].error |= match status {
             crl::Status::Good(_) => 0,
             crl::Status::Revoked(..) => IS_REVOKED,
@@ -895,11 +940,15 @@ pub extern "system" fn CertGetCertificateChain(
         blk.simple.status = status;
         blk.simple.count = b.n as u32;
         blk.simple.elements = blk.element_ptrs.as_ptr();
+        blk.simple.has_freshness = i32::from(fresh.is_some());
+        blk.simple.freshness = fresh.unwrap_or(0);
         blk.chain_ptr = &raw const blk.simple;
         blk.context.size = core::mem::size_of::<ChainContext>() as u32;
         blk.context.status = status;
         blk.context.count = 1;
         blk.context.chains = &raw const blk.chain_ptr;
+        blk.context.has_freshness = i32::from(fresh.is_some());
+        blk.context.freshness = fresh.unwrap_or(0);
     }
     // SAFETY: the block's context.
     let context = unsafe { &raw const (*p).context };
@@ -1039,13 +1088,23 @@ fn base(b: &ChainBlock, flags: u32, ssl: Option<u32>) -> Verdict {
             };
             flags & bit != 0
         };
-        let unknown = (0..n)
-            .find(|&i| b.elements[i].status.error & REVOCATION_STATUS_UNKNOWN != 0 && !ignored(i));
-        if let Some(i) = unknown {
-            let offline = b.elements[i].status.error & IS_OFFLINE_REVOCATION != 0;
-            let code =
-                if offline { CRYPT_E_REVOCATION_OFFLINE } else { CRYPT_E_NO_REVOCATION_CHECK };
-            return (code, 0, i as i32);
+        // An element whose revocation could not be reached outranks one
+        // that had nothing to check it by, whichever is lower in the
+        // chain: a chain whose leaf names no distribution point and whose
+        // CA's CRL is out of reach is reported CRYPT_E_REVOCATION_OFFLINE
+        // at the CA, not CRYPT_E_NO_REVOCATION_CHECK at the leaf
+        // (measured).
+        let worth = |i: usize, bit: u32| {
+            b.elements[i].status.error & (REVOCATION_STATUS_UNKNOWN | bit)
+                == REVOCATION_STATUS_UNKNOWN | bit
+                && !ignored(i)
+        };
+        let offline = (0..n).find(|&i| worth(i, IS_OFFLINE_REVOCATION));
+        if let Some(i) = offline {
+            return (CRYPT_E_REVOCATION_OFFLINE, 0, i as i32);
+        }
+        if let Some(i) = (0..n).find(|&i| worth(i, 0)) {
+            return (CRYPT_E_NO_REVOCATION_CHECK, 0, i as i32);
         }
     }
     if error & INVALID_BASIC_CONSTRAINTS != 0 && flags & IGNORE_INVALID_BASIC_CONSTRAINTS == 0 {

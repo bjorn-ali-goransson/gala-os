@@ -1,0 +1,413 @@
+# gala in WebAssembly
+
+The kernel's NT layer and its desktop, built for WebAssembly and run in
+Node or a browser tab (ROADMAP WA). The design is ARCHITECTURE "The web
+platform"; this document is the working reference: the commands, the
+files, the JavaScript side and what a failure leaves behind.
+
+Status: milestones 1 and 3 done, 2 and 4 under way, 5 done on its
+branch (live on gala-os.com/try/ once merged and published). The desktop
+boots, is drawn on a canvas and takes the page's pointer, keys and wheel;
+programs run, their hot x86-64 code translated to WebAssembly and the
+rest in the interpreter (ARCHITECTURE "The translator to WebAssembly",
+"The x86-64 interpreter"), their files from the page's bundle: hello.exe and
+95 of gala-um's test programs pass as wasm scenarios
+(`wasm_<program>`); GUI programs show their windows on the canvas
+(`wasm_gui_test`: gui_test_headless's screen check) and start from the
+desktop (`wasm_launch`: the start menu's tiles, Win+E: gui_test, File
+Explorer, Task Manager); the website publishes the page ("The published
+page").
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `cargo xtask wasm` | builds the module: `target/wasm/wasm32-unknown-unknown/wasm/gala_wasm.wasm` |
+| `cargo xtask wasm-test [filter]` | builds it and runs `wasm::WASM_SCENARIOS` in Node (`cargo xtask test` runs it too, `--no-wasm` leaves it out); without a filter, the translator's own tests first (`cargo test -p x64wasm --release`, in Node), then `wasm/js/memory-check.mjs` ("Threads") |
+| `cargo xtask wasm-test --x64wasm=<off\|on\|diff> [filter]` | the same with the translator in that mode (`x64wasm=` added to each command line that names none) |
+| `cargo xtask wasm-serve [--port N]` | builds it and serves the page on `http://127.0.0.1:8080/` (cross-origin isolated) |
+| `cargo xtask wasm-serve --run=<program>.exe[,...]` | the same with those programs in the page's bundle (`/bundle.bin`, always served: the start menu's programs); the URL it prints runs them (`run=` in `?cmdline=`) |
+| `cargo xtask wasm-serve --check` | the same in Playwright's Chromium: the desktop drawn, the start menu from the Windows key, closed by a click, its File Explorer tile starting explorer.exe from the bundle and its window painted, and `run=hello.exe` (or `--run=`) ending with status 0; prints the live time, the window's time, the copy cost, Workers and memory |
+| `cargo xtask wasm-page <dir>` | the page bundle the website publishes ("The published page"): the module, the start menu's programs (`bundle.bin`), the loader (`PAGE_LOADER`: `gala.mjs`, `worker.mjs`, `x64wasm.mjs`, `page.mjs`) and `manifest.json` (commit, build date, each file's size and SHA-256) |
+| `node wasm/js/node-run.mjs --bundle=<file> <module> "run=<program>.exe"` | one program in Node (wasm-test's bundles are `target/wasm/<scenario>.bundle.bin`); exits with the program's status (its low byte, 1 when that is 0 and the status is not) |
+
+Needs Node 22 or later (`XTASK_NODE` names another binary) and, for
+`--check`, Playwright where Node's `require` finds it (a global install,
+`NODE_PATH`). The page's command line is `?cmdline=` (default
+`presenter=test`); `wallpaper=`, `presenter=` and the kernel's other
+options apply as at a kernel's boot where the platform has them;
+`x64wasm=off|on|diff` is the web's own (the translator; `on` by
+default), and so is `x64wasm_order=plain|atomic` (translated code's
+memory accesses: the page adds `plain` on a host it knows is x86-64,
+`atomic` elsewhere, and logs `web: page: the host is ...`; ARCHITECTURE
+"The translator to WebAssembly", memory ordering).
+
+The build is xtask's alone (`wasm::build`): `cargo build -p gala_wasm
+--target wasm32-unknown-unknown --profile wasm
+-Zbuild-std=std,panic_abort`, in `target/wasm`, with the code
+generation and link flags of `wasm::wasm_rustflags` (atomics, an
+imported shared memory of at most 1 GiB, the stack pointer and the
+thread-local storage's symbols exported, the function table exported
+and growable for the translator's modules). `-Zbuild-std` takes
+`RUSTC_BOOTSTRAP=1` on the pinned stable toolchain, set there and
+nowhere else: a named stopgap (ROADMAP "Known issues and stopgaps").
+The toolchain file lists the `wasm32-unknown-unknown` target and the
+`rust-src` component it needs. A clean build takes about a minute and
+`target/wasm` about 470 MB.
+
+## Files
+
+- `kernel/src/web/`: the platform (`--features web`, wasm32 only):
+  `mod.rs` (`Web`, `nt::platform`'s traits, the boot), `threads.rs`,
+  `memory.rs`, `block.rs` (the web block), `js.rs` (the imports),
+  `entry.rs` (user mode through the interpreter), `jit.rs` (the
+  translator's dispatcher, its caches and diff mode), `bundle.rs` (the
+  page's files, `run=`), `line.rs` (the console's line discipline).
+- `kernel/src/arch/wasm/`: the architecture without a processor: what
+  needs one panics naming it (`wasm: <what> has no WebAssembly
+  counterpart`).
+- `wasm/src/lib.rs`: the module's exports (`gala_boot`,
+  `gala_thread_start`, `gala_boot_tls`, `gala_memory_end`) and its global allocator.
+- `wasm/js/gala.mjs`: the page's side, for Node and the browser: the
+  shared memory, a Worker per kernel thread, the web block (frame,
+  input ring, control requests), DOM key codes to scan codes.
+- `wasm/js/worker.mjs`: one kernel thread: the instance, its stack and
+  storage, the imports.
+- `wasm/js/x64wasm.mjs`: the translator's Worker side: a module's
+  bytes compiled and instantiated on the shared memory, its `run` put
+  in the kernel's function table (`gala_jit_bind`), dropped modules'
+  slots freed (`gala_jit_drop`).
+- `kernel/x64wasm/`: the translator (x86-64 region to a WebAssembly
+  module), safe and `no_std`; its tests run modules in Node.
+- `kernel/src/web/http.rs` and `wasm/js/http.mjs`: HTTP carried by
+  the host ("HTTP"); `wasm/js/test-server.mjs` the test's HTTP server.
+- `wasm/js/node-run.mjs`: wasm-test's driver (Node).
+- `wasm/js/memory-check.mjs`: the shared memory as newly made Workers
+  see it while another grows it, joined and not (wasm-test runs it;
+  "Threads").
+- `wasm/js/page.mjs`: what a page that shows the desktop does
+  (`mount`: the kernel started, the frame copied to the canvas, the
+  canvas's input brought to the kernel, `window.gala`; `fetchBytes`
+  with progress; `missingFeatures`), shared by wasm-serve's page and
+  the published one.
+- `wasm/js/index.html`: wasm-serve's page; `browser-check.mjs` its
+  check, whose checks of the desktop are `desktop-check.mjs`'s (shared
+  with the website's check of the published page).
+
+## The published page
+
+"gala in your browser", gala-os.com/try/ (and /ar/try/): the website's
+page (`web/try/index.html`, `web/src/Try.tsx` its markup, `web/src/try.ts`
+its script) around this directory's loader. How the two pipelines hand
+it over (WORKFLOW "The website"):
+
+1. `cargo xtask wasm-page <dir>` writes the page bundle: `gala_wasm.wasm`
+   (2.8 MiB), `bundle.bin` (the start menu's programs, PAGE_PROGRAMS,
+   4.2 MiB; nothing run at boot), `gala.mjs`, `worker.mjs`, `page.mjs`,
+   and `manifest.json`: format 1, the commit, whether the tree had
+   changes (`dirty`), the build's date, the boot's command line, the
+   programs, and each file's size and SHA-256.
+2. images.yml's `page` job builds it nightly from main's latest green
+   commit (none when the published one is that commit's already) and
+   uploads it to the R2 bucket's `web/latest/`
+   (https://updates.gala-os.com/web/latest/), manifest.json last, then
+   reads the public copy back as the website does.
+3. The website's build (`web/fetch-page.mjs`, in `npm run build`) takes
+   it from there (`GALA_PAGE_URL`), or from a local directory
+   (`GALA_PAGE_DIR`), checks every file against the manifest and puts
+   it in `dist/try/`; the manifest gives the page its download size and
+   commit. website.yml's nightly schedule rebuilds the site when the
+   published bundle's commit is not the live page's.
+
+The page downloads nothing large until Start is pressed. Start, on a
+page that is not cross-origin isolated, registers `coi-sw.js` (scope:
+the page's own directory) and reloads once; the service worker gives
+the page's same-origin responses `Cross-Origin-Opener-Policy:
+same-origin`, `Cross-Origin-Embedder-Policy: require-corp` and
+`Cross-Origin-Resource-Policy: same-origin`, and leaves cross-origin
+requests alone (the analytics tag is loaded with CORS, which
+require-corp accepts). Back isolated, the page starts on its own,
+downloads the module and the programs with progress (`fetchBytes`), and
+calls `mount`. Where it cannot run, it says which piece is missing
+(`missingFeatures`: SharedArrayBuffer, Atomics.wait, Workers, a shared
+memory, isolation; no service workers; a page still not isolated after
+the reload) instead of failing silently. The page is the whole window:
+before Start, one button in its middle and a line of text; then gala's
+desktop fills the window at the window's size (`presenter_size=WxH` on
+the kernel's command line, no smaller than 1024x640: a smaller window
+gets the same shape, scaled down), keeping the frame's shape if the
+window changes later (the desktop is not resized while it runs; a
+kernel that does not take `presenter_size=` draws 1280x800, and the
+canvas takes that shape). Keys reach the kernel only while the canvas
+has the focus (its outline says so); a bar that waits above the top
+edge, coming down under the pointer or the keyboard's focus, sends the
+Windows key, which browsers and systems tend to keep, and holds the
+kernel's log behind a toggle (the state dump writes to it).
+
+Checks: `npm run check-try` in `web/` (website.yml runs it) serves the
+built `dist/` without COOP/COEP, as Pages does, and in Playwright's
+Chromium presses Start, sees the page come back isolated under its
+service worker, the desktop go live and File Explorer start from its
+tile (`desktop-check.mjs`, wasm-serve --check's checks), the analytics
+tag load, the home page stay outside the worker, and the Arabic page
+isolated by its own copy and live.
+
+## HTTP
+
+WinHTTP's and WinINet's requests are the page's `fetch` (ARCHITECTURE
+"HTTP carried by the host" has the kernel's side). A thread's
+`gala_http(op, x, data, len, p, n)` posts the op to the page's main
+thread (`{t: 'http'}`), where `HttpHost` (http.mjs) answers in the
+exchange's two words at `x` (state, result) and notifies: start (the
+request "METHOD URL\nname: value\n...\n\nbody"; the result is the
+head's length, or a failure: -1 REFUSED, -3 INSECURE, -4 ABORTED),
+head (the head, "status reason\nname: value..." copied to `p`), read
+(the body's next bytes, at most `n`; 0 at its end), close (abort; no
+answer). The fetch follows redirects, sends no credentials and skips
+the cache. Under COEP require-corp a response without CORS headers is
+no answer to the page, and the browser does not say whether it was
+CORS or no answer at all: both are REFUSED.
+
+The person can act on a refusal: `mount`'s `onHttpFailure({method,
+url, failure})` is told each, and `httpProxy` / `setHttpProxy(prefix)`
+put a prefix (a CORS proxy) before every URL from then on. The
+published page shows a notice naming the URL and the reason, with a
+field for the proxy (kept for the tab's session, never in the URL); a
+plain http request from the https page is never made (INSECURE: the
+program needs the https address).
+
+Test: `wasm_hosthttp` runs `hosthttp_test` (GET, 404, POST with a
+header both ways, a redirect, HEAD, a refused port, WinINet's
+InternetOpenUrlW) against `test-server.mjs` on a free port
+(`{http_port}` in the command line); Node's fetch has no CORS, so the
+refusal is a closed port.
+
+## Threads
+
+Every kernel thread is a Worker running the module on the one shared
+memory. The kernel makes a thread (`web::threads::spawn`: its id, a 1
+MiB stack, its thread-local storage) and calls `gala_spawn`, which
+hands it to the page's **pool**: Workers that have instantiated the
+module and wait for a thread (`poolTake` in gala.mjs, on a
+SharedArrayBuffer of their own, `POOL`). An idle pool Worker takes it at
+once (`gala_spawn` returns 1); when none is idle the Worker that asks
+posts to the page's main thread, which makes a new Worker (returns 2; a
+Worker's own Workers would end with it). Either sets `__stack_pointer`
+to the stack's top, calls `__wasm_init_tls` with the storage, then
+`gala_thread_start(id)`.
+
+Every Worker joins the shared memory right after it instantiated the
+module, before it runs or waits for a thread (`joinMemory` in gala.mjs:
+`memory.grow(0)`). An instance bounds-checks bulk memory operations
+(`memory.copy`, `memory.fill`, `memory.init`: every `memcpy`,
+`__wasm_init_tls`) against the memory's size as its own Worker has seen
+it, which follows other Workers' grows through the engine; Node 22's V8
+leaves a newly made Worker deaf to them for up to about 100 ms after it
+instantiated. A Worker made while the kernel's heap grows the memory
+(the boot, while the page makes its pool; a thread started while
+others allocate) would otherwise trap with `memory access out of
+bounds` on memory the heap handed out meanwhile: a thread's storage in
+`__wasm_init_tls`, its stack in the first `memcpy` onto it. A grow of
+its own, of nothing, brings its view to the memory's size and ends the
+deafness; a settled Worker sees each grow before it can be handed what
+the grow made room for. `wasm/js/memory-check.mjs` (wasm-test, before
+the scenarios) makes Workers while another grows the memory: of those
+that join none misses a grow, of those that do not, typically a few of
+each 32 do. Invariant: a Worker runs no thread before it joined. The page keeps `poolSize` (4; `new Gala({
+poolSize })`, at most 16) Workers idle or on their way: it makes one
+for each taken, and a Worker whose thread ended goes back to the pool
+while fewer than `poolSize` are idle (the module keeps no per-thread
+state beyond the stack pointer and storage set at each start), else it
+closes. A new Worker takes tens of milliseconds (it is made, then
+instantiates the module); a pool Worker a millisecond or two. The boot
+Worker runs on the module's stack and the static block `gala_boot_tls`
+gives; after the boot it answers the page's control requests.
+
+A thread that ends calls `gala_thread_exit`, which throws out of the
+module; its Worker tells the page and goes back to the pool or closes. A thread that traps
+(a panic aborts: `unreachable`) is logged as `web: thread N (name)
+trapped: <message>`, after the panic hook's `web: thread N (name)
+panicked at ...`; node-run.mjs then exits with status 2, the page
+shows it in its status line.
+
+The page's main thread never waits (`Atomics.wait` is not allowed
+there): it polls or uses `Atomics.waitAsync`. Every wait of the kernel
+is on a Worker.
+
+## The imports
+
+Module `gala` (kernel/src/web/js.rs has each one's contract):
+`gala_log`, `gala_out`, `gala_now_ns`, `gala_unix_ms`, `gala_random`,
+`gala_cpus`, `gala_cmdline`, `gala_tls_size`, `gala_tls_align`,
+`gala_spawn`, `gala_thread_exit`, `gala_wait`, `gala_notify`,
+`gala_web_block`, `gala_bundle_size`, `gala_bundle_read` (the boot
+Worker's bundle), `gala_run_done` (the page's `onDone`),
+`gala_jit_bind` (a module's bytes to its slot in this Worker's table,
+compiled on first use; 0 and a log line when the Worker refuses it),
+`gala_jit_drop` (ids of dropped modules, their slots freed),
+`gala_http` (an op of an HTTP exchange, posted to the page's main
+thread: "HTTP"); and
+`env.memory`, the shared memory. Bytes read from
+the shared memory are copied before `TextDecoder` or
+`crypto.getRandomValues` see them (neither takes a shared buffer).
+
+## The bundle
+
+The files programs need, which a kernel gets as boot modules: a `u32`
+count, then per file three fields of a `u32` length and its bytes: the
+directory on C: (`Windows/System32`; empty for C:\), the name, the
+contents (little-endian). xtask's `wasm::bundle` makes it for a
+scenario's `run=` from `um_modules`, the resolution gala-um's runs use
+(a program's DLLs, its data files). The page's bundle (`wasm-serve`,
+and the scenarios of `PAGE_SCENARIOS`) also carries the start menu's
+programs, `PAGE_PROGRAMS`, where its tiles look for them: cmd.exe and
+conhost.exe (Command Prompt), gui_test.exe in C:\gala (Hello window),
+taskmgr.exe (Task Manager) and explorer.exe (File Explorer), with the
+DLLs their import tables name, closed over the DLLs' own
+(`program_dlls`), and those a program loads at run time, listed beside
+it: 17 files, about 4.2 MiB (xtask prints it; the kernel logs `web:
+bundle: N of M files added (K KiB)`). The module itself is 2.8 MiB. The page gives it to the boot
+Worker (`new Gala({ bundle })`); the kernel copies it out with
+`gala_bundle_read` in 16 MiB pieces, adds its files to C: and logs `web:
+bundle: N of M files added (K KiB)`. A program the start menu asks for (a
+tile, Win+E, Ctrl+Shift+Esc) is started from it as on the kernel
+(`action::start_from_menu`: `desktop: start menu starts ...`). `run=`
+runs the programs from C:\ on a "run" thread, logging `run: <program> finished with status
+...` and the interpreter's `x64emu: ...` line for each, and calls
+`gala_run_done` with the last status.
+
+## The web block
+
+`kernel/src/web/block.rs` `Block`, whose word offsets are gala.mjs's
+`BLOCK` and must match (its `VERSION` too; the page refuses another):
+
+| Word | Field |
+|---|---|
+| 0, 1 | magic `GALA` (0x414c4147), version |
+| 2-4 | the console session's Test frame: pixels' address (0: none), width, height |
+| 5 | the address of the frame's flush count (a u64; it moves when pixels changed) |
+| 6, 7 | the session it shows; a generation bumped when the frame is placed or goes |
+| 8, 9 | a control request (1 state dump, 2 end-of-run report), requests answered |
+| 10, 11 | input written, input read |
+| 12, 13 | the ring's size (256), input the desktop refused |
+| 16... | the ring: 4 words an entry (kind, a, b, c) |
+
+Input kinds: 1 pointer (x, y, buttons: 1 left, 2 right, 4 middle), 2
+key (set 1 scan code, unused, bit 0 extended, bit 1 released), 3 wheel
+(notches, positive away from the user). The page writes entry
+`written % 256`, then bumps `written` and notifies; the "web input"
+thread reads up to it, brings each event to the console session's
+desktop through `desktop::inject` and bumps `read`.
+
+## Observability
+
+- The kernel's log: Node's standard error (wasm-test keeps it as
+  `target/wasm/<scenario>.log`), the page's console and its log pane.
+  Programs' console output goes with it (in Node each Worker writes both
+  synchronously, waiting out a full pipe), a program's line kept whole
+  by the line discipline (`web/line.rs`).
+  The platform's lines start with `web:`; the page's own with `web:
+  page:` (Node's version, the memory at start, Workers made at the end).
+- Each thread's start latency (from `spawn` to `start`): `web: thread
+  N (name) started T ms after it was made, on a new Worker` when over
+  10 ms (info: a new Worker is slow by nature, the boot's threads before
+  the pool is ready), a warn line when a pool Worker was that slow; the
+  totals by kind (`web: thread starts: on the pool's Workers G given, S
+  started, mean M ms, longest L ms (thread N name), K over 10 ms; on new
+  Workers ...`) at `run=`'s end, in the end-of-run report and in the
+  state dump (`statedump: web: ...`). The page's `end` line counts its
+  Workers: made, threads started on the pool's, idle, back to it.
+- **node-run's replies and its log are two pipes** (standard output and
+  standard error), so a reply can reach a reader before the lines
+  written ahead of it. A reply that promises lines in the log (`dump`,
+  `end`) follows `web: page: command N answered; the log is whole up to
+  here (<reply>)`, written after the kernel's lines for it, and wasm-test
+  reads the log up to that line before it checks anything
+  (`NodeRun::ask_logged`); a `run=` scenario's log is complete when
+  standard error ends, which is the process's end (`NodeRun::finished`).
+- A GUI program's `window: <image> is input idle T ms after its start`
+  marks its first paint done; wasm-test's screen steps note when their
+  line came and when their pixels matched (`xtask: step N: ... S s
+  after the start`), which is the time to a window. Measured on 4
+  processors (Node; Chromium about the same), translated (`x64wasm=off`
+  in brackets): the console host's first paint 2.1 s (8.8 s), File
+  Explorer 1.9 s (12 s; in Chromium 11.5 s interpreted from the tile's
+  click), Task Manager's client area about
+  22 s interpreted (its frame at once; it repaints every second and
+  never goes idle).
+- `web: booted in N ms; T threads` and `gala: boot ok` end the boot;
+  `web: end of run: ...` (threads made, frames free, input read and
+  refused) ends a run, after the ledger and the clock's statistics.
+- A failed wasm-test asks the kernel for its state dump (into the log),
+  and keeps the log and the frames it compared in `target/failed/`.
+- The page's state-dump button asks for the same.
+- A thread that traps logs `web: thread N (name) trapped: ...` with the
+  WebAssembly stack, then `web: thread N trapped on Worker W: ...`
+  (`before it started on` for a trap in `__wasm_init_tls`): its stack
+  pointer and stack's top, its storage's address and size, the shared
+  memory's size as that Worker sees it and as the kernel's heap grew it
+  (`web::memory::grown_to`, the export `gala_memory_end`). A view
+  smaller than the heap's is a Worker that missed a grow (`joinMemory`).
+- A Worker that instantiated the module behind the heap's growth logs
+  `web: Worker W (name) instantiated the module behind the heap: ...;
+  joined, ...` (its view before and after `joinMemory`: the engine's
+  gap, closed). A thread whose Worker sees less than its stack, its
+  storage or the heap reach when it starts logs `web: thread N (name)
+  starts on Worker W behind the memory ...` before it runs (none is
+  expected). Both come from worker.mjs, not the kernel: a Worker behind
+  the heap traps in the kernel's own formatting (a `memcpy` onto its
+  stack).
+- A program's run ends with `process <name> (pid N) exited with status
+  ...`, `run: <name> finished with status ...`, `x64emu: <name> (pid
+  N): ...` (instructions interpreted; an unimplemented instruction: a
+  warn line with its bytes, `module+offset` and the branches it came
+  by, and a ledger row) and `x64wasm: <name> (pid N): ...`
+  (instructions translated and interpreted, modules, compiles and
+  their time, exits, modules dropped: ARCHITECTURE "The translator to
+  WebAssembly"; processes still running at the end of a run report
+  theirs in the end-of-run report, `(pid N, running)`), then `web: page: run= ended with status ...; S s since
+  the start; exit status C` (node-run.mjs).
+
+## Pitfalls
+
+- **A field of a moving value is not an address**: the page reads the
+  kernel's memory by address, so whatever it reads must stay where it
+  was published (the Test frame's flush count is boxed for that).
+  wasm-test fails a run whose flush count did not move with the
+  pixels.
+- **32-bit `usize`**: code that packs into a `usize` or shifts it by 32
+  breaks on wasm32 (`ThreadId` keeps 24 bits of slot there); a constant
+  wider than 32 bits fails to build, which is how the rest shows.
+- **Standard error is a non-blocking pipe** under wasm-test:
+  `fs.writeSync` can fail with EAGAIN when the pipe is full, which in a
+  Worker would trap the kernel thread; worker.mjs waits a millisecond
+  and writes the rest.
+- **A Worker's messages and another's race**: program output posted to
+  the main thread can arrive after the run's end; in Node it is written
+  by the Worker itself.
+- **The kernel's own tests take the HHDM as the identity**: a host test
+  that needs frames maps them at a fixed address
+  (`mm::init_identity_for_tests`) rather than moving the HHDM under
+  the other tests.
+- **The published page runs the published bundle, not the checkout's
+  loader**: a change to `wasm/js/` reaches gala-os.com only when images.yml
+  publishes a commit with it and the website is rebuilt. A change to
+  `page.mjs`'s `mount` (its options, what it returns) must keep the
+  published page's `web/src/try.ts` working with the bundle live at the
+  time, or land with a change to try.ts once the new bundle is out.
+- **Translated code is the interpreter's twin**: a scenario that fails
+  only with `x64wasm=on` is the translator's; run it with
+  `--x64wasm=diff`, which names the first block that diverges, its
+  registers and its bytes. One that fails in both is not.
+- **A Worker sees the memory as it has seen it grow**: an instance's
+  bulk memory operations are bounds-checked against its own Worker's
+  view of the shared memory's size, which a new Worker's engine may not
+  update for a while (V8: up to about 100 ms after it instantiated).
+  Plain loads and stores reach the grown memory all the same, so the
+  symptom is a `memory access out of bounds` trap in a `memcpy` or
+  `__wasm_init_tls`, rare and only under load. A Worker made anywhere
+  (the page's, a translator's) joins the memory (`joinMemory`) before
+  it touches what others allocated.
+- **The page's ids are the checks'**: `desktop-check.mjs` reads the
+  canvas `#screen`, the log `#log` and `window.gala`; both pages keep
+  them.

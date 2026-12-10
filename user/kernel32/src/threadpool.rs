@@ -1431,6 +1431,11 @@ struct Bucket {
     n: usize,
     handles: [Handle; 64],
     retired: [bool; 64],
+    /// The waits the thread has returned from, and the condition
+    /// variable it wakes each time (`set_wait` waits on it for the wait
+    /// that still holds a handle it changed).
+    passes: u32,
+    left: usize,
 }
 
 static WAITS_LOCK: AtomicUsize = AtomicUsize::new(0);
@@ -1480,6 +1485,8 @@ fn new_bucket() -> *mut Bucket {
         n: 0,
         handles: [core::ptr::null_mut(); 64],
         retired: [false; 64],
+        passes: 0,
+        left: 0,
     });
     if b.is_null() {
         CloseHandle(event);
@@ -1503,11 +1510,13 @@ fn new_bucket() -> *mut Bucket {
 }
 
 /// Drops `o`'s handle (the waits' lock held): closed now, or, if its wait
-/// thread is waiting on it, when that wait returns (`Bucket`'s invariant).
-fn drop_handle(o: *mut Object) {
+/// thread is waiting on it, when that wait returns (`Bucket`'s invariant);
+/// true in that case.
+fn drop_handle(o: *mut Object) -> bool {
     // SAFETY: a live wait and its bucket under the waits' lock.
     unsafe {
         let (h, b) = ((*o).handle, (*o).bucket);
+        let mut retired = false;
         if !h.is_null() {
             let waited = if !b.is_null() && (*b).in_wait {
                 (1..(*b).n).find(|&i| (*b).handles[i] == h)
@@ -1515,13 +1524,17 @@ fn drop_handle(o: *mut Object) {
                 None
             };
             match waited {
-                Some(i) => (*b).retired[i] = true,
+                Some(i) => {
+                    (*b).retired[i] = true;
+                    retired = true;
+                }
                 None => {
                     CloseHandle(h);
                 }
             }
         }
         (*o).handle = core::ptr::null_mut();
+        retired
     }
 }
 
@@ -1606,6 +1619,8 @@ extern "system" fn wait_thread(param: *mut c_void) -> u32 {
         // set as it was when the wait began.
         unsafe {
             (*b).in_wait = false;
+            (*b).passes = (*b).passes.wrapping_add(1);
+            WakeAllConditionVariable(&raw mut (*b).left);
             // WAIT_ABANDONED_0 + i (a mutex its owner left) satisfies the
             // wait too.
             let i = if (WAIT_ABANDONED_0 as usize..WAIT_ABANDONED_0 as usize + n).contains(&i) {
@@ -1708,7 +1723,7 @@ fn set_wait(o: *mut Object, handle: Handle, timeout: *const i64) -> bool {
         let b = (*o).bucket;
         let was = (*o).waiting;
         if !b.is_null() {
-            drop_handle(o);
+            let retired = drop_handle(o);
             (*o).generation = (*o).generation.wrapping_add(1);
             (*o).waiting = false;
             if !handle.is_null() {
@@ -1752,6 +1767,26 @@ fn set_wait(o: *mut Object, handle: Handle, timeout: *const i64) -> bool {
                 }
             }
             SetEvent((*b).event);
+            // Its thread still waits on the old handle: until it returns
+            // from that wait, a signal could still satisfy it and be taken
+            // (a semaphore's count gone, and no callback for it, as the
+            // setting is not current). On Windows the change is done when
+            // the call returns, so the call waits for that wait to end
+            // (its thread is woken by the event just set), however long
+            // the thread takes to run: what the caller does next must not
+            // depend on it (threadpool_test releases the semaphore
+            // straight after a NULL handle and expects its count kept).
+            if retired && (*b).in_wait {
+                let pass = (*b).passes;
+                while (*b).passes == pass {
+                    sync::SleepConditionVariableSRW(
+                        &raw mut (*b).left,
+                        WAITS_LOCK.as_ptr(),
+                        INFINITE,
+                        0,
+                    );
+                }
+            }
         }
         was
     };

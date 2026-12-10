@@ -15,7 +15,7 @@ use core::fmt::{self, Write};
 
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster, get_raster_width};
 
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 use crate::arch::serial;
 use crate::boot::Framebuffer;
 use crate::sync::IrqMutex;
@@ -60,7 +60,7 @@ struct Screen {
     /// Some: the splash shows instead of the text.
     splash: Option<Splash>,
     // gala-um (`hosted`) has no screen: the panic path never reads it.
-    #[cfg_attr(feature = "hosted", allow(dead_code))]
+    #[cfg_attr(host_std, allow(dead_code))]
     title: &'static str,
     cell_w: u64,
     cell_h: u64,
@@ -156,7 +156,7 @@ impl Screen {
     }
 
     /// Leaves the splash for the text console (a panic).
-    #[cfg_attr(feature = "hosted", allow(dead_code))]
+    #[cfg_attr(host_std, allow(dead_code))]
     fn show_text(&mut self) {
         if self.splash.take().is_some() {
             self.fb.fill(BACKGROUND);
@@ -240,13 +240,13 @@ static SCREEN: IrqMutex<Option<Screen>> = IrqMutex::new(None);
 
 /// Takes the framebuffer away from the console (the desktop draws on it
 /// from then on; the console keeps the serial line).
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 pub fn take_framebuffer() -> Option<Framebuffer> {
     SCREEN.lock().take().map(|s| s.fb)
 }
 
 pub fn init() {
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(metal)]
     serial::COM1.lock().init();
 }
 
@@ -287,34 +287,27 @@ pub fn attach_framebuffer(fb: Framebuffer, title: &'static str, text: bool) {
 }
 
 #[doc(hidden)]
-#[cfg(feature = "hosted")]
+#[cfg(host_std)]
 pub fn print(args: fmt::Arguments) {
-    // gala-um: the log goes to stderr (std allocates infallibly: no
-    // injected failures here).
-    let _host = crate::hosted::HostCode::enter();
-    std::eprint!("{args}");
+    // A host platform: the log goes to the host's (gala-um: stderr).
+    crate::host::console_print(args);
 }
 
-/// gala-um: user-mode output goes to stdout.
-#[cfg(feature = "hosted")]
-pub fn write_bytes(_pid: u64, bytes: &[u8]) {
-    use std::io::Write;
-    let _host = crate::hosted::HostCode::enter();
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(bytes);
-    let _ = out.flush();
+/// A host platform: user-mode output goes to the host's (gala-um: stdout;
+/// web: the log's stream, under its own line discipline).
+#[cfg(host_std)]
+pub fn write_bytes(pid: u64, bytes: &[u8]) {
+    crate::host::console_write_bytes(pid, bytes);
 }
 
-#[cfg(feature = "hosted")]
+#[cfg(host_std)]
 pub fn emergency_println(args: fmt::Arguments) {
-    let _host = crate::hosted::HostCode::enter();
-    std::eprintln!("\n{args}");
+    crate::host::console_emergency(args, true);
 }
 
-#[cfg(feature = "hosted")]
+#[cfg(host_std)]
 pub fn emergency_line(args: fmt::Arguments) {
-    let _host = crate::hosted::HostCode::enter();
-    std::eprintln!("{args}");
+    crate::host::console_emergency(args, false);
 }
 
 /// The serial line discipline: while a program's output line is open
@@ -328,24 +321,24 @@ pub fn emergency_line(args: fmt::Arguments) {
 /// One line state for all programs: two programs writing at once can
 /// still share a line (each has its own console on Windows); a
 /// program's exit ends only the line it opened ([`exit_ends_line`]).
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 struct Held {
     bytes: [u8; HELD_BYTES],
     len: usize,
 }
 
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 const HELD_BYTES: usize = 4096;
 /// How long an open program line holds kernel lines back.
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 const HOLD_NS: u64 = 100_000_000;
 
 /// When the open program line began (monotonic ns; 0: none). Written
 /// only under the COM1 lock; read without it by the tick's check.
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 static LINE_OPEN_SINCE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// The process whose output opened that line (its id; set with it).
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 static LINE_OWNER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Whether `exiting`'s exit ends the open program line: only its own
@@ -358,10 +351,10 @@ pub fn exit_ends_line(open: bool, owner: u64, exiting: u64) -> bool {
 
 /// Kernel lines waiting for the program's line to end. Taken only under
 /// the COM1 lock.
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 static HELD: IrqMutex<Held> = IrqMutex::new(Held { bytes: [0; HELD_BYTES], len: 0 });
 
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 impl Held {
     /// Ends the program's line (a newline if it is still open: the
     /// program did not end it) and writes the held kernel lines.
@@ -379,13 +372,13 @@ impl Held {
 }
 
 /// A kernel print under the line discipline.
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 struct KernelOut<'a> {
     port: &'a mut serial::SerialPort,
     held: &'a mut Held,
 }
 
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 impl fmt::Write for KernelOut<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         use core::sync::atomic::Ordering;
@@ -414,7 +407,7 @@ impl fmt::Write for KernelOut<'_> {
 }
 
 /// True if the open program line has held kernel lines long enough.
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 fn line_overdue() -> bool {
     use core::sync::atomic::Ordering;
     let since = LINE_OPEN_SINCE.load(Ordering::Relaxed);
@@ -424,7 +417,7 @@ fn line_overdue() -> bool {
 /// From the timer tick: releases kernel lines an open program line has
 /// held past [`HOLD_NS`] (a prompt waiting for input never ends its
 /// line). Skips the tick if the port is busy.
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 pub fn release_overdue() {
     if !line_overdue() {
         return;
@@ -439,7 +432,7 @@ pub fn release_overdue() {
 
 /// Process `pid` is gone: the line it left open ends (a newline) and held
 /// kernel lines go out. Another program's open line stays.
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 pub fn end_program_line(pid: u64) {
     use core::sync::atomic::Ordering;
     let open = LINE_OPEN_SINCE.load(Ordering::Relaxed) != 0;
@@ -450,14 +443,16 @@ pub fn end_program_line(pid: u64) {
     HELD.lock().release(&mut port);
 }
 
-#[cfg(feature = "hosted")]
-pub fn end_program_line(_pid: u64) {}
+#[cfg(host_std)]
+pub fn end_program_line(pid: u64) {
+    crate::host::console_end_line(pid);
+}
 
-#[cfg(feature = "hosted")]
+#[cfg(host_std)]
 pub fn release_overdue() {}
 
 #[doc(hidden)]
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 pub fn print(args: fmt::Arguments) {
     {
         let mut port = serial::COM1.lock();
@@ -473,7 +468,7 @@ pub fn print(args: fmt::Arguments) {
 }
 
 /// Writes raw bytes (no newline translation): process `pid`'s output.
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 pub fn write_bytes(pid: u64, bytes: &[u8]) {
     use core::sync::atomic::Ordering;
     {
@@ -501,7 +496,7 @@ pub fn write_bytes(pid: u64, bytes: &[u8]) {
 
 /// Prints even if the console lock is held, e.g. when a panic happened while
 /// printing.
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 pub fn emergency_println(args: fmt::Arguments) {
     emergency_write(format_args!("\n{args}\n"));
     emergency_screen(args);
@@ -509,7 +504,7 @@ pub fn emergency_println(args: fmt::Arguments) {
 
 /// `emergency_println` without the blank line before (the next lines of
 /// a dump that began with one).
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 pub fn emergency_line(args: fmt::Arguments) {
     emergency_write(format_args!("{args}\n"));
     emergency_screen(args);
@@ -520,7 +515,7 @@ pub fn emergency_line(args: fmt::Arguments) {
 /// the lock landed inside other CPUs' lines (a program's output line was
 /// cut in two and a test missed it: gala_cli 2026-11-03); the lock may
 /// be held by the very code this CPU interrupted, hence the limit.
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 fn emergency_write(args: fmt::Arguments) {
     let start = crate::time::raw_monotonic_ns();
     loop {
@@ -543,7 +538,7 @@ fn emergency_write(args: fmt::Arguments) {
     }
 }
 
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 fn emergency_screen(args: fmt::Arguments) {
     // On screen only if nobody holds it (the panic may come from inside).
     if let Some(mut guard) = SCREEN.try_lock()

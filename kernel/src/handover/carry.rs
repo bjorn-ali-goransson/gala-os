@@ -52,7 +52,9 @@ use crate::nt::section::ImageLayout;
 use crate::nt::status::NtStatus;
 use crate::nt::thread::{Resume, UserApc};
 use crate::nt::wait::Dispatcher;
-use crate::nt::{afd, file, keyed_event, kuser, namespace, pipe, section, syscalls, thread, vad};
+use crate::nt::{
+    afd, file, keyed_event, keyed_mutex, kuser, namespace, pipe, section, syscalls, thread, vad,
+};
 use crate::sched::{self, UserWait};
 use crate::sync::IrqMutex;
 
@@ -208,6 +210,22 @@ pub fn collect() -> Result<Option<Programs>, Refusal> {
     if crate::clockctl::armed() {
         return Err(Refusal::Kernel("clock control is on (its state is not carried)"));
     }
+    // A D3DKMT keyed mutex lives in a table of the kernel's own, not in
+    // an object a program holds a handle to, so there is nothing to
+    // write into the record yet: the programs that have one stay put
+    // (nt::keyed_mutex, ROADMAP GPU).
+    if let Some(pid) = keyed_mutex::any_open() {
+        return Err(Refusal::Process {
+            pid,
+            what: "a D3DKMT keyed mutex open (its state is not carried)",
+        });
+    }
+    // The same for a shared texture: the resource table is the kernel's
+    // own, and the global handles programs hold name entries in it
+    // (nt::sharedgpu, ROADMAP GPU).
+    if crate::nt::sharedgpu::any_open() {
+        return Err(Refusal::Kernel("a shared GPU resource is registered (it is not carried)"));
+    }
     // Nothing goes to the page file while the programs are carried.
     crate::nt::pagefile::hold(true);
     let collected = wait_quiet().and_then(|threads| collect_stopped(&processes, threads));
@@ -318,6 +336,12 @@ fn check_threads() -> Result<Vec<ThreadState>, Option<Refusal>> {
         let refuse =
             |why, call| Some(Refusal::Thread { pid: snap.process.id, tid: snap.id, why, call });
         let Some(sched_id) = snap.sched else { return Err(refuse("has not started", None)) };
+        // An x64 thread on the aarch64 kernel runs in the interpreter,
+        // whose state (its registers in the carrier, the place it is in)
+        // a handover does not carry.
+        if snap.process.guest != crate::nt::abi::Guest::Native {
+            return Err(refuse("runs x64 code in the interpreter", None));
+        }
         if snap.terminating {
             return Err(refuse("is terminating", None));
         }
@@ -360,7 +384,8 @@ fn keyed_event_waits(threads: &mut [ThreadState]) -> Result<(), Option<Refusal>>
         let Resume::Syscall { number, regs, ref fx, .. } = threads[i].resume else { continue };
         let Some(release) = syscalls::keyed_event_kind(number) else { continue };
         let process = threads[i].snap.process.clone();
-        let (handle, key) = (call_arg(&regs, 0), call_arg(&regs, 1));
+        let guest = process.guest;
+        let (handle, key) = (call_arg(guest, &regs, 0), call_arg(guest, &regs, 1));
         let object = if handle == 0 {
             keyed_event::system().map_err(|_| Some(Refusal::NoMemory))?
         } else {
@@ -376,7 +401,8 @@ fn keyed_event_waits(threads: &mut [ThreadState]) -> Result<(), Option<Refusal>>
             .filter(|t| {
                 KArc::ptr_eq(&t.snap.process, &process)
                     && matches!(t.resume, Resume::Syscall { number: n, regs: r, .. }
-                        if n == number && call_arg(&r, 0) == handle && call_arg(&r, 1) == key)
+                        if n == number && call_arg(guest, &r, 0) == handle
+                            && call_arg(guest, &r, 1) == key)
             })
             .count();
         let unpaired = keyed_event::unpaired(&object, key, release, process.id);
@@ -852,13 +878,23 @@ fn check_object(
         ObjectBody::Directory(_) | ObjectBody::SymbolicLink(_) => {
             return Err(refuse("an object directory or link handle"));
         }
+        // `collect` refuses the run before this, so a handle to one is
+        // only reached when nothing is registered and the program is
+        // between its open and its first request.
+        ObjectBody::SharedGpuFile(_) => {
+            return Err(refuse("an open shared GPU resource"));
+        }
         ObjectBody::Volume
         | ObjectBody::VolumeFile(_)
         | ObjectBody::DiskDevice(_)
         | ObjectBody::Disk(_)
         | ObjectBody::NullDevice
+        | ObjectBody::SharedGpuDevice
         | ObjectBody::MupDevice
         | ObjectBody::Null(_) => return Err(refuse("a device handle")),
+        // The host's request lives in the browser's page, which a
+        // handover does not carry.
+        ObjectBody::HostHttp(_) => return Err(refuse("an HTTP request the host carries")),
     }
     Ok(())
 }
@@ -884,8 +920,8 @@ fn user_regs(r: &programs::Regs) -> UserRegs {
 /// Argument `i` of the system call a carried thread is blocked in (its
 /// registers `regs`); one in a register (the keyed event calls' handle
 /// and key are).
-fn call_arg(regs: &UserRegs, i: usize) -> u64 {
-    match crate::nt::abi::saved_arg(regs, i) {
+fn call_arg(guest: crate::nt::abi::Guest, regs: &UserRegs, i: usize) -> u64 {
+    match crate::nt::abi::saved_arg(guest, regs, i) {
         crate::nt::abi::ArgSlot::Value(v) => v,
         crate::nt::abi::ArgSlot::Stack(_) => 0,
     }

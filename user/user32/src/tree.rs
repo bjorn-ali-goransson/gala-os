@@ -48,8 +48,6 @@ const SC_MINIMIZE: usize = 0xf020;
 const SC_MAXIMIZE: usize = 0xf030;
 const SC_CLOSE: usize = 0xf060;
 const SC_RESTORE: usize = 0xf120;
-const WS_MAXIMIZE: u32 = 0x0100_0000;
-const WS_MINIMIZE: u32 = 0x2000_0000;
 const WS_DISABLED: u32 = 0x0800_0000;
 const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
 const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
@@ -262,11 +260,14 @@ pub fn create_child(
             *t = c;
         }
     }
+    // Before the window lock, as in `window::create_window`.
+    let hosting = crate::dpi::thread_hosting();
     let created = with(|s| {
         let class = find_class(s, class)?;
         let i = s.windows.iter().position(|w| !w.used)?;
         s.windows[i] = Window {
             used: true,
+            dpi_hosting: hosting,
             class,
             proc_: s.classes[class].proc_,
             x,
@@ -912,13 +913,7 @@ pub extern "system" fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize {
         GWLP_HINSTANCE => w.instance as isize,
         GWLP_HWNDPARENT => w.parent as isize,
         GWLP_ID => w.id as isize,
-        GWL_STYLE => {
-            (w.style
-                | if w.visible { 0x1000_0000 } else { 0 }
-                | if w.disabled { WS_DISABLED } else { 0 }
-                | if w.zoomed { WS_MAXIMIZE } else { 0 }
-                | if w.iconic { WS_MINIMIZE } else { 0 }) as i32 as isize
-        }
+        GWL_STYLE => crate::window::effective_style(&w) as i32 as isize,
         GWL_EXSTYLE => w.ex_style as i32 as isize,
         GWLP_USERDATA => w.user_data,
         _ => match crate::dialog::get_long(hwnd, index) {
@@ -956,9 +951,18 @@ pub extern "system" fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -
             GWLP_HINSTANCE => core::mem::replace(&mut w.instance, value as usize) as isize,
             GWLP_ID => core::mem::replace(&mut w.id, value as usize) as isize,
             GWL_STYLE => {
-                core::mem::replace(&mut w.style, value as u32 & !0x1000_0000) as i32 as isize
+                // The bits the window keeps whatever is set, and the
+                // extended style's edge, which the new style decides
+                // (`window::settled_styles`).
+                let (style, ex_style) =
+                    crate::window::settled_styles(value as u32 & !0x1000_0000, w.ex_style, false);
+                w.ex_style = ex_style;
+                core::mem::replace(&mut w.style, style) as i32 as isize
             }
-            GWL_EXSTYLE => core::mem::replace(&mut w.ex_style, value as u32) as i32 as isize,
+            GWL_EXSTYLE => {
+                let (_, ex_style) = crate::window::settled_styles(w.style, value as u32, false);
+                core::mem::replace(&mut w.ex_style, ex_style) as i32 as isize
+            }
             GWLP_USERDATA => core::mem::replace(&mut w.user_data, value),
             GWLP_HWNDPARENT => 0,
             _ => isize::MIN,
@@ -1204,6 +1208,35 @@ pub(crate) fn resize_top_level(i: usize, nw: i32, nh: i32) {
     }
 }
 
+/// A top-level window is moved and sized at once with no message of any
+/// kind: what UpdateLayeredWindow does. Measured on Windows, a program
+/// whose only call is that one is never entered again -- no
+/// WM_WINDOWPOSCHANGING, no WM_MOVE, no WM_SIZE and no repaint -- so
+/// SetWindowPos cannot stand in for it.
+pub(crate) fn place_top_level(i: usize, nx: i32, ny: i32, nw: i32, nh: i32) {
+    let w = with(|s| s.windows[i]);
+    with(|s| {
+        let v = &mut s.windows[i];
+        v.x = nx;
+        v.y = ny;
+    });
+    if (nw, nh) != (w.w, w.h) {
+        // Keeps what fits of the picture (`relayout`), places the
+        // desktop's window and republishes the rectangle other processes
+        // read. It reads x and y afresh, which is why they are set first.
+        resize_top_level(i, nw, nh);
+        return;
+    }
+    if w.desktop != 0 {
+        // The rectangle others read, before the desktop shows the move
+        // (the order `SetWindowPos` keeps, and for the same reason).
+        crate::foreign::sync_tree(hwnd_of(i));
+        let (dx, dy, dw, dh) = crate::window::desktop_rect(&w, nx, ny, nw, nh);
+        // SAFETY: our desktop window.
+        unsafe { GalaWindowPlace(w.desktop, dx, dy, dw as u32, dh as u32) };
+    }
+}
+
 /// SetMenu's part: a top-level window gets (or loses) its menu bar, which
 /// takes (or gives back) the top of its client area: WM_SIZE, a repaint.
 pub fn set_menu_bar(hwnd: Hwnd, on: bool) {
@@ -1304,7 +1337,7 @@ pub extern "system" fn SetWindowPos(
             // The desktop's new buffer needs the bar again.
             crate::track::draw_bar(hwnd);
         }
-        crate::window::InvalidateRect(hwnd, core::ptr::null(), 1);
+        crate::window::invalidate_moved(hwnd);
     } else {
         with(|s| {
             let v = &mut s.windows[i];
@@ -1316,7 +1349,7 @@ pub extern "system" fn SetWindowPos(
             v.ch = nh;
         });
         if (nx, ny, nw, nh) != (w.x, w.y, w.w, w.h) {
-            crate::window::InvalidateRect(w.parent, core::ptr::null(), 1);
+            crate::window::invalidate_moved(w.parent);
         }
     }
     // The frame changed (SetWindowLong of the style, or a program's own
@@ -1498,6 +1531,10 @@ pub(crate) fn maximize(hwnd: Hwnd, on: bool) {
         with(|s| {
             s.windows[i].restore = [w.x, w.y, w.w, w.h];
             s.windows[i].zoomed = true;
+            // Once maximized, this is what it would come back to
+            // (GetWindowPlacement's WPF_RESTORETOMAXIMIZED, which stays
+            // until the window is minimized from a normal size).
+            s.windows[i].restore_zoomed = true;
         });
         [work[0], work[1], work[2] - work[0], work[3] - work[1]]
     } else {
@@ -1515,7 +1552,8 @@ const SIZE_MAXIMIZED: usize = 2;
 
 /// SC_MINIMIZE (`on`) and SC_RESTORE of a minimized window: the
 /// top-level window leaves the screen (the desktop keeps it on the
-/// taskbar) or comes back as it was (maximized or not); it stays
+/// taskbar) or comes back as it was (maximized or not, `restore_zoomed`);
+/// it stays
 /// visible (IsWindowVisible), as on Windows. Its rectangle is kept
 /// (Windows moves a minimized window to -32000, -32000: not done here).
 /// WM_SIZE SIZE_MINIMIZED (0 x 0), then SIZE_RESTORED or SIZE_MAXIMIZED
@@ -1527,7 +1565,19 @@ pub(crate) fn minimize(hwnd: Hwnd, on: bool, tell_desktop: bool) {
     if w.parent != 0 || w.iconic == on {
         return;
     }
-    with(|s| s.windows[i].iconic = on);
+    // A window is minimized or maximized, never both: while it is
+    // iconic its style has WS_MINIMIZE and not WS_MAXIMIZE and IsZoomed
+    // is false, and the maximized state waits in `restore_zoomed`
+    // (user32_test `style_bits`).
+    with(|s| {
+        s.windows[i].iconic = on;
+        if on {
+            s.windows[i].restore_zoomed = s.windows[i].zoomed;
+            s.windows[i].zoomed = false;
+        } else {
+            s.windows[i].zoomed = s.windows[i].restore_zoomed;
+        }
+    });
     crate::foreign::sync(hwnd);
     if tell_desktop && w.desktop != 0 && w.visible {
         // SAFETY: our desktop window; 2 shows it minimized.
@@ -1537,7 +1587,9 @@ pub(crate) fn minimize(hwnd: Hwnd, on: bool, tell_desktop: bool) {
         SendMessageW(hwnd, WM_SIZE, SIZE_MINIMIZED, 0);
     } else {
         let lp = ((w.ch as u16 as isize) << 16) | (w.cw as u16 as isize);
-        SendMessageW(hwnd, WM_SIZE, if w.zoomed { SIZE_MAXIMIZED } else { SIZE_RESTORED }, lp);
+        let kind =
+            if window(hwnd).is_some_and(|w| w.zoomed) { SIZE_MAXIMIZED } else { SIZE_RESTORED };
+        SendMessageW(hwnd, WM_SIZE, kind, lp);
         crate::window::InvalidateRect(hwnd, core::ptr::null(), 1);
     }
 }

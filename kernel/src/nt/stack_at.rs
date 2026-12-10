@@ -725,6 +725,51 @@ pub fn log_stats() {
     }
 }
 
+/// How many words of a parked thread's stack the state dump reads, and
+/// how many of them it names: the path above the system call stub is in
+/// the first handful, and a dump of thirty threads cannot afford a
+/// capture's whole scan (`MAX_SCAN_WORDS`) for each of them.
+const DUMP_WORDS: usize = 128;
+const DUMP_NAMED: usize = 6;
+
+/// The words on a thread's user stack that point into one of its images,
+/// under the caller's own `prefix` and in the shape a capture prints
+/// them: the state dump's answer to "who called this" for a thread
+/// parked in a system call, whose `called from` line names the one
+/// function that made the call and nothing above it (nt/thread.rs
+/// `dump`). A scan and not an unwind, as every capture here is: a word
+/// may be a return address, a saved pointer, or a number that happens to
+/// land in an image, so the lines stop at `DUMP_NAMED` and the tally says
+/// how many there were in all. A word equal to the one just named is
+/// left out: a return address saved beside itself is one place, not two.
+pub fn dump_path(process: &Process, sp: u64, prefix: &str) {
+    let mut buf = [0u8; DUMP_WORDS * 8];
+    let read = read_stack(process, sp, &mut buf);
+    if read < 8 {
+        info!("{prefix}its stack at {sp:#x} is unreadable");
+        return;
+    }
+    let (mut found, mut named, mut last) = (0, 0, 0);
+    for (i, word) in buf[..read].chunks_exact(8).enumerate() {
+        let mut value = [0u8; 8];
+        value.copy_from_slice(word);
+        let value = u64::from_le_bytes(value);
+        if module_at(process, value).is_none() {
+            continue;
+        }
+        found += 1;
+        if named < DUMP_NAMED && value != last {
+            info!("{prefix}[{}+{:#05x}] {}", platform::SP_NAME, 8 * i, At::of(process, value));
+            named += 1;
+            last = value;
+        }
+    }
+    info!(
+        "{prefix}({found} of the {} words above its stack pointer are in an image, {named} named)",
+        read / 8
+    );
+}
+
 /// Reads up to `buf` of the stack at `sp`, a page's part at a time as a
 /// crash report reads its stack: one read each rather than one a word,
 /// and a stack that ends in an unmapped page gives what was there up to

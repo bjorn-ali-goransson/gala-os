@@ -28,6 +28,7 @@
 extern crate alloc;
 
 pub mod handles;
+pub mod host;
 pub mod net;
 pub mod pool;
 pub mod request;

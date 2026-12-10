@@ -66,12 +66,20 @@ pub const ENGINE_CONFIG_SIZES: [usize; 3] = [
     size_of::<EngineConfig>(),
 ];
 
-/// CERT_CHAIN_PARA through its RequestedUsage (a CERT_USAGE_MATCH: the
-/// match type, then a CERT_ENHKEY_USAGE).
+/// CERT_CHAIN_PARA: its RequestedUsage (a CERT_USAGE_MATCH: the match
+/// type, then a CERT_ENHKEY_USAGE), then the fields a caller's cbSize may
+/// or may not cover (CERT_CHAIN_PARA_HAS_EXTRA_FIELDS).
 #[repr(C)]
 pub struct ChainPara {
     pub size: u32,
     pub requested: UsageMatch,
+    pub issuance: UsageMatch,
+    pub url_retrieval_timeout: u32,
+    pub check_freshness: i32,
+    pub freshness: u32,
+    pub cache_resync: *const u64,
+    pub strong_sign: *const c_void,
+    pub strong_sign_flags: u32,
 }
 
 /// CERT_USAGE_MATCH (pointer-aligned as a whole: at 8 on x64).
@@ -237,8 +245,12 @@ check!(offset_of!(EngineConfig, cycle_detection_modulus), 36, 60);
 check!(offset_of!(EngineConfig, exclusive_root), 40, 64);
 check!(offset_of!(EngineConfig, exclusive_trusted_people), 44, 72);
 check!(offset_of!(EngineConfig, exclusive_flags), 48, 80);
-check!(size_of::<ChainPara>(), 16, 32);
+check!(size_of::<ChainPara>(), 52, 96);
 check!(offset_of!(ChainPara, requested), 4, 8);
+check!(offset_of!(ChainPara, issuance), 16, 32);
+check!(offset_of!(ChainPara, url_retrieval_timeout), 28, 56);
+check!(offset_of!(ChainPara, cache_resync), 40, 72);
+check!(offset_of!(ChainPara, strong_sign_flags), 48, 88);
 check!(size_of::<UsageMatch>(), 12, 24);
 check!(offset_of!(ChainPara, requested) + offset_of!(UsageMatch, usage), 8, 16);
 check!(

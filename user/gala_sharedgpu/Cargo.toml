@@ -1,0 +1,16 @@
+[package]
+name = "gala_sharedgpu"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The one open handle on `\\.\SharedGpuResource` and the requests that go
+# down it, for the two DLLs of gala's own that speak to that device: the
+# Vulkan layer, which registers and finds the memory, and gdi32, which
+# keeps and gives back the private runtime data a Direct3D runtime
+# describes a shared texture with. Nothing of either DLL's own is here,
+# the ledger rows included: a refusal comes back as its status and each
+# DLL records it under its own name.
+[lib]
+bench = false

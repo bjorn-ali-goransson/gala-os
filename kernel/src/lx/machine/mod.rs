@@ -4,9 +4,9 @@
 //! `lx/` uses only this module and `platform`'s architecture-neutral
 //! accessors; on aarch64 this module is a stub that compiles.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(guest_x64)]
 mod x86_64;
-#[cfg(target_arch = "x86_64")]
+#[cfg(guest_x64)]
 pub use self::x86_64::*;
 
 #[cfg(target_arch = "aarch64")]

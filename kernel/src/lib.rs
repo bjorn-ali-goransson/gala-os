@@ -11,7 +11,7 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
 extern crate alloc;
-#[cfg(feature = "hosted")]
+#[cfg(host_std)]
 extern crate std;
 
 #[allow(unsafe_code)]
@@ -37,11 +37,24 @@ pub mod handover;
 #[cfg(feature = "hosted")]
 #[allow(unsafe_code)]
 pub mod hosted;
-#[cfg(not(feature = "hosted"))]
+/// The browser's platform: the NT layer and its desktop in a web page
+/// (wasm32-unknown-unknown; docs/GALA_WEB.md).
+#[cfg(feature = "web")]
+#[allow(unsafe_code)]
+pub mod web;
+#[cfg(all(feature = "web", not(target_arch = "wasm32")))]
+compile_error!("the browser's platform (the `web` feature) is built for wasm32-unknown-unknown");
+/// The host platform the kernel library runs on when it is not the kernel
+/// (`host_std`): what `runtime`, `console` and `failpoint` call there.
+#[cfg(feature = "hosted")]
+use hosted as host;
+#[cfg(feature = "web")]
+use web as host;
+#[cfg(metal)]
 pub mod hotswap;
 #[cfg(all(feature = "hosted", not(target_arch = "x86_64")))]
 compile_error!("gala-um (the `hosted` feature) runs on Linux x86_64 hosts only");
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 pub mod input;
 /// The Linux personality's groundwork (ROADMAP LX): not wired in yet.
 pub mod lx;
@@ -49,21 +62,23 @@ pub mod mm;
 pub mod net;
 pub mod nt;
 pub mod personality;
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 pub mod platform;
 pub mod quota;
 pub mod replay;
 pub mod runtime;
+pub mod scancode;
 pub mod sched;
 mod selftest;
 /// Deterministic simulation's scheduler and clock (gala-um `--sim`).
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub mod sim;
 pub mod statedump;
 pub mod sync;
 pub mod time;
 pub mod trust;
 pub mod unix;
+pub mod usb;
 pub mod virtio_console;
 pub mod wayland;
 
@@ -170,8 +185,10 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     phase(&cmdline, "paging");
     init_timer(&info, cmdline.flag("calstall"), cmdline.flag("calwrong"));
     phase(&cmdline, arch::bootphase::TIMER);
-    // A state dump on an NMI (xtask asks for one when a boot test times out).
+    // A state dump on an NMI (xtask asks for one when a boot test times out),
+    // and the files `dump=` names kept where that dump can reach them.
     statedump::init();
+    *DUMP_PATHS.lock() = cmdline.value("dump");
     handover::check_marker(&info);
     if let Err(e) = sched::init() {
         panic!("scheduler: {e:?}");
@@ -214,7 +231,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // layer can be asked for it (GetSystemFirmwareTable; ARCHITECTURE
     // "Firmware tables"). gala-um boots through no firmware and keeps no
     // table (`Firmware::smbios` is None there), so this is the kernel's.
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(metal)]
     if let Some(e) = info.smbios {
         match boot::copy_smbios_table(&info) {
             Ok(table) => {
@@ -229,6 +246,9 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
             Err(why) => warn!("smbios: no table kept ({why})"),
         }
     }
+    // Before the desktop (`nt::init`) starts the input thread, which
+    // reads the USB keyboards and mice found here.
+    usb::init();
     nt::init();
     net::init();
     phase(&cmdline, "drivers");
@@ -336,6 +356,9 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
             warn!("desktop: presenter={name} is not a presenter (test, none); ignored");
         }
     }
+    if let Some(size) = cmdline.value("presenter_size") {
+        nt::desktop::set_local_presenter_size(size);
+    }
     // `profile=server` (ROADMAP SD): no graphical interface, ever.
     if cmdline.value("profile") == Some("server") {
         nt::desktop::set_server_profile();
@@ -367,18 +390,26 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // The kernel watchdog's test: this thread stays in the kernel 25 s
     // (interrupts on, never blocking).
     if cmdline.flag("spintest") {
-        info!("spintest: the boot thread spins in the kernel for 25 s");
-        let until = time::raw_monotonic_ns() + 25_000_000_000;
-        while time::raw_monotonic_ns() < until {
-            core::hint::spin_loop();
-        }
-        info!("spintest: done");
+        spin_test();
     }
     events::set_mask(cmdline.value("events").map_or(0, events::parse_mask));
     // `events_from=<seconds>`: the stream starts that long after boot (a
     // failure late in a long run, without the run's whole stream).
-    if let Some(secs) = cmdline.value("events_from").and_then(|v| v.parse::<u64>().ok()) {
-        events::start_later(secs);
+    // `events_from=call:<service>`: it starts at the first such system
+    // call instead, for a window a clock cannot place -- what a program
+    // does after a point of its own, where how long the run takes to
+    // reach that point is the machine's business.
+    if let Some(text) = cmdline.value("events_from") {
+        if let Some(service) = text.strip_prefix("call:") {
+            events::start_at_call(service);
+        } else if let Ok(secs) = text.parse::<u64>() {
+            events::start_later(secs);
+        } else {
+            warn!(
+                "events: events_from={text} is not <seconds> or call:<service>, \
+                 so the stream starts now (events_from=)"
+            );
+        }
     }
     if let Some(pids) = cmdline.value("events_pid") {
         events::set_syscall_pids(pids);
@@ -411,6 +442,14 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // for a service whose own frame hides the caller (nt::stack_at).
     if let Some(text) = cmdline.value("stack_words") {
         nt::stack_at::scan_words(text);
+    }
+    // `x64jit=<on|off|diff>`: x64 programs' code translated to A64 and
+    // run natively (the default), interpreted alone, or translated and
+    // compared block by block with the interpreter (ARCHITECTURE "The
+    // x64 JIT on ARM64").
+    #[cfg(emulates_x64)]
+    if let Some(mode) = cmdline.value("x64jit") {
+        arch::jit::set_mode(mode);
     }
     // `hook=<event>[/<text>][:<n>]=<action>[+<secs>]`: what the kernel
     // does when something happens on the screen, where the host cannot
@@ -484,6 +523,13 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // many records each text kept out.
     if let Some(spec) = cmdline.value("ledger_except") {
         nt::ledger::set_except(spec);
+    }
+    // `no_gap_reports`: a boot that writes no gap report to
+    // C:\gala\reports (nt::gapreport). The reports are local and
+    // nothing sends them, so this is for a run that must leave the file
+    // system exactly as it found it.
+    if cmdline.flag("no_gap_reports") {
+        nt::gapreport::set_off();
     }
     // `imports_in=<image>`: arm only the slots in that image -- the
     // `from` of a record -- which narrows a trace by the module a call
@@ -587,9 +633,12 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
             // manager's recovery actions restart a failed service.
             let restarts = restart_limit(cmdline.value("restart"), name);
             let mut attempt = 0u32;
+            // Every turn of the loop sets it; the last one is the
+            // run the report is of.
+            let mut outcome;
             loop {
                 let started = time::raw_monotonic_ns();
-                run_program(
+                outcome = run_program(
                     &info,
                     &cmdline,
                     name,
@@ -630,7 +679,16 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
             // What the program changed is on the disk once it ends (its
             // exit's delete-on-close too), the registry's changes too.
             nt::persist::flush(nt::persist::Cause::ProgramEnd);
-            nt::ledger::dump();
+            // The report is built from the rows of this same dump, so
+            // it can never disagree with the `ledger:` lines above it.
+            let mut kept = nt::ledger::Kept::new();
+            nt::ledger::dump_keeping(Some(&mut kept));
+            nt::gapreport::after_program(
+                name,
+                outcome,
+                &kept,
+                nt::gapreport::Shape::here(firmware_name(&info)),
+            );
             info!("run: end {name}");
         }
     }
@@ -642,14 +700,16 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // `dump=C:/hs_err_pid4.log,...` (percent-encoded): files the programs
     // left in the ramfs, printed to the log once they have ended (a
     // crashing JVM's error report would otherwise be lost with the VM).
-    if let Some(paths) = cmdline.value("dump") {
-        for path in paths.split(',').filter(|p| !p.is_empty()) {
-            dump_file(path);
-        }
-    }
+    dump_requested_files();
     failpoint::disarm();
     if failpoint::configured() {
         info!("failpoint: {}", failpoint::Summary);
+        // Whether a widened window (`unix_wait:spin`) was hit: preemption
+        // there, each waiter queued to run on to its wait.
+        let n = sched::preempted_waits();
+        if n > 0 {
+            info!("sched: preempted between prepare_wait and wait: {n} times");
+        }
     }
     replay::finish();
 
@@ -680,6 +740,13 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     time::wait_hang_test(cmdline.flag("hangtest"));
 
     nt::ledger::dump();
+    let (reports, dropped) = nt::gapreport::stats();
+    if reports > 0 || dropped > 0 {
+        info!(
+            "gap report: {reports} written this boot, {dropped} dropped to make room, in C:{} (`gala gaps`)",
+            nt::gapreport::DIRECTORY
+        );
+    }
     arch::debugcon::flush();
     if events::written() > 0 {
         use core::sync::atomic::Ordering::Relaxed;
@@ -698,13 +765,10 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     }
     net::log_stats();
     display::log_stats();
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(metal)]
     input::log_stats();
     nt::desktop::log_clock_stats();
-    nt::stack_at::log_stats();
-    nt::tracecall::log_stats();
-    nt::etw::log_stats();
-    nt::traceimports::log_stats();
+    nt::log_armed_stats();
     info!("nt: {}", nt::stats::Summary);
     if nt::persist::has_area() {
         info!("persist: {}", nt::persist::Summary);
@@ -740,7 +804,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
         heap.slab_pages,
         heap.large_pages
     );
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(metal)]
     {
         let (threads, dead, slots) = sched::thread_counts();
         info!(
@@ -861,6 +925,44 @@ fn sched_selftest() {
 /// check a boot up to one phase (the aarch64 port's `arm_boot`, while the
 /// phases after it are not ported) and for quick checks of early boot.
 /// Not `stop`: nothing it flushes or ends exists this early.
+/// `spintest` (scenario `kernel_watchdog`): the boot thread stays in the
+/// kernel, interrupts on and never blocking, for SECONDS of the watchdog's
+/// own measure -- ticks that found it there (`flight::kernel_ticks`) --
+/// so its report at `flight::KERNEL_RUN_SECONDS` falls inside the spin
+/// however the host runs the machine. Spinning by the clock did not: under
+/// TCG the clock follows the host's while a starved vCPU takes fewer
+/// ticks (ARCHITECTURE "What a guest's clock follows"), and on a loaded
+/// host 25 s of the clock held under 20 s of ticks. Every 5 s of the clock
+/// it says how far it got, so a machine whose ticks stop reaching it ends
+/// in xtask's timeout with the count in the log.
+fn spin_test() {
+    const SECONDS: u64 = 25;
+    const SAY_EVERY_NS: u64 = 5_000_000_000;
+    let me = sched::current().as_usize();
+    let want = SECONDS * time::TICK_HZ;
+    info!("spintest: the boot thread spins in the kernel for {SECONDS} s of its own ticks");
+    let (clock0, ticks0, reports0) =
+        (time::raw_monotonic_ns(), flight::kernel_ticks(me), flight::kernel_reports());
+    let (mut ticks, mut clock, mut said) = (0, 0, 0);
+    while ticks < want {
+        core::hint::spin_loop();
+        ticks = flight::kernel_ticks(me).wrapping_sub(ticks0);
+        clock = time::raw_monotonic_ns().saturating_sub(clock0);
+        if clock / SAY_EVERY_NS > said {
+            said = clock / SAY_EVERY_NS;
+            info!("spintest: {ticks} of {want} ticks after {} s of the clock", said * 5);
+        }
+    }
+    let reports = flight::kernel_reports().wrapping_sub(reports0);
+    info!(
+        "spintest: done: {ticks} ticks ({} ms at {} Hz) found it in the kernel over {} ms of \
+         the clock; the watchdog reported a thread in the kernel {reports} time(s)",
+        ticks * 1000 / time::TICK_HZ,
+        time::TICK_HZ,
+        clock / 1_000_000
+    );
+}
+
 fn phase(cmdline: &Cmdline, name: &str) {
     arch::bootphase::mark(name);
     if cmdline.value("stop_after") == Some(name) {
@@ -952,7 +1054,7 @@ fn wait_real_secs_any(objects: &[nt::object::ObjectRef], secs: u64) -> Option<us
         }
         // A hot swap the NMI found (ROADMAP SN step 1d), from a thread
         // that may wait and take locks.
-        #[cfg(not(feature = "hosted"))]
+        #[cfg(metal)]
         if hotswap::requested() {
             hotswap::run();
         }
@@ -1582,6 +1684,25 @@ fn start_program(
     }
 }
 
+/// The paths `dump=` names, kept from the boot options so that a state
+/// dump reaches them too: a run cut short at xtask's deadline never
+/// reaches the end of its programs, and so never reaches the end-of-run
+/// step, while a program's own log is what explains a program that
+/// stopped for reasons the kernel cannot see (docs/OBSERVABILITY.md,
+/// "State dump").
+static DUMP_PATHS: sync::IrqMutex<Option<&'static str>> = sync::IrqMutex::new(None);
+
+/// Prints every file `dump=` names, or nothing when it was not given.
+/// Both the end of a run and a state dump print them: a run that ends
+/// reaches only the first, a run cut short only the second.
+fn dump_requested_files() {
+    let paths = *DUMP_PATHS.lock();
+    let Some(paths) = paths else { return };
+    for path in paths.split(',').filter(|p| !p.is_empty()) {
+        dump_file(path);
+    }
+}
+
 /// Prints file `path` (`C:/dir/name`, percent-encoded) to the log, one
 /// `dump:` line per line of text; a directory, each file below it (a
 /// program's log directory whose file names are not known in advance);
@@ -1635,6 +1756,24 @@ fn dump_line(line: core::fmt::Arguments) {
     flight::progress(sched::current().as_usize());
 }
 
+/// How much of `file` is padding: the run of NUL from the last byte a
+/// program wrote to the end of the file. A program that preallocates
+/// its log leaves one behind (Office's diagnostics log is 20 MiB from
+/// its first line on), and printing it spends a dump on nothing: 10 MiB
+/// of NUL took one state dump past the cap xtask gives a dump, so the
+/// dump never ended and the paths named after that file in `dump=` were
+/// never printed. For UTF-16 text the run stops at a code unit
+/// boundary, so that a last line's own zero high byte stays with its
+/// line.
+fn nul_padding(file: &[u8], utf16: bool) -> usize {
+    let written = file.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    let mut padding = file.len() - written;
+    if utf16 && padding > 0 && written % 2 == 1 {
+        padding -= 1;
+    }
+    padding
+}
+
 fn dump_node(shown: &str, volume_path: &str, depth: u32) {
     let node = match nt::file::lookup(volume_path) {
         Ok(node) => node,
@@ -1679,7 +1818,7 @@ fn dump_node(shown: &str, volume_path: &str, depth: u32) {
         }
         return;
     }
-    let data = match nt::file::read_all(node) {
+    let file = match nt::file::read_all(node) {
         Ok(data) => data,
         Err(e) => {
             info!("dump: {shown}: unreadable ({e:?})");
@@ -1688,17 +1827,34 @@ fn dump_node(shown: &str, volume_path: &str, depth: u32) {
     };
     // UTF-16LE text (a byte-order mark, or ASCII's zero high bytes), as
     // Windows programs often write their logs, is shown as text too.
-    let utf16 = data.starts_with(&[0xff, 0xfe])
-        || (data.len() >= 4 && data.len() % 2 == 0 && data[0] != 0 && data[1] == 0 && data[3] == 0);
+    let utf16 = file.starts_with(&[0xff, 0xfe])
+        || (file.len() >= 4 && file.len() % 2 == 0 && file[0] != 0 && file[1] == 0 && file[3] == 0);
+    // What the program wrote ends where its padding begins: the rest is
+    // the file's unwritten tail, not an account of anything.
+    let padding = nul_padding(&file, utf16);
+    let data = &file[..file.len() - padding];
     // A binary file (a NUL in its first 4 KiB, not UTF-16 text: ODT's
     // downloaded cabinets beside its log) is named, not printed.
     if !utf16 && data.iter().take(4096).any(|&b| b == 0) {
-        info!("dump: {shown}: {} bytes, binary, not shown", data.len());
+        // Named and summed rather than printed: a CRC is what tells a
+        // guest's copy of a package from the copy it was installed
+        // from, and a line that only says "binary" answers nothing when
+        // the question is whether the bytes are the same ones.
+        info!(
+            "dump: {shown}: {} bytes, binary, crc32 {:#010x}",
+            file.len(),
+            crate::fs::log::crc32(0, &file)
+        );
         return;
     }
-    info!("dump: begin {shown} ({} bytes{})", data.len(), if utf16 { ", UTF-16LE" } else { "" });
+    info!(
+        "dump: begin {shown} ({} bytes{}{})",
+        file.len(),
+        if utf16 { ", UTF-16LE" } else { "" },
+        Padding(padding)
+    );
     if utf16 {
-        let body = data.strip_prefix(&[0xff, 0xfe]).unwrap_or(&data);
+        let body = data.strip_prefix(&[0xff, 0xfe]).unwrap_or(data);
         let mut line = alloc::vec::Vec::new();
         let mut units = body.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).peekable();
         while units.peek().is_some() {
@@ -1718,6 +1874,18 @@ fn dump_node(shown: &str, volume_path: &str, depth: u32) {
         }
     }
     info!("dump: end {shown}");
+}
+
+/// What a file's dump says about its padding: nothing when it has none.
+struct Padding(usize);
+
+impl core::fmt::Display for Padding {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            0 => Ok(()),
+            n => write!(f, ", the last {n} of them NUL padding and not printed"),
+        }
+    }
 }
 
 /// UTF-16 text, with U+FFFD for unpaired surrogates.
@@ -1758,7 +1926,7 @@ fn run_program(
     wait_all: bool,
     console: Option<mm::heap::KArc<nt::conhost::Session>>,
     handover_requests: Option<&nt::object::ObjectRef>,
-) {
+) -> nt::gapreport::Outcome {
     let mut buf = [0u8; 512];
     let Some((file_name, data, directory)) = find_program(info, name, &mut buf) else {
         panic!("run: no boot module named {name:?}");
@@ -1782,7 +1950,7 @@ fn run_program(
         Ok(started) => started,
         Err(e) => {
             error!("run: cannot start {name}: {e:?}");
-            return;
+            return nt::gapreport::Outcome::NotStarted;
         }
     };
     // The address space, held from here: the process gives its own
@@ -1797,7 +1965,7 @@ fn run_program(
     {
         warn!("run: {file_name}'s main thread was not suspended as asked");
     }
-    await_program(info, cmdline, process, space, wait_all, handover_requests, free_before);
+    await_program(info, cmdline, process, space, wait_all, handover_requests, free_before)
 }
 
 /// `lxrun=/lx/a,/lx/b`: Linux programs (static ELF; ROADMAP LX), run one
@@ -1857,7 +2025,7 @@ fn run_linux_programs(
             continue;
         }
         let (free_before, _) = mm::frame_stats();
-        match lx::exec::spawn(path, &argv, &envp) {
+        let outcome = match lx::exec::spawn(path, &argv, &envp) {
             Ok(process) => {
                 // A Linux program runs from its first instruction
                 // (`lx::exec::spawn` has no suspended start), so a very
@@ -1873,15 +2041,26 @@ fn run_linux_programs(
                     free_before,
                 )
             }
-            Err(e) => error!("run: cannot start {path}: {e}"),
-        }
-        nt::ledger::dump();
+            Err(e) => {
+                error!("run: cannot start {path}: {e}");
+                nt::gapreport::Outcome::NotStarted
+            }
+        };
+        let mut kept = nt::ledger::Kept::new();
+        nt::ledger::dump_keeping(Some(&mut kept));
+        nt::gapreport::after_program(
+            path,
+            outcome,
+            &kept,
+            nt::gapreport::Shape::here(firmware_name(info)),
+        );
         info!("run: end {path}");
     }
 }
 
 /// Waits for `process` (a `run=` or `lxrun=` program) to end, reports its
-/// exit status, then checks that its address space is freed.
+/// exit status, then checks that its address space is freed. Answers how
+/// it ended, for its gap report (nt::gapreport).
 ///
 /// `space` is the caller's reference to that address space, taken before
 /// the program could exit (`run_program` starts it suspended for this).
@@ -1895,7 +2074,8 @@ fn await_program(
     wait_all: bool,
     handover_requests: Option<&nt::object::ObjectRef>,
     free_before: u64,
-) {
+) -> nt::gapreport::Outcome {
+    let outcome;
     if space.is_none() {
         warn!(
             "run: {} gave its address space up before it could be held: \
@@ -1960,12 +2140,16 @@ fn await_program(
             }
             Err(_) => error!("run: out of memory"),
         }
-        match process.exit_status() {
+        outcome = match process.exit_status() {
             Some(status) => {
-                info!("run: {} finished with status {:#010x}", process.name, status.0)
+                info!("run: {} finished with status {:#010x}", process.name, status.0);
+                nt::gapreport::Outcome::Exit(status.0)
             }
-            None => warn!("run: {} ended without an exit status", process.name),
-        }
+            None => {
+                warn!("run: {} ended without an exit status", process.name);
+                nt::gapreport::Outcome::NoStatus
+            }
+        };
         if wait_all {
             wait_for_the_rest();
         }
@@ -1978,6 +2162,18 @@ fn await_program(
     let (free_after, _) = mm::frame_stats();
     // Heap slab pages are kept by design, so a few frames remain in use.
     info!("run: {} frames not returned", free_before.saturating_sub(free_after));
+    outcome
+}
+
+/// The boot's firmware, for a gap report's machine shape: what kind,
+/// never which machine.
+fn firmware_name(info: &BootInfo) -> &'static str {
+    match info.firmware {
+        Some(boot::FirmwareType::X86Bios) => "bios",
+        Some(boot::FirmwareType::Efi32 | boot::FirmwareType::Efi64) => "uefi",
+        Some(boot::FirmwareType::Sbi) => "sbi",
+        _ => "unknown",
+    }
 }
 
 /// Once the exiting threads are reaped, ours must be the last reference to
@@ -2015,4 +2211,34 @@ fn teardown_check(space: nt::platform::SharedUserSpace) {
         warn!("run: address space still referenced {} times after exit", count() - 1);
     }
     drop(space);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nul_padding;
+
+    /// Padding is the file's unwritten tail and nothing else: a NUL in
+    /// the middle of what a program wrote is the program's own.
+    #[test]
+    fn padding_is_the_unwritten_tail() {
+        assert_eq!(nul_padding(b"", false), 0);
+        assert_eq!(nul_padding(b"a line\n", false), 0);
+        assert_eq!(nul_padding(b"a line\n\0\0\0", false), 3);
+        assert_eq!(nul_padding(b"a\0line\n", false), 0);
+        assert_eq!(nul_padding(b"a\0line\n\0\0", false), 2);
+        // A file a program only preallocated has written nothing.
+        assert_eq!(nul_padding(&[0; 64], false), 64);
+    }
+
+    /// UTF-16 text keeps whole code units: an ASCII last line ends in a
+    /// zero high byte, which is the line's and not padding.
+    #[test]
+    fn utf16_padding_stops_at_a_code_unit() {
+        // "hi\n" in UTF-16LE, then two units of padding.
+        let file = b"h\0i\0\n\0\0\0\0\0";
+        assert_eq!(nul_padding(file, true), 4);
+        assert_eq!(nul_padding(file, false), 5);
+        // No padding at all, and the text's own high byte stays.
+        assert_eq!(nul_padding(b"h\0i\0\n\0", true), 0);
+    }
 }

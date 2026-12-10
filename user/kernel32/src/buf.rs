@@ -12,7 +12,7 @@ pub(crate) struct Buf<T: Copy> {
 }
 
 impl<T: Copy> Buf<T> {
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Buf { p: core::ptr::null_mut(), len: 0, cap: 0 }
     }
 
@@ -51,6 +51,13 @@ impl<T: Copy> Buf<T> {
 
     pub(crate) fn push(&mut self, item: T) -> bool {
         self.push_all(&[item])
+    }
+
+    /// The last item, taken off; None if there is none.
+    pub(crate) fn pop(&mut self) -> Option<T> {
+        self.len = self.len.checked_sub(1)?;
+        // SAFETY: `len` indexed an item before the subtraction.
+        Some(unsafe { *self.p.add(self.len) })
     }
 
     pub(crate) fn len(&self) -> usize {

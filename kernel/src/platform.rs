@@ -71,6 +71,15 @@ impl Threads for Kernel {
     fn prepare_wait(deadline: Option<u64>) {
         sched::prepare_wait(deadline)
     }
+    fn thread_state(thread: ThreadId) -> u32 {
+        sched::nt_thread_state(thread)
+    }
+    fn wait_as(class: crate::sched::WaitClass) {
+        sched::wait_as(class)
+    }
+    fn thread_stats(f: &mut dyn FnMut(&crate::sched::ThreadStats)) {
+        sched::thread_stats(f)
+    }
     fn wait() -> WakeReason {
         sched::wait()
     }
@@ -214,6 +223,9 @@ static SMBIOS: crate::sync::IrqMutex<Option<Smbios>> = crate::sync::IrqMutex::ne
 pub fn init_firmware(table: Smbios) {
     *SMBIOS.lock() = Some(table);
 }
+
+/// The machine's network is AFD's (nt::afd): no host carries requests.
+impl crate::nt::platform::Network for Kernel {}
 
 impl Firmware for Kernel {
     fn smbios() -> Option<Smbios> {

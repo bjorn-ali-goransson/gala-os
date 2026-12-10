@@ -465,7 +465,15 @@ pub fn record(service: &'static str, what: &'static str, detail: u64) {
 /// export table carries it and only the body is unwritten, which is the
 /// readiest work of the three. "reached" is not a gap at all: it is the
 /// first call that reached a method gala answers, recorded so that a
-/// program which stops in the middle of a path leaves the path it took
+/// program which stops in the middle of a path leaves the path it took,
+/// and neither is an "answered" row whose detail is zero: that is a call
+/// gala served, and this is the one kind whose own detail decides
+/// whether it is a gap.
+/// Nor is "looked up": it is one export a program asked GetProcAddress
+/// for, found or not (`<dll>!<export>(looked up by <module>)`), so that a
+/// run lists a program's dynamic imports the way its import table lists
+/// the static ones -- an import table names none of them, and the gap
+/// list and the coverage figures are read off import tables
 /// (OBSERVABILITY "Missing-features ledger").
 pub fn user_what(code: u32) -> &'static str {
     match code {
@@ -483,6 +491,31 @@ pub fn user_what(code: u32) -> &'static str {
         // thread holding it, or re-entered it (`user/gala_lock`). It is
         // what a DLL writes down instead of spinning silently.
         10 => "waited",
+        // One run-time lookup, which is not a gap either: a found export
+        // as much as an absent one, because the row exists to list what
+        // a program asks for and not what gala lacks.
+        12 => "looked up",
+        // An exception a program's own handler took: the row names where
+        // it was raised and what was thrown, and its detail is the
+        // exception code. Like "reached" it is not a gap -- nothing in
+        // gala is missing -- but nothing else in the system sees such an
+        // exception at all, because the thread is resumed and nothing
+        // faults. How many there were is in the log and not the row: a
+        // row is written per report, and the reports are the first of a
+        // kind and then each tenfold (ntdll's `handled` module,
+        // OBSERVABILITY "Handled exceptions").
+        13 => "handled",
+        // A call gala answered, with the HRESULT as its detail (0 for
+        // success): what a DLL records where a working call would
+        // otherwise leave nothing behind, so that a program stopping in
+        // the middle of a path gala answers shows how far it got. It is
+        // told from "reached", which is the first arrival at a method
+        // and says nothing of what came back, and from "other", which
+        // is a gap whatever its detail: a row of this kind is one only
+        // when its detail is a failing status, which is what lets a
+        // triage rank the gaps and not the successes (`is_gap` in
+        // `xtask/src/triage.rs`).
+        14 => "answered",
         // 5 and anything else: a gap a DLL reports without a kind of its
         // own (gala's DLLs pass 5).
         _ => "other",
@@ -508,6 +541,36 @@ fn plain_text(name: &[u8]) -> bool {
     name.iter().all(|&b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\')
 }
 
+/// A name no row can carry, as the log says it: printable ASCII as
+/// itself, the two characters a JSON string could not carry escaped,
+/// and every other byte as `\xNN`. The bytes go out as the caller
+/// passed them and none is dropped, so the name it meant reads in front
+/// of whatever followed it -- which is the whole of what the reader has
+/// to go on.
+struct Escaped<'a>(&'a [u8]);
+
+impl fmt::Display for Escaped<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for &b in self.0 {
+            match b {
+                b'"' => f.write_str("\\\"")?,
+                b'\\' => f.write_str("\\\\")?,
+                0x20..=0x7e => write!(f, "{}", b as char)?,
+                _ => write!(f, "\\x{b:02x}")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How many names that are not text one boot says in the log before the
+/// `?text` rows alone carry them. A caller whose length is wrong once is
+/// wrong on every call, and a line per call would bury the log it is
+/// there to explain; eight is enough to tell one such caller from
+/// several, and the closing line says the rest were counted.
+const MAX_SAID: usize = 8;
+static SAID: AtomicUsize = AtomicUsize::new(0);
+
 fn record_named(name: &[u8], what: &'static str, detail: u64, bulk: bool) {
     // Before the name is interned and before the entry, so that a gap
     // the filter names costs neither (`ledger_except=`).
@@ -521,6 +584,26 @@ fn record_named(name: &[u8], what: &'static str, detail: u64, bulk: bool) {
     // the name with whatever followed it, which is a caller's bug and
     // no cap of the ledger's (`ledger_test`).
     if !plain_text(name) {
+        // The row cannot carry the name, so the log must: a `?text` row
+        // on its own is a gap whose identity the one facility for
+        // naming gaps threw away, and the name is what says which DLL
+        // asked after what. Said before the entry, so that a boot the
+        // ledger's own caps cut short still names the gap.
+        let said = SAID.fetch_add(1, Ordering::Relaxed);
+        if said < MAX_SAID {
+            let len = name.len();
+            crate::warn!(
+                "ledger: a name that is not text, counted under ?text: \"{}\" \
+                 ({len} bytes, {what}, detail {detail:#x})",
+                Escaped(name)
+            );
+        } else if said == MAX_SAID {
+            crate::warn!(
+                "ledger: further names that are not text are counted under ?text \
+                 and not said here ({MAX_SAID} of them were): a caller whose \
+                 length is wrong is wrong on every call"
+            );
+        }
         add(Key { service: Service::Kernel("?text"), what, detail }, bulk);
         return;
     }
@@ -565,8 +648,100 @@ impl fmt::Display for Json<'_> {
     }
 }
 
+/// How many rows of a dump a gap report keeps (`nt::gapreport`). A
+/// report is one program's gaps and not the whole boot's, and the
+/// dump's order is the order the gaps were first hit, so the rows a
+/// report keeps are the earliest ones and it says how many it left out.
+pub const REPORT_ROWS: usize = 256;
+
+/// One line of a dump, as a gap report keeps it: the name's own bytes,
+/// so that the report needs nothing of these tables, or their locks,
+/// after the dump is over.
+#[derive(Clone, Copy)]
+pub struct Row {
+    name: [u8; USER_NAME_LEN],
+    name_len: usize,
+    /// The kind, as a dump's `what` prints it.
+    pub what: &'static str,
+    pub detail: u64,
+    pub hits: u64,
+    pub first: u64,
+    pub last: u64,
+}
+
+impl Row {
+    pub fn new(
+        name: &[u8],
+        what: &'static str,
+        detail: u64,
+        hits: u64,
+        first: u64,
+        last: u64,
+    ) -> Row {
+        let mut row =
+            Row { name: [0; USER_NAME_LEN], name_len: 0, what, detail, hits, first, last };
+        row.set_name(name);
+        row
+    }
+
+    fn set_name(&mut self, name: &[u8]) {
+        let name = &name[..name.len().min(USER_NAME_LEN)];
+        self.name[..name.len()].copy_from_slice(name);
+        self.name_len = name.len();
+    }
+
+    /// The row's service name, as the dump's `service` prints it.
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.name_len]
+    }
+}
+
+/// The lines of one dump, kept for the gap report written beside it.
+/// Both come from the one snapshot [`dump_keeping`] takes, so a report
+/// can never disagree with the `ledger:` lines in the log next to it.
+#[derive(Default)]
+pub struct Kept {
+    pub rows: Vec<Row>,
+    /// Rows the cap or the heap left out, so a report says how much of
+    /// the dump it carries.
+    pub left_out: usize,
+}
+
+impl Kept {
+    pub fn new() -> Self {
+        Kept::default()
+    }
+
+    fn keep(&mut self, row: Row) {
+        if self.rows.len() == REPORT_ROWS || self.rows.try_push(row).is_err() {
+            self.left_out += 1;
+        }
+    }
+}
+
+/// An entry as a kept row, with the name it prints under.
+fn row_of(entry: &Entry) -> Row {
+    let mut row =
+        Row::new(&[], entry.key.what, entry.key.detail, entry.hits, entry.first, entry.last);
+    match entry.key.service {
+        Service::Kernel(name) => row.set_name(name.as_bytes()),
+        Service::User(i) => {
+            let table = USER.lock();
+            row.set_name(table.name(i).map_or(&[][..], Name::text));
+        }
+    }
+    row
+}
+
 /// Prints every entry as a `ledger: {...}` line and clears the table.
 pub fn dump() {
+    dump_keeping(None);
+}
+
+/// [`dump`], keeping its lines in `keep` for the gap report written
+/// beside it (`nt::gapreport`): the `?except` lines are not among them,
+/// being a developer's boot option and no gap of the program's.
+pub fn dump_keeping(mut keep: Option<&mut Kept>) {
     PRINTING.fetch_add(1, Ordering::SeqCst);
     let (entries, more, dropped, overflow) = {
         let mut ledger = LEDGER.lock();
@@ -580,6 +755,9 @@ pub fn dump() {
     };
     for entry in entries.iter().flatten().chain(more.iter()) {
         crate::kprintln!("ledger: {}", Json(entry));
+        if let Some(kept) = &mut keep {
+            kept.keep(row_of(entry));
+        }
     }
     // What was dropped, by kind, so that a lost gap is told from the
     // bulk reports the caps are there to drop: "?full" is a table with
@@ -595,6 +773,9 @@ pub fn dump() {
         crate::kprintln!(
             r#"ledger: {{"service":"{service}","what":"{what}","detail":0,"hits":{hits},"first":0,"last":0}}"#
         );
+        if let Some(kept) = &mut keep {
+            kept.keep(Row::new(service.as_bytes(), what, 0, hits, 0, 0));
+        }
     }
     // What each text of `ledger_except=` kept out of this dump, the
     // texts that kept out nothing included: a name a dump does not
@@ -628,6 +809,9 @@ pub fn dump() {
         crate::kprintln!(
             r#"ledger: {{"service":"?","what":"ledger full","detail":0,"hits":{rest},"first":0,"last":0}}"#
         );
+        if let Some(kept) = &mut keep {
+            kept.keep(Row::new(b"?", "ledger full", 0, rest, 0, 0));
+        }
     }
     // The last dump out gives back the names only its copy used. A dump
     // that starts later takes its copy under LEDGER after this, so it
@@ -954,6 +1138,28 @@ mod tests {
         assert!(!plain_text(b"a\"b"));
         assert!(!plain_text(br"a\b"));
         assert!(!plain_text("café".as_bytes()));
+    }
+
+    /// And such a name still reads in the log, which is the only place
+    /// it can: the bytes as the caller passed them, the ones that are
+    /// not text escaped, so that the name it meant reads in front of
+    /// whatever followed it.
+    #[test]
+    fn a_name_that_is_not_text_still_reads_in_the_log() {
+        assert_eq!(
+            alloc::format!("{}", Escaped(b"ledger_test.exe!\0\0bad")),
+            r"ledger_test.exe!\x00\x00bad"
+        );
+        // The two characters a row's name cannot hold.
+        assert_eq!(alloc::format!("{}", Escaped(b"a\"b")), r#"a\"b"#);
+        assert_eq!(alloc::format!("{}", Escaped(br"a\b")), r"a\\b");
+        // Text that is not ASCII goes out byte by byte, not lost.
+        assert_eq!(alloc::format!("{}", Escaped("café".as_bytes())), r"caf\xc3\xa9");
+        // A name a row can carry reads as itself.
+        assert_eq!(
+            alloc::format!("{}", Escaped(b"kernel32.dll!CreateFileW")),
+            "kernel32.dll!CreateFileW"
+        );
     }
 
     /// A text is a part of a name and is compared without regard to

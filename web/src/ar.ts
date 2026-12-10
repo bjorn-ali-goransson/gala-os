@@ -1,7 +1,9 @@
 // The Arabic page's texts, keyed by the English text they translate
 // (i18n.tsx). A change to an English text in content.ts, App.tsx,
 // Diagrams.tsx or head.ts needs its entry here changed with it: the
-// build fails naming each English text that has no Arabic. Names of
+// build fails naming each English text that has no Arabic. So does a
+// new or retitled row in docs/ROADMAP.md's status tables, whose titles
+// the roadmap section shows (roadmap.ts; WORKFLOW "The website"). Names of
 // programs, APIs and code stay in Latin script, inside the Arabic.
 export const ar: Record<string, string> = {
   "gala — a Rust kernel that runs Windows programs":
@@ -244,12 +246,12 @@ export const ar: Record<string, string> = {
     "مكدسات النواة وتبديل السياق والمُجدول، على كل معالج، مع الأولويات والتقارب كما تضبطها برامج Windows.",
   "The CPU's counter is calibrated against a reference timer and checked against the real-time clock, so the whole system agrees on the time.":
     "يُعايَر عدّاد المعالج مقابل مؤقت مرجعي ويُتحقّق منه مقابل ساعة الوقت الحقيقي، فيتّفق النظام كله على الوقت.",
-  "C: as a case-insensitive file system with Windows' share modes, kept on a virtio disk as a log that is replayed at the next boot, written back lazily.":
-    "C: نظام ملفات غير حسّاس لحالة الأحرف مع أنماط المشاركة في Windows، محفوظ على قرص virtio كسجل يُعاد تنفيذه عند الإقلاع التالي، ويُكتب بشكل مؤجّل.",
-  "A virtio network card and a TCP/IP stack (smoltcp), with loopback. TCP and UDP, IPv4 and the IPv6 loopback.":
-    "بطاقة شبكة virtio ومكدس TCP/IP ‏(smoltcp)، مع الحلقة الراجعة. TCP وUDP، وIPv4 والحلقة الراجعة في IPv6.",
-  "The bootloader's framebuffer or a virtio-gpu, a PS/2 keyboard and mouse.":
-    "مخزن إطارات مُحمّل الإقلاع أو virtio-gpu، ولوحة مفاتيح وفأرة PS/2.",
+  "C: as a case-insensitive file system with Windows' share modes, kept on a virtio, NVMe or AHCI disk as a log that is replayed at the next boot, written back lazily.":
+    "C: نظام ملفات غير حسّاس لحالة الأحرف مع أنماط المشاركة في Windows، محفوظ على قرص virtio أو NVMe أو AHCI كسجل يُعاد تنفيذه عند الإقلاع التالي، ويُكتب بشكل مؤجّل.",
+  "A virtio network card or a USB Ethernet adapter (CDC-ECM or NCM) and a TCP/IP stack (smoltcp), with loopback. TCP and UDP, IPv4 and the IPv6 loopback.":
+    "بطاقة شبكة virtio أو محوّل إيثرنت USB ‏(CDC-ECM أو NCM) ومكدس TCP/IP ‏(smoltcp)، مع الحلقة الراجعة. TCP وUDP، وIPv4 والحلقة الراجعة في IPv6.",
+  "The bootloader's framebuffer or a virtio-gpu, a PS/2 or USB keyboard and mouse.":
+    "مخزن إطارات مُحمّل الإقلاع أو virtio-gpu، ولوحة مفاتيح وفأرة PS/2 أو USB.",
   "The running kernel hands the machine to a new kernel image without a reboot, a newer build included, and the programs keep running: blocked threads are reissued and open TCP and UDP connections survive.":
     "تسلّم النواة العاملة الجهاز إلى صورة نواة جديدة دون إعادة تشغيل، حتى لو كانت إصدارًا أحدث، وتستمر البرامج في العمل: تُعاد الطلبات المعلّقة للخيوط المحجوبة وتبقى اتصالات TCP وUDP المفتوحة.",
   "Consoles, jobs, pipe and completion-port requests in flight, the desktop and its windows, IPv6 and raw sockets. While a program uses one of these, a handover refuses and says why.":
@@ -278,8 +280,8 @@ export const ar: Record<string, string> = {
     "تعمل برامج x86 كما على Windows بمعمارية 64 بت، عبر ntdll وkernel32 ومكتبة تشغيل C وuser32 وgdi32 بمعمارية 32 بت.",
   "GDI, Direct2D's shapes and WIC's images drawn in software, OpenGL and Vulkan on Mesa's llvmpipe and lavapipe, shown through a virtio-gpu.":
     "GDI وأشكال Direct2D وصور WIC مرسومة برمجيًا، وOpenGL وVulkan على llvmpipe وlavapipe من Mesa، معروضة عبر virtio-gpu.",
-  "Direct3D over Vulkan through DXVK and vkd3d-proton, in software first. Direct3D 11 works through DXVK on lavapipe: a device and a swap chain clear, copy and present into a window on the desktop. Drawing with shaders comes next, then Direct3D 9, 10 and 12.":
-    "Direct3D فوق Vulkan عبر DXVK وvkd3d-proton، برمجيًا أولًا. يعمل Direct3D 11 عبر DXVK على lavapipe: جهاز وسلسلة تبديل يمسحان وينسخان ويعرضان داخل نافذة على سطح المكتب. يليه الرسم بالمظلّلات، ثم Direct3D 9 و10 و12.",
+  "Direct3D over Vulkan through DXVK and vkd3d-proton, in software first. Direct3D 11 works through DXVK on lavapipe: a device and a swap chain clear, copy and present into a window on the desktop, and one device can hand a texture to another the way Office draws its panes. Drawing with shaders comes next, then Direct3D 9, 10 and 12.":
+    "Direct3D فوق Vulkan عبر DXVK وvkd3d-proton، برمجيًا أولًا. يعمل Direct3D 11 عبر DXVK على lavapipe: جهاز وسلسلة تبديل يمسحان وينسخان ويعرضان داخل نافذة على سطح المكتب، ويستطيع جهاز أن يمنح نسيجًا لجهاز آخر كما يرسم Office ألواحه. يليه الرسم بالمظلّلات، ثم Direct3D 9 و10 و12.",
   "Drawing and presenting on a real or virtual graphics card instead of the processor.":
     "الرسم والعرض على بطاقة رسوميات حقيقية أو افتراضية بدلًا من المعالج.",
   "The Linux personality":
@@ -302,8 +304,8 @@ export const ar: Record<string, string> = {
     "shasha (بالعربية «شاشة») هي الواجهة الرسومية لـ gala. كل ما تفعله يمكن فعله أيضًا بالأمر gala، ولا يشغّلها الخادم أبدًا.",
   "Windows, a taskbar, a start menu with search, snapping, wallpapers, UI Automation for testers and screen readers.":
     "النوافذ، وشريط المهام، وقائمة ابدأ مع البحث، والإلصاق، وخلفيات الشاشة، وUI Automation للمختبرين وقارئات الشاشة.",
-  "One list for Windows and Linux processes alike, Linux ones grouped by distribution, with CPU, memory, performance graphs and “Not responding”, and an End task button that works on either kind.":
-    "قائمة واحدة لعمليات Windows وLinux على حدّ سواء، تُجمَّع عمليات Linux حسب التوزيعة، مع المعالج والذاكرة ورسوم الأداء و«لا يستجيب»، وزر «إنهاء المهمة» يعمل على النوعين.",
+  "One list for Windows and Linux processes alike, Linux ones grouped by distribution, with CPU, memory, performance graphs and “Not responding”, an End task button that works on either kind, a Statistics view with every thread's percentiles and what it is waiting on, and a Copy button that puts a view on the clipboard as text.":
+    "قائمة واحدة لعمليات Windows وLinux على حدّ سواء، تُجمّع عمليات Linux حسب التوزيعة، مع المعالج والذاكرة ورسوم الأداء و«لا يستجيب»، وزر «إنهاء المهمة» يعمل على النوعين، وعرض «الإحصائيات» مع مئينات كل خيط وما ينتظره، وزر «نسخ» ينقل العرض إلى الحافظة نصًا.",
   "A process's threads with their stacks, its open handles, and a dump file, from the task manager.":
     "خيوط العملية مع مكدساتها، ومقابضها المفتوحة، وملف تفريغ، من مدير المهام.",
   "One tree for the Windows drives and each Linux distribution, with search, copy, paste, rename, delete, properties with Linux permissions, and folders that update live.":
@@ -338,8 +340,8 @@ export const ar: Record<string, string> = {
     "عملياتهما تُحمَّل وتعمل",
   "Word and Excel windows":
     "نوافذ Word وExcel",
-  "Word puts its window up, then stops for want of a rendering device":
-    "يعرض Word نافذته، ثم يتوقف لغياب جهاز للتصيير",
+  "Word's frame and its dialog are on screen; the dialog's own picture is still not carried onto it":
+    "إطار Word ومربع حواره ظاهران على الشاشة؛ أمّا صورة مربع الحوار نفسها فلم تُنقل إليه بعد",
   "Shapes and images":
     "الأشكال والصور",
   "Direct2D and WIC in software":
@@ -350,8 +352,8 @@ export const ar: Record<string, string> = {
     "عبر DirectWrite",
   "Direct3D 11 in software":
     "Direct3D 11 برمجيًا",
-  "DXVK over Mesa's lavapipe presents to a window; shaders next":
-    "DXVK فوق lavapipe من Mesa يعرض داخل نافذة؛ المظلّلات تاليًا",
+  "DXVK over Mesa's lavapipe presents and shares textures; shaders next":
+    "DXVK فوق lavapipe من Mesa يعرض ويشارك الأنسجة؛ المظلّلات تاليًا",
   "The new Outlook":
     "Outlook الجديد",
   "WebView2 and MSIX packages":
@@ -384,6 +386,8 @@ export const ar: Record<string, string> = {
     "وضع المستخدم",
   "156 x64 test programs and 40 Linux ones pass as ARM64 builds":
     "156 برنامج اختبار x64 و40 برنامجًا لـ Linux تنجح كبُنى ARM64",
+  "72 x64 test programs and 41 32-bit x86 ones run on ARM64, translated by the kernel's JIT, chained block to block and kept right when code changes, with its interpreter for the rest":
+    "72 برنامج اختبار x64 و41 برنامجًا لـ x86 بـ 32 بت تعمل على ARM64، يترجمها JIT النواة كتلةً بكتلة وتبقى صحيحة حين تتغيّر الشيفرة، ومفسّرها لما تبقّى",
   "x64 programs on ARM":
     "برامج x64 على ARM",
   "binary translation":
@@ -486,8 +490,8 @@ export const ar: Record<string, string> = {
     "binder وبيئة تشغيل Android والرسوميات البرمجية، بدءًا بصور x86_64",
   "every system action described once, so AI clients can use it as a tool and the start menu can take requests in plain language":
     "كل إجراء في النظام موصوف مرة واحدة، فيستخدمه عملاء الذكاء الاصطناعي أداةً، وتتلقى قائمة ابدأ الطلبات بلغة عادية",
-  "virtio-sound with WASAPI on top; xHCI with keyboards, mice and storage":
-    "virtio-sound وفوقه WASAPI؛ وxHCI مع لوحات المفاتيح والفئران والتخزين",
+  "virtio-sound with WASAPI on top; USB storage, hubs and hot plug (USB keyboards and mice already work)":
+    "virtio-sound وفوقه WASAPI؛ وتخزين USB والموزّعات والتوصيل أثناء التشغيل (لوحات مفاتيح USB وفئرانها تعمل بالفعل)",
   "boot the USB image to the desktop and install gala onto the machine's disk, which then boots it by itself":
     "إقلاع صورة USB حتى سطح المكتب وتثبيت gala على قرص الجهاز، الذي يُقلعه بعدها بنفسه",
   "disk, USB, network and power drivers, so a laptop runs gala and takes every update by itself":
@@ -708,8 +712,8 @@ export const ar: Record<string, string> = {
     "قيد العمل",
   "The machine":
     "الآلة",
-  "A PC or a virtual machine: UEFI or BIOS · virtio disk, network and display · PS/2":
-    "حاسوب شخصي أو آلة افتراضية: UEFI أو BIOS · قرص وشبكة وعرض عبر virtio · PS/2",
+  "A PC or a virtual machine: UEFI or BIOS · virtio, NVMe or AHCI disk · virtio or USB Ethernet network · virtio display · PS/2 or USB input":
+    "حاسوب شخصي أو آلة افتراضية: UEFI أو BIOS · قرص virtio أو NVMe أو AHCI · شبكة virtio أو إيثرنت USB · عرض virtio · إدخال PS/2 أو USB",
   "Windows programs are on the left and Linux programs on the right. Both go down to the same core. Everything below the boundary is gala's own design.":
     "برامج Windows على اليمين وبرامج Linux على اليسار. كلاهما ينزل إلى اللبّ نفسه. وكل ما تحت الحد من تصميم gala الخاص.",
   "user mode":
@@ -800,10 +804,10 @@ export const ar: Record<string, string> = {
     "شاشة إقلاع gala، ثم سجل أحداثها يتمرّر أثناء بدء التشغيل، ثم سطح مكتبها مع شريط المهام وقائمة ابدأ. للخروج، اضغط مطولًا على زر التشغيل حتى ينطفئ الحاسوب وأخرج الذاكرة: عندها يبدأ الحاسوب نظامه المعتاد.",
   "It is tested in virtual machines, booted from a USB stick under BIOS and UEFI, but not yet on physical PCs: expect some not to start it. What the screen shows when one stops is worth reporting.":
     "إنها مُختبَرة في آلات افتراضية، بإقلاع من ذاكرة USB عبر BIOS وUEFI، لكن ليس بعدُ على حواسيب فعلية: توقّع ألّا يشغّلها بعضها. وما تعرضه الشاشة حين يتوقف أحدها يستحق الإبلاغ عنه.",
-  "The keyboard and mouse work where they reach gala as PS/2 devices: a laptop's built-in keyboard often does, and many PCs present USB ones that way while their firmware's USB legacy support is on. gala's own USB driver is planned.":
-    "تعمل لوحة المفاتيح والفأرة حين تصلان إلى gala كأجهزة PS/2: وهذا حال لوحة المفاتيح المدمجة في الحواسيب المحمولة غالبًا، وتقدّم حواسيب كثيرة أجهزة USB بهذه الطريقة ما دام دعم USB القديم في برنامجها الثابت مفعّلًا. أما مُشغّل USB الخاص بـ gala فمُخطّط.",
-  "There is no network on a physical PC yet, and no sound.":
-    "لا شبكة على الحاسوب الفعلي بعد، ولا صوت.",
+  "The keyboard and mouse work as PS/2 devices, or as USB ones plugged in before gala starts (gala's own USB driver reads them, tested in virtual machines; no USB hubs yet, so a keyboard behind a hub or a dock is not seen unless the firmware presents it as PS/2).":
+    "تعمل لوحة المفاتيح والفأرة كأجهزة PS/2، أو كأجهزة USB موصولة قبل بدء gala (يقرؤها مُشغّل USB الخاص بـ gala، وقد اختُبر في آلات افتراضية؛ ولا موزّعات USB بعد، فلوحة مفاتيح خلف موزّع أو منصة توصيل لا تُرى ما لم يقدّمها البرنامج الثابت كجهاز PS/2).",
+  "There is no network on a physical PC yet (a USB Ethernet adapter is driven, tested in virtual machines, but gala does not yet ask for an address by DHCP), and no sound.":
+    "لا شبكة على الحاسوب الفعلي بعد (يُشغَّل محوّل إيثرنت USB، وقد اختُبر في الآلات الافتراضية، لكن gala لا تطلب عنوانًا عبر DHCP بعد)، ولا صوت.",
   "Run it from a USB stick":
     "شغّله من ذاكرة USB",
   "You need":
@@ -874,6 +878,10 @@ export const ar: Record<string, string> = {
     "حدود boot-test على زمن تشغيل الآلة الافتراضية",
   "Ledger, event stream, backtraces, benchmarks":
     "السجل وتدفق الأحداث وتتبّع المكدس وقياسات الأداء",
+  "Window pictures without a screen":
+    "صور النوافذ دون شاشة",
+  "A hung run's own logs":
+    "سجلات التشغيل المعلّق نفسه",
   "gala-um":
     "gala-um",
   "gala-um: more than one NT process":
@@ -1018,4 +1026,90 @@ export const ar: Record<string, string> = {
     "اللقطات: أجهزة كاملة، ثم برامج مفردة، من سطر الأوامر",
   "Windows drivers, staged and isolated":
     "مشغّلات Windows، مرحلية ومعزولة",
+  "Run it in your browser":
+    "شغّلها في متصفحك",
+  "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per thread, the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly. It runs on this site; making programs fast there is under way.":
+    "منصة ثالثة إلى جانب العتاد المجرّد وLinux: النواة مترجمة إلى WebAssembly، لكل خيط Web Worker خاص به، وسطح المكتب مرسوم على canvas، وبرامج Windows يشغّلها مفسّر لتعليمات x86-64 وتُترجَم شيفرتها الأكثر تنفيذًا إلى WebAssembly. تعمل على هذا الموقع، والعمل جارٍ على جعل البرامج سريعة فيها.",
+  "In your browser, or from bootable images of the latest build for a virtual machine or a PC. The images are early developer images: they show the kernel booting and running programs, not a desktop to use yet.":
+    "في متصفحك، أو من صور قابلة للإقلاع لأحدث بناء، لآلة افتراضية أو لحاسوب شخصي. الصور نسخ مبكرة للمطوّرين: تُظهر النواة وهي تُقلع وتشغّل البرامج، لا سطح مكتب للاستخدام بعد.",
+  "gala in your browser":
+    "gala في متصفحك",
+  "The real kernel, compiled to WebAssembly, in a browser tab: its desktop on a canvas and real Windows programs on its start menu. Nothing to install.":
+    "النواة الحقيقية، مترجمة إلى WebAssembly، في لسان من ألسنة المتصفح: سطح مكتبها على canvas، وبرامج Windows حقيقية في قائمة ابدأ. لا شيء لتثبيته.",
+  "Performance sweeps":
+    "مسوح الأداء",
+  "TCP buffers that grow: receive window auto-tuning":
+    "مخازن TCP تكبر: الضبط التلقائي لنافذة الاستقبال",
+  "gala in a web browser: a WebAssembly backend":
+    "gala في متصفح الويب: واجهة خلفية بـWebAssembly",
+  "The gala kernel compiled to WebAssembly, running in a browser tab: its desktop on a canvas and real 64-bit Windows programs on its start menu, interpreted. Nothing to install.":
+    "نواة gala مترجمة إلى WebAssembly، تعمل في لسان من ألسنة المتصفح: سطح مكتبها على canvas، وبرامج Windows حقيقية بـ64 بت في قائمة ابدأ، تعمل بالتفسير. لا شيء لتثبيته.",
+  "The real gala kernel in a browser tab, compiled to WebAssembly, running real Windows programs. Slow on purpose.":
+    "نواة gala الحقيقية في لسان متصفح، مترجمة إلى WebAssembly، تشغّل برامج Windows حقيقية. بطيئة عن قصد.",
+  "Installing the page's service worker, then reloading once…":
+    "تثبيت عامل الخدمة (service worker) الخاص بالصفحة، ثم إعادة تحميلها مرة واحدة…",
+  "Downloading: {got} of {total}":
+    "التنزيل: {got} من {total}",
+  "Starting the kernel…":
+    "تشغيل النواة…",
+  "Live: the desktop was up {ms} after the download.":
+    "تعمل: ظهر سطح المكتب بعد {ms} من انتهاء التنزيل.",
+  "gala stopped: {why}":
+    "توقفت gala: {why}",
+  "This browser cannot run gala here:":
+    "لا يستطيع هذا المتصفح تشغيل gala هنا:",
+  "it has no service workers on this page (a private window in Firefox turns them off, and so can a browser's settings), so the page cannot be made cross-origin isolated.":
+    "لا يتيح عمّال الخدمة (service workers) في هذه الصفحة (النافذة الخاصة في Firefox تعطّلها، وكذلك قد تفعل إعدادات المتصفح)، فلا يمكن جعل الصفحة معزولة عن المصادر الأخرى (cross-origin isolated).",
+  "the page was reloaded under its service worker but is still not cross-origin isolated, which this browser has not done for it.":
+    "أُعيد تحميل الصفحة تحت عامل الخدمة الخاص بها، لكنها ما زالت غير معزولة عن المصادر الأخرى (cross-origin isolated)، ولم يفعل هذا المتصفح ذلك لها.",
+  "it lacks {what}.":
+    "ينقصه {what}.",
+  "The real kernel, running in this tab. Slow for now.":
+    "النواة الحقيقية، تعمل في هذا التبويب. بطيئة حاليًا.",
+  "A program asked for {url}, but the browser gave this page no answer it may read: the server does not let other sites' pages read its answers (CORS), or there was no answer at all.":
+    "طلب برنامج {url}، لكن المتصفح لم يعطِ هذه الصفحة جوابًا يحق لها قراءته: إما أن الخادم لا يسمح لصفحات المواقع الأخرى بقراءة أجوبته (CORS)، وإما أنه لم يكن ثمة جواب أصلًا.",
+  "A program asked for {url}, but a secure page may not make plain http requests; the program would need the https address.":
+    "طلب برنامج {url}، لكن الصفحة الآمنة لا يحق لها إرسال طلبات http غير المشفرة؛ يحتاج البرنامج إلى عنوان https.",
+  "Send every request through a CORS proxy:":
+    "مرّر كل الطلبات عبر وسيط CORS:",
+  "Use":
+    "استخدم",
+  "Close":
+    "أغلق",
+  "Requests now go through {proxy}.":
+    "تمر الطلبات الآن عبر {proxy}.",
+  "What is gala?":
+    "ما gala؟",
+  "Show the kernel's log":
+    "أظهر سجل النواة",
+  "Hide the kernel's log":
+    "أخفِ سجل النواة",
+  "This is the gala kernel itself, compiled to WebAssembly and running in this tab: the same NT layer, window manager and desktop that boot on a PC, drawn on a canvas. The programs on its start menu are real 64-bit Windows programs, their x86-64 code interpreted one instruction at a time and, where it runs often, translated to WebAssembly.":
+    "هذه نواة gala نفسها، مترجمة إلى WebAssembly وتعمل في هذا اللسان: طبقة NT نفسها، ومدير النوافذ وسطح المكتب نفسهما اللذان يُقلعان على الحاسوب، مرسومة على canvas. والبرامج في قائمة ابدأ برامج Windows حقيقية بـ64 بت، يفسّر شيفرتها x86-64 مفسّرٌ تعليمةً تعليمةً، ويُترجَم ما يتكرر تنفيذه منها إلى WebAssembly.",
+  "Slow on purpose. The kernel and the desktop run as WebAssembly, close to native speed, but a Windows program's code is interpreted until it has run often enough to be translated to WebAssembly: File Explorer takes about eight seconds to open, and Task Manager longer. Translating more of x86-64, and off the program's thread, is next.":
+    "بطيئة عن قصد. النواة وسطح المكتب يعملان بـWebAssembly بسرعة قريبة من السرعة الأصلية، أما شيفرة برنامج Windows فتُفسَّر إلى أن يتكرر تنفيذها بما يكفي لتُترجَم إلى WebAssembly: يستغرق مستكشف الملفات نحو ثماني ثوانٍ ليفتح، ومدير المهام أطول. والخطوة التالية ترجمة المزيد من x86-64، وخارج خيط البرنامج.",
+  "Start gala":
+    "شغّل gala",
+  "Downloads about {size} the first time.":
+    "تُنزّل نحو {size} في المرة الأولى.",
+  "Built from commit {commit} on {date}.":
+    "مبنية من الإيداع (commit) {commit} في {date}.",
+  "gala's desktop. Click it to give it the keyboard.":
+    "سطح مكتب gala. انقره لتعطيه لوحة المفاتيح.",
+  "Windows key":
+    "مفتاح Windows",
+  "State dump to the log":
+    "تفريغ الحالة إلى السجل",
+  "The start menu opens with the Windows key (or the button below the screen) or a click on the start button.":
+    "تُفتح قائمة ابدأ بمفتاح Windows (أو بالزر تحت الشاشة) أو بنقرة على زر ابدأ.",
+  "Command Prompt, the Hello window, Task Manager and File Explorer start from its tiles; Win+E opens File Explorer.":
+    "موجّه الأوامر ونافذة الترحيب ومدير المهام ومستكشف الملفات تبدأ من مربعاتها، وWin+E يفتح مستكشف الملفات.",
+  "Everything runs in your browser: no server runs anything for the page, and gala's disk lives in the tab's memory, gone when you close it.":
+    "كل شيء يعمل في متصفحك: لا خادم يشغّل شيئًا للصفحة، وقرص gala يعيش في ذاكرة اللسان ويزول حين تغلقه.",
+  "A current Chrome, Edge or Firefox on a computer, with a few hundred megabytes of memory to spare. Tested in Chromium; Firefox and Safari are not checked yet, and phones are not expected to manage.":
+    "إصدار حديث من Chrome أو Edge أو Firefox على حاسوب، مع بضع مئات من الميغابايتات من الذاكرة المتاحة. جُرّبت في Chromium، ولم يُتحقق بعد من Firefox وSafari، ولا يُتوقع أن تقدر عليها الهواتف.",
+  "The kernel's threads share one memory, which browsers allow only on a page that is cross-origin isolated. The server has to ask for that with two headers, and GitHub Pages, which serves this site, cannot send them. So the page installs a small service worker that adds them to this page's own files, and reloads once. It covers this page only, nothing else on gala-os.com.":
+    "خيوط النواة تتشارك ذاكرة واحدة، ولا تسمح المتصفحات بذلك إلا في صفحة معزولة عن المصادر الأخرى (cross-origin isolated). وعلى الخادم أن يطلب ذلك بترويستين، وGitHub Pages التي تخدم هذا الموقع لا تستطيع إرسالهما. لذلك تثبّت الصفحة عامل خدمة (service worker) صغيرًا يضيفهما إلى ملفات هذه الصفحة وحدها، ثم تُعيد تحميلها مرة واحدة. ولا يشمل إلا هذه الصفحة، لا شيء غيرها على gala-os.com.",
+  "In a web browser":
+    "في متصفح الويب",
 };

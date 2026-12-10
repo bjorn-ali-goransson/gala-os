@@ -48,6 +48,7 @@ kernel/                 the kernel (crate `kernel`, target x86_64-unknown-none)
   src/unix.rs           AF_UNIX sockets as core objects (seam 5): names, connections, rights in flight
   src/display/          virtio-gpu (`display=virtio`): protocol, driver (host-tested), PCI transport
   src/input.rs          PS/2 keyboard and mouse polling for the desktop
+  src/usb/              xHCI host controller and HID keyboards and mice (host-tested)
   src/nt/               NT personality: PE loader, processes, objects, syscalls, registry, ...
   src/nt/platform.rs    the seam: traits for what nt needs from the machine
   src/nt/abi/           Windows' ABI on this architecture (x64/: CONTEXT, frames, ...)
@@ -56,6 +57,10 @@ kernel/                 the kernel (crate `kernel`, target x86_64-unknown-none)
   src/lx/               the Linux personality's groundwork (ROADMAP LX)
   src/lx/machine/       Linux's ABI on this architecture (x86_64.rs: registers, signal frame)
   src/hosted/           gala-um's platform (feature `hosted`; memfd, host threads, signals) [unsafe allowed]
+  src/web/              the browser's platform (feature `web`, wasm32; Workers, the web block) [unsafe allowed]
+  src/arch/x64_frames.rs  x86-64's register frames and XSAVE layout (x86_64 and wasm32's guest)
+  src/arch/soft_space.rs  a user address space as a software page table (gala-um, web)
+  src/scancode.rs       PC keyboard scan codes (set 1) to virtual keys
 user/                   freestanding Windows programs and DLLs (x86_64-pc-windows-msvc)
   ntrt/                 tiny runtime: ntdll-shaped syscall stubs, PEB access, and the
                         panic handler (`<program>: panic at <file>:<line>:<col>: <message>`,
@@ -66,6 +71,9 @@ user/                   freestanding Windows programs and DLLs (x86_64-pc-window
   <dll>/                gala's system DLLs ("gala's system DLLs" below)
   bin/                  the built test binaries, checked in (`cargo xtask export-tests`)
 um/                     gala-um: Windows programs in a Linux process (docs/GALA_UM.md)
+kernel/x64emu/          the x86-64 user-mode interpreter ("The x86-64 interpreter")
+kernel/x64jit/          x86-64 to ARM64 translation ("The x64 JIT on ARM64")
+wasm/                   gala in WebAssembly: the module's exports, wasm/js its loader and page (docs/GALA_WEB.md) [unsafe allowed]
 xtask/                  host tool: build ISO, run QEMU, boot tests, audits
 ```
 
@@ -78,7 +86,14 @@ block with a `SAFETY:` comment, and each exposing safe APIs:
 - `arch` and `boot` (hardware and bootloader);
 - `mm/heap.rs` (a global allocator cannot be safe);
 - `sched/switch.rs` (the context switch);
-- `hosted` (gala-um's platform, feature `hosted`).
+- `hosted` (gala-um's platform, feature `hosted`);
+- `web` (the browser's platform, feature `web`), and the top-level
+  `wasm/` crate (the module's exports, its boot thread's storage);
+- the x86-64 interpreter's native oracle (`kernel/x64emu/tests/native.rs`,
+  a test crate of its own: `asm!` blocks running one instruction on
+  rax, rcx, rdx and RFLAGS), and the x64 JIT's in the same way
+  (`kernel/x64jit/tests/diff.rs`); the interpreter and the translator
+  themselves forbid `unsafe`.
 
 The NT personality, including its system-call layer, is safe Rust today;
 its ABI layer is the one further place that may be allowed `unsafe`
@@ -91,11 +106,23 @@ line, calibration arithmetic, ...) is unit-tested on the host with
 
 Everything that depends on the processor architecture is in
 `kernel/src/arch`, behind one interface each architecture implements in
-its own module, selected by `target_arch` (x86_64; aarch64, a stub).
-The kernel's aarch64 check (CI's Clippy step: `cargo clippy -p kernel
---target aarch64-unknown-none-softfloat`) builds everything else against the stub,
-so code outside `arch` that names an x86-64 type, register, instruction,
-`asm!` or `core::arch::x86_64` fails to build. What an architecture
+its own module, selected by `target_arch` (x86_64, aarch64; wasm32, the
+web platform's, without a processor: "The web platform"). The kernel's
+aarch64 check (CI's Clippy step: `cargo clippy -p kernel --target
+aarch64-unknown-none-softfloat`) builds everything else for another
+architecture, so code outside `arch` that names an x86-64 type,
+register, instruction, `asm!` or `core::arch::x86_64` fails to build.
+
+The processor the kernel runs on and the one its programs run on are
+two things: on wasm32 the programs stay x86-64 code (run by an
+interpreter, ROADMAP WA). Code about the programs' instruction set (the
+`nt::abi` and `lx::machine` x64 modules, the CPUID the programs see)
+is selected by the `guest_x64` cfg (x86_64 or wasm32; kernel/build.rs),
+and x86-64's register frames, selectors, vectors and XSAVE layout live
+in `arch/x64_frames.rs`, which x86_64 and wasm32 share. A software
+page table (`arch/soft_space.rs`, `SoftSpace<M: Mirror>`) is the user
+address space of the platforms without the kernel's paging: gala-um's
+mirror places each page in the host process, the web's places none. What an architecture
 provides (the module names neutral code uses):
 
 - **Registers** (`syscall`, `interrupts`): `UserRegs` (a thread's user
@@ -139,8 +166,12 @@ KUSER_SHARED_DATA's processor fields, the registry's processor
 identity, the crash report's registers) and `lx::machine` (x86_64:
 argument registers, restart, start registers, AT_PLATFORM/AT_HWCAP, the
 signal frame; the system call table is `lx/syscalls.rs`). Their aarch64
-counterparts are stubs (`nt/abi/arm64.rs`, `lx/machine/aarch64.rs`,
-`lx/syscalls_aarch64.rs`).
+counterparts are `nt/abi/arm64`, `lx/machine/aarch64.rs` and
+`lx/syscalls_aarch64.rs`. The NT layer reaches its ABI through
+`nt::abi`'s facade, per process (`abi::Guest`, `Process::guest`, fixed
+at creation from the image's machine): the architecture's own
+(`native`), or on the aarch64 kernel x64's for an x64 process ("x64
+programs on ARM64").
 
 By nature x86-64 only: gala-um's host side (`hosted`, a Linux x86-64
 process's signal contexts; `compile_error!` elsewhere). WOW64's NT part
@@ -241,12 +272,13 @@ faults, its exit).
   TLS base. Invariant: every return to EL0 goes through
   `syscall::for_user` (EL0t, the condition flags only, and an NT
   thread's x18 its TEB), whatever set the registers: NtContinue's
-  CONTEXT, an exception handler, the hook. A process's image must be
-  the architecture's machine (`arch::runs_machine`: ARM64 here; x64 and
-  x86 wait for XT): the program's own (`PeImage::parse`) and a process
-  made from an image section (`process::spawn`, `ImageInfo::machine`:
+  CONTEXT, an exception handler, the hook. A process's image must be a
+  machine the architecture runs (`arch::runs_machine`: ARM64, and x64
+  through the interpreter, "x64 programs on ARM64" below; x86 waits for
+  XT step 4): the program's own (`PeImage::parse`) and a process made
+  from an image section (`process::spawn`, `ImageInfo::machine`:
   STATUS_INVALID_IMAGE_FORMAT, logged `its image is for machine ...`),
-  so x64 code is never jumped into. Invariant: a thread's saved
+  so x64 code is never jumped into at EL0. Invariant: a thread's saved
   registers while it is in a system call (`thread::set_in_syscall`) are
   those it made the call with, arguments included: ARM64's result
   register is x0, its first argument, so the registers it returns with
@@ -463,6 +495,1631 @@ faults, its exit).
   be EL2's (PPI 28); the image is not sealed for BOOTAA64.EFI (R8's
   enrollment is BOOTX64.EFI's).
 
+## The web platform
+
+ROADMAP WA; docs/GALA_WEB.md has the commands, the files and the
+JavaScript side. The kernel library with `--features web` for
+`wasm32-unknown-unknown` (std, no libc), loaded by a hand-written
+JavaScript loader (`wasm/js`, no wasm-bindgen, no npm dependencies) in
+Node or a browser page. A third implementation of `nt::platform`
+(`kernel/src/web`), beside the kernel's and gala-um's; the NT layer and
+the desktop are the same code.
+
+- **Threads**: one Web Worker per kernel thread (NT threads, the NT
+  layer's helper threads), every Worker an instance of the module on
+  one shared `WebAssembly.Memory`. A thread is made by the kernel (its
+  id, a 1 MiB stack with a canary checked at every wait, its
+  thread-local storage, from the heap) and started by the page's main
+  thread (`gala_spawn`: a Worker sets `__stack_pointer`, calls
+  `__wasm_init_tls` and `gala_thread_start(id)`): an idle Worker of the
+  page's pool (started Workers that instantiated the module and wait on
+  a SharedArrayBuffer of their own) takes it at once, else the page's
+  main thread makes a new one; a Worker whose thread ended goes back to
+  the pool. Each start's latency is measured (`threads::STARTS`).
+  Invariant: a Worker runs no thread before it joined the shared
+  memory (`joinMemory`: `memory.grow(0)` right after instantiating),
+  as an engine may leave a new Worker's view of the memory's size (what
+  bulk memory operations are bounds-checked against) behind other
+  Workers' grows for a while (GALA_WEB.md "Threads"). The boot Worker runs
+  on the module's own stack and a static storage block
+  (`gala_boot_tls`) and becomes the control thread after the boot.
+  Waits are the standard library's mutex and condition variable per
+  thread (`memory.atomic.wait32`), as gala-um's are a host thread's.
+  The page's main thread only draws, forwards input and makes Workers:
+  it never waits. Invariant: nothing in the kernel waits on the page's
+  main thread (it cannot run while a wait blocks it).
+- **Memory**: "physical memory" is a 64 MiB block of linear memory
+  (`web::memory::MEMORY_SIZE`) with the kernel's own frame allocator on
+  it; the HHDM is the block. The module's global allocator
+  (`web::memory::Allocator`, wasm/src/lib.rs) serves page-sized,
+  page-aligned allocations from frames, as the kernel heap does. User
+  spaces are `SoftSpace` with nothing mirrored: no program code runs on
+  the machine.
+- **User mode** (`web/entry.rs`): a program thread runs its x86-64
+  code in the interpreter (`arch::x64_interp::run::<Unmirrored,
+  Interpreted>`, the next section) on the thread's own Worker, its hot
+  regions translated to WebAssembly modules ("The translator to
+  WebAssembly" below); system calls, exceptions and the user-return
+  hook are the NT layer's, as on gala-um. Another thread asks it to
+  pass through the hook (an APC, a suspension, its end) with a
+  per-thread flag the interpreter reads between budgets and a stop word
+  translated code reads at each block's entry (`threads::interrupt`).
+  RDTSC reads the platform's monotonic clock in nanoseconds. Each
+  process's end (and the end-of-run report, for those still running)
+  logs its `x64emu:` and `x64wasm:` lines.
+- **The bundle** (`web/bundle.rs`): the page's files, which the kernel
+  takes as boot modules: a `u32` count, then per file three
+  length-prefixed fields (its directory on C:, its name, its bytes).
+  xtask makes it from the module resolution gala-um's runs use
+  (`um_modules`); the page hands it over through `gala_bundle_size` and
+  `gala_bundle_read`. `run=` (and `args=`) run its programs one after
+  another on a "run" thread, as the kernel's boot does; the page learns
+  the last one's exit status (`gala_run_done`). A malformed bundle is an
+  error line and a ledger row, and no file is added. The page's bundle
+  carries the start menu's own programs where its tiles look for them
+  (xtask `PAGE_PROGRAMS`), and the input thread starts what the start
+  menu asks for as SESSION_INPUT's path does (`action::start_from_menu`).
+- **The console's line discipline** (`web/line.rs`): the log and the
+  programs' output share one stream (Node: standard error), as they
+  share the serial port on the metal kernel, and the same rule keeps a
+  program's line whole: kernel lines wait while a program's line is
+  open, until it ends, its process exits, 100 ms pass or 4 KiB are
+  held.
+- **Clock**: `performance.timeOrigin + performance.now()` from a start
+  origin the page gives every Worker (each Worker's own `now()` starts
+  at its creation), made monotonic across Workers; a "tick" thread
+  calls the tick callback every millisecond.
+- **The screen**: the console session's desktop is shown by the Test
+  presenter (`presenter=test`, the default here); the frame tells the
+  platform where it is (`Display::frame_placed`, `frame_gone`) and the
+  web block publishes its address, size and flush count. The flush
+  count is boxed: the page reads it at the address the frame was placed
+  with (a field of the Frame moved with it). The page copies the frame
+  to a canvas when the count moves.
+- **Input**: the page writes DOM pointer, key (as set 1 scan codes,
+  turned into virtual keys by `scancode::vk_of`, as a PC keyboard's)
+  and wheel events into the web block's ring of 256; the "web input"
+  thread brings them to the console session's desktop through
+  SESSION_INPUT's path (`desktop::inject`).
+- **The web block** (`web/block.rs`, wasm/js/gala.mjs `BLOCK`): the
+  words the page and the kernel share besides the imports: magic,
+  version, the frame, the input ring, and control requests (a state
+  dump, the end-of-run report) the control thread answers.
+- **The pages** (wasm/js/page.mjs `mount`): what a page that shows the
+  desktop does (start the kernel, copy the frame, bring the canvas's
+  input) is one module, used by wasm-serve's page and by the published
+  one, gala-os.com/try/ (ROADMAP WA milestone 5; docs/GALA_WEB.md "The
+  published page"). The published page is cross-origin isolated by a
+  service worker of its own scope (GitHub Pages sends no COOP/COEP
+  headers), and asks before it downloads anything large. Invariant:
+  the website never builds the module; it takes the page bundle
+  (`cargo xtask wasm-page`) that images.yml published from main's latest
+  green commit, every file checked against the bundle's manifest.
+- **Width**: wasm32's `usize` is 32 bits; guest addresses stay `u64`.
+  `ThreadId` keeps 24 bits of slot under 32-bit addresses
+  (`sched::INDEX_BITS`).
+
+Limits: no disk (programs come in the bundle); no network below HTTP
+(WinHTTP and WinINet requests are the browser's `fetch`, "HTTP carried
+by the host"; Winsock has no network); programs are
+slow to paint (File Explorer about 1.9 s to its first idle with the
+translator, 12 s interpreted: ROADMAP WA milestone 6); a
+console program started from the start menu (the Hello window tile)
+starts beside its console host, and while the host is slow its console
+window can show after the program's own and cover it (Windows makes the
+console before the program runs: ROADMAP WA); a thread's
+stack is never freed; a thread made while no pool Worker is idle (the
+boot's, a burst of more than the pool's 4) waits tens of milliseconds
+for a new Worker; no processors to pin a thread to (the processor
+number does not follow the affinity).
+
+### The translator to WebAssembly
+
+ROADMAP WA milestone 6: a program thread's hot x86-64 code translated a
+region at a time into a WebAssembly module, which the thread's Worker
+compiles and instantiates on the kernel's own shared memory; the
+kernel calls it through its function table. The web counterpart of
+"The x64 JIT on ARM64", with that design's choices where the platform
+allows (the interpreter as reference and fallback, the lazy flags
+record, precise state at every exit, write-protected code, a diff
+mode). `x64wasm=on` (the default), `x64wasm=off` (the interpreter
+alone), `x64wasm=diff` (each block compared with the interpreter).
+Sources: the WebAssembly Core Specification 2.0 (binary format,
+validation) and its threads proposal (shared memory, atomics), the
+Intel SDM and the AMD64 APM, and x64emu's observed behaviour (the
+oracle). No other translator was read; nothing is borrowed.
+
+- **Pieces.** `kernel/x64wasm` (safe, `no_std`, fallible allocation):
+  `wasm`, a WebAssembly binary encoder; `ctx`, the translated code's
+  ABI; `translate`, a region into a module, decoding with the
+  interpreter's own decoder (`x64emu::decode`). `kernel/src/web/jit.rs`,
+  the dispatcher (`GuestSpace::run_translated` of the web platform's
+  space, called by `x64_interp::run` before each budget).
+  `wasm/js/x64wasm.mjs`, the Worker's side (`gala_jit_bind`,
+  `gala_jit_drop`). The kernel is linked with `--export-table
+  --growable-table`.
+- **Memory.** A module imports the kernel's memory (`(memory 0 65536
+  shared)`: an import matches any memory whose limits lie within its
+  own, so one module fits the kernel's whatever its size). Guest pages
+  are frames of the 64 MiB block, so linear memory addresses; a guest
+  address goes through a software TLB per kernel thread (256 entries of
+  32 bytes, direct-mapped by page: a read tag, a write tag, the frame's
+  address minus the page's). An access of n bytes compares the tag with
+  the page of its *last* byte, so one crossing a page misses (the next
+  page is never in the same slot). Accesses are plain `i64.load*` /
+  `store*`.
+- **Registers and flags.** A context block per thread (`ctx::Ctx`, 512
+  bytes, its offsets asserted at compile time): the 16 registers, rip,
+  the interpreter's lazy flags record (op, size, a, b, res, carry,
+  bits: `x64emu::flags::Flags` field for field), the budget, FS/GS
+  bases, the TLB's address, the stop word's address, the MEM exit's
+  address and kind, the space's generation word's address and the
+  generation the TLB was filled under, XMM0-XMM15 and MXCSR.
+  `run(ctx, block)` loads registers and the record into locals, runs,
+  stores them at its one exit; the XMM registers are v128 locals
+  loaded and stored the same way, only those the module's code uses
+  (`Tr::xmm_used`). MXCSR stays in the block: an instruction that
+  depends on it reads it there, and one that raises a flag writes it
+  there after its accesses. Arithmetic sets the record as `Flags::set`
+  would; a condition whose setter is in the same block is computed from
+  its operands, else through the module's `status` function (flags.rs's
+  `status` in WebAssembly); instructions that set flags wholesale store
+  a `Bits` record, undefined flags included. A program cannot tell
+  where its flags were computed.
+- **SSE** (`translate::sse`, x64emu's `sse::exec_0f` the reference):
+  the moves (MOVAPS/MOVUPS and the PD forms, MOVDQA/MOVDQU, LDDQU, the
+  MOVNT stores, MOVSS/MOVSD, MOVLPS/MOVHPS and PD, MOVHLPS/MOVLHPS,
+  MOVSLDUP/MOVSHDUP/MOVDDUP, MOVD/MOVQ both ways, MOVNTI), the logic
+  (AND/ANDN/OR/XOR of PS, PD and the integer lanes), every SSE2
+  integer lane operation but PSADBW (PADD/PSUB with and without
+  saturation, PMULLW/PMULHW/PMULHUW/PMULUDQ/PMADDWD, PAVG, PMIN/PMAX,
+  PCMPEQ/PCMPGT, the packs and unpacks, PSHUFD/HW/LW, SHUFPS/PD,
+  UNPCKL/H PS/PD, PINSRW/PEXTRW, PMOVMSKB, MOVMSKPS/PD), the shifts by
+  an immediate and by a register, MFENCE/LFENCE/SFENCE, LDMXCSR and
+  STMXCSR: each one or a few WebAssembly vector instructions with
+  x86's result (a shuffle for every permutation; a shift count past the
+  lane gives zero or the sign as on x86, where WebAssembly's shifts
+  take it modulo the lane: saturated first). A 16-byte operand that
+  must be aligned is tested before its probe: misaligned, the
+  instruction leaves by INTERP and the interpreter raises #GP. A
+  16-byte access is one plain `v128.load`/`store` (WebAssembly has no
+  16-byte atomic, and x86 promises none).
+- **SSE floating point** (`translate::fp`): exact where WebAssembly's
+  one rounding is x86's, tested as the instruction runs and leaving by
+  INTERP (before any change) otherwise. A rounding instruction needs
+  MXCSR.RC = nearest with PE masked, sources that are neither NaN nor
+  denormal nor infinite, and a result that is normal above the smallest
+  normal or a zero that is exact; that leaves no flag but PE, which is
+  computed: a single's sum, product or quotient is made in f64 and
+  rounded once more (53 >= 2 * 24 + 2: the double rounding is
+  innocuous), the sum's error from Knuth's two-sum, the product exact,
+  the quotient inexact exactly when its f64 value is not a single; a
+  double's sum takes the two-sum with its sources below 2^1022.
+  Translated: ADD/SUB/MUL/DIV SS and PS (PS lane by lane in two f64x2
+  halves), ADDSD/SUBSD, UCOMIS/COMIS, CMP PS/PD/SS/SD, MIN/MAX in all
+  four forms (no rounding: only NaN- and denormal-free sources),
+  CVTDQ2PS, CVTSI2SS/SD, CVT(T)SS/SD2SI, CVTSS2SD, CVTSD2SS. The
+  interpreter keeps the double products and quotients, the packed
+  doubles' arithmetic, SQRT, RCP/RSQRT, the horizontal forms and the
+  other conversions.
+- **LOCKed instructions** (`Tr::locked`, `rmw_load`): a LOCKed
+  read-modify-write, and XCHG with memory, is a loop: the operand
+  loaded with an atomic load, the new value computed by the
+  instruction's ordinary code, stored with `i64.atomic.rmw*.cmpxchg`,
+  round again if another thread changed it meanwhile (the flags record
+  is set after the loop, so ADC's carry-in is the same each time
+  round); CMPXCHG is one `cmpxchg`. Translated: LOCK
+  ADD/OR/ADC/SBB/AND/SUB/XOR, INC/DEC, NOT/NEG, BTS/BTR/BTC, XADD,
+  CMPXCHG, XCHG (and CMPXCHG, XADD without LOCK). A WebAssembly atomic
+  access traps unless aligned, so a misaligned operand leaves by INTERP
+  for the interpreter's striped lock, as does CMPXCHG8B/16B; LOCK where
+  x86 raises #UD is the interpreter's. WebAssembly's atomics are
+  sequentially consistent: each is the full barrier a LOCKed
+  instruction is; MFENCE is `atomic.fence`.
+- **Memory ordering** (`Options::ordered`, `x64wasm_order=`): x86
+  programs assume total store order; WebAssembly's plain accesses have
+  none of their own between Workers, so they are ordered as the host's
+  processor orders them. On an x86-64 host that is TSO, and translated
+  code uses plain loads and stores. On another host the code orders
+  itself: every naturally aligned access of 1-8 bytes is an atomic one
+  (sequentially consistent, stronger than TSO: V8's LDAR/STLR on
+  ARM64), as the interpreter's always are; a 16-byte one (no 16-byte
+  atomic) has an `atomic.fence` after a load and before a store; a
+  misaligned one stays plain (unordered, as the interpreter's byte-wise
+  ones). The page chooses at boot (wasm/js/gala.mjs `hostArch`, logged
+  as `web: page: the host is ...`): plain only where it knows the host
+  is x86-64 (Node's `process.arch`, Chromium's
+  `userAgentData.architecture`, Firefox's user agent on Linux), atomic
+  everywhere else, Safari's ARM Macs (whose user agent says Intel) and
+  any host it cannot tell included; the kernel's own default is atomic.
+  Cost, measured on an x86-64 host (where an atomic store is an XCHG):
+  File Explorer's start unchanged within the noise (idle at 2.6-2.8 s
+  either way), a loop of nothing but loads and stores twice as slow;
+  on ARM64 not measured yet (open question 1).
+- **String instructions** (`Tr::rep_string`): REP MOVSB and REP STOSB
+  with 64-bit addresses and DF clear run as x64emu runs them, a step of
+  at most `REP_CHUNK` (4096) iterations at a time: the step's first and
+  last byte on each side probed before anything changes (4096 bytes
+  touch at most two pages, so a fault is taken with the registers as
+  they were and the interpreter takes the instruction from there, as
+  x86 restarts one), then pieces that end at each side's page end (the
+  address's, rsi's with its segment base): `memory.copy` (a memmove:
+  exact when the destination is behind the source or apart from it),
+  byte by byte when the destination is ahead of the source by less than
+  the piece (x86's forward copy repeats the pattern), `memory.fill` for
+  STOSB; rsi, rdi and rcx advanced by each piece. Each iteration counts
+  as an instruction (x64emu's `done.max(1)`), and with RCX not yet 0
+  the block leaves for the same instruction, so a long copy yields to
+  the budget, the stop word and the interpreter's own chunking alike.
+  Ordered (`x64wasm_order=atomic`), a step has an `atomic.fence` before
+  and after: x86's fast string stores are not ordered among themselves
+  either, only against the instructions round them. Other sizes, DF set,
+  32-bit addresses and the comparisons and loads (CMPS, SCAS, LODS) are
+  the interpreter's.
+- **Exits** (`run`'s result, `ctx.rip` where to go on): NEXT (a rip
+  the module has no block for: a branch out of it, any indirect branch,
+  RET), INTERP (the instruction at rip is the interpreter's: not
+  translated, a division that faults or overflows, SYSCALL, INT3, UD2),
+  MEM (the access at rip missed the TLB: no entry, a page boundary, a
+  page it may not write; nothing of it ran), BUDGET (the block at rip
+  was about to run: budget spent, stop word set, generation moved), BAD
+  (an index the module does not have: a dispatcher bug). On INTERP and
+  MEM the dispatcher runs that one instruction in the interpreter,
+  which raises x86's fault with x86's error code; on MEM it first fills
+  the TLB entry when the page allows the access, so the block's next run
+  stays translated.
+- **Modules.** A module is a region: the entry block and the blocks
+  reachable from it by direct branches (Jcc's two targets, JMP, CALL's
+  target and return address, the fall-through at the block limit)
+  within one page either side of the entry's page, at most 64 blocks of
+  at most 64 instructions. `run` is a `loop` over a `br_table` switch, block
+  j's body nested j + 2 deep, so a body is emitted when its block is
+  found; a direct branch inside the module sets the index and goes
+  round the loop, registers staying in locals. A region is translated
+  where the interpreter reached a branch target 16 times (`HOT`):
+  compiling costs too much for code run a few times.
+- **The function table.** The Worker instantiates a module and puts its
+  `run` in the kernel instance's table (a freed slot, else
+  `table.grow`); the kernel calls it as an `extern "C" fn(u32, u32) ->
+  i32` built from the slot (`call_indirect`, type-checked at the call;
+  the one `unsafe` of the integration). Tables are per instance, so per
+  Worker: a thread asks its Worker for the slot of module id M
+  (`gala_jit_bind`), which compiles on the Worker's first use. Ids are
+  global and never reused, so a pool Worker that served one process's
+  thread and then another's never confuses them.
+- **Caches.** Per process (the space's `web::jit::Cache`, under the
+  space lock): modules' bytes, rip to (module, block), guarded page to
+  modules, the heat of branch targets, refused rips. Per Worker
+  (x64wasm.mjs): module id to compiled instance and slot. Per thread
+  (a thread local): the context block, the TLB, its generation, the
+  slots it knows, how much of the dropped-id list it has handed to its
+  Worker.
+- **Code that changes.** The pages a module was made from are guarded:
+  `SoftSpace::host_page` reports them read-only to the interpreter and
+  to TLB fills, and guarding moves the space's generation, which
+  empties every thread's TLBs (the interpreter's at its next access;
+  translated code compares the generation word at each block's entry).
+  The generation a block is entered with is the one its lookup saw,
+  read under the same lock (`run_with`): a page unmapped after the
+  lookup, by another CPU, moves it past that, and the entry leaves
+  before the dropped module runs anything.
+- **Shootdown** (`x64wasm::shoot`, `jit::shootdown`): a thread already
+  inside a block when the generation moves would run on with its TLB
+  of before until its next entry, and could store to a page just
+  guarded (after its module was read from it) or to a frame just
+  freed. So each thread has a mark (`MARKS`: its count of entries and
+  exits, odd while inside, and its space): the dispatcher counts the
+  entry before the call (then a fence; the block reads the generation
+  after it) and the exit after it. `SoftSpace::changed`, under the
+  space's lock, moves the generation, fences, and waits for every
+  thread of the space it finds inside to leave, which it does at its
+  next block's entry (at most a block: 64 instructions or one REP
+  step). Either the thread's entry comes before the changer's read and
+  it is waited for, or the move comes before the thread's read of the
+  generation and its block leaves having run nothing. A thread leaves
+  translated code without taking a lock, so the wait under the space's
+  lock cannot deadlock; a wait past 2^26 spins is logged (`x64wasm:
+  shootdown: thread mark N still inside translated code ...`). The
+  interpreter keeps its window of one instruction (its TLB checked at
+  each access).
+  The first write, from anyone, unguards the page and drops its
+  modules: translated code's store misses (MEM) and the interpreter's
+  store finds the page read-only and asks `code_written`; the kernel's
+  own writes (`copy_in`: the loader, NtWriteVirtualMemory) unguard
+  first. A mapping change of a page (unmap, protect, replace, move),
+  NtFlushInstructionCache and a full cache (32 MiB of module bytes per
+  process) drop modules too; a page written 8 times (`HOT_WRITES`) is
+  left to the interpreter. A dropped id is listed; each thread hands
+  the ids it has not seen to its Worker, which frees their slots.
+- **Code not there yet.** The translator never makes a block of code it
+  cannot fetch whole (its page not mapped yet: an image's page before
+  its first touch, or not executable): a branch to it and a fall-through
+  into it leave by NEXT, so the dispatcher translates it once demand
+  paging brought the page. A region entry refused for want of a page is
+  tried again when the page is mapped (`Cache::page_mapped`).
+- **Preemption.** The budget given is what is left of the
+  interpreter's (100,000); every block entry leaves by BUDGET when it
+  is spent, so a loop inside one module still returns to the
+  interpreter's loop and its user-return hook. `threads::interrupt`
+  sets the target's stop word beside its flag: latency one block. The
+  trap flag: the dispatcher interprets while TF is set; POPF ends its
+  block.
+
+Invariants:
+- Precise state: every instruction makes all its memory probes before
+  it changes a register or a flag local (a push probes and stores before
+  rsp moves, RET loads before), so an exit from inside an instruction
+  leaves the state before it, rip naming it, and the budget counts
+  exactly what retired.
+- Nothing in translated code traps in WebAssembly: no `unreachable`,
+  divisions tested for 0 and overflow first, every guest access through
+  a TLB entry the kernel filled. A trap is a translator or TLB bug (the
+  thread's `trapped:` line).
+- The interpreter's lazy flags record goes in and out unchanged
+  (`Ctx::load`, `Ctx::store`; a record the code cannot have written
+  turns the translator off with the module, block and value named).
+- A module's code is never newer than the guest's: its bytes are read
+  again after its pages are guarded (a write from another thread
+  between the read and the guard needed no lock), and a module whose
+  bytes changed is dropped at once.
+- Translated code runs only modules the current process made: rips are
+  looked up in the process's own cache.
+
+Observability: `x64wasm: <process> (pid N): ...` when a process ends and
+in the end-of-run report for those still running (`(pid N, running)`):
+instructions translated and interpreted and their rate together,
+modules, blocks, bytes, compiles and their time, calls, exits by kind,
+TLB fills, faults, modules dropped by write, mapping change, flush and
+a full cache; the opcodes run most in the interpreter (what to
+translate next); with `x64wasm=diff`, blocks compared, diverged and not
+compared (another thread in the process, an exit inside the block (a
+REP's iterations count as instructions, so a block that ran at least
+its own count ran whole), a
+store log too long, a read of KUSER_SHARED_DATA's clocks, which the
+kernel moves between the two runs: `StoreLog::clock`, as in the ARM64
+JIT's diff mode). A divergence: `x64wasm: diverged at <rip> in
+<process> (module M block B, N instructions): ...`, both register sets
+and the block's guest bytes. A refused module: `x64wasm: module M (N
+bytes) refused by this Worker: ...` (the Worker's reason). An
+instruction left to the interpreter: a ledger row `x64wasm <opcode>
+interpreted`. wasm-test fails a run with any of these
+(`FAILURE_LINES`).
+
+Tests: `kernel/x64wasm`'s own (`cargo test -p x64wasm --release`, Node
+on the PATH or `X64WASM_NODE`; run by `wasm-test` without a filter):
+5,421 instruction forms translated (every other one with
+`Options::ordered`) and run in Node from 40 edge-case states each (XMM
+lanes at the edges of every width, singles and doubles at the edges of
+the formats, aligned and misaligned operands, MXCSR as LDMXCSR may set
+it), bit-exact against x64emu (registers, flags, XMM, MXCSR, memory),
+the 205 it leaves to the interpreter checked refused (the REP string
+forms with every count edge: 0, 1, a chunk, more, overlapping copies
+in both directions, segment bases off a page boundary; run.mjs places
+the pages in reverse order, so a piece that ran past its page's end
+shows); random programs
+(SSE forms among them) over read-only and missing pages; loops
+(chaining, re-entry, budgets, the stop word and the generation); LOCKed
+instructions' atomicity (four Workers run one loop at once, run.mjs's R
+record and race-worker.mjs, each iteration adding one to a counter
+through LOCK ADD/INC/DEC/SUB/ADC, XADD, a CMPXCHG loop, or an XCHG or
+BTS/BTR spinlock round a plain increment, plain and ordered: the counter
+ends exact); code on missing pages; the `status` and `mulhu` helpers; the
+shootdown's protocol (tests/shoot.rs: threads entering, reading the
+generation and leaving against a changer that moves it and waits; one
+still inside after the wait for a newer generation fails it);
+every module through `WebAssembly.validate`. The wasm scenarios run
+translated; `wasm_diff_<program>` (`WASM_DIFF_TWINS`) with
+`x64wasm=diff`, `wasm_interp_<program>` (`WASM_INTERP_TWINS`, the
+translator's own test programs) with `x64wasm=off`; `wasm-test
+--x64wasm=<mode>` runs every scenario in a mode.
+
+Limits:
+- Not translated yet: SSE floating point off its fast path (another
+  rounding mode, an unmasked PE, NaN, denormal or infinite sources, a
+  tiny or overflowing result) and the forms `translate::fp` leaves,
+  PSADBW, MMX, a LOCKed access that is misaligned, CMPXCHG8B/16B,
+  string instructions other than REP MOVSB/STOSB with DF clear and
+  64-bit addresses, RCL/RCR, 16-bit stack forms, SYSCALL; each runs
+  in the interpreter, the module leaving and coming back. File
+  Explorer's start runs 99.5 % translated (a REP's iterations counted
+  as instructions), what is left SYSCALL.
+- Compiling is synchronous, in the thread's Worker: a new module pauses
+  its thread for 0.2-2 ms (more on a loaded machine). Code that assumes
+  it is not paused longer than a clock tick (1 ms here) sees it.
+- An access crossing a page is always interpreted (its MEM exit fills
+  nothing).
+- A thread's context block and TLB (8 KiB) live as long as its
+  thread-local storage, which is never freed (as its stack).
+- Each Worker compiles its own copy of a module it runs; the function
+  table never shrinks (slots of dropped modules are reused).
+- With `x64wasm_order=atomic`, a misaligned access is not ordered (as
+  the interpreter's); with `plain`, ordering is the host's: x86's only
+  on an x86-64 host, which is why the page chooses it only there.
+
+Open questions:
+1. Memory ordering's cost on an ARM host (`x64wasm_order=atomic`):
+   measured only on x86-64 so far; on Apple silicon and an ARM
+   Chromebook, in V8, SpiderMonkey and JavaScriptCore. If it is high, a
+   per-process mode: plain accesses until the process has a second
+   thread.
+2. A misaligned LOCKed access (and CMPXCHG8B/16B) is the interpreter's;
+   none is in a measured start.
+3. Compiling off the thread: the thread's Worker never returns to its
+   event loop, and in a browser that is the only place a message (a
+   `WebAssembly.Module` posted by a compile Worker) or a promise
+   (`WebAssembly.compile`) arrives; Node's `receiveMessageOnPort` has
+   no browser counterpart. Left: one function per block (where the
+   engine compiles a function lazily, at its first call, as V8 can,
+   only blocks that run would cost; to be measured), or handing the thread to another Worker while its own
+   compiles; and sharing compiled modules between Workers.
+4. Chaining between modules: today every module change goes through
+   the dispatcher (a NEXT exit and a lookup); the tail-call proposal's
+   `return_call_indirect` (Chrome 112, Firefox 121, Safari 18.2) and an
+   inline cache of a module's own return addresses.
+5. SSE floating point beyond the fast path: WebAssembly rounds to
+   nearest only, raises no flags and may canonicalise a NaN's payload
+   and sign (spec 4.3.3, "NaN propagation"), so another rounding mode,
+   a NaN or a denormal stays the interpreter's. Double products and
+   quotients would need an exact error term (an FMA, which WebAssembly
+   has only as relaxed SIMD, not exact by the spec, or Dekker's split);
+   none is in a measured start.
+6. The size of a module: about 90 bytes per guest instruction, the TLB
+   probe inline at every access; a probe function would halve it at a
+   call's cost.
+7. The interpreter's window of one instruction: another thread's
+   interpreted store can still go through a TLB entry of before the
+   generation moved (it checks the generation at each access, not
+   during one). Translated code's window is closed ("Shootdown").
+
+## x64 programs on ARM64
+
+ROADMAP XT step 1: on the aarch64 kernel an x64 Windows program runs
+beside ARM64 ones, its code run by the x86-64 interpreter (the next
+section) in the kernel, as Windows on ARM runs one through its own
+emulator. The NT layer is the same; only the ABI it speaks to the
+process changes. Most of the code runs translated at EL0 instead (the
+section "The x64 JIT on ARM64", the default; `x64jit=off` interprets
+everything), from the same loop.
+
+- **The machine** (`arch::runs_machine`: ARM64 and AMD64 on aarch64).
+  `abi::Guest::of_machine` makes an AMD64 image's process `Guest::X64`
+  (`Process::guest`, fixed at creation; `Native` otherwise, x86 is
+  refused). The `process ... starting at` line says what runs its
+  code, by `x64jit=` (`arch::jit::runs_code`): `x64 translated by the
+  JIT` (the default), `x64 in the interpreter` (off) or `x64 translated
+  by the JIT, compared with the interpreter` (diff); the `process start`
+  event says `"machine":"x64"`.
+- **The per-process ABI** (`nt::abi`, as WOW64 has a per-process x86
+  ABI): the facade's functions take the guest (`syscall_arg`,
+  `saved_arg`, `call_regs`, `thread_start`, `context_size`) or read it
+  from the process or the call (`stub_return_address`,
+  `ldr_thunk_regs`, the CONTEXT services, APC delivery,
+  `GalaUnhandledException`, the crash report's registers through
+  `Note::guest`), and call `native` (ARM64's) or `x64`. The x64 module
+  is the x86-64 kernel's own code, built over `arch::x64_frames`'
+  types; what it takes from the platform goes through `abi::x64::host`
+  (identity on `guest_x64`; on aarch64 conversions from and to the
+  carrier below). User exceptions go through one handler generic over
+  `abi::UserTrap` (`process::on_user_exception`): the platform's trap
+  frame, and the interpreter's x86-64 one for an x64 thread. Built on
+  aarch64 only (`emulates_x64`, `kernel/build.rs`; it implies `metal`).
+- **The carrier**: between the interpreter and the NT layer, whose
+  platform types are aarch64's, an x64 thread's registers ride in
+  aarch64's `UserRegs` (`arch::x64::{to,from}_carrier`): x0-x15 hold
+  rax..r15 in CONTEXT order, sp rsp, pc rip, pstate rflags, so the
+  neutral accessors (instruction and stack pointer, the system call
+  result in x0 = rax, the flags) mean what they say and saved, parked
+  and continued registers need nothing new. Its x87/SSE state (an
+  FXSAVE image, 512 bytes) rides in the thread's V0-V31
+  (`xstate_{to,from}_carrier`): the kernel is soft-float, so those
+  registers are the thread's alone and the context switch keeps them.
+  `xstate_enabled` is x87 and SSE (the interpreter's profile), so an
+  x64 CONTEXT here has no XSTATE area.
+- **The interpreter on metal** (`arch::aarch64::x64`): `thread_entry`
+  enters an x64 process's thread through `platform::x64::enter`, which
+  runs `x64_interp::run::<SpaceLock, Metal>` in EL1 on the thread's own
+  kernel stack, interrupts on, its TEB the user GS base. It never enters
+  EL0. Memory goes through the process's page tables in software
+  (`UserSpace::host_page`: the frame through the HHDM and the page's
+  flags), a 256-entry software TLB checked against the space's
+  generation (`UserSpace::invalidate` bumps it), so PAN and the MMU's
+  own translation play no part; a missing or forbidden page is the
+  interpreter's #PF with its address, which the NT layer resolves
+  (demand paging, guard pages, copy-on-write: the instruction is run
+  again) or delivers. SYSCALL (rcx = the next rip, r11 = rflags, as the
+  SDM says) is dispatched as an ARM64 thread's `svc` is, its arguments
+  read by the x64 ABI (r10, rdx, r8, r9, then the stack), and returns
+  through the user-return hook; so does an exception (through the
+  registered handler, `set_exception_handler`) and every budget of
+  20,000 instructions (APCs, suspension, termination wait at most that
+  long). The tick preempts the interpreter as it does any kernel code.
+  Invariant: the interpreter holds no reference to the address space
+  of its own (it borrows the scheduler record's, which `sched::reap`
+  drops after the thread's last switch): a thread ends inside a system
+  call and its frames are never unwound.
+- **Where its DLLs are**: gala's x64 system DLLs are in
+  `C:\Windows\SysX8664` (gala's own name, after
+  IMAGE_FILE_MACHINE_AMD64, in the pattern of SysWOW64; no claim that
+  Windows has it), beside System32's ARM64 ones; the kernel maps the x64
+  ntdll from there into an x64 process (`ntdll::get_for`, `PATH_X64`,
+  checked to be an AMD64 image). The process sees them as System32's,
+  as Windows on ARM's x64 programs see its ARM64X DLLs, by **the x64
+  view of System32** (`nt::sysview`; ROADMAP XT step 3 chose the
+  boundary that needs it, "The boundary" below):
+  - *In*: an open by an x64 process of `\Windows\System32\<name>`
+    (after the object namespace: `\??\C:`, `\SystemRoot`, any spelling)
+    is served by `\Windows\SysX8664\<name>` when that exists, by
+    System32 otherwise (data files, `drivers`, `config`, a DLL with no
+    x64 build). One place, `Call::resolve_file_name`, after a package's
+    view (`nt::pkgview`), so every service that takes a file name gets
+    it: opens, attribute queries, image sections, the loader's search
+    (the x64 ntdll's System32 search needs nothing of its own). What
+    SysX8664 holds decides what is served, never a name or an extension:
+    the image puts gala's x64 DLLs there and not its programs, as
+    Windows' ARM64X set is DLLs while System32's programs are ARM64.
+  - *Out*: every name the kernel reports to an x64 process for a file in
+    SysX8664 is System32's: FileNameInformation (GetFinalPathNameByHandle),
+    ObjectNameInformation of a file, MemoryMappedFilenameInformation
+    (K32GetMappedFileName, ntrt's `find_ntdll`), the process whose view
+    it is deciding. The kernel keeps the true path inside (a section's
+    `file_name`, what a hot swap and FileProcessIdsUsingFileInformation
+    compare), so the view is only what is shown. SysX8664 and System32
+    have names of one length, so the rewrite is in place.
+  - The loader's own paths (PEB.Ldr, GetModuleFileName) were System32's
+    already: ntdll builds them from its search directory.
+  - An ARM64 process, and every process of the x86-64 kernel, sees the
+    volume as it is. `events=file` has one `x64 view` event per open the
+    view served (`asked`, `served`).
+  - Differences from Windows, by design: a System32 DLL read as a file
+    by an x64 process gives the x64 DLL's bytes (Windows gives the
+    ARM64X file, whose header says ARM64); a listing of System32 is
+    System32's own (the ARM64 files' sizes and times); SysX8664 itself is
+    visible to every process.
+- **CPUID, KUSER, TEB**: CPUID is the interpreter's profile; the TEB is
+  x64's (GS); KUSER_SHARED_DATA is the machine's (ARM64's processor
+  fields), shared by every process. So the x64 kernel32's
+  IsProcessorFeaturePresent answers the x86 instruction-set features
+  (SSE, SSE2, RDTSC, SSE3, CX16) from CPUID when KUSER's native machine
+  is not x86, that is from the translator's profile
+  (`kernel32_thread_test`); what Windows on ARM answers an x64 process
+  is inferred (an x64 program needs SSE2), to be observed there
+  (ROADMAP XT).
+- **Observability**: the interpreter's work is counted per process
+  (`Process::x64emu`, through `set_account`), printed when it ends:
+  `x64emu: <name> (pid N): N instructions in T ms (M/s); S system
+  calls, E exceptions (page faults included), U unimplemented; TLB
+  misses in L lookups`. An unimplemented instruction leaves its ledger
+  row and warn line (the next section). The tick counts an interpreted
+  thread's code as user progress (the watchdog) and keeps its rip
+  (`arch::x64::interpreted`, `time::user_ip`), so the state dump's
+  `in user mode at` names where an x64 thread is.
+- **Limits**: a kernel handover refuses a process with x64 threads
+  (`runs x64 code in the interpreter`); `imports=` arms no traps in an
+  x64 process; an x64 process that maps an ARM64-only DLL (one System32
+  has and SysX8664 does not) is not refused with
+  STATUS_INVALID_IMAGE_FORMAT as Windows refuses a non-ARM64X ARM64 DLL
+  (the section is made; nothing checks the machine against the
+  process's).
+- **Tests**: the `arm_x64_<name>` twins of x64 scenarios
+  (`ARM64_X64_TWINS` in xtask, a ratchet; WORKFLOW "ARM64 twins"),
+  translated by default, and their `arm_x64_interp_<name>` twins with
+  `x64jit=off`.
+
+### The boundary
+
+ROADMAP XT step 3: where translated x64 code stops and native ARM64
+code starts. Two designs:
+
+- **(a) x64 DLLs, the system call translated** (gala's, implemented):
+  an x64 process loads x64 builds of the system DLLs, as on x86-64
+  Windows; the program and its DLLs are all translated, and native code
+  starts at SYSCALL, where the NT layer takes the x64 ABI (`nt::abi`).
+- **(b) native DLLs called from translated code**: the system DLLs
+  ARM64EC (or ARM64X), as Windows on ARM ships them; translated code
+  calls their exports through entry and exit thunks that convert x64's
+  calling convention to ARM64EC's, and the emulator checks every
+  indirect call against the process's map of native code (Microsoft's
+  "Overview of ARM64EC ABI conventions", "Arm64X PE files").
+
+Measured under TCG (debug kernel, a loaded host, `events=sample`
+at `sample_hz=1000`, `cargo xtask profile`; `bench` run once as an
+`arm_x64_` twin):
+
+| | ucrt_test | kernel32_test |
+|---|---|---|
+| samples (time) | 5,148 (7.2 s) | 2,393 (3.4 s) |
+| in user mode (translated code) | 11% | 8% |
+| of which in system DLLs (ntdll, kernel32, ucrtbase...) | 79% | 69% |
+| in the kernel translating blocks (`jit_find`) | 28% | 27% |
+| in the kernel interpreting what is not translated | 26% | 29% |
+| in NT system services (`syscalls::dispatch`) | 2% | 8% |
+
+| bench, ns per operation | ARM64 process | x64 process, translated |
+|---|---|---|
+| null_syscall | 58,900 | 149,200 |
+| cpu_loop (a xorshift step) | 4 | 102 |
+
+- What the DLLs cost: the system DLLs are most of the translated code's
+  own time (69-79% of user mode), but that is 6-9% of these runs; their
+  time is the kernel's work for the translated code, translating blocks
+  as they are first run and interpreting what is not translated yet
+  (SSE packs in ucrtbase's string functions, unaligned accesses in
+  kernel32_test), which (b) would save for DLL code and (a) saves by
+  growing the translator, for the program's own code too. The profile
+  does not split that kernel work by guest module.
+- What a transition costs: under (a) a call into a DLL is translated
+  code calling translated code (a chained branch, no exit). The only
+  crossing to native code today is an exit from EL0's translated code
+  to the kernel: about 90 µs more than an ARM64 process's system call
+  (`null_syscall`). Under (b) every DLL call crosses; at that price a
+  DLL call would cost more than the translated function it replaces,
+  so (b) needs a crossing that stays at EL0 (ARM64EC's thunks in the
+  process), which gala does not have.
+- Programs that patch or hook DLLs: under (a) a hook is x64 code
+  patching x64 code, as on x86-64 (self-modifying code is caught,
+  "Self-modifying code"); detours, anti-cheat and DRM checks of a
+  function's first bytes see what they expect. Under (b) they patch an
+  ARM64EC function's x64-looking entry (Windows' "fast-forward
+  sequences"), which gala would have to produce in its own DLLs' builds
+  and keep exact.
+- Effort: (a) is what the twins run (`ARM64_X64_TWINS`): every DLL gala
+  builds for x86-64 is already an x64 DLL, tested on x86-64, and runs
+  unchanged; only the view of System32 was needed ("Where its DLLs
+  are"). (b) needs an ARM64EC toolchain (rustc's
+  `arm64ec-pc-windows-msvc`, ARM64X linking), the EC code map and
+  thunks in the loader and the translator, mixed x64/ARM64EC unwinding
+  and CONTEXT conversion at the crossings, and a second build of each
+  DLL to test.
+
+**Decision**: (a). It is complete and correct now, keeps hooking as
+x86-64 Windows has it, and its cost is the translator's, which every
+program needs anyway. (b) is a recommendation to revisit, not a
+rejection: when profiles of real programs, past their warm-up, show the
+system DLLs' translated code a large share of the whole, ARM64EC builds
+of the hottest DLLs (ntdll, kernelbase, ucrtbase) with an EL0 crossing
+are the step, behind (a) as the baseline that stays. The numbers are
+TCG's on a debug kernel; the ratios, not the times, carry the decision.
+
+## x86 programs on ARM64
+
+ROADMAP XT step 4: on the aarch64 kernel a 32-bit x86 program runs as
+it does on x86-64 gala ("Plan: WOW64 (32-bit x86 programs)"): the same
+32-bit system DLLs from SysWOW64, the same gala wow64.dll as its 64-bit
+side, the same CPU area, thunks and transitions. What changes is the
+processor under them: the 32-bit code is translated by the x64 JIT's
+32-bit front end ("The x64 JIT on ARM64", "32-bit code") or runs in the
+x86-64 interpreter's 32-bit mode, and wow64.dll, an x64 DLL, runs as
+any x64 code does on ARM64 ("x64 programs on ARM64": from
+`C:\Windows\SysX8664`, translated by the JIT or interpreted). Where Windows on ARM pairs an ARM64 WOW64
+layer with its x86 emulator, gala keeps its one x64 wow64.dll, tested
+on x86-64, unchanged.
+
+- **The machine**: `arch::runs_machine` accepts IMAGE_FILE_MACHINE_I386
+  on aarch64, and `abi::Guest::of_machine` makes an I386 image's
+  process `Guest::X64`: the kernel only ever speaks to wow64.dll's
+  64-bit side, whose ABI is x64's (system calls, APCs, exception
+  dispatch, CONTEXT), so a WOW64 process needs no third ABI.
+  `create_wow64_thread` dispatches by guest. The start line says
+  what runs its code as an x64 process's does (`32-bit x86 (WOW64)
+  translated by the JIT` by default); `nt::wow64::PATH` is
+  `\Windows\SysX8664\wow64.dll` there.
+- **The 32-bit front end** (`x64emu`, compatibility mode; Intel SDM
+  Vol. 1 3.3 and Vol. 3 5.2, AMD APM Vol. 2 "Compatibility mode"). The
+  mode is `Cpu::cs` (0x33 64-bit, 0x23 32-bit, Windows' selectors), kept
+  across host calls as the processor keeps CS. `decode::decode_in(bytes,
+  m32)`: no REX (40-4F are INC/DEC), C4/C5/62 VEX/EVEX only when the
+  next byte's top bits are 11 (else LES/LDS/BOUND), default operand and
+  address size 32 (67 selects 16-bit ModRM addressing), ModRM 00/101 an
+  absolute disp32 (no RIP-relative), the opcodes long mode removed
+  reinstated (PUSH/POP of ES/CS/SS/DS, PUSHA/POPA, CALL/JMP far direct,
+  the BCD ones decoded for their length). Execution: every linear
+  address is the segment base plus the offset, wrapped at 4 GiB, and an
+  access (or an instruction's bytes) that starts below 4 GiB and runs
+  past it wraps byte by byte to address 0 (`exec::Linear` around the
+  platform's `Bus` for a run in 32-bit code: two parts, a split store
+  whole or not at all). That is the processor's behaviour as observed
+  on an Intel Xeon (a 64-bit Linux process's 32-bit code, flat DS:
+  `mov eax, [0xfffffffe]`, its store and a 16-byte MOVUPS fault with #PF
+  at address 0, nothing written below 4 GiB, nothing read at 4 GiB);
+  the SDM leaves an effective limit of 4 GiB to the implementation
+  (Vol. 3A 5.3, "Limit Checking"). On Windows the first 64 KiB are never
+  mapped, so such an access faults at 0; no 32-bit access reaches past 4
+  GiB, the 64-bit half of a WOW64 process. Named limit: a LOCKed access
+  split so is not atomic; the
+  stack is esp (4-byte pushes, wrapping); branch targets are masked to
+  32 bits (16 with 66). FS's base is the TEB32 (the scheduler's
+  `set_teb32` -> `percpu::load_teb32` -> the thread's user FS base ->
+  `Host::fs_base`), GS's the TEB64 as for x64 code; the other segment
+  bases are 0 (flat). Segment registers read as Windows' selectors (CS
+  the mode's, FS 0x53, the others 0x2b); a load (MOV/POP to a segment
+  register) accepts the null selector or the one it holds and is
+  otherwise #GP(selector): there is no descriptor table to load from.
+  SYSCALL in 32-bit code is #UD, as on Windows.
+- **The transitions**: far transfers (RETF, CALL/JMP far, FF /3 and /5,
+  IRETQ/IRETD from 64-bit code) go to 0x23 or 0x33 only, any other
+  selector #GP(selector & ~3). wow64.dll's GalaWow64Start and
+  `gala_wow64_enter32` enter 32-bit code with IRETQ to CS 0x23;
+  GalaWow64Transition's RETF to 0x33 leaves it; each is one interpreted
+  instruction that changes `Cpu::cs`. `x64emu::run` returns
+  `Exit::Budget` at a mode change, and `x64_interp::run`'s loop, which
+  picks the engine for each stretch, gives both modes to the JIT where
+  the platform's translates 32-bit code (`GuestSpace::translates_compat`:
+  the aarch64 kernel's; the web platform's leaves 32-bit code to the
+  interpreter); the JIT's own loop runs the far transfer in the
+  interpreter and goes on in the new mode, its blocks keyed by mode; a
+  mode change does not count as the user-return hook's budget
+  (`since_hook`), so a program that crosses often still sees its APCs
+  and suspensions. System calls only ever come from 64-bit code.
+- **Exceptions and interrupts in 32-bit code**: `Host::exception_in`
+  and `interrupted_in` carry the mode: the trap frame gets the mode's
+  selectors (USER32_CS 0x23 with USER_SS), so `deliver_to_user`'s
+  `is_compat` sends a 32-bit fault to wow64.dll's GalaWow64Exception on
+  the 64-bit stack as on x86-64, and the frame's CS after delivery sets
+  the interpreter's mode. A parked thread keeps its mode
+  (`Parked::compat`, the user-return hook's `compat`), so a context read
+  of a thread stopped in 32-bit code says CS 0x23.
+- **x87** is the 32-bit ABI's floating point (a float or double result
+  in ST0; MSVC's x86 CRT and most compiled x86 code use it), so it is
+  the main FPU here, where x64 code uses SSE. The interpreter has all of
+  it (D8-DF and WAIT), exactly as the processor computes it:
+  - **State**: `X87` (`cpu.rs`) keeps the eight 80-bit registers in
+    physical order, TOP in FSW bits 11-13, the abridged tag word,
+    FCW, FOP, FIP and FDP; `Cpu::fxsave`/`fxrstor` rotate the registers
+    by TOP into FXSAVE's ST order, so the image the platform keeps (the
+    CONTEXT's FltSave, WOW64_CONTEXT's ExtendedRegisters and the
+    FloatSave wow64.dll derives from it) is the processor's.
+  - **Arithmetic** (`fp80.rs`): extended values in software (`Ext`:
+    sign-exponent and the 64-bit significand with its integer bit),
+    every result rounded once by RC to PC's 24, 53 or 64 bits with the
+    15-bit exponent kept (a PC 53 result is not a binary64 one); loads,
+    stores (single, double, extended, 16/32/64-bit integers, FISTTP,
+    18-digit BCD), FADD/FSUB/FMUL/FDIV and their R and P forms, FSQRT,
+    FPREM/FPREM1, FRNDINT, FSCALE, FXTRACT, FABS/FCHS, the compares
+    (FCOM, FUCOM, FCOMI, FUCOMI, FICOM, FTST, FXAM), FXCH, FCMOVcc,
+    FFREE, FINCSTP/FDECSTP, the constants, FLDCW/FSTCW/FSTSW,
+    FSTENV/FLDENV and FSAVE/FRSTOR (16- and 32-bit forms).
+  - **Exceptions**: IE (with SF and C1 for stack overflow and
+    underflow), DE, ZE, OE, UE and PE as the status word's sticky bits
+    with ES and B; the masked responses; the unmasked ones (no result
+    for an invalid, denormal or divide-by-zero operation; a register's
+    overflow or underflow wrapped by 2^24576; a store to memory leaves
+    it as it was); an unmasked exception pending raises #MF (vector 16)
+    at the next waiting x87 instruction or WAIT, before it runs (the
+    six FN forms do not wait; SDM Vol. 1 8.6). The NT layer delivers
+    #MF as the first unmasked exception pending in the SDM's priority:
+    STATUS_FLOAT_STACK_CHECK (IE with SF), FLOAT_INVALID_OPERATION,
+    FLOAT_DENORMAL_OPERAND, FLOAT_DIVIDE_BY_ZERO, FLOAT_OVERFLOW,
+    FLOAT_UNDERFLOW, FLOAT_INEXACT_RESULT (`nt::process::x87_status`,
+    the hardware's #MF on x86-64 too, CR0.NE set).
+  - **What the SDM leaves open, as the processor does it** (each found
+    by the oracle): a stack overflow or underflow is checked before an
+    operand's conversion, an unmasked DE stops arithmetic (DE alone, C1
+    clear) but not a load; a denormal result at PC 24 or 53 keeps that
+    precision's bits below the smallest normal exponent; tininess is
+    detected after rounding (a value that rounds up to the smallest
+    normal is no underflow); a memory operand's DE comes only when no
+    NaN decides and the stack does not underflow; FIST, FISTTP and
+    FBSTP raise no DE; the constants round by RC with no flag; FNOP,
+    FCMOVcc and FCOMI keep C1 (but for a stack fault); FCMOVcc with an
+    empty operand is an underflow whatever the condition; compares set
+    their condition codes or EFLAGS even when an unmasked exception
+    stops the pop; FPREM's quotient bits are C0 = Q2, C3 = Q1, C1 = Q0,
+    a partial remainder reduces by 2^(32 + (d - 32) mod 32); FSCALE by
+    ±0 normalizes a pseudo-denormal.
+  - **Transcendentals** (`fp80t.rs`: FSIN, FCOS, FSINCOS, FPTAN,
+    FPATAN, F2XM1, FYL2X, FYL2XP1): the SDM specifies them to an error
+    under one unit in the last place, not bit for bit. They are worked
+    out in a 128-bit software float (series, exact to about 2^-120) and
+    rounded once, so correctly rounded where the processor is within a
+    unit: the two can differ in the last bit and in C1. FSIN, FCOS,
+    FSINCOS and FPTAN reduce the argument by the processor's 66-bit pi
+    exactly (SDM Vol. 1 8.3.10), so near a multiple of pi they follow
+    the processor, not the true function. The special cases follow the
+    SDM's tables, and the processor where it says "undefined": below
+    2^-32 FSIN and FPTAN return the argument and FCOS 1 (inexact, C1
+    clear, whatever RC), F2XM1 beyond [-1, 1] and FYL2XP1 at x <= -1
+    return x (inexact), FYL2X of a power of two is exact but reported
+    inexact.
+  The oracle is `kernel/x64emu/tests/native.rs`'s `x87_matches_the_processor`:
+  127 instructions, each run natively on the x86-64 host and
+  interpreted from the same FXSAVE image (random and edge operands:
+  denormals, pseudo-denormals, unnormals, NaNs, ties at each
+  precision, under random RC, PC, masks and stack states), the image,
+  the memory and EFLAGS compared bit for bit, the transcendentals'
+  registers within one unit (`X87_RUNS` per instruction, 3000 by
+  default; `X87_ONLY` filters by name). `user/x87_test` is the end to
+  end test (below). The interpreter is in turn the oracle for any later
+  translation of x87 to NEON, which may take only the cases whose bits
+  binary64 arithmetic reproduces and leaves the rest to it, as the JIT
+  does for SSE ("The x64 JIT on ARM64", "Floating point").
+- **Observability**: the start line and the `process start` event's
+  machine (`x86`); an unimplemented 32-bit instruction is the
+  interpreter's ledger row and warn line with its bytes, module and the
+  branches it came by, as in 64-bit code (decoded as 32-bit code: 40-4F
+  are INC and DEC there, `insn_name_in`); the per-process `x64emu:` line
+  counts both modes' interpreted instructions, the `x64jit:` line both
+  modes' translated ones and, at its end, 32-bit code's share (`32-bit
+  code: <n> instructions in translated code, <n> blocks`); its "run most
+  in the interpreter" and the ledger's `x64jit ... interpreted` rows
+  name 32-bit code's instructions decoded as such.
+- **Limits**: x87 is interpreted only (a translated block leaves each
+  x87 instruction to the interpreter; the interpreter runs about 0.2 M
+  instructions/s under TCG); not implemented (an `Unimplemented`
+  exit, #UD): IRETD in 32-bit code, ARPL,
+  LES/LDS, BOUND, INTO and the BCD instructions (DAA, DAS, AAA, AAS,
+  AAM, AAD), MMX; no descriptor tables (only Windows' selectors exist,
+  every segment flat but FS).
+
+Its tests: `kernel/x64emu/tests/compat.rs` (the 32-bit encodings'
+lengths, the transitions through IRETQ and RETF, far transfers'
+selector checks, SYSCALL's #UD, esp's wrap, PUSHAD/POPAD, one-byte
+INC/DEC, 4 GiB wrap, accesses and code running past 4 GiB wrapping
+to 0, string instructions on esi/edi/ecx, the selectors'
+values, #MF at the next waiting x87 instruction); `tests/native.rs`'s
+x87 oracle (above); `user/x87_test` (scenario `x87_test` and its twin
+`arm_x87_test`: 46 exact cases and the transcendentals with the
+processor's results recorded in `want.rs`, and #MF through a vectored
+handler as STATUS_FLOAT_DIVIDE_BY_ZERO and FLOAT_STACK_CHECK);
+`cargo xtask x64emu-decode-check`, which decodes gala's x86
+images in 32-bit mode against objdump; `kernel/x64jit/tests/diff.rs`'s
+32-bit forms, random programs and mutation checks ("The x64 JIT on
+ARM64", "32-bit code"); and the WOW64 scenarios run as `arm_<name>`
+twins (`ARM64_WOW64_TWINS` in xtask, a ratchet), a subset again under
+`x64jit=diff` as `arm_wow64_diff_<name>` (`ARM64_WOW64_DIFF_TWINS`).
+
+## The x86-64 interpreter
+
+ROADMAP WA milestone 2 and XT step 1: a program's x86-64 code run in
+software, one instruction at a time, where the processor cannot run it
+(the web platform) or should not (gala-um's `--interp`, its test bed:
+the same programs, the same NT layer, a processor that can say what it
+did). Correctness first; speed (a block cache, then a JIT) comes after.
+Sources: the Intel SDM and the AMD64 APM, and the processor's observed
+behaviour (the native oracle below). No other emulator's source is read
+(QEMU, Bochs and Unicorn are not used as references); Microsoft binaries
+are never disassembled.
+
+- **The crate** `kernel/x64emu` (`no_std`, `forbid(unsafe_code)`, no
+  dependencies, no allocation, the kernel's `clippy.toml`): `decode`
+  (an instruction's length and parts: legacy prefixes, REX, the
+  one-byte, 0F, 0F38 and 0F3A maps, ModRM/SIB, RIP-relative and 32-bit
+  addressing, immediates; VEX, EVEX and XOP decoded for their length
+  only; 32-bit code with `decode_in(bytes, true)`, "x86 programs on
+  ARM64"), `exec` (integer, control flow, string, system), `sse` (SSE,
+  SSE2 and SSE3: moves, logic and integer lanes, the floating-point
+  arithmetic, comparisons and conversions, MXCSR, FXSAVE/FXRSTOR), `fp`
+  (IEEE 754 binary32 and binary64 in software), `x87` (the x87's
+  instructions, its stack, exceptions and #MF; "x86 programs on
+  ARM64"), `fp80` (80-bit extended arithmetic, the conversions and
+  their rounding), `fp80t` (the transcendentals), `flags`, `cpu` (`Cpu`: the
+  general registers, rip, flags, FS/GS bases, XMM, MXCSR, the x87
+  state as FXSAVE keeps it; the `Bus` trait; `Exit`) and `cpuid`.
+- **`run(cpu, bus, budget) -> Exit`**: instructions until one leaves
+  (`Syscall`: rip after it; `Exception { vector, error, cr2 }`: rip at
+  a fault, after a trap; `Budget`; `Unimplemented { bytes }`: rip at
+  it). Each instruction is fetched (`Bus::fetch`, at most 15 bytes,
+  stopping at a page the program cannot execute) and decoded every time
+  it runs.
+- **Memory** only through `Bus`: `load`, `store` (all of it or nothing:
+  the platform checks every page first), `fetch`, `cmpxchg` (1-16
+  bytes, atomic), `rdtsc`, `tsc_aux`, `rdrand`. A locked
+  read-modify-write (LOCK ADD, XCHG with memory, XADD, BTS...) is a
+  `cmpxchg` loop; CMPXCHG and CMPXCHG8B/16B are one `cmpxchg`.
+- **Invariant: an instruction that faults leaves no trace.** It reads
+  and checks everything that can fault (its loads, then its one store)
+  before it changes a register or a flag, so a page fault restarts it
+  as the processor would. A REP string instruction is restartable per
+  iteration (RCX, RSI, RDI move with each) and runs at most 4096
+  iterations per step.
+- **Flags are lazy** (`flags::Flags`): ADD/ADC/SUB/SBB/CMP/NEG, the
+  logic operations and INC/DEC record the operation, size, operands and
+  result; the six status flags are worked out when read (a condition,
+  PUSHF, LAHF, a system call's saved RFLAGS). The others compute theirs
+  at once.
+- **Exceptions** as the processor raises them in user mode: #DE
+  (divide by zero, quotient overflow), #UD (invalid encodings, UD2, LOCK
+  where it is not allowed), #GP(0) (misaligned SSE operands, CLI, STI,
+  HLT, IN/OUT, MXCSR reserved bits, an instruction longer than 15
+  bytes), #PF with its error code (P, W, U, I/D) and address, #BP after
+  INT3 or INT 3 (rip after it), #DB after an instruction run with TF set,
+  and for INT n other than 3 #GP with the error code (n << 3) | 2, as
+  the IDT's kernel-only gates make it (INT 0x29 is `__fastfail`).
+- **Floating point** (`fp`): every SSE floating-point result is worked
+  out exactly in software (integer significands and a sticky bit) and
+  rounded by MXCSR.RC, with the flags MXCSR collects: IE, DE, ZE, OE,
+  UE (tininess after rounding), PE. DAZ reads denormal operands as zero
+  (no DE); FZ flushes a tiny result to zero (UE and PE, even when it was
+  exact). An exception whose mask bit is clear is #XM (vector 19) with
+  its flag set and the destination not written (SDM Vol. 1 11.5.1).
+  Where the SDM leaves the detail to the processor, the processor's
+  behaviour (the oracle) is followed: DE is not raised when an operand
+  is a NaN, for a division by zero, or for the square root of a negative
+  denormal; a NaN result is the first operand's NaN made quiet (MIN and
+  MAX return the second operand when either is a NaN, with IE for a QNaN
+  too); a conversion to an integer that does not fit gives the integer
+  indefinite (IE). The host's floating point is never used.
+- **CPUID** is one profile (`x64emu::cpuid`), what is implemented and
+  nothing more: vendor "GalaWasmCPU ", family 6; FPU, TSC, CX8, CMOV,
+  CLFSH, MMX, FXSR, SSE, SSE2, CX16, POPCNT, RDRAND (the platform's
+  entropy through `Bus::rdrand`: the NT layer's, recorded and replayed),
+  LAHF/SAHF, SYSCALL, NX, RDTSCP, long mode; a brand string. No SSE3
+  bit: its SSE part is implemented (x64 code built for Rust's and MSVC's
+  baseline uses MOVSHDUP and MOVDDUP without asking CPUID, gala's own
+  gdi32 and dwrite do) and so is FISTTP, but setting it changes the
+  paths every program that asks takes, a step of its own. Nothing
+  later, no XSAVE (the enabled state is x87 and SSE), no RDSEED
+  (leaf 7 is beyond the highest leaf). A bit is added with its
+  instructions.
+- **The platform glue** `kernel/src/arch/x64_interp.rs` (`guest_x64`
+  with `host_std`: gala-um and the web platform; and the aarch64
+  kernel's x64 processes, `emulates_x64`, the previous section):
+  `run::<S: GuestSpace, H: Host>(space, regs, gs_base) -> !` keeps a
+  thread in `x64emu::run` with the host's budget (100,000 instructions
+  on the host platforms), and hands each
+  exit to the platform's `Host` (`syscall`, `exception`, `interrupted`,
+  each returning the registers the thread resumes with after the
+  user-return hook; `take_interrupt` between budgets). Memory is read
+  through the process's `SoftSpace`, never the program's own mapping: a
+  direct-mapped software TLB of 256 pages over the page map, the
+  frames' bytes through the HHDM with atomic loads (acquire) and stores
+  (release), flushed whenever the space's generation (bumped by every
+  replace, protection change, unmap and move) differs. CMPXCHG of 16
+  bytes or across a page holds one of 16 striped locks, atomic against
+  other such exchanges but not against plain stores (a named limit).
+  The thread's x87/SSE state is an FXSAVE image (`FX`) while the NT
+  layer runs, which is what `xsave`, `xrstor` and `set_mxcsr` read and
+  write; `xstate_enabled` is x87 and SSE; `nt::platform::cpuid` answers
+  from `x64emu::cpuid` (`UserEntry::cpuid`; the web platform's
+  `arch::wasm::cpu::cpuid` is the same profile).
+- **Observability:** an unimplemented instruction leaves a ledger row
+  (`x64emu [prefix] [map] op /ext`, `not implemented`, its rip), a warn
+  line with its bytes, `module+offset`, the process and the last 16
+  branches it came by (`came by ...`), then #UD as the processor would
+  raise it. At exit gala-um prints `x64emu: <image>: N instructions in T
+  ms (M/s); S system calls, E exceptions (page faults included), U
+  unimplemented; TLB misses in L lookups`, T summed over the process's
+  threads.
+- **Limits:** until the deferred frame frees (step 8), a frame another
+  thread unmaps and frees during one instruction's access to it can
+  still be written (each access checks the generation, the window is
+  the access itself). `--interp` does not run with `--sim` (whose
+  scheduling points are the processor's signals). Speed: about 25 million
+  instructions per second in a release build (median of the gala-um
+  programs; 20-29 between the quartiles), 2-4 in a debug build: no block
+  cache yet, every instruction decoded every time.
+- **Not yet** (an `Unimplemented` exit: a ledger row and #UD): RCPPS and
+  RSQRTPS, MMX, the 0F38/0F3A maps (SSSE3, SSE4.1), VEX, far control
+  transfers to selectors other than 0x23 and 0x33 (#GP), the 32-bit
+  mode's own gaps ("x86 programs on ARM64", limits).
+
+Its tests: unit tests per module, and `tests/native.rs`, the oracle:
+each integer instruction (the ALU operations, INC/DEC/NEG/NOT, shifts
+and rotates, MUL/IMUL/DIV/IDIV, BSF/BSR/POPCNT, the bit tests,
+SHLD/SHRD, XADD, CMPXCHG, the condition codes through SETcc and CMOVcc,
+the sign extensions) in every size, run natively by inline assembly
+and interpreted from the same registers and random or edge operands,
+3000 times each; the flags the SDM leaves undefined for the case are
+masked. The SSE floating-point instructions (75 forms: the arithmetic,
+comparisons, conversions and SSE3) the same way, 4000 runs over random
+MXCSR settings (rounding mode, DAZ, FZ, flags already set; every
+exception masked) and operands drawn towards the edges (zeros,
+denormals, the smallest normals, infinities, NaNs, values that round
+at a boundary). `user/isa_test` checks what the oracle does not reach
+(memory operands, the string instructions with DF, CMPXCHG16B, CPUID)
+the same on Windows, gala-um, `--interp` and the web platform. The decoder's lengths are checked against GNU objdump on every
+instruction of gala's own x64 binaries in user/bin, and of its x86
+ones decoded in 32-bit mode (`cargo xtask x64emu-decode-check`).
+The programs: `cargo xtask um-test --interp`, the gala-um scenarios run
+interpreted (`INTERP_PROGRAMS` in xtask, a ratchet: 111 programs, from
+hello and the tier-1 tests importing nothing to DLL-heavy ones).
+
+## The x64 JIT on ARM64
+
+ROADMAP XT step 2: an x64 process's code on the aarch64 kernel
+translated a block at a time into ARM64 code and run at EL0, instead of
+interpreted one instruction at a time at EL1 (the previous two
+sections). The interpreter stays: whatever the translator does not
+translate is interpreted, so correctness never depends on how much the
+JIT covers. The JIT is the default on aarch64 (`x64jit=on`);
+`x64jit=off` runs everything interpreted, and `x64jit=diff` translates
+and compares each block with the interpreter. Sources: the Intel SDM and the
+AMD64 APM for x86-64, the Arm ARM (DDI 0487) for AArch64 (encodings,
+the pseudocode of the flags, the translation tables), and observed
+behaviour (the native oracle, isa_test). No other translator is
+depended on (FEX-Emu and Box64 may be read, ROADMAP XT).
+
+- **Where things run.** The translator runs at EL1, in safe Rust
+  (`kernel/x64jit`), on untrusted bytes: a bounded block, nothing it
+  reads can make it loop or index out of bounds. Translated code runs
+  at EL0 in the process's own TTBR0 tables, so a guest virtual address
+  is a real one: a guest load is an ARM load and its page fault an
+  ordinary data abort. Guest-controlled code never runs at EL1 (one
+  translator bug there would be a kernel compromise).
+- **Register state** (the translated code's ABI, `x64jit::regs`):
+  x0-x15 rax..r15 in CONTEXT order (the carrier's, so rsp is x4, not
+  SP); x16 the guest rip at an exit, x17 scratch; x18 the TEB (x64's GS
+  base, which is where an ARM64 thread has its TEB too); x19 RFLAGS' bits other than the six status flags (DF, TF, IF,
+  reserved bit 1...); x20 and x21 the sources of AF and PF (PF is the
+  parity of x21's low byte, AF bit 4 of x20 ^ x21); x22-x26
+  temporaries; x27 the indirect-branch table's base, x28 the budget of
+  guest instructions (below); x29 MXCSR (`regs::MXCSR`: `jit::run`
+  puts the thread's in and takes it back, LDMXCSR writes it, STMXCSR
+  reads it); x30 scratch (a linked CALL's BL writes it); SP the
+  return-address stack (below). SF, ZF, CF and OF are NZCV's
+  N, Z, C, V. Inside a block the translator tracks C's polarity (after
+  SUBS, ARM's C is x86's borrow inverted) and makes it x86's again
+  (CFINV, or MRS/EOR/MSR without FEAT_FlagM) at every exit, so at a
+  block boundary NZCV holds x86's flags (`x64jit::flags`,
+  `to_rflags`/`from_rflags`, host-tested). XMM0-XMM15 are V0-V15 in
+  translated code (V16-V18 its scratch): `jit::run` loads them from the
+  thread's `Cpu::xmm` before each call into translated code and saves
+  them after (`gala_aarch64_xmm_in`/`_out`; the kernel is soft-float
+  and a context switch saves V0-V31, FPCR and FPSR with the thread).
+  MXCSR is FPCR and FPSR around the call ("Floating point" below); x87
+  stays the interpreter's.
+- **Blocks** end at a branch, an instruction the translator leaves to
+  the interpreter, a page end, or 64 instructions. An exit is `mov x16,
+  #rip` and a private `svc`: 0xf000 NEXT (the next block, x16 its rip),
+  0xf001 SYSCALL (x16 the rip after it), 0xf002 INTERP (x16 the
+  instruction the interpreter runs), 0xf003 EXC (x16 the rip the
+  exception reports, x17 its vector: INT3, UD2), 0xf004 BUDGET (x16
+  the block's rip, nothing of it run), 0xf005 FALLBACK (an
+  instruction the translation leaves to the interpreter at run time: a
+  floating-point one the processor could not do exactly, below; a DIV
+  or IDIV that raises #DE or needs a 128-bit dividend; an LDMXCSR of a
+  reserved bit; handled as a fault, its start found through the
+  points). NT's
+  system call numbers are below 0x1000, and an `svc` from an ARM64
+  program is never taken for one of these: the kernel knows an exit by
+  its address, which is in the process's code cache.
+- **Chaining** (step 8; `Options::chain`, on in the kernel). A block
+  starts with a checked entry: x17 = its rip, `eor` with x16, `cbnz`
+  to its miss stub (`svc NEXT`, x16 the rip looked up); then its direct
+  entry: `sub x28, x28, #insns; tbnz x28, #63, budget`, whose stub adds
+  the count back and exits by BUDGET with x16 the block's rip. A
+  direct exit (a Jcc's two, a JMP, a CALL, the fall-through at the
+  block's end) is a NOP before its `mov x16; svc NEXT`
+  (`translate::Link`): at the first exit through it, the kernel
+  (`Cache::chain`) makes that NOP a `B` to the target's direct entry
+  (`Cache::link`; B and NOP are among the instructions the Arm ARM
+  lets one processor rewrite while another runs them). An indirect
+  exit (RET, JMP/CALL through a register or memory) is a lookup that
+  touches no flag: `eor x17, x16, x16, lsr #12; ubfx x17, x17, #0, #12;
+  add x17, x27, x17, lsl #3; ldr x17, [x17]; br x17`. The table
+  (`regs::TABLE_SLOTS`, 4096 slots of 8 bytes at `jit::TABLE_VA`, just
+  after the cache's 16 MiB, EL0 read-only: `Format::user_read_only`)
+  holds a block's checked entry or the miss stub; a miss's NEXT exit
+  fills the slot with the block found (`Cache::chain`). A slot holds a
+  host address only, and the check makes a stale or colliding one
+  harmless. A dropped block's incoming links become NOPs again and its
+  slot the miss stub before it is retired (`Cache::unlink_dropped`); a
+  thread already past them is still counted inside, so the block's
+  memory outlives it (the epochs above).
+- **Return prediction** (step 16; `Options::ret_stack`,
+  `regs::RAS_BYTES`). A chained CALL pushes its return address and the
+  host address of its block's exit to it on a return-address stack of
+  16 entries that SP points at (16 bytes each, growing down, a push
+  past the bottom wrapping to the top over the oldest), before the
+  guest's own push. Its transfer is a B to its exit that the kernel's
+  link makes a BL to the target's entry (`Link::call`; an indirect
+  CALL's lookup ends in BLR), and the exit to the return address
+  comes right after it, an ordinary linked exit: so the processor's
+  own return prediction holds the same address. A RET pops the guest's
+  return address into x16, then, when the stack is not empty (SP's bit
+  8), pops an entry and compares: the same address, a RET to the
+  entry's exit (one B from the block); else the table's lookup. The
+  guest's value decides, so a program that changes return addresses,
+  returns by JMP, skips frames or switches stacks only loses the
+  prediction. The stack is in the thread's TEB at [0x1900, 0x1a00)
+  (past the x64 structure, below gala's WOW64 CPU area), and each entry
+  into translated code starts it empty (`jit::enter_frame`): an entry
+  a RET takes was pushed since, while the thread has been inside, so
+  the block it points into is not reused meanwhile (`reclaim`). A
+  dropped block's own links are undone too (`unlink_dropped`), so an
+  entry that leads into it leaves by the exit's `svc` instead of
+  running on into a stale target. Named limits: the stack is guest
+  memory (the TEB), so a program that writes it can send its own
+  translated code to another place in the cache, which it already
+  controls the guest side of (the kernel knows exits by their
+  address); a program that makes its TEB read-only faults at its
+  CALLs. The trade: about 9% more host instructions on recursive
+  code (the push and the compare against the lookup and the checked
+  entry) for a RET the processor predicts; under TCG it measures as
+  noise (ROADMAP XT step 2.16).
+- **The budget and IRQs** (step 7). A call gives the chain x28 = the
+  interpreter loop's budget left (at least 64, a whole block: a chain
+  always makes progress); a block takes its count at its entry, so
+  what the chain retired is what it took (a fault subtracts the
+  instructions of its block not run). An IRQ taken in translated code
+  (`interrupts::irq` -> `jit::interrupted`) subtracts `regs::MARK`
+  (2^62) from the saved x28, once: the next block's entry leaves by
+  BUDGET, the kernel adds MARK back, and `jit::run` returns
+  `Exit::Budget` to the interpreter's loop, which runs the user-return
+  hook. A thread looping in translated code therefore meets APCs,
+  suspension and termination within a tick, as an ARM64 thread does,
+  and no chain outruns the budget between hooks (20,000 instructions).
+- **Invariant: an instruction's memory accesses come before any change
+  to the guest state** (x0-x15, NZCV, x19-x21): a read-modify-write
+  computes the value into a temporary, stores it, then sets the flags
+  (CMN/CMP/TST over the kept operands). So a fault inside a block maps
+  back to the state before the faulting guest instruction, from a side
+  table per block (each guest instruction's host offset and the C
+  polarity there); the NT layer gets a #PF at that rip with its address
+  and error code, as the interpreter would raise it. The one exception
+  is REP MOVS/STOS, which is restartable as x86's is: each iteration's
+  load and store come before its rsi, rdi and rcx move, so a fault
+  leaves them at the faulting element and the interpreter runs the
+  instruction on from there (raising the fault).
+- **What is translated** (the integer core): MOV and its immediate
+  forms, LEA, MOVZX/MOVSX/MOVSXD, ADD/SUB/ADC/SBB/CMP/AND/OR/XOR/TEST
+  (register, memory and immediate operands), INC/DEC/NEG/NOT,
+  PUSH/POP (POP to memory too, but for an address based on rsp, which
+  x86 computes after the pop), CALL/RET/JMP/Jcc (direct, and indirect through a register
+  or memory, which ends the block with the target in x16), LEAVE,
+  CMOVcc (32 and 64 bits), SETcc, NOP, XCHG of registers, BSWAP,
+  CWDE/CDQE/CDQ/CQO, CLD/STD, PUSHF/POPF (64-bit; a POPF ends its
+  block, and one that sets TF takes an unlinked exit, so the
+  interpreter's loop single-steps from there), DIV/IDIV of every size
+  (UDIV/SDIV in 64 bits after range checks: a zero divisor, a quotient
+  that does not fit and a 128-bit dividend that is not rax's extension
+  leave by FALLBACK, and the interpreter raises #DE or divides), MOVS
+  and STOS of every size, REP or not (below), SCAS of every size, alone
+  or with REPNE or REPE (below), SYSCALL, INT3, UD2;
+  SHL/SHR/SAR/ROL/ROR
+  by an immediate or 1 (every size) and by CL (every size; a zero
+  count branches around the flags, which it leaves; an 8 or 16-bit
+  shift, whose count may pass the width, is done in 64 bits, where the
+  bit CF takes is still there; an 8 or 16-bit rotation rotates the
+  operand repeated through a W register, four bytes or two halfwords,
+  which a 32-bit rotation by the count turns as the narrow one, by the
+  count modulo the width), IMUL of two and
+  three operands, MUL and IMUL into rdx:rax (32 and 64 bits),
+  BT/BTS/BTR/BTC (a register operand, or memory with an immediate bit
+  offset), SHLD/SHRD of 32 and 64 bits by an immediate (EXTR) or by CL
+  (the source's bits shifted in by one, then by width - 1 - count, so a
+  zero count needs no branch for the value; its flags are skipped),
+  BSF/BSR (and F3 0F BC/BD, which the profile runs as them),
+  the hint space (PREFETCH, NOP r/m, ENDBR64), MFENCE/LFENCE/SFENCE;
+  the SSE moves (MOVAPS/MOVUPS and the PD forms, MOVSS, MOVSD,
+  MOVDQA/MOVDQU, MOVD/MOVQ both ways), ANDPS/ANDNPS/ORPS/XORPS (and
+  PD), PAND/PANDN/POR/PXOR, PADD and PSUB of every lane size,
+  PCMPEQB/W/D and PCMPGTB/W/D, PMULUDQ (XTN, then UMULL), the
+  MOVLPS/MOVLPD stores (a register source is #UD, the interpreter's),
+  PUNPCKL/H of every lane size (ZIP1/2),
+  PACKSSWB/PACKSSDW/PACKUSWB (SQXTN/SQXTUN, FPSR saved around them:
+  QC is no x86 flag), PSHUFD/PSHUFHW/PSHUFLW (an INS per lane moved),
+  PSRLW/D/Q, PSRAW/D, PSLLW/D/Q and PSRLDQ/PSLLDQ by an immediate
+  (USHR/SSHR/SHL, EXT with zero; a count past the lane zeroes, SAR's
+  saturates), PMOVMSKB (the top bits gathered by a multiply per half),
+  MOVMSKPS/MOVMSKPD (the lanes' sign bits from the two halves)
+  on NEON, exact; SSE's floating point and LDMXCSR/STMXCSR
+  ("Floating point" below). MOVS and STOS are plain LDR/STR between
+  two DMB ISH ("Memory ordering"), DF's step in a register; a REP runs
+  at most `x64emu::exec::REP_CHUNK` iterations (as the interpreter's
+  step does) and exits to itself while rcx is not zero, so a long
+  string meets the budget and IRQs between chunks; it ends its block.
+  SCAS is built the same way (each element's load before its registers
+  move, so it is restartable) and compares as CMP does: a REPNE or
+  REPE leaves its loop when rcx reaches zero or the condition fails,
+  with the flags as they were when rcx was zero at the start. A 16-byte operand that must be
+  aligned (MOVAPS, MOVDQA, a lane operation's m128) is tested first:
+  misaligned, the code loads from the address's low four bits (a
+  fault in the null page), and the interpreter, running the
+  instruction, raises x86's #GP. A 16-byte load is LDR Q then DMB
+  ISHLD, a store DMB ISH then STR Q (neither is ordered by itself); an
+  unaligned 16-byte store that would cross a page faults the same way
+  first (a processor may write the first page's part before the
+  second faults; x86 writes nothing); 4 and 8-byte ones go through a
+  general register (LDAPR/STLR, then FMOV). And
+  with FEAT_LSE the LOCKed ADD/SUB/AND/OR/XOR/INC/DEC/NOT, XCHG with
+  memory, LOCK XADD, CMPXCHG and CMPXCHG16B (below). Flags an instruction sets
+  wholesale (a shift, a multiplication) are composed in a register and
+  written with MSR NZCV; one that changes CF alone (BT) or CF and OF (a
+  rotation) inserts them into NZCV's current value. 8 and 16-bit
+  arithmetic is computed on the operands shifted to the top of a 32-bit
+  register, which makes N, Z, C and V the narrow operation's. ADC and
+  SBB of 32 and 64 bits with a memory destination compute the value
+  from x86's CF read into a register (CSET: the flags and their
+  polarity untouched until the store), then the flags as a register's
+  ADCS/SBCS after it. ADC and SBB of 8 and 16 bits run on the operands
+  at the top of a W register, the bits below one's all ones for ADC
+  (so a carry in at bit 0 reaches the top) and zeros for SBB (so a
+  borrow does), then Z from the narrow result. SHLD/SHRD of 16 bits,
+  RCL/RCR,
+  a shift by an immediate 0 with a memory operand (the
+  interpreter writes it back), LOCK on ADC/SBB/NEG/BTS/BTR/BTC and
+  CMPXCHG8B (and every LOCK without FEAT_LSE), FS, MOVS/STOS with a
+  segment override or a 32-bit address size (SCAS's too), the other
+  string instructions (LODS, CMPS), the SSE shifts by a register,
+  PUSHF/POPF with a 66 prefix, and a 66 prefix on a branch are the
+  interpreter's. Anything
+  else is an INTERP exit: the interpreter runs from there until it
+  reaches an instruction the translator can start a block at.
+  Undefined flags come out as the interpreter's (`x64emu::flags`), so
+  a program cannot tell the two apart.
+- **32-bit code** (XT step 4.3; `Options::m32`): a WOW64 thread's
+  32-bit code goes through the same translator with x86-32's front end
+  (`decode_in(.., true)`: no REX, 40-4F INC/DEC, ModRM 00/101 an
+  absolute disp32, 82 an alias of 80). Every address, branch target and
+  stack slot is masked to 32 bits (a W-register operation or a
+  zero-extending copy into a temporary), the stack is esp with 4-byte
+  slots (PUSH/POP/CALL/RET/LEAVE/PUSHFD/POPFD and FF /2 /4 /6), MOV
+  moffs takes an absolute 32-bit address, and FS is the TEB32, whose
+  base the kernel puts in x15 (`regs::FS32`): 32-bit code cannot name
+  r8-r15, so `jit::enter_frame` sets it and `leave_frame` takes back
+  x0-x7 only, the thread's r8-r15 staying in its `Cpu`. Left to the
+  interpreter in 32-bit code: GS (the TEB64 there), 16-bit addressing,
+  PUSHA/POPA, ARPL (63), the far transfers (CALL/JMP far, RETF, IRETD:
+  the only way between the modes, so a mode change always happens in
+  the interpreter, between blocks), x87, LES/LDS/BOUND/INTO, the BCD
+  instructions, SYSCALL (#UD there), the string instructions with a
+  segment override or an address-size prefix, and an instruction whose
+  bytes could cross 4 GiB. Blocks are keyed by mode as well as rip
+  (`jit::key_of`: 32-bit code's rip with bit 63 in `Cache::by_rip`; a
+  64-bit rip at or above `USER_END` never reaches the cache), a direct
+  exit is linked only to a block of its own mode, and each mode has its
+  own indirect-branch table (`regs::TABLES`, `regs::table_of`: x27 is
+  the mode's table at each entry), because a block's checked entry
+  compares rips alone; a drop of a guest range drops both modes'
+  blocks in it. Chaining, the budget, the return-address stack (in the
+  TEB64, as for 64-bit code), self-modifying code and the faults'
+  mapping work as for 64-bit code. An access that runs past 4 GiB is
+  the interpreter's, which wraps it to address 0 (`exec::Linear`,
+  above): an ordered access or an atomic gets there by its alignment
+  fault (one that runs past 4 GiB crosses a 16-byte boundary, an
+  Alignment fault for LDAPR/LDAR/STLR and the LSE atomics with
+  FEAT_LSE2 or without), an unaligned 16-byte store by its
+  page-crossing test, and the plain accesses that have neither (a MOVS
+  or STOS element, an unaligned 16-byte load) by a test of their own in
+  32-bit code (`wrap_falls_back`: ADD and TBZ on bit 32, two
+  instructions run per access, else an exit FALLBACK).
+- **Floating point** (step 13; `x64jit::regs::fp`, `Options::fp`):
+  ADD/SUB/MUL/DIV/SQRT/MIN/MAX in their SS, SD, PS and PD forms,
+  CMPxx (every predicate, as lane masks), COMISS/UCOMISS/COMISD/UCOMISD
+  (EFLAGS composed from FCMPE/FCMP: ZF PF CF, OF SF AF clear),
+  CVTSS2SD/CVTSD2SS/CVTPS2PD/CVTPD2PS, CVTSI2SS/SD, CVT(T)SS2SI and
+  CVT(T)SD2SI (32 and 64 bits), CVTDQ2PS/CVT(T)PS2DQ,
+  CVT(T)PD2DQ/CVTDQ2PD, bit-exact with the interpreter's soft float
+  (`x64emu::fp`). Translated code runs ARM's floating point with FPCR
+  = FZ and MXCSR.RC's rounding (DN, AH, FIZ clear), set with FPSR at
+  each call (`jit::fp_in`), and every floating-point instruction is
+  followed by a check of FPSR's cumulative bits: anything but IXC
+  (`regs::fp::FALLS_BACK`) puts FPSR back as before it (and NZCV, for
+  a compare) and leaves by FALLBACK, and the interpreter runs that
+  instruction. The processor's result is then SSE's exactly: a denormal
+  source (IDC, under FZ), a result tiny before rounding (UFC, flushed by
+  FZ), an SNaN or invalid operation (IOC), a division by zero (DZC),
+  an overflow (OFC), a saturated narrowing (QC) all fall back, and
+  what is left is one IEEE rounding in the same mode, with a QNaN
+  source propagated as x86's (the first source's, payload kept); the
+  integer indefinite of a conversion is the fallback's (IOC). DAZ, FTZ
+  and the exception masks only change what happens in those cases, so
+  the fast path ignores them, except an unmasked PE: the call then
+  enters with FPSR.IDC set, so every floating-point instruction falls
+  back and the interpreter raises #XM where it is inexact. MXCSR.PE is
+  FPSR.IXC merged back after the call (`regs::fp::mxcsr_after`) into
+  x29's MXCSR. LDMXCSR sets x29, FPCR's rounding and FPSR (IXC = PE,
+  IDC = !PM) as the call's entry does; a reserved bit leaves by
+  FALLBACK (the interpreter's #GP); STMXCSR stores x29 with PE from
+  FPSR.IXC. MIN
+  and MAX are FCMGT and BSL (x86's second-operand rule for NaNs and
+  equal zeros; FCMGT raises IOC on any NaN, which falls back); a
+  conversion to an integer is FRINTX (the rounding, IXC) then FCVTZS
+  (the truncating forms FCVTZS alone; IOC where x86 gives the
+  indefinite). The first call of a boot also probes the processor's
+  floating point (`fp_probe`: FZ's flushing of a denormal source with
+  IDC and of a tiny result with UFC, a QNaN pair's propagation, RMode's
+  rounding toward minus infinity); a processor that differs keeps it
+  all in the interpreter (`Options::fp` off), said on the probe's line.
+  Left to the interpreter: RCPPS/RSQRTPS and their SS forms (x86's
+  approximations are not Arm's), HADD/ADDSUB, ROUNDxx, DPPS, the
+  unpacks and shuffles of floats.
+- **Flag liveness** (step 14; `translate::liveness`, `Options::liveness`):
+  before a block is translated, a pass over its instructions finds the
+  flags each one sets that a later one sets again before any reads
+  them, in classes an instruction sets whole (CF, OF with SF and ZF,
+  PF, AF), and those are not computed: no PF or AF source moved, ADD
+  for ADDS (C's polarity left as it was), no test of a logical result,
+  INC/DEC without the save and restore of C. Invariant: the flags are
+  exact wherever a block can stop. Everything that can see them reads
+  them all: the block's exits, and every instruction that may stop it in
+  the middle (a memory operand, which may fault; SSE, which may fall
+  back; LOCK, a prefix, anything outside the pass's list of
+  register-only forms), so a fault's state is still the one before the
+  faulting instruction. When the translation ends a block earlier than
+  the pass assumed (an instruction it leaves to the interpreter, no
+  room) and something before that point was dropped, it translates the
+  block again with the pass stopped there. The gain is small in
+  practice (about 0.5% of the code of the twins measured): most
+  instructions between two flag writers touch memory.
+- **Memory ordering** (`translate::Order`): x86's total store order
+  is kept by the accesses themselves. Every guest load is LDAPR (FEAT_LRCPC:
+  later loads and stores wait for it; it may be made before an earlier
+  STLR to another address, the one reordering TSO allows) or, without
+  FEAT_LRCPC, LDAR (stronger than needed); every store is STLR (after
+  every earlier access). MFENCE is DMB ISH (the only barrier TSO needs:
+  a store before a later load), LFENCE DMB ISHLD, SFENCE DMB ISHST. A
+  LOCKed instruction is one FEAT_LSE atomic with acquire and release
+  semantics (LDADDAL for ADD, SUB of the negation, INC, DEC, XADD;
+  LDCLRAL of the complement for AND; LDSETAL for OR; LDEORAL for XOR and
+  NOT; SWPAL for XCHG; CASAL for CMPXCHG; CASPAL for CMPXCHG16B, its
+  pairs in x25:x24 and x17:x16), which orders it with every access on
+  either side as x86's locked operations are; it is the instruction's
+  only access and comes before any change to the guest's state, and
+  the flags are computed after it from the old value it returns. A
+  failed CAS writes nothing where x86 writes the old value back, so
+  CMPXCHG adds 0 atomically when the values differ: the write faults
+  where x86's would. MOVS and STOS are the exception: plain LDR/STR
+  between a DMB ISH before and after the instruction, as x86's
+  fast-string operation may make a string's own stores in any order
+  but not with the accesses around it (Intel SDM Vol. 3A, Memory
+  Ordering, "Fast-String Operation and Out-of-Order Stores").
+  Otherwise the accesses are never plain LDR/STR, not even in
+  a process with one thread: its loads are ordered against writers
+  outside it too (the kernel's time in KUSER_SHARED_DATA, read high,
+  low, high again while another processor updates it; memory shared
+  with another process). The interpreter's loads are acquires and its
+  stores releases, which may pass each other the same way, so its
+  MFENCE is `Bus::fence`, a full barrier (`SpaceBus`). An access the
+  alignment rules refuse (an unaligned ordered access or atomic without
+  FEAT_LSE2, one across 16 bytes with it) faults, the interpreter runs
+  that instruction, and the kernel remembers its rip and drops the
+  blocks holding it (`jit::Cache::unaligned`, at most 4096 per space,
+  kept while it lives): translated again (`Code::plain`), its loads
+  are LDR then DMB ISHLD and its stores DMB ISH then STR, which order
+  them as an acquire and a release would (in 32-bit code with the
+  plain accesses' 4 GiB test). `unaligned_fixups` checks it faults
+  once, not at each pass (its mutation: without the fixups each pass
+  faults again). Named limits: a LOCKed instruction stays an atomic,
+  which faults again when unaligned and is then the interpreter's at
+  each run; a plain access, unlike an ordered one, is not single-copy
+  atomic when unaligned (neither is the interpreter's); a LOCKed access split
+  across two cache lines is atomic only as the interpreter's
+  compare-exchange loop makes it; a process that maps the null page
+  would turn the SSE alignment test's fault into a load (Windows
+  refuses that mapping). `user/tso_test` checks it on two
+  processors (store buffering with MFENCE, a LOCKed instruction and
+  XCHG between, message passing, the LOCKed counters' sums); under
+  TCG on an x86 host only the store-to-load reordering can show.
+- **Guest pages are never executable for the ARM processor**: an x64
+  space is emulated (`UserSpace::emulate_code`, set when the process is
+  created): every user leaf mapped or changed in it goes through
+  `Format::emulated`, which for VMSA sets UXN and records the guest's
+  execute permission in the software bit `SW_EXEC` (bit 57), which
+  `leaf_flags` reports, so `host_page`, the interpreter's fetch and the
+  translator's (`jit::Fetch`) see it as before; no code of such a space
+  is synced for instruction fetch (host-tested bit for bit:
+  `vmsa_emulated_code_is_never_executable_by_the_processor`).
+- **The code cache** (`arch::aarch64::jit::Cache`, in the space's
+  `UserSpace`): pages from `jit::BASE` (`USER_END`, above every user
+  mapping, inside TTBR0's 48 bits: T0SZ 16 and TBI0 0 are asserted at
+  boot, `paging::check_tcr`), each an execute-only leaf
+  (`Mapper::map_execute_only`: AP=10, EL1 read-only and EL0 no data
+  access; UXN 0, PXN 1, not global, borrowed), written only through the
+  frame's HHDM alias, which is never executable: W^X by two views.
+  Publishing a block: write it, `cpu::sync_code` over its HHDM bytes,
+  then record it (its rip, words and points; a rip the translator
+  refuses is recorded too, so it is not tried again). VMSA's
+  `USER_ROOT_ENTRIES` is the whole TTBR0 root, so the space's teardown
+  frees the cache's tables; the cache frees its frames after it. A
+  program address in it is an EL0 permission fault, a #PF like any
+  other. The cache is at most 16 MiB (`MAX_PAGES`); a block is placed
+  first-fit in the holes freed blocks left (coalesced), else after the
+  last; when nothing fits, every block is dropped (`Why::Full`) and
+  their memory comes back two epochs later.
+- **Self-modifying code** (step 9). Before the translator reads a
+  page's bytes, the page is guarded (`Mapper::guard_code_4k`,
+  `Format::guard_code`): a writable user leaf becomes read-only for
+  the processor (AP[2]) with the software bit `CODE_GUARD` (bit 58)
+  recording that the guest may write it, so `leaf_flags` and
+  `host_page` still report it writable for the NT layer (host-tested:
+  `vmsa_code_guard`). The TLB entry goes, and the space's generation
+  moves, which empties every interpreter's soft TLB of it. A block that
+  runs into the next page guards that one too. The first write to a
+  guarded page, from anyone, unguards it and drops its blocks
+  (`UserSpace::unguard_code` -> `Cache::page_written`, `Why::Written`):
+  - from translated code or a translated store: the EL0 permission
+    fault on a guarded page (`jit::run`) unguards and runs that one
+    instruction in the interpreter;
+  - from the interpreter: `SpaceBus::translate` sees a read-only
+    readable page, asks `GuestSpace::code_written`, and retries; a
+    store re-checks the generation after it writes and refills its
+    span (one store can unguard the page it lands on);
+  - from the kernel (`UserSpace::copy_in`, under `write` and
+    `write_initial`: the NT layer's copies out to user buffers,
+    NtWriteVirtualMemory, the loader) unguards the pages of its range
+    first.
+
+  Every change of a user leaf goes through `UserSpace::invalidate`,
+  which drops the blocks of that page (`Cache::page_changed`,
+  `Why::Mapping`: unmap, protect, a section view replaced at the same
+  base, copy-on-write, paging out) before the TLB invalidation. A
+  dropped block is retired, not freed: its by-rip entry goes at once,
+  so no new entry reaches it, and its memory is free once no thread
+  can still be inside it. That is an epoch scheme: each entry into a
+  block counts the thread in `inside[epoch & 1]` and `jit::run`'s
+  return from the call (`Cache::left`) takes it out; the epoch
+  advances when the other parity is empty, and a block retired in
+  epoch e is freed at e + 2 (`Cache::reclaim`). A page whose code was
+  dropped for writes `HOT_WRITES` (8) times is left to the interpreter
+  until its mapping changes (an info line says so; a JIT with code
+  and data on one page would otherwise translate after every store).
+  `NtFlushInstructionCache` (gala's 0x7f2e until the real number is
+  pinned; kernel32's `FlushInstructionCache` calls it on x64 and
+  ARM64) drops the blocks of its range (`Why::Flush`; base or length
+  0: all of them): the guard is per mapping, so code written through
+  another view of the same frames (a section mapped twice) is seen
+  only after a flush, which is what Windows asks of such a program.
+  Tests: `smc_test` (natively, interpreted and translated: code
+  patched in place by its own thread and another, a store into the
+  function running it, protections toggled, a region freed and
+  reallocated or a view remapped at the same base, two views of one
+  section) and the `xmodify_test` twins.
+- **A call into translated code** (`jit::call`): the interpreter's loop
+  (`x64_interp::run`) asks the space to run translated code first
+  (`GuestSpace::run_translated`, `jit::run` on the aarch64 kernel
+  unless `x64jit=off`). It finds or translates the block at rip under the
+  space's lock, puts the thread's state in a `TrapFrame` (the register
+  map above, PSTATE EL0t with NZCV), and `entry`'s
+  `gala_aarch64_jit_call` saves the callee-saved registers below the
+  current stack pointer and returns to EL0 from the frame, so SP_EL1 at
+  EL0 is just below them: the block's exit (its `svc`, a data abort)
+  saves its frame there and not at the top of the kernel stack, which
+  is how `lower_sync` tells it (`jit::is_call_frame`) and returns it to
+  the call (`gala_aarch64_jit_return`) without the NT layer seeing
+  anything. NEXT goes on with the next block; INTERP runs one
+  instruction in the interpreter; SYSCALL (rcx and r11 set as the
+  interpreter's) and EXC go back to the interpreter's loop as its own
+  exits, so system calls, exceptions, the user-return hook and the
+  accounting have one path; a data abort maps back through the points
+  of the block holding the pc (`Cache::left`: the chain may be blocks
+  away from where it entered) to the faulting instruction's start with
+  C's polarity there, and the interpreter runs that instruction (a
+  write to a guarded code page first drops its translations): it raises
+  x86's fault, with x86's error code and address, which a data abort's
+  are not always (an atomic's fault does not say x86's way whether its
+  read or its write faulted; an unaligned access crossing into a
+  missing page may report its first byte). An IRQ
+  taken in translated code is handled as any (the tick preempts it)
+  but runs no user-return hook (the registers are mid-block): it ends
+  the chain (above). The first call of a boot is a probe: a stub
+  that adds 1 to x0 and exits by NEXT, checked, else the kernel stops.
+  Anything else stopping translated code is a translator bug: said with
+  the block, ESR and FAR, then #UD at the block's rip.
+- **`x64jit=diff`** (step 6): blocks unchained, and before each
+  translated block runs, the interpreter runs its instructions from the
+  same state on a shadow (`x64_interp::ShadowBus`: loads and permission
+  checks as the space's, stores only logged, by guest address and by
+  the frame's byte, so two mappings of a frame see each other's
+  stores). After the block, its exit, x0-x15 (rax..r15), rip, RFLAGS
+  and every byte the shadow stored (as memory now holds it) must be the
+  shadow's (`jit::Shadow::check`); the first divergences are said at
+  length (`x64jit: diverged at <rip> in <program>: <what>`, both sides'
+  registers, the block's guest bytes and its host words), all counted.
+  A process with more than one thread is not compared (another thread
+  may write memory between the two runs), nor a block that stopped by
+  a write to guarded code or an unaligned access (the interpreter ran
+  that instruction), nor one storing over 1 KiB, nor one whose shadow
+  read KUSER_SHARED_DATA's clocks (InterruptTime, SystemTime,
+  TickCount: `x64_interp::StoreLog::clock`), which the kernel moves
+  between the two runs: such a block has no single right answer, and
+  the comparison of the rest of the program goes on: a program that
+  reads the time can be a diff twin (msvcrt_test, whose `time` reads
+  it, is out of `ARM64_X64_DIFF_TWINS` for its run time alone: over
+  120 s in this mode under TCG).
+- **Observability**: the per-process `x64jit: <name> (pid N): R
+  instructions in translated code, I in the interpreter for it; B blocks
+  translated (G instructions into H bytes, W words each), E entries; F
+  faults mapped, U unaligned (Y blocks dropped for them), N not
+  translated for want of room; D
+  blocks dropped for writes to their code, M for mapping changes, L by
+  NtFlushInstructionCache, X for a full cache; P pages left to the
+  interpreter for being written; K KiB of the cache reused; A links
+  made, V undone, T lookup-table fills; Q instructions per entry
+  (R / E: how long chains run); S chains ended by the budget, J at an
+  IRQ` at its end (with `x64jit=diff`, a second line: `C blocks
+  compared with the interpreter, D diverged, N not compared`), beside `x64emu:` (which then counts the interpreted
+  part, its time the whole program's); a ledger row per instruction left to the
+  interpreter, at its translation (`x64jit 0f 57 /0 interpreted`), and
+  a second line counting them each time one runs, by opcode (`x64jit:
+  <name> (pid N): run most in the interpreter (by opcode, times run): c1
+  /5 82786, 0f af 22079, ...`: `x64_interp::Top`, the 16 most run,
+  approximately -- the space-saving count, exact for any opcode run
+  more than a sixteenth of the time; `(a written page's)` counts the
+  instructions of pages left to the interpreter for being written); the
+  EL0 probe's line at the first call; the tick (watchdog, profiler,
+  state dump) names the rip of the block a thread's chain was entered
+  at (`jit::block_rip`), not the code cache's address (a chain blocks
+  further on is not named: the tick takes no lock).
+- **Limits** (each a later step of ROADMAP XT step 2 unless named):
+  no x87 translation; a guest access to a non-canonical address
+  faults as a #PF (an EL0 translation or permission fault), where x86
+  raises #GP, except that a translated load from the lookup table's 32
+  KiB at `TABLE_VA` (non-canonical for x86) reads it (a named limit of
+  step 8; the interpreter faults there). Named limits of step 9: code
+  written through another mapping of the same frames runs its old
+  translation until NtFlushInstructionCache; a page written
+  `HOT_WRITES` times is interpreted until its mapping changes.
+
+- **A new x64 thread's floating point** is x86-64's reset state (FCW
+  0x37f, MXCSR 0x1f80, the registers zero), carried in the aarch64
+  state as any x64 thread's is (`nt::thread::default_fx` per
+  `abi::Guest`, restored at its first entry and the state a suspended
+  thread reports before it runs); an all-zero aarch64 state would read
+  as MXCSR 0, every exception unmasked (`fpu_test`'s check of a thread
+  made by NtCreateThread with a CONTEXT whose floating-point part must
+  be ignored).
+
+- **Built so far**: the crate `kernel/x64jit` (`no_std`,
+  `forbid(unsafe_code)`, no allocation; it emits into a caller's `&mut
+  [u32]`): its A64 encoder (`a64`: a logical immediate encoder,
+  `Asm::mov_imm` in the fewest MOVZ/MOVN/MOVK), the register state and
+  RFLAGS conversions (`regs`), and the translator of the integer core
+  above (`translate::translate(code, rip, out, points, options)`: a
+  `Block`, or `Refused` when the first instruction is the
+  interpreter's, its code cannot be fetched or the buffers are too
+  small; `locate` finds a host offset's point); the kernel's side
+  above (`arch::aarch64::jit`, the emulated space, the execute-only
+  cache, the call and its exits, invalidation and the cache's reuse,
+  chaining, the budget and the IRQ's mark). The `arm_x64_interp_isa_test` twin
+  runs isa_test in the interpreter, the gate of the SSE steps; the
+  `arm_x64_<name>` twins run the x64 twins translated (the default),
+  the `arm_x64_interp_<name>` twins with `x64jit=off`.
+
+Its tests: `kernel/x64jit`'s unit tests (the encoder's words against
+the Arm ARM's encodings, checked again by `cargo xtask x64jit-check`
+through llvm-objdump), `tests/sim` (an AArch64 simulator of the emitted
+subset, from the Arm ARM's pseudocode, decoding the words itself; its
+ordered accesses and atomics fault when unaligned, as without
+FEAT_LSE2) and
+`tests/diff.rs`, which runs translated code on the simulator inside a
+harness doing what the kernel does at each exit (the next block, the
+interpreter for an instruction left to it, or at a fault mapped back
+through the points): each translated form (`CASES`, DIV and IDIV
+with dividends that raise #DE and fall back)
+natively, interpreted and translated from the same random registers
+and flags, and 6000 random programs (translated forms and others,
+memory through pointers, read-only and missing pages, random block
+lengths) translated against interpreted, exactly: registers, RFLAGS,
+memory and how they stopped (a fault's rip, error code and address
+included), half of them chained (a harness that links, fills the
+table and marks the budget at random IRQs as the kernel does);
+`sse_forms`, the SSE moves and lane operations the same way (XMM
+registers compared, a store crossing into a read-only page);
+`return_stack`, recursion deeper than the stack by direct and
+indirect calls with returns that are not the calls' (a moved return
+address, a skipped frame, POP and JMP, a popped CALL), chained with the
+stack and without; `string_forms`, MOVS and STOS of every size, REP
+or not, DF either way, overlapping, counts past a chunk, faulting in the middle on a
+read-only or a missing page; `flag_forms`, PUSHF/POPF (TF set by POPF
+included), LDMXCSR/STMXCSR (a reserved bit's #GP) among flag writers
+and floating point;
+`flag_liveness`, 4000 blocks of register flag writers and readers with
+loads that may fault, PUSHF and Jcc, exact with the pass and without
+and fewer words with it; `fp_forms`, the floating-point forms from
+operands drawn among the
+edge cases (zeros, denormals, the smallest and largest normals,
+infinities, QNaNs and SNaNs with payloads, values near the integer
+limits and halfway between integers) under random MXCSR (RC, DAZ, FTZ,
+masks), MXCSR and #XM compared too, each run counted as fast, fallen
+back or faulted (the simulator's floating point, `tests/sim/fp.rs`, is
+the Arm ARM's FPCR/FPSR pseudocode over `x64emu::fp`'s IEEE core);
+`accesses_across_4_gib`, 32-bit loads, stores, stack slots, atomics,
+SSE operands and string elements from the last 16 bytes below 4 GiB,
+the page at 4 GiB mapped and the null page not, translated against
+interpreted (its mutation: a processor without the alignment fault on
+ordered accesses must diverge);
+`locked_forms`, the LOCKed forms, XCHG with memory and the fences
+from random registers and memory, aligned (each must be translated),
+unaligned, read-only and unmapped, with and without FEAT_LSE, LDAPR or
+LDAR; `chained_loops`, 1500 loops of direct and indirect calls translated
+chained against interpreted, with small budgets, IRQs and a table
+whose every empty slot collides; the `arm_x64_diff_*` twins
+(`ARM64_X64_DIFF_TWINS`, `x64jit=diff`, expecting no divergence); the
+`arm_x64_<name>` twins (`ARM64_X64_TWINS`, translated by default,
+expecting the `x64jit:` line) and their `arm_x64_interp_<name>`
+references (`x64jit=off`).
+
 ## Boot
 
 1. UEFI firmware (OVMF in QEMU) loads Limine from the ISO's EFI system
@@ -622,6 +2279,8 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `ledger_except=<text>[,<text>...]` | keep the gaps whose names hold one of the texts (without regard to case, a text being a part of a name) out of the missing-features ledger, so that its 512 records go to the rest: one text covers a family a program reports in every module it loads -- `register_frame` is 86 of the 409 records a Word startup leaves. An excluded gap takes no name, no record and no hit, and every dump says how many records each text kept out (`?except` lines), the texts that kept out none included, so that a name a dump does not carry reads as the filter's doing and not as a gap the program never hit. Sixteen texts at most, of 160 bytes of plain text each; a value that is not one is refused outright and every gap is recorded, as without it (OBSERVABILITY "Missing-features ledger"; scenario `ledger_except`) |
 | `wallpaper=<name>` | pin the desktop's wallpaper (`drawn` for the drawn one; screen checks pin one) |
 | `presenter=test`, `presenter=none` | a headless desktop: the console session's desktop is shown by a frame in memory (screen checks read it) or by nothing, with or without a screen; every session's desktop is live ("Presenters") |
+| `presenter_size=WxH` | the size of `presenter=test`'s frame, so of the console session's desktop and its screen metrics (DEFAULT_SIZE, 1280x800, without it; each side 1 to 4096, else ignored with a warning); the browser's page passes its window's ("Presenters") |
+| `x64wasm=on`, `x64wasm=off`, `x64wasm=diff` | the web platform: program code translated to WebAssembly where hot (the default), the interpreter alone, or each translated block compared with the interpreter ("The translator to WebAssembly") |
 | `noscreen` | keep the console on the serial port only (no framebuffer text) |
 | `display=virtio` | the screen is the first virtio-gpu instead of the bootloader's framebuffer (`display=fb`, the default); without one the framebuffer is used ("Plan: graphics and GPU", G1) |
 | `profile=server` | never bring up the graphical interface: nothing draws a desktop even with a screen (each session's keeps its windows, shown by none), `console=` starts no console window (ROADMAP SD) |
@@ -631,9 +2290,9 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `gputrace` | log every virtio-gpu command and its result (`gputrace: SET_SCANOUT -> Ok(())`) |
 | `gpureset=<n>` | the virtio-gpu is reset under the driver after the n-th flush (driver recovery test) |
 | `crashtest` | with `persist`: panic on purpose after mounting when the disk holds no crash record (the crash record's scenario) |
-| `spintest` | the boot thread spins in the kernel for 25 s (the kernel-thread watchdog's scenario) |
+| `spintest` | the boot thread spins in the kernel until 25 s of ticks have found it there, saying how far it got every 5 s of the clock (the kernel-thread watchdog's scenario) |
 | `bootstack` | the boot thread's stack painted early and its deepest use reported at the run's end (`qemu: ending the run (...); boot stack N bytes deep (deepest K KiB of 64 KiB)`: `boot::stack`) |
-| `hangtest` | CPU 1 spins with interrupts off for 9 s, 3 s after its timer starts, and the boot's end waits for it to go on (the hang watchdog's scenarios, `watchdog` and `arm_watchdog`) |
+| `hangtest` | CPU 1 spins with interrupts off (serving TLB flush requests, as a CPU spinning for a lock does), 3 s of its own ticks after its timer starts, until the watchdog has reported it (its backtrace printed), and the boot's end waits for it to go on (the hang watchdog's scenarios, `watchdog` and `arm_watchdog`) |
 | `checkuser` | every return to user mode checks that the CPU is set up for the thread (its kernel stack, CR3, user GS base; no other CPU running it) and panics if not |
 | `tlbparanoid` | every change to a user address space flushes every CPU's whole TLB and every context switch reloads CR3 (tells TLB bugs from others) |
 | `nomigrate` | a thread that runs user code stays on the CPU it first ran on (tells migration bugs from others) |
@@ -645,6 +2304,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `calwrong`, `calstall` | clock-calibration tests: the first calibration of the cycle counter 20x low (the RTC check must catch it; also on aarch64, `arm_clock`), or the boot CPU stalled inside the calibration (x86-64; scenarios `clockcal_*`; "Interrupts and time") |
 | `failpoint=<point>:<mode>:<n>[,...]` | fault injection while the `start=`/`run=` programs run (debug builds; "Fault injection"). Points `heap`, `frame`, `disk_io`, `net_tx`, `pageout`; modes `every:<n>` (the n-th, 2n-th, ... occurrence fails), `nth:<n>` (only the n-th), `random:<per-mille>` (from `failseed=`). Example: `failpoint=heap:every:97,net_tx:random:50` |
 | `failpoint=disk_io:delay:<ms>` | added latency: each disk request waits that long first, nothing fails (debug builds; R7) |
+| `failpoint=unix_wait:spin:<ms>` | a widened window: each AF_UNIX wait that would block spins that long (1-1000) before its `prepare` and again after it, interrupts on, nothing fails (debug builds; `onecpu_lx_unix_wait`) |
 | `failseed=<n>` | seed of the `random` failpoints (default 0): the same seed fails the same occurrences |
 | `failtrace` | log each injected failure with a backtrace (`cargo xtask symbolize` resolves it) |
 | `clock=<items>` | clock control while the programs run (debug builds; "Clock control"): `control` (the test-only GalaClockControl call is allowed), `freeze`, `rate:<n>[/<d>]`, `advance:<seconds>`, `system:<UNIX seconds>` (the system time when the programs start). Example: `clock=control,freeze,system:2147483648` |
@@ -878,6 +2538,44 @@ of the time, and the HPET still advanced exactly with host time). So:
   test limits therefore count the VM's run time (wall time less its
   vCPU threads' run-queue wait: `xtask/src/vmtime.rs`), not any guest
   clock.
+- It also slows the guest's *ticks*: a starved vCPU takes fewer timer
+  interrupts per second of the clock (TCG drops a periodic one while the
+  last is pending: 25 s of ticks took 26 s of the clock on an idle host
+  and 36 to 72 s next to four busy loops on four host CPUs). Invariant:
+  a test that makes a condition for something that counts ticks holds it
+  for the same ticks, or until the event itself, never for a span of the
+  clock. `spintest` spins until 25 s of ticks have found the boot thread
+  in the kernel (`flight::kernel_ticks`); `hangtest` spins until its
+  watcher's report is whole (CPU 1's NMI backtrace printed,
+  `statedump::traced`), and the boot's end waits for that with no limit
+  of its own. Bounded by the clock, both fell short of the watchdogs'
+  20 s and 5 s on a loaded host and the report the scenario expects
+  never came. A report that never comes ends in xtask's run-time limit,
+  which discounts the host's starvation, with the spinner's count of the
+  ticks so far every 5 or 10 s of the clock in the log. Likewise a test
+  never takes a span of the clock to mean another thread has got
+  somewhere (a new thread can stay unstarted for any time on a starved
+  host, the web's Workers included): it waits for the thread to be seen
+  there. `wait_test` pulses an event only once SystemProcessInformation
+  shows both of its new threads waiting with UserRequest ("Waits"); a
+  20 ms delay there let the pulse miss a thread next to four busy loops.
+  The same holds for iocp_test's worker (posted to once it is seen in
+  NtRemoveIoCompletion, WrQueue), kernel32_sync_test's contenders (seen
+  blocked on the lock), threadpool_test's callbacks that hold until
+  the main thread is seen inside the close or cancel under test, and
+  waitidle_test's children: their windows are waited for until FindWindow
+  finds them, owned by the child (a 5 s limit failed next to a loaded
+  host), and a child that must not be idle yet waits for a named event
+  the parent sets once it sees its own thread Waiting inside
+  WaitForInputIdle. A
+  test's joins and waits for a result have no give-up of their own:
+  they wait in 10 s steps, each printing what has happened so far
+  (hand-offs, entries, the child not yet ended), and a run that never
+  finishes ends at xtask's run-time limit. A timer is checked not to
+  fire early (from the interrupt time read before it is set, with a
+  tick of slack, since Windows counts a relative due time from the last
+  tick), never within a window; a cancel is expected to beat a timer
+  only when it came before the due time (kernel32_misc_test).
 - A machine stopped by QEMU (a whole-machine snapshot's save, WORKFLOW
   "Machine snapshots") stops these clocks with it, and a resumed
   snapshot goes on from the saved values: the kernel sees no jump, and
@@ -988,7 +2686,26 @@ Invariants:
   sleeper after `prepare` (`lx::wait::block`), and a shell preempted
   there, blocked as if in `wait`, slept through its children's SIGCHLD
   for good (`arm_lx_xdesktop`'s sh in `wait`; the selftest
-  `preempted_waiter_runs_on_to_wait`).
+  `preempted_waiter_runs_on_to_wait`), and a Wayland client preempted
+  between `prepare` and the second look of `lx::unix::wait_on`, its
+  answer come before `prepare`, slept with the answer in its socket
+  (`arm_lx_wl_popup`). End to end: `onecpu_lx_unix_wait` (and its twin)
+  widens that window in every AF_UNIX wait
+  (`failpoint=unix_wait:spin:30`, "Fault injection") on one CPU, where
+  the peer runs in the first half and preempts the waiter in the
+  second; unix_test must end (it hangs when preemption blocks).
+  What shows it: each such preemption is a `preempted-wait` flight
+  record (the thread, its wait site's line) and its next run a
+  `wait-resumed` one (waiting again, woken meanwhile, deadline passed);
+  `sched::preempted_waits` counts them (the state dump's `sched: ...
+  slots; preempted between prepare_wait and wait N times`, and after a
+  failpoint summary). The state dump's `sched: thread` line of a
+  `Waiting` thread says where it is in its wait: `in its wait`
+  (`Thread::in_wait`: off its CPU through its own `wait`), `running to
+  its wait` (on its CPU between the halves), or `off its CPU before its
+  wait (nothing runs it on to it)`, the shape this invariant rules
+  out; a ready thread preempted there reads `(preempted in its wait at
+  <site>: queued to run on to it)`.
 
 ## NT personality
 
@@ -1001,11 +2718,15 @@ real ones on Windows.
 **Platform seam** (U1, docs/GALA_UM.md): nt reaches time, threads, user
 entry and user memory only through `nt::platform` (traits `Clock`,
 `Threads`, `UserEntry`, `UserMemory`; implementation `P` =
-`platform::Kernel`, or `hosted::Um` with the `hosted` feature, which runs
-the same NT code in a Linux process). Invariant, checked by xtask's unit
-tests: no file in `nt/` but `platform.rs` names `crate::arch`, `sched`,
-`time` or the frame allocator. New machine needs go into a trait, not
-around it, and every new trait method needs a hosted implementation too.
+`platform::Kernel`, `hosted::Um` with the `hosted` feature, which runs
+the same NT code in a Linux process, or `web::Web` with the `web`
+feature, in a web page: "The web platform"). Invariant, checked by
+xtask's unit tests: no file in `nt/` but `platform.rs` names
+`crate::arch`, `sched`, `time` or the frame allocator. New machine needs
+go into a trait, not around it, and every new trait method needs a
+hosted and a web implementation too (or a default). The cfg aliases
+name the platforms: `metal` (the kernel), `host_std` (gala-um or web,
+on the standard library; `crate::host` is the one in use).
 `net::tcp` also uses `nt::platform` for its thread and clock.
 `Threads::interrupt(id)` makes a thread in user mode pass through the
 user-return hook soon (suspension, termination); the kernel's tick
@@ -1061,6 +2782,7 @@ numbers and the version reported to programs depend on it.
 | 0x7f4c, 0x7f4d | GalaClockControl, GalaRandom | "Clock control", "Record/replay" |
 | 0x7f5a, 0x7f5b | GalaRequestHandover, GalaHandoverPause | "Kernel handover" |
 | 0x7f5c | GalaUnhandledException | OBSERVABILITY "Crash reports (programs)" |
+| 0x7f5d | GalaHandledException | OBSERVABILITY "Handled exceptions" |
 | 0x7fa0-0x7fa5 | GalaUserObjectOpen, GalaUserObjectConnection, GalaUserObjectSet, GalaUserObjectClose, GalaUserObjectInformation, GalaUserObjectEnum | "Window stations and desktops" |
 | 0x7fd0-0x7fd5 | GalaScmOpen, GalaServiceOpen, GalaServiceCreate, GalaServiceQuery, GalaServiceEnum, GalaServiceControl | "The service control manager" |
 | 0x7fe0-0x7fe2 | GalaLxNode, GalaLxSpawn, GalaLxDistro | "The WSL facade" (records: `kernel/src/nt/wsl_calls.rs`) |
@@ -1322,7 +3044,10 @@ current process, -2 = current thread.
   bytes, then SYSTEM_THREAD_INFORMATION entries of 0x50, then the image
   name; CreateTime, ImageName, UniqueProcessId,
   InheritedFromUniqueProcessId, HandleCount; base priority 8; threads
-  show as waiting; a thread's ContextSwitches is
+  in a dispatcher wait or delay show Waiting (5) with that wait's
+  KWAIT_REASON ("Waits"), any other Running (2) with reason 0 (gala
+  does not tell a ready thread from a running one); a
+  thread's ContextSwitches is
   `sched::context_switches`, 0 in gala-um where the host schedules). A
   short buffer gets STATUS_INFO_LENGTH_MISMATCH and the size needed.
 - **Toolhelp** (kernel32 `toolhelp.rs`) is built on it as on Windows:
@@ -1492,7 +3217,19 @@ holds the user's registers.
 not resolve becomes an NTSTATUS: #DE INTEGER_DIVIDE_BY_ZERO, #BP
 BREAKPOINT (with the int3's own address), #UD ILLEGAL_INSTRUCTION, #PF
 ACCESS_VIOLATION with information (0 read / 1 write / 8 execute,
-address), #GP PRIVILEGED_INSTRUCTION; guard pages raise their own codes
+address), #GP PRIVILEGED_INSTRUCTION, #MF the STATUS_FLOAT_* of the
+first unmasked x87 exception pending (from the live status and control
+words; "x86 programs on ARM64", x87), #XM (an SSE exception unmasked in
+MXCSR, `TrapKind::SimdFloatingPoint`) from MXCSR's flags and masks: in
+64-bit code the STATUS_FLOAT_* of the first unmasked exception flagged,
+in x87's order, in 32-bit code STATUS_FLOAT_MULTIPLE_TRAPS (invalid
+operation, denormal operand, divide by zero) or ..._FAULTS (overflow,
+underflow, inexact), each with parameters 0 and MXCSR, as Windows
+reports them (Wine's test_simd_exceptions, run on Windows; `xm_test`,
+`x87_test`; the denormal operand's class is the SDM's, unmeasured). The
+x86-64 kernel, gala-um (the signal frame's MXCSR), the interpreter and
+the JIT (which leave #XM to the interpreter) reach it through the same
+vector; guard pages raise their own codes
 ("Guard pages and stacks"). If the process's ntdll exports
 KiUserExceptionDispatcher, the kernel pushes the frame described in
 "x87/SSE/AVX state" (CONTEXT at a new aligned rsp, EXCEPTION_RECORD at
@@ -1555,6 +3292,23 @@ Microsoft's "x64 exception handling" documentation; `seh_test`,
 - kernel32's RaiseException sets EXCEPTION_SOFTWARE_ORIGINATE (0x80) in
   the record's flags, as Windows does (whether RtlRaiseException itself
   does is not measured: testntdll's does not).
+- An exception a program raises itself is dispatched entirely in user
+  mode: RtlRaiseException captures the caller's context, the vectored,
+  frame and continue handlers run, and a handler that continues
+  execution ends in NtContinue. Nothing faults, so the kernel's
+  exception path -- and the note and crash report that hang off it --
+  never sees such an exception, and NtContinue is the only place in the
+  kernel a raise-and-continue loop passes through. The state dump
+  accounts for it there, per thread, with the address the resumes keep
+  going to (OBSERVABILITY "State dump"; `statedump_test`). What the
+  exception itself was, ntdll says at the two resumes every exception a
+  handler takes passes -- the dispatcher's, where a handler continues the
+  thread, and RtlUnwindEx's, where one unwinds the thread to itself,
+  which is how a C++ catch is reached (`handled.rs`): the first of each (code, raise address) pair
+  and then each tenfold of that pair's count are reported with
+  GalaHandledException, and the kernel decodes what was thrown -- GCC's
+  Itanium layout as well as MSVC's -- and writes the lines and the
+  ledger row (OBSERVABILITY "Handled exceptions"; `exception_test`).
 - RtlCaptureContext, RtlRaiseException, RtlUnwindEx,
   KiUserExceptionDispatcher and KiUserApcDispatcher are assembly with
   their own unwind data, so walks pass through them like any frame. A
@@ -1631,6 +3385,16 @@ unless the runs grow, then only the shift of the runs after it (bench
   **MEM_RESET** keeps the contents (Windows may discard them; keeping
   them is allowed) and MEM_RESET_UNDO, alone in the allocation type, then
   succeeds.
+- **What went away**: the map keeps the last 32 ranges the process
+  unmapped (`vad::Gone`: the range, whether it was released,
+  decommitted, or a view of a section or of an image, where the call
+  that did it returned to, and the uptime), written by `vm::free` and
+  `section::unmap_view` under the lock the map is already held with and
+  read by a crash report alone (OBSERVABILITY "Crash reports"). A fault
+  at an address nothing is mapped at cannot otherwise tell memory that
+  went away from an address that was never memory, and no Windows API
+  answers it. `munmap` of a Linux mapping (`unmap_range`) is not
+  recorded.
 - **What the loader registers**: the image (MEM_IMAGE, sections with
   Windows-style protections such as WRITECOPY), the stack reservation,
   and PEB/params/TEB.
@@ -2231,6 +3995,28 @@ checks, so WaitAll sees a consistent state.
   Windows.
 - Timeouts: NT timeouts (negative = relative 100 ns, positive = absolute
   system time, 0 = poll) become tick deadlines rounded up.
+- A thread in a wait shows its KWAIT_REASON (`wait::WaitReason`:
+  UserRequest for NtWaitForSingleObject/MultipleObjects and for
+  NtDelayExecution, as Windows 11 shows a sleep, WrKeyedEvent, WrQueue
+  for NtRemoveIoCompletion, Executive for the kernel's own) in
+  SystemProcessInformation, set once it is registered on every object
+  and cleared under the lock before it unregisters, so a thread seen
+  waiting with UserRequest is one a signal from then on releases, as on
+  Windows, where the state changes as the thread enters the wait. That
+  is how a test knows a new thread has reached its wait (`wait_test`'s
+  pulse rounds), which no span of the clock says: a starved machine can
+  leave a new thread unstarted for any time ("What a guest's clock
+  follows"). ThreadState is the scheduler's (`sched::nt_thread_state`:
+  Running 2, Ready 1, Waiting 5, Terminated 4); a thread the scheduler
+  has waiting outside an NT wait shows Executive (0), so it is never
+  taken for one a signal reaches, and a thread in no wait keeps
+  UserRequest, the last wait's reason Windows 11 shows for a running
+  thread (`sysinfo::wait_reason`). So a test that cannot name the reason
+  Windows gives a wait still sees the thread in it: `waitidle_test`
+  lets its child go once its own thread is Waiting inside
+  WaitForInputIdle. Limit: gala's condition-variable, SRW and
+  WaitOnAddress waits show WrKeyedEvent where Windows shows
+  WrAlertByThreadId.
 - A pulse (NtPulseEvent) releases the waiters waiting at that moment and
   leaves the event unsignaled: all of them for a notification event, the
   one that has waited longest for a synchronization event (whose signal a
@@ -2652,6 +4438,48 @@ share it (LX seam 4; the Linux side is `lx::file`, "The lx module"):
   builds a folder from an unset value asks whether "" exists before it
   deletes "<folder>\*" recursively (ODT's setup.exe does); a "yes" from
   the platform makes that `\*`, the drive's root, and wipes C:.
+- **A name that asks for a directory** (`kernel32_file_test`, measured
+  against Windows): a name whose last character is a backslash asks for
+  a directory, and it counts as the caller wrote it rather than as it
+  canonicalises -- a trailing `/` is not one, nor is `<dir>\.`, and a
+  `\\?\` name counts like any other. The demand holds on every
+  disposition, not only on an open: ramfs refuses such a name over a
+  file whatever the open asked for (STATUS_NOT_A_DIRECTORY, kernel32's
+  ERROR_DIRECTORY), and refuses a create that would make anything but a
+  directory under it with the same status even where nothing is there
+  yet -- so no file is left behind by one, while the same name without
+  the separator creates one, and a create that does make a directory
+  (CreateDirectoryW, or FILE_CREATE with FILE_DIRECTORY_FILE) is content
+  either way. A missing last component is still
+  STATUS_OBJECT_NAME_NOT_FOUND, a missing parent
+  STATUS_OBJECT_PATH_NOT_FOUND, and over a directory the status is the
+  same STATUS_FILE_IS_A_DIRECTORY that the name without the separator
+  gives. The difference between those two names is Win32's alone:
+  CreateFileW reports ERROR_PATH_NOT_FOUND for the name that asked for
+  a directory and the access denial for the one that did not, which is
+  why `full_path` keeps a trailing separator the caller wrote. With
+  FILE_FLAG_BACKUP_SEMANTICS the open succeeds either way. Office's
+  ole32 turns that ERROR_PATH_NOT_FOUND into STG_E_PATHNOTFOUND, which
+  Word reads as "no such document" ("Compound files").
+- **What an open is refused for first** (`kernel32_file_test`, measured
+  against Windows): over something that is already there the refusals
+  are not symmetric. The name's own demand (a trailing separator over a
+  non-directory) and FILE_NON_DIRECTORY_FILE over a directory both come
+  before the collision a FILE_CREATE would report, while
+  FILE_DIRECTORY_FILE over a file loses to it -- that create collides
+  (STATUS_OBJECT_NAME_COLLISION) rather than reporting the kind. ramfs
+  answers them in that order.
+- **A disposition that truncates** (FILE_SUPERSEDE, FILE_OVERWRITE,
+  FILE_OVERWRITE_IF; `kernel32_file_test`, measured against Windows) has
+  nothing to truncate in a directory. Asked together with
+  FILE_DIRECTORY_FILE it is STATUS_INVALID_PARAMETER before the name is
+  read at all: a missing last component, a missing parent and the
+  volume's root all give that one status rather than the error the name
+  would earn. Over a directory that is there it collides with the name
+  instead (STATUS_OBJECT_NAME_COLLISION, kernel32's ERROR_FILE_EXISTS),
+  which is what CREATE_ALWAYS with FILE_FLAG_BACKUP_SEMANTICS reads,
+  where OPEN_ALWAYS on the same name opens the directory and reports
+  ERROR_ALREADY_EXISTS.
 - **Access checks** on opens and creates: "Access checks".
 
 #### Directory change notification
@@ -3825,7 +5653,7 @@ own name).
 | crypto | bcrypt, bcryptprimitives, ncrypt, crypt32 |
 | networking | ws2_32 ("ws2_32.dll"), mswsock (forwarders to ws2_32), wsock32 (Winsock 1.1: forwarders to ws2_32 with the standard ordinals), iphlpapi, winhttp, wininet, urlmon, dhcpcsvc, netapi32, mpr, wldap32 |
 | UI | user32, gdi32, comctl32, comdlg32, uxtheme, msimg32, riched20, msftedit, oleacc, uiautomationcore ("Windows on the screen", "UI Automation"), msctf (input scopes, "Other DLLs"), gdiplus (GDI+'s flat API: bitmaps, PNG, solid fills, "Other DLLs"), windows.ui (Windows.UI.ViewManagement.UISettings, "Other DLLs") |
-| COM, shell | ole32, combase (forwarders to ole32), oleaut32, rpcrt4, shell32, shlwapi, xmllite, msxml6, appxdeploymentclient (Windows.Management.Deployment.PackageManager with no packages) |
+| COM, shell | ole32, combase (forwarders to ole32), oleaut32, rpcrt4, shell32, shlwapi, xmllite, msxml6, mlang (Multi Language Support's code-page, script and font-link tables, "mlang"), appxdeploymentclient (Windows.Management.Deployment.PackageManager with no packages) |
 | other | winmm, powrprof, version, dbghelp, pdh, setupapi, odbc32, xolehlp, webservices (Windows Web Services' XML reader, "Other DLLs"), wintrust, clusapi, resutils, msi (Windows Installer: nothing installed, and reading a database, "Other DLLs"), rstrtmgr (the Restart Manager, "Other DLLs"), wofutil (the Windows Overlay Filter's API: no filter, "Other DLLs"), sppc (the Software Protection Platform's client over gala's license store, "Other DLLs"), slc (the Software Licensing Client, sppc's API under its older name, "Other DLLs"), wldp (Windows Lockdown Policy: unlocked, no policy in force) |
 
 Programs in System32 beside the DLLs: `user/conhost` (conhost.exe,
@@ -3897,6 +5725,12 @@ reads like a gap in the DLL and not a gap in the list.
   (`loader_test` over `testdll`'s gap at ordinal 2 and `testdll_gap`,
   which imports it). The kernel's PE parser (`nt/pe.rs` `find_export`)
   keeps the same rule, and bounds the ordinal by NumberOfFunctions.
+  A name is found by binary search of the export name pointer table,
+  which the PE format orders lexically for that ("to allow binary
+  searches"; Wine's loader searches it so too): a DLL whose names are
+  out of order finds some of them missing. A walk of every name was
+  most of an import's cost (870 names in kernel32), and most of an x64
+  process's start on ARM64 in `x64jit=diff`.
 - **Module table**: `LdrLoadDll`/`LdrGetProcedureAddress`/
   `LdrGetDllHandle`/`LdrUnloadDll`, 256 modules with up to 64
   dependencies each, with reference counts; a DLL not found, a full table
@@ -4058,19 +5892,42 @@ reads like a gap in the DLL and not a gap in the list.
   are freed). DisableThreadLibraryCalls is
   LdrDisableThreadCalloutsForDll.
 - **Also in ntdll**: the exception and APC dispatchers and vectored
-  handlers ("Exceptions"), `RtlNtStatusToDosError`, C runtime helpers
+  handlers ("Exceptions"), the account of the exceptions a program's own
+  handlers took (`handled.rs`, OBSERVABILITY "Handled exceptions"), `RtlNtStatusToDosError`, C runtime helpers
   (`memcpy`, `memset`, `strlen`, ...) and the system call stubs
   (`syscall_stubs!`).
 
 ### ntdll: heaps and the run-time library
 
-- **Heaps** (`heap.rs`): RtlCreateHeap, RtlDestroyHeap, RtlAllocateHeap,
-  RtlReAllocateHeap, RtlFreeHeap, RtlSizeHeap, RtlValidateHeap,
-  RtlCompactHeap. Per heap a control page, power-of-two blocks from 32
-  bytes to 64 KiB carved from 1 MiB regions, larger blocks with their own
-  pages, a 16-byte header (class, size asked for), one spinlock.
-  kernel32's Heap* functions and GetProcessHeap are thin wrappers, as on
-  Windows; msvcrt keeps its own allocator.
+- **Heaps** (`heap.rs`, `heap_test`): RtlCreateHeap, RtlDestroyHeap,
+  RtlAllocateHeap, RtlReAllocateHeap, RtlFreeHeap, RtlSizeHeap,
+  RtlValidateHeap, RtlCompactHeap. Per heap a control page, power-of-two
+  blocks from 32 bytes to 64 KiB carved from 1 MiB regions, larger blocks
+  with their own pages, a 48-byte header for those (the links into one of
+  the heap's two lists of them, what the allocation holds, then the usual
+  16-byte class and size), one spinlock. kernel32's Heap* functions and
+  GetProcessHeap are thin wrappers, as on Windows; msvcrt keeps its own
+  allocator.
+- **What a freed block leaves behind** is part of the contract, because
+  programs write into blocks they have already freed. Windows carves a
+  block under 0xff000 bytes out of memory it does not give back: after
+  HeapFree its pages are still committed and writable, the next request
+  of that size is the same block and a smaller one takes it too. Only
+  from that size up does a block have an allocation of its own whose
+  address space HeapFree releases. Measured on 11 24H2, the process heap
+  and a heap of the program's own making alike, with HeapSize,
+  HeapReAlloc and HeapDestroy beside it (`heap_test`). Here a region is
+  never released before RtlDestroyHeap, which covers every block up to
+  64 KiB; a large block under that size goes on the second of its heap's
+  two lists when it is freed and is given out again to the next large
+  request that fits -- the smallest that does, so a request needing a big
+  one still finds it -- its pages untouched meanwhile. WINWORD's DXVK
+  depends on this: it writes into a block of a few hundred KiB after
+  freeing it, which was an access violation while the heap handed the
+  address space straight back (ROADMAP OF). Limit: a kept block can only
+  be reused by a large request that fits, where Windows coalesces its
+  segments for anything, so a program whose large requests keep growing
+  holds more than Windows would.
 - **Run-time library** (`rtl.rs`, `rtl_test`; the MSYS2 runtime calls
   ntdll directly): counted strings (init, compare, prefix, copy, append,
   upcase/downcase, to ANSI as UTF-8; ASCII case folding), SIDs, ACLs,
@@ -4121,8 +5978,15 @@ reads like a gap in the DLL and not a gap in the list.
 
 `user/kernel32` implements Win32 functions on top of ntdll's exports
 (imported with `raw-dylib`): failures return the documented failure
-value and set the last error (TEB+0x68) from the NTSTATUS. Names ntdll
-also exports (the `Rtl*` unwind functions) are export forwarders
+value and set the last error (TEB+0x68) from the NTSTATUS through
+RtlNtStatusToDosError, which is also what leaves the status in
+TEB.LastStatusValue for RtlGetLastNtStatus. Invariant: a function that
+reports an error of its own instead of the mapped one (CreateFileW's
+ERROR_PATH_NOT_FOUND for a name that asks for a directory, its
+ERROR_FILE_EXISTS for CREATE_NEW) maps the status first and overrides
+only what the mapping returned, never what it recorded -- a program that
+reads the status reads the one the file system gave (ole32 does). Names
+ntdll also exports (the `Rtl*` unwind functions) are export forwarders
 (`build.rs`), as on Windows: defining them in kernel32 would shadow the
 ntdll imports.
 
@@ -4254,7 +6118,13 @@ ntdll imports.
     wait (closed at once, the wait failed with ERROR_INVALID_HANDLE and
     stopped all the thread's waits, among them Crashpad's on the
     browser, which then kept the browser's process: `threadpool_test`
-    changes one wait 2000 times while another must still fire).
+    changes one wait 2000 times while another must still fire). A
+    SetThreadpoolWait that retires a duplicate the wait thread is
+    waiting on returns once that thread has left the wait (its pass
+    count, a condition variable under the waits' lock), as Windows's
+    change is done when the call returns: a release straight after
+    `SetThreadpoolWait(wait, NULL)` is not consumed by the old wait
+    (`threadpool_test`'s "NULL handle" check).
   - I/O: CreateThreadpoolIo binds the handle to the pool's port with the
     object as key; a completion runs the callback with the OVERLAPPED,
     the Win32 error of its status and the byte count, if a
@@ -4304,14 +6174,115 @@ ntdll imports.
   block installed in the process parameters under a lock), the current
   and temporary directories, LoadLibrary(A/W/ExW)/GetProcAddress/
   FreeLibrary over the loader.
+- **Code pages** (`text.rs`, `codepages.rs`, `codepages/tables.rs`;
+  `kernel32_locale_test`): every conversion is done in the code page it is
+  given. The single-byte pages served are the nine Windows ANSI pages
+  (1250-1258), the OEM pages 437, 850, 852 and 866, Thai 874, US-ASCII
+  20127 and ISO 8859-1, -2 and -15 (28591, 28592, 28605), each a table of
+  the characters of bytes 0x80-0xff and the sorted reverse map of them;
+  bytes below 0x80 are themselves in every one of them, measured, and
+  20127 maps 0x80-0xff to U+0000-U+007F (it masks the high bit).
+  `tools/nls_codepages.py` writes those tables and the character classes
+  below from `tools/nls_codepages.json`, which its `--measure` mode
+  records by calling real Windows (CLEAN_ROOM "Allowed sources"; WORKFLOW
+  "Generated code"). CP_ACP (0) and CP_THREAD_ACP (3) resolve to the ANSI
+  code page and CP_OEMCP (1) to the OEM one; CP_MACCP (2) is left
+  unresolved, so it is refused and recorded rather than quietly answered
+  as the ANSI page.
+  - MultiByteToWideChar and WideCharToMultiByte keep Windows' measured
+    semantics: without MB_ERR_INVALID_CHARS the widening never fails and
+    never truncates -- a byte that is not UTF-8 costs exactly one U+FFFD
+    and the rest of the string still converts, and a single-byte page maps
+    all 256 of its bytes. How much an ill-formed UTF-8 sequence costs is
+    measured too (`utf8_into`): the lead byte takes the continuation bytes
+    after it that its own second-byte range allows, no more than it
+    announces, one U+FFFD for the lot, and the byte that ended the
+    sequence early is consumed rather than read again -- so `e0 80 80` is
+    two U+FFFD and not the three Unicode's own recommendation gives, which
+    is why `str::utf8_chunks` cannot stand in for it. A negative source
+    length counts and writes the NUL, a zero destination size is a size
+    query, a destination too small
+    keeps the units or bytes that fitted and answers 0 with
+    ERROR_INSUFFICIENT_BUFFER, a zero source length or a negative
+    destination size is ERROR_INVALID_PARAMETER, and the unit past the
+    written run is left untouched. The flags are the measured ones:
+    widening takes MB_PRECOMPOSED, MB_COMPOSITE (the canonical
+    decomposition: 1252's 0xe9 is U+0065 U+0301), MB_USEGLYPHCHARS and
+    MB_ERR_INVALID_CHARS, the first two together only for UTF-8, which
+    ignores them; narrowing takes WC_COMPOSITECHECK and
+    WC_NO_BEST_FIT_CHARS, the three composition modifiers (WC_SEPCHARS,
+    WC_DISCARDNS, WC_DEFAULTCHAR) only beside WC_COMPOSITECHECK, and
+    WC_ERR_INVALID_CHARS only for UTF-8, which refuses an unpaired
+    surrogate with it and writes U+FFFD's bytes without it; everything
+    else is ERROR_INVALID_FLAGS. Narrowing writes `lpDefaultChar` (or the
+    page's own '?') for a character the page does not hold and sets
+    `lpUsedDefaultChar`.
+  - **No best-fit tables** (ROADMAP OF): Windows narrows a character
+    outside the page's repertoire through a per-page best-fit table first
+    -- 452 characters map to a substitute in 1252 and 483 in 437,
+    measured, mostly an accented Latin letter to its base letter -- and
+    only then uses the default character. gala has none of those tables
+    and no rule stands in for them, because none works: narrowing to the
+    base of the canonical decomposition instead is right for most of 1252
+    and wrong for about 300 characters of every page (measured against
+    Windows, which best-fits U+00C0 to "A" in 1256 but not U+00C1). Such
+    a character becomes the default character with the ledger row
+    `kernel32.dll!WideCharToMultiByte(no best-fit table)`.
+  - GetCPInfo and GetCPInfoExW answer for the page asked about: one byte a
+    character and no lead bytes for a single-byte page, four for UTF-8,
+    '?' as the default character for both, U+003F as CPINFOEXW's
+    UnicodeDefaultChar (U+FFFD for UTF-8), and the page's own name. A page
+    gala has no table for is ERROR_INVALID_PARAMETER with the ledger row
+    `kernel32.dll!code page not served` (the page as detail): claiming
+    MaxCharSize 2 for a double-byte page the converters cannot convert
+    would only move the failure one call later. Windows refuses UTF-16
+    (1200, 1201) the same way, and an unknown number. IsValidCodePage says
+    yes to exactly what the converters serve, which is what keeps those
+    two answers one fact rather than two; CP_ACP, CP_OEMCP, CP_MACCP and
+    CP_THREAD_ACP are not page numbers and are FALSE there, as on Windows
+    (measured), and it records nothing, because asking whether a page
+    exists is not asking gala to do anything. The double-byte pages (932,
+    936, 949, 950) are therefore invalid here, which is a divergence taken
+    on purpose, and IsDBCSLeadByte and IsDBCSLeadByteEx are always FALSE
+    -- no page served has lead bytes -- with the row for a page that is
+    not served.
+  - **The ANSI code page is UTF-8** (65001), which Windows 11 itself
+    offers ("Use Unicode UTF-8 for worldwide language support"), and not a
+    stand-in for a page the converters cannot do. It is what every narrow
+    surface here speaks: `ansi_to_wide` and the `A` file functions
+    (`ansi.rs`), the A command line and environment block, the console's A
+    input and output, advapi32's A registry values, user32's CF_TEXT. The
+    invariant that ties them together is that an `A` function's bytes for
+    a wide value are WideCharToMultiByte(CP_ACP)'s bytes of it, which
+    `kernel32_locale_test` checks against gala and against Windows. The
+    locale's own pages are answered where the locale is asked rather than
+    the system (LOCALE_IDEFAULTANSICODEPAGE 1252, LOCALE_IDEFAULTCODEPAGE
+    437, en-US's). Moving GetACP to 1252 means moving that whole surface
+    with it (ROADMAP OF): GetACP alone at 1252 breaks the invariant in one
+    run, where GetEnvironmentVariableA of "café" gives five UTF-8 bytes
+    and WideCharToMultiByte(CP_ACP) makes four.
+  - **Character classes**: GetStringTypeW's CT_CTYPE2 (the Unicode
+    bidirectional class, as Windows numbers it: 1 LEFTTORIGHT ... 11
+    OTHERNEUTRAL, 0 for a character its tables do not place) and CT_CTYPE3
+    come from the same measurement, as runs over the whole Basic
+    Multilingual Plane (1150 and 1477 of them). Neither is derivable:
+    Windows' tables are a frozen Unicode version, and 2261 characters fall
+    in a different bidirectional class there than in today's data. Neither
+    depends on the locale (measured under five thread locales), which is
+    why GetStringTypeExW ignores its LCID; GetStringTypeA reads its bytes
+    in the ANSI code page and classes the units. CT_CTYPE1 stays derived
+    from Unicode properties (`locale.rs` `ctype1`), which matches Windows
+    for all 128 ASCII characters, measured.
 - **Locale** (`locale.rs`, `calendar.rs`): one locale, en-US (0x409), also
   for the defaults and LOCALE_INVARIANT; IsValidLocaleName accepts any
   well-formed `language[-Script][-REGION]` tag, as Windows 10 and later
   do (an unknown language names a custom locale: "xx-QQ" is valid on
   24H2), while LocaleNameToLCID knows en-US alone; linguistic order compares
   letters without case first, then puts lower case first; character
-  types from Unicode properties. The en-US localized Gregorian calendar
-  (calendar 1) for GetCalendarInfoEx/W and EnumCalendarInfoExEx (names,
+  types from Unicode properties for CT_CTYPE1 and from the measured
+  tables for CT_CTYPE2 and CT_CTYPE3 ("Code pages"). The en-US
+  localized Gregorian calendar (calendar 1) for GetCalendarInfoEx/W
+  and EnumCalendarInfoExEx (names,
   formats, eras, the two-digit year window 2049), the en-US time and
   date format lists (EnumTimeFormatsEx, EnumDateFormatsExEx),
   FindNLSStringEx (prefix, suffix, first and last occurrence, compared
@@ -4662,7 +6633,8 @@ runtime of mingw-w64 programs.
   and __CxxFrameHandler3); `_except_handler3/4` are not there yet.
 - **FILE**: `struct _iobuf` (48 bytes on x64, 32 on x86, typed with
   pointer-sized fields); `_iob` is exported (20 FILEs, `__iob_func`
-  returns it; 32-bit programs import the data), its first three the
+  returns it, and on x86 `__p__iob` as well, which 32-bit msvcrt.dll
+  exports beside it and the 64-bit one does not), its first three the
   console streams with `_file` 0, 1, 2. Streams from fopen are a FILE
   (`_cnt` 0, because mingw's inline getc reads it and calls `_filbuf`)
   followed by a CRITICAL_SECTION, as msvcrt.dll's `_FILEX`: mingw's
@@ -5221,17 +7193,23 @@ definition for both layouts, "Plan: WOW64").
   (not evaluated: INVALID_NAME_CONSTRAINTS |
   HAS_NOT_SUPPORTED_NAME_CONSTRAINT, fails closed, ROADMAP "Known issues
   and stopgaps"); revocation with a CERT_CHAIN_REVOCATION_CHECK_* flag
-  (END_CERT, CHAIN, CHAIN_EXCLUDE_ROOT; never a self-signed root),
-  offline from the CRLs in hAdditionalStore and the engine's stores
-  ("CRLs and revocation" below): IS_REVOKED, REVOCATION_STATUS_UNKNOWN
-  | IS_OFFLINE_REVOCATION (out-of-date CRLs, or the CRL or OCSP
-  responder the certificate names is not there),
-  REVOCATION_STATUS_UNKNOWN alone (it names no CRL distribution
-  point); the
+  (END_CERT, CHAIN, CHAIN_EXCLUDE_ROOT; never a self-signed root), from
+  the CRLs in hAdditionalStore and the engine's stores, then the ones
+  already fetched in this process, then a fetch from the distribution
+  points the certificate names (CACHE_ONLY: no fetch; "CRLs and
+  revocation" below): IS_REVOKED, REVOCATION_STATUS_UNKNOWN |
+  IS_OFFLINE_REVOCATION (out-of-date CRLs, or nothing from the
+  distribution points or the OCSP responder it names),
+  REVOCATION_STATUS_UNKNOWN alone (it names neither and no CRL at hand
+  covers it); the chain's and the simple chain's
+  dwRevocationFreshnessTime is the largest age (the present time less
+  thisUpdate) of the CRLs that decided; the
   policies' CRYPT_E_REVOKED, CRYPT_E_REVOCATION_OFFLINE,
   CRYPT_E_NO_REVOCATION_CHECK, each element kind ignorable with
   CERT_CHAIN_POLICY_IGNORE_*_REV_UNKNOWN_FLAG and all with
-  SECURITY_FLAG_IGNORE_REVOCATION; pRevocationInfo stays NULL. Info: the issuer match
+  SECURITY_FLAG_IGNORE_REVOCATION; an element whose revocation was out
+  of reach outranks one that had nothing to check it by, whichever is
+  lower in the chain (measured); pRevocationInfo stays NULL. Info: the issuer match
   (KEY/NAME_MATCH_ISSUER), IS_SELF_SIGNED, HAS_PREFERRED_ISSUER and
   IS_FROM_EXCLUSIVE_TRUST_STORE on a trusted root; the chain's status
   is the elements' (info without the bottom nibble).
@@ -5255,9 +7233,11 @@ definition for both layouts, "Plan: WOW64").
   element indexes are those Wine's conformance tests record on Windows.
   A failed policy is recorded as `crypt32.dll!<policy>: <error>` with
   the chain's error bits, so a refused certificate says why.
-- **CRLs and revocation** (`crl.rs`; `cert_test` crl.rs and chain.rs,
-  CRLs made by `user/cert_test/chain/make.sh`; `schannel_test`,
-  `curl_schannel`): CertCreateCRLContext decodes a DER CRL (v1/v2) into
+- **CRLs and revocation** (`crl.rs`, `fetch.rs`; `revocation_test`,
+  whose certificates and CRLs `user/revocation_test/certs/make.sh` makes
+  and whose own HTTP server answers their distribution points;
+  `cert_test` crl.rs and chain.rs, CRLs made by
+  `user/cert_test/chain/make.sh`; `schannel_test`, `curl_schannel`): CertCreateCRLContext decodes a DER CRL (v1/v2) into
   CRL_CONTEXT and CRL_INFO in one heap block with a copy of the encoding,
   the entries (serials little-endian), their and the CRL's extensions
   and OID strings; reference-counted, and a context a caller holds holds
@@ -5269,32 +7249,57 @@ definition for both layouts, "Plan: WOW64").
   CertDeleteCRLFromStore. CertFindCertificateInCRL,
   CertVerifyCRLRevocation, CertVerifyCRLTimeValidity. **The revocation
   decision** (`check`, shared by the chain engine and
-  CertVerifyRevocation's default provider) is **offline only**: the
-  issuer's CRLs in the stores given whose signature verifies with the
-  issuer's key (which must allow cRLSign), current at the present time
-  (not the chain's pTime, as documented), and whose scope covers the
-  certificate (RFC 5280: a delta CRL, an issuing distribution point for
-  other kinds of certificate, some reasons only or an indirect CRL is not
-  used, recorded; the distribution point's name is not compared). Listed:
-  revoked (the entry's reason code). A current CRL that does not list it:
-  good. Only out-of-date ones: offline. None: offline (not fetched,
-  recorded `crypt32.dll!revocation: CRL not fetched (offline only)`).
-  Only a certificate that names a CRL distribution point is checked by
-  CRL: one naming only an OCSP responder is offline (recorded), one
-  naming neither has no check (CRYPT_E_NO_REVOCATION_CHECK) whatever
-  the stores hold, as Windows' default provider answers even with the
-  issuer's CRL in hCrlStore (Wine's tests, testVerifyRevocation).
-  Nothing is fetched (no cryptnet, no OCSP):
-  CRLs come from gala's CA store (`gala\ca`), the caller's stores and
-  hAdditionalStore; fetching from the distribution point over winhttp is
-  the next step (ROADMAP TLS). CertVerifyRevocation: the issuer is
+  CertVerifyRevocation's default provider): the issuer's CRLs whose
+  signature verifies with the issuer's key (which must allow cRLSign),
+  current at the present time (not the chain's pTime, as documented),
+  and whose scope covers the certificate (RFC 5280: a delta CRL, an
+  issuing distribution point for other kinds of certificate, some
+  reasons only or an indirect CRL is not used, recorded; the
+  distribution point's name is not compared). They are looked for where
+  Windows looks (measured, `user/revocation_test`): the stores given
+  (gala's CA store `gala\ca`, the caller's stores, hAdditionalStore),
+  then the CRLs fetched earlier in this process, then a fetch from the
+  distribution points the certificate names. Listed: revoked (the
+  entry's reason code) -- whether or not the certificate names a
+  distribution point, because a point says where a CRL is published, not
+  whether one at hand decides. A current CRL that does not list it:
+  good. Only out-of-date ones: offline. None, and the certificate names
+  a distribution point, or only an OCSP responder (which is not asked,
+  recorded): offline. None, and it names neither: no check
+  (CRYPT_E_NO_REVOCATION_CHECK). Every outcome is recorded, with the URL
+  where there is one, so a certificate refused or accepted says in the
+  ledger what decided it (OBSERVABILITY
+  "Missing-features ledger"). **The fetch** (`fetch.rs`): `GET` over winhttp, loaded on
+  first use so crypt32 keeps no import on it, with the User-Agent
+  Windows sends (`Microsoft-CryptoAPI/10.0`, measured); the answer is
+  taken as DER or as PEM `X509 CRL` blocks, at most 4 MiB; each URL is
+  given CERT_CHAIN_PARA's dwUrlRetrievalTimeout, else the engine
+  configuration's, else 15 s (the documented default). Every
+  distributionPoint's fullName URI is asked in the order they are
+  encoded until one answers a CRL the cache takes; an https, ldap or
+  other scheme is not fetched (recorded, and the next URL is asked).
+  What is fetched goes into one memory store per process, and every URL
+  asked for is remembered, so neither a CRL nor a failure is asked for
+  twice; a CRL in that cache decides for every certificate of its
+  issuer, as on Windows. Limits, each named in ROADMAP TLS: the cache
+  goes with the process, where Windows keeps a per-user on-disk one
+  (CryptnetUrlCache) that other processes see; an https or ldap
+  distribution point is not fetched; a cached CRL that has gone out of
+  date is not revalidated (the certificate is offline until the process
+  ends) where Windows asks again with `Cache-Control: no-cache`;
+  pRevocationInfo stays NULL where Windows fills it; OCSP is not asked
+  at all, so a certificate with an OCSP responder and no CRL
+  distribution point is offline. CertVerifyRevocation: the issuer is
   pIssuerCert, the next context with CERT_VERIFY_REV_CHAIN_FLAG, else
   one in the given stores whose key signed it; CRLs from hCrlStore,
   rgCertStore and the CA store; the first context revoked or unchecked
   gives FALSE with its index, the CRYPT_E_* status and the reason (a
   status of another size than 16 or 24 bytes E_INVALIDARG, an encoding
   without X509_ASN_ENCODING CRYPT_E_NO_REVOCATION_DLL, as Wine's tests
-  record), recorded as `crypt32.dll!CertVerifyRevocation: CRYPT_E_...`.
+  record), recorded as `crypt32.dll!CertVerifyRevocation: CRYPT_E_...`;
+  CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION fetches nothing, and a status
+  of 24 bytes gets fHasFreshnessTime and dwFreshnessTime, the age of the
+  CRL that decided.
 - **DPAPI** (`dpapi.rs`; `dpapi_test`): CryptProtectData/
   CryptUnprotectData with a per-machine master key (32 random bytes kept
   in `HKLM\SOFTWARE\gala\DPAPI` MasterKey, made on first use). gala's own
@@ -5626,6 +7631,46 @@ What CoreCLR imports, and what UI Automation needs (`com_test`,
   registered under HKCR\CLSID are created from their DLLs ("UI
   Automation"); ProgIDs and out-of-process servers fail as unregistered
   (recorded).
+- **The OLE clipboard** (`clipboard.rs`), over the window station's one
+  ("The clipboard"): OleSetClipboard, OleGetClipboard, OleFlushClipboard
+  and OleIsCurrentClipboard, reached through ntdll's clipboard services
+  rather than user32, because ole32 does not import user32 (programs
+  without windows use it too). All four are functions and none is a
+  `.gstub`: Word's WWLIB delay-loads OleIsCurrentClipboard, and a delay
+  load sees a stub as the honest absence it is and raises 0xc06d007f,
+  where a static import would only have been refused by GetProcAddress.
+  Invariant, measured on Windows 11 24H2 (`ole32_test`): OleInitialize
+  keeps a count of its own beside the apartment's reference count --
+  per thread, a count and not a flag, saturating at zero -- and only
+  OleSetClipboard reads it, refused with CO_E_NOTINITIALIZED until it
+  stands, before the argument is looked at. OleInitialize's answer
+  tracks that count alone (S_OK when it was 0 however many
+  CoInitializeEx already stand, S_FALSE when it was not, and
+  CoInitializeEx's error when the apartment is refused, arming
+  nothing); it does raise the COM count as well as its own, and an
+  OleUninitialize with the count already at zero does nothing whatever,
+  the COM count included, which is what makes an unbalanced call
+  survivable rather than a stolen apartment. The other three never
+  gate, and OleIsCurrentClipboard is S_FALSE in every state, a NULL
+  argument included: the pointer is not read, as on Windows, where
+  `(IDataObject *)1` and 0xdeadbeef are answered rather than faulted on,
+  so the function compares an address against whatever this process last
+  published and does nothing else; the documented OLE_E_NOTRUNNING never
+  appears, not even with no apartment at all. OleGetClipboard(NULL) is
+  E_INVALIDARG in every state, its argument checked before the clipboard
+  is reached. OleSetClipboard(NULL), the documented way to clear the
+  clipboard, clears the window station's. Limit: a data object has
+  nowhere to go while a delayed-rendering entry is kept but never
+  rendered (ROADMAP LD step 3), because publishing its formats means
+  offering them without rendering them -- so a non-NULL object is
+  CLIPBRD_E_CANT_SET, OleGetClipboard has no wrapper over the Win32
+  formats to hand back (E_FAIL), and OleFlushClipboard has nothing to
+  render (S_OK), each recorded. What the success paths answer is not
+  measured yet: the window station the host oracle runs on refuses the
+  clipboard (OpenClipboard fails with ERROR_ACCESS_DENIED), so what it
+  answers past the gate is that station's answer and not the contract,
+  which is why everything above is a decision taken before the
+  clipboard is touched.
 - **Activation filters** (`class.rs`): the process's IActivationFilter,
   which Office's shared code registers early (Word's MSO.DLL delay-loads
   CoRegisterActivationFilter), has its say on every activation before
@@ -5684,6 +7729,90 @@ What CoreCLR imports, and what UI Automation needs (`com_test`,
   registration keeps the object alive until it has (a revoke meanwhile
   puts the registration out of reach and leaves its reference for the
   borrow to give back).
+- **The class COM serves out of itself** (`class.rs`):
+  CLSID_GlobalOptions has no registry identity at all -- ProgIDFromCLSID
+  and OleRegGetUserType are both REGDB_E_CLASSNOTREG on Windows too --
+  and COM answers for it out of itself, which is why a class store that
+  only knows the registry can never find it; Word's `IfrInitOle` boot
+  task creates it before it opens a document. Measured (`com_test`) and
+  answered here: the in-process contexts answer and CLSCTX_LOCAL_SERVER
+  on its own is REGDB_E_CLASSNOTREG, there being no server; the class
+  object is an IClassFactory and an IUnknown and nothing else, and its
+  instances are IGlobalOptions and IUnknown and nothing else. That
+  out-of-process refusal also originates an IErrorInfo on the calling
+  thread on Windows, where gala's class store leaves the thread's error
+  slot alone (measured): a divergence rather than a limit anything has
+  asked for, and the reason a test section that reads the slot empties
+  it first instead of assuming no earlier call failed (`com_test`).
+  Every
+  CreateInstance is its own object over state that belongs to the
+  process, so an object made after a Set reads what was set; the
+  properties are 1..=8 and a number outside that range is E_INVALIDARG,
+  as are a value outside a property's enumeration and a Query with
+  nowhere to put the answer; COMGLB_APPID reads back on the pinned
+  build, where a later one refuses the read with E_FAIL, so only that
+  the read is answered is pinned - as it is for property 7, which the
+  pinned build answers with an address of its own and gala with a zero.
+  The defaults are the ones Windows answers rather than the ones it
+  documents: PRIVATE_POOL for the RPC thread pool and HYBRID for the
+  unmarshaling policy, 0 for the rest. A value is kept and read back and
+  nothing acts on it, which the row `ole32.dll!IGlobalOptions::Set(kept,
+  no effect)` says: gala has no exception handling to turn off and no
+  unmarshaling to police. COMGLB_RPC_THREADPOOL_SETTING is the exception
+  and is refused instead, with the RPC facility's 1764
+  (RPC_S_CANNOT_SUPPORT, 0x800106e4) and the row
+  `ole32.dll!IGlobalOptions::Set(no RPC thread pool)`: there is no pool
+  here to switch, a kept value would read back as a private pool that
+  does not exist, and the pinned build refuses the switch as well,
+  because the property has to be set before anything marshals and COM
+  has brought its channel up before it hands the program the object.
+  Word's OLE start-up asks for the private pool and carries on without
+  it.
+- **Compound files** (`storage.rs`, `stg_test`, measured against
+  Windows 11), read-only: StgOpenStorage and StgIsStorageFile over a
+  file on disk (MS-CFB), with the IStorage, IStream and IEnumSTATSTG
+  objects they hand out. Office's Mso20win32client delay-loads the
+  first and WWLIB calls it on start-up. The format is 512-byte sectors,
+  a FAT of sector chains reached through the DIFAT, 128-byte directory
+  entries in a tree, and a mini FAT of 64-byte sectors inside the root
+  entry's stream for everything below the header's cutoff; a stream's
+  size alone decides which chain holds it, at or above the cutoff the
+  FAT and below it the mini FAT. The open works before any
+  CoInitialize and checks the mode hard: a share mode is required,
+  write access demands STGM_SHARE_EXCLUSIVE, STGM_DELETEONRELEASE is
+  STG_E_INVALIDFUNCTION and an unknown bit STG_E_INVALIDFLAG, and a
+  non-zero `reserved` is the one refusal that leaves the caller's
+  pointer untouched where every other writes NULL through it. The
+  file's own errors arrive mapped into the STG_E_ facility, so they
+  follow kernel32's CreateFileW: a file that is not a compound file, or
+  is too short for the header, is STG_E_FILEALREADYEXISTS, a missing
+  one STG_E_FILENOTFOUND, a directory STG_E_ACCESSDENIED, and a missing
+  parent, a trailing separator or the empty name STG_E_PATHNOTFOUND
+  ("A name that asks for a directory"). The root storage's Stat gives
+  the file's full path whatever name it was opened by, STGTY_STORAGE
+  and size 0 where the directory entry says 5; an element's gives the
+  bare entry name and the entry's own times, which are zero in a file
+  nothing has set them in. Names fold case-insensitively
+  (RtlUpcaseUnicodeChar) and are neither trimmed nor prefix-matched,
+  and the tree is ordered by name length before name, so an
+  enumeration is in the format's order and not alphabetical. An element
+  may be open once -- a second open of it is STG_E_ACCESSDENIED until
+  the first is released, and a Clone shares the hold -- and a child
+  open takes STGM_READ with STGM_SHARE_EXCLUSIVE, a deny-write share
+  being STG_E_INVALIDFUNCTION and anything else STG_E_INVALIDFLAG.
+  Reads stop at the end of a stream with S_OK and a short count, Seek
+  may go past it, and a negative result or an unknown origin is
+  STG_E_INVALIDFUNCTION.
+
+  **Limits**, each recorded where it is reached (OBSERVABILITY): every
+  call that would change a compound file is STG_E_ACCESSDENIED, which
+  is what Windows answers for a storage opened for reading -- what gala
+  lacks is the write-capable open behind it, which hands out a
+  read-only storage and records that it did, so a program that means to
+  write finds out at the write and not at the open; IStorage::CopyTo
+  and MoveElementTo; the IPropertySetStorage, IRootStorage and IMarshal
+  interfaces Windows' storage answers (E_NOINTERFACE here); an
+  exclusion list (refused) and a priority storage (ignored).
 - **Objects in streams and storages** (`persist.rs`): a persisted
   object is its
   class id and then whatever the object writes. WriteClassStm writes
@@ -6415,41 +8544,86 @@ built for x64 and x86.
   content not of the type) leaves, char's value and a failed typed
   load's parse error.
 
-### xmllite (XmlLite's reader)
+### xmllite (XmlLite's reader, writer and writer outputs)
 
-XmlLite's pull reader, `CreateXmlReader` and `IXmlReader`
-(`user/xmllite`, `xmllite_test`; ROADMAP OF). Word delay-loads
-`CreateXmlReader` and ends on 0xc06d007f without it; SQL Server LocalDB
-imports it and `CreateXmlWriter`. Built for x64, x86 and ARM64. The
-reader is `gala_xml`'s `Scan`, so it refuses what msxml6's DOM and
-webservices' reader refuse, in the same words.
+XmlLite's pull reader, its writer and the outputs the writer writes
+through: `CreateXmlReader`/`IXmlReader`, `CreateXmlWriter`/`IXmlWriter`
+and `CreateXmlWriterOutputWithEncodingName` /
+`CreateXmlWriterOutputWithEncodingCodePage` (`user/xmllite`,
+`xmllite_test`; ROADMAP OF). Word delay-loads the reader, the writer and
+the first of the two output creators, and ends on 0xc06d007f without any
+of them; SQL Server LocalDB imports the reader and the writer. Built for
+x64, x86 and ARM64. The reader is
+`gala_xml`'s `Scan`, so it refuses what msxml6's DOM and webservices'
+reader refuse, in the same words; the writer is its own (`writer.rs`),
+and every byte it writes is measured against Windows' writer.
 
 - **The reader**: `CreateXmlReader(IID_IXmlReader, &reader, NULL)`;
   another interface is E_NOINTERFACE and an IMalloc passed is ignored
   (gala allocates from the process heap), both recorded. A reader with
   no input has node type None, is not at end of file and its ReadState
-  is **Closed**, measured, where the documentation says Initial;
-  ConformanceLevel is Document and DtdProcessing Prohibit. Its
+  is **Closed**, measured, where the documentation says Initial. Its
   references are its own (no IMalloc, no apartment); the last Release
   frees it.
+- **The properties** (`XmlReaderProperty`, all eight measured, and the
+  reason the whole enumeration is here rather than the one property
+  that stopped Word: Word sets MultiLanguage on a reader before it
+  reads its first part, and a reader that refuses it ends the
+  process). The defaults are MultiLanguage 0, ConformanceLevel
+  Document, RandomAccess 0, XmlResolver 0, DtdProcessing Prohibit,
+  ReadState Closed, MaxElementDepth 256 and MaxEntityExpansion 100000,
+  while the two values past the end of the enumeration are E_NOTIMPL
+  both ways and GetProperty with nowhere to put the answer is
+  E_INVALIDARG -- the pointer is checked before the property, so a
+  property that is E_NOTIMPL with somewhere to put it is E_INVALIDARG
+  without. A conformance level or a DTD setting outside its own
+  enumeration is E_INVALIDARG and the old value stays, ReadState is
+  read-only (E_ACCESSDENIED) and the two limits take any value.
+  MultiLanguage and XmlResolver hold an object with a reference of the
+  reader's own: GetProperty hands the pointer back with another,
+  setting the property to NULL or releasing the reader gives the
+  reader's up, and the object is never asked for an interface -- which
+  is what lets a program let go of its own reference the moment it has
+  set the property. The properties lock at the **first Read** and not
+  at SetInput: after it every SetProperty is E_ACCESSDENIED (the
+  object properties included, and a refused set keeps no reference)
+  while GetProperty still answers, and a reader in the Error state,
+  past the end of its document, or whose input was taken away takes
+  them again. What the kept values do: MaxElementDepth stops the Read
+  that would go past it with SC_E_MAXELEMENTDEPTH and leaves the
+  reader in the Error state (0 is no limit), ConformanceLevel Auto
+  reads exactly as Fragment does, DtdProcessing Parse is taken and
+  parses nothing (recorded), and MaxEntityExpansion is enforced by
+  neither reader -- Windows expands past it and reports nothing, and
+  gala keeps the value and does the same.
 - **The input**: `SetInput` asks the object for IStream and then
   ISequentialStream (anything else is E_NOINTERFACE, recorded) and
   reads it whole in 64 KiB calls until one gives nothing, which is what
   Windows' reader does too -- measured: QueryInterface and Read, no
   Seek, no AddRef or Release, so a program may hand it a stream that can
   do no more. XmlLite reads the document as its caller pulls nodes;
-  gala's scanner works on the whole text, so the decoding error of
-  bytes that are not the encoding they are taken for comes out of
-  SetInput and not of a Read. `SetInput(NULL)` leaves the reader as
-  CreateXmlReader made it, and SetInput again starts it over.
+  gala's scanner works on the whole text, so SetInput decodes it there
+  and then -- but bytes that are not the encoding they are taken for
+  are answered by the **first Read**, which is where Windows answers
+  for them (WC_E_XMLCHARACTER: a character XML does not allow, not an
+  encoding it cannot read), and not by SetInput, which is S_OK and
+  leaves the reader Initial. `SetInput(NULL)` takes the input away and
+  leaves the reader Initial -- not Closed, measured -- with the
+  properties it was given, and SetInput again starts it over. A reader
+  has no base URI either way, and `GetBaseUri` says so the way Windows'
+  does: S_OK and an empty string, in every state, never a refusal -- a
+  refusal that leaves the caller's pointer alone hands a program its own
+  stack where a URI was meant to be (measured).
 - **The nodes** (`reader.rs`): each Read hands out one node -- the XML
   declaration (type 17, `version` and `encoding` its attributes), white
   space (13), a comment (8), an element (1), text (3), a CDATA section
   (4), a processing instruction (7) or an end tag (15) -- with its
   depth, line and position, whether the element is empty, and its
   qualified name, prefix, local name, namespace URI and value. Windows'
-  own answers, asserted node by node (`xmllite_test`, 659 checks, the
-  same transcript on Windows 11 and under gala): an empty element is
+  own answers, asserted node by node (`xmllite_test`, 863 checks under
+  gala and 862 on Windows 11 -- the one difference is the DtdProcessing
+  row below, where each system is checked against what it then does --
+  and the same transcript on both): an empty element is
   ONE node with IsEmptyElement set and no end tag; a start tag's depth
   is its element's and an end tag's is its content's, one more; a node's
   position is the column of its first character past the markup that
@@ -6459,13 +8633,69 @@ webservices' reader refuse, in the same words.
   among its attributes, in `http://www.w3.org/2000/xmlns/`. Past the
   root element Read is S_FALSE with node type None, IsEOF is true and
   the ReadState EndOfFile.
+- **A Word package's content types**: the 1312-byte
+  `[Content_Types].xml` of Office's own `Default.dotx`, the part every
+  Word document is opened through, is walked whole in `xmllite_test`'s
+  `content_types` module -- every element's qualified name, every
+  attribute's name and value against the literal it must be, and every
+  value checked for being ASCII throughout. Word hands each `PartName`
+  it reads there to Office's name service, which refuses a part name
+  holding a character above 0x7f and reports the package as corrupt, so
+  a value this reader gets wrong is a template that will not open.
+  gala's answers are Windows' own, string for string -- so what the
+  reader got wrong was never a value but how long it lived (see **How
+  long the strings live**).
+- **A Word package's relationships**: the 590-byte `_rels/.rels` of the
+  same template, which Word reads 90 ms after its content types and
+  which names the main document part, is walked whole in
+  `xmllite_test`'s `relationships` module -- seven nodes with their
+  type, depth, line, position and empty flag, each one's qualified
+  name, namespace and value, and every attribute's name and value,
+  ASCII-checked like the content types'. Those two parts are the whole
+  of what Word's package reader asks of XmlLite before it has a
+  document, and gala answers both exactly as Windows does. Walking
+  nodes and not only elements pins two things the content-types case
+  cannot see: the declaration's qualified name is the only string
+  XmlLite hands out that is **not NUL-terminated** (a space follows
+  its three characters), so a caller has to believe the length it was
+  given; and MoveToElement answers S_FALSE on a node the reader was
+  never moved off, S_OK after a walk of attributes that ended in
+  S_FALSE.
 - **Attributes**: MoveToFirstAttribute, MoveToNextAttribute,
   MoveToAttributeByName (local name and namespace URI; no namespace
   asked for means the attributes in none) and MoveToElement, with the
-  getters answering for the attribute the reader has moved to. A
-  fragment is read when ConformanceLevel is set to Fragment before
-  SetInput (`gala_xml`'s `allow_fragment`): any number of root
-  elements, every other rule unchanged.
+  getters answering for the attribute the reader has moved to. Each
+  attribute has a line and a position of its own, which are not the
+  element's: a start tag may be written over as many lines as it has
+  attributes, and the position is the column the attribute's *name*
+  starts at (`gala_xml`'s `Attr` keeps both, and the XML declaration's
+  pseudo-attributes are placed from where the scan says its data
+  starts). An attribute is also one deeper than its element. A
+  fragment is read when ConformanceLevel is set to Fragment or Auto
+  before SetInput (`gala_xml`'s `allow_fragment`): any number of root
+  elements, and character data outside them -- the content of an entity
+  rather than a document. Such text is a node like the text inside an
+  element, entities expanded, with the white space in front of it part
+  of it, while a run of white space that markup or the end of the text
+  follows is a Whitespace node of its own; every other rule unchanged
+  (all measured, both levels, in `xmllite_test`'s `LOOSE` table).
+- **How long the strings live**: every string a getter hands out is
+  kept for as long as the input is, in a store the reader appends to
+  and never reuses. A program decides for itself when it reads what a
+  getter's pointer points at, and Word's package reader takes a part's
+  `PartName`, moves on to the next attribute for its `ContentType` and
+  only then hands the name it kept to Office's name service. A reader
+  that freed a string when it moved on would not answer wrongly -- it
+  would answer with freed memory, whose characters are whatever the
+  allocator left behind, which is a part name above 0x7f and a package
+  reported corrupt. XmlLite keeps them the same way, measured in
+  `xmllite_test`'s `lifetime` module: a value and a local name read
+  from the first attribute of the first element still read after
+  MoveToNextAttribute, after MoveToElement and after every further
+  Read to the end of the document, and two occurrences of one name
+  answer with pointers of their own, so the store is appended to and
+  not shared. The cost is Windows' own: a document read whole holds
+  the strings of every node in it until the input is set anew.
 - **A document that is not well formed** fails the Read that meets it,
   with the code XmlLite answers for what the reader was looking for,
   and leaves the reader in the Error ReadState, which every later Read
@@ -6473,9 +8703,9 @@ webservices' reader refuse, in the same words.
   XmlError (`error_code`): 24 of them measured on Windows -- among them
   WC_E_ELEMENTMATCH, WC_E_ROOTELEMENT, WC_E_CDSECT, WC_E_COMMENT,
   WC_E_PI, WC_E_TEXTXMLDECL, WC_E_DTDPROHIBITED, NC_E_QNAMECHARACTER,
-  NC_E_UNDECLAREDPREFIX and NC_E_EMPTYURI -- while
-  SC_E_MAXELEMENTDEPTH (nesting past gala's 256) and MX_E_ENCODING are
-  named from the SDK's `xmllite.h` and not measured. The same table is
+  NC_E_UNDECLAREDPREFIX and NC_E_EMPTYURI, SC_E_MAXELEMENTDEPTH for
+  nesting past MaxElementDepth, and WC_E_XMLCHARACTER for bytes that
+  are not the encoding the document is taken for. The same table is
   the test's (`xmllite_test`'s `BADS`), so a reason added belongs in
   both. One document is refused one Read earlier than Windows refuses
   it: text that ends inside a CDATA section is a CDATA node to
@@ -6483,19 +8713,199 @@ webservices' reader refuse, in the same words.
   hands out no node made of text that is not well formed. The test
   carries both counts (`Bad::win`) rather than smoothing the
   difference over.
-- **Limits**, each recorded when a program meets it: ReadValueChunk and
-  GetBaseUri are not implemented, a DTD is never parsed (DtdProcessing
-  stays Prohibit, XmlLite's own default), the attribute getters answer
-  with the position of the element's node since the scan keeps none per
-  attribute, and the writer (`CreateXmlWriter`) ends the process
-  (`gala_stubs`) so the ledger names it when something wants one.
+  A refused read's ledger row says what the document says where it was refused -- up to 48 characters from the character the scan stopped at, line ends written out -- since a program that writes a document with this library and reads it straight back is refused by text of its own making, which nothing else in a run holds.
+- **A value a few units at a time**: ReadValueChunk writes up to the
+  room it is given from where the last chunk stopped, says how many
+  UTF-16 units it wrote, and answers S_FALSE having written nothing
+  once the value is exhausted -- and for a node with no value, a reader
+  with no input, one past the end and one that refused its document.
+  Room for nothing is S_OK and moves nothing; a surrogate pair is one
+  character and is never split, so a call with room for only its first
+  half writes neither. GetValue answers with what is left of the value
+  from that point and hands it out whole: it does not move the point --
+  a second GetValue answers the same again -- but every later
+  ReadValueChunk answers S_FALSE, the two being alternative ways of
+  reading one value rather than two readers of it. Moving to an
+  attribute, back to the element or on to the next node starts the
+  value over. All of it measured; a NULL buffer with room asked for is
+  gala's own answer (E_INVALIDARG, where Windows faults).
+- **GetBaseUri** is S_OK with an empty string of length 0, which is
+  what Windows answers for a reader whose input is a stream -- the only
+  kind of input gala's reader is given, so there is never a URI to
+  resolve against. An empty string rather than a refusal because a
+  caller reads the pointer it was handed, and a method that answered
+  E_NOTIMPL and left that pointer alone would be read through.
+- **Limits**, each recorded when a program meets it: a DTD is not
+  parsed, so DtdProcessing stays Prohibit (XmlLite's own default) and a
+  program that asks for Parse is refused and recorded
+  (`IXmlReader::SetProperty(DtdProcessing Parse)`) rather than being
+  handed a reader that says it parses declarations and does not. A
+  parsed one is a DocumentType node, entities expanded in content and
+  the attributes an ATTLIST gives their values (IsDefault true), all
+  measured on Windows and none of it in `gala_xml`'s scanner; a value
+  that is neither of XmlReaderDtdProcessing's two is E_INVALIDARG, as
+  Prohibit refuses it), the encoding an XML declaration names is never
+  read -- where it is one gala's decoder does not know, Windows asks
+  the MultiLanguage object for the character set
+  (`IMultiLanguage2::GetCharsetInfo`) and answers MX_E_ENCODING, or
+  MX_E_ENCODINGSIGNATURE with no object to ask -- and the attribute
+  getters answer with the position of the element's node since the scan
+- **Observed through**: every slot of `IXmlReader`'s vtable is wrapped
+  by a generated wrapper (`cargo xtask gen-trace`, OBSERVABILITY "Call
+  tracing"), so each method leaves a `reached` row the first time a
+  program calls it and reports every call after that to a trace armed
+  with `trace_from=xmllite.dll!IXmlReader::<Method>`. The names are the
+  ledger's own, so a value is read off a row; a slot no `// gen-trace`
+  directive explains fails the generator, so a method added to the
+  vtable cannot be left unobserved.
+
+The writer is `writer.rs`: `CreateXmlWriter(IID_IXmlWriter, &writer,
+NULL)` and the 32 methods of `IXmlWriter`. What it writes is measured,
+not derived from the standard -- `xmllite_test`'s `writer` module writes
+fifty cases with the same calls on Windows and under gala and compares
+the bytes (3342 checks for the DLL in all, the reader's and its
+properties' among them). The
+parts a program can tell apart:
+
+- **When bytes reach the stream**: never until they are asked for. Flush
+  hands over what there is; the last Release closes every element still
+  open and then hands over. WriteEndDocument closes the open elements
+  and writes nothing itself, so a program that ends its document and
+  never flushes gets the same bytes from Release. It ends what an
+  element opened and not what WriteStartDocument started: with no
+  element written it is WR_E_INVALIDACTION (a comment on its own is not
+  a document to end), with one it is S_OK whether a document was
+  started or not, and a document is ended once -- a second call, and
+  anything written after the first, is out of place. A writer whose last
+  call killed it (below) keeps the unfinished document it had and closes
+  nothing, which is why a refused doctype leaves a half-written `<r` in
+  the stream.
+- **Where a start tag's declarations go**: not where they are called
+  for. The attributes the program writes into the tag come first, and
+  every `xmlns` the tag needed follows them -- the ones its
+  attributes' namespaces needed, in the order they were needed, and
+  the element's own last of all; an `xmlns` attribute the program
+  writes itself is an attribute and keeps its place. Measured, since a
+  program that writes a document and reads it back gets its attributes
+  in that order: `xmllite_test`'s `declaration_order` pins the four
+  cases and its `round_trip` holds the writer and the reader to each
+  other, writing a document through each encoding the writer takes a
+  mark for and reading it straight back. Word does exactly that, three
+  times, in the startup ROADMAP OF records.
+- **The output**: SetOutput asks the object for IStream and then
+  ISequentialStream (anything else is E_NOINTERFACE, recorded) and keeps
+  the one reference its QueryInterface took, which the last Release
+  gives back. It writes with ISequentialStream::Write and commits with
+  IStream::Commit, and asks for nothing else -- no Seek, no SetSize, no
+  Stat, no Clone -- so a stream that can only write is enough; Commit is
+  called only for an output that answered as an IStream, since a
+  sequential stream has no such method. `SetOutput(NULL)` gives the
+  output up, and every write is E_UNEXPECTED without one while Flush is
+  S_OK. A second SetOutput starts the document over and keeps the
+  properties.
+- **The encoding** is the output's and not the writer's (`output.rs`):
+  `CreateXmlWriterOutputWithEncodingName` and
+  `CreateXmlWriterOutputWithEncodingCodePage` wrap a stream and the
+  encoding to write it in, as an `IXmlWriterOutput` -- an object whose
+  only interface is its own IID (`{C1131708-0F59-477F-9359-7D332451BC1A}`),
+  which answers even IUnknown with E_NOINTERFACE, measured. SetOutput
+  takes a stream or one of these, so a writer handed a plain stream
+  writes UTF-8 and says so. What XmlLite takes is 25 names and 22 code
+  pages: UTF-8, UTF-16 and UTF-16BE, UCS-4 (and its aliases), US-ASCII
+  and the eighteen single-byte pages 1250-1258 and 28591-28599
+  (`codepages.rs`: each table taken from the host's code page data and
+  then checked byte by byte through XmlLite's own writer, which is the
+  measurement and not a copy of anyone's table); everything else leaves
+  a writer that answers MX_E_ENCODING for every write while Flush is
+  S_OK and the properties stay unlocked, revived by a good output. The
+  document is held as its own text and encoded on the way to the
+  stream, so where the encoding has no byte for a character: an
+  attribute value or character data gets a hexadecimal reference, while
+  a comment, a CDATA section or raw text -- where a reference is not
+  allowed -- kills the encoder. A dead encoder's
+  hand-over is E_FAIL; the bytes before the character that killed it
+  are paid at the next hand-over, and nothing after it ever reaches the
+  stream.
+- **The declaration** is WriteStartDocument's and no other call's: an
+  element, a comment or a doctype written with no document started gets
+  none. Inside that call the order was measured step by step -- a
+  document started already, a declaration written already or any byte
+  written is WR_E_INVALIDACTION, which kills the writer at Document
+  level and leaves it alive in a fragment; then the declaration, which
+  needs an output (E_UNEXPECTED without one) and says the standalone
+  just asked for; then the conformance level, so a fragment gets its
+  declaration on the stream and the refusal for an answer, which is
+  what the measurement says and what no reading of the documentation
+  would give; then the output again, for a call whose declaration was
+  left out. A declaration left out settles nothing: a document-level
+  call that failed for want of an output fails the same way again,
+  while one whose declaration reached the stream is WR_E_INVALIDACTION
+  from then on. The call locks the properties whether or not a byte
+  came of it, so a document started with OmitXmlDeclaration writes
+  nothing and locks them all the same -- and a fragment's refused call
+  with the declaration omitted writes nothing and locks nothing. A
+  plain stream output never gets a byte order mark, whatever the
+  ByteOrderMark property says; an output with a wide encoding does.
+- **The properties** are six slots read back exactly as they were set
+  (MultiLanguage, Indent, ByteOrderMark, OmitXmlDeclaration,
+  ConformanceLevel and an undocumented fifth that reads 0); the sixth
+  and anything past it is E_NOTIMPL both ways and leaves the out value
+  alone, and nowhere to put the answer is E_INVALIDARG. It is **writing**
+  that locks them, not SetOutput: from the first byte on, SetProperty is
+  E_ACCESSDENIED while GetProperty still answers.
+- **A refusal either kills the writer or it does not**, and which one it
+  is was measured call by call. A call that does not belong where the
+  document now is kills it -- an attribute with no start tag open, a
+  processing instruction named `xml`, a second root element at Document
+  level, a second or late WriteStartDocument, a doctype after the root
+  -- and every write after it answers that same code until a new output
+  revives it, while Flush still answers S_OK. A refusal about the call's
+  own arguments does not: a bad name (WC_E_NAMECHARACTER), an end tag
+  with nothing open (E_INVALIDARG), a duplicate attribute, an `xmlns`
+  attribute (WR_E_NSPREFIXDECLARED), a bad `xml:space`
+  (WR_E_INVALIDXMLSPACE), text at the top of a document
+  (WR_E_INVALIDACTION), non-white space to WriteWhitespace
+  (WR_E_NONWHITESPACE), a bad character or surrogate
+  (WC_E_XMLCHARACTER), a qualified name in a namespace nothing declared
+  (WR_E_NAMESPACEUNDECLARED). Every write checks in one order --
+  dead, then place, then whether there is an output, then its arguments
+  -- so a bad name writes nothing and leaves the tag it was going into
+  open.
+- **Namespaces**: an element's prefix with no URI given and none in
+  scope is WR_E_NSPREFIXWITHEMPTYNSURI; a URI with no prefix is written
+  as `xmlns="..."`. An attribute's declaration goes at the **end** of
+  the start tag, not beside the attribute: an `xmlns:p` attribute
+  declares `p` inline, an attribute with a URI nothing declares gets a
+  prefix invented (`p` and one more than the prefixes in scope, so `p1`
+  where nothing is declared and `p2` beside one that is), and an
+  attribute with a prefix nothing declares and no URI quietly loses its
+  prefix.
+- **Escaping**: an attribute's value escapes `<`, `&` and `"` by name
+  and a tab or a line end by reference, leaving `>` and `'` as they
+  are; character data escapes `<`, `&` and `>`, leaves `"`, `'` and a
+  tab, and writes every line end as CRLF. WriteRaw passes text through.
+  A character reference is `&#x` and upper-case hexadecimal with no
+  leading zeros. WriteString(NULL) is S_OK and writes nothing, while
+  WriteComment(NULL) writes `<!---->`. A comment keeps what would end it
+  apart with a space instead of refusing it (`no -- allowed?` comes out
+  `no - - allowed?`), and a CDATA section is split around a `]]>` in its
+  text.
+- **Indenting** (Indent on): CRLF and two spaces a level before a node
+  that stands on a line of its own, and an end tag indented only where
+  the element held nodes and no character data.
+- **Limits**, each recorded when a program meets it: WriteAttributes,
+  WriteNode and WriteNodeShallow copy from an `IXmlReader` and are
+  E_NOTIMPL, the MultiLanguage property is kept and not acted on (the
+  encoding comes from the output and from nowhere else), and a doctype
+  with a public identifier and no system identifier is a shape no
+  measurement covers.
 
 ### RPC: rpcrt4
 
 The RPC runtime for local RPC (`user/rpcrt4`, `rpc_test`): string
 bindings and binding handles, servers and clients over ncalrpc and
 ncacn_np on the local machine, and the NDR engine's interpreter for
-MIDL's -Oif/-Oicf stubs (NdrClientCall2, NdrServerCall2), x64. What
+MIDL's -Oif/-Oicf stubs (NdrClientCall2, NdrServerCall2), x64 and ARM64. What
 Office's Click-to-Run client and its App-V pieces import (an RPC server
 of their own, clients of it) is the yardstick.
 
@@ -6590,13 +9000,24 @@ of their own, clients of it) is the yardstick.
   to (recorded). NdrClientCall2 is an assembly entry
   that spills the variadic arguments and raises the returned status
   itself (RpcRaiseException), so no Rust frame is unwound; a float
-  argument comes as a double. The server allocates [in] referents and
+  argument comes as a double (a variadic call's promotion; ARM64's
+  variadic floating-point arguments are in x2-x7 and on the stack, as
+  its integers are), and the return value's bytes are
+  CLIENT_CALL_RETURN's (x0, rax). The server allocates [in] referents and
   [out] slots with the stub's allocator and frees them, and what the
-  routine allocated for [out] data, after the reply. Not done
-  (recorded, RPC_X_BAD_STUB_DATA): object procedures, pipes, async,
+  routine allocated for [out] data, after the reply. The server
+  routine's call (`guard.rs`, `guard_arm64.rs`) places each 8-byte
+  stack slot by its parameter's type (`ndr::arg_kinds`): x64 by
+  position (the first four in rcx..r9 and xmm0-3 alike); ARM64 as
+  AAPCS64, integers in x0-x7 and floats and doubles in v0-v7 counted
+  apart, the rest on the stack in parameter order; a float or double
+  result is taken from xmm0 / d0 (`rpc_test`'s Mix and Half). A
+  structure by value is refused before the call (`NDR(server:
+  structure by value)`): ARM64 would pass an HFA in v registers. Not
+  done (recorded, RPC_X_BAD_STUB_DATA): object procedures, pipes, async,
   user_marshal, interface pointers, unions, conformant structures,
-  transmit_as/represent_as, expression callbacks, comm/fault status
-  parameters, the x86 build.
+  structures by value on the server, transmit_as/represent_as,
+  expression callbacks, comm/fault status parameters, the x86 build.
 
 ### Other DLLs and programs
 
@@ -6680,7 +9101,14 @@ of their own, clients of it) is the yardstick.
   Go and the JVM) succeed; timers run on the 1 ms tick whatever is asked.
 - **shlwapi** (`shlwapi_test`): path and string functions
   (PathCanonicalize splits components at backslashes only, PathCombine
-  resolves a file part against the directory's drive, comparisons go
+  resolves a file part against the directory's drive, PathIsRootW reads
+  the string alone and never the file system -- `X:\` for a letter of
+  Latin-1, a lone backslash, or two backslashes and a body holding at
+  most one more and not ending in one, and after exactly `\\?\` a
+  drive's `X:\`, a volume's `Volume{<guid>}\` or `UNC\` and such a
+  body (a `?` right after the two backslashes only ever starts that
+  prefix, so `\\?a` is not a root where `\\.a` is; measured on 26300,
+  the shapes kept by `shlwapi_test`), comparisons go
   through kernel32's CompareStringW in the user's locale, StrCmpLogicalW
   compares digit runs by value; SHDeleteKeyW finds RegDeleteTreeW at run
   time so loading shlwapi does not pull in advapi32), URL functions
@@ -6896,6 +9324,119 @@ of their own, clients of it) is the yardstick.
   exception 0xC06D007F with `dll!function` in the ledger as a missing
   export.
 
+### Gap reports
+
+A gap is only useful if someone reads it, and on a machine that is not
+ours the ledger's dump goes into a serial log nobody will ever see. So
+the kernel keeps it: after a `run=` program that hit a gap or did not
+end well, `nt::gapreport::after_program` writes one report -- the
+ledger's rows for that program, what the run was and how it ended -- as
+a JSON file in `C:\gala\reports`, which `gala gaps` reads (ROADMAP
+GR step 1). **Nothing sends it anywhere**: the sending half needs the
+machine owner's consent and a design of its own (GR steps 2-4), and a
+report is redacted when it is *written*, not when it is sent, so the
+file on disk is already what could be posted.
+
+- **One snapshot feeds both.** `ledger::dump_keeping` prints the
+  `ledger:` lines and hands the same rows to the report, so the file
+  and the log cannot disagree about what a program asked for. The dump
+  clears the table, which is what makes a report one program's. The
+  `?except` rows are left out of the report: a developer's
+  `ledger_except=` is about the table they are reading, not about what
+  the machine asked for.
+- **What a report holds**: its id, gala's version, the uptime at which
+  it was written, the program's name, the outcome (exited with a
+  status, ended without one, or could not be started), the machine's
+  shape (CPU count, memory, firmware -- no name), the number of gaps,
+  the ledger's rows (service, what, detail, hits, first and last tick)
+  and what redaction took out, by kind. One JSON object per line, so
+  the file is both postable and readable, and a row that would not fit
+  the byte cap is counted (`rows_left_out`) rather than written
+  half-way.
+- **A clean run leaves nothing.** A report is written when the program
+  did not exit 0 or when some row is a gap; `reached`, `other` and
+  `waited` are not gaps (OBSERVABILITY "Missing-features ledger"), so
+  a program that only walked paths gala answers leaves no file.
+- **Bounded, like every other record here**: 8 reports and 192 KiB
+  together, the oldest dropped first and each drop logged and counted;
+  one report at most 32 KiB. `no_gap_reports` turns the whole thing
+  off.
+
+### What a gap report must not carry
+
+A report is built for strangers to read, so it has to say what a
+program asked for without saying whose machine asked. `nt::redact` is
+what makes that true, and it is a transformation of a row's text and
+not a filter over whole rows: the machine-local datum is almost always
+*inside* the useful string -- the owner's name in a path a program
+opened, a screen size in the capabilities a text layout read -- so
+dropping the row would drop the gap with it. The rule that decides the
+hard cases: **over-redaction costs a row some of its use;
+under-redaction is a defect.**
+
+Two engines, in this order:
+
+- **By value.** What this machine knows about itself
+  (`redact::Machine::here()`) is matched literally, longest value
+  first, and as a whole word where the value reads as one -- so the
+  owner's name is taken out of a path whatever surrounds it. This is
+  the only engine that can tell a machine's GUID from a CLSID: the two
+  have the same shape and only one of them may go. Today `here()`
+  reads the local accounts (`accounts::local_users()`), because gala
+  has no machine GUID, no volume GUID and no adapter names of its own
+  and its computer name is a compile-time constant. **Any such value
+  gala gains must be added there**: that is the one place the list
+  grows. A value the table has no room for is counted
+  (`values_left_out`) and the report says so, because redaction that
+  could not do all of its job must not look like redaction that did.
+- **By shape.** What the kernel cannot know by value it recognizes by
+  form, which is also what covers the kinds no API on this machine
+  reports: a path under a user profile, a local account's SID, a MAC
+  address, an IPv6 or IPv4 address, a labelled number (`pid 1234`,
+  `handle 0x1c0`, `code page 1251`), a named path component (under
+  `Sessions`, `WindowStations` or `Desktops`, and the desktop that
+  follows `WinSta0`), a font file, a credential name, a screen size, a
+  locale name and a `cp<n>` code page.
+
+Each kind, what it becomes, and why it is on the list:
+
+| Kind | Becomes | Why it must go |
+|---|---|---|
+| user name | `<user>` | names a person; the datum most often inside a path a program opened, and the one a reader of an issue would see first |
+| machine id | `<machine>` | a local SID's account-domain part, or a machine GUID, identifies one installation across every report it sends |
+| volume id | `<volume>` | a volume GUID is as good as a serial number for the disk the machine boots |
+| adapter name | `<adapter>` | the host's hardware, with its vendor and model |
+| MAC address | `<mac>` | a globally unique hardware id tied to one machine |
+| IP address | `<ip>` | names the machine's network, and a v6 address often the machine |
+| network name | `<network>` | an SSID or a domain name locates the machine and its owner's organization |
+| font | `<font>` | the installed-font inventory is a fingerprint; the row's point is that a font load failed, not which font it was |
+| handle, pid, thread id, session id | `<handle n>`, `<pid n>`, `<thread n>`, `<session n>` | local to one boot and worthless to a reader, but with the values in them two runs of the same program look like two different gaps |
+| window station, desktop | `<window station>`, `<desktop>` | a desktop name carries the logon session and sometimes the user's name |
+| credential name | `<credential>` | names a service the owner has an account with, and usually the account |
+| screen metrics | `<screen>` | a screen size, with a font list and a locale, is a fingerprint |
+| locale, code page | `<locale>`, `<code page>` | the owner's language and country |
+| address | `<address n>` | a user-mode address is one run's layout, and is kept stable only within a report |
+
+A numbered placeholder is **stable per report**: the first pid becomes
+`<pid 1>` and stays `<pid 1>` wherever it appears, so the report keeps
+the shape of the failure -- this handle is that handle, these two rows
+are the same thread -- without the value. 64 of each kind are
+remembered; past that the number is `?`, which is a reader's cue that
+the run was busier than the report can say.
+
+Two things to know when reading one:
+
+- **A named stopgap**: the ledger does not record what *kind* a row's
+  `detail` is, so a detail that holds a user-mode address cannot be
+  found by shape. The two rows that put one there are listed by name
+  (`gapreport::ADDRESS_DETAILS`); the structural fix is for
+  `ledger::record` to carry the detail's kind, tracked in ROADMAP GR.
+- **Over-redaction, in a real run**: gala's own boot account is named
+  `gala`, so `C:/gala/...` in a row reads as a path under that
+  account's name and comes out `C:/<user>/...`. That is the rule above
+  doing its job, not a defect to patch with an exception for one
+  value.
+
 ## The event stream's transport
 
 `events=` writes JSON lines (`events.rs`); how they leave the machine
@@ -6963,8 +9504,9 @@ The kernel's side of OBSERVABILITY.md's dumps; crash reports are under
   (`backtrace::walk_from`) in its slot; the first CPU in waits up to half
   a second for the online ones, prints, then sets a flag. The part that
   needs locks (`statedump::full_dump`: `nt::thread::dump`, `sched::dump`,
-  the ledger, the figures) runs from the boot thread, whose waits for its
-  `run=` programs are one second long for this. An NMI within 2 s of a
+  the ledger, the figures, and last the files `dump=` names, which a run
+  cut short reaches nowhere else) runs from the boot thread, whose waits
+  for its `run=` programs are one second long for this. An NMI within 2 s of a
   dump's end is taken as a late CPU's share of it. gala-um: SIGQUIT
   writes a byte to a pipe that a host thread reads before calling
   `full_dump`.
@@ -7498,8 +10040,25 @@ HTTP on 127.0.0.1:8080.
   session's (exactly a DWORD) and changes nothing: Passport's sign-in is
   retired and Windows returns its 401 to the caller (Wine's
   test_passport_auth on Windows), as gala does.
-- **Limits** (recorded where met): asynchronous sessions
-  (WINHTTP_FLAG_ASYNC, INTERNET_FLAG_ASYNC: ERROR_NOT_SUPPORTED);
+- **Asynchronous WinINet sessions** (INTERNET_FLAG_ASYNC): the session,
+  its connections and its requests are made in the call, as on Windows;
+  the operation that goes to the server (HttpSendRequestW,
+  InternetOpenUrlW) answers ERROR_IO_PENDING -- whether it succeeded or
+  failed -- and reports INTERNET_STATUS_REQUEST_COMPLETE with an
+  INTERNET_ASYNC_RESULT: what it returned (1 for a send, the new handle
+  for InternetOpenUrlW) with dwError 0, or dwResult 0 with the error. A
+  handle whose context is 0, or which has no callback, reports nothing,
+  as on Windows, and the response is in hand all the same
+  (HttpQueryInfoW, InternetQueryDataAvailable and InternetReadFile answer
+  synchronously). The engine is synchronous, so the operation finishes --
+  and reports its completion -- inside the call, where Windows runs it on
+  a thread of its own and completes it after the call returns; that is
+  recorded where it is met (`wininet.dll!HttpSendRequestW(in the
+  background)`) and is what step 13 of `wininet_test` deliberately leaves
+  unasserted.
+- **Limits** (recorded where met): asynchronous WinHTTP sessions
+  (WINHTTP_FLAG_ASYNC: ERROR_NOT_SUPPORTED) and running a WinINet
+  asynchronous operation in the background (above);
   WinHttpTimeFromSystemTime and InternetTimeFrom/ToSystemTimeW
   (`gala_stubs` stubs); named
   proxies (WinHttpOpen fails, and so does InternetOpenW given a proxy
@@ -7513,6 +10072,62 @@ HTTP on 127.0.0.1:8080.
   authentication, cookies, decompression, HTTP/2, client certificates,
   FLAG_SYSTEMTIME. A handle must not be closed while another thread
   uses it.
+
+### HTTP carried by the host
+
+ROADMAP WA "Networking". Where the platform can make HTTP requests but
+not open sockets (the web platform: a page has `fetch`, not TCP),
+WinHTTP's and WinINet's requests are carried whole by the host. The
+seam is in `user/http_client`, under both DLLs, so their APIs, handles,
+options and error codes are unchanged; only the connection differs.
+
+- **The probe**: `host::offered()` calls `GalaHttpOpen` with no message
+  once per process; STATUS_NOT_SUPPORTED (the kernel's and gala-um's
+  platforms, `nt::platform::Network`'s default) keeps the Winsock path.
+- **The exchange** (`user/http_client/src/host.rs`): an offered
+  `Conn::open` makes no socket. The request's bytes the engine writes
+  are kept until they are one whole HTTP/1.1 message (the head, and a
+  body of its Content-Length), then sent in one `GalaHttpOpen`
+  (Origin = scheme://host:port, the message, the time-out); the
+  response is read with `GalaHttpRead`. A chunked request body is not
+  supported (the engine sends Content-Length).
+- **The kernel** (`nt::hosthttp`): parses the message (method, target,
+  headers, body; at most 64 MiB), drops the headers the host sets or
+  undoes itself (Host, Connection, Keep-Alive, Content-Length,
+  Transfer-Encoding, Expect, Upgrade, TE, Trailer, Proxy-Connection),
+  hands the host "METHOD URL",
+  the headers and the body, and makes the answer an HTTP/1.1 response
+  again: the status line, the headers but Connection, Keep-Alive,
+  Transfer-Encoding and Content-Encoding (the host decoded the body),
+  `Transfer-Encoding: chunked` unless the answer has no body (HEAD, 204,
+  304), and `Connection: close`; the body read from the host in chunks.
+  The handle is a File object (`ObjectBody::HostHttp`); handover refuses
+  one. Its close logs `http: METHOD URL (host): <status> <reason>, <n>
+  body bytes`.
+- **Failures**, each logged with its explanation (`Failure::explain`):
+  the host gave no answer the page may read (CORS, or no answer at all;
+  a browser does not tell the two apart) or the request was plain http
+  from a secure page: STATUS_CONNECTION_REFUSED, which the engine makes
+  ERROR_WINHTTP_CANNOT_CONNECT (12029, = ERROR_INTERNET_CANNOT_CONNECT);
+  a time-out (the request's receive time-out; none when it is
+  infinite):
+  STATUS_IO_TIMEOUT, ERROR_WINHTTP_TIMEOUT (12002); a malformed message
+  STATUS_INVALID_NETWORK_RESPONSE.
+- **The web platform** (`kernel/src/web/http.rs`, `wasm/js/http.mjs`,
+  GALA_WEB "HTTP"): an exchange is two words in the shared memory
+  (state, result); the thread posts an op (start, head, read, close) to
+  the page's main thread and waits on the state. Invariant: one op is
+  outstanding per exchange, and its words are freed only after the op's
+  answer: a time-out sends close (which aborts the fetch) and waits for
+  the aborted op's answer.
+
+Limits: the browser follows redirects itself (WINHTTP_OPTION_URL is the
+first URL, the redirect policy is not honored, no redirect status
+callback); the resolve and connect status callbacks do not fire;
+Content-Length is the server's, which is the encoded size when the
+browser decoded a Content-Encoding; a header the browser does not let a
+page set is left out; a thread waiting on the host is not interrupted
+before its time-out; no sockets (Winsock, FTP, SFTP).
 
 ## Processors
 
@@ -7648,8 +10263,8 @@ that removal parks harmlessly.
 
 ## Networking
 
-The network stack, bottom up: PCI and virtio devices, the virtio-net
-card and the loopback device, smoltcp (`net::stack`), the kernel's own
+The network stack, bottom up: PCI and virtio devices, the card (a
+virtio-net card or a USB Ethernet adapter) and the loopback device, smoltcp (`net::stack`), the kernel's own
 TCP and UDP socket API (`net::tcp`, `net::udp`), the AFD driver that
 gives Windows programs sockets (`nt::afd`), and gala's ws2_32.dll. IPv4
 only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
@@ -7689,6 +10304,14 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   `num_buffers`; no offloads); features MAC (and VERSION_1). It is a smoltcp `Device`; a received frame is copied out
   and its slot reposted at once, a sent frame is copied into a free
   transmit slot (counted as dropped when none is free; TCP retransmits).
+- `net::card`: the card the stack sends on, one smoltcp `Device` over
+  either a virtio-net card or the USB CDC-ECM/NCM adapter `usb` set up
+  ("USB"); `net::init` takes a virtio-net card first, else the adapter
+  (`net: usb CDC-ECM|CDC-NCM adapter, mac ...`). The frame and byte
+  counters (`card::RX_FRAMES` etc.) are the card's, whichever it is.
+  The adapter's frames go through the controller's lock, taken inside
+  the stack's (STACK before USB, never the reverse). Either card has
+  the same address and interface (index 2, "Network interfaces").
 - `net::loopback`: a smoltcp `Device` (medium IP, MTU 16 KiB) whose
   transmitted packets come back as received ones, from a fixed ring of
   buffers. 127.0.0.1/8 lives on its own interface: smoltcp has no
@@ -8083,7 +10706,7 @@ a caller with room for fewer bytes gets STATUS_INFO_LENGTH_MISMATCH.
 | Index | Interface | Address | NetLuidIndex |
 |---|---|---|---|
 | 1 | IF_TYPE_SOFTWARE_LOOPBACK, always | 127.0.0.1/8 | 0 (as Windows numbers it) |
-| 2 | Ethernet, the virtio-net card if present, its MAC | 10.0.2.15/24 | 32768 |
+| 2 | Ethernet, the card if present (virtio-net or the USB adapter), its MAC | 10.0.2.15/24 | 32768 |
 
 gala's iphlpapi (`user/iphlpapi`; `iphlpapi_test`) builds the documented
 netioapi.h tables from them: GetIfTable2(Ex), GetIfEntry2 (MIB_IF_ROW2:
@@ -8285,9 +10908,103 @@ reading the echo, half-closes, checks every byte and appends `xtask: net
 client: echo ok` (or the error) to the serial log, which the scenario
 expects.
 
+## USB
+
+gala's own xHCI driver (`usb::xhci`, from the xHCI 1.2 specification
+and USB 2.0 chapter 9), HID (`usb::hid`, HID 1.11 and its usage
+tables), for USB keyboards and mice where a machine has no PS/2 ones,
+and a USB Ethernet adapter (`usb::cdc`, CDC 1.2, ECM 1.2, NCM 1.0), a
+real machine's wired network without a vendor driver (ROADMAP USB, HW).
+
+- **Controller** (`usb::init`): the first PCI function of class
+  0c/03/30. The capability registers give the window's length (the
+  doorbells, the runtime registers, the ports, at least 8 KiB); the
+  driver resets the controller, gives
+  it a device context array (scratchpad buffers as HCSPARAMS2 asks),
+  one command ring and one event ring of one segment, each a page of
+  256 TRBs (transfer and command rings end in a Link TRB with Toggle
+  Cycle). Polled: no interrupter is enabled, `Xhci::poll` reads the
+  event ring and moves its dequeue pointer. Every wait is bounded in
+  time (`hw::Platform`'s clock), so `usb::init` needs a calibrated
+  clock and says so when there is none.
+- **Devices**: those on root ports when the controller starts (no
+  hubs, no hotplug), at most `MAX_DEVICES` (8). Each port is
+  reset, given a slot (Enable Slot, Address Device with the port's
+  default max packet size), read (device, then configuration
+  descriptor; every configuration it has, in order), configured, and
+  either its first HID interface with an interrupt IN endpoint taken
+  (Set Configuration) or, where no configuration has one, its first
+  CDC Ethernet function (below): a keyboard (protocol
+  1) is put in the boot protocol, a mouse is read in the report
+  protocol through its report descriptor (`hid::MouseLayout`: buttons,
+  X, Y, wheel, the report ID; the boot layout where the descriptor
+  gives none). Logged per port (`usb: port N: device connected, speed
+  S`, `usb: port N: device V:P on slot S`,
+  `usb: port N: read as a keyboard|mouse`, or why not).
+- **Reports**: each interrupt endpoint keeps 16 transfers queued; a
+  completed one is decoded and queued again. A boot keyboard report is
+  diffed against the one before (modifiers as usages 0xe0..=0xe7, the
+  six keys; a rollover report is ignored), giving `hid::Event::Key`; a
+  mouse report gives `hid::Event::Pointer`. `usb::poll` takes a few
+  reports at a time under the controller's lock and hands their events
+  on with the lock released (the desktop may start a program).
+- **Ethernet adapter** (`usb::cdc`, `Hc::configure_net`): a
+  configuration with a communications interface of subclass ECM (06) or
+  NCM (0d), its union's data interface, the Ethernet functional
+  descriptor (the MAC's string, wMaxSegmentSize) and the data
+  interface's alternate setting with a bulk IN and a bulk OUT endpoint
+  (an adapter's first configuration is often RNDIS: the next is read).
+  Setup: Configure Endpoint for both bulk endpoints (one ring each),
+  SET_CONFIGURATION, the MAC string (twelve hex digits), for NCM
+  GET_NTB_PARAMETERS and SET_NTB_INPUT_SIZE (blocks in no larger than a
+  slot; a datagram alignment gala's blocks do not meet is logged),
+  SET_INTERFACE to that setting, SET_ETHERNET_PACKET_FILTER (directed,
+  broadcast, multicast; a device that stalls it keeps its default,
+  logged, and endpoint 0 is reset: Reset Endpoint, Set TR Dequeue
+  Pointer). Logged as `usb: CDC-ECM|CDC-NCM on port N, mac ..., bulk in
+  A/MPS out A/MPS`. Frames: 8 receive and 8 transmit slots of 2 KiB;
+  every receive slot is queued; a send takes the next free transmit slot
+  (none free: not taken, counted by the stack as dropped). ECM: one
+  frame per transfer, a frame that is a whole number of packets
+  followed by a zero-length packet. NCM: one frame per NTB16 out
+  (`ntb16_build`: header, frame at 12, NDP); a block in is walked with
+  every index and length checked against it (`ntb16_frames`), a bad
+  one counted in `usb::stats` errors and passed over (logged). A failed
+  bulk transfer (any completion code but success or short packet)
+  stops using the adapter (logged with the code); the stack's card is
+  then silent.
+- **Limits**: one controller; root ports only; the first HID interface
+  of a device; one Ethernet adapter, used only when there is no
+  virtio-net card, set up at boot (no unplug or replug), no interrupt
+  endpoint (the link is taken as up), one frame per NCM block out; the default port speed IDs; control transfers of at most
+  `DATA_LEN` (2 KiB), in or none; no interrupts. Before the reset the
+  USB Legacy Support capability, where the firmware has one, is asked
+  for the controller (a second's wait; a firmware that does not let go
+  is logged, `the firmware did not hand the controller over`, and the
+  controller taken anyway) and its SMIs are turned off; the walk of the
+  extended capabilities stops at the end of the mapped window (two pages
+  at least). `usb::stats` keeps the counters and the events no one
+  asked for (`strays`).
+- **Tests**: host tests drive the driver against a model of a
+  controller (`usb/xhci/tests.rs`: enumeration, reports, rings that
+  wrap, a failed transfer, a device that stalls, no devices, a firmware
+  that hands the controller over and one that holds on; an ECM and an
+  NCM adapter: set up in their CDC configuration, frames each way round
+  the rings, the zero-length packet, full slots, bad blocks, a failed
+  transfer, a stalled filter, an adapter beside a keyboard), HID's
+  parsing (`usb/hid.rs`) and CDC's (`usb/cdc/tests.rs`: descriptors,
+  the MAC string, NTB16 blocks good and bad);
+  the boot scenario `usb_input` runs `usbinput_test` on q35 with
+  `qemu-xhci`, `usb-kbd` and `usb-mouse` and no PS/2 controller
+  (`i8042=off`), typing and clicking through QEMU's monitor, paced by
+  the reports the guest read (WORKFLOW "Screen checks"); `usb_net` boots
+  with `qemu-xhci` and QEMU's `usb-net` (a CDC-ECM function in its
+  second configuration) on user networking and no virtio-net card, and
+  runs `net_echo` against xtask's client.
+
 ## Disk
 
-A virtio-blk disk, and with the boot option `persist` C: on it: the
+A disk (virtio-blk, NVMe or AHCI), and with the boot option `persist` C: on it: the
 changes to C: and to the registry kept across reboots, and files'
 contents in the disk's data area rather than in memory. Four layers
 (D1-D3 named in docs/SECURITY.md): the device (D1), C: kept as a change
@@ -8306,8 +11023,56 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   which implies any layout); one queue with one slot of 64 KiB
   of data. A request is the 16-byte header (type IN/OUT/FLUSH, sector),
   the data and a status byte.
+- **The controller** (`disk::Backend`): `disk::init` takes the first
+  found of a virtio-blk function, an NVMe controller and an AHCI
+  controller with an ATA disk, and logs it (`disk: <kind> at <PCI
+  address> ...`: model, serial, firmware, sectors, MiB; NVMe also its
+  version, write cache and bytes per command). A controller that is
+  found but not usable says why (`disk: NVMe at ...: not usable: ...`)
+  and the next kind is tried. The AHCI and NVMe drivers need the
+  calibrated clock for the specifications' timeouts (without it they are
+  not looked for, logged). Both are generic over `disk::hw::Platform`
+  (32-bit register access, DMA memory, a clock; the kernel's is
+  `KernelPlatform` over `arch::mmio::Mmio` and `arch::dma::DmaRegion`,
+  which fences before every register write so a doorbell follows the
+  memory it announces), and their host unit tests run them against
+  models of the controllers that assert the specifications' order of
+  operations.
+- `disk::nvme` (NVM Express Base and NVM Command Set specifications):
+  class 01/08 prog-if 02, BAR0 (0x2000 bytes: the registers and two
+  queue pairs' doorbells; a CAP.DSTRD that puts them further is
+  refused). Setup: CC.EN = 0 and CSTS.RDY = 0 within CAP.TO (whatever a
+  firmware or a previous kernel left running stops here), an admin
+  queue pair of up to 8 entries, enable, Identify Controller and
+  Identify Namespace 1, Set Features (one I/O queue pair), Create I/O
+  Completion Queue (contiguous, no interrupts) and Submission Queue. Only
+  4 KiB pages (CAP.MPSMIN 0), 512-byte blocks without metadata (another
+  LBA format is refused with what it is), namespace 1. I/O: Read, Write
+  and Flush (only with a volatile write cache, VWC) on namespace 1, the
+  data in one 64 KiB buffer described by PRP1, PRP2 or a PRP list
+  (`nvme::prps`); the transfer is the smaller of 64 KiB and MDTS. A
+  completion is found by its phase tag; an error status is logged with
+  its type, code and the specification's name for it, and fails that
+  request only.
+- `disk::ahci` (Serial ATA AHCI 1.3.1, ATA/ATAPI Command Set): class
+  01/06 prog-if 01, ABAR (BAR5). Setup: GHC.AE, the BIOS/OS handoff when
+  the HBA offers it (CAP2.BOH), then the first implemented port with a
+  device present (PxSSTS.DET 3) and an ATA signature (or none yet) whose
+  IDENTIFY DEVICE answers: its engine stopped (ST then CR, FRE then FR,
+  500 ms each; an HBA reset if it will not stop), the command list and
+  received-FIS area given, FIS receive on, a COMRESET if the device does
+  not come ready (FIS receive is on before it, or the device's first
+  register FIS that clears BSY is never received), then ST. Ports with
+  an ATAPI or other signature (the CD) are left alone, and the HBA is
+  not reset at setup. LBA48 is required; only 512-byte logical sectors.
+  I/O: READ/WRITE DMA EXT and FLUSH CACHE EXT in command slot 0, one
+  PRDT entry for a 64 KiB buffer; memory above 4 GiB is refused without
+  CAP.S64A. A failed command (PxIS.TFES) is logged with the task file's
+  status and error and the port recovered as section 6.2.2.1 says (stop,
+  clear, COMRESET if still busy, start).
 - `disk` (the kernel's API, independent of NT): `read`/`write` of whole
-  512-byte sectors (split into 64 KiB requests), `flush`, `sectors`.
+  512-byte sectors (split into requests of the controller's largest
+  transfer), `flush`, `sectors`.
   One request is on the device at a time: a caller takes the turn (an
   atomic flag; others yield), posts under the device's `IrqMutex`, then
   polls for completion with the lock dropped between polls and yields,
@@ -8346,8 +11111,11 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   Other IOCTLs are recorded.
 - Tests: `disk_test` (as SYSTEM) on a 16 MiB image xtask creates for it
   (`DISK_SCENARIOS`: size, what to write into the fresh image, what the
-  image must hold after the run, checked on the host); host unit tests
-  for the IOCTL outputs and sector checks.
+  image must hold after the run, checked on the host), and the same on
+  AHCI and NVMe (`disk_test_ahci`, `disk_test_nvme`; xtask's
+  `DISK_CONTROLLERS` puts a scenario's disk on another controller);
+  `persist_nvme` keeps C: on an NVMe disk across a reboot; host unit
+  tests for the IOCTL outputs, sector checks and both drivers.
 - **Partition tables** (`nt::gpt`, pure and host-tested; ROADMAP IN
   step 1): the UEFI specification's GPT (protective MBR, primary header
   and 128-entry array at LBA 1-33, backup array and header at the end,
@@ -8379,7 +11147,15 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   partitions are `\Device\HarddiskVolume<N>` with these names as links,
   and an open handle keeps the range it was opened with across a new
   table.
-- TODO: device interrupts, more than one request in flight.
+- Limits: no device interrupts and one request in flight (one command
+  slot, one I/O queue entry in use); one disk (the first controller
+  found, and on it the first AHCI port or NVMe namespace 1); 512-byte
+  sectors only (a 4Kn disk is refused, logged); no ATAPI, port
+  multipliers or hot plug; a handover does not quiesce the controller
+  (the next kernel stops it before reprogramming it, which a DMA still
+  in flight into the old kernel's memory would precede).
+- TODO: device interrupts, more than one request in flight, more than
+  one disk.
 
 ### Installing gala onto a disk
 
@@ -8866,8 +11642,8 @@ session's is shown by nothing unless GalaSession attaches a presenter
   so a byte looks ready forever -- and each read is a VM exit a hundred
   times slower than a real one. A machine with no controller is left in
   milliseconds with `input: the PS/2 controller (ports 0x60 and 0x64)
-  never answered`, which names USB HID (ROADMAP USB) as what such a
-  machine needs. Mouse packets with the buttons held are
+  never answered`, which points at the `usb:` lines (a machine whose
+  keyboard and mouse are USB reads them through "USB"). Mouse packets with the buttons held are
   summed per poll (`Coalescer`); a packet that changes the buttons goes
   to the desktop at once with its own move, so a press or release taken
   late still lands where it happened (a later move is never folded into
@@ -8902,6 +11678,14 @@ session's is shown by nothing unless GalaSession attaches a presenter
   reads (`EVENTS_READ`, every event, SYN_REPORT included) and logs
   their address (`input: virtio events read at <address>`) for xtask's
   pacing, as `BYTES_READ`.
+  USB keyboards and mice ("USB"): the input thread polls the xHCI
+  driver too; a key's HID usage becomes its set 1 code
+  (`hid::scan_code`) and then the same virtual key, a mouse report goes
+  the PS/2 packet's way. It counts the reports it takes
+  (`USB_REPORTS_READ`) and logs their address (`input: usb reports
+  read at <address>`). `usb::init` runs before `nt::init`, whose
+  desktop starts the input thread: the thread looks for its devices
+  once, when it starts.
 - **Boot splash** (`console.rs`): from when the kernel takes the
   framebuffer until the desktop does, the screen shows the fortress
   (160 px) over the wordmark (220 px) on a dark gradient, with a
@@ -9557,15 +12341,142 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
   control type (Delphi's VCL) compare the procedure with their own
   before registering again. Classes are process-wide (32), keyed by name
   without the instance.
+- **The style bits the system decides** (`window::settled_styles`,
+  `window::effective_style`; measured over the system user32 by
+  `user32_test` `style_bits`): a window's style is not the one its
+  program asked for. A window that is not WS_CHILD always has
+  WS_CLIPSIBLINGS -- at creation and put back by every SetWindowLong of
+  the style; one that is neither WS_CHILD nor WS_POPUP gains WS_CAPTION,
+  but only at creation, so SetWindowLong can take it away again; and
+  WS_EX_WINDOWEDGE is never the caller's to give (asked for without being
+  earned, it is dropped): it is on exactly when the style has WS_DLGFRAME
+  or WS_THICKFRAME or the extended style has WS_EX_DLGMODALFRAME,
+  recomputed by every SetWindowLong of either, earned by child windows
+  the same way and not taken away by WS_EX_TOOLWINDOW. They are not
+  cosmetic: a program that reads GWL_EXSTYLE back and gives it to
+  AdjustWindowRectEx gets a different frame without WS_EX_WINDOWEDGE, and
+  Word reads both styles of its own windows. The four bits a window's
+  state owns (WS_VISIBLE, WS_DISABLED, WS_MAXIMIZE, WS_MINIMIZE) live in
+  the style GetWindowLong answers and not beside it, which one function
+  composes so that the local answer, the answer about another process's
+  window (`foreign::local_info`, `windows_across_test` `foreign_style`)
+  and the kernel's state dump cannot drift apart. A window is minimized
+  or maximized and never both: while it is iconic its style has
+  WS_MINIMIZE and not WS_MAXIMIZE and IsZoomed is false, and what
+  SW_RESTORE brings it back to waits in `restore_zoomed`, which
+  GetWindowPlacement reports as WPF_RESTORETOMAXIMIZED (set when the
+  window is maximized, dropped when a window that is not maximized is
+  minimized). Not done: SetWindowLong(GWL_STYLE) with WS_VISIBLE makes a
+  window visible on Windows, where gala drops the bit (ROADMAP OF).
 - **Effects and ownership** (`effects.rs`): SetLayeredWindowAttributes
   keeps a WS_EX_LAYERED window's key, alpha and flags for
-  GetLayeredWindowAttributes (the desktop does not blend: recorded);
+  GetLayeredWindowAttributes (the desktop does not blend: recorded),
+  and puts the window back on the ordinary paint path (below);
+  UpdateLayeredWindow moves it, sizes it and gives it its whole picture
+  in one call that sends no message of any kind -- the shape a Direct2D
+  dialog has, which draws into a texture of its own and is never asked
+  to paint. The picture is copied from the source DC into the window's
+  own buffer (BitBlt, SRCCOPY) with the fourth byte masked off, since a
+  window's buffer is 0x00RRGGBB, and presented at the thread's next idle
+  moment. gala's desktop copies a window's pixels over, so a colour key
+  and a per-pixel or constant alpha are recorded as not blended and the
+  picture shows at full opacity; on Windows the picture covers the whole
+  window, frame included, while a gala window's buffer is its client
+  area, so a window with a frame records that its frame rows were not
+  covered and the desktop draws its own. What the call refuses, and with
+  which error, is the measured table in its doc comment, asserted line
+  by line by `layered_test`: a non-window is
+  ERROR_INVALID_WINDOW_HANDLE; a flag outside the ULW_* bits, a negative
+  size, a window without WS_EX_LAYERED and a window the attributes have
+  claimed are ERROR_INVALID_PARAMETER; ULW_ALPHA with no BLENDFUNCTION,
+  a size with no source, a size of nothing and a source that is not a DC
+  (or is a memory DC nothing was ever drawn into -- the one source
+  Windows refuses, the stock 1x1 monochrome bitmap every
+  CreateCompatibleDC starts with) are ERROR_GEN_FAILURE. The destination
+  DC is not read at all, a source with no size keeps the window's size,
+  and every call records which window got a picture and how big
+  (`user32.dll!UpdateLayeredWindow`), because nothing else in a run
+  shows that it happened;
   AnimateWindow shows or hides as documented, with its failure cases,
   without playing the animation (recorded); ShutdownBlockReasonCreate/
   Query/Destroy keep a window's reason; GetLastActivePopup is the owned
   popup `window::activate` recorded with its owner, while it is there
   and shown; ShowOwnedPopups hides the shown owned popups and shows the
   ones it hid; DisableProcessWindowsGhosting does nothing (no ghosts).
+- **Printing a window** (`effects.rs`): PrintWindow asks the window to
+  paint and copies its picture into the caller's device context -- the
+  pair Word's start-up dialog paints through, with user32's
+  undocumented IsWindowRedirectedForPrint (no import library names it:
+  a caller finds it with GetProcAddress) answering TRUE for the window
+  being printed, inside that paint, and for no other window. The flag
+  is the window's, not the thread's (`Window::printing`), and
+  PW_RENDERFULLCONTENT does not set it. The whole measured contract is
+  in the function's doc comment and asserted line by line by
+  `user32_test` `print_window`: the only message the window gets is
+  WM_PAINT, never WM_PRINT or WM_PRINTCLIENT, with the whole client
+  area owed and the erase the window's own (BeginPaint sends the
+  WM_ERASEBKGND, so fErase is FALSE), and afterwards the window owes
+  nothing; flags 0 lands the client area inside the frame and
+  PW_CLIENTONLY at the destination's origin, deciding the geometry even
+  when PW_RENDERFULLCONTENT is asked for with it; any other bit is
+  FALSE with ERROR_INVALID_PARAMETER and nothing painted; a handle that
+  is no window is FALSE with ERROR_INVALID_WINDOW_HANDLE, looked at
+  before the flags; a destination that is no DC paints the window all
+  the same and still returns TRUE, leaving ERROR_INVALID_HANDLE; and a
+  window that was never shown is asked to paint but not to erase, which
+  is why gala's erase here is the window's visibility rather than
+  simply true. Two things are gala's, for want of a redirection
+  surface: **the paint goes into the window's own buffer**, so printing
+  a window that is on screen redraws it there as well (on Windows the
+  program's drawing goes to a surface of its own and the screen is
+  untouched; what a gala program sees appear is what it drew itself),
+  and **PW_RENDERFULLCONTENT is the plain print**, because a gala
+  window's buffer already holds everything the window ever presented,
+  while on Windows the flag exists to read the compositor's copy and so
+  catch Direct3D content the window never painted. A top-level window
+  printed whole records that its frame rows were not covered
+  (`user32.dll!PrintWindow(frame not covered)`), the same gap
+  `UpdateLayeredWindow` records and for the same reason; the desktop
+  and another process's window record
+  `user32.dll!PrintWindow(not this process's window)` and return FALSE,
+  since their pixels are not this user32's to ask a paint of. A child
+  window has no buffer of its own, so its picture is copied out of the
+  top-level window's at the child's offset, clipped to the part the
+  child shows in (`tree::placement`).
+- **DPI hosting behaviour** (`dpi.rs`): Set/GetThreadDpiHostingBehavior
+  keep a thread's choice in a 32-row table with a lock of its own, and
+  every window the thread then makes is stamped with it for life
+  (`Window::dpi_hosting`, read by GetWindowDpiHostingBehavior). It
+  changes nothing of what a window is shown at -- gala's screen is one
+  scale, so there is no mixing to allow -- but Office's shared runtime
+  asks for DPI_HOSTING_BEHAVIOR_MIXED before it makes its windows and
+  reads back what each window got. Measured and asserted by
+  `user32_test` `dpi_hosting`: a thread starts at DEFAULT, Set answers
+  the behaviour that was in force, a value that is neither DEFAULT nor
+  MIXED is DPI_HOSTING_BEHAVIOR_INVALID with ERROR_INVALID_PARAMETER
+  and leaves the thread as it was, a window keeps what its thread had
+  when it was made even after the thread goes back, a handle that is no
+  window is INVALID with ERROR_INVALID_PARAMETER, and the desktop
+  answers DEFAULT with the last error left alone. Invariant: the
+  hosting lock and the window lock are never held together -- a window
+  is stamped with `dpi::thread_hosting()` read *before* the window lock
+  is taken (`window::create_window`, `tree::create_child`), and
+  GetWindowDpiHostingBehavior reads the stamp instead of asking the
+  table. **Limit**: past 32 threads a thread stays at DEFAULT and so do
+  its windows, recorded as
+  `user32.dll: thread DPI hosting behaviours full` with the thread's id.
+- **Touch** (`window.rs`): gala has no touch input, so no WM_GESTURE and
+  no WM_TOUCHHITTESTING is ever sent; what a program calls to arrange
+  them only answers. RegisterTouchHitTestingWindow, which MSO's UI
+  delay-loads, is a per-**thread** rule: a window of the calling thread
+  takes it with any value, including values no header names, repeat
+  calls and going back to the default among them, and leaves the last
+  error as it was; a window of another thread of the same process, a
+  window of another process, and the desktop are ERROR_ACCESS_DENIED;
+  a handle that is no window is ERROR_INVALID_WINDOW_HANDLE, and the
+  handle is looked at before the value, so a NULL window with a nonsense
+  value is still 1400. `gui_test` has the calling thread's own windows
+  and every refusal, `paint_thread_test` the other thread's.
 - **A box with nothing to show it** (`lib.rs`): MessageBoxW writes the
   caption and the text to the program's standard error and answers IDOK,
   as if its only button had been pressed; and it records what was said
@@ -9603,7 +12514,21 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
   thread was busy while keys were typed (gui_test checks that order;
   Chromium pairs WM_KEYDOWN with the WM_CHAR after it). WM_PAINT is synthesised by GetMessage /
   PeekMessage when a visible window is invalid and the queue is empty,
-  as on Windows. GetMessageTime/Pos are the last retrieved message's
+  as on Windows. **A WS_EX_LAYERED window that
+  SetLayeredWindowAttributes has not claimed is painted by nothing gala
+  does of its own accord** (`window::system_paints`), measured on
+  Windows over the system user32: creating one, showing it, moving it
+  and sizing it send it no WM_PAINT, WM_ERASEBKGND or WM_NCPAINT,
+  whether or not UpdateLayeredWindow has given it a picture, because the
+  picture is the program's and a paint of gala's would cover it. An
+  InvalidateRect the program itself calls does paint it, and never
+  erases it; giving the attributes puts it back on the ordinary path and
+  itself paints and erases it. So gala's own invalidations -- the ones a
+  window gets for being shown, moved or sized -- go through
+  `window::invalidate_moved`, and the flags a top-level window is born
+  with (`invalid`, `erase`: a window is born invalid) are the style bit,
+  not `true`. A control's own InvalidateRect stays an InvalidateRect:
+  that is the program asking, which Windows honours. GetMessageTime/Pos are the last retrieved message's
   (pt: the pointer when it was queued).
 - **Waiting**: MsgWaitForMultipleObjects(Ex) and WaitMessage wait on the
   caller's handles plus the queue event (and the next timer for
@@ -10428,10 +13353,35 @@ then riched20.dll).
 `user/gdi32`; `gdi32_test`. msimg32's functions are gdi32's
 (`blend.rs`, as on Windows; `user/msimg32` only forwards).
 
-- **Objects**: a table of 1024 slots (brushes, pens, fonts kept as the
-  LOGFONTW given, bitmaps, DCs, regions, palettes); the stock objects
-  plus the default 1 x 1 monochrome bitmap memory DCs start with.
-  DEFAULT_PALETTE is stock.
+- **Objects**: a table of the stock slots and the quota of 10000 objects
+  a process may hold of its own (brushes, pens, fonts kept as the
+  LOGFONTW given, bitmaps, DCs, regions, palettes), the number
+  `GDIProcessHandleQuota` holds on the pinned build, counted over every
+  kind together as Windows counts it (`gdi32_test`'s `object_quota`
+  measured each kind stopping at the same number). The stock objects
+  plus the default 1 x 1 monochrome bitmap memory DCs start with are
+  kept outside the quota, since a process holds none of them:
+  GetGuiResources(GR_GDIOBJECTS) answers 0 before it makes anything.
+  DEFAULT_PALETTE is stock. Past the quota every creation call answers
+  NULL and leaves the last error as it was, Windows' own answer, which
+  tells the program nothing: the refusal is recorded instead
+  (`gdi32.dll!an object past the process's quota`). A free slot is
+  looked for from where the last one was taken, so a program that makes
+  and frees in a loop does not walk what it holds every time, and the
+  highest slot ever used bounds the count GalaGdiObjectCount walks (the
+  table is four megabytes, faulted in a page at a time; a DC, with its
+  clip rectangles, is what makes a slot 400 bytes wide).
+  **Where gala differs**: a freed place comes back at once, where
+  Windows holds the last ten frees back (freeing ten or fewer gives
+  nothing back until an eleventh goes). A program that frees one object
+  to make another therefore succeeds here and fails on Windows; nothing
+  gala has met depends on it, and `gdi32_test` frees sixteen so that
+  both answer the same.
+- **GetGuiResources** (user32, which resolves gdi32's
+  GalaGdiObjectCount): GR_GDIOBJECTS for the calling process, the live
+  count and not a high-water mark. Another process's count, the USER
+  objects and the two peak counts are not counted yet; each answers 0
+  with a row.
 - **DCs**: a window's client area (`GalaCreateSurfaceDC`; child windows
   through `GalaCreateChildDC`), memory DCs drawing on their selected
   bitmap, and the display DC (CreateDCW("DISPLAY")), which draws nothing
@@ -10506,9 +13456,55 @@ then riched20.dll).
   (rectangles by both corners), but sizes such as pen widths, fonts and
   blit sizes are not scaled yet. Drawing clips to the surface and the
   DC's clip.
-- **Text** (`font.rs`), two families:
-  - Proportional faces (Segoe UI, MS Shell Dlg, the default, any face
-    not known to be fixed pitch) are Selawik (Segoe UI's metrics; four
+- **Text** (`font.rs`): a table, `FAMILIES`, decides which font
+  families exist here -- 39 of them, each with the weights and styles it
+  answers for and the character set its faces are, measured on
+  Windows 11 24H2 (`gdi32_test`'s `font_families`) -- and two fonts draw
+  them all. The table is what both
+  the realizer (`family_of`, which `metrics` reads) and the enumerator
+  (`EnumFontFamiliesExW` in `state.rs`) answer from, so **the face a
+  program is given is always a face the system enumerates**; keeping
+  those two apart is what left a program laying text out in a face it
+  could not then find. A family answers an asked weight with the nearest
+  of its own faces' weights, the lighter where two are equally near
+  (`snap_weight`: Segoe UI, whose faces are 400 and 700, answers 350 with
+  400 and 600 with 700, the weights between being the Semilight and
+  Semibold families' own). A name no family has is substituted, as
+  Windows substitutes a name it has no font for: "Courier New" where the
+  request asks for fixed pitch (FIXED_PITCH, FF_MODERN, or the name of a
+  fixed-pitch family gala does not enumerate -- Courier, Terminal,
+  Fixedsys, Cascadia Mono, Cascadia Code), "Arial" otherwise, both
+  measured. Every substitution leaves a "reached" row naming both,
+  `gdi32.dll!font(<asked> -> <family>)`, which is what to read when a
+  program lays text out in the wrong face or cannot find the face it was
+  given (first seen only, by a hash of the name over 64 buckets: a
+  collision drops a row, never the answer). Windows has
+  families besides these which it does not enumerate for ANSI_CHARSET
+  either -- its raster Courier, Terminal, Fixedsys, MS Sans Serif, MS
+  Serif and System, whose faces are OEM -- and gala, whose faces are
+  Latin, has none of them.
+
+  Four of the 39 are **symbol families**: Symbol, Wingdings, Webdings and
+  Marlett, whose code points are pictures of their own rather than a
+  character set anyone else's font shares. Each answers a single upright
+  face (Marlett's at weight 500, the others' at 400), realizes
+  SYMBOL_CHARSET even where the LOGFONT left the character set open, and
+  carries `SYMBOL_SIGNATURE` -- no Unicode range bits at all and the
+  symbol bit alone in `fsCsb[0]`, which is how a program tells a symbol
+  face from one whose code points mean what everyone else's do (measured
+  the same for all four). They exist because **which character set a
+  program asked with is the whole meaning of the answer**: Word's
+  startup asks after Times New Roman, Arial and Symbol with
+  DEFAULT_CHARSET, and a table that could not express a symbol family
+  answered the third with nothing -- a name Word is given no font for.
+  Their *glyphs* are another question: gala ships Selawik and Noto Sans
+  Mono and no symbol font, so a symbol family enumerates and realizes
+  but draws Latin outlines. Enumerating a face and drawing it are two
+  steps here, and only the first is answered (ROADMAP **OF**).
+
+  The two fonts:
+  - Proportional families (Segoe UI, MS Shell Dlg, Arial, the default,
+    every family not marked fixed pitch) are Selawik (Segoe UI's metrics; four
     weights embedded in gdi32.dll), rasterized at the font's em by
     fontdue (`no_std` + `alloc` over `gala_heap`) and kept in a glyph
     cache (256 buckets of 16, its own spin lock; **lock order: taken
@@ -10526,16 +13522,18 @@ then riched20.dll).
     hyphen) has no width and draws nothing, as Segoe UI's zero-width
     glyphs on Windows (`gdi32_test`; ODT's setup.exe wraps its texts in
     U+202A/U+202C); any other missing glyph is drawn as `?`.
-  - Fixed-pitch faces (Courier New, Consolas, Lucida Console, other
-    known fixed faces, FIXED_PITCH, or FF_MODERN without a name) are
-    Noto Sans Mono's bitmaps (16/20/24/32 px, regular and bold) scaled
-    to the cell (4/3 of the em) with four samples per pixel, one advance.
+  - Fixed-pitch families (Courier New, Consolas, Lucida Console, Lucida
+    Sans Typewriter) are Noto Sans Mono's bitmaps (16/20/24/32 px,
+    regular and bold) scaled to the cell (4/3 of the em) with four
+    samples per pixel, one advance. Being bitmaps, they enumerate as
+    RASTER_FONTTYPE and have no file for GetFontData; a mono TrueType
+    would make them scalable faces like the rest (ROADMAP).
   - Both: italic slant, underline, strike-out; TextOut alignment
     (TA_RIGHT/CENTER, TA_BOTTOM/BASELINE) and OPAQUE backgrounds;
     ExtTextOutW (ETO_OPAQUE, ETO_CLIPPED, lpDx); GetTextMetricsW,
     GetTextExtentPoint32W, GetTextExtentExPointW (fit and partial
-    widths, with lpnFit only those of what fits, as documented) and
-    GetTextFaceW from the same metrics. GetTextCharsetInfo,
+    widths, with lpnFit only those of what fits, as documented) from the
+    same metrics (GetTextFaceW is below, with the family table it reads). GetTextCharsetInfo,
     GetTextCharset and GetTextMetricsW's tmCharSet report the character
     set the font is *realized* with, which is never DEFAULT_CHARSET: a
     LOGFONT asking for that only asks the font mapper to choose, and
@@ -10580,22 +13578,98 @@ then riched20.dll).
   SelectClipRgn/ExtSelectClipRgn, ExcludeClipRect, IntersectClipRect,
   GetClipBox, GetClipRgn; drawing and GetPixel respect it (GetPixel
   outside: CLR_INVALID); FillRgn, PaintRgn, GetRegionData/
-  ExtCreateRegion.
+  ExtCreateRegion. IntersectClipRect and ExcludeClipRect answer
+  COMPLEXREGION whatever the clip ends up being -- even the one rectangle
+  GetClipBox then calls SIMPLEREGION -- as Windows does, batching or no
+  (`gdi32_test`); only SelectClipRgn answers the true complexity.
 - **Palettes** (`palette.rs`) are kept, selected and queried but change
   nothing on the true-colour display (RealizePalette maps 0 entries,
   GetNearestColor is the colour). GdiFlush: nothing is batched.
 - **DC state and font queries** (`state.rs`): SaveDC/RestoreDC keep
   copies of the DC in a list of their own (spin-locked; **lock order:
   taken inside the object table's**), dropped with the DC; the DC brush
-  and pen colours (white and black at first); CreateFontA/IndirectA and
-  GetTextFaceA (CP_ACP); GetCharWidthW/GetCharWidth32W from the same
+  and pen colours (white and black at first); CreateFontA/IndirectA;
+  GetCharWidthW/GetCharWidth32W from the same
   advances as the text functions; GetFontData reads the selected Selawik
   file's tables by tag (table 0: the whole file; GDI_ERROR for the
-  bitmap fixed-pitch font, which has no file); EnumFontFamiliesExW knows
-  one family, Selawik (an empty name enumerates its Regular face, its
-  name each of its four faces; other names nothing); EnumFontsW is it
-  with DEFAULT_CHARSET (ENUMLOGFONTEXW and NEWTEXTMETRICEXW start with
-  what FONTENUMPROCW takes).
+  bitmap fixed-pitch families, which have no file).
+  GetTextFaceA and GetTextFaceW report the family the selected font
+  realized with. Both copy at most `n` units and always terminate what
+  they copied; what they answer is what they wrote, the terminator
+  counted by the wide form and not by the ANSI one ("Arial" answers 6 and
+  5), and with no buffer both answer the whole length, terminator
+  included; `n` <= 0 writes nothing and answers 0. Every family's name is
+  ASCII, which no ANSI code page changes.
+  EnumFontFamiliesExW walks `FAMILIES`: an empty name lists every family
+  once, at its lightest upright face (that is how a program finds the
+  font list); a name lists that family's upright faces by ascending
+  weight, then its italics, with `elfStyle` and `elfFullName` composed
+  from the weight's name and `elfScript` "Western"; a name no family has
+  gives no callback at all, as Windows gives none for a family it does
+  not have. Every enumeration leaves a "reached" row with the name it
+  asked for and the faces it was given as the detail
+  (`gdi32.dll!EnumFontFamiliesExW(<name> charset <n>)`, `(* charset
+  <n>)` for the whole table; the character set is in the row because
+  Windows answers a named family four faces for ANSI_CHARSET and
+  thirty-four for DEFAULT_CHARSET, one per character set the face
+  covers, and answers a symbol family nothing for ANSI_CHARSET and one
+  face for DEFAULT_CHARSET, so a count without it cannot be held
+  against Windows at all),
+  so a program's idea of the font list is readable and a name that was
+  answered with nothing is a row with detail 0, not a silence. The
+  character set chooses which families answer, as Windows' does:
+  ANSI_CHARSET the Latin ones, SYMBOL_CHARSET the symbol ones,
+  DEFAULT_CHARSET both. Any other enumerates nothing and leaves an
+  "unsupported" row (`gdi32.dll!EnumFontFamiliesExW(charset <n>)`):
+  Windows would list the faces covering that set and gala has none that
+  is one -- and Windows answers nothing either for a value no character
+  set is assigned (measured for 3, 4, 5, 100, 123, 200 and 250 alike,
+  which is the case `gdi32_test` pins). (A named Latin family asked with
+  DEFAULT_CHARSET repeats its faces once per character set it covers on
+  Windows -- Arial 34 times, against gala's 4 -- which one Latin family
+  cannot; a test that counts a Latin family's faces must ask with
+  ANSI_CHARSET. A symbol family's one face is the same count on both.) EnumFontsW is EnumFontFamiliesExW with DEFAULT_CHARSET
+  (ENUMLOGFONTEXW and NEWTEXTMETRICEXW start with what FONTENUMPROCW
+  takes).
+  GetOutlineTextMetricsW and GetOutlineTextMetricsA answer the metrics a
+  program needs beyond TEXTMETRIC: the design box, the typographic and
+  Macintosh ascents, the sub- and superscript boxes, the rules, the
+  PANOSE numbers and the four names. The whole answer is the 232-byte
+  struct (the same size in both forms) followed by the family, face,
+  style and full names, and the `otmp*Name` fields are **byte offsets
+  from the start of the struct**, not pointers, whatever their PSTR
+  declaration says -- which is what lets a program copy the answer about.
+  With no buffer the answer is that size; a buffer shorter than the
+  struct is filled as far as it goes and that much is the answer, its
+  `otmSize` still the whole; a buffer with room for the struct but not
+  for the names is refused outright and nothing is written; a buffer with
+  room to spare is cleared past the answer. All measured
+  (`gdi32_test`). Every field but two is a field of the realized file's
+  head, hhea, OS/2 or post table scaled to the em (`font::outline`) and
+  rounded to the nearest pixel, and the two are GDI's own fakes:
+  `otmsCapEmHeight` is half the em and `otmsXHeight` a quarter of it
+  whatever the face says (Arial's OS/2 carries a cap height of 1467 units
+  -- 11 pixels at an em of 16 -- and GDI answers 8). `otmfsSelection`
+  carries the realized style, with a slant gala synthesized in it the way
+  Windows reports one it simulated: bit 0 set, the regular bit giving way
+  to it, and nothing elsewhere -- an Impact italic, which has no italic
+  face, answers an italic angle of 0 and the upright slope. Where the
+  family enumerates italics of its own the face a program selected does
+  exist as far as every other call is concerned, so the slant is named in
+  the face and style names too ("Arial Bold Italic") and the angle is
+  gala's own quarter-height shear, -140 tenths of a degree with a slope
+  of 4 up to 1 along, not a design angle of a file gala does not have.
+  The bitmap fixed-pitch families answer the shape a raster face answers
+  on Windows (measured on MS Sans Serif and Small Fonts): the fields the
+  bitmaps have, an em square that is the strike's em in pixels rather
+  than a design grid, PANOSE's first four numbers, and no style or full
+  name at all. Every answer leaves a "reached" row with the family and
+  the size of the answer
+  (`gdi32.dll!GetOutlineTextMetricsW(<family>)`), so a program building a
+  font list is on the stream whether or not it then says anything itself
+  -- Word's print boot task (`IfrInitPrint`) reads these for the
+  emergency DC's font, and a refusal there was the whole of what it
+  reported.
 - **Older calls** (`older.rs`, Delphi's VCL): GetTextExtentPointW is
   GetTextExtentPoint32W, CreatePenIndirect CreatePen, UnrealizeObject
   TRUE for brushes and palettes (nothing realized to reset),
@@ -10609,10 +13683,19 @@ then riched20.dll).
   (BeginPath .. WidenPath, PolyBezierTo; drawing is direct), enhanced
   metafiles (NULL/FALSE/0), printing (no DC is a printer DC: SP_ERROR),
   OpenGL pixel formats (no ICD: 0/FALSE), GetICMProfileW,
-  GetOutlineTextMetricsW, EnumFontFamiliesExA, ExtEscape (0, the escape
+  EnumFontFamiliesExA, ExtEscape (0, the escape
   not implemented), GdiComment, and the kernel-mode display thunks
-  DXVK imports (19 `D3DKMT*` functions: STATUS_NOT_SUPPORTED, recorded;
-  DXVK calls them only for resources shared between devices).
+  DXVK imports (six `D3DKMT*` functions: STATUS_NOT_SUPPORTED,
+  recorded; DXVK calls them only for resources shared between devices,
+  and every one of the six is about an NT-handle share, handing a set
+  of objects to another process, or a device context over a caller's
+  own memory). A KMT share no
+  longer goes that way: `D3DKMTEscape` keeps the texture's description
+  and `D3DKMTQueryResourceInfo` and `D3DKMTOpenResource2` give it back,
+  so the legacy global-handle path ("Sharing a texture") is now what an
+  NT-handle share falls back to, and the description that carries the
+  texture's keyed mutex travels with a KMT one ("The adapter a LUID
+  names").
   `D3DKMTEnumAdapters2` and `D3DKMTQueryAdapterInfo` are not among them
   but answered (`d3dkmt.rs`) the way a Windows with no display adapter
   answers them: the enumeration succeeds and writes no adapters
@@ -10626,6 +13709,208 @@ then riched20.dll).
   hears that there are no adapters, and finds lavapipe in the registry
   after it -- `vk_test` expects the row that says it heard so beside
   the device it then used.
+- **The adapter a LUID names** (`d3dkmt.rs` in gdi32,
+  `vk_layer_gala` for the LUID itself). gala has no display adapter, and
+  the enumeration above still says so. It does have a rendering one --
+  lavapipe behind the Vulkan loader -- and a Direct3D runtime asks about
+  a shared surface through the adapter its Vulkan device's LUID names,
+  so with no adapter to open there is nowhere to ask. lavapipe reports no
+  LUID of its own ("the LUID is for Windows", says its source), so gala's
+  Vulkan layer supplies one, the four bytes `gala`, in whichever of
+  `VkPhysicalDeviceVulkan11Properties` and `VkPhysicalDeviceIDProperties`
+  the caller asked with; `D3DKMTOpenAdapterFromLuid` answers for those
+  eight bytes and refuses every other LUID with the
+  STATUS_INVALID_PARAMETER Windows gives a LUID that names no adapter;
+  and `D3DKMTCreateDevice` makes the device the per-resource calls take.
+  Both handles are gdi32's own bookkeeping: a handle is its kind in bits
+  24..30, a generation in bits 8..23 and its slot in bits 0..7, so a
+  handle of one kind is never read as another's, a handle of a slot since
+  reused is refused rather than answered for its new owner, and the top
+  two bits are always zero -- which is what separates a handle one
+  process was given from the global shared handle any process may name
+  (`nt::sharedgpu`, whose handles have them non-zero). Sixteen of each
+  per process; past that the table says so in the ledger rather than
+  handing out a handle it cannot recognise again.
+
+  That the adapter can be opened by its LUID while the enumeration lists
+  none is not what Windows looks like, and it is deliberate until it is
+  measured: the Vulkan loader walks that enumeration to find drivers, and
+  an adapter in the list with no driver registry key under it changes
+  which way the loader goes (ROADMAP GPU).
+
+  With the device in hand, the three calls that carry a shared texture's
+  description are answered too: `D3DKMTEscape` writes the block,
+  `D3DKMTQueryResourceInfo` says how long it is -- sizes only, the
+  caller's buffer untouched, as measured on Windows -- and
+  `D3DKMTOpenResource2` gives it back. That block is where a shared
+  texture's keyed mutex and sync object are named, which is the whole
+  reason this path matters: DXVK's own metadata beside it ("Sharing a
+  texture") carries no mutex, so a texture opened that way has none and
+  the two sides of a hand-over wait on different objects for ever. gala
+  keeps the bytes without reading them -- they are the caller's
+  description of its own texture, and the one thing gala would gain by
+  parsing them is a way to be wrong about a field it does not need --
+  and they live on the shared resource in the kernel
+  (`nt::sharedgpu`, IOCTL_SET_RUNTIME and IOCTL_GET_RUNTIME), because
+  that is the object both sides of the share can name. `D3DKMTEscape`
+  names its resource by the handle `D3DKMTOpenResource2` gave the
+  creator, so gdi32's resource handles carry the global handle they
+  stand for.
+
+  The mutex is not the whole of a hand-over, and the rest of it is
+  under the mutex rather than beside it: DXVK's `DxvkKeyedMutex` is a
+  D3DKMT mutex *and* a shared Vulkan timeline semaphore, the release
+  signalling the value the matching acquire waits for. lavapipe exports
+  no semaphore of any Windows handle type, so that timeline is an
+  object of gala's as well ("Sharing a texture"), and the handle a
+  runtime holds it by is a synchronization object:
+  `D3DKMTOpenSynchronizationObject` turns the global handle the Vulkan
+  layer handed out into a handle of the opening process -- the same
+  table as the adapter's, the device's and the resource's -- after
+  asking the kernel that the fence behind it is really there, and
+  leaves the shared handle it was given as it found it, because that is
+  the field the runtime reads the sync handle back out of when it
+  describes the texture. `D3DKMTDestroySynchronizationObject` gives the
+  process handle back and leaves the fence, which belongs to the
+  semaphore and goes when that does.
+
+- **Keyed mutexes** (`keyedmutex.rs` in gdi32, `nt::keyed_mutex` in the
+  kernel): the nine `D3DKMT*KeyedMutex*` calls, which are not among the
+  thunks above, because a keyed mutex needs no adapter and gala has the
+  object itself. A Direct3D runtime asks for one for every texture it
+  shares, and DXVK's d3d11 stopped on a refused create until gala had
+  the object (the `DxvkKeyedMutex: Failed to create mutex`
+  `office_word` named). It asks before it can know whether sharing
+  will work at all, because it answers a program's
+  shared-resource-tier question with Tier 1 whether or not the Vulkan
+  driver can share anything -- its own comment calls that a lie, owed
+  to Feature Level 11_1's minimum -- so with the create made the
+  sharing has to work. Over lavapipe, which has no
+  VK_KHR_external_memory_win32, what makes it work is gala's own Vulkan
+  layer ("Sharing a texture"); before that layer the texture was made
+  unshared and Office's compositor got E_INVALIDARG where its shared
+  handle belonged (ROADMAP OF, GPU). A keyed mutex is not a mutex a thread owns: it is held by the
+  *handle* that took it, and taken and given back *at a key*. A release
+  names the key the next acquire must ask for and a fence value that
+  travels to whoever acquires at it; an acquire for any other key waits.
+  That is how two devices pass one surface -- the producer releases at
+  the key the consumer acquires at, and the fence says which frame the
+  surface holds.
+  - **Handles**: a create hands out a handle for the calling process and
+    a global shared handle, and an open turns a shared handle into a
+    handle of the opening process. Both are a tagged counter, so a
+    shared handle offered where a process handle belongs is refused
+    instead of mistaken for one.
+    `D3DKMT_CREATEKEYEDMUTEX2_FLAG_NtSecuritySharing` succeeds and gives
+    a shared handle of 0, the handle no open accepts: what that flag
+    asks for is an NT handle, and gala has no object to hang one on yet.
+  - **Invariants**, every one measured on Windows first
+    (`user/keyedmutex_test`, 152 checks, which passes there): the initial
+    value is both the key the mutex starts at and the fence a first
+    acquire reads; acquiring on the handle that already holds it is
+    STATUS_INVALID_PARAMETER and not a wait, whatever key it asks for,
+    and so is releasing a mutex another handle holds; a fence may go
+    down as well as up, nothing ordering them; destroying the holding
+    handle abandons the object for good, and every later call on any
+    handle, acquire or release, answers STATUS_ABANDONED; destroying a
+    handle that holds nothing leaves the object alive for the rest; and
+    the v1 and v2 forms are one object, so a v1 release is seen by a v2
+    acquire.
+  - **The runtime's private data**: its size is fixed when the mutex is
+    created. An acquire reads it out and a release writes it, each with
+    a buffer of exactly that size; any other size, and any buffer
+    offered to a mutex created without data, is STATUS_INVALID_PARAMETER
+    *and the mutex does not change hands* -- the refusal comes before the
+    state does. gala's bound on it is 2048 bytes, where a runtime's own
+    is tens, and a create over the bound is refused with a ledger row
+    naming the bound rather than silently truncating.
+    `D3DKMTOpenKeyedMutex2`'s buffer is an in-parameter Windows leaves
+    untouched, so it is not marshalled at all.
+  - **Waiting**: each blocked caller waits on an event of its own, and a
+    release chooses the winner under the table's lock -- it writes the
+    fence into that waiter's entry and makes it the holder *before*
+    signalling, so a wait that ended in a timeout still takes a handover
+    that was granted to it and no release is lost between the two. A
+    release to a key nobody waits for leaves the mutex free at that key.
+  - **Ends**: a process that ends drops its handles and abandons what
+    they held, exactly as destroying them would. The state lives in a
+    table of the kernel's own rather than in an object a handle names,
+    so a kernel handover refuses while any keyed mutex is open instead
+    of carrying a mutex it cannot write down ("Kernel handover").
+  - **What a failure leaves behind**: a `display` event per operation
+    (OBSERVABILITY's `keyed mutex`), which is the whole account of who
+    holds a surface and at which key the other side waits; one ledger
+    "reached" row for the first mutex a process creates, with the size
+    of its private data, since a runtime that got its mutex is refused
+    nothing and would otherwise leave nothing at all; a ledger
+    "unsupported" row for a create whose private data is over the
+    bound; and, in the state dump, the mutex and key a thread stopped
+    in the service waits for.
+
+### mlang (Multi Language Support)
+
+What Office's shared code asks for on the way to laying text out: which
+code pages a code page or a font covers, and a font for a character the
+selected one does not cover (`mlang_test`; ROADMAP OF). `user/mlang`,
+built for x64 only -- there is no 32-bit mlang.dll yet, so a 32-bit
+program asking for the class leaves the absent-key row that says so.
+
+- **Registration**: CMultiLanguage ({275C23E2-3747-11D0-9FEA-00AA003F8646},
+  no ProgID) under `HKLM\SOFTWARE\Classes\CLSID` (the registry seed),
+  InprocServer32 `%SystemRoot%\System32\mlang.dll`, ThreadingModel Both;
+  ole32's CoCreateInstance loads it and calls DllGetClassObject. The
+  class object answers IUnknown and IClassFactory only (every other IID
+  is recorded); LockServer counts nothing, because the DLL never unloads
+  (DllCanUnloadNow is S_FALSE); CreateInstance with an outer unknown is
+  CLASS_E_NOAGGREGATION, which is Windows' own answer and is recorded as
+  unsupported, since an inner object that delegates is the half gala
+  does not have.
+- **Objects** (`com.rs`): one object per creation, each with its own
+  references. IUnknown and IMultiLanguage are the object itself;
+  IMultiLanguage2, IMultiLanguage3, IMLangCodePages, IMLangFontLink,
+  IMLangFontLink2 and IMLangLineBreakConsole each come back on a
+  tear-off -- a separate object, with its own references, holding one on
+  the object -- which is the shape Windows' own answers have. The
+  methods three of those interfaces share (the code-page and font-link
+  pairs) are one implementation behind all of them.
+- **Tables** (`tables.rs`): one row per code page, each with its
+  FONTSIGNATURE bit and its SCRIPT_ID where it has one.
+  CodePageToCodePages gives the bit of the code pages that have one (874,
+  932, 936, 949, 950, 1250-1258) and E_FAIL for every other, 1200, 1201,
+  65001 and 20127 among them. CodePagesToCodePage gives the caller's
+  default code page when the mask covers it, otherwise the page of the
+  lowest bit in the mask, otherwise the default -- so an empty mask with
+  no default is E_FAIL and an empty mask with one gives it back.
+  CodePageToScriptID gives the script of a code page (437 and the Latin
+  pages sidAsciiLatin, 932 sidKana, 936 sidHan, 949 sidHangul, 950
+  sidBopomofo, and Thai, Cyrillic, Greek, Hebrew and Arabic their own)
+  and for every other code page leaves the caller's byte untouched and
+  answers E_FAIL. Measured against Windows' mlang.dll, which is what
+  `mlang_test` keeps.
+- **Fonts** (`fonts.rs`): gdi32 is the only source of answers.
+  GetFontCodePages selects the font into the DC and reads fsCsb[0] out of
+  GetTextCharsetInfo ("gdi32"), so a face gala ships answers FS_LATIN1; a
+  handle that is not a font, a DC that is not one and a NULL argument
+  are each E_FAIL with the out zeroed, as Windows has them. MapFont
+  copies the DC's current font (GetObjectW into a LOGFONTW,
+  CreateFontIndirectW out of it), because gala ships one Latin family
+  and there is no other face to map to: a mask that face does not cover
+  is E_FAIL and a recorded gap naming the uncovered bits, which is what
+  a program needing a script gala has no font for will leave behind. The
+  handles MapFont hands out are remembered on the object, under a
+  `gala_lock` lock named `mlang.dll!mapped fonts`, and deleted by
+  ReleaseFont, by ResetFontMapping or when the object goes; the lock is
+  let go before gdi32 is called.
+- **What it does not answer**: the conversion and enumeration half --
+  ConvertString and its Unicode, stream and Ex forms, GetCodePageInfo
+  and the code-page and script enumerations, the RFC 1766 pairs, code
+  page detection and validation, the line-break console -- is E_NOTIMPL,
+  recorded with the interface and method that was asked for. Guessing
+  them is worse than refusing them: a conversion needs per-code-page
+  tables gala does not have, and a program told a conversion succeeded
+  would carry the wrong bytes on silently. Which of them a program
+  reaches is in the ledger (OBSERVABILITY), and that is what decides the
+  next chunk (ROADMAP OF).
 
 ### shell32, ole32, dbghelp and normaliz helpers
 
@@ -11256,9 +14541,21 @@ as winget runs them:
   GlobalGetAtomNameW/A, and the process's local one, AddAtomW/A,
   FindAtomW/A, DeleteAtom, GetAtomNameW/A, InitAtomTable: integer atoms
   and counted string atoms from 0xC000, names cut to the buffer with
-  their NUL; **limit**: the global table is per process too, where
+  their NUL. **Invariant: a table holds 16384 string atoms**, which is
+  not a number gala chose but every value an atom has left for them
+  (0x10000 - 0xC000) and what a real Windows holds; the slots are grown
+  on the process heap and each name kept at its own length, so a
+  program that adds a dozen atoms pays for a dozen, and a name is
+  matched through a hash of its folded characters, so filling the table
+  is not quadratic (InitAtomTable asks for that hash's size, which gala
+  grows of itself, and answers TRUE as documented). A freed slot is
+  where the next new name goes, and the order of the slots is not a
+  contract -- Windows' own stops being contiguous once InitAtomTable
+  has been called. A fixed 128 slots was a limit Word reached while it
+  started (221 adds refused in one 12 ms burst, ROADMAP OF).
+  **Limit**: the global table is per process too, where
   Windows keeps one per session, so other processes do not see its
-  atoms; `office_api_test`),
+  atoms; `atom_test`, `office_api_test`),
   IsWow64GuestMachineSupported and GetSystemWow64DirectoryW (x86 and
   SysWOW64, through WOW64: Inno's check); the LCTYPEs Delphi reads (LOCALE_SSHORTTIME,
   ITIMEMARKPOSN, ICALENDARTYPE, IOPTIONALCALENDAR, IFIRSTDAYOFWEEK,
@@ -11803,7 +15100,16 @@ the character both from 1, which is how XmlLite counts and, asked
 before the next event, where the node about to be read starts. After a
 start tag `empty_element` says whether the element was written empty,
 which XmlLite's reader reports as IsEmptyElement and hands out no end
-tag for. Every refusal carries what the reader was looking for
+tag for. White space outside the root element is an event of its own
+(`Event::Text`, XmlLite's Whitespace node) only where markup or the end
+of the document follows it; where anything else does -- text, or the
+NULs a buffer read to its capacity ends in -- the run is no node at all:
+it is consumed and that same call refuses, at the first character that
+is not white space, which is where XmlLite puts the error too (measured
+after the root element; before it, where a document opening in white
+space is a matter for the encoding its stream is sniffed for, the white
+space is handed over either way). Every refusal carries what the reader
+was looking for
 (`Reason`) beside its message, so a DLL answers in its own codes
 instead of reading gala's words: msxml6's three XML_E_ codes
 (`parse_into`) and XmlLite's 24 XmlError codes (`user/xmllite`'s
@@ -11895,9 +15201,14 @@ stations and desktops a program creates are refused until stage 3).
 ### Other DLLs
 
 - msi (`user/msi`, x64 and x86; `msi_test`, `wow64_msi_test`): Windows
-  Installer's queries as Windows answers them for products and
-  components it has not installed, which on gala is all of them (no
-  installer database, no installer service): MsiQueryProductStateW,
+  Installer's queries. gala has no installer database of its own and no
+  installer service, so nothing here installs anything and no product
+  is known. A component an installer registered before is another
+  matter: that registration lives in the registry, and gala reads it
+  back out of there ("Registered components" below), which is how Word
+  finds its own resource files. Everything else is answered as Windows
+  answers it for a product or component it has not installed:
+  MsiQueryProductStateW,
   MsiGetComponentPathW and MsiLocateComponentW INSTALLSTATE_UNKNOWN,
   MsiEnumProductsW none, MsiConfigureProductExW ERROR_UNKNOWN_PRODUCT,
   MsiProvideQualifiedComponentExW, MsiProvideQualifiedComponentW,
@@ -11950,6 +15261,51 @@ stations and desktops a program creates are refused until stage 3).
   reason an open can fail, ERROR_INSTALL_PACKAGE_INVALID for a file that
   is no package. The other installing functions stay absent until a run
   shows one imported.
+
+  **Registered components** (`user/msi/src/components.rs`): what an
+  installer registered is a key of its own under
+  `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Components`,
+  named for the component's squished GUID, holding a value per product
+  that registered it, named for the product's squished GUID, whose data
+  is the component's key path -- the file the component installed, or a
+  `02:\Software\...` registry key path. (Squished is MSI's packed form
+  of a GUID: each of the first three groups reversed, then each
+  remaining pair of digits swapped, the spelling's case kept. The
+  permutation is its own inverse, so one function packs and unpacks.)
+  msi.dll reads that key: MsiGetProductCodeW, MsiGetProductCodeA and
+  MsiEnumClientsW name the products that registered a component, one per
+  index, in the order the key lists them (which Windows does not lay
+  down); MsiGetComponentPathW, MsiGetComponentPathA and
+  MsiLocateComponentW answer where it is, INSTALLSTATE_LOCAL, with
+  INSTALLSTATE_MOREDATA and the length needed where the buffer is too
+  small and the length alone where there is none, as Windows does. A
+  product code comes back exactly as it is stored, case and all, and a
+  component or product code is looked up without regard to case, as
+  Windows looks it up. The `?` some registrations mark a path with is
+  stripped, Windows stripping it too; a registry key path comes back
+  verbatim. The reading is in the 64-bit view whatever the process:
+  WOW64 redirects that Installer key and a 32-bit process's redirected
+  view holds no registrations at all, and yet Windows' own 32-bit
+  msi.dll answers a 32-bit caller out of the machine's -- measured,
+  which is what `wow64_msi_test` holds to. The fixtures are a regseed
+  (`user/msi_test/components.regseed`), so the checks run against
+  gala's own registry and are skipped on Windows.
+
+  **Limits of that reading**, each named where it bites: only the
+  per-machine registrations are read, not the per-user
+  `HKCU\Software\Microsoft\Installer\Components`, and which of the
+  two wins where both carry a component is not measured. Whether the
+  registered file is still there is not asked, so a registration whose
+  file is gone answers INSTALLSTATE_LOCAL where Windows would answer
+  INSTALLSTATE_ABSENT -- the absent answer could not be measured
+  read-only, every one of the 27886 plain file registrations on the
+  machine measured naming a file that is there. A registration longer
+  than 512 characters is not handed back but recorded
+  (`msi.dll!MsiGetComponentPathW: a registration too long to read`,
+  kind unsupported, the length as detail), rather than answered as
+  nothing installed. The ANSI forms narrow a path's units to bytes,
+  anything outside ASCII `?`, where Windows converts by the process's
+  code page.
 
   A database on disk is another matter, since reading one asks nothing
   of an installer: `user/msi/src/db.rs` is the API over galapkg's MSI
@@ -12068,7 +15424,15 @@ stations and desktops a program creates are refused until stage 3).
   `Version`, `LicenseStatus` -- is SL_E_VALUE_NOT_FOUND, as is an
   unknown SKU, while a NULL handle, SKU, value name or required output
   is E_INVALIDARG before the SKU is looked up and the data type stays
-  optional). Invariants and limits: no product key is ever installed
+  optional). A handle no SLOpen gave -- never opened, or closed -- is
+  RPC_NT_SS_CONTEXT_MISMATCH from every call that takes one, never
+  E_INVALIDARG, which is a NULL handle or a NULL required argument; the
+  arguments are looked at first. Windows' handles are RPC context
+  handles, so that is what its sppc.dll answers (measured for each of
+  the seventeen calls gala exports that take one), and Office's
+  licensing reads the two apart, where gala answered E_INVALIDARG for
+  both until this was measured. Invariants and limits: no product key
+  is ever installed
   (SLInstallProofOfPurchase is SL_E_INVALID_PRODUCT_KEY: product keys
   are not decoded against a license's key configuration; the product-key
   queries, SLGetPKeyId and SLGetPKeyInformation among them,
@@ -12077,13 +15441,19 @@ stations and desktops a program creates are refused until stage 3).
   a NULL handle, algorithm, key string or output), so no right is
   granted
   (SLConsumeRight SL_E_RIGHT_NOT_GRANTED), every SKU is unlicensed in
-  SLGetLicensingStatusInformation (reason SL_E_PKEY_NOT_INSTALLED), no
+  SLGetLicensingStatusInformation (reason SL_E_PKEY_NOT_INSTALLED,
+  while a SKU the store does not hold is
+  SL_E_PRODUCT_SKU_NOT_INSTALLED -- 0xC004F015, measured; gala answered
+  0xC004F069, which the same header calls SL_E_MISMATCHED_PRODUCT_SKU,
+  an answer no caller here means -- and an application id is required,
+  as Windows requires one, so a NULL one is E_INVALIDARG before any
+  store is read), no
   policy can be read (SLGetPolicyInformation and
   SLGetPolicyInformationDWORD SL_E_RIGHT_NOT_GRANTED, which is what
   Windows answers for any value name on a handle that consumed no right
-  -- measured, with E_INVALIDARG for what is not a handle, a NULL
-  required output or a NULL value name, which both forms look at before
-  the right)
+  -- measured, with E_INVALIDARG for a NULL handle, a NULL required
+  output or a NULL value name, which both forms look at before the
+  right)
   and SLPersistApplicationPolicies has nothing to keep (S_OK), which
   leaves the fast policy path with nothing to load:
   SLLoadApplicationPolicies is SL_E_APPLICATION_POLICIES_MISSING and
@@ -12093,7 +15463,59 @@ stations and desktops a program creates are refused until stage 3).
   check in: a NULL context, value name or required output is
   E_INVALIDARG before the context is looked up, while
   SLGetApplicationPolicy's data type stays optional;
-  SLPersistRTSPayloadOverride, undocumented, is E_NOTIMPL. XrML
+  SLPersistRTSPayloadOverride, undocumented, is E_NOTIMPL. Nothing is
+  activated offline, there being no product key to derive an
+  installation id from: SLGenerateOfflineInstallationId answers
+  SL_E_VALUE_NOT_FOUND for a SKU the store does not hold and
+  SL_E_PKEY_NOT_INSTALLED for one it holds,
+  SLDepositOfflineConfirmationId SL_E_PRODUCT_SKU_NOT_INSTALLED and
+  SL_E_PKEY_NOT_INSTALLED -- the two differ on the unknown SKU,
+  measured, and the deposit answers the SKU before it looks at the
+  identifier strings at all, empty ones included -- and no output is
+  ever written. Neither reads those strings, so no SL_E_CIDIID_* code
+  is used: gala will not claim it checked their digits. The Ex forms,
+  which take an SL_ACTIVATION_INFO_HEADER, take it only as a NULL
+  pointer: any header, the default one included, is E_INVALIDARG, which
+  is what Windows answers while no key is installed. What Windows
+  answers for a SKU its store does hold is not measured, which would
+  mean generating an installation id from this machine's product key.
+  Word's licensing asks for the first of the four by name once the
+  plugin pair answers. No plugin can be registered, there being no
+  service to register one with:
+  SLRegisterPlugin and SLUnregisterPlugin, which no public header
+  declares and Office's licensing reaches through a delay load, answer
+  SL_E_LUA_ACCESSDENIED once their pointers and handle are good -- what
+  Windows answers a caller that is not elevated, which Office is not --
+  with E_INVALIDARG for a NULL handle or a NULL pointer, the pointers
+  looked at first (measured by calling the exports: nothing past the
+  third argument of the one or the second of the other changes an
+  answer, and what the plugin pointer points at is never looked into). The name missing was what
+  stopped Word: a delay load that resolves to nothing is
+  ERROR_PROC_NOT_FOUND, the 0x8007007F
+  Office.Licensing.FullValidation reported before Word's "(6)" box. The
+  authentication data that licensing deposits once the plugin pair
+  answers is taken and dropped: SLSetAuthenticationData, which no
+  public header declares either, takes a handle, a count and a buffer,
+  and the order it looks at them in is measured by calling Windows'
+  own export as the standard user Office runs as -- a NULL handle is
+  E_INVALIDARG first of all, a count above 1024 is
+  ERROR_BUFFER_OVERFLOW before either the buffer or the handle (2048
+  bytes through a handle that was never opened is the overflow, not
+  the context mismatch that handle earns with a count of 32), a count
+  that is not zero with a NULL buffer is E_INVALIDARG before the
+  handle, a handle that is not one past those two is
+  RPC_NT_SS_CONTEXT_MISMATCH, and a count of zero is S_OK with the
+  buffer never read, which a reserved page proves: zero answers S_OK
+  where 32 faults in the caller, so sppc reads the blob in the
+  caller's context without a probe. 1024 bytes are read and 1025 are
+  not. Windows reads a blob of that size and its service refuses
+  filler with ERROR_INVALID_DATA; gala has no such service and takes
+  it, because there is no SLGetAuthenticationData and no other call
+  reads the data back (measured: the name does not resolve), so a blob
+  gala accepts and keeps nothing of leaves no state a caller can
+  observe to be wrong, where a refusal would be gala inventing a
+  verdict on bytes it never looked at. That one case is the only
+  answer the two do not share, and `sppc_test` leaves it to either. XrML
   signatures are not verified, where Windows refuses a license that is
   not signed (`sppc_test` runs its round trip only where its unsigned
   license is taken). A license file's id is a hash of its bytes (what
@@ -12120,7 +15542,7 @@ stations and desktops a program creates are refused until stage 3).
   name in
   `user/slc/exports.txt`, which build.rs turns into
   `/EXPORT:<name>=sppc.<name>` for the 31, so a license, SKU or policy
-  asked of slc is answered from the store sppc keeps; the 18 of them
+  asked of slc is answered from the store sppc keeps; the 11 of them
   sppc does not implement resolve to nothing, as an absent export does,
   and start working when sppc has the function. Of the 9:
   SLGetWindowsInformation and SLGetWindowsInformationDWORD answer
@@ -12323,7 +15745,14 @@ stations and desktops a program creates are refused until stage 3).
   session 0 ERROR_NO_TOKEN; other sessions' users are not recorded yet,
   so ERROR_NO_TOKEN too, recorded); `office_api_test`'s `service.rs`), `imm32.dll` (no IMEs and no input contexts: ImmGetContext is
   NULL, and every call on a context fails as on an invalid one, FALSE
-  with ERROR_INVALID_HANDLE, nothing set for NULL). powrprof: platform role and active
+  with ERROR_INVALID_HANDLE, nothing set for NULL. The handles are
+  still answered for: ImmGetContext and ImmAssociateContext (which
+  MSO's UI delay-loads) look at the window before the context, so a
+  NULL window is a silent nothing, a handle that is no window is
+  ERROR_INVALID_WINDOW_HANDLE, and only then is a handle that is no
+  context ERROR_INVALID_HANDLE. Associating nothing with a window that
+  holds nothing changes nothing, so the last error stands, which is
+  how Windows says a call did something). powrprof: platform role and active
   scheme. uxtheme: DrawThemeBackgroundEx as ordinal 47.
 - ntdll: RtlGetDeviceFamilyInfoEnum (10.0.26100.<UBR>, the desktop
   family, an unknown form).
@@ -12567,6 +15996,33 @@ over a surface of one, the path Word takes instead).
   segment. FillContainsPoint, StrokeContainsPoint, ComputeArea and
   ComputeLength work on the flattened figures, ComputeArea on the filled
   ones alone while ComputeLength measures the hollow ones too.
+- **A geometry group is a geometry over other geometries**
+  (ID2D1GeometryGroup): it holds a reference to each source and, measured
+  or drawn, lays all their figures into one path under its own fill mode,
+  so two squares one inside the other leave a hole under alternate and a
+  solid square under winding. A group may hold groups, so the sources are
+  walked through a worklist and not by recursion -- the graph cannot have
+  a cycle, since a group's sources all existed before it did -- and a
+  source path geometry whose sink is still open brings the figures built
+  so far, where that path geometry's own queries would answer
+  D2DERR_WRONG_STATE. A fill mode past winding is E_INVALIDARG and a
+  source another factory made is D2DERR_WRONG_FACTORY, neither leaving an
+  object; GetSourceGeometries fills the slots asked for, each source with
+  a reference added, and zeroes the slots past the sources (all measured,
+  `d2d1_test`).
+- **ComputeArea is the area a fill would cover**, so the fill mode governs
+  it and summing the figures' own areas is not it: concentric figures
+  wound the same way leave a hole under alternate but not under winding,
+  wound against each other leave one under either, and a figure that
+  crosses itself counts each lobe once (measured). It is computed exactly:
+  the plane is cut into slabs at every vertex and at every crossing of two
+  edges, which leaves a slab's edges in one left-to-right order throughout
+  it, and in each slab the winding number is carried across them while
+  every gap the rule calls inside is added as a trapezoid. That costs the
+  edges squared, and their cube when they all cross each other, which is
+  affordable because ComputeArea is a measurement a program asks for and
+  not a step of drawing (`raster` fills by scanline). ComputeLength is the
+  figures' perimeters whatever the fill mode.
 - **The two bounds are two queries** (all measured, `d2d1_test`):
   GetBounds is the fill's, so a hollow figure is not in it (a fill does
   not draw one) and a path of nothing but hollow figures has no bounds
@@ -12597,13 +16053,34 @@ over a surface of one, the path Word takes instead).
   antialias mode at per-primitive the frame fails D2DERR_WRONG_STATE, and
   a mesh of another factory fails it D2DERR_WRONG_FACTORY (all measured,
   `d2d1_test`).
-- **Limits** (each recorded in the ledger, `d2d1.dll!...`): text
-  (DrawText, DrawTextLayout, DrawGlyphRun: DirectWrite has no text
-  layout yet), layers (PushLayer is counted, its mask not applied),
+- **Text** (`text.rs`): where a text layout becomes pixels, which is
+  the only place it ever does -- DirectWrite measures and breaks the
+  text and draws none of it ("DirectWrite"). DrawTextLayout hands the
+  layout an IDWriteTextRenderer of this file's and fills what it is
+  told: a glyph run is the face's outlines for the run's glyphs
+  (IDWriteFontFace::GetGlyphRunOutline into a sink that builds a path),
+  moved to the run's baseline origin and filled with the call's brush
+  through the target's transform, clip and antialias mode, which is
+  FillGeometry's own path and nothing more; an underline or a
+  strikethrough is a filled rectangle under the same brush. DrawText is
+  that over a layout made for the call, from the DirectWrite factory
+  this file asks `dwrite.dll` for the first time one is needed --
+  loaded then and not before, so a program that draws no text never
+  loads it -- the measuring mode picking the plain layout or a
+  GDI-compatible one at the target's own pixels per DIP. DrawGlyphRun,
+  on a render target or on a device context, fills one run on its own.
+  Glyphs go through the same rasterizer every other shape does, so they
+  are antialiased on the 4 x 4 grid rather than hinted or filtered for
+  subpixels, and Direct2D's text antialias mode and rendering
+  parameters are kept and do not change what is drawn. What is recorded
+  rather than done: a drawing effect (the call's brush is used
+  instead), an inline object, a sideways run, and the draw options
+  (a layout is clipped by the target's clip and nothing else).
+- **Limits** (each recorded in the ledger, `d2d1.dll!...`): layers
+  (PushLayer is counted, its mask not applied),
   opacity masks and FillGeometry's opacity brush, compatible render
-  targets, shared bitmaps,
-  geometry groups and transformed geometries,
-  Simplify, Tessellate, Widen, Outline, CombineWithGeometry, dashes
+  targets, shared bitmaps, transformed geometries, Simplify, Tessellate,
+  Widen, Outline, CombineWithGeometry, dashes
   (drawn solid), D2D1_GAMMA_1_0 (interpolated as 2.2), the GDI interop
   interface, bitmaps from WIC formats other than 32bppPBGRA and
   32bppBGR (D2DERR_UNSUPPORTED_PIXEL_FORMAT), and, on a device context,
@@ -12642,9 +16119,14 @@ expected answers are those of `user/d3d10_1_test` run on Windows.
 - **The device** (`device.rs`): one object answering ID3D10Device and
   ID3D10Device1 alike, so its vtable is the longer one (a hundred and
   one slots), holding the Direct3D 11 device and its immediate context.
-  CreateTexture2D, CopyResource, Flush, GetFeatureLevel,
+  CreateTexture2D, CopyResource, ClearState, Flush, GetFeatureLevel,
   GetCreationFlags, GetDeviceRemovedReason, CheckFormatSupport,
   CheckMultisampleQualityLevels and the private data are its own.
+  ClearState is the immediate context's ClearState: none of the pipeline
+  state it resets (the topology, the viewports, the views, the blend
+  state, the shaders) is visible to a program that draws through
+  Direct2D and the method answers nothing, so what shows is that the
+  next frame still reaches the target.
   CheckMultisampleQualityLevels answers what Direct3D 11 answers and
   leaves a ledger row when that is no quality level for a sample count
   Direct3D allows: the count is an answer a program acts on and the
@@ -12664,7 +16146,7 @@ expected answers are those of `user/d3d10_1_test` run on Windows.
   frame drawn in software reaches the texture through the same
   UpdateSubresource as a device context's target bitmap, and on Windows
   the two interfaces are two faces of one object as well.
-- **Everything else is recorded**: ID3D10Device1's other eighty-seven
+- **Everything else is recorded**: ID3D10Device1's other eighty-six
   methods -- the pipeline (shaders, input layouts, buffers, draws), the
   views, the states, the queries, the other resources -- answer
   E_NOTIMPL under their own name (`d3d10_1.dll!ID3D10Device1::...`), so
@@ -12692,12 +16174,90 @@ expected answers are those of `user/d3d10_1_test` run on Windows.
 font manager comes up on its system collection. gala's collection has
 one family, Selawik, in four faces read from
 `C:\Windows\Fonts\selawk*.ttf` (ttf-parser); Segoe UI, Arial, Times New
-Roman, ... are found as Selawik, as in gdi32. Every object reachable from
+Roman, ... are found as Selawik, as in gdi32. The files come from
+`system_modules` (the release tree above), so every full image has them
+and a scenario that is not one ships them itself (`EXTRA_MODULES`).
+They are files and not bytes in the DLL, where gdi32 embeds its four
+copies, because DirectWrite hands a program the font's file and its
+path to open itself (`IDWriteFontFile::GetReferenceKey`,
+`GetFilePathW`, the local file loader), which an embedded copy would
+make a lie. **An image without them leaves DirectWrite with no font at
+all**, and a program that lays its text out with it stops: Word's
+"something went wrong ... (47)" was this, 3 ms after it asked for the
+system collection. Every object reachable from
 it is static (AddRef/Release count nothing): factory, collection, family
 (also the font list), fonts, faces (metrics, glyph indices and design
 metrics, font tables in place), files with the local file loader (paths)
-and streams, localized strings (en-us). Each factory method not built
-yet records its own name (`dwrite.dll!IDWriteFactory::<method>`).
+and streams, localized strings (en-us). Each method not built yet
+records its own name, interface and all
+(`dwrite.dll!IDWriteFactory3::GetSystemFontSet`), and a call about an
+interface gala has not got names the interface and its whole IID
+(`dwrite.dll!IDWriteFactory::QueryInterface(IDWriteFactory2
+{GUID}): refused`) from the
+89 interfaces of the public SDK headers (`dwrite.h`, `dwrite_1.h`,
+`dwrite_2.h`, `dwrite_3.h`; `IDWriteFont2/3` is one entry because the
+headers give both the same IID), an IID alone naming an interface only
+to a reader who already has the list to match it against.
+
+The factory's later revisions (IDWriteFactory1 through 7, each only
+adding methods to the one before) are on Windows the same object, which
+answers every one of their IIDs through QueryInterface and through
+DWriteCreateFactory -- measured, not assumed. gala answers a revision
+when the methods that revision adds exist, and refuses it until then
+(E_NOINTERFACE, the whole IID recorded), the one place DirectWrite
+diverges on purpose: a program asks for the revision it would like and
+takes a fallback when it is refused, while a method answering E_NOTIMPL
+is an answer it did not plan for. Chromium is the measurement -- it asks
+for IDWriteFactory2, and with that answered its first call of it
+(GetSystemFontFallback) ends the browser on a CHECK, where the refusal
+costs it only its font fallback. The vtable is IDWriteFactory7's whole
+length all the same: a program that takes the factory for a later
+revision on the Windows version alone, rather than asking, lands on a
+slot that records the method's name where a word past the end of the
+table would be called as a function, and that is where a revision's
+methods go when one is implemented. Its GDI interop object (`GetGdiInterop`, one per factory on
+Windows, so one static object here), which bridges a font and a
+LOGFONT, answers IDWriteGdiInterop and IDWriteGdiInterop1 as itself; of
+its methods the two LOGFONT conversions are built (`logfont.rs`, below)
+and the rest record their own names, so the run of a program that wants
+one of those names it. Test: `dwrite_test` step 11, which
+takes either answer for a revision -- Windows' object or gala's refusal
+-- because that program runs on Windows too (`user/windows/ci-passing.txt`);
+the refusal itself is pinned by the `dwrite_test` scenario, which expects
+the ledger row with the IID in it.
+
+A font file a program references by its path
+(CreateFontFileReference, which a Word startup makes 484 of -- one per
+font its own install put in `C:\Windows\Fonts`, which a process of an
+Office package sees through its VFS view) is any file the machine has,
+as on Windows: the call opens the path and does nothing else with it,
+and what is in the file decides the rest. Every answer measured
+(`dwrite_test` step 12): a path that is not there is
+DWRITE_E_FILENOTFOUND -- the font's own file name in a directory that
+has not got it included, because the name decides nothing -- a path
+that cannot be opened is DWRITE_E_FILEACCESS (a directory), a null path
+E_INVALIDARG, and every file that opens is a reference. Analyze reads
+the first 12 bytes: sfnt 1.0 or `true` is
+DWRITE_FONT_FILE_TYPE_TRUETYPE with one TrueType face, `ttcf` is
+DWRITE_FONT_FILE_TYPE_OPENTYPE_COLLECTION with its header's face count,
+a file too short for the table directory it declares holds no font, and
+a file with no font in it is S_OK all the same with
+isSupportedFontFile FALSE, the unknown file and face types and no faces
+(a file with nothing in it is HRESULT_FROM_WIN32(ERROR_FILE_INVALID)) --
+the row carries the tag the file begins with, so a run says what kind
+of file a program handed DirectWrite instead. CreateFontFace gives that
+file's face, read with ttf-parser as gala's own fonts are, for the
+file's own face type and for CFF and UNKNOWN as Windows takes them; the
+other sfnt face type is DWRITE_E_FILEFORMAT, TYPE1, VECTOR, BITMAP and
+anything past the enumeration are E_INVALIDARG, RAW_CFF is
+DWRITE_E_UNSUPPORTEDOPERATION, and a face index past the faces the file
+holds is E_INVALIDARG. Such a file keeps a slot of its own, one heap
+block per path holding its three objects (the file, its face and its
+stream) and never freed, with its contents read when a face wants
+glyphs; 1024 slots, past which a reference is E_OUTOFMEMORY with a row
+of its own. The paths themselves are not in the ledger -- 484 rows of
+one name each would crowd out every other gap of a run -- but the call
+opens each path, so `events=file` names them.
 
 Custom font files and collections (the renderer's font proxy: its
 collection loader enumerates the browser's handles to the system's font
@@ -12734,6 +16294,196 @@ ID2D1SimplifiedGeometrySink in DIPs, y downward (winding, quadratics as
 cubic Béziers); the sink's owner closes it. Test: `dwrite_test` steps 8
 and 9.
 
+Text analysis (`analyze.rs`, IDWriteTextAnalyzer), the step Word's
+start-up stops without: one static analyzer (a text analyzer holds no
+state of its own) answering IDWriteTextAnalyzer, ...1 and ...2 as
+itself. The four Analyze* methods read the string through the caller's
+IDWriteTextAnalysisSource and report runs to its sink, as Windows does:
+AnalyzeScript itemizes into script runs (Latin 49, Arabic 3, Han 33,
+shapes DEFAULT), AnalyzeBidi into level runs, AnalyzeLineBreakpoints
+into a byte per character (the condition before it and the one after,
+whitespace flagged on the space itself), and AnalyzeNumberSubstitution
+succeeds without calling the sink at all, which is what Windows
+answers. GetGlyphs maps each character to the face's own glyph with an
+identity cluster map, GetGlyphPlacements scales each glyph's design
+advance by the em size and leaves every offset zero. A NULL source or
+sink is E_INVALIDARG; a zero-length range is S_OK with no runs. A
+refusal is not the option here that it is for a factory revision: a
+program refused a revision takes a fallback, while one refused its
+analyzer has none -- Word's boot ends 13 ms after the refusal with
+"something went wrong" (error 47) -- so what is not measured yet is
+answered as well as it can be and says so to the ledger. Two parts are
+that: AnalyzeBidi reports level 0 throughout, so an RTL run is itemized
+as if it ran left to right (resolving the levels is the bidi
+algorithm), and a hard line break is reported as a break that may
+happen rather than one that must. GetGdiCompatibleGlyphPlacements is
+refused, its numbers not being the ones measured. Test: `dwrite_test`
+step 12.
+
+Text formats (`format.rs`, IDWriteTextFormat), what a program lays a
+piece of text out with and the busiest call of Word's start-up: 279 of
+them in the tenth of a second before its window
+(`IDWriteFactory::CreateTextFormat`). A format is the font the text is
+asked for -- the family's name, the weight, the style, the stretch, the
+em size and the locale -- and the paragraph's own values beside it: the
+text and paragraph alignment, the word wrapping, the reading and flow
+direction, the incremental tab stop, the line spacing and the trimming.
+It keeps whatever it is given, a family nothing has by that name
+included, because finding a face for a name is the layout's work and not
+the format's; a program reads back what it set, so every value has its
+getter and the two strings answer their length and then their characters
+(E_NOT_SUFFICIENT_BUFFER for a buffer with no room for the terminator,
+measured). The refusals are measured too: a weight outside 1..999, a
+style, a direction or a trimming granularity past its last value, an em
+size that is zero, negative or NaN, a locale not shaped like a BCP-47
+tag (hyphen-separated runs of one to eight characters, the contents
+unchecked and an empty name taken), and a NULL family or locale are each
+E_INVALIDARG, while an out pointer is not validated at all -- real
+DirectWrite faults on a bad one (0xC0000005), so gala does too rather
+than answer where Windows would not. Unlike the static objects above, a
+format is counted, and it holds its trimming sign, its collection and
+its font fallback while it lives. Its vtable is IDWriteTextFormat3's
+whole length for the reason the factory's is IDWriteFactory7's, and the
+first of those three revisions is answered: IDWriteTextFormat1 adds the
+vertical glyph orientation, whether the last line of a paragraph wraps,
+the optical alignment and the font fallback, which Word's start-up asks
+a dwrite object for 145 times, and a format answers that IID with
+itself. The four behave as the format's own values do -- what was set
+is read back, a value past the end of an enumeration is E_INVALIDARG
+with the old one left behind, and the BOOL takes any value at all and
+keeps it as TRUE or FALSE -- and the fallback is an object held with a
+reference of the format's own and handed back with one of the caller's,
+what kind of object it is never looked at and NULL letting go of the
+one held (measured: the system's fallback comes from IDWriteFactory2,
+and that revision is refused, so nothing here could read one). The
+seven methods the two revisions after it add record their own names in
+their own slots, where a program that takes the format for a later
+revision on the Windows version alone would otherwise call a word past
+the end of the table.
+Beside them, typography (a list of a font's OpenType features, each a
+tag and a parameter) and number substitution (the method and its
+locale, kept for the layout that will read it). Test: `dwrite_test`
+step 13.
+
+Text layouts (`layout.rs`, IDWriteTextLayout), a string, a format and a
+box, measured: the busiest object of Word's start-up, which asks the
+factory for a GDI-compatible one 414 times and for the plain
+`CreateTextLayout` never. A layout is two things at once. It is a text
+format, carrying a format's own prefix and answering its 25 slots from
+`format.rs` itself over a copy of the values it was made with, so what
+the format is told afterwards does not reach the layout (and so a
+layout asked for IDWriteTextFormat answers with itself, where Windows
+hands back an object of its own -- measured). The one text-format
+interface a layout cannot answer with itself is IDWriteTextFormat1,
+whose eight methods sit in the vtable where the layout's own methods
+begin: it answers that one with a view of itself, a field of the layout
+carrying a vtable of its own and no count of its own, so that every ask
+gives the same pointer and a reference to the view is a reference to
+the layout. The view is a view and not a copy -- what is set through it
+is read back on the layout, the revision's four values and the
+format's 25 alike, and a set that changes how the text falls throws the
+measurement away as a set on the layout would (all measured, and
+Windows hands back a separate object for this one as it does for the
+format). And it is a measurement:
+the lines the text broke into, the clusters those lines are made of,
+the box the text fills inside the layout's own, and the places in it a
+point or a position names.
+
+What a layout adds to a format is ranges: every value a format holds
+for the whole text a layout holds over a range of it -- the family,
+weight, style, stretch, em size and locale, the underline and the
+strikethrough, the collection, the drawing effect, an inline object and
+the typography -- and reports with the run it found it in, what no
+range covers being the format's own value over a run that reaches
+UINT32_MAX. Twelve sorted lists of non-overlapping spans, a set
+splitting the spans it lands in the middle of.
+
+Measuring: each character becomes a cluster (a surrogate pair one
+cluster, a default-ignorable character none of its own, a tab advancing
+the pen to the next incremental stop), the clusters break into lines
+greedily at the last place a break may happen before the box's width
+runs out, a word too wide for the box alone on a line of its own, and
+the line's height and baseline come from the face's Windows ascent,
+descent and line gap. The box the text fills, the three hit tests and
+the narrowest box the text fits in without breaking a word
+(`DetermineMinWidth`) are read off that, and the whole of it is cached
+and thrown away by every setter it was computed from -- this file's and
+the eight of the format's that change how text is laid out. What
+"GDI-compatible" means is a number and not a manner: the height, the
+baseline and the width are GDI's own `tmHeight`, `tmAscent` and
+`GetTextExtentPoint32W` for the same face at the same pixel size, so
+this file reproduces gdi32's integer arithmetic (the em in whole
+pixels, every advance rounded on that grid) rather than scaling the
+design metrics, and the pixels per DIP are a scale on the grid and
+nothing more: an em of `e` at `p` pixels per DIP measures what GDI
+measures at `e * p` pixels, reported divided by `p` again. The plain
+layout is the unrounded one, the design metrics scaled. Beside it the
+ellipsis trimming sign a trimmed line would end with
+(`CreateEllipsisTrimmingSign`), an inline object whose width is the
+face's own ellipsis, or three periods where it has none. The vtable is
+IDWriteTextLayout4's whole length for the reason the format's is
+IDWriteTextFormat3's.
+
+Drawing is `Draw`, and a layout does none of it: it hands the caller's
+IDWriteTextRenderer the glyph runs the text broke into, line by line
+and left to right, and Direct2D is where they become pixels. A run ends
+where the face, the em size or the drawing effect changes, and holds
+one glyph per cluster -- the face's own for the character, the
+missing-glyph box where it has none, as the advance was measured -- at
+the advances the clusters were measured at, with no offsets, no
+sideways and bidirectional level 0. A run's baseline origin is the
+point Draw was given moved down by the line's baseline and along by
+what the runs before it advance the pen, snapped to a whole pixel
+unless the renderer says it snaps to none; the renderer is asked that,
+for its transform and for its pixels per DIP, once per Draw and before
+anything is drawn. A line break is a run of its own with no glyphs in
+it, on the line it ends and at the pen it left. After a line's runs
+come its underlines and its strikethroughs, one call per stretch of the
+line that carries one, off the face's own `post` metrics. The measuring
+mode is GDI_CLASSIC for a GDI-compatible layout and NATURAL for the
+plain one, and a renderer that is not there is E_INVALIDARG (all
+measured, `dwrite_test` steps 70 and 71). What Draw does not hand over
+is the glyph run description -- the characters behind the glyphs, which
+a renderer that maps a hit back to the text needs and one that draws
+does not -- and it is recorded.
+
+Not there yet, each recorded as it is reached: an inline object, whose
+`Draw` is refused; the alignments and the directions other than the defaults; trimming
+(the options are kept and the sign is built, but no line is cut); line
+spacing methods other than DEFAULT; bidirectional text; shaping, a
+cluster being a character; the family name of a range choosing a face,
+which the weight does instead (`font::nearest`, which snaps to one of
+Selawik's four faces by a nearest rule of its own where gdi32's
+`snap_weight` has its own); and the methods of the later revisions.
+Two more divergences are recorded where they are read: the overhang is
+the text's box and not the glyphs' ink, and the metrics' bidi depth is
+always 1. Unmeasured choices, kept until a program reads them: a text
+ending in a newline has an empty last line, and tab stops are measured
+from the paragraph's start rather than from the line's. Test:
+`dwrite_test` step 15, eighteen checks of the numbers real DirectWrite
+answers; the last of them lays the same string out through gdi32's own
+device context and requires the two to agree, which is the guard
+against this file and gdi32 drifting apart -- they carry the same
+default-ignorable table and the same rounding, in two copies.
+
+GDI logical fonts (`logfont.rs`): IDWriteGdiInterop's
+ConvertFontToLOGFONT and ConvertFontFaceToLOGFONT, which a program calls
+when it holds a DirectWrite font and has to name it to the GDI half of
+Windows -- to measure with a device context, to put it in a font dialog,
+or to draw with gdi32 after laying the text out with DirectWrite. The
+LOGFONT is of a font and not of a size (measured): the height, the
+width, the escapement and the orientation are all zero, because the em
+size belongs to the text format and not to the font, and what the
+conversion fills in is the weight, the italic flag, DEFAULT_CHARSET,
+OUT_OUTLINE_PRECIS and the family's name as the face name -- the name
+GDI looks a font up by, so gala writes Selawik where Windows writes
+Arial, each the name its own collection answered with. Every font of
+gala's is of the system collection, so the system flag is always set; a
+font of another collection is a ledger row and E_INVALIDARG, and a
+refusal clears the whole structure first as Windows' does, so nothing of
+a font a program was not given can be read back out of it. Test:
+`dwrite_test` step 14.
+
 ### Diagnosis
 
 Without disassembly (CLEAN_ROOM): Chromium's logs go to the serial log
@@ -12747,9 +16497,26 @@ snapshot's own PDBs (WORKFLOW "Chromium (BR)").
 - Direct2D: software only (a device context's frame is drawn on the
   CPU and written into the program's DXGI surface), no text, layers,
   compatible targets, effects or command lists ("Direct2D" lists them).
-- DirectWrite: custom collections and files hold only the system's
-  fonts (gala's font objects are static); glyph run analysis without
-  rotation, skew or sideways runs; no text layout, IDWriteFactory1+.
+- DirectWrite: a custom collection holds only the system's fonts (a
+  file referenced by path is a font of its own and no family of one);
+  of a file referenced by path, only its first face (a second face of a
+  collection is DWRITE_E_UNSUPPORTEDOPERATION with a row) and no CFF
+  font (`OTTO` holds no font gala reads yet, which its row's tag says),
+  and a bold or oblique simulation is taken and not applied, so such a
+  face draws in its own weight and says so; glyph run analysis without
+  rotation, skew or sideways runs. Text layouts measure but do not
+  draw; they lay text out in the default alignments and directions
+  only, do not cut a line to its trimming, keep one cluster per
+  character and itemize no bidi, a range's family name does not pick a
+  face (its weight does) and the overhang is the text's box. Text
+  analysis itemizes every bidi run at level 0 and reports a hard line
+  break as one that may happen rather than one that must, and the
+  GDI-compatible glyph placements are refused. The later factory
+  revisions are refused (none of their methods is implemented);
+  IDWriteTextFormat1 is answered, while the methods the revisions after
+  it add (IDWriteTextFormat2 and 3, IDWriteTextLayout1 through 4) are
+  not implemented, and of the GDI interop object's own methods
+  only the two LOGFONT conversions are ("DirectWrite").
 - Mitigation policies are kept, not enforced; no sandbox (stage 3).
 - One Windows Runtime class (PackageManager, with no packages); no
   shell namespace objects, no COM proxies (see their sections).
@@ -13215,9 +16982,17 @@ under their own names: `testdll32.dll`).
   which 64-bit programs pass too): the kernel resolves key paths,
   including opens relative to a handle, where a user-mode rewrite of
   names would not see the full path ("Registry", "The 32-bit view").
-- **Answers**: IsWow64GuestMachineSupported: x86 only; IsWow64Process
+- **Answers**: which guests the machine runs is one table in kernel32
+  (`machine_attributes`, keyed by KUSER_SHARED_DATA's native machine):
+  IsWow64GuestMachineSupported: x86 only, on x64 and on ARM64 (x64 code
+  on ARM64 is emulated in its own process, no WOW64 guest);
+  GetMachineTypeAttributes (MACHINE_ATTRIBUTES): the native machine
+  UserEnabled | KernelEnabled, x86 UserEnabled | Wow64Container, x64 on
+  ARM64 UserEnabled, any other 0 (`win32_misc_test`'s `wow64`, its x64
+  build also as `arm_x64_win32_misc_test`); IsWow64Process
   and IsWow64Process2 (I386 for a WOW64 process, UNKNOWN for a native
-  one, AMD64 native) from ProcessWow64Information;
+  or an x64-on-ARM64 one, the native machine KUSER's: AMD64, or ARM64
+  on the aarch64 kernel) from ProcessWow64Information;
   GetSystemWow64Directory(W/A): `<Windows>\SysWOW64`; the 32-bit
   environment ("A 32-bit process"). The 32-bit kernel32's:
   GetSystemInfo reports PROCESSOR_ARCHITECTURE_INTEL (PROCESSOR_INTEL_PENTIUM)
@@ -13606,7 +17381,9 @@ same program as SYSTEM).
 
 `kernel/src/nt/clipboard.rs` (the state; host tests there),
 `kernel/src/nt/clipboard_calls.rs` (gala's services),
-`user/user32/src/clipboard.rs`. Test program: `user/clipboard_test`
+`user/user32/src/clipboard.rs`; the OLE clipboard over it is
+`user/ole32/src/clipboard.rs` ("COM: ole32 and oleaut32"). Test program:
+`user/clipboard_test`
 (scenario `clipboard_test`, `events=ipc`: a parent and its child copy
 to each other). ROADMAP LD step 3.
 
@@ -13743,7 +17520,10 @@ alone in `winstate/tests.rs`.
   alone at DEFAULT_SIZE, shown by none for good ("Server and desktop
   workloads").
 - **`presenter=test|none`**: the console session's desktop is shown by
-  a Test frame of DEFAULT_SIZE or by nothing, with or without a screen;
+  a Test frame of DEFAULT_SIZE (or `presenter_size=WxH`'s, sides 1 to
+  MAX_SIDE: the desktop and its screen metrics are that size, as a
+  monitor's would be; the browser's page asks for its window's) or by
+  nothing, with or without a screen;
   the PS/2 keyboard and mouse still go to it (`platform::local_input`).
   So a BIOS boot (no framebuffer) gets screen checks: gui_test_headless
   runs gui_test's twelve steps on the frame.
@@ -13837,7 +17617,12 @@ alone in `winstate/tests.rs`.
   session whether its desktop is live and what shows it (a bare one:
   `never shown: <why>`). A failed headless screen check leaves its frames as
   `test-<scenario>.screen<n>.png` and quotes the monitor's reply to
-  `memsave`.
+  `memsave`. A window's own pixels are not the presenter's to give: the
+  state dump copies each top-level window's client area where the host
+  can read it and xtask writes it as `test-<scenario>.window<n>.png`,
+  which is how a run with no presenter at all -- a server boot, gala-um
+  -- still says what its windows looked like (`nt::winshot`,
+  OBSERVABILITY "Window pictures", scenario `winshot_test`).
 - **Limits**: no remote presenter (B3b, RDP); no console switch without a
   screen (`presenter=test|none` keep session 1 on the console); no
   WM_WTSSESSION_CHANGE notifications (WTSRegisterSessionNotification)
@@ -16266,8 +20051,10 @@ runs, Windows and Linux together. Code: `kernel/src/nt/tasks.rs` (the
 query; host tests there), `user/taskmgr` (gala's `taskmgr.exe`: the
 library is the model, host-tested with `cargo test -p taskmgr`;
 `main.rs` the window), `nt::desktop` (Ctrl+Shift+Esc, the taskbar's
-context menu, the start menu's tile). Test: `taskmgr_test`, scenario
-`taskmgr` (screen check `TASKMGR_SCREEN`).
+context menu, the start menu's tile), `kernel/src/sched/stats.rs` (the
+scheduling statistics). Tests: `taskmgr_test`, scenario `taskmgr`
+(screen check `TASKMGR_SCREEN`); `taskstats_test`, scenario `taskstats`
+(`TASKSTATS_SCREEN`) for the statistics and Copy.
 
 ### The data (step 1)
 
@@ -16493,6 +20280,106 @@ context menu, the start menu's tile). Test: `taskmgr_test`, scenario
   there; End task waits for a distribution's end on the window's
   thread (up to `lx::distro`'s 10 s).
 
+### Statistics and Copy (step 5)
+
+Code: `kernel/src/sched/stats.rs` (the primitive and the wait classes,
+host tests there), `kernel/src/sched/mod.rs` (where they are counted),
+`kernel/src/nt/tasks.rs` (GalaTasks op 4 and its layout), `user/taskmgr`
+(`Stats`, `StatRow`, `copy_text`; the Statistics view in `main.rs`),
+`user/gala` (`gala stats`, `--copy`). Test: `taskstats_test`, scenario
+`taskstats` (screen check `TASKSTATS_SCREEN`).
+
+- **What is counted, and where.** Three spans per thread, each in its
+  own histogram, from the places the scheduler already passes through:
+  **latency** (`make_ready` to `took_cpu`: runnable until a processor
+  took it), **slice** (`switch_away` when another thread is picked: how
+  long it ran), and **blocked** (`began_wait` to `became_ready`: how
+  long it waited). Beside them a count of context switches and, per
+  wait class, the nanoseconds blocked in it. The counters live in
+  `sched::stats::Counters` on `Thread`, under the scheduler's lock
+  where the fields they are made of already are, and nothing in them
+  allocates or divides: an `add` is a bucket index and two increments.
+- **The histogram** (`sched::stats::Hist`) is 47 fixed buckets of
+  nanoseconds: bucket 0 everything under a microsecond, bucket 1 the
+  microsecond itself, then two buckets an octave (`2 * e + half`) up to
+  2^23 us (8.4 s), and one bucket for everything above. A bucket is
+  therefore at most a quarter above the values in it from a microsecond
+  up, which is the resolution the view's percentiles have. A percentile
+  reads the **top** of the bucket its rank falls in, so a reading never
+  understates a span -- a p99 of "2 ms" means at most 2 ms, never "it
+  was 2 ms on average". The scheme is the one OpenTelemetry's
+  exponential histograms use (ROADMAP OT), so the export is a
+  relabelling and not another counter.
+- **Cumulative, differenced by the reader.** The kernel keeps totals
+  and never windows them: op 4 hands over each thread's counts as they
+  stand, and the reader subtracts an older sample. A window of 1, 10 or
+  60 s therefore costs the kernel nothing, needs no decay logic and no
+  epoch, and any reader may choose its own window; the cost is the
+  payload (800 bytes a thread) and 576 bytes resident per thread.
+- **Where a thread waits** (`sched::stats::WaitClass`: None, Event,
+  Timer, Pipe, Socket, Disk, Lock, Input, Process, Other) is gala's own
+  account of itself, not an ABI. Windows' own answer is no use for it:
+  SYSTEM_THREAD_INFORMATION's WaitReason reads `UserRequest` (6) for a
+  thread blocked on an event and for one in a sleep alike, and keeps
+  the last wait's value while the thread runs (measured on a Windows 11
+  machine, build 26200). gala's class comes from the object the wait
+  names where the waiter knows it -- `nt::wait` maps the waited-on
+  `ObjectBody`, so a pipe handle is Pipe and a socket Socket -- and
+  otherwise from the module the wait was prepared in, which
+  `WaitClass::of_site` reads off the `#[track_caller]` wait site. The
+  site's own class wins over a class the waiter named, so a class left
+  by a wait that then did not block cannot be read as a later wait's.
+  Beside the class the view shows the site itself, `file:line` from
+  `src/` on (`tasks::site_tail`), which names the code without naming
+  anybody's build directory.
+- **The record** (op 4, the table in `nt/tasks.rs`): a header with the
+  layout's version, the record size, the processors, the monotonic time
+  the sample was taken at, and the bucket and class counts, so a
+  reader built against another kernel refuses the answer instead of
+  misreading it; then a record per thread with its scheduler id, its
+  process and thread ids (0 for a thread of the kernel's own), CPU
+  nanoseconds, how long it has been waiting now, switches, wait class,
+  wait line, flags (Linux, idle), three texts (name, state, wait file),
+  the three histograms and the per-class blocked nanoseconds. The
+  gatherer counts the threads under the scheduler's lock, reserves
+  outside it, fills under it without allocating, and resolves pids and
+  personality afterwards; threads made in between are counted and
+  logged (`left out N made while listing`) rather than silently
+  dropped.
+- **The view** (Statistics, the fourth navigation entry) is the rows
+  the window gives: CPU share, switches a second, p50/p95/p99 of
+  latency and blocked time, the slice's p50, the wait class, how long
+  the thread has been waiting now, and the wait site -- a waiting
+  thread's last three cells in the wait colour, so a stuck list reads
+  at a glance. Any column sorts it and the search box filters it by
+  what it shows. A processor's idle thread is listed, because where the
+  machine's time went is part of the answer, but always last: a
+  "busiest threads" list an idle processor heads would answer the wrong
+  question. Under the list, the window's blocked time by wait class
+  with each class's share as a bar and how many of the threads shown
+  are waiting in it now -- the half that makes a hang legible, since a
+  program that stops with its time in Pipe and three threads waiting
+  there is a different fault from one whose time is in Lock.
+- **The windows tumble.** `taskmgr::Stats` keeps one reference sample
+  per window and replaces it once it is older than the window, so the
+  span a window actually covers runs from the window's length down to
+  one refresh. The view and the Copy text both say the span they are
+  over ("over 9.4 s"), so a number is never read against a window it
+  did not cover. Sliding windows would need a sample per second per
+  thread; ROADMAP TM keeps them for later.
+- **Copy** (the button left of End task, or Ctrl+C) puts what the view
+  shows on the clipboard as CF_UNICODETEXT: the view's name, the gala
+  build, the uptime the sample was taken at, the window, the sort, the
+  filter, how many rows, then the rows as a Markdown table whose header
+  carries each column's unit (a span carries its own in the cell), and
+  in Statistics the waits as a second table. With a selection it is
+  that row alone, and the text says so. A pipe in a cell becomes `/`,
+  so a command line cannot break the table. The time is the monotonic
+  uptime and not a wall clock: two views are told apart by it without
+  any of the machine's own time leaving with the text. `gala ps --copy`
+  and `gala stats --copy` print the same text, which is how a view
+  reaches an agent on a machine with no screen.
+
 ## The file explorer
 
 ROADMAP EX: an Explorer over every file system gala holds, as Windows'
@@ -16500,7 +20387,9 @@ File Explorer, with the WSL distributions beside the drives. Code:
 `kernel/src/nt/wslfs.rs` (`\\wsl.localhost`: "The WSL facade"),
 `user/shellns` (the namespace's model, host-tested with `cargo test -p
 shellns`), `user/shell32/src/namespace.rs` (IShellFolder, IShellItem and
-the item ID list functions), `user/explorer` (gala's `explorer.exe`: the
+the item ID list functions) with `props.rs` (property stores),
+`ctxmenu.rs` (context menus and data objects) and `recycle.rs` (the
+Recycle Bin's store), `user/explorer` (gala's `explorer.exe`: the
 library is the view's model, `cargo test -p explorer`; `main.rs` the
 window), `nt::desktop` (Win+E, the start menu's tile). Test:
 `explorer_test`, scenario `explorer` (screen check `EXPLORER_SCREEN`).
@@ -16509,13 +20398,21 @@ window), `nt::desktop` (Win+E, the start menu's tile). Test:
 
 - **The tree**: the desktop (the empty list) holds This PC
   (`::{20D04FE0-3AEA-1069-A2D8-08002B30309D}`, the drives
-  GetLogicalDrives names, each "<label> (C:)" or "Local Disk (C:)") and
+  GetLogicalDrives names, each "<label> (C:)" or "Local Disk (C:)"), the
+  Recycle Bin (`::{645FF040-5081-101B-9F08-00AA002F954E}`) and
   Linux (`::{B2B4A4D1-2754-4140-A2EB-9A76D9D7CDC6}`, WSL's folder: listed
   when a distribution is registered), which holds each distribution
   registered for the user (HKCU\...\Lxss, State 1) by name; below a
   drive or a distribution, its files. gala's UI says "Linux"; the
   parsing names keep WSL's (`\\wsl.localhost\<distro>\...`; `\\wsl$` is
   parsed too).
+- **The user's own Desktop**: after those roots the desktop lists the
+  files of the user's Desktop directory (CSIDL_DESKTOPDIRECTORY), each
+  one SHITEMID below the empty list (a file-system item with no root
+  above it: `shellns::fs_path` resolves it against that directory), and
+  ParseDisplayName of a bare name on the desktop folder gives that
+  item. The same file also parses through This PC, from its path, as it
+  does on Windows, where one file is reachable both ways.
 - **Item ID lists** are gala's own (Windows' formats are not
   documented): one SHITEMID per level, `cb`, `b"gala"`, a kind (a root's
   CLSID, a drive letter, a file-system item's attributes and name, a
@@ -16559,7 +20456,34 @@ window), `nt::desktop` (Win+E, the start menu's tile). Test:
   SHGetFolderLocation and SHGetSpecialFolderLocation (CSIDL_DESKTOP the
   empty list, CSIDL_DRIVES This PC; a profile folder gala's profile
   lacks still has its list, as SHGetFolderPathW gives its path),
-  SHGetPathFromIDListW.
+  SHGetPathFromIDListW and SHGetPathFromIDListEx (the same path into a
+  buffer the caller measures, which Word's recent documents delay-load:
+  the path and TRUE with the last error set to 0; the flags make no
+  difference to a file-system path, so none is read; a buffer one
+  character short is FALSE and still holds the path cut to `cch - 1`
+  characters, and a `cch` of 1 is FALSE and the empty string; a `cch` of
+  0 writes nothing and leaves the last error alone, which with a NULL
+  list is the one way to tell "no room" from "no path", a list that has
+  none being FALSE with the empty string and the last error 0).
+- **Properties** (SHGetPropertyStoreFromParsingName, which Word
+  delay-loads as it starts up and dies 0xc06d007f without): a read-only
+  IPropertyStore over the readings a parsing name already resolves to --
+  System.ItemNameDisplay, System.FileName, System.ItemFolderPathDisplay,
+  System.ItemType (the extension with its dot, "Directory" for a
+  folder), System.ItemTypeText (`fileinfo`'s `type_name`, the text
+  SHGetFileInfoW's SHGFI_TYPENAME gives), System.Size (a file's only),
+  System.FileAttributes and the three times, of which System.DateModified
+  is FindFirstFileW's ftLastWriteTime to the tick, so a program that
+  compares it with its own find data sees one number. GetCount and GetAt
+  walk them (E_FAIL past the last); a property the item has not got is
+  S_OK with VT_EMPTY, and a row in the ledger unless Windows has none
+  either (System.ParsingPath, System.Title); SetValue and Commit are
+  STG_E_ACCESSDENIED. The flags that ask for a store which is not the
+  item's own are answered as Windows answers them where there is nothing
+  to give: GPS_HANDLERPROPERTIESONLY and GPS_READWRITE want a property
+  handler's store, which is the file format's business (E_FAIL for a
+  file, E_NOINTERFACE for a folder), and GPS_EXTRINSICPROPERTIESONLY the
+  shell's extrinsic one (E_FAIL).
 - **Opening a file** (ShellExecuteW/ExW, `shellops.rs`): a document runs
   its association's command (AssocQueryStringW's ASSOCSTR_COMMAND for
   the verb, "open" by default, from the user's classes then HKCR; `%1`
@@ -16569,13 +20493,87 @@ window), `nt::desktop` (Win+E, the start menu's tile). Test:
   When the command's program is `wsl.exe` and the document is in a
   distribution (`\\wsl.localhost\<d>\...`), `%1` is its Linux path: an
   association can run a Linux program on a Linux file.
-- **Limits** (each ledgered where met): BindToStorage,
-  CreateViewObject and GetUIObjectOf (context menus, data objects,
-  icons, IShellView), handlers other than the folder and its items
-  (`shell32.dll!IShellItem::BindToHandler`), IShellItem2 and property
-  stores, the Recycle Bin, network locations and libraries; the desktop
-  does not list the files of the user's Desktop directory;
-  SHBrowseForFolderW and IFileDialog do not use it yet (step 2's rest).
+- **The Recycle Bin** (`recycle.rs`): a namespace folder over the
+  store Windows uses, `C:\$Recycle.Bin\<the user's SID>` (the SID from
+  the process token, ConvertSidToStringSidW), a deleted item in two
+  files there, `$R<6 chars><ext>` (the item itself, moved) and
+  `$I<the same 6 chars><ext>` (its record). Only the directory and the
+  name conventions are Windows': the record's bytes are gala's own
+  format (NT's is not documented) - a version, the size, the FILETIME
+  of the delete, the name's length in UTF-16 units including its NUL,
+  then the path it came from. SHFileOperationW's FO_DELETE with
+  FOF_ALLOWUNDO puts an item away (the record written first, so a
+  failed move leaves nothing behind), without it the item is deleted;
+  the bin lists every drive's store, pairing each record with its `$R`
+  file and passing over a record whose file is gone. A deleted item's
+  display name is the path it came from, its editing name and
+  System.ItemNameDisplay the base name, its parsing name and
+  FILESYSPATH the `$R` file; it can be moved or deleted, not copied or
+  renamed (SFGAO). Restoring and emptying are step 1's rest.
+- **Property stores** (`props.rs`): an item's own properties, two ways
+  in to the same store - IShellItem2 (GetPropertyStore, GetProperty and
+  the typed getters GetString, GetUInt32, GetUInt64, GetFileTime,
+  GetInt32, GetBool) and SHGetPropertyStoreFromParsingName /
+  SHGetPropertyStoreFromIDList / BindToHandler(BHID_PropertyStore).
+  IPropertyStore answers GetCount, GetAt and GetValue over a copy taken
+  when the store is made; it is read-only (SetValue and Commit are
+  STG_E_ACCESSDENIED, as Windows answers for a file system item's
+  store), and a key it has no value for is S_OK with VT_EMPTY. The keys
+  are the shell's own measured set: System.ItemNameDisplay, ItemName,
+  ItemType and ItemTypeText (`fileinfo.rs` names the kind), FileName,
+  FileExtension, FileAttributes, Size, DateModified/Created/Accessed,
+  ItemDate, IsFolder, ParsingName and ParsingPath,
+  ItemFolderNameDisplay and ItemFolderPathDisplay, ItemPathDisplay,
+  System.Recycle.DeletedFrom and DateDeleted for a deleted item.
+  GetString writes a number out in decimal and GetUInt32 of a string is
+  TYPE_E_TYPEMISMATCH, a value the item has not is
+  HRESULT_FROM_WIN32(ERROR_NOT_FOUND) - each measured. Strings are
+  VT_LPWSTR (Windows' BHID_PropertyStore store answers some as VT_BSTR;
+  the text is the same). GetAt past the last place is E_FAIL, not
+  E_INVALIDARG. A drive has no System.ItemType (it has no extension and
+  is no folder of a file system) and no System.ItemFolderPathDisplay,
+  its folder being This PC, which has no path of its own: that property
+  is the parent's own path where the parent has one, not the item's with
+  its last part cut off. The flags of
+  SHGetPropertyStoreFromParsingName are measured too, and three of them
+  ask for a store that is not the item's own:
+  GPS_HANDLERPROPERTIESONLY and GPS_READWRITE want a property handler's
+  (E_NOINTERFACE for a folder, E_FAIL for a file, as Windows answers
+  where no handler is registered) and GPS_EXTRINSICPROPERTIESONLY the
+  shell's extrinsic one (E_FAIL for both); a flag outside GPS_MASK_VALID
+  is E_INVALIDARG, and every other flag of that mask gives the same
+  read-only store GPS_DEFAULT does. GPS_TEMPORARY and
+  GPS_VOLATILEPROPERTIESONLY ask for an empty store of their own, one
+  writable and one not, which gala has not got: each is E_NOTIMPL and
+  the row `shell32.dll!SHGetPropertyStoreFromParsingName(store of its
+  own)`, and the call's own flags are recorded as it is reached, so a
+  program that stops after it leaves behind what it asked for
+  (`shell32_test`, measured on the pinned build).
+- **Context menus and data objects** (`ctxmenu.rs`):
+  IShellFolder::GetUIObjectOf and BindToHandler's BHID_SFUIObject and
+  BHID_DataObject hand out an IContextMenu or an IDataObject over the
+  children named. The menu holds the shell's own verbs - open, cut,
+  copy, delete, rename, properties for a file-system item, open and
+  properties for a virtual folder, delete and properties for a deleted
+  one - with open the default item (SetMenuDefaultItem);
+  QueryContextMenu returns how many it added, InvokeCommand takes a
+  verb or an offset (open runs ShellExecuteW, copy and cut fill the
+  clipboard as explorer.exe does, delete puts the item in the Recycle
+  Bin) and GetCommandString answers GCS_VERBA/W and GCS_HELPTEXTA/W.
+  The data object offers CF_HDROP (a DROPFILES of the paths) and
+  CFSTR_SHELLIDLIST (a CIDA: the parent's list and each child's), so a
+  program that pastes or receives a drop from gala's shell sees the same
+  two formats Windows' does; QueryGetData of another format is S_FALSE
+  (measured), GetData of one DV_E_FORMATETC.
+- **Limits** (each ledgered where met): BindToStorage and
+  CreateViewObject (no IShellView: gala's explorer.exe draws its own
+  view), icons through GetUIObjectOf (IExtractIconW) and IDropTarget,
+  handlers of BindToHandler other than those above
+  (`shell32.dll!IShellItem::BindToHandler`),
+  IPropertyDescriptionList, restoring an item from the Recycle Bin or
+  emptying it, a deleted folder's children, network locations and
+  libraries; SHBrowseForFolderW and IFileDialog do not use the
+  namespace yet (step 2's rest).
 
 ### The program (step 2)
 
@@ -16606,8 +20604,9 @@ window), `nt::desktop` (Win+E, the start menu's tile). Test:
 - **Operations** (step 3's start): Copy (Ctrl+C: the file as CF_HDROP on
   the clipboard), Cut (Ctrl+X: as Copy, and the paste of exactly those
   files moves them, FO_MOVE), Paste (Ctrl+V: SHFileOperationW's FO_COPY
-  into the folder), Rename (F2: the name typed, Enter; MoveFileW), Delete (SHFileOperationW's FO_DELETE: for good, as gala has
-  no Recycle Bin), New folder (Ctrl+Shift+N: "New folder", "New folder
+  into the folder), Rename (F2: the name typed, Enter; MoveFileW), Delete
+  (SHFileOperationW's FO_DELETE with FOF_ALLOWUNDO: into the Recycle
+  Bin; Shift+Delete for good), New folder (Ctrl+Shift+N: "New folder", "New folder
   (2)", ...), Open in Terminal (cmd.exe in a Windows folder; `wsl -d
   <distro> -- cd <dir> && exec /bin/sh -l` in a Linux one, in a new
   console), Properties (name, type, location, size, time; for a Linux
@@ -16942,7 +20941,9 @@ GPU or a screen (`presenter=test`).
   The class it asked for is in the ledger (`cfgmgr32_test`). Presenting
   (VK_KHR_win32_surface) is lavapipe's software swapchain: GetDC of the
   window kept for the swapchain's life, StretchBlt from a DIB section
-  per present, which user32 shows as a kept DC's drawing (above).
+  per present, which user32 shows as a kept DC's drawing (above). The
+  loader reads a second key beside that one, `ImplicitLayers`, which is
+  where gala's own Vulkan layer is registered ("Sharing a texture").
 - **The loader needs a DXGI factory.** Before it reads the Drivers key
   it calls System32's `dxgi.dll` CreateDXGIFactory1 to check vendor
   drivers against the adapters (it calls through a NULL pointer when
@@ -17028,6 +21029,245 @@ GPU or a screen (`presenter=test`).
   `VK_FORMAT_B8G8R8A8_UNORM` itself, gets its colours right through the
   same window path. Read back inside D3D11 the frame is correct, which
   is what the test asserts of the stack it drives.
+- **Sharing a texture** (`user/vk_layer_gala`, the kernel's
+  `nt::sharedgpu`). A program that composes -- Office's AirSpace, and
+  anything that draws on one Direct3D device and presents on another --
+  creates its textures as **shared** and hands the other device a
+  handle. DXVK turns that into Vulkan's
+  `VK_KHR_external_memory_win32`, which no redistributable software ICD
+  on Windows has: lavapipe's external memory is file descriptors,
+  dma-bufs, host pointers and Android buffers, SwiftShader's is the
+  same shape, and WARP is not redistributable (each read from its own
+  source; ROADMAP G2). Success is not support, either -- asked for the
+  win32 handle type's image format properties lavapipe answers
+  VK_SUCCESS with `externalMemoryFeatures` 0 -- so without the layer
+  below DXVK's own gate (`DxvkImage::canShareImage`) makes the texture
+  unshared, and the compositor gets E_INVALIDARG where its shared
+  handle belonged. gala answers it in two pieces, neither of them a
+  change to a third party's binary:
+  - **The layer.** `vk_layer_gala.dll` (System32) is a Khronos
+    *implicit* layer: its manifest is registered under
+    `HKLM\SOFTWARE\Khronos\Vulkan\ImplicitLayers`
+    (`vk_layer_gala.regseed`) the way `lavapipe.regseed` registers the
+    ICD, and the loader enables it without the program asking for it
+    and reports its `device_extensions` in the union
+    `vkEnumerateDeviceExtensionProperties` answers, which is how the
+    extension reaches DXVK at all (Vulkan-Loader's
+    `LoaderApplicationInterface.md`, `LoaderLayerInterface.md`). It
+    answers the image-format and buffer queries for the win32 handle
+    types itself -- EXPORTABLE and IMPORTABLE, which is what a driver
+    with the extension reports (measured on Windows: `features 0x6`,
+    `compatibleHandleTypes 0x4` for the KMT type) -- and rewrites two
+    calls on the way down: `vkCreateDevice` (the extension the program
+    enabled comes out of the list, because the driver would refuse the
+    device; lavapipe's `VK_EXT_external_memory_host` goes in, because
+    the program does not know to ask for it) and `vkAllocateMemory`
+    (an allocation that exports or imports a win32 handle becomes a
+    gala **section**, mapped once and given to lavapipe as a host
+    pointer, rebuilding the whole pNext chain around it). lavapipe
+    takes a host pointer for any image it can make, because it has one
+    memory type and reports that type for a host allocation, with page
+    alignment (`lvp_device.c`). The layer is `no_std` with fixed
+    tables, holds no lock across a call into the driver, and is gala's
+    own DLL, not a third party's beside a program.
+  - **The meeting place.** `\Device\SharedGpuResource`, which a
+    program opens as `\\.\SharedGpuResource` (`nt::sharedgpu`,
+    SECURITY "A shared GPU resource"). The layer registers the section
+    there and gets back a 32-bit global handle -- what Windows calls a
+    D3DKMT global handle, and shaped like one: measured on a Windows
+    machine, the handle a shared Direct3D 11 texture is given is 32-bit
+    with its top two bits never both zero (the same request answered
+    with a `0x4...` value and then a `0x8...` one), which is how a
+    runtime tells a global handle from an NT handle, and DXVK refuses a
+    handle with neither bit set before it asks the device anything. So
+    gala's is one instance bit over a counter in the low 30 bits: never
+    0, never a sign-extended NT handle, never reused in a boot -- and
+    that number is what `vkGetMemoryWin32HandleKHR`
+    gives DXVK and what the importing device names the memory by.
+    DXVK's own three requests on the same device (open a resource by
+    its global handle, write the texture's shape through it, read it
+    back) are what its `OpenSharedResourceGeneric` needs, and it has
+    no other path on Windows for an NT-handle share. A resource also
+    carries a second block of bytes, the private runtime data a
+    Direct3D runtime describes a shared texture with, which gdi32 keeps
+    and gives back through two more requests of gala's own ("The adapter
+    a LUID names"); the two blocks are separate because they are
+    separate contracts, and only the second one names the texture's
+    keyed mutex. The plumbing to the device -- one open handle, one
+    request on it -- is `user/gala_sharedgpu`, shared by the two DLLs of
+    gala's own that speak to it; the ledger rows stay in each DLL, since
+    there is no name the shared crate could use that would say which of
+    them was refused.
+  - **The shared timeline.** A keyed mutex handed to another device is
+    two objects and not one: the mutex, and a Vulkan timeline semaphore
+    both sides hold, where a release signals the value the matching
+    acquire waits for. lavapipe reports no Windows handle type for a
+    semaphore of any kind (its
+    `GetPhysicalDeviceExternalSemaphoreProperties` answers only for a
+    binary semaphore over a sync fd), so the layer answers that
+    question itself -- for a timeline over OPAQUE_WIN32_KMT and for
+    nothing else, since an NT-handle share would have to hand out a
+    real NT handle and a binary semaphore is not what a Direct3D
+    hand-over uses -- and the timeline it then makes is a **fence** at
+    the meeting place: a value, with the waiters below it, under a
+    global handle of the shape above, out of the same counter as a
+    shared resource's so that no handle can mean both. The layer makes
+    one for a semaphore asked to be exportable that way and takes the
+    export structure out of the chain that goes down, which the driver
+    would refuse; hands the global handle out of
+    `vkGetSemaphoreWin32HandleKHR`; opens the fence a handle names on
+    import and lets go of the one it made a moment before, because a
+    program asks for an exportable semaphore and then imports into it;
+    and answers `vkGetSemaphoreCounterValue`, `vkSignalSemaphore` and
+    `vkWaitSemaphores` out of the kernel rather than out of a copy of
+    its own, which the other process would make a guess. It brings the
+    driver's own semaphore up to the shared value on each of those,
+    because a submit waits on the driver's and only the kernel knows
+    what the other process did; a timeline only rises, so that
+    catch-up is a no-op once it is there. The wait is the one request
+    of the device that blocks, and it blocks in the kernel, on
+    Vulkan's nanoseconds turned into an NT timeout (or for ever).
+  - **The one thing the layer checks.** A descriptor of an image can
+    only be built out of a usage bit the image was created with:
+    `SAMPLED_IMAGE` and `COMBINED_IMAGE_SAMPLER` need
+    `VK_IMAGE_USAGE_SAMPLED_BIT`, `STORAGE_IMAGE` needs
+    `..._STORAGE_BIT`, `INPUT_ATTACHMENT` needs
+    `..._INPUT_ATTACHMENT_BIT`. Nothing on DXVK's descriptor-heap path
+    (`VK_EXT_descriptor_heap`) says so where it is broken:
+    `vkWriteResourceDescriptorsEXT` takes the view's
+    `VkImageViewCreateInfo` inline, so the driver creates the view
+    inside the write and there is no `vkCreateImageView` result to
+    fail on, and the write's one result covers the whole array. A
+    chained `VkImageViewUsageCreateInfo` does not answer it either,
+    because DXVK picks the descriptor type from those very bits, so
+    the usage that has to hold the bit is the **image's**: lavapipe
+    derives an image's binding from `VkImageCreateInfo::usage` alone,
+    and for an image created without `..._STORAGE_BIT` it leaves the
+    descriptor's image view zeroed and then faults reading the null
+    resource out of it. So the layer, the only place in gala that sees
+    both an image's creation and every descriptor written of it,
+    records the usage every image is created with (512 of them,
+    cleared on destroy and with the device) and names any descriptor
+    the image's usage does not allow before passing the write down. It
+    changes nothing it finds: a layer that quietly substituted a null
+    descriptor would hide the mistake it is there to name, and the
+    write goes down after the row, so a driver that faults building
+    the descriptor faults with the answer already recorded.
+    `vkWriteResourceDescriptorsEXT` is also the one device function
+    the layer answers only when the next link answers it too -- it
+    belongs to an extension of the driver's, not the layer's, and a
+    layer that answered for it alone would tell a program the
+    extension was there.
+  - **The rule's one exception is the specification's own.**
+    `VK_IMAGE_CREATE_EXTENDED_USAGE_BIT` at creation says the image may
+    be viewed with usages its own creation usage does not list, resting
+    the view's legality on the view format's features instead. A
+    descriptor of such an image is the program's right and building it
+    is the driver's job, so the layer reads an image's create flags as
+    well as its usage and gives that case a row of its own --
+    `descriptor of an image the driver must widen` -- rather than the
+    row that names a mistake. The two do occur in one run: DXVK sets
+    the flag itself where it widens an image for a usage the image's
+    format cannot report (`DxvkContext::ensureImageCompatibility`),
+    while lavapipe reads neither the flag nor the view's usage. A check
+    that read only the usage would call one case by the other's name,
+    which is the difference between a bug to report upstream and a
+    driver limit for gala to answer.
+  **Real Windows has no such device** -- an open of that name answers
+  ERROR_FILE_NOT_FOUND there -- and this is the one deliberate
+  exception to "the expected results are real Windows'": the protocol
+  is DXVK's own, published in its source, and gala answers it for the
+  same reason gala registers lavapipe as the system's Vulkan driver,
+  that on gala Direct3D 11 *is* DXVK. A gala with a Direct3D of its own
+  has no use for the device and it goes. The rest of the sharing is
+  deliberately left as it was: `D3DKMTEscape` stays among gdi32's
+  failing thunks, because DXVK asks it for a driver-private share
+  first and takes this legacy path only when it fails
+  ("Kernel-mode display thunks"); and the keyed mutex every shared
+  texture gets is gala's own object already ("Keyed mutexes").
+  What a failure leaves behind: the layer records every step it
+  refuses and every one it makes under `vk_layer_gala.dll!...` in the
+  ledger (`layer negotiated`, `shared image format`, `memory
+  exported`, `memory imported`, `handle given`, `adapter luid given`,
+  `shared timeline offered`, `shared timeline made`, `timeline handle
+  given`, `timeline imported`, `descriptor of an
+  image`, and the refusals `section refused`, `host pointer refused`,
+  `handle not shared`, `no shared gpu device`, `no shared timeline`,
+  `semaphore table full`, `semaphore handle type`, `semaphore not
+  shared`, `semaphore import type`, `semaphore chain`, `timeline not
+  there`, `timeline signal refused`, `timeline wait refused`,
+  `timeline release refused`, `wait over several semaphores`,
+  `allocation chain structure` with the sType it
+  did not expect, `descriptor the image's usage does not allow`,
+  `descriptor of an image the driver must widen`, `descriptor of an
+  image never seen created` and `image table full`). A descriptor row's
+  detail packs the usage the image was created with in its low bits,
+  the descriptor type above it, the bits that were missing above that
+  and the extended-usage flag above those, so the ledger holds one row
+  per distinct case rather than one per write and the flag says which
+  of the two cases a row is. The layer does not answer the write
+  itself. It reads every image descriptor of a write and then passes
+  the write down exactly as it came, for two reasons: the
+  specification defines no return for this call to mean "that
+  descriptor is not allowed", so a layer answering it alone would be
+  inventing one; and what the driver below does with an illegal
+  descriptor is the thing worth measuring, not something to hide. The
+  reading comes first so that a driver which faults building the
+  descriptor faults with the rows already written -- which is how
+  lavapipe's fault was read at all. A descriptor the ledger names this
+  way is then named from three sides, because which of them differs is
+  what tells the mistakes apart: `the image a descriptor could not be built from` (its format
+  and size), `the view a descriptor could not be built from` (the
+  view's own format and shape, which separates one caller's view of an
+  image from another's) and, where a chained view usage asked for more
+  than the image was created with, `the view usage a descriptor asked
+  for`. Beside them `another live image of that shape` counts the
+  images of the refused one's format and size that are alive with the
+  usage the descriptor needed, and ORs their usages: a program widens
+  an image by creating another and moving the contents across, so a
+  twin that has the missing bit says the descriptor was written against
+  the image the program had already replaced, and no twin at all says
+  the usage was never asked for anywhere. Counting them says such a
+  twin exists but not which image is which, so two create-time facts
+  name them: `the image a descriptor named, of that shape` for the
+  descriptor's own image and `a live image of that shape` once per
+  twin, each carrying the image's number in creation order, the
+  external handle types its create info chained, and the usage it was
+  created with. The order says which of two images of a shape the
+  program had finished with; the handle types say which was created to
+  be shared, because a program chains
+  `VkExternalMemoryImageCreateInfo` onto a shared texture and onto
+  nothing else. The pair therefore tells a texture imported with the
+  wrong usage from a descriptor written against an image already
+  replaced, which the count alone cannot. Numbers count creations and
+  not live images, so one is never reused and two rows can always be
+  ordered; past eight twins the count is still right and the naming
+  stops. The
+  kernel logs and events each registration, open and release by its
+  global handle, and a state dump counts the resources (OBSERVABILITY
+  "State dump"). A handover is refused while any resource is
+  registered: the table is not carried. `vk_share_test` drives the
+  whole of it from Vulkan alone -- two devices of one physical device,
+  an exported KMT handle, an import, each side's mapping read through
+  the other, an image's dedicated allocation exported, the metadata
+  written and read back through `\\.\SharedGpuResource`, an unknown
+  handle refused, and three descriptors written of an imported shared
+  image: a sampled and a storage one, each asking only for what its
+  image was created for, and an extended-usage one asking for a type
+  the usage does not list on an image created saying it may be viewed
+  that way. The scenario checks all three by the ledger rows their
+  usages, types and flags make -- the first two as `descriptor of an
+  image`, the third as `descriptor of an image the driver must widen`
+  -- so both halves of the rule are asserted passing rather than
+  merely running -- and `skipped` on a Windows machine, where
+  the device is not there. The extended-usage case also creates a
+  widened image of the same shape and keeps it alive across the write,
+  which is what a program that needs a usage its image has not does,
+  so the rows that name one image of a shape from another are measured
+  on a shape that has two: the shared image the descriptor named
+  (created with the KMT handle type, usage `TRANSFER_SRC |
+  COLOR_ATTACHMENT`) and a local one created with the sampled usage it
+  asked for.
 - **TODO** (ROADMAP GPU): vkd3d-proton; a drawn triangle (shaders) and
   `d3dcompiler_47`.
 
@@ -17842,6 +22082,17 @@ New code follows them; old code is brought in line (ROADMAP R1).
      place (`ModernDevice::reinit`: a second device value would reset it
      again when dropped) and posts the request again, up to 3 times
      (scenario `disk_reset`).
+   - NVMe: a fatal status (CSTS.CFS), a controller disabled under the
+     driver (CSTS.RDY or CC.EN 0, as `diskreset=` does) or a command
+     not completed in 30 s sets the controller up again (disable,
+     admin queues, the I/O queue pair; Identify is not repeated) and the
+     request is submitted again (`disk_reset_nvme`).
+   - AHCI: an HBA reset (GHC.AE 0), a stopped engine or lost command
+     list (an HBA reset under the driver, as `diskreset=` does with
+     GHC.HR), a fatal port error, a failed error recovery or a command
+     not finished in 30 s sets the port up again (AHCI mode, engine
+     stopped, COMRESET, engine started) and the command is issued again
+     (`disk_reset_ahci`).
    - virtio-net: before receiving or sending it checks the device and
      sets it up again in place (new queues, every receive buffer posted
      again); frames in flight are lost and TCP sends them again
@@ -17956,6 +22207,7 @@ the caller then fails as it would for real.
 | `disk_io` | `disk::request` (each virtio-blk request) | `DiskError::Device` (or a delay: `delay` mode) |
 | `net_tx` | the transmit tokens of virtio-net and the loopback device | the packet is dropped (TCP retransmits) |
 | `pageout` | each write of a batch of pages to the page file (`nt::pagefile`) | the write fails as the disk's would: the batch stays in memory, its slots free again (`pagefile_fail`) |
+| `unix_wait` | each AF_UNIX wait that would block (`lx::unix::wait_on`) | nothing fails: `spin` mode only, `failpoint::spin_ms` |
 
 - **Syntax**: kernel command line `failpoint=<point>:<mode>:<n>[,...]`,
   `failseed=<n>`, `failtrace`; gala-um takes `um --failpoint=...
@@ -17966,7 +22218,14 @@ the caller then fails as it would for real.
   occurrences repeats; threads on several CPUs may reorder them), and
   `delay:<ms>` (`disk_io` only, at most 10000: nothing fails, each
   request first waits `ms` of real time; scenario
-  `failpoint_disk_delay`, persist_test on a slow disk). The NIC's
+  `failpoint_disk_delay`, persist_test on a slow disk), and `spin:<ms>`
+  (`unix_wait` only, 1 to 1000: nothing fails, each wait spins `ms` of
+  real time before `prepare` and again after it, interrupts on, so a
+  peer's change lands while the waiter runs and the timer preempts it
+  between the halves of its wait; `onecpu_lx_unix_wait`, "Threads and
+  scheduling"; the summary reads `unix_wait N checked, N spun <ms> ms
+  around prepare`, then `sched: preempted between prepare_wait and
+  wait: M times` when M is not 0). The NIC's
   transmit path holds the stack's lock, so `net_tx` has no delay mode;
   its faults are drops and `netreset=`.
 - **Armed only while programs run**: the kernel arms the rules before
@@ -17976,7 +22235,7 @@ the caller then fails as it would for real.
   its program. The boot itself (which may stop on an allocation failure:
   the frame bitmap, the scheduler) is not hit.
 - **Cost**: compiled in for debug builds and gala-um (`COMPILED_IN` is
-  `cfg!(any(debug_assertions, feature = "hosted"))`); in release builds
+  `cfg!(any(debug_assertions, host_std))`); in release builds
   `hit` is a constant `false` that folds away (no test hook in a release
   allocator). Compiled in but not armed, a check is one relaxed load of
   a bit mask. Counters are atomics; nothing allocates (`failtrace`
@@ -18002,7 +22261,8 @@ the caller then fails as it would for real.
   `failpoint_random` run hello, file_test, kernel32_test and
   process_test with failures injected; `failpoint_disk` runs
   persist_test with every other disk request failing; each requires a
-  clean end (boot ok, every address space freed).
+  clean end (boot ok, every address space freed). `onecpu_lx_unix_wait`
+  and its twin run unix_test with every AF_UNIX wait widened (above).
 - **Invariant**: an operation that cannot fail on Windows (ending one's
   own process, completing an I/O request that has finished) must not
   allocate on its way, or must allocate beforehand (ROADMAP R2 lists
@@ -19495,10 +23755,11 @@ update client will check them with the same `Client`.
   xtask release-tree <dir>`, `release_tree` and `system_modules` in
   xtask): `boot/kernel` (stripped), every DLL of USER_DLLS but the test
   DLLs (`boot/<dll>`, module string `Windows/System32`), the root store
-  (`public-roots.pem`), Limine (`EFI/BOOT/BOOTX64.EFI`,
-  `boot/limine/*`), the sealed `boot/limine/limine.conf` (empty kernel
-  command line, as `cargo xtask build`'s) and `boot/gala.manifest`;
-  about 76 files, 14 MB. Chosen because it is what a machine boots
+  (`public-roots.pem`), the four Selawik files (module string
+  `Windows/Fonts`, which is where DirectWrite reads them), Limine
+  (`EFI/BOOT/BOOTX64.EFI`, `boot/limine/*`), the sealed
+  `boot/limine/limine.conf` (empty kernel command line, as `cargo xtask
+  build`'s) and `boot/gala.manifest`; about 80 files, 14 MB. Chosen because it is what a machine boots
   (steps 2-5 of "Chain of trust" cover exactly these files) and the
   system `cargo xtask iso` ships, minus what only tests use; the
   32-bit DLLs (SysWOW64) are not in it yet, as they are in no full

@@ -1,0 +1,1479 @@
+//! gala in WebAssembly (ROADMAP WA; docs/GALA_WEB.md): `cargo xtask wasm`
+//! builds the kernel library's `web` platform for wasm32-unknown-unknown
+//! (the top-level `wasm/` crate), `wasm-test` boots it in Node and checks
+//! its scenarios (WASM_SCENARIOS) the way the QEMU boots are checked,
+//! `wasm-serve` serves it to a browser, and `wasm-page` writes the page
+//! bundle the website publishes (docs/GALA_WEB.md "The published page").
+//!
+//! wasm-test drives `wasm/js/node-run.mjs` over its standard input and
+//! output: the kernel's log comes on its standard error (kept as
+//! `target/wasm/<scenario>.log`), and each command xtask writes (a line)
+//! gets one reply line:
+//!
+//! | command | reply |
+//! |---|---|
+//! | `pointer <x> <y> <buttons>` | `taken` once the kernel's input thread read it |
+//! | `key <DOM code> <down\|up>` | `taken` |
+//! | `wheel <notches>` | `taken` |
+//! | `frame <file>` | `frame <w>x<h> flushes <n>`: the Test frame as a PPM in `<file>` |
+//! | `dump` | `dumped`: the kernel wrote its state dump to the log |
+//! | `end` | `ended`: the end-of-run report (the ledger, the clock) is in the log |
+//!
+//! or `error <why>`. The log and the replies are two pipes, read by two
+//! threads of xtask's, so a reply can reach xtask before the lines
+//! written ahead of it do: for `dump` and `end`, whose replies promise
+//! lines in the log, node-run first writes `web: page: command <n>
+//! answered; the log is whole up to here` (n counting the command lines
+//! from 1), and xtask reads the log up to that line before it goes on
+//! (`NodeRun::ask_logged`).
+//!
+//! A screen check's QEMU monitor input (`mouse_move`, `mouse_button`,
+//! `sendkey`) is translated into these by `web_input`, so
+//! one ScreenCheck serves QEMU and WebAssembly alike: the input reaches the
+//! desktop through SESSION_INPUT's path (`nt::desktop::inject`), as a
+//! browser's DOM events do.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use super::{
+    BOOT_OK_MARKER, PIXELS_WAIT, Result, Scenario, ScreenCheck, XTASK_STOPS, cargo, check_pixels,
+    ppm_to_png, read_ppm, root, screen_check, target_dir,
+};
+
+pub const WASM_TARGET: &str = "wasm32-unknown-unknown";
+
+/// The scenarios wasm-test runs: `cmdline` is the web boot's command line
+/// (what `gala_boot` reads, as the kernel's), `expect` the lines its log
+/// must have (with `xtask: screen ok` once its SCREEN_SCENARIOS check
+/// passed). A scenario with `run=` gets the program's bundle (`bundle`:
+/// the program and the modules its gala-um scenario has) and ends when
+/// the program does: `exit_status` is node-run's, the program's status.
+pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
+    Scenario {
+        // ROADMAP WA milestone 1: the kernel's NT layer and its desktop built
+        // for WebAssembly, booted in Node: the console session's desktop
+        // shown by a Test frame in shared memory, and desktop_at_boot's
+        // screen check (DESKTOP_AT_BOOT_SCREEN: the taskbar, the start menu
+        // from the Windows key and from a click) with its input brought
+        // through SESSION_INPUT's path, as a browser page brings its DOM
+        // events.
+        name: "wasm_desktop",
+        cmdline: "presenter=test",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            BOOT_OK_MARKER,
+            "presenter: test frame for session 1: 1280x800",
+            "desktop: session 1 is live",
+            "web: input thread reads the page's input",
+            "xtask: screen ok",
+            "desktop: clock: ",
+        ],
+    },
+    Scenario {
+        // ROADMAP WA milestone 2 step 10: a program's x86-64 code run by the
+        // interpreter in WebAssembly, its file from the bundle.
+        name: "wasm_hello",
+        cmdline: "presenter=none run=hello.exe",
+        exit_status: 0,
+        expect: &[
+            "web: bundle: 1 of 1 files added",
+            "Hello from user mode!",
+            "process hello.exe (pid 4) exited with status 0x00000000",
+            "run: hello.exe finished with status 0x00000000",
+            "x64emu: hello.exe: ",
+        ],
+    },
+    Scenario {
+        // ROADMAP WA milestone 4: programs started from the desktop on the
+        // page, from its bundle (PAGE_PROGRAMS) and interpreted
+        // (WASM_LAUNCH_SCREEN): the start menu's Hello window tile,
+        // Win+E's File Explorer, the Task Manager tile.
+        name: "wasm_launch",
+        cmdline: "presenter=test",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "desktop: start menu starts Hello window: C:\\gala\\gui_test.exe",
+            "desktop: shown window 'gala window' by gui_test.exe",
+            "gui_test: painted",
+            "desktop: start menu starts Task Manager: C:\\Windows\\System32\\Taskmgr.exe",
+            "(Taskmgr.exe) lists the processes",
+            "desktop: shown window 'Task Manager' by Taskmgr.exe",
+            "desktop: Win+E: File Explorer",
+            "desktop: shown window 'This PC' by explorer.exe",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP WA milestone 4: a GUI program on the canvas: gui_test's
+        // window on the console session's desktop, interpreted, with
+        // gui_test_headless's screen check (GUI_TEST_SCREEN: its window,
+        // the start menu, clicks, keys, menus, a combo box, a tooltip,
+        // the window menu, the close button) through the page's input.
+        name: "wasm_gui_test",
+        cmdline: "presenter=test wallpaper=night run=gui_test.exe",
+        exit_status: 0,
+        expect: &[
+            "desktop: session 1 is live (1280x800), shown by test",
+            "presenter: test frame for session 1: 1280x800 at",
+            "gui_test: painted",
+            "gui_test: click",
+            "gui_test: typed hi",
+            "gui_test: keys typed while busy came in order",
+            "gui_test: menu 202",
+            "gui_test: combo picked Blue",
+            "gui_test: window menu Mark",
+            "xtask: screen ok",
+            "gui_test: ok",
+            "run: gui_test.exe finished with status 0x00000000",
+            "x64emu: gui_test.exe: ",
+        ],
+    },
+    Scenario {
+        // HTTP carried by the host (nt::hosthttp, wasm/js/http.mjs): WinHTTP
+        // and WinINet requests made by the page's fetch, against
+        // node-run's test server (`{http_port}`): a GET with its length, a
+        // 404, a POST with a header and a body echoed, a redirect
+        // followed, a HEAD, a port nobody listens on refused at the send,
+        // and WinINet's InternetOpenUrlW.
+        name: "wasm_hosthttp",
+        cmdline: "presenter=none run=hosthttp_test.exe args={http_port}",
+        exit_status: 0,
+        expect: &[
+            "web: page: test server: GET /hello (0 body bytes)",
+            "web: page: test server: POST /echo (4 body bytes)",
+            "web: page: test server: GET /redirect (0 body bytes)",
+            "web: page: test server: HEAD /hello (0 body bytes)",
+            "http: GET http://127.0.0.1:",
+            "/hello (host): 200 OK, 20 body bytes",
+            "/missing (host): 404 Not Found, 13 body bytes",
+            "http: GET http://127.0.0.1:1/: the browser gave no answer this page may read",
+            "web: page: http: GET http://127.0.0.1:1/ not carried (failure -1)",
+            "hosthttp_test: ok",
+            "run: hosthttp_test.exe finished with status 0x00000000",
+        ],
+    },
+];
+
+/// gala-um programs also run as wasm scenarios (`wasm_<name>`, ROADMAP WA
+/// milestone 3's seed): their scenario's command line with
+/// `presenter=none`, their expected lines (those a kernel's boot alone
+/// prints left out, as for gala-um) and the interpreter's report line;
+/// node-run's exit status is the one the scenario expects of the program
+/// (`expected_exit`). Add a program as it passes. Each costs about half a
+/// second (a Node and a boot of its own). Left out: access_test (needs the
+/// galatest account `um_command` makes), afd_poll_test, ipv6_test,
+/// udp_test and sshfwd_test (the web platform has no network),
+/// smp_test and smpsched_test (no processors to pin a thread to: the
+/// processor number does not follow the affinity), smpmem_test
+/// (passes, in 11 s).
+pub(crate) const WASM_PROGRAMS: &[&str] = &[
+    "crash",
+    "abi_test",
+    "actctx_test",
+    "advapi32_test",
+    "apc_test",
+    "args_test",
+    "chain_test",
+    "async_test",
+    "caps_test",
+    "clusapi_test",
+    "combase_test",
+    "comdlg32_test",
+    "console_test",
+    "context_test",
+    "cow_test",
+    "cxx_throw",
+    "d3dkmt_test",
+    "dbghelp_test",
+    "dir_test",
+    "dpapi_test",
+    "etw_test",
+    "etwarm_test",
+    "etwfields_test",
+    "etwlock_test",
+    "etwraw_test",
+    "exception_test",
+    "file_test",
+    "filemap_test",
+    "fpu_test",
+    "gpu_stub_test",
+    "guard_test",
+    "hardlink_test",
+    "iat_ret_test",
+    "iat_unwind_test",
+    "image_test",
+    "import_cost_test",
+    "import_strings_test",
+    "import_test",
+    "ioapc_test",
+    "iocp_test",
+    "iphlpapi_test",
+    "isa_test",
+    "kernel32_clr_test",
+    "kernel32_env_test",
+    "kernel32_file_test",
+    "kernel32_locale_test",
+    "kernel32_misc_test",
+    "kernel32_pool_test",
+    "kernel32_py_test",
+    "kernel32_sys_test",
+    "kernel32_sync_test",
+    "kernel32_system_test",
+    "kernel32_thread_test",
+    "keyed_event_test",
+    "kuser_test",
+    "ledger_test",
+    "loader_test",
+    "lock_test",
+    "manifest_test",
+    "metrics_test",
+    "missing_import_test",
+    "moniker_test",
+    "netapi32_test",
+    "object_test",
+    "olelink_test",
+    "oleload_test",
+    "peb_test",
+    "pipe_test",
+    "prng_test",
+    "process_test",
+    "registry_test",
+    "replay_test",
+    "rpcrt4_test",
+    "rtl_test",
+    "section_test",
+    "security_test",
+    "setupapi_test",
+    "setupcab_test",
+    "slc_test",
+    "smc_test",
+    "smpsem_test",
+    "spi_test",
+    "sspi_test",
+    "startup_test",
+    "straddle_test",
+    "symlink_test",
+    "sync_test",
+    "sysinfo_test",
+    "thread_test",
+    "threadinfo_test",
+    "threadinput_test",
+    "threadpool_test",
+    "timer_test",
+    "tls_test",
+    "token_test",
+    "tso_test",
+    "unimplemented_test",
+    "vm_test",
+    "wait_test",
+    "webservices_test",
+    "wofutil_test",
+    "writeback_test",
+    "xm_test",
+    "xmllite_test",
+    "xmodify_test",
+];
+
+/// Programs of WASM_PROGRAMS that also run with `x64wasm=diff`
+/// (`wasm_diff_<name>`; ARCHITECTURE "The translator to WebAssembly"):
+/// each block the translator runs is run first by the interpreter on a
+/// shadow and compared, expecting the comparison's line (the run fails
+/// at any divergence: `FAILURE_LINES`). The translator's own test
+/// programs (chain_test: chaining, indirect branches; smc_test: code
+/// written under it; fpu_test: long loops) and programs whose code is
+/// mostly gala's DLLs. Not here: tso_test and xmodify_test (their
+/// threads leave nothing to compare: another thread could change memory
+/// between the two runs).
+pub(crate) const WASM_DIFF_TWINS: &[&str] = &[
+    "chain_test",
+    "smc_test",
+    "fpu_test",
+    "cxx_throw",
+    "exception_test",
+    "kernel32_py_test",
+    "comdlg32_test",
+    "registry_test",
+    "rtl_test",
+];
+
+/// Programs of WASM_PROGRAMS that also run with `x64wasm=off`
+/// (`wasm_interp_<name>`): the interpreter alone, which the translator
+/// hands every instruction it leaves, keeps its own run of the programs
+/// that test the translator's ground (chaining, code that changes,
+/// memory ordering, floating point, the ISA's corners) now that the
+/// default translates them.
+pub(crate) const WASM_INTERP_TWINS: &[&str] =
+    &["chain_test", "smc_test", "tso_test", "xmodify_test", "fpu_test", "isa_test"];
+
+/// A wasm scenario of program `program` (its gala-um scenario's command
+/// line with `presenter=none` and `extra`, its expected lines with the
+/// interpreter's line and `more`): `wasm_<prefix><program>`.
+fn program_scenario(program: &str, prefix: &str, extra: &str, more: &[String]) -> Result<Scenario> {
+    let base = super::scenarios()
+        .iter()
+        .find(|s| s.name == program)
+        .ok_or(format!("wasm scenarios: no scenario {program}"))?;
+    let mut cmdline: Vec<&str> =
+        base.cmdline.split_whitespace().filter(|w| *w != "qemu_exit").collect();
+    cmdline.extend(extra.split_whitespace());
+    let mut expect: Vec<&'static str> =
+        base.expect.iter().copied().filter(|e| !super::kernel_only(e)).collect();
+    expect.push(Box::leak(format!("x64emu: {program}.exe: ").into_boxed_str()));
+    for line in more {
+        expect.push(Box::leak(line.clone().into_boxed_str()));
+    }
+    Ok(Scenario {
+        name: Box::leak(format!("wasm_{prefix}{program}").into_boxed_str()),
+        cmdline: Box::leak(format!("presenter=none {}", cmdline.join(" ")).into_boxed_str()),
+        exit_status: expected_exit(base.expect),
+        expect: Box::leak(expect.into_boxed_slice()),
+    })
+}
+
+/// WASM_SCENARIOS, the scenarios of WASM_PROGRAMS and their twins.
+pub(crate) fn wasm_scenarios() -> Result<Vec<Scenario>> {
+    let mut all = WASM_SCENARIOS.to_vec();
+    for &program in WASM_PROGRAMS {
+        all.push(program_scenario(program, "", "", &[])?);
+    }
+    for &program in WASM_DIFF_TWINS {
+        if !WASM_PROGRAMS.contains(&program) {
+            return Err(format!("WASM_DIFF_TWINS: {program} is not in WASM_PROGRAMS"));
+        }
+        let more = [
+            format!("x64wasm: {program}.exe (pid "),
+            format!("x64wasm: {program}.exe: x64wasm=diff: "),
+        ];
+        all.push(program_scenario(program, "diff_", "x64wasm=diff", &more)?);
+    }
+    for &program in WASM_INTERP_TWINS {
+        if !WASM_PROGRAMS.contains(&program) {
+            return Err(format!("WASM_INTERP_TWINS: {program} is not in WASM_PROGRAMS"));
+        }
+        all.push(program_scenario(program, "interp_", "x64wasm=off", &[])?);
+    }
+    Ok(all)
+}
+
+/// node-run's exit status for a program scenario expecting `expect`: the
+/// low byte (1 if that is 0) of the NT status its lines say the program
+/// ends with (`exited with status`, `finished with status`, `unhandled
+/// exception`), else 0.
+fn expected_exit(expect: &[&str]) -> i32 {
+    let status = expect.iter().find_map(|line| {
+        ["exited with status 0x", "finished with status 0x", "unhandled exception 0x"]
+            .iter()
+            .find_map(|p| line.split_once(p))
+            .and_then(|(_, hex)| u32::from_str_radix(hex.get(..8)?, 16).ok())
+    });
+    match status {
+        None | Some(0) => 0,
+        Some(s) if s & 0xff == 0 => 1,
+        Some(s) => (s & 0xff) as i32,
+    }
+}
+
+/// The program a scenario's `run=` names (without `.exe`), if any.
+fn run_program(s: &Scenario) -> Option<&'static str> {
+    let names = s.cmdline.split_whitespace().find_map(|w| w.strip_prefix("run="))?;
+    names.split(',').next()?.strip_suffix(".exe")
+}
+
+/// The programs the browser page carries for its start menu (ROADMAP WA
+/// milestone 4), where its tiles look for them (kernel
+/// nt::desktop::PROGRAMS): (the file in user/bin, its directory on C:,
+/// DLLs it loads at run time beside its import table's). The DLLs follow
+/// from their import tables (`program_dlls`).
+const PAGE_PROGRAMS: &[(&str, &str, &[&str])] = &[
+    // "Command Prompt", in a console window (conhost).
+    ("cmd.exe", "Windows/System32", &[]),
+    ("conhost.exe", "Windows/System32", &[]),
+    // "Hello window": gala's test window.
+    ("gui_test.exe", "gala", &[]),
+    // Task Manager and File Explorer (their tiles, Ctrl+Shift+Esc, Win+E);
+    // the DLLs their gala scenarios list beside their import tables.
+    ("taskmgr.exe", "Windows/System32", &["advapi32.dll"]),
+    ("explorer.exe", "Windows", &["advapi32.dll", "comctl32.dll"]),
+];
+
+/// The scenarios whose bundle is the page's (PAGE_PROGRAMS beside what
+/// `run=` names): those that check what the browser page offers.
+const PAGE_SCENARIOS: &[&str] = &["wasm_gui_test", "wasm_launch", "wasm_serve", "wasm_page"];
+
+/// PAGE_PROGRAMS's files and their DLLs.
+fn page_files() -> Result<Vec<(String, String, PathBuf)>> {
+    let mut files = Vec::new();
+    for &(file, dir, dynamic) in PAGE_PROGRAMS {
+        let exe = root().join("user/bin").join(file);
+        files.push((dir.to_string(), file.to_string(), exe.clone()));
+        files.extend(super::program_dlls(&exe)?);
+        for dll in dynamic {
+            let host = super::shipped_dll(dll);
+            files.extend(super::program_dlls(&host)?);
+            files.push(("Windows/System32".into(), dll.to_string(), host));
+        }
+    }
+    Ok(files)
+}
+
+/// Writes the bundle of scenario `s` (kernel/src/web/bundle.rs's format):
+/// each program `run=` names, on C:\, and the modules its gala-um
+/// scenario (the scenario of that name) has, from the same resolution
+/// (`um_modules`); for PAGE_SCENARIOS, the page's programs too
+/// (`page_files`). Returns its path.
+pub(crate) fn bundle(s: &Scenario) -> Result<PathBuf> {
+    let names = s.cmdline.split_whitespace().find_map(|w| w.strip_prefix("run=")).unwrap_or("");
+    let mut files: Vec<(String, String, PathBuf)> = Vec::new();
+    let add = |files: &mut Vec<(String, String, PathBuf)>, m: (String, String, PathBuf)| {
+        if !files.iter().any(|f| f.0 == m.0 && f.1.eq_ignore_ascii_case(&m.1)) {
+            files.push(m);
+        }
+    };
+    for name in names.split(',').filter(|n| !n.is_empty()) {
+        let program =
+            name.strip_suffix(".exe").ok_or(format!("{}: run={name}: not an .exe", s.name))?;
+        add(&mut files, (String::new(), name.to_string(), root().join("user/bin").join(name)));
+        for m in super::um_modules(program, program)? {
+            add(&mut files, m);
+        }
+    }
+    if PAGE_SCENARIOS.contains(&s.name) {
+        // A program `run=` put on C:\ already is not carried twice.
+        for m in page_files()? {
+            if !names.split(',').any(|n| n.eq_ignore_ascii_case(&m.1)) {
+                add(&mut files, m);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let count = u32::try_from(files.len()).map_err(|_| "too many files")?;
+    out.extend_from_slice(&count.to_le_bytes());
+    for (dir, name, host) in &files {
+        let data = std::fs::read(host).map_err(|e| format!("{}: {host:?}: {e}", s.name))?;
+        for field in [dir.as_bytes(), name.as_bytes(), &data] {
+            let n = u32::try_from(field.len()).map_err(|_| format!("{host:?}: over 4 GiB"))?;
+            out.extend_from_slice(&n.to_le_bytes());
+            out.extend_from_slice(field);
+        }
+    }
+    let path = target_dir().join("wasm").join(format!("{}.bundle.bin", s.name));
+    std::fs::create_dir_all(target_dir().join("wasm")).map_err(|e| e.to_string())?;
+    std::fs::write(&path, &out).map_err(|e| format!("{path:?}: {e}"))?;
+    eprintln!(
+        "xtask: wasm: bundle {} ({} files, {} KiB)",
+        path.display(),
+        files.len(),
+        out.len() / 1024
+    );
+    Ok(path)
+}
+
+/// How long one wasm-test scenario may run, all of it (a boot takes a
+/// second or two; the screen steps wait for pixels up to PIXELS_WAIT).
+const WASM_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// How long the kernel has to answer `dump` and `end`.
+const ANSWER_WAIT: Duration = Duration::from_secs(10);
+
+/// The size of the frame the pointer moves in (the Test presenter's,
+/// DEFAULT_SIZE) and where it starts: the middle, as QEMU's.
+const FRAME: (i64, i64) = (1280, 800);
+
+/// `cargo xtask wasm`: the `wasm/` crate for wasm32-unknown-unknown with
+/// the standard library rebuilt with atomics (shared memory between Web
+/// Workers), in a target directory of its own (`target/wasm`). Returns
+/// the module's path.
+///
+/// Stopgap (ROADMAP "Known issues and stopgaps"): `-Zbuild-std` is not
+/// stable, and the pinned stable toolchain takes it only with
+/// `RUSTC_BOOTSTRAP=1`, which is set here and nowhere else; replaced when
+/// build-std is stable.
+pub fn build() -> Result<PathBuf> {
+    let dir = target_dir().join("wasm");
+    let mut build = cargo();
+    build
+        .args(["build", "--package", "gala_wasm", "--target", WASM_TARGET, "--profile", "wasm"])
+        .args(["-Zbuild-std=std,panic_abort"])
+        .env("CARGO_TARGET_DIR", &dir)
+        .env("RUSTC_BOOTSTRAP", "1")
+        .env("RUSTFLAGS", wasm_rustflags());
+    eprintln!("xtask: wasm: building the kernel's web platform (target/wasm)");
+    let started = Instant::now();
+    let status = build.status().map_err(|e| format!("running cargo: {e}"))?;
+    if !status.success() {
+        return Err(format!("xtask: wasm: the build failed ({status})"));
+    }
+    let module = dir.join(WASM_TARGET).join("wasm").join("gala_wasm.wasm");
+    let size = std::fs::metadata(&module).map_err(|e| format!("{module:?}: {e}"))?.len();
+    eprintln!(
+        "xtask: wasm: {} ({:.1} MiB) built in {:.1} s",
+        module.display(),
+        size as f64 / (1024.0 * 1024.0),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(module)
+}
+
+/// The code generation and link flags of the wasm build: threads
+/// (atomics, one shared memory every Worker's instance imports),
+/// memory.copy/fill, and the exports each Worker's instance needs to be a
+/// thread of its own before running Rust (wasm/js/worker.mjs): the stack
+/// pointer and the thread-local storage's size, alignment and
+/// initializer.
+fn wasm_rustflags() -> String {
+    [
+        "-C target-feature=+atomics,+bulk-memory,+mutable-globals",
+        "-C link-arg=--import-memory",
+        "-C link-arg=--shared-memory",
+        "-C link-arg=--max-memory=1073741824",
+        "-C link-arg=--export=__stack_pointer",
+        "-C link-arg=--export=__wasm_init_tls",
+        "-C link-arg=--export=__tls_size",
+        "-C link-arg=--export=__tls_align",
+        "-C link-arg=--export=__tls_base",
+        // Translated x86-64 code (kernel/src/web/jit.rs): the function
+        // table, exported to the Worker, which grows it by a slot for
+        // each module's `run` (wasm/js/x64wasm.mjs).
+        "-C link-arg=--export-table",
+        "-C link-arg=--growable-table",
+    ]
+    .join(" ")
+}
+
+/// Where the pointer is and which buttons are held: QEMU's monitor input
+/// is relative, SESSION_INPUT's absolute (`web_input`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WebPointer {
+    x: i64,
+    y: i64,
+    buttons: u8,
+}
+
+impl Default for WebPointer {
+    fn default() -> Self {
+        WebPointer { x: FRAME.0 / 2, y: FRAME.1 / 2, buttons: 0 }
+    }
+}
+
+/// The DOM's `KeyboardEvent.code` of a QEMU key name (a `sendkey`'s
+/// qcode), the name wasm/js/gala.mjs maps to a virtual key and scan code
+/// as for a page's keyboard.
+fn dom_code(qcode: &str) -> Option<String> {
+    let named = match qcode {
+        "esc" => "Escape",
+        "ret" => "Enter",
+        "tab" => "Tab",
+        "spc" => "Space",
+        "backspace" => "Backspace",
+        "shift" => "ShiftLeft",
+        "shift_r" => "ShiftRight",
+        "ctrl" => "ControlLeft",
+        "ctrl_r" => "ControlRight",
+        "alt" => "AltLeft",
+        "alt_r" | "altgr" => "AltRight",
+        "meta_l" => "MetaLeft",
+        "meta_r" => "MetaRight",
+        "menu" => "ContextMenu",
+        "caps_lock" => "CapsLock",
+        "up" => "ArrowUp",
+        "down" => "ArrowDown",
+        "left" => "ArrowLeft",
+        "right" => "ArrowRight",
+        "home" => "Home",
+        "end" => "End",
+        "pgup" => "PageUp",
+        "pgdn" => "PageDown",
+        "insert" => "Insert",
+        "delete" => "Delete",
+        "minus" => "Minus",
+        "equal" => "Equal",
+        "comma" => "Comma",
+        "dot" => "Period",
+        "slash" => "Slash",
+        "semicolon" => "Semicolon",
+        "apostrophe" => "Quote",
+        "bracket_left" => "BracketLeft",
+        "bracket_right" => "BracketRight",
+        "backslash" => "Backslash",
+        "grave_accent" => "Backquote",
+        "kp_enter" => "NumpadEnter",
+        _ => "",
+    };
+    if !named.is_empty() {
+        return Some(named.into());
+    }
+    let mut chars = qcode.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii_lowercase() => Some(format!("Key{}", c.to_ascii_uppercase())),
+        (Some(c), None) if c.is_ascii_digit() => Some(format!("Digit{c}")),
+        _ => {
+            let n: u32 = qcode.strip_prefix('f')?.parse().ok()?;
+            (1..=12).contains(&n).then(|| format!("F{n}"))
+        }
+    }
+}
+
+/// The node-run.mjs commands for one QEMU monitor input command of a
+/// screen check: a relative `mouse_move dx dy [dz]` moves the pointer
+/// from where it is (clamped to the frame) and turns the wheel `dz`
+/// notches (positive: away from the user, as QEMU's); `mouse_button b`
+/// holds buttons `b`; `sendkey a-b` presses the keys in order and
+/// releases them in reverse. Anything else is refused.
+pub(crate) fn web_input(command: &str, at: &mut WebPointer) -> Result<Vec<String>> {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let number = |i: usize| -> Result<i64> {
+        words
+            .get(i)
+            .and_then(|w| w.parse().ok())
+            .ok_or_else(|| format!("unreadable input command {command:?}"))
+    };
+    match words.first().copied() {
+        Some("mouse_move") if (3..=4).contains(&words.len()) => {
+            at.x = (at.x + number(1)?).clamp(0, FRAME.0 - 1);
+            at.y = (at.y + number(2)?).clamp(0, FRAME.1 - 1);
+            let mut out = vec![format!("pointer {} {} {}", at.x, at.y, at.buttons)];
+            let dz = if words.len() == 4 { number(3)? } else { 0 };
+            if dz != 0 {
+                out.push(format!("wheel {dz}"));
+            }
+            Ok(out)
+        }
+        Some("mouse_button") if words.len() == 2 => {
+            at.buttons = u8::try_from(number(1)?)
+                .map_err(|_| format!("unreadable input command {command:?}"))?;
+            Ok(vec![format!("pointer {} {} {}", at.x, at.y, at.buttons)])
+        }
+        Some("sendkey") if words.len() == 2 => {
+            let codes = words[1]
+                .split('-')
+                .map(|k| dom_code(k).ok_or_else(|| format!("{command:?}: no DOM code for {k:?}")))
+                .collect::<Result<Vec<String>>>()?;
+            let mut out: Vec<String> = codes.iter().map(|c| format!("key {c} down")).collect();
+            out.extend(codes.iter().rev().map(|c| format!("key {c} up")));
+            Ok(out)
+        }
+        _ => Err(format!("input command {command:?}: not one wasm-test can bring (web_input)")),
+    }
+}
+
+/// What xtask has read of node-run's standard error (the log), with its
+/// own lines (`NodeRun::note`) among them: the bytes as they came (a
+/// character split between two reads stays whole), and whether the pipe
+/// reached its end (node-run ended: nothing more will come).
+#[derive(Default)]
+struct LogRead {
+    bytes: Vec<u8>,
+    eof: bool,
+}
+
+/// The log as xtask reads it, and the signal of each read.
+#[derive(Default)]
+struct Log {
+    read: Mutex<LogRead>,
+    grew: Condvar,
+}
+
+/// Whether `haystack` holds `needle`.
+fn holds(haystack: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// A running node-run.mjs: its standard input, its replies, its log.
+struct NodeRun {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    replies: Receiver<String>,
+    log: Arc<Log>,
+    log_file: PathBuf,
+    started: Instant,
+    /// Command lines sent, as node-run numbers them (from 1).
+    commands: u64,
+}
+
+impl NodeRun {
+    fn start(module: &Path, s: &Scenario, log_file: &Path) -> Result<NodeRun> {
+        let mut cmd = Command::new(node()?);
+        cmd.arg(root().join("wasm/js/node-run.mjs"));
+        if run_program(s).is_some() || PAGE_SCENARIOS.contains(&s.name) {
+            cmd.arg(format!("--bundle={}", bundle(s)?.display()));
+        }
+        cmd.arg(module)
+            .arg(s.cmdline)
+            .current_dir(root())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        eprintln!("xtask: wasm-test: {}: {cmd:?}", s.name);
+        let mut child = cmd.spawn().map_err(|e| format!("running node: {e}"))?;
+        let stdin = child.stdin.take().ok_or("no pipe for node's standard input")?;
+        let stdout = child.stdout.take().ok_or("no pipe for node's standard output")?;
+        let mut stderr = child.stderr.take().ok_or("no pipe for node's standard error")?;
+        let (send, replies) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let log = Arc::new(Log::default());
+        // Appending, as `note` does: a writer at its own offset would
+        // write over xtask's lines.
+        std::fs::File::create(log_file).map_err(|e| format!("{log_file:?}: {e}"))?;
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(log_file)
+            .map_err(|e| format!("{log_file:?}: {e}"))?;
+        let keep = log.clone();
+        thread::spawn(move || {
+            let mut file = file;
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = match stderr.read(&mut buf) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        let line = format!("xtask: reading node's standard error: {e}\n");
+                        let _ = file.write_all(line.as_bytes());
+                        if let Ok(mut log) = keep.read.lock() {
+                            log.bytes.extend_from_slice(line.as_bytes());
+                        }
+                        0
+                    }
+                };
+                if let Ok(mut log) = keep.read.lock() {
+                    if n == 0 {
+                        log.eof = true;
+                    } else {
+                        let _ = file.write_all(&buf[..n]);
+                        log.bytes.extend_from_slice(&buf[..n]);
+                    }
+                }
+                keep.grew.notify_all();
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+        Ok(NodeRun {
+            child,
+            stdin,
+            replies,
+            log,
+            log_file: log_file.to_path_buf(),
+            started: Instant::now(),
+            commands: 0,
+        })
+    }
+
+    /// The log as read so far.
+    fn log(&self) -> String {
+        self.log
+            .read
+            .lock()
+            .map(|l| String::from_utf8_lossy(&l.bytes).into_owned())
+            .unwrap_or_default()
+    }
+
+    /// Waits until the log read so far holds `line` (a substring), or the
+    /// log ended without it, or the run's deadline passed: whether it holds
+    /// it, else why not.
+    fn read_until(&self, line: &str) -> Result {
+        let needle = line.as_bytes();
+        let mut log = self.log.read.lock().map_err(|_| "the log's reader panicked")?;
+        // Bytes before `from` were searched (each wake looks at what came).
+        let mut from = 0;
+        loop {
+            if holds(&log.bytes[from..], needle) {
+                return Ok(());
+            }
+            from = log.bytes.len().saturating_sub(needle.len().saturating_sub(1));
+            if log.eof {
+                return Err(format!("node's standard error ended without {line:?}"));
+            }
+            let left = self.left()?;
+            log = self.log.grew.wait_timeout(log, left).map_err(|_| "the log's reader panicked")?.0;
+        }
+    }
+
+    /// Waits until node-run's standard error ended (it exited) and xtask
+    /// read all of it.
+    fn read_to_end(&self) -> Result {
+        let mut log = self.log.read.lock().map_err(|_| "the log's reader panicked")?;
+        while !log.eof {
+            let left = self.left().map_err(|_| {
+                format!("the program did not end within {} s", WASM_TIMEOUT.as_secs())
+            })?;
+            log = self.log.grew.wait_timeout(log, left).map_err(|_| "the log's reader panicked")?.0;
+        }
+        Ok(())
+    }
+
+    /// Writes a line of xtask's own into the log (and its file).
+    fn note(&self, line: &str) {
+        if let Ok(mut log) = self.log.read.lock() {
+            log.bytes.extend_from_slice(line.as_bytes());
+            log.bytes.push(b'\n');
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&self.log_file) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    fn left(&self) -> Result<Duration> {
+        WASM_TIMEOUT
+            .checked_sub(self.started.elapsed())
+            .ok_or_else(|| format!("the run is past its deadline ({} s)", WASM_TIMEOUT.as_secs()))
+    }
+
+    /// Sends `command` and waits `wait` at most for its reply.
+    fn ask(&mut self, command: &str, wait: Duration) -> Result<String> {
+        self.commands += 1;
+        writeln!(self.stdin, "{command}")
+            .and_then(|()| self.stdin.flush())
+            .map_err(|e| format!("{command:?}: node's standard input: {e}"))?;
+        let wait = wait.min(self.left()?);
+        match self.replies.recv_timeout(wait) {
+            Ok(reply) if reply.starts_with("error") => Err(format!("{command:?}: {reply}")),
+            Ok(reply) => Ok(reply),
+            Err(RecvTimeoutError::Timeout) => {
+                Err(format!("{command:?}: no reply in {:.1} s", wait.as_secs_f64()))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(format!("{command:?}: node ended ({})", self.exit_status()))
+            }
+        }
+    }
+
+    /// `ask` for a command whose reply promises lines in the log (`dump`,
+    /// `end`): returns once xtask read the log up to node-run's line that
+    /// it answered, which node-run wrote after those lines and before the
+    /// reply (the module's comment).
+    fn ask_logged(&mut self, command: &str, wait: Duration) -> Result<String> {
+        let reply = self.ask(command, wait)?;
+        let marker = format!("web: page: command {} answered;", self.commands);
+        self.read_until(&marker).map_err(|e| format!("{command:?} answered {reply:?}, but {e}"))?;
+        Ok(reply)
+    }
+
+    fn exit_status(&mut self) -> String {
+        match self.child.try_wait() {
+            Ok(Some(status)) => status.to_string(),
+            _ => "still running".into(),
+        }
+    }
+
+    /// Waits for node-run to exit by itself (a `run=` scenario): its exit
+    /// code, once its standard error is read to the end (its end is the
+    /// process's, so every line it wrote is in the log).
+    fn finished(&mut self) -> Result<i32> {
+        self.read_to_end()?;
+        let status = self.child.wait().map_err(|e| format!("waiting for node-run: {e}"))?;
+        status.code().ok_or_else(|| format!("node-run ended by {status}"))
+    }
+
+    /// Waits for `line` (a substring) in the log.
+    fn wait_for(&mut self, line: &str) -> Result {
+        self.read_until(line)
+            .map_err(|e| format!("waiting for {line:?}: {e} (node: {})", self.exit_status()))
+    }
+}
+
+impl Drop for NodeRun {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Node, which runs the module: `XTASK_NODE`, else `node` on the PATH.
+fn node() -> Result<PathBuf> {
+    let node = std::env::var_os("XTASK_NODE").map_or_else(|| PathBuf::from("node"), PathBuf::from);
+    let out = Command::new(&node).arg("--version").output().map_err(|e| {
+        format!(
+            "wasm-test needs Node 22 or later ({node:?}: {e}); install it or set XTASK_NODE \
+             (docs/WORKFLOW.md, \"gala in WebAssembly\")"
+        )
+    })?;
+    let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let major: u32 =
+        version.trim_start_matches('v').split('.').next().unwrap_or("").parse().unwrap_or(0);
+    if major < 22 {
+        return Err(format!("wasm-test needs Node 22 or later, {node:?} is {version:?}"));
+    }
+    Ok(node)
+}
+
+/// `wasm_test_in` with no mode chosen (`cargo xtask test`'s).
+pub fn wasm_test(filter: Option<&str>) -> Result {
+    wasm_test_in(filter, None)
+}
+
+/// `cargo xtask wasm-test [filter] [--x64wasm=<off|on|diff>]`: builds the
+/// module and runs each scenario of WASM_SCENARIOS (those whose name
+/// contains `filter`) in Node. `--x64wasm=` runs them in that mode of the
+/// translator to WebAssembly (`x64wasm=` added to each command line that
+/// does not choose one itself: the twins). Without a filter, the
+/// translator's own tests run first (`translator_test`). A failure keeps
+/// the log, the last frame and the state dump in `target/failed/`.
+pub fn wasm_test_in(filter: Option<&str>, x64wasm: Option<&str>) -> Result {
+    if let Some(mode) = x64wasm
+        && !matches!(mode, "off" | "on" | "diff")
+    {
+        return Err(format!("wasm-test: --x64wasm={mode}: the modes are off, on and diff"));
+    }
+    if filter.is_none() {
+        translator_test()?;
+        memory_check()?;
+    }
+    let module = build()?;
+    let mut failed = Vec::new();
+    for s in wasm_scenarios()?.iter().filter(|s| filter.is_none_or(|f| s.name.contains(f))) {
+        let mut s = *s;
+        if let Some(mode) = x64wasm
+            && !s.cmdline.split_whitespace().any(|w| w.starts_with("x64wasm="))
+        {
+            s.cmdline = Box::leak(format!("{} x64wasm={mode}", s.cmdline).into_boxed_str());
+        }
+        let started = Instant::now();
+        match run_scenario(&module, &s) {
+            Ok(()) => eprintln!(
+                "xtask: wasm-test: {} ok in {:.1} s",
+                s.name,
+                started.elapsed().as_secs_f64()
+            ),
+            Err(e) => {
+                eprintln!("xtask: wasm-test: {} FAILED: {e}", s.name);
+                failed.push(s.name);
+            }
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("wasm-test: failed: {}", failed.join(", ")))
+    }
+}
+
+/// The translator to WebAssembly's own tests (kernel/x64wasm: every
+/// module through `WebAssembly.validate`, translated code run in Node
+/// against x64emu), with wasm-test's Node. Release: the differential
+/// cases take minutes unoptimised.
+pub fn translator_test() -> Result {
+    let node = node()?;
+    eprintln!("xtask: wasm-test: the translator's tests (cargo test -p x64wasm, in Node)");
+    let status = cargo()
+        .args(["test", "--package", "x64wasm", "--release"])
+        .env("X64WASM_NODE", &node)
+        .status()
+        .map_err(|e| format!("running cargo: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("xtask: wasm-test: the translator's tests failed ({status})"))
+    }
+}
+
+/// wasm/js/memory-check.mjs: Workers made while another grows the shared
+/// memory see all of it once they joined it (`joinMemory`, which every
+/// Worker of the page's does before it runs a thread); it prints how many
+/// that did not join missed grows (the engine's gap the join closes).
+pub fn memory_check() -> Result {
+    let node = node()?;
+    let script = root().join("wasm/js/memory-check.mjs");
+    eprintln!("xtask: wasm-test: the shared memory as new Workers see it (memory-check.mjs)");
+    let status =
+        Command::new(&node).arg(&script).status().map_err(|e| format!("running {node:?}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("xtask: wasm-test: memory-check.mjs failed ({status})"))
+    }
+}
+
+fn run_scenario(module: &Path, s: &Scenario) -> Result {
+    let dir = target_dir().join("wasm");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{dir:?}: {e}"))?;
+    let log_file = dir.join(format!("{}.log", s.name));
+    let mut run = NodeRun::start(module, s, &log_file)?;
+    // The screen check first (a GUI program's window while it runs).
+    let screen = match screen_check(s.name) {
+        Some(_) => drive(&mut run, s, &dir),
+        None => Ok(()),
+    };
+    let result = if run_program(s).is_some() {
+        // The program's end ends the run (node-run exits with its status).
+        screen.and_then(|()| run.finished()).and_then(|code| {
+            if code == s.exit_status {
+                Ok(())
+            } else {
+                Err(format!("node-run exited with {code}, not {}", s.exit_status))
+            }
+        })
+    } else {
+        let result = screen.and_then(|()| match screen_check(s.name) {
+            Some(_) => Ok(()),
+            None => run.wait_for(BOOT_OK_MARKER),
+        });
+        // The end-of-run report (the ledger, the clock), passed or not.
+        let ended = run.ask_logged("end", ANSWER_WAIT);
+        result.and_then(|()| ended.map(drop))
+    };
+    let result = result.and_then(|()| check_log(&run.log(), s));
+    if let Err(e) = &result {
+        // What explains it: the kernel's state dump, then the log and the
+        // last frame kept.
+        if let Err(e) = run.ask_logged("dump", ANSWER_WAIT) {
+            run.note(&format!("xtask: no state dump: {e}"));
+        }
+        run.note(&format!("xtask: {} FAILED: {e}", s.name));
+        let failed = target_dir().join("failed");
+        let _ = std::fs::create_dir_all(&failed);
+        let _ = std::fs::write(failed.join(format!("{}.log", s.name)), run.log());
+        for n in 0..8 {
+            let ppm = dir.join(format!("{}.screen{n}.ppm", s.name));
+            if ppm.exists() {
+                let _ = std::fs::copy(&ppm, failed.join(format!("{}.screen{n}.ppm", s.name)));
+            }
+        }
+        eprintln!("xtask: wasm-test: the log is target/failed/{}.log; its last lines:", s.name);
+        let log = run.log();
+        let lines: Vec<&str> = log.lines().collect();
+        for line in &lines[lines.len().saturating_sub(40)..] {
+            eprintln!("  {line}");
+        }
+    }
+    result
+}
+
+/// The scenario's screen check (it has one).
+fn drive(run: &mut NodeRun, s: &Scenario, dir: &Path) -> Result {
+    let check = screen_check(s.name).ok_or(format!("{}: no screen check", s.name))?;
+    run.wait_for(check.marker)?;
+    screen(run, s, check, dir)?;
+    run.note("xtask: screen ok");
+    Ok(())
+}
+
+/// Runs `check`'s steps: each step's input (QEMU's monitor commands,
+/// translated by `web_input`) and then its pixels on the Test frame,
+/// dumped as a PPM until they match or PIXELS_WAIT passes.
+fn screen(run: &mut NodeRun, s: &Scenario, check: &ScreenCheck, dir: &Path) -> Result {
+    let mut at = WebPointer::default();
+    // The frame's flush counts, first and last: a browser page redraws
+    // only when it moves, so it must have moved with the pixels.
+    let mut flushes: Option<(u64, u64)> = None;
+    for (n, step) in check.steps.iter().enumerate() {
+        if !step.after.is_empty() {
+            run.wait_for(step.after).map_err(|e| format!("step {n}: {e}"))?;
+            // How long the program took to get there (a window's time to
+            // show, interpreted).
+            let at = run.started.elapsed().as_secs_f64();
+            run.note(&format!(
+                "xtask: step {n}: {:?} in the log {at:.2} s after the start",
+                step.after
+            ));
+        }
+        for command in step.input {
+            for line in web_input(command, &mut at).map_err(|e| format!("step {n}: {e}"))? {
+                run.ask(&line, ANSWER_WAIT).map_err(|e| format!("step {n}: {e}"))?;
+            }
+        }
+        if step.pixels.is_empty() {
+            continue;
+        }
+        let ppm = dir.join(format!("{}.screen{n}.ppm", s.name));
+        let began = Instant::now();
+        loop {
+            let _ = std::fs::remove_file(&ppm);
+            let checked = run
+                .ask(&format!("frame {}", ppm.display()), ANSWER_WAIT)
+                .and_then(|reply| {
+                    let n = frame_flushes(&reply)?;
+                    flushes = Some(flushes.map_or((n, n), |(first, _)| (first, n)));
+                    read_ppm(&ppm)
+                })
+                .and_then(|(w, h, rgb)| check_pixels(w, h, &rgb, step.pixels));
+            match checked {
+                Ok(()) => {
+                    let at = run.started.elapsed().as_secs_f64();
+                    run.note(&format!("xtask: step {n}: pixels ok {at:.2} s after the start"));
+                    break;
+                }
+                Err(e) if began.elapsed() >= PIXELS_WAIT => {
+                    return Err(format!(
+                        "step {n}: {e} (for {} s; the frame is {})",
+                        PIXELS_WAIT.as_secs(),
+                        ppm.display()
+                    ));
+                }
+                Err(_) => thread::sleep(Duration::from_millis(200)),
+            }
+        }
+        let _ = ppm_to_png(&ppm, &ppm.with_extension("png"));
+    }
+    match flushes {
+        Some((first, last)) if last <= first => Err(format!(
+            "the frame's flush count stayed at {first} while its pixels changed: a page \
+             would never redraw (the block's flush address is stale?)"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The flush count in a `frame` reply (`frame <w>x<h> flushes <n>`).
+fn frame_flushes(reply: &str) -> Result<u64> {
+    reply
+        .rsplit_once(" flushes ")
+        .and_then(|(_, n)| n.trim().parse().ok())
+        .ok_or_else(|| format!("{reply:?} is not a frame reply"))
+}
+
+/// Lines no scenario may have: a thread trapped or panicked, or the
+/// translator to WebAssembly went wrong (a block diverged from the
+/// interpreter under `x64wasm=diff`, a Worker refused a module, a module
+/// returned what it cannot: kernel/src/web/jit.rs).
+const FAILURE_LINES: &[&str] = &[
+    " trapped: ",
+    "panicked at",
+    "x64wasm: diverged",
+    "refused by this Worker",
+    "x64wasm is off from now on",
+];
+
+/// The scenario's expected lines are in the log, and none of
+/// FAILURE_LINES.
+fn check_log(log: &str, s: &Scenario) -> Result {
+    if let Some(line) = log.lines().find(|l| FAILURE_LINES.iter().any(|f| l.contains(f))) {
+        return Err(format!("the log says {line:?}"));
+    }
+    let missing: Vec<&str> = s.expect.iter().copied().filter(|e| !log.contains(e)).collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("expected lines missing from the log: {missing:?}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_input_becomes_absolute() {
+        let mut at = WebPointer::default();
+        assert_eq!(web_input("mouse_move 0 255", &mut at).unwrap(), ["pointer 640 655 0"]);
+        assert_eq!(web_input("mouse_move 0 121", &mut at).unwrap(), ["pointer 640 776 0"]);
+        assert_eq!(web_input("mouse_button 1", &mut at).unwrap(), ["pointer 640 776 1"]);
+        assert_eq!(web_input("mouse_button 0", &mut at).unwrap(), ["pointer 640 776 0"]);
+        // Clamped to the frame, as a screen's edge stops a mouse.
+        assert_eq!(web_input("mouse_move 900 900", &mut at).unwrap(), ["pointer 1279 799 0"]);
+        assert_eq!(
+            web_input("mouse_move -9 0 1", &mut at).unwrap(),
+            ["pointer 1270 799 0", "wheel 1"]
+        );
+    }
+
+    #[test]
+    fn keys_press_in_order_and_release_in_reverse() {
+        let mut at = WebPointer::default();
+        assert_eq!(
+            web_input("sendkey meta_l", &mut at).unwrap(),
+            ["key MetaLeft down", "key MetaLeft up"]
+        );
+        assert_eq!(
+            web_input("sendkey alt-f4", &mut at).unwrap(),
+            ["key AltLeft down", "key F4 down", "key F4 up", "key AltLeft up"]
+        );
+        assert_eq!(web_input("sendkey esc", &mut at).unwrap()[0], "key Escape down");
+        assert_eq!(web_input("sendkey a", &mut at).unwrap()[0], "key KeyA down");
+        assert_eq!(web_input("sendkey 7", &mut at).unwrap()[0], "key Digit7 down");
+        assert!(web_input("sendkey f13", &mut at).is_err());
+        assert!(web_input("screendump x", &mut at).is_err());
+        assert!(web_input("mouse_move 1", &mut at).is_err());
+    }
+
+    #[test]
+    fn every_wasm_screen_check_can_be_brought() {
+        for s in WASM_SCENARIOS {
+            let Some(check) = screen_check(s.name) else { continue };
+            let mut at = WebPointer::default();
+            for step in check.steps {
+                for command in step.input {
+                    web_input(command, &mut at).unwrap_or_else(|e| panic!("{}: {e}", s.name));
+                }
+            }
+        }
+    }
+
+    /// Every module the loader's scripts import (`from './x.mjs'`) is one
+    /// the page bundle carries and wasm-serve serves: a Worker whose
+    /// import is missing fails before it says why ("a Worker failed").
+    #[test]
+    fn the_loaders_imports_are_published_and_served() {
+        let module = Path::new("gala_wasm.wasm");
+        for &file in PAGE_LOADER {
+            assert!(served(&format!("/{file}"), module, None).is_some(), "{file} is not served");
+            let text = std::fs::read_to_string(root().join("wasm/js").join(file)).unwrap();
+            for import in text.split("from './").skip(1) {
+                let name = import.split('\'').next().unwrap();
+                assert!(
+                    PAGE_LOADER.contains(&name),
+                    "{file} imports {name}, which PAGE_LOADER does not carry"
+                );
+            }
+        }
+    }
+
+    /// The translator's twins name programs the wasm scenarios run.
+    #[test]
+    fn wasm_diff_twins_are_wasm_programs() {
+        let all = wasm_scenarios().unwrap();
+        for program in WASM_DIFF_TWINS {
+            assert!(all.iter().any(|s| s.name == format!("wasm_diff_{program}")));
+        }
+        for program in WASM_INTERP_TWINS {
+            assert!(all.iter().any(|s| s.name == format!("wasm_interp_{program}")));
+        }
+    }
+}
+
+/// The files `wasm-serve` serves (and nothing else): the page, its
+/// scripts, the module and, with `--run=`, the bundle (`/bundle.bin`; the
+/// page runs without one when it is not there).
+fn served(path: &str, module: &Path, bundle: Option<&Path>) -> Option<(PathBuf, &'static str)> {
+    let js = root().join("wasm").join("js");
+    Some(match path {
+        "/bundle.bin" => (bundle?.to_path_buf(), "application/octet-stream"),
+        "/" | "/index.html" => (js.join("index.html"), "text/html; charset=utf-8"),
+        "/gala.mjs" => (js.join("gala.mjs"), "text/javascript; charset=utf-8"),
+        "/worker.mjs" => (js.join("worker.mjs"), "text/javascript; charset=utf-8"),
+        "/page.mjs" => (js.join("page.mjs"), "text/javascript; charset=utf-8"),
+        "/x64wasm.mjs" => (js.join("x64wasm.mjs"), "text/javascript; charset=utf-8"),
+        "/http.mjs" => (js.join("http.mjs"), "text/javascript; charset=utf-8"),
+        "/gala_wasm.wasm" => (module.to_path_buf(), "application/wasm"),
+        _ => return None,
+    })
+}
+
+/// Answers one HTTP request: a GET of a `served` file, with the headers
+/// that make the page cross-origin isolated (SharedArrayBuffer, which the
+/// module's shared memory is, needs them).
+fn answer(mut stream: std::net::TcpStream, module: &Path, bundle: Option<&Path>) {
+    let mut request = Vec::new();
+    let mut buf = [0u8; 4096];
+    while !request.windows(4).any(|w| w == b"\r\n\r\n") && request.len() < 65536 {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => request.extend_from_slice(&buf[..n]),
+        }
+    }
+    let request = String::from_utf8_lossy(&request);
+    let mut words = request.split_whitespace();
+    let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+    let path = target.split('?').next().unwrap_or("");
+    let (status, kind, body) = match (method, served(path, module, bundle)) {
+        ("GET", Some((file, kind))) => match std::fs::read(&file) {
+            Ok(body) => ("200 OK", kind, body),
+            Err(e) => {
+                ("500 Internal Server Error", "text/plain", format!("{file:?}: {e}\n").into_bytes())
+            }
+        },
+        ("GET", None) => ("404 Not Found", "text/plain", b"not one of the page's files\n".to_vec()),
+        _ => ("405 Method Not Allowed", "text/plain", b"GET only\n".to_vec()),
+    };
+    eprintln!("xtask: wasm-serve: {method} {target}: {status}");
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+         Cross-Origin-Opener-Policy: same-origin\r\n\
+         Cross-Origin-Embedder-Policy: require-corp\r\n\
+         Cross-Origin-Resource-Policy: same-origin\r\n\
+         Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&body));
+}
+
+/// `cargo xtask wasm-serve [--port N] [--check]`: builds the module and
+/// serves the page (wasm/js/index.html) on 127.0.0.1. With `--check`,
+/// loads it in Playwright's Chromium (wasm/js/browser-check.mjs: the
+/// desktop drawn on the canvas, the start menu from the Windows key and
+/// from a click), prints what it measured and stops.
+pub fn serve(args: &[String]) -> Result {
+    let mut port = 8080u16;
+    let mut check = false;
+    let mut run = None;
+    let mut it = args.iter();
+    const USAGE: &str =
+        "usage: cargo xtask wasm-serve [--port N] [--run=<program>.exe[,...]] [--check]";
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--port" => port = it.next().and_then(|p| p.parse().ok()).ok_or(USAGE)?,
+            "--check" => check = true,
+            other if other.starts_with("--run=") => run = Some(&other["--run=".len()..]),
+            other => return Err(format!("wasm-serve: {other:?} is not an option; {USAGE}")),
+        }
+    }
+    // The check runs hello.exe on the page too (the browser's user mode).
+    if check {
+        run = run.or(Some("hello.exe"));
+    }
+    let module = build()?;
+    // The page's bundle: its start menu's programs (PAGE_PROGRAMS) and
+    // --run='s, made as wasm-test's are.
+    let bundle = Some(bundle(&Scenario {
+        name: "wasm_serve",
+        cmdline: Box::leak(format!("run={}", run.unwrap_or("")).into_boxed_str()),
+        exit_status: 0,
+        expect: &[],
+    })?);
+    // --check: a free port of the system's choosing.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", if check { 0 } else { port }))
+        .map_err(|e| format!("wasm-serve: 127.0.0.1:{port}: {e}"))?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let url = match run {
+        // The page's command line runs them (the page's default, with run=).
+        Some(names) => format!("http://{addr}/?cmdline=presenter%3Dtest%20run%3D{names}"),
+        None => format!("http://{addr}/"),
+    };
+    let serving = module.clone();
+    let bundle_served = bundle.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let module = serving.clone();
+            let bundle = bundle_served.clone();
+            thread::spawn(move || answer(stream, &module, bundle.as_deref()));
+        }
+    });
+    if !check {
+        eprintln!("xtask: wasm-serve: open {url} (Ctrl-C stops)");
+        loop {
+            thread::park();
+        }
+    }
+    let shot = target_dir().join("wasm").join("browser.png");
+    let status = Command::new(node()?)
+        .arg(root().join("wasm").join("js").join("browser-check.mjs"))
+        .arg(&url)
+        .arg(&shot)
+        .status()
+        .map_err(|e| format!("running node: {e}"))?;
+    if status.success() {
+        eprintln!("xtask: wasm-serve: the browser check passed (the page: {})", shot.display());
+        Ok(())
+    } else {
+        Err(format!(
+            "wasm-serve: the browser check failed ({status}); the page: {}",
+            shot.display()
+        ))
+    }
+}
+
+/// The loader's files the page bundle carries beside the module and the
+/// programs' bundle (`wasm-page`): the page's side, a thread's Worker,
+/// the Worker's side of translated code (worker.mjs imports it), and
+/// what a page calls to show the desktop. wasm-serve's own page
+/// (index.html) is not among them: the website brings its own. Each is
+/// also one of `served`'s.
+const PAGE_LOADER: &[&str] = &["gala.mjs", "worker.mjs", "x64wasm.mjs", "http.mjs", "page.mjs"];
+
+/// `cargo xtask wasm-page <dir>`: the page bundle, what the website
+/// publishes at gala-os.com/try/ (docs/GALA_WEB.md "The published page";
+/// WORKFLOW "The website"): the module (`gala_wasm.wasm`), the start
+/// menu's programs (`bundle.bin`, PAGE_PROGRAMS, nothing run at boot),
+/// the loader (PAGE_LOADER) and `manifest.json`, which names the commit
+/// and the build's date and lists each file's size and SHA-256 (the
+/// website's build checks every file against it). `<dir>` is made, or
+/// replaced when it holds an earlier page bundle; anything else there
+/// is refused.
+pub fn page(args: &[String]) -> Result {
+    const USAGE: &str = "usage: cargo xtask wasm-page <dir>";
+    let [dir] = args else { return Err(USAGE.into()) };
+    if dir.starts_with("--") {
+        return Err(USAGE.into());
+    }
+    let dir = PathBuf::from(dir);
+    if dir.exists() {
+        if !dir.join("manifest.json").exists()
+            && std::fs::read_dir(&dir).map_err(|e| format!("{dir:?}: {e}"))?.next().is_some()
+        {
+            return Err(format!(
+                "wasm-page: {dir:?} is not empty and holds no page bundle (manifest.json): not replaced"
+            ));
+        }
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("{dir:?}: {e}"))?;
+    }
+    let module = build()?;
+    let bundle = bundle(&Scenario { name: "wasm_page", cmdline: "", exit_status: 0, expect: &[] })?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{dir:?}: {e}"))?;
+    let js = root().join("wasm").join("js");
+    let mut files: Vec<(&str, PathBuf)> = vec![("gala_wasm.wasm", module), ("bundle.bin", bundle)];
+    files.extend(PAGE_LOADER.iter().map(|f| (*f, js.join(f))));
+    let mut listed = Vec::new();
+    let mut total = 0u64;
+    for (name, from) in &files {
+        let data = std::fs::read(from).map_err(|e| format!("{from:?}: {e}"))?;
+        std::fs::write(dir.join(name), &data).map_err(|e| format!("{dir:?}/{name}: {e}"))?;
+        total += data.len() as u64;
+        listed.push(format!(
+            "    {{ \"name\": \"{name}\", \"bytes\": {}, \"sha256\": \"{}\" }}",
+            data.len(),
+            tuf::hex(&super::sha256::digest(&data))
+        ));
+    }
+    let git = |args: &[&str]| -> Result<String> {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root())
+            .output()
+            .map_err(|e| format!("git {args:?}: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git {args:?} failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let commit = git(&["rev-parse", "HEAD"])?;
+    // Changes not committed make the bundle something no commit names.
+    let dirty = !git(&["status", "--porcelain", "--untracked-files=no"])?.is_empty();
+    let programs = PAGE_PROGRAMS
+        .iter()
+        .map(|(file, dir, _)| format!("\"C:/{dir}/{file}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let manifest = format!(
+        "{{\n  \"format\": 1,\n  \"commit\": \"{commit}\",\n  \"dirty\": {dirty},\n  \
+         \"built\": \"{}\",\n  \"cmdline\": \"presenter=test\",\n  \"programs\": [{programs}],\n  \
+         \"bytes\": {total},\n  \"files\": [\n{}\n  ]\n}}\n",
+        utc_now(),
+        listed.join(",\n")
+    );
+    std::fs::write(dir.join("manifest.json"), manifest).map_err(|e| format!("{dir:?}: {e}"))?;
+    eprintln!(
+        "xtask: wasm-page: {} ({} files, {:.1} MiB; commit {commit}{})",
+        dir.display(),
+        files.len() + 1,
+        total as f64 / (1024.0 * 1024.0),
+        if dirty { ", with changes not committed" } else { "" }
+    );
+    Ok(())
+}
+
+/// Now, as RFC 3339 in UTC to the second (the manifest's `built`).
+fn utc_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    tuf::Time(i64::try_from(secs).unwrap_or(0)).to_string()
+}

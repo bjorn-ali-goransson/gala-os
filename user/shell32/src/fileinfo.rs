@@ -7,6 +7,7 @@
 //! folder", "Application" for .exe, "<EXT> File" otherwise (no registry
 //! of file types yet).
 
+use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -162,6 +163,47 @@ fn name_part(path: &[u16]) -> &[u16] {
     &path[start.map_or(0, |i| i + 1)..]
 }
 
+/// What Explorer calls the kind of an item ("Local Disk", "File
+/// folder", "Application", "TXT File"): SHGetFileInfoW's SHGFI_TYPENAME
+/// and the property store's System.ItemTypeText.
+pub(crate) fn type_name(path: &[u16], folder: bool) -> Vec<u16> {
+    let name = name_part(path);
+    let ext = extension_of(name);
+    let lower = |c: u16| if (0x41..=0x5a).contains(&c) { c + 32 } else { c };
+    let upper = |c: u16| if (0x61..=0x7a).contains(&c) { c - 32 } else { c };
+    if path.len() <= 3 && path.get(1) == Some(&u16::from(b':')) {
+        return "Local Disk".encode_utf16().collect();
+    }
+    if folder {
+        return "File folder".encode_utf16().collect();
+    }
+    if ext.is_some_and(|e| e.len() == 3 && e.iter().map(|&c| lower(c)).eq("exe".encode_utf16())) {
+        return "Application".encode_utf16().collect();
+    }
+    match ext.filter(|e| !e.is_empty()) {
+        Some(e) => e.iter().map(|&c| upper(c)).chain(" File".encode_utf16()).collect(),
+        None => "File".encode_utf16().collect(),
+    }
+}
+
+/// The property store's System.ItemType: the extension with its dot for
+/// a file, "Directory" for a folder, as Windows' store answers.
+pub(crate) fn item_type(path: &[u16], folder: bool) -> Vec<u16> {
+    if folder {
+        return "Directory".encode_utf16().collect();
+    }
+    let name = name_part(path);
+    match name.iter().rposition(|&c| c == u16::from(b'.')) {
+        Some(i) if i > 0 => name[i..].to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// A name's extension, without its dot.
+fn extension_of(name: &[u16]) -> Option<&[u16]> {
+    name.iter().rposition(|&c| c == u16::from(b'.')).map(|i| &name[i + 1..])
+}
+
 fn copy(out: &mut [u16], s: impl Iterator<Item = u16>) {
     let mut n = 0;
     for c in s.take(out.len() - 1) {
@@ -199,7 +241,7 @@ pub extern "system" fn SHGetFileInfoW(
         a
     };
     let name = name_part(path);
-    let ext = name.iter().rposition(|&c| c == u16::from(b'.')).map(|i| &name[i + 1..]);
+    let ext = extension_of(name);
     let lower = |c: u16| if (0x41..=0x5a).contains(&c) { c + 32 } else { c };
     let is_exe =
         ext.is_some_and(|e| e.len() == 3 && e.iter().map(|&c| lower(c)).eq("exe".encode_utf16()));
@@ -240,18 +282,8 @@ pub extern "system" fn SHGetFileInfoW(
             copy(&mut fi.display_name, name.iter().copied());
         }
         if flags & SHGFI_TYPENAME != 0 {
-            let upper = |c: u16| if (0x61..=0x7a).contains(&c) { c - 32 } else { c };
-            if is_drive {
-                copy(&mut fi.type_name, "Local Disk".encode_utf16());
-            } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-                copy(&mut fi.type_name, "File folder".encode_utf16());
-            } else if is_exe {
-                copy(&mut fi.type_name, "Application".encode_utf16());
-            } else if let Some(e) = ext.filter(|e| !e.is_empty()) {
-                copy(&mut fi.type_name, e.iter().map(|&c| upper(c)).chain(" File".encode_utf16()));
-            } else {
-                copy(&mut fi.type_name, "File".encode_utf16());
-            }
+            let folder = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+            copy(&mut fi.type_name, type_name(path, folder).into_iter());
         }
     }
     if flags & SHGFI_SYSICONINDEX != 0 { list } else { 1 }

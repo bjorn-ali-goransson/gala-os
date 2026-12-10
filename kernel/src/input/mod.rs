@@ -7,7 +7,11 @@
 //! screen, or when the console session's desktop goes live without one
 //! (`presenter=`: a headless desktop still takes the local input).
 //!
-//! The keyboard and the mouse are found separately (`ps2::Devices`) and
+//! A USB keyboard and mouse (`crate::usb`, an xHCI controller's HID
+//! devices) and virtio-input devices are read in the same loop, their
+//! keys turned into the same set 1 scan codes and virtual keys.
+//!
+//! The PS/2 keyboard and mouse are found separately (`ps2::Devices`) and
 //! each is reported, because a machine may have one, the other, both or
 //! neither: this thread polls for as long as either answered. Nothing
 //! else rides on it -- the desktop's clock is its own thread
@@ -73,6 +77,15 @@ static EVENTS_READ: BytesRead = BytesRead {
     mouse: core::sync::atomic::AtomicU64::new(0),
 };
 
+/// The HID reports the input thread has read from USB devices: the
+/// keyboards', then the mice's. Its address is on the serial log
+/// (`input: usb reports read at`): xtask paces a screen check's input on
+/// it as on `BYTES_READ`.
+static USB_REPORTS_READ: BytesRead = BytesRead {
+    keyboard: core::sync::atomic::AtomicU64::new(0),
+    mouse: core::sync::atomic::AtomicU64::new(0),
+};
+
 /// The `input:` line (at the end of a run).
 pub fn log_stats() {
     use core::sync::atomic::Ordering::Relaxed;
@@ -102,7 +115,7 @@ fn ps2_setup() -> Option<(ps2::I8042, usize)> {
     // that silently ignores the keyboard.
     let Some(found) = controller.enable() else {
         crate::warn!(
-            "input: the PS/2 controller (ports 0x60 and 0x64) never answered: no local keyboard or mouse (a machine whose keyboard and mouse are USB alone has none until USB HID is driven)"
+            "input: the PS/2 controller (ports 0x60 and 0x64) never answered: no local keyboard or mouse (a machine whose keyboard and mouse are USB reads them through the xHCI controller: the `usb:` lines)"
         );
         return None;
     };
@@ -110,14 +123,14 @@ fn ps2_setup() -> Option<(ps2::I8042, usize)> {
         crate::info!("input: PS/2 keyboard scanning (set 1, the controller translating)");
     } else {
         crate::warn!(
-            "input: no PS/2 keyboard: nothing on the controller's first port acknowledged 0xf4 (enable scanning), so keys will not reach the desktop (a USB keyboard is not driven yet)"
+            "input: no PS/2 keyboard: nothing on the controller's first port acknowledged 0xf4 (enable scanning), so its keys will not reach the desktop (a USB keyboard's would: the `usb:` lines)"
         );
     }
     if found.mouse {
         crate::info!("input: PS/2 mouse reporting (wheel: {})", found.wheel);
     } else {
         crate::warn!(
-            "input: no PS/2 mouse: nothing on the controller's auxiliary port acknowledged 0xf6/0xf4 (defaults, enable reporting), so the pointer will not move (a USB mouse is not driven yet)"
+            "input: no PS/2 mouse: nothing on the controller's auxiliary port acknowledged 0xf6/0xf4 (defaults, enable reporting), so it will not move the pointer (a USB mouse would: the `usb:` lines)"
         );
     }
     if !found.keyboard && !found.mouse {
@@ -177,9 +190,17 @@ fn physical(at: usize) -> u64 {
 fn input_thread(_: usize) {
     let mut ps2 = ps2_setup();
     let mut devices = virtio_setup();
-    if ps2.is_none() && devices.is_empty() {
+    let usb = crate::usb::present();
+    if usb {
+        crate::info!(
+            "input: usb reports read at {:#x} (physical {:#x}; keyboard, mouse: two u64)",
+            core::ptr::addr_of!(USB_REPORTS_READ) as usize,
+            physical(core::ptr::addr_of!(USB_REPORTS_READ) as usize)
+        );
+    }
+    if ps2.is_none() && devices.is_empty() && !usb {
         crate::warn!(
-            "input: no PS/2 device and no virtio-input keyboard or mouse: nothing to read, the input thread stops"
+            "input: no PS/2 device, no virtio-input keyboard or mouse and no USB one: nothing to read, the input thread stops"
         );
         return;
     }
@@ -217,6 +238,29 @@ fn input_thread(_: usize) {
                     pointer(dx, dy, buttons, dz, &mut held, &mut mouse, &mut deliver);
                 }
             });
+        }
+        if usb {
+            let (k, m) = crate::usb::poll(|e| match e {
+                crate::usb::hid::Event::Key { usage, down } => {
+                    if let Some((scan, extended)) = crate::usb::hid::scan_code(usage) {
+                        let vk = crate::scancode::vk_of(scan, extended);
+                        if vk != 0 {
+                            key(vk, scan, extended, down, &mut mouse, &mut deliver);
+                        }
+                    }
+                }
+                crate::usb::hid::Event::Pointer { dx, dy, buttons, dz } => pointer(
+                    dx.into(),
+                    dy.into(),
+                    buttons,
+                    dz.into(),
+                    &mut held,
+                    &mut mouse,
+                    &mut deliver,
+                ),
+            });
+            USB_REPORTS_READ.keyboard.fetch_add(k, core::sync::atomic::Ordering::Release);
+            USB_REPORTS_READ.mouse.fetch_add(m, core::sync::atomic::Ordering::Release);
         }
         mouse.flush(&mut deliver);
         sched::sleep_ms(5);
@@ -273,7 +317,7 @@ fn virtio_key(e: virtio::Event) -> Option<(u8, u8, bool, bool)> {
         return None;
     }
     let (scan, extended) = crate::wayland::input::scan_code(u32::from(e.code))?;
-    let vk = vk_of(scan, extended);
+    let vk = crate::scancode::vk_of(scan, extended);
     (vk != 0).then_some((vk, scan, extended, e.value != 0))
 }
 
@@ -405,44 +449,6 @@ impl Packet {
     }
 }
 
-/// Scan code set 1 to virtual keys (US layout), without and with the E0
-/// prefix. 0: none.
-const VK: [u8; 0x59] = [
-    0, 0x1b, b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'0', 0xbd, 0xbb, 0x08,
-    0x09, // 0x00
-    b'Q', b'W', b'E', b'R', b'T', b'Y', b'U', b'I', b'O', b'P', 0xdb, 0xdd, 0x0d, 0x11, b'A',
-    b'S', // 0x10
-    b'D', b'F', b'G', b'H', b'J', b'K', b'L', 0xba, 0xde, 0xc0, 0x10, 0xdc, b'Z', b'X', b'C',
-    b'V', // 0x20
-    b'B', b'N', b'M', 0xbc, 0xbe, 0xbf, 0x10, 0x6a, 0x12, 0x20, 0x14, 0x70, 0x71, 0x72, 0x73,
-    0x74, // 0x30
-    0x75, 0x76, 0x77, 0x78, 0x79, 0x90, 0x91, 0x67, 0x68, 0x69, 0x6d, 0x64, 0x65, 0x66, 0x6b,
-    0x61, // 0x40
-    0x62, 0x63, 0x60, 0x6e, 0, 0, 0, 0x7a, 0x7b, // 0x50
-];
-
-fn vk_extended(code: u8) -> u8 {
-    match code {
-        0x1c => 0x0d,        // keypad Enter
-        0x1d => 0x11,        // right Ctrl
-        0x35 => 0x6f,        // keypad /
-        0x38 => 0x12,        // right Alt
-        0x47 => 0x24,        // Home
-        0x48 => 0x26,        // Up
-        0x49 => 0x21,        // Page Up
-        0x4b => 0x25,        // Left
-        0x4d => 0x27,        // Right
-        0x4f => 0x23,        // End
-        0x50 => 0x28,        // Down
-        0x51 => 0x22,        // Page Down
-        0x52 => 0x2d,        // Insert
-        0x53 => 0x2e,        // Delete
-        0x5b | 0x5c => 0x5b, // Windows keys
-        0x5d => 0x5d,        // Menu
-        _ => 0,
-    }
-}
-
 /// Keyboard bytes being decoded (set 1: a byte per key, bit 7 set on
 /// release, E0 before the extended keys).
 #[derive(Default)]
@@ -463,15 +469,9 @@ impl Keys {
         }
         let extended = core::mem::take(&mut self.extended);
         let (code, down) = (byte & 0x7f, byte & 0x80 == 0);
-        let vk = vk_of(code, extended);
+        let vk = crate::scancode::vk_of(code, extended);
         (vk != 0).then_some((vk, code, extended, down))
     }
-}
-
-/// The virtual key of set 1 make code `code` (`extended`: E0-prefixed);
-/// 0 for none.
-fn vk_of(code: u8, extended: bool) -> u8 {
-    if extended { vk_extended(code) } else { VK.get(usize::from(code)).copied().unwrap_or(0) }
 }
 
 #[cfg(test)]

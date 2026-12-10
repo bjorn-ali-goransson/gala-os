@@ -967,8 +967,28 @@ pub(crate) fn ctype1(c: u16) -> u16 {
     t
 }
 
-/// GetStringTypeW: CT_CTYPE1 classes; CT_CTYPE3 gives C3_ALPHA (0x8000)
-/// for letters; CT_CTYPE2 (bidirectional layout) is all zero here.
+/// The class of a character for one of GetStringTypeW's three types, or
+/// None for a type there is no such thing as. CT_CTYPE1 comes from
+/// Unicode properties (`ctype1`, which matches Windows for all 128 ASCII
+/// characters, measured); CT_CTYPE2 and CT_CTYPE3 come from the tables
+/// measured on real Windows over the whole Basic Multilingual Plane
+/// (`codepages::tables`), because they are Windows' own classification of
+/// a frozen Unicode version and no property reproduces them -- its
+/// CT_CTYPE2 places 2261 characters differently from today's
+/// bidirectional classes. Neither depends on the locale (measured under
+/// five thread locales), which is why GetStringTypeExW ignores its LCID.
+pub(crate) fn string_type(kind: u32, c: u16) -> Option<u16> {
+    match kind {
+        CT_CTYPE1 => Some(ctype1(c)),
+        CT_CTYPE2 => Some(super::codepages::ctype2(c)),
+        CT_CTYPE3 => Some(super::codepages::ctype3(c)),
+        _ => None,
+    }
+}
+
+/// GetStringTypeW: the CT_CTYPE1, CT_CTYPE2 (bidirectional class) or
+/// CT_CTYPE3 class of each character; a negative count takes the string
+/// up to its NUL and classes the NUL too.
 #[unsafe(no_mangle)]
 pub extern "system" fn GetStringTypeW(kind: u32, s: *const u16, n: i32, out: *mut u16) -> Bool {
     if s.is_null() || out.is_null() {
@@ -978,17 +998,8 @@ pub extern "system" fn GetStringTypeW(kind: u32, s: *const u16, n: i32, out: *mu
     let count = text.len() + usize::from(n < 0);
     for i in 0..count {
         let c = text.get(i).copied().unwrap_or(0);
-        let t = match kind {
-            CT_CTYPE1 => ctype1(c),
-            CT_CTYPE2 => 0,
-            CT_CTYPE3 => {
-                if ctype1(c) & 0x100 != 0 {
-                    0x8000
-                } else {
-                    0
-                }
-            }
-            _ => return fail_with(ERROR_INVALID_FLAGS, FALSE),
+        let Some(t) = string_type(kind, c) else {
+            return fail_with(ERROR_INVALID_FLAGS, FALSE);
         };
         // SAFETY: the caller's output of `count` units.
         unsafe { *out.add(i) = t };
@@ -1008,11 +1019,11 @@ pub extern "system" fn GetStringTypeExW(
     GetStringTypeW(kind, s, n, out)
 }
 
-/// IsDBCSLeadByte: gala's ANSI code page is UTF-8, which has no DBCS
-/// lead bytes.
+/// IsDBCSLeadByte: IsDBCSLeadByteEx of the ANSI code page, so that the
+/// two cannot disagree about what the ANSI page's lead bytes are.
 #[unsafe(no_mangle)]
-pub extern "system" fn IsDBCSLeadByte(_b: u8) -> Bool {
-    FALSE
+pub extern "system" fn IsDBCSLeadByte(b: u8) -> Bool {
+    super::text::IsDBCSLeadByteEx(super::codepages::CP_ACP, b)
 }
 
 // ---- Dates and times ----
