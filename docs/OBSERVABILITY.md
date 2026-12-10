@@ -947,6 +947,27 @@ took.
   signed`, `cabinet hash differs`, `signer's signature`, `timestamp`,
   `Authenticode policy`, ...), with crypt32's
   `crypt32.dll!AUTHENTICODE: <error>` naming the chain's error bits.
+  The revocation decision (crypt32, ARCHITECTURE "CRLs and
+  revocation"): every answer, "other", so a certificate refused -- or
+  accepted -- says what decided it: `crypt32.dll!revocation: revoked by
+  a CRL` (the entry's reason code as detail), `: good (a current CRL
+  does not list it)`, `: offline (every CRL of the issuer is out of
+  date)`, `: offline (no CRL from the distribution points)`, `: no CRL
+  to check it by`, and `: a CRL whose signature does not verify (not
+  used)`. The fetch names the URL it is about:
+  `crypt32.dll!revocation: CRL fetched from <url>` (the length of the
+  answer as detail), `: refused by <url>` (the HTTP status), `: no
+  answer from <url>` (winhttp's last error), `: no CRL in the answer
+  from <url>`, `: asked already, not asked again: <url>` (a URL is asked
+  once per process, answer or no answer, as Windows remembers both). A
+  distribution point gala does not fetch is unsupported: `: an https
+  distribution point (not fetched)`, `: an ldap distribution point (not
+  fetched)`, `: a distribution point of an unknown scheme`, `: OCSP not
+  asked (no CRL distribution point)`. With the chain engine's and
+  CertVerifyRevocation's own rows (`crypt32.dll!BASE: CRYPT_E_REVOKED`,
+  `crypt32.dll!CertVerifyRevocation: CRYPT_E_REVOCATION_OFFLINE`, ...)
+  the ledger of a run holds every revocation decision it made and where
+  the information behind it came from.
   The Software Protection Platform's client (sppc, ARCHITECTURE "Other
   DLLs"): every call, "other", as `sppc.dll!<function>(<case>)` (the
   SLIDTYPEs of a SLGetSLIDList, `sku to file`; the value name asked of

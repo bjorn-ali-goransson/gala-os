@@ -204,7 +204,10 @@ jobs:
   # Only main publishes. A pull request is built and checked above, which
   # is what makes a broken site fail before it is live.
   deploy:
-    if: github.event_name != 'pull_request' && needs.build.result == 'success'
+    # always(): a job is skipped when any job before it in the chain was
+    # skipped (`newer`, outside a schedule) unless its condition names a
+    # status function, whatever else the condition says.
+    if: always() && github.event_name != 'pull_request' && needs.build.result == 'success'
     needs: build
     runs-on: ubuntu-26.04
     permissions:

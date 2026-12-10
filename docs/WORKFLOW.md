@@ -2350,7 +2350,11 @@ where the site learns it.
   published whole (both languages' pages, the service worker in both
   scopes, the home pages' links, the sitemap entry, every file of the
   bundle its manifest's and from a commit's tree), then runs
-  `check-try` on the result.
+  `check-try` on the result. Every job after `newer` (which runs only on
+  the schedule) needs `always()` in its condition: GitHub skips a job
+  when any job before it in the chain was skipped unless its condition
+  names a status function, so without it a merge builds the site and
+  never deploys it.
 
 ### API coverage
 
@@ -4179,20 +4183,34 @@ on `user/http_client`: a change to the engine boots both scenarios.
   A file of `gala\roots` or `gala\ca` crypt32 cannot decode is
   recorded as `crypt32.dll!machine store (a certificate or CRL that
   does not decode)`.
-- Revocation is checked offline: crypt32 takes CRLs from gala's CA
-  store, `C:\Windows\System32\gala\ca` (a scenario ships its CRLs
-  there with an EXTRA_MODULES line, as schannel_test does `ca.crl`), the
-  caller's stores and hAdditionalStore, and fetches nothing. A refused
-  certificate leaves `crypt32.dll!SSL: CRYPT_E_REVOKED` (or
+- Revocation: crypt32 looks for the issuer's CRLs in gala's CA store,
+  `C:\Windows\System32\gala\ca` (a scenario ships its CRLs there with
+  an EXTRA_MODULES line, as schannel_test does `ca.crl`), the caller's
+  stores and hAdditionalStore, then among those already fetched in the
+  process, and then fetches from the distribution points the certificate
+  names (http only, over winhttp; nothing is fetched with a cache-only
+  flag). A CRL at hand decides for a certificate that names no
+  distribution point too, in either direction (measured): a point says
+  where a CRL is published, not whether one that is there counts. A
+  refused certificate leaves `crypt32.dll!SSL: CRYPT_E_REVOKED` (or
   CRYPT_E_REVOCATION_OFFLINE: 0x1000040 in the bits; or
-  CRYPT_E_NO_REVOCATION_CHECK: 0x40, a certificate naming no CRL
-  distribution point, which is never checked by CRL);
-  `crypt32.dll!revocation: CRL not fetched (offline only)` says no CRL of
-  its issuer was there (OCSP: `OCSP not asked`); `crypt32.dll!revocation:
-  a CRL whose signature does not verify` (or of another scope) says a CRL
-  there was not used.
-  Schannel returns the CRYPT_E_* status itself (curl prints
-  `CRYPT_E_REVOKED (0x80092010)`, exit 35).
+  CRYPT_E_NO_REVOCATION_CHECK: 0x40, nothing said where to look and no
+  CRL at hand covered it); the `crypt32.dll!revocation: ...` rows say
+  what decided it and, where there was a fetch, which URL answered what
+  (OBSERVABILITY "Missing-features ledger"). Schannel returns the
+  CRYPT_E_* status itself (curl prints `CRYPT_E_REVOKED (0x80092010)`,
+  exit 35).
+- `revocation_test` is the fetching test, and needs nothing of the
+  scenario: it runs its own HTTP server on 127.0.0.1:8460 over ws2_32
+  and answers the distribution points of its own certificates
+  (`user/revocation_test/certs/make.sh`, host openssl 3.x: four CAs,
+  because a CRL once fetched decides for every certificate of its issuer
+  afterwards, so a case that must see the fetch itself needs an issuer
+  the cache has not seen; fixed validity 2025-2125, keys not kept). Its
+  expectations were measured against this host's crypt32 one case at a
+  time (`certutil -urlcache * delete` between runs, since Windows'
+  retrieval cache is on disk and per user), and its cases run in a fixed
+  order: moving one changes what the cache holds for the next.
 - The chain engine's own tests are `cert_test`'s chain part
   (`user/cert_test/src/chain.rs`) with certificates made once by
   `user/cert_test/chain/make.sh` (RSA root, ECDSA P-384 intermediate,
