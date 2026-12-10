@@ -877,50 +877,32 @@ fn global_options(c: &mut Checks) -> Result<(), u32> {
         // refuses it with E_FAIL, so only the answer is checked here and
         // not the value a fresh process reads for it.
         c.eq(hr(global_query(g, 2, &mut v)), S_OK)?;
+        // Property 7, which no public header names: the pinned build
+        // answers the read with an address of its own and gala with a
+        // zero, so the answer is checked and the value is not.
+        let mut v = 7usize;
+        c.eq(hr(global_query(g, 7, &mut v)), S_OK)?;
         for property in [0u32, 9, 10] {
             let mut v = 7usize;
             c.eq(hr(global_query(g, property, &mut v)), E_INVALIDARG)?;
         }
         c.eq(hr(global_query(g, 1, core::ptr::null_mut())), E_INVALIDARG)?;
 
-        // Measuring the pinned build, which answers two of these
-        // differently from the later one the expectations were taken on:
-        // every property's Query and every Set below, printed before the
-        // checks so that one run names every answer instead of one answer
-        // a run. The Queries change nothing and the Sets are the same
-        // calls the checks make, in the same order, so repeating them
-        // alters nothing. Delete once the answers are pinned.
-        for property in 0u32..=10 {
-            let mut v = 7usize;
-            let r = hr(global_query(g, property, &mut v));
-            out(b"com_test: measure query ");
-            out(&hex(property));
-            out(b" hr ");
-            out(&hex64(r));
-            out(b" value ");
-            out(&hex64(v as u64));
-            out(b"\r\n");
-        }
-        for (property, value) in [(1u32, 2usize), (3, 1), (5, 1), (0, 0), (9, 0), (1, 99)] {
-            let r = hr(global_set(g, property, value));
-            out(b"com_test: measure set ");
-            out(&hex(property));
-            out(b" to ");
-            out(&hex64(value as u64));
-            out(b" hr ");
-            out(&hex64(r));
-            out(b"\r\n");
-        }
-
         // What Office sets. The value is checked as well as the property.
+        // The private RPC thread pool Office asks for is the one Set this
+        // build refuses: the property has to be set before anything
+        // marshals, and COM has its channel up before a program holds the
+        // object (the RPC facility's 1764, RPC_S_CANNOT_SUPPORT).
         c.eq(hr(global_set(g, 1, 2)), S_OK)?; // DONOT_HANDLE_ANY
-        c.eq(hr(global_set(g, 3, 1)), S_OK)?; // PRIVATE_POOL
+        c.eq(hr(global_set(g, 3, 1)), 0x8001_06e4)?; // PRIVATE_POOL: refused
         c.eq(hr(global_set(g, 5, 1)), S_OK)?; // STRONG
         c.eq(hr(global_set(g, 0, 0)), E_INVALIDARG)?;
         c.eq(hr(global_set(g, 9, 0)), E_INVALIDARG)?;
         c.eq(hr(global_set(g, 1, 99)), E_INVALIDARG)?;
 
-        // The three Sets took, and the refused one left the property alone.
+        // The two Sets that took, and the three refusals left their
+        // properties alone (the thread pool's reads back the PRIVATE_POOL
+        // it already held).
         for (property, want) in [(1u32, 2u64), (3, 1), (5, 1)] {
             let mut v = 7usize;
             c.eq(hr(global_query(g, property, &mut v)), S_OK)?;

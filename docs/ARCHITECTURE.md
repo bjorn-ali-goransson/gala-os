@@ -7741,13 +7741,25 @@ What CoreCLR imports, and what UI Automation needs (`com_test`,
   process, so an object made after a Set reads what was set; the
   properties are 1..=8 and a number outside that range is E_INVALIDARG,
   as are a value outside a property's enumeration and a Query with
-  nowhere to put the answer; COMGLB_APPID is not readable at all
-  (E_FAIL). The defaults are the ones Windows answers rather than the
-  ones it documents: PRIVATE_POOL for the RPC thread pool and HYBRID for
-  the unmarshaling policy, 0 for the rest. A value is kept and read back
-  and nothing acts on it, which the row `ole32.dll!IGlobalOptions::Set
-  (kept, no effect)` says: gala has no exception handling to turn off,
-  no RPC thread pool and no unmarshaling to police.
+  nowhere to put the answer; COMGLB_APPID reads back on the pinned
+  build, where a later one refuses the read with E_FAIL, so only that
+  the read is answered is pinned - as it is for property 7, which the
+  pinned build answers with an address of its own and gala with a zero.
+  The defaults are the ones Windows answers rather than the ones it
+  documents: PRIVATE_POOL for the RPC thread pool and HYBRID for the
+  unmarshaling policy, 0 for the rest. A value is kept and read back and
+  nothing acts on it, which the row `ole32.dll!IGlobalOptions::Set(kept,
+  no effect)` says: gala has no exception handling to turn off and no
+  unmarshaling to police. COMGLB_RPC_THREADPOOL_SETTING is the exception
+  and is refused instead, with the RPC facility's 1764
+  (RPC_S_CANNOT_SUPPORT, 0x800106e4) and the row
+  `ole32.dll!IGlobalOptions::Set(no RPC thread pool)`: there is no pool
+  here to switch, a kept value would read back as a private pool that
+  does not exist, and the pinned build refuses the switch as well,
+  because the property has to be set before anything marshals and COM
+  has brought its channel up before it hands the program the object.
+  Word's OLE start-up asks for the private pool and carries on without
+  it.
 - **Compound files** (`storage.rs`, `stg_test`, measured against
   Windows 11), read-only: StgOpenStorage and StgIsStorageFile over a
   file on disk (MS-CFB), with the IStorage, IStream and IEnumSTATSTG

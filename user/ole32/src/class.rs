@@ -42,9 +42,13 @@
 //! measured, `com_test`). Every property in range reads back, COMGLB_APPID
 //! included: the pinned build answers its Query, where a later build
 //! refuses the read with E_FAIL, so what a fresh process reads for it is
-//! not pinned -- only that the read is answered. A value
-//! is kept and read back and nothing acts on it: gala has no exception
-//! handling to turn off, no RPC thread pool and no unmarshaling to police.
+//! not pinned -- only that the read is answered, which is also all that is
+//! pinned for property 7, where the pinned build answers an address of its
+//! own and gala a zero. A value is kept and read back and nothing acts on
+//! it: gala has no exception handling to turn off and no unmarshaling to
+//! police. The one property that is refused rather than kept is
+//! COMGLB_RPC_THREADPOOL_SETTING, which the pinned build refuses too by the
+//! time a program can reach it.
 
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -927,6 +931,19 @@ const OPTIONS_MAX: [usize; 9] = [
     usize::MAX,
 ];
 
+/// COMGLB_RPC_THREADPOOL_SETTING: which RPC thread pool the process's
+/// objects are served on.
+const COMGLB_RPC_THREADPOOL_SETTING: u32 = 3;
+
+/// The RPC facility's 1764 (RPC_S_CANNOT_SUPPORT in the public headers,
+/// "the requested operation is not supported"): what the pinned build
+/// answers a Set of COMGLB_RPC_THREADPOOL_SETTING with (measured,
+/// `com_test`). The documentation says the property has to be set before
+/// anything marshals, and by the time a program holds the object COM
+/// handed it the channel is already up, so this is the answer every
+/// program can actually get.
+const POOL_NOT_SUPPORTED: HResult = 0x8001_06e4u32 as i32;
+
 /// A property's slot and the largest value it takes, or None when the
 /// number is not a property.
 fn option(property: u32) -> Option<(&'static AtomicUsize, usize)> {
@@ -1101,6 +1118,18 @@ extern "system" fn options_set(_this: *mut GlobalOptions, property: u32, value: 
     if value > max {
         missing(b"ole32.dll!IGlobalOptions::Set(not a value of the property)", value as u64);
         return E_INVALIDARG;
+    }
+    // The thread pool is the one setting gala cannot even pretend to
+    // keep: there is no RPC thread pool here to switch, and a kept value
+    // would read back as a private pool that does not exist. The pinned
+    // build refuses the switch as well (its RPC channel is up before the
+    // program has the object), so the refusal is both the honest answer
+    // and the measured one. Only a valid value's refusal is measured; a
+    // value outside the property's enumeration is E_INVALIDARG above, as
+    // it is for every other property.
+    if property == COMGLB_RPC_THREADPOOL_SETTING {
+        missing(b"ole32.dll!IGlobalOptions::Set(no RPC thread pool)", value as u64);
+        return POOL_NOT_SUPPORTED;
     }
     slot.store(value, Ordering::Relaxed);
     missing(b"ole32.dll!IGlobalOptions::Set(kept, no effect)", u64::from(property));
