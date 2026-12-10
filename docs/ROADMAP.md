@@ -843,7 +843,7 @@ Office Deployment Tool: item OF), FileZilla (`TimKosse.FileZilla.Client`),
 .NET (`Microsoft.DotNet.SDK.9`), Python (`Python.Python.3.13`), Chromium
 (`Hibbiki.Chromium`), Git (`Git.Git`), 7-Zip (`7zip.7zip`).
 
-**Done**: steps 1 and 2. The start menu lists gala's Command Prompt
+**Done**: steps 1 and 2, and the Command Prompt's prompt. The start menu lists gala's Command Prompt
 (System32's cmd.exe, else C:\gala's) and the catalog: each entry a name,
 a winget id and where its installer puts the program (checked against
 the winget-pkgs manifests: user scope under %LOCALAPPDATA% first, then
@@ -865,6 +865,14 @@ tests, scenario `start_menu` (start_menu_test and a screen check: the
 tiles, the Command Prompt clicked, 7-Zip's install started with no
 console window of its own, its tile's bar red when it failed and its
 notification above the notification area).
+The Command Prompt's tile gives a working prompt: gala's cmd.exe
+(ARCHITECTURE "Other DLLs and programs") prints its banner and
+its prompt, reads lines through the console's cooked mode and runs
+them (`cd`, `dir`, `set`, `type`, `ver`, `echo`, `&&`/`||`, programs
+with their exit code in `%ERRORLEVEL%`, `exit`); scenarios `cmd_prompt`
+(QEMU) and `wasm_cmd` (the browser build) click the tile, type at the
+prompt and check what cmd printed, and `cmd_test` checks the prompt
+against Windows' cmd through a file as standard input.
 TimKosse.FileZilla.Client is not in winget-pkgs today: its tile's bar
 turns red and `gala install`'s "no package" is in the log (the portable
 C:\filezilla placement of the FileZilla scenarios still counts as
@@ -878,10 +886,10 @@ a screenshot):
    anything installed appears without a catalog entry; the catalog then
    only names what can be installed. With SH, all of this moves to
    `shasha.exe`.
-2. gala's cmd.exe has no interactive prompt yet (only `/c`): the
-   Command Prompt's window says so and cmd ends (ledger
-   `cmd.exe!interactive prompt`). The prompt (reading lines from the
-   console, the internal commands it has) makes the tile useful.
+2. The Command Prompt starts in C:\Windows\System32 (`process::launch`
+   gives a program started from the menu its own directory); Windows'
+   shortcut starts it in the user's profile (`%HOMEDRIVE%%HOMEPATH%`).
+   The tiles want a working directory of their own.
 3. A scenario that installs a catalog package on a click from a source
    the test serves (needs a way to give the boot user's environment
    `%GALA_WINGET_SOURCE%`; the kernel's initial environment is fixed),
@@ -1222,12 +1230,12 @@ server, an interactive shell, file transfer, forwarding, a client.
 
 **Next**:
 1. sshd in the Docker/server image.
-2. The shell: an interactive prompt in gala's cmd.exe (busybox sh is
-   the shell today); resize over ssh exercised (the scenario's client
-   has no tty, sshd sends a 0 x 0 resize); full-screen programs that
-   draw with the cell APIs (SetConsoleCursorPosition,
-   WriteConsoleOutput) reaching the terminal (only VT text does now);
-   `gala` commands in the shell.
+2. The shell: gala's cmd.exe in place of busybox sh (its prompt
+   exists, CP step 5, without batch files yet); resize over ssh
+   exercised (the scenario's client has no tty, sshd sends a 0 x 0
+   resize); full-screen programs that draw with the cell APIs
+   (SetConsoleCursorPosition, WriteConsoleOutput) reaching the terminal
+   (only VT text does now); `gala` commands in the shell.
 3. File transfer: permissions (scp -p's mode, ACLs), large files (more
    than the 300 KiB the scenarios move).
 4. Port forwarding: dynamic (`ssh -D`), agent forwarding if cheap.
@@ -1289,9 +1297,18 @@ console later.
 4. Logon: the prompt asks for a user and password (LogonUserW, as
    sshd's password logon) and runs the shell in that user's token and
    profile; a test-only flag skips it for scenarios.
-5. gala's cmd.exe as the shell: its interactive prompt (`PROMPT`, line
-   editing through the console's cooked mode, `cd`, `dir`, `set`,
-   batch files), shared with SSH step 2; busybox sh until then.
+5. gala's cmd.exe as the shell. Its interactive prompt is there
+   (`PROMPT`, lines through the console's cooked mode or from a pipe,
+   `cd`, `dir`, `set`, `type`, `&`/`&&`/`||`, programs and
+   `%ERRORLEVEL%`: ARCHITECTURE "Other DLLs and programs", scenarios
+   `cmd_prompt`, `wasm_cmd`, `cmd_test`). What a shell still needs,
+   each in the ledger as `cmd.exe!...` when used: batch files with
+   `if`, `for`, `goto`, `call`, `setlocal`; pipelines and `( )` blocks;
+   `copy`, `del`, `md`, `rd`, `ren`, `move`, `pushd`/`popd`, `start`,
+   `set /a` and `/p`; line editing beyond Backspace (arrows, history:
+   the cooked read in `nt::conhost`) and Ctrl+C dropping a typed line.
+   Then it replaces busybox sh as the shell of SSH step 2 and of the
+   sources above.
 
 **Done when**: a scenario per source (serial, screen, gala-um) logs in,
 runs a program from cmd.exe's prompt and exits cleanly.

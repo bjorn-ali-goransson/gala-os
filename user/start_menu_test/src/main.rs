@@ -12,7 +12,7 @@
 //!   there too, so Windows' place is preferred to C:\gala) and no
 //!   catalog entry: none is installed.
 //! - A click on the Command Prompt's tile starts cmd.exe with its own
-//!   console window (conhost.exe), which stays when cmd ends.
+//!   console window (conhost.exe), where cmd's prompt waits.
 //! - A click on 7-Zip's tile (not installed: a download badge) starts
 //!   `gala install 7zip.7zip` in another console window, which stays
 //!   after gala ends (its output in view) until it is closed (Alt+F4).
@@ -296,9 +296,8 @@ pub extern "C" fn mainCRTStartup() -> ! {
     out(b"start_menu_test: listed\r\n");
     // The screen check clicks the tiles now.
     out(b"start_menu_test: ready\r\n");
-    // 3: the Command Prompt's tile: cmd.exe's console window (gala's
-    // cmd has no interactive prompt yet: it says so there and ends; the
-    // window stays).
+    // 3: the Command Prompt's tile: cmd.exe's console window, where
+    // cmd's prompt waits for a line (scenario cmd_prompt types at it).
     let (seen, o) = wait_for(240, |o| o.count_lines_ending(b"conhost.exe") >= 1);
     if !seen {
         fail(3, 0, &o);

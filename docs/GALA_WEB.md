@@ -15,7 +15,8 @@ rest in the interpreter (ARCHITECTURE "The translator to WebAssembly",
 (`wasm_<program>`); GUI programs show their windows on the canvas
 (`wasm_gui_test`: gui_test_headless's screen check) and start from the
 desktop (`wasm_launch`: the start menu's tiles, Win+E: gui_test, File
-Explorer, Task Manager); the website publishes the page ("The published
+Explorer, Task Manager; `wasm_cmd`: the Command Prompt's tile and
+commands typed at gala's cmd.exe in its console window); the website publishes the page ("The published
 page").
 
 ## Commands

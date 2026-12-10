@@ -250,7 +250,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Consoles and remote shells",
         path: "user/conhost, user/cmd",
         status: "works",
-        what: "gala's conhost.exe and cmd.exe, console windows on the desktop, and pseudo consoles for SSH logins.",
+        what: "gala's conhost.exe and cmd.exe: console windows on the desktop, the Command Prompt's interactive prompt (cd, dir, set, type, programs), and pseudo consoles for SSH logins.",
       },
       {
         name: "Sessions",

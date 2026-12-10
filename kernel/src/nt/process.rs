@@ -2129,9 +2129,13 @@ pub fn launch(
         token,
         console,
     })
-    .map_err(|e| match e {
-        LoadError::Pe(_) => NtStatus::INVALID_IMAGE_FORMAT,
-        _ => NtStatus::NO_MEMORY,
+    .map_err(|e| {
+        // The status folds most causes into NO_MEMORY: the log keeps which.
+        crate::warn!("process: launching {path} failed: {e:?}");
+        match e {
+            LoadError::Pe(_) => NtStatus::INVALID_IMAGE_FORMAT,
+            _ => NtStatus::NO_MEMORY,
+        }
     })?;
     Ok(process.id)
 }

@@ -110,6 +110,27 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP SM step 2 on the page: the start menu's Command Prompt,
+        // gala's cmd.exe interpreted in its console window, typed at
+        // (CMD_PROMPT_SCREEN, as `cmd_prompt` on QEMU): `ver`, `dir`, `cd
+        // ..`, a program run from the prompt and its exit code, `exit 3`.
+        name: "wasm_cmd",
+        cmdline: "presenter=test",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "desktop: start menu starts Command Prompt: C:\\Windows\\System32\\cmd.exe",
+            "Microsoft Windows [Version 10.0.26100.1]",
+            "gala's own cmd.exe, written from Microsoft's documentation.",
+            " Volume Serial Number is ",
+            " Directory of C:\\",
+            " Dir(s) ",
+            "level 5",
+            "exited with status 0x00000005",
+            "exited with status 0x00000003",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
         // ROADMAP WA milestone 4: a GUI program on the canvas: gui_test's
         // window on the console session's desktop, interpreted, with
         // gui_test_headless's screen check (GUI_TEST_SCREEN: its window,
@@ -404,7 +425,8 @@ const PAGE_PROGRAMS: &[(&str, &str, &[&str])] = &[
 
 /// The scenarios whose bundle is the page's (PAGE_PROGRAMS beside what
 /// `run=` names): those that check what the browser page offers.
-const PAGE_SCENARIOS: &[&str] = &["wasm_gui_test", "wasm_launch", "wasm_serve", "wasm_page"];
+const PAGE_SCENARIOS: &[&str] =
+    &["wasm_gui_test", "wasm_launch", "wasm_cmd", "wasm_serve", "wasm_page"];
 
 /// PAGE_PROGRAMS's files and their DLLs.
 fn page_files() -> Result<Vec<(String, String, PathBuf)>> {

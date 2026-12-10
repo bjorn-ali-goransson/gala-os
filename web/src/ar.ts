@@ -312,8 +312,8 @@ export const ar: Record<string, string> = {
     "شجرة واحدة لمحركات أقراص Windows ولكل توزيعة Linux، مع البحث والنسخ واللصق وإعادة التسمية والحذف، والخصائص مع أذونات Linux، ومجلدات تتحدّث مباشرة.",
   "The Desktop folder and the Recycle Bin, context menus, the Open and Save dialogs programs use, drag and drop with progress, and thumbnails.":
     "مجلد سطح المكتب وسلة المحذوفات، وقوائم السياق، ومربعا حوار الفتح والحفظ اللذان تستخدمهما البرامج، والسحب والإفلات مع شريط التقدّم، والصور المصغّرة.",
-  "gala's conhost.exe and cmd.exe, console windows on the desktop, and pseudo consoles for SSH logins.":
-    "conhost.exe وcmd.exe الخاصان بـ gala، ونوافذ وحدة التحكم على سطح المكتب، ووحدات تحكم زائفة لتسجيلات الدخول عبر SSH.",
+  "gala's conhost.exe and cmd.exe: console windows on the desktop, the Command Prompt's interactive prompt (cd, dir, set, type, programs), and pseudo consoles for SSH logins.":
+    "conhost.exe وcmd.exe الخاصان بـ gala: نوافذ وحدة التحكم على سطح المكتب، وسطر الأوامر التفاعلي في موجه الأوامر (cd وdir وset وtype وتشغيل البرامج)، ووحدات تحكم زائفة لتسجيلات الدخول عبر SSH.",
   "Services in session 0 and users in their own, as on Windows: each session with its own desktop, window stations and named objects, SSH logins, and the screen switched between sessions.":
     "الخدمات في الجلسة 0 والمستخدمون في جلساتهم الخاصة، كما في Windows: لكل جلسة سطح مكتبها ومحطات نوافذها وكائناتها المسمّاة، وتسجيلات الدخول عبر SSH، وتبديل الشاشة بين الجلسات.",
   "A session's desktop over RDP, so Windows' own Remote Desktop clients connect to it, a session manager, and sessions carried across a handover.":

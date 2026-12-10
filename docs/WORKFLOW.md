@@ -1693,7 +1693,8 @@ WebAssembly" below) from a bundle xtask makes
 (`target/wasm/<scenario>.bundle.bin`), node-run.mjs exiting with the
 program's status, which the scenario compares; `wasm_gui_test` and
 `wasm_launch` are GUI programs' screen checks (a program's window,
-programs started from the desktop), with the page's bundle (about 100
+programs started from the desktop), `wasm_cmd` `cmd_prompt`'s (keys
+typed at the Command Prompt), with the page's bundle (about 100
 s for all of them on 4 processors). A failed program scenario's command
 is printed: rerun it as is. The bundle takes each program from
 `user/bin`, not from a fresh build: after changing a test program, run
