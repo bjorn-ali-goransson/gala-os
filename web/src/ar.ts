@@ -1044,8 +1044,8 @@ export const ar: Record<string, string> = {
     "gala في متصفح الويب: واجهة خلفية بـWebAssembly",
   "The gala kernel compiled to WebAssembly, running in a browser tab: its desktop on a canvas and real 64-bit Windows programs on its start menu, interpreted. Nothing to install.":
     "نواة gala مترجمة إلى WebAssembly، تعمل في لسان من ألسنة المتصفح: سطح مكتبها على canvas، وبرامج Windows حقيقية بـ64 بت في قائمة ابدأ، تعمل بالتفسير. لا شيء لتثبيته.",
-  "The real gala kernel in a browser tab, compiled to WebAssembly, running real Windows programs. Slow on purpose.":
-    "نواة gala الحقيقية في لسان متصفح، مترجمة إلى WebAssembly، تشغّل برامج Windows حقيقية. بطيئة عن قصد.",
+  "The real gala kernel in a browser tab, compiled to WebAssembly, running real Windows programs.":
+    "نواة gala الحقيقية في لسان متصفح، مترجمة إلى WebAssembly، تشغّل برامج Windows حقيقية.",
   "Installing the page's service worker, then reloading once…":
     "تثبيت عامل الخدمة (service worker) الخاص بالصفحة، ثم إعادة تحميلها مرة واحدة…",
   "Downloading: {got} of {total}":
@@ -1064,8 +1064,8 @@ export const ar: Record<string, string> = {
     "أُعيد تحميل الصفحة تحت عامل الخدمة الخاص بها، لكنها ما زالت غير معزولة عن المصادر الأخرى (cross-origin isolated)، ولم يفعل هذا المتصفح ذلك لها.",
   "it lacks {what}.":
     "ينقصه {what}.",
-  "The real kernel, running in this tab. Slow for now.":
-    "النواة الحقيقية، تعمل في هذا التبويب. بطيئة حاليًا.",
+  "The real kernel, running in this tab.":
+    "النواة الحقيقية، تعمل في هذا التبويب.",
   "A program asked for {url}, but the browser gave this page no answer it may read: the server does not let other sites' pages read its answers (CORS), or there was no answer at all.":
     "طلب برنامج {url}، لكن المتصفح لم يعطِ هذه الصفحة جوابًا يحق لها قراءته: إما أن الخادم لا يسمح لصفحات المواقع الأخرى بقراءة أجوبته (CORS)، وإما أنه لم يكن ثمة جواب أصلًا.",
   "A program asked for {url}, but a secure page may not make plain http requests; the program would need the https address.":
@@ -1086,8 +1086,8 @@ export const ar: Record<string, string> = {
     "أخفِ سجل النواة",
   "This is the gala kernel itself, compiled to WebAssembly and running in this tab: the same NT layer, window manager and desktop that boot on a PC, drawn on a canvas. The programs on its start menu are real 64-bit Windows programs, their x86-64 code interpreted one instruction at a time and, where it runs often, translated to WebAssembly.":
     "هذه نواة gala نفسها، مترجمة إلى WebAssembly وتعمل في هذا اللسان: طبقة NT نفسها، ومدير النوافذ وسطح المكتب نفسهما اللذان يُقلعان على الحاسوب، مرسومة على canvas. والبرامج في قائمة ابدأ برامج Windows حقيقية بـ64 بت، يفسّر شيفرتها x86-64 مفسّرٌ تعليمةً تعليمةً، ويُترجَم ما يتكرر تنفيذه منها إلى WebAssembly.",
-  "Slow on purpose. The kernel and the desktop run as WebAssembly, close to native speed, but a Windows program's code is interpreted until it has run often enough to be translated to WebAssembly: File Explorer takes about eight seconds to open, and Task Manager longer. Translating more of x86-64, and off the program's thread, is next.":
-    "بطيئة عن قصد. النواة وسطح المكتب يعملان بـWebAssembly بسرعة قريبة من السرعة الأصلية، أما شيفرة برنامج Windows فتُفسَّر إلى أن يتكرر تنفيذها بما يكفي لتُترجَم إلى WebAssembly: يستغرق مستكشف الملفات نحو ثماني ثوانٍ ليفتح، ومدير المهام أطول. والخطوة التالية ترجمة المزيد من x86-64، وخارج خيط البرنامج.",
+  "The kernel and the desktop run as WebAssembly, close to native speed. A Windows program's x86-64 code is translated to WebAssembly as it runs: the Command Prompt's window is up about two seconds after its tile is clicked, File Explorer's about three.":
+    "تعمل النواة وسطح المكتب بـWebAssembly بسرعة قريبة من السرعة الأصلية. وتُترجَم شيفرة x86-64 لبرنامج Windows إلى WebAssembly أثناء تشغيله: تظهر نافذة موجّه الأوامر بعد نحو ثانيتين من النقر على مربّعه، ونافذة مستكشف الملفات بعد نحو ثلاث.",
   "Start gala":
     "شغّل gala",
   "Downloads about {size} the first time.":

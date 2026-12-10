@@ -162,7 +162,7 @@ export function llmsText(): string {
   out.push("");
   out.push(browser.lede);
   out.push("");
-  out.push(browser.slow);
+  out.push(browser.speed);
   out.push("");
   for (const w of browser.what) out.push(`- ${w}`);
   out.push("");
