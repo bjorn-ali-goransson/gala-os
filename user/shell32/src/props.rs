@@ -39,11 +39,12 @@ use core::sync::atomic::AtomicU32;
 use shellns::{Guid, Item};
 
 use super::namespace::{
-    E_NOINTERFACE, E_POINTER, HResult, Head, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
-    SIGDN_PARENTRELATIVEEDITING, SIGDN_PARENTRELATIVEPARSING, attributes_of, boxed, desktop_dir,
-    find_one, free, iid, items_of, name_of, put, query, resolve, task_string, this, wstr,
+    E_NOINTERFACE, E_NOTIMPL, E_POINTER, HResult, Head, SIGDN_DESKTOPABSOLUTEPARSING,
+    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEEDITING, SIGDN_PARENTRELATIVEPARSING, attributes_of,
+    boxed, desktop_dir, find_one, free, iid, items_of, name_of, put, query, resolve, task_string,
+    this, wstr,
 };
-use super::{E_INVALIDARG, E_OUTOFMEMORY, S_OK, unsupported};
+use super::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, S_OK, reached, unsupported};
 use crate::link::VTable;
 
 /// HRESULT_FROM_WIN32(ERROR_NOT_FOUND): a typed getter of a value the
@@ -135,8 +136,25 @@ const RECYCLE: Guid =
 const PKEY_RECYCLE_DELETED_FROM: PropertyKey = key(RECYCLE, 2);
 const PKEY_RECYCLE_DATE_DELETED: PropertyKey = key(RECYCLE, 3);
 
-/// GETPROPERTYSTOREFLAGS: anything but the read-only default is a gap.
+/// GETPROPERTYSTOREFLAGS. The flags a parsing name's store answers for
+/// are measured on Windows and kept by `shell32_test`: the ones below
+/// have each their own answer, a flag outside GPS_MASK_VALID is
+/// E_INVALIDARG, and every other flag of the mask gives the same
+/// read-only store GPS_DEFAULT does.
 const GPS_DEFAULT: u32 = 0;
+/// A property handler's store: the file format's business, nothing gala
+/// has (E_FAIL for a file, E_NOINTERFACE for a folder, as on Windows).
+const GPS_HANDLERPROPERTIESONLY: u32 = 0x1;
+/// A writable store, which is the handler's as well.
+const GPS_READWRITE: u32 = 0x2;
+/// An empty writable store of its own, which gala has not got.
+const GPS_TEMPORARY: u32 = 0x4;
+/// The shell's extrinsic store (E_FAIL for a file and for a folder).
+const GPS_EXTRINSICPROPERTIESONLY: u32 = 0x400;
+/// An empty read-only store of its own, which gala has not got.
+const GPS_VOLATILEPROPERTIESONLY: u32 = 0x1000;
+/// Every flag the pinned build takes; anything else is E_INVALIDARG.
+const GPS_MASK_VALID: u32 = 0x1fff;
 
 // ---- The values -------------------------------------------------------------
 
@@ -259,10 +277,20 @@ pub(crate) fn properties(items: &[Item]) -> Vec<(PropertyKey, Value)> {
         return out;
     };
     add(PKEY_ITEM_PATH_DISPLAY, Value::Str(path.clone()));
-    add(PKEY_ITEM_FOLDER_PATH_DISPLAY, Value::Str(shellns::parent_path(&path).to_vec()));
+    // The parent's own path, which a drive's parent (This PC) has not
+    // got: an item whose folder is a virtual one holds no
+    // System.ItemFolderPathDisplay rather than an empty one (measured,
+    // `shell32_test`).
+    if let Some(parent) = shellns::fs_path(above, &desktop) {
+        add(PKEY_ITEM_FOLDER_PATH_DISPLAY, Value::Str(parent));
+    }
     add(PKEY_FILE_NAME, Value::Str(editing));
     add(PKEY_FILE_EXTENSION, Value::Str(extension.to_vec()));
-    add(PKEY_ITEM_TYPE, Value::Str(crate::fileinfo::item_type(&path, folder)));
+    // System.ItemType is the extension, or "Directory" for a folder; a
+    // drive has neither and holds no value for it (measured).
+    if !matches!(items.last(), Some(Item::Drive(_))) {
+        add(PKEY_ITEM_TYPE, Value::Str(crate::fileinfo::item_type(&path, folder)));
+    }
     add(PKEY_ITEM_TYPE_TEXT, Value::Str(crate::fileinfo::type_name(&path, folder)));
     let found = find_one(&path).ok();
     if let Some(found) = &found {
@@ -381,7 +409,9 @@ extern "system" fn store_at(p: *mut c_void, index: u32, out: *mut PropertyKey) -
             put(out, *k);
             S_OK
         }
-        None => E_INVALIDARG,
+        // Past the last one is E_FAIL, not E_INVALIDARG: measured on
+        // Windows and kept by `shell32_test`.
+        None => E_FAIL,
     }
 }
 /// IPropertyStore::GetValue(key, *value): VT_EMPTY and S_OK for a key
@@ -555,10 +585,31 @@ pub extern "system" fn SHGetPropertyStoreFromParsingName(
     if name.is_null() {
         return E_INVALIDARG;
     }
-    match resolve(wstr(name)) {
-        Ok(items) => store_with_flags(&items, flags, riid, out),
-        Err(e) => e,
+    // Recorded with its flags, so that a program which stops after this
+    // call leaves behind what it asked for.
+    reached(b"shell32.dll!SHGetPropertyStoreFromParsingName(flags)", u64::from(flags));
+    if flags & !GPS_MASK_VALID != 0 {
+        return E_INVALIDARG;
     }
+    let items = match resolve(wstr(name)) {
+        Ok(items) => items,
+        Err(e) => return e,
+    };
+    if flags & (GPS_HANDLERPROPERTIESONLY | GPS_READWRITE) != 0 {
+        let folder = items.last().is_none_or(Item::is_folder);
+        return if folder { E_NOINTERFACE } else { E_FAIL };
+    }
+    if flags & GPS_EXTRINSICPROPERTIESONLY != 0 {
+        return E_FAIL;
+    }
+    if flags & (GPS_TEMPORARY | GPS_VOLATILEPROPERTIESONLY) != 0 {
+        unsupported(
+            b"shell32.dll!SHGetPropertyStoreFromParsingName(store of its own)",
+            u64::from(flags),
+        );
+        return E_NOTIMPL;
+    }
+    store_as(&items, riid, out)
 }
 
 /// SHGetPropertyStoreFromIDList(list, flags, riid, *out).

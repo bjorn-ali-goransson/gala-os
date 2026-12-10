@@ -194,7 +194,13 @@ extern "system" fn params_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    let r = query(this, &[IID_PARAMS, IID_PARAMS1, IID_PARAMS2, IID_PARAMS3], riid, out);
+    let r = query(
+        this,
+        b"dwrite.dll!IDWriteRenderingParams::QueryInterface",
+        &[IID_PARAMS, IID_PARAMS1, IID_PARAMS2, IID_PARAMS3],
+        riid,
+        out,
+    );
     if r == S_OK {
         params_add_ref(this);
     }

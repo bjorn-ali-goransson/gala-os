@@ -228,16 +228,28 @@ mod sys {
         fn GetTickCount64() -> u64;
         fn SwitchToThread() -> i32;
         fn Sleep(ms: u32);
+        fn GetModuleHandleA(name: *const u8) -> usize;
+        fn GetProcAddress(module: usize, name: *const u8) -> usize;
     }
 
-    #[cfg_attr(
-        target_arch = "x86",
-        link(name = "ntdll", kind = "raw-dylib", import_name_type = "undecorated")
-    )]
-    #[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
-    unsafe extern "system" {
-        fn GalaRecordMissing(name: *const u8, length: usize, what: u32, detail: u64) -> u32;
-    }
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    /// `GalaRecordMissing`, as `say` calls it.
+    type PfnRecordMissing = unsafe extern "system" fn(*const u8, usize, u32, u64) -> u32;
+
+    /// gala's ledger, looked up at the first row instead of imported, so
+    /// that a DLL built on this lock also loads on a real Windows --
+    /// which is how a run here is compared with the one Windows gives
+    /// (WORKFLOW "Comparing a run with Windows"). On gala the lookup
+    /// always finds it. 0 is "not looked up yet" and `ABSENT` "there is
+    /// no ledger": a Windows, not a per-call failure, so a row is
+    /// dropped there rather than keeping the DLL from loading at all.
+    static LEDGER: AtomicUsize = AtomicUsize::new(0);
+    const ABSENT: usize = usize::MAX;
+
+    /// ntdll's name and the ledger's, NUL-terminated for the loader.
+    const NTDLL_NAME: &core::ffi::CStr = c"ntdll.dll";
+    const LEDGER_NAME: &core::ffi::CStr = c"GalaRecordMissing";
 
     pub(crate) fn tid() -> u32 {
         // SAFETY: plain call.
@@ -261,8 +273,26 @@ mod sys {
 
     /// One ledger row, kind 10 ("waited").
     pub(crate) fn say(name: &[u8], detail: u64) {
-        // SAFETY: a valid buffer and its length.
-        unsafe { GalaRecordMissing(name.as_ptr(), name.len(), 10, detail) };
+        let mut found = LEDGER.load(Ordering::Acquire);
+        if found == 0 {
+            // SAFETY: both names are NUL-terminated literals, and the
+            // module handle is one this process already holds.
+            let address = unsafe {
+                let module = GetModuleHandleA(NTDLL_NAME.as_ptr().cast());
+                if module == 0 { 0 } else { GetProcAddress(module, LEDGER_NAME.as_ptr().cast()) }
+            };
+            found = if address == 0 { ABSENT } else { address };
+            LEDGER.store(found, Ordering::Release);
+        }
+        if found == ABSENT {
+            return;
+        }
+        // SAFETY: the address ntdll gave for this very name, called with
+        // a valid buffer and its length.
+        unsafe {
+            let write = core::mem::transmute::<usize, PfnRecordMissing>(found);
+            write(name.as_ptr(), name.len(), 10, detail);
+        }
     }
 }
 

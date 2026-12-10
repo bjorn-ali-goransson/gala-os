@@ -455,6 +455,10 @@ pub(in crate::nt) fn nt_continue(call: &mut Call<'_>) -> NtStatus {
         return NtStatus::INVALID_PARAMETER;
     }
     let (state, changed) = tri!(resume_state(call, ctx_ptr, &ctx, platform::xsave()));
+    // Accounted for before the APC: a thread raising and continuing past
+    // exceptions of its own passes through nothing else in the kernel
+    // (`thread::continued_to`).
+    thread::continued_to(regs.ip());
     // TestAlert: run the next queued user APC before resuming the context.
     if arg!(call, 1) as u8 != 0
         && thread::has_user_apc()
@@ -502,7 +506,13 @@ pub(in crate::nt) fn create_wow64_thread(
     };
     let created = thread::create_wow64(&call.process, start, stack64, suspended);
     if created.is_err() {
-        let _ = crate::nt::vm::free(&call.process, stack64.2, 0, crate::nt::vm::MEM_RELEASE);
+        let _ = crate::nt::vm::free(
+            &call.process,
+            stack64.2,
+            0,
+            crate::nt::vm::MEM_RELEASE,
+            crate::nt::vad::By::Kernel,
+        );
     }
     created
 }

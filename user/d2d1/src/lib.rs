@@ -38,11 +38,16 @@
 //!   SaveDrawingState writes and RestoreDrawingState reads back. Word
 //!   makes two before it draws.
 //!
-//! What it does not do is recorded in the ledger (`d2d1.dll!...`): text
-//! (DrawText, DrawTextLayout, DrawGlyphRun: gala's DirectWrite has no
-//! text layout yet), layers, meshes, opacity masks, compatible render
-//! targets, effects, command lists, colour contexts, dashes, and the GDI
-//! interop interface.
+//! - Text (`text`): the glyph runs a DirectWrite layout breaks text
+//!   into, each filled as any other shape is -- the face's outlines for
+//!   the run's glyphs, moved to its baseline origin and filled with the
+//!   call's brush. DrawTextLayout draws a layout the caller has;
+//!   DrawText makes one first; DrawGlyphRun fills a run on its own.
+//!
+//! What it does not do is recorded in the ledger (`d2d1.dll!...`):
+//! layers, meshes, opacity masks, compatible render targets, effects,
+//! command lists, colour contexts, dashes, and the GDI interop
+//! interface.
 
 #![no_std]
 #![allow(non_snake_case)]
@@ -58,6 +63,7 @@ mod mesh;
 mod raster;
 mod state;
 mod target;
+mod text;
 // The DLL half of `trace_from=` and the records a generated vtable
 // wrapper leaves, one file shared with gala's other traced DLLs
 // (`user/trace_common.rs`, OBSERVABILITY "Call tracing").
@@ -142,6 +148,11 @@ const LEDGER_UNSUPPORTED: u32 = 2;
 const LEDGER_NOT_IMPLEMENTED: u32 = 3;
 const LEDGER_OTHER: u32 = 5;
 const LEDGER_REACHED: u32 = 9;
+/// A call this DLL answered, the HRESULT its detail (0 for success):
+/// told from `other`, which is a gap whatever its detail, so that a
+/// call that worked is not ranked among the gaps (`user_what` in
+/// `kernel/src/nt/ledger.rs`).
+const LEDGER_ANSWERED: u32 = 14;
 
 /// This DLL's name as the ledger spells it: the prefix of every row
 /// it writes and of every name a trace reports (`trace_common.rs`).
@@ -175,7 +186,7 @@ pub fn gap(what: &[u8], detail: u64) {
 /// after it shows how far it got (OBSERVABILITY "Missing-features
 /// ledger").
 pub fn answered(what: &[u8], hr: HResult) {
-    record_kind(what, LEDGER_OTHER, hr as u32 as u64);
+    record_kind(what, LEDGER_ANSWERED, hr as u32 as u64);
 }
 
 /// A method gala does not implement: recorded, E_NOTIMPL.
@@ -215,6 +226,7 @@ pub const IID_RECTANGLE_GEOMETRY: Guid = d2d_iid(0x2cd9_06a2);
 pub const IID_ROUNDED_RECTANGLE_GEOMETRY: Guid = d2d_iid(0x2cd9_06a3);
 pub const IID_ELLIPSE_GEOMETRY: Guid = d2d_iid(0x2cd9_06a4);
 pub const IID_PATH_GEOMETRY: Guid = d2d_iid(0x2cd9_06a5);
+pub const IID_GEOMETRY_GROUP: Guid = d2d_iid(0x2cd9_06a6);
 pub const IID_GRADIENT_STOPS: Guid = d2d_iid(0x2cd9_06a7);
 pub const IID_TESSELLATION_SINK: Guid = d2d_iid(0x2cd9_06c1);
 pub const IID_MESH: Guid = d2d_iid(0x2cd9_06c2);

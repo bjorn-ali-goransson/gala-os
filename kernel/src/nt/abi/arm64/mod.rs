@@ -446,6 +446,10 @@ pub(in crate::nt) fn nt_continue(call: &mut Call<'_>) -> NtStatus {
     if !regs.is_valid() {
         return NtStatus::INVALID_PARAMETER;
     }
+    // Accounted for before the APC: a thread raising and continuing past
+    // exceptions of its own passes through nothing else in the kernel
+    // (`thread::continued_to`).
+    crate::nt::thread::continued_to(regs.ip());
     let fp = context::float_state(&ctx);
     let test_alert = match call.arg(1) {
         Ok(v) => v as u8 != 0,

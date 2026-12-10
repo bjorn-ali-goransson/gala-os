@@ -136,6 +136,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "atom_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "authz"
 version = "0.1.0"
 dependencies = [
@@ -982,6 +989,10 @@ name = "gala_pnp"
 version = "0.1.0"
 
 [[package]]
+name = "gala_sharedgpu"
+version = "0.1.0"
+
+[[package]]
 name = "gala_stubs"
 version = "0.1.0"
 
@@ -1018,6 +1029,7 @@ version = "0.1.0"
 dependencies = [
  "fontdue",
  "gala_heap",
+ "gala_sharedgpu",
  "gala_stubs",
  "noto-sans-mono-bitmap",
  "ntrt",
@@ -1144,6 +1156,10 @@ dependencies = [
  "equivalent",
  "foldhash",
 ]
+
+[[package]]
+name = "heap_test"
+version = "0.1.0"
 
 [[package]]
 name = "heapless"
@@ -1438,6 +1454,13 @@ name = "keyed_event_test"
 version = "0.1.0"
 
 [[package]]
+name = "keyedmutex_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "knownfolder_test"
 version = "0.1.0"
 dependencies = [
@@ -1462,6 +1485,10 @@ version = "0.1.0"
 dependencies = [
  "ntrt",
 ]
+
+[[package]]
+name = "layered_test"
+version = "0.1.0"
 
 [[package]]
 name = "lazy_static"
@@ -1601,6 +1628,15 @@ dependencies = [
 [[package]]
 name = "missing_import_test"
 version = "0.1.0"
+
+[[package]]
+name = "mlang"
+version = "0.1.0"
+dependencies = [
+ "gala_heap",
+ "gala_lock",
+ "ntrt",
+]
 
 [[package]]
 name = "mpr"
@@ -3200,6 +3236,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "vk_layer_gala"
+version = "0.1.0"
+dependencies = [
+ "gala_lock",
+ "gala_sharedgpu",
+ "ntrt",
+]
+
+[[package]]
 name = "vm_test"
 version = "0.1.0"
 dependencies = [
@@ -3379,6 +3424,10 @@ version = "0.1.0"
 dependencies = [
  "gala_stubs",
 ]
+
+[[package]]
+name = "winshot_test"
+version = "0.1.0"
 
 [[package]]
 name = "winsock_async_test"

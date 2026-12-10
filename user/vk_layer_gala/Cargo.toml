@@ -1,0 +1,32 @@
+[package]
+name = "vk_layer_gala"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# gala's Vulkan layer: the win32 external memory extension, over a
+# software ICD that has not got it. A Khronos implicit layer, loaded by
+# the real vulkan-1.dll from the registry (vk_layer_gala.regseed);
+# `no_std`, no allocation, fixed tables.
+[lib]
+crate-type = ["cdylib"]
+test = false
+bench = false
+
+[dependencies]
+# The lock over the layer's own tables: it records what it waits for and
+# who holds it, and nothing a Vulkan call reaches takes it.
+gala_lock = { path = "../gala_lock" }
+
+# The way to the shared GPU resource device, shared with gdi32: one open
+# handle and one request on it.
+gala_sharedgpu = { path = "../gala_sharedgpu" }
+
+# The 32-bit build: the memory routines, 64-bit division helpers and
+# unwind personality the compiler calls on x86. Every scenario that
+# ships the Vulkan stack ships it x64 only (xtask `USER_DLLS_X86` does
+# not list this DLL), so this build exists for the checks, not for a
+# SysWOW64 that would have no loader to load it.
+[target.'cfg(target_arch = "x86")'.dependencies]
+ntrt = { path = "../ntrt" }

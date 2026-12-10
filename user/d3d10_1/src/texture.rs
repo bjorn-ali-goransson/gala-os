@@ -287,7 +287,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID3D10DeviceChild::GetPrivateData", [this, guid, size, data]);
         let answer = super::t_GetPrivateData(this, guid, size, data);
-        crate::answered_call!(b"ID3D10DeviceChild::GetPrivateData", answer);
+        crate::answered_status!(b"ID3D10DeviceChild::GetPrivateData", answer);
         answer
     }
     /// ID3D10Resource::GetType, traced.
@@ -305,7 +305,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID3D10Texture2D::Map", [this, subresource, kind, flags, out]);
         let answer = super::t_Map(this, subresource, kind, flags, out);
-        crate::answered_call!(b"ID3D10Texture2D::Map", answer);
+        crate::answered_status!(b"ID3D10Texture2D::Map", answer);
         answer
     }
     /// ID3D10Resource::SetEvictionPriority, traced.
@@ -322,7 +322,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID3D10DeviceChild::SetPrivateData", [this, guid, size, data]);
         let answer = super::t_SetPrivateData(this, guid, size, data);
-        crate::answered_call!(b"ID3D10DeviceChild::SetPrivateData", answer);
+        crate::answered_status!(b"ID3D10DeviceChild::SetPrivateData", answer);
         answer
     }
     /// ID3D10DeviceChild::SetPrivateDataInterface, traced.
@@ -333,7 +333,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID3D10DeviceChild::SetPrivateDataInterface", [this, guid, data]);
         let answer = super::t_SetPrivateDataInterface(this, guid, data);
-        crate::answered_call!(b"ID3D10DeviceChild::SetPrivateDataInterface", answer);
+        crate::answered_status!(b"ID3D10DeviceChild::SetPrivateDataInterface", answer);
         answer
     }
     /// ID3D10Texture2D::Unmap, traced.

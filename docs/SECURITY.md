@@ -228,6 +228,46 @@ and (not yet) NtOpenProcess/NtOpenThread. The handle gets the rights
 granted; handle duplication never grants more than the source handle
 has; services then check the handle's access mask.
 
+## A shared GPU resource
+
+`\\.\SharedGpuResource` (ARCHITECTURE "Sharing a texture") is the one
+place in gala where a 32-bit number, and not a handle, is what reaches
+another program's memory: a global handle names a registered section,
+or the fence a shared timeline semaphore stands on, and any program
+that opens the device and sends the number gets the object -- a
+resource's metadata through DXVK's requests, its section through the
+layer's, and a fence's value to read, to move or to wait on. There is no owner recorded and no check against the
+caller, and that is faithful: Windows' legacy D3DKMT share is exactly
+this, a global handle with nothing on it, which is why Windows grew
+`D3D11_RESOURCE_MISC_SHARED_NTHANDLE` (a real NT handle with a
+descriptor on the object) and why its documentation says to prefer it.
+Office asks for the legacy kind, so the legacy kind is what gala
+implements.
+
+What bounds it: the number is a counter under one fixed instance bit
+(the shape a Direct3D runtime expects of a global handle, ARCHITECTURE
+"The meeting place"), never reused within a boot, so a program cannot
+wait for a handle it once knew to come round again; an unknown number
+is refused (STATUS_INVALID_HANDLE),
+and `vk_share_test` holds to that; a released resource cannot be opened
+even while its pages live on in whoever mapped them; a fence's value
+only ever rises, and a request to move it to where it stands or below
+is refused, so neither side can take a hand-over back or make a wait
+that has already been answered wait again; and the tables are bounded
+(256 resources with 256 metadata bytes and 512 description bytes each,
+256 fences with 64 waiters each), so a program cannot exhaust the
+kernel through it. Guessing is a small space -- the counter
+under the instance bit starts low -- and nothing here hides that: a
+run's events name every
+registration, open and release with its global handle, and every fence
+with the value it starts at, so a resource or a fence opened by a
+program that never registered one is visible in the log. A wait is the
+one request here that blocks, and it blocks alertably with the
+caller's own timeout, so a program cannot be held in the kernel by
+another that never signals.
+When gala has a Direct3D of its own, the device and this section of the
+model go with it.
+
 ## Sessions
 
 A process's session is its primary token's TokenSessionId at creation,

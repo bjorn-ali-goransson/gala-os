@@ -11,16 +11,26 @@
 //! open) puts it in error, and Close and the queries answer
 //! D2DERR_WRONG_STATE from then on (Wine's test_path_geometry). A closed
 //! figure counts one segment more than it was given: the closing line.
+//!
+//! A geometry group is a geometry over other geometries: it holds a
+//! reference to each source and, measured or drawn, lays all their
+//! figures into one path under its own fill mode (so two squares one
+//! inside the other leave a hole under alternate and a solid square
+//! under winding). A group may hold groups, so the sources are walked
+//! through a worklist rather than by recursion. A source path geometry
+//! whose sink is still open brings the figures built so far, where the
+//! path geometry itself would answer D2DERR_WRONG_STATE (measured).
 
 use alloc::vec::Vec;
 
 use crate::raster::{self, Poly};
 use crate::{
-    ComRef, D2DERR_WRONG_STATE, E_INVALIDARG, E_OUTOFMEMORY, Guid, HResult, IID_ELLIPSE_GEOMETRY,
-    IID_GEOMETRY, IID_GEOMETRY_REALIZATION, IID_GEOMETRY_SINK, IID_PATH_GEOMETRY,
-    IID_RECTANGLE_GEOMETRY, IID_RESOURCE, IID_ROUNDED_RECTANGLE_GEOMETRY, IID_SIMPLIFIED_SINK,
-    Matrix, Obj, Point, RectF, Res, S_OK, Spin, VTable, add_ref, give, not_implemented, pt, push,
-    put, query, read, release_object, vtable_of,
+    ComRef, D2DERR_WRONG_FACTORY, D2DERR_WRONG_STATE, E_INVALIDARG, E_OUTOFMEMORY, Guid, HResult,
+    IID_ELLIPSE_GEOMETRY, IID_GEOMETRY, IID_GEOMETRY_GROUP, IID_GEOMETRY_REALIZATION,
+    IID_GEOMETRY_SINK, IID_PATH_GEOMETRY, IID_RECTANGLE_GEOMETRY, IID_RESOURCE,
+    IID_ROUNDED_RECTANGLE_GEOMETRY, IID_SIMPLIFIED_SINK, Matrix, Obj, Point, RectF, Res, S_OK,
+    Spin, VTable, add_ref, gap, give, not_implemented, pt, push, put, query, read, release_object,
+    vtable_of,
 };
 
 /// The rectangle Direct2D answers for a geometry with nothing to
@@ -283,6 +293,20 @@ pub enum Shape {
     Rounded(RectF, f32, f32),
     Ellipse(Point, f32, f32),
     Path(Spin<PathState>),
+    Group(Group),
+}
+
+/// D2D1_FILL_MODE: the winding rule, the one past which a fill mode is
+/// out of range.
+const FILL_WINDING: u32 = 1;
+
+/// A geometry group: the fill mode it was made with (handed back as
+/// given) and a reference to each source geometry, released when the
+/// group is. A source outliving its own caller's reference is why the
+/// group holds `ComRef`s and not bare pointers.
+pub struct Group {
+    mode: u32,
+    sources: Vec<ComRef>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -315,6 +339,7 @@ pub struct Geometry {
 // gen-trace prefix rounded_ ID2D1RoundedRectangleGeometry
 // gen-trace prefix ellipse_ ID2D1EllipseGeometry
 // gen-trace prefix path_ ID2D1PathGeometry
+// gen-trace prefix group_ ID2D1GeometryGroup
 // gen-trace prefix sink_ ID2D1GeometrySink
 // gen-trace prefix realization_ ID2D1GeometryRealization
 macro_rules! geometry_slots {
@@ -366,11 +391,23 @@ static PATH_VTBL: VTable<21> = VTable(with_slots([
     traced::path_GetSegmentCount as *const (),
     traced::path_GetFigureCount as *const (),
 ]));
+static GROUP_VTBL: VTable<21> = VTable(with_slots([
+    traced::group_GetFillMode as *const (),
+    traced::group_GetSourceGeometryCount as *const (),
+    traced::group_GetSourceGeometries as *const (),
+]));
 
 /// Whether `o` is one of this DLL's geometries.
 pub fn is_geometry(o: Obj) -> bool {
     let v = vtable_of(o);
-    [RECT_VTBL.addr(), ROUNDED_VTBL.addr(), ELLIPSE_VTBL.addr(), PATH_VTBL.addr()].contains(&v)
+    [
+        RECT_VTBL.addr(),
+        ROUNDED_VTBL.addr(),
+        ELLIPSE_VTBL.addr(),
+        PATH_VTBL.addr(),
+        GROUP_VTBL.addr(),
+    ]
+    .contains(&v)
 }
 
 fn geo<'a>(this: Obj) -> &'a Geometry {
@@ -388,8 +425,63 @@ pub fn create(factory: Obj, shape: Shape, out: *mut Obj) -> HResult {
         Shape::Rounded(..) => ROUNDED_VTBL.addr(),
         Shape::Ellipse(..) => ELLIPSE_VTBL.addr(),
         Shape::Path(_) => PATH_VTBL.addr(),
+        Shape::Group(_) => GROUP_VTBL.addr(),
     };
     give(out, Geometry { res: Res::new(vtbl, factory), shape })
+}
+
+/// The factory a geometry of this DLL was made by (what the sources of
+/// a geometry group are checked against).
+pub fn factory_of(o: Obj) -> Obj {
+    geo(o).res.factory.0
+}
+
+/// ID2D1Factory::CreateGeometryGroup: a geometry over `count` sources,
+/// a reference taken to each.
+///
+/// A fill mode past winding is E_INVALIDARG and a source another
+/// factory made is D2DERR_WRONG_FACTORY, neither leaving an object
+/// (measured). A null array with a non-zero count, and a source that is
+/// not a geometry of this DLL, fault on Windows; here they are refused
+/// and recorded, so a program that hands one over leaves a gap row
+/// rather than a crash.
+pub fn create_group(
+    factory: Obj,
+    mode: u32,
+    geometries: *const Obj,
+    count: u32,
+    out: *mut Obj,
+) -> HResult {
+    put(out, core::ptr::null_mut());
+    if out.is_null() {
+        return crate::E_POINTER;
+    }
+    if mode > FILL_WINDING {
+        return E_INVALIDARG;
+    }
+    let mut sources = Vec::new();
+    if count > 0 {
+        if geometries.is_null() {
+            gap(b"ID2D1Factory::CreateGeometryGroup(no array)", u64::from(count));
+            return E_INVALIDARG;
+        }
+        if sources.try_reserve_exact(count as usize).is_err() {
+            return E_OUTOFMEMORY;
+        }
+        for i in 0..count as usize {
+            // SAFETY: the caller's array of `count` geometries.
+            let src = unsafe { *geometries.add(i) };
+            if !is_geometry(src) {
+                gap(b"ID2D1Factory::CreateGeometryGroup(source not our geometry)", i as u64);
+                return D2DERR_WRONG_FACTORY;
+            }
+            if factory_of(src) != factory {
+                return D2DERR_WRONG_FACTORY;
+            }
+            sources.push(ComRef::new(src));
+        }
+    }
+    create(factory, Shape::Group(Group { mode, sources }), out)
 }
 
 pub fn new_path_shape() -> Shape {
@@ -418,8 +510,92 @@ pub fn with_path<R>(o: Obj, f: impl FnOnce(&Path) -> R) -> Result<R, HResult> {
                 }
             });
         }
+        Shape::Group(g) => return group_path(g).map(|p| f(&p)),
     };
     built.map(|p| f(&p)).ok_or(E_OUTOFMEMORY)
+}
+
+/// A group's sources as one path, under the group's own fill mode.
+///
+/// The sources are walked through a worklist, so a group of groups of
+/// groups costs no stack; the graph cannot have a cycle, since a
+/// group's sources all existed before it did.
+fn group_path(g: &Group) -> Result<Path, HResult> {
+    let mut figs: Vec<Fig> = Vec::new();
+    let mut todo: Vec<Obj> = Vec::new();
+    push_sources(&mut todo, g)?;
+    while let Some(o) = todo.pop() {
+        match &geo(o).shape {
+            Shape::Group(inner) => push_sources(&mut todo, inner)?,
+            Shape::Rect(r) => append_figs(&mut figs, &rect_path(r).ok_or(E_OUTOFMEMORY)?)?,
+            Shape::Rounded(r, rx, ry) => {
+                append_figs(&mut figs, &rounded_path(r, *rx, *ry).ok_or(E_OUTOFMEMORY)?)?
+            }
+            Shape::Ellipse(c, rx, ry) => {
+                append_figs(&mut figs, &ellipse_path(*c, *rx, *ry).ok_or(E_OUTOFMEMORY)?)?
+            }
+            // Whatever phase the source is in: a sink still open brings
+            // the figures built so far, and an empty one brings none.
+            Shape::Path(s) => s.with(|st| append_figs(&mut figs, &st.path))?,
+        }
+    }
+    Ok(Path { figs, winding: g.mode == FILL_WINDING })
+}
+
+/// `g`'s sources on the worklist, the last first so the first comes off
+/// first (the order the figures are laid in).
+fn push_sources(todo: &mut Vec<Obj>, g: &Group) -> Result<(), HResult> {
+    todo.try_reserve(g.sources.len()).map_err(|_| E_OUTOFMEMORY)?;
+    for s in g.sources.iter().rev() {
+        todo.push(s.0);
+    }
+    Ok(())
+}
+
+/// `p`'s figures appended to `figs` (fallibly: each figure's segments
+/// are an allocation of their own).
+fn append_figs(figs: &mut Vec<Fig>, p: &Path) -> Result<(), HResult> {
+    figs.try_reserve(p.figs.len()).map_err(|_| E_OUTOFMEMORY)?;
+    for fg in &p.figs {
+        let mut segs = Vec::new();
+        segs.try_reserve_exact(fg.segs.len()).map_err(|_| E_OUTOFMEMORY)?;
+        segs.extend_from_slice(&fg.segs);
+        figs.push(Fig { start: fg.start, segs, closed: fg.closed, filled: fg.filled });
+    }
+    Ok(())
+}
+
+fn group<'a>(this: Obj) -> Option<&'a Group> {
+    match &geo(this).shape {
+        Shape::Group(g) => Some(g),
+        _ => None,
+    }
+}
+
+extern "system" fn group_GetFillMode(this: Obj) -> u32 {
+    group(this).map_or(0, |g| g.mode)
+}
+
+extern "system" fn group_GetSourceGeometryCount(this: Obj) -> u32 {
+    group(this).map_or(0, |g| g.sources.len() as u32)
+}
+
+/// ID2D1GeometryGroup::GetSourceGeometries: `count` slots filled, each
+/// source handed out with a reference added; the slots past the sources
+/// are zeroed, and a count of 0 touches nothing (measured).
+extern "system" fn group_GetSourceGeometries(this: Obj, out: *mut Obj, count: u32) {
+    let Some(g) = group(this) else { return };
+    if out.is_null() {
+        return;
+    }
+    for i in 0..count as usize {
+        let src = g.sources.get(i).map_or(core::ptr::null_mut(), |s| {
+            add_ref(s.0);
+            s.0
+        });
+        // SAFETY: the caller's array of `count` slots.
+        unsafe { put(out.add(i), src) };
+    }
 }
 
 extern "system" fn geo_query(this: Obj, riid: *const Guid, out: *mut Obj) -> HResult {
@@ -428,6 +604,7 @@ extern "system" fn geo_query(this: Obj, riid: *const Guid, out: *mut Obj) -> HRe
         Shape::Rounded(..) => IID_ROUNDED_RECTANGLE_GEOMETRY,
         Shape::Ellipse(..) => IID_ELLIPSE_GEOMETRY,
         Shape::Path(_) => IID_PATH_GEOMETRY,
+        Shape::Group(_) => IID_GEOMETRY_GROUP,
     };
     query(this, b"ID2D1Geometry", &[IID_RESOURCE, IID_GEOMETRY, own], riid, out)
 }
@@ -577,8 +754,115 @@ extern "system" fn geo_Outline(
     not_implemented(b"ID2D1Geometry::Outline")
 }
 
-/// ComputeArea: the filled figures' areas (as flattened; overlapping
-/// figures are counted once each).
+/// An edge of a flattened figure for the area sweep: its x over
+/// `[lo, hi]` as `x0 + slope * (y - y0)`, and which way it is wound.
+struct Edge {
+    lo: f32,
+    hi: f32,
+    x0: f32,
+    y0: f32,
+    slope: f32,
+    dir: i32,
+}
+
+impl Edge {
+    fn x_at(&self, y: f32) -> f32 {
+        self.x0 + (y - self.y0) * self.slope
+    }
+}
+
+/// The area a fill of `polys` would cover under the fill rule.
+///
+/// Summing the figures' own areas is not it: the rule decides which
+/// crossings cancel. Two squares one inside the other leave a hole
+/// under alternate, and under winding too when they are wound against
+/// each other; a figure that crosses itself counts each lobe once (all
+/// measured). So the plane is cut into slabs at every vertex and at
+/// every crossing of two edges, which leaves the edges of a slab in
+/// one left-to-right order throughout it; in each slab the winding
+/// number is carried across the edges in that order and every gap the
+/// rule calls inside is added as a trapezoid. That is exact for
+/// straight edges, which is what a flattened figure has. It costs the
+/// edges squared, and their cube when they all cross each other:
+/// ComputeArea is a measurement a program asks for, not a step of
+/// drawing (which `raster` does by scanline).
+fn filled_area(polys: &[Vec<Point>], winding: bool) -> Option<f32> {
+    let mut edges: Vec<Edge> = Vec::new();
+    for poly in polys {
+        edges.try_reserve(poly.len()).ok()?;
+        for i in 0..poly.len() {
+            let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+            if a.y == b.y {
+                continue; // a horizontal edge crosses no slab
+            }
+            edges.push(Edge {
+                lo: a.y.min(b.y),
+                hi: a.y.max(b.y),
+                x0: a.x,
+                y0: a.y,
+                slope: (b.x - a.x) / (b.y - a.y),
+                dir: if b.y > a.y { 1 } else { -1 },
+            });
+        }
+    }
+
+    // Where a slab ends: every edge's ends, and every y two edges meet
+    // at between them (where the left-to-right order would change).
+    let mut ys: Vec<f32> = Vec::new();
+    ys.try_reserve(edges.len() * 2).ok()?;
+    for e in &edges {
+        ys.push(e.lo);
+        ys.push(e.hi);
+    }
+    for i in 0..edges.len() {
+        for j in i + 1..edges.len() {
+            let (a, b) = (&edges[i], &edges[j]);
+            let (lo, hi) = (a.lo.max(b.lo), a.hi.min(b.hi));
+            if lo >= hi || a.slope == b.slope {
+                continue;
+            }
+            let y = (b.x_at(0.0) - a.x_at(0.0)) / (a.slope - b.slope);
+            if y > lo && y < hi && !push(&mut ys, y) {
+                return None;
+            }
+        }
+    }
+    ys.sort_unstable_by(f32::total_cmp);
+
+    // Each slab's edges by x: their x where it begins and where it
+    // ends, and their winding.
+    let mut cut: Vec<(f32, f32, f32, i32)> = Vec::new();
+    cut.try_reserve(edges.len()).ok()?;
+    let mut total = 0.0;
+    for ends in ys.windows(2) {
+        let (y0, y1) = (ends[0], ends[1]);
+        if y1 <= y0 {
+            continue;
+        }
+        let mid = y0 + (y1 - y0) / 2.0;
+        cut.clear();
+        for e in &edges {
+            if e.lo <= y0 && e.hi >= y1 {
+                cut.push((e.x_at(mid), e.x_at(y0), e.x_at(y1), e.dir));
+            }
+        }
+        cut.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut wind = 0;
+        for k in 0..cut.len().saturating_sub(1) {
+            wind += cut[k].3;
+            let inside = if winding { wind != 0 } else { wind & 1 != 0 };
+            if inside {
+                let top = cut[k + 1].1 - cut[k].1;
+                let bottom = cut[k + 1].2 - cut[k].2;
+                total += (top + bottom) / 2.0 * (y1 - y0);
+            }
+        }
+    }
+    Some(total)
+}
+
+/// ComputeArea: the area a fill of the figures would cover, under the
+/// geometry's own fill mode (`filled_area`).
 extern "system" fn geo_ComputeArea(
     this: Obj,
     m: *const Matrix,
@@ -591,16 +875,7 @@ extern "system" fn geo_ComputeArea(
     let m = matrix_or_identity(m);
     let r = with_path(this, |path| {
         let polys = path.fill_polys(&m)?;
-        let mut total = 0.0;
-        for p in &polys {
-            let mut a = 0.0;
-            for i in 0..p.len() {
-                let (u, v) = (p[i], p[(i + 1) % p.len()]);
-                a += u.x * v.y - v.x * u.y;
-            }
-            total += (a / 2.0).abs();
-        }
-        Some(total)
+        filled_area(&polys, path.winding)
     });
     match r {
         Ok(Some(a)) => {
@@ -1171,7 +1446,7 @@ pub(crate) mod traced {
             [_this, _other, _mode, _m, _tolerance, _sink]
         );
         let answer = super::geo_CombineWithGeometry(_this, _other, _mode, _m, _tolerance, _sink);
-        crate::answered_call!(b"ID2D1Geometry::CombineWithGeometry", answer);
+        crate::answered_status!(b"ID2D1Geometry::CombineWithGeometry", answer);
         answer
     }
     /// ID2D1Geometry::CompareWithGeometry, traced.
@@ -1187,7 +1462,7 @@ pub(crate) mod traced {
             [_this, _other, _m, _tolerance, _out]
         );
         let answer = super::geo_CompareWithGeometry(_this, _other, _m, _tolerance, _out);
-        crate::answered_call!(b"ID2D1Geometry::CompareWithGeometry", answer);
+        crate::answered_status!(b"ID2D1Geometry::CompareWithGeometry", answer);
         answer
     }
     /// ID2D1Geometry::ComputeArea, traced.
@@ -1199,7 +1474,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Geometry::ComputeArea", [this, m, _tolerance, out]);
         let answer = super::geo_ComputeArea(this, m, _tolerance, out);
-        crate::answered_call!(b"ID2D1Geometry::ComputeArea", answer);
+        crate::answered_status!(b"ID2D1Geometry::ComputeArea", answer);
         answer
     }
     /// ID2D1Geometry::ComputeLength, traced.
@@ -1211,7 +1486,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Geometry::ComputeLength", [this, m, _tolerance, out]);
         let answer = super::geo_ComputeLength(this, m, _tolerance, out);
-        crate::answered_call!(b"ID2D1Geometry::ComputeLength", answer);
+        crate::answered_status!(b"ID2D1Geometry::ComputeLength", answer);
         answer
     }
     /// ID2D1Geometry::ComputePointAtLength, traced.
@@ -1229,7 +1504,7 @@ pub(crate) mod traced {
         );
         let answer =
             super::geo_ComputePointAtLength(_this, _length, _m, _tolerance, _point, _tangent);
-        crate::answered_call!(b"ID2D1Geometry::ComputePointAtLength", answer);
+        crate::answered_status!(b"ID2D1Geometry::ComputePointAtLength", answer);
         answer
     }
     /// ID2D1Geometry::FillContainsPoint, traced.
@@ -1242,7 +1517,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Geometry::FillContainsPoint", [this, p, m, _tolerance, out]);
         let answer = super::geo_FillContainsPoint(this, p, m, _tolerance, out);
-        crate::answered_call!(b"ID2D1Geometry::FillContainsPoint", answer);
+        crate::answered_status!(b"ID2D1Geometry::FillContainsPoint", answer);
         answer
     }
     /// ID2D1Geometry::GetBounds, traced.
@@ -1253,7 +1528,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Geometry::GetBounds", [this, m, out]);
         let answer = super::geo_GetBounds(this, m, out);
-        crate::answered_call!(b"ID2D1Geometry::GetBounds", answer);
+        crate::answered_status!(b"ID2D1Geometry::GetBounds", answer);
         answer
     }
     /// ID2D1Geometry::GetWidenedBounds, traced.
@@ -1270,7 +1545,7 @@ pub(crate) mod traced {
             [this, width, style, m, _tolerance, out]
         );
         let answer = super::geo_GetWidenedBounds(this, width, style, m, _tolerance, out);
-        crate::answered_call!(b"ID2D1Geometry::GetWidenedBounds", answer);
+        crate::answered_status!(b"ID2D1Geometry::GetWidenedBounds", answer);
         answer
     }
     /// ID2D1Geometry::Outline, traced.
@@ -1282,7 +1557,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Geometry::Outline", [_this, _m, _tolerance, _sink]);
         let answer = super::geo_Outline(_this, _m, _tolerance, _sink);
-        crate::answered_call!(b"ID2D1Geometry::Outline", answer);
+        crate::answered_status!(b"ID2D1Geometry::Outline", answer);
         answer
     }
     /// ID2D1Geometry::Simplify, traced.
@@ -1295,7 +1570,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Geometry::Simplify", [_this, _option, _m, _tolerance, _sink]);
         let answer = super::geo_Simplify(_this, _option, _m, _tolerance, _sink);
-        crate::answered_call!(b"ID2D1Geometry::Simplify", answer);
+        crate::answered_status!(b"ID2D1Geometry::Simplify", answer);
         answer
     }
     /// ID2D1Geometry::StrokeContainsPoint, traced.
@@ -1313,7 +1588,7 @@ pub(crate) mod traced {
             [this, p, width, style, m, _tolerance, out]
         );
         let answer = super::geo_StrokeContainsPoint(this, p, width, style, m, _tolerance, out);
-        crate::answered_call!(b"ID2D1Geometry::StrokeContainsPoint", answer);
+        crate::answered_status!(b"ID2D1Geometry::StrokeContainsPoint", answer);
         answer
     }
     /// ID2D1Geometry::Tessellate, traced.
@@ -1325,7 +1600,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Geometry::Tessellate", [_this, _m, _tolerance, _sink]);
         let answer = super::geo_Tessellate(_this, _m, _tolerance, _sink);
-        crate::answered_call!(b"ID2D1Geometry::Tessellate", answer);
+        crate::answered_status!(b"ID2D1Geometry::Tessellate", answer);
         answer
     }
     /// ID2D1Geometry::Widen, traced.
@@ -1339,35 +1614,54 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Geometry::Widen", [_this, _width, _style, _m, _tolerance, _sink]);
         let answer = super::geo_Widen(_this, _width, _style, _m, _tolerance, _sink);
-        crate::answered_call!(b"ID2D1Geometry::Widen", answer);
+        crate::answered_status!(b"ID2D1Geometry::Widen", answer);
+        answer
+    }
+    /// ID2D1GeometryGroup::GetFillMode, traced.
+    pub(super) extern "system" fn group_GetFillMode(this: Obj) -> u32 {
+        crate::traced!(b"ID2D1GeometryGroup::GetFillMode", [this]);
+        let answer = super::group_GetFillMode(this);
+        crate::answered_call!(b"ID2D1GeometryGroup::GetFillMode", answer);
+        answer
+    }
+    /// ID2D1GeometryGroup::GetSourceGeometries, traced.
+    pub(super) extern "system" fn group_GetSourceGeometries(this: Obj, out: *mut Obj, count: u32) {
+        crate::traced!(b"ID2D1GeometryGroup::GetSourceGeometries", [this, out, count]);
+        super::group_GetSourceGeometries(this, out, count)
+    }
+    /// ID2D1GeometryGroup::GetSourceGeometryCount, traced.
+    pub(super) extern "system" fn group_GetSourceGeometryCount(this: Obj) -> u32 {
+        crate::traced!(b"ID2D1GeometryGroup::GetSourceGeometryCount", [this]);
+        let answer = super::group_GetSourceGeometryCount(this);
+        crate::answered_call!(b"ID2D1GeometryGroup::GetSourceGeometryCount", answer);
         answer
     }
     /// ID2D1PathGeometry::GetFigureCount, traced.
     pub(super) extern "system" fn path_GetFigureCount(this: Obj, out: *mut u32) -> HResult {
         crate::traced!(b"ID2D1PathGeometry::GetFigureCount", [this, out]);
         let answer = super::path_GetFigureCount(this, out);
-        crate::answered_call!(b"ID2D1PathGeometry::GetFigureCount", answer);
+        crate::answered_status!(b"ID2D1PathGeometry::GetFigureCount", answer);
         answer
     }
     /// ID2D1PathGeometry::GetSegmentCount, traced.
     pub(super) extern "system" fn path_GetSegmentCount(this: Obj, out: *mut u32) -> HResult {
         crate::traced!(b"ID2D1PathGeometry::GetSegmentCount", [this, out]);
         let answer = super::path_GetSegmentCount(this, out);
-        crate::answered_call!(b"ID2D1PathGeometry::GetSegmentCount", answer);
+        crate::answered_status!(b"ID2D1PathGeometry::GetSegmentCount", answer);
         answer
     }
     /// ID2D1PathGeometry::Open, traced.
     pub(super) extern "system" fn path_Open(this: Obj, out: *mut Obj) -> HResult {
         crate::traced!(b"ID2D1PathGeometry::Open", [this, out]);
         let answer = super::path_Open(this, out);
-        crate::answered_call!(b"ID2D1PathGeometry::Open", answer);
+        crate::answered_status!(b"ID2D1PathGeometry::Open", answer);
         answer
     }
     /// ID2D1PathGeometry::Stream, traced.
     pub(super) extern "system" fn path_Stream(_this: Obj, _sink: Obj) -> HResult {
         crate::traced!(b"ID2D1PathGeometry::Stream", [_this, _sink]);
         let answer = super::path_Stream(_this, _sink);
-        crate::answered_call!(b"ID2D1PathGeometry::Stream", answer);
+        crate::answered_status!(b"ID2D1PathGeometry::Stream", answer);
         answer
     }
     /// ID2D1RectangleGeometry::GetRect, traced.
@@ -1424,7 +1718,7 @@ pub(crate) mod traced {
     pub(super) extern "system" fn sink_Close(this: Obj) -> HResult {
         crate::traced!(b"ID2D1GeometrySink::Close", [this]);
         let answer = super::sink_Close(this);
-        crate::answered_call!(b"ID2D1GeometrySink::Close", answer);
+        crate::answered_status!(b"ID2D1GeometrySink::Close", answer);
         answer
     }
     /// ID2D1GeometrySink::EndFigure, traced.

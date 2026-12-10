@@ -1144,6 +1144,9 @@ extern "system" fn unwind_to(
     };
     ctx.set_x(0, return_value);
     ctx.set(CTX_PC, target_pc);
+    // The account of the exceptions a program's own handlers take, as in
+    // the x64 unwind (`handled`).
+    crate::handled::note(record, target_pc as usize);
     consolidate_if_asked(ctx.0.as_ptr(), record);
     NtContinue(ctx.0.as_ptr(), 0);
     NtTerminateProcess(-1, STATUS_BAD_STACK);

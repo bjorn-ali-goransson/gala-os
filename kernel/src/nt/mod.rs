@@ -19,6 +19,7 @@ pub mod hosthttp;
 pub mod hotswap_probe;
 pub mod job;
 pub mod keyed_event;
+pub mod keyed_mutex;
 pub mod kuser;
 pub mod layout;
 pub mod ledger;
@@ -48,6 +49,7 @@ pub mod scm_run;
 pub mod section;
 pub mod security;
 pub mod session;
+pub mod sharedgpu;
 pub mod stack_at;
 pub mod stats;
 pub mod status;
@@ -65,6 +67,7 @@ pub mod vm;
 pub mod wait;
 pub mod window;
 pub mod winevent;
+pub mod winshot;
 pub mod winsta;
 pub mod winstate;
 pub mod wow64;
@@ -80,6 +83,11 @@ pub fn init() {
     }
     if let Err(e) = disk::init() {
         warn!("disk: cannot name it: {e:?}");
+    }
+    // Without the shared-resource device a program can still draw; only
+    // a shared texture fails, and it says so itself (nt::sharedgpu).
+    if let Err(e) = sharedgpu::init() {
+        warn!("gpu: cannot name the shared resource device: {e:?}");
     }
     if let Err(e) = pipe::init() {
         panic!("named pipes: {e:?}");
@@ -109,4 +117,21 @@ pub fn init() {
     // processes and threads.
     crate::lx::init();
     process::init();
+}
+
+/// What the armed instruments saw, for the end of a run and for a state
+/// dump both. An arming that produced nothing is the case these lines
+/// are for: the captures, the traced calls and the kept events cannot
+/// themselves say whether a filter matched nothing or the service was
+/// never reached, and that difference is the next thing to type. A run
+/// cut short -- a failed screen check, a timeout -- never reaches the
+/// end-of-run step, which is why `statedump::full_dump` calls this too,
+/// and why an arming spent on a failing scenario used to say nothing at
+/// all. Each of them returns at once when its option was not given, so
+/// a dump pays nothing for the instruments the run did not arm.
+pub fn log_armed_stats() {
+    stack_at::log_stats();
+    tracecall::log_stats();
+    etw::log_stats();
+    traceimports::log_stats();
 }

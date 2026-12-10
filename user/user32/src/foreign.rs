@@ -291,7 +291,11 @@ fn local_info(i: usize) -> Option<Info> {
         id: w.id,
         pid: 0,
         tid: w.thread,
-        style: w.style,
+        // The style as GetWindowLong answers it, state bits and all:
+        // Windows keeps them in the style, so a window of another
+        // process must read the same there as here
+        // (windows_across_test `foreign_style`).
+        style: crate::window::effective_style(&w),
         ex_style: w.ex_style,
         rect: [0; 4],
         visible: w.visible,

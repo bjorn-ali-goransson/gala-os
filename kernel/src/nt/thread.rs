@@ -138,6 +138,20 @@ pub struct NtThread {
     /// at the process's next processor in turn (`default_ideal`); not
     /// carried across a kernel handover (it starts there again).
     ideal: AtomicU32,
+    /// NtContinue's account: how many contexts it has resumed, the last
+    /// address it resumed at, and how many resumes in a row went there.
+    /// `notes` above sees only the exceptions the kernel delivered. An
+    /// exception a program raises itself (RtlRaiseException) is
+    /// dispatched entirely in user mode, so nothing faults, no note is
+    /// made and no crash report is written; a thread going round a
+    /// raise-and-continue loop for ever gets the line a thread quietly
+    /// at work gets ("in user mode at rip X"), and the flight recorder
+    /// is the only other place it shows. NtContinue is the one place in
+    /// the kernel that loop passes through (OBSERVABILITY "State dump",
+    /// scenario `statedump_test`).
+    continues: AtomicU64,
+    continued_at: AtomicU64,
+    same_continues: AtomicU64,
 }
 
 /// A new thread's ideal processor: its process's threads take the online
@@ -907,6 +921,9 @@ fn create_inner(
         entered: core::sync::atomic::AtomicBool::new(false),
         io_pending: AtomicU32::new(0),
         ideal: AtomicU32::new(default_ideal(ordinal)),
+        continues: AtomicU64::new(0),
+        continued_at: AtomicU64::new(0),
+        same_continues: AtomicU64::new(0),
     };
     let thread = crate::mm::heap::try_box(thread).map_err(|_| NtStatus::NO_MEMORY)?;
     let object = KObject::new(ObjectBody::Thread(thread)).map_err(|_| NtStatus::NO_MEMORY)?;
@@ -1215,6 +1232,20 @@ fn abandon_mutants(t: &NtThread) {
 }
 
 /// Whether the current thread has a user APC queued.
+/// NtContinue resumed the running thread at `ip` (`Thread::continues`).
+/// On the syscall's own path, where the thread is already being looked
+/// up for its APC queue.
+pub fn continued_to(ip: u64) {
+    let Some(object) = current() else { return };
+    let t = as_thread(&object);
+    t.continues.fetch_add(1, Ordering::Relaxed);
+    if t.continued_at.swap(ip, Ordering::Relaxed) == ip {
+        t.same_continues.fetch_add(1, Ordering::Relaxed);
+    } else {
+        t.same_continues.store(1, Ordering::Relaxed);
+    }
+}
+
 pub fn has_user_apc() -> bool {
     current().is_some_and(|o| !as_thread(&o).apcs.lock().is_empty())
 }
@@ -1285,7 +1316,10 @@ fn with_notes<R>(f: impl FnOnce(&mut Notes) -> R) -> Result<R, Kept> {
 
 /// Keeps the kernel's own account of the fault the running thread took.
 pub fn keep_fault(note: Note) -> Kept {
-    match with_notes(|notes| notes.fault = Some(note)) {
+    match with_notes(|notes| {
+        notes.count(&note);
+        notes.fault = Some(note);
+    }) {
         Ok(()) => Kept::Thread,
         Err(why) => why,
     }
@@ -1688,6 +1722,9 @@ pub fn adopt(a: Adopted) -> Result<ObjectRef, NtStatus> {
         entered: core::sync::atomic::AtomicBool::new(false),
         io_pending: AtomicU32::new(0),
         ideal: AtomicU32::new(default_ideal(a.ordinal)),
+        continues: AtomicU64::new(0),
+        continued_at: AtomicU64::new(0),
+        same_continues: AtomicU64::new(0),
     };
     let thread = crate::mm::heap::try_box(thread).map_err(|_| NtStatus::NO_MEMORY)?;
     let object = KObject::new(ObjectBody::Thread(thread)).map_err(|_| NtStatus::NO_MEMORY)?;
@@ -1820,10 +1857,52 @@ impl core::fmt::Display for NameField<'_> {
     }
 }
 
+/// How many handles of a wait on several objects the dump names: NT's
+/// MAXIMUM_WAIT_OBJECTS, which the service refuses to go past, so a
+/// count above it is a number read out of memory that is not the call's.
+const MAX_WAIT_HANDLES: u32 = 64;
+
 /// Logs every NT thread: its process, suspend count, and the system call
-/// it is in (its user rip, and for a wait the object, its signal state, a
-/// timer's due tick and the timeout) or that it runs user code. For hangs
-/// (the kernel's `run=` dumps this when a program takes over a minute).
+/// it is in (its user rip, and for a wait the objects, their signal
+/// state, a timer's due tick and the timeout) or that it runs user code.
+/// For hangs (the kernel's `run=` dumps this when a program takes over a
+/// minute).
+/// Which argument of a waiting system call points at its NT timeout, for
+/// the state dump: the calls a program stops in for want of something
+/// that never comes (nt/wait.rs `Timeout`).
+fn timeout_arg(name: &str) -> Option<usize> {
+    match name {
+        "NtWaitForSingleObject" => Some(2),
+        "NtWaitForMultipleObjects" => Some(4),
+        "NtWaitForKeyedEvent" => Some(3),
+        "NtDelayExecution" => Some(1),
+        _ => None,
+    }
+}
+
+/// What a wait's NT timeout says it will do (`Timeout::from_nt`):
+/// negative is relative to the call in 100 ns units, positive an absolute
+/// system time, and zero no wait at all.
+struct Deadline(i64);
+
+impl core::fmt::Display for Deadline {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            0 => f.write_str("its wait does not wait at all (a poll)"),
+            v if v < 0 => write!(
+                f,
+                "its wait gives up after {} ms (from when the call began)",
+                v.unsigned_abs() / 10_000
+            ),
+            v => write!(
+                f,
+                "its wait gives up at system time {v} (100 ns units; now {})",
+                platform::system_time()
+            ),
+        }
+    }
+}
+
 pub fn dump() {
     let Ok(threads) = crate::mm::heap::try_to_vec(&THREADS.lock()) else {
         info!("thread: no memory to list the threads");
@@ -1862,6 +1941,38 @@ pub fn dump() {
                 t.process.session,
                 t.process.personality,
                 t.process.name_now()
+            );
+        }
+        // The exceptions handed to it, which a thread that is still
+        // running has taken and handled: no crash report is written
+        // from them, so without this a thread faulting in a loop looks
+        // like one quietly at work. Copied out of the notes before the
+        // line, because resolving the module an address is in reads
+        // user memory, which waits for a page that is not there.
+        let account = t
+            .notes
+            .lock()
+            .as_ref()
+            .and_then(|n| n.fault.map(|fault| (n.taken, n.same, fault)))
+            .filter(|&(taken, ..)| taken > 0);
+        if let Some((taken, same, fault)) = account {
+            info!(
+                "thread:   {}",
+                super::crashreport::Account { process: &t.process, taken, same, last: &fault }
+            );
+        }
+        // The contexts NtContinue has resumed it with, and how many of
+        // them in a row went to one address: the only trace in the
+        // kernel of a thread raising and continuing past exceptions of
+        // its own, which nothing faults for and no report is written
+        // from (`Thread::continues`).
+        let continues = t.continues.load(Ordering::Relaxed);
+        if continues > 0 {
+            info!(
+                "thread:   {} contexts resumed (NtContinue), the last {} of them to {}",
+                continues,
+                t.same_continues.load(Ordering::Relaxed),
+                super::crashreport::At::of(&t.process, t.continued_at.load(Ordering::Relaxed))
             );
         }
         // Why it is stopped, when it is. A suspended thread is in no
@@ -1906,9 +2017,16 @@ pub fn dump() {
             continue;
         }
         let Some((number, regs)) = in_syscall else {
-            // Running user code: where a tick last caught it.
-            if let Some(rip) = (*t.sched_id.lock()).and_then(platform::last_user_rip) {
-                info!("thread:   in user mode at rip {rip:#x} (last tick)");
+            // Running user code: where a tick last caught it, with the
+            // module it is in (a tight loop's address says nothing on
+            // its own, and an address in no module at all is itself
+            // worth seeing).
+            let rip = (*t.sched_id.lock()).and_then(platform::last_user_rip);
+            if let Some(rip) = rip {
+                info!(
+                    "thread:   in user mode at rip {} (last tick)",
+                    super::crashreport::At::of(&t.process, rip)
+                );
             }
             continue;
         };
@@ -1939,16 +2057,31 @@ pub fn dump() {
                 None => info!("thread:   called from 32-bit code (its CPU area is unreadable)"),
             }
         }
-        // The first argument, as a handle: what a wait is on.
-        let handle = super::object::Handle(arg(0));
-        // The entry leaves the table on this line (`get` clones it): the
-        // lines below copy user memory, which waits for a page that is
-        // not there, and no lock may be held across a wait.
-        let entry = t.process.handles.lock().get(handle);
-        if let Some(e) = entry {
+        // What the dump says about one object a thread is waiting on:
+        // its kind and whether it is signalled, or how many packets a
+        // completion port holds (a port is ready while it holds any,
+        // its dispatcher flag being set by a post and never cleared, so
+        // the flag is no sign). Shared with the wait on several objects
+        // below, whose handles want exactly these lines.
+        // Whether an object a wait names is the process's own queue wake
+        // (GalaWindowListen, nt/window.rs): user32 waits on it for
+        // messages, so a thread parked on it with nothing signalled is a
+        // message loop with an empty queue and not a program stopped on
+        // an object of its own. Both are a pair of unnamed auto-reset
+        // events nobody has set, reached through the same function of
+        // kernel32, so until this the dump could not tell them apart --
+        // and Word's main thread is one of the two (ROADMAP OF).
+        // `None`: the registry's lock was held.
+        let queue_wake = t.process.desk.windows.listener_now(t.process.id as u32);
+        let wake_note = |object: &ObjectRef| match &queue_wake {
+            Some(Some(q)) if KArc::ptr_eq(q, object) => {
+                " (its process's queue wake: a message posted to this process sets it)"
+            }
+            Some(_) => "",
+            None => " (the window registry's lock was held: a queue wake among these is not named)",
+        };
+        let describe = |handle: super::object::Handle, e: &super::object::HandleEntry| {
             if let ObjectBody::IoCompletion(c) = &e.object.body {
-                // A port is ready while it holds packets (its dispatcher
-                // flag is set by a post and never cleared: not a sign).
                 match c.queue.try_lock() {
                     Some(q) => info!(
                         "thread:   on handle {:#x}: IoCompletion with {} packets queued",
@@ -1960,11 +2093,26 @@ pub fn dump() {
             } else {
                 let signal = e.object.dispatcher().map_or(-1, |d| d.signal_state());
                 info!(
-                    "thread:   on handle {:#x}: {} signal {signal}",
+                    "thread:   on handle {:#x}: {} signal {signal}{}",
                     handle.0,
-                    e.object.type_name()
+                    e.object.type_name(),
+                    wake_note(&e.object)
                 );
             }
+        };
+        // A wait on several objects keeps the count in its first argument
+        // and the handles in an array the second points at, so there is
+        // no handle here to take: `multiple` leaves the lines below to
+        // the loop that reads that array, where taking the count for a
+        // handle would name whatever object answers to the number 2.
+        let multiple = name == "NtWaitForMultipleObjects";
+        let handle = super::object::Handle(if multiple { 0 } else { arg(0) });
+        // The entry leaves the table on this line (`get` clones it): the
+        // lines below copy user memory, which waits for a page that is
+        // not there, and no lock may be held across a wait.
+        let entry = t.process.handles.lock().get(handle);
+        if let Some(e) = entry {
+            describe(handle, &e);
             // A keyed event (critical sections, SRW locks, condition
             // variables, WaitOnAddress sleep on them): the key (the second
             // argument), the pointer-sized value at it, and who else is
@@ -1989,6 +2137,96 @@ pub fn dump() {
                     timer.state.lock().due,
                     platform::ticks()
                 );
+            }
+        }
+        // Every object a wait on several is waiting for, which nothing
+        // named before: a thread parked for ever in one (Word's main
+        // thread) left the dump with the call and its caller and not one
+        // word of what it is waiting for.
+        if multiple {
+            let count = arg(0) as u32;
+            info!(
+                "thread:   waiting for {} {count} objects{}",
+                if arg(2) == 0 { "all" } else { "any of" },
+                if arg(3) != 0 { ", alertable" } else { "" }
+            );
+            if count > MAX_WAIT_HANDLES {
+                info!(
+                    "thread:   {count} is past the {MAX_WAIT_HANDLES} objects a wait may name: \
+                     the first {MAX_WAIT_HANDLES} of them follow"
+                );
+            }
+            for i in 0..count.min(MAX_WAIT_HANDLES) {
+                let at = arg(1).wrapping_add(8 * u64::from(i));
+                let Ok(h) = t.process.read_u64(at) else {
+                    info!("thread:   object {i}: its handle at {at:#x} is unreadable");
+                    continue;
+                };
+                let h = super::object::Handle(h);
+                // Out of the table on this line, as above: the lines
+                // hold no lock while they wait for a page.
+                let entry = t.process.handles.lock().get(h);
+                match entry {
+                    Some(e) => describe(h, &e),
+                    None => info!("thread:   on handle {:#x}: no such handle", h.0),
+                }
+            }
+        }
+        // What the wait means to do, which is in the timeout the call
+        // points at and nowhere else: a thread stopped for ever and one
+        // about to come back are the same line without it. The kernel
+        // turned it into a tick when the call began and keeps no copy of
+        // what it was given, so this reads the call's own argument again.
+        if let Some(i) = timeout_arg(name) {
+            let at = arg(i);
+            if at == 0 {
+                info!("thread:   its wait has no deadline");
+            } else {
+                match t.process.read_u64(at) {
+                    Ok(v) => info!("thread:   {}", Deadline(v as i64)),
+                    Err(_) => {
+                        info!("thread:   its wait has a deadline at {at:#x}, which is unreadable")
+                    }
+                }
+            }
+        }
+        // The path above the system call stub: the `called from` line
+        // names the one function that made the call, which for a wait is
+        // whatever wait function of kernel32 or ntdll the program went
+        // through and says nothing of what it was doing (ROADMAP OF).
+        super::stack_at::dump_path(&t.process, regs.sp(), "thread:   ");
+        // A D3DKMT keyed mutex (a Direct3D runtime handing a surface
+        // over): the handle and the key are in the argument block the
+        // service reads (its second argument), not in a register, and
+        // the mutex is not an object with a handle in the table, so the
+        // lines above say nothing about it (nt::keyed_mutex).
+        if name == "GalaKeyedMutex" {
+            let mut block = [0u8; 16];
+            match t.process.read(arg(1), &mut block) {
+                Ok(()) => {
+                    let handle = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+                    let key = u64::from_le_bytes([
+                        block[8], block[9], block[10], block[11], block[12], block[13], block[14],
+                        block[15],
+                    ]);
+                    match super::keyed_mutex::waiting_on(t.process.id, handle, key) {
+                        Some((waiters, handles)) => info!(
+                            "thread:   keyed mutex {handle:#x} op {}, key {key:#x}: \
+                             {waiters} waiting for that key, {handles} handles open",
+                            arg(0)
+                        ),
+                        None => info!(
+                            "thread:   keyed mutex {handle:#x} op {}, key {key:#x} \
+                             (not this process's, or the table is busy)",
+                            arg(0)
+                        ),
+                    }
+                }
+                Err(_) => info!(
+                    "thread:   keyed mutex op {}, its argument block at {:#x} is unreadable",
+                    arg(0),
+                    arg(1)
+                ),
             }
         }
         // NtWaitForSingleObject's timeout (the third argument:
@@ -2131,7 +2369,9 @@ fn release_user_memory(process: &Process, teb: u64, teb32: u64, user_stack: u64)
         if base == 0 {
             continue;
         }
-        if let Err(e) = super::vm::free(process, base, 0, super::vm::MEM_RELEASE) {
+        if let Err(e) =
+            super::vm::free(process, base, 0, super::vm::MEM_RELEASE, super::vad::By::Kernel)
+        {
             warn!(
                 "thread: {} (pid {}): cannot free an ended thread's {what} at {base:#x}: {e:?}",
                 process.name, process.id
@@ -2167,5 +2407,35 @@ mod tests {
         for increment in [-15, -2, -1, 0, 1, 2, 15] {
             assert_eq!(base_priority(increment).map(base_increment), Some(increment));
         }
+    }
+
+    /// What a parked thread's deadline line says, which is read from the
+    /// NT timeout the waiting call points at: negative counts 100 ns
+    /// units from when the call began, zero waits not at all. (An
+    /// absolute one prints the system time beside it, which belongs to a
+    /// running kernel and not to a host test.)
+    #[test]
+    fn a_waits_deadline_reads_as_nt_gives_it() {
+        assert_eq!(
+            alloc::format!("{}", Deadline(-10_000_000_000)),
+            "its wait gives up after 1000000 ms (from when the call began)"
+        );
+        assert_eq!(
+            alloc::format!("{}", Deadline(-10_000)),
+            "its wait gives up after 1 ms (from when the call began)"
+        );
+        assert_eq!(alloc::format!("{}", Deadline(0)), "its wait does not wait at all (a poll)");
+    }
+
+    /// Which argument of each waiting call points at its timeout: the
+    /// last one in every case, and nothing for a call that has none, so
+    /// the dump cannot read another argument as a deadline.
+    #[test]
+    fn a_waits_timeout_is_its_last_argument() {
+        assert_eq!(timeout_arg("NtWaitForSingleObject"), Some(2));
+        assert_eq!(timeout_arg("NtWaitForMultipleObjects"), Some(4));
+        assert_eq!(timeout_arg("NtWaitForKeyedEvent"), Some(3));
+        assert_eq!(timeout_arg("NtDelayExecution"), Some(1));
+        assert_eq!(timeout_arg("NtReadFile"), None);
     }
 }
