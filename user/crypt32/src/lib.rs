@@ -1,6 +1,7 @@
 //! gala's crypt32.dll: certificate contexts (`cert`: X.509 decoding,
 //! properties, names, public keys, signatures), the chain engine and its
-//! policies (`chain`), CRLs and revocation (`crl`), DPAPI (`dpapi`),
+//! policies (`chain`), CRLs and revocation (`crl`) with the CRLs its
+//! distribution points are fetched from (`fetch`), DPAPI (`dpapi`),
 //! memory certificate stores (`store`; ROOT and CA hold gala's machine
 //! directories, `roots`; the other system stores open empty),
 //! CryptQueryObject and CryptDecodeObjectEx for alternative names
@@ -18,6 +19,7 @@ mod chain;
 mod crl;
 mod decode;
 mod dpapi;
+mod fetch;
 mod layout;
 mod misc;
 mod msg;

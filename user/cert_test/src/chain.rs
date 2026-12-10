@@ -61,11 +61,13 @@
 //!      CERT_CHAIN_REVOCATION_CHECK_END_CERT;
 //!    - the intermediate's and the root's current CRLs: no error, also
 //!      with CERT_CHAIN_REVOCATION_CHECK_CHAIN (a self-signed root is not
-//!      checked); a leaf that names no CRL (client.cer) is not checked by
-//!      them: CERT_TRUST_REVOCATION_STATUS_UNKNOWN alone and
-//!      CRYPT_E_NO_REVOCATION_CHECK (what Schannel reports for such
-//!      certificates on Windows), none with
-//!      CERT_CHAIN_POLICY_IGNORE_END_REV_UNKNOWN_FLAG;
+//!      checked); a leaf that names no distribution point (client.cer) is
+//!      checked by them all the same -- no error -- since a distribution
+//!      point says where a CRL is fetched from, not whether one at hand
+//!      decides; with no CRL in the store it is
+//!      CERT_TRUST_REVOCATION_STATUS_UNKNOWN alone (nothing says where to
+//!      look) while the intermediate, which names one, is offline too,
+//!      and the base policy reports that offline element;
 //!    - a leaf the intermediate's CRL lists: CERT_TRUST_IS_REVOKED on it
 //!      (and the chain), CRYPT_E_REVOKED at element 0 from the SSL and
 //!      base policies, none with SECURITY_FLAG_IGNORE_REVOCATION;
@@ -306,7 +308,6 @@ const CERT_E_WRONG_USAGE: u64 = 0x800b_0110;
 const TRUST_E_CERT_SIGNATURE: u64 = 0x8009_6004;
 const TRUST_E_BASIC_CONSTRAINTS: u64 = 0x8009_6019;
 const CRYPT_E_REVOKED: u64 = 0x8009_2010;
-const CRYPT_E_NO_REVOCATION_CHECK: u64 = 0x8009_2012;
 const CRYPT_E_REVOCATION_OFFLINE: u64 = 0x8009_2013;
 
 const CERT_STORE_PROV_MEMORY: usize = 2;
@@ -778,15 +779,25 @@ pub fn chains(c: &mut Checks) -> Result<(), u32> {
         c.ok(r == PASS, r.0)?;
         free(good);
     }
-    // A leaf naming no CRL: not checked by them.
+    // A leaf naming no CRL distribution point: the issuer's CRL in the
+    // store decides for it all the same (a point says where a CRL is
+    // fetched from, not whether one at hand decides).
     let client = context(c, CLIENT)?;
-    let unchecked = chain(c, engine, client, Some(T2030), current, &p, flags)?;
-    let bits = revocation_bits(unchecked);
-    c.ok(bits == [unknown, 0, 0], bits[0].into())?;
-    let r = policy(c, CERT_CHAIN_POLICY_BASE, unchecked, 0, None)?;
-    c.ok(r == (CRYPT_E_NO_REVOCATION_CHECK, 0, 0), r.0)?;
-    let r = policy(c, CERT_CHAIN_POLICY_BASE, unchecked, flags_end, None)?;
+    let listed = chain(c, engine, client, Some(T2030), current, &p, flags)?;
+    let bits = revocation_bits(listed);
+    c.ok(bits == [0, 0, 0], bits[0].into())?;
+    let r = policy(c, CERT_CHAIN_POLICY_BASE, listed, 0, None)?;
     c.ok(r == PASS, r.0)?;
+    free(listed);
+    // With no CRL of the issuer anywhere it is REVOCATION_STATUS_UNKNOWN
+    // alone (nothing says where to look for one), while the intermediate,
+    // which names a distribution point, is offline as well; the base
+    // policy reports that element.
+    let unchecked = chain(c, engine, client, Some(T2030), inter_store, &p, flags)?;
+    let bits = revocation_bits(unchecked);
+    c.ok(bits == [unknown, offline, 0], bits[0].into())?;
+    let r = policy(c, CERT_CHAIN_POLICY_BASE, unchecked, 0, None)?;
+    c.ok(r == (CRYPT_E_REVOCATION_OFFLINE, 0, 1), r.0)?;
     free(unchecked);
     // SAFETY: ours.
     unsafe { CertFreeCertificateContext(client) };
