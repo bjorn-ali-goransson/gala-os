@@ -83,6 +83,9 @@ pub struct NtThread {
     apc_mark: IrqMutex<Option<UserApc>>,
     /// Set while the thread is in an alertable wait (an APC wakes it).
     alertable: core::sync::atomic::AtomicBool,
+    /// The KWAIT_REASON of the wait it is in (`wait::WaitReason`), while
+    /// it is a registered waiter; `NOT_WAITING` otherwise.
+    wait_reason: core::sync::atomic::AtomicU8,
     /// The exceptions it took, kept for the crash report of its process
     /// (`crashreport::Notes`): made the first time it takes one, because
     /// a note is large and most threads never take any. The process has
@@ -524,11 +527,26 @@ impl NtThread {
         }
     }
 
+    /// SYSTEM_THREAD_INFORMATION's WaitReason (KWAIT_REASON) while it is
+    /// in a dispatcher wait or a delay; None otherwise.
+    pub fn wait_reason(&self) -> Option<u8> {
+        Some(self.wait_reason.load(Ordering::SeqCst)).filter(|&r| r != NOT_WAITING)
+    }
+
     /// SYSTEM_THREAD_INFORMATION's ContextSwitches: times a processor
     /// switched to it (kept from before a handover: 0 then).
     pub fn context_switches(&self) -> u32 {
         let tid = *self.sched_id.lock();
         tid.map_or(0, platform::context_switches)
+    }
+
+    /// SYSTEM_THREAD_INFORMATION's ThreadState (KTHREAD_STATE: 2
+    /// Running, 1 Ready, 5 Waiting, 4 Terminated), from the scheduler;
+    /// Waiting for a thread whose scheduler record is gone, which is
+    /// what a snapshot of one that has just ended shows.
+    pub fn nt_state(&self) -> u32 {
+        let tid = *self.sched_id.lock();
+        tid.map_or(5, platform::thread_state)
     }
 
     /// Nanoseconds it has run on a processor (0 once its scheduler
@@ -632,6 +650,23 @@ pub fn current() -> Option<ObjectRef> {
         return Some(o);
     }
     THREADS.lock().iter().find(|o| *as_thread(o).sched_id.lock() == Some(me)).cloned()
+}
+
+/// The process and thread ids of the thread the scheduler knows as
+/// `sched` (its `ThreadId::as_usize`), for the task manager's per-thread
+/// statistics; None for a thread of the kernel's own, which belongs to
+/// no process. The id is checked against the object found, since a
+/// scheduler slot is reused once its thread is gone.
+pub fn ids_of_sched(sched: usize) -> Option<(u64, u64)> {
+    let id = ThreadId::from_raw(sched);
+    let indexed = BY_SCHED.lock().get(id.index()).cloned().flatten();
+    let object = match indexed {
+        Some(o) if *as_thread(&o).sched_id.lock() == Some(id) => Some(o),
+        _ => THREADS.lock().iter().find(|o| *as_thread(o).sched_id.lock() == Some(id)).cloned(),
+    };
+    let object = object?;
+    let t = as_thread(&object);
+    Some((t.process.id, t.id))
 }
 
 /// The running thread's number in its process (`NtThread::ordinal`; 0 for
@@ -818,7 +853,7 @@ fn create_inner(
             // above).
             let area = teb_addr + layout::wow64::TEB64_CPU_AREA;
             let entry = state.start.load(Ordering::Relaxed);
-            (super::abi::call_regs(entry, area, start.stack64 & !0xf), teb32)
+            (super::abi::call_regs(process.guest, entry, area, start.stack64 & !0xf), teb32)
         }
         (Some(_), None) => return Err(NtStatus::INVALID_PARAMETER),
         (None, _) => (regs, 0),
@@ -858,6 +893,7 @@ fn create_inner(
         apcs: IrqMutex::new(crate::mm::heap::ReservedVec::new()),
         apc_mark: IrqMutex::named("thread.apc_mark", None),
         alertable: core::sync::atomic::AtomicBool::new(false),
+        wait_reason: core::sync::atomic::AtomicU8::new(NOT_WAITING),
         owned_mutants: IrqMutex::new(Vec::new()),
         parked: IrqMutex::new(None),
         in_syscall: IrqMutex::new(None),
@@ -967,6 +1003,7 @@ fn thread_entry(id: usize) {
         exit_current(NtStatus::NOT_SUPPORTED);
     }
     let mut regs = t.start;
+    let guest = t.process.guest;
     // Stopped in user mode by a handover: goes on with the parked state.
     let resumed_user = matches!(resume, Some(Resume::User { .. }));
     match resume {
@@ -1016,9 +1053,23 @@ fn thread_entry(id: usize) {
     // otherwise, `parked_state`).
     if let Some(p) = parked.filter(|p| resumed_user || p.changed) {
         platform::xrstor(&p.fx);
-        platform::enter_user(&p.regs);
+        enter_user(guest, &p.regs);
     }
-    platform::enter_user(&regs)
+    // Its start: the reset floating-point state, whatever the CONTEXT it
+    // was created with says (NtCreateThread ignores its FP part).
+    platform::xrstor(&default_fx(guest));
+    enter_user(guest, &regs)
+}
+
+/// Enters the thread's user code at `regs`: on the processor, or for an
+/// x64 process on the aarch64 kernel in the x86-64 interpreter
+/// (`platform::x64`, which reads `regs` as its carrier).
+fn enter_user(guest: super::abi::Guest, regs: &platform::UserRegs) -> ! {
+    match guest {
+        super::abi::Guest::Native => platform::enter_user(regs),
+        #[cfg(emulates_x64)]
+        super::abi::Guest::X64 => platform::x64::enter(regs),
+    }
 }
 
 /// NtResumeThread: returns the previous suspend count.
@@ -1295,6 +1346,18 @@ pub fn delivered_apc() -> Option<UserApc> {
 pub fn set_alertable(on: bool) {
     if let Some(o) = current() {
         as_thread(&o).alertable.store(on, Ordering::SeqCst);
+    }
+}
+
+/// `NtThread::wait_reason` when the thread is in no wait.
+const NOT_WAITING: u8 = u8::MAX;
+
+/// Marks the current thread as in a wait for `reason` (once it is a
+/// registered waiter, so a signal from now on reaches it), or in none.
+pub fn set_wait_reason(reason: Option<super::wait::WaitReason>) {
+    if let Some(o) = current() {
+        let r = reason.map_or(NOT_WAITING, |r| r as u8);
+        as_thread(&o).wait_reason.store(r, Ordering::SeqCst);
     }
 }
 
@@ -1611,6 +1674,7 @@ pub fn adopt(a: Adopted) -> Result<ObjectRef, NtStatus> {
         apcs: IrqMutex::new(crate::mm::heap::ReservedVec::from_vec(a.apcs)),
         apc_mark: IrqMutex::named("thread.apc_mark", None),
         alertable: core::sync::atomic::AtomicBool::new(false),
+        wait_reason: core::sync::atomic::AtomicU8::new(NOT_WAITING),
         owned_mutants: IrqMutex::new(Vec::new()),
         parked: IrqMutex::new(None),
         in_syscall: IrqMutex::new(None),
@@ -1717,7 +1781,7 @@ pub fn parked_state(object: &ObjectRef) -> Result<Parked, NtStatus> {
             let mut parked = t.parked.lock();
             let p = parked.get_or_insert_with(|| Parked {
                 regs: t.start,
-                fx: default_fx(),
+                fx: default_fx(t.process.guest),
                 changed: false,
                 compat: false,
             });
@@ -1730,7 +1794,12 @@ pub fn parked_state(object: &ObjectRef) -> Result<Parked, NtStatus> {
             // In a system call: the 64-bit code that made it, as it will
             // return (the result register 0, as `syscalls::caller_regs`).
             regs.set_syscall_result(0);
-            return Ok(Parked { regs, fx: default_fx(), changed: false, compat: false });
+            return Ok(Parked {
+                regs,
+                fx: default_fx(t.process.guest),
+                changed: false,
+                compat: false,
+            });
         }
         platform::sleep_ms(1);
     }
@@ -1846,7 +1915,7 @@ pub fn dump() {
         let name = super::syscalls::service_name(number);
         info!("thread:   {name} from rip {:#x}", regs.ip());
         // Argument `i` of the call (0 if unreadable).
-        let arg = |i: usize| match super::abi::saved_arg(&regs, i) {
+        let arg = |i: usize| match super::abi::saved_arg(t.process.guest, &regs, i) {
             super::abi::ArgSlot::Value(v) => v,
             super::abi::ArgSlot::Stack(at) => t.process.read_u64(at).unwrap_or(0),
         };
@@ -1930,9 +1999,19 @@ pub fn dump() {
     }
 }
 
-/// The floating-point state after reset (FCW 0x37f, MXCSR 0x1f80).
-fn default_fx() -> platform::XState {
-    platform::XState::initial()
+/// The floating-point state a thread of `guest` starts with, as the
+/// platform holds it: the processor's reset state (FCW 0x37f, MXCSR
+/// 0x1f80 on x86-64), or for an x64 thread on the aarch64 kernel x86-64's
+/// carried in the platform's (an all-zero aarch64 state would read as
+/// MXCSR 0 and FCW 0: every exception unmasked).
+fn default_fx(guest: super::abi::Guest) -> platform::XState {
+    match guest {
+        super::abi::Guest::Native => platform::XState::initial(),
+        #[cfg(emulates_x64)]
+        super::abi::Guest::X64 => {
+            platform::x64::xstate_to_carrier(&platform::x64_guest::XState::initial())
+        }
+    }
 }
 
 /// Replaces the parked user state of a suspended thread (applied when it

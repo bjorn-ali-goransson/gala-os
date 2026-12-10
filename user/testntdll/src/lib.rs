@@ -309,6 +309,8 @@ syscall_stubs! {
     NtProtectVirtualMemory = 0x50, fn(
         process: isize, base: *mut usize, size: *mut usize, protect: u32, old: *mut u32
     );
+    // gala's number, unverified.
+    NtFlushInstructionCache = 0x7f2e, fn(process: isize, base: usize, size: usize);
     // Mutants and semaphores. 0x0a and 0x20 are long-stable on x64; the
     // others vary by build: gala's choices (kernel/src/nt/syscalls.rs).
     NtReleaseSemaphore = 0x0a, fn(h: usize, count: i32, previous: *mut i32);
@@ -739,8 +741,24 @@ fn export_at_depth(base: usize, name: &[u8], ordinal: u32, depth: u32) -> Option
     } else {
         let names = base + rd32(dir + 32) as usize;
         let ordinals = base + rd32(dir + 36) as usize;
-        let i = (0..rd32(dir + 24) as usize)
-            .find(|&i| c_str(base + rd32(names + 4 * i) as usize) == name)?;
+        // The name pointer table is in lexical order, "to allow binary
+        // searches" (the PE format's documentation; Wine's loader searches
+        // it so too): a walk of every name was most of the time of
+        // binding a large DLL's imports (kernel32's 870 names per
+        // imported function), and of an x64 process's start on ARM64.
+        let mut lo = 0;
+        let mut hi = rd32(dir + 24) as usize;
+        let i = loop {
+            if lo >= hi {
+                return None;
+            }
+            let mid = lo + (hi - lo) / 2;
+            match c_str(base + rd32(names + 4 * mid) as usize).cmp(name) {
+                core::cmp::Ordering::Equal => break mid,
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
+            }
+        };
         // SAFETY: inside the export directory.
         usize::from(unsafe { ((ordinals + 2 * i) as *const u16).read_unaligned() })
     };

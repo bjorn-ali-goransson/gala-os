@@ -11,6 +11,12 @@
 //!
 //! The reader's node types, depths, positions and error codes are
 //! Windows', measured in `user/xmllite_test` and read there.
+//!
+//! Every vtable slot of this DLL is wrapped by a generated wrapper that
+//! records the first call reaching its method and, once `trace_from=`
+//! has armed one, every call after it (`cargo xtask gen-trace`,
+//! OBSERVABILITY "Call tracing"). The ledger's rows and a `trace_from=`
+//! value spell a method the same way, so one is read off the other.
 
 #![no_std]
 #![allow(non_snake_case)]
@@ -24,7 +30,21 @@ use alloc::vec::Vec;
 use gala_heap as _;
 
 mod reader;
+// The DLL half of `trace_from=` and the records a generated vtable
+// wrapper leaves, one file shared with gala's other traced DLLs
+// (`user/trace_common.rs`, OBSERVABILITY "Call tracing").
+#[path = "../../trace_common.rs"]
+pub mod trace;
 mod unimplemented;
+
+/// The one type a traced method of this DLL takes by value that
+/// `trace_common.rs` does not already cover: a property's value, which
+/// SetProperty is handed as a machine word (`trace_common.rs`'s `Arg`).
+impl trace::Arg for isize {
+    fn word(&self) -> u64 {
+        *self as u64
+    }
+}
 
 // The memory routines come from gala's ntdll, as other DLLs on `alloc`
 // take them.
@@ -72,9 +92,13 @@ pub const E_OUTOFMEMORY: HResult = 0x8007_000eu32 as i32;
 pub const LEDGER_UNSUPPORTED: u32 = 2;
 pub const LEDGER_NOT_IMPLEMENTED: u32 = 3;
 pub const LEDGER_OTHER: u32 = 5;
+pub const LEDGER_REACHED: u32 = 9;
 
 /// What every ledger line of this DLL starts with.
 const PREFIX: &str = "xmllite.dll!";
+/// This DLL's name as the ledger spells it, for the names a trace
+/// reports (`trace_common.rs`): the same prefix, as bytes.
+const DLL_NAME: &[u8] = PREFIX.as_bytes();
 /// The ledger keeps this many characters of a name.
 const ROOM: usize = 96;
 
@@ -95,8 +119,9 @@ pub fn data1(g: &Guid) -> u64 {
 }
 
 /// Records `xmllite.dll!<what>` in the ledger (printable ASCII; cut at
-/// 96 bytes).
-pub fn record(what: &[u8], kind: u32, detail: u64) {
+/// 96 bytes). Named as gala's other traced DLLs name it, because
+/// `trace_common.rs` writes a wrapper's `reached` row through it.
+pub fn record_kind(what: &[u8], kind: u32, detail: u64) {
     let mut name = [0u8; ROOM];
     let mut n = 0;
     for &b in PREFIX.as_bytes().iter().chain(what) {
@@ -128,12 +153,12 @@ pub fn record_head(what: &str, value: &str, kind: u32, detail: u64) {
     } else {
         s.push_str(value);
     }
-    record(s.as_bytes(), kind, detail);
+    record_kind(s.as_bytes(), kind, detail);
 }
 
 /// A method gala does not implement: recorded, E_NOTIMPL.
 pub fn not_implemented(method: &[u8]) -> HResult {
-    record(method, LEDGER_NOT_IMPLEMENTED, 0);
+    record_kind(method, LEDGER_NOT_IMPLEMENTED, 0);
     E_NOTIMPL
 }
 
@@ -223,7 +248,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         buf[n] = b;
         n += 1;
     }
-    record(&buf[..n], LEDGER_OTHER, location.map_or(0, |l| u64::from(l.line())));
+    record_kind(&buf[..n], LEDGER_OTHER, location.map_or(0, |l| u64::from(l.line())));
     // SAFETY: ends the process.
     unsafe { ExitProcess(0xc000_0409) }
 }

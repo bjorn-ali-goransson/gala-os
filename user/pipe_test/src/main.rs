@@ -114,6 +114,7 @@ unsafe extern "system" {
         id: *mut u32,
     ) -> Handle;
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+    fn WaitForMultipleObjects(n: u32, handles: *const Handle, all: Bool, ms: u32) -> u32;
     fn SetEvent(h: Handle) -> Bool;
     fn ResetEvent(h: Handle) -> Bool;
     fn GetExitCodeThread(h: Handle, code: *mut u32) -> Bool;
@@ -302,6 +303,43 @@ fn out(text: &[u8]) {
     };
 }
 
+const INFINITE: u32 = 0xffff_ffff;
+const WAIT_TIMEOUT: u32 = 258;
+
+/// Waits for thread `t` to end, with no limit of the clock (its work takes
+/// what the machine gives it; one that never ends is a hang the
+/// scenario's limit reports), saying every 10 s how long it has waited.
+fn join(t: Handle) -> u32 {
+    let mut waited = 0u32;
+    loop {
+        // SAFETY: a thread handle of ours.
+        match unsafe { WaitForSingleObject(t, 10_000) } {
+            WAIT_TIMEOUT => {
+                waited += 10;
+                out(b"pipe_test: a thread not ended after ");
+                dec(waited);
+                out(b" s\r\n");
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Prints `v` in decimal.
+fn dec(v: u32) {
+    let mut b = [0u8; 10];
+    let (mut n, mut at) = (v, b.len());
+    loop {
+        at -= 1;
+        b[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out(&b[at..]);
+}
+
 fn hex(v: u32) -> [u8; 8] {
     let mut s = [0u8; 8];
     for (i, c) in s.iter_mut().enumerate() {
@@ -335,22 +373,48 @@ impl Checks {
     }
 }
 
-/// The byte at position `i` of the bulk stream.
-fn pattern(i: u32) -> u8 {
-    (i.wrapping_mul(2_654_435_761) >> 24) as u8
+/// The bulk stream repeats with this period, a prime: a byte lost,
+/// doubled or moved by anything but a multiple of it shows, and the
+/// count shows the rest.
+const PERIOD: usize = 251;
+/// The longest piece written or read at once.
+const PIECE: usize = 3000;
+
+/// The bulk stream from any position `i % PERIOD` on, PIECE bytes long,
+/// made when the program is compiled: each piece is a slice of it (a copy
+/// and a compare per piece, not a computation per byte: the test is of
+/// the pipe, and computing the stream byte by byte was most of its run
+/// time, nearly all of it translated or interpreted x64 code on ARM64).
+static STREAM: [u8; PERIOD + PIECE] = {
+    let mut s = [0u8; PERIOD + PIECE];
+    let mut i = 0;
+    while i < s.len() {
+        s[i] = ((i % PERIOD) as u32).wrapping_mul(2_654_435_761).to_le_bytes()[3];
+        i += 1;
+    }
+    s
+};
+
+/// Whether `a` and `b` hold the same bytes, compared eight at a time
+/// (`==` on slices is compiler_builtins' memcmp here, a byte at a time:
+/// the most of this test's run time in the x64 interpreter on ARM64).
+fn same(a: &[u8], b: &[u8]) -> bool {
+    let word = |c: &[u8]| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+    a.len() == b.len()
+        && a.chunks_exact(8).zip(b.chunks_exact(8)).all(|(x, y)| word(x) == word(y))
+        && a.chunks_exact(8).remainder() == b.chunks_exact(8).remainder()
 }
 
-/// Writes BULK bytes of `pattern` in uneven pieces, then closes the end
+/// Writes BULK bytes of the stream in uneven pieces, then closes the end
 /// (also after a failed write, so the reader sees the end of the pipe
 /// instead of waiting for ever: fault injection makes writes fail).
 extern "system" fn writer(h: *mut c_void) -> u32 {
-    let mut buf = [0u8; 3000];
+    let stream = &STREAM;
     let mut sent = 0u32;
     while sent < BULK {
-        let n = (BULK - sent).min(buf.len() as u32);
-        for (k, b) in buf[..n as usize].iter_mut().enumerate() {
-            *b = pattern(sent + k as u32);
-        }
+        let n = (BULK - sent).min(PIECE as u32);
+        let at = sent as usize % PERIOD;
+        let buf = &stream[at..at + n as usize];
         let mut written = 0;
         // SAFETY: valid buffer; the write end handle.
         if unsafe { WriteFile(h, buf.as_ptr(), n, &mut written, core::ptr::null_mut()) } == 0
@@ -706,6 +770,7 @@ fn run() -> Result<(), u32> {
         let mut tid = 0;
         let t = CreateThread(core::ptr::null_mut(), 0, writer, w, 0, &mut tid);
         c.ok(!t.is_null(), GetLastError().into())?;
+        let stream = &STREAM;
         let mut total = 0u32;
         let mut wrong = 0u32;
         let mut chunk = [0u8; 2000];
@@ -713,17 +778,18 @@ fn run() -> Result<(), u32> {
             if ReadFile(r, chunk.as_mut_ptr(), 2000, &mut got, core::ptr::null_mut()) == 0 {
                 break;
             }
-            for (k, &b) in chunk[..got as usize].iter().enumerate() {
-                if b != pattern(total + k as u32) {
-                    wrong += 1;
-                }
+            let at = total as usize % PERIOD;
+            let want = &stream[at..at + got as usize];
+            if !same(&chunk[..got as usize], want) {
+                wrong +=
+                    chunk[..got as usize].iter().zip(want).filter(|(a, b)| a != b).count() as u32;
             }
             total += got;
         }
         c.eq(GetLastError().into(), ERROR_BROKEN_PIPE.into())?;
         c.eq(total.into(), BULK.into())?;
         c.eq(wrong.into(), 0)?;
-        c.eq(WaitForSingleObject(t, 10_000).into(), 0)?;
+        c.eq(join(t).into(), 0)?;
         let mut code = 0xff;
         c.ok(GetExitCodeThread(t, &mut code) != 0 && code == 0, code.into())?;
         CloseHandle(t);
@@ -815,7 +881,9 @@ fn run() -> Result<(), u32> {
         )?;
         c.eq(SleepEx(0, 1).into(), 0)?; // nothing yet
         c.ok(CloseHandle(client) != 0, 0)?;
-        c.eq(SleepEx(5000, 1).into(), WAIT_IO_COMPLETION.into())?;
+        // The read ended with the close; its routine runs at this wait
+        // (no limit of the clock: it comes when the thread gets here).
+        c.eq(SleepEx(INFINITE, 1).into(), WAIT_IO_COMPLETION.into())?;
         c.eq(READ_DONE_ERROR.load(Ordering::SeqCst).into(), ERROR_BROKEN_PIPE.into())?;
         CloseHandle(server);
 
@@ -851,7 +919,7 @@ fn run() -> Result<(), u32> {
             GetLastError().into(),
         )?;
         c.ok(got == 4 && &reply[..4] == b"pong", got.into())?;
-        c.eq(WaitForSingleObject(t, 10_000).into(), 0)?;
+        c.eq(join(t).into(), 0)?;
         let mut code = 9;
         c.ok(GetExitCodeThread(t, &mut code) != 0 && code == 0, code.into())?;
         CloseHandle(t);
@@ -1012,11 +1080,14 @@ fn reply_then_disconnect(c: &mut Checks) -> Result<(), u32> {
                 // Windows.
                 let flags = if transact { 0 } else { FILE_FLAG_OVERLAPPED };
                 let mut cl = client(&name, flags);
-                // Bounded: a server thread that gave up (its listen failed
-                // under fault injection) never listens again.
-                let mut tries = 0;
-                while cl == INVALID_HANDLE && GetLastError() == ERROR_PIPE_BUSY && tries < 1000 {
-                    tries += 1;
+                // Busy until the server thread listens again, however long
+                // it takes to get there; while it runs: one that gave up
+                // (its listen failed under fault injection) never listens
+                // again.
+                while cl == INVALID_HANDLE
+                    && GetLastError() == ERROR_PIPE_BUSY
+                    && WaitForSingleObject(t, 0) == WAIT_TIMEOUT
+                {
                     SleepEx(1, 0);
                     cl = client(&name, flags);
                 }
@@ -1073,8 +1144,14 @@ fn reply_then_disconnect(c: &mut Checks) -> Result<(), u32> {
                     // server thread that gave up (its listen failed: a
                     // client may connect before the server listens, as on
                     // Windows), both under fault injection: the read
-                    // posted for it is cancelled, not waited for.
-                    if posted && (!wrote || WaitForSingleObject(read_event, 3000) != 0) {
+                    // posted for it is cancelled once the server thread has
+                    // ended, not waited for; nothing is taken from a span
+                    // of the clock.
+                    if posted
+                        && (!wrote
+                            || WaitForMultipleObjects(2, [read_event, t].as_ptr(), 0, INFINITE)
+                                != 0)
+                    {
                         CancelIoEx(cl, &mut rov);
                     }
                     let read = posted && GetOverlappedResult(cl, &mut rov, &mut got, 1) != 0;
@@ -1104,7 +1181,7 @@ fn reply_then_disconnect(c: &mut Checks) -> Result<(), u32> {
                 CloseHandle(cl);
             }
             c.eq(ok_rounds.into(), ROUNDS.into())?;
-            c.eq(WaitForSingleObject(t, 10_000).into(), 0)?;
+            c.eq(join(t).into(), 0)?;
             let mut code = 9;
             c.ok(GetExitCodeThread(t, &mut code) != 0 && code == 0, code.into())?;
             CloseHandle(t);

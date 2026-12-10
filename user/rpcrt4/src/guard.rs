@@ -8,10 +8,13 @@
 //!   (RtlUnwindEx with the code as the return value). Exceptions the
 //!   filter passes on (access violations, stack overflow, ...) go on to
 //!   the process's handlers, as Windows' RPC server lets them.
-//! - `call_routine(f, args, count)` calls a server routine with `count`
-//!   pointer-sized arguments (the first four in rcx, rdx, r8, r9 and in
-//!   xmm0-xmm3 alike, for floating-point parameters; the rest on the
-//!   stack above the home area) and returns rax.
+//! - `call_routine(f, args, kinds)` calls a server routine with its
+//!   8-byte argument slots (the first four in rcx, rdx, r8, r9 and in
+//!   xmm0-xmm3 alike: x64 places an argument by position, so loading both
+//!   serves a floating-point parameter without its type; a float is the
+//!   low 32 bits of its slot; the rest on the stack above the home area)
+//!   and returns rax and xmm0, the result of an integer routine and of a
+//!   floating-point one.
 
 use core::ffi::c_void;
 
@@ -58,6 +61,8 @@ core::arch::global_asm!(
     "mov rbp, rsp",
     ".seh_setframe rbp, 0",
     ".seh_endprologue",
+    // r9: where xmm0 goes after the call (our home slot keeps it).
+    "mov [rbp + 16], r9",
     "mov r10, rcx",
     "mov r11, rdx",
     "mov rax, r8",
@@ -86,6 +91,8 @@ core::arch::global_asm!(
     "movq xmm2, r8",
     "movq xmm3, r9",
     "call r10",
+    "mov rcx, [rbp + 16]",
+    "movq [rcx], xmm0",
     "lea rsp, [rbp]",
     "pop rbp",
     "ret",
@@ -94,7 +101,12 @@ core::arch::global_asm!(
 
 unsafe extern "system" {
     fn rpcrt4_guarded(f: unsafe extern "system" fn(*mut c_void), arg: *mut c_void) -> u32;
-    fn rpcrt4_call_routine(f: *const c_void, args: *const u64, count: usize) -> u64;
+    fn rpcrt4_call_routine(
+        f: *const c_void,
+        args: *const u64,
+        count: usize,
+        fresult: *mut u64,
+    ) -> u64;
     static rpcrt4_guard_resume: u8;
 }
 
@@ -129,12 +141,21 @@ pub fn guarded(f: unsafe extern "system" fn(*mut c_void), arg: *mut c_void) -> u
     unsafe { rpcrt4_guarded(f, arg) }
 }
 
-/// Calls server routine `f` with `args` (at least 4 slots readable).
+/// Calls server routine `f` with `args` (at least 4 slots readable):
+/// its integer result (rax) and its floating-point one (xmm0). x64 needs
+/// no `kinds`, nor `room`: an argument's position alone places it.
 ///
 /// # Safety
-/// `f` takes `args.len()` pointer-sized arguments.
-pub unsafe fn call_routine(f: *const c_void, args: &[u64]) -> u64 {
+/// `f` takes `args.len()` arguments of 8-byte slots.
+pub unsafe fn call_routine(
+    f: *const c_void,
+    args: &[u64],
+    _kinds: &[crate::ndr::ArgKind],
+    _room: &mut [u64],
+) -> (u64, u64) {
     debug_assert!(args.len() >= 4);
-    // SAFETY: as the caller promises.
-    unsafe { rpcrt4_call_routine(f, args.as_ptr(), args.len()) }
+    let mut fresult = 0u64;
+    // SAFETY: as the caller promises; `fresult` is ours.
+    let result = unsafe { rpcrt4_call_routine(f, args.as_ptr(), args.len(), &mut fresult) };
+    (result, fresult)
 }

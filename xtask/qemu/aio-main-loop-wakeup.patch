@@ -1,0 +1,60 @@
+gala's patch to QEMU 11.1.3 (GPL-2.0-or-later, as QEMU), applied by
+`cargo xtask qemu` (QEMU_PATCHES in xtask/src/main.rs). Not upstream.
+
+A vCPU thread's synchronous block write under the BQL (pflash_cfi01 writing
+EDK2's variable store) polls the main loop's AioContext while the main loop
+sleeps in its own ppoll on the same notifier. That poll consumes the wakeup
+a main-loop timer's re-arm sent (timer_mod -> qemu_notify_event), and
+aio_poll never runs main_loop_tlg's timers, so an expired QEMU_CLOCK_VIRTUAL
+timer stays queued while the guest waits on it alone (ROADMAP AR, the
+firmware countdown). After such a wait, notify the main loop again.
+
+--- a/include/qemu/aio-wait.h
++++ b/include/qemu/aio-wait.h
+@@ -75,6 +75,17 @@
+  * wait on conditions between two IOThreads since that could lead to deadlock,
+  * go via the main loop instead.
+  */
++/*
++ * A vCPU thread holding the BQL polls qemu_aio_context (it is the context's
++ * home thread by the BQL) while the main loop may be blocked in its own
++ * poll of the same notifier with the BQL dropped. Those polls consume the
++ * notifier's events meant to wake the main loop (a bottom half scheduled,
++ * a main_loop_tlg timer re-armed: qemu_notify_event), and main_loop_tlg's
++ * timers are never run by aio_poll(). After such a wait, leave the main
++ * loop's notify bottom half pending, so that the main loop re-evaluates.
++ */
++bool aio_context_polled_by_non_owner(AioContext *ctx);
++
+ #define AIO_WAIT_WHILE_INTERNAL(ctx, cond) ({                      \
+     bool waited_ = false;                                          \
+     AioWait *wait_ = &global_aio_wait;                             \
+@@ -97,6 +108,10 @@
+         }                                                          \
+     }                                                              \
+     qatomic_dec(&wait_->num_waiters);                              \
++    if (waited_ &&                                                 \
++        aio_context_polled_by_non_owner(qemu_get_aio_context())) { \
++        qemu_notify_event();                                       \
++    }                                                              \
+     waited_; })
+ 
+ #define AIO_WAIT_WHILE(ctx, cond)                                  \
+--- a/util/async.c
++++ b/util/async.c
+@@ -723,6 +723,15 @@
+ 
+ QEMU_DEFINE_STATIC_CO_TLS(AioContext *, my_aiocontext)
+ 
++/*
++ * True when this thread polls @ctx without owning it: a vCPU thread
++ * holding the BQL polling the main loop's qemu_aio_context.
++ */
++bool aio_context_polled_by_non_owner(AioContext *ctx)
++{
++    return ctx == qemu_get_aio_context() && get_my_aiocontext() != ctx;
++}
++
+ AioContext *qemu_get_current_aio_context(void)
+ {
+     AioContext *ctx = get_my_aiocontext();

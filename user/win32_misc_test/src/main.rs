@@ -38,9 +38,10 @@
 //!   (GlobalAddAtomW, GlobalFindAtomW, GlobalGetAtomNameW,
 //!   GlobalDeleteAtom), winspool.drv on a machine without printers
 //!   (EnumPrintersW, GetDefaultPrinterW, OpenPrinterW).
-//! - WOW64 (`wow64`): x86 supported (IsWow64GuestMachineSupported), the
-//!   SysWOW64 directory, IsWow64Process and IsWow64Process2 of this
-//!   process and of a 32-bit child (wow64_test.exe).
+//! - WOW64 (`wow64`): x86 supported (IsWow64GuestMachineSupported) and
+//!   the machines' attributes (GetMachineTypeAttributes) on x64 and on
+//!   ARM64, the SysWOW64 directory, IsWow64Process and IsWow64Process2
+//!   of this process and of a 32-bit child (wow64_test.exe).
 //!
 //! - What Office's MFC runtime (`mfc140u.dll`) imports (`mfc`): the
 //!   dialog-item helpers (CheckRadioButton, IsDlgButtonChecked,
@@ -71,23 +72,11 @@ unsafe extern "system" {
     fn GetThreadUILanguage() -> u16;
     fn GlobalAddAtomW(name: *const u16) -> u16;
     fn IsWow64GuestMachineSupported(machine: u16, supported: *mut Bool) -> i32;
+    fn GetMachineTypeAttributes(machine: u16, attributes: *mut u32) -> i32;
     fn GetSystemWow64DirectoryW(buf: *mut u16, size: u32) -> u32;
     fn IsWow64Process(process: Handle, wow64: *mut Bool) -> Bool;
     fn IsWow64Process2(process: Handle, machine: *mut u16, native: *mut u16) -> Bool;
     fn GetCurrentProcess() -> Handle;
-    fn TerminateProcess(process: Handle, code: u32) -> Bool;
-    fn CreateProcessW(
-        application: *const u16,
-        command_line: *mut u16,
-        process_attributes: *mut c_void,
-        thread_attributes: *mut c_void,
-        inherit: Bool,
-        flags: u32,
-        environment: *mut c_void,
-        directory: *const u16,
-        startup: *mut u8,
-        information: *mut [usize; 3],
-    ) -> Bool;
     fn GlobalFindAtomW(name: *const u16) -> u16;
     fn GlobalDeleteAtom(atom: u16) -> u16;
     fn GlobalGetAtomNameW(atom: u16, buf: *mut u16, size: i32) -> u32;
@@ -134,6 +123,25 @@ unsafe extern "system" {
     fn LoadResource(module: Handle, res: Handle) -> Handle;
     fn LockResource(data: Handle) -> *const u8;
     fn SizeofResource(module: Handle, res: Handle) -> u32;
+}
+
+// The 32-bit child's (`wow64_child`, the x64 build's).
+#[cfg(target_arch = "x86_64")]
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn TerminateProcess(process: Handle, code: u32) -> Bool;
+    fn CreateProcessW(
+        application: *const u16,
+        command_line: *mut u16,
+        process_attributes: *mut c_void,
+        thread_attributes: *mut c_void,
+        inherit: Bool,
+        flags: u32,
+        environment: *mut c_void,
+        directory: *const u16,
+        startup: *mut u8,
+        information: *mut [usize; 3],
+    ) -> Bool;
 }
 
 #[link(name = "secur32", kind = "raw-dylib")]
@@ -1328,23 +1336,37 @@ fn inno_startup(c: &mut Checks) -> Result<(), u32> {
     Ok(())
 }
 
-/// WOW64 as 64-bit Windows on x64 answers about it (Inno Setup's Setup
-/// refuses to run without x86 support): x86 is a supported guest machine
-/// (IsWow64GuestMachineSupported; ARM and ARM64 are not); the SysWOW64
-/// directory is `<Windows>\SysWOW64` (the length without the NUL; with
-/// too small a buffer, the size needed) and exists; this process is
-/// native (IsWow64Process FALSE; IsWow64Process2 UNKNOWN on AMD64) and a
-/// 32-bit child (wow64_test.exe, started suspended) runs through WOW64
-/// (TRUE; I386 on AMD64).
+/// WOW64 as 64-bit Windows answers about it, on x64 and on ARM64
+/// (Windows on ARM runs x86 programs through WOW64 too; Inno Setup's
+/// Setup refuses to run without x86 support):
 ///
-/// ARM64's build checks only that this process is native on an ARM64
-/// machine (IsWow64Process FALSE; IsWow64Process2 UNKNOWN on ARM64
-/// 0xaa64): gala has no x86 emulation on ARM64, so the guest machine and
-/// the x86 child are x64's checks.
-#[cfg(target_arch = "aarch64")]
+/// - This process is native: IsWow64Process FALSE; IsWow64Process2
+///   IMAGE_FILE_MACHINE_UNKNOWN with the native machine, AMD64 or ARM64
+///   (an x64 program on Windows on ARM is no WOW64 process and is told
+///   ARM64; an ARM64 build runs on ARM64 only).
+/// - The guest machines (IsWow64GuestMachineSupported): x86 on both
+///   machines; ARM64, x64 and 32-bit Arm (ARMNT, which Windows 11 24H2
+///   on ARM no longer runs) on neither: x64 code on ARM64 is emulated in
+///   its own process, not through WOW64.
+/// - GetMachineTypeAttributes (MACHINE_ATTRIBUTES: UserEnabled 1,
+///   KernelEnabled 2, Wow64Container 4): the native machine user and
+///   kernel; x86 user code in WOW64's container; x64 user code on ARM64;
+///   no other (ARM64 on x64, ARMNT, an unknown machine).
+/// - The SysWOW64 directory is `<Windows>\SysWOW64` (the length without
+///   the NUL; with too small a buffer, the size needed) and exists.
+/// - A 32-bit child (wow64_test.exe, started suspended) runs through
+///   WOW64: TRUE; I386 on the native machine. Checked by the x64 build,
+///   on x64 and as the ARM64 twin `arm_x64_win32_misc_test`; the ARM64
+///   build's twin image carries no x86 programs.
 fn wow64(c: &mut Checks) -> Result<(), u32> {
-    const ARM64: u64 = 0xaa64;
-    // SAFETY: plain calls with our outputs.
+    const I386: u16 = 0x14c;
+    const AMD64: u16 = 0x8664;
+    const ARM64: u16 = 0xaa64;
+    const ARMNT: u16 = 0x1c4;
+    const USER: u64 = 1;
+    const KERNEL: u64 = 2;
+    const WOW64_CONTAINER: u64 = 4;
+    // SAFETY: plain calls with our buffers and outputs.
     unsafe {
         let mut wow = 7;
         c.ok(IsWow64Process(GetCurrentProcess(), &mut wow) != 0, 0)?;
@@ -1352,22 +1374,31 @@ fn wow64(c: &mut Checks) -> Result<(), u32> {
         let (mut machine, mut native) = (7u16, 7u16);
         c.ok(IsWow64Process2(GetCurrentProcess(), &mut machine, &mut native) != 0, 0)?;
         c.eq(machine.into(), 0)?;
-        c.eq(native.into(), ARM64)?;
-    }
-    Ok(())
-}
+        if cfg!(target_arch = "aarch64") {
+            c.eq(native.into(), ARM64.into())?;
+        } else {
+            c.ok(native == AMD64 || native == ARM64, native.into())?;
+        }
 
-#[cfg(target_arch = "x86_64")]
-fn wow64(c: &mut Checks) -> Result<(), u32> {
-    const I386: u64 = 0x14c;
-    const AMD64: u64 = 0x8664;
-    // SAFETY: plain calls with our buffers and outputs.
-    unsafe {
-        for (machine, want) in [(0x14c, 1), (0xaa64, 0), (0x1c4, 0)] {
+        for (machine, want) in [(I386, 1), (ARM64, 0), (AMD64, 0), (ARMNT, 0)] {
             let mut supported = 7;
             c.eq(IsWow64GuestMachineSupported(machine, &mut supported) as u64, 0)?;
             c.eq(supported as u64, want)?;
         }
+        let x64_user = if native == ARM64 { USER } else { USER | KERNEL };
+        let arm64 = if native == ARM64 { USER | KERNEL } else { 0 };
+        for (machine, want) in [
+            (I386, USER | WOW64_CONTAINER),
+            (AMD64, x64_user),
+            (ARM64, arm64),
+            (ARMNT, 0),
+            (0x1234, 0),
+        ] {
+            let mut attributes = 7u32;
+            c.eq(GetMachineTypeAttributes(machine, &mut attributes) as u64, 0)?;
+            c.eq(attributes.into(), want)?;
+        }
+
         let mut dir = [0u16; 64];
         let n = GetSystemWow64DirectoryW(dir.as_mut_ptr(), 64);
         let mut want = [0u16; 64];
@@ -1380,15 +1411,19 @@ fn wow64(c: &mut Checks) -> Result<(), u32> {
         c.ok(dir.iter().zip(want.iter()).all(|(&a, &b)| lower(a) == lower(b)), 0)?;
         c.eq(GetSystemWow64DirectoryW(dir.as_mut_ptr(), 3).into(), m as u64 + 10)?;
         c.eq((GetFileAttributesW(want.as_ptr()) & 0x10).into(), 0x10)?;
+        #[cfg(target_arch = "x86_64")]
+        wow64_child(c, native)?;
+    }
+    Ok(())
+}
 
-        let mut wow = 7;
-        c.ok(IsWow64Process(GetCurrentProcess(), &mut wow) != 0, 0)?;
-        c.eq(wow as u64, 0)?;
-        let (mut machine, mut native) = (7u16, 7u16);
-        c.ok(IsWow64Process2(GetCurrentProcess(), &mut machine, &mut native) != 0, 0)?;
-        c.eq(machine.into(), 0)?;
-        c.eq(native.into(), AMD64)?;
-
+/// The 32-bit child: started suspended, it runs through WOW64 (I386 on
+/// the native machine `native`).
+#[cfg(target_arch = "x86_64")]
+fn wow64_child(c: &mut Checks, native: u16) -> Result<(), u32> {
+    const I386: u64 = 0x14c;
+    // SAFETY: plain calls with our buffers and outputs.
+    unsafe {
         let mut startup = [0u8; 104];
         startup[0] = 104;
         let mut info = [0usize; 3];
@@ -1411,10 +1446,10 @@ fn wow64(c: &mut Checks) -> Result<(), u32> {
         let mut wow = 7;
         c.ok(IsWow64Process(child, &mut wow) != 0, GetLastError().into())?;
         c.eq(wow as u64, 1)?;
-        let (mut machine, mut native) = (7u16, 7u16);
-        c.ok(IsWow64Process2(child, &mut machine, &mut native) != 0, 0)?;
+        let (mut machine, mut child_native) = (7u16, 7u16);
+        c.ok(IsWow64Process2(child, &mut machine, &mut child_native) != 0, 0)?;
         c.eq(machine.into(), I386)?;
-        c.eq(native.into(), AMD64)?;
+        c.eq(child_native.into(), native.into())?;
         c.ok(TerminateProcess(child, 3) != 0, 0)?;
         c.eq(WaitForSingleObject(child, 10_000).into(), 0)?;
         CloseHandle(info[1] as Handle);
@@ -1422,7 +1457,6 @@ fn wow64(c: &mut Checks) -> Result<(), u32> {
     }
     Ok(())
 }
-
 /// What Delphi's VCL (Inno Setup's Setup) calls as it starts, with
 /// Windows' documented results where gala has no paint buffers and no
 /// touch input: IsWow64GuestMachineSupported and GetSystemWow64DirectoryW

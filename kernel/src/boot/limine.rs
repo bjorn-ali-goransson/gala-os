@@ -300,7 +300,9 @@ pub struct Requests {
 unsafe impl Sync for Requests {}
 
 #[used]
-#[unsafe(link_section = ".limine_requests")]
+// Only where the kernel is linked for a machine: WebAssembly has no
+// sections a pointer can be placed in.
+#[cfg_attr(target_os = "none", unsafe(link_section = ".limine_requests"))]
 pub static REQUESTS: Requests = Requests {
     start_marker: REQUESTS_START_MARKER,
     base_revision: UnsafeCell::new([

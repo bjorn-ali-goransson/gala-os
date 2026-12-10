@@ -2,7 +2,7 @@
 //! gala's NT layer (the kernel library built with `--features hosted`) as
 //! its "kernel". The platform is `kernel::hosted` (docs/GALA_UM.md).
 //!
-//! usage: um [--trace] [--sim=<seed>] [--clock=<spec>] [--record=<file>] [--replay=<file>] [--dir=<directory on C:>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--module=<directory on C:>/<name>=<host file>]... <program.exe> [arguments]
+//! usage: um [--trace] [--interp] [--sim=<seed>] [--clock=<spec>] [--record=<file>] [--replay=<file>] [--dir=<directory on C:>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--module=<directory on C:>/<name>=<host file>]... <program.exe> [arguments]
 //!
 //! `--failpoint`, `--failseed`: fault injection while the program runs,
 //! as the kernel's `failpoint=` and `failseed=` (kernel/src/failpoint.rs).
@@ -27,6 +27,12 @@
 //! `--quota=<limits>`: every process's pool and handle limits, as the
 //! kernel's `quota=` (kernel/src/nt/quota.rs).
 //!
+//! `--interp`: program code runs in the x86-64 interpreter
+//! (kernel/x64emu, `arch::x64_interp`) instead of on the processor
+//! (ROADMAP WA milestone 2); at exit, `x64emu: <image>: N instructions in
+//! T ms (M/s)`. Not with `--sim`, whose scheduling points are the
+//! processor's signals (a named limit).
+//!
 //! `--cpus`: show at most n of the host's processors (um-test: 2, as the
 //! QEMU boot tests).
 //!
@@ -39,7 +45,7 @@ use std::process::ExitCode;
 #[global_allocator]
 static ALLOCATOR: kernel::hosted::memory::Allocator = kernel::hosted::memory::Allocator;
 
-const USAGE: &str = "usage: um [--trace] [--sim=<seed>] [--clock=<spec>] [--record=<file>] \
+const USAGE: &str = "usage: um [--trace] [--interp] [--sim=<seed>] [--clock=<spec>] [--record=<file>] \
     [--replay=<file>] [--dir=<directory on C:>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] \
     [--module=<dir>/<name>=<host file>]... <program.exe> [arguments]";
 
@@ -58,6 +64,7 @@ fn main() -> ExitCode {
     kernel::hosted::fix_address_space();
     let mut args = std::env::args().skip(1).peekable();
     let mut modules = Vec::new();
+    let mut interp = false;
     // The program's directory on C: (`--dir=jdk/bin`; default C:\).
     let mut directory = String::new();
     let mut settings = Settings::default();
@@ -84,6 +91,8 @@ fn main() -> ExitCode {
             record = Some(path);
         } else if let Some(path) = value("--replay=") {
             replay = Some(path);
+        } else if option == "--interp" {
+            interp = true;
         } else if option == "--trace" {
             // Every system call on stderr, as the kernel's `trace` flag.
             kernel::nt::syscalls::set_trace(true);
@@ -152,6 +161,13 @@ fn main() -> ExitCode {
         }
     }
 
+    if interp {
+        if settings.sim.is_some() {
+            eprintln!("um: --interp does not run with --sim (not implemented)");
+            return ExitCode::from(2);
+        }
+        kernel::hosted::set_interp(true);
+    }
     if let Some(seed) = &settings.sim {
         match seed.parse() {
             Ok(seed) => kernel::hosted::sim::enable(seed),

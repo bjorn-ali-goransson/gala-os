@@ -10,14 +10,23 @@
  *
  * Each binary is its own subject, spawned again with one argument:
  *   gui       a top-level window, then GetMessage, so its queue runs dry
- *   slowgui   the same, half a second later, so a call has to wait for it
+ *   slowgui   the same, but only once the parent lets it go (a named
+ *             event), so a call has to wait for it
  *   busy      a top-level window, then a loop that never pumps
  *   idlebusy  a top-level window, a message loop that runs dry, and
- *             then, 300 ms in, the same loop that never pumps again
+ *             then, 300 ms in, a loop that never pumps again, which it
+ *             tells the parent through a named event as it starts
  *   nowindow  no window and no message queue at all, just a wait
+ *   cuigui    `gui`, run from the CUI binary
  * Each window is titled after its mode, and the parent waits for the
- * window to appear before asking about that process, so what the answers
- * are about is a fact and not a guess about timing.
+ * window to appear, owned by that child (FindWindow,
+ * GetWindowThreadProcessId), before asking about that process, so what
+ * the answers are about is a fact and not a guess about timing. None of
+ * those waits has a limit of the clock: a child can stay unstarted for
+ * any time on a starved machine (ARCHITECTURE "What a guest's clock
+ * follows"), so each waits for the window, the event or the child's end,
+ * printing what it has seen every 10 s, and a run that never gets there
+ * ends at xtask's run-time limit.
  *
  * What the parent measures:
  *
@@ -26,9 +35,13 @@
  *    first call waits as long as the child takes to get there (1157 ms
  *    for charmap.exe on Windows).
  * 2. The wait is a real wait, not a poll of a flag: `slowgui` asked with
- *    a 0 ms timeout is WAIT_TIMEOUT (0x102) and asked again with a long
- *    one is 0, having waited the half second the child sleeps out
- *    (526 ms measured).
+ *    a 0 ms timeout is WAIT_TIMEOUT (0x102) and asked again with an
+ *    INFINITE one is 0, having waited for the child (on Windows, a child
+ *    that slept half a second first: 526 ms). The child makes its window
+ *    only once a second thread of the parent lets it go, which it does
+ *    only once it sees the calling thread Waiting
+ *    (SystemProcessInformation): an answer of 0 is the end of a wait
+ *    that began before the child could be idle.
  * 3. A GUI-subsystem child with a queue that never pumps (`busy`) is
  *    WAIT_TIMEOUT, and so is one that never makes a queue at all
  *    (`nowindow`) -- both wait the timeout out rather than failing. The
@@ -73,6 +86,7 @@
 
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
+#include <winternl.h>
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
@@ -113,14 +127,29 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
+/* The named event `what` of child `pid`, which the child and the parent
+ * each open (or make: whichever comes first) by the same name. Manual
+ * reset, so a set the other side has not looked at yet is not lost. */
+static HANDLE child_event(const wchar_t *what, DWORD pid) {
+    wchar_t name[96];
+    _snwprintf(name, 95, L"waitidle_test_%s_%lu", what, pid);
+    name[95] = 0;
+    return CreateEventW(NULL, TRUE, FALSE, name);
+}
+
 /* A child with a message queue, titled after its mode so the parent can
- * see it is up. `slow` delays making it; `busy` never pumps, so the queue
- * exists and the thread is never waiting on it; `then_busy` pumps first
- * and stops pumping when its own timer arrives, so the process has been
- * idle and is not any more. */
+ * see it is up. `slow` makes it only once the parent sets its "go"
+ * event; `busy` never pumps, so the queue exists and the thread is never
+ * waiting on it; `then_busy` pumps first and stops pumping when its own
+ * timer arrives, so the process has been idle and is not any more, and
+ * sets its "spinning" event as it stops. */
 static int child_window(const wchar_t *title, int slow, int busy, int then_busy) {
-    if (slow)
-        Sleep(500);
+    if (slow) {
+        HANDLE go = child_event(L"go", GetCurrentProcessId());
+        if (go == NULL)
+            return 104;
+        WaitForSingleObject(go, INFINITE);
+    }
     WNDCLASSEXW wc;
     ZeroMemory(&wc, sizeof wc);
     wc.cbSize = sizeof wc;
@@ -145,6 +174,9 @@ static int child_window(const wchar_t *title, int slow, int busy, int then_busy)
         if (then_busy && msg.message == WM_TIMER) {
             /* Idle once (the wait for this timer), then never again. */
             KillTimer(h, 1);
+            HANDLE spinning = child_event(L"spinning", GetCurrentProcessId());
+            if (spinning == NULL || !SetEvent(spinning))
+                return 105;
             for (;;)
                 Sleep(10);
         }
@@ -188,21 +220,164 @@ static HANDLE spawn(const wchar_t *exe, const wchar_t *mode, DWORD *pid) {
     return pi.hProcess;
 }
 
-/* Wait for a child's window to be there, so an answer about that process
- * is an answer about a process with a queue (4). */
-static void window_is_up(const wchar_t *title) {
-    for (int i = 0; i < 100; i++) {
-        if (FindWindowW(CLASS_NAME, title) != NULL)
+/* What a wait with no limit of its own has seen so far: printed every
+ * 10 s of it, and when it fails. */
+static void progress(const char *what, HANDLE child, ULONGLONG since) {
+    DWORD code = 0;
+    if (!GetExitCodeProcess(child, &code))
+        code = 0xdeadu;
+    printf(NAME ": %s: %llu ms so far, the child %s (exit code %lu)\n", what,
+           GetTickCount64() - since, code == STILL_ACTIVE ? "runs" : "has ended", code);
+    fflush(stdout);
+}
+
+/* Wait for `child`'s window titled `title` to be there, so an answer
+ * about that process is an answer about a process with a queue (4). No
+ * limit: until the window is seen, or the child ends without one. */
+static void window_is_up(HANDLE child, DWORD pid, const wchar_t *title) {
+    ULONGLONG start = GetTickCount64(), next = start + 10000;
+    for (;;) {
+        HWND h = FindWindowW(CLASS_NAME, title);
+        if (h != NULL) {
+            DWORD owner = 0;
+            GetWindowThreadProcessId(h, &owner);
+            if (owner != pid) {
+                printf(NAME ": the window \"%ls\" is process %lu's, not the child's (%lu)\n",
+                       title, owner, pid);
+                CHECK(owner == pid);
+            }
             return;
-        Sleep(50);
+        }
+        /* The pause between looks, which the child's end cuts short. */
+        if (WaitForSingleObject(child, 50) == WAIT_OBJECT_0) {
+            progress("the child ended before its window appeared", child, start);
+            CHECK(!"the child's window never appeared");
+        }
+        if (GetTickCount64() >= next) {
+            progress("no window yet", child, start);
+            next += 10000;
+        }
     }
-    CHECK(!"the child's window never appeared");
+}
+
+/* Wait for `child` to end, in 10 s steps. */
+static void wait_end(HANDLE child) {
+    ULONGLONG start = GetTickCount64();
+    DWORD r;
+    while ((r = WaitForSingleObject(child, 10000)) == WAIT_TIMEOUT)
+        progress("not ended yet", child, start);
+    CHECK(r == WAIT_OBJECT_0);
+}
+
+/* Wait for `event`, which `child` sets, in 10 s steps; the child's end
+ * without it is a failure. */
+static void wait_child_event(HANDLE event, HANDLE child, const char *what) {
+    ULONGLONG start = GetTickCount64();
+    HANDLE both[2] = {event, child};
+    DWORD r;
+    while ((r = WaitForMultipleObjects(2, both, FALSE, 10000)) == WAIT_TIMEOUT)
+        progress(what, child, start);
+    if (r != WAIT_OBJECT_0)
+        progress(what, child, start);
+    CHECK(r == WAIT_OBJECT_0);
+}
+
+/* WaitForInputIdle in 10 s steps until the child is idle or something
+ * other than a time-out comes back: how long a child takes to reach its
+ * message loop is no fact about WaitForInputIdle. `elapsed` is the
+ * whole time. */
+static DWORD idle_wait(HANDLE child, const char *what, DWORD *err, DWORD *elapsed) {
+    ULONGLONG start = GetTickCount64();
+    DWORD r;
+    while ((r = call(child, 10000, err, NULL)) == WAIT_TIMEOUT && *err == SENTINEL)
+        progress(what, child, start);
+    if (elapsed)
+        *elapsed = (DWORD)(GetTickCount64() - start);
+    return r;
 }
 
 static void kill_child(HANDLE p) {
     TerminateProcess(p, 0);
-    WaitForSingleObject(p, 5000);
+    wait_end(p);
     CHECK(CloseHandle(p));
+}
+
+/* ThreadState and WaitReason of thread `tid` of this process, from
+ * SystemProcessInformation; 0 when it is not there. */
+static int thread_state(DWORD tid, ULONG *state, ULONG *reason) {
+    typedef LONG(NTAPI * query_fn)(ULONG, PVOID, ULONG, PULONG);
+    query_fn query = (query_fn)(void (*)(void))GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
+                                                              "NtQuerySystemInformation");
+    if (query == NULL)
+        return 0;
+    ULONG size = 1 << 20;
+    for (;;) {
+        BYTE *buf = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (buf == NULL)
+            return 0;
+        ULONG needed = 0;
+        LONG st = query(5 /* SystemProcessInformation */, buf, size, &needed);
+        int found = 0;
+        for (ULONG at = 0; st == 0;) {
+            SYSTEM_PROCESS_INFORMATION *p = (SYSTEM_PROCESS_INFORMATION *)(buf + at);
+            if ((DWORD)(ULONG_PTR)p->UniqueProcessId == GetCurrentProcessId()) {
+                SYSTEM_THREAD_INFORMATION *t = (SYSTEM_THREAD_INFORMATION *)(p + 1);
+                for (ULONG i = 0; i < p->NumberOfThreads; i++) {
+                    if ((DWORD)(ULONG_PTR)t[i].ClientId.UniqueThread == tid) {
+                        *state = t[i].ThreadState;
+                        *reason = t[i].WaitReason;
+                        found = 1;
+                    }
+                }
+                break;
+            }
+            if (p->NextEntryOffset == 0)
+                break;
+            at += p->NextEntryOffset;
+        }
+        VirtualFree(buf, 0, MEM_RELEASE);
+        if (st == (LONG)0xC0000004 /* STATUS_INFO_LENGTH_MISMATCH */ && needed > size) {
+            size = needed + (1 << 16);
+            continue;
+        }
+        return found;
+    }
+}
+
+/* KTHREAD_STATE Waiting. */
+#define THREAD_WAITING 5
+
+/* The second thread of (2): lets the `slowgui` child go once it sees the
+ * calling thread Waiting, after it said it is about to call. */
+struct release {
+    DWORD tid;
+    HANDLE go;
+    volatile LONG calling;
+    ULONGLONG start, at;
+    ULONG state, reason;
+};
+
+static DWORD WINAPI release_when_waiting(void *arg) {
+    struct release *r = arg;
+    ULONGLONG next = GetTickCount64() + 10000;
+    for (;;) {
+        ULONG state = 0, reason = 0;
+        int seen = thread_state(r->tid, &state, &reason);
+        if (r->calling && seen && state == THREAD_WAITING) {
+            r->state = state;
+            r->reason = reason;
+            break;
+        }
+        if (GetTickCount64() >= next) {
+            printf(NAME ": slowgui: the caller not seen waiting yet (%s, state %lu, reason %lu)\n",
+                   r->calling ? "calling" : "not calling yet", state, reason);
+            fflush(stdout);
+            next += 10000;
+        }
+        Sleep(1);
+    }
+    r->at = GetTickCount64();
+    return SetEvent(r->go) ? 0 : 1;
 }
 
 /* WaitForInputIdle through a handle that carries `access` alone (7). */
@@ -227,8 +402,11 @@ int main(int argc, char **argv) {
             return child_window(L"busy", 0, 1, 0);
         if (strcmp(argv[1], "idlebusy") == 0)
             return child_window(L"idlebusy", 0, 0, 1);
+        if (strcmp(argv[1], "cuigui") == 0)
+            return child_window(L"cuigui", 0, 0, 0);
         if (strcmp(argv[1], "nowindow") == 0) {
-            Sleep(30000);
+            /* Until the parent ends it. */
+            Sleep(INFINITE);
             return 0;
         }
         return 100;
@@ -239,7 +417,7 @@ int main(int argc, char **argv) {
     /* 1. A GUI-subsystem child that reaches its message loop. */
     DWORD gui_pid = 0;
     HANDLE gui = spawn(CHILD, L"gui", &gui_pid);
-    r = call(gui, 10000, &err, &elapsed);
+    r = idle_wait(gui, "gui child not idle yet", &err, &elapsed);
     printf(NAME ": gui child: ret 0x%08lx, error %lu, %lu ms\n", r, err, elapsed);
     CHECK(r == 0);
     CHECK(err == SENTINEL);
@@ -248,23 +426,42 @@ int main(int argc, char **argv) {
     r = call(gui, 0, &err, NULL);
     CHECK(r == 0 && err == SENTINEL);
 
-    /* 2. The wait is a wait: the child is not there yet at 0 ms, and a
-     * long timeout waits the half second out. */
-    HANDLE slow = spawn(CHILD, L"slowgui", NULL);
+    /* 2. The wait is a wait: the child is not there at 0 ms (it waits to
+     * be let go), and an INFINITE call that a second thread lets it go
+     * during -- once it sees this thread Waiting -- ends in 0. */
+    DWORD slow_pid = 0;
+    HANDLE slow = spawn(CHILD, L"slowgui", &slow_pid);
+    struct release rel;
+    ZeroMemory(&rel, sizeof rel);
+    rel.tid = GetCurrentThreadId();
+    rel.go = child_event(L"go", slow_pid);
+    CHECK(rel.go != NULL);
     r = call(slow, 0, &err, NULL);
     printf(NAME ": slowgui at 0 ms: ret 0x%08lx, error %lu\n", r, err);
     CHECK(r == WAIT_TIMEOUT);
     CHECK(err == SENTINEL);
-    r = call(slow, 10000, &err, &elapsed);
-    printf(NAME ": slowgui waited: ret 0x%08lx, error %lu, %lu ms\n", r, err, elapsed);
+    HANDLE helper = CreateThread(NULL, 0, release_when_waiting, &rel, 0, NULL);
+    CHECK(helper != NULL);
+    rel.start = GetTickCount64();
+    InterlockedExchange(&rel.calling, 1);
+    r = call(slow, INFINITE, &err, &elapsed);
+    printf(NAME ": slowgui waited: ret 0x%08lx, error %lu, %lu ms; let go %llu ms in, "
+           "seen in state %lu, reason %lu\n",
+           r, err, elapsed, rel.at - rel.start, rel.state, rel.reason);
     CHECK(r == 0);
     CHECK(err == SENTINEL);
-    CHECK(elapsed >= 300);
+    wait_end(helper);
+    DWORD helper_code = 1;
+    CHECK(GetExitCodeThread(helper, &helper_code) && helper_code == 0);
+    CHECK(rel.at != 0 && rel.state == THREAD_WAITING);
+    CHECK(CloseHandle(helper));
+    CHECK(CloseHandle(rel.go));
     kill_child(slow);
 
     /* 3. A queue nobody pumps, and no queue at all: both wait it out. */
-    HANDLE busy = spawn(CHILD, L"busy", NULL);
-    window_is_up(L"busy");
+    DWORD busy_pid = 0;
+    HANDLE busy = spawn(CHILD, L"busy", &busy_pid);
+    window_is_up(busy, busy_pid, L"busy");
     r = call(busy, 500, &err, &elapsed);
     printf(NAME ": busy child: ret 0x%08lx, error %lu, %lu ms\n", r, err, elapsed);
     CHECK(r == WAIT_TIMEOUT);
@@ -282,14 +479,19 @@ int main(int argc, char **argv) {
 
     /* 9. The latch: idle once, then busy for good, and still 0 -- with a
      * 0 ms timeout, so the answer cannot be a wait that happened to end. */
-    HANDLE latch = spawn(CHILD, L"idlebusy", NULL);
-    window_is_up(L"idlebusy");
-    r = call(latch, 10000, &err, &elapsed);
+    DWORD latch_pid = 0;
+    HANDLE latch = spawn(CHILD, L"idlebusy", &latch_pid);
+    HANDLE spinning = child_event(L"spinning", latch_pid);
+    CHECK(spinning != NULL);
+    window_is_up(latch, latch_pid, L"idlebusy");
+    r = idle_wait(latch, "idlebusy not idle yet", &err, &elapsed);
     printf(NAME ": idlebusy, first call: ret 0x%08lx, error %lu, %lu ms\n", r, err, elapsed);
     CHECK(r == 0);
     CHECK(err == SENTINEL);
-    /* Past its timer, so the child is spinning and pumping nothing. */
-    Sleep(700);
+    /* Past its timer, so the child is spinning and pumping nothing: it
+     * says so as it starts. */
+    wait_child_event(spinning, latch, "idlebusy not spinning yet");
+    CHECK(CloseHandle(spinning));
     r = call(latch, 0, &err, &elapsed);
     printf(NAME ": idlebusy, busy since: ret 0x%08lx, error %lu, %lu ms\n", r, err, elapsed);
     CHECK(r == 0);
@@ -299,8 +501,9 @@ int main(int argc, char **argv) {
     /* 4. The subsystem is what decides: this binary is CUI, and a CUI
      * process with its window up and its queue being pumped is still
      * ERROR_NOT_GUI_PROCESS. */
-    HANDLE cui = spawn(NULL, L"gui", NULL);
-    window_is_up(L"gui");
+    DWORD cui_pid = 0;
+    HANDLE cui = spawn(NULL, L"cuigui", &cui_pid);
+    window_is_up(cui, cui_pid, L"cuigui");
     r = call(cui, 2000, &err, &elapsed);
     printf(NAME ": CUI child with a window up: ret 0x%08lx, error %lu, %lu ms\n", r, err, elapsed);
     CHECK(r == WAIT_FAILED_U);
@@ -339,9 +542,9 @@ int main(int argc, char **argv) {
     HANDLE ended = spawn(CHILD, L"gui", NULL);
     /* Idle first, so this is the subject measured on Windows: a process
      * that had a queue and does not any more. */
-    CHECK(call(ended, 10000, &err, NULL) == 0);
+    CHECK(idle_wait(ended, "the child to end not idle yet", &err, NULL) == 0);
     TerminateProcess(ended, 0);
-    CHECK(WaitForSingleObject(ended, 5000) == WAIT_OBJECT_0);
+    wait_end(ended);
     r = call(ended, 100, &err, NULL);
     printf(NAME ": ended child: ret 0x%08lx, error %lu\n", r, err);
     CHECK(r == WAIT_FAILED_U);

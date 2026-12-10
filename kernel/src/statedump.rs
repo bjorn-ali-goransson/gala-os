@@ -39,16 +39,16 @@ pub fn take_request() -> bool {
 /// Part 2: everything that needs locks, from a thread that may wait.
 pub fn full_dump() {
     info!("statedump: threads (NT, then scheduler), the ledger, the statistics:");
-    #[cfg(not(any(test, feature = "hosted")))]
+    #[cfg(not(any(test, host_std)))]
     ticks_since_nmi_part();
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(metal)]
     if crate::hotswap::swapped() {
         info!("statedump: {}", crate::hotswap::Mark);
     }
     crate::nt::thread::dump();
     // Each process's commit and its pool and handle quotas (nt::quota).
     crate::nt::process::dump();
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(metal)]
     crate::sched::dump();
     crate::nt::ledger::dump();
     // Armed registry change notifications and who waits on them.
@@ -65,8 +65,11 @@ pub fn full_dump() {
     crate::wayland::dump();
     // Each session's windows (RS step B2).
     crate::nt::session::dump();
+    // The web platform: its threads' starts on the page's Workers.
+    #[cfg(feature = "web")]
+    crate::web::dump();
     // gala-um: the host's allocator, no frame figures worth printing.
-    #[cfg(not(feature = "hosted"))]
+    #[cfg(metal)]
     {
         let heap = crate::mm::heap::stats();
         stats_line(Some(heap), crate::mm::try_frame_stats());
@@ -114,10 +117,10 @@ pub fn stats_line(heap: Option<crate::mm::heap::HeapStats>, frames: Option<(u64,
     }
 }
 
-#[cfg(not(any(test, feature = "hosted")))]
-pub use nmi::{init, on_nmi, ticks_since_nmi_part, trace_cpu};
+#[cfg(not(any(test, host_std)))]
+pub use nmi::{init, on_nmi, ticks_since_nmi_part, trace_cpu, traced};
 
-#[cfg(not(any(test, feature = "hosted")))]
+#[cfg(not(any(test, host_std)))]
 mod nmi {
     use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
@@ -159,6 +162,14 @@ mod nmi {
     static BEATS_AT_END: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
     /// CPUs asked for their own backtrace only (`trace_cpu`), not a dump.
     static TRACE_ONLY: AtomicU64 = AtomicU64::new(0);
+    /// CPUs that have printed such a backtrace since boot (`traced`).
+    static TRACED: AtomicU64 = AtomicU64::new(0);
+
+    /// Whether CPU `cpu` has printed the backtrace the hang watchdog asked
+    /// of it (`hangtest`'s CPU spins until it has: the report is whole).
+    pub fn traced(cpu: usize) -> bool {
+        TRACED.load(Ordering::Acquire) & (1 << cpu) != 0
+    }
 
     /// Asks CPU `cpu` (by NMI, which reaches it with interrupts off) to
     /// print where it is: the hang watchdog's stuck CPU.
@@ -219,6 +230,7 @@ mod nmi {
         }
         if TRACE_ONLY.fetch_and(!(1 << cpu), Ordering::AcqRel) & (1 << cpu) != 0 {
             print_cpu("watchdog: CPU", cpu, snap);
+            TRACED.fetch_or(1 << cpu, Ordering::AcqRel);
             return;
         }
         ANSWERED.fetch_or(1 << cpu, Ordering::AcqRel);
@@ -329,30 +341,62 @@ mod nmi {
                 "statedump: cpu {cpu} did not answer the NMI within half a second"
             ));
         }
-        // The other CPUs went on after their snapshot: a lock still held
-        // after 100 ms of trying is probably what everything waits for.
-        let held = |try_it: &dyn Fn() -> bool| {
+        // A lock another CPU still holds after 100 ms of trying is
+        // probably what everything waits for: those CPUs went on after
+        // their snapshot, so one that was going to let go has let go.
+        // A lock this CPU holds is a different report altogether. What
+        // would release it is the code this NMI interrupted, so no
+        // amount of waiting takes it: the budget goes on learning
+        // nothing, and the lock is then named the way a stuck kernel is
+        // named. CPU 0 idle in the scheduler's own critical section,
+        // scanning for work, is the common way in. Ask the lock who
+        // holds it and say so instead.
+        enum Lock {
+            Free,
+            Interrupted(usize),
+            Stuck,
+        }
+        impl core::fmt::Display for Lock {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                match self {
+                    Lock::Free => f.write_str("free"),
+                    Lock::Interrupted(cpu) => {
+                        write!(f, "held by cpu {cpu}, which this NMI interrupted")
+                    }
+                    Lock::Stuck => f.write_str("HELD"),
+                }
+            }
+        }
+        let held = |try_it: &dyn Fn() -> bool, owner: &dyn Fn() -> Option<u32>| {
+            if owner().is_some_and(|cpu| cpu as usize == me) {
+                return Lock::Interrupted(me);
+            }
             let start = crate::time::raw_monotonic_ns();
             loop {
                 if try_it() {
-                    return "free";
+                    return Lock::Free;
                 }
                 if crate::time::raw_monotonic_ns().saturating_sub(start) > NS / 10 {
-                    return "HELD";
+                    return Lock::Stuck;
                 }
                 core::hint::spin_loop();
             }
         };
-        let sched = held(&|| {
-            crate::sched::try_cpu_threads(|cpu, id, name, state| {
-                emergency_line(format_args!(
-                    "statedump: cpu {cpu} runs thread {id} ({name}) {state}"
-                ));
-            })
+        let sched = held(
+            &|| {
+                crate::sched::try_cpu_threads(|cpu, id, name, state| {
+                    emergency_line(format_args!(
+                        "statedump: cpu {cpu} runs thread {id} ({name}) {state}"
+                    ));
+                })
+            },
+            &crate::sched::lock_owner,
+        );
+        let heap = held(&|| crate::mm::heap::try_stats().is_some(), &crate::mm::heap::lock_owner);
+        let frames = held(&|| crate::mm::try_frame_stats().is_some(), &crate::mm::frame_lock_owner);
+        let console = held(&|| crate::arch::serial::COM1.try_lock_untracked().is_some(), &|| {
+            crate::arch::serial::COM1.owner_cpu()
         });
-        let heap = held(&|| crate::mm::heap::try_stats().is_some());
-        let frames = held(&|| crate::mm::try_frame_stats().is_some());
-        let console = held(&|| crate::arch::serial::COM1.try_lock_untracked().is_some());
         emergency_line(format_args!(
             "statedump: locks: scheduler {sched}, heap {heap}, frames {frames}, console {console}"
         ));
@@ -365,5 +409,10 @@ mod nmi {
 }
 
 /// Host builds: no NMIs.
-#[cfg(any(test, feature = "hosted"))]
+#[cfg(any(test, host_std))]
 pub fn init() {}
+
+#[cfg(any(test, host_std))]
+pub fn traced(_cpu: usize) -> bool {
+    false
+}

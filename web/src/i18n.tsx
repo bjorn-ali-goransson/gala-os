@@ -16,6 +16,9 @@ export const langs: Lang[] = ["en", "ar"];
 /** Where each language's page is served. */
 export const pagePath: Record<Lang, string> = { en: "/", ar: "/ar/" };
 
+/** Where each language's "gala in your browser" page is served (Try.tsx). */
+export const tryPath: Record<Lang, string> = { en: "/try/", ar: "/ar/try/" };
+
 const LangContext = createContext<Lang>("en");
 
 export function LangProvider({ lang, children }: { lang: Lang; children: ReactNode }) {

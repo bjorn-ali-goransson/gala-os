@@ -1,0 +1,387 @@
+//! The browser's platform (ROADMAP WA; docs/GALA_WEB.md): the NT layer
+//! and its desktop inside a web page (or Node), built for
+//! wasm32-unknown-unknown with `--features web` and driven by the
+//! top-level `wasm/` crate and its JavaScript loader (wasm/js).
+//!
+//! `Web` implements `nt::platform`'s traits with the page's means, as
+//! gala-um's `Um` does with a Linux process's: threads.rs (one Web Worker
+//! per thread, waits with `memory.atomic.wait32`, the page's clocks),
+//! memory.rs (a block of linear memory as physical memory, user spaces in
+//! software), block.rs (the frame the page draws and the input it
+//! brings) and js.rs (the imports: the log, the clock, random numbers,
+//! Workers). The NT layer itself is the same code as in the kernel.
+//!
+//! User mode (entry.rs): a program thread's x86-64 code runs in the
+//! interpreter (`arch::x64_interp`) on its own Worker, its hot regions
+//! translated to WebAssembly modules the Worker instantiates
+//! (jit.rs, `x64wasm=`). Its files come in
+//! the page's bundle (`bundle`: what `run=` runs and the DLLs it loads,
+//! added as the kernel's boot modules are). No disk, no network, no
+//! screen of its own (the console session's desktop is shown by the Test
+//! presenter, whose frame the page copies to a canvas).
+
+// The platform's own bookkeeping allocates through std, infallibly (a
+// failure aborts the module), as gala-um's does: the NT layer's
+// allocations are the kernel's, fallible.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
+pub mod block;
+pub mod bundle;
+pub mod entry;
+pub mod jit;
+pub mod js;
+mod line;
+pub mod memory;
+pub mod threads;
+
+use alloc::string::String;
+use core::sync::atomic::AtomicU64;
+
+use crate::arch::interrupts::TrapFrame;
+use crate::arch::syscall::{SyscallFrame, UserRegs};
+use crate::arch::xstate::XState;
+use crate::mm::frame::Frame;
+use crate::nt::platform::{
+    Clock, DiskError, Display, Personality, SharedUserSpace, Storage, Threads, UserEntry,
+    UserMemory,
+};
+use crate::sched::{SpawnError, ThreadId, WakeReason};
+
+/// The browser's platform, implementing `nt::platform`'s traits.
+pub struct Web;
+
+impl crate::nt::platform::Firmware for Web {}
+
+/// No screen of its own: `presenter=test` shows the console session's
+/// desktop in a frame the page copies (`block`).
+impl Display for Web {
+    fn screen_size() -> Option<(u32, u32)> {
+        None
+    }
+    fn screen_write_row(_: u32, _: u32, _: &[u32]) {}
+    /// The page's input and the desktop's clock start with the console's
+    /// desktop.
+    fn local_input() {
+        crate::nt::desktop::start_clock();
+        if let Err(e) = threads::spawn("web input", block::input_thread, 0, || {}) {
+            crate::error!("web: no input thread ({e:?}): the page's input goes nowhere");
+        }
+    }
+    fn frame_placed(session: u32, pixels: usize, w: u32, h: u32, flushes: &AtomicU64) {
+        if session == crate::nt::session::active_console() {
+            block::frame_placed(session, pixels, w, h, flushes);
+        }
+    }
+    fn frame_gone(pixels: usize) {
+        block::frame_gone(pixels);
+    }
+}
+
+/// Random numbers: the page's (crypto.getRandomValues).
+impl crate::nt::platform::Entropy for Web {
+    fn entropy_seeded() -> bool {
+        false
+    }
+    fn fill_entropy(buf: &mut [u8]) -> bool {
+        js::random(buf)
+    }
+}
+
+/// No disk.
+impl Storage for Web {
+    fn disk_sectors() -> u64 {
+        0
+    }
+    fn disk_read(_: u64, _: &mut [u8]) -> Result<(), DiskError> {
+        Err(DiskError::OutOfRange)
+    }
+    fn disk_write(_: u64, _: &[u8]) -> Result<(), DiskError> {
+        Err(DiskError::OutOfRange)
+    }
+    fn disk_flush() -> Result<(), DiskError> {
+        Err(DiskError::OutOfRange)
+    }
+}
+
+/// A helper thread of a core subsystem (`crate::runtime::spawn`).
+pub fn spawn_helper(
+    name: &'static str,
+    entry: fn(usize),
+    arg: usize,
+) -> Result<ThreadId, SpawnError> {
+    threads::spawn(name, entry, arg, || {})
+}
+
+pub fn sleep_ms(ms: u64) {
+    threads::sleep_ms(ms)
+}
+
+/// The kernel's log (`console::print`): to the page's, under the line
+/// discipline (line.rs).
+pub fn console_print(args: core::fmt::Arguments) {
+    line::log(&alloc::fmt::format(args));
+}
+
+/// Process `pid`'s console output (`console::write_bytes`).
+pub fn console_write_bytes(pid: u64, bytes: &[u8]) {
+    line::out(pid, bytes);
+}
+
+/// Process `pid` is gone (`console::end_program_line`).
+pub fn console_end_line(pid: u64) {
+    line::end_program(pid);
+}
+
+/// A line that must get out (a panic, a crash).
+pub fn console_emergency(args: core::fmt::Arguments, blank_before: bool) {
+    let mut line = String::new();
+    if blank_before {
+        line.push('\n');
+    }
+    let _ = core::fmt::write(&mut line, args);
+    line.push('\n');
+    js::log(&line);
+}
+
+/// Where an injected failure happened (`failpoint::report`).
+pub fn report_failure(point: &str, n: u64) {
+    crate::warn!("failpoint: {point} #{n} failed here");
+}
+
+impl Clock for Web {
+    const TICK_HZ: u64 = crate::runtime::TICK_HZ;
+    const PERFORMANCE_FREQUENCY: u64 = crate::time::PERFORMANCE_FREQUENCY;
+
+    fn ticks() -> u64 {
+        threads::ticks()
+    }
+    fn monotonic_ns() -> u64 {
+        threads::monotonic_ns()
+    }
+    fn system_time() -> u64 {
+        threads::system_time()
+    }
+    fn boot_system_time() -> u64 {
+        threads::boot_system_time()
+    }
+    fn set_tick_callback(callback: fn(u64)) {
+        threads::start_ticks(callback)
+    }
+    fn clock_control(op: crate::clockctl::Op) -> crate::clockctl::State {
+        threads::clock_control(op)
+    }
+}
+
+impl Threads for Web {
+    fn spawn(name: &'static str, entry: fn(usize), arg: usize) -> Result<ThreadId, SpawnError> {
+        spawn_helper(name, entry, arg)
+    }
+    /// A program's thread: a Worker of its own whose interpreter runs the
+    /// program's code (entry.rs).
+    fn spawn_user(
+        name: &'static str,
+        entry: fn(usize),
+        arg: usize,
+        space: SharedUserSpace,
+        gs_base: u64,
+        personality: Personality,
+        // No event stream here.
+        _client: u64,
+    ) -> Result<ThreadId, SpawnError> {
+        threads::spawn(name, entry, arg, move || entry::init_thread(space, gs_base, personality))
+    }
+    fn current() -> ThreadId {
+        threads::current()
+    }
+    fn exit() -> ! {
+        threads::exit()
+    }
+    fn yield_now() {}
+    fn sleep_ms(ms: u64) {
+        sleep_ms(ms)
+    }
+    fn prepare_wait(deadline: Option<u64>) {
+        threads::prepare_wait(deadline)
+    }
+    fn wait() -> WakeReason {
+        threads::wait()
+    }
+    fn wake(id: ThreadId) {
+        threads::wake(id)
+    }
+    fn interrupt(id: ThreadId) {
+        threads::interrupt(id)
+    }
+    // The page schedules its Workers.
+    fn set_affinity(_: ThreadId, _: u64) {}
+    fn context_switches(_: ThreadId) -> u32 {
+        0
+    }
+    fn current_cpu() -> u32 {
+        0
+    }
+    fn online_count() -> u32 {
+        threads::cpu_count()
+    }
+    fn online_mask() -> u64 {
+        threads::online_mask()
+    }
+}
+
+/// User mode through the x86-64 interpreter (entry.rs): its state is
+/// the interpreter's (`arch::x64_interp`), its CPUID the guest profile.
+impl UserEntry for Web {
+    fn set_syscall_handler(
+        personality: Personality,
+        name: &'static str,
+        handler: fn(&mut SyscallFrame),
+    ) {
+        entry::set_syscall_handler(personality, name, handler)
+    }
+    fn set_user_return_hook(hook: fn(&mut UserRegs, bool) -> bool) {
+        entry::set_user_return_hook(hook)
+    }
+    fn set_user_exception_handler(handler: fn(&mut TrapFrame, Option<u64>)) {
+        entry::set_user_exception_handler(handler)
+    }
+    fn exception_name(vector: u8) -> &'static str {
+        crate::arch::interrupts::exception_name(vector)
+    }
+    fn enter_user(regs: &UserRegs) -> ! {
+        entry::enter_user(regs)
+    }
+    fn continue_with(regs: UserRegs) {
+        entry::continue_with(regs)
+    }
+    fn xsave() -> XState {
+        crate::arch::x64_interp::xsave()
+    }
+    fn xrstor(state: &XState) {
+        crate::arch::x64_interp::xrstor(state)
+    }
+    fn xstate_enabled() -> u64 {
+        crate::arch::x64_interp::xstate_enabled()
+    }
+    fn set_mxcsr(value: u32) {
+        crate::arch::x64_interp::set_mxcsr(value)
+    }
+    fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
+        crate::arch::x64_interp::cpuid(leaf, sub)
+    }
+}
+
+impl UserMemory for Web {
+    fn zeroed_frame() -> Option<Frame> {
+        memory::UserSpace::zeroed_frame()
+    }
+    fn frame_with(data: &[u8]) -> Option<Frame> {
+        memory::UserSpace::frame_with(data)
+    }
+    fn free_frame(frame: Frame) {
+        let _ = crate::mm::free_frame(frame);
+    }
+    fn frame_of_heap_page(addr: usize) -> Frame {
+        match memory::frame_of_heap_page(addr) {
+            Some(frame) => frame,
+            // Only if `memory::Allocator` is not the global allocator.
+            None => {
+                panic!("web: heap page {addr:#x} is not a frame (wasm/src/lib.rs's allocator?)")
+            }
+        }
+    }
+    fn frame_stats() -> (u64, u64) {
+        crate::mm::frame_stats()
+    }
+}
+
+/// The panic hook: the message, where, and which thread, into the log
+/// (the default hook's standard error goes nowhere in WebAssembly); the
+/// Worker then traps and the page reports it.
+fn panic_hook(info: &std::panic::PanicHookInfo) {
+    let id = threads::current_if_known();
+    let name = id.map_or("?", threads::name);
+    console_emergency(
+        format_args!("web: thread {} ({name}) {info}", id.map_or(0, ThreadId::as_usize)),
+        true,
+    );
+}
+
+/// The boot (`gala_boot`, on the page's first Worker): as the kernel's
+/// from the NT layer on, to the console session's desktop shown by a Test
+/// frame the page copies; then this thread answers the page's requests
+/// (`block::control_thread`).
+pub fn boot() -> ! {
+    std::panic::set_hook(alloc::boxed::Box::new(panic_hook));
+    let started = threads::raw_ns();
+    let cmdline = js::cmdline();
+    let cmdline = crate::cmdline::Cmdline::new(&cmdline);
+    crate::info!("gala-os kernel {} (web: WebAssembly)", env!("CARGO_PKG_VERSION"));
+    crate::info!("web: command line {:?}", cmdline.as_str());
+    // `x64wasm=<on|off|diff>`: programs' hot x86-64 code translated to
+    // WebAssembly (the default), interpreted alone, or translated and
+    // compared block by block with the interpreter (jit.rs).
+    jit::set_mode(cmdline.value("x64wasm"));
+    // `x64wasm_order=<plain|atomic>`: translated code's memory accesses
+    // as plain ones (the host's ordering) or atomic ones (x86's ordering
+    // on any host; jit.rs).
+    jit::set_order(cmdline.value("x64wasm_order"));
+    if let Err(e) = memory::init() {
+        panic!("web: memory: {e}");
+    }
+    crate::info!("smp: {} CPUs online (host)", threads::cpu_count());
+    crate::nt::init();
+    // The page's files (the programs and their DLLs), as boot modules.
+    bundle::load();
+    block::publish();
+    // The desktop's wallpaper (`wallpaper=<name>`, else the drawn one:
+    // there are no boot files to choose from).
+    crate::nt::desktop::choose_wallpaper(cmdline.value("wallpaper"));
+    // The console session's desktop is a Test frame (the page's canvas),
+    // unless the command line says otherwise.
+    let presenter = cmdline.value("presenter").unwrap_or("test");
+    if crate::nt::desktop::set_local_presenter(presenter) {
+        crate::info!("desktop: the console session's desktop is shown by {presenter} (presenter=)");
+    } else {
+        crate::warn!("desktop: presenter={presenter} is not a presenter (test, none); ignored");
+    }
+    crate::nt::desktop::show_console_at_boot_end();
+    let ms = (threads::raw_ns() - started) / 1_000_000;
+    crate::info!("web: booted in {ms} ms; {} threads", threads::count());
+    crate::info!("{}", crate::BOOT_OK_MARKER);
+    // `run=a.exe,b.exe` (with `args=`): the programs one after another,
+    // on a thread of their own; this one answers the page.
+    if let Some(names) = cmdline.value("run") {
+        bundle::run(names, cmdline.value("args").unwrap_or(""));
+    }
+    block::control_thread(0);
+    threads::exit()
+}
+
+/// The end-of-run report (the page's `end`): what the kernel's boot ends
+/// with, for what a run on this platform did.
+pub fn end_of_run() {
+    crate::nt::ledger::dump();
+    crate::nt::desktop::log_clock_stats();
+    let (free, total) = crate::mm::frame_stats();
+    crate::info!(
+        "web: end of run: {} threads made, {free} of {total} frames free, input {} read ({} refused)",
+        threads::count(),
+        block::BLOCK.read.load(core::sync::atomic::Ordering::Relaxed),
+        block::BLOCK.refused.load(core::sync::atomic::Ordering::Relaxed),
+    );
+    crate::info!("web: {}", threads::STARTS);
+    // The processes still running (a desktop's): what the interpreter and
+    // the translator did for each so far, as a process's end reports it.
+    if let Ok(running) = crate::nt::process::running() {
+        for p in running {
+            if p.x64emu.retired() != 0 || p.x64emu.jit_retired() != 0 {
+                p.x64emu.report(format_args!("{} (pid {}, running)", p.name_now(), p.id));
+            }
+        }
+    }
+}
+
+/// The platform's part of the state dump: how its threads started.
+pub fn dump() {
+    crate::info!("statedump: web: {} threads made; {}", threads::count(), threads::STARTS);
+}

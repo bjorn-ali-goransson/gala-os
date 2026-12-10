@@ -49,6 +49,7 @@ rather than free text.
 | Early boot (QEMU side, phases) | `xtask/src/telemetry.rs`, `arch::bootphase` | `.qemu.log`, `.bios.log`, `.phases.log`, `xtask:` lines |
 | Screen | kernel screen console; Test presenter frames (`presenter=test`, GalaSession) | `cargo xtask screenshot`; `test-<scenario>.screen<n>.png`; ARCHITECTURE "Presenters (B3a)" |
 | Benchmarks | `user/bench` | `cargo xtask bench` (docs/PERF.md) |
+| gala in WebAssembly | `kernel/src/web`, `wasm/js` | `web:` lines (the platform), `web: page:` lines (the page), `web: thread N (name) trapped:` and `web: thread N trapped on Worker W:` (its stack, storage and the memory as its Worker sees it against the heap's); wasm-test's `target/wasm/<scenario>.log` and `target/failed/`; the page's state-dump button; docs/GALA_WEB.md "Observability" |
 
 Fault injection, deterministic simulation and record/replay are test
 tools that also explain failures: ARCHITECTURE "Fault injection",
@@ -249,6 +250,22 @@ write says that (`the stream does not start until 170 s after boot
 (events_from=) and the run ended first`) rather than blaming the mask
 it was given.
 
+`events_from=call:<service>` opens the stream at the first such system
+call instead of at a second of the clock, and logs `events: the stream
+starts at the first <service> (events_from=)` when it is armed and
+`events: the stream starts now (the first <service>, uptime_ms=)` when
+it opens. This is the form for a window over what a program does after
+some point of its own: how long a run takes to reach that point is the
+machine's business, so a clock placed window is a guess about the
+machine's speed, and a loaded one turns the margin into none
+(`import_window` pins exact call counts and opened its window inside
+the wrong batch on a CI runner that had to build QEMU from source). The
+name must match whole and the case is ignored; only the processes
+`events_pid=` and `events_match=` choose can open it. A run that never
+makes the call never opens the stream, and the same instruments say so
+(`the stream waits for a system call the run never made
+(events_from=call:)`).
+
 Writing an import slot is three steps -- the page is made writable, the
 slot written, the protection put back -- and a warning about one names
 which of the three failed, because they do not leave the same thing
@@ -333,9 +350,9 @@ fails the scenario that lost them and names how many.
 | `syscall` | each call (pid, tid, nr, name, args, status, ns); a Linux process's are `lx syscall` events (pid, tid, nr, name, the six arguments as entered, `ret`: the result or a negative errno, ns), what strace shows, under the same `events_pid` and `events_match`; `wait` on entry to a wait, so a thread blocked for good shows. A wait names the object it waits on and a call that signals one (`NtSetEvent` and the rest of that list, `acts_on`) the object it signals: `obj` its type, `oid` its identity (its address, the same in every process), `on` its name in the namespace where it has one, `h` the handle the call was given; the first object, for a wait on several. A wait that never ends is answerable from the stream alone this way -- the call that should have signalled that `oid` is in it beside the wait, or no call is, which is the answer (scenario `events_object`). `events_pid=a,b,..` limits system calls and waits to those processes (scenario `events_pid`; `XTASK_CMDLINE=events_pid=4` for a boot test), and `events_match=<text>` adds every process whose command line contains the text when it starts (a program's processes chosen by what they are: `events_match=network.mojom.NetworkService` for Chromium's network service; scenario `events_match`); 64 processes at most |
 | `image` | the exe and every image view (pid, NT path, base, size) |
 | `thread` | create (start address: the Win32 start routine, TEB, `teb32`: a WOW64 thread's 32-bit TEB, else 0), name (`thread name`: SetThreadDescription's, as NtSetInformationThread ThreadNameInformation sets it), exit (status) |
-| `process` | start (command line, `"session"`, `"personality":"nt"`, `"machine"`: `"x86"` for a 32-bit process running through WOW64, `"x64"` otherwise, `"ppid"` and `"ptid"`: the parent process and the thread that created it, 0 for processes the kernel starts; `"elevated"`: its primary token is elevated (TokenElevation; the log line ends in `, elevated token`); scenario `events_process`), exit (with the process's pool and handle peaks: `paged_peak`, `nonpaged_peak` in bytes, `handles_peak`); `session` (a session made after boot: id, its BaseNamedObjects); `quota exceeded` (pid, `kind`: `paged pool`, `nonpaged pool` or `handle limit`, `usage`, `want`, `limit`, `count`: the process's refusals so far; every refusal, unlike the log line); `process terminate` (TerminateProcess of another process: `by`, pid, status; with the log line `process: pid B (x.exe) terminates pid P (y.exe) with status S`, so who ended a process is in the log); the task manager's (`nt::tasks`, ARCHITECTURE "The task manager"): `tasks query` (each GalaTasks list: `by`, `nt`, `linux` and `hung` counts; the first query of each caller also a `tasks: pid P (x.exe) lists the processes: ...` line, and each process's first "Not responding" a `tasks: pid P (x.exe) is not responding: ...` line), `tasks end` (End task of a Linux process or distribution: `by`, `what`, pid, `detail` (the signal, or the distribution and how many processes ended), status; always a `tasks: pid P (x.exe) ends ...` line), and `lx signal` for the signal itself; scenario `taskmgr` |
+| `process` | start (command line, `"session"`, `"personality":"nt"`, `"machine"`: `"x86"` for a 32-bit process running through WOW64, `"x64"` otherwise, `"ppid"` and `"ptid"`: the parent process and the thread that created it, 0 for processes the kernel starts; `"elevated"`: its primary token is elevated (TokenElevation; the log line ends in `, elevated token`); scenario `events_process`), exit (with the process's pool and handle peaks: `paged_peak`, `nonpaged_peak` in bytes, `handles_peak`); `session` (a session made after boot: id, its BaseNamedObjects); `quota exceeded` (pid, `kind`: `paged pool`, `nonpaged pool` or `handle limit`, `usage`, `want`, `limit`, `count`: the process's refusals so far; every refusal, unlike the log line); `process terminate` (TerminateProcess of another process: `by`, pid, status; with the log line `process: pid B (x.exe) terminates pid P (y.exe) with status S`, so who ended a process is in the log); the task manager's (`nt::tasks`, ARCHITECTURE "The task manager"): `tasks query` (each GalaTasks list: `by`, `nt`, `linux` and `hung` counts; the first query of each caller also a `tasks: pid P (x.exe) lists the processes: ...` line, and each process's first "Not responding" a `tasks: pid P (x.exe) is not responding: ...` line), `tasks threads` (each GalaTasks op 4 list of the threads with their scheduling statistics, which the Statistics view and `gala stats` read: `by`, `threads`, `waiting` (blocked right now), `late` (threads made while the list was being read, left out of it and logged: `tasks: pid P (x.exe) lists the threads: left out N made while listing`); the first query of each caller also a `tasks: pid P (x.exe) lists the threads: N threads, K waiting, 47 buckets` line, and with it the ledger rows for the statistics the kernel does not count yet (`tasks`/`system call latency percentiles`, `page faults per second`, `growing working set, commit and handles (leak suspects)`, `kernel lock contention and wait`, `the objects a wait names`); scenario `taskstats`), `tasks end` (End task of a Linux process or distribution: `by`, `what`, pid, `detail` (the signal, or the distribution and how many processes ended), status; always a `tasks: pid P (x.exe) ends ...` line), and `lx signal` for the signal itself; scenario `taskmgr` |
 | `fault` | every user-mode CPU exception, before it is resolved or delivered (`fault`: pid, vector, rip, cr2, error), and the ones handed to the program's own dispatcher once the frame is on its stack (`exception`: pid, tid, `status`, `name` as the crash report names it, `ip`, `address` for an access violation). The second is the only record of an exception a program catches itself, which is what a program that gives up over one of its own leaves behind (scenario `seh_test`). Every demand-paged page fault is one of these, so from boot the category spends a run's budget before the program in question starts: arm it at the second the question is about (`events=fault events_match=WINWORD events_from=46`, which showed that Word takes no exception at all before its box, the budget untouched) |
-| `sample` | the sampling profiler: every `sample_hz=` (default 100) each busy CPU is sampled: in the kernel by an NMI that the next CPU's timer tick sends it (round robin), so samples land inside code that runs with interrupts off (every `IrqMutex` section) too, and in user mode by its own tick (exact there, as user mode runs with interrupts on; an NMI landing in user mode records nothing, so user samples never depend on the neighbor's vCPU getting host time, and both kinds come at the same rate); the NMI records the interrupted thread (`by`), `mode` (`user`/`kernel`) and `rip` into a per-CPU ring of 8 that the CPU's own tick writes out (the `events:` line at exit counts the samples asked of another CPU, those not asked because that CPU had not yet taken the last NMI sent to it (at most one is in flight per CPU: ARCHITECTURE "Profiler NMIs"), written in user mode and in the kernel, lost to a full ring, interrupts off for over 8 sample periods, and those that landed while the tick was writing samples, which are not kept, and the last sample before a loss carries `lost` with their number: `cargo xtask profile` lists those stretches by call path; scenario `events_sample` with `sampleprobe` checks that samples land inside a half second with interrupts off); a kernel sample also its `stack` (the return addresses of the interrupted code's frames, innermost first, at most 24: frame pointers, the chain ending at the first user-mode frame pointer). `cargo xtask profile <events.jsonl \| scenario> [--pid N] [--tid N] [--from S --to S] [--top N] [--symbols DIR] [--release]` attributes them to processes (Chromium's `--type` and utility sub-type shown), threads (each with where it starts, `starts at module+offset`, from its `thread create` event's Win32 start address), modules (the `image` events; record `image,thread,process` with it) and functions: kernel addresses from the kernel ELF of the architecture the scenario ran on (the aarch64 kernel's for an `arm_` twin or an aarch64 scenario, named from the stream's file; the report's first line says which ELF), a module's from `DIR/<module>` and its symbols (llvm-symbolizer at its preferred base; `target/prebuilt/chromium-syms` for Chromium), else 256-byte blocks; from the kernel stacks, each kernel function's share including what it calls and the heaviest call paths (`leaf <- caller <- ...`), which name who calls a hot function. With one CPU the tick samples itself, and a tick held back while interrupts are off is taken where they come back on: there a lock guard's drop (`IrqGuard`, `SpaceGuard`) as a leaf stands for the whole section the lock was held. Scenario `events_sample` |
+| `sample` | the sampling profiler: every `sample_hz=` (default 100) each busy CPU is sampled: in the kernel by an NMI that the next CPU's timer tick sends it (round robin), so samples land inside code that runs with interrupts off (every `IrqMutex` section) too, and in user mode by its own tick (exact there, as user mode runs with interrupts on; an NMI landing in user mode records nothing, so user samples never depend on the neighbor's vCPU getting host time, and both kinds come at the same rate); the NMI records the interrupted thread (`by`), `mode` (`user`/`kernel`) and `rip` (in an x64 process's translated code the x64 rip of the block, not the code cache's address, so the sample finds its module) into a per-CPU ring of 8 that the CPU's own tick writes out (the `events:` line at exit counts the samples asked of another CPU, those not asked because that CPU had not yet taken the last NMI sent to it (at most one is in flight per CPU: ARCHITECTURE "Profiler NMIs"), written in user mode and in the kernel, lost to a full ring, interrupts off for over 8 sample periods, and those that landed while the tick was writing samples, which are not kept, and the last sample before a loss carries `lost` with their number: `cargo xtask profile` lists those stretches by call path; scenario `events_sample` with `sampleprobe` checks that samples land inside a half second with interrupts off); a kernel sample also its `stack` (the return addresses of the interrupted code's frames, innermost first, at most 24: frame pointers, the chain ending at the first user-mode frame pointer). `cargo xtask profile <events.jsonl \| scenario> [--pid N] [--tid N] [--from S --to S] [--top N] [--symbols DIR] [--release]` attributes them to processes (Chromium's `--type` and utility sub-type shown), threads (each with where it starts, `starts at module+offset`, from its `thread create` event's Win32 start address), modules (the `image` events; record `image,thread,process` with it) and functions: kernel addresses from the kernel ELF of the architecture the scenario ran on (the aarch64 kernel's for an `arm_` twin or an aarch64 scenario, named from the stream's file; the report's first line says which ELF), a module's from `DIR/<module>` and its symbols (llvm-symbolizer at its preferred base; `target/prebuilt/chromium-syms` for Chromium), else 256-byte blocks; from the kernel stacks, each kernel function's share including what it calls and the heaviest call paths (`leaf <- caller <- ...`), which name who calls a hot function. With one CPU the tick samples itself, and a tick held back while interrupts are off is taken where they come back on: there a lock guard's drop (`IrqGuard`, `SpaceGuard`) as a leaf stands for the whole section the lock was held. Scenario `events_sample` |
 | `ipc` | pipes: `pipe create` (pipe number, name, message type, instance), `pipe connect`, `pipe write` (`end`, `to`, `off`: the offset of its first byte in the stream to that end, `bytes`, `queued`), `pipe read` (`end`, `off`, `bytes`, `left`; `by` may be the writer completing a waiting read), `pipe disconnect` (`unread`: bytes discarded), `pipe close`; I/O completion ports: `iocp post` (port number, key, ctx, status, bytes, depth) and `iocp dequeue` (the same with `queued_t` and `queued_by`: when and by which thread the packet was queued); Linux memfds: `lx memfd` (pid, fd, name, flags, node) and `lx memfd seal` (pid, fd, seals asked for, errno or 0). Linux AF_UNIX sockets: `lx unix` (pid, fd, op: socketpair, bind, listen, connect, accept with `new_fd` and `peer_pid`, close of a named socket; the name, a path or `@` and an abstract name; errno or 0: a refused bind, listen or connect is here) and `lx unix rights` (pid, fd, what: sent, received, dropped; count). The window station's clipboard: `clipboard` (pid, tid, session, station; op `open`, `open denied` with the holder, `empty` with the previous owner, `set` and `get` with format, kind and size, `get`'s `source` for a synthesized format and `from_pid`, `close` with `changed` and the listeners told, `listener`; ARCHITECTURE "The clipboard"; scenario `clipboard_test`). Scenario `events_ipc` |
 | `mock` | live mocking's changes (clock control, record/replay) |
 | `net` | TCP accept, connect, close, reset, with local and remote addresses; shutdown (`tcp shutdown`), close and reset with the connection's byte counts (`sent`, `received` by its owner, `unsent`, `unread` then); a listener's backlog filling (`tcp backlog full`: further connections refused, or ignored on Linux sockets) and each SYN ignored over it (`tcp syn ignored`, the client's address); AFD's `afd shutdown after sends`, `afd send failed`, `afd shutdown failed` |
@@ -347,7 +364,11 @@ fails the scenario that lost them and names how many.
 Click-to-Run package's VFS tree instead of the machine's own (nt::pkgview,
 ARCHITECTURE "A package's VFS view"): the `pid`, the path `asked` for and
 the path `served`, so a run shows every file a program found only in its
-package (scenario `pkgview_test`); `key`: each NtOpenKey(Ex) and NtCreateKey with the key it is relative to (`base`, full name), the name and the status (the ledger keeps only an absent key's first time; which open came last before a failure needs this); `value`, `value set`, `value deleted`: each value read (NtQueryValueKey, NtEnumerateValueKey), written or deleted, with the key it is in (full name), the `name` asked for, the `index` an enumerate asked for, the `kind`, `bytes` and `data` of what it held where the call had any -- an empty value is a different answer from an absent one -- and the status. `data` is the first 64 bytes -- or as many as `events_data=<n>` asked for, 512 at the most -- read as the type says to read them: a number for the integer types that are the width they claim, a string's text with the NULs at its end trimmed and the ones between a multi-string's parts kept, and hex for anything else -- a type gala does not know, and an integer narrower than its type, which is shown as the bytes it is rather than guessed at. `bytes` is how much there was, so data cut at the bound needs no field of its own to be seen, and the bound is what keeps a program walking a hive of long values from turning the stream into a second copy of the hive -- which is why the default is small and `events_data=` is what a long value is read with: a record a program writes about itself says nothing in its first 64 bytes (Word's session record is 401 bytes of JSON; scenario `events_registry_data`), and a peek past the bound or that is no number leaves the default standing and says so rather than reading as the one that was asked for; the ledger has none of this, so the value a program read last before it gave up is here or nowhere, and a call refused before its key is resolved (a handle that is not a key, one without the access right) leaves only its system call's status under `events=syscall`. Scenario `events_registry`; `key notify` (registry change notification, nt::regnotify: `op` `arm` (pid, key, filter, tree, `requests` waiting, status: STATUS_PENDING or the completion of a kept change, tid, `agnostic`), `fire` (the requests completed, the change bits, `lost`: a change not noted for want of memory), `cleanup` (the key object's end: STATUS_NOTIFY_CLEANUP), `thread end` (its thread-bound requests: STATUS_CANCELLED)); `key rename` (pid, the old full name, the new name, status). Scenario `regnotify_test` |
+package (scenario `pkgview_test`); `x64 view`: each open by an x64
+process on the aarch64 kernel that the x64 view of System32 served from
+`\Windows\SysX8664` (nt::sysview, ARCHITECTURE "Where its DLLs are"):
+the `pid`, the path `asked` for and the path `served` (scenario
+`arm_x64_sysdir_test`); `key`: each NtOpenKey(Ex) and NtCreateKey with the key it is relative to (`base`, full name), the name and the status (the ledger keeps only an absent key's first time; which open came last before a failure needs this); `value`, `value set`, `value deleted`: each value read (NtQueryValueKey, NtEnumerateValueKey), written or deleted, with the key it is in (full name), the `name` asked for, the `index` an enumerate asked for, the `kind`, `bytes` and `data` of what it held where the call had any -- an empty value is a different answer from an absent one -- and the status. `data` is the first 64 bytes -- or as many as `events_data=<n>` asked for, 512 at the most -- read as the type says to read them: a number for the integer types that are the width they claim, a string's text with the NULs at its end trimmed and the ones between a multi-string's parts kept, and hex for anything else -- a type gala does not know, and an integer narrower than its type, which is shown as the bytes it is rather than guessed at. `bytes` is how much there was, so data cut at the bound needs no field of its own to be seen, and the bound is what keeps a program walking a hive of long values from turning the stream into a second copy of the hive -- which is why the default is small and `events_data=` is what a long value is read with: a record a program writes about itself says nothing in its first 64 bytes (Word's session record is 401 bytes of JSON; scenario `events_registry_data`), and a peek past the bound or that is no number leaves the default standing and says so rather than reading as the one that was asked for; the ledger has none of this, so the value a program read last before it gave up is here or nowhere, and a call refused before its key is resolved (a handle that is not a key, one without the access right) leaves only its system call's status under `events=syscall`. Scenario `events_registry`; `key notify` (registry change notification, nt::regnotify: `op` `arm` (pid, key, filter, tree, `requests` waiting, status: STATUS_PENDING or the completion of a kept change, tid, `agnostic`), `fire` (the requests completed, the change bits, `lost`: a change not noted for want of memory), `cleanup` (the key object's end: STATUS_NOTIFY_CLEANUP), `thread end` (its thread-bound requests: STATUS_CANCELLED)); `key rename` (pid, the old full name, the new name, status). Scenario `regnotify_test` |
 | `wayland` | the Wayland server (`wayland=on`): `wayland connect` (pid, client number), `wayland disconnect` (`why`: closed, protocol error, output full, no memory; `requests` handled), `wayland role` (surface, role, its object), `wayland map` (surface, window or -1), `wayland commit` (surface, `buffer`: whether one came, its width and height, `rows` copied into the window, window, `placed` with `x`/`y`: the outer position the window was put at for the configure this commit answers), `wayland configure` (surface, the `width` and `height` asked for, 0x0 the client's choice, `states` as bits 1 << state: maximized 2, activated 16, tiled 32-256, the xdg_surface's `serial`), `wayland error` (object, interface, code, message), `wayland popup` (surface, `what`: configure with `x`/`y` relative to the parent's window geometry, `width`, `height` and the xdg_surface's `serial`; repositioned with the token as `serial`; grab with the press's `serial`; grab denied, dismissed and orphaned with `why`: not the last press's serial, a parent dismissed already, a press outside the client's windows, its window no longer the active one, the parent unmapped, its parent popup destroyed first) and `wayland input` (`what`: enter, leave, button, axis, key, focus, unfocus, close, maximize, restore, place, or dropped for a window the client shows no surface in; surface, window, `code` the button or evdev key, `state` pressed or released, an axis's delta in WHEEL_DELTA units; motion is not evented): each with the client's pid and number. `wayland input late`: input that waited half the key repeat delay or more between the desktop queueing it and the server taking it for the client (a key's press and release read together can then reach the client far enough apart that it repeats the key): `waited_ms`, `asleep` (the server was waiting for work: its wake, or a CPU, came late) with `woke_after_ms`, else busy in a round that began before the input came: `round_ms` and `round_cpu_ms` (much less than `round_ms`: it waited for a CPU), and what the round composed on the desktop (`round_composes` areas, `round_composed_pixels`, of them `round_copied_pixels` copied straight from windows rather than composed point by point); also logged without the category (`wayland: pid P's input waited N ms for the server (...)`). A denied grab and an orphaned popup are also log lines (`wayland: pid P: wl_surface@S's popup: grab denied (...)`). Scenarios `lx_wl`, `lx_wl_popup`, `lx_wl_input` (with `window`: the desktop's `button` and `key` say where input went before the server took it), `lx_simple_shm`, `lx_gtk`. Without the category, each connection's end is a log line with its requests, commits shown and frame callbacks done (`wayland: pid P's connection N ended (closed): ...`) |
 | `call` | calls a program makes into a DLL gala wrote, once `trace_from=` has armed one (nt::tracecall, "Call tracing"): `call` events with the `pid` and `process` that called, `call` (the method's full name, as the ledger spells it: `d2d1.dll!ID2D1RenderTarget::FillRectangle`) and `args` (the words it was handed, a pointer as its address and a float as its bits); the thread that made the call is the line's own `by`, so a trace of a program with more than one thread is read per thread (scenario `import_threads`). A vtable call is an indirect call inside the program, so the DLL reports it rather than the kernel seeing it, and nothing at all is reported without `trace_from=`. What this shows that the ledger cannot is a repeat: the ledger keeps one row a call site. A method that returns something records a second event, `ret`, with the same `call` and the `answer` as one word. Scenarios `trace_from_test`, `trace_from_budget_test`, `trace_from_answer_test`. `imports=` writes to this same category under the event name `import` ("Import tracing"): the first call a program makes through each of its import slots, with `call` the import's name as the ledger spells it (`testdll.dll!gala_add`) and `args` the four integer argument registers; with `imports_repeat=<n>` every call through an armed slot is such an event and not only the first, which is the same trade `trace_from=` makes and makes the stream a sequence. With `imports_answers=<n>` a recorded call is followed by a `ret` event of its own -- the same shape `trace_from=` writes, with `answer` the word the call gave back -- so that a call and its answer read as a pair. Each of those events also carries `from`, the image whose import slot the call went through, which is who made it where `call` names the DLL that supplies the export: one import is a slot in every image that imports it, so without this field a trace of a whole program reads the program's own call and a DLL's as the same line twice (scenario `iat_from`). Whoever wrote the DLL: an import of Microsoft's own code is reported the same way, which is what no other instrument here can do. Scenarios `iat_trace_test`, `iat_from` |
 | `wsl` | the WSL facade (`lx::distro`, `nt::wsl_calls`): `wsl import` (`distro`, `by`: wsl.exe's pid, `count`: the nodes made), `wsl start` (`distro`, `by`, `path`, and the Linux `pid` or the `errno`), `wsl terminate` and `wsl shutdown` (`count`: processes ended), `wsl remove` (`count`: names removed). The same as `wsl:` log lines (`wsl: bb: pid 108 /bin/sh started by pid 92`); a process that does not end within 10 s of `--terminate` is a warning; wsl.exe's missing options and gala's gaps are in the ledger (`wsl.exe!<option>`, `wsl.exe!/mnt cwd`, `wsl special file`, `ntio`, `ntio ioctl`). Scenarios `wsl`, `wsl_terminal` |
@@ -574,7 +595,22 @@ took.
   saying whether the thread waited for it, found another thread
   holding it, or re-entered it -- `user/gala_lock`, what a DLL writes
   down instead of spinning silently, and the row that would have
-  named the holder of the trace lock Word's main thread hung in) and
+  named the holder of the trace lock Word's main thread hung in),
+  `looked up` (not a gap either: one export a program asked
+  GetProcAddress for, found or not, named `<dll>!<export>(looked up by
+  <module>)`, with `: not found` and the loader's status as the detail
+  when nothing was handed back, and `?` for a module or a caller that
+  could not be named. An import table names none of them, so without
+  these rows every export a program finds at run time is invisible to
+  the gap list and to the coverage figures, both of which are read off
+  import tables; `tools/lookup_survey.py` is the report and WORKFLOW
+  "API coverage" how to run it, `getprocaddress_test` the test. They are
+  recorded in bulk, like the registry's absent keys -- a DLL probes for
+  a dozen optional exports as it initializes and every DLL of a program
+  does -- so they take at most three quarters of the tables and a rarer
+  gap still finds room for its name between two dumps. The gap behind a
+  lookup that found nothing has a `missing export` or `stub refused` row
+  of its own, which is not bulk and is not lost with them) and
   `other`. `stub`,
   `stub refused` and `not implemented` are also logged as they happen,
   because a run cut short by a snapshot never dumps the ledger; only
@@ -646,7 +682,10 @@ took.
   `user32.dll!GetMessage(the process is input idle)`, from the first
   message wait the process makes, because the kernel's latch is set once
   and never cleared (ARCHITECTURE "Windows across processes: input
-  idleness"). Scenarios `waitidle_test`, `wow64_waitidle_test`.
+  idleness"). Scenarios `waitidle_test`, `wow64_waitidle_test`. The
+  kernel logs that first report as `window: <image> is input idle T ms
+  after its start (pid N)`: a GUI program's time to its first paint,
+  which a screen check waits for instead of a time (`wasm_launch`).
   Credentials (advapi32): `advapi32.dll!CredEnumerateW(no credential
   store)`, "unsupported", for a search gala has no store to answer.
   The detail carries the flags in its high word and the filter's length
@@ -711,17 +750,36 @@ took.
   DirectWrite (dwrite) keeps the same two halves:
   `dwrite.dll!IDWriteFactory::<method>`, "unsupported", for the factory
   methods not built (CreateTextFormat, CreateTextLayout,
-  CreateTextAnalyzer, GetGdiInterop, ...) and for the cases a built one
-  turns away (`CreateGlyphRunAnalysis(sideways)`, `CreateFontFace(file
-  or options)`, and `font file (Windows\Fonts\selawk*.ttf)` with the
+  CreateTextAnalyzer, ...) and for the cases a built one
+  turns away (`CreateGlyphRunAnalysis(sideways)` and
+  `font file (Windows\Fonts\selawk*.ttf)` with the
   font's index when gala's own font cannot be read, so a text run with
-  no font behind it says so), and `QueryInterface(refused)` with the
-  IID's first dword for an interface it does not answer; while the
+  no font behind it says so), and `QueryInterface(<interface> {IID}):
+  refused` for an interface it does not answer -- the name from the
+  public SDK headers when dwrite knows the IID, so a row says
+  IDWriteFactory2 and not a GUID to match by hand; while the
   factory, the font collection, a family, a font, a face, a font file,
   its loader and its stream record the first time a program reaches
   each of their methods, so a program's way from
   GetSystemFontCollection to a glyph run's alpha texture is in the
   ledger whether or not it ends in a gap.
+  A font file a program references by path (ARCHITECTURE "DirectWrite")
+  answers for itself the same way, and each row's detail is the piece
+  that says which file it was about:
+  `CreateFontFileReference(no such file)` and `(file not opened)` carry
+  the Win32 error of the open, `(file not read)` is a handle that opened
+  and gave no bytes, `(font file table full)` carries the cap,
+  `(out of memory)` says the slot could not be made and
+  `(path length)` carries the length; `IDWriteFontFile::Analyze(no font in the
+  file)` and `CreateFontFace(no font in the file)` carry the tag the
+  file begins with (`0x4d5a9000` is a program, `0x4f54544f` a CFF font
+  gala does not read yet), `(the font did not parse)` the same tag for a
+  file whose sfnt tag promised a font the parser then refused,
+  `(a face past the file's first)` the face index, and
+  `CreateFontFace(no bold or oblique simulation)` the simulations asked
+  for, which the face does not apply. One row per reason and not per
+  file: a Word startup references 484 of them, whose paths are in the
+  run's `file` events instead, since the call opens each one.
   Direct3D 10.1 (d3d10_1): `d3d10_1.dll!ID3D10Device1::<method>`, "not
   implemented", for each of the eighty-seven methods not built (the
   pipeline, the views, the states, the queries), so a run names the ones
@@ -848,8 +906,15 @@ took.
   `IXmlReader::SetInput(stream read)` ("other", the stream's HRESULT as
   detail), `IXmlReader::SetProperty(property)` (unsupported, the
   property << 32 | the value) and `GetProperty(property)` (not
-  implemented, the property), `IXmlReader::ReadValueChunk` and
-  `IXmlReader::GetBaseUri` (not implemented). A panic in the reader is
+  implemented, the property), and
+  `IXmlReader::SetProperty(DtdProcessing Parse)` (unsupported): a
+  program that asks for a parsed document type declaration is told so
+  under the name it asked by, since gala's scanner reads none of one.
+  Every method of `IXmlReader` also leaves a `reached` row the first
+  time a program calls it, and reports every call after that to an
+  armed trace, because the whole vtable is wrapped (`cargo xtask
+  gen-trace`, "Call tracing"): a `trace_from=` value is read straight
+  off one of those rows. A panic in the reader is
   `xmllite.dll!panic <file>` with the line as detail, and ends the
   process with 0xc0000409.
   The RPC runtime (rpcrt4): `rpcrt4.dll!NdrClientCall2 raised`, "other",
@@ -1041,7 +1106,12 @@ last 256 records, kept whether the event stream is on or not. A record
 is three words (time << 8 | kind, two values): one atomic increment and
 three stores. Kinds: `syscall` (number | pid << 32, thread id),
 `syscall-done` (number | thread id << 32, status), `process-exit` (pid, status),
-`watchdog` (the CPU found stuck). A Linux call's number carries bit 31
+`watchdog` (the CPU found stuck), `preempted-wait` (the scheduler's
+thread id as `sched: thread` lines print it, the line of its wait site:
+the timer preempted it between `prepare_wait` and `wait`, and it is
+queued to run on to its wait) and `wait-resumed` (that thread id, then
+`waiting again`, `woken meanwhile` or `its deadline passed`: it ran
+again; ARCHITECTURE "Threads and scheduling"). A Linux call's number carries bit 31
 (`flight::LINUX`) and is named from the machine's Linux table (x86-64's
 or aarch64's), an NT call's from NT's. Printed merged by time as
 `flight:` lines (service names, pid and tid on system calls) after a
@@ -1067,14 +1137,22 @@ callback makes end before the call it was made from (host unit tests in
   loop in a handler) is reported once with its last flight records, and
   gets an NMI that prints `watchdog: CPU N kernel rip ...` and
   `watchdog: CPU N backtrace: ...` (symbolized in the failed log).
-  Scenario `watchdog` (`hangtest` stalls CPU 1). This one report does
+  Scenario `watchdog` (`hangtest` stalls CPU 1 until its watcher has
+  reported it, and says after how many of the watcher's ticks and how
+  much clock). This one report does
   **not** fail a run: a vCPU the host starves while its sibling keeps
   running takes no timer interrupt either, and the guest cannot tell
   that from interrupts off (ROADMAP "Defects known, not yet fixed").
   Counting the watcher's ticks does settle the other half of it -- a
   pause of the whole machine, where the clock ran on and every heartbeat
   stood still, which is what `virtio_gpu_reset` reported over a pause of
-  QEMU's own.
+  QEMU's own. What it cannot see: a CPU stuck with interrupts off that
+  does not serve TLB flush requests (a loop in a handler; a CPU spinning
+  for an `IrqMutex` serves them, and so does `hangtest`) stops the next
+  CPU that shoots down its TLB, with interrupts off too, and that CPU's
+  ticks with it. When that CPU is the watcher, nothing is reported and
+  the run ends in its timeout, whose state dump shows both
+  (`flush_cpus` on one, the loop on the other).
 - **Threads stuck in the kernel**: each thread's ticks without progress
   are counted; a thread that 20 s of ticks have found in kernel code
   with no progress is reported with its name, rip and the CPU's last
@@ -1107,7 +1185,11 @@ callback makes end before the call it was made from (host unit tests in
   (`arm_clock`, `clockcal_recal`), and a host busy during calibration
   does it for real. What that leaves blind is a real hang in the seconds
   before a recalibration, in a run that had one. Scenario
-  `kernel_watchdog` (`spintest` spins the boot thread 25 s). A kernel thread with nothing
+  `kernel_watchdog` (`spintest` spins the boot thread for 25 s of the
+  ticks that found it in the kernel -- the watchdog's measure, not the
+  clock's (ARCHITECTURE "What a guest's clock follows") -- and its
+  `spintest: done:` line gives those ticks, the clock they took and how
+  many reports the watchdog made). A kernel thread with nothing
   more to do ends (`sched::exit`) rather than halting in a loop, which
   the watchdog would rightly count as time in the kernel: the boot
   thread ends after `gala: boot ok` when there is no `qemu_exit`, so an
@@ -1139,7 +1221,14 @@ a new line, since QEMU's end can cut the guest's last one off):
    backtrace (`statedump: cpu N ...`, symbolized in the failed log;
    `user 32-bit` for a CPU interrupted in a WOW64 thread's 32-bit code), the
    thread each CPU runs, whether the scheduler, heap, frame and console
-   locks are free (a lock held for the whole dump is the deadlock), heap
+   locks are free and, where one is not, which CPU holds it: `held by
+   cpu N, which this NMI interrupted` means the NMI landed inside that
+   CPU's own critical section, so nothing can release the lock before
+   the dump returns and that structure cannot be read this time (an
+   idle CPU in the scheduler's lock, scanning for work, is the common
+   way in); `HELD` means another CPU held it for the whole dump, which
+   is the deadlock. Only the second is a fault, and the dump does not
+   wait out its budget on the first, which cannot come free. Heap
    and frame figures, the flight recorder.
 2. From the boot thread (may take locks): first whether every CPU took
    timer interrupts since part 1 (20 ms at least; `statedump: every CPU
@@ -1175,11 +1264,20 @@ a new line, since QEMU's end can cut the guest's last one off):
    (`process: pid P (x.exe) commit N KiB, R reservations, G regions; paged U/L (peak P) nonpaged
    U/L (peak P) handles N/L (peak P) refused R`, bytes), every
    scheduler thread (after `sched: M threads (dead ones not reaped yet
-   among them) in S slots`; a waiting one with where its wait began:
-   `sched: thread N (x) Waiting { until_tick: None } at
-   kernel/src/lx/futex.rs:304`, the caller of `prepare_wait` through
-   `#[track_caller]` wrappers: for a Linux thread, the wait object the
-   NT lines do not name), the ledger, every registry change
+   among them) in S slots; preempted between prepare_wait and wait P
+   times`; a waiting one with where its wait began and how far it is
+   in it: `sched: thread N (x) Waiting { until_tick: None } at
+   kernel/src/lx/futex.rs:304, in its wait`, the caller of
+   `prepare_wait` through `#[track_caller]` wrappers: for a Linux
+   thread, the wait object the NT lines do not name; `, running to its
+   wait` while on its CPU between `prepare_wait` and `wait`; `, off its
+   CPU before its wait (nothing runs it on to it)` is a lost wakeup the
+   scheduler made, ARCHITECTURE "Threads and scheduling"; a ready
+   thread the timer preempted there: `(preempted in its wait at
+   <site>: queued to run on to it)`; then what its statistics say about
+   that wait, `waiting on Pipe for 4100 ms, p50/p99 1/8 ms over 212
+   waits`, so a dump tells a thread stuck in its first wait from one
+   that has waited there two hundred times), the ledger, every registry change
    notification armed (`statedump: registry watch pid P key K
    subordinate S filter F tree T waiting N (B thread-bound) change kept
    C`: who waits on which key), C:'s write-back (`statedump: persist:
@@ -1928,9 +2026,9 @@ method that answers records a second line a call:
   Answers come out of the same budget as calls, so a trace can end
   between a call and its answer -- never the other way about, which
   would read as an answer to a call the program never made.
-- **Limits**: the DLLs whose slots `cargo xtask gen-trace` wraps (d2d1
-  and d3d10_1 today: `DLLS` in `xtask/src/gentrace.rs`), and one armed
-  method a run.
+- **Limits**: the DLLs whose slots `cargo xtask gen-trace` wraps (d2d1,
+  d3d10_1 and xmllite today: `DLLS` in `xtask/src/gentrace.rs`), and one
+  armed method a run.
   QueryInterface, AddRef and Release are not among the wrapped slots:
   every object shares one implementation of each, so they are written by
   hand and the generator does not reach them. A slot that already

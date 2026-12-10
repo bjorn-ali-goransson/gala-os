@@ -107,6 +107,12 @@ export const componentGroups: ComponentGroup[] = [
         status: "planned",
         what: "The chain of trust started from the firmware's own keys, and a release signing key.",
       },
+      {
+        name: "In a web browser",
+        path: "kernel/src/web",
+        status: "building",
+        what: "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per thread, the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly. It runs on this site; making programs fast there is under way.",
+      },
     ],
   },
   {
@@ -222,7 +228,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Task manager",
         path: "user/taskmgr",
         status: "works",
-        what: "One list for Windows and Linux processes alike, Linux ones grouped by distribution, with CPU, memory, performance graphs and “Not responding”, and an End task button that works on either kind.",
+        what: "One list for Windows and Linux processes alike, Linux ones grouped by distribution, with CPU, memory, performance graphs and “Not responding”, an End task button that works on either kind, a Statistics view with every thread's percentiles and what it is waiting on, and a Copy button that puts a view on the clipboard as text.",
       },
       {
         name: "Inspecting a process",
@@ -357,8 +363,8 @@ export const focus: Focus[] = [
       },
       {
         label: "x64 programs on ARM",
-        status: "planned",
-        detail: "binary translation",
+        status: "building",
+        detail: "22 x64 test programs run in the kernel's interpreter, and translated to ARM64 by its JIT, chained block to block and kept right when code changes (the default)",
       },
     ],
   },
@@ -950,6 +956,57 @@ export const images: Image[] = [
 /** What a downloaded image does when it boots (xtask DEMO_CMDLINE*). */
 export const imageDemo =
   "Each image is a developer build of main's latest commit that passed every test, rebuilt nightly. It boots the kernel, assembles C:, and runs a few demonstration programs: a minimal Windows program on both machines, and on x86_64 also a Go program and one that starts a thousand goroutines across both processors. Their output and the kernel's log go to the serial console, which the command's serial option shows in your terminal: expect lines such as “Hello from user mode!” and “gala: boot ok”. Then QEMU's window shows gala's desktop: the taskbar, the clock, and the start menu, which the Windows key or a click on the start button opens. Close QEMU's window, or press Ctrl+C in the terminal, to stop it.";
+
+// ---------------------------------------------------------------------------
+// gala in the browser (ROADMAP WA; docs/GALA_WEB.md "The published page"):
+// the page at /try/ and its link from the home page. The files it runs
+// (the module, the programs, the loader) are not in web/: the build takes
+// the page bundle the system's pipeline published (WORKFLOW "The
+// website"), and its manifest gives the page its size and commit.
+
+export const browser = {
+  title: "gala in your browser",
+  /** The home page's link to it. */
+  link: "Run it in your browser",
+  teaser:
+    "The real kernel, compiled to WebAssembly, in a browser tab: its desktop on a canvas and real Windows programs on its start menu. Nothing to install.",
+  lede: "This is the gala kernel itself, compiled to WebAssembly and running in this tab: the same NT layer, window manager and desktop that boot on a PC, drawn on a canvas. The programs on its start menu are real 64-bit Windows programs, their x86-64 code interpreted one instruction at a time and, where it runs often, translated to WebAssembly.",
+  slow: "Slow on purpose. The kernel and the desktop run as WebAssembly, close to native speed, but a Windows program's code is interpreted until it has run often enough to be translated to WebAssembly: File Explorer takes about eight seconds to open, and Task Manager longer. Translating more of x86-64, and off the program's thread, is next.",
+  what: [
+    "The start menu opens with the Windows key (or the button below the screen) or a click on the start button.",
+    "Command Prompt, the Hello window, Task Manager and File Explorer start from its tiles; Win+E opens File Explorer.",
+    "Everything runs in your browser: no server runs anything for the page, and gala's disk lives in the tab's memory, gone when you close it.",
+  ],
+  needs:
+    "A current Chrome, Edge or Firefox on a computer, with a few hundred megabytes of memory to spare. Tested in Chromium; Firefox and Safari are not checked yet, and phones are not expected to manage.",
+  isolation:
+    "The kernel's threads share one memory, which browsers allow only on a page that is cross-origin isolated. The server has to ask for that with two headers, and GitHub Pages, which serves this site, cannot send them. So the page installs a small service worker that adds them to this page's own files, and reloads once. It covers this page only, nothing else on gala-os.com.",
+  start: "Start gala",
+  download: "Downloads about {size} the first time.",
+  built: "Built from commit {commit} on {date}.",
+  keyboard: {
+    focused: "The desktop has the keyboard. Click outside it to give the keyboard back to the page.",
+    blurred: "Click the desktop to type into it.",
+  },
+  winKey: "Windows key",
+  showLog: "Show the kernel's log",
+  hideLog: "Hide the kernel's log",
+  dump: "State dump to the log",
+  /** What the page says while it works (try.ts). */
+  messages: {
+    isolating: "Installing the page's service worker, then reloading once…",
+    downloading: "Downloading: {got} of {total}",
+    booting: "Starting the kernel…",
+    live: "Live: the desktop was up {ms} after the download.",
+    failed: "gala stopped: {why}",
+    cannot: "This browser cannot run gala here:",
+    noWorker:
+      "it has no service workers on this page (a private window in Firefox turns them off, and so can a browser's settings), so the page cannot be made cross-origin isolated.",
+    notIsolated:
+      "the page was reloaded under its service worker but is still not cross-origin isolated, which this browser has not done for it.",
+    missing: "it lacks {what}.",
+  },
+};
 
 // ---------------------------------------------------------------------------
 // Booting a PC from a USB stick (README "Booting a PC from a USB stick").

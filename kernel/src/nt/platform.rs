@@ -17,15 +17,41 @@
 
 /// ARM64's instruction set attribute registers (ID_AA64ISAR0/1_EL1): the
 /// processor features user mode is told of.
-#[cfg(all(target_arch = "aarch64", not(feature = "hosted")))]
+#[cfg(all(target_arch = "aarch64", metal))]
 pub use crate::arch::cpu::id_isar;
+use core::sync::atomic::AtomicU64;
+
 pub use crate::arch::interrupts::{FaultAccess, IP_NAME, SP_NAME, TrapFrame, TrapKind};
 pub use crate::arch::paging::{PagingError, UserFault};
-#[cfg(not(feature = "hosted"))]
+#[cfg(metal)]
 pub use crate::arch::paging::{SharedPage, SharedUserSpace, SpaceLock, UserSpace};
 pub use crate::arch::syscall::{Gpr, SyscallFrame, UserRegs};
+/// The aarch64 kernel's x64 threads (`arch::x64`: the interpreter's
+/// entry, the carrier of their registers, its exception and accounting
+/// sinks; ROADMAP XT).
+#[cfg(emulates_x64)]
+pub use crate::arch::x64;
 /// The XSAVE layout (components, sizes) and the state as a value.
 pub use crate::arch::xstate::{self, XState};
+/// x86-64 as the aarch64 kernel emulates it for x64 processes (ROADMAP
+/// XT): the interpreter's register frames, XSAVE layout and accounting,
+/// beside the machine's own types above.
+/// On the web platform, only the interpreter's per-process counters
+/// (its processes' code is x86-64, interpreted or translated to
+/// WebAssembly: `web::jit`).
+#[cfg(any(emulates_x64, feature = "web"))]
+pub mod x64_guest {
+    /// What runs an x64 process's code (`x64jit=`), for its start line.
+    #[cfg(emulates_x64)]
+    pub use crate::arch::jit::runs_code;
+    #[cfg(emulates_x64)]
+    pub use crate::arch::x64_frames::xstate::{self, XState};
+    #[cfg(emulates_x64)]
+    pub use crate::arch::x64_frames::{Gpr, IP_NAME, TrapFrame, UserRegs, exception_name};
+    #[cfg(emulates_x64)]
+    pub use crate::arch::x64_interp::xstate_enabled;
+    pub use crate::arch::x64_interp::{Counters, Work};
+}
 /// Whether a process of a PE machine runs on this architecture.
 pub use crate::arch::{USER_HW_RANDOM, runs_machine};
 pub use crate::disk::{DiskError, SECTOR as DISK_SECTOR};
@@ -39,15 +65,21 @@ pub use crate::mm::paging::{Age, CacheMode, PageFlags, USER_END};
 /// persist's low-memory line.
 pub use crate::mm::{FrameUses, frame_uses};
 pub use crate::personality::Personality;
+pub use crate::sched::stats::{BUCKETS as WAIT_BUCKETS, CLASSES as WAIT_CLASSES};
+pub use crate::sched::stats::{Hist, ThreadStats, WaitClass};
 pub use crate::sched::thread_counts;
 pub use crate::sched::{SpawnError, ThreadId, WakeReason};
+#[cfg(feature = "web")]
+pub use crate::web::memory::{SharedPage, SharedUserSpace, SpaceLock, UserSpace};
 
-/// The implementation the NT layer runs on: the kernel, or gala-um's host
-/// process (`--features hosted`).
-#[cfg(not(feature = "hosted"))]
+/// The implementation the NT layer runs on: the kernel, gala-um's host
+/// process (`--features hosted`) or the browser's page (`--features web`).
+#[cfg(metal)]
 pub type P = crate::platform::Kernel;
 #[cfg(feature = "hosted")]
 pub type P = crate::hosted::Um;
+#[cfg(feature = "web")]
+pub type P = crate::web::Web;
 
 /// Time: a periodic tick (timers, the shared page) and two clocks.
 pub trait Clock {
@@ -102,6 +134,20 @@ pub trait Threads {
     /// The next `wait` ends at `deadline` (in ticks) if not woken first.
     #[track_caller]
     fn prepare_wait(deadline: Option<u64>);
+    /// `thread`'s state as SYSTEM_THREAD_INFORMATION's ThreadState
+    /// reports it (KTHREAD_STATE). A platform whose host schedules
+    /// answers Waiting, which is what a snapshot usually shows.
+    fn thread_state(_thread: ThreadId) -> u32 {
+        5
+    }
+    /// Names what the current thread's next wait is on, for the task
+    /// manager's statistics (`sched::stats`). A platform that does not
+    /// schedule keeps no statistics and ignores it.
+    fn wait_as(_class: crate::sched::WaitClass) {}
+    /// Every thread's scheduling statistics; `f` runs under the
+    /// scheduler's lock and must not block or allocate. A platform whose
+    /// host schedules has none (gala-um).
+    fn thread_stats(_f: &mut dyn FnMut(&crate::sched::ThreadStats)) {}
     fn wait() -> WakeReason;
     fn wake(id: ThreadId);
     /// Makes `id`, if it is running user code, pass through the
@@ -170,6 +216,14 @@ pub trait UserEntry {
     /// The state components programs can use (XCR0's user features:
     /// x87, SSE, AVX, AVX-512), as KUSER_SHARED_DATA reports them.
     fn xstate_enabled() -> u64;
+    /// x86-64 only: CPUID leaf `leaf` (subleaf `sub`) of the processor
+    /// program code runs on, (eax, ebx, ecx, edx): the machine's, or the
+    /// x86-64 interpreter's profile (`x64emu::cpuid`) where it runs it.
+    #[cfg(guest_x64)]
+    fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
+        let r = crate::arch::cpu::cpuid(leaf, sub);
+        (r.eax, r.ebx, r.ecx, r.edx)
+    }
     /// The calling thread's user FS and GS bases (Linux's arch_prctl).
     fn user_bases() -> (u64, u64) {
         (0, 0)
@@ -244,6 +298,13 @@ pub trait Display {
     /// desktop (it went live; with a screen they started when it was
     /// taken, with `presenter=` this starts them). None by default.
     fn local_input() {}
+    /// A Test presenter's frame for `session` was made: `w` x `h`
+    /// 0x00RRGGBB pixels at `pixels`, counting its flushes in `flushes`
+    /// (the browser's page copies the console session's to its canvas
+    /// when that changes). Nothing by default.
+    fn frame_placed(_session: u32, _pixels: usize, _w: u32, _h: u32, _flushes: &AtomicU64) {}
+    /// The frame at `pixels` is gone. Nothing by default.
+    fn frame_gone(_pixels: usize) {}
 }
 
 /// The machine's SMBIOS tables, as the firmware left them: the version it
@@ -341,6 +402,18 @@ pub fn prepare_wait(deadline: Option<u64>) {
     <P as Threads>::prepare_wait(deadline)
 }
 #[inline]
+pub fn thread_state(thread: ThreadId) -> u32 {
+    <P as Threads>::thread_state(thread)
+}
+#[inline]
+pub fn wait_as(class: crate::sched::WaitClass) {
+    <P as Threads>::wait_as(class)
+}
+#[inline]
+pub fn thread_stats(f: &mut dyn FnMut(&crate::sched::ThreadStats)) {
+    <P as Threads>::thread_stats(f)
+}
+#[inline]
 pub fn wait() -> WakeReason {
     <P as Threads>::wait()
 }
@@ -373,12 +446,11 @@ pub fn current_cpu() -> u32 {
     <P as Threads>::current_cpu()
 }
 /// x86-64 only (`nt::abi::x64`, `lx::machine`): CPUID leaf `leaf` (subleaf
-/// `sub`) of this processor: (eax, ebx, ecx, edx).
-#[cfg(target_arch = "x86_64")]
+/// `sub`) of the processor program code runs on: (eax, ebx, ecx, edx).
+#[cfg(guest_x64)]
 #[inline]
 pub fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
-    let r = crate::arch::cpu::cpuid(leaf, sub);
-    (r.eax, r.ebx, r.ecx, r.edx)
+    <P as UserEntry>::cpuid(leaf, sub)
 }
 #[inline]
 pub fn online_count() -> u32 {
@@ -528,6 +600,14 @@ pub fn screen_changed() -> Option<(u32, u32)> {
 #[inline]
 pub fn local_input() {
     <P as Display>::local_input()
+}
+#[inline]
+pub fn frame_placed(session: u32, pixels: usize, w: u32, h: u32, flushes: &AtomicU64) {
+    <P as Display>::frame_placed(session, pixels, w, h, flushes)
+}
+#[inline]
+pub fn frame_gone(pixels: usize) {
+    <P as Display>::frame_gone(pixels)
 }
 
 #[inline]

@@ -9,6 +9,7 @@ use super::platform;
 use alloc::vec::Vec;
 
 use super::object::{EventType, ObjectBody, ObjectRef};
+use super::platform::WaitClass;
 use super::platform::{ThreadId, WakeReason};
 use super::status::NtStatus;
 use crate::mm::heap::{KArc, TryVec};
@@ -53,6 +54,29 @@ fn wake_all(inner: &mut DispatcherInner) {
 }
 
 static DISPATCHER: IrqMutex<()> = IrqMutex::named("wait.dispatcher", ());
+
+/// Why a thread waits: KWAIT_REASON, which SystemProcessInformation
+/// reports for a thread in a wait (`thread::wait_reason`). Windows sets
+/// it as the thread enters the wait, under the dispatcher lock, so a
+/// thread seen waiting with `UserRequest` is one a signal now reaches;
+/// gala's is set once the thread is registered as a waiter everywhere
+/// (wait_test watches for it before it pulses an event).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum WaitReason {
+    /// The kernel's own waits on a caller's behalf.
+    Executive = 0,
+    /// NtWaitForSingleObject / NtWaitForMultipleObjects, and
+    /// NtDelayExecution: a sleeping thread reads UserRequest on Windows 11
+    /// as well (build 26200, measured; not DelayExecution).
+    UserRequest = 6,
+    /// NtRemoveIoCompletion: a thread waiting for a port's packet (what
+    /// Windows shows of a thread in GetQueuedCompletionStatus; iocp_test
+    /// posts, or closes the port, once it sees its worker so).
+    WrQueue = 15,
+    /// NtWaitForKeyedEvent / NtReleaseKeyedEvent.
+    WrKeyedEvent = 21,
+}
 
 impl Dispatcher {
     pub const fn new(signal: i32) -> Self {
@@ -351,7 +375,7 @@ pub fn has_duplicates(objects: &[ObjectRef]) -> bool {
 /// STATUS_WAIT_0 + index (any), STATUS_WAIT_0 (all) or STATUS_TIMEOUT.
 /// A WaitAll list must not name an object twice (`has_duplicates`).
 pub fn wait_for(objects: &[ObjectRef], wait_all: bool, timeout: Timeout) -> NtStatus {
-    wait_for_alertable(objects, wait_all, timeout, false)
+    wait_for_alertable(objects, wait_all, timeout, false, WaitReason::Executive)
 }
 
 /// Runs `f` under the dispatcher lock, which alertable waits hold between
@@ -362,16 +386,47 @@ pub fn with_dispatcher_lock<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// What a wait on `objects` is about, for the statistics' Wait column
+/// (`sched::stats::WaitClass`): the object the wait names, since one
+/// place here serves every kind of them and the wait site cannot tell
+/// them apart. A wait on several takes the first object's class, which
+/// is what a program waiting on a set is waiting for first.
+fn class_of(objects: &[ObjectRef]) -> WaitClass {
+    let Some(first) = objects.first() else { return WaitClass::Timer };
+    match &first.body {
+        ObjectBody::Pipe(_) | ObjectBody::NamedPipeDevice => WaitClass::Pipe,
+        ObjectBody::Socket(_) | ObjectBody::AfdDevice => WaitClass::Socket,
+        ObjectBody::File(_)
+        | ObjectBody::Volume
+        | ObjectBody::VolumeFile(_)
+        | ObjectBody::Disk(_)
+        | ObjectBody::DiskDevice(_) => WaitClass::Disk,
+        ObjectBody::KeyedEvent(_) => WaitClass::Lock,
+        ObjectBody::Timer(_) => WaitClass::Timer,
+        ObjectBody::Process(_) | ObjectBody::Thread(_) => WaitClass::Process,
+        ObjectBody::Desktop(_) | ObjectBody::WindowStation(_) => WaitClass::Input,
+        ObjectBody::Event(_)
+        | ObjectBody::Mutant(_)
+        | ObjectBody::Semaphore(_)
+        | ObjectBody::IoCompletion(_)
+        | ObjectBody::Job(_) => WaitClass::Event,
+        _ => WaitClass::Other,
+    }
+}
+
 /// `wait_for`; an alertable wait also ends, with STATUS_USER_APC, when the
-/// thread has a user APC to run.
+/// thread has a user APC to run. `reason` is what the thread shows while
+/// it is a waiter (`WaitReason`).
 pub fn wait_for_alertable(
     objects: &[ObjectRef],
     wait_all: bool,
     timeout: Timeout,
     alertable: bool,
+    reason: WaitReason,
 ) -> NtStatus {
     debug_assert!(!wait_all || !has_duplicates(objects), "WaitAll with an object twice");
     let me = platform::current();
+    platform::wait_as(class_of(objects));
     let mut timed_out = false;
     // The object whose signal satisfied the last sleep (`unregister`).
     let mut satisfied: Option<usize> = None;
@@ -413,14 +468,16 @@ pub fn wait_for_alertable(
             }
         }
         super::thread::set_alertable(alertable);
-        let reason = sleep(timeout, guard);
+        super::thread::set_wait_reason(Some(reason));
+        let woke = sleep(timeout, guard);
         super::kuser::catch_up();
         super::thread::set_alertable(false);
         {
             let _guard = DISPATCHER.lock();
+            super::thread::set_wait_reason(None);
             satisfied = unregister(objects, me);
         }
-        let reason = match reason {
+        let reason = match woke {
             Ok(reason) => reason,
             Err(status) => return status,
         };
@@ -462,6 +519,7 @@ fn unregister(objects: &[ObjectRef], me: ThreadId) -> Option<usize> {
 /// it slept (garbage collectors and Go's preemption do that) woke early
 /// (smprace_test).
 pub fn delay(timeout: Timeout, alertable: bool) -> NtStatus {
+    platform::wait_as(WaitClass::Timer);
     let apc = || alertable && super::thread::has_user_apc();
     if timeout == Timeout::Poll {
         let guard = DISPATCHER.lock();
@@ -482,7 +540,9 @@ pub fn delay(timeout: Timeout, alertable: bool) -> NtStatus {
             return NtStatus::SUCCESS;
         }
         super::thread::set_alertable(alertable);
+        super::thread::set_wait_reason(Some(WaitReason::UserRequest));
         let reason = sleep(timeout, guard);
+        super::thread::set_wait_reason(None);
         super::kuser::catch_up();
         super::thread::set_alertable(false);
         let reason = match reason {

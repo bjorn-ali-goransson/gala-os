@@ -1345,15 +1345,49 @@ pub extern "system" fn DebugBreak() {
     };
 }
 
-/// IsProcessorFeaturePresent: KUSER_SHARED_DATA.ProcessorFeatures.
+/// IsProcessorFeaturePresent: KUSER_SHARED_DATA.ProcessorFeatures, the
+/// machine's. x86 code on a machine that is not x86 (an x64 process on
+/// ARM64, its code translated) runs on the emulated processor instead,
+/// whose instruction-set features are its CPUID's: those are answered
+/// from CPUID (`emulated_feature`), the rest (NX, ...) from KUSER.
 #[unsafe(no_mangle)]
 pub extern "system" fn IsProcessorFeaturePresent(feature: u32) -> Bool {
     if feature >= 64 {
         return FALSE;
     }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if let Some(present) = emulated_feature(feature) {
+        return Bool::from(present);
+    }
     // SAFETY: KUSER_SHARED_DATA is mapped read-only at 0x7ffe0000;
     // ProcessorFeatures[64] is at +0x274.
     Bool::from(unsafe { *((0x7ffe_0274 + feature as usize) as *const u8) })
+}
+
+/// An x86 instruction-set feature (PF_* of winnt.h) as the processor this
+/// code runs on has it, when that is an emulated one (KUSER's native
+/// machine, ImageNumberLow at +0x2c, is neither AMD64 nor I386): CPUID
+/// leaf 1's bits (the translator's profile, `x64emu::cpuid`). None: the
+/// machine's own answer stands (KUSER).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn emulated_feature(feature: u32) -> Option<bool> {
+    // SAFETY: KUSER_SHARED_DATA is mapped read-only at 0x7ffe0000.
+    let native = unsafe { (0x7ffe_002c as *const u16).read_volatile() };
+    if native == 0x8664 || native == 0x14c {
+        return None;
+    }
+    // CPUID leaf 1 exists on every x86-64 processor (and on the x86 ones
+    // Windows runs on).
+    let leaf1 = super::arch::cpuid(1);
+    let (edx, ecx) = (leaf1.edx, leaf1.ecx);
+    Some(match feature {
+        6 => edx & (1 << 25) != 0,  // PF_XMMI_INSTRUCTIONS_AVAILABLE (SSE)
+        8 => edx & (1 << 4) != 0,   // PF_RDTSC_INSTRUCTION_AVAILABLE
+        10 => edx & (1 << 26) != 0, // PF_XMMI64_INSTRUCTIONS_AVAILABLE (SSE2)
+        13 => ecx & 1 != 0,         // PF_SSE3_INSTRUCTIONS_AVAILABLE
+        14 => ecx & (1 << 13) != 0, // PF_COMPARE_EXCHANGE128 (CX16)
+        _ => return None,
+    })
 }
 
 /// GetCurrentProcessorNumber: the processor running this thread, as the
