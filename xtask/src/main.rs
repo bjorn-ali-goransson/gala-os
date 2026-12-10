@@ -681,6 +681,17 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("cert_test", "bcrypt.dll", "Windows/System32"),
     ("cert_test", "bcryptprimitives.dll", "Windows/System32"),
     ("cert_test", "ncrypt.dll", "Windows/System32"),
+    // revocation_test: crypt32 fetching CRLs from the distribution
+    // points its certificates name, served by the test's own HTTP server
+    // on 127.0.0.1:8460 (winhttp over ws2_32; no network card needed).
+    ("revocation_test", "ntdll.dll", "Windows/System32"),
+    ("revocation_test", "kernel32.dll", "Windows/System32"),
+    ("revocation_test", "ws2_32.dll", "Windows/System32"),
+    ("revocation_test", "mswsock.dll", "Windows/System32"),
+    ("revocation_test", "crypt32.dll", "Windows/System32"),
+    ("revocation_test", "winhttp.dll", "Windows/System32"),
+    ("revocation_test", "bcrypt.dll", "Windows/System32"),
+    ("revocation_test", "bcryptprimitives.dll", "Windows/System32"),
     ("sspi_test", "ntdll.dll", "Windows/System32"),
     ("sspi_test", "kernel32.dll", "Windows/System32"),
     ("sspi_test", "secur32.dll", "Windows/System32"),
@@ -3646,6 +3657,7 @@ const USER_PROGRAMS: &[&str] = &[
     "schannel_test",
     "dpapi_test",
     "cert_test",
+    "revocation_test",
     "tds_test",
     "kernel32_sys_test",
     "kernel32_thread_test",
@@ -8732,6 +8744,16 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=cert_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["cert_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // Revocation when the CRL has to be fetched: the chain engine
+        // against the distribution points of revocation_test's
+        // certificates, served by the test's own HTTP server on
+        // 127.0.0.1:8460 (ROADMAP TLS).
+        name: "revocation_test",
+        cmdline: "qemu_exit run=revocation_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["revocation_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         name: "sspi_test",

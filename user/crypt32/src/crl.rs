@@ -12,23 +12,32 @@
 //!   the dotted OID strings. Reference-counted like certificate contexts,
 //!   and like them a context a caller holds holds its store (store.rs).
 //! - **Revocation status** (`check`, the chain engine's and
-//!   CertVerifyRevocation's): **offline** (a decision: crypt32 does not
-//!   fetch; ROADMAP TLS): the CRLs of the certificate's issuer in the
-//!   stores given (hAdditionalStore, the engine's stores; gala's CA store
-//!   holds those in System32\gala\ca) whose signature verifies with the
-//!   issuer's key (an issuer whose key usage lacks cRLSign signs none),
-//!   that are current (thisUpdate <= now <= nextUpdate; the current time,
-//!   not the chain's pTime, as documented) and whose scope covers the
-//!   certificate (a delta CRL, or an issuing distribution point limited
-//!   to other kinds of certificate, to some reasons or to an indirect CRL,
-//!   is not used, recorded). One that lists the serial number: revoked
-//!   (CRL_REASON_* from the entry's reason code). A current one that does
-//!   not: good. Only out-of-date ones: offline. None: offline (the CRL is
-//!   not fetched, recorded). Only a certificate naming a CRL distribution
-//!   point is checked by CRL, as Windows' default provider does (Wine's
-//!   tests): one naming only an OCSP responder is offline (OCSP is not
-//!   asked, recorded), one naming neither has no check
-//!   (CRYPT_E_NO_REVOCATION_CHECK) whatever the stores hold.
+//!   CertVerifyRevocation's). The CRLs it decides by are the
+//!   certificate's issuer's, whose signature verifies with the issuer's
+//!   key (an issuer whose key usage lacks cRLSign signs none), that are
+//!   current (thisUpdate <= now <= nextUpdate; the current time, not the
+//!   chain's pTime, as documented) and whose scope covers the certificate
+//!   (a delta CRL, or an issuing distribution point limited to other
+//!   kinds of certificate, to some reasons or to an indirect CRL, is not
+//!   used, recorded). They are looked for in the order Windows looks
+//!   (measured, `user/revocation_test`): the stores given
+//!   (hAdditionalStore, the engine's stores; gala's CA store holds those
+//!   in System32\gala\ca), then the CRLs already fetched in this process
+//!   (`fetch`'s cache), then a fetch from the CRL distribution points the
+//!   certificate names -- that last unless the caller asked for the cache
+//!   only (CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY,
+//!   CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION).
+//!   A CRL found that lists the serial number: revoked (CRL_REASON_* from
+//!   the entry's reason code) -- whether or not the certificate names a
+//!   distribution point, since a point says where a CRL is fetched from,
+//!   not whether one that is there decides. A current one that does not
+//!   list it: good. Only out-of-date ones: offline. None, and the
+//!   certificate names a distribution point: offline. None, and it names
+//!   only an OCSP responder: offline (OCSP is not asked, recorded).
+//!   None, and it names neither: no check
+//!   (CRYPT_E_NO_REVOCATION_CHECK). Every outcome is recorded, so a
+//!   refused (or passed) certificate says in the ledger what decided it
+//!   and from where.
 //! - CertVerifyRevocation is the default revocation provider over that:
 //!   the issuer is pIssuerCert, the next context with
 //!   CERT_VERIFY_REV_CHAIN_FLAG, else a certificate of the stores given
@@ -703,35 +712,49 @@ fn sources(cert: *const CertContext) -> (bool, bool) {
     (crl, ocsp)
 }
 
-/// The revocation status of `cert`, issued by `issuer` (null: not known,
-/// so no CRL can be verified), from the CRLs in `stores`, at `now`
-/// (module comment).
-pub(crate) fn check(
+/// Whether a revocation decision may fetch a CRL from the distribution
+/// points the certificate names, and how long one URL may take
+/// (CERT_CHAIN_ENGINE_CONFIG's and CERT_CHAIN_PARA's
+/// dwUrlRetrievalTimeout; 0 is `fetch::DEFAULT_TIMEOUT`).
+#[derive(Clone, Copy)]
+pub(crate) struct Fetch {
+    pub allowed: bool,
+    pub timeout: u32,
+}
+
+impl Fetch {
+    /// The stores and what is cached only: the caller passed
+    /// CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY or
+    /// CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION.
+    pub(crate) fn cache_only() -> Fetch {
+        Fetch { allowed: false, timeout: 0 }
+    }
+}
+
+/// What a scan of some stores' CRLs found, short of a revoked entry.
+#[derive(Default)]
+struct Found {
+    /// The latest thisUpdate of a current CRL of the issuer that does not
+    /// list the certificate.
+    good: Option<u64>,
+    /// A CRL of the issuer was there, but out of date.
+    stale: bool,
+}
+
+/// Scans `stores` for the CRLs of `cert`'s issuer (module comment):
+/// Some(Revoked) as soon as one lists the certificate, else what it found
+/// in `found`. `issuer` is not null and may sign CRLs.
+fn scan(
     cert: *const CertContext,
     issuer: *const CertContext,
     stores: &[*mut c_void],
     now: u64,
-) -> Status {
-    // A certificate that names no CRL distribution point is not checked
-    // by CRL, whatever the stores hold (Windows' default provider answers
-    // CRYPT_E_NO_REVOCATION_CHECK for one even with its issuer's CRL in
-    // hCrlStore: Wine's tests, testVerifyRevocation); OCSP is not asked
-    // (offline only).
-    let (crl, ocsp) = sources(cert);
-    if !crl {
-        if ocsp {
-            unsupported(b"crypt32.dll!revocation: OCSP not asked (offline only)", 0);
-            return Status::Offline;
-        }
-        return Status::NoCheck;
-    }
+    found: &mut Found,
+) -> Option<Status> {
     // SAFETY: a context of ours.
     let ci = unsafe { &*(*cert).info };
     let issuer_name = bytes(&ci.issuer);
     let serial = bytes(&ci.serial);
-    let signer_ok = !issuer.is_null() && may_sign_crls(issuer);
-    let mut good = None;
-    let mut stale = false;
     for &s in stores.iter().filter(|s| !s.is_null()) {
         let mut p: *const CrlContext = core::ptr::null();
         loop {
@@ -741,7 +764,7 @@ pub(crate) fn check(
                 break;
             }
             let info = crl_info(p);
-            if bytes(&info.issuer) != issuer_name || !signer_ok {
+            if bytes(&info.issuer) != issuer_name {
                 continue;
             }
             if !crl_signed_by(p, issuer) {
@@ -756,26 +779,83 @@ pub(crate) fn check(
                 continue;
             }
             if now < info.this_update || (info.next_update != 0 && now > info.next_update) {
-                stale = true;
+                found.stale = true;
                 continue;
             }
             if let Some(e) = entry_for(info, serial) {
-                let r = Status::Revoked(reason(e), info.this_update);
+                let (reason, at) = (reason(e), info.this_update);
                 CertFreeCRLContext(p);
-                return r;
+                note(b"crypt32.dll!revocation: revoked by a CRL", reason.into());
+                return Some(Status::Revoked(reason, at));
             }
-            good = Some(good.map_or(info.this_update, |t: u64| t.max(info.this_update)));
+            found.good =
+                Some(found.good.map_or(info.this_update, |t: u64| t.max(info.this_update)));
         }
     }
-    if let Some(t) = good {
-        Status::Good(t)
-    } else if stale {
-        Status::Offline
-    } else {
-        // Offline only: the CRL the certificate names is not fetched.
-        unsupported(b"crypt32.dll!revocation: CRL not fetched (offline only)", 0);
-        Status::Offline
+    None
+}
+
+/// How old the revocation information a decision rested on is, in
+/// seconds: `now` less the CRL's thisUpdate (dwRevocationFreshnessTime,
+/// as Windows fills it: measured).
+pub(crate) fn freshness(now: u64, this_update: u64) -> u32 {
+    u32::try_from(now.saturating_sub(this_update) / 10_000_000).unwrap_or(u32::MAX)
+}
+
+/// The revocation status of `cert`, issued by `issuer` (null: not known,
+/// so no CRL can be verified), from the CRLs in `stores`, the ones
+/// already fetched and, when `fetch` allows it, a fetch from the
+/// certificate's distribution points, at `now` (module comment).
+pub(crate) fn check(
+    cert: *const CertContext,
+    issuer: *const CertContext,
+    stores: &[*mut c_void],
+    now: u64,
+    fetch: Fetch,
+) -> Status {
+    // Whether the certificate says where its revocation is published:
+    // nothing to fetch and nothing to be offline about without that.
+    let (points, ocsp) = sources(cert);
+    let mut found = Found::default();
+    if !issuer.is_null() && may_sign_crls(issuer) {
+        if let Some(s) = scan(cert, issuer, stores, now, &mut found) {
+            return s;
+        }
+        let cached = crate::fetch::cache();
+        if !cached.is_null()
+            && let Some(s) = scan(cert, issuer, &[cached], now, &mut found)
+        {
+            return s;
+        }
+        // No current CRL yet: ask the distribution points, and look again
+        // at what the fetch put in the cache.
+        if found.good.is_none()
+            && points
+            && fetch.allowed
+            && crate::fetch::crls(cert, fetch.timeout)
+            && let Some(s) = scan(cert, issuer, &[crate::fetch::cache()], now, &mut found)
+        {
+            return s;
+        }
     }
+    if let Some(t) = found.good {
+        note(b"crypt32.dll!revocation: good (a current CRL does not list it)", 0);
+        return Status::Good(t);
+    }
+    if found.stale {
+        note(b"crypt32.dll!revocation: offline (every CRL of the issuer is out of date)", 0);
+        return Status::Offline;
+    }
+    if points {
+        note(b"crypt32.dll!revocation: offline (no CRL from the distribution points)", 0);
+        return Status::Offline;
+    }
+    if ocsp {
+        unsupported(b"crypt32.dll!revocation: OCSP not asked (no CRL distribution point)", 0);
+        return Status::Offline;
+    }
+    note(b"crypt32.dll!revocation: no CRL to check it by", 0);
+    Status::NoCheck
 }
 
 /// The issuer of `cert` among `stores`: a certificate whose subject is
@@ -818,6 +898,7 @@ fn find_issuer(cert: *const CertContext, stores: &[*mut c_void]) -> *const CertC
 
 const CERT_CONTEXT_REVOCATION_TYPE: u32 = 1;
 const CERT_VERIFY_REV_CHAIN_FLAG: u32 = 1;
+const CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION: u32 = 0x2;
 
 /// CERT_REVOCATION_STATUS: dwIndex, dwError, dwReason, and (cbSize 24)
 /// fHasFreshnessTime, dwFreshnessTime.
@@ -947,13 +1028,21 @@ pub extern "system" fn CertVerifyRevocation(
         } else {
             (find_issuer(cert, stores), true)
         };
-        let s = check(cert, by, stores, at);
+        let fetch = if flags & CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION != 0 {
+            Fetch::cache_only()
+        } else {
+            Fetch { allowed: true, timeout: 0 }
+        };
+        let s = check(cert, by, stores, at, fetch);
         if found && !by.is_null() {
             crate::cert::CertFreeCertificateContext(by);
         }
         let seconds = |t: u64| u32::try_from(at.saturating_sub(t) / 10_000_000).unwrap_or(u32::MAX);
         match s {
-            Status::Good(t) => freshness = Some(seconds(t)),
+            Status::Good(t) => {
+                let age = seconds(t);
+                freshness = Some(freshness.map_or(age, |had: u32| had.max(age)));
+            }
             Status::Revoked(reason, t) => {
                 result = fail(i as u32, CRYPT_E_REVOKED, reason);
                 set_status(status, size, i as u32, CRYPT_E_REVOKED, reason, Some(seconds(t)));

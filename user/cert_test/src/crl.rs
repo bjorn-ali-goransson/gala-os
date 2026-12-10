@@ -31,16 +31,19 @@
 //! 3. CertFindCertificateInCRL: the revoked leaf's entry, none for the
 //!    other leaf; CertVerifyCRLRevocation: FALSE for the revoked leaf,
 //!    TRUE for the other and for no CRLs.
-//! 4. CertVerifyRevocation (the default provider, offline: the CRLs in
-//!    hCrlStore, CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION): no contexts
-//!    TRUE (a status of the wrong size E_INVALIDARG); encoding type 0
-//!    CRYPT_E_NO_REVOCATION_DLL; a certificate that names no CRL
-//!    CRYPT_E_NO_REVOCATION_CHECK, even with its issuer's current CRL in
-//!    hCrlStore (Wine's tests record this on Windows); one that names a
-//!    CRL out of reach CRYPT_E_REVOCATION_OFFLINE; the revoked leaf
-//!    CRYPT_E_REVOKED with its index and reason
+//! 4. CertVerifyRevocation (the default provider, no fetch:
+//!    CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION, the CRLs in hCrlStore): no
+//!    contexts TRUE (a status of the wrong size E_INVALIDARG); encoding
+//!    type 0 CRYPT_E_NO_REVOCATION_DLL; a certificate that names no CRL
+//!    distribution point CRYPT_E_NO_REVOCATION_CHECK with no CRL to
+//!    check it by, but TRUE with its issuer's current CRL in hCrlStore,
+//!    which decides for it like any other (measured); one that names a
+//!    distribution point out of reach CRYPT_E_REVOCATION_OFFLINE; the
+//!    revoked leaf CRYPT_E_REVOKED with its index and reason
 //!    (CRL_REASON_KEY_COMPROMISE); the other leaf TRUE; only the
-//!    out-of-date CRL CRYPT_E_REVOCATION_OFFLINE.
+//!    out-of-date CRL CRYPT_E_REVOCATION_OFFLINE. A decision a CRL
+//!    settled fills fHasFreshnessTime and dwFreshnessTime (the CRL's age
+//!    in seconds).
 
 use super::{
     Algorithm, Blob, Bool, CertCloseStore, CertContext, CertCreateCertificateContext,
@@ -429,8 +432,13 @@ pub fn crls(c: &mut Checks) -> Result<(), u32> {
         let (ok, e, st) = verify(&[leaf], X509_ASN_ENCODING, Some(&para));
         c.ok(ok != 0, e)?;
         c.eq(st.error.into(), 0)?;
-        let (ok, e, _) = verify(&[client], X509_ASN_ENCODING, Some(&para));
-        c.ok(ok == 0 && e == CRYPT_E_NO_REVOCATION_CHECK, e)?;
+        // A certificate naming no distribution point: its issuer's CRL
+        // in hCrlStore decides for it all the same (measured).
+        let (ok, e, st) = verify(&[client], X509_ASN_ENCODING, Some(&para));
+        c.ok(ok != 0, e)?;
+        c.eq(st.error.into(), 0)?;
+        // The age of the CRL the decision rested on.
+        c.ok(st.has_freshness != 0 && st.freshness > 0, st.freshness.into())?;
         let old = crl_store(c, &[INTER_OLD_CRL])?;
         let stale = RevocationPara { crl_store: old, ..para };
         let (ok, e, st) = verify(&[revoked], X509_ASN_ENCODING, Some(&stale));
