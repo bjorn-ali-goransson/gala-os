@@ -74,7 +74,10 @@ await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
 const base = `http://127.0.0.1:${server.address().port}`;
 
 const browser = await chromium.launch();
-const context = await browser.newContext({ viewport: { width: 1400, height: 1100 } });
+// A window of the desktop's default size: the page makes gala's desktop
+// the window's size, and desktop-check.mjs's places (the taskbar, the
+// start menu's tiles) are those of a 1280x800 desktop.
+const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
 // The analytics host, answered as it answers (CORS for any origin).
 await context.route("https://analytics.ali-web-services.com/**", (route) =>
   route.fulfill({

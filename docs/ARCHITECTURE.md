@@ -2277,6 +2277,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `ledger_except=<text>[,<text>...]` | keep the gaps whose names hold one of the texts (without regard to case, a text being a part of a name) out of the missing-features ledger, so that its 512 records go to the rest: one text covers a family a program reports in every module it loads -- `register_frame` is 86 of the 409 records a Word startup leaves. An excluded gap takes no name, no record and no hit, and every dump says how many records each text kept out (`?except` lines), the texts that kept out none included, so that a name a dump does not carry reads as the filter's doing and not as a gap the program never hit. Sixteen texts at most, of 160 bytes of plain text each; a value that is not one is refused outright and every gap is recorded, as without it (OBSERVABILITY "Missing-features ledger"; scenario `ledger_except`) |
 | `wallpaper=<name>` | pin the desktop's wallpaper (`drawn` for the drawn one; screen checks pin one) |
 | `presenter=test`, `presenter=none` | a headless desktop: the console session's desktop is shown by a frame in memory (screen checks read it) or by nothing, with or without a screen; every session's desktop is live ("Presenters") |
+| `presenter_size=WxH` | the size of `presenter=test`'s frame, so of the console session's desktop and its screen metrics (DEFAULT_SIZE, 1280x800, without it; each side 1 to 4096, else ignored with a warning); the browser's page passes its window's ("Presenters") |
 | `x64wasm=on`, `x64wasm=off`, `x64wasm=diff` | the web platform: program code translated to WebAssembly where hot (the default), the interpreter alone, or each translated block compared with the interpreter ("The translator to WebAssembly") |
 | `noscreen` | keep the console on the serial port only (no framebuffer text) |
 | `display=virtio` | the screen is the first virtio-gpu instead of the bootloader's framebuffer (`display=fb`, the default); without one the framebuffer is used ("Plan: graphics and GPU", G1) |
@@ -16101,7 +16102,10 @@ alone in `winstate/tests.rs`.
   alone at DEFAULT_SIZE, shown by none for good ("Server and desktop
   workloads").
 - **`presenter=test|none`**: the console session's desktop is shown by
-  a Test frame of DEFAULT_SIZE or by nothing, with or without a screen;
+  a Test frame of DEFAULT_SIZE (or `presenter_size=WxH`'s, sides 1 to
+  MAX_SIDE: the desktop and its screen metrics are that size, as a
+  monitor's would be; the browser's page asks for its window's) or by
+  nothing, with or without a screen;
   the PS/2 keyboard and mouse still go to it (`platform::local_input`).
   So a BIOS boot (no framebuffer) gets screen checks: gui_test_headless
   runs gui_test's twelve steps on the frame.

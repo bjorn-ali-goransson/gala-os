@@ -344,6 +344,10 @@ pub fn boot() -> ! {
     } else {
         crate::warn!("desktop: presenter={presenter} is not a presenter (test, none); ignored");
     }
+    // Its size: the page's window's (web/src/try.ts), else DEFAULT_SIZE.
+    if let Some(size) = cmdline.value("presenter_size") {
+        crate::nt::desktop::set_local_presenter_size(size);
+    }
     crate::nt::desktop::show_console_at_boot_end();
     let ms = (threads::raw_ns() - started) / 1_000_000;
     crate::info!("web: booted in {ms} ms; {} threads", threads::count());

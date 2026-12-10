@@ -7,7 +7,7 @@
 // (wasm/js/desktop-check.mjs, web/check-try.mjs).
 import { browser } from "./content";
 import { Logo } from "./App";
-import { Both, LangProvider, pagePath, translate, tryPath, useLang, useT, type Lang } from "./i18n";
+import { LangProvider, pagePath, translate, tryPath, useLang, useT, type Lang } from "./i18n";
 
 /** What the build knows of the page bundle it publishes (its manifest.json). */
 export type PageInfo = { bytes: number; commit: string; built: string };
@@ -23,7 +23,6 @@ export function tryTexts(lang: Lang) {
   const m = browser.messages;
   return {
     messages: Object.fromEntries(Object.entries(m).map(([k, v]) => [k, t(v)])) as typeof m,
-    keyboard: { focused: t(browser.keyboard.focused), blurred: t(browser.keyboard.blurred) },
     showLog: t(browser.showLog),
     hideLog: t(browser.hideLog),
   };
@@ -46,124 +45,66 @@ function Try({ info }: { info: PageInfo }) {
   const texts = tryTexts(lang);
   return (
     <>
-      <a className="skip" href="#main">
-        {t("Skip to content")}
-      </a>
-      <header className="top">
-        <div className="wrap top-in">
+      <main id="main" className="try">
+        <div className="try-screen" id="screen-wrap" hidden>
+          <canvas
+            id="screen"
+            width={1280}
+            height={800}
+            tabIndex={0}
+            aria-label={t("gala's desktop. Click it to give it the keyboard.")}
+          ></canvas>
+        </div>
+
+        <div className="try-launch" id="start-panel">
           <a className="brand" href={pagePath[lang]}>
             <Logo />
             <span>gala</span>
-            <span className="brand-ar" lang="ar">
-              قلعة
+          </a>
+          <h1 className="sr-only">{t(browser.title)}</h1>
+          <button className="btn try-go" id="start" type="button">
+            {t(browser.start)}
+          </button>
+          <p className="try-note">
+            {t(browser.download).replace("{size}", megabytes(info.bytes))}{" "}
+            <span title={t(browser.built)
+              .replace("{commit}", info.commit.slice(0, 12))
+              .replace("{date}", info.built.slice(0, 10))}>
+              {t(browser.short)}
             </span>
-          </a>
-          <nav className="top-nav" aria-label={t("Sections")}>
-            <a href={pagePath[lang]}>{t("Home")}</a>
-            <a href={`${pagePath[lang]}#try`}>{t("Download")}</a>
-          </nav>
-          <a className="lang-switch" href={tryPath[other]} hrefLang={other} lang={other}>
-            {other === "ar" ? "العربية" : "English"}
-          </a>
+          </p>
+          <p className="try-links">
+            <a href={pagePath[lang]}>{t(browser.about)}</a>
+            <a href={tryPath[other]} hrefLang={other} lang={other}>
+              {other === "ar" ? "العربية" : "English"}
+            </a>
+          </p>
         </div>
-      </header>
 
-      <main id="main" className="wrap try">
-        <p className="eyebrow">{t("Try it")}</p>
-        <h1>{t(browser.title)}</h1>
-        <p className="lede">{t(browser.lede)}</p>
-        <p className="try-slow">{t(browser.slow)}</p>
-
-        <section className="try-stage" aria-label={t(browser.title)}>
-          <div className="try-start" id="start-panel">
-            <button className="btn" id="start" type="button">
-              {t(browser.start)}
-            </button>
-            <p className="try-note">
-              {t(browser.download).replace("{size}", megabytes(info.bytes))}{" "}
-              <span>
-                {t(browser.built)
-                  .replace("{commit}", info.commit.slice(0, 12))
-                  .replace("{date}", info.built.slice(0, 10))}
-              </span>
-            </p>
-          </div>
+        <div className="try-center" id="center">
           <div className="try-blocked" id="blocked" hidden>
             <p id="blocked-text"></p>
           </div>
           <progress id="progress" max={1} value={0} hidden></progress>
           <p className="try-status" id="status" role="status" aria-live="polite"></p>
-          <div className="try-screen" id="screen-wrap" hidden>
-            <canvas
-              id="screen"
-              width={1280}
-              height={800}
-              tabIndex={0}
-              aria-label={t("gala's desktop. Click it to give it the keyboard.")}
-            ></canvas>
-          </div>
-          <div className="try-bar" id="bar" hidden>
-            <button className="btn btn-quiet" id="winkey" type="button">
-              {t(browser.winKey)}
-            </button>
-            <span className="try-keys" id="keyhint">
-              {texts.keyboard.blurred}
-            </span>
-            <button className="btn btn-quiet" id="logtoggle" type="button" aria-expanded="false" aria-controls="log">
-              {texts.showLog}
-            </button>
-            <button className="btn btn-quiet" id="dump" type="button" disabled hidden>
-              {t(browser.dump)}
-            </button>
-          </div>
-          <pre className="try-log" id="log" dir="ltr" hidden></pre>
-        </section>
-
-        <div className="explain">
-          <div>
-            <h3>{t("What you can do")}</h3>
-            <ul>
-              {browser.what.map((w) => (
-                <li key={w}>{t(w)}</li>
-              ))}
-            </ul>
-          </div>
-          <div>
-            <h3>{t("What it needs")}</h3>
-            <p>{t(browser.needs)}</p>
-          </div>
-          <div id="why">
-            <h3>{t("Why a service worker")}</h3>
-            <p>{t(browser.isolation)}</p>
-          </div>
         </div>
-        <p className="try-more">
-          <Both
-            en={
-              <>
-                The same kernel boots a PC or a virtual machine from the{" "}
-                <a href={`${pagePath.en}#try`}>downloadable images</a>, at full speed.
-              </>
-            }
-            ar={
-              <>
-                والنواة نفسها تُقلع حاسوبًا أو آلة افتراضية من{" "}
-                <a href={`${pagePath.ar}#try`}>الصور القابلة للتنزيل</a>، بسرعتها الكاملة.
-              </>
-            }
-          />
-        </p>
-      </main>
 
-      <footer className="foot">
-        <div className="wrap foot-in">
-          <p className="brand">
+        <div className="try-bar" id="bar" hidden>
+          <a className="brand" href={pagePath[lang]} aria-label={t(browser.about)}>
             <Logo />
-            <span>gala</span>
-          </p>
-          <a href={pagePath[lang]}>gala-os.com</a>
+          </a>
+          <button className="btn btn-quiet" id="winkey" type="button">
+            {t(browser.winKey)}
+          </button>
+          <button className="btn btn-quiet" id="logtoggle" type="button" aria-expanded="false" aria-controls="log">
+            {texts.showLog}
+          </button>
+          <button className="btn btn-quiet" id="dump" type="button" disabled hidden>
+            {t(browser.dump)}
+          </button>
         </div>
-      </footer>
+        <pre className="try-log" id="log" dir="ltr" hidden></pre>
+      </main>
       <script
         type="application/json"
         id="try-text"

@@ -10282,6 +10282,23 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // The Test presenter's frame at a size of the command line's
+        // (`presenter_size=WxH`): the console session's desktop is laid
+        // out at it and the screen metrics say it, as a monitor of that
+        // size would. The browser's page sizes gala's desktop to its
+        // window this way (web/src/try.ts).
+        name: "presenter_size",
+        cmdline: "qemu_exit presenter=test presenter_size=1024x640 run=metrics_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "desktop: session 1 is live (1024x640), shown by test",
+            "presenter: test frame for session 1: 1024x640 at",
+            "metrics_test: 0=1024 1=640 ",
+            "metrics_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // Window classes, as many as a real program registers: 200 of
         // them, every one answering a distinct application atom and
         // still there afterwards. Word's startup dies in
@@ -15908,6 +15925,7 @@ fn events_flag() -> String {
 /// (the same set: they share a VM); a scenario listed more than once
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
+    ("presenter_size", "metrics_test"),
     ("hook_match_test", "hook_test"),
     ("onecpu_lx_unix_wait", "lx_unix"),
     ("d2d1_window", "d2d1_test"),
