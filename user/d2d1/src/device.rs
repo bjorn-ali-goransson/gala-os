@@ -387,7 +387,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Device::CreatePrintControl", [_this, _wic, _target, _props, out]);
         let answer = super::d_CreatePrintControl(_this, _wic, _target, _props, out);
-        crate::answered_call!(b"ID2D1Device::CreatePrintControl", answer);
+        crate::answered_status!(b"ID2D1Device::CreatePrintControl", answer);
         answer
     }
     /// ID2D1Device::GetMaximumTextureMemory, traced.

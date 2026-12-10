@@ -5,6 +5,14 @@
 //! continues execution by returning EXCEPTION_CONTINUE_EXECUTION. Prints
 //! `exception_test: ok` or exits with the number of the failing check.
 //!
+//! It then raises a GCC C++ throw of its own -- the code
+//! `_Unwind_RaiseException` raises, with a `_Unwind_Exception` built in a
+//! page of this program's -- and carries on past it. Nothing faults for
+//! such an exception, so the account ntdll makes where it resumes the
+//! thread is the only one there is, and the kernel must name the thrown
+//! type out of the Itanium-mangled name it finds in front of the
+//! exception (docs/OBSERVABILITY.md, "Handled exceptions").
+//!
 //! Built for x64 and ARM64: each architecture's faulting instructions and
 //! CONTEXT offsets are its `arch` module's. On ARM64 a breakpoint is `brk
 //! #0xf000`, reported at the `brk` itself (the handler steps over its four
@@ -26,6 +34,15 @@ const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
 const STATUS_ILLEGAL_INSTRUCTION: u32 = 0xc000_001d;
 const STATUS_INTEGER_DIVIDE_BY_ZERO: u32 = 0xc000_0094;
 const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
+/// A GCC C++ throw: `_Unwind_RaiseException` raises this code with the
+/// `_Unwind_Exception` as its one parameter (mingw-w64's libgcc,
+/// `unwind-seh.c`), and the landing pad that catches it resumes the
+/// thread -- the loop DXVK's d3d11.dll goes round (ROADMAP OF).
+const STATUS_GCC_THROW: u32 = 0x2047_4343;
+/// `_Unwind_Exception.exception_class` for C++ ("GNUCC++\0"), the word
+/// the header begins with and what says the thing being unwound is a
+/// C++ throw and not another language's.
+const GCC_CLASS: u64 = 0x474e_5543_432b_2b00;
 /// Stored in a nonvolatile register (r12, x20) before each fault; the
 /// CONTEXT must carry it.
 const MARK: u64 = 0x5eed_0000_c0de_0001;
@@ -35,6 +52,65 @@ const ER_CODE: usize = 0x00;
 const ER_ADDRESS: usize = 0x10;
 const ER_NUMBER_PARAMETERS: usize = 0x18;
 const ER_INFORMATION: usize = 0x20;
+
+/// The throw's parts in the page it is built in: a std::type_info (its
+/// vtable, then its Itanium-mangled `__type_name`), the name itself, the
+/// `__cxa_exception`'s `exceptionType` in the word in front of the
+/// header, the `_Unwind_Exception` header, the thrown object the header
+/// is followed by, and a message the object points at. The offsets are
+/// this test's own: what the kernel has to find is the name, by looking
+/// in front of the header, and not a layout it is told.
+const TYPE_INFO: usize = 0x080;
+const NAME: usize = 0x0c0;
+const EXCEPTION_TYPE: usize = 0x0f8;
+const HEADER: usize = 0x100;
+/// mingw-w64's SEH `_Unwind_Exception` is 64 bytes, and
+/// `__cxa_allocate_exception` puts the thrown object just past it.
+const OBJECT: usize = HEADER + 64;
+const MESSAGE: usize = 0x200;
+/// `gala::ThrownOne`, mangled as the Itanium ABI mangles a thrown
+/// class's name (nested, two components).
+const THROWN_NAME: &[u8] = b"N4gala9ThrownOneE\0";
+/// Text the object's second word points at: an Itanium throw says
+/// nothing about what it threw beyond its type, so a message the object
+/// keeps is all a report can show of it.
+const THROWN_MESSAGE: &[u8] = b"thrown by exception_test\0";
+
+/// An EXCEPTION_RECORD as RtlRaiseException takes it. A real GCC throw
+/// is EXCEPTION_NONCONTINUABLE, its unwinder never meaning to return;
+/// this one is continuable, so that the handler can resume the raiser
+/// and the exception is one the program carried on through.
+#[repr(C)]
+struct Record {
+    code: u32,
+    flags: u32,
+    inner: u64,
+    address: u64,
+    parameters: u32,
+    _pad: u32,
+    info: [u64; 15],
+}
+
+/// Builds the throw in `page`; the `_Unwind_Exception`'s address, as
+/// `__cxa_throw` hands one to `_Unwind_RaiseException`.
+fn build_throw(page: usize) -> u64 {
+    let put = |off: usize, v: u64| {
+        // SAFETY: a committed, writable page of this process, far bigger
+        // than the offsets written in it.
+        unsafe { core::ptr::write_volatile((page + off) as *mut u64, v) };
+    };
+    let bytes = |off: usize, s: &[u8]| {
+        // SAFETY: as above.
+        unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), (page + off) as *mut u8, s.len()) };
+    };
+    bytes(NAME, THROWN_NAME);
+    put(TYPE_INFO + 8, (page + NAME) as u64);
+    put(EXCEPTION_TYPE, (page + TYPE_INFO) as u64);
+    put(HEADER, GCC_CLASS);
+    bytes(MESSAGE, THROWN_MESSAGE);
+    put(OBJECT + 8, (page + MESSAGE) as u64);
+    (page + HEADER) as u64
+}
 
 /// x64: the faulting sequences (each returns the faulting instruction's
 /// address and the stack pointer at it; r13 holds where the handler
@@ -341,6 +417,12 @@ extern "system" fn handler(pointers: *mut ExceptionPointers) -> i32 {
         slot.store(v, Ordering::SeqCst);
     }
     SEEN[8].fetch_add(1, Ordering::SeqCst);
+    // A raised exception, not a fault: the raiser resumes where its call
+    // returns to, so the context is left exactly as it is (and no
+    // register holds a resume label for it).
+    if code == STATUS_GCC_THROW {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     // Continue: past the breakpoint, or at the resume label left in a
     // register.
     let resume = if code == STATUS_BREAKPOINT {
@@ -395,6 +477,7 @@ fn check_common(c: &mut Checks, code: u32, at: u64, sp: u64, calls: u64) -> Resu
 type AddHandler =
     extern "system" fn(u32, extern "system" fn(*mut ExceptionPointers) -> i32) -> *mut c_void;
 type RemoveHandler = extern "system" fn(*mut c_void) -> u32;
+type Raise = extern "system" fn(*mut Record);
 
 fn run() -> Result<(), u32> {
     let mut c = Checks(0);
@@ -441,6 +524,35 @@ fn run() -> Result<(), u32> {
     // An illegal instruction.
     let (at, sp) = illegal_instruction();
     check_common(&mut c, STATUS_ILLEGAL_INSTRUCTION, at, sp, 5)?;
+
+    // A GCC C++ throw, raised in user mode and continued past: the
+    // handler sees the one parameter it carries, and the kernel's
+    // account of the exception must name the type the mangled name in
+    // front of it names. The raiser resumes where the call returns to,
+    // so there is no faulting address to check -- the exception's
+    // address is RtlRaiseException's caller's.
+    let raise = find_export(ntdll, b"RtlRaiseException");
+    c.ok(raise.is_some(), 0)?;
+    // SAFETY: ntdll's RtlRaiseException(*ExceptionRecord).
+    let raise: Raise = unsafe { core::mem::transmute::<usize, Raise>(raise.unwrap_or(0)) };
+    let (s, thrown, _) = allocate(0, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    c.eq(s.into(), STATUS_SUCCESS.into())?;
+    let exception = build_throw(thrown);
+    let mut record = Record {
+        code: STATUS_GCC_THROW,
+        flags: 0,
+        inner: 0,
+        address: 0,
+        parameters: 1,
+        _pad: 0,
+        info: [0; 15],
+    };
+    record.info[0] = exception;
+    raise(&mut record);
+    c.eq(seen(0), STATUS_GCC_THROW.into())?;
+    c.eq(seen(2), 1)?;
+    c.eq(seen(3), exception)?;
+    c.eq(seen(8), 6)?;
 
     c.ok(remove(cookie) != 0, 0)?;
     Ok(())

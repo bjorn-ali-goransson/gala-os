@@ -262,7 +262,15 @@ impl Row {
             if c == 0 {
                 return;
             }
-            self.put(&[if (0x20..0x7f).contains(&c) { c as u8 } else { b'?' }]);
+            // What a ledger row's name may hold (the kernel's
+            // `nt::ledger::plain_text`): printable ASCII without `"` or
+            // `\`, either of which would break the JSON string the row
+            // is written into. Anything else becomes `?` here, so the
+            // row still says what was asked about instead of being
+            // refused whole -- Office's qualifiers really are shaped
+            // like `x64\1033`.
+            let plain = (0x20..0x7f).contains(&c) && c != u32::from(b'"') && c != u32::from(b'\\');
+            self.put(&[if plain { c as u8 } else { b'?' }]);
         }
     }
 

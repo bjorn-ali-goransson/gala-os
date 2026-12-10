@@ -1,0 +1,16 @@
+; The Vulkan loader's implicit layers. LunarG's vulkan-1.dll reads this
+; key at vkCreateInstance and loads every manifest named in it whose
+; `disable_environment` variable is not set, before the drivers from
+; SOFTWARE\Khronos\Vulkan\Drivers (user/mesa/lavapipe.regseed).
+;
+; gala's layer is what makes VK_KHR_external_memory_win32 work over
+; lavapipe, which has not got it: a Direct3D program that shares a
+; texture asks for that extension and is refused without it
+; (ARCHITECTURE "Sharing a texture", user/vk_layer_gala).
+;
+; The value's name is the manifest's path and the data is 0, which the
+; loader reads as "not disabled"; the manifest and the DLL it names sit
+; in System32 beside the loader.
+
+[\Registry\Machine\SOFTWARE\Khronos\Vulkan\ImplicitLayers]
+"C:\Windows\System32\vk_layer_gala.json"=dword:0

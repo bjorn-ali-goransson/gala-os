@@ -109,7 +109,13 @@ extern "system" fn analysis_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    let r = query(this, &[IID_ANALYSIS], riid, out);
+    let r = query(
+        this,
+        b"dwrite.dll!IDWriteGlyphRunAnalysis::QueryInterface",
+        &[IID_ANALYSIS],
+        riid,
+        out,
+    );
     if r == S_OK {
         analysis_add_ref(this);
     }

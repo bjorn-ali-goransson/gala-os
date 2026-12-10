@@ -24,6 +24,7 @@ mod d3dkmt;
 mod dib;
 mod draw;
 mod font;
+mod keyedmutex;
 mod older;
 mod opengl;
 mod palette;
@@ -108,7 +109,19 @@ unsafe extern "system" {
 
 type Handle = *mut c_void;
 
-const SLOTS: usize = 1024;
+/// The quota of objects of its own a process may hold, over every kind
+/// together (brushes, pens, fonts, bitmaps, regions and memory DCs
+/// alike): what HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows
+/// GDIProcessHandleQuota holds on the pinned build. Past it every
+/// creation call answers NULL with the last error left as it was, as
+/// Windows' does; the refusal is silent to the caller, so the table
+/// records a row instead.
+const QUOTA: usize = 10_000;
+/// The stock objects' slots, which the quota does not count: a process
+/// holds none of them (GetGuiResources answers 0 before it makes
+/// anything of its own).
+const STOCK_SLOTS: usize = objects_len() + 1;
+const SLOTS: usize = STOCK_SLOTS + QUOTA;
 const BASE: usize = 0x0100_0000;
 const STOCK: usize = 22;
 /// The 1 x 1 monochrome bitmap memory DCs start with (not a documented
@@ -304,6 +317,14 @@ struct Table {
     slots: UnsafeCell<[Object; SLOTS]>,
     stock: UnsafeCell<[usize; STOCK]>,
     ready: UnsafeCell<bool>,
+    /// Where to look for a free slot next: a program that makes and frees
+    /// objects in a loop must not walk what it holds every time.
+    next: UnsafeCell<usize>,
+    /// One past the highest slot ever used. Every slot above it is free,
+    /// so counting what the process holds touches only the part of the
+    /// table it has reached (the whole of it is four megabytes, faulted
+    /// in a page at a time).
+    high: UnsafeCell<usize>,
 }
 
 // SAFETY: every access is under `lock`.
@@ -314,6 +335,8 @@ static TABLE: Table = Table {
     slots: UnsafeCell::new([Object::Free; SLOTS]),
     stock: UnsafeCell::new([0; STOCK]),
     ready: UnsafeCell::new(false),
+    next: UnsafeCell::new(0),
+    high: UnsafeCell::new(0),
 };
 
 /// How many stock objects the table starts with (the default palette
@@ -405,12 +428,46 @@ pub(crate) fn slot_of(h: Handle) -> Option<usize> {
 }
 
 pub(crate) fn new_object(object: Object) -> Handle {
-    with(|slots, _| match slots.iter().position(|o| matches!(o, Object::Free)) {
-        Some(i) => {
-            slots[i] = object;
-            handle(i)
+    let slot = with(|slots, _| {
+        // SAFETY: under the table's lock, like `slots` itself.
+        let (next, high) = unsafe { (&mut *TABLE.next.get(), &mut *TABLE.high.get()) };
+        let from = (*next).clamp(STOCK_SLOTS, SLOTS);
+        let free = |part: &[Object], base: usize| {
+            part.iter().position(|o| matches!(o, Object::Free)).map(|i| base + i)
+        };
+        let i =
+            free(&slots[from..], from).or_else(|| free(&slots[STOCK_SLOTS..from], STOCK_SLOTS))?;
+        slots[i] = object;
+        *next = i + 1;
+        *high = (*high).max(i + 1);
+        Some(i)
+    });
+    match slot {
+        Some(i) => handle(i),
+        None => {
+            // The quota is full. Windows answers NULL and leaves the last
+            // error alone, which is all the program is told: the row is
+            // the only place the refusal shows.
+            unsupported(b"gdi32.dll!an object past the process's quota", QUOTA as u64);
+            core::ptr::null_mut()
         }
-        None => core::ptr::null_mut(),
+    }
+}
+
+/// GalaGdiObjectCount(): how many GDI objects this process holds of its
+/// own, which is what GetGuiResources(GR_GDIOBJECTS) answers. The table
+/// is the process's own, so this is the only process it can count;
+/// user32 resolves the export to answer for the caller itself.
+#[unsafe(no_mangle)]
+pub extern "system" fn GalaGdiObjectCount() -> u32 {
+    with(|slots, _| {
+        // SAFETY: under the table's lock, like `slots` itself.
+        let high = unsafe { *TABLE.high.get() };
+        let held = slots[STOCK_SLOTS..high.max(STOCK_SLOTS)]
+            .iter()
+            .filter(|o| !matches!(o, Object::Free))
+            .count();
+        u32::try_from(held).unwrap_or(u32::MAX)
     })
 }
 

@@ -1,7 +1,9 @@
 // The Arabic page's texts, keyed by the English text they translate
 // (i18n.tsx). A change to an English text in content.ts, App.tsx,
 // Diagrams.tsx or head.ts needs its entry here changed with it: the
-// build fails naming each English text that has no Arabic. Names of
+// build fails naming each English text that has no Arabic. So does a
+// new or retitled row in docs/ROADMAP.md's status tables, whose titles
+// the roadmap section shows (roadmap.ts; WORKFLOW "The website"). Names of
 // programs, APIs and code stay in Latin script, inside the Arabic.
 export const ar: Record<string, string> = {
   "gala — a Rust kernel that runs Windows programs":
@@ -278,8 +280,8 @@ export const ar: Record<string, string> = {
     "تعمل برامج x86 كما على Windows بمعمارية 64 بت، عبر ntdll وkernel32 ومكتبة تشغيل C وuser32 وgdi32 بمعمارية 32 بت.",
   "GDI, Direct2D's shapes and WIC's images drawn in software, OpenGL and Vulkan on Mesa's llvmpipe and lavapipe, shown through a virtio-gpu.":
     "GDI وأشكال Direct2D وصور WIC مرسومة برمجيًا، وOpenGL وVulkan على llvmpipe وlavapipe من Mesa، معروضة عبر virtio-gpu.",
-  "Direct3D over Vulkan through DXVK and vkd3d-proton, in software first. Direct3D 11 works through DXVK on lavapipe: a device and a swap chain clear, copy and present into a window on the desktop. Drawing with shaders comes next, then Direct3D 9, 10 and 12.":
-    "Direct3D فوق Vulkan عبر DXVK وvkd3d-proton، برمجيًا أولًا. يعمل Direct3D 11 عبر DXVK على lavapipe: جهاز وسلسلة تبديل يمسحان وينسخان ويعرضان داخل نافذة على سطح المكتب. يليه الرسم بالمظلّلات، ثم Direct3D 9 و10 و12.",
+  "Direct3D over Vulkan through DXVK and vkd3d-proton, in software first. Direct3D 11 works through DXVK on lavapipe: a device and a swap chain clear, copy and present into a window on the desktop, and one device can hand a texture to another the way Office draws its panes. Drawing with shaders comes next, then Direct3D 9, 10 and 12.":
+    "Direct3D فوق Vulkan عبر DXVK وvkd3d-proton، برمجيًا أولًا. يعمل Direct3D 11 عبر DXVK على lavapipe: جهاز وسلسلة تبديل يمسحان وينسخان ويعرضان داخل نافذة على سطح المكتب، ويستطيع جهاز أن يمنح نسيجًا لجهاز آخر كما يرسم Office ألواحه. يليه الرسم بالمظلّلات، ثم Direct3D 9 و10 و12.",
   "Drawing and presenting on a real or virtual graphics card instead of the processor.":
     "الرسم والعرض على بطاقة رسوميات حقيقية أو افتراضية بدلًا من المعالج.",
   "The Linux personality":
@@ -338,8 +340,8 @@ export const ar: Record<string, string> = {
     "عملياتهما تُحمَّل وتعمل",
   "Word and Excel windows":
     "نوافذ Word وExcel",
-  "Word puts its window up, then stops for want of a rendering device":
-    "يعرض Word نافذته، ثم يتوقف لغياب جهاز للتصيير",
+  "Word's frame and its dialog are on screen; the dialog's own picture is still not carried onto it":
+    "إطار Word ومربع حواره ظاهران على الشاشة؛ أمّا صورة مربع الحوار نفسها فلم تُنقل إليه بعد",
   "Shapes and images":
     "الأشكال والصور",
   "Direct2D and WIC in software":
@@ -350,8 +352,8 @@ export const ar: Record<string, string> = {
     "عبر DirectWrite",
   "Direct3D 11 in software":
     "Direct3D 11 برمجيًا",
-  "DXVK over Mesa's lavapipe presents to a window; shaders next":
-    "DXVK فوق lavapipe من Mesa يعرض داخل نافذة؛ المظلّلات تاليًا",
+  "DXVK over Mesa's lavapipe presents and shares textures; shaders next":
+    "DXVK فوق lavapipe من Mesa يعرض ويشارك الأنسجة؛ المظلّلات تاليًا",
   "The new Outlook":
     "Outlook الجديد",
   "WebView2 and MSIX packages":
@@ -876,6 +878,10 @@ export const ar: Record<string, string> = {
     "حدود boot-test على زمن تشغيل الآلة الافتراضية",
   "Ledger, event stream, backtraces, benchmarks":
     "السجل وتدفق الأحداث وتتبّع المكدس وقياسات الأداء",
+  "Window pictures without a screen":
+    "صور النوافذ دون شاشة",
+  "A hung run's own logs":
+    "سجلات التشغيل المعلّق نفسه",
   "gala-um":
     "gala-um",
   "gala-um: more than one NT process":

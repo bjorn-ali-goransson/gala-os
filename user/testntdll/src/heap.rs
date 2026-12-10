@@ -7,9 +7,13 @@
 //! regions; larger requests get their own allocation. Every block starts
 //! with a 16-byte header, so the caller's memory is 16-byte aligned:
 //! (class or LARGE, the size asked for), which RtlSizeHeap reports. Large
-//! blocks have 16 more bytes before that header linking them into the
-//! heap's list, so RtlDestroyHeap can release everything. A spinlock per
-//! heap serializes it (HEAP_NO_SERIALIZE is not needed for correctness).
+//! blocks have 32 more bytes before that header: the links into one of
+//! the heap's two lists of them (in use, and freed but kept) and what
+//! their allocation holds, so RtlDestroyHeap can release everything and
+//! a kept block can be given out again. Nothing but a large block of
+//! KEEP bytes or more is released before RtlDestroyHeap, which is what
+//! Windows leaves behind as well. A spinlock per heap serializes it
+//! (HEAP_NO_SERIALIZE is not needed for correctness).
 
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -25,13 +29,34 @@ const HEAP_ZERO_MEMORY: u32 = 0x8;
 const HEAP_REALLOC_IN_PLACE_ONLY: u32 = 0x10;
 
 const HEADER: usize = 16;
-/// Large blocks: the list links, then the usual header.
-const LARGE_HEADER: usize = 32;
+/// Large blocks: the list links and what the allocation holds, then the
+/// usual header, so that the caller's memory stays 16-byte aligned.
+/// +0 next, +8 prev, +16 the bytes after this header that the allocation
+/// holds, +24 spare, +32 LARGE, +40 the size asked for.
+const LARGE_HEADER: usize = 48;
 const MIN_SHIFT: u32 = 5;
 const MAX_SHIFT: u32 = 16;
 const CLASSES: usize = (MAX_SHIFT - MIN_SHIFT + 1) as usize;
 const REGION: usize = 1 << 20;
 const LARGE: u64 = u64::MAX;
+/// A block smaller than this Windows carves out of memory it does not
+/// give back, so a program that writes into a block it has freed finds
+/// the memory still there; from this size up a block has an allocation
+/// of its own, which HeapFree releases. Measured on Windows 11 24H2: a
+/// freed block's pages are still committed up to 0xfe000 and free from
+/// 0xff000, in the process heap and in a heap of the program's own
+/// making alike (heap_test). Every large block here has an allocation of
+/// its own, so to leave the same thing behind the heap keeps a freed one
+/// below this size for the next caller instead of releasing pages a
+/// program may still be writing into: WINWORD's DXVK writes into a block
+/// of a few hundred KiB after freeing it (ROADMAP OF).
+///
+/// A kept block can only be given out again to a large request that
+/// fits, where Windows would coalesce its segment for anything, so a
+/// program whose large requests keep growing holds on to more than
+/// Windows would (ARCHITECTURE "ntdll: heaps and the run-time
+/// library").
+const KEEP: usize = 0xff_000;
 const MAGIC: u64 = u64::from_le_bytes(*b"galaheap");
 
 #[repr(C)]
@@ -43,11 +68,15 @@ struct Heap {
     end: usize,
     /// Regions, each starting with a pointer to the next.
     regions: *mut u8,
-    /// Large blocks (the start of their allocation): next, prev.
+    /// Large blocks in use (the start of their allocation): next, prev.
     large: *mut u8,
+    /// Large blocks freed but kept for the next caller: next, prev.
+    kept: *mut u8,
 }
 
-fn alloc_pages(size: usize) -> *mut u8 {
+/// Pages from the kernel, with what the allocation holds (the kernel
+/// rounds the length up to a page).
+fn alloc_pages_len(size: usize) -> (*mut u8, usize) {
     let (mut base, mut len) = (0usize, size);
     let status = NtAllocateVirtualMemory(
         CURRENT_PROCESS,
@@ -57,12 +86,79 @@ fn alloc_pages(size: usize) -> *mut u8 {
         MEM_COMMIT_RESERVE,
         PAGE_READWRITE,
     );
-    if status == 0 { base as *mut u8 } else { null_mut() }
+    if status == 0 { (base as *mut u8, len) } else { (null_mut(), 0) }
+}
+
+fn alloc_pages(size: usize) -> *mut u8 {
+    alloc_pages_len(size).0
 }
 
 fn free_pages(p: *mut u8) {
     let (mut base, mut len) = (p as usize, 0usize);
     NtFreeVirtualMemory(CURRENT_PROCESS, &mut base, &mut len, MEM_RELEASE);
+}
+
+/// Puts a large block at the head of one of the heap's lists.
+///
+/// # Safety
+/// `start` is the start of a large block's allocation, on no list, and
+/// `list` is the head of one of its heap's lists, under that heap's lock.
+unsafe fn link(list: &mut *mut u8, start: *mut u8) {
+    // SAFETY: the caller's block and list.
+    unsafe {
+        *start.cast::<*mut u8>() = *list;
+        *start.add(8).cast::<*mut u8>() = null_mut();
+        if !(*list).is_null() {
+            *(*list).add(8).cast::<*mut u8>() = start;
+        }
+    }
+    *list = start;
+}
+
+/// Takes a large block out of the list it is on.
+///
+/// # Safety
+/// `start` is on the list `list` heads, under its heap's lock.
+unsafe fn unlink(list: &mut *mut u8, start: *mut u8) {
+    // SAFETY: the caller's block and list.
+    unsafe {
+        let next = *start.cast::<*mut u8>();
+        let prev = *start.add(8).cast::<*mut u8>();
+        if prev.is_null() {
+            *list = next;
+        } else {
+            *prev.cast::<*mut u8>() = next;
+        }
+        if !next.is_null() {
+            *next.add(8).cast::<*mut u8>() = prev;
+        }
+    }
+}
+
+/// The smallest block the heap kept that holds `size` bytes, taken off
+/// the kept list: the start of its allocation and what it holds. The
+/// smallest, so that a request that needs a big one still finds it.
+fn unlink_kept(heap: &mut Heap, size: usize) -> Option<(*mut u8, usize)> {
+    if size >= KEEP {
+        return None;
+    }
+    let (mut best, mut fits) = (null_mut::<u8>(), usize::MAX);
+    let mut block = heap.kept;
+    // SAFETY: the kept list's links, and the capacity each block records.
+    unsafe {
+        while !block.is_null() {
+            let capacity = *block.add(16).cast::<u64>() as usize;
+            if capacity >= size && capacity < fits {
+                (best, fits) = (block, capacity);
+            }
+            block = *block.cast::<*mut u8>();
+        }
+        if best.is_null() {
+            return None;
+        }
+        unlink(&mut heap.kept, best);
+    }
+    Some((best, fits))
 }
 
 /// The heap behind a handle, if it is one of ours.
@@ -147,6 +243,7 @@ pub extern "system" fn RtlCreateHeap(
         end: 0,
         regions: null_mut(),
         large: null_mut(),
+        kept: null_mut(),
     };
     // SAFETY: a fresh page, large enough.
     unsafe { page.cast::<Heap>().write(heap) };
@@ -161,7 +258,7 @@ pub extern "system" fn RtlDestroyHeap(h: *mut u8) -> *mut u8 {
     if h == process_heap() {
         return h;
     }
-    let (mut region, mut large) = (heap.regions, heap.large);
+    let (mut region, large, kept) = (heap.regions, heap.large, heap.kept);
     heap.magic = 0;
     // SAFETY: the heap's own lists of its allocations.
     unsafe {
@@ -170,10 +267,13 @@ pub extern "system" fn RtlDestroyHeap(h: *mut u8) -> *mut u8 {
             free_pages(region);
             region = next;
         }
-        while !large.is_null() {
-            let next = *large.cast::<*mut u8>();
-            free_pages(large);
-            large = next;
+        for list in [large, kept] {
+            let mut block = list;
+            while !block.is_null() {
+                let next = *block.cast::<*mut u8>();
+                free_pages(block);
+                block = next;
+            }
         }
     }
     free_pages(h);
@@ -200,25 +300,33 @@ pub extern "system" fn RtlAllocateHeap(h: *mut u8, flags: u32, size: usize) -> *
         }
         None => {
             let Some(total) = size.checked_add(LARGE_HEADER) else { return null_mut() };
-            let start = alloc_pages(total);
-            if start.is_null() {
-                return start;
-            }
-            // SAFETY: a fresh allocation of `total` bytes; the list is the
-            // heap's, under its lock.
-            unsafe {
-                with_lock(heap, |heap| {
-                    *start.cast::<*mut u8>() = heap.large;
-                    *start.add(8).cast::<*mut u8>() = null_mut();
-                    if !heap.large.is_null() {
-                        *heap.large.add(8).cast::<*mut u8>() = start;
+            // A block the heap kept when it was freed, if one of them
+            // holds the request; else an allocation of its own.
+            let kept = with_lock(heap, |heap| unlink_kept(heap, size));
+            let (start, capacity, fresh) = match kept {
+                Some((start, capacity)) => (start, capacity, false),
+                None => {
+                    let (start, len) = alloc_pages_len(total);
+                    if start.is_null() {
+                        return start;
                     }
-                    heap.large = start;
-                });
-                *start.add(16).cast::<u64>() = LARGE;
-                *start.add(24).cast::<u64>() = size as u64;
-                // Fresh pages are zero already.
-                return start.add(LARGE_HEADER);
+                    (start, len - LARGE_HEADER, true)
+                }
+            };
+            // SAFETY: an allocation holding `capacity` bytes after its
+            // header; the list is the heap's, under its lock.
+            unsafe {
+                with_lock(heap, |heap| link(&mut heap.large, start));
+                *start.add(16).cast::<u64>() = capacity as u64;
+                *start.add(32).cast::<u64>() = LARGE;
+                *start.add(40).cast::<u64>() = size as u64;
+                let p = start.add(LARGE_HEADER);
+                // Fresh pages are zero already; a kept block holds what
+                // its last caller left in it.
+                if !fresh && flags & HEAP_ZERO_MEMORY != 0 {
+                    core::ptr::write_bytes(p, 0, size);
+                }
+                return p;
             }
         }
     };
@@ -242,24 +350,24 @@ pub extern "system" fn RtlFreeHeap(h: *mut u8, _flags: u32, p: *mut u8) -> u8 {
         return 1;
     }
     let Some(heap) = heap(h) else { return 0 };
-    let (tag, _) = header(p);
+    let (tag, size) = header(p);
     if tag == LARGE {
-        // SAFETY: a large block: its links precede the header.
+        // SAFETY: a large block: its links precede the header, and the
+        // lists are the heap's, under its lock.
         unsafe {
             let start = p.sub(LARGE_HEADER);
             with_lock(heap, |heap| {
-                let next = *start.cast::<*mut u8>();
-                let prev = *start.add(8).cast::<*mut u8>();
-                if prev.is_null() {
-                    heap.large = next;
-                } else {
-                    *prev.cast::<*mut u8>() = next;
-                }
-                if !next.is_null() {
-                    *next.add(8).cast::<*mut u8>() = prev;
+                unlink(&mut heap.large, start);
+                // Windows leaves a block of this size behind, so the
+                // heap keeps it for the next caller rather than release
+                // pages a program may still be writing into (KEEP).
+                if size < KEEP {
+                    link(&mut heap.kept, start);
                 }
             });
-            free_pages(start);
+            if size >= KEEP {
+                free_pages(start);
+            }
         }
         return 1;
     }
@@ -301,8 +409,9 @@ pub extern "system" fn RtlReAllocateHeap(
     }
     let (tag, old) = header(p);
     let capacity = if tag == LARGE {
-        // Large blocks: their pages, rounded up.
-        (old + LARGE_HEADER).next_multiple_of(4096) - LARGE_HEADER
+        // SAFETY: a large block records what its allocation holds, which
+        // is more than the size asked for when it is one the heap kept.
+        unsafe { *p.sub(LARGE_HEADER).add(16).cast::<u64>() as usize }
     } else {
         class_size(tag as usize) - HEADER
     };

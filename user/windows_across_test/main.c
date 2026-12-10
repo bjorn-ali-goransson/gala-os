@@ -12,7 +12,14 @@
  * CreateProcess), GetWindowTextW/GetWindowTextLengthW, GetClassNameW,
  * GetWindowRect, EnumWindows (it is among the top-level windows),
  * EnumChildWindows (two children), FindWindowExW for the button,
- * GetDlgCtrlID, GetDlgItem, GetParent, GetWindow(GW_CHILD). The child's
+ * GetDlgCtrlID, GetDlgItem, GetParent, GetWindow(GW_CHILD). The style
+ * of another process's window reads there as it does for its owner
+ * (`foreign_style`): the state bits are in it (WS_VISIBLE), and so are
+ * the ones the system decides for itself (WS_CLIPSIBLINGS on the
+ * top-level window, WS_EX_WINDOWEDGE for the frame WS_OVERLAPPEDWINDOW
+ * asks for, neither of them asked for; not on the children, and
+ * WS_BORDER does not earn the edge), which the child's own
+ * GetWindowLong (WM_APP + 17 and WM_APP + 18) confirms. The child's
  * popup "across owned" (a STATIC with WS_POPUP | WS_CAPTION), created with
  * its button as hWndParent, is owned by the button's top-level window
  * (CreateWindowEx: an owned window's owner is the top-level window of
@@ -127,6 +134,10 @@ static LRESULT CALLBACK child_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     if (m == WM_APP + 13)
         return (LRESULT)InSendMessageEx(NULL);
+    if (m == WM_APP + 17)
+        return (LRESULT)(ULONG)GetWindowLongW(h, GWL_STYLE);
+    if (m == WM_APP + 18)
+        return (LRESULT)(ULONG)GetWindowLongW(h, GWL_EXSTYLE);
     if (m == WM_APP + 16) {
         HDC dc = GetDC(h);
         COLORREF c = GetPixel(dc, (int)w, (int)l);
@@ -309,6 +320,32 @@ static DWORD WINAPI sender(void *arg) {
     return 0;
 }
 
+/* The style of another process's window reads the same there as here:
+ * the four bits a window's state owns (WS_VISIBLE here) are in the style
+ * GetWindowLong answers, not beside it, so a program that reads them
+ * about someone else's window -- a shell, an installer waiting for a
+ * window to appear, Word reading its own windows across its processes --
+ * must be told the same thing the owner is. And the bits the system
+ * decides for itself are there too: WS_CLIPSIBLINGS on every non-child
+ * window, WS_EX_WINDOWEDGE on the ones whose frame earns it (the child
+ * creates its window WS_OVERLAPPEDWINDOW | WS_VISIBLE and asks for
+ * neither; its EDIT has WS_BORDER, which does not earn the edge).
+ */
+static void foreign_style(HWND top, HWND button, HWND edit) {
+    LONG style = GetWindowLongW(top, GWL_STYLE);
+    LONG ex = GetWindowLongW(top, GWL_EXSTYLE);
+    CHECK(style == (LONG)(WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPSIBLINGS));
+    CHECK(ex == (LONG)WS_EX_WINDOWEDGE);
+    /* and the owner's own answer, for the same window */
+    CHECK((DWORD)SendMessageW(top, WM_APP + 17, 0, 0) == (DWORD)style);
+    CHECK((DWORD)SendMessageW(top, WM_APP + 18, 0, 0) == (DWORD)ex);
+    /* the children are of the system classes, so only the parent asks */
+    CHECK((GetWindowLongW(button, GWL_STYLE) & (WS_CHILD | WS_VISIBLE))
+          == (LONG)(WS_CHILD | WS_VISIBLE));
+    CHECK((GetWindowLongW(button, GWL_STYLE) & WS_CLIPSIBLINGS) == 0);
+    CHECK(GetWindowLongW(edit, GWL_EXSTYLE) == 0);
+}
+
 static HWND seen_top;
 static int top_found, children_found;
 
@@ -391,6 +428,8 @@ int main(int argc, char **argv) {
     CHECK(GetWindowTextW(edit, text, 64) == 9);
     CHECK(wcscmp(text, L"some text") == 0);
     CHECK(GetWindow(top, GW_CHILD) == button || GetWindow(top, GW_CHILD) == edit);
+
+    foreign_style(top, button, edit);
 
     /* The owned popup: its owner is the button's top-level window. */
     HWND owned = FindWindowW(NULL, L"across owned");

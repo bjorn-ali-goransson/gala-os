@@ -321,6 +321,16 @@ const USER_DLLS: &[Dll] = &[
     Dll { package: "d3d11", file: "d3d11.dll", exported_as: "testd3d11.dll" },
     Dll { package: "d3d12", file: "d3d12.dll", exported_as: "testd3d12.dll" },
     Dll { package: "dcomp", file: "dcomp.dll", exported_as: "testdcomp.dll" },
+    // gala's Vulkan layer (G2): the win32 external memory extension
+    // over a software ICD that has not got it, which is what a shared
+    // Direct3D texture needs (ARCHITECTURE "Sharing a texture"). The
+    // loader loads it from its own implicit layer key, so it is a DLL
+    // of gala's own in System32, not a third party's beside a program.
+    Dll {
+        package: "vk_layer_gala",
+        file: "vk_layer_gala.dll",
+        exported_as: "testvk_layer_gala.dll",
+    },
     // The HLSL compiler's DLL: D3DCreateBlob; no compiler yet (G2).
     Dll {
         package: "d3dcompiler_47",
@@ -359,6 +369,10 @@ const USER_DLLS: &[Dll] = &[
     // Windows.UI.dll: the Windows Runtime class UISettings, the system's
     // colours and UI preferences (uisettings_test; ODT's setup.exe).
     Dll { package: "windows_ui", file: "windows.ui.dll", exported_as: "testwindows.ui.dll" },
+    // mlang.dll: Multi Language Support, the code-page and font-link
+    // tables (mlang_test; MSO asks for its class on the way to laying
+    // text out).
+    Dll { package: "mlang", file: "mlang.dll", exported_as: "testmlang.dll" },
     // windows.storage.dll: the Windows Runtime class
     // ProtectionPolicyManager, which Windows registers from this DLL and
     // Word's start-up asks for (combase_test).
@@ -635,6 +649,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("xstate_test", "ntdll.dll", "Windows/System32"),
     ("straddle_test", "ntdll.dll", "Windows/System32"),
     ("statedump_test", "ntdll.dll", "Windows/System32"),
+    ("winshot_test", "ntdll.dll", "Windows/System32"),
+    ("winshot_test", "kernel32.dll", "Windows/System32"),
+    ("winshot_test", "user32.dll", "Windows/System32"),
+    ("winshot_test", "gdi32.dll", "Windows/System32"),
+    ("layered_test", "ntdll.dll", "Windows/System32"),
+    ("layered_test", "kernel32.dll", "Windows/System32"),
+    ("layered_test", "user32.dll", "Windows/System32"),
+    ("layered_test", "gdi32.dll", "Windows/System32"),
     ("suspend_test", "ntdll.dll", "Windows/System32"),
     ("snapshot_machine", "ntdll.dll", "Windows/System32"),
     ("hotswap_machine", "ntdll.dll", "Windows/System32"),
@@ -1064,6 +1086,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("process_test", "kernel32.dll", "Windows/System32"),
     ("commit_test", "ntdll.dll", "Windows/System32"),
     ("commit_test", "kernel32.dll", "Windows/System32"),
+    ("heap_test", "ntdll.dll", "Windows/System32"),
+    ("heap_test", "kernel32.dll", "Windows/System32"),
     ("pagefile_test", "ntdll.dll", "Windows/System32"),
     ("pagefile_test", "kernel32.dll", "Windows/System32"),
     ("pagefile_fail", "ntdll.dll", "Windows/System32"),
@@ -1128,7 +1152,44 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("vk_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
     ("vk_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("vk_test", "user/mesa/lavapipe.regseed", "registry"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("vk_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("vk_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("vk_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("vk_test", "user/bin/vk_test.exe", "gala"),
+    // vk_share_test (GPU G2): the same stack as vk_test, plus gala's
+    // Vulkan layer, which gives the software driver the win32 external
+    // memory DXVK needs for a shared texture, and the kernel's
+    // shared-resource device (ARCHITECTURE "Sharing a texture").
+    ("vk_share_test", "ntdll.dll", "Windows/System32"),
+    ("vk_share_test", "kernel32.dll", "Windows/System32"),
+    ("vk_share_test", "msvcrt.dll", "Windows/System32"),
+    ("vk_share_test", "user32.dll", "Windows/System32"),
+    ("vk_share_test", "gdi32.dll", "Windows/System32"),
+    ("vk_share_test", "advapi32.dll", "Windows/System32"),
+    ("vk_share_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("vk_share_test", "cfgmgr32.dll", "Windows/System32"),
+    ("vk_share_test", "dxgi.dll", "Windows/System32"),
+    ("vk_share_test", "shell32.dll", "Windows/System32"),
+    ("vk_share_test", "shlwapi.dll", "Windows/System32"),
+    ("vk_share_test", "ole32.dll", "Windows/System32"),
+    (
+        "vk_share_test",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("vk_share_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
+    ("vk_share_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
+    ("vk_share_test", "user/mesa/lavapipe.regseed", "registry"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("vk_share_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("vk_share_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("vk_share_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("vk_share_test", "user/bin/vk_share_test.exe", "gala"),
     // d3d11_test (GPU G2): Direct3D 11 through DXVK (PREBUILT dxvk) over
     // the same Vulkan stack as vk_test. DXVK's d3d11.dll and dxgi.dll go
     // beside the program, where a game ships them, not into System32:
@@ -1159,9 +1220,89 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d3d11_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
     ("d3d11_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("d3d11_test", "user/mesa/lavapipe.regseed", "registry"),
-    ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.1.1/x64/d3d11.dll", "gala"),
-    ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.1.1/x64/dxgi.dll", "gala"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("d3d11_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("d3d11_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("d3d11_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
+    ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d3d11_test", "user/dxvk/dxvk.conf", "gala"),
     ("d3d11_test", "user/bin/d3d11_test.exe", "gala"),
+    // d3d11_keyedmutex_test (GPU G2): one keyed mutex seen from both
+    // sides of a shared texture, which is the synchronisation Word's
+    // compositor runs on every frame. The same stack as d3d11_test.
+    ("d3d11_keyedmutex_test", "ntdll.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "kernel32.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "msvcrt.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "ucrtbase.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "user32.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "gdi32.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "advapi32.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "version.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "setupapi.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "cfgmgr32.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "dxgi.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "shell32.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "shlwapi.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "ole32.dll", "Windows/System32"),
+    (
+        "d3d11_keyedmutex_test",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("d3d11_keyedmutex_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "user/mesa/lavapipe.regseed", "registry"),
+    ("d3d11_keyedmutex_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("d3d11_keyedmutex_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("d3d11_keyedmutex_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
+    ("d3d11_keyedmutex_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d3d11_keyedmutex_test", "user/dxvk/dxvk.conf", "gala"),
+    ("d3d11_keyedmutex_test", "user/bin/d3d11_keyedmutex_test.exe", "gala"),
+    // d3d11_inline_copy_test (GPU G2): a copy out of the bound render
+    // target while a render pass is open, including one whose render
+    // target is a keyed-mutex texture shared between two devices --
+    // which is the shape Word's drawing takes. Same stack as
+    // d3d11_test, and the same binary runs on a real Windows, which is
+    // where its expected results come from.
+    ("d3d11_inline_copy_test", "ntdll.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "kernel32.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "msvcrt.dll", "Windows/System32"),
+    // DXVK's CRT is the UCRT, through the api-ms-win-crt-* sets.
+    ("d3d11_inline_copy_test", "ucrtbase.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "user32.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "gdi32.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "advapi32.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "version.dll", "Windows/System32"),
+    // DXVK reads the adapter's devnode properties through setupapi.
+    ("d3d11_inline_copy_test", "setupapi.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "cfgmgr32.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "dxgi.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "shell32.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "shlwapi.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "ole32.dll", "Windows/System32"),
+    (
+        "d3d11_inline_copy_test",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("d3d11_inline_copy_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
+    ("d3d11_inline_copy_test", "user/mesa/lavapipe.regseed", "registry"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("d3d11_inline_copy_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("d3d11_inline_copy_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("d3d11_inline_copy_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("d3d11_inline_copy_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
+    ("d3d11_inline_copy_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d3d11_inline_copy_test", "user/bin/d3d11_inline_copy_test.exe", "gala"),
     // d2d1_device_test (GPU G2): Direct2D on the program's own Direct3D
     // 11 device, so it ships d3d11_test's stack (DXVK beside the program,
     // the Vulkan stack in System32) plus gala's d2d1.dll.
@@ -1189,8 +1330,15 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d2d1_device_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
     ("d2d1_device_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("d2d1_device_test", "user/mesa/lavapipe.regseed", "registry"),
-    ("d2d1_device_test", "target/prebuilt/dxvk/dxvk-3.1.1/x64/d3d11.dll", "gala"),
-    ("d2d1_device_test", "target/prebuilt/dxvk/dxvk-3.1.1/x64/dxgi.dll", "gala"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("d2d1_device_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("d2d1_device_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("d2d1_device_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("d2d1_device_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
+    ("d2d1_device_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d2d1_device_test", "user/dxvk/dxvk.conf", "gala"),
     ("d2d1_device_test", "user/bin/d2d1_device_test.exe", "gala"),
     // d3d10_1_test (GPU G2): Direct3D 10.1 over the program's own
     // Direct3D 11 and Direct2D 1.0 over that, the path Word takes when
@@ -1221,8 +1369,15 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d3d10_1_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
     ("d3d10_1_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("d3d10_1_test", "user/mesa/lavapipe.regseed", "registry"),
-    ("d3d10_1_test", "target/prebuilt/dxvk/dxvk-3.1.1/x64/d3d11.dll", "gala"),
-    ("d3d10_1_test", "target/prebuilt/dxvk/dxvk-3.1.1/x64/dxgi.dll", "gala"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("d3d10_1_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("d3d10_1_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("d3d10_1_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("d3d10_1_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
+    ("d3d10_1_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d3d10_1_test", "user/dxvk/dxvk.conf", "gala"),
     ("d3d10_1_test", "user/bin/d3d10_1_test.exe", "gala"),
     // trace_from_d3d10_test: d3d10_1_test's disk, with the trace armed.
     ("trace_from_d3d10_test", "ntdll.dll", "Windows/System32"),
@@ -1250,8 +1405,15 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("trace_from_d3d10_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
     ("trace_from_d3d10_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("trace_from_d3d10_test", "user/mesa/lavapipe.regseed", "registry"),
-    ("trace_from_d3d10_test", "target/prebuilt/dxvk/dxvk-3.1.1/x64/d3d11.dll", "gala"),
-    ("trace_from_d3d10_test", "target/prebuilt/dxvk/dxvk-3.1.1/x64/dxgi.dll", "gala"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("trace_from_d3d10_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("trace_from_d3d10_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("trace_from_d3d10_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("trace_from_d3d10_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
+    ("trace_from_d3d10_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("trace_from_d3d10_test", "user/dxvk/dxvk.conf", "gala"),
     ("trace_from_d3d10_test", "user/bin/d3d10_1_test.exe", "gala"),
     // trace_from_across_test: the same disk, with the trace armed in
     // the other DLL of the two the program calls into.
@@ -1280,16 +1442,28 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("trace_from_across_test", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
     ("trace_from_across_test", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("trace_from_across_test", "user/mesa/lavapipe.regseed", "registry"),
-    ("trace_from_across_test", "target/prebuilt/dxvk/dxvk-3.1.1/x64/d3d11.dll", "gala"),
-    ("trace_from_across_test", "target/prebuilt/dxvk/dxvk-3.1.1/x64/dxgi.dll", "gala"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("trace_from_across_test", "vk_layer_gala.dll", "Windows/System32"),
+    ("trace_from_across_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("trace_from_across_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("trace_from_across_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
+    ("trace_from_across_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("trace_from_across_test", "user/dxvk/dxvk.conf", "gala"),
     ("trace_from_across_test", "user/bin/d3d10_1_test.exe", "gala"),
     ("dwrite_test", "ntdll.dll", "Windows/System32"),
     ("dwrite_test", "kernel32.dll", "Windows/System32"),
     ("dwrite_test", "dwrite.dll", "Windows/System32"),
+    ("dwrite_test", "gdi32.dll", "Windows/System32"),
     ("dwrite_test", "fonts/selawik/selawk.ttf", "Windows/Fonts"),
     ("dwrite_test", "fonts/selawik/selawksl.ttf", "Windows/Fonts"),
     ("dwrite_test", "fonts/selawik/selawksb.ttf", "Windows/Fonts"),
     ("dwrite_test", "fonts/selawik/selawkb.ttf", "Windows/Fonts"),
+    ("d2d1_test", "fonts/selawik/selawk.ttf", "Windows/Fonts"),
+    ("d2d1_test", "fonts/selawik/selawksl.ttf", "Windows/Fonts"),
+    ("d2d1_test", "fonts/selawik/selawksb.ttf", "Windows/Fonts"),
+    ("d2d1_test", "fonts/selawik/selawkb.ttf", "Windows/Fonts"),
     ("chromium", "fonts/selawik/selawk.ttf", "Windows/Fonts"),
     ("chromium", "fonts/selawik/selawksl.ttf", "Windows/Fonts"),
     ("chromium", "fonts/selawik/selawksb.ttf", "Windows/Fonts"),
@@ -1699,6 +1873,25 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("ole32_test", "user32.dll", "Windows/System32"),
     ("ole32_test", "gdi32.dll", "Windows/System32"),
     ("ole32_test", "user/bin/ole32_test.exe", "gala"),
+    ("mlang_test", "ntdll.dll", "Windows/System32"),
+    ("mlang_test", "kernel32.dll", "Windows/System32"),
+    ("mlang_test", "msvcrt.dll", "Windows/System32"),
+    ("mlang_test", "ole32.dll", "Windows/System32"),
+    ("mlang_test", "advapi32.dll", "Windows/System32"),
+    ("mlang_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("mlang_test", "user32.dll", "Windows/System32"),
+    ("mlang_test", "gdi32.dll", "Windows/System32"),
+    // mlang.dll is loaded by the class CoCreateInstance asks for, not
+    // imported: it is here because the registry points at it.
+    ("mlang_test", "mlang.dll", "Windows/System32"),
+    ("mlang_test", "user/bin/mlang_test.exe", "gala"),
+    ("stg_test", "ntdll.dll", "Windows/System32"),
+    ("stg_test", "kernel32.dll", "Windows/System32"),
+    ("stg_test", "msvcrt.dll", "Windows/System32"),
+    ("stg_test", "ole32.dll", "Windows/System32"),
+    ("stg_test", "advapi32.dll", "Windows/System32"),
+    ("stg_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("stg_test", "user/bin/stg_test.exe", "gala"),
     ("moniker_test", "ntdll.dll", "Windows/System32"),
     ("moniker_test", "kernel32.dll", "Windows/System32"),
     ("moniker_test", "msvcrt.dll", "Windows/System32"),
@@ -3076,14 +3269,19 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // and Mesa's lavapipe in System32, lavapipe registered.
     (
         "office_word",
-        "target/prebuilt/dxvk/dxvk-3.1.1/x64/d3d11.dll",
+        "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll",
         "Program Files/Microsoft Office/root/Office16",
     ),
     (
         "office_word",
-        "target/prebuilt/dxvk/dxvk-3.1.1/x64/dxgi.dll",
+        "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll",
         "Program Files/Microsoft Office/root/Office16",
     ),
+    // DXVK reads dxvk.conf from the working directory, which is the
+    // launching program's rather than Word's own, so it goes both
+    // beside the DLLs it configures and where the scenario runs from.
+    ("office_word", "user/dxvk/dxvk.conf", "Program Files/Microsoft Office/root/Office16"),
+    ("office_word", "user/dxvk/dxvk.conf", "gala"),
     (
         "office_word",
         "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
@@ -3092,6 +3290,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("office_word", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
     ("office_word", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("office_word", "user/mesa/lavapipe.regseed", "registry"),
+    // gala's Vulkan layer, registered under the loader's own
+    // implicit layer key (user/vk_layer_gala): the win32 external
+    // memory extension lavapipe has not got.
+    ("office_word", "vk_layer_gala.dll", "Windows/System32"),
+    ("office_word", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("office_word", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("office_word", "user/office_install/uls_logging.regseed", "registry"),
     // office_install_gui: office_install's files (MODULE_SETS) and the
     // configuration that shows ODT's and Click-to-Run's windows.
@@ -3314,6 +3518,15 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d3dkmt_test", "ntdll.dll", "Windows/System32"),
     ("d3dkmt_test", "kernel32.dll", "Windows/System32"),
     ("d3dkmt_test", "gdi32.dll", "Windows/System32"),
+    // The keyed mutex a Direct3D runtime hands a texture over with
+    // (user/keyedmutex_test).
+    ("keyedmutex_test", "ntdll.dll", "Windows/System32"),
+    ("keyedmutex_test", "kernel32.dll", "Windows/System32"),
+    ("keyedmutex_test", "gdi32.dll", "Windows/System32"),
+    // The process's local atom table and how much of it there is
+    // (user/atom_test).
+    ("atom_test", "ntdll.dll", "Windows/System32"),
+    ("atom_test", "kernel32.dll", "Windows/System32"),
     // The system metrics (user/metrics_test).
     ("metrics_test", "ntdll.dll", "Windows/System32"),
     ("metrics_test", "kernel32.dll", "Windows/System32"),
@@ -3478,7 +3691,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("msxml_test", "ole32.dll", "Windows/System32"),
     ("msxml_test", "oleaut32.dll", "Windows/System32"),
     ("msxml_test", "msxml6.dll", "Windows/System32"),
-    // XmlLite's reader (user/xmllite_test).
+    // XmlLite's reader, writer and writer outputs
+    // (user/xmllite_test).
     ("xmllite_test", "ntdll.dll", "Windows/System32"),
     ("xmllite_test", "kernel32.dll", "Windows/System32"),
     ("xmllite_test", "xmllite.dll", "Windows/System32"),
@@ -3658,6 +3872,8 @@ const USER_PROGRAMS: &[&str] = &[
     "xstate_test",
     "straddle_test",
     "statedump_test",
+    "winshot_test",
+    "layered_test",
     "snapshot_test",
     "hotswap_test",
     "clockcal_test",
@@ -3755,6 +3971,7 @@ const USER_PROGRAMS: &[&str] = &[
     "udp_test",
     "process_test",
     "commit_test",
+    "heap_test",
     "pagefile_test",
     "quota_test",
     "kernel32_file_test",
@@ -3782,6 +3999,8 @@ const USER_PROGRAMS: &[&str] = &[
     "uisettings_test",
     "display_test",
     "d3dkmt_test",
+    "keyedmutex_test",
+    "atom_test",
     "metrics_test",
     "wndclass_test",
     "spi_test",
@@ -4845,15 +5064,7 @@ fn build_next_kernel_unlocked(release: bool, target: &str) -> Result<PathBuf> {
     let mut cmd = cargo();
     cmd.args(["build", "--package", "kernel", "--bin", "kernel", "--target", target])
         .args(["--features", "handover_next", "--target-dir"])
-        .arg(next_target_dir())
-        // Without the incremental cache: the kernel is built in 1024
-        // codegen units (the root Cargo.toml says why), and an
-        // incremental rebuild of it has produced an rlib whose LLVM
-        // anonymous constants no unit defines -- the link then fails with
-        // `undefined hidden symbol: anon.<hash>.<n>.llvm.<id>` while the
-        // same sources build clean. This kernel is built once per profile
-        // and process, so the cache saves little here.
-        .env("CARGO_INCREMENTAL", "0");
+        .arg(next_target_dir());
     trust::kernel_env(&mut cmd)?;
     if release {
         cmd.arg("--release");
@@ -6389,6 +6600,26 @@ const EVENT_EXPECT: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        // A keyed mutex's whole life (see EVENT_EXPECT): the first
+        // create's two handles, which say how the tags work -- a
+        // process handle 0x40000001, a shared handle 0x80000002, so
+        // neither can be offered where the other belongs -- and then
+        // the handover the object exists for: a thread waiting at a
+        // key, and the wake that carries the releaser's fence to it.
+        // A mutex whose holding handle was destroyed is abandoned,
+        // which is the one end a program cannot undo, so the stream
+        // says so too.
+        "keyedmutex_test",
+        &[
+            r#""ev":"keyed mutex","what":"created","pid":4,"handle":1073741825,"#,
+            r#","shared":2147483650}"#,
+            r#""ev":"keyed mutex","what":"waiting","pid":4,"#,
+            r#""ev":"keyed mutex","what":"woke","pid":4,"#,
+            r#""key":7,"fence":22,"#,
+            r#""ev":"keyed mutex","what":"abandoned","pid":4,"#,
+        ],
+    ),
+    (
         "events",
         &[
             r#""ev":"process start","pid":4,"session":1,"name":"import_test.exe","personality":"nt""#,
@@ -6851,6 +7082,7 @@ const ARM64_TWINS: &[&str] = &[
     "prng_test",
     "replay_test",
     "commit_test",
+    "heap_test",
     "process_test",
     "udp_test",
     "udp_echo",
@@ -8289,16 +8521,43 @@ const BASE_SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         // A boot test that times out explains itself: statedump_test hangs
-        // on purpose (one thread waits for ever, one spins in user code);
-        // at the timeout xtask injects an NMI and the kernel's state dump
-        // must show every CPU, the flight recorder, both threads and the
-        // statistics (kernel/src/statedump.rs). In gala-um the same dump
-        // comes on SIGQUIT (um-test checks the lines both have).
+        // on purpose (one thread waits for ever, one spins in user code,
+        // one has taken faults its handler continued past, one has raised
+        // exceptions of its own that it continued past); at the
+        // timeout xtask injects an NMI and the kernel's state dump must
+        // show every CPU, the flight recorder, every thread and the
+        // statistics (kernel/src/statedump.rs), and print the files
+        // `dump=` names, the note the program leaves among them, and
+        // what the run armed and what it saw. gala-um does not run
+        // this scenario: it applies no `dump=` (UM_FLAGS), and the
+        // dump SIGQUIT prints there is held to by no scenario.
         name: "statedump_test",
-        cmdline: "qemu_exit run=statedump_test.exe",
+        cmdline: "qemu_exit run=statedump_test.exe dump=C:/Users/Public/statedump_test.note \
+                  stack_at=NtWriteFile:1 stack_match=nothing_writes_this",
         exit_status: XTASK_DUMPS,
         expect: &[
             "statedump_test: waiting",
+            // The files `dump=` names, printed by the state dump. A run
+            // cut short never reaches the end-of-run step that prints
+            // them, and a program's own log is what explains a program
+            // the kernel cannot see the inside of -- Word's trace of its
+            // own start-up is the case this is for.
+            "dump: begin C:/Users/Public/statedump_test.note (",
+            ", the last 4096 of them NUL padding and not printed)",
+            "dump: statedump_test: the note a timed-out run must still print",
+            "dump: statedump_test: and its second line",
+            "dump: end C:/Users/Public/statedump_test.note",
+            // What the run armed and what it saw, printed by the state
+            // dump for the same reason as the files above
+            // (nt::log_armed_stats). The capture here is armed on a
+            // call the program makes many times and filtered on text no
+            // write of it holds, so it takes nothing -- which is the
+            // case the line exists for: an arming that matched nothing
+            // and one on a service never reached read alike without it,
+            // and a run cut short never reaches the end-of-run step
+            // that used to be the only place it was printed.
+            "stack: NtWriteFile: 0 captures of the 1 asked for, ",
+            " calls passed over by stack_match=nothing_writes_this",
             "statedump: begin (NMI",
             "statedump: cpu 0 ",
             "statedump: cpu 1 ",
@@ -8330,13 +8589,138 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "statedump: every CPU took timer interrupts since the NMI part",
             "NtWaitForSingleObject from rip",
             "Event signal 0",
+            // The sixth thread: a wait on several objects, whose handles
+            // are in an array the call points at and not in its first
+            // argument, so every one of them is named here (the
+            // semaphore it made, signalled, and the event nobody sets).
+            "NtWaitForMultipleObjects from rip",
+            "waiting for all 2 objects",
+            "Semaphore signal 1",
+            // What a wait means to do: the main thread waits for ever,
+            // the seventh thread until its deadline, and the two are
+            // told apart by the timeout the call points at and nothing
+            // else.
+            "its wait has no deadline",
+            "its wait gives up after 1000000 ms",
+            // The call path above the system call stub: the words on a
+            // parked thread's stack that point into one of its images,
+            // which is the dump's answer to "who called this" (the line
+            // above it names the one function that made the call).
+            "words above its stack pointer are in an image",
             "in user mode at rip",
             // The keyed-event waiter: its caller and its key.
             "NtWaitForKeyedEvent from rip",
             "(statedump_test.exe+0x",
             "(value there 0x6a1a); queued for it: (waiters, releasers, all entries) Some((1, 0, 1))",
+            // The fourth thread's faults. An exception a handler takes
+            // ends nothing and leaves no crash report, so the dump's
+            // account of them and ntdll's report of the first of each
+            // (code, place) pair are all there is of them.
+            "4 exceptions handed to it, the last 0xc0000005 (access violation: writing address 0x",
+            "3 of them in a row the same exception there",
+            "handled exception: statedump_test.exe raised 0xc0000005 (access violation) at 0x",
+            // The fifth thread's raises. Nothing faulted for them and no
+            // report is written from them, so NtContinue's account is
+            // the only trace of the loop they went round -- the loop
+            // WINWORD's main thread sits in.
+            "17 contexts resumed (NtContinue), the last 17 of them to 0x",
+            // And ntdll's reports of the same loop: the first of the pair
+            // and then each tenfold of its count, so that a loop of
+            // millions costs a handful of lines.
+            "handled exception: statedump_test.exe raised 0xe0a1a000 (exception) at 0x",
+            "handled exception: statedump_test.exe has raised 0xe0a1a000 at 0x",
             "statedump: end",
             "the guest's state dump (NMI) took",
+        ],
+    },
+    Scenario {
+        // What a window looked like, with nothing showing it: winshot_test
+        // paints a known pattern in a 64x32 window and hangs, and at the
+        // timeout the state dump must copy that window's pixels where the
+        // host can read them (nt/winshot.rs) and say where, after which
+        // xtask reads them out with the monitor's `memsave` and writes a
+        // PNG beside the log. No presenter, no screen check and no shell
+        // take part -- which is why it also runs in gala-um, the case a
+        // server boot from a USB has.
+        name: "winshot_test",
+        cmdline: "qemu_exit run=winshot_test.exe",
+        exit_status: XTASK_DUMPS,
+        expect: &[
+            "winshot_test: painted 64x32",
+            "winshot_test: waiting",
+            "statedump: begin (NMI",
+            // Its main thread is in GetMessageW, which is a wait on two
+            // unnamed auto-reset events nobody has set: the process's
+            // queue wake and the thread's own. That is the shape Word's
+            // main thread is parked in, so the dump has to say which of
+            // the two kinds of wait it is -- by naming the queue wake
+            // (the kernel knows it: GalaWindowListen registered it) and
+            // by the call path above kernel32, which no handle can give.
+            "waiting for any of 2 objects",
+            "its process's queue wake",
+            "its wait has no deadline",
+            "(user32.dll+0x",
+            // Both windows are in the registry and one of them is
+            // top-level: the child is never shown, so a list made from
+            // the screen would not have it.
+            "2 windows (1 top-level)",
+            // What each hangs from: the parent's line (no parent, no
+            // owner, no menu) and the child's text and control id, which
+            // a list of the top-level windows alone never showed.
+            "parent 0x0 owner 0x0 id 0x0",
+            "text winshot child",
+            "id 0x2b",
+            // The kernel's half. Not how many pictures: on a boot with a
+            // shell its windows have theirs too.
+            "pixels: 64x32 at 0x",
+            "statedump: end",
+            // xtask's half, and what is in the picture: the corner block
+            // in the top left says the rows and the bytes came out the
+            // way round the program painted them, and five colours say
+            // the window drew at all (one that never did is one colour).
+            "xtask: the state dump's",
+            "(top left 0x101010, 5 colours)",
+        ],
+    },
+    Scenario {
+        // A window whose picture its own thread never painted:
+        // layered_test checks what UpdateLayeredWindow answers for every
+        // argument shape real Windows was measured on, that it places and
+        // sizes the window with no message of any kind, that showing a
+        // WS_EX_LAYERED window sends no WM_PAINT and no WM_ERASEBKGND --
+        // so nothing of gala's may erase the picture the program gave --
+        // and then leaves a known pattern on the screen and hangs. The
+        // state dump reads the picture out, as winshot_test's does, so
+        // the pixels are checked with no screen in the scenario at all.
+        // This is the shape Word's dialog has: a Direct2D frame drawn
+        // into a texture, carried to a window by this one call, and a
+        // thread idle in GetMessageW afterwards.
+        name: "layered_test",
+        cmdline: "qemu_exit run=layered_test.exe",
+        exit_status: XTASK_DUMPS,
+        expect: &[
+            "layered_test: shown 64x32",
+            "layered_test: waiting",
+            "statedump: begin (NMI",
+            // Four top-level windows: the layered one carrying the
+            // picture, the one that was never layered until the end, the
+            // one SetLayeredWindowAttributes claimed, and the one that
+            // is layered and was given neither (which nothing paints).
+            "4 windows (4 top-level)",
+            // Only one of them is 64x32, so the picture below is that
+            // window's and no other's.
+            "pixels: 64x32 at 0x",
+            "statedump: end",
+            // The bit that kept gala's hands off the picture, as the
+            // dump prints it: three of the four windows are layered
+            // (`window::system_paints`).
+            "ex-style 0x80000",
+            // The corner block says the rows and the bytes came out the
+            // way round the program wrote them into its DIB, and five
+            // colours say the bitmap reached the window at all (a window
+            // whose picture never arrived is one colour).
+            "xtask: the state dump's",
+            "(top left 0x112233, 5 colours)",
         ],
     },
     Scenario {
@@ -9294,6 +9678,70 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // GPU G2: sharing a Vulkan allocation between two devices of one
+        // process by a win32 KMT handle, and DXVK's metadata channel
+        // beside it. This is the sequence DXVK performs for a D3D11
+        // shared texture, which is how Office's compositor gets the
+        // frames Word draws, and the descriptor write that turns one of
+        // those textures into something a draw can read. The expected
+        // answers were measured on a current Windows GPU driver
+        // (user/vk_share_test/main.c).
+        name: "vk_share_test",
+        cmdline: "qemu_exit run=vk_share_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "KMT result 0 features 0x6 compatible 0x4",
+            "vk_share_test: kmt handle given",
+            "vk_share_test: kmt handle shape global",
+            // VK_EXT_descriptor_heap is the descriptor path DXVK 3.2
+            // takes over a software driver, so the shared image a
+            // compositor samples is described through it and never
+            // gets a VkImageView of its own.
+            "vk_share_test: VK_EXT_descriptor_heap offered",
+            "vk_share_test: sampled descriptor of a shared image -> 0",
+            // And a storage descriptor of a shared image the usage of
+            // which asked for one: lavapipe builds the descriptor for
+            // an imported image as readily as for its own.
+            "vk_share_test: storage descriptor of a shared image -> 0",
+            // The layer's check of the descriptor invariant, in its legal
+            // direction: a sampled descriptor of an image created
+            // COLOR_ATTACHMENT|SAMPLED (0x14, type 2) and a storage one of
+            // an image created COLOR_ATTACHMENT|SAMPLED|STORAGE (0x1c,
+            // type 3). A row only carries these details when the usage the
+            // image was created with held every bit its descriptor needed,
+            // so their presence is the check passing, not merely running.
+            "\"service\":\"vk_layer_gala.dll!descriptor of an image\",\"what\":\"reached\",\"detail\":8589934612",
+            "\"service\":\"vk_layer_gala.dll!descriptor of an image\",\"what\":\"reached\",\"detail\":12884901916",
+            // The specification's own exception, which the check must
+            // not call a mistake: a sampled descriptor of an image
+            // created TRANSFER_SRC|COLOR_ATTACHMENT (0x11) with
+            // VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, which says it may be
+            // viewed that way. The write is legal and succeeds; the row
+            // carries the extended-usage bit (1 << 48) above the bit
+            // the type needed (4 << 40) and its type (2 << 32), which
+            // is how the ledger tells a driver's limit from a
+            // program's error.
+            "vk_share_test: extended-usage sampled descriptor of a shared image -> 0",
+            "\"service\":\"vk_layer_gala.dll!descriptor of an image the driver must widen\",\"what\":\"unsupported\",\"detail\":285881613156369",
+            // And which image of that shape the descriptor named, which
+            // is what counting the twins cannot say. The case keeps a
+            // widened image of the shape alive across the write, so
+            // there are two: the shared image the descriptor named,
+            // seventh created (7 << 40) with the KMT handle type
+            // (4 << 32) and usage TRANSFER_SRC|COLOR_ATTACHMENT (0x11),
+            // and a local twin, eighth created (8 << 40) with no handle
+            // type and the sampled usage added (0x15). The aggregate
+            // row counts the one twin (1 << 32) and ORs its usage. The
+            // creation numbers are the test's own count of the images
+            // it makes, so adding one to the test moves them.
+            "\"service\":\"vk_layer_gala.dll!the image a descriptor named, of that shape\",\"what\":\"reached\",\"detail\":7713761263633",
+            "\"service\":\"vk_layer_gala.dll!another live image of that shape\",\"what\":\"reached\",\"detail\":4294967317",
+            "\"service\":\"vk_layer_gala.dll!a live image of that shape\",\"what\":\"reached\",\"detail\":8796093022229",
+            "vk_share_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // GPU G2: Direct3D 11 through DXVK over the Vulkan stack vk_test
         // uses (Mesa's lavapipe): a device and a DXGI swap chain on a
         // window, the back buffer cleared and a second render target
@@ -9311,6 +9759,49 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "d3d11_test: presented",
             "xtask: screen ok",
             "d3d11_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // GPU G2: a keyed mutex has to be one object seen from both
+        // sides of a share. Real Windows answers every line below (the
+        // same binary runs on the machine gala is built on, WORKFLOW
+        // "Comparing a run with Windows"); the third-party stack
+        // without gala cannot be asked at all, GetSharedHandle giving
+        // E_INVALIDARG where DXVK has no external memory over lavapipe.
+        // Every acquire meant to succeed has a bounded timeout, so a
+        // stack that cannot do this fails rather than hangs.
+        name: "d3d11_keyedmutex_test",
+        cmdline: "qemu_exit run=d3d11_keyedmutex_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "d3d11_keyedmutex_test: opened the shared texture",
+            "d3d11_keyedmutex_test: both sides have a keyed mutex",
+            "d3d11_keyedmutex_test: held key 0 keeps the other side out",
+            "d3d11_keyedmutex_test: the other side took key 1",
+            "d3d11_keyedmutex_test: handed over bgra 192 128 64 255",
+            "d3d11_keyedmutex_test: round trip back to key 0",
+            "d3d11_keyedmutex_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // GPU G2: a copy out of the bound render target while the render
+        // pass is still open -- plain, and with the render target a
+        // keyed-mutex texture shared between two devices, which is the
+        // shape Word's drawing takes. The expected colours are the ones
+        // the same binary gives on a real Windows (WORKFLOW "Comparing a
+        // run with Windows").
+        name: "d3d11_inline_copy_test",
+        cmdline: "qemu_exit run=d3d11_inline_copy_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "d3d11_inline_copy_test: open copy gives bgra 192 128 64 255",
+            "d3d11_inline_copy_test: closed copy gives bgra 192 128 64 255",
+            "d3d11_inline_copy_test: repeated copy gives bgra 192 128 64 255",
+            "d3d11_inline_copy_test: opened the shared texture",
+            "d3d11_inline_copy_test: shared copy gives bgra 192 128 64 255",
+            "d3d11_inline_copy_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -9343,7 +9834,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=dwrite_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
-            "dwrite.dll!QueryInterface(IDWriteFactory1 {30572F99-DAC6-41DB-A16E-0486307E606A}): refused",
+            "dwrite.dll!IDWriteFactory::QueryInterface(IDWriteFactory1 {30572F99-DAC6-41DB-A16E-0486307E606A}): refused",
             "dwrite.dll!IDWriteFontFile::Analyze(no font in the file)",
             "dwrite_test: ok",
             "exited with status 0x00000000",
@@ -10174,6 +10665,11 @@ const BASE_SCENARIOS: &[Scenario] = &[
             r#""service":"msi.dll!MsiGetProductCodeW({A9D5E2C4-31B7-4F0E-9C6A-2E8D7B1F4A03}): nothing installed""#,
             r#""service":"msi.dll!MsiGetComponentPathW({6700E8CF-95AB-4D9C-BC2C-15840DEA7A5D} {A9D5E2C4-31B7-4F0E-9C6A-2E8D7B1F4A03}): nothing installed""#,
             r#""service":"msi.dll!MsiProvideQualifiedComponentW({A9D5E2C4-31B7-4F0E-9C6A-2E8D7B1F4A03} qualifier): nothing installed""#,
+            // A qualifier carrying the two characters a ledger name may
+            // not hold still names itself in its row: msi puts a `?` in
+            // their place, rather than leaving the kernel to refuse the
+            // whole name and record a row that says nothing.
+            r#""service":"msi.dll!MsiProvideQualifiedComponentExW({A9D5E2C4-31B7-4F0E-9C6A-2E8D7B1F4A03} x64?10?33): nothing installed""#,
             r#""service":"msi.dll!MsiQueryFeatureStateW({6700E8CF-95AB-4D9C-BC2C-15840DEA7A5D} Feature): nothing installed""#,
             r#""service":"msi.dll!MsiGetProductCodeA({A9D5E2C4-31B7-4F0E-9C6A-2E8D7B1F4A03}): nothing installed""#,
             "exited with status 0x00000000",
@@ -10298,6 +10794,46 @@ const BASE_SCENARIOS: &[Scenario] = &[
             r#"ledger: {"service":"gdi32.dll!D3DKMTQueryAdapterInfo(ADAPTERTYPE)","what":"unsupported""#,
             r#"ledger: {"service":"gdi32.dll!D3DKMTQueryAdapterInfo(QUERYREGISTRY)","what":"unsupported""#,
             r#"ledger: {"service":"gdi32.dll!D3DKMTQueryAdapterInfo(QUERYREGISTRY VulkanDriverName)","what":"unsupported""#,
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The keyed mutex a Direct3D 11 runtime hands a shared texture
+        // between two devices with: the key and the fence travelling
+        // from a release to the acquire that waits for it, the handle
+        // (not the thread) that owns it, what destroying the holding
+        // handle abandons, and the private runtime data whose size is
+        // fixed when it is created (user/keyedmutex_test). The
+        // `display` stream is armed because the events are the whole
+        // account of who holds a surface and where the other side
+        // waits for it (EVENT_EXPECT).
+        name: "keyedmutex_test",
+        cmdline: "qemu_exit events=display run=keyedmutex_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "keyedmutex_test: info checks 152",
+            "keyedmutex_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The atom tables: what an atom's value says (an integer atom
+        // is its own, a string atom is 0xC000 plus its slot), the
+        // case-insensitive match, the reference count each add and
+        // delete moves, the 255-character name and what GetAtomName
+        // copies of it, and how many string atoms a table holds --
+        // 16384, which is every value left for them and what a real
+        // Windows holds (user/atom_test). The ledger row pins the wall
+        // the test fills the table to.
+        name: "atom_test",
+        cmdline: "qemu_exit run=atom_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "atom_test: info atoms added 16382",
+            "atom_test: info checks 39",
+            "atom_test: ok",
+            r#"ledger: {"service":"kernel32.dll!AddAtomW(the atom table grew to 16384)","what":"other""#,
+            r#"ledger: {"service":"kernel32.dll!AddAtomW(table full)","what":"unsupported","detail":16384"#,
             "exited with status 0x00000000",
         ],
     },
@@ -10889,26 +11425,63 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
-        // XmlLite's reader (user/xmllite_test): CreateXmlReader, an
-        // IStream of the program's own as the input, and the whole
-        // document node by node -- the declaration, white space, a
-        // comment, elements in a default and a prefixed namespace with
-        // their attributes (the namespace declarations among them),
-        // text, an empty element, CDATA, a processing instruction and
-        // end tags -- then end of file and a document that is not well
-        // formed. Then where every attribute is (its own line and the
-        // column of its own name, over a start tag four lines long),
-        // the base URI, a value read in chunks, and what the reader
-        // does with a document type declaration: Parse is refused and
-        // recorded, which the expected ledger row is. Word delay-loads
-        // CreateXmlReader and ends on 0xc06d007f without it
-        // (ROADMAP OF).
+        // XmlLite's reader and writer (user/xmllite_test). The reader:
+        // CreateXmlReader, an IStream of the program's own as the
+        // input, and the whole document node by node -- the
+        // declaration, white space, a comment, elements in a default
+        // and a prefixed namespace with their attributes (the namespace
+        // declarations among them), text, an empty element, CDATA, a
+        // processing instruction and end tags -- then end of file and a
+        // document that is not well formed. Then where every attribute
+        // is (its own line and the column of its own name, over a start
+        // tag four lines long), the base URI, a value read in chunks,
+        // and what the reader does with a document type declaration:
+        // Parse is refused and recorded, which the expected ledger row
+        // is. The writer: CreateXmlWriter and all 32 methods of
+        // IXmlWriter, fifty cases compared byte for byte with what
+        // Windows' own writer wrote, the properties, the namespaces it
+        // declares, the place of the XML declaration
+        // (WriteStartDocument's call and no other's) and the refusals
+        // that kill a writer among them. The outputs:
+        // CreateXmlWriterOutputWithEncodingName and
+        // ...WithEncodingCodePage, the encodings XmlLite takes and what
+        // an encoding nothing knows leaves behind. Word delay-loads the
+        // reader, the writer and the first of the two creators, and
+        // ends on 0xc06d007f without any of them (ROADMAP OF).
         name: "xmllite_test",
         cmdline: "qemu_exit run=xmllite_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "xmllite_test: ok",
+            // The reader got a document and read it: the row that says
+            // a parse happened at all, with the bytes it was handed as
+            // the detail. Without it a successful parse leaves nothing
+            // behind, and a program that read a document and then called
+            // it corrupt cannot be told from one that never got it.
+            r#"ledger: {"service":"xmllite.dll!CreateXmlReader","what":"reached""#,
+            r#"ledger: {"service":"xmllite.dll!IXmlReader::SetInput","what":"reached""#,
+            // The reader's properties: the two past the end of the
+            // enumeration, the value gala keeps and acts on
+            // nowhere (the MultiLanguage object it never asks for an
+            // encoding), a document type declaration asked to be
+            // parsed and refused, and the depth that stopped a read.
+            r#"ledger: {"service":"xmllite.dll!IXmlReader::GetProperty(property)","what":"not implemented""#,
+            r#"ledger: {"service":"xmllite.dll!IXmlReader::SetProperty(property)","what":"unsupported""#,
+            r#"ledger: {"service":"xmllite.dll!IXmlReader::SetProperty(MultiLanguage)","what":"unsupported""#,
             r#"ledger: {"service":"xmllite.dll!IXmlReader::SetProperty(DtdProcessing Parse)","what":"unsupported""#,
+            r#"ledger: {"service":"xmllite.dll!IXmlReader::Read(MaxElementDepth)","what":"other""#,
+            // The writer on the stream: a document handed over, an
+            // interface it does not answer for, and an output that is
+            // no stream at all.
+            r#"ledger: {"service":"xmllite.dll!IXmlWriter hands its bytes over","what":"reached""#,
+            r#"ledger: {"service":"xmllite.dll!CreateXmlWriter(iid)","what":"unsupported""#,
+            r#"ledger: {"service":"xmllite.dll!IXmlWriter::SetOutput(not a stream)","what":"unsupported""#,
+            // The output: the encoding a document was asked to be
+            // written in, an encoding nothing knows, and the one
+            // interface the object has.
+            r#"ledger: {"service":"xmllite.dll!CreateXmlWriterOutput utf-8","what":"reached""#,
+            r#"ledger: {"service":"xmllite.dll!CreateXmlWriterOutput(encoding) bogus","what":"unsupported""#,
+            r#"ledger: {"service":"xmllite.dll!IXmlWriterOutput::QueryInterface(iid)","what":"unsupported""#,
             "exited with status 0x00000000",
         ],
     },
@@ -10927,7 +11500,20 @@ const BASE_SCENARIOS: &[Scenario] = &[
         name: "d2d1_test",
         cmdline: "qemu_exit run=d2d1_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["d2d1_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "d2d1_test: ok",
+            // A refused call leaves a ledger row of its own, armed or
+            // not, or a slot that turns every program away reads
+            // exactly like one that serves them all (OBSERVABILITY
+            // "Call tracing"). The test's deliberate refusals are the
+            // rows to hold it to: a fill mode past WINDING and a source
+            // another factory made, each refused once, and a device
+            // context bound to no DC and then to an invalid one.
+            r#"ledger: {"service":"d2d1.dll!ID2D1Factory::CreateGeometryGroup","what":"answered","detail":2147942487,"hits":1"#,
+            r#"ledger: {"service":"d2d1.dll!ID2D1Factory::CreateGeometryGroup","what":"answered","detail":2291728402,"hits":1"#,
+            r#"ledger: {"service":"d2d1.dll!ID2D1DCRenderTarget::BindDC","what":"answered","detail":2147942487,"hits":2"#,
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // Direct3D 10.1 over the program's own Direct3D 11, and Direct2D
@@ -10980,9 +11566,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // (OBSERVABILITY "Missing-features ledger"): what says how
             // far a program that stops on this path got, so a run of
             // this test has to leave them.
-            r#"ledger: {"service":"d2d1.dll!ID2D1Factory2::CreateDevice","what":"other","detail":0"#,
-            r#"ledger: {"service":"d2d1.dll!ID2D1Device1::CreateDeviceContext","what":"other","detail":0"#,
-            r#"ledger: {"service":"d2d1.dll!ID2D1RenderTarget::EndDraw","what":"other","detail":0"#,
+            r#"ledger: {"service":"d2d1.dll!ID2D1Factory2::CreateDevice","what":"answered","detail":0"#,
+            r#"ledger: {"service":"d2d1.dll!ID2D1Device1::CreateDeviceContext","what":"answered","detail":0"#,
+            r#"ledger: {"service":"d2d1.dll!ID2D1RenderTarget::EndDraw","what":"answered","detail":0"#,
             "exited with status 0x00000000",
         ],
     },
@@ -11118,6 +11704,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=commit_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["commit_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // OF: what the heap leaves behind when a block is freed,
+        // which WINWORD's DXVK writes into after freeing it.
+        name: "heap_test",
+        cmdline: "qemu_exit run=heap_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["heap_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // R6: pool and handle quotas: a process leaking handles, then
@@ -11256,7 +11850,19 @@ const BASE_SCENARIOS: &[Scenario] = &[
         name: "gdi32_test",
         cmdline: "qemu_exit run=gdi32_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["gdi32_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "gdi32_test: ok",
+            // The font table answering for itself: every family it has,
+            // the substitution a name it has not takes, the symbol
+            // families a DEFAULT_CHARSET enumeration answers with (which
+            // is how Word asks), and the character set it cannot
+            // enumerate (user/gdi32/src/font.rs).
+            r#"ledger: {"service":"gdi32.dll!EnumFontFamiliesExW(* charset 1)","what":"reached""#,
+            r#"ledger: {"service":"gdi32.dll!font(No Such Font Family -> Arial)","what":"reached""#,
+            r#"ledger: {"service":"gdi32.dll!EnumFontFamiliesExW(Symbol charset 1)","what":"reached","detail":1"#,
+            r#"ledger: {"service":"gdi32.dll!EnumFontFamiliesExW(charset 003)","what":"unsupported""#,
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // W3: gala's comctl32 (image lists) against documented behaviour,
@@ -11363,6 +11969,32 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=ole32_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["ole32_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // OF: Multi Language Support (mlang.dll) as Windows serves it --
+        // the class object and factory, the interfaces its object answers
+        // and the tear-offs they come back on, the code-page and script
+        // tables, and the code pages of a font in a DC. Word's
+        // Mso20win32client.dll asks CoCreateInstance for the class on the
+        // way to laying text out, and an unregistered class ends it
+        // (user/mlang_test/main.c, mingw).
+        name: "mlang_test",
+        cmdline: "qemu_exit run=mlang_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["mlang_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // AG: ole32's compound files (MS-CFB) as Windows reads them --
+        // StgOpenStorage's modes and errors, a root storage's Stat and
+        // interfaces, lookups and enumeration in the directory tree,
+        // streams on both the FAT and the mini FAT chain -- on a file
+        // the test builds byte by byte. Office's Mso20win32client.dll
+        // delay-loads StgOpenStorage and WWLIB.DLL calls it on start-up
+        // (user/stg_test/main.c, mingw).
+        name: "stg_test",
+        cmdline: "qemu_exit run=stg_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["stg_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // AG: shell32's ShellExecuteExW, dropped files, DragAcceptFiles
@@ -13220,6 +13852,13 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // apart from a name the table had no room for (`?user`),
             // which is a cap of the ledger's and not a caller's bug.
             r#"ledger: {"service":"?text","what":"other","detail":2989,"hits":1,"#,
+            // And the name itself, which the row could not carry and
+            // the log must: a `?text` row with nothing else said is a
+            // gap whose identity the one facility for naming gaps threw
+            // away. The bytes go out as the caller passed them, the
+            // ones that are not text escaped, so the name it meant
+            // reads in front of whatever followed it.
+            r#"ledger: a name that is not text, counted under ?text: "ledger_test.exe!\x00\x00bad" (21 bytes, other, detail 0xbad)"#,
             // The table filled up; how many records it then dropped
             // depends on what the boot itself recorded, but their kind
             // does not.
@@ -14164,13 +14803,57 @@ const BASE_SCENARIOS: &[Scenario] = &[
         name: "seh_test",
         cmdline: "qemu_exit events=fault run=seh_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["seh_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "seh_test: ok",
+            // The account of what its handlers took (OBSERVABILITY
+            // "Handled exceptions"), which is here because this is the
+            // program that reaches the thread again by both resumes: the
+            // first exception is continued where it was raised (the
+            // dispatcher's NtContinue) and the rest are unwound to the
+            // handler that took them (RtlUnwindEx's), which is the
+            // resume a C++ catch arrives by and the only one a throw
+            // DXVK's loop catches ever reaches.
+            "handled exception: seh_test.exe raised 0xe0000001 (exception) at 0x",
+            "handled exception: seh_test.exe raised 0xe0000002 (exception) at 0x",
+            "handled exception: seh_test.exe raised 0xc0000005 (access violation) at 0x",
+            // The unwind of the consolidate case carries a record of its
+            // own, which is what a catch of MSVC's runs its block by.
+            "handled exception: seh_test.exe raised 0x80000029 (unwind consolidation) at 0x",
+            r#": handled exception 0xe0000002","what":"handled","detail":3758096386"#,
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
+        // The vectored handler's checks, and the account of what it took:
+        // an exception a handler takes ends nothing and leaves no fault,
+        // no note and no crash report, so ntdll's report where it resumes
+        // the thread is the only thing in the system that names one
+        // (docs/OBSERVABILITY.md, "Handled exceptions"). The last of them
+        // is a GCC C++ throw this program builds itself, whose thrown
+        // type the kernel must read out of the Itanium-mangled name in
+        // front of the exception -- what DXVK's d3d11.dll throws in a
+        // loop, which nothing named until this (ROADMAP OF).
         name: "exception_test",
         cmdline: "qemu_exit run=exception_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["exception_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "exception_test: ok",
+            "handled exception: exception_test.exe raised 0x80000003 (breakpoint) at 0x",
+            "handled exception: exception_test.exe raised 0xc0000005 (access violation) at 0x",
+            "handled exception: exception_test.exe raised 0x20474343 (GCC C++ exception) at 0x",
+            "handled and resumed at 0x",
+            "handled exception:   C++ throw of gala::ThrownOne (N4gala9ThrownOneE), by GCC's runtime",
+            "handled exception:   object at 0x",
+            ", a size the throw does not say: ",
+            "handled exception:     word 1 (0x",
+            r#" -> "thrown by exception_test""#,
+            // Ranked with every other gap of the run, by the place the
+            // exception is raised at and not by the address it happens
+            // to be at in this run.
+            r#": handled throw of gala::ThrownOne","what":"handled","detail":541541187"#,
+            r#": handled exception 0x80000003","what":"handled","detail":2147483651"#,
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         name: "startup_test",
@@ -14226,7 +14909,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         name: "wow64_seh_test",
         cmdline: "qemu_exit run=wow64_seh_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["wow64_seh_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "wow64_seh_test: ok",
+            // The 32-bit RtlUnwind resumes its caller, which goes on to
+            // the handler's block, so a 32-bit program's handled
+            // exceptions are accounted for there.
+            "handled exception: wow64_seh_test.exe raised 0xe0001234 (exception) at 0x",
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // The x87 as a 32-bit program sees it (ROADMAP XT step 4): the
@@ -14378,6 +15068,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
                   Office16\\1033\\QuickStyles\\Default.dotx%22 \
                   dump=C:/Users/Public,C:/Windows/Temp,\
                   C:/Users/gala/AppData/Local/Temp,\
+                  C:/Program%20Files/Microsoft%20Office/root/Office16/1033/\
+                  QuickStyles/Default.dotx,\
                   C:/gala/winword_d3d11.log,C:/gala/winword_dxgi.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
@@ -14545,11 +15237,64 @@ const BASE_SCENARIOS: &[Scenario] = &[
              (access violation) in thread",
             "(crash.exe+0x",
             "writing address 0x0",
+            // What is at the address: nothing, which is what says the
+            // pointer was never memory (`crash_region` is the other
+            // answer).
+            "nothing is mapped at 0x0: free for 0x",
+            "from this page onwards, with nothing mapped below it",
             // The personality (ROADMAP LX seam 2) and session.
             "crash report:   personality nt, session ",
             "crash report:   rax=",
             "crash report:   [rsp+0x00]",
             "stack values above those point into an image)",
+            "process crash.exe (pid 4) exited with status 0xc0000005",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // What is at the address a fault touched (nt::crashreport::Region,
+        // read out of the kernel's own map): a write to a page committed
+        // for reading only, inside a reservation larger than it, so the
+        // report has a protection that is not the reservation's, a run
+        // smaller than it and a base that is not the faulting page. The
+        // `crash` scenario above is the same line for an address nothing
+        // is mapped at. Which of the two a crash is decides where to look
+        // and the registers do not say (ROADMAP OF: Word's write to
+        // 0x11e0040 inside d3d11.dll).
+        name: "crash_region",
+        cmdline: "qemu_exit run=crash.exe args=region",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "crash: writing to a read-only page inside a larger reservation",
+            "crash report: crash.exe (pid 4) ended by an unhandled exception 0xc0000005 \
+             (access violation) in thread",
+            "is committed in private memory, and allows reading (0x1000 bytes of it from this \
+             page); reserved at 0x",
+            " for reading and writing",
+            "process crash.exe (pid 4) exited with status 0xc0000005",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // Memory the program had and released, then wrote to: the shape
+        // of Word's own stop (ROADMAP OF). The region line says only that
+        // nothing is mapped there, which an address that was never memory
+        // says too; the map's record of the unmapping (nt::vad::Gone)
+        // names the range, that it was released and whose call released
+        // it, which is the difference between the two.
+        name: "crash_freed",
+        cmdline: "qemu_exit run=crash.exe args=freed",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "crash: writing to memory this program released",
+            "crash report: crash.exe (pid 4) ended by an unhandled exception 0xc0000005 \
+             (access violation) in thread",
+            "nothing is mapped at 0x",
+            " was released ",
+            // The test programs are based at 0x140000000: this says the
+            // release was attributed to a call in the program itself and
+            // not to the kernel, which says so in words instead.
+            " ms before this report, by 0x1400",
             "process crash.exe (pid 4) exited with status 0xc0000005",
             BOOT_OK_MARKER,
         ],
@@ -14668,6 +15413,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "(crash.exe+0x",
             "too, and the crash report is not written from it: the process ends \
              with 0xe0000044 (exception), which thread",
+            // And the frames that note came through, which no report
+            // prints: an address inside a DLL names nothing on its own,
+            // and Word dies of a fault inside the Vulkan driver whose
+            // caller is the whole question (ROADMAP OF).
+            "exception note:   thread",
+            "came through ",
+            ", the walk stopping at ",
+            "exception note:     frame 0: ",
             // And the report, from the note of the exception that ended it.
             "crash report: crash.exe (pid 4) ended by an unhandled exception 0xe0000044 \
              (exception) in thread",
@@ -17305,6 +18058,11 @@ fn kernel_only(line: &str) -> bool {
         || line.starts_with("flight:")
         || line == "in user mode at rip"
         || line.starts_with("the guest's state dump")
+        // The window pictures xtask reads out of the guest with the
+        // monitor's `memsave` (nt/winshot.rs): gala-um has no monitor, so
+        // there the kernel's `pixels:` line is checked and these are not.
+        || line.starts_with("xtask: the state dump's")
+        || line.starts_with("(top left 0x")
         // The machine's clock: calibration, the RTC check, xtask's timing.
         || ["clockcal:", "tsc: ", "clock: ", "xtask: clock"].iter().any(|p| line.starts_with(p))
 }
@@ -18712,8 +19470,15 @@ fn run_vm_once(
             // the guest's state dump first, as at a timeout.
             if let Some(e) = failed {
                 let why = format!("stopped: the screen check failed ({e})");
-                dump_note =
-                    Some(ask_for_state_dump(&socket, &log, &mut child, &mut vm_clock, &why, boot));
+                dump_note = Some(ask_for_state_dump(
+                    &socket,
+                    &log,
+                    iso,
+                    &mut child,
+                    &mut vm_clock,
+                    &why,
+                    boot,
+                ));
                 end_qemu(&mut child);
                 break None;
             }
@@ -18810,7 +19575,7 @@ fn run_vm_once(
             };
             let why = format!("timed out after {what}; {}", now.describe());
             dump_note =
-                Some(ask_for_state_dump(&socket, &log, &mut child, &mut vm_clock, &why, boot));
+                Some(ask_for_state_dump(&socket, &log, iso, &mut child, &mut vm_clock, &why, boot));
             end_qemu(&mut child);
             break None;
         }
@@ -19532,9 +20297,16 @@ fn monitor_socket() -> PathBuf {
 const STATEDUMP_BEGIN: &str = "statedump: begin";
 const STATEDUMP_NMI_DONE: &str = "statedump: NMI part done";
 const STATEDUMP_END: &str = "statedump: end";
-/// How long a timed-out guest gets to finish its state dump (TCG on a
-/// loaded host prints slowly).
+/// How long a timed-out guest's state dump may print nothing before
+/// xtask gives up on it (TCG on a loaded host prints slowly). Not how
+/// long the dump may take: one that is still printing is working, and
+/// the part that prints the files `dump=` names prints a program's whole
+/// log.
 const STATEDUMP_WAIT: Duration = Duration::from_secs(20);
+/// What a state dump may take in all, however much it prints: a guest
+/// that never stops printing (a program writing its log as fast as the
+/// dump reads it) must not hold the run open.
+const STATEDUMP_CAP: Duration = Duration::from_secs(180);
 
 /// Every CPU's instruction pointer and state as QEMU sees it (the
 /// monitor's `info registers -a`), one line each for the log: what a
@@ -19743,6 +20515,7 @@ fn cpu_register_lines(text: &str) -> String {
 fn ask_for_state_dump(
     socket: &Path,
     log: &Path,
+    iso: &Path,
     child: &mut std::process::Child,
     vm_clock: &mut vmtime::VmClock,
     why: &str,
@@ -19763,7 +20536,7 @@ fn ask_for_state_dump(
     };
     // Kept open while the guest dumps (QEMU may drop a command whose
     // connection closed before it read it).
-    let monitor = std::os::unix::net::UnixStream::connect(socket).and_then(|mut m| {
+    let mut monitor = std::os::unix::net::UnixStream::connect(socket).and_then(|mut m| {
         // `-serial file:` is the first serial port's chardev, serial0.
         let ask: &[u8] =
             if boot == Boot::UefiAarch64 { b"chardev-send-break serial0\n" } else { b"nmi\n" };
@@ -19774,40 +20547,83 @@ fn ask_for_state_dump(
     let sent = monitor.as_ref().map(|_| ()).map_err(|e| e.to_string());
     let asked = Instant::now();
     let run_at_ask = vm_clock.sample().run_ms();
-    // STATEDUMP_WAIT of the VM's run time, as its limit (vmtime.rs).
-    let mut waited_enough = || {
-        let ran = vm_clock.sample().run_ms().saturating_sub(run_at_ask);
-        ran > STATEDUMP_WAIT.as_millis() as u64
-            || asked.elapsed() > STATEDUMP_WAIT * vmtime::BACKSTOP
-    };
+    let log_len = || fs::metadata(log).map(|m| m.len()).unwrap_or(0);
+    let len_at_ask = log_len();
+    // The dump is given STATEDUMP_WAIT of the VM's run time *without a
+    // line* (vmtime.rs), and STATEDUMP_CAP in all: what says a dump is
+    // working is that the log is still growing, not a budget guessed in
+    // advance -- the part that prints the files `dump=` names prints as
+    // much as those files hold.
+    let mut capped = false;
     if sent.is_ok() {
-        while !waited_enough() && !seen(STATEDUMP_END) {
+        let mut len = len_at_ask;
+        let mut grown_at = run_at_ask;
+        while !seen(STATEDUMP_END) {
             if child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            let ran = vm_clock.sample().run_ms();
+            let now = log_len();
+            if now > len {
+                len = now;
+                grown_at = ran;
+            }
+            if ran.saturating_sub(grown_at) > STATEDUMP_WAIT.as_millis() as u64 {
+                break;
+            }
+            capped = ran.saturating_sub(run_at_ask) > STATEDUMP_CAP.as_millis() as u64
+                || asked.elapsed() > STATEDUMP_CAP * vmtime::BACKSTOP;
+            if capped {
                 break;
             }
             thread::sleep(Duration::from_millis(100));
         }
     }
     let wait = STATEDUMP_WAIT.as_secs();
+    let cap = STATEDUMP_CAP.as_secs();
+    // Which rule ran out, so that a cut-off dump is not read as a stuck
+    // machine (and the other way round).
+    let gave_up = if capped {
+        format!("and was still printing after {cap}s of run time, the cap on a dump")
+    } else {
+        format!("and printed nothing for {wait}s of run time")
+    };
+    // Why the threads part is missing. A dump still printing when its
+    // cap ran out says nothing about the boot thread, which was plainly
+    // running: naming the scheduler there sent one investigation after a
+    // lock the same dump reported free.
+    let why_missing = if capped {
+        ""
+    } else {
+        " (the boot thread could not run: the scheduler or a lock stuck?)"
+    };
+    let printed = log_len().saturating_sub(len_at_ask);
     let said = match sent {
         Err(e) => format!("\nxtask: {why}; no state dump (monitor: {e})\n"),
         Ok(()) if seen(STATEDUMP_END) => format!(
-            "\nxtask: {why}; the guest's state dump (NMI) took {:.1}s\n",
-            asked.elapsed().as_secs_f64()
+            "\nxtask: {why}; the guest's state dump (NMI) took {:.1}s and printed {} KiB\n",
+            asked.elapsed().as_secs_f64(),
+            printed / 1024
         ),
         Ok(()) if seen(STATEDUMP_NMI_DONE) => format!(
             "\nxtask: {why}; the state dump's NMI part came, its threads part \
-             did not within {wait}s of run time (the boot thread could not run: the scheduler or a lock stuck?)\n"
+             did not {gave_up}{why_missing}\n"
         ),
-        Ok(()) if seen(STATEDUMP_BEGIN) => format!(
-            "\nxtask: {why}; the state dump began but did not end within {wait}s of run time\n"
-        ),
+        Ok(()) if seen(STATEDUMP_BEGIN) => {
+            format!("\nxtask: {why}; the state dump began, did not end {gave_up}\n")
+        }
         Ok(()) => format!(
-            "\nxtask: {why}; the guest did not answer the NMI within {wait}s of run time \
+            "\nxtask: {why}; the guest did not answer the NMI {gave_up} \
              (no NMI handler yet: early boot, or the machine is wedged)\n"
         ),
     };
-    said + &registers
+    // The pictures the dump put on the kernel's heap, while the machine
+    // still runs and the monitor that asked for the dump is still open.
+    let pictures = match &mut monitor {
+        Ok(m) => dump_windows(m, log, iso),
+        Err(_) => String::new(),
+    };
+    said + &pictures + &registers
 }
 
 /// Joins the `{"ev":"rec","hex":...}` lines of an event stream into the
@@ -23103,12 +23919,25 @@ fn frame_place(log: &Path) -> Result<(u64, usize, usize)> {
     parse().ok_or_else(|| format!("cannot read the frame's place from {rest:?}"))
 }
 
-/// The guest's Test frame as a PPM at `ppm`: its 0x00RRGGBB pixels read
-/// with the monitor's `memsave` (virtual addresses: the kernel's heap is
-/// mapped in every address space) and turned into RGB.
+/// The guest's Test frame as a PPM at `ppm` (its place from the serial
+/// log, its pixels through the monitor).
 fn dump_frame(monitor: &mut std::os::unix::net::UnixStream, iso: &Path, ppm: &Path) -> Result {
-    use std::io::Write;
     let (address, w, h) = frame_place(&iso.with_extension("serial.log"))?;
+    memsave_ppm(monitor, address, w, h, ppm)
+}
+
+/// `w` by `h` 0x00RRGGBB pixels at `address` in the guest, as a PPM at
+/// `ppm`: read with the monitor's `memsave` (a virtual address, which
+/// works whatever process is current because the kernel's heap is mapped
+/// in every address space) and turned into RGB.
+fn memsave_ppm(
+    monitor: &mut std::os::unix::net::UnixStream,
+    address: u64,
+    w: usize,
+    h: usize,
+    ppm: &Path,
+) -> Result {
+    use std::io::Write;
     let raw = ppm.with_extension("frame");
     let _ = fs::remove_file(&raw);
     let size = 4 * w * h;
@@ -23130,7 +23959,7 @@ fn dump_frame(monitor: &mut std::os::unix::net::UnixStream, iso: &Path, ppm: &Pa
         // addr ...").
         let said = monitor_reply(monitor);
         return Err(format!(
-            "memsave of the frame at {address:#x} gave no {size} bytes; the monitor: {said:?}"
+            "memsave of the {size} bytes at {address:#x} gave no file; the monitor: {said:?}"
         ));
     }
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
@@ -23138,6 +23967,112 @@ fn dump_frame(monitor: &mut std::os::unix::net::UnixStream, iso: &Path, ppm: &Pa
         out.extend_from_slice(&[p[2], p[1], p[0]]);
     }
     fs::write(ppm, out).map_err(|e| format!("writing {ppm:?}: {e}"))
+}
+
+/// A window picture a state dump took: where the kernel put the pixels
+/// of one top-level window (kernel/src/nt/winshot.rs logs the line this
+/// is read from).
+struct WindowShot {
+    session: u64,
+    hwnd: u64,
+    address: u64,
+    w: usize,
+    h: usize,
+}
+
+/// The pictures the newest state dump in `serial` took, in its order
+/// (the console session's windows first, each session's highest window
+/// first). Only the newest dump's: the kernel drops a dump's buffers
+/// when the next one begins, so an older line's address holds nothing
+/// to read.
+fn window_shots(serial: &str) -> Vec<WindowShot> {
+    let newest = serial.rfind(STATEDUMP_BEGIN).map_or(serial, |at| &serial[at..]);
+    newest
+        .lines()
+        .filter_map(|line| {
+            // "statedump: session 1 window 0x10044 pixels: 1024x768 at
+            // 0xffff800002a40000 (3145728 bytes)"
+            let (_, rest) = line.split_once("statedump: session ")?;
+            let (session, rest) = rest.split_once(" window 0x")?;
+            let (hwnd, rest) = rest.split_once(" pixels: ")?;
+            let (size, rest) = rest.split_once(" at 0x")?;
+            let (w, h) = size.split_once('x')?;
+            Some(WindowShot {
+                session: session.parse().ok()?,
+                hwnd: u64::from_str_radix(hwnd, 16).ok()?,
+                address: u64::from_str_radix(rest.split_whitespace().next()?, 16).ok()?,
+                w: w.parse().ok()?,
+                h: h.parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+/// The newest state dump's window pictures as PNGs beside the ISO
+/// (`<iso>.window<n>.png`, kept next to a failed boot's log by
+/// [`save_pictures`]), read out of the guest with the monitor that asked
+/// for the dump. Returns the lines for the log saying what it wrote, and
+/// nothing at all when the dump took no pictures (a run with no windows,
+/// or a kernel that fell over before it listed them).
+///
+/// A picture the host could not read is named here too: a dump that says
+/// where a window's pixels are and leaves no file would otherwise send
+/// its reader looking for one that was never written.
+/// What is in the picture at `ppm`, in the few words a log can carry: its
+/// top left pixel and how many colours it has. Enough to see from the log
+/// alone that the bytes came out the right way round (a known pattern's
+/// corner), and that a window drew at all -- one that never did is one
+/// colour.
+fn picture_gist(ppm: &Path) -> String {
+    let Ok(bytes) = fs::read(ppm) else { return String::new() };
+    // "P6\n{w} {h}\n255\n": three lines, and then three bytes a pixel.
+    let mut pixels = bytes.as_slice();
+    for _ in 0..3 {
+        let Some(at) = pixels.iter().position(|&b| b == b'\n') else { return String::new() };
+        pixels = &pixels[at + 1..];
+    }
+    if pixels.len() < 3 {
+        return String::new();
+    }
+    let corner = u32::from(pixels[0]) << 16 | u32::from(pixels[1]) << 8 | u32::from(pixels[2]);
+    let mut colours = std::collections::HashSet::new();
+    for pixel in pixels.chunks_exact(3) {
+        colours.insert([pixel[0], pixel[1], pixel[2]]);
+        if colours.len() > 256 {
+            return format!(" (top left {corner:#08x}, over 256 colours)");
+        }
+    }
+    match colours.len() {
+        1 => format!(" (top left {corner:#08x}, 1 colour)"),
+        n => format!(" (top left {corner:#08x}, {n} colours)"),
+    }
+}
+
+fn dump_windows(monitor: &mut std::os::unix::net::UnixStream, log: &Path, iso: &Path) -> String {
+    let shots = window_shots(&read_log(log));
+    if shots.is_empty() {
+        return String::new();
+    }
+    let mut said = format!("xtask: the state dump's {} window picture(s):\n", shots.len());
+    for (i, shot) in shots.iter().enumerate() {
+        let ppm = iso.with_extension(format!("window{}.ppm", i + 1));
+        let png = iso.with_extension(format!("window{}.png", i + 1));
+        let _ = fs::remove_file(&ppm);
+        let _ = fs::remove_file(&png);
+        let made = memsave_ppm(monitor, shot.address, shot.w, shot.h, &ppm);
+        let gist = if made.is_ok() { picture_gist(&ppm) } else { String::new() };
+        let made = made.and_then(|()| ppm_to_png(&ppm, &png));
+        let _ = fs::remove_file(&ppm);
+        let (session, hwnd, w, h) = (shot.session, shot.hwnd, shot.w, shot.h);
+        said += &match made {
+            Ok(()) => format!(
+                "xtask:   session {session}'s window {hwnd:#x}, {w}x{h}{gist}: {}\n",
+                png.display()
+            ),
+            Err(e) => format!("xtask:   session {session}'s window {hwnd:#x}, {w}x{h}: {e}\n"),
+        };
+    }
+    said
 }
 
 /// What the monitor has written and not been read (its replies: the last
@@ -25830,7 +26765,15 @@ fn save_dumps(serial: &str, dir: &Path) -> Vec<PathBuf> {
         }
     };
     for line in serial.lines() {
-        let Some(rest) = line.split_once("dump: ").map(|(_, r)| r) else { continue };
+        // `dump: ` has to be the whole of what follows the log level:
+        // `statedump:` ends in it too, so matching it anywhere in the
+        // line read the state dump's lines as a guest file -- a file
+        // named `(NMI` with every CPU in it, and the program's own log
+        // of the failure lost behind it.
+        let Some((before, rest)) = line.split_once("dump: ") else { continue };
+        if !(before.is_empty() || before.ends_with("] ")) {
+            continue;
+        }
         if let Some(begin) = rest.strip_prefix("begin ") {
             flush(current.take(), &mut saved);
             let guest = begin.rsplit_once(" (").map_or(begin, |(p, _)| p);
@@ -25862,6 +26805,8 @@ fn dumps_become_files() {
                   [info ] dump: begin C:/gala/odtlog/A-1.log (12 bytes)\n\
                   [info ] dump: one\n[info ] dump: two\n\
                   [info ] dump: end C:/gala/odtlog/A-1.log\n\
+                  [info ] statedump: begin (NMI on cpu 0)\n\
+                  [info ] statedump: cpu 0 in user mode at rip 0x140001000\n\
                   [info ] dump: begin C:/../x.log (1 bytes)\n[info ] dump: cut";
     let saved = save_dumps(serial, &dir);
     assert_eq!(saved, [dir.join("gala/odtlog/A-1.log"), dir.join("x.log")]);
@@ -25974,7 +26919,7 @@ fn judge(
         // The screen check's screendumps, beside the log: CI uploads
         // `target/failed/` alone, and a wrong screen is read from the
         // picture, not guessed from the serial log.
-        let shots = save_screens(run.iso.as_deref(), &dir, &name);
+        let shots = save_pictures(run.iso.as_deref(), &dir, &name, "screen");
         let shots = match shots.len() {
             0 => String::new(),
             n => format!(
@@ -25982,19 +26927,33 @@ fn judge(
                 dir.join(format!("{name}.screen*.png")).display()
             ),
         };
+        // What each window looked like, whether or not anything showed it
+        // (the state dump's pictures; kernel/src/nt/winshot.rs).
+        let windows = save_pictures(run.iso.as_deref(), &dir, &name, "window");
+        let windows = match windows.len() {
+            0 => String::new(),
+            n => format!(
+                "; {n} window picture(s) as {}",
+                dir.join(format!("{name}.window*.png")).display()
+            ),
+        };
         match fs::create_dir_all(&dir).and_then(|()| fs::write(&path, kept)) {
             Ok(()) => {
-                format!("{e} (serial log: {}; it ends with a triage{dumps}{shots})", path.display())
+                format!(
+                    "{e} (serial log: {}; it ends with a triage{dumps}{shots}{windows})",
+                    path.display()
+                )
             }
             Err(_) => e,
         }
     })
 }
 
-/// The screendumps a scenario's screen check wrote
-/// (`<iso>.screen<n>.png`), copied next to a failed boot's log as
-/// `<name>.screen<n>.png`.
-fn save_screens(iso: Option<&Path>, dir: &Path, name: &str) -> Vec<PathBuf> {
+/// The PNGs a boot wrote beside its ISO whose names begin `<stem>.<kind>`
+/// -- its screen check's screendumps (`screen<n>`) and its state dump's
+/// window pictures (`window<n>`) -- copied next to a failed boot's log as
+/// `<name>.<kind>...`.
+fn save_pictures(iso: Option<&Path>, dir: &Path, name: &str, kind: &str) -> Vec<PathBuf> {
     let Some(iso) = iso else { return Vec::new() };
     let (Some(parent), Some(stem)) = (iso.parent(), iso.file_stem().and_then(|s| s.to_str()))
     else {
@@ -26004,14 +26963,14 @@ fn save_screens(iso: Option<&Path>, dir: &Path, name: &str) -> Vec<PathBuf> {
     let mut saved = Vec::new();
     for entry in entries.flatten() {
         let file = entry.file_name();
-        let Some(rest) = file.to_str().and_then(|f| f.strip_prefix(&format!("{stem}.screen")))
+        let Some(rest) = file.to_str().and_then(|f| f.strip_prefix(&format!("{stem}.{kind}")))
         else {
             continue;
         };
         if !rest.ends_with(".png") {
             continue;
         }
-        let to = dir.join(format!("{name}.screen{rest}"));
+        let to = dir.join(format!("{name}.{kind}{rest}"));
         if fs::create_dir_all(dir).and_then(|()| fs::copy(entry.path(), &to)).is_ok() {
             saved.push(to);
         }
@@ -27575,6 +28534,19 @@ fn is_test_dll(file: &str) -> bool {
 /// (THIRD_PARTY.md: Mozilla's, as curl.se publishes them), which Schannel
 /// and crypt32's ROOT store read: a full image trusts the public web, as
 /// Windows does.
+/// The fonts a full image ships in `C:\Windows\Fonts`: Selawik, the
+/// metric-compatible face gdi32 embeds (`user/gdi32/src/font.rs`) and
+/// dwrite reads from the file system, because DirectWrite hands a program
+/// the file and its path (`IDWriteFontFile::GetReferenceKey`,
+/// `GetFilePathW`) and an embedded copy would make those a lie. An image
+/// without them leaves DirectWrite with no font at all.
+const FONT_FILES: [&str; 4] = [
+    "fonts/selawik/selawksl.ttf",
+    "fonts/selawik/selawk.ttf",
+    "fonts/selawik/selawksb.ttf",
+    "fonts/selawik/selawkb.ttf",
+];
+
 fn system_modules() -> Vec<(&'static str, &'static str)> {
     let mut modules: Vec<(&str, &str)> = USER_DLLS
         .iter()
@@ -27583,6 +28555,7 @@ fn system_modules() -> Vec<(&'static str, &'static str)> {
         .collect();
     modules.push(("user/roots/public-roots.pem", "Windows/System32/gala/roots"));
     modules.push(("user/roots/microsoft-roots.pem", "Windows/System32/gala/roots"));
+    modules.extend(FONT_FILES.iter().map(|&f| (f, "Windows/Fonts")));
     modules
 }
 
@@ -27676,8 +28649,8 @@ mod shard_tests {
 mod release_tree_tests {
     use super::*;
 
-    /// A release is the system: gala's DLLs in System32 and the root
-    /// store, no test DLL or program.
+    /// A release is the system: gala's DLLs in System32, the root store
+    /// and the fonts, no test DLL or program.
     #[test]
     fn release_modules_are_the_system() {
         let m = system_modules();
@@ -27685,6 +28658,14 @@ mod release_tree_tests {
             assert!(m.contains(&(dll, "Windows/System32")), "{dll}");
         }
         assert!(m.contains(&("user/roots/public-roots.pem", "Windows/System32/gala/roots")));
+        // DirectWrite reads its fonts from the file system (gdi32 embeds its
+        // copies), so a full image ships them: without them a program that
+        // lays its text out with dwrite has no font at all, which is what
+        // Word's error 47 was.
+        for font in ["selawksl.ttf", "selawk.ttf", "selawksb.ttf", "selawkb.ttf"] {
+            let path = format!("fonts/selawik/{font}");
+            assert!(m.iter().any(|&(f, d)| f == path && d == "Windows/Fonts"), "{font}");
+        }
         for (file, _) in &m {
             assert!(!is_test_dll(file) && !file.ends_with(".exe"), "{file}");
             assert!(!USER_PROGRAMS.iter().any(|p| file.starts_with(p)), "{file}");
@@ -28924,6 +29905,31 @@ mod health {
         assert!(judge_log(&s, None, true, "statedump: end").is_ok());
         assert!(judge_log(&s, None, true, "statedump: begin").is_err());
         assert!(judge_log(&s, Some(QEMU_EXIT_SUCCESS), false, "statedump: end").is_err());
+    }
+
+    /// The window pictures read out of a dump are the newest dump's: an
+    /// older line's buffers are gone, and reading its address would give
+    /// a picture of whatever took its place.
+    #[test]
+    fn a_dumps_window_pictures_are_read_from_the_newest_dump_alone() {
+        let log = concat!(
+            "[info ] statedump: begin (NMI)\n",
+            "[info ] statedump: sessions (the console shows session 1; windows asked for: 0):\n",
+            "[info ] statedump: session 1 window 0x1002c pixels: 8x4 at 0xffff800002a40000 (128 bytes)\n",
+            "[info ] statedump: end\n",
+            "[info ] statedump: begin (NMI)\n",
+            "[info ] statedump: session 1 window 0x10044 pixels: 1024x768 at 0xffff800002b00000 (3145728 bytes)\n",
+            "[info ] statedump: session 2 window 0x20010 pixels: none (the window keeps no pixels of its own)\n",
+            "[info ] statedump: end\n",
+        );
+        let shots = window_shots(log);
+        assert_eq!(shots.len(), 1, "only the newest dump's, and only the windows that have one");
+        assert_eq!(shots[0].session, 1);
+        assert_eq!(shots[0].hwnd, 0x10044);
+        assert_eq!(shots[0].address, 0xffff_8000_02b0_0000);
+        assert_eq!((shots[0].w, shots[0].h), (1024, 768));
+        // A log with no dump in it promises no pictures.
+        assert!(window_shots("[info ] boot: hello\n").is_empty());
     }
 
     /// A twin does its x64 scenario's work on the slower machine

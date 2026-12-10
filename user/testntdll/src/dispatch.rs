@@ -81,6 +81,10 @@ pub extern "system" fn dispatch_exception(record: *mut u8, context: *mut u8) -> 
     let filter = TOP_FILTER.load(core::sync::atomic::Ordering::Acquire);
     walk.filter = u32::from(filter != 0);
     if continued || handled {
+        // The account of the exceptions a program's own handlers take:
+        // a resumed thread leaves no fault, no note and no crash
+        // report, so without this nothing in the system names one.
+        crate::handled::note(record, crate::seh::context_pc(context) as usize);
         NtContinue(context, 0);
     }
     // Unhandled: the kernel keeps it for the crash report, whether or

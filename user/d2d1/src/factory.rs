@@ -217,14 +217,13 @@ extern "system" fn f_CreateEllipseGeometry(this: Obj, e: *const Ellipse, out: *m
 }
 
 extern "system" fn f_CreateGeometryGroup(
-    _this: Obj,
-    _mode: u32,
-    _geometries: *const Obj,
-    _count: u32,
+    this: Obj,
+    mode: u32,
+    geometries: *const Obj,
+    count: u32,
     out: *mut Obj,
 ) -> HResult {
-    put(out, core::ptr::null_mut());
-    not_implemented(b"ID2D1Factory::CreateGeometryGroup")
+    geometry::create_group(this, mode, geometries, count, out)
 }
 
 extern "system" fn f_CreateTransformedGeometry(
@@ -510,7 +509,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Factory1::CreateDrawingStateBlock", [this, desc, params, out]);
         let answer = super::f1_CreateDrawingStateBlock(this, desc, params, out);
-        crate::answered_call!(b"ID2D1Factory1::CreateDrawingStateBlock", answer);
+        crate::answered_status!(b"ID2D1Factory1::CreateDrawingStateBlock", answer);
         answer
     }
     /// ID2D1Factory1::CreateGdiMetafile, traced.
@@ -521,14 +520,14 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Factory1::CreateGdiMetafile", [_this, _stream, out]);
         let answer = super::f1_CreateGdiMetafile(_this, _stream, out);
-        crate::answered_call!(b"ID2D1Factory1::CreateGdiMetafile", answer);
+        crate::answered_status!(b"ID2D1Factory1::CreateGdiMetafile", answer);
         answer
     }
     /// ID2D1Factory1::CreatePathGeometry, traced.
     pub(super) extern "system" fn f1_CreatePathGeometry(_this: Obj, out: *mut Obj) -> HResult {
         crate::traced!(b"ID2D1Factory1::CreatePathGeometry", [_this, out]);
         let answer = super::f1_CreatePathGeometry(_this, out);
-        crate::answered_call!(b"ID2D1Factory1::CreatePathGeometry", answer);
+        crate::answered_status!(b"ID2D1Factory1::CreatePathGeometry", answer);
         answer
     }
     /// ID2D1Factory1::CreateStrokeStyle, traced.
@@ -541,7 +540,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Factory1::CreateStrokeStyle", [_this, _props, _dashes, _count, out]);
         let answer = super::f1_CreateStrokeStyle(_this, _props, _dashes, _count, out);
-        crate::answered_call!(b"ID2D1Factory1::CreateStrokeStyle", answer);
+        crate::answered_status!(b"ID2D1Factory1::CreateStrokeStyle", answer);
         answer
     }
     /// ID2D1Factory1::GetEffectProperties, traced.
@@ -552,7 +551,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Factory1::GetEffectProperties", [_this, class_id, out]);
         let answer = super::f1_GetEffectProperties(_this, class_id, out);
-        crate::answered_call!(b"ID2D1Factory1::GetEffectProperties", answer);
+        crate::answered_status!(b"ID2D1Factory1::GetEffectProperties", answer);
         answer
     }
     /// ID2D1Factory1::GetRegisteredEffects, traced.
@@ -568,7 +567,7 @@ pub(crate) mod traced {
             [_this, _effects, _count, returned, registered]
         );
         let answer = super::f1_GetRegisteredEffects(_this, _effects, _count, returned, registered);
-        crate::answered_call!(b"ID2D1Factory1::GetRegisteredEffects", answer);
+        crate::answered_status!(b"ID2D1Factory1::GetRegisteredEffects", answer);
         answer
     }
     /// ID2D1Factory1::RegisterEffectFromStream, traced.
@@ -586,7 +585,7 @@ pub(crate) mod traced {
         );
         let answer =
             super::f1_RegisterEffectFromStream(_this, class_id, _xml, _bindings, _count, _factory);
-        crate::answered_call!(b"ID2D1Factory1::RegisterEffectFromStream", answer);
+        crate::answered_status!(b"ID2D1Factory1::RegisterEffectFromStream", answer);
         answer
     }
     /// ID2D1Factory1::RegisterEffectFromString, traced.
@@ -604,7 +603,7 @@ pub(crate) mod traced {
         );
         let answer =
             super::f1_RegisterEffectFromString(_this, class_id, _xml, _bindings, _count, _factory);
-        crate::answered_call!(b"ID2D1Factory1::RegisterEffectFromString", answer);
+        crate::answered_status!(b"ID2D1Factory1::RegisterEffectFromString", answer);
         answer
     }
     /// ID2D1Factory1::UnregisterEffect, traced.
@@ -614,7 +613,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Factory1::UnregisterEffect", [_this, _class_id]);
         let answer = super::f1_UnregisterEffect(_this, _class_id);
-        crate::answered_call!(b"ID2D1Factory1::UnregisterEffect", answer);
+        crate::answered_status!(b"ID2D1Factory1::UnregisterEffect", answer);
         answer
     }
     /// ID2D1Factory::CreateDrawingStateBlock, traced.
@@ -626,7 +625,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Factory::CreateDrawingStateBlock", [this, desc, params, out]);
         let answer = super::f_CreateDrawingStateBlock(this, desc, params, out);
-        crate::answered_call!(b"ID2D1Factory::CreateDrawingStateBlock", answer);
+        crate::answered_status!(b"ID2D1Factory::CreateDrawingStateBlock", answer);
         answer
     }
     /// ID2D1Factory::CreateEllipseGeometry, traced.
@@ -637,30 +636,27 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Factory::CreateEllipseGeometry", [this, e, out]);
         let answer = super::f_CreateEllipseGeometry(this, e, out);
-        crate::answered_call!(b"ID2D1Factory::CreateEllipseGeometry", answer);
+        crate::answered_status!(b"ID2D1Factory::CreateEllipseGeometry", answer);
         answer
     }
     /// ID2D1Factory::CreateGeometryGroup, traced.
     pub(super) extern "system" fn f_CreateGeometryGroup(
-        _this: Obj,
-        _mode: u32,
-        _geometries: *const Obj,
-        _count: u32,
+        this: Obj,
+        mode: u32,
+        geometries: *const Obj,
+        count: u32,
         out: *mut Obj,
     ) -> HResult {
-        crate::traced!(
-            b"ID2D1Factory::CreateGeometryGroup",
-            [_this, _mode, _geometries, _count, out]
-        );
-        let answer = super::f_CreateGeometryGroup(_this, _mode, _geometries, _count, out);
-        crate::answered_call!(b"ID2D1Factory::CreateGeometryGroup", answer);
+        crate::traced!(b"ID2D1Factory::CreateGeometryGroup", [this, mode, geometries, count, out]);
+        let answer = super::f_CreateGeometryGroup(this, mode, geometries, count, out);
+        crate::answered_status!(b"ID2D1Factory::CreateGeometryGroup", answer);
         answer
     }
     /// ID2D1Factory::CreatePathGeometry, traced.
     pub(super) extern "system" fn f_CreatePathGeometry(this: Obj, out: *mut Obj) -> HResult {
         crate::traced!(b"ID2D1Factory::CreatePathGeometry", [this, out]);
         let answer = super::f_CreatePathGeometry(this, out);
-        crate::answered_call!(b"ID2D1Factory::CreatePathGeometry", answer);
+        crate::answered_status!(b"ID2D1Factory::CreatePathGeometry", answer);
         answer
     }
     /// ID2D1Factory::CreateRectangleGeometry, traced.
@@ -671,7 +667,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Factory::CreateRectangleGeometry", [this, r, out]);
         let answer = super::f_CreateRectangleGeometry(this, r, out);
-        crate::answered_call!(b"ID2D1Factory::CreateRectangleGeometry", answer);
+        crate::answered_status!(b"ID2D1Factory::CreateRectangleGeometry", answer);
         answer
     }
     /// ID2D1Factory::CreateRoundedRectangleGeometry, traced.
@@ -682,7 +678,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Factory::CreateRoundedRectangleGeometry", [this, r, out]);
         let answer = super::f_CreateRoundedRectangleGeometry(this, r, out);
-        crate::answered_call!(b"ID2D1Factory::CreateRoundedRectangleGeometry", answer);
+        crate::answered_status!(b"ID2D1Factory::CreateRoundedRectangleGeometry", answer);
         answer
     }
     /// ID2D1Factory::CreateStrokeStyle, traced.
@@ -695,7 +691,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Factory::CreateStrokeStyle", [this, props, dashes, count, out]);
         let answer = super::f_CreateStrokeStyle(this, props, dashes, count, out);
-        crate::answered_call!(b"ID2D1Factory::CreateStrokeStyle", answer);
+        crate::answered_status!(b"ID2D1Factory::CreateStrokeStyle", answer);
         answer
     }
     /// ID2D1Factory::CreateTransformedGeometry, traced.
@@ -707,7 +703,7 @@ pub(crate) mod traced {
     ) -> HResult {
         crate::traced!(b"ID2D1Factory::CreateTransformedGeometry", [_this, _source, _m, out]);
         let answer = super::f_CreateTransformedGeometry(_this, _source, _m, out);
-        crate::answered_call!(b"ID2D1Factory::CreateTransformedGeometry", answer);
+        crate::answered_status!(b"ID2D1Factory::CreateTransformedGeometry", answer);
         answer
     }
     /// ID2D1Factory::GetDesktopDpi, traced.
@@ -719,7 +715,7 @@ pub(crate) mod traced {
     pub(super) extern "system" fn f_ReloadSystemMetrics(_this: Obj) -> HResult {
         crate::traced!(b"ID2D1Factory::ReloadSystemMetrics", [_this]);
         let answer = super::f_ReloadSystemMetrics(_this);
-        crate::answered_call!(b"ID2D1Factory::ReloadSystemMetrics", answer);
+        crate::answered_status!(b"ID2D1Factory::ReloadSystemMetrics", answer);
         answer
     }
     /// ID2D1Multithread::Enter, traced.
