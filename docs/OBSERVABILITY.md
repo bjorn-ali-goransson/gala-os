@@ -1544,7 +1544,8 @@ records.
 stack of (who made the call), and `stack_match=<text>` the calls one of
 whose arguments points at text containing it (what the call is about).
 `stack_words=<n>` says how far up the stack to read (default 128 words,
-a kilobyte, at most 512; `kernel/src/nt/stack_at.rs`, scenarios
+a kilobyte, 512 at `stack_at=etw`, at most 512;
+`kernel/src/nt/stack_at.rs`, scenarios
 `stack_at_test`, `stack_at_from_test`, `stack_at_match_test`,
 `stack_at_match_line_test`, `stack_at_words_test` and
 `stack_at_event_test`). The service named may also be `etw`, which is
@@ -1637,23 +1638,31 @@ stack:   (8 of the 128 stack words read from 0x1ffa08 point into an image)
   What the program does say in words is the line itself, and a line
   reaches the kernel as a trace event on the very thread that logged it
   -- gala's advapi32 hands each record over inline, before `EventWrite`
-  returns -- so the stack there is that thread's own path to the thing
-  it is narrating. `stack_at=etw:4 stack_match=FGimmeFileFull` is "whose
-  call path logged that", with the phrase read out of the program's own
-  log rather than guessed. Three things differ from a capture at a call:
-  `stack_match=` searches the event's bytes rather than its arguments,
-  at either width (a byte a character or UTF-16, from any offset,
-  because where a manifest provider's values keep their text is written
-  in a manifest outside the program); the scan starts at 512 words
-  rather than 128, because advapi32 copies the whole record onto the
-  frame in between, and `stack_words=` still overrides it; and the lines
-  in reach are the ones a trace session carries, so `etw=` is wanted as
-  well -- armed without one the trigger can see nothing, and the end of
-  the run says so rather than leaving a silent run to be read as "nobody
-  logged it". The stream's own line budget does not bound the trigger: a
-  program is told its session is over once the budget is spent, so while
-  a capture is armed the kernel keeps answering the writes, and the
-  budget bounds the log rather than what it is read for.
+  returns -- so the stack is the path of whatever wrote the line.
+  `stack_at=etw:4 stack_match=FGimmeFileFull` is "whose call path wrote
+  that", with the phrase read out of the program's own log rather than
+  guessed -- and that is the path to the thing narrated only where a
+  program logs where it works. A library that collects its lines breaks
+  it: MSO's telemetry liblets batch records and flush them, sometimes
+  from another thread, so the capture armed on Word's `FGimmeFileFull`
+  named the flusher and not the resolver that failed
+  (`Mso20win32client.dll` reaching `KERNEL32!IsValidCodePage` and
+  `MultiByteToWideChar`, the message in the event's `text["2"]`). Where
+  a stack names a flusher rather than a caller, `imports=` on the module
+  in question is what names who called it. Three things differ from a
+  capture at a call: `stack_match=` searches the event's bytes rather
+  than its arguments, at either width (a byte a character or UTF-16,
+  from any offset, because where a manifest provider's values keep their
+  text is written in a manifest outside the program); the scan starts at
+  512 words rather than 128, because advapi32 copies the whole record
+  onto the frame in between, and `stack_words=` still overrides it; and
+  the lines in reach are the ones a trace session carries, so `etw=` is
+  wanted as well -- armed without one the trigger can see nothing, and
+  the end of the run says so rather than leaving a silent run to be read
+  as "nobody logged it". The stream's own line budget does not bound the
+  trigger: a program is told its session is over once the budget is
+  spent, so while a capture is armed the kernel keeps answering the
+  writes, and the budget bounds the log rather than what it is read for.
 - **`stack_words=<n>` reaches past the service's own frame.** The
   default 128 words are several frames of a Windows DLL, but a service
   that keeps a large frame of its own buries the caller below them:
@@ -1695,11 +1704,12 @@ stack:   (8 of the 128 stack words read from 0x1ffa08 point into an image)
   is the next thing to type; with both filters given, the two counts say
   which of them is the one that is wrong.
 - **Cost**: off unless the option is given, and then one relaxed load on
-  the system-call path. A capture reads at most 128 words (1 KiB) of the
-  caller's stack, or what `stack_words=` asks for up to 512 words
-  (4 KiB), a page's part at a time, and allocates nothing. The
-  filters are tried in the order of what they need: `stack_match=`
-  reads the arguments only, so a call it turns away costs those reads
+  the system-call path. A capture reads 128 words (1 KiB) of the
+  caller's stack, 512 at `stack_at=etw`, or what `stack_words=` asks
+  for up to 512 words (4 KiB), a page's part at a time, and allocates
+  nothing. The filters are tried in the order of what they need:
+  `stack_match=` reads the arguments only, so a call it turns away
+  costs those reads
   and not the scan, while a call `stack_from=` turns away has had its
   stack read, the count not yet claimed -- it is already a call to the
   named service, and the read is what buys the trigger its aim. At `etw`

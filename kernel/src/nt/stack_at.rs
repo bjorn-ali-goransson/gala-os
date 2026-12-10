@@ -229,7 +229,7 @@ pub fn arm(spec: &str) {
     // The depth the capture starts at, which `stack_words=` overrides:
     // the options are read in a fixed order and this one is read first,
     // so a deeper default for a logged line cannot undo what was typed.
-    WORDS.store(if at_logged { LOGGED_WORDS } else { SCAN_WORDS } as u32, Ordering::Relaxed);
+    WORDS.store(default_words(at_logged) as u32, Ordering::Relaxed);
     ARMED.store(true, Ordering::Relaxed);
     info!(
         "stack: armed: {name}, {count} captures of the calling thread's user stack \
@@ -324,15 +324,27 @@ fn parse_words(text: &str) -> Option<usize> {
     text.parse::<usize>().ok().filter(|n| (1..=MAX_SCAN_WORDS).contains(n))
 }
 
+/// The depth a capture starts at, which `stack_words=` overrides:
+/// [`LOGGED_WORDS`] for a line the program logged, where advapi32's
+/// copy of the record lies between the kernel and the program's own
+/// frames, and [`SCAN_WORDS`] for a call, where nothing does.
+const fn default_words(at_logged: bool) -> usize {
+    if at_logged { LOGGED_WORDS } else { SCAN_WORDS }
+}
+
 /// Sets how far up the caller's stack a capture reads (a `stack_words=`
 /// value). Ignored without `stack_at=`, as `stack_from=` is: a depth
 /// alone captures nothing, and saying so is more use than a silent
 /// setting.
 pub fn scan_words(text: &str) {
     let Some(n) = parse_words(text) else {
+        // What stands is the depth the capture armed, which is
+        // LOGGED_WORDS at stack_at=etw: naming SCAN_WORDS here would
+        // say 128 words where 512 are read.
+        let standing = WORDS.load(Ordering::Relaxed);
         warn!(
             "stack: stack_words={text} is not a number from 1 to \
-             {MAX_SCAN_WORDS}: the default {SCAN_WORDS} words stand"
+             {MAX_SCAN_WORDS}: the {standing} words armed now stand"
         );
         return;
     };
@@ -827,8 +839,8 @@ fn capture(
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_CAPTURES, MAX_CAPTURES, MAX_SCAN_WORDS, NAME_LEN, contains_ignore_case, holds_text,
-        parse, parse_words,
+        DEFAULT_CAPTURES, MAX_CAPTURES, MAX_SCAN_WORDS, NAME_LEN, contains_ignore_case,
+        default_words, holds_text, parse, parse_words,
     };
 
     /// An event as the DLL hands it over: values with no layout the
@@ -842,6 +854,21 @@ mod tests {
         }
         bytes.extend_from_slice(&[0x00, 0x2a, 0x00, 0x00]);
         bytes
+    }
+
+    #[test]
+    fn a_capture_starts_at_a_depth_the_option_would_accept() {
+        // Both defaults are depths `stack_words=` could have been typed
+        // with, so neither may be one the option refuses -- a capture
+        // that armed itself past MAX_SCAN_WORDS would read a depth no
+        // one can ask for and no refusal can name.
+        for at_logged in [false, true] {
+            let words = default_words(at_logged);
+            assert_eq!(parse_words(&alloc::format!("{words}")), Some(words));
+        }
+        // A logged line reads further up, because what lies in between
+        // is advapi32's copy of the whole record, not a frame or two.
+        assert!(default_words(true) > default_words(false));
     }
 
     #[test]
