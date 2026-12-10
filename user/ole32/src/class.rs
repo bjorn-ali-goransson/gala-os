@@ -38,8 +38,11 @@
 //! and write belong to the process, not to the object. In-process contexts
 //! answer and a local one is REGDB_E_CLASSNOTREG, there being no server; a
 //! property outside 1..=8, a value outside a property's enumeration and a
-//! Query with nowhere to put the answer are all E_INVALIDARG, and
-//! COMGLB_APPID is not readable (all of it measured, `com_test`). A value
+//! Query with nowhere to put the answer are all E_INVALIDARG (all of it
+//! measured, `com_test`). Every property in range reads back, COMGLB_APPID
+//! included: the pinned build answers its Query, where a later build
+//! refuses the read with E_FAIL, so what a fresh process reads for it is
+//! not pinned -- only that the read is answered. A value
 //! is kept and read back and nothing acts on it: gala has no exception
 //! handling to turn off, no RPC thread pool and no unmarshaling to police.
 
@@ -114,8 +117,6 @@ pub(crate) fn thread_id() -> u32 {
 const IID_ICLASSFACTORY: Guid = ole_iid(1);
 const CLSID_GLOBALOPTIONS: Guid = ole_iid(0x34b);
 const IID_IGLOBALOPTIONS: Guid = ole_iid(0x15b);
-const COMGLB_APPID: u32 = 2;
-const E_FAIL: HResult = 0x8000_4005u32 as i32;
 const CLASS_E_NOAGGREGATION: HResult = 0x8004_0110u32 as i32;
 const CO_E_NOTINITIALIZED: HResult = 0x8004_01f0u32 as i32;
 const REGDB_E_CLASSNOTREG: HResult = 0x8004_0154u32 as i32;
@@ -901,7 +902,7 @@ pub(crate) fn revoke_apartment(thread: u32) {
 static OPTIONS: [AtomicUsize; 9] = [
     AtomicUsize::new(0),
     AtomicUsize::new(0), // COMGLB_EXCEPTION_HANDLING: HANDLE
-    AtomicUsize::new(0), // COMGLB_APPID: never read back
+    AtomicUsize::new(0), // COMGLB_APPID
     AtomicUsize::new(1), // COMGLB_RPC_THREADPOOL_SETTING: PRIVATE_POOL
     AtomicUsize::new(0), // COMGLB_RO_SETTINGS
     AtomicUsize::new(2), // COMGLB_UNMARSHALING_POLICY: HYBRID
@@ -1106,8 +1107,9 @@ extern "system" fn options_set(_this: *mut GlobalOptions, property: u32, value: 
     super::S_OK
 }
 
-/// IGlobalOptions::Query. COMGLB_APPID is not readable at all, as on
-/// Windows, and a call with nowhere to put the answer is E_INVALIDARG.
+/// IGlobalOptions::Query. Every property in range reads back the value the
+/// process keeps, COMGLB_APPID included, and a call with nowhere to put the
+/// answer is E_INVALIDARG.
 extern "system" fn options_get(
     _this: *mut GlobalOptions,
     property: u32,
@@ -1120,9 +1122,6 @@ extern "system" fn options_get(
         missing(b"ole32.dll!IGlobalOptions::Query(not a property)", u64::from(property));
         return E_INVALIDARG;
     };
-    if property == COMGLB_APPID {
-        return E_FAIL;
-    }
     // SAFETY: the caller's output.
     unsafe { value.write(slot.load(Ordering::Relaxed)) };
     super::S_OK

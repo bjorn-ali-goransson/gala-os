@@ -873,7 +873,10 @@ fn global_options(c: &mut Checks) -> Result<(), u32> {
             c.eq(v as u64, want)?;
         }
         let mut v = 7usize;
-        c.eq(hr(global_query(g, 2, &mut v)), 0x8000_4005)?; // E_FAIL: COMGLB_APPID
+        // COMGLB_APPID: the pinned build answers the read, a later build
+        // refuses it with E_FAIL, so only the answer is checked here and
+        // not the value a fresh process reads for it.
+        c.eq(hr(global_query(g, 2, &mut v)), S_OK)?;
         for property in [0u32, 9, 10] {
             let mut v = 7usize;
             c.eq(hr(global_query(g, property, &mut v)), E_INVALIDARG)?;
