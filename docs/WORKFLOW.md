@@ -86,11 +86,13 @@ cargo xtask gen-trace       # refresh gala's DLLs' traced slots (CI compares)
 Some of what is checked in is generated from the rest of it, so that a
 property holds by construction rather than by everyone remembering: the
 test binaries in `user/bin` (`export-tests`), the Linux transcripts in
-`user/lx` (`lx-expect`), and the traced vtable slots of gala's DLLs
-(`gen-trace`). Each has the same shape. The generator writes into the
-working tree, the result is committed with the change that caused it, and
-CI runs the generator again and fails on a diff -- so a generated file
-that does not match its source is a failed build, not a silence.
+`user/lx` (`lx-expect`), the traced vtable slots of gala's DLLs
+(`gen-trace`), and kernel32's code page and character-class tables
+(`tools/nls_codepages.py`). Each has the same shape. The generator
+writes into the working tree, the result is committed with the change
+that caused it, and CI runs the generator again and fails on a diff --
+so a generated file that does not match its source is a failed build,
+not a silence.
 
 `gen-trace` (`xtask/src/gentrace.rs`) is the newest: it reads each DLL's
 vtable slot lists, writes a wrapper per slot that records the first call
@@ -107,6 +109,23 @@ a prefix and names each slot itself with `fn`, as xmllite's twenty-three
 do.
 Pitfall: do not edit below the marker -- the next `gen-trace` throws it
 away. Change the function it wraps, or the directives, instead.
+
+`tools/nls_codepages.py` writes `user/kernel32/src/codepages/tables.rs`:
+the single-byte code pages kernel32 converts through and
+GetStringTypeW's CT_CTYPE2/CT_CTYPE3 classes, from
+`tools/nls_codepages.json`. Both are checked in, and the JSON is the
+measurement: `python -I tools/nls_codepages.py --measure` on a Windows
+machine calls MultiByteToWideChar for all 256 bytes of every page the
+script's `PAGES` names, GetCPInfoExW for each page's name and
+GetStringTypeW over the whole Basic Multilingual Plane, and rewrites it.
+That mode is the only part that needs Windows, so writing the Rust runs
+anywhere and CI re-runs it and diffs (`python3 -I
+tools/nls_codepages.py > user/kernel32/src/codepages/tables.rs`). Adding
+a page is a line in `PAGES` and a `--measure` run. Nothing in the JSON is
+the measuring machine's own configuration: every page is named there and
+none is read from GetACP or GetOEMCP, so a machine with another ANSI code
+page measures the same bytes.
+
   - `boot (i/6)`: every boot scenario, dealt out over six runners with
     `XTASK_SHARD=i/n` (`cargo xtask boot-test` boots the i-th of n
     round-robin shares of the planned VMs; a batch stays in one share,
