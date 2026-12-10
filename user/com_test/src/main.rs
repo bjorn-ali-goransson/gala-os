@@ -431,8 +431,7 @@ impl Checks {
         if got != want {
             out(b"com_test: want ");
             out(&hex64(want));
-            out(b"
-");
+            out(b"\r\n");
         }
         self.ok(got == want, got)
     }
@@ -1012,11 +1011,18 @@ fn automation(c: &mut Checks) -> Result<(), u32> {
         c.ok(!(*sa).data.is_null() && (*sa).element_size == 0, (*sa).element_size.into())?;
         c.eq(hr(SafeArrayDestroy(sa)), S_OK)?;
 
-        // Error info: none set.
+        // Error info: none set. The slot is emptied first rather
+        // than assumed empty -- on Windows the out-of-process ask for
+        // CLSID_GlobalOptions in `global_options` above answers
+        // REGDB_E_CLASSNOTREG and originates an IErrorInfo on the
+        // thread, where gala's class store leaves the slot alone
+        // (measured; ARCHITECTURE "ole32"). A test section that reads
+        // the slot has to put it in a known state, or it is testing
+        // whichever call ran before it.
+        c.eq(hr(SetErrorInfo(0, core::ptr::null_mut())), S_OK)?;
         let mut info = 7 as *mut c_void;
         c.eq(hr(GetErrorInfo(0, &mut info)), S_FALSE)?;
         c.ok(info.is_null(), 0)?;
-        c.eq(hr(SetErrorInfo(0, core::ptr::null_mut())), S_OK)?;
 
         // 12.345 as a currency (four decimal places, scaled by 10000).
         let dec = Decimal { reserved: 0, scale: 3, sign: 0, hi: 0, lo: 12345 };

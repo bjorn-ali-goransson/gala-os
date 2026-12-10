@@ -159,6 +159,20 @@ page measures the same bytes.
     (a debugger: exception code, module+offset, address, the first-chance
     exceptions before it), into the summary and `faults.md` in the
     artifact; one that does not crash again says so.
+    When that failure line is all you have, do not wait out another
+    run: the programs in `user/bin` are ordinary Windows .exe files, so
+    the one that failed runs on the development machine's own Windows
+    and prints the same check number in a second
+    (`user/bin/<program>.exe`, exit status the check number). The
+    verdict the job reached is reproduced locally with
+    `python user/windows/ci_summary.py <the artifact's windows.json>
+    --baseline user/windows/ci-passing.txt`, which names the programs
+    the baseline expects to pass and which of them did not. Two
+    cautions: the development machine is usually not the pinned build,
+    so an answer that differs between builds is only settled by the
+    job; and a COM or locale answer can depend on what the process did
+    before the call, so reproduce the program, not a probe of the one
+    call.
 - Commit messages pass through the shell: do not put backticks in a
   double-quoted `-m`; use a heredoc with `-F -`.
 - Borrowed code or a new dependency gets a `THIRD_PARTY.md` entry in the

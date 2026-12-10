@@ -7738,7 +7738,13 @@ What CoreCLR imports, and what UI Automation needs (`com_test`,
   answered here: the in-process contexts answer and CLSCTX_LOCAL_SERVER
   on its own is REGDB_E_CLASSNOTREG, there being no server; the class
   object is an IClassFactory and an IUnknown and nothing else, and its
-  instances are IGlobalOptions and IUnknown and nothing else; every
+  instances are IGlobalOptions and IUnknown and nothing else. That
+  out-of-process refusal also originates an IErrorInfo on the calling
+  thread on Windows, where gala's class store leaves the thread's error
+  slot alone (measured): a divergence rather than a limit anything has
+  asked for, and the reason a test section that reads the slot empties
+  it first instead of assuming no earlier call failed (`com_test`).
+  Every
   CreateInstance is its own object over state that belongs to the
   process, so an object made after a Set reads what was set; the
   properties are 1..=8 and a number outside that range is E_INVALIDARG,
