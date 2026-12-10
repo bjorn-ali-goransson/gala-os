@@ -23854,7 +23854,9 @@ ROADMAP.
 - Struct layouts are written by hand, not generated with bindgen.
 - Bootloader-reclaimable memory is not reclaimed (it must not be reused
   until the boot info that lives there has been copied out).
-- No service process is ever started ("The service control manager").
+- No user-mode services process: the service control manager is the
+  kernel's, and a service that asks to share a process is run alone
+  instead, there being no host for it ("The service control manager").
 - No Windows drivers (ROADMAP Later, DR). The invariant they keep from
   the start: a third-party driver never runs unsupervised in gala's
   kernel address space; a driver crash restarts its host, and kernel
