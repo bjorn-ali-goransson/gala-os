@@ -1601,6 +1601,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_schannel_test", "x86/ncrypt.dll", "Windows/SysWOW64"),
     ("wow64_schannel_test", "x86/secur32.dll", "Windows/SysWOW64"),
     ("wow64_schannel_test", "x86/schannel.dll", "Windows/SysWOW64"),
+    // HTTP carried by the host (user/hosthttp_test; the wasm scenario
+    // wasm_hosthttp: the page's fetch).
+    ("hosthttp_test", "winhttp.dll", "Windows/System32"),
+    ("hosthttp_test", "wininet.dll", "Windows/System32"),
     ("wininet_test", "msvcrt.dll", "Windows/System32"),
     ("wininet_test", "wininet.dll", "Windows/System32"),
     ("wininet_test", "user/bin/wininet_test.exe", "gala"),
@@ -3782,6 +3786,7 @@ const USER_PROGRAMS: &[&str] = &[
     "windowscodecs_test",
     "d2d1_test",
     "trace_from_test",
+    "hosthttp_test",
     "winhttp_cb_test",
     "runas_test",
     "combase_test",

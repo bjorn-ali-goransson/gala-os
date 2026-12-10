@@ -250,6 +250,15 @@ pub struct Conn {
     target: Vec<u16>,
     send_timeout: i32,
     pub receive_timeout: i32,
+    /// The host carries it instead of a socket (`crate::host`: gala in a
+    /// browser); then `socket`, `tls` and Winsock are not used.
+    host: Option<crate::host::Exchange>,
+}
+
+/// A time-out in milliseconds as the host's wait takes it (-1, the
+/// stack's own, is "no limit": as long as a u32 says).
+fn host_timeout(ms: i32) -> u32 {
+    if ms < 0 { u32::MAX } else { ms as u32 }
 }
 
 /// Where a connection goes and how.
@@ -275,6 +284,25 @@ impl Conn {
     /// Resolves the host, connects to its addresses in turn and, for
     /// https, makes the TLS handshake.
     pub fn open(t: &Target) -> Result<Conn, u32> {
+        if crate::host::offered() {
+            let exchange = crate::host::Exchange::new(
+                t.dll,
+                t.secure,
+                t.host,
+                t.port,
+                host_timeout(t.receive_timeout),
+            )?;
+            return Ok(Conn {
+                dll: t.dll,
+                socket: usize::MAX,
+                tls: None,
+                raw: Vec::new(),
+                target: Vec::new(),
+                send_timeout: t.send_timeout,
+                receive_timeout: t.receive_timeout,
+                host: Some(exchange),
+            });
+        }
         // SAFETY: Winsock's start, balanced by Drop's WSACleanup.
         let started = unsafe {
             let mut data: WsaData = core::mem::zeroed();
@@ -292,6 +320,7 @@ impl Conn {
             target: Vec::new(),
             send_timeout: t.send_timeout,
             receive_timeout: t.receive_timeout,
+            host: None,
         };
         let (socket, address) = connect_to(t)?;
         conn.socket = socket;
@@ -316,6 +345,9 @@ impl Conn {
     pub fn set_timeouts(&mut self, send: i32, receive: i32) {
         self.send_timeout = send;
         self.receive_timeout = receive;
+        if let Some(h) = self.host.as_mut() {
+            h.timeout_ms = host_timeout(receive);
+        }
     }
 
     /// Whether an idle connection can carry another request: nothing
@@ -323,6 +355,10 @@ impl Conn {
     /// or bytes no request asked for), no TLS bytes are left over, and
     /// no close_notify came.
     pub fn idle_ok(&self) -> bool {
+        // The host's exchanges carry one request each.
+        if self.host.is_some() {
+            return false;
+        }
         if !self.raw.is_empty() || self.tls.as_ref().is_some_and(|t| t.closed) {
             return false;
         }
@@ -530,6 +566,9 @@ impl Conn {
 
     /// Sends `data` (as TLS records on https).
     pub fn write(&mut self, data: &[u8]) -> Result<(), u32> {
+        if let Some(h) = self.host.as_mut() {
+            return h.write(data);
+        }
         let Some(tls) = self.tls.as_mut() else {
             return self.send_all(data);
         };
@@ -575,6 +614,9 @@ impl Conn {
     /// Appends the next plaintext the server sends to `out`; Ok(true)
     /// when it closed (or sent close_notify) instead.
     pub fn read(&mut self, out: &mut Vec<u8>) -> Result<bool, u32> {
+        if let Some(h) = self.host.as_mut() {
+            return h.read(out);
+        }
         if self.tls.is_none() {
             return Ok(self.recv_into(out)? == 0);
         }
@@ -655,6 +697,11 @@ impl Conn {
 
 impl Drop for Conn {
     fn drop(&mut self) {
+        if self.host.is_some() {
+            // No socket and no WSAStartup to balance (the exchange closes
+            // its own handle).
+            return;
+        }
         // SAFETY: our handles.
         unsafe {
             if let Some(tls) = self.tls.as_mut() {

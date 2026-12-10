@@ -867,6 +867,9 @@ fn check_object(
         | ObjectBody::NullDevice
         | ObjectBody::MupDevice
         | ObjectBody::Null(_) => return Err(refuse("a device handle")),
+        // The host's request lives in the browser's page, which a
+        // handover does not carry.
+        ObjectBody::HostHttp(_) => return Err(refuse("an HTTP request the host carries")),
     }
     Ok(())
 }

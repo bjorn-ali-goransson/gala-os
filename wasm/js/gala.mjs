@@ -10,6 +10,8 @@
 // log and what the page itself reports, `out(bytes)` for programs' console
 // output.
 
+import { HttpHost } from './http.mjs';
+
 // The web block's words (kernel/src/web/block.rs `Block`; its VERSION).
 export const BLOCK = {
   magic: 0,
@@ -233,7 +235,11 @@ export class Gala {
   // or none; onDone(status): `run=` ended with that exit status.
   // poolSize: started Workers kept waiting for a thread (0: none, every
   // thread waits for its Worker to start).
-  constructor({ bytes, cmdline, bundle, makeWorker, log, out, onTrap, onExit, onDone, poolSize }) {
+  // onHttpFailure({ method, url, failure }): a request a program made that
+  // the page's fetch could not carry (http.mjs's failures); httpProxy: a
+  // URL prefix every such request goes through (a CORS proxy the person
+  // chose), or ''.
+  constructor({ bytes, cmdline, bundle, makeWorker, log, out, onTrap, onExit, onDone, poolSize, onHttpFailure, httpProxy }) {
     this.module = new WebAssembly.Module(bytes);
     const limits = memoryLimits(bytes);
     if (!limits.shared) throw new Error('the module\'s memory is not shared (built without atomics?)');
@@ -268,6 +274,7 @@ export class Gala {
     this.poolStarting = 0;
     this.poolTaken = 0;
     this.rejoined = 0;
+    this.http = new HttpHost({ memory: this.memory, log, onFailure: onHttpFailure, proxy: httpProxy ?? '' });
   }
 
   // The memory's words (made again when it grew).
@@ -393,6 +400,9 @@ export class Gala {
       }
       case 'done':
         this.onDone(m.status);
+        break;
+      case 'http':
+        this.http.handle(m);
         break;
       case 'trap':
         // The Worker logged it; the whole kernel is now suspect.

@@ -1181,6 +1181,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hosthttp_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "hostnet_test"
 version = "0.1.0"
 

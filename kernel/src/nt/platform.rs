@@ -330,6 +330,34 @@ pub trait Firmware {
     }
 }
 
+/// HTTP the host carries (nt::hosthttp): the browser's fetch. Not
+/// offered by default (the machine's own network, if any, is AFD's).
+pub trait Network {
+    /// Whether requests can be carried by the host.
+    fn http_offered() -> bool {
+        false
+    }
+    /// Starts `request` (hosthttp's form for the host), waiting at most
+    /// `timeout_ms` for the response's head: the exchange's id and the head
+    /// as the host gives it.
+    fn http_start(
+        _request: &[u8],
+        _timeout_ms: u32,
+    ) -> Result<(usize, alloc::vec::Vec<u8>), super::hosthttp::Failure> {
+        Err(super::hosthttp::Failure::NotOffered)
+    }
+    /// The next of the body into `buf` (0: its end).
+    fn http_read(
+        _id: usize,
+        _buf: &mut [u8],
+        _timeout_ms: u32,
+    ) -> Result<usize, super::hosthttp::Failure> {
+        Err(super::hosthttp::Failure::NotOffered)
+    }
+    /// Ends the exchange (none of its operations is outstanding).
+    fn http_close(_id: usize) {}
+}
+
 // The NT layer's calls. Thin and inlined: the kernel implementation costs
 // nothing over calling it directly.
 
@@ -613,4 +641,28 @@ pub fn frame_gone(pixels: usize) {
 #[inline]
 pub fn smbios() -> Option<Smbios> {
     <P as Firmware>::smbios()
+}
+
+#[inline]
+pub fn http_offered() -> bool {
+    <P as Network>::http_offered()
+}
+#[inline]
+pub fn http_start(
+    request: &[u8],
+    timeout_ms: u32,
+) -> Result<(usize, alloc::vec::Vec<u8>), super::hosthttp::Failure> {
+    <P as Network>::http_start(request, timeout_ms)
+}
+#[inline]
+pub fn http_read(
+    id: usize,
+    buf: &mut [u8],
+    timeout_ms: u32,
+) -> Result<usize, super::hosthttp::Failure> {
+    <P as Network>::http_read(id, buf, timeout_ms)
+}
+#[inline]
+pub fn http_close(id: usize) {
+    <P as Network>::http_close(id)
 }

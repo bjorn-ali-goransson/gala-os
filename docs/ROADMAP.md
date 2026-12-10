@@ -6588,7 +6588,7 @@ third execution of the suite in CI's `wasm` job; threads start on a
 pool of started Workers; GUI programs on the canvas, started from the
 desktop: gui_test, File Explorer, Task Manager), 6 under way (hot code
 translated to WebAssembly: `x64wasm=on`, the default). The design below
-is ARCHITECTURE "The web platform", "The translator to WebAssembly",
+is ARCHITECTURE "The web platform", "HTTP carried by the host", "The translator to WebAssembly",
 "The x86-64 interpreter" and docs/GALA_WEB.md; what stays to do is
 milestones 2, 4 and 6, and the page checked in Firefox and Safari.
 
@@ -6811,6 +6811,19 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
          module ran when a page was unmapped between the two).
    3. Workers as CPUs; gala's system DLLs built native, called from
       emulated code (XT step 3's boundary).
+
+**Networking**: done at the request level: WinHTTP's and WinINet's
+requests are the page's `fetch` (ARCHITECTURE "HTTP carried by the
+host", `wasm_hosthttp`); a request the browser will not carry (CORS,
+no answer, plain http from the https page) fails with
+ERROR_WINHTTP_CANNOT_CONNECT and the page tells the person, who can set
+a CORS proxy. Not done, by choice for now (the owner): sockets
+(Winsock, and so FTP, SFTP and programs with their own HTTP), which a
+browser page cannot open (a relay over WebSocket would be the way).
+Open: redirects as WinHTTP's options ask (the browser follows them),
+the resolve and connect status callbacks, interrupting a thread that
+waits on the host, chunked request bodies, the page checked against a
+real program's download (an installer's).
 
 **Done when**: milestone 5's page boots gala and runs a GUI program in
 a current Chrome, Firefox and Safari.

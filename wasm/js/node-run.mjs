@@ -4,7 +4,9 @@
 //   node wasm/js/node-run.mjs [--bundle=<file>] <module.wasm> [<command line>]
 //
 // --bundle=<file>: the files `run=` runs and loads (xtask's wasm::bundle;
-// kernel/src/web/bundle.rs). When `run=` ends, node-run exits with the
+// kernel/src/web/bundle.rs). `{http_port}` in the command line starts the
+// test HTTP server below on 127.0.0.1 and stands for its port (programs'
+// requests are carried by Node's fetch: wasm/js/http.mjs). When `run=` ends, node-run exits with the
 // last program's exit status (its low byte; 1 for a status whose low byte
 // is 0).
 //
@@ -22,17 +24,30 @@
 // for them, and xtask reads the log up to it (xtask/src/wasm.rs).
 
 import { Worker } from 'node:worker_threads';
+import { testServer } from './test-server.mjs';
 import { readFileSync, writeFileSync, writeSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { Gala, CONTROL, hostArch, toPPM } from './gala.mjs';
 
 const argv = process.argv.slice(2);
 const bundleArg = argv.find((a) => a.startsWith('--bundle='));
-const [modulePath, cmdline = ''] = argv.filter((a) => !a.startsWith('--bundle='));
+const [modulePath, givenCmdline = ''] = argv.filter((a) => !a.startsWith('--bundle='));
 if (!modulePath) {
   process.stderr.write('usage: node node-run.mjs [--bundle=<file>] <module.wasm> [<command line>]\n');
   process.exit(64);
 }
+// The test HTTP server (test-server.mjs), when the command line asks for
+// its port.
+async function httpServer() {
+  const server = await testServer({ log: (text) => writeSync(2, text) });
+  server.unref();
+  return server.address().port;
+}
+
+const cmdline = givenCmdline.includes('{http_port}')
+  ? givenCmdline.replaceAll('{http_port}', String(await httpServer()))
+  : givenCmdline;
+
 const bundle = bundleArg ? new Uint8Array(readFileSync(bundleArg.slice('--bundle='.length))) : null;
 
 // How long a command may wait for the kernel (xtask waits a little longer).
@@ -60,6 +75,7 @@ const gala = new Gala({
     log('web: page: a kernel thread trapped; the run ends (exit status 2)\n');
     process.exit(2);
   },
+  onHttpFailure: ({ method, url, failure }) => log(`web: page: http: ${method} ${url} not carried (failure ${failure})\n`),
 });
 log(`web: page: Node ${process.version}, memory ${gala.memory.buffer.byteLength >> 20} MiB at start, ${gala.cpus} CPUs${bundle ? `, a bundle of ${bundle.byteLength} bytes` : ''}\n`);
 gala.start(await hostArch());

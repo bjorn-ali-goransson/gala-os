@@ -23,6 +23,7 @@ export function tryTexts(lang: Lang) {
   const m = browser.messages;
   return {
     messages: Object.fromEntries(Object.entries(m).map(([k, v]) => [k, t(v)])) as typeof m,
+    net: Object.fromEntries(Object.entries(browser.net).map(([k, v]) => [k, t(v)])) as typeof browser.net,
     showLog: t(browser.showLog),
     hideLog: t(browser.hideLog),
   };
@@ -102,6 +103,19 @@ function Try({ info }: { info: PageInfo }) {
           <button className="btn btn-quiet" id="dump" type="button" disabled hidden>
             {t(browser.dump)}
           </button>
+        </div>
+        <div className="try-net" id="net" role="alert" hidden>
+          <p id="net-text"></p>
+          <form className="try-net-form" id="net-form">
+            <label htmlFor="net-proxy">{t(browser.net.proxy)}</label>
+            <input id="net-proxy" type="url" dir="ltr" placeholder="https://…/" />
+            <button className="btn" type="submit">
+              {t(browser.net.use)}
+            </button>
+            <button className="btn btn-quiet" id="net-close" type="button">
+              {t(browser.net.close)}
+            </button>
+          </form>
         </div>
         <pre className="try-log" id="log" dir="ltr" hidden></pre>
       </main>
