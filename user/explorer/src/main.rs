@@ -932,7 +932,7 @@ impl State {
             Command::NewFolder => self.new_folder(),
             Command::Copy => self.copy(),
             Command::Paste => self.paste(),
-            Command::Delete => self.delete(),
+            Command::Delete => self.delete(false),
             Command::Properties => self.properties(),
             Command::Terminal => self.terminal(),
         }
@@ -1099,7 +1099,9 @@ impl State {
         self.resort();
     }
 
-    fn delete(&mut self) {
+    /// Delete puts the item in the Recycle Bin; `for_good` (Shift+Delete)
+    /// deletes it, as Windows' Explorer does.
+    fn delete(&mut self, for_good: bool) {
         let Some(e) = self.selected_entry() else { return };
         if !matches!(e.kind, Kind::File | Kind::Folder) {
             return;
@@ -1108,13 +1110,14 @@ impl State {
         let mut from: Vec<u16> = path.encode_utf16().collect();
         from.push(0);
         from.push(0);
-        // FO_DELETE, FOF_ALLOWUNDO (the Recycle Bin) | FOF_NOCONFIRMATION.
+        // FO_DELETE, FOF_NOCONFIRMATION, and FOF_ALLOWUNDO for the
+        // Recycle Bin (shell32's `recycle.rs`).
         let mut op = FileOp {
             window: self.hwnd,
             func: 3,
             from: from.as_ptr(),
             to: core::ptr::null(),
-            flags: 0x0040 | 0x0010,
+            flags: if for_good { 0x0010 } else { 0x0040 | 0x0010 },
             aborted: 0,
             mappings: core::ptr::null_mut(),
             title: core::ptr::null(),
@@ -1123,7 +1126,8 @@ impl State {
         let r = unsafe { SHFileOperationW(&mut op) };
         let mut s = String::from("delete ");
         s.push_str(&path);
-        let _ = write!(s, ": {r}");
+        let where_to = if for_good { "for good" } else { "to the Recycle Bin" };
+        let _ = write!(s, " {where_to}: {r}");
         log(&s);
         self.selected = None;
         self.reload();
@@ -1773,7 +1777,7 @@ fn key(s: &mut State, vk: usize) -> bool {
             s.reload();
             s.resort();
         }
-        VK_DELETE if s.editing.is_none() => s.delete(),
+        VK_DELETE if s.editing.is_none() => s.delete(shift),
         VK_UP | VK_DOWN if s.editing.is_none() => {
             let at = s.selected_index().and_then(|i| s.rows.iter().position(|&r| r == i));
             let next = match (at, vk) {

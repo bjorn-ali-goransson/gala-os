@@ -15834,6 +15834,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "wsl: bb: imported",
             "explorer_test: plumbing ok",
             "explorer_test: namespace ok",
+            "explorer_test: rest ok",
             "explorer_test: ready",
             "desktop: Win+E: File Explorer",
             "explorer: navigate ::{20D04FE0-3AEA-1069-A2D8-08002B30309D} (",
