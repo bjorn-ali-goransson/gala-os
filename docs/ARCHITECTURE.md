@@ -8873,6 +8873,119 @@ of their own, clients of it) is the yardstick.
   exception 0xC06D007F with `dll!function` in the ledger as a missing
   export.
 
+### Gap reports
+
+A gap is only useful if someone reads it, and on a machine that is not
+ours the ledger's dump goes into a serial log nobody will ever see. So
+the kernel keeps it: after a `run=` program that hit a gap or did not
+end well, `nt::gapreport::after_program` writes one report -- the
+ledger's rows for that program, what the run was and how it ended -- as
+a JSON file in `C:\gala\reports`, which `gala gaps` reads (ROADMAP
+GR step 1). **Nothing sends it anywhere**: the sending half needs the
+machine owner's consent and a design of its own (GR steps 2-4), and a
+report is redacted when it is *written*, not when it is sent, so the
+file on disk is already what could be posted.
+
+- **One snapshot feeds both.** `ledger::dump_keeping` prints the
+  `ledger:` lines and hands the same rows to the report, so the file
+  and the log cannot disagree about what a program asked for. The dump
+  clears the table, which is what makes a report one program's. The
+  `?except` rows are left out of the report: a developer's
+  `ledger_except=` is about the table they are reading, not about what
+  the machine asked for.
+- **What a report holds**: its id, gala's version, the uptime at which
+  it was written, the program's name, the outcome (exited with a
+  status, ended without one, or could not be started), the machine's
+  shape (CPU count, memory, firmware -- no name), the number of gaps,
+  the ledger's rows (service, what, detail, hits, first and last tick)
+  and what redaction took out, by kind. One JSON object per line, so
+  the file is both postable and readable, and a row that would not fit
+  the byte cap is counted (`rows_left_out`) rather than written
+  half-way.
+- **A clean run leaves nothing.** A report is written when the program
+  did not exit 0 or when some row is a gap; `reached`, `other` and
+  `waited` are not gaps (OBSERVABILITY "Missing-features ledger"), so
+  a program that only walked paths gala answers leaves no file.
+- **Bounded, like every other record here**: 8 reports and 192 KiB
+  together, the oldest dropped first and each drop logged and counted;
+  one report at most 32 KiB. `no_gap_reports` turns the whole thing
+  off.
+
+### What a gap report must not carry
+
+A report is built for strangers to read, so it has to say what a
+program asked for without saying whose machine asked. `nt::redact` is
+what makes that true, and it is a transformation of a row's text and
+not a filter over whole rows: the machine-local datum is almost always
+*inside* the useful string -- the owner's name in a path a program
+opened, a screen size in the capabilities a text layout read -- so
+dropping the row would drop the gap with it. The rule that decides the
+hard cases: **over-redaction costs a row some of its use;
+under-redaction is a defect.**
+
+Two engines, in this order:
+
+- **By value.** What this machine knows about itself
+  (`redact::Machine::here()`) is matched literally, longest value
+  first, and as a whole word where the value reads as one -- so the
+  owner's name is taken out of a path whatever surrounds it. This is
+  the only engine that can tell a machine's GUID from a CLSID: the two
+  have the same shape and only one of them may go. Today `here()`
+  reads the local accounts (`accounts::local_users()`), because gala
+  has no machine GUID, no volume GUID and no adapter names of its own
+  and its computer name is a compile-time constant. **Any such value
+  gala gains must be added there**: that is the one place the list
+  grows. A value the table has no room for is counted
+  (`values_left_out`) and the report says so, because redaction that
+  could not do all of its job must not look like redaction that did.
+- **By shape.** What the kernel cannot know by value it recognizes by
+  form, which is also what covers the kinds no API on this machine
+  reports: a path under a user profile, a local account's SID, a MAC
+  address, an IPv6 or IPv4 address, a labelled number (`pid 1234`,
+  `handle 0x1c0`, `code page 1251`), a named path component (under
+  `Sessions`, `WindowStations` or `Desktops`, and the desktop that
+  follows `WinSta0`), a font file, a credential name, a screen size, a
+  locale name and a `cp<n>` code page.
+
+Each kind, what it becomes, and why it is on the list:
+
+| Kind | Becomes | Why it must go |
+|---|---|---|
+| user name | `<user>` | names a person; the datum most often inside a path a program opened, and the one a reader of an issue would see first |
+| machine id | `<machine>` | a local SID's account-domain part, or a machine GUID, identifies one installation across every report it sends |
+| volume id | `<volume>` | a volume GUID is as good as a serial number for the disk the machine boots |
+| adapter name | `<adapter>` | the host's hardware, with its vendor and model |
+| MAC address | `<mac>` | a globally unique hardware id tied to one machine |
+| IP address | `<ip>` | names the machine's network, and a v6 address often the machine |
+| network name | `<network>` | an SSID or a domain name locates the machine and its owner's organization |
+| font | `<font>` | the installed-font inventory is a fingerprint; the row's point is that a font load failed, not which font it was |
+| handle, pid, thread id, session id | `<handle n>`, `<pid n>`, `<thread n>`, `<session n>` | local to one boot and worthless to a reader, but with the values in them two runs of the same program look like two different gaps |
+| window station, desktop | `<window station>`, `<desktop>` | a desktop name carries the logon session and sometimes the user's name |
+| credential name | `<credential>` | names a service the owner has an account with, and usually the account |
+| screen metrics | `<screen>` | a screen size, with a font list and a locale, is a fingerprint |
+| locale, code page | `<locale>`, `<code page>` | the owner's language and country |
+| address | `<address n>` | a user-mode address is one run's layout, and is kept stable only within a report |
+
+A numbered placeholder is **stable per report**: the first pid becomes
+`<pid 1>` and stays `<pid 1>` wherever it appears, so the report keeps
+the shape of the failure -- this handle is that handle, these two rows
+are the same thread -- without the value. 64 of each kind are
+remembered; past that the number is `?`, which is a reader's cue that
+the run was busier than the report can say.
+
+Two things to know when reading one:
+
+- **A named stopgap**: the ledger does not record what *kind* a row's
+  `detail` is, so a detail that holds a user-mode address cannot be
+  found by shape. The two rows that put one there are listed by name
+  (`gapreport::ADDRESS_DETAILS`); the structural fix is for
+  `ledger::record` to carry the detail's kind, tracked in ROADMAP GR.
+- **Over-redaction, in a real run**: gala's own boot account is named
+  `gala`, so `C:/gala/...` in a row reads as a path under that
+  account's name and comes out `C:/<user>/...`. That is the rule above
+  doing its job, not a defect to patch with an exception for one
+  value.
+
 ## The event stream's transport
 
 `events=` writes JSON lines (`events.rs`); how they leave the machine
@@ -19022,7 +19135,9 @@ File Explorer, with the WSL distributions beside the drives. Code:
 `kernel/src/nt/wslfs.rs` (`\\wsl.localhost`: "The WSL facade"),
 `user/shellns` (the namespace's model, host-tested with `cargo test -p
 shellns`), `user/shell32/src/namespace.rs` (IShellFolder, IShellItem and
-the item ID list functions), `user/explorer` (gala's `explorer.exe`: the
+the item ID list functions) with `props.rs` (property stores),
+`ctxmenu.rs` (context menus and data objects) and `recycle.rs` (the
+Recycle Bin's store), `user/explorer` (gala's `explorer.exe`: the
 library is the view's model, `cargo test -p explorer`; `main.rs` the
 window), `nt::desktop` (Win+E, the start menu's tile). Test:
 `explorer_test`, scenario `explorer` (screen check `EXPLORER_SCREEN`).
@@ -19031,13 +19146,21 @@ window), `nt::desktop` (Win+E, the start menu's tile). Test:
 
 - **The tree**: the desktop (the empty list) holds This PC
   (`::{20D04FE0-3AEA-1069-A2D8-08002B30309D}`, the drives
-  GetLogicalDrives names, each "<label> (C:)" or "Local Disk (C:)") and
+  GetLogicalDrives names, each "<label> (C:)" or "Local Disk (C:)"), the
+  Recycle Bin (`::{645FF040-5081-101B-9F08-00AA002F954E}`) and
   Linux (`::{B2B4A4D1-2754-4140-A2EB-9A76D9D7CDC6}`, WSL's folder: listed
   when a distribution is registered), which holds each distribution
   registered for the user (HKCU\...\Lxss, State 1) by name; below a
   drive or a distribution, its files. gala's UI says "Linux"; the
   parsing names keep WSL's (`\\wsl.localhost\<distro>\...`; `\\wsl$` is
   parsed too).
+- **The user's own Desktop**: after those roots the desktop lists the
+  files of the user's Desktop directory (CSIDL_DESKTOPDIRECTORY), each
+  one SHITEMID below the empty list (a file-system item with no root
+  above it: `shellns::fs_path` resolves it against that directory), and
+  ParseDisplayName of a bare name on the desktop folder gives that
+  item. The same file also parses through This PC, from its path, as it
+  does on Windows, where one file is reachable both ways.
 - **Item ID lists** are gala's own (Windows' formats are not
   documented): one SHITEMID per level, `cb`, `b"gala"`, a kind (a root's
   CLSID, a drive letter, a file-system item's attributes and name, a
@@ -19091,13 +19214,68 @@ window), `nt::desktop` (Win+E, the start menu's tile). Test:
   When the command's program is `wsl.exe` and the document is in a
   distribution (`\\wsl.localhost\<d>\...`), `%1` is its Linux path: an
   association can run a Linux program on a Linux file.
-- **Limits** (each ledgered where met): BindToStorage,
-  CreateViewObject and GetUIObjectOf (context menus, data objects,
-  icons, IShellView), handlers other than the folder and its items
-  (`shell32.dll!IShellItem::BindToHandler`), IShellItem2 and property
-  stores, the Recycle Bin, network locations and libraries; the desktop
-  does not list the files of the user's Desktop directory;
-  SHBrowseForFolderW and IFileDialog do not use it yet (step 2's rest).
+- **The Recycle Bin** (`recycle.rs`): a namespace folder over the
+  store Windows uses, `C:\$Recycle.Bin\<the user's SID>` (the SID from
+  the process token, ConvertSidToStringSidW), a deleted item in two
+  files there, `$R<6 chars><ext>` (the item itself, moved) and
+  `$I<the same 6 chars><ext>` (its record). Only the directory and the
+  name conventions are Windows': the record's bytes are gala's own
+  format (NT's is not documented) - a version, the size, the FILETIME
+  of the delete, the name's length in UTF-16 units including its NUL,
+  then the path it came from. SHFileOperationW's FO_DELETE with
+  FOF_ALLOWUNDO puts an item away (the record written first, so a
+  failed move leaves nothing behind), without it the item is deleted;
+  the bin lists every drive's store, pairing each record with its `$R`
+  file and passing over a record whose file is gone. A deleted item's
+  display name is the path it came from, its editing name and
+  System.ItemNameDisplay the base name, its parsing name and
+  FILESYSPATH the `$R` file; it can be moved or deleted, not copied or
+  renamed (SFGAO). Restoring and emptying are step 1's rest.
+- **Property stores** (`props.rs`): an item's own properties, two ways
+  in to the same store - IShellItem2 (GetPropertyStore, GetProperty and
+  the typed getters GetString, GetUInt32, GetUInt64, GetFileTime,
+  GetInt32, GetBool) and SHGetPropertyStoreFromParsingName /
+  SHGetPropertyStoreFromIDList / BindToHandler(BHID_PropertyStore).
+  IPropertyStore answers GetCount, GetAt and GetValue over a copy taken
+  when the store is made; it is read-only (SetValue and Commit are
+  STG_E_ACCESSDENIED, as Windows answers for a file system item's
+  store), and a key it has no value for is S_OK with VT_EMPTY. The keys
+  are the shell's own measured set: System.ItemNameDisplay, ItemName,
+  ItemType and ItemTypeText (`fileinfo.rs` names the kind), FileName,
+  FileExtension, FileAttributes, Size, DateModified/Created/Accessed,
+  ItemDate, IsFolder, ParsingName and ParsingPath,
+  ItemFolderNameDisplay and ItemFolderPathDisplay, ItemPathDisplay,
+  System.Recycle.DeletedFrom and DateDeleted for a deleted item.
+  GetString writes a number out in decimal and GetUInt32 of a string is
+  TYPE_E_TYPEMISMATCH, a value the item has not is
+  HRESULT_FROM_WIN32(ERROR_NOT_FOUND) - each measured. Strings are
+  VT_LPWSTR (Windows' BHID_PropertyStore store answers some as VT_BSTR;
+  the text is the same).
+- **Context menus and data objects** (`ctxmenu.rs`):
+  IShellFolder::GetUIObjectOf and BindToHandler's BHID_SFUIObject and
+  BHID_DataObject hand out an IContextMenu or an IDataObject over the
+  children named. The menu holds the shell's own verbs - open, cut,
+  copy, delete, rename, properties for a file-system item, open and
+  properties for a virtual folder, delete and properties for a deleted
+  one - with open the default item (SetMenuDefaultItem);
+  QueryContextMenu returns how many it added, InvokeCommand takes a
+  verb or an offset (open runs ShellExecuteW, copy and cut fill the
+  clipboard as explorer.exe does, delete puts the item in the Recycle
+  Bin) and GetCommandString answers GCS_VERBA/W and GCS_HELPTEXTA/W.
+  The data object offers CF_HDROP (a DROPFILES of the paths) and
+  CFSTR_SHELLIDLIST (a CIDA: the parent's list and each child's), so a
+  program that pastes or receives a drop from gala's shell sees the same
+  two formats Windows' does; QueryGetData of another format is S_FALSE
+  (measured), GetData of one DV_E_FORMATETC.
+- **Limits** (each ledgered where met): BindToStorage and
+  CreateViewObject (no IShellView: gala's explorer.exe draws its own
+  view), icons through GetUIObjectOf (IExtractIconW) and IDropTarget,
+  handlers of BindToHandler other than those above
+  (`shell32.dll!IShellItem::BindToHandler`),
+  IPropertyDescriptionList, restoring an item from the Recycle Bin or
+  emptying it, a deleted folder's children, network locations and
+  libraries; SHBrowseForFolderW and IFileDialog do not use the
+  namespace yet (step 2's rest).
 
 ### The program (step 2)
 
@@ -19128,8 +19306,9 @@ window), `nt::desktop` (Win+E, the start menu's tile). Test:
 - **Operations** (step 3's start): Copy (Ctrl+C: the file as CF_HDROP on
   the clipboard), Cut (Ctrl+X: as Copy, and the paste of exactly those
   files moves them, FO_MOVE), Paste (Ctrl+V: SHFileOperationW's FO_COPY
-  into the folder), Rename (F2: the name typed, Enter; MoveFileW), Delete (SHFileOperationW's FO_DELETE: for good, as gala has
-  no Recycle Bin), New folder (Ctrl+Shift+N: "New folder", "New folder
+  into the folder), Rename (F2: the name typed, Enter; MoveFileW), Delete
+  (SHFileOperationW's FO_DELETE with FOF_ALLOWUNDO: into the Recycle
+  Bin; Shift+Delete for good), New folder (Ctrl+Shift+N: "New folder", "New folder
   (2)", ...), Open in Terminal (cmd.exe in a Windows folder; `wsl -d
   <distro> -- cd <dir> && exec /bin/sh -l` in a Linux one, in a new
   console), Properties (name, type, location, size, time; for a Linux

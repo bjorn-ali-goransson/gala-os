@@ -280,11 +280,11 @@ has a section under "Open items".
 | R8 | Chain of trust for updates | in progress | steps 2-6 built; Secure Boot next |
 | R9 | Live update, kernel included | in progress | handover milestones (a)-(e) done |
 | OT | OpenTelemetry as the telemetry model | in progress | OT1 done; OT2: threads on every event, the process tree; the kernel's own hooks take a screendump of each window as it goes up (`hook=window=shot`); next OT6's one query path for every session (`xtask observe`, `xtask query`) |
-| GR | Gap reports from real runs, straight to GitHub | planned | the ledger of a run that hit a gap or ended badly kept as a report, redacted, sent with the owner's consent, and turned into (or counted on) a `gap` issue; `gala gaps`, an intake beside the update feed |
+| GR | Gap reports from real runs, straight to GitHub | in progress | step 1 and redaction done: a program that hits a gap or does not end well leaves one redacted report in `C:\gala\reports` (`nt::gapreport`, `nt::redact`, `gaps_test`), and `gala gaps` lists, shows and removes them; nothing is sent anywhere yet -- consent, the `--github` path and the intake beside the update feed are next |
 | SU | Security updates: where fixes come from and how they reach machines | planned | gala's dependencies, its own code, Windows' advisories, vendors' security releases for installed applications; delivery through R8 |
 | CS | Crash-safe: no hard resets, a kind crash screen | planned | the kernel restarts itself through R9's handover; the last-resort path saves and explains |
 | TM | A task manager for Windows and Linux programs alike | in progress | steps 1-5 done (`taskmgr`, `taskstats`: one list of both personalities, gala's taskmgr.exe ending one of each, "Not responding", every metric's last minute as a sparkline, a Statistics view with each thread's p50/p95/p99 and where it waits, a Copy button that puts a view on the clipboard as text for an agent); inspection next (a process's threads with their stacks, its handles, Create dump file), then the statistics the kernel does not count yet (per-system-call latency, page faults, leak trends, lock contention) |
-| EX | A file explorer over every file system | in progress | steps 1-2 done (the drives and the WSL distributions in one tree) and part of 3-4 (`explorer`); next the namespace's rest (Desktop, Recycle Bin, context menus), file dialogs, drag and drop |
+| EX | A file explorer over every file system | in progress | steps 1-2 done (the drives and the WSL distributions in one tree, the user's Desktop, the Recycle Bin, property stores, context menus and data objects) and part of 3-4 (`explorer`, delete to the Recycle Bin); next restoring from the bin, file dialogs, drag and drop |
 | PK | `gala install` over winget manifests | in progress | zip/portable installs per user and machine-wide, NSIS installs and a real Inno Setup install (Inno Setup 7.1.1: installed with its Start menu shortcuts and `.iss` association, run, uninstalled), on the winget resolver (selection, dependencies, ARP matching); MSI and MSIX readers |
 | SN | Snapshots: whole machines, then single programs, from the command line | in progress | machine snapshots in xtask done (step 1); hot swapping gala's DLLs into a resumed snapshot done (step 1d: at your own risk, never a real run); the kernel too, alone or with DLLs in one plan (step 1e, the same rule); modules no process maps replaced whole and new ones added, every changed module taken by the flag alone (step 1f); next a failing CI run's snapshot as an artifact; program snapshots on R9's state format; `gala snapshot`, `restore`, `export`, `import` |
 | DR | Windows drivers, staged and isolated | later | |
@@ -8583,48 +8583,70 @@ caught where it happens and reaches the repository by itself, as a
 GitHub issue, so the work queue is fed by real runs and not only by
 ours. Nothing leaves a machine without its owner's consent.
 
-**Today**: the ledger is already the work queue and already names what
-was asked for: every gap a run hits is counted by (service, what,
-detail), with the names gala's own DLLs record through
-`GalaRecordMissing`, and dumped after each program, before `boot ok`
-and in a state dump (OBSERVABILITY "Missing-features ledger"). On a
-developer's machine `cargo xtask report` merges those lines over every
-scenario and real program into `target/report/ledger.md`, ranked by
-programs and hits. Everything after that is missing: on a machine that
-is not ours the dump is in a serial log nobody reads, nothing is kept
-across boots, nothing notices that a program died of a gap, and
-nothing can send one anywhere.
+**Today**: the ledger is the work queue and names what was asked for:
+every gap a run hits is counted by (service, what, detail), with the
+names gala's own DLLs record through `GalaRecordMissing`, and dumped
+after each program, before `boot ok` and in a state dump
+(OBSERVABILITY "Missing-features ledger"). On a developer's machine
+`cargo xtask report` merges those lines over every scenario and real
+program into `target/report/ledger.md`, ranked by programs and hits.
+A machine that is not ours now keeps the dump instead of losing it with
+the serial log: a `run=` program that hit a gap or did not end well
+leaves one report in `C:\gala\reports`, written from the same
+snapshot that printed the `ledger:` lines and redacted as it is written
+(`nt::gapreport`, `nt::redact`; ARCHITECTURE "Gap reports" and "What a
+gap report must not carry"), and `gala gaps` lists them, shows one and
+removes one. What is missing is everything that moves a report: there
+is no consent, no sender, no intake, and nothing yet reads a crash
+report or a failed DLL load into the outcome.
 
 **Next** (each step test first; the CLI before the desktop,
 priority 7):
-1. **A gap report on the machine.** The system writes the ledger's
-   lines as one report when a program had gaps or did not end well (a
-   nonzero exit, a crash report, a DLL that failed to load), into
-   `C:\gala\reports` as a bounded ring (a count and a byte budget,
-   the oldest dropped and the drop counted). A report holds the
-   program (name, its PE's version, its SHA-256), the gala build
-   (version, commit, channel), the outcome (exit status or crash code,
-   and the module the loader named if it named one), the ledger's lines
-   since that program started, and the machine's shape (CPU count,
-   memory, firmware, real or virtual; no name). Scenario: a program
-   that hits a gap and exits nonzero leaves exactly one report, whose
-   lines are the dump's.
-2. **Redaction, then consent.** A ledger name can carry the user's own
-   name (`C:\Users\<name>\...` in a path a program asked for), so a
-   report is redacted when it is written, not when it is sent:
-   `C:\Users\<name>` becomes `C:\Users\<user>`, and machine and
-   domain names, volume GUIDs and IP addresses go the same way, each
-   case fed through a test. Sending stays off until the machine's owner
-   turns it on (`gala gaps consent on`, or the question asked once by
-   the desktop), with the whole bundle readable first (`gala gaps show
-   <id>`, `--json` for exactly what would be posted).
-3. **The CLI.** `gala gaps` lists this machine's reports ranked as
-   `ledger.md` ranks them (what, how often, which programs), with
-   `show <id>`, `send [<id>]`, `consent on|off` and `prune`. It sends
+1. **A gap report on the machine.** *Done.* The kernel writes the
+   ledger's rows as one report when a program had gaps or did not end
+   well, into `C:\gala\reports` as a bounded ring (8 reports and
+   192 KiB, the oldest dropped and the drop counted; one report at
+   most 32 KiB, saying how many rows it left out). A report holds its
+   id, gala's version, the uptime, the program's name, the outcome
+   (exited with a status, ended without one, could not be started),
+   the machine's shape (CPU count, memory, firmware; no name), the
+   ledger's rows for that program and what redaction took out of it.
+   One JSON object per line, so the file is postable and readable;
+   `no_gap_reports` turns it off. `gaps_test` plants a gap for every
+   kind of machine-local datum and reads the report back. Left for
+   when something needs it: the program's PE version and SHA-256,
+   gala's commit and channel, whether the machine is real or virtual,
+   and the two outcomes the kernel does not yet feed in -- a crash
+   report's code and the module name a failed load gives.
+2. **Redaction, then consent.** Redaction is *done*: `nt::redact`
+   transforms a row's text (not a filter over whole rows -- the datum
+   is inside the useful string) by value and by shape, each kind with
+   a written-down replacement and a reason it is listed (ARCHITECTURE
+   "What a gap report must not carry"), and the report says by kind
+   what it took out. The report is redacted when it is **written**, so
+   that when sending is added nothing in the file needs redacting
+   again. One named stopgap: the ledger does not record what kind a
+   row's `detail` is, so the rows that put a user-mode address there
+   are listed by name (`gapreport::ADDRESS_DETAILS`) until
+   `ledger::record` carries the detail's kind. What is left is
+   consent: sending stays off until the machine's owner turns it on
+   (`gala gaps consent on`, or the question asked once by the
+   desktop), with the whole bundle readable first -- which `gala gaps
+   show <id> --json` already prints.
+3. **The CLI.** The local half is *done*: `gala gaps` lists this
+   machine's reports, `gala gaps show <id>` renders one (`--json`
+   prints the file as it is, which is what a sender would post) and
+   `gala gaps rm <id>|--all` removes one. Every listing says, in
+   words, that nothing has been sent anywhere, so a user is never left
+   guessing whether reading a report also posted it. Left: the ranking
+   `ledger.md` uses (what, how often, which programs) across reports,
+   and `send [<id>]`, `consent on|off` and `prune`. `send` goes
    through the intake (step 4) or, with `--github`, straight to the
    GitHub API with a token from the environment or `gh auth token`:
    that path is how we use it before the intake exists, and the
-   fallback when the intake is down.
+   fallback when the intake is down. **No sending path exists today,
+   not behind a flag**: it needs the owner's consent and a design of
+   its own.
 4. **The intake.** No credential belongs on a user's machine, so the
    device posts to a small service of ours beside the update feed
    (`reports.gala-os.com`, a worker in front of the same account, WS
@@ -9043,8 +9065,18 @@ check; ARCHITECTURE "The file explorer"):
   with paths and `\\wsl.localhost` names, Details and Icons views,
   sorting, search by name, opening with the association, Back and Up),
   Win+E and the start menu's tile.
+- Step 1's rest: the desktop lists the files of the user's Desktop
+  directory beside This PC and the Recycle Bin; the bin is a namespace
+  folder over a real store (`C:\$Recycle.Bin\<SID>`), which
+  SHFileOperationW's FOF_ALLOWUNDO fills; an item's property store two
+  ways in (IShellItem2 and SHGetPropertyStoreFromParsingName /
+  FromIDList); GetUIObjectOf's and BindToHandler's context menu
+  (IContextMenu: open, cut, copy, delete, rename, properties) and data
+  object (IDataObject: CF_HDROP and CFSTR_SHELLIDLIST, so another
+  program's drop and paste see gala's selection).
 - Of steps 3-4: copy (and cut) and paste through the clipboard
-  (CF_HDROP, SHFileOperationW), rename (F2), delete, new folder, Open in Terminal (cmd, or `wsl
+  (CF_HDROP, SHFileOperationW), rename (F2), delete (to the Recycle
+  Bin; Shift+Delete for good), new folder, Open in Terminal (cmd, or `wsl
   -d` in the Linux folder), Properties with the Linux permissions, and
   live updates (ReadDirectoryChangesW: a Linux process's new file shows
   without a refresh). The Done-when scenario runs: Explorer browses
@@ -9052,11 +9084,13 @@ check; ARCHITECTURE "The file explorer"):
   opens it with its program and sees a Linux-made file appear.
 
 **Next** (each test first, checked on the screen, screenshots):
-1. The namespace's rest: the files on the user's Desktop, the Recycle
-   Bin, IShellItem2 and property stores, GetUIObjectOf's context menus
-   and data objects (other programs' "Open folder" and drag sources);
-   Linux names Windows cannot hold mapped as WSL maps them; removable
-   and network volumes as they come.
+1. The namespace's rest: restoring a deleted item (the bin's Restore
+   verb and SHFileOperationW's undo) and emptying the bin
+   (SHEmptyRecycleBinW), a deleted folder's children below it in the
+   tree, CreateViewObject and IShellView (programs that host the
+   shell's own view), icons through GetUIObjectOf (IExtractIconW) and
+   IDropTarget; Linux names Windows cannot hold mapped as WSL maps
+   them; removable and network volumes as they come.
 2. The program's rest: SHBrowseForFolderW and IFileDialog as dialogs
    of this namespace (and "Open folder" in other programs), several
    selected items, rename in place, a tree that expands any folder.

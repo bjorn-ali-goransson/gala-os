@@ -522,6 +522,13 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     if let Some(spec) = cmdline.value("ledger_except") {
         nt::ledger::set_except(spec);
     }
+    // `no_gap_reports`: a boot that writes no gap report to
+    // C:\gala\reports (nt::gapreport). The reports are local and
+    // nothing sends them, so this is for a run that must leave the file
+    // system exactly as it found it.
+    if cmdline.flag("no_gap_reports") {
+        nt::gapreport::set_off();
+    }
     // `imports_in=<image>`: arm only the slots in that image -- the
     // `from` of a record -- which narrows a trace by the module a call
     // comes *from* where `imports=<program>!<dll>` narrows it by the
@@ -624,9 +631,12 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
             // manager's recovery actions restart a failed service.
             let restarts = restart_limit(cmdline.value("restart"), name);
             let mut attempt = 0u32;
+            // Every turn of the loop sets it; the last one is the
+            // run the report is of.
+            let mut outcome;
             loop {
                 let started = time::raw_monotonic_ns();
-                run_program(
+                outcome = run_program(
                     &info,
                     &cmdline,
                     name,
@@ -667,7 +677,16 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
             // What the program changed is on the disk once it ends (its
             // exit's delete-on-close too), the registry's changes too.
             nt::persist::flush(nt::persist::Cause::ProgramEnd);
-            nt::ledger::dump();
+            // The report is built from the rows of this same dump, so
+            // it can never disagree with the `ledger:` lines above it.
+            let mut kept = nt::ledger::Kept::new();
+            nt::ledger::dump_keeping(Some(&mut kept));
+            nt::gapreport::after_program(
+                name,
+                outcome,
+                &kept,
+                nt::gapreport::Shape::here(firmware_name(&info)),
+            );
             info!("run: end {name}");
         }
     }
@@ -723,6 +742,13 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     time::wait_hang_test(cmdline.flag("hangtest"));
 
     nt::ledger::dump();
+    let (reports, dropped) = nt::gapreport::stats();
+    if reports > 0 || dropped > 0 {
+        info!(
+            "gap report: {reports} written this boot, {dropped} dropped to make room, in C:{} (`gala gaps`)",
+            nt::gapreport::DIRECTORY
+        );
+    }
     arch::debugcon::flush();
     if events::written() > 0 {
         use core::sync::atomic::Ordering::Relaxed;
@@ -1839,7 +1865,7 @@ fn run_program(
     wait_all: bool,
     console: Option<mm::heap::KArc<nt::conhost::Session>>,
     handover_requests: Option<&nt::object::ObjectRef>,
-) {
+) -> nt::gapreport::Outcome {
     let mut buf = [0u8; 512];
     let Some((file_name, data, directory)) = find_program(info, name, &mut buf) else {
         panic!("run: no boot module named {name:?}");
@@ -1863,7 +1889,7 @@ fn run_program(
         Ok(started) => started,
         Err(e) => {
             error!("run: cannot start {name}: {e:?}");
-            return;
+            return nt::gapreport::Outcome::NotStarted;
         }
     };
     // The address space, held from here: the process gives its own
@@ -1878,7 +1904,7 @@ fn run_program(
     {
         warn!("run: {file_name}'s main thread was not suspended as asked");
     }
-    await_program(info, cmdline, process, space, wait_all, handover_requests, free_before);
+    await_program(info, cmdline, process, space, wait_all, handover_requests, free_before)
 }
 
 /// `lxrun=/lx/a,/lx/b`: Linux programs (static ELF; ROADMAP LX), run one
@@ -1938,7 +1964,7 @@ fn run_linux_programs(
             continue;
         }
         let (free_before, _) = mm::frame_stats();
-        match lx::exec::spawn(path, &argv, &envp) {
+        let outcome = match lx::exec::spawn(path, &argv, &envp) {
             Ok(process) => {
                 // A Linux program runs from its first instruction
                 // (`lx::exec::spawn` has no suspended start), so a very
@@ -1954,15 +1980,26 @@ fn run_linux_programs(
                     free_before,
                 )
             }
-            Err(e) => error!("run: cannot start {path}: {e}"),
-        }
-        nt::ledger::dump();
+            Err(e) => {
+                error!("run: cannot start {path}: {e}");
+                nt::gapreport::Outcome::NotStarted
+            }
+        };
+        let mut kept = nt::ledger::Kept::new();
+        nt::ledger::dump_keeping(Some(&mut kept));
+        nt::gapreport::after_program(
+            path,
+            outcome,
+            &kept,
+            nt::gapreport::Shape::here(firmware_name(info)),
+        );
         info!("run: end {path}");
     }
 }
 
 /// Waits for `process` (a `run=` or `lxrun=` program) to end, reports its
-/// exit status, then checks that its address space is freed.
+/// exit status, then checks that its address space is freed. Answers how
+/// it ended, for its gap report (nt::gapreport).
 ///
 /// `space` is the caller's reference to that address space, taken before
 /// the program could exit (`run_program` starts it suspended for this).
@@ -1976,7 +2013,8 @@ fn await_program(
     wait_all: bool,
     handover_requests: Option<&nt::object::ObjectRef>,
     free_before: u64,
-) {
+) -> nt::gapreport::Outcome {
+    let outcome;
     if space.is_none() {
         warn!(
             "run: {} gave its address space up before it could be held: \
@@ -2041,12 +2079,16 @@ fn await_program(
             }
             Err(_) => error!("run: out of memory"),
         }
-        match process.exit_status() {
+        outcome = match process.exit_status() {
             Some(status) => {
-                info!("run: {} finished with status {:#010x}", process.name, status.0)
+                info!("run: {} finished with status {:#010x}", process.name, status.0);
+                nt::gapreport::Outcome::Exit(status.0)
             }
-            None => warn!("run: {} ended without an exit status", process.name),
-        }
+            None => {
+                warn!("run: {} ended without an exit status", process.name);
+                nt::gapreport::Outcome::NoStatus
+            }
+        };
         if wait_all {
             wait_for_the_rest();
         }
@@ -2059,6 +2101,18 @@ fn await_program(
     let (free_after, _) = mm::frame_stats();
     // Heap slab pages are kept by design, so a few frames remain in use.
     info!("run: {} frames not returned", free_before.saturating_sub(free_after));
+    outcome
+}
+
+/// The boot's firmware, for a gap report's machine shape: what kind,
+/// never which machine.
+fn firmware_name(info: &BootInfo) -> &'static str {
+    match info.firmware {
+        Some(boot::FirmwareType::X86Bios) => "bios",
+        Some(boot::FirmwareType::Efi32 | boot::FirmwareType::Efi64) => "uefi",
+        Some(boot::FirmwareType::Sbi) => "sbi",
+        _ => "unknown",
+    }
 }
 
 /// Once the exiting threads are reaped, ours must be the last reference to

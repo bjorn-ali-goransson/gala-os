@@ -11,25 +11,36 @@
 //! Desktop (the empty list)
 //! ├── This PC        ::{20D04FE0-3AEA-1069-A2D8-08002B30309D}
 //! │   └── C:\ ...     drives, then their folders and files
-//! └── Linux          ::{B2B4A4D1-2754-4140-A2EB-9A76D9D7CDC6}
-//!     └── <distro>   \\wsl.localhost\<distro>, then its tree
+//! ├── Recycle Bin    ::{645FF040-5081-101B-9F08-00AA002F954E}
+//! │   └── <deleted>  the recycle store's items, by the path they came from
+//! ├── Linux          ::{B2B4A4D1-2754-4140-A2EB-9A76D9D7CDC6}
+//! │   └── <distro>   \\wsl.localhost\<distro>, then its tree
+//! └── <file>         the files of the user's Desktop directory
 //! ```
 //!
 //! - **Item ID lists** are gala's own (Windows' are not documented): one
 //!   SHITEMID per level, `cb` (u16), `b"gala"`, a kind (u16), then the
 //!   kind's data; a zero `cb` ends the list. Kinds: a root folder (its
 //!   CLSID), a drive (its letter), a file-system item (attributes, then
-//!   its name in UTF-16), a distribution (its name). The lists of
-//!   earlier gala builds (one item holding a whole path, and "This PC")
-//!   are still read.
+//!   its name in UTF-16), a distribution (its name), a recycled item
+//!   (attributes, its file in the recycle store, the path it came from).
+//!   The lists of earlier gala builds (one item holding a whole path, and
+//!   "This PC") are still read.
+//! - **The desktop's own files** are a file-system item with no root
+//!   above it: `[Fs]` is a child of the user's Desktop directory, which
+//!   the caller passes to [`fs_path`] and [`parsing_name`] (the model
+//!   makes no system calls). Their absolute parsing name is their path,
+//!   which parses back through This PC: Windows' desktop has the same
+//!   two routes to one file.
 //! - **Parsing names** (IShellFolder::ParseDisplayName, SIGDN_DESKTOP-
 //!   ABSOLUTEPARSING): `::{CLSID}` for a root (and below it `\`-separated
 //!   children), `X:\a\b` below This PC, `\\wsl.localhost\<distro>\a` and
 //!   `\\wsl$\<distro>\a` below Linux (WSL's names: gala's own UI says
 //!   "Linux").
-//! - **Order** (IShellFolder::CompareIDs, Explorer's name sort): folders
-//!   first, then names compared as StrCmpLogicalW does (digit runs by
-//!   value, letters ignoring case).
+//! - **Order** (IShellFolder::CompareIDs, Explorer's name sort): the
+//!   roots in [`ROOTS`]' order before anything else, then folders, then
+//!   names compared as StrCmpLogicalW does (digit runs by value, letters
+//!   ignoring case).
 
 #![no_std]
 
@@ -56,12 +67,26 @@ pub const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> Guid {
 /// CLSID_MyComputer, "This PC".
 pub const CLSID_MY_COMPUTER: Guid =
     guid(0x20d0_4fe0, 0x3aea, 0x1069, [0xa2, 0xd8, 0x08, 0x00, 0x2b, 0x30, 0x30, 0x9d]);
+/// CLSID_RecycleBin, "Recycle Bin".
+pub const CLSID_RECYCLE_BIN: Guid =
+    guid(0x645f_f040, 0x5081, 0x101b, [0x9f, 0x08, 0x00, 0xaa, 0x00, 0x2f, 0x95, 0x4e]);
 /// The CLSID of WSL's "Linux" folder in Explorer's navigation pane.
 pub const CLSID_LINUX: Guid =
     guid(0xb2b4_a4d1, 0x2754, 0x4140, [0xa2, 0xeb, 0x9a, 0x76, 0xd9, 0xd7, 0xcd, 0xc6]);
 
-/// The root folders below the desktop, in Explorer's order.
-pub const ROOTS: [Guid; 2] = [CLSID_MY_COMPUTER, CLSID_LINUX];
+/// The root folders below the desktop, in the order the desktop lists
+/// them (Windows 11's desktop IShellFolder enumerates This PC and the
+/// Recycle Bin first, in that order).
+pub const ROOTS: [Guid; 3] = [CLSID_MY_COMPUTER, CLSID_RECYCLE_BIN, CLSID_LINUX];
+
+/// The recycle store's directory on a drive (`C:\$Recycle.Bin\<SID>`
+/// holds one `$R<tag><ext>` for each deleted item and one `$I<tag><ext>`
+/// beside it with the path it came from), as Windows names it.
+pub const RECYCLE_DIR: &str = "$Recycle.Bin";
+/// The prefix of a recycle store file holding a deleted item's contents.
+pub const RECYCLE_DATA: &str = "$R";
+/// The prefix of a recycle store file holding a deleted item's record.
+pub const RECYCLE_INFO: &str = "$I";
 
 /// WSL's server name that parsing names and paths use.
 pub const WSL_SERVER: &str = "wsl.localhost";
@@ -74,6 +99,7 @@ const KIND_ROOT: u16 = 3;
 const KIND_DRIVE: u16 = 4;
 const KIND_FS: u16 = 5;
 const KIND_DISTRO: u16 = 6;
+const KIND_RECYCLED: u16 = 7;
 
 /// FILE_ATTRIBUTE_DIRECTORY.
 pub const DIRECTORY: u32 = 0x10;
@@ -89,13 +115,20 @@ pub enum Item {
     Fs { attributes: u32, name: Vec<u16> },
     /// A WSL distribution below Linux (its name).
     Distro(Vec<u16>),
+    /// An item in the Recycle Bin: the attributes it had, the file of
+    /// the recycle store holding it (`C:\$Recycle.Bin\<SID>\$R...`,
+    /// its file-system path) and the path it was deleted from (which
+    /// Explorer shows as its name).
+    Recycled { attributes: u32, store: Vec<u16>, origin: Vec<u16> },
 }
 
 impl Item {
     /// A file-system folder (a drive and a distribution are folders).
     pub fn is_folder(&self) -> bool {
         match self {
-            Item::Fs { attributes, .. } => attributes & DIRECTORY != 0,
+            Item::Fs { attributes, .. } | Item::Recycled { attributes, .. } => {
+                attributes & DIRECTORY != 0
+            }
             _ => true,
         }
     }
@@ -137,6 +170,13 @@ pub fn encode_item(item: &Item, out: &mut Vec<u8>) {
             push_u16(out, KIND_DISTRO);
             name.iter().for_each(|&c| push_u16(out, c));
         }
+        Item::Recycled { attributes, store, origin } => {
+            push_u16(out, KIND_RECYCLED);
+            out.extend_from_slice(&attributes.to_le_bytes());
+            push_u16(out, u16::try_from(store.len()).unwrap_or(0));
+            store.iter().for_each(|&c| push_u16(out, c));
+            origin.iter().for_each(|&c| push_u16(out, c));
+        }
     }
     let cb = (out.len() - start) as u16;
     out[start..start + 2].copy_from_slice(&cb.to_le_bytes());
@@ -174,6 +214,17 @@ fn decode_item(b: &[u8], out: &mut Vec<Item>) -> Option<()> {
             out.push(Item::Fs { attributes, name: units(&data[4..]) });
         }
         KIND_DISTRO => out.push(Item::Distro(units(data))),
+        KIND_RECYCLED => {
+            let attributes = u32::from_le_bytes(data.get(..4)?.try_into().ok()?);
+            let n = usize::from(u16::from_le_bytes([*data.get(4)?, *data.get(5)?]));
+            let rest = data.get(6..)?;
+            let split = n.checked_mul(2)?;
+            out.push(Item::Recycled {
+                attributes,
+                store: units(rest.get(..split)?),
+                origin: units(rest.get(split..)?),
+            });
+        }
         KIND_DRIVES => out.push(Item::Root(CLSID_MY_COMPUTER)),
         KIND_PATH => out.extend(parse(&units(data))?),
         _ => return None,
@@ -345,24 +396,34 @@ pub fn parse(name: &[u16]) -> Option<Vec<Item>> {
     None
 }
 
-/// The file-system path of `items` (`X:\a\b`, `\\wsl.localhost\d\a`);
-/// None for a virtual folder (the desktop's is its own directory, which
-/// the caller knows).
-pub fn fs_path(items: &[Item]) -> Option<Vec<u16>> {
+/// The file-system path of `items` (`X:\a\b`, `\\wsl.localhost\d\a`,
+/// a recycled item's file in the store, a desktop child below
+/// `desktop`); None for a virtual folder, and for a desktop child when
+/// `desktop` is empty (the caller does not know the directory).
+pub fn fs_path(items: &[Item], desktop: &[u16]) -> Option<Vec<u16>> {
     let mut out: Vec<u16> = Vec::new();
-    match items {
-        [Item::Root(CLSID_MY_COMPUTER), Item::Drive(letter), ..] => {
+    let rest = match items {
+        [Item::Root(CLSID_MY_COMPUTER), Item::Drive(letter), rest @ ..] => {
             out.extend([u16::from(*letter), u16::from(b':'), u16::from(b'\\')]);
+            rest
         }
-        [Item::Root(CLSID_LINUX), Item::Distro(name), ..] => {
+        [Item::Root(CLSID_LINUX), Item::Distro(name), rest @ ..] => {
             out.extend(w("\\\\"));
             out.extend(w(WSL_SERVER));
             out.push(u16::from(b'\\'));
             out.extend_from_slice(name);
+            rest
+        }
+        // A recycled item is its file in the store, and holds nothing.
+        [Item::Root(CLSID_RECYCLE_BIN), Item::Recycled { store, .. }] => {
+            return Some(store.clone());
+        }
+        [Item::Fs { .. }, ..] if !desktop.is_empty() => {
+            out.extend_from_slice(desktop);
+            items
         }
         _ => return None,
-    }
-    let rest = &items[2..];
+    };
     for item in rest {
         let Item::Fs { name, .. } = item else { return None };
         if out.last() != Some(&u16::from(b'\\')) {
@@ -373,11 +434,27 @@ pub fn fs_path(items: &[Item]) -> Option<Vec<u16>> {
     Some(out)
 }
 
+/// The last component of a path.
+pub fn base_name(path: &[u16]) -> &[u16] {
+    match path.iter().rposition(|&c| is_sep(c)) {
+        Some(i) => &path[i + 1..],
+        None => path,
+    }
+}
+
+/// The directory part of a path (without its last component).
+pub fn parent_path(path: &[u16]) -> &[u16] {
+    match path.iter().rposition(|&c| is_sep(c)) {
+        Some(i) => &path[..i],
+        None => &[],
+    }
+}
+
 /// The desktop-absolute parsing name of `items` (SIGDN_DESKTOPABSOLUTE-
 /// PARSING): the file-system path where there is one, else `::{CLSID}`
 /// (the desktop's own, the empty list, is its directory: the caller's).
-pub fn parsing_name(items: &[Item]) -> Vec<u16> {
-    if let Some(path) = fs_path(items) {
+pub fn parsing_name(items: &[Item], desktop: &[u16]) -> Vec<u16> {
+    if let Some(path) = fs_path(items, desktop) {
         return path;
     }
     let mut out = Vec::new();
@@ -387,7 +464,7 @@ pub fn parsing_name(items: &[Item]) -> Vec<u16> {
                 out.extend(w("::"));
                 out.extend(guid_string(g));
             }
-            Item::Drive(_) | Item::Fs { .. } | Item::Distro(_) => {}
+            Item::Drive(_) | Item::Fs { .. } | Item::Distro(_) | Item::Recycled { .. } => {}
         }
     }
     out
@@ -404,6 +481,8 @@ pub fn relative_parsing_name(item: &Item) -> Vec<u16> {
         }
         Item::Drive(letter) => [u16::from(*letter), u16::from(b':'), u16::from(b'\\')].to_vec(),
         Item::Fs { name, .. } | Item::Distro(name) => name.clone(),
+        // A recycled item's name in the bin is its file in the store.
+        Item::Recycled { store, .. } => store.clone(),
     }
 }
 
@@ -413,6 +492,7 @@ pub fn relative_parsing_name(item: &Item) -> Vec<u16> {
 pub fn display_name(item: &Item, label: &[u16]) -> Vec<u16> {
     match item {
         Item::Root(CLSID_MY_COMPUTER) => w("This PC").collect(),
+        Item::Root(CLSID_RECYCLE_BIN) => w("Recycle Bin").collect(),
         Item::Root(CLSID_LINUX) => w("Linux").collect(),
         Item::Root(g) => guid_string(g),
         Item::Drive(letter) => {
@@ -424,6 +504,19 @@ pub fn display_name(item: &Item, label: &[u16]) -> Vec<u16> {
             s
         }
         Item::Fs { name, .. } | Item::Distro(name) => name.clone(),
+        // A deleted item is shown by the path it came from.
+        Item::Recycled { origin, .. } => origin.clone(),
+    }
+}
+
+/// What Explorer puts in an item's name box (SIGDN_PARENTRELATIVE-
+/// EDITING, PARENTRELATIVEFORUI, PARENTRELATIVE): the display name,
+/// except that a deleted item is its own name without the path it came
+/// from.
+pub fn editing_name(item: &Item, label: &[u16]) -> Vec<u16> {
+    match item {
+        Item::Recycled { origin, .. } => base_name(origin).to_vec(),
+        _ => display_name(item, label),
     }
 }
 
@@ -490,6 +583,7 @@ pub fn compare_items(a: &Item, b: &Item) -> Ordering {
         _ => b.is_folder().cmp(&a.is_folder()).then_with(|| {
             let name = |i: &Item| match i {
                 Item::Fs { name, .. } | Item::Distro(name) => name.clone(),
+                Item::Recycled { origin, .. } => origin.clone(),
                 _ => Vec::new(),
             };
             compare_names(&name(a), &name(b))
@@ -504,6 +598,55 @@ mod tests {
 
     fn s(t: &str) -> Vec<u16> {
         t.encode_utf16().collect()
+    }
+
+    /// A Desktop directory for the desktop's own children.
+    fn desk() -> Vec<u16> {
+        s("C:\\Users\\u\\Desktop")
+    }
+
+    #[test]
+    fn the_desktops_own_files() {
+        let items = vec![Item::folder(&s("work")), Item::Fs { attributes: 0x20, name: s("a.txt") }];
+        assert_eq!(fs_path(&items, &desk()), Some(s("C:\\Users\\u\\Desktop\\work\\a.txt")));
+        assert_eq!(parsing_name(&items, &desk()), s("C:\\Users\\u\\Desktop\\work\\a.txt"));
+        // Without the directory the model cannot say where they are.
+        assert_eq!(fs_path(&items, &[]), None);
+        assert_eq!(relative_parsing_name(&items[1]), s("a.txt"));
+        assert_eq!(decode_list(&encode_list(&items)), Some(items));
+        // The roots come first, then the desktop's own files.
+        assert_eq!(
+            compare_items(&Item::Root(CLSID_LINUX), &Item::folder(&s("work"))),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn the_recycle_bin() {
+        let bin = s("::{645FF040-5081-101B-9F08-00AA002F954E}");
+        assert_eq!(parse(&bin), Some(vec![Item::Root(CLSID_RECYCLE_BIN)]));
+        assert_eq!(parsing_name(&parse(&bin).unwrap(), &desk()), bin);
+        assert_eq!(display_name(&Item::Root(CLSID_RECYCLE_BIN), &[]), s("Recycle Bin"));
+        assert_eq!(fs_path(&parse(&bin).unwrap(), &desk()), None);
+        let item = Item::Recycled {
+            attributes: 0x20,
+            store: s("C:\\$Recycle.Bin\\S-1-5-21-1-2-3-1001\\$RAB12CD.txt"),
+            origin: s("C:\\work\\notes.txt"),
+        };
+        let items = vec![Item::Root(CLSID_RECYCLE_BIN), item.clone()];
+        // Its name is the path it came from, its path the store's file.
+        assert_eq!(display_name(&item, &[]), s("C:\\work\\notes.txt"));
+        assert_eq!(editing_name(&item, &[]), s("notes.txt"));
+        assert_eq!(
+            fs_path(&items, &desk()),
+            Some(s("C:\\$Recycle.Bin\\S-1-5-21-1-2-3-1001\\$RAB12CD.txt"))
+        );
+        assert_eq!(relative_parsing_name(&item), fs_path(&items, &desk()).unwrap());
+        assert!(!item.is_folder());
+        assert_eq!(decode_list(&encode_list(&items)), Some(items));
+        assert_eq!(base_name(&s("C:\\work\\notes.txt")), s("notes.txt"));
+        assert_eq!(parent_path(&s("C:\\work\\notes.txt")), s("C:\\work"));
+        assert_eq!(parent_path(&s("notes.txt")), s(""));
     }
 
     #[test]
@@ -534,7 +677,7 @@ mod tests {
         b[..2].copy_from_slice(&cb.to_le_bytes());
         b.extend_from_slice(&[0, 0]);
         let items = decode_list(&b).unwrap();
-        assert_eq!(fs_path(&items), Some(s("C:\\Windows")));
+        assert_eq!(fs_path(&items, &[]), Some(s("C:\\Windows")));
     }
 
     #[test]
@@ -550,12 +693,12 @@ mod tests {
     fn parses_drives_and_distributions() {
         let p = parse(&s("c:\\Windows\\System32")).unwrap();
         assert_eq!(p[..2], [Item::Root(CLSID_MY_COMPUTER), Item::Drive(b'C')]);
-        assert_eq!(fs_path(&p), Some(s("C:\\Windows\\System32")));
-        assert_eq!(fs_path(&parse(&s("C:")).unwrap()), Some(s("C:\\")));
-        assert_eq!(fs_path(&parse(&s("C:\\")).unwrap()), Some(s("C:\\")));
+        assert_eq!(fs_path(&p, &[]), Some(s("C:\\Windows\\System32")));
+        assert_eq!(fs_path(&parse(&s("C:")).unwrap(), &[]), Some(s("C:\\")));
+        assert_eq!(fs_path(&parse(&s("C:\\")).unwrap(), &[]), Some(s("C:\\")));
         let p = parse(&s("\\\\wsl$\\bb\\etc")).unwrap();
         assert_eq!(p[..2], [Item::Root(CLSID_LINUX), Item::Distro(s("bb"))]);
-        assert_eq!(fs_path(&p), Some(s("\\\\wsl.localhost\\bb\\etc")));
+        assert_eq!(fs_path(&p, &[]), Some(s("\\\\wsl.localhost\\bb\\etc")));
         assert_eq!(parse(&s("\\\\WSL.LOCALHOST")).unwrap(), vec![Item::Root(CLSID_LINUX)]);
         assert_eq!(parse(&s("\\\\fileserver\\share")), None);
         assert_eq!(parse(&s("C:\\a\\..\\b")), None);
@@ -566,14 +709,14 @@ mod tests {
     fn parses_roots_and_below() {
         let pc = s("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
         assert_eq!(parse(&pc), Some(vec![Item::Root(CLSID_MY_COMPUTER)]));
-        assert_eq!(parsing_name(&parse(&pc).unwrap()), pc);
+        assert_eq!(parsing_name(&parse(&pc).unwrap(), &[]), pc);
         let mut below = pc.clone();
         below.extend(s("\\C:\\Windows"));
-        assert_eq!(fs_path(&parse(&below).unwrap()), Some(s("C:\\Windows")));
+        assert_eq!(fs_path(&parse(&below).unwrap(), &[]), Some(s("C:\\Windows")));
         let mut linux = s("::{B2B4A4D1-2754-4140-A2EB-9A76D9D7CDC6}");
         assert_eq!(parse(&linux), Some(vec![Item::Root(CLSID_LINUX)]));
         linux.extend(s("\\bb\\etc"));
-        assert_eq!(fs_path(&parse(&linux).unwrap()), Some(s("\\\\wsl.localhost\\bb\\etc")));
+        assert_eq!(fs_path(&parse(&linux).unwrap(), &[]), Some(s("\\\\wsl.localhost\\bb\\etc")));
         assert_eq!(parse(&s("::{00000000-0000-0000-0000-000000000000}")), None);
     }
 
