@@ -364,7 +364,7 @@ export const focus: Focus[] = [
       {
         label: "x64 programs on ARM",
         status: "building",
-        detail: "22 x64 test programs run in the kernel's interpreter, and translated to ARM64 by its JIT, chained block to block and kept right when code changes (the default)",
+        detail: "72 x64 test programs and 41 32-bit x86 ones run on ARM64, translated by the kernel's JIT, chained block to block and kept right when code changes, with its interpreter for the rest",
       },
     ],
   },
