@@ -1,4 +1,5 @@
 import {
+  browser,
   componentGroups,
   debugCapabilities,
   decisions,
@@ -23,7 +24,7 @@ import {
 import { CoverageBody } from "./Coverage";
 import { RoadmapBody } from "./Roadmap";
 import { Flow, LayerStack, Progress, TestLoop, WindowPaths } from "./Diagrams";
-import { Both, LangProvider, localize, pagePath, translate, useLang, useT, type Lang } from "./i18n";
+import { Both, LangProvider, localize, pagePath, translate, tryPath, useLang, useT, type Lang } from "./i18n";
 import { Section } from "./Section";
 
 
@@ -41,7 +42,7 @@ const nav = [
   { id: "usb", label: "From a USB stick" },
 ];
 
-function Logo() {
+export function Logo() {
   // The fortress of the boot screen, reduced to its outline.
   return (
     <svg className="logo" viewBox="0 0 40 28" aria-hidden="true">
@@ -227,6 +228,9 @@ function Page() {
           <p className="hero-links">
             <a className="btn" href="#how">
               {t("How it works")}
+            </a>
+            <a className="btn btn-quiet" href={tryPath[lang]}>
+              {t(browser.link)}
             </a>
             <a className="btn btn-quiet" href="#runs">
               {t("What runs on it")}
@@ -565,9 +569,19 @@ function Page() {
             id="try"
             title={t("Try it")}
             intro={t(
-              "Bootable images of the latest build, for a virtual machine or a PC. They are early developer images: they show the kernel booting and running programs, not a desktop to use yet.",
+              "In your browser, or from bootable images of the latest build for a virtual machine or a PC. The images are early developer images: they show the kernel booting and running programs, not a desktop to use yet.",
             )}
           >
+            <div className="try-teaser" id="get-browser">
+              <div>
+                <h3>{t(browser.title)}</h3>
+                <p>{t(browser.teaser)}</p>
+              </div>
+              <a className="btn" href={tryPath[lang]}>
+                {t(browser.link)}
+              </a>
+            </div>
+
             <ul className="cards cards-wide downloads">
               {L(images).map((i) => (
                 <li key={i.arch} id={`get-${i.arch}`}>

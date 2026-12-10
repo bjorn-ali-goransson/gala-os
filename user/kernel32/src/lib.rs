@@ -87,6 +87,8 @@ const STATUS_SUCCESS: u32 = 0;
 const STATUS_TIMEOUT: u32 = 0x102;
 const STATUS_PENDING: u32 = 0x103;
 const STATUS_OBJECT_NAME_EXISTS: u32 = 0x4000_0000;
+const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
+const STATUS_DLL_NOT_FOUND: u32 = 0xc000_0135;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -216,6 +218,13 @@ unsafe extern "system" {
         address: *mut *mut c_void,
     ) -> u32;
     fn LdrUnloadDll(base: Handle) -> u32;
+    // The two a lookup's ledger row is named from: the image a return
+    // address is in, and the file the loader records for a module.
+    fn RtlPcToFileHeader(pc: usize, base: *mut Handle) -> Handle;
+    // Where the lookup came from. kernel32 forwards its own export of
+    // this name to ntdll (build.rs), so the import is ntdll's function
+    // and not a call back into this DLL.
+    fn RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *mut usize, hash: *mut u32) -> u16;
     fn GalaRecordMissing(name: *const u8, length: usize, what: u32, detail: u64) -> u32;
     fn NtQueryInformationProcess(
         process: isize,
@@ -822,9 +831,52 @@ pub extern "system" fn SetDefaultDllDirectories(flags: u32) -> Bool {
     TRUE
 }
 
-/// GetProcAddress: by name, or by ordinal when `name` < 0x10000.
+/// GetProcAddress: by name, or by ordinal when `name` < 0x10000. There is
+/// no GetProcAddressW: the name is always ANSI, as Windows' export tables
+/// are.
+///
+/// Every lookup -- found or not -- leaves a ledger row named
+/// `<module>!<name>(looked up by <caller>)`, with `: not found` at the
+/// end and the loader's status as the detail when nothing was handed
+/// back (OBSERVABILITY "Missing-features ledger"). An import table
+/// names nothing a program finds this way, so
+/// without those rows a program's dynamic imports are invisible to the
+/// gap lists and the coverage figures that are read off import tables
+/// (`tools/lookup_survey.py`, WORKFLOW "API coverage").
+///
+/// Windows' answers, measured on the pinned build (`getprocaddress_test`):
+/// a handle the loader does not know is ERROR_MOD_NOT_FOUND whatever the
+/// name, decided before the name is looked at; ordinal 0, which a null
+/// name is, is ERROR_INVALID_PARAMETER; a name that is not exported is
+/// ERROR_PROC_NOT_FOUND, an ordinal with no export ERROR_INVALID_ORDINAL;
+/// a lookup that succeeds leaves the last error as it was.
 #[unsafe(no_mangle)]
+// The row says which module asked, and the answer is the return address
+// of this call: a frame of its own at every call site is what lets
+// `caller_frame` name it, this DLL's own lookups included.
+#[inline(never)]
 pub extern "system" fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void {
+    let caller = caller_frame();
+    let mut dll = [0u8; MODULE_NAME];
+    let dll_len = match module_name(module, &mut dll) {
+        Ok(n) => n,
+        // The loader knows no module at this handle. Windows answers
+        // ERROR_MOD_NOT_FOUND before it looks at the name at all, and
+        // answering here is also what keeps the loader from reading an
+        // export table at an address that is no image of ours.
+        Err(error) => {
+            record_lookup(&[], name, caller, STATUS_DLL_NOT_FOUND);
+            return fail_with(error, core::ptr::null_mut());
+        }
+    };
+    // A null name is ordinal 0, which Windows refuses outright instead of
+    // looking for it. Limit: for a module with no export directory at all
+    // Windows answers ERROR_INVALID_ORDINAL instead, which gala does not
+    // tell apart -- a program asks this of a DLL, which has one.
+    if name.is_null() {
+        record_lookup(&dll[..dll_len], name, caller, STATUS_INVALID_PARAMETER);
+        return fail_with(ERROR_INVALID_PARAMETER, core::ptr::null_mut());
+    }
     let mut address = core::ptr::null_mut();
     let status = if (name as usize) < 0x1_0000 {
         // SAFETY: a null name selects the ordinal.
@@ -841,7 +893,144 @@ pub extern "system" fn GetProcAddress(module: Handle, name: *const u8) -> *mut c
         // SAFETY: valid ANSI_STRING and output pointer.
         unsafe { LdrGetProcedureAddress(module, &ansi, 0, &mut address) }
     };
+    record_lookup(&dll[..dll_len], name, caller, status);
     if status != STATUS_SUCCESS { fail(status, core::ptr::null_mut()) } else { address }
+}
+
+/// The longest module name a lookup's row carries. Long enough for the
+/// names of Office's DLLs (`mso20win32client.dll` is 20 characters) with
+/// room to spare; a longer one is cut, which still names the file.
+const MODULE_NAME: usize = 64;
+
+/// How many bytes of a row the ledger keeps (`ledger::USER_NAME_LEN`):
+/// what is built here is built to that length, so a row is cut where the
+/// ledger would cut it and not somewhere else.
+const ROW: usize = 160;
+
+/// The ledger's kind for a lookup made at run time (`ledger::user_what`):
+/// not a gap -- the gap, if there is one, is the `missing export` or
+/// `stub refused` row the loader leaves beside it.
+const LOOKED_UP: u32 = 12;
+
+/// The return address of GetProcAddress' caller, or 0 when no frame could
+/// be walked, which leaves the row's caller `?`. Skipping one frame is
+/// the caller's only in GetProcAddress' own body, which is why this is a
+/// macro-like `#[inline(always)]` function used from there and nowhere
+/// else; the row for a lookup made from inside this DLL then names this
+/// DLL, which is what it should.
+///
+/// 64-bit walks the unwind tables, so the frame is there unless the
+/// caller has no unwind information. 32-bit walks the chain of saved
+/// frame pointers (`testntdll`'s x86 RtlCaptureStackBackTrace), which
+/// code built without them ends early: a WOW64 process' rows say `?`
+/// wherever that happens, which is the honest answer and not a caller
+/// guessed from whatever ebp held.
+#[inline(always)]
+fn caller_frame() -> usize {
+    let mut frame = [0usize; 1];
+    // SAFETY: a one-entry array for the one frame asked for; a null hash
+    // is allowed.
+    let got = unsafe { RtlCaptureStackBackTrace(1, 1, frame.as_mut_ptr(), core::ptr::null_mut()) };
+    if got == 1 { frame[0] } else { 0 }
+}
+
+/// The base name of a module handle as the loader's own list spells it
+/// (lowercase ASCII): the executable for null, else the file
+/// LdrGetDllFullName records; ERROR_MOD_NOT_FOUND when the loader knows
+/// no module there.
+fn module_name(module: Handle, out: &mut [u8; MODULE_NAME]) -> Result<usize, u32> {
+    let (path, n) = process::module_path(module)?;
+    Ok(base_name(&path[..n], out))
+}
+
+/// The module a return address is in, named as `module_name` names one;
+/// 0 characters when there is none (nothing captured, no image there, or
+/// an image the loader does not list).
+fn caller_name(pc: usize, out: &mut [u8; MODULE_NAME]) -> usize {
+    if pc == 0 {
+        return 0;
+    }
+    let mut base: Handle = core::ptr::null_mut();
+    // SAFETY: a writable base-of-image output.
+    let found = unsafe { RtlPcToFileHeader(pc, &mut base) };
+    if found.is_null() { 0 } else { module_name(found, out).unwrap_or(0) }
+}
+
+/// The last component of a path, lowercased and as plain ASCII a ledger
+/// row can carry (anything else a `?`): the length written to `out`.
+fn base_name(path: &[u16], out: &mut [u8; MODULE_NAME]) -> usize {
+    let from =
+        path.iter().rposition(|&c| c == BACKSLASH || c == u16::from(b'/')).map_or(0, |i| i + 1);
+    let mut n = 0;
+    for &c in &path[from..] {
+        if n == MODULE_NAME {
+            break;
+        }
+        let b = u8::try_from(c).unwrap_or(b'?');
+        out[n] = if (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\' {
+            b.to_ascii_lowercase()
+        } else {
+            b'?'
+        };
+        n += 1;
+    }
+    n
+}
+
+/// Records one GetProcAddress lookup: `<module>!<name>(looked up by
+/// <caller>)`, the name `#<ordinal>` for a lookup by ordinal, with
+/// `: not found` and the loader's status as the detail when nothing was
+/// handed back. A module or a caller gala cannot name is `?`: a row that
+/// says which lookup it was and not where from is still the lookup, and
+/// a silent one would be a dynamic import nothing records at all.
+fn record_lookup(dll: &[u8], name: *const u8, caller: usize, status: u32) {
+    let mut from = [0u8; MODULE_NAME];
+    let from_len = caller_name(caller, &mut from);
+    let mut text = [0u8; ROW];
+    let mut n = 0;
+    let mut push = |bytes: &[u8]| {
+        for &b in bytes {
+            if n < ROW {
+                text[n] =
+                    if (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\' { b } else { b'?' };
+                n += 1;
+            }
+        }
+    };
+    push(if dll.is_empty() { b"?" } else { dll });
+    push(b"!");
+    if (name as usize) < 0x1_0000 {
+        push(b"#");
+        let mut digits = [0u8; 10];
+        let (mut v, mut d) = (name as usize, digits.len());
+        loop {
+            d -= 1;
+            digits[d] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        push(&digits[d..]);
+    } else {
+        let mut len = 0;
+        // SAFETY: a NUL-terminated string, as the lookup itself read it;
+        // no more of it is read than a row could carry anyway.
+        unsafe {
+            while len < ROW && *name.add(len) != 0 {
+                len += 1;
+            }
+            push(core::slice::from_raw_parts(name, len));
+        }
+    }
+    push(b"(looked up by ");
+    push(if from_len == 0 { b"?" } else { &from[..from_len] });
+    push(b")");
+    if status != STATUS_SUCCESS {
+        push(b": not found");
+    }
+    // SAFETY: a valid buffer of n bytes; the service only reads it.
+    unsafe { GalaRecordMissing(text.as_ptr(), n, LOOKED_UP, u64::from(status)) };
 }
 
 #[unsafe(no_mangle)]

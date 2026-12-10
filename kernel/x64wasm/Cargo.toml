@@ -1,0 +1,21 @@
+[package]
+name = "x64wasm"
+version = "0.1.0"
+edition = "2024"
+license = "LicenseRef-Proprietary"
+publish = false
+
+# x86-64 to WebAssembly translation (ROADMAP WA milestone 6; the web
+# counterpart of kernel/x64jit): a WebAssembly binary encoder and the
+# translator of hot regions of x86-64 code into modules the page
+# instantiates on the kernel's shared memory. Safe, no_std, fallible
+# allocation; it decodes with the interpreter's decoder and keeps the
+# interpreter's lazy flags record (x64emu). Host-tested: every module
+# through Node's WebAssembly.validate, and translated code run in Node
+# against x64emu (tests/diff.rs, tests/run.mjs).
+
+[dependencies]
+x64emu = { path = "../x64emu" }
+
+[lib]
+bench = false

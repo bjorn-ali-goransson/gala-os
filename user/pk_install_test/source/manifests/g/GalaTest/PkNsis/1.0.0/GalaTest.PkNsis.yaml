@@ -11,6 +11,6 @@ Installers:
   InstallerType: nullsoft
   Scope: user
   InstallerUrl: https://packages.gala.invalid/pknsis-1.0.0.exe
-  InstallerSha256: FC2D333439DE74CA948667A037599B944C955885D4CA36941183D646FD84BB9E
+  InstallerSha256: 1143C44226A1D2F6F07F74E801A5052B026F050754B2DCF6D676DAFD0CEA51B0
 ManifestType: singleton
 ManifestVersion: 1.6.0

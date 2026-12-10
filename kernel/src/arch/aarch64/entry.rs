@@ -20,7 +20,9 @@
 //! (`eret`), which `syscall::enter_user_regs` also takes; every other
 //! exception (a synchronous one at EL1: a kernel bug) is reported and
 //! stops the kernel (`trap`). From EL0 the frame is at the top of the
-//! thread's kernel stack: SP_EL1 is set there before every return to EL0.
+//! thread's kernel stack: SP_EL1 is set there before every return to EL0,
+//! except a call into the x64 JIT's translated code (`jit::call`), whose
+//! exits save their frame below the caller's registers and return to it.
 
 core::arch::global_asm!(
     ".section .text.entry, \"ax\"",
@@ -117,10 +119,62 @@ core::arch::global_asm!(
     "",
     // A synchronous exception from EL0 (AArch64): an SVC, an abort, an
     // undefined instruction.
+    // `lower_sync` returns non-zero for an exit of the x64 JIT's code
+    // (`jit::call`), whose frame goes back to the call.
     "gala_aarch64_lower_sync_entry:",
     "GALA_SAVE_FRAME",
     "bl {lower_sync}",
+    "cbnz x0, gala_aarch64_jit_return",
     "b gala_aarch64_frame_return",
+    "",
+    // `jit::call(frame)`: x0 points at a `TrapFrame` to enter EL0 with.
+    // The callee-saved registers and x0 go below the current SP (112
+    // bytes), the frame is copied below them and taken by
+    // `gala_aarch64_frame_return`, so SP_EL1 at EL0 is just below the
+    // saved registers: the exception that leaves the translated code
+    // saves its frame there, not at the top of the stack, which is how
+    // the vectors know it (`jit::is_call_frame`).
+    ".global gala_aarch64_jit_call",
+    "gala_aarch64_jit_call:",
+    "sub sp, sp, #112",
+    "stp x19, x20, [sp, #0]",
+    "stp x21, x22, [sp, #16]",
+    "stp x23, x24, [sp, #32]",
+    "stp x25, x26, [sp, #48]",
+    "stp x27, x28, [sp, #64]",
+    "stp x29, x30, [sp, #80]",
+    "str x0, [sp, #96]",
+    "sub x1, sp, #288",
+    "mov x2, #36",
+    "3:",
+    "ldr x3, [x0], #8",
+    "str x3, [x1], #8",
+    "subs x2, x2, #1",
+    "b.ne 3b",
+    "sub sp, sp, #288",
+    "b gala_aarch64_frame_return",
+    "",
+    // The exit: the frame at SP back into the caller's, the saved
+    // registers restored, a return from `jit::call` (PSTATE.I still set:
+    // the caller turns interrupts back on).
+    "gala_aarch64_jit_return:",
+    "ldr x0, [sp, #(288 + 96)]",
+    "mov x1, sp",
+    "mov x2, #36",
+    "4:",
+    "ldr x3, [x1], #8",
+    "str x3, [x0], #8",
+    "subs x2, x2, #1",
+    "b.ne 4b",
+    "add sp, sp, #288",
+    "ldp x19, x20, [sp, #0]",
+    "ldp x21, x22, [sp, #16]",
+    "ldp x23, x24, [sp, #32]",
+    "ldp x25, x26, [sp, #48]",
+    "ldp x27, x28, [sp, #64]",
+    "ldp x29, x30, [sp, #80]",
+    "add sp, sp, #112",
+    "ret",
     "",
     // Returns with the `TrapFrame` at SP: ELR, SPSR and (to EL0) SP_EL0 as
     // it holds them, the registers, then `eret` (PSTATE.I set since the

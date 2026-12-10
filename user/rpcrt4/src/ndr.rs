@@ -28,8 +28,9 @@
 //! - Not done (recorded as `rpcrt4.dll!NDR(...)`, the call failing with
 //!   RPC_X_BAD_STUB_DATA): object (DCOM) procedures, pipes, asynchronous
 //!   procedures, user_marshal, interface pointers, unions, conformant
-//!   structures, transmit_as/represent_as, expression callbacks, comm/fault
-//!   status parameters.
+//!   structures, structures by value on the server (`arg_kinds`),
+//!   transmit_as/represent_as, expression callbacks, comm/fault status
+//!   parameters.
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -1537,18 +1538,82 @@ fn server_tls() -> u32 {
 
 // ---- The server ----
 
+/// How the server routine's call passes one 8-byte slot of the
+/// procedure's stack: the calling convention places a floating-point
+/// argument apart from the integer ones (ARM64: v0-v7 counted apart from
+/// x0-x7; x64: xmm by position), so the call needs each slot's type.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ArgKind {
+    /// An integer or a pointer (a general register, or a stack slot).
+    Int,
+    /// A float: the low 32 bits of the slot.
+    F32,
+    /// A double.
+    F64,
+    /// No argument: the return value's slot.
+    Skip,
+}
+
+/// Each stack slot's kind, from the procedure's parameters. A parameter
+/// the call cannot place (a structure by value, a slot that is not one of
+/// the stack's 8-byte ones) is refused and recorded, never passed in the
+/// wrong register.
+fn arg_kinds(proc: &Proc, types: *const u8, slots: usize) -> Res<Vec<ArgKind>> {
+    let mut kinds: Vec<ArgKind> = Vec::new();
+    kinds.try_reserve_exact(slots).map_err(|_| RPC_S_OUT_OF_MEMORY)?;
+    kinds.resize(slots, ArgKind::Int);
+    for i in 0..proc.count {
+        let p = param(proc, types, i);
+        let at = p.offset / 8;
+        if !p.offset.is_multiple_of(8) || at >= slots {
+            sys::unsupported(
+                b"rpcrt4.dll!NDR(server: parameter off the stack's slots)",
+                (u64::from(proc.proc_num) << 32) | p.offset as u64,
+            );
+            return Err(RPC_X_BAD_STUB_DATA);
+        }
+        if p.attributes & IS_RETURN != 0 {
+            kinds[at] = ArgKind::Skip;
+        } else if p.attributes & IS_BASETYPE != 0 && p.attributes & IS_SIMPLE_REF == 0 {
+            kinds[at] = match p.fc {
+                FC_FLOAT => ArgKind::F32,
+                FC_DOUBLE => ArgKind::F64,
+                _ => ArgKind::Int,
+            };
+        } else if p.attributes & IS_BY_VALUE != 0 {
+            // ARM64 passes a structure of up to four floats or doubles
+            // (an HFA) in v registers and other small ones in x
+            // registers; x64 by size. Neither is read from the format
+            // string yet.
+            return unsupported(b"server: structure by value", p.fc);
+        }
+    }
+    Ok(kinds)
+}
+
 struct RoutineCall {
     f: *const c_void,
     args: *const u64,
+    kinds: *const ArgKind,
+    /// Room for the arguments the calling convention puts on the stack
+    /// (ARM64's, in the order it takes them; x64 needs none).
+    room: *mut u64,
+    room_len: usize,
     count: usize,
+    /// The integer result (rax, x0).
     result: u64,
+    /// The floating-point result (xmm0, d0; a float in its low 32 bits).
+    fresult: u64,
 }
 
 unsafe extern "system" fn call_routine_guarded(arg: *mut c_void) {
     // SAFETY: the RoutineCall NdrServerCall2 made.
     unsafe {
         let c = &mut *(arg as *mut RoutineCall);
-        c.result = crate::guard::call_routine(c.f, core::slice::from_raw_parts(c.args, c.count));
+        let args = core::slice::from_raw_parts(c.args, c.count);
+        let kinds = core::slice::from_raw_parts(c.kinds, c.count);
+        let room = core::slice::from_raw_parts_mut(c.room, c.room_len);
+        (c.result, c.fresult) = crate::guard::call_routine(c.f, args, kinds, room);
     }
 }
 
@@ -1612,25 +1677,40 @@ fn server_call(m: &mut RpcMessage) -> Res<()> {
         }
     }
     SERVER_CONTEXTS.with(|v| v.clear());
+    let kinds = arg_kinds(&proc, types, slots - 1)?;
+    let mut room: Vec<u64> = Vec::new();
+    if cfg!(target_arch = "aarch64") {
+        room.try_reserve_exact(slots - 1).map_err(|_| RPC_S_OUT_OF_MEMORY)?;
+        room.resize(slots - 1, 0);
+    }
     let r = server_unmarshal(&mut e, &proc);
     let r = r.and_then(|()| {
         let mut call = RoutineCall {
             f: routine as *const c_void,
             args: stack.as_ptr(),
+            kinds: kinds.as_ptr(),
+            room: room.as_mut_ptr(),
+            room_len: room.len(),
             count: slots - 1,
             result: 0,
+            fresult: 0,
         };
         let code = crate::guard::guarded(call_routine_guarded, (&raw mut call).cast());
         if code != 0 {
             return Err(code);
         }
-        Ok(call.result)
+        Ok((call.result, call.fresult))
     });
-    let r = r.and_then(|result| {
+    let r = r.and_then(|(result, fresult)| {
         for i in 0..proc.count {
             let p = param(&proc, types, i);
             if p.attributes & IS_RETURN != 0 {
-                wrptr(e.stack.wrapping_add(p.offset), result as usize);
+                // A float or double comes back in xmm0 / d0 (s0).
+                let floating = p.attributes & IS_BASETYPE != 0
+                    && p.attributes & IS_SIMPLE_REF == 0
+                    && matches!(p.fc, FC_FLOAT | FC_DOUBLE);
+                let v = if floating { fresult } else { result };
+                wrptr(e.stack.wrapping_add(p.offset), v as usize);
             }
         }
         for i in 0..proc.count {
