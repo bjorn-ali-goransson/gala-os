@@ -52,6 +52,14 @@ inherits = "release"
 # into (dev, or release with `--release`), in a directory of their own
 # (target/x86_64-unknown-none/khotswap/), so that the default kernel is
 # never replaced while other scenarios make their images.
+# gala in WebAssembly (ROADMAP WA; `cargo xtask wasm`, target/wasm):
+# optimized, without DWARF (megabytes a browser would download), with the
+# name section kept (strip none), so a trap's stack names its functions.
+[profile.wasm]
+inherits = "release"
+debug = false
+strip = "none"
+
 [profile.khotswap]
 inherits = "dev"
 
