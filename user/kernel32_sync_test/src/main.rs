@@ -20,17 +20,20 @@
 //!   count, ERROR_TOO_MANY_POSTS past the maximum.
 //! - InitializeCriticalSectionEx.
 //! - A thread blocked on a condition variable, an SRW lock (exclusive or
-//!   shared), a critical section or another thread's InitOnce sleeps: over
-//!   300 ms its ContextSwitches (SystemProcessInformation) grow by at
-//!   most a few (a waiter that polls would switch hundreds of times).
-//!   Counted switches, not elapsed time (a loaded host only delays).
+//!   shared), a critical section or another thread's InitOnce sleeps: once
+//!   SystemProcessInformation shows it Waiting, over 300 ms its
+//!   ContextSwitches grow by at most a few (a waiter that polls would
+//!   switch hundreds of times). Counted switches, not elapsed time (a
+//!   loaded host only delays), and no clock span taken to mean the thread
+//!   got to its wait.
 //! - No lost wake-ups: two threads hand a turn back and forth 3000 times
 //!   through a condition variable with an SRW lock, with a critical
 //!   section, and through WaitOnAddress; four threads (more than the
 //!   CPUs, so they sleep) pass a turn round-robin through a condition
 //!   variable and through WaitOnAddress, waking all; four threads enter one
 //!   critical section 3000 times each (an exact count). A lost wake hangs
-//!   it.
+//!   it. Threads are joined with no limit of the clock (progress every
+//!   10 s): how long they take is the machine's, not Windows' promise.
 //!
 //! Prints `kernel32_sync_test: ok` or exits with the number of the failing
 //! check.
@@ -64,6 +67,7 @@ unsafe extern "system" {
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
     fn CloseHandle(h: Handle) -> Bool;
     fn Sleep(ms: u32);
+    fn GetTickCount64() -> u64;
     fn ExitProcess(code: u32) -> !;
     fn InitializeSRWLock(lock: *mut usize);
     fn AcquireSRWLockExclusive(lock: *mut usize);
@@ -168,6 +172,28 @@ fn out(text: &[u8]) {
             core::ptr::null_mut(),
         )
     };
+}
+
+/// Milliseconds of the clock (GetTickCount64), for progress and failure
+/// lines only: no check depends on it.
+fn now_ms() -> u64 {
+    // SAFETY: plain call.
+    unsafe { GetTickCount64() }
+}
+
+/// Prints `v` in decimal.
+fn dec(v: u64) {
+    let mut b = [0u8; 20];
+    let (mut n, mut at) = (v, b.len());
+    loop {
+        at -= 1;
+        b[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out(&b[at..]);
 }
 
 fn hex(v: u32) -> [u8; 8] {
@@ -319,10 +345,29 @@ fn start(f: StartRoutine) -> Handle {
     }
 }
 
+/// Waits for thread `h` to end, with no limit of the clock: how long its
+/// work takes depends on the machine (under the x64 interpreter on ARM64
+/// the contending threads take minutes of the clock), and a thread that
+/// never ends is a hang the scenario's limit and state dump report. Says
+/// every 10 s how long it has waited and how far the hand-offs got.
 fn join(h: Handle) -> bool {
+    let began = now_ms();
     // SAFETY: a thread handle of ours.
     unsafe {
-        let r = WaitForSingleObject(h, 30_000);
+        let r = loop {
+            match WaitForSingleObject(h, 10_000) {
+                WAIT_TIMEOUT => {
+                    out(b"kernel32_sync_test: a thread not done after ");
+                    dec(now_ms() - began);
+                    out(b" ms (hand-offs so far ");
+                    dec(DONE.load(Ordering::SeqCst).into());
+                    out(b", critical-section entries ");
+                    dec(ENTERED.load(Ordering::SeqCst).into());
+                    out(b")\r\n");
+                }
+                r => break r,
+            }
+        };
         CloseHandle(h);
         r == 0
     }
@@ -564,8 +609,20 @@ const SLEEP_MS: u32 = 300;
 /// zero pages until the query writes them.
 static SNAPSHOT: Shared<[u8; 1 << 23]> = Shared(core::cell::UnsafeCell::new([0; 1 << 23]));
 
-/// Thread `tid`'s ContextSwitches (SystemProcessInformation), or None.
-fn switches(tid: u32) -> Option<u64> {
+/// What SystemProcessInformation shows of a thread.
+#[derive(Clone, Copy)]
+struct Seen {
+    switches: u64,
+    /// KTHREAD_STATE (5: Waiting) and KWAIT_REASON.
+    state: u64,
+    reason: u64,
+}
+
+/// KTHREAD_STATE Waiting.
+const WAITING: u64 = 5;
+
+/// Thread `tid` as SystemProcessInformation shows it, or None.
+fn seen(tid: u32) -> Option<Seen> {
     // SAFETY: only the main thread uses the buffer.
     let buf = unsafe { &mut *SNAPSHOT.get() };
     let mut ret = 0u32;
@@ -593,7 +650,11 @@ fn switches(tid: u32) -> Option<u64> {
         for i in 0..threads {
             let t = at + PROCESS_ENTRY + THREAD_ENTRY * i;
             if read(t + 0x30, 8)? == u64::from(tid) {
-                return read(t + 0x40, 4);
+                return Some(Seen {
+                    switches: read(t + 0x40, 4)?,
+                    state: read(t + 0x44, 4)?,
+                    reason: read(t + 0x48, 4)?,
+                });
             }
         }
         match read(at, 4)? {
@@ -688,9 +749,11 @@ extern "system" fn once_sleeper(_: *mut c_void) -> u32 {
     0
 }
 
-/// Starts `f`, waits until it is about to block (and a little more, for
-/// it to get there), counts its switches over SLEEP_MS, runs `release`,
-/// joins it; checks the count.
+/// Starts `f`, waits until it is about to block and then until
+/// SystemProcessInformation shows it waiting (however long a loaded host
+/// takes to get it there: a span of the clock would promise nothing),
+/// counts its switches over SLEEP_MS, runs `release`, joins it; checks
+/// the count. A failure prints the counts, the state and the times.
 fn sleeps(c: &mut Checks, f: StartRoutine, release: impl FnOnce()) -> Result<(), u32> {
     BLOCKING.store(0, Ordering::SeqCst);
     let mut tid = 0u32;
@@ -698,21 +761,57 @@ fn sleeps(c: &mut Checks, f: StartRoutine, release: impl FnOnce()) -> Result<(),
     let h =
         unsafe { CreateThread(core::ptr::null_mut(), 0, f, core::ptr::null_mut(), 0, &mut tid) };
     c.ok(!h.is_null(), 0)?;
-    while BLOCKING.load(Ordering::SeqCst) == 0 {
+    let created = now_ms();
+    let mut said = created;
+    let before = loop {
+        let s = seen(tid);
+        c.ok(s.is_some(), 0)?;
+        // Waiting, for a reason: on Windows a running or ready thread
+        // shows Running or Ready; gala shows Waiting for every thread and
+        // a reason only for one in a wait (Executive, 0, otherwise).
+        if BLOCKING.load(Ordering::SeqCst) != 0
+            && let Some(s) = s.filter(|s| s.state == WAITING && s.reason != 0)
+        {
+            break s;
+        }
+        if now_ms() - said >= 5_000 {
+            said = now_ms();
+            out(b"kernel32_sync_test: thread ");
+            dec(tid.into());
+            out(b" not yet seen waiting after ");
+            dec(said - created);
+            out(b" ms\r\n");
+        }
         // SAFETY: a plain sleep.
         unsafe { Sleep(1) };
-    }
-    // SAFETY: a plain sleep.
-    unsafe { Sleep(50) };
-    let before = switches(tid);
-    c.ok(before.is_some(), 0)?;
+    };
+    let counted = now_ms();
     // SAFETY: a plain sleep.
     unsafe { Sleep(SLEEP_MS) };
-    let after = switches(tid);
+    let after = seen(tid);
+    let ended = now_ms();
     c.ok(after.is_some(), 0)?;
-    let grew = after.unwrap_or(0).wrapping_sub(before.unwrap_or(0));
+    let after = after.unwrap_or(before);
+    let grew = after.switches.wrapping_sub(before.switches);
     release();
     c.ok(join(h), 0)?;
+    if grew > MOST_SWITCHES {
+        out(b"kernel32_sync_test: thread ");
+        dec(tid.into());
+        out(b" switched ");
+        dec(grew);
+        out(b" times in ");
+        dec(ended - counted);
+        out(b" ms waiting (state ");
+        dec(after.state);
+        out(b", reason ");
+        dec(after.reason);
+        out(b"; seen waiting, reason ");
+        dec(before.reason);
+        out(b", ");
+        dec(counted - created);
+        out(b" ms after it was created)\r\n");
+    }
     c.ok(grew <= MOST_SWITCHES, grew)
 }
 
@@ -890,6 +989,10 @@ static CONTENDED: Shared<CriticalSection> =
     Shared(core::cell::UnsafeCell::new(CriticalSection([0; 5])));
 static CONTENDED_COUNT: Shared<u64> = Shared(core::cell::UnsafeCell::new(0));
 
+/// Entries made by `contend`'s threads so far, for `join`'s progress
+/// line (the count under the lock is the check's).
+static ENTERED: AtomicU32 = AtomicU32::new(0);
+
 extern "system" fn contend(_: *mut c_void) -> u32 {
     for _ in 0..HANDOFFS {
         // SAFETY: the test's critical section guards the count.
@@ -898,6 +1001,7 @@ extern "system" fn contend(_: *mut c_void) -> u32 {
             *CONTENDED_COUNT.get() += 1;
             LeaveCriticalSection(CONTENDED.get());
         }
+        ENTERED.fetch_add(1, Ordering::Relaxed);
     }
     0
 }

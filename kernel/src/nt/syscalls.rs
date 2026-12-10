@@ -62,6 +62,9 @@ pub const NT_OPEN_KEY_EX: u32 = 0x7f06;
 pub const NT_DELETE_KEY: u32 = 0x7f07;
 pub const NT_DELETE_VALUE_KEY: u32 = 0x7f08;
 pub const NT_FLUSH_KEY: u32 = 0x7f09;
+/// gala's number for NtFlushInstructionCache until verified (reached
+/// through ntdll's export).
+pub const NT_FLUSH_INSTRUCTION_CACHE: u32 = 0x7f2e;
 /// gala's number for NtSetInformationKey until verified.
 pub const NT_SET_INFORMATION_KEY: u32 = 0x7fd6;
 /// gala's numbers for the registry's change notification and rename
@@ -217,6 +220,10 @@ pub const GALA_WINDOW_DRAG: u32 = 0x7f54;
 pub const GALA_WINDOW_RESIZE: u32 = 0x7f55;
 /// UIPI's message filters (ChangeWindowMessageFilter(Ex)).
 pub const GALA_WINDOW_FILTER: u32 = 0x7f6a;
+/// The caller is input idle (user32's message wait), and waiting for
+/// another process to be (WaitForInputIdle).
+pub const GALA_WINDOW_IDLE: u32 = 0x7f6b;
+pub const GALA_WINDOW_WAIT_IDLE: u32 = 0x7f6c;
 /// WinEvents across processes (SetWinEventHook, UnhookWinEvent,
 /// NotifyWinEvent, the hooking thread's records; nt::winevent).
 pub const GALA_WIN_EVENT_HOOK: u32 = 0x7f70;
@@ -472,6 +479,8 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (GALA_WINDOW_DRAG, "GalaWindowDrag", 1, gala_window_drag),
     (GALA_WINDOW_RESIZE, "GalaWindowResize", 2, gala_window_resize),
     (GALA_WINDOW_FILTER, "GalaWindowFilter", 4, gala_window_filter),
+    (GALA_WINDOW_IDLE, "GalaWindowIdle", 0, gala_window_idle),
+    (GALA_WINDOW_WAIT_IDLE, "GalaWindowWaitIdle", 2, gala_window_wait_idle),
     (GALA_WIN_EVENT_HOOK, "GalaWinEventHook", 6, gala_win_event_hook),
     (GALA_WIN_EVENT_UNHOOK, "GalaWinEventUnhook", 1, gala_win_event_unhook),
     (GALA_WIN_EVENT_NOTIFY, "GalaWinEventNotify", 4, gala_win_event_notify),
@@ -542,6 +551,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (NT_OPEN_PROCESS, "NtOpenProcess", 4, nt_open_process),
     (NT_OPEN_THREAD, "NtOpenThread", 4, nt_open_thread),
     (NT_PROTECT_VIRTUAL_MEMORY, "NtProtectVirtualMemory", 5, nt_protect_virtual_memory),
+    (NT_FLUSH_INSTRUCTION_CACHE, "NtFlushInstructionCache", 3, nt_flush_instruction_cache),
     (NT_OPEN_KEY, "NtOpenKey", 3, registry_calls::nt_open_key),
     (NT_OPEN_KEY_EX, "NtOpenKeyEx", 4, registry_calls::nt_open_key_ex),
     (NT_CREATE_KEY, "NtCreateKey", 7, registry_calls::nt_create_key),
@@ -657,7 +667,7 @@ impl Call<'_> {
     /// Argument `i` (0-based), where the architecture's ABI has it
     /// (`abi::syscall_arg`; x64: r10, rdx, r8, r9, then the user stack).
     pub(in crate::nt) fn arg(&self, i: usize) -> Result<u64, NtStatus> {
-        Ok(match super::abi::syscall_arg(self.frame, i) {
+        Ok(match super::abi::syscall_arg(self.process.guest, self.frame, i) {
             ArgSlot::Value(v) => v,
             ArgSlot::Stack(addr) => {
                 self.process.read_u64(addr).map_err(|_| NtStatus::ACCESS_VIOLATION)?
@@ -781,6 +791,16 @@ fn dispatch(frame: &mut SyscallFrame) {
         && let Some(&(_, name, ..)) = service
     {
         super::stack_at::on_call(&call, name);
+    }
+    // `events_from=call:<service>`: the stream opens at the first such
+    // call, which is a place in the program's own run and not a second
+    // of the clock (crate::events). The armed check is one relaxed load,
+    // and it is false for every run that did not ask for the form.
+    if crate::events::start_call_armed()
+        && let Some(&(_, name, ..)) = service
+        && crate::events::syscall_pid_wanted(call.process.id)
+    {
+        crate::events::note_call(name);
     }
     let status = match service {
         Some((.., handler)) => handler(&mut call),
@@ -1234,7 +1254,7 @@ fn pipe_request(
     let apc = if routine == 0 {
         None
     } else {
-        let apc = thread::UserApc { routine, args: [call.arg(3)?, iosb, 0], special: false };
+        let apc = thread::UserApc::new(routine, [call.arg(3)?, iosb, 0], false);
         thread::current().map(|t| (t, apc))
     };
     super::notify::Request {
@@ -1510,6 +1530,20 @@ fn nt_protect_virtual_memory(call: &mut Call<'_>) -> NtStatus {
     NtStatus::SUCCESS
 }
 
+/// NtFlushInstructionCache(ProcessHandle, BaseAddress, Length): code in
+/// the process changed in a way its processor's instruction fetch may not
+/// see by itself. What caches code for a process is the platform's
+/// (`UserSpace::flush_code`: the x64 JIT's translations on the aarch64
+/// kernel); a NULL BaseAddress or a zero Length is the whole process.
+fn nt_flush_instruction_cache(call: &mut Call<'_>) -> NtStatus {
+    let target = tri!(call.dup_process(arg!(call, 0), PROCESS_VM_WRITE));
+    let (base, length) = (arg!(call, 1), arg!(call, 2));
+    if let Some(space) = target.space_now() {
+        space.lock().flush_code(base, length);
+    }
+    NtStatus::SUCCESS
+}
+
 const MEMORY_BASIC_INFORMATION: u64 = 0;
 const MEMORY_MAPPED_FILENAME_INFORMATION: u64 = 2;
 
@@ -1532,6 +1566,9 @@ fn query_mapped_file_name(
             tri!(call.process.image_nt_path())
         }
     };
+    // As the process whose view it is sees the file (nt::sysview).
+    let mut name = name;
+    super::sysview::shown(call.process.guest, &mut name);
     let bytes = name.len() * 2;
     let needed = 16 + bytes + 2;
     if ret_ptr != 0 {
@@ -2818,6 +2855,81 @@ fn gala_window_send_wait(call: &mut Call<'_>) -> NtStatus {
     }
 }
 
+/// GalaWindowIdle(): the calling process has waited on an empty message
+/// queue, so it is "input idle" from now on and the threads waiting for
+/// it wake (user32's message wait reports it once per process; the latch
+/// is never cleared, as on Windows). The first report is logged with the
+/// time since the process started: a GUI program's time to be ready for
+/// input (its first paint done), which a screen check can wait for.
+/// STATUS_NO_MEMORY is the only failure.
+fn gala_window_idle(call: &mut Call<'_>) -> NtStatus {
+    let pid = call.process.id as u32;
+    match call.process.desk.windows.mark_idle(pid) {
+        Ok(first) => {
+            if first {
+                let ms = platform::system_time().saturating_sub(call.process.create_time) / 10_000;
+                crate::info!(
+                    "window: {} is input idle {ms} ms after its start (pid {pid})",
+                    call.process.name
+                );
+            }
+            NtStatus::SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+/// GalaWindowWaitIdle(ProcessHandle, Milliseconds): waits until that
+/// process has been input idle -- a thread of it waiting on an empty
+/// message queue -- which is what user32's WaitForInputIdle is.
+/// STATUS_SUCCESS once it has, at once when it already had (the latch is
+/// never cleared); STATUS_TIMEOUT while it has not, including a process
+/// with no message queue at all, which Windows also waits out rather
+/// than refusing; STATUS_NOT_SUPPORTED for a process whose image is not
+/// a GUI one, which is what Windows answers ERROR_NOT_GUI_PROCESS for --
+/// the subsystem byte in the PE header decides it and nothing else, even
+/// with a window up and a queue being pumped (`waitidle_test`), and a
+/// process of another personality has no PE image at all;
+/// STATUS_PROCESS_IS_TERMINATING for a process that has ended. The
+/// handle wants PROCESS_QUERY_INFORMATION or the limited one (which the
+/// full one implies), and Windows answers through either; a thread
+/// handle is STATUS_OBJECT_TYPE_MISMATCH.
+fn gala_window_wait_idle(call: &mut Call<'_>) -> NtStatus {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const IMAGE_SUBSYSTEM_WINDOWS_CUI: u16 = 3;
+    const INFINITE: u32 = u32::MAX;
+    let (handle, ms) = (arg!(call, 0), arg!(call, 1) as u32);
+    let target = tri!(call.dup_process(handle, PROCESS_QUERY_LIMITED_INFORMATION));
+    let pid = target.id as u32;
+    // A GUI image, or there is nothing here to wait for.
+    let subsystem = target.layout().map(|l| l.info.subsystem);
+    if !matches!(subsystem, Some(s) if s != IMAGE_SUBSYSTEM_WINDOWS_CUI) {
+        return NtStatus::NOT_SUPPORTED;
+    }
+    let windows = &target.desk.windows;
+    let (event, already) = tri!(windows.idle_event(pid));
+    if !already {
+        let timeout = if ms == INFINITE {
+            wait::Timeout::from_nt(None)
+        } else {
+            wait::Timeout::from_nt(Some(-(i64::from(ms) * 10_000)))
+        };
+        let waited = wait::wait_for(core::slice::from_ref(&event), false, timeout);
+        if waited == NtStatus::THREAD_IS_TERMINATING {
+            return waited;
+        }
+    }
+    if windows.is_idle(pid) {
+        return NtStatus::SUCCESS;
+    }
+    // Woken by the process's end, or not woken at all.
+    if target.exit_status().is_some() {
+        NtStatus::PROCESS_IS_TERMINATING
+    } else {
+        NtStatus::TIMEOUT
+    }
+}
+
 /// GalaWindowFilter(Hwnd, Message, Action, *ExtStatus): UIPI's message
 /// filter of the caller's window Hwnd (ChangeWindowMessageFilterEx), or
 /// with Hwnd 0 the caller's process-wide one (ChangeWindowMessageFilter):
@@ -3170,7 +3282,12 @@ fn nt_query_object(call: &mut Call<'_>) -> NtStatus {
             }
         }
         OBJECT_NAME_INFORMATION => {
-            let Ok(name) = namespace::full_name(&entry.object) else { return NtStatus::NO_MEMORY };
+            let Ok(mut name) = namespace::full_name(&entry.object) else {
+                return NtStatus::NO_MEMORY;
+            };
+            if matches!(entry.object.body, ObjectBody::File(_)) {
+                super::sysview::shown(call.process.guest, &mut name);
+            }
             // OBJECT_NAME_INFORMATION { UNICODE_STRING Name; } followed by
             // the NUL-terminated string the Buffer field points to.
             let bytes = name.len() * 2;
@@ -3335,7 +3452,13 @@ fn nt_wait_for_single_object(call: &mut Call<'_>) -> NtStatus {
     let timeout = tri!(call.timeout(arg!(call, 2)));
     let alertable = arg!(call, 1) as u8 != 0;
     let objects = [object];
-    let status = wait::wait_for_alertable(&objects, false, timeout, alertable);
+    let status = wait::wait_for_alertable(
+        &objects,
+        false,
+        timeout,
+        alertable,
+        wait::WaitReason::UserRequest,
+    );
     drop(objects);
     deliver_apc_after(call, status)
 }
@@ -3370,7 +3493,13 @@ fn nt_wait_for_multiple_objects(call: &mut Call<'_>) -> NtStatus {
         return NtStatus::INVALID_PARAMETER_MIX;
     }
     let alertable = arg!(call, 3) as u8 != 0;
-    let status = wait::wait_for_alertable(&objects, wait_all, timeout, alertable);
+    let status = wait::wait_for_alertable(
+        &objects,
+        wait_all,
+        timeout,
+        alertable,
+        wait::WaitReason::UserRequest,
+    );
     drop(objects);
     deliver_apc_after(call, status)
 }
@@ -3507,7 +3636,18 @@ pub(in crate::nt) fn caller_regs(call: &Call<'_>) -> UserRegs {
 
 /// NtSuspendThread(ThreadHandle, *PreviousSuspendCount)
 fn nt_suspend_thread(call: &mut Call<'_>) -> NtStatus {
-    let object = tri!(thread_object(call, arg!(call, 0), THREAD_SUSPEND_RESUME));
+    let h = arg!(call, 0);
+    // kernel32's SuspendThread answers (DWORD)-1 whatever the reason and
+    // a program may take that as fatal, leaving nothing of its own
+    // behind: the refusal is recorded here, the ones `thread::suspend`
+    // makes itself in there (nt/thread.rs).
+    let object = match thread_object(call, h, THREAD_SUSPEND_RESUME) {
+        Ok(object) => object,
+        Err(status) => {
+            thread::refused("suspension", None, h, status);
+            return status;
+        }
+    };
     let previous = tri!(thread::suspend(&object));
     let ptr = arg!(call, 1);
     if ptr != 0 {
@@ -3546,11 +3686,11 @@ fn nt_queue_apc_thread_ex2(call: &mut Call<'_>) -> NtStatus {
         // TODO: APCs to other processes.
         return NtStatus::ACCESS_DENIED;
     }
-    let apc = thread::UserApc {
-        routine: arg!(call, 3),
-        args: [arg!(call, 4), arg!(call, 5), arg!(call, 6)],
-        special: flags == 1,
-    };
+    let apc = thread::UserApc::new(
+        arg!(call, 3),
+        [arg!(call, 4), arg!(call, 5), arg!(call, 6)],
+        flags == 1,
+    );
     match thread::queue_user_apc(object, apc) {
         Ok(()) => NtStatus::SUCCESS,
         Err(e) => e,
@@ -3572,11 +3712,8 @@ fn nt_queue_apc_thread(call: &mut Call<'_>) -> NtStatus {
         // TODO: APCs to other processes.
         return NtStatus::ACCESS_DENIED;
     }
-    let apc = thread::UserApc {
-        routine: arg!(call, 1),
-        args: [arg!(call, 2), arg!(call, 3), arg!(call, 4)],
-        special: false,
-    };
+    let apc =
+        thread::UserApc::new(arg!(call, 1), [arg!(call, 2), arg!(call, 3), arg!(call, 4)], false);
     match thread::queue_user_apc(object, apc) {
         Ok(()) => NtStatus::SUCCESS,
         Err(e) => e,
@@ -3708,17 +3845,20 @@ fn nt_create_thread(call: &mut Call<'_>) -> NtStatus {
     if ctx_ptr == 0 || teb_ptr == 0 {
         return NtStatus::INVALID_PARAMETER;
     }
-    let mut ctx = [0u8; super::abi::context::SIZE];
-    if call.process.read(ctx_ptr, &mut ctx).is_err() {
+    // The CONTEXT of the process's ABI (`abi::Guest`).
+    let mut ctx = [0u8; super::abi::MAX_CONTEXT_SIZE];
+    let ctx = &mut ctx[..super::abi::context_size(call.process.guest)];
+    if call.process.read(ctx_ptr, ctx).is_err() {
         return NtStatus::ACCESS_VIOLATION;
     }
-    let (regs, win32_start) = super::abi::thread_start(&ctx);
+    let ctx = &*ctx;
+    let (regs, win32_start) = super::abi::thread_start(call.process.guest, ctx);
     // INITIAL_TEB { OldStackBase, OldStackLimit, StackBase, StackLimit, StackAllocationBase }
     let stack_base = tri!(call.read_u64(teb_ptr + 16));
     let stack_limit = tri!(call.read_u64(teb_ptr + 24));
     let stack_bottom = tri!(call.read_u64(teb_ptr + 32));
     let object = if call.process.wow64.is_some() {
-        tri!(create_wow64_thread(call, &ctx, (stack_base, stack_limit, stack_bottom), suspended))
+        tri!(create_wow64_thread(call, ctx, (stack_base, stack_limit, stack_bottom), suspended))
     } else {
         tri!(thread::create(
             &call.process,
@@ -3748,12 +3888,22 @@ fn nt_create_thread(call: &mut Call<'_>) -> NtStatus {
 
 /// NtResumeThread(ThreadHandle, *PreviousSuspendCount)
 fn nt_resume_thread(call: &mut Call<'_>) -> NtStatus {
-    let entry = tri!(call.handle(Handle(arg!(call, 0))));
-    let object = tri!(entry.require(THREAD_SUSPEND_RESUME));
-    if !matches!(object.body, ObjectBody::Thread(_)) {
-        return NtStatus::OBJECT_TYPE_MISMATCH;
-    }
-    let previous = thread::resume(object);
+    let h = arg!(call, 0);
+    // A resume that does not happen is how a thread stays suspended
+    // forever, so it is recorded as the suspension is (nt/thread.rs).
+    let object =
+        match call.handle(Handle(h)).and_then(|e| e.require(THREAD_SUSPEND_RESUME).cloned()) {
+            Ok(object) if matches!(object.body, ObjectBody::Thread(_)) => object,
+            Ok(_) => {
+                thread::refused("resume", None, h, NtStatus::OBJECT_TYPE_MISMATCH);
+                return NtStatus::OBJECT_TYPE_MISMATCH;
+            }
+            Err(status) => {
+                thread::refused("resume", None, h, status);
+                return status;
+            }
+        };
+    let previous = thread::resume(&object);
     let prev_ptr = arg!(call, 1);
     if prev_ptr != 0 {
         tri!(call.write_u32(prev_ptr, previous));
@@ -4189,7 +4339,7 @@ fn gala_etw(call: &mut Call<'_>) -> NtStatus {
             };
             let (provider_meta, rest) = record[HEAD..end].split_at(provider_len);
             let (event_meta, data) = rest.split_at(event_len);
-            let keep = super::etw::record(&super::etw::Written {
+            let logged = super::etw::record(&super::etw::Written {
                 process: call.process.name,
                 guid: &guid,
                 level,
@@ -4200,7 +4350,19 @@ fn gala_etw(call: &mut Call<'_>) -> NtStatus {
                 data,
                 flags,
             });
-            if keep { NtStatus::SUCCESS } else { NtStatus::NO_MORE_ENTRIES }
+            // The capture at a line the program logged (`stack_at=etw`)
+            // is here because this is the one moment the program's own
+            // words and its own stack are both in reach: it is the
+            // logging thread that is in this call. It follows every
+            // event, logged or not, and keeps the session alive when
+            // the stream's budget would end it: the budget bounds the
+            // log, not the trigger.
+            super::stack_at::on_logged(call, data);
+            if logged || super::stack_at::wants_events() {
+                NtStatus::SUCCESS
+            } else {
+                NtStatus::NO_MORE_ENTRIES
+            }
         }
         _ => NtStatus::INVALID_PARAMETER,
     }
@@ -4332,7 +4494,8 @@ fn gala_imports(call: &mut Call<'_>) -> NtStatus {
 /// GalaRecordMissing(Name, NameLength, What, Detail): counts a gap that
 /// gala's user-mode DLLs ran into (ASCII name such as
 /// `kernel32.dll!CreateFileW`; What: 1 missing export, 2 unsupported, 3
-/// not implemented) in the missing-features ledger.
+/// not implemented, 12 a run-time lookup; `ledger::user_what` has them
+/// all) in the missing-features ledger.
 fn gala_record_missing(call: &mut Call<'_>) -> NtStatus {
     let (ptr, len) = (arg!(call, 0), arg!(call, 1) as usize);
     // As long as the ledger itself keeps: a shorter buffer here would
@@ -4345,14 +4508,15 @@ fn gala_record_missing(call: &mut Call<'_>) -> NtStatus {
         return NtStatus::ACCESS_VIOLATION;
     }
     let what = super::ledger::user_what(arg!(call, 2) as u32);
-    if what == "stub" || what == "not implemented" {
+    if matches!(what, "stub" | "not implemented" | "stub refused") {
         // Say it now, with the number it was handed, because the ledger
         // is dumped when the `run=` program ends -- which may be never,
         // and is never in a run cut short by a snapshot. Only a stub
         // ends its process; a gap the caller lives with says so without
         // that clause, or the log would name a death that never
-        // happened. The detail goes last so triage still recognizes the
-        // line (xtask/src/triage.rs).
+        // happened -- a refused stub among them, whose asker is told the
+        // name is absent and carries on. The detail goes last so triage
+        // still recognizes the line (xtask/src/triage.rs).
         let text = core::str::from_utf8(&name[..len]).unwrap_or("?");
         let ending = if what == "stub" { ", ending the process" } else { "" };
         warn!(
@@ -4363,7 +4527,20 @@ fn gala_record_missing(call: &mut Call<'_>) -> NtStatus {
             arg!(call, 3)
         );
     }
-    super::ledger::record_user(&name[..len], what, arg!(call, 3));
+    // A run-time lookup comes in bulk -- a DLL probes for a dozen
+    // optional exports as it initializes, and every DLL of a program
+    // does -- and it is not a gap, so it takes the bulk share of the
+    // ledger's tables like the registry's absent keys: a rarer gap (a
+    // missing DLL) still finds room for its name between two dumps, and
+    // a lookup the cap keeps out is one the `?bulk` line accounts for.
+    // The gap behind a lookup that found nothing has a row of its own
+    // from the loader (`missing export`, `stub refused`), which is not
+    // bulk and is not lost with it.
+    if what == "looked up" {
+        super::ledger::record_user_bulk(&name[..len], what, arg!(call, 3));
+    } else {
+        super::ledger::record_user(&name[..len], what, arg!(call, 3));
+    }
     NtStatus::SUCCESS
 }
 
@@ -4461,7 +4638,9 @@ pub fn restart_as(process: &Process, number: u32, regs: &UserRegs) -> bool {
     if number != NT_READ_FILE {
         return true;
     }
-    let ArgSlot::Value(handle) = super::abi::saved_arg(regs, 0) else { return false };
+    let ArgSlot::Value(handle) = super::abi::saved_arg(process.guest, regs, 0) else {
+        return false;
+    };
     let entry = process.handles.lock().get(Handle(handle));
     matches!(entry.map(|e| e.object), Some(o) if matches!(&o.body, ObjectBody::Pipe(end) if end.synchronous))
 }
@@ -4743,6 +4922,8 @@ fn process_information(buffer: u64) -> Result<Vec<u8>, NtStatus> {
                     start: t.win32_start,
                     create_time: t.create_time,
                     context_switches: t.context_switches(),
+                    wait_reason: t.wait_reason(),
+                    state: t.nt_state(),
                 };
                 threads.try_push(record).map_err(no_memory)?;
             }
@@ -4760,9 +4941,10 @@ fn process_information(buffer: u64) -> Result<Vec<u8>, NtStatus> {
 }
 
 /// GalaTasks(op, arg, buffer, length, *returned) (`nt::tasks`): op 0
-/// lists every process of both personalities, op 1 the machine's load
+/// lists every process of both personalities, op 1 the machine's load,
+/// op 4 every thread with its scheduling statistics
 /// (each into `buffer`, `*returned` the size it takes:
-/// STATUS_BUFFER_TOO_SMALL when it does not fit, as the list changes
+/// STATUS_BUFFER_TOO_SMALL when it does not fit, as the lists change
 /// between calls); op 2 signals Linux process `arg` with signal
 /// `length`; op 3 ends the WSL distribution named by the
 /// UTF-8 `buffer` (`*returned` how many processes ended).
@@ -4784,6 +4966,7 @@ fn gala_tasks(call: &mut Call<'_>) -> NtStatus {
     let data = match op {
         0 => tri!(super::tasks::processes(&call.process)),
         1 => tri!(super::tasks::perf()),
+        4 => tri!(super::tasks::threads(&call.process)),
         2 => return super::tasks::signal(&call.process, arg, length),
         3 => {
             let mut name = [0u8; 256];
@@ -5652,6 +5835,11 @@ impl Call<'_> {
         {
             return Ok(served);
         }
+        // An x64 process on the aarch64 kernel finds the system's x64
+        // DLLs under System32's names (nt::sysview).
+        if let Some(served) = super::sysview::redirect(self.process.guest, &path, self.process.id) {
+            return Ok(served);
+        }
         Ok(path)
     }
 
@@ -6420,7 +6608,7 @@ fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
         None
     } else {
         let me = tri!(thread::current().ok_or(NtStatus::INVALID_HANDLE));
-        Some((me, thread::UserApc { routine: apc, args: [arg!(call, 3), iosb, 0], special: false }))
+        Some((me, thread::UserApc::new(apc, [arg!(call, 3), iosb, 0], false)))
     };
     let event = match event {
         0 => None,
@@ -7302,7 +7490,7 @@ fn nt_remove_io_completion(call: &mut Call<'_>) -> NtStatus {
         if port.handle_count() == 0 {
             return NtStatus::ABANDONED_WAIT_0;
         }
-        match wait::wait_for(&objects, false, timeout) {
+        match wait::wait_for_alertable(&objects, false, timeout, false, wait::WaitReason::WrQueue) {
             NtStatus::TIMEOUT => return NtStatus::TIMEOUT,
             NtStatus::SUCCESS => {}
             other => return other,
@@ -7339,7 +7527,7 @@ fn io_apc(call: &Call<'_>, iosb: u64) -> Result<Option<thread::UserApc>, NtStatu
     // A synchronous handle takes one too: the I/O completes inline and
     // the routine still runs at the thread's next alertable wait (Windows
     // 11, ioapc_test).
-    Ok(Some(thread::UserApc { routine, args: [call.arg(3)?, iosb, 0], special: false }))
+    Ok(Some(thread::UserApc::new(routine, [call.arg(3)?, iosb, 0], false)))
 }
 
 /// The start of an I/O on `file`: the event (if any; it must be an event
@@ -7535,7 +7723,8 @@ fn nt_query_information_file(call: &mut Call<'_>) -> NtStatus {
     }
     let ObjectBody::File(file) = &entry.object.body else { return NtStatus::OBJECT_TYPE_MISMATCH };
     if class == FILE_NAME_INFORMATION {
-        let name = tri!(file::handle_path(file));
+        let mut name = tri!(file::handle_path(file));
+        super::sysview::shown(call.process.guest, &mut name);
         return return_file_name(call, &name, buffer, length, iosb);
     }
     if class == FILE_PROCESS_IDS_USING_FILE_INFORMATION {

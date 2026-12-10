@@ -318,6 +318,12 @@ fn check_threads() -> Result<Vec<ThreadState>, Option<Refusal>> {
         let refuse =
             |why, call| Some(Refusal::Thread { pid: snap.process.id, tid: snap.id, why, call });
         let Some(sched_id) = snap.sched else { return Err(refuse("has not started", None)) };
+        // An x64 thread on the aarch64 kernel runs in the interpreter,
+        // whose state (its registers in the carrier, the place it is in)
+        // a handover does not carry.
+        if snap.process.guest != crate::nt::abi::Guest::Native {
+            return Err(refuse("runs x64 code in the interpreter", None));
+        }
         if snap.terminating {
             return Err(refuse("is terminating", None));
         }
@@ -360,7 +366,8 @@ fn keyed_event_waits(threads: &mut [ThreadState]) -> Result<(), Option<Refusal>>
         let Resume::Syscall { number, regs, ref fx, .. } = threads[i].resume else { continue };
         let Some(release) = syscalls::keyed_event_kind(number) else { continue };
         let process = threads[i].snap.process.clone();
-        let (handle, key) = (call_arg(&regs, 0), call_arg(&regs, 1));
+        let guest = process.guest;
+        let (handle, key) = (call_arg(guest, &regs, 0), call_arg(guest, &regs, 1));
         let object = if handle == 0 {
             keyed_event::system().map_err(|_| Some(Refusal::NoMemory))?
         } else {
@@ -376,7 +383,8 @@ fn keyed_event_waits(threads: &mut [ThreadState]) -> Result<(), Option<Refusal>>
             .filter(|t| {
                 KArc::ptr_eq(&t.snap.process, &process)
                     && matches!(t.resume, Resume::Syscall { number: n, regs: r, .. }
-                        if n == number && call_arg(&r, 0) == handle && call_arg(&r, 1) == key)
+                        if n == number && call_arg(guest, &r, 0) == handle
+                            && call_arg(guest, &r, 1) == key)
             })
             .count();
         let unpaired = keyed_event::unpaired(&object, key, release, process.id);
@@ -884,8 +892,8 @@ fn user_regs(r: &programs::Regs) -> UserRegs {
 /// Argument `i` of the system call a carried thread is blocked in (its
 /// registers `regs`); one in a register (the keyed event calls' handle
 /// and key are).
-fn call_arg(regs: &UserRegs, i: usize) -> u64 {
-    match crate::nt::abi::saved_arg(regs, i) {
+fn call_arg(guest: crate::nt::abi::Guest, regs: &UserRegs, i: usize) -> u64 {
+    match crate::nt::abi::saved_arg(guest, regs, i) {
         crate::nt::abi::ArgSlot::Value(v) => v,
         crate::nt::abi::ArgSlot::Stack(_) => 0,
     }
@@ -1727,7 +1735,7 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         let mut apcs = Vec::new();
         for mut a in apc_table.iter() {
             let [routine, a0, a1, a2, special] = programs::read_apc(&mut a);
-            apcs.try_push(UserApc { routine, args: [a0, a1, a2], special: special != 0 })
+            apcs.try_push(UserApc::carried(routine, [a0, a1, a2], special != 0))
                 .map_err(no_memory)?;
         }
         let o = thread::adopt(thread::Adopted {
@@ -1808,7 +1816,7 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
             let apc = match get(q.apc_thread)? {
                 Some(thread) => {
                     let [routine, a0, a1, a2] = q.apc;
-                    Some((thread, UserApc { routine, args: [a0, a1, a2], special: false }))
+                    Some((thread, UserApc::carried(routine, [a0, a1, a2], false)))
                 }
                 None => None,
             };

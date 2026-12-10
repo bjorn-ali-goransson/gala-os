@@ -157,6 +157,7 @@ fn hhdm_flags(kind: RegionKind) -> Option<PageFlags> {
 /// so far by `early_map`, at the same addresses) and switches TTBR1 to it.
 /// Once, after the frame allocator is up.
 pub fn init(layout: KernelLayout<'_>) -> Result<BuildStats, PagingError> {
+    check_tcr();
     let mut stats = BuildStats::default();
     let mut mapper: Mapper<HhdmTables, Vmsa> =
         Mapper::new(HhdmTables { offset: layout.hhdm_offset }, &mut alloc_table)?;
@@ -358,6 +359,26 @@ pub unsafe fn activate(root: u64) {
             options(nostack, preserves_flags)
         )
     };
+}
+
+/// What the kernel takes over from Limine's TCR_EL1 and builds on: T0SZ
+/// 16 (TTBR0 translates 48 bits: `Vmsa::valid_virt`, the x64 JIT's code
+/// cache at `USER_END`) and TBI0 clear (no top byte ignored at EL0: an x64
+/// program's address with high bits set faults instead of aliasing a low
+/// one). Asserted at boot: a firmware that differs stops here, not in a
+/// program.
+fn check_tcr() {
+    let tcr: u64;
+    // SAFETY: reads TCR_EL1.
+    unsafe {
+        core::arch::asm!("mrs {}, tcr_el1", out(reg) tcr, options(nomem, nostack, preserves_flags))
+    };
+    let t0sz = tcr & 0x3f;
+    let tbi0 = tcr >> 37 & 1;
+    assert!(
+        t0sz == 16 && tbi0 == 0,
+        "aarch64: TCR_EL1 {tcr:#x}: T0SZ {t0sz} and TBI0 {tbi0}, where the kernel needs 16 and 0"
+    );
 }
 
 /// TTBR0's and TTBR1's table address field.

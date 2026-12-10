@@ -340,6 +340,14 @@ pub extern "C" fn ___mb_cur_max_func() -> i32 {
 #[unsafe(no_mangle)]
 pub static __mb_cur_max: i32 = 1;
 
+/// __p___mb_cur_max: the address of `__mb_cur_max`, which mingw-w64's
+/// i686 headers read MB_CUR_MAX through. Ours is the C locale's 1 for
+/// the life of the process and nothing writes it.
+#[unsafe(no_mangle)]
+pub extern "C" fn __p___mb_cur_max() -> *mut i32 {
+    (&raw const __mb_cur_max).cast_mut()
+}
+
 /// _ismbblead(c): whether `c` is the lead byte of a multibyte character
 /// in the multibyte code page. Ours is single-byte (as `__mb_cur_max`
 /// says; on en-US Windows it is ANSI 1252): no byte leads one, 0.
@@ -775,6 +783,25 @@ pub extern "C" fn wcschr(s: *const u16, c: u16) -> *mut u16 {
         }
         if x == 0 {
             return null_mut();
+        }
+        i += 1;
+    }
+}
+
+/// wcsrchr(s, c): the last `c` in `s` (its terminator if `c` is 0), null
+/// if it holds none (`msvcrt_test`).
+#[unsafe(no_mangle)]
+pub extern "C" fn wcsrchr(s: *const u16, c: u16) -> *mut u16 {
+    let mut found = null_mut();
+    let mut i = 0;
+    loop {
+        // SAFETY: the caller's NUL-terminated wide string.
+        let x = unsafe { *s.add(i) };
+        if x == c {
+            found = s.wrapping_add(i).cast_mut();
+        }
+        if x == 0 {
+            return found;
         }
         i += 1;
     }

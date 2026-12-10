@@ -58,8 +58,11 @@ mod lx_expect;
 mod stub_audit;
 mod telemetry;
 mod vmtime;
+mod wasm;
 mod wpt;
 mod wsl_rootfs;
+mod x64emu_check;
+mod x64jit_check;
 // The manifest's format and SHA-256 are the kernel's own code (one
 // definition for the writer and the reader).
 mod hotswap;
@@ -68,6 +71,7 @@ mod hotswap;
 mod manifest;
 mod otel;
 mod perfetto;
+mod pins;
 mod profile;
 mod report;
 #[path = "../../kernel/src/trust/sha256.rs"]
@@ -76,1595 +80,13 @@ mod snapshot;
 mod triage;
 mod trust;
 
+use pins::debs::{DEBS_ARM64, Deb, LINUX_ROOTS, LinuxRoot};
+use pins::prebuilt::{OFFICE_SOURCE, OFFICE_SOURCE_URL, OFFICE_SOURCE_VERSION, PREBUILT, Prebuilt};
+
 /// Pinned Limine release (prebuilt binary branch tag) and its expected commit.
 const LIMINE_TAG: &str = "v11.4.1-binary";
 const LIMINE_COMMIT: &str = "5be26a73d7b7b4d4477d18be94e1d16e615adf56";
 const LIMINE_REPO: &str = "https://github.com/limine-bootloader/limine.git";
-
-/// Unmodified prebuilt Windows programs that scenarios run, fetched on
-/// first use into target/prebuilt/<name>/ and checked against their
-/// SHA-256 (they are not kept in the repository). THIRD_PARTY.md lists
-/// them.
-struct Prebuilt {
-    name: &'static str,
-    url: &'static str,
-    /// The release's SHA-256, or its SHA-512 (128 hex digits).
-    checksum: &'static str,
-    /// The files used, inside the zip. A release that is one file, not an
-    /// archive, names just that file (the URL's last component): the
-    /// download is moved there. For an MSI (a `.msi` URL, unpacked
-    /// with msitools' msiextract: gala has no Windows Installer), the
-    /// directories used, each moved to the release's directory under its
-    /// last component (`Program Files/X/Binn` becomes `Binn`).
-    members: &'static [&'static str],
-    /// Files left out of those (unzip -x patterns; for an MSI, paths
-    /// removed after the moves, such as `Binn/de`).
-    excludes: &'static [&'static str],
-}
-
-const PREBUILT: &[Prebuilt] = &[
-    Prebuilt {
-        name: "caddy",
-        url: "https://github.com/caddyserver/caddy/releases/download/v2.8.4/caddy_2.8.4_windows_amd64.zip",
-        checksum: "2631fbe1c4f6fb08783ed6dc6ac238d6655b4c923abe2bce1433dbd7fd079630",
-        members: &["caddy.exe"],
-        excludes: &[],
-    },
-    // Eclipse Temurin (OpenJDK) 21.0.5+11; the SHA-256 is Adoptium's
-    // published one. What `java` needs: the launcher, the DLLs (with
-    // Microsoft's C runtime), the server VM, the module image and the
-    // configuration (not the class data archives, tools or sources).
-    Prebuilt {
-        name: "jdk",
-        url: "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.5%2B11/OpenJDK21U-jdk_x64_windows_hotspot_21.0.5_11.zip",
-        checksum: "6f09d4a3598542313cca1540106d537c7092a54e415d569f7b928160a90d3128",
-        members: &[
-            "jdk-21.0.5+11/bin/java.exe",
-            "jdk-21.0.5+11/bin/*.dll",
-            "jdk-21.0.5+11/lib/modules",
-            "jdk-21.0.5+11/lib/jvm.cfg",
-            "jdk-21.0.5+11/lib/tzdb.dat",
-            "jdk-21.0.5+11/lib/tzmappings",
-            "jdk-21.0.5+11/lib/security/*",
-            "jdk-21.0.5+11/conf/*",
-            "jdk-21.0.5+11/release",
-        ],
-        excludes: &[],
-    },
-    // The .NET 8 runtime (Microsoft.NETCore.App and the dotnet host); the
-    // SHA-512 is Microsoft's published one (releases.json).
-    Prebuilt {
-        name: "dotnet",
-        url: "https://builds.dotnet.microsoft.com/dotnet/Runtime/8.0.33/dotnet-runtime-8.0.33-win-x64.zip",
-        checksum: "ceb56fa91c15aa7c465db8cd42ee4e978589c58885cd1f164f8fcde7231ea15c3cfc0bcddb2e6b452238b3687a3e2bcb3683349b8b92a7172e03154ed280be67",
-        members: &[],
-        excludes: &[],
-    },
-    // PowerShell 7.4 (a self-contained .NET 8 application); the SHA-256 is
-    // the one in the release's hashes.sha256.
-    // CPython 3.13.1's embeddable package for x64 (python.org; the
-    // SHA-256 is python.org's published one): python.exe, python313.dll,
-    // the standard library as python313.zip and its extension modules.
-    // The UCRT it needs is the JDK's (gala has none of its own).
-    Prebuilt {
-        name: "python",
-        url: "https://www.python.org/ftp/python/3.13.1/python-3.13.1-embed-amd64.zip",
-        checksum: "7b7923ff0183a8b8fca90f6047184b419b108cb437f75fc1c002f9d2f8bcec16",
-        members: &[],
-        excludes: &[],
-    },
-    // CPython 3.13.1's full layout for x64: NuGet's `python` package
-    // (the one python.org publishes for build machines; SHA-256 measured,
-    // nuget.org verifies its packages by signature): the standard library
-    // as files with pip 24.3.1 in site-packages, distlib's script
-    // launchers and venv's launcher, which the embeddable one lacks.
-    Prebuilt {
-        name: "python-full",
-        url: "https://api.nuget.org/v3-flatcontainer/python/3.13.1/python.3.13.1.nupkg",
-        checksum: "eba9c88a4b0bed9a1b48a18910f10db066eebf27b58443f329775d15984ac2df",
-        members: &["tools/*"],
-        excludes: &[],
-    },
-    // numpy 2.2.1's wheel for CPython 3.13 on x64 (PyPI; the SHA-256 is
-    // PyPI's published digest): extension modules with OpenBLAS and
-    // msvcp140 bundled in numpy.libs. pip installs it in the guest.
-    Prebuilt {
-        name: "numpy",
-        url: "https://files.pythonhosted.org/packages/44/be/0e5cd009d2162e4138d79a5afb3b5d2341f0fe4777ab6e675aa3d4a42e21/numpy-2.2.1-cp313-cp313-win_amd64.whl",
-        checksum: "164a829b6aacf79ca47ba4814b130c4020b202522a93d7bff2202bfb33b61c60",
-        members: &["numpy-2.2.1-cp313-cp313-win_amd64.whl"],
-        excludes: &[],
-    },
-    Prebuilt {
-        name: "pwsh",
-        url: "https://github.com/PowerShell/PowerShell/releases/download/v7.4.22/PowerShell-7.4.22-win-x64.zip",
-        checksum: "5f89f51860a1a3b07937945663afd7cbd44387361ff9985f5758939cb9bd6359",
-        members: &[],
-        excludes: &[],
-    },
-    // Elasticsearch 8.15.3's Windows zip; the SHA-512 is Elastic's
-    // published one (the .sha512 next to the zip). Without its bundled JDK
-    // (gala's Temurin 21 goes in its place) and the machine learning
-    // native programs (ML is disabled), ~250 MB instead of 1 GB unpacked.
-    Prebuilt {
-        name: "elasticsearch",
-        url: "https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-8.15.3-windows-x86_64.zip",
-        checksum: "25eed8feba05e4e398bc9700eaea2042b4166ab3ca75eb9b34a6394d9eebbf7de5eb1c8516f72ed587d0428cfe3966fb45b18587fabc47b1828826d59da4947c",
-        members: &[
-            "elasticsearch-8.15.3/lib/*",
-            "elasticsearch-8.15.3/modules/*",
-            "elasticsearch-8.15.3/config/*",
-            "elasticsearch-8.15.3/logs/",
-            "elasticsearch-8.15.3/plugins/",
-        ],
-        excludes: &["elasticsearch-8.15.3/modules/x-pack-ml/platform/*"],
-    },
-    // Win32-OpenSSH 9.8.3.0p2-Preview, Microsoft's port (OpenSSH-Win64.zip
-    // from github.com/PowerShell/Win32-OpenSSH releases). No checksum is
-    // published with the release: the SHA-256 is the one we measured
-    // (THIRD_PARTY.md). The whole directory (sshd, its session process,
-    // ssh-keygen, the client, libcrypto, the default configuration).
-    Prebuilt {
-        name: "openssh",
-        url: "https://github.com/PowerShell/Win32-OpenSSH/releases/download/v9.8.3.0p2-Preview/OpenSSH-Win64.zip",
-        checksum: "0ca131f3a78f404dc819a6336606caec0db1663a692ccc3af1e90232706ada54",
-        members: &["OpenSSH-Win64/*"],
-        excludes: &["OpenSSH-Win64/_manifest/*"],
-    },
-    // PostgreSQL 17.2, EnterpriseDB's Windows binaries zip. EDB publishes
-    // no checksum: the SHA-256 is the one we measured (THIRD_PARTY.md).
-    // The server and its tools, their DLLs and extension modules and the
-    // data initdb copies; not pgAdmin, StackBuilder, the documentation,
-    // headers, import libraries or translations.
-    Prebuilt {
-        name: "postgresql",
-        url: "https://get.enterprisedb.com/postgresql/postgresql-17.2-1-windows-x64-binaries.zip",
-        checksum: "115eb69fa92430f162bdda2eced073b60fed538715fb3a19ce0bb8c2d8738d01",
-        members: &["pgsql/bin/*", "pgsql/lib/*", "pgsql/share/*"],
-        excludes: &[
-            "pgsql/bin/wx*",
-            "pgsql/bin/stackbuilder.exe",
-            "pgsql/lib/*.lib",
-            "pgsql/lib/*.a",
-            "pgsql/share/locale/*",
-        ],
-    },
-    // curl for Windows 8.23.0_8 (curl.se/windows, the official build:
-    // llvm-mingw against the UCRT, LibreSSL as its only TLS backend, the
-    // Windows ROOT store as its CA list); SHA-256 as curl.se/windows
-    // publishes it (which keeps each version at this URL). Only curl.exe
-    // (libcurl linked in).
-    Prebuilt {
-        name: "curl",
-        url: "https://curl.se/windows/dl-8.23.0_8/curl-8.23.0_8-win64-mingw.zip",
-        checksum: "ca5b0fd6e7a6dbde210281f545c73a89784f2e88104a2cdfe0b73ea3dfed5b3a",
-        members: &["curl-8.23.0_8-win64-mingw/bin/curl.exe"],
-        excludes: &[],
-    },
-    // Git for Windows' curl (PortableGit 2.47.1, the release below):
-    // curl.exe and its libcurl-4.dll, built with Schannel as its only TLS
-    // backend (the libcurl MinGit's git-remote-https loads too), and the
-    // DLLs that one imports. curl.se's own Windows build (above) has
-    // LibreSSL only.
-    Prebuilt {
-        name: "gitcurl",
-        url: "https://github.com/git-for-windows/git/releases/download/v2.47.1.windows.1/PortableGit-2.47.1-64-bit.7z.exe",
-        checksum: "4f3f21f4effcb659566883ee1ed3ae403e5b3d7a0699cee455f6cd765e1ac39c",
-        members: &[
-            "mingw64/bin/curl.exe",
-            "mingw64/bin/libcurl-4.dll",
-            "mingw64/bin/libbrotlicommon.dll",
-            "mingw64/bin/libbrotlidec.dll",
-            "mingw64/bin/libiconv-2.dll",
-            "mingw64/bin/libidn2-0.dll",
-            "mingw64/bin/libintl-8.dll",
-            "mingw64/bin/libpsl-5.dll",
-            "mingw64/bin/libssh2-1.dll",
-            "mingw64/bin/libunistring-5.dll",
-            "mingw64/bin/libzstd.dll",
-            "mingw64/bin/zlib1.dll",
-        ],
-        excludes: &[],
-    },
-    // MinGit 2.47.1 (Git for Windows' minimal distribution: git and the
-    // MSYS2 runtime its scripts need); SHA-256 from the release notes.
-    Prebuilt {
-        name: "mingit",
-        url: "https://github.com/git-for-windows/git/releases/download/v2.47.1.windows.1/MinGit-2.47.1-64-bit.zip",
-        checksum: "50b04b55425b5c465d076cdb184f63a0cd0f86f6ec8bb4d5860114a713d2c29a",
-        members: &["cmd/*", "etc/*", "mingw64/*", "usr/*"],
-        excludes: &[],
-    },
-    // PortableGit 2.47.1: all of Git for Windows (Git Bash, the MSYS2
-    // runtime and tools) without its installer; SHA-256 from the release
-    // notes. What bash and git need, not Perl, Tcl/Tk or the docs.
-    Prebuilt {
-        name: "portablegit",
-        url: "https://github.com/git-for-windows/git/releases/download/v2.47.1.windows.1/PortableGit-2.47.1-64-bit.7z.exe",
-        checksum: "4f3f21f4effcb659566883ee1ed3ae403e5b3d7a0699cee455f6cd765e1ac39c",
-        members: &["bin", "cmd", "etc", "usr/bin", "mingw64/bin", "mingw64/libexec/git-core"],
-        excludes: &[],
-    },
-    // FileZilla Client 3.71.0 for 64-bit Windows: the official installer,
-    // as Chocolatey's package carries it (the project's site hands out
-    // download links only to browsers, and SourceForge drops old releases).
-    // The package's SHA-256 is measured; it carries the 32-bit and the
-    // 64-bit installer, and the unpack takes the 64-bit one. An NSIS
-    // installer, read by 7-Zip: the program, its DLLs and resources; not
-    // the NSIS plugins, translations or docs.
-    Prebuilt {
-        name: "filezilla",
-        url: "https://packages.chocolatey.org/filezilla.3.71.0.nupkg",
-        checksum: "fa234cea2f88d73062de1b5b0cac509a295ea63ee13f5a8618839a5552a51780",
-        members: &["*.exe", "*.dll", "resources"],
-        excludes: &["$PLUGINSDIR", "uninstall.exe"],
-    },
-    // FileZilla Server 1.12.6 for 64-bit Windows: the official installer,
-    // as Chocolatey's package carries it (the project's site hands out
-    // download links only to browsers). The package's SHA-256 is the one
-    // Scoop's manifest pins; the installer inside is the project's
-    // (SHA-256 40b1526d...63ba, in the package's VERIFICATION.txt). An
-    // NSIS installer, read by 7-Zip: the server, its tools and DLLs.
-    Prebuilt {
-        name: "filezilla-server",
-        url: "https://packages.chocolatey.org/filezilla.server.1.12.6.nupkg",
-        checksum: "af04bfcc64aa7140ad92cd9f602f52714d1ffcee5cc1803e3c80c45ac019fe39",
-        members: &["*.exe", "*.dll"],
-        excludes: &["$PLUGINSDIR", "uninstall.exe"],
-    },
-    // SQL Server 2022 Express LocalDB 16.0.1000.6 (SqlLocalDB.msi).
-    // Microsoft publishes no checksum for it: the SHA-256 is the one we
-    // measured (ROADMAP). Its license allows use to design, develop and
-    // test programs (THIRD_PARTY.md). The database engine's directory
-    // (LocalDB\Binn) with its English resources only, without the
-    // secure-enclave packages.
-    Prebuilt {
-        name: "sqllocaldb",
-        url: "https://download.microsoft.com/download/3/8/d/38de7036-2433-4207-8eae-06e247e17b25/SqlLocalDB.msi",
-        checksum: "224d483992ef60368dac70cea174dcfaf43a3ca06ada331c67dc6119a26490f6",
-        members: &[
-            "Program Files/Microsoft SQL Server/160/LocalDB/Binn",
-            "Program Files/Microsoft SQL Server/160/Shared",
-        ],
-        excludes: &[
-            "Binn/aetm-enclave.sgx.pkg",
-            "Binn/aetm-enclave.vsm.pkg",
-            "Binn/de",
-            "Binn/es",
-            "Binn/fr",
-            "Binn/it",
-            "Binn/ja",
-            "Binn/ko",
-            "Binn/pt",
-            "Binn/ru",
-            "Binn/zh-Hans",
-            "Binn/zh-Hant",
-            "Binn/Resources/1028",
-            "Binn/Resources/1031",
-            "Binn/Resources/1036",
-            "Binn/Resources/1040",
-            "Binn/Resources/1041",
-            "Binn/Resources/1042",
-            "Binn/Resources/1046",
-            "Binn/Resources/1049",
-            "Binn/Resources/2052",
-            "Binn/Resources/3082",
-            "Binn/Resources/de-DE",
-            "Binn/Resources/es-ES",
-            "Binn/Resources/fr-FR",
-            "Binn/Resources/it-IT",
-            "Binn/Resources/ja-JP",
-            "Binn/Resources/ko-KR",
-            "Binn/Resources/pt-BR",
-            "Binn/Resources/ru-RU",
-            "Binn/Resources/zh-CN",
-            "Binn/Resources/zh-TW",
-        ],
-    },
-    // FlaUI 5.0.0 (MIT), the UI Automation test library flaui_test uses:
-    // NuGet packages (zips) from nuget.org, SHA-256 of the .nupkg as
-    // downloaded (nuget.org publishes SHA-512 of the package in its
-    // catalog; THIRD_PARTY.md). The .NET 8 builds and the license.
-    Prebuilt {
-        name: "flaui-core",
-        url: "https://api.nuget.org/v3-flatcontainer/flaui.core/5.0.0/flaui.core.5.0.0.nupkg",
-        checksum: "191cc65ea82036b77f1872e6d4ebf743d3d120895bba2fa5248d126cd6f568a7",
-        members: &["lib/net8.0-windows7.0/FlaUI.Core.dll", "LICENSE.txt"],
-        excludes: &[],
-    },
-    Prebuilt {
-        name: "flaui-uia3",
-        url: "https://api.nuget.org/v3-flatcontainer/flaui.uia3/5.0.0/flaui.uia3.5.0.0.nupkg",
-        checksum: "d5d2e083539a04bf6c9053781dfd47332854a76faeb8e9c3c68cc82109f711f2",
-        members: &["lib/net8.0-windows7.0/FlaUI.UIA3.dll", "LICENSE.txt"],
-        excludes: &[],
-    },
-    // Interop.UIAutomationClient 10.19041.0 (MIT): the COM interop
-    // assembly for UIAutomationClient (generated from Windows' type
-    // library) that FlaUI.UIA3 calls through.
-    Prebuilt {
-        name: "uiautomation-interop",
-        url: "https://api.nuget.org/v3-flatcontainer/interop.uiautomationclient/10.19041.0/interop.uiautomationclient.10.19041.0.nupkg",
-        checksum: "0d2ed17db2cb13a262f0580ab992db87577651c25a9899053df4114b4d9ff3b1",
-        members: &["lib/netcoreapp3.0/Interop.UIAutomationClient.dll", "LICENSE.txt"],
-        excludes: &[],
-    },
-    // Chromium 159.0.8140.0 (BSD-style), the open-source browser Edge is
-    // built on: a build of the official snapshot bucket (Win_x64 revision
-    // 1733063, refs/heads/main@{#1733063}, commit 20692aad; one
-    // whose symbols (chrome-win32-syms.zip) are published too). Google
-    // publishes no checksum for snapshots: the SHA-256 is the one we
-    // measured (THIRD_PARTY.md). The browser (chrome.exe, chrome.dll,
-    // chrome_elf.dll), its data (ICU, V8's snapshot, the resource packs,
-    // English only) and the software GL/Vulkan DLLs; not the test
-    // program (interactive_ui_tests.exe, 375 MB), the installer or the
-    // services.
-    Prebuilt {
-        name: "chromium",
-        url: "https://commondatastorage.googleapis.com/chromium-browser-snapshots/Win_x64/1733063/chrome-win.zip",
-        checksum: "084b4343a8db0d3a24060078271d098ce788f9b9e75e202cdc9382521b0de6c9",
-        members: &[
-            "chrome-win/chrome.exe",
-            "chrome-win/chrome.dll",
-            "chrome-win/chrome_elf.dll",
-            "chrome-win/chrome_wer.dll",
-            "chrome-win/eventlog_provider.dll",
-            "chrome-win/159.0.8140.0.manifest",
-            "chrome-win/icudtl.dat",
-            "chrome-win/v8_context_snapshot.bin",
-            "chrome-win/resources.pak",
-            "chrome-win/chrome_100_percent.pak",
-            "chrome-win/locales/en-US.pak",
-            "chrome-win/libEGL.dll",
-            "chrome-win/libGLESv2.dll",
-            "chrome-win/vk_swiftshader.dll",
-            "chrome-win/vk_swiftshader_icd.json",
-            "chrome-win/vulkan-1.dll",
-        ],
-        excludes: &[],
-    },
-    // BR's conformance report: ChromeDriver from the same snapshot (the
-    // Win_x64 build's chromedriver_win32.zip holds the x64 driver).
-    Prebuilt {
-        name: "chromedriver",
-        url: "https://commondatastorage.googleapis.com/chromium-browser-snapshots/Win_x64/1733063/chromedriver_win32.zip",
-        checksum: "34e5c461af9fadaabf5582b5f3c227b354e64667fdc7c1b03787114a24f015e2",
-        members: &["chromedriver_win32/chromedriver.exe"],
-        excludes: &[],
-    },
-    // busybox 1.35.0 for Linux, static (musl), as busybox.net publishes
-    // it (a single ELF file, not an archive: the file is the download;
-    // no published checksum, the SHA-256 pinned at the first fetch). The
-    // Linux personality's milestone 2 target (ROADMAP LX); it runs only
-    // inside gala.
-    // aarch64's: Alpine's static busybox (musl, static PIE; busybox.net
-    // has no aarch64 build), from the release's pinned package (an apk:
-    // gzipped tar streams), for the WSL distribution of the aarch64
-    // images (make_wsl_rootfs).
-    Prebuilt {
-        name: "busybox-linux-aarch64",
-        url: "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/busybox-static-1.37.0-r31.apk",
-        checksum: "965777e06b94bf11981d5f4ecdfcd577879f4b0dda544294d1dd3f72b217bc75",
-        members: &["bin/busybox.static"],
-        excludes: &[],
-    },
-    Prebuilt {
-        name: "busybox-linux",
-        url: "https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox",
-        checksum: "6e123e7f3202a8c1e9b1f94d8941580a25135382b99e8d3e34fb858bba311348",
-        members: &["busybox"],
-        excludes: &[],
-    },
-    // glibc 2.43 as Ubuntu 26.04 LTS (resolute) ships it: the libc6
-    // package of the release pocket (2.43-2ubuntu2, never changed once
-    // released; the SHA-256 is the one in the release's signed Packages
-    // index: THIRD_PARTY.md). A Debian package (an ar
-    // archive) unpacked with dpkg-deb; its members moved here by their
-    // file names. The program interpreter, libc and libm that dynamically
-    // linked Linux programs (user/lx's GLIBC_TESTS) load (ROADMAP LD);
-    // they run only inside gala.
-    Prebuilt {
-        name: "glibc",
-        url: "https://archive.ubuntu.com/ubuntu/pool/main/g/glibc/libc6_2.43-2ubuntu2_amd64.deb",
-        checksum: "c13775dc0c984403f3fcad229d14507a9f387763bd07ace1e5f93897ee6b8434",
-        members: &[
-            "usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
-            "usr/lib/x86_64-linux-gnu/libc.so.6",
-            "usr/lib/x86_64-linux-gnu/libm.so.6",
-        ],
-        excludes: &[],
-    },
-    // The same glibc for aarch64 (the twins of the glibc scenarios:
-    // GLIBC_ARM64), the release's arm64 libc6 from ports.ubuntu.com (the
-    // SHA-256 in its signed Packages index).
-    Prebuilt {
-        name: "glibc-arm64",
-        url: "https://ports.ubuntu.com/ubuntu-ports/pool/main/g/glibc/libc6_2.43-2ubuntu2_arm64.deb",
-        checksum: "6be782d90425acbdf9b7523f791a69a0d3f8770be0750b5cce71d4cdc18397c0",
-        members: &[
-            "usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
-            "usr/lib/aarch64-linux-gnu/libc.so.6",
-            "usr/lib/aarch64-linux-gnu/libm.so.6",
-        ],
-        excludes: &[],
-    },
-    // weston 14.0.2's demo clients as Ubuntu 26.04 (resolute) ships them
-    // (universe, the release pocket's weston 14.0.2-5; the SHA-256
-    // is the one in the release's signed Packages index): only
-    // weston-simple-shm, a real libwayland client (ROADMAP LD step 2,
-    // scenario lx_simple_shm). It needs libwayland-client and libffi
-    // (below) besides glibc. Inside gala only.
-    Prebuilt {
-        name: "weston",
-        url: "https://archive.ubuntu.com/ubuntu/pool/universe/w/weston/weston_14.0.2-5_amd64.deb",
-        checksum: "edf3509ee3b2fb0b94d45e3e090be2a5cdf0a18e4ebdfef2160d2e2b1c05090f",
-        members: &["usr/bin/weston-simple-shm"],
-        excludes: &[],
-    },
-    // libwayland-client 1.24.0 (Ubuntu 26.04's libwayland-client0
-    // 1.24.0-2, main; SHA-256 from the signed Packages index).
-    // The member is the soname's symbolic link: its target is kept under
-    // the link's name.
-    Prebuilt {
-        name: "libwayland-client",
-        url: "https://archive.ubuntu.com/ubuntu/pool/main/w/wayland/libwayland-client0_1.24.0-2_amd64.deb",
-        checksum: "094db0e190b53872e4d5310cd5fa09ca28ee3936386cd09e5f7d13e645aa12ab",
-        members: &["usr/lib/x86_64-linux-gnu/libwayland-client.so.0"],
-        excludes: &[],
-    },
-    // libffi 3.5.2 (Ubuntu 26.04's libffi8 3.5.2-4, main; SHA-256
-    // from the signed Packages index): libwayland-client's dependency.
-    Prebuilt {
-        name: "libffi",
-        url: "https://archive.ubuntu.com/ubuntu/pool/main/libf/libffi/libffi8_3.5.2-4_amd64.deb",
-        checksum: "4a7423124bbd459c0aa38b7389ec7802fa6899654767a95fc27de70967fedd48",
-        members: &["usr/lib/x86_64-linux-gnu/libffi.so.8"],
-        excludes: &[],
-    },
-    // The same two for aarch64 (twins of Wayland client scenarios), the
-    // release's arm64 packages from ports.ubuntu.com (SHA-256s from its
-    // signed Packages index).
-    Prebuilt {
-        name: "libwayland-client-arm64",
-        url: "https://ports.ubuntu.com/ubuntu-ports/pool/main/w/wayland/libwayland-client0_1.24.0-2_arm64.deb",
-        checksum: "8459ccec5bdd6aa15dd1e75ea450d97e514f8448e529c4fd08cc036f23f4235a",
-        members: &["usr/lib/aarch64-linux-gnu/libwayland-client.so.0"],
-        excludes: &[],
-    },
-    Prebuilt {
-        name: "libffi-arm64",
-        url: "https://ports.ubuntu.com/ubuntu-ports/pool/main/libf/libffi/libffi8_3.5.2-4_arm64.deb",
-        checksum: "cfab73343f076b79df0f4a9d5430319fdb6153760d3e8c2964c448b49edad084",
-        members: &["usr/lib/aarch64-linux-gnu/libffi.so.8"],
-        excludes: &[],
-    },
-    // Inno Setup 7.1.1's own installer, x64 edition (jrsoftware.org's
-    // GitHub release; the SHA-256 is winget-pkgs' JRSoftware.InnoSetup.7
-    // 7.1.1 manifest's): an Inno Setup installer built with
-    // SetupArchitecture=x64 (Inno Setup 7), so x64 Setup and uninstaller
-    // gala can run without WOW64. Not unpacked: `gala install` runs it
-    // (ROADMAP PK stage 3, scenario pk_install_inno); inside gala only.
-    Prebuilt {
-        name: "innosetup",
-        url: "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe",
-        checksum: "8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0",
-        members: &["innosetup-7.1.1-x64.exe"],
-        excludes: &[],
-    },
-    // The Office Deployment Tool's setup.exe (officecdn.microsoft.com's
-    // current one, 16.0.20527.20150, x86; the SHA-256 is the one we
-    // measured: Microsoft replaces the file at this URL with each release,
-    // so a new one fails the checksum until it is pinned again). Scenario
-    // office_install (ROADMAP OF) runs it inside gala; never committed.
-    Prebuilt {
-        name: "odt",
-        url: "https://officecdn.microsoft.com/pr/wsus/setup.exe",
-        checksum: "daea2a1c2beef16e88dded58916b9c4d816ff247e76ee5ebb41c3810fee16be1",
-        members: &["setup.exe"],
-        excludes: &[],
-    },
-    // Inno Setup 6.5.4's own installer, an x86 Inno Setup installer
-    // (jrsoftware.org's GitHub release; the SHA-256 is winget-pkgs'
-    // JRSoftware.InnoSetup 6.5.4 manifest's, whose only installer is x86):
-    // a 32-bit Setup and uninstaller under WOW64 (ROADMAP WOW stage 4,
-    // scenario wow64_inno). Not unpacked; inside gala only.
-    Prebuilt {
-        name: "innosetup6",
-        url: "https://github.com/jrsoftware/issrc/releases/download/is-6_5_4/innosetup-6.5.4.exe",
-        checksum: "fa73bf47a4da250d185d07561c2bfda387e5e20db77e4570004cf6a133cc10b1",
-        members: &["innosetup-6.5.4.exe"],
-        excludes: &[],
-    },
-    // Mesa 26.2.5 for 64-bit Windows (MIT), pal1000/mesa-dist-win's MSVC
-    // release package (the build Mesa's own documentation points Windows
-    // users to; static C runtime). No checksum is published with the
-    // release: the SHA-256 is the one we measured (THIRD_PARTY.md). GPU G2's
-    // software 3D: llvmpipe's OpenGL (`opengl32.dll`, the WGL runtime, and
-    // `libgallium_wgl.dll`, the gallium megadriver it loads) and lavapipe's
-    // Vulkan ICD (`vulkan_lvp.dll` and its manifest). 26.2.6's MSVC package
-    // lacks the OpenGL files, hence 26.2.5.
-    Prebuilt {
-        name: "mesa",
-        url: "https://github.com/pal1000/mesa-dist-win/releases/download/26.2.5/mesa3d-26.2.5-release-msvc.7z",
-        checksum: "997123ef4ce8896204ab912d5b54f19372c487ff9835bcefafa2fca23b8953c2",
-        members: &[
-            "x64/opengl32.dll",
-            "x64/libgallium_wgl.dll",
-            "x64/vulkan_lvp.dll",
-            "x64/lvp_icd.x86_64.json",
-        ],
-        excludes: &[],
-    },
-    // The Vulkan Runtime 1.4.341.0 for x64 (LunarG's components zip of
-    // the Khronos loader, Apache-2.0 and MIT; the SHA-256 is the one we
-    // measured: LunarG publishes none for it): `vulkan-1.dll`, which
-    // Windows' GPU drivers install in System32, its PDB (not shipped:
-    // `llvm-symbolizer --obj=<dll> <address>` names the loader's source
-    // line in a crash report), and `vulkaninfo.exe`.
-    Prebuilt {
-        name: "vulkan-runtime",
-        url: "https://sdk.lunarg.com/sdk/download/1.4.341.0/windows/VulkanRT-X64-1.4.341.0-Components.zip",
-        checksum: "20571dcc8292b80a47d68bbbfa4094d87044041f50f4e2e1f326a01e3732b226",
-        members: &[
-            "VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
-            "VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.pdb",
-            "VulkanRT-X64-1.4.341.0-Components/x64/vulkaninfo.exe",
-            "VulkanRT-X64-1.4.341.0-Components/VulkanRT-License.txt",
-        ],
-        excludes: &[],
-    },
-    // DXVK 3.1.1 for x64 (github.com/doitsujin/dxvk, zlib/libpng;
-    // THIRD_PARTY.md): Direct3D over Vulkan. It ships beside the program
-    // that uses it, never in System32, so that System32's dxgi stays
-    // gala's -- the Vulkan loader calls that one (GPU G2, `d3d11_test`).
-    // d3d9, d3d8 and d3d10core are in the release too and follow with
-    // the programs that want them.
-    Prebuilt {
-        name: "dxvk",
-        url: "https://github.com/doitsujin/dxvk/releases/download/v3.1.1/dxvk-3.1.1.tar.gz",
-        checksum: "40565b4a724aadc4433fa4e010b4b23916d9b1f1baeee64e17186db94f54e608",
-        members: &["dxvk-3.1.1/x64/d3d11.dll", "dxvk-3.1.1/x64/dxgi.dll"],
-        excludes: &[],
-    },
-];
-
-/// A Linux root file system assembled from a distribution's packages
-/// (ROADMAP LD): the files a program's libraries and data need, each at
-/// its path in the package, unpacked on first use into
-/// `target/prebuilt/<name>/` (a module path `target/prebuilt/<name>/usr/`
-/// ships that tree as `/usr`). Not in the repository; THIRD_PARTY.md
-/// lists them.
-struct LinuxRoot {
-    name: &'static str,
-    debs: &'static [Deb],
-}
-
-/// A Debian package of Ubuntu 24.04 (noble), its release pocket's
-/// version (never changed once released; the pool keeps it).
-struct Deb {
-    /// Its path under archive.ubuntu.com/ubuntu/pool/.
-    pool: &'static str,
-    /// From the release's signed `Packages` index
-    /// (dists/noble/<component>/binary-amd64/Packages.xz, whose hash is in
-    /// the signed InRelease).
-    sha256: &'static str,
-    /// The files used, by their paths in the package; each lands at the
-    /// same path in the root. A symbolic link (a library's soname) is its
-    /// target's bytes under the link's path: boot modules carry no links.
-    /// `<installed>=<in the package>` is a file its maintainer script
-    /// installs under another name with update-alternatives (libblas3's
-    /// `usr/lib/x86_64-linux-gnu/libblas.so.3`, a link through
-    /// /etc/alternatives to `blas/libblas.so.3`): the package's file at
-    /// the installed path, which is the one a minimal install has. A path
-    /// ending in `/` is a directory of the package, made empty: one a
-    /// program looks for with nothing used beneath it (GIMP's plug-ins
-    /// check that `usr/share/locale/` is there).
-    files: &'static [&'static str],
-}
-
-/// The arm64 builds of LINUX_ROOTS' packages, for the aarch64 twins of
-/// their scenarios: each amd64 package's pool path and the SHA-256 of the
-/// arm64 package of the same version (`_arm64.deb`, on ports.ubuntu.com),
-/// from the release's signed arm64 Packages index (dists/resolute/
-/// <component>/binary-arm64/Packages.xz, its hash in the signed
-/// InRelease). Architecture-independent packages (`_all.deb`) are the
-/// same file on both. A root built for arm64 (`<name>-arm64`) has its
-/// files at the multiarch path `aarch64-linux-gnu` instead of
-/// `x86_64-linux-gnu`.
-const DEBS_ARM64: &[(&str, &str)] = &[
-    (
-        "main/b/bubblewrap/bubblewrap_0.11.1-1_amd64.deb",
-        "b26ca6b2e5c2bf2ebbec87a2f7e6872f9fd72078838425faa4c80f081e950208",
-    ),
-    (
-        "main/d/dconf/dconf-gsettings-backend_0.49.0-4_amd64.deb",
-        "1f1ea3eb96ca070f8fbd39c81be10df13b1e1083220d4ea5767cc9e37dee5deb",
-    ),
-    (
-        "main/f/fontconfig/fontconfig-config_2.17.1-3ubuntu1_amd64.deb",
-        "67f5256ce2bccb0d1962d6db31be081579765f9848268421eab29f5d643dc8ae",
-    ),
-    (
-        "main/g/glycin/glycin-loaders_2.1.1+ds-0ubuntu1_amd64.deb",
-        "9009ffdca7ba439a4cae1b77050e4eb546ca77e29f03b32964f5b8f76ffadf29",
-    ),
-    (
-        "main/a/at-spi2-core/libatk-bridge2.0-0t64_2.60.0-1_amd64.deb",
-        "062a814e82026abaa732af0c8950ba9e7c830245920e97eac07b49f2f75974f2",
-    ),
-    (
-        "main/a/at-spi2-core/libatk1.0-0t64_2.60.0-1_amd64.deb",
-        "46fd6a6954ea7027501e0b20d6156660549f6e1f35f133f9fec2917066bd0f7f",
-    ),
-    (
-        "main/g/gcc-16/libatomic1_16-20260322-1ubuntu1_amd64.deb",
-        "b9b2c94062924229201e25b694536119b153146abb8f464e31afa9e422d07d22",
-    ),
-    (
-        "main/a/at-spi2-core/libatspi2.0-0t64_2.60.0-1_amd64.deb",
-        "47e1a704478bd59f36bc4f3543ad771db5d41b74ff91021375d4d30466cb98d9",
-    ),
-    (
-        "main/u/util-linux/libblkid1_2.41.3-3ubuntu2_amd64.deb",
-        "f64a0255b485a68859f6324e478a1e00fd86c3d5a858353d75db546de576c64c",
-    ),
-    (
-        "main/b/brotli/libbrotli1_1.2.0-3build1_amd64.deb",
-        "14b47a091b6e04fa18baf42f456a25844f67904f15a900f07de651842fa74e62",
-    ),
-    (
-        "main/libb/libbsd/libbsd0_0.12.2-2build2_amd64.deb",
-        "21ceca917fdee4d568dd616121be4b436801448d7f436ca1b8a7604ed6fd9f30",
-    ),
-    (
-        "main/b/bzip2/libbz2-1.0_1.0.8-6build2_amd64.deb",
-        "206a6ef6e7bacf4a36cbf7bce75f6a0afa22b17c66cffc073a9a6f94e2cd68a3",
-    ),
-    (
-        "main/c/cairo/libcairo-gobject2_1.18.4-3_amd64.deb",
-        "b23ae4a4e60a0212f82c3b08b84810a53df33ed458b420c222a35d05f8d6d66c",
-    ),
-    (
-        "main/c/cairo/libcairo2_1.18.4-3_amd64.deb",
-        "5ea92d9d5a23668872c99b3d79ae7e3b0f9391d70532c9c2aeeddb8a6e776bcb",
-    ),
-    (
-        "main/libc/libcap2/libcap2_2.75-10ubuntu2_amd64.deb",
-        "52c249af074c215f6372f9cd911ae70c63a8bddefdc1aca80350b47d39888829",
-    ),
-    (
-        "main/libd/libdatrie/libdatrie1_0.2.14-1_amd64.deb",
-        "bc2143b8e7e48ae97edbdb123aeb27affebb24d44019a07be1181ea3d7c0b4e8",
-    ),
-    (
-        "main/d/dbus/libdbus-1-3_1.16.2-2ubuntu4_amd64.deb",
-        "128ce7419eb70f4ce4286660743b952c2861a56c56fba3255ed4697dee8e15d9",
-    ),
-    (
-        "main/libd/libdrm/libdrm-amdgpu1_2.4.131-1_amd64.deb",
-        "68967e70e7b658980be666823d42e253fb5cea40f0e4d93793b5b62517744532",
-    ),
-    (
-        "main/libd/libdrm/libdrm-intel1_2.4.131-1_amd64.deb",
-        "da4351f85e97e3222b9f325033c474979032633938f3dcc85b5b913cc31c0307",
-    ),
-    (
-        "main/libd/libdrm/libdrm2_2.4.131-1_amd64.deb",
-        "7b9c0ca3b76cd7aab77422ea459be250cc04357a62cc081854a6e4c7fa24ca3f",
-    ),
-    (
-        "main/libe/libedit/libedit2_3.1-20251016-1_amd64.deb",
-        "a184af2ab98ee85ed2b7616a995b93bd9d0b65c7552b4f799ee27ada2b52707f",
-    ),
-    (
-        "main/e/elfutils/libelf1t64_0.194-4_amd64.deb",
-        "2cb6cbc4045b07ff9deff1a8bc29d855e11a5ad09e0f532206698ffb74b29634",
-    ),
-    (
-        "main/libe/libepoxy/libepoxy0_1.5.10-2build1_amd64.deb",
-        "0c00d71141f570ba416a82e9c9d1b9efd673749fd230a23a28a223aa5d6542e5",
-    ),
-    (
-        "main/e/expat/libexpat1_2.7.4-1_amd64.deb",
-        "00ed4c10629966b9b758734b5331ea581fd13782cd3efd7373d721f584a2b45e",
-    ),
-    (
-        "main/libf/libffi/libffi8_3.5.2-4_amd64.deb",
-        "cfab73343f076b79df0f4a9d5430319fdb6153760d3e8c2964c448b49edad084",
-    ),
-    (
-        "main/f/fontconfig/libfontconfig1_2.17.1-3ubuntu1_amd64.deb",
-        "e1c360515d50f700709fa001f94eb25f8e658532137b6589fbba5c098c90279a",
-    ),
-    (
-        "main/f/freetype/libfreetype6_2.14.2+dfsg-1_amd64.deb",
-        "43d97c00daa00b7e868fa671f9b20effef8164124726fe8cbc6c351a05ebdf5b",
-    ),
-    (
-        "main/f/fribidi/libfribidi0_1.0.16-5_amd64.deb",
-        "5f359a93f44fa0e837277541c7780485f479105c030afbe24f4a0eb7deced215",
-    ),
-    (
-        "main/g/gcc-16/libgcc-s1_16-20260322-1ubuntu1_amd64.deb",
-        "106e53a42bebdc55f253d737a818991eba5b4f22c8b1a035a4202b133ade9743",
-    ),
-    (
-        "main/g/gdk-pixbuf/libgdk-pixbuf-2.0-0_2.44.5+dfsg-4ubuntu1_amd64.deb",
-        "e20d0b3375178dc014bc3d3b7471e8e340d5b30d0ce40bd6c266ec4ec73a8104",
-    ),
-    (
-        "main/libg/libglvnd/libgl1_1.7.0-3_amd64.deb",
-        "730d556bcdc978b65adecb4868ade95130201224af7ed9e55f48fc3eda2df717",
-    ),
-    (
-        "main/m/mesa/libgl1-mesa-dri_26.0.3-1ubuntu1_amd64.deb",
-        "63b04f452aee312a7b70368b3852b7a0e32c106191939542c04c60535c2778f5",
-    ),
-    (
-        "main/g/glib2.0/libglib2.0-0t64_2.88.0-1_amd64.deb",
-        "ef3511a432c0d22d183f46d64dd0cae9437bd3e0050547503a288ec6220e233d",
-    ),
-    (
-        "main/libg/libglvnd/libglvnd0_1.7.0-3_amd64.deb",
-        "6881ac107fb88b7133aaf68cd346bc656ce30bd930a08a06471a3461da5d3e26",
-    ),
-    (
-        "main/m/mesa/libglx-mesa0_26.0.3-1ubuntu1_amd64.deb",
-        "1e975ed69c50c70a1a77f6e364404964293c00859b9cdd129e01867a9016c5cc",
-    ),
-    (
-        "main/libg/libglvnd/libglx0_1.7.0-3_amd64.deb",
-        "9faaf5467b6ee9fd34ad5f847ae80137c03c133ac98491588a9eb5e8d3c27eb0",
-    ),
-    (
-        "main/g/glycin/libglycin-2-0_2.1.1+ds-0ubuntu1_amd64.deb",
-        "38dc11f7572f0ea0f91122b838ae7aa7f778039936c540eb1e96628b389406e5",
-    ),
-    (
-        "main/g/graphite2/libgraphite2-3_1.3.14-11ubuntu1_amd64.deb",
-        "31ea8971fa082b563b8c9fa09759913dd4c3f8c1f600c33f0764ffe5c81eedb4",
-    ),
-    (
-        "main/g/gtk+3.0/libgtk-3-0t64_3.24.52-0ubuntu1_amd64.deb",
-        "67978b2d629b4739bfe16b3ac49773daf66e11bb67512abd9137f32230834dfe",
-    ),
-    (
-        "main/h/harfbuzz/libharfbuzz0b_12.3.2-2_amd64.deb",
-        "95e817f1079eea2bc15d685a9d37e6bc9374188ecdaa588981b60c380d65c6b8",
-    ),
-    (
-        "main/l/lcms2/liblcms2-2_2.17-1_amd64.deb",
-        "29de0db4d3d96169ea1020d59742f6c30911d106d8799dbf2ec934f05217c395",
-    ),
-    (
-        "main/l/llvm-toolchain-21/libllvm21_21.1.8-6ubuntu1_amd64.deb",
-        "f2b6894d77b02a629b689e07ee5431f0155f1b8f857ac1e3f2153337dfcc1fcb",
-    ),
-    (
-        "main/libm/libmd/libmd0_1.1.0-2build4_amd64.deb",
-        "20d4f22076064b7cbfc20b58fff9630aeeb19a78e16a54ce2b7557a22015cfc0",
-    ),
-    (
-        "main/u/util-linux/libmount1_2.41.3-3ubuntu2_amd64.deb",
-        "9d4fb5397521bb398268d44cfef4de5f647de2b5a72dd41e90f096f508b69b1c",
-    ),
-    (
-        "main/p/pango1.0/libpango-1.0-0_1.57.0-1_amd64.deb",
-        "50f960f52ae6ebe7dde9aa363e06eb27aee7d3dcacb6e5922b3a277708d27227",
-    ),
-    (
-        "main/p/pango1.0/libpangocairo-1.0-0_1.57.0-1_amd64.deb",
-        "be644bbc1add414a8f42595a448d1a9bf09ece1e4c5176fa812f99a8ae3d8566",
-    ),
-    (
-        "main/p/pango1.0/libpangoft2-1.0-0_1.57.0-1_amd64.deb",
-        "1c2afaeb28d94ab80193b725e3e75a2b0216abad05cbbf062183c1a208fd1161",
-    ),
-    (
-        "main/libp/libpciaccess/libpciaccess0_0.18.1-1ubuntu4_amd64.deb",
-        "24c5fc1b51c8d5a9fe3827dc1a0aecec6d4bc9e25a24a83e8e3c0822338cd7ee",
-    ),
-    (
-        "main/p/pcre2/libpcre2-8-0_10.46-1build1_amd64.deb",
-        "f4219ccd273c6987cf3abcba8d2486e43cc771f89a9300fb7da8413015245660",
-    ),
-    (
-        "main/p/pixman/libpixman-1-0_0.46.4-1_amd64.deb",
-        "698cfdd737b50da27a926c262b7ce25370d4e95f182151b2b916ceb9a857c0bb",
-    ),
-    (
-        "main/libp/libpng1.6/libpng16-16t64_1.6.57-1_amd64.deb",
-        "5d455489a958be0a231da0fc64bffa47fc1b0b790fbff4ecc421041af7fc76ef",
-    ),
-    (
-        "main/libr/librsvg/librsvg2-2_2.61.3+dfsg-3_amd64.deb",
-        "cfde71f8fc47717ee41cd6877368a09cab2ce319e8cc085b6aab41027a6f9e31",
-    ),
-    (
-        "main/libs/libseccomp/libseccomp2_2.6.0-2ubuntu5_amd64.deb",
-        "ac0a0e897efd60374a1dc3b4264423109bae86210dd2bcd9ec96fba04d478599",
-    ),
-    (
-        "main/libs/libselinux/libselinux1_3.9-4build1_amd64.deb",
-        "7d9f767f51d35025fc8a1eefcf61a28d03f94540fd3a79904659d8b52806e627",
-    ),
-    (
-        "main/l/lm-sensors/libsensors5_3.6.2-2build1_amd64.deb",
-        "dc63821eccb23cf1784bad5287f9d6bed4e461c836372f5edd30fd5c609ff8af",
-    ),
-    (
-        "main/g/gcc-16/libstdc++6_16-20260322-1ubuntu1_amd64.deb",
-        "4ec527bc695f4221b97aee9ac0c2f4f068b514a810db5d18465a8636dc5b2948",
-    ),
-    (
-        "main/s/systemd/libsystemd0_259.5-0ubuntu3_amd64.deb",
-        "8f1e5b23ad8d0eeb88cc7a6730dc7c0e421cd88c0d7f8b39d3041121e5b6dcfd",
-    ),
-    (
-        "main/libt/libthai/libthai0_0.1.30-1_amd64.deb",
-        "d1d8da47cc345689ef0d117791b2e00b801765a53cbf3d0ce7f6b91b7d15be1b",
-    ),
-    (
-        "main/n/ncurses/libtinfo6_6.6+20251231-1_amd64.deb",
-        "9da3b65c7d025c0e8d08d438f35e70aadbc40596e6ae191d8b4399f263b62805",
-    ),
-    (
-        "main/w/wayland/libwayland-client0_1.24.0-2_amd64.deb",
-        "8459ccec5bdd6aa15dd1e75ea450d97e514f8448e529c4fd08cc036f23f4235a",
-    ),
-    (
-        "main/w/wayland/libwayland-cursor0_1.24.0-2_amd64.deb",
-        "3335233608016b05401f0c95cd81c9d830cf7be92b3681829e2f26cbf55dd394",
-    ),
-    (
-        "main/w/wayland/libwayland-egl1_1.24.0-2_amd64.deb",
-        "c45add63e3f928c6f1b11580ac10c7b06a9c3c8d5f302c409138033e8d682357",
-    ),
-    (
-        "main/libx/libx11/libx11-6_1.8.13-1_amd64.deb",
-        "955ede3dfadc55c6257f5d8d2d7ed2f60891afc79c310c76f238bc2f1c83f7de",
-    ),
-    (
-        "main/libx/libx11/libx11-xcb1_1.8.13-1_amd64.deb",
-        "89a98329e5251691050be79fccb10a4bee31cd538c310300795893cb9a46a2c8",
-    ),
-    (
-        "main/libx/libxau/libxau6_1.0.11-1build2_amd64.deb",
-        "2df4a14fea0c98f2e52c8ad3e2cfed6f5d40b66e5aa15af01eba24edfe2686ae",
-    ),
-    (
-        "main/libx/libxcb/libxcb-dri3-0_1.17.0-2ubuntu1_amd64.deb",
-        "a3f538fb0f99824a36ce248d91d87bba985006cc19554c44eee214482c588368",
-    ),
-    (
-        "main/libx/libxcb/libxcb-glx0_1.17.0-2ubuntu1_amd64.deb",
-        "d9dea4d64d7b5c33cabdaf0cccc67c4eed1a6f400e8ea2e71d0d581f9672b0c8",
-    ),
-    (
-        "main/libx/libxcb/libxcb-present0_1.17.0-2ubuntu1_amd64.deb",
-        "511b6c9afab2790d10f808c1bd1a24c81cedeb6600ed1ad517a17c8e9a5ef23b",
-    ),
-    (
-        "main/libx/libxcb/libxcb-randr0_1.17.0-2ubuntu1_amd64.deb",
-        "64bce047a66f7f8ce5a64f93fd43c946e74c2cf679ee142e9502891ad362963f",
-    ),
-    (
-        "main/libx/libxcb/libxcb-render0_1.17.0-2ubuntu1_amd64.deb",
-        "2a623dd24bc7cf5e80f2fc8ee537dab02b70dbb72a68903676a99a629cd40356",
-    ),
-    (
-        "main/libx/libxcb/libxcb-shm0_1.17.0-2ubuntu1_amd64.deb",
-        "dbcf77b20a17a95fbe3ca52c5cd607a682ada8f70eb7c36dbcf1d8b2aab84533",
-    ),
-    (
-        "main/libx/libxcb/libxcb-sync1_1.17.0-2ubuntu1_amd64.deb",
-        "4904208813f265e5cc452d0eac62501d3b42a9d0c326d447d8e81bacd0604c78",
-    ),
-    (
-        "main/libx/libxcb/libxcb-xfixes0_1.17.0-2ubuntu1_amd64.deb",
-        "619b45cdb525ed16a9ff466dd11497d1361482dbefa31da2029cb209fd8dbab2",
-    ),
-    (
-        "main/libx/libxcb/libxcb1_1.17.0-2ubuntu1_amd64.deb",
-        "59fa782e45c93a024851df6fb92d5a0d5c84416898b9640c35ece50d1f2fdfda",
-    ),
-    (
-        "main/libx/libxcomposite/libxcomposite1_0.4.6-1build1_amd64.deb",
-        "25305e0f072a874e3ae78cbb435d9b8486a1ab32e76a13b5517efebc5ebec976",
-    ),
-    (
-        "main/libx/libxcursor/libxcursor1_1.2.3-1build1_amd64.deb",
-        "2cb3b07531a725c004d8d1adf15ed4af0b06388f73c7b1afb67c56b786a445ce",
-    ),
-    (
-        "main/libx/libxdamage/libxdamage1_1.1.7-1_amd64.deb",
-        "907d9fe1af56e15a8048c3c90cf8d02a5ea3d0b017cf03b4bdd6c0d64f1bd1e6",
-    ),
-    (
-        "main/libx/libxdmcp/libxdmcp6_1.1.5-2_amd64.deb",
-        "e90265c37e823b293a4c0db30a906772d6f675d15a73c747c7431b5a5b0db8e6",
-    ),
-    (
-        "main/libx/libxext/libxext6_1.3.4-1build3_amd64.deb",
-        "ca31152c03800241e64bb8623a642493bfc76bcfa151398931e92f277dc85fb7",
-    ),
-    (
-        "main/libx/libxfixes/libxfixes3_6.0.0-2build2_amd64.deb",
-        "04c2b8fb6d291f09b61a8ff0f1272af986989a53272706593c96f52604c20383",
-    ),
-    (
-        "main/libx/libxi/libxi6_1.8.2-2_amd64.deb",
-        "6307d8b29391ff2cb3ff1e38d2ef8c98978d6383351a7b5e3f81b37227875099",
-    ),
-    (
-        "main/libx/libxinerama/libxinerama1_1.1.4-3build2_amd64.deb",
-        "8631c4a359284e44a8ad21159d1d5647e4f36cd4fc405877d569006ec4722863",
-    ),
-    (
-        "main/libx/libxkbcommon/libxkbcommon0_1.13.1-1_amd64.deb",
-        "5e38f3f1edc2518779a1f687e92c105d8a75a80a3d72907b164565b9b951d264",
-    ),
-    (
-        "main/libx/libxml2/libxml2-16_2.15.2+dfsg-0.1_amd64.deb",
-        "2d2c8c56f50f5ae2371aec0dcf62a291db858bd11adaacbb29816557d0498e3c",
-    ),
-    (
-        "main/libx/libxrandr/libxrandr2_1.5.4-1build1_amd64.deb",
-        "227fed6b5ac4b5d8c489e327f7ae923ec3df994003de631e4d70d328b85e65af",
-    ),
-    (
-        "main/libx/libxrender/libxrender1_0.9.12-1build1_amd64.deb",
-        "68d8632814a9152392467aec92d93ea1c37ef254592fb263bee7c4fe946393b7",
-    ),
-    (
-        "main/libx/libxres/libxres1_1.2.1-1build2_amd64.deb",
-        "8451f55bb76efd7c06707f248883ca59a3a8d6e5348de50255faa265f20c7947",
-    ),
-    (
-        "main/libx/libxshmfence/libxshmfence1_1.3.3-1build1_amd64.deb",
-        "4b288951c1ce9fa001640ee8f080505fa88f4b82039719199109c82082c9c7dd",
-    ),
-    (
-        "main/libx/libxxf86vm/libxxf86vm1_1.1.4-2_amd64.deb",
-        "e76a55383d516ee68fed55ec15f94cf375a6f0f1ca349958ce0f02d72d507112",
-    ),
-    (
-        "main/libz/libzstd/libzstd1_1.5.7+dfsg-3_amd64.deb",
-        "af32dd47238a84108c46536baddb7f7b6b0ca7914707dfe1beb95f56ef3a37dd",
-    ),
-    (
-        "main/m/mesa/mesa-libgallium_26.0.3-1ubuntu1_amd64.deb",
-        "45bbeddbbe8e7b3d6b391e4e4499bc98563d321bb3d43e0e6795ff7da864144a",
-    ),
-    (
-        "main/s/shared-mime-info/shared-mime-info_2.4-5build3_amd64.deb",
-        "31df0e1a9241404b6d34d1c8fb0187fd78728500a8fe01e06ce1379348c266c9",
-    ),
-    (
-        "main/z/zlib/zlib1g_1.3.dfsg+really1.3.1-1ubuntu3_amd64.deb",
-        "3f4ef035018933af69033a5391ba8cf7b793afbdd9d82c65de57cc4666156f5a",
-    ),
-    (
-        "main/d/dash/dash_0.5.12-12ubuntu3_amd64.deb",
-        "55d2de41583e56ced56cdd0ed830704a936fd78a00435ad7ba142797546e8758",
-    ),
-    (
-        "main/g/glibc/libc6_2.43-2ubuntu2_amd64.deb",
-        "6be782d90425acbdf9b7523f791a69a0d3f8770be0750b5cce71d4cdc18397c0",
-    ),
-    (
-        "main/e/e2fsprogs/libcom-err2_1.47.2-3ubuntu4_amd64.deb",
-        "18260b3a2bfcd02b8833cd36ff47e509bb71a46d1352e937c9a1479823da5e15",
-    ),
-    (
-        "main/libd/libdecor-0/libdecor-0-0_0.2.5-1_amd64.deb",
-        "c42d5f37f4388e64f84a07d0566957738a19cc2649af9dec308a3de010101c8c",
-    ),
-    (
-        "main/libe/libei/libei1_1.5.0-3_amd64.deb",
-        "c6f886d23333309482d505fa45d24472d2e5392560512230b7b4dca7952a05a9",
-    ),
-    (
-        "main/libf/libfontenc/libfontenc1_1.1.8-1build2_amd64.deb",
-        "8a263e3b5eed747dbd71213192f9001840cbdd55d49670ca440b8847d1e62a75",
-    ),
-    (
-        "main/m/mesa/libgbm1_26.0.3-1ubuntu1_amd64.deb",
-        "de8166e8225a1fe2565e7ebdb5cd879cb1be3de8c0bcaa34f02b2235d016dd57",
-    ),
-    (
-        "main/libg/libgcrypt20/libgcrypt20_1.12.0-2_amd64.deb",
-        "042d505553d39fd8e44e44e36d5fe80835446552c85f5830e19df08647e9af94",
-    ),
-    (
-        "main/libg/libgpg-error/libgpg-error0_1.58-2_amd64.deb",
-        "36bfef06ca8d020656e3b6f37e3c99c0fc45929b6a275a844247987bc9819c33",
-    ),
-    (
-        "main/k/krb5/libgssapi-krb5-2_1.22.1-2ubuntu4_amd64.deb",
-        "087955b4be36a4c966b663d2807437ce88567e5b9c12756cf41ad3b0d1a29849",
-    ),
-    (
-        "main/libi/libice/libice6_1.1.1-1build1_amd64.deb",
-        "c4c1771030d364b679cb8dfe67b51ddaa65d9e51377895d37b5cf3b14e02c87a",
-    ),
-    (
-        "main/k/krb5/libk5crypto3_1.22.1-2ubuntu4_amd64.deb",
-        "9382152d71c334a5de7856c21889b14fdf0bf429d04364e40a9e2d7da0902d9e",
-    ),
-    (
-        "main/k/keyutils/libkeyutils1_1.6.3-6ubuntu3_amd64.deb",
-        "0c0b4da672ca8e3e9ce972e3482a06f4cff5b4ebe774d2d04b2ad50d07bb566b",
-    ),
-    (
-        "main/k/krb5/libkrb5-3_1.22.1-2ubuntu4_amd64.deb",
-        "5d57ba9cf4361669b02b0f00856a2d6bf04e4a617cf034b5787060c2c95402a3",
-    ),
-    (
-        "main/k/krb5/libkrb5support0_1.22.1-2ubuntu4_amd64.deb",
-        "ad474ab8e4cd82a3513b55307d1bdd81b6d3976e1ea75824c3b8e0e43120f491",
-    ),
-    (
-        "main/libe/libei/liboeffis1_1.5.0-3_amd64.deb",
-        "d8c9b439fc6f1dc3e60c540eeccc4cf00d2b1e6abaca70359306bc4b3ac58752",
-    ),
-    (
-        "main/libs/libsm/libsm6_1.2.6-1build1_amd64.deb",
-        "ff3db9035a79798eb66bdc46547d7f07c88cb64fc701cea3d0133f88843e141a",
-    ),
-    (
-        "main/libt/libtirpc/libtirpc3t64_1.3.7-0.1_amd64.deb",
-        "7979a282196e6ad1be6a1a63fde1b693b9e906ae04c45254a43c65b5f34409aa",
-    ),
-    (
-        "main/libu/libutempter/libutempter0_1.2.1-4build1_amd64.deb",
-        "0d2b5c2486606ba15bcb52d2453eeceab673898004ec061e9db5a9d06bf1638b",
-    ),
-    (
-        "main/u/util-linux/libuuid1_2.41.3-3ubuntu2_amd64.deb",
-        "d92d53eda45f09d0a7be3394ffcb8171057e4b41e7425817e8e7392275f195f9",
-    ),
-    (
-        "main/libx/libxaw/libxaw7_1.0.16-1build1_amd64.deb",
-        "a1e47e8c7d1762b7378ed3778f5ddeffe6417a51edf10cff9c0b1e637f6496f5",
-    ),
-    (
-        "main/libx/libxcvt/libxcvt0_0.1.3-1build1_amd64.deb",
-        "f169050b86cc94801ec3df5f55b84652220f6899129f7fa11549e8dae364a8c1",
-    ),
-    (
-        "main/libx/libxfont/libxfont2_2.0.6-2_amd64.deb",
-        "366922544e366e5bcac68cf75f5d3a2365d7e7d9d51614de76f94ec284227114",
-    ),
-    (
-        "main/x/xft/libxft2_2.3.6-1build2_amd64.deb",
-        "a34388c5ede0cec7876951fa48fce8afbc8df7f0157ae06bc1ec85ebe802d13d",
-    ),
-    (
-        "main/libx/libxkbfile/libxkbfile1_1.1.0-1build5_amd64.deb",
-        "26529adc7b3e28a327a50496061fcedfae4ff84af6d555df7a301813ba6e1708",
-    ),
-    (
-        "main/libx/libxmu/libxmu6_1.1.3-4_amd64.deb",
-        "d22319638134d0ece7fbc6a71c7762349068c66b9b43cc24d4fdb7b8e6bf962d",
-    ),
-    (
-        "main/libx/libxpm/libxpm4_3.5.17-1build3_amd64.deb",
-        "b04a859bc3dd445f8dbbedc54e09d3635eaabe324521cad6cf1502df8ad0807d",
-    ),
-    (
-        "main/libx/libxt/libxt6t64_1.2.1-1.3build1_amd64.deb",
-        "d3bd4c4e60b622e842a59a8c69ff8280b802c3c61aca737cc7d74c9d6f27c1ee",
-    ),
-    (
-        "main/r/rust-coreutils/rust-coreutils_0.8.0-0ubuntu3_amd64.deb",
-        "ecf0674fd32d304ee920c6a39dee497700e0669d0bbf96bea099b65105df6a35",
-    ),
-    (
-        "universe/t/twm/twm_1.0.10-1build3_amd64.deb",
-        "15001d23c8dde995d7a2fa9a32f68483422821fb61038367f66cb8b82d24c7c9",
-    ),
-    (
-        "main/x/x11-xkb-utils/x11-xkb-utils_7.7+9build1_amd64.deb",
-        "1bf9cb0b2730f0fcc7bf29cf3fb215df0bbf89bb717fa46d131214505134d0fe",
-    ),
-    (
-        "universe/x/xterm/xterm_407-1ubuntu1_amd64.deb",
-        "48add527550d7771ce7ccca0cc2d5f28bfdec1c557ec06063a94c1fc0059fc9e",
-    ),
-    (
-        "main/x/xwayland/xwayland_24.1.10-1_amd64.deb",
-        "2d6d640774bc8ef9377564fe8d87c8723546244935b17aedc0f72cab78731b36",
-    ),
-    (
-        "universe/g/gimp/gimp_3.2.2-1_amd64.deb",
-        "8d2ea712f53b1b33e331116a91ad6ab1b4257b5385f531a1a89d708afe5fbef6",
-    ),
-    (
-        "main/a/at-spi2-core/gir1.2-atk-1.0_2.60.0-1_amd64.deb",
-        "dd79e752f6ec4bcf950a760d012177a6c7faf4f1bd1a5b8417932267656d38e7",
-    ),
-    (
-        "universe/b/babl/gir1.2-babl-0.1_0.1.124-1_amd64.deb",
-        "82b73eb936b7d269559153da5c7f7d08d678d49fe5b81c094af992812c396bf6",
-    ),
-    (
-        "main/g/gobject-introspection/gir1.2-freedesktop_1.86.0-6build1_amd64.deb",
-        "008789d27ac35d2141fb4abf5a2ea4aeda078baee5627cf085a58c7647974599",
-    ),
-    (
-        "main/g/gdk-pixbuf/gir1.2-gdkpixbuf-2.0_2.44.5+dfsg-4ubuntu1_amd64.deb",
-        "9f7ae928218f22cbff7dce8d0b75b77e6cc1fa882b5ecabf011e028b2a224840",
-    ),
-    (
-        "universe/g/gegl/gir1.2-gegl-0.4_0.4.70-1_amd64.deb",
-        "41b24d1845c17106b3d12e10ae6ddf9d1ebc186e414cdd3a44be5088884c679f",
-    ),
-    (
-        "main/g/gexiv2/gir1.2-gexiv2-0.10_0.14.6-2_amd64.deb",
-        "42ca91b0deed06f7f84e027b3fea92a2c088c8496526d688a509d9fac94dc2ed",
-    ),
-    (
-        "universe/g/gimp/gir1.2-gimp-3.0_3.2.2-1_amd64.deb",
-        "91b1a43b0bdf2da81729d8bf24810e851bb373b9cc6c04520403dba11b8a1fd3",
-    ),
-    (
-        "main/g/glib2.0/gir1.2-glib-2.0_2.88.0-1_amd64.deb",
-        "621e2fb47d7008eb83f09a04f8eb8b6bd96f2354caa6c88cd13b69426960d02d",
-    ),
-    (
-        "main/g/gtk+3.0/gir1.2-gtk-3.0_3.24.52-0ubuntu1_amd64.deb",
-        "9e9b102a43365541ec87a1e62f67110fc897a0d3f6c0d7c173f5d8f85a8f0f4a",
-    ),
-    (
-        "main/h/harfbuzz/gir1.2-harfbuzz-0.0_12.3.2-2_amd64.deb",
-        "9899d4d75e0fff894eea92cdfa13795750bfd5d8f58a758d60d3bce6a1ce8646",
-    ),
-    (
-        "main/p/pango1.0/gir1.2-pango-1.0_1.57.0-1_amd64.deb",
-        "f35bbd6912b9b38374948841b81e136a98819f1816bdcfb932bbc8be045c94f1",
-    ),
-    (
-        "main/a/acl/libacl1_2.3.2-2_amd64.deb",
-        "ac01c2baa155198aec7431e774c6101249969f0df444943fa2c9e6be63893e13",
-    ),
-    (
-        "universe/s/suitesparse/libamd3_7.12.2+dfsg-1ubuntu1_amd64.deb",
-        "f27959d4b95346d2329677c6d70f0978b6a4e03caf89932b93bc7a8bb5497138",
-    ),
-    (
-        "main/a/apparmor/libapparmor1_5.0.0~beta1-0ubuntu7_amd64.deb",
-        "97bc3adba874fdda34afba6a206d3fcd5b531bb8681ba27c4442ee1379834cfa",
-    ),
-    (
-        "main/a/appstream/libappstream5_1.1.2-1_amd64.deb",
-        "6bc44106442f0e8448395c2d3166d1aff9f927f06fb6ab825917e0d13a651b83",
-    ),
-    (
-        "main/liba/libarchive/libarchive13t64_3.8.5-1ubuntu2_amd64.deb",
-        "6eb915846769e71fdf8c27704e7875c92290401bd35ba937c6c8f02d248b053d",
-    ),
-    (
-        "main/a/alsa-lib/libasound2t64_1.2.15.3-1ubuntu1_amd64.deb",
-        "d63988a3869ab50caad49a2cfbd7173f0d8c7851bc70d5c22b21e571146c795e",
-    ),
-    (
-        "main/liba/libassuan/libassuan9_3.0.2-2build1_amd64.deb",
-        "6096b288a27c7ca57f805ce750d64b8e19917a31cf834a6702050ff759271ecf",
-    ),
-    (
-        "main/liba/libasyncns/libasyncns0_0.8-7_amd64.deb",
-        "da7ccced49197d066898fedf68089c7be20db4bba15371fe84955469cb4a12f7",
-    ),
-    (
-        "main/a/attr/libattr1_2.5.2-4_amd64.deb",
-        "3135a458178528872ca22b2adf90033447791ae49754fff3a68dfaff07222093",
-    ),
-    (
-        "universe/b/babl/libbabl-0.1-0_0.1.124-1_amd64.deb",
-        "5e7a91eb7dcd9a5521a6288e9512b49d3a4bbd3448b9ce9b0e7a9f5655955947",
-    ),
-    (
-        "main/l/lapack/libblas3_3.12.1-7ubuntu1_amd64.deb",
-        "e80a0b11711b2e8ac6241196a52c63c3a616d9a2cf26a3f4662706d6d1f6078a",
-    ),
-    (
-        "universe/s/suitesparse/libcamd3_7.12.2+dfsg-1ubuntu1_amd64.deb",
-        "923d1c4eb17e97b7ef9c98015b4c28715f97723addddcb9ec20edb64e3cd6aac",
-    ),
-    (
-        "universe/s/suitesparse/libccolamd3_7.12.2+dfsg-1ubuntu1_amd64.deb",
-        "28676d921a00c21ea3001249d97516e99d0c87ab89597290747f419d4af2a68d",
-    ),
-    (
-        "universe/s/suitesparse/libcholmod5_7.12.2+dfsg-1ubuntu1_amd64.deb",
-        "8902f46b45e54ee3358f99849cedadc74abd84cb23daf16dae3c8ea1132c9c3d",
-    ),
-    (
-        "main/s/suitesparse/libcolamd3_7.12.2+dfsg-1ubuntu1_amd64.deb",
-        "51eb620a26c98872151f2f321bc00af682526d1a6da3147b55f6be54f9c337a4",
-    ),
-    (
-        "main/c/curl/libcurl3t64-gnutls_8.18.0-1ubuntu2_amd64.deb",
-        "afe8eaeebb14acc433d96e7b56f533dfd23999dc10fbe75ff15d57006973529e",
-    ),
-    (
-        "main/libd/libdeflate/libdeflate0_1.23-2ubuntu1_amd64.deb",
-        "34335dd181a647b3e73104593d770b74c0e4963f8ddeabf1075017854001c6c9",
-    ),
-    (
-        "main/e/exiv2/libexiv2-28_0.28.8+dfsg-1_amd64.deb",
-        "f7311b970fbef1aec1212194aac6d2b0062dc91d981a08e3b75db319317a259f",
-    ),
-    (
-        "main/f/flac/libflac14_1.5.0+ds-5_amd64.deb",
-        "25f12a5187f301a3248d998c2bd06828bb66015a90232365b5b7be2f08673c4f",
-    ),
-    (
-        "main/libf/libfyaml/libfyaml0_0.9.4-1_amd64.deb",
-        "bf953296b51e54024bb8d8b7320ee79f21af44bc0b5218db83b4c253edc0e153",
-    ),
-    (
-        "universe/g/gegl/libgegl-0.4-0t64_0.4.70-1_amd64.deb",
-        "df43d11e80fc28473acd90d1f6d60a93e034f08902eb5bbfdf0a7d79ee3f3bd1",
-    ),
-    (
-        "main/g/gexiv2/libgexiv2-2_0.14.6-2_amd64.deb",
-        "3c2653fe14f31a3d5cae0e46137e26ed52efc1d5a35452383630aafd68769428",
-    ),
-    (
-        "main/g/gcc-16/libgfortran5_16-20260322-1ubuntu1_amd64.deb",
-        "c1e5c5fb8e0987bf65da2e9994578b4ed73a326824b77f039915616b7d773562",
-    ),
-    (
-        "universe/g/gimp/libgimp-3.0-0_3.2.2-1_amd64.deb",
-        "79772b2c68129bda37da59efe32d40ca2464178b0923fb00d8d6aaf75a75b6ac",
-    ),
-    (
-        "main/g/gobject-introspection/libgirepository-1.0-1_1.86.0-6build1_amd64.deb",
-        "ba7c144138dd09fc0974d0213639b214db8d772fce1353d746b417f728b2e16f",
-    ),
-    (
-        "main/g/gmp/libgmp10_6.3.0+dfsg-5ubuntu2_amd64.deb",
-        "d7e393a6f350c62c4ca009a61e176824d2b97ceab211797eacde06d98eeb6749",
-    ),
-    (
-        "main/g/gnutls28/libgnutls30t64_3.8.12-2ubuntu1_amd64.deb",
-        "9ba0dd2f5dc0be90fd7e517907041a89c26c35a6b91ccf98756010086d0c498c",
-    ),
-    (
-        "main/g/gcc-16/libgomp1_16-20260322-1ubuntu1_amd64.deb",
-        "a9d1fc09eebccb7049b408ef51362ad6c44d0421570d47410af072b52d14481e",
-    ),
-    (
-        "main/g/gpgme1.0/libgpgme45_2.0.1-2build1_amd64.deb",
-        "4ff13ab09a8d5efb444ff01fb45f8c3ba5fbe4bf68498898e22f70a35ae498df",
-    ),
-    (
-        "main/g/gpgmepp/libgpgmepp7_2.0.0-2_amd64.deb",
-        "9c535708cea590e127534a067bc272fa03c3bafd6af193e4c4302b73eab6dc6f",
-    ),
-    (
-        "main/libg/libgudev/libgudev-1.0-0_238-7build1_amd64.deb",
-        "59187dafd345c4369883a5ad47874a16247c078f7272e7a10bd1c7222bf697d5",
-    ),
-    (
-        "main/n/nettle/libhogweed6t64_3.10.2-1_amd64.deb",
-        "d6b297d01eb4a37a5f5277f8285221567c54537c20d730fc5f5c4bde72ffd2ce",
-    ),
-    (
-        "main/libi/libidn2/libidn2-0_2.3.8-4build1_amd64.deb",
-        "8c0daa227474b787790f62fd15c9ad05890e22a66c2eaeabee12b4ccdb5102c6",
-    ),
-    (
-        "universe/i/imath/libimath-3-1-29t64_3.1.12-1ubuntu5_amd64.deb",
-        "8915f83b72834523a1ebed9fb40a94a1cb11426f27e23f7b5e8c0201c8c2fe64",
-    ),
-    (
-        "main/libi/libinih/libinih1_61-1ubuntu1_amd64.deb",
-        "bc9877d7946113dd792f17719e736b6179e3f28d6da02a1f9c49669171acc07c",
-    ),
-    (
-        "main/libi/libinih/libinireader0_61-1ubuntu1_amd64.deb",
-        "c05891c3c9ab12e34ff57970f0fcbdad1f65efb4d632e30728fb33bcb9fc11cf",
-    ),
-    (
-        "main/j/jbigkit/libjbig0_2.1-6.1ubuntu3_amd64.deb",
-        "fa390eabb2ff3e247cc0104ee5b2a5b33003a8270730c50008815425a6eeef52",
-    ),
-    (
-        "main/libj/libjpeg-turbo/libjpeg-turbo8_2.1.5-4ubuntu4_amd64.deb",
-        "cd6cac6155d81d8d2e4a53693a7c91b42b26d1e84d018792d319c24cddaaf9d8",
-    ),
-    (
-        "main/j/json-c/libjson-c5_0.18+ds-3_amd64.deb",
-        "a033c711ab0a969c1baf77111a0507b6b9ef8de8f24ce7a8fb9554239135a636",
-    ),
-    (
-        "main/j/json-glib/libjson-glib-1.0-0_1.10.8+ds-2_amd64.deb",
-        "bd4b79d59b2d0dbbdaebb6dbb5d49e66dd3395e0c1c03c942a2922655a478162",
-    ),
-    (
-        "main/l/lapack/liblapack3_3.12.1-7ubuntu1_amd64.deb",
-        "9d2fc660514ca2b2e17c307790e09e26d0c44547050b20fc799520c9b6732a81",
-    ),
-    (
-        "main/o/openldap/libldap2_2.6.10+dfsg-1ubuntu5_amd64.deb",
-        "da7c275bd1c86fc25221d94c81bd044d09be1596ef24cb59d9379f6819d031ec",
-    ),
-    (
-        "main/l/lerc/liblerc4_4.0.0+ds-5ubuntu2_amd64.deb",
-        "e8a9b9854e127b0d3cacf88e221666cc32e4d79b78ace17ec6dcf3b6b6d99ed8",
-    ),
-    (
-        "main/l/lz4/liblz4-1_1.10.0-8_amd64.deb",
-        "ca11fc27b14497c683b477e4e5a5c9de20ff845bb16b1b36ced2aaca73776d62",
-    ),
-    (
-        "main/x/xz-utils/liblzma5_5.8.3-1_amd64.deb",
-        "7344ae4ce20c58e12b31d0b48c37f270b4cd8d592485fe0a06bdbac42e0abcaf",
-    ),
-    (
-        "main/l/lame/libmp3lame0_3.101~svn6525+dfsg-2_amd64.deb",
-        "8d4155de686eb6fe6b32a4cb77a2e149451feeb7cf39580a2e1ca62661e45416",
-    ),
-    (
-        "main/m/mpg123/libmpg123-0t64_1.33.3-2_amd64.deb",
-        "5ec259600c153a109bcc8a68a168b8eaba8d4752cbba0ba2bfe78547260193c1",
-    ),
-    (
-        "universe/libm/libmypaint/libmypaint-1.5-1_1.6.0-4build1_amd64.deb",
-        "034471dd0cc3f2cf2c021983052c0f0c5bf309d4774d2f8cf4da1955556b0f4a",
-    ),
-    (
-        "main/n/nettle/libnettle8t64_3.10.2-1_amd64.deb",
-        "922ad03de441c26ca6e2a437545b7afdec5cfb6aeb123ee51b6b6a4e5b5a0975",
-    ),
-    (
-        "main/n/nghttp2/libnghttp2-14_1.68.0-2_amd64.deb",
-        "ad1df50280467c43dde216819268f7d9e2659eaec93f3a07325f11a857bc806c",
-    ),
-    (
-        "main/n/nspr/libnspr4_4.38.2-1ubuntu1_amd64.deb",
-        "68fbec4a0cf03f76274be9f3f999119ca2ba45c61dc65d64473afe1076f1fb09",
-    ),
-    (
-        "main/n/nss/libnss3_3.120-1ubuntu2_amd64.deb",
-        "a20c803742476c8b08ae1389f1ffca486075eefe7463e3fa34640873156f931a",
-    ),
-    (
-        "main/libo/libogg/libogg0_1.3.6-2_amd64.deb",
-        "53f0b4dfa389feb269bf46318b60b992f5c650d5febf82258638e89e88680ef5",
-    ),
-    (
-        "universe/o/openexr/libopenexr-3-1-30_3.1.13-2build1_amd64.deb",
-        "82be887ad7f6be06fb8d2c56508d99669dbd8cbb6d17bb87329726531f735fa0",
-    ),
-    (
-        "main/o/openjpeg2/libopenjp2-7_2.5.4-1_amd64.deb",
-        "aaedf05c7fbed7650cfc61d6d77e94804bf36ced9fb1ea586103988777e3b9e3",
-    ),
-    (
-        "main/o/opus/libopus0_1.6.1-1_amd64.deb",
-        "f87955a9649c7e76c575843047a2cbf309d29248de439d1cb84f95ebdd959eed",
-    ),
-    (
-        "main/p/p11-kit/libp11-kit0_0.26.2-2_amd64.deb",
-        "0776f4755a37442e4e4c7f2e0c8fbe4bea021ad9652fe5702d0cc003cf9f5683",
-    ),
-    (
-        "main/p/poppler/libpoppler-glib8t64_26.01.0-2build2_amd64.deb",
-        "ad26d3e0772529d689b021a4370d98a960c58fa9b9fe360e8f9fe0518a833bb8",
-    ),
-    (
-        "main/p/poppler/libpoppler156_26.01.0-2build2_amd64.deb",
-        "c379e13ac15b9e1f29360374286bf1af230484cd395d2b78528fda80641df03c",
-    ),
-    (
-        "main/libp/libpsl/libpsl5t64_0.21.2-1.1build2_amd64.deb",
-        "1ba472a3fffd896653cbabb67813fa481e76e0ab0b459e3e69f294ed56a1c075",
-    ),
-    (
-        "main/p/pulseaudio/libpulse0_17.0+dfsg1-2ubuntu4_amd64.deb",
-        "069e82fc14dfbe3a69caec1b50524e025c38ab8560bb96576e49f3c21897be46",
-    ),
-    (
-        "main/libr/libraw/libraw23t64_0.21.5b-1ubuntu1_amd64.deb",
-        "dd3e519063eaacd266117fcf7287c32a8802554ea81ab8b9aa697bd4d2f1d271",
-    ),
-    (
-        "main/r/rtmpdump/librtmp1_2.4+20151223.gitfa8646d.1-3_amd64.deb",
-        "a86935b5ca9454a51360b8995944ee09c89804088eaf91ef9f18a4ba64b7d540",
-    ),
-    (
-        "main/libs/libsamplerate/libsamplerate0_0.2.2-4build2_amd64.deb",
-        "17484c4dde6fbd56c05dd902fecfd2ecdb8182f0da07cee37d8fbec926bcdfe4",
-    ),
-    (
-        "main/c/cyrus-sasl2/libsasl2-2_2.1.28+dfsg1-9ubuntu3_amd64.deb",
-        "58ae0fc34067c27aa5ee50c6ca3823919057f1a4fb092478f9ff47a3dfe36496",
-    ),
-    (
-        "main/libs/libsdl2/libsdl2-classic_2.32.10+dfsg-6_amd64.deb",
-        "afb06f8ed8a6ef987158ce1ad2efec6540620464abf067889b9a6b9c0861e4f2",
-    ),
-    (
-        "main/libw/libwebp/libsharpyuv0_1.5.0-0.1build1_amd64.deb",
-        "69ef3640114dd49c912ceadddd3ebb4eec5c90784b35665d7eae3f0fe7533360",
-    ),
-    (
-        "main/libs/libsndfile/libsndfile1_1.2.2-4_amd64.deb",
-        "660bdfb201fffe57324a6373c62f735cf29af03b0df1a8fe8ccb5df84968ad87",
-    ),
-    (
-        "main/libs/libssh2/libssh2-1t64_1.11.1-1build2_amd64.deb",
-        "fb76fc0001e345fdfa30fa2883e530f1878e28adabc2c645569a4d7dea310621",
-    ),
-    (
-        "main/o/openssl/libssl3t64_3.5.5-1ubuntu3_amd64.deb",
-        "9ada8cf212787ead17a496fa39c3e727d7273b2e900da96aa921949d404b16bb",
-    ),
-    (
-        "main/s/snowball/libstemmer0d_3.0.1-1_amd64.deb",
-        "21f433045e054bc98a5c3750e761ef15d8a7dbf9e060a470506524e7e4bd2b0a",
-    ),
-    (
-        "main/s/suitesparse/libsuitesparseconfig7_7.12.2+dfsg-1ubuntu1_amd64.deb",
-        "efd76d6d9d3f8b58da4297243500ec71242a686db0d69499f63170f0dda155a7",
-    ),
-    (
-        "main/libt/libtasn1-6/libtasn1-6_4.21.0-2_amd64.deb",
-        "63d38a74ad15cc88fec21f408cdabf857d5c5a9d83887a21915c24b428fa6576",
-    ),
-    (
-        "main/t/tiff/libtiff6_4.7.0-3ubuntu4_amd64.deb",
-        "911693e0375318a33391ae42762dff6f7b81caac9909ef798cee7efd34b482bb",
-    ),
-    (
-        "main/s/systemd/libudev1_259.5-0ubuntu3_amd64.deb",
-        "a20b26e8207f70c51e5455a68be58fa1ed524ae090d438740d888d003cde9dc3",
-    ),
-    (
-        "universe/s/suitesparse/libumfpack6_7.12.2+dfsg-1ubuntu1_amd64.deb",
-        "540bebb2016229aaa2a0e93f8eb582b1f2ffa3f0e86067e4666ed159f055cac7",
-    ),
-    (
-        "main/libu/libunistring/libunistring5_1.3-2build1_amd64.deb",
-        "1a73d3d7690e26f926d7af025b44d6d57c2dd1e0abb35c0d5b1b11f4b9b7f4da",
-    ),
-    (
-        "main/libv/libvorbis/libvorbis0a_1.3.7-3build2_amd64.deb",
-        "d4adfb77a7ea7f68f73862ce2e7f2786d997f992508981bb2e37f81c539a878f",
-    ),
-    (
-        "main/libv/libvorbis/libvorbisenc2_1.3.7-3build2_amd64.deb",
-        "543fd0c07887df036cad5a913057dd0c58a60fd6de2709a721900bfce87dfa28",
-    ),
-    (
-        "main/libw/libwebp/libwebp7_1.5.0-0.1build1_amd64.deb",
-        "aca21b829ef323edfc017b35e26c41e3841cf938494d4177e520dc8c11bb029a",
-    ),
-    (
-        "main/libx/libxmlb/libxmlb2_0.3.24-2_amd64.deb",
-        "a9fd67cbc702de660746caffd26ae290fd4981a5c275a51a1af5ad35a300a270",
-    ),
-    (
-        "main/libx/libxss/libxss1_1.2.3-1build4_amd64.deb",
-        "8a46d061e3b6a048dcfad6b8439e2f292e33e26c19634635904d7b8bb3e144a9",
-    ),
-    (
-        "main/x/xxhash/libxxhash0_0.8.3-2build1_amd64.deb",
-        "f42050b57b43fdccb5ce91684cf7dafd01a2d9e38119c2643c718b3fb3607efd",
-    ),
-    (
-        "main/x/xfonts-utils/xfonts-utils_7.7+7build1_amd64.deb",
-        "29a99d6fa04d4b25482f60520d37179624b8f52279fffa81cb52c34204b0ce89",
-    ),
-    (
-        "universe/i/inkscape/inkscape_1.4.3-0ubuntu2_amd64.deb",
-        "99d0e2a9e18c9ae711feb25c4796e6456afb34efae226d4e8d54a1bdae304618",
-    ),
-    (
-        "universe/lib2/lib2geom/lib2geom1.4.0_1.4-5_amd64.deb",
-        "12c19590937bee4345c34f099cb295d3e1dc5a144849e94cf8e6b7eaf55e3255",
-    ),
-    (
-        "main/a/atkmm1.6/libatkmm-1.6-1v5_2.28.4-2_amd64.deb",
-        "ae1c2b90a5a8de940dfdb0047f28a1a51315a97bf97313073256c8ddece53ded",
-    ),
-    (
-        "main/b/boost1.90/libboost-filesystem1.90.0_1.90.0-6ubuntu1_amd64.deb",
-        "fd1f59743857b766e7b766682c7628d3222394d1d88e5329ff5c5c6716d019f6",
-    ),
-    (
-        "main/c/cairomm/libcairomm-1.0-1v5_1.14.5-3_amd64.deb",
-        "098cd204439bcdaf26aa90c9d3c468061f13124e4cf82fa00fd1ec4e232e4118",
-    ),
-    (
-        "main/libc/libcdr/libcdr-0.1-1_0.1.7-1build4_amd64.deb",
-        "4ced5c6361bf702087612d04d14c4b7e4c9b03887a9be99a6c8568e5f46838a5",
-    ),
-    (
-        "universe/d/double-conversion/libdouble-conversion3_3.4.0-1_amd64.deb",
-        "87e599f275fba0c9a919b0c1d2b63f97f3e16a0696a0efb303ee87cfdc623e4f",
-    ),
-    (
-        "main/e/enchant-2/libenchant-2-2_2.8.2+dfsg1-3build1_amd64.deb",
-        "dda4f8d48e0ce20457a4bf33ff813ca796cfa505806ff27ff7f2d513ce1e1506",
-    ),
-    (
-        "main/libg/libgc/libgc1_8.2.12-1_amd64.deb",
-        "2d4b89a2ea6cb9e6552b0d8d7b224aa3bdb50c76b483a1458f85ebca51927567",
-    ),
-    (
-        "main/g/glibmm2.4/libglibmm-2.4-1t64_2.66.8-3_amd64.deb",
-        "785c62e63b9b3546cc0a26d49a7bbda16441e3bc54b38ef1ebc1dca12f0590cb",
-    ),
-    (
-        "universe/g/gsl/libgsl28_2.8+dfsg-6_amd64.deb",
-        "8e68fe69d30c2090240b7fa0a1899ed4bbf48ff26db789e3cd391a55523fdf24",
-    ),
-    (
-        "universe/g/gsl/libgslcblas0_2.8+dfsg-6_amd64.deb",
-        "12fb6f1f75e6e8a349a073db1682244f625213b682050bdc6e26298d897b7f46",
-    ),
-    (
-        "universe/g/gspell/libgspell-1-3_1.14.2-2_amd64.deb",
-        "8fbe5baf19222cc85de015fec1a2ba1b3129a20d1001b076a63c736d4e78561f",
-    ),
-    (
-        "main/g/gtkmm3.0/libgtkmm-3.0-1t64_3.24.10-2_amd64.deb",
-        "c9f2a2b4af89596a3519df9c5503aa264eb2a912c5e4d78d1b73ae85f6d185f2",
-    ),
-    (
-        "universe/g/gtksourceview4/libgtksourceview-4-0_4.8.4-9_amd64.deb",
-        "f67844d163e24ae9d5c68d9e152c0b709fee72fa7565181bc17d0c5334423a6f",
-    ),
-    (
-        "main/i/icu/libicu78_78.2-2ubuntu1_amd64.deb",
-        "b5c465f39aa3f13cb9840007a195053af81b35b372c769d9ee26a11625088980",
-    ),
-    (
-        "main/p/pangomm/libpangomm-1.4-1v5_2.46.4-2_amd64.deb",
-        "2b503728403e0e419f4e5c3aea8f63994e1581b353e2d3335e5596a761af2e98",
-    ),
-    (
-        "universe/p/potrace/libpotrace0_1.16-2build2_amd64.deb",
-        "8e9629907a8524fc5346b5f4426bda3addeccb621edf76b59910a0cf645828e1",
-    ),
-    (
-        "main/r/readline/libreadline8t64_8.3-4_amd64.deb",
-        "743fbc80917aba8d9361e6305eeea92b08935f4403c6b4feb7ef3e195d1bf90f",
-    ),
-    (
-        "main/libr/librevenge/librevenge-0.0-0_0.0.5-3build2_amd64.deb",
-        "e7a313344e03c154dc1d3ec5ff29b221f580d3b0a4ee22c2c0b296105394f529",
-    ),
-    (
-        "main/libs/libsigc++-2.0/libsigc++-2.0-0v5_2.12.1-4build1_amd64.deb",
-        "3e3a75d373a8e945286e04c47fe3cd1efea1753531eadf01ae862af9fdd34560",
-    ),
-    (
-        "main/libv/libvisio/libvisio-0.1-1_0.1.10-1build1_amd64.deb",
-        "6a704c3f96e081a39484b87621d53ede37068c1cf757f122e02f151dfd921f3f",
-    ),
-    (
-        "main/libw/libwpd/libwpd-0.10-10_0.10.3-2build3_amd64.deb",
-        "119b812c47604a97a2a558819677814cfba7936961cdb7b00a747e1d1f440c2c",
-    ),
-    (
-        "main/libw/libwpg/libwpg-0.3-3_0.3.4-3build2_amd64.deb",
-        "5f22b9caefa0aab4fce638e8b3af5a9b46bfc533a803bd01b45b3586f00e524f",
-    ),
-    (
-        "main/libx/libxslt/libxslt1.1_1.1.45-0.1_amd64.deb",
-        "d8291aa7a247935a9e3a7a4316385e414073d42afe3da9073d4694fee315e28d",
-    ),
-    (
-        "main/p/python3.14/python3.14_3.14.4-1_amd64.deb",
-        "4b87d66f9d0cc8558f39d44d221569af6612a98112f43c352c44bca2c067291a",
-    ),
-];
 
 /// Prebuilt `p` as a package of Ubuntu's pool (its URL under
 /// archive.ubuntu.com's or ports.ubuntu.com's `pool/`), if it is one.
@@ -1772,6254 +194,6 @@ fn linux_root_arm64(path: &str) -> Option<&'static str> {
     Some(Box::leak(format!("target/prebuilt/{name}-arm64/{tail}").into_boxed_str()))
 }
 
-const LINUX_ROOTS: &[LinuxRoot] = &[
-    LinuxRoot {
-        // GTK 3 (3.24.52) and its whole library closure as Ubuntu 26.04 LTS
-        // (resolute) builds them, with the data a minimal install of them
-        // has and GTK opens: what user/lx/gtk_test opened under `strace -f
-        // -y` on Ubuntu 26.04, over Wayland (weston) and X11 (Xvfb), less
-        // glibc, libffi and libwayland-client (the "glibc" and
-        // "wayland_client" module sets) and the generated caches (GIO's
-        // module cache, GSettings' compiled schemas, fontconfig's and the
-        // icon theme's caches; the MIME cache is made at assembly from
-        // shared-mime-info's XML). GTK 3 loads images through glycin, whose
-        // loaders run as their own processes (`glycin-svg` for the icons'
-        // SVGs), sandboxed by bubblewrap where it can (WORKFLOW "Linux
-        // roots from Ubuntu 26.04").
-        name: "gtk3",
-        debs: &[
-            Deb {
-                pool: "main/a/adwaita-icon-theme/adwaita-icon-theme_50.0-1_all.deb",
-                sha256: "db9f11a94f993de589e7d8879664cb371eb8aefc8a2bce100d923951e4ef30c8",
-                files: &[
-                    "usr/share/icons/Adwaita/cursor.theme",
-                    "usr/share/icons/Adwaita/cursors/X_cursor",
-                    "usr/share/icons/Adwaita/cursors/alias",
-                    "usr/share/icons/Adwaita/cursors/all-resize",
-                    "usr/share/icons/Adwaita/cursors/all-scroll",
-                    "usr/share/icons/Adwaita/cursors/arrow",
-                    "usr/share/icons/Adwaita/cursors/bd_double_arrow",
-                    "usr/share/icons/Adwaita/cursors/bottom_left_corner",
-                    "usr/share/icons/Adwaita/cursors/bottom_right_corner",
-                    "usr/share/icons/Adwaita/cursors/bottom_side",
-                    "usr/share/icons/Adwaita/cursors/cell",
-                    "usr/share/icons/Adwaita/cursors/col-resize",
-                    "usr/share/icons/Adwaita/cursors/context-menu",
-                    "usr/share/icons/Adwaita/cursors/copy",
-                    "usr/share/icons/Adwaita/cursors/cross",
-                    "usr/share/icons/Adwaita/cursors/cross_reverse",
-                    "usr/share/icons/Adwaita/cursors/crosshair",
-                    "usr/share/icons/Adwaita/cursors/default",
-                    "usr/share/icons/Adwaita/cursors/diamond_cross",
-                    "usr/share/icons/Adwaita/cursors/dnd-ask",
-                    "usr/share/icons/Adwaita/cursors/dnd-move",
-                    "usr/share/icons/Adwaita/cursors/e-resize",
-                    "usr/share/icons/Adwaita/cursors/ew-resize",
-                    "usr/share/icons/Adwaita/cursors/fd_double_arrow",
-                    "usr/share/icons/Adwaita/cursors/fleur",
-                    "usr/share/icons/Adwaita/cursors/grab",
-                    "usr/share/icons/Adwaita/cursors/grabbing",
-                    "usr/share/icons/Adwaita/cursors/hand1",
-                    "usr/share/icons/Adwaita/cursors/hand2",
-                    "usr/share/icons/Adwaita/cursors/help",
-                    "usr/share/icons/Adwaita/cursors/left_ptr",
-                    "usr/share/icons/Adwaita/cursors/left_side",
-                    "usr/share/icons/Adwaita/cursors/move",
-                    "usr/share/icons/Adwaita/cursors/n-resize",
-                    "usr/share/icons/Adwaita/cursors/ne-resize",
-                    "usr/share/icons/Adwaita/cursors/nesw-resize",
-                    "usr/share/icons/Adwaita/cursors/no-drop",
-                    "usr/share/icons/Adwaita/cursors/not-allowed",
-                    "usr/share/icons/Adwaita/cursors/ns-resize",
-                    "usr/share/icons/Adwaita/cursors/nw-resize",
-                    "usr/share/icons/Adwaita/cursors/nwse-resize",
-                    "usr/share/icons/Adwaita/cursors/pointer",
-                    "usr/share/icons/Adwaita/cursors/progress",
-                    "usr/share/icons/Adwaita/cursors/question_arrow",
-                    "usr/share/icons/Adwaita/cursors/right_side",
-                    "usr/share/icons/Adwaita/cursors/row-resize",
-                    "usr/share/icons/Adwaita/cursors/s-resize",
-                    "usr/share/icons/Adwaita/cursors/sb_h_double_arrow",
-                    "usr/share/icons/Adwaita/cursors/sb_v_double_arrow",
-                    "usr/share/icons/Adwaita/cursors/se-resize",
-                    "usr/share/icons/Adwaita/cursors/sw-resize",
-                    "usr/share/icons/Adwaita/cursors/tcross",
-                    "usr/share/icons/Adwaita/cursors/text",
-                    "usr/share/icons/Adwaita/cursors/top_left_arrow",
-                    "usr/share/icons/Adwaita/cursors/top_left_corner",
-                    "usr/share/icons/Adwaita/cursors/top_right_corner",
-                    "usr/share/icons/Adwaita/cursors/top_side",
-                    "usr/share/icons/Adwaita/cursors/vertical-text",
-                    "usr/share/icons/Adwaita/cursors/w-resize",
-                    "usr/share/icons/Adwaita/cursors/wait",
-                    "usr/share/icons/Adwaita/cursors/watch",
-                    "usr/share/icons/Adwaita/cursors/xterm",
-                    "usr/share/icons/Adwaita/cursors/zoom-in",
-                    "usr/share/icons/Adwaita/cursors/zoom-out",
-                    "usr/share/icons/Adwaita/index.theme",
-                    "usr/share/icons/Adwaita/symbolic/ui/window-close-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/ui/window-maximize-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/ui/window-minimize-symbolic.svg",
-                    "usr/share/icons/default/index.theme=usr/share/icons/Adwaita/cursor.theme",
-                ],
-            },
-            Deb {
-                pool: "main/b/bubblewrap/bubblewrap_0.11.1-1_amd64.deb",
-                sha256: "090bb705b6d49213b288f19d78be78a55a1b72843efb12eae73ab5cca0f54b8d",
-                files: &["usr/bin/bwrap"],
-            },
-            Deb {
-                pool: "main/d/dconf/dconf-gsettings-backend_0.49.0-4_amd64.deb",
-                sha256: "4da7b8309d49079ebac028c1f3284df02463da451cbd5f90ea61e535534531ac",
-                files: &["usr/lib/x86_64-linux-gnu/gio/modules/libdconfsettings.so"],
-            },
-            Deb {
-                pool: "main/f/fontconfig/fontconfig-config_2.17.1-3ubuntu1_amd64.deb",
-                sha256: "304cc61f61b94399453db02e1032d9f74a0bd737307acb4ed847f8da9406b8c1",
-                files: &[
-                    "etc/fonts/conf.d/10-hinting-slight.conf",
-                    "etc/fonts/conf.d/10-scale-bitmap-fonts.conf",
-                    "etc/fonts/conf.d/10-sub-pixel-rgb.conf",
-                    "etc/fonts/conf.d/10-yes-antialias.conf",
-                    "etc/fonts/conf.d/11-lcdfilter-default.conf",
-                    "etc/fonts/conf.d/20-unhint-small-vera.conf",
-                    "etc/fonts/conf.d/30-metric-aliases.conf",
-                    "etc/fonts/conf.d/40-nonlatin.conf",
-                    "etc/fonts/conf.d/45-generic.conf",
-                    "etc/fonts/conf.d/45-latin.conf",
-                    "etc/fonts/conf.d/48-spacing.conf",
-                    "etc/fonts/conf.d/49-sansserif.conf",
-                    "etc/fonts/conf.d/50-user.conf",
-                    "etc/fonts/conf.d/51-local.conf",
-                    "etc/fonts/conf.d/60-generic.conf",
-                    "etc/fonts/conf.d/60-latin.conf",
-                    "etc/fonts/conf.d/65-fonts-persian.conf",
-                    "etc/fonts/conf.d/65-nonlatin.conf",
-                    "etc/fonts/conf.d/69-unifont.conf",
-                    "etc/fonts/conf.d/70-no-bitmaps-except-emoji.conf",
-                    "etc/fonts/conf.d/80-delicious.conf",
-                    "etc/fonts/conf.d/90-synthetic.conf",
-                    "etc/fonts/fonts.conf",
-                    "usr/share/fontconfig/conf.avail/05-reset-dirs-sample.conf",
-                    "usr/share/fontconfig/conf.avail/09-autohint-if-no-hinting.conf",
-                    "usr/share/fontconfig/conf.avail/10-autohint.conf",
-                    "usr/share/fontconfig/conf.avail/10-hinting-full.conf",
-                    "usr/share/fontconfig/conf.avail/10-hinting-medium.conf",
-                    "usr/share/fontconfig/conf.avail/10-hinting-none.conf",
-                    "usr/share/fontconfig/conf.avail/10-hinting-slight.conf",
-                    "usr/share/fontconfig/conf.avail/10-no-antialias.conf",
-                    "usr/share/fontconfig/conf.avail/10-scale-bitmap-fonts.conf",
-                    "usr/share/fontconfig/conf.avail/10-sub-pixel-bgr.conf",
-                    "usr/share/fontconfig/conf.avail/10-sub-pixel-none.conf",
-                    "usr/share/fontconfig/conf.avail/10-sub-pixel-rgb.conf",
-                    "usr/share/fontconfig/conf.avail/10-sub-pixel-vbgr.conf",
-                    "usr/share/fontconfig/conf.avail/10-sub-pixel-vrgb.conf",
-                    "usr/share/fontconfig/conf.avail/10-unhinted.conf",
-                    "usr/share/fontconfig/conf.avail/10-yes-antialias.conf",
-                    "usr/share/fontconfig/conf.avail/11-lcdfilter-default.conf",
-                    "usr/share/fontconfig/conf.avail/11-lcdfilter-legacy.conf",
-                    "usr/share/fontconfig/conf.avail/11-lcdfilter-light.conf",
-                    "usr/share/fontconfig/conf.avail/11-lcdfilter-none.conf",
-                    "usr/share/fontconfig/conf.avail/20-unhint-small-vera.conf",
-                    "usr/share/fontconfig/conf.avail/25-unhint-nonlatin.conf",
-                    "usr/share/fontconfig/conf.avail/30-metric-aliases.conf",
-                    "usr/share/fontconfig/conf.avail/35-lang-normalize.conf",
-                    "usr/share/fontconfig/conf.avail/40-nonlatin.conf",
-                    "usr/share/fontconfig/conf.avail/45-generic.conf",
-                    "usr/share/fontconfig/conf.avail/45-latin.conf",
-                    "usr/share/fontconfig/conf.avail/48-guessfamily.conf",
-                    "usr/share/fontconfig/conf.avail/48-spacing.conf",
-                    "usr/share/fontconfig/conf.avail/49-sansserif.conf",
-                    "usr/share/fontconfig/conf.avail/50-user.conf",
-                    "usr/share/fontconfig/conf.avail/51-local.conf",
-                    "usr/share/fontconfig/conf.avail/53-monospace-lcd-filter.conf",
-                    "usr/share/fontconfig/conf.avail/60-generic.conf",
-                    "usr/share/fontconfig/conf.avail/60-latin.conf",
-                    "usr/share/fontconfig/conf.avail/65-fonts-persian.conf",
-                    "usr/share/fontconfig/conf.avail/65-khmer.conf",
-                    "usr/share/fontconfig/conf.avail/65-nonlatin.conf",
-                    "usr/share/fontconfig/conf.avail/69-unifont.conf",
-                    "usr/share/fontconfig/conf.avail/70-force-bitmaps.conf",
-                    "usr/share/fontconfig/conf.avail/70-no-bitmaps-and-emoji.conf",
-                    "usr/share/fontconfig/conf.avail/70-no-bitmaps-except-emoji.conf",
-                    "usr/share/fontconfig/conf.avail/70-no-bitmaps.conf",
-                    "usr/share/fontconfig/conf.avail/70-yes-bitmaps.conf",
-                    "usr/share/fontconfig/conf.avail/80-delicious.conf",
-                    "usr/share/fontconfig/conf.avail/90-synthetic.conf",
-                ],
-            },
-            Deb {
-                pool: "main/f/fonts-dejavu/fonts-dejavu-core_2.37-8build1_all.deb",
-                sha256: "f4606b12eb41ddf7932d3a1ebc2019f9bbf90d0824943a2dc0c77a00f43019f2",
-                files: &[
-                    "etc/fonts/conf.avail/20-unhint-small-dejavu-lgc-sans.conf",
-                    "etc/fonts/conf.avail/20-unhint-small-dejavu-lgc-serif.conf",
-                    "etc/fonts/conf.avail/20-unhint-small-dejavu-sans.conf",
-                    "etc/fonts/conf.avail/20-unhint-small-dejavu-serif.conf",
-                    "etc/fonts/conf.avail/57-dejavu-sans.conf",
-                    "etc/fonts/conf.avail/57-dejavu-serif.conf",
-                    "etc/fonts/conf.avail/58-dejavu-lgc-sans.conf",
-                    "etc/fonts/conf.avail/58-dejavu-lgc-serif.conf",
-                    "etc/fonts/conf.d/20-unhint-small-dejavu-lgc-sans.conf",
-                    "etc/fonts/conf.d/20-unhint-small-dejavu-lgc-serif.conf",
-                    "etc/fonts/conf.d/20-unhint-small-dejavu-sans.conf",
-                    "etc/fonts/conf.d/20-unhint-small-dejavu-serif.conf",
-                    "etc/fonts/conf.d/57-dejavu-sans.conf",
-                    "etc/fonts/conf.d/57-dejavu-serif.conf",
-                    "etc/fonts/conf.d/58-dejavu-lgc-sans.conf",
-                    "etc/fonts/conf.d/58-dejavu-lgc-serif.conf",
-                    "usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                    "usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                ],
-            },
-            Deb {
-                pool: "main/f/fonts-dejavu/fonts-dejavu-mono_2.37-8build1_all.deb",
-                sha256: "bf5ad873961972ea8f1299ef99c1854715e68d9aa798830fb78c5b222ddeb4b9",
-                files: &[
-                    "etc/fonts/conf.avail/20-unhint-small-dejavu-lgc-sans-mono.conf",
-                    "etc/fonts/conf.avail/20-unhint-small-dejavu-sans-mono.conf",
-                    "etc/fonts/conf.avail/57-dejavu-sans-mono.conf",
-                    "etc/fonts/conf.avail/58-dejavu-lgc-sans-mono.conf",
-                    "etc/fonts/conf.d/20-unhint-small-dejavu-lgc-sans-mono.conf",
-                    "etc/fonts/conf.d/20-unhint-small-dejavu-sans-mono.conf",
-                    "etc/fonts/conf.d/57-dejavu-sans-mono.conf",
-                    "etc/fonts/conf.d/58-dejavu-lgc-sans-mono.conf",
-                ],
-            },
-            Deb {
-                pool: "main/g/glycin/glycin-loaders_2.1.1+ds-0ubuntu1_amd64.deb",
-                sha256: "2b94910793dddd6cc6cc689bea65c526e3c3e3dfd2125f4464c239fc6e5856d4",
-                files: &[
-                    "usr/libexec/glycin-loaders/2+/glycin-svg",
-                    "usr/share/glycin-loaders/2+/conf.d/glycin-heif.conf",
-                    "usr/share/glycin-loaders/2+/conf.d/glycin-image-rs.conf",
-                    "usr/share/glycin-loaders/2+/conf.d/glycin-jxl.conf",
-                    "usr/share/glycin-loaders/2+/conf.d/glycin-svg.conf",
-                ],
-            },
-            Deb {
-                pool: "main/h/hicolor-icon-theme/hicolor-icon-theme_0.18-2build1_all.deb",
-                sha256: "d05726c4a4dc15079ed2bd6ef633e7d6dca4c4be20296148b1c558dbd5a6c570",
-                files: &["usr/share/icons/hicolor/index.theme"],
-            },
-            Deb {
-                pool: "main/a/at-spi2-core/libatk-bridge2.0-0t64_2.60.0-1_amd64.deb",
-                sha256: "01a202477896e89cb3d202086fa4e84b19d21527da146e52272d601b672ed763",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libatk-bridge-2.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libatk-bridge-2.0.so.0.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/a/at-spi2-core/libatk1.0-0t64_2.60.0-1_amd64.deb",
-                sha256: "c79169fe159a1810c941a36630d5e2687ffed9fb399d06780c45a5fe68815eab",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libatk-1.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libatk-1.0.so.0.26009.1",
-                ],
-            },
-            Deb {
-                pool: "main/g/gcc-16/libatomic1_16-20260322-1ubuntu1_amd64.deb",
-                sha256: "82fa61135e7154d7958feaa91ec1808a688eb1e0e06822ab35e99e2480feb148",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libatomic.so.1",
-                    "usr/lib/x86_64-linux-gnu/libatomic.so.1.2.0",
-                ],
-            },
-            Deb {
-                pool: "main/a/at-spi2-core/libatspi2.0-0t64_2.60.0-1_amd64.deb",
-                sha256: "7a221510a5f9a67e2f871176b6636dce13fcee85236f591553017b9ba5eb3bf5",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libatspi.so.0",
-                    "usr/lib/x86_64-linux-gnu/libatspi.so.0.0.1",
-                ],
-            },
-            Deb {
-                pool: "main/u/util-linux/libblkid1_2.41.3-3ubuntu2_amd64.deb",
-                sha256: "f2caf1f807c0b203e5f4545c3010ac34b2dd5f546704e5b1b9c62a41d483771e",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libblkid.so.1",
-                    "usr/lib/x86_64-linux-gnu/libblkid.so.1.1.0",
-                ],
-            },
-            Deb {
-                pool: "main/b/brotli/libbrotli1_1.2.0-3build1_amd64.deb",
-                sha256: "858242571fc2585c1f8eb83ae01d020f0f4a92679d0de8fe31146f6687bdd84a",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libbrotlicommon.so.1",
-                    "usr/lib/x86_64-linux-gnu/libbrotlicommon.so.1.2.0",
-                    "usr/lib/x86_64-linux-gnu/libbrotlidec.so.1",
-                    "usr/lib/x86_64-linux-gnu/libbrotlidec.so.1.2.0",
-                ],
-            },
-            Deb {
-                pool: "main/libb/libbsd/libbsd0_0.12.2-2build2_amd64.deb",
-                sha256: "62019928a6baeaba8d12d2d4cb7c1e4c9a9550a1eb4541b8de0cacfeae1d09e3",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libbsd.so.0",
-                    "usr/lib/x86_64-linux-gnu/libbsd.so.0.12.2",
-                ],
-            },
-            Deb {
-                pool: "main/b/bzip2/libbz2-1.0_1.0.8-6build2_amd64.deb",
-                sha256: "387910c6d79c39c47d83ca729b84c0d30c674a340e3b290ec7b6df3288c19f9a",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libbz2.so.1.0",
-                    "usr/lib/x86_64-linux-gnu/libbz2.so.1.0.4",
-                ],
-            },
-            Deb {
-                pool: "main/c/cairo/libcairo-gobject2_1.18.4-3_amd64.deb",
-                sha256: "1d48661d59bb164fc27e88bb8e6a8dab0cdfdbf35ea5d2bbf3ebffe849a38822",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libcairo-gobject.so.2",
-                    "usr/lib/x86_64-linux-gnu/libcairo-gobject.so.2.11804.4",
-                ],
-            },
-            Deb {
-                pool: "main/c/cairo/libcairo2_1.18.4-3_amd64.deb",
-                sha256: "525ab7b5ad6529ea35aa09308ddd1fd2325c85ad70e7483ba66b526d8ee9f7a7",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libcairo.so.2",
-                    "usr/lib/x86_64-linux-gnu/libcairo.so.2.11804.4",
-                ],
-            },
-            Deb {
-                pool: "main/libc/libcap2/libcap2_2.75-10ubuntu2_amd64.deb",
-                sha256: "150603a0792b1d22aa0bde0a26c27b413018c799284003e4b43cba587a5b3a18",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libcap.so.2",
-                    "usr/lib/x86_64-linux-gnu/libcap.so.2.75",
-                ],
-            },
-            Deb {
-                pool: "main/libd/libdatrie/libdatrie1_0.2.14-1_amd64.deb",
-                sha256: "1ba5a9190119370912ec5955c8129cdf2780a098ed6c80e9ecca05cc515bd039",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libdatrie.so.1",
-                    "usr/lib/x86_64-linux-gnu/libdatrie.so.1.4.1",
-                ],
-            },
-            Deb {
-                pool: "main/d/dbus/libdbus-1-3_1.16.2-2ubuntu4_amd64.deb",
-                sha256: "af7be2be588d15a16c696ab43ba3e92bd5f9a6850e8780234059b02a67716e58",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libdbus-1.so.3",
-                    "usr/lib/x86_64-linux-gnu/libdbus-1.so.3.38.3",
-                ],
-            },
-            Deb {
-                pool: "main/libd/libdrm/libdrm-amdgpu1_2.4.131-1_amd64.deb",
-                sha256: "f992d3b87be69d160d433626e2144f6446946143cb83bdc71adef71766783de0",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libdrm_amdgpu.so.1",
-                    "usr/lib/x86_64-linux-gnu/libdrm_amdgpu.so.1.131.0",
-                ],
-            },
-            Deb {
-                pool: "main/libd/libdrm/libdrm-intel1_2.4.131-1_amd64.deb",
-                sha256: "77411c3b93c8756862a18ccaa4413a65777f40819abdd1468954ba859c8aa740",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libdrm_intel.so.1",
-                    "usr/lib/x86_64-linux-gnu/libdrm_intel.so.1.131.0",
-                ],
-            },
-            Deb {
-                pool: "main/libd/libdrm/libdrm2_2.4.131-1_amd64.deb",
-                sha256: "b87e6f715d0795a88b53fbe268004a1acbd0d728da0cc0ab9108aff5ab4e1929",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libdrm.so.2",
-                    "usr/lib/x86_64-linux-gnu/libdrm.so.2.131.0",
-                ],
-            },
-            Deb {
-                pool: "main/libe/libedit/libedit2_3.1-20251016-1_amd64.deb",
-                sha256: "22338fcbcaae99f67ca7b2e20d1730bc29d3c02bcd2414e457f99be96442ee29",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libedit.so.2",
-                    "usr/lib/x86_64-linux-gnu/libedit.so.2.0.76",
-                ],
-            },
-            Deb {
-                pool: "main/e/elfutils/libelf1t64_0.194-4_amd64.deb",
-                sha256: "c2feae172b14d2a8317348023c5e0b6572314c097a9f7b8225c62b0988cc8d92",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libelf-0.194.so",
-                    "usr/lib/x86_64-linux-gnu/libelf.so.1",
-                ],
-            },
-            Deb {
-                pool: "main/libe/libepoxy/libepoxy0_1.5.10-2build1_amd64.deb",
-                sha256: "2f4525535b2c7c6d61cc5c131f1cb3f5c0d70177ccf550a05f80d12016dfcfdf",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libepoxy.so.0",
-                    "usr/lib/x86_64-linux-gnu/libepoxy.so.0.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/e/expat/libexpat1_2.7.4-1_amd64.deb",
-                sha256: "ef78089497946219cac03209d951bbfff93480104e791b770a7bf6429452e475",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libexpat.so.1",
-                    "usr/lib/x86_64-linux-gnu/libexpat.so.1.11.2",
-                ],
-            },
-            Deb {
-                pool: "main/libf/libffi/libffi8_3.5.2-4_amd64.deb",
-                sha256: "4a7423124bbd459c0aa38b7389ec7802fa6899654767a95fc27de70967fedd48",
-                files: &["usr/lib/x86_64-linux-gnu/libffi.so.8.2.0"],
-            },
-            Deb {
-                pool: "main/f/fontconfig/libfontconfig1_2.17.1-3ubuntu1_amd64.deb",
-                sha256: "72ba4fc43155566b46442b741a6892d5d1f1581ba58cdfd037aabf47ad9080f7",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libfontconfig.so.1",
-                    "usr/lib/x86_64-linux-gnu/libfontconfig.so.1.16.1",
-                ],
-            },
-            Deb {
-                pool: "main/f/freetype/libfreetype6_2.14.2+dfsg-1_amd64.deb",
-                sha256: "a76ad9102039122ef72b01c9c364e7d8967331414cbe19151c01d1391ff9fe25",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libfreetype.so.6",
-                    "usr/lib/x86_64-linux-gnu/libfreetype.so.6.20.5",
-                ],
-            },
-            Deb {
-                pool: "main/f/fribidi/libfribidi0_1.0.16-5_amd64.deb",
-                sha256: "47fb50e96401a46c06d5122cd04cc42316f65530b9f868d2d450576a379d5d34",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libfribidi.so.0",
-                    "usr/lib/x86_64-linux-gnu/libfribidi.so.0.4.0",
-                ],
-            },
-            Deb {
-                pool: "main/g/gcc-16/libgcc-s1_16-20260322-1ubuntu1_amd64.deb",
-                sha256: "2fb4d81c14fdf34251639ae82f5181f9f98480ea16125d535571ac1be9db3065",
-                files: &["usr/lib/x86_64-linux-gnu/libgcc_s.so.1"],
-            },
-            Deb {
-                pool: "main/g/gdk-pixbuf/libgdk-pixbuf-2.0-0_2.44.5+dfsg-4ubuntu1_amd64.deb",
-                sha256: "ccd902384546225842384de0c46dad4670ccdda17b697bed4518610ed2e08e89",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgdk_pixbuf-2.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libgdk_pixbuf-2.0.so.0.4400.5",
-                ],
-            },
-            Deb {
-                pool: "main/libg/libglvnd/libgl1_1.7.0-3_amd64.deb",
-                sha256: "83ec3a454b28e947a6886e9ae8167e129e25d7a2fd741aaffcdca76eddff5955",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libGL.so.1",
-                    "usr/lib/x86_64-linux-gnu/libGL.so.1.7.0",
-                ],
-            },
-            Deb {
-                pool: "main/m/mesa/libgl1-mesa-dri_26.0.3-1ubuntu1_amd64.deb",
-                sha256: "8bd0ad7943526487b4e21161a2d55566dd78ffa32448c801662bddba55bd7576",
-                files: &["usr/share/drirc.d/00-mesa-defaults.conf"],
-            },
-            Deb {
-                pool: "main/g/glib2.0/libglib2.0-0t64_2.88.0-1_amd64.deb",
-                sha256: "8883a2bd236e54af0af33d7115835929c959bc50fd02ba63496ab6908b0c204a",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgio-2.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libgio-2.0.so.0.8800.0",
-                    "usr/lib/x86_64-linux-gnu/libglib-2.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libglib-2.0.so.0.8800.0",
-                    "usr/lib/x86_64-linux-gnu/libgmodule-2.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libgmodule-2.0.so.0.8800.0",
-                    "usr/lib/x86_64-linux-gnu/libgobject-2.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libgobject-2.0.so.0.8800.0",
-                ],
-            },
-            Deb {
-                pool: "main/libg/libglvnd/libglvnd0_1.7.0-3_amd64.deb",
-                sha256: "db2cd8cff67e3e210f5223dfe41f000efd4d3d887ab05bda2e88c4a622f12b36",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libGLdispatch.so.0",
-                    "usr/lib/x86_64-linux-gnu/libGLdispatch.so.0.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/m/mesa/libglx-mesa0_26.0.3-1ubuntu1_amd64.deb",
-                sha256: "8b9c5841ebea4df8c6e2ca67c527addd48c3dee0c1d5686414ff7b5e6ad5fcf5",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libGLX_mesa.so.0",
-                    "usr/lib/x86_64-linux-gnu/libGLX_mesa.so.0.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libg/libglvnd/libglx0_1.7.0-3_amd64.deb",
-                sha256: "e0b75c32f773201ebca2184d94dfc34f6e09470c7cf6e425d48b270e516fd909",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libGLX.so.0",
-                    "usr/lib/x86_64-linux-gnu/libGLX.so.0.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/g/glycin/libglycin-2-0_2.1.1+ds-0ubuntu1_amd64.deb",
-                sha256: "99b6836d1068436e7f92cc3a7b2c2c0efddeea12dc50c16a727f45bc044d4393",
-                files: &["usr/lib/x86_64-linux-gnu/libglycin-2.so.0"],
-            },
-            Deb {
-                pool: "main/g/graphite2/libgraphite2-3_1.3.14-11ubuntu1_amd64.deb",
-                sha256: "6899c78615e681af21b88f00ac6b5b3966319093bc0bb7073ab1ed2e80192cf5",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgraphite2.so.3",
-                    "usr/lib/x86_64-linux-gnu/libgraphite2.so.3.2.1",
-                ],
-            },
-            Deb {
-                pool: "main/g/gtk+3.0/libgtk-3-0t64_3.24.52-0ubuntu1_amd64.deb",
-                sha256: "d03b766dd7ba2becf66cf21424bb441af4dbf62841b314af2720df74d95bda1a",
-                files: &[
-                    "etc/gtk-3.0/settings.ini",
-                    "usr/lib/x86_64-linux-gnu/libgdk-3.so.0",
-                    "usr/lib/x86_64-linux-gnu/libgdk-3.so.0.2420.32",
-                    "usr/lib/x86_64-linux-gnu/libgtk-3.so.0",
-                    "usr/lib/x86_64-linux-gnu/libgtk-3.so.0.2420.32",
-                ],
-            },
-            Deb {
-                pool: "main/h/harfbuzz/libharfbuzz0b_12.3.2-2_amd64.deb",
-                sha256: "ec93ea39ddeb5a98179b60eab4af234b6c676f1958106645d1f4b19280d4cd09",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libharfbuzz.so.0",
-                    "usr/lib/x86_64-linux-gnu/libharfbuzz.so.0.61232.0",
-                ],
-            },
-            Deb {
-                pool: "main/l/lcms2/liblcms2-2_2.17-1_amd64.deb",
-                sha256: "6beb06e118c5a49abc312d029d6dc1ba47009e51a284d598bf394465522292f2",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/liblcms2.so.2",
-                    "usr/lib/x86_64-linux-gnu/liblcms2.so.2.0.17",
-                ],
-            },
-            Deb {
-                pool: "main/l/llvm-toolchain-21/libllvm21_21.1.8-6ubuntu1_amd64.deb",
-                sha256: "9e758998dcb4aa27abbe64f2dee7bc490d9eb0721afa334a82a2b1bf6c7648f9",
-                files: &["usr/lib/x86_64-linux-gnu/libLLVM.so.21.1"],
-            },
-            Deb {
-                pool: "main/libm/libmd/libmd0_1.1.0-2build4_amd64.deb",
-                sha256: "da684bb562e167721ae38366586aaee0b4cc580b9ee6d0220128b15ef9c5be75",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libmd.so.0",
-                    "usr/lib/x86_64-linux-gnu/libmd.so.0.1.0",
-                ],
-            },
-            Deb {
-                pool: "main/u/util-linux/libmount1_2.41.3-3ubuntu2_amd64.deb",
-                sha256: "c0bd8dbe186941f2aaf2b1536d1b48084a7ceda68369afb7f66391b9bcacba36",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libmount.so.1",
-                    "usr/lib/x86_64-linux-gnu/libmount.so.1.1.0",
-                ],
-            },
-            Deb {
-                pool: "main/p/pango1.0/libpango-1.0-0_1.57.0-1_amd64.deb",
-                sha256: "309f30a8ea77e0264a3c8b66811188f5b788fe87b33be3cafd97c8f221235591",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libpango-1.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libpango-1.0.so.0.5700.0",
-                ],
-            },
-            Deb {
-                pool: "main/p/pango1.0/libpangocairo-1.0-0_1.57.0-1_amd64.deb",
-                sha256: "a989e666bb0d64636a10a1253c949f92a282782d79d1725e0e1acc17282909a5",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libpangocairo-1.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libpangocairo-1.0.so.0.5700.0",
-                ],
-            },
-            Deb {
-                pool: "main/p/pango1.0/libpangoft2-1.0-0_1.57.0-1_amd64.deb",
-                sha256: "c1e08ebf03feded26a42a0f07f94789e5995b402d704d2faafdc86fffda0b28b",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libpangoft2-1.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libpangoft2-1.0.so.0.5700.0",
-                ],
-            },
-            Deb {
-                pool: "main/libp/libpciaccess/libpciaccess0_0.18.1-1ubuntu4_amd64.deb",
-                sha256: "685b89a66f0bf31d5e011d99af3cb110c44844cea0d62ae461e777da66350059",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libpciaccess.so.0",
-                    "usr/lib/x86_64-linux-gnu/libpciaccess.so.0.11.1",
-                ],
-            },
-            Deb {
-                pool: "main/p/pcre2/libpcre2-8-0_10.46-1build1_amd64.deb",
-                sha256: "3e116766f1a7b149994d4745556023d993d26401223d1595520a991d4ba737fb",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libpcre2-8.so.0",
-                    "usr/lib/x86_64-linux-gnu/libpcre2-8.so.0.14.0",
-                ],
-            },
-            Deb {
-                pool: "main/p/pixman/libpixman-1-0_0.46.4-1_amd64.deb",
-                sha256: "55a274db32d4824a1f1a48c42e959fe4293a4e4b545d400d89949cfabe160cc3",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libpixman-1.so.0",
-                    "usr/lib/x86_64-linux-gnu/libpixman-1.so.0.46.4",
-                ],
-            },
-            Deb {
-                pool: "main/libp/libpng1.6/libpng16-16t64_1.6.57-1_amd64.deb",
-                sha256: "e3af297b2131aea35eab7e2751b4158ec7ae4ffb6d746043199f766fc727744f",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libpng16.so.16",
-                    "usr/lib/x86_64-linux-gnu/libpng16.so.16.57.0",
-                ],
-            },
-            Deb {
-                pool: "main/libr/librsvg/librsvg2-2_2.61.3+dfsg-3_amd64.deb",
-                sha256: "af1d01163b01f45a027054c3e0bcdadf01d5d318b8b9ffdcaa13c01ec4e2f2e7",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/librsvg-2.so.2",
-                    "usr/lib/x86_64-linux-gnu/librsvg-2.so.2.61.3",
-                ],
-            },
-            Deb {
-                pool: "main/libs/libseccomp/libseccomp2_2.6.0-2ubuntu5_amd64.deb",
-                sha256: "c5e4b198f251da0ede226fd179830bd8767482821a1773f835358f726795cb16",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libseccomp.so.2",
-                    "usr/lib/x86_64-linux-gnu/libseccomp.so.2.6.0",
-                ],
-            },
-            Deb {
-                pool: "main/libs/libselinux/libselinux1_3.9-4build1_amd64.deb",
-                sha256: "3ce3aea44b2ec00780c48b1b8e1f7e672166ec3ccac14b0eae8890e55983061e",
-                files: &["usr/lib/x86_64-linux-gnu/libselinux.so.1"],
-            },
-            Deb {
-                pool: "main/l/lm-sensors/libsensors5_3.6.2-2build1_amd64.deb",
-                sha256: "9249cd2be68acd7b589030df72a457b89fadea6c426002b00648ad2d153d9748",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libsensors.so.5",
-                    "usr/lib/x86_64-linux-gnu/libsensors.so.5.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/g/gcc-16/libstdc++6_16-20260322-1ubuntu1_amd64.deb",
-                sha256: "a32b9ad585e39bdc7bd15d1eae6293461e6d466859a1dd2f7862d1e40f89b9d8",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libstdc++.so.6",
-                    "usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.35",
-                ],
-            },
-            Deb {
-                pool: "main/s/systemd/libsystemd0_259.5-0ubuntu3_amd64.deb",
-                sha256: "a93b416fd58067a14061763bfc9a23d18b0d4e0914b9a678ff7795e02f71d532",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libsystemd.so.0",
-                    "usr/lib/x86_64-linux-gnu/libsystemd.so.0.42.0",
-                ],
-            },
-            Deb {
-                pool: "main/libt/libthai/libthai0_0.1.30-1_amd64.deb",
-                sha256: "c06f206be1ef7aa8208110b38945205ebc742dd777cbb39142baa555fe61390a",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libthai.so.0",
-                    "usr/lib/x86_64-linux-gnu/libthai.so.0.3.2",
-                ],
-            },
-            Deb {
-                pool: "main/n/ncurses/libtinfo6_6.6+20251231-1_amd64.deb",
-                sha256: "42705a701a98d84c203c6f96f08c6fd6a29a1ef978683e1ffbf0e27535b20ddb",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libtinfo.so.6",
-                    "usr/lib/x86_64-linux-gnu/libtinfo.so.6.6",
-                ],
-            },
-            Deb {
-                pool: "main/w/wayland/libwayland-client0_1.24.0-2_amd64.deb",
-                sha256: "094db0e190b53872e4d5310cd5fa09ca28ee3936386cd09e5f7d13e645aa12ab",
-                files: &["usr/lib/x86_64-linux-gnu/libwayland-client.so.0.24.0"],
-            },
-            Deb {
-                pool: "main/w/wayland/libwayland-cursor0_1.24.0-2_amd64.deb",
-                sha256: "941affa9ef61b0cca5cfac1fab13e8e78168af306709df4adf546c76be82a1de",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libwayland-cursor.so.0",
-                    "usr/lib/x86_64-linux-gnu/libwayland-cursor.so.0.24.0",
-                ],
-            },
-            Deb {
-                pool: "main/w/wayland/libwayland-egl1_1.24.0-2_amd64.deb",
-                sha256: "692358c252186b132f6807548cffffe6f358d5b2139e8d57d0763b1f3ba28c61",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libwayland-egl.so.1",
-                    "usr/lib/x86_64-linux-gnu/libwayland-egl.so.1.24.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libx11/libx11-6_1.8.13-1_amd64.deb",
-                sha256: "7e643e76063b94df9159c8b8fd4b8bf53d2fbf119c9889a5cc6842b6be272e4f",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libX11.so.6",
-                    "usr/lib/x86_64-linux-gnu/libX11.so.6.4.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libx11/libx11-xcb1_1.8.13-1_amd64.deb",
-                sha256: "e20ab288f2f756800ae25e7a827ae70aee64272f692dd3cb8f706764b6767de9",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libX11-xcb.so.1",
-                    "usr/lib/x86_64-linux-gnu/libX11-xcb.so.1.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxau/libxau6_1.0.11-1build2_amd64.deb",
-                sha256: "6c0b2dd4654db30449754e6e1adf84a34d8a8d7dddeb75f8c9c463ad86645274",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libXau.so.6",
-                    "usr/lib/x86_64-linux-gnu/libXau.so.6.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxcb/libxcb-dri3-0_1.17.0-2ubuntu1_amd64.deb",
-                sha256: "2e0e3916c647a74e081621f385aa296dab3052b2582b0781d9fbea2f15696ef4",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libxcb-dri3.so.0",
-                    "usr/lib/x86_64-linux-gnu/libxcb-dri3.so.0.1.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxcb/libxcb-glx0_1.17.0-2ubuntu1_amd64.deb",
-                sha256: "857c34618ae56b2577d8d439cf86f80375582626193efaa3229c6767106a1a20",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libxcb-glx.so.0",
-                    "usr/lib/x86_64-linux-gnu/libxcb-glx.so.0.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxcb/libxcb-present0_1.17.0-2ubuntu1_amd64.deb",
-                sha256: "64f23e7166461758d158220305e93a98fe75c570b68f96303a1c2395a58d5d7d",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libxcb-present.so.0",
-                    "usr/lib/x86_64-linux-gnu/libxcb-present.so.0.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxcb/libxcb-randr0_1.17.0-2ubuntu1_amd64.deb",
-                sha256: "78977a067ec1d59bb4ded1b35835d0ba70e6538aac1ea7edefe413795aaa0d4f",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libxcb-randr.so.0",
-                    "usr/lib/x86_64-linux-gnu/libxcb-randr.so.0.1.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxcb/libxcb-render0_1.17.0-2ubuntu1_amd64.deb",
-                sha256: "2bdd10dd88c99523a62bfcc2b71b59fdf93ee396e8baf617c76fc3ec38f39bde",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libxcb-render.so.0",
-                    "usr/lib/x86_64-linux-gnu/libxcb-render.so.0.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxcb/libxcb-shm0_1.17.0-2ubuntu1_amd64.deb",
-                sha256: "e70d52936aabd7a90e9cd8af0f54ca050cde244f8382ffc5524ba65117c199c4",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libxcb-shm.so.0",
-                    "usr/lib/x86_64-linux-gnu/libxcb-shm.so.0.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxcb/libxcb-sync1_1.17.0-2ubuntu1_amd64.deb",
-                sha256: "8883f5e6badab24cb7487390bf1a888bb714e406f6c799345c33e4b69a8f3112",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libxcb-sync.so.1",
-                    "usr/lib/x86_64-linux-gnu/libxcb-sync.so.1.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxcb/libxcb-xfixes0_1.17.0-2ubuntu1_amd64.deb",
-                sha256: "00c1381b61e2e5b8a78e89b15818a214a8f44f1fae6a9ddd95e7c61de8ea33d2",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libxcb-xfixes.so.0",
-                    "usr/lib/x86_64-linux-gnu/libxcb-xfixes.so.0.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxcb/libxcb1_1.17.0-2ubuntu1_amd64.deb",
-                sha256: "069e64705e4a5721a223b4d22643bbaeaa63a6efbb56ebd3d7c4a31c4a26fa1c",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libxcb.so.1",
-                    "usr/lib/x86_64-linux-gnu/libxcb.so.1.1.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxcomposite/libxcomposite1_0.4.6-1build1_amd64.deb",
-                sha256: "b8557d5aba1e575acfb169f47e798c449c8a5ca05846861f1480724d4cfc5ce3",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libXcomposite.so.1",
-                    "usr/lib/x86_64-linux-gnu/libXcomposite.so.1.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxcursor/libxcursor1_1.2.3-1build1_amd64.deb",
-                sha256: "0f3d9816a3a557590ca1b31f2548b1988ad7ec9de976bad07cc24cc7d69b4ee7",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libXcursor.so.1",
-                    "usr/lib/x86_64-linux-gnu/libXcursor.so.1.0.2",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxdamage/libxdamage1_1.1.7-1_amd64.deb",
-                sha256: "dd751597c6216105774a93769972d1cb6dad5fd1ba91f090197d7acc85c406cb",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libXdamage.so.1",
-                    "usr/lib/x86_64-linux-gnu/libXdamage.so.1.1.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxdmcp/libxdmcp6_1.1.5-2_amd64.deb",
-                sha256: "d5d51e67063ff11e81698d8ee90bab5af763dc0a793929f33712bb74e7633768",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libXdmcp.so.6",
-                    "usr/lib/x86_64-linux-gnu/libXdmcp.so.6.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxext/libxext6_1.3.4-1build3_amd64.deb",
-                sha256: "b867ba9daa9437ba3f18cba9646d9e3db55e5197bd4feb53184b1414c05210ca",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libXext.so.6",
-                    "usr/lib/x86_64-linux-gnu/libXext.so.6.4.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxfixes/libxfixes3_6.0.0-2build2_amd64.deb",
-                sha256: "f3a71f6aa12000480c419e44f3aa5bdca7eb862b720d0307661b4e886db1c5f8",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libXfixes.so.3",
-                    "usr/lib/x86_64-linux-gnu/libXfixes.so.3.1.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxi/libxi6_1.8.2-2_amd64.deb",
-                sha256: "b975dd89cac8c32a3cf622e1b7f5434db59f37eda87dfee399d0806d9953db0a",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libXi.so.6",
-                    "usr/lib/x86_64-linux-gnu/libXi.so.6.1.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxinerama/libxinerama1_1.1.4-3build2_amd64.deb",
-                sha256: "02d3dce422acc3ac9b5491f47acdd07bc7c3f78ce193865f2920d38b10fbadf5",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libXinerama.so.1",
-                    "usr/lib/x86_64-linux-gnu/libXinerama.so.1.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxkbcommon/libxkbcommon0_1.13.1-1_amd64.deb",
-                sha256: "7988d2375d10277ab4a54641aa6181accfaf3f5d25e48b050bf42a9583d4f926",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libxkbcommon.so.0",
-                    "usr/lib/x86_64-linux-gnu/libxkbcommon.so.0.13.1",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxml2/libxml2-16_2.15.2+dfsg-0.1_amd64.deb",
-                sha256: "f0c87cee9a1fb871e66698dc05fe38e0a3e7232eb961b690a8e7dc26f9753813",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libxml2.so.16",
-                    "usr/lib/x86_64-linux-gnu/libxml2.so.16.1.2",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxrandr/libxrandr2_1.5.4-1build1_amd64.deb",
-                sha256: "d0052315ac1417234777c0872568a86fce4d3a3316c041e5a2200da70f43a855",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libXrandr.so.2",
-                    "usr/lib/x86_64-linux-gnu/libXrandr.so.2.2.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxrender/libxrender1_0.9.12-1build1_amd64.deb",
-                sha256: "60b2f01e8124318e2a11049b82c764fd4c05c21adba11312e93ab116d6594f1e",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libXrender.so.1",
-                    "usr/lib/x86_64-linux-gnu/libXrender.so.1.3.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxres/libxres1_1.2.1-1build2_amd64.deb",
-                sha256: "c7794a754880ef7bde4a73c0257dd48d8e3f387ee1618ba97f8e5cf5cdd7c80f",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libXRes.so.1",
-                    "usr/lib/x86_64-linux-gnu/libXRes.so.1.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxshmfence/libxshmfence1_1.3.3-1build1_amd64.deb",
-                sha256: "85d6b6883a35e1a3b78af3dda6bb6b843c06cbead030a00d9de7d31a8077d562",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libxshmfence.so.1",
-                    "usr/lib/x86_64-linux-gnu/libxshmfence.so.1.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxxf86vm/libxxf86vm1_1.1.4-2_amd64.deb",
-                sha256: "ff01ae50526c23c6c747e1efd98ee3785a1d28458e865277fc367c565bb94703",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libXxf86vm.so.1",
-                    "usr/lib/x86_64-linux-gnu/libXxf86vm.so.1.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libz/libzstd/libzstd1_1.5.7+dfsg-3_amd64.deb",
-                sha256: "34365d611ccf1f717f90a92fbe52ed96ae1829ab9be363c68a83563322797f8f",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libzstd.so.1",
-                    "usr/lib/x86_64-linux-gnu/libzstd.so.1.5.7",
-                ],
-            },
-            Deb {
-                pool: "main/m/mesa/mesa-libgallium_26.0.3-1ubuntu1_amd64.deb",
-                sha256: "997c3342fd8e74d61621d98b903122b7c34be687c886fb86edeeb96abb4600c0",
-                files: &["usr/lib/x86_64-linux-gnu/libgallium-26.0.3-1ubuntu1.so"],
-            },
-            Deb {
-                pool: "main/s/shared-mime-info/shared-mime-info_2.4-5build3_amd64.deb",
-                sha256: "da2eb52074c56dc60f6e446166ad799baa9a53e619971debd033e99ed37f158f",
-                files: &["usr/share/mime/packages/freedesktop.org.xml"],
-            },
-            Deb {
-                pool: "main/x/xkeyboard-config/xkb-data_2.46-2_all.deb",
-                sha256: "a24f82b33020836444593a7ffbed959458852e28cfe16de2ff95bcbdcfbdb2d3",
-                files: &[
-                    "usr/share/X11/xkb/compat/accessx",
-                    "usr/share/X11/xkb/compat/basic",
-                    "usr/share/X11/xkb/compat/caps",
-                    "usr/share/X11/xkb/compat/complete",
-                    "usr/share/X11/xkb/compat/iso9995",
-                    "usr/share/X11/xkb/compat/ledcaps",
-                    "usr/share/X11/xkb/compat/lednum",
-                    "usr/share/X11/xkb/compat/ledscroll",
-                    "usr/share/X11/xkb/compat/level5",
-                    "usr/share/X11/xkb/compat/misc",
-                    "usr/share/X11/xkb/compat/mousekeys",
-                    "usr/share/X11/xkb/compat/xfree86",
-                    "usr/share/X11/xkb/keycodes/aliases",
-                    "usr/share/X11/xkb/keycodes/evdev",
-                    "usr/share/X11/xkb/rules/evdev",
-                    "usr/share/X11/xkb/symbols/inet",
-                    "usr/share/X11/xkb/symbols/keypad",
-                    "usr/share/X11/xkb/symbols/pc",
-                    "usr/share/X11/xkb/symbols/srvr_ctrl",
-                    "usr/share/X11/xkb/symbols/us",
-                    "usr/share/X11/xkb/types/basic",
-                    "usr/share/X11/xkb/types/complete",
-                    "usr/share/X11/xkb/types/extra",
-                    "usr/share/X11/xkb/types/iso9995",
-                    "usr/share/X11/xkb/types/level5",
-                    "usr/share/X11/xkb/types/mousekeys",
-                    "usr/share/X11/xkb/types/numpad",
-                    "usr/share/X11/xkb/types/pc",
-                    "usr/share/xkeyboard-config-2/compat/accessx",
-                    "usr/share/xkeyboard-config-2/compat/basic",
-                    "usr/share/xkeyboard-config-2/compat/caps",
-                    "usr/share/xkeyboard-config-2/compat/complete",
-                    "usr/share/xkeyboard-config-2/compat/iso9995",
-                    "usr/share/xkeyboard-config-2/compat/ledcaps",
-                    "usr/share/xkeyboard-config-2/compat/lednum",
-                    "usr/share/xkeyboard-config-2/compat/ledscroll",
-                    "usr/share/xkeyboard-config-2/compat/level5",
-                    "usr/share/xkeyboard-config-2/compat/misc",
-                    "usr/share/xkeyboard-config-2/compat/mousekeys",
-                    "usr/share/xkeyboard-config-2/compat/xfree86",
-                    "usr/share/xkeyboard-config-2/keycodes/aliases",
-                    "usr/share/xkeyboard-config-2/keycodes/evdev",
-                    "usr/share/xkeyboard-config-2/rules/evdev",
-                    "usr/share/xkeyboard-config-2/symbols/inet",
-                    "usr/share/xkeyboard-config-2/symbols/keypad",
-                    "usr/share/xkeyboard-config-2/symbols/pc",
-                    "usr/share/xkeyboard-config-2/symbols/srvr_ctrl",
-                    "usr/share/xkeyboard-config-2/symbols/us",
-                    "usr/share/xkeyboard-config-2/types/basic",
-                    "usr/share/xkeyboard-config-2/types/complete",
-                    "usr/share/xkeyboard-config-2/types/extra",
-                    "usr/share/xkeyboard-config-2/types/iso9995",
-                    "usr/share/xkeyboard-config-2/types/level5",
-                    "usr/share/xkeyboard-config-2/types/mousekeys",
-                    "usr/share/xkeyboard-config-2/types/numpad",
-                    "usr/share/xkeyboard-config-2/types/pc",
-                ],
-            },
-            Deb {
-                pool: "main/z/zlib/zlib1g_1.3.dfsg+really1.3.1-1ubuntu3_amd64.deb",
-                sha256: "c45bbbf9c87457d90b8ba38720c5f01b9388c380d40f303c26f5c4953932da26",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libz.so.1",
-                    "usr/lib/x86_64-linux-gnu/libz.so.1.3.1",
-                ],
-            },
-        ],
-    },
-    LinuxRoot {
-        // X11 through Xwayland (ROADMAP LD step 5, `lx_xterm`): Ubuntu 26.04's
-        // Xwayland 24.1.10, xkbcomp (Xwayland runs it through `/bin/sh -c` to
-        // compile each keymap), dash as /bin/sh, xterm 407 and twm (the
-        // xdesktop session's), with what they opened under `strace -f -y` on
-        // Ubuntu 26.04 that the "gtk3" root lacks: rootless Xwayland with
-        // `-shm` and an xterm, rootful Xwayland with `-decorate`, twm and an
-        // xterm. Mesa's DRI driver (`swrast_dri.so`, with gallium and LLVM:
-        // 185 MB) was moved aside for the trace: Xwayland then runs without
-        // GLX, as gala's has (`-shm`, no glamor).
-        name: "x11",
-        debs: &[
-            Deb {
-                pool: "main/d/dash/dash_0.5.12-12ubuntu3_amd64.deb",
-                sha256: "563091a9b615a5a59951c2cc4478163d099df366a051113e8ce5bb2baab7f0c8",
-                files: &["usr/bin/sh"],
-            },
-            Deb {
-                pool: "main/g/glibc/libc6_2.43-2ubuntu2_amd64.deb",
-                sha256: "c13775dc0c984403f3fcad229d14507a9f387763bd07ace1e5f93897ee6b8434",
-                files: &["usr/lib/x86_64-linux-gnu/libresolv.so.2"],
-            },
-            Deb {
-                pool: "main/e/e2fsprogs/libcom-err2_1.47.2-3ubuntu4_amd64.deb",
-                sha256: "180b6ea0b9c07d4fd2ede79e29ee8eca830cd9384f856507e28dc24d1d3ae514",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libcom_err.so.2",
-                    "usr/lib/x86_64-linux-gnu/libcom_err.so.2.1",
-                ],
-            },
-            Deb {
-                pool: "main/libd/libdecor-0/libdecor-0-0_0.2.5-1_amd64.deb",
-                sha256: "23ea4cd788fe5bf9883fd125dd1ac973db807b9a888dae70abde5bb9d2584de1",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libdecor-0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libdecor-0.so.0.200.5",
-                ],
-            },
-            Deb {
-                pool: "main/libe/libei/libei1_1.5.0-3_amd64.deb",
-                sha256: "d3b0b40cb7cf3686c0aaebf6e6b4e11c8903d295fb9b5ffc9e66d99cf8448f7b",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libei.so.1",
-                    "usr/lib/x86_64-linux-gnu/libei.so.1.5.0",
-                ],
-            },
-            Deb {
-                pool: "main/libf/libfontenc/libfontenc1_1.1.8-1build2_amd64.deb",
-                sha256: "1fab0e125d793da45d91b346c334c496776d69709a7ea78c3b34d5db6db69eab",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libfontenc.so.1",
-                    "usr/lib/x86_64-linux-gnu/libfontenc.so.1.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/m/mesa/libgbm1_26.0.3-1ubuntu1_amd64.deb",
-                sha256: "8cb40b0bf0f2399825e85d03aa35c6069ce567686c14476175d45768cfcad0f3",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgbm.so.1",
-                    "usr/lib/x86_64-linux-gnu/libgbm.so.1.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libg/libgcrypt20/libgcrypt20_1.12.0-2_amd64.deb",
-                sha256: "e063b7f814fe20453a8d8f7954aed902e539b36b3ba7e6c00074829f1ce1a174",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgcrypt.so.20",
-                    "usr/lib/x86_64-linux-gnu/libgcrypt.so.20.7.0",
-                ],
-            },
-            Deb {
-                pool: "main/libg/libgpg-error/libgpg-error0_1.58-2_amd64.deb",
-                sha256: "02d02854c5f9cc2cc47b8c4bb6a468c16df1bc2c4627cf83bd1dab0bff6d0263",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgpg-error.so.0",
-                    "usr/lib/x86_64-linux-gnu/libgpg-error.so.0.41.1",
-                ],
-            },
-            Deb {
-                pool: "main/k/krb5/libgssapi-krb5-2_1.22.1-2ubuntu4_amd64.deb",
-                sha256: "e9329ba8c8c92b6cb10e3adf8bb75ed6289ada8e4f395550b3f1dc84f251f7ac",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgssapi_krb5.so.2",
-                    "usr/lib/x86_64-linux-gnu/libgssapi_krb5.so.2.2",
-                ],
-            },
-            Deb {
-                pool: "main/libi/libice/libice6_1.1.1-1build1_amd64.deb",
-                sha256: "d755a3f99a4895165703aad60ff15cf931e04da41b35facb15393d7d4b2c0242",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libICE.so.6",
-                    "usr/lib/x86_64-linux-gnu/libICE.so.6.3.0",
-                ],
-            },
-            Deb {
-                pool: "main/k/krb5/libk5crypto3_1.22.1-2ubuntu4_amd64.deb",
-                sha256: "f8a985e1bc63f943db0ca9ada3309edfda4042a3023e36d80c6cf3e9591c557b",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libk5crypto.so.3",
-                    "usr/lib/x86_64-linux-gnu/libk5crypto.so.3.1",
-                ],
-            },
-            Deb {
-                pool: "main/k/keyutils/libkeyutils1_1.6.3-6ubuntu3_amd64.deb",
-                sha256: "ea7d3cc642ffe2459c35a85c894f80e92499b9eba13bdcb225e0aa751c0970be",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libkeyutils.so.1",
-                    "usr/lib/x86_64-linux-gnu/libkeyutils.so.1.10",
-                ],
-            },
-            Deb {
-                pool: "main/k/krb5/libkrb5-3_1.22.1-2ubuntu4_amd64.deb",
-                sha256: "bcba1775a914698ba5270f0febb1c47a3fceede86b17c574550d84e0b581dc0f",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libkrb5.so.3",
-                    "usr/lib/x86_64-linux-gnu/libkrb5.so.3.3",
-                ],
-            },
-            Deb {
-                pool: "main/k/krb5/libkrb5support0_1.22.1-2ubuntu4_amd64.deb",
-                sha256: "f9cfb4ba27d0745cbfc7c064cc68f15ea3d6b144a4fd1da9c5f83fe30008aef7",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libkrb5support.so.0",
-                    "usr/lib/x86_64-linux-gnu/libkrb5support.so.0.1",
-                ],
-            },
-            Deb {
-                pool: "main/libe/libei/liboeffis1_1.5.0-3_amd64.deb",
-                sha256: "8c64c961da0fb331554f02c416865d7ae6d1c9499959dc4b799b693183780e34",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/liboeffis.so.1",
-                    "usr/lib/x86_64-linux-gnu/liboeffis.so.1.5.0",
-                ],
-            },
-            Deb {
-                pool: "main/libs/libsm/libsm6_1.2.6-1build1_amd64.deb",
-                sha256: "8f0d18029ed6918c8a422c8108d5efe6bc3a0e264dc65844b47132aad426536c",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libSM.so.6",
-                    "usr/lib/x86_64-linux-gnu/libSM.so.6.0.1",
-                ],
-            },
-            Deb {
-                pool: "main/libt/libtirpc/libtirpc3t64_1.3.7-0.1_amd64.deb",
-                sha256: "a6c68bbbcbaf2941aee004e581289958c690d17b867be510940a82df2a5572c1",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libtirpc.so.3",
-                    "usr/lib/x86_64-linux-gnu/libtirpc.so.3.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libu/libutempter/libutempter0_1.2.1-4build1_amd64.deb",
-                sha256: "8f0f912d0108286b99a953bd0f6febb41187bdf8608fa11ac3af026a6d8b6771",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libutempter.so.0",
-                    "usr/lib/x86_64-linux-gnu/libutempter.so.1.2.1",
-                    "usr/lib/x86_64-linux-gnu/utempter/utempter",
-                ],
-            },
-            Deb {
-                pool: "main/u/util-linux/libuuid1_2.41.3-3ubuntu2_amd64.deb",
-                sha256: "ea9d94da2fb6564391145f3a9630c140c8dd771a38ae753983e8dc55cc22e102",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libuuid.so.1",
-                    "usr/lib/x86_64-linux-gnu/libuuid.so.1.3.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libx11/libx11-data_1.8.13-1_all.deb",
-                sha256: "8188c233d59dc419205c314ef8f230fc83ca7a3e7e9b9671f18b469fd3e428ae",
-                files: &[
-                    "usr/share/X11/locale/C/XLC_LOCALE",
-                    "usr/share/X11/locale/compose.dir",
-                    "usr/share/X11/locale/iso8859-1/Compose",
-                    "usr/share/X11/locale/locale.alias",
-                    "usr/share/X11/locale/locale.dir",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxaw/libxaw7_1.0.16-1build1_amd64.deb",
-                sha256: "8771b09a2ed641887411b9c5e10621440972340710fa4a8e015f062e5a7f5930",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libXaw.so.7",
-                    "usr/lib/x86_64-linux-gnu/libXaw7.so.7.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxcvt/libxcvt0_0.1.3-1build1_amd64.deb",
-                sha256: "3660c17f9a96c3fe1edd81b2795a17d273b3da39444f2d39f715ebd85cabe6ff",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libxcvt.so.0",
-                    "usr/lib/x86_64-linux-gnu/libxcvt.so.0.1.3",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxfont/libxfont2_2.0.6-2_amd64.deb",
-                sha256: "d47fa48e08c31a57443a062c9f8623ffe9837700ab292b7e94151bedc022af1f",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libXfont2.so.2",
-                    "usr/lib/x86_64-linux-gnu/libXfont2.so.2.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/x/xft/libxft2_2.3.6-1build2_amd64.deb",
-                sha256: "a6ad7fd2294e8e04d553919b5beed0269ebc6f73d41261ed1059c7fde83227f0",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libXft.so.2",
-                    "usr/lib/x86_64-linux-gnu/libXft.so.2.3.6",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxkbfile/libxkbfile1_1.1.0-1build5_amd64.deb",
-                sha256: "40bf42bc549b5d1f848e2ce8c1bafc9777e0fd4b943bbff922dd340f7ab3f5d7",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libxkbfile.so.1",
-                    "usr/lib/x86_64-linux-gnu/libxkbfile.so.1.0.2",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxmu/libxmu6_1.1.3-4_amd64.deb",
-                sha256: "15e9c3a2bd4132a2873b339b4af578dd19462f1eee705b025f656ea548aba19f",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libXmu.so.6",
-                    "usr/lib/x86_64-linux-gnu/libXmu.so.6.2.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxpm/libxpm4_3.5.17-1build3_amd64.deb",
-                sha256: "6016d743494fca51d029b07d3eabac0c774dd2ba1ec3ea9f4288c47c89474ac6",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libXpm.so.4",
-                    "usr/lib/x86_64-linux-gnu/libXpm.so.4.11.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxt/libxt6t64_1.2.1-1.3build1_amd64.deb",
-                sha256: "b4255d5aea7986fa06ae3a3599f9e5c38a58ded1c3b79cfaf3c2959ad160eeff",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libXt.so.6",
-                    "usr/lib/x86_64-linux-gnu/libXt.so.6.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/n/ncurses/ncurses-base_6.6+20251231-1_all.deb",
-                sha256: "c36efa1e8456f40595f910047d2ebae8f51dcb918ca91c2da94ff733a00630a7",
-                files: &["usr/share/terminfo/x/xterm"],
-            },
-            Deb {
-                pool: "main/r/rust-coreutils/rust-coreutils_0.8.0-0ubuntu3_amd64.deb",
-                sha256: "c5c87994f543e3a771803e8cffce87a7e4e133dda59318bd874f58aaf40ac91f",
-                files: &[
-                    "usr/bin/sleep=usr/lib/cargo/bin/coreutils/sleep",
-                    "usr/share/coreutils/locales/uucore/en-US.ftl",
-                ],
-            },
-            Deb {
-                pool: "universe/t/twm/twm_1.0.10-1build3_amd64.deb",
-                sha256: "9adcabbcdb21ed3df715fd83ef8d752b64e3b00a85276c70fd0c2464c03ae8bd",
-                files: &["usr/bin/twm"],
-            },
-            Deb {
-                pool: "main/x/x11-xkb-utils/x11-xkb-utils_7.7+9build1_amd64.deb",
-                sha256: "f17d61317a9f0db99db7a2c7b81d462a35008c85089fb573d2175ed504f6157b",
-                files: &["usr/bin/xkbcomp"],
-            },
-            Deb {
-                pool: "main/x/xkeyboard-config/xkb-data_2.46-2_all.deb",
-                sha256: "a24f82b33020836444593a7ffbed959458852e28cfe16de2ff95bcbdcfbdb2d3",
-                files: &[
-                    "usr/share/X11/xkb/geometry/pc",
-                    "usr/share/xkeyboard-config-2/geometry/pc",
-                ],
-            },
-            Deb {
-                pool: "universe/x/xterm/xterm_407-1ubuntu1_amd64.deb",
-                sha256: "152cef8061050bb3428e3078208bc94187b57a6885a851094c26ad77e9db9169",
-                // Its desktop entry: the start menu lists it as Ubuntu's
-                // application (linux_menu; xterm itself never opens it).
-                files: &[
-                    "etc/X11/app-defaults/XTerm",
-                    "usr/bin/xterm",
-                    "usr/share/applications/debian-xterm.desktop",
-                ],
-            },
-            Deb {
-                pool: "main/x/xwayland/xwayland_24.1.10-1_amd64.deb",
-                sha256: "f620802e59cb10a4d66e0ed2abf16ad425be1ab2b7a3deef1c2b367647c2c7a5",
-                files: &["usr/bin/Xwayland"],
-            },
-        ],
-    },
-    LinuxRoot {
-        // GIMP 3.2.2 (ROADMAP LD step 9) as Ubuntu 26.04 builds it: a GTK 3
-        // program, with GEGL 0.4.70 and babl 0.1.124 (their operation and
-        // extension modules, each in its x86_64 variants: they pick one by
-        // the CPU's features), gimp-data's scripts, brushes, patterns and
-        // gradients (Script-Fu's scripts name some as defaults) and system
-        // gimprc, and the libraries of theirs the "gtk3" and "x11" roots
-        // lack. Of its plug-ins only script-fu and file-png, and not the
-        // goat-exercises extension (demo plug-ins, one in Python): a start
-        // queries every plug-in it finds, each a process, and
-        // `lx_gimp_batch` uses these two. The list is what
-        // `gimp-console-3.2` and those two opened on Ubuntu 26.04 under
-        // `strace -f -y` as uid 1000, with what its window opened over
-        // Wayland (WORKFLOW "GIMP"), less the busybox applets' coreutils and
-        // GEGL's probe of graphviz's `dot`; GTK's GSettings schemas
-        // (compiled at assembly) and GIMP's whole icon theme (Default: its
-        // menus and docks use icons a short session does not open, and GTK
-        // aborts on a missing one).
-        name: "gimp",
-        debs: &[
-            Deb {
-                pool: "main/a/adwaita-icon-theme/adwaita-icon-theme_50.0-1_all.deb",
-                sha256: "db9f11a94f993de589e7d8879664cb371eb8aefc8a2bce100d923951e4ef30c8",
-                files: &[
-                    "usr/share/icons/Adwaita/16x16/devices/",
-                    "usr/share/icons/Adwaita/16x16/mimetypes/application-x-generic.png",
-                    "usr/share/icons/Adwaita/symbolic/actions/edit-find-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/actions/media-eject-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/categories/system-help-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/devices/drive-harddisk-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/places/user-desktop-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/places/user-home-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/places/user-trash-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/ui/pan-down-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/ui/pan-end-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/ui/pan-start-symbolic.svg",
-                ],
-            },
-            Deb {
-                pool: "main/f/fonts-urw-base35/fonts-urw-base35_20200910-8build1_all.deb",
-                sha256: "be59254289c670d5c6580ce381995292aa05c9dd4bc5fa65b9dbaa527b55adda",
-                files: &[
-                    "etc/fonts/conf.d/61-urw-bookman.conf",
-                    "etc/fonts/conf.d/61-urw-c059.conf",
-                    "etc/fonts/conf.d/61-urw-d050000l.conf",
-                    "etc/fonts/conf.d/61-urw-fallback-backwards.conf",
-                    "etc/fonts/conf.d/61-urw-fallback-generics.conf",
-                    "etc/fonts/conf.d/61-urw-gothic.conf",
-                    "etc/fonts/conf.d/61-urw-nimbus-mono-ps.conf",
-                    "etc/fonts/conf.d/61-urw-nimbus-roman.conf",
-                    "etc/fonts/conf.d/61-urw-nimbus-sans.conf",
-                    "etc/fonts/conf.d/61-urw-p052.conf",
-                    "etc/fonts/conf.d/61-urw-standard-symbols-ps.conf",
-                    "etc/fonts/conf.d/61-urw-z003.conf",
-                    "usr/share/fontconfig/conf.avail/urw-bookman.conf",
-                    "usr/share/fontconfig/conf.avail/urw-c059.conf",
-                    "usr/share/fontconfig/conf.avail/urw-d050000l.conf",
-                    "usr/share/fontconfig/conf.avail/urw-fallback-backwards.conf",
-                    "usr/share/fontconfig/conf.avail/urw-fallback-generics.conf",
-                    "usr/share/fontconfig/conf.avail/urw-gothic.conf",
-                    "usr/share/fontconfig/conf.avail/urw-nimbus-mono-ps.conf",
-                    "usr/share/fontconfig/conf.avail/urw-nimbus-roman.conf",
-                    "usr/share/fontconfig/conf.avail/urw-nimbus-sans.conf",
-                    "usr/share/fontconfig/conf.avail/urw-p052.conf",
-                    "usr/share/fontconfig/conf.avail/urw-standard-symbols-ps.conf",
-                    "usr/share/fontconfig/conf.avail/urw-z003.conf",
-                    "usr/share/fonts/X11/",
-                    "usr/share/fonts/X11/Type1/",
-                    "usr/share/fonts/opentype/urw-base35/NimbusMonoPS-Regular.otf",
-                    "usr/share/fonts/opentype/urw-base35/NimbusSans-Bold.otf",
-                    "usr/share/fonts/opentype/urw-base35/NimbusSans-Italic.otf",
-                    "usr/share/fonts/opentype/urw-base35/NimbusSans-Regular.otf",
-                    "usr/share/fonts/type1/",
-                    "usr/share/fonts/type1/urw-base35/",
-                ],
-            },
-            Deb {
-                pool: "universe/g/gimp/gimp_3.2.2-1_amd64.deb",
-                sha256: "b7e75b9cb6554048adae11ea658b7fd07ed04dc3913460ff108e8bc6b2742519",
-                files: &[
-                    "usr/bin/gimp-3.2",
-                    "usr/bin/gimp-console-3.2",
-                    "usr/lib/x86_64-linux-gnu/gimp/3.0/environ/default.env",
-                    "usr/lib/x86_64-linux-gnu/gimp/3.0/extensions/",
-                    "usr/lib/x86_64-linux-gnu/gimp/3.0/interpreters/default.interp",
-                    "usr/lib/x86_64-linux-gnu/gimp/3.0/modules/libcolor-selector-cmyk.so",
-                    "usr/lib/x86_64-linux-gnu/gimp/3.0/modules/libcolor-selector-water.so",
-                    "usr/lib/x86_64-linux-gnu/gimp/3.0/modules/libcolor-selector-wheel.so",
-                    "usr/lib/x86_64-linux-gnu/gimp/3.0/modules/libcontroller-linux-input.so",
-                    "usr/lib/x86_64-linux-gnu/gimp/3.0/modules/libcontroller-midi.so",
-                    "usr/lib/x86_64-linux-gnu/gimp/3.0/modules/libdisplay-filter-aces-rrt.so",
-                    "usr/lib/x86_64-linux-gnu/gimp/3.0/modules/libdisplay-filter-clip-warning.so",
-                    "usr/lib/x86_64-linux-gnu/gimp/3.0/modules/libdisplay-filter-color-blind.so",
-                    "usr/lib/x86_64-linux-gnu/gimp/3.0/modules/libdisplay-filter-gamma.so",
-                    "usr/lib/x86_64-linux-gnu/gimp/3.0/modules/libdisplay-filter-high-contrast.so",
-                    "usr/lib/x86_64-linux-gnu/gimp/3.0/plug-ins/file-png/file-png",
-                    "usr/lib/x86_64-linux-gnu/gimp/3.0/plug-ins/file-pnm/file-pnm",
-                    "usr/lib/x86_64-linux-gnu/gimp/3.0/plug-ins/script-fu/script-fu",
-                ],
-            },
-            Deb {
-                pool: "universe/g/gimp/gimp-data_3.2.2-1_all.deb",
-                sha256: "f771973a2427be5e2cfaf033e48a5373880046e55707f0f62ab01329ee189372",
-                files: &[
-                    "etc/gimp/3.0/controllerrc",
-                    "etc/gimp/3.0/gimp.css",
-                    "etc/gimp/3.0/gimprc",
-                    "etc/gimp/3.0/sessionrc",
-                    "etc/gimp/3.0/templaterc",
-                    "etc/gimp/3.0/toolrc",
-                    "etc/gimp/3.0/unitrc",
-                    "usr/share/gimp/3.0/brushes/Basic/1-pixel.vbr",
-                    "usr/share/gimp/3.0/brushes/Basic/Block-01.vbr",
-                    "usr/share/gimp/3.0/brushes/Basic/Block-02.vbr",
-                    "usr/share/gimp/3.0/brushes/Basic/Block-03.vbr",
-                    "usr/share/gimp/3.0/brushes/Basic/Hardness-025.vbr",
-                    "usr/share/gimp/3.0/brushes/Basic/Hardness-050.vbr",
-                    "usr/share/gimp/3.0/brushes/Basic/Hardness-075.vbr",
-                    "usr/share/gimp/3.0/brushes/Basic/Hardness-100.vbr",
-                    "usr/share/gimp/3.0/brushes/Basic/Star.vbr",
-                    "usr/share/gimp/3.0/brushes/Basic/pixel.gbr",
-                    "usr/share/gimp/3.0/brushes/Fun/GEGL-goat.gih",
-                    "usr/share/gimp/3.0/brushes/Fun/Wilber.gih",
-                    "usr/share/gimp/3.0/brushes/Fun/pepper.gbr",
-                    "usr/share/gimp/3.0/brushes/Legacy/confetti.gbr",
-                    "usr/share/gimp/3.0/brushes/Legacy/confetti.gih",
-                    "usr/share/gimp/3.0/brushes/Legacy/vine.gih",
-                    "usr/share/gimp/3.0/brushes/Media/Acrylic-01.gih",
-                    "usr/share/gimp/3.0/brushes/Media/Acrylic-02.gih",
-                    "usr/share/gimp/3.0/brushes/Media/Acrylic-03.gih",
-                    "usr/share/gimp/3.0/brushes/Media/Acrylic-04.gih",
-                    "usr/share/gimp/3.0/brushes/Media/Acrylic-05.gih",
-                    "usr/share/gimp/3.0/brushes/Media/Bristles-01.gbr",
-                    "usr/share/gimp/3.0/brushes/Media/Bristles-02.gbr",
-                    "usr/share/gimp/3.0/brushes/Media/Bristles-03.gbr",
-                    "usr/share/gimp/3.0/brushes/Media/Oils-01.gbr",
-                    "usr/share/gimp/3.0/brushes/Media/Oils-02.gbr",
-                    "usr/share/gimp/3.0/brushes/Media/Oils-03.gbr",
-                    "usr/share/gimp/3.0/brushes/Sketch/Chalk-01.gih",
-                    "usr/share/gimp/3.0/brushes/Sketch/Chalk-02.gih",
-                    "usr/share/gimp/3.0/brushes/Sketch/Chalk-03.gih",
-                    "usr/share/gimp/3.0/brushes/Sketch/Charcoal-01.gbr",
-                    "usr/share/gimp/3.0/brushes/Sketch/Charcoal-02.gbr",
-                    "usr/share/gimp/3.0/brushes/Sketch/Charcoal-03.gih",
-                    "usr/share/gimp/3.0/brushes/Sketch/Pencil-01.gih",
-                    "usr/share/gimp/3.0/brushes/Sketch/Pencil-02.gih",
-                    "usr/share/gimp/3.0/brushes/Sketch/Pencil-03.gih",
-                    "usr/share/gimp/3.0/brushes/Sketch/Pencil-Scratch.gbr",
-                    "usr/share/gimp/3.0/brushes/Splatters/Grunge-01.gih",
-                    "usr/share/gimp/3.0/brushes/Splatters/Sparks-Hose.gih",
-                    "usr/share/gimp/3.0/brushes/Splatters/Splats-01.gih",
-                    "usr/share/gimp/3.0/brushes/Splatters/Splats-02.gih",
-                    "usr/share/gimp/3.0/brushes/Splatters/Sponge-01.gbr",
-                    "usr/share/gimp/3.0/brushes/Splatters/Sponge-02.gbr",
-                    "usr/share/gimp/3.0/brushes/Texture/Cell-01.gbr",
-                    "usr/share/gimp/3.0/brushes/Texture/Cell-02.gbr",
-                    "usr/share/gimp/3.0/brushes/Texture/Grass.gih",
-                    "usr/share/gimp/3.0/brushes/Texture/Hatch-Pen-01.gbr",
-                    "usr/share/gimp/3.0/brushes/Texture/Smoke.gbr",
-                    "usr/share/gimp/3.0/brushes/Texture/Stone-Work-01.gih",
-                    "usr/share/gimp/3.0/brushes/Texture/Texture-01.gbr",
-                    "usr/share/gimp/3.0/brushes/Texture/Texture-02.gbr",
-                    "usr/share/gimp/3.0/brushes/Texture/Texture-Hose-01.gih",
-                    "usr/share/gimp/3.0/brushes/Texture/Texture-Hose-02.gih",
-                    "usr/share/gimp/3.0/brushes/Texture/Texture-Hose-03.gih",
-                    "usr/share/gimp/3.0/brushes/Texture/Vegetation-01.gbr",
-                    "usr/share/gimp/3.0/brushes/Texture/Vegetation-02.gih",
-                    "usr/share/gimp/3.0/dynamics/Basic-Dynamics.gdyn",
-                    "usr/share/gimp/3.0/dynamics/Basic/Basic-Simple.gdyn",
-                    "usr/share/gimp/3.0/dynamics/Basic/Dynamics-Random.gdyn",
-                    "usr/share/gimp/3.0/dynamics/Basic/Negative-Size-Pressure.gdyn",
-                    "usr/share/gimp/3.0/dynamics/Basic/Pen-Generic.gdyn",
-                    "usr/share/gimp/3.0/dynamics/Basic/Pencil-Generic.gdyn",
-                    "usr/share/gimp/3.0/dynamics/Basic/Pencil-Shader.gdyn",
-                    "usr/share/gimp/3.0/dynamics/Basic/Pressure-Opacity.gdyn",
-                    "usr/share/gimp/3.0/dynamics/Basic/Pressure-Size.gdyn",
-                    "usr/share/gimp/3.0/dynamics/Color-From-Gradient.gdyn",
-                    "usr/share/gimp/3.0/dynamics/FX/Confetti.gdyn",
-                    "usr/share/gimp/3.0/dynamics/FX/Perspective.gdyn",
-                    "usr/share/gimp/3.0/dynamics/FX/Speed_Size_Opacity.gdyn",
-                    "usr/share/gimp/3.0/dynamics/Fade-Tapering.gdyn",
-                    "usr/share/gimp/3.0/dynamics/Random-Color.gdyn",
-                    "usr/share/gimp/3.0/dynamics/Tilt-Angle.gdyn",
-                    "usr/share/gimp/3.0/dynamics/Track-Direction.gdyn",
-                    "usr/share/gimp/3.0/dynamics/Velocity-Tapering.gdyn",
-                    "usr/share/gimp/3.0/gradients/Abstract_1.ggr",
-                    "usr/share/gimp/3.0/gradients/Abstract_2.ggr",
-                    "usr/share/gimp/3.0/gradients/Abstract_3.ggr",
-                    "usr/share/gimp/3.0/gradients/Aneurism.ggr",
-                    "usr/share/gimp/3.0/gradients/Blinds.ggr",
-                    "usr/share/gimp/3.0/gradients/Blue_Green.ggr",
-                    "usr/share/gimp/3.0/gradients/Browns.ggr",
-                    "usr/share/gimp/3.0/gradients/Brushed_Aluminium.ggr",
-                    "usr/share/gimp/3.0/gradients/Burning_Paper.ggr",
-                    "usr/share/gimp/3.0/gradients/Burning_Transparency.ggr",
-                    "usr/share/gimp/3.0/gradients/CD.ggr",
-                    "usr/share/gimp/3.0/gradients/CD_Half.ggr",
-                    "usr/share/gimp/3.0/gradients/Caribbean_Blues.ggr",
-                    "usr/share/gimp/3.0/gradients/Coffee.ggr",
-                    "usr/share/gimp/3.0/gradients/Cold_Steel.ggr",
-                    "usr/share/gimp/3.0/gradients/Cold_Steel_2.ggr",
-                    "usr/share/gimp/3.0/gradients/Crown_molding.ggr",
-                    "usr/share/gimp/3.0/gradients/Dark_1.ggr",
-                    "usr/share/gimp/3.0/gradients/Deep_Sea.ggr",
-                    "usr/share/gimp/3.0/gradients/Default.ggr",
-                    "usr/share/gimp/3.0/gradients/Flare_Glow_Angular_1.ggr",
-                    "usr/share/gimp/3.0/gradients/Flare_Glow_Radial_1.ggr",
-                    "usr/share/gimp/3.0/gradients/Flare_Glow_Radial_2.ggr",
-                    "usr/share/gimp/3.0/gradients/Flare_Glow_Radial_3.ggr",
-                    "usr/share/gimp/3.0/gradients/Flare_Glow_Radial_4.ggr",
-                    "usr/share/gimp/3.0/gradients/Flare_Radial_101.ggr",
-                    "usr/share/gimp/3.0/gradients/Flare_Radial_102.ggr",
-                    "usr/share/gimp/3.0/gradients/Flare_Radial_103.ggr",
-                    "usr/share/gimp/3.0/gradients/Flare_Rays_Radial_1.ggr",
-                    "usr/share/gimp/3.0/gradients/Flare_Rays_Radial_2.ggr",
-                    "usr/share/gimp/3.0/gradients/Flare_Rays_Size_1.ggr",
-                    "usr/share/gimp/3.0/gradients/Flare_Sizefac_101.ggr",
-                    "usr/share/gimp/3.0/gradients/Four_bars.ggr",
-                    "usr/share/gimp/3.0/gradients/Full_saturation_spectrum_CCW.ggr",
-                    "usr/share/gimp/3.0/gradients/Full_saturation_spectrum_CW.ggr",
-                    "usr/share/gimp/3.0/gradients/Golden.ggr",
-                    "usr/share/gimp/3.0/gradients/Greens.ggr",
-                    "usr/share/gimp/3.0/gradients/Horizon_1.ggr",
-                    "usr/share/gimp/3.0/gradients/Horizon_2.ggr",
-                    "usr/share/gimp/3.0/gradients/Incandescent.ggr",
-                    "usr/share/gimp/3.0/gradients/Land_1.ggr",
-                    "usr/share/gimp/3.0/gradients/Land_and_Sea.ggr",
-                    "usr/share/gimp/3.0/gradients/Metallic_Something.ggr",
-                    "usr/share/gimp/3.0/gradients/Nauseating_Headache.ggr",
-                    "usr/share/gimp/3.0/gradients/Neon_Cyan.ggr",
-                    "usr/share/gimp/3.0/gradients/Neon_Green.ggr",
-                    "usr/share/gimp/3.0/gradients/Neon_Yellow.ggr",
-                    "usr/share/gimp/3.0/gradients/Pastel_Rainbow.ggr",
-                    "usr/share/gimp/3.0/gradients/Pastels.ggr",
-                    "usr/share/gimp/3.0/gradients/Purples.ggr",
-                    "usr/share/gimp/3.0/gradients/Radial_Eyeball_Blue.ggr",
-                    "usr/share/gimp/3.0/gradients/Radial_Eyeball_Brown.ggr",
-                    "usr/share/gimp/3.0/gradients/Radial_Eyeball_Green.ggr",
-                    "usr/share/gimp/3.0/gradients/Radial_Glow_1.ggr",
-                    "usr/share/gimp/3.0/gradients/Radial_Rainbow_Hoop.ggr",
-                    "usr/share/gimp/3.0/gradients/Rounded_edge.ggr",
-                    "usr/share/gimp/3.0/gradients/Shadows_1.ggr",
-                    "usr/share/gimp/3.0/gradients/Shadows_2.ggr",
-                    "usr/share/gimp/3.0/gradients/Shadows_3.ggr",
-                    "usr/share/gimp/3.0/gradients/Skyline.ggr",
-                    "usr/share/gimp/3.0/gradients/Skyline_polluted.ggr",
-                    "usr/share/gimp/3.0/gradients/Square_Wood_Frame.ggr",
-                    "usr/share/gimp/3.0/gradients/Sunrise.ggr",
-                    "usr/share/gimp/3.0/gradients/Three_bars_sin.ggr",
-                    "usr/share/gimp/3.0/gradients/Tropical_Colors.ggr",
-                    "usr/share/gimp/3.0/gradients/Tube_Red.ggr",
-                    "usr/share/gimp/3.0/gradients/Wood_1.ggr",
-                    "usr/share/gimp/3.0/gradients/Wood_2.ggr",
-                    "usr/share/gimp/3.0/gradients/Yellow_Contrast.ggr",
-                    "usr/share/gimp/3.0/gradients/Yellow_Orange.ggr",
-                    "usr/share/gimp/3.0/gradients/gimp-obsolete-files/French_flag.ggr",
-                    "usr/share/gimp/3.0/gradients/gimp-obsolete-files/French_flag_smooth.ggr",
-                    "usr/share/gimp/3.0/gradients/gimp-obsolete-files/German_flag.ggr",
-                    "usr/share/gimp/3.0/gradients/gimp-obsolete-files/German_flag_smooth.ggr",
-                    "usr/share/gimp/3.0/gradients/gimp-obsolete-files/Mexican_flag.ggr",
-                    "usr/share/gimp/3.0/gradients/gimp-obsolete-files/Mexican_flag_smooth.ggr",
-                    "usr/share/gimp/3.0/gradients/gimp-obsolete-files/Romanian_flag.ggr",
-                    "usr/share/gimp/3.0/gradients/gimp-obsolete-files/Romanian_flag_smooth.ggr",
-                    "usr/share/gimp/3.0/icons/Default/64x64/apps/gimp-frame.png",
-                    "usr/share/gimp/3.0/icons/Default/64x64/apps/gimp-texture.png",
-                    "usr/share/gimp/3.0/icons/Default/index.theme",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/dialog-error-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/dialog-error.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/dialog-information-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/dialog-information.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/dialog-question-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/dialog-question.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/dialog-warning-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/dialog-warning.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/document-new-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/document-new.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/document-open-recent-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/document-open-recent.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/document-open-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/document-open.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/document-print-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/document-print.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/document-revert-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/document-revert.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/document-save-as-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/document-save-as.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/document-save-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/document-save.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/edit-clear-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/edit-clear.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/edit-copy-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/edit-copy.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/edit-cut-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/edit-cut.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/edit-delete-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/edit-delete.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/edit-paste-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/edit-paste.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/edit-redo-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/edit-redo.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/edit-undo-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/edit-undo.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/folder-new-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/folder-new.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/folder-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/folder.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/format-indent-more-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/format-indent-more.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/format-justify-center-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/format-justify-center.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/format-justify-fill-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/format-justify-fill.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/format-justify-left-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/format-justify-left.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/format-justify-right-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/format-justify-right.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/format-text-direction-ltr-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/format-text-direction-ltr.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/format-text-direction-rtl-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/format-text-direction-rtl.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-anchor-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-anchor.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-attach-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-attach.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-business-card-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-business-card.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-cap-butt-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-cap-butt.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-cap-round-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-cap-round.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-cap-square-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-cap-square.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-center-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-center.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-channel-alpha-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-channel-alpha.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-channel-blue-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-channel-blue.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-channel-gray-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-channel-gray.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-channel-green-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-channel-green.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-channel-indexed-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-channel-indexed.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-channel-red-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-channel-red.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-channel-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-channel.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-channels-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-channels.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-char-picker-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-char-picker.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-clipboard-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-clipboard.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-close-all-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-close-all.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-close-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-close.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-color-cmyk-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-color-cmyk.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-color-pick-from-screen-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-color-pick-from-screen.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-color-picker-black-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-color-picker-black.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-color-picker-gray-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-color-picker-gray.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-color-picker-white-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-color-picker-white.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-color-space-linear-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-color-space-linear.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-color-space-non-linear-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-color-space-non-linear.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-color-space-perceptual-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-color-space-perceptual.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-color-triangle-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-color-triangle.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-color-water-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-color-water.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-colormap-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-colormap.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-controller-keyboard-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-controller-keyboard.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-controller-linux-input-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-controller-linux-input.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-controller-midi-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-controller-midi.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-controller-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-controller-wheel-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-controller-wheel.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-controller.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-convert-grayscale-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-convert-grayscale.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-convert-indexed-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-convert-indexed.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-convert-rgb-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-convert-rgb.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-cursor-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-cursor.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-curve-free-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-curve-free.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-curve-point-corner-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-curve-point-corner.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-curve-point-smooth-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-curve-point-smooth.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-curve-smooth-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-curve-smooth.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-dashboard-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-dashboard.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-default-colors-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-default-colors.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-detach-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-detach.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-device-status-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-device-status.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-display-filter-clip-warning-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-display-filter-clip-warning.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-display-filter-colorblind-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-display-filter-colorblind.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-display-filter-contrast-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-display-filter-contrast.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-display-filter-gamma-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-display-filter-gamma.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-display-filter-lcms-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-display-filter-lcms.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-display-filter-proof-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-display-filter-proof.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-display-filter-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-display-filter.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-display-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-display.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-duplicate-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-duplicate.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-dynamics-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-dynamics.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-effects-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-effects.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-even-horizontal-gap-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-even-horizontal-gap.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-even-vertical-gap-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-even-vertical-gap.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-file-manager-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-file-manager.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-floating-selection-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-floating-selection.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gegl-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gegl.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-bilinear-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-bilinear.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-conical-asymmetric-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-conical-asymmetric.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-conical-symmetric-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-conical-symmetric.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-linear-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-linear.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-radial-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-radial.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-shapeburst-angular-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-shapeburst-angular.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-shapeburst-dimpled-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-shapeburst-dimpled.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-shapeburst-spherical-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-shapeburst-spherical.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-spiral-anticlockwise-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-spiral-anticlockwise.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-spiral-clockwise-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-spiral-clockwise.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-square-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gradient-square.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gravity-east-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gravity-east.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gravity-north-east-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gravity-north-east.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gravity-north-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gravity-north-west-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gravity-north-west.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gravity-north.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gravity-south-east-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gravity-south-east.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gravity-south-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gravity-south-west-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gravity-south-west.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gravity-south.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gravity-west-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-gravity-west.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-grid-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-grid.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-group-layer-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-group-layer.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-hcenter-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-hcenter.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-hchain-broken-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-hchain-broken.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-hchain-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-hchain.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-hfill-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-hfill.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-histogram-linear-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-histogram-linear.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-histogram-logarithmic-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-histogram-logarithmic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-histogram-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-histogram.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-image-open-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-image-open.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-image-reload-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-image-reload.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-image-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-image.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-images-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-images.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-input-device-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-input-device.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-invert-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-invert.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-join-bevel-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-join-bevel.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-join-miter-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-join-miter.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-join-round-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-join-round.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-landscape-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-landscape.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-layer-mask-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-layer-mask.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-layer-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-layer-to-imagesize-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-layer-to-imagesize.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-layer.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-layers-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-layers.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-letter-spacing-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-letter-spacing.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-line-spacing-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-line-spacing.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-linked-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-linked.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-list-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-list.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-lock-alpha-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-lock-alpha.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-lock-content-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-lock-content.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-lock-multi-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-lock-multi.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-lock-path-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-lock-path.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-lock-position-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-lock-position.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-lock-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-lock-visibility-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-lock-visibility.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-lock.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-marker-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-marker.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-menu-left-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-menu-left.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-menu-right-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-menu-right.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-merge-down-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-merge-down.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-move-to-screen-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-move-to-screen.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-navigation-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-navigation.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-paste-as-new-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-paste-as-new.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-paste-into-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-paste-into.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-path-stroke-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-path-stroke.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-path-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-path.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-paths-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-paths.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-pattern-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-pattern.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-pivot-center-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-pivot-center.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-pivot-east-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-pivot-east.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-pivot-north-east-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-pivot-north-east.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-pivot-north-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-pivot-north-west-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-pivot-north-west.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-pivot-north.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-pivot-south-east-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-pivot-south-east.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-pivot-south-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-pivot-south-west-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-pivot-south-west.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-pivot-south.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-pivot-west-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-pivot-west.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-plugin-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-plugin.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-portrait-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-portrait.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-color-management-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-color-management.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-controllers-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-controllers.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-default-grid-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-default-grid.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-display-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-display.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-brushes-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-brushes.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-dynamics-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-dynamics.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-environ-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-environ.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-fonts-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-fonts.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-gradients-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-gradients.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-icon-themes-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-icon-themes.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-interp-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-interp.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-modules-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-modules.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-mypaint-brushes-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-mypaint-brushes.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-palettes-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-palettes.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-patterns-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-patterns.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-plug-ins-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-plug-ins.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-scripts-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-scripts.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-themes-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-themes.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-tool-presets-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders-tool-presets.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-folders.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-help-system-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-help-system.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-icon-theme-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-icon-theme.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-image-title-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-image-title.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-image-windows-appearance-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-image-windows-appearance.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-image-windows-snapping-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-image-windows-snapping.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-image-windows-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-image-windows.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-import-export-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-import-export.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-input-devices-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-input-devices.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-interface-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-interface.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-new-image-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-new-image.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-playground-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-playground.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-system-resources-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-system-resources.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-theme-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-theme.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-tool-options-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-tool-options.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-toolbox-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-toolbox.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-window-management-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-prefs-window-management.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-quick-mask-off-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-quick-mask-off.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-quick-mask-on-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-quick-mask-on.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-reset-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-reset.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-reshow-filter-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-reshow-filter.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-resize-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-resize.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-rotate-180-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-rotate-180.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-sample-point-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-sample-point.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-scale-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-scale.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-add-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-add.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-all-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-all.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-border-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-border.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-grow-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-grow.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-intersect-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-intersect.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-none-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-none.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-replace-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-replace.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-shrink-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-shrink.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-stroke-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-stroke.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-subtract-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-subtract.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-to-channel-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-to-channel.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-to-path-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection-to-path.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-selection.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-shape-circle-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-shape-circle.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-shape-diamond-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-shape-diamond.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-shape-square-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-shape-square.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-shred-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-shred.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-smartphone-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-smartphone.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-swap-colors-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-swap-colors.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-symmetry-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-symmetry.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-template-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-template.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-text-dir-ttb-ltr-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-text-dir-ttb-ltr-upright-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-text-dir-ttb-ltr-upright.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-text-dir-ttb-ltr.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-text-dir-ttb-rtl-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-text-dir-ttb-rtl-upright-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-text-dir-ttb-rtl-upright.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-text-dir-ttb-rtl.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-text-layer-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-text-layer.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-toggle-off-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-toggle-off.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-toggle-on-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-toggle-on.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-toilet-paper-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-toilet-paper.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-airbrush-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-airbrush.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-align-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-align.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-blur-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-blur.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-brightness-contrast-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-brightness-contrast.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-bucket-fill-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-bucket-fill.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-by-color-select-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-by-color-select.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-cage-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-cage.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-clone-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-clone.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-color-balance-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-color-balance.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-color-picker-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-color-picker.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-color-temperature-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-color-temperature.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-colorize-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-colorize.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-crop-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-crop.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-curves-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-curves.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-desaturate-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-desaturate.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-dodge-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-dodge.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-ellipse-select-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-ellipse-select.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-eraser-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-eraser.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-exposure-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-exposure.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-flip-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-flip.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-foreground-select-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-foreground-select.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-free-select-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-free-select.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-fuzzy-select-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-fuzzy-select.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-gradient-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-gradient.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-handle-transform-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-handle-transform.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-heal-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-heal.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-hue-saturation-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-hue-saturation.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-ink-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-ink.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-iscissors-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-iscissors.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-levels-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-levels.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-measure-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-measure.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-move-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-move.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-mypaint-brush-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-mypaint-brush.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-n-point-deformation-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-n-point-deformation.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-offset-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-offset.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-options-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-options.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-paint-select-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-paint-select.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-paintbrush-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-paintbrush.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-path-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-path.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-pencil-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-pencil.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-perspective-clone-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-perspective-clone.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-perspective-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-perspective.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-posterize-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-posterize.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-preset-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-preset.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-rect-select-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-rect-select.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-rotate-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-rotate.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-scale-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-scale.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-seamless-clone-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-seamless-clone.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-shadows-highlights-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-shadows-highlights.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-shear-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-shear.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-smudge-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-smudge.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-text-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-text.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-threshold-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-threshold.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-transform-3d-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-transform-3d.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-unified-transform-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-unified-transform.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-warp-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-warp.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-zoom-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tool-zoom.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tools-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-tools.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-transform-3d-camera-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-transform-3d-camera.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-transform-3d-move-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-transform-3d-move.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-transform-3d-rotate-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-transform-3d-rotate.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-transparency-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-transparency.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-undo-history-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-undo-history.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-user-manual-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-user-manual.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-vcenter-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-vcenter.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-vchain-broken-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-vchain-broken.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-vchain-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-vchain.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-vfill-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-vfill.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-video-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-video.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-visible-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-visible.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-web-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-web.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-wilber-eek-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-wilber-eek.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-zoom-follow-window-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gimp-zoom-follow-window.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-bottom-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-bottom.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-down-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-down.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-first-rtl.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-first-symbolic-rtl.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-first-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-first.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-home-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-home.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-last-rtl.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-last-symbolic-rtl.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-last-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-last.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-next-rtl.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-next-symbolic-rtl.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-next-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-next.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-previous-rtl.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-previous-symbolic-rtl.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-previous-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-previous.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-top-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-top.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-up-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/go-up.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gtk-cancel-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gtk-cancel.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gtk-edit-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gtk-edit.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gtk-no-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gtk-no.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gtk-ok-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gtk-ok.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gtk-select-color-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gtk-select-color.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gtk-select-font-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gtk-select-font.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gtk-yes-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/gtk-yes.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/help-about-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/help-about.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/image-missing-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/image-missing.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/list-add-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/list-add.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/list-remove-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/list-remove.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/media-optical-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/media-optical.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/media-playback-pause-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/media-playback-pause.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/media-playback-start-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/media-playback-start.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/media-record-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/media-record.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/media-seek-backward-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/media-seek-backward.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/media-skip-backward-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/media-skip-backward.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/media-skip-forward-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/media-skip-forward.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/object-flip-horizontal-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/object-flip-horizontal.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/object-flip-vertical-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/object-flip-vertical.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/object-rotate-left-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/object-rotate-left.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/object-rotate-right-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/object-rotate-right.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/preferences-system-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/preferences-system.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/process-stop-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/process-stop.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/system-run-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/system-run.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/view-fullscreen-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/view-fullscreen.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/view-refresh-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/view-refresh.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/view-shrink-wrap-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/view-shrink-wrap.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/view-zoom-fill-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/view-zoom-fill.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/window-new-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/window-new.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/zoom-fit-best-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/zoom-fit-best.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/zoom-in-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/zoom-in.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/zoom-original-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/zoom-original.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/zoom-out-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/apps/zoom-out.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/logo/unisize/gimp-wilber-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/Default/scalable/logo/unisize/gimp-wilber.svg",
-                    "usr/share/gimp/3.0/icons/Legacy/index.theme",
-                    "usr/share/gimp/3.0/icons/hicolor/index.theme",
-                    "usr/share/gimp/3.0/icons/hicolor/scalable/actions/switch-off-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/hicolor/scalable/actions/switch-on-symbolic.svg",
-                    "usr/share/gimp/3.0/icons/hicolor/scalable/status/",
-                    "usr/share/gimp/3.0/images/gimp-splash.png",
-                    "usr/share/gimp/3.0/menus/image-menu.ui",
-                    "usr/share/gimp/3.0/palettes/Bears.gpl",
-                    "usr/share/gimp/3.0/palettes/Bgold.gpl",
-                    "usr/share/gimp/3.0/palettes/Blues.gpl",
-                    "usr/share/gimp/3.0/palettes/Borders.gpl",
-                    "usr/share/gimp/3.0/palettes/Browns_And_Yellows.gpl",
-                    "usr/share/gimp/3.0/palettes/Caramel.gpl",
-                    "usr/share/gimp/3.0/palettes/Cascade.gpl",
-                    "usr/share/gimp/3.0/palettes/China.gpl",
-                    "usr/share/gimp/3.0/palettes/Coldfire.gpl",
-                    "usr/share/gimp/3.0/palettes/Cool_Colors.gpl",
-                    "usr/share/gimp/3.0/palettes/Cranes.gpl",
-                    "usr/share/gimp/3.0/palettes/Dark_pastels.gpl",
-                    "usr/share/gimp/3.0/palettes/Default.gpl",
-                    "usr/share/gimp/3.0/palettes/Ega.gpl",
-                    "usr/share/gimp/3.0/palettes/Firecode.gpl",
-                    "usr/share/gimp/3.0/palettes/Gold.gpl",
-                    "usr/share/gimp/3.0/palettes/GrayViolet.gpl",
-                    "usr/share/gimp/3.0/palettes/Grayblue.gpl",
-                    "usr/share/gimp/3.0/palettes/Grays.gpl",
-                    "usr/share/gimp/3.0/palettes/Greens.gpl",
-                    "usr/share/gimp/3.0/palettes/Hilite.gpl",
-                    "usr/share/gimp/3.0/palettes/Khaki.gpl",
-                    "usr/share/gimp/3.0/palettes/Lights.gpl",
-                    "usr/share/gimp/3.0/palettes/Muted.gpl",
-                    "usr/share/gimp/3.0/palettes/Named_Colors.gpl",
-                    "usr/share/gimp/3.0/palettes/News3.gpl",
-                    "usr/share/gimp/3.0/palettes/Op2.gpl",
-                    "usr/share/gimp/3.0/palettes/Paintjet.gpl",
-                    "usr/share/gimp/3.0/palettes/Pastels.gpl",
-                    "usr/share/gimp/3.0/palettes/Plasma.gpl",
-                    "usr/share/gimp/3.0/palettes/Reds.gpl",
-                    "usr/share/gimp/3.0/palettes/Reds_And_Purples.gpl",
-                    "usr/share/gimp/3.0/palettes/Royal.gpl",
-                    "usr/share/gimp/3.0/palettes/Tango.gpl",
-                    "usr/share/gimp/3.0/palettes/Topographic.gpl",
-                    "usr/share/gimp/3.0/palettes/Visibone.gpl",
-                    "usr/share/gimp/3.0/palettes/Visibone_2.gpl",
-                    "usr/share/gimp/3.0/palettes/Volcano.gpl",
-                    "usr/share/gimp/3.0/palettes/Warm_Colors.gpl",
-                    "usr/share/gimp/3.0/palettes/Web.gpl",
-                    "usr/share/gimp/3.0/patterns/Animal/leather.pat",
-                    "usr/share/gimp/3.0/patterns/Animal/leopard.pat",
-                    "usr/share/gimp/3.0/patterns/Fabric/burlap.pat",
-                    "usr/share/gimp/3.0/patterns/Food/choc_swirl.pat",
-                    "usr/share/gimp/3.0/patterns/Food/java.pat",
-                    "usr/share/gimp/3.0/patterns/Legacy/3dgreen.pat",
-                    "usr/share/gimp/3.0/patterns/Legacy/Stripes1px.pat",
-                    "usr/share/gimp/3.0/patterns/Legacy/Stripes2px.pat",
-                    "usr/share/gimp/3.0/patterns/Legacy/blue.pat",
-                    "usr/share/gimp/3.0/patterns/Legacy/bluegrid.pat",
-                    "usr/share/gimp/3.0/patterns/Legacy/bluesquares.pat",
-                    "usr/share/gimp/3.0/patterns/Legacy/blueweb.pat",
-                    "usr/share/gimp/3.0/patterns/Legacy/fibers.pat",
-                    "usr/share/gimp/3.0/patterns/Legacy/nops.pat",
-                    "usr/share/gimp/3.0/patterns/Legacy/pastel.pat",
-                    "usr/share/gimp/3.0/patterns/Legacy/qube1.pat",
-                    "usr/share/gimp/3.0/patterns/Legacy/recessed.pat",
-                    "usr/share/gimp/3.0/patterns/Legacy/redcube.pat",
-                    "usr/share/gimp/3.0/patterns/Legacy/sm_squares.pat",
-                    "usr/share/gimp/3.0/patterns/Legacy/warning.pat",
-                    "usr/share/gimp/3.0/patterns/Paper/crinklepaper.pat",
-                    "usr/share/gimp/3.0/patterns/Paper/paper.pat",
-                    "usr/share/gimp/3.0/patterns/Plant/leaves.pat",
-                    "usr/share/gimp/3.0/patterns/Sky/lightning.pat",
-                    "usr/share/gimp/3.0/patterns/Sky/sky.pat",
-                    "usr/share/gimp/3.0/patterns/Sky/starfield.pat",
-                    "usr/share/gimp/3.0/patterns/Stone/Craters.pat",
-                    "usr/share/gimp/3.0/patterns/Stone/Moonfoot.pat",
-                    "usr/share/gimp/3.0/patterns/Stone/amethyst.pat",
-                    "usr/share/gimp/3.0/patterns/Stone/brick.pat",
-                    "usr/share/gimp/3.0/patterns/Stone/cracked.pat",
-                    "usr/share/gimp/3.0/patterns/Stone/granite1.pat",
-                    "usr/share/gimp/3.0/patterns/Stone/ground1.pat",
-                    "usr/share/gimp/3.0/patterns/Stone/marble1.pat",
-                    "usr/share/gimp/3.0/patterns/Stone/marble2.pat",
-                    "usr/share/gimp/3.0/patterns/Stone/marble3.pat",
-                    "usr/share/gimp/3.0/patterns/Stone/pink_marble.pat",
-                    "usr/share/gimp/3.0/patterns/Stone/rock.pat",
-                    "usr/share/gimp/3.0/patterns/Stone/slate.pat",
-                    "usr/share/gimp/3.0/patterns/Stone/stone33.pat",
-                    "usr/share/gimp/3.0/patterns/Stone/terra.pat",
-                    "usr/share/gimp/3.0/patterns/Water/electric.pat",
-                    "usr/share/gimp/3.0/patterns/Water/ice.pat",
-                    "usr/share/gimp/3.0/patterns/Water/pool.pat",
-                    "usr/share/gimp/3.0/patterns/Water/rain.pat",
-                    "usr/share/gimp/3.0/patterns/Wood/bark.pat",
-                    "usr/share/gimp/3.0/patterns/Wood/burlwood.pat",
-                    "usr/share/gimp/3.0/patterns/Wood/corkboard.pat",
-                    "usr/share/gimp/3.0/patterns/Wood/parque1.pat",
-                    "usr/share/gimp/3.0/patterns/Wood/parque2.pat",
-                    "usr/share/gimp/3.0/patterns/Wood/parque3.pat",
-                    "usr/share/gimp/3.0/patterns/Wood/pine.pat",
-                    "usr/share/gimp/3.0/patterns/Wood/walnut.pat",
-                    "usr/share/gimp/3.0/patterns/Wood/wood1.pat",
-                    "usr/share/gimp/3.0/patterns/Wood/wood2.pat",
-                    "usr/share/gimp/3.0/patterns/Wood/wood3.pat",
-                    "usr/share/gimp/3.0/patterns/Wood/wood4.pat",
-                    "usr/share/gimp/3.0/patterns/Wood/wood5.pat",
-                    "usr/share/gimp/3.0/scripts/add-bevel.scm",
-                    "usr/share/gimp/3.0/scripts/addborder.scm",
-                    "usr/share/gimp/3.0/scripts/blend-anim.scm",
-                    "usr/share/gimp/3.0/scripts/burn-in-anim.scm",
-                    "usr/share/gimp/3.0/scripts/carve-it.scm",
-                    "usr/share/gimp/3.0/scripts/chrome-it.scm",
-                    "usr/share/gimp/3.0/scripts/circuit.scm",
-                    "usr/share/gimp/3.0/scripts/clothify.scm",
-                    "usr/share/gimp/3.0/scripts/coffee.scm",
-                    "usr/share/gimp/3.0/scripts/difference-clouds.scm",
-                    "usr/share/gimp/3.0/scripts/distress-selection.scm",
-                    "usr/share/gimp/3.0/scripts/drop-shadow.scm",
-                    "usr/share/gimp/3.0/scripts/font-map.scm",
-                    "usr/share/gimp/3.0/scripts/fuzzyborder.scm",
-                    "usr/share/gimp/3.0/scripts/gimp-online.scm",
-                    "usr/share/gimp/3.0/scripts/gradient-example.scm",
-                    "usr/share/gimp/3.0/scripts/guides-from-selection.scm",
-                    "usr/share/gimp/3.0/scripts/guides-new-percent.scm",
-                    "usr/share/gimp/3.0/scripts/guides-new.scm",
-                    "usr/share/gimp/3.0/scripts/guides-remove-all.scm",
-                    "usr/share/gimp/3.0/scripts/images/beavis.jpg",
-                    "usr/share/gimp/3.0/scripts/images/texture.jpg",
-                    "usr/share/gimp/3.0/scripts/images/texture1.jpg",
-                    "usr/share/gimp/3.0/scripts/images/texture2.jpg",
-                    "usr/share/gimp/3.0/scripts/images/texture3.jpg",
-                    "usr/share/gimp/3.0/scripts/lava.scm",
-                    "usr/share/gimp/3.0/scripts/line-nova.scm",
-                    "usr/share/gimp/3.0/scripts/mkbrush.scm",
-                    "usr/share/gimp/3.0/scripts/old-photo.scm",
-                    "usr/share/gimp/3.0/scripts/palette-export.scm",
-                    "usr/share/gimp/3.0/scripts/paste-as-brush.scm",
-                    "usr/share/gimp/3.0/scripts/paste-as-pattern.scm",
-                    "usr/share/gimp/3.0/scripts/perspective-shadow.scm",
-                    "usr/share/gimp/3.0/scripts/reverse-layers.scm",
-                    "usr/share/gimp/3.0/scripts/ripply-anim.scm",
-                    "usr/share/gimp/3.0/scripts/round-corners.scm",
-                    "usr/share/gimp/3.0/scripts/script-fu-set-cmap.scm",
-                    "usr/share/gimp/3.0/scripts/script-fu-util.scm",
-                    "usr/share/gimp/3.0/scripts/scriptfu-init/init.scm",
-                    "usr/share/gimp/3.0/scripts/scriptfu-init/plug-in-compat.scm",
-                    "usr/share/gimp/3.0/scripts/scriptfu-init/script-fu-compat.scm",
-                    "usr/share/gimp/3.0/scripts/selection-round.scm",
-                    "usr/share/gimp/3.0/scripts/slide.scm",
-                    "usr/share/gimp/3.0/scripts/spinning-globe.scm",
-                    "usr/share/gimp/3.0/scripts/tileblur.scm",
-                    "usr/share/gimp/3.0/scripts/unsharp-mask.scm",
-                    "usr/share/gimp/3.0/scripts/waves-anim.scm",
-                    "usr/share/gimp/3.0/scripts/weave.scm",
-                    "usr/share/gimp/3.0/scripts/xach-effect.scm",
-                    "usr/share/gimp/3.0/tags/gimp-tags-default.xml",
-                    "usr/share/gimp/3.0/themes/Default/common-dark.css",
-                    "usr/share/gimp/3.0/themes/Default/common.css",
-                    "usr/share/gimp/3.0/themes/Default/gimp-dark.css",
-                    "usr/share/gimp/3.0/themes/Default/gimp-gray.css",
-                    "usr/share/gimp/3.0/themes/Default/gimp-light.css",
-                    "usr/share/gimp/3.0/themes/Default/ui/separator-handle-h-dark.svg",
-                    "usr/share/gimp/3.0/themes/Default/ui/separator-handle-v-dark.svg",
-                    "usr/share/gimp/3.0/themes/System/gimp.css",
-                    "usr/share/gimp/3.0/tool-presets/Crop/16_10.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Crop/16_9.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Crop/3_2-Landscape.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Crop/3_2-Portrait.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Crop/4_3-Landscape.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Crop/4_3-Portrait.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Crop/Square.gtp",
-                    "usr/share/gimp/3.0/tool-presets/FX/Crop-16-9.gtp",
-                    "usr/share/gimp/3.0/tool-presets/FX/Crop-Composition.gtp",
-                    "usr/share/gimp/3.0/tool-presets/FX/FX-Confetti.gtp",
-                    "usr/share/gimp/3.0/tool-presets/FX/FX-Radial-Softlight.gtp",
-                    "usr/share/gimp/3.0/tool-presets/FX/Fill-Paper.gtp",
-                    "usr/share/gimp/3.0/tool-presets/FX/Glow-Lights.gtp",
-                    "usr/share/gimp/3.0/tool-presets/FX/Smooth-Clone.gtp",
-                    "usr/share/gimp/3.0/tool-presets/FX/Vignette.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Paint/Airbrush-Color-From-Gradient.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Paint/Airbrush.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Paint/Basic-Knife.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Paint/Basic-Round-Detail.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Paint/Basic-Round.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Paint/Bristles.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Paint/Eraser-Hard.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Paint/Noise.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Paint/Paintbrush-Color-From-Gradient.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Paint/Pencil-Color-From-Gradient.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Paint/Smudge-Rough.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Paint/Smudge-Soft.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Paint/Soft-Oil.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Paint/Splatters.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Paint/Structure.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Paint/Vegetal.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Selection/Circle-200px.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Selection/Feathered-Selection.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Sketch/Blue-Pen.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Sketch/Eraser-Soft.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Sketch/Ink-Smooth.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Sketch/Ink-Thin.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Sketch/Pencil-Soft.gtp",
-                    "usr/share/gimp/3.0/tool-presets/Sketch/Pencil.gtp",
-                    "usr/share/icons/hicolor/16x16/apps/gimp.png",
-                    "usr/share/icons/hicolor/256x256/apps/gimp.png",
-                    "usr/share/icons/hicolor/32x32/apps/gimp.png",
-                    "usr/share/icons/hicolor/48x48/apps/gimp.png",
-                    "usr/share/icons/hicolor/64x64/apps/gimp.png",
-                    "usr/share/icons/hicolor/scalable/apps/gimp.svg",
-                    "usr/share/locale/",
-                ],
-            },
-            Deb {
-                pool: "main/a/at-spi2-core/gir1.2-atk-1.0_2.60.0-1_amd64.deb",
-                sha256: "20f60cf374a7850568707b4481db549481b0ffa7a577010076e1e6170e166a5c",
-                files: &["usr/lib/x86_64-linux-gnu/girepository-1.0/Atk-1.0.typelib"],
-            },
-            Deb {
-                pool: "universe/b/babl/gir1.2-babl-0.1_0.1.124-1_amd64.deb",
-                sha256: "e164330b80c5c6a76eeae8acfea07b25c47e8f1801e4416bdd28c1fbd980b0b1",
-                files: &["usr/lib/x86_64-linux-gnu/girepository-1.0/Babl-0.1.typelib"],
-            },
-            Deb {
-                pool: "main/g/gobject-introspection/gir1.2-freedesktop_1.86.0-6build1_amd64.deb",
-                sha256: "b03241fd8fcee4ee829ebfecadf28799ec7da36c2e0ab49f2626def937a1f4b6",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/girepository-1.0/cairo-1.0.typelib",
-                    "usr/lib/x86_64-linux-gnu/girepository-1.0/freetype2-2.0.typelib",
-                    "usr/lib/x86_64-linux-gnu/girepository-1.0/xlib-2.0.typelib",
-                ],
-            },
-            Deb {
-                pool: "main/g/gdk-pixbuf/gir1.2-gdkpixbuf-2.0_2.44.5+dfsg-4ubuntu1_amd64.deb",
-                sha256: "58a8f3f358a96d0039671c697a8241781fc95f70593aafef78b7d09625305d13",
-                files: &["usr/lib/x86_64-linux-gnu/girepository-1.0/GdkPixbuf-2.0.typelib"],
-            },
-            Deb {
-                pool: "universe/g/gegl/gir1.2-gegl-0.4_0.4.70-1_amd64.deb",
-                sha256: "24c8eea81eaed2a2691453af28f3b7e667518e86b2430c6afc908f629d843cb3",
-                files: &["usr/lib/x86_64-linux-gnu/girepository-1.0/Gegl-0.4.typelib"],
-            },
-            Deb {
-                pool: "main/g/gexiv2/gir1.2-gexiv2-0.10_0.14.6-2_amd64.deb",
-                sha256: "50b9cc7f6d5f613bf9f58c08f884841a7fbfd61bc6c1e2234d5afe4ba62a354e",
-                files: &["usr/lib/x86_64-linux-gnu/girepository-1.0/GExiv2-0.10.typelib"],
-            },
-            Deb {
-                pool: "universe/g/gimp/gir1.2-gimp-3.0_3.2.2-1_amd64.deb",
-                sha256: "c39bbc0dbf5bcd3b384ca13bb1e77d508ef85ce438f07eb460734ac46a1e82b1",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/girepository-1.0/Gimp-3.0.typelib",
-                    "usr/lib/x86_64-linux-gnu/girepository-1.0/GimpUi-3.0.typelib",
-                ],
-            },
-            Deb {
-                pool: "main/g/glib2.0/gir1.2-glib-2.0_2.88.0-1_amd64.deb",
-                sha256: "b4b0b4822f5cae347a6ed288adb60a8ebb2f9ea9ee66469e4a810f48b89a87aa",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/girepository-1.0/GLib-2.0.typelib",
-                    "usr/lib/x86_64-linux-gnu/girepository-1.0/GModule-2.0.typelib",
-                    "usr/lib/x86_64-linux-gnu/girepository-1.0/GObject-2.0.typelib",
-                    "usr/lib/x86_64-linux-gnu/girepository-1.0/Gio-2.0.typelib",
-                    "usr/lib/x86_64-linux-gnu/girepository-1.0/GioUnix-2.0.typelib",
-                ],
-            },
-            Deb {
-                pool: "main/g/gtk+3.0/gir1.2-gtk-3.0_3.24.52-0ubuntu1_amd64.deb",
-                sha256: "d6d33238376565ea10358c946a1eb1dd1d638a0ffd7b4399c3871244d53811f5",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/girepository-1.0/Gdk-3.0.typelib",
-                    "usr/lib/x86_64-linux-gnu/girepository-1.0/Gtk-3.0.typelib",
-                ],
-            },
-            Deb {
-                pool: "main/h/harfbuzz/gir1.2-harfbuzz-0.0_12.3.2-2_amd64.deb",
-                sha256: "e91702d05c014768a85814efde45133b0e1a75faf1c8ff51a31563644229ffc6",
-                files: &["usr/lib/x86_64-linux-gnu/girepository-1.0/HarfBuzz-0.0.typelib"],
-            },
-            Deb {
-                pool: "main/p/pango1.0/gir1.2-pango-1.0_1.57.0-1_amd64.deb",
-                sha256: "799885145fe5982478fc53ce0206072a7dd402d6e42f5f7a951a78e9e49bcb84",
-                files: &["usr/lib/x86_64-linux-gnu/girepository-1.0/Pango-1.0.typelib"],
-            },
-            Deb {
-                pool: "main/g/glycin/glycin-loaders_2.1.1+ds-0ubuntu1_amd64.deb",
-                sha256: "2b94910793dddd6cc6cc689bea65c526e3c3e3dfd2125f4464c239fc6e5856d4",
-                files: &["usr/libexec/glycin-loaders/2+/glycin-image-rs"],
-            },
-            Deb {
-                pool: "main/h/hicolor-icon-theme/hicolor-icon-theme_0.18-2build1_all.deb",
-                sha256: "d05726c4a4dc15079ed2bd6ef633e7d6dca4c4be20296148b1c558dbd5a6c570",
-                files: &["usr/share/icons/hicolor/scalable/actions/"],
-            },
-            Deb {
-                pool: "main/a/acl/libacl1_2.3.2-2_amd64.deb",
-                sha256: "77f8d49c031182bbd6c4fe4ec9ad49edb5d4607f2dac795fc6932dce0e8f541e",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libacl.so.1",
-                    "usr/lib/x86_64-linux-gnu/libacl.so.1.1.2302",
-                ],
-            },
-            Deb {
-                pool: "universe/s/suitesparse/libamd3_7.12.2+dfsg-1ubuntu1_amd64.deb",
-                sha256: "13dbd6bd4bbd19745b1196993eaa4d3fba5efa2e8f262ed01aec222a20cd8904",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libamd.so.3",
-                    "usr/lib/x86_64-linux-gnu/libamd.so.3.3.4",
-                ],
-            },
-            Deb {
-                pool: "main/a/apparmor/libapparmor1_5.0.0~beta1-0ubuntu7_amd64.deb",
-                sha256: "78e66b3c6096e05898796ccb454c7089af6d360e042cf8cc5a5e535a924b8cad",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libapparmor.so.1",
-                    "usr/lib/x86_64-linux-gnu/libapparmor.so.1.29.4",
-                ],
-            },
-            Deb {
-                pool: "main/a/appstream/libappstream5_1.1.2-1_amd64.deb",
-                sha256: "7269ad98c70e9696ba3b8d78ca2c876224acfd0b2a3bb960e7f23a2c8d2207cb",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libappstream.so.1.1.2",
-                    "usr/lib/x86_64-linux-gnu/libappstream.so.5",
-                ],
-            },
-            Deb {
-                pool: "main/liba/libarchive/libarchive13t64_3.8.5-1ubuntu2_amd64.deb",
-                sha256: "b3102c29375ebd01f71243e93cf55525ab3a5b359d07fbf62e995971754596da",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libarchive.so.13",
-                    "usr/lib/x86_64-linux-gnu/libarchive.so.13.8.5",
-                ],
-            },
-            Deb {
-                pool: "main/a/alsa-lib/libasound2t64_1.2.15.3-1ubuntu1_amd64.deb",
-                sha256: "bf19fe95f14e25c770fcdbe5e70e7d44bb4a9b1bedf58f239e86d4c677b7d10a",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libasound.so.2",
-                    "usr/lib/x86_64-linux-gnu/libasound.so.2.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/liba/libassuan/libassuan9_3.0.2-2build1_amd64.deb",
-                sha256: "5ff0d3cfbca10a8f0e0e47b7d8adeb01645d0542caf02775e820e1c983a47058",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libassuan.so.9",
-                    "usr/lib/x86_64-linux-gnu/libassuan.so.9.0.2",
-                ],
-            },
-            Deb {
-                pool: "main/liba/libasyncns/libasyncns0_0.8-7_amd64.deb",
-                sha256: "952ea8a8d01a4fe98ff8379553a7a3764492897464c2684105f76ebb6b19939a",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libasyncns.so.0",
-                    "usr/lib/x86_64-linux-gnu/libasyncns.so.0.3.1",
-                ],
-            },
-            Deb {
-                pool: "main/a/attr/libattr1_2.5.2-4_amd64.deb",
-                sha256: "195ca7b0ca6c91c4b4b9e17baf98b98143e3a14a0571f1613f04b318b9799510",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libattr.so.1",
-                    "usr/lib/x86_64-linux-gnu/libattr.so.1.1.2502",
-                ],
-            },
-            Deb {
-                pool: "universe/b/babl/libbabl-0.1-0_0.1.124-1_amd64.deb",
-                sha256: "f4340699b47140c407d02b6f77fd439695d6b7e65b2dda173ba04fa7cb5f2aa9",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/CIE.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/HCY.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/HSL.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/HSV.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/avx2-int8.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/cairo.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/double.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/fast-float.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/float.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/formats.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/gegl-fixups.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/gggl-lies.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/gggl-table-lies.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/gggl-table.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/gggl.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/gimp-8bit.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/grey.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/half.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/naive-CMYK.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/oklab.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/simple.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/sse-half.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/sse2-float.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/sse2-int16.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/sse2-int8.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/sse4-int8.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/two-table.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/u16.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/u32.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/x86-64-v3-CIE.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/x86-64-v3-cairo.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/x86-64-v3-double.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/x86-64-v3-float.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/x86-64-v3-gegl-fixups.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/x86-64-v3-gggl-lies.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/x86-64-v3-gggl.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/x86-64-v3-grey.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/x86-64-v3-simple.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/x86-64-v3-u16.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/x86-64-v3-u32.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/x86-64-v3-ycbcr.so",
-                    "usr/lib/x86_64-linux-gnu/babl-0.1/ycbcr.so",
-                    "usr/lib/x86_64-linux-gnu/libbabl-0.1.so.0",
-                    "usr/lib/x86_64-linux-gnu/libbabl-0.1.so.0.223.1",
-                ],
-            },
-            Deb {
-                pool: "main/l/lapack/libblas3_3.12.1-7ubuntu1_amd64.deb",
-                sha256: "09cfdecf627a16e180938d81cb4208c519097f2434744ea6c93c919fa2049578",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/blas/libblas.so.3.12.1",
-                    "usr/lib/x86_64-linux-gnu/libblas.so.3=usr/lib/x86_64-linux-gnu/blas/libblas.so.3.12.1",
-                ],
-            },
-            Deb {
-                pool: "main/g/glibc/libc6_2.43-2ubuntu2_amd64.deb",
-                sha256: "c13775dc0c984403f3fcad229d14507a9f387763bd07ace1e5f93897ee6b8434",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/gconv/gconv-modules.cache",
-                    "usr/lib/x86_64-linux-gnu/libmvec.so.1",
-                    "usr/lib64/",
-                ],
-            },
-            Deb {
-                pool: "universe/s/suitesparse/libcamd3_7.12.2+dfsg-1ubuntu1_amd64.deb",
-                sha256: "b252ee4b751f93bd4f5aab2104bcb6f2fdcd4dc33f79c96a33e100c6775440c7",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libcamd.so.3",
-                    "usr/lib/x86_64-linux-gnu/libcamd.so.3.3.5",
-                ],
-            },
-            Deb {
-                pool: "universe/s/suitesparse/libccolamd3_7.12.2+dfsg-1ubuntu1_amd64.deb",
-                sha256: "c4e6693e4cc65bd149998eee3717f58c01faee33fa29ebbf2047d61110d595f3",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libccolamd.so.3",
-                    "usr/lib/x86_64-linux-gnu/libccolamd.so.3.3.5",
-                ],
-            },
-            Deb {
-                pool: "universe/s/suitesparse/libcholmod5_7.12.2+dfsg-1ubuntu1_amd64.deb",
-                sha256: "9f9ec58b6d56d92f6b9d1d00d9ac32bc91708e4a808f0583d4097cf3fcbc45c8",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libcholmod.so.5",
-                    "usr/lib/x86_64-linux-gnu/libcholmod.so.5.3.4",
-                ],
-            },
-            Deb {
-                pool: "main/s/suitesparse/libcolamd3_7.12.2+dfsg-1ubuntu1_amd64.deb",
-                sha256: "3eeaf8fe60c500c555382b65ab030bb9fbc25badd8370dab38349a401131468d",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libcolamd.so.3",
-                    "usr/lib/x86_64-linux-gnu/libcolamd.so.3.3.5",
-                ],
-            },
-            Deb {
-                pool: "main/c/curl/libcurl3t64-gnutls_8.18.0-1ubuntu2_amd64.deb",
-                sha256: "866fd07f5d3367fa42f1b0957007478b110f30918c08bedff566a2d6217bc3da",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libcurl-gnutls.so.4",
-                    "usr/lib/x86_64-linux-gnu/libcurl-gnutls.so.4.8.0",
-                ],
-            },
-            Deb {
-                pool: "main/libd/libdeflate/libdeflate0_1.23-2ubuntu1_amd64.deb",
-                sha256: "40ee517cffd3730405be6ae30826533bec0ddf8773bb7ac2cccd22a57acafc25",
-                files: &["usr/lib/x86_64-linux-gnu/libdeflate.so.0"],
-            },
-            Deb {
-                pool: "main/e/exiv2/libexiv2-28_0.28.8+dfsg-1_amd64.deb",
-                sha256: "d6ce2c1699dcbccf64a5c90c1774ac143c757ca9ab737d9609456e3aed06a97f",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libexiv2.so.0.28.8",
-                    "usr/lib/x86_64-linux-gnu/libexiv2.so.28",
-                ],
-            },
-            Deb {
-                pool: "main/f/flac/libflac14_1.5.0+ds-5_amd64.deb",
-                sha256: "ea6cbd9399a646b073d36d8d33444f39f9f1dd63f5fa8cd18906573f51cc305b",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libFLAC.so.14",
-                    "usr/lib/x86_64-linux-gnu/libFLAC.so.14.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libf/libfyaml/libfyaml0_0.9.4-1_amd64.deb",
-                sha256: "fb93f8517a7fbabbe890fe6c35f4854f2890547d2b5b76532ee60060d4de94cd",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libfyaml.so.0",
-                    "usr/lib/x86_64-linux-gnu/libfyaml.so.0.0.0",
-                ],
-            },
-            Deb {
-                pool: "universe/g/gegl/libgegl-0.4-0t64_0.4.70-1_amd64.deb",
-                sha256: "759759c275dfc4adab36e2c38db2f9837122703acf753ead7ef7d17a37bb96fd",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/exr-load.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/exr-save.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/gegl-common-cxx-x86_64-v2.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/gegl-common-cxx-x86_64-v3.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/gegl-common-cxx.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/gegl-common-gpl3-x86_64-v2.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/gegl-common-gpl3-x86_64-v3.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/gegl-common-gpl3.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/gegl-common-x86_64-v2.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/gegl-common-x86_64-v3.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/gegl-common.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/gegl-core.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/gegl-generated-x86_64-v2.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/gegl-generated-x86_64-v3.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/gegl-generated.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/gegl-transformops-x86_64-v2.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/gegl-transformops-x86_64-v3.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/gif-load.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/jpg-load.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/jpg-save.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/lcms-from-profile.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/matting-levin.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/npd.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/npy-save.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/path.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/pdf-load.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/pixbuf-load.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/pixbuf-save.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/png-load.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/png-save.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/ppm-load.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/ppm-save.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/raw-load.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/rgbe-load.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/rgbe-save.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/sdl2-display.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/seamless-clone-compose.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/seamless-clone.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/svg-load.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/text.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/tiff-load.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/tiff-save.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/transformops.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/v4l.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/vector-fill.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/vector-stroke.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/webp-load.so",
-                    "usr/lib/x86_64-linux-gnu/gegl-0.4/webp-save.so",
-                    "usr/lib/x86_64-linux-gnu/libgegl-0.4.so.0",
-                    "usr/lib/x86_64-linux-gnu/libgegl-0.4.so.0.469.1",
-                    "usr/lib/x86_64-linux-gnu/libgegl-npd-0.4.so",
-                    "usr/lib/x86_64-linux-gnu/libgegl-sc-0.4.so",
-                ],
-            },
-            Deb {
-                pool: "main/g/gexiv2/libgexiv2-2_0.14.6-2_amd64.deb",
-                sha256: "fa4a4d6c5c108396d7c1b218ea6a11b9948672fadaf0463a4a8df70d836b3c79",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgexiv2.so.2",
-                    "usr/lib/x86_64-linux-gnu/libgexiv2.so.2.14.6",
-                ],
-            },
-            Deb {
-                pool: "main/g/gcc-16/libgfortran5_16-20260322-1ubuntu1_amd64.deb",
-                sha256: "3f028ea56be008c74d197006d65faa320e29824837dd111c8f76b84f6bb578d2",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgfortran.so.5",
-                    "usr/lib/x86_64-linux-gnu/libgfortran.so.5.0.0",
-                ],
-            },
-            Deb {
-                pool: "universe/g/gimp/libgimp-3.0-0_3.2.2-1_amd64.deb",
-                sha256: "f652fdf9f402af6276b358de5970f10890194c6e4025e0bff8384d1b714785ed",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgimp-3.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libgimp-3.0.so.0.200.2",
-                    "usr/lib/x86_64-linux-gnu/libgimp-scriptfu-3.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libgimp-scriptfu-3.0.so.0.200.2",
-                    "usr/lib/x86_64-linux-gnu/libgimpbase-3.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libgimpbase-3.0.so.0.200.2",
-                    "usr/lib/x86_64-linux-gnu/libgimpcolor-3.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libgimpcolor-3.0.so.0.200.2",
-                    "usr/lib/x86_64-linux-gnu/libgimpconfig-3.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libgimpconfig-3.0.so.0.200.2",
-                    "usr/lib/x86_64-linux-gnu/libgimpmath-3.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libgimpmath-3.0.so.0.200.2",
-                    "usr/lib/x86_64-linux-gnu/libgimpmodule-3.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libgimpmodule-3.0.so.0.200.2",
-                    "usr/lib/x86_64-linux-gnu/libgimpthumb-3.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libgimpthumb-3.0.so.0.200.2",
-                    "usr/lib/x86_64-linux-gnu/libgimpui-3.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libgimpui-3.0.so.0.200.2",
-                    "usr/lib/x86_64-linux-gnu/libgimpwidgets-3.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libgimpwidgets-3.0.so.0.200.2",
-                ],
-            },
-            Deb {
-                pool: "main/g/gobject-introspection/libgirepository-1.0-1_1.86.0-6build1_amd64.deb",
-                sha256: "c795b1be91db3db57c31786523929815f01a461951132dd7570b4579a861d27f",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgirepository-1.0.so.1",
-                    "usr/lib/x86_64-linux-gnu/libgirepository-1.0.so.1.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/g/gmp/libgmp10_6.3.0+dfsg-5ubuntu2_amd64.deb",
-                sha256: "a9bbe9d4a4bcd5875bbd0f53e67c379bc881d1c1a80522d51dfb4b107cc31819",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgmp.so.10",
-                    "usr/lib/x86_64-linux-gnu/libgmp.so.10.5.0",
-                ],
-            },
-            Deb {
-                pool: "main/g/gnutls28/libgnutls30t64_3.8.12-2ubuntu1_amd64.deb",
-                sha256: "0068e6a881ab327aff6c0f57357de7f397cb43302a39b10015123c1914f14d2e",
-                files: &[
-                    "etc/gnutls/config",
-                    "usr/lib/x86_64-linux-gnu/libgnutls.so.30",
-                    "usr/lib/x86_64-linux-gnu/libgnutls.so.30.41.1",
-                ],
-            },
-            Deb {
-                pool: "main/g/gcc-16/libgomp1_16-20260322-1ubuntu1_amd64.deb",
-                sha256: "add19738c63794d2aa9ac529d3b8aebe2e88980faecb6c1c59f07aefd6c3c314",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgomp.so.1",
-                    "usr/lib/x86_64-linux-gnu/libgomp.so.1.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/g/gpgme1.0/libgpgme45_2.0.1-2build1_amd64.deb",
-                sha256: "b95f81d26bd4922510eb58a08f9c0bf143781cb23a907ce9ede7a3b1c6024be6",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgpgme.so.45",
-                    "usr/lib/x86_64-linux-gnu/libgpgme.so.45.0.1",
-                ],
-            },
-            Deb {
-                pool: "main/g/gpgmepp/libgpgmepp7_2.0.0-2_amd64.deb",
-                sha256: "3dd75723159c2c171382f836e491d83d71f5fdf7a58c9f6754d85ff0c725b761",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgpgmepp.so.7",
-                    "usr/lib/x86_64-linux-gnu/libgpgmepp.so.7.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/g/ghostscript/libgs-common_10.06.0~dfsg-3ubuntu1_all.deb",
-                sha256: "be7c90d171aff0597b35ebdb2eefd5a4a8e50a444bcb81ad43c2d120387d3cfb",
-                files: &["usr/share/color/icc/"],
-            },
-            Deb {
-                pool: "main/g/gtk+3.0/libgtk-3-common_3.24.52-0ubuntu1_all.deb",
-                sha256: "bd402f87b106a975272fb12cdeb49d26ff6521e4c909b37b4b091797bf2a732d",
-                files: &[
-                    "usr/share/glib-2.0/schemas/org.gtk.Settings.ColorChooser.gschema.xml",
-                    "usr/share/glib-2.0/schemas/org.gtk.Settings.Debug.gschema.xml",
-                    "usr/share/glib-2.0/schemas/org.gtk.Settings.EmojiChooser.gschema.xml",
-                    "usr/share/glib-2.0/schemas/org.gtk.Settings.FileChooser.gschema.xml",
-                ],
-            },
-            Deb {
-                pool: "main/libg/libgudev/libgudev-1.0-0_238-7build1_amd64.deb",
-                sha256: "fdf0708cb0fbc95c553e3379cf77f6b1c9bb485cf3244c6246c31c7312467c81",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgudev-1.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libgudev-1.0.so.0.3.0",
-                ],
-            },
-            Deb {
-                pool: "main/n/nettle/libhogweed6t64_3.10.2-1_amd64.deb",
-                sha256: "1c8c808ab24ff3018ac886e3f311edee0f2d4d97d12d3908be52343e89807046",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libhogweed.so.6",
-                    "usr/lib/x86_64-linux-gnu/libhogweed.so.6.11",
-                ],
-            },
-            Deb {
-                pool: "main/libi/libidn2/libidn2-0_2.3.8-4build1_amd64.deb",
-                sha256: "92bdac0f443a648859d06dee3defb9c96864fd76df6cfe617ca70bb261344767",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libidn2.so.0",
-                    "usr/lib/x86_64-linux-gnu/libidn2.so.0.4.0",
-                ],
-            },
-            Deb {
-                pool: "universe/i/imath/libimath-3-1-29t64_3.1.12-1ubuntu5_amd64.deb",
-                sha256: "526ae12ddc13b3c7a9b582e44f43d376aa248e896b2ecf21be1b0c3dc36bfd18",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libImath-3_1.so.29",
-                    "usr/lib/x86_64-linux-gnu/libImath-3_1.so.29.11.0",
-                ],
-            },
-            Deb {
-                pool: "main/libi/libinih/libinih1_61-1ubuntu1_amd64.deb",
-                sha256: "6ee8d9867cc98d192a7b6bc589c61aad12b2e8479c6a0217932afa6c2db99df6",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libinih.so.1",
-                    "usr/lib/x86_64-linux-gnu/libinih.so.61",
-                ],
-            },
-            Deb {
-                pool: "main/libi/libinih/libinireader0_61-1ubuntu1_amd64.deb",
-                sha256: "e3758dc01da47a9c793995bc7560bf1d503616080c81f023949a881103edc10d",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libINIReader.so.0",
-                    "usr/lib/x86_64-linux-gnu/libINIReader.so.61",
-                ],
-            },
-            Deb {
-                pool: "main/j/jbigkit/libjbig0_2.1-6.1ubuntu3_amd64.deb",
-                sha256: "bb2ffa4e359ee7a29dab9902b45e5c85de06f019272700cb2538e4762f141ee8",
-                files: &["usr/lib/x86_64-linux-gnu/libjbig.so.0"],
-            },
-            Deb {
-                pool: "main/libj/libjpeg-turbo/libjpeg-turbo8_2.1.5-4ubuntu4_amd64.deb",
-                sha256: "07672ce1f4d187e005ea0cc35d03e515ba056f3d3e7a9a25d3ef386e184da8c5",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libjpeg.so.8",
-                    "usr/lib/x86_64-linux-gnu/libjpeg.so.8.2.2",
-                ],
-            },
-            Deb {
-                pool: "main/j/json-c/libjson-c5_0.18+ds-3_amd64.deb",
-                sha256: "a19fa7f6504920f13e5fd291cf3c626d7201a48a0d80fde7cdac34f95306d352",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libjson-c.so.5",
-                    "usr/lib/x86_64-linux-gnu/libjson-c.so.5.4.0",
-                ],
-            },
-            Deb {
-                pool: "main/j/json-glib/libjson-glib-1.0-0_1.10.8+ds-2_amd64.deb",
-                sha256: "7b2a877a55554709e550ab2112eb3f8429c653d2340ef718d5ddeaf8b191ecd5",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libjson-glib-1.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libjson-glib-1.0.so.0.1000.8",
-                ],
-            },
-            Deb {
-                pool: "main/l/lapack/liblapack3_3.12.1-7ubuntu1_amd64.deb",
-                sha256: "f0893023771313599c1fe132dcbbfefa2a1d0a5db77654400f369f2e73325ed1",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/lapack/liblapack.so.3.12.1",
-                    "usr/lib/x86_64-linux-gnu/liblapack.so.3=usr/lib/x86_64-linux-gnu/lapack/liblapack.so.3.12.1",
-                ],
-            },
-            Deb {
-                pool: "main/o/openldap/libldap2_2.6.10+dfsg-1ubuntu5_amd64.deb",
-                sha256: "8d3a361e8655a0ff4a390243059949fa6f22d42d0e266f58b57c124eb21d2993",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/liblber.so.2",
-                    "usr/lib/x86_64-linux-gnu/liblber.so.2.0.200",
-                    "usr/lib/x86_64-linux-gnu/libldap.so.2",
-                    "usr/lib/x86_64-linux-gnu/libldap.so.2.0.200",
-                ],
-            },
-            Deb {
-                pool: "main/l/lerc/liblerc4_4.0.0+ds-5ubuntu2_amd64.deb",
-                sha256: "29051d37d010a7a0e3b5648f73f30d35eb1e313061137c88f3a2c2078925a36d",
-                files: &["usr/lib/x86_64-linux-gnu/libLerc.so.4"],
-            },
-            Deb {
-                pool: "main/l/lz4/liblz4-1_1.10.0-8_amd64.deb",
-                sha256: "28fe729f69be0fa950618f0ee02e479218fd60b11e86c1aa6026c87632ed2aa4",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/liblz4.so.1",
-                    "usr/lib/x86_64-linux-gnu/liblz4.so.1.10.0",
-                ],
-            },
-            Deb {
-                pool: "main/x/xz-utils/liblzma5_5.8.3-1_amd64.deb",
-                sha256: "38ad8500817a9159db210fecfb8c50fa82d7a8829730fcdf8ae60e3523676d41",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/liblzma.so.5",
-                    "usr/lib/x86_64-linux-gnu/liblzma.so.5.8.3",
-                ],
-            },
-            Deb {
-                pool: "main/l/lame/libmp3lame0_3.101~svn6525+dfsg-2_amd64.deb",
-                sha256: "20ab98afff633ed2c8e2cfb1b69a2c0a0cb86c8328b663c5825e6592dab600b4",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libmp3lame.so.0",
-                    "usr/lib/x86_64-linux-gnu/libmp3lame.so.0.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/m/mpg123/libmpg123-0t64_1.33.3-2_amd64.deb",
-                sha256: "5bb06d8890eecd357da520a21e592a93267bb4b48a4f8946d6d67c366f511bbd",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libmpg123.so.0",
-                    "usr/lib/x86_64-linux-gnu/libmpg123.so.0.49.4",
-                ],
-            },
-            Deb {
-                pool: "universe/libm/libmypaint/libmypaint-1.5-1_1.6.0-4build1_amd64.deb",
-                sha256: "f4f4e011d140d28131eca39023621660d1a265e7ecae8a1bc368b7450e1b773a",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libmypaint-1.5.so.1",
-                    "usr/lib/x86_64-linux-gnu/libmypaint-1.5.so.1.1.2",
-                ],
-            },
-            Deb {
-                pool: "main/n/nettle/libnettle8t64_3.10.2-1_amd64.deb",
-                sha256: "83a2a924c11759a2ed6e6f98f456d28e1b026974ce9e6e7ef12c9ac43b2d543e",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libnettle.so.8",
-                    "usr/lib/x86_64-linux-gnu/libnettle.so.8.11",
-                ],
-            },
-            Deb {
-                pool: "main/n/nghttp2/libnghttp2-14_1.68.0-2_amd64.deb",
-                sha256: "d2328ad5c97b9df2decbfdcd3a849cbf38f6c823aa96eef7fe2143b791aac96f",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libnghttp2.so.14",
-                    "usr/lib/x86_64-linux-gnu/libnghttp2.so.14.29.2",
-                ],
-            },
-            Deb {
-                pool: "main/n/nspr/libnspr4_4.38.2-1ubuntu1_amd64.deb",
-                sha256: "2f28284b35765aaccad1785ab017425e1ca378c395256331f9c662d04335d43f",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libnspr4.so",
-                    "usr/lib/x86_64-linux-gnu/libplc4.so",
-                    "usr/lib/x86_64-linux-gnu/libplds4.so",
-                ],
-            },
-            Deb {
-                pool: "main/n/nss/libnss3_3.120-1ubuntu2_amd64.deb",
-                sha256: "2d6d4480a86b0fbc9d36a61c50d5480b2f8c931845bc5392c5374f7a2108e22b",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libnss3.so",
-                    "usr/lib/x86_64-linux-gnu/libnssutil3.so",
-                    "usr/lib/x86_64-linux-gnu/libsmime3.so",
-                ],
-            },
-            Deb {
-                pool: "main/libo/libogg/libogg0_1.3.6-2_amd64.deb",
-                sha256: "9d62d5e64a55ecfc17a7aeb00a5ca5fdf095bd68c1c397146c81867bec35c31f",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libogg.so.0",
-                    "usr/lib/x86_64-linux-gnu/libogg.so.0.8.6",
-                ],
-            },
-            Deb {
-                pool: "universe/o/openexr/libopenexr-3-1-30_3.1.13-2build1_amd64.deb",
-                sha256: "040a38c394002ffcea3f63bebb50b9edf474846341a22f496df943140ff2ca44",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libIex-3_1.so.30",
-                    "usr/lib/x86_64-linux-gnu/libIex-3_1.so.30.13.1",
-                    "usr/lib/x86_64-linux-gnu/libIlmThread-3_1.so.30",
-                    "usr/lib/x86_64-linux-gnu/libIlmThread-3_1.so.30.13.1",
-                    "usr/lib/x86_64-linux-gnu/libOpenEXR-3_1.so.30",
-                    "usr/lib/x86_64-linux-gnu/libOpenEXR-3_1.so.30.13.1",
-                ],
-            },
-            Deb {
-                pool: "main/o/openjpeg2/libopenjp2-7_2.5.4-1_amd64.deb",
-                sha256: "fd7926e9f22b1c6f0d408c18ec6f6961b279cfcc9772196eb2470e9d264b3b05",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libopenjp2.so.2.5.4",
-                    "usr/lib/x86_64-linux-gnu/libopenjp2.so.7",
-                ],
-            },
-            Deb {
-                pool: "main/o/opus/libopus0_1.6.1-1_amd64.deb",
-                sha256: "395f9e1bf29b804e42471e225976d69355c220bbfe469cb4ed387d36184b9bcc",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libopus.so.0",
-                    "usr/lib/x86_64-linux-gnu/libopus.so.0.11.1",
-                ],
-            },
-            Deb {
-                pool: "main/p/p11-kit/libp11-kit0_0.26.2-2_amd64.deb",
-                sha256: "e70d3422e24b267293215134458f340944bf10e92b27147594c69a7dd2823089",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libp11-kit.so.0",
-                    "usr/lib/x86_64-linux-gnu/libp11-kit.so.0.4.8",
-                ],
-            },
-            Deb {
-                pool: "main/p/poppler/libpoppler-glib8t64_26.01.0-2build2_amd64.deb",
-                sha256: "59f86b52dad55e14c147a3df6b0fb6b380f0199741b224fc42049e3ceae06728",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libpoppler-glib.so.8",
-                    "usr/lib/x86_64-linux-gnu/libpoppler-glib.so.8.31.0",
-                ],
-            },
-            Deb {
-                pool: "main/p/poppler/libpoppler156_26.01.0-2build2_amd64.deb",
-                sha256: "36d7d4ed95a1b601f13552f2b7432482733258ca9b0a6e27019c93110f75885b",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libpoppler.so.156",
-                    "usr/lib/x86_64-linux-gnu/libpoppler.so.156.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libp/libpsl/libpsl5t64_0.21.2-1.1build2_amd64.deb",
-                sha256: "1ae62705714f660ecdfd70273fce5b226b6cb7b9fe53776531799093edc99774",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libpsl.so.5",
-                    "usr/lib/x86_64-linux-gnu/libpsl.so.5.3.4",
-                ],
-            },
-            Deb {
-                pool: "main/p/pulseaudio/libpulse0_17.0+dfsg1-2ubuntu4_amd64.deb",
-                sha256: "d2998fcca587cb21447302a551bfaa6caa7052e7f00a1b041adf4237dd65e4a3",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libpulse.so.0",
-                    "usr/lib/x86_64-linux-gnu/libpulse.so.0.24.3",
-                    "usr/lib/x86_64-linux-gnu/pulseaudio/libpulsecommon-17.0.so",
-                ],
-            },
-            Deb {
-                pool: "main/libr/libraw/libraw23t64_0.21.5b-1ubuntu1_amd64.deb",
-                sha256: "e088ea3497fba3ab7940ddaa4db7639f352b555871235e5600d213725d5e14a3",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libraw.so.23",
-                    "usr/lib/x86_64-linux-gnu/libraw.so.23.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/r/rtmpdump/librtmp1_2.4+20151223.gitfa8646d.1-3_amd64.deb",
-                sha256: "77cbd0ddf7e7487079ec300ff7751322de5e7d67f0f46749591b78ff1442cbe8",
-                files: &["usr/lib/x86_64-linux-gnu/librtmp.so.1"],
-            },
-            Deb {
-                pool: "main/libs/libsamplerate/libsamplerate0_0.2.2-4build2_amd64.deb",
-                sha256: "c554aed04aa0c47928039dc158e26c2b6da44b4570d400574110dcdaedd03360",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libsamplerate.so.0",
-                    "usr/lib/x86_64-linux-gnu/libsamplerate.so.0.2.2",
-                ],
-            },
-            Deb {
-                pool: "main/c/cyrus-sasl2/libsasl2-2_2.1.28+dfsg1-9ubuntu3_amd64.deb",
-                sha256: "11b9b2ce6702d86dd3dea60e08bd15255d7fd9545431a9e555eec47770404de0",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libsasl2.so.2",
-                    "usr/lib/x86_64-linux-gnu/libsasl2.so.2.0.25",
-                ],
-            },
-            Deb {
-                pool: "main/libs/libsdl2/libsdl2-classic_2.32.10+dfsg-6_amd64.deb",
-                sha256: "207811ceab6ab784e6dd86de05ecea82c0860b99768c6526f0dc9937d9321a81",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0=usr/lib/x86_64-linux-gnu/sdl2-classic/libSDL2-2.0.so.0.3200.10",
-                    "usr/lib/x86_64-linux-gnu/sdl2-classic/libSDL2-2.0.so.0.3200.10",
-                ],
-            },
-            Deb {
-                pool: "main/libw/libwebp/libsharpyuv0_1.5.0-0.1build1_amd64.deb",
-                sha256: "4e2c0a8aa97dafd923f00d77ca017d14f16ab79d3b1120892c8215a0b5fb7892",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libsharpyuv.so.0",
-                    "usr/lib/x86_64-linux-gnu/libsharpyuv.so.0.1.1",
-                ],
-            },
-            Deb {
-                pool: "main/libs/libsndfile/libsndfile1_1.2.2-4_amd64.deb",
-                sha256: "678c7e95dea924d1ebe6c59879009dc3e7b61491bc32bd63bea200487d60a454",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libsndfile.so.1",
-                    "usr/lib/x86_64-linux-gnu/libsndfile.so.1.0.37",
-                ],
-            },
-            Deb {
-                pool: "main/libs/libssh2/libssh2-1t64_1.11.1-1build2_amd64.deb",
-                sha256: "63ece6297e34148e2cad22968059b7ac4e631b0ce2aaffa8424774fa2e02dacf",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libssh2.so.1",
-                    "usr/lib/x86_64-linux-gnu/libssh2.so.1.0.1",
-                ],
-            },
-            Deb {
-                pool: "main/o/openssl/libssl3t64_3.5.5-1ubuntu3_amd64.deb",
-                sha256: "fe78b8124fb6c8c0d7efc8f2bd8d5e0d3f217351f520a3b4652ee0afe24143c2",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libcrypto.so.3",
-                    "usr/lib/x86_64-linux-gnu/libssl.so.3",
-                ],
-            },
-            Deb {
-                pool: "main/s/snowball/libstemmer0d_3.0.1-1_amd64.deb",
-                sha256: "ff03ff070cebf6e5949dc48df012e707b43cc381e4c6da5ece52282af6476eb6",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libstemmer.so.0d",
-                    "usr/lib/x86_64-linux-gnu/libstemmer.so.0d.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/s/suitesparse/libsuitesparseconfig7_7.12.2+dfsg-1ubuntu1_amd64.deb",
-                sha256: "eca0e54a95e0a59307c4131e1726ca814cd2acbe23ca4dde8dc9dc42e477d13f",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libsuitesparseconfig.so.7",
-                    "usr/lib/x86_64-linux-gnu/libsuitesparseconfig.so.7.12.2",
-                ],
-            },
-            Deb {
-                pool: "main/libt/libtasn1-6/libtasn1-6_4.21.0-2_amd64.deb",
-                sha256: "59c74951324ead0ff77ab945d561feb1b21bc189b793600b8e2b7cf4d39b1ee5",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libtasn1.so.6",
-                    "usr/lib/x86_64-linux-gnu/libtasn1.so.6.6.5",
-                ],
-            },
-            Deb {
-                pool: "main/t/tiff/libtiff6_4.7.0-3ubuntu4_amd64.deb",
-                sha256: "67bea9f8bbe05d3b4a827d447a9bb2849a7195c4ddecd83644cd57aa7871d594",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libtiff.so.6",
-                    "usr/lib/x86_64-linux-gnu/libtiff.so.6.1.0",
-                ],
-            },
-            Deb {
-                pool: "main/s/systemd/libudev1_259.5-0ubuntu3_amd64.deb",
-                sha256: "c8acd1fcb6b4041be7697692f47289d3e147462fcb5c1df722848a3096e1cbd3",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libudev.so.1",
-                    "usr/lib/x86_64-linux-gnu/libudev.so.1.7.12",
-                ],
-            },
-            Deb {
-                pool: "universe/s/suitesparse/libumfpack6_7.12.2+dfsg-1ubuntu1_amd64.deb",
-                sha256: "6da9ad4e038b4f332e11713d54fa49fb9546593e3ae7261121cfb29e43cac947",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libumfpack.so.6",
-                    "usr/lib/x86_64-linux-gnu/libumfpack.so.6.3.7",
-                ],
-            },
-            Deb {
-                pool: "main/libu/libunistring/libunistring5_1.3-2build1_amd64.deb",
-                sha256: "88c0163f1acb384abde07641b7e13fcaea36e0a3b88fc57a653779fc429fc46a",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libunistring.so.5",
-                    "usr/lib/x86_64-linux-gnu/libunistring.so.5.2.0",
-                ],
-            },
-            Deb {
-                pool: "main/libv/libvorbis/libvorbis0a_1.3.7-3build2_amd64.deb",
-                sha256: "e8577fd985c3a2bc61212be338207cc2a95e7d6892acaeccb3d455da13e4a480",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libvorbis.so.0",
-                    "usr/lib/x86_64-linux-gnu/libvorbis.so.0.4.9",
-                ],
-            },
-            Deb {
-                pool: "main/libv/libvorbis/libvorbisenc2_1.3.7-3build2_amd64.deb",
-                sha256: "b4230d0064eee971727b204e3d0644a4deb4a3d882eaac2304d379e7a5439f2a",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libvorbisenc.so.2",
-                    "usr/lib/x86_64-linux-gnu/libvorbisenc.so.2.0.12",
-                ],
-            },
-            Deb {
-                pool: "main/libw/libwebp/libwebp7_1.5.0-0.1build1_amd64.deb",
-                sha256: "0a846cf63522d9c1f28d31bdd53e35e223d590a0971bb6927b3ee5092934ce9d",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libwebp.so.7",
-                    "usr/lib/x86_64-linux-gnu/libwebp.so.7.1.10",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxmlb/libxmlb2_0.3.24-2_amd64.deb",
-                sha256: "12aa2999751f0e0944b8369f6c1c17ee50182644545c9a2c5f22dc5188c91c11",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libxmlb.so.2",
-                    "usr/lib/x86_64-linux-gnu/libxmlb.so.2.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxss/libxss1_1.2.3-1build4_amd64.deb",
-                sha256: "04339441bb49c8b9c6d3297bb569b3b774de61e422f5e7334c34225b08709035",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libXss.so.1",
-                    "usr/lib/x86_64-linux-gnu/libXss.so.1.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/x/xxhash/libxxhash0_0.8.3-2build1_amd64.deb",
-                sha256: "4fff119ba9018fbe2eddfa7759bb4c7b6132ed38dcfa7fc58750c586d1d155a1",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libxxhash.so.0",
-                    "usr/lib/x86_64-linux-gnu/libxxhash.so.0.8.3",
-                ],
-            },
-            Deb {
-                pool: "main/p/poppler-data/poppler-data_0.4.12-1build1_all.deb",
-                sha256: "6d2d873d2a77a76ea2a156c15a5ae798fe3711d8736cd2ff3872f53d57567e0e",
-                files: &[
-                    "usr/share/fonts/cMap/",
-                    "usr/share/fonts/cmap/",
-                    "usr/share/poppler/cMap/Adobe-CNS1/",
-                    "usr/share/poppler/cMap/Adobe-GB1/",
-                    "usr/share/poppler/cMap/Adobe-Japan1/",
-                    "usr/share/poppler/cMap/Adobe-Japan2/",
-                    "usr/share/poppler/cMap/Adobe-Korea1/",
-                ],
-            },
-            Deb {
-                pool: "main/t/tzdata/tzdata_2026a-3ubuntu1_all.deb",
-                sha256: "88bfe1faddda7b905746429af8ee26ac5ace881c8fb9a994de8b54572445e728",
-                files: &["etc/localtime=usr/share/zoneinfo/Etc/UTC", "usr/share/zoneinfo/Etc/UTC"],
-            },
-            Deb {
-                pool: "main/x/xfonts-encodings/xfonts-encodings_1.0.5-0ubuntu3_all.deb",
-                sha256: "1d0610635e1fe757c8df0ec2c2cef511203c7e7bf81bbff332031c8bf87b1847",
-                files: &["usr/share/fonts/X11/encodings/", "usr/share/fonts/X11/encodings/large/"],
-            },
-            Deb {
-                pool: "main/x/xfonts-utils/xfonts-utils_7.7+7build1_amd64.deb",
-                sha256: "97e8c7ce05e09ea5b766c99f4d77e20cb70db61396c2e83bb43715c6e2f0ac1e",
-                files: &["usr/share/fonts/X11/util/"],
-            },
-            Deb {
-                pool: "universe/x/xterm/xterm_407-1ubuntu1_amd64.deb",
-                sha256: "152cef8061050bb3428e3078208bc94187b57a6885a851094c26ad77e9db9169",
-                files: &["usr/share/pixmaps/"],
-            },
-        ],
-    },
-    LinuxRoot {
-        // Inkscape 1.4.3 (ROADMAP LD) as Ubuntu 26.04 builds it: a GTK 3
-        // program in C++ (gtkmm, 2geom, Boost), and the libraries of its
-        // the "gtk3" and "x11" roots lack. The list is what `inkscape
-        // --export-type=png` opened on Ubuntu 26.04 under `strace -f -y`
-        // as uid 1000 (WORKFLOW "Inkscape"), less the busybox applets'
-        // coreutils.
-        name: "inkscape",
-        debs: &[
-            Deb {
-                pool: "main/a/adwaita-icon-theme/adwaita-icon-theme_50.0-1_all.deb",
-                sha256: "db9f11a94f993de589e7d8879664cb371eb8aefc8a2bce100d923951e4ef30c8",
-                files: &[
-                    "usr/share/icons/Adwaita/16x16/devices/",
-                    "usr/share/icons/Adwaita/symbolic/actions/document-new-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/actions/document-open-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/actions/document-print-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/actions/document-save-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/actions/edit-copy-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/actions/edit-cut-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/actions/edit-delete-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/actions/edit-paste-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/actions/edit-redo-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/actions/edit-select-all-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/actions/edit-undo-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/actions/go-down-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/actions/go-up-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/actions/object-flip-horizontal-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/actions/object-flip-vertical-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/actions/object-rotate-left-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/actions/object-rotate-right-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/actions/open-menu-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/actions/value-decrease-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/actions/value-increase-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/actions/view-more-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/status/dialog-information-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/ui/pan-down-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/ui/pan-start-symbolic.svg",
-                    "usr/share/icons/Adwaita/symbolic/ui/window-restore-symbolic.svg",
-                ],
-            },
-            Deb {
-                pool: "main/g/glycin/glycin-loaders_2.1.1+ds-0ubuntu1_amd64.deb",
-                sha256: "2b94910793dddd6cc6cc689bea65c526e3c3e3dfd2125f4464c239fc6e5856d4",
-                files: &["usr/libexec/glycin-loaders/2+/glycin-image-rs"],
-            },
-            Deb {
-                pool: "main/h/hicolor-icon-theme/hicolor-icon-theme_0.18-2build1_all.deb",
-                sha256: "d05726c4a4dc15079ed2bd6ef633e7d6dca4c4be20296148b1c558dbd5a6c570",
-                files: &["usr/share/icons/hicolor/scalable/actions/"],
-            },
-            Deb {
-                pool: "universe/i/inkscape/inkscape_1.4.3-0ubuntu2_amd64.deb",
-                sha256: "24a2e9225c2cdcaad8f3e36a8b7a0f5a68db58ed67fc6f67455395fdd918326e",
-                files: &[
-                    "usr/bin/inkscape",
-                    "usr/lib/x86_64-linux-gnu/inkscape/libinkscape_base.so.1.4.3.0",
-                    "usr/share/inkscape/attributes/css_defaults",
-                    "usr/share/inkscape/attributes/cssprops",
-                    "usr/share/inkscape/extensions/LICENSE.txt",
-                    "usr/share/inkscape/extensions/Poly3DObjects/cube.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/cuboct.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/dodec.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/great_dodec.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/great_rhombicosidodec.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/great_rhombicuboct.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/great_stel_dodec.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/icos.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/icosidodec.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/jessens_orthog_icos.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/methane.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/oct.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/rh_axes.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/rhomb_dodec.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/rhomb_triacont.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/small_rhombicosidodec.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/small_rhombicuboct.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/small_triam_icos.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/snub_cube.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/snub_dodec.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/szilassi.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/tet.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/trunc_cube.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/trunc_dodec.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/trunc_icos.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/trunc_oct.obj",
-                    "usr/share/inkscape/extensions/Poly3DObjects/trunc_tet.obj",
-                    "usr/share/inkscape/extensions/addnodes.inx",
-                    "usr/share/inkscape/extensions/addnodes.py",
-                    "usr/share/inkscape/extensions/aisvg.inx",
-                    "usr/share/inkscape/extensions/aisvg.xslt",
-                    "usr/share/inkscape/extensions/alphabet_soup/2.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/3.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/6.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/7.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/Cblob.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/Chook.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/Ctail.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/Delta.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/Eb.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/Eserif.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/Et.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/G.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/IBSerif.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/ITSerif.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/Lb.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/Lt.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/Ocross.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/Oterm.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/P.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/Q.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/Rblock.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/Tb.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/Tt.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/U.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/Vser.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/Xh.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/Xne.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/Xnw.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/Xvb.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/Xvt.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/a.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/abase.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/acap.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/b.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/bar.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/bar2.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/barcap.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/c.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/cross.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/cserif.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/e.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/epsilon.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/f.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/gamma.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/h.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/h2.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/hcap.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/idot.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/j.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/k.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/l.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/lserif.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/m.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/mcap.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/n.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/o.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/ocap.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/question.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/r.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/rcap.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/s.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/serif.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/t.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/tserif.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/v.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/vcap.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/vserl.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/vserr.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/x.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/y.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/yogh.svg",
-                    "usr/share/inkscape/extensions/alphabet_soup/z.svg",
-                    "usr/share/inkscape/extensions/barcode/Base.py",
-                    "usr/share/inkscape/extensions/barcode/BaseEan.py",
-                    "usr/share/inkscape/extensions/barcode/Code128.py",
-                    "usr/share/inkscape/extensions/barcode/Code25i.py",
-                    "usr/share/inkscape/extensions/barcode/Code39.py",
-                    "usr/share/inkscape/extensions/barcode/Code39Ext.py",
-                    "usr/share/inkscape/extensions/barcode/Code93.py",
-                    "usr/share/inkscape/extensions/barcode/Ean13.py",
-                    "usr/share/inkscape/extensions/barcode/Ean2.py",
-                    "usr/share/inkscape/extensions/barcode/Ean5.py",
-                    "usr/share/inkscape/extensions/barcode/Ean8.py",
-                    "usr/share/inkscape/extensions/barcode/Rm4scc.py",
-                    "usr/share/inkscape/extensions/barcode/Upca.py",
-                    "usr/share/inkscape/extensions/barcode/Upce.py",
-                    "usr/share/inkscape/extensions/barcode/__init__.py",
-                    "usr/share/inkscape/extensions/cgm_enums.py",
-                    "usr/share/inkscape/extensions/cgm_input.inx",
-                    "usr/share/inkscape/extensions/cgm_input.py",
-                    "usr/share/inkscape/extensions/cgm_parse.py",
-                    "usr/share/inkscape/extensions/clean_up_path.inx",
-                    "usr/share/inkscape/extensions/clean_up_path.py",
-                    "usr/share/inkscape/extensions/color_blackandwhite.inx",
-                    "usr/share/inkscape/extensions/color_blackandwhite.py",
-                    "usr/share/inkscape/extensions/color_brighter.inx",
-                    "usr/share/inkscape/extensions/color_brighter.py",
-                    "usr/share/inkscape/extensions/color_custom.inx",
-                    "usr/share/inkscape/extensions/color_custom.py",
-                    "usr/share/inkscape/extensions/color_darker.inx",
-                    "usr/share/inkscape/extensions/color_darker.py",
-                    "usr/share/inkscape/extensions/color_desaturate.inx",
-                    "usr/share/inkscape/extensions/color_desaturate.py",
-                    "usr/share/inkscape/extensions/color_grayscale.inx",
-                    "usr/share/inkscape/extensions/color_grayscale.py",
-                    "usr/share/inkscape/extensions/color_hsl_adjust.inx",
-                    "usr/share/inkscape/extensions/color_hsl_adjust.py",
-                    "usr/share/inkscape/extensions/color_lesshue.inx",
-                    "usr/share/inkscape/extensions/color_lesshue.py",
-                    "usr/share/inkscape/extensions/color_lesslight.inx",
-                    "usr/share/inkscape/extensions/color_lesslight.py",
-                    "usr/share/inkscape/extensions/color_lesssaturation.inx",
-                    "usr/share/inkscape/extensions/color_lesssaturation.py",
-                    "usr/share/inkscape/extensions/color_list.inx",
-                    "usr/share/inkscape/extensions/color_list.py",
-                    "usr/share/inkscape/extensions/color_morehue.inx",
-                    "usr/share/inkscape/extensions/color_morehue.py",
-                    "usr/share/inkscape/extensions/color_morelight.inx",
-                    "usr/share/inkscape/extensions/color_morelight.py",
-                    "usr/share/inkscape/extensions/color_moresaturation.inx",
-                    "usr/share/inkscape/extensions/color_moresaturation.py",
-                    "usr/share/inkscape/extensions/color_negative.inx",
-                    "usr/share/inkscape/extensions/color_negative.py",
-                    "usr/share/inkscape/extensions/color_randomize.inx",
-                    "usr/share/inkscape/extensions/color_randomize.py",
-                    "usr/share/inkscape/extensions/color_removeblue.inx",
-                    "usr/share/inkscape/extensions/color_removeblue.py",
-                    "usr/share/inkscape/extensions/color_removegreen.inx",
-                    "usr/share/inkscape/extensions/color_removegreen.py",
-                    "usr/share/inkscape/extensions/color_removered.inx",
-                    "usr/share/inkscape/extensions/color_removered.py",
-                    "usr/share/inkscape/extensions/color_replace.inx",
-                    "usr/share/inkscape/extensions/color_replace.py",
-                    "usr/share/inkscape/extensions/color_rgbbarrel.inx",
-                    "usr/share/inkscape/extensions/color_rgbbarrel.py",
-                    "usr/share/inkscape/extensions/colors.xml",
-                    "usr/share/inkscape/extensions/construct_from_triangle.inx",
-                    "usr/share/inkscape/extensions/construct_from_triangle.py",
-                    "usr/share/inkscape/extensions/convert2dashes.inx",
-                    "usr/share/inkscape/extensions/convert2dashes.py",
-                    "usr/share/inkscape/extensions/dhw_input.inx",
-                    "usr/share/inkscape/extensions/dhw_input.py",
-                    "usr/share/inkscape/extensions/dimension.inx",
-                    "usr/share/inkscape/extensions/dimension.py",
-                    "usr/share/inkscape/extensions/distribute_along_path.inx",
-                    "usr/share/inkscape/extensions/distribute_along_path.py",
-                    "usr/share/inkscape/extensions/doc_ai_convert.inx",
-                    "usr/share/inkscape/extensions/doc_ai_convert.py",
-                    "usr/share/inkscape/extensions/docinfo.inx",
-                    "usr/share/inkscape/extensions/docinfo.py",
-                    "usr/share/inkscape/extensions/docs/_templates/versions.html",
-                    "usr/share/inkscape/extensions/docs/authors/index.rst",
-                    "usr/share/inkscape/extensions/docs/authors/interpreters.rst",
-                    "usr/share/inkscape/extensions/docs/authors/inx-overview.rst",
-                    "usr/share/inkscape/extensions/docs/authors/inx-widgets.rst",
-                    "usr/share/inkscape/extensions/docs/authors/samples/Comparison_of_Lighter_extension_in_Inkscape_1.1.2_and_1.2.png",
-                    "usr/share/inkscape/extensions/docs/authors/samples/unit_camera.svg",
-                    "usr/share/inkscape/extensions/docs/authors/samples/units1.svg",
-                    "usr/share/inkscape/extensions/docs/authors/samples/units2.svg",
-                    "usr/share/inkscape/extensions/docs/authors/submit.rst",
-                    "usr/share/inkscape/extensions/docs/authors/unit-tests.rst",
-                    "usr/share/inkscape/extensions/docs/authors/units.rst",
-                    "usr/share/inkscape/extensions/docs/authors/update1.0.rst",
-                    "usr/share/inkscape/extensions/docs/authors/update1.2.rst",
-                    "usr/share/inkscape/extensions/docs/authors/widgets/bool.png",
-                    "usr/share/inkscape/extensions/docs/authors/widgets/color.png",
-                    "usr/share/inkscape/extensions/docs/authors/widgets/float.png",
-                    "usr/share/inkscape/extensions/docs/authors/widgets/image.png",
-                    "usr/share/inkscape/extensions/docs/authors/widgets/integer.png",
-                    "usr/share/inkscape/extensions/docs/authors/widgets/label.png",
-                    "usr/share/inkscape/extensions/docs/authors/widgets/notebook.png",
-                    "usr/share/inkscape/extensions/docs/authors/widgets/optiongroup.png",
-                    "usr/share/inkscape/extensions/docs/authors/widgets/path.png",
-                    "usr/share/inkscape/extensions/docs/authors/widgets/separator.png",
-                    "usr/share/inkscape/extensions/docs/authors/widgets/spacer.png",
-                    "usr/share/inkscape/extensions/docs/authors/widgets/string.png",
-                    "usr/share/inkscape/extensions/docs/conf.py",
-                    "usr/share/inkscape/extensions/docs/dev/getting-started.rst",
-                    "usr/share/inkscape/extensions/docs/dev/index.rst",
-                    "usr/share/inkscape/extensions/docs/extensions/index.rst",
-                    "usr/share/inkscape/extensions/docs/extensions/svg2xaml.rst",
-                    "usr/share/inkscape/extensions/docs/favicon.svg",
-                    "usr/share/inkscape/extensions/docs/index.rst",
-                    "usr/share/inkscape/extensions/docs/poetry-parse.py",
-                    "usr/share/inkscape/extensions/docs/source/index.rst",
-                    "usr/share/inkscape/extensions/docs/tutorial/creating-objects.rst",
-                    "usr/share/inkscape/extensions/docs/tutorial/index.rst",
-                    "usr/share/inkscape/extensions/docs/tutorial/my-first-effect-extension.rst",
-                    "usr/share/inkscape/extensions/docs/tutorial/my-first-import-extension.rst",
-                    "usr/share/inkscape/extensions/docs/tutorial/my-first-text-extension.rst",
-                    "usr/share/inkscape/extensions/docs/tutorial/object-editing.rst",
-                    "usr/share/inkscape/extensions/docs/tutorial/resources/Call_Extension_Failure.png",
-                    "usr/share/inkscape/extensions/docs/tutorial/resources/Inkscape_Recognizes_Our_Extension.gif",
-                    "usr/share/inkscape/extensions/docs/tutorial/resources/Smiles_Format.gif",
-                    "usr/share/inkscape/extensions/docs/tutorial/resources/Text_Ext_Moment_of_truth.gif",
-                    "usr/share/inkscape/extensions/docs/tutorial/resources/call_extension_success.gif",
-                    "usr/share/inkscape/extensions/docs/tutorial/resources/make_red_extension.zip",
-                    "usr/share/inkscape/extensions/docs/tutorial/resources/stroke-parity-widget.png",
-                    "usr/share/inkscape/extensions/docs/tutorial/resources/stroke_parity_extension.zip",
-                    "usr/share/inkscape/extensions/docs/tutorial/resources/template_effect.zip",
-                    "usr/share/inkscape/extensions/docs/tutorial/resources/vanillin.smi",
-                    "usr/share/inkscape/extensions/docs/tutorial/simple-path-extension.rst",
-                    "usr/share/inkscape/extensions/dpi90to96.inx",
-                    "usr/share/inkscape/extensions/dpi96to90.inx",
-                    "usr/share/inkscape/extensions/dpiswitcher.py",
-                    "usr/share/inkscape/extensions/dxf12_outlines.inx",
-                    "usr/share/inkscape/extensions/dxf12_outlines.py",
-                    "usr/share/inkscape/extensions/dxf14_footer.txt",
-                    "usr/share/inkscape/extensions/dxf14_header.txt",
-                    "usr/share/inkscape/extensions/dxf14_style.txt",
-                    "usr/share/inkscape/extensions/dxf_input.inx",
-                    "usr/share/inkscape/extensions/dxf_input.py",
-                    "usr/share/inkscape/extensions/dxf_input_text_scale_factor.svg",
-                    "usr/share/inkscape/extensions/dxf_outlines.inx",
-                    "usr/share/inkscape/extensions/dxf_outlines.py",
-                    "usr/share/inkscape/extensions/eps_input.inx",
-                    "usr/share/inkscape/extensions/export_gimp_palette.inx",
-                    "usr/share/inkscape/extensions/export_gimp_palette.py",
-                    "usr/share/inkscape/extensions/extrude.inx",
-                    "usr/share/inkscape/extensions/extrude.py",
-                    "usr/share/inkscape/extensions/fig_input.inx",
-                    "usr/share/inkscape/extensions/fig_input.py",
-                    "usr/share/inkscape/extensions/flatten.inx",
-                    "usr/share/inkscape/extensions/flatten.py",
-                    "usr/share/inkscape/extensions/foldablebox.inx",
-                    "usr/share/inkscape/extensions/foldablebox.py",
-                    "usr/share/inkscape/extensions/fontfix.conf",
-                    "usr/share/inkscape/extensions/fractalize.inx",
-                    "usr/share/inkscape/extensions/fractalize.py",
-                    "usr/share/inkscape/extensions/frame.inx",
-                    "usr/share/inkscape/extensions/frame.py",
-                    "usr/share/inkscape/extensions/funcplot.inx",
-                    "usr/share/inkscape/extensions/funcplot.py",
-                    "usr/share/inkscape/extensions/gimp_xcf.inx",
-                    "usr/share/inkscape/extensions/gimp_xcf.py",
-                    "usr/share/inkscape/extensions/grid_cartesian.inx",
-                    "usr/share/inkscape/extensions/grid_cartesian.py",
-                    "usr/share/inkscape/extensions/grid_isometric.inx",
-                    "usr/share/inkscape/extensions/grid_isometric.py",
-                    "usr/share/inkscape/extensions/grid_polar.inx",
-                    "usr/share/inkscape/extensions/grid_polar.py",
-                    "usr/share/inkscape/extensions/guides_creator.inx",
-                    "usr/share/inkscape/extensions/guides_creator.py",
-                    "usr/share/inkscape/extensions/guillotine.inx",
-                    "usr/share/inkscape/extensions/guillotine.py",
-                    "usr/share/inkscape/extensions/handles.inx",
-                    "usr/share/inkscape/extensions/handles.py",
-                    "usr/share/inkscape/extensions/hershey.inx",
-                    "usr/share/inkscape/extensions/hershey.py",
-                    "usr/share/inkscape/extensions/hpgl2_input.py",
-                    "usr/share/inkscape/extensions/hpgl_encoder.py",
-                    "usr/share/inkscape/extensions/hpgl_input.inx",
-                    "usr/share/inkscape/extensions/hpgl_input_sm.py",
-                    "usr/share/inkscape/extensions/hpgl_output.inx",
-                    "usr/share/inkscape/extensions/hpgl_output.py",
-                    "usr/share/inkscape/extensions/hpgl_parser.py",
-                    "usr/share/inkscape/extensions/icons/_notepad-page-icon.svg",
-                    "usr/share/inkscape/extensions/icons/businesscard_landscape.svg",
-                    "usr/share/inkscape/extensions/icons/com.kaioa.lorem_ipsum.svg",
-                    "usr/share/inkscape/extensions/icons/dvd_box.svg",
-                    "usr/share/inkscape/extensions/icons/effect.color_markers.svg",
-                    "usr/share/inkscape/extensions/icons/effect.distribute_along_path.svg",
-                    "usr/share/inkscape/extensions/icons/effect.draw_from_triangle.svg",
-                    "usr/share/inkscape/extensions/icons/effect.extrude.svg",
-                    "usr/share/inkscape/extensions/icons/effect.interpolate.svg",
-                    "usr/share/inkscape/extensions/icons/effect.long_shadow.svg",
-                    "usr/share/inkscape/extensions/icons/effect.merge_styles.svg",
-                    "usr/share/inkscape/extensions/icons/effect.pattern_along_path.svg",
-                    "usr/share/inkscape/extensions/icons/effect.voronoi.svg",
-                    "usr/share/inkscape/extensions/icons/effect.voronoi_fill.svg",
-                    "usr/share/inkscape/extensions/icons/frame.svg",
-                    "usr/share/inkscape/extensions/icons/jessyink.core.video.svg",
-                    "usr/share/inkscape/extensions/icons/jessyink.install.svg",
-                    "usr/share/inkscape/extensions/icons/jessyink.summary.svg",
-                    "usr/share/inkscape/extensions/icons/jessyink.transitions.svg",
-                    "usr/share/inkscape/extensions/icons/jessyink.uninstall.svg",
-                    "usr/share/inkscape/extensions/icons/jessyink.view.svg",
-                    "usr/share/inkscape/extensions/icons/math.triangle.svg",
-                    "usr/share/inkscape/extensions/icons/mcepl.ungroup_deep.svg",
-                    "usr/share/inkscape/extensions/icons/org.ekips.filter.flatten.svg",
-                    "usr/share/inkscape/extensions/icons/org.ekips.filter.gears.svg",
-                    "usr/share/inkscape/extensions/icons/org.ekips.filter.handles.svg",
-                    "usr/share/inkscape/extensions/icons/org.ekips.filter.perspective.svg",
-                    "usr/share/inkscape/extensions/icons/org.ekips.filter.plot.svg",
-                    "usr/share/inkscape/extensions/icons/org.ekips.filter.spirograph.svg",
-                    "usr/share/inkscape/extensions/icons/org.ekips.filter.turtle.lindenmayer.svg",
-                    "usr/share/inkscape/extensions/icons/org.ekips.filter.turtle_rtree.svg",
-                    "usr/share/inkscape/extensions/icons/org.ekips.filter.twirl.svg",
-                    "usr/share/inkscape/extensions/icons/org.evilmad.text.hershey.svg",
-                    "usr/share/inkscape/extensions/icons/org.greygreen.inkscape.effects.nup.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.color.black_and_white.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.color.brighter.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.color.custom.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.color.darker.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.color.desaturate.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.color.grayscale.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.color.hsl_adjust.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.color.less_hue.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.color.less_light.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.color.less_saturation.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.color.list_colours.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.color.more_hue.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.color.more_light.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.color.more_saturation.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.color.negative.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.color.randomize.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.color.remove_blue.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.color.remove_green.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.color.remove_red.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.color.replace_color.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.color.rgb_barrel.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.doc_ai_convert.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.doc_info.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.dpi90to96.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.dpi96to90.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.effect.bluredge.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.effect.func_plot.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.effect.grid.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.effect.guides_creator.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.effect.image_attributes.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.effect.param_curves.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.effects.inset_shadow.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.effects.perfect_bound_cover.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.filter.add_nodes.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.filter.alphabet_soup.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.filter.dashit.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.filter.embed_image.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.filter.fractalize.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.filter.interp_att_g.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.filter.jitter_nodes.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.filter.multiple.extract_image.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.filter.nice_chart.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.filter.number_nodes.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.filter.pixel_snap.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.filter.restack.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.filter.segment_straightener.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.generate.grid_polar.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.generate.pdf_latex.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.generate.printing_marks.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.guillotine.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.jessyink.add_mouse_handler.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.jessyink.auto_texts.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.jessyink.jessyink_effects.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.jessyink.key_bindings.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.jessyink.master_slide.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.meshes.mesh_to_path.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.meshes.path_to_mesh.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.output.export_slices.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.path.envelope.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.path.rubber_stretch.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.path.to_absolute.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.qr_code.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.render.barcode.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.render.calendar.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.render.data_matrix.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.render.foldable_box.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.render.grid_cartesian.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.render.grid_isometric.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.render.poly_3d.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.render.rack_gear.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.render.wireframe_sphere.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.replace_font.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.text.braille.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.text.extract.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.text.flip_case.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.text.lowercase.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.text.merge.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.text.random_case.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.text.sentence_case.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.text.title_case.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.text.uppercase.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.text_split.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.typography.layers_to_svg_font.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.typography.new_glyph_layer.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.typography.next_layer.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.typography.previous_layer.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.typography.setup_typography_canvas.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.typography.svg_font_to_layers.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.visualise.measure_length.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.web.set_attribute.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.web.slicer.create_group.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.web.slicer.create_rect.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.web.slicer.export.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.web.transmit_attribute.svg",
-                    "usr/share/inkscape/extensions/icons/org.inkscape.webdesign.interactive_mockup.svg",
-                    "usr/share/inkscape/extensions/icons/presentation-icon.svg",
-                    "usr/share/inkscape/extensions/icons/se.lewerin.filter.dimension.svg",
-                    "usr/share/inkscape/extensions/icons/seamless_pattern.svg",
-                    "usr/share/inkscape/extensions/image_attributes.inx",
-                    "usr/share/inkscape/extensions/image_attributes.py",
-                    "usr/share/inkscape/extensions/image_embed.inx",
-                    "usr/share/inkscape/extensions/image_embed.py",
-                    "usr/share/inkscape/extensions/image_embed_selected.inx",
-                    "usr/share/inkscape/extensions/image_extract.inx",
-                    "usr/share/inkscape/extensions/image_extract.py",
-                    "usr/share/inkscape/extensions/image_extract_selected.inx",
-                    "usr/share/inkscape/extensions/ink2canvas.inx",
-                    "usr/share/inkscape/extensions/ink2canvas.py",
-                    "usr/share/inkscape/extensions/ink2canvas_lib/__init__.py",
-                    "usr/share/inkscape/extensions/ink2canvas_lib/canvas.py",
-                    "usr/share/inkscape/extensions/ink2canvas_lib/svg.py",
-                    "usr/share/inkscape/extensions/inkex/__init__.py",
-                    "usr/share/inkscape/extensions/inkex/base.py",
-                    "usr/share/inkscape/extensions/inkex/bezier.py",
-                    "usr/share/inkscape/extensions/inkex/colors.py",
-                    "usr/share/inkscape/extensions/inkex/colors/",
-                    "usr/share/inkscape/extensions/inkex/colors/spaces/",
-                    "usr/share/inkscape/extensions/inkex/command.py",
-                    "usr/share/inkscape/extensions/inkex/css/__init__.py",
-                    "usr/share/inkscape/extensions/inkex/css/compiler.py",
-                    "usr/share/inkscape/extensions/inkex/css/parser.py",
-                    "usr/share/inkscape/extensions/inkex/deprecated-simple/README.rst",
-                    "usr/share/inkscape/extensions/inkex/deprecated-simple/bezmisc.py",
-                    "usr/share/inkscape/extensions/inkex/deprecated-simple/cspsubdiv.py",
-                    "usr/share/inkscape/extensions/inkex/deprecated-simple/cubicsuperpath.py",
-                    "usr/share/inkscape/extensions/inkex/deprecated-simple/ffgeom.py",
-                    "usr/share/inkscape/extensions/inkex/deprecated-simple/run_command.py",
-                    "usr/share/inkscape/extensions/inkex/deprecated-simple/simplepath.py",
-                    "usr/share/inkscape/extensions/inkex/deprecated-simple/simplestyle.py",
-                    "usr/share/inkscape/extensions/inkex/deprecated-simple/simpletransform.py",
-                    "usr/share/inkscape/extensions/inkex/deprecated/__init__.py",
-                    "usr/share/inkscape/extensions/inkex/deprecated/deprecatedeffect.py",
-                    "usr/share/inkscape/extensions/inkex/deprecated/main.py",
-                    "usr/share/inkscape/extensions/inkex/deprecated/meta.py",
-                    "usr/share/inkscape/extensions/inkex/elements/__init__.py",
-                    "usr/share/inkscape/extensions/inkex/elements/_base.py",
-                    "usr/share/inkscape/extensions/inkex/elements/_filters.py",
-                    "usr/share/inkscape/extensions/inkex/elements/_groups.py",
-                    "usr/share/inkscape/extensions/inkex/elements/_image.py",
-                    "usr/share/inkscape/extensions/inkex/elements/_meta.py",
-                    "usr/share/inkscape/extensions/inkex/elements/_parser.py",
-                    "usr/share/inkscape/extensions/inkex/elements/_polygons.py",
-                    "usr/share/inkscape/extensions/inkex/elements/_selected.py",
-                    "usr/share/inkscape/extensions/inkex/elements/_svg.py",
-                    "usr/share/inkscape/extensions/inkex/elements/_text.py",
-                    "usr/share/inkscape/extensions/inkex/elements/_use.py",
-                    "usr/share/inkscape/extensions/inkex/elements/_utils.py",
-                    "usr/share/inkscape/extensions/inkex/extensions.py",
-                    "usr/share/inkscape/extensions/inkex/gui/__init__.py",
-                    "usr/share/inkscape/extensions/inkex/gui/app.py",
-                    "usr/share/inkscape/extensions/inkex/gui/asyncme.py",
-                    "usr/share/inkscape/extensions/inkex/gui/listview.py",
-                    "usr/share/inkscape/extensions/inkex/gui/pixmap.py",
-                    "usr/share/inkscape/extensions/inkex/gui/tester.py",
-                    "usr/share/inkscape/extensions/inkex/gui/window.py",
-                    "usr/share/inkscape/extensions/inkex/interfaces/IElement.py",
-                    "usr/share/inkscape/extensions/inkex/interfaces/__init__.py",
-                    "usr/share/inkscape/extensions/inkex/inx.py",
-                    "usr/share/inkscape/extensions/inkex/localization.py",
-                    "usr/share/inkscape/extensions/inkex/paths/__init__.py",
-                    "usr/share/inkscape/extensions/inkex/paths/arc.py",
-                    "usr/share/inkscape/extensions/inkex/paths/curves.py",
-                    "usr/share/inkscape/extensions/inkex/paths/interfaces.py",
-                    "usr/share/inkscape/extensions/inkex/paths/lines.py",
-                    "usr/share/inkscape/extensions/inkex/paths/path.py",
-                    "usr/share/inkscape/extensions/inkex/paths/quadratic.py",
-                    "usr/share/inkscape/extensions/inkex/ports.py",
-                    "usr/share/inkscape/extensions/inkex/properties.py",
-                    "usr/share/inkscape/extensions/inkex/py.typed",
-                    "usr/share/inkscape/extensions/inkex/styles.py",
-                    "usr/share/inkscape/extensions/inkex/tester/__init__.py",
-                    "usr/share/inkscape/extensions/inkex/tester/decorators.py",
-                    "usr/share/inkscape/extensions/inkex/tester/filters.py",
-                    "usr/share/inkscape/extensions/inkex/tester/inkscape.extension.rng",
-                    "usr/share/inkscape/extensions/inkex/tester/inkscape.extension.schema",
-                    "usr/share/inkscape/extensions/inkex/tester/inx.py",
-                    "usr/share/inkscape/extensions/inkex/tester/mock.py",
-                    "usr/share/inkscape/extensions/inkex/tester/svg.py",
-                    "usr/share/inkscape/extensions/inkex/tester/test_inx_file.py",
-                    "usr/share/inkscape/extensions/inkex/tester/word.py",
-                    "usr/share/inkscape/extensions/inkex/tester/xmldiff.py",
-                    "usr/share/inkscape/extensions/inkex/transforms.py",
-                    "usr/share/inkscape/extensions/inkex/turtle.py",
-                    "usr/share/inkscape/extensions/inkex/tween.py",
-                    "usr/share/inkscape/extensions/inkex/units.py",
-                    "usr/share/inkscape/extensions/inkex/utils.py",
-                    "usr/share/inkscape/extensions/inkman/inkman/LICENSE.txt",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/__init__.py",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/archive.py",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/backfoot.py",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/data/__init__.py",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/data/gui.ui",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/data/info.ui",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/data/package.json",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/data/pixmaps/__init__.py",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/data/pixmaps/core_icon.svg",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/data/pixmaps/default.svg",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/data/pixmaps/default_icon.svg",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/data/pixmaps/docs.png",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/data/pixmaps/icon.svg",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/data/pixmaps/module_icon.svg",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/data/pixmaps/not-found.png",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/data/pixmaps/orphan_icon.svg",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/data/pixmaps/star-lots.svg",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/data/pixmaps/star-none.svg",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/data/pixmaps/star-some.svg",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/factory.py",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/gui/__init__.py",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/gui/info.py",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/gui/main.py",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/package.py",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/remote.py",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/target.py",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/targets.py",
-                    "usr/share/inkscape/extensions/inkman/inkman/inkman/utils.py",
-                    "usr/share/inkscape/extensions/inkman/inkman/manage_extensions.inx",
-                    "usr/share/inkscape/extensions/inkman/inkman/manage_extensions.py",
-                    "usr/share/inkscape/extensions/inkman/inkman/tox.ini",
-                    "usr/share/inkscape/extensions/inkscape_follow_link.inx",
-                    "usr/share/inkscape/extensions/inkscape_follow_link.py",
-                    "usr/share/inkscape/extensions/inkweb.js",
-                    "usr/share/inkscape/extensions/inkwebeffect.py",
-                    "usr/share/inkscape/extensions/inset_shadow.inx",
-                    "usr/share/inkscape/extensions/inset_shadow.py",
-                    "usr/share/inkscape/extensions/interp.inx",
-                    "usr/share/inkscape/extensions/interp.py",
-                    "usr/share/inkscape/extensions/interp_att_g.inx",
-                    "usr/share/inkscape/extensions/interp_att_g.py",
-                    "usr/share/inkscape/extensions/jessyInk.js",
-                    "usr/share/inkscape/extensions/jessyInk_core_mouseHandler_noclick.js",
-                    "usr/share/inkscape/extensions/jessyInk_core_mouseHandler_zoomControl.js",
-                    "usr/share/inkscape/extensions/jessyink_autotexts.inx",
-                    "usr/share/inkscape/extensions/jessyink_autotexts.py",
-                    "usr/share/inkscape/extensions/jessyink_effects.inx",
-                    "usr/share/inkscape/extensions/jessyink_effects.py",
-                    "usr/share/inkscape/extensions/jessyink_export.inx",
-                    "usr/share/inkscape/extensions/jessyink_export.py",
-                    "usr/share/inkscape/extensions/jessyink_install.inx",
-                    "usr/share/inkscape/extensions/jessyink_install.py",
-                    "usr/share/inkscape/extensions/jessyink_key_bindings.inx",
-                    "usr/share/inkscape/extensions/jessyink_key_bindings.py",
-                    "usr/share/inkscape/extensions/jessyink_master_slide.inx",
-                    "usr/share/inkscape/extensions/jessyink_master_slide.py",
-                    "usr/share/inkscape/extensions/jessyink_mouse_handler.inx",
-                    "usr/share/inkscape/extensions/jessyink_mouse_handler.py",
-                    "usr/share/inkscape/extensions/jessyink_summary.inx",
-                    "usr/share/inkscape/extensions/jessyink_summary.py",
-                    "usr/share/inkscape/extensions/jessyink_transitions.inx",
-                    "usr/share/inkscape/extensions/jessyink_transitions.py",
-                    "usr/share/inkscape/extensions/jessyink_uninstall.inx",
-                    "usr/share/inkscape/extensions/jessyink_uninstall.py",
-                    "usr/share/inkscape/extensions/jessyink_video.inx",
-                    "usr/share/inkscape/extensions/jessyink_video.py",
-                    "usr/share/inkscape/extensions/jessyink_video.svg",
-                    "usr/share/inkscape/extensions/jessyink_view.inx",
-                    "usr/share/inkscape/extensions/jessyink_view.py",
-                    "usr/share/inkscape/extensions/jitternodes.inx",
-                    "usr/share/inkscape/extensions/jitternodes.py",
-                    "usr/share/inkscape/extensions/layer2png.inx",
-                    "usr/share/inkscape/extensions/layer2png.py",
-                    "usr/share/inkscape/extensions/layers2svgfont.inx",
-                    "usr/share/inkscape/extensions/layers2svgfont.py",
-                    "usr/share/inkscape/extensions/layout_nup.inx",
-                    "usr/share/inkscape/extensions/layout_nup.py",
-                    "usr/share/inkscape/extensions/lindenmayer.inx",
-                    "usr/share/inkscape/extensions/lindenmayer.py",
-                    "usr/share/inkscape/extensions/long_shadow.inx",
-                    "usr/share/inkscape/extensions/long_shadow.py",
-                    "usr/share/inkscape/extensions/lorem_ipsum.inx",
-                    "usr/share/inkscape/extensions/lorem_ipsum.py",
-                    "usr/share/inkscape/extensions/markers_strokepaint.inx",
-                    "usr/share/inkscape/extensions/markers_strokepaint.py",
-                    "usr/share/inkscape/extensions/measure.inx",
-                    "usr/share/inkscape/extensions/measure.py",
-                    "usr/share/inkscape/extensions/media_zip.inx",
-                    "usr/share/inkscape/extensions/media_zip.py",
-                    "usr/share/inkscape/extensions/merge_styles.inx",
-                    "usr/share/inkscape/extensions/merge_styles.py",
-                    "usr/share/inkscape/extensions/new_glyph_layer.inx",
-                    "usr/share/inkscape/extensions/new_glyph_layer.py",
-                    "usr/share/inkscape/extensions/next_glyph_layer.inx",
-                    "usr/share/inkscape/extensions/next_glyph_layer.py",
-                    "usr/share/inkscape/extensions/nicechart.inx",
-                    "usr/share/inkscape/extensions/nicechart.py",
-                    "usr/share/inkscape/extensions/other/clipart/LICENSE.txt",
-                    "usr/share/inkscape/extensions/other/clipart/import_sources.py",
-                    "usr/share/inkscape/extensions/other/clipart/import_web_image.inx",
-                    "usr/share/inkscape/extensions/other/clipart/import_web_image.py",
-                    "usr/share/inkscape/extensions/other/clipart/import_web_image.svg",
-                    "usr/share/inkscape/extensions/other/clipart/import_web_image.ui",
-                    "usr/share/inkscape/extensions/other/clipart/import_web_image_cli.py",
-                    "usr/share/inkscape/extensions/other/clipart/licenses/asl.svg",
-                    "usr/share/inkscape/extensions/other/clipart/licenses/bsd.svg",
-                    "usr/share/inkscape/extensions/other/clipart/licenses/cc-by-nc-sa.svg",
-                    "usr/share/inkscape/extensions/other/clipart/licenses/cc-by-nc.svg",
-                    "usr/share/inkscape/extensions/other/clipart/licenses/cc-by-nd.svg",
-                    "usr/share/inkscape/extensions/other/clipart/licenses/cc-by-sa.png",
-                    "usr/share/inkscape/extensions/other/clipart/licenses/cc-by-sa.svg",
-                    "usr/share/inkscape/extensions/other/clipart/licenses/cc-by.svg",
-                    "usr/share/inkscape/extensions/other/clipart/licenses/cc0.svg",
-                    "usr/share/inkscape/extensions/other/clipart/licenses/gpl.svg",
-                    "usr/share/inkscape/extensions/other/clipart/licenses/mit.svg",
-                    "usr/share/inkscape/extensions/other/clipart/licenses/perm-by.svg",
-                    "usr/share/inkscape/extensions/other/clipart/licenses/perm-nc.svg",
-                    "usr/share/inkscape/extensions/other/clipart/licenses/perm-nd.svg",
-                    "usr/share/inkscape/extensions/other/clipart/licenses/perm-ne.svg",
-                    "usr/share/inkscape/extensions/other/clipart/licenses/perm-notice.svg",
-                    "usr/share/inkscape/extensions/other/clipart/licenses/perm-pd.svg",
-                    "usr/share/inkscape/extensions/other/clipart/licenses/perm-sa.svg",
-                    "usr/share/inkscape/extensions/other/clipart/licenses/unknown.svg",
-                    "usr/share/inkscape/extensions/other/clipart/sources/bioicons.py",
-                    "usr/share/inkscape/extensions/other/clipart/sources/bioicons.svg",
-                    "usr/share/inkscape/extensions/other/clipart/sources/inkscape-web.py",
-                    "usr/share/inkscape/extensions/other/clipart/sources/inkscape-web.svg",
-                    "usr/share/inkscape/extensions/other/clipart/sources/ocal.py",
-                    "usr/share/inkscape/extensions/other/clipart/sources/ocal.svg",
-                    "usr/share/inkscape/extensions/other/clipart/sources/reactome.py",
-                    "usr/share/inkscape/extensions/other/clipart/sources/reactome.svg",
-                    "usr/share/inkscape/extensions/other/clipart/sources/wikimedia.py",
-                    "usr/share/inkscape/extensions/other/clipart/sources/wikimedia.svg",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/LICENSE",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/LICENSES/GPL-2.0-or-later.txt",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/REUSE.toml",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf.inx",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/__init__.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/__main__.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/afinput.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/extract.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/parser/__init__.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/parser/consts.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/parser/enhance.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/parser/extract.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/parser/json_encoder.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/parser/parse.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/parser/sharedaf.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/parser/types.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/parser/utils.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/svg/__init__.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/svg/adjustment.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/svg/convert.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/svg/curve.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/svg/enhance.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/svg/fill.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/svg/raster.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/svg/shape.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/svg/styles.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/svg/text.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/svg/util.py",
-                    "usr/share/inkscape/extensions/other/extension-afdesign/inkaf/utils.py",
-                    "usr/share/inkscape/extensions/other/extension-curve/LICENSE",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn-curve.inx",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn.inx",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn/__init__.py",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn/__main__.py",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn/elements/__init__.py",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn/elements/artboard.py",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn/elements/base.py",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn/elements/group.py",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn/elements/guide.py",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn/elements/image.py",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn/elements/path.py",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn/elements/styles.py",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn/elements/text.py",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn/reader/__init__.py",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn/reader/decode.py",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn/reader/decode_vn.py",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn/reader/extract.py",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn/reader/read.py",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn/reader/text.py",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn/svg/__init__.py",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn/svg/convert.py",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn/utils.py",
-                    "usr/share/inkscape/extensions/other/extension-curve/inkvn/vninput.py",
-                    "usr/share/inkscape/extensions/other/extension-xaml/LICENSE.txt",
-                    "usr/share/inkscape/extensions/other/extension-xaml/docs/svg2xaml.rst",
-                    "usr/share/inkscape/extensions/other/extension-xaml/inkxaml/__init__.py",
-                    "usr/share/inkscape/extensions/other/extension-xaml/inkxaml/export/__init__.py",
-                    "usr/share/inkscape/extensions/other/extension-xaml/inkxaml/export/base.py",
-                    "usr/share/inkscape/extensions/other/extension-xaml/inkxaml/export/config.py",
-                    "usr/share/inkscape/extensions/other/extension-xaml/inkxaml/export/shapes.py",
-                    "usr/share/inkscape/extensions/other/extension-xaml/inkxaml/export/structural.py",
-                    "usr/share/inkscape/extensions/other/extension-xaml/inkxaml/export/text.py",
-                    "usr/share/inkscape/extensions/other/extension-xaml/inkxaml/export/utils.py",
-                    "usr/share/inkscape/extensions/other/extension-xaml/inkxaml/svg2xaml.inx",
-                    "usr/share/inkscape/extensions/other/extension-xaml/inkxaml/svg2xaml.py",
-                    "usr/share/inkscape/extensions/other/extension-xaml/inkxaml/tester.py",
-                    "usr/share/inkscape/extensions/other/extension-xaml/inkxaml/xaml2svg.inx",
-                    "usr/share/inkscape/extensions/other/extension-xaml/inkxaml/xaml2svg.xsl",
-                    "usr/share/inkscape/extensions/other/extension-xaml/inkxaml/xaml2svg/animation.xsl",
-                    "usr/share/inkscape/extensions/other/extension-xaml/inkxaml/xaml2svg/brushes.xsl",
-                    "usr/share/inkscape/extensions/other/extension-xaml/inkxaml/xaml2svg/canvas.xsl",
-                    "usr/share/inkscape/extensions/other/extension-xaml/inkxaml/xaml2svg/geometry.xsl",
-                    "usr/share/inkscape/extensions/other/extension-xaml/inkxaml/xaml2svg/properties.xsl",
-                    "usr/share/inkscape/extensions/other/extension-xaml/inkxaml/xaml2svg/shapes.xsl",
-                    "usr/share/inkscape/extensions/other/extension-xaml/inkxaml/xaml2svg/transform.xsl",
-                    "usr/share/inkscape/extensions/other/extension-xaml/inkxaml/xamlobjects.py",
-                    "usr/share/inkscape/extensions/other/gcodetools/LICENSE.txt",
-                    "usr/share/inkscape/extensions/other/gcodetools/gcodetools.py",
-                    "usr/share/inkscape/extensions/other/gcodetools/gcodetools_about.inx",
-                    "usr/share/inkscape/extensions/other/gcodetools/gcodetools_area.inx",
-                    "usr/share/inkscape/extensions/other/gcodetools/gcodetools_dxf_points.inx",
-                    "usr/share/inkscape/extensions/other/gcodetools/gcodetools_engraving.inx",
-                    "usr/share/inkscape/extensions/other/gcodetools/gcodetools_graffiti.inx",
-                    "usr/share/inkscape/extensions/other/gcodetools/gcodetools_lathe.inx",
-                    "usr/share/inkscape/extensions/other/gcodetools/gcodetools_orientation_points.inx",
-                    "usr/share/inkscape/extensions/other/gcodetools/gcodetools_path_to_gcode.inx",
-                    "usr/share/inkscape/extensions/other/gcodetools/gcodetools_prepare_path_for_plasma.inx",
-                    "usr/share/inkscape/extensions/other/gcodetools/gcodetools_tools_library.inx",
-                    "usr/share/inkscape/extensions/other/templates/icons/celticf.svg",
-                    "usr/share/inkscape/extensions/other/templates/icons/celtick.svg",
-                    "usr/share/inkscape/extensions/other/templates/icons/cross.svg",
-                    "usr/share/inkscape/extensions/other/templates/icons/crown.svg",
-                    "usr/share/inkscape/extensions/other/templates/icons/diamond.svg",
-                    "usr/share/inkscape/extensions/other/templates/icons/droplet.svg",
-                    "usr/share/inkscape/extensions/other/templates/icons/dtarget.svg",
-                    "usr/share/inkscape/extensions/other/templates/icons/dvision.svg",
-                    "usr/share/inkscape/extensions/other/templates/icons/explosion.svg",
-                    "usr/share/inkscape/extensions/other/templates/icons/hive.svg",
-                    "usr/share/inkscape/extensions/other/templates/icons/ktile.svg",
-                    "usr/share/inkscape/extensions/other/templates/icons/lily.svg",
-                    "usr/share/inkscape/extensions/other/templates/icons/rose.svg",
-                    "usr/share/inkscape/extensions/other/templates/icons/target.svg",
-                    "usr/share/inkscape/extensions/other/templates/icons/trellis.svg",
-                    "usr/share/inkscape/extensions/other/templates/icons/tv.svg",
-                    "usr/share/inkscape/extensions/other/templates/icons/unknown.svg",
-                    "usr/share/inkscape/extensions/other/templates/icons/vcross.svg",
-                    "usr/share/inkscape/extensions/other/templates/shape_prefab_01_trellis.svg",
-                    "usr/share/inkscape/extensions/other/templates/shape_prefab_02_diamond.svg",
-                    "usr/share/inkscape/extensions/other/templates/shape_prefab_03_cross.svg",
-                    "usr/share/inkscape/extensions/other/templates/shape_prefab_04_very_cross.svg",
-                    "usr/share/inkscape/extensions/other/templates/shape_prefab_05_target.svg",
-                    "usr/share/inkscape/extensions/other/templates/shape_prefab_06_hive.svg",
-                    "usr/share/inkscape/extensions/other/templates/shape_prefab_07_double_vision.svg",
-                    "usr/share/inkscape/extensions/other/templates/shape_prefab_08_celtic_flower.svg",
-                    "usr/share/inkscape/extensions/other/templates/shape_prefab_09_kitchen_tile.svg",
-                    "usr/share/inkscape/extensions/other/templates/shape_prefab_10_rose.svg",
-                    "usr/share/inkscape/extensions/other/templates/shape_prefab_11_diamond_target.svg",
-                    "usr/share/inkscape/extensions/other/templates/shape_prefab_12_tv_test_pattern.svg",
-                    "usr/share/inkscape/extensions/other/templates/shape_prefab_13_lily.svg",
-                    "usr/share/inkscape/extensions/other/templates/shape_prefab_14_explosion.svg",
-                    "usr/share/inkscape/extensions/other/templates/shape_prefab_15_crown.svg",
-                    "usr/share/inkscape/extensions/other/templates/shape_prefab_16_celtic_knot.svg",
-                    "usr/share/inkscape/extensions/other/templates/shape_prefab_17_droplet.svg",
-                    "usr/share/inkscape/extensions/other/templates/template_shape_prefab.inx",
-                    "usr/share/inkscape/extensions/other/templates/template_shape_prefab.py",
-                    "usr/share/inkscape/extensions/output_scour.inx",
-                    "usr/share/inkscape/extensions/output_scour.py",
-                    "usr/share/inkscape/extensions/output_scour.svg",
-                    "usr/share/inkscape/extensions/param_curves.inx",
-                    "usr/share/inkscape/extensions/param_curves.py",
-                    "usr/share/inkscape/extensions/path_envelope.inx",
-                    "usr/share/inkscape/extensions/path_envelope.py",
-                    "usr/share/inkscape/extensions/path_mesh_m2p.inx",
-                    "usr/share/inkscape/extensions/path_mesh_m2p.py",
-                    "usr/share/inkscape/extensions/path_mesh_p2m.inx",
-                    "usr/share/inkscape/extensions/path_mesh_p2m.py",
-                    "usr/share/inkscape/extensions/path_number_nodes.inx",
-                    "usr/share/inkscape/extensions/path_number_nodes.py",
-                    "usr/share/inkscape/extensions/path_to_absolute.inx",
-                    "usr/share/inkscape/extensions/path_to_absolute.py",
-                    "usr/share/inkscape/extensions/pathmodifier.py",
-                    "usr/share/inkscape/extensions/patternalongpath.inx",
-                    "usr/share/inkscape/extensions/patternalongpath.py",
-                    "usr/share/inkscape/extensions/pdflatex.inx",
-                    "usr/share/inkscape/extensions/pdflatex.py",
-                    "usr/share/inkscape/extensions/perfectboundcover.inx",
-                    "usr/share/inkscape/extensions/perfectboundcover.py",
-                    "usr/share/inkscape/extensions/perspective.inx",
-                    "usr/share/inkscape/extensions/perspective.py",
-                    "usr/share/inkscape/extensions/pixelsnap.inx",
-                    "usr/share/inkscape/extensions/pixelsnap.py",
-                    "usr/share/inkscape/extensions/plotter.inx",
-                    "usr/share/inkscape/extensions/plotter.py",
-                    "usr/share/inkscape/extensions/polyhedron_3d.inx",
-                    "usr/share/inkscape/extensions/polyhedron_3d.py",
-                    "usr/share/inkscape/extensions/previous_glyph_layer.inx",
-                    "usr/share/inkscape/extensions/previous_glyph_layer.py",
-                    "usr/share/inkscape/extensions/printing_marks.inx",
-                    "usr/share/inkscape/extensions/printing_marks.py",
-                    "usr/share/inkscape/extensions/ps_input.inx",
-                    "usr/share/inkscape/extensions/ps_input.py",
-                    "usr/share/inkscape/extensions/raster_output_jpg.inx",
-                    "usr/share/inkscape/extensions/raster_output_jpg.py",
-                    "usr/share/inkscape/extensions/raster_output_jpg.svg",
-                    "usr/share/inkscape/extensions/raster_output_png.inx",
-                    "usr/share/inkscape/extensions/raster_output_png.py",
-                    "usr/share/inkscape/extensions/raster_output_tiff.inx",
-                    "usr/share/inkscape/extensions/raster_output_tiff.py",
-                    "usr/share/inkscape/extensions/raster_output_webp.inx",
-                    "usr/share/inkscape/extensions/raster_output_webp.py",
-                    "usr/share/inkscape/extensions/render_alphabetsoup.inx",
-                    "usr/share/inkscape/extensions/render_alphabetsoup.py",
-                    "usr/share/inkscape/extensions/render_alphabetsoup_config.py",
-                    "usr/share/inkscape/extensions/render_barcode.inx",
-                    "usr/share/inkscape/extensions/render_barcode.py",
-                    "usr/share/inkscape/extensions/render_barcode_datamatrix.inx",
-                    "usr/share/inkscape/extensions/render_barcode_datamatrix.py",
-                    "usr/share/inkscape/extensions/render_barcode_qrcode.inx",
-                    "usr/share/inkscape/extensions/render_barcode_qrcode.py",
-                    "usr/share/inkscape/extensions/render_gear_rack.inx",
-                    "usr/share/inkscape/extensions/render_gear_rack.py",
-                    "usr/share/inkscape/extensions/render_gears.inx",
-                    "usr/share/inkscape/extensions/render_gears.py",
-                    "usr/share/inkscape/extensions/replace_font.inx",
-                    "usr/share/inkscape/extensions/replace_font.py",
-                    "usr/share/inkscape/extensions/restack.inx",
-                    "usr/share/inkscape/extensions/restack.py",
-                    "usr/share/inkscape/extensions/rtree.inx",
-                    "usr/share/inkscape/extensions/rtree.py",
-                    "usr/share/inkscape/extensions/rubberstretch.inx",
-                    "usr/share/inkscape/extensions/rubberstretch.py",
-                    "usr/share/inkscape/extensions/scribus_export_pdf.inx",
-                    "usr/share/inkscape/extensions/scribus_export_pdf.py",
-                    "usr/share/inkscape/extensions/seamless_pattern.svg",
-                    "usr/share/inkscape/extensions/setup_typography_canvas.inx",
-                    "usr/share/inkscape/extensions/setup_typography_canvas.py",
-                    "usr/share/inkscape/extensions/spirograph.inx",
-                    "usr/share/inkscape/extensions/spirograph.py",
-                    "usr/share/inkscape/extensions/straightseg.inx",
-                    "usr/share/inkscape/extensions/straightseg.py",
-                    "usr/share/inkscape/extensions/svg2fxg.inx",
-                    "usr/share/inkscape/extensions/svg2fxg.xsl",
-                    "usr/share/inkscape/extensions/svg_fonts/EMSAllure.svg",
-                    "usr/share/inkscape/extensions/svg_fonts/EMSElfin.svg",
-                    "usr/share/inkscape/extensions/svg_fonts/EMSFelix.svg",
-                    "usr/share/inkscape/extensions/svg_fonts/EMSNixish.svg",
-                    "usr/share/inkscape/extensions/svg_fonts/EMSNixishItalic.svg",
-                    "usr/share/inkscape/extensions/svg_fonts/EMSOsmotron.svg",
-                    "usr/share/inkscape/extensions/svg_fonts/EMSReadability.svg",
-                    "usr/share/inkscape/extensions/svg_fonts/EMSReadabilityItalic.svg",
-                    "usr/share/inkscape/extensions/svg_fonts/EMSTech.svg",
-                    "usr/share/inkscape/extensions/svg_fonts/HersheyGothEnglish.svg",
-                    "usr/share/inkscape/extensions/svg_fonts/HersheySans1.svg",
-                    "usr/share/inkscape/extensions/svg_fonts/HersheySansMed.svg",
-                    "usr/share/inkscape/extensions/svg_fonts/HersheyScript1.svg",
-                    "usr/share/inkscape/extensions/svg_fonts/HersheyScriptMed.svg",
-                    "usr/share/inkscape/extensions/svg_fonts/HersheySerifBold.svg",
-                    "usr/share/inkscape/extensions/svg_fonts/HersheySerifBoldItalic.svg",
-                    "usr/share/inkscape/extensions/svg_fonts/HersheySerifMed.svg",
-                    "usr/share/inkscape/extensions/svg_fonts/HersheySerifMedItalic.svg",
-                    "usr/share/inkscape/extensions/svg_fonts/OFL.txt",
-                    "usr/share/inkscape/extensions/svgcalendar.inx",
-                    "usr/share/inkscape/extensions/svgcalendar.py",
-                    "usr/share/inkscape/extensions/svgfont2layers.inx",
-                    "usr/share/inkscape/extensions/svgfont2layers.py",
-                    "usr/share/inkscape/extensions/synfig_fileformat.py",
-                    "usr/share/inkscape/extensions/synfig_output.inx",
-                    "usr/share/inkscape/extensions/synfig_output.py",
-                    "usr/share/inkscape/extensions/synfig_prepare.py",
-                    "usr/share/inkscape/extensions/tar_layers.inx",
-                    "usr/share/inkscape/extensions/tar_layers.py",
-                    "usr/share/inkscape/extensions/template.py",
-                    "usr/share/inkscape/extensions/template_business_card.inx",
-                    "usr/share/inkscape/extensions/template_dvd_cover.inx",
-                    "usr/share/inkscape/extensions/template_dvd_cover.py",
-                    "usr/share/inkscape/extensions/template_seamless_pattern.inx",
-                    "usr/share/inkscape/extensions/template_seamless_pattern.py",
-                    "usr/share/inkscape/extensions/text_braille.inx",
-                    "usr/share/inkscape/extensions/text_braille.py",
-                    "usr/share/inkscape/extensions/text_extract.inx",
-                    "usr/share/inkscape/extensions/text_extract.py",
-                    "usr/share/inkscape/extensions/text_flipcase.inx",
-                    "usr/share/inkscape/extensions/text_flipcase.py",
-                    "usr/share/inkscape/extensions/text_lowercase.inx",
-                    "usr/share/inkscape/extensions/text_lowercase.py",
-                    "usr/share/inkscape/extensions/text_merge.inx",
-                    "usr/share/inkscape/extensions/text_merge.py",
-                    "usr/share/inkscape/extensions/text_randomcase.inx",
-                    "usr/share/inkscape/extensions/text_randomcase.py",
-                    "usr/share/inkscape/extensions/text_sentencecase.inx",
-                    "usr/share/inkscape/extensions/text_sentencecase.py",
-                    "usr/share/inkscape/extensions/text_split.inx",
-                    "usr/share/inkscape/extensions/text_split.py",
-                    "usr/share/inkscape/extensions/text_titlecase.inx",
-                    "usr/share/inkscape/extensions/text_titlecase.py",
-                    "usr/share/inkscape/extensions/text_uppercase.inx",
-                    "usr/share/inkscape/extensions/text_uppercase.py",
-                    "usr/share/inkscape/extensions/tools/generate_argparse_conf.py",
-                    "usr/share/inkscape/extensions/triangle.inx",
-                    "usr/share/inkscape/extensions/triangle.py",
-                    "usr/share/inkscape/extensions/twirl.inx",
-                    "usr/share/inkscape/extensions/twirl.py",
-                    "usr/share/inkscape/extensions/typst_formula.inx",
-                    "usr/share/inkscape/extensions/typst_formula.py",
-                    "usr/share/inkscape/extensions/ungroup_deep.inx",
-                    "usr/share/inkscape/extensions/ungroup_deep.py",
-                    "usr/share/inkscape/extensions/voronoi.py",
-                    "usr/share/inkscape/extensions/voronoi_diagram.inx",
-                    "usr/share/inkscape/extensions/voronoi_diagram.py",
-                    "usr/share/inkscape/extensions/voronoi_fill.inx",
-                    "usr/share/inkscape/extensions/voronoi_fill.py",
-                    "usr/share/inkscape/extensions/web_interactive_mockup.inx",
-                    "usr/share/inkscape/extensions/web_interactive_mockup.py",
-                    "usr/share/inkscape/extensions/web_set_att.inx",
-                    "usr/share/inkscape/extensions/web_set_att.py",
-                    "usr/share/inkscape/extensions/web_transmit_att.inx",
-                    "usr/share/inkscape/extensions/web_transmit_att.py",
-                    "usr/share/inkscape/extensions/webslicer_create_group.inx",
-                    "usr/share/inkscape/extensions/webslicer_create_group.py",
-                    "usr/share/inkscape/extensions/webslicer_create_rect.inx",
-                    "usr/share/inkscape/extensions/webslicer_create_rect.py",
-                    "usr/share/inkscape/extensions/webslicer_effect.py",
-                    "usr/share/inkscape/extensions/webslicer_export.inx",
-                    "usr/share/inkscape/extensions/webslicer_export.py",
-                    "usr/share/inkscape/extensions/wireframe_sphere.inx",
-                    "usr/share/inkscape/extensions/wireframe_sphere.py",
-                    "usr/share/inkscape/filters/filters.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/-common.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/adjust_alpha.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/adjust_hue.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/adjust_lightness.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/adjust_saturation.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/arc.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/box.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/calligraphy.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/connector.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/cursor-delete.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/cursor-union.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/cursors.css",
-                    "usr/share/inkscape/icons/hicolor/cursors/dropper-drop-fill.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/dropper-drop-stroke.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/dropper-pick-fill.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/dropper-pick-stroke.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/eraser.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/flood.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/geometric.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/gradient-add-stop.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/gradient-add.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/gradient-drag-stop.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/gradient-over-stop.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/gradient.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/measure.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/mesh-add.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/mesh.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/node-dragging.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/node-mouseover.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/node.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/object-pick.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/page-dragging.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/page-draw.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/page-mouseover.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/page-resize.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/page-resizing.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/pen.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/pencil.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/rect.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/rotate.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/select-dragging.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/select-mouseover.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/select.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/spiral.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/spray.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/star.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/text-insert.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/text.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/tweak-attract.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/tweak-color.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/tweak-inset.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/tweak-less.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/tweak-more.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/tweak-move-in.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/tweak-move-jitter.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/tweak-move-out.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/tweak-move.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/tweak-outset.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/tweak-push.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/tweak-repel.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/tweak-rotate-clockwise.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/tweak-rotate-counterclockwise.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/tweak-roughen.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/tweak-scale-down.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/tweak-scale-up.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/zoom-in.svg",
-                    "usr/share/inkscape/icons/hicolor/cursors/zoom-out.svg",
-                    "usr/share/inkscape/icons/hicolor/index.theme",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/align-horizontal-baseline.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/align-horizontal-center.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/align-horizontal-left-to-anchor.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/align-horizontal-left.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/align-horizontal-node.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/align-horizontal-right-to-anchor.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/align-horizontal-right.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/align-on-canvas.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/align-sel-as-group.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/align-vertical-baseline.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/align-vertical-bottom-to-anchor.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/align-vertical-bottom.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/align-vertical-center.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/align-vertical-node.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/align-vertical-top-to-anchor.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/align-vertical-top.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/arrange-circular.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/arrange-grid.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/attach-path.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/bad-marker.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/bend-path.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/bitmap-trace.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/bool-op.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/bounding-box.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/boundingbox_bottom.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/boundingbox_bottom_left.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/boundingbox_bottom_right.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/boundingbox_center.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/boundingbox_left.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/boundingbox_right.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/boundingbox_top.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/boundingbox_top_left.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/boundingbox_top_right.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/bspline.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/bug.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/clipboard-copy.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/clone-original.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/close-button.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/close.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/color-fill.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/color-filters.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/color-gradient.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/color-management-off.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/color-management.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/color-palette.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/color-picker.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/color-selector-cms.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/color-selector-cmyk.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/color-selector-hsluv.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/color-selector-hsx.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/color-selector-okhsl.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/color-selector-rgb.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/color-selector-wheel.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/color-tag.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/color-wheel.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/cols.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/connector-avoid.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/connector-ignore.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/connector-orthogonal.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/construct-grid.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/copy-rotate.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/corners.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/curvestitching.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dashed-stroke.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-align-and-distribute.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-extensions.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-fill-and-stroke.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-filters.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-geometry.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-icon-preview.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-input-devices.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-layers.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-memory.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-messages.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-object-properties.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-objects.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-paint-server.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-path-effects.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-rows-and-columns.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-scripts.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-selectors.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-svg-font.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-templates.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-text-and-font.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-tile-clones.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-transform.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dialog-xml-editor.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/display-alt.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/display-enhance-stroke-alt.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/display-enhance-stroke.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/display-no-filter-alt.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/display-no-filter.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/display-outline-alt.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/display-outline-overlay-alt.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/display-outline-overlay.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/display-outline.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/display.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/distribute-graph-directed.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/distribute-graph.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/distribute-horizontal-baseline.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/distribute-horizontal-center.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/distribute-horizontal-gaps.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/distribute-horizontal-left.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/distribute-horizontal-node.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/distribute-horizontal-right.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/distribute-randomize.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/distribute-remove-overlaps.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/distribute-unclump.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/distribute-vertical-baseline.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/distribute-vertical-bottom.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/distribute-vertical-center.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/distribute-vertical-gaps.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/distribute-vertical-node.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/distribute-vertical-top.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/dnd.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/document-cleanup.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/document-export.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/document-import-web.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/document-import.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/document-metadata.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/document-new.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/document-open.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/document-print.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/document-properties.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/document-resources.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/document-revert.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/document-save.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-booleans.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-calligraphic.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-connector.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-cuboid.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-ellipse-arc.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-ellipse-chord.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-ellipse-segment.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-ellipse-whole.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-ellipse.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-eraser-delete-objects.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-eraser.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-freehand.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-geometry-angle-bisector.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-geometry-circle-from-radius.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-geometry-circle-from-three-points.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-geometry-inactive.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-geometry-line-parallel.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-geometry-line-perpendicular.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-geometry-line-segment.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-geometry-mirror.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-geometry-set-bounding-box.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-geometry-show-measuring-info.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-geometry.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-path.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-polygon-star.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-polygon.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-rectangle.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-spiral.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-star-outline.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-star.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-text.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-trace-background.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-use-pressure.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/draw-use-tilt.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-clear-value.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-clone-link-lpe.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-clone-link.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-clone-unlink.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-clone.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-copy.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-cut.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-delete.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-duplicate.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-paste-height-separately.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-paste-height.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-paste-in-place.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-paste-size-separately.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-paste-size.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-paste-style.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-paste-width-separately.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-paste-width.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-paste.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-redo.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-select-all-layers.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-select-all.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-select-invert.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-select-none.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-select-original.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-select-same-fill-and-stroke.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-select-same-fill.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-select-same-object-type.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-select-same-stroke-color.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-select-same-stroke-style.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-undo-history.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit-undo.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/edit.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/ellipse-5pts.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/embrodery-stitch.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/empty-icon.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/enter.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/entries-linked.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/entries-unlinked.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/envelope.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/exchange-positions-clockwise.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/exchange-positions-zorder.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/exchange-positions.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/experimental-outline.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/experimental.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/export-multi.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/export-single.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/feBlend-icon.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/feColorMatrix-icon.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/feComponentTransfer-icon.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/feComposite-icon.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/feConvolveMatrix-icon.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/feDiffuseLighting-icon.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/feDisplacementMap-icon.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/feFlood-icon.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/feGaussianBlur-icon.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/feImage-icon.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/feMerge-icon.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/feMorphology-icon.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/feOffset-icon.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/feSpecularLighting-icon.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/feTile-icon.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/feTurbulence-icon.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/file-link.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/fill-between-many.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/fill-between-strokes.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/fill-rule-even-odd.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/fill-rule-nonzero.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/fillet-chamfer.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/filter.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/flatten-down.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/flatten.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/font_collections.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/format-indent-less.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/format-indent-more.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/frmt-text-direction-horizontal.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/frmt-text-direction-r2l.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/frmt-text-direction-vertical-lr.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/frmt-text-direction-vertical.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/gap-random-x.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/gap-random-y.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/gear.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/gears.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/generic-font.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/glyph-copy-from.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/glyph-edit.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/glyph-grid.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/glyph-list.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/go-down.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/go-up.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/gradient-library.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/gradient-spread-pad.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/gradient-spread-reflect.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/gradient-spread-repeat.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/grayscale-mode.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/grid-axonometric.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/grid-modular.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/grid-rectangular.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/guides.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/hamburger-menu.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/hatches.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/help-contents.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/help-keyboard-shortcuts.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/horizontal.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/image-missing.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/info-outline.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/info.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/inkscape-logo.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/interactive_simplify.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/interpolate-points.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/interpolate-rotate-both.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/interpolate-rotate-none.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/interpolate-rotate-x.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/interpolate-rotate-y.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/interpolate-scale-both.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/interpolate-scale-none.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/interpolate-scale-x.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/interpolate-scale-y.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/interpolate.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/join-type.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/knot.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/lattice2.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/layer-bottom.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/layer-delete.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/layer-duplicate.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/layer-lower.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/layer-new.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/layer-next.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/layer-previous.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/layer-raise.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/layer-rename.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/layer-top.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/layout-auto.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/layout-horizontal.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/layout-vertical.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/list-add-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/list-remove-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/lpe-connector.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/markers.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/matrix-2d.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/measure-segments.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/mesh-gradient-fit.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/mesh-gradient.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/minus.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/mirror-symmetry.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/mirroring-0000.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/mirroring-0001.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/mirroring-0010.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/mirroring-0011.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/mirroring-0100.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/mirroring-0101.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/mirroring-0110.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/mirroring-0111.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/mirroring-1000.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/mirroring-1001.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/mirroring-1010.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/mirroring-1011.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/mirroring-1100.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/mirroring-1101.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/mirroring-1110.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/mirroring-1111.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/missing-element.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/no-marker.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/node-add.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/node-break.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/node-delete-segment.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/node-delete.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/node-join-segment.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/node-join.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/node-segment-curve.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/node-segment-line.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/node-transform.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/node-type-auto-smooth.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/node-type-cusp.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/node-type-smooth.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/node-type-symmetric.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/node_insert_max_x.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/node_insert_max_y.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/node_insert_min_x.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/node_insert_min_y.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/none.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-blend-mode-normal.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-blend-mode.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-columns.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-fill.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-flip-hor.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-flip-horizontal.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-flip-ver.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-flip-vertical.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-group.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-hidden.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-level.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-locked.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-opaque.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-pick.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-rotate-left.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-rotate-right.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-rows.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-select.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-stroke-style.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-stroke.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-to-path.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-translucent-blend-mode.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-translucent.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-transparent.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-tweak-attract.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-tweak-blur.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-tweak-duplicate.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-tweak-jitter-color.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-tweak-paint.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-tweak-push.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-tweak-randomize.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-tweak-rotate.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-tweak-shrink.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-ungroup-pop-selection.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-ungroup.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-unlocked.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/object-visible.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/off-outline.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/off.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/offset.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/on-outline.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/on.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/orient-angle.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/orient-auto-reverse.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/orient-auto.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/out-of-gamut-icon.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/overlay-clip.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/overlay-clipmask.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/overlay-mask.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/pack-less.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/pack-more.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/page-landscape.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/page-portrait.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/pages-add.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/pages-move-toggle.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/pages-order-backwards.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/pages-order-forwards.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/pages-remove.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/pages-resize.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/paint-gradient-conical.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/paint-gradient-linear.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/paint-gradient-mesh.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/paint-gradient-radial.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/paint-none.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/paint-order-fms.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/paint-order-fsm.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/paint-order-mfs.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/paint-order-msf.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/paint-order-sfm.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/paint-order-smf.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/paint-pattern.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/paint-solid.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/paint-swatch.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/paint-unknown.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/panel-left.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-break-apart.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-clip-edit.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-combine.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-cut.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-difference.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-division.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-effect-parameter-next.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-exclusion.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-flatten.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-fracture.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-inset.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-intersection.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-mask-edit.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-mode-bezier.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-mode-bspline.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-mode-polyline-paraxial.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-mode-polyline.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-mode-spiro.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-offset-dynamic.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-offset-linked.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-outset.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-reverse.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-simplify.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-split.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-tweak-attract.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-tweak-push.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-tweak-roughen.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-tweak-shrink.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/path-union.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/perspective-envelope.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/perspective-parallel.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/pixelart-trace.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/play.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/plus.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/powerclip.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/powermask.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/powerstroke.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/preferences-system.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/preview-mode.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/pts2ellipse.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/randomize.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/rectangle-make-corners-round.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/rectangle-make-corners-sharp.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/remove-color.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/reset-settings.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/reset.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/rotate-random.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/rough-hatches.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/roughen.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/rounding.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/rows.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/ruler.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/scale-linked.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/scale-random.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/scale-unlinked.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/searching.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/selection-bottom.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/selection-lower.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/selection-make-bitmap-copy.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/selection-move-to-layer-above.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/selection-move-to-layer-below.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/selection-move-to-layer.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/selection-raise.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/selection-top.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/selection-touch.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/settings.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shape-arc.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shape-circle.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shape-clone.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shape-ellipse.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shape-group.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shape-image.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shape-item.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shape-layer.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shape-link.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shape-path.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shape-polygon.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shape-rect.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shape-spiral.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shape-star.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shape-switch.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shape-symbol.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shape-text-data.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shape-text-flow.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shape-text.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shape-unknown.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shapebuilder-tool-difference.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/shapebuilder-tool-union.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/show-bounding-box.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/show-dialogs.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/show-grid.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/show-guides.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/show-handles.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/show-node-handles.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/show-path-outline.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/show-sources.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/simplify.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/skeletal.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/sketch.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/slice.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-alignment-self.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-alignment.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-bounding-box-center.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-bounding-box-corners.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-bounding-box-edges.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-bounding-box-midpoints.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-bounding-box.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-distribution.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-grid-guide-intersections.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-lines-perpendicular.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-lines-tangential.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-nodes-center.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-nodes-cusp.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-nodes-intersection.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-nodes-midpoint.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-nodes-path.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-nodes-rotation-center.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-nodes-smooth.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-nodes.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-others.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-page.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap-text-baseline.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/snap.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/sort-alphabetically.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/sort-by-weight.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/sort-by-width.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/spiro.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/spray-mode-clone.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/spray-mode-copy.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/spray-mode-union.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/sticky_zoom.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/stroke-cap-butt.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/stroke-cap-round.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/stroke-cap-square.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/stroke-join-bevel.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/stroke-join-miter.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/stroke-join-round.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/stroke-to-path.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/swatches.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/switch-off.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/switch-on.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/symbol-bigger.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/symbols.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/taper-stroke.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/text-convert-to-regular.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/text-flow-into-frame.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/text-flow-subtract-frame.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/text-orientation-auto.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/text-orientation-sideways.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/text-orientation-upright.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/text-put-on-path.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/text-remove-from-path.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/text-unflow.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/text-unkern.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/text_horz_kern.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/text_letter_spacing.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/text_line_spacing.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/text_outer_style.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/text_rotation.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/text_subscript.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/text_superscript.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/text_vert_kern.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/text_word_spacing.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/tiling.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/too-much-ink-icon.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/tool-measure.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/tool-node-editor.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/tool-pages.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/tool-pointer.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/tool-spray.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/tool-tweak.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/transform-2pts.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/transform-affect-gradient.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/transform-affect-pattern.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/transform-affect-rounded-corners.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/transform-affect-stroke.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/transform-move-horizontal.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/transform-move-vertical.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/transform-rotate.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/transform-scale-horizontal.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/transform-scale-vertical.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/transform-skew-horizontal.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/transform-skew-vertical.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/vertical.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/view-fullscreen.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/vonkoch.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/window-new.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/window-next.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/window-previous.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/xml-attribute-delete.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/xml-element-new.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/xml-node-delete.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/xml-node-duplicate.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/xml-text-new.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/zoom-center-page.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/zoom-double-size.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/zoom-fit-drawing.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/zoom-fit-page.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/zoom-fit-selection.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/zoom-fit-width.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/zoom-half-size.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/zoom-in.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/zoom-next.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/zoom-original.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/zoom-out.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/zoom-previous.svg",
-                    "usr/share/inkscape/icons/hicolor/scalable/actions/zoom.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/align-horizontal-baseline-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/align-horizontal-center-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/align-horizontal-left-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/align-horizontal-left-to-anchor-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/align-horizontal-node-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/align-horizontal-right-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/align-horizontal-right-to-anchor-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/align-on-canvas-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/align-sel-as-group-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/align-vertical-baseline-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/align-vertical-bottom-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/align-vertical-bottom-to-anchor-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/align-vertical-center-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/align-vertical-node-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/align-vertical-top-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/align-vertical-top-to-anchor-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/arrange-circular-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/arrange-grid-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/attach-path-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/bad-marker-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/bend-path-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/bitmap-trace-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/bool-op-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/bounding-box-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/boundingbox_bottom-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/boundingbox_bottom_left-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/boundingbox_bottom_right-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/boundingbox_center-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/boundingbox_left-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/boundingbox_right-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/boundingbox_top-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/boundingbox_top_left-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/boundingbox_top_right-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/bspline-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/bug-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/clipboard-copy-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/clone-original-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/close-button-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/close-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/color-fill-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/color-filters-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/color-gradient-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/color-management-off-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/color-management-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/color-palette-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/color-picker-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/color-selector-cms-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/color-selector-cmyk-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/color-selector-hsluv-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/color-selector-hsx-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/color-selector-okhsl-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/color-selector-rgb-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/color-selector-wheel-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/color-tag-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/color-wheel-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/cols-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/connector-avoid-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/connector-ignore-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/connector-orthogonal-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/construct-grid-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/copy-rotate-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/corners-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/curvestitching-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dashed-stroke-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-align-and-distribute-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-extensions-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-fill-and-stroke-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-filters-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-geometry-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-icon-preview-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-input-devices-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-layers-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-memory-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-messages-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-object-properties-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-objects-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-paint-server-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-path-effects-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-rows-and-columns-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-scripts-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-selectors-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-svg-font-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-templates-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-text-and-font-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-tile-clones-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-transform-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dialog-xml-editor-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/display-alt-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/display-enhance-stroke-alt-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/display-enhance-stroke-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/display-no-filter-alt-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/display-no-filter-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/display-outline-alt-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/display-outline-overlay-alt-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/display-outline-overlay-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/display-outline-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/display-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/distribute-graph-directed-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/distribute-graph-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/distribute-horizontal-baseline-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/distribute-horizontal-center-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/distribute-horizontal-gaps-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/distribute-horizontal-left-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/distribute-horizontal-node-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/distribute-horizontal-right-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/distribute-randomize-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/distribute-remove-overlaps-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/distribute-unclump-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/distribute-vertical-baseline-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/distribute-vertical-bottom-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/distribute-vertical-center-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/distribute-vertical-gaps-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/distribute-vertical-node-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/distribute-vertical-top-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/dnd-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/document-cleanup-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/document-export-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/document-import-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/document-import-web-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/document-metadata-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/document-new-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/document-open-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/document-print-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/document-properties-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/document-resources-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/document-revert-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/document-save-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-booleans-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-calligraphic-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-connector-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-cuboid-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-ellipse-arc-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-ellipse-chord-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-ellipse-segment-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-ellipse-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-ellipse-whole-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-eraser-delete-objects-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-eraser-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-freehand-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-geometry-angle-bisector-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-geometry-circle-from-radius-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-geometry-circle-from-three-points-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-geometry-inactive-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-geometry-line-parallel-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-geometry-line-perpendicular-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-geometry-line-segment-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-geometry-mirror-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-geometry-set-bounding-box-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-geometry-show-measuring-info-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-geometry-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-path-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-polygon-star-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-polygon-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-rectangle-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-spiral-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-star-outline-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-star-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-text-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-trace-background-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-use-pressure-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/draw-use-tilt-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-clear-value-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-clone-link-lpe-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-clone-link-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-clone-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-clone-unlink-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-copy-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-cut-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-delete-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-duplicate-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-paste-height-separately-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-paste-height-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-paste-in-place-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-paste-size-separately-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-paste-size-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-paste-style-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-paste-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-paste-width-separately-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-paste-width-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-redo-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-select-all-layers-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-select-all-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-select-invert-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-select-none-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-select-original-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-select-same-fill-and-stroke-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-select-same-fill-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-select-same-object-type-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-select-same-stroke-color-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-select-same-stroke-style-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-undo-history-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/edit-undo-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/ellipse-5pts-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/embrodery-stitch-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/empty-icon-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/enter-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/entries-linked-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/entries-unlinked-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/envelope-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/exchange-positions-clockwise-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/exchange-positions-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/exchange-positions-zorder-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/experimental-outline-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/experimental-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/export-multi-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/export-single-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/feBlend-icon-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/feColorMatrix-icon-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/feComponentTransfer-icon-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/feComposite-icon-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/feConvolveMatrix-icon-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/feDiffuseLighting-icon-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/feDisplacementMap-icon-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/feFlood-icon-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/feGaussianBlur-icon-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/feImage-icon-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/feMerge-icon-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/feMorphology-icon-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/feOffset-icon-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/feSpecularLighting-icon-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/feTile-icon-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/feTurbulence-icon-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/file-link-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/fill-between-many-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/fill-between-strokes-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/fill-rule-even-odd-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/fill-rule-nonzero-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/fillet-chamfer-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/filter-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/flatten-down-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/flatten-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/font_collections-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/format-indent-less-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/format-indent-more-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/frmt-text-direction-horizontal-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/frmt-text-direction-r2l-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/frmt-text-direction-vertical-lr-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/frmt-text-direction-vertical-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/gap-random-x-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/gap-random-y-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/gear-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/gears-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/generic-font-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/glyph-copy-from-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/glyph-edit-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/glyph-grid-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/glyph-list-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/go-down-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/go-up-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/gradient-library-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/gradient-spread-pad-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/gradient-spread-reflect-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/gradient-spread-repeat-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/grayscale-mode-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/grid-axonometric-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/grid-modular-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/grid-rectangular-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/guides-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/hamburger-menu-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/hatches-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/help-contents-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/help-keyboard-shortcuts-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/horizontal-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/image-missing-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/info-outline-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/info-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/inkscape-logo-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/interactive_simplify-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/interpolate-points-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/interpolate-rotate-both-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/interpolate-rotate-none-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/interpolate-rotate-x-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/interpolate-rotate-y-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/interpolate-scale-both-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/interpolate-scale-none-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/interpolate-scale-x-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/interpolate-scale-y-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/interpolate-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/join-type-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/knot-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/lattice2-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/layer-bottom-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/layer-delete-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/layer-duplicate-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/layer-lower-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/layer-new-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/layer-next-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/layer-previous-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/layer-raise-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/layer-rename-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/layer-top-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/layout-auto-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/layout-horizontal-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/layout-vertical-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/list-add-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/list-remove-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/lpe-connector-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/markers-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/matrix-2d-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/measure-segments-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/mesh-gradient-fit-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/mesh-gradient-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/minus-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/mirror-symmetry-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/mirroring-0000-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/mirroring-0001-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/mirroring-0010-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/mirroring-0011-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/mirroring-0100-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/mirroring-0101-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/mirroring-0110-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/mirroring-0111-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/mirroring-1000-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/mirroring-1001-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/mirroring-1010-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/mirroring-1011-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/mirroring-1100-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/mirroring-1101-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/mirroring-1110-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/mirroring-1111-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/missing-element-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/no-marker-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/node-add-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/node-break-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/node-delete-segment-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/node-delete-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/node-join-segment-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/node-join-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/node-segment-curve-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/node-segment-line-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/node-transform-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/node-type-auto-smooth-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/node-type-cusp-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/node-type-smooth-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/node-type-symmetric-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/node_insert_max_x-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/node_insert_max_y-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/node_insert_min_x-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/node_insert_min_y-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/none-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-blend-mode-normal-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-blend-mode-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-columns-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-fill-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-flip-hor-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-flip-horizontal-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-flip-ver-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-flip-vertical-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-group-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-hidden-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-level-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-locked-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-opaque-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-pick-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-rotate-left-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-rotate-right-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-rows-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-select-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-stroke-style-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-stroke-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-to-path-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-translucent-blend-mode-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-translucent-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-transparent-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-tweak-attract-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-tweak-blur-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-tweak-duplicate-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-tweak-jitter-color-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-tweak-paint-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-tweak-push-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-tweak-randomize-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-tweak-rotate-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-tweak-shrink-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-ungroup-pop-selection-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-ungroup-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-unlocked-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/object-visible-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/off-outline-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/off-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/offset-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/on-outline-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/on-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/orient-angle-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/orient-auto-reverse-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/orient-auto-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/out-of-gamut-icon-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/overlay-clip-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/overlay-clipmask-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/overlay-mask-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/pack-less-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/pack-more-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/page-landscape-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/page-portrait-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/pages-add-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/pages-move-toggle-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/pages-order-backwards-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/pages-order-forwards-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/pages-remove-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/pages-resize-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/paint-gradient-conical-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/paint-gradient-linear-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/paint-gradient-mesh-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/paint-gradient-radial-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/paint-none-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/paint-order-fms-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/paint-order-fsm-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/paint-order-mfs-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/paint-order-msf-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/paint-order-sfm-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/paint-order-smf-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/paint-pattern-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/paint-solid-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/paint-swatch-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/paint-unknown-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/panel-left-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-break-apart-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-clip-edit-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-combine-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-cut-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-difference-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-division-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-effect-parameter-next-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-exclusion-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-flatten-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-fracture-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-inset-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-intersection-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-mask-edit-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-mode-bezier-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-mode-bspline-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-mode-polyline-paraxial-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-mode-polyline-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-mode-spiro-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-offset-dynamic-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-offset-linked-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-outset-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-reverse-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-simplify-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-split-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-tweak-attract-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-tweak-push-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-tweak-roughen-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-tweak-shrink-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/path-union-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/perspective-envelope-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/perspective-parallel-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/pixelart-trace-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/play-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/plus-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/powerclip-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/powermask-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/powerstroke-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/preferences-system-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/preview-mode-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/pts2ellipse-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/randomize-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/rectangle-make-corners-round-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/rectangle-make-corners-sharp-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/remove-color-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/reset-settings-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/reset-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/rotate-random-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/rough-hatches-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/roughen-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/rounding-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/rows-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/ruler-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/scale-linked-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/scale-random-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/scale-unlinked-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/searching-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/selection-bottom-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/selection-lower-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/selection-make-bitmap-copy-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/selection-move-to-layer-above-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/selection-move-to-layer-below-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/selection-move-to-layer-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/selection-raise-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/selection-top-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/selection-touch-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/settings-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shape-arc-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shape-circle-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shape-clone-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shape-ellipse-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shape-group-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shape-image-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shape-item-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shape-layer-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shape-link-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shape-path-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shape-polygon-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shape-rect-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shape-spiral-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shape-star-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shape-switch-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shape-symbol-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shape-text-data-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shape-text-flow-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shape-text-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shape-unknown-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shapebuilder-tool-difference-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/shapebuilder-tool-union-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/show-bounding-box-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/show-dialogs-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/show-grid-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/show-guides-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/show-handles-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/show-node-handles-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/show-path-outline-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/show-sources-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/simplify-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/skeletal-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/sketch-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/slice-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-alignment-self-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-alignment-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-bounding-box-center-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-bounding-box-corners-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-bounding-box-edges-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-bounding-box-midpoints-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-bounding-box-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-distribution-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-grid-guide-intersections-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-lines-perpendicular-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-lines-tangential-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-nodes-center-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-nodes-cusp-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-nodes-intersection-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-nodes-midpoint-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-nodes-path-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-nodes-rotation-center-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-nodes-smooth-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-nodes-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-others-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-page-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/snap-text-baseline-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/sort-alphabetically-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/sort-by-weight-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/sort-by-width-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/spiro-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/spray-mode-clone-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/spray-mode-copy-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/spray-mode-union-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/sticky_zoom-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/stroke-cap-butt-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/stroke-cap-round-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/stroke-cap-square-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/stroke-join-bevel-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/stroke-join-miter-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/stroke-join-round-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/stroke-to-path-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/swatches-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/switch-off-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/switch-on-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/symbol-bigger-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/symbols-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/taper-stroke-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/text-convert-to-regular-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/text-flow-into-frame-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/text-flow-subtract-frame-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/text-orientation-auto-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/text-orientation-sideways-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/text-orientation-upright-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/text-put-on-path-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/text-remove-from-path-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/text-unflow-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/text-unkern-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/text_horz_kern-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/text_letter_spacing-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/text_line_spacing-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/text_outer_style-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/text_rotation-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/text_subscript-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/text_superscript-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/text_vert_kern-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/text_word_spacing-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/tiling-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/too-much-ink-icon-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/tool-measure-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/tool-node-editor-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/tool-pages-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/tool-pointer-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/tool-spray-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/tool-tweak-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/transform-2pts-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/transform-affect-gradient-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/transform-affect-pattern-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/transform-affect-rounded-corners-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/transform-affect-stroke-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/transform-move-horizontal-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/transform-move-vertical-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/transform-rotate-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/transform-scale-horizontal-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/transform-scale-vertical-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/transform-skew-horizontal-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/transform-skew-vertical-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/vertical-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/view-fullscreen-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/vonkoch-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/window-new-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/window-next-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/window-previous-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/xml-attribute-delete-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/xml-element-new-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/xml-node-delete-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/xml-node-duplicate-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/xml-text-new-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/zoom-center-page-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/zoom-double-size-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/zoom-fit-drawing-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/zoom-fit-page-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/zoom-fit-selection-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/zoom-fit-width-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/zoom-half-size-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/zoom-in-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/zoom-next-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/zoom-original-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/zoom-out-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/zoom-previous-symbolic.svg",
-                    "usr/share/inkscape/icons/hicolor/symbolic/actions/zoom-symbolic.svg",
-                    "usr/share/inkscape/keys/default.xml",
-                    "usr/share/inkscape/markers/markers.svg",
-                    "usr/share/inkscape/palettes/Android-icon-palette.gpl",
-                    "usr/share/inkscape/palettes/Blues.gpl",
-                    "usr/share/inkscape/palettes/Bootstrap5.gpl",
-                    "usr/share/inkscape/palettes/GNOME_HIG.gpl",
-                    "usr/share/inkscape/palettes/Gold.gpl",
-                    "usr/share/inkscape/palettes/Gray.gpl",
-                    "usr/share/inkscape/palettes/Greens.gpl",
-                    "usr/share/inkscape/palettes/Hilite.gpl",
-                    "usr/share/inkscape/palettes/Khaki.gpl",
-                    "usr/share/inkscape/palettes/LaTeX-Beamer.gpl",
-                    "usr/share/inkscape/palettes/MATLAB-Jet-72.gpl",
-                    "usr/share/inkscape/palettes/MunsellChart.gpl",
-                    "usr/share/inkscape/palettes/Reds.gpl",
-                    "usr/share/inkscape/palettes/Royal.gpl",
-                    "usr/share/inkscape/palettes/Solarized.gpl",
-                    "usr/share/inkscape/palettes/Tango-Palette.gpl",
-                    "usr/share/inkscape/palettes/Topographic.gpl",
-                    "usr/share/inkscape/palettes/Ubuntu.gpl",
-                    "usr/share/inkscape/palettes/echo-palette.gpl",
-                    "usr/share/inkscape/palettes/inkscape.gpl",
-                    "usr/share/inkscape/palettes/svg.gpl",
-                    "usr/share/inkscape/palettes/webhex.gpl",
-                    "usr/share/inkscape/screens/start-splash.png",
-                    "usr/share/inkscape/screens/start-support.png",
-                    "usr/share/inkscape/screens/start-welcome.png",
-                    "usr/share/inkscape/ui/bad-marker.svg",
-                    "usr/share/inkscape/ui/canvas-notice.glade",
-                    "usr/share/inkscape/ui/color-palette.glade",
-                    "usr/share/inkscape/ui/command-palette-main.glade",
-                    "usr/share/inkscape/ui/default-dialog-state.ini",
-                    "usr/share/inkscape/ui/dialog-objects.glade",
-                    "usr/share/inkscape/ui/dialog-swatches.glade",
-                    "usr/share/inkscape/ui/display-popup.glade",
-                    "usr/share/inkscape/ui/highlight-colors.css",
-                    "usr/share/inkscape/ui/inkscape-splash.glade",
-                    "usr/share/inkscape/ui/marker-popup.glade",
-                    "usr/share/inkscape/ui/menus.ui",
-                    "usr/share/inkscape/ui/node-handles.css",
-                    "usr/share/inkscape/ui/resources/remove-color.png",
-                    "usr/share/inkscape/ui/spinbutton.css",
-                    "usr/share/inkscape/ui/statusbar.ui",
-                    "usr/share/inkscape/ui/style.css",
-                    "usr/share/inkscape/ui/toolbar-arc.ui",
-                    "usr/share/inkscape/ui/toolbar-booleans.ui",
-                    "usr/share/inkscape/ui/toolbar-box3d.ui",
-                    "usr/share/inkscape/ui/toolbar-calligraphy.ui",
-                    "usr/share/inkscape/ui/toolbar-commands.ui",
-                    "usr/share/inkscape/ui/toolbar-connector.ui",
-                    "usr/share/inkscape/ui/toolbar-dropper.ui",
-                    "usr/share/inkscape/ui/toolbar-eraser.ui",
-                    "usr/share/inkscape/ui/toolbar-gradient.ui",
-                    "usr/share/inkscape/ui/toolbar-lpe.ui",
-                    "usr/share/inkscape/ui/toolbar-marker.ui",
-                    "usr/share/inkscape/ui/toolbar-measure.ui",
-                    "usr/share/inkscape/ui/toolbar-mesh.ui",
-                    "usr/share/inkscape/ui/toolbar-node.ui",
-                    "usr/share/inkscape/ui/toolbar-objectpicker.ui",
-                    "usr/share/inkscape/ui/toolbar-page.ui",
-                    "usr/share/inkscape/ui/toolbar-paintbucket.ui",
-                    "usr/share/inkscape/ui/toolbar-pencil.ui",
-                    "usr/share/inkscape/ui/toolbar-rect.ui",
-                    "usr/share/inkscape/ui/toolbar-select.ui",
-                    "usr/share/inkscape/ui/toolbar-snap.ui",
-                    "usr/share/inkscape/ui/toolbar-spiral.ui",
-                    "usr/share/inkscape/ui/toolbar-spray.ui",
-                    "usr/share/inkscape/ui/toolbar-star.ui",
-                    "usr/share/inkscape/ui/toolbar-text.ui",
-                    "usr/share/inkscape/ui/toolbar-tool.ui",
-                    "usr/share/inkscape/ui/toolbar-tweak.ui",
-                    "usr/share/inkscape/ui/toolbar-zoom.ui",
-                    "usr/share/inkscape/ui/units.xml",
-                    "usr/share/inkscape/ui/user.css",
-                    "usr/share/locale/",
-                ],
-            },
-            Deb {
-                pool: "universe/lib2/lib2geom/lib2geom1.4.0_1.4-5_amd64.deb",
-                sha256: "8a87d2e6360077863b2b0c7b15eea97d7672eeb3f132938461d29541556539ea",
-                files: &["usr/lib/x86_64-linux-gnu/lib2geom.so.1.4.0"],
-            },
-            Deb {
-                pool: "main/liba/libassuan/libassuan9_3.0.2-2build1_amd64.deb",
-                sha256: "5ff0d3cfbca10a8f0e0e47b7d8adeb01645d0542caf02775e820e1c983a47058",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libassuan.so.9",
-                    "usr/lib/x86_64-linux-gnu/libassuan.so.9.0.2",
-                ],
-            },
-            Deb {
-                pool: "main/a/atkmm1.6/libatkmm-1.6-1v5_2.28.4-2_amd64.deb",
-                sha256: "99db364a63a9998d33215c1ead58ab39896ee95b19d2d080a383f35244bf7883",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libatkmm-1.6.so.1",
-                    "usr/lib/x86_64-linux-gnu/libatkmm-1.6.so.1.1.0",
-                ],
-            },
-            Deb {
-                pool: "main/b/boost1.90/libboost-filesystem1.90.0_1.90.0-6ubuntu1_amd64.deb",
-                sha256: "3f78b71bf3bcaf465ee3010a7fd09e0374a1e3be040b4520a71466788f1fa93b",
-                files: &["usr/lib/x86_64-linux-gnu/libboost_filesystem.so.1.90.0"],
-            },
-            Deb {
-                pool: "main/g/glibc/libc6_2.43-2ubuntu2_amd64.deb",
-                sha256: "c13775dc0c984403f3fcad229d14507a9f387763bd07ace1e5f93897ee6b8434",
-                files: &["usr/lib/x86_64-linux-gnu/gconv/gconv-modules.cache"],
-            },
-            Deb {
-                pool: "main/c/cairomm/libcairomm-1.0-1v5_1.14.5-3_amd64.deb",
-                sha256: "c0ed6ddbed981adc8fc8a206f98ddda0272078c107f00e43b35bba05b584ff37",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libcairomm-1.0.so.1",
-                    "usr/lib/x86_64-linux-gnu/libcairomm-1.0.so.1.4.0",
-                ],
-            },
-            Deb {
-                pool: "main/libc/libcdr/libcdr-0.1-1_0.1.7-1build4_amd64.deb",
-                sha256: "3fbbea340da04824c1b103a4e5f6b721da7be8ef9e95841d494769b1a30513e2",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libcdr-0.1.so.1",
-                    "usr/lib/x86_64-linux-gnu/libcdr-0.1.so.1.0.7",
-                ],
-            },
-            Deb {
-                pool: "main/c/curl/libcurl3t64-gnutls_8.18.0-1ubuntu2_amd64.deb",
-                sha256: "866fd07f5d3367fa42f1b0957007478b110f30918c08bedff566a2d6217bc3da",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libcurl-gnutls.so.4",
-                    "usr/lib/x86_64-linux-gnu/libcurl-gnutls.so.4.8.0",
-                ],
-            },
-            Deb {
-                pool: "main/libd/libdeflate/libdeflate0_1.23-2ubuntu1_amd64.deb",
-                sha256: "40ee517cffd3730405be6ae30826533bec0ddf8773bb7ac2cccd22a57acafc25",
-                files: &["usr/lib/x86_64-linux-gnu/libdeflate.so.0"],
-            },
-            Deb {
-                pool: "universe/d/double-conversion/libdouble-conversion3_3.4.0-1_amd64.deb",
-                sha256: "b178176ba18a499a35dc1cc3b5258e16da0791872fc96c16934cd747425ae892",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libdouble-conversion.so.3",
-                    "usr/lib/x86_64-linux-gnu/libdouble-conversion.so.3.1",
-                ],
-            },
-            Deb {
-                pool: "main/e/enchant-2/libenchant-2-2_2.8.2+dfsg1-3build1_amd64.deb",
-                sha256: "065fbd885526f31285914daffebcd4a28a65162504fc13f879e188de9e4f7920",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libenchant-2.so.2",
-                    "usr/lib/x86_64-linux-gnu/libenchant-2.so.2.8.2",
-                ],
-            },
-            Deb {
-                pool: "main/libg/libgc/libgc1_8.2.12-1_amd64.deb",
-                sha256: "b00fdd469849892f74374018652599c55f6936dde28c6156505257d2a4ccca43",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgc.so.1",
-                    "usr/lib/x86_64-linux-gnu/libgc.so.1.5.6",
-                ],
-            },
-            Deb {
-                pool: "main/g/glibmm2.4/libglibmm-2.4-1t64_2.66.8-3_amd64.deb",
-                sha256: "446e5ae5f9f8846c414bd69c32143c6907000032d6b8589f07f472b592f2a4a6",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgiomm-2.4.so.1",
-                    "usr/lib/x86_64-linux-gnu/libgiomm-2.4.so.1.3.0",
-                    "usr/lib/x86_64-linux-gnu/libglibmm-2.4.so.1",
-                    "usr/lib/x86_64-linux-gnu/libglibmm-2.4.so.1.3.0",
-                ],
-            },
-            Deb {
-                pool: "main/g/gmp/libgmp10_6.3.0+dfsg-5ubuntu2_amd64.deb",
-                sha256: "a9bbe9d4a4bcd5875bbd0f53e67c379bc881d1c1a80522d51dfb4b107cc31819",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgmp.so.10",
-                    "usr/lib/x86_64-linux-gnu/libgmp.so.10.5.0",
-                ],
-            },
-            Deb {
-                pool: "main/g/gnutls28/libgnutls30t64_3.8.12-2ubuntu1_amd64.deb",
-                sha256: "0068e6a881ab327aff6c0f57357de7f397cb43302a39b10015123c1914f14d2e",
-                files: &[
-                    "etc/gnutls/config",
-                    "usr/lib/x86_64-linux-gnu/libgnutls.so.30",
-                    "usr/lib/x86_64-linux-gnu/libgnutls.so.30.41.1",
-                ],
-            },
-            Deb {
-                pool: "main/g/gcc-16/libgomp1_16-20260322-1ubuntu1_amd64.deb",
-                sha256: "add19738c63794d2aa9ac529d3b8aebe2e88980faecb6c1c59f07aefd6c3c314",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgomp.so.1",
-                    "usr/lib/x86_64-linux-gnu/libgomp.so.1.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/g/gpgme1.0/libgpgme45_2.0.1-2build1_amd64.deb",
-                sha256: "b95f81d26bd4922510eb58a08f9c0bf143781cb23a907ce9ede7a3b1c6024be6",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgpgme.so.45",
-                    "usr/lib/x86_64-linux-gnu/libgpgme.so.45.0.1",
-                ],
-            },
-            Deb {
-                pool: "main/g/gpgmepp/libgpgmepp7_2.0.0-2_amd64.deb",
-                sha256: "3dd75723159c2c171382f836e491d83d71f5fdf7a58c9f6754d85ff0c725b761",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgpgmepp.so.7",
-                    "usr/lib/x86_64-linux-gnu/libgpgmepp.so.7.0.0",
-                ],
-            },
-            Deb {
-                pool: "universe/g/gsl/libgsl28_2.8+dfsg-6_amd64.deb",
-                sha256: "84547a63ee0d1d247b51b1f9695dd1e4f470575d5443e78b412e421e6fad3e48",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgsl.so.28",
-                    "usr/lib/x86_64-linux-gnu/libgsl.so.28.0.0",
-                ],
-            },
-            Deb {
-                pool: "universe/g/gsl/libgslcblas0_2.8+dfsg-6_amd64.deb",
-                sha256: "5047c57604457375e8b78c0ab1a37d74d69ab5578f0fdb45f5a94820af6aebdd",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgslcblas.so.0",
-                    "usr/lib/x86_64-linux-gnu/libgslcblas.so.0.0.0",
-                ],
-            },
-            Deb {
-                pool: "universe/g/gspell/libgspell-1-3_1.14.2-2_amd64.deb",
-                sha256: "d15c6dd05898e3467dcbdeb2c5553e08166d039145d6a745c9be819c0f402a91",
-                files: &["usr/lib/x86_64-linux-gnu/libgspell-1.so.3"],
-            },
-            Deb {
-                pool: "main/g/gtk+3.0/libgtk-3-common_3.24.52-0ubuntu1_all.deb",
-                sha256: "bd402f87b106a975272fb12cdeb49d26ff6521e4c909b37b4b091797bf2a732d",
-                files: &[
-                    "usr/share/glib-2.0/schemas/org.gtk.Settings.ColorChooser.gschema.xml",
-                    "usr/share/glib-2.0/schemas/org.gtk.Settings.Debug.gschema.xml",
-                    "usr/share/glib-2.0/schemas/org.gtk.Settings.EmojiChooser.gschema.xml",
-                    "usr/share/glib-2.0/schemas/org.gtk.Settings.FileChooser.gschema.xml",
-                ],
-            },
-            Deb {
-                pool: "main/g/gtkmm3.0/libgtkmm-3.0-1t64_3.24.10-2_amd64.deb",
-                sha256: "a86061c9871777d77c2d2d1b84e576db8a3f3fbecf19bb9e2b6c8a12184f2351",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgdkmm-3.0.so.1",
-                    "usr/lib/x86_64-linux-gnu/libgdkmm-3.0.so.1.1.0",
-                    "usr/lib/x86_64-linux-gnu/libgtkmm-3.0.so.1",
-                    "usr/lib/x86_64-linux-gnu/libgtkmm-3.0.so.1.1.0",
-                ],
-            },
-            Deb {
-                pool: "universe/g/gtksourceview4/libgtksourceview-4-0_4.8.4-9_amd64.deb",
-                sha256: "d1e3324a4cda469d418beb56d674b5b1febaf702f5678b858d4ac228649b40e6",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libgtksourceview-4.so.0",
-                    "usr/lib/x86_64-linux-gnu/libgtksourceview-4.so.0.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/n/nettle/libhogweed6t64_3.10.2-1_amd64.deb",
-                sha256: "1c8c808ab24ff3018ac886e3f311edee0f2d4d97d12d3908be52343e89807046",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libhogweed.so.6",
-                    "usr/lib/x86_64-linux-gnu/libhogweed.so.6.11",
-                ],
-            },
-            Deb {
-                pool: "main/i/icu/libicu78_78.2-2ubuntu1_amd64.deb",
-                sha256: "c8b97930f9e365d6d00978144b468ac8397ef07d2fb2c453869f05fc3a98c4ca",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libicudata.so.78",
-                    "usr/lib/x86_64-linux-gnu/libicudata.so.78.2",
-                    "usr/lib/x86_64-linux-gnu/libicui18n.so.78",
-                    "usr/lib/x86_64-linux-gnu/libicui18n.so.78.2",
-                    "usr/lib/x86_64-linux-gnu/libicuuc.so.78",
-                    "usr/lib/x86_64-linux-gnu/libicuuc.so.78.2",
-                ],
-            },
-            Deb {
-                pool: "main/libi/libidn2/libidn2-0_2.3.8-4build1_amd64.deb",
-                sha256: "92bdac0f443a648859d06dee3defb9c96864fd76df6cfe617ca70bb261344767",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libidn2.so.0",
-                    "usr/lib/x86_64-linux-gnu/libidn2.so.0.4.0",
-                ],
-            },
-            Deb {
-                pool: "main/j/jbigkit/libjbig0_2.1-6.1ubuntu3_amd64.deb",
-                sha256: "bb2ffa4e359ee7a29dab9902b45e5c85de06f019272700cb2538e4762f141ee8",
-                files: &["usr/lib/x86_64-linux-gnu/libjbig.so.0"],
-            },
-            Deb {
-                pool: "main/libj/libjpeg-turbo/libjpeg-turbo8_2.1.5-4ubuntu4_amd64.deb",
-                sha256: "07672ce1f4d187e005ea0cc35d03e515ba056f3d3e7a9a25d3ef386e184da8c5",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libjpeg.so.8",
-                    "usr/lib/x86_64-linux-gnu/libjpeg.so.8.2.2",
-                ],
-            },
-            Deb {
-                pool: "main/o/openldap/libldap2_2.6.10+dfsg-1ubuntu5_amd64.deb",
-                sha256: "8d3a361e8655a0ff4a390243059949fa6f22d42d0e266f58b57c124eb21d2993",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/liblber.so.2",
-                    "usr/lib/x86_64-linux-gnu/liblber.so.2.0.200",
-                    "usr/lib/x86_64-linux-gnu/libldap.so.2",
-                    "usr/lib/x86_64-linux-gnu/libldap.so.2.0.200",
-                ],
-            },
-            Deb {
-                pool: "main/l/lerc/liblerc4_4.0.0+ds-5ubuntu2_amd64.deb",
-                sha256: "29051d37d010a7a0e3b5648f73f30d35eb1e313061137c88f3a2c2078925a36d",
-                files: &["usr/lib/x86_64-linux-gnu/libLerc.so.4"],
-            },
-            Deb {
-                pool: "main/x/xz-utils/liblzma5_5.8.3-1_amd64.deb",
-                sha256: "38ad8500817a9159db210fecfb8c50fa82d7a8829730fcdf8ae60e3523676d41",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/liblzma.so.5",
-                    "usr/lib/x86_64-linux-gnu/liblzma.so.5.8.3",
-                ],
-            },
-            Deb {
-                pool: "main/n/nettle/libnettle8t64_3.10.2-1_amd64.deb",
-                sha256: "83a2a924c11759a2ed6e6f98f456d28e1b026974ce9e6e7ef12c9ac43b2d543e",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libnettle.so.8",
-                    "usr/lib/x86_64-linux-gnu/libnettle.so.8.11",
-                ],
-            },
-            Deb {
-                pool: "main/n/nghttp2/libnghttp2-14_1.68.0-2_amd64.deb",
-                sha256: "d2328ad5c97b9df2decbfdcd3a849cbf38f6c823aa96eef7fe2143b791aac96f",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libnghttp2.so.14",
-                    "usr/lib/x86_64-linux-gnu/libnghttp2.so.14.29.2",
-                ],
-            },
-            Deb {
-                pool: "main/n/nspr/libnspr4_4.38.2-1ubuntu1_amd64.deb",
-                sha256: "2f28284b35765aaccad1785ab017425e1ca378c395256331f9c662d04335d43f",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libnspr4.so",
-                    "usr/lib/x86_64-linux-gnu/libplc4.so",
-                    "usr/lib/x86_64-linux-gnu/libplds4.so",
-                ],
-            },
-            Deb {
-                pool: "main/n/nss/libnss3_3.120-1ubuntu2_amd64.deb",
-                sha256: "2d6d4480a86b0fbc9d36a61c50d5480b2f8c931845bc5392c5374f7a2108e22b",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libnss3.so",
-                    "usr/lib/x86_64-linux-gnu/libnssutil3.so",
-                    "usr/lib/x86_64-linux-gnu/libsmime3.so",
-                ],
-            },
-            Deb {
-                pool: "main/o/openjpeg2/libopenjp2-7_2.5.4-1_amd64.deb",
-                sha256: "fd7926e9f22b1c6f0d408c18ec6f6961b279cfcc9772196eb2470e9d264b3b05",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libopenjp2.so.2.5.4",
-                    "usr/lib/x86_64-linux-gnu/libopenjp2.so.7",
-                ],
-            },
-            Deb {
-                pool: "main/p/p11-kit/libp11-kit0_0.26.2-2_amd64.deb",
-                sha256: "e70d3422e24b267293215134458f340944bf10e92b27147594c69a7dd2823089",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libp11-kit.so.0",
-                    "usr/lib/x86_64-linux-gnu/libp11-kit.so.0.4.8",
-                ],
-            },
-            Deb {
-                pool: "main/p/pangomm/libpangomm-1.4-1v5_2.46.4-2_amd64.deb",
-                sha256: "0697f7fb9946133cfc96ecc7a14baed19ef8c134c28a82331831fb153a3c62be",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libpangomm-1.4.so.1",
-                    "usr/lib/x86_64-linux-gnu/libpangomm-1.4.so.1.0.30",
-                ],
-            },
-            Deb {
-                pool: "main/p/poppler/libpoppler-glib8t64_26.01.0-2build2_amd64.deb",
-                sha256: "59f86b52dad55e14c147a3df6b0fb6b380f0199741b224fc42049e3ceae06728",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libpoppler-glib.so.8",
-                    "usr/lib/x86_64-linux-gnu/libpoppler-glib.so.8.31.0",
-                ],
-            },
-            Deb {
-                pool: "main/p/poppler/libpoppler156_26.01.0-2build2_amd64.deb",
-                sha256: "36d7d4ed95a1b601f13552f2b7432482733258ca9b0a6e27019c93110f75885b",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libpoppler.so.156",
-                    "usr/lib/x86_64-linux-gnu/libpoppler.so.156.0.0",
-                ],
-            },
-            Deb {
-                pool: "universe/p/potrace/libpotrace0_1.16-2build2_amd64.deb",
-                sha256: "5dad1784eb18d36a5abe721bdce6bf365ea4c06c013310c662207e6b8623fb67",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libpotrace.so.0",
-                    "usr/lib/x86_64-linux-gnu/libpotrace.so.0.0.6",
-                ],
-            },
-            Deb {
-                pool: "main/libp/libpsl/libpsl5t64_0.21.2-1.1build2_amd64.deb",
-                sha256: "1ae62705714f660ecdfd70273fce5b226b6cb7b9fe53776531799093edc99774",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libpsl.so.5",
-                    "usr/lib/x86_64-linux-gnu/libpsl.so.5.3.4",
-                ],
-            },
-            Deb {
-                pool: "main/r/readline/libreadline8t64_8.3-4_amd64.deb",
-                sha256: "260b3333e9f714252593b83fb31d2571097b64d337d0d7100aae7349029821fc",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libreadline.so.8",
-                    "usr/lib/x86_64-linux-gnu/libreadline.so.8.3",
-                ],
-            },
-            Deb {
-                pool: "main/libr/librevenge/librevenge-0.0-0_0.0.5-3build2_amd64.deb",
-                sha256: "25d9fd707ea03360fe3a7c96133b45c6d46971f0fce863ff6b2bbde63e890e5d",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/librevenge-0.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/librevenge-0.0.so.0.0.5",
-                    "usr/lib/x86_64-linux-gnu/librevenge-stream-0.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/librevenge-stream-0.0.so.0.0.5",
-                ],
-            },
-            Deb {
-                pool: "main/r/rtmpdump/librtmp1_2.4+20151223.gitfa8646d.1-3_amd64.deb",
-                sha256: "77cbd0ddf7e7487079ec300ff7751322de5e7d67f0f46749591b78ff1442cbe8",
-                files: &["usr/lib/x86_64-linux-gnu/librtmp.so.1"],
-            },
-            Deb {
-                pool: "main/c/cyrus-sasl2/libsasl2-2_2.1.28+dfsg1-9ubuntu3_amd64.deb",
-                sha256: "11b9b2ce6702d86dd3dea60e08bd15255d7fd9545431a9e555eec47770404de0",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libsasl2.so.2",
-                    "usr/lib/x86_64-linux-gnu/libsasl2.so.2.0.25",
-                ],
-            },
-            Deb {
-                pool: "main/libw/libwebp/libsharpyuv0_1.5.0-0.1build1_amd64.deb",
-                sha256: "4e2c0a8aa97dafd923f00d77ca017d14f16ab79d3b1120892c8215a0b5fb7892",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libsharpyuv.so.0",
-                    "usr/lib/x86_64-linux-gnu/libsharpyuv.so.0.1.1",
-                ],
-            },
-            Deb {
-                pool: "main/libs/libsigc++-2.0/libsigc++-2.0-0v5_2.12.1-4build1_amd64.deb",
-                sha256: "db0444e2eeb46a016e23ea1dbeb51709c2fc1e312a719fbe1d643fd574d28ff0",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libsigc-2.0.so.0",
-                    "usr/lib/x86_64-linux-gnu/libsigc-2.0.so.0.0.0",
-                ],
-            },
-            Deb {
-                pool: "main/libs/libssh2/libssh2-1t64_1.11.1-1build2_amd64.deb",
-                sha256: "63ece6297e34148e2cad22968059b7ac4e631b0ce2aaffa8424774fa2e02dacf",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libssh2.so.1",
-                    "usr/lib/x86_64-linux-gnu/libssh2.so.1.0.1",
-                ],
-            },
-            Deb {
-                pool: "main/o/openssl/libssl3t64_3.5.5-1ubuntu3_amd64.deb",
-                sha256: "fe78b8124fb6c8c0d7efc8f2bd8d5e0d3f217351f520a3b4652ee0afe24143c2",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libcrypto.so.3",
-                    "usr/lib/x86_64-linux-gnu/libssl.so.3",
-                ],
-            },
-            Deb {
-                pool: "main/libt/libtasn1-6/libtasn1-6_4.21.0-2_amd64.deb",
-                sha256: "59c74951324ead0ff77ab945d561feb1b21bc189b793600b8e2b7cf4d39b1ee5",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libtasn1.so.6",
-                    "usr/lib/x86_64-linux-gnu/libtasn1.so.6.6.5",
-                ],
-            },
-            Deb {
-                pool: "main/t/tiff/libtiff6_4.7.0-3ubuntu4_amd64.deb",
-                sha256: "67bea9f8bbe05d3b4a827d447a9bb2849a7195c4ddecd83644cd57aa7871d594",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libtiff.so.6",
-                    "usr/lib/x86_64-linux-gnu/libtiff.so.6.1.0",
-                ],
-            },
-            Deb {
-                pool: "main/libu/libunistring/libunistring5_1.3-2build1_amd64.deb",
-                sha256: "88c0163f1acb384abde07641b7e13fcaea36e0a3b88fc57a653779fc429fc46a",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libunistring.so.5",
-                    "usr/lib/x86_64-linux-gnu/libunistring.so.5.2.0",
-                ],
-            },
-            Deb {
-                pool: "main/libv/libvisio/libvisio-0.1-1_0.1.10-1build1_amd64.deb",
-                sha256: "9cb2f66e2a34ecc326c5a8ccb882f2a992a150e77f455baf2334461b97231063",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libvisio-0.1.so.1",
-                    "usr/lib/x86_64-linux-gnu/libvisio-0.1.so.1.0.10",
-                ],
-            },
-            Deb {
-                pool: "main/libw/libwebp/libwebp7_1.5.0-0.1build1_amd64.deb",
-                sha256: "0a846cf63522d9c1f28d31bdd53e35e223d590a0971bb6927b3ee5092934ce9d",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libwebp.so.7",
-                    "usr/lib/x86_64-linux-gnu/libwebp.so.7.1.10",
-                ],
-            },
-            Deb {
-                pool: "main/libw/libwpd/libwpd-0.10-10_0.10.3-2build3_amd64.deb",
-                sha256: "73c3ae208b30a498774d22267352ce21c8c2641fb88f3b3154978b1066c5a0dd",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libwpd-0.10.so.10",
-                    "usr/lib/x86_64-linux-gnu/libwpd-0.10.so.10.0.3",
-                ],
-            },
-            Deb {
-                pool: "main/libw/libwpg/libwpg-0.3-3_0.3.4-3build2_amd64.deb",
-                sha256: "b3b75b2bd3a835c0a4c3159ed03a41898b0933287834efcf9bf9c8574062ef38",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libwpg-0.3.so.3",
-                    "usr/lib/x86_64-linux-gnu/libwpg-0.3.so.3.0.4",
-                ],
-            },
-            Deb {
-                pool: "main/libx/libxslt/libxslt1.1_1.1.45-0.1_amd64.deb",
-                sha256: "d2ad5edf215939cc0fe74ca6cb9910060915233032a7c7074d4f206702c802a1",
-                files: &[
-                    "usr/lib/x86_64-linux-gnu/libxslt.so.1",
-                    "usr/lib/x86_64-linux-gnu/libxslt.so.1.1.45",
-                ],
-            },
-            Deb {
-                pool: "main/p/python3.14/python3.14_3.14.4-1_amd64.deb",
-                sha256: "243b02ca4ce4008daad2cda307b21e1f39cda04b2e46a087ea6fc41592c2690a",
-                files: &["usr/share/pixmaps/"],
-            },
-            Deb {
-                pool: "main/t/tzdata/tzdata_2026a-3ubuntu1_all.deb",
-                sha256: "88bfe1faddda7b905746429af8ee26ac5ace881c8fb9a994de8b54572445e728",
-                files: &["etc/localtime=usr/share/zoneinfo/Etc/UTC", "usr/share/zoneinfo/Etc/UTC"],
-            },
-        ],
-    },
-];
-
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
 /// The aarch64 kernel's target (ROADMAP AR: `AARCH64_SCENARIOS`).
 const KERNEL_TARGET_AARCH64: &str = "aarch64-unknown-none-softfloat";
@@ -8046,6 +220,9 @@ struct Dll {
 const USER_DLLS: &[Dll] = &[
     Dll { package: "testdll", file: "testdll.dll", exported_as: "testdll.dll" },
     Dll { package: "testdll2", file: "testdll2.dll", exported_as: "testdll2.dll" },
+    // Looks an export up on its caller's behalf, so that one row of a
+    // run names a caller that is not the program (getprocaddress_test).
+    Dll { package: "testgpa", file: "testgpa.dll", exported_as: "testgpa.dll" },
     // Imports testdll's ordinal 2, which has no export (loader_test).
     Dll { package: "testdll_gap", file: "testdll_gap.dll", exported_as: "testdll_gap.dll" },
     // imagetrim_test's DLL of known contents.
@@ -8375,6 +552,7 @@ const WRITABLE_TREES: &[&str] = &["sql/data", "fzs", "ftp"];
 const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("startup_test", "ntdll.dll", "Windows/System32"),
     ("exception_test", "ntdll.dll", "Windows/System32"),
+    ("xm_test", "ntdll.dll", "Windows/System32"),
     ("seh_test", "ntdll.dll", "Windows/System32"),
     ("guard_test", "ntdll.dll", "Windows/System32"),
     ("guard_test", "kernel32.dll", "Windows/System32"),
@@ -8430,6 +608,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("loader_test", "testdll.dll", "gala"),
     ("loader_test", "testdll2.dll", "gala"),
     ("loader_test", "testdll_gap.dll", "gala"),
+    ("loader_test", "xmllite.dll", "gala"),
     ("smpsched_test", "ntdll.dll", "Windows/System32"),
     ("smpmem_test", "ntdll.dll", "Windows/System32"),
     ("smpcow_test", "ntdll.dll", "Windows/System32"),
@@ -8441,6 +620,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("xstate_test", "ntdll.dll", "Windows/System32"),
     ("straddle_test", "ntdll.dll", "Windows/System32"),
     ("statedump_test", "ntdll.dll", "Windows/System32"),
+    ("suspend_test", "ntdll.dll", "Windows/System32"),
     ("snapshot_machine", "ntdll.dll", "Windows/System32"),
     ("hotswap_machine", "ntdll.dll", "Windows/System32"),
     ("hotswap_machine", "hotswap_dll.dll", "gala"),
@@ -8459,7 +639,13 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("hotswap_files", "hotswap_dll.dll@hotswap_late.dll", "gala"),
     ("crash_dispatched", "ntdll.dll", "Windows/System32"),
     ("crash_filtered", "ntdll.dll", "Windows/System32"),
+    ("crash_continued", "ntdll.dll", "Windows/System32"),
+    ("crash_continued_other", "ntdll.dll", "Windows/System32"),
+    ("crash_unhandled_both", "ntdll.dll", "Windows/System32"),
+    ("crash_delay", "ntdll.dll", "Windows/System32"),
     ("crash_raise", "ntdll.dll", "Windows/System32"),
+    ("crash_vectored", "ntdll.dll", "Windows/System32"),
+    ("crash_apc", "ntdll.dll", "Windows/System32"),
     ("safepoint_test", "ntdll.dll", "Windows/System32"),
     ("shootdown_test", "ntdll.dll", "Windows/System32"),
     ("events", "ntdll.dll", "Windows/System32"),
@@ -8475,6 +661,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("kernel32_test", "combase.dll", "Windows/System32"),
     ("kernel32_test", "testdll.dll", "gala"),
     ("kernel32_test", "testdll2.dll", "gala/lib"),
+    ("getprocaddress_test", "ntdll.dll", "Windows/System32"),
+    ("getprocaddress_test", "kernel32.dll", "Windows/System32"),
+    ("getprocaddress_test", "testdll.dll", "gala"),
+    ("getprocaddress_test", "testgpa.dll", "gala"),
     ("missing_import_test", "ntdll.dll", "Windows/System32"),
     ("missing_import_test", "kernel32.dll", "Windows/System32"),
     ("dpapi_test", "ntdll.dll", "Windows/System32"),
@@ -8554,6 +744,11 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("paint_thread_test", "kernel32.dll", "Windows/System32"),
     ("paint_thread_test", "user32.dll", "Windows/System32"),
     ("paint_thread_test", "gdi32.dll", "Windows/System32"),
+    ("usb_input", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("usb_input", "ntdll.dll", "Windows/System32"),
+    ("usb_input", "kernel32.dll", "Windows/System32"),
+    ("usb_input", "user32.dll", "Windows/System32"),
+    ("usb_input", "gdi32.dll", "Windows/System32"),
     ("console_window", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
     ("sshd_server", "user/sshd/logs-placeholder.txt", "ProgramData/ssh/logs"),
     ("sshd_sftp", "target/prebuilt/openssh/OpenSSH-Win64/sftp-server.exe", "Windows/System32"),
@@ -8718,6 +913,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("presenter_test", "bcrypt.dll", "Windows/System32"),
     ("presenter_test", "user32.dll", "Windows/System32"),
     ("presenter_test", "gdi32.dll", "Windows/System32"),
+    ("threadinput_test", "ntdll.dll", "Windows/System32"),
+    ("threadinput_test", "kernel32.dll", "Windows/System32"),
+    ("threadinput_test", "user32.dll", "Windows/System32"),
     ("winsta_test", "ntdll.dll", "Windows/System32"),
     ("winsta_test", "kernel32.dll", "Windows/System32"),
     ("winsta_test", "user32.dll", "Windows/System32"),
@@ -8762,6 +960,22 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("advapi32_test", "secur32.dll", "Windows/System32"),
     ("advapi32_test", "bcryptprimitives.dll", "Windows/System32"),
     ("advapi32_test", "bcrypt.dll", "Windows/System32"),
+    // The credential manager's store, which gala keeps none of
+    // (user/credman_test/main.c, mingw).
+    ("credman_test", "ntdll.dll", "Windows/System32"),
+    ("credman_test", "kernel32.dll", "Windows/System32"),
+    ("credman_test", "msvcrt.dll", "Windows/System32"),
+    ("credman_test", "advapi32.dll", "Windows/System32"),
+    ("credman_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("credman_test", "user/bin/credman_test.exe", "gala"),
+    // The same source through WOW64 (user/credman_test/build.sh).
+    ("wow64_credman_test", "wow64.dll", "Windows/System32"),
+    ("wow64_credman_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_credman_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_credman_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_credman_test", "x86/advapi32.dll", "Windows/SysWOW64"),
+    ("wow64_credman_test", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
+    ("wow64_credman_test", "user/bin/wow64_credman_test.exe", "gala"),
     ("kernel32_system_test", "kernel32.dll", "Windows/System32"),
     ("kernel32_system_test", "psapi.dll", "Windows/System32"),
     ("kernel32_system_test", "kernelbase.dll", "Windows/System32"),
@@ -8796,6 +1010,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("stack_at_from_test", "kernel32.dll", "Windows/System32"),
     ("stack_at_words_test", "ntdll.dll", "Windows/System32"),
     ("stack_at_words_test", "kernel32.dll", "Windows/System32"),
+    ("stack_at_match_test", "ntdll.dll", "Windows/System32"),
+    ("stack_at_match_test", "kernel32.dll", "Windows/System32"),
+    ("stack_at_match_line_test", "ntdll.dll", "Windows/System32"),
+    ("stack_at_match_line_test", "kernel32.dll", "Windows/System32"),
     ("kernel32_env_test", "ntdll.dll", "Windows/System32"),
     ("kernel32_env_test", "kernel32.dll", "Windows/System32"),
     ("prng_test", "ntdll.dll", "Windows/System32"),
@@ -9252,6 +1470,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("inkscape_batch", "user/lx/inkscape/gui.sh", "lx/inkscape"),
     ("lx_busybox", "target/prebuilt/busybox-linux/busybox", "lx"),
     ("lx_busybox", "user/lx/busybox/shell.sh", "lx"),
+    ("lx_statedump", "target/prebuilt/busybox-linux/busybox", "lx"),
     ("lx_httpd", "target/prebuilt/busybox-linux/busybox", "lx"),
     ("lx_httpd", "user/lx/busybox/httpd.sh", "lx"),
     // ROADMAP CT step 2: gala's wsl.exe in System32 as Windows has it,
@@ -9288,6 +1507,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("taskmgr", "user32.dll", "Windows/System32"),
     ("taskmgr", "gdi32.dll", "Windows/System32"),
     ("taskmgr", "target/wsl/bb-rootfs.tar", "gala"),
+    ("taskstats", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("taskstats", "user/bin/taskmgr.exe", "Windows/System32"),
+    ("taskstats", "ntdll.dll", "Windows/System32"),
+    ("taskstats", "kernel32.dll", "Windows/System32"),
+    ("taskstats", "advapi32.dll", "Windows/System32"),
+    ("taskstats", "bcryptprimitives.dll", "Windows/System32"),
+    ("taskstats", "user32.dll", "Windows/System32"),
+    ("taskstats", "gdi32.dll", "Windows/System32"),
     // The file explorer (ROADMAP EX): gala's explorer.exe where Windows
     // has it (Win+E, the start menu's tile), shell32's namespace, wsl.exe
     // and the busybox distribution explorer_test browses into.
@@ -9432,6 +1659,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("ole32_test", "kernel32.dll", "Windows/System32"),
     ("ole32_test", "msvcrt.dll", "Windows/System32"),
     ("ole32_test", "ole32.dll", "Windows/System32"),
+    // combase.dll: the test checks that its CoRegisterActivationFilter
+    // and ole32's are one function, so it loads it by name.
+    ("ole32_test", "combase.dll", "Windows/System32"),
     ("ole32_test", "oleaut32.dll", "Windows/System32"),
     ("ole32_test", "advapi32.dll", "Windows/System32"),
     ("ole32_test", "bcryptprimitives.dll", "Windows/System32"),
@@ -9439,6 +1669,55 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("ole32_test", "user32.dll", "Windows/System32"),
     ("ole32_test", "gdi32.dll", "Windows/System32"),
     ("ole32_test", "user/bin/ole32_test.exe", "gala"),
+    ("moniker_test", "ntdll.dll", "Windows/System32"),
+    ("moniker_test", "kernel32.dll", "Windows/System32"),
+    ("moniker_test", "msvcrt.dll", "Windows/System32"),
+    ("moniker_test", "ole32.dll", "Windows/System32"),
+    ("moniker_test", "combase.dll", "Windows/System32"),
+    ("moniker_test", "oleaut32.dll", "Windows/System32"),
+    ("moniker_test", "advapi32.dll", "Windows/System32"),
+    ("moniker_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("moniker_test", "user32.dll", "Windows/System32"),
+    ("moniker_test", "gdi32.dll", "Windows/System32"),
+    ("moniker_test", "user/bin/moniker_test.exe", "gala"),
+    ("oleload_test", "ntdll.dll", "Windows/System32"),
+    ("oleload_test", "kernel32.dll", "Windows/System32"),
+    ("oleload_test", "msvcrt.dll", "Windows/System32"),
+    ("oleload_test", "ole32.dll", "Windows/System32"),
+    ("oleload_test", "combase.dll", "Windows/System32"),
+    ("oleload_test", "oleaut32.dll", "Windows/System32"),
+    ("oleload_test", "advapi32.dll", "Windows/System32"),
+    ("oleload_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("oleload_test", "user32.dll", "Windows/System32"),
+    ("oleload_test", "gdi32.dll", "Windows/System32"),
+    ("oleload_test", "user/bin/oleload_test.exe", "gala"),
+    ("olelink_test", "ntdll.dll", "Windows/System32"),
+    ("olelink_test", "kernel32.dll", "Windows/System32"),
+    ("olelink_test", "msvcrt.dll", "Windows/System32"),
+    ("olelink_test", "ole32.dll", "Windows/System32"),
+    ("olelink_test", "combase.dll", "Windows/System32"),
+    ("olelink_test", "oleaut32.dll", "Windows/System32"),
+    ("olelink_test", "advapi32.dll", "Windows/System32"),
+    ("olelink_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("olelink_test", "user32.dll", "Windows/System32"),
+    ("olelink_test", "gdi32.dll", "Windows/System32"),
+    ("olelink_test", "user/bin/olelink_test.exe", "gala"),
+    // urlmon_test: MkParseDisplayNameEx and the URL moniker it makes
+    // (user/urlmon_test/main.c, mingw); the names it does not know go to
+    // ole32's MkParseDisplayName, and a file moniker needs the temporary
+    // directory.
+    ("urlmon_test", "ntdll.dll", "Windows/System32"),
+    ("urlmon_test", "kernel32.dll", "Windows/System32"),
+    ("urlmon_test", "msvcrt.dll", "Windows/System32"),
+    ("urlmon_test", "urlmon.dll", "Windows/System32"),
+    ("urlmon_test", "ole32.dll", "Windows/System32"),
+    ("urlmon_test", "combase.dll", "Windows/System32"),
+    ("urlmon_test", "oleaut32.dll", "Windows/System32"),
+    ("urlmon_test", "advapi32.dll", "Windows/System32"),
+    ("urlmon_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("urlmon_test", "user32.dll", "Windows/System32"),
+    ("urlmon_test", "gdi32.dll", "Windows/System32"),
+    ("urlmon_test", "user/bin/urlmon_test.exe", "gala"),
     ("shell32_test", "ntdll.dll", "Windows/System32"),
     ("shell32_test", "kernel32.dll", "Windows/System32"),
     ("shell32_test", "msvcrt.dll", "Windows/System32"),
@@ -9493,6 +1772,31 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("user32_test", "bcryptprimitives.dll", "Windows/System32"),
     ("user32_test", "imm32.dll", "Windows/System32"),
     ("user32_test", "user/bin/user32_test.exe", "gala"),
+    // WaitForInputIdle, which answers for another process
+    // (user/waitidle_test/main.c, mingw): the test and the child it waits
+    // for are the same source built twice, as a console program and as a
+    // GUI one, because the subsystem byte is what the answer comes from.
+    ("waitidle_test", "ntdll.dll", "Windows/System32"),
+    ("waitidle_test", "kernel32.dll", "Windows/System32"),
+    ("waitidle_test", "msvcrt.dll", "Windows/System32"),
+    ("waitidle_test", "user32.dll", "Windows/System32"),
+    ("waitidle_test", "gdi32.dll", "Windows/System32"),
+    ("waitidle_test", "imm32.dll", "Windows/System32"),
+    ("waitidle_test", "msctf.dll", "Windows/System32"),
+    ("waitidle_test", "advapi32.dll", "Windows/System32"),
+    ("waitidle_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("waitidle_test", "user/bin/waitidle_test.exe", "gala"),
+    ("waitidle_test", "user/bin/waitidle_child.exe", "gala"),
+    // The same source through WOW64, child and all
+    // (user/waitidle_test/build.sh).
+    ("wow64_waitidle_test", "wow64.dll", "Windows/System32"),
+    ("wow64_waitidle_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_waitidle_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_waitidle_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_waitidle_test", "x86/user32.dll", "Windows/SysWOW64"),
+    ("wow64_waitidle_test", "x86/gdi32.dll", "Windows/SysWOW64"),
+    ("wow64_waitidle_test", "user/bin/wow64_waitidle_test.exe", "gala"),
+    ("wow64_waitidle_test", "user/bin/wow64_waitidle_child.exe", "gala"),
     ("windows_across_test", "ntdll.dll", "Windows/System32"),
     ("windows_across_test", "kernel32.dll", "Windows/System32"),
     ("windows_across_test", "msvcrt.dll", "Windows/System32"),
@@ -9578,6 +1882,13 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("winevent_test", "gdi32.dll", "Windows/System32"),
     ("winevent_test", "bcryptprimitives.dll", "Windows/System32"),
     ("winevent_test", "user/bin/winevent_test.exe", "gala"),
+    ("hook_test", "ntdll.dll", "Windows/System32"),
+    ("hook_test", "kernel32.dll", "Windows/System32"),
+    ("hook_test", "msvcrt.dll", "Windows/System32"),
+    ("hook_test", "user32.dll", "Windows/System32"),
+    ("hook_test", "gdi32.dll", "Windows/System32"),
+    ("hook_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("hook_test", "user/bin/hook_test.exe", "gala"),
     ("uia_test", "ntdll.dll", "Windows/System32"),
     ("uia_test", "kernel32.dll", "Windows/System32"),
     ("uia_test", "msvcrt.dll", "Windows/System32"),
@@ -10575,6 +2886,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_seh_test", "wow64.dll", "Windows/System32"),
     ("wow64_seh_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_seh_crash", "wow64.dll", "Windows/System32"),
+    // The x87 under WOW64: #MF through the 32-bit ntdll's dispatcher.
+    ("x87_test", "wow64.dll", "Windows/System32"),
+    ("x87_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_seh_crash", "x86/ntdll.dll", "Windows/SysWOW64"),
     // The file system redirector: both ntdlls (told apart by their
     // machine), a hosts file and markers in the exempt directories.
@@ -10824,6 +3138,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("pkgview_test", "secur32.dll", "Windows/System32"),
     ("pkgview_test", "bcryptprimitives.dll", "Windows/System32"),
     ("pkgview_test", "bcrypt.dll", "Windows/System32"),
+    // Where a 64-bit program finds the system directory and its DLLs
+    // (user/sysdir_test; its twin is an x64 process on ARM64, ROADMAP XT):
+    // version.dll loaded from System32 by path and by name, and a data
+    // file only System32 has.
+    ("sysdir_test", "ntdll.dll", "Windows/System32"),
+    ("sysdir_test", "kernel32.dll", "Windows/System32"),
+    ("sysdir_test", "version.dll", "Windows/System32"),
+    ("sysdir_test", "user/wow64_fs_test/hosts", "Windows/System32/drivers/etc"),
     ("wow64_office_k32_test", "wow64.dll", "Windows/System32"),
     ("wow64_office_k32_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_office_k32_test", "x86/kernel32.dll", "Windows/SysWOW64"),
@@ -10904,6 +3226,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("msi_test", "ntdll.dll", "Windows/System32"),
     ("msi_test", "kernel32.dll", "Windows/System32"),
     ("msi_test", "msi.dll", "Windows/System32"),
+    ("msi_test", "user/msi_test/components.regseed", "registry"),
     ("wow64_rstrtmgr_test", "wow64.dll", "Windows/System32"),
     ("wow64_rstrtmgr_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_rstrtmgr_test", "x86/kernel32.dll", "Windows/SysWOW64"),
@@ -10914,6 +3237,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_msi_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_msi_test", "x86/kernel32.dll", "Windows/SysWOW64"),
     ("wow64_msi_test", "x86/msi.dll", "Windows/SysWOW64"),
+    ("wow64_msi_test", "user/msi_test/components.regseed", "registry"),
     // webservices' XML reader (user/webservices_test), x64 and x86.
     ("webservices_test", "ntdll.dll", "Windows/System32"),
     ("webservices_test", "kernel32.dll", "Windows/System32"),
@@ -10960,6 +3284,11 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("metrics_test", "ntdll.dll", "Windows/System32"),
     ("metrics_test", "kernel32.dll", "Windows/System32"),
     ("metrics_test", "user32.dll", "Windows/System32"),
+    // Window classes, as many as a real program registers
+    // (user/wndclass_test).
+    ("wndclass_test", "ntdll.dll", "Windows/System32"),
+    ("wndclass_test", "kernel32.dll", "Windows/System32"),
+    ("wndclass_test", "user32.dll", "Windows/System32"),
     // The system parameters (user/spi_test).
     ("spi_test", "ntdll.dll", "Windows/System32"),
     ("spi_test", "kernel32.dll", "Windows/System32"),
@@ -10976,9 +3305,15 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("etwarm_test", "ntdll.dll", "Windows/System32"),
     ("etwarm_test", "kernel32.dll", "Windows/System32"),
     ("etwarm_test", "advapi32.dll", "Windows/System32"),
+    ("etwlock_test", "ntdll.dll", "Windows/System32"),
+    ("etwlock_test", "kernel32.dll", "Windows/System32"),
+    ("etwlock_test", "advapi32.dll", "Windows/System32"),
     ("etwfields_test", "ntdll.dll", "Windows/System32"),
     ("etwfields_test", "kernel32.dll", "Windows/System32"),
     ("etwfields_test", "advapi32.dll", "Windows/System32"),
+    ("etwraw_test", "ntdll.dll", "Windows/System32"),
+    ("etwraw_test", "kernel32.dll", "Windows/System32"),
+    ("etwraw_test", "advapi32.dll", "Windows/System32"),
     // Windows.UI.ViewManagement.UISettings (user/uisettings_test), x64
     // and x86.
     ("uisettings_test", "ntdll.dll", "Windows/System32"),
@@ -11109,6 +3444,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("msxml_test", "ole32.dll", "Windows/System32"),
     ("msxml_test", "oleaut32.dll", "Windows/System32"),
     ("msxml_test", "msxml6.dll", "Windows/System32"),
+    // XmlLite's reader (user/xmllite_test).
+    ("xmllite_test", "ntdll.dll", "Windows/System32"),
+    ("xmllite_test", "kernel32.dll", "Windows/System32"),
+    ("xmllite_test", "xmllite.dll", "Windows/System32"),
     // The Known Folder Manager through COM (user/knownfolder_test), x64
     // and x86.
     ("knownfolder_test", "ntdll.dll", "Windows/System32"),
@@ -11247,8 +3586,14 @@ const USER_PROGRAMS: &[&str] = &[
     "import_strings_test",
     "args_test",
     "fpu_test",
+    "isa_test",
+    "xm_test",
+    "smc_test",
+    "chain_test",
+    "tso_test",
     "sysinfo_test",
     "threadinfo_test",
+    "threadinput_test",
     "filemap_test",
     "cow_test",
     "async_test",
@@ -11264,12 +3609,14 @@ const USER_PROGRAMS: &[&str] = &[
     "handover_k32_test",
     "handover_net_test",
     "loader_test",
+    "getprocaddress_test",
     "smp_test",
     "smpsched_test",
     "smpmem_test",
     "smpcow_test",
     "vmcycle_test",
     "xmodify_test",
+    "suspend_test",
     "smpsem_test",
     "smprace_test",
     "xstate_test",
@@ -11306,12 +3653,14 @@ const USER_PROGRAMS: &[&str] = &[
     "rtl_test",
     "gui_test",
     "paint_thread_test",
+    "usbinput_test",
     "conhost",
     "console_window_test",
     "wsl",
     "wsl_test",
     "taskmgr",
     "taskmgr_test",
+    "taskstats_test",
     "explorer",
     "explorer_test",
     "conpty_test",
@@ -11378,6 +3727,7 @@ const USER_PROGRAMS: &[&str] = &[
     "office_api_test",
     "office_k32_test",
     "pkgview_test",
+    "sysdir_test",
     "msi_test",
     "webservices_test",
     "rstrtmgr_test",
@@ -11395,11 +3745,14 @@ const USER_PROGRAMS: &[&str] = &[
     "display_test",
     "d3dkmt_test",
     "metrics_test",
+    "wndclass_test",
     "spi_test",
     "caps_test",
     "etw_test",
     "etwarm_test",
+    "etwlock_test",
     "etwfields_test",
+    "etwraw_test",
     "tray_test",
     "wintrust_test",
     "cab_probe",
@@ -11407,6 +3760,7 @@ const USER_PROGRAMS: &[&str] = &[
     "svc_test",
     "svcrun_test",
     "msxml_test",
+    "xmllite_test",
     "knownfolder_test",
     "windowscodecs_test",
     "d2d1_test",
@@ -11429,6 +3783,7 @@ const USER_PROGRAMS_X86: &[&str] = &[
     "wow64_import_test",
     "wow64_hotswap_test",
     "wow64_seh_test",
+    "x87_test",
     "wow64_fs_test",
     "wow64_k32_test",
     "wow64_adv_test",
@@ -11523,11 +3878,13 @@ const BOOT_TEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// 133 s of run time under TCG, 2.5 s on the host) and its window
 /// (`lx_gimp`: GTK, its UI's data and icons, its plug-ins; about 180 s
 /// before its screen check). They
-/// get this much instead of BOOT_TEST_TIMEOUT, an ARM64 twin with its
-/// x64 scenario (whose work it does on the slower machine: arm_taskmgr
-/// printed its marker at 141 s, after 120 s had ended its VM).
+/// get this much instead of BOOT_TEST_TIMEOUT, and an ARM64 twin twice
+/// its scenario's limit (`scenario_timeout`: it does that work on the
+/// slower machine; arm_taskmgr printed its marker at 141 s, after 120 s
+/// had ended its VM, and later took 304 s against 300 s on CI).
 const SLOW_SCENARIOS: &[&str] = &[
     "taskmgr",
+    "taskstats",
     "explorer",
     "memload_test",
     "java_version",
@@ -11598,7 +3955,7 @@ fn scenario_timeout(name: &str) -> Duration {
         DUMP_SCENARIO_TIMEOUT
     } else if name == "chromium_wpt" {
         WPT_TIMEOUT
-    } else if name.starts_with("office_install") {
+    } else if scenario_base(name).starts_with("office_install") {
         OFFICE_INSTALL_TIMEOUT
     } else if name == "office_word" || name == "office_excel" {
         OFFICE_APP_TIMEOUT
@@ -11620,11 +3977,27 @@ fn scenario_timeout(name: &str) -> Duration {
     }
     // One host thread for both processors (SINGLE_THREAD_TCG) is about
     // half as fast: java_hello and java_http ran out of 300 s in a full
-    // suite on a loaded 4-CPU host.
+    // suite on a loaded 4-CPU host. Only an x86-64 VM without KVM runs
+    // so (`qemu`); an aarch64 VM is always multi-threaded TCG (`qemu_aarch64`),
+    // so its name in the list (an xmodify_test twin) changes nothing.
     // A loaded host needs nothing here: the limit counts the VM's run
     // time (under a load of 33 on 4 CPUs sshd_shell's guest had run 58 s
     // when 120 s of wall time were up, 2026-11-03).
-    if single_thread_tcg(name) && !Path::new("/dev/kvm").exists() { limit * 2 } else { limit }
+    let single_thread =
+        single_thread_tcg(name) && !is_aarch64_scenario(name) && !Path::new("/dev/kvm").exists();
+    // An ARM64 twin does its x86-64 scenario's work on a slower machine:
+    // an aarch64 guest TCG emulates (the x64 twins also translating or
+    // interpreting the x64 code), where the scenario's own limit holds
+    // for an x86-64 guest that CI runs under KVM. Measured: CI's runners
+    // take 1.25-2.3 times this workstation's run time for the same twin,
+    // with the load of the VMs beside it (arm_lx_gimp 138-149 s here
+    // alone, 172-316 s there against 300 s; arm_x64_diff_advapi32_test
+    // 118 s against 63 s; arm_x64_kernel32_sync_test 63.5 s against 27 s),
+    // and x64 twins that take 60-71 s here alone (arm_x64_xmodify_test,
+    // arm_x64_interp_commit_test, arm_x64_diff_hardlink_test) ran past
+    // 120 s there.
+    let arm64_twin = twin_base(name).is_some() || x64_twin_base(name).is_some();
+    if single_thread || arm64_twin { limit * 2 } else { limit }
 }
 
 type Result<T = ()> = std::result::Result<T, String>;
@@ -11649,7 +4022,12 @@ commands:
                and the named DLLs into the resumed machine (docs/WORKFLOW.md,
                Hot swapping DLLs and the kernel);
                XTASK_SHOTS=<secs>|<serial log line>[+<secs>],...: screendumps
-               of the screen as the run goes, in target/screenshots/
+               of the screen as the run goes, in target/screenshots/ (a
+               +<secs> leaves two, the moment the line came and the second
+               asked for, a window that dies in the wait being in the first
+               alone; the kernel asks for its own there too, at an event
+               rather than a second: hook=window=shot,
+               docs/OBSERVABILITY.md, Hooks)
   snapshots    list the machine snapshots (target/snapshots): what, when, size,
                build; snapshots rm <name> deletes one
   hotswap-diff what a hot swap would patch: hotswap-diff <old> <old.map>
@@ -11666,7 +4044,28 @@ commands:
                forwarded to 127.0.0.1:<port> (for a browser):
                serve <nginx|nginx_master|nginx_tls|go_http|...> [port, default 8080]
   um-test      run the program scenarios gala-um supports (runs_in_um) in gala-um,
-               the NT layer as a Linux process (docs/GALA_UM.md)
+               the NT layer as a Linux process (docs/GALA_UM.md);
+               um-test --interp [filter]: the programs of INTERP_PROGRAMS (or those
+               matching filter) with their code run by the x86-64 interpreter
+  x64emu-decode-check  the interpreter's decoder (kernel/x64emu) against objdump:
+               every instruction of gala's own x64 binaries in user/bin (or the
+               files given) must decode to objdump's length
+  x64jit-check the x64 JIT's A64 encoder (kernel/x64jit) against llvm-objdump:
+               every golden word must disassemble to its text
+  wasm         build the kernel's web platform for WebAssembly (the wasm/ crate,
+               target/wasm; docs/GALA_WEB.md)
+  wasm-test    build it and run its scenarios in Node (wasm::WASM_SCENARIOS):
+               wasm-test [filter] [--x64wasm=<off|on|diff>: every scenario in that
+               mode of the translator to WebAssembly]; without a filter, the
+               translator's tests (kernel/x64wasm, in Node) first; `test
+               --no-wasm` leaves it out of the gate
+  wasm-serve   build it and serve it to a browser on 127.0.0.1 (cross-origin
+               isolated): wasm-serve [--port N] [--run=<program>.exe[,...]: serve
+               their bundle; the URL it prints runs them] [--check: load it in
+               Playwright's Chromium, check the desktop is drawn and
+               run=hello.exe (or --run=) ends with status 0, then stop]
+  wasm-page    the page bundle the website publishes (module, the start menu's
+               programs, loader, manifest.json): wasm-page <dir>
   fault-test   run programs in gala-um with failures injected (failpoint=);
                each must end without a panic, abort or hang:
                fault-test [program filter] [--sweep[=frame|net_tx]: fail each heap
@@ -11742,130 +4141,154 @@ fn main() -> ExitCode {
     lint::enable_hook(&root());
     let release = args.iter().any(|a| a == "--release");
     let headless = args.iter().any(|a| a == "--headless");
-    let result =
-        match args.first().map(String::as_str) {
-            Some("build") => build(release, "gala-os", "").map(drop),
-            Some("run") => build(release, "gala-os", "").and_then(|iso| run(&iso, headless)),
-            // gala-um first: it fails in seconds, before minutes of boots.
-            Some("lint") => lint::cli(&root(), args.iter().any(|a| a == "--full")),
-            Some("test") => lint::cli(&root(), false)
-                .and_then(|()| stub_audit::stub_audit(&root()))
-                .and_then(|()| unit_tests())
-                .and_then(|()| alloc_audit(release, None, false))
-                .and_then(|()| um_test(release))
-                .and_then(|()| replay_test(release))
-                // `--no-boot`: everything but the boot scenarios (CI boots
-                // them in parallel jobs with XTASK_SHARD).
-                .and_then(|()| {
-                    if args.iter().any(|a| a == "--no-boot") {
-                        Ok(())
-                    } else {
-                        boot_tests(release, None)
-                    }
-                }),
-            Some("boot-test") => boot_test_command(release, &args),
-            Some("snapshots") => snapshot::cli(&target_dir(), &args[1..]),
-            Some("hotswap-diff") => hotswap_diff(&args[1..]),
-            Some("gen-trace") => gentrace::gen_trace(&root()),
-            Some("export-tests") => build_kernel(release)
-                .and_then(|()| build_arm64_programs())
-                .and_then(|()| export_tests()),
-            Some("report") => gala_report(release),
-            Some("docker-test") => docker_test(&args[1..]),
-            Some("screenshot") => screenshot(release, &args[1..]),
-            Some("bake-fonts") => bake_fonts(),
-            Some("bake-icons") => bake_icons(),
-            Some("iso") => iso(release, &args[1..]),
-            Some("serve") => serve(release, &args[1..]),
-            Some("um-test") => um_test(release),
-            Some("replay-test") => replay_test(release),
-            Some("fault-test") => fault_test(
-                release,
-                args.get(1).filter(|a| !a.starts_with("--")),
-                args.iter().find_map(|a| match a.as_str() {
-                    "--sweep" => Some("heap"),
-                    _ => a.strip_prefix("--sweep="),
-                }),
-            ),
-            Some("sim-test") => {
-                let value = |name: &str| -> Option<String> {
-                    let eq = format!("{name}=");
-                    args.iter().enumerate().find_map(|(i, a)| match a.strip_prefix(&eq) {
-                        Some(v) => Some(v.to_string()),
-                        None if a == name => args.get(i + 1).cloned(),
-                        None => None,
-                    })
-                };
-                let number = |name: &str| value(name).map(|v| v.parse::<u64>());
-                match (number("--seeds").transpose(), number("--seed").transpose()) {
-                    (Ok(seeds), Ok(seed)) => sim_test(
-                        release,
-                        args.get(1).filter(|a| !a.starts_with("--")),
-                        seeds.unwrap_or(SIM_SEEDS),
-                        seed,
-                        args.iter().any(|a| a == "--all"),
-                    ),
-                    _ => Err("usage: cargo xtask sim-test [filter] [--seeds N] [--seed S] [--all]"
-                        .into()),
+    let result = match args.first().map(String::as_str) {
+        Some("build") => build(release, "gala-os", "").map(drop),
+        Some("run") => build(release, "gala-os", "").and_then(|iso| run(&iso, headless)),
+        // gala-um first: it fails in seconds, before minutes of boots.
+        Some("lint") => lint::cli(&root(), args.iter().any(|a| a == "--full")),
+        Some("test") => lint::cli(&root(), false)
+            .and_then(|()| stub_audit::stub_audit(&root()))
+            .and_then(|()| unit_tests())
+            .and_then(|()| alloc_audit(release, None, false))
+            .and_then(|()| um_test(release))
+            // The programs the x86-64 interpreter runs (ROADMAP WA).
+            .and_then(|()| um_interp_test(release, None))
+            .and_then(|()| replay_test(release))
+            // gala in WebAssembly, in Node (CI's `wasm` job runs it on
+            // its own: `--no-wasm` there).
+            .and_then(|()| {
+                if args.iter().any(|a| a == "--no-wasm") { Ok(()) } else { wasm::wasm_test(None) }
+            })
+            // `--no-boot`: everything but the boot scenarios (CI boots
+            // them in parallel jobs with XTASK_SHARD).
+            .and_then(|()| {
+                if args.iter().any(|a| a == "--no-boot") {
+                    Ok(())
+                } else {
+                    boot_tests(release, None)
+                }
+            }),
+        Some("boot-test") => boot_test_command(release, &args),
+        Some("snapshots") => snapshot::cli(&target_dir(), &args[1..]),
+        Some("hotswap-diff") => hotswap_diff(&args[1..]),
+        Some("gen-trace") => gentrace::gen_trace(&root()),
+        Some("export-tests") => build_kernel(release)
+            .and_then(|()| build_arm64_programs())
+            .and_then(|()| export_tests()),
+        Some("report") => gala_report(release),
+        Some("docker-test") => docker_test(&args[1..]),
+        Some("screenshot") => screenshot(release, &args[1..]),
+        Some("bake-fonts") => bake_fonts(),
+        Some("bake-icons") => bake_icons(),
+        Some("iso") => iso(release, &args[1..]),
+        Some("serve") => serve(release, &args[1..]),
+        Some("um-test") if args.iter().any(|a| a == "--interp") => um_interp_test(
+            release,
+            args[1..].iter().find(|a| !a.starts_with("--")).map(String::as_str),
+        ),
+        Some("um-test") => um_test(release),
+        Some("x64emu-decode-check") => x64emu_check::decode_check(
+            &root(),
+            &args[1..].iter().filter(|a| !a.starts_with("--")).cloned().collect::<Vec<_>>(),
+        ),
+        Some("x64jit-check") => x64jit_check::check(&root()),
+        Some("wasm") => wasm::build().map(drop),
+        Some("wasm-serve") => wasm::serve(&args[1..]),
+        Some("wasm-page") => wasm::page(&args[1..]),
+        Some("wasm-test") => wasm::wasm_test_in(
+            args.get(1).filter(|a| !a.starts_with("--")).map(String::as_str),
+            args.iter().find_map(|a| a.strip_prefix("--x64wasm=")),
+        ),
+        Some("replay-test") => replay_test(release),
+        Some("fault-test") => fault_test(
+            release,
+            args.get(1).filter(|a| !a.starts_with("--")),
+            args.iter().find_map(|a| match a.as_str() {
+                "--sweep" => Some("heap"),
+                _ => a.strip_prefix("--sweep="),
+            }),
+        ),
+        Some("sim-test") => {
+            let value = |name: &str| -> Option<String> {
+                let eq = format!("{name}=");
+                args.iter().enumerate().find_map(|(i, a)| match a.strip_prefix(&eq) {
+                    Some(v) => Some(v.to_string()),
+                    None if a == name => args.get(i + 1).cloned(),
+                    None => None,
+                })
+            };
+            let number = |name: &str| value(name).map(|v| v.parse::<u64>());
+            match (number("--seeds").transpose(), number("--seed").transpose()) {
+                (Ok(seeds), Ok(seed)) => sim_test(
+                    release,
+                    args.get(1).filter(|a| !a.starts_with("--")),
+                    seeds.unwrap_or(SIM_SEEDS),
+                    seed,
+                    args.iter().any(|a| a == "--all"),
+                ),
+                _ => {
+                    Err("usage: cargo xtask sim-test [filter] [--seeds N] [--seed S] [--all]"
+                        .into())
                 }
             }
-            Some("bench") => {
-                // The file is the first argument that is not a flag,
-                // wherever it stands: --release is accepted anywhere for
-                // every other command, and taking position 1 alone made
-                // `bench --release <file>` print an empty Windows column
-                // instead of saying the file had been ignored.
-                bench(release, args[1..].iter().find(|a| !a.starts_with("--")).map(Path::new))
-            }
-            Some("lx-expect") => lx_expect::lx_expect(&args[1..]),
-            Some("qemu") => build_qemu(),
-            Some("fetch-debs") => fetch_debs(),
-            Some("stub-audit") => stub_audit::stub_audit(&root()),
-            Some("alloc-audit") => alloc_audit(
-                release,
-                args.get(1).filter(|a| !a.starts_with("--")).map(Path::new),
-                args.iter().any(|a| a == "--all"),
-            ),
-            Some("symbolize") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(log) => fs::read_to_string(log)
-                    .map_err(|e| format!("reading {log}: {e}"))
-                    .map(|text| print!("{}", symbolize(release, &text))),
-                None => Err("usage: cargo xtask symbolize <serial log> [--release]".into()),
-            },
-            Some("triage") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(log) => triage_command(Path::new(log), args.get(2).map(Path::new)),
-                None => Err("usage: cargo xtask triage <serial log> [<events.jsonl>]".into()),
-            },
-            Some("events") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(file) => fs::read_to_string(file)
-                    .map_err(|e| format!("reading {file}: {e}"))
-                    .map(|text| print!("{}", triage::events_summary(&text))),
-                None => Err("usage: cargo xtask events <events.jsonl>".into()),
-            },
-            Some("feed") => feed::cli(&args[1..]),
-            Some("disk-files") => diskimage::disk_files(&args[1..]),
-            Some("office-source") => office_source_command(&args[1..]),
-            Some("release-tree") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(dir) => release_tree(release, Path::new(dir)),
-                None => Err("usage: cargo xtask release-tree <dir> [--release]".into()),
-            },
-            Some("otel") => otel_cli(&args[1..]),
-            Some("profile") => profile_cli(&args[1..]),
-            Some("perfetto") => perfetto_cli(&args[1..]),
-            Some("serve-page") => serve_page(),
-            Some("wpt-compare") => wpt::compare(),
-            Some("relay") => {
-                wpt::relay(args.get(1).map_or("", String::as_str), args.get(2).map(String::as_str))
-            }
-            Some("compare") => match args.get(1).filter(|a| !a.starts_with("--")) {
-                Some(windows) => compare_reports(Path::new(windows), args.get(2).map(Path::new)),
-                None => Err("usage: cargo xtask compare <windows.json> [<gala.json>]".into()),
-            },
-            _ => {
-                eprint!("{USAGE}");
-                return ExitCode::from(2);
-            }
-        };
+        }
+        Some("bench") => {
+            // The file is the first argument that is not a flag,
+            // wherever it stands: --release is accepted anywhere for
+            // every other command, and taking position 1 alone made
+            // `bench --release <file>` print an empty Windows column
+            // instead of saying the file had been ignored.
+            bench(release, args[1..].iter().find(|a| !a.starts_with("--")).map(Path::new))
+        }
+        Some("lx-expect") => lx_expect::lx_expect(&args[1..]),
+        Some("qemu") => build_qemu(),
+        Some("fetch-debs") => fetch_debs(),
+        Some("stub-audit") => stub_audit::stub_audit(&root()),
+        Some("alloc-audit") => alloc_audit(
+            release,
+            args.get(1).filter(|a| !a.starts_with("--")).map(Path::new),
+            args.iter().any(|a| a == "--all"),
+        ),
+        Some("symbolize") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(log) => fs::read_to_string(log)
+                .map_err(|e| format!("reading {log}: {e}"))
+                .map(|text| print!("{}", symbolize(release, &text))),
+            None => Err("usage: cargo xtask symbolize <serial log> [--release]".into()),
+        },
+        Some("triage") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(log) => triage_command(Path::new(log), args.get(2).map(Path::new)),
+            None => Err("usage: cargo xtask triage <serial log> [<events.jsonl>]".into()),
+        },
+        Some("events") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(file) => fs::read_to_string(file)
+                .map_err(|e| format!("reading {file}: {e}"))
+                .map(|text| print!("{}", triage::events_summary(&text))),
+            None => Err("usage: cargo xtask events <events.jsonl>".into()),
+        },
+        Some("feed") => feed::cli(&args[1..]),
+        Some("disk-files") => diskimage::disk_files(&args[1..]),
+        Some("office-source") => office_source_command(&args[1..]),
+        Some("release-tree") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(dir) => release_tree(release, Path::new(dir)),
+            None => Err("usage: cargo xtask release-tree <dir> [--release]".into()),
+        },
+        Some("otel") => otel_cli(&args[1..]),
+        Some("profile") => profile_cli(&args[1..]),
+        Some("perfetto") => perfetto_cli(&args[1..]),
+        Some("serve-page") => serve_page(),
+        Some("wpt-compare") => wpt::compare(),
+        Some("relay") => {
+            wpt::relay(args.get(1).map_or("", String::as_str), args.get(2).map(String::as_str))
+        }
+        Some("compare") => match args.get(1).filter(|a| !a.starts_with("--")) {
+            Some(windows) => compare_reports(Path::new(windows), args.get(2).map(Path::new)),
+            None => Err("usage: cargo xtask compare <windows.json> [<gala.json>]".into()),
+        },
+        _ => {
+            eprint!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         // A hot-swapped run whose scenario printed what it expects: its own
@@ -12001,8 +4424,31 @@ fn user_build_for(target: &str) -> Command {
     if let Some(home) = cargo_home {
         flags.push(format!("--remap-path-prefix={}=/cargo", home.display()));
     }
+    if let Some(remap) = rust_src_remap() {
+        flags.push(remap);
+    }
     cmd.arg("--config").arg(format!("target.{target}.rustflags={flags:?}"));
     cmd
+}
+
+/// The toolchain's `rust-src` component (the web build's `-Zbuild-std`
+/// needs it) is under the rustup home, which differs between machines,
+/// and with it installed rustc writes the library's local paths into the
+/// panic locations of the generics a crate instantiates (without it,
+/// `/rustc/<commit>/library/...`, as in the precompiled library). Mapped
+/// back to `/rustc/<commit>`: a build is then the same with the component
+/// or without it, wherever it is made. None when rustc cannot say its
+/// sysroot or commit (the build is then the machine's).
+fn rust_src_remap() -> Option<String> {
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let run = |args: &[&str]| -> Option<String> {
+        let out = Command::new(&rustc).current_dir(root()).args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let sysroot = run(&["--print", "sysroot"])?;
+    let version = run(&["-vV"])?;
+    let commit = version.lines().find_map(|l| l.strip_prefix("commit-hash: "))?.trim();
+    Some(format!("--remap-path-prefix={}/lib/rustlib/src/rust=/rustc/{commit}", sysroot.trim()))
 }
 
 /// The Debian package that provides a program the tests run on the host
@@ -12110,10 +4556,27 @@ fn unit_tests() -> Result {
     run_cmd(cargo().args(["test", "--package", "setup"]))?;
     // The XML reader galapkg and msxml6.dll share.
     run_cmd(cargo().args(["test", "--package", "gala_xml"]))?;
+    // The lock gala's DLLs change their own tables under: what it does
+    // on each failed try, and the row it writes when it waits.
+    run_cmd(cargo().args(["test", "--package", "gala_lock"]))?;
     // Schannel's TLS engine (both sides in memory; ROADMAP TLS).
     run_cmd(cargo().args(["test", "--package", "schannel_tls"]))?;
     // The update feed's TUF metadata and the client's refusals (R8).
-    run_cmd(cargo().args(["test", "--package", "tuf"]))
+    run_cmd(cargo().args(["test", "--package", "tuf"]))?;
+    // The x86-64 interpreter: its unit tests and the native oracle
+    // (ROADMAP WA milestone 2), then its decoder against objdump.
+    run_cmd(cargo().args(["test", "--package", "x64emu"]))?;
+    // The x64 JIT on ARM64: the encoder's golden words, the translator on
+    // the AArch64 simulator (ROADMAP XT step 2), then the encoder against
+    // llvm-objdump.
+    run_cmd(cargo().args(["test", "--package", "x64jit"]))?;
+    x64jit_check::check(&root())?;
+    if Command::new("objdump").arg("--version").output().is_ok() {
+        x64emu_check::decode_check(&root(), &[])
+    } else {
+        eprintln!("xtask: x64emu-decode-check skipped (no objdump)");
+        Ok(())
+    }
 }
 
 /// `cargo xtask alloc-audit`: disassembles the kernel (the debug build
@@ -12205,16 +4668,27 @@ fn build_kernel_aarch64(release: bool) -> Result {
     drop_debug_relocations(&target_dir().join(KERNEL_TARGET_AARCH64).join(profile).join("kernel"))?;
     // Its images' programs and DLLs, built for ARM64 (always optimized,
     // as the x64 ones).
+    build_arm64_programs()
+}
+
+/// The USER_DLLS DLLs that have an ARM64 build (NOT_ARM64_DLLS have
+/// none), built for ARM64.
+fn build_arm64_dlls() -> Result {
     let mut cmd = user_build_for(USER_TARGET_ARM64);
     for dll in USER_DLLS.iter().filter(|d| !NOT_ARM64_DLLS.contains(&d.package)) {
         cmd.args(["--package", dll.package]);
     }
-    run_cmd(&mut cmd)?;
-    build_arm64_programs()
+    run_cmd(&mut cmd)
 }
 
-/// USER_PROGRAMS_ARM64, built for ARM64.
+/// USER_PROGRAMS_ARM64, built for ARM64, after the DLLs they embed --
+/// `image_test` embeds the ARM64 `testdll.dll` with `include_bytes!`,
+/// and cargo orders nothing between two packages that only a path ties
+/// together, so a tree without that DLL fails the build and a tree with
+/// an older one embeds the older bytes (which is what made the exported
+/// `user/bin/arm64/image_test.exe` differ from a cold build's).
 fn build_arm64_programs() -> Result {
+    build_arm64_dlls()?;
     let mut cmd = user_build_for(USER_TARGET_ARM64);
     for program in arm64_programs() {
         cmd.args(["--package", program]);
@@ -12510,13 +4984,18 @@ fn make_iso_unchecked(
         copy_kernel(path, &boot.join(module))?;
         modules += &format!("    module_path: boot():/boot/{module}\n");
     }
-    // The aarch64 kernel's images carry the ARM64 builds alone.
-    let arm64 = aarch64_image(name);
-    let none = tree.is_some() || arm64;
+    // The aarch64 kernel's images carry the ARM64 builds alone, but an
+    // x64-on-ARM64 twin's (`arm_x64_*`), which carries its x64 programs
+    // and gala's x64 DLLs (ARCHITECTURE "x64 programs on ARM64").
+    let x64_on_arm64 = x64_on_arm64_image(name);
+    let arm64 = aarch64_image(name) && !x64_on_arm64;
+    let none = tree.is_some() || aarch64_image(name);
     let programs = if none { &[][..] } else { USER_PROGRAMS };
     let others = if none { &[][..] } else { GO_PROGRAMS };
     let x86 = if none { &[][..] } else { USER_PROGRAMS_X86 };
-    for program in programs.iter().chain(others).chain(x86) {
+    let x64_on_arm64_programs =
+        if x64_on_arm64 && tree.is_none() { x64_twin_programs() } else { &[][..] };
+    for program in programs.iter().chain(others).chain(x86).chain(x64_on_arm64_programs) {
         copy(&built_program(program), &boot.join(format!("{program}.exe")))?;
         modules += &format!("    module_path: boot():/boot/{program}.exe\n");
     }
@@ -12652,13 +5131,13 @@ fn make_iso_unchecked(
         copy(&limine.join(file), &boot.join("limine").join(file))?;
     }
     // aarch64's event stream: a host file the kernel writes through
-    // semihosting (`arch::aarch64::debugcon`), the one x86-64's debugcon
-    // device writes (`<image>.events.jsonl`, beside the image).
-    // Test images only: a downloadable one (`iso`, gala-*) names no file
-    // of the machine that made it.
+    // semihosting (`arch::aarch64::debugcon`). The image says only that
+    // a semihosting host takes it (`events_host`); the run names the file
+    // (`semihosting_config`), so each copy of the image writes its own.
+    // Test images only: a downloadable one (`iso`, gala-*) may boot where
+    // no semihosting host answers the trap.
     let cmdline = if aarch64_image(name) && !name.starts_with("gala-") {
-        let events = out.join(format!("{name}.events.jsonl"));
-        format!("{cmdline} events_file={}", events.display())
+        format!("{cmdline} events_host")
     } else {
         cmdline.to_string()
     };
@@ -13353,6 +5832,29 @@ fn find_aavmf() -> Result<Firmware> {
         })
 }
 
+/// QEMU's semihosting on aarch64: the kernel's exit, and its event
+/// stream's file, which the run names as the semihosting command line
+/// (the kernel asks for it, `arch::aarch64::debugcon`): this image's
+/// `<image>.events.jsonl`, where x86-64's device writes, so each copy of
+/// an image (`XTASK_REPEAT`) has its own. QEMU's option syntax doubles a
+/// comma.
+fn semihosting_config(iso: &Path) -> String {
+    let events = iso.with_extension("events.jsonl");
+    format!("enable=on,target=native,arg={}", events.display().to_string().replace(',', ",,"))
+}
+
+#[test]
+fn each_copy_of_an_aarch64_image_names_its_own_event_file() {
+    let a = semihosting_config(Path::new("/t/debug/test-arm_lx_x.r0.iso"));
+    let b = semihosting_config(Path::new("/t/debug/test-arm_lx_x.r1.iso"));
+    assert_eq!(a, "enable=on,target=native,arg=/t/debug/test-arm_lx_x.r0.events.jsonl");
+    assert_ne!(a, b);
+    assert_eq!(
+        semihosting_config(Path::new("/w,1/test-arm_x.iso")),
+        "enable=on,target=native,arg=/w,,1/test-arm_x.events.jsonl"
+    );
+}
+
 /// QEMU for the aarch64 scenarios (`Boot::UefiAarch64`): the `virt`
 /// machine (GICv3, a PL011, virtio over PCIe) with the `max` CPU, booted
 /// by UEFI from the image on a virtio-scsi CD, semihosting on (the
@@ -13369,13 +5871,13 @@ fn qemu_aarch64(iso: &Path) -> Result<Command> {
         cmd.args(["-accel", "tcg"]);
     }
     cmd.args(["-no-reboot", "-nic", "none"]);
-    cmd.args(["-semihosting-config", "enable=on,target=native"]);
+    cmd.arg("-semihosting-config").arg(semihosting_config(iso));
     // No boot-menu countdown: the firmware's (ArmVirtQemu's `Timeout`,
     // 5 s by default) is taken from QEMU's splash time when the menu is
     // on (QemuBootOrderLib's GetFrontPageTimeoutFromQemu), and 0 skips
     // BdsWait. Nothing presses a key in a test boot; the countdown only
-    // cost each boot 5 s, and it is where the rare pre-kernel stall
-    // (ROADMAP AR) sat.
+    // cost each boot 5 s. (Its hang was QEMU's lost main-loop wakeup,
+    // fixed by QEMU_PATCHES, not by skipping it.)
     cmd.args(["-boot", "menu=on,splash-time=0"]);
     let fw = find_aavmf()?;
     cmd.arg("-drive")
@@ -13385,10 +5887,7 @@ fn qemu_aarch64(iso: &Path) -> Result<Command> {
         copy(&vars, &copy_path)?;
         cmd.arg("-drive").arg(format!("if=pflash,format=raw,unit=1,file={}", copy_path.display()));
     }
-    cmd.args(["-device", "virtio-scsi-pci,id=scsi0"])
-        .arg("-drive")
-        .arg(format!("if=none,id=cd0,media=cdrom,readonly=on,format=raw,file={}", iso.display()))
-        .args(["-device", "scsi-cd,drive=cd0,bus=scsi0.0"]);
+    add_aarch64_cd(&mut cmd, iso);
     // The keyboard and mouse (`virt` has no PS/2 controller): what the
     // monitor's sendkey, mouse_move and mouse_button reach
     // (kernel/src/input/virtio.rs; `VirtioPace`).
@@ -13398,6 +5897,102 @@ fn qemu_aarch64(iso: &Path) -> Result<Command> {
     }
     cmd.args(extra.split_whitespace());
     Ok(cmd)
+}
+
+/// The image on a virtio-scsi CD, and the only device the firmware
+/// connects. `bootindex` puts a `bootorder` file in fw_cfg, and with one
+/// ArmVirtQemu's boot manager connects just the devices it names
+/// (QemuBootOrderLib's ConnectDevicesFromQemu) instead of every device
+/// (EfiBootManagerConnectAll). Without it, the firmware's own network
+/// stack drives a scenario's virtio-net card before the kernel does:
+/// DHCP, IPv6 duplicate-address checks and router solicitations, from
+/// timer events. One such send crashed the firmware's VirtioNetDxe
+/// (a data abort at address 8) in the middle of reading the CD, before
+/// the boot loader ran. With the boot order, the firmware sends nothing
+/// on the card (WORKFLOW "The aarch64 kernel's scenarios" says how to
+/// see that).
+fn add_aarch64_cd(cmd: &mut Command, iso: &Path) {
+    cmd.args(["-device", "virtio-scsi-pci,id=scsi0"])
+        .arg("-drive")
+        .arg(format!("if=none,id=cd0,media=cdrom,readonly=on,format=raw,file={}", iso.display()))
+        .args(["-device", "scsi-cd,drive=cd0,bus=scsi0.0,bootindex=0"]);
+}
+
+/// x86-64's event stream (`events=` on the kernel's command line): two
+/// devices appending to one file. The debug console (port 0xe9) carries
+/// what the kernel writes before it has found its PCI devices; the
+/// virtio console (`virtconsole`, port 0 of a `virtio-serial-pci`)
+/// carries the rest, by DMA with one notify a line -- KVM leaves the
+/// guest at every byte written to a port, which made an event cost
+/// 2-3 ms (ARCHITECTURE "The event stream's transport"). Both open the
+/// file to append (`append=on`), so neither writes over the other's
+/// lines; the file is removed first, which is what truncating it was.
+/// The virtio console sits at slot 0x1e, past the devices QEMU numbers
+/// from slot 2 up, so adding it moves none of theirs.
+fn add_event_devices(cmd: &mut Command, events: &Path) {
+    let _ = fs::remove_file(events);
+    let path = events.display();
+    cmd.arg("-chardev")
+        .arg(format!("file,id=gala_events,path={path},append=on"))
+        .args(["-device", "isa-debugcon,iobase=0xe9,chardev=gala_events"])
+        .arg("-chardev")
+        .arg(format!("file,id=gala_events_virtio,path={path},append=on"))
+        .args(["-device", "virtio-serial-pci,id=gala_serial,addr=0x1e"])
+        .args(["-device", "virtconsole,chardev=gala_events_virtio,bus=gala_serial.0,nr=0"]);
+}
+
+#[cfg(test)]
+mod event_devices_tests {
+    use super::*;
+
+    /// Both devices append to the same file, so neither overwrites the
+    /// other's lines (see add_event_devices).
+    #[test]
+    fn both_devices_append_to_the_events_file() {
+        let mut cmd = Command::new("qemu-system-x86_64");
+        add_event_devices(&mut cmd, Path::new("/nonexistent/x.events.jsonl"));
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let files: Vec<&String> = args.iter().filter(|a| a.starts_with("file,")).collect();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|a| a.ends_with("path=/nonexistent/x.events.jsonl,append=on")));
+        assert!(args.iter().any(|a| a == "virtio-serial-pci,id=gala_serial,addr=0x1e"));
+    }
+}
+
+#[cfg(test)]
+mod profile_cli_tests {
+    use super::*;
+
+    /// A stream's scenario, whichever way it is named, picks the kernel
+    /// its addresses are of: an arm twin's are the aarch64 kernel's.
+    #[test]
+    fn a_stream_names_its_scenario() {
+        assert_eq!(stream_scenario("arm_lx_gimp"), "arm_lx_gimp");
+        assert_eq!(stream_scenario("target/debug/test-arm_lx_gimp.events.jsonl"), "arm_lx_gimp");
+        assert_eq!(stream_scenario("target/failed/arm_lx_gimp.events.jsonl"), "arm_lx_gimp");
+        assert_eq!(
+            stream_scenario("target/debug/test-events_sample.events.jsonl"),
+            "events_sample"
+        );
+        assert!(is_aarch64_scenario(&stream_scenario("target/failed/arm_lx_gimp.events.jsonl")));
+        assert!(!is_aarch64_scenario(&stream_scenario("target/failed/lx_gimp.events.jsonl")));
+    }
+}
+
+#[cfg(test)]
+mod aarch64_cd_tests {
+    use super::*;
+
+    /// The CD is the boot order's only entry, so the firmware connects
+    /// nothing else (no network card): see add_aarch64_cd.
+    #[test]
+    fn the_cd_is_the_boot_order() {
+        let mut cmd = Command::new("qemu-system-aarch64");
+        add_aarch64_cd(&mut cmd, Path::new("gala.iso"));
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let with_index: Vec<&String> = args.iter().filter(|a| a.contains("bootindex=")).collect();
+        assert_eq!(with_index, ["scsi-cd,drive=cd0,bus=scsi0.0,bootindex=0"]);
+    }
 }
 
 fn find_ovmf() -> Result<Firmware> {
@@ -13807,7 +6402,7 @@ const MANUAL: &[&str] = &[
 
 /// Whether scenario `name` runs only when named exactly (PENDING, MANUAL).
 fn named_only(name: &str) -> bool {
-    PENDING.contains(&name) || MANUAL.contains(&name)
+    PENDING.contains(&name) || MANUAL.contains(&name) || MANUAL.contains(&scenario_base(name))
 }
 
 /// Boot tests that boot through UEFI, so that path stays covered.
@@ -13835,7 +6430,11 @@ const UEFI_SCENARIOS: &[&str] = &[
     "selftest",
     "fault-pagefault",
     "gui_test",
+    // A framebuffer for the windows a hook takes pictures of (nt::hooks).
+    "hook_test",
+    "hook_match_test",
     "paint_thread_test",
+    "usb_input",
     "virtio_gpu",
     "virtio_gpu_reset",
     "filezilla",
@@ -13844,6 +6443,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "start_menu",
     "desktop_at_boot",
     "taskmgr",
+    "taskstats",
     "explorer",
     "linux_menu",
     "tray_test",
@@ -13918,6 +6518,7 @@ enum NetClient {
 /// xtask then runs.
 const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("net_echo", "net: echo listening on port 7", NetClient::Echo),
+    ("usb_net", "net: echo listening on port 7", NetClient::Echo),
     ("arm_net_echo", "net: echo listening on port 7", NetClient::Echo),
     ("winsock_test", "winsock_test: listening on port 7", NetClient::Echo),
     ("udp_echo", "udp_test: listening on port 7", NetClient::Udp),
@@ -14025,7 +6626,7 @@ const SSH_PORT_22: &[&str] =
 /// The listening marker and client of a NET_SCENARIOS entry (a twin's:
 /// its x64 scenario's).
 fn net_marker(name: &str) -> Option<(&'static str, NetClient)> {
-    let name = twin_base(name).unwrap_or(name);
+    let name = scenario_base(name);
     NET_SCENARIOS.iter().find(|(n, ..)| *n == name).map(|&(_, m, c)| (m, c))
 }
 
@@ -14143,16 +6744,23 @@ const ARM64_TWINS: &[&str] = &[
     "apc_test",
     "crash_dispatched",
     "crash_filtered",
+    "crash_continued",
+    "crash_continued_other",
+    "crash_unhandled_both",
+    "crash_delay",
     "crash_raise",
+    "crash_apc",
     "seh_test",
     "context_test",
     "threadinfo_test",
+    "threadinput_test",
     "timer_test",
     "clock_off",
     "smpmem_test",
     "smpcow_test",
     "vmcycle_test",
     "statedump_test",
+    "suspend_test",
     "smprace_test",
     "sshfwd_test",
     "winsock_test",
@@ -14211,6 +6819,7 @@ const ARM64_TWINS: &[&str] = &[
     "kernel32_file_test",
     "pipe_test",
     "lock_test",
+    "etwlock_test",
     "stack_at_test",
     "iocp_test",
     "symlink_test",
@@ -14234,6 +6843,7 @@ const ARM64_TWINS: &[&str] = &[
     "cert_test",
     "kernel32_misc_test",
     "onecpu_smp",
+    "onecpu_lx_unix_wait",
     "kernel32_env_test",
     "ledger_test",
     "smpsem_test",
@@ -14256,6 +6866,7 @@ const ARM64_TWINS: &[&str] = &[
     "svc_test",
     "svcrun_test",
     "msxml_test",
+    "xmllite_test",
     "d2d1_test",
     "knownfolder_test",
     "ucrt_test",
@@ -14339,6 +6950,7 @@ const ARM64_TWINS: &[&str] = &[
     "lx_auxv",
     "lx_epoll",
     "lx_thread",
+    "lx_statedump",
     "session_test",
 ];
 
@@ -14348,9 +6960,341 @@ fn twin_base(name: &str) -> Option<&'static str> {
     ARM64_TWINS.iter().copied().find(|t| *t == base)
 }
 
+/// x64 scenarios whose x64 programs also run on the aarch64 kernel, as
+/// `arm_x64_<name>` (ROADMAP XT: x64 code translated by the kernel's x64
+/// JIT, the default, with its x86-64 interpreter for the rest,
+/// ARCHITECTURE "x64 programs on ARM64" and "The x64 JIT on ARM64"): the
+/// same command line, expected lines and files as the x64 scenario, with
+/// the aarch64 kernel, the programs' x64 builds as they are, and gala's
+/// x64 DLLs where an x64 process on ARM64 finds them (System32's go to
+/// `Windows/SysX8664`, `extra_modules`, which the process sees as
+/// System32: the kernel's `nt::sysview`). Each also expects the
+/// interpreter's and the JIT's per-process lines (`x64emu: <program>
+/// (pid ...`, `x64jit: ...`). Each runs again as `arm_x64_interp_<name>`
+/// with `x64jit=off`, the interpreter alone (its reference), expecting
+/// the interpreter's line.
+///
+/// A ratchet: each passes; one that stops passing is a regression. Not
+/// (yet) here, by reason:
+/// - kuser_test: it takes the native machine from its own build
+///   (0x8664 in an x64 one), where Windows on ARM reports 0xaa64.
+/// - iat_trace_test: `imports=` arms no traps in an x64 process.
+/// - suspend_test: its scenario reads a state dump of a program that
+///   never ends, and a twin expects the lines a process's exit prints.
+/// - the WOW64 scenarios: their programs are x86 code, run as WOW64
+///   twins `arm_<name>` (ARM64_WOW64_TWINS).
+/// - the rest of the x64 scenarios, not tried yet.
+///
+/// isa_test is here although its x64 scenario fails under TCG (a named
+/// defect: TCG's SSE NaN choice): the twin's SSE is the interpreter's own
+/// software floating point, or translated onto the processor's
+/// arithmetic only where that is SSE's exactly (every NaN falls back to
+/// the interpreter), so TCG's x86 does not enter into it. It is the gate
+/// of the JIT's SSE work (ARCHITECTURE "The x64 JIT on ARM64").
+const ARM64_X64_TWINS: &[&str] = &[
+    "hello",
+    "thread_test",
+    "wait_test",
+    "crash",
+    "abi_test",
+    "args_test",
+    "cow_test",
+    "async_test",
+    "dir_test",
+    "file_test",
+    "filemap_test",
+    "image_test",
+    "ledger_test",
+    "object_test",
+    "peb_test",
+    "section_test",
+    "smc_test",
+    "chain_test",
+    "tso_test",
+    "smp_test",
+    "vm_test",
+    "isa_test",
+    "xm_test",
+    // The longest twin (about 75 s translated and 165 s interpreted under
+    // TCG): code rewritten by another thread, the JIT's write-fault path.
+    "xmodify_test",
+    "sysdir_test",
+    "kernel32_thread_test",
+    "kernel32_test",
+    "startup_test",
+    "exception_test",
+    "context_test",
+    "sync_test",
+    "apc_test",
+    "tls_test",
+    "guard_test",
+    "seh_test",
+    "rtl_test",
+    "loader_test",
+    "import_test",
+    "kernel32_misc_test",
+    "kernel32_env_test",
+    "kernel32_file_test",
+    "kernel32_pool_test",
+    "registry_test",
+    "timer_test",
+    "iocp_test",
+    "ioapc_test",
+    "threadinfo_test",
+    "keyed_event_test",
+    "lock_test",
+    "sysinfo_test",
+    "symlink_test",
+    "commit_test",
+    "missing_import_test",
+    "manifest_test",
+    "actctx_test",
+    "advapi32_test",
+    "token_test",
+    "security_test",
+    "hardlink_test",
+    "reparse_test",
+    "ucrt_test",
+    "msvcrt_test",
+    "kernel32_locale_test",
+    "kernel32_system_test",
+    "unimplemented_test",
+    "stack_at_test",
+    "kernel32_sync_test",
+    "process_test",
+    "threadpool_test",
+    "pipe_test",
+    // Translated only (`ARM64_X64_JIT_ONLY`); its 32-bit child
+    // (`X64_TWIN_CHILDREN`) is a WOW64 process on ARM64.
+    "win32_misc_test",
+    // Translated only (`ARM64_X64_JIT_ONLY`).
+    "fpu_test",
+];
+
+/// WOW64 scenarios whose 32-bit x86 programs also run on the aarch64
+/// kernel, as `arm_<name>` (ROADMAP XT step 4, ARCHITECTURE "x86 programs
+/// on ARM64"): the 32-bit code translated by the x64 JIT's 32-bit front
+/// end or in the kernel's x86-64 interpreter in its 32-bit mode, WOW64's
+/// 64-bit side (gala's wow64.dll, from `Windows/SysX8664` as every x64
+/// DLL there) translated or interpreted as any x64 code. The same command
+/// line, expected lines and files as the x86-64 scenario, with the
+/// interpreter's and the JIT's per-process lines (`x64emu: <program>
+/// (pid ...`, `x64jit: ...`); an x64-on-ARM64 image otherwise
+/// (`x64_twin_base`).
+///
+/// A ratchet: each passes; one that stops passing is a regression. Not
+/// (yet) here, by reason:
+/// - past the 120 s run-time budget under TCG with their 32-bit code
+///   translated: wow64_cert_test (still in its 32-bit code after 900 s)
+///   and wow64_schannel_test (its TLS work).
+/// - hotswap_wow64: a hot swap reaches the guest through fw_cfg, which
+///   the aarch64 kernel does not map (no hot swap there at all).
+/// - office_install: MANUAL, its twin `arm_office_install` too
+///   (ARM64_WOW64_MANUAL_TWINS).
+/// - win32_misc_test is an x64 scenario whose child is a WOW64 process:
+///   ARM64_X64_TWINS.
+const ARM64_WOW64_TWINS: &[&str] = &[
+    "wow64_test",
+    "wow64_thread_test",
+    "wow64_import_test",
+    "wow64_seh_test",
+    "wow64_seh_crash",
+    "wow64_crash",
+    "x87_test",
+    "wow64_fs_test",
+    "wow64_k32_test",
+    "wow64_c_test",
+    "wow64_adv_test",
+    "wow64_actctx_test",
+    "wow64_regnotify_test",
+    "wow64_hardlink_test",
+    "wow64_threadpool_test",
+    "wow64_knownfolder_test",
+    "wow64_combase_test",
+    "wow64_credman_test",
+    "wow64_runas_test",
+    "wow64_office_k32_test",
+    "wow64_setupcab_test",
+    "wow64_rstrtmgr_test",
+    "wow64_msi_test",
+    "wow64_webservices_test",
+    "wow64_svc_test",
+    "wow64_svcrun_test",
+    "wow64_shlwapi_test",
+    "wow64_waitidle_test",
+    "wow64_sock_test",
+    "wow64_gui_test",
+    "wow64_gdiplus_test",
+    "wow64_tray_test",
+    "wow64_winhttp_cb_test",
+    "wow64_crt_test",
+    "wow64_ucrt_test",
+    "wow64_office_api_test",
+    "wow64_uisettings_test",
+    // About 16 s, 28 s and 65 s of run time under TCG, their 32-bit
+    // code translated (117 s, and past 120 s twice, interpreted).
+    "wow64_msxml_test",
+    "wow64_wininet_test",
+    "wow64_wintrust_test",
+    // Inno Setup's x86 installer: about 100 s of run time under TCG
+    // (5 billion instructions translated), once an instruction's
+    // unaligned accesses are translated again plain (165 s before).
+    "wow64_inno",
+];
+
+/// WOW64 twins of MANUAL scenarios, run by hand only as their scenario
+/// is (`named_only`): `arm_office_install`, ROADMAP XT step 4's
+/// end-to-end target (Office's 32-bit x86 setup.exe), with its
+/// scenario's disk, network, files and time (`scenario_base`).
+const ARM64_WOW64_MANUAL_TWINS: &[&str] = &["office_install"];
+
+/// WOW64 twins also run with `x64jit=diff` (`arm_wow64_diff_<name>`):
+/// 32-bit code's blocks and wow64.dll's 64-bit ones unchained, each run
+/// by the interpreter on a shadow first and compared (in its mode),
+/// expecting the comparison's line with no divergence (ARCHITECTURE "The
+/// x64 JIT on ARM64"). Not here: wow64_thread_test (its threads leave
+/// nothing to compare); wow64_k32_test and wow64_ucrt_test, whose diff
+/// runs take 96 s to past 120 s of run time under TCG (no divergence in
+/// what they compared); the rest, not tried yet.
+const ARM64_WOW64_DIFF_TWINS: &[&str] = &[
+    "wow64_test",
+    "wow64_seh_test",
+    "wow64_import_test",
+    "wow64_crt_test",
+    "wow64_c_test",
+    "x87_test",
+];
+
+/// x64 twins with no `arm_x64_interp_<name>`: the interpreter alone is
+/// past the scenario's time. fpu_test: 36 million instructions (its
+/// threads spin with XMM registers and MXCSR held, preempted, then
+/// compared), about 106 s in the kernel interpreted under TCG against
+/// about 2 s translated: at the 120 s budget alone, past it beside other
+/// VMs. win32_misc_test: 19 million instructions, 16 s translated under
+/// TCG and past 120 s interpreted. xmodify_test: 161 s interpreted on a
+/// 4-CPU workstation (its rewritten pages' 3.8M instructions), past even
+/// a twin's doubled limit on CI's slower runners; 64 s translated.
+const ARM64_X64_JIT_ONLY: &[&str] = &["fpu_test", "win32_misc_test", "xmodify_test"];
+
+/// The x64 twins also run with `x64jit=diff` (`arm_x64_diff_<name>`):
+/// blocks unchained, each run by the interpreter on a shadow first and
+/// compared, expecting the comparison's line with no divergence
+/// (ARCHITECTURE "The x64 JIT on ARM64"). Not here: xmodify_test and
+/// tso_test (their threads leave nothing to compare: another thread
+/// could change memory between the two runs) and chain_test (5M instructions, each block
+/// interpreted beside its translation: past the scenario's 120 s).
+/// Also not here: kernel32_test, pipe_test, actctx_test, msvcrt_test,
+/// ucrt_test, commit_test, kernel32_misc_test, kernel32_sync_test and
+/// process_test, whose diff runs take 85 s to past 120 s of run time
+/// under TCG (no divergence in what they compared).
+const ARM64_X64_DIFF_TWINS: &[&str] = &[
+    "hello",
+    "thread_test",
+    "wait_test",
+    "crash",
+    "abi_test",
+    "args_test",
+    "cow_test",
+    "async_test",
+    "dir_test",
+    "file_test",
+    "filemap_test",
+    "image_test",
+    "ledger_test",
+    "object_test",
+    "peb_test",
+    "section_test",
+    "smc_test",
+    "smp_test",
+    "vm_test",
+    "isa_test",
+    "xm_test",
+    "sysdir_test",
+    "startup_test",
+    "exception_test",
+    "context_test",
+    "sync_test",
+    "apc_test",
+    "tls_test",
+    "guard_test",
+    "seh_test",
+    "rtl_test",
+    "loader_test",
+    "import_test",
+    "kernel32_env_test",
+    "kernel32_file_test",
+    "kernel32_pool_test",
+    "registry_test",
+    "timer_test",
+    "iocp_test",
+    "ioapc_test",
+    "threadinfo_test",
+    "keyed_event_test",
+    "lock_test",
+    "sysinfo_test",
+    "symlink_test",
+    "missing_import_test",
+    "manifest_test",
+    "advapi32_test",
+    "token_test",
+    "security_test",
+    "hardlink_test",
+    "reparse_test",
+    "kernel32_locale_test",
+    "kernel32_system_test",
+    "unimplemented_test",
+    "stack_at_test",
+    "threadpool_test",
+];
+
+/// Where an ARM64 image keeps gala's x64 system DLLs, which an x64
+/// process loads in place of System32's ARM64 ones, under System32's
+/// names (the kernel's `nt::sysview::X64_DIR`; ARCHITECTURE "x64
+/// programs on ARM64"). Only DLLs go here: what it holds is what the
+/// view serves, as Windows' ARM64X set is its DLLs, not its programs.
+const X64_ON_ARM64_SYSTEM_DIR: &str = "Windows/SysX8664";
+
+/// The x64 scenario an x64-on-ARM64 twin `arm_x64_<name>` is of.
+/// The same for its interpreter's twin `arm_x64_interp_<name>` and its
+/// diff twin `arm_x64_diff_<name>`, and the WOW64 scenario a WOW64 twin
+/// `arm_<name>` (ARM64_WOW64_TWINS) or its diff twin
+/// `arm_wow64_diff_<name>` is of.
+fn x64_twin_base(name: &str) -> Option<&'static str> {
+    if let Some(base) = name.strip_prefix("arm_x64_interp_") {
+        return ARM64_X64_TWINS
+            .iter()
+            .copied()
+            .find(|t| *t == base && !ARM64_X64_JIT_ONLY.contains(t));
+    }
+    if let Some(base) = name.strip_prefix("arm_x64_diff_") {
+        return ARM64_X64_DIFF_TWINS.iter().copied().find(|t| *t == base);
+    }
+    if let Some(base) = name.strip_prefix("arm_x64_") {
+        return ARM64_X64_TWINS.iter().copied().find(|t| *t == base);
+    }
+    if let Some(base) = name.strip_prefix("arm_wow64_diff_") {
+        return ARM64_WOW64_DIFF_TWINS.iter().copied().find(|t| *t == base);
+    }
+    // A WOW64 twin's image is an x64-on-ARM64 one too.
+    let base = name.strip_prefix("arm_")?;
+    ARM64_WOW64_TWINS.iter().chain(ARM64_WOW64_MANUAL_TWINS).copied().find(|t| *t == base)
+}
+
+/// The scenario whose lists (MANUAL, NET_SCENARIOS, DISK_SCENARIOS, the
+/// time allowed) a scenario follows: a twin's base scenario, or itself.
+fn scenario_base(name: &str) -> &str {
+    twin_base(name).or_else(|| x64_twin_base(name)).unwrap_or(name)
+}
+
 /// Whether scenario `name` runs on the aarch64 kernel.
 fn is_aarch64_scenario(name: &str) -> bool {
-    AARCH64_SCENARIOS.contains(&name) || twin_base(name).is_some()
+    AARCH64_SCENARIOS.contains(&name) || twin_base(name).is_some() || x64_twin_base(name).is_some()
+}
+
+/// The scenario an image is for (`test-<scenario>`, `batch-<first
+/// scenario>`), or the image's name.
+fn image_scenario(name: &str) -> &str {
+    name.strip_prefix("test-").or_else(|| name.strip_prefix("batch-")).unwrap_or(name)
 }
 
 /// Facts of the machine in an x64 scenario's expected lines and the
@@ -14358,6 +7302,32 @@ fn is_aarch64_scenario(name: &str) -> bool {
 /// kernel restores (handover negotiation: x86-64's XCR0 bits x87, SSE,
 /// AVX and AVX-512's; aarch64's FP/SIMD).
 const TWIN_MACHINE_FACTS: &[(&str, &str)] = &[("extended state 0xe7", "extended state 0x1")];
+
+/// A WOW64 process's machine in its start line, which a WOW64 twin's
+/// kernel follows with what runs its code (`JIT_RUNS`;
+/// `nt::process::announce_start`; not in a crash report,
+/// `nt::crashreport`).
+const WOW64_MACHINE: &str = "32-bit x86 (WOW64)";
+
+/// What the aarch64 kernel's start line says runs an x64 or WOW64
+/// process's code (`arch::jit::runs_code`), by `x64jit=`: on (the
+/// default), off and diff.
+const JIT_RUNS: [&str; 3] = [
+    "translated by the JIT",
+    "in the interpreter",
+    "translated by the JIT, compared with the interpreter",
+];
+
+/// An x64 twin's expected start line: an x64 process whose code `runs`
+/// (one of JIT_RUNS).
+fn x64_start_line(runs: &str) -> &'static str {
+    Box::leak(format!(", x64 {runs}").into_boxed_str())
+}
+
+/// Expected lines that are x86-64's machine alone, which a twin does not
+/// expect: the event stream through the virtio console (aarch64 writes
+/// it by semihosting, ARCHITECTURE "The event stream's transport").
+const TWIN_X64_ONLY: &[&str] = &["events: the stream goes through the virtio console at "];
 
 /// Every scenario: BASE_SCENARIOS and, for each ARM64_TWINS entry, its
 /// twin `arm_<name>` (its expected lines through TWIN_MACHINE_FACTS).
@@ -14374,6 +7344,7 @@ fn scenarios() -> &'static [Scenario] {
             let expect: Vec<&'static str> = base
                 .expect
                 .iter()
+                .filter(|line| !TWIN_X64_ONLY.contains(line))
                 .map(|&line| {
                     TWIN_MACHINE_FACTS.iter().fold(line, |line, (x64, arm64)| {
                         if line.contains(x64) {
@@ -14385,6 +7356,154 @@ fn scenarios() -> &'static [Scenario] {
                 })
                 .collect();
             all.push(Scenario { name, expect: Vec::leak(expect), ..*base });
+        }
+        for twin in ARM64_X64_TWINS {
+            let Some(base) = BASE_SCENARIOS.iter().find(|s| s.name == *twin) else {
+                panic!("ARM64_X64_TWINS names {twin}, which is no scenario");
+            };
+            // Its expected lines, and the interpreter's line for each of
+            // its programs (`x64emu: <program> (pid ...`).
+            let mut expect: Vec<&'static str> =
+                base.expect.iter().filter(|line| !TWIN_X64_ONLY.contains(line)).copied().collect();
+            for program in run_programs(base.cmdline) {
+                expect.push(Box::leak(format!("x64emu: {program}.exe (pid ").into_boxed_str()));
+            }
+            // The interpreter alone (`x64jit=off`), which its start line
+            // says.
+            if !ARM64_X64_JIT_ONLY.contains(twin) {
+                let name: &'static str =
+                    Box::leak(format!("arm_x64_interp_{twin}").into_boxed_str());
+                let cmdline: &'static str =
+                    Box::leak(format!("{} x64jit=off", base.cmdline).into_boxed_str());
+                let mut expect = expect.clone();
+                expect.push(x64_start_line(JIT_RUNS[1]));
+                all.push(Scenario { name, cmdline, expect: Vec::leak(expect), ..*base });
+            }
+            // The default, translated: the JIT's line for each program too.
+            for program in run_programs(base.cmdline) {
+                expect.push(Box::leak(format!("x64jit: {program}.exe (pid ").into_boxed_str()));
+            }
+            let name: &'static str = Box::leak(format!("arm_x64_{twin}").into_boxed_str());
+            expect.push(x64_start_line(JIT_RUNS[0]));
+            all.push(Scenario { name, expect: Vec::leak(expect), ..*base });
+        }
+        for twin in ARM64_WOW64_TWINS.iter().chain(ARM64_WOW64_MANUAL_TWINS) {
+            let Some(base) = BASE_SCENARIOS.iter().find(|s| s.name == *twin) else {
+                panic!("ARM64_WOW64_TWINS names {twin}, which is no scenario");
+            };
+            // Its expected lines, the start line's machine as the aarch64
+            // kernel says it, with what runs its code (`32-bit x86 (WOW64)
+            // translated by the JIT`; a crash report's says the machine
+            // alone), and the interpreter's line and the JIT's (its 32-bit
+            // code translated, wow64.dll's 64-bit code too) for each
+            // program.
+            let expect_with = |runs: &str| -> Vec<&'static str> {
+                let mut expect: Vec<&'static str> = base
+                    .expect
+                    .iter()
+                    .filter(|line| !TWIN_X64_ONLY.contains(line))
+                    .map(|&line| {
+                        if line.contains(WOW64_MACHINE) && !line.starts_with("crash report:") {
+                            let arm = format!("{WOW64_MACHINE} {runs}");
+                            Box::leak(line.replace(WOW64_MACHINE, &arm).into_boxed_str())
+                        } else {
+                            line
+                        }
+                    })
+                    .collect();
+                for program in run_programs(base.cmdline) {
+                    expect.push(Box::leak(format!("x64emu: {program}.exe (pid ").into_boxed_str()));
+                    expect.push(Box::leak(format!("x64jit: {program}.exe (pid ").into_boxed_str()));
+                }
+                expect
+            };
+            if ARM64_WOW64_DIFF_TWINS.contains(twin) {
+                let name: &'static str =
+                    Box::leak(format!("arm_wow64_diff_{twin}").into_boxed_str());
+                let cmdline: &'static str =
+                    Box::leak(format!("{} x64jit=diff", base.cmdline).into_boxed_str());
+                let mut expect = expect_with(JIT_RUNS[2]);
+                expect.push("blocks compared with the interpreter, 0 diverged");
+                all.push(Scenario { name, cmdline, expect: Vec::leak(expect), ..*base });
+            }
+            let name: &'static str = Box::leak(format!("arm_{twin}").into_boxed_str());
+            all.push(Scenario { name, expect: Vec::leak(expect_with(JIT_RUNS[0])), ..*base });
+        }
+        for twin in ARM64_WOW64_DIFF_TWINS {
+            if !ARM64_WOW64_TWINS.contains(twin) {
+                panic!("ARM64_WOW64_DIFF_TWINS names {twin}, which is not in ARM64_WOW64_TWINS");
+            }
+        }
+        for twin in ARM64_X64_DIFF_TWINS {
+            let Some(base) = all.iter().find(|s| s.name == format!("arm_x64_interp_{twin}")) else {
+                panic!("ARM64_X64_DIFF_TWINS names {twin}, which is not in ARM64_X64_TWINS");
+            };
+            let name: &'static str = Box::leak(format!("arm_x64_diff_{twin}").into_boxed_str());
+            let cmdline: &'static str = Box::leak(
+                format!("{} x64jit=diff", base.cmdline.trim_end_matches(" x64jit=off"))
+                    .into_boxed_str(),
+            );
+            // The twin's lines, its start line's what runs the code, and
+            // the comparison's for each program: blocks compared, none
+            // diverged.
+            let interp = x64_start_line(JIT_RUNS[1]);
+            let mut expect: Vec<&'static str> =
+                base.expect.iter().copied().filter(|line| *line != interp).collect();
+            expect.push(x64_start_line(JIT_RUNS[2]));
+            for program in run_programs(base.cmdline) {
+                expect.push(Box::leak(format!("x64jit: {program}.exe (pid ").into_boxed_str()));
+            }
+            expect.push("blocks compared with the interpreter, 0 diverged");
+            let base = *base;
+            all.push(Scenario { name, cmdline, expect: Vec::leak(expect), ..base });
+        }
+        all
+    })
+}
+
+/// The programs a command line runs (`run=<program>.exe,...`), without
+/// their `.exe`.
+fn run_programs(cmdline: &str) -> impl Iterator<Item = &str> {
+    cmdline
+        .split_whitespace()
+        .filter_map(|w| w.strip_prefix("run="))
+        .flat_map(|run| run.split(','))
+        .filter_map(|p| p.strip_suffix(".exe"))
+}
+
+/// Test programs a scenario's program starts by name, beside its `run=`
+/// ones, which an x64-on-ARM64 twin's image carries too (an x86-64 image
+/// carries every test program): win32_misc_test's 32-bit child.
+const X64_TWIN_CHILDREN: &[(&str, &str)] = &[("win32_misc_test", "wow64_test")];
+
+/// The x64 test programs the x64-on-ARM64 twins' images carry: their
+/// `run=` programs, the children they start (`X64_TWIN_CHILDREN`) and the
+/// test programs they ship as files.
+fn x64_twin_programs() -> &'static [&'static str] {
+    static ALL: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut all: Vec<&'static str> = Vec::new();
+        for s in scenarios().iter().filter(|s| x64_twin_base(s.name).is_some()) {
+            let base = x64_twin_base(s.name);
+            let children = X64_TWIN_CHILDREN
+                .iter()
+                .filter(|(scenario, _)| base == Some(*scenario))
+                .map(|(_, child)| *child);
+            for program in run_programs(s.cmdline).chain(children) {
+                if let Some(p) =
+                    USER_PROGRAMS.iter().chain(USER_PROGRAMS_X86).copied().find(|p| *p == program)
+                    && !all.contains(&p)
+                {
+                    all.push(p);
+                }
+            }
+            for (file, _) in extra_modules(s.name) {
+                if let Some(program) = shipped_program(file)
+                    && !all.contains(&program)
+                {
+                    all.push(program);
+                }
+            }
         }
         all
     })
@@ -14439,21 +7558,39 @@ fn aarch64_image(name: &str) -> bool {
             .is_some_and(is_aarch64_scenario)
 }
 
+/// Whether the image `name` is an x64-on-ARM64 twin's (`arm_x64_*`): the
+/// aarch64 kernel with x64 programs and DLLs.
+fn x64_on_arm64_image(name: &str) -> bool {
+    x64_twin_base(image_scenario(name)).is_some()
+}
+
 fn single_thread_tcg(name: &str) -> bool {
     SINGLE_THREAD_TCG.iter().any(|s| name.contains(s))
 }
 
-/// The QEMU gala is tested with: QEMU_VERSION built by `cargo xtask qemu`
-/// into `~/.cache/gala-qemu/<version>`. QEMU 8.1.0-8.2.5 (Ubuntu 24.04's
+/// The QEMU gala is tested with: QEMU_VERSION with QEMU_PATCHES, built by
+/// `cargo xtask qemu` into `~/.cache/gala-qemu/<QEMU_BUILD>`. QEMU 8.1.0-8.2.5 (Ubuntu 24.04's
 /// 8.2.2) loses writes to the second page of a translated block that
 /// spans two pages, which corrupted JIT-compiled code (the JVM's heap
 /// "corruption", WORKFLOW "Known intermittent"); 8.2.6 fixed it.
 const QEMU_VERSION: &str = "11.1.3";
 const QEMU_SHA256: &str = "5a8289c7940dc77d3873c81a6c29ba3afe1446fc9d36e77fa1658cdbecb84b22";
+/// gala's patches to QEMU_VERSION, applied in order (`patch -p1`) before
+/// it is configured. `aio-main-loop-wakeup`: a vCPU's synchronous block
+/// write (the firmware's variable store) polled the main loop's AioContext
+/// and consumed the wakeup of a main-loop timer the guest then waited on
+/// alone (ROADMAP AR, the firmware countdown; WORKFLOW "QEMU"). Dropped
+/// when a QEMU release with a fix is pinned.
+const QEMU_PATCHES: &[(&str, &str)] =
+    &[("aio-main-loop-wakeup", include_str!("../qemu/aio-main-loop-wakeup.patch"))];
+/// The build's name, and its directory under `~/.cache/gala-qemu`: the
+/// version and gala's patch level, so a cache of the unpatched build (CI's
+/// included, whose key carries this) is never taken for the patched one.
+const QEMU_BUILD: &str = "11.1.3-gala1";
 
 fn qemu_prefix() -> PathBuf {
     let home = env::var_os("HOME").map_or_else(|| PathBuf::from("/root"), PathBuf::from);
-    home.join(".cache/gala-qemu").join(QEMU_VERSION)
+    home.join(".cache/gala-qemu").join(QEMU_BUILD)
 }
 
 /// `XTASK_QEMU` (a path), else the pinned build if present, else the one
@@ -14465,12 +7602,12 @@ fn qemu_binary() -> PathBuf {
     static WARNED: std::sync::Once = std::sync::Once::new();
     let pinned = qemu_prefix().join("bin/qemu-system-x86_64");
     if pinned.is_file() {
-        WARNED.call_once(|| eprintln!("xtask: QEMU {QEMU_VERSION} ({})", pinned.display()));
+        WARNED.call_once(|| eprintln!("xtask: QEMU {QEMU_BUILD} ({})", pinned.display()));
         return pinned;
     }
     WARNED.call_once(|| {
         eprintln!(
-            "xtask: QEMU {QEMU_VERSION} not built (`cargo xtask qemu`); using qemu-system-x86_64 from PATH"
+            "xtask: QEMU {QEMU_BUILD} not built (`cargo xtask qemu`); using qemu-system-x86_64 from PATH"
         );
     });
     PathBuf::from("qemu-system-x86_64")
@@ -14495,7 +7632,7 @@ fn build_qemu() -> Result {
     let bin = prefix.join("bin/qemu-system-x86_64");
     let bin_arm = prefix.join("bin/qemu-system-aarch64");
     if bin.is_file() && bin_arm.is_file() {
-        eprintln!("xtask: QEMU {QEMU_VERSION} already built at {}", prefix.display());
+        eprintln!("xtask: QEMU {QEMU_BUILD} already built at {}", prefix.display());
         return Ok(());
     }
     let work = target_dir().join("qemu-build");
@@ -14513,6 +7650,14 @@ fn build_qemu() -> Result {
     }
     run_cmd(Command::new("tar").arg("xf").arg(&tarball).arg("-C").arg(&work))?;
     let src = work.join(format!("qemu-{QEMU_VERSION}"));
+    for (name, patch) in QEMU_PATCHES {
+        let file = work.join(format!("{name}.patch"));
+        fs::write(&file, patch).map_err(|e| format!("{}: {e}", file.display()))?;
+        eprintln!("xtask: QEMU: applying {name}.patch");
+        run_cmd(
+            Command::new("patch").args(["-p1", "--forward", "-d"]).arg(&src).arg("-i").arg(&file),
+        )?;
+    }
     let build = work.join("build");
     fs::create_dir_all(&build).map_err(|e| format!("{}: {e}", build.display()))?;
     run_cmd(
@@ -14530,7 +7675,7 @@ fn build_qemu() -> Result {
     run_cmd(Command::new("make").current_dir(&build).args(["-j", &jobs]))?;
     run_cmd(Command::new("make").current_dir(&build).arg("install"))?;
     let _ = fs::remove_dir_all(&work);
-    eprintln!("xtask: QEMU {QEMU_VERSION} built at {}", prefix.display());
+    eprintln!("xtask: QEMU {QEMU_BUILD} built at {}", prefix.display());
     Ok(())
 }
 
@@ -14587,6 +7732,15 @@ fn qemu(iso: &Path, boot: Boot) -> Result<Command> {
         if NO_I8042_SCENARIOS.contains(&iso_scenario(iso)) { "q35,i8042=off" } else { "q35" };
     cmd.args(["-machine", machine, "-cpu", "max", "-m", &format!("{memory}M"), "-smp", &cpus]);
     cmd.args(["-name", &vmtime::qemu_name(iso_scenario(iso))]);
+    // A USB keyboard and mouse on QEMU's xHCI controller.
+    if USB_INPUT_SCENARIOS.contains(&iso_scenario(iso)) {
+        cmd.args(["-device", "qemu-xhci,id=xhci"]).args([
+            "-device",
+            "usb-kbd,bus=xhci.0",
+            "-device",
+            "usb-mouse,bus=xhci.0",
+        ]);
+    }
     // KVM when available, otherwise software emulation; an `-accel` in
     // XTASK_QEMU_ARGS replaces both (`-accel tcg,thread=multi` reproduces
     // what SINGLE_THREAD_TCG avoids).
@@ -14918,7 +8072,68 @@ const BASE_SCENARIOS: &[Scenario] = &[
             r#"ledger: {"service":"testdll.dll!#2","what":"missing export""#,
             r#"ledger: {"service":"testdll.dll!#2(imported by testdll_gap.dll)","what":"missing import""#,
             r#"ledger: {"service":"testdll_gap.dll","what":"load failed","detail":3221225784"#,
+            // A third kind: a name the DLL does export, whose body is a
+            // `.gstub` stub. GetProcAddress refuses it like an absent
+            // one, and the row must not read "missing export" -- that
+            // would say gala has never heard of the name, sending a
+            // reader after an export table that is right. Nor "stub",
+            // which says the body ran and the process is over. "stub
+            // refused" says the body is unwritten and the asker was
+            // told the name is absent, which is the work.
+            r#"ledger: {"service":"testdll.dll!gala_no_body","what":"stub refused""#,
             "loader_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // What a program finds with GetProcAddress, and the ledger rows
+        // that make those lookups as visible as an import table's
+        // entries (ROADMAP AG step 9, `tools/lookup_survey.py`): each row
+        // names the module the export was looked for in, the export, and
+        // the module that asked, with `: not found` and the loader's
+        // status when nothing was handed back.
+        name: "getprocaddress_test",
+        cmdline: "qemu_exit run=getprocaddress_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            // A lookup that found its export. Nothing recorded these
+            // before, so every export a program found this way was
+            // invisible to the gap lists read off import tables.
+            r#"ledger: {"service":"testdll.dll!gala_add(looked up by getprocaddress_test.exe)","what":"looked up","detail":0,"#,
+            // The same export asked for by ordinal is a row of its own:
+            // a program that looks up by number names nothing a reader
+            // could grep for, and `#1` is what a report can show instead.
+            r#"ledger: {"service":"testdll.dll!#1(looked up by getprocaddress_test.exe)","what":"looked up","detail":0,"#,
+            // A name testdll does not export: `: not found`, with
+            // STATUS_ENTRYPOINT_NOT_FOUND (0xc0000139) as the detail.
+            r#"ledger: {"service":"testdll.dll!gala_absent_from_exe(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225785,"#,
+            // The same question asked from inside testgpa.dll. The
+            // caller's module is what groups a run's lookups by the
+            // program (or the DLL) that wanted them, so this row must
+            // name testgpa.dll and not the program that called it.
+            r#"ledger: {"service":"testdll.dll!gala_absent_from_dll(looked up by testgpa.dll): not found","what":"looked up","detail":3221225785,"#,
+            // An ordinal with no export: STATUS_ORDINAL_NOT_FOUND
+            // (0xc0000138), a different gap from a missing name.
+            r#"ledger: {"service":"testdll.dll!#2(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225784,"#,
+            // Ordinal 0, which a null name pointer is: refused before
+            // the loader is asked at all (STATUS_INVALID_PARAMETER,
+            // 0xc000000d). Both calls are the one row, hit twice.
+            r#"ledger: {"service":"testdll.dll!#0(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225485,"hits":2,"#,
+            // A handle the loader knows no module at: the module cannot
+            // be named (`?`) and the row says that much rather than
+            // nothing (STATUS_DLL_NOT_FOUND, 0xc0000135).
+            r#"ledger: {"service":"?!gala_add(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225781,"#,
+            // kernel32 exports GetProcAddress and no wide or ANSI twin:
+            // the row that says the argument is ANSI and nothing else.
+            r#"ledger: {"service":"kernel32.dll!GetProcAddressW(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225785,"#,
+            // A `.gstub` export is refused, so the lookup's own row says
+            // not found while the loader's row beside it says the export
+            // is there and only the body is unwritten -- the two rows
+            // together are what name the work.
+            r#"ledger: {"service":"testdll.dll!gala_no_body(looked up by getprocaddress_test.exe): not found","what":"looked up","detail":3221225785,"#,
+            r#"ledger: {"service":"testdll.dll!gala_no_body","what":"stub refused""#,
+            r#"ledger: {"service":"testdll.dll!gala_absent_from_exe","what":"missing export""#,
+            "getprocaddress_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -15048,11 +8263,32 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "statedump: begin (NMI",
             "statedump: cpu 0 ",
             "statedump: cpu 1 ",
-            "statedump: locks: scheduler free",
+            // The NMI lands at an arbitrary instruction, and where it
+            // lands inside the interrupted CPU's own critical section
+            // that lock cannot be taken here at all: what would release
+            // it is what this handler interrupted. CPU 0 idle in the
+            // scheduler's lock, scanning for work, is the common way in,
+            // and asking for `scheduler free` asked the NMI to miss it.
+            // The dump now names the holding CPU instead of waiting the
+            // budget out, and what is asked here is that every lock be
+            // accounted for. A scheduler really stuck still fails the
+            // run: everything from `statedump: threads` down is read
+            // with that lock taken properly, from the boot thread.
+            // All four locks come from one format string, so a line that
+            // is here at all names every one of them and there is
+            // nothing further to ask for. Asking in pieces would also
+            // ask gala-um for them, which has no kernel heap or frames
+            // to report and whose dump `kernel_only` therefore skips by
+            // this line's prefix.
+            "statedump: locks: scheduler ",
             "statedump: heap ",
             "flight: the last",
             "statedump: NMI part done",
             "statedump: threads",
+            // The NMI left each CPU's interrupt mask as it found it: the
+            // spinning thread's CPU, interrupted in user mode, still
+            // ticks (aarch64's mask is not restored by the return).
+            "statedump: every CPU took timer interrupts since the NMI part",
             "NtWaitForSingleObject from rip",
             "Event signal 0",
             "in user mode at rip",
@@ -15062,6 +8298,68 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "(value there 0x6a1a); queued for it: (waiters, releasers, all entries) Some((1, 0, 1))",
             "statedump: end",
             "the guest's state dump (NMI) took",
+        ],
+    },
+    Scenario {
+        // A Linux thread's line in the state dump names the Linux call it
+        // is in, its arguments and for how long (nt/thread.rs `dump`,
+        // OBSERVABILITY "State dump"): `sleep 999 | cat` parks three
+        // processes in three calls -- the shell in wait4, sleep in
+        // nanosleep, cat in a read of the empty pipe -- until the
+        // timeout's dump. Without it every one of them read `in a system
+        // call false`, as if idle in user code, which is how arm_lx_gimp's
+        // blocked read was misread twice.
+        name: "lx_statedump",
+        cmdline: "qemu_exit lxrun=/lx/busybox lxargs=busybox%20sh%20-c%20%22busybox%20sleep%20999%20%7C%20busybox%20cat%22 lxenv=PATH=/lx",
+        exit_status: XTASK_DUMPS,
+        expect: &[
+            "personality linux",
+            "statedump: threads",
+            "thread:   linux wait4(",
+            "thread:   linux read(0x0, ",
+            "nanosleep(",
+            "statedump: end",
+        ],
+    },
+    Scenario {
+        // Who suspended a thread, where from, and where it is parked
+        // (nt/thread.rs, OBSERVABILITY "Suspensions"). suspend_test makes
+        // every kind of call -- two suspensions, three resumes (the last
+        // of a thread that is not suspended), a thread created suspended
+        // and resumed, one created suspended and left so, a suspension of
+        // an invalid handle and one of a handle that is not a thread's --
+        // and then leaves its worker suspended and
+        // waits for ever, so the dump at the timeout must name the
+        // suspension's cause and the rip it is parked at. Without the
+        // record the run prints a suspend count and nothing else, which
+        // is what Word's parked main thread showed (ROADMAP OF).
+        name: "suspend_test",
+        cmdline: "qemu_exit run=suspend_test.exe",
+        exit_status: XTASK_DUMPS,
+        expect: &[
+            "suspend_test: ok",
+            // The live record: who asked and where that thread called
+            // from (its own code, above ntdll's stub).
+            "suspended by pid",
+            "(suspend_test.exe+0x",
+            ": count 1",
+            "resumed by pid",
+            "resumed while not suspended by pid",
+            // The two refusals, which the program only sees as a failure.
+            "no suspension on handle 0x1234 for pid",
+            ": 0xc0000008",
+            ": 0xc0000024",
+            // The dump at the timeout.
+            "suspend_test: waiting",
+            "statedump: threads",
+            "suspensions, resumes and refusals so far",
+            "a thread's own creation (not printed)",
+            "thread:   suspended by pid",
+            "thread:   parked at rip",
+            // The thread created suspended and never resumed: the pair
+            // the log leaves out, which the dump still explains.
+            "thread:   created suspended by pid",
+            "statedump: end",
         ],
     },
     Scenario {
@@ -15236,6 +8534,21 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "net: virtio-net",
+            "net: link up, 10.0.2.15/24",
+            "net_echo: echoed 65536 bytes",
+            "xtask: net client: echo ok",
+        ],
+    },
+    Scenario {
+        // net_echo's echo server over a USB Ethernet adapter instead of
+        // virtio-net: QEMU's usb-net (a CDC-ECM function) on its xHCI
+        // controller, no PCI network card (ROADMAP HW step 3).
+        name: "usb_net",
+        cmdline: "qemu_exit net_echo",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "usb: CDC-ECM on port",
+            "net: usb CDC-ECM",
             "net: link up, 10.0.2.15/24",
             "net_echo: echoed 65536 bytes",
             "xtask: net client: echo ok",
@@ -15547,6 +8860,32 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // OF: the credential manager's store, which Office's shared
+        // runtime enumerates while it starts -- as a delay load, so a
+        // gala without CredEnumerateW ends the process instead of being
+        // told there are none (user/credman_test/main.c, mingw).
+        // Measured on Windows 11 24H2 first: the validation order and the
+        // three errors, and that an empty store is ERROR_NOT_FOUND with
+        // both out parameters written anyway, which is what gala answers
+        // and what the ledger's row says it answered.
+        name: "credman_test",
+        cmdline: "qemu_exit run=credman_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "credman_test: ok",
+            r#"ledger: {"service":"advapi32.dll!CredEnumerateW(no credential store)","what":"unsupported""#,
+            r#"ledger: {"service":"advapi32.dll!CredEnumerateW(an unknown flag)","what":"reached""#,
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The same source through WOW64, on SysWOW64's advapi32.
+        name: "wow64_credman_test",
+        cmdline: "qemu_exit run=wow64_credman_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_credman_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         // Security model S1 (docs/SECURITY.md): access tokens as kernel
         // objects (user/token_test).
         name: "token_test",
@@ -15643,6 +8982,29 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "presenter_test: the console shows session 1 again",
             "presenter_test: a click reached session 1 again",
             "presenter_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The input state two threads share, and the calls that join and
+        // part it (user/threadinput_test, ROADMAP OF): Word's
+        // Mso40UIwin32client delay-loads AttachThreadInput and ends
+        // without it. The transcript is the one Windows 11 prints.
+        name: "threadinput_test",
+        cmdline: "qemu_exit run=threadinput_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            // A thread with no message queue cannot be attached to.
+            "threadinput_test: call to-queueless ret=0x00000000 err=87",
+            // Apart, a window of the other thread cannot take the focus.
+            "threadinput_test: call setfocus-other-apart ret=none (0x00000000) err=5",
+            // Attached, the state is the one attached to, and what one
+            // thread focuses the other sees.
+            "threadinput_test: state attached a-focus=WB a-active=WB b-focus=WB b-active=WB",
+            "threadinput_test: call setfocus-own-attached ret=WA",
+            // Detaching does not undo it.
+            "threadinput_test: state detached a-focus=WB a-active=WB b-focus=WB b-active=WB",
+            "threadinput_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -15757,11 +9119,13 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "registry_test: ok",
             // The keys a program looked for and did not find, as the
             // ledger names them (`nt::registry_calls::absent_name`): the
-            // hive and not the SID of the user whose it is, and for a
-            // name too long for a row the hive it is in and the end that
-            // says which key it was.
+            // hive and not the SID of the user whose it is, a key of an
+            // Office startup's length whole, and for a name too long
+            // even for a 160-byte row the hive it is in and the end that
+            // says which key it was -- the end the SID used to cut off.
             r#"ledger: {"service":"registry:USER/Software/GalaRegistryTest","what":"absent key""#,
-            r#"ledger: {"service":"registry:USER/.../GalaRegistryTest/Licensing/LicensingNext/Store/Tenants/Default/Subscriptions","what":"absent key""#,
+            r#"ledger: {"service":"registry:USER/Software/GalaRegistryTest/Licensing/LicensingNext/Store/Tenants/Default/Subscriptions","what":"absent key""#,
+            r#"ledger: {"service":"registry:USER/.../Licensing/LicensingNext/Store/Tenants/Default/Subscriptions/ProductReleaseIds/O365ProPlusRetail/Licenses/Metered/Policies/Enforcement","what":"absent key""#,
             "exited with status 0x00000000",
         ],
     },
@@ -15919,10 +9283,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
     Scenario {
         // BR stage 1: DirectWrite's system font collection (gala's
         // dwrite.dll over Selawik), as Chromium's browser and Skia use it.
+        // The refusal of IDWriteFactory1 is expected here because the
+        // test program itself cannot be: it runs on Windows as well,
+        // where every revision is answered, so gala's side of that one
+        // deliberate divergence is pinned by this row -- which names the
+        // interface as well as its IID. The second row is the detail
+        // nothing else checks: a file that holds no font leaves the tag
+        // it begins with (step 12 hands DirectWrite its own executable).
         name: "dwrite_test",
         cmdline: "qemu_exit run=dwrite_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["dwrite_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "dwrite.dll!QueryInterface(IDWriteFactory1 {30572F99-DAC6-41DB-A16E-0486307E606A}): refused",
+            "dwrite.dll!IDWriteFontFile::Analyze(no font in the file)",
+            "dwrite_test: ok",
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // Pseudo consoles (ConPTY): conpty_test plays a terminal for a
@@ -16035,6 +9411,29 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "paint_thread_test: drew from another thread",
             "xtask: screen ok",
             "paint_thread_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // Keys, a click and the wheel from QEMU's usb-kbd and usb-mouse
+        // on xHCI, on a machine with no PS/2 controller
+        // (USB_INPUT_SCENARIOS): the kernel's xHCI and HID boot-protocol
+        // drivers (kernel/src/usb) feed the same input path PS/2 does
+        // (user/usbinput_test). SCREEN_SCENARIOS types and clicks.
+        name: "usb_input",
+        cmdline: "qemu_exit wallpaper=night run=usbinput_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "usb: xhci at ",
+            "read as a keyboard",
+            "read as a mouse",
+            "input: usb reports read at ",
+            "usbinput_test: ready",
+            "usbinput_test: typed a",
+            "usbinput_test: typed A",
+            "usbinput_test: clicked",
+            "usbinput_test: wheel",
+            "usbinput_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -16295,6 +9694,47 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // HW step 1: disk_test on an ATA disk behind an AHCI controller
+        // (DISK_CONTROLLERS), the kernel's AHCI driver.
+        name: "disk_test_ahci",
+        cmdline: "qemu_exit as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["disk: AHCI at ", "disk_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // disk_reset on AHCI: an HBA reset (GHC.HR) under the driver.
+        name: "disk_reset_ahci",
+        cmdline: "qemu_exit diskreset=3 as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "disk: AHCI at ",
+            "disk: the device was reset or gave up; setting it up again",
+            "disk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // HW step 1: disk_test on namespace 1 of an NVMe controller
+        // (DISK_CONTROLLERS), the kernel's NVMe driver.
+        name: "disk_test_nvme",
+        cmdline: "qemu_exit as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["disk: NVMe at ", "disk_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // disk_reset on NVMe: the controller disabled (CC.EN = 0) under
+        // the driver.
+        name: "disk_reset_nvme",
+        cmdline: "qemu_exit diskreset=3 as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "disk: NVMe at ",
+            "disk: the device was reset or gave up; setting it up again",
+            "disk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // R4: the crash record kept across reboots (DISK_SCENARIOS: the
         // first boot panics on purpose and leaves it; this one prints and
         // clears it, then runs normally).
@@ -16360,6 +9800,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit persist run=persist_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["persist_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // persist_test with C: on an NVMe disk (DISK_CONTROLLERS): the
+        // volume, its flushes and a reboot through the NVMe driver.
+        name: "persist_nvme",
+        cmdline: "qemu_exit persist run=persist_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["disk: NVMe at ", "persist_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // IN step 2: C: kept in a partition. persist_test's two boots on a
@@ -16520,6 +9968,17 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // Where a 64-bit program finds the system directory and its DLLs
+        // (user/sysdir_test): System32, for ntdll, kernel32 and what
+        // LoadLibraryW maps, by every name the program sees. Its twin
+        // `arm_x64_sysdir_test` is the same for an x64 process on ARM64
+        // (ARCHITECTURE "x64 programs on ARM64").
+        name: "sysdir_test",
+        cmdline: "qemu_exit run=sysdir_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["sysdir_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         // The same through WOW64 (user/office_k32_test built for x86).
         name: "wow64_office_k32_test",
         cmdline: "qemu_exit run=wow64_office_k32_test.exe",
@@ -16657,7 +10116,19 @@ const BASE_SCENARIOS: &[Scenario] = &[
         name: "msi_test",
         cmdline: "qemu_exit run=msi_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["msi_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "msi_test: ok",
+            // Every answer of "nothing installed" names the codes it was
+            // asked about, which is what makes one run list the
+            // components a program wanted instead of counting hits on a
+            // row that says nothing (`user/msi`).
+            r#""service":"msi.dll!MsiGetProductCodeW({A9D5E2C4-31B7-4F0E-9C6A-2E8D7B1F4A03}): nothing installed""#,
+            r#""service":"msi.dll!MsiGetComponentPathW({6700E8CF-95AB-4D9C-BC2C-15840DEA7A5D} {A9D5E2C4-31B7-4F0E-9C6A-2E8D7B1F4A03}): nothing installed""#,
+            r#""service":"msi.dll!MsiProvideQualifiedComponentW({A9D5E2C4-31B7-4F0E-9C6A-2E8D7B1F4A03} qualifier): nothing installed""#,
+            r#""service":"msi.dll!MsiQueryFeatureStateW({6700E8CF-95AB-4D9C-BC2C-15840DEA7A5D} Feature): nothing installed""#,
+            r#""service":"msi.dll!MsiGetProductCodeA({A9D5E2C4-31B7-4F0E-9C6A-2E8D7B1F4A03}): nothing installed""#,
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // webservices.dll's XML reader as ODT's setup.exe reads the
@@ -16797,6 +10268,29 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // Window classes, as many as a real program registers: 200 of
+        // them, every one answering a distinct application atom and
+        // still there afterwards. Word's startup dies in
+        // IfrRegisterWndClasses (ROADMAP OF), and a class table of a
+        // few dozen is the first reason it could (user/wndclass_test).
+        name: "wndclass_test",
+        cmdline: "qemu_exit run=wndclass_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "wndclass_test: registered 200 of 200",
+            "wndclass_test: atoms: 0 below 0xc000, 0 repeated",
+            "wndclass_test: unregistered 200",
+            // The table doubled from its first 32 slots to hold them,
+            // and said so each time: the only record of how many
+            // classes a program needed.
+            "\"service\":\"user32.dll!RegisterClassExW(the class table grew to 64)\",\"what\":\"reached\"",
+            "\"service\":\"user32.dll!RegisterClassExW(the class table grew to 128)\",\"what\":\"reached\"",
+            "\"service\":\"user32.dll!RegisterClassExW(the class table grew to 256)\",\"what\":\"reached\"",
+            "wndclass_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // The system parameters: the settings SystemParametersInfoW
         // answers a program that asks the desktop about itself, against
         // what a real Windows answers for each, and the rows an action
@@ -16867,6 +10361,58 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // A thread suspended in the middle of writing an event while
+        // another thread writes: what real Windows costs the writers
+        // for it, which is nothing (user/etwlock_test's header has the
+        // three measured runs). Office suspends its own threads to
+        // walk their stacks while it traces, so nothing on gala's
+        // provider side that a writer waits for may be held by a
+        // thread that is stopped -- and the lock the lists had was
+        // such a thing, which is where Word's main thread sat
+        // (ROADMAP OF).
+        name: "etwlock_test",
+        cmdline: "qemu_exit run=etwlock_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "advapi32.dll!StartTraceW(gala-etwlock-test)",
+            "etwlock_test: wrote 4000 events while the other thread was suspended, in 200 \
+             rounds taking ",
+            "advapi32.dll!ControlTraceW(stopped)",
+            "etwlock_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The same suspensions with the whole write path armed
+        // (`etw=*`): every event is a system call now, so the window a
+        // suspension can land in is a call into the kernel rather than
+        // a few instructions, and the budget running out makes a write
+        // tell every provider the session is over. Nothing of that may
+        // be behind a lock either.
+        name: "etwlock_armed",
+        cmdline: "qemu_exit run=etwlock_test.exe etw=*",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "etw: a session for every provider, level 5 and every keyword, 256 events at most \
+             (etw=)",
+            "advapi32.dll!EventRegister(a session is asking)",
+            "etwlock_test.exe 2b8e5c91-4d07-4f3a-91c6-5e0d8a7b4f12 level 4 keyword 0x1, \
+             4 bytes (no field metadata: a manifest provider's event), no string in \
+             its bytes",
+            "etwlock_test: wrote 4000 events while the other thread was suspended, in 200 \
+             rounds taking ",
+            "etwlock_test: ok",
+            // The budget goes first, which a write says and the session
+            // is ended by: the telling of every provider that it is over
+            // happens inside an `EventWrite`, and holds nothing while it
+            // does.
+            "advapi32.dll!EventWrite(the session etw= asked for is full)",
+            "etw: 256 events written to the session, from 1 provider (etw=); the budget is \
+             spent, so the session ends here, not the program",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // etw=<name>: the session gala starts on the program's behalf,
         // named by the provider name TraceLogging hashes into a GUID.
         // The program asked for no session, so every demand it is told
@@ -16882,7 +10428,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "etwarm_test: Gala.Test.Arm: 0/0x0=11 1/0x0=11 4/0x0=11 5/0x0=11 6/0x0=00 255/0x0=00 4/0x10=11 4/0x4000000000000000=11",
             "etwarm_test: Gala.Test.Quiet: 0/0x0=00 1/0x0=00 4/0x0=00 5/0x0=00 6/0x0=00 255/0x0=00 4/0x10=00 4/0x4000000000000000=00",
             "etw: provider Gala.Test.Arm is 2542af41-3d78-596e-ff31-017dbbeacc32",
-            "etw: etwarm_test.exe Gala.Test.Arm/Started level 4 keyword 0x0, count=7, why=\"armed\"",
+            "etwarm_test.exe Gala.Test.Arm/Started level 4 keyword 0x0, count=7, why=\"armed\"",
             "etwarm_test: ok",
             "etw: 1 event written to the session, from 1 provider (etw=)",
             "exited with status 0x00000000",
@@ -16903,9 +10449,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "etwarm_test: Gala.Test.Arm: 0/0x0=11 1/0x0=11 4/0x0=11 5/0x0=00 6/0x0=00 255/0x0=00 4/0x10=11 4/0x4000000000000000=00",
             "etwarm_test: Gala.Test.Quiet: 0/0x0=11 1/0x0=11 4/0x0=11 5/0x0=00 6/0x0=00 255/0x0=00 4/0x10=11 4/0x4000000000000000=00",
             "etw: provider Gala.Test.Arm is 2542af41-3d78-596e-ff31-017dbbeacc32",
-            "etw: etwarm_test.exe Gala.Test.Arm/Started level 4 keyword 0x0, count=7, why=\"armed\"",
+            "etwarm_test.exe Gala.Test.Arm/Started level 4 keyword 0x0, count=7, why=\"armed\"",
             "etw: provider Gala.Test.Quiet is c7be3843-7267-5b9d-1d9c-ebe8fe08d1fd",
-            "etw: etwarm_test.exe Gala.Test.Quiet/Started level 4 keyword 0x0, count=7, why=\"armed\"",
+            "etwarm_test.exe Gala.Test.Quiet/Started level 4 keyword 0x0, count=7, why=\"armed\"",
             "etwarm_test: ok",
             "etw: 2 events written to the session, from 2 providers (etw=)",
             "exited with status 0x00000000",
@@ -16925,7 +10471,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "etw: a session for Gala.Test.Arm (2542af41-3d78-596e-ff31-017dbbeacc32), level 5 and every keyword, 256 events at most, and only for a process whose name has etwarm in it (etw=)",
             "etwarm_test: Gala.Test.Arm: calls=1 enabled=1 level=5 any=0xffffffffffffffff all=0x0 ctx=0x5101",
-            "etw: etwarm_test.exe Gala.Test.Arm/Started level 4 keyword 0x0, count=7, why=\"armed\"",
+            "etwarm_test.exe Gala.Test.Arm/Started level 4 keyword 0x0, count=7, why=\"armed\"",
             "etw: 1 event written to the session, from 1 provider (etw=)",
             "exited with status 0x00000000",
         ],
@@ -16986,14 +10532,54 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "etw: a session for Gala.Test.Fields (d0b5081d-9af0-5ab0-5d8b-82289048fa05), level 5",
             "etwfields_test: Gala.Test.Fields registered, 1 callback(s), enabled 1 level 5 any 0xffffffffffffffff all 0x0",
             "etw: provider Gala.Test.Fields is d0b5081d-9af0-5ab0-5d8b-82289048fa05",
-            "etw: etwfields_test.exe Gala.Test.Fields/Scalars level 4 keyword 0x1, i8=-8, u8=200, i16=-1600, u16=60000, i32=-32000, u32=4000000000, i64=-6400000000, u64=18000000000000000000",
-            "etw: etwfields_test.exe Gala.Test.Fields/Numbers level 4 keyword 0x2, f32=1.5, f64=-2.25, yes=true, no=false",
-            "etw: etwfields_test.exe Gala.Test.Fields/Texts level 4 keyword 0x4, wide=\"wide string\", ansi=\"ansi string\", cwide=\"counted wide\", cansi=\"counted ansi\"",
-            "etw: etwfields_test.exe Gala.Test.Fields/Bytes level 4 keyword 0x8, blob=deadbeef, id=11112222-3333-4444-5555-666677778888, when=2026-11-22 19:15:03, hex32=0xdeadbeef, hex64=0x123456789abcdef",
-            "etw: etwfields_test.exe Gala.Test.Fields/Shapes level 4 keyword 0x10, three=[10, 20, 30], list=[1, 2, 3, 4], rect={left=-1, top=2}, tagged=99, ashex=0xc0ffee, aserror=5",
-            "etw: etwfields_test.exe Gala.Test.Fields/Nothing level 4 keyword 0x20",
+            "etwfields_test.exe Gala.Test.Fields/Scalars level 4 keyword 0x1, i8=-8, u8=200, i16=-1600, u16=60000, i32=-32000, u32=4000000000, i64=-6400000000, u64=18000000000000000000",
+            "etwfields_test.exe Gala.Test.Fields/Numbers level 4 keyword 0x2, f32=1.5, f64=-2.25, yes=true, no=false",
+            "etwfields_test.exe Gala.Test.Fields/Texts level 4 keyword 0x4, wide=\"wide string\", ansi=\"ansi string\", cwide=\"counted wide\", cansi=\"counted ansi\"",
+            "etwfields_test.exe Gala.Test.Fields/Bytes level 4 keyword 0x8, blob=deadbeef, id=11112222-3333-4444-5555-666677778888, when=2026-11-22 19:15:03, hex32=0xdeadbeef, hex64=0x123456789abcdef",
+            "etwfields_test.exe Gala.Test.Fields/Shapes level 4 keyword 0x10, three=[10, 20, 30], list=[1, 2, 3, 4], rect={left=-1, top=2}, tagged=99, ashex=0xc0ffee, aserror=5",
+            "etwfields_test.exe Gala.Test.Fields/Nothing level 4 keyword 0x20",
             "etwfields_test: ok",
             "etw: 6 events written to the session, from 1 provider (etw=)",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // A manifest provider's events, which carry no field names of
+        // their own: what a program nobody listens to sees, which is
+        // every write accepted and gone (user/etwraw_test).
+        name: "etwraw_test",
+        cmdline: "qemu_exit run=etwraw_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "etwraw_test: 7a1b4e6c-2d3f-4a58-9b0c-1e2f3a4b5c6d: no session",
+            "etwraw_test: wrote 56 18 8 510 bytes",
+            "etwraw_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The same four events kept by a session, where nothing in them
+        // says what their fields are: every line says how many bytes
+        // the program built and what text those bytes carried. This is
+        // the shape every event Word's startup writes has, the 494-byte
+        // error before it gives up among them (ROADMAP OF), so it is
+        // the only reading there is of them. A string longer than a
+        // line gives one ends in dots inside its quotes, strings past
+        // the sixth are counted, and a payload of numbers is said to
+        // hold no string at all -- which is a finding and not a
+        // failure to read.
+        name: "etwraw_armed",
+        cmdline: "qemu_exit run=etwraw_test.exe etw=*",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "etw: a session for every provider, level 5 and every keyword",
+            "etwraw_test: 7a1b4e6c-2d3f-4a58-9b0c-1e2f3a4b5c6d: calls=1 enabled=1 level=5 any=0xffffffffffffffff all=0x0",
+            " ms etwraw_test.exe 7a1b4e6c-2d3f-4a58-9b0c-1e2f3a4b5c6d level 2 keyword 0x1, 56 bytes (no field metadata: a manifest provider's event), strings: \"a manifest event's message\"",
+            "etwraw_test.exe 7a1b4e6c-2d3f-4a58-9b0c-1e2f3a4b5c6d level 4 keyword 0x2, 18 bytes (no field metadata: a manifest provider's event), strings: \"eight bit text\"",
+            "etwraw_test.exe 7a1b4e6c-2d3f-4a58-9b0c-1e2f3a4b5c6d level 5 keyword 0x4, 8 bytes (no field metadata: a manifest provider's event), no string in its bytes",
+            "etwraw_test.exe 7a1b4e6c-2d3f-4a58-9b0c-1e2f3a4b5c6d level 4 keyword 0x8, 510 bytes (no field metadata: a manifest provider's event), strings: \"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij...\", \"piece-01\", \"piece-02\", \"piece-03\", \"piece-04\", \"piece-05\" and 1 more",
+            "etwraw_test: ok",
+            "etw: 4 events written to the session, from 1 provider (etw=)",
             "exited with status 0x00000000",
         ],
     },
@@ -17233,6 +10819,30 @@ const BASE_SCENARIOS: &[Scenario] = &[
             r#"ledger: {"service":"msxml6.dll!IXMLDOMDocument2::getProperty(unknown property): askldhfaklsdf","what":"other""#,
             r#"ledger: {"service":"msxml6.dll!IXMLDOMDocument2::setProperty(unknown property): askldhfaklsdf","what":"other""#,
             r#"ledger: {"service":"msxml6.dll!IXMLDOMDocument2::setProperty(SelectionLanguage: not a string)","what":"other""#,
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // XmlLite's reader (user/xmllite_test): CreateXmlReader, an
+        // IStream of the program's own as the input, and the whole
+        // document node by node -- the declaration, white space, a
+        // comment, elements in a default and a prefixed namespace with
+        // their attributes (the namespace declarations among them),
+        // text, an empty element, CDATA, a processing instruction and
+        // end tags -- then end of file and a document that is not well
+        // formed. Then where every attribute is (its own line and the
+        // column of its own name, over a start tag four lines long),
+        // the base URI, a value read in chunks, and what the reader
+        // does with a document type declaration: Parse is refused and
+        // recorded, which the expected ledger row is. Word delay-loads
+        // CreateXmlReader and ends on 0xc06d007f without it
+        // (ROADMAP OF).
+        name: "xmllite_test",
+        cmdline: "qemu_exit run=xmllite_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "xmllite_test: ok",
+            r#"ledger: {"service":"xmllite.dll!IXmlReader::SetProperty(DtdProcessing Parse)","what":"unsupported""#,
             "exited with status 0x00000000",
         ],
     },
@@ -17628,6 +11238,57 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["wow64_shlwapi_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // AG: ole32's monikers and the running object table -- parsing a
+        // display name, the four kinds of moniker and what composing
+        // them gives, and registering, finding and revoking a running
+        // object -- against what Windows 11 answers. Word's
+        // Mso20win32client.dll delay-loads MkParseDisplayName
+        // (user/moniker_test/main.c, mingw).
+        name: "moniker_test",
+        cmdline: "qemu_exit run=moniker_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["moniker_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // AG: OleLoad -- the embedded object a storage holds,
+        // activated and loaded -- against what Windows 11 answers:
+        // the order of the calls, the client site before or after
+        // the load as OLEMISC_SETCLIENTSITEFIRST says, and what each
+        // refusal leaves behind. Word's WWLIB.DLL delay-loads
+        // OleLoad (user/oleload_test/main.c, mingw).
+        name: "oleload_test",
+        cmdline: "qemu_exit run=oleload_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["oleload_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // AG: OleCreateLinkEx and ole32's standard link object --
+        // the link a container makes for a source it does not own --
+        // against what Windows 11 answers: which argument is refused
+        // when, the order of the calls on the moniker, the storage
+        // and the client site, the interfaces the object answers and
+        // the bytes its Save writes. Word reaches OleCreateLinkEx
+        // after OleLoad (user/olelink_test/main.c, mingw).
+        name: "olelink_test",
+        cmdline: "qemu_exit run=olelink_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["olelink_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // AG: urlmon's MkParseDisplayNameEx and the URL moniker it
+        // makes -- which schemes reach one, the canonical form of each
+        // name, the interfaces the moniker answers, everything it can
+        // answer without binding and the bytes its Save writes --
+        // against what Windows 11 answers, and that every other name
+        // still gets ole32's own answer unchanged. Word delay-loads
+        // MkParseDisplayNameEx after OleCreateLinkEx
+        // (user/urlmon_test/main.c, mingw).
+        name: "urlmon_test",
+        cmdline: "qemu_exit run=urlmon_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["urlmon_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         // AG: ole32's PROPVARIANT and STGMEDIUM clean-up, the
         // IRunnableObject helpers and proxy blankets against documented
         // behaviour, for what wxWidgets and SQL Server LocalDB import
@@ -17689,6 +11350,38 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "user32_test: ok",
             "exited with status 0x00000000",
         ],
+    },
+    Scenario {
+        // OF: WaitForInputIdle, which Office's shared runtime waits for a
+        // process it started with -- as a delay load, so a gala without
+        // the export ends the process instead of being probed
+        // (user/waitidle_test/main.c, mingw). Measured on Windows 11 24H2
+        // first: the latch a process sets the first time it waits on an
+        // empty message queue and never loses, the subsystem byte that
+        // decides who can be waited for at all (a console program with a
+        // window up and its queue pumped is still ERROR_NOT_GUI_PROCESS),
+        // and which answers touch the last error. The child it waits for
+        // is this same source linked as a GUI program.
+        name: "waitidle_test",
+        cmdline: "qemu_exit run=waitidle_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "waitidle_test: ok",
+            r#"ledger: {"service":"user32.dll!GetMessage(the process is input idle)","what":"reached""#,
+            r#"ledger: {"service":"user32.dll!WaitForInputIdle(idle)","what":"reached""#,
+            r#"ledger: {"service":"user32.dll!WaitForInputIdle(timed out)","what":"reached""#,
+            r#"ledger: {"service":"user32.dll!WaitForInputIdle(not a GUI process)","what":"reached""#,
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The same source through WOW64, on SysWOW64's user32: the wait
+        // crosses the 32-bit boundary (GalaWindowWaitIdle's descriptor)
+        // and the child is the 32-bit child.
+        name: "wow64_waitidle_test",
+        cmdline: "qemu_exit run=wow64_waitidle_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_waitidle_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // ROADMAP SD: on a machine with no screen and no `presenter=` (a
@@ -17776,6 +11469,60 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "winevent_test: own events ok",
             "winevent_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // A hook on the window event, taking a screendump of each window
+        // as it goes up (user/hook_test/main.c, mingw; nt::hooks,
+        // docs/OBSERVABILITY.md "Hooks"). What it proves is that the
+        // kernel asked for a picture of every one of the four windows
+        // and that the host wrote each to its own file: the count the
+        // arming line states is the count the run spends, and the files
+        // are named after the program and the window and not after a
+        // second of the run.
+        name: "hook_test",
+        cmdline: "qemu_exit hook=window=shot run=hook_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "hook: armed: window shown -> screendump, 4 shots, 0.000 s after each (hook=)",
+            "window 'hook_test one' shown by hook_test.exe (pid",
+            "window 'hook_test two' shown by hook_test.exe (pid",
+            "window 'hook_test three' shown by hook_test.exe (pid",
+            "window 'hook_test three again' shown by hook_test.exe (pid",
+            "hook_test-hook-hook-test-exe-w",
+            "hook_test: all 4 windows shown",
+            "hook_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The same four windows, with a hook that wants only the ones
+        // whose name holds "three" and has one picture to give, a
+        // second after the window goes up. A wait is time the window
+        // may not live through, so that one request leaves two
+        // pictures: the instant it went up and the second asked for,
+        // both named in the log here. Two of the four windows hold the
+        // text, so the fourth finds the count spent:
+        // the line that says so carries the number of windows the match
+        // passed over, which is the only thing that can prove the match
+        // chose rather than the count (an expectation is a line that
+        // must appear, never one that must not). The second `hook=` word
+        // asks for an action there is none of: the warning says what the
+        // grammar is, and the run goes on with the first hook armed.
+        name: "hook_match_test",
+        cmdline: "qemu_exit hook=window/three:1=shot+1 hook=window=dump run=hook_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "hook: hook=window=dump is not <event>[/<text>][:<n>]=<action>[+<secs>]",
+            "no hook armed",
+            "hook: armed: window shown -> screendump, 1 shot, 1.000 s after each (hook=), only \
+             those whose program or title holds \"three\" (either case)",
+            "window 'hook_test three' shown by hook_test.exe (pid",
+            "hook_match_test-hook-hook-test-exe-w3.png",
+            "hook_match_test-hook-hook-test-exe-w3-1s.png",
+            "hook: window: no shots left of the 1 asked for (2 windows passed over by the match)",
+            "hook_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -18280,7 +12027,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         // R4: the watchdog for a thread that stays in the kernel: the boot
-        // thread spins 25 s (`spintest`); it is reported after 20 s.
+        // thread spins until 25 s of ticks have found it there
+        // (`spintest`, the watchdog's own measure, not the clock); it is
+        // reported after 20 s of them.
         name: "kernel_watchdog",
         cmdline: "qemu_exit spintest run=hello.exe",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -18293,9 +12042,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         // R4: the hang watchdog. `hangtest` makes CPU 1 spin with
-        // interrupts off for 9 s, 3 s after its timer starts; another CPU
-        // reports it after 5 s with its flight-recorder events, and the
-        // system goes on (busybox sleeps through it).
+        // interrupts off, 3 s after its timer starts, until CPU 0 has
+        // reported it (after 5 s of CPU 0's ticks) with its flight-recorder
+        // events and CPU 1's backtrace; then the system goes on (busybox
+        // sleeps through it).
         name: "watchdog",
         cmdline: "qemu_exit hangtest run=busybox.exe args=sleep%2012",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -19374,9 +13124,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
     Scenario {
         // The ledger's exclusion filter (`ledger_except=`): a gap whose
         // name holds one of the texts is not recorded at all, so the
-        // table's slots go to the rest. The program above fills the
-        // 512-entry table with 600 gaps under one name and reports one
-        // more afterwards, which a full table drops (`ledger_test`
+        // tables' slots go to the rest. The program above fills the
+        // 2048 entries (512 fixed and 1536 the heap gives) with 2100
+        // gaps under one name and reports one more afterwards, which
+        // full tables drop (`ledger_test`
         // expects the `?full` line that says so); with that one name
         // excluded, the later gap has a slot, which is what says the
         // filter freed the table and did not only hide what it matched.
@@ -19396,11 +13147,11 @@ const BASE_SCENARIOS: &[Scenario] = &[
              no slot of the table and no hit",
             "ledger_test: ok",
             "exited with status 0x00000000",
-            // The gap after the 600, which only a freed table records.
+            // The gap after the 2100, which only freed tables record.
             r#"ledger: {"service":"ledger_test.exe!after","what":"other","detail":0,"hits":1,"#,
             // What each text kept out, the one that kept out nothing
             // included.
-            r#"ledger: {"service":"?except","what":"LEDGER_TEST.EXE!FILL","detail":0,"hits":600,"#,
+            r#"ledger: {"service":"?except","what":"LEDGER_TEST.EXE!FILL","detail":0,"hits":2100,"#,
             r#"ledger: {"service":"?except","what":"no_such_gap","detail":0,"hits":0,"#,
             // The two gaps this program asks of Windows as well are
             // recorded as ever: the filter kept out the name it was
@@ -19430,6 +13181,12 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "capture 5 of 5",
             "(kernel32.dll+0x",
             "(stack_at_test.exe+0x",
+            // What the call was made with: NtWriteFile's buffer is its
+            // sixth argument, so the capture quotes the line the write
+            // was about to write (`\r` ends the run, as a character
+            // that is not printable).
+            "stack:   arguments 0-7: ",
+            "stack:   argument 5 reads as \"stack_at_test: raw one\"",
             "stack: NtWriteFile: the 5 captures asked for are spent",
         ],
     },
@@ -19452,8 +13209,100 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "stack: only calls with a module whose name contains \"kernel32\" on the stack",
             "(kernel32.dll+0x",
             "capture 2 of 2",
+            // The filter chose the two writes that went through
+            // kernel32, and the quote says which they were.
+            "stack:   argument 5 reads as \"stack_at_test: k32 one\"",
+            "stack:   argument 5 reads as \"stack_at_test: k32 two\"",
             "the 2 captures asked for are spent (3 calls so far did not reach stack_from=kernel32)",
             "stack: NtWriteFile: 2 captures of the 2 asked for, 3 calls passed over by stack_from=kernel32",
+        ],
+    },
+    Scenario {
+        // The capture's other filter (`stack_match=`): `stack_from=`
+        // chooses by who made the call, which cannot separate calls one
+        // module makes about everything -- every gap a Word startup
+        // records reaches `GalaRecordMissing` through the same modules,
+        // and the one in question is behind hundreds of others. This
+        // filter chooses by what the call is about instead: the text an
+        // argument points at. The program writes six lines; only the
+        // fifth is about "k32 two", so the four calls before it are
+        // passed over without spending the one capture asked for, and
+        // the value carries a space as `%20` (a service's own name for
+        // the thing it was asked about has them).
+        name: "stack_at_match_test",
+        cmdline: "qemu_exit run=stack_at_test.exe stack_at=NtWriteFile:1 \
+                  stack_match=k32%20two events_match=stack_at_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "stack_at_test: ok",
+            "exited with status 0x00000000",
+            "stack: only calls one of whose arguments points at text containing \"k32 two\" \
+             (stack_match=)",
+            // The one capture went to the fifth write, not the first.
+            "stack:   argument 5 reads as \"stack_at_test: k32 two\"",
+            "capture 1 of 1",
+            "the 1 captures asked for are spent (4 calls so far did not match stack_match=k32 two)",
+            "stack: NtWriteFile: 1 captures of the 1 asked for, \
+             4 calls passed over by stack_match=k32 two",
+        ],
+    },
+    Scenario {
+        // A capture at a line the program logged rather than at a
+        // system call (`stack_at=etw`). Office narrates a startup into
+        // its own log and says there in words what it gave up on, and
+        // the event carrying one of those lines reaches the kernel on
+        // the logging thread's own stack (advapi32's EventWrite hands
+        // it over inline). So the program's own words become the
+        // trigger: `stack_match=` is matched against the bytes of the
+        // event rather than against a call's arguments, at either
+        // width, and the capture follows the event's own line. The
+        // program writes four events (user/etwraw_test, the shape every
+        // event Word's startup writes has); only the first carries this
+        // text, as UTF-16, so the other three are passed over and three
+        // of the four captures are left.
+        name: "stack_at_event_test",
+        cmdline: "qemu_exit run=etwraw_test.exe etw=* stack_at=etw:4 \
+                  stack_match=manifest%20event events_match=etwraw_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "etwraw_test: ok",
+            "exited with status 0x00000000",
+            "stack: armed: etw, 4 captures",
+            "stack: only the events whose bytes hold \"manifest event\" (stack_match=)",
+            // The event's line, and then who wrote it.
+            "strings: \"a manifest event's message\"",
+            "stack: etw from etwraw_test.exe",
+            "capture 1 of 4",
+            "(etwraw_test.exe+0x",
+            "stack: etw: 1 captures of the 4 asked for, \
+             3 calls passed over by stack_match=manifest event",
+        ],
+    },
+    Scenario {
+        // What `stack_match=` is aimed at: the write of the message a
+        // program logs when it gives up. Such a line is a record with
+        // its fields separated by tabs, and the field in question is
+        // past them -- Word's own log puts its message 91 characters in,
+        // behind four tabs -- so a capture that reads a buffer as far as
+        // its first tab, or as far as 64 characters, can never match on
+        // what the line says. The program's last write is that shape:
+        // the one capture must go to it, not to the six plain lines
+        // before it, and the quote must hold the whole line with its
+        // tabs shown.
+        name: "stack_at_match_line_test",
+        cmdline: "qemu_exit run=stack_at_test.exe stack_at=NtWriteFile:1 \
+                  stack_match=the%20field%20in%20question events_match=stack_at_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "stack_at_test: ok",
+            "exited with status 0x00000000",
+            "stack: only calls one of whose arguments points at text containing \
+             \"the field in question\" (stack_match=)",
+            "stack:   argument 5 reads as \"stack_at_test\\ttab-separated\\t\
+             like the record Word writes\\tits own fields\\tthe field in question\"",
+            "capture 1 of 1",
+            "stack: NtWriteFile: 1 captures of the 1 asked for, \
+             6 calls passed over by stack_match=the field in question",
         ],
     },
     Scenario {
@@ -19660,6 +13509,42 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=fpu_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["fpu_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        name: "isa_test",
+        cmdline: "qemu_exit run=isa_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["isa_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // An SSE exception unmasked in MXCSR (#XM) as Windows reports it
+        // to 64-bit code: the STATUS_FLOAT_* of the exception, MXCSR in
+        // the record and the CONTEXT (user/xm_test). Under TCG this
+        // x86-64 scenario fails (TCG raises no #XM: ROADMAP's TCG item);
+        // its arm_x64 twins and gala-um run it on the interpreter and on
+        // the host's processor.
+        name: "xm_test",
+        cmdline: "qemu_exit run=xm_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["xm_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        name: "smc_test",
+        cmdline: "qemu_exit run=smc_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["smc_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        name: "chain_test",
+        cmdline: "qemu_exit run=chain_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["chain_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        name: "tso_test",
+        cmdline: "qemu_exit run=tso_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["tso_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         name: "args_test",
@@ -19911,7 +13796,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // OT3b: what the trace costs a call, and the three budgets at
         // a scale the three-call programs above cannot reach. This is
         // the loop with nothing armed, which is also the baseline the
-        // cost is measured against: the same 20000 calls run under
+        // cost is measured against: the same 5000 calls run under
         // each configuration of the trace, and what it costs is the
         // difference between their in-kernel seconds (WORKFLOW "What
         // the import trace costs").
@@ -19925,7 +13810,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // -- every call recorded, the arguments quoted, the stream on
         // -- which is where the budgets' arithmetic is checked at
         // scale: one slot armed, the first call recorded free of the
-        // repeat budget, 19999 later calls, and two quotes a call
+        // repeat budget, 4999 later calls, and two quotes a call
         // (the narrow string and the wide one; the number is answered
         // without a read and the blob is read and thrown away).
         name: "import_cost",
@@ -19937,9 +13822,16 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "import_cost_test: ok",
             "exited with status 0x00000000",
             "imports: first calls recorded: 1 of 1 slots armed (imports=)",
-            "imports: 19999 later calls recorded of 1048576 (imports_repeat=)",
-            "imports: 40000 quotes of 1048576, carried by 20000 calls \
+            "imports: 4999 later calls recorded of 1048576 (imports_repeat=)",
+            "imports: 10000 quotes of 1048576, carried by 5000 calls \
              (imports_strings=)",
+            // The stream leaves the guest by DMA, a notify a line, and
+            // not through port 0xe9, which KVM leaves the guest for at
+            // every byte: 5000 events of about 214 bytes were 97 s of a
+            // CI runner's 120 s that way (OBSERVABILITY "What the
+            // stream costs"). The host's file holding every line the
+            // kernel wrote is checked for every run (`stream_complete`).
+            "events: the stream goes through the virtio console at ",
         ],
     },
     Scenario {
@@ -19956,10 +13848,18 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // OT3b: a trace of a window and not of a whole run --
         // `imports=` with `events_from=`. The program makes a batch of
         // calls through its one armed import, waits 7 s, then makes
-        // the same batch again; the stream starts 4 s after boot, in
-        // the wait, with margin either side (the first batch is over
-        // within a second of boot on both arches, the second begins
-        // after 7). So the whole budget is there for the second batch
+        // the same batch again; the stream opens at the first
+        // NtDelayExecution, which is that wait and the program's only
+        // delay, so the window falls between the batches whatever the
+        // machine did with the time. A clock placed it before -- four
+        // seconds, on the assumption that the first batch was over
+        // inside a second of boot -- and a CI runner that had to build
+        // QEMU from source spent longer than that getting there, so
+        // the window opened inside the first batch and every count
+        // below came out wrong. The assumption was the defect, not the
+        // margin: the window wanted is the program's wait, and the
+        // program is the only thing that knows when it has reached it.
+        // So the whole budget is there for the second batch
         // although the first faulted a thousand times before it: a
         // fault whose record is not written takes none of the budget
         // and leaves the slot armed, the cost being the record and not
@@ -19967,14 +13867,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // of the second batch is the first recorded call, and the
         // other 999 come from the repeat budget.
         name: "import_window",
-        cmdline: "qemu_exit events=call events_from=4 run=import_window_test.exe \
+        cmdline: "qemu_exit events=call events_from=call:NtDelayExecution run=import_window_test.exe \
                   imports=import_window_test.exe!testdll.dll imports_repeat=1024 \
                   imports_strings=4096",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "import_window_test: ok",
             "exited with status 0x00000000",
-            "events: the stream starts 4 s after boot (events_from=)",
+            "events: the stream starts at the first NtDelayExecution (events_from=)",
             "imports: first calls recorded: 1 of 1 slots armed (imports=)",
             "imports: 999 later calls recorded of 1024 (imports_repeat=)",
             "imports: 2000 quotes of 4096, carried by 1000 calls \
@@ -20224,6 +14124,15 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["wow64_seh_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // The x87 as a 32-bit program sees it (ROADMAP XT step 4): the
+        // processor's results on x86-64, the interpreter's on ARM64
+        // (`arm_x87_test`), and #MF delivered as STATUS_FLOAT_*.
+        name: "x87_test",
+        cmdline: "qemu_exit run=x87_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["x87_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         // WOW64 stage 3: the file system redirector (System32, Sysnative,
         // an exemption, turned off per thread) and the 32-bit environment.
         name: "wow64_fs_test",
@@ -20357,7 +14266,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // and closes it with Alt+F4, and consolerun ends with Word's own
         // status, 0. ROADMAP OF has where gala's run stops instead.
         name: "office_word",
-        cmdline: "qemu_exit persist as=system run=consolerun.exe \
+        cmdline: "qemu_exit persist as=system hook=window/winword:12=shot+2 \
+                  run=consolerun.exe \
                   args=%22C:\\Program%20Files\\Microsoft%20Office\\root\\Office16\\\
                   WINWORD.EXE%22%20/t%22C:\\Program%20Files\\Microsoft%20Office\\root\\\
                   Office16\\1033\\QuickStyles\\Default.dotx%22 \
@@ -20367,6 +14277,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "consolerun: started pid ",
+            // The hook is armed before Word runs, so a run that comes
+            // back with no picture of Word's windows is a run where no
+            // window went up -- not one where nobody asked.
+            "hook: armed: window shown -> screendump",
             "xtask: screen ok",
             "consolerun.exe (pid 4) exited with status 0x00000000",
         ],
@@ -20377,7 +14291,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // Explorer's "New > Microsoft Excel Worksheet" copies), with
         // OFFICE_EXCEL_SCREEN for its window, as office_word.
         name: "office_excel",
-        cmdline: "qemu_exit persist as=system run=consolerun.exe \
+        cmdline: "qemu_exit persist as=system hook=window/excel:12=shot+2 \
+                  run=consolerun.exe \
                   args=%22C:\\Program%20Files\\Microsoft%20Office\\root\\Office16\\\
                   EXCEL.EXE%22%20%22C:\\Program%20Files\\Microsoft%20Office\\root\\vfs\\\
                   Windows\\SHELLNEW\\EXCEL12.XLSX%22 \
@@ -20569,6 +14484,128 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // The exception that leaves nothing behind: no handler takes it,
+        // the top-level filter continues execution, and the process goes
+        // on to exit 0 -- so no crash report ever describes it and the
+        // ledger row ntdll writes is on the death path it never reaches.
+        // This is what Office's shared code does to the exceptions it
+        // swallows, and the kernel must name the code and the address at
+        // the moment ntdll withdraws its note. That the retried store
+        // goes through is what says execution was continued and not
+        // merely survived.
+        name: "crash_continued",
+        cmdline: "qemu_exit run=crash.exe args=continued",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "crash: writing to a read-only page",
+            "crash: the top-level filter continues execution",
+            "exception continued: crash.exe (pid 4) thread",
+            "its top-level filter continued past an unhandled 0xc0000005 (access violation: \
+             writing address 0x",
+            "(crash.exe+0x",
+            "an exception the top-level filter continued past",
+            "crash: the write that faulted went through; ok",
+            "process crash.exe (pid 4) exited with status 0x00000000",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // The same withdrawal, with another thread's unhandled exception
+        // pending under it: the swallowing thread reports its exception,
+        // the dying thread reports its own, and only then does the
+        // swallower's filter withdraw. It must withdraw its own and
+        // nothing else -- the dying thread's note is what the crash
+        // report is written from, and that thread raised its exception
+        // in user mode, so the kernel saw no fault and has nothing else
+        // to describe it with. The swallower's line naming its own
+        // access violation, and the report naming 0xe0000044, is what
+        // says each thread's note is its own.
+        name: "crash_continued_other",
+        cmdline: "qemu_exit run=crash.exe args=continued_other",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "crash: the swallower writes to a read-only page",
+            "crash: the raiser's filter has reported its exception",
+            "crash: the swallower's filter continues execution",
+            "its top-level filter continued past an unhandled 0xc0000005 (access violation: \
+             writing address 0x",
+            "crash: the swallower carried on; the raiser may die now",
+            "crash: the raiser's filter lets the process end",
+            "crash report: crash.exe (pid 4) ended by an unhandled exception 0xe0000044 \
+             (exception) in thread",
+            "process crash.exe (pid 4) exited with status 0xe0000044",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // Two threads, each with an exception no handler takes, both
+        // reported before either ends anything: the first thread's is
+        // what ends the process. The report must be written from that
+        // one -- a note per process cannot, the second report writing
+        // over the first -- and must say that the second thread's note
+        // is not what it was written from, because a note left behind
+        // with nothing said of it is an exception that happened and is
+        // nowhere in the run.
+        name: "crash_unhandled_both",
+        cmdline: "qemu_exit run=crash.exe args=unhandled_both",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "crash: the first thread raises 0xe0000044, which nothing handles",
+            "crash: the first thread's filter has reported its exception",
+            "crash: the second thread raises 0xe0000045, which nothing handles either",
+            "crash: the second thread's filter has reported its exception",
+            "crash: the first thread's filter lets the process end",
+            // The note the report is not written from, said out loud,
+            // with where it happened: this exception names no parameters
+            // for a clause to describe (`crash_delay` has those).
+            "exception note: crash.exe (pid 4) thread",
+            "took an unhandled 0xe0000045 (exception) at 0x",
+            "(crash.exe+0x",
+            "too, and the crash report is not written from it: the process ends \
+             with 0xe0000044 (exception), which thread",
+            // And the report, from the note of the exception that ended it.
+            "crash report: crash.exe (pid 4) ended by an unhandled exception 0xe0000044 \
+             (exception) in thread",
+            "process crash.exe (pid 4) exited with status 0xe0000044",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // Two threads, each taking a delay-load failure no handler takes
+        // (the codes delayimp's helper raises, each with its
+        // DelayLoadInfo): the first looks for a function by name and is
+        // what ends the process, the second looks for a DLL by ordinal
+        // and no report is written from its note. The report must name
+        // the first's DLL and function, and the line about the second's
+        // note must name its DLL and ordinal -- two of Word's threads die
+        // of 0xc06d007f on the way to its window (ROADMAP OF) and one
+        // report is written, so a line with the code and not the name
+        // leaves the other looking for nothing in particular.
+        name: "crash_delay",
+        cmdline: "qemu_exit run=crash.exe args=delay",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "crash: the first thread raises 0xc06d007f for gala_absent.dll!GalaAbsentFunction",
+            "crash: the first thread's filter has reported its 0xc06d007f",
+            "crash: the second thread raises 0xc06d007e for gala_missing.dll ordinal 4660",
+            "crash: the second thread's filter has reported its 0xc06d007e",
+            "crash: the first thread's filter lets the process end",
+            // The note no report is written from: what it was looking
+            // for, and where it happened.
+            "exception note: crash.exe (pid 4) thread",
+            "took an unhandled 0xc06d007e (delay-loaded DLL not found: gala_missing.dll ordinal \
+             4660) at ",
+            "(crash.exe+0x",
+            // And the report, from the note of the exception that ended
+            // the process.
+            "crash report: crash.exe (pid 4) ended by an unhandled exception 0xc06d007f \
+             (delay-loaded function not found) in thread",
+            "crash report:   delay load of gala_absent.dll!GalaAbsentFunction",
+            "process crash.exe (pid 4) exited with status 0xc06d007f",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // An exception the program raises itself, with a code nothing
         // decodes and three parameters, which no handler takes (what
         // Office's shared code does with 0xe0000002, ROADMAP OF): the
@@ -20588,6 +14625,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "frames unwound, 0 handlers asked",
             "crash report:     the walk stopped at ",
             "crash report:     frame 0: ",
+            // Nothing was registered anywhere else, which is the other
+            // half of what `crash_vectored` asserts.
+            "crash report:   vectored handlers: none registered; no top-level filter is set",
             "crash report:   3 parameters: 0x8007000e, 0x",
             "(crash.exe+0x",
             ", 0xfeedface",
@@ -20597,6 +14637,88 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "NtWriteFile=0x00000000",
             "NtClose=0xc0000008, GalaUnhandledException=0x00000000",
             "process crash.exe (pid 4) exited with status 0xe0000042",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // The same raise, with every kind of handler registered and each
+        // passing it on: two vectored exception handlers before the
+        // frames, one continue handler after them, and no top-level
+        // filter. A program that registered nothing leaves the same
+        // frames behind as one whose handlers all declined, so the
+        // report must count what was asked outside the frames too --
+        // which is the question Office's raise leaves open (ROADMAP OF),
+        // where seven frame handlers pass it on and nothing says whether
+        // anything else was ever asked.
+        name: "crash_vectored",
+        cmdline: "qemu_exit run=crash.exe args=vectored",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "crash: raising 0xe0000046 past two handlers and one continue handler",
+            "crash: the first vectored handler passes it on",
+            "crash: the second vectored handler passes it on",
+            "crash: the continue handler passes it on",
+            "crash report: crash.exe (pid 4) ended by an unhandled exception 0xe0000046 \
+             (exception) in thread",
+            "crash report:   no handler took it: ",
+            "crash report:   vectored handlers: 2 asked before the frames, 1 after, \
+             none taking it; no top-level filter is set",
+            "process crash.exe (pid 4) exited with status 0xe0000046",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // An exception another thread decided on: the main thread queues
+        // a user APC into a worker waiting alertably, and the APC's
+        // routine raises a code nothing handles, with no parameters --
+        // which is how Office's shared code ends a thread (ROADMAP OF).
+        // The victim's own stack and last calls describe its wait, so
+        // the report must name the thread that queued the APC, where it
+        // queued it from, and that thread's last calls: the failing
+        // NtClose just before the queueing is what says whose they are.
+        name: "crash_apc",
+        cmdline: "qemu_exit run=crash.exe args=apc",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "crash: the worker waits alertably",
+            "crash: the main thread queues the APC",
+            "crash: the APC raises 0xe0000043 on the worker",
+            "crash report: crash.exe (pid 4) ended by an unhandled exception 0xe0000043 \
+             (exception) in thread",
+            "crash report:   no handler took it: ",
+            // The victim's own calls say nothing at all: the dispatch
+            // of the exception the APC raised in it -- 21 lookups for
+            // unwind data -- crowds the alertable wait it was in out of
+            // the 24-call ring, which is the second reason a report of
+            // the victim alone cannot explain this death.
+            "last calls, oldest first: ",
+            "GalaUnhandledException=0x00000000",
+            // Which APC it was, who queued it, and what that thread did:
+            // the write of its line, the handle that is not one and the
+            // queueing itself.
+            "crash report:   it was last given a user APC: routine ",
+            "(crash.exe+0x",
+            ", queued by pid 4 tid ",
+            ", called from ",
+            "last calls, oldest first: ",
+            "NtClose=0xc0000008, NtQueueApcThread=0x00000000",
+            "process crash.exe (pid 4) exited with status 0xe0000043",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // A Rust panic in a test program (an index past an array's end):
+        // ntrt's handler prints where and why before it ends the process
+        // with 0xC0000409, so a program that panics now and then on real
+        // Windows names its line in the run's output.
+        name: "crash_panic",
+        cmdline: "qemu_exit run=crash.exe args=panic",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "crash: indexing past the end of an array",
+            "crash: panic at user/crash/src/main.rs:",
+            ": index out of bounds: the len is 3 but the index is 3",
+            "process crash.exe (pid 4) exited with status 0xc0000409",
             BOOT_OK_MARKER,
         ],
     },
@@ -21094,6 +15216,29 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit lxrun=/lx/unix_test-pie lxargs=./unix_test",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["personality linux", "run: end /lx/unix_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/unix_test on one CPU with every AF_UNIX wait that would
+        // block widened (`failpoint=unix_wait:spin:30`, ARCHITECTURE
+        // "Fault injection"): 30 ms before `prepare`, so the peer's write
+        // lands while the reader still runs (its wake is lost), and 30 ms
+        // after, so the timer preempts the reader between `prepare` and
+        // its second look. Its ping-pong must end all the same, the
+        // transcript expected.txt's: preemption never blocks a thread
+        // between prepare_wait and wait (ARCHITECTURE "Threads and
+        // scheduling"; it hung here before that). The sched line says the
+        // window was hit.
+        name: "onecpu_lx_unix_wait",
+        cmdline: "qemu_exit lxrun=/lx/unix_test lxargs=./unix_test failpoint=unix_wait:spin:30",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "run: end /lx/unix_test",
+            "failpoint: unix_wait ",
+            "spun 30 ms around prepare",
+            "sched: preempted between prepare_wait and wait: ",
+            BOOT_OK_MARKER,
+        ],
     },
     Scenario {
         // user/lx/wl_test (LD step 2): a Wayland client over a raw AF_UNIX
@@ -21611,6 +15756,35 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // The task manager's statistics and its Copy button (ROADMAP TM
+        // steps 3-4): taskstats_test starts four threads whose behaviour
+        // is known -- one spinning, one sleeping 50 ms at a time, one on
+        // an event nothing signals, one on a pipe nothing writes to --
+        // and checks the kernel's per-thread scheduling statistics
+        // (GalaTasks op 4) against them: the busiest thread, each
+        // metric's p50/p95/p99 and where every thread waits. Windows'
+        // own SystemProcessInformation answers the differential part
+        // (ThreadState, ContextSwitches, WaitReason). TASKSTATS_SCREEN
+        // then opens Task Manager, shows Statistics, picks the 10 s
+        // window, presses Copy and then Ctrl+C on one row, and the
+        // program reads back off the clipboard what the view shows.
+        name: "taskstats",
+        cmdline: "qemu_exit wallpaper=night events=process,window run=taskstats_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "(taskstats_test.exe) lists the threads:",
+            "taskstats_test: ready",
+            "desktop: Ctrl+Shift+Esc: Task Manager",
+            "(Taskmgr.exe) lists the threads:",
+            "taskstats_test: copy ok",
+            "taskstats_test: one row copied",
+            "taskstats_test: task manager closed",
+            "xtask: screen ok",
+            "taskstats_test: ok",
+            "process taskstats_test.exe (pid 4) exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // The file explorer (ROADMAP EX): explorer_test imports a busybox
         // distribution and checks `\\wsl.localhost` paths and shell32's
         // namespace over C: and the distribution.
@@ -21720,6 +15894,8 @@ fn events_flag() -> String {
 /// (the same set: they share a VM); a scenario listed more than once
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
+    ("hook_match_test", "hook_test"),
+    ("onecpu_lx_unix_wait", "lx_unix"),
     ("d2d1_window", "d2d1_test"),
     ("d2d1_window", "d2d1_window"),
     ("office_install_gui", "office_install"),
@@ -21743,7 +15919,10 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("etw_from", "etwarm_test"),
     ("etw_from_elsewhere", "etwarm_test"),
     ("etwfields_armed", "etwfields_test"),
+    ("etwraw_armed", "etwraw_test"),
+    ("stack_at_event_test", "etwraw_test"),
     ("etw_armed_all", "etwarm_test"),
+    ("etwlock_armed", "etwlock_test"),
     ("events_from", "process_test"),
     ("events_match", "process_test"),
     ("quota_sockets", "quota_test"),
@@ -21774,6 +15953,11 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("gala_cli", "gala_cli_test"),
     ("net_reset", "go_http"),
     ("disk_reset", "disk_test"),
+    ("disk_test_ahci", "disk_test"),
+    ("disk_reset_ahci", "disk_test"),
+    ("disk_test_nvme", "disk_test"),
+    ("disk_reset_nvme", "disk_test"),
+    ("persist_nvme", "persist_test"),
     ("runas_declined", "runas_test"),
     ("reparse_test_user", "reparse_test"),
     ("handover_disk", "persist_test"),
@@ -22017,6 +16201,21 @@ const GLIBC_ARM64: &[(Module, Module)] = &[
 /// The boot modules (file, directory) scenario `name` ships besides the
 /// test programs.
 fn extra_modules(name: &str) -> Vec<(&'static str, &'static str)> {
+    // An x64-on-ARM64 twin ships its x64 scenario's files as they are,
+    // gala's DLLs that go to System32 in the x64 directory an x64 process
+    // on ARM64 loads them from (ARCHITECTURE "x64 programs on ARM64"):
+    // System32 is the native (ARM64) DLLs'.
+    if let Some(base) = x64_twin_base(name) {
+        let mut modules = extra_modules(base);
+        for m in &mut modules {
+            if m.1 == "Windows/System32" && !m.0.contains('/') && m.0.ends_with(".dll") {
+                m.1 = X64_ON_ARM64_SYSTEM_DIR;
+            }
+        }
+        modules.sort_unstable();
+        modules.dedup();
+        return modules;
+    }
     // A twin ships its x64 scenario's files (their ARM64 builds), glibc's
     // as aarch64's (GLIBC_ARM64).
     if let Some(base) = twin_base(name) {
@@ -22085,12 +16284,46 @@ fn extra_modules(name: &str) -> Vec<(&'static str, &'static str)> {
     modules
 }
 
+/// The system DLLs a program in user/bin loads by its import table,
+/// closed over theirs (`static_imports`), with ntdll and kernelbase
+/// beside kernel32 as `extra_modules` adds them: each as (its directory
+/// on C:, its name, the checked-in copy). What gala in WebAssembly's
+/// page bundle carries for a program no scenario lists the modules of
+/// (`wasm::page_files`). A DLL a program loads by name at run time is
+/// not in its import table: name it beside the program.
+pub(crate) fn program_dlls(exe: &Path) -> Result<Vec<(String, String, PathBuf)>> {
+    let image = fs::read(exe).map_err(|e| format!("{exe:?}: {e}"))?;
+    let names = import_names(&image);
+    let mut files: Vec<&'static str> = vec!["ntdll.dll"];
+    for d in USER_DLLS.iter().filter(|d| names.iter().any(|n| n.eq_ignore_ascii_case(d.file))) {
+        files.push(d.file);
+    }
+    let mut i = 0;
+    while i < files.len() {
+        let file = files[i];
+        i += 1;
+        let mut deps = static_imports(file);
+        if file == "kernel32.dll" {
+            deps.push("kernelbase.dll");
+        }
+        for dep in deps {
+            if !files.contains(&dep) {
+                files.push(dep);
+            }
+        }
+    }
+    Ok(files
+        .into_iter()
+        .map(|f| ("Windows/System32".to_string(), f.to_string(), shipped_dll(f)))
+        .collect())
+}
+
 /// Where the checked-in copy of the USER_DLLS file `file` is: user/bin
 /// holds it under its exported name, and `export-tests` keeps it equal to
 /// the build's (CI checks they match). This is the copy gala-um ships, and
 /// the one every checkout has whether or not the DLLs are built, so what
 /// a module set is read from does not depend on what was built before it.
-fn shipped_dll(file: &str) -> PathBuf {
+pub(crate) fn shipped_dll(file: &str) -> PathBuf {
     match USER_DLLS.iter().find(|d| d.file == file) {
         Some(d) => root().join("user/bin").join(d.exported_as),
         None => built_dll(file),
@@ -22186,6 +16419,19 @@ fn import_names(image: &[u8]) -> Vec<String> {
     names().unwrap_or_default()
 }
 
+/// Which kernel and which builds of the programs a scenario's machine
+/// has: 0 x86-64's, 1 aarch64's with ARM64 programs, 2 aarch64's with x64
+/// programs (`arm_x64_*`). Scenarios share a VM only with their own kind.
+fn machine_of(name: &str) -> u8 {
+    if x64_twin_base(name).is_some() {
+        2
+    } else if is_aarch64_scenario(name) {
+        1
+    } else {
+        0
+    }
+}
+
 /// `(program file, args)` if the scenario can share a VM: it only runs one
 /// program (no other kernel flags), expects success, boots by BIOS (or is
 /// the aarch64 kernel's: those share VMs of their own), and
@@ -22225,19 +16471,18 @@ fn batchable(s: &Scenario) -> Option<(&'static str, &'static str)> {
 /// boot modules share VMs (spread over the host CPUs), the rest boot alone.
 fn plan_vms<'a>(selected: &[&'a Scenario]) -> Vec<Vm<'a>> {
     use std::collections::BTreeMap;
-    // Grouped by architecture (aarch64 or not) and boot modules: a VM is
-    // one kernel's.
-    type Group = (bool, Vec<(&'static str, &'static str)>);
+    // Grouped by architecture and programs' machine (`machine_of`) and
+    // boot modules: a VM is one kernel's, with one build of the programs.
+    type Group = (u8, Vec<(&'static str, &'static str)>);
     let mut groups: BTreeMap<Group, Vec<&Scenario>> = BTreeMap::new();
     let mut vms = Vec::new();
     for &s in selected {
         match batchable(s) {
             // Its own image, whose name picks the emulation (`qemu`).
             Some(_) if single_thread_tcg(s.name) => vms.push(Vm::Single(s)),
-            Some(_) if env::var_os("XTASK_NO_BATCH").is_none() => groups
-                .entry((is_aarch64_scenario(s.name), extra_modules(s.name)))
-                .or_default()
-                .push(s),
+            Some(_) if env::var_os("XTASK_NO_BATCH").is_none() => {
+                groups.entry((machine_of(s.name), extra_modules(s.name))).or_default().push(s)
+            }
             _ => vms.push(Vm::Single(s)),
         }
     }
@@ -22524,7 +16769,8 @@ fn history_path() -> PathBuf {
 const HISTORY_KEEP: usize = 20_000;
 
 /// Appends this run's outcomes to target/report/history.jsonl (one JSON
-/// line per scenario: time, commit, host load, outcome, duration).
+/// line per scenario: time, commit, whether the tree matched it, host
+/// load, outcome, duration).
 fn record_history(runs: &[HistoryRun]) {
     if runs.is_empty() {
         return;
@@ -22539,6 +16785,14 @@ fn record_history(runs: &[HistoryRun]) {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
+    // Whether the run was built from `commit` or from edits on top of
+    // it. Without git's answer the run is recorded as not matching, the
+    // reading that claims the least: see history_findings.
+    let dirty = Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=no"])
+        .current_dir(root())
+        .output()
+        .map_or(true, |o| !o.stdout.is_empty());
     let load = fs::read_to_string("/proc/loadavg")
         .ok()
         .and_then(|l| l.split_whitespace().next().map(str::to_string))
@@ -22556,7 +16810,7 @@ fn record_history(runs: &[HistoryRun]) {
             })
             .collect();
         text += &format!(
-            "{{\"t\":{t},\"commit\":\"{commit}\",\"load\":{load},\"scenario\":\"{}\",\"ok\":{},\"secs\":{:.1},\"shared\":{},\"reason\":\"{reason}\"}}\n",
+            "{{\"t\":{t},\"commit\":\"{commit}\",\"dirty\":{dirty},\"load\":{load},\"scenario\":\"{}\",\"ok\":{},\"secs\":{:.1},\"shared\":{},\"reason\":\"{reason}\"}}\n",
             r.scenario, r.ok, r.secs, r.shared
         );
     }
@@ -22578,57 +16832,91 @@ fn record_history(runs: &[HistoryRun]) {
 /// Runs of one scenario looked at for flakiness.
 const HISTORY_WINDOW: usize = 30;
 
+/// One run of one scenario, as a history line records it.
+struct HistoryLine<'a> {
+    ok: bool,
+    /// The VM's whole time (a shared VM's for each of its scenarios).
+    secs: f64,
+    shared: bool,
+    reason: &'a str,
+    load: &'a str,
+    /// The tree had uncommitted changes, so the run was not of the
+    /// commit the line names. A line from before the field was recorded
+    /// counts as matching, which is what it was.
+    dirty: bool,
+}
+
 /// What the history says about `scenarios` (this run's): those that both
 /// passed and failed in their last HISTORY_WINDOW runs (flaky, with the
 /// last failure's reason), and those whose latest run (alone in its VM)
 /// took over 1.5 times, and 10 s more than, the median of their previous
 /// ten passes.
+///
+/// Flakiness is counted over the runs whose tree matched their commit.
+/// A run built from uncommitted edits says nothing about the commit it
+/// is recorded against: a scenario being worked on test-first fails
+/// until it passes, and counting those made every scenario under the
+/// hand look flaky -- which is how `sppc_test` came to be reported as
+/// having failed 5 of 23 runs while its code was never at fault. Those
+/// failures are still named, as what they are, so a real break cannot
+/// hide behind the rule. The slower finding keeps every run: a dirty
+/// tree's time is still time the host spent.
 fn history_findings(history: &str, scenarios: &[&str]) -> Vec<String> {
     use std::collections::BTreeMap;
     use triage::field;
-    // Per scenario: (ok, secs, shared, reason, load).
-    type Run<'a> = (bool, f64, bool, &'a str, &'a str);
-    let mut runs: BTreeMap<&str, Vec<Run>> = BTreeMap::new();
+    let mut runs: BTreeMap<&str, Vec<HistoryLine>> = BTreeMap::new();
     for line in history.lines() {
         let Some(name) = field(line, "scenario") else { continue };
-        let ok = field(line, "ok") == Some("true");
-        let secs = field(line, "secs").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-        let shared = field(line, "shared") == Some("true");
-        let reason = field(line, "reason").unwrap_or("");
-        let load = field(line, "load").unwrap_or("?");
-        runs.entry(name).or_default().push((ok, secs, shared, reason, load));
+        runs.entry(name).or_default().push(HistoryLine {
+            ok: field(line, "ok") == Some("true"),
+            secs: field(line, "secs").and_then(|v| v.parse().ok()).unwrap_or(0.0),
+            shared: field(line, "shared") == Some("true"),
+            reason: field(line, "reason").unwrap_or(""),
+            load: field(line, "load").unwrap_or("?"),
+            dirty: field(line, "dirty") == Some("true"),
+        });
     }
     let mut out = Vec::new();
     for name in scenarios {
         let Some(all) = runs.get(name) else { continue };
         let recent = &all[all.len().saturating_sub(HISTORY_WINDOW)..];
-        let failures = recent.iter().filter(|r| !r.0).count();
-        if failures > 0 && failures < recent.len() {
-            let last = recent.iter().rev().find(|r| !r.0).map_or("", |r| r.3);
+        let last_failure = |r: &HistoryLine| r.reason.chars().take(120).collect::<String>();
+        let clean = recent.iter().filter(|r| !r.dirty).count();
+        let failures = recent.iter().filter(|r| !r.ok && !r.dirty).count();
+        let dirty_failures = recent.iter().filter(|r| !r.ok && r.dirty).count();
+        if failures > 0 && failures < clean {
+            let last = recent.iter().rev().find(|r| !r.ok).map_or(String::new(), last_failure);
             out.push(format!(
-                "{name} is flaky: failed {failures} of its last {} runs (last failure: {})",
-                recent.len(),
-                last.chars().take(120).collect::<String>()
+                "{name} is flaky: failed {failures} of its last {clean} runs \
+                 (last failure: {last})"
+            ));
+        } else if failures == 0 && dirty_failures > 0 {
+            let last = recent.iter().rev().find(|r| !r.ok).map_or(String::new(), last_failure);
+            out.push(format!(
+                "{name} failed {dirty_failures} of its last {} runs, every one of them on a \
+                 tree with uncommitted changes: not flakiness, and not about the commit \
+                 (last failure: {last})",
+                recent.len()
             ));
         }
         let Some((latest, earlier)) = all.split_last() else { continue };
-        if latest.2 || !latest.0 {
+        if latest.shared || !latest.ok {
             continue;
         }
         let mut passes: Vec<f64> =
-            earlier.iter().rev().filter(|r| r.0 && !r.2).take(10).map(|r| r.1).collect();
+            earlier.iter().rev().filter(|r| r.ok && !r.shared).take(10).map(|r| r.secs).collect();
         if passes.len() < 3 {
             continue;
         }
         passes.sort_by(f64::total_cmp);
         let median = passes[passes.len() / 2];
-        if latest.1 > 1.5 * median && latest.1 - median > 10.0 {
+        if latest.secs > 1.5 * median && latest.secs - median > 10.0 {
             out.push(format!(
                 "{name} is slower: {:.1}s against a median of {median:.1}s over its last {} \
                  passes (host load {})",
-                latest.1,
+                latest.secs,
                 passes.len(),
-                latest.4
+                latest.load
             ));
         }
     }
@@ -22748,6 +17036,7 @@ fn run_parallel_on<J: Sync, T: Send>(
 const NOT_IN_UM: &[(&str, &str)] = &[
     ("imagetrim_test", "memory pressure: gala-um's memory is the host's, never short"),
     ("taskmgr", "needs a screen (Task Manager's window) and Linux programs (no LX in gala-um yet)"),
+    ("taskstats", "needs a screen (Task Manager's window and the Copy button's clipboard)"),
     ("explorer", "needs a screen (Explorer's window) and Linux programs (no LX in gala-um yet)"),
     ("wsl", "Linux programs (the WSL facade's distributions): no LX in gala-um yet"),
     ("wsl_terminal", "Linux programs (the WSL facade's distributions): no LX in gala-um yet"),
@@ -22755,6 +17044,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wow64_thread_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_import_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_seh_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("x87_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_fs_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_k32_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_ucrt_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
@@ -22788,6 +17078,8 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wow64_sock_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("pk_install_inno32", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_adv_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_waitidle_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_credman_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_regnotify_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_actctx_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_runas_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
@@ -22800,6 +17092,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("smprace_test", "round 4 starts child processes (one NT process per Linux process)"),
     ("windows_across_test", "child processes (one NT process per Linux process)"),
     ("uipi_test", "a child process (one NT process per Linux process)"),
+    ("waitidle_test", "a child process to wait for (one NT process per Linux process)"),
     (
         "rpc_test",
         "a child process: the RPC client of `rpc_test.exe client` (one NT process per Linux process)",
@@ -22827,7 +17120,11 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("busybox", "child processes (pipelines are child processes)"),
     ("cmd_test", "child processes (one NT process per Linux process)"),
     ("gui_test", "needs a screen (the desktop draws on the framebuffer)"),
+    ("hook_test", "needs a screen (the hook's screendumps come from QEMU's monitor)"),
+    ("hook_match_test", "needs a screen (the hook's screendumps come from QEMU's monitor)"),
     ("paint_thread_test", "needs a screen (the square must reach the desktop)"),
+    ("usb_input", "needs a screen (QEMU's sendkey and mouse_move) and xHCI"),
+    ("usb_net", "needs xHCI and a USB network adapter"),
     ("gala_cli", "needs a screen (shasha) and child processes"),
     ("console_window", "needs a screen (the console window is on the desktop)"),
     ("start_menu", "needs a screen (the start menu is on the desktop)"),
@@ -22889,14 +17186,15 @@ fn runs_in_um(s: &Scenario) -> bool {
 }
 
 /// Expected lines that only a QEMU boot has: the boot marker, the NMI
-/// part of a state dump and xtask's own line about it, a user rip from
-/// the timer tick.
+/// part of a state dump, the check that every CPU still ticks after it,
+/// and xtask's own line about it, a user rip from the timer tick.
 fn kernel_only(line: &str) -> bool {
     line == BOOT_OK_MARKER
         || ["statedump: begin", "statedump: cpu", "statedump: locks", "statedump: heap"]
             .iter()
             .any(|p| line.starts_with(p))
         || line.starts_with("statedump: NMI")
+        || line.starts_with("statedump: every CPU took timer interrupts")
         || line.starts_with("flight:")
         || line == "in user mode at rip"
         || line.starts_with("the guest's state dump")
@@ -22954,6 +17252,212 @@ fn um_test(release: bool) -> Result {
         }
     }
     if failed.is_empty() { Ok(()) } else { Err(format!("um tests failed: {failed:?}")) }
+}
+
+/// The programs `cargo xtask test` runs in gala-um with their code run
+/// by the x86-64 interpreter (`um --interp`; ROADMAP WA milestone 2): a
+/// ratchet, a program added as it passes (`um-test --interp <filter>`
+/// tries others; `um-test --interp _` tries those with an underscore in
+/// their name). Programs that
+/// pass but take seconds each interpreted in a debug build (the
+/// threading and windowing tests, kernel32_test, cab_probe, the go_*
+/// programs but go_hello, gdi32, user32, controls, richedit, d2d1,
+/// dwrite, oleaut32, msxml, uisettings, ...) are left to that, all but
+/// the tier-1 fpu_test and a few that cover SSE floating point
+/// (com, gdiplus, msvcrt, pdh, ucrt, windowscodecs, go_hello), to keep
+/// the gate's cost to about a minute. comctl32_test passes in a release
+/// build only (its tooltip's autopop timer outruns a debug build's
+/// interpreter).
+const INTERP_PROGRAMS: &[&str] = &[
+    "hello",
+    "crash",
+    "abi_test",
+    "access_test",
+    "actctx_test",
+    "advapi32_test",
+    "afd_poll_test",
+    "apc_test",
+    "args_test",
+    "async_test",
+    "caps_test",
+    "chain_test",
+    "clusapi_test",
+    "com_test",
+    "combase_test",
+    "comdlg32_test",
+    "console_test",
+    "context_test",
+    "cow_test",
+    "cxx_throw",
+    "d3dkmt_test",
+    "dbghelp_test",
+    "dir_test",
+    "dpapi_test",
+    "etw_test",
+    "etwarm_test",
+    "etwfields_test",
+    "etwlock_test",
+    "etwraw_test",
+    "exception_test",
+    "file_test",
+    "filemap_test",
+    "fpu_test",
+    "gdiplus_test",
+    "go_hello",
+    "gpu_stub_test",
+    "guard_test",
+    "hardlink_test",
+    "iat_ret_test",
+    "iat_unwind_test",
+    "image_test",
+    "import_cost_test",
+    "import_strings_test",
+    "import_test",
+    "ioapc_test",
+    "iocp_test",
+    "iphlpapi_test",
+    "ipv6_test",
+    "isa_test",
+    "xm_test",
+    "kernel32_clr_test",
+    "kernel32_env_test",
+    "kernel32_file_test",
+    "kernel32_locale_test",
+    "kernel32_pool_test",
+    "kernel32_py_test",
+    "kernel32_sys_test",
+    "kernel32_system_test",
+    "kernel32_thread_test",
+    "keyed_event_test",
+    "kuser_test",
+    "ledger_test",
+    "loader_test",
+    "lock_test",
+    "manifest_test",
+    "metrics_test",
+    "missing_import_test",
+    "moniker_test",
+    "msvcrt_test",
+    "netapi32_test",
+    "object_test",
+    "olelink_test",
+    "oleload_test",
+    "pdh_test",
+    "peb_test",
+    "prng_test",
+    "registry_test",
+    "replay_test",
+    "rpcrt4_test",
+    "rtl_test",
+    "section_test",
+    "security_test",
+    "setupapi_test",
+    "setupcab_test",
+    "slc_test",
+    "smc_test",
+    "smp_test",
+    "smpmem_test",
+    "smpsched_test",
+    "smpsem_test",
+    "spi_test",
+    "sshfwd_test",
+    "sspi_test",
+    "startup_test",
+    "straddle_test",
+    "symlink_test",
+    "sync_test",
+    "sysinfo_test",
+    "thread_test",
+    "threadinfo_test",
+    "threadinput_test",
+    "timer_test",
+    "tls_test",
+    "token_test",
+    "ucrt_test",
+    "udp_test",
+    "unimplemented_test",
+    "vm_test",
+    "wait_test",
+    "webservices_test",
+    "windowscodecs_test",
+    "wofutil_test",
+    "writeback_test",
+    "xmllite_test",
+];
+
+/// Seconds an interpreted program may run: interpreting costs about two
+/// orders of magnitude over the processor, so the native deadline
+/// (`UM_TIMEOUT_SECS`) is scaled by what was measured (ARCHITECTURE "The
+/// x86-64 interpreter").
+const INTERP_TIMEOUT_SECS: u32 = 60;
+
+/// The line an interpreted run ends with (`arch::x64_interp::report`).
+fn interp_marker(program: &str) -> String {
+    format!("x64emu: {program}.exe: ")
+}
+
+/// `cargo xtask um-test --interp [filter]`: the scenarios of
+/// `INTERP_PROGRAMS` (or those a filter matches: a substring, `name$`
+/// exactly, `a,b,c` those) in gala-um with `--interp`, checked against
+/// their `expect` lines and the interpreter's own report line.
+fn um_interp_test(release: bool, filter: Option<&str>) -> Result {
+    let um = build_um(release)?;
+    let selected: Vec<&Scenario> = scenarios()
+        .iter()
+        .filter(|s| runs_in_um(s) && scenario_program(s).is_some())
+        .filter(|s| match filter {
+            None => INTERP_PROGRAMS.contains(&s.name),
+            Some(f) if f.ends_with('$') => s.name == f.trim_end_matches('$'),
+            Some(f) if f.contains(',') => f.split(',').any(|n| n == s.name),
+            Some(f) => s.name.contains(f),
+        })
+        .collect();
+    if selected.is_empty() {
+        return Err("um-test --interp: no gala-um program scenario matches the filter".into());
+    }
+    let all = Instant::now();
+    let mut failed = Vec::new();
+    for s in &selected {
+        let started = Instant::now();
+        let run = run_um_with(&um, s, &["--interp".into()], INTERP_TIMEOUT_SECS)?;
+        let mut log = run.log;
+        if run.timed_out {
+            log += &format!(
+                "\nxtask: gala-um --interp timed out after {INTERP_TIMEOUT_SECS}s (SIGQUIT asked \
+                 for a state dump, SIGKILL {UM_DUMP_SECS}s later)\n"
+            );
+        }
+        let marker = interp_marker(scenario_program(s).unwrap_or(s.name));
+        let mut missing: Vec<&str> =
+            s.expect.iter().copied().filter(|e| !kernel_only(e) && !log.contains(*e)).collect();
+        if !log.contains(&marker) {
+            missing.push(&marker);
+        }
+        let report = log.lines().find(|l| l.contains(&marker)).unwrap_or("").trim().to_string();
+        if missing.is_empty() {
+            eprintln!(
+                "xtask: um test --interp {:<20} ok  ({:.1} ms) {}",
+                s.name,
+                started.elapsed().as_secs_f64() * 1e3,
+                report.split_once("x64emu: ").map_or("", |(_, r)| r)
+            );
+        } else {
+            let cmd = um_command(&um, s, &["--interp".into()])?;
+            eprintln!(
+                "xtask: um test --interp {:<20} FAILED, missing {missing:?}; repeat with: {}\n\
+                 output:\n{log}",
+                s.name,
+                shell_line(&cmd)
+            );
+            failed.push(s.name);
+        }
+    }
+    eprintln!(
+        "xtask: um-test --interp: {} programs in {:.2} s",
+        selected.len(),
+        all.elapsed().as_secs_f64()
+    );
+    if failed.is_empty() { Ok(()) } else { Err(format!("um tests --interp failed: {failed:?}")) }
 }
 
 /// Builds um/ for the host; returns the binary.
@@ -23026,6 +17530,38 @@ fn at_deadline(pid: u32, what: AtDeadline) {
 #[cfg(not(target_os = "linux"))]
 fn at_deadline(_pid: u32, _what: AtDeadline) {}
 
+/// SIGQUIT at its default disposition and unblocked in the run however
+/// xtask was started, so the dump request at a deadline reaches it
+/// (`run_with_deadline`'s comment).
+#[cfg(target_os = "linux")]
+fn plain_dump_signal(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the closure runs in the child between fork and exec, where
+    // only async-signal-safe calls are allowed: sigaction and sigprocmask
+    // are both of them, and it allocates nothing and reads no state of
+    // xtask's. A zeroed sigaction is valid; its handler is filled in.
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut plain: libc::sigaction = std::mem::zeroed();
+            plain.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut plain.sa_mask);
+            if libc::sigaction(libc::SIGQUIT, &plain, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut quit: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut quit);
+            libc::sigaddset(&mut quit, libc::SIGQUIT);
+            if libc::sigprocmask(libc::SIG_UNBLOCK, &quit, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn plain_dump_signal(_cmd: &mut Command) {}
+
 /// Runs `cmd` to its end, or to `deadline`: a run still going then is
 /// asked for its state dump (SIGQUIT) and killed `grace` later. Its
 /// standard output and error are read while it runs, so a program that
@@ -23037,8 +17573,16 @@ fn at_deadline(_pid: u32, _what: AtDeadline) {}
 /// so a hung run left no state dump -- the one thing it is read from
 /// (WORKFLOW "gala-um"). Which coreutils a host has must not decide
 /// whether a hang explains itself.
+///
+/// Nor how the gate was launched: a shell that starts a job in the
+/// background ignores SIGQUIT (and SIGHUP and SIGINT), a signal ignored
+/// when a program starts cannot be caught or trapped by it, and every
+/// run under `cargo xtask test &` would then be asked for a dump it
+/// could never answer. `plain_dump_signal` gives each run the plain
+/// disposition instead of the inherited one.
 fn run_with_deadline(cmd: &mut Command, deadline: Duration, grace: Duration) -> Result<UmRun> {
     use std::sync::mpsc::RecvTimeoutError::Timeout;
+    plain_dump_signal(cmd);
     let mut child =
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     let pid = child.id();
@@ -23111,13 +17655,25 @@ fn um_command(um: &Path, s: &Scenario, options: &[String]) -> Result<Command> {
         cmd.arg(format!("--quota={spec}"));
     }
     // Its boot modules, from user/bin (checked in) as `--module=`.
+    for (dir, file_name, host) in um_modules(name, program)? {
+        cmd.arg(format!("--module={dir}/{file_name}={}", host.display()));
+    }
+    cmd.arg(root().join("user/bin").join(format!("{program}.exe"))).arg(percent_decode(args));
+    Ok(cmd)
+}
+
+/// The boot modules of scenario `name` running `program` as gala-um and
+/// the web platform's bundle (`wasm::bundle`) give them: (directory on
+/// C:, file name, the host file), from user/bin (checked in) or the
+/// prebuilt trees (fetched and checked on first use). The program itself
+/// is not among them.
+pub(crate) fn um_modules(name: &str, program: &str) -> Result<Vec<(String, String, PathBuf)>> {
+    let mut out = Vec::new();
     for (file, dir) in extra_modules(name) {
-        // The program itself is added by um.
         if file.ends_with(&format!("/{program}.exe")) {
             continue;
         }
         if file.starts_with("target/prebuilt/") {
-            // As for the boot tests: fetched (and checked) on first use.
             fetch_prebuilt(file.trim_end_matches('/'))?;
         }
         let (host, file_name) = match file.rsplit_once('/') {
@@ -23133,10 +17689,9 @@ fn um_command(um: &Path, s: &Scenario, options: &[String]) -> Result<Command> {
                 (root().join("user/bin").join(dll.exported_as), file)
             }
         };
-        cmd.arg(format!("--module={dir}/{file_name}={}", host.display()));
+        out.push((dir.to_string(), file_name.to_string(), host));
     }
-    cmd.arg(root().join("user/bin").join(format!("{program}.exe"))).arg(percent_decode(args));
-    Ok(cmd)
+    Ok(out)
 }
 
 /// `cmd` as a shell command line.
@@ -23873,11 +18428,10 @@ fn run_vm_once(
     // x86-64's ISA devices: the kernel's event stream (`events=` on its
     // command line) and the exit device. aarch64's virt machine has no ISA
     // bus: its kernel exits through semihosting (`qemu_aarch64`) and has
-    // its event stream through semihosting (`events_file=`, `make_iso`).
+    // its event stream through semihosting (`events_host`, `semihosting_config`).
     if boot != Boot::UefiAarch64 {
-        cmd.arg("-debugcon")
-            .arg(format!("file:{}", events.display()))
-            .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
+        add_event_devices(&mut cmd, &events);
+        cmd.args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -23930,6 +18484,8 @@ fn run_vm_once(
             let _ = fs::remove_file(iso.with_extension("serve.log"));
             let guestfwd = host_page_fwd(&mut cmd, &iso.with_extension("serve.log"))?;
             add_net_with(&mut cmd, port, guest_port(iso_scenario(iso)), &guestfwd);
+        } else if USB_NET_SCENARIOS.contains(&iso_scenario(iso)) {
+            add_usb_net(&mut cmd, port, guest_port(iso_scenario(iso)));
         } else {
             add_net_to(&mut cmd, port, guest_port(iso_scenario(iso)));
         }
@@ -23940,7 +18496,7 @@ fn run_vm_once(
         add_card(&mut cmd);
     }
     if let Some(disk) = disk {
-        add_disk(&mut cmd, disk);
+        add_disk(&mut cmd, disk, disk_controller(iso_scenario(iso)));
     }
     if GPU_SCENARIOS.contains(&iso_scenario(iso)) {
         add_gpu(&mut cmd);
@@ -24179,7 +18735,7 @@ fn run_vm_once(
         serial.push('\n');
     }
     serial += &snap_note;
-    serial += &shots.missed();
+    serial += &shots.notes();
     if let Some(note) = dump_note {
         serial += &note;
     }
@@ -24331,6 +18887,12 @@ fn boot_telemetry(f: BootFacts) -> String {
     if let Some(n) = telemetry::cpus_online(f.serial).filter(|&n| n < want) {
         out += &format!("xtask: {}\n", fewer_cpus(n, want));
     }
+    let [_, bios_log, _] = f.logs;
+    if let Some(crash) = telemetry::firmware_crash(f.serial)
+        .or_else(|| telemetry::firmware_crash(&fs::read_to_string(bios_log).unwrap_or_default()))
+    {
+        out += &format!("xtask: the firmware crashed before the kernel: {crash}\n");
+    }
     let code = f.status.and_then(|s| s.code());
     let normal = f.stopped || matches!(code, Some(QEMU_EXIT_SUCCESS | QEMU_EXIT_FAILURE));
     if !normal {
@@ -24373,9 +18935,47 @@ fn fewer_cpus(got: u32, want: u32) -> String {
 /// is missed as often as it is caught (Word's splash lives about 2 s of a
 /// 90 s run, and the run is as fast as the host is free), while
 /// `XTASK_SHOTS='desktop: shown window+1'` catches it on every run.
+///
+/// A `+<secs>` asks for two pictures and not one. The wait is time the
+/// thing waited for may not live through -- Word's splash lives about 2 s
+/// of a 90 s run, and a process that dies inside the delay leaves a
+/// picture of the desktop that outlived it -- so the host takes one at
+/// the first poll after the trigger ([`take_due`] runs every 50 ms) and
+/// one when the wait is up, `<scenario>-<slug>.png` beside
+/// `<scenario>-<slug>-<secs>s.png`. The first is the only picture a
+/// window that does not survive its own delay leaves behind; the second
+/// is the one that was asked for, of a window that has settled. `+0`
+/// (or no `+` at all) is already that first one and stays single.
+///
+/// [`take_due`]: Shots::take_due
+///
+/// A line only works when the line is known in advance, which the first
+/// window of a run is and the ones after it are not. Those the kernel
+/// asks for itself (`hook=window=shot`, `nt::hooks`, OBSERVABILITY
+/// "Hooks"): it writes a request to the serial log as the event happens,
+/// and [`Shots::hook_requests`] turns each into one of these, written to
+/// `target/screenshots/<scenario>-hook-<name>.png`.
 struct Shots {
     shots: Vec<Shot>,
+    /// The scenario the files are named after. A hook's request arrives
+    /// while the run goes, so its file cannot be named in advance.
+    scenario: String,
+    /// How far the serial log has been read for hook requests.
+    scanned: u64,
+    /// What was written and what failed, for the serial log ([`notes`]).
+    ///
+    /// [`notes`]: Shots::notes
+    took: String,
+    /// Whether the line saying the host will take no more hook shots has
+    /// been written.
+    full: bool,
 }
+
+/// The most screendumps one run's hooks may ask the host for. The kernel
+/// bounds what it asks for (`nt::hooks`); this is the host's own guard,
+/// because the requests come from a guest and each picture is about a
+/// quarter of a megabyte.
+const MAX_HOOK_SHOTS: usize = 64;
 
 /// One screendump: what it waits for, how long it waits after that, the
 /// file it is written to, and where it has got to.
@@ -24406,19 +19006,104 @@ impl Shots {
     fn parse(list: &str, scenario: &str) -> Result<Self> {
         let mut shots = Vec::new();
         for entry in list.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-            shots.push(Shot::parse(entry, scenario)?);
+            shots.extend(Shot::parse(entry, scenario)?);
         }
         // The timed ones in their order, so their files are written in
         // it; the ones a line brings are taken when it comes.
         shots.sort_by(|a, b| a.order().total_cmp(&b.order()));
-        Ok(Self { shots })
+        Ok(Self {
+            shots,
+            scenario: scenario.to_string(),
+            scanned: 0,
+            took: String::new(),
+            full: false,
+        })
+    }
+
+    /// A screendump for every hook request the serial log has grown
+    /// since the last poll: `hook: shot +<secs> <name>: ...`, which the
+    /// kernel writes as it happens (`nt::hooks`). The delay counts from
+    /// here and not from the event, which is at most one poll earlier.
+    ///
+    /// The log is read from where the last poll stopped, so watching a
+    /// long run for requests costs its new bytes and not the whole file.
+    fn hook_requests(&mut self, elapsed: Duration, log: &Path) {
+        use std::io::{Read, Seek, SeekFrom};
+        const MARK: &str = "hook: shot +";
+        let Ok(mut file) = fs::File::open(log) else { return };
+        if file.seek(SeekFrom::Start(self.scanned)).is_err() {
+            return;
+        }
+        let mut grown = Vec::new();
+        if file.read_to_end(&mut grown).is_err() {
+            return;
+        }
+        // Whole lines only; what is left of one is read again next poll,
+        // when the rest of it has been written.
+        let Some(end) = grown.iter().rposition(|&b| b == b'\n') else { return };
+        self.scanned += end as u64 + 1;
+        for line in String::from_utf8_lossy(&grown[..end]).lines() {
+            let Some(at) = line.find(MARK) else { continue };
+            let Some((after, name)) = hook_request(&line[at + MARK.len()..]) else {
+                let note = format!("xtask: screenshot: {line:?} is not a hook request\n");
+                eprint!("{note}");
+                self.took += &note;
+                continue;
+            };
+            // A window shown, hidden and shown again asks twice, and
+            // the second window's pictures must not write over the
+            // first's.
+            let base = self.free_base(&format!("{}-hook-{name}", self.scenario), after);
+            // A hook's delay is kept as the second it falls on and not
+            // as a wait, the request itself having started the wait.
+            let now = elapsed.as_secs_f64();
+            let mut asked = vec![Shot::new(When::At(now), 0.0, format!("{base}.png"))];
+            if after > 0.0 {
+                let file = format!("{base}-{after}s.png");
+                asked.push(Shot::new(When::At(now + after), 0.0, file));
+            }
+            if self.shots.len() + asked.len() > MAX_HOOK_SHOTS {
+                if !self.full {
+                    self.full = true;
+                    self.took += &format!(
+                        "xtask: screenshot: {MAX_HOOK_SHOTS} hook shots is all one run takes; \
+                         the requests after that are left\n"
+                    );
+                }
+                return;
+            }
+            self.shots.extend(asked);
+        }
+    }
+
+    /// A name for a hook's window that no shot already carries, both
+    /// of the pair's, so that neither writes over a picture of an
+    /// earlier window of the same name.
+    fn free_base(&self, base: &str, after: f64) -> String {
+        let taken = |candidate: &str| {
+            let mut names = vec![format!("{candidate}.png")];
+            if after > 0.0 {
+                names.push(format!("{candidate}-{after}s.png"));
+            }
+            names.iter().any(|n| self.shots.iter().any(|s| &s.file == n))
+        };
+        let mut candidate = base.to_string();
+        let mut nth = 2;
+        while taken(&candidate) {
+            candidate = format!("{base}-{nth}");
+            nth += 1;
+        }
+        candidate
     }
 
     /// Takes the screendumps whose time has come; one that fails is
     /// reported on stderr and the run goes on (a picture is not a verdict).
     fn take_due(&mut self, socket: &Path, elapsed: Duration, log: &Path) {
+        self.hook_requests(elapsed, log);
         // Read once a poll, and only while a line is still waited for.
         let mut serial: Option<Vec<u8>> = None;
+        // Gathered as the shots are walked, which holds a borrow of them.
+        let mut took = String::new();
         for shot in self.shots.iter_mut().filter(|s| !s.taken) {
             if shot.seen.is_none() {
                 shot.seen = match &shot.when {
@@ -24440,13 +19125,23 @@ impl Shots {
             let taken = fs::create_dir_all(&dir)
                 .map_err(|e| format!("creating {dir:?}: {e}"))
                 .and_then(|()| screendump_png(socket, &png));
-            match taken {
+            let note = match taken {
                 Ok(()) => {
-                    eprintln!("xtask: wrote {} ({:.0} s in)", png.display(), elapsed.as_secs_f64())
+                    format!("xtask: wrote {} ({:.0} s in)\n", png.display(), elapsed.as_secs_f64())
                 }
-                Err(e) => eprintln!("xtask: screenshot {}: {e}", shot.file),
-            }
+                Err(e) => format!("xtask: screenshot {}: {e}\n", shot.file),
+            };
+            eprint!("{note}");
+            took += &note;
         }
+        self.took += &took;
+    }
+
+    /// The screendumps a run wrote, then the ones it never reached: what
+    /// a hook asked for is named by nothing else, the request having
+    /// been the guest's and not the command's.
+    fn notes(&self) -> String {
+        self.took.clone() + &self.missed()
     }
 
     /// The ones the run never reached, for the serial log: a line that
@@ -24455,9 +19150,21 @@ impl Shots {
     fn missed(&self) -> String {
         let mut note = String::new();
         for shot in self.shots.iter().filter(|s| !s.taken) {
-            note += &match &shot.when {
-                When::At(t) => format!("xtask: screenshot: the run ended before {t} s\n"),
-                When::Line(line) => {
+            note += &match (&shot.when, shot.seen) {
+                (When::At(t), _) => {
+                    format!("xtask: screenshot: {}: the run ended before {t} s\n", shot.file)
+                }
+                // A line the run did reach, whose wait it did not: the
+                // window went up and the picture of it did not, which
+                // is not the gap a line that never came leaves.
+                (When::Line(line), Some(seen)) => format!(
+                    "xtask: screenshot: {}: {line:?} came {:.0} s in, and the run ended before \
+                     its +{} s wait\n",
+                    shot.file,
+                    seen.as_secs_f64(),
+                    shot.after,
+                ),
+                (When::Line(line), None) => {
                     format!("xtask: screenshot: {line:?} never came in the serial log\n")
                 }
             };
@@ -24467,11 +19174,18 @@ impl Shots {
 }
 
 impl Shot {
-    /// `<secs>`, or a line with an optional `+<secs>` after it.
-    fn parse(entry: &str, scenario: &str) -> Result<Self> {
+    /// One screendump at `when`, `after` seconds later.
+    fn new(when: When, after: f64, file: String) -> Self {
+        Self { when, after, file, seen: None, taken: false }
+    }
+
+    /// `<secs>`, or a line with an optional `+<secs>` after it: a wait
+    /// makes two, the picture taken the instant the line comes and the
+    /// one that was asked for (see [`Shots`]).
+    fn parse(entry: &str, scenario: &str) -> Result<Vec<Self>> {
         if let Ok(t) = entry.parse::<f64>() {
             let file = format!("{scenario}-{t}s.png");
-            return Ok(Self { when: When::At(t), after: 0.0, file, seen: None, taken: false });
+            return Ok(vec![Self::new(When::At(t), 0.0, file)]);
         }
         // A `+` that is not followed by a number is part of the text.
         let (line, after) = match entry.rsplit_once('+') {
@@ -24487,11 +19201,19 @@ impl Shot {
         if slug.is_empty() {
             return Err(format!("XTASK_SHOTS: {entry:?} is neither a second nor a line"));
         }
-        let file = match after {
-            0.0 => format!("{scenario}-{slug}.png"),
-            _ => format!("{scenario}-{slug}-{after}s.png"),
-        };
-        Ok(Self { when: When::Line(line.to_string()), after, file, seen: None, taken: false })
+        let at_once =
+            Self::new(When::Line(line.to_string()), 0.0, format!("{scenario}-{slug}.png"));
+        if after == 0.0 {
+            return Ok(vec![at_once]);
+        }
+        // Both wait for the same line, so one poll gives both their
+        // time: the first is taken there, the second `after` later.
+        let waited = Self::new(
+            When::Line(line.to_string()),
+            after,
+            format!("{scenario}-{slug}-{after}s.png"),
+        );
+        Ok(vec![at_once, waited])
     }
 
     /// Where it falls among the timed ones (a line's time is unknown).
@@ -24501,6 +19223,18 @@ impl Shot {
             When::Line(_) => f64::INFINITY,
         }
     }
+}
+
+/// `<secs> <name>: ...` of a `hook: shot` request, as its delay and the
+/// name its file carries. The name is slugged again here: it was written
+/// by a guest, and a file the host writes is never named by text the
+/// host has not itself reduced to letters, digits and dashes.
+fn hook_request(rest: &str) -> Option<(f64, String)> {
+    let (secs, rest) = rest.split_once(' ')?;
+    let (name, _) = rest.split_once(':')?;
+    let after = secs.parse::<f64>().ok().filter(|s| (0.0..=60.0).contains(s))?;
+    let name = slug(name);
+    (!name.is_empty()).then_some((after, name))
 }
 
 /// A file name out of a line's text: its letters and digits, and a `-`
@@ -24534,13 +19268,65 @@ mod shots {
             [
                 "office_word-3s.png",
                 "office_word-49.5s.png",
+                "office_word-desktop-shown-window.png",
                 "office_word-desktop-shown-window-1s.png",
                 "office_word-word-was-unable.png",
             ]
         );
         let waits: Vec<(bool, f64)> =
             shots.shots.iter().map(|s| (matches!(s.when, When::Line(_)), s.after)).collect();
-        assert_eq!(waits, [(false, 0.0), (false, 0.0), (true, 1.0), (true, 0.0)]);
+        assert_eq!(waits, [(false, 0.0), (false, 0.0), (true, 0.0), (true, 1.0), (true, 0.0)]);
+    }
+
+    #[test]
+    fn a_wait_leaves_the_picture_taken_at_once_too() {
+        let shots = Shots::parse("desktop: shown window+2.5", "office_word").expect("parses");
+        let taken: Vec<(&str, f64)> =
+            shots.shots.iter().map(|s| (s.file.as_str(), s.after)).collect();
+        // The wait is time the window may not live through, so the pair
+        // is the moment the line came and the second that was asked for.
+        assert_eq!(
+            taken,
+            [
+                ("office_word-desktop-shown-window.png", 0.0),
+                ("office_word-desktop-shown-window-2.5s.png", 2.5)
+            ]
+        );
+        // Both wait for the same line, so both learn it in one poll.
+        for shot in &shots.shots {
+            assert!(matches!(&shot.when, When::Line(l) if l == "desktop: shown window"));
+        }
+    }
+
+    #[test]
+    fn a_hook_request_that_waits_is_two_pictures() {
+        let dir = std::env::temp_dir().join("gala-shots-at-once");
+        fs::create_dir_all(&dir).expect("a directory for the log");
+        let log = dir.join("serial.log");
+        let line = "hook: shot +1.000 w3: window 'Doc1' shown by WINWORD.EXE (pid 12)
+";
+        // The same window shown twice: four pictures, none over another.
+        fs::write(&log, format!("{line}{line}")).expect("the log");
+        let mut shots = Shots::parse("", "office_word").expect("empty");
+        shots.hook_requests(Duration::from_secs(5), &log);
+        let taken: Vec<(&str, f64)> = shots
+            .shots
+            .iter()
+            .map(|s| match s.when {
+                When::At(t) => (s.file.as_str(), t),
+                When::Line(_) => panic!("a hook's shot is timed"),
+            })
+            .collect();
+        assert_eq!(
+            taken,
+            [
+                ("office_word-hook-w3.png", 5.0),
+                ("office_word-hook-w3-1s.png", 6.0),
+                ("office_word-hook-w3-2.png", 5.0),
+                ("office_word-hook-w3-2-1s.png", 6.0)
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -24565,11 +19351,42 @@ mod shots {
     }
 
     #[test]
+    fn a_hook_request_is_a_delay_and_a_name() {
+        let r = hook_request("1.000 winword-exe-w3: window 'Doc1' shown by WINWORD.EXE (pid 12)");
+        assert_eq!(r, Some((1.0, "winword-exe-w3".to_string())));
+        let r = hook_request("0.000 window-w1: window '' shown by  (pid 4)");
+        assert_eq!(r, Some((0.0, "window-w1".to_string())));
+        // The name is a guest's text: whatever it holds, the file is
+        // named by letters, digits and dashes.
+        let r = hook_request("0.000 ../../etc/passwd: window 'x' shown by y (pid 4)");
+        assert_eq!(r, Some((0.0, "etc-passwd".to_string())));
+        // Not a request at all: no name, no delay, or a delay longer
+        // than a hook may ask for.
+        assert!(hook_request("1.0 a-name-without-a-colon").is_none());
+        assert!(hook_request("soon a-name: x").is_none());
+        assert!(hook_request("600.0 a-name: x").is_none());
+        assert!(hook_request("0.000 ...: x").is_none());
+    }
+
+    #[test]
     fn what_the_run_never_reached_is_said() {
         let shots = Shots::parse("900,desktop: shown window", "office_word").expect("parses");
         let missed = shots.missed();
         assert!(missed.contains("the run ended before 900 s"), "{missed}");
         assert!(missed.contains("\"desktop: shown window\" never came"), "{missed}");
+
+        // A line the run did reach, whose wait it did not: saying that
+        // line never came would send the next reader after the wrong
+        // thing (the window went up; the picture of it did not).
+        let mut shots = Shots::parse("desktop: shown window+5", "office_word").expect("parses");
+        for shot in &mut shots.shots {
+            shot.seen = Some(Duration::from_secs(30));
+        }
+        shots.shots[0].taken = true;
+        let missed = shots.missed();
+        assert!(missed.contains("came 30 s in"), "{missed}");
+        assert!(missed.contains("ended before its +5 s wait"), "{missed}");
+        assert!(!missed.contains("never came"), "{missed}");
     }
 }
 
@@ -26226,6 +21043,94 @@ const TASKMGR_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// Task Manager's Statistics view and its Copy button (ROADMAP TM steps
+/// 3-4), over user/taskstats_test's four threads of known behaviour. The
+/// window is 1040 x 700 at (120, 40), so its client area starts at (121,
+/// 73): the navigation entries are 40 apart from (201, 149), making
+/// Statistics the fourth at (201, 269); the window buttons (1 s, 10 s,
+/// 60 s) are 54 wide from (617, 133); Copy is at (891..1011, 129..161),
+/// left of End task; the rows start at y 201, 24 apart, and the waits
+/// under the list start at y 623 (the strip is 116 tall).
+const TASKSTATS_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "taskstats_test: ready",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &["sendkey ctrl-shift-esc"],
+            pixels: &[
+                PixelCheck::AnyIn(137, 87, 120, 20, 0x1b1b1b), // "Task Manager"
+                PixelCheck::At(271, 133, 0xe3e3e3),            // Processes, selected
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // Statistics (201, 269).
+            input: &[
+                "mouse_move -255 -131",
+                "mouse_move -184 0",
+                "mouse_button 1",
+                "mouse_button 0",
+            ],
+            pixels: &[
+                PixelCheck::At(271, 253, 0xe3e3e3), // Statistics, selected
+                PixelCheck::AnyIn(127, 259, 3, 16, 0x005fb8), // its accent bar
+                // The window buttons, each 54 x 24: the chosen one is
+                // filled with the accent and the others with the line
+                // colour, most of the button either way -- the label is
+                // drawn over the fill, so no single pixel will do.
+                PixelCheck::Most(617, 134, 54, 22, 0x005fb8, 60), // 1 s, chosen
+                PixelCheck::Most(675, 134, 54, 22, 0xe5e5e5, 60), // 10 s, not
+                PixelCheck::Most(733, 134, 54, 22, 0xe5e5e5, 60), // 60 s, not
+                PixelCheck::AnyIn(300, 175, 700, 22, 0x5d5d5d),   // the column headers
+                // The wait colour: the Wait, Waiting and Where cells of
+                // every thread that is waiting (the right three columns
+                // from x 925), and the bar of the busiest wait class
+                // under the list.
+                PixelCheck::AnyIn(925, 201, 216, 400, 0xa74f01),
+                PixelCheck::AnyIn(305, 629, 200, 16, 0x1b1b1b), // "Where they wait"
+                PixelCheck::AnyIn(461, 653, 300, 10, 0xa74f01), // its share's bar
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // The 10 s window (702, 145): the numbers are read over a
+            // longer span, which the button shows and the Copy text says.
+            input: &["mouse_move 255 -124", "mouse_move 246 0", "mouse_button 1", "mouse_button 0"],
+            pixels: &[
+                PixelCheck::Most(675, 134, 54, 22, 0x005fb8, 60), // 10 s chosen
+                PixelCheck::Most(617, 134, 54, 22, 0xe5e5e5, 60), // 1 s no longer
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // Copy (950, 145): the whole view onto the clipboard, which
+            // taskstats_test reads back ("copy ok").
+            input: &["mouse_move 248 0", "mouse_button 1", "mouse_button 0"],
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "taskstats_test: copy ok",
+            // A row (400, 213), then Ctrl+C: that row alone.
+            input: &[
+                "mouse_move -255 68",
+                "mouse_move -255 0",
+                "mouse_move -40 0",
+                "mouse_button 1",
+                "mouse_button 0",
+                "sendkey ctrl-c",
+            ],
+            pixels: &[
+                PixelCheck::At(700, 213, 0xcce4f7), // the selected row
+            ],
+        },
+        ScreenStep {
+            after: "taskstats_test: one row copied",
+            input: &["sendkey alt-f4"],
+            pixels: &[],
+        },
+    ],
+};
+
 /// The process list narrowed to one group: below the group's own
 /// rows the list is all background, where unfiltered it is rows
 /// (95% of this rectangle at its emptiest, the Details view).
@@ -26266,6 +21171,74 @@ const DESKTOP_AT_BOOT_SCREEN: ScreenCheck = ScreenCheck {
             pixels: &[
                 PixelCheck::AnyIn(590, 600, 20, 20, 0xf2f4f8), // the menu
                 PixelCheck::AnyIn(392, 182, 60, 18, 0x1b1b1b), // "Pinned"
+            ],
+        },
+    ],
+};
+
+/// gala in WebAssembly's page (`wasm_launch`, ROADMAP WA milestone 4):
+/// programs started from the desktop, from the page's bundle and
+/// interpreted. The start menu's "Hello window" tile starts gui_test, a
+/// console program: its console window and its own (which shows on top
+/// is a race while its console host is slow, ROADMAP WA, so the log says
+/// it painted); Win+E File Explorer's This PC, on top once it is input
+/// idle (painted); the "Task Manager" tile Task Manager's window, whose
+/// frame the desktop draws at once (its client area takes tens of
+/// seconds interpreted and it never goes idle: a repaint every second
+/// takes longer than that, ROADMAP WA).
+const WASM_LAUNCH_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "web: input thread reads the page's input",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &["sendkey meta_l"],
+            pixels: &[
+                PixelCheck::AnyIn(590, 600, 20, 20, 0xf2f4f8), // the start menu
+                PixelCheck::AnyIn(398, 226, 32, 32, 0x333333), // "Command Prompt"
+                PixelCheck::AnyIn(487, 226, 32, 32, 0x447cea), // "Hello window"
+                PixelCheck::AnyIn(576, 226, 32, 32, 0x287ac7), // "Task Manager"
+                PixelCheck::AnyIn(665, 226, 32, 32, 0xebb031), // "File Explorer"
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // From the middle to the Hello window tile (503, 242), a click.
+            input: &["mouse_move -137 -158", "mouse_button 1", "mouse_button 0"],
+            pixels: &[],
+        },
+        ScreenStep {
+            // Both windows shown and painted (the program's and its
+            // console's): Win+E.
+            after: "window: gui_test.exe is input idle",
+            input: &[],
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "window: conhost.exe is input idle",
+            input: &["sendkey meta_l-e"],
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "window: explorer.exe is input idle",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(201, 174, 0xe3e3e3),            // This PC, selected
+                PixelCheck::AnyIn(330, 185, 30, 24, 0x7a8694), // C:'s drive icon
+                PixelCheck::AnyIn(130, 76, 300, 30, 0x1b1b1b), // the caption's title
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // The start menu again, the Task Manager tile (592, 242).
+            input: &["sendkey meta_l", "mouse_move 89 0", "mouse_button 1", "mouse_button 0"],
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "desktop: shown window 'Task Manager'",
+            input: &[],
+            pixels: &[
+                PixelCheck::AnyIn(130, 48, 100, 16, 0x1b1b1b), // its caption's title
+                PixelCheck::AnyIn(1128, 48, 16, 16, 0x1b1b1b), // its close button
             ],
         },
     ],
@@ -26792,12 +21765,57 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
             ],
         },
     ),
+    (
+        // A key, Shift+key, a click at screen (300, 250) and a wheel notch,
+        // each after the program has taken the one before, from QEMU's
+        // usb-kbd and usb-mouse (user/usbinput_test). Relative moves stay
+        // within one USB report each (QEMU splits a move beyond +-127
+        // into several): from the middle of the screen (640, 400) to
+        // (300, 250).
+        "usb_input",
+        ScreenCheck {
+            marker: "usbinput_test: ready",
+            steps: &[
+                ScreenStep {
+                    after: "",
+                    input: &["sendkey a"],
+                    pixels: &[PixelCheck::At(101 + 200, 133 + 100, 0x336699)],
+                },
+                ScreenStep {
+                    after: "usbinput_test: typed a",
+                    input: &["sendkey shift-a"],
+                    pixels: &[],
+                },
+                ScreenStep {
+                    after: "usbinput_test: typed A",
+                    input: &[
+                        "mouse_move -120 -75",
+                        "mouse_move -120 -75",
+                        "mouse_move -100 0",
+                        "mouse_button 1",
+                        "mouse_button 0",
+                    ],
+                    pixels: &[],
+                },
+                ScreenStep {
+                    after: "usbinput_test: clicked",
+                    input: &["mouse_move 0 0 1"],
+                    pixels: &[],
+                },
+            ],
+        },
+    ),
     ("office_word", OFFICE_WORD_SCREEN),
     ("office_excel", OFFICE_EXCEL_SCREEN),
     ("start_menu", START_MENU_SCREEN),
     ("desktop_at_boot", DESKTOP_AT_BOOT_SCREEN),
+    // gala in WebAssembly (wasm::WASM_SCENARIOS): the same desktop, in Node.
+    ("wasm_desktop", DESKTOP_AT_BOOT_SCREEN),
+    ("wasm_gui_test", GUI_TEST_SCREEN),
+    ("wasm_launch", WASM_LAUNCH_SCREEN),
     ("install_to_disk", DESKTOP_AT_BOOT_SCREEN),
     ("taskmgr", TASKMGR_SCREEN),
+    ("taskstats", TASKSTATS_SCREEN),
     ("explorer", EXPLORER_SCREEN),
     ("wsl_terminal", WSL_TERMINAL_SCREEN),
     ("tray_test", TRAY_SCREEN),
@@ -27476,12 +22494,17 @@ fn monitor_closed(monitor: &std::os::unix::net::UnixStream) -> bool {
 /// the input goes to virtio-input devices, whose queue the guest also
 /// empties as it polls: there the guest counts the events it reads
 /// (`input: virtio events read at <address>`), and what QEMU queues for
-/// each command is `virtio_events`.
+/// each command is `virtio_events`. A USB keyboard and mouse (xHCI,
+/// `usb_input`) are counted in HID reports (`input: usb reports read
+/// at <address>`, `usb_reports`).
 #[derive(Default)]
 struct InputPace {
-    /// The guest's counters' address and the devices they count, once
-    /// found in the serial log.
+    /// The guest's counters' physical address and the devices they
+    /// count, once found in the serial log.
     guest: Option<(u64, Counted)>,
+    /// Where `pmemsave` writes the counters (`guest_ps2_read`): next to
+    /// the serial log.
+    file: PathBuf,
     /// The counters when this check began (a resumed snapshot's are not
     /// 0), plus what this check has sent since.
     want: (u64, u64),
@@ -27502,6 +22525,8 @@ enum Counted {
     Ps2Bytes(u64),
     /// virtio-input events.
     VirtioEvents,
+    /// USB HID reports.
+    UsbReports,
 }
 
 impl InputPace {
@@ -27514,7 +22539,7 @@ impl InputPace {
     ) -> Result {
         let (at, _) = self.find(monitor, log, clock)?;
         let began = ScreenWait::start(clock);
-        let mut read = guest_ps2_read(monitor, at)?;
+        let mut read = guest_ps2_read(monitor, at, &self.file)?;
         while read.0 < self.want.0 || read.1 < self.want.1 {
             if let Some(why) = began.over(clock, PS2_TAKEN_WAIT) {
                 return Err(format!(
@@ -27528,7 +22553,7 @@ impl InputPace {
                 ));
             }
             thread::sleep(Duration::from_millis(20));
-            read = guest_ps2_read(monitor, at)?;
+            read = guest_ps2_read(monitor, at, &self.file)?;
         }
         if read.0 > self.want.0 || read.1 > self.want.1 {
             return Err(format!(
@@ -27539,7 +22564,11 @@ impl InputPace {
                 self.want.0,
                 read.1,
                 self.want.1,
-                if self.unit() == "bytes" { "ps2_bytes" } else { "virtio_events" }
+                match self.guest {
+                    Some((_, Counted::VirtioEvents)) => "virtio_events",
+                    Some((_, Counted::UsbReports)) => "usb_reports",
+                    _ => "ps2_bytes",
+                }
             ));
         }
         Ok(())
@@ -27549,12 +22578,13 @@ impl InputPace {
     fn unit(&self) -> &'static str {
         match self.guest {
             Some((_, Counted::VirtioEvents)) => "events",
+            Some((_, Counted::UsbReports)) => "reports",
             _ => "bytes",
         }
     }
 
-    /// The guest's counters' address and what they count; the first
-    /// time, also where they stand.
+    /// The guest's counters' physical address and what they count; the
+    /// first time, also where they stand.
     fn find(
         &mut self,
         monitor: &mut std::os::unix::net::UnixStream,
@@ -27564,41 +22594,47 @@ impl InputPace {
         if let Some(g) = self.guest {
             return Ok(g);
         }
-        // The input thread logs one of the two once its devices are set up.
+        // The input thread logs one of these once its devices are set up.
         const PS2: &str = "input: bytes read at ";
         const VIRTIO: &str = "input: virtio events read at ";
+        const USB: &str = "input: usb reports read at ";
         let began = ScreenWait::start(clock);
-        let (rest, virtio) = loop {
+        let (rest, kind) = loop {
             let text = String::from_utf8_lossy(&fs::read(log).unwrap_or_default()).into_owned();
             let found = text.lines().rev().find_map(|l| {
                 l.split_once(VIRTIO)
-                    .map(|(_, r)| (r.to_string(), true))
-                    .or_else(|| l.split_once(PS2).map(|(_, r)| (r.to_string(), false)))
+                    .map(|(_, r)| (r.to_string(), Some(Counted::VirtioEvents)))
+                    .or_else(|| {
+                        l.split_once(USB).map(|(_, r)| (r.to_string(), Some(Counted::UsbReports)))
+                    })
+                    .or_else(|| l.split_once(PS2).map(|(_, r)| (r.to_string(), None)))
             });
             if let Some(f) = found {
                 break f;
             }
             if let Some(why) = began.over(clock, SCREEN_STEP_WAIT) {
-                return Err(format!("no {PS2:?} or {VIRTIO:?} in the serial log {why}"));
+                return Err(format!("no {PS2:?}, {VIRTIO:?} or {USB:?} in the serial log {why}"));
             }
             thread::sleep(Duration::from_millis(100));
         };
         let at = rest
-            .split_whitespace()
-            .next()
-            .and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok())
-            .ok_or_else(|| format!("unreadable input counters line `{rest}`"))?;
-        let counted = if virtio {
-            Counted::VirtioEvents
-        } else {
-            Counted::Ps2Bytes(
+            .split_once("(physical ")
+            .and_then(|(_, r)| r.split(';').next())
+            .and_then(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok())
+            .filter(|&a| a != 0)
+            .ok_or_else(|| format!("no physical address in the input counters line `{rest}`"))?;
+        let counted = match kind {
+            Some(k) => k,
+            None => Counted::Ps2Bytes(
                 rest.split_once("mouse packets of ")
                     .and_then(|(_, r)| r.split_whitespace().next()?.parse().ok())
                     .ok_or_else(|| format!("unreadable `{PS2}{rest}`"))?,
-            )
+            ),
         };
         self.guest = Some((at, counted));
-        self.want = guest_ps2_read(monitor, at)?;
+        self.file = std::path::absolute(log.with_extension("input-counters"))
+            .map_err(|e| format!("{}: {e}", log.display()))?;
+        self.want = guest_ps2_read(monitor, at, &self.file)?;
         Ok((at, counted))
     }
 
@@ -27608,6 +22644,7 @@ impl InputPace {
         let (keyboard, mouse) = match counted {
             Counted::Ps2Bytes(packet) => ps2_bytes(command, packet, &mut self.buttons)?,
             Counted::VirtioEvents => virtio_events(command, &mut self.buttons)?,
+            Counted::UsbReports => usb_reports(command, &mut self.buttons)?,
         };
         self.want.0 += keyboard;
         self.want.1 += mouse;
@@ -27647,6 +22684,35 @@ fn virtio_events(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
         _ => Err(format!("input command {command:?}: what it queues is not known (virtio_events)")),
     }
 }
+
+/// The HID reports QEMU's usb-kbd and usb-mouse send for monitor command
+/// `command` (keyboard reports, mouse reports), with `buttons` the
+/// monitor's button state (updated), while the guest keeps transfers
+/// queued on both (the kernel keeps 16): a key is one report per
+/// keycode QEMU queues (pressed and released, the E0 prefix a keycode of
+/// its own, as `ps2_bytes`' bytes); a move is a report per 127 on the
+/// longer axis (at least one), a wheel notch USB_WHEEL_REPORTS more; a
+/// change of the buttons is one report. A command this does not know is
+/// refused.
+fn usb_reports(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    match words.first().copied() {
+        Some("mouse_move") => {
+            // The move without its wheel, then the wheel's.
+            let wheel = words.len() > 3 && words[3] != "0";
+            let moved = words.iter().take(3).copied().collect::<Vec<_>>().join(" ");
+            let (_, packets) =
+                ps2_bytes(&moved, 1, &mut 0).map_err(|e| e.replace("ps2_bytes", "usb_reports"))?;
+            Ok((0, packets + if wheel { USB_WHEEL_REPORTS } else { 0 }))
+        }
+        Some("mouse_button") => ps2_bytes(command, 1, buttons),
+        Some("sendkey") => ps2_bytes(command, 1, &mut 0),
+        _ => Err(format!("input command {command:?}: what it queues is not known (usb_reports)")),
+    }
+}
+
+/// The reports a wheel notch adds to a move's (`usb_reports`).
+const USB_WHEEL_REPORTS: u64 = 2;
 
 /// What QEMU's PS/2 devices queue for monitor command `command`
 /// (keyboard bytes, mouse bytes), with `packet`-byte mouse packets and
@@ -27725,14 +22791,28 @@ fn ps2_bytes(command: &str, packet: u64, buttons: &mut u8) -> Result<(u64, u64)>
     Ok((keyboard, mouse))
 }
 
-/// The guest's PS/2 counters at `at` (`input: bytes read at`): (keyboard
-/// bytes, mouse bytes) read, through the monitor's `x`.
-fn guest_ps2_read(monitor: &mut std::os::unix::net::UnixStream, at: u64) -> Result<(u64, u64)> {
+/// The guest's input counters at physical address `at` (`input: bytes
+/// read at <virtual> (physical <at>; ...)`): (keyboard, mouse) read,
+/// through the monitor's `pmemsave` into `file`. Not `x` or `xp`: both
+/// synchronize CPU 0's state first (`run_on_cpu`, from the main loop the
+/// monitor runs in), and while CPU 0 is in a virtio-gpu reset (the
+/// guest's write to the device's status) QEMU waits on the main loop
+/// for the reset's bottom half: each waits for the other and the VM
+/// hangs (QEMU 11.1, `virtio_gpu_reset` and `cpu_memory_rw_debug`; seen
+/// as virtio_gpu_reset stopping at step 5 under KVM). `pmemsave` reads
+/// guest RAM with no vCPU.
+fn guest_ps2_read(
+    monitor: &mut std::os::unix::net::UnixStream,
+    at: u64,
+    file: &Path,
+) -> Result<(u64, u64)> {
     use std::io::{Read, Write};
-    writeln!(monitor, "x /2gx {at:#x}").map_err(|e| e.to_string())?;
-    // The reply: "<address>: 0x<keyboard> 0x<mouse>", after the echo of
-    // whatever was sent before.
-    let _ = monitor.set_read_timeout(Some(Duration::from_millis(100)));
+    let _ = fs::remove_file(file);
+    writeln!(monitor, "pmemsave {at:#x} 16 \"{}\"", file.display()).map_err(|e| e.to_string())?;
+    // QEMU writes the 16 bytes at once when it closes the file; what the
+    // monitor says (the echo, the prompt) is drained so its socket never
+    // fills, and kept for the message if the file never comes.
+    let _ = monitor.set_read_timeout(Some(Duration::from_millis(20)));
     let mut said = Vec::new();
     let mut buf = [0u8; 4096];
     let start = Instant::now();
@@ -27740,24 +22820,24 @@ fn guest_ps2_read(monitor: &mut std::os::unix::net::UnixStream, at: u64) -> Resu
         if let Ok(n) = monitor.read(&mut buf) {
             said.extend_from_slice(&buf[..n]);
         }
-        let text = String::from_utf8_lossy(&said);
-        let reply = text.lines().find_map(|l| {
-            let (address, values) = l.trim().split_once(": ")?;
-            if u64::from_str_radix(address, 16).ok()? != at {
-                return None;
-            }
-            let mut v = values
-                .split_whitespace()
-                .map(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
-            Some((v.next()??, v.next()??))
-        });
-        if reply.is_some() || start.elapsed() > Duration::from_secs(10) {
-            break reply;
+        if let Ok(bytes) = fs::read(file)
+            && bytes.len() == 16
+        {
+            let word =
+                |i: usize| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap_or_default());
+            break Some((word(0), word(8)));
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            break None;
         }
     };
     let _ = monitor.set_read_timeout(None);
     found.ok_or_else(|| {
-        format!("the monitor did not answer `x /2gx {at:#x}`: {:?}", String::from_utf8_lossy(&said))
+        format!(
+            "the monitor's `pmemsave {at:#x} 16` wrote no 16 bytes to {} in 10 s: {:?}",
+            file.display(),
+            String::from_utf8_lossy(&said)
+        )
     })
 }
 
@@ -27999,6 +23079,12 @@ fn dump_and_check(
     }
     let (w, h, rgb) = read_ppm(&ppm)?;
     let _ = ppm_to_png(&ppm, &iso.with_extension(format!("screen{n}.png")));
+    check_pixels(w, h, &rgb, step.pixels)
+}
+
+/// Checks `pixels` against a picture of `w` x `h` RGB bytes (a screendump,
+/// a Test frame's dump, gala in WebAssembly's frame: `wasm::wasm_test`).
+fn check_pixels(w: usize, h: usize, rgb: &[u8], pixels: &[PixelCheck]) -> Result {
     let at = |x: u32, y: u32| -> Option<u32> {
         if x as usize >= w || y as usize >= h {
             return None;
@@ -28009,7 +23095,7 @@ fn dump_and_check(
     let close = |a: u32, b: u32| {
         (0..3).all(|k| ((a >> (8 * k)) & 0xff).abs_diff((b >> (8 * k)) & 0xff) <= 0x40)
     };
-    for &p in step.pixels {
+    for &p in pixels {
         match p {
             PixelCheck::At(x, y, want) => {
                 let got = at(x, y);
@@ -28100,10 +23186,29 @@ fn add_net_with(cmd: &mut Command, port: u16, guest: u16, extra: &str) {
         .args(["-device", "virtio-net-pci,netdev=n0"]);
 }
 
+/// Scenarios whose network card is QEMU's usb-net (a CDC-ECM function)
+/// on an xHCI controller instead of virtio-net (ROADMAP HW step 3).
+const USB_NET_SCENARIOS: &[&str] = &["usb_net"];
+
+/// add_net_to with the user network behind a USB Ethernet adapter on
+/// its own xHCI controller.
+fn add_usb_net(cmd: &mut Command, port: u16, guest: u16) {
+    cmd.arg("-netdev")
+        .arg(format!(
+            "user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:{guest},hostfwd=udp:127.0.0.1:{port}-:{guest}"
+        ))
+        .args(["-device", "qemu-xhci,id=xhci", "-device", "usb-net,netdev=n0,bus=xhci.0"]);
+}
+
 /// Scenarios booted on a machine with no i8042 (`-machine
 /// q35,i8042=off`): every read of port 0x64 is 0xff, as on a machine
 /// whose keyboard and mouse are USB alone.
-const NO_I8042_SCENARIOS: &[&str] = &["no_i8042"];
+const NO_I8042_SCENARIOS: &[&str] = &["no_i8042", "usb_input"];
+
+/// Scenarios whose keyboard and mouse are QEMU's usb-kbd and usb-mouse on
+/// an xHCI controller (ROADMAP HW step 2): on the root hub's ports, no hub
+/// between (the kernel drives none).
+const USB_INPUT_SCENARIOS: &[&str] = &["usb_input"];
 
 /// Scenarios that get a virtio-net card on QEMU's user network and no
 /// client: the card is found and set up, nothing connects
@@ -28236,19 +23341,51 @@ fn add_gpu(cmd: &mut Command) {
 }
 
 /// A virtio-blk disk backed by the raw image `path`.
-fn add_disk(cmd: &mut Command, path: &Path) {
+/// The controller a scenario's disk is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Controller {
+    VirtioBlk,
+    /// An ATA disk on a second AHCI controller (q35's own, at 00:1f.2,
+    /// has the CD).
+    Ahci,
+    Nvme,
+}
+
+/// Scenarios whose disk is not on virtio-blk (the kernel's AHCI and NVMe
+/// drivers, ROADMAP HW step 1).
+const DISK_CONTROLLERS: &[(&str, Controller)] = &[
+    ("disk_test_ahci", Controller::Ahci),
+    ("disk_reset_ahci", Controller::Ahci),
+    ("disk_test_nvme", Controller::Nvme),
+    ("disk_reset_nvme", Controller::Nvme),
+    ("persist_nvme", Controller::Nvme),
+];
+
+fn disk_controller(scenario: &str) -> Controller {
+    DISK_CONTROLLERS
+        .iter()
+        .find(|(name, _)| *name == scenario)
+        .map_or(Controller::VirtioBlk, |(_, c)| *c)
+}
+
+fn add_disk(cmd: &mut Command, path: &Path, controller: Controller) {
     // A run resumed from a machine snapshot has a qcow2 layer of its own
     // over the snapshot's disk (snapshot.rs); the rest are raw images.
     let format = if path.extension().is_some_and(|e| e == "qcow2") { "qcow2" } else { "raw" };
     // A host error (the host's disk full under a sparse image) reaches the
     // guest as a failed request, which it logs, rather than pausing the VM
     // (QEMU's default for ENOSPC) until the scenario times out.
-    cmd.arg("-drive")
-        .arg(format!(
-            "if=none,id=d0,format={format},werror=report,rerror=report,file={}",
-            path.display()
-        ))
-        .args(["-device", "virtio-blk-pci,drive=d0"]);
+    cmd.arg("-drive").arg(format!(
+        "if=none,id=d0,format={format},werror=report,rerror=report,file={}",
+        path.display()
+    ));
+    match controller {
+        Controller::VirtioBlk => cmd.args(["-device", "virtio-blk-pci,drive=d0"]),
+        Controller::Ahci => {
+            cmd.args(["-device", "ahci,id=ahci", "-device", "ide-hd,drive=d0,bus=ahci.0"])
+        }
+        Controller::Nvme => cmd.args(["-device", "nvme,serial=gala0,drive=d0"]),
+    };
 }
 
 /// A scenario that gets a disk.
@@ -28321,6 +23458,55 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         setup: disk_test_setup,
         check: disk_test_check,
         earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_test_ahci",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_reset_ahci",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_test_nvme",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_reset_nvme",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "persist_nvme",
+        size: 32 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "disk: NVMe at ",
+            "persist_test: first boot",
+            "exited with status 0x00000000",
+        ]],
         earlier_fail: false,
     },
     DiskScenario {
@@ -28570,7 +23756,7 @@ fn disk_scenario(name: &str) -> Option<&'static DiskScenario> {
     DISK_SCENARIOS
         .iter()
         .find(|d| d.name == name)
-        .or_else(|| DISK_SCENARIOS.iter().find(|d| Some(d.name) == twin_base(name)))
+        .or_else(|| DISK_SCENARIOS.iter().find(|d| d.name == scenario_base(name)))
 }
 
 /// disk_test reads this at the start of sector 1.
@@ -29040,39 +24226,6 @@ fn new_disk(name: &str, iso: &Path) -> Result<Option<PathBuf>> {
     }
     Ok(Some(path))
 }
-
-/// The version of Office the host's cache holds: office_install's
-/// products (64-bit, English, Current channel) as the CDN serves them, in
-/// the layout of ODT's `setup.exe /download` (`Office\Data\...`), so that
-/// config_local.xml's SourcePath finds them. Pinned as PREBUILT is: a
-/// newer build is a deliberate change of these lines (the checksums from
-/// `cargo xtask office-source --pin`).
-const OFFICE_SOURCE_VERSION: &str = "16.0.20527.20196";
-/// The Current channel's content on the CDN (the client's own log names
-/// it: `pr/492350f6-.../Office/Data/v64.cab`).
-const OFFICE_SOURCE_URL: &str =
-    "http://officecdn.microsoft.com/pr/492350f6-3a01-4f97-b9c0-c7c6ddf67d60/Office/Data";
-/// The files under `Office\Data` (`{v}`: the version) and their SHA-256s:
-/// those the Click-to-Run client fetched for these products in
-/// office_install's runs (its log names each). Every name carries the
-/// version, which is what makes a checksum meaningful: the channel's
-/// unversioned `v64.cab` is a pointer the CDN composes per request, not
-/// content, and the cache writes its own (`write_version_pointer`).
-const OFFICE_SOURCE: &[(&str, &str)] = &[
-    ("v64_{v}.cab", "231c411348a65fde60f14081f35d9771ea42b60b62e7fd14bbc1f412be58bbd1"),
-    ("{v}/i640.cab", "72b07bef01bc57d9684b380abe01a65910d80411e5bd4cad901c73bcbd87148f"),
-    ("{v}/i641033.cab", "1ddca4b1ed0f68b646ff7f367acec502f4306124fadbbbc630b816da2a017802"),
-    ("{v}/s640.cab", "d2d0ed663372aa38ce24dfe3af0a1db6814f821eff6cb8bf069bca2560bf759c"),
-    ("{v}/s641033.cab", "84892149bac189603809e698014f9b7f0016c26614198116aea21b7ebfbea7f7"),
-    (
-        "{v}/stream.x64.en-us.dat",
-        "6f4c27dddfb1b35dc75fd5e18ba1c403d533aa8c4b18718331b2f2e13e18d59b",
-    ),
-    (
-        "{v}/stream.x64.x-none.dat",
-        "e9ec4b9e32b34f0e6debb4006ee99722ac6e765f1472ac27282c13572bd82f6a",
-    ),
-];
 
 /// Writes the cache's `Office\Data\v64.cab`, the descriptor the
 /// Click-to-Run client reads from a SourcePath to learn which version is
@@ -30610,6 +25763,63 @@ fn dumps_become_files() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The host's copy of the event stream holds every line the kernel says
+/// it wrote (its summary, `events: N written ...`). Two devices write the
+/// file -- the debug console until the virtio console starts, the virtio
+/// console after -- and a line the kernel handed to the second that the
+/// host never wrote (a run that ended before the device took it) would
+/// otherwise leave a stream that quietly lacks its end. Recordings'
+/// `rec` lines are not counted by the kernel, so the file may hold more.
+/// aarch64's kernel says which file the host named it (`events: file
+/// <path>`): another than the one read is said first, as the cause.
+fn stream_complete(serial: &str, events: &str, file: &Path) -> Result {
+    let named = serial.lines().find_map(|l| {
+        l.split_once("events: file ")?.1.strip_suffix(" (named by the semihosting host)")
+    });
+    if let Some(named) = named.filter(|n| Path::new(n) != file) {
+        return Err(format!(
+            "the kernel wrote the event stream to {named}, not {} (the file the host reads)",
+            file.display()
+        ));
+    }
+    let written = serial
+        .lines()
+        .rev()
+        .find_map(|l| l.split_once("events: ")?.1.split_once(" written")?.0.parse::<u64>().ok());
+    let Some(written) = written else { return Ok(()) };
+    let lines = events.lines().count() as u64;
+    if lines >= written {
+        Ok(())
+    } else {
+        Err(format!(
+            "the event stream's file has {lines} lines and the kernel wrote {written}: {} \
+             lost between the kernel and the host (ARCHITECTURE \"The event stream's transport\")",
+            written - lines
+        ))
+    }
+}
+
+#[test]
+fn stream_complete_counts_the_host_s_lines() {
+    let serial = "[info ] events: the stream goes through the virtio console at 00:1e.0\n\
+                  [info ] events: 3 written: 1 through the debug console, 2 through the virtio \
+                  console\n";
+    let file = Path::new("/t/x.events.jsonl");
+    assert!(stream_complete(serial, "{}\n{}\n{}\n", file).is_ok());
+    assert!(stream_complete(serial, "{}\n{}\n{}\n{\"ev\":\"rec\"}\n", file).is_ok());
+    let lost = stream_complete(serial, "{}\n", file).unwrap_err();
+    assert!(lost.contains("has 1 lines and the kernel wrote 3: 2 lost"), "{lost}");
+    // No stream asked for: no summary, nothing to count.
+    assert!(stream_complete("[info ] run: begin x.exe\n", "", file).is_ok());
+    // aarch64's kernel names the file it wrote: another one is the cause.
+    let arm = "[info ] events: file /t/y.events.jsonl (named by the semihosting host)\n\
+               [info ] events: 1 written\n";
+    let elsewhere = stream_complete(arm, "", file).unwrap_err();
+    assert!(elsewhere.starts_with("the kernel wrote the event stream to /t/y.events.jsonl"));
+    let here = "[info ] events: file /t/x.events.jsonl (named by the semihosting host)\n";
+    assert!(stream_complete(here, "", file).is_ok());
+}
+
 /// Judges one scenario from the exit status and its part of the log.
 /// Judges a run; on failure the serial log is kept in
 /// `target/failed/<scenario>.log` (rare failures need it), with its
@@ -30903,8 +26113,11 @@ fn profile_cli(args: &[String]) -> Result {
     };
     let symbols = flag("--symbols").map(PathBuf::from);
     // The kernel's own addresses: its ELF (the debug build boot tests
-    // use, or the release one).
-    let kernel = target_dir().join("x86_64-unknown-none").join(profile_dir).join("kernel");
+    // use, or the release one), of the architecture the scenario ran on.
+    let scenario = stream_scenario(what);
+    let target = if is_aarch64_scenario(&scenario) { KERNEL_TARGET_AARCH64 } else { KERNEL_TARGET };
+    let kernel = target_dir().join(target).join(profile_dir).join("kernel");
+    println!("profile: kernel addresses from {} (scenario {scenario})", kernel.display());
     let symbolize = |module: &str, offsets: &[u64]| match (module, &symbols) {
         ("kernel", _) => profile::llvm_symbolize_kernel(&kernel, offsets),
         (_, Some(dir)) => profile::llvm_symbolize(dir, module, offsets),
@@ -30912,6 +26125,15 @@ fn profile_cli(args: &[String]) -> Result {
     };
     print!("{}", profile::report(&text, &options, &symbolize));
     Ok(())
+}
+
+/// The scenario a stream is of: `what` itself when it is a scenario's
+/// name, else the name in its file's (`test-<name>.events.jsonl` in the
+/// target directory, `<name>.events.jsonl` in target/failed).
+fn stream_scenario(what: &str) -> String {
+    let file = Path::new(what).file_name().and_then(|f| f.to_str()).unwrap_or(what);
+    let name = file.strip_suffix(".events.jsonl").unwrap_or(file);
+    name.strip_prefix("test-").unwrap_or(name).to_string()
 }
 
 /// `cargo xtask otel`'s arguments: <what> [<events>] [--out <prefix>]
@@ -31452,6 +26674,12 @@ fn boot_vm<'a>(vm: &Vm<'a>, iso: &Path) -> (BootTime, Vec<(&'a Scenario, Result)
         }
     }
     let short = telemetry::cpus_online(&serial).filter(|&n| n < want_cpus);
+    // The firmware's own crash (serial, or its debug log on x64).
+    let firmware = telemetry::firmware_crash(&serial).or_else(|| {
+        telemetry::firmware_crash(
+            &fs::read_to_string(iso.with_extension("bios.log")).unwrap_or_default(),
+        )
+    });
     let code = status.and_then(|s| s.code());
     let facts = RunFacts { iso: Some(iso.to_path_buf()), secs: Some(time.total.as_secs_f64()) };
     let verdicts: Vec<(&Scenario, Result)> = match vm {
@@ -31473,6 +26701,12 @@ fn boot_vm<'a>(vm: &Vm<'a>, iso: &Path) -> (BootTime, Vec<(&'a Scenario, Result)
                     } else {
                         Err(format!("event stream lacks (or, for a '!' entry, has) {missing:?}"))
                     }
+                })
+                // A resumed run's file starts at the restore, its count
+                // at the boot.
+                .and_then(|()| match restore {
+                    None => stream_complete(&serial, &events, &iso.with_extension("events.jsonl")),
+                    Some(_) => Ok(()),
                 })
                 // A snapshot's disk moved into it; a resumed run's is a layer.
                 .and_then(|()| match disk.as_deref() {
@@ -31564,14 +26798,19 @@ fn boot_vm<'a>(vm: &Vm<'a>, iso: &Path) -> (BootTime, Vec<(&'a Scenario, Result)
             })
             .collect(),
     };
-    // A failure on a VM short of CPUs says so first.
+    // A failure on a VM short of CPUs, or whose firmware crashed before
+    // the kernel, says so first.
     let verdicts = verdicts
         .into_iter()
         .map(|(s, v)| {
             (
                 s,
                 v.map_err(|e| {
-                    short.map_or(e.clone(), |n| format!("{}: {e}", fewer_cpus(n, want_cpus)))
+                    let e =
+                        short.map_or(e.clone(), |n| format!("{}: {e}", fewer_cpus(n, want_cpus)));
+                    firmware
+                        .as_ref()
+                        .map_or(e.clone(), |f| format!("the firmware crashed ({f}): {e}"))
                 }),
             )
         })
@@ -32423,7 +27662,7 @@ fn iso(release: bool, args: &[String]) -> Result {
             "xtask: QEMU: qemu-system-aarch64 -machine virt,gic-version=3 -cpu max -m 1G -smp 2 \
              -bios <AAVMF/edk2-aarch64 code> -device virtio-gpu-pci -device virtio-keyboard-pci \
              -device virtio-mouse-pci -device virtio-scsi-pci -drive \
-             if=none,id=cd,media=cdrom,file={} -device scsi-cd,drive=cd",
+             if=none,id=cd,media=cdrom,file={} -device scsi-cd,drive=cd,bootindex=0",
             path.display()
         );
         return Ok(());
@@ -32654,7 +27893,7 @@ fn docker_test(args: &[String]) -> Result {
     run_cmd(build.arg(root().join("docker")))?;
     // The container's HOME is /root, so the pinned QEMU is looked for in
     // /root/.cache/gala-qemu (qemu_prefix()): mount a cache there and
-    // build QEMU_VERSION into it first when it is missing, or the image,
+    // build QEMU_BUILD into it first when it is missing, or the image,
     // which carries no QEMU, has none to run. It is the container's own
     // cache, not the host's: QEMU links against the glibc and libslirp
     // of whatever built it, so a build made on a host newer than the
@@ -32691,9 +27930,9 @@ fn docker_test(args: &[String]) -> Result {
         }
         cmd.args([DOCKER_IMAGE, "cargo", "xtask"]);
     };
-    if !qemu_cache.join(QEMU_VERSION).join("bin/qemu-system-x86_64").is_file() {
+    if !qemu_cache.join(QEMU_BUILD).join("bin/qemu-system-x86_64").is_file() {
         eprintln!(
-            "xtask: QEMU {QEMU_VERSION} not in {}: building it in the container",
+            "xtask: QEMU {QEMU_BUILD} not in {}: building it in the container",
             qemu_cache.display()
         );
         let mut build_qemu = Command::new("docker");
@@ -33384,6 +28623,22 @@ mod ps2_pace {
     }
 
     #[test]
+    fn usb_reports_are_what_qemu_sends() {
+        let mut b = 0;
+        assert_eq!(usb_reports("mouse_move 0 0", &mut b), Ok((0, 1)));
+        assert_eq!(usb_reports("mouse_move -120 -75", &mut b), Ok((0, 1)));
+        assert_eq!(usb_reports("mouse_move 116 255", &mut b), Ok((0, 3)));
+        assert_eq!(usb_reports("mouse_move 0 0 1", &mut b), Ok((0, 1 + USB_WHEEL_REPORTS)));
+        assert_eq!(usb_reports("mouse_button 1", &mut b), Ok((0, 1)));
+        assert_eq!(usb_reports("mouse_button 1", &mut b), Ok((0, 0)));
+        assert_eq!(usb_reports("mouse_button 0", &mut b), Ok((0, 1)));
+        assert_eq!(usb_reports("sendkey a", &mut b), Ok((2, 0)));
+        assert_eq!(usb_reports("sendkey shift-a", &mut b), Ok((4, 0)));
+        assert_eq!(usb_reports("sendkey meta_l-left", &mut b), Ok((8, 0)));
+        assert!(usb_reports("screendump x", &mut b).is_err());
+    }
+
+    #[test]
     fn commands_queue_what_qemu_queues() {
         let mut b = 0;
         assert_eq!(ps2_bytes("mouse_move 0 0", 4, &mut b), Ok((0, 4)));
@@ -33438,6 +28693,14 @@ mod health {
         )
     }
 
+    /// The same row with uncommitted changes in the tree it was built
+    /// from.
+    fn dirty(name: &str, ok: bool, secs: f64) -> String {
+        format!(
+            r#"{{"t":1,"commit":"abc","dirty":true,"load":2.5,"scenario":"{name}","ok":{ok},"secs":{secs},"shared":false,"reason":"check 125 got 0x4e"}}"#
+        )
+    }
+
     #[test]
     fn flaky_and_slower_scenarios_are_found() {
         let mut h = Vec::new();
@@ -33458,6 +28721,39 @@ mod health {
         assert!(found[2].starts_with("shared is flaky"));
         // Only this run's scenarios.
         assert!(history_findings(&h.join("\n"), &["steady"]).is_empty());
+    }
+
+    /// A run of a tree with uncommitted changes in it is not evidence
+    /// about the commit it is recorded against: its failures are the red
+    /// half of test-first work, not flakiness. They are still said out
+    /// loud, so a real break is not hidden by the rule.
+    #[test]
+    fn failures_of_a_dirty_tree_are_not_flakiness() {
+        let mut h = Vec::new();
+        for i in 0..10 {
+            h.push(line("worked_on", true, 5.0, false));
+            h.push(line("really_flaky", i != 3, 5.0, false));
+        }
+        // Two red iterations on an uncommitted tree, then the commit.
+        h.push(dirty("worked_on", false, 5.0));
+        h.push(dirty("worked_on", false, 5.0));
+        h.push(line("worked_on", true, 5.0, false));
+        h.push(dirty("really_flaky", false, 5.0));
+        let found = history_findings(&h.join("\n"), &["worked_on", "really_flaky"]);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found[0].starts_with(
+                "worked_on failed 2 of its last 13 runs, every one of them on a tree with \
+                 uncommitted changes: not flakiness"
+            ),
+            "{found:?}"
+        );
+        assert!(found[0].contains("check 125 got 0x4e"), "{found:?}");
+        // The dirty failure neither adds to the count nor to the window.
+        assert!(
+            found[1].starts_with("really_flaky is flaky: failed 1 of its last 10 runs"),
+            "{found:?}"
+        );
     }
 
     /// A watchdog report in the log fails the run, however complete its
@@ -33527,7 +28823,18 @@ mod health {
     /// (aarch64 under TCG), so it cannot have less run time than the
     /// scenario that needed more than the default.
     #[test]
-    fn an_arm64_twin_gets_its_x64_scenario_s_run_time() {
+    fn a_twin_drops_the_x64_only_lines() {
+        let twin = scenarios().iter().find(|s| s.name == "arm_import_cost").unwrap();
+        let base = scenarios().iter().find(|s| s.name == "import_cost").unwrap();
+        for line in TWIN_X64_ONLY {
+            assert!(base.expect.contains(line), "{line}");
+            assert!(!twin.expect.contains(line), "{line}");
+        }
+        assert_eq!(twin.expect.len(), base.expect.len() - 1);
+    }
+
+    #[test]
+    fn an_arm64_twin_gets_twice_its_x64_scenario_s_run_time() {
         let twins: Vec<&str> =
             ARM64_TWINS.iter().copied().filter(|t| SLOW_SCENARIOS.contains(t)).collect();
         assert!(twins.contains(&"taskmgr"), "{twins:?}");
@@ -33535,8 +28842,8 @@ mod health {
             let twin = format!("arm_{base}");
             assert_eq!(
                 scenario_timeout(&twin),
-                scenario_timeout(base),
-                "{twin} has less run time than {base}"
+                scenario_timeout(base) * 2,
+                "{twin} has not twice {base}'s run time"
             );
         }
     }
@@ -33615,6 +28922,39 @@ mod um_scenarios {
         assert!(run.log.contains("waiting") && run.log.contains("dumped"), "{}", run.log);
     }
 
+    /// The dump request reaches the run however the gate was launched: a
+    /// shell that starts a job in the background ignores SIGQUIT, and a
+    /// program cannot trap a signal that was ignored when it started, so
+    /// a run under `cargo xtask test &` would inherit that and answer no
+    /// dump request at all. The run here starts from that disposition
+    /// itself -- nothing of xtask's own is changed, so the runs beside
+    /// it are untouched.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_run_answers_the_dump_request_though_it_starts_from_an_ignored_sigquit() {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Command::new("sh");
+        let waiting = "while :; do sleep 0.05; done";
+        cmd.args(["-c", &format!("trap 'echo dumped; exit 3' QUIT; echo waiting; {waiting}")]);
+        // SAFETY: the closure runs in the child between fork and exec,
+        // where only async-signal-safe calls are allowed: signal(2) is
+        // one, and it allocates nothing and reads no state of xtask's.
+        // It is added before `run_with_deadline`'s own, which therefore
+        // runs after it (they run in the order they were added), so this
+        // is what a backgrounded shell leaves a run of its own.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGQUIT, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        let run = run_with_deadline(&mut cmd, Duration::from_millis(300), Duration::from_secs(5))
+            .expect("the run");
+        assert!(run.timed_out);
+        assert_eq!(run.code, Some(3), "{}", run.log);
+        assert!(run.log.contains("dumped"), "{}", run.log);
+    }
+
     /// A run that does not answer the dump request is killed when its
     /// grace is over (its status is then a signal's, not its own), and
     /// its output up to there is kept.
@@ -33659,6 +28999,17 @@ mod um_scenarios {
         }
         let schannel = scenarios().iter().find(|s| s.name == "schannel_test").unwrap();
         assert!(um_gap(schannel).is_some_and(|why| why.starts_with("kernel flag start=nginx.exe")));
+    }
+
+    /// The state dump's check that every CPU still ticks after the NMI
+    /// part needs the NMI part and timer interrupts, which gala-um has
+    /// neither of: statedump_test expects it of a QEMU boot only.
+    #[test]
+    fn the_tick_check_after_the_nmi_part_is_a_qemu_line() {
+        let s = scenarios().iter().find(|s| s.name == "statedump_test").unwrap();
+        let line = "statedump: every CPU took timer interrupts since the NMI part";
+        assert!(s.expect.contains(&line));
+        assert!(kernel_only(line));
     }
 }
 

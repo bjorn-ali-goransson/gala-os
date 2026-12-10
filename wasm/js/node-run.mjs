@@ -1,0 +1,124 @@
+// gala in WebAssembly under Node (ROADMAP WA; docs/GALA_WEB.md): what
+// `cargo xtask wasm-test` runs. Usage:
+//
+//   node wasm/js/node-run.mjs [--bundle=<file>] <module.wasm> [<command line>]
+//
+// --bundle=<file>: the files `run=` runs and loads (xtask's wasm::bundle;
+// kernel/src/web/bundle.rs). When `run=` ends, node-run exits with the
+// last program's exit status (its low byte; 1 for a status whose low byte
+// is 0).
+//
+// The kernel's log goes to standard error. Each line on standard input is
+// a command, answered by one line on standard output (the protocol is in
+// xtask/src/wasm.rs): pointer <x> <y> <buttons>, key <DOM code> <down|up>,
+// wheel <notches>, frame <file>, dump, end. Exits 2 when a kernel thread
+// trapped (after its line in the log), 0 when standard input ends.
+// Programs' console output goes to standard error with the log, written
+// by their Workers (worker.mjs); standard output carries the replies.
+// The two are separate pipes, so a reader can see a reply before lines
+// written ahead of it: `dump` and `end`, whose replies promise lines in
+// the log, first write `web: page: command <n> answered; ...` to it (n
+// counting the command lines from 1), after every line the kernel wrote
+// for them, and xtask reads the log up to it (xtask/src/wasm.rs).
+
+import { Worker } from 'node:worker_threads';
+import { readFileSync, writeFileSync, writeSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { Gala, CONTROL, hostArch, toPPM } from './gala.mjs';
+
+const argv = process.argv.slice(2);
+const bundleArg = argv.find((a) => a.startsWith('--bundle='));
+const [modulePath, cmdline = ''] = argv.filter((a) => !a.startsWith('--bundle='));
+if (!modulePath) {
+  process.stderr.write('usage: node node-run.mjs [--bundle=<file>] <module.wasm> [<command line>]\n');
+  process.exit(64);
+}
+const bundle = bundleArg ? new Uint8Array(readFileSync(bundleArg.slice('--bundle='.length))) : null;
+
+// How long a command may wait for the kernel (xtask waits a little longer).
+const WAIT_MS = 8000;
+
+const log = (text) => writeSync(2, text);
+const gala = new Gala({
+  bytes: readFileSync(modulePath),
+  cmdline,
+  bundle,
+  makeWorker: (onMessage) => {
+    const w = new Worker(new URL('./worker.mjs', import.meta.url));
+    w.on('message', onMessage);
+    w.on('error', (e) => log(`web: page: a Worker failed: ${e?.stack ?? e}\n`));
+    return w;
+  },
+  log,
+  out: (bytes) => writeSync(2, bytes),
+  onDone: (status) => {
+    const code = status === 0 ? 0 : (status & 0xff) || 1;
+    log(`web: page: run= ended with status 0x${status.toString(16).padStart(8, '0')}; ${((performance.now() - gala.started) / 1000).toFixed(2)} s since the start; exit status ${code}\n`);
+    process.exit(code);
+  },
+  onTrap: () => {
+    log('web: page: a kernel thread trapped; the run ends (exit status 2)\n');
+    process.exit(2);
+  },
+});
+log(`web: page: Node ${process.version}, memory ${gala.memory.buffer.byteLength >> 20} MiB at start, ${gala.cpus} CPUs${bundle ? `, a bundle of ${bundle.byteLength} bytes` : ''}\n`);
+gala.start(await hostArch());
+
+const reply = (line) => writeSync(1, `${line}\n`);
+// The reply to command `n`, after the log's line that the log is whole up
+// to the answer (the kernel's lines for it were written, synchronously,
+// before it answered).
+const replyLogged = (n, line) => {
+  log(`web: page: command ${n} answered; the log is whole up to here (${line})\n`);
+  reply(line);
+};
+
+async function command(n, line) {
+  const [name, ...args] = line.trim().split(/\s+/);
+  if (!name) return;
+  await gala.whenBlock();
+  if (!gala.block) return reply('error the web block is not valid (see the log)');
+  switch (name) {
+    case 'pointer': {
+      const [x, y, b] = args.map(Number);
+      const n = await gala.pointer(x, y, b);
+      return reply((await gala.taken(n, WAIT_MS)) ? 'taken' : 'error the input thread did not take it');
+    }
+    case 'key': {
+      const n = gala.key(args[0], args[1] !== 'up');
+      if (n === undefined) return reply(`error ${args[0]} is not a key the page knows`);
+      return reply((await gala.taken(await n, WAIT_MS)) ? 'taken' : 'error the input thread did not take it');
+    }
+    case 'wheel': {
+      const n = await gala.wheel(Number(args[0]));
+      return reply((await gala.taken(n, WAIT_MS)) ? 'taken' : 'error the input thread did not take it');
+    }
+    case 'frame': {
+      const f = gala.frame();
+      if (!f) return reply('error no frame yet');
+      writeFileSync(args[0], toPPM(f.w, f.h, f.pixels));
+      return reply(`frame ${f.w}x${f.h} flushes ${f.flushes}`);
+    }
+    case 'dump':
+      return replyLogged(n, (await gala.control(CONTROL.dump, WAIT_MS)) ? 'dumped' : 'error no answer to dump');
+    case 'end': {
+      const ok = await gala.control(CONTROL.end, WAIT_MS);
+      const s = gala.stats();
+      log(`web: page: ${s.workersMade} Workers made (${s.poolTaken} threads started on the pool's, ${s.poolIdle} idle, ${s.rejoined} back to it after their thread), ${s.workers} running; memory ${(s.memoryBytes / 1048576).toFixed(1)} MiB\n`);
+      return replyLogged(n, ok ? 'ended' : 'error no answer to end');
+    }
+    default:
+      return reply(`error ${name} is not a command`);
+  }
+}
+
+// One command at a time, in order; numbered from 1 as they come.
+let queue = Promise.resolve();
+let commands = 0;
+const input = createInterface({ input: process.stdin });
+input.on('line', (line) => {
+  const n = ++commands;
+  queue = queue.then(() => command(n, line)).catch((e) => reply(`error ${e?.message ?? e}`));
+});
+// With run=, the run ends at its end (onDone), not here.
+input.on('close', () => queue.then(() => /(^|\s)run=/.test(cmdline) || process.exit(0)));

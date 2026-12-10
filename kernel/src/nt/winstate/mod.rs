@@ -280,6 +280,14 @@ impl Rect {
         (x1 > x0 && y1 > y0).then_some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
     }
 
+    /// The part inside `other`, if any.
+    pub fn intersect(self, other: Rect) -> Option<Rect> {
+        let (x0, y0) = (self.x.max(other.x), self.y.max(other.y));
+        let (x1, y1) =
+            ((self.x + self.w).min(other.x + other.w), (self.y + self.h).min(other.y + other.h));
+        (x1 > x0 && y1 > y0).then_some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+    }
+
     pub fn offset(self, dx: i64, dy: i64) -> Rect {
         Rect { x: self.x + dx, y: self.y + dy, ..self }
     }
@@ -654,10 +662,24 @@ impl<X: Default> State<X> {
             #[cfg(not(test))]
             {
                 let (text, n) = ascii_title(&win.title);
+                let (prog, pn) = ascii_title(&win.program);
+                // The program and the place as well as the title: a
+                // screendump of this moment is read against them, and
+                // a splash screen has no title to be read against.
                 crate::info!(
-                    "desktop: shown window '{}'",
-                    core::str::from_utf8(&text[..n]).unwrap_or("?")
+                    "desktop: shown window '{}' by {} (pid {}) at {},{} {}x{}",
+                    core::str::from_utf8(&text[..n]).unwrap_or("?"),
+                    core::str::from_utf8(&prog[..pn]).unwrap_or("?"),
+                    win.owner,
+                    win.x,
+                    win.y,
+                    win.w,
+                    win.h
                 );
+                // What a hook armed for this event asks for, which for
+                // `shot` is a screendump of the desktop as it is now
+                // (nt::hooks). Nothing happens when none is armed.
+                crate::nt::hooks::window_shown(id, win.owner, &win.program, &win.title);
             }
             let popup = self.window(id).is_some_and(|w| w.popup);
             self.raise(id);
@@ -993,6 +1015,12 @@ impl<X: Default> State<X> {
 
     pub fn has_input(&self, owner: u64) -> bool {
         self.input.iter().any(|e| e.owner == owner)
+    }
+
+    /// Since when (monotonic ns) `owner`'s input has waited untaken (see
+    /// `waiting`), if any waits.
+    pub fn input_since(&self, owner: u64) -> Option<u64> {
+        self.waiting.iter().find(|(o, _)| *o == owner).map(|&(_, since)| since)
     }
 
     /// Queues a message for window `window`'s program (a move replaces the

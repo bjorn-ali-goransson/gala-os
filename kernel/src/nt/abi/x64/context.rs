@@ -11,8 +11,8 @@
 //! the extended components at their standard offsets less 512 (x87 and
 //! SSE live in CONTEXT.FltSave).
 
-use crate::nt::platform::xstate::{self, LEGACY, LEGACY_SIZE};
-use crate::nt::platform::{UserRegs, XState};
+use super::host::xstate::{self, LEGACY, LEGACY_SIZE};
+use super::host::{UserRegs, XState};
 
 pub const SIZE: usize = 0x4d0;
 /// sizeof(CONTEXT_EX).
@@ -29,15 +29,12 @@ const EFLAGS: usize = 0x44;
 const DR0: usize = 0x48;
 /// Rax..R15 (16 registers, in `Gpr` order).
 const GPR: usize = 0x78;
-const RSP_INDEX: usize = crate::nt::platform::Gpr::Rsp as usize;
+const RSP_INDEX: usize = super::host::Gpr::Rsp as usize;
 const RIP: usize = 0xf8;
 /// FltSave (XMM_SAVE_AREA32): ControlWord and MxCsr.
 const FLT_CONTROL_WORD: usize = 0x100;
 const FLT_MX_CSR: usize = 0x118;
-/// Bytes that hold the integer and control state.
-pub const INTEGER_PART: usize = RIP + 8;
 
-pub const CONTEXT_AMD64: u32 = 0x10_0000;
 pub const CONTEXT_CONTROL: u32 = 0x10_0001;
 pub const CONTEXT_INTEGER: u32 = 0x10_0002;
 pub const CONTEXT_SEGMENTS: u32 = 0x10_0004;
@@ -74,6 +71,28 @@ pub fn seg_cs(ctx: &[u8]) -> u16 {
     u16::from_le_bytes([ctx[SEG_CS], ctx[SEG_CS + 1]])
 }
 
+/// Bytes of a MACHINE_FRAME: rip, cs, rflags, rsp, ss.
+pub const MACHINE_FRAME_SIZE: usize = 40;
+
+/// The machine frame for the code `ctx` resumes: its rip, cs, rflags, rsp
+/// and ss, as a dispatcher's unwind data reads them above the CONTEXT it
+/// is entered with (UWOP_PUSH_MACHFRAME), so unwinding the dispatcher's
+/// frame continues into the code it interrupted.
+pub fn machine_frame(ctx: &[u8]) -> [u8; MACHINE_FRAME_SIZE] {
+    let mut m = [0u8; MACHINE_FRAME_SIZE];
+    let values = [
+        u64_at(ctx, RIP),
+        u64::from(seg_cs(ctx)),
+        u64::from(u32_at(ctx, EFLAGS)),
+        u64_at(ctx, GPR + 8 * RSP_INDEX),
+        u64::from(u16::from_le_bytes([ctx[SEG_SS], ctx[SEG_SS + 1]])),
+    ];
+    for (chunk, v) in m.chunks_exact_mut(8).zip(values) {
+        chunk.copy_from_slice(&v.to_le_bytes());
+    }
+    m
+}
+
 /// A CONTEXT's ContextFlags.
 pub fn flags(ctx: &[u8]) -> u32 {
     u32_at(ctx, CONTEXT_FLAGS)
@@ -90,7 +109,7 @@ pub fn has(flags: u32, part: u32) -> bool {
 
 /// The extended components programs see (beyond x87 and SSE).
 pub fn extended_features() -> u64 {
-    crate::nt::platform::xstate_enabled() & !LEGACY
+    super::host::xstate_enabled() & !LEGACY
 }
 
 /// The length of the XSTATE area for the enabled features (header and
@@ -178,7 +197,7 @@ pub fn float_state(ctx: &[u8]) -> Option<[u8; LEGACY_SIZE]> {
 }
 
 /// The integer and control registers of a CONTEXT (at least
-/// `INTEGER_PART` bytes).
+/// the bytes up to and with Rip).
 pub fn from_bytes(ctx: &[u8]) -> UserRegs {
     let mut regs = UserRegs::default();
     apply(&mut regs, ctx, CONTEXT_CONTROL | CONTEXT_INTEGER);

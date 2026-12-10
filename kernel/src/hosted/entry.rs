@@ -86,6 +86,14 @@ std::thread_local! {
     /// Simulation: (scheduling points as of the capture that gave up,
     /// captures that gave up since then).
     static GAVE_UP: Cell<(u64, u32)> = const { Cell::new((0, 0)) };
+    /// `--interp`: the thread's address space, which the interpreter reads
+    /// its program's memory through.
+    static SPACE: RefCell<Option<super::memory::SharedUserSpace>> = const { RefCell::new(None) };
+    /// `--interp`: `Threads::interrupt` asked this thread to pass through
+    /// the user-return hook (set by the SIGURG handler, taken by the
+    /// interpreter between budgets).
+    static INTERRUPTED: core::sync::atomic::AtomicBool =
+        const { core::sync::atomic::AtomicBool::new(false) };
 }
 
 /// The registers a spin capture compares.
@@ -236,6 +244,11 @@ pub fn set_gs_base(base: u64) {
     GS_BASE.with(|g| g.set(base));
 }
 
+/// `--interp`: the address space the thread's interpreter reads through.
+pub fn set_space(space: super::memory::SharedUserSpace) {
+    SPACE.with(|s| *s.borrow_mut() = Some(space));
+}
+
 type Gregs = [libc::greg_t; 23];
 
 fn g(gregs: &Gregs, r: i32) -> u64 {
@@ -262,12 +275,83 @@ fn set_regs(gregs: &mut Gregs, r: &UserRegs) {
     set(gregs, REG_EFL, flags);
 }
 
-fn return_to_user(gregs: &mut Gregs, mut regs: UserRegs) {
+/// The user-return hook (APCs, suspension) on the registers a thread
+/// resumes program code with.
+fn user_return(regs: &mut UserRegs) {
     if let Some(hook) = RETURN_HOOK.get() {
         // gala-um runs no 32-bit code.
-        hook(&mut regs, false);
+        hook(regs, false);
     }
+}
+
+fn return_to_user(gregs: &mut Gregs, mut regs: UserRegs) {
+    user_return(&mut regs);
     set_regs(gregs, &regs);
+}
+
+/// A system call from program code (`regs` with rip after SYSCALL): the
+/// personality's dispatcher, then the registers it returns with (the
+/// kernel's SYSRET: rcx = rip, r11 = rflags; or NtContinue's), before the
+/// user-return hook.
+fn dispatch_syscall(regs: &UserRegs, number: u64) -> UserRegs {
+    let mut frame = SyscallFrame::from_regs(regs, number);
+    // Simulation: scheduling points before and after the service, the
+    // system call's number and result in the trace.
+    if super::sim::on() {
+        super::sim::point(&[0, frame.number()]);
+    }
+    let personality = PERSONALITY.with(Cell::get);
+    if let Err(NoDispatcher(p)) = SYSCALL_HANDLER.dispatch(personality, &mut frame) {
+        crate::warn!(
+            "syscall: no dispatcher for personality {p}: system call {:#x} from rip {:#x} \
+             (thread {}) fails with {NO_DISPATCHER_RESULT:#x}",
+            frame.number(),
+            frame.ip(),
+            super::threads::current()
+        );
+        frame.set_result(NO_DISPATCHER_RESULT);
+    }
+    if super::sim::on() {
+        super::sim::point(&[1, frame.result()]);
+    }
+    PENDING.with(Cell::take).unwrap_or_else(|| frame.return_regs())
+}
+
+/// A processor exception in program code: the NT layer's handler, then
+/// the registers the thread resumes with, before the user-return hook.
+fn deliver_exception(regs: &UserRegs, vector: u64, error: u64, cr2: Option<u64>) -> UserRegs {
+    // 64-bit user code's selectors.
+    let mut tf = TrapFrame::from_user(regs, vector, error, 0x33, 0x2b);
+    if let Some(handler) = EXCEPTION_HANDLER.get() {
+        handler(&mut tf, cr2);
+    }
+    tf.user_regs()
+}
+
+/// `um --interp`: the interpreter's way out to the NT layer
+/// (`arch::x64_interp::Host`), the same services the signal handlers
+/// reach for code the processor runs.
+struct Interpreted;
+
+impl crate::arch::x64_interp::Host for Interpreted {
+    fn syscall(regs: &UserRegs, number: u64) -> UserRegs {
+        let mut regs = dispatch_syscall(regs, number);
+        user_return(&mut regs);
+        regs
+    }
+    fn exception(regs: &UserRegs, vector: u64, error: u64, cr2: Option<u64>) -> UserRegs {
+        let mut regs = deliver_exception(regs, vector, error, cr2);
+        user_return(&mut regs);
+        regs
+    }
+    fn interrupted(regs: &UserRegs) -> UserRegs {
+        let mut regs = *regs;
+        user_return(&mut regs);
+        regs
+    }
+    fn take_interrupt() -> bool {
+        INTERRUPTED.with(|i| i.swap(false, Ordering::Relaxed))
+    }
 }
 
 fn with_context(context: *mut libc::c_void, f: impl FnOnce(&mut libc::ucontext_t)) {
@@ -288,28 +372,7 @@ extern "C" fn on_sigsys(_sig: i32, _info: *mut libc::siginfo_t, context: *mut li
         if super::sim::on() {
             end_capture(gr);
         }
-        let mut frame = SyscallFrame::from_regs(&interrupted_regs(gr), g(gr, REG_RAX));
-        // Simulation: scheduling points before and after the service,
-        // the system call's number and result in the trace.
-        if super::sim::on() {
-            super::sim::point(&[0, frame.number()]);
-        }
-        let personality = PERSONALITY.with(Cell::get);
-        if let Err(NoDispatcher(p)) = SYSCALL_HANDLER.dispatch(personality, &mut frame) {
-            crate::warn!(
-                "syscall: no dispatcher for personality {p}: system call {:#x} from rip {:#x} \
-                 (thread {}) fails with {NO_DISPATCHER_RESULT:#x}",
-                frame.number(),
-                frame.ip(),
-                super::threads::current()
-            );
-            frame.set_result(NO_DISPATCHER_RESULT);
-        }
-        if super::sim::on() {
-            super::sim::point(&[1, frame.result()]);
-        }
-        // As the kernel's SYSRET: rcx = rip, r11 = rflags.
-        let regs = PENDING.with(Cell::take).unwrap_or_else(|| frame.return_regs());
+        let regs = dispatch_syscall(&interrupted_regs(gr), g(gr, REG_RAX));
         return_to_user(gr, regs);
     });
 }
@@ -399,14 +462,9 @@ extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, context: *mut libc:
             std::process::abort();
         }
         let vector = g(gr, REG_TRAPNO);
-        // 64-bit user code's selectors.
-        let mut tf =
-            TrapFrame::from_user(&interrupted_regs(gr), vector, g(gr, REG_ERR), 0x33, 0x2b);
         let cr2 = (vector == 14).then_some(addr);
-        if let Some(handler) = EXCEPTION_HANDLER.get() {
-            handler(&mut tf, cr2);
-        }
-        return_to_user(gr, tf.user_regs());
+        let regs = deliver_exception(&interrupted_regs(gr), vector, g(gr, REG_ERR), cr2);
+        return_to_user(gr, regs);
     });
 }
 
@@ -414,6 +472,11 @@ extern "C" fn on_interrupt(_sig: i32, _info: *mut libc::siginfo_t, context: *mut
     use libc::*;
     // SAFETY: the kernel passes the interrupted thread's ucontext.
     let rip = unsafe { (*context.cast::<ucontext_t>()).uc_mcontext.gregs[REG_RIP as usize] } as u64;
+    // `--interp`: the interpreter (host code) takes it between budgets.
+    if super::interp() {
+        INTERRUPTED.with(|i| i.store(true, Ordering::Relaxed));
+        return;
+    }
     if rip >= HOST_START {
         // Host code (a system call in progress, a wait): the hook runs when
         // it returns to the program anyway.
@@ -562,12 +625,17 @@ pub fn init_thread(personality: Personality) {
     }
     let stack = alloc::vec![0u8; ALT_STACK].leak();
     let ss = libc::stack_t { ss_sp: stack.as_mut_ptr().cast(), ss_flags: 0, ss_size: ALT_STACK };
-    // SAFETY: a leaked buffer that lives as long as the process; a plain
-    // prctl naming a static selector byte.
+    // SAFETY: a leaked buffer that lives as long as the process.
+    if unsafe { libc::sigaltstack(&ss, core::ptr::null_mut()) } != 0 {
+        panic!("sigaltstack: {}", std::io::Error::last_os_error());
+    }
+    // `--interp`: no program code runs on the processor, so no SYSCALL
+    // to catch.
+    if super::interp() {
+        return;
+    }
+    // SAFETY: a plain prctl naming a static selector byte.
     unsafe {
-        if libc::sigaltstack(&ss, core::ptr::null_mut()) != 0 {
-            panic!("sigaltstack: {}", std::io::Error::last_os_error());
-        }
         if libc::prctl(
             PR_SET_SYSCALL_USER_DISPATCH,
             PR_SYS_DISPATCH_ON,
@@ -586,8 +654,16 @@ pub fn init_thread(personality: Personality) {
 /// itself SIG_ENTER, whose handler replaces the interrupted registers with
 /// `regs`; the return from the handler (rt_sigreturn) loads them all.
 pub fn enter_user(regs: &UserRegs) -> ! {
-    ENTER.with(|e| e.set(Some(*regs)));
     let gs = GS_BASE.with(Cell::get);
+    if super::interp() {
+        let space = SPACE.with(|s| s.borrow().clone());
+        let Some(space) = space else {
+            crate::error!("x64emu: thread {} has no address space", super::threads::current());
+            super::threads::exit();
+        };
+        crate::arch::x64_interp::run::<_, Interpreted>(&*space, regs, gs);
+    }
+    ENTER.with(|e| e.set(Some(*regs)));
     // SAFETY: GS is unused by Rust and glibc on x86_64 (thread-local storage
     // uses FS), so the program owns it. raise() delivers SIG_ENTER to this
     // thread before it returns.
@@ -632,6 +708,9 @@ fn frame_xstate_size(fp: *const u8) -> usize {
 /// The components programs can use under gala-um: the host's XCR0 (Linux
 /// enables XSAVE) as gala would enable it (`xstate::usable`).
 pub fn xstate_enabled() -> u64 {
+    if super::interp() {
+        return crate::arch::x64_interp::xstate_enabled();
+    }
     static ENABLED: OnceLock<u64> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         if crate::arch::cpu::cpuid(1, 0).ecx & (1 << 27) == 0 {
@@ -651,6 +730,9 @@ pub fn xstate_enabled() -> u64 {
 /// The program's x87/SSE/AVX state: the interrupted context's area in
 /// the signal frame (the handler itself runs with a fresh one).
 pub fn xsave() -> XState {
+    if super::interp() {
+        return crate::arch::x64_interp::xsave();
+    }
     let mut state = XState::initial();
     let enabled = xstate_enabled();
     if let Some(fp) = fpstate() {
@@ -683,6 +765,9 @@ pub fn xsave() -> XState {
 /// software-reserved part, the header's other components) stay. Before
 /// a thread's first entry (no frame yet), what `enter_user` enters with.
 pub fn xrstor(state: &XState) {
+    if super::interp() {
+        return crate::arch::x64_interp::xrstor(state);
+    }
     let Some(fp) = fpstate() else {
         ENTER_FX.with(|f| *f.borrow_mut() = Some(state.clone()));
         return;
@@ -713,6 +798,9 @@ pub fn xrstor(state: &XState) {
 }
 
 pub fn set_mxcsr(value: u32) {
+    if super::interp() {
+        return crate::arch::x64_interp::set_mxcsr(value);
+    }
     match fpstate() {
         // SAFETY: MXCSR is at offset 24 of the FXSAVE area.
         Some(fp) => unsafe { fp.add(24).cast::<u32>().write_unaligned(value) },
