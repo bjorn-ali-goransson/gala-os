@@ -34,7 +34,11 @@
  *    other, a NULL agent being an empty agent and not an error;
  *    InternetConnectA, HttpOpenRequestA, HttpAddRequestHeadersA and
  *    HttpQueryInfoA, whose text answers are ANSI: the length without the
- *    NUL, or ERROR_INSUFFICIENT_BUFFER with the bytes needed with it.
+ *    NUL, or ERROR_INSUFFICIENT_BUFFER with the bytes needed with it;
+ *    HttpSendRequestA, which Mso30win32client delay-loads and whose
+ *    headers reach the request through the ANSI code page, a length of
+ *    -1 meaning the text ends at its NUL, a handle that is no handle
+ *    ERROR_INVALID_HANDLE.
  *    The access type is validated as Windows validates it:
  *    INTERNET_OPEN_TYPE_PROXY wants a proxy name and is
  *    ERROR_INVALID_PARAMETER without one, as is a number that is no
@@ -353,7 +357,7 @@ int main(void) {
     r = HttpOpenRequestA(c, "GET", "/nope", NULL, NULL, NULL, INTERNET_FLAG_RELOAD, 0);
     CHECK(r != NULL);
     CHECK(HttpAddRequestHeadersA(r, "X-Gala-Test: wininet-a\r\n", (DWORD)-1, HTTP_ADDREQ_FLAG_ADD));
-    CHECK(HttpSendRequestW(r, NULL, 0, NULL, 0));
+    CHECK(HttpSendRequestA(r, NULL, 0, NULL, 0));
     char texta[64];
     DWORD len = sizeof texta;
     CHECK(HttpQueryInfoA(r, HTTP_QUERY_STATUS_CODE, texta, &len, NULL));
@@ -376,6 +380,23 @@ int main(void) {
     len = sizeof texta;
     CHECK(HttpQueryInfoA(r, HTTP_QUERY_CUSTOM | HTTP_QUERY_FLAG_REQUEST_HEADERS, texta, &len, NULL));
     CHECK(strcmp(texta, "wininet-a") == 0 && len == 9);
+    CHECK(InternetCloseHandle(r));
+    /* The headers HttpSendRequestA is given itself reach the request,
+     * through the ANSI code page like any other A string: the length
+     * of -1 means the text ends at its NUL. A handle that is no
+     * handle is ERROR_INVALID_HANDLE, before any of that. */
+    CHECK(!HttpSendRequestA((HINTERNET)0x1234, NULL, 0, NULL, 0));
+    CHECK(GetLastError() == ERROR_INVALID_HANDLE);
+    r = HttpOpenRequestA(c, "GET", "/", NULL, NULL, NULL, INTERNET_FLAG_RELOAD, 0);
+    CHECK(r != NULL);
+    CHECK(HttpSendRequestA(r, "X-Gala-Test: sent-with-the-send\r\n", (DWORD)-1, NULL, 0));
+    len = sizeof texta;
+    CHECK(HttpQueryInfoA(r, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &number, &len, NULL));
+    CHECK(number == 200 && len == sizeof number);
+    strcpy(texta, "X-Gala-Test");
+    len = sizeof texta;
+    CHECK(HttpQueryInfoA(r, HTTP_QUERY_CUSTOM | HTTP_QUERY_FLAG_REQUEST_HEADERS, texta, &len, NULL));
+    CHECK(strcmp(texta, "sent-with-the-send") == 0 && len == 18);
     CHECK(InternetCloseHandle(r));
 
     /* 10. */
