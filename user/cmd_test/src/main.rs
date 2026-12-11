@@ -578,7 +578,8 @@ fn prompt_tests(c: &Checks, me: &[u16], tmp: &[u16]) -> Result<(), u32> {
     let code = run_prompt("cmd.exe", &script, dir, tmp, &mut out);
     let o = out.get();
     c.context(o);
-    c.eq(code.into(), 0)?;
+    // `exit` without a number: %ERRORLEVEL%, which File Not Found set to 1.
+    c.eq(code.into(), 1)?;
     c.ok(has(o, &B::new().s(">dir\r\n Volume in drive ")), o.len() as u64)?;
     c.ok(has(o, &B::new().s("\r\n Volume Serial Number is ")), 0)?;
     c.ok(has(o, &B::new().s("\r\n\r\n Directory of ").w(dir).s("\r\n\r\n")), 0)?;

@@ -9310,7 +9310,8 @@ of their own, clients of it) is the yardstick.
     written: the spaces before it end the program's command line and
     `echo x > f` writes "x " (as Windows' cmd does). Handles cmd opens
     for a command are closed after it.
-  - **Internal commands**: `echo` (`echo.`, on/off), `exit [/b] [n]`,
+  - **Internal commands**: `echo` (`echo.`, on/off), `exit [/b] [n]`
+    (without `n`, %ERRORLEVEL%),
     `rem`, `cd`/`chdir` (`/d`, `cd..`; each drive's own directory in the
     `=X:` variables), `X:`, `set` (sorted list, prefix, `N=v`, `"N=v"`,
     delete), `prompt`, `dir` (the default format: volume lines, `

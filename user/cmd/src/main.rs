@@ -1420,10 +1420,9 @@ impl Shell {
     /// `exit [/b] [n]`: the code cmd ends with.
     fn exit_code(&self, rest: &[u16]) -> u32 {
         let mut code: Option<u32> = None;
-        let mut batch = false;
         for token in rest.split(|&ch| is_space(ch)).filter(|t| !t.is_empty()) {
+            // `/b` outside a batch file ends cmd as `exit` does.
             if same_ascii(token, "/b") {
-                batch = true;
                 continue;
             }
             let mut v: u32 = 0;
@@ -1436,9 +1435,9 @@ impl Shell {
             code = Some(v);
             break;
         }
-        // `exit /b` outside a batch file ends cmd too, keeping
-        // %ERRORLEVEL%.
-        code.unwrap_or(if batch { self.errorlevel } else { 0 })
+        // Without a number, cmd ends with %ERRORLEVEL% (Windows' cmd: `dir
+        // nosuchfile` then `exit` exits with 1).
+        code.unwrap_or(self.errorlevel)
     }
 
     /// `cd [/d] [path]`: prints the current directory (or a drive's), or
