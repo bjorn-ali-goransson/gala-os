@@ -182,6 +182,25 @@ impl Checks {
         Err(self.0.get())
     }
 
+    /// `ok`, and on a failure the text the check looked at (CR and LF
+    /// shown escaped): what cmd printed is the answer to why.
+    #[track_caller]
+    fn ok_text(&self, cond: bool, got: u64, text: &[u8]) -> Result<(), u32> {
+        let r = self.ok(cond, got);
+        if r.is_err() {
+            out(b"cmd_test: the text: \"");
+            for &b in text.iter().take(400) {
+                match b {
+                    b'\r' => out(b"\\r"),
+                    b'\n' => out(b"\\n"),
+                    _ => out(&[b]),
+                }
+            }
+            out(b"\"\r\n");
+        }
+        r
+    }
+
     #[track_caller]
     fn eq(&self, got: u64, want: u64) -> Result<(), u32> {
         self.ok(got == want, got)
@@ -530,7 +549,11 @@ fn prompt_tests(c: &Checks, me: &[u16], tmp: &[u16]) -> Result<(), u32> {
     c.ok(has(o, &B::new().s("\r\nor-ran\r\n")), 0)?;
     let ver = B::new().w(dir).s(">ver\r\n\r\n");
     let at = find(o, ver.get()).unwrap_or(0);
-    c.ok(at > 0 && o[at + ver.n..].starts_with(version_line().get()), at as u64)?;
+    c.ok_text(
+        at > 0 && o[at + ver.n..].starts_with(version_line().get()),
+        at as u64,
+        &o[at.saturating_sub(100)..],
+    )?;
     c.ok(has(o, &d().s(">exit 3")), 0)?;
 
     // echo off: no prompt, no echo; the end of the input ends cmd.
