@@ -681,6 +681,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("crash_unhandled_both", "ntdll.dll", "Windows/System32"),
     ("crash_delay", "ntdll.dll", "Windows/System32"),
     ("crash_raise", "ntdll.dll", "Windows/System32"),
+    ("crash_chatty", "ntdll.dll", "Windows/System32"),
     ("crash_vectored", "ntdll.dll", "Windows/System32"),
     ("crash_apc", "ntdll.dll", "Windows/System32"),
     ("safepoint_test", "ntdll.dll", "Windows/System32"),
@@ -15522,11 +15523,41 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "(crash.exe+0x",
             ", 0xfeedface",
             // The line it printed, the handle that is not one, and the
-            // dispatcher's own calls after the raise.
+            // call the exception is reported by: the note is taken inside
+            // it, so it is the one entry with no status yet.
             "last calls, oldest first: ",
             "NtWriteFile=0x00000000",
-            "NtClose=0xc0000008, GalaUnhandledException=0x00000000",
+            "NtClose=0xc0000008, GalaUnhandledException (no return yet)",
             "process crash.exe (pid 4) exited with status 0xe0000042",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // A fault past a handler that makes more calls than the crash
+        // report's account of the last calls has room for. The account is
+        // taken when the exception is taken and not read when the report
+        // is written, because what runs in between is the program's own
+        // handler and how much it does is not gala's to bound: Office's
+        // walks the stack and writes a crash record of its own, which
+        // left the report naming a registry value absent and then written
+        // -- the crash's own record, read as its cause (ROADMAP OF).
+        name: "crash_chatty",
+        cmdline: "qemu_exit run=crash.exe args=chatty",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "crash: writing to address 0 past a handler that makes many calls",
+            "crash: the handler is busy",
+            "crash report: crash.exe (pid 4) ended by an unhandled exception 0xc0000005 \
+             (access violation) in thread",
+            // The account stops at the exception, so the close of a value
+            // that is not a handle and the write of the line above it are
+            // in it -- and the handler's forty calls are not.
+            "last calls, oldest first: ",
+            "NtClose=0xc0000008, NtWriteFile=0x00000000",
+            // And the handler's own calls are counted, so that an account
+            // which stops at the exception reads as deliberate.
+            "calls after it, which are the program's own handling of the exception",
+            "process crash.exe (pid 4) exited with status 0xc0000005",
             BOOT_OK_MARKER,
         ],
     },
@@ -15576,13 +15607,15 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "crash report: crash.exe (pid 4) ended by an unhandled exception 0xe0000043 \
              (exception) in thread",
             "crash report:   no handler took it: ",
-            // The victim's own calls say nothing at all: the dispatch
-            // of the exception the APC raised in it -- 21 lookups for
-            // unwind data -- crowds the alertable wait it was in out of
-            // the 24-call ring, which is the second reason a report of
-            // the victim alone cannot explain this death.
+            // The victim's own calls barely reach past the dispatch of
+            // the exception the APC raised in it: 21 lookups for unwind
+            // data, with the alertable wait it was in (STATUS_ALERTED)
+            // the last thing that fits now that the account stops at the
+            // exception. They still do not say who raised it, which is
+            // why a report of the victim alone cannot explain this death.
             "last calls, oldest first: ",
-            "GalaUnhandledException=0x00000000",
+            "NtWaitForSingleObject=0x000000c0, NtWriteFile=0x00000000",
+            "GalaUnhandledException (no return yet)",
             // Which APC it was, who queued it, and what that thread did:
             // the write of its line, the handle that is not one and the
             // queueing itself.
