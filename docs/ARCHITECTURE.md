@@ -8586,7 +8586,20 @@ and every byte it writes is measured against Windows' writer.
   no input has node type None, is not at end of file and its ReadState
   is **Closed**, measured, where the documentation says Initial. Its
   references are its own (no IMalloc, no apartment); the last Release
-  frees it.
+  frees it. **GetNodeType answers from the read state, not from the
+  node type**: None is the node type in four of the five states, so
+  what tells a program whether the reader has anything is the HRESULT
+  beside it -- S_FALSE while Closed and at EndOfFile, the failed read's
+  own code to every later ask while in Error, and S_OK while Initial or
+  Interactive. So a reader that has its input and has not read yet
+  answers S_OK with None, the same as one standing on a node, and a
+  reader that gave its input up with `SetInput(NULL)` is Initial again
+  and answers S_OK though it has nothing to read. All five states are
+  measured (`xmllite_test`'s `states`), and Word's package reader asks
+  in the Initial one: node type, prefix, namespace, MoveToElement and
+  IsEmptyElement, every one of them before its first Read. S_FALSE
+  there tells a program its input was not taken, which is the one
+  answer a package reader cannot go on from.
 - **The properties** (`XmlReaderProperty`, all eight measured, and the
   reason the whole enumeration is here rather than the one property
   that stopped Word: Word sets MultiLanguage on a reader before it

@@ -1133,9 +1133,23 @@ extern "system" fn get_node_type(this: Obj, ty: *mut u32) -> HResult {
     let r = obj(this);
     let t = if r.attr.is_some() { NODE_ATTRIBUTE } else { r.node.ty };
     put(ty, t);
-    // None is not a node, which the reader says with S_FALSE (measured
-    // on one that has not read anything).
-    if t == NODE_NONE { S_FALSE } else { S_OK }
+    // None is not a node, but which answer that is depends on the read
+    // state and not on the node type. A reader that never had an input
+    // and one that has read to the end answer S_FALSE; a read that
+    // failed answers its own code to every later ask; and a reader that
+    // has its input and has not read yet answers S_OK with None, the
+    // same as one standing on a node. That last state is the one Word's
+    // package reader asks in -- it asks for the node type, the prefix,
+    // the namespace, to move to the element and whether the element is
+    // empty, all before its first Read -- and S_FALSE there tells a
+    // program its input was not taken, which is the one answer a
+    // package reader cannot go on from. All five measured
+    // (`user/xmllite_test`, `states`).
+    match r.state {
+        STATE_CLOSED | STATE_END_OF_FILE => S_FALSE,
+        STATE_ERROR => r.failed,
+        _ => S_OK,
+    }
 }
 
 extern "system" fn move_to_first_attribute(this: Obj) -> HResult {
