@@ -12349,31 +12349,115 @@ CLI-first.
 #### The `gala` command
 
 `user/gala`, a console program on kernel32 and ntdll, in every image as
-`C:\gala\gala.exe`:
+`C:\gala\gala.exe`. `gala help` lists its commands by category and
+`gala help <command>` describes one; the window actions above, the
+process list and `kill`, `stats`, `attach` (the console switch,
+"Presenters (B3a)"), the package commands ("Installing software"),
+`gaps` (ROADMAP GR), `linux-install` and `setup` ("Installing gala onto
+a disk").
 
-| Command | Does |
-|---|---|
-| `gala start <program> [arguments]` | Start |
-| `gala windows`, `gala programs` | the lists |
-| `gala activate\|minimize\|maximize\|restore\|close <window>` | window actions |
-| `gala snap left\|right\|up\|down <window>`, `gala move <window> x y w h` | Snap, Move |
-| `gala wallpaper <name>` | Wallpaper |
-| `gala tray`, `gala tray click <hwnd> <id> [right]` | Tray, TrayClick |
-| `gala ps` | processes (SystemProcessInformation) |
-| `gala kill <pid\|name>` | OpenProcess/TerminateProcess; a name ends every process of that image but gala itself |
-| `gala install`, `search`, `list`, `upgrade`, `uninstall` | packages ("Installing software") |
-| `gala attach <session>` | the console switch (GalaSession, SeTcbPrivilege; "Presenters (B3a)"; tested by `presenter_test`) |
-| `gala help` | |
-
-A window is an HWND or a title (whole, or a part only one title has).
-Exit codes: 0 done, 1 usage, 2 not found, 3 not supported here (no
-graphical shell), 4 failed (status printed; "access denied" for UIPI).
+- **One description per command** (`user/gala/src/commands.rs`,
+  `COMMANDS`): its words (`gaps show` is two), aliases (winget's `add`,
+  `find`, `ls`, `update`, `remove`, `rm`), summary, category (desktop,
+  processes, programs, sessions, machine, diagnostics), effect (reads,
+  changes, destroys: ends, closes, removes or erases), whether it
+  reaches outside the machine, and its arguments (a word, a number, a
+  window, a choice, `--flag`, `--option value`; required or not; one may
+  take several words, a window title given unquoted; a program's
+  arguments pass through, `--` words included). From it come the
+  command line's parser (`commands::parse`), `gala help`, and the MCP
+  server's tools (below). The program's dispatch is an exhaustive match
+  on the command's `Id`, so a command in the table with no code does not
+  compile.
+- **The parser** checks the words before any command runs: a missing or
+  extra word, a word that is not a number or not one of a choice, an
+  unknown or repeated option, an option missing its value; each is
+  exit code 1 with the command's hint, what is wrong and its usage
+  (`gala: snap where? (side is one of left, right, up, down; gala snap
+  left|right|up|down <window>)`). The package commands, `gaps` and
+  `setup` keep their own parsers (winget's options and short forms);
+  the table describes their arguments for help and the tools. More
+  than 15 words or 1024 characters is refused, never cut.
+- **The library and the program**: the table, parser, help and the MCP
+  protocol are `gala`'s library (`no_std` with `alloc`, tested on the
+  host: `cargo test -p gala`); `src/main.rs` and its modules do the
+  commands.
+- A window is an HWND or a title (whole, or a part only one title has).
+  Exit codes (`commands::EXIT_CODES`): 0 done, 1 usage, 2 not found, 3
+  not supported here (no graphical shell; an installer type or source
+  not supported yet), 4 failed (status printed; "access denied" for
+  UIPI), 5 a download whose SHA-256 is not the manifest's, 6 needs
+  administrator rights. A panic says where on standard error before the
+  process ends (0xdead).
 
 Tests: `gala_cli_test` (scenario `gala_cli`, UEFI with a screen check
-after `gala snap left`; its server mode in `server_profile`) starts a window through `gala`, drives it through
-every action and checks what the program saw and what `gala windows`
-and the registry (FindWindowW, GetWindowRect, IsZoomed, IsIconic from
-another process) say; host tests in `desktop/tests.rs` and `action.rs`.
+after `gala snap left`; its server mode in `server_profile`) starts a
+window through `gala`, drives it through every action and checks what
+the program saw and what `gala windows` and the registry (FindWindowW,
+GetWindowRect, IsZoomed, IsIconic from another process) say; host tests
+in `desktop/tests.rs`, `action.rs` and `user/gala` (the table's shape,
+usage lines, the parser's answers, help).
+
+#### `gala mcp`: the commands as an MCP server's tools
+
+`gala mcp` is a Model Context Protocol server (modelcontextprotocol.io)
+on standard input and output: JSON-RPC 2.0, one message a line; protocol
+versions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05 (the client's
+if it is one of them, else the newest). ROADMAP MCP.
+
+- **A tool is its command.** Tool `gala_<words>` (`gala_ps`,
+  `gala_gaps_show`, `gala_linux_install`) has the command's arguments as
+  its input schema (a number an integer, a flag a boolean, a choice an
+  enum, pass-through arguments an array of strings; `-` in a name is
+  `_`), its summary and usage as its description, and its effect as
+  MCP's hints (`readOnlyHint`; `destructiveHint` for the ones that
+  destroy; `openWorldHint` for the ones that download). A call's
+  arguments become the command's words, which run through the same
+  parser and code as a command line (`mcp::words`, then the program's
+  `run_args`), with the output kept (`capture`) instead of written: so
+  the tool and the command line cannot accept different things. The
+  result is the command's standard output (and its standard error), and
+  a command that exits with other than 0 is a tool error (`isError`)
+  ending `[gala exited with code N: <meaning>]`. Output past 256 KiB is
+  cut, and says so.
+- **Offered**: `gala_tools` and the commands that only read (windows,
+  programs, tray, ps, stats, search, list, gaps, gaps show). `gala_tools`
+  with no argument lists the categories (summary, how many tools, how
+  many offered); with a category, its tools with their schemas, hints
+  and whether they are offered. A call of a tool that changes the
+  machine is refused (JSON-RPC -32602, nothing runs): those come with
+  the confirmation gala asks for itself (ROADMAP MCP step 4). `help` and
+  `mcp` are no tools.
+- **Errors**: a line that is not JSON is -32700 (id null), a message
+  that is not one object (a batch, a bare value), not `"jsonrpc":"2.0"`
+  or with an id that is neither a string nor a number is -32600, an
+  unknown method -32601, `tools/call` without a name or with an unknown
+  tool -32602; wrong arguments (a wrong type, a missing or unknown
+  property) are a tool error and run nothing. A notification and a
+  response (the server sends no requests) are never answered. A line
+  over 4 MiB is answered with -32700 and skipped to its end.
+- **The protocol's stream is its own**: at start gala keeps standard
+  output aside for the protocol and puts standard error in its place,
+  so a command's stray write or a child it starts can never write into
+  the protocol. The protocol (`gala::mcp::Server::handle`, a line in,
+  an answer out) has no system calls; the program reads lines, hands
+  them over and runs the commands (`mcp::Host`).
+- **Its log** is standard error, a line each (`gala mcp: request
+  tools/call`, `gala mcp: ran gala ps: exit 0, 1234 bytes out, 0 bytes
+  err, 12 ms`, `gala mcp: no tool gala_x`, `gala mcp: not JSON: JSON at
+  byte 1: ...`, and at the end `gala mcp: input ended after N
+  messages`). The event stream's record of each call comes with the
+  actions (ROADMAP MCP step 4).
+- Limits: one client at a time over stdio (a remote client through SSH:
+  `ssh host gala mcp`); no tool loading by category yet (step 3), no
+  resources (step 6).
+
+Tests: the protocol on the host (`cargo test -p gala`: initialize and
+the version, tools/list, a call and its words, failing commands, wrong
+arguments, unknown and refused tools, broken messages, escaping, every
+schema valid JSON); `mcp_test` (scenario `gala_mcp`) starts `gala.exe
+mcp` over pipes and speaks to it as a client. Not in gala-um (a child
+process over pipes).
 
 ### user32
 

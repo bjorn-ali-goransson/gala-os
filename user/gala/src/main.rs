@@ -1,54 +1,32 @@
 //! `gala`: shasha (the graphical shell) and the machine from a terminal
-//! (ROADMAP SD "CLI parity", ARCHITECTURE "Server and desktop
-//! workloads"). Everything shasha does with the mouse and keys is a named
-//! action of the kernel's GalaDesktopAction (kernel/src/nt/action.rs);
-//! this program asks for them:
+//! (ROADMAP SD "CLI parity", ARCHITECTURE "The gala command"). Everything
+//! shasha does with the mouse and keys is a named action of the kernel's
+//! GalaDesktopAction (kernel/src/nt/action.rs); this program asks for
+//! them.
 //!
-//! ```text
-//! gala start <program> [arguments]   start a program (a path, a start menu name, a file name)
-//! gala windows                       list the windows (the taskbar's)
-//! gala programs                      list the start menu
-//! gala activate|minimize|maximize|restore|close <window>
-//! gala snap left|right|up|down <window>
-//! gala move <window> <x> <y> <width> <height>
-//! gala wallpaper <name>              dunes, ribbons, najdi, night or drawn
-//! gala ps [--copy]                   list the processes, Windows and Linux
-//! gala stats [--copy]                the busiest threads over a second, and where they wait
-//! gala kill <pid|name>               end a process (all of that name; a Linux one: SIGTERM, then SIGKILL)
-//! gala attach <session>              the console (screen, keyboard, mouse) shows that session
-//! gala install <id> [--version v] [--source dir] [--location dir]
-//! gala search <text> [--source dir]
-//! gala list [<text>]
-//! gala upgrade [<id>|--all] [--version v] [--source dir]
-//! gala uninstall <id>|--product-code <key>
-//! gala gaps                          the gap reports this machine has kept
-//! gala gaps show <id> [--json]       one of them (--json: the file as it is)
-//! gala gaps rm <id>|--all            remove a report
-//! gala linux-install <name> <url>    fetch a Linux distribution and import it (the start menu's)
-//! gala setup <disk> --erase [--from <release.tar>]   install gala onto a disk (module `setup`)
-//! gala help
-//! ```
+//! The commands are described once, in the library's table
+//! (`gala::commands::COMMANDS`: words, arguments, category, effect): the
+//! command line is parsed against it, `gala help` is made from it, and
+//! `gala mcp` offers it as an MCP server's tools (`gala::mcp`), whose
+//! calls run here through the same parser and code as a command line,
+//! with the output kept instead of printed ([`capture`]). This file is
+//! what each command does.
 //!
 //! The package commands (ROADMAP PK, ARCHITECTURE "Installing software")
 //! install winget packages the way winget does: module `pkg` over the
 //! `galapkg` library; installers not in the source's mirror are
 //! downloaded over winhttp (module `fetch`: http and https, redirects
-//! followed). Exit codes there: 0 done, 1 usage, 2 not found, 3 an
-//! installer type or source gala cannot handle yet, 4 failed (rolled
-//! back; a download that failed too), 5 the download's SHA-256 is not
-//! the manifest's, 6 needs administrator rights (a machine-wide portable
-//! install or uninstall). gala.exe
-//! copied into WinGet\Links under a command's name is that command's
-//! shim (`pkg::shim_main`).
+//! followed). gala.exe copied into WinGet\Links under a command's name is
+//! that command's shim (`pkg::shim_main`).
 //!
 //! A window is its HWND (`0x20010`, as `gala windows` prints it) or its
-//! title (whole, or a part only one window's title has; any case).
-//! Exit codes: 0 done, 1 usage, 2 no such window, program or process,
-//! 3 not supported here (no graphical shell: the server kernel or
-//! `profile=server`), 4 failed (the status is printed; "access denied"
-//! for a window of a process of higher integrity level than gala's, as
-//! UIPI rules for messages). `gala start` runs the program as gala's
-//! caller (a copy of its token, as CreateProcess).
+//! title (whole, or a part only one window's title has; any case). The
+//! exit codes are `gala::commands::EXIT_CODES`; for the window commands
+//! 3 is "no graphical shell" (the server kernel or `profile=server`) and
+//! 4 a failed action (the status is printed; "access denied" for a window
+//! of a process of higher integrity level than gala's, as UIPI rules for
+//! messages). `gala start` runs the program as gala's caller (a copy of
+//! its token, as CreateProcess).
 
 #![no_std]
 #![no_main]
@@ -65,6 +43,7 @@ mod pkg;
 mod setup;
 
 use core::ffi::c_void;
+use gala::commands::{Error, Id, Parsed};
 
 type Bool = i32;
 type Handle = *mut c_void;
@@ -83,6 +62,8 @@ unsafe extern "system" {
     fn GetCurrentProcessId() -> u32;
     fn Sleep(ms: u32);
     fn GetTickCount() -> u32;
+    fn SetStdHandle(which: u32, h: Handle) -> Bool;
+    fn ReadFile(h: Handle, buf: *mut u8, len: u32, read: *mut u32, ov: *mut c_void) -> Bool;
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -118,67 +99,6 @@ pub extern "C" fn __CxxFrameHandler3() -> ! {
     // SAFETY: ends the process.
     unsafe { ExitProcess(0xdeac) }
 }
-
-const USAGE: &str = "usage: gala <command> [arguments]
-
-  start <program> [arguments]   start a program (a path, a start menu name, a file name)
-  windows                       list the windows (the taskbar's)
-  programs                      list the start menu
-  activate <window>             bring a window to the front (restored)
-  minimize <window>
-  maximize <window>
-  restore <window>              back from minimized, maximized or snapped
-  close <window>                ask a window's program to close it
-  snap left|right|up|down <window>
-  move <window> <x> <y> <width> <height>
-  wallpaper <name>              dunes, ribbons, najdi, night or drawn
-  tray                          list the notification area's icons
-  tray click <hwnd> <id> [right]
-                                click an icon (its program gets what a click
-                                with the mouse sends it)
-  ps [--copy]                   list the processes, Windows and Linux
-  stats [--copy]                the busiest threads over a second, with their
-                                p50/p95/p99 and what each waits on
-  kill <pid|name>               end a process (every one of that name; Linux: SIGTERM, then SIGKILL)
-  attach <session>              the console shows that session (its desktop on the
-                                screen, the keyboard and mouse to it; SYSTEM only)
-  install <id> [--version v] [--source dir] [--location dir]
-                                install a winget package (zip, portable;
-                                Inno Setup, NSIS, exe: run silently)
-  search <text> [--source dir]  find packages by id, name, moniker or tag
-  list [<text>]                 installed programs (the uninstall records)
-  upgrade [<id>|--all] [--version v] [--source dir]
-                                list or install newer versions
-  uninstall <id>                remove a package (its files, commands, record;
-                                or run its uninstaller silently)
-  gaps                          the gap reports this machine has kept: what a
-                                program asked for that gala has not, kept when
-                                a program hits a gap or does not end well
-  gaps show <id> [--json]       one report (--json: the file as it is, which is
-                                what a sender would post; nothing is sent yet)
-  gaps rm <id>|--all            remove a report
-  linux-install <name> <url>    fetch a Linux distribution's rootfs and import it
-  setup <disk> --erase [--from <release.tar>]
-                                install gala onto a disk (everything on it is lost)
-                                (wsl --import), its progress on the start menu
-  help                          this text
-
-Packages come from a winget-pkgs tree: --source <dir> (a local snapshot,
-installers in its installers\\ directory) or %GALA_WINGET_SOURCE%; the
-repository over HTTPS is not supported yet. The install log is
-%LOCALAPPDATA%\\gala\\logs\\install.log (--verbose shows it as it runs).
-
---copy prints what Task Manager's Copy button puts on the clipboard: the
-view, the build, the window, the sort and the rows as a Markdown table,
-ready to paste to a person or an agent.
-
-A window is its HWND (as `gala windows` prints it) or its title (whole,
-or a part only one title has; any case).
-Exit codes: 0 done, 1 usage, 2 not found, 3 not supported here (no
-graphical shell; an installer type or source not supported yet), 4 failed
-(an install rolled back), 5 a download whose SHA-256 is not the manifest's,
-6 needs administrator rights (--scope machine for a portable package).
-";
 
 const EXIT_USAGE: u32 = 1;
 const EXIT_NOT_FOUND: u32 = 2;
@@ -307,7 +227,41 @@ impl Line {
     }
 }
 
+/// Output kept instead of written: a command run for an MCP tool call
+/// (`gala mcp`), whose standard output is the protocol's.
+struct Capture {
+    out: alloc::vec::Vec<u8>,
+    err: alloc::vec::Vec<u8>,
+}
+
+/// The most a capture keeps of each stream (the tool's text is cut
+/// shorter, and says so: `gala::mcp::MAX_OUTPUT`).
+const CAPTURE_MAX: usize = 1024 * 1024;
+
+static mut CAPTURE: Option<Capture> = None;
+
+/// Starts keeping what the commands write (None: stops, and gives it).
+fn capture(on: bool) -> Option<Capture> {
+    // SAFETY: gala is single-threaded where it writes (winhttp's own
+    // threads call no output function), and this is the only reference to
+    // CAPTURE while it runs.
+    let c = unsafe { &mut *core::ptr::addr_of_mut!(CAPTURE) };
+    if on {
+        *c = Some(Capture { out: alloc::vec::Vec::new(), err: alloc::vec::Vec::new() });
+        None
+    } else {
+        c.take()
+    }
+}
+
 fn write_to(which: u32, text: &[u8]) {
+    // SAFETY: as in `capture`.
+    if let Some(c) = unsafe { &mut *core::ptr::addr_of_mut!(CAPTURE) } {
+        let into = if which == -12i32 as u32 { &mut c.err } else { &mut c.out };
+        let room = CAPTURE_MAX.saturating_sub(into.len());
+        into.extend_from_slice(&text[..text.len().min(room)]);
+        return;
+    }
     let mut written = 0;
     // SAFETY: valid buffer and output pointer.
     unsafe {
@@ -373,14 +327,44 @@ struct Args {
     len: usize,
     ends: [usize; MAX_ARGS],
     count: usize,
+    /// More words or characters than fit: refused, never cut silently.
+    overflow: bool,
 }
 
 impl Args {
+    fn empty() -> Args {
+        Args { chars: [0; MAX_CHARS], len: 0, ends: [0; MAX_ARGS], count: 0, overflow: false }
+    }
+
     fn push(&mut self, c: u16) {
         if self.len < MAX_CHARS {
             self.chars[self.len] = c;
             self.len += 1;
+        } else {
+            self.overflow = true;
         }
+    }
+
+    /// `gala <words>`, as an MCP tool call gives them.
+    fn from_words(words: &[alloc::string::String]) -> Args {
+        let mut a = Args::empty();
+        for w in core::iter::once("gala").chain(words.iter().map(|w| w.as_str())) {
+            if a.count == MAX_ARGS {
+                a.overflow = true;
+                break;
+            }
+            for c in w.encode_utf16() {
+                a.push(c);
+            }
+            a.ends[a.count] = a.len;
+            a.count += 1;
+        }
+        a
+    }
+
+    /// The words as slices, for the parser.
+    fn words(&self) -> alloc::vec::Vec<&[u16]> {
+        (0..self.count).map(|i| self.get(i)).collect()
     }
 
     fn get(&self, i: usize) -> &[u16] {
@@ -409,7 +393,7 @@ fn lower8(c: u8) -> u8 {
 }
 
 fn args() -> Args {
-    let mut a = Args { chars: [0; MAX_CHARS], len: 0, ends: [0; MAX_ARGS], count: 0 };
+    let mut a = Args::empty();
     // SAFETY: the process's NUL-terminated command line.
     let cmd = unsafe {
         let p = GetCommandLineW();
@@ -441,7 +425,11 @@ fn args() -> Args {
         while i < cmd.len() && (cmd[i] == space || cmd[i] == tab) {
             i += 1;
         }
-        if i >= cmd.len() || a.count == MAX_ARGS {
+        if i >= cmd.len() {
+            return a;
+        }
+        if a.count == MAX_ARGS {
+            a.overflow = true;
             return a;
         }
         let mut quoted = false;
@@ -485,25 +473,7 @@ fn args() -> Args {
 
 /// A number: decimal (with a sign) or 0x hexadecimal.
 fn number(s: &[u16]) -> Option<i64> {
-    let (neg, s) = match s.first() {
-        Some(&c) if c == u16::from(b'-') => (true, &s[1..]),
-        _ => (false, s),
-    };
-    let (radix, digits) =
-        if s.len() > 2 && s[0] == u16::from(b'0') && lower(s[1]) == u16::from(b'x') {
-            (16, &s[2..])
-        } else {
-            (10, s)
-        };
-    if digits.is_empty() || digits.len() > 16 {
-        return None;
-    }
-    let mut v: i64 = 0;
-    for &c in digits {
-        let d = char::from_u32(u32::from(lower(c)))?.to_digit(radix)?;
-        v = v.checked_mul(i64::from(radix))?.checked_add(i64::from(d))?;
-    }
-    Some(if neg { -v } else { v })
+    gala::commands::number(s)
 }
 
 // ---- GalaDesktopAction ------------------------------------------------
@@ -649,18 +619,11 @@ fn joined(a: &Args, from: usize, to: usize, buf: &mut [u16; 256]) -> usize {
     n
 }
 
-/// A window action on the window named by arguments `from..to`.
-fn window_action(
-    a: &Args,
-    action: u32,
-    numbers: [i32; 4],
-    from: usize,
-    to: usize,
-    what: &str,
-) -> u32 {
-    if from >= to {
+/// A window action on the window named by the command's `window`.
+fn window_action(a: &Args, p: &Parsed, action: u32, numbers: [i32; 4], what: &str) -> u32 {
+    let Some((from, to)) = p.span("window") else {
         return fail(EXIT_USAGE, &["which window? (gala help)"]);
-    }
+    };
     let mut name = [0u16; 256];
     let n = joined(a, from, to, &mut name);
     let hwnd = match find_window(&name[..n]) {
@@ -676,18 +639,19 @@ fn window_action(
 
 // ---- Commands ----------------------------------------------------------
 
-fn start(a: &Args) -> u32 {
-    if a.count < 3 {
+/// `gala start <program> [arguments]`.
+fn start(a: &Args, p: &Parsed) -> u32 {
+    let Some(first) = p.at("program") else {
         return fail(EXIT_USAGE, &["start what? (gala start <program> [arguments])"]);
-    }
+    };
     // The program and its arguments, quoted again where they have spaces.
     let mut text = [0u16; MAX_TEXT];
     let mut n = 0;
-    for i in 2..a.count {
+    for i in first..a.count {
         let arg = a.get(i);
         let quote = arg.contains(&32) || arg.is_empty();
         let parts: [&[u16]; 4] = [
-            if i > 2 { &[32] } else { &[] },
+            if i > first { &[32] } else { &[] },
             if quote { &[34] } else { &[] },
             arg,
             if quote { &[34] } else { &[] },
@@ -705,14 +669,14 @@ fn start(a: &Args) -> u32 {
     let (status, got) = request(ACTION_START, 0, [0; 4], &text[..n], &mut b);
     if status == STATUS_OBJECT_NAME_NOT_FOUND {
         let mut l = Line::new();
-        l.s("no program \"").w(a.get(2)).s("\"");
+        l.s("no program \"").w(a.get(first)).s("\"");
         return fail(EXIT_NOT_FOUND, &[core::str::from_utf8(&l.b[..l.n]).unwrap_or("")]);
     }
     if status != STATUS_SUCCESS || got < 8 {
         return status_error(status, "started");
     }
     let pid = u64::from_le_bytes(b);
-    Line::new().s("started ").w(a.get(2)).s(" (pid ").dec(pid as i64).s(")").print();
+    Line::new().s("started ").w(a.get(first)).s(" (pid ").dec(pid as i64).s(")").print();
     0
 }
 
@@ -834,22 +798,12 @@ fn list_tray() -> u32 {
 }
 
 /// `gala tray click <hwnd> <id> [right]`.
-fn tray_click(a: &Args) -> u32 {
-    let usage = "gala tray click <hwnd> <id> [right]";
-    if a.count < 5 || a.count > 6 {
-        return fail(EXIT_USAGE, &[usage]);
-    }
-    let (Some(hwnd), Some(id)) = (number(a.get(3)), number(a.get(4))) else {
-        return fail(EXIT_USAGE, &[usage]);
+fn tray_click(a: &Args, p: &Parsed) -> u32 {
+    let value = |name| p.at(name).and_then(|i| number(a.get(i)));
+    let (Some(hwnd), Some(id)) = (value("hwnd"), value("id")) else {
+        return fail(EXIT_USAGE, &["gala tray click <hwnd> <id> [right]"]);
     };
-    let button = if a.count == 6 {
-        if !a.is(5, "right") {
-            return fail(EXIT_USAGE, &[usage]);
-        }
-        1
-    } else {
-        0
-    };
+    let button = i32::from(p.has("button"));
     let (status, _) =
         request(ACTION_TRAY_CLICK, hwnd as u64, [id as i32, button, 0, 0], &[], &mut []);
     if status == STATUS_OBJECT_NAME_NOT_FOUND {
@@ -940,11 +894,7 @@ const PS_COLUMNS: &[taskmgr::Column] = &[
 /// distribution's named after its platform), as Task Manager's Details
 /// view lists them; `--copy` prints the view's text instead of the
 /// table (the same text its Copy button puts on the clipboard).
-fn ps(a: &Args) -> u32 {
-    let copy = (2..a.count).any(|i| a.is(i, "--copy"));
-    if a.count > 3 || (a.count == 3 && !copy) {
-        return fail(EXIT_USAGE, &["gala ps [--copy]"]);
-    }
+fn ps(copy: bool) -> u32 {
     let procs = match all_processes() {
         Ok(p) => p,
         Err(code) => return code,
@@ -1069,11 +1019,7 @@ const STATS_COLUMNS: &[taskmgr::StatColumn] = &[
 /// Statistics view shows them; `--copy` prints the view's text instead
 /// of the table (the same text its Copy button puts on the clipboard),
 /// ready to paste to a person or an agent.
-fn stats(a: &Args) -> u32 {
-    let copy = (2..a.count).any(|i| a.is(i, "--copy"));
-    if a.count > 3 || (a.count == 3 && !copy) {
-        return fail(EXIT_USAGE, &["gala stats [--copy]"]);
-    }
+fn stats(copy: bool) -> u32 {
     let cpus = processors();
     let mut samples = taskmgr::Stats::default();
     // Two samples a window apart: the kernel's counters are cumulative,
@@ -1219,11 +1165,12 @@ fn same_program(name: &[u16], want: &[u16]) -> bool {
         && eq(&name[want.len()..], &[46, 101, 120, 101])
 }
 
-fn kill(a: &Args) -> u32 {
-    if a.count != 3 {
+/// `gala kill <pid|name>`.
+fn kill(a: &Args, p: &Parsed) -> u32 {
+    let Some(at) = p.at("target") else {
         return fail(EXIT_USAGE, &["kill what? (gala kill <pid|name>)"]);
-    }
-    let target = a.get(2);
+    };
+    let target = a.get(at);
     // SAFETY: a plain call.
     let me = unsafe { GetCurrentProcessId() };
     let mut pids = [0u32; 64];
@@ -1307,11 +1254,12 @@ const STATUS_PRIVILEGE_NOT_HELD: u32 = 0xc000_0061;
 /// desktop and the keyboard and mouse go to it; the session it showed
 /// keeps its windows, shown by nothing. Needs SeTcbPrivilege (SYSTEM)
 /// until RS B4's session manager checks who may attach where.
-fn attach(a: &Args) -> u32 {
-    let id = match (a.count, number(a.get(2)).and_then(|n| u32::try_from(n).ok())) {
-        (3, Some(id)) => id,
-        _ => return fail(EXIT_USAGE, &["which session? (gala attach <session number>)"]),
-    };
+fn attach(a: &Args, p: &Parsed) -> u32 {
+    let id =
+        match p.at("session").and_then(|i| number(a.get(i))).and_then(|n| u32::try_from(n).ok()) {
+            Some(id) => id,
+            None => return fail(EXIT_USAGE, &["which session? (gala attach <session number>)"]),
+        };
     let mut name = Line::new();
     name.s("session ").dec(i64::from(id));
     let name = core::str::from_utf8(&name.b[..name.n]).unwrap_or("the session");
@@ -1334,113 +1282,251 @@ fn attach(a: &Args) -> u32 {
     }
 }
 
-/// The package commands and their winget aliases (module `pkg`).
-const PACKAGE_COMMANDS: [&str; 11] = [
-    "install",
-    "add",
-    "search",
-    "find",
-    "list",
-    "ls",
-    "upgrade",
-    "update",
-    "uninstall",
-    "remove",
-    "rm",
-];
+/// `gala help [<command>]`.
+fn help(a: &Args, p: &Parsed) -> u32 {
+    let Some((from, to)) = p.span("command") else {
+        out(&gala::commands::help());
+        return 0;
+    };
+    let name: alloc::vec::Vec<alloc::string::String> =
+        (from..to).map(|i| alloc::string::String::from_utf16_lossy(a.get(i))).collect();
+    let name = name.join(" ");
+    match gala::commands::by_name(&name) {
+        Some(k) => {
+            out(&gala::commands::command_help(k));
+            0
+        }
+        None => fail(EXIT_NOT_FOUND, &["no command \"", &name, "\" (gala help)"]),
+    }
+}
+
+/// `gala <command> ...`: read against the table, then done. A tool call
+/// of `gala mcp` comes here too.
+fn run_args(a: &Args) -> u32 {
+    if a.overflow {
+        let mut l = Line::new();
+        l.s("too many arguments (at most ").dec(MAX_ARGS as i64 - 1);
+        l.s(" words, ").dec(MAX_CHARS as i64).s(" characters in all)");
+        return fail(EXIT_USAGE, &[core::str::from_utf8(&l.b[..l.n]).unwrap_or("")]);
+    }
+    let p = match gala::commands::parse(&a.words()) {
+        Ok(p) => p,
+        Err(Error::Empty) => {
+            write_to(-12i32 as u32, gala::commands::help().as_bytes());
+            return EXIT_USAGE;
+        }
+        Err(Error::Unknown(word)) => {
+            return fail(EXIT_USAGE, &["unknown command \"", &word, "\" (gala help)"]);
+        }
+        Err(Error::Usage(message)) => return fail(EXIT_USAGE, &[&message]),
+    };
+    let text = |name| p.at(name).map_or(&[][..], |i| a.get(i));
+    match p.command.id {
+        Id::Help => help(a, &p),
+        Id::Start => start(a, &p),
+        Id::Windows => list_windows(),
+        Id::Programs => list_programs(),
+        Id::Activate => window_action(a, &p, ACTION_ACTIVATE, [0; 4], "activated"),
+        Id::Minimize => window_action(a, &p, ACTION_MINIMIZE, [0; 4], "minimized"),
+        Id::Maximize => window_action(a, &p, ACTION_MAXIMIZE, [0; 4], "maximized"),
+        Id::Restore => window_action(a, &p, ACTION_RESTORE, [0; 4], "restored"),
+        Id::Close => window_action(a, &p, ACTION_CLOSE, [0; 4], "closed"),
+        Id::Snap => {
+            let side = ["left", "right", "up", "down"]
+                .iter()
+                .position(|s| eq_ignore_case(text("side"), s));
+            let Some(side) = side else {
+                return fail(EXIT_USAGE, &["snap where? (gala snap left|right|up|down <window>)"]);
+            };
+            window_action(a, &p, ACTION_SNAP, [side as i32, 0, 0, 0], "snapped")
+        }
+        Id::Move => {
+            let mut v = [0i32; 4];
+            for (slot, name) in v.iter_mut().zip(["x", "y", "width", "height"]) {
+                match number(text(name)).and_then(|n| i32::try_from(n).ok()) {
+                    Some(n) => *slot = n,
+                    None => return fail(EXIT_USAGE, &["x, y, width and height are numbers"]),
+                }
+            }
+            if v[2] <= 0 || v[3] <= 0 {
+                return fail(EXIT_USAGE, &["the width and height must be more than 0"]);
+            }
+            window_action(a, &p, ACTION_MOVE, v, "moved")
+        }
+        Id::Wallpaper => {
+            let (status, _) = request(ACTION_WALLPAPER, 0, [0; 4], text("name"), &mut []);
+            if status == STATUS_OBJECT_NAME_NOT_FOUND {
+                return fail(
+                    EXIT_NOT_FOUND,
+                    &["no such wallpaper (dunes, ribbons, najdi, night, drawn)"],
+                );
+            }
+            if status != STATUS_SUCCESS {
+                return status_error(status, "changed");
+            }
+            0
+        }
+        Id::Tray => list_tray(),
+        Id::TrayClick => tray_click(a, &p),
+        Id::Ps => ps(p.has("copy")),
+        Id::Stats => stats(p.has("copy")),
+        Id::Kill => kill(a, &p),
+        Id::Attach => attach(a, &p),
+        Id::Install | Id::Search | Id::List | Id::Upgrade | Id::Uninstall => pkg::run(a),
+        Id::LinuxInstall => {
+            let name = alloc::string::String::from_utf16_lossy(text("name"));
+            let url = alloc::string::String::from_utf16_lossy(text("url"));
+            linux::install(&name, &url)
+        }
+        Id::Gaps | Id::GapsShow | Id::GapsRm => gaps::run(a),
+        Id::Setup => setup::run(a),
+        Id::Mcp => mcp(),
+    }
+}
 
 fn run() -> u32 {
-    let a = args();
-    if a.count < 2 {
-        write_to(-12i32 as u32, USAGE.as_bytes());
-        return EXIT_USAGE;
+    run_args(&args())
+}
+
+// ---- gala mcp ------------------------------------------------------------
+
+/// The longest message `gala mcp` reads; a longer line is answered with a
+/// parse error and skipped.
+const MCP_MAX_LINE: usize = 4 * 1024 * 1024;
+
+/// A line on standard error (the server's log), never captured.
+fn log_line(parts: &[&str]) {
+    let mut text = alloc::string::String::from("gala mcp: ");
+    for p in parts {
+        text.push_str(p);
     }
-    let simple = [
-        ("activate", ACTION_ACTIVATE, "activated"),
-        ("minimize", ACTION_MINIMIZE, "minimized"),
-        ("maximize", ACTION_MAXIMIZE, "maximized"),
-        ("restore", ACTION_RESTORE, "restored"),
-        ("close", ACTION_CLOSE, "closed"),
-    ];
-    for (word, action, what) in simple {
-        if a.is(1, word) {
-            return window_action(&a, action, [0; 4], 2, a.count, what);
+    text.push_str("\r\n");
+    let mut written = 0;
+    // SAFETY: valid buffer and output pointer.
+    unsafe {
+        WriteFile(
+            GetStdHandle(-12i32 as u32),
+            text.as_ptr(),
+            text.len() as u32,
+            &mut written,
+            core::ptr::null_mut(),
+        )
+    };
+}
+
+/// What `gala::mcp::Server` needs of this program.
+struct McpHost;
+
+impl gala::mcp::Host for McpHost {
+    fn run(&mut self, words: &[alloc::string::String]) -> gala::mcp::Outcome {
+        // SAFETY: a plain call.
+        let began = unsafe { GetTickCount() };
+        capture(true);
+        let code = run_args(&Args::from_words(words));
+        let kept = capture(false)
+            .unwrap_or(Capture { out: alloc::vec::Vec::new(), err: alloc::vec::Vec::new() });
+        // SAFETY: a plain call.
+        let ms = unsafe { GetTickCount() }.wrapping_sub(began);
+        let mut l = Line::new();
+        l.s("ran gala ").s(&words.join(" ")).s(": exit ").dec(i64::from(code));
+        l.s(", ").dec(kept.out.len() as i64).s(" bytes out, ").dec(kept.err.len() as i64);
+        l.s(" bytes err, ").dec(i64::from(ms)).s(" ms");
+        log_line(&[core::str::from_utf8(&l.b[..l.n]).unwrap_or("ran a command")]);
+        gala::mcp::Outcome {
+            code,
+            out: alloc::string::String::from_utf8_lossy(&kept.out).into_owned(),
+            err: alloc::string::String::from_utf8_lossy(&kept.err).into_owned(),
         }
     }
-    if a.is(1, "help") || a.is(1, "-h") || a.is(1, "--help") || a.is(1, "/?") {
-        out(USAGE);
-        0
-    } else if a.is(1, "start") {
-        start(&a)
-    } else if a.is(1, "windows") {
-        list_windows()
-    } else if a.is(1, "programs") {
-        list_programs()
-    } else if a.is(1, "tray") && a.count == 2 {
-        list_tray()
-    } else if a.is(1, "tray") && a.is(2, "click") {
-        tray_click(&a)
-    } else if a.is(1, "snap") {
-        let side = ["left", "right", "up", "down"].iter().position(|s| a.is(2, s));
-        let Some(side) = side else {
-            return fail(EXIT_USAGE, &["snap where? (gala snap left|right|up|down <window>)"]);
+
+    fn log(&mut self, line: &str) {
+        log_line(&[line]);
+    }
+}
+
+/// `gala mcp`: an MCP server on standard input and output (ROADMAP MCP
+/// step 2). Standard output is the protocol's alone: it is kept aside and
+/// standard error put in its place, so nothing else (a command's stray
+/// write, a child it starts) can ever write into the protocol.
+fn mcp() -> u32 {
+    // SAFETY: plain calls on the process's own standard handles.
+    let (input, protocol) = unsafe {
+        let protocol = GetStdHandle(-11i32 as u32);
+        SetStdHandle(-11i32 as u32, GetStdHandle(-12i32 as u32));
+        (GetStdHandle(-10i32 as u32), protocol)
+    };
+    log_line(&["serving the gala commands that read as tools on standard input and output"]);
+    let mut server = gala::mcp::Server::new();
+    let mut host = McpHost;
+    let mut pending: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut skipping = false;
+    let mut messages = 0u64;
+    let mut chunk = [0u8; 4096];
+    let send = |line: &str| -> bool {
+        let mut text = alloc::string::String::from(line);
+        text.push('\n');
+        let mut written = 0;
+        // SAFETY: our buffer, the protocol's handle.
+        let ok = unsafe {
+            WriteFile(
+                protocol,
+                text.as_ptr(),
+                text.len() as u32,
+                &mut written,
+                core::ptr::null_mut(),
+            )
         };
-        window_action(&a, ACTION_SNAP, [side as i32, 0, 0, 0], 3, a.count, "snapped")
-    } else if a.is(1, "move") {
-        if a.count < 7 {
-            return fail(EXIT_USAGE, &["gala move <window> <x> <y> <width> <height>"]);
+        ok != 0 && written as usize == text.len()
+    };
+    loop {
+        let mut got = 0u32;
+        // SAFETY: our buffer with its length.
+        let ok = unsafe {
+            ReadFile(input, chunk.as_mut_ptr(), chunk.len() as u32, &mut got, core::ptr::null_mut())
+        };
+        if ok == 0 || got == 0 {
+            let mut l = Line::new();
+            l.s("input ended after ").dec(messages as i64).s(" messages");
+            if ok == 0 {
+                // SAFETY: a plain call.
+                l.s(" (ReadFile error ").dec(i64::from(unsafe { GetLastError() })).s(")");
+            }
+            log_line(&[core::str::from_utf8(&l.b[..l.n]).unwrap_or("input ended")]);
+            return 0;
         }
-        let mut v = [0i32; 4];
-        for (k, slot) in v.iter_mut().enumerate() {
-            match number(a.get(a.count - 4 + k)).and_then(|n| i32::try_from(n).ok()) {
-                Some(n) => *slot = n,
-                None => return fail(EXIT_USAGE, &["x, y, width and height are numbers"]),
+        for &b in &chunk[..got as usize] {
+            if b != b'\n' {
+                if skipping {
+                    continue;
+                }
+                if pending.len() == MCP_MAX_LINE {
+                    log_line(&["a message longer than the limit: skipped to its end"]);
+                    let answer = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error: the message is longer than gala mcp reads (4 MiB)"}}"#;
+                    if !send(answer) {
+                        log_line(&["the client stopped reading"]);
+                        return EXIT_FAILED;
+                    }
+                    pending.clear();
+                    skipping = true;
+                    continue;
+                }
+                pending.push(b);
+                continue;
+            }
+            if skipping {
+                skipping = false;
+                continue;
+            }
+            messages += 1;
+            let line = alloc::string::String::from_utf8_lossy(&pending).into_owned();
+            pending.clear();
+            if let Some(answer) = server.handle(&line, &mut host)
+                && !send(&answer)
+            {
+                log_line(&["the client stopped reading"]);
+                return EXIT_FAILED;
             }
         }
-        if v[2] <= 0 || v[3] <= 0 {
-            return fail(EXIT_USAGE, &["the width and height must be more than 0"]);
-        }
-        window_action(&a, ACTION_MOVE, v, 2, a.count - 4, "moved")
-    } else if a.is(1, "wallpaper") {
-        if a.count != 3 {
-            return fail(EXIT_USAGE, &["which wallpaper? (dunes, ribbons, najdi, night, drawn)"]);
-        }
-        let (status, _) = request(ACTION_WALLPAPER, 0, [0; 4], a.get(2), &mut []);
-        if status == STATUS_OBJECT_NAME_NOT_FOUND {
-            return fail(
-                EXIT_NOT_FOUND,
-                &["no such wallpaper (dunes, ribbons, najdi, night, drawn)"],
-            );
-        }
-        if status != STATUS_SUCCESS {
-            return status_error(status, "changed");
-        }
-        0
-    } else if PACKAGE_COMMANDS.iter().any(|w| a.is(1, w)) {
-        pkg::run(&a)
-    } else if a.is(1, "gaps") {
-        gaps::run(&a)
-    } else if a.is(1, "linux-install") {
-        if a.count != 4 {
-            return fail(EXIT_USAGE, &["gala linux-install <name> <url>"]);
-        }
-        let name = alloc::string::String::from_utf16_lossy(a.get(2));
-        let url = alloc::string::String::from_utf16_lossy(a.get(3));
-        linux::install(&name, &url)
-    } else if a.is(1, "setup") {
-        setup::run(&a)
-    } else if a.is(1, "ps") {
-        ps(&a)
-    } else if a.is(1, "stats") {
-        stats(&a)
-    } else if a.is(1, "kill") {
-        kill(&a)
-    } else if a.is(1, "attach") {
-        attach(&a)
-    } else {
-        let mut l = Line::new();
-        l.s("unknown command \"").w(a.get(1)).s("\" (gala help)");
-        fail(EXIT_USAGE, &[core::str::from_utf8(&l.b[..l.n]).unwrap_or("")])
     }
 }
 
@@ -1453,7 +1539,25 @@ pub extern "C" fn mainCRTStartup() -> ! {
 }
 
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    // SAFETY: ends the process.
-    unsafe { ExitProcess(0xdead) }
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    // Said on standard error even while a tool call's output is kept: a
+    // `gala mcp` client sees the server end, and its log says where.
+    let mut l = Line::new();
+    l.s("gala: internal error (a panic)");
+    if let Some(at) = info.location() {
+        l.s(" at ").s(at.file()).s(":").dec(i64::from(at.line()));
+    }
+    l.bytes(b"\r\n");
+    let mut written = 0;
+    // SAFETY: valid buffer and output pointer; then the process ends.
+    unsafe {
+        WriteFile(
+            GetStdHandle(-12i32 as u32),
+            l.b.as_ptr(),
+            l.n as u32,
+            &mut written,
+            core::ptr::null_mut(),
+        );
+        ExitProcess(0xdead)
+    }
 }

@@ -2036,6 +2036,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // gala_cli_test lowers a token (advapi32) to run `gala` at Low.
     // `gala gaps` reads the reports directory on C:; gala.exe
     // imports kernel32 and ntdll and nothing else.
+    // mcp_test starts `gala.exe mcp` (C:\gala, as every image ships it).
+    ("mcp_test", "ntdll.dll", "Windows/System32"),
+    ("mcp_test", "kernel32.dll", "Windows/System32"),
     ("gaps_test", "ntdll.dll", "Windows/System32"),
     ("gaps_test", "kernel32.dll", "Windows/System32"),
     ("gala_cli_test", "advapi32.dll", "Windows/System32"),
@@ -3950,6 +3953,7 @@ const USER_PROGRAMS: &[&str] = &[
     "cmd_test",
     "gala",
     "gala_cli_test",
+    "mcp_test",
     "gaps_test",
     "start_menu_test",
     "linux_menu_test",
@@ -4804,6 +4808,9 @@ fn unit_tests() -> Result {
     // gala's taskmgr.exe's model: the kernel's records, groups, sorting,
     // CPU shares (ROADMAP TM).
     run_cmd(cargo().args(["test", "--package", "taskmgr", "--lib"]))?;
+    // The `gala` command's table, parser and help, and its MCP server's
+    // protocol (ROADMAP SD, MCP).
+    run_cmd(cargo().args(["test", "--package", "gala", "--lib"]))?;
     // gala's shell namespace's model and explorer.exe's (ROADMAP EX).
     run_cmd(cargo().args(["test", "--package", "shellns"]))?;
     run_cmd(cargo().args(["test", "--package", "explorer", "--lib"]))?;
@@ -10073,6 +10080,24 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "gui_test: ok",
             "exited with status 0x00000000",
             "1 resets",
+        ],
+    },
+    Scenario {
+        // ROADMAP MCP step 2: `gala mcp` as an MCP client sees it over
+        // pipes: initialize, ping, tools/list (the tools that only read),
+        // tools/call (gala_ps, gala_tools, a wrong argument, a failing
+        // command), the refusals (an unknown tool, one that changes the
+        // machine, an unknown method, a line that is not JSON), then its
+        // input ends and it exits 0 having logged what it read.
+        name: "gala_mcp",
+        cmdline: "qemu_exit run=mcp_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "mcp_test: initialize",
+            "mcp_test: tools/list",
+            "mcp_test: tools/call",
+            "mcp_test: refusals",
+            "mcp_test: ok",
         ],
     },
     Scenario {
@@ -16843,6 +16868,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("gui_test_headless", "gui_test"),
     ("virtio_gpu_reset", "gui_test"),
     ("gala_cli", "gala_cli_test"),
+    ("gala_mcp", "mcp_test"),
     ("net_reset", "go_http"),
     ("disk_reset", "disk_test"),
     ("disk_test_ahci", "disk_test"),
@@ -17926,6 +17952,10 @@ fn run_parallel_on<J: Sync, T: Send>(
 
 /// Program scenarios gala-um does not run, and why (docs/GALA_UM.md).
 const NOT_IN_UM: &[(&str, &str)] = &[
+    (
+        "gala_mcp",
+        "starts gala.exe (a child process) and talks to it over pipes; the protocol's own tests are gala's host tests",
+    ),
     ("imagetrim_test", "memory pressure: gala-um's memory is the host's, never short"),
     ("taskmgr", "needs a screen (Task Manager's window) and Linux programs (no LX in gala-um yet)"),
     ("taskstats", "needs a screen (Task Manager's window and the Copy button's clipboard)"),

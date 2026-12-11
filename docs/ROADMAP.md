@@ -253,7 +253,7 @@ has a section under "Open items".
 | SH | The shell in user mode | planned | taskbar, start menu and wallpaper out of the kernel; the compositor later (RS B3a) |
 | SM | Start menu: default apps and install-on-click | steps 1-2 done; step 3 next (the owner) | see "SM. The start menu's apps" below |
 | AI | An AI-enabled start menu | planned | aichat through `gala install`; needs crypt32's ROOT store (TLS) and SH |
-| MCP | The system's actions as tools for AI clients | planned | `gala mcp` and aichat's custom tools from one description per command; tools loaded by category through a tool call |
+| MCP | The system's actions as tools for AI clients | in progress (steps 1-2: one table per command, `gala mcp` with the tools that read: `gala_mcp`) | `gala mcp` and aichat's custom tools from one description per command; tools loaded by category through a tool call |
 | UIA | UI Automation and windows across processes | in progress | `uia_test`, `flaui_test`, `windows_across_test`, `filezilla_flaui`; ARCHITECTURE "UI Automation" |
 | SD | Server and desktop workloads kept apart | in progress | one kernel: `profile=server`, CLI parity, bare desktops done |
 | SSH | SSH as a remote shell | in progress | steps 1-5 in their first form |
@@ -1090,13 +1090,22 @@ description of each command.
   stream; a failed call returns the NTSTATUS and the ledger entry behind
   it, not a bare error.
 
+**Done so far**:
+- Step 1: the command descriptions (`user/gala/src/commands.rs`, one
+  entry per command: words, aliases, summary, category, effect,
+  arguments) and from them the command line's parser, `gala help` and
+  `gala help <command>`; host tests (`cargo test -p gala`). The package
+  commands, `gaps` and `setup` keep their own parsers behind the table's
+  description of them.
+- Step 2: `gala mcp` over stdio with `gala_tools` and the tools that
+  only read; a call runs its command through the command line's own
+  parser and code, its output kept; the tools that change the machine
+  described but refused. Host tests of the protocol, and `mcp_test`
+  (scenario `gala_mcp`) as a client over pipes. Not in gala-um, which
+  starts no child processes and gives a program no standard input: the
+  protocol's own tests are the host tests.
+
 **Next** (each step test first):
-1. The command descriptions and the generated CLI parser and `gala
-   help` for the existing commands (`gala_cli` unchanged).
-2. `gala mcp` over stdio with read-only tools and `gala_tools`: a
-   test program acting as an MCP client (initialize, tools/list,
-   tools/call, a malformed request, an unknown tool) in a boot scenario
-   and in gala-um.
 3. Loading by category (`load`, `notifications/tools/list_changed`)
    and `gala_call` with schema checks.
 4. The actions, with the destructive hints and confirmation (an
@@ -1114,9 +1123,10 @@ category through `gala_tools`, calls a read-only tool and a destructive
 one (refused when the confirmation says no), and aichat calls the same
 tools through `functions.json`; every call is in the event stream.
 
-**Design**: to be written in ARCHITECTURE with step 1 (the command
-descriptions, the two front ends, categories and loading, confirmation);
-item SD for CLI parity, item AI for the client.
+**Design**: ARCHITECTURE "The `gala` command" and "`gala mcp`: the
+commands as an MCP server's tools" (written as built: categories and
+loading, confirmation and the event stream's records come with steps
+3-4); item SD for CLI parity, item AI for the client.
 
 ### UIA. UI Automation and windows across processes
 
@@ -1198,7 +1208,8 @@ desktop can do is reachable from the command line.
   out of a server image.
 
 **Next**: the wallpaper kept across boots; a `gala` command for each new
-shasha feature (it comes first).
+shasha feature (it comes first: an entry in `COMMANDS`, item MCP, which
+also makes it an MCP tool).
 
 **Design**: ARCHITECTURE "Server and desktop workloads".
 

@@ -31,6 +31,7 @@ rather than free text.
 | Event stream (JSON lines) | `kernel/src/events.rs` | `events=` / `XTASK_EVENTS`; `<iso>.events.jsonl`; `cargo xtask events` |
 | OpenTelemetry export | `xtask/src/otel.rs` | `cargo xtask otel`, `XTASK_OTEL=1` |
 | Missing-features ledger | `kernel/src/nt/ledger.rs` | `ledger:` lines; `cargo xtask report`; `ledger_except=<text>[,<text>...]` for the gaps to leave out of the table, each dump saying how many records every text kept out (`?except` lines) |
+| `gala mcp`'s log | `user/gala/src/mcp.rs`, `user/gala/src/main.rs` | its standard error: a line per message (`request tools/call`), per command run (`ran gala ps: exit 0, N bytes out, N bytes err, N ms`), per refusal, and `input ended after N messages`; a test client prints it on a failure (`mcp_test`) |
 | Gap reports (one program's ledger, kept) | `kernel/src/nt/gapreport.rs`, `kernel/src/nt/redact.rs` | `gap report:` lines; `C:\gala\reports\<id>.json`; `gala gaps`; `no_gap_reports` turns it off |
 | Triage of a failed log | `xtask/src/triage.rs` | end of every failed log; `cargo xtask triage` |
 | Run history, health | `xtask/src/main.rs` (`record_history`) | `target/report/history.jsonl`, `xtask: health:` lines |

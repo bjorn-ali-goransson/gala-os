@@ -5,6 +5,13 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# The command table, its parser and help, and the MCP server's protocol
+# are the library, tested on the host with `cargo test -p gala`; the
+# program (the commands themselves) is `src/main.rs`.
+
+[lib]
+bench = false
+
 [[bin]]
 name = "gala"
 test = false
@@ -13,5 +20,8 @@ bench = false
 [dependencies]
 galapkg = { path = "../galapkg" }
 taskmgr = { path = "../taskmgr" }
-gala_heap = { path = "../gala_heap" }
 setup = { path = "../setup" }
+
+[target.'cfg(windows)'.dependencies]
+# The bin's allocator (the host tests have std's).
+gala_heap = { path = "../gala_heap" }
