@@ -159,11 +159,14 @@ const ENDS: usize = CALLS + 8;
 /// died in, one a frame above is still in, or one that does not return,
 /// as NtContinue).
 ///
-/// `until` cuts which calls are kept and not which ends are matched to
-/// them: a call still running when the exception was taken is better
-/// shown with the status it ended with than as one that never returned
-/// (`crash_raise`'s GalaUnhandledException is the report's own). It is
-/// how a crash report's account stays the calls before the exception;
+/// `until` holds for the ends as well as the calls, because the ends are
+/// kept in a buffer of their own that holds the latest of them: an end
+/// after the cut belongs to a call after the cut, and keeping it would
+/// crowd out the end of a call before it, which is the status the
+/// account is for (the host test below). A call whose end is not in the
+/// records when they are read has none to show -- the call that reports
+/// an exception never does, being the one the note is taken inside. It
+/// is how a crash report's account stays the calls before the exception;
 /// pass `u64::MAX` for everything kept.
 #[cfg_attr(host_std, allow(dead_code))]
 fn calls_of<'a>(
@@ -195,7 +198,7 @@ fn calls_of<'a>(
                     let call = Call { at, number: a & 0xffff_ffff, status: None };
                     keep(out, &mut n, call, |c| c.at);
                 }
-                k if k == Kind::SyscallDone as u8 && a >> 32 == tid => {
+                k if k == Kind::SyscallDone as u8 && a >> 32 == tid && at <= until => {
                     keep(&mut ends[..room], &mut m, (at, a & 0xffff_ffff, b as u32), |e| e.0);
                 }
                 _ => {}

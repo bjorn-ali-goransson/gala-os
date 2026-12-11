@@ -1752,10 +1752,14 @@ all for another program's. The same bound by time is passed when the
 report names a second thread's calls, because that thread runs on while
 the dying one is being reported: the thread that queued an APC
 (`crash_apc`) is shown the calls it had made by the exception and not the
-ones it went on to make. The bound cuts which calls are kept and not
-which ends are matched to them, so a call still running when the
-exception was taken is shown with the status it ended with rather than as
-one that never returned. Scenario
+ones it went on to make. The bound holds for the calls' ends as well,
+which are kept in a buffer of their own that holds the latest of them: an
+end after the cut belongs to a call after the cut, and keeping it would
+crowd out the end of a call before it -- the status the account is for. A
+call whose end is not in the records when they are read has none to show,
+and the call that reports an exception never does, being the one the note
+is taken inside: `GalaUnhandledException (no return yet)` closes a raised
+exception's account. Scenario
 `crash_chatty`: a fault past a handler that makes forty calls, whose
 report must still name the close of a value that is not a handle and the
 write before it. A note ntdll makes of an exception no handler took is
