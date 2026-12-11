@@ -458,6 +458,10 @@ export const ar: Record<string, string> = {
     "Inkscape من Ubuntu يرسم SVG على لوحته.",
   "Task manager":
     "مدير المهام",
+  "The gala command, as tools for AI":
+    "أمر gala أدواتٍ للذكاء الاصطناعي",
+  "Every command described once, which gives the command line, its help and an MCP server: gala mcp lets an AI client call the commands that read (windows, processes, packages, gap reports). The ones that change the machine come next, each confirmed by gala itself.":
+    "كل أمر موصوف مرة واحدة، ومن هذا الوصف يأتي سطر الأوامر ومساعدته وخادم MCP: يتيح gala mcp لعميل ذكاء اصطناعي استدعاء الأوامر التي تقرأ فقط (النوافذ والعمليات والحزم وتقارير الثغرات). وتأتي بعدها الأوامر التي تغيّر الجهاز، ويؤكّد gala نفسه كلًّا منها.",
   "Windows apps, background processes and a Linux distribution's processes in one list.":
     "تطبيقات Windows وعمليات الخلفية وعمليات توزيعة Linux في قائمة واحدة.",
   "Performance":

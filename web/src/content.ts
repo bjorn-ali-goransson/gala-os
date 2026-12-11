@@ -231,6 +231,12 @@ export const componentGroups: ComponentGroup[] = [
         what: "One list for Windows and Linux processes alike, Linux ones grouped by distribution, with CPU, memory, performance graphs and “Not responding”, an End task button that works on either kind, a Statistics view with every thread's percentiles and what it is waiting on, and a Copy button that puts a view on the clipboard as text.",
       },
       {
+        name: "The gala command, as tools for AI",
+        path: "user/gala",
+        status: "building",
+        what: "Every command described once, which gives the command line, its help and an MCP server: gala mcp lets an AI client call the commands that read (windows, processes, packages, gap reports). The ones that change the machine come next, each confirmed by gala itself.",
+      },
+      {
         name: "Inspecting a process",
         status: "planned",
         what: "A process's threads with their stacks, its open handles, and a dump file, from the task manager.",
