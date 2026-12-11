@@ -84,5 +84,6 @@ place, ARCHITECTURE for design changes, PERF.md for numbers), and say
 what you found on the part's issue (#2 to #5, under #1). The Linux side
 merges the branch, runs its full gate (`cargo xtask test`, every
 scenario) and answers there. Run `cargo xtask lint` before each
-commit (the pre-commit hook does) and `cargo xtask lint --full` before
-each push (the pre-push hook does).
+commit (the hooks do, before a commit and before a push), and `cargo
+xtask lint --full` by hand before a pull request (no hook runs it: a
+hook does nothing heavy).

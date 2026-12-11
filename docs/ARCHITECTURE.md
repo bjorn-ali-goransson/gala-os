@@ -5640,9 +5640,10 @@ modules in `/boot`.
 runs on Windows, never shadows the system's DLLs). Exceptions: crate
 `user/testntdll` builds `ntdll.dll` (`testntdll.dll` in `user/bin`);
 `user/richedit` is the control behind both `riched20` and `msftedit`;
-crate `user/windows_ui` builds `windows.ui.dll` (Windows' Windows.UI.dll;
-a crate name has no dots: xtask's `plain_dll_name` ships it under its
-own name).
+crates `user/windows_ui` and `user/windows_storage` build
+`windows.ui.dll` and `windows.storage.dll` (Windows' Windows.UI.dll and
+windows.storage.dll; a crate name has no dots: xtask's `plain_dll_name`
+ships each under its own name).
 `testdll`, `testdll2` and `tlsdll` are test DLLs.
 
 | Role | DLLs |
@@ -5653,7 +5654,7 @@ own name).
 | crypto | bcrypt, bcryptprimitives, ncrypt, crypt32 |
 | networking | ws2_32 ("ws2_32.dll"), mswsock (forwarders to ws2_32), wsock32 (Winsock 1.1: forwarders to ws2_32 with the standard ordinals), iphlpapi, winhttp, wininet, urlmon, dhcpcsvc, netapi32, mpr, wldap32 |
 | UI | user32, gdi32, comctl32, comdlg32, uxtheme, msimg32, riched20, msftedit, oleacc, uiautomationcore ("Windows on the screen", "UI Automation"), msctf (input scopes, "Other DLLs"), gdiplus (GDI+'s flat API: bitmaps, PNG, solid fills, "Other DLLs"), windows.ui (Windows.UI.ViewManagement.UISettings, "Other DLLs") |
-| COM, shell | ole32, combase (forwarders to ole32), oleaut32, rpcrt4, shell32, shlwapi, xmllite, msxml6, mlang (Multi Language Support's code-page, script and font-link tables, "mlang"), appxdeploymentclient (Windows.Management.Deployment.PackageManager with no packages) |
+| COM, shell | ole32, combase (forwarders to ole32), oleaut32, rpcrt4, shell32, shlwapi, xmllite, msxml6, mlang (Multi Language Support's code-page, script and font-link tables, "mlang"), appxdeploymentclient (Windows.Management.Deployment.PackageManager with no packages), windows.storage (Windows.Security.EnterpriseData.ProtectionPolicyManager's factory) |
 | other | winmm, powrprof, version, dbghelp, pdh, setupapi, odbc32, xolehlp, webservices (Windows Web Services' XML reader, "Other DLLs"), wintrust, clusapi, resutils, msi (Windows Installer: nothing installed, and reading a database, "Other DLLs"), rstrtmgr (the Restart Manager, "Other DLLs"), wofutil (the Windows Overlay Filter's API: no filter, "Other DLLs"), sppc (the Software Protection Platform's client over gala's license store, "Other DLLs"), slc (the Software Licensing Client, sppc's API under its older name, "Other DLLs"), wldp (Windows Lockdown Policy: unlocked, no policy in force) |
 
 Programs in System32 beside the DLLs: `user/conhost` (conhost.exe,
@@ -8101,6 +8102,27 @@ What CoreCLR imports, and what UI Automation needs (`com_test`,
   load it by name: C++/WinRT's runtime looks RoGetActivationFactory,
   RoOriginateLanguageException and the rest up in combase.dll. Built
   for x64 and x86.
+- **Windows Runtime classes**: Windows.Security.EnterpriseData.
+  ProtectionPolicyManager (`user/windows_storage`, windows.storage.dll,
+  the DLL Windows registers it from; both registry views, from the
+  seed), the class a program asks whether a file, a buffer or an
+  identity is under Windows Information Protection before it opens or
+  saves anything -- Word's start-up asks for it, and used to be told the
+  class did not exist. Every member of the class is static, so the
+  factory is the whole of it: measured on the pinned build and kept by
+  `combase_test` (x64 and x86), it is its own IUnknown, IInspectable,
+  IActivationFactory and IAgileObject, refuses an IID nothing names with
+  the caller's pointer left NULL, is BaseTrust, has no runtime class
+  name of its own (E_ILLEGAL_METHOD_CALL: a factory is not an instance)
+  and makes no instance (ActivateInstance and RoActivateInstance are
+  both E_NOTIMPL). Not served yet, each refused with a row of its own so
+  that one run names which of them a program wanted: the four static
+  interfaces Windows' GetIids lists --
+  IProtectionPolicyManagerStatics to Statics4 -- and with them GetIids
+  itself, which answers the empty list where Windows names five; and
+  IMarshal, which Windows' factory answers and nothing inside one
+  process needs. An IID none of those names leaves a row carrying the
+  IID itself.
 - **Windows Runtime classes**: Windows.Management.Deployment.PackageManager
   (`user/appxdeploymentclient`, AppXDeploymentClient.dll, the DLL Windows
   registers it from; registered in both registry views by the seed),
@@ -9918,8 +9940,12 @@ HTTP on 127.0.0.1:8080.
   InternetAttemptConnect (ERROR_SUCCESS: no dial-up). The A functions
   ODT's setup.exe imports (`ansi.rs`): InternetOpenA (which Office's
   shared runtime looks up before the W one), InternetConnectA,
-  HttpOpenRequestA and HttpAddRequestHeadersA through the ANSI code page
-  into the W ones; InternetCrackUrlA on the caller's bytes (the
+  HttpOpenRequestA, HttpAddRequestHeadersA and HttpSendRequestA
+  through the ANSI code page into the W ones -- Office's shared
+  runtime builds its request out of the A functions end to end and
+  delay-loads the send, and a delay load that is not found has no
+  fallback, so an A function missing beside its W is a dead process
+  and not a fallback taken; InternetCrackUrlA on the caller's bytes (the
   delimiters are ASCII, so a URL widened byte by byte has its
   components at the same offsets whatever the code page); HttpQueryInfoA
   answers the header's bytes (the length without the NUL, or the bytes
@@ -15551,12 +15577,28 @@ stations and desktops a program creates are refused until stage 3).
   caller's context without a probe. 1024 bytes are read and 1025 are
   not. Windows reads a blob of that size and its service refuses
   filler with ERROR_INVALID_DATA; gala has no such service and takes
-  it, because there is no SLGetAuthenticationData and no other call
-  reads the data back (measured: the name does not resolve), so a blob
-  gala accepts and keeps nothing of leaves no state a caller can
-  observe to be wrong, where a refusal would be gala inventing a
-  verdict on bytes it never looked at. That one case is the only
-  answer the two do not share, and `sppc_test` leaves it to either. XrML
+  it, where a refusal would be gala inventing a verdict on bytes it
+  never looked at. That one case is the only answer the two do not
+  share, and `sppc_test` leaves it to either. One call does read that
+  authentication back, and it is not the name this paragraph used to
+  rule out: SLGetAuthenticationData does not resolve on Windows
+  (measured), but SLGetAuthenticationResult does, and slpublic.h
+  declares it -- a handle and two out parameters, the size and the
+  bytes, for the result an earlier SLAPI call set so that a caller can
+  check the integrity of that call's return data. Office's licensing
+  looks it up through Mso30win32client. Measured the same way: either
+  out parameter NULL is E_INVALIDARG before the handle is looked at (a
+  handle that was never opened, with both NULL, is E_INVALIDARG and
+  not the context mismatch it earns with them), a handle that is not
+  one past that is RPC_NT_SS_CONTEXT_MISMATCH, and a handle SLOpen
+  gave, on a machine where nothing has deposited a challenge, is
+  SL_E_AUTHN_CHALLENGE_NOT_SET with neither out parameter written --
+  a sentinel in each survives the call. gala keeps no blob and has no
+  service to verify one with, so the challenge is not set here by
+  construction and that answer is the true one rather than a stand in
+  for it; the mismatched key and the verification that could not be
+  done, the other two errors slpublic.h names, belong to a deposited
+  challenge and gala reaches neither. XrML
   signatures are not verified, where Windows refuses a license that is
   not signed (`sppc_test` runs its round trip only where its unsigned
   license is taken). A license file's id is a hash of its bytes (what
@@ -15762,6 +15804,13 @@ stations and desktops a program creates are refused until stage 3).
   raised, recorded per event: nothing changes these settings while
   gala runs. An interface asked for that it is not goes to the ledger
   (`windows.ui.dll!UISettings QueryInterface({iid})`).
+- windows.storage (`user/windows_storage`, x64 and x86;
+  `combase_test`, `wow64_combase_test`): the Windows Runtime class
+  Windows.Security.EnterpriseData.ProtectionPolicyManager, registered
+  under ActivatableClassId in both registry views (`registry.seed`).
+  A static factory and nothing below it, every member of the class
+  being static; the "Windows Runtime classes" section above says what
+  it answers and what it refuses.
 - msctf (`user/msctf`): SetInputScope and SetInputScopes, S_OK for a
   window and without effect (no text services to read them; Delphi's
   VCL calls them on its edit controls); the TSF COM objects are not
@@ -23866,7 +23915,9 @@ ROADMAP.
 - Struct layouts are written by hand, not generated with bindgen.
 - Bootloader-reclaimable memory is not reclaimed (it must not be reused
   until the boot info that lives there has been copied out).
-- No service process is ever started ("The service control manager").
+- No user-mode services process: the service control manager is the
+  kernel's, and a service that asks to share a process is run alone
+  instead, there being no host for it ("The service control manager").
 - No Windows drivers (ROADMAP Later, DR). The invariant they keep from
   the start: a third-party driver never runs unsupervised in gala's
   kernel address space; a driver crash restarts its host, and kernel

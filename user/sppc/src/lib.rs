@@ -156,6 +156,7 @@ const SL_E_LICENSE_FILE_NOT_INSTALLED: i32 = 0xc004_f011_u32 as i32;
 const SL_E_VALUE_NOT_FOUND: i32 = 0xc004_f012_u32 as i32;
 const SL_E_RIGHT_NOT_GRANTED: i32 = 0xc004_f013_u32 as i32;
 const SL_E_APPLICATION_POLICIES_MISSING: i32 = 0xc004_f072_u32 as i32;
+const SL_E_AUTHN_CHALLENGE_NOT_SET: i32 = 0xc004_f079_u32 as i32;
 const SL_E_APPLICATION_POLICIES_NOT_LOADED: i32 = 0xc004_f073_u32 as i32;
 const SL_E_PKEY_NOT_INSTALLED: i32 = 0xc004_f014_u32 as i32;
 const SL_E_INVALID_PRODUCT_KEY: i32 = 0xc004_f050_u32 as i32;
@@ -1442,13 +1443,16 @@ pub extern "system" fn SLUnregisterPlugin(handle: usize, plugin: *const u8) -> i
 /// What gala answers for a blob it cannot refuse on those grounds is
 /// S_OK, and that is a choice rather than a measurement, because the
 /// host's service decides it from the blob's contents and gala has no
-/// Software Protection service to decide anything. It is the honest
-/// answer here for a reason the export table gives: there is no
-/// SLGetAuthenticationData on Windows (measured: the name does not
-/// resolve), and no other sppc call reads the data back, so a blob
-/// gala accepts and drops leaves no state any caller can observe to be
-/// wrong. A refusal, by contrast, would be gala inventing a verdict on
-/// bytes it never looked at.
+/// Software Protection service to decide anything. A refusal, by
+/// contrast, would be gala inventing a verdict on bytes it never
+/// looked at.
+///
+/// What a caller can see of the blob afterwards is one call, and it is
+/// not the one this comment used to name: SLGetAuthenticationData does
+/// not resolve on Windows (measured), but SLGetAuthenticationResult
+/// does, and slpublic.h declares it. gala keeps no blob, so what that
+/// getter answers is SL_E_AUTHN_CHALLENGE_NOT_SET -- the challenge is
+/// not set, which stays true here however many blobs were accepted.
 ///
 /// The name missing is what Word reached next: the licensing stack
 /// delay-loads it, a delay load that resolves to nothing is
@@ -1471,9 +1475,63 @@ pub extern "system" fn SLSetAuthenticationData(handle: usize, cb: u32, data: *co
     if !valid(handle) {
         return record(F, "not a handle", RPC_NT_SS_CONTEXT_MISMATCH);
     }
-    // Nothing reads the data back: there is no SLGetAuthenticationData,
-    // so there is no state to keep and none to be wrong about.
+    // The blob is not kept: SLGetAuthenticationResult below says so
+    // rather than a later call finding something gala made up.
     record(F, "no service to authenticate to", S_OK)
+}
+
+/// SLGetAuthenticationResult(hSLC, pcbValue, ppbValue): the result of
+/// the authentication an earlier SLAPI call set, which a caller uses to
+/// check the integrity of that call's return data (slpublic.h, the SDK
+/// of the pinned build, which declares the three arguments and the
+/// three errors). Office's licensing looks it up through
+/// Mso30win32client and gala had it not, so the delay load resolved to
+/// nothing and Office.Licensing.FullValidation ended with
+/// ERROR_PROC_NOT_FOUND (ROADMAP OF).
+///
+/// What Windows answers was measured by calling its own export (an
+/// unelevated process, the privilege Office's licensing runs at), never
+/// by reading its code:
+///
+/// - a NULL handle is E_INVALIDARG;
+/// - either out pointer NULL is E_INVALIDARG, and that is decided
+///   before the handle is looked at: a handle that was never opened,
+///   with both out pointers NULL, is E_INVALIDARG and not the context
+///   mismatch it earns with them;
+/// - a handle that is not one (never opened, or closed), past that, is
+///   RPC_NT_SS_CONTEXT_MISMATCH, from the RPC context handle sppsvc
+///   keeps, as for the setter;
+/// - a handle SLOpen gave, with both out pointers, on a machine where
+///   nothing has deposited a challenge, is
+///   SL_E_AUTHN_CHALLENGE_NOT_SET, and neither out parameter is
+///   written: a sentinel in each survives the call.
+///
+/// gala keeps no blob (SLSetAuthenticationData above) and has no
+/// service to verify one with, so the challenge is not set here by
+/// construction and that measured answer is the true one, not a stand
+/// in for it. The other two errors slpublic.h names are what a
+/// deposited challenge earns -- a mismatched key, or a verification
+/// that could not be done -- and gala reaches neither.
+#[unsafe(no_mangle)]
+pub extern "system" fn SLGetAuthenticationResult(
+    handle: usize,
+    size: *mut u32,
+    data: *mut *mut u8,
+) -> i32 {
+    const F: &str = "SLGetAuthenticationResult";
+    if handle == 0 {
+        return record(F, "invalid argument", E_INVALIDARG);
+    }
+    if size.is_null() || data.is_null() {
+        return record(F, "invalid argument", E_INVALIDARG);
+    }
+    if !valid(handle) {
+        return record(F, "not a handle", RPC_NT_SS_CONTEXT_MISMATCH);
+    }
+    // Neither out parameter is written: Windows leaves both alone for
+    // this answer, and a caller that reads them anyway reads what it
+    // had.
+    record(F, "no challenge is set", SL_E_AUTHN_CHALLENGE_NOT_SET)
 }
 
 /// DllMain (the entry point our link flags name).

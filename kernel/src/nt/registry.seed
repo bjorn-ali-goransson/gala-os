@@ -225,6 +225,15 @@
 "ActivationType"=dword:0
 "Threading"=dword:0
 "TrustLevel"=dword:0
+; ProtectionPolicyManager: whether a file, a buffer or an identity is
+; under Windows Information Protection (user/windows_storage; Word's
+; start-up asks for it). Windows registers the class from
+; windows.storage.dll, and so does gala.
+[\Registry\Machine\SOFTWARE\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Security.EnterpriseData.ProtectionPolicyManager]
+"DllPath"=expand:%SystemRoot%\System32\windows.storage.dll
+"ActivationType"=dword:0
+"Threading"=dword:0
+"TrustLevel"=dword:0
 ; UISettings: the system's colours and UI preferences (user/windows_ui;
 ; ODT's setup.exe colours its window with them).
 [\Registry\Machine\SOFTWARE\Microsoft\WindowsRuntime\ActivatableClassId\Windows.UI.ViewManagement.UISettings]
@@ -324,6 +333,15 @@
 ; Office Deployment Tool's setup.exe asks it; user/appxdeploymentclient).
 [\Registry\Machine\SOFTWARE\WOW6432Node\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Management.Deployment.PackageManager]
 "DllPath"=expand:%SystemRoot%\System32\AppXDeploymentClient.dll
+"ActivationType"=dword:0
+"Threading"=dword:0
+"TrustLevel"=dword:0
+; ProtectionPolicyManager: whether a file, a buffer or an identity is
+; under Windows Information Protection (user/windows_storage; Word's
+; start-up asks for it). Windows registers the class from
+; windows.storage.dll, and so does gala.
+[\Registry\Machine\SOFTWARE\WOW6432Node\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Security.EnterpriseData.ProtectionPolicyManager]
+"DllPath"=expand:%SystemRoot%\System32\windows.storage.dll
 "ActivationType"=dword:0
 "Threading"=dword:0
 "TrustLevel"=dword:0

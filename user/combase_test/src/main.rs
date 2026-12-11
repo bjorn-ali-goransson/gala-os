@@ -32,6 +32,20 @@
 //!   IPackageManager9 (`info` lines: FindProvisionedPackages and
 //!   GetPackageStubPreference of the Store Office's family, Windows'
 //!   answers not measured yet);
+//! - Windows.Security.EnterpriseData.ProtectionPolicyManager (present
+//!   on every Windows; Word's start-up asks for it, and gala serves it
+//!   from windows.storage.dll as Windows does, user/windows_storage):
+//!   the factory is handed over, is its own IUnknown, IInspectable,
+//!   IActivationFactory and IAgileObject, refuses an IID nothing names
+//!   with a NULL output, is BaseTrust, has no runtime class name of its
+//!   own (E_ILLEGAL_METHOD_CALL, a factory not being an instance) and
+//!   makes no instance (E_NOTIMPL: every member of the class is
+//!   static). GetIids is answered, and how many interfaces it names is
+//!   an `info` line rather than a check, because Windows names five
+//!   (IActivationFactory and the four static ones) where gala serves no
+//!   static interface yet; whether each of those four is answered is an
+//!   `info` line for the same reason, and under gala each asking leaves
+//!   a row naming the interface the program wanted;
 //! - errors: RoGetErrorReportingFlags E_POINTER without an output and
 //!   RO_ERROR_REPORTING_USESETERRORINFO at start; RoOriginateErrorW FALSE
 //!   for S_OK, TRUE for a failure, whose restricted error object
@@ -93,6 +107,7 @@ unsafe extern "system" {
     fn CoEnableCallCancellation(reserved: *mut c_void) -> HResult;
     fn CoDisableCallCancellation(reserved: *mut c_void) -> HResult;
     fn CoCancelCall(thread: u32, timeout: u32) -> HResult;
+    fn CoTaskMemFree(p: *mut c_void);
 }
 
 #[cfg_attr(
@@ -181,6 +196,23 @@ const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> Guid {
 }
 
 const IID_IACTIVATIONFACTORY: Guid = guid(0x35, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+const IID_IUNKNOWN: Guid = guid(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+const IID_IINSPECTABLE: Guid =
+    guid(0xaf86e2e0, 0xb12d, 0x4c6a, [0x9c, 0x5a, 0xd7, 0xaa, 0x65, 0x10, 0x1e, 0x90]);
+const IID_IAGILEOBJECT: Guid =
+    guid(0x94ea2b94, 0xe9cc, 0x49e0, [0xc0, 0xff, 0xee, 0x64, 0xca, 0x8f, 0x5b, 0x90]);
+/// An IID nothing names, to see a refusal rather than assume one.
+const IID_NOBODY: Guid =
+    guid(0x1f0c9a71, 0x5b25, 0x4d9a, [0x97, 0x3e, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+/// ProtectionPolicyManager's four static interfaces, in the order
+/// Windows' GetIids names them (IProtectionPolicyManagerStatics to
+/// Statics4). Every member of the class is on one of these.
+const IID_PROTECTION_STATICS: [Guid; 4] = [
+    guid(0xc0bffc66, 0x8c3d, 0x4d56, [0x88, 0x04, 0xc6, 0x8f, 0x0a, 0xd3, 0x2e, 0xc5]),
+    guid(0xb68f9a8c, 0x39e0, 0x4649, [0xb2, 0xe4, 0x07, 0x0a, 0xb8, 0xa5, 0x79, 0xb3]),
+    guid(0x48ff9e8c, 0x6a6f, 0x4d9f, [0xbc, 0xed, 0x18, 0xab, 0x53, 0x7a, 0xa0, 0x15]),
+    guid(0x20b794db, 0xccbd, 0x490f, [0x8c, 0x83, 0x49, 0xcc, 0xb7, 0x7a, 0xea, 0x6c]),
+];
 /// {9A7D4B65-5E8F-4FC7-A2E5-7F6925CB8B53}
 const IID_IPACKAGEMANAGER: Guid =
     guid(0x9a7d4b65, 0x5e8f, 0x4fc7, [0xa2, 0xe5, 0x7f, 0x69, 0x25, 0xcb, 0x8b, 0x53]);
@@ -625,6 +657,8 @@ fn release(obj: *mut c_void) -> u32 {
 
 static MISSING: [u16; 15] = wide(b"Does.Not.Exist");
 static PACKAGE_MANAGER: [u16; 45] = wide(b"Windows.Management.Deployment.PackageManager");
+static PROTECTION_POLICY: [u16; 56] =
+    wide(b"Windows.Security.EnterpriseData.ProtectionPolicyManager");
 /// The Store (MSIX) Office's package family.
 static OFFICE_FAMILY: [u16; 39] = wide(b"Microsoft.Office.Desktop_8wekyb3d8bbwe");
 
@@ -796,6 +830,115 @@ fn package_manager(c: &mut Checks) -> Result<(), u32> {
     Ok(())
 }
 
+/// Windows.Security.EnterpriseData.ProtectionPolicyManager: the
+/// factory of a class whose every member is static. Measured on the
+/// pinned build before gala served the class; the header comment says
+/// which answers are checks and which are `info` lines, and why.
+fn protection_policy(c: &mut Checks) -> Result<(), u32> {
+    const E_NOTIMPL: HResult = 0x8000_4001u32 as i32;
+    const E_NOINTERFACE: HResult = 0x8000_4002u32 as i32;
+    /// E_ILLEGAL_METHOD_CALL: GetRuntimeClassName of a factory.
+    const E_ILLEGAL_METHOD_CALL: HResult = 0x8000_000eu32 as i32;
+    let mut header: Header = [0; _];
+    let class = reference(&PROTECTION_POLICY, &mut header);
+    let mut factory: *mut c_void = null_mut();
+    // SAFETY: the test's strings and outputs; COM objects as documented.
+    unsafe {
+        c.hr(RoInitialize(RO_INIT_MULTITHREADED), S_OK)?;
+        c.hr(RoGetActivationFactory(class, &IID_IACTIVATIONFACTORY, &mut factory), S_OK)?;
+        c.ok(!factory.is_null(), 0)?;
+
+        // The factory is its own IUnknown, IInspectable,
+        // IActivationFactory and IAgileObject.
+        for iid in [IID_IUNKNOWN, IID_IINSPECTABLE, IID_IACTIVATIONFACTORY, IID_IAGILEOBJECT] {
+            let mut other: *mut c_void = null_mut();
+            let hr = com_call!(
+                factory,
+                0,
+                fn(*const Guid, *mut *mut c_void) -> HResult,
+                &iid,
+                &mut other
+            );
+            c.hr(hr, S_OK)?;
+            c.ok(!other.is_null(), 0)?;
+            release(other);
+        }
+        // An IID nothing names: refused, with the caller's pointer NULL.
+        let mut other: *mut c_void = core::ptr::dangling_mut::<c_void>();
+        let hr = com_call!(
+            factory,
+            0,
+            fn(*const Guid, *mut *mut c_void) -> HResult,
+            &IID_NOBODY,
+            &mut other
+        );
+        c.hr(hr, E_NOINTERFACE)?;
+        c.ok(other.is_null(), other as u64)?;
+
+        // IInspectable: BaseTrust, and no runtime class name of its own.
+        let mut level = 7i32;
+        c.hr(com_call!(factory, 5, fn(*mut i32) -> HResult, &mut level), S_OK)?;
+        c.ok(level == 0, level as u32 as u64)?;
+        let mut name: HString = core::ptr::dangling_mut::<c_void>();
+        c.hr(com_call!(factory, 4, fn(*mut HString) -> HResult, &mut name), E_ILLEGAL_METHOD_CALL)?;
+
+        // GetIids is answered; how many it names is Windows' business
+        // (five) and gala's (none yet), so the count is an info line.
+        let mut count = u32::MAX;
+        let mut iids: *mut Guid = null_mut();
+        c.hr(
+            com_call!(factory, 3, fn(*mut u32, *mut *mut Guid) -> HResult, &mut count, &mut iids),
+            S_OK,
+        )?;
+        Line::new()
+            .s(NAME.as_bytes())
+            .s(b": info ProtectionPolicyManager GetIids count ")
+            .dec(u64::from(count))
+            .s(b"\r\n")
+            .print();
+        if !iids.is_null() {
+            CoTaskMemFree(iids.cast());
+        }
+
+        // The four static interfaces: answered on Windows, refused here
+        // until one of them is written, so each is an info line and, in
+        // gala, a row naming the interface the program asked for.
+        for (i, iid) in IID_PROTECTION_STATICS.iter().enumerate() {
+            let mut statics: *mut c_void = null_mut();
+            let hr = com_call!(
+                factory,
+                0,
+                fn(*const Guid, *mut *mut c_void) -> HResult,
+                iid,
+                &mut statics
+            );
+            if hr == S_OK && !statics.is_null() {
+                release(statics);
+            }
+            Line::new()
+                .s(NAME.as_bytes())
+                .s(b": info ProtectionPolicyManager statics ")
+                .dec(i as u64 + 1)
+                .s(b" ")
+                .hex(hr as u32 as u64)
+                .s(b"\r\n")
+                .print();
+        }
+
+        // No instance to make: every member of the class is static.
+        let mut instance: *mut c_void = core::ptr::dangling_mut::<c_void>();
+        c.hr(com_call!(factory, 6, fn(*mut *mut c_void) -> HResult, &mut instance), E_NOTIMPL)?;
+        c.ok(instance.is_null(), instance as u64)?;
+        instance = core::ptr::dangling_mut::<c_void>();
+        c.hr(RoActivateInstance(class, &mut instance), E_NOTIMPL)?;
+        c.ok(instance.is_null(), instance as u64)?;
+
+        release(factory);
+        RoUninitialize();
+    }
+    Ok(())
+}
+
 fn errors(c: &mut Checks) -> Result<(), u32> {
     static MESSAGE: [u16; 10] = wide(b"gala test");
     let mut flags = 0;
@@ -861,6 +1004,7 @@ fn run() -> Result<(), u32> {
     concat_compare_trim(&mut c)?;
     activation(&mut c)?;
     package_manager(&mut c)?;
+    protection_policy(&mut c)?;
     errors(&mut c)?;
     cancellation(&mut c)?;
     Ok(())

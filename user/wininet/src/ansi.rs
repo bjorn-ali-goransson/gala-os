@@ -1,7 +1,8 @@
 //! The ANSI functions ODT's setup.exe imports beside the W ones, and the
 //! session opener Office's shared runtime looks up before the W one:
-//! InternetOpenA, InternetConnectA, HttpOpenRequestA and
-//! HttpAddRequestHeadersA take their strings through the ANSI code page
+//! InternetOpenA, InternetConnectA, HttpOpenRequestA,
+//! HttpAddRequestHeadersA and HttpSendRequestA take their strings
+//! through the ANSI code page
 //! (MultiByteToWideChar, CP_ACP) into the W functions; InternetCrackUrlA cracks the caller's bytes
 //! (pointers into its URL, or copies); HttpQueryInfoA answers text as the
 //! header's bytes (the length without the NUL, or
@@ -14,8 +15,8 @@ use http_client::request::QUERY_CUSTOM;
 use http_client::url::UrlComponentsA;
 
 use crate::{
-    DLL, ERROR_INVALID_PARAMETER, HttpAddRequestHeadersW, HttpOpenRequestW, InternetConnectW,
-    InternetOpenW, SCHEMES, done, missing, request_of,
+    DLL, ERROR_INVALID_PARAMETER, HttpAddRequestHeadersW, HttpOpenRequestW, HttpSendRequestW,
+    InternetConnectW, InternetOpenW, SCHEMES, done, missing, request_of,
 };
 
 #[cfg_attr(
@@ -193,6 +194,27 @@ pub extern "system" fn HttpAddRequestHeadersA(
     match widen(headers, if len == u32::MAX { None } else { Some(len as usize) }) {
         // The widened text ends with its NUL: -1 takes it to there.
         Ok(text) => HttpAddRequestHeadersW(h, ptr(&text), u32::MAX, modifiers),
+        Err(e) => done(Err(e)),
+    }
+}
+
+/// HttpSendRequestA: the headers through the ANSI code page, the body
+/// bytes as they are. Office's shared runtime builds its request
+/// entirely out of the A functions and delay-loads this one, and a
+/// delay load that is not found has no fallback: Word's startup used to
+/// end here (ROADMAP OF).
+#[unsafe(no_mangle)]
+pub extern "system" fn HttpSendRequestA(
+    h: usize,
+    headers: *const u8,
+    headers_length: u32,
+    optional: *const u8,
+    optional_length: u32,
+) -> i32 {
+    let len = if headers_length == u32::MAX { None } else { Some(headers_length as usize) };
+    match widen(headers, len) {
+        // The widened text ends with its NUL: -1 takes it to there.
+        Ok(text) => HttpSendRequestW(h, ptr(&text), u32::MAX, optional, optional_length),
         Err(e) => done(Err(e)),
     }
 }

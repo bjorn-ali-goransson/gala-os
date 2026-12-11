@@ -193,11 +193,18 @@ page measures the same bytes.
   file, line and analyzer; fix the code, or for `event-reset` justify
   the site with `// lint(event-reset): <reason>`, or for `wait-site`
   add the reviewed site to `WAIT_SITES` with the review's reason.
-- Before a push the pre-push hook runs `cargo xtask lint --full`: the
-  same, then every command of CI's Clippy step, read from
-  `.github/workflows/ci.yml` (add a crate's line there and the hook
-  runs it too). It names the commands that failed; fix them rather than
-  pushing with `--no-verify`.
+- The pre-push hook runs the same `cargo xtask lint`, and nothing
+  heavier. A hook is a convenience, not a gate anything may depend on:
+  it runs on one machine, it is off in a fresh checkout until an xtask
+  run enables it, and `--no-verify` turns it off; so what must hold for
+  a change to land belongs in CI, and a hook stays cheap enough that
+  skipping it is never worth it.
+- `cargo xtask lint --full` is that plus every command of CI's Clippy
+  step, read from `.github/workflows/ci.yml` (add a crate's line there
+  and this runs it too). It names the commands that failed. Run it by
+  hand before opening a pull request, and when a change touches a
+  crate's lints or adds a crate -- it is minutes, which is why no hook
+  runs it, and it is still cheaper than finding the same thing in CI.
 - **A long message goes on one source line.** rustfmt here rewrites a
   `\`-newline continuation inside a string literal by joining the
   lines and keeping the indentation, so a sentence written over three
