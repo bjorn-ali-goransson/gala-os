@@ -22,6 +22,22 @@
 //! thread's last calls must name that call and the write of the line
 //! above it, each with its status.
 //!
+//! With the argument `chatty` (and ntdll, scenario `crash_chatty`) it
+//! registers a vectored handler that makes more system calls than the
+//! crash report's account of the last calls has room for and then passes
+//! the exception on, so the access violation still ends the process.
+//! This is what a real program's handler does -- Office's walks the
+//! stack and writes a crash record of its own under
+//! `Software\Microsoft\Office\Common\CrashPersistence`, dozens of
+//! calls (ROADMAP OF) -- and it used to leave the report describing the
+//! handler: the calls before the fault had been pushed out of the flight
+//! recorder's ring by the time the report was written, so the account
+//! named a registry value absent and then written, which reads as the
+//! fault's cause and is the crash's own record. So the report must
+//! account for the calls before the exception and say how many came
+//! after, and the distinctive call this makes just before faulting -- a
+//! close of a value that is not a handle -- must be in it.
+//!
 //! With the argument `apc` (and ntdll, scenario `crash_apc`) another
 //! thread decides the death: the main thread queues a user APC into a
 //! worker waiting alertably, and the APC's routine raises a code nothing
@@ -646,6 +662,55 @@ extern "system" fn passing_continue(_pointers: *mut u8) -> i32 {
     EXCEPTION_CONTINUE_SEARCH
 }
 
+/// How many calls `chattering` makes: more than the crash report keeps
+/// (`flight::CALLS`, 24), so that a report which read the recorder when
+/// it was written would have nothing but these to show.
+const CHATTER: usize = 40;
+
+/// The vectored handler of `chatty`: it makes `CHATTER` calls and then
+/// passes the exception on, so the process still ends with the access
+/// violation. What the report must show is the calls before the fault,
+/// not these.
+extern "system" fn chattering(_pointers: *mut u8) -> i32 {
+    for _ in 0..CHATTER {
+        ntrt::print("crash: the handler is busy\r\n");
+    }
+    EXCEPTION_CONTINUE_SEARCH
+}
+
+/// `chatty`: a fault past a handler that makes more calls than the
+/// report's account of the last calls has room for. The account must
+/// still be the calls before the exception (ROADMAP OF: Office's handler
+/// is what made this matter).
+fn chatty() -> u32 {
+    let add = find_ntdll().and_then(|n| find_export(n, b"RtlAddVectoredExceptionHandler"));
+    let Some(add) = add else {
+        ntrt::print("crash: no vectored handler to register\r\n");
+        return 2;
+    };
+    // SAFETY: the documented signature (First, Handler), returning the
+    // cookie the handler is withdrawn with (null: refused).
+    let add: extern "system" fn(u32, usize) -> usize = unsafe { core::mem::transmute(add) };
+    if add(0, chattering as *const () as usize) == 0 {
+        ntrt::print("crash: the vectored handler was refused\r\n");
+        return 2;
+    }
+    // The call the report must name: STATUS_INVALID_HANDLE from a value
+    // that is not a handle, made just before the fault.
+    if let Some(close) = find_ntdll().and_then(|n| find_export(n, b"NtClose")) {
+        // SAFETY: NtClose's signature; the value is deliberately not a
+        // handle, which it answers STATUS_INVALID_HANDLE for.
+        let close: unsafe extern "system" fn(usize) -> u32 = unsafe { core::mem::transmute(close) };
+        // SAFETY: as above.
+        unsafe { close(0x1234) };
+    }
+    ntrt::print("crash: writing to address 0 past a handler that makes many calls\r\n");
+    // SAFETY: deliberately invalid; this faults and never returns.
+    unsafe { core::ptr::write_volatile(core::ptr::null_mut::<u32>(), 1) };
+    ntrt::print("crash: still alive?!\r\n");
+    1
+}
+
 /// `vectored`: an exception every kind of handler is asked about and
 /// none takes, with no top-level filter under them. What the report has
 /// to say is that the search was asked everywhere it could be, because
@@ -876,6 +941,9 @@ fn main() -> u32 {
     }
     if arg_is(*b"vectored") {
         return vectored();
+    }
+    if arg_is(*b"chatty") {
+        return chatty();
     }
     if arg_is(*b"region") {
         return region();

@@ -1336,9 +1336,12 @@ again; ARCHITECTURE "Threads and scheduling"). A Linux call's number carries bit
 (`flight::LINUX`) and is named from the machine's Linux table (x86-64's
 or aarch64's), an NT call's from NT's. Printed merged by time as
 `flight:` lines (service names, pid and tid on system calls) after a
-panic, in a watchdog report and in the state dump. A crash report reads
+panic, in a watchdog report and in the state dump. A crash report shows
 the same records for the crashing thread alone, as the calls it made
-last (below). Invariant: a call's end is matched to it by thread id
+last (below), taken when the exception is taken and not read when the
+report is written: what runs in between is the program's own handler, and
+how many calls it makes is not gala's to bound (`flight::CALLS`,
+`crashreport::Note`). Invariant: a call's end is matched to it by thread id
 (and number), never by where it lies in a ring. A call that blocks or is
 preempted resumes on whichever CPU picks its thread, so its
 `syscall-done` can be on another CPU's ring, and other threads' records
@@ -1722,13 +1725,52 @@ The note reads the deeper stack a page's part at a time, as every
 delivered exception takes one. The report then says what the thread was
 doing: `thread 16's last calls, oldest first: NtWriteFile=0x00000000,
 NtQueryVirtualMemory=0x00000000 x17, NtClose=0xc0000008,
-GalaUnhandledException=0x00000000`, the last 24 system calls the flight
+GalaUnhandledException (no return yet)`, the last 24 system calls the flight
 recorder kept for that thread (above), each with the status it ended
 with, `(no return yet)` for one that had not, and a run of the same call
 and status as one entry with its count. An exception a program raises
 itself can carry nothing else at all -- Office's 0xE0000002 names no
 parameters -- and then what the thread called last is the only account
 of what it gave up on. Scenario `crash_raise` pins it.
+
+**The account stops at the exception, and what came after it is
+counted.** The note takes the calls when the exception is taken
+(`crashreport::Note::new`); the report prints what the note took and
+adds `and N calls after it, which are the program's own handling of the
+exception and not its cause` when the thread made any. Reading the
+recorder when the report is written instead gave the handler's calls and
+not the crash's: a program's handler runs in between, and a real one is
+not quiet -- Office's walks the stack and writes a crash record of its
+own under `Software\Microsoft\Office\Common\CrashPersistence`, dozens
+of calls, which pushed every call before the fault out of the ring and
+left Word's report naming a registry value absent and then written. That
+reads as the fault's cause and is the crash's own record (ROADMAP OF).
+What mends it is when the calls are read and not how many are kept: more
+slots would be a count chosen against one handler -- eleven in a
+`crash_raise` run, which is what 24 was sized against -- and no count at
+all for another program's. The same bound by time is passed when the
+report names a second thread's calls, because that thread runs on while
+the dying one is being reported: the thread that queued an APC
+(`crash_apc`) is shown the calls it had made by the exception and not the
+ones it went on to make. The bound holds for the calls' ends as well,
+which are kept in a buffer of their own that holds the latest of them: an
+end after the cut belongs to a call after the cut, and keeping it would
+crowd out the end of a call before it -- the status the account is for. A
+call whose end is not in the records when they are read has none to show,
+and the call that reports an exception never does, being the one the note
+is taken inside: `GalaUnhandledException (no return yet)` closes a raised
+exception's account. Scenario
+`crash_chatty`: a fault past a handler that makes forty calls, whose
+report must still name the close of a value that is not a handle and the
+write before it. A note ntdll makes of an exception no handler took is
+taken when ntdll reports it, after the dispatch, so for a raised
+exception the dispatch's own calls are in the account either way, and
+the call the exception is reported by is
+itself the one the note is taken inside: `GalaUnhandledException (no
+return yet)` is the last entry of such an account, not a call that hung.
+`crash_apc`'s victim shows what the cut buys even there -- the alertable
+wait it was in is back in its account, as the last thing that fits past
+the dispatch's 21 lookups.
 
 An access violation's next question is what was at the address, and
 neither the registers nor the program can answer it. The report reads
@@ -2163,12 +2205,13 @@ crash report:   thread 8's last calls, oldest first: ..., NtWriteFile=0x00000000
 - The queueing thread's last calls come from the flight recorder, by
   tid, exactly as the dying thread's do; a thread whose calls have
   fallen out of the ring has no line.
-- The dying thread's own last calls can say nothing at all: dispatching
-  the exception the APC raised looks up unwind data frame by frame, and
-  those calls crowd out everything the thread did before (`crash_apc`:
-  21 of them, and not the alertable wait left). The queueing thread's
-  ring holds no dispatch, so its calls are the ones that explain the
-  death.
+- The dying thread's own last calls barely reach past the dispatch:
+  raising the exception the APC carried looks up unwind data frame by
+  frame, 21 calls of `crash_apc`'s 24, and the alertable wait the thread
+  was in is the last thing that fits (it fits at all only because the
+  account stops at the exception). They say what it was doing and not who
+  raised it. The queueing thread's ring holds no dispatch, so its calls
+  are the ones that explain the death.
 
 Scenario `crash_apc`: a worker waits alertably, the main thread closes a
 handle that is not one and queues an APC that raises a code nothing

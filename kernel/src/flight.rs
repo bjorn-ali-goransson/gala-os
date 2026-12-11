@@ -128,9 +128,20 @@ pub struct Call {
     pub status: Option<u32>,
 }
 
-/// Calls kept for a crash report: enough to say what a thread was doing
-/// before the exception, over the calls the dispatcher's own search adds
-/// after it (eleven in a `crash_raise` run).
+/// Calls kept for a crash report: what a thread was doing before the
+/// exception.
+///
+/// The note takes them when the exception is taken
+/// (`nt::crashreport::Note::new`) and the report prints what the note
+/// took, because what runs in between is the program's own handler and
+/// how much it does is not gala's to bound: Office's walks the stack and
+/// writes a crash record of its own under
+/// `Software\Microsoft\Office\Common\CrashPersistence`, dozens of
+/// calls, which left every call before the fault out of the ring and the
+/// report describing the handler instead (ROADMAP OF). A count chosen
+/// against one program's handler -- eleven in a `crash_raise` run -- is
+/// no count at all for another's, so the cut is by time and not by
+/// number (scenario `crash_chatty`).
 pub const CALLS: usize = 24;
 
 /// Call ends kept while pairing them with their calls: one per call kept,
@@ -138,16 +149,32 @@ pub const CALLS: usize = 24;
 /// from, whose end comes after the calls inside it).
 const ENDS: usize = CALLS + 8;
 
-/// The last calls of thread `tid` in `rings`, oldest first, into `out`;
-/// the count written. A call's status is the `syscall-done` record of the
-/// same thread and number that followed it in time, on any CPU: a call
-/// that blocks or is preempted resumes on whichever CPU picks its thread,
-/// and other threads' records come between its start and its end even on
-/// one CPU. A call with no such end had not returned when the records were
-/// read (the call the thread died in, one a frame above is still in, or one
-/// that does not return, as NtContinue).
+/// The last calls of thread `tid` in `rings` that started at or before
+/// `until` (ns), oldest first, into `out`; the count written. A call's
+/// status is the `syscall-done` record of the same thread and number that
+/// followed it in time, on any CPU: a call that blocks or is preempted
+/// resumes on whichever CPU picks its thread, and other threads' records
+/// come between its start and its end even on one CPU. A call with no such
+/// end had not returned when the records were read (the call the thread
+/// died in, one a frame above is still in, or one that does not return,
+/// as NtContinue).
+///
+/// `until` holds for the ends as well as the calls, because the ends are
+/// kept in a buffer of their own that holds the latest of them: an end
+/// after the cut belongs to a call after the cut, and keeping it would
+/// crowd out the end of a call before it, which is the status the
+/// account is for (the host test below). A call whose end is not in the
+/// records when they are read has none to show -- the call that reports
+/// an exception never does, being the one the note is taken inside. It
+/// is how a crash report's account stays the calls before the exception;
+/// pass `u64::MAX` for everything kept.
 #[cfg_attr(host_std, allow(dead_code))]
-fn calls_of<'a>(rings: impl Iterator<Item = &'a Ring>, tid: u64, out: &mut [Call]) -> usize {
+fn calls_of<'a>(
+    rings: impl Iterator<Item = &'a Ring>,
+    tid: u64,
+    out: &mut [Call],
+    until: u64,
+) -> usize {
     // The latest of `item` by its time into `kept` (holding `*n`).
     fn keep<T: Copy>(kept: &mut [T], n: &mut usize, item: T, at: impl Fn(&T) -> u64) {
         if *n < kept.len() {
@@ -167,11 +194,11 @@ fn calls_of<'a>(rings: impl Iterator<Item = &'a Ring>, tid: u64, out: &mut [Call
     for ring in rings {
         for (at, kind, a, b) in ring.records() {
             match kind {
-                k if k == Kind::Syscall as u8 && b == tid => {
+                k if k == Kind::Syscall as u8 && b == tid && at <= until => {
                     let call = Call { at, number: a & 0xffff_ffff, status: None };
                     keep(out, &mut n, call, |c| c.at);
                 }
-                k if k == Kind::SyscallDone as u8 && a >> 32 == tid => {
+                k if k == Kind::SyscallDone as u8 && a >> 32 == tid && at <= until => {
                     keep(&mut ends[..room], &mut m, (at, a & 0xffff_ffff, b as u32), |e| e.0);
                 }
                 _ => {}
@@ -196,18 +223,49 @@ fn calls_of<'a>(rings: impl Iterator<Item = &'a Ring>, tid: u64, out: &mut [Call
     n
 }
 
-/// The last calls of thread `tid` on every CPU, oldest first (the crash
-/// report: what the thread was doing before it died, which an exception
-/// a program raises itself leaves nothing else to go on).
+/// The last calls of thread `tid` on every CPU that started at or before
+/// `until`, oldest first (the crash report: what the thread was doing
+/// before the exception, which an exception a program raises itself
+/// leaves nothing else to go on).
 #[cfg(not(any(test, host_std)))]
-pub fn thread_calls(tid: u64, out: &mut [Call]) -> usize {
-    calls_of(RINGS.iter(), tid, out)
+pub fn thread_calls(tid: u64, out: &mut [Call], until: u64) -> usize {
+    calls_of(RINGS.iter(), tid, out, until)
 }
 
 /// Host unit tests and gala-um: nothing is kept, so there is nothing to
 /// say.
 #[cfg(any(test, host_std))]
-pub fn thread_calls(_tid: u64, _out: &mut [Call]) -> usize {
+pub fn thread_calls(_tid: u64, _out: &mut [Call], _until: u64) -> usize {
+    0
+}
+
+/// How many calls thread `tid` made after `since` (ns): the ones a crash
+/// report's account leaves out, which are the program's own handler's.
+/// The report says how many there were, so that an account which stops at
+/// the exception reads as deliberate rather than as all the thread did.
+#[cfg(not(any(test, host_std)))]
+pub fn calls_since(tid: u64, since: u64) -> usize {
+    RINGS
+        .iter()
+        .flat_map(|ring| ring.records())
+        .filter(|&(at, kind, _, b)| kind == Kind::Syscall as u8 && b == tid && at > since)
+        .count()
+}
+
+#[cfg(any(test, host_std))]
+pub fn calls_since(_tid: u64, _since: u64) -> usize {
+    0
+}
+
+/// Now, as the records are stamped: what a note's account of the calls is
+/// cut at (0 where nothing is kept, as in the host unit tests).
+#[cfg(not(any(test, host_std)))]
+pub fn now_ns() -> u64 {
+    crate::time::raw_monotonic_ns()
+}
+
+#[cfg(any(test, host_std))]
+pub fn now_ns() -> u64 {
     0
 }
 
@@ -534,6 +592,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_calls_kept_are_the_ones_before_the_exception() {
+        // Thread 16 opens a key that is not there, then faults, and its
+        // own handler makes more calls than there is room for -- which is
+        // what Office's does (it walks the stack and writes a crash
+        // record of its own: scenario `crash_chatty`). Cut at the fault,
+        // the account is the call before it; uncut, the handler's calls
+        // are the whole of it and the report says nothing about the crash.
+        let ring = Ring::new();
+        ring.push(10, Kind::Syscall, 0x12, 16);
+        ring.push(20, Kind::SyscallDone, 0x12 | 16 << 32, 0xc000_0034);
+        for i in 0..CALLS as u64 + 8 {
+            ring.push(100 + 2 * i, Kind::Syscall, 0x8, 16);
+            ring.push(101 + 2 * i, Kind::SyscallDone, 0x8 | 16 << 32, 0);
+        }
+        let mut out = [Call::default(); CALLS];
+        let n = calls_of([&ring].into_iter(), 16, &mut out, 99);
+        assert_eq!(&out[..n], &[Call { at: 10, number: 0x12, status: Some(0xc000_0034) }]);
+        let n = calls_of([&ring].into_iter(), 16, &mut out, u64::MAX);
+        assert_eq!(n, CALLS);
+        assert!(out[..n].iter().all(|c| c.number == 0x8));
+    }
+
+    #[test]
     fn a_threads_last_calls_keep_each_calls_own_status() {
         let ring = Ring::new();
         // Two threads on one CPU: 16 opens a key that is not there, 20
@@ -545,7 +626,7 @@ mod tests {
         ring.push(50, Kind::Syscall, 0x8, 16);
         ring.push(60, Kind::SyscallDone, 0x8 | 16 << 32, 0);
         let mut out = [Call::default(); CALLS];
-        let n = calls_of([&ring].into_iter(), 16, &mut out);
+        let n = calls_of([&ring].into_iter(), 16, &mut out, u64::MAX);
         assert_eq!(
             &out[..n],
             &[
@@ -560,7 +641,7 @@ mod tests {
         let ring = Ring::new();
         ring.push(10, Kind::Syscall, 0x91, 16);
         let mut out = [Call::default(); CALLS];
-        let n = calls_of([&ring].into_iter(), 16, &mut out);
+        let n = calls_of([&ring].into_iter(), 16, &mut out, u64::MAX);
         assert_eq!(&out[..n], &[Call { at: 10, number: 0x91, status: None }]);
     }
 
@@ -577,7 +658,7 @@ mod tests {
         cpu1.push(50, Kind::SyscallDone, 0x23 | 8 << 32, 0);
         cpu0.push(60, Kind::SyscallDone, 0x4 | 12 << 32, 0x102);
         let mut out = [Call::default(); CALLS];
-        let n = calls_of([&cpu0, &cpu1].into_iter(), 8, &mut out);
+        let n = calls_of([&cpu0, &cpu1].into_iter(), 8, &mut out, u64::MAX);
         assert_eq!(
             &out[..n],
             &[
@@ -597,7 +678,7 @@ mod tests {
         ring.push(30, Kind::SyscallDone, 0x4 | 20 << 32, 0x102);
         ring.push(40, Kind::SyscallDone, 0x4 | 16 << 32, 0);
         let mut out = [Call::default(); CALLS];
-        let n = calls_of([&ring].into_iter(), 16, &mut out);
+        let n = calls_of([&ring].into_iter(), 16, &mut out, u64::MAX);
         assert_eq!(&out[..n], &[Call { at: 10, number: 0x4, status: Some(0) }]);
     }
 
@@ -615,7 +696,7 @@ mod tests {
         ring.push(60, Kind::Syscall, 0x1, 16);
         ring.push(70, Kind::SyscallDone, 0x50 | 16 << 32, 0);
         let mut out = [Call::default(); CALLS];
-        let n = calls_of([&ring].into_iter(), 16, &mut out);
+        let n = calls_of([&ring].into_iter(), 16, &mut out, u64::MAX);
         assert_eq!(
             &out[..n],
             &[
@@ -636,7 +717,7 @@ mod tests {
             ring.push(100 + i, Kind::SyscallDone, i | 16 << 32, 0);
         }
         let mut out = [Call::default(); 4];
-        let n = calls_of([&first, &second].into_iter(), 16, &mut out);
+        let n = calls_of([&first, &second].into_iter(), 16, &mut out, u64::MAX);
         assert_eq!(n, 4);
         assert_eq!(out.map(|c| c.number), [16, 17, 18, 19]);
     }

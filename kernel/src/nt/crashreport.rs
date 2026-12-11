@@ -204,6 +204,22 @@ pub struct Note {
     /// thread's decision, and by the time the report is written the
     /// thread is gone.
     pub apc: Option<super::thread::UserApc>,
+    /// When the note was taken (ns since boot, `flight::now_ns`): what
+    /// the account of the calls below is cut at, and what the count of
+    /// the calls after it is measured from.
+    pub at: u64,
+    /// The thread's last calls as the flight recorder had them when the
+    /// exception was taken, `calls_len` of them.
+    ///
+    /// Taken here rather than read when the report is written, because
+    /// what runs in between is the program's own handler: Office's walks
+    /// the stack and writes a crash record of its own, dozens of calls,
+    /// which pushed every call before the fault out of the ring and left
+    /// the report describing the handler -- a registry value absent and
+    /// written, which reads as the fault's cause and is the crash's own
+    /// record (ROADMAP OF; `flight::CALLS`, scenario `crash_chatty`).
+    pub calls: [crate::flight::Call; crate::flight::CALLS],
+    pub calls_len: usize,
 }
 
 /// Exception parameters a report keeps (EXCEPTION_MAXIMUM_PARAMETERS,
@@ -298,6 +314,11 @@ impl Note {
                 mem_len[k] += 1;
             }
         }
+        // The calls before the exception, taken now: by the time the
+        // report is written the program's handler has had its turn.
+        let at = crate::flight::now_ns();
+        let mut calls = [crate::flight::Call::default(); crate::flight::CALLS];
+        let calls_len = crate::flight::thread_calls(tid, &mut calls, at);
         Note {
             status,
             access,
@@ -322,6 +343,9 @@ impl Note {
             params_len: 0,
             params_count: 0,
             apc: super::thread::delivered_apc(),
+            at,
+            calls,
+            calls_len,
         }
     }
 }
@@ -1554,18 +1578,28 @@ pub fn report(process: &Process, note: &Note, status: NtStatus) {
     } else if note.status.0 == GCC_EXCEPTION {
         info!("crash report:   C++ throw: its type is unreadable (not GCC's layout)");
     }
-    // What the thread was doing: the calls the flight recorder kept for
-    // it. An exception a program raises itself leaves the report nothing
-    // else to go on when it carries no parameters either, as Office's
+    // What the thread was doing: the calls the note took when the
+    // exception was taken, which is before the program's own handler ran.
+    // An exception a program raises itself leaves the report nothing else
+    // to go on when it carries no parameters either, as Office's
     // 0xE0000002 does (ROADMAP OF).
-    let mut calls = [crate::flight::Call::default(); crate::flight::CALLS];
-    let kept = crate::flight::thread_calls(note.tid, &mut calls);
-    if kept > 0 {
+    if note.calls_len > 0 {
         info!(
             "crash report:   thread {}'s last calls, oldest first: {}",
             note.tid,
-            Calls(&calls[..kept])
+            Calls(&note.calls[..note.calls_len])
         );
+        // What the handler did after it, counted and not listed: a reader
+        // who sees only the account above must be able to tell that it
+        // stops at the exception on purpose, and that the calls which
+        // follow belong to the program's own crash handling.
+        let after = crate::flight::calls_since(note.tid, note.at);
+        if after > 0 {
+            info!(
+                "crash report:     and {after} calls after it, which are the program's own \
+                 handling of the exception and not its cause"
+            );
+        }
     }
     // An APC is how one thread makes another run code, so an exception
     // raised inside one is the queueing thread's decision, and that
@@ -1591,7 +1625,8 @@ pub fn report(process: &Process, note: &Note, status: NtStatus) {
             && tid != 0
             && tid != note.tid
         {
-            let kept = crate::flight::thread_calls(tid, &mut calls);
+            let mut calls = [crate::flight::Call::default(); crate::flight::CALLS];
+            let kept = crate::flight::thread_calls(tid, &mut calls, note.at);
             if kept > 0 {
                 info!(
                     "crash report:   thread {tid}'s last calls, oldest first: {}",
