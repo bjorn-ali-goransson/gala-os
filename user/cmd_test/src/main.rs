@@ -164,7 +164,10 @@ fn hex(v: u32) -> [u8; 8] {
     s
 }
 
-struct Checks(core::cell::Cell<u32>);
+/// The checks' count, and the output of the cmd the checks are looking
+/// at (`context`), printed when one of them fails: what cmd printed is
+/// the answer to why.
+struct Checks(core::cell::Cell<u32>, core::cell::RefCell<B>);
 
 impl Checks {
     #[track_caller]
@@ -172,6 +175,18 @@ impl Checks {
         self.0.set(self.0.get() + 1);
         if cond {
             return Ok(());
+        }
+        let text = self.1.borrow();
+        if text.n > 0 {
+            out(b"cmd_test: cmd's output (the failed check below): \"");
+            for &b in text.get() {
+                match b {
+                    b'\r' => out(b"\\r"),
+                    b'\n' => out(b"\\n"),
+                    _ => out(&[b]),
+                }
+            }
+            out(b"\"\r\n");
         }
         out(b"cmd_test: check ");
         out(&hex(self.0.get()));
@@ -182,23 +197,11 @@ impl Checks {
         Err(self.0.get())
     }
 
-    /// `ok`, and on a failure the text the check looked at (CR and LF
-    /// shown escaped): what cmd printed is the answer to why.
-    #[track_caller]
-    fn ok_text(&self, cond: bool, got: u64, text: &[u8]) -> Result<(), u32> {
-        let r = self.ok(cond, got);
-        if r.is_err() {
-            out(b"cmd_test: the text: \"");
-            for &b in text.iter().take(400) {
-                match b {
-                    b'\r' => out(b"\\r"),
-                    b'\n' => out(b"\\n"),
-                    _ => out(&[b]),
-                }
-            }
-            out(b"\"\r\n");
-        }
-        r
+    /// The output the next checks look at.
+    fn context(&self, text: &[u8]) {
+        let mut b = self.1.borrow_mut();
+        b.b[..text.len()].copy_from_slice(text);
+        b.n = text.len();
     }
 
     #[track_caller]
@@ -511,6 +514,7 @@ fn prompt_tests(c: &Checks, me: &[u16], tmp: &[u16]) -> Result<(), u32> {
         .s("\" child 1 || echo or-ran\r\nver\r\nexit 3\r\n");
     let code = run_prompt("cmd.exe", &script, dir, tmp, &mut out);
     let o = out.get();
+    c.context(o);
     c.eq(code.into(), 3)?;
     c.ok(o.starts_with(version_line().get()), o.len() as u64)?;
     let want = d()
@@ -549,17 +553,14 @@ fn prompt_tests(c: &Checks, me: &[u16], tmp: &[u16]) -> Result<(), u32> {
     c.ok(has(o, &B::new().s("\r\nor-ran\r\n")), 0)?;
     let ver = B::new().w(dir).s(">ver\r\n\r\n");
     let at = find(o, ver.get()).unwrap_or(0);
-    c.ok_text(
-        at > 0 && o[at + ver.n..].starts_with(version_line().get()),
-        at as u64,
-        &o[at.saturating_sub(100)..],
-    )?;
+    c.ok(at > 0 && o[at + ver.n..].starts_with(version_line().get()), at as u64)?;
     c.ok(has(o, &d().s(">exit 3")), 0)?;
 
     // echo off: no prompt, no echo; the end of the input ends cmd.
     let script = B::new().s("@echo off\r\necho one\r\necho\r\ncd\r\n");
     let code = run_prompt("cmd.exe", &script, dir, tmp, &mut out);
     let o = out.get();
+    c.context(o);
     c.ok(code != 259 && code != 99, code.into())?;
     c.ok(has(o, &B::new().s("one\r\nECHO is off.\r\n").w(dir).s("\r\n")), o.len() as u64)?;
     c.ok(!has(o, &B::new().s(">echo one")), 0)?;
@@ -568,6 +569,7 @@ fn prompt_tests(c: &Checks, me: &[u16], tmp: &[u16]) -> Result<(), u32> {
     let script = B::new().s("dir\r\ndir /b\r\ndir nosuchfile\r\nexit\r\n");
     let code = run_prompt("cmd.exe", &script, dir, tmp, &mut out);
     let o = out.get();
+    c.context(o);
     c.eq(code.into(), 0)?;
     c.ok(has(o, &B::new().s(">dir\r\n Volume in drive ")), o.len() as u64)?;
     c.ok(has(o, &B::new().s("\r\n Volume Serial Number is ")), 0)?;
@@ -596,12 +598,14 @@ fn prompt_tests(c: &Checks, me: &[u16], tmp: &[u16]) -> Result<(), u32> {
     let script = B::new().s("prompt $P$G$_[$Q$S$L$B$A$F$C$$]\r\necho x\r\nexit\r\n");
     run_prompt("cmd.exe", &script, dir, tmp, &mut out);
     let o = out.get();
+    c.context(o);
     c.ok(has(o, &d().s(">\r\n[= <|&)($]echo x\r\nx\r\n")), o.len() as u64)?;
 
     // /k: the command first, no banner.
     let script = B::new().s("exit 7\r\n");
     let code = run_prompt("cmd.exe /k echo kk", &script, dir, tmp, &mut out);
     let o = out.get();
+    c.context(o);
     c.eq(code.into(), 7)?;
     c.ok(o.starts_with(b"kk\r\n"), o.len() as u64)?;
     c.ok(has(o, &B::new().s("kk\r\n\r\n").w(dir).s(">exit 7")), 0)?;
@@ -616,7 +620,7 @@ fn prompt_tests(c: &Checks, me: &[u16], tmp: &[u16]) -> Result<(), u32> {
 }
 
 fn run_tests() -> Result<(), u32> {
-    let c = Checks(core::cell::Cell::new(0));
+    let c = Checks(core::cell::Cell::new(0), core::cell::RefCell::new(B::new()));
     let (path, n) = exe();
     let me = &path[..n];
     let null = core::ptr::null_mut();
