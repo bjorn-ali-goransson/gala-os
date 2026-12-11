@@ -2,12 +2,15 @@
 ; troubleshooting guide asks for ("Enable enterprise logging for
 ; Microsoft 365 Apps"): EnableLogging under the user's
 ; Office\16.0\Common\Logging, and the Click-to-Run override's LogLevel
-; and PipelineLogging. Of office_word's processes only
-; OfficeClickToRun.exe reads EnableLogging (the `value` events of
-; `events=file` name which process read a value); WINWORD never opens
-; that key at all, and every log the scenario leaves is the installer's
-; or OFFICECL's, so this seed does not make Word say anything. All
-; three keys are in office_word's ledger as absent. The logs land in %TEMP% as
+; and PipelineLogging. With this seed loaded Word does write a log of its own: office_word's
+; dump carries a WINWORD ULS log beside OFFICECL's (867 of its lines in
+; the run ROADMAP's OF row reads), and it is the one account of what the
+; thread that dies was doing. Which process reads EnableLogging is not
+; settled -- the `value` events of `events=file` name the reader, and an
+; earlier reading of them said only OfficeClickToRun.exe did, which the
+; Word log contradicts -- so read those events before relying on either.
+; The keys are not in office_word's ledger because this seed creates
+; them, and a value that is there is read without a row. The logs land in %TEMP% as
 ; MachineName-Date-time.log, which is why the scenario dumps the user's
 ; Temp. Loaded after registry.seed (module string `registry`).
 
