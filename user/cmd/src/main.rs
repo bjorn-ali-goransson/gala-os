@@ -18,8 +18,9 @@
 //!   read, run, again. The line comes from the console in its cooked mode
 //!   (ReadConsoleW: the console echoes and edits it) or, when standard
 //!   input is not a console (a pipe, a file), from it a line at a time,
-//!   echoed after the prompt as Windows' cmd does. The end of the input
-//!   or `exit` ends cmd; `@echo off` stops the prompt and the echo.
+//!   echoed as read (`@` and all, after `echo off` too) as Windows' cmd
+//!   does. The end of the input or `exit` ends cmd; `@echo off` stops the
+//!   prompt and the blank line before it.
 //!   Ctrl+C does not end it (a control handler that says it handled it).
 //! - A line: `%NAME%` expanded (and the dynamic `%CD%`, `%ERRORLEVEL%`,
 //!   `%DATE%`, `%TIME%`, `%RANDOM%`), split into commands at `&`, `&&`
@@ -1669,9 +1670,10 @@ impl Shell {
                 return self.errorlevel;
             }
             let text = trim_start(line.as_slice());
-            // A line from a pipe or file is echoed, as the console would
-            // have (not with `@`).
-            if !self.input.console && self.echo && text.first() != Some(&u16::from(b'@')) {
+            // A line from a pipe or file is echoed as read, as the console
+            // would have: with its `@`, and after `echo off` too (only the
+            // prompt goes), as Windows' cmd does.
+            if !self.input.console {
                 write_text(stdout(), line.as_slice());
                 write_ascii(stdout(), b"\r\n");
             }

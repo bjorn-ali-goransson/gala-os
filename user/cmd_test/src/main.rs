@@ -29,8 +29,9 @@
 //!   N` (lists `N=v`), `%N%`; a program's exit code in `%ERRORLEVEL%`,
 //!   9009 for a command not found; `&`, `&&`, `||`; `ver` (a blank line,
 //!   then the version line); `exit 3` (exit code 3).
-//! - `@echo off`: no prompt and no echo; `echo` says `ECHO is off.`; the
-//!   end of the input ends cmd.
+//! - `@echo off`: no prompt, but each line read from the file is still
+//!   echoed as read (`@echo off` itself too, after the prompt before it);
+//!   `echo` says `ECHO is off.`; the end of the input ends cmd.
 //! - `dir`: the volume lines, ` Directory of <dir>`, `.`, `..` and `sub`
 //!   as `<DIR>`, a.txt's size right-aligned so names start in column 40,
 //!   the `File(s)` and `Dir(s)` lines; `dir /b` the names alone; a name
@@ -556,13 +557,20 @@ fn prompt_tests(c: &Checks, me: &[u16], tmp: &[u16]) -> Result<(), u32> {
     c.ok(at > 0 && o[at + ver.n..].starts_with(version_line().get()), at as u64)?;
     c.ok(has(o, &d().s(">exit 3")), 0)?;
 
-    // echo off: no prompt, no echo; the end of the input ends cmd.
+    // echo off: no prompt; the end of the input ends cmd.
     let script = B::new().s("@echo off\r\necho one\r\necho\r\ncd\r\n");
     let code = run_prompt("cmd.exe", &script, dir, tmp, &mut out);
     let o = out.get();
     c.context(o);
     c.ok(code != 259 && code != 99, code.into())?;
-    c.ok(has(o, &B::new().s("one\r\nECHO is off.\r\n").w(dir).s("\r\n")), o.len() as u64)?;
+    // A line read from a file is echoed as read, `@` and all, after
+    // `echo off` too: only the prompt (and the blank line before it) goes.
+    let want = B::new()
+        .w(dir)
+        .s(">@echo off\r\necho one\r\none\r\necho\r\nECHO is off.\r\ncd\r\n")
+        .w(dir)
+        .s("\r\n");
+    c.ok(o.ends_with(want.get()), o.len() as u64)?;
     c.ok(!has(o, &B::new().s(">echo one")), 0)?;
 
     // dir.

@@ -9297,9 +9297,10 @@ of their own, clients of it) is the yardstick.
     (`%PROMPT%` and the `$` codes `prompt /?` lists; `$P$G` without
     one), a line read, run. From a console the line is a cooked
     ReadConsoleW (the console echoes and edits it: "Console windows");
-    from a pipe or file a line at a time, echoed after the prompt since
-    no console did, as Windows' cmd does. The end of the input or `exit`
-    ends it; `@echo off` stops the prompt and the echo. A control
+    from a pipe or file a line at a time, echoed as read since no
+    console did (`@` and all, and after `echo off` too), as Windows' cmd
+    does. The end of the input or `exit` ends it; `@echo off` stops the
+    prompt and the blank line before it. A control
     handler keeps Ctrl+C from ending cmd (the program running gets it).
   - **A line**: `%NAME%` expanded (and the dynamic `CD`, `ERRORLEVEL`,
     `DATE`, `TIME`, `RANDOM`), split at `&`, `&&`, `||` outside quotes
