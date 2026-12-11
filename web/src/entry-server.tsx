@@ -1,15 +1,15 @@
 import { renderToString } from "react-dom/server";
 import { App } from "./App";
-import { TryPage, type PageInfo } from "./Try";
+import { TryPage } from "./Try";
 import { missing, type Lang } from "./i18n";
 
 export function render(lang: Lang): string {
   return renderToString(<App lang={lang} />);
 }
 
-/** The "gala in your browser" page, with what the build knows of its bundle. */
-export function renderTry(lang: Lang, info: PageInfo): string {
-  return renderToString(<TryPage lang={lang} info={info} />);
+/** The "gala in your browser" page. */
+export function renderTry(lang: Lang): string {
+  return renderToString(<TryPage lang={lang} />);
 }
 
 // What the Arabic page looked up and ar.ts lacks, for prerender.mjs to

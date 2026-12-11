@@ -298,7 +298,12 @@ page measures the same bytes.
 - **shasha features: the `gala` command first.** Everything the
   graphical shell does can be done from a terminal. Make a new feature a
   named action (`nt::desktop::Action`, or a new GalaDesktopAction
-  request in `nt/action.rs` and `user/gala`), test it through `gala` as
+  request in `nt/action.rs` and `user/gala`); its command is an entry in
+  `COMMANDS` (`user/gala/src/commands.rs`: words, summary, category,
+  effect, arguments), from which its parsing, `gala help` and its MCP
+  tool (`gala mcp`) come, and a case in `run_args`'s match (which does
+  not compile without it); `cargo test -p gala` checks the table's
+  shape. Test it through `gala` as
   `gala_cli_test` does (start the program with `gala start`, wait on
   `gala windows`, check what the program saw), and only then bind the
   mouse or a key to the same action. A `gala` command is also the easy

@@ -231,6 +231,12 @@ export const componentGroups: ComponentGroup[] = [
         what: "One list for Windows and Linux processes alike, Linux ones grouped by distribution, with CPU, memory, performance graphs and “Not responding”, an End task button that works on either kind, a Statistics view with every thread's percentiles and what it is waiting on, and a Copy button that puts a view on the clipboard as text.",
       },
       {
+        name: "The gala command, as tools for AI",
+        path: "user/gala",
+        status: "building",
+        what: "Every command described once, which gives the command line, its help and an MCP server: gala mcp lets an AI client call the commands that read (windows, processes, packages, gap reports). The ones that change the machine come next, each confirmed by gala itself.",
+      },
+      {
         name: "Inspecting a process",
         status: "planned",
         what: "A process's threads with their stacks, its open handles, and a dump file, from the task manager.",
@@ -962,7 +968,7 @@ export const imageDemo =
 // the page at /try/ and its link from the home page. The files it runs
 // (the module, the programs, the loader) are not in web/: the build takes
 // the page bundle the system's pipeline published (WORKFLOW "The
-// website"), and its manifest gives the page its size and commit.
+// website").
 
 export const browser = {
   title: "gala in your browser",
@@ -982,10 +988,6 @@ export const browser = {
   isolation:
     "The kernel's threads share one memory, which browsers allow only on a page that is cross-origin isolated. The server has to ask for that with two headers, and GitHub Pages, which serves this site, cannot send them. So the page installs a small service worker that adds them to this page's own files, and reloads once. It covers this page only, nothing else on gala-os.com.",
   start: "Start gala",
-  download: "Downloads about {size} the first time.",
-  built: "Built from commit {commit} on {date}.",
-  /** The page's one line about itself, under Start. */
-  short: "The real kernel, running in this tab.",
   /** The page's link to the home page. */
   about: "What is gala?",
   winKey: "Windows key",

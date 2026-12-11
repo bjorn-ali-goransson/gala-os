@@ -9,14 +9,6 @@ import { browser } from "./content";
 import { Logo } from "./App";
 import { LangProvider, pagePath, translate, tryPath, useLang, useT, type Lang } from "./i18n";
 
-/** What the build knows of the page bundle it publishes (its manifest.json). */
-export type PageInfo = { bytes: number; commit: string; built: string };
-
-/** `bytes` as megabytes, one decimal: what a visitor will download. */
-export function megabytes(bytes: number): string {
-  return `${(bytes / 1e6).toFixed(1)} MB`;
-}
-
 /** The texts try.ts shows while it works, in the page's language. */
 export function tryTexts(lang: Lang) {
   const t = (s: string) => translate(lang, s);
@@ -31,15 +23,15 @@ export function tryTexts(lang: Lang) {
 
 export type TryTexts = ReturnType<typeof tryTexts>;
 
-export function TryPage({ lang, info }: { lang: Lang; info: PageInfo }) {
+export function TryPage({ lang }: { lang: Lang }) {
   return (
     <LangProvider lang={lang}>
-      <Try info={info} />
+      <Try />
     </LangProvider>
   );
 }
 
-function Try({ info }: { info: PageInfo }) {
+function Try() {
   const lang = useLang();
   const t = useT();
   const other: Lang = lang === "en" ? "ar" : "en";
@@ -66,14 +58,6 @@ function Try({ info }: { info: PageInfo }) {
           <button className="btn try-go" id="start" type="button">
             {t(browser.start)}
           </button>
-          <p className="try-note">
-            {t(browser.download).replace("{size}", megabytes(info.bytes))}{" "}
-            <span title={t(browser.built)
-              .replace("{commit}", info.commit.slice(0, 12))
-              .replace("{date}", info.built.slice(0, 10))}>
-              {t(browser.short)}
-            </span>
-          </p>
           <p className="try-links">
             <a href={pagePath[lang]}>{t(browser.about)}</a>
             <a href={tryPath[other]} hrefLang={other} lang={other}>

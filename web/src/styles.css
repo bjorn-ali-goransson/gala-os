@@ -1657,7 +1657,6 @@ button.btn:disabled {
   font-size: 1.125rem;
   border-radius: 999px;
 }
-.try-note,
 .try-links {
   margin: 0;
   color: var(--ink-soft);

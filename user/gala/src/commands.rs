@@ -1,0 +1,1011 @@
+//! The `gala` command's commands, each described once (ROADMAP MCP step
+//! 1): its words, summary, category, arguments and whether it only reads
+//! or changes the machine. The command line's parser ([`parse`]), `gala
+//! help` ([`help`], [`command_help`]) and the MCP server's tools
+//! (`crate::mcp`: names, input schemas, hints) are all made from
+//! [`COMMANDS`], so the four never disagree, and a new command (a new
+//! shasha feature's, ROADMAP SD) is a tool with nothing more to write.
+//!
+//! The words are UTF-16, as the process's command line is; the parser
+//! answers with indices into them, so the program reads the values where
+//! they are.
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt::Write;
+
+/// What a command is about: `gala help` groups by it and an AI client
+/// loads tools by it (`gala_tools`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Category {
+    Desktop,
+    Processes,
+    Programs,
+    Sessions,
+    Machine,
+    Diagnostics,
+    /// `gala help` and `gala mcp`: this command itself, never a tool.
+    Gala,
+}
+
+impl Category {
+    pub const ALL: [Category; 7] = [
+        Category::Desktop,
+        Category::Processes,
+        Category::Programs,
+        Category::Sessions,
+        Category::Machine,
+        Category::Diagnostics,
+        Category::Gala,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Category::Desktop => "desktop",
+            Category::Processes => "processes",
+            Category::Programs => "programs",
+            Category::Sessions => "sessions",
+            Category::Machine => "machine",
+            Category::Diagnostics => "diagnostics",
+            Category::Gala => "gala",
+        }
+    }
+
+    pub fn summary(self) -> &'static str {
+        match self {
+            Category::Desktop => {
+                "the graphical shell: windows, the start menu, the notification area, the wallpaper"
+            }
+            Category::Processes => "the processes and threads, Windows and Linux",
+            Category::Programs => {
+                "installing, upgrading and removing software (winget packages, Linux distributions)"
+            }
+            Category::Sessions => "the sessions the console shows",
+            Category::Machine => "the machine itself (installing gala onto a disk)",
+            Category::Diagnostics => "what gala has kept about what it lacks (gap reports)",
+            Category::Gala => "this command",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Category> {
+        Category::ALL.into_iter().find(|c| c.name() == name)
+    }
+}
+
+/// What a command does to the machine: an MCP tool's hints, and which
+/// tools the server offers without asking first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// Only reads.
+    Reads,
+    /// Changes something that can be changed back (a window's place, the
+    /// wallpaper, a program started, a package installed).
+    Changes,
+    /// Ends, closes, removes or erases something.
+    Destroys,
+}
+
+/// An argument's kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A word of text.
+    Text,
+    /// A number: decimal (with a sign) or 0x hexadecimal.
+    Number,
+    /// A window: its HWND, or its title (whole, or a part only one title
+    /// has; any case).
+    Window,
+    /// One of these words (any case).
+    Choice(&'static [&'static str]),
+    /// `--name`, on or off.
+    Flag,
+    /// `--name <value>`.
+    Value,
+}
+
+impl Kind {
+    /// An option (`--name`) rather than a word in its place.
+    pub fn is_option(self) -> bool {
+        matches!(self, Kind::Flag | Kind::Value)
+    }
+}
+
+/// One argument of a command.
+#[derive(Clone, Copy, Debug)]
+pub struct Arg {
+    /// Its name: the option's (`copy` is `--copy`), the MCP property's
+    /// (with `_` for `-`).
+    pub name: &'static str,
+    pub kind: Kind,
+    pub required: bool,
+    /// It takes several words: a window title given unquoted, a
+    /// program's arguments.
+    pub many: bool,
+    /// From here on every word is this argument's, `--` words included
+    /// (the arguments of a program `gala start` runs).
+    pub pass: bool,
+    /// What `gala help` shows in its place (empty: the name).
+    pub shown: &'static str,
+    pub about: &'static str,
+}
+
+const fn arg(name: &'static str, kind: Kind, about: &'static str) -> Arg {
+    Arg { name, kind, required: true, many: false, pass: false, shown: "", about }
+}
+
+const fn opt(name: &'static str, kind: Kind, about: &'static str) -> Arg {
+    Arg { name, kind, required: false, many: false, pass: false, shown: "", about }
+}
+
+const fn window() -> Arg {
+    Arg {
+        name: "window",
+        kind: Kind::Window,
+        required: true,
+        many: true,
+        pass: false,
+        shown: "",
+        about: "the window: its HWND (as `gala windows` prints it) or its title (whole, or a part only one title has; any case)",
+    }
+}
+
+const fn shown(mut a: Arg, shown: &'static str) -> Arg {
+    a.shown = shown;
+    a
+}
+
+/// Which command, for the program's dispatch (an exhaustive match: a
+/// command in the table with no code is a compile error there).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Id {
+    Help,
+    Start,
+    Windows,
+    Programs,
+    Activate,
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+    Snap,
+    Move,
+    Wallpaper,
+    Tray,
+    TrayClick,
+    Ps,
+    Stats,
+    Kill,
+    Attach,
+    Install,
+    Search,
+    List,
+    Upgrade,
+    Uninstall,
+    LinuxInstall,
+    Gaps,
+    GapsShow,
+    GapsRm,
+    Setup,
+    Mcp,
+}
+
+/// One command.
+#[derive(Debug)]
+pub struct Command {
+    pub id: Id,
+    /// Its words (`gaps show` is two).
+    pub words: &'static [&'static str],
+    /// Other names of its first word (winget's: `add` for `install`).
+    pub aliases: &'static [&'static str],
+    pub summary: &'static str,
+    /// More for `gala help <command>` and the tool's description.
+    pub more: &'static str,
+    pub category: Category,
+    pub effect: Effect,
+    /// It reaches outside the machine (downloads).
+    pub open_world: bool,
+    pub args: &'static [Arg],
+    /// The start of its usage error ("snap where?"); empty: none.
+    pub hint: &'static str,
+    /// Its module reads its own arguments (the package commands keep
+    /// winget's options and short forms; `gaps` and `setup` their own);
+    /// [`Command::args`] then describes them for help and the tools.
+    pub own: bool,
+    /// An MCP tool (all but `help` and `mcp`).
+    pub tool: bool,
+}
+
+const fn cmd(
+    id: Id,
+    words: &'static [&'static str],
+    category: Category,
+    effect: Effect,
+) -> Command {
+    Command {
+        id,
+        words,
+        aliases: &[],
+        summary: "",
+        more: "",
+        category,
+        effect,
+        open_world: false,
+        args: &[],
+        hint: "",
+        own: false,
+        tool: true,
+    }
+}
+
+use Category as C;
+use Effect as E;
+
+const SIDES: &[&str] = &["left", "right", "up", "down"];
+
+/// Every command, in `gala help`'s order.
+pub static COMMANDS: &[Command] = &[
+    Command {
+        summary: "this text; with a command, that command's",
+        aliases: &["-h", "--help", "/?"],
+        args: &[Arg { many: true, ..opt("command", Kind::Text, "the command to describe") }],
+        tool: false,
+        ..cmd(Id::Help, &["help"], C::Gala, E::Reads)
+    },
+    Command {
+        summary: "start a program (a path, a start menu name, a file name)",
+        more: "The program runs as gala's caller (a copy of its token, as CreateProcess does); its process id is printed.",
+        args: &[
+            arg("program", Kind::Text, "a path, a start menu name or a file name"),
+            Arg {
+                many: true,
+                pass: true,
+                shown: "arguments",
+                ..opt("arguments", Kind::Text, "the program's arguments, as they are")
+            },
+        ],
+        hint: "start what?",
+        ..cmd(Id::Start, &["start"], C::Desktop, E::Changes)
+    },
+    Command {
+        summary: "list the windows (the taskbar's)",
+        more: "Each window's HWND, process id, state (active, minimized, maximized, snapped or normal), rectangle and title.",
+        ..cmd(Id::Windows, &["windows"], C::Desktop, E::Reads)
+    },
+    Command {
+        summary: "list the start menu",
+        ..cmd(Id::Programs, &["programs"], C::Desktop, E::Reads)
+    },
+    Command {
+        summary: "bring a window to the front (restored)",
+        args: &[window()],
+        hint: "which window?",
+        ..cmd(Id::Activate, &["activate"], C::Desktop, E::Changes)
+    },
+    Command {
+        summary: "minimize a window",
+        args: &[window()],
+        hint: "which window?",
+        ..cmd(Id::Minimize, &["minimize"], C::Desktop, E::Changes)
+    },
+    Command {
+        summary: "maximize a window",
+        args: &[window()],
+        hint: "which window?",
+        ..cmd(Id::Maximize, &["maximize"], C::Desktop, E::Changes)
+    },
+    Command {
+        summary: "back from minimized, maximized or snapped",
+        args: &[window()],
+        hint: "which window?",
+        ..cmd(Id::Restore, &["restore"], C::Desktop, E::Changes)
+    },
+    Command {
+        summary: "ask a window's program to close it",
+        more: "As the close button does: the program may ask to save first, or refuse.",
+        args: &[window()],
+        hint: "which window?",
+        ..cmd(Id::Close, &["close"], C::Desktop, E::Destroys)
+    },
+    Command {
+        summary: "snap a window to a side of the screen",
+        args: &[arg("side", Kind::Choice(SIDES), "the side (up: maximized)"), window()],
+        hint: "snap where?",
+        ..cmd(Id::Snap, &["snap"], C::Desktop, E::Changes)
+    },
+    Command {
+        summary: "move and size a window",
+        args: &[
+            window(),
+            arg("x", Kind::Number, "the left edge, in pixels"),
+            arg("y", Kind::Number, "the top edge, in pixels"),
+            arg("width", Kind::Number, "the width, in pixels (more than 0)"),
+            arg("height", Kind::Number, "the height, in pixels (more than 0)"),
+        ],
+        ..cmd(Id::Move, &["move"], C::Desktop, E::Changes)
+    },
+    Command {
+        summary: "dunes, ribbons, najdi, night or drawn",
+        args: &[arg("name", Kind::Text, "the wallpaper: dunes, ribbons, najdi, night or drawn")],
+        hint: "which wallpaper?",
+        ..cmd(Id::Wallpaper, &["wallpaper"], C::Desktop, E::Changes)
+    },
+    Command {
+        summary: "list the notification area's icons",
+        ..cmd(Id::Tray, &["tray"], C::Desktop, E::Reads)
+    },
+    Command {
+        summary: "click an icon (its program gets what a click with the mouse sends it)",
+        args: &[
+            arg("hwnd", Kind::Number, "the icon's window, as `gala tray` lists it"),
+            arg("id", Kind::Number, "the icon's id, as `gala tray` lists it"),
+            opt("button", Kind::Choice(&["right"]), "right: a right click (else a left one)"),
+        ],
+        ..cmd(Id::TrayClick, &["tray", "click"], C::Desktop, E::Changes)
+    },
+    Command {
+        summary: "list the processes, Windows and Linux",
+        args: &[opt(
+            "copy",
+            Kind::Flag,
+            "print Task Manager's Copy text (a Markdown table) instead",
+        )],
+        ..cmd(Id::Ps, &["ps"], C::Processes, E::Reads)
+    },
+    Command {
+        summary: "the busiest threads over a second, with their p50/p95/p99 and what each waits on",
+        args: &[opt(
+            "copy",
+            Kind::Flag,
+            "print Task Manager's Copy text (Markdown tables) instead",
+        )],
+        ..cmd(Id::Stats, &["stats"], C::Processes, E::Reads)
+    },
+    Command {
+        summary: "end a process (every one of that name; Linux: SIGTERM, then SIGKILL)",
+        args: &[shown(
+            arg("target", Kind::Text, "a process id, or a program's name (every process of it)"),
+            "pid|name",
+        )],
+        hint: "kill what?",
+        ..cmd(Id::Kill, &["kill"], C::Processes, E::Destroys)
+    },
+    Command {
+        summary: "the console shows that session (its desktop on the screen, the keyboard and mouse to it; SYSTEM only)",
+        args: &[arg("session", Kind::Number, "the session's number")],
+        hint: "which session?",
+        ..cmd(Id::Attach, &["attach"], C::Sessions, E::Changes)
+    },
+    Command {
+        summary: "install a winget package (zip, portable; Inno Setup, NSIS, exe: run silently)",
+        aliases: &["add"],
+        args: &[
+            arg("id", Kind::Text, "the package's winget identifier"),
+            shown(opt("version", Kind::Value, "a version (else the latest)"), "v"),
+            shown(
+                opt(
+                    "source",
+                    Kind::Value,
+                    "a winget-pkgs tree (else %GALA_WINGET_SOURCE%, else winget's repository)",
+                ),
+                "dir",
+            ),
+            shown(opt("location", Kind::Value, "where to install"), "dir"),
+            shown(opt("scope", Kind::Value, "user or machine"), "user|machine"),
+        ],
+        open_world: true,
+        own: true,
+        ..cmd(Id::Install, &["install"], C::Programs, E::Changes)
+    },
+    Command {
+        summary: "find packages by id, name, moniker or tag",
+        aliases: &["find"],
+        args: &[
+            arg("text", Kind::Text, "what to look for"),
+            shown(
+                opt(
+                    "source",
+                    Kind::Value,
+                    "a winget-pkgs tree (else %GALA_WINGET_SOURCE%, else winget's repository)",
+                ),
+                "dir",
+            ),
+        ],
+        open_world: true,
+        own: true,
+        ..cmd(Id::Search, &["search"], C::Programs, E::Reads)
+    },
+    Command {
+        summary: "installed programs (the uninstall records)",
+        aliases: &["ls"],
+        args: &[opt("text", Kind::Text, "only those whose name or id has it")],
+        own: true,
+        ..cmd(Id::List, &["list"], C::Programs, E::Reads)
+    },
+    Command {
+        summary: "list or install newer versions",
+        aliases: &["update"],
+        args: &[
+            opt("id", Kind::Text, "the package to upgrade (else: list what has a newer version)"),
+            opt("all", Kind::Flag, "upgrade every package that has a newer version"),
+            shown(opt("version", Kind::Value, "a version (else the latest)"), "v"),
+            shown(opt("source", Kind::Value, "a winget-pkgs tree"), "dir"),
+        ],
+        open_world: true,
+        own: true,
+        ..cmd(Id::Upgrade, &["upgrade"], C::Programs, E::Changes)
+    },
+    Command {
+        summary: "remove a package (its files, commands, record; or run its uninstaller silently)",
+        aliases: &["remove", "rm"],
+        args: &[
+            opt("id", Kind::Text, "the package's id or name"),
+            shown(opt("product-code", Kind::Value, "the uninstall record's key"), "key"),
+        ],
+        own: true,
+        ..cmd(Id::Uninstall, &["uninstall"], C::Programs, E::Destroys)
+    },
+    Command {
+        summary: "fetch a Linux distribution's rootfs and import it (wsl --import), its progress on the start menu",
+        args: &[
+            arg("name", Kind::Text, "the distribution's name"),
+            arg("url", Kind::Text, "the rootfs tar's URL"),
+        ],
+        open_world: true,
+        ..cmd(Id::LinuxInstall, &["linux-install"], C::Programs, E::Changes)
+    },
+    Command {
+        summary: "the gap reports this machine has kept",
+        more: "What a program asked for that gala has not, kept when a program hits a gap or does not end well. Nothing is sent anywhere.",
+        own: true,
+        ..cmd(Id::Gaps, &["gaps"], C::Diagnostics, E::Reads)
+    },
+    Command {
+        summary: "one gap report",
+        args: &[
+            arg("id", Kind::Number, "the report's number, as `gala gaps` lists it"),
+            opt(
+                "json",
+                Kind::Flag,
+                "the file as it is (what a sender would post; nothing is sent yet)",
+            ),
+        ],
+        own: true,
+        ..cmd(Id::GapsShow, &["gaps", "show"], C::Diagnostics, E::Reads)
+    },
+    Command {
+        summary: "remove a gap report",
+        args: &[
+            opt("id", Kind::Number, "the report's number"),
+            opt("all", Kind::Flag, "every report"),
+        ],
+        own: true,
+        ..cmd(Id::GapsRm, &["gaps", "rm"], C::Diagnostics, E::Destroys)
+    },
+    Command {
+        summary: "install gala onto a disk (everything on it is lost)",
+        args: &[
+            arg("disk", Kind::Number, "the disk's number"),
+            arg("erase", Kind::Flag, "say that the whole disk may be erased"),
+            shown(
+                opt("from", Kind::Value, "the release tar (else C:\\gala\\release.tar)"),
+                "<release.tar>",
+            ),
+        ],
+        own: true,
+        ..cmd(Id::Setup, &["setup"], C::Machine, E::Destroys)
+    },
+    Command {
+        summary: "a Model Context Protocol server on standard input and output: these commands as tools",
+        more: "JSON-RPC 2.0, one message a line. Only the commands that read are offered yet; gala_tools describes them all by category. Its log is on standard error.",
+        tool: false,
+        ..cmd(Id::Mcp, &["mcp"], C::Gala, E::Reads)
+    },
+];
+
+/// What `gala help` ends with: what the table does not say per command.
+pub const NOTES: &str = "\
+Packages come from a winget-pkgs tree: --source <dir> (a local snapshot,
+installers in its installers\\ directory) or %GALA_WINGET_SOURCE%; the
+repository over HTTPS is not supported yet. The install log is
+%LOCALAPPDATA%\\gala\\logs\\install.log (--verbose shows it as it runs).
+
+--copy prints what Task Manager's Copy button puts on the clipboard: the
+view, the build, the window, the sort and the rows as a Markdown table,
+ready to paste to a person or an agent.
+
+A window is its HWND (as `gala windows` prints it) or its title (whole,
+or a part only one title has; any case).
+";
+
+/// The exit codes, for `gala help` and an MCP tool's error.
+pub const EXIT_CODES: &[(u32, &str)] = &[
+    (0, "done"),
+    (1, "usage"),
+    (2, "not found"),
+    (3, "not supported here (no graphical shell; an installer type or source not supported yet)"),
+    (4, "failed (an install rolled back)"),
+    (5, "a download whose SHA-256 is not the manifest's"),
+    (6, "needs administrator rights (--scope machine for a portable package)"),
+];
+
+/// What exit code `code` means.
+pub fn exit_meaning(code: u32) -> &'static str {
+    EXIT_CODES.iter().find(|(c, _)| *c == code).map_or("an unexpected exit", |(_, m)| m)
+}
+
+// ---- Words -----------------------------------------------------------
+
+fn lower(c: u16) -> u16 {
+    if (u16::from(b'A')..=u16::from(b'Z')).contains(&c) { c + 32 } else { c }
+}
+
+/// Word `w` is `text` (ASCII, any case).
+pub fn is(w: &[u16], text: &str) -> bool {
+    w.len() == text.len()
+        && w.iter().zip(text.bytes()).all(|(&x, y)| lower(x) == u16::from(y.to_ascii_lowercase()))
+}
+
+/// A number: decimal (with a sign) or 0x hexadecimal.
+pub fn number(s: &[u16]) -> Option<i64> {
+    let (neg, s) = match s.first() {
+        Some(&c) if c == u16::from(b'-') => (true, &s[1..]),
+        _ => (false, s),
+    };
+    let (radix, digits) =
+        if s.len() > 2 && s[0] == u16::from(b'0') && lower(s[1]) == u16::from(b'x') {
+            (16, &s[2..])
+        } else {
+            (10, s)
+        };
+    if digits.is_empty() || digits.len() > 16 {
+        return None;
+    }
+    let mut v: i64 = 0;
+    for &c in digits {
+        let d = char::from_u32(u32::from(lower(c)))?.to_digit(radix)?;
+        v = v.checked_mul(i64::from(radix))?.checked_add(i64::from(d))?;
+    }
+    Some(if neg { -v } else { v })
+}
+
+fn text(w: &[u16]) -> String {
+    String::from_utf16_lossy(w)
+}
+
+// ---- The table's views -------------------------------------------------
+
+impl Command {
+    /// `gaps show`.
+    pub fn name(&self) -> String {
+        self.words.join(" ")
+    }
+
+    /// The command line it takes: `snap left|right|up|down <window>`.
+    pub fn usage(&self) -> String {
+        let mut u = self.name();
+        for a in self.args {
+            let shown = if a.shown.is_empty() { a.name } else { a.shown };
+            let body = match a.kind {
+                Kind::Flag => format!("--{}", a.name),
+                Kind::Value => format!("--{} {shown}", a.name),
+                Kind::Choice(words) if a.shown.is_empty() => words.join("|"),
+                _ if a.pass => shown.to_string(),
+                _ => format!("<{shown}>"),
+            };
+            u.push(' ');
+            if a.required {
+                u.push_str(&body);
+            } else {
+                let _ = write!(u, "[{body}]");
+            }
+        }
+        u
+    }
+
+    /// The argument called `name`.
+    pub fn arg(&self, name: &str) -> Option<(usize, &'static Arg)> {
+        self.args.iter().enumerate().find(|(_, a)| a.name == name)
+    }
+
+    /// Its usage error: "snap where? (side is one of ...; gala snap ...)".
+    pub fn usage_error(&self, detail: &str) -> String {
+        let mut m = String::new();
+        if !self.hint.is_empty() {
+            m.push_str(self.hint);
+            m.push(' ');
+        }
+        let _ = write!(m, "({detail}; gala {})", self.usage());
+        m
+    }
+}
+
+/// `gala help`: every command by category, then the notes and exit codes.
+pub fn help() -> String {
+    let mut t = String::from("usage: gala <command> [arguments]\n");
+    for c in Category::ALL {
+        let mut first = true;
+        for k in COMMANDS.iter().filter(|k| k.category == c) {
+            if first {
+                let _ = write!(t, "\n{}:\n", c.name());
+                first = false;
+            }
+            let u = k.usage();
+            if u.len() <= 29 {
+                let _ = writeln!(t, "  {u:<30}{}", k.summary);
+            } else {
+                let _ = writeln!(t, "  {u}\n{:32}{}", "", k.summary);
+            }
+        }
+    }
+    t.push('\n');
+    t.push_str(NOTES);
+    t.push_str("\nExit codes:");
+    for (i, (code, what)) in EXIT_CODES.iter().enumerate() {
+        let _ = write!(t, "{}{code} {what}", if i == 0 { " " } else { ", " });
+    }
+    t.push_str(".\n`gala help <command>` describes one command.\n");
+    t
+}
+
+/// `gala help <command>`.
+pub fn command_help(k: &Command) -> String {
+    let mut t = format!("usage: gala {}\n\n{}.\n", k.usage(), capital(k.summary));
+    if !k.more.is_empty() {
+        let _ = writeln!(t, "{}", k.more);
+    }
+    if !k.args.is_empty() {
+        t.push('\n');
+        for a in k.args {
+            let shown = match a.kind {
+                Kind::Flag => format!("--{}", a.name),
+                Kind::Value => {
+                    format!("--{} {}", a.name, if a.shown.is_empty() { "value" } else { a.shown })
+                }
+                Kind::Choice(w) => w.join("|"),
+                _ => format!("<{}>", if a.shown.is_empty() { a.name } else { a.shown }),
+            };
+            let req = if a.required { "" } else { " (optional)" };
+            let _ = writeln!(t, "  {shown:<22}{}{req}", a.about);
+        }
+    }
+    if !k.aliases.is_empty() && k.id != Id::Help {
+        let _ = writeln!(t, "\nAlso: {}.", k.aliases.join(", "));
+    }
+    let effect = match k.effect {
+        Effect::Reads => "it only reads",
+        Effect::Changes => "it changes the machine",
+        Effect::Destroys => "it ends, closes, removes or erases something",
+    };
+    let _ = writeln!(t, "\nCategory: {}; {effect}.", k.category.name());
+    t
+}
+
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
+}
+
+// ---- The parser ------------------------------------------------------
+
+/// The most arguments a command has.
+pub const MAX_ARGS: usize = 8;
+
+/// A command line read against the table.
+#[derive(Debug)]
+pub struct Parsed {
+    pub command: &'static Command,
+    /// The first word after the command's own.
+    pub first: usize,
+    /// Each argument's words, `from..to` (an option's: its value's; a
+    /// flag's: the flag), by the argument's place in `command.args`.
+    spans: [Option<(usize, usize)>; MAX_ARGS],
+}
+
+impl Parsed {
+    /// The words of argument `name` (`from..to`).
+    pub fn span(&self, name: &str) -> Option<(usize, usize)> {
+        self.command.arg(name).and_then(|(i, _)| self.spans[i])
+    }
+
+    /// The first word of argument `name`.
+    pub fn at(&self, name: &str) -> Option<usize> {
+        self.span(name).map(|(from, _)| from)
+    }
+
+    /// Whether argument `name` was given (a flag: set).
+    pub fn has(&self, name: &str) -> bool {
+        self.span(name).is_some()
+    }
+}
+
+/// Why a command line is not one.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    /// No command at all.
+    Empty,
+    /// No command of that name.
+    Unknown(String),
+    /// A command, its arguments wrong: the message.
+    Usage(String),
+}
+
+/// The command `words` (argv[1..]) begin with, and how many words name it.
+pub fn find(words: &[&[u16]]) -> Option<(&'static Command, usize)> {
+    let mut best: Option<(&'static Command, usize)> = None;
+    for k in COMMANDS {
+        let n = k.words.len();
+        if words.len() < n {
+            continue;
+        }
+        let first = is(words[0], k.words[0]) || k.aliases.iter().any(|a| is(words[0], a));
+        let named = first && k.words[1..].iter().zip(&words[1..n]).all(|(w, x)| is(x, w));
+        if named && best.is_none_or(|(_, m)| n > m) {
+            best = Some((k, n));
+        }
+    }
+    best
+}
+
+/// Reads command line `words` (argv, the program's name first) against
+/// the table.
+pub fn parse(words: &[&[u16]]) -> Result<Parsed, Error> {
+    if words.len() < 2 {
+        return Err(Error::Empty);
+    }
+    let Some((k, used)) = find(&words[1..]) else {
+        return Err(Error::Unknown(text(words[1])));
+    };
+    let first = 1 + used;
+    let mut p = Parsed { command: k, first, spans: [None; MAX_ARGS] };
+    if k.own {
+        return Ok(p);
+    }
+    let usage = |detail: &str| Error::Usage(k.usage_error(detail));
+    let positional: Vec<usize> =
+        (0..k.args.len()).filter(|&i| !k.args[i].kind.is_option()).collect();
+    let pass_at = positional.iter().position(|&i| k.args[i].pass);
+    // Options anywhere before a pass-through argument; the rest are words
+    // in their places.
+    let mut words_at: Vec<usize> = Vec::new();
+    let mut i = first;
+    while i < words.len() {
+        let w = words[i];
+        let passing = pass_at.is_some_and(|at| words_at.len() >= at);
+        let dashed = w.len() > 2 && w[0] == u16::from(b'-') && w[1] == u16::from(b'-');
+        if dashed && !passing {
+            let name = text(&w[2..]);
+            let Some((at, a)) = k.arg(&name).filter(|(_, a)| a.kind.is_option()) else {
+                return Err(usage(&format!("unknown option --{name}")));
+            };
+            if p.spans[at].is_some() {
+                return Err(usage(&format!("--{name} given twice")));
+            }
+            if a.kind == Kind::Value {
+                if i + 1 >= words.len() {
+                    return Err(usage(&format!("--{name} needs a value")));
+                }
+                i += 1;
+            }
+            p.spans[at] = Some((i, i + 1));
+        } else {
+            words_at.push(i);
+        }
+        i += 1;
+    }
+    // The words in their places: one each, but the one that takes several
+    // takes what the others leave.
+    let many = positional.iter().position(|&i| k.args[i].many);
+    let after = many.map_or(0, |m| positional.len() - m - 1);
+    let mut next = 0;
+    for (place, &ai) in positional.iter().enumerate() {
+        let a = &k.args[ai];
+        let left = words_at.len() - next;
+        let take = if Some(place) == many { left.saturating_sub(after) } else { left.min(1) };
+        if take == 0 {
+            if a.required {
+                return Err(usage(&format!("missing {}", shown_name(a))));
+            }
+            continue;
+        }
+        let (from, to) = (words_at[next], words_at[next + take - 1] + 1);
+        if to - from != take {
+            return Err(usage(&format!("options go before or after {}", shown_name(a))));
+        }
+        next += take;
+        match a.kind {
+            Kind::Number if number(words[from]).is_none() => {
+                return Err(usage(&format!("{} is a number", shown_name(a))));
+            }
+            Kind::Choice(set) if !set.iter().any(|s| is(words[from], s)) => {
+                return Err(usage(&format!("{} is one of {}", a.name, set.join(", "))));
+            }
+            _ => {}
+        }
+        p.spans[ai] = Some((from, to));
+    }
+    if next < words_at.len() {
+        return Err(usage(&format!("too many arguments (\"{}\")", text(words[words_at[next]]))));
+    }
+    for (i, a) in k.args.iter().enumerate() {
+        if a.required && a.kind.is_option() && p.spans[i].is_none() {
+            return Err(usage(&format!("missing --{}", a.name)));
+        }
+    }
+    Ok(p)
+}
+
+fn shown_name(a: &Arg) -> String {
+    if a.shown.is_empty() || a.pass { format!("<{}>", a.name) } else { format!("<{}>", a.shown) }
+}
+
+/// The command whose words (`gaps show`) or first word's alias is `name`.
+pub fn by_name(name: &str) -> Option<&'static Command> {
+    let words: Vec<Vec<u16>> = name.split(' ').map(|w| w.encode_utf16().collect()).collect();
+    let refs: Vec<&[u16]> = words.iter().map(|w| w.as_slice()).collect();
+    find(&refs).filter(|(k, n)| *n == refs.len() && k.words.len() == *n).map(|(k, _)| k)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn w(line: &str) -> Vec<Vec<u16>> {
+        core::iter::once("gala")
+            .chain(line.split(' ').filter(|s| !s.is_empty()))
+            .map(|s| s.encode_utf16().collect())
+            .collect()
+    }
+
+    fn run(line: &str) -> Result<(Parsed, Vec<Vec<u16>>), Error> {
+        let words = w(line);
+        let refs: Vec<&[u16]> = words.iter().map(|w| w.as_slice()).collect();
+        parse(&refs).map(|p| (p, words.clone()))
+    }
+
+    fn arg_text(p: &Parsed, words: &[Vec<u16>], name: &str) -> Option<String> {
+        p.span(name).map(|(f, t)| {
+            words[f..t].iter().map(|w| String::from_utf16_lossy(w)).collect::<Vec<_>>().join(" ")
+        })
+    }
+
+    #[test]
+    fn the_table_is_well_formed() {
+        let mut names: Vec<String> = Vec::new();
+        for k in COMMANDS {
+            assert!(!k.summary.is_empty(), "{}: a summary", k.name());
+            assert!(k.args.len() <= MAX_ARGS, "{}", k.name());
+            let positional: Vec<&Arg> = k.args.iter().filter(|a| !a.kind.is_option()).collect();
+            assert!(positional.iter().filter(|a| a.many).count() <= 1, "{}: one `many`", k.name());
+            // A pass-through argument is the last word, and takes several.
+            for (i, a) in positional.iter().enumerate() {
+                if a.pass {
+                    assert!(a.many && i == positional.len() - 1, "{}: {}", k.name(), a.name);
+                }
+                // An optional word is never followed by a required one,
+                // nor by anything after a `many`.
+                if !a.required {
+                    assert!(positional[i..].iter().all(|b| !b.required), "{}", k.name());
+                }
+                if a.many && i + 1 < positional.len() {
+                    assert!(
+                        positional[i + 1..].iter().all(|b| b.required && !b.many),
+                        "{}",
+                        k.name()
+                    );
+                }
+            }
+            for a in k.args {
+                assert!(!a.about.is_empty(), "{} {}: about", k.name(), a.name);
+                assert!(a.name.bytes().all(|c| c.is_ascii_lowercase() || c == b'-'), "{}", a.name);
+            }
+            for n in core::iter::once(k.name()).chain(k.aliases.iter().map(|a| a.to_string())) {
+                assert!(!names.contains(&n), "{n} twice");
+                names.push(n);
+            }
+            assert!(by_name(&k.name()).is_some_and(|b| b.id == k.id), "{}", k.name());
+        }
+        assert!(Category::ALL.iter().all(|c| Category::from_name(c.name()) == Some(*c)));
+    }
+
+    #[test]
+    fn usage_lines() {
+        let u = |n: &str| by_name(n).unwrap().usage();
+        assert_eq!(u("snap"), "snap left|right|up|down <window>");
+        assert_eq!(u("move"), "move <window> <x> <y> <width> <height>");
+        assert_eq!(u("start"), "start <program> [arguments]");
+        assert_eq!(u("ps"), "ps [--copy]");
+        assert_eq!(u("kill"), "kill <pid|name>");
+        assert_eq!(u("tray click"), "tray click <hwnd> <id> [right]");
+        assert_eq!(
+            u("install"),
+            "install <id> [--version v] [--source dir] [--location dir] [--scope user|machine]"
+        );
+        assert_eq!(u("setup"), "setup <disk> --erase [--from <release.tar>]");
+    }
+
+    #[test]
+    fn windows_by_title_and_numbers() {
+        let (p, words) = run("move CLI target 100 80 500 400").unwrap();
+        assert_eq!(p.command.id, Id::Move);
+        assert_eq!(arg_text(&p, &words, "window").unwrap(), "CLI target");
+        assert_eq!(arg_text(&p, &words, "height").unwrap(), "400");
+        let (p, words) = run("SNAP Left 0x20010").unwrap();
+        assert_eq!(p.command.id, Id::Snap);
+        assert_eq!(arg_text(&p, &words, "side").unwrap(), "Left");
+        assert_eq!(arg_text(&p, &words, "window").unwrap(), "0x20010");
+    }
+
+    #[test]
+    fn usage_errors_say_what_is_wrong() {
+        let err = |line: &str| match run(line) {
+            Err(Error::Usage(m)) => m,
+            other => panic!("{line}: {other:?}"),
+        };
+        let m = err("snap sideways x");
+        assert!(m.starts_with("snap where? (side is one of left, right, up, down"), "{m}");
+        assert!(err("snap left").contains("missing <window>"));
+        assert!(err("move x 1 2 3").contains("missing <window>"));
+        assert!(err("move x 1 2 three 4").contains("<width> is a number"));
+        assert!(err("stats --nonsense").contains("unknown option --nonsense"));
+        assert!(err("ps --copy --copy").contains("given twice"));
+        assert!(err("windows x").contains("too many arguments"));
+        assert!(err("start").starts_with("start what?"));
+        assert!(err("attach one").starts_with("which session?"));
+        assert!(err("tray click 1 2 left").contains("button is one of right"));
+        assert_eq!(run("frobnicate").unwrap_err(), Error::Unknown("frobnicate".into()));
+        assert_eq!(run("").unwrap_err(), Error::Empty);
+    }
+
+    #[test]
+    fn a_programs_arguments_pass_through() {
+        let (p, words) = run("start app.exe --verbose -x a").unwrap();
+        assert_eq!(arg_text(&p, &words, "program").unwrap(), "app.exe");
+        assert_eq!(arg_text(&p, &words, "arguments").unwrap(), "--verbose -x a");
+        let (p, _) = run("start app.exe").unwrap();
+        assert!(!p.has("arguments"));
+    }
+
+    #[test]
+    fn flags_and_longest_names() {
+        assert!(run("ps --copy").unwrap().0.has("copy"));
+        assert!(!run("ps").unwrap().0.has("copy"));
+        assert_eq!(run("tray").unwrap().0.command.id, Id::Tray);
+        let (p, words) = run("tray click 0x10 1 right").unwrap();
+        assert_eq!(p.command.id, Id::TrayClick);
+        assert_eq!(arg_text(&p, &words, "button").unwrap(), "right");
+        // The modules that read their own arguments get them all.
+        let (p, _) = run("gaps show 3 --json").unwrap();
+        assert_eq!((p.command.id, p.first), (Id::GapsShow, 3));
+        assert_eq!(run("add 7zip.7zip -v 1").unwrap().0.command.id, Id::Install);
+        assert_eq!(run("--help").unwrap().0.command.id, Id::Help);
+        let (p, words) = run("help gaps show").unwrap();
+        assert_eq!(arg_text(&p, &words, "command").unwrap(), "gaps show");
+    }
+
+    #[test]
+    fn help_names_every_command() {
+        let h = help();
+        assert!(h.starts_with("usage: gala <command> [arguments]"));
+        for k in COMMANDS {
+            assert!(h.contains(&k.usage()), "{}", k.name());
+        }
+        let one = command_help(by_name("snap").unwrap());
+        assert!(one.contains("usage: gala snap left|right|up|down <window>"), "{one}");
+        assert!(one.contains("Category: desktop"), "{one}");
+        assert_eq!(
+            vec![exit_meaning(2), exit_meaning(99)],
+            vec!["not found", "an unexpected exit"]
+        );
+    }
+
+    #[test]
+    fn numbers() {
+        let n = |s: &str| number(&s.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(n("0x20010"), Some(0x20010));
+        assert_eq!(n("-5"), Some(-5));
+        assert_eq!(n("x"), None);
+        assert_eq!(n(""), None);
+    }
+}
