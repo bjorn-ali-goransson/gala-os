@@ -820,6 +820,13 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("start_menu", "user/bin/conhost.exe", "Windows/System32"),
     ("start_menu", "advapi32.dll", "Windows/System32"),
     ("start_menu", "bcryptprimitives.dll", "Windows/System32"),
+    // cmd_prompt: the start menu's Command Prompt, System32's as on Windows.
+    ("cmd_prompt", "user/bin/cmd.exe", "Windows/System32"),
+    ("cmd_prompt", "user/bin/conhost.exe", "Windows/System32"),
+    ("cmd_prompt", "ntdll.dll", "Windows/System32"),
+    ("cmd_prompt", "kernel32.dll", "Windows/System32"),
+    ("cmd_prompt", "user32.dll", "Windows/System32"),
+    ("cmd_prompt", "gdi32.dll", "Windows/System32"),
     ("console_window", "ntdll.dll", "Windows/System32"),
     ("console_window", "kernel32.dll", "Windows/System32"),
     ("console_window", "user32.dll", "Windows/System32"),
@@ -6711,6 +6718,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "console_window",
     "wsl_terminal",
     "start_menu",
+    "cmd_prompt",
     "desktop_at_boot",
     "taskmgr",
     "taskstats",
@@ -9891,6 +9899,30 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP SM step 2 and CP step 5: gala's cmd.exe's prompt in the
+        // start menu's Command Prompt (CMD_PROMPT_SCREEN clicks the tile
+        // and types at it): the banner, `ver`, `dir`, `cd ..`, a program
+        // run from the prompt (`cmd /c exit 5`) and its exit code in
+        // %ERRORLEVEL%, `exit 3`. A console window's output is on the
+        // serial line too, so what cmd printed is checked here.
+        name: "cmd_prompt",
+        cmdline: "wallpaper=night run=hello.exe",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "desktop: start menu starts Command Prompt: C:\\Windows\\System32\\cmd.exe",
+            "Microsoft Windows [Version 10.0.26100.1]",
+            "gala's own cmd.exe, written from Microsoft's documentation.",
+            " Volume Serial Number is ",
+            " Directory of C:\\Windows\\System32",
+            " Dir(s) ",
+            "C:\\Windows>",
+            "level 5",
+            "exited with status 0x00000005",
+            "exited with status 0x00000003",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
         name: "start_menu",
         cmdline: "qemu_exit wallpaper=night run=start_menu_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -9898,7 +9930,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "start_menu_test: listed",
             "desktop: start menu starts Command Prompt: C:\\Windows\\System32\\cmd.exe",
             "desktop: started C:\\Windows\\System32\\cmd.exe (pid",
-            "gala's cmd.exe has no interactive prompt yet",
+            "gala's own cmd.exe, written from Microsoft's documentation.",
             "start_menu_test: command prompt window",
             "desktop: start menu: 7-Zip is not installed: C:\\gala\\gala.exe install 7zip.7zip \
              (no window)",
@@ -17988,6 +18020,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("gala_cli", "needs a screen (shasha) and child processes"),
     ("console_window", "needs a screen (the console window is on the desktop)"),
     ("start_menu", "needs a screen (the start menu is on the desktop)"),
+    ("cmd_prompt", "needs a screen (the start menu and the console window are on the desktop)"),
     ("desktop_at_boot", "needs a screen (the desktop the boot ends on)"),
     ("install_to_disk", "a disk and two boots (the installer, then the installed disk)"),
     ("linux_menu", "needs a screen (the start menu) and Linux programs (no LX in gala-um yet)"),
@@ -22268,6 +22301,78 @@ const START_MENU_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// The start menu's Command Prompt (`cmd_prompt`, and `wasm_cmd` in
+/// WebAssembly): the start button and the Command Prompt's tile clicked
+/// as in START_MENU_SCREEN, then commands typed at gala's cmd.exe in its
+/// console window (conhost's, at (60, 60)), each once cmd has printed
+/// what the one before it waits on: `ver`, `dir`, `cd ..`, `cmd /c exit
+/// 5` (a program run from the prompt and waited for), `echo level
+/// %errorlevel%` ("level 5"), then `exit 3`. The window shows Campbell's
+/// background and grey text; what cmd printed is the scenarios' expected
+/// lines (a console window's output also goes to the log).
+const CMD_PROMPT_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "desktop: session 1 is live",
+    steps: &[
+        ScreenStep {
+            after: "",
+            // To the start button (640, 776), a click: the menu.
+            input: &["mouse_move 0 255", "mouse_move 0 121", "mouse_button 1", "mouse_button 0"],
+            pixels: &[
+                PixelCheck::AnyIn(590, 600, 20, 20, 0xf2f4f8), // the menu
+                PixelCheck::AnyIn(398, 226, 32, 32, 0x333333), // Command Prompt
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // The Command Prompt's tile (414, 242), a click.
+            input: &[
+                "mouse_move -226 -255",
+                "mouse_move 0 -255",
+                "mouse_move 0 -24",
+                "mouse_button 1",
+                "mouse_button 0",
+            ],
+            pixels: &[],
+        },
+        ScreenStep { after: "desktop: shown window 'cmd.exe'", input: &[], pixels: &[] },
+        ScreenStep {
+            after: "gala's own cmd.exe, written from Microsoft's documentation.",
+            input: typed!("v", "e", "r"),
+            pixels: &[],
+        },
+        ScreenStep { after: "", input: typed!("d", "i", "r"), pixels: &[] },
+        ScreenStep { after: " Dir(s) ", input: typed!("c", "d", "spc", "dot", "dot"), pixels: &[] },
+        ScreenStep {
+            after: "",
+            input: typed!(
+                "c", "m", "d", "spc", "slash", "c", "spc", "e", "x", "i", "t", "spc", "5"
+            ),
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "exited with status 0x00000005",
+            input: typed!(
+                "e", "c", "h", "o", "spc", "l", "e", "v", "e", "l", "spc", "shift-5", "e", "r",
+                "r", "o", "r", "l", "e", "v", "e", "l", "shift-5"
+            ),
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "level 5",
+            input: &[],
+            pixels: &[
+                PixelCheck::AnyIn(200, 200, 40, 40, 0x0c0c0c), // the console's background
+                // Grey text anywhere in the client area: once `dir` has
+                // filled it the window scrolls, so no one row is sure to
+                // hold text.
+                PixelCheck::AnyIn(64, 94, 900, 540, 0xcccccc),
+            ],
+        },
+        ScreenStep { after: "", input: typed!("e", "x", "i", "t", "spc", "3"), pixels: &[] },
+        ScreenStep { after: "exited with status 0x00000003", input: &[], pixels: &[] },
+    ],
+};
+
 /// gui_test's window: 400 x 300 at (100, 100); the desktop's frame is a
 /// 1-pixel outline and a 32-pixel caption (Windows 11's metrics), so its
 /// client area starts at (101, 133) (kernel/src/nt/desktop). The screen is
@@ -22731,11 +22836,13 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("office_word", OFFICE_WORD_SCREEN),
     ("office_excel", OFFICE_EXCEL_SCREEN),
     ("start_menu", START_MENU_SCREEN),
+    ("cmd_prompt", CMD_PROMPT_SCREEN),
     ("desktop_at_boot", DESKTOP_AT_BOOT_SCREEN),
     // gala in WebAssembly (wasm::WASM_SCENARIOS): the same desktop, in Node.
     ("wasm_desktop", DESKTOP_AT_BOOT_SCREEN),
     ("wasm_gui_test", GUI_TEST_SCREEN),
     ("wasm_launch", WASM_LAUNCH_SCREEN),
+    ("wasm_cmd", CMD_PROMPT_SCREEN),
     ("install_to_disk", DESKTOP_AT_BOOT_SCREEN),
     ("taskmgr", TASKMGR_SCREEN),
     ("taskstats", TASKSTATS_SCREEN),

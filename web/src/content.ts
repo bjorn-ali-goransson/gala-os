@@ -250,7 +250,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Consoles and remote shells",
         path: "user/conhost, user/cmd",
         status: "works",
-        what: "gala's conhost.exe and cmd.exe, console windows on the desktop, and pseudo consoles for SSH logins.",
+        what: "gala's conhost.exe and cmd.exe: console windows on the desktop, the Command Prompt's interactive prompt (cd, dir, set, type, programs), and pseudo consoles for SSH logins.",
       },
       {
         name: "Sessions",
@@ -971,7 +971,7 @@ export const browser = {
   teaser:
     "The real kernel, compiled to WebAssembly, in a browser tab: its desktop on a canvas and real Windows programs on its start menu. Nothing to install.",
   lede: "This is the gala kernel itself, compiled to WebAssembly and running in this tab: the same NT layer, window manager and desktop that boot on a PC, drawn on a canvas. The programs on its start menu are real 64-bit Windows programs, their x86-64 code interpreted one instruction at a time and, where it runs often, translated to WebAssembly.",
-  slow: "Slow on purpose. The kernel and the desktop run as WebAssembly, close to native speed, but a Windows program's code is interpreted until it has run often enough to be translated to WebAssembly: File Explorer takes about eight seconds to open, and Task Manager longer. Translating more of x86-64, and off the program's thread, is next.",
+  speed: "The kernel and the desktop run as WebAssembly, close to native speed. A Windows program's x86-64 code is translated to WebAssembly as it runs: the Command Prompt's window is up about two seconds after its tile is clicked, File Explorer's about three.",
   what: [
     "The start menu opens with the Windows key (or the button below the screen) or a click on the start button.",
     "Command Prompt, the Hello window, Task Manager and File Explorer start from its tiles; Win+E opens File Explorer.",
@@ -985,7 +985,7 @@ export const browser = {
   download: "Downloads about {size} the first time.",
   built: "Built from commit {commit} on {date}.",
   /** The page's one line about itself, under Start. */
-  short: "The real kernel, running in this tab. Slow for now.",
+  short: "The real kernel, running in this tab.",
   /** The page's link to the home page. */
   about: "What is gala?",
   winKey: "Windows key",

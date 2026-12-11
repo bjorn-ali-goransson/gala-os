@@ -48,7 +48,7 @@ export function tryHead(lang: Lang): Head {
       "The gala kernel compiled to WebAssembly, running in a browser tab: its desktop on a canvas and real 64-bit Windows programs on its start menu, interpreted. Nothing to install.",
     ),
     shortDescription: t(
-      "The real gala kernel in a browser tab, compiled to WebAssembly, running real Windows programs. Slow on purpose.",
+      "The real gala kernel in a browser tab, compiled to WebAssembly, running real Windows programs.",
     ),
     imageAlt: t("gala's desktop with the start menu open: pinned Windows apps, and Ubuntu under Linux distributions."),
     alternates: (["en", "ar"] as Lang[]).map((l) => ({ lang: l, url: SITE + tryPath[l] })),

@@ -18,6 +18,27 @@
 //! - The program's command line is passed as written: the space before a
 //!   removed redirection stays (`"prog" tail > f` ends with one space).
 //!
+//! The interactive prompt, its standard input a file (cmd reads its lines
+//! from it as from the console, and echoes each after the prompt since no
+//! console did), in a directory of its own (`a.txt`, 6 bytes, and `sub`):
+//!
+//! - The banner's first line `Microsoft Windows [Version M.m.B.R]` (the
+//!   version RtlGetVersion gives), then a blank line before each prompt
+//!   that follows a command; the prompt `$P$G` (the directory and `>`).
+//! - `cd sub`, `cd` (prints it), `cd ..`; `type a.txt`; `set N=v`, `set
+//!   N` (lists `N=v`), `%N%`; a program's exit code in `%ERRORLEVEL%`,
+//!   9009 for a command not found; `&`, `&&`, `||`; `ver` (a blank line,
+//!   then the version line); `exit 3` (exit code 3).
+//! - `@echo off`: no prompt, but each line read from the file is still
+//!   echoed as read (`@echo off` itself too, after the prompt before it);
+//!   `echo` says `ECHO is off.`; the end of the input ends cmd.
+//! - `dir`: the volume lines, ` Directory of <dir>`, `.`, `..` and `sub`
+//!   as `<DIR>`, a.txt's size right-aligned so names start in column 40,
+//!   the `File(s)` and `Dir(s)` lines; `dir /b` the names alone; a name
+//!   that matches nothing `File Not Found`.
+//! - `prompt` with the `$` codes `$P$G$_$Q$S$L$B$A$F$C$$`.
+//! - `cmd /k echo kk`: no banner, the command, then the prompt.
+//!
 //! The child modes of this program: `child N` (exit N), `print` ("hello"
 //! on stdout), `cat` (stdin to stdout), `both` ("out" on stdout, "err" on
 //! stderr), `tail` (exit with the number of spaces its command line ends
@@ -70,6 +91,9 @@ unsafe extern "system" {
         template: Handle,
     ) -> Handle;
     fn DeleteFileW(name: *const u16) -> Bool;
+    fn CreateDirectoryW(name: *const u16, sa: *const SecurityAttributes) -> Bool;
+    fn RemoveDirectoryW(name: *const u16) -> Bool;
+    fn GetLongPathNameW(short: *const u16, long: *mut u16, size: u32) -> u32;
     #[allow(clippy::too_many_arguments)]
     fn CreateProcessW(
         application: *const u16,
@@ -83,6 +107,11 @@ unsafe extern "system" {
         startup: *const u8,
         info: *mut [usize; 3],
     ) -> Bool;
+}
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn RtlGetVersion(info: *mut u32) -> u32;
 }
 
 #[allow(dead_code)]
@@ -136,7 +165,10 @@ fn hex(v: u32) -> [u8; 8] {
     s
 }
 
-struct Checks(core::cell::Cell<u32>);
+/// The checks' count, and the output of the cmd the checks are looking
+/// at (`context`), printed when one of them fails: what cmd printed is
+/// the answer to why.
+struct Checks(core::cell::Cell<u32>, core::cell::RefCell<B>);
 
 impl Checks {
     #[track_caller]
@@ -145,6 +177,18 @@ impl Checks {
         if cond {
             return Ok(());
         }
+        let text = self.1.borrow();
+        if text.n > 0 {
+            out(b"cmd_test: cmd's output (the failed check below): \"");
+            for &b in text.get() {
+                match b {
+                    b'\r' => out(b"\\r"),
+                    b'\n' => out(b"\\n"),
+                    _ => out(&[b]),
+                }
+            }
+            out(b"\"\r\n");
+        }
         out(b"cmd_test: check ");
         out(&hex(self.0.get()));
         out(b" got ");
@@ -152,6 +196,13 @@ impl Checks {
         check_line(core::panic::Location::caller().line());
         out(b"\r\n");
         Err(self.0.get())
+    }
+
+    /// The output the next checks look at.
+    fn context(&self, text: &[u8]) {
+        let mut b = self.1.borrow_mut();
+        b.b[..text.len()].copy_from_slice(text);
+        b.n = text.len();
     }
 
     #[track_caller]
@@ -210,15 +261,28 @@ fn temp() -> ([u16; 260], usize) {
 /// Runs `line` (cmd's command line) with the given standard handles (null:
 /// the inherited ones); its exit code.
 fn run(line: &mut W, stdout: Handle, stderr: Handle) -> Option<u32> {
+    run_in(line, core::ptr::null(), core::ptr::null_mut(), stdout, stderr)
+}
+
+/// `run` in directory `dir` (null: this one's) with standard input `stdin`
+/// (null: the inherited one).
+fn run_in(
+    line: &mut W,
+    dir: *const u16,
+    stdin: Handle,
+    stdout: Handle,
+    stderr: Handle,
+) -> Option<u32> {
     let mut cmd = W::new().s("C:\\Windows\\System32\\cmd.exe");
     let mut startup = [0u8; 104];
     startup[0] = 104;
     // SAFETY: plain calls; STARTUPINFOW's dwFlags at 60, handles at 80.
     unsafe {
+        let std_in = if stdin.is_null() { GetStdHandle(-10i32 as u32) } else { stdin };
         let std_out = if stdout.is_null() { GetStdHandle(-11i32 as u32) } else { stdout };
         let std_err = if stderr.is_null() { GetStdHandle(-12i32 as u32) } else { stderr };
         startup[60..64].copy_from_slice(&STARTF_USESTDHANDLES.to_le_bytes());
-        startup[80..88].copy_from_slice(&(GetStdHandle(-10i32 as u32) as u64).to_le_bytes());
+        startup[80..88].copy_from_slice(&(std_in as u64).to_le_bytes());
         startup[88..96].copy_from_slice(&(std_out as u64).to_le_bytes());
         startup[96..104].copy_from_slice(&(std_err as u64).to_le_bytes());
         let mut info = [0usize; 3];
@@ -231,7 +295,7 @@ fn run(line: &mut W, stdout: Handle, stderr: Handle) -> Option<u32> {
             1,
             0,
             null,
-            core::ptr::null(),
+            dir,
             startup.as_ptr(),
             &mut info,
         ) == 0
@@ -288,8 +352,284 @@ fn write_file(path: &mut W, data: &[u8]) {
     }
 }
 
+/// Bytes being built (a script, an expected piece of output).
+struct B {
+    b: [u8; 8192],
+    n: usize,
+}
+
+impl B {
+    fn new() -> B {
+        B { b: [0; 8192], n: 0 }
+    }
+
+    fn s(mut self, text: &str) -> B {
+        self.b[self.n..self.n + text.len()].copy_from_slice(text.as_bytes());
+        self.n += text.len();
+        self
+    }
+
+    /// UTF-16 text, as UTF-8.
+    fn w(mut self, text: &[u16]) -> B {
+        for c in char::decode_utf16(text.iter().copied()) {
+            let mut e = [0u8; 4];
+            let e = c.unwrap_or('?').encode_utf8(&mut e);
+            self.b[self.n..self.n + e.len()].copy_from_slice(e.as_bytes());
+            self.n += e.len();
+        }
+        self
+    }
+
+    fn get(&self) -> &[u8] {
+        &self.b[..self.n]
+    }
+}
+
+/// Where `needle` is in `hay`.
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn has(hay: &[u8], needle: &B) -> bool {
+    find(hay, needle.get()).is_some()
+}
+
+/// The line of `hay` that ends with `end` (without its CR LF).
+fn line_ending(hay: &[u8], end: &[u8]) -> Option<(usize, usize)> {
+    let mut start = 0;
+    for line in hay.split(|&b| b == b'\n') {
+        let l = line.strip_suffix(b"\r").unwrap_or(line);
+        if l.ends_with(end) {
+            return Some((start, start + l.len()));
+        }
+        start += line.len() + 1;
+    }
+    None
+}
+
+/// The interactive prompt: `script` written to a file that is cmd's
+/// standard input, cmd (command line `line`) started in `dir` with its
+/// standard output and error to another file; (its exit code, that
+/// file's contents) in `out`.
+fn run_prompt(line: &str, script: &B, dir: &[u16], tmp: &[u16], out: &mut B) -> u32 {
+    let null = core::ptr::null_mut();
+    let sa = SecurityAttributes { length: 24, descriptor: null, inherit: 1 };
+    let mut in_path = W::new().w(tmp).s("cmd_test_script.txt");
+    let mut out_path = W::new().w(tmp).s("cmd_test_prompt.txt");
+    write_file(&mut in_path, script.get());
+    // SAFETY: plain calls with our paths, attributes and buffers.
+    unsafe {
+        let input = CreateFileW(in_path.ptr(), GENERIC_READ, 7, &sa, OPEN_EXISTING, 0, null);
+        let output = CreateFileW(out_path.ptr(), GENERIC_WRITE, 7, &sa, CREATE_ALWAYS, 0, null);
+        let mut d = W::new().w(dir);
+        let code = run_in(&mut W::new().s(line), d.ptr(), input, output, output).unwrap_or(99);
+        CloseHandle(input);
+        CloseHandle(output);
+        let h =
+            CreateFileW(out_path.ptr(), GENERIC_READ, 7, core::ptr::null(), OPEN_EXISTING, 0, null);
+        out.n = 0;
+        let mut got = 0;
+        while out.n < out.b.len()
+            && ReadFile(
+                h,
+                out.b.as_mut_ptr().add(out.n),
+                (out.b.len() - out.n) as u32,
+                &mut got,
+                null,
+            ) != 0
+            && got > 0
+        {
+            out.n += got as usize;
+        }
+        CloseHandle(h);
+        DeleteFileW(in_path.ptr());
+        DeleteFileW(out_path.ptr());
+        code
+    }
+}
+
+/// The version line cmd prints: `Microsoft Windows [Version M.m.B.` (the
+/// revision after it is the registry's UBR).
+fn version_line() -> B {
+    let mut info = [0u32; 70];
+    info[0] = 276;
+    // SAFETY: an OSVERSIONINFOW-sized buffer with its size.
+    unsafe { RtlGetVersion(info.as_mut_ptr()) };
+    let mut b = B::new().s("Microsoft Windows [Version ");
+    for (i, v) in [info[1], info[2], info[3]].into_iter().enumerate() {
+        let mut digits = [0u8; 10];
+        let (mut n, mut len) = (v, 0);
+        loop {
+            digits[9 - len] = b'0' + (n % 10) as u8;
+            len += 1;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        b.b[b.n..b.n + len].copy_from_slice(&digits[10 - len..]);
+        b.n += len;
+        if i < 3 {
+            b = b.s(".");
+        }
+    }
+    b
+}
+
+/// The interactive prompt's checks (the module comment), in a directory
+/// of their own under `tmp`.
+fn prompt_tests(c: &Checks, me: &[u16], tmp: &[u16]) -> Result<(), u32> {
+    // The long form of the temporary directory: the prompt shows the
+    // directory as cmd was given it, and %TEMP% may be a short name.
+    let mut long = [0u16; 260];
+    let mut t = W::new().w(tmp);
+    // SAFETY: our buffers.
+    let ln = unsafe { GetLongPathNameW(t.ptr(), long.as_mut_ptr(), 260) } as usize;
+    c.ok(ln > 0 && ln < 260, ln as u64)?;
+    let dir_w = W::new().w(&long[..ln]).s("cmd_test_dir");
+    let dir = &dir_w.b[..dir_w.n];
+    // SAFETY: our paths.
+    unsafe {
+        CreateDirectoryW(W::new().w(dir).ptr(), core::ptr::null());
+        write_file(&mut W::new().w(dir).s("\\a.txt"), b"text\r\n");
+        CreateDirectoryW(W::new().w(dir).s("\\sub").ptr(), core::ptr::null());
+    }
+    let d = || B::new().s("\r\n\r\n").w(dir);
+    let mut out = B::new();
+
+    // Commands, a program, errorlevels, command lists, ver, exit N.
+    let script = B::new()
+        .s("echo hi\r\ncd sub\r\ncd\r\ncd ..\r\ntype a.txt\r\nset CMDTEST_X=abc\r\nset CMDTEST_X\r\n")
+        .s("echo [%CMDTEST_X%]\r\n\"")
+        .w(me)
+        .s("\" child 4\r\necho [%ERRORLEVEL%]\r\nnosuchprogram\r\necho [%ERRORLEVEL%]\r\n")
+        .s("echo one& echo two\r\n\"")
+        .w(me)
+        .s("\" child 0 && echo and-ran\r\n\"")
+        .w(me)
+        .s("\" child 1 && echo and-skipped\r\n\"")
+        .w(me)
+        .s("\" child 1 || echo or-ran\r\nver\r\nexit 3\r\n");
+    let code = run_prompt("cmd.exe", &script, dir, tmp, &mut out);
+    let o = out.get();
+    c.context(o);
+    c.eq(code.into(), 3)?;
+    c.ok(o.starts_with(version_line().get()), o.len() as u64)?;
+    let want = d()
+        .s(">echo hi\r\nhi\r\n")
+        .s("\r\n")
+        .w(dir)
+        .s(">cd sub\r\n")
+        .s("\r\n")
+        .w(dir)
+        .s("\\sub>cd\r\n")
+        .w(dir)
+        .s("\\sub\r\n\r\n")
+        .w(dir)
+        .s("\\sub>cd ..\r\n\r\n")
+        .w(dir)
+        .s(">type a.txt\r\ntext\r\n\r\n")
+        .w(dir)
+        .s(">set CMDTEST_X=abc\r\n\r\n")
+        .w(dir)
+        .s(">set CMDTEST_X\r\nCMDTEST_X=abc\r\n\r\n");
+    c.ok(has(o, &want), o.len() as u64)?;
+    c.ok(has(o, &B::new().s("\r\n[abc]\r\n")), 0)?;
+    c.ok(has(o, &B::new().s("\r\n[4]\r\n")), 0)?;
+    c.ok(
+        has(
+            o,
+            &B::new()
+                .s("'nosuchprogram' is not recognized as an internal or external command,\r\n"),
+        ),
+        0,
+    )?;
+    c.ok(has(o, &B::new().s("\r\n[9009]\r\n")), 0)?;
+    c.ok(has(o, &B::new().s("\r\none\r\ntwo\r\n")), 0)?;
+    c.ok(has(o, &B::new().s("\r\nand-ran\r\n")), 0)?;
+    c.ok(!has(o, &B::new().s("\r\nand-skipped\r\n")), 0)?;
+    c.ok(has(o, &B::new().s("\r\nor-ran\r\n")), 0)?;
+    let ver = B::new().w(dir).s(">ver\r\n\r\n");
+    let at = find(o, ver.get()).unwrap_or(0);
+    c.ok(at > 0 && o[at + ver.n..].starts_with(version_line().get()), at as u64)?;
+    c.ok(has(o, &d().s(">exit 3")), 0)?;
+
+    // echo off: no prompt; the end of the input ends cmd.
+    let script = B::new().s("@echo off\r\necho one\r\necho\r\ncd\r\n");
+    let code = run_prompt("cmd.exe", &script, dir, tmp, &mut out);
+    let o = out.get();
+    c.context(o);
+    c.ok(code != 259 && code != 99, code.into())?;
+    // A line read from a file is echoed as read, `@` and all, after
+    // `echo off` too: only the prompt (and the blank line before it) goes.
+    let want = B::new()
+        .w(dir)
+        .s(">@echo off\r\necho one\r\none\r\necho\r\nECHO is off.\r\ncd\r\n")
+        .w(dir)
+        .s("\r\n");
+    c.ok(o.ends_with(want.get()), o.len() as u64)?;
+    c.ok(!has(o, &B::new().s(">echo one")), 0)?;
+
+    // dir.
+    let script = B::new().s("dir\r\ndir /b\r\ndir nosuchfile\r\nexit\r\n");
+    let code = run_prompt("cmd.exe", &script, dir, tmp, &mut out);
+    let o = out.get();
+    c.context(o);
+    // `exit` without a number: %ERRORLEVEL%, which File Not Found set to 1.
+    c.eq(code.into(), 1)?;
+    c.ok(has(o, &B::new().s(">dir\r\n Volume in drive ")), o.len() as u64)?;
+    c.ok(has(o, &B::new().s("\r\n Volume Serial Number is ")), 0)?;
+    c.ok(has(o, &B::new().s("\r\n\r\n Directory of ").w(dir).s("\r\n\r\n")), 0)?;
+    c.ok(has(o, &B::new().s("    <DIR>          .\r\n")), 0)?;
+    c.ok(has(o, &B::new().s("    <DIR>          ..\r\n")), 0)?;
+    c.ok(has(o, &B::new().s("    <DIR>          sub\r\n")), 0)?;
+    // a.txt: the date (MM/DD/YYYY), two spaces, the time, its size
+    // right-aligned before column 39, its name from column 40.
+    let (start, end) = line_ending(o, b" a.txt").unwrap_or((0, 0));
+    let l = &o[start..end];
+    c.eq(l.len() as u64, 44)?;
+    c.ok(l[2] == b'/' && l[5] == b'/' && &l[10..12] == b"  " && l[14] == b':', 0)?;
+    c.ok(l[20..37].iter().all(|&b| b == b' ') && l[37] == b'6', 0)?;
+    c.ok(has(o, &B::new().s("\r\n               1 File(s)              6 bytes\r\n")), 0)?;
+    c.ok(has(o, &B::new().s("\r\n               3 Dir(s) ")), 0)?;
+    c.ok(has(o, &B::new().s(" bytes free\r\n")), 0)?;
+    c.ok(
+        has(o, &B::new().s(">dir /b\r\na.txt\r\nsub\r\n"))
+            || has(o, &B::new().s(">dir /b\r\nsub\r\na.txt\r\n")),
+        0,
+    )?;
+    c.ok(has(o, &B::new().s("\r\nFile Not Found\r\n")), 0)?;
+
+    // PROMPT's $ codes.
+    let script = B::new().s("prompt $P$G$_[$Q$S$L$B$A$F$C$$]\r\necho x\r\nexit\r\n");
+    run_prompt("cmd.exe", &script, dir, tmp, &mut out);
+    let o = out.get();
+    c.context(o);
+    c.ok(has(o, &d().s(">\r\n[= <|&)($]echo x\r\nx\r\n")), o.len() as u64)?;
+
+    // /k: the command first, no banner.
+    let script = B::new().s("exit 7\r\n");
+    let code = run_prompt("cmd.exe /k echo kk", &script, dir, tmp, &mut out);
+    let o = out.get();
+    c.context(o);
+    c.eq(code.into(), 7)?;
+    c.ok(o.starts_with(b"kk\r\n"), o.len() as u64)?;
+    c.ok(has(o, &B::new().s("kk\r\n\r\n").w(dir).s(">exit 7")), 0)?;
+
+    // SAFETY: our paths.
+    unsafe {
+        DeleteFileW(W::new().w(dir).s("\\a.txt").ptr());
+        RemoveDirectoryW(W::new().w(dir).s("\\sub").ptr());
+        RemoveDirectoryW(W::new().w(dir).ptr());
+    }
+    Ok(())
+}
+
 fn run_tests() -> Result<(), u32> {
-    let c = Checks(core::cell::Cell::new(0));
+    let c = Checks(core::cell::Cell::new(0), core::cell::RefCell::new(B::new()));
     let (path, n) = exe();
     let me = &path[..n];
     let null = core::ptr::null_mut();
@@ -414,7 +754,7 @@ fn run_tests() -> Result<(), u32> {
         DeleteFileW(in_file().ptr());
         DeleteFileW(err_file().ptr());
     }
-    Ok(())
+    prompt_tests(&c, me, tmp)
 }
 
 /// The child modes; None if this is not a child.

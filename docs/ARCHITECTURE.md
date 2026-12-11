@@ -9284,15 +9284,58 @@ of their own, clients of it) is the yardstick.
   not have is answered from it all the same (Windows Server 2025). The test uses one property per list, the shape
   both answer alike.
 - **cmd.exe** (`user/cmd`, built as a program and placed in System32;
-  `cmd_test`) implements `/c` (and switches before it): cmd's documented
-  quote rules, `%VAR%`, `^`, redirections `<`, `>`, `>>`, `n>`, `n>&m`,
-  the internal commands `echo`, `exit`, `rem`, and programs found with
-  .COM/.EXE in the current directory and the PATH (cmd's message when
-  not found, and exit code 1, with a redirection on the line or without:
-  Windows 11 25H2 with `2>`, `>`, `<` and none). A redirection is removed from the command and the rest
-  stays as written: the spaces before it end the program's command line
-  and `echo x > f` writes "x " (as Windows' cmd does). Pipelines, command lists, batch files, `set`/`if`/
-  `for` and the prompt are recorded and end it.
+  `cmd_test`, the `cmd_prompt` and `wasm_cmd` screen scenarios), from
+  `cmd /?`, `help <command>` and observed behaviour:
+  - **`/c` and `/k`** (and the switches before them): cmd's documented
+    quote rules, then the line; `/c` ends with its `%ERRORLEVEL%` (1 for
+    a command not found: Windows 11 25H2 with `2>`, `>`, `<` and none),
+    `/k` goes on to the prompt. Neither prints the banner.
+  - **The prompt** (no `/c`): the banner (`Microsoft Windows [Version
+    10.0.26100.1]` from RtlGetVersion and the registry's UBR, as `ver`
+    prints it, then a line of gala's own instead of Microsoft's
+    copyright), then a loop: a blank line after a command, the prompt
+    (`%PROMPT%` and the `$` codes `prompt /?` lists; `$P$G` without
+    one), a line read, run. From a console the line is a cooked
+    ReadConsoleW (the console echoes and edits it: "Console windows");
+    from a pipe or file a line at a time, echoed as read since no
+    console did (`@` and all, and after `echo off` too), as Windows' cmd
+    does. The end of the input or `exit` ends it; `@echo off` stops the
+    prompt and the blank line before it. A control
+    handler keeps Ctrl+C from ending cmd (the program running gets it).
+  - **A line**: `%NAME%` expanded (and the dynamic `CD`, `ERRORLEVEL`,
+    `DATE`, `TIME`, `RANDOM`), split at `&`, `&&`, `||` outside quotes
+    (`&&`/`||` look at whether the last command run succeeded), each
+    command's redirections `<`, `>`, `>>`, `n>`, `n>&m` and `^`. A
+    redirection is removed from the command and the rest stays as
+    written: the spaces before it end the program's command line and
+    `echo x > f` writes "x " (as Windows' cmd does). Handles cmd opens
+    for a command are closed after it.
+  - **Internal commands**: `echo` (`echo.`, on/off), `exit [/b] [n]`
+    (without `n`, %ERRORLEVEL%),
+    `rem`, `cd`/`chdir` (`/d`, `cd..`; each drive's own directory in the
+    `=X:` variables), `X:`, `set` (sorted list, prefix, `N=v`, `"N=v"`,
+    delete), `prompt`, `dir` (the default format: volume lines, `
+    Directory of`, `MM/DD/YYYY  hh:mm AM`, `<DIR>` or the size so that
+    names start in column 40, the `File(s)` and `Dir(s) ... bytes free`
+    lines; `/b`, `/a[:]attributes`; hidden and system files left out
+    without `/a`), `type`, `ver`, `title`, `cls` (VT sequences on a
+    console, which conhost draws; a form feed elsewhere), `pause`.
+  - **Programs**: .COM/.EXE in the current directory and the PATH,
+    started with the command as written and waited for (at the prompt a
+    GUI program, by its PE subsystem, is not); its exit code is
+    `%ERRORLEVEL%`. Not found: cmd's message and `%ERRORLEVEL%` 9009.
+  - Limits: pipelines, `( )` blocks, batch files, `if`/`for`/`goto`/
+    `call`, `set /a` and `/p`, the file commands (`copy`, `del`, `md`,
+    `rd`, `ren`, `move`), `pushd`/`popd`, `start`, `dir`'s other
+    switches (`/w`, `/s`, `/o`, ...) say so on stderr, are recorded
+    (`cmd.exe!...` in the ledger) and fail with `%ERRORLEVEL%` 1; the
+    prompt goes on. `cd` keeps the case typed (Windows' takes the
+    disk's), `title` changes what GetConsoleTitle reports but not the
+    window's caption (kernel32 keeps the title), dates and times are the
+    United States' format, a line typed at the console is at most
+    the 1024 bytes kernel32's ReadConsoleW reads at once, and the start
+    menu starts it in System32 rather than the user's profile (ROADMAP
+    SM).
 
 ### Gaps are never silent
 
