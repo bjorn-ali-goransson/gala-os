@@ -22362,7 +22362,10 @@ const CMD_PROMPT_SCREEN: ScreenCheck = ScreenCheck {
             input: &[],
             pixels: &[
                 PixelCheck::AnyIn(200, 200, 40, 40, 0x0c0c0c), // the console's background
-                PixelCheck::AnyIn(64, 94, 600, 24, 0xcccccc),  // the banner's line
+                // Grey text anywhere in the client area: once `dir` has
+                // filled it the window scrolls, so no one row is sure to
+                // hold text.
+                PixelCheck::AnyIn(64, 94, 900, 540, 0xcccccc),
             ],
         },
         ScreenStep { after: "", input: typed!("e", "x", "i", "t", "spc", "3"), pixels: &[] },
