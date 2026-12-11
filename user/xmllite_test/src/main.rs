@@ -1137,6 +1137,10 @@ fn run() -> Result<u32, u32> {
     places::check(&mut c)?;
     chunks::check(&mut c)?;
     dtd::check(&mut c)?;
+
+    // What the reader says about the node it is on in each of its read
+    // states, which is what Word's package reader asks before it reads.
+    states::check(&mut c)?;
     if c.1 != 0 {
         return Err(c.1);
     }
@@ -2089,4 +2093,137 @@ pub extern "C" fn mainCRTStartup() -> ! {
 fn panic(_: &core::panic::PanicInfo) -> ! {
     // SAFETY: ends the process.
     unsafe { ExitProcess(0xc000_0409) }
+}
+
+/// What a reader answers about the node it is on in each of its five
+/// read states.
+///
+/// Word's package reader asks a reader that has its input and has not
+/// been read for its node type, its prefix, its namespace, to move to
+/// its element and whether that element is empty -- five calls before
+/// the first `Read`, and nothing of what it makes of the answers but
+/// whether it goes on. `None` is the node type in four of the five
+/// states, so the answer that carries the meaning is the HRESULT beside
+/// it: S_FALSE on a reader that never had an input and on one that has
+/// read to the end, S_OK on one that is Initial or on a node, and a
+/// failed read's own error to every later ask. A reader that said
+/// S_FALSE while Initial would be telling the program its input had not
+/// been taken, which is the one answer a package reader cannot go on
+/// from. Every state and every answer here is Windows' own.
+mod states {
+    use super::*;
+
+    const DOC: &[u8] = b"<a/>";
+
+    /// A document whose error is the one MSO's own round trip produces.
+    const BAD: &[u8] = b"<a/>text";
+
+    /// The node type and the HRESULT that says what it means.
+    fn node_type(reader: Obj) -> (HResult, u32) {
+        let mut ty = 0xffff_ffff_u32;
+        let hr = call!(reader, GET_NODE_TYPE, fn(*mut u32) -> HResult, &mut ty);
+        (hr, ty)
+    }
+
+    fn read_state(reader: Obj) -> isize {
+        let mut v = -1_isize;
+        call!(reader, GET_PROPERTY, fn(u32, *mut isize) -> HResult, PROP_READ_STATE, &mut v);
+        v
+    }
+
+    /// The four Word asks beside the node type, which answer the same in
+    /// every state with no node: an empty string that is still not a
+    /// null pointer, no element to go back to, and not an empty element.
+    fn beside(c: &mut Checks, reader: Obj) -> Result<(), u32> {
+        let mut p: *const u16 = core::ptr::null();
+        let mut len = 0xffff_ffff_u32;
+        let get = GET_PREFIX;
+        c.hr(call!(reader, get, fn(*mut *const u16, *mut u32) -> HResult, &mut p, &mut len), S_OK)?;
+        c.ok(!p.is_null(), 0)?;
+        c.text(p, len, "")?;
+        let mut p: *const u16 = core::ptr::null();
+        let mut len = 0xffff_ffff_u32;
+        let get = GET_NAMESPACE_URI;
+        c.hr(call!(reader, get, fn(*mut *const u16, *mut u32) -> HResult, &mut p, &mut len), S_OK)?;
+        c.ok(!p.is_null(), 0)?;
+        c.text(p, len, "")?;
+        c.hr(call!(reader, MOVE_TO_ELEMENT, fn() -> HResult,), S_FALSE)?;
+        c.eq(u64::from(call!(reader, IS_EMPTY_ELEMENT, fn() -> i32,) as u32), 0)
+    }
+
+    pub fn check(c: &mut Checks) -> Result<(), u32> {
+        let mut reader: Obj = null_mut();
+        // SAFETY: out pointers we own, and no malloc of our own.
+        c.hr(unsafe { CreateXmlReader(&IID_IXML_READER, &mut reader, null_mut()) }, S_OK)?;
+
+        // Closed: no input was ever given, and None is the reader saying
+        // it is not on a node.
+        c.eq(read_state(reader) as u64, READ_STATE_CLOSED as u64)?;
+        let (hr, ty) = node_type(reader);
+        c.hr(hr, S_FALSE)?;
+        c.eq(u64::from(ty), u64::from(NODE_NONE))?;
+        beside(c, reader)?;
+
+        // Initial: the input is taken and nothing read yet. This is the
+        // state Word's package reader asks in, and S_OK is the answer.
+        let mut stream = Stream::new(DOC);
+        c.hr(call!(reader, SET_INPUT, fn(Obj) -> HResult, stream.obj()), S_OK)?;
+        c.eq(read_state(reader) as u64, READ_STATE_INITIAL as u64)?;
+        let (hr, ty) = node_type(reader);
+        c.hr(hr, S_OK)?;
+        c.eq(u64::from(ty), u64::from(NODE_NONE))?;
+        beside(c, reader)?;
+
+        // Interactive: on the one element the document has.
+        let mut ty = 0u32;
+        c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
+        c.eq(u64::from(ty), u64::from(NODE_ELEMENT))?;
+        c.eq(read_state(reader) as u64, READ_STATE_INTERACTIVE as u64)?;
+        let (hr, ty) = node_type(reader);
+        c.hr(hr, S_OK)?;
+        c.eq(u64::from(ty), u64::from(NODE_ELEMENT))?;
+
+        // EndOfFile: read out, and None means not on a node again.
+        let mut out = 0u32;
+        c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut out), S_FALSE)?;
+        c.eq(read_state(reader) as u64, READ_STATE_END_OF_FILE as u64)?;
+        let (hr, ty) = node_type(reader);
+        c.hr(hr, S_FALSE)?;
+        c.eq(u64::from(ty), u64::from(NODE_NONE))?;
+        beside(c, reader)?;
+
+        // Initial again: the input given up with SetInput(NULL) leaves a
+        // reader with nothing to read that is not Closed, and the end it
+        // had reached goes with the input -- S_OK, not S_FALSE.
+        c.hr(call!(reader, SET_INPUT, fn(Obj) -> HResult, null_mut()), S_OK)?;
+        c.eq(read_state(reader) as u64, READ_STATE_INITIAL as u64)?;
+        let (hr, ty) = node_type(reader);
+        c.hr(hr, S_OK)?;
+        c.eq(u64::from(ty), u64::from(NODE_NONE))?;
+        beside(c, reader)?;
+        c.eq(u64::from(call!(reader, RELEASE, fn() -> u32,)), 0)?;
+
+        // Error: text after the root element, read until it fails. The
+        // reader keeps that error and answers it to every later ask, so
+        // a program that asks after the failure still learns of it.
+        let mut reader: Obj = null_mut();
+        // SAFETY: out pointers we own, and no malloc of our own.
+        c.hr(unsafe { CreateXmlReader(&IID_IXML_READER, &mut reader, null_mut()) }, S_OK)?;
+        let mut bad = Stream::new(BAD);
+        c.hr(call!(reader, SET_INPUT, fn(Obj) -> HResult, bad.obj()), S_OK)?;
+        loop {
+            let mut ty = 0u32;
+            let hr = call!(reader, READ, fn(*mut u32) -> HResult, &mut ty);
+            if hr != S_OK {
+                c.hr(hr, WC_E_SYNTAX)?;
+                break;
+            }
+        }
+        c.eq(read_state(reader) as u64, READ_STATE_ERROR as u64)?;
+        let (hr, ty) = node_type(reader);
+        c.hr(hr, WC_E_SYNTAX)?;
+        c.eq(u64::from(ty), u64::from(NODE_NONE))?;
+        beside(c, reader)?;
+        c.eq(u64::from(call!(reader, RELEASE, fn() -> u32,)), 0)
+    }
 }
