@@ -1068,8 +1068,6 @@ export const ar: Record<string, string> = {
     "أُعيد تحميل الصفحة تحت عامل الخدمة الخاص بها، لكنها ما زالت غير معزولة عن المصادر الأخرى (cross-origin isolated)، ولم يفعل هذا المتصفح ذلك لها.",
   "it lacks {what}.":
     "ينقصه {what}.",
-  "The real kernel, running in this tab.":
-    "النواة الحقيقية، تعمل في هذا التبويب.",
   "A program asked for {url}, but the browser gave this page no answer it may read: the server does not let other sites' pages read its answers (CORS), or there was no answer at all.":
     "طلب برنامج {url}، لكن المتصفح لم يعطِ هذه الصفحة جوابًا يحق لها قراءته: إما أن الخادم لا يسمح لصفحات المواقع الأخرى بقراءة أجوبته (CORS)، وإما أنه لم يكن ثمة جواب أصلًا.",
   "A program asked for {url}, but a secure page may not make plain http requests; the program would need the https address.":
@@ -1094,10 +1092,6 @@ export const ar: Record<string, string> = {
     "تعمل النواة وسطح المكتب بـWebAssembly بسرعة قريبة من السرعة الأصلية. وتُترجَم شيفرة x86-64 لبرنامج Windows إلى WebAssembly أثناء تشغيله: تظهر نافذة موجّه الأوامر بعد نحو ثانيتين من النقر على مربّعه، ونافذة مستكشف الملفات بعد نحو ثلاث.",
   "Start gala":
     "شغّل gala",
-  "Downloads about {size} the first time.":
-    "تُنزّل نحو {size} في المرة الأولى.",
-  "Built from commit {commit} on {date}.":
-    "مبنية من الإيداع (commit) {commit} في {date}.",
   "gala's desktop. Click it to give it the keyboard.":
     "سطح مكتب gala. انقره لتعطيه لوحة المفاتيح.",
   "Windows key":

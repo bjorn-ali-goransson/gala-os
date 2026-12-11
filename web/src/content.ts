@@ -968,7 +968,7 @@ export const imageDemo =
 // the page at /try/ and its link from the home page. The files it runs
 // (the module, the programs, the loader) are not in web/: the build takes
 // the page bundle the system's pipeline published (WORKFLOW "The
-// website"), and its manifest gives the page its size and commit.
+// website").
 
 export const browser = {
   title: "gala in your browser",
@@ -988,10 +988,6 @@ export const browser = {
   isolation:
     "The kernel's threads share one memory, which browsers allow only on a page that is cross-origin isolated. The server has to ask for that with two headers, and GitHub Pages, which serves this site, cannot send them. So the page installs a small service worker that adds them to this page's own files, and reloads once. It covers this page only, nothing else on gala-os.com.",
   start: "Start gala",
-  download: "Downloads about {size} the first time.",
-  built: "Built from commit {commit} on {date}.",
-  /** The page's one line about itself, under Start. */
-  short: "The real kernel, running in this tab.",
   /** The page's link to the home page. */
   about: "What is gala?",
   winKey: "Windows key",

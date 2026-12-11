@@ -6,8 +6,7 @@
 // writes the two files crawlers read alongside them, sitemap.xml and
 // llms.txt, both generated here so they cannot drift from the page.
 // Run after `vite build` (client), `vite build --ssr` (server) and
-// fetch-page.mjs (the page bundle in dist/try/, whose manifest gives the
-// page its size and commit).
+// fetch-page.mjs (the page bundle in dist/try/).
 //
 // The build fails when the Arabic page looked up a text that src/ar.ts
 // does not translate, naming each: the Arabic page never quietly shows
@@ -68,12 +67,8 @@ function page(lang, template, h, body) {
 
 const english = page("en", template, head("en"), render("en"));
 const arabic = page("ar", template, head("ar"), render("ar"));
-// The page bundle fetch-page.mjs put in dist/try/: its size (what Start
-// downloads) and where it came from.
-const manifest = JSON.parse(readFileSync(resolve(here, "dist/try/manifest.json"), "utf8"));
-const info = { bytes: manifest.bytes, commit: manifest.commit, built: manifest.built };
-const tryEnglish = page("en", tryTemplate, tryHead("en"), renderTry("en", info));
-const tryArabic = page("ar", tryTemplate, tryHead("ar"), renderTry("ar", info));
+const tryEnglish = page("en", tryTemplate, tryHead("en"), renderTry("en"));
+const tryArabic = page("ar", tryTemplate, tryHead("ar"), renderTry("ar"));
 const untranslated = missing();
 if (untranslated.length > 0) {
   throw new Error(
