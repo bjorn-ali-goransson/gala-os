@@ -21,12 +21,15 @@ handed to the program, so one it handles itself is not reported.
     python fault.py --report windows.json user/bin   # CI: each crashed one
 
 Prints one line per program: exception code, module+offset, and the
-address. A program that exits without a fatal exception says so.
+address. A program whose fault is intermittent is run again until it
+faults, within a small budget, and the line says which attempt it took;
+one that never faults in those runs says so, with how many there were.
 """
 
 import ctypes as C
 import os
 import sys
+import time
 from ctypes import wintypes as W
 
 k32 = C.WinDLL("kernel32", use_last_error=True)
@@ -189,7 +192,40 @@ def run(path):
         k32.ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, C.c_uint32(code))
     k32.CloseHandle(pi.hThread)
     k32.CloseHandle(pi.hProcess)
-    return verdict or "exited with no fatal exception"
+    return verdict or NO_FAULT
+
+
+NO_FAULT = "exited with no fatal exception"
+# A crashed program is run again until it faults: at most this many times,
+# and no longer than this in all. Both are sampling budgets, spent only on
+# a program the report already shows crashing.
+ATTEMPTS = 8
+BUDGET_S = 30.0
+
+
+def until_it_faults(path):
+    """`run` the program until it faults, bounded by ATTEMPTS and BUDGET_S.
+
+    The exit code in the report already says the program faulted, so a
+    single re-run that does not fault is an under-sampled measurement and
+    not a contradiction of it. Measured: loader_test exits 0xc0000005 on
+    one run of the windows job and 0 on the next, on the same commit, and
+    one re-run under the debugger left "exited with no fatal exception"
+    and no address -- so neither occurrence said where it faulted, and the
+    second was no better placed than the first. Repeating costs nothing on
+    a run where nothing crashed, and the attempt it faults on is itself
+    the measurement of how reproducible the fault is.
+    """
+    start = time.monotonic()
+    for attempt in range(1, ATTEMPTS + 1):
+        verdict = run(path)
+        if verdict != NO_FAULT:
+            if attempt > 1:
+                verdict += f" (on attempt {attempt} of up to {ATTEMPTS})"
+            return verdict
+        if time.monotonic() - start > BUDGET_S:
+            return f"{NO_FAULT} in {attempt} runs, the {BUDGET_S:.0f} s budget spent"
+    return f"{NO_FAULT} in {ATTEMPTS} runs"
 
 
 def crashed(report_path):
@@ -217,9 +253,11 @@ def main(argv):
     if argv[0] == "--report":
         # CI: run each crashed program of a run-all.ps1 report again under
         # the debugger (without the arguments run-all may have given it)
-        # and print a Markdown section, one line per program. A crash that
-        # does not happen again says so, which separates "crashes every
-        # time on this runner" from "crashed once".
+        # and print a Markdown section, one line per program. A fault that
+        # does not happen on the first re-run is sampled a few more times
+        # (until_it_faults), so an intermittent one still leaves an
+        # address; the attempt it took separates "crashes every time on
+        # this runner" from "crashes one run in eight".
         report, bin_dir = argv[1], argv[2]
         programs = crashed(report)
         print("### Fault signatures of the programs that crashed")
@@ -231,7 +269,10 @@ def main(argv):
             if not os.path.exists(path):
                 print(f"- `{name}` (exit 0x{code:08x}): no {name}.exe to run again")
                 continue
-            print(f"- `{name}` (exit 0x{code:08x}), again under the debugger: {run(path)}")
+            print(
+                f"- `{name}` (exit 0x{code:08x}), again under the debugger: "
+                f"{until_it_faults(path)}"
+            )
         return 0
     for path in argv:
         print(f"{os.path.basename(path):24} {run(path)}")

@@ -158,7 +158,19 @@ page measures the same bytes.
     exception status is run again under `user/windows/fault.py --report`
     (a debugger: exception code, module+offset, address, the first-chance
     exceptions before it), into the summary and `faults.md` in the
-    artifact; one that does not crash again says so.
+    artifact. A fault that does not happen on the first re-run is
+    sampled a few more times, at most eight runs or 30 seconds, so that
+    an intermittent one still leaves an address; the line says which
+    attempt it took, and a program that never faults in those runs says
+    so with how many there were. `loader_test` is the one known to do
+    this -- exit 0xc0000005 on one run of the job and 0 on the next, on
+    the same commit, 300 runs on the development machine's Windows
+    without a fault, and no address from either occurrence, which is
+    what the sampling is there to end. Until a run catches it, its
+    failure is read as the runner's, not the commit's: compare the two
+    reports program by program (`windows.json` in each artifact), and a
+    change that touches none of the files the program loads has not
+    caused it.
     When that failure line is all you have, do not wait out another
     run: the programs in `user/bin` are ordinary Windows .exe files, so
     the one that failed runs on the development machine's own Windows
@@ -364,8 +376,10 @@ report lists them as skipped.
 
 A program that crashes gets a `fault` field
 (`<code> <name> at module+offset`) from `user/windows/fault.py`, which
-the runner looks for at `..\windowsault.py`: it re-runs the program as
-its debugger, because Windows Error Reporting's event 1000 is never
+the runner looks for at `..\windows\fault.py`: it re-runs the program as
+its debugger -- repeating, within a bounded number of runs, while the
+program does not fault, because the exit status already says it did
+once -- because Windows Error Reporting's event 1000 is never
 written for these -- the runner sets `SEM_NOGPFAULTERRORBOX`, and a
 process with that error mode does not report its fault to WER at all.
 Map the offset to a function with the build's PDB of that module. A
@@ -3580,7 +3594,28 @@ source).
   and another elsewhere. The step lists the files that set the option
   and fails if `apt-config dump` still selects a variant (`-o
   APT::Architecture-Variants=` on a single command also outranks every
-  file). Check what came of it in the code, not
+  file).
+- **An install that cannot find the archive.** Every workflow installs
+  through `.github/apt-install.sh`, not `apt-get update && apt-get
+  install` of its own, because a plain `apt-get update` exits 0 when a
+  source yields nothing at all: on a runner whose Ubuntu sources come
+  through a mirror list that comes out empty, the index ends up holding
+  only the other sources and the failure surfaces one command later, as
+  `Unable to locate package gdb` -- which reads like the package left
+  the archive rather than like the archive left the index. Measured on
+  two attempts of one job, minutes apart and on the same commit: image
+  20261129.15.1 fetched 82 source lines, the first of them
+  `file:/etc/apt/apt-mirrors.txt Mirrorlist`, and installed; image
+  20261207.23.1 fetched 4, all from `packages.microsoft.com`, with no
+  Ubuntu line and no error, and then could locate none of gdb, ovmf,
+  xorriso, mtools, msitools or musl-tools. The script asks apt to fail
+  on a source it could not fetch (`--error-on=any`, which a plain
+  update does not) and to retry a transient fetch, then checks the
+  index holds the archive at all (origin `o=Ubuntu`, whatever mirror
+  serves it) and fails naming it, with the image version and the
+  runner's mirror configuration printed. So the step that caused it is
+  the step that fails, and a re-run is a judgement about the runner
+  rather than a guess. Check what came of it in the code, not
   in `-march=` alone, which says nothing about musl-dev: no `__AVX2__`
   from `gcc -dM -E -`, and no VEX-encoded instruction in
   `/usr/lib/x86_64-linux-musl/libc.a` or in a binary the build produced.

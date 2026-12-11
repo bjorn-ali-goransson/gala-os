@@ -117,7 +117,7 @@ jobs:
         run: .github/restore-mtimes.sh target/cache-stamp
       - name: Install xorriso
         if: steps.head.outputs.current == 'true'
-        run: sudo apt-get update && sudo apt-get install -y xorriso
+        run: .github/apt-install.sh xorriso
       - name: Install Go (the x86_64 demo's Go programs; pinned in xtask GO_TOOLCHAIN)
         if: steps.head.outputs.current == 'true' && matrix.arch == 'x86_64'
         uses: actions/setup-go@v5
