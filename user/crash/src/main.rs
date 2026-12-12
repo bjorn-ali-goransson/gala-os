@@ -48,6 +48,17 @@
 //! its wait. So the report must name the thread that queued the APC,
 //! where it queued it from, and **that** thread's last calls: the
 //! failing NtClose just before the queueing is what says whose they are.
+//!
+//! With the argument `gaps` (scenario `crash_gaps`) it records gaps of
+//! gala's own before faulting: two under different names and the second
+//! twice. The account of the calls before the exception must name each
+//! of them, because a `GalaRecordMissing` carries the name in its first
+//! argument while the flight recorder keeps a call's number and its
+//! thread and not its arguments -- so the five gaps in the 126 ms before
+//! Office's raise read as five bare `GalaRecordMissing`, which says that
+//! something was missing and not what (ROADMAP OF). Two of the three
+//! share a name, because a run of one call collapses into one entry with
+//! a count and two gaps under different names must not.
 
 //! With the argument `continued_other` (and ntdll, scenario
 //! `crash_continued_other`) two threads put another thread's unhandled
@@ -711,6 +722,85 @@ fn chatty() -> u32 {
     1
 }
 
+/// GalaRecordMissing(Name, NameLength, What, Detail), gala's own
+/// service for a gap found in user mode (kernel/src/nt/syscalls.rs). It
+/// is gala's own number and must never be issued where a real Windows
+/// kernel is underneath, which is why only a gala scenario runs this
+/// mode.
+const GALA_RECORD_MISSING: u32 = 0x7f00;
+
+/// What the gaps below are about: 2 is "unsupported" (`ledger::user_what`).
+const WHAT_UNSUPPORTED: u64 = 2;
+
+/// Issues call `N` with four arguments. Every argument register is the
+/// kernel's to change, which is what `clobber_abi` says.
+#[cfg(target_arch = "x86_64")]
+fn raw_syscall4<const N: u32>(a: u64, b: u64, c: u64, d: u64) -> u32 {
+    let status: u64;
+    // SAFETY: GalaRecordMissing reads `a` for `b` bytes and returns a
+    // status in rax; the pointer is a slice this program owns.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") u64::from(N) => status,
+            inlateout("r10") a => _,
+            inlateout("rdx") b => _,
+            inlateout("r8") c => _,
+            inlateout("r9") d => _,
+            clobber_abi("win64"),
+            options(nostack)
+        )
+    };
+    status as u32
+}
+
+#[cfg(target_arch = "aarch64")]
+fn raw_syscall4<const N: u32>(a: u64, b: u64, c: u64, d: u64) -> u32 {
+    let status: u64;
+    // SAFETY: as x64's; the status comes in x0.
+    unsafe {
+        core::arch::asm!(
+            "svc #{n}",
+            n = const N,
+            inlateout("x0") a => status,
+            inlateout("x1") b => _,
+            inlateout("x2") c => _,
+            inlateout("x3") d => _,
+            clobber_abi("C"),
+            options(nostack)
+        )
+    };
+    status as u32
+}
+
+/// `gaps`: gaps recorded and then a fault, so that the account of the
+/// calls before the exception names them (the module doc above).
+fn gaps() -> u32 {
+    // Before the gaps, so that the three of them are the calls the
+    // account ends with and the write of this line the one before them.
+    ntrt::print("crash: recording three gaps, then writing to address 0\r\n");
+    for name in [
+        b"crash.exe!TheFirstGap".as_slice(),
+        b"crash.exe!TheSecondGap".as_slice(),
+        b"crash.exe!TheSecondGap".as_slice(),
+    ] {
+        let status = raw_syscall4::<GALA_RECORD_MISSING>(
+            name.as_ptr() as u64,
+            name.len() as u64,
+            WHAT_UNSUPPORTED,
+            0,
+        );
+        if status != 0 {
+            ntrt::print("crash: a gap was refused\r\n");
+            return 2;
+        }
+    }
+    // SAFETY: deliberately invalid; this faults and never returns.
+    unsafe { core::ptr::write_volatile(core::ptr::null_mut::<u32>(), 1) };
+    ntrt::print("crash: still alive?!\r\n");
+    1
+}
+
 /// `vectored`: an exception every kind of handler is asked about and
 /// none takes, with no top-level filter under them. What the report has
 /// to say is that the search was asked everywhere it could be, because
@@ -944,6 +1034,9 @@ fn main() -> u32 {
     }
     if arg_is(*b"chatty") {
         return chatty();
+    }
+    if arg_is(*b"gaps") {
+        return gaps();
     }
     if arg_is(*b"region") {
         return region();

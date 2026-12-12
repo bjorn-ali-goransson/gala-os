@@ -15597,6 +15597,36 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // Gaps of gala's own in the window the account of the calls
+        // covers: the crash report must name each gap, not count the
+        // calls that recorded them. A `GalaRecordMissing` carries the
+        // name in its first argument, while a flight record holds a
+        // call's number and its thread and not its arguments, so the
+        // five gaps in the 126 ms before Office's raise read as five
+        // bare `GalaRecordMissing` -- which says that something was
+        // missing and not what (ROADMAP OF). The name comes from the
+        // ledger's own row for the gap, by a handle the record carries.
+        name: "crash_gaps",
+        cmdline: "qemu_exit run=crash.exe args=gaps",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "crash: recording three gaps, then writing to address 0",
+            "crash report: crash.exe (pid 4) ended by an unhandled exception 0xc0000005 \
+             (access violation) in thread",
+            "last calls, oldest first: ",
+            // Each gap by name, in the order they were recorded -- and
+            // the two that share a name as one entry with a count,
+            // where the first keeps an entry of its own: a run that
+            // collapsed by call number alone would print one
+            // `GalaRecordMissing x3` and lose two of the three names
+            // the account is for.
+            "GalaRecordMissing(crash.exe!TheFirstGap)=0x00000000, \
+             GalaRecordMissing(crash.exe!TheSecondGap)=0x00000000 x2",
+            "process crash.exe (pid 4) exited with status 0xc0000005",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // The same raise, with every kind of handler registered and each
         // passing it on: two vectored exception handlers before the
         // frames, one continue handler after them, and no top-level

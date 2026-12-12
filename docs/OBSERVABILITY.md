@@ -1734,6 +1734,34 @@ itself can carry nothing else at all -- Office's 0xE0000002 names no
 parameters -- and then what the thread called last is the only account
 of what it gave up on. Scenario `crash_raise` pins it.
 
+**A gap among the calls is named, not counted.** A `GalaRecordMissing`
+in the account is gala's user mode recording a gap, and the name is its
+first argument -- which no flight record carries, a record being a
+call's number and its thread. So the account said `GalaRecordMissing`
+and a reader learned that something was missing and not what: the five
+gaps in the 126 ms before Word's raise (ROADMAP OF). The call records
+the gap in the recorder as well now, by a handle for the name, and the
+account reads
+`GalaRecordMissing(xmllite.dll!IXmlReader::SetInput)=0x00000000`. A run
+collapses by name as well as by call and status, so gaps under
+different names are entries of their own and two under one name are one
+entry with a count (scenario `crash_gaps`). Where the ledger has a row
+for the gap the name comes from it and costs nothing: the row holds
+every gap name already. The handle carries the generation the name
+table had when it was taken, because a dump renumbers the table
+(`ledger::compact`) -- after one, a handle names nothing rather than
+whatever row took its index, a wrong name in a crash report being worse
+than none. The ledger's caps are the other half: a bulk report past
+them is counted under `?bulk` and loses its name, and 161 absent
+registry values and 841 run-time lookups came that way in one Word run.
+Those caps bound what a boot's rows cost, which is no answer to whether
+a crash report can name the gaps in its own window, so a gap the ledger
+would not name keeps its name in a ring of the recorder's own, as long
+as an account is (`flight::OWN_NAME`). It reads back by a ticket the
+slot carries, so a handle the ring has moved past names nothing either.
+A name longer than 72 bytes is printed cut with `..`, the ledger's own
+row carrying it whole.
+
 **The account stops at the exception, and what came after it is
 counted.** The note takes the calls when the exception is taken
 (`crashreport::Note::new`); the report prints what the note took and

@@ -36,7 +36,7 @@
 
 use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::mm::heap::TryVec;
 use crate::sync::IrqMutex;
@@ -166,6 +166,55 @@ impl UserNames {
 
 static USER: IrqMutex<UserNames> = IrqMutex::new(UserNames::new());
 
+/// How many times the name table has been renumbered. A name's index is
+/// stable while names are only appended, which is what a reader that
+/// kept one rests on, and `compact` -- which runs only when the ledger
+/// is dumped -- is the one thing that moves a name. A reader holding an
+/// index from before a dump would name whatever took its place, so the
+/// generation rides with the index in a handle and such a reader finds
+/// nothing instead ([`user_name`]).
+static NAMES_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// The name `handle` names, into `out`; the name's whole length, which
+/// may be longer than what was copied, so a caller with a smaller
+/// buffer can say that it cut one. `None` when the handle is nothing,
+/// when the table has been renumbered since it was taken, or when the
+/// index is not one the table holds.
+///
+/// It is how a gap recorded in passing is named later by something that
+/// kept no copy of the name: the crash report's account of the calls
+/// before an exception, where a `GalaRecordMissing` would otherwise say
+/// that something was missing and not what (`flight::Kind::Gap`,
+/// ROADMAP OF).
+pub(super) fn user_name(handle: u64, out: &mut [u8]) -> Option<usize> {
+    let index = (handle & 0xffff_ffff).checked_sub(1)? as usize;
+    if handle >> 32 != NAMES_GEN.load(Ordering::Relaxed) {
+        return None;
+    }
+    let table = USER.lock();
+    if index >= table.count {
+        return None;
+    }
+    let name = table.name(index)?.text();
+    let n = name.len().min(out.len());
+    out[..n].copy_from_slice(&name[..n]);
+    Some(name.len())
+}
+
+/// Whether `name` is one the `ledger_except=` filter keeps out: the one
+/// refusal that means "do not tell me about this" and not "there was no
+/// room", so a caller that keeps gap names of its own can tell a gap it
+/// should still name from one it should not (`flight::keep_name`).
+pub(super) fn excluded_name(name: &[u8]) -> bool {
+    excluded(name)
+}
+
+/// A handle for the name at `index` as of generation `generation`: the
+/// index one above itself, so that zero is no handle at all.
+fn handle(generation: u64, index: usize) -> u64 {
+    (generation << 32) | (index as u64 + 1)
+}
+
 /// The index of `name` in the user-name table, adding it if there is room.
 fn intern(name: &[u8], bulk: bool) -> Option<usize> {
     USER.lock().intern(name, bulk)
@@ -175,6 +224,9 @@ fn intern(name: &[u8], bulk: bool) -> Option<usize> {
 /// live in the rows themselves, so a table of any size is compacted
 /// without an allocation and without a stack array of its own.
 fn compact(entries: &mut [Option<Entry>], more: &mut [Entry], t: &mut UserNames) {
+    // Before a single name moves, so that a handle taken while this runs
+    // belongs to neither numbering and names nothing (`user_name`).
+    NAMES_GEN.fetch_add(1, Ordering::Relaxed);
     for i in 0..t.count {
         if let Some(row) = t.name_mut(i) {
             row.used = false;
@@ -524,15 +576,19 @@ pub fn user_what(code: u32) -> &'static str {
 
 /// Counts a gap reported by gala's user-mode DLLs (names like
 /// `kernel32.dll!CreateFileW`; printable ASCII only).
-pub fn record_user(name: &[u8], what: &'static str, detail: u64) {
-    record_named(name, what, detail, false);
+///
+/// The handle for the name as it was recorded, for a caller that wants
+/// to name this gap again later ([`user_name`]); `None` when the name
+/// is not one a row could carry or the table had no room for it.
+pub fn record_user(name: &[u8], what: &'static str, detail: u64) -> Option<u64> {
+    record_named(name, what, detail, false)
 }
 
 /// `record_user` for reports that come in thousands (the registry's
 /// absent keys): they take at most `BULK_NAMES` names and `BULK_ENTRIES`
 /// entries, beyond which they count as `?user` / a `?bulk` line.
-pub fn record_user_bulk(name: &[u8], what: &'static str, detail: u64) {
-    record_named(name, what, detail, true);
+pub fn record_user_bulk(name: &[u8], what: &'static str, detail: u64) -> Option<u64> {
+    record_named(name, what, detail, true)
 }
 
 /// Whether a name can be a row's own: printable ASCII without the two
@@ -571,11 +627,11 @@ impl fmt::Display for Escaped<'_> {
 const MAX_SAID: usize = 8;
 static SAID: AtomicUsize = AtomicUsize::new(0);
 
-fn record_named(name: &[u8], what: &'static str, detail: u64, bulk: bool) {
+fn record_named(name: &[u8], what: &'static str, detail: u64, bulk: bool) -> Option<u64> {
     // Before the name is interned and before the entry, so that a gap
     // the filter names costs neither (`ledger_except=`).
     if excluded(name) {
-        return;
+        return None;
     }
     // A name that is not text is counted under `?text` and not under
     // the `?user` that means the name table was full: they are
@@ -605,11 +661,22 @@ fn record_named(name: &[u8], what: &'static str, detail: u64, bulk: bool) {
             );
         }
         add(Key { service: Service::Kernel("?text"), what, detail }, bulk);
-        return;
+        return None;
     }
+    // Read before the name is interned: a dump between the two moves the
+    // generation on, and a handle carrying the older of them names
+    // nothing, where one carrying the newer would name whatever row took
+    // the index (`user_name`).
+    let generation = NAMES_GEN.load(Ordering::Relaxed);
     match intern(name, bulk) {
-        Some(i) => add(Key { service: Service::User(i), what, detail }, bulk),
-        None => add(Key { service: Service::Kernel("?user"), what, detail }, bulk),
+        Some(i) => {
+            add(Key { service: Service::User(i), what, detail }, bulk);
+            Some(handle(generation, i))
+        }
+        None => {
+            add(Key { service: Service::Kernel("?user"), what, detail }, bulk);
+            None
+        }
     }
 }
 

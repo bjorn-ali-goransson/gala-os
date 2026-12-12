@@ -4701,10 +4701,37 @@ fn gala_record_missing(call: &mut Call<'_>) -> NtStatus {
     // The gap behind a lookup that found nothing has a row of its own
     // from the loader (`missing export`, `stub refused`), which is not
     // bulk and is not lost with it.
-    if what == "looked up" {
-        super::ledger::record_user_bulk(&name[..len], what, arg!(call, 3));
+    let handle = if what == "looked up" {
+        super::ledger::record_user_bulk(&name[..len], what, arg!(call, 3))
     } else {
-        super::ledger::record_user(&name[..len], what, arg!(call, 3));
+        super::ledger::record_user(&name[..len], what, arg!(call, 3))
+    };
+    // The gap in the flight recorder as well as in the ledger, by the
+    // handle of the row that holds its name. The ledger answers "which
+    // gaps did this boot run into"; it aggregates by service over the
+    // whole boot and every process, so it cannot answer "which gap did
+    // this thread record just now" -- and that is the question a crash
+    // report's account of the calls before an exception asks, where
+    // these calls are otherwise printed as a bare `GalaRecordMissing`
+    // and say that something was missing, not what (ROADMAP OF). A gap
+    // the ledger could not name (a name that is not text, a table with
+    // no room) has no handle and leaves no record: there would be
+    // nothing to read back.
+    //
+    // A gap the ledger had no row for keeps its name in the recorder's
+    // own ring instead: the ledger's caps bound what a boot's rows cost
+    // and are right for that, and a bulk report past the cap -- an
+    // absent registry value, a run-time lookup -- would otherwise be a
+    // gap in the account with nothing to name it. A name the filter
+    // keeps out is the one refusal that means it should not be named.
+    let handle = handle.or_else(|| {
+        let name = &name[..len];
+        (!super::ledger::excluded_name(name)).then(|| crate::flight::keep_name(name))
+    });
+    if let Some(handle) = handle
+        && let Some(tid) = super::thread::current_id()
+    {
+        crate::flight::record(crate::flight::Kind::Gap, tid, handle);
     }
     NtStatus::SUCCESS
 }
