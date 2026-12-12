@@ -406,6 +406,17 @@ fn unsupported(function: &[u8], detail: u64) {
     unsafe { GalaRecordMissing(function.as_ptr(), function.len(), 2, detail) };
 }
 
+/// Reports to the ledger what gala answered, for a call whose failure
+/// and whose success come back as the same value to everything but the
+/// caller: a search that finds nothing answers -1, and so does a search
+/// gala would not make, so without a row neither the question nor the
+/// answer outlives the call. Not a gap -- the ledger's `answered` kind,
+/// which `docs/OBSERVABILITY.md` counts out of a run's gaps.
+fn answered(function: &[u8], detail: u64) {
+    // SAFETY: a valid buffer; the service only reads it.
+    unsafe { GalaRecordMissing(function.as_ptr(), function.len(), 14, detail) };
+}
+
 /// A load's ledger row with the library's own file name appended, as
 /// `(name)`: the ledger folds rows by their text, and a row that says
 /// only which flags were refused does not say which library was asked

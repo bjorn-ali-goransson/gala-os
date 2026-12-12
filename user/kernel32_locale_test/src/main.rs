@@ -123,6 +123,7 @@ unsafe extern "system" {
         reserved: *mut c_void,
         handle: isize,
     ) -> i32;
+    fn GetLocaleInfoEx(name: *const u16, kind: u32, buf: *mut u16, size: i32) -> i32;
     fn GetCPInfoExW(code_page: u32, flags: u32, info: *mut u8) -> Bool;
     fn GetCPInfo(code_page: u32, info: *mut u8) -> Bool;
     fn IsValidCodePage(code_page: u32) -> Bool;
@@ -1354,6 +1355,44 @@ fn find_strings(c: &mut Checks) -> Result<(), u32> {
     c.eq(find(FROM_START, "o").0 as u64, 4)?;
     c.eq(find(FROM_END, "o").0 as u64, 7)?;
     c.eq(find(FROM_START, "xyz").0 as u64, u64::MAX)?;
+    // A locale that is valid but is not en-US. Windows searches and
+    // reads locale data in any of them; gala serves en-US alone and
+    // refuses the rest with ERROR_INVALID_PARAMETER, which comes back
+    // as the -1 a string that is not there comes back with and as the 0
+    // a buffer too small comes back with. That is why both refusals
+    // leave a ledger row (the scenario expects them), and why the two
+    // answers are measured here rather than assumed to agree.
+    let de_de = w("de-DE");
+    let world = w("World");
+    let mut found = -9;
+    // SAFETY: NUL-terminated strings of ours, and our own out-param.
+    let at = unsafe {
+        FindNLSStringEx(
+            de_de.as_ptr(),
+            FROM_START,
+            source.as_ptr(),
+            -1,
+            world.as_ptr(),
+            -1,
+            &mut found,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    let mut lang = [0u16; 16];
+    // SAFETY: a NUL-terminated name and our buffer.
+    let got =
+        unsafe { GetLocaleInfoEx(de_de.as_ptr(), LOCALE_SISO639LANGNAME, lang.as_mut_ptr(), 16) };
+    if on_gala() {
+        c.eq(at as u64, u64::MAX)?;
+        c.eq(got as u64, 0)?;
+    } else {
+        c.eq(at as u64, 6)?;
+        c.eq(found as u64, 5)?;
+        c.eq(got as u64, 3)?;
+        c.text(&lang, "de")?;
+    }
     Ok(())
 }
 
@@ -1436,7 +1475,7 @@ fn conversions(c: &mut Checks) -> Result<(), u32> {
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
     const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113;
     let name = b"Default.dotx";
-    let zname = b"Default.dotx ";
+    let zname = b"Default.dotx\0";
     let mut wide = [0u16; 32];
     let mut back = [0u8; 32];
     // SAFETY: every buffer is as long as the count passed with it, and
