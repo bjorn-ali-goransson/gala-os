@@ -37,6 +37,19 @@ pub enum Kind {
     /// That thread runs again: a = its id, b = how its wait stands
     /// ([`RESUMED_WAITING`], [`RESUMED_WOKEN`], [`RESUMED_TIMED_OUT`]).
     WaitResumed = 6,
+    /// A gap gala's user mode recorded (`GalaRecordMissing`): a = the
+    /// thread, b = the ledger's handle for the name
+    /// (`nt::ledger::user_name`).
+    ///
+    /// The name itself does not fit -- a record is two words -- and the
+    /// ledger already holds every gap name, so the record names the row
+    /// instead of copying it. It rides in the same rings as the calls so
+    /// that it is kept exactly as long as the call that made it: an
+    /// account of a thread's last calls either has a gap's name or does
+    /// not have the call either. The ring dump leaves the handle as a
+    /// number, because resolving it takes the ledger's lock and the dump
+    /// runs where a CPU may be holding it (a panic, the hang watchdog).
+    Gap = 7,
 }
 
 /// A `wait-resumed` record's outcome: `Waiting` again, its `wait` to come.
@@ -56,6 +69,7 @@ impl Kind {
             4 => "watchdog",
             5 => "preempted-wait",
             6 => "wait-resumed",
+            7 => "gap",
             _ => "?",
         }
     }
@@ -128,6 +142,131 @@ pub struct Call {
     pub status: Option<u32>,
 }
 
+/// The most of a gap's name an account of the calls carries. A ledger
+/// name may be 160 bytes (`nt::ledger::USER_NAME_LEN`) and the account
+/// is one log line with two dozen calls on it, so a longer name is
+/// printed cut rather than pushing the calls around it off the line;
+/// the ledger's own row carries it whole.
+pub const GAP_NAME: usize = 72;
+
+/// In a gap's handle: the name is in this module's own ring and not the
+/// ledger's table, at the ticket the low half of the handle holds (the
+/// kind rides in the same bits the ledger's handles carry it in, so a
+/// reader asks `nt::ledger::user_handle_what` of either).
+///
+/// The ledger's caps bound what a boot's rows cost, which is right for
+/// rows and wrong as an answer to "can this crash report name the gaps
+/// in its own window": a bulk report past the cap is counted under
+/// `?bulk` and loses its name, and 161 absent registry values and 841
+/// run-time lookups came in that way in the run before Word's fault
+/// (ROADMAP OF). So a gap the ledger refused a row keeps its name here
+/// instead, in a ring as long as an account is.
+pub const OWN_NAME: u64 = 1 << 63;
+
+/// Names of gaps the ledger would not keep ([`OWN_NAME`]): as long as
+/// an account of the calls is, since that is what they are for.
+#[cfg_attr(host_std, allow(dead_code))]
+const OWN_NAMES: usize = CALLS;
+
+/// One kept name: the ticket it was given (0 for a slot never written),
+/// the name's whole length and as much of it as a slot holds.
+#[cfg_attr(host_std, allow(dead_code))]
+#[derive(Clone, Copy)]
+struct Kept {
+    ticket: u64,
+    len: usize,
+    text: [u8; GAP_NAME],
+}
+
+/// The ring of names gaps keep here ([`OWN_NAME`]).
+#[cfg_attr(host_std, allow(dead_code))]
+struct Names {
+    slots: [Kept; OWN_NAMES],
+    /// The next ticket, which is also how many names have been kept: a
+    /// ticket's slot is the ticket modulo the ring, and the slot says
+    /// which ticket it holds, so a ticket the ring has moved past names
+    /// nothing rather than whatever took its place.
+    next: u64,
+}
+
+#[cfg_attr(host_std, allow(dead_code))]
+impl Names {
+    const fn new() -> Self {
+        Names { slots: [Kept { ticket: 0, len: 0, text: [0; GAP_NAME] }; OWN_NAMES], next: 1 }
+    }
+
+    /// Keeps `name` and gives the handle for it.
+    fn keep(&mut self, name: &[u8]) -> u64 {
+        let ticket = self.next;
+        self.next += 1;
+        let n = name.len().min(GAP_NAME);
+        let slot = &mut self.slots[(ticket % OWN_NAMES as u64) as usize];
+        slot.ticket = ticket;
+        slot.len = name.len();
+        slot.text[..n].copy_from_slice(&name[..n]);
+        OWN_NAME | ticket
+    }
+
+    /// The name `handle` names, into `out`; the name's whole length,
+    /// which may be more than was copied. `None` when the handle is not
+    /// one of this ring's or the ring has moved past it.
+    fn get(&self, handle: u64, out: &mut [u8]) -> Option<usize> {
+        if handle & OWN_NAME == 0 {
+            return None;
+        }
+        // The ticket is the low half; the kind rides above it.
+        let ticket = handle & 0xffff_ffff;
+        if ticket == 0 {
+            return None;
+        }
+        let slot = self.slots[(ticket % OWN_NAMES as u64) as usize];
+        if slot.ticket != ticket {
+            return None;
+        }
+        let n = slot.len.min(GAP_NAME).min(out.len());
+        out[..n].copy_from_slice(&slot.text[..n]);
+        Some(slot.len)
+    }
+}
+
+#[cfg(not(any(test, host_std)))]
+static OWN: crate::sync::IrqMutex<Names> = crate::sync::IrqMutex::new(Names::new());
+
+/// Keeps `name` for an account of the calls and gives the handle for it:
+/// for a record the ledger refused a row, whose name nothing else holds.
+/// `kind` is the ledger's `user_what` code, as its own handles carry.
+#[cfg(not(any(test, host_std)))]
+pub fn keep_name(name: &[u8], kind: u32) -> u64 {
+    OWN.lock().keep(name) | crate::nt::ledger::kind_bits(kind)
+}
+
+/// Host unit tests and gala-um: nothing is kept, so the handle names
+/// nothing and the account prints the call without a gap.
+#[cfg(any(test, host_std))]
+pub fn keep_name(_name: &[u8], _kind: u32) -> u64 {
+    OWN_NAME
+}
+
+/// The name `handle` names ([`Names::get`]).
+#[cfg(not(any(test, host_std)))]
+pub fn own_name(handle: u64, out: &mut [u8]) -> Option<usize> {
+    OWN.lock().get(handle, out)
+}
+
+#[cfg(any(test, host_std))]
+pub fn own_name(_handle: u64, _out: &mut [u8]) -> Option<usize> {
+    None
+}
+
+/// One gap gala's user mode recorded, as a crash report keeps it: when
+/// (ns since boot) and the handle for the name
+/// ([`Kind::Gap`], [`OWN_NAME`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gap {
+    pub at: u64,
+    pub handle: u64,
+}
+
 /// Calls kept for a crash report: what a thread was doing before the
 /// exception.
 ///
@@ -168,6 +307,43 @@ const ENDS: usize = CALLS + 8;
 /// an exception never does, being the one the note is taken inside. It
 /// is how a crash report's account stays the calls before the exception;
 /// pass `u64::MAX` for everything kept.
+/// The latest of `item` by its time into `kept` (holding `*n`): how both
+/// accounts below keep the newest of what the rings hold without sorting
+/// them, the rings being per CPU and read in turn.
+fn keep<T: Copy>(kept: &mut [T], n: &mut usize, item: T, at: impl Fn(&T) -> u64) {
+    if *n < kept.len() {
+        kept[*n] = item;
+        *n += 1;
+    } else if let Some(oldest) = kept[..*n].iter_mut().min_by_key(|c| at(c))
+        && at(oldest) < at(&item)
+    {
+        *oldest = item;
+    }
+}
+
+/// The gaps thread `tid` recorded at or before `until` (ns), oldest
+/// first, into `out`; the count written. `until` is the cut a crash
+/// report's account is taken at, as for the calls: the gaps after it are
+/// the program's own handler's, and Office's handler records plenty.
+#[cfg_attr(host_std, allow(dead_code))]
+fn gaps_of<'a>(
+    rings: impl Iterator<Item = &'a Ring>,
+    tid: u64,
+    out: &mut [Gap],
+    until: u64,
+) -> usize {
+    let mut n = 0;
+    for ring in rings {
+        for (at, kind, a, b) in ring.records() {
+            if kind == Kind::Gap as u8 && a == tid && at <= until {
+                keep(out, &mut n, Gap { at, handle: b }, |g| g.at);
+            }
+        }
+    }
+    out[..n].sort_unstable_by_key(|g| g.at);
+    n
+}
+
 #[cfg_attr(host_std, allow(dead_code))]
 fn calls_of<'a>(
     rings: impl Iterator<Item = &'a Ring>,
@@ -175,17 +351,6 @@ fn calls_of<'a>(
     out: &mut [Call],
     until: u64,
 ) -> usize {
-    // The latest of `item` by its time into `kept` (holding `*n`).
-    fn keep<T: Copy>(kept: &mut [T], n: &mut usize, item: T, at: impl Fn(&T) -> u64) {
-        if *n < kept.len() {
-            kept[*n] = item;
-            *n += 1;
-        } else if let Some(oldest) = kept[..*n].iter_mut().min_by_key(|c| at(c))
-            && at(oldest) < at(&item)
-        {
-            *oldest = item;
-        }
-    }
     let mut n = 0;
     // The thread's call ends: (time, number, status).
     let mut ends = [(0u64, 0u64, 0u32); ENDS];
@@ -236,6 +401,20 @@ pub fn thread_calls(tid: u64, out: &mut [Call], until: u64) -> usize {
 /// say.
 #[cfg(any(test, host_std))]
 pub fn thread_calls(_tid: u64, _out: &mut [Call], _until: u64) -> usize {
+    0
+}
+
+/// The gaps thread `tid` recorded at or before `until`, oldest first:
+/// what names the `GalaRecordMissing` calls in the account above, each
+/// of which would otherwise say that something was missing and not what
+/// (ROADMAP OF).
+#[cfg(not(any(test, host_std)))]
+pub fn thread_gaps(tid: u64, out: &mut [Gap], until: u64) -> usize {
+    gaps_of(RINGS.iter(), tid, out, until)
+}
+
+#[cfg(any(test, host_std))]
+pub fn thread_gaps(_tid: u64, _out: &mut [Gap], _until: u64) -> usize {
     0
 }
 
@@ -811,5 +990,95 @@ mod tests {
         assert!(!report);
         let (_, report) = watch(100, 10 * HZ + 1, HZ, seen);
         assert!(!report);
+    }
+
+    /// A gap the ledger would not name keeps its name here, and reads
+    /// back whole; a name longer than a slot reads back cut, with the
+    /// length it really had, so the account can say that it cut one.
+    #[test]
+    fn a_kept_gap_name_reads_back_by_its_handle() {
+        let mut names = Names::new();
+        let first = names.keep(b"advapi32.dll!absent key(a value Word reads)");
+        let second = names.keep(b"kernel32.dll!GetProcAddress(SomeOptionalExport)");
+        let mut out = [0u8; GAP_NAME];
+        assert_eq!(names.get(first, &mut out), Some(43));
+        assert_eq!(&out[..43], b"advapi32.dll!absent key(a value Word reads)");
+        assert_eq!(names.get(second, &mut out), Some(47));
+        assert_eq!(&out[..47], b"kernel32.dll!GetProcAddress(SomeOptionalExport)");
+        // Longer than a slot: cut, and the whole length is still said.
+        let long = [b'x'; GAP_NAME + 10];
+        let handle = names.keep(&long);
+        assert_eq!(names.get(handle, &mut out), Some(GAP_NAME + 10));
+        assert_eq!(out, [b'x'; GAP_NAME]);
+        // A handle with a kind in its own bits still finds its name, and
+        // the kind reads back as the code it was made from -- the
+        // account printed `stub refused` (11) of a `looked up` (12)
+        // while this ring encoded that field itself (ROADMAP OF).
+        let with_kind = second | crate::nt::ledger::kind_bits(12);
+        assert_eq!(names.get(with_kind, &mut out), Some(47));
+        assert_eq!(&out[..47], b"kernel32.dll!GetProcAddress(SomeOptionalExport)");
+        assert_eq!(crate::nt::ledger::user_handle_what(with_kind), Some("looked up"));
+    }
+
+    /// A handle the ring has moved past names nothing, rather than
+    /// whatever name took its slot: a wrong name in a crash report is
+    /// worse than none, which is the whole reason the slot carries the
+    /// ticket it holds.
+    #[test]
+    fn a_handle_the_ring_moved_past_names_nothing() {
+        let mut names = Names::new();
+        let first = names.keep(b"the first gap");
+        for i in 0..OWN_NAMES {
+            let _ = names.keep(&[b'a' + (i % 26) as u8; 8]);
+        }
+        let mut out = [0u8; GAP_NAME];
+        assert_eq!(names.get(first, &mut out), None);
+        // And a handle that is not one of this ring's at all.
+        assert_eq!(names.get(0, &mut out), None);
+        assert_eq!(names.get(OWN_NAME, &mut out), None);
+        assert_eq!(names.get(7, &mut out), None);
+    }
+
+    /// The gaps kept are the thread's own and stop at the exception, as
+    /// the calls do: a handler of its own records gaps too (Office's
+    /// writes a crash record, and every registry value it cannot find is
+    /// a gap), and gaps of the thread that queued an APC are a different
+    /// account.
+    #[test]
+    fn the_gaps_kept_are_this_threads_and_from_before_the_exception() {
+        let ring = Ring::new();
+        ring.push(10, Kind::Gap, 16, 0x11);
+        ring.push(20, Kind::Gap, 20, 0x22);
+        ring.push(30, Kind::Gap, 16, 0x33);
+        ring.push(50, Kind::Gap, 16, 0x44);
+        let mut out = [Gap::default(); CALLS];
+        let n = gaps_of([&ring].into_iter(), 16, &mut out, 40);
+        assert_eq!(&out[..n], &[Gap { at: 10, handle: 0x11 }, Gap { at: 30, handle: 0x33 }]);
+        let n = gaps_of([&ring].into_iter(), 16, &mut out, u64::MAX);
+        assert_eq!(n, 3);
+        assert_eq!(out[n - 1], Gap { at: 50, handle: 0x44 });
+    }
+
+    /// More gaps than there is room for: the newest are kept and come
+    /// out oldest first. A thread that records gaps on either side of a
+    /// migration has them on two rings, and the account must still read
+    /// in order -- which is what pairs each gap with the call that made
+    /// it (`crashreport::Calls`).
+    #[test]
+    fn the_newest_gaps_are_kept_and_read_oldest_first() {
+        let (cpu0, cpu1) = (Ring::new(), Ring::new());
+        for i in 0..CALLS as u64 + 4 {
+            let ring = if i % 2 == 0 { &cpu0 } else { &cpu1 };
+            ring.push(100 + i, Kind::Gap, 16, 0x1000 + i);
+        }
+        let mut out = [Gap::default(); CALLS];
+        let n = gaps_of([&cpu0, &cpu1].into_iter(), 16, &mut out, u64::MAX);
+        assert_eq!(n, CALLS);
+        assert!(out[..n].windows(2).all(|w| w[0].at < w[1].at));
+        assert_eq!(out[0].at, 104);
+        assert_eq!(
+            out[n - 1],
+            Gap { at: 100 + CALLS as u64 + 3, handle: 0x1000 + CALLS as u64 + 3 }
+        );
     }
 }

@@ -220,6 +220,18 @@ pub struct Note {
     /// record (ROADMAP OF; `flight::CALLS`, scenario `crash_chatty`).
     pub calls: [crate::flight::Call; crate::flight::CALLS],
     pub calls_len: usize,
+    /// The gaps the thread recorded in the window those calls cover,
+    /// `gaps_len` of them: what names the `GalaRecordMissing` among
+    /// them, which the call's own record cannot (`flight::Kind::Gap`).
+    ///
+    /// Kept as the ledger's handles and resolved when the report is
+    /// written, which the name table being append-only makes sound: the
+    /// handler running in between records gaps of its own and appends
+    /// their names, moving none, and only a ledger dump renumbers the
+    /// table -- after which a handle names nothing rather than the
+    /// wrong gap (`ledger::user_name`).
+    pub gaps: [crate::flight::Gap; crate::flight::CALLS],
+    pub gaps_len: usize,
 }
 
 /// Exception parameters a report keeps (EXCEPTION_MAXIMUM_PARAMETERS,
@@ -319,6 +331,8 @@ impl Note {
         let at = crate::flight::now_ns();
         let mut calls = [crate::flight::Call::default(); crate::flight::CALLS];
         let calls_len = crate::flight::thread_calls(tid, &mut calls, at);
+        let mut gaps = [crate::flight::Gap::default(); crate::flight::CALLS];
+        let gaps_len = crate::flight::thread_gaps(tid, &mut gaps, at);
         Note {
             status,
             access,
@@ -346,6 +360,8 @@ impl Note {
             at,
             calls,
             calls_len,
+            gaps,
+            gaps_len,
         }
     }
 }
@@ -1587,7 +1603,7 @@ pub fn report(process: &Process, note: &Note, status: NtStatus) {
         info!(
             "crash report:   thread {}'s last calls, oldest first: {}",
             note.tid,
-            Calls(&note.calls[..note.calls_len])
+            Calls(&note.calls[..note.calls_len], &note.gaps[..note.gaps_len])
         );
         // What the handler did after it, counted and not listed: a reader
         // who sees only the account above must be able to tell that it
@@ -1627,10 +1643,12 @@ pub fn report(process: &Process, note: &Note, status: NtStatus) {
         {
             let mut calls = [crate::flight::Call::default(); crate::flight::CALLS];
             let kept = crate::flight::thread_calls(tid, &mut calls, note.at);
+            let mut gaps = [crate::flight::Gap::default(); crate::flight::CALLS];
+            let gaps_kept = crate::flight::thread_gaps(tid, &mut gaps, note.at);
             if kept > 0 {
                 info!(
                     "crash report:   thread {tid}'s last calls, oldest first: {}",
-                    Calls(&calls[..kept])
+                    Calls(&calls[..kept], &gaps[..gaps_kept])
                 );
             }
         }
@@ -1664,29 +1682,86 @@ impl fmt::Display for Queuer {
     }
 }
 
+use crate::flight::GAP_NAME;
+
 /// A thread's last system calls, oldest first: each by name with the
 /// status it ended with, or that it had not returned when the report was
-/// written (the call it died in, or one a frame above is still in). A run
-/// of the same call with the same status is one entry with its count, so
-/// that a loop (a module lookup's, a wait's) leaves room for the calls
-/// around it.
-struct Calls<'a>(&'a [crate::flight::Call]);
+/// written (the call it died in, or one a frame above is still in), and
+/// for a `GalaRecordMissing` the gap it recorded. A run of the same call
+/// with the same status is one entry with its count, so that a loop (a
+/// module lookup's, a wait's) leaves room for the calls around it.
+///
+/// The gaps are the note's, paired with the calls here: a gap a call
+/// recorded is the one the thread recorded inside it, and the pairing is
+/// by time because a name the ledger could not carry records no gap at
+/// all -- a call with none must not take the next call's.
+struct Calls<'a>(&'a [crate::flight::Call], &'a [crate::flight::Gap]);
+
+impl Calls<'_> {
+    /// The record the call at `i` made: its name, into `out`, with the
+    /// name's whole length (which may be more than `out` holds) and what
+    /// the row is about. `None` when the call records nothing, when none
+    /// of this thread's records was kept inside it, or when neither the
+    /// ledger nor the ring can name it any more.
+    fn record(&self, i: usize, out: &mut [u8; GAP_NAME]) -> Option<(usize, &'static str)> {
+        let call = self.0.get(i)?;
+        if call.number != u64::from(super::syscalls::GALA_RECORD_MISSING) {
+            return None;
+        }
+        let until = self.0.get(i + 1).map_or(u64::MAX, |c| c.at);
+        let gap = self.1.iter().find(|g| g.at >= call.at && g.at < until)?;
+        // Whichever holds the name: the ledger's own row for it, or the
+        // recorder's ring for a record the ledger had no row for.
+        let len = if gap.handle & crate::flight::OWN_NAME != 0 {
+            crate::flight::own_name(gap.handle, out)
+        } else {
+            super::ledger::user_name(gap.handle, out)
+        }?;
+        // What the row is about, because a `GalaRecordMissing` is not
+        // always a gap: `looked up` is every run-time lookup and not a
+        // failed one, `reached` is the first arrival at a method and
+        // `answered` a call gala answered. An account that printed only
+        // the name read as five gaps where there were none.
+        Some((len, super::ledger::user_handle_what(gap.handle).unwrap_or("?")))
+    }
+}
 
 impl fmt::Display for Calls<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let same = |a: &crate::flight::Call, b: &crate::flight::Call| {
-            a.number == b.number && a.status == b.status
+        // Two gaps with different names are not the same call however
+        // alike the records are, so the name is part of what a run is:
+        // five gaps collapsed to one entry with a count would lose four
+        // of the five names the account is for.
+        let same = |i: usize, j: usize| {
+            let (Some(a), Some(b)) = (self.0.get(i), self.0.get(j)) else {
+                return false;
+            };
+            if a.number != b.number || a.status != b.status {
+                return false;
+            }
+            let (mut x, mut y) = ([0u8; GAP_NAME], [0u8; GAP_NAME]);
+            self.record(i, &mut x) == self.record(j, &mut y) && x == y
         };
-        let mut rest = self.0;
-        let mut first = true;
-        while let Some(call) = rest.first() {
-            let run = rest.iter().take_while(|c| same(c, call)).count();
-            rest = &rest[run..];
-            if !first {
+        let mut i = 0;
+        while let Some(call) = self.0.get(i) {
+            let mut run = 1;
+            while same(i, i + run) {
+                run += 1;
+            }
+            if i > 0 {
                 f.write_str(", ")?;
             }
-            first = false;
             f.write_str(crate::flight::call_name(call.number))?;
+            let mut name = [0u8; GAP_NAME];
+            if let Some((len, what)) = self.record(i, &mut name) {
+                let kept = len.min(GAP_NAME);
+                write!(
+                    f,
+                    "({}{}, {what})",
+                    core::str::from_utf8(&name[..kept]).unwrap_or("?"),
+                    if len > kept { ".." } else { "" }
+                )?;
+            }
             match call.status {
                 Some(status) => write!(f, "={status:#010x}")?,
                 None => f.write_str(" (no return yet)")?,
@@ -1694,6 +1769,7 @@ impl fmt::Display for Calls<'_> {
             if run > 1 {
                 write!(f, " x{run}")?;
             }
+            i += run;
         }
         Ok(())
     }

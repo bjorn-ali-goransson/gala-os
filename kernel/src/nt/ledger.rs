@@ -36,7 +36,7 @@
 
 use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::mm::heap::TryVec;
 use crate::sync::IrqMutex;
@@ -166,6 +166,92 @@ impl UserNames {
 
 static USER: IrqMutex<UserNames> = IrqMutex::new(UserNames::new());
 
+/// How many times the name table has been renumbered. A name's index is
+/// stable while names are only appended, which is what a reader that
+/// kept one rests on, and `compact` -- which runs only when the ledger
+/// is dumped -- is the one thing that moves a name. A reader holding an
+/// index from before a dump would name whatever took its place, so the
+/// generation rides with the index in a handle and such a reader finds
+/// nothing instead ([`user_name`]).
+static NAMES_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// In a handle: the row's index, one above itself so that zero is no
+/// handle at all; then what the row is about (`user_what`'s code), and
+/// the generation above that.
+///
+/// The kind rides along because a `GalaRecordMissing` is not always a
+/// gap: three of its kinds are a record of something that worked (a
+/// run-time lookup, the first arrival at a method, a call gala
+/// answered), and an account of the calls that printed only the name
+/// read as five gaps where there were none -- which is a reading this
+/// kernel's own ROADMAP row had to be corrected of (ROADMAP OF).
+const HANDLE_INDEX: u64 = 0xffff_ffff;
+const HANDLE_KIND: u32 = 32;
+const HANDLE_GENERATION: u32 = 40;
+
+/// What the row `handle` belongs to is about, as [`user_what`] says it.
+/// `None` when the handle is nothing, or when the row has no user-mode
+/// kind of its own: the kernel records rows too (an absent registry
+/// key, an interpreted instruction) and theirs are not
+/// `GalaRecordMissing`'s codes.
+pub fn user_handle_what(handle: u64) -> Option<&'static str> {
+    if handle & HANDLE_INDEX == 0 {
+        return None;
+    }
+    let stored = (handle >> HANDLE_KIND) as u32 & 0xff;
+    Some(user_what(stored.checked_sub(1)?))
+}
+
+/// The name `handle` names, into `out`; the name's whole length, which
+/// may be longer than what was copied, so a caller with a smaller
+/// buffer can say that it cut one. `None` when the handle is nothing,
+/// when the table has been renumbered since it was taken, or when the
+/// index is not one the table holds.
+///
+/// It is how a gap recorded in passing is named later by something that
+/// kept no copy of the name: the crash report's account of the calls
+/// before an exception, where a `GalaRecordMissing` would otherwise say
+/// that something was missing and not what (`flight::Kind::Gap`,
+/// ROADMAP OF).
+pub(super) fn user_name(handle: u64, out: &mut [u8]) -> Option<usize> {
+    let index = (handle & HANDLE_INDEX).checked_sub(1)? as usize;
+    if handle >> HANDLE_GENERATION != NAMES_GEN.load(Ordering::Relaxed) {
+        return None;
+    }
+    let table = USER.lock();
+    if index >= table.count {
+        return None;
+    }
+    let name = table.name(index)?.text();
+    let n = name.len().min(out.len());
+    out[..n].copy_from_slice(&name[..n]);
+    Some(name.len())
+}
+
+/// Whether `name` is one the `ledger_except=` filter keeps out: the one
+/// refusal that means "do not tell me about this" and not "there was no
+/// room", so a caller that keeps gap names of its own can tell a gap it
+/// should still name from one it should not (`flight::keep_name`).
+/// `kind` in a handle's bits for it: the code one above itself, so that
+/// zero is "no kind of its own" and the kernel's own rows can leave it
+/// out ([`user_handle_what`]).
+///
+/// Both makers of a handle call this, because two of them encoding the
+/// same field is one of them being wrong: the recorder's own ring
+/// (`flight::keep_name`) stored the code as it came while this stored it
+/// one above, and the account printed `stub refused` (11) of every
+/// `looked up` (12) it named out of that ring -- contradicting the
+/// ledger's own row for the same name (ROADMAP OF).
+pub fn kind_bits(kind: u32) -> u64 {
+    u64::from(kind.min(0xfe) + 1) << HANDLE_KIND
+}
+
+/// A handle for the row at `index`, about `kind`, as of generation
+/// `generation`.
+fn handle(generation: u64, index: usize, kind: u32) -> u64 {
+    (generation << HANDLE_GENERATION) | kind_bits(kind) | (index as u64 + 1)
+}
+
 /// The index of `name` in the user-name table, adding it if there is room.
 fn intern(name: &[u8], bulk: bool) -> Option<usize> {
     USER.lock().intern(name, bulk)
@@ -175,6 +261,9 @@ fn intern(name: &[u8], bulk: bool) -> Option<usize> {
 /// live in the rows themselves, so a table of any size is compacted
 /// without an allocation and without a stack array of its own.
 fn compact(entries: &mut [Option<Entry>], more: &mut [Entry], t: &mut UserNames) {
+    // Before a single name moves, so that a handle taken while this runs
+    // belongs to neither numbering and names nothing (`user_name`).
+    NAMES_GEN.fetch_add(1, Ordering::Relaxed);
     for i in 0..t.count {
         if let Some(row) = t.name_mut(i) {
             row.used = false;
@@ -409,8 +498,33 @@ pub fn set_except(spec: &str) {
     );
 }
 
+/// What a user-mode report left behind ([`record_user_kind`]).
+///
+/// The caller needs the reason and not just the absence of a row: a
+/// name the table had no room for is still a gap worth naming
+/// elsewhere, while one the filter kept out is a gap the run was told
+/// not to record at all. Asking afterwards is not an option --
+/// `Except::excludes` counts the records each text keeps out, which is
+/// what makes a dump's `?except` rows mean anything, so a second ask
+/// counts the same report twice (it put 4200 against a filter that had
+/// stopped 2100 reports: `ledger_except`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recorded {
+    /// The row, by a handle that names it again later ([`user_name`],
+    /// [`user_handle_what`]).
+    Row(u64),
+    /// No row: the name table had no room, so the report is counted
+    /// under `?user` and its name is the caller's to keep.
+    NoRoom,
+    /// No row: the name is not text, so there is no name to keep.
+    NotText,
+    /// No row and no hit: `ledger_except=` names this report.
+    Excluded,
+}
+
 /// Whether the filter names this gap, which is what keeps it out of the
-/// table altogether.
+/// table altogether. It counts the report it keeps out, so it is asked
+/// once a report ([`Recorded`]).
 fn excluded(name: &[u8]) -> bool {
     EXCEPTING.load(Ordering::Acquire) && EXCEPT.lock().excludes(name)
 }
@@ -525,14 +639,34 @@ pub fn user_what(code: u32) -> &'static str {
 /// Counts a gap reported by gala's user-mode DLLs (names like
 /// `kernel32.dll!CreateFileW`; printable ASCII only).
 pub fn record_user(name: &[u8], what: &'static str, detail: u64) {
-    record_named(name, what, detail, false);
+    let _ = record_named(name, what, detail, false, NO_KIND);
+}
+
+/// `record_user` for a report from user mode, whose `kind` is the
+/// `GalaRecordMissing` code `what` was read from: it hands back the
+/// handle for the row, for a caller that wants to name it again later
+/// ([`user_name`], [`user_handle_what`]), and the handle carries the
+/// kind because the name alone does not say whether the row is a gap.
+/// `None` when the name is not one a row could carry, or the table had
+/// no room for it.
+pub fn record_user_kind(name: &[u8], what: &'static str, detail: u64, kind: u32) -> Recorded {
+    record_named(name, what, detail, false, kind)
 }
 
 /// `record_user` for reports that come in thousands (the registry's
 /// absent keys): they take at most `BULK_NAMES` names and `BULK_ENTRIES`
 /// entries, beyond which they count as `?user` / a `?bulk` line.
+/// A row the kernel records itself, whose `what` is none of
+/// `GalaRecordMissing`'s codes ([`user_handle_what`] says nothing of it).
+const NO_KIND: u32 = u32::MAX;
+
 pub fn record_user_bulk(name: &[u8], what: &'static str, detail: u64) {
-    record_named(name, what, detail, true);
+    let _ = record_named(name, what, detail, true, NO_KIND);
+}
+
+/// `record_user_kind` for reports that come in thousands.
+pub fn record_user_bulk_kind(name: &[u8], what: &'static str, detail: u64, kind: u32) -> Recorded {
+    record_named(name, what, detail, true, kind)
 }
 
 /// Whether a name can be a row's own: printable ASCII without the two
@@ -571,11 +705,11 @@ impl fmt::Display for Escaped<'_> {
 const MAX_SAID: usize = 8;
 static SAID: AtomicUsize = AtomicUsize::new(0);
 
-fn record_named(name: &[u8], what: &'static str, detail: u64, bulk: bool) {
+fn record_named(name: &[u8], what: &'static str, detail: u64, bulk: bool, kind: u32) -> Recorded {
     // Before the name is interned and before the entry, so that a gap
     // the filter names costs neither (`ledger_except=`).
     if excluded(name) {
-        return;
+        return Recorded::Excluded;
     }
     // A name that is not text is counted under `?text` and not under
     // the `?user` that means the name table was full: they are
@@ -605,11 +739,26 @@ fn record_named(name: &[u8], what: &'static str, detail: u64, bulk: bool) {
             );
         }
         add(Key { service: Service::Kernel("?text"), what, detail }, bulk);
-        return;
+        return Recorded::NotText;
     }
+    // Read before the name is interned: a dump between the two moves the
+    // generation on, and a handle carrying the older of them names
+    // nothing, where one carrying the newer would name whatever row took
+    // the index (`user_name`).
+    let generation = NAMES_GEN.load(Ordering::Relaxed);
     match intern(name, bulk) {
-        Some(i) => add(Key { service: Service::User(i), what, detail }, bulk),
-        None => add(Key { service: Service::Kernel("?user"), what, detail }, bulk),
+        Some(i) => {
+            add(Key { service: Service::User(i), what, detail }, bulk);
+            Recorded::Row(match kind {
+                // The kernel's own rows: no kind of GalaRecordMissing's.
+                NO_KIND => (generation << HANDLE_GENERATION) | (i as u64 + 1),
+                kind => handle(generation, i, kind),
+            })
+        }
+        None => {
+            add(Key { service: Service::Kernel("?user"), what, detail }, bulk);
+            Recorded::NoRoom
+        }
     }
 }
 
