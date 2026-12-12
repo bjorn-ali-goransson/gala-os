@@ -19,6 +19,7 @@
 /// processor features user mode is told of.
 #[cfg(all(target_arch = "aarch64", metal))]
 pub use crate::arch::cpu::id_isar;
+pub use crate::arch::x64_frames::DebugRegs;
 use core::sync::atomic::AtomicU64;
 
 pub use crate::arch::interrupts::{FaultAccess, IP_NAME, SP_NAME, TrapFrame, TrapKind};
@@ -159,6 +160,27 @@ pub trait Threads {
     /// How many times `id` was switched to (SYSTEM_THREAD_INFORMATION's
     /// ContextSwitches).
     fn context_switches(id: ThreadId) -> u32;
+
+    /// The debug registers `id` armed and the status its last debug trap
+    /// left, if it uses them: what its CONTEXT reports for
+    /// CONTEXT_DEBUG_REGISTERS. None for a thread that armed none, and
+    /// wherever no thread can arm one (gala-um and the browser have no
+    /// debug registers of their own to lend a guest thread).
+    fn user_debug_regs(_id: ThreadId) -> Option<DebugRegs> {
+        None
+    }
+    /// Arms `id`'s debug registers from its CONTEXT, for its return to
+    /// user mode and every later switch to it. False once its record is
+    /// gone and wherever none can be armed, which is what makes the
+    /// attempt a ledger row instead of a silence.
+    fn set_user_debug_regs(_id: ThreadId, _debug: DebugRegs) -> bool {
+        false
+    }
+
+    /// On a debug trap in the thread running here: reads the processor's
+    /// DR6 into its record, so the CONTEXT its handler gets says which
+    /// watchpoint matched. Nothing to do where no debug trap can happen.
+    fn note_debug_status() {}
     /// Nanoseconds `id` has run on a processor (the task manager's CPU
     /// time); 0 where the host schedules (gala-um).
     fn cpu_time_ns(_id: ThreadId) -> u64 {
@@ -465,6 +487,20 @@ pub fn set_affinity(id: ThreadId, mask: u64) {
 #[inline]
 pub fn context_switches(id: ThreadId) -> u32 {
     <P as Threads>::context_switches(id)
+}
+
+#[inline]
+pub fn user_debug_regs(id: ThreadId) -> Option<DebugRegs> {
+    <P as Threads>::user_debug_regs(id)
+}
+#[inline]
+pub fn set_user_debug_regs(id: ThreadId, debug: DebugRegs) -> bool {
+    <P as Threads>::set_user_debug_regs(id, debug)
+}
+
+#[inline]
+pub fn note_debug_status() {
+    <P as Threads>::note_debug_status()
 }
 #[inline]
 pub fn cpu_time_ns(id: ThreadId) -> u64 {

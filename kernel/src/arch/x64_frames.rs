@@ -27,6 +27,41 @@ pub const VECTOR_BREAKPOINT: u8 = 3;
 pub const VECTOR_DOUBLE_FAULT: u8 = 8;
 pub const VECTOR_PAGE_FAULT: u8 = 14;
 
+/// x86-64's debug registers as a thread's own state: the four watched
+/// addresses and the control register it armed (DR0-DR3 and DR7, through
+/// NtSetContextThread with CONTEXT_DEBUG_REGISTERS), and the status the
+/// last debug trap left (DR6, whose low four bits say which of the four
+/// matched). DR4 and DR5 are aliases of DR6 and DR7 and have no place of
+/// their own.
+///
+/// The thread's record is the truth and the processor holds one thread's
+/// at a time: a switch to a thread that uses them loads them
+/// (`percpu::load_debug_regs`), a debug trap reads DR6 back out of the
+/// processor into the record, and the NT layer reports and takes the
+/// record, never the registers (ARCHITECTURE "Watchpoints").
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct DebugRegs {
+    /// DR0-DR3: the watched addresses.
+    pub address: [u64; 4],
+    /// DR6: which of the four the last trap matched, in bits 0-3, with
+    /// the bits the processor leaves set around them.
+    pub status: u64,
+    /// DR7: which of the four are enabled, and for each the access and
+    /// the length it watches. Zero means the thread watches nothing, and
+    /// a switch to it costs no register write.
+    pub control: u64,
+}
+
+impl DebugRegs {
+    /// Whether the registers hold anything that matters to this thread:
+    /// it watches an address, or a trap left a status a handler has yet
+    /// to read. False for every thread that never armed one, which is
+    /// what makes the switch free for them.
+    pub fn in_use(&self) -> bool {
+        self.control != 0 || self.status != 0
+    }
+}
+
 /// User registers at SYSCALL time, in stack order. The Windows x64 syscall
 /// convention passes the number in rax and arguments in r10, rdx, r8, r9,
 /// then on the user stack above a 0x28-byte area (return address + shadow).
@@ -422,6 +457,7 @@ impl TrapFrame {
     pub fn kind(&self) -> TrapKind {
         match self.vector as u8 {
             0 => TrapKind::DivideError,
+            1 => TrapKind::SingleStep,
             VECTOR_BREAKPOINT => TrapKind::Breakpoint,
             6 => TrapKind::InvalidOpcode,
             13 => TrapKind::Protection,

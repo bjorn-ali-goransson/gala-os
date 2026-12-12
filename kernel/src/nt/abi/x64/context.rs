@@ -12,7 +12,7 @@
 //! SSE live in CONTEXT.FltSave).
 
 use super::host::xstate::{self, LEGACY, LEGACY_SIZE};
-use super::host::{UserRegs, XState};
+use super::host::{DebugRegs, UserRegs, XState};
 
 pub const SIZE: usize = 0x4d0;
 /// sizeof(CONTEXT_EX).
@@ -27,6 +27,18 @@ const SEG_FS: usize = 0x3e;
 const SEG_SS: usize = 0x42;
 const EFLAGS: usize = 0x44;
 const DR0: usize = 0x48;
+
+const DR6: usize = 0x68;
+const DR7: usize = 0x70;
+/// DR7's bit 10, which comes back set from a thread that armed a
+/// watchpoint: the processor reads the bit as one whatever is written,
+/// and Windows reports what the processor would (measured on the pinned
+/// build: a thread arming DR7 0xd0001 reads 0xd0401 back).
+const DR7_READ_AS_ONE: u64 = 0x400;
+/// DR7's eight enable bits (L0, G0 .. L3, G3). None set means the thread
+/// watches nothing, and Windows then keeps no addresses either: a thread
+/// that writes DR7 zero reads DR0 back as zero too (measured).
+const DR7_ENABLED: u64 = 0xff;
 /// Rax..R15 (16 registers, in `Gpr` order).
 const GPR: usize = 0x78;
 const RSP_INDEX: usize = super::host::Gpr::Rsp as usize;
@@ -169,6 +181,42 @@ pub fn fill(b: &mut [u8], flags: u32, regs: &UserRegs, fx: Option<&XState>) {
     if has(flags, CONTEXT_DEBUG_REGISTERS) {
         b[DR0..GPR].fill(0);
     }
+}
+
+/// Writes a thread's debug registers into a CONTEXT: the four watched
+/// addresses, DR6 (which of them its last debug trap matched) and DR7
+/// (what it has armed), as a handler reads them with
+/// CONTEXT_DEBUG_REGISTERS. `fill` has zeroed them, so the caller writes
+/// these only for a thread that uses them and every other CONTEXT stays
+/// the one gala always answered.
+pub fn fill_debug(b: &mut [u8], d: &DebugRegs) {
+    for (i, address) in d.address.iter().enumerate() {
+        put(b, DR0 + 8 * i, &address.to_le_bytes());
+    }
+    put(b, DR6, &d.status.to_le_bytes());
+    put(b, DR7, &d.control.to_le_bytes());
+}
+
+/// The debug registers a CONTEXT asks for, as Windows takes them, or
+/// None if it does not ask (CONTEXT_DEBUG_REGISTERS absent).
+///
+/// What Windows stores is not the bytes as written: DR7 with no
+/// watchpoint enabled disarms the lot, addresses and all, and DR7 with
+/// one enabled keeps bit 10 set (`DR7_READ_AS_ONE`), so that what the
+/// next NtGetContextThread reports is what the processor would say.
+pub fn read_debug(ctx: &[u8], flags: u32) -> Option<DebugRegs> {
+    if !has(flags, CONTEXT_DEBUG_REGISTERS) {
+        return None;
+    }
+    let control = u64_at(ctx, DR7);
+    if control & DR7_ENABLED == 0 {
+        return Some(DebugRegs { address: [0; 4], status: u64_at(ctx, DR6), control: 0 });
+    }
+    let mut address = [0u64; 4];
+    for (i, a) in address.iter_mut().enumerate() {
+        *a = u64_at(ctx, DR0 + 8 * i);
+    }
+    Some(DebugRegs { address, status: u64_at(ctx, DR6), control: control | DR7_READ_AS_ONE })
 }
 
 /// A full CONTEXT (CONTEXT_FULL | CONTEXT_SEGMENTS) for user registers

@@ -28,6 +28,7 @@ use core::panic::Location;
 use crate::arch::context::{Context, KernelStack, StackError};
 use crate::arch::paging::{self, SharedUserSpace};
 use crate::arch::syscall::UserRegs;
+use crate::arch::x64_frames::DebugRegs;
 use crate::arch::xstate::XState;
 use crate::arch::{cpu, percpu, smp};
 use crate::mm::heap::{AllocError, TryVec, try_box};
@@ -196,6 +197,10 @@ struct UserThread {
     personality: Personality,
     /// Its client id (an NT thread id, a Linux tid), for the event stream.
     client: u64,
+    /// Its debug registers (`DebugRegs`): the addresses and control it
+    /// armed, and the status its last debug trap left. The record is the
+    /// truth; the processor holds the running thread's copy.
+    debug: DebugRegs,
 }
 
 /// One CPU's scheduling state.
@@ -468,7 +473,16 @@ pub fn spawn_user(
         name,
         entry,
         arg,
-        Some(UserThread { space, root, gs_base, fs_base: 0, teb32: false, personality, client }),
+        Some(UserThread {
+            space,
+            root,
+            gs_base,
+            fs_base: 0,
+            teb32: false,
+            personality,
+            client,
+            debug: DebugRegs::default(),
+        }),
     )
 }
 
@@ -620,6 +634,50 @@ pub fn set_user_bases(fs: Option<u64>, gs: Option<u64>) -> bool {
     })
 }
 
+/// The debug registers of the thread `id`: what it watches and the
+/// status its last debug trap left, as its CONTEXT reports them
+/// (CONTEXT_DEBUG_REGISTERS). None for a kernel thread and for a thread
+/// that never armed one -- the caller then leaves the CONTEXT's debug
+/// fields alone, as gala always did before any program armed a
+/// watchpoint.
+pub fn user_debug_regs(id: ThreadId) -> Option<DebugRegs> {
+    with(|s| s.thread(id).user.as_ref().map(|u| u.debug).filter(DebugRegs::in_use))
+}
+
+/// Arms (or disarms) the debug registers of the thread `id`, from its
+/// CONTEXT. The record is what every later switch to it loads; when it is
+/// the thread running here, this CPU's registers are set too, so the arm
+/// holds from the return to user mode and not merely from the next
+/// switch. False for a kernel thread.
+///
+/// The scheduler's lock is held throughout (interrupts off), so no switch
+/// comes between the record and the registers.
+pub fn set_user_debug_regs(id: ThreadId, debug: DebugRegs) -> bool {
+    with(|s| {
+        let here = me();
+        let running = s.cpus[here].current == id;
+        let Some(u) = s.thread(id).user.as_mut() else { return false };
+        u.debug = debug;
+        if running {
+            percpu::load_debug_regs(&debug);
+        }
+        true
+    })
+}
+
+/// On a debug trap in the thread running here: reads this CPU's DR6 into
+/// the thread's record, so the CONTEXT its handler gets says which
+/// watchpoint matched. Only software clears DR6, and the handler clears
+/// it in the record (`set_user_debug_regs` on the way back).
+pub fn note_debug_status() {
+    let status = percpu::debug_status();
+    with(|s| {
+        let id = s.cpus[me()].current;
+        if let Some(u) = s.thread(id).user.as_mut() {
+            u.debug.status = status;
+        }
+    });
+}
 /// This CPU's current thread and whether it is its idle thread; None
 /// before the scheduler exists (early timer ticks).
 /// Per CPU: whether it runs its idle thread (set at each switch), for
@@ -887,6 +945,7 @@ fn switch_away(preempt: bool) {
                 teb32: n.user.as_ref().is_some_and(|u| u.teb32),
                 personality: n.user.as_ref().map_or(Personality::Nt, |u| u.personality),
                 client: n.user.as_ref().map_or(0, |u| u.client),
+                debug: n.user.as_ref().map_or_else(DebugRegs::default, |u| u.debug),
             };
             Some((from, target))
         })

@@ -73,6 +73,7 @@ impl NtStatus {
     pub const FLOAT_MULTIPLE_TRAPS: NtStatus = NtStatus(0xc000_02b5);
     pub const PRIVILEGED_INSTRUCTION: NtStatus = NtStatus(0xc000_0096);
     pub const BREAKPOINT: NtStatus = NtStatus(0x8000_0003);
+    pub const SINGLE_STEP: NtStatus = NtStatus(0x8000_0004);
     pub const ASSERTION_FAILURE: NtStatus = NtStatus(0xc000_0420);
     /// A fast fail's (`__fastfail`) status.
     pub const STACK_BUFFER_OVERRUN: NtStatus = NtStatus(0xc000_0409);

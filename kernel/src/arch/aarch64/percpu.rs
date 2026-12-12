@@ -148,3 +148,14 @@ pub fn user_fs_base() -> u64 {
 pub fn load_teb32(teb32: u32) {
     set_user_fs_base(u64::from(teb32));
 }
+
+/// x86-64's debug registers: nothing arms them here, because no thread
+/// runs on an x86-64 processor (ARCHITECTURE "Watchpoints" names the
+/// limit). A thread may still hold a record of them, which its CONTEXT
+/// reports; no debug trap ever comes of it.
+pub fn load_debug_regs(_d: &crate::arch::x64_frames::DebugRegs) {}
+
+/// No debug trap happens here, so nothing matched.
+pub fn debug_status() -> u64 {
+    0
+}

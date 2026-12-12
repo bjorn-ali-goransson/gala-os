@@ -19,6 +19,10 @@ pub(super) struct Target {
     pub personality: crate::personality::Personality,
     /// Its client id (0: a kernel thread).
     pub client: u64,
+    /// Its debug registers: what it watches, and the status a debug trap
+    /// left it. Default (nothing armed) for kernel threads and for every
+    /// user thread that never armed one.
+    pub debug: crate::arch::x64_frames::DebugRegs,
 }
 
 /// Switches from the context at `from` to `to`.
@@ -43,6 +47,8 @@ pub(super) fn switch(from: *const Context, to: Target) {
     percpu::set_user_fs_base(to.user_fs_base);
     percpu::set_personality(to.personality);
     percpu::set_client(to.client);
+
+    percpu::load_debug_regs(&to.debug);
     // SAFETY: see above.
     unsafe {
         paging::activate(to.root);

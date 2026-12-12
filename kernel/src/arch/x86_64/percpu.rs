@@ -36,6 +36,10 @@ pub struct PerCpu {
     /// tid; 0 for kernel threads): what the event stream names as the
     /// thread doing the work (`"by"`).
     client: u64,
+    /// The DR7 of the debug registers loaded here, kept so a switch
+    /// between threads that watch nothing (nearly every switch) costs no
+    /// register write at all, as `user_fs_base` saves its MSR write.
+    debug_control: u64,
 }
 
 impl PerCpu {
@@ -49,6 +53,7 @@ impl PerCpu {
             personality: 0,
             user_fs_base: 0,
             client: 0,
+            debug_control: 0,
         }
     }
 }
@@ -242,4 +247,54 @@ pub fn set_user_fs_base(base: u64) {
             (*block).user_fs_base = base;
         }
     }
+}
+
+/// Loads `d` into this CPU's debug registers, for the user thread being
+/// switched to. Costs nothing when neither the thread leaving nor the one
+/// arriving uses them, which is every switch until a program arms one.
+///
+/// DR7 is cleared first: an address register written while its own bits
+/// in DR7 are still set would arm an address for an instant that no
+/// thread asked to watch.
+pub fn load_debug_regs(d: &crate::arch::x64_frames::DebugRegs) {
+    let block = current();
+    // SAFETY: called with interrupts disabled from a context switch, or
+    // for the thread running here under the scheduler's lock, so nothing
+    // on this CPU reads the field meanwhile; the block is this CPU's and
+    // the debug registers are per CPU.
+    unsafe {
+        if (*block).debug_control == 0 && d.control == 0 {
+            return;
+        }
+        (*block).debug_control = d.control;
+        core::arch::asm!(
+            "mov dr7, {zero}",
+            "mov dr0, {a0}",
+            "mov dr1, {a1}",
+            "mov dr2, {a2}",
+            "mov dr3, {a3}",
+            "mov dr6, {st}",
+            "mov dr7, {ct}",
+            zero = in(reg) 0u64,
+            a0 = in(reg) d.address[0],
+            a1 = in(reg) d.address[1],
+            a2 = in(reg) d.address[2],
+            a3 = in(reg) d.address[3],
+            st = in(reg) d.status,
+            ct = in(reg) d.control,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+}
+
+/// This CPU's DR6: which watchpoints the debug trap that just happened
+/// matched. Only software clears it, so the kernel reads it into the
+/// thread's record at the trap and the handler clears it there.
+pub fn debug_status() -> u64 {
+    let status: u64;
+    // SAFETY: a read of a per-CPU register, with no memory operand.
+    unsafe {
+        core::arch::asm!("mov {}, dr6", out(reg) status, options(nomem, nostack, preserves_flags))
+    };
+    status
 }

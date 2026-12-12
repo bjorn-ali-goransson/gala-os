@@ -554,6 +554,23 @@ impl NtThread {
         tid.map_or(0, platform::context_switches)
     }
 
+    /// The debug registers it armed and the status its last debug trap
+    /// left, for its CONTEXT (CONTEXT_DEBUG_REGISTERS). None for a
+    /// thread that armed none and once its scheduler record is gone, and
+    /// the CONTEXT then reports zeros, as it did before any program
+    /// armed a watchpoint.
+    pub fn debug_regs(&self) -> Option<platform::DebugRegs> {
+        let tid = *self.sched_id.lock();
+        tid.and_then(platform::user_debug_regs)
+    }
+
+    /// Arms its debug registers from a CONTEXT. False once its scheduler
+    /// record is gone and where the platform has none to arm.
+    pub fn set_debug_regs(&self, debug: platform::DebugRegs) -> bool {
+        let tid = *self.sched_id.lock();
+        tid.is_some_and(|tid| platform::set_user_debug_regs(tid, debug))
+    }
+
     /// SYSTEM_THREAD_INFORMATION's ThreadState (KTHREAD_STATE: 2
     /// Running, 1 Ready, 5 Waiting, 4 Terminated), from the scheduler;
     /// Waiting for a thread whose scheduler record is gone, which is
