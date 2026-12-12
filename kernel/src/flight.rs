@@ -150,7 +150,9 @@ pub struct Call {
 pub const GAP_NAME: usize = 72;
 
 /// In a gap's handle: the name is in this module's own ring and not the
-/// ledger's table, at the ticket the rest of the handle holds.
+/// ledger's table, at the ticket the low half of the handle holds (the
+/// kind rides in the same bits the ledger's handles carry it in, so a
+/// reader asks `nt::ledger::user_handle_what` of either).
 ///
 /// The ledger's caps bound what a boot's rows cost, which is right for
 /// rows and wrong as an answer to "can this crash report name the gaps
@@ -209,7 +211,14 @@ impl Names {
     /// which may be more than was copied. `None` when the handle is not
     /// one of this ring's or the ring has moved past it.
     fn get(&self, handle: u64, out: &mut [u8]) -> Option<usize> {
-        let ticket = handle.checked_sub(OWN_NAME).filter(|&t| t != 0)?;
+        if handle & OWN_NAME == 0 {
+            return None;
+        }
+        // The ticket is the low half; the kind rides above it.
+        let ticket = handle & 0xffff_ffff;
+        if ticket == 0 {
+            return None;
+        }
         let slot = self.slots[(ticket % OWN_NAMES as u64) as usize];
         if slot.ticket != ticket {
             return None;
@@ -224,16 +233,17 @@ impl Names {
 static OWN: crate::sync::IrqMutex<Names> = crate::sync::IrqMutex::new(Names::new());
 
 /// Keeps `name` for an account of the calls and gives the handle for it:
-/// for a gap the ledger refused a row, whose name nothing else holds.
+/// for a record the ledger refused a row, whose name nothing else holds.
+/// `kind` is the ledger's `user_what` code, as its own handles carry.
 #[cfg(not(any(test, host_std)))]
-pub fn keep_name(name: &[u8]) -> u64 {
-    OWN.lock().keep(name)
+pub fn keep_name(name: &[u8], kind: u32) -> u64 {
+    OWN.lock().keep(name) | crate::nt::ledger::kind_bits(kind)
 }
 
 /// Host unit tests and gala-um: nothing is kept, so the handle names
 /// nothing and the account prints the call without a gap.
 #[cfg(any(test, host_std))]
-pub fn keep_name(_name: &[u8]) -> u64 {
+pub fn keep_name(_name: &[u8], _kind: u32) -> u64 {
     OWN_NAME
 }
 
@@ -1000,6 +1010,14 @@ mod tests {
         let handle = names.keep(&long);
         assert_eq!(names.get(handle, &mut out), Some(GAP_NAME + 10));
         assert_eq!(out, [b'x'; GAP_NAME]);
+        // A handle with a kind in its own bits still finds its name, and
+        // the kind reads back as the code it was made from -- the
+        // account printed `stub refused` (11) of a `looked up` (12)
+        // while this ring encoded that field itself (ROADMAP OF).
+        let with_kind = second | crate::nt::ledger::kind_bits(12);
+        assert_eq!(names.get(with_kind, &mut out), Some(47));
+        assert_eq!(&out[..47], b"kernel32.dll!GetProcAddress(SomeOptionalExport)");
+        assert_eq!(crate::nt::ledger::user_handle_what(with_kind), Some("looked up"));
     }
 
     /// A handle the ring has moved past names nothing, rather than

@@ -4701,10 +4701,11 @@ fn gala_record_missing(call: &mut Call<'_>) -> NtStatus {
     // The gap behind a lookup that found nothing has a row of its own
     // from the loader (`missing export`, `stub refused`), which is not
     // bulk and is not lost with it.
+    let kind = arg!(call, 2) as u32;
     let handle = if what == "looked up" {
-        super::ledger::record_user_bulk(&name[..len], what, arg!(call, 3))
+        super::ledger::record_user_bulk_kind(&name[..len], what, arg!(call, 3), kind)
     } else {
-        super::ledger::record_user(&name[..len], what, arg!(call, 3))
+        super::ledger::record_user_kind(&name[..len], what, arg!(call, 3), kind)
     };
     // The gap in the flight recorder as well as in the ledger, by the
     // handle of the row that holds its name. The ledger answers "which
@@ -4726,7 +4727,7 @@ fn gala_record_missing(call: &mut Call<'_>) -> NtStatus {
     // keeps out is the one refusal that means it should not be named.
     let handle = handle.or_else(|| {
         let name = &name[..len];
-        (!super::ledger::excluded_name(name)).then(|| crate::flight::keep_name(name))
+        (!super::ledger::excluded_name(name)).then(|| crate::flight::keep_name(name, kind))
     });
     if let Some(handle) = handle
         && let Some(tid) = super::thread::current_id()

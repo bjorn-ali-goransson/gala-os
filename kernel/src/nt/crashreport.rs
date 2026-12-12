@@ -1698,11 +1698,12 @@ use crate::flight::GAP_NAME;
 struct Calls<'a>(&'a [crate::flight::Call], &'a [crate::flight::Gap]);
 
 impl Calls<'_> {
-    /// The name of the gap the call at `i` recorded, into `out`: its
-    /// whole length, which may be more than `out` holds. `None` when the
-    /// call records no gap, when none of this thread's was kept inside
-    /// it, or when the ledger can no longer name it.
-    fn gap_name(&self, i: usize, out: &mut [u8; GAP_NAME]) -> Option<usize> {
+    /// The record the call at `i` made: its name, into `out`, with the
+    /// name's whole length (which may be more than `out` holds) and what
+    /// the row is about. `None` when the call records nothing, when none
+    /// of this thread's records was kept inside it, or when neither the
+    /// ledger nor the ring can name it any more.
+    fn record(&self, i: usize, out: &mut [u8; GAP_NAME]) -> Option<(usize, &'static str)> {
         let call = self.0.get(i)?;
         if call.number != u64::from(super::syscalls::GALA_RECORD_MISSING) {
             return None;
@@ -1710,12 +1711,18 @@ impl Calls<'_> {
         let until = self.0.get(i + 1).map_or(u64::MAX, |c| c.at);
         let gap = self.1.iter().find(|g| g.at >= call.at && g.at < until)?;
         // Whichever holds the name: the ledger's own row for it, or the
-        // recorder's ring for a gap the ledger had no row for.
-        if gap.handle & crate::flight::OWN_NAME != 0 {
+        // recorder's ring for a record the ledger had no row for.
+        let len = if gap.handle & crate::flight::OWN_NAME != 0 {
             crate::flight::own_name(gap.handle, out)
         } else {
             super::ledger::user_name(gap.handle, out)
-        }
+        }?;
+        // What the row is about, because a `GalaRecordMissing` is not
+        // always a gap: `looked up` is every run-time lookup and not a
+        // failed one, `reached` is the first arrival at a method and
+        // `answered` a call gala answered. An account that printed only
+        // the name read as five gaps where there were none.
+        Some((len, super::ledger::user_handle_what(gap.handle).unwrap_or("?")))
     }
 }
 
@@ -1733,7 +1740,7 @@ impl fmt::Display for Calls<'_> {
                 return false;
             }
             let (mut x, mut y) = ([0u8; GAP_NAME], [0u8; GAP_NAME]);
-            self.gap_name(i, &mut x) == self.gap_name(j, &mut y) && x == y
+            self.record(i, &mut x) == self.record(j, &mut y) && x == y
         };
         let mut i = 0;
         while let Some(call) = self.0.get(i) {
@@ -1746,11 +1753,11 @@ impl fmt::Display for Calls<'_> {
             }
             f.write_str(crate::flight::call_name(call.number))?;
             let mut name = [0u8; GAP_NAME];
-            if let Some(len) = self.gap_name(i, &mut name) {
+            if let Some((len, what)) = self.record(i, &mut name) {
                 let kept = len.min(GAP_NAME);
                 write!(
                     f,
-                    "({}{})",
+                    "({}{}, {what})",
                     core::str::from_utf8(&name[..kept]).unwrap_or("?"),
                     if len > kept { ".." } else { "" }
                 )?;

@@ -175,6 +175,33 @@ static USER: IrqMutex<UserNames> = IrqMutex::new(UserNames::new());
 /// nothing instead ([`user_name`]).
 static NAMES_GEN: AtomicU64 = AtomicU64::new(0);
 
+/// In a handle: the row's index, one above itself so that zero is no
+/// handle at all; then what the row is about (`user_what`'s code), and
+/// the generation above that.
+///
+/// The kind rides along because a `GalaRecordMissing` is not always a
+/// gap: three of its kinds are a record of something that worked (a
+/// run-time lookup, the first arrival at a method, a call gala
+/// answered), and an account of the calls that printed only the name
+/// read as five gaps where there were none -- which is a reading this
+/// kernel's own ROADMAP row had to be corrected of (ROADMAP OF).
+const HANDLE_INDEX: u64 = 0xffff_ffff;
+const HANDLE_KIND: u32 = 32;
+const HANDLE_GENERATION: u32 = 40;
+
+/// What the row `handle` belongs to is about, as [`user_what`] says it.
+/// `None` when the handle is nothing, or when the row has no user-mode
+/// kind of its own: the kernel records rows too (an absent registry
+/// key, an interpreted instruction) and theirs are not
+/// `GalaRecordMissing`'s codes.
+pub fn user_handle_what(handle: u64) -> Option<&'static str> {
+    if handle & HANDLE_INDEX == 0 {
+        return None;
+    }
+    let stored = (handle >> HANDLE_KIND) as u32 & 0xff;
+    Some(user_what(stored.checked_sub(1)?))
+}
+
 /// The name `handle` names, into `out`; the name's whole length, which
 /// may be longer than what was copied, so a caller with a smaller
 /// buffer can say that it cut one. `None` when the handle is nothing,
@@ -187,8 +214,8 @@ static NAMES_GEN: AtomicU64 = AtomicU64::new(0);
 /// that something was missing and not what (`flight::Kind::Gap`,
 /// ROADMAP OF).
 pub(super) fn user_name(handle: u64, out: &mut [u8]) -> Option<usize> {
-    let index = (handle & 0xffff_ffff).checked_sub(1)? as usize;
-    if handle >> 32 != NAMES_GEN.load(Ordering::Relaxed) {
+    let index = (handle & HANDLE_INDEX).checked_sub(1)? as usize;
+    if handle >> HANDLE_GENERATION != NAMES_GEN.load(Ordering::Relaxed) {
         return None;
     }
     let table = USER.lock();
@@ -209,10 +236,24 @@ pub(super) fn excluded_name(name: &[u8]) -> bool {
     excluded(name)
 }
 
-/// A handle for the name at `index` as of generation `generation`: the
-/// index one above itself, so that zero is no handle at all.
-fn handle(generation: u64, index: usize) -> u64 {
-    (generation << 32) | (index as u64 + 1)
+/// `kind` in a handle's bits for it: the code one above itself, so that
+/// zero is "no kind of its own" and the kernel's own rows can leave it
+/// out ([`user_handle_what`]).
+///
+/// Both makers of a handle call this, because two of them encoding the
+/// same field is one of them being wrong: the recorder's own ring
+/// (`flight::keep_name`) stored the code as it came while this stored it
+/// one above, and the account printed `stub refused` (11) of every
+/// `looked up` (12) it named out of that ring -- contradicting the
+/// ledger's own row for the same name (ROADMAP OF).
+pub fn kind_bits(kind: u32) -> u64 {
+    u64::from(kind.min(0xfe) + 1) << HANDLE_KIND
+}
+
+/// A handle for the row at `index`, about `kind`, as of generation
+/// `generation`.
+fn handle(generation: u64, index: usize, kind: u32) -> u64 {
+    (generation << HANDLE_GENERATION) | kind_bits(kind) | (index as u64 + 1)
 }
 
 /// The index of `name` in the user-name table, adding it if there is room.
@@ -576,19 +617,40 @@ pub fn user_what(code: u32) -> &'static str {
 
 /// Counts a gap reported by gala's user-mode DLLs (names like
 /// `kernel32.dll!CreateFileW`; printable ASCII only).
-///
-/// The handle for the name as it was recorded, for a caller that wants
-/// to name this gap again later ([`user_name`]); `None` when the name
-/// is not one a row could carry or the table had no room for it.
-pub fn record_user(name: &[u8], what: &'static str, detail: u64) -> Option<u64> {
-    record_named(name, what, detail, false)
+pub fn record_user(name: &[u8], what: &'static str, detail: u64) {
+    record_named(name, what, detail, false, NO_KIND);
+}
+
+/// `record_user` for a report from user mode, whose `kind` is the
+/// `GalaRecordMissing` code `what` was read from: it hands back the
+/// handle for the row, for a caller that wants to name it again later
+/// ([`user_name`], [`user_handle_what`]), and the handle carries the
+/// kind because the name alone does not say whether the row is a gap.
+/// `None` when the name is not one a row could carry, or the table had
+/// no room for it.
+pub fn record_user_kind(name: &[u8], what: &'static str, detail: u64, kind: u32) -> Option<u64> {
+    record_named(name, what, detail, false, kind)
 }
 
 /// `record_user` for reports that come in thousands (the registry's
 /// absent keys): they take at most `BULK_NAMES` names and `BULK_ENTRIES`
 /// entries, beyond which they count as `?user` / a `?bulk` line.
-pub fn record_user_bulk(name: &[u8], what: &'static str, detail: u64) -> Option<u64> {
-    record_named(name, what, detail, true)
+/// A row the kernel records itself, whose `what` is none of
+/// `GalaRecordMissing`'s codes ([`user_handle_what`] says nothing of it).
+const NO_KIND: u32 = u32::MAX;
+
+pub fn record_user_bulk(name: &[u8], what: &'static str, detail: u64) {
+    record_named(name, what, detail, true, NO_KIND);
+}
+
+/// `record_user_kind` for reports that come in thousands.
+pub fn record_user_bulk_kind(
+    name: &[u8],
+    what: &'static str,
+    detail: u64,
+    kind: u32,
+) -> Option<u64> {
+    record_named(name, what, detail, true, kind)
 }
 
 /// Whether a name can be a row's own: printable ASCII without the two
@@ -627,7 +689,13 @@ impl fmt::Display for Escaped<'_> {
 const MAX_SAID: usize = 8;
 static SAID: AtomicUsize = AtomicUsize::new(0);
 
-fn record_named(name: &[u8], what: &'static str, detail: u64, bulk: bool) -> Option<u64> {
+fn record_named(
+    name: &[u8],
+    what: &'static str,
+    detail: u64,
+    bulk: bool,
+    kind: u32,
+) -> Option<u64> {
     // Before the name is interned and before the entry, so that a gap
     // the filter names costs neither (`ledger_except=`).
     if excluded(name) {
@@ -671,7 +739,11 @@ fn record_named(name: &[u8], what: &'static str, detail: u64, bulk: bool) -> Opt
     match intern(name, bulk) {
         Some(i) => {
             add(Key { service: Service::User(i), what, detail }, bulk);
-            Some(handle(generation, i))
+            Some(match kind {
+                // The kernel's own rows: no kind of GalaRecordMissing's.
+                NO_KIND => (generation << HANDLE_GENERATION) | (i as u64 + 1),
+                kind => handle(generation, i, kind),
+            })
         }
         None => {
             add(Key { service: Service::Kernel("?user"), what, detail }, bulk);

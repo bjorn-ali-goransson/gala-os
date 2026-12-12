@@ -49,16 +49,21 @@
 //! where it queued it from, and **that** thread's last calls: the
 //! failing NtClose just before the queueing is what says whose they are.
 //!
-//! With the argument `gaps` (scenario `crash_gaps`) it records gaps of
-//! gala's own before faulting: two under different names and the second
-//! twice. The account of the calls before the exception must name each
-//! of them, because a `GalaRecordMissing` carries the name in its first
-//! argument while the flight recorder keeps a call's number and its
-//! thread and not its arguments -- so the five gaps in the 126 ms before
+//! With the argument `gaps` (scenario `crash_gaps`) it records four
+//! rows of gala's own before faulting: two gaps under different names,
+//! the second twice, and a row of a kind that is not a gap at all. The
+//! account of the calls before the exception must name each of them and
+//! say what each is about, because a `GalaRecordMissing` carries both in
+//! its arguments while the flight recorder keeps a call's number and its
+//! thread and not its arguments -- so the five rows in the 126 ms before
 //! Office's raise read as five bare `GalaRecordMissing`, which says that
-//! something was missing and not what (ROADMAP OF). Two of the three
-//! share a name, because a run of one call collapses into one entry with
-//! a count and two gaps under different names must not.
+//! something was missing and not what (ROADMAP OF). Two of the first
+//! three share a name, because a run of one call collapses into one
+//! entry with a count and two gaps under different names must not. The
+//! fourth is a `looked up`, which is the census of every run-time lookup
+//! and not a failed one: an account that printed only the name read as
+//! gaps where there were none, and that misreading is what the kind in
+//! the line is against.
 
 //! With the argument `continued_other` (and ntdll, scenario
 //! `crash_continued_other`) two threads put another thread's unhandled
@@ -729,8 +734,11 @@ fn chatty() -> u32 {
 /// mode.
 const GALA_RECORD_MISSING: u32 = 0x7f00;
 
-/// What the gaps below are about: 2 is "unsupported" (`ledger::user_what`).
+/// What the rows below are about (`ledger::user_what`): 2 is
+/// "unsupported", a gap; 12 is "looked up", which is every run-time
+/// lookup and not a gap.
 const WHAT_UNSUPPORTED: u64 = 2;
+const WHAT_LOOKED_UP: u64 = 12;
 
 /// Issues call `N` with four arguments. Every argument register is the
 /// kernel's to change, which is what `clobber_abi` says.
@@ -778,20 +786,17 @@ fn raw_syscall4<const N: u32>(a: u64, b: u64, c: u64, d: u64) -> u32 {
 fn gaps() -> u32 {
     // Before the gaps, so that the three of them are the calls the
     // account ends with and the write of this line the one before them.
-    ntrt::print("crash: recording three gaps, then writing to address 0\r\n");
-    for name in [
-        b"crash.exe!TheFirstGap".as_slice(),
-        b"crash.exe!TheSecondGap".as_slice(),
-        b"crash.exe!TheSecondGap".as_slice(),
+    ntrt::print("crash: recording four rows, then writing to address 0\r\n");
+    for (name, what) in [
+        (b"crash.exe!TheFirstGap".as_slice(), WHAT_UNSUPPORTED),
+        (b"crash.exe!TheSecondGap".as_slice(), WHAT_UNSUPPORTED),
+        (b"crash.exe!TheSecondGap".as_slice(), WHAT_UNSUPPORTED),
+        (b"crash.exe!ALookupThatWorked".as_slice(), WHAT_LOOKED_UP),
     ] {
-        let status = raw_syscall4::<GALA_RECORD_MISSING>(
-            name.as_ptr() as u64,
-            name.len() as u64,
-            WHAT_UNSUPPORTED,
-            0,
-        );
+        let status =
+            raw_syscall4::<GALA_RECORD_MISSING>(name.as_ptr() as u64, name.len() as u64, what, 0);
         if status != 0 {
-            ntrt::print("crash: a gap was refused\r\n");
+            ntrt::print("crash: a row was refused\r\n");
             return 2;
         }
     }

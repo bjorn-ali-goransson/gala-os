@@ -1734,18 +1734,29 @@ itself can carry nothing else at all -- Office's 0xE0000002 names no
 parameters -- and then what the thread called last is the only account
 of what it gave up on. Scenario `crash_raise` pins it.
 
-**A gap among the calls is named, not counted.** A `GalaRecordMissing`
-in the account is gala's user mode recording a gap, and the name is its
-first argument -- which no flight record carries, a record being a
-call's number and its thread. So the account said `GalaRecordMissing`
-and a reader learned that something was missing and not what: the five
-gaps in the 126 ms before Word's raise (ROADMAP OF). The call records
-the gap in the recorder as well now, by a handle for the name, and the
-account reads
-`GalaRecordMissing(xmllite.dll!IXmlReader::SetInput)=0x00000000`. A run
-collapses by name as well as by call and status, so gaps under
+**A `GalaRecordMissing` among the calls is named, not counted.** It is
+gala's user mode recording a row of the ledger, and the name and the
+kind are its arguments -- which no flight record carries, a record being
+a call's number and its thread. So the account said `GalaRecordMissing`
+and a reader learned that something had been recorded and not what: the
+five rows in the 126 ms before Word's raise (ROADMAP OF). The call
+records the row in the recorder as well now, by a handle for the name
+with the kind riding in it, and the account reads
+`GalaRecordMissing(xmllite.dll!IXmlReader::SetInput, reached)=0x00000000`.
+A run collapses by name as well as by call and status, so rows under
 different names are entries of their own and two under one name are one
-entry with a count (scenario `crash_gaps`). Where the ledger has a row
+entry with a count (scenario `crash_gaps`).
+
+**The kind is in the line because the name does not say whether anything
+is missing.** Three of `GalaRecordMissing`'s kinds record something that
+worked: `looked up` is the census of every run-time lookup, not a failed
+one (a failure appends `: not found` to the name and carries the status
+as the detail), `reached` is the first arrival at a method, and
+`answered` is a call gala answered. An account that printed only the
+name read as five gaps where two were lookups that found what they
+asked for, and a reading of Word's window taken from it had to be
+corrected. The scenario records a `looked up` beside its two gaps for
+that reason. Where the ledger has a row
 for the gap the name comes from it and costs nothing: the row holds
 every gap name already. The handle carries the generation the name
 table had when it was taken, because a dump renumbers the table
