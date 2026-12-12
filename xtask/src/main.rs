@@ -15118,6 +15118,15 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // for: the document window appears, OFFICE_WORD_SCREEN checks it
         // and closes it with Alt+F4, and consolerun ends with Word's own
         // status, 0. ROADMAP OF has where gala's run stops instead.
+        // `C:/gala/reports` comes back too, with what is worth knowing
+        // about it: a gap report is written for the program the run
+        // itself started, which here is this consolerun and not Word,
+        // so the program that crashes leaves none of its own, and the
+        // rows are trimmed to a byte budget that drops the newest. It
+        // is collected because it is the only redacted, machine-read
+        // account a run leaves, and because what would answer "which
+        // gaps were this program's last" is a change to it (ROADMAP
+        // OF, GR).
         name: "office_word",
         cmdline: "qemu_exit persist as=system hook=window/winword:12=shot+2 \
                   run=consolerun.exe \
@@ -15128,7 +15137,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
                   C:/Users/gala/AppData/Local/Temp,\
                   C:/Program%20Files/Microsoft%20Office/root/Office16/1033/\
                   QuickStyles/Default.dotx,\
-                  C:/gala/winword_d3d11.log,C:/gala/winword_dxgi.log",
+                  C:/gala/winword_d3d11.log,C:/gala/winword_dxgi.log,\
+                  C:/gala/reports",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "consolerun: started pid ",

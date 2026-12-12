@@ -11,7 +11,12 @@
 //! Windows 8 and later alternatives where it gives two, and build
 //! 26100's where it differs (measured: the `shell:::{...}` parsing names
 //! of Documents, Downloads, Music, Pictures and Videos, no parsing name
-//! for Public, no Sidebar gadget folders); the virtual
+//! for Public, no Sidebar gadget folders). Wine's table leaves the
+//! five OneDrive folders out -- FOLDERID_OneDrive (which is also
+//! FOLDERID_SkyDrive) and OneDrive's Documents, Pictures, Music and
+//! Camera Roll, none of them with a CSIDL -- and Word's startup asks
+//! for all five, so theirs are read out of Windows itself with
+//! `IKnownFolder::GetFolderDefinition` (ROADMAP OF). The virtual
 //! folders (no path), the libraries and the sample folders are not
 //! defined. Windows keeps them under `FolderDescriptions` in the
 //! registry; gala's are compiled in, so RegisterFolder,
@@ -1741,6 +1746,96 @@ static FOLDERS: &[Def] = &[
         parsing: None,
         attributes: 0x0,
         flags: 0x0,
+        root: None,
+    },
+    Def {
+        // FOLDERID_SkyDrive
+        id: guid(0xa52bba46, 0xe9e1, 0x435f, [0xb3, 0xd9, 0x28, 0xda, 0xa6, 0x48, 0xc0, 0xf6]),
+        csidl: -1,
+        name: "OneDrive",
+        category: 4,
+        parent: Some(guid(
+            0x5e6c858f,
+            0x0e22,
+            0x4760,
+            [0x9a, 0xfe, 0xea, 0x33, 0x17, 0xb6, 0x71, 0x73],
+        )),
+        relative: Some("OneDrive"),
+        parsing: Some("shell:::{018D5C66-4533-4307-9B53-224DE2ED1FE6}"),
+        attributes: 0x1,
+        flags: 0x42,
+        root: None,
+    },
+    Def {
+        // FOLDERID_SkyDriveCameraRoll
+        id: guid(0x767e6811, 0x49cb, 0x4273, [0x87, 0xc2, 0x20, 0xf3, 0x55, 0xe1, 0x08, 0x5b]),
+        csidl: -1,
+        name: "OneDriveCameraRoll",
+        category: 4,
+        parent: Some(guid(
+            0x339719b5,
+            0x8c47,
+            0x4894,
+            [0x94, 0xc2, 0xd8, 0xf7, 0x7a, 0xdd, 0x44, 0xa6],
+        )),
+        relative: Some("Camera Roll"),
+        parsing: None,
+        attributes: 0x1,
+        flags: 0x40,
+        root: None,
+    },
+    Def {
+        // FOLDERID_SkyDriveDocuments
+        id: guid(0x24d89e24, 0x2f19, 0x4534, [0x9d, 0xde, 0x6a, 0x66, 0x71, 0xfb, 0xb8, 0xfe]),
+        csidl: -1,
+        name: "OneDriveDocuments",
+        category: 4,
+        parent: Some(guid(
+            0xa52bba46,
+            0xe9e1,
+            0x435f,
+            [0xb3, 0xd9, 0x28, 0xda, 0xa6, 0x48, 0xc0, 0xf6],
+        )),
+        relative: Some("Documents"),
+        parsing: None,
+        attributes: 0x1,
+        flags: 0x40,
+        root: None,
+    },
+    Def {
+        // FOLDERID_SkyDriveMusic
+        id: guid(0xc3f2459e, 0x80d6, 0x45dc, [0xbf, 0xef, 0x1f, 0x76, 0x9f, 0x2b, 0xe7, 0x30]),
+        csidl: -1,
+        name: "OneDriveMusic",
+        category: 4,
+        parent: Some(guid(
+            0xa52bba46,
+            0xe9e1,
+            0x435f,
+            [0xb3, 0xd9, 0x28, 0xda, 0xa6, 0x48, 0xc0, 0xf6],
+        )),
+        relative: Some("Music"),
+        parsing: None,
+        attributes: 0x1,
+        flags: 0x40,
+        root: None,
+    },
+    Def {
+        // FOLDERID_SkyDrivePictures
+        id: guid(0x339719b5, 0x8c47, 0x4894, [0x94, 0xc2, 0xd8, 0xf7, 0x7a, 0xdd, 0x44, 0xa6]),
+        csidl: -1,
+        name: "OneDrivePictures",
+        category: 4,
+        parent: Some(guid(
+            0xa52bba46,
+            0xe9e1,
+            0x435f,
+            [0xb3, 0xd9, 0x28, 0xda, 0xa6, 0x48, 0xc0, 0xf6],
+        )),
+        relative: Some("Pictures"),
+        parsing: None,
+        attributes: 0x1,
+        flags: 0x40,
         root: None,
     },
     Def {

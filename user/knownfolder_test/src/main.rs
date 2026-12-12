@@ -368,6 +368,24 @@ fn under(path: *const u16, parent: *const u16, relative: *const u16) -> bool {
     same_ci(path, joined.as_ptr())
 }
 
+/// Whether `path` is below `parent`: its path, a backslash and more.
+/// This is what is left of `under` for a known folder that has been
+/// moved -- the definition keeps the relative path it shipped with
+/// while the path is the one configured, and OneDrive moves and
+/// localises its own children (measured on a host whose OneDrive
+/// Documents is not named "Documents").
+fn below(path: *const u16, parent: *const u16) -> bool {
+    if path.is_null() || parent.is_null() {
+        return false;
+    }
+    let (n, m) = (wlen(path), wlen(parent));
+    // SAFETY: m units of parent and more than m of path.
+    n > m + 1
+        && (0..m).all(|i| unsafe { upper(*path.add(i)) == upper(*parent.add(i)) })
+        // SAFETY: path holds more than m units.
+        && unsafe { *path.add(m) } == u16::from(b'\\')
+}
+
 fn free(p: *mut u16) {
     // SAFETY: CoTaskMemAlloc'd (or NULL).
     unsafe { CoTaskMemFree(p.cast()) };
@@ -789,8 +807,12 @@ fn definitions(c: &mut Checks, manager: Obj, found: &[bool]) -> Result<(), u32> 
             c.note(phr == S_OK, phr as u32 as u64, kf.what);
             if phr == S_OK {
                 let (phr, parent_path) = folder_path(parent, KF_FLAG_DONT_VERIFY);
-                c.note(phr == S_OK && under(path, parent_path, def.relative), 0, kf.what);
-                if !under(path, parent_path, def.relative) {
+                // The path is the parent's and the relative path, or, for
+                // a folder that has been moved, still below the
+                // parent's; the info line below says which it was.
+                let joined = under(path, parent_path, def.relative);
+                c.note(phr == S_OK && (joined || below(path, parent_path)), 0, kf.what);
+                if !joined {
                     info()
                         .s(kf.what.as_bytes())
                         .s(b" path ")
