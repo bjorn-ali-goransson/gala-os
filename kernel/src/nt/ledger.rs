@@ -232,10 +232,6 @@ pub(super) fn user_name(handle: u64, out: &mut [u8]) -> Option<usize> {
 /// refusal that means "do not tell me about this" and not "there was no
 /// room", so a caller that keeps gap names of its own can tell a gap it
 /// should still name from one it should not (`flight::keep_name`).
-pub(super) fn excluded_name(name: &[u8]) -> bool {
-    excluded(name)
-}
-
 /// `kind` in a handle's bits for it: the code one above itself, so that
 /// zero is "no kind of its own" and the kernel's own rows can leave it
 /// out ([`user_handle_what`]).
@@ -502,8 +498,33 @@ pub fn set_except(spec: &str) {
     );
 }
 
+/// What a user-mode report left behind ([`record_user_kind`]).
+///
+/// The caller needs the reason and not just the absence of a row: a
+/// name the table had no room for is still a gap worth naming
+/// elsewhere, while one the filter kept out is a gap the run was told
+/// not to record at all. Asking afterwards is not an option --
+/// `Except::excludes` counts the records each text keeps out, which is
+/// what makes a dump's `?except` rows mean anything, so a second ask
+/// counts the same report twice (it put 4200 against a filter that had
+/// stopped 2100 reports: `ledger_except`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recorded {
+    /// The row, by a handle that names it again later ([`user_name`],
+    /// [`user_handle_what`]).
+    Row(u64),
+    /// No row: the name table had no room, so the report is counted
+    /// under `?user` and its name is the caller's to keep.
+    NoRoom,
+    /// No row: the name is not text, so there is no name to keep.
+    NotText,
+    /// No row and no hit: `ledger_except=` names this report.
+    Excluded,
+}
+
 /// Whether the filter names this gap, which is what keeps it out of the
-/// table altogether.
+/// table altogether. It counts the report it keeps out, so it is asked
+/// once a report ([`Recorded`]).
 fn excluded(name: &[u8]) -> bool {
     EXCEPTING.load(Ordering::Acquire) && EXCEPT.lock().excludes(name)
 }
@@ -618,7 +639,7 @@ pub fn user_what(code: u32) -> &'static str {
 /// Counts a gap reported by gala's user-mode DLLs (names like
 /// `kernel32.dll!CreateFileW`; printable ASCII only).
 pub fn record_user(name: &[u8], what: &'static str, detail: u64) {
-    record_named(name, what, detail, false, NO_KIND);
+    let _ = record_named(name, what, detail, false, NO_KIND);
 }
 
 /// `record_user` for a report from user mode, whose `kind` is the
@@ -628,7 +649,7 @@ pub fn record_user(name: &[u8], what: &'static str, detail: u64) {
 /// kind because the name alone does not say whether the row is a gap.
 /// `None` when the name is not one a row could carry, or the table had
 /// no room for it.
-pub fn record_user_kind(name: &[u8], what: &'static str, detail: u64, kind: u32) -> Option<u64> {
+pub fn record_user_kind(name: &[u8], what: &'static str, detail: u64, kind: u32) -> Recorded {
     record_named(name, what, detail, false, kind)
 }
 
@@ -640,16 +661,11 @@ pub fn record_user_kind(name: &[u8], what: &'static str, detail: u64, kind: u32)
 const NO_KIND: u32 = u32::MAX;
 
 pub fn record_user_bulk(name: &[u8], what: &'static str, detail: u64) {
-    record_named(name, what, detail, true, NO_KIND);
+    let _ = record_named(name, what, detail, true, NO_KIND);
 }
 
 /// `record_user_kind` for reports that come in thousands.
-pub fn record_user_bulk_kind(
-    name: &[u8],
-    what: &'static str,
-    detail: u64,
-    kind: u32,
-) -> Option<u64> {
+pub fn record_user_bulk_kind(name: &[u8], what: &'static str, detail: u64, kind: u32) -> Recorded {
     record_named(name, what, detail, true, kind)
 }
 
@@ -689,17 +705,11 @@ impl fmt::Display for Escaped<'_> {
 const MAX_SAID: usize = 8;
 static SAID: AtomicUsize = AtomicUsize::new(0);
 
-fn record_named(
-    name: &[u8],
-    what: &'static str,
-    detail: u64,
-    bulk: bool,
-    kind: u32,
-) -> Option<u64> {
+fn record_named(name: &[u8], what: &'static str, detail: u64, bulk: bool, kind: u32) -> Recorded {
     // Before the name is interned and before the entry, so that a gap
     // the filter names costs neither (`ledger_except=`).
     if excluded(name) {
-        return None;
+        return Recorded::Excluded;
     }
     // A name that is not text is counted under `?text` and not under
     // the `?user` that means the name table was full: they are
@@ -729,7 +739,7 @@ fn record_named(
             );
         }
         add(Key { service: Service::Kernel("?text"), what, detail }, bulk);
-        return None;
+        return Recorded::NotText;
     }
     // Read before the name is interned: a dump between the two moves the
     // generation on, and a handle carrying the older of them names
@@ -739,7 +749,7 @@ fn record_named(
     match intern(name, bulk) {
         Some(i) => {
             add(Key { service: Service::User(i), what, detail }, bulk);
-            Some(match kind {
+            Recorded::Row(match kind {
                 // The kernel's own rows: no kind of GalaRecordMissing's.
                 NO_KIND => (generation << HANDLE_GENERATION) | (i as u64 + 1),
                 kind => handle(generation, i, kind),
@@ -747,7 +757,7 @@ fn record_named(
         }
         None => {
             add(Key { service: Service::Kernel("?user"), what, detail }, bulk);
-            None
+            Recorded::NoRoom
         }
     }
 }

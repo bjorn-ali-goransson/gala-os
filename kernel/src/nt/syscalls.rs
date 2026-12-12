@@ -4702,7 +4702,7 @@ fn gala_record_missing(call: &mut Call<'_>) -> NtStatus {
     // from the loader (`missing export`, `stub refused`), which is not
     // bulk and is not lost with it.
     let kind = arg!(call, 2) as u32;
-    let handle = if what == "looked up" {
+    let record = if what == "looked up" {
         super::ledger::record_user_bulk_kind(&name[..len], what, arg!(call, 3), kind)
     } else {
         super::ledger::record_user_kind(&name[..len], what, arg!(call, 3), kind)
@@ -4719,16 +4719,23 @@ fn gala_record_missing(call: &mut Call<'_>) -> NtStatus {
     // no room) has no handle and leaves no record: there would be
     // nothing to read back.
     //
-    // A gap the ledger had no row for keeps its name in the recorder's
-    // own ring instead: the ledger's caps bound what a boot's rows cost
-    // and are right for that, and a bulk report past the cap -- an
-    // absent registry value, a run-time lookup -- would otherwise be a
-    // gap in the account with nothing to name it. A name the filter
-    // keeps out is the one refusal that means it should not be named.
-    let handle = handle.or_else(|| {
-        let name = &name[..len];
-        (!super::ledger::excluded_name(name)).then(|| crate::flight::keep_name(name, kind))
-    });
+    // A report the ledger had no room for keeps its name in the
+    // recorder's own ring instead: the ledger's caps bound what a boot's
+    // rows cost and are right for that, and a bulk report past the cap
+    // -- an absent registry value, a run-time lookup -- would otherwise
+    // be a gap in the account with nothing to name it. The reason comes
+    // back from the recorder rather than being asked for again, because
+    // the filter counts what it keeps out (`ledger::Recorded`).
+    use super::ledger::Recorded;
+    let name = &name[..len];
+    let handle = match record {
+        Recorded::Row(handle) => Some(handle),
+        Recorded::NoRoom => Some(crate::flight::keep_name(name, kind)),
+        // No name to keep, and a record with no name still says a call
+        // was made here; the filter's means it should not be recorded.
+        Recorded::NotText => Some(0),
+        Recorded::Excluded => None,
+    };
     if let Some(handle) = handle
         && let Some(tid) = super::thread::current_id()
     {
