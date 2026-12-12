@@ -163,10 +163,12 @@ pub const OWN_NAME: u64 = 1 << 63;
 
 /// Names of gaps the ledger would not keep ([`OWN_NAME`]): as long as
 /// an account of the calls is, since that is what they are for.
+#[cfg_attr(host_std, allow(dead_code))]
 const OWN_NAMES: usize = CALLS;
 
 /// One kept name: the ticket it was given (0 for a slot never written),
 /// the name's whole length and as much of it as a slot holds.
+#[cfg_attr(host_std, allow(dead_code))]
 #[derive(Clone, Copy)]
 struct Kept {
     ticket: u64,
@@ -175,6 +177,7 @@ struct Kept {
 }
 
 /// The ring of names gaps keep here ([`OWN_NAME`]).
+#[cfg_attr(host_std, allow(dead_code))]
 struct Names {
     slots: [Kept; OWN_NAMES],
     /// The next ticket, which is also how many names have been kept: a
@@ -184,6 +187,7 @@ struct Names {
     next: u64,
 }
 
+#[cfg_attr(host_std, allow(dead_code))]
 impl Names {
     const fn new() -> Self {
         Names { slots: [Kept { ticket: 0, len: 0, text: [0; GAP_NAME] }; OWN_NAMES], next: 1 }
