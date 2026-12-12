@@ -2553,12 +2553,23 @@ do if the trap were delivered. The kernel takes the last debug register
 watchpoints replaces the whole set (NtSetContextThread takes all six) and
 takes the kernel's with it -- the two are not meant to be used at once.
 
-**An address has to hold still.** A heap address of a program's own is a
-different one every run, so watching one means taking a snapshot before
-the write and running from it ("Machine snapshots" below): the address a
-run reports is then the address the next run from that snapshot has. This
-is how the table behind Word's fault is to be watched (ROADMAP OF), the
-crash report's `read as an index` line having named it.
+**An address has to hold still, and a heap address does not.** It is a
+different one every run, so pointing `watch=` at one means fixing the
+layout first: take a snapshot before the write and run from it (WORKFLOW
+"Machine snapshots"), and the address a run reports is the address the
+next run from that snapshot has.
+
+That route is closed for the scenarios that show a window. `office_word`,
+`office_excel` and `office_install_gui` boot through UEFI for the
+framebuffer those windows need, and a UEFI boot cannot be snapshotted at
+all (WORKFLOW "Machine snapshots"), so there is no way to hand `watch=`
+a heap address of Word's: the table the crash report's `read as an index`
+line names is at a different address in the run that watches it. What
+does hold still across runs of those scenarios is a **code** address --
+`Mso30win32client.dll+0xbec66` is the same in every run -- so what would
+reach Word's table is breaking on an instruction rather than on data,
+which the same four registers do (RW bits 00) and this does not implement
+yet (ROADMAP O1).
 
 Where no debug registers can be armed -- gala-um and the browser have
 none of their own to lend a guest thread, and an x64 process on the
