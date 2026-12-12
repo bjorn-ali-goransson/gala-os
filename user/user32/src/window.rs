@@ -206,6 +206,10 @@ pub(crate) struct Window {
     /// Maximized (SC_MAXIMIZE) and the rectangle SC_RESTORE goes back to.
     pub(crate) zoomed: bool,
     pub(crate) restore: [i32; 4],
+    /// A top-level window whose focus is on something that takes typed
+    /// text (`tree::note_text_focus`): FLAG_TEXT_FOCUS on its record, for
+    /// the desktop's on-screen keyboard.
+    pub(crate) text_focus: bool,
     /// Minimized (SC_MINIMIZE, ShowWindow SW_MINIMIZE, or the desktop's
     /// minimize button): IsIconic.
     pub(crate) iconic: bool,
@@ -697,6 +701,7 @@ pub(crate) const NO_WINDOW: Window = Window {
     instance: 0,
     zoomed: false,
     restore: [0; 4],
+    text_focus: false,
     iconic: false,
     restore_zoomed: false,
     popup: false,
@@ -1592,6 +1597,7 @@ pub extern "system" fn CreateWindowExW(
             instance: instance as usize,
             zoomed: false,
             restore: [0; 4],
+            text_focus: false,
             iconic: false,
             restore_zoomed: false,
             popup,

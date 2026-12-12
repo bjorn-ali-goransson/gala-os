@@ -769,6 +769,22 @@ pub struct Desktop {
     /// of the icon under the pointer) and where it is.
     card: Option<(Rect, Canvas)>,
     card_dirty: bool,
+    /// The session whose desktop this is (Shell::new's), and where typed
+    /// text goes as last told to the platform (`note_typing`).
+    session: u32,
+    typing: Typing,
+}
+
+/// Where typed text goes on a desktop: what decides whether a touch
+/// screen's keyboard is wanted (the browser's page shows the device's
+/// keyboard while it is not `Nothing`, `platform::text_input`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Typing {
+    Nothing,
+    /// The start menu is open: typing searches its programs.
+    Search,
+    /// The active window, whose focus takes text (`Window::text_focus`).
+    Window(u32),
 }
 
 impl Default for Desktop {
@@ -783,6 +799,13 @@ const EMPTY_PREFS: linux::Prefs = linux::Prefs { collapsed: false, hidden: false
 const SHADOW: Shadow = Shadow { reach: SHADOW_REACH, drop: SHADOW_DROP };
 
 impl Desktop {
+    /// `new`'s desktop for session `session`.
+    pub const fn for_session(session: u32) -> Self {
+        let mut d = Self::new();
+        d.session = session;
+        d
+    }
+
     pub const fn new() -> Self {
         Desktop {
             s: State::new(SHADOW),
@@ -824,6 +847,8 @@ impl Desktop {
             tray: tray::Tray::new(),
             card: None,
             card_dirty: false,
+            session: 0,
+            typing: Typing::Nothing,
         }
     }
 
@@ -958,6 +983,24 @@ impl Desktop {
     /// `owner`'s window `id`'s outer rectangle (x, y, width, height).
     pub fn outer(&self, id: u32, owner: u64) -> Option<(i32, i32, u32, u32)> {
         self.s.owned(id, owner).map(|w| (w.x, w.y, w.w, w.h))
+    }
+
+    /// Where typed text goes now: the start menu's search while it is
+    /// open, else the active window if its focus takes text.
+    pub fn typing(&self) -> Typing {
+        if self.menu.is_some() {
+            return Typing::Search;
+        }
+        match self.s.active.and_then(|id| self.s.window(id)) {
+            Some(w) if w.text_focus && w.shown() => Typing::Window(w.id),
+            _ => Typing::Nothing,
+        }
+    }
+
+    /// Whether `owner`'s window `id`'s focus takes typed text (its
+    /// record's FLAG_TEXT_FOCUS, GalaWindowUpdate).
+    pub fn set_text_focus(&mut self, id: u32, owner: u64, on: bool) -> Result<(), NtStatus> {
+        self.s.set_text_focus(id, owner, on)
     }
 
     /// A window's new title (the caption and the taskbar show it).
@@ -3179,7 +3222,7 @@ pub struct Shell {
 
 impl Shell {
     pub const fn new(session: u32) -> Shell {
-        Shell { session, d: IrqMutex::new(Desktop::new()) }
+        Shell { session, d: IrqMutex::new(Desktop::for_session(session)) }
     }
 
     /// (windows, live, what shows it, why nothing can): the state
@@ -3265,6 +3308,9 @@ pub fn choose_wallpaper(choice: Option<&str>) {
 /// (nothing is composed when nothing shows it); the pixels it copied
 /// straight from windows (`copy_uncovered`) rather than composed.
 fn redraw(d: &mut Desktop, r: Rect) -> usize {
+    // What changed the screen may have moved the typing (the start menu
+    // opened, another window activated).
+    note_typing(d);
     if d.presenter.kind() == Kind::None {
         return 0;
     }
@@ -3441,6 +3487,44 @@ fn redraw_damage(d: &mut Desktop) {
     for r in damage {
         redraw(d, r);
     }
+    note_typing(d);
+}
+
+/// Tells the platform where typed text goes when that changed (the
+/// browser's page shows a touch screen's keyboard while something takes
+/// text), with a log line that says what took it. Called by `redraw`,
+/// which every change that shows on the screen goes through (the menu
+/// opening or closing, an activation's captions), and by
+/// `redraw_damage`, which every `with` ends in (a window's focus taking
+/// text changes nothing on the screen).
+fn note_typing(d: &mut Desktop) {
+    let now = d.typing();
+    if now == d.typing {
+        return;
+    }
+    d.typing = now;
+    match now {
+        Typing::Nothing => crate::info!("desktop: typing goes nowhere (session {})", d.session),
+        Typing::Search => {
+            crate::info!("desktop: typing goes to the start menu's search (session {})", d.session)
+        }
+        Typing::Window(id) => {
+            let mut name = [b'?'; 64];
+            let mut n = 0;
+            if let Some(w) = d.s.window(id) {
+                for (slot, &c) in name.iter_mut().zip(w.title.iter()) {
+                    *slot = if (0x20..0x7f).contains(&c) { c as u8 } else { b'?' };
+                    n += 1;
+                }
+            }
+            crate::info!(
+                "desktop: typing goes to window {id} '{}' (session {})",
+                core::str::from_utf8(&name[..n]).unwrap_or("?"),
+                d.session
+            );
+        }
+    }
+    platform::text_input(d.session, now != Typing::Nothing);
 }
 
 /// `profile=server` (ROADMAP SD, ARCHITECTURE "Server and desktop

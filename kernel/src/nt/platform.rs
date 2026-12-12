@@ -305,6 +305,11 @@ pub trait Display {
     fn frame_placed(_session: u32, _pixels: usize, _w: u32, _h: u32, _flushes: &AtomicU64) {}
     /// The frame at `pixels` is gone. Nothing by default.
     fn frame_gone(_pixels: usize) {}
+    /// Whether something on `session`'s desktop takes typed text (the
+    /// start menu's search, an edit control, a console window:
+    /// `desktop::Typing`): the browser's page shows a touch screen's
+    /// keyboard while it does. Nothing by default.
+    fn text_input(_session: u32, _wanted: bool) {}
 }
 
 /// The machine's SMBIOS tables, as the firmware left them: the version it
@@ -636,6 +641,10 @@ pub fn frame_placed(session: u32, pixels: usize, w: u32, h: u32, flushes: &Atomi
 #[inline]
 pub fn frame_gone(pixels: usize) {
     <P as Display>::frame_gone(pixels)
+}
+#[inline]
+pub fn text_input(session: u32, wanted: bool) {
+    <P as Display>::text_input(session, wanted)
 }
 
 #[inline]

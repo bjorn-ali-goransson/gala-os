@@ -238,13 +238,14 @@ async function start() {
       log,
       onFrame: shape,
       onLive: () => {
-        status.textContent = fill(m.live, { ms: `${((performance.now() - downloaded) / 1000).toFixed(1)} s` });
-        // Said, then out of the desktop's way (still the status line's
-        // text, for a screen reader and the checks).
+        // The desktop is up and says so itself: nothing over it.
+        status.textContent = "";
         center.classList.add("done");
+        log(`web: page: the desktop is up ${(performance.now() - downloaded).toFixed(0)} ms after the download\n`);
       },
       onTrap: (why) => {
         status.textContent = fill(m.failed, { why });
+        center.classList.remove("done");
       },
       onHttpFailure: ({ url, failure }) => {
         // Said to the person, who can act on it: the server's CORS is
@@ -283,11 +284,6 @@ async function start() {
     log(`web: page: ${(e as Error).stack ?? e}\n`);
   }
 }
-
-// The keyboard goes to gala only while the canvas has the focus; the
-// desktop's outline says when it has.
-canvas.addEventListener("focus", () => screenWrap.classList.add("has-keys"));
-canvas.addEventListener("blur", () => screenWrap.classList.remove("has-keys"));
 
 $("net-close").addEventListener("click", () => {
   net.hidden = true;

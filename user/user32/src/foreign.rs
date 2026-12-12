@@ -158,6 +158,10 @@ const FLAG_ENABLED: u32 = 2;
 /// Window pattern in other processes.
 const FLAG_ZOOMED: u32 = 4;
 const FLAG_ICONIC: u32 = 8;
+/// A top-level window whose focus takes typed text (nt::window's
+/// FLAG_TEXT_FOCUS): the desktop wants an on-screen keyboard while it is
+/// active.
+const FLAG_TEXT_FOCUS: u32 = 16;
 
 /// Each window slot's HWND (0: free), read without user32's lock.
 static HWNDS: [AtomicUsize; MAX_WINDOWS] = [const { AtomicUsize::new(0) }; MAX_WINDOWS];
@@ -193,6 +197,7 @@ pub(crate) struct Info {
     pub enabled: bool,
     pub zoomed: bool,
     pub iconic: bool,
+    pub text_focus: bool,
     pub z: i64,
     pub class: [u16; CLASS_CHARS],
     pub class_len: usize,
@@ -218,7 +223,8 @@ impl Info {
         let flags = if self.visible { FLAG_VISIBLE } else { 0 }
             | if self.enabled { FLAG_ENABLED } else { 0 }
             | if self.zoomed { FLAG_ZOOMED } else { 0 }
-            | if self.iconic { FLAG_ICONIC } else { 0 };
+            | if self.iconic { FLAG_ICONIC } else { 0 }
+            | if self.text_focus { FLAG_TEXT_FOCUS } else { 0 };
         b[64..68].copy_from_slice(&flags.to_le_bytes());
         b[68..72].copy_from_slice(&(self.class_len as u32).to_le_bytes());
         b[72..80].copy_from_slice(&self.z.to_le_bytes());
@@ -253,6 +259,7 @@ impl Info {
             enabled: u32_at(64) & FLAG_ENABLED != 0,
             zoomed: u32_at(64) & FLAG_ZOOMED != 0,
             iconic: u32_at(64) & FLAG_ICONIC != 0,
+            text_focus: u32_at(64) & FLAG_TEXT_FOCUS != 0,
             class_len: (u32_at(68) as usize).min(CLASS_CHARS),
             z: u64_at(72) as i64,
             text_len: (u32_at(80) as usize).min(TEXT_CHARS),
@@ -302,6 +309,7 @@ fn local_info(i: usize) -> Option<Info> {
         enabled: !w.disabled,
         zoomed: w.zoomed,
         iconic: w.iconic,
+        text_focus: w.parent == 0 && w.text_focus,
         z: w.z,
         class: [0; CLASS_CHARS],
         class_len: 0,
@@ -339,6 +347,7 @@ pub(crate) fn assign(i: usize) -> Hwnd {
         enabled: true,
         zoomed: false,
         iconic: false,
+        text_focus: false,
         z: 0,
         class: [0; CLASS_CHARS],
         class_len: 0,

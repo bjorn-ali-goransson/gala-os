@@ -1725,10 +1725,6 @@ button.btn:disabled {
   outline: none;
   touch-action: none;
 }
-.try-screen.has-keys canvas {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
-}
 .try-bar {
   position: fixed;
   top: 0;

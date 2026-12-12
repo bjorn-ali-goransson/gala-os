@@ -179,6 +179,9 @@ unsafe extern "C" {
 }
 
 const WM_DESTROY: u32 = 0x0002;
+const WM_GETDLGCODE: u32 = 0x0087;
+const DLGC_WANTALLKEYS: isize = 0x4;
+const DLGC_WANTCHARS: isize = 0x80;
 const WM_PAINT: u32 = 0x000f;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_SIZE: u32 = 0x0005;
@@ -728,6 +731,10 @@ fn console_icon() -> Handle {
 
 extern "system" fn window_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
     match msg {
+        // Every key and the characters typed are the console's: a dialog
+        // manager would pass them all on, and user32 knows the window
+        // takes typed text (the desktop's on-screen keyboard follows).
+        WM_GETDLGCODE => DLGC_WANTALLKEYS | DLGC_WANTCHARS,
         WM_PAINT => {
             paint(hwnd);
             0

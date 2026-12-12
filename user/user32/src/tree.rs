@@ -35,6 +35,7 @@ unsafe extern "system" {
 const WM_MOVE: u32 = 0x0003;
 const WM_SIZE: u32 = 0x0005;
 const WM_SETFOCUS: u32 = 0x0007;
+const WM_GETDLGCODE: u32 = 0x0087;
 const WM_KILLFOCUS: u32 = 0x0008;
 const WM_ENABLE: u32 = 0x000a;
 const WM_SETTEXT: u32 = 0x000c;
@@ -464,8 +465,63 @@ pub extern "system" fn SetFocus(hwnd: Hwnd) -> Hwnd {
             use crate::winevent::{CHILDID_SELF, EVENT_OBJECT_FOCUS, OBJID_CLIENT, raise};
             raise(EVENT_OBJECT_FOCUS, hwnd, OBJID_CLIENT, CHILDID_SELF);
         }
+        note_text_focus(old, hwnd, top);
     }
     answer
+}
+
+/// The focus moved from `old` to `hwnd` (whose top-level window is
+/// `top`): each top-level window's record says whether its focus takes
+/// typed text (FLAG_TEXT_FOCUS), which the desktop's on-screen keyboard
+/// follows. What takes text is what the dialog manager would type into:
+/// a window answering WM_GETDLGCODE with DLGC_WANTCHARS or
+/// DLGC_HASSETSEL (an edit control, a console window), unless it is a
+/// read-only edit control.
+fn note_text_focus(old: Hwnd, hwnd: Hwnd, top: Hwnd) {
+    let old_top = if old != 0 && window(old).is_some() { GetAncestor(old, 2) } else { 0 }; // GA_ROOT
+    let takes = hwnd != 0 && takes_text(hwnd);
+    if old_top != 0 && old_top != top {
+        set_text_focus(old_top, false);
+    }
+    if top != 0 {
+        set_text_focus(top, takes);
+    }
+}
+
+/// Whether window `hwnd` takes typed text (`note_text_focus`).
+fn takes_text(hwnd: Hwnd) -> bool {
+    const DLGC_HASSETSEL: isize = 0x8;
+    const DLGC_WANTCHARS: isize = 0x80;
+    const ES_READONLY: u32 = 0x800;
+    let Some(w) = window(hwnd) else { return false };
+    if SendMessageW(hwnd, WM_GETDLGCODE, 0, 0) & (DLGC_HASSETSEL | DLGC_WANTCHARS) == 0 {
+        return false;
+    }
+    let class = with(|s| s.classes[w.class].spelled);
+    let edit = class.len() > 4
+        && class[4] == 0
+        && class[..4]
+            .iter()
+            .zip(b"edit")
+            .all(|(&c, &e)| c < 0x80 && (c as u8).eq_ignore_ascii_case(&e));
+    !(edit && w.style & ES_READONLY != 0)
+}
+
+/// Top-level window `top`'s FLAG_TEXT_FOCUS, written to its record when
+/// it changed.
+fn set_text_focus(top: Hwnd, on: bool) {
+    let Some(i) = index_of(top) else { return };
+    let changed = with(|s| {
+        let w = &mut s.windows[i];
+        let changed = w.parent == 0 && w.text_focus != on;
+        if changed {
+            w.text_focus = on;
+        }
+        changed
+    });
+    if changed {
+        crate::foreign::sync(top);
+    }
 }
 
 /// GetFocus: the focus of the calling thread's input state, which is
@@ -2211,7 +2267,6 @@ pub extern "system" fn IsDialogMessageW(dlg: Hwnd, msg: *mut crate::window::Msg)
         return 0;
     }
     const WM_KEYDOWN: u32 = 0x0100;
-    const WM_GETDLGCODE: u32 = 0x0087;
     if m.message == WM_KEYDOWN {
         let code = SendMessageW(m.hwnd, WM_GETDLGCODE, m.wparam, msg as isize) as u32;
         let wants_all = code & 0x4 != 0; // DLGC_WANTALLKEYS / DLGC_WANTMESSAGE

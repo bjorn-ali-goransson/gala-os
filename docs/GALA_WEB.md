@@ -116,8 +116,8 @@ it over (WORKFLOW "The website"):
 3. The website's build (`web/fetch-page.mjs`, in `npm run build`) takes
    it from there (`GALA_PAGE_URL`), or from a local directory
    (`GALA_PAGE_DIR`), checks every file against the manifest and puts
-   it in `dist/try/`; the manifest gives the page its download size and
-   commit. website.yml's nightly schedule rebuilds the site when the
+   it in `dist/try/`; the page reads the manifest for the download's
+   progress (its commit is in the log). website.yml's nightly schedule rebuilds the site when the
    published bundle's commit is not the live page's.
 
 The page downloads nothing large until Start is pressed. Start, on a
@@ -139,11 +139,41 @@ the kernel's command line, no smaller than 1024x640: a smaller window
 gets the same shape, scaled down), keeping the frame's shape if the
 window changes later (the desktop is not resized while it runs; a
 kernel that does not take `presenter_size=` draws 1280x800, and the
-canvas takes that shape). Keys reach the kernel only while the canvas
-has the focus (its outline says so); a bar that waits above the top
-edge, coming down under the pointer or the keyboard's focus, sends the
-Windows key, which browsers and systems tend to keep, and holds the
-kernel's log behind a toggle (the state dump writes to it).
+canvas takes that shape). Once the desktop is live the page says
+nothing over it. Keys reach the kernel while the canvas has the focus
+(no outline marks it) or the device's keyboard's field has it (below);
+a bar that waits above the top edge, coming down under the pointer or
+the keyboard's focus, sends the Windows key, which browsers and systems
+tend to keep, and holds the kernel's log behind a toggle (the state
+dump writes to it).
+
+### The device's keyboard
+
+A phone's or tablet's keyboard comes up only for a text field with the
+focus, so `mount` keeps an invisible one (a textarea, 16 px so that
+Safari does not zoom to it, in view so that no browser scrolls to it).
+It takes the focus while the web block's text-input word (14) is 1 and
+the last pointer on the canvas was a finger or a pen; the canvas takes
+it back when the word is 0, which hides the keyboard. The word is the
+desktop's: 1 while the start menu is open (its search takes typing) or
+the active window's focus takes typed text (ARCHITECTURE "Where typed
+text goes": an edit control, a console window). The frame loop follows
+it; a tap's `pointerup` also does, inside the gesture, which is the only
+moment Safari shows a keyboard for: on Safari a window that takes text
+after a tap (the Command Prompt starting) brings the keyboard at the
+next tap on it, where Chrome brings it at once. A tap while the
+keyboard shows keeps the focus in the field. A field of the page's own
+(the CORS proxy's address) keeps a focus the person gave it.
+
+Soft keyboards send no key codes for text, and compose words as they
+go, so what arrives is the field's text changing: each change is typed
+as the keys of a US keyboard (`keyOf`: Shift for capitals and shifted
+symbols, Enter for a new line), and what it took back as Backspace.
+The field always holds one space, because a field with nothing in it
+sends no change for Backspace. A key a keyboard does send as a key (a
+hardware keyboard, a soft keyboard's Enter or arrows, by `code` or else
+by `key`) goes as on the canvas, and not as text too. A character no
+key of gala's keyboard makes is dropped, with a log line the first time.
 
 Checks: `npm run check-try` in `web/` (website.yml runs it) serves the
 built `dist/` without COOP/COEP, as Pages does, and in Playwright's
@@ -151,7 +181,17 @@ Chromium presses Start, sees the page come back isolated under its
 service worker, the desktop go live and File Explorer start from its
 tile (`desktop-check.mjs`, wasm-serve --check's checks), the analytics
 tag load, the home page stay outside the worker, and the Arabic page
-isolated by its own copy and live.
+isolated by its own copy and live, and that the page says nothing over
+the live desktop. `cargo xtask wasm-serve --check` (browser-check.mjs)
+runs the same desktop checks on the repository's own build, then the
+device's keyboard on an emulated touch screen: a tap on the start button
+brings the field the focus, text typed into it as a soft keyboard types
+(Playwright's `insertText`) searches the menu and starts the Command
+Prompt, whose window keeps the keyboard up; an `echo` with capitals and
+shifted symbols prints as typed, a word with a Backspace ends cmd, and a
+tap on the window's close button gives the canvas the focus back. The
+published page is not checked for it: its bundle can be older than the
+site.
 
 ## HTTP
 
@@ -291,6 +331,7 @@ runs the programs from C:\ on a "run" thread, logging `run: <program> finished w
 | 8, 9 | a control request (1 state dump, 2 end-of-run report), requests answered |
 | 10, 11 | input written, input read |
 | 12, 13 | the ring's size (256), input the desktop refused |
+| 14 | 1 while something on the console session's desktop takes typed text (`desktop::Typing`; version 2) |
 | 16... | the ring: 4 words an entry (kind, a, b, c) |
 
 Input kinds: 1 pointer (x, y, buttons: 1 left, 2 right, 4 middle), 2

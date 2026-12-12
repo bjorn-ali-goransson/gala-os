@@ -3497,6 +3497,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_webservices_test", "x86/webservices.dll", "Windows/SysWOW64"),
     // The notification area, PNG icons, LoadIconMetric (user/tray_test),
     // x64 on the screen and x86 on a Test presenter.
+    ("text_focus_test", "ntdll.dll", "Windows/System32"),
+    ("text_focus_test", "kernel32.dll", "Windows/System32"),
+    ("text_focus_test", "user32.dll", "Windows/System32"),
+    ("text_focus_test", "gdi32.dll", "Windows/System32"),
     ("tray_test", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
     ("tray_test", "ntdll.dll", "Windows/System32"),
     ("tray_test", "kernel32.dll", "Windows/System32"),
@@ -4023,6 +4027,7 @@ const USER_PROGRAMS: &[&str] = &[
     "etwfields_test",
     "etwraw_test",
     "tray_test",
+    "text_focus_test",
     "wintrust_test",
     "cab_probe",
     "setupcab_test",
@@ -9917,7 +9922,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "wallpaper=night run=hello.exe",
         exit_status: XTASK_STOPS,
         expect: &[
+            "desktop: typing goes to the start menu's search",
             "desktop: start menu starts Command Prompt: C:\\Windows\\System32\\cmd.exe",
+            "desktop: typing goes to window ",
             "Microsoft Windows [Version 10.0.26100.1]",
             "gala's own cmd.exe, written from Microsoft's documentation.",
             " Volume Serial Number is ",
@@ -9928,6 +9935,28 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "exited with status 0x00000005",
             "exited with status 0x00000003",
             "xtask: screen ok",
+        ],
+    },
+    Scenario {
+        // Where typed text goes (ARCHITECTURE "Where typed text goes"):
+        // WM_GETDLGCODE of an edit, a read-only edit and a button as on
+        // Windows; on gala the focus moving between them moves the
+        // desktop's typing (the browser's on-screen keyboard follows),
+        // on a headless desktop (presenter=test).
+        name: "text_focus_test",
+        cmdline: "qemu_exit presenter=test run=text_focus_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "text_focus_test: shown",
+            "desktop: typing goes to window ",
+            " 'text_focus_test' (session ",
+            "text_focus_test: edit focused",
+            "desktop: typing goes nowhere",
+            "text_focus_test: button focused",
+            "text_focus_test: read-only edit focused",
+            "text_focus_test: edit focused again",
+            "text_focus_test: window gone",
+            "text_focus_test: ok",
         ],
     },
     Scenario {

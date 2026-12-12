@@ -1865,3 +1865,29 @@ fn composing_from_the_topmost_opaque_window_changes_no_point() {
     }
     assert_eq!(differ, 0);
 }
+
+/// Where typed text goes (`Desktop::typing`, which the browser's
+/// on-screen keyboard follows): the active window while its focus takes
+/// text, nowhere when it does not, when another window is active, or
+/// when it is minimized; its owner alone says so.
+#[test]
+fn typing_follows() {
+    let mut d = Desktop::new();
+    let t = title("typing");
+    let a = d.create(1, 10, 10, 200, 80, &t, 0).unwrap();
+    d.show(a, 1, true).unwrap();
+    assert_eq!(d.typing(), Typing::Nothing);
+    d.set_text_focus(a, 1, true).unwrap();
+    assert_eq!(d.typing(), Typing::Window(a));
+    assert_eq!(d.set_text_focus(a, 2, false).err(), Some(NtStatus::INVALID_HANDLE));
+    assert_eq!(d.typing(), Typing::Window(a));
+    // Another window comes to the front: it takes the typing, and it
+    // takes no text.
+    let b = d.create(2, 40, 40, 200, 80, &t, 0).unwrap();
+    d.show(b, 2, true).unwrap();
+    assert_eq!(d.typing(), Typing::Nothing);
+    d.destroy(b, 2).unwrap();
+    assert_eq!(d.typing(), Typing::Window(a));
+    d.set_text_focus(a, 1, false).unwrap();
+    assert_eq!(d.typing(), Typing::Nothing);
+}

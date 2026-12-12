@@ -62,6 +62,12 @@ pub const FLAG_ENABLED: u32 = 2;
 /// Maximized (IsZoomed) and minimized (IsIconic) top-level windows.
 pub const FLAG_ZOOMED: u32 = 4;
 pub const FLAG_ICONIC: u32 = 8;
+/// A top-level window whose keyboard focus is on something that takes
+/// typed text: user32 asks the focus WM_GETDLGCODE when it takes the
+/// focus (DLGC_WANTCHARS or DLGC_HASSETSEL, not a read-only edit). The
+/// desktop wants an on-screen keyboard while such a window is active
+/// (`desktop::Typing`).
+pub const FLAG_TEXT_FOCUS: u32 = 16;
 
 /// The first HWND handed out and the step between them (Windows' handles
 /// are even; user32's own pseudo handles, such as the desktop's, stay
@@ -948,11 +954,11 @@ impl Windows {
         Ok(hwnd)
     }
 
-    /// Replaces the record of `pid`'s window `info.hwnd`.
-    /// Whether this is the first record with a class (user32 registers
-    /// a window before it knows its class and text; the event stream
-    /// describes the window then).
-    pub fn update(&self, pid: u32, mut info: Info) -> Result<bool, NtStatus> {
+    /// Replaces the record of `pid`'s window `info.hwnd`. Answers whether
+    /// this is the first record with a class (user32 registers a window
+    /// before it knows its class and text; the event stream describes the
+    /// window then) and the flags the record had before.
+    pub fn update(&self, pid: u32, mut info: Info) -> Result<(bool, u32), NtStatus> {
         let mut r = self.0.lock();
         let w = r
             .windows
@@ -961,8 +967,9 @@ impl Windows {
             .ok_or(NtStatus::INVALID_HANDLE)?;
         info.pid = pid;
         let described = w.class_len == 0 && info.class_len > 0;
+        let before = w.flags;
         *w = info;
-        Ok(described)
+        Ok((described, before))
     }
 
     /// `pid`'s window `hwnd` is gone.
