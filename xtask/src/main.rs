@@ -15399,6 +15399,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        name: "crash_lookup",
+        cmdline: "qemu_exit run=crash.exe args=lookup",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "crash: reading a table at the -1 a lookup answered",
+            "crash report: crash.exe (pid 4) ended by an unhandled exception 0xc0000005 \
+             (access violation) in thread",
+            // The arithmetic the report does for itself: the address as
+            // a base that is mapped plus a register times an entry size,
+            // which is what names the table a wrong index reached past
+            // (ROADMAP OF).
+            "read as an index:",
+            "* 4 (0xffffffff)",
+        ],
+    },
+    Scenario {
         // Memory the program had and released, then wrote to: the shape
         // of Word's own stop (ROADMAP OF). The region line says only that
         // nothing is mapped there, which an address that was never memory

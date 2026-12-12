@@ -1851,6 +1851,37 @@ Scenarios `crash` (nothing mapped, and nothing below it) and
 `crash_region` (committed for reading only, inside a larger
 reservation).
 
+An address far from anything is where the register dump used to be the
+only thing left, and the report now reads the arithmetic for itself
+(`Readings`). A wild read is most often a table at an index that came
+back wrong -- a failed lookup's -1, a count read as unsigned, an index
+past the end -- and such an address is a mapped base plus a register
+times the size of an entry. So every general register is tried against
+every scale x86-64 can encode (1, 2, 4 and 8), and each base that turns
+out to be committed is printed with the register that held the index:
+
+```
+crash report:   nothing is mapped at 0x40000fffc: free for 0x... bytes from this page onwards, ...
+crash report:   0x40000fffc read as an index: 0x10000 + rax * 4 (0xffffffff) -- the base is mapped and the address is not
+```
+
+That names the table the read reached past, which the address alone
+never does, and it is the one thing a fault of this shape has to say:
+what is left to find is then the answer that produced the index, not the
+instruction that used it. Several readings of one address are usual and
+the line calls none of them the answer -- an index of 0xffffffff by 4
+and one of 0x7fffffff by 8 reach addresses four bytes apart -- so up to
+four are printed, registers in their own order and scales smallest
+first, which makes the line the same run to run. A register has to reach
+at least 0x10000 to count: below that its value is a field's offset or a
+short run, and reading every one of those as an index would bury the one
+that means something. Scenario `crash_lookup`, whose program makes the
+read in assembly on purpose, so the base and the index are in registers
+of their own as they are in a compiled scaled-index read; left to the
+compiler the whole address folds into one register and the fault has
+nothing to say. Word's own death is this shape (ROADMAP OF), and was
+read this way by hand before the report could do it.
+
 A gap has a history too, and the map keeps the part of it that answers
 the question (`vad::Gone`, ARCHITECTURE "Virtual memory of processes"):
 the last 32 ranges the process unmapped. A fault at an address nothing
