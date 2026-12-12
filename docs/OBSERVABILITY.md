@@ -2613,6 +2613,21 @@ method that answers records a second line a call:
   address -- the wrapper is the only place that knows which slot was
   entered, and the name it reports is the one the ledger's rows spell,
   so a `trace_from=` value is read straight off a ledger row.
+- **The window is a process's FIRST `n` such calls, which is no window
+  at all on a service it calls in a loop.** `stack_at=` counts from the
+  process's first call, so a moment late in a long start-up is out of
+  reach at any cap the option allows: armed on
+  `NtProtectVirtualMemory` with `stack_from=mso30win32client.dll` to
+  catch a call 67 s into a Word start-up, the 512 captures were spent
+  and the moment never reached (ROADMAP OF). `stack_from=` chooses
+  which calls count, so it buys reach where one module makes few of
+  them, and nothing where the asker is the module in the loop. For a
+  late window the forms that place one are `trace_from=` and
+  `events_from=call:<service>`, which open at a call rather than at a
+  count -- and not `events_from=<seconds>`, which is a guess about the
+  machine's speed: the same scenario reached this fault 35 s into one
+  run and 59 s into the next, so a window placed by the clock missed
+  the process entirely.
 - **A trigger, rather than recording everything.** The one-shot record a
   slot leaves is free. A record of every call is a system call a call,
   which a drawing loop cannot pay. Arming on a method the program
