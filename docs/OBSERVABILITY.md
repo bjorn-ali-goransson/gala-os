@@ -2859,10 +2859,14 @@ image), protection 0x2, in an allocation of ...`. The protection step has
 just made that page writable, so a write that faults anyway is not about
 protection, and the state and the kind of memory are what tell an image
 page the trimmer dropped from a region that went away under the trace.
-It matters beyond the one slot: a trace of Word's startup loses every
-answer from that point on, which reads as a program that stopped calling
-anything (host tests `a_write_that_faulted_says_what_the_page_is`,
-`a_step_that_touched_no_page_adds_no_clause`).
+It matters beyond the one slot: every call through that slot faults from
+then on, and a trace that says only `0xc0000005` leaves nothing to tell
+a dropped page from a region that went away (host tests
+`a_write_that_faulted_says_what_the_page_is`,
+`a_step_that_touched_no_page_adds_no_clause`). A trace whose *answers*
+stop partway is usually the other thing: the budget spent, which the
+stats at the end of the run say and a window (`events_from=`) is the cure
+for.
 
 What those budgets bound is the records and not the faults, which is
 what makes `imports=` with `events_from=<seconds>` a trace of **a
@@ -2876,6 +2880,18 @@ Scenario `import_window`, with an ARM64 twin: two batches of a thousand
 calls through one armed import with the stream starting between them,
 and the second batch recorded whole on a budget the first would
 otherwise have spent.
+
+**A window is a clock, and a program's own timing is not one.** Word
+faults 35.7 s into its life in one run and 41.7 s in the next, six
+seconds apart on the same build, so a window set by the clock to catch
+that fault catches it in one run and opens after the process is dead in
+another -- which looks exactly like a mask that was wrong (no records at
+all) and is not. Where the calls of a whole run fit the budget, ask for
+the budget and no window: `imports_repeat=` and `imports_answers=` go to
+1048576, and Word's startup makes some tens of thousands of calls
+through one image's slots. Keep the window for the runs that are too
+long for that, and read the uptime the stream reports starting at
+against the process's own start, not against its lifetime.
 
 A window a run never reaches is the other end of that, and the stats
 say so rather than blaming the mask they were given: scenario
