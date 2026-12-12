@@ -2613,6 +2613,22 @@ method that answers records a second line a call:
   address -- the wrapper is the only place that knows which slot was
   entered, and the name it reports is the one the ledger's rows spell,
   so a `trace_from=` value is read straight off a ledger row.
+- **A refused read names the document, not only the rule.** The row a
+  refusal leaves -- `xmllite.dll!IXmlReader::Read <why> in <n> bytes at
+  "<markup>"` -- gives the length of the input as the program handed it
+  over before anything it says about the markup, because that is what
+  survives the cut to the ledger's 96 characters and what identifies the
+  document: two package parts of the same shape open with the same
+  declaration, and the length is directly comparable with the count a
+  writer records in `IXmlWriter hands its bytes over`, so a round trip
+  that gained or lost bytes shows up as two numbers that disagree (Word
+  reads back a document of its own making three times in its startup,
+  482 bytes where the writer handed 480 over). The markup the row quotes
+  goes into a log that writes no control characters, so a NUL or a
+  byte-order mark among them reads as `?`: a row ending `at '?'` names a
+  document that ends in a character the log cannot write, not one that
+  ends in a question mark, and only the byte count tells two such
+  documents apart.
 - **The window is a process's FIRST `n` such calls, which is no window
   at all on a service it calls in a loop.** `stack_at=` counts from the
   process's first call, so a moment late in a long start-up is out of

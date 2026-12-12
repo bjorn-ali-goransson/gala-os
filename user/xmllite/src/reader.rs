@@ -301,20 +301,51 @@ fn offset_of(text: &str, line: u32, column: u32) -> usize {
     at
 }
 
-/// A refused read's message with what the document says where it was
-/// refused: up to [`REFUSED_SHOWN`] characters from there, line ends
-/// written out, so the row names the markup and not only the rule.
-/// A program that writes a document with this library and reads it
-/// straight back -- which Word does, three times, in its startup -- is
-/// refused by text of its own making, and nothing else in a run holds
-/// that text.
-fn refusal(text: &str, msg: &str, line: u32, column: u32) -> String {
+/// A decimal number on the end of a row's name. This DLL builds its
+/// names by hand and has no formatting machinery of its own.
+fn push_decimal(s: &mut String, mut n: usize) {
+    let mut digits = [b'0'; 20];
+    let mut first = digits.len();
+    loop {
+        first -= 1;
+        digits[first] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 || first == 0 {
+            break;
+        }
+    }
+    for d in &digits[first..] {
+        s.push(char::from(*d));
+    }
+}
+
+/// A refused read's message with how long the document was and what it
+/// says where the read was refused.
+///
+/// The length comes first because a row is cut to fit [`ROOM`] and what
+/// survives the cut should be what names the document: two package
+/// parts of the same shape open with the same declaration, so the
+/// opening does not tell them apart, and the length does. It is also
+/// directly comparable with the count a writer records handing its
+/// bytes over, which is what turns a round trip that gained two bytes
+/// from a document nothing can identify into a pair of numbers that
+/// disagree (ROADMAP OF).
+///
+/// Then up to [`REFUSED_SHOWN`] characters from the place of the
+/// refusal, line ends written out, so the row names the markup and not
+/// only the rule. A program that writes a document with this library
+/// and reads it straight back -- which Word does, three times, in its
+/// startup -- is refused by text of its own making, and nothing else in
+/// a run holds that text.
+fn refusal(text: &str, bytes: usize, msg: &str, line: u32, column: u32) -> String {
     let mut s = String::new();
-    if s.try_reserve(msg.len() + REFUSED_SHOWN * 2 + 8).is_err() {
+    if s.try_reserve(msg.len() + REFUSED_SHOWN * 2 + 32).is_err() {
         return String::new();
     }
     s.push_str(msg);
-    s.push_str(" at \"");
+    s.push_str(" in ");
+    push_decimal(&mut s, bytes);
+    s.push_str(" bytes at \"");
     for c in text[offset_of(text, line, column)..].chars().take(REFUSED_SHOWN) {
         match c {
             '\n' => s.push_str("\\n"),
@@ -436,6 +467,14 @@ struct Reader {
     /// A document that did not decode, which the first read answers
     /// (SetInput took the input and said S_OK).
     pending: Option<gala_xml::Error>,
+    /// How many bytes the input stream held, as the program handed them
+    /// over and before they were decoded. A refusal names it, because
+    /// it is the one measure of the document that can be compared with
+    /// what wrote it: the count a writer records handing over
+    /// (`IXmlWriter hands its bytes over`) is in the same bytes, so a
+    /// round trip that loses or gains any shows up as the two numbers
+    /// differing and needs nothing else kept (ROADMAP OF).
+    input_bytes: usize,
 }
 
 impl Reader {
@@ -464,6 +503,7 @@ impl Reader {
             resolver: core::ptr::null_mut(),
             has_input: false,
             pending: None,
+            input_bytes: 0,
         }
     }
 
@@ -481,7 +521,7 @@ impl Reader {
             return S_FALSE;
         };
         let hr = error_code(e.reason);
-        let says = refusal(&self.text, &e.msg, e.line, e.column);
+        let says = refusal(&self.text, self.input_bytes, &e.msg, e.line, e.column);
         record_head("IXmlReader::Read", &says, LEDGER_OTHER, u64::from(e.line));
         self.node = Node { line: e.line, pos: e.column, ..Node::default() };
         self.attr = None;
@@ -505,6 +545,7 @@ impl Reader {
         self.drop_end = false;
         self.has_input = false;
         self.pending = None;
+        self.input_bytes = 0;
     }
 
     /// The next node of the document, or the error the scan refuses it
@@ -522,7 +563,7 @@ impl Reader {
                     // What the document was refused for: a program that
                     // stops on a document gala's reader will not read
                     // leaves this line behind.
-                    let says = refusal(&self.text, &e.msg, e.line, e.column);
+                    let says = refusal(&self.text, self.input_bytes, &e.msg, e.line, e.column);
                     record_head("IXmlReader::Read", &says, LEDGER_OTHER, u64::from(e.line));
                     // Where the document was refused, as `gala_xml`
                     // counts it, so a caller that asks after a failed
@@ -972,6 +1013,7 @@ extern "system" fn set_input(this: Obj, input: Obj) -> HResult {
     // read a document and then called it corrupt could not be told from
     // one that never got the bytes.
     record_kind(b"IXmlReader::SetInput", LEDGER_REACHED, bytes.len() as u64);
+    r.input_bytes = bytes.len();
     match gala_xml::decode(&bytes) {
         Ok(text) => r.text = text,
         // Bytes that are not the encoding they are taken for: the input
