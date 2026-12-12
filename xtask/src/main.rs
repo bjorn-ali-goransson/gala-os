@@ -632,6 +632,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("symlink_test", "ntdll.dll", "Windows/System32"),
     ("iocp_test", "ntdll.dll", "Windows/System32"),
     ("context_test", "ntdll.dll", "Windows/System32"),
+    ("watch_test", "ntdll.dll", "Windows/System32"),
     ("timer_test", "ntdll.dll", "Windows/System32"),
     ("loader_test", "ntdll.dll", "Windows/System32"),
     ("loader_test", "testdll.dll", "gala"),
@@ -3868,6 +3869,7 @@ const USER_PROGRAMS: &[&str] = &[
     "symlink_test",
     "iocp_test",
     "context_test",
+    "watch_test",
     "timer_test",
     "clock_test",
     "handover_test",
@@ -14292,6 +14294,12 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=context_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["context_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        name: "watch_test",
+        cmdline: "qemu_exit run=watch_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["watch_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         name: "iocp_test",
