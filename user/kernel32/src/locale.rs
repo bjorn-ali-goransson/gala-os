@@ -250,6 +250,7 @@ pub extern "system" fn GetLocaleInfoEx(
     size: i32,
 ) -> i32 {
     if !name.is_null() && !is_en_us(wide_slice(name)) && !wide_slice(name).is_empty() {
+        locale_not_served(b"kernel32.dll!GetLocaleInfoEx(locale)", name);
         return fail_with(ERROR_INVALID_PARAMETER, 0);
     }
     GetLocaleInfoW(LANG_EN_US, kind, buf, size)
@@ -261,6 +262,23 @@ pub(crate) fn is_en_us(name: &[u16]) -> bool {
             .iter()
             .zip(b"en-us")
             .all(|(&c, &b)| u8::try_from(c).map(|c| c.to_ascii_lowercase()) == Ok(b))
+}
+
+/// A locale gala does not serve, recorded instead of refused in
+/// silence. gala serves en-US, and the null, empty and invariant names
+/// with it; every other name is ERROR_INVALID_PARAMETER, and the value
+/// that comes back with it -- 0, or -1 from a search -- is the value a
+/// question that was asked and answered comes back with too. A caller
+/// that reads that -1 as an index leaves nothing behind without this
+/// row. The detail is the first four characters of the name asked for,
+/// which is what says which locale was wanted; the row's text says
+/// which call wanted it.
+fn locale_not_served(function: &[u8], name: *const u16) {
+    let mut detail = 0u64;
+    for (i, &c) in wide_slice(name).iter().take(4).enumerate() {
+        detail |= u64::from(c) << (i * 16);
+    }
+    unsupported(function, detail);
 }
 
 #[unsafe(no_mangle)]
@@ -1712,6 +1730,7 @@ pub extern "system" fn FindNLSStringEx(
     const FROM_END: u32 = 0x80_0000;
     const IGNORE_CASE: u32 = 0x1 | 0x10;
     if !locale.is_null() && !is_en_us(wide_slice(locale)) && !wide_slice(locale).is_empty() {
+        locale_not_served(b"kernel32.dll!FindNLSStringEx(locale)", locale);
         return fail_with(ERROR_INVALID_PARAMETER, -1);
     }
     let mode = flags & (STARTS | ENDS | FROM_START | FROM_END);
@@ -1747,7 +1766,15 @@ pub extern "system" fn FindNLSStringEx(
             }
             i as i32
         }
-        None => -1,
+        None => {
+            // The -1 of a string that is not in the source. It is the
+            // answer a caller asked for and not a gap, but it is also
+            // the only -1 a program can turn into an index, so the row
+            // is what a run keeps of it. The detail is the flags, which
+            // say which of the four searches was asked for.
+            answered(b"kernel32.dll!FindNLSStringEx(not found)", u64::from(flags));
+            -1
+        }
     }
 }
 

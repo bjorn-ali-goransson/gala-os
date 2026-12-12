@@ -6275,7 +6275,12 @@ ntdll imports.
     from Unicode properties (`locale.rs` `ctype1`), which matches Windows
     for all 128 ASCII characters, measured.
 - **Locale** (`locale.rs`, `calendar.rs`): one locale, en-US (0x409), also
-  for the defaults and LOCALE_INVARIANT; IsValidLocaleName accepts any
+  for the defaults and LOCALE_INVARIANT; a call naming another locale
+  is ERROR_INVALID_PARAMETER and leaves a `<call>(locale)` row, because
+  the value it comes back with -- 0, or -1 from a search -- is the value
+  a question that was asked and answered comes back with too, and the
+  first four characters of the name asked for are its detail.
+  IsValidLocaleName accepts any
   well-formed `language[-Script][-REGION]` tag, as Windows 10 and later
   do (an unknown language names a custom locale: "xx-QQ" is valid on
   24H2), while LocaleNameToLCID knows en-US alone; linguistic order compares
@@ -6288,7 +6293,8 @@ ntdll imports.
   date format lists (EnumTimeFormatsEx, EnumDateFormatsExEx),
   FindNLSStringEx (prefix, suffix, first and last occurrence, compared
   code unit by code unit with simple case folding; linguistic
-  equivalences are recorded). Linguistic comparison puts punctuation,
+  equivalences are recorded, and so is a search that finds nothing,
+  whose -1 is the one answer here a caller can read as an index). Linguistic comparison puts punctuation,
   symbols and spaces before digits and digits before letters, and gives
   NULs no weight (CompareStringA compares the UTF-8 strings as UTF-16;
   SORT_DIGITSASNUMBERS is the W form's only, ERROR_INVALID_FLAGS in the

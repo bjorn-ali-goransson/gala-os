@@ -641,7 +641,11 @@ took.
   nothing of what came back. A triage's lines rank by hits, and a path
   outweighs a want by its nature: a run of Word left 364 text layouts
   answered S_OK, which headed `missing (ledger)` while the gaps that
-  stopped it sat below the cut),
+  stopped it sat below the cut. Where the call answers no HRESULT, the
+  detail says which question was asked instead: FindNLSStringEx records
+  a search that found nothing with the flags naming which of its four
+  searches ran, because its -1 is also what a locale gala does not serve
+  comes back with, and a caller cannot tell those apart),
   `looked up` (not a gap either: one export a program asked
   GetProcAddress for, found or not, named `<dll>!<export>(looked up by
   <module>)`, with `: not found` and the loader's status as the detail

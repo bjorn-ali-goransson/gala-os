@@ -10459,7 +10459,15 @@ const BASE_SCENARIOS: &[Scenario] = &[
         name: "kernel32_locale_test",
         cmdline: "qemu_exit run=kernel32_locale_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["kernel32_locale_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "kernel32_locale_test: ok",
+            // A locale gala does not serve is recorded, not refused in
+            // silence: its -1 is the -1 of a string that is not there.
+            r#"ledger: {"service":"kernel32.dll!FindNLSStringEx(locale)","what":"unsupported""#,
+            r#"ledger: {"service":"kernel32.dll!GetLocaleInfoEx(locale)","what":"unsupported""#,
+            r#"ledger: {"service":"kernel32.dll!FindNLSStringEx(not found)","what":"answered""#,
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // P1 (JDK): SRW locks, condition variables, InitOnce, FLS, SLists,
