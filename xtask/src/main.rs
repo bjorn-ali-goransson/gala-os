@@ -11557,6 +11557,16 @@ const BASE_SCENARIOS: &[Scenario] = &[
             r#"ledger: {"service":"xmllite.dll!IXmlReader::SetProperty(MultiLanguage)","what":"unsupported""#,
             r#"ledger: {"service":"xmllite.dll!IXmlReader::SetProperty(DtdProcessing Parse)","what":"unsupported""#,
             r#"ledger: {"service":"xmllite.dll!IXmlReader::Read(MaxElementDepth)","what":"other""#,
+            // A refused read names how long the document was, which is
+            // the only thing that tells these two apart: both end in
+            // NULs a buffer read to its capacity left behind, and the
+            // log cannot write a NUL, so the markup the row quotes is
+            // question marks either way. Word hands the reader a
+            // document of its own making three times in its startup --
+            // 482 bytes where the writer handed 480 over -- and the two
+            // counts are what say so (ROADMAP OF).
+            r#"ledger: {"service":"xmllite.dll!IXmlReader::Read content after the root element in 5 bytes at '?'","what":"other""#,
+            r#"ledger: {"service":"xmllite.dll!IXmlReader::Read content after the root element in 12 bytes at '????????'","what":"other""#,
             // The writer on the stream: a document handed over, an
             // interface it does not answer for, and an output that is
             // no stream at all.
