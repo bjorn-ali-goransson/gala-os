@@ -2851,6 +2851,19 @@ slots in one image and leaves every other image's alone, which is what
 makes a trace of what one DLL calls rather than of what the program does
 (`iat_from_in`, below).
 
+**A slot that could not be put back ends the answers.** Arming a slot is
+undone by writing the export's address back, and where that write fails
+the warning says which step failed and what the address space says about
+the page: `the write faulted at 0x... and its page is committed there (an
+image), protection 0x2, in an allocation of ...`. The protection step has
+just made that page writable, so a write that faults anyway is not about
+protection, and the state and the kind of memory are what tell an image
+page the trimmer dropped from a region that went away under the trace.
+It matters beyond the one slot: a trace of Word's startup loses every
+answer from that point on, which reads as a program that stopped calling
+anything (host tests `a_write_that_faulted_says_what_the_page_is`,
+`a_step_that_touched_no_page_adds_no_clause`).
+
 What those budgets bound is the records and not the faults, which is
 what makes `imports=` with `events_from=<seconds>` a trace of **a
 window and not of a run**: a call whose record is not written takes none
