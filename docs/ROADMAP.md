@@ -877,7 +877,10 @@ them (`cd`, `dir`, `set`, `type`, `ver`, `echo`, `&&`/`||`, programs
 with their exit code in `%ERRORLEVEL%`, `exit`); scenarios `cmd_prompt`
 (QEMU) and `wasm_cmd` (the browser build) click the tile, type at the
 prompt and check what cmd printed, and `cmd_test` checks the prompt
-against Windows' cmd through a file as standard input.
+against Windows' cmd through a file as standard input. Not yet: the
+console window stays open after its last program (cmd's `exit`) ends,
+where Windows closes it with its last client; its close button closes
+it.
 TimKosse.FileZilla.Client is not in winget-pkgs today: its tile's bar
 turns red and `gala install`'s "no package" is in the log (the portable
 C:\filezilla placement of the FileZilla scenarios still counts as
@@ -6879,9 +6882,18 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
    no COOP/COEP), shows the download's progress, then gala's desktop at
    the window's size (`presenter_size=`), a bar above the top edge with
    a Windows key button and the kernel's log behind a toggle, and says
-   which piece a browser lacks when it cannot run. The desktop keeps its
-   size when the window changes afterwards (a live resize of the
-   console desktop is not there yet). website.yml fails a build that lost it and
+   which piece a browser lacks when it cannot run. On a touch screen
+   the device's keyboard comes up while something on the desktop takes
+   typed text (the start menu's search, an edit control, a console
+   window: the web block's text-input word, ARCHITECTURE "Where typed
+   text goes") and types into it (GALA_WEB "The device's keyboard";
+   `wasm-serve --check` drives it on an emulated touch screen). Not
+   there yet: on Safari a window that takes text after a tap brings the
+   keyboard only at the next tap on it (Safari shows one only inside a
+   gesture); characters no key of a US keyboard makes are dropped. The
+   desktop keeps its size when the window changes afterwards (a live
+   resize of the console desktop is not there yet; neither is the
+   desktop's room above the device's keyboard). website.yml fails a build that lost it and
    runs `npm run check-try` (the built site served without COOP/COEP,
    in Chromium: isolated after Start, live, File Explorer from its
    tile, the analytics tag loaded, the home page outside the worker).

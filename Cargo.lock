@@ -2974,6 +2974,13 @@ name = "testntdll"
 version = "0.1.0"
 
 [[package]]
+name = "text_focus_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"

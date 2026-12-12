@@ -1056,8 +1056,6 @@ export const ar: Record<string, string> = {
     "التنزيل: {got} من {total}",
   "Starting the kernel…":
     "تشغيل النواة…",
-  "Live: the desktop was up {ms} after the download.":
-    "تعمل: ظهر سطح المكتب بعد {ms} من انتهاء التنزيل.",
   "gala stopped: {why}":
     "توقفت gala: {why}",
   "This browser cannot run gala here:":

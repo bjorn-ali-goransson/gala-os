@@ -101,6 +101,11 @@ impl Display for Web {
     fn frame_gone(pixels: usize) {
         block::frame_gone(pixels);
     }
+    fn text_input(session: u32, wanted: bool) {
+        if session == crate::nt::session::active_console() {
+            block::text_input(wanted);
+        }
+    }
 }
 
 /// Random numbers: the page's (crypto.getRandomValues).

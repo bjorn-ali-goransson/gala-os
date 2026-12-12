@@ -12202,6 +12202,40 @@ the program always sees WM_SIZE/WM_MOVE.
   Ctrl+\ FS, Ctrl+] GS, Ctrl+Shift+2 NUL, Ctrl+Shift+6 RS, Ctrl+Shift+-
   US, and the others none: Ctrl+Shift+2 types no `@`).
 
+#### Where typed text goes
+
+What a touch screen's keyboard follows (the browser's page shows the
+device's keyboard while something takes text: GALA_WEB "The device's
+keyboard"). `Desktop::typing` answers: the start menu's search while the
+menu is open (`Typing::Search`), else the active window when its focus
+takes typed text (`Typing::Window`), else nothing.
+
+- **Whether a window's focus takes text is user32's answer**, since
+  focus among child windows is user32's: when SetFocus moves the focus
+  (every move goes through it, activation included), user32 asks the new
+  focus WM_GETDLGCODE, as the dialog manager does, and counts
+  DLGC_WANTCHARS or DLGC_HASSETSEL as taking text, except an Edit
+  control with ES_READONLY (which answers the same as a writable one,
+  as on Windows). It sets FLAG_TEXT_FOCUS (16) on the record of the new
+  focus's top-level window and clears it on the old one's
+  (`tree::note_text_focus`). Edit and RichEdit controls answer
+  DLGC_WANTCHARS | DLGC_HASSETSEL; conhost's console window answers
+  DLGC_WANTALLKEYS | DLGC_WANTCHARS.
+- GalaWindowUpdate tells the desktop when a top-level record's
+  FLAG_TEXT_FOCUS changed (`Desktop::set_text_focus`, the screen
+  window's `text_focus`).
+- `note_typing` compares `typing()` with what it last told the
+  platform, from `redraw` (every change that shows: the menu, an
+  activation) and from `redraw_damage` (every `with`, where a focus
+  change shows nothing), and on a change logs `desktop: typing goes to
+  the start menu's search`, `... to window N '<title>'` or `... nowhere`
+  (with the session) and calls `platform::text_input`; the web platform
+  sets the web block's text-input word for the console session.
+- Limits: a window drawn by a program that answers WM_GETDLGCODE with
+  neither flag (a game, a custom text control) takes no text as far as
+  the keyboard knows; Windows' touch keyboard also asks UI Automation,
+  which gala's keyboard does not yet.
+
 #### System calls
 
 gala's own service range; only the owner process may change a window.
@@ -21804,7 +21838,9 @@ What user32 provides for this (`user/user32`):
   GALA_WM_PLACE), which user32 turns into its state without asking the
   desktop back.
 - The registry record carries FLAG_ZOOMED (4) and FLAG_ICONIC (8), so
-  IsZoomed and IsIconic answer for another process's window.
+  IsZoomed and IsIconic answer for another process's window, and on a
+  top-level window FLAG_TEXT_FOCUS (16): its focus takes typed text
+  ("Where typed text goes").
 - SetWindowPos of another process's window is sent to it as
   `GALA_SETWINDOWPOS` (0x03f1, in the system range like GALA_MENU;
   user32's SendMessageW answers it itself; its 28-byte request

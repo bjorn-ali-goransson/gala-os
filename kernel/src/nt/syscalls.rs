@@ -2496,7 +2496,22 @@ fn gala_window_register(call: &mut Call<'_>) -> NtStatus {
 /// GalaWindowUpdate(*Info): the caller's window Info.hwnd's new record.
 fn gala_window_update(call: &mut Call<'_>) -> NtStatus {
     let info = tri!(read_window_info(call, arg!(call, 0)));
-    let described = tri!(call.process.desk.windows.update(call.process.id as u32, info));
+    let (described, before) = tri!(call.process.desk.windows.update(call.process.id as u32, info));
+    // A top-level window's focus took or left something that takes text:
+    // the desktop's window learns it (the on-screen keyboard follows).
+    let text = super::window::FLAG_TEXT_FOCUS;
+    if info.parent == 0 && info.desktop != 0 && (before ^ info.flags) & text != 0 {
+        let owner = call.process.id;
+        if let Err(e) = super::desktop::with(&call.process.desk.shell, |d| {
+            Ok((d.set_text_focus(info.desktop, owner, info.flags & text != 0)?, None))
+        }) {
+            crate::warn!(
+                "window: pid {owner}'s window {} (screen window {}): its text focus is not the desktop's ({e:?})",
+                info.hwnd,
+                info.desktop
+            );
+        }
+    }
     if described {
         // Its class and text, once user32 knows them.
         crate::events::emit(

@@ -118,7 +118,9 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
         cmdline: "presenter=test",
         exit_status: XTASK_STOPS,
         expect: &[
+            "desktop: typing goes to the start menu's search",
             "desktop: start menu starts Command Prompt: C:\\Windows\\System32\\cmd.exe",
+            "desktop: typing goes to window ",
             "Microsoft Windows [Version 10.0.26100.1]",
             "gala's own cmd.exe, written from Microsoft's documentation.",
             " Volume Serial Number is ",

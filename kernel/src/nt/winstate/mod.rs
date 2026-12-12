@@ -346,6 +346,11 @@ pub struct Window<X> {
     /// Counts changes to what its frame shows (title, icon, size,
     /// maximized): a compositor draws the frame again when it moved on.
     pub look: u32,
+    /// Its keyboard focus is on something that takes typed text (an
+    /// edit control, a console window): its program's user32 says so
+    /// (FLAG_TEXT_FOCUS on its record, `set_text_focus`). The desktop
+    /// asks for an on-screen keyboard while such a window is active.
+    pub text_focus: bool,
     /// The compositor's data (its caption's pixels).
     pub chrome: X,
 }
@@ -636,6 +641,7 @@ impl<X: Default> State<X> {
             popup,
             frameless,
             look: 0,
+            text_focus: false,
             chrome: X::default(),
         };
         self.windows.try_reserve(1).map_err(|_| NtStatus::NO_MEMORY)?;
@@ -805,6 +811,13 @@ impl<X: Default> State<X> {
     }
 
     /// A window's new title (the caption and the taskbar show it).
+    /// Whether `owner`'s window `id`'s focus takes typed text
+    /// (`Window::text_focus`).
+    pub fn set_text_focus(&mut self, id: u32, owner: u64, on: bool) -> Result<(), NtStatus> {
+        self.find(id, owner)?.text_focus = on;
+        Ok(())
+    }
+
     pub fn set_title(&mut self, id: u32, owner: u64, title: &[u16]) -> Result<Rect, NtStatus> {
         let mut name = Vec::new();
         name.try_extend_from_slice(title).map_err(|_| NtStatus::NO_MEMORY)?;

@@ -4,7 +4,9 @@
 //! from it (where the Test presenter's pixels are and how often they were
 //! flushed) and writes into it: its input (a ring the input thread reads
 //! and brings to the desktop through SESSION_INPUT's path) and requests
-//! for the control thread (a state dump, the end-of-run report).
+//! for the control thread (a state dump, the end-of-run report). It also
+//! says whether something on the desktop takes typed text (the page shows
+//! a touch screen's keyboard then).
 //!
 //! The page's side is wasm/js/gala.mjs; the word offsets below are its
 //! `BLOCK` table and must match.
@@ -17,7 +19,7 @@ use crate::nt::desktop::Injected;
 /// "GALA", the block's first word.
 pub const MAGIC: u32 = 0x414c_4147;
 /// The layout's version (the page checks it).
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Entries of the input ring.
 pub const RING: usize = 256;
 
@@ -70,7 +72,12 @@ pub struct Block {
     pub ring_size: AtomicU32,
     /// Input the desktop refused (no Test frame shows it yet).
     pub refused: AtomicU32,
-    _reserved: [AtomicU32; 2],
+    /// 1 while something on the console session's desktop takes typed
+    /// text (`desktop::Typing`: the start menu's search, the active
+    /// window's edit control or console), else 0; the page shows a touch
+    /// screen's keyboard then (version 2).
+    pub text_input: AtomicU32,
+    _reserved: AtomicU32,
     pub ring: [Entry; RING],
 }
 
@@ -98,7 +105,8 @@ pub static BLOCK: Block = Block {
     read: AtomicU32::new(0),
     ring_size: AtomicU32::new(RING as u32),
     refused: AtomicU32::new(0),
-    _reserved: [const { AtomicU32::new(0) }; 2],
+    text_input: AtomicU32::new(0),
+    _reserved: AtomicU32::new(0),
     ring: [const { entry() }; RING],
 };
 
@@ -119,6 +127,12 @@ pub fn frame_placed(session: u32, pixels: usize, w: u32, h: u32, flushes: &Atomi
     b.frame.store(pixels as u32, Ordering::Release);
     b.generation.fetch_add(1, Ordering::Release);
     crate::info!("web: the page shows session {session}'s frame ({w}x{h} at {pixels:#x})");
+}
+
+/// Whether the console session's desktop takes typed text
+/// (`Display::text_input`).
+pub fn text_input(wanted: bool) {
+    BLOCK.text_input.store(u32::from(wanted), Ordering::Release);
 }
 
 /// The frame at `pixels` is gone (`Display::frame_gone`).

@@ -112,8 +112,9 @@ try {
   );
   const { windowMs } = await checkDesktop(page, fail);
   console.error(`check-try: /try/: ${await measured(page, windowMs)}`);
+  // Live, the page says nothing over the desktop.
   const status = await page.textContent("#status");
-  if (!/Live/.test(status ?? "")) fail(`/try/'s status line says ${JSON.stringify(status)}`);
+  if (status) fail(`/try/'s status line still says ${JSON.stringify(status)} over the live desktop`);
 } catch (e) {
   fail(`/try/: ${e.message}`);
 }

@@ -1010,7 +1010,6 @@ export const browser = {
     isolating: "Installing the page's service worker, then reloading once…",
     downloading: "Downloading: {got} of {total}",
     booting: "Starting the kernel…",
-    live: "Live: the desktop was up {ms} after the download.",
     failed: "gala stopped: {why}",
     cannot: "This browser cannot run gala here:",
     noWorker:

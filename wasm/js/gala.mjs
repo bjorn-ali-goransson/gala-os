@@ -28,10 +28,11 @@ export const BLOCK = {
   read: 11,
   ringSize: 12,
   refused: 13,
+  textInput: 14,
   ring: 16,
 };
 export const BLOCK_MAGIC = 0x414c4147;
-export const BLOCK_VERSION = 1;
+export const BLOCK_VERSION = 2;
 // Input kinds (`block::POINTER` ...) and control requests.
 export const INPUT = { pointer: 1, key: 2, wheel: 3 };
 export const CONTROL = { dump: 1, end: 2 };
@@ -485,6 +486,13 @@ export class Gala {
       if (left <= 0) return false;
       await this.waitWord(BLOCK.read, read, left);
     }
+  }
+
+  // Whether something on the console session's desktop takes typed text
+  // (the start menu's search, an edit control, a console window): the
+  // page shows a touch screen's keyboard while it does.
+  textInput() {
+    return !!this.block && this.word(BLOCK.textInput) === 1;
   }
 
   // The console session's frame: { w, h, flushes, generation, pixels }
