@@ -31,6 +31,12 @@ pub enum TrapKind {
     /// instruction that caused it, MXCSR's flags telling which (SDM Vol. 1
     /// 11.5).
     SimdFloatingPoint,
+    /// A debug trap (#DB): a watchpoint one of the debug registers
+    /// armed, or a single step. It is a trap and not a fault -- the
+    /// access that triggered it has happened and the reported address
+    /// is the instruction after it -- so the thread resumes where it
+    /// says and goes on.
+    SingleStep,
     /// Anything else.
     Other,
 }

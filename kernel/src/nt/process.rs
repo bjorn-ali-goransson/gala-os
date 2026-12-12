@@ -1835,6 +1835,7 @@ fn on_user_exception<T: super::abi::UserTrap>(frame: &mut T, cr2: Option<u64>) {
     let status = match frame.kind() {
         TrapKind::DivideError => NtStatus::INTEGER_DIVIDE_BY_ZERO,
         TrapKind::Breakpoint => NtStatus::BREAKPOINT,
+        TrapKind::SingleStep => NtStatus::SINGLE_STEP,
         TrapKind::InvalidOpcode => NtStatus::ILLEGAL_INSTRUCTION,
         TrapKind::Protection => NtStatus::PRIVILEGED_INSTRUCTION,
         TrapKind::Assertion => NtStatus::ASSERTION_FAILURE,

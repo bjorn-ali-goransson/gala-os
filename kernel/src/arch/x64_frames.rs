@@ -422,6 +422,7 @@ impl TrapFrame {
     pub fn kind(&self) -> TrapKind {
         match self.vector as u8 {
             0 => TrapKind::DivideError,
+            1 => TrapKind::SingleStep,
             VECTOR_BREAKPOINT => TrapKind::Breakpoint,
             6 => TrapKind::InvalidOpcode,
             13 => TrapKind::Protection,
