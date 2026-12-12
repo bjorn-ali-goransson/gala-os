@@ -155,6 +155,13 @@ pub struct Note {
     /// The registers; their instruction pointer is the exception's
     /// address.
     pub regs: UserRegs,
+    /// The general registers as numbers, in x86-64's `Gpr` order
+    /// (an x64 process's carried registers on the aarch64 kernel, whose
+    /// own are not dumped: the rest are zero there). Kept here rather
+    /// than read back out of `regs`, which is the platform's own type,
+    /// so that the report's arithmetic over them (`Readings`) is the
+    /// same code on every architecture.
+    pub gprs: [u64; 16],
     /// The values at the stack pointer and above (None: unreadable); for
     /// 32-bit code the 4-byte values.
     pub stack: [Option<u64>; STACK_WORDS],
@@ -311,6 +318,11 @@ impl Note {
                 core::array::from_fn(|i| w[i])
             }
         };
+        // In `Gpr` order and zero-padded: aarch64 carries eight.
+        let mut all_gprs = [0u64; 16];
+        for (i, &v) in gprs.iter().enumerate() {
+            all_gprs[i] = v;
+        }
         let mut mem = [[0u64; REG_WORDS]; REG_DUMPED.len()];
         let mut mem_len = [0usize; REG_DUMPED.len()];
         for (k, &r) in REG_DUMPED.iter().enumerate() {
@@ -334,6 +346,7 @@ impl Note {
         let mut gaps = [crate::flight::Gap::default(); crate::flight::CALLS];
         let gaps_len = crate::flight::thread_gaps(tid, &mut gaps, at);
         Note {
+            gprs: all_gprs,
             status,
             access,
             tid,
@@ -1438,14 +1451,38 @@ pub fn report(process: &Process, note: &Note, status: NtStatus) {
             // What was mapped there and went away, asked only when
             // nothing is mapped there now (vad::Gone).
             let gone = (info.state != vad::MEM_COMMIT).then(|| vad.gone_at(addr));
-            Ok((info, below, gone))
+            // The address as an index off a base that is mapped,
+            // which only an address nothing is mapped at asks for.
+            let mut found = [("", 0, 0, 0); INDEX_READINGS];
+            let mut len = 0;
+            if info.state == vad::MEM_FREE {
+                for (i, &name) in GPR_NAMES.iter().enumerate() {
+                    let value =
+                        if note.wow64 { u64::from(note.gprs[i] as u32) } else { note.gprs[i] };
+                    for scale in INDEX_SCALES {
+                        let Some(reach) = value.checked_mul(scale) else { continue };
+                        if reach < INDEX_REACH || len == INDEX_READINGS {
+                            continue;
+                        }
+                        let base = addr.wrapping_sub(reach);
+                        if vad.query(base).is_ok_and(|b| b.state == vad::MEM_COMMIT) {
+                            found[len] = (name, value, scale, base);
+                            len += 1;
+                        }
+                    }
+                }
+            }
+            Ok((info, below, gone, Readings { addr, found, len }))
         });
         match read {
-            Some(Ok((info, below, gone))) => {
+            Some(Ok((info, below, gone, readings))) => {
                 info!(
                     "crash report:   {}",
                     Region { addr, info, image: module_at(process, addr), below }
                 );
+                if readings.len > 0 {
+                    info!("crash report:   {readings}");
+                }
                 match gone {
                     Some((Some(g), _)) => {
                         let at = match g.by {
@@ -1852,6 +1889,60 @@ impl fmt::Display for Unmapped {
             vad::By::User { at, pid } if pid == self.pid => write!(f, ", by {}", At(at, self.at)),
             vad::By::User { at, pid } => write!(f, ", by {at:#x} in pid {pid}"),
         }
+    }
+}
+
+/// How far a register has to reach for a faulting address to be read as
+/// an index off it: a register whose value times the entry size comes to
+/// less than this is a field's offset or a short run, and reading every
+/// one of those as an index would bury the one that means something.
+const INDEX_REACH: u64 = 0x1_0000;
+/// The entry sizes a scaled-index read can have (x86-64's scales).
+const INDEX_SCALES: [u64; 4] = [1, 2, 4, 8];
+/// The most readings of one address to print. Past a few the arithmetic
+/// says nothing, because almost any address is some base plus some
+/// register times something.
+const INDEX_READINGS: usize = 4;
+
+/// x86-64's general registers in `Gpr` order, for the readings below
+/// (the register dump names the seven whose memory it shows).
+const GPR_NAMES: [&str; 16] = [
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
+    "r14", "r15",
+];
+
+/// A faulting address nothing is mapped at, read as `base + register *
+/// entry size` where something *is* mapped at the base: the shape of an
+/// index that came back wrong -- a failed lookup's -1, a count read as
+/// unsigned, an index past the end of a table. It is what names the
+/// table such a read reached past, and the address alone never does,
+/// because the address is far from everything by construction.
+///
+/// Several readings of one address are usual (an index of 0xffffffff by
+/// 4 and one of 0x7fffffff by 8 reach addresses four bytes apart), so
+/// all of them are printed and none is called the answer. The report
+/// does this arithmetic because the alternative is doing it by hand off
+/// the register dump, which is how Word's own fault was read (ROADMAP
+/// OF) and is neither quick nor reproducible.
+struct Readings {
+    addr: u64,
+    /// Register name, its value (the index), the entry size, the base.
+    found: [(&'static str, u64, u64, u64); INDEX_READINGS],
+    len: usize,
+}
+
+impl fmt::Display for Readings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#x} read as an index:", self.addr)?;
+        for (i, &(name, value, scale, base)) in self.found[..self.len].iter().enumerate() {
+            let sep = if i == 0 { " " } else { ", " };
+            write!(f, "{sep}{base:#x} + {name} * {scale} ({value:#x})")?;
+        }
+        f.write_str(if self.len == 1 {
+            " -- the base is mapped and the address is not"
+        } else {
+            " -- every base is mapped and the address is not"
+        })
     }
 }
 
@@ -2288,6 +2379,48 @@ mod tests {
             alloc::format!("{}", Unmapped { gone: unloaded, at: None, pid: 12, now_ms: 5 }),
             "0x180000000..0x180120000 was unmapped (a view of an image: a module that left) \
              5 ms before this report, by the kernel itself"
+        );
+    }
+
+    /// A faulting address read as an index off a base that is mapped
+    /// (`Readings`): the register that held the index, its value and the
+    /// size of an entry, which together name the table the read reached
+    /// past. The shape is Word's own fault (ROADMAP OF): an index of
+    /// 0xffffffff into four-byte entries, which is a lookup's -1.
+    #[test]
+    fn a_faulting_address_can_be_read_as_an_index() {
+        let one = Readings {
+            addr: 0x4_0e2e_8298,
+            found: [
+                ("r12", 0xffff_ffff, 4, 0xe2e_829c),
+                ("", 0, 0, 0),
+                ("", 0, 0, 0),
+                ("", 0, 0, 0),
+            ],
+            len: 1,
+        };
+        assert_eq!(
+            alloc::format!("{one}"),
+            "0x40e2e8298 read as an index: 0xe2e829c + r12 * 4 (0xffffffff) -- the base is \
+             mapped and the address is not"
+        );
+        // Two readings of one address are usual and neither is the
+        // answer: an index of 0xffffffff by 4 and one of 0x7fffffff by 8
+        // reach addresses four bytes apart.
+        let two = Readings {
+            addr: 0x4_0e2e_8298,
+            found: [
+                ("rdx", 0x7fff_ffff, 8, 0xe2e_82a0),
+                ("r12", 0xffff_ffff, 4, 0xe2e_829c),
+                ("", 0, 0, 0),
+                ("", 0, 0, 0),
+            ],
+            len: 2,
+        };
+        assert_eq!(
+            alloc::format!("{two}"),
+            "0x40e2e8298 read as an index: 0xe2e82a0 + rdx * 8 (0x7fffffff), 0xe2e829c + r12 * \
+             4 (0xffffffff) -- every base is mapped and the address is not"
         );
     }
 

@@ -1018,6 +1018,61 @@ fn freed() -> u32 {
     1
 }
 
+/// `lookup`: reads a table at the index a failed lookup answered -1
+/// with, which is the shape of the fault that ends Word (ROADMAP OF): an
+/// address far from anything mapped, whose only account is the
+/// arithmetic -- a mapped base, plus a register, times the size of an
+/// entry. The read is written in assembly on purpose, so that the base
+/// and the index are each in a register of their own at the fault, as
+/// they are in a compiled scaled-index read; left to the compiler, the
+/// whole address would be folded into one register and the fault would
+/// have nothing to say.
+#[cfg(target_arch = "x86_64")]
+fn lookup() -> u32 {
+    let (status, base, _) =
+        ntrt::allocate(0, 0x10000, ntrt::MEM_RESERVE | ntrt::MEM_COMMIT, ntrt::PAGE_READWRITE);
+    if status != 0 || base == 0 {
+        ntrt::print("crash: no memory for the table\r\n");
+        return 2;
+    }
+    ntrt::print("crash: reading a table at the -1 a lookup answered\r\n");
+    // Zero-extended to 64 bits, as 32-bit arithmetic leaves a -1.
+    let index = u64::from(core::hint::black_box(u32::MAX));
+    // SAFETY: nothing is mapped at base + index * 4, which is the point:
+    // the read faults and nothing handles the exception.
+    unsafe {
+        core::arch::asm!(
+            "mov {out:e}, [{base} + {index} * 4]",
+            base = in(reg) base,
+            index = in(reg) index,
+            out = out(reg) _,
+            options(nostack)
+        )
+    };
+    ntrt::print("crash: still alive?!\r\n");
+    1
+}
+
+/// `lookup` on aarch64, where the report dumps no registers: the read is
+/// the same arithmetic without the scaled-index addressing x64 has.
+#[cfg(target_arch = "aarch64")]
+fn lookup() -> u32 {
+    let (status, base, _) =
+        ntrt::allocate(0, 0x10000, ntrt::MEM_RESERVE | ntrt::MEM_COMMIT, ntrt::PAGE_READWRITE);
+    if status != 0 || base == 0 {
+        ntrt::print("crash: no memory for the table\r\n");
+        return 2;
+    }
+    ntrt::print("crash: reading a table at the -1 a lookup answered\r\n");
+    // The index as 32-bit arithmetic leaves a -1, in the width an
+    // address is computed in.
+    let index = core::hint::black_box(u32::MAX) as usize;
+    // SAFETY: as x64's.
+    unsafe { core::ptr::read_volatile((base + index * 4) as *const u32) };
+    ntrt::print("crash: still alive?!\r\n");
+    1
+}
+
 fn main() -> u32 {
     if arg_is(*b"panic") {
         return index_past_end();
@@ -1048,6 +1103,9 @@ fn main() -> u32 {
     }
     if arg_is(*b"freed") {
         return freed();
+    }
+    if arg_is(*b"lookup") {
+        return lookup();
     }
     if arg_is(*b"raise") {
         return raise();
