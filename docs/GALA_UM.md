@@ -223,6 +223,7 @@ Excluded:
 | kernel flags um does not apply: `as=system` (lsa_test, restricted_test, profile_test), `start=` (schannel_test's Nginx), `events=`, `wallpaper=`, ... | the `UM_FLAGS` rule above |
 | `NOT_IN_UM`: gui_test, gala_cli, console_window | need a screen (ROADMAP U5) |
 | `NOT_IN_UM`: bench | measures the platform: gala-um's numbers are the host's |
+| `NOT_IN_UM`: watch_test | hardware watchpoints: the debug registers are a processor's, and gala-um's threads are the host's, which lends them none (ARCHITECTURE "Watchpoints"). A program that arms one is answered with a ledger row rather than a silence |
 | kernel scenarios (selftest, fault-*, trace, events) | not program scenarios: they test the kernel itself with kernel flags |
 
 `NOT_IN_UM` in `xtask/src/main.rs` is the authoritative list, with the

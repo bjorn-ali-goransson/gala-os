@@ -40,6 +40,38 @@ fn is_current_thread(object: &ObjectRef) -> bool {
     thread::current().is_some_and(|me| KArc::ptr_eq(&me, object))
 }
 
+/// The debug registers of a thread object, for its CONTEXT: what it
+/// armed and the status its last debug trap left. None for anything else
+/// and for a thread that armed none, whose CONTEXT then reports the
+/// zeros `context::fill` wrote.
+fn debug_regs(object: &ObjectRef) -> Option<platform::DebugRegs> {
+    match &object.body {
+        ObjectBody::Thread(t) => t.debug_regs(),
+        _ => None,
+    }
+}
+
+/// Arms the debug registers a CONTEXT carries (NtSetContextThread and
+/// NtContinue: the watchpoint a thread sets on itself, and the DR6 its
+/// handler clears on the way back).
+///
+/// Where none can be armed the attempt is a ledger row: a program that
+/// armed a watchpoint and never gets a trap would otherwise wait for one
+/// in silence, which is the failure hardest to read from outside.
+fn arm_debug_regs(object: Option<&ObjectRef>, debug: platform::DebugRegs) {
+    let armed = match object.map(|o| &o.body) {
+        Some(ObjectBody::Thread(t)) => t.set_debug_regs(debug),
+        _ => false,
+    };
+    if !armed && debug.in_use() {
+        crate::nt::ledger::record(
+            "NtSetContextThread",
+            "a watchpoint in the debug registers",
+            debug.control,
+        );
+    }
+}
+
 /// Evaluates a `Result<_, NtStatus>`, returning the error status.
 macro_rules! tri {
     ($e:expr) => {
@@ -282,6 +314,13 @@ pub(in crate::nt) fn nt_get_context_thread(call: &mut Call<'_>) -> NtStatus {
         (p.regs, p.fx, p.compat)
     };
     c::fill(&mut ctx, flags, &regs, Some(&fx));
+    // The debug registers are the thread's own record, not this
+    // processor's: what it armed, and which watchpoint its last debug
+    // trap matched. `fill` zeroed them, which is the answer for every
+    // thread that armed none.
+    if let Some(debug) = debug_regs(&object) {
+        c::fill_debug(&mut ctx, &debug);
+    }
     // A WOW64 thread stopped in 32-bit code: its selectors (CS 0x23, FS
     // the TEB32's), as Windows reports them.
     if compat {
@@ -313,6 +352,9 @@ pub(in crate::nt) fn nt_set_context_thread(call: &mut Call<'_>) -> NtStatus {
         return NtStatus::ACCESS_VIOLATION;
     }
     let flags = c::flags(&ctx);
+    if let Some(debug) = c::read_debug(&ctx, flags) {
+        arm_debug_regs(Some(&object), debug);
+    }
     if is_current_thread(&object) {
         let mut regs = caller_regs(call);
         c::apply(&mut regs, &ctx, flags);
@@ -453,6 +495,12 @@ pub(in crate::nt) fn nt_continue(call: &mut Call<'_>) -> NtStatus {
     let regs = self::context::from_bytes(&ctx);
     if !regs.is_valid() {
         return NtStatus::INVALID_PARAMETER;
+    }
+    // A handler that returns EXCEPTION_CONTINUE_EXECUTION comes back
+    // through here, and the DR6 it cleared in the CONTEXT is how the next
+    // trap on the same watchpoint can be told from this one.
+    if let Some(debug) = self::context::read_debug(&ctx, self::context::flags(&ctx)) {
+        arm_debug_regs(thread::current().as_ref(), debug);
     }
     let (state, changed) = tri!(resume_state(call, ctx_ptr, &ctx, platform::xsave()));
     // Accounted for before the APC: a thread raising and continuing past
@@ -730,6 +778,14 @@ pub(in crate::nt) fn deliver_to_user(
     regs.set_ip(rip);
     use self::context as c;
     let mut context = c::to_bytes(&regs, Some(&state));
+    // A thread that watches an address gets its debug registers in the
+    // record: a #DB handler learns which watchpoint fired from DR6 and
+    // from nothing else. Every other thread's CONTEXT is as it was.
+    if let Some(debug) = thread::current().as_ref().and_then(debug_regs) {
+        let flags = c::flags(&context) | c::CONTEXT_DEBUG_REGISTERS;
+        c::set_flags(&mut context, flags);
+        c::fill_debug(&mut context, &debug);
+    }
     if x86 {
         let flags = c::flags(&context);
         c::mark_compat(&mut context, flags);

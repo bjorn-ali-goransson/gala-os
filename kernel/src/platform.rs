@@ -96,6 +96,17 @@ impl Threads for Kernel {
     fn context_switches(id: ThreadId) -> u32 {
         sched::context_switches(id)
     }
+
+    fn user_debug_regs(id: ThreadId) -> Option<crate::arch::x64_frames::DebugRegs> {
+        sched::user_debug_regs(id)
+    }
+    fn set_user_debug_regs(id: ThreadId, debug: crate::arch::x64_frames::DebugRegs) -> bool {
+        sched::set_user_debug_regs(id, debug)
+    }
+
+    fn note_debug_status() {
+        sched::note_debug_status()
+    }
     fn cpu_time_ns(id: ThreadId) -> u64 {
         sched::cpu_time_ns(id)
     }

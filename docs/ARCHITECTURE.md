@@ -3348,6 +3348,47 @@ Microsoft's "x64 exception handling" documentation; `seh_test`,
 - Not done: nested exceptions and collided unwinds (dispositions 2 and
   3).
 
+### Watchpoints
+
+A thread watches up to four addresses in hardware, as it does on
+Windows: it writes the addresses and the control word into its own
+CONTEXT with CONTEXT_DEBUG_REGISTERS, and a write (or a read, as the
+control word says) to a watched address raises a debug trap that comes
+back as STATUS_SINGLE_STEP, with DR6 naming which of the four matched.
+`watch_test` is the measurement of all of it against real Windows.
+
+- The thread's record is the truth, not the registers
+  (`arch::x64_frames::DebugRegs`, kept on its `UserThread`). The
+  processor holds one thread's at a time: a switch to a thread that uses
+  them loads all six (`percpu::load_debug_regs`), and a switch between
+  two that use none -- every switch until a program arms one -- writes no
+  register at all, which is what the DR7 cached per CPU is for.
+- Reporting and taking them is `nt::abi::x64::context`'s `fill_debug` and
+  `read_debug`, at NtGetContextThread, NtSetContextThread, NtContinue and
+  the exception record a handler is given. A thread that armed none
+  reports zeros, which is what gala answered before any of this, so no
+  other program's CONTEXT changed.
+- What Windows stores is not the bytes written, and `read_debug` matches
+  it: DR7 with none of its eight enable bits set disarms the lot, and the
+  addresses read back as zero too; DR7 with one set reads back with bit
+  10 set, which is how the processor reads that bit whatever is written.
+- DR6 is written by the processor and cleared only by software. The trap
+  reads it into the thread's record (`platform::note_debug_status`), the
+  handler clears it in the CONTEXT, and NtContinue puts that back -- so a
+  second trap on the same watchpoint is told from the first.
+- A debug trap is a trap and not a fault: the access has happened and the
+  reported address is the instruction after it, which is why
+  `TrapKind::SingleStep` resumes the thread where the record says. Vector
+  1 had no arm in that match before watchpoints, so a debug trap would
+  have been reported as an access violation at whatever address a
+  register held.
+- Only the x86-64 kernel can arm them. gala-um and the browser have no
+  debug registers of their own to lend a guest thread, and the aarch64
+  kernel's x64 processes run interpreted; there a thread may still hold a
+  record, its CONTEXT reports it, and no trap ever comes of it, so the
+  attempt is a ledger row (`NtSetContextThread`, "a watchpoint in the
+  debug registers") rather than a silence. `watch_test` has no ARM64
+  twin for the same reason.
 ### Virtual memory of processes
 
 `nt::vad::Vad` tracks reservations (64 KiB aligned) as run-length lists

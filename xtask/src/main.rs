@@ -18091,6 +18091,10 @@ const NOT_IN_UM: &[(&str, &str)] = &[
         "starts gala.exe (a child process) and talks to it over pipes; the protocol's own tests are gala's host tests",
     ),
     ("imagetrim_test", "memory pressure: gala-um's memory is the host's, never short"),
+    (
+        "watch_test",
+        "hardware watchpoints: the debug registers are a processor's, and gala-um's threads are the host's (ARCHITECTURE \"Watchpoints\")",
+    ),
     ("taskmgr", "needs a screen (Task Manager's window) and Linux programs (no LX in gala-um yet)"),
     ("taskstats", "needs a screen (Task Manager's window and the Copy button's clipboard)"),
     ("explorer", "needs a screen (Explorer's window) and Linux programs (no LX in gala-um yet)"),
