@@ -287,6 +287,9 @@ pub(in crate::nt) trait UserTrap {
     fn page_fault_access(&self) -> Option<crate::nt::platform::FaultAccess>;
     fn kind(&self) -> crate::nt::platform::TrapKind;
     fn fast_fail_code(&self) -> u64;
+    /// The interrupted code's stack pointer, for an instrument that
+    /// reads the stack of a thread the trap did not stop (`nt::watch`).
+    fn sp(&self) -> u64;
     /// The instruction pointer's name in logs ("rip", "pc").
     fn ip_name(&self) -> &'static str;
     fn exception_name(&self) -> &'static str;
@@ -323,6 +326,9 @@ impl UserTrap for crate::nt::platform::TrapFrame {
     }
     fn fast_fail_code(&self) -> u64 {
         self.fast_fail_code()
+    }
+    fn sp(&self) -> u64 {
+        self.sp()
     }
     fn ip_name(&self) -> &'static str {
         crate::nt::platform::IP_NAME
@@ -375,6 +381,9 @@ impl UserTrap for crate::nt::platform::x64_guest::TrapFrame {
     }
     fn fast_fail_code(&self) -> u64 {
         self.fast_fail_code()
+    }
+    fn sp(&self) -> u64 {
+        self.sp()
     }
     fn ip_name(&self) -> &'static str {
         crate::nt::platform::x64_guest::IP_NAME

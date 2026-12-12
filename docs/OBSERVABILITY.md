@@ -41,6 +41,7 @@ rather than free text.
 | Hang watchdog | `kernel/src/flight.rs` | `watchdog:` lines |
 | State dump on NMI / SIGQUIT | `kernel/src/statedump.rs` | `statedump:` lines on a timeout |
 | Crash reports (programs) | `kernel/src/nt/crashreport.rs` | `crash report:` lines |
+| Watchpoints the kernel arms | `kernel/src/nt/watch.rs` | `watch:` lines |
 | Handled exceptions (what a program's own handlers took) | `user/testntdll/src/handled.rs`, `kernel/src/nt/crashreport.rs` | `handled exception:` lines; `handled` ledger rows |
 | Suspensions (who stopped a thread) | `kernel/src/nt/thread.rs` | `suspend:` lines; `thread:   suspended by ...` and `parked at rip ...` in every thread dump; `thread suspend`, `thread resume` and `thread suspend refused` events (`events=thread`) |
 | Stack captures (who called) | `kernel/src/nt/stack_at.rs` | `stack_at=<service>[:<n>]`, `stack_from=<module>`, `stack_match=<text>`, `stack_words=<n>`; `stack:` lines |
@@ -2510,6 +2511,61 @@ stack:   (8 of the 128 stack words read from 0x1ffa08 point into an image)
   scan is bounded (512 words at the most, `stack_words=`) because it
   runs on a kernel stack, so an arbitrarily deep stack is not reached.
 
+### Watchpoints the kernel arms (`watch=`, `watch_len=`, `watch_kind=`)
+
+Every other instrument here answers a question about **calls**: which
+were made, what they were answered, which path led to one. This answers
+one about **data** -- what wrote this address, and from where -- which no
+count of calls can reach, because the write that matters is an ordinary
+instruction in a program's own code and makes no call at all.
+
+`watch=<address>[:<n>]` puts a hardware watchpoint on an address in every
+user thread (`kernel/src/nt/watch.rs`). `watch_len=<1|2|4|8>` says how
+many bytes of it (8 by default; the processor requires the address to be
+a multiple of the length, and the arming line says so when it is not),
+and `watch_kind=write|rw` whether reads count too (writes only by
+default: a read says nothing about how the value got there). `n` is how
+many writes are reported, 4 by default.
+
+```
+watch: 8 bytes at 0x30000000, reported the first 4 times they are written
+watch: 8 bytes at 0x30000000 written by rip 0x140001008 (just past the write), in watch_test.exe (pid 4), the 1 write so far
+watch:   stack: [rsp+0x000] 0x140001029 (watch_test.exe+0x1029)
+watch:   stack: [rsp+0x030] 0x14000167e (watch_test.exe+0x167e)
+watch:   stack: (2 of the 128 words above its stack pointer are in an image, 2 named)
+watch: 3 writes to 0x30000000 in all, 3 of them reported
+```
+
+The address is the instruction **after** the write: a debug trap is a
+trap and not a fault, so the write has happened by the time anything
+hears of it, which is what makes the value at the address readable and
+the instruction one past. The stack lines are the same scan a capture
+takes ("Stack captures" above), so a word may be a return address, a
+saved pointer, or a number that happens to land in an image -- and the
+path they name is what answers "who".
+
+**The program is never told.** The trap is answered in the kernel and the
+thread resumes, so a program that never asked to be watched behaves as it
+would have; scenario `kernel_watch` measures that by watching a program
+that writes the address three times and then exits 0, which it could not
+do if the trap were delivered. The kernel takes the last debug register
+(DR3) and leaves DR0-DR2 to the program, but a program that arms its own
+watchpoints replaces the whole set (NtSetContextThread takes all six) and
+takes the kernel's with it -- the two are not meant to be used at once.
+
+**An address has to hold still.** A heap address of a program's own is a
+different one every run, so watching one means taking a snapshot before
+the write and running from it ("Machine snapshots" below): the address a
+run reports is then the address the next run from that snapshot has. This
+is how the table behind Word's fault is to be watched (ROADMAP OF), the
+crash report's `read as an index` line having named it.
+
+Where no debug registers can be armed -- gala-um and the browser have
+none of their own to lend a guest thread, and an x64 process on the
+aarch64 kernel is interpreted -- the run says so once at the first thread
+and again in the tally, rather than report an arming, watch nothing, and
+end by saying nothing wrote the address, which reads as an answer and is
+not one.
 ### Hooks (`hook=`)
 
 `hook=<event>[/<text>][:<n>]=<action>[+<secs>]` says what the kernel does

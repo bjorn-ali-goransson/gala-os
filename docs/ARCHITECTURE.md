@@ -3382,6 +3382,12 @@ back as STATUS_SINGLE_STEP, with DR6 naming which of the four matched.
   1 had no arm in that match before watchpoints, so a debug trap would
   have been reported as an access violation at whatever address a
   register held.
+- The kernel arms one of its own to answer "who wrote this address"
+  (`watch=`, OBSERVABILITY "Watchpoints the kernel arms"), and that one
+  is invisible to the program: the trap is answered in the kernel, which
+  records the write and the writer's stack, and the thread resumes. It
+  takes DR3 and leaves DR0-DR2 to the program; a program that arms its
+  own replaces the whole record and takes the kernel's with it.
 - Only the x86-64 kernel can arm them. gala-um and the browser have no
   debug registers of their own to lend a guest thread, and the aarch64
   kernel's x64 processes run interpreted; there a thread may still hold a
