@@ -15626,6 +15626,42 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // What gala's user mode recorded in the window the account of
+        // the calls covers: the crash report must name each row and say
+        // what it is about, not count the calls that recorded them. A
+        // `GalaRecordMissing` carries both in its arguments, while a
+        // flight record holds a call's number and its thread and not
+        // its arguments, so the five rows in the 126 ms before Office's
+        // raise read as five bare `GalaRecordMissing` -- which says
+        // that something was missing and not what (ROADMAP OF). The
+        // name comes from the ledger's own row, by a handle the record
+        // carries, and the kind rides in the handle.
+        name: "crash_gaps",
+        cmdline: "qemu_exit run=crash.exe args=gaps",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "crash: recording four rows, then writing to address 0",
+            "crash report: crash.exe (pid 4) ended by an unhandled exception 0xc0000005 \
+             (access violation) in thread",
+            "last calls, oldest first: ",
+            // Each row by name and kind, in the order they were
+            // recorded -- the two that share a name as one entry with a
+            // count, where the first keeps an entry of its own (a run
+            // that collapsed by call number alone would print one
+            // `GalaRecordMissing x3` and lose two of the three names
+            // the account is for), and the fourth saying `looked up`,
+            // which is the census of every run-time lookup and not a
+            // failed one. Without the kind an account of Word's window
+            // read as five gaps where two were rows of something that
+            // worked.
+            "GalaRecordMissing(crash.exe!TheFirstGap, unsupported)=0x00000000, \
+             GalaRecordMissing(crash.exe!TheSecondGap, unsupported)=0x00000000 x2, \
+             GalaRecordMissing(crash.exe!ALookupThatWorked, looked up)=0x00000000",
+            "process crash.exe (pid 4) exited with status 0xc0000005",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // The same raise, with every kind of handler registered and each
         // passing it on: two vectored exception handlers before the
         // frames, one continue handler after them, and no top-level
