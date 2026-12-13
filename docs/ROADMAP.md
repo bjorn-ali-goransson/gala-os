@@ -6856,13 +6856,11 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
      Chromium and sees its window (11 s). Task Manager and File Explorer
      run on the web although their QEMU scenarios do not run in gala-um
      (those need a screen and Linux programs).
-   - Known: a console program started from the start menu starts beside
-     its console host (`action::start_in_window`), and while the host is
-     slow (interpreted: 8.5 s to its first paint) its console window
-     shows after the program's own and covers it; Windows makes the
-     console before the program runs. The fix: start the program once
-     its console window is up (its host's `GalaConsoleHost` and first
-     window), checked by `wasm_launch` with the Hello window's pixels.
+   - Done: a console program started from the start menu waits for its
+     console window (`action::start_in_window`: started when its host is
+     first input idle, ARCHITECTURE "Console windows"), as Windows makes
+     the console before the program runs; `wasm_launch` expects the
+     order and sees the Hello window's red over its console.
    - Speed (milestone 6's): File Explorer is idle after about 1.9 s
      with the translator (12 s interpreted; 99.5 % of its start
      translated, the rest SYSCALL), the console host's first

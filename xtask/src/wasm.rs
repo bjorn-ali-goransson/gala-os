@@ -99,6 +99,11 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
         exit_status: XTASK_STOPS,
         expect: &[
             "desktop: start menu starts Hello window: C:\\gala\\gui_test.exe",
+            // A console program waits for its console window (Windows
+            // makes the console before the program runs).
+            "desktop: C:\\gala\\gui_test.exe waits for its console window",
+            "desktop: started C:\\gala\\gui_test.exe (pid",
+            ") in its console window (console ",
             "desktop: shown window 'gala window' by gui_test.exe",
             "gui_test: painted",
             "desktop: start menu starts Task Manager: C:\\Windows\\System32\\Taskmgr.exe",

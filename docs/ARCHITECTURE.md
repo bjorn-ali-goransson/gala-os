@@ -4887,7 +4887,16 @@ xtask types: "hi" with ReadFile, echoed, the program getting "hi\r\n";
   before N other process(es) handled it`, a warning).
 - **The host** (`user/conhost`): the kernel starts `conhost.exe` (a boot
   module) with the session's id and the program's file name before the
-  program. Its system calls: GalaConsoleHost(id, event) 0x7f3a (become
+  program. A program started from the desktop (`nt::action`'s
+  `start_in_window`: the start menu, a Linux terminal) waits until its
+  host is first input idle, its window up and painted, and starts then
+  (`desktop: <path> waits for its console window ...`, then `desktop:
+  started <path> (pid N) in its console window (... ready after M ms)`,
+  a `console` event `program start`); a host that ends first leaves it
+  unstarted, with a warning. Windows makes the console before the
+  program runs too; without the wait a slow host (interpreted on the
+  web) painted its window seconds after the program's. `console=` at
+  boot still starts both at once. Its system calls: GalaConsoleHost(id, event) 0x7f3a (become
   the host; the event is set when output arrives or the session ends),
   GalaConsoleRead(id, buffer, length, *count) 0x7f3b (take output,
   without waiting), GalaConsoleInput(id, records, count) 0x7f3c (queue

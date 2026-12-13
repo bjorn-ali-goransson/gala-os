@@ -22319,9 +22319,8 @@ const DESKTOP_AT_BOOT_SCREEN: ScreenCheck = ScreenCheck {
 /// gala in WebAssembly's page (`wasm_launch`, ROADMAP WA milestone 4):
 /// programs started from the desktop, from the page's bundle and
 /// interpreted. The start menu's "Hello window" tile starts gui_test, a
-/// console program: its console window and its own (which shows on top
-/// is a race while its console host is slow, ROADMAP WA, so the log says
-/// it painted); Win+E File Explorer's This PC, on top once it is input
+/// console program: its console window, then (once that is painted) the
+/// program, whose window is on top; Win+E File Explorer's This PC, on top once it is input
 /// idle (painted); the "Task Manager" tile Task Manager's window, whose
 /// frame the desktop draws at once (its client area takes tens of
 /// seconds interpreted and it never goes idle: a repaint every second
@@ -22347,17 +22346,21 @@ const WASM_LAUNCH_SCREEN: ScreenCheck = ScreenCheck {
             pixels: &[],
         },
         ScreenStep {
-            // Both windows shown and painted (the program's and its
-            // console's): Win+E.
-            after: "window: gui_test.exe is input idle",
+            // The console window first, painted; the program after it.
+            after: "window: conhost.exe is input idle",
             input: &[],
             pixels: &[],
         },
         ScreenStep {
-            after: "window: conhost.exe is input idle",
-            input: &["sendkey meta_l-e"],
-            pixels: &[],
+            // The program's window on top of its console's: FillRect's
+            // red at client (100, 70), which the console window covers
+            // when it comes up after the program's (as Windows never
+            // does: it makes the console before the program runs).
+            after: "window: gui_test.exe is input idle",
+            input: &[],
+            pixels: &[PixelCheck::At(101 + 100, 133 + 70, 0xff0000)],
         },
+        ScreenStep { after: "", input: &["sendkey meta_l-e"], pixels: &[] },
         ScreenStep {
             after: "window: explorer.exe is input idle",
             input: &[],

@@ -2967,6 +2967,9 @@ fn gala_window_idle(call: &mut Call<'_>) -> NtStatus {
                     "window: {} is input idle {ms} ms after its start (pid {pid})",
                     call.process.name
                 );
+                // A console host's window is ready: the program waiting
+                // for it starts.
+                super::action::console_host_idle(call.process.id);
             }
             NtStatus::SUCCESS
         }

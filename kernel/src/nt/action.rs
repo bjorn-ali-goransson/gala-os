@@ -749,7 +749,12 @@ pub fn start_linux(session: u32, r: desktop::linux::Request) {
 /// session hosted by conhost.exe, started first with the session's id and
 /// the program's file name, as `console=` does at boot. On Windows a
 /// console program started from Explorer gets its own console the same
-/// way (CreateProcess without a console to inherit).
+/// way (CreateProcess without a console to inherit), and the console is
+/// there before the program runs: so here the program waits (`WAITING`)
+/// until its host is input idle, its window up and painted
+/// (`console_host_idle`), and is dropped if the host ends before that
+/// (`console_host_ended`). A console program's process id is therefore
+/// its host's (the program's own is logged when it starts).
 fn start_in_window(path: &'static str, args: &str) -> Result<u64, NtStatus> {
     if !super::process::is_console_program(path)? {
         return start_path(path, args, None);
@@ -775,17 +780,104 @@ fn start_in_window(path: &'static str, args: &str) -> Result<u64, NtStatus> {
     let mut buf = [0u8; 128];
     let host_args =
         join(&mut buf, &[&digits[d..], b" ", file.as_bytes()]).ok_or(NtStatus::BUFFER_TOO_SMALL)?;
-    start_path(host, host_args, None)?;
-    match super::process::launch(path, args, None, Some(session)) {
-        Ok(pid) => {
-            crate::info!("desktop: started {path} (pid {pid}) in a console window ({host})");
-            Ok(pid)
+    let mut owned = Vec::new();
+    owned.try_extend_from_slice(args.as_bytes()).map_err(|_| NtStatus::NO_MEMORY)?;
+    // Reserved before the host starts, so that a host already idle cannot
+    // find the list without room for its program.
+    WAITING.lock().try_reserve(1).map_err(|_| NtStatus::NO_MEMORY)?;
+    let host_pid = start_path(host, host_args, None)?;
+    let id = session.id;
+    let waiting = Waiting {
+        host: host_pid,
+        path,
+        args: owned,
+        session,
+        since: super::platform::monotonic_ns(),
+    };
+    WAITING.lock().try_push(waiting).map_err(|_| NtStatus::NO_MEMORY)?;
+    crate::info!(
+        "desktop: {path} waits for its console window (console {id}, {host} pid {host_pid})"
+    );
+    Ok(host_pid)
+}
+
+/// A console program `start_in_window` started a window for, waiting for
+/// its host to be ready.
+struct Waiting {
+    host: u64,
+    path: &'static str,
+    args: Vec<u8>,
+    session: crate::mm::heap::KArc<super::conhost::Session>,
+    /// When it began to wait (monotonic ns).
+    since: u64,
+}
+
+static WAITING: crate::sync::IrqMutex<Vec<Waiting>> = crate::sync::IrqMutex::new(Vec::new());
+
+/// Process `pid` has gone input idle for the first time
+/// (GalaWindowIdle): if it is a console host a program waits for, its
+/// window is up and painted, and the program starts in its console now.
+/// Logged with how long it waited, and a `console` event `program start`.
+pub fn console_host_idle(pid: u64) {
+    let waiting = {
+        let mut list = WAITING.lock();
+        let Some(i) = list.iter().position(|w| w.host == pid) else { return };
+        list.swap_remove(i)
+    };
+    let ms = super::platform::monotonic_ns().saturating_sub(waiting.since) / 1_000_000;
+    let args = core::str::from_utf8(&waiting.args).unwrap_or("");
+    let id = waiting.session.id;
+    let path = waiting.path;
+    let started = super::process::launch(path, args, None, Some(waiting.session));
+    let (child, status) = match started {
+        Ok(child) => {
+            crate::info!(
+                "desktop: started {path} (pid {child}) in its console window (console {id}, host pid {pid} ready after {ms} ms)"
+            );
+            (child, 0)
         }
         Err(e) => {
-            crate::warn!("desktop: cannot start {path}: {e:?}");
-            Err(e)
+            crate::warn!(
+                "desktop: cannot start {path} in its console window (console {id}): {e:?}"
+            );
+            (0, e.0)
         }
-    }
+    };
+    crate::events::emit(
+        crate::events::Category::Console,
+        "program start",
+        format_args!(
+            r#""id":{id},"host":{pid},"target":{},"pid":{child},"waited_ms":{ms},"status":{status}"#,
+            crate::events::Str(path)
+        ),
+    );
+}
+
+/// Process `pid` has ended: a program waiting for it as its console host
+/// never starts (its console window never came up). Logged as a warning,
+/// with a `console` event `program start` whose status is
+/// STATUS_PROCESS_IS_TERMINATING.
+pub fn console_host_ended(pid: u64) {
+    let waiting = {
+        let mut list = WAITING.lock();
+        let Some(i) = list.iter().position(|w| w.host == pid) else { return };
+        list.swap_remove(i)
+    };
+    let ms = super::platform::monotonic_ns().saturating_sub(waiting.since) / 1_000_000;
+    let id = waiting.session.id;
+    crate::warn!(
+        "desktop: {} not started: its console host (pid {pid}, console {id}) ended after {ms} ms, before its window was ready",
+        waiting.path
+    );
+    crate::events::emit(
+        crate::events::Category::Console,
+        "program start",
+        format_args!(
+            r#""id":{id},"host":{pid},"target":{},"pid":0,"waited_ms":{ms},"status":{}"#,
+            crate::events::Str(waiting.path),
+            NtStatus::PROCESS_IS_TERMINATING.0
+        ),
+    );
 }
 
 /// `parts` one after another in `buf` (None: they do not fit).
