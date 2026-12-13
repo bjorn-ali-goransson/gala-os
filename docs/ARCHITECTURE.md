@@ -11378,15 +11378,40 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
 - Without `--erase` nothing is written. Each step is printed (`gala
   setup: disk partitioned: ...`, `EFI system partition written: FAT32,
   N files, M of T MiB`, `done: ...`). Exit codes: 0, 1 usage, 4 failed
-  (what failed printed), 6 needs an administrator.
-- Test: `install_to_disk` (the first boot, from its own CD image as
+  (what failed printed), 6 needs an administrator, 7 cancelled.
+- **Its questions**: with no disk and a console on standard input,
+  `gala setup` asks instead of failing with its usage. It reads the
+  release first (so a missing one is said before anything is chosen),
+  lists `\\.\PhysicalDrive0` to 15 (size, `empty` or how many
+  partitions, from IOCTL_DISK_GET_LENGTH_INFO and
+  IOCTL_DISK_GET_DRIVE_LAYOUT_EX), asks for a disk's number, says what
+  will be erased and asks for ERASE typed out (any case); Enter alone
+  cancels either (exit 7, nothing written). A disk holding a partition of
+  gala's C: type is listed and refused: the machine may run from it (the
+  command with a disk number still takes it). It ends with `press Enter
+  to close.` and waits: it runs in a console window of its own, which
+  goes with it.
+- **From the desktop** (ROADMAP IN step 4b): the start menu's "Install
+  gala" tile (`desktop::INSTALL_GALA`), whose path is
+  `C:\gala\release.tar`, so it is listed only on an image that carries
+  a release (`installer_modules`: every downloadable x86_64 image).
+  `action::install_gala` asks UAC for `gala.exe setup` with the boot
+  user's full token (`nt::elevate`; SECURITY "Elevation"); on Yes it
+  runs elevated in a console window, as an administrator may open the
+  raw disks. A boot user who is elevated already (`as=system`) gets it
+  without a prompt.
+- Tests: `install_from_menu` (the boot user, from the keyboard alone:
+  Win, "install gala", Enter, Y at UAC's prompt, disk 0, ERASE; the
+  disk then holds a GPT whose first partition is the EFI system
+  partition); `install_to_disk` (the first boot, from its own CD image as
   SYSTEM, runs it on an empty 512 MiB disk with xtask's release tar,
   `INSTALL_RELEASE_TAR`; the last boot is from the disk alone, ends on
   the desktop with C: in partition 2, and the start menu answers).
   `cargo test -p setup` reads the FAT32 back with its own reader and with
   mtools' `mtype` where the host has it.
-- Limits: the whole disk only (no free-space install), no graphical
-  installer yet, only `install_to_disk`'s image carries the release tar.
+- Limits: the whole disk only (no free-space install), questions in a
+  console window rather than a graphical installer, aarch64's images
+  carry no release tar (so no "Install gala" tile there).
 
 ### C: kept on the disk
 

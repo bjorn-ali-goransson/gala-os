@@ -2185,7 +2185,12 @@ bucket's `images/latest/` (public at
 is kept), `Cache-Control: no-cache` so the domain's cache revalidates.
 An x86_64 image carries the release `gala setup` installs,
 `C:\gala\release.tar` (made from the image's own build, about 24 MiB;
-ROADMAP IN step 4).
+ROADMAP IN step 4), so its start menu has "Install gala": booted in
+QEMU by UEFI with an empty virtio disk beside the CD (`-drive
+if=virtio,format=raw,file=disk.img`; gala has no IDE driver, and the
+installed disk boots by UEFI only, ROADMAP IN step 3), the image
+installs itself onto that disk from the desktop (UAC's prompt, then
+`gala setup`'s questions; `install_from_menu`).
 A newer run cancels an older one still running, and each job downloads
 its image back and checks the checksum. It runs in the `release` environment, with
 `release.yml`'s R2 variables and secrets. The aarch64 demo is

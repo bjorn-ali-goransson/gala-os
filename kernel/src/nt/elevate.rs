@@ -99,6 +99,14 @@ pub fn full_token(own: &ObjectRef) -> Result<ObjectRef, NtStatus> {
     super::token::object(data)
 }
 
+/// Whether primary token `token` is elevated (TokenElevation 1).
+pub fn is_elevated(token: &ObjectRef) -> bool {
+    match &token.body {
+        ObjectBody::Token(t) => t.data.lock().elevated(),
+        _ => false,
+    }
+}
+
 /// Asks the user whether the program at `path` (with `args`) may start
 /// with primary token `token` (`full_token`), on `desk`'s session: the
 /// request's id. `asker` is the asking process (0: the start menu);

@@ -22,7 +22,7 @@ are unrelated.)
 
 | Phase | Tests | State | Left |
 |---|---|---|---|
-| **S1** Tokens in the kernel, elevation | `token_test`, `runas_test`, `runas_declined`, `uac_test`, `uac_consent_yes`, `uac_consent_no` | done | NtAccessCheck, NtImpersonateThread, NtAdjustGroupsToken; the start menu's elevation, credentials prompt ("Elevation") |
+| **S1** Tokens in the kernel, elevation | `token_test`, `runas_test`, `runas_declined`, `uac_test`, `uac_consent_yes`, `uac_consent_no` | done | NtAccessCheck, NtImpersonateThread, NtAdjustGroupsToken; the credentials prompt, `requireAdministrator` manifests ("Elevation") |
 | **S2** Descriptors kept on objects | `security_test` | done | SetSecurityInfo of an unprotected DACL does not re-apply inheritance; SACLs kept, no auditing |
 | **S3** Access checks at open, a second account | `access_test` | done for files, keys, named objects | processes and threads (NtOpenProcess/NtOpenThread grant what is asked), pipes and other devices, traversal |
 | **S4** Logons and per-user processes | `logon_test`, `system_test`, `lsa_test`, `profile_test`; `sshd_login`, `sshd_password` | sshd's key and password logins work | logon rights enforced for ordinary accounts; NetUserAdd; KERB_S4U_LOGON; untrusted callers' S4U tokens should be identification-level; the account key is readable by programs |
@@ -158,7 +158,10 @@ for the accounts gala has:
   primary); a console program gets a console window of its own whose
   conhost runs with the same token, as on Windows. The asker's handle
   has SYNCHRONIZE and PROCESS_QUERY_LIMITED_INFORMATION. A thread that
-  ends while it waits withdraws its request (the prompt goes).
+  ends while it waits withdraws its request (the prompt goes). The
+  start menu asks too, for its "Install gala" (`gala setup` elevated;
+  nobody waits on the outcome, which the log and events say;
+  `install_from_menu`).
 - **Observability**: the `process ... starting at` line names an
   elevated primary token (`, elevated token`), the `process start` event
   carries `"elevated"`. Each request logs `elevate: request <n>: <path>

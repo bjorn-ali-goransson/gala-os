@@ -461,6 +461,9 @@ pub fn start_from_menu(session: u32, launch: desktop::Launch) {
     // was drawn.
     let request = menu_request(program, &mut |path| super::process::program_exists(path));
     let (op, target, started) = match request {
+        MenuRequest::Start(_) if program.name == desktop::INSTALL_GALA => {
+            ("install gala", GALA_EXE[0], install_gala(session))
+        }
         MenuRequest::Start(i) => {
             let mut buf = [0u8; 260];
             let raw = program.paths.get(i).copied().unwrap_or("");
@@ -525,8 +528,44 @@ pub fn start_from_menu(session: u32, launch: desktop::Launch) {
     // wait for a word from, or nothing to wait for at all (a program
     // that is not on this machine and has no package, `MenuRequest`'s
     // Missing, ends here too).
-    if op != "start" {
+    if matches!(op, "install" | "missing") {
         desktop::install_started(session, program, (status == 0).then_some(pid));
+    }
+}
+
+/// The start menu's "Install gala" (ROADMAP IN step 4b): `gala setup`
+/// with no disk (its questions) in a console window, with the boot
+/// user's full token once UAC's consent prompt says yes (`nt::elevate`,
+/// no one waiting for the outcome: the request's lines and event say
+/// it). A boot user who is elevated already (`as=system`) needs no
+/// prompt. The console host's pid when it started at once; 0 when UAC
+/// was asked (the `elevation` event and `elevate:` lines go on from
+/// there).
+fn install_gala(session: u32) -> Result<u64, NtStatus> {
+    let Some(gala) = first_existing(GALA_EXE) else {
+        crate::warn!("desktop: start menu cannot install gala: no gala.exe at {}", GALA_EXE[0]);
+        return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
+    };
+    let own = super::token::for_new_process(None)?;
+    match super::elevate::full_token(&own) {
+        Ok(full) => {
+            let desk = super::session::desk(session).ok_or(NtStatus::INVALID_DEVICE_STATE)?;
+            crate::info!(
+                "desktop: start menu: {} asks UAC for {gala} setup",
+                desktop::INSTALL_GALA
+            );
+            super::elevate::ask(&desk, gala, "setup", full, 0, None).map(|_| 0)
+        }
+        Err(NtStatus::NO_SUCH_LOGON_SESSION) if super::elevate::is_elevated(&own) => {
+            crate::info!("desktop: start menu: {gala} setup, elevated already (no prompt)");
+            start_in_window_as(gala, "setup", Some(own), None)
+        }
+        Err(e) => {
+            crate::warn!(
+                "desktop: start menu cannot install gala: no administrator's token to elevate to ({e:?})"
+            );
+            Err(e)
+        }
     }
 }
 

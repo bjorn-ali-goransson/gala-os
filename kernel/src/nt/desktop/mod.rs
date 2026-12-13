@@ -208,6 +208,16 @@ pub const PROGRAMS: &[Program] = &[
         colors: (0x00_f8_c8_4a, 0x00_e0_9b_1a),
         package: None,
     },
+    // The installer (ROADMAP IN step 4b): on an image that carries the
+    // release it installs, `gala setup`'s questions in a console window,
+    // elevated through UAC's prompt (`action::install_gala`). Its path is
+    // the release, so the tile is there only when there is one to install.
+    Program {
+        name: INSTALL_GALA,
+        paths: &["C:\\gala\\release.tar"],
+        colors: (0x00_3d_8b_5a, 0x00_1f_5e_3a),
+        package: None,
+    },
     // The Office Deployment Tool's setup.exe (machine scope): Click-to-Run
     // puts Word under root\Office16 (ROADMAP OF).
     Program {
@@ -289,6 +299,9 @@ fn task_manager() -> Option<usize> {
 
 /// File Explorer's entry in PROGRAMS (Win+E starts it as the tile does).
 pub const FILE_EXPLORER: &str = "File Explorer";
+
+/// The start menu's installer tile (`PROGRAMS`, `action::install_gala`).
+pub const INSTALL_GALA: &str = "Install gala";
 
 fn file_explorer() -> Option<usize> {
     PROGRAMS.iter().position(|p| p.name == FILE_EXPLORER)

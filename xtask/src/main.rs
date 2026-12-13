@@ -843,6 +843,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("rtl_test", "kernel32.dll", "Windows/System32"),
     // IN step 4: the release gala setup installs (INSTALL_RELEASE_TAR).
     ("install_to_disk", "target/install/release.tar", "gala"),
+    // IN step 4b: the start menu's "Install gala" (its tile is there when
+    // the release is), gala setup's questions in a console window.
+    ("install_from_menu", "target/install/release.tar", "gala"),
+    ("install_from_menu", "user/bin/conhost.exe", "Windows/System32"),
     ("disk_test", "ntdll.dll", "Windows/System32"),
     ("disk_test", "kernel32.dll", "Windows/System32"),
     ("disk_test", "advapi32.dll", "Windows/System32"),
@@ -6718,6 +6722,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     // answer it).
     "uac_consent_yes",
     "uac_consent_no",
+    "install_from_menu",
     // Booted from its disk's EFI system partition (DISK_BOOT_SCENARIOS).
     "boot_from_disk",
     "install_to_disk",
@@ -10485,6 +10490,32 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "persist: C: is partition 2 of the disk (LBA 526336",
             "persist: formatted the disk",
             "desktop: session 1 is live",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
+        // IN step 4b: installing from the desktop, as a downloaded image
+        // is used: the boot user opens the start menu, types "install
+        // gala" and Enter (its tile is there because the image carries
+        // the release), says yes to UAC's prompt (Y), and answers gala
+        // setup's questions in its console window (disk 0, ERASE), all
+        // from the keyboard (SCREEN_SCENARIOS). The disk then holds a
+        // GPT whose first partition is the EFI system partition
+        // (DISK_SCENARIOS); booting from it is install_to_disk's.
+        name: "install_from_menu",
+        cmdline: "run=hello.exe",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "desktop: start menu: Install gala asks UAC for C:\\gala\\gala.exe setup",
+            "elevate: request 1: C:\\gala\\gala.exe for the start menu on session 1: asking the user",
+            "elevate: request 1: the consent prompt is up on session 1",
+            "elevate: request 1: C:\\gala\\gala.exe allowed by the user (a key, after",
+            "starts elevated once its console window is ready",
+            ", elevated token",
+            "gala setup: release C:\\gala\\release.tar: ",
+            "  disk 0: 512 MiB, empty",
+            "gala setup: disk 0 (512 MiB) will be erased, all of it",
+            "gala setup: done: disk 0 boots gala",
             "xtask: screen ok",
         ],
     },
@@ -17284,6 +17315,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
 const FULL_SYSTEM_SCENARIOS: &[&str] = &[
     // gala setup (gala.exe and what it loads).
     "install_to_disk",
+    "install_from_menu",
     "office_install",
     "office_install_gui",
     "office_install_local",
@@ -18300,6 +18332,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("uac_consent_no", "needs a screen (UAC's consent prompt is on the desktop)"),
     ("desktop_at_boot", "needs a screen (the desktop the boot ends on)"),
     ("install_to_disk", "a disk and two boots (the installer, then the installed disk)"),
+    ("install_from_menu", "a disk, and the start menu and UAC's prompt on a screen"),
     ("linux_menu", "needs a screen (the start menu) and Linux programs (no LX in gala-um yet)"),
     ("tray_test", "needs a screen (the notification area is on the taskbar)"),
     ("d2d1_window", "needs a screen (a window drawn with Direct2D)"),
@@ -23171,6 +23204,45 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("wasm_launch", WASM_LAUNCH_SCREEN),
     ("wasm_cmd", CMD_PROMPT_SCREEN),
     ("install_to_disk", DESKTOP_AT_BOOT_SCREEN),
+    (
+        // The start menu's "Install gala" (see the scenario): Win, typing
+        // in the menu's search, Enter; UAC's prompt (its band, as in
+        // uac_consent_yes) answered Y; gala setup's two questions; Enter
+        // to close its window.
+        "install_from_menu",
+        ScreenCheck {
+            marker: "desktop: session 1 is live",
+            steps: &[
+                ScreenStep {
+                    after: "",
+                    input: &["sendkey meta_l"],
+                    pixels: &[PixelCheck::AnyIn(590, 600, 20, 20, 0xf2f4f8)], // the menu
+                },
+                ScreenStep {
+                    after: "",
+                    input: typed!("i", "n", "s", "t", "a", "l", "l", "spc", "g", "a", "l", "a"),
+                    pixels: &[],
+                },
+                ScreenStep {
+                    after: "elevate: request 1: the consent prompt is up",
+                    input: &[],
+                    pixels: &[PixelCheck::At(412 + 228, 269 + 6, 0xf9c74f)],
+                },
+                ScreenStep { after: "", input: &["sendkey y"], pixels: &[] },
+                ScreenStep { after: "  disk 0: 512 MiB, empty", input: typed!("0"), pixels: &[] },
+                ScreenStep {
+                    after: "will be erased, all of it",
+                    input: typed!("e", "r", "a", "s", "e"),
+                    pixels: &[],
+                },
+                ScreenStep {
+                    after: "gala setup: done: disk 0 boots gala",
+                    input: &["sendkey ret"],
+                    pixels: &[],
+                },
+            ],
+        },
+    ),
     ("taskmgr", TASKMGR_SCREEN),
     ("taskstats", TASKSTATS_SCREEN),
     ("explorer", EXPLORER_SCREEN),
@@ -25141,6 +25213,31 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         host_mib: None,
         setup: |_| {},
         check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "install_from_menu",
+        size: 512 << 20,
+        host_mib: None,
+        setup: |_| {},
+        // gala setup wrote a GPT (its header at LBA 1) whose first
+        // partition is the EFI system partition.
+        check: |d| {
+            const ESP: [u8; 16] = [
+                0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e,
+                0xc9, 0x3b,
+            ];
+            if d.get(512..520) != Some(b"EFI PART".as_slice()) {
+                return Err("install_from_menu: no GPT header at LBA 1".into());
+            }
+            if d.get(1024..1040) != Some(ESP.as_slice()) {
+                return Err(
+                    "install_from_menu: the first partition is not an EFI system partition".into(),
+                );
+            }
+            Ok(())
+        },
         earlier_boots: &[],
         earlier_fail: false,
     },
