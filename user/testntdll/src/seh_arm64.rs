@@ -1046,7 +1046,12 @@ pub(crate) fn dispatch_frames(record: *mut u8, context: *mut u8, walk: &mut crat
             walk.ended = crate::END_OFF_STACK;
             break;
         }
-        walk.frame(frame_ctx.get(CTX_PC), true, found.0 != 0);
+        // As on x64: the function the frame is in, and 0 where the
+        // lookup found no entry and the walk followed Lr instead.
+        // SAFETY: an entry of the image's exception directory.
+        let at =
+            if found.4.is_null() { 0 } else { found.3 + u64::from(unsafe { (*found.4).begin }) };
+        walk.frame(frame_ctx.get(CTX_PC), at, found.0 != 0);
         if found.0 != 0
             && call_handler(record, context, &mut frame_ctx, found, 0)
                 == DISPOSITION_CONTINUE_EXECUTION

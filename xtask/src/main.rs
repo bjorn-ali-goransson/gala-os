@@ -15697,6 +15697,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "frames unwound, 0 handlers asked",
             "crash report:     the walk stopped at ",
             "crash report:     frame 0: ",
+            // The function the frame is in, not only the address it
+            // would have returned to: what an instruction breakpoint
+            // can be pointed at (`watch=<module>+<offset>`).
+            ", in crash.exe+0x",
             // Nothing was registered anywhere else, which is the other
             // half of what `crash_vectored` asserts.
             "crash report:   vectored handlers: none registered; no top-level filter is set",

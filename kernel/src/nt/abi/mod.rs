@@ -9,8 +9,9 @@
 //! aarch64 check finds x64 assumptions elsewhere in `nt/`).
 
 /// gala's ntdll's record of how the search for a handler went, as
-/// `GalaUnhandledException` passes it: the frames it walked and then
-/// ten u32s, the same layout whatever the word size. None when the
+/// `GalaUnhandledException` passes it: the frames it walked, the
+/// function each frame is in, and then ten u32s, the same layout
+/// whatever the word size. None when the
 /// pointer is null or unreadable: a report without the lines says
 /// nothing instead of guessing (`Walk` in user/testntdll and in
 /// `nt::crashreport`, which this fills).
@@ -22,14 +23,18 @@ pub(in crate::nt) fn walk_of(
     if at == 0 {
         return None;
     }
-    let mut bytes = [0u8; WALK_FRAMES * 8 + 40];
+    let mut bytes = [0u8; WALK_FRAMES * 16 + 40];
     call.process.read(at, &mut bytes).ok()?;
     let mut walk = Walk::default();
+    let slot = |i: usize| u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
     for (i, ip) in walk.ips.iter_mut().enumerate() {
-        *ip = u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+        *ip = slot(i);
+    }
+    for (i, entry) in walk.entries.iter_mut().enumerate() {
+        *entry = slot(WALK_FRAMES + i);
     }
     let word = |i: usize| {
-        let at = WALK_FRAMES * 8 + i * 4;
+        let at = WALK_FRAMES * 16 + i * 4;
         u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap_or([0; 4]))
     };
     walk.frames = word(0);

@@ -95,6 +95,11 @@ const REG_DUMPED: [usize; 7] = [0, 1, 2, 3, 5, 6, 7];
 pub struct Walk {
     /// Each frame the search reached, innermost first, `kept` filled.
     pub ips: [u64; WALK_FRAMES],
+    /// The function each kept frame is in: the lower bound of the
+    /// `.pdata` entry its pc fell in, 0 where none was found. What the
+    /// report names it by (`Entry`), because a return address is one no
+    /// instrument can be pointed at and a function entry is one that can.
+    pub entries: [u64; WALK_FRAMES],
     /// Frames unwound (for 32-bit code, registrations walked).
     pub frames: u32,
     /// Frames whose unwind data named a language handler, which was
@@ -938,6 +943,29 @@ impl fmt::Display for At {
     }
 }
 
+/// The function a frame is in, named as `nt::watch` takes an address
+/// (`<module>+<offset>`), so a frame of a report can be broken on: the
+/// lower bound of the `.pdata` entry the frame's pc fell in, which is
+/// the function's entry wherever its code is in one piece. Nothing at
+/// all where the walk found no entry, or where the entry is in no image
+/// this process has mapped.
+struct Entry(Option<(Module, u64)>);
+
+impl Entry {
+    fn of(process: &Process, at: u64) -> Entry {
+        Entry(if at == 0 { None } else { module_at(process, at).map(|m| (m, at)) })
+    }
+}
+
+impl fmt::Display for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some((m, at)) = &self.0 {
+            write!(f, ", in {}+{:#x}", m.name(), at - m.base)?;
+        }
+        Ok(())
+    }
+}
+
 /// What a note's exception was about, in the one clause a line with
 /// room for no more can carry: a delay load's DLL and function (or DLL
 /// and ordinal), a C++ throw's thrown type, or the address an access
@@ -1294,7 +1322,11 @@ pub fn promote(process: &Process, deciding: &super::object::ObjectRef, status: N
                     }
                 );
                 for (i, &ip) in walk.ips.iter().take(walk.kept as usize).enumerate() {
-                    info!("exception note:     frame {i}: {}", At::of(process, ip));
+                    info!(
+                        "exception note:     frame {i}: {}{}",
+                        At::of(process, ip),
+                        Entry::of(process, walk.entries[i])
+                    );
                 }
             }
         }
@@ -1558,8 +1590,9 @@ pub fn report(process: &Process, note: &Note, status: NtStatus) {
             );
             for (i, &ip) in walk.ips.iter().take(walk.kept as usize).enumerate() {
                 info!(
-                    "crash report:     frame {i}: {}{}{}",
+                    "crash report:     frame {i}: {}{}{}{}",
                     At::of(process, ip),
+                    Entry::of(process, walk.entries[i]),
                     if walk.no_data >> i & 1 != 0 { " (no unwind data found)" } else { "" },
                     if walk.asked >> i & 1 != 0 { " (its handler passed it on)" } else { "" }
                 );
