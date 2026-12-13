@@ -495,6 +495,72 @@ faults, its exit).
   be EL2's (PPI 28); the image is not sealed for BOOTAA64.EFI (R8's
   enrollment is BOOTX64.EFI's).
 
+## galavm: gala's own virtual machine program
+
+ROADMAP HV. `galavm/` is a host program that boots gala's kernel in a
+virtual machine of its own: on KVM on Linux today, on Windows Hypervisor
+Platform as `gala.exe` later. It is the bootloader and the machine at
+once:
+
+- **The image**: an image tree as `make_iso` stages it (or a release's).
+  `config.rs` reads the first entry of `boot/limine/limine.conf` (the
+  kernel's `path`, its `cmdline`, each `module_path` and its
+  `module_string`); with `hash_mismatch_panic: yes` every file's
+  BLAKE2B (`blake2b.rs`, RFC 7693) must match the `#<digest>` after its
+  path, or galavm refuses to boot, as Limine refuses: the chain of
+  trust (R8) starts at galavm as it does at Limine.
+- **The handoff** (`boot.rs`): the Limine protocol's x86-64 entry state
+  at base revision 6, built into guest RAM. The kernel's PT_LOAD
+  segments at their virtual addresses from a 2 MiB-aligned physical
+  base (4 KiB pages, writable and executable as the segment flags say),
+  the ELF file itself after them (the executable file feature), the
+  modules after that; the higher-half direct map at
+  0xffff_8000_0000_0000 over all physical memory to the top of RAM (at
+  least 4 GiB, so the hole's devices are in it), 2 MiB pages, not
+  executable; Limine's GDT (64-bit code 0x28, data 0x30); a 64 KiB stack
+  whose return address is 0; interrupts off. galavm finds the base
+  revision tag and each request by their magic numbers (8-byte aligned,
+  as the protocol says) and answers bootloader info, firmware type
+  (BIOS), command line, HHDM, memory map, executable address and file,
+  modules, date at boot, MP (the BSP alone) and RSDP; the framebuffer
+  and SMBIOS go unanswered (named in galavm's log). Every pointer in a
+  response is an HHDM address.
+- **The memory map**: [0x1000, 0x9f000) usable (the page the kernel
+  starts its APs from is there), the legacy area reserved, galavm's
+  pages (tables, GDT, stack, responses) bootloader-reclaimable, the ACPI
+  tables ACPI-reclaimable, the kernel and modules
+  executable-and-modules, the rest usable; RAM over 3 GiB continues at
+  4 GiB (`memory.rs`).
+- **ACPI** (`acpi.rs`): an RSDP (revision 2), an XSDT, a MADT with one
+  local APIC per processor and a FADT whose PM timer is port 0x608, 32
+  bits. No DSDT (gala interprets no AML). Host tests parse them with the
+  kernel's own `boot::acpi`.
+- **The ports** (`devices.rs`): COM1 (the kernel's log, to galavm's
+  standard output; the line status always ready), QEMU's isa-debug-exit
+  (0xf4: galavm exits with `(code << 1) | 1`, as QEMU, so a scenario is
+  judged the same way on both), the debug console (0xe9, the event
+  stream, to a file with `--events`), the PM timer (the host's
+  monotonic clock at 3.579545 MHz), the CMOS clock (UTC, BCD), PCI
+  configuration (no devices). Every other port reads all ones, as an
+  empty bus does (the i8042 then reads as absent), and its first access
+  is logged (`galavm: port 0x..: a read of N byte(s) to a port galavm
+  does not model`), and so is any MMIO access outside RAM.
+- **The backends**: `kvm.rs` (rust-vmm's `kvm-ioctls`) makes the VM, its
+  in-kernel interrupt controller (each processor's local APIC: the
+  kernel's timer and IPIs; HLT stays in KVM), the RAM slots and the
+  BSP in the entry state, then runs it: port I/O to `devices`, a triple
+  fault, a failed entry or an exit it does not handle ends galavm with
+  the processor's registers on its log. gala's drivers poll, so no
+  I/O APIC or PIC is modelled. The WHP backend is ROADMAP HV step 2.
+- **Tests**: host tests (a synthetic kernel's requests answered, the
+  memory map, the page tables walked in software, gala's real kernel's
+  request block when it has been built, the ports, BLAKE2B's vectors);
+  `cargo xtask galavm-test <scenarios>` boots scenarios on KVM and
+  judges them as boot-test does (CI's Linux job).
+- **Limits**: one processor; no framebuffer, disk, network or input; a
+  scenario that boots through UEFI under QEMU boots here with
+  `noscreen`; the kernel and modules must fit below 3 GiB; KVM only.
+
 ## The web platform
 
 ROADMAP WA; docs/GALA_WEB.md has the commands, the files and the

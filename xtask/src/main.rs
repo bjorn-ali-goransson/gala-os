@@ -52,6 +52,7 @@ mod alloc_audit;
 mod clockcheck;
 mod diskimage;
 mod feed;
+mod galavm;
 mod gentrace;
 mod lint;
 mod lx_expect;
@@ -4483,6 +4484,7 @@ fn main() -> ExitCode {
             args[1..].iter().find(|a| !a.starts_with("--")).map(String::as_str),
         ),
         Some("um-test") => um_test(release),
+        Some("galavm-test") => galavm::galavm_test(args.get(1)),
         Some("x64emu-decode-check") => x64emu_check::decode_check(
             &root(),
             &args[1..].iter().filter(|a| !a.starts_with("--")).cloned().collect::<Vec<_>>(),
@@ -4862,6 +4864,9 @@ fn unit_tests() -> Result {
     run_cmd(cargo().args(["test", "--package", "schannel_tls"]))?;
     // The update feed's TUF metadata and the client's refusals (R8).
     run_cmd(cargo().args(["test", "--package", "tuf"]))?;
+    // galavm, gala's own virtual machine program (ROADMAP HV): its
+    // loader against the kernel's own parsers, its devices.
+    run_cmd(cargo().args(["test", "--package", "galavm"]))?;
     // The x86-64 interpreter: its unit tests and the native oracle
     // (ROADMAP WA milestone 2), then its decoder against objdump.
     run_cmd(cargo().args(["test", "--package", "x64emu"]))?;

@@ -1,0 +1,240 @@
+//! The I/O ports of galavm's machine: what gala's kernel touches on a PC
+//! with no devices it must drive (ARCHITECTURE "galavm"). Every port the
+//! kernel reads that galavm does not model answers all ones, as an empty
+//! ISA bus does, and is logged the first time, with its direction and
+//! width, so a kernel that waits on a device galavm lacks says which.
+//!
+//! - COM1 (0x3f8): the kernel's log, written to galavm's standard output;
+//!   the line status always says the transmitter is empty. No input yet.
+//! - QEMU's isa-debug-exit (0xf4): a write ends the machine with status
+//!   `(value << 1) | 1`, as QEMU does, so scenarios judge it the same way.
+//! - QEMU's debug console (0xe9): the event stream, to a file if asked.
+//! - The ACPI PM timer (0x608): 3.579545 MHz from the host's monotonic
+//!   clock, 32 bits.
+//! - The CMOS clock (0x70, 0x71): the host's UTC time, BCD, 24-hour.
+//! - PCI configuration mechanism #1 (0xcf8, 0xcfc): no devices (all ones).
+
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use crate::acpi::PM_TIMER_PORT;
+
+const COM1: u16 = 0x3f8;
+const DEBUG_EXIT: u16 = 0xf4;
+const DEBUGCON: u16 = 0xe9;
+const CMOS_INDEX: u16 = 0x70;
+const CMOS_DATA: u16 = 0x71;
+const PCI_ADDRESS: u16 = 0xcf8;
+const PM_TIMER_HZ: u128 = 3_579_545;
+
+/// What a port access asks the machine to do next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Continue,
+    /// isa-debug-exit: galavm exits with this status.
+    Exit(i32),
+}
+
+pub struct Ports {
+    serial: Box<dyn Write + Send>,
+    events: Option<Box<dyn Write + Send>>,
+    started: Instant,
+    cmos_index: u8,
+    scratch: u8,
+    pci_address: u32,
+    unknown: BTreeSet<(u16, bool)>,
+    /// Log lines galavm itself adds (unmodelled ports), written to the
+    /// serial output between the kernel's lines.
+    notes: Vec<String>,
+}
+
+impl Ports {
+    pub fn new(serial: Box<dyn Write + Send>, events: Option<Box<dyn Write + Send>>) -> Ports {
+        Ports {
+            serial,
+            events,
+            started: Instant::now(),
+            cmos_index: 0,
+            scratch: 0,
+            pci_address: 0,
+            unknown: BTreeSet::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    /// galavm's own lines so far (and clears them).
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
+    }
+
+    fn note_unknown(&mut self, port: u16, write: bool, width: usize) {
+        if self.unknown.insert((port, write)) {
+            self.notes.push(format!(
+                "galavm: port {port:#x}: {} of {width} byte(s) to a port galavm does not model ({})",
+                if write { "a write" } else { "a read" },
+                if write { "ignored" } else { "all ones" },
+            ));
+        }
+    }
+
+    /// An `out` of `data` (a string instruction's bytes for `rep outs`).
+    pub fn write(&mut self, port: u16, data: &[u8]) -> Action {
+        match port {
+            COM1 => {
+                let _ = self.serial.write_all(data);
+                let _ = self.serial.flush();
+            }
+            // The UART's other registers: the scratch register holds a
+            // byte; the rest (divisor, FIFO and line control) do nothing.
+            p if p == COM1 + 7 => self.scratch = data.last().copied().unwrap_or(0),
+            p if (COM1 + 1..COM1 + 7).contains(&p) => {}
+            DEBUG_EXIT => {
+                let value = i32::from(data.first().copied().unwrap_or(0));
+                return Action::Exit((value << 1) | 1);
+            }
+            DEBUGCON => {
+                if let Some(e) = self.events.as_mut() {
+                    let _ = e.write_all(data);
+                }
+            }
+            CMOS_INDEX => self.cmos_index = data.first().copied().unwrap_or(0) & 0x7f,
+            CMOS_DATA => {}
+            PCI_ADDRESS if data.len() == 4 => {
+                self.pci_address = u32::from_le_bytes(data.try_into().unwrap_or([0; 4]));
+            }
+            0xcfc..=0xcff => {}
+            // POST codes.
+            0x80 => {}
+            _ => self.note_unknown(port, true, data.len()),
+        }
+        Action::Continue
+    }
+
+    /// An `in` filling `data`.
+    pub fn read(&mut self, port: u16, data: &mut [u8]) {
+        let value: u64 = match port {
+            COM1 => 0,
+            // Line status: transmitter empty and idle (THRE, TEMT).
+            p if p == COM1 + 5 => 0x60,
+            p if p == COM1 + 7 => u64::from(self.scratch),
+            p if (COM1 + 1..COM1 + 7).contains(&p) => 0,
+            p if p == PM_TIMER_PORT => {
+                let ns = self.started.elapsed().as_nanos();
+                (ns * PM_TIMER_HZ / 1_000_000_000) as u64 & 0xffff_ffff
+            }
+            CMOS_DATA => u64::from(self.cmos()),
+            // No PCI device answers.
+            0xcf8..=0xcff => u64::MAX,
+            _ => {
+                self.note_unknown(port, false, data.len());
+                u64::MAX
+            }
+        };
+        let bytes = value.to_le_bytes();
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = bytes[i % 8];
+        }
+    }
+
+    fn cmos(&self) -> u8 {
+        let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let (y, mo, d, h, mi, s) = civil(secs);
+        let bcd = |v: u64| ((v / 10) << 4 | (v % 10)) as u8;
+        match self.cmos_index {
+            0x00 => bcd(s),
+            0x02 => bcd(mi),
+            0x04 => bcd(h),
+            0x07 => bcd(d),
+            0x08 => bcd(mo),
+            0x09 => bcd(y % 100),
+            0x32 => bcd(y / 100),
+            // Status A: no update in progress; B: 24-hour, BCD.
+            0x0a => 0x26,
+            0x0b => 0x02,
+            0x0d => 0x80,
+            _ => 0,
+        }
+    }
+}
+
+/// Seconds since 1970 as (year, month, day, hour, minute, second), UTC
+/// (the civil-from-days algorithm of the proleptic Gregorian calendar).
+fn civil(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y as u64, m as u64, d as u64, rem / 3600, rem / 60 % 60, rem % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Shared(Arc<Mutex<Vec<u8>>>);
+    impl Write for Shared {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn serial_exit_and_unknown_ports() {
+        let out = Shared::default();
+        let mut p = Ports::new(Box::new(out.clone()), None);
+        assert_eq!(p.write(COM1, b"gala: boot ok\n"), Action::Continue);
+        assert_eq!(out.0.lock().unwrap().as_slice(), b"gala: boot ok\n");
+        let mut lsr = [0u8];
+        p.read(COM1 + 5, &mut lsr);
+        assert_eq!(lsr[0] & 0x20, 0x20);
+        p.write(COM1 + 7, &[0x5a]);
+        p.read(COM1 + 7, &mut lsr);
+        assert_eq!(lsr[0], 0x5a);
+        // qemu_exit's success: QEMU's (code << 1) | 1.
+        assert_eq!(p.write(DEBUG_EXIT, &[0x10]), Action::Exit(33));
+        let mut b = [0u8; 2];
+        p.read(0x1234, &mut b);
+        p.read(0x1234, &mut b);
+        assert_eq!(b, [0xff, 0xff]);
+        let notes = p.take_notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("0x1234: a read of 2 byte(s)"));
+    }
+
+    #[test]
+    fn the_pm_timer_counts_at_its_rate() {
+        let mut p = Ports::new(Box::new(std::io::sink()), None);
+        let read = |p: &mut Ports| {
+            let mut b = [0u8; 4];
+            p.read(PM_TIMER_PORT, &mut b);
+            u32::from_le_bytes(b)
+        };
+        let a = read(&mut p);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let ticks = read(&mut p).wrapping_sub(a);
+        // 20 ms is 71591 ticks; the sleep may run long.
+        assert!((71_000..400_000).contains(&ticks), "{ticks}");
+    }
+
+    #[test]
+    fn civil_dates() {
+        assert_eq!(civil(0), (1970, 1, 1, 0, 0, 0));
+        // 2026-12-13 10:20:30 UTC.
+        assert_eq!(civil(1_797_157_230), (2026, 12, 13, 10, 20, 30));
+        assert_eq!(civil(951_782_400), (2000, 2, 29, 0, 0, 0));
+    }
+}

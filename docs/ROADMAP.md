@@ -239,6 +239,7 @@ has a section under "Open items".
 | AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 186 x64 scenarios run on it as ARM64 twins, 18 more as x64 code in the interpreter (`arm_x64_*`, XT); state dumps at a timeout; Linux programs run on aarch64 too (50 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: a real ARM64 machine |
 | VM | Virtual machines on gala | later | wanted, not scheduled (the owner); step 1: QEMU's emulation (TCG) as an ordinary program, a small Linux guest booted inside gala; step 2: gala as the hypervisor (VT-x/AMD-V, ARM's EL2) behind Linux's `/dev/kvm`, then the Windows Hypervisor Platform (`WinHvPlatform.dll`) |
 | WA | gala in a web browser: a WebAssembly backend | in progress | milestones 1 and 3 done (the NT layer and desktop built for WebAssembly, in Node and a browser page; gala's test programs in Node in CI); 2 and 4 under way (the x86-64 interpreter; GUI programs on the canvas, started from the desktop); 5 done: the page at gala-os.com/try/, the whole window, gala's desktop at the window's size (`presenter_size=`) |
+| HV | gala on Windows: gala.exe, its own virtual machine on Windows Hypervisor Platform | in progress | step 1 under way: `galavm` boots the kernel of an image tree on KVM as Limine would (the protocol, limine.conf's BLAKE2B, ACPI, the ports the kernel touches; `galavm-test`); next the Windows backend, then a screen, a disk, input and the network ("HV") |
 | XT | 64-bit Windows programs on ARM64 | in progress | x64 programs run on the aarch64 kernel, translated by the x64 JIT or in the interpreter (`arm_x64_*` twins); 32-bit x86 programs run there through WOW64, their code translated by the JIT's 32-bit front end, x87 in the interpreter's 32-bit mode (`arm_wow64_*` twins, `arm_x87_test`); next: x87 on NEON, the installers (Office's x86 installer) |
 | AN | Android applications | planned | binder, ART, SwiftShader graphics; x86_64 images first |
 
@@ -9420,6 +9421,50 @@ services), device passthrough (GPU's G3 note).
 
 **Done when**: each step's scenario passes; a Linux guest boots under
 QEMU with `/dev/kvm` and with `whpx`.
+
+### HV. gala on Windows: gala.exe, its own virtual machine
+
+**Goal**: on a Windows PC, gala is one program to double-click:
+`gala.exe` runs gala's real kernel in a virtual machine of its own on
+Windows Hypervisor Platform (the `WHv*` API Hyper-V offers programs),
+its desktop in a window, at the speed of hardware virtualization. No
+QEMU to install. QEMU stays the test machine (screen checks,
+snapshots, the devices gala's drivers are proven on, ARM64 by
+emulation); gala.exe is a second machine, so a scenario that passes on
+one and fails on the other is a bug in gala or in the machine. Later it
+lends the host's `System32` to gala, read-only, for the DLL swaps of OF's
+investigations (CLEAN_ROOM: run, never inspected or shipped).
+
+**Design** (ARCHITECTURE "galavm"): galavm is the bootloader and the
+machine together. It reads the image tree's limine.conf, checks every
+file's BLAKE2B as Limine does, loads the kernel and its modules and
+enters the kernel in the Limine protocol's state; the machine is RAM,
+local APICs (the hypervisor's), ACPI tables and the few I/O ports the
+kernel touches. gala's drivers poll, so no interrupt controller is
+modelled. One core, two backends: KVM on Linux (CI runs it: the Linux
+runners have KVM) and WHP on Windows.
+
+**Steps** (each test first):
+1. galavm on KVM boots program scenarios that need no screen, disk or
+   network (`cargo xtask galavm-test`, in CI). Under way: the loader,
+   the ACPI tables, the ports and the KVM run loop are written, the
+   loader is host-tested against the kernel's own parsers and its real
+   request block; no KVM boot has run yet (this item's sessions had no
+   `/dev/kvm`: CI's runners are the first).
+2. The WHP backend: `galavm.exe` built for Windows (freestanding, as
+   gala's programs are, `WinHvPlatform.dll` by `raw-dylib`), the same
+   core; checked on a Windows machine with the Windows Hypervisor
+   Platform feature on (GitHub's Windows runners may not have it).
+3. A screen and input: a framebuffer in the Limine response and a
+   window on the host showing it; the keyboard and mouse as the i8042
+   the kernel polls. Screen scenarios on galavm.
+4. A disk (virtio-blk on a file) and the network (virtio-net, the host's
+   network through a user-mode stack); the installed disk boots.
+5. More than one processor (the MADT lists them, the kernel starts
+   them itself, as it does those Limine misses).
+6. `gala.exe`: galavm with the release's image inside, a first-run
+   disk, the window; the host's `System32` lent read-only for DLL
+   swaps.
 
 ### HW. A real laptop: gala on hardware, waiting for updates
 

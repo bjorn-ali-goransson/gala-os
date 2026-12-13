@@ -189,6 +189,7 @@ jobs:
           cargo clippy -p xtask -- -D warnings
           cargo clippy -p kernel --lib --features hosted -- -D warnings
           cargo clippy -p um -- -D warnings
+          cargo clippy -p galavm --tests -- -D warnings
           cargo clippy -p galapkg --tests -- -D warnings
           cargo clippy -p setup --tests -- -D warnings
           cargo clippy -p wsl --lib --tests -- -D warnings
@@ -247,6 +248,8 @@ jobs:
           path: user/lx/bin
       - name: Unit tests, gala-um and replay (the boots run in the boot jobs, WebAssembly in the wasm job)
         run: cargo xtask test --no-boot --no-wasm
+      - name: Scenarios on galavm, gala's own virtual machine program (KVM; ROADMAP HV)
+        run: cargo xtask galavm-test hello,kernel32_test,thread_test,exception_test
       - name: Checked-in test binaries match their sources
         run: cargo xtask export-tests && git diff --exit-code user/bin
       - name: Generated vtable tracing matches its sources
