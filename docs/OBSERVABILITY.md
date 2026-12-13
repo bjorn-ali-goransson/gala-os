@@ -1736,9 +1736,9 @@ at all -- the case a server boot from a USB has.
 process. When the process ends with that exception's code (unhandled),
 `crash report:` lines give the code and its name, the thread, the
 personality and session, the address as module+offset (the executable or
-an image view), what was read/written/executed, the registers and the
-top eight stack words, each named by module when it points into an
-image; then the eight words at each general register that points to
+an image view) and the function it is in, what was
+read/written/executed, the registers and the top eight stack words, each
+named by module and function when it points into an image; then the eight words at each general register that points to
 readable memory (`[ebx] ...`: the fields of the object a bad pointer was
 read from), and of the next 128 stack words those that point into an
 image (`[esp+0x0dc] 0x77fdf7 (setup.exe+0x37fdf7), in

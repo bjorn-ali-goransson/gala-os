@@ -15442,6 +15442,16 @@ const BASE_SCENARIOS: &[Scenario] = &[
              (access violation) in thread",
             "(crash.exe+0x",
             "writing address 0x0",
+            // The fault names the function it is in as well as where it
+            // happened, that entry being the address an instruction
+            // breakpoint can be pointed at and the fault address not.
+            // Both offsets are spelled out, which nothing else here
+            // does, because the fault's line is the only line this
+            // clause can be read off: every other line that carries one
+            // is a scanned stack value, and the assertion below passes
+            // on those alone. `crash.exe` is checked in, so the pair is
+            // the same in every run; it changes when the program does.
+            "(crash.exe+0x2180), in crash.exe+0x19d0, writing address 0x0",
             // What is at the address: nothing, which is what says the
             // pointer was never memory (`crash_region` is the other
             // answer).

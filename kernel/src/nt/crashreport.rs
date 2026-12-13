@@ -952,6 +952,31 @@ impl fmt::Display for At {
 /// this process has mapped.
 pub(crate) struct Entry(Option<(Module, u64)>);
 
+/// An address named by module and offset, and the function it is in:
+/// `0x... (m+0x1234), in m+0x1200`. Both halves are wanted wherever an
+/// address is code -- the second is the one an instrument can be armed
+/// on (`function_entry`).
+pub(crate) struct Named(At, Entry);
+
+impl Named {
+    /// Reads the program's memory (the exception table), so never in a
+    /// log line's arguments: WORKFLOW "Lock-order checking".
+    pub(crate) fn of(process: &Process, addr: u64) -> Named {
+        let module = module_at(process, addr);
+        let entry = match &module {
+            Some(m) => Entry::of(process, function_entry(process, m, addr)),
+            None => Entry(None),
+        };
+        Named(At(addr, module), entry)
+    }
+}
+
+impl fmt::Display for Named {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", self.0, self.1)
+    }
+}
+
 impl Entry {
     pub(crate) fn of(process: &Process, at: u64) -> Entry {
         Entry(if at == 0 { None } else { module_at(process, at).map(|m| (m, at)) })
@@ -1439,8 +1464,12 @@ pub fn continued(process: &Process) {
 /// another status).
 pub fn report(process: &Process, note: &Note, status: NtStatus) {
     // Modules first (the views' lock), then the lines (the console's).
-    let at = At(note.regs.ip(), module_at(process, note.regs.ip()));
-    let stack = note.stack.map(|v| v.map(|v| At(v, module_at(process, v))));
+    // The fault's address and each word at the stack pointer, with the
+    // function each is in: a fault is reported so that something can be
+    // armed next, and a function's entry is what `watch_kind=exec`
+    // takes. Read here, before any line is formatted.
+    let at = Named::of(process, note.regs.ip());
+    let stack = note.stack.map(|v| v.map(|v| Named::of(process, v)));
     let (code, name) = (note.status.0, exception_name(note.status));
     if status == note.status {
         info!(
