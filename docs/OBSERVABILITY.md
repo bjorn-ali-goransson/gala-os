@@ -1967,10 +1967,10 @@ process, stays where it is and gets a line of its own, with what its
 parameters describe and where it happened:
 
 ```
-exception note: crash.exe (pid 4) thread 12 took an unhandled 0xc06d007e (delay-loaded DLL not found: gala_missing.dll ordinal 4660) at 0x140001174 (crash.exe+0x1174) too, and the crash report is not written from it: the process ends with 0xc06d007f (delay-loaded function not found), which thread 8 took
-exception note:   thread 12 came through 6 frames, the walk stopping at no return address: the stack's end
-exception note:     frame 0: 0x140001174 (crash.exe+0x1174)
-exception note:     frame 1: 0x1400011e0 (crash.exe+0x11e0)
+exception note: crash.exe (pid 4) thread 12 took an unhandled 0xc06d007e (delay-loaded DLL not found: gala_missing.dll ordinal 4660) at 0x1400015a4 (crash.exe+0x15a4) too, and the crash report is not written from it: the process ends with 0xc06d007f (delay-loaded function not found), which thread 8 took
+exception note:   thread 12 came through 2 frames, the walk stopping at no return address: the stack's end
+exception note:     frame 0: 0x1400015a4 (crash.exe+0x15a4), in crash.exe+0x1500
+exception note:     frame 1: 0x140001626 (crash.exe+0x1626), in crash.exe+0x15d0
 ```
 
 so an exception that happened and ended nothing is still named
@@ -1979,7 +1979,10 @@ come with it**: ntdll walked them when it looked for a handler, and the
 note has held them all along, so printing them costs nothing and the
 line alone would be worth little -- an address inside a third party's
 DLL names nothing by itself, and the call path into it is what says
-whose call reached it. Word's start-up is the case that asks for it: the
+whose call reached it. Each frame names the function it is in as well,
+as a crash report's do and for the same reason: a path through a third
+party's DLL is then also a list of addresses an instruction breakpoint
+can be put on. Word's start-up is the case that asks for it: the
 fault that ends it is inside the Vulkan driver, in a thread whose note
 no report is written from (ROADMAP OF). The clause
 after the code is one piece of text (`About`) shared by the three lines
@@ -2036,18 +2039,31 @@ the process still runs (scenario `cxx_throw`, and ODT's setup.exe in
   data looks like, so frames no function entry was found for (unwound by
   the return address on the stack, as Windows does) are named too --
   `N frames unwound (M of them with no unwind data found), K handlers
-  asked`. On ARM64 such a frame ends the search instead, so M stays 0
-  there; in 32-bit code every registration names a handler, so the two
+  asked`. In 32-bit code every registration names a handler, so the two
   counts are equal. Scenario `crash_raise`.
 - Then the chain itself, for 64-bit code: `the walk stopped at <why>`
   (the stack's end -- no return address or the stack's base -- or where
   it could go no further: a frame off the stack, no unwind data) and
-  `frame <i>: <module>+<offset>` for the first 12, innermost first, each
-  saying whether no unwind data was found for it and whether its handler
-  was asked and passed the exception on. This is ntdll's own unwind, not
-  the report's guess from stack values, so it tells a derailed walk (a
-  frame whose "return address" is a stack address) from a sound one, and
-  names the image whose unwind data was missed. Word's 0xe0000002 reads
+  `frame <i>: <address> (<module>+<offset>), in <module>+<offset>` for
+  the first 12, innermost first, each saying whether no unwind data was
+  found for it and whether its handler was asked and passed the
+  exception on. This is ntdll's own unwind, not the report's guess from
+  stack values, so it tells a derailed walk (a frame whose "return
+  address" is a stack address) from a sound one, and names the image
+  whose unwind data was missed.
+
+  The clause after the comma is the function the frame is **in**, which
+  is not the same address as the frame itself and is the more useful of
+  the two: the frame's own address is where the call would have returned
+  to, and a walk that is on its way to ending the process never returns
+  there, so no breakpoint on it would ever be reached. The function's
+  entry is reached -- once per call -- which makes every frame of a
+  report an address `watch=<module>+<offset> watch_kind=exec` can be
+  pointed at to read the registers an ancestor frame passed down. It is
+  the lower bound of the `.pdata` entry the frame's pc fell in, which is
+  the function's entry wherever its code is in one piece; for a function
+  split across code ranges it is the entry of the range, and for a frame
+  whose unwind data was not found there is no clause at all. Word's 0xe0000002 reads
   as 12 frames to the stack's end with four of WWLIB's own handlers
   asked and declining, which is what moved ROADMAP OF's blocker from
   "our unwinder" to "what MSO decided to raise".

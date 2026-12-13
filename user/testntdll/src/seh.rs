@@ -656,7 +656,12 @@ pub(crate) fn dispatch_frames(record: *mut u8, context: *mut u8, walk: &mut crat
             walk.ended = crate::END_OFF_STACK;
             break;
         }
-        walk.frame(frame_ctx.get(CTX_RIP), !entry.is_null(), handler != 0);
+        // The function the frame is in, as `.pdata` bounds it below:
+        // an address an instrument can be pointed at, which the return
+        // address is not (the walk never returns to it).
+        // SAFETY: a resolved entry of the image's exception directory.
+        let at = if entry.is_null() { 0 } else { base + u64::from(unsafe { (*entry).begin }) };
+        walk.frame(frame_ctx.get(CTX_RIP), at, handler != 0);
         if handler != 0 {
             let mut frame_ctx = frame_ctx;
             let mut dc = DispatcherContext {
