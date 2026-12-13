@@ -800,6 +800,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("usb_input", "user32.dll", "Windows/System32"),
     ("usb_input", "gdi32.dll", "Windows/System32"),
     ("console_window", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    // UAC's consent prompt (uac_consent_yes, uac_consent_no): runas_test's
+    // child is a console program, started elevated in a console window.
+    ("uac_consent", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("uac_consent", "user/bin/conhost.exe", "Windows/System32"),
+    ("uac_consent", "user32.dll", "Windows/System32"),
+    ("uac_consent", "gdi32.dll", "Windows/System32"),
     ("sshd_server", "user/sshd/logs-placeholder.txt", "ProgramData/ssh/logs"),
     ("sshd_sftp", "target/prebuilt/openssh/OpenSSH-Win64/sftp-server.exe", "Windows/System32"),
     // Legacy scp (`scp -O`) runs `scp -t`/`scp -f` through the users'
@@ -6708,6 +6714,10 @@ fn named_only(name: &str) -> bool {
 /// Boot tests that boot through UEFI, so that path stays covered.
 const UEFI_SCENARIOS: &[&str] = &[
     "presenter_test",
+    // A framebuffer for UAC's consent prompt (the keyboard and mouse
+    // answer it).
+    "uac_consent_yes",
+    "uac_consent_no",
     // Booted from its disk's EFI system partition (DISK_BOOT_SCENARIOS).
     "boot_from_disk",
     "install_to_disk",
@@ -10705,14 +10715,57 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
-        // "runas" by the boot user (UAC's filtered token): UAC would prompt;
-        // gala has no prompt and declines, recorded (user/runas_test).
+        // "runas" by the boot user (UAC's filtered token) on a machine with
+        // no screen: no consent prompt can be shown, so it is declined as
+        // a cancelled one, recorded (user/runas_test; nt::elevate).
         name: "runas_declined",
         cmdline: "qemu_exit run=runas_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
+            ": asking the user",
+            "elevate: request 1: no prompt can be shown on session",
+            r#"ledger: {"service":"shell32.dll!ShellExecute(runas: no screen for the prompt)","what":"unsupported""#,
             "runas_test: not elevated (type 3): runas declined",
-            r#"ledger: {"service":"shell32.dll!ShellExecute(runas: elevation prompt)","what":"unsupported""#,
+            "runas_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // "runas" by the boot user with a screen: UAC's consent prompt,
+        // answered Yes from the keyboard (SCREEN_SCENARIOS: Left, Enter).
+        // The program starts with the full token in a console window of
+        // its own, and the caller gets its handle (user/runas_test;
+        // docs/SECURITY.md "Elevation").
+        name: "uac_consent_yes",
+        cmdline: "qemu_exit wallpaper=night run=runas_test.exe args=yes",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "elevate: request 1: ",
+            ": asking the user",
+            "elevate: request 1: the consent prompt is up on session",
+            "xtask: screen ok",
+            "allowed by the user (a key, after",
+            "desktop: started ",
+            "starts elevated once its console window is ready (host pid",
+            ") in its console window (console ",
+            "runas_test: not elevated (type 3): the prompt said yes: an elevated child (type 2)",
+            "runas_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The same answered No: Esc the first time, a click on No the
+        // second (ShellExecuteW): ERROR_CANCELLED and SE_ERR_ACCESSDENIED.
+        name: "uac_consent_no",
+        cmdline: "qemu_exit wallpaper=night run=runas_test.exe args=no",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "elevate: request 1: the consent prompt is up on session",
+            "declined by the user (a key, after",
+            "elevate: request 2: the consent prompt is up on session",
+            "declined by the user (a click, after",
+            "xtask: screen ok",
+            "runas_test: not elevated (type 3): the prompt said no: runas declined",
             "runas_test: ok",
             "exited with status 0x00000000",
         ],
@@ -17061,6 +17114,10 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("persist_nvme", "persist_test"),
     ("runas_declined", "runas_test"),
     ("uac_system", "uac_test"),
+    ("uac_consent_yes", "runas_test"),
+    ("uac_consent_yes", "uac_consent"),
+    ("uac_consent_no", "runas_test"),
+    ("uac_consent_no", "uac_consent"),
     ("reparse_test_user", "reparse_test"),
     ("handover_disk", "persist_test"),
     ("persist_partition", "persist_test"),
@@ -18239,6 +18296,8 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("console_window", "needs a screen (the console window is on the desktop)"),
     ("start_menu", "needs a screen (the start menu is on the desktop)"),
     ("cmd_prompt", "needs a screen (the start menu and the console window are on the desktop)"),
+    ("uac_consent_yes", "needs a screen (UAC's consent prompt is on the desktop)"),
+    ("uac_consent_no", "needs a screen (UAC's consent prompt is on the desktop)"),
     ("desktop_at_boot", "needs a screen (the desktop the boot ends on)"),
     ("install_to_disk", "a disk and two boots (the installer, then the installed disk)"),
     ("linux_menu", "needs a screen (the start menu) and Linux programs (no LX in gala-um yet)"),
@@ -23057,6 +23116,53 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("office_word", OFFICE_WORD_SCREEN),
     ("office_excel", OFFICE_EXCEL_SCREEN),
     ("start_menu", START_MENU_SCREEN),
+    // UAC's consent prompt (kernel/src/nt/desktop/consent.rs): the
+    // dialog (456 x 262) in the middle of the 1280 x 800 screen, at
+    // (412, 269): its amber band on top, Yes (accent) at (20, 208) and No
+    // at (234, 208), each 202 x 32; the focus ring two pixels wide just
+    // outside the focused button.
+    (
+        "uac_consent_yes",
+        ScreenCheck {
+            marker: "elevate: request 1: the consent prompt is up",
+            steps: &[
+                ScreenStep {
+                    after: "",
+                    input: &[],
+                    pixels: &[
+                        PixelCheck::At(412 + 228, 269 + 6, 0xf9c74f),
+                        PixelCheck::At(412 + 30, 269 + 212, 0x005fb8),
+                        // The focus starts on No.
+                        PixelCheck::At(412 + 232, 269 + 224, 0x1b1b1b),
+                        // The taskbar, dimmed behind it (light otherwise).
+                        PixelCheck::AnyIn(300, 776, 20, 8, 0x6e6f72),
+                    ],
+                },
+                ScreenStep {
+                    after: "",
+                    input: &["sendkey left"],
+                    pixels: &[PixelCheck::At(412 + 18, 269 + 224, 0x1b1b1b)],
+                },
+                ScreenStep { after: "", input: &["sendkey ret"], pixels: &[] },
+            ],
+        },
+    ),
+    (
+        "uac_consent_no",
+        ScreenCheck {
+            marker: "elevate: request 1: the consent prompt is up",
+            steps: &[
+                ScreenStep { after: "", input: &["sendkey esc"], pixels: &[] },
+                ScreenStep {
+                    // From the middle of the screen (640, 400), where the
+                    // pointer starts, to No's middle (747, 493), a click.
+                    after: "elevate: request 2: the consent prompt is up",
+                    input: &["mouse_move 107 93", "mouse_button 1", "mouse_button 0"],
+                    pixels: &[],
+                },
+            ],
+        },
+    ),
     ("cmd_prompt", CMD_PROMPT_SCREEN),
     ("desktop_at_boot", DESKTOP_AT_BOOT_SCREEN),
     // gala in WebAssembly (wasm::WASM_SCENARIOS): the same desktop, in Node.

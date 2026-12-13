@@ -5046,7 +5046,23 @@ SECURITY.md phase S1 holds the model; the kernel side is
     BUILTIN\Administrators enabled and not deny-only (SYSTEM's, the full
     token), 0 otherwise. The `process ... starting at` line ends in `,
     elevated token` and the `process start` event carries `"elevated"`
-    for a process whose primary token is elevated.
+    for a process whose primary token is elevated. Elevating is the
+    kernel's (`nt::elevate`, GalaElevate 0x7f6d, in AppInfo's role): a
+    request with the full half of the asker's split token (primary, its
+    own lineage) waits in a per-session queue for UAC's consent prompt,
+    which the desktop shell draws (`desktop::consent`: dimmed screen,
+    all input to it, injected input refused); on Yes the kernel starts
+    the program in the asker's session (`action::start_in_window_as`:
+    a console program in a console window of its own, its conhost under
+    the same token) and hands the asker the process
+    (`process::launch_process`, so a program that ends at once still
+    has a handle); on No the asker hears STATUS_CANCELLED. No prompt
+    can be shown where nothing shows the desktop, or only a test
+    presenter (bare, `noscreen`, the web build): declined at once.
+    Invariants: one prompt per session at a time; a request's asker
+    hears exactly one outcome (`Reply::finish` keeps the first); the
+    prompt's answer is handed to `nt::elevate` outside the desktop's
+    lock (`take_consent_answer`).
   - **TokenLinkedToken** (`TokenData::linked`, `query_linked`): a handle
     (TOKEN_ALL_ACCESS) to a new token object holding the other token of
     the pair, in a lineage of its own; a primary token for a caller with
@@ -14256,10 +14272,13 @@ windows can use them too.
   elevation as SECURITY.md "Elevation" designs it: a caller whose token
   is elevated (TokenElevation, read through advapi32 loaded on first
   use) gets the program started with that token, no prompt; any other
-  caller gets ERROR_CANCELLED with hInstApp (ShellExecuteW's result)
-  SE_ERR_ACCESSDENIED, as a cancelled UAC prompt answers, recorded as
-  `shell32.dll!ShellExecute(runas: elevation prompt)` (`runas_test`,
-  `wow64_runas_test`, `runas_declined`). Documents run their
+  caller asks the kernel (GalaElevate), which shows UAC's consent
+  prompt and waits: Yes starts the program elevated (hProcess its
+  handle), No is ERROR_CANCELLED with hInstApp (ShellExecuteW's result)
+  SE_ERR_ACCESSDENIED, as Windows answers a cancelled prompt; a
+  standard user's (credentials) and a prompt that cannot be shown are
+  declined the same way, recorded (`runas_test`, `wow64_runas_test`,
+  `runas_declined`, `uac_consent_yes`, `uac_consent_no`). Documents run their
   association's command ("The file explorer", Opening a file); other
   verbs and URLs are SE_ERR_NOASSOC, recorded. DragQueryFileW/
   DragQueryPoint/DragFinish read a DROPFILES block (wide or ANSI names);

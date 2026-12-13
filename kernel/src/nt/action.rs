@@ -756,8 +756,31 @@ pub fn start_linux(session: u32, r: desktop::linux::Request) {
 /// (`console_host_ended`). A console program's process id is therefore
 /// its host's (the program's own is logged when it starts).
 fn start_in_window(path: &'static str, args: &str) -> Result<u64, NtStatus> {
+    start_in_window_as(path, args, None, None)
+}
+
+/// `start_in_window` under primary token `token` (None: the boot user's),
+/// the console's host under it too (an elevated program's console is
+/// not a process the filtered token may write to, as on Windows).
+/// `reply` (UAC's GalaElevate, `nt::elevate`) hears the program's
+/// process once it is started, or why it was not: at once for a GUI
+/// program, when its console window is ready for a console one. On an
+/// error returned here `reply` has heard nothing: the caller tells it.
+pub fn start_in_window_as(
+    path: &'static str,
+    args: &str,
+    token: Option<super::object::ObjectRef>,
+    reply: Option<crate::mm::heap::KArc<super::elevate::Reply>>,
+) -> Result<u64, NtStatus> {
     if !super::process::is_console_program(path)? {
-        return start_path(path, args, None);
+        let Some(reply) = reply else { return start_path(path, args, token) };
+        let process = super::process::launch_process(path, args, token, None).inspect_err(|e| {
+            crate::warn!("desktop: cannot start {path}: {e:?}");
+        })?;
+        let pid = process.id;
+        crate::info!("desktop: started {path} (pid {pid})");
+        reply.finish(Ok(process));
+        return Ok(pid);
     }
     let Some(host) = first_existing(CONHOST_EXE) else {
         crate::warn!("desktop: no conhost.exe for {path}'s console window ({CONHOST_EXE:?})");
@@ -785,7 +808,7 @@ fn start_in_window(path: &'static str, args: &str) -> Result<u64, NtStatus> {
     // Reserved before the host starts, so that a host already idle cannot
     // find the list without room for its program.
     WAITING.lock().try_reserve(1).map_err(|_| NtStatus::NO_MEMORY)?;
-    let host_pid = start_path(host, host_args, None)?;
+    let host_pid = start_path(host, host_args, token.clone())?;
     let id = session.id;
     let waiting = Waiting {
         host: host_pid,
@@ -793,6 +816,8 @@ fn start_in_window(path: &'static str, args: &str) -> Result<u64, NtStatus> {
         args: owned,
         session,
         since: super::platform::monotonic_ns(),
+        token,
+        reply,
     };
     WAITING.lock().try_push(waiting).map_err(|_| NtStatus::NO_MEMORY)?;
     crate::info!(
@@ -810,6 +835,10 @@ struct Waiting {
     session: crate::mm::heap::KArc<super::conhost::Session>,
     /// When it began to wait (monotonic ns).
     since: u64,
+    /// Its primary token (None: the boot user's) and who hears of its
+    /// start (`start_in_window_as`).
+    token: Option<super::object::ObjectRef>,
+    reply: Option<crate::mm::heap::KArc<super::elevate::Reply>>,
 }
 
 static WAITING: crate::sync::IrqMutex<Vec<Waiting>> = crate::sync::IrqMutex::new(Vec::new());
@@ -828,9 +857,10 @@ pub fn console_host_idle(pid: u64) {
     let args = core::str::from_utf8(&waiting.args).unwrap_or("");
     let id = waiting.session.id;
     let path = waiting.path;
-    let started = super::process::launch(path, args, None, Some(waiting.session));
-    let (child, status) = match started {
+    let started = super::process::launch_process(path, args, waiting.token, Some(waiting.session));
+    let (child, status) = match &started {
         Ok(child) => {
+            let child = child.id;
             crate::info!(
                 "desktop: started {path} (pid {child}) in its console window (console {id}, host pid {pid} ready after {ms} ms)"
             );
@@ -843,6 +873,9 @@ pub fn console_host_idle(pid: u64) {
             (0, e.0)
         }
     };
+    if let Some(reply) = waiting.reply {
+        reply.finish(started);
+    }
     crate::events::emit(
         crate::events::Category::Console,
         "program start",
@@ -865,6 +898,9 @@ pub fn console_host_ended(pid: u64) {
     };
     let ms = super::platform::monotonic_ns().saturating_sub(waiting.since) / 1_000_000;
     let id = waiting.session.id;
+    if let Some(reply) = &waiting.reply {
+        reply.finish(Err(NtStatus::PROCESS_IS_TERMINATING));
+    }
     crate::warn!(
         "desktop: {} not started: its console host (pid {pid}, console {id}) ended after {ms} ms, before its window was ready",
         waiting.path
