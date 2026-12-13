@@ -854,6 +854,26 @@ fn query_token(a: &Args) -> Res<NtStatus> {
         3 | 7 | 8 | 9 | 10 | 12 | 15 | 18 | 20 | 21 | 23 | 24 | 26 | 27 | 29 | 32 => {
             return pass(NT_QUERY_INFORMATION_TOKEN, a, &[K::H, K::U, K::U, K::U, K::U]);
         }
+        // TOKEN_LINKED_TOKEN: a HANDLE (x64 8 bytes, x86 4).
+        19 => {
+            if length < 4 {
+                if ret != 0 {
+                    mem::put32(ret, 4)?;
+                }
+                return Ok(STATUS_BUFFER_TOO_SMALL);
+            }
+            let mut handle = 0u64;
+            let mut n = 0u32;
+            let args = [token, class.into(), (&raw mut handle) as u64, 8, (&raw mut n) as u64];
+            let status = syscall(NT_QUERY_INFORMATION_TOKEN, &args);
+            if status == 0 {
+                mem::put32(buffer, handle as u32)?;
+            }
+            if ret != 0 {
+                mem::put32(ret, 4)?;
+            }
+            return Ok(status);
+        }
         _ => return no_class(b"wow64.dll!NtQueryInformationToken(class)", class),
     };
     variable(

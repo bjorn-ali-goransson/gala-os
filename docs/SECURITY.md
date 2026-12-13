@@ -22,7 +22,7 @@ are unrelated.)
 
 | Phase | Tests | State | Left |
 |---|---|---|---|
-| **S1** Tokens in the kernel, elevation | `token_test`, `runas_test`, `runas_declined` | done | NtAccessCheck, NtImpersonateThread, NtAdjustGroupsToken; split administrator tokens and UAC's prompt ("Elevation") |
+| **S1** Tokens in the kernel, elevation | `token_test`, `runas_test`, `runas_declined`, `uac_test` | done | NtAccessCheck, NtImpersonateThread, NtAdjustGroupsToken; UAC's prompt ("Elevation") |
 | **S2** Descriptors kept on objects | `security_test` | done | SetSecurityInfo of an unprotected DACL does not re-apply inheritance; SACLs kept, no auditing |
 | **S3** Access checks at open, a second account | `access_test` | done for files, keys, named objects | processes and threads (NtOpenProcess/NtOpenThread grant what is asked), pipes and other devices, traversal |
 | **S4** Logons and per-user processes | `logon_test`, `system_test`, `lsa_test`, `profile_test`; `sshd_login`, `sshd_password` | sshd's key and password logins work | logon rights enforced for ordinary accounts; NetUserAdd; KERB_S4U_LOGON; untrusted callers' S4U tokens should be identification-level; the account key is readable by programs |
@@ -94,13 +94,20 @@ User Account Control as Microsoft documents it ("How User Account
 Control works", TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, ShellExecuteEx),
 for the accounts gala has:
 
-- **No split tokens.** Windows gives an administrator who logs on with
-  UAC on two linked tokens, a filtered one (TokenElevationTypeLimited)
-  and the full one (TokenElevationTypeFull, TokenLinkedToken). gala's
-  accounts are standard users (the boot user `gala`, scenario accounts)
-  and SYSTEM (`as=system`), so every token is TokenElevationTypeDefault
-  (1) and there is no linked token. UAC counts as on (EnableLUA's
-  default; gala seeds no policy).
+- **The boot user's split token.** Windows gives an administrator who
+  logs on with UAC on two linked tokens in two logon sessions, a
+  filtered one (TokenElevationTypeLimited, 3: Administrators deny-only,
+  Medium) and the full one (TokenElevationTypeFull, 2: Administrators
+  enabled, High, an administrator's privileges), each reaching the other
+  through TokenLinkedToken. The boot user `gala` is such an
+  administrator: its programs run with the filtered token. Without
+  SeTcbPrivilege, TokenLinkedToken gives an identification-level token,
+  which cannot open anything nor start a program, so the only way to
+  the full token is an elevation. Scenario accounts (LogonUserW's) are
+  standard users and SYSTEM (`as=system`) is not split: their tokens are
+  TokenElevationTypeDefault (1), with no linked token. UAC counts as on
+  (EnableLUA's default; gala seeds no policy). Tests: `uac_test` (the
+  boot user), `uac_system`.
 - **TokenElevation** is 1 for a token holding BUILTIN\Administrators
   enabled (not deny-only): SYSTEM's, a copy or duplicate of it; 0 for a
   standard user's and for a restricted token whose Administrators group
@@ -126,9 +133,12 @@ for the accounts gala has:
 - **Observability**: the `process ... starting at` line names an
   elevated primary token (`, elevated token`), the `process start` event
   carries `"elevated"`.
-- Not modelled: an administrator account with a filtered token and its
-  linked full token, the consent prompt (consent.exe) and AppInfo's
-  creation of the elevated process, the `requireAdministrator` manifest
+- Not modelled: the consent prompt (consent.exe) and AppInfo's
+  creation of the elevated process (ROADMAP UAC's next step), a logon
+  of an administrator other than the boot user (LogonUserW's tokens are
+  not split), the boot user's membership of Administrators in the
+  account database (its tokens carry it; NetUserGetLocalGroups does
+  not), "Local account and member of Administrators group" (S-1-5-114), the `requireAdministrator` manifest
   level (CreateProcess's ERROR_ELEVATION_REQUIRED), UAC virtualization:
   ROADMAP "UAC" plans them.
 

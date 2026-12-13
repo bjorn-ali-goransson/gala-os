@@ -5032,14 +5032,29 @@ SECURITY.md phase S1 holds the model; the kernel side is
     BUILTIN\Administrators, an owner group, Everyone, Authenticated
     Users, the System label; the system logon session 0x3e7, session 0;
     LocalSystem's privileges, enabled as in a service.
-  - **Elevation** (SECURITY.md "Elevation"): no token is split, so
-    TokenElevationType is 1 (default) for all; TokenElevation
-    (`TokenData::elevated`) is 1 when the token holds
-    BUILTIN\Administrators enabled and not deny-only (SYSTEM's), 0
-    otherwise (the boot user's, a restricted token whose Administrators
-    group was made deny-only). The `process ... starting at` line ends
-    in `, elevated token` and the `process start` event carries
-    `"elevated"` for a process whose primary token is elevated.
+  - **Elevation** (SECURITY.md "Elevation"): the boot user is an
+    administrator with UAC on, so its token above is the filtered one of
+    a split pair: BUILTIN\Administrators deny-only (listed after
+    BUILTIN\Users), TokenElevationType 3 (limited). Its linked full
+    token (`TokenData::boot_user_full`) is in its own logon session
+    (FULL_LOGON_ID 0x2a3b5, the same logon SID): Administrators enabled
+    and the owner, the High label, an elevated administrator's 24
+    privileges (SeChangeNotify, SeImpersonate, SeCreateGlobal enabled),
+    a default DACL of GA to Administrators and SYSTEM, GR|GX to the logon
+    SID, TokenElevationType 2. Every other token is type 1 (default).
+    TokenElevation (`TokenData::elevated`) is 1 when the token holds
+    BUILTIN\Administrators enabled and not deny-only (SYSTEM's, the full
+    token), 0 otherwise. The `process ... starting at` line ends in `,
+    elevated token` and the `process start` event carries `"elevated"`
+    for a process whose primary token is elevated.
+  - **TokenLinkedToken** (`TokenData::linked`, `query_linked`): a handle
+    (TOKEN_ALL_ACCESS) to a new token object holding the other token of
+    the pair, in a lineage of its own; a primary token for a caller with
+    SeTcbPrivilege enabled, else an impersonation token at
+    identification level, which opens nothing and never becomes a
+    primary token (so it starts nothing). STATUS_NO_SUCH_LOGON_SESSION
+    for a token that is not split. wow64.dll narrows the handle to 4
+    bytes (`uac_test`, `uac_system`).
 - **Impersonation**: a thread may hold an impersonation token
   (`NtThread::impersonation`): NtSetInformationThread
   ThreadImpersonationToken (impersonation tokens only), and

@@ -1005,6 +1005,13 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("profile_test", "userenv.dll", "Windows/System32"),
     ("profile_test", "user/access_test/access_test.regseed", "registry"),
     ("profile_test", "user/profile_test/note.txt", "Users/gala/Documents"),
+    // UAC's split token (user/uac_test).
+    ("uac_test", "ntdll.dll", "Windows/System32"),
+    ("uac_test", "kernel32.dll", "Windows/System32"),
+    ("uac_test", "advapi32.dll", "Windows/System32"),
+    ("uac_test", "secur32.dll", "Windows/System32"),
+    ("uac_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("uac_test", "bcrypt.dll", "Windows/System32"),
     ("token_test", "ntdll.dll", "Windows/System32"),
     ("token_test", "kernel32.dll", "Windows/System32"),
     ("token_test", "advapi32.dll", "Windows/System32"),
@@ -4044,6 +4051,7 @@ const USER_PROGRAMS: &[&str] = &[
     "hosthttp_test",
     "winhttp_cb_test",
     "runas_test",
+    "uac_test",
     "combase_test",
     "consolerun",
     "reparse_test",
@@ -10623,6 +10631,31 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["wow64_office_k32_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // UAC's split token (user/uac_test; docs/SECURITY.md "Elevation"):
+        // the boot user is an administrator with UAC on, its programs run
+        // with the filtered token, linked to the full one.
+        name: "uac_test",
+        cmdline: "qemu_exit run=uac_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "uac_test: split token: elevation type 3, linked type 2 at identification level, \
+             another logon session",
+            "uac_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // SYSTEM's token is not split: no linked token.
+        name: "uac_system",
+        cmdline: "qemu_exit as=system run=uac_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "uac_test: not a split token (type 1): no linked token",
+            "uac_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // ShellExecute's "runas" by an elevated caller (SYSTEM): no
         // prompt, the child starts with the caller's token, elevated
         // (user/runas_test; docs/SECURITY.md "Elevation").
@@ -10672,13 +10705,13 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
-        // "runas" by the boot user, a standard user: UAC would prompt;
+        // "runas" by the boot user (UAC's filtered token): UAC would prompt;
         // gala has no prompt and declines, recorded (user/runas_test).
         name: "runas_declined",
         cmdline: "qemu_exit run=runas_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
-            "runas_test: not elevated (type 1): runas declined",
+            "runas_test: not elevated (type 3): runas declined",
             r#"ledger: {"service":"shell32.dll!ShellExecute(runas: elevation prompt)","what":"unsupported""#,
             "runas_test: ok",
             "exited with status 0x00000000",
@@ -17027,6 +17060,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("disk_reset_nvme", "disk_test"),
     ("persist_nvme", "persist_test"),
     ("runas_declined", "runas_test"),
+    ("uac_system", "uac_test"),
     ("reparse_test_user", "reparse_test"),
     ("handover_disk", "persist_test"),
     ("persist_partition", "persist_test"),
