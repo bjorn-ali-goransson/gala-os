@@ -2529,15 +2529,20 @@ Every other instrument here answers a question about **calls**: which
 were made, what they were answered, which path led to one. This answers
 one about **data** -- what wrote this address, and from where -- which no
 count of calls can reach, because the write that matters is an ordinary
-instruction in a program's own code and makes no call at all.
+instruction in a program's own code and makes no call at all. The same
+four registers break on an instruction instead of on an access, which
+answers the other half of it: what a function was handed, before it had
+done anything with it.
 
 `watch=<address>[:<n>]` puts a hardware watchpoint on an address in every
 user thread (`kernel/src/nt/watch.rs`). `watch_len=<1|2|4|8>` says how
 many bytes of it (8 by default; the processor requires the address to be
 a multiple of the length, and the arming line says so when it is not),
-and `watch_kind=write|rw` whether reads count too (writes only by
-default: a read says nothing about how the value got there). `n` is how
-many writes are reported, 4 by default.
+and `watch_kind=write|rw|exec` what is watched: writes (the default -- a
+read says nothing about how the value got there), reads as well, or the
+**instruction** at the address, which `watch_len=` has no part in because
+a breakpoint on one is a single byte. `n` is how many hits are reported,
+4 by default.
 
 ```
 watch: 8 bytes at 0x30000000, reported the first 4 times they are written
@@ -2548,19 +2553,46 @@ watch:   stack: (2 of the 128 words above its stack pointer are in an image, 2 n
 watch: 3 writes to 0x30000000 in all, 3 of them reported
 ```
 
-The address is the instruction **after** the write: a debug trap is a
-trap and not a fault, so the write has happened by the time anything
-hears of it, which is what makes the value at the address readable and
-the instruction one past. The stack lines are the same scan a capture
-takes ("Stack captures" above), so a word may be a return address, a
-saved pointer, or a number that happens to land in an image -- and the
-path they name is what answers "who".
+The address is the instruction **after** the write: a data watchpoint's
+trap is a trap and not a fault, so the write has happened by the time
+anything hears of it, which is what makes the value at the address
+readable and the instruction one past. The stack lines are the same scan
+a capture takes ("Stack captures" above), so a word may be a return
+address, a saved pointer, or a number that happens to land in an image --
+and the path they name is what answers "who".
+
+`watch_kind=exec` is the other way round. The breakpoint is a fault taken
+**before** the instruction runs, so the address reported is the
+instruction itself and the registers are what it is about to work with:
+
+```
+watch: the instruction at 0x30000000, reported the first 4 times it is reached
+watch: rip reached 0x30000000 in watch_test.exe (pid 4), the 1 time so far
+watch:   rax=0x00000000001ff5d0 rbx=0x0000000000000000 rcx=0x00000000deadbeef rdx=0x0000000000001000
+watch:   rsi=0x0000000030000000 rdi=0x00000000deadbeef rbp=0x0000000000000000 rsp=0x00000000001ff598
+watch:   r8 =0x0000000000000000 r9 =0x00000000001ff588 r10=0xffffffffffffffff r11=0x0000000000000246
+watch:   r12=0x0000000000000000 r13=0x0000000000000000 r14=0x0000000000000000 r15=0x0000000000000000
+watch:   stack: [rsp+0x000] 0x140001769 (watch_test.exe+0x1769)
+watch: 0x30000000 was reached 3 times in all, 3 of them reported
+```
+
+The register lines are a crash report's, printed by the same code
+(`abi::x64::register_lines`), so a dump reads the same wherever it came
+from. That a program reaches such a breakpoint more than once is the
+whole measurement of the resume flag: a fault answered by returning to
+the same instruction would be taken again at once and the thread would
+never move, so the kernel sets RFLAGS.RF on the way back (ARCHITECTURE
+"Watchpoints"). Scenario `kernel_watch_exec` watches four bytes of code
+a test program writes and calls three times with a known argument, and
+checks that argument in the dump's rcx -- the breakpoint is only worth
+anything if the registers at it are the caller's.
 
 **The program is never told.** The trap is answered in the kernel and the
 thread resumes, so a program that never asked to be watched behaves as it
-would have; scenario `kernel_watch` measures that by watching a program
-that writes the address three times and then exits 0, which it could not
-do if the trap were delivered. The kernel takes the last debug register
+would have; scenarios `kernel_watch`, `kernel_watch_exec` and
+`kernel_watch_module` measure that by watching a program that reaches the
+address three times and then exits 0, which it could not do if the trap
+were delivered. The kernel takes the last debug register
 (DR3) and leaves DR0-DR2 to the program, but a program that arms its own
 watchpoints replaces the whole set (NtSetContextThread takes all six) and
 takes the kernel's with it -- the two are not meant to be used at once.
@@ -2576,12 +2608,35 @@ That route is closed for the scenarios that show a window. `office_word`,
 framebuffer those windows need, and a UEFI boot cannot be snapshotted at
 all (WORKFLOW "Machine snapshots"), so there is no way to hand `watch=`
 a heap address of Word's: the table the crash report's `read as an index`
-line names is at a different address in the run that watches it. What
-does hold still across runs of those scenarios is a **code** address --
-`Mso30win32client.dll+0xbec66` is the same in every run -- so what would
-reach Word's table is breaking on an instruction rather than on data,
-which the same four registers do (RW bits 00) and this does not implement
-yet (ROADMAP O1).
+line names is at a different address in the run that watches it.
+
+What does hold still is a **code** address, and `watch=<module>+<offset>`
+is how to say one. An image's base is not the same in two runs (an
+alternative base is assigned by load order), so the offset in the module
+is the part worth writing down -- `Mso30win32client.dll+0xbeae0` is the
+same in every run. The module is matched as `stack_from=` matches one:
+any module whose name has that text in it, case ignored. The first
+process to map it fixes the address, and the run says which:
+
+```
+watch: the instruction at testdll.dll+0x0, reported the first 4 times it is reached, from the moment a process maps that module
+watch: testdll.dll+0x0 is 0x3ff7ffff0000 in loader_test.exe (pid 4), which is what this run watches
+watch: armed in 1 of the 1 live threads of loader_test.exe (pid 4). A thread already running takes it at its next switch, so an address it reaches before then is missed; threads made after this are armed as they start
+watch: nothing reached the instruction at 0x3ff7ffff0000 in this run
+```
+
+Three limits of that form, each said in the log rather than left to be
+noticed. A thread already running takes the watch at its next switch, so
+an address it reaches in between is missed. Only a mapped view of an
+image is seen this way (`section::map_view`), which is every DLL but not
+a program's own executable, mapped as the process is built. And a module
+no process mapped leaves the run with nothing watched at all, which the
+end of the run says outright (`no process mapped a module whose name
+has ... in it`) -- without that line a run that watched nothing and a run
+where nothing was reached read the same. Scenario `kernel_watch_module`
+measures all of it on a DLL at an offset that is never executed (the
+image's first byte, a header), so the resolution and the arming are what
+it checks and `nothing reached` is the expected end.
 
 Where no debug registers can be armed -- gala-um and the browser have
 none of their own to lend a guest thread, and an x64 process on the

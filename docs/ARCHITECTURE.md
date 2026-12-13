@@ -3376,18 +3376,31 @@ back as STATUS_SINGLE_STEP, with DR6 naming which of the four matched.
   reads it into the thread's record (`platform::note_debug_status`), the
   handler clears it in the CONTEXT, and NtContinue puts that back -- so a
   second trap on the same watchpoint is told from the first.
-- A debug trap is a trap and not a fault: the access has happened and the
-  reported address is the instruction after it, which is why
-  `TrapKind::SingleStep` resumes the thread where the record says. Vector
-  1 had no arm in that match before watchpoints, so a debug trap would
-  have been reported as an access violation at whatever address a
+- A data watchpoint's trap is a trap and not a fault: the access has
+  happened and the reported address is the instruction after it, which is
+  why `TrapKind::SingleStep` resumes the thread where the record says.
+  Vector 1 had no arm in that match before watchpoints, so a debug trap
+  would have been reported as an access violation at whatever address a
   register held.
-- The kernel arms one of its own to answer "who wrote this address"
-  (`watch=`, OBSERVABILITY "Watchpoints the kernel arms"), and that one
-  is invisible to the program: the trap is answered in the kernel, which
-  records the write and the writer's stack, and the thread resumes. It
-  takes DR3 and leaves DR0-DR2 to the program; a program that arms its
-  own replaces the whole record and takes the kernel's with it.
+- An instruction breakpoint -- the same four registers with RW 00, one
+  byte, and no alignment to keep -- is the other way round: a fault,
+  taken before the instruction runs, with the interrupted instruction
+  pointer still on it. Returning there as it stands faults again and the
+  thread never moves, so whoever answers one sets RFLAGS.RF on the way
+  back (`TrapFrame::resume_past_breakpoint`); the processor clears RF
+  once that instruction retires, so the next pass over the address traps
+  as this one did.
+- The kernel arms one of its own to answer "who wrote this address", and
+  with RW 00 "what are the registers at this instruction" (`watch=`,
+  OBSERVABILITY "Watchpoints the kernel arms"), and that one is invisible
+  to the program: the trap is answered in the kernel, which records the
+  access and the stack it came from, and the thread resumes. It takes DR3
+  and leaves DR0-DR2 to the program; a program that arms its own replaces
+  the whole record and takes the kernel's with it. Where the address is
+  named by module and offset there is nothing to arm until the module is
+  mapped: the process that maps it fixes the address, and the threads it
+  already has are armed then (`nt::thread::arm_debug_regs`), which is a
+  switch late for one already running.
 - Only the x86-64 kernel can arm them. gala-um and the browser have no
   debug registers of their own to lend a guest thread, and the aarch64
   kernel's x64 processes run interpreted; there a thread may still hold a

@@ -1845,7 +1845,7 @@ fn on_user_exception<T: super::abi::UserTrap>(frame: &mut T, cr2: Option<u64>) {
             // instruction after the write, so a program that never asked
             // to be watched is never told that it was (`nt::watch`).
             if let Some(process) = current()
-                && super::watch::took(&process, frame.ip(), frame.ip_name(), frame.sp())
+                && super::watch::took(&process, frame)
             {
                 return;
             }

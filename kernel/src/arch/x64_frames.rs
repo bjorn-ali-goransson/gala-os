@@ -367,6 +367,14 @@ pub struct TrapFrame {
 
 use crate::arch::trap::{CpuMode, FaultAccess, TrapKind};
 
+/// RFLAGS.RF, the resume flag: an instruction breakpoint is a fault and
+/// not a trap, so the interrupted rip is still on the instruction that
+/// matched and returning there would match again, forever. RF set on the
+/// way back tells the processor to let that one instruction through; it
+/// clears RF itself once the instruction retires, so the next one to
+/// reach the address traps as this one did.
+const RESUME_FLAG: u64 = 1 << 16;
+
 impl TrapFrame {
     /// x86-64: the frame of a trap from 64- or 32-bit user code with the
     /// registers `regs` (gala-um's faults).
@@ -436,6 +444,13 @@ impl TrapFrame {
     /// The interrupted flags.
     pub fn flags(&self) -> u64 {
         self.rflags
+    }
+
+    /// Resumes past the instruction the trap interrupted rather than on
+    /// it (`RESUME_FLAG`), which is what an instruction breakpoint needs
+    /// of whoever answers it (`nt::watch`).
+    pub fn resume_past_breakpoint(&mut self) {
+        self.rflags |= RESUME_FLAG;
     }
 
     /// The interrupted code's registers.
