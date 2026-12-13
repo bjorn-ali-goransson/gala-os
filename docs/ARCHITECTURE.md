@@ -2285,6 +2285,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `display=virtio` | the screen is the first virtio-gpu instead of the bootloader's framebuffer (`display=fb`, the default); without one the framebuffer is used ("Plan: graphics and GPU", G1) |
 | `profile=server` | never bring up the graphical interface: nothing draws a desktop even with a screen (each session's keeps its windows, shown by none), `console=` starts no console window (ROADMAP SD) |
 | `net_echo` | start the network card and serve one TCP echo connection on port 7 (scenario `net_echo`) |
+| `afd_slow_serve=<ms>` | a socket request holds its place that much longer once its server has looked at the socket and found nothing, which widens the window a readiness change arriving in is given up on unless the place records the sweep that came by ("Sockets"): the race is then a scenario (`afd_slow_serve`) rather than something CI meets once in several runs. It slows every request that waits, so a program with timeouts of its own may give up under it rather than hang (OpenSSH does, in `sshd_forward`) |
 | `netreset=<n>` | the network card is reset under the driver after the n-th frame sent (driver recovery test) |
 | `diskreset=<n>` | the n-th disk request has the device reset under the driver just after it is posted (driver recovery test) |
 | `gputrace` | log every virtio-gpu command and its result (`gputrace: SET_SCANOUT -> Ok(())`) |
@@ -10734,9 +10735,20 @@ endpoint's I/O completion port.
   STATUS_CANCELLED, unless the serve finished it after all, which is
   then reported instead (one more cancel counted than happened). A
   handover stops the programs and the network first, so it carries no
-  half-served request. `events=net` says "afd cancelled a request being
-  served", and -- for what should not happen -- "afd lost the place of a
-  request" and "afd carried an endpoint with a request being served".
+  half-served request. A sweep that comes by while a place is taken
+  serves nothing of that request's kind, so what it came for -- the
+  socket became ready, a request queued behind that one -- would go
+  undone: it marks the place (`Slot::wanted`), and the thread serving
+  that request looks again instead of putting it back queued. The window
+  the mark closes is between a look that found nothing and the place
+  going back: a readiness change that arrives there is the last the
+  socket reports, so without the mark nothing ever comes back to the
+  request and it pends for ever (`afd_slow_serve=<ms>` holds every place
+  open across that window, and the scenario of the same name walks into
+  it every time). `events=net` says "afd cancelled a request being
+  served" and "afd looks at a request again" (that mark, read), and --
+  for what should not happen -- "afd lost the place of a request" and
+  "afd carried an endpoint with a request being served".
 - **An endpoint learns its socket before the stack can report on it**:
   BIND, CONNECT, ACCEPT and AcceptEx store the new socket id under the
   endpoint's socket lock held across the stack call that makes it, so

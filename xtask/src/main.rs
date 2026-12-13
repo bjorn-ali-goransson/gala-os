@@ -1513,6 +1513,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("sshfwd_test", "ntdll.dll", "Windows/System32"),
     ("sshfwd_test", "kernel32.dll", "Windows/System32"),
     ("sshfwd_test", "ws2_32.dll", "Windows/System32"),
+    ("afd_slow_serve", "ntdll.dll", "Windows/System32"),
+    ("afd_slow_serve", "kernel32.dll", "Windows/System32"),
+    ("afd_slow_serve", "ws2_32.dll", "Windows/System32"),
     ("udp_test", "ntdll.dll", "Windows/System32"),
     ("udp_test", "kernel32.dll", "Windows/System32"),
     ("udp_test", "ws2_32.dll", "Windows/System32"),
@@ -6821,6 +6824,7 @@ const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("usb_net", "net: echo listening on port 7", NetClient::Echo),
     ("arm_net_echo", "net: echo listening on port 7", NetClient::Echo),
     ("winsock_test", "winsock_test: listening on port 7", NetClient::Echo),
+    ("afd_slow_serve", "winsock_test: listening on port 7", NetClient::Echo),
     ("udp_echo", "udp_test: listening on port 7", NetClient::Udp),
     ("handover_net", "handover_net_test: listening on port 7", NetClient::HandoverNet),
     ("handover_net_uefi", "handover_net_test: listening on port 7", NetClient::HandoverNet),
@@ -9017,6 +9021,30 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=sshfwd_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["sshfwd_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The readiness change that arrives while a request's place
+        // is held. `afd_slow_serve` holds every place 50 ms after its
+        // server has looked at the socket and found nothing, and this
+        // echo server waits for a client the host connects, sends from
+        // and shuts down, so every change it waits for lands inside
+        // that window. A sweep that comes by there serves nothing of
+        // the request's kind, the place being taken, and the stack
+        // reports a socket's readiness once, as a change: unless the
+        // place records that a sweep came by, the request goes back to
+        // queued and nothing ever comes back to it. Without
+        // `Slot::wanted` this hangs in the first request that waits,
+        // every time (ARCHITECTURE "Sockets").
+        name: "afd_slow_serve",
+        cmdline: "qemu_exit run=winsock_test.exe args=serve afd_slow_serve=50",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "afd: a serve that waits holds its place 50 ms longer",
+            "winsock_test: echoed 65536 bytes",
+            "xtask: net client: echo ok",
+            "winsock_test: ok",
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         name: "winsock_test",

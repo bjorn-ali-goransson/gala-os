@@ -53,6 +53,11 @@ pub fn full_dump() {
     crate::nt::ledger::dump();
     // Armed registry change notifications and who waits on them.
     crate::nt::regnotify::dump();
+    // The socket requests still pending on each endpoint, how long they
+    // have waited and whether a thread is serving one: a request that
+    // never completes leaves a thread waiting on an event and nothing
+    // else (OBSERVABILITY "The state dump").
+    crate::nt::afd::dump();
     // C:'s write-back: what is dirty, the syncs by cause, throttling.
     if crate::nt::persist::has_area() {
         info!("statedump: persist: {}", crate::nt::persist::WritebackStats);

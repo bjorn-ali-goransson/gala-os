@@ -1585,7 +1585,18 @@ a new line, since QEMU's end can cut the guest's last one off):
    that has waited there two hundred times), the ledger, every registry change
    notification armed (`statedump: registry watch pid P key K
    subordinate S filter F tree T waiting N (B thread-bound) change kept
-   C`: who waits on which key), C:'s write-back (`statedump: persist:
+   C`: who waits on which key), every socket request still pending
+   (`statedump: afd: socket S: N pending, P poll(s)`, then a line for
+   each: `statedump: afd:   request 1 connect queued for 133367 ms`,
+   with `being served` in place of `queued` while a thread is in it, and
+   `, a sweep came by while it was served` where that happened, ARCHITECTURE "Sockets"; `statedump: afd:
+   no socket request pending` when there is none. A request that pends
+   and never completes leaves a thread waiting on an event and nothing
+   else, and the flight recorder's last lines name the system call, not
+   the queue: these name the endpoint, the kind and the age, and a
+   request whose socket simply has nothing to say looks exactly like one
+   nothing is ever coming back to until the age says which it is),
+   C:'s write-back (`statedump: persist:
    write-back every N ms: syncs <cause> K, ...; D pages dirty now, at
    most M (limit L); T calls throttled`), each Linux thread (`lx: pid P thread
    T (core C): mask .. pending .. process pending .. blocked|running`),
