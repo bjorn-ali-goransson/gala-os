@@ -40,16 +40,20 @@ fn galavm_binary() -> PathBuf {
 }
 
 /// Runs galavm on `tree` until it exits or `timeout` passes: (its exit
-/// code, None when killed; its standard output, the serial log).
+/// code, None when killed; its standard output, the serial log). The
+/// kernel's events (debugcon) go to `events`.
 fn run(
     tree: &Path,
     timeout: std::time::Duration,
     log: &Path,
+    events: &Path,
 ) -> Result<(Option<i32>, String, f64)> {
     let t0 = Instant::now();
     let mut child = Command::new(galavm_binary())
         .arg("--tree")
         .arg(tree)
+        .arg("--events")
+        .arg(events)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
@@ -112,11 +116,29 @@ pub fn galavm_test(filter: Option<&String>) -> Result {
             Some(&tree),
         )?;
         let log = dir.join(format!("{}.log", s.name));
-        let (status, serial, secs) = run(&tree, crate::scenario_timeout(s.name), &log)?;
+        let events = dir.join(format!("{}.events.jsonl", s.name));
+        let (status, serial, secs) = run(&tree, crate::scenario_timeout(s.name), &log, &events)?;
         let facts = RunFacts { iso: None, secs: Some(secs) };
         match crate::judge(s, status, status.is_none(), &serial, &facts) {
             Ok(()) => eprintln!("xtask: galavm test {:<20} ok  ({secs:.1}s)", s.name),
             Err(e) => {
+                // What explains it, as boot-test shows a failed boot's: the
+                // serial log, its addresses named, the triage.
+                eprintln!(
+                    "----- {} serial output on galavm ({}) -----\n{}\n-----",
+                    s.name,
+                    log.display(),
+                    serial.trim_end()
+                );
+                eprint!("{}", crate::symbolize(false, &serial));
+                let events = fs::read_to_string(&events).ok();
+                let facts = crate::triage::Facts {
+                    scenario: s.name,
+                    verdict: Some(&e),
+                    secs: Some(secs),
+                    host: Some(crate::host_facts()),
+                };
+                eprint!("{}", crate::triage::triage(&serial, events.as_deref(), &facts));
                 eprintln!(
                     "xtask: galavm test {:<20} FAILED: {e} (serial log: {})",
                     s.name,

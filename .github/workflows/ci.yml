@@ -249,7 +249,17 @@ jobs:
       - name: Unit tests, gala-um and replay (the boots run in the boot jobs, WebAssembly in the wasm job)
         run: cargo xtask test --no-boot --no-wasm
       - name: Scenarios on galavm, gala's own virtual machine program (KVM; ROADMAP HV)
+        id: galavm
         run: cargo xtask galavm-test hello,kernel32_test,thread_test,exception_test
+      - name: Keep what explains a galavm failure (the serial logs, the events)
+        if: failure() && steps.galavm.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: galavm-failed
+          path: |
+            target/failed/
+            target/galavm/*.log
+            target/galavm/*.jsonl
       - name: Checked-in test binaries match their sources
         run: cargo xtask export-tests && git diff --exit-code user/bin
       - name: Generated vtable tracing matches its sources
