@@ -1587,9 +1587,9 @@ a new line, since QEMU's end can cut the guest's last one off):
    subordinate S filter F tree T waiting N (B thread-bound) change kept
    C`: who waits on which key), every socket request still pending
    (`statedump: afd: socket S: N pending, P poll(s)`, then a line for
-   each: `statedump: afd:   request N recv queued for M ms`, `being
-   served` while a thread is in it, and `, a sweep came by while it was
-   served` where that happened, ARCHITECTURE "Sockets"; `statedump: afd:
+   each: `statedump: afd:   request 1 connect queued for 133367 ms`,
+   with `being served` in place of `queued` while a thread is in it, and
+   `, a sweep came by while it was served` where that happened, ARCHITECTURE "Sockets"; `statedump: afd:
    no socket request pending` when there is none. A request that pends
    and never completes leaves a thread waiting on an event and nothing
    else, and the flight recorder's last lines name the system call, not
