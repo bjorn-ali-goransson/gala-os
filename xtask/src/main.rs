@@ -28969,6 +28969,16 @@ mod release_tree_tests {
         assert!(m.iter().all(|f| iso.contains(f)));
         assert!(iso.contains(&("testdll.dll", "gala")));
     }
+
+    #[test]
+    fn a_downloadable_image_carries_the_release_gala_setup_installs() {
+        // As install_to_disk's image does: C:\gala\release.tar.
+        let installer = installer_modules(false);
+        assert!(installer.contains(&(INSTALL_RELEASE_TAR, "gala")));
+        assert!(extra_modules("install_to_disk").contains(&(INSTALL_RELEASE_TAR, "gala")));
+        // aarch64 has no release tree of its own yet.
+        assert!(installer_modules(true).is_empty());
+    }
 }
 
 /// What `cargo xtask iso` runs without a command line: a few programs that
@@ -28978,6 +28988,15 @@ const DEMO_CMDLINE: &str = "run=hello.exe,go_hello.exe,go_goroutines.exe";
 /// virtio-gpu (QEMU `virt`'s firmware gives no framebuffer), hello.exe's
 /// ARM64 build (the Go programs are x64's).
 const DEMO_CMDLINE_AARCH64: &str = "display=virtio run=hello.exe";
+
+/// What every image `cargo xtask iso` writes carries for `gala setup`
+/// (ROADMAP IN step 4a): the release it installs, `C:\gala\release.tar`
+/// (INSTALL_RELEASE_TAR, made from the image's own build). x86_64's only:
+/// the release tree is x64's (`release-tree`), so an aarch64 image has
+/// none yet and `gala setup` there says it found no release.
+fn installer_modules(aarch64: bool) -> Vec<(&'static str, &'static str)> {
+    if aarch64 { Vec::new() } else { vec![(INSTALL_RELEASE_TAR, "gala")] }
+}
 
 /// `cargo xtask iso [--arch x86_64|aarch64] [--name N] [--scenario S]
 /// [--file PATH[=DIR]]... [kernel cmdline...]`: a bootable hybrid ISO
@@ -29036,6 +29055,11 @@ fn iso(release: bool, args: &[String]) -> Result {
         build_kernel_aarch64(release)?;
     }
     let mut modules: Vec<(&str, &str)> = image_modules(&cmdline, scenario.as_deref())?;
+    for module in installer_modules(aarch64) {
+        if !modules.contains(&module) {
+            modules.push(module);
+        }
+    }
     modules.extend(files.iter().map(|(path, dir)| (path.as_str(), dir.as_str())));
     let path = make_iso(release, &format!("gala-{name}"), &cmdline.join(" "), &modules)?;
     println!("xtask: wrote {} (kernel command line: {})", path.display(), cmdline.join(" "));

@@ -9352,8 +9352,10 @@ volume instead).
    item SD), installing into free space, every step as events, an answer
    file for unattended runs (Windows' autounattend is the model).
    Waiting (the owner): what installing from a USB stick needs, in order:
-   a. The downloadable images carry the release tar (only
-      `install_to_disk`'s does), so `gala setup` has a release to copy.
+   a. Done for x86_64: every image `cargo xtask iso` writes carries
+      the release tar (`C:\gala\release.tar`, `installer_modules`), so
+      `gala setup` has a release to copy. Open: aarch64's (the release
+      tree, `release-tree`, is x64's only).
    b. A way to start it from the desktop: an "Install gala" entry in the
       start menu, then the graphical installer (gala has no interactive
       prompt, item CP, and the boot menu's command line is sealed, R8).

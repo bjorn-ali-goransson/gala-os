@@ -2183,6 +2183,9 @@ bucket's `images/latest/` (public at
 `https://updates.gala-os.com/images/latest/`): `gala-<arch>.iso`, then its
 `.sha256` and `.commit`, overwriting the previous build (only the latest
 is kept), `Cache-Control: no-cache` so the domain's cache revalidates.
+An x86_64 image carries the release `gala setup` installs,
+`C:\gala\release.tar` (made from the image's own build, about 24 MiB;
+ROADMAP IN step 4).
 A newer run cancels an older one still running, and each job downloads
 its image back and checks the checksum. It runs in the `release` environment, with
 `release.yml`'s R2 variables and secrets. The aarch64 demo is
