@@ -3475,12 +3475,31 @@ back as STATUS_SINGLE_STEP, with DR6 naming which of the four matched.
   reads it into the thread's record (`platform::note_debug_status`), the
   handler clears it in the CONTEXT, and NtContinue puts that back -- so a
   second trap on the same watchpoint is told from the first.
-- A debug trap is a trap and not a fault: the access has happened and the
-  reported address is the instruction after it, which is why
-  `TrapKind::SingleStep` resumes the thread where the record says. Vector
-  1 had no arm in that match before watchpoints, so a debug trap would
-  have been reported as an access violation at whatever address a
+- A data watchpoint's trap is a trap and not a fault: the access has
+  happened and the reported address is the instruction after it, which is
+  why `TrapKind::SingleStep` resumes the thread where the record says.
+  Vector 1 had no arm in that match before watchpoints, so a debug trap
+  would have been reported as an access violation at whatever address a
   register held.
+- An instruction breakpoint -- the same four registers with RW 00, one
+  byte, and no alignment to keep -- is the other way round: a fault,
+  taken before the instruction runs, with the interrupted instruction
+  pointer still on it. Returning there as it stands faults again and the
+  thread never moves, so whoever answers one sets RFLAGS.RF on the way
+  back (`TrapFrame::resume_past_breakpoint`); the processor clears RF
+  once that instruction retires, so the next pass over the address traps
+  as this one did.
+- The kernel arms one of its own to answer "who wrote this address", and
+  with RW 00 "what are the registers at this instruction" (`watch=`,
+  OBSERVABILITY "Watchpoints the kernel arms"), and that one is invisible
+  to the program: the trap is answered in the kernel, which records the
+  access and the stack it came from, and the thread resumes. It takes DR3
+  and leaves DR0-DR2 to the program; a program that arms its own replaces
+  the whole record and takes the kernel's with it. Where the address is
+  named by module and offset there is nothing to arm until the module is
+  mapped: the process that maps it fixes the address, and the threads it
+  already has are armed then (`nt::thread::arm_debug_regs`), which is a
+  switch late for one already running.
 - Only the x86-64 kernel can arm them. gala-um and the browser have no
   debug registers of their own to lend a guest thread, and the aarch64
   kernel's x64 processes run interpreted; there a thread may still hold a
@@ -10831,12 +10850,32 @@ endpoint's I/O completion port.
   pointer, posted to the port as the packet's context).
 - **Completion**: a request is tried at once if no earlier request of
   the same kind is pending (order per kind is kept). Otherwise it
-  completes in the `net` thread's notify hook (`try_complete`), under
-  the endpoint's pending lock: perform the operation, write the
-  IO_STATUS_BLOCK, set the event, signal the endpoint (unless
-  FILE_SKIP_SET_EVENT_ON_HANDLE), post (key, ApcContext, status,
-  information) to the port. **Lock order: pending, then the endpoint's
-  socket slot, the stack, the address space, the dispatcher.**
+  completes in the `net` thread's notify hook (`try_complete`):
+  perform the operation, write the IO_STATUS_BLOCK, set the event,
+  signal the endpoint (unless FILE_SKIP_SET_EVENT_ON_HANDLE), post
+  (key, ApcContext, status, information) to the port. **Lock order:
+  pending, then the endpoint's socket slot, the stack, the address
+  space, the dispatcher.**
+- **A request is served with the endpoint's pending lock let go**
+  (`afd::Slot`): serving a request copies the program's memory -- its
+  buffers and its IO_STATUS_BLOCK -- and a copy makes a page that is not
+  there, which reads the file or the disk and waits, so no lock may be
+  held over it ("Lock discipline"). That lock is also what keeps the
+  requests of one kind in order, so the thread serving one takes the
+  request out of the FIFO and leaves a marker in its place: the place is
+  still taken, so a later request of the same kind waits behind it, the
+  stream is still consumed in the order it was asked for, and no second
+  thread serves the same request. A completion is reported before its
+  place goes, so the completions of one kind are reported in that order
+  too. The marker carries the request's process and IO_STATUS_BLOCK,
+  because a cancel that arrives while the request is served matches on
+  those and is answered when the serve ends: the request is reported
+  STATUS_CANCELLED, unless the serve finished it after all, which is
+  then reported instead (one more cancel counted than happened). A
+  handover stops the programs and the network first, so it carries no
+  half-served request. `events=net` says "afd cancelled a request being
+  served", and -- for what should not happen -- "afd lost the place of a
+  request" and "afd carried an endpoint with a request being served".
 - **An endpoint learns its socket before the stack can report on it**:
   BIND, CONNECT, ACCEPT and AcceptEx store the new socket id under the
   endpoint's socket lock held across the stack call that makes it, so
@@ -22622,9 +22661,10 @@ New code follows them; old code is brought in line (ROADMAP R1).
     which thread (`lockdep: thread N copies user memory while holding
     X`). A path that is not ready for it says so where it is, with a
     `sync::lockdep::UserMemoryUnchecked` guard that turns the check off
-    for this CPU while it lives (`nt::afd`'s three, the only ones:
-    ROADMAP "Stopgaps"); the invariant still holds for such a path, a
-    copy that does wait panics as before. The check looks at the copying
+    for this CPU while it lives; no path has one now (`nt::afd`'s three
+    were the last, and went when it learned to serve a request with its
+    lock let go: "AFD"), and the invariant held for them anyway, a copy
+    that does wait panicking as before. The check looks at the copying
     thread's own locks: a slot whose holder is another thread is a lock
     carried across a switch, which the two checks above report where it
     happens, and one has been seen at a copy all the same (ROADMAP

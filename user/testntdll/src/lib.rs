@@ -65,13 +65,14 @@ mod unimplemented;
 /// - `no_entry`: frames no function entry was found for, unwound by the
 ///   return address on the stack as Windows does. They can have no
 ///   handler, so a walk that asked none and found no entries says the
-///   unwind data was not found, not that the code had no handler. (On
-///   ARM64 such a frame ends the search instead, so the count stays 0
-///   there; for 32-bit code it has no meaning.)
-/// - `ips`, `kept`, `no_data`, `asked`: the chain itself, the first
-///   `WALK_FRAMES` frames, so the report can name the frame the unwind
-///   data was missing for rather than only count it. 32-bit code leaves
-///   these empty: its registration list is reported from the TEB32.
+///   unwind data was not found, not that the code had no handler. (For
+///   32-bit code it has no meaning.)
+/// - `ips`, `entries`, `kept`, `no_data`, `asked`: the chain itself, the
+///   first `WALK_FRAMES` frames, so the report can name the frame the
+///   unwind data was missing for rather than only count it, and name the
+///   function each frame is in and not only the address it would have
+///   returned to. 32-bit code leaves these empty: its registration list
+///   is reported from the TEB32.
 /// - `ended`: why the walk stopped, which tells the stack's end from a
 ///   chain that derailed.
 /// - `vectored`, `continued`: vectored exception handlers asked before
@@ -94,6 +95,13 @@ pub struct Walk {
     /// pointer, `kept` of them filled (u64 first, so the record's layout
     /// is the same whatever the word size).
     pub ips: [u64; WALK_FRAMES],
+    /// The function entry of each kept frame: the lower bound of the
+    /// `.pdata` entry the frame's pc fell in, 0 where none was found
+    /// (which `no_data` says too). The return addresses in `ips` are
+    /// addresses the walk never comes back to, so an instrument cannot
+    /// be pointed at one; a function entry is an address it can be
+    /// pointed at (`watch=<module>+<offset>`, OBSERVABILITY).
+    pub entries: [u64; WALK_FRAMES],
     pub frames: u32,
     pub handlers: u32,
     pub no_entry: u32,
@@ -127,16 +135,19 @@ pub const END_STACK_BASE: u32 = 3;
 pub const END_NO_DATA: u32 = 4;
 
 impl Walk {
-    /// Record a frame the search reached and what was found for it.
-    pub fn frame(&mut self, ip: u64, entry: bool, asked: bool) {
+    /// Record a frame the search reached and what was found for it:
+    /// `entry` is the frame's function entry, 0 where the unwind data
+    /// named none.
+    pub fn frame(&mut self, ip: u64, entry: u64, asked: bool) {
         let i = self.frames as usize;
         self.frames += 1;
-        self.no_entry += u32::from(!entry);
+        self.no_entry += u32::from(entry == 0);
         self.handlers += u32::from(asked);
         if i < WALK_FRAMES {
             self.ips[i] = ip;
+            self.entries[i] = entry;
             self.kept = self.frames;
-            if !entry {
+            if entry == 0 {
                 self.no_data |= 1 << i;
             }
             if asked {

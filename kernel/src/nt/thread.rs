@@ -628,6 +628,36 @@ fn as_thread(object: &ObjectRef) -> &NtThread {
     }
 }
 
+/// Arms `debug` on every live thread of `process`, for a watchpoint
+/// resolved after its threads were made (`nt::watch`'s
+/// `watch=<module>+<offset>`, which has no address until the module is
+/// mapped): how many took it, and how many could not because their
+/// scheduler record is gone.
+///
+/// A thread already running on another processor takes it at its next
+/// switch, so an address it reaches before then is missed; the line that
+/// reports this says so, because a watch that quietly starts late reads
+/// as an address nothing touched.
+pub(in crate::nt) fn arm_debug_regs(
+    process: &Process,
+    debug: platform::DebugRegs,
+) -> (usize, usize) {
+    // A snapshot, so no thread is armed under the process's threads
+    // lock: arming takes the thread's own lock and the scheduler's, and
+    // nothing here needs those three held at once.
+    let Ok(threads) = process.threads() else { return (0, 0) };
+    let mut armed = 0;
+    let mut refused = 0;
+    for object in &threads {
+        if as_thread(object).set_debug_regs(debug) {
+            armed += 1;
+        } else {
+            refused += 1;
+        }
+    }
+    (armed, refused)
+}
+
 /// Each NT thread's object by its scheduler id (the index): `current`
 /// finds the caller's at once. Scanning every thread of every process on
 /// each system call took 36% of a Chromium run (its hundreds of threads;
@@ -1022,6 +1052,15 @@ fn thread_entry(id: usize) {
     *t.sched_id.lock() = Some(platform::current());
     bind_sched(platform::current(), &object);
     t.apply_affinity();
+    // A watchpoint the kernel armed goes on every user thread
+    // (`nt::watch`), installed here because every one of them begins
+    // here, whichever call made it. A program that arms its own
+    // replaces the whole record and takes this with it.
+    if let Some(regs) = super::watch::thread_regs()
+        && !platform::set_user_debug_regs(platform::current(), regs)
+    {
+        super::watch::unarmable();
+    }
     let resume = t.resume.lock().take();
     if let Some((fs, gs)) = t.start_bases {
         platform::set_user_bases(Some(fs), Some(gs));

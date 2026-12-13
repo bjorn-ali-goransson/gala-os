@@ -260,8 +260,9 @@ pub fn apc(context: u64) -> ! {
 
 /// GalaUnhandledException(*ExceptionRecord, *Context, *Walk) from the
 /// 32-bit ntdll: the x86 record and context as the x64 ones (SegCs
-/// 0x23); the walk's record is three u32s whatever the word size, so its
-/// pointer passes through as it is.
+/// 0x23); the walk's record has the same layout whatever the word size
+/// (u64s first, by construction), so its pointer passes through as it
+/// is.
 pub fn call(number: u32, a: &Args) -> NtStatus {
     debug_assert_eq!(number, GALA_UNHANDLED_EXCEPTION);
     unhandled(a).unwrap_or_else(|e| e)

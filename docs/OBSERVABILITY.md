@@ -41,6 +41,7 @@ rather than free text.
 | Hang watchdog | `kernel/src/flight.rs` | `watchdog:` lines |
 | State dump on NMI / SIGQUIT | `kernel/src/statedump.rs` | `statedump:` lines on a timeout |
 | Crash reports (programs) | `kernel/src/nt/crashreport.rs` | `crash report:` lines |
+| Watchpoints the kernel arms | `kernel/src/nt/watch.rs` | `watch:` lines |
 | Handled exceptions (what a program's own handlers took) | `user/testntdll/src/handled.rs`, `kernel/src/nt/crashreport.rs` | `handled exception:` lines; `handled` ledger rows |
 | Suspensions (who stopped a thread) | `kernel/src/nt/thread.rs` | `suspend:` lines; `thread:   suspended by ...` and `parked at rip ...` in every thread dump; `thread suspend`, `thread resume` and `thread suspend refused` events (`events=thread`) |
 | Stack captures (who called) | `kernel/src/nt/stack_at.rs` | `stack_at=<service>[:<n>]`, `stack_from=<module>`, `stack_match=<text>`, `stack_words=<n>`; `stack:` lines |
@@ -1302,6 +1303,18 @@ nor packed into an ISO without its tree's size free; the error names the
 free space, the need and what to delete (WORKFLOW "Disk space").
 Out-of-space errors on the way get the same hint.
 
+**The log's line order is not the machine's order.** Every CPU writes
+the same serial port and the lines carry no sequence number, so a line
+from one CPU can land before a line whose event came first. Anything
+reading a log has to take identity and order from what a line says and
+not from where it falls. xtask's Linux transcript check took the
+program to be the first process whose start line named the Linux
+personality; a forked child is logged by the CPU it was started on and
+beat its parent often enough to fail CI's lx_exec, ending the
+transcript with the child's `exit status 1` where the program's 0
+belonged. The kernel names the run's process outright instead (`run:
+<path> is pid <p>`, WORKFLOW "Linux test programs").
+
 ### Backtraces and panic output
 
 - A kernel panic prints the message, a backtrace (`backtrace: 0x...`,
@@ -1954,10 +1967,10 @@ process, stays where it is and gets a line of its own, with what its
 parameters describe and where it happened:
 
 ```
-exception note: crash.exe (pid 4) thread 12 took an unhandled 0xc06d007e (delay-loaded DLL not found: gala_missing.dll ordinal 4660) at 0x140001174 (crash.exe+0x1174) too, and the crash report is not written from it: the process ends with 0xc06d007f (delay-loaded function not found), which thread 8 took
-exception note:   thread 12 came through 6 frames, the walk stopping at no return address: the stack's end
-exception note:     frame 0: 0x140001174 (crash.exe+0x1174)
-exception note:     frame 1: 0x1400011e0 (crash.exe+0x11e0)
+exception note: crash.exe (pid 4) thread 12 took an unhandled 0xc06d007e (delay-loaded DLL not found: gala_missing.dll ordinal 4660) at 0x1400015a4 (crash.exe+0x15a4) too, and the crash report is not written from it: the process ends with 0xc06d007f (delay-loaded function not found), which thread 8 took
+exception note:   thread 12 came through 2 frames, the walk stopping at no return address: the stack's end
+exception note:     frame 0: 0x1400015a4 (crash.exe+0x15a4), in crash.exe+0x1500
+exception note:     frame 1: 0x140001626 (crash.exe+0x1626), in crash.exe+0x15d0
 ```
 
 so an exception that happened and ended nothing is still named
@@ -1966,7 +1979,10 @@ come with it**: ntdll walked them when it looked for a handler, and the
 note has held them all along, so printing them costs nothing and the
 line alone would be worth little -- an address inside a third party's
 DLL names nothing by itself, and the call path into it is what says
-whose call reached it. Word's start-up is the case that asks for it: the
+whose call reached it. Each frame names the function it is in as well,
+as a crash report's do and for the same reason: a path through a third
+party's DLL is then also a list of addresses an instruction breakpoint
+can be put on. Word's start-up is the case that asks for it: the
 fault that ends it is inside the Vulkan driver, in a thread whose note
 no report is written from (ROADMAP OF). The clause
 after the code is one piece of text (`About`) shared by the three lines
@@ -2023,18 +2039,31 @@ the process still runs (scenario `cxx_throw`, and ODT's setup.exe in
   data looks like, so frames no function entry was found for (unwound by
   the return address on the stack, as Windows does) are named too --
   `N frames unwound (M of them with no unwind data found), K handlers
-  asked`. On ARM64 such a frame ends the search instead, so M stays 0
-  there; in 32-bit code every registration names a handler, so the two
+  asked`. In 32-bit code every registration names a handler, so the two
   counts are equal. Scenario `crash_raise`.
 - Then the chain itself, for 64-bit code: `the walk stopped at <why>`
   (the stack's end -- no return address or the stack's base -- or where
   it could go no further: a frame off the stack, no unwind data) and
-  `frame <i>: <module>+<offset>` for the first 12, innermost first, each
-  saying whether no unwind data was found for it and whether its handler
-  was asked and passed the exception on. This is ntdll's own unwind, not
-  the report's guess from stack values, so it tells a derailed walk (a
-  frame whose "return address" is a stack address) from a sound one, and
-  names the image whose unwind data was missed. Word's 0xe0000002 reads
+  `frame <i>: <address> (<module>+<offset>), in <module>+<offset>` for
+  the first 12, innermost first, each saying whether no unwind data was
+  found for it and whether its handler was asked and passed the
+  exception on. This is ntdll's own unwind, not the report's guess from
+  stack values, so it tells a derailed walk (a frame whose "return
+  address" is a stack address) from a sound one, and names the image
+  whose unwind data was missed.
+
+  The clause after the comma is the function the frame is **in**, which
+  is not the same address as the frame itself and is the more useful of
+  the two: the frame's own address is where the call would have returned
+  to, and a walk that is on its way to ending the process never returns
+  there, so no breakpoint on it would ever be reached. The function's
+  entry is reached -- once per call -- which makes every frame of a
+  report an address `watch=<module>+<offset> watch_kind=exec` can be
+  pointed at to read the registers an ancestor frame passed down. It is
+  the lower bound of the `.pdata` entry the frame's pc fell in, which is
+  the function's entry wherever its code is in one piece; for a function
+  split across code ranges it is the entry of the range, and for a frame
+  whose unwind data was not found there is no clause at all. Word's 0xe0000002 reads
   as 12 frames to the stack's end with four of WWLIB's own handlers
   asked and declining, which is what moved ROADMAP OF's blocker from
   "our unwinder" to "what MSO decided to raise".
@@ -2510,6 +2539,127 @@ stack:   (8 of the 128 stack words read from 0x1ffa08 point into an image)
   scan is bounded (512 words at the most, `stack_words=`) because it
   runs on a kernel stack, so an arbitrarily deep stack is not reached.
 
+### Watchpoints the kernel arms (`watch=`, `watch_len=`, `watch_kind=`)
+
+Every other instrument here answers a question about **calls**: which
+were made, what they were answered, which path led to one. This answers
+one about **data** -- what wrote this address, and from where -- which no
+count of calls can reach, because the write that matters is an ordinary
+instruction in a program's own code and makes no call at all. The same
+four registers break on an instruction instead of on an access, which
+answers the other half of it: what a function was handed, before it had
+done anything with it.
+
+`watch=<address>[:<n>]` puts a hardware watchpoint on an address in every
+user thread (`kernel/src/nt/watch.rs`). `watch_len=<1|2|4|8>` says how
+many bytes of it (8 by default; the processor requires the address to be
+a multiple of the length, and the arming line says so when it is not),
+and `watch_kind=write|rw|exec` what is watched: writes (the default -- a
+read says nothing about how the value got there), reads as well, or the
+**instruction** at the address, which `watch_len=` has no part in because
+a breakpoint on one is a single byte. `n` is how many hits are reported,
+4 by default.
+
+```
+watch: 8 bytes at 0x30000000, reported the first 4 times they are written
+watch: 8 bytes at 0x30000000 written by rip 0x140001008 (just past the write), in watch_test.exe (pid 4), the 1 write so far
+watch:   stack: [rsp+0x000] 0x140001029 (watch_test.exe+0x1029)
+watch:   stack: [rsp+0x030] 0x14000167e (watch_test.exe+0x167e)
+watch:   stack: (2 of the 128 words above its stack pointer are in an image, 2 named)
+watch: 3 writes to 0x30000000 in all, 3 of them reported
+```
+
+The address is the instruction **after** the write: a data watchpoint's
+trap is a trap and not a fault, so the write has happened by the time
+anything hears of it, which is what makes the value at the address
+readable and the instruction one past. The stack lines are the same scan
+a capture takes ("Stack captures" above), so a word may be a return
+address, a saved pointer, or a number that happens to land in an image --
+and the path they name is what answers "who".
+
+`watch_kind=exec` is the other way round. The breakpoint is a fault taken
+**before** the instruction runs, so the address reported is the
+instruction itself and the registers are what it is about to work with:
+
+```
+watch: the instruction at 0x30000000, reported the first 4 times it is reached
+watch: rip reached 0x30000000 in watch_test.exe (pid 4), the 1 time so far
+watch:   rax=0x00000000001ff5d0 rbx=0x0000000000000000 rcx=0x00000000deadbeef rdx=0x0000000000001000
+watch:   rsi=0x0000000030000000 rdi=0x00000000deadbeef rbp=0x0000000000000000 rsp=0x00000000001ff598
+watch:   r8 =0x0000000000000000 r9 =0x00000000001ff588 r10=0xffffffffffffffff r11=0x0000000000000246
+watch:   r12=0x0000000000000000 r13=0x0000000000000000 r14=0x0000000000000000 r15=0x0000000000000000
+watch:   stack: [rsp+0x000] 0x140001769 (watch_test.exe+0x1769)
+watch: 0x30000000 was reached 3 times in all, 3 of them reported
+```
+
+The register lines are a crash report's, printed by the same code
+(`abi::x64::register_lines`), so a dump reads the same wherever it came
+from. That a program reaches such a breakpoint more than once is the
+whole measurement of the resume flag: a fault answered by returning to
+the same instruction would be taken again at once and the thread would
+never move, so the kernel sets RFLAGS.RF on the way back (ARCHITECTURE
+"Watchpoints"). Scenario `kernel_watch_exec` watches four bytes of code
+a test program writes and calls three times with a known argument, and
+checks that argument in the dump's rcx -- the breakpoint is only worth
+anything if the registers at it are the caller's.
+
+**The program is never told.** The trap is answered in the kernel and the
+thread resumes, so a program that never asked to be watched behaves as it
+would have; scenarios `kernel_watch`, `kernel_watch_exec` and
+`kernel_watch_module` measure that by watching a program that reaches the
+address three times and then exits 0, which it could not do if the trap
+were delivered. The kernel takes the last debug register
+(DR3) and leaves DR0-DR2 to the program, but a program that arms its own
+watchpoints replaces the whole set (NtSetContextThread takes all six) and
+takes the kernel's with it -- the two are not meant to be used at once.
+
+**An address has to hold still, and a heap address does not.** It is a
+different one every run, so pointing `watch=` at one means fixing the
+layout first: take a snapshot before the write and run from it (WORKFLOW
+"Machine snapshots"), and the address a run reports is the address the
+next run from that snapshot has.
+
+That route is closed for the scenarios that show a window. `office_word`,
+`office_excel` and `office_install_gui` boot through UEFI for the
+framebuffer those windows need, and a UEFI boot cannot be snapshotted at
+all (WORKFLOW "Machine snapshots"), so there is no way to hand `watch=`
+a heap address of Word's: the table the crash report's `read as an index`
+line names is at a different address in the run that watches it.
+
+What does hold still is a **code** address, and `watch=<module>+<offset>`
+is how to say one. An image's base is not the same in two runs (an
+alternative base is assigned by load order), so the offset in the module
+is the part worth writing down -- `Mso30win32client.dll+0xbeae0` is the
+same in every run. The module is matched as `stack_from=` matches one:
+any module whose name has that text in it, case ignored. The first
+process to map it fixes the address, and the run says which:
+
+```
+watch: the instruction at testdll.dll+0x0, reported the first 4 times it is reached, from the moment a process maps that module
+watch: testdll.dll+0x0 is 0x3ff7ffff0000 in loader_test.exe (pid 4), which is what this run watches
+watch: armed in 1 of the 1 live threads of loader_test.exe (pid 4). A thread already running takes it at its next switch, so an address it reaches before then is missed; threads made after this are armed as they start
+watch: nothing reached the instruction at 0x3ff7ffff0000 in this run
+```
+
+Three limits of that form, each said in the log rather than left to be
+noticed. A thread already running takes the watch at its next switch, so
+an address it reaches in between is missed. Only a mapped view of an
+image is seen this way (`section::map_view`), which is every DLL but not
+a program's own executable, mapped as the process is built. And a module
+no process mapped leaves the run with nothing watched at all, which the
+end of the run says outright (`no process mapped a module whose name
+has ... in it`) -- without that line a run that watched nothing and a run
+where nothing was reached read the same. Scenario `kernel_watch_module`
+measures all of it on a DLL at an offset that is never executed (the
+image's first byte, a header), so the resolution and the arming are what
+it checks and `nothing reached` is the expected end.
+
+Where no debug registers can be armed -- gala-um and the browser have
+none of their own to lend a guest thread, and an x64 process on the
+aarch64 kernel is interpreted -- the run says so once at the first thread
+and again in the tally, rather than report an arming, watch nothing, and
+end by saying nothing wrote the address, which reads as an answer and is
+not one.
 ### Hooks (`hook=`)
 
 `hook=<event>[/<text>][:<n>]=<action>[+<secs>]` says what the kernel does
@@ -2784,6 +2934,23 @@ slots in one image and leaves every other image's alone, which is what
 makes a trace of what one DLL calls rather than of what the program does
 (`iat_from_in`, below).
 
+**A slot that could not be put back ends the answers.** Arming a slot is
+undone by writing the export's address back, and where that write fails
+the warning says which step failed and what the address space says about
+the page: `the write faulted at 0x... and its page is committed there (an
+image), protection 0x2, in an allocation of ...`. The protection step has
+just made that page writable, so a write that faults anyway is not about
+protection, and the state and the kind of memory are what tell an image
+page the trimmer dropped from a region that went away under the trace.
+It matters beyond the one slot: every call through that slot faults from
+then on, and a trace that says only `0xc0000005` leaves nothing to tell
+a dropped page from a region that went away (host tests
+`a_write_that_faulted_says_what_the_page_is`,
+`a_step_that_touched_no_page_adds_no_clause`). A trace whose *answers*
+stop partway is usually the other thing: the budget spent, which the
+stats at the end of the run say and a window (`events_from=`) is the cure
+for.
+
 What those budgets bound is the records and not the faults, which is
 what makes `imports=` with `events_from=<seconds>` a trace of **a
 window and not of a run**: a call whose record is not written takes none
@@ -2796,6 +2963,18 @@ Scenario `import_window`, with an ARM64 twin: two batches of a thousand
 calls through one armed import with the stream starting between them,
 and the second batch recorded whole on a budget the first would
 otherwise have spent.
+
+**A window is a clock, and a program's own timing is not one.** Word
+faults 35.7 s into its life in one run and 41.7 s in the next, six
+seconds apart on the same build, so a window set by the clock to catch
+that fault catches it in one run and opens after the process is dead in
+another -- which looks exactly like a mask that was wrong (no records at
+all) and is not. Where the calls of a whole run fit the budget, ask for
+the budget and no window: `imports_repeat=` and `imports_answers=` go to
+1048576, and Word's startup makes some tens of thousands of calls
+through one image's slots. Keep the window for the runs that are too
+long for that, and read the uptime the stream reports starting at
+against the process's own start, not against its lifetime.
 
 A window a run never reaches is the other end of that, and the stats
 say so rather than blaming the mask they were given: scenario

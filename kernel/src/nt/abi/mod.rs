@@ -9,8 +9,9 @@
 //! aarch64 check finds x64 assumptions elsewhere in `nt/`).
 
 /// gala's ntdll's record of how the search for a handler went, as
-/// `GalaUnhandledException` passes it: the frames it walked and then
-/// ten u32s, the same layout whatever the word size. None when the
+/// `GalaUnhandledException` passes it: the frames it walked, the
+/// function each frame is in, and then ten u32s, the same layout
+/// whatever the word size. None when the
 /// pointer is null or unreadable: a report without the lines says
 /// nothing instead of guessing (`Walk` in user/testntdll and in
 /// `nt::crashreport`, which this fills).
@@ -22,14 +23,18 @@ pub(in crate::nt) fn walk_of(
     if at == 0 {
         return None;
     }
-    let mut bytes = [0u8; WALK_FRAMES * 8 + 40];
+    let mut bytes = [0u8; WALK_FRAMES * 16 + 40];
     call.process.read(at, &mut bytes).ok()?;
     let mut walk = Walk::default();
+    let slot = |i: usize| u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
     for (i, ip) in walk.ips.iter_mut().enumerate() {
-        *ip = u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+        *ip = slot(i);
+    }
+    for (i, entry) in walk.entries.iter_mut().enumerate() {
+        *entry = slot(WALK_FRAMES + i);
     }
     let word = |i: usize| {
-        let at = WALK_FRAMES * 8 + i * 4;
+        let at = WALK_FRAMES * 16 + i * 4;
         u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap_or([0; 4]))
     };
     walk.frames = word(0);
@@ -287,6 +292,19 @@ pub(in crate::nt) trait UserTrap {
     fn page_fault_access(&self) -> Option<crate::nt::platform::FaultAccess>;
     fn kind(&self) -> crate::nt::platform::TrapKind;
     fn fast_fail_code(&self) -> u64;
+    /// The interrupted code's stack pointer, for an instrument that
+    /// reads the stack of a thread the trap did not stop (`nt::watch`).
+    fn sp(&self) -> u64;
+    /// The interrupted code's registers, logged under `prefix` in the
+    /// architecture's own dump (the same lines a crash report's register
+    /// dump has). Nothing where the registers are not an x86-64 thread's,
+    /// which is where no debug register is armed either (`nt::watch`).
+    fn report_registers(&self, prefix: &str);
+    /// Resumes past the instruction the trap interrupted rather than on
+    /// it, which an instruction breakpoint needs of whoever answers it:
+    /// the fault is taken before the instruction runs, so returning to
+    /// the same rip would take it again (`nt::watch`).
+    fn resume_past_breakpoint(&mut self);
     /// The instruction pointer's name in logs ("rip", "pc").
     fn ip_name(&self) -> &'static str;
     fn exception_name(&self) -> &'static str;
@@ -324,6 +342,24 @@ impl UserTrap for crate::nt::platform::TrapFrame {
     fn fast_fail_code(&self) -> u64 {
         self.fast_fail_code()
     }
+    fn sp(&self) -> u64 {
+        self.sp()
+    }
+    #[cfg(guest_x64)]
+    fn report_registers(&self, prefix: &str) {
+        x64::frame_registers(prefix, self);
+    }
+    /// ARM64's own debug registers are not armed (ARCHITECTURE
+    /// "Watchpoints"), so no trap of one reaches here to be dumped.
+    #[cfg(not(guest_x64))]
+    fn report_registers(&self, _prefix: &str) {}
+    #[cfg(guest_x64)]
+    fn resume_past_breakpoint(&mut self) {
+        crate::nt::platform::TrapFrame::resume_past_breakpoint(self);
+    }
+    /// As above: nothing arms an instruction breakpoint on this frame.
+    #[cfg(not(guest_x64))]
+    fn resume_past_breakpoint(&mut self) {}
     fn ip_name(&self) -> &'static str {
         crate::nt::platform::IP_NAME
     }
@@ -375,6 +411,15 @@ impl UserTrap for crate::nt::platform::x64_guest::TrapFrame {
     }
     fn fast_fail_code(&self) -> u64 {
         self.fast_fail_code()
+    }
+    fn sp(&self) -> u64 {
+        self.sp()
+    }
+    fn report_registers(&self, prefix: &str) {
+        x64::frame_registers(prefix, self);
+    }
+    fn resume_past_breakpoint(&mut self) {
+        crate::nt::platform::x64_guest::TrapFrame::resume_past_breakpoint(self);
     }
     fn ip_name(&self) -> &'static str {
         crate::nt::platform::x64_guest::IP_NAME

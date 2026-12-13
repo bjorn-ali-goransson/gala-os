@@ -1841,6 +1841,15 @@ fn on_user_exception<T: super::abi::UserTrap>(frame: &mut T, cr2: Option<u64>) {
             // only software clears it: keep it on the thread, where the
             // CONTEXT its handler reads it from.
             platform::note_debug_status();
+            // A watchpoint the kernel armed answers itself: it records
+            // who wrote the address and the thread resumes at the
+            // instruction after the write, so a program that never asked
+            // to be watched is never told that it was (`nt::watch`).
+            if let Some(process) = current()
+                && super::watch::took(&process, frame)
+            {
+                return;
+            }
             NtStatus::SINGLE_STEP
         }
         TrapKind::InvalidOpcode => NtStatus::ILLEGAL_INSTRUCTION,

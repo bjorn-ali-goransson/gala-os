@@ -430,6 +430,22 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     }
     // `stack_from=<text>`: of those, only the calls a module whose name
     // contains the text is on the stack of (nt::stack_at).
+    // `watch=<address>[:<n>]`, or `watch=<module>+<offset>[:<n>]` for an
+    // address only the run knows: a watchpoint the kernel arms on every
+    // user thread, which records who writes the address and from where
+    // and leaves the program none the wiser (nt::watch).
+    if let Some(spec) = cmdline.value("watch") {
+        nt::watch::arm(spec);
+    }
+    // `watch_len=<bytes>`: how many bytes of it (1, 2, 4 or 8).
+    if let Some(text) = cmdline.value("watch_len") {
+        nt::watch::set_len(text);
+    }
+    // `watch_kind=write|rw|exec`: whether reads are watched too, or the
+    // instruction at the address rather than an access to it.
+    if let Some(text) = cmdline.value("watch_kind") {
+        nt::watch::set_kind(text);
+    }
     if let Some(text) = cmdline.value("stack_from") {
         nt::stack_at::only_from(text);
     }
@@ -2027,6 +2043,13 @@ fn run_linux_programs(
         let (free_before, _) = mm::frame_stats();
         let outcome = match lx::exec::spawn(path, &argv, &envp) {
             Ok(process) => {
+                // Which process the run is. The transcript check
+                // (xtask lx_expect) needs it to tell the program's
+                // own ending from a child's, and the log's order
+                // does not answer it: a child started on another
+                // CPU can have its start line logged before its
+                // parent's.
+                info!("run: {path} is pid {}", process.id);
                 // A Linux program runs from its first instruction
                 // (`lx::exec::spawn` has no suspended start), so a very
                 // short one may be gone before this line.

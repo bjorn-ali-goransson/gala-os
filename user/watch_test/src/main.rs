@@ -261,7 +261,137 @@ impl Checks {
     }
 }
 
+/// The address `watch=` is pointed at in the `kernel_watch` scenario.
+/// Reserved at a fixed base on purpose: a watch the kernel arms has to
+/// be told an address before the run, so the address the program uses
+/// cannot be one the system chose.
+const KERNEL_WATCHED: usize = 0x3000_0000;
+
+/// Whether the command line's last word is `word`.
+fn arg_is<const N: usize>(word: [u8; N]) -> bool {
+    // SAFETY: PEB+0x20 holds ProcessParameters; CommandLine is a
+    // UNICODE_STRING at +0x70 of it (x64).
+    let cmd = unsafe {
+        let pp = *(ntrt::peb().add(0x20) as *const *const u8);
+        let len = usize::from(*(pp.add(0x70) as *const u16)) / 2;
+        core::slice::from_raw_parts(*(pp.add(0x78) as *const *const u16), len)
+    };
+    let word = word.map(u16::from);
+    let trimmed = cmd.iter().rposition(|&c| c != u16::from(b' ')).map_or(&cmd[..0], |i| &cmd[..=i]);
+    trimmed.ends_with(&word)
+}
+
+/// Writes the watched address and reads it back, so the write cannot be
+/// dropped on the strength of nothing reading it.
+#[inline(never)]
+fn write_watched(value: u64) -> u64 {
+    // SAFETY: eight bytes `kernel_watch` reserved and committed.
+    unsafe { core::ptr::write_volatile(KERNEL_WATCHED as *mut u64, value) };
+    // SAFETY: as above.
+    unsafe { core::ptr::read_volatile(KERNEL_WATCHED as *const u64) }
+}
+
+/// What `exec` puts at `KERNEL_WATCHED`: `mov rax, rcx` and `ret`, so
+/// the stub returns the argument it was called with. Four bytes of
+/// machine code rather than a function of this program's, because the
+/// breakpoint has to be at an address the scenario can name before the
+/// run and no address of a compiled function is one.
+const STUB: [u8; 4] = [0x48, 0x89, 0xc8, 0xc3];
+
+/// The arguments `exec` calls the stub with. The first is what the
+/// register dump at the breakpoint shows in rcx, which is the question
+/// an instruction breakpoint exists to answer: what the code at that
+/// address was handed, before it had done anything with it.
+const STUB_ARGS: [u64; 3] = [0xdead_beef, 0x5a5a_5a5a, 0x1234];
+
+/// One call further down, so the capture the watch takes has a return
+/// address to name. A write in a leaf with an empty frame leaves the
+/// capture nothing to say, and a test that made its write there would
+/// pass on half the instrument. The `black_box` is what keeps the call
+/// from becoming a tail call, which would drop the frame again.
+#[inline(never)]
+fn write_through_a_call(value: u64) -> u64 {
+    let read = write_watched(value);
+    core::hint::black_box(read)
+}
+/// `kernel`: the other side of the same facility -- a watchpoint the
+/// kernel armed, which this program must not be able to tell is there
+/// (OBSERVABILITY "Watchpoints the kernel arms"). It writes the watched
+/// address three times and runs to its end; what the watch saw is in the
+/// serial log and nothing of it is here, which is what the scenario
+/// checks. If the kernel were to deliver the trap instead, this program
+/// would die of an exception nothing handles, so its orderly exit is
+/// half the measurement.
+fn kernel_watch() -> u32 {
+    let (status, base, _) = ntrt::allocate(
+        KERNEL_WATCHED,
+        0x1000,
+        ntrt::MEM_RESERVE | ntrt::MEM_COMMIT,
+        ntrt::PAGE_READWRITE,
+    );
+    if status != 0 || base != KERNEL_WATCHED {
+        ntrt::print("watch_test: the watched address would not reserve\r\n");
+        return 2;
+    }
+    let mut last = 0;
+    for value in 1u64..=3 {
+        last = write_through_a_call(value);
+    }
+    if last != 3 {
+        ntrt::print("watch_test: the watched address did not keep the last write\r\n");
+        return 2;
+    }
+    ntrt::print("watch_test: kernel watch ok\r\n");
+    0
+}
+
+/// `exec`: the other half of the same facility -- a breakpoint the kernel
+/// armed on an **instruction** rather than on data (`watch_kind=exec`,
+/// OBSERVABILITY "Watchpoints the kernel arms"). It puts four bytes of
+/// code at the watched address and calls them three times; what the
+/// registers were at each call is in the serial log and nothing of it is
+/// here.
+///
+/// Two things are measured by this program finishing at all. An
+/// instruction breakpoint is a fault and not a trap -- the instruction
+/// has not run when it is taken -- so a kernel that resumed on the same
+/// rip without the resume flag would fault on it forever and this would
+/// never print; and the stub returning its argument says the instruction
+/// did run, which a breakpoint that swallowed it could not leave behind.
+fn kernel_exec_watch() -> u32 {
+    let (status, base, _) = ntrt::allocate(
+        KERNEL_WATCHED,
+        0x1000,
+        ntrt::MEM_RESERVE | ntrt::MEM_COMMIT,
+        ntrt::PAGE_EXECUTE_READWRITE,
+    );
+    if status != 0 || base != KERNEL_WATCHED {
+        ntrt::print("watch_test: the watched address would not reserve\r\n");
+        return 2;
+    }
+    // SAFETY: the first bytes of the page committed above.
+    unsafe { core::ptr::copy_nonoverlapping(STUB.as_ptr(), KERNEL_WATCHED as *mut u8, STUB.len()) };
+    // SAFETY: the code written above, which takes one argument in rcx
+    // and returns it.
+    let stub: extern "system" fn(u64) -> u64 =
+        unsafe { core::mem::transmute::<usize, extern "system" fn(u64) -> u64>(KERNEL_WATCHED) };
+    for value in STUB_ARGS {
+        if stub(value) != value {
+            ntrt::print("watch_test: the watched instruction did not run\r\n");
+            return 2;
+        }
+    }
+    ntrt::print("watch_test: kernel exec watch ok\r\n");
+    0
+}
+
 fn main() -> u32 {
+    if arg_is(*b"kernel") {
+        return kernel_watch();
+    }
+    if arg_is(*b"exec") {
+        return kernel_exec_watch();
+    }
     match run() {
         Ok(()) => {
             print("watch_test: ok\r\n");

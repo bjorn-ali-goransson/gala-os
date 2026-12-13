@@ -377,7 +377,7 @@ fn wanted(name: &str) -> bool {
 /// was given it, a command line is neither). Bytes rather than `str`:
 /// what an argument points at is read from the program's memory and is
 /// not known to be UTF-8.
-fn contains_ignore_case(text: &[u8], want: &[u8]) -> bool {
+pub(in crate::nt) fn contains_ignore_case(text: &[u8], want: &[u8]) -> bool {
     text.len() >= want.len()
         && (0..=text.len() - want.len()).any(|i| {
             text[i..i + want.len()].iter().zip(want).all(|(a, b)| a.eq_ignore_ascii_case(b))

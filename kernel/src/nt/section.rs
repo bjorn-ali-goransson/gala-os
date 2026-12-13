@@ -1515,6 +1515,10 @@ pub fn map_view(
     let section = section_of(object);
     if let Some(image) = &section.image {
         let mapped = map_image_view(process, object, image, base, offset)?;
+        // Where a watch named by module and offset finds its address
+        // (`watch=<module>+<offset>`, nt::watch): the one place that
+        // knows an image was mapped into a process and at what base.
+        super::watch::image_mapped(process, mapped.base, mapped.size);
         let empty: &[u16] = &[];
         crate::events::emit(
             crate::events::Category::Image,

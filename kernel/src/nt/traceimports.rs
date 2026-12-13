@@ -1189,11 +1189,12 @@ pub fn resolve(process: &Process, frame: &mut TrapFrame, addr: u64, call: bool) 
             // says why.
             warn!(
                 "imports: the slot at {:#x} of {} could not be put back -- {} \
-                 ({:#x}): every call through it faults",
+                 ({:#x}){}: every call through it faults",
                 entry.slot,
                 Name(&entry),
                 e.step.said(),
-                e.status.0
+                e.status.0,
+                PageSaid(e.page)
             );
         }
     }
@@ -1248,11 +1249,12 @@ fn read_as_data(
             } else {
                 warn!(
                     "imports: the slot at {:#x} of {} could not be put back after its \
-                     value was read as data -- {} ({:#x}): every call through it faults",
+                     value was read as data -- {} ({:#x}){}: every call through it faults",
                     entry.slot,
                     Name(entry),
                     e.step.said(),
-                    e.status.0
+                    e.status.0,
+                    PageSaid(e.page)
                 );
             }
         }
@@ -1955,11 +1957,71 @@ impl PutStep {
     }
 }
 
-/// A failed [`put`]: the step and the status it failed with.
+/// A failed [`put`]: the step, the status it failed with, and for a
+/// write that faulted what the address space says about the page it
+/// could not write (`Page`).
 #[derive(Clone, Copy)]
 struct PutFailed {
     step: PutStep,
     status: NtStatus,
+    page: Option<Page>,
+}
+
+/// What the address space says about a page a write could not reach:
+/// the address that faulted (not always the slot: a write of eight
+/// bytes can cross into the next page), and the region the fault
+/// resolver was looking at.
+///
+/// A write the resolver would not resolve, on a page the protection
+/// step had just made writable, is the one failure in this module that
+/// nothing else in a run explains. The state, the protection and the
+/// kind of memory are what tell an image page the trimmer dropped from
+/// a region that went away under the trace's feet.
+#[derive(Clone, Copy)]
+struct Page {
+    at: u64,
+    region: Result<vad::RegionInfo, NtStatus>,
+}
+
+impl fmt::Display for Page {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, ", the write faulted at {:#x} and ", self.at)?;
+        match self.region {
+            Ok(r) => write!(
+                f,
+                "its page is {} there ({}), protection {:#x}, in an allocation of \
+                 {:#x} bytes from {:#x}",
+                state_of(r.state),
+                kind_of(r.kind),
+                r.protect,
+                r.size,
+                r.allocation_base
+            ),
+            Err(status) => {
+                write!(f, "the address space would not say what is there ({status:#x?})")
+            }
+        }
+    }
+}
+
+/// A region's state in words, for [`Page`].
+fn state_of(state: u32) -> &'static str {
+    match state {
+        vad::MEM_COMMIT => "committed",
+        vad::MEM_RESERVE => "reserved and not committed",
+        vad::MEM_FREE => "free",
+        _ => "in a state this kernel has no name for",
+    }
+}
+
+/// What kind of memory a region is, in words, for [`Page`].
+fn kind_of(kind: u32) -> &'static str {
+    match kind {
+        vad::MEM_IMAGE => "an image",
+        vad::MEM_MAPPED => "a mapped section",
+        vad::MEM_PRIVATE => "private memory",
+        _ => "memory of a kind this kernel has no name for",
+    }
 }
 
 /// Puts `value` in the import slot at `slot`. An import address table
@@ -1969,16 +2031,49 @@ struct PutFailed {
 /// memory the one it would have had.
 fn put(process: &Process, slot: u64, value: u64) -> Result<(), PutFailed> {
     let (old, base, size) = vm::protect(process, slot, 8, vad::PAGE_READWRITE)
-        .map_err(|status| PutFailed { step: PutStep::Relax, status })?;
+        .map_err(|status| PutFailed { step: PutStep::Relax, status, page: None })?;
     let written = process.write_u64(slot, value);
     let back = vm::protect(process, base, size, old);
-    if written.is_err() {
+    if let Err(fault) = written {
         // The write faulted, whatever the page's protection says now;
         // the restore above ran whether it did or not, so the page is
-        // not left relaxed by this path.
-        return Err(PutFailed { step: PutStep::Write, status: NtStatus::ACCESS_VIOLATION });
+        // not left relaxed by this path. What the address space says
+        // about the page goes with it: the protection step had just
+        // made this page writable, so a write that faults anyway is
+        // not about protection and the warning must not read as
+        // though it were (`Page`). Asked after the restore, so the
+        // protection it reports is the program's own and not this
+        // module's.
+        let page = Page { at: fault.address, region: query_page(process, fault.address) };
+        return Err(PutFailed {
+            step: PutStep::Write,
+            status: NtStatus::ACCESS_VIOLATION,
+            page: Some(page),
+        });
     }
-    back.map(|_| ()).map_err(|status| PutFailed { step: PutStep::Restore, status })
+    back.map(|_| ()).map_err(|status| PutFailed { step: PutStep::Restore, status, page: None })
+}
+
+/// `Page`'s words where there are any, and nothing where the step that
+/// failed was not the write: one warning serves every step, and a step
+/// that never touched a page must add no clause of its own.
+struct PageSaid(Option<Page>);
+
+impl fmt::Display for PageSaid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(page) => page.fmt(f),
+            None => Ok(()),
+        }
+    }
+}
+
+/// What the address space says about the page at `addr`, for a write
+/// that faulted. None of this is asked for on the way through a call:
+/// it is read once, where a slot could not be put back and the run is
+/// about to say so.
+fn query_page(process: &Process, addr: u64) -> Result<vad::RegionInfo, NtStatus> {
+    process.vad.try_lock().ok_or(NtStatus::UNSUCCESSFUL)?.query(addr)
 }
 
 /// Takes one slot from the budget, or None once it is spent. Taken
@@ -2646,12 +2741,61 @@ impl fmt::Display for Name<'_> {
 mod tests {
     use super::{
         ARGS, BUDGET, BYTE_WINDOW, CALL_PLACES, Calls, Carried, Dumped, Fields, Image, MAX_ANSWERS,
-        MAX_BUDGET, MAX_BYTES, MAX_REPEAT, MAX_STRINGS, PutStep, Quote, READ, RET_OFFSET,
-        RETURN_PLACES, Reads, SHOWN_IMAGES, STRIDE, Said, Spread, TEXT_CHARS, TEXT_WINDOW, Text,
-        Texts, Trap, answer_budget, byte_budget, holds, repeat_budget, split_budget, string_budget,
-        text_in, trap_at,
+        MAX_BUDGET, MAX_BYTES, MAX_REPEAT, MAX_STRINGS, Page, PageSaid, PutStep, Quote, READ,
+        RET_OFFSET, RETURN_PLACES, Reads, SHOWN_IMAGES, STRIDE, Said, Spread, TEXT_CHARS,
+        TEXT_WINDOW, Text, Texts, Trap, answer_budget, byte_budget, holds, repeat_budget,
+        split_budget, string_budget, text_in, trap_at,
     };
 
+    /// What a write that faulted says about the page it could not
+    /// reach. The protection step had just made the page writable, so
+    /// the sentence must not read as though protection were the
+    /// trouble: it names the address that faulted (which a write of
+    /// eight bytes can carry into the next page), the state, and what
+    /// kind of memory it is -- the three that tell an image page the
+    /// trimmer dropped from a region that went away under the trace.
+    #[test]
+    fn a_write_that_faulted_says_what_the_page_is() {
+        let image = crate::nt::vad::RegionInfo {
+            base: 0x3ff7_f854_3000,
+            allocation_base: 0x3ff7_f840_0000,
+            allocation_protect: crate::nt::vad::PAGE_READONLY,
+            size: 0x1000,
+            state: crate::nt::vad::MEM_COMMIT,
+            protect: crate::nt::vad::PAGE_READONLY,
+            kind: crate::nt::vad::MEM_IMAGE,
+        };
+        assert_eq!(
+            alloc::format!("{}", Page { at: 0x3ff7_f854_3130, region: Ok(image) }),
+            ", the write faulted at 0x3ff7f8543130 and its page is committed there \
+             (an image), protection 0x2, in an allocation of 0x1000 bytes from 0x3ff7f8400000"
+        );
+        // A page nothing is at any more: the region went away between
+        // the arming and the putting back.
+        let gone = crate::nt::vad::RegionInfo {
+            base: 0x1_0000,
+            allocation_base: 0,
+            allocation_protect: 0,
+            size: 0x1000,
+            state: crate::nt::vad::MEM_FREE,
+            protect: crate::nt::vad::PAGE_NOACCESS,
+            kind: 0,
+        };
+        assert_eq!(
+            alloc::format!("{}", Page { at: 0x1_0008, region: Ok(gone) }),
+            ", the write faulted at 0x10008 and its page is free there (memory of a kind \
+             this kernel has no name for), protection 0x1, in an allocation of 0x1000 \
+             bytes from 0x0"
+        );
+    }
+
+    /// One warning serves every step of a put, so a step that never
+    /// touched a page adds no clause of its own: the write is the only
+    /// step with anything to say here.
+    #[test]
+    fn a_step_that_touched_no_page_adds_no_clause() {
+        assert_eq!(alloc::format!("{}", PageSaid(None)), "");
+    }
     #[test]
     fn only_a_failed_restore_leaves_the_value_in_the_slot() {
         // The restore is the only step after the write, so it is the
