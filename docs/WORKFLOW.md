@@ -6108,9 +6108,12 @@ and X is released by thread N` when IrqMutex guards drop out of order.
 - A path whose lock is what keeps the work in order, and so cannot let
   it go yet, makes a `sync::lockdep::UserMemoryUnchecked` guard with the
   lock already held, says in a comment why, and gets an entry in
-  ROADMAP's "Stopgaps (to replace)". It is not a way around a new
-  mistake: a copy that waits still panics in `none_held_at_switch`, and
-  a new guard needs the owner's word.
+  ROADMAP's "Stopgaps (to replace)". No path has one: AFD was the last
+  and now takes the request out of its queue, leaving a marker in its
+  place, so the order its lock kept survives the lock being let go
+  (ARCHITECTURE "AFD"). It is not a way around a new mistake: a copy
+  that waits still panics in `none_held_at_switch`, and a new guard
+  needs the owner's word.
 - Diagnostic code that peeks at a lock from an interrupt, an NMI or a
   panic uses `IrqMutex::try_lock_untracked`: a tracked `try_lock` there
   teaches lockdep an order no real path has, and a later correct path

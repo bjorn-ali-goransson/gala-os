@@ -232,6 +232,83 @@ impl Op {
 struct Pending {
     op: Op,
     io: Io,
+    /// Its place in the queue, so the thread serving it finds the place
+    /// again after letting the endpoint's lock go.
+    serial: u64,
+}
+
+/// A place in an endpoint's queue of pending requests.
+///
+/// Serving a request copies the program's memory (`attempt` its buffers,
+/// `finish` its IO_STATUS_BLOCK), a copy makes a page that is not there
+/// (reading the page file or a file, which waits), and a lock may not be
+/// held across a wait: so a request is served with this endpoint's lock
+/// let go, which `sync::lockdep` checks at every copy. The thread serving
+/// one takes it out and leaves `Serving` in its place, which keeps what
+/// the lock gave it: the place is still taken, so a later request of the
+/// same kind still waits for it (the socket's stream is consumed in the
+/// order it was asked for) and no second thread serves it.
+// The queue held a `Pending` before this, so a slot the size of the
+// larger variant costs it nothing; boxing the request to even the two out
+// would put a fallible allocation in the path of every socket request
+// instead.
+#[allow(clippy::large_enum_variant)]
+enum Slot {
+    Queued(Pending),
+    /// Taken out by the thread serving it now. It carries what a cancel
+    /// matches a request on, because a cancel that arrives meanwhile is
+    /// answered when the serve ends (`restore`): the server has the
+    /// request itself and the queue only its place.
+    Serving {
+        serial: u64,
+        kind: u8,
+        process: KArc<Process>,
+        iosb: u64,
+        /// A cancel reached it while it was served.
+        cancelled: bool,
+    },
+}
+
+impl Slot {
+    fn serial(&self) -> u64 {
+        match self {
+            Slot::Queued(p) => p.serial,
+            Slot::Serving { serial, .. } => *serial,
+        }
+    }
+
+    /// Whose request it is and which IO_STATUS_BLOCK it reports to: what
+    /// `cancel` picks requests by.
+    fn io(&self) -> (&KArc<Process>, u64) {
+        match self {
+            Slot::Queued(p) => (&p.io.process, p.io.iosb),
+            Slot::Serving { process, iosb, .. } => (process, *iosb),
+        }
+    }
+
+    /// `Op::kind`, of a request being served as well: a kind is busy
+    /// while a request of it holds a place, however it holds it.
+    fn kind(&self) -> u8 {
+        match self {
+            Slot::Queued(p) => p.op.kind(),
+            Slot::Serving { kind, .. } => *kind,
+        }
+    }
+
+    /// The request, unless it is being served.
+    fn queued(&self) -> Option<&Pending> {
+        match self {
+            Slot::Queued(p) => Some(p),
+            Slot::Serving { .. } => None,
+        }
+    }
+}
+
+/// `Pending::serial` of the next request.
+static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
+
+fn next_serial() -> u64 {
+    NEXT_SERIAL.fetch_add(1, Ordering::Relaxed)
 }
 
 enum Attempt {
@@ -263,7 +340,7 @@ pub struct EndpointState {
     /// for the sockets it makes from then on.
     rcvbuf: AtomicU32,
     sndbuf: AtomicU32,
-    pending: IrqMutex<Vec<Pending>>,
+    pending: IrqMutex<Vec<Slot>>,
     /// How many polls (IOCTL_AFD_POLL) are pending: `notify` keeps the
     /// endpoint in POLLERS while there are any, without taking `pending`
     /// under POLLERS' lock (the lock order is pending, then POLLERS).
@@ -704,50 +781,126 @@ fn layout_of(process: &Process) -> Layout {
 /// independent: wepoll keeps one per socket pending on the same helper
 /// handle, and each completes when its own socket is ready.
 fn try_complete(state: &EndpointState) {
-    let mut pending = state.pending.lock();
-    // Not turned around yet: a request is served with this endpoint's
-    // lock held, and serving it copies the program's memory (`attempt`
-    // its buffers, `finish` its IO_STATUS_BLOCK). ROADMAP OF carries the
-    // work of serving with the lock let go; until then the copies here
-    // are outside the deterministic check (`UserMemoryUnchecked`).
-    let _unchecked = crate::sync::lockdep::UserMemoryUnchecked::new(
-        "afd: a request served under its endpoint's lock",
-    );
+    // The kinds that have had their turn in this sweep: one whose oldest
+    // request cannot finish, and one another thread is serving. Kept
+    // across the releases of the lock below, so a sweep still serves each
+    // kind in order.
     let mut blocked = [false; 5];
-    let mut i = 0;
-    while i < pending.len() {
-        let kind = usize::from(pending[i].op.kind());
-        if blocked[kind] {
-            i += 1;
-            continue;
-        }
-        let p = &mut pending[i];
+    // The newest serial taken out of the queue in this sweep: the places
+    // are in that order, so this is the sweep's cursor.
+    let mut after = 0;
+    loop {
+        // Under the lock: take the oldest request nothing of its kind is
+        // ahead of out of the queue, leaving its place taken.
+        let taken = {
+            let mut pending = state.pending.lock();
+            let mut found = None;
+            for (i, slot) in pending.iter().enumerate() {
+                let kind = usize::from(slot.kind());
+                if slot.queued().is_none() {
+                    // Another thread is serving it: its kind waits for
+                    // it (a poll holds a place of its own).
+                    blocked[kind] = kind != POLL_KIND;
+                } else if !blocked[kind] && slot.serial() > after {
+                    found = Some(i);
+                    break;
+                }
+            }
+            let taken = found.map(|i| {
+                let marker = serving_marker(&pending[i]);
+                let Slot::Queued(p) = core::mem::replace(&mut pending[i], marker) else {
+                    unreachable!("queued above")
+                };
+                p
+            });
+            if taken.is_none() {
+                fin_after_sends(state, &pending);
+            }
+            taken
+        };
+        let Some(mut p) = taken else { return };
+        after = p.serial;
+        let kind = usize::from(p.op.kind());
+        // The lock is let go here: serving copies the program's memory.
         match attempt(state, &mut p.op, &p.io.process) {
             Attempt::Done(status, information) => {
-                let p = pending.remove(i);
-                if usize::from(p.op.kind()) == POLL_KIND {
+                report_send_failure(state, &p.op, status);
+                finish(state, &p.io, status, information, false);
+                // Its place goes only once it is reported, so the
+                // completions of one kind are reported in the order the
+                // requests were made.
+                let mut pending = state.pending.lock();
+                pending.retain(|s| s.serial() != p.serial);
+                if kind == POLL_KIND {
                     state.polls.fetch_sub(1, Ordering::AcqRel);
                 }
-                if let Op::Send { buffers, done } = &p.op
-                    && status.0 >= 0xc000_0000
-                {
-                    // Its first `done` bytes are in the stream, the rest
-                    // never will be: a peer that comes up short says how
-                    // much from here.
-                    let total: usize = buffers.iter().map(|&(_, l)| l).sum();
-                    afd_event(state, "afd send failed", |f| {
-                        write!(f, r#","status":{},"queued":{done},"of":{total}"#, status.0)
-                    });
-                }
-                finish(state, &p.io, status, information, false);
+                fin_after_sends(state, &pending);
             }
             Attempt::Wait => {
                 blocked[kind] = kind != POLL_KIND;
-                i += 1;
+                let cancelled = restore(state, &mut state.pending.lock(), p);
+                // Reported with the lock let go, as every completion is.
+                if let Some(p) = cancelled {
+                    finish(state, &p.io, NtStatus::CANCELLED, 0, false);
+                }
             }
         }
     }
-    fin_after_sends(state, &pending);
+}
+
+/// The place to keep for a request while it is served.
+fn serving_marker(slot: &Slot) -> Slot {
+    let (process, iosb) = slot.io();
+    Slot::Serving {
+        serial: slot.serial(),
+        kind: slot.kind(),
+        process: process.clone(),
+        iosb,
+        cancelled: false,
+    }
+}
+
+/// Puts a request its server could not finish back in the place kept for
+/// it, and gives it back instead when a cancel reached it while it was
+/// served: then its place goes and the caller reports it cancelled, with
+/// the lock let go.
+///
+/// Only the serving thread takes the place out, so the place is always
+/// there; one that is gone would be a completion no one would ever
+/// report, so the request is given back to be reported rather than
+/// dropped, and the event says it happened.
+fn restore(state: &EndpointState, pending: &mut Vec<Slot>, p: Pending) -> Option<Pending> {
+    let serial = p.serial;
+    let Some(i) = pending.iter().position(|s| s.serial() == serial) else {
+        afd_event(state, "afd lost the place of a request", |f| {
+            write!(f, r#","request":{serial},"kind":{}"#, p.op.kind())
+        });
+        return Some(p);
+    };
+    if matches!(pending[i], Slot::Serving { cancelled: true, .. }) {
+        pending.remove(i);
+        if usize::from(p.op.kind()) == POLL_KIND {
+            state.polls.fetch_sub(1, Ordering::AcqRel);
+        }
+        fin_after_sends(state, pending);
+        return Some(p);
+    }
+    pending[i] = Slot::Queued(p);
+    None
+}
+
+/// The event of a send that failed: its first `done` bytes are in the
+/// stream, the rest never will be, so a peer that comes up short says how
+/// much from here.
+fn report_send_failure(state: &EndpointState, op: &Op, status: NtStatus) {
+    if let Op::Send { buffers, done } = op
+        && status.0 >= 0xc000_0000
+    {
+        let total: usize = buffers.iter().map(|&(_, l)| l).sum();
+        afd_event(state, "afd send failed", |f| {
+            write!(f, r#","status":{},"queued":{done},"of":{total}"#, status.0)
+        });
+    }
 }
 
 /// `Op::kind` of a send.
@@ -756,9 +909,9 @@ const SEND_KIND: u8 = 1;
 /// The FIN of a shutdown(SD_SEND) that came while sends were pending,
 /// once none is (they completed, failed or were cancelled). Called with
 /// `pending` locked.
-fn fin_after_sends(state: &EndpointState, pending: &[Pending]) {
+fn fin_after_sends(state: &EndpointState, pending: &[Slot]) {
     if state.send_side.load(Ordering::Acquire) != send_side::AFTER_SENDS
-        || pending.iter().any(|p| p.op.kind() == SEND_KIND)
+        || pending.iter().any(|s| s.kind() == SEND_KIND)
     {
         return;
     }
@@ -811,24 +964,40 @@ fn reserve(
     Ok(super::notify::Reserved::new(port, io.apc.as_ref().map(|(t, _)| t))?.issued_by(issuer))
 }
 
+/// Serves what is queued behind a request whose place has just gone.
+///
+/// While a request is served its place is still taken, so a request of
+/// its kind that arrives meanwhile is queued rather than attempted. When
+/// the place goes, nothing is about to look at what queued behind it:
+/// the socket may report no further change, and `notify`'s sweep is what
+/// would otherwise come round. `try_complete` is what serves it, so the
+/// lock is let go first -- bound to a name rather than tested in the
+/// `if` itself, whose temporary would live to the end of the body
+/// (WORKFLOW "Lock-order checking").
+fn serve_queued(state: &EndpointState) {
+    let queued = !state.pending.lock().is_empty();
+    if queued {
+        try_complete(state);
+    }
+}
+
 /// Starts a request: done at once if possible, else pending.
 fn submit(state: &EndpointState, mut op: Op, mut io: Io) -> NtStatus {
     // The calling thread's request (looked up before the endpoint's lock).
     let issuer = super::thread::IoPending::current();
+    let kind = op.kind();
     let mut pending = state.pending.lock();
-    // Not turned around yet: a request is served with this endpoint's
-    // lock held, and serving it copies the program's memory (`attempt`
-    // its buffers, `finish` its IO_STATUS_BLOCK). ROADMAP OF carries the
-    // work of serving with the lock let go; until then the copies here
-    // are outside the deterministic check (`UserMemoryUnchecked`).
-    let _unchecked = crate::sync::lockdep::UserMemoryUnchecked::new(
-        "afd: a request served under its endpoint's lock",
-    );
+    // Drawn under the lock, so a place's number says where it is in the
+    // queue: `try_complete` walks the requests in the order they were
+    // made and uses the number as its cursor, which two threads taking
+    // their numbers before the lock could put the other way round --
+    // and a request the cursor passed is a request nothing comes back
+    // to.
+    let serial = next_serial();
     io.reserved = match reserve(state, &io, issuer) {
         Ok(r) => r,
         Err(status) => return status,
     };
-    let kind = op.kind();
     // A non-blocking socket's synchronous connect never completes in the
     // call, as on Windows (WSAEWOULDBLOCK, then writable): over loopback
     // the handshake can finish on another CPU before this attempt, and a
@@ -838,12 +1007,38 @@ fn submit(state: &EndpointState, mut op: Op, mut io: Io) -> NtStatus {
         && io.context == 0
         && io.apc.is_none()
         && state.non_blocking.load(Ordering::Acquire);
-    if !nonblocking_connect
-        && (usize::from(kind) == POLL_KIND || !pending.iter().any(|p| p.op.kind() == kind))
-        && let Attempt::Done(status, information) = attempt(state, &mut op, &io.process)
-    {
-        finish(state, &io, status, information, true);
-        return status;
+    // Whether it may be attempted at once: nothing of its kind is ahead
+    // of it (polls are independent).
+    let now = !nonblocking_connect
+        && (usize::from(kind) == POLL_KIND || !pending.iter().any(|s| s.kind() == kind));
+    if now {
+        // Its place is taken before the lock is let go, so a request of
+        // the same kind that arrives while it is served queues behind it
+        // and `try_complete` leaves it alone.
+        let marker = Slot::Serving {
+            serial,
+            kind,
+            process: io.process.clone(),
+            iosb: io.iosb,
+            cancelled: false,
+        };
+        if pending.try_push(marker).is_err() {
+            return NtStatus::INSUFFICIENT_RESOURCES;
+        }
+        drop(pending);
+        // Serving copies the program's memory, with no lock held (`Slot`).
+        let attempted = attempt(state, &mut op, &io.process);
+        if let Attempt::Done(status, information) = attempted {
+            finish(state, &io, status, information, true);
+            let mut done = state.pending.lock();
+            done.retain(|s| s.serial() != serial);
+            fin_after_sends(state, &done);
+            drop(done);
+            serve_queued(state);
+            return status;
+        }
+        // It has to wait: its place is still held for it below.
+        pending = state.pending.lock();
     }
     if io.context == 0
         && io.apc.is_none()
@@ -854,13 +1049,21 @@ fn submit(state: &EndpointState, mut op: Op, mut io: Io) -> NtStatus {
         // of its bytes reports that part (as Windows does: the bytes are
         // in the socket, the caller must not send them again); otherwise
         // "would block".
-        if let Op::Send { done, .. } = op
+        pending.retain(|s| s.serial() != serial);
+        fin_after_sends(state, &pending);
+        drop(pending);
+        let status = if let Op::Send { done, .. } = op
             && done > 0
         {
             finish(state, &io, NtStatus::SUCCESS, done as u64, true);
-            return NtStatus::SUCCESS;
+            NtStatus::SUCCESS
+        } else {
+            NtStatus::DEVICE_NOT_READY
+        };
+        if now {
+            serve_queued(state);
         }
-        return NtStatus::DEVICE_NOT_READY;
+        return status;
     }
     if kind == 4 {
         // Counted before it is registered, so `notify` never drops it
@@ -874,11 +1077,24 @@ fn submit(state: &EndpointState, mut op: Op, mut io: Io) -> NtStatus {
                 && pollers.try_push(me).is_err()
             {
                 state.polls.fetch_sub(1, Ordering::AcqRel);
+                pending.retain(|s| s.serial() != serial);
                 return NtStatus::INSUFFICIENT_RESOURCES;
             }
         }
     }
-    if pending.try_push(Pending { op, io }).is_err() {
+    let p = Pending { op, io, serial };
+    if now {
+        // It kept its place while it was served: it waits in it, unless a
+        // cancel reached it meanwhile, which ends it here (as a request
+        // that failed in its own call: nothing is posted).
+        let cancelled = restore(state, &mut pending, p);
+        drop(pending);
+        if let Some(p) = cancelled {
+            finish(state, &p.io, NtStatus::CANCELLED, 0, true);
+            serve_queued(state);
+            return NtStatus::CANCELLED;
+        }
+    } else if pending.try_push(Slot::Queued(p)).is_err() {
         if kind == 4 {
             state.polls.fetch_sub(1, Ordering::AcqRel);
         }
@@ -890,33 +1106,61 @@ fn submit(state: &EndpointState, mut op: Op, mut io: Io) -> NtStatus {
 /// Cancels pending requests of `process` (all processes if None) whose
 /// IO_STATUS_BLOCK is `iosb` (any if None); returns how many.
 pub fn cancel(state: &EndpointState, process: Option<&KArc<Process>>, iosb: Option<u64>) -> usize {
-    let mut pending = state.pending.lock();
-    // Not turned around yet: a request is served with this endpoint's
-    // lock held, and serving it copies the program's memory (`attempt`
-    // its buffers, `finish` its IO_STATUS_BLOCK). ROADMAP OF carries the
-    // work of serving with the lock let go; until then the copies here
-    // are outside the deterministic check (`UserMemoryUnchecked`).
-    let _unchecked = crate::sync::lockdep::UserMemoryUnchecked::new(
-        "afd: a request served under its endpoint's lock",
-    );
     let mut n = 0;
-    let mut i = 0;
-    while i < pending.len() {
-        let p = &pending[i];
-        let mine = process.is_none_or(|q| KArc::ptr_eq(q, &p.io.process));
-        if mine && iosb.is_none_or(|b| b == p.io.iosb) {
-            let p = pending.remove(i);
-            if usize::from(p.op.kind()) == POLL_KIND {
-                state.polls.fetch_sub(1, Ordering::AcqRel);
+    loop {
+        // One at a time: taken out under the lock, reported with it let
+        // go (`finish` writes the program's IO_STATUS_BLOCK). A request
+        // being served is past cancelling -- its completion is on its
+        // way, as on Windows, and the thread serving it holds its place
+        // -- so the event below says how many were passed by.
+        let taken = {
+            let mut pending = state.pending.lock();
+            let mut found = None;
+            for (i, slot) in pending.iter_mut().enumerate() {
+                let (owner, block) = slot.io();
+                if !process.is_none_or(|q| KArc::ptr_eq(q, owner))
+                    || !iosb.is_none_or(|b| b == block)
+                {
+                    continue;
+                }
+                match slot {
+                    Slot::Queued(_) => {
+                        found = Some(i);
+                        break;
+                    }
+                    // Being served: the thread serving it answers the
+                    // cancel when it ends (`restore`), and counts here
+                    // because the cancel did find it. A serve that
+                    // finishes after all reports what it did instead,
+                    // which is one more than were really cancelled.
+                    Slot::Serving { serial, kind, cancelled, .. } => {
+                        if !*cancelled {
+                            *cancelled = true;
+                            n += 1;
+                            let (serial, kind) = (*serial, *kind);
+                            afd_event(state, "afd cancelled a request being served", |f| {
+                                write!(f, r#","request":{serial},"kind":{kind}"#)
+                            });
+                        }
+                    }
+                }
             }
-            finish(state, &p.io, NtStatus::CANCELLED, 0, false);
-            n += 1;
-        } else {
-            i += 1;
-        }
+            let taken = found.map(|i| {
+                let Slot::Queued(p) = pending.remove(i) else { unreachable!("queued above") };
+                if usize::from(p.op.kind()) == POLL_KIND {
+                    state.polls.fetch_sub(1, Ordering::AcqRel);
+                }
+                p
+            });
+            if taken.is_none() {
+                fin_after_sends(state, &pending);
+            }
+            taken
+        };
+        let Some(p) = taken else { return n };
+        finish(state, &p.io, NtStatus::CANCELLED, 0, false);
+        n += 1;
     }
-    fin_after_sends(state, &pending);
-    n
 }
 
 /// Creates `\Device\Afd` and connects the notify hook.
@@ -1506,7 +1750,10 @@ fn immediate(r: &Request<'_>, ep: &EndpointState) -> Result<Immediate, NtStatus>
                 // sends (`sshd_forward`, winsock_async_test).
                 let pending = ep.pending.lock();
                 if ep.send_side.load(Ordering::Acquire) == send_side::OPEN {
-                    let sends = pending.iter().filter(|p| p.op.kind() == SEND_KIND);
+                    let sends = pending
+                        .iter()
+                        .filter_map(Slot::queued)
+                        .filter(|p| p.op.kind() == SEND_KIND);
                     let (count, left) = sends.fold((0usize, 0usize), |(n, left), p| match &p.op {
                         Op::Send { buffers, done } => {
                             (n + 1, left + buffers.iter().map(|&(_, l)| l).sum::<usize>() - done)
@@ -1720,7 +1967,7 @@ pub fn referenced(state: &EndpointState) -> Result<Vec<ObjectRef>, NtStatus> {
     if let Some((event, _)) = state.select.lock().clone() {
         out.try_push(event).map_err(no_memory)?;
     }
-    for p in state.pending.lock().iter() {
+    for p in state.pending.lock().iter().filter_map(Slot::queued) {
         if let Some(e) = &p.io.event {
             out.try_push(e.clone()).map_err(no_memory)?;
         }
@@ -1735,7 +1982,17 @@ pub fn referenced(state: &EndpointState) -> Result<Vec<ObjectRef>, NtStatus> {
 pub fn carry(state: &EndpointState) -> Result<CarriedEndpoint, NtStatus> {
     let no_memory = |_| NtStatus::NO_MEMORY;
     let mut requests = Vec::new();
-    for p in state.pending.lock().iter() {
+    let pending = state.pending.lock();
+    // A handover stops the programs and the network first, so no request
+    // is being served here; one that was would not be carried, and the
+    // next kernel would never report it, so it is said out loud.
+    let serving = pending.iter().filter(|s| s.queued().is_none()).count();
+    if serving > 0 {
+        afd_event(state, "afd carried an endpoint with a request being served", |f| {
+            write!(f, r#","serving":{serving}"#)
+        });
+    }
+    for p in pending.iter().filter_map(Slot::queued) {
         let (kind, mut buffers, mut endpoints) = (0, Vec::new(), Vec::new());
         let mut q = CarriedRequest {
             kind,
@@ -1922,7 +2179,9 @@ pub fn adopt_requests(object: &ObjectRef, requests: Vec<CarriedRequest>) -> Resu
                 pollers.try_push(state.clone()).map_err(no_memory)?;
             }
         }
-        pending.try_push(Pending { op, io }).map_err(no_memory)?;
+        pending
+            .try_push(Slot::Queued(Pending { op, io, serial: next_serial() }))
+            .map_err(no_memory)?;
     }
     drop(pending);
     // What can finish already does (the net thread may have reported this
