@@ -9,6 +9,8 @@ use afd_abi::Layout;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use super::platform;
+
 use super::object::{CompletionPacket, Handle, KObject, ObjectBody, ObjectRef};
 use super::process::Process;
 use super::status::NtStatus;
@@ -357,7 +359,7 @@ pub fn slow_serve(text: &str) {
 fn hold_the_place() {
     let ms = SLOW_SERVE_MS.load(Ordering::Relaxed);
     if ms > 0 {
-        crate::sched::sleep_ms(ms);
+        platform::sleep_ms(ms);
     }
 }
 
@@ -1130,7 +1132,7 @@ pub fn dump() {
         }
         copy
     };
-    let now = crate::time::ticks();
+    let now = platform::ticks();
     let mut endpoints = 0;
     for state in &states {
         // Read out under the locks and printed with them let go: a log
@@ -1213,7 +1215,7 @@ fn submit(state: &EndpointState, mut op: Op, mut io: Io) -> NtStatus {
     // to.
     let serial = next_serial();
     // When it was made, for the state dump's line.
-    let since = crate::time::ticks();
+    let since = platform::ticks();
     io.reserved = match reserve(state, &io, issuer) {
         Ok(r) => r,
         Err(status) => return status,
@@ -2413,7 +2415,7 @@ pub fn adopt_requests(object: &ObjectRef, requests: Vec<CarriedRequest>) -> Resu
                 op,
                 io,
                 serial: next_serial(),
-                since: crate::time::ticks(),
+                since: platform::ticks(),
             }))
             .map_err(no_memory)?;
     }
