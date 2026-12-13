@@ -1876,6 +1876,7 @@ out to be committed is printed with the register that held the index:
 ```
 crash report:   nothing is mapped at 0x40000fffc: free for 0x... bytes from this page onwards, ...
 crash report:   0x40000fffc read as an index: 0x10000 + rax * 4 (0xffffffff) -- the base is mapped and the address is not
+crash report:   0x10000 (rax * 4) holds 0x11111111, 0x22222222, 0x33333333, 0x44444444
 ```
 
 That names the table the read reached past, which the address alone
@@ -1885,7 +1886,15 @@ instruction that used it. Several readings of one address are usual and
 the line calls none of them the answer -- an index of 0xffffffff by 4
 and one of 0x7fffffff by 8 reach addresses four bytes apart -- so up to
 four are printed, registers in their own order and scales smallest
-first, which makes the line the same run to run. A register has to reach
+first, which makes the line the same run to run. Each base is then printed with
+what it holds -- four entries wide in that reading's own entry size, and
+the entry before the first, where a table often keeps its length. The
+address of a base names nothing, it being a heap block at a different
+address every run, so the contents are what identify the table:
+pointers into an image are a dispatch table, small numbers a table of
+counts or ids, zeroes a table nothing has filled in yet, and `??` an
+entry whose page is not there (a crash report may not wait for a page,
+so it does not ask for one). A register has to reach
 at least 0x10000 to count: below that its value is a field's offset or a
 short run, and reading every one of those as an index would bury the one
 that means something. Scenario `crash_lookup`, whose program makes the
