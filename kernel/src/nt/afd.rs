@@ -964,13 +964,36 @@ fn reserve(
     Ok(super::notify::Reserved::new(port, io.apc.as_ref().map(|(t, _)| t))?.issued_by(issuer))
 }
 
+/// Serves what is queued behind a request whose place has just gone.
+///
+/// While a request is served its place is still taken, so a request of
+/// its kind that arrives meanwhile is queued rather than attempted. When
+/// the place goes, nothing is about to look at what queued behind it:
+/// the socket may report no further change, and `notify`'s sweep is what
+/// would otherwise come round. `try_complete` is what serves it, so the
+/// lock is let go first -- bound to a name rather than tested in the
+/// `if` itself, whose temporary would live to the end of the body
+/// (WORKFLOW "Lock-order checking").
+fn serve_queued(state: &EndpointState) {
+    let queued = !state.pending.lock().is_empty();
+    if queued {
+        try_complete(state);
+    }
+}
+
 /// Starts a request: done at once if possible, else pending.
 fn submit(state: &EndpointState, mut op: Op, mut io: Io) -> NtStatus {
     // The calling thread's request (looked up before the endpoint's lock).
     let issuer = super::thread::IoPending::current();
     let kind = op.kind();
-    let serial = next_serial();
     let mut pending = state.pending.lock();
+    // Drawn under the lock, so a place's number says where it is in the
+    // queue: `try_complete` walks the requests in the order they were
+    // made and uses the number as its cursor, which two threads taking
+    // their numbers before the lock could put the other way round --
+    // and a request the cursor passed is a request nothing comes back
+    // to.
+    let serial = next_serial();
     io.reserved = match reserve(state, &io, issuer) {
         Ok(r) => r,
         Err(status) => return status,
@@ -1010,6 +1033,8 @@ fn submit(state: &EndpointState, mut op: Op, mut io: Io) -> NtStatus {
             let mut done = state.pending.lock();
             done.retain(|s| s.serial() != serial);
             fin_after_sends(state, &done);
+            drop(done);
+            serve_queued(state);
             return status;
         }
         // It has to wait: its place is still held for it below.
@@ -1027,13 +1052,18 @@ fn submit(state: &EndpointState, mut op: Op, mut io: Io) -> NtStatus {
         pending.retain(|s| s.serial() != serial);
         fin_after_sends(state, &pending);
         drop(pending);
-        if let Op::Send { done, .. } = op
+        let status = if let Op::Send { done, .. } = op
             && done > 0
         {
             finish(state, &io, NtStatus::SUCCESS, done as u64, true);
-            return NtStatus::SUCCESS;
+            NtStatus::SUCCESS
+        } else {
+            NtStatus::DEVICE_NOT_READY
+        };
+        if now {
+            serve_queued(state);
         }
-        return NtStatus::DEVICE_NOT_READY;
+        return status;
     }
     if kind == 4 {
         // Counted before it is registered, so `notify` never drops it
@@ -1061,6 +1091,7 @@ fn submit(state: &EndpointState, mut op: Op, mut io: Io) -> NtStatus {
         drop(pending);
         if let Some(p) = cancelled {
             finish(state, &p.io, NtStatus::CANCELLED, 0, true);
+            serve_queued(state);
             return NtStatus::CANCELLED;
         }
     } else if pending.try_push(Slot::Queued(p)).is_err() {
