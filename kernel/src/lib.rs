@@ -2041,6 +2041,13 @@ fn run_linux_programs(
         let (free_before, _) = mm::frame_stats();
         let outcome = match lx::exec::spawn(path, &argv, &envp) {
             Ok(process) => {
+                // Which process the run is. The transcript check
+                // (xtask lx_expect) needs it to tell the program's
+                // own ending from a child's, and the log's order
+                // does not answer it: a child started on another
+                // CPU can have its start line logged before its
+                // parent's.
+                info!("run: {path} is pid {}", process.id);
                 // A Linux program runs from its first instruction
                 // (`lx::exec::spawn` has no suspended start), so a very
                 // short one may be gone before this line.

@@ -1303,6 +1303,18 @@ nor packed into an ISO without its tree's size free; the error names the
 free space, the need and what to delete (WORKFLOW "Disk space").
 Out-of-space errors on the way get the same hint.
 
+**The log's line order is not the machine's order.** Every CPU writes
+the same serial port and the lines carry no sequence number, so a line
+from one CPU can land before a line whose event came first. Anything
+reading a log has to take identity and order from what a line says and
+not from where it falls. xtask's Linux transcript check took the
+program to be the first process whose start line named the Linux
+personality; a forked child is logged by the CPU it was started on and
+beat its parent often enough to fail CI's lx_exec, ending the
+transcript with the child's `exit status 1` where the program's 0
+belonged. The kernel names the run's process outright instead (`run:
+<path> is pid <p>`, WORKFLOW "Linux test programs").
+
 ### Backtraces and panic output
 
 - A kernel panic prints the message, a backtrace (`backtrace: 0x...`,

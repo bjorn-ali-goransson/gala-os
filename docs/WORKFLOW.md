@@ -3726,8 +3726,16 @@ source).
   / `-- exit status` lines and requires it to equal expected.txt (a diff
   on mismatch; `lx_expect::check_boot`). The transcript joins the
   stdout lines of every pid (a forked child's too) and ends with the
-  last `--` line logged, so a test's children print nothing and end
-  before it (pipe_test waits for each). A new user/lx test that should
+  program's own `--` line, the pid of which the kernel names: `run:
+  <path> is pid <p>`, logged once the `lxrun=` loop has its process.
+  The log's order does not answer which pid that is, and asking it was
+  a bug: a child runs at once, on another CPU, so its `starting at ..,
+  personality linux` line can be logged before its parent's, and the
+  first such line was read as the program. CI's lx_exec failed that way
+  on one shard, its transcript ending with a forked child's `exit
+  status 1` where the program's 0 belonged and nothing else in 92 lines
+  differing. A test's children still print nothing and end before it
+  (pipe_test waits for each). A new user/lx test that should
   boot needs its two entries in EXTRA_MODULES and SCENARIOS (copy an
   `lx_` pair).
 - **Bring-up of a new Linux program**: run it with `lxrun=`, then read
