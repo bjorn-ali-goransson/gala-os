@@ -266,6 +266,10 @@ enum Slot {
         iosb: u64,
         /// A cancel reached it while it was served.
         cancelled: bool,
+        /// `EndpointState::sweeps` when it was taken out: a sweep begun
+        /// since passed it by, so it is tried again before it waits
+        /// (`restore`).
+        sweeps: u64,
     },
 }
 
@@ -345,6 +349,13 @@ pub struct EndpointState {
     /// endpoint in POLLERS while there are any, without taking `pending`
     /// under POLLERS' lock (the lock order is pending, then POLLERS).
     polls: AtomicUsize,
+    /// How many sweeps (`try_complete`) have begun, counted under
+    /// `pending`'s lock in a sweep's first look at the queue. A sweep
+    /// passes a request being served by, and the socket may have changed
+    /// after its server looked: a serve that ends up waiting while this
+    /// moved tries again, or the change that sweep came for would be lost
+    /// (the request waits for a notify that already came).
+    sweeps: AtomicU64,
     /// WSAEventSelect: the event and the AFD_POLL_* events it is set for.
     select: IrqMutex<Option<(ObjectRef, u32)>>,
     /// The selected events that happened since WSAEnumNetworkEvents last
@@ -789,11 +800,18 @@ fn try_complete(state: &EndpointState) {
     // The newest serial taken out of the queue in this sweep: the places
     // are in that order, so this is the sweep's cursor.
     let mut after = 0;
+    let mut first = true;
     loop {
         // Under the lock: take the oldest request nothing of its kind is
         // ahead of out of the queue, leaving its place taken.
         let taken = {
             let mut pending = state.pending.lock();
+            if core::mem::take(&mut first) {
+                // In the same hold as the look below, so a request this
+                // sweep passes by while it is served was taken out before
+                // the count moved, and its server sees it moved.
+                state.sweeps.fetch_add(1, Ordering::Relaxed);
+            }
             let mut found = None;
             for (i, slot) in pending.iter().enumerate() {
                 let kind = usize::from(slot.kind());
@@ -807,7 +825,7 @@ fn try_complete(state: &EndpointState) {
                 }
             }
             let taken = found.map(|i| {
-                let marker = serving_marker(&pending[i]);
+                let marker = serving_marker(&pending[i], state.sweeps.load(Ordering::Relaxed));
                 let Slot::Queued(p) = core::mem::replace(&mut pending[i], marker) else {
                     unreachable!("queued above")
                 };
@@ -837,19 +855,27 @@ fn try_complete(state: &EndpointState) {
                 fin_after_sends(state, &pending);
             }
             Attempt::Wait => {
-                blocked[kind] = kind != POLL_KIND;
-                let cancelled = restore(state, &mut state.pending.lock(), p);
-                // Reported with the lock let go, as every completion is.
-                if let Some(p) = cancelled {
-                    finish(state, &p.io, NtStatus::CANCELLED, 0, false);
+                let serial = p.serial;
+                let restored = restore(state, &mut state.pending.lock(), p);
+                match restored {
+                    Restored::Waits => blocked[kind] = kind != POLL_KIND,
+                    // A sweep passed it by while it was served: this sweep
+                    // takes it again (the cursor back to just before it).
+                    Restored::Again => after = serial - 1,
+                    // Reported with the lock let go, as every completion is.
+                    Restored::Cancelled(p) => {
+                        blocked[kind] = kind != POLL_KIND;
+                        finish(state, &p.io, NtStatus::CANCELLED, 0, false);
+                    }
                 }
             }
         }
     }
 }
 
-/// The place to keep for a request while it is served.
-fn serving_marker(slot: &Slot) -> Slot {
+/// The place to keep for a request while it is served, taken out when
+/// `EndpointState::sweeps` was `sweeps`.
+fn serving_marker(slot: &Slot, sweeps: u64) -> Slot {
     let (process, iosb) = slot.io();
     Slot::Serving {
         serial: slot.serial(),
@@ -857,36 +883,68 @@ fn serving_marker(slot: &Slot) -> Slot {
         process: process.clone(),
         iosb,
         cancelled: false,
+        sweeps,
     }
+}
+
+/// What became of a request its server could not finish (`restore`).
+// Returned by value straight to its one caller, as `restore` returned an
+// `Option<Pending>` before; boxing the request would put a fallible
+// allocation in the path of every request that waits.
+#[allow(clippy::large_enum_variant)]
+enum Restored {
+    /// Back in its place, waiting for the socket to change.
+    Waits,
+    /// Back in its place, but a sweep passed it by while it was served:
+    /// the caller serves it again (the socket may have changed after the
+    /// attempt looked at it, and no notify is coming for that change).
+    Again,
+    /// Its place is gone (a cancel reached it, or the place was lost): the
+    /// caller reports it cancelled, with the lock let go.
+    Cancelled(Pending),
 }
 
 /// Puts a request its server could not finish back in the place kept for
 /// it, and gives it back instead when a cancel reached it while it was
 /// served: then its place goes and the caller reports it cancelled, with
-/// the lock let go.
+/// the lock let go. When a sweep began while it was served, it is put
+/// back and the caller told to serve it again.
 ///
 /// Only the serving thread takes the place out, so the place is always
 /// there; one that is gone would be a completion no one would ever
 /// report, so the request is given back to be reported rather than
 /// dropped, and the event says it happened.
-fn restore(state: &EndpointState, pending: &mut Vec<Slot>, p: Pending) -> Option<Pending> {
+fn restore(state: &EndpointState, pending: &mut Vec<Slot>, p: Pending) -> Restored {
     let serial = p.serial;
     let Some(i) = pending.iter().position(|s| s.serial() == serial) else {
         afd_event(state, "afd lost the place of a request", |f| {
             write!(f, r#","request":{serial},"kind":{}"#, p.op.kind())
         });
-        return Some(p);
+        return Restored::Cancelled(p);
     };
-    if matches!(pending[i], Slot::Serving { cancelled: true, .. }) {
-        pending.remove(i);
-        if usize::from(p.op.kind()) == POLL_KIND {
-            state.polls.fetch_sub(1, Ordering::AcqRel);
+    let passed = match pending[i] {
+        Slot::Serving { cancelled: true, .. } => {
+            pending.remove(i);
+            if usize::from(p.op.kind()) == POLL_KIND {
+                state.polls.fetch_sub(1, Ordering::AcqRel);
+            }
+            fin_after_sends(state, pending);
+            return Restored::Cancelled(p);
         }
-        fin_after_sends(state, pending);
-        return Some(p);
-    }
+        Slot::Serving { sweeps, .. } => sweeps != state.sweeps.load(Ordering::Relaxed),
+        Slot::Queued(_) => false,
+    };
+    let kind = p.op.kind();
     pending[i] = Slot::Queued(p);
-    None
+    if passed {
+        afd_event(
+            state,
+            "afd serves a request again: a sweep passed it while it was served",
+            |f| write!(f, r#","request":{serial},"kind":{kind}"#),
+        );
+        return Restored::Again;
+    }
+    Restored::Waits
 }
 
 /// The event of a send that failed: its first `done` bytes are in the
@@ -1021,6 +1079,7 @@ fn submit(state: &EndpointState, mut op: Op, mut io: Io) -> NtStatus {
             process: io.process.clone(),
             iosb: io.iosb,
             cancelled: false,
+            sweeps: state.sweeps.load(Ordering::Relaxed),
         };
         if pending.try_push(marker).is_err() {
             return NtStatus::INSUFFICIENT_RESOURCES;
@@ -1087,12 +1146,19 @@ fn submit(state: &EndpointState, mut op: Op, mut io: Io) -> NtStatus {
         // It kept its place while it was served: it waits in it, unless a
         // cancel reached it meanwhile, which ends it here (as a request
         // that failed in its own call: nothing is posted).
-        let cancelled = restore(state, &mut pending, p);
+        let restored = restore(state, &mut pending, p);
         drop(pending);
-        if let Some(p) = cancelled {
-            finish(state, &p.io, NtStatus::CANCELLED, 0, true);
-            serve_queued(state);
-            return NtStatus::CANCELLED;
+        match restored {
+            Restored::Waits => {}
+            // A sweep passed it by while it was served: the sweep it is
+            // served again in, with the lock let go (it may complete it
+            // at once, which is reported as any completion is).
+            Restored::Again => try_complete(state),
+            Restored::Cancelled(p) => {
+                finish(state, &p.io, NtStatus::CANCELLED, 0, true);
+                serve_queued(state);
+                return NtStatus::CANCELLED;
+            }
         }
     } else if pending.try_push(Slot::Queued(p)).is_err() {
         if kind == 4 {
@@ -1271,6 +1337,7 @@ pub fn open(ea: &[u8], purse: &KArc<Block>) -> Result<ObjectRef, NtStatus> {
         recorded: AtomicU32::new(0),
         recorded_once: AtomicU32::new(0),
         polls: AtomicUsize::new(0),
+        sweeps: AtomicU64::new(0),
         send_side: AtomicU32::new(send_side::OPEN),
     })
     .map_err(|_| NtStatus::NO_MEMORY)?;
@@ -2106,6 +2173,7 @@ pub fn adopt(
         // more after the handover.
         recorded_once: AtomicU32::new(0),
         polls: AtomicUsize::new(0),
+        sweeps: AtomicU64::new(0),
         send_side: AtomicU32::new(c.send_side),
     })
     .map_err(|_| NtStatus::NO_MEMORY)?;

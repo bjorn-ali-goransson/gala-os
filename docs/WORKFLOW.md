@@ -581,7 +581,7 @@ xtask that change how a scenario boots:
 | `SINGLE_THREAD_TCG` | `-accel tcg,thread=single` without KVM ("Known intermittent") |
 | `HOST_LOAD_SCENARIOS` | run with a busy thread on every host CPU |
 | `NOT_IN_UM` | not run by `um-test`, with the reason |
-| `SIM_PROGRAMS`, `FAULT_PROGRAMS`, `FAULT_RULES` | sim-test and fault-test |
+| `SIM_PROGRAMS`, `SIM_RACE_PROGRAMS`, `FAULT_PROGRAMS`, `FAULT_RULES` | sim-test (and the races `cargo xtask test` explores) and fault-test |
 | `trust::SCENARIO_SIGNING`, `EARLIER_SIGNING` | images signed differently ("Signed images") |
 
 - **Time limits**: 120 s by default; `SLOW_SCENARIOS` (JVMs, .NET,
@@ -5990,7 +5990,12 @@ backtrace, and the program's own symptom (a status, a hang) follows:
 ARCHITECTURE "Deterministic simulation") under seeds 1..4, each twice:
 expected output, the same trace for the same seed, different traces
 across seeds. `--seeds 40` explores more, `--seed S` runs only S,
-`--all` takes every gala-um program, a filter picks programs. A failing
+`--all` takes every gala-um program, a filter picks programs.
+`cargo xtask test` (CI's `linux` job) runs `SIM_RACE_PROGRAMS` under more
+seeds: programs whose race was once lost and is rare, explored across
+many seeds rather than pinned to the seeds that found it, which stop
+finding it once a change moves the interleavings (`afd_poll_test`, 64:
+a notify lost while a socket request was served). A failing
 run is reported with its seed, its log
 (`target/failed/sim-<program>-<seed>-<run>.log`) and the um command line
 that repeats it exactly:

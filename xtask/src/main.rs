@@ -4455,6 +4455,12 @@ fn main() -> ExitCode {
             .and_then(|()| unit_tests())
             .and_then(|()| alloc_audit(release, None, false))
             .and_then(|()| um_test(release))
+            // Races once lost, explored in the deterministic simulation.
+            .and_then(|()| {
+                SIM_RACE_PROGRAMS.iter().try_for_each(|&(program, seeds)| {
+                    sim_test(release, Some(&program.to_string()), seeds, None, false)
+                })
+            })
             // The programs the x86-64 interpreter runs (ROADMAP WA).
             .and_then(|()| um_interp_test(release, None))
             .and_then(|()| replay_test(release))
@@ -19381,7 +19387,20 @@ const SIM_PROGRAMS: &[(&str, bool)] = &[
     ("go_gc", true),
     ("go_os", true),
     ("go_exit", true),
+    // Its main thread's poll and the `net` thread's notify race over a
+    // socket request being served with the endpoint's lock let go
+    // (ARCHITECTURE "AFD", `EndpointState::sweeps`): a notify that
+    // passed the request by while it was served was lost, and the poll
+    // waited for ever (seeds 29 and 50 of 64 found it). `cargo xtask
+    // test` runs it under SIM_RACE_SEEDS.
+    ("afd_poll_test", false),
 ];
+/// Programs `cargo xtask test` runs in the simulation under more seeds
+/// than SIM_SEEDS, because a race they once lost is rare: seeds pinned
+/// to the race would stop finding it as soon as any change moved its
+/// interleavings, so a run explores this many instead (each seed twice;
+/// under a second).
+const SIM_RACE_PROGRAMS: &[(&str, u64)] = &[("afd_poll_test", 64)];
 /// Seeds per program by default (1..=N), each run twice.
 const SIM_SEEDS: u64 = 4;
 /// A simulated run may take this long (a hang is a failure).
@@ -30233,6 +30252,9 @@ mod constants {
     #[test]
     fn sim_test_programs_and_trace_line() {
         use super::*;
+        for &(name, _) in SIM_RACE_PROGRAMS {
+            assert!(SIM_PROGRAMS.iter().any(|(p, _)| *p == name), "{name} is not in SIM_PROGRAMS");
+        }
         for name in SIM_PROGRAMS.iter().map(|(p, _)| *p) {
             assert!(
                 scenarios().iter().any(|s| s.name == name && runs_in_um(s)),

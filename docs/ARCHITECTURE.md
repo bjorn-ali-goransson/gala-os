@@ -10875,9 +10875,21 @@ endpoint's I/O completion port.
   those and is answered when the serve ends: the request is reported
   STATUS_CANCELLED, unless the serve finished it after all, which is
   then reported instead (one more cancel counted than happened). A
-  handover stops the programs and the network first, so it carries no
+  sweep (`try_complete`, run when the socket changes) passes a request
+  being served by, yet the change it came for may have come after the
+  serve looked at the socket: so each sweep counts itself under the
+  pending lock in its first look at the queue (`EndpointState::sweeps`),
+  the marker keeps the count from when its request was taken out, and a
+  serve that ends up waiting while the count moved serves it again
+  (`afd::Restored::Again`) -- otherwise the request waits for a notify
+  that already came (a socket's reply, a select's readiness lost: the
+  hangs of `wow64_schannel_test`, `arm_winsock_test` and
+  `revocation_test` in ws2_32's waits). Only a sweep begun moves the
+  count, not a serve tried again, so two sweeps cannot keep sending each
+  other's requests round. A handover stops the programs and the network first, so it carries no
   half-served request. `events=net` says "afd cancelled a request being
-  served", and -- for what should not happen -- "afd lost the place of a
+  served" and "afd serves a request again: a sweep passed it while it
+  was served", and -- for what should not happen -- "afd lost the place of a
   request" and "afd carried an endpoint with a request being served".
 - **An endpoint learns its socket before the stack can report on it**:
   BIND, CONNECT, ACCEPT and AcceptEx store the new socket id under the
