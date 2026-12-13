@@ -6947,7 +6947,13 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
          the same (1.86 s, 1.81 s), fpu_test unchanged (0.7 s).
       5. Compiling off the thread (a compile pause is 0.2-2 ms, beyond
          a 1 ms clock tick; File Explorer's start compiles 462 modules
-         in 138 ms, 0.3 ms each). Not started: a thread's Worker never
+         in 138 ms, 0.3 ms each). Measured: V8 compiles at a function's
+         first call, so the pause is the region's first run, and
+         `new WebAssembly.Module` only validates (0.054 ms against
+         0.229 ms eager, ARCHITECTURE "The translator to WebAssembly",
+         Limits and open question 3); next, how many of a region's
+         blocks run, which decides whether a function per block pays
+         for its spills. Not started: a thread's Worker never
          returns to its event loop, and a browser Worker takes a
          message, so a Module compiled elsewhere, only there (Node's
          `receiveMessageOnPort` has no browser counterpart), so

@@ -925,7 +925,15 @@ Limits:
   as instructions), what is left SYSCALL.
 - Compiling is synchronous, in the thread's Worker: a new module pauses
   its thread for 0.2-2 ms (more on a loaded machine). Code that assumes
-  it is not paused longer than a clock tick (1 ms here) sees it.
+  it is not paused longer than a clock tick (1 ms here) sees it. V8
+  compiles a module's functions lazily, so most of that pause is at the
+  region's first call, not in `gala_jit_bind`: `new WebAssembly.Module`
+  only validates (Node 22, V8 12.4, the 1190 modules `wasm_launch`
+  translates, median 12 KiB: 0.054 ms each, against 0.229 ms with
+  `--no-wasm-lazy-compilation`), and the bind in gala's Workers (copy,
+  module, instance, table) is about 0.1 ms. The `x64wasm:` summary's
+  `compiled by a Worker in N ms` is that bind and leaves out the
+  compile at the first call.
 - An access crossing a page is always interpreted (its MEM exit fills
   nothing).
 - A thread's context block and TLB (8 KiB) live as long as its
@@ -948,10 +956,19 @@ Open questions:
    event loop, and in a browser that is the only place a message (a
    `WebAssembly.Module` posted by a compile Worker) or a promise
    (`WebAssembly.compile`) arrives; Node's `receiveMessageOnPort` has
-   no browser counterpart. Left: one function per block (where the
-   engine compiles a function lazily, at its first call, as V8 can,
-   only blocks that run would cost; to be measured), or handing the thread to another Worker while its own
-   compiles; and sharing compiled modules between Workers.
+   no browser counterpart. Left: one function per block, or handing
+   the thread to another Worker while its own compiles; and sharing
+   compiled modules between Workers. V8 does compile at a function's
+   first call (Limits above): with a function per block, a region's
+   first call would compile its entry block alone and each other block
+   when first reached, so what a region costs would follow the blocks
+   that run rather than those translated. Against it: a block boundary
+   inside a module stops being a branch round the loop with the
+   registers in locals, and becomes a call that spills them to the
+   context block (or a tail call, `return_call`). Measured next: how
+   many of a region's blocks ever run (a bit per block in the context
+   block), and the first call's time per module, which the summary
+   lacks.
 4. Chaining between modules: today every module change goes through
    the dispatcher (a NEXT exit and a lookup); the tail-call proposal's
    `return_call_indirect` (Chrome 112, Firefox 121, Safari 18.2) and an
