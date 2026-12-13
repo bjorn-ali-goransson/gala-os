@@ -430,7 +430,8 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     }
     // `stack_from=<text>`: of those, only the calls a module whose name
     // contains the text is on the stack of (nt::stack_at).
-    // `watch=<address>[:<n>]`: a watchpoint the kernel arms on every
+    // `watch=<address>[:<n>]`, or `watch=<module>+<offset>[:<n>]` for an
+    // address only the run knows: a watchpoint the kernel arms on every
     // user thread, which records who writes the address and from where
     // and leaves the program none the wiser (nt::watch).
     if let Some(spec) = cmdline.value("watch") {
@@ -440,7 +441,8 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     if let Some(text) = cmdline.value("watch_len") {
         nt::watch::set_len(text);
     }
-    // `watch_kind=write|rw`: whether reads are watched too.
+    // `watch_kind=write|rw|exec`: whether reads are watched too, or the
+    // instruction at the address rather than an access to it.
     if let Some(text) = cmdline.value("watch_kind") {
         nt::watch::set_kind(text);
     }

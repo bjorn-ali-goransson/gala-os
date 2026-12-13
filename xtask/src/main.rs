@@ -639,6 +639,13 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("loader_test", "testdll2.dll", "gala"),
     ("loader_test", "testdll_gap.dll", "gala"),
     ("loader_test", "xmllite.dll", "gala"),
+    // `kernel_watch_module` runs the same program, for a DLL whose
+    // base only the run knows (`watch=testdll.dll+0`).
+    ("kernel_watch_module", "ntdll.dll", "Windows/System32"),
+    ("kernel_watch_module", "testdll.dll", "gala"),
+    ("kernel_watch_module", "testdll2.dll", "gala"),
+    ("kernel_watch_module", "testdll_gap.dll", "gala"),
+    ("kernel_watch_module", "xmllite.dll", "gala"),
     ("smpsched_test", "ntdll.dll", "Windows/System32"),
     ("smpmem_test", "ntdll.dll", "Windows/System32"),
     ("smpcow_test", "ntdll.dll", "Windows/System32"),
@@ -14309,6 +14316,57 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "watch:   stack: [rsp+",
             "watch: 3 writes to 0x30000000 in all, 3 of them reported",
             "watch_test: kernel watch ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // O1 step 2: a breakpoint the kernel armed on an instruction
+        // rather than on data. The program puts four bytes of code at
+        // the watched address and calls them three times with a known
+        // argument, so the register dump at the breakpoint can be checked
+        // against what the call passed.
+        name: "kernel_watch_exec",
+        cmdline: "qemu_exit run=watch_test.exe args=exec watch=0x30000000 watch_kind=exec",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "watch: the instruction at 0x30000000, reported the first 4 times it is reached",
+            "watch: rip reached 0x30000000",
+            // The registers as the instruction finds them: the argument
+            // the stub was called with is still in rcx, which is what an
+            // instruction breakpoint is for (watch_test's STUB_ARGS).
+            "rcx=0x00000000deadbeef",
+            // A named frame, not just the tally the capture ends with.
+            "watch:   stack: [rsp+",
+            "watch: 0x30000000 was reached 3 times in all, 3 of them reported",
+            // The program ran the instruction three times and exited 0.
+            // A breakpoint resumed without the resume flag would have
+            // faulted on the same instruction forever, and one that
+            // swallowed it would have returned the wrong value.
+            "watch_test: kernel exec watch ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The form the scenarios that show a window need: a module and
+        // an offset in it, resolved when a process maps the module,
+        // because an image's base is not the same in two runs and a UEFI
+        // boot cannot be snapshotted to fix it (`loader_test` loads a DLL,
+        // which is how Word's MSO arrives). Offset 0 is the image's first
+        // byte -- a header, never executed -- so what this measures is
+        // the resolution and the arming of the threads the process
+        // already has, and that a watch nothing reached says so rather
+        // than printing nothing.
+        name: "kernel_watch_module",
+        cmdline: "qemu_exit run=loader_test.exe watch=testdll.dll+0 watch_kind=exec",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "watch: the instruction at testdll.dll+0x0, reported the first 4 times it is \
+             reached, from the moment a process maps that module",
+            "watch: testdll.dll+0x0 is ",
+            " which is what this run watches",
+            "watch: armed in 1 of the 1 live threads of loader_test.exe",
+            "watch: nothing reached the instruction at ",
+            "loader_test: ok",
             "exited with status 0x00000000",
         ],
     },

@@ -290,6 +290,16 @@ pub(in crate::nt) trait UserTrap {
     /// The interrupted code's stack pointer, for an instrument that
     /// reads the stack of a thread the trap did not stop (`nt::watch`).
     fn sp(&self) -> u64;
+    /// The interrupted code's registers, logged under `prefix` in the
+    /// architecture's own dump (the same lines a crash report's register
+    /// dump has). Nothing where the registers are not an x86-64 thread's,
+    /// which is where no debug register is armed either (`nt::watch`).
+    fn report_registers(&self, prefix: &str);
+    /// Resumes past the instruction the trap interrupted rather than on
+    /// it, which an instruction breakpoint needs of whoever answers it:
+    /// the fault is taken before the instruction runs, so returning to
+    /// the same rip would take it again (`nt::watch`).
+    fn resume_past_breakpoint(&mut self);
     /// The instruction pointer's name in logs ("rip", "pc").
     fn ip_name(&self) -> &'static str;
     fn exception_name(&self) -> &'static str;
@@ -330,6 +340,21 @@ impl UserTrap for crate::nt::platform::TrapFrame {
     fn sp(&self) -> u64 {
         self.sp()
     }
+    #[cfg(guest_x64)]
+    fn report_registers(&self, prefix: &str) {
+        x64::frame_registers(prefix, self);
+    }
+    /// ARM64's own debug registers are not armed (ARCHITECTURE
+    /// "Watchpoints"), so no trap of one reaches here to be dumped.
+    #[cfg(not(guest_x64))]
+    fn report_registers(&self, _prefix: &str) {}
+    #[cfg(guest_x64)]
+    fn resume_past_breakpoint(&mut self) {
+        crate::nt::platform::TrapFrame::resume_past_breakpoint(self);
+    }
+    /// As above: nothing arms an instruction breakpoint on this frame.
+    #[cfg(not(guest_x64))]
+    fn resume_past_breakpoint(&mut self) {}
     fn ip_name(&self) -> &'static str {
         crate::nt::platform::IP_NAME
     }
@@ -384,6 +409,12 @@ impl UserTrap for crate::nt::platform::x64_guest::TrapFrame {
     }
     fn sp(&self) -> u64 {
         self.sp()
+    }
+    fn report_registers(&self, prefix: &str) {
+        x64::frame_registers(prefix, self);
+    }
+    fn resume_past_breakpoint(&mut self) {
+        crate::nt::platform::x64_guest::TrapFrame::resume_past_breakpoint(self);
     }
     fn ip_name(&self) -> &'static str {
         crate::nt::platform::x64_guest::IP_NAME

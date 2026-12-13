@@ -193,55 +193,54 @@ fn access_kind(frame: &TrapFrame) -> u64 {
     }
 }
 
+/// A register dump's lines under `prefix`: x64's four, or for 32-bit code
+/// (WOW64) x86's in their low halves and its eip. The crash report and
+/// the instruction breakpoints `nt::watch` arms share it, so a register
+/// dump reads the same whichever of them printed it.
+fn register_lines(prefix: &str, regs: &UserRegs, wow64: bool) {
+    let r = regs.gprs();
+    if wow64 {
+        let r = r.map(|v| v as u32);
+        info!(
+            "{prefix}eax={:#010x} ebx={:#010x} ecx={:#010x} edx={:#010x}",
+            r[0], r[3], r[1], r[2]
+        );
+        info!(
+            "{prefix}esi={:#010x} edi={:#010x} ebp={:#010x} esp={:#010x}",
+            r[6], r[7], r[5], r[4]
+        );
+        info!("{prefix}eip={:#010x}", regs.ip() as u32);
+        return;
+    }
+    info!("{prefix}rax={:#018x} rbx={:#018x} rcx={:#018x} rdx={:#018x}", r[0], r[3], r[1], r[2]);
+    info!("{prefix}rsi={:#018x} rdi={:#018x} rbp={:#018x} rsp={:#018x}", r[6], r[7], r[5], r[4]);
+    info!("{prefix}r8 ={:#018x} r9 ={:#018x} r10={:#018x} r11={:#018x}", r[8], r[9], r[10], r[11]);
+    info!(
+        "{prefix}r12={:#018x} r13={:#018x} r14={:#018x} r15={:#018x}",
+        r[12], r[13], r[14], r[15]
+    );
+}
+
+/// The registers of a live trap frame, for an instrument that reads a
+/// thread the trap did not stop (`nt::watch`'s instruction breakpoints).
+/// A crash report's are of a kept note instead (`report_registers`), and
+/// both print the same lines.
+pub(in crate::nt) fn frame_registers(prefix: &str, frame: &TrapFrame) {
+    register_lines(prefix, &frame.user_regs(), is_compat(frame));
+}
+
 /// The crash report's register lines: x64's, or for 32-bit code (WOW64)
 /// x86's in their low halves, then the top of the stack (`stack`, already
 /// named by module).
 pub fn report_registers<T: core::fmt::Display>(note: &Note, stack: &[Option<T>]) {
     let regs = host::note_regs(note);
-    let r = regs.gprs();
-    if note.wow64 {
-        let r = r.map(|v| v as u32);
-        info!(
-            "crash report:   eax={:#010x} ebx={:#010x} ecx={:#010x} edx={:#010x}",
-            r[0], r[3], r[1], r[2]
-        );
-        info!(
-            "crash report:   esi={:#010x} edi={:#010x} ebp={:#010x} esp={:#010x}",
-            r[6], r[7], r[5], r[4]
-        );
-        info!("crash report:   eip={:#010x}", regs.ip() as u32);
-        for (i, v) in stack.iter().enumerate() {
-            match v {
-                Some(v) => info!("crash report:   [esp+{:#04x}] {v}", 4 * i),
-                None => {
-                    info!("crash report:   [esp+{:#04x}] (unreadable)", 4 * i);
-                    break;
-                }
-            }
-        }
-        return;
-    }
-    info!(
-        "crash report:   rax={:#018x} rbx={:#018x} rcx={:#018x} rdx={:#018x}",
-        r[0], r[3], r[1], r[2]
-    );
-    info!(
-        "crash report:   rsi={:#018x} rdi={:#018x} rbp={:#018x} rsp={:#018x}",
-        r[6], r[7], r[5], r[4]
-    );
-    info!(
-        "crash report:   r8 ={:#018x} r9 ={:#018x} r10={:#018x} r11={:#018x}",
-        r[8], r[9], r[10], r[11]
-    );
-    info!(
-        "crash report:   r12={:#018x} r13={:#018x} r14={:#018x} r15={:#018x}",
-        r[12], r[13], r[14], r[15]
-    );
+    register_lines("crash report:   ", &regs, note.wow64);
+    let (sp, width) = if note.wow64 { ("esp", 4) } else { ("rsp", 8) };
     for (i, v) in stack.iter().enumerate() {
         match v {
-            Some(v) => info!("crash report:   [rsp+{:#04x}] {v}", 8 * i),
+            Some(v) => info!("crash report:   [{sp}+{:#04x}] {v}", width * i),
             None => {
-                info!("crash report:   [rsp+{:#04x}] (unreadable)", 8 * i);
+                info!("crash report:   [{sp}+{:#04x}] (unreadable)", width * i);
                 break;
             }
         }
