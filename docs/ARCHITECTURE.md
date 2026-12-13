@@ -3248,6 +3248,18 @@ prints `crash report:` lines naming addresses by module (the
 executable's mapping or an image view's file name) with offsets. No
 allocation on the fault path.
 
+An address that falls in a module is also looked up in that image's
+exception directory (`nt::pe::exception_directory`, `nt::pe::function_at`
+-- the `.pdata` table a 64-bit PE carries for unwinding), which gives the
+entry of the function it is in: `crashreport::function_entry`. Every
+stack scan prints it beside the address, the state dump's path and a
+stack capture's as well as a report's (OBSERVABILITY "A scanned stack
+value names the function it is in"), because a function's entry is an
+address an instrument can be pointed at and a return address is not. The
+lookup reads the image through `Process::read` a few bytes at a time and
+allocates nothing, so it holds on the fault path; a value no entry covers
+names nothing, and a 32-bit image has no such directory.
+
 **Frame-based exception handling** (gala's ntdll `seh.rs`, written from
 Microsoft's "x64 exception handling" documentation; `seh_test`,
 `exception_test`, `cxx_eh_test`):

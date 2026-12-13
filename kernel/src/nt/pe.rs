@@ -24,6 +24,8 @@ pub const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
 pub const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
 pub const DIRECTORY_IMPORT: usize = 1;
+/// `.pdata`: the functions of the image and where their unwind data is.
+pub const DIRECTORY_EXCEPTION: usize = 3;
 pub const DIRECTORY_BASERELOC: usize = 5;
 
 const IMAGE_REL_BASED_ABSOLUTE: u16 = 0;
@@ -359,6 +361,106 @@ pub fn find_export(image: &[u8], name: &[u8]) -> Option<u32> {
     None
 }
 
+/// The exception directory (`.pdata`) of an image somewhere in memory,
+/// and the size of one of its entries. `read` fills a buffer from an
+/// offset into the image and says whether it could, so this works on an
+/// image mapped in a program without copying it anywhere: only the five
+/// header fields it needs are read.
+///
+/// `None` where it is not an image, where the machine keeps no such
+/// table (a 32-bit x86 image carries its unwind data in its code, not in
+/// a directory) or where the image has none.
+///
+/// Reading a data directory is reading the image's own table of
+/// contents, which the loader reads too; nothing here reads code
+/// (CLEAN_ROOM).
+pub fn exception_directory(
+    read: impl Fn(u64, &mut [u8]) -> bool,
+) -> Option<(DataDirectory, usize)> {
+    let u16_of = |off: u64| {
+        let mut b = [0u8; 2];
+        read(off, &mut b).then(|| u16::from_le_bytes(b))
+    };
+    let u32_of = |off: u64| {
+        let mut b = [0u8; 4];
+        read(off, &mut b).then(|| u32::from_le_bytes(b))
+    };
+    let mut mz = [0u8; 2];
+    if !read(0, &mut mz) || &mz != b"MZ" {
+        return None;
+    }
+    let pe = u64::from(u32_of(0x3c)?);
+    let mut sig = [0u8; 4];
+    if !read(pe, &mut sig) || &sig != b"PE\0\0" {
+        return None;
+    }
+    // x64's RUNTIME_FUNCTION is {begin, end, unwind}, ARM64's is
+    // {begin, unwind}.
+    let step = match u16_of(pe + 4)? {
+        IMAGE_FILE_MACHINE_AMD64 => 12,
+        IMAGE_FILE_MACHINE_ARM64 => 8,
+        _ => return None,
+    };
+    // The optional header is at pe + 4 + 20; a PE32+ one's data
+    // directories start 112 bytes into it, a PE32 one's 96 (as
+    // `find_export` reads them).
+    let opt = pe + 24;
+    let dirs_at = opt + if u16_of(opt)? == PE32_MAGIC { 96 } else { 112 };
+    if (u32_of(dirs_at - 4)? as usize) <= DIRECTORY_EXCEPTION {
+        return None;
+    }
+    let at = dirs_at + 8 * DIRECTORY_EXCEPTION as u64;
+    let dir = DataDirectory { rva: u32_of(at)?, size: u32_of(at + 4)? };
+    (dir.rva != 0 && dir.size as usize >= step).then_some((dir, step))
+}
+
+/// The function `rva` is in, as the exception directory bounds it below:
+/// the `begin` of the entry whose range holds it, or `None` where no
+/// entry does (a thunk the linker left out of the table, an address in
+/// data).
+///
+/// The table is sorted by `begin`, so this is a binary search: about
+/// seventeen reads of four bytes for a table of a hundred thousand
+/// entries, rather than a copy of the whole table into the kernel. On
+/// x64 an entry carries its own `end`; on ARM64 the next entry's `begin`
+/// bounds it, and the last entry is bounded by the directory alone.
+///
+/// A chained entry (UNW_FLAG_CHAININFO, a fragment of a function placed
+/// elsewhere) is not followed to its parent: the lower bound of the
+/// entry is the address an instrument can be pointed at, which is what
+/// this answers.
+pub fn function_at(
+    dir: DataDirectory,
+    step: usize,
+    rva: u32,
+    read: impl Fn(u64, &mut [u8]) -> bool,
+) -> Option<u32> {
+    let count = dir.size as usize / step;
+    let word = |at: u64| {
+        let mut b = [0u8; 4];
+        read(at, &mut b).then(|| u32::from_le_bytes(b))
+    };
+    let entry = |i: usize| u64::from(dir.rva) + (i * step) as u64;
+    // The first entry that starts after `rva`.
+    let (mut lo, mut hi) = (0usize, count);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if word(entry(mid))? <= rva {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let i = lo.checked_sub(1)?;
+    let begin = word(entry(i))?;
+    let inside = if step == 12 {
+        rva < word(entry(i) + 4)?
+    } else {
+        i + 1 >= count || rva < word(entry(i + 1))?
+    };
+    inside.then_some(begin)
+}
+
 /// Applies base relocations to a loaded image (`image` is the whole image in
 /// memory, `SizeOfImage` bytes) that was placed `delta` bytes away from its
 /// preferred base.
@@ -625,6 +727,108 @@ mod tests {
         page[0x80 + 48..0x80 + 56].copy_from_slice(&0x1_8000_0000u64.to_le_bytes());
         rebase_header(&mut page, 0x7ff8_0000_0000u64.wrapping_sub(0x1_8000_0000));
         assert_eq!(page[0x80 + 48..0x80 + 56], 0x7ff8_0000_0000u64.to_le_bytes());
+    }
+
+    /// An image laid out in memory the way a program's is: headers at
+    /// its base, an exception directory at rva 0x2000 holding `entries`
+    /// (begin and, on x64, end), of `machine`.
+    fn with_pdata(machine: u16, step: usize, entries: &[(u32, u32)]) -> Vec<u8> {
+        let mut image = vec![0u8; 0x4000];
+        image[0..2].copy_from_slice(b"MZ");
+        image[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        image[0x40..0x44].copy_from_slice(b"PE\0\0");
+        let coff = 0x44;
+        image[coff..coff + 2].copy_from_slice(&machine.to_le_bytes());
+        let opt = coff + 20;
+        let magic = if machine == IMAGE_FILE_MACHINE_I386 { PE32_MAGIC } else { PE32_PLUS_MAGIC };
+        image[opt..opt + 2].copy_from_slice(&magic.to_le_bytes());
+        let dirs = opt + if magic == PE32_MAGIC { 96 } else { 112 };
+        image[dirs - 4..dirs].copy_from_slice(&16u32.to_le_bytes());
+        let at = dirs + 8 * DIRECTORY_EXCEPTION;
+        image[at..at + 4].copy_from_slice(&0x2000u32.to_le_bytes());
+        image[at + 4..at + 8].copy_from_slice(&((entries.len() * step) as u32).to_le_bytes());
+        for (i, (begin, end)) in entries.iter().enumerate() {
+            let o = 0x2000 + step * i;
+            image[o..o + 4].copy_from_slice(&begin.to_le_bytes());
+            if step == 12 {
+                image[o + 4..o + 8].copy_from_slice(&end.to_le_bytes());
+            }
+        }
+        image
+    }
+
+    /// Reads bytes at an offset into an image, as a program's memory is
+    /// read: a read past its end fails rather than answering zeroes.
+    fn reader(image: &[u8]) -> impl Fn(u64, &mut [u8]) -> bool + '_ {
+        move |off: u64, buf: &mut [u8]| {
+            let start = off as usize;
+            match image.get(start..start.saturating_add(buf.len())) {
+                Some(src) => {
+                    buf.copy_from_slice(src);
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+
+    /// The function an address is in, out of an x64 image's exception
+    /// directory: inside each entry at its first and last byte, and
+    /// nothing before the first, in a gap or past the last -- a table
+    /// bounds its functions, it does not divide the image between them.
+    #[test]
+    fn the_function_an_address_is_in() {
+        let entries = [(0x1000, 0x1100), (0x1100, 0x1180), (0x1200, 0x1240)];
+        let image = with_pdata(IMAGE_FILE_MACHINE_AMD64, 12, &entries);
+        let read = reader(&image);
+        let (dir, step) = exception_directory(&read).expect("an exception directory");
+        assert_eq!((dir.rva, dir.size, step), (0x2000, 36, 12));
+        assert_eq!(function_at(dir, step, 0x1000, &read), Some(0x1000));
+        assert_eq!(function_at(dir, step, 0x10ff, &read), Some(0x1000));
+        assert_eq!(function_at(dir, step, 0x1100, &read), Some(0x1100));
+        assert_eq!(function_at(dir, step, 0x117f, &read), Some(0x1100));
+        assert_eq!(function_at(dir, step, 0x123f, &read), Some(0x1200));
+        assert_eq!(function_at(dir, step, 0x0fff, &read), None);
+        assert_eq!(function_at(dir, step, 0x1180, &read), None);
+        assert_eq!(function_at(dir, step, 0x1240, &read), None);
+    }
+
+    /// An ARM64 entry carries no end, so the next entry's begin bounds
+    /// it and the last entry is bounded by the directory alone.
+    #[test]
+    fn an_arm64_entry_is_bounded_by_the_next() {
+        let entries = [(0x1000, 0), (0x1100, 0), (0x1200, 0)];
+        let image = with_pdata(IMAGE_FILE_MACHINE_ARM64, 8, &entries);
+        let read = reader(&image);
+        let (dir, step) = exception_directory(&read).expect("an exception directory");
+        assert_eq!(step, 8);
+        assert_eq!(function_at(dir, step, 0x10ff, &read), Some(0x1000));
+        assert_eq!(function_at(dir, step, 0x11ff, &read), Some(0x1100));
+        // Past the last entry's begin there is no bound to fail: the
+        // table's own end is where the image's code ends.
+        assert_eq!(function_at(dir, step, 0x9999, &read), Some(0x1200));
+        assert_eq!(function_at(dir, step, 0x0fff, &read), None);
+    }
+
+    /// A 32-bit x86 image keeps its unwind data in its code and names no
+    /// exception directory: there is nothing to read, which is not the
+    /// same as a table that names no function.
+    #[test]
+    fn a_32_bit_image_has_no_exception_directory() {
+        let image = with_pdata(IMAGE_FILE_MACHINE_I386, 12, &[(0x1000, 0x1100)]);
+        assert!(exception_directory(reader(&image)).is_none());
+    }
+
+    /// A search whose reads fail answers nothing rather than a wrong
+    /// function: an image whose table is not there to be read.
+    #[test]
+    fn a_table_that_cannot_be_read_names_nothing() {
+        let entries = [(0x1000, 0x1100)];
+        let image = with_pdata(IMAGE_FILE_MACHINE_AMD64, 12, &entries);
+        let read = reader(&image);
+        let (mut dir, step) = exception_directory(&read).expect("an exception directory");
+        dir.rva = 0x3ffc;
+        assert_eq!(function_at(dir, step, 0x1000, &read), None);
     }
 
     /// Builds a minimal PE32+ image: headers in the first 0x200 bytes,

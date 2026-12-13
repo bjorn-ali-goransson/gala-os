@@ -14044,6 +14044,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // was about to write (`\r` ends the run, as a character
             // that is not printable).
             "stack:   arguments 0-7: ",
+            // Each word of the path names the function it is in, not
+            // only where it points: a call path is then a list of
+            // addresses `watch_kind=exec` can be pointed at.
+            ", in stack_at_test.exe+0x",
             "stack:   argument 5 reads as \"stack_at_test: raw one\"",
             "stack: NtWriteFile: the 5 captures asked for are spent",
         ],
@@ -15358,7 +15362,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "crash report:   eax=",
             "crash report:   eip=",
             "crash report:   [esp+0x00]",
-            "stack values above those point into an image)",
+            // A 32-bit image keeps no exception table, so none of them
+            // can be placed in a function: the summary says so rather
+            // than saying nothing.
+            "none of them in a function an exception table names)",
             "process wow64_test.exe (pid 4) exited with status 0xc0000005",
             BOOT_OK_MARKER,
         ],
@@ -15444,7 +15451,11 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "crash report:   personality nt, session ",
             "crash report:   rax=",
             "crash report:   [rsp+0x00]",
-            "stack values above those point into an image)",
+            // Each stack value that points into an image also names the
+            // function it is in, which is what an instruction breakpoint
+            // can be pointed at (`watch=<module>+<offset>`); the value
+            // itself is only where a call would have returned to.
+            "of them name the function they are in)",
             "process crash.exe (pid 4) exited with status 0xc0000005",
             BOOT_OK_MARKER,
         ],
