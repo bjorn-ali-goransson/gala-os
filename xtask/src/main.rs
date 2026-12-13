@@ -14296,6 +14296,23 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["context_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        name: "kernel_watch",
+        cmdline: "qemu_exit run=watch_test.exe args=kernel watch=0x30000000",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "watch: 8 bytes at 0x30000000, reported the first 4 times they are written",
+            // The write, named by where the thread stands just past it,
+            // and the path that made it. The program is not told: it
+            // finishes and exits 0, which the two lines below say.
+            "watch: 8 bytes at 0x30000000 written by rip",
+            // A named frame, not just the tally the capture ends with.
+            "watch:   stack: [rsp+",
+            "watch: 3 writes to 0x30000000 in all, 3 of them reported",
+            "watch_test: kernel watch ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         name: "watch_test",
         cmdline: "qemu_exit run=watch_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,

@@ -65,6 +65,7 @@ pub mod traceimports;
 pub mod vad;
 pub mod vm;
 pub mod wait;
+pub mod watch;
 pub mod window;
 pub mod winevent;
 pub mod winshot;
@@ -134,4 +135,5 @@ pub fn log_armed_stats() {
     tracecall::log_stats();
     etw::log_stats();
     traceimports::log_stats();
+    watch::log_stats();
 }

@@ -261,7 +261,81 @@ impl Checks {
     }
 }
 
+/// The address `watch=` is pointed at in the `kernel_watch` scenario.
+/// Reserved at a fixed base on purpose: a watch the kernel arms has to
+/// be told an address before the run, so the address the program uses
+/// cannot be one the system chose.
+const KERNEL_WATCHED: usize = 0x3000_0000;
+
+/// Whether the command line's last word is `word`.
+fn arg_is<const N: usize>(word: [u8; N]) -> bool {
+    // SAFETY: PEB+0x20 holds ProcessParameters; CommandLine is a
+    // UNICODE_STRING at +0x70 of it (x64).
+    let cmd = unsafe {
+        let pp = *(ntrt::peb().add(0x20) as *const *const u8);
+        let len = usize::from(*(pp.add(0x70) as *const u16)) / 2;
+        core::slice::from_raw_parts(*(pp.add(0x78) as *const *const u16), len)
+    };
+    let word = word.map(u16::from);
+    let trimmed = cmd.iter().rposition(|&c| c != u16::from(b' ')).map_or(&cmd[..0], |i| &cmd[..=i]);
+    trimmed.ends_with(&word)
+}
+
+/// Writes the watched address and reads it back, so the write cannot be
+/// dropped on the strength of nothing reading it.
+#[inline(never)]
+fn write_watched(value: u64) -> u64 {
+    // SAFETY: eight bytes `kernel_watch` reserved and committed.
+    unsafe { core::ptr::write_volatile(KERNEL_WATCHED as *mut u64, value) };
+    // SAFETY: as above.
+    unsafe { core::ptr::read_volatile(KERNEL_WATCHED as *const u64) }
+}
+
+/// One call further down, so the capture the watch takes has a return
+/// address to name. A write in a leaf with an empty frame leaves the
+/// capture nothing to say, and a test that made its write there would
+/// pass on half the instrument. The `black_box` is what keeps the call
+/// from becoming a tail call, which would drop the frame again.
+#[inline(never)]
+fn write_through_a_call(value: u64) -> u64 {
+    let read = write_watched(value);
+    core::hint::black_box(read)
+}
+/// `kernel`: the other side of the same facility -- a watchpoint the
+/// kernel armed, which this program must not be able to tell is there
+/// (OBSERVABILITY "Watchpoints the kernel arms"). It writes the watched
+/// address three times and runs to its end; what the watch saw is in the
+/// serial log and nothing of it is here, which is what the scenario
+/// checks. If the kernel were to deliver the trap instead, this program
+/// would die of an exception nothing handles, so its orderly exit is
+/// half the measurement.
+fn kernel_watch() -> u32 {
+    let (status, base, _) = ntrt::allocate(
+        KERNEL_WATCHED,
+        0x1000,
+        ntrt::MEM_RESERVE | ntrt::MEM_COMMIT,
+        ntrt::PAGE_READWRITE,
+    );
+    if status != 0 || base != KERNEL_WATCHED {
+        ntrt::print("watch_test: the watched address would not reserve\r\n");
+        return 2;
+    }
+    let mut last = 0;
+    for value in 1u64..=3 {
+        last = write_through_a_call(value);
+    }
+    if last != 3 {
+        ntrt::print("watch_test: the watched address did not keep the last write\r\n");
+        return 2;
+    }
+    ntrt::print("watch_test: kernel watch ok\r\n");
+    0
+}
+
 fn main() -> u32 {
+    if arg_is(*b"kernel") {
+        return kernel_watch();
+    }
     match run() {
         Ok(()) => {
             print("watch_test: ok\r\n");

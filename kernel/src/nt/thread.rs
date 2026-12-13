@@ -1022,6 +1022,15 @@ fn thread_entry(id: usize) {
     *t.sched_id.lock() = Some(platform::current());
     bind_sched(platform::current(), &object);
     t.apply_affinity();
+    // A watchpoint the kernel armed goes on every user thread
+    // (`nt::watch`), installed here because every one of them begins
+    // here, whichever call made it. A program that arms its own
+    // replaces the whole record and takes this with it.
+    if let Some(regs) = super::watch::thread_regs()
+        && !platform::set_user_debug_regs(platform::current(), regs)
+    {
+        super::watch::unarmable();
+    }
     let resume = t.resume.lock().take();
     if let Some((fs, gs)) = t.start_bases {
         platform::set_user_bases(Some(fs), Some(gs));
