@@ -1518,9 +1518,35 @@ pub fn report(process: &Process, note: &Note, status: NtStatus) {
                     // where the table is, the contents are what name it
                     // (`Entries`). Read here, the map's lock let go
                     // above and before any line is formatted.
+                    let read =
+                        |addr: u64, out: &mut [u8]| process.read_if_there(addr, out).is_some();
                     for &(name, _, scale, base) in &readings.found[..readings.len] {
                         let entries = Entries::of(process, base, scale);
                         info!("crash report:   {base:#x} ({name} * {scale}) holds {entries}");
+                        // And what its entries point at, where they point
+                        // at anything: a table of pointers is a table of
+                        // something, and the text or the image behind an
+                        // entry is what says of what. Text as the report
+                        // reads it anywhere (`read_text`: ASCII or
+                        // UTF-16, four characters at least); a value
+                        // below the first 64 KiB is a count or a small
+                        // index and nothing is mapped there to read.
+                        for (i, entry) in entries.entries.iter().enumerate() {
+                            let Some(value) = *entry else { continue };
+                            if value < 0x1_0000 {
+                                continue;
+                            }
+                            let mut text = [0u8; CXX_NAME];
+                            let chars = read_text(value, &mut text, &read);
+                            if chars >= 4 {
+                                info!(
+                                    "crash report:     entry {i} ({value:#x}) -> \"{}\"",
+                                    Lossy(&text[..chars])
+                                );
+                            } else if module_at(process, value).is_some() {
+                                info!("crash report:     entry {i} is {}", At::of(process, value));
+                            }
+                        }
                     }
                 }
                 match gone {
