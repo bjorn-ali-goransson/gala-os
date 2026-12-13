@@ -1044,6 +1044,8 @@ export const ar: Record<string, string> = {
     "مسوح الأداء",
   "TCP buffers that grow: receive window auto-tuning":
     "مخازن TCP تكبر: الضبط التلقائي لنافذة الاستقبال",
+  "gala on Windows: gala.exe, its own virtual machine on Windows Hypervisor Platform":
+    "gala على Windows: gala.exe، آلته الافتراضية الخاصة على Windows Hypervisor Platform",
   "gala in a web browser: a WebAssembly backend":
     "gala في متصفح الويب: واجهة خلفية بـWebAssembly",
   "The gala kernel compiled to WebAssembly, running in a browser tab: its desktop on a canvas and real 64-bit Windows programs on its start menu, interpreted. Nothing to install.":
