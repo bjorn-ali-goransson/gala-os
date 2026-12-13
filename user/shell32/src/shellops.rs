@@ -13,8 +13,9 @@
 //! does it; docs/SECURITY.md "Elevation") starts the program with the
 //! caller's own token when that token is already elevated, which is what
 //! Windows does for an elevated administrator; a caller that is not
-//! elevated would get UAC's prompt, which gala does not have: the request
-//! is declined (recorded), as when the user cancels the prompt. user32
+//! elevated gets UAC's consent prompt (GalaElevate, `elevate`). So does a
+//! program whose manifest asks for more than the caller's token, which
+//! CreateProcess refuses with ERROR_ELEVATION_REQUIRED. user32
 //! and advapi32 are reached at run time (DragAcceptFiles, the token
 //! query), so loading shell32 loads neither.
 
@@ -166,6 +167,7 @@ struct ProcessInformation {
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_NO_ASSOCIATION: u32 = 1155;
 const ERROR_CANCELLED: u32 = 1223;
+const ERROR_ELEVATION_REQUIRED: u32 = 740;
 const SE_ERR_FNF: usize = 2;
 const SE_ERR_ACCESSDENIED: usize = 5;
 const SE_ERR_NOASSOC: usize = 31;
@@ -261,7 +263,13 @@ fn execute(
     }
     let mut program = [0u16; 520];
     program[..path.len()].copy_from_slice(path);
-    start(&program, &mut line, dir, show)
+    match start(&program, &mut line, dir, show) {
+        // Its manifest asks for more than the caller's token
+        // (requireAdministrator, or highestAvailable for a filtered
+        // administrator): UAC asks, as for "runas".
+        Err((_, ERROR_ELEVATION_REQUIRED)) => elevate(path, params),
+        started => started,
+    }
 }
 
 /// "runas" for a caller that is not elevated: UAC's consent prompt asks

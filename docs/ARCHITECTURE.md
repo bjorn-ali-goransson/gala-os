@@ -2938,6 +2938,22 @@ one flat structure, 120 bytes plus the extensions its flags name:
   the current directory, System32, the Windows directory, then each
   directory of the caller's PATH; `.exe` is appended to a name without an
   extension.
+- **Run level** (kernel32): the image's manifest (RT_MANIFEST 1, else
+  `<image>.manifest` beside it, read by the activation-context parser,
+  `actctx::requested_run_level`) may ask for `highestAvailable` or
+  `requireAdministrator`. CreateProcess cannot elevate, so when the
+  token the program would run with (the caller's, or CreateProcessAsUserW's)
+  is not enough - requireAdministrator and a token that is not
+  elevated, highestAvailable and an administrator's filtered token - it
+  fails with ERROR_ELEVATION_REQUIRED (740) before the kernel is asked,
+  with a ledger row `kernel32.dll!CreateProcessW: elevation required
+  (<file>)` (`other`, the level as detail). ShellExecute turns that
+  error into UAC's prompt (SECURITY.md "Elevation"). A manifest that
+  does not parse asks for nothing here (Windows refuses the start with
+  ERROR_SXS_CANT_GEN_ACTCTX; the program's own default context records
+  the refusal when it reads it). Programs the kernel starts itself (the
+  start menu's tiles, `run=`) are not checked: they run with the
+  session's token, the menu's "Install gala" asking UAC itself.
 - **Image**: the kernel opens it like NtOpenFile (a missing file is
   STATUS_OBJECT_NAME_NOT_FOUND, ERROR_FILE_NOT_FOUND to the caller) and
   builds the process with `process::spawn` from the given command line,
@@ -14303,7 +14319,11 @@ windows can use them too.
   SE_ERR_ACCESSDENIED, as Windows answers a cancelled prompt; a
   standard user's (credentials) and a prompt that cannot be shown are
   declined the same way, recorded (`runas_test`, `wow64_runas_test`,
-  `runas_declined`, `uac_consent_yes`, `uac_consent_no`). Documents run their
+  `runas_declined`, `uac_consent_yes`, `uac_consent_no`). A program
+  CreateProcessW refuses with ERROR_ELEVATION_REQUIRED (its manifest
+  asks for more than the caller's token: "Processes started by
+  programs") goes the same way as "runas" (`uac_manifest_test`,
+  `uac_manifest_user`, `uac_manifest_yes`). Documents run their
   association's command ("The file explorer", Opening a file); other
   verbs and URLs are SE_ERR_NOASSOC, recorded. DragQueryFileW/
   DragQueryPoint/DragFinish read a DROPFILES block (wide or ANSI names);

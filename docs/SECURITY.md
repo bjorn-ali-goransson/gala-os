@@ -22,7 +22,7 @@ are unrelated.)
 
 | Phase | Tests | State | Left |
 |---|---|---|---|
-| **S1** Tokens in the kernel, elevation | `token_test`, `runas_test`, `runas_declined`, `uac_test`, `uac_consent_yes`, `uac_consent_no` | done | NtAccessCheck, NtImpersonateThread, NtAdjustGroupsToken; the credentials prompt, `requireAdministrator` manifests ("Elevation") |
+| **S1** Tokens in the kernel, elevation | `token_test`, `runas_test`, `runas_declined`, `uac_test`, `uac_consent_yes`, `uac_consent_no`, `uac_manifest_test`, `uac_manifest_user`, `uac_manifest_yes` | done | NtAccessCheck, NtImpersonateThread, NtAdjustGroupsToken; the credentials prompt, COM elevation ("Elevation") |
 | **S2** Descriptors kept on objects | `security_test` | done | SetSecurityInfo of an unprotected DACL does not re-apply inheritance; SACLs kept, no auditing |
 | **S3** Access checks at open, a second account | `access_test` | done for files, keys, named objects | processes and threads (NtOpenProcess/NtOpenThread grant what is asked), pipes and other devices, traversal |
 | **S4** Logons and per-user processes | `logon_test`, `system_test`, `lsa_test`, `profile_test`; `sshd_login`, `sshd_password` | sshd's key and password logins work | logon rights enforced for ordinary accounts; NetUserAdd; KERB_S4U_LOGON; untrusted callers' S4U tokens should be identification-level; the account key is readable by programs |
@@ -138,6 +138,18 @@ for the accounts gala has:
     SeTcbPrivilege) and given to CreateProcessAsUserW with
     `winsta0\default` (`office_install_gui`). It is still SYSTEM, an
     administrator, elevated; no UAC prompt is stood in for.
+- **Run levels in manifests** (requestedExecutionLevel): CreateProcess
+  cannot elevate, so a program whose manifest asks for
+  `requireAdministrator` is refused with ERROR_ELEVATION_REQUIRED (740)
+  unless the token it would run with is elevated, and one asking for
+  `highestAvailable` unless that token is not an administrator's
+  filtered one (a standard user's highest is what it has). ShellExecute
+  ("open" or no verb) answers that error as "runas": UAC's prompt for
+  the boot user, the program started elevated on Yes. kernel32 reads the
+  manifest (ARCHITECTURE "Processes started by programs"), records the
+  refusal with the program's file name, and the kernel checks the token
+  of every start as before: the check is a program's convenience, not a
+  boundary (a program that skips it gets the caller's token, no more).
 - **The consent prompt** is drawn by the desktop shell
   (`kernel/src/nt/desktop/consent.rs`) where Windows runs consent.exe on
   the secure desktop, with what that buys: the screen dims behind it,
@@ -173,21 +185,24 @@ for the accounts gala has:
   milliseconds and the status). Injected input refused while it is up
   logs `injected input refused: the elevation prompt (request <n>) is
   up`.
+  A start CreateProcess refused for its manifest's run level leaves the
+  ledger row `kernel32.dll!CreateProcessW: elevation required (<file>)`.
 - Not modelled: the credentials prompt (a standard user's elevation),
   the prompt's "Show more details" and verified publishers (gala checks
   no signatures: every program is "Publisher: Unknown"), a logon
   of an administrator other than the boot user (LogonUserW's tokens are
   not split), the boot user's membership of Administrators in the
   account database (its tokens carry it; NetUserGetLocalGroups does
-  not), "Local account and member of Administrators group" (S-1-5-114), the `requireAdministrator` manifest
-  level (CreateProcess's ERROR_ELEVATION_REQUIRED), UAC virtualization:
-  ROADMAP "UAC" plans them.
+  not), "Local account and member of Administrators group" (S-1-5-114), COM's
+  elevation moniker, UAC virtualization: ROADMAP "UAC" plans them.
 
 Tests: `runas_test` (x64) and `wow64_runas_test` (x86) as SYSTEM;
 `runas_declined` as the boot user with no screen; `uac_consent_yes`
 and `uac_consent_no` as the boot user with the prompt answered from
 the keyboard and the mouse (screen checks: the dimmed taskbar, the
-band, the focus); host tests for the dialog and the desktop's routing
+band, the focus); `uac_manifest_test` (SYSTEM), `uac_manifest_user`
+(the boot user, no screen) and `uac_manifest_yes` (the prompt answered
+Yes) for manifests' run levels; host tests for the dialog and the desktop's routing
 (`desktop::consent`, `the_consent_prompt_takes_every_key_and_click`).
 
 ## Accounts and logon

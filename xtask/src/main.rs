@@ -4062,6 +4062,7 @@ const USER_PROGRAMS: &[&str] = &[
     "winhttp_cb_test",
     "runas_test",
     "uac_test",
+    "uac_manifest_test",
     "combase_test",
     "consolerun",
     "reparse_test",
@@ -6722,6 +6723,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     // answer it).
     "uac_consent_yes",
     "uac_consent_no",
+    "uac_manifest_yes",
     "install_from_menu",
     // Booted from its disk's EFI system partition (DISK_BOOT_SCENARIOS).
     "boot_from_disk",
@@ -7172,6 +7174,8 @@ const ARM64_TWINS: &[&str] = &[
     "office_k32_test",
     "runas_test",
     "runas_declined",
+    "uac_manifest_test",
+    "uac_manifest_user",
     "setupcab_test",
     "msi_test",
     "webservices_test",
@@ -10798,6 +10802,61 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "xtask: screen ok",
             "runas_test: not elevated (type 3): the prompt said no: runas declined",
             "runas_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // Programs whose manifest asks for a run level, started by an
+        // elevated caller (SYSTEM): CreateProcess starts every one, and
+        // ShellExecute starts requireAdministrator's without a prompt
+        // (user/uac_manifest_test; docs/SECURITY.md "Elevation").
+        name: "uac_manifest_test",
+        cmdline: "qemu_exit as=system run=uac_manifest_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "uac_manifest_test: asInvoker: started",
+            "uac_manifest_test: highestAvailable: started",
+            "uac_manifest_test: requireAdministrator: started",
+            "uac_manifest_test: ShellExecute: requireAdministrator started (child 111)",
+            "uac_manifest_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The same by the boot user (UAC's filtered token) on a machine
+        // with no screen: CreateProcess refuses highestAvailable and
+        // requireAdministrator with ERROR_ELEVATION_REQUIRED, recorded;
+        // ShellExecute asks UAC, which declines with no prompt to show.
+        name: "uac_manifest_user",
+        cmdline: "qemu_exit run=uac_manifest_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "uac_manifest_test: asInvoker: started",
+            r#"ledger: {"service":"kernel32.dll!CreateProcessW: elevation required (uacm_highestAvailable.exe)","what":"other""#,
+            "uac_manifest_test: highestAvailable: ERROR_ELEVATION_REQUIRED",
+            r#"ledger: {"service":"kernel32.dll!CreateProcessW: elevation required (uacm_requireAdministrator.exe)","what":"other""#,
+            "uac_manifest_test: requireAdministrator: ERROR_ELEVATION_REQUIRED",
+            "uacm_requireAdministrator.exe for pid ",
+            "elevate: request 1: no prompt can be shown on session",
+            "uac_manifest_test: ShellExecute: the prompt was declined",
+            "uac_manifest_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The same with a screen: ShellExecute's prompt, answered Yes
+        // (SCREEN_SCENARIOS: Left, Enter), starts the program with the
+        // full token.
+        name: "uac_manifest_yes",
+        cmdline: "qemu_exit wallpaper=night run=uac_manifest_test.exe args=yes",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "uac_manifest_test: requireAdministrator: ERROR_ELEVATION_REQUIRED",
+            "elevate: request 1: the consent prompt is up on session",
+            "xtask: screen ok",
+            "allowed by the user (a key, after",
+            "uac_manifest_test: ShellExecute: requireAdministrator started (child 112)",
+            "uac_manifest_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -17149,6 +17208,10 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("uac_consent_yes", "uac_consent"),
     ("uac_consent_no", "runas_test"),
     ("uac_consent_no", "uac_consent"),
+    ("uac_manifest_test", "runas_test"),
+    ("uac_manifest_user", "runas_test"),
+    ("uac_manifest_yes", "runas_test"),
+    ("uac_manifest_yes", "uac_consent"),
     ("reparse_test_user", "reparse_test"),
     ("handover_disk", "persist_test"),
     ("persist_partition", "persist_test"),
@@ -18330,6 +18393,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("cmd_prompt", "needs a screen (the start menu and the console window are on the desktop)"),
     ("uac_consent_yes", "needs a screen (UAC's consent prompt is on the desktop)"),
     ("uac_consent_no", "needs a screen (UAC's consent prompt is on the desktop)"),
+    ("uac_manifest_yes", "needs a screen (UAC's consent prompt is on the desktop)"),
     ("desktop_at_boot", "needs a screen (the desktop the boot ends on)"),
     ("install_to_disk", "a disk and two boots (the installer, then the installed disk)"),
     ("install_from_menu", "a disk, and the start menu and UAC's prompt on a screen"),
@@ -23156,6 +23220,32 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     // outside the focused button.
     (
         "uac_consent_yes",
+        ScreenCheck {
+            marker: "elevate: request 1: the consent prompt is up",
+            steps: &[
+                ScreenStep {
+                    after: "",
+                    input: &[],
+                    pixels: &[
+                        PixelCheck::At(412 + 228, 269 + 6, 0xf9c74f),
+                        PixelCheck::At(412 + 30, 269 + 212, 0x005fb8),
+                        // The focus starts on No.
+                        PixelCheck::At(412 + 232, 269 + 224, 0x1b1b1b),
+                        // The taskbar, dimmed behind it (light otherwise).
+                        PixelCheck::AnyIn(300, 776, 20, 8, 0x6e6f72),
+                    ],
+                },
+                ScreenStep {
+                    after: "",
+                    input: &["sendkey left"],
+                    pixels: &[PixelCheck::At(412 + 18, 269 + 224, 0x1b1b1b)],
+                },
+                ScreenStep { after: "", input: &["sendkey ret"], pixels: &[] },
+            ],
+        },
+    ),
+    (
+        "uac_manifest_yes",
         ScreenCheck {
             marker: "elevate: request 1: the consent prompt is up",
             steps: &[
