@@ -5145,7 +5145,7 @@ fn make_signed_iso(
     // The disk is shared with other worktrees and fills up: say so plainly
     // instead of a copy or xorriso failing half-way.
     check_disk_space(name, MIN_FREE_MIB)?;
-    make_iso_unchecked(release, name, cmdline, extra, signing, None).map_err(|e| {
+    make_iso_unchecked(release, name, cmdline, extra, signing, Output::Iso).map_err(|e| {
         if e.contains("No space left") || e.contains("os error 28") {
             format!("{e}\n{}", disk_hint(name, None))
         } else {
@@ -5236,14 +5236,34 @@ fn boot_path(extra: &[(&str, &str)], file: &str, dir: &str) -> Option<String> {
     Some(name.to_string())
 }
 
+/// What `make_iso_unchecked` makes.
+#[derive(Clone, Copy)]
+pub(crate) enum Output<'a> {
+    /// A bootable ISO image, with the test programs (boot-test).
+    Iso,
+    /// The tree of a release in this directory, without an image: the
+    /// kernel, the system modules, Limine and its limine.conf, and no
+    /// test programs (`release-tree`, the installer's tar).
+    ReleaseTree(&'a Path),
+    /// A scenario's tree in this directory, without an image: what its
+    /// ISO would hold, the test programs included (galavm-test, which
+    /// reads the tree itself).
+    ScenarioTree(&'a Path),
+}
+
 fn make_iso_unchecked(
     release: bool,
     name: &str,
     cmdline: &str,
     extra: &[(&str, &str)],
     signing: &trust::Signing,
-    tree: Option<&Path>,
+    output: Output,
 ) -> Result<PathBuf> {
+    let tree = match output {
+        Output::Iso => None,
+        Output::ReleaseTree(dir) | Output::ScenarioTree(dir) => Some(dir),
+    };
+    let release_tree = matches!(output, Output::ReleaseTree(_));
     let profile = if release { "release" } else { "debug" };
     let target = if aarch64_image(name) { KERNEL_TARGET_AARCH64 } else { KERNEL_TARGET };
     let mut kernel = target_dir().join(target).join(profile).join("kernel");
@@ -5292,17 +5312,17 @@ fn make_iso_unchecked(
     // and gala's x64 DLLs (ARCHITECTURE "x64 programs on ARM64").
     let x64_on_arm64 = x64_on_arm64_image(name);
     let arm64 = aarch64_image(name) && !x64_on_arm64;
-    let none = tree.is_some() || aarch64_image(name);
+    let none = release_tree || aarch64_image(name);
     let programs = if none { &[][..] } else { USER_PROGRAMS };
     let others = if none { &[][..] } else { GO_PROGRAMS };
     let x86 = if none { &[][..] } else { USER_PROGRAMS_X86 };
     let x64_on_arm64_programs =
-        if x64_on_arm64 && tree.is_none() { x64_twin_programs() } else { &[][..] };
+        if x64_on_arm64 && !release_tree { x64_twin_programs() } else { &[][..] };
     for program in programs.iter().chain(others).chain(x86).chain(x64_on_arm64_programs) {
         copy(&built_program(program), &boot.join(format!("{program}.exe")))?;
         modules += &format!("    module_path: boot():/boot/{program}.exe\n");
     }
-    let arm64_programs = if arm64 && tree.is_none() { arm64_programs() } else { &[][..] };
+    let arm64_programs = if arm64 && !release_tree { arm64_programs() } else { &[][..] };
     for program in arm64_programs {
         copy(&built_program_arm64(program), &boot.join(format!("{program}.exe")))?;
         modules += &format!("    module_path: boot():/boot/{program}.exe\n");
@@ -25630,7 +25650,7 @@ fn make_release_tar(release: bool) -> Result {
         "",
         &system_modules(),
         &trust::DEFAULT,
-        Some(&dir),
+        Output::ReleaseTree(&dir),
     )?;
     run_quiet(
         Command::new("tar")
@@ -29290,7 +29310,14 @@ fn release_tree(release: bool, dir: &Path) -> Result {
     }
     run_cmd(&mut cmd)?;
     let modules = system_modules();
-    make_iso_unchecked(release, "release", "", &modules, &trust::DEFAULT, Some(dir))?;
+    make_iso_unchecked(
+        release,
+        "release",
+        "",
+        &modules,
+        &trust::DEFAULT,
+        Output::ReleaseTree(dir),
+    )?;
     let files = tree_size(dir);
     let mut count = Vec::new();
     tree_files(dir, Path::new(""), &mut count)?;

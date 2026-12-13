@@ -41,12 +41,13 @@ fn galavm_binary() -> PathBuf {
 
 /// Runs galavm on `tree` until it exits or `timeout` passes: (its exit
 /// code, None when killed; its standard output, the serial log). The
-/// kernel's events (debugcon) go to `events`.
+/// kernel's events (debugcon) go to `events`, its boot phases to `phases`.
 fn run(
     tree: &Path,
     timeout: std::time::Duration,
     log: &Path,
     events: &Path,
+    phases: &Path,
 ) -> Result<(Option<i32>, String, f64)> {
     let t0 = Instant::now();
     let mut child = Command::new(galavm_binary())
@@ -54,6 +55,8 @@ fn run(
         .arg(tree)
         .arg("--events")
         .arg(events)
+        .arg("--phases")
+        .arg(phases)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
@@ -113,11 +116,13 @@ pub fn galavm_test(filter: Option<&String>) -> Result {
             &format!("{} noscreen{}", s.cmdline, crate::events_flag()),
             &crate::extra_modules(s.name),
             &crate::trust::signing_for(s.name),
-            Some(&tree),
+            crate::Output::ScenarioTree(&tree),
         )?;
         let log = dir.join(format!("{}.log", s.name));
         let events = dir.join(format!("{}.events.jsonl", s.name));
-        let (status, serial, secs) = run(&tree, crate::scenario_timeout(s.name), &log, &events)?;
+        let phases = dir.join(format!("{}.phases.log", s.name));
+        let (status, serial, secs) =
+            run(&tree, crate::scenario_timeout(s.name), &log, &events, &phases)?;
         let facts = RunFacts { iso: None, secs: Some(secs) };
         match crate::judge(s, status, status.is_none(), &serial, &facts) {
             Ok(()) => eprintln!("xtask: galavm test {:<20} ok  ({secs:.1}s)", s.name),
@@ -139,6 +144,17 @@ pub fn galavm_test(filter: Option<&String>) -> Result {
                     host: Some(crate::host_facts()),
                 };
                 eprint!("{}", crate::triage::triage(&serial, events.as_deref(), &facts));
+                // A machine that ended other than by the kernel's own exit
+                // (a hang, a triple fault, galavm's error): how far the
+                // boot got, as boot-test shows it.
+                if !matches!(status, Some(crate::QEMU_EXIT_SUCCESS | crate::QEMU_EXIT_FAILURE)) {
+                    let last = crate::telemetry::tail(&phases, 12);
+                    eprintln!(
+                        "xtask: last boot phases ({}):\n{}",
+                        phases.display(),
+                        if last.is_empty() { "(none)".to_string() } else { last }
+                    );
+                }
                 eprintln!(
                     "xtask: galavm test {:<20} FAILED: {e} (serial log: {})",
                     s.name,

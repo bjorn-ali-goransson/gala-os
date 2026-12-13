@@ -9,6 +9,9 @@
 //! - QEMU's isa-debug-exit (0xf4): a write ends the machine with status
 //!   `(value << 1) | 1`, as QEMU does, so scenarios judge it the same way.
 //! - QEMU's debug console (0xe9): the event stream, to a file if asked.
+//! - The boot phase port (0x403, OBSERVABILITY "Early boot"): the
+//!   kernel's boot phases, to a file if asked, so the last step reached
+//!   is on the host when the machine dies before the serial log says why.
 //! - The ACPI PM timer (0x608): 3.579545 MHz from the host's monotonic
 //!   clock, 32 bits.
 //! - The CMOS clock (0x70, 0x71): the host's UTC time, BCD, 24-hour.
@@ -23,6 +26,7 @@ use crate::acpi::PM_TIMER_PORT;
 const COM1: u16 = 0x3f8;
 const DEBUG_EXIT: u16 = 0xf4;
 const DEBUGCON: u16 = 0xe9;
+const PHASES: u16 = 0x403;
 const CMOS_INDEX: u16 = 0x70;
 const CMOS_DATA: u16 = 0x71;
 const PCI_ADDRESS: u16 = 0xcf8;
@@ -39,6 +43,7 @@ pub enum Action {
 pub struct Ports {
     serial: Box<dyn Write + Send>,
     events: Option<Box<dyn Write + Send>>,
+    phases: Option<Box<dyn Write + Send>>,
     started: Instant,
     cmos_index: u8,
     scratch: u8,
@@ -54,6 +59,7 @@ impl Ports {
         Ports {
             serial,
             events,
+            phases: None,
             started: Instant::now(),
             cmos_index: 0,
             scratch: 0,
@@ -61,6 +67,12 @@ impl Ports {
             unknown: BTreeSet::new(),
             notes: Vec::new(),
         }
+    }
+
+    /// Writes the kernel's boot phases (port 0x403) to `phases`.
+    pub fn with_phases(mut self, phases: Box<dyn Write + Send>) -> Ports {
+        self.phases = Some(phases);
+        self
     }
 
     /// galavm's own lines so far (and clears them).
@@ -96,6 +108,12 @@ impl Ports {
             DEBUGCON => {
                 if let Some(e) = self.events.as_mut() {
                     let _ = e.write_all(data);
+                }
+            }
+            PHASES => {
+                if let Some(p) = self.phases.as_mut() {
+                    let _ = p.write_all(data);
+                    let _ = p.flush();
                 }
             }
             CMOS_INDEX => self.cmos_index = data.first().copied().unwrap_or(0) & 0x7f,
@@ -213,6 +231,19 @@ mod tests {
         let notes = p.take_notes();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("0x1234: a read of 2 byte(s)"));
+    }
+
+    #[test]
+    fn events_and_boot_phases_go_to_their_files() {
+        let (events, phases) = (Shared::default(), Shared::default());
+        let mut p = Ports::new(Box::new(std::io::sink()), Some(Box::new(events.clone())))
+            .with_phases(Box::new(phases.clone()));
+        p.write(DEBUGCON, b"{\"event\":1}\n");
+        p.write(PHASES, b"phase memory cpu 0 tsc 1\n");
+        assert_eq!(events.0.lock().unwrap().as_slice(), b"{\"event\":1}\n");
+        assert_eq!(phases.0.lock().unwrap().as_slice(), b"phase memory cpu 0 tsc 1\n");
+        // Neither is an unmodelled port.
+        assert!(p.take_notes().is_empty());
     }
 
     #[test]

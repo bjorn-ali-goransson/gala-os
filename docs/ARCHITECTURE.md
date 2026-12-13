@@ -502,7 +502,9 @@ virtual machine of its own: on KVM on Linux today, on Windows Hypervisor
 Platform as `gala.exe` later. It is the bootloader and the machine at
 once:
 
-- **The image**: an image tree as `make_iso` stages it (or a release's).
+- **The image**: an image tree as `make_iso` stages it: a scenario's
+  (`Output::ScenarioTree`, its ISO's files, test programs included) or a
+  release's (`Output::ReleaseTree`, none).
   `config.rs` reads the first entry of `boot/limine/limine.conf` (the
   kernel's `path`, its `cmdline`, each `module_path` and its
   `module_string`); with `hash_mismatch_panic: yes` every file's
@@ -539,7 +541,8 @@ once:
   standard output; the line status always ready), QEMU's isa-debug-exit
   (0xf4: galavm exits with `(code << 1) | 1`, as QEMU, so a scenario is
   judged the same way on both), the debug console (0xe9, the event
-  stream, to a file with `--events`), the PM timer (the host's
+  stream, to a file with `--events`), the boot phase port (0x403,
+  OBSERVABILITY "Early boot", to a file with `--phases`), the PM timer (the host's
   monotonic clock at 3.579545 MHz), the CMOS clock (UTC, BCD), PCI
   configuration (no devices). Every other port reads all ones, as an
   empty bus does (the i8042 then reads as absent), and its first access
