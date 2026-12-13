@@ -480,19 +480,21 @@ fn transcript(stdout: &str, stderr: &str, code: Option<i32>, signal: Option<i32>
     out
 }
 
-/// The pid of the Linux program a boot ran: the first process started
-/// with the Linux personality (`process <name> (pid <p>, ...): starting
-/// at ..., personality linux`), else the first `lx: pid <p>` line's.
+/// The pid of the Linux program a boot ran, as the kernel named it
+/// (`run: <path> is pid <p>`, the `lxrun=` loop in kernel/src/lib.rs).
+///
+/// The log's order is not an answer to this, and reading it from there
+/// was a bug: taken as the first process started with the Linux
+/// personality, a forked child won whenever its start line was logged
+/// before its parent's, which two CPUs make possible (CI's lx_exec,
+/// where the child's line came one line early and ended the transcript
+/// with its own exit status 1 in place of the program's 0).
 fn run_pid(serial: &str) -> Option<&str> {
-    let started = serial.lines().find_map(|line| {
-        if !line.contains("): starting at ") || !line.ends_with("personality linux") {
-            return None;
-        }
-        let rest = line.split_once("(pid ")?.1;
-        Some(rest.split_once(',')?.0)
-    });
-    started.or_else(|| {
-        serial.lines().find_map(|line| Some(line.split_once("lx: pid ")?.1.split_once(' ')?.0))
+    serial.lines().find_map(|line| {
+        // The kernel's own line, not a program that wrote those words
+        // to stdout (`lx: pid <p> stdout: run: ...`).
+        let text = line.split_once("] ").map_or(line, |(_, t)| t);
+        Some(text.strip_prefix("run: ")?.split_once(" is pid ")?.1.trim())
     })
 }
 
@@ -501,8 +503,8 @@ fn run_pid(serial: &str) -> Option<&str> {
 /// -- exit status <n>` lines (kernel/src/lx/state.rs), in expected.txt's
 /// format: every process's output (as on a terminal they share) and the
 /// program's own ending (its shell's view: a child it leaves behind, such
-/// as one its death kills, is not it); None if the log has no end line
-/// for it.
+/// as one its death kills, is not it); None if the log does not name the
+/// program (`run: <path> is pid <p>`) or has no end line for it.
 pub fn transcript_from_log(serial: &str) -> Option<String> {
     transcript_skipping(serial, &[])
 }
@@ -684,7 +686,8 @@ mod tests {
 
     #[test]
     fn transcript_from_a_boot_log() {
-        let log = "[info ] process hello_test (pid 4, session 1): starting at 0x401000\n\
+        let log = "[info ] run: /lx/hello_test is pid 4\n\
+                   [info ] process hello_test (pid 4, session 1): starting at 0x401000\n\
                    [info ] lx: pid 4 stdout: hello\n\
                    [info ] lx: pid 4 stderr: oops\n\
                    [info ] lx: pid 4 stdout: \n\
@@ -700,7 +703,8 @@ mod tests {
     /// signal): the transcript has its output, not its ending.
     #[test]
     fn transcript_ends_with_the_programs_ending() {
-        let log = "[info ] process gtk_test (pid 4, session 1): starting at 0x7ffe, personality linux\n\
+        let log = "[info ] run: /lx/gtk_test is pid 4\n\
+                   [info ] process gtk_test (pid 4, session 1): starting at 0x7ffe, personality linux\n\
                    [info ] lx: pid 4 fork: child pid 52 (1 pages shared)\n\
                    [info ] process gtk_test (pid 52, session 1): starting at 0x7ffd, personality linux\n\
                    [info ] lx: pid 52 stderr: from the child\n\
@@ -713,13 +717,41 @@ mod tests {
         );
     }
 
+    /// A child's start line can be logged before its parent's: it runs
+    /// at once, on another CPU, and the two CPUs' lines interleave.
+    /// Which process the run is comes from the kernel's `run:` line and
+    /// not from that order, which is what CI's lx_exec read (the log of
+    /// that run, shortened): the child's exit status 1 ended the
+    /// transcript where the program's 0 belonged, and nothing else in
+    /// the 92 lines differed.
+    #[test]
+    fn the_runs_pid_is_not_read_from_the_logs_order() {
+        let log = "[info ] run: /lx/exec_test is pid 4\n\
+                   [info ] lx: pid 4 stdout: -- process calls\n\
+                   [info ] lx: pid 4 fork: child pid 12 (9 pages shared)\n\
+                   [info ] process exec_test (pid 12, session 1): starting at 0x40123a, personality linux\n\
+                   [info ] process exec_test (pid 4, session 1): starting at 0x4026a4, personality linux\n\
+                   [info ] lx: pid 12 -- exit status 1\n\
+                   [info ] lx: pid 4 stdout: exec_test: ok\n\
+                   [info ] lx: pid 4 -- exit status 0\n";
+        assert_eq!(run_pid(log), Some("4"));
+        assert_eq!(
+            transcript_from_log(log).unwrap(),
+            "-- process calls\nexec_test: ok\n-- exit status 0\n"
+        );
+        // A program that writes the kernel's words is not the kernel.
+        let stdout_says = "[info ] lx: pid 4 stdout: run: /lx/other is pid 9\n";
+        assert_eq!(run_pid(stdout_says), None);
+    }
+
     /// GIMP's own race (RACY_LINES): the plug-in's warning and the blank
     /// line its process wrote before it are taken out, for its scenario
     /// only, wherever the other processes' lines fall (the log of a CI
     /// run's arm_lx_gimp_batch, shortened).
     #[test]
     fn racy_lines_are_taken_out_for_their_scenario() {
-        let log = "[info ] process sh (pid 4, session 1): starting at 0x1000, personality linux\n\
+        let log = "[info ] run: /lx/sh is pid 4\n\
+                   [info ] process sh (pid 4, session 1): starting at 0x1000, personality linux\n\
                    [info ] lx: pid 36 stderr: GIMP-Warning: Welcome to GIMP 3.2.2!\n\
                    [info ] lx: pid 36 stderr: \n\
                    [info ] lx: pid 108 stderr: \n\
@@ -731,7 +763,7 @@ mod tests {
         let want = "done\n-- stderr:\nGIMP-Warning: Welcome to GIMP 3.2.2!\n\n\
                     PNG image-Warning: Operation not supported\n\n-- exit status 0\n";
         let (skip, taken) = racy_lines("lx_gimp_batch", log);
-        assert_eq!(skip, [5, 3]);
+        assert_eq!(skip, [6, 4]);
         assert_eq!(taken.len(), 1);
         assert!(taken[0].starts_with("(file-png:108)"), "{taken:?}");
         assert_eq!(transcript_skipping(log, &skip).unwrap(), want);
