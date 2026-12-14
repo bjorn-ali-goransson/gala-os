@@ -52,6 +52,7 @@ mod alloc_audit;
 mod clockcheck;
 mod diskimage;
 mod feed;
+mod fromwindows;
 mod galavm;
 mod gentrace;
 mod lint;
@@ -4611,6 +4612,12 @@ fn main() -> ExitCode {
             eprintln!("xtask: {e}");
             ExitCode::from(hotswap::EXIT_HOT_SWAPPED)
         }
+        // The same for a run that shipped Windows' own DLLs
+        // (fromwindows.rs).
+        Err(e) if e.starts_with(fromwindows::NOT_A_REAL_RUN) => {
+            eprintln!("xtask: {e}");
+            ExitCode::from(fromwindows::EXIT_FROM_WINDOWS)
+        }
         Err(e) => {
             eprintln!("xtask: error: {e}");
             ExitCode::FAILURE
@@ -4674,8 +4681,28 @@ fn boot_test_command(release: bool, args: &[String]) -> Result {
     if let Some(dlls) = &hotswap {
         eprint!("{}", hotswap::banner(dlls));
     }
+    // Windows' own DLLs in place of gala's, which is no more a pass than
+    // a hot swap is: the banner is printed around the run and the status
+    // of a scenario that printed what it expects is its own.
+    let from_windows = fromwindows::parse_flag(args)?;
+    if let Some(dlls) = &from_windows {
+        eprint!("{}", fromwindows::banner(dlls));
+        fromwindows::set(dlls);
+    }
     snapshot::set_request(request);
     let result = boot_tests(release, filter.as_ref());
+    if let Some(dlls) = &from_windows {
+        eprint!("{}", fromwindows::banner(dlls));
+        return match result {
+            Ok(()) => Err(format!(
+                "{}: the scenario printed what it expects with {} from Windows; this is no pass                  (exit status {}): what gala's own DLL does is what a pull request needs",
+                fromwindows::NOT_A_REAL_RUN,
+                fromwindows::label(dlls),
+                fromwindows::EXIT_FROM_WINDOWS
+            )),
+            Err(e) => Err(format!("{e} (a run on Windows' own DLLs: not a real run)")),
+        };
+    }
     match hotswap {
         None => result,
         // Never a pass: what the scenario printed is told apart from a
@@ -5448,6 +5475,10 @@ fn make_iso_unchecked(
             }
             None => (built_dll(file), file),
         };
+        // `--from-windows`: Microsoft's own copy of this DLL where
+        // gala's would go, for a run that places a gap above the kernel
+        // or below it (fromwindows.rs; never a pass).
+        let source = fromwindows::source(file).unwrap_or(source);
         let dest = boot.join(&rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("creating {parent:?}: {e}"))?;

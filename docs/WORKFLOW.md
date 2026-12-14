@@ -344,6 +344,7 @@ alone prints the usage.
 | `triage <serial log> [events.jsonl]` | the triage block of a log ("When a test fails") |
 | `events <events.jsonl>` | summarize an event stream |
 | `office-source [--pin]` | fetch the pinned Office build's files from Microsoft's CDN into the host's cache, for `office_install_local` ("Office's fast path"); `--pin` prints their checksums |
+| `boot-test <scenario> --from-windows <dll>[,<dll>...]` | the same run with Microsoft's own copy of those DLLs in place of gala's, to place a gap above the kernel or below it ("Windows' own DLL in place of gala's"); never a pass (status 4) |
 | `snapshots [rm <name>]` | the machine snapshots in `target/snapshots` ("Machine snapshots"); `boot-test <scenario> --snapshot-at <line> --snapshot-name <name> [--snapshot-stop]` takes one, `boot-test --from-snapshot <name>` resumes one |
 | `disk-files <image> [C:/path] [--out DIR]` | what a disk image holds on C: (the files programs wrote, read with the kernel's own volume, log and file-system code); `--out` copies them ("Disk tests") |
 | `otel <log\|events.jsonl\|scenario> [events.jsonl] [--out P] [--endpoint URL]` | OTLP/JSON ("OpenTelemetry") |
@@ -1094,6 +1095,50 @@ cargo xtask snapshots rm office-merge
   lines, the kernel's banner or `run: begin`, and the frozen disk's
   digest must not change; host tests `snapshot::tests` (manifest, the
   build check's reasons, arguments).
+
+### Windows' own DLL in place of gala's (at your own risk)
+
+> **A run with `--from-windows` is not a real run.** Microsoft's own copy
+> of the named DLL goes into the image where gala's would be, so what the
+> program meets above the kernel is Windows' code and not this tree's. It
+> never counts as a pass: xtask marks it `ran on Windows' own DLLs (not a
+> real run)` and exits with status 4, CI refuses the flag, and what gala's
+> own DLL does is what a pull request needs.
+
+It places a gap. When a program stops somewhere that could be one of
+gala's DLLs or could be the kernel under it, one run says which:
+
+```
+cargo xtask boot-test 'office_word$' --from-windows xmllite.dll
+```
+
+The program gets further, and what was missing was the DLL's; it stops in
+the same place, and what was missing is under both. Word's package round
+trip is what asked for it (ROADMAP OF), where gala's XmlLite reader and
+writer stand between Word and documents of its own making.
+
+- **Where the files come from**: the system's own System32 --
+  `C:/Windows/System32` on a Windows host, `/mnt/c/Windows/System32` from
+  WSL beside one. `XTASK_WINDOWS_SYSTEM32` names another directory. The
+  flag checks each file is there before anything is built.
+- **It replaces, it does not add**: the file takes the place of the
+  module the scenario already ships under that name, and a name no module
+  has changes nothing. Each replacement prints
+  `xtask: from windows: <path> (<n> bytes) in place of gala's <name>`, so
+  a run that replaced nothing is silent about it.
+- **The DLL still has to find what it imports.** gala's DLLs carry
+  Windows' own dependencies where a program can see them (ARCHITECTURE
+  "The module graph"), so a real DLL's imports resolve the same way --
+  xmllite.dll imports nothing but api sets and resolves entirely to
+  gala's kernelbase, ntdll and ucrtbase. One that wants combase or an RPC
+  endpoint wants everything behind it too, and a DLL whose imports gala
+  has not got records `missing dll` in the guest's loader and dies there,
+  which is itself an answer.
+- **The build it came from is the host's, not the pinned one.** A
+  divergence it shows is between gala and whatever Windows this machine
+  runs (README "Pinned Windows build"), which is close enough to place a
+  gap and not close enough to settle a behaviour: that still takes a
+  measurement from a test program.
 
 ### Hot swapping DLLs and the kernel into a snapshot (at your own risk)
 
