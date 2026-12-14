@@ -175,6 +175,14 @@ unsafe extern "system" {
         count: *mut u32,
         status: *mut *mut LicensingStatus,
     ) -> i32;
+    fn SLReArm(h: Handle, app: *const Guid, sku: *const Guid, flags: u32) -> i32;
+    fn SLGetServiceInformation(
+        h: Handle,
+        name: *const u16,
+        data_type: *mut u32,
+        size: *mut u32,
+        value: *mut *mut u8,
+    ) -> i32;
     fn SLGetPolicyInformationDWORD(h: Handle, name: *const u16, value: *mut u32) -> i32;
     fn SLGetPolicyInformation(
         h: Handle,
@@ -582,6 +590,95 @@ fn run() -> Result<(), u32> {
     // SAFETY: our handle and name; NULL required outputs.
     let hr = unsafe { SLGetPolicyInformation(h, name.as_ptr(), &mut ty, null_mut(), null_mut()) };
     c.code(b"SLGetPolicyInformation with NULL outputs", hr, E_INVALIDARG)?;
+    // Re-arming, the last name Office's licensing resolves. It asks for
+    // elevation, which the process Office runs as does not have:
+    // measured on Windows as that user, with identifiers that name no
+    // product, every call whose arguments are good is
+    // SL_E_LUA_ACCESSDENIED -- the SKU is optional, a NULL application
+    // identifier and a NULL handle are E_INVALIDARG, and a handle no
+    // SLOpen gave is the context mismatch.
+    const NO_HANDLE_OF_OURS: Handle = 1;
+    // SAFETY: our handle and identifiers.
+    let hr = unsafe { SLReArm(h, &APP, &SKU, 0) };
+    c.code(b"re-arm a SKU without the privilege for it", hr, SL_E_LUA_ACCESSDENIED)?;
+    // SAFETY: our handle and application; the SKU is optional.
+    let hr = unsafe { SLReArm(h, &APP, null(), 0) };
+    c.code(b"re-arm an application without a SKU", hr, SL_E_LUA_ACCESSDENIED)?;
+    // SAFETY: our handle and identifiers; options nobody defined.
+    let hr = unsafe { SLReArm(h, &APP, &SKU, 1) };
+    c.code(b"re-arm with options of any kind", hr, SL_E_LUA_ACCESSDENIED)?;
+    // SAFETY: our handle and SKU; a NULL application.
+    let hr = unsafe { SLReArm(h, null(), &SKU, 0) };
+    c.code(b"re-arm no application", hr, E_INVALIDARG)?;
+    // SAFETY: a NULL handle; our identifiers.
+    let hr = unsafe { SLReArm(0, &APP, &SKU, 0) };
+    c.code(b"SLReArm on a NULL handle", hr, E_INVALIDARG)?;
+    // SAFETY: not a handle; our identifiers.
+    let hr = unsafe { SLReArm(NO_HANDLE_OF_OURS, &APP, &SKU, 0) };
+    c.code(b"SLReArm on what is not a handle", hr, RPC_NT_SS_CONTEXT_MISMATCH)?;
+    // The service's own values, which Office's mso30win32client.dll
+    // asks for as Word starts. Measured on Windows: a NULL output is
+    // looked at before the name (an unknown name with a NULL size is
+    // still E_INVALIDARG), a name the service does not keep is
+    // SL_E_VALUE_NOT_FOUND with the outputs untouched, and
+    // DiscoveredKeyManagementServiceName answers the empty string where
+    // no such service has been found.
+    let name = wide("sppc_test-no-such-service-value");
+    ty = 0xcdcd_cdcd;
+    size = 0xcdcd_cdcd;
+    // SAFETY: our handle, name and outputs.
+    let hr = unsafe { SLGetServiceInformation(h, name.as_ptr(), &mut ty, &mut size, &mut value) };
+    c.code(b"a service value nothing keeps", hr, SL_E_VALUE_NOT_FOUND)?;
+    c.ok(ty == 0xcdcd_cdcd && size == 0xcdcd_cdcd, u64::from(size))?;
+    // The documented names of a service nobody has configured answer the
+    // same way: there is no key management service, no re-arm count and
+    // no version to give.
+    for known in [
+        "KeyManagementServiceName",
+        "KeyManagementServicePort",
+        "RemainingWindowsReArmCount",
+        "SppVersion",
+    ] {
+        let name = wide(known);
+        // SAFETY: our handle, name and outputs.
+        let hr =
+            unsafe { SLGetServiceInformation(h, name.as_ptr(), &mut ty, &mut size, &mut value) };
+        c.code(b"a service value nobody has set", hr, SL_E_VALUE_NOT_FOUND)?;
+    }
+    // The one that answers, and with the data type left out, which is
+    // optional here as it is for the policies.
+    let name = wide("DiscoveredKeyManagementServiceName");
+    // SAFETY: our handle, name and outputs.
+    let hr = unsafe { SLGetServiceInformation(h, name.as_ptr(), &mut ty, &mut size, &mut value) };
+    c.code(b"the key management service nothing discovered", hr, S_OK)?;
+    string_is(&mut c, "", ty, size, value)?;
+    size = 0;
+    // SAFETY: our handle, name and outputs; the data type is optional.
+    let hr =
+        unsafe { SLGetServiceInformation(h, name.as_ptr(), null_mut(), &mut size, &mut value) };
+    c.code(b"a service value without the optional data type", hr, S_OK)?;
+    c.ok(size == 2, u64::from(size))?;
+    // SAFETY: allocated by the call with LocalAlloc.
+    unsafe { LocalFree(value) };
+    // The outputs are looked at before the name is.
+    let unknown = wide("sppc_test-no-such-service-value");
+    // SAFETY: our handle and name; a NULL size.
+    let hr =
+        unsafe { SLGetServiceInformation(h, unknown.as_ptr(), &mut ty, null_mut(), &mut value) };
+    c.code(b"a service value with no size to put it in", hr, E_INVALIDARG)?;
+    // SAFETY: our handle and name; a NULL value.
+    let hr = unsafe { SLGetServiceInformation(h, name.as_ptr(), &mut ty, &mut size, null_mut()) };
+    c.code(b"a service value with nowhere to put it", hr, E_INVALIDARG)?;
+    // SAFETY: our handle and outputs; a NULL name.
+    let hr = unsafe { SLGetServiceInformation(h, null(), &mut ty, &mut size, &mut value) };
+    c.code(b"a service value with a NULL name", hr, E_INVALIDARG)?;
+    // SAFETY: our handle and outputs; an empty name.
+    let empty = wide("");
+    let hr = unsafe { SLGetServiceInformation(h, empty.as_ptr(), &mut ty, &mut size, &mut value) };
+    c.code(b"a service value with an empty name", hr, E_INVALIDARG)?;
+    // SAFETY: a NULL handle; our name and outputs.
+    let hr = unsafe { SLGetServiceInformation(0, name.as_ptr(), &mut ty, &mut size, &mut value) };
+    c.code(b"SLGetServiceInformation on a NULL handle", hr, E_INVALIDARG)?;
     // The application policies: nothing persists any, so none is loaded
     // and no context exists to query.
     let mut context: Handle = 0;

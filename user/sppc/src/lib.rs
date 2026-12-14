@@ -1177,6 +1177,87 @@ pub extern "system" fn SLGetPolicyInformationDWORD(
     record(F, &name, SL_E_RIGHT_NOT_GRANTED)
 }
 
+/// SLReArm(hSLC, pApplicationId, pProductSkuId, dwFlags): the grace
+/// period a SKU is running on, started again. It is the second name
+/// Office's licensing resolves that gala had none of (ROADMAP OF), and
+/// it is the last: with this one answered, gala's sppc exports every
+/// name Office looks up.
+///
+/// Re-arming is an elevated action, and the process Office runs as is
+/// not elevated -- it says so itself, in the `MsoFHasPrivilege` its log
+/// carries. Measured on Windows as that same unprivileged user, with
+/// identifiers that name no product (so nothing was re-armed): a NULL
+/// handle and a NULL application identifier are E_INVALIDARG, a handle
+/// no SLOpen gave is RPC_NT_SS_CONTEXT_MISMATCH, the SKU is optional
+/// (a NULL one gets past the argument check), and everything else is
+/// SL_E_LUA_ACCESSDENIED, whatever the options -- the call never
+/// reaches the question of which product it was asked about.
+///
+/// So that is gala's answer too, and for the same reason rather than as
+/// a stand-in: gala runs Office unelevated, keeps no grace period and
+/// has nothing to re-arm, and a program that checks is told the same
+/// thing Windows tells it. Recorded, as every call here is.
+#[unsafe(no_mangle)]
+pub extern "system" fn SLReArm(
+    handle: usize,
+    app: *const Slid,
+    _sku: *const Slid,
+    _flags: u32,
+) -> i32 {
+    const F: &str = "SLReArm";
+    if app.is_null() {
+        return record(F, "invalid argument", E_INVALIDARG);
+    }
+    if let Some(hr) = bad_handle(F, handle) {
+        return hr;
+    }
+    record(F, "re-arming asks for elevation", SL_E_LUA_ACCESSDENIED)
+}
+
+/// SLGetServiceInformation(hSLC, pwszValueName, peDataType, pcbValue,
+/// ppbValue): a value of the service itself, rather than of a license.
+/// Office's `mso30win32client.dll` looks this one up as Word starts
+/// (`SppBridge::InitializeOSPP`), and a gala without the export failed
+/// the whole licensing path with ERROR_PROC_NOT_FOUND -- Word then put
+/// up "Microsoft Office cannot verify the license for this product" and
+/// waited on it, which is why no document window ever came (ROADMAP OF).
+///
+/// Measured on Windows: a NULL handle, and a NULL or empty name, are
+/// E_INVALIDARG; a name the service does not keep is
+/// SL_E_VALUE_NOT_FOUND with the three outputs left untouched, which is
+/// the answer for nearly every documented name on a machine nobody has
+/// told otherwise -- `KeyManagementServiceName`,
+/// `RemainingWindowsReArmCount` and `SppVersion` among them. The one
+/// that answers is `DiscoveredKeyManagementServiceName`: the empty
+/// string, where no key management service has been found, which is
+/// gala's state and never changes, since gala looks for none.
+///
+/// Every name asked for is recorded, so what a program wants of the
+/// service is in the ledger rather than guessed at.
+#[unsafe(no_mangle)]
+pub extern "system" fn SLGetServiceInformation(
+    handle: usize,
+    name: *const u16,
+    data_type: *mut u32,
+    size: *mut u32,
+    value: *mut *mut u8,
+) -> i32 {
+    const F: &str = "SLGetServiceInformation";
+    let Some(name) = from_wide(name) else {
+        return record(F, "invalid argument", E_INVALIDARG);
+    };
+    if name.is_empty() || size.is_null() || value.is_null() {
+        return record(F, "invalid argument", E_INVALIDARG);
+    }
+    if let Some(hr) = bad_handle(F, handle) {
+        return hr;
+    }
+    if !name.eq_ignore_ascii_case("DiscoveredKeyManagementServiceName") {
+        return record(F, &name, SL_E_VALUE_NOT_FOUND);
+    }
+    record(F, &name, string_value("", data_type, size, value))
+}
+
 /// SLPersistApplicationPolicies(pApplicationId, pProductSkuId, dwFlags):
 /// nothing consumed, nothing to keep.
 #[unsafe(no_mangle)]

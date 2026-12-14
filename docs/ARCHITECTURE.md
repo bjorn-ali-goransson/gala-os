@@ -16475,7 +16475,36 @@ stations and desktops a program creates are refused until stage 3).
   construction and that answer is the true one rather than a stand in
   for it; the mismatched key and the verification that could not be
   done, the other two errors slpublic.h names, belong to a deposited
-  challenge and gala reaches neither. XrML
+  challenge and gala reaches neither. The service's own values, as
+  against a license's, are read with SLGetServiceInformation, which
+  Office's Mso30win32client looks up as a program starts: a gala
+  without that export failed the whole licensing path with
+  ERROR_PROC_NOT_FOUND, and Word stopped at the message box that
+  failure puts up (ROADMAP OF). Measured: an output is looked at
+  before the name (a name the service does not keep, with no size to
+  put the value in, is E_INVALIDARG and not the missing value), a
+  NULL or empty name and a NULL handle are E_INVALIDARG, and a name
+  the service does not keep is SL_E_VALUE_NOT_FOUND with the three
+  outputs untouched -- which is what Windows answers for
+  KeyManagementServiceName, RemainingWindowsReArmCount and SppVersion
+  alike on a machine nobody has configured.
+  DiscoveredKeyManagementServiceName is the one that answers, with
+  the empty string where no such service has been found; gala looks
+  for none, so that answer is the true one here rather than a stand
+  in for it. SLReArm -- the grace period a SKU runs on, started again
+  -- is the other name Office's licensing resolves that gala had none
+  of, and with it gala's sppc exports every name Office looks up.
+  Re-arming asks for elevation, which the process Office runs as does
+  not have, as Word's own log says in its MsoFHasPrivilege; measured
+  on Windows as that same user, with identifiers that name no product
+  so that nothing was re-armed, a NULL handle and a NULL application
+  identifier are E_INVALIDARG, a handle no SLOpen gave is
+  RPC_NT_SS_CONTEXT_MISMATCH, the SKU is optional, and every call
+  whose arguments are good is SL_E_LUA_ACCESSDENIED whatever the
+  options -- the call never reaches the question of which product it
+  was asked about. gala answers that too, and for the same reason:
+  it runs Office unelevated and keeps no grace period to start
+  again. XrML
   signatures are not verified, where Windows refuses a license that is
   not signed (`sppc_test` runs its round trip only where its unsigned
   license is taken). A license file's id is a hash of its bytes (what
