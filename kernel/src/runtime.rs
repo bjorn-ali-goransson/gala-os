@@ -17,10 +17,12 @@ pub const TICK_HZ: u64 = crate::time::TICK_HZ;
 #[cfg(metal)]
 pub use crate::sched::{current, prepare_wait, sleep_ms, spawn, wait, wake};
 #[cfg(metal)]
-pub use crate::time::{monotonic_ns, ticks};
+pub use crate::time::{monotonic_ns, system_time, ticks};
 
 #[cfg(host_std)]
-pub use crate::host::threads::{current, monotonic_ns, prepare_wait, ticks, wait, wake};
+pub use crate::host::threads::{
+    current, monotonic_ns, prepare_wait, system_time, ticks, wait, wake,
+};
 
 /// A kernel thread (no user mode) running `entry(arg)`.
 #[cfg(host_std)]

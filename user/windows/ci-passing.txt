@@ -25,6 +25,7 @@ cow_test
 cxx_eh_test
 d3dkmt_test
 dbghelp_test
+dhcp_test
 dir_test
 dirchange_test
 dpapi_test

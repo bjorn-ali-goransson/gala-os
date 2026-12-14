@@ -1,11 +1,13 @@
 //! Networking: a virtio-net card or a USB Ethernet adapter (`card`), a
 //! loopback device and the smoltcp TCP/IP
 //! stack (0BSD, see THIRD_PARTY.md), with the static address QEMU's
-//! user-mode network expects (10.0.2.15/24, gateway 10.0.2.2). `tcp` is
+//! user-mode network expects (10.0.2.15/24, gateway 10.0.2.2) or, with
+//! `net=dhcp`, the one a DHCP server leases (`dhcp`). `tcp` is
 //! the kernel's socket API; `nt::afd` builds Windows sockets on it.
 //! Design: docs/ARCHITECTURE.md, "Networking".
 
 pub mod card;
+pub mod dhcp;
 pub mod loopback;
 pub mod tcp;
 pub mod udp;
@@ -21,6 +23,9 @@ use virtio_net::VirtioNet;
 pub const ADDRESS: Ipv4Address = Ipv4Address::new(10, 0, 2, 15);
 pub const PREFIX: u8 = 24;
 pub const GATEWAY: Ipv4Address = Ipv4Address::new(10, 0, 2, 2);
+/// The static configuration's DNS server (QEMU's user network answers
+/// there, forwarding to the host's resolver).
+pub const DNS: Ipv4Address = Ipv4Address::new(10, 0, 2, 3);
 
 /// An IPv4 or IPv6 address (N3: ARCHITECTURE "Plan: IPv6"), the stack's
 /// own type (smoltcp's `IpAddress` at its edges).
@@ -167,8 +172,9 @@ const ECHO_PORT: u16 = 7;
 const ECHO_TIMEOUT_NS: u64 = 60_000_000_000;
 
 /// Finds the card (if any: a virtio-net card first, else the USB
-/// adapter `usb::init` set up) and starts the stack and the `net` thread.
-pub fn init() {
+/// adapter `usb::init` set up) and starts the stack and the `net` thread;
+/// `dhcp`: the card's address from DHCP (`net=dhcp`).
+pub fn init(dhcp: bool) {
     let card = match VirtioNet::probe() {
         Ok(dev) => {
             let m = dev.mac;
@@ -201,7 +207,8 @@ pub fn init() {
     });
     let has_card = card.is_some();
     CARD.store(has_card, core::sync::atomic::Ordering::Relaxed);
-    match tcp::start(card) {
+    match tcp::start(card, dhcp) {
+        Ok(()) if has_card && dhcp => info!("net: link up, the address from DHCP"),
         Ok(()) if has_card => info!("net: link up, {ADDRESS}/{PREFIX}, gateway {GATEWAY}"),
         Ok(()) => {}
         Err(e) => warn!("net: not started ({e:?})"),

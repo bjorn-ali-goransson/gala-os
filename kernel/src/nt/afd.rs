@@ -36,6 +36,15 @@ pub const IOCTL_AFD_GETSOCKNAME: u32 = 0x1202f;
 pub const IOCTL_AFD_GET_PEER_NAME: u32 = 0x12033;
 pub const IOCTL_AFD_SUPER_ACCEPT: u32 = 0x12083;
 pub const IOCTL_AFD_POLL: u32 = 0x12024;
+/// gala's own request (`_AFD_CONTROL_CODE(0x3f0, METHOD_NEITHER)`, far
+/// from Windows' numbers): completes, with no data, at the next change
+/// of the machine's address configuration after it is made
+/// (`tcp::address_changes`: a DHCP lease came, changed or was lost). On
+/// any AFD handle, a helper's too: iphlpapi's NotifyAddrChange (Windows'
+/// asks its NSI driver, whose interface is undocumented). It is a poll
+/// as far as the queue goes: independent of the endpoint's other
+/// requests, cancelled as they are (CancelIPChangeNotify).
+pub const GALA_IOCTL_AFD_ADDRESS_CHANGE: u32 = 0x12fc3;
 pub const IOCTL_AFD_SET_INFO: u32 = 0x1203b;
 const AFD_INFO_BLOCKING_MODE: u32 = 2;
 /// SO_RCVBUF and SO_SNDBUF (ReactOS's `drivers/afd/shared.h`: a ULONG at
@@ -217,6 +226,11 @@ enum Op {
         output_len: u32,
         wait: bool,
     },
+    /// GALA_IOCTL_AFD_ADDRESS_CHANGE: `tcp::address_changes` when it was
+    /// made; done once the count differs.
+    AddressChange {
+        seen: u64,
+    },
 }
 
 impl Op {
@@ -226,7 +240,7 @@ impl Op {
             Op::Send { .. } | Op::SendTo { .. } => 1,
             Op::WaitForListen { .. } | Op::SuperAccept { .. } => 2,
             Op::Connect => 3,
-            Op::Poll { .. } => 4,
+            Op::Poll { .. } | Op::AddressChange { .. } => 4,
         }
     }
 }
@@ -692,6 +706,9 @@ fn attempt_inner(
     if let Op::Poll { sockets, output, output_len, wait } = op {
         return poll_once(sockets, *output, *output_len, *wait, process);
     }
+    if let Op::AddressChange { seen } = op {
+        return Ok((tcp::address_changes() != *seen).then_some(0));
+    }
     let id = socket.ok_or(Failure::Nt(NtStatus::INVALID_CONNECTION))?;
     match op {
         Op::Recv { buffers, peek } => {
@@ -816,7 +833,7 @@ fn attempt_inner(
             tcp::connected(id)?;
             Ok(Some(0))
         }
-        Op::Poll { .. } => unreachable!("handled above"),
+        Op::Poll { .. } | Op::AddressChange { .. } => unreachable!("handled above"),
     }
 }
 
@@ -1738,7 +1755,10 @@ pub fn ioctl(r: &Request<'_>, io: Io) -> NtStatus {
         return NtStatus::INVALID_DEVICE_REQUEST;
     };
     let ep = &*endpoint.state;
-    if ep.transport == Transport::None && r.code != IOCTL_AFD_POLL {
+    if ep.transport == Transport::None
+        && r.code != IOCTL_AFD_POLL
+        && r.code != GALA_IOCTL_AFD_ADDRESS_CHANGE
+    {
         super::ledger::record("NtDeviceIoControlFile", "afd helper ioctl", u64::from(r.code));
         return NtStatus::INVALID_DEVICE_REQUEST;
     }
@@ -1868,6 +1888,9 @@ fn immediate(r: &Request<'_>, ep: &EndpointState) -> Result<Immediate, NtStatus>
             socket()?;
             let accept = endpoint_of(r.process, handle)?;
             Immediate::Async(Op::SuperAccept { accept, output: r.output, receive, local })
+        }
+        GALA_IOCTL_AFD_ADDRESS_CHANGE => {
+            Immediate::Async(Op::AddressChange { seen: tcp::address_changes() })
         }
         IOCTL_AFD_POLL => {
             // AFD_POLL_INFO: the header, then {HANDLE; events; status}
@@ -2291,6 +2314,7 @@ pub fn carry(state: &EndpointState) -> Result<CarriedEndpoint, NtStatus> {
                     endpoints.try_push((*handle, s.clone(), *events)).map_err(no_memory)?;
                 }
             }
+            Op::AddressChange { .. } => q.kind = rk::ADDRESS_CHANGE,
         }
         (q.buffers, q.endpoints) = (buffers, endpoints);
         requests.try_push(q).map_err(no_memory)?;
@@ -2391,6 +2415,9 @@ pub fn adopt_requests(object: &ObjectRef, requests: Vec<CarriedRequest>) -> Resu
                 }
                 Op::Poll { sockets, output: q.output, output_len: q.output_len, wait: q.flag }
             }
+            // The next kernel's count starts again: it waits for that
+            // kernel's next change.
+            rk::ADDRESS_CHANGE => Op::AddressChange { seen: tcp::address_changes() },
             _ => return Err(NtStatus::INVALID_PARAMETER),
         };
         let mut io = Io {

@@ -2249,15 +2249,54 @@ mod hosts {
     }
 }
 
-/// Name resolution over UDP (RFC 1035): one A query to the DNS server of
-/// gala's static network configuration (QEMU's user network answers at
-/// 10.0.2.3, forwarding to the host's resolver). No cache, no search
-/// list, IPv4 only; without a network card the query cannot be sent and
-/// the name is not found.
+/// Name resolution over UDP (RFC 1035): one A query to the network
+/// card's first DNS server, as the kernel reports it
+/// (GALA_NETWORK_INTERFACES: the static configuration's, QEMU's user
+/// network's 10.0.2.3, or a DHCP lease's). No cache, no search list,
+/// IPv4 only; without a network card, or a DNS server, the query cannot
+/// be sent and the name is not found.
 mod dns {
     use super::*;
 
-    const SERVER: [u8; 4] = [10, 0, 2, 3];
+    #[cfg_attr(
+        target_arch = "x86",
+        link(name = "ntdll", kind = "raw-dylib", import_name_type = "undecorated")
+    )]
+    #[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
+    unsafe extern "system" {
+        fn NtQuerySystemInformation(class: u32, buf: *mut u8, len: u32, ret: *mut u32) -> u32;
+    }
+
+    /// kernel/src/nt/sysinfo.rs: the class, its record, where a record
+    /// keeps its IFTYPE, DNS servers' count and first server.
+    const GALA_NETWORK_INTERFACES: u32 = 0x6761_0001;
+    const RECORD: usize = 80;
+    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+
+    /// The card's first DNS server, if it has one.
+    fn server() -> Option<[u8; 4]> {
+        let mut buf = [0u8; 2 * RECORD];
+        let mut ret = 0u32;
+        // SAFETY: our buffer.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                GALA_NETWORK_INTERFACES,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut ret,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        let u32_at =
+            |r: &[u8], at: usize| u32::from_le_bytes([r[at], r[at + 1], r[at + 2], r[at + 3]]);
+        buf[..(ret as usize).min(buf.len())]
+            .chunks_exact(RECORD)
+            .find(|r| u32_at(r, 4) != IF_TYPE_SOFTWARE_LOOPBACK && u32_at(r, 48) > 0)
+            .map(|r| [r[52], r[53], r[54], r[55]])
+    }
+
     const PORT: u16 = 53;
     const TRIES: usize = 2;
     const WAIT_MS: i64 = 2000;
@@ -2303,7 +2342,7 @@ mod dns {
     fn exchange(s: Socket, query: &[u8], id: u16) -> Result<[u8; 4], i32> {
         let mut server = Sa::any(AF_INET);
         server.b[2..4].copy_from_slice(&PORT.to_be_bytes());
-        server.b[4..8].copy_from_slice(&SERVER);
+        server.b[4..8].copy_from_slice(&self::server().ok_or(WSAHOST_NOT_FOUND)?);
         let (address, address_len) = transport_address(&server);
         let address = &address[..address_len];
         let wsabuf = crate::afd::wsabuf(query.len() as u32, query.as_ptr() as usize);
