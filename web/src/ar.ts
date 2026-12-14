@@ -494,8 +494,8 @@ export const ar: Record<string, string> = {
     "binder وبيئة تشغيل Android والرسوميات البرمجية، بدءًا بصور x86_64",
   "every system action described once, so AI clients can use it as a tool and the start menu can take requests in plain language":
     "كل إجراء في النظام موصوف مرة واحدة، فيستخدمه عملاء الذكاء الاصطناعي أداةً، وتتلقى قائمة ابدأ الطلبات بلغة عادية",
-  "virtio-sound with WASAPI on top; USB storage, hubs and hot plug (USB keyboards and mice already work)":
-    "virtio-sound وفوقه WASAPI؛ وتخزين USB والموزّعات والتوصيل أثناء التشغيل (لوحات مفاتيح USB وفئرانها تعمل بالفعل)",
+  "virtio-sound with WASAPI on top; USB storage and hubs (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged)":
+    "virtio-sound وفوقه WASAPI؛ وتخزين USB والموزّعات (لوحات مفاتيح USB وفئرانها ومحوّلات الشبكة تعمل بالفعل، ويمكن توصيلها وفصلها أثناء التشغيل)",
   "boot the USB image to the desktop and install gala onto the machine's disk, which then boots it by itself":
     "إقلاع صورة USB حتى سطح المكتب وتثبيت gala على قرص الجهاز، الذي يُقلعه بعدها بنفسه",
   "disk, USB, network and power drivers, so a laptop runs gala and takes every update by itself":

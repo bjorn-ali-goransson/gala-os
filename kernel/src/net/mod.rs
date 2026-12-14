@@ -160,7 +160,8 @@ impl core::fmt::Display for Ip {
     }
 }
 
-/// The machine has a network card (the task manager's network graph).
+/// The machine has a network card (the task manager's network graph); a
+/// USB adapter's while it is plugged in (`tcp::Stack::tend_card`).
 static CARD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Whether a network card was found.
@@ -194,11 +195,16 @@ pub fn init(dhcp: Option<dhcp::Settings>, carried: Option<dhcp::Carried>) {
             None
         }
     };
+    let virtio = card.is_some();
+    // The USB adapter set up at boot, if there is no virtio-net card (one
+    // plugged in later is adopted by the stack: `tcp::Stack::tend_card`).
+    let adapter = if virtio { None } else { crate::usb::net_adapter() };
     let card = card.or_else(|| {
-        let (m, model) = crate::usb::net_mac()?;
+        let a = adapter?;
+        let m = a.mac;
         info!(
             "net: usb {} adapter, mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-            model.name(),
+            a.model.name(),
             m[0],
             m[1],
             m[2],
@@ -220,7 +226,7 @@ pub fn init(dhcp: Option<dhcp::Settings>, carried: Option<dhcp::Carried>) {
         }
         dhcp.is_some()
     });
-    match tcp::start(card, dhcp, carried.as_ref()) {
+    match tcp::start(card, adapter.map(|a| a.id), dhcp, carried.as_ref()) {
         Ok(()) if has_card && dhcp.is_some() => info!("net: link up, the address from DHCP"),
         Ok(()) if has_card => info!("net: link up, {ADDRESS}/{PREFIX}, gateway {GATEWAY}"),
         Ok(()) => {}
