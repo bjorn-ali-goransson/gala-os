@@ -1024,6 +1024,7 @@ dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
  "libc",
+ "windows-sys",
 ]
 
 [[package]]

@@ -1,5 +1,7 @@
 //! `galavm --tree <image tree> [--memory <MiB>] [--events <file>] [--phases <file>]`: boots
-//! the tree's kernel (lib.rs). The kernel's serial log and galavm's own
+//! the tree's kernel (lib.rs), on KVM on Linux and on Windows Hypervisor
+//! Platform on Windows; `galavm --probe` (Windows) says whether the
+//! hypervisor can run it. The kernel's serial log and galavm's own
 //! `galavm:` lines go to standard output; the exit status is the guest's
 //! isa-debug-exit status (`(code << 1) | 1`, as QEMU's), or 2 when the
 //! machine fails (its reason on standard output and standard error).
@@ -26,6 +28,8 @@ fn main() -> ExitCode {
             },
             "--events" => events = args.next().map(PathBuf::from),
             "--phases" => phases = args.next().map(PathBuf::from),
+            #[cfg(windows)]
+            "--probe" => return probe(),
             _ => return usage(),
         }
     }
@@ -40,23 +44,43 @@ fn main() -> ExitCode {
     }
 }
 
+/// `galavm --probe` (Windows): whether the Windows Hypervisor Platform
+/// can run galavm here, or what to turn on.
+#[cfg(windows)]
+fn probe() -> ExitCode {
+    match galavm::whp::probe() {
+        Ok(found) => {
+            println!("galavm: {found}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("galavm: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn usage() -> ExitCode {
     eprintln!("{USAGE}");
     ExitCode::from(2)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn run(
     tree: &std::path::Path,
     memory_mib: u64,
     events: Option<PathBuf>,
     phases: Option<PathBuf>,
 ) -> Result<i32, String> {
-    use galavm::{boot, devices::Ports, kvm, memory::Ram};
+    #[cfg(target_os = "linux")]
+    use galavm::kvm as backend;
+    #[cfg(windows)]
+    use galavm::whp as backend;
+    use galavm::{boot, devices::Ports, memory::Ram};
     let mut out = std::io::stdout();
     let image = galavm::read_tree(tree)?;
     let size = memory_mib << 20;
-    let mut ram = Ram::new(Box::new(kvm::Mapping::new(size as usize)?), size);
+    let mut ram = Ram::new(Box::new(backend::Mapping::new(size as usize)?), size);
     let report = boot::load(&mut ram, &image)?;
     let _ = writeln!(
         out,
@@ -82,11 +106,10 @@ fn run(
     if let Some(p) = &phases {
         ports = ports.with_phases(create(p)?);
     }
-    kvm::run(&mut ram, &report.entry, &mut ports, &mut out)
+    backend::run(&mut ram, &report.entry, &mut ports, &mut out)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 fn run(_: &std::path::Path, _: u64, _: Option<PathBuf>, _: Option<PathBuf>) -> Result<i32, String> {
-    Err("galavm runs on Linux (KVM) for now; Windows Hypervisor Platform is ROADMAP HV step 2"
-        .into())
+    Err("galavm runs on Linux (KVM) and Windows (Windows Hypervisor Platform)".into())
 }

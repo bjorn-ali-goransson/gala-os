@@ -239,7 +239,7 @@ has a section under "Open items".
 | AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 186 x64 scenarios run on it as ARM64 twins, 18 more as x64 code in the interpreter (`arm_x64_*`, XT); state dumps at a timeout; Linux programs run on aarch64 too (50 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: a real ARM64 machine |
 | VM | Virtual machines on gala | later | wanted, not scheduled (the owner); step 1: QEMU's emulation (TCG) as an ordinary program, a small Linux guest booted inside gala; step 2: gala as the hypervisor (VT-x/AMD-V, ARM's EL2) behind Linux's `/dev/kvm`, then the Windows Hypervisor Platform (`WinHvPlatform.dll`) |
 | WA | gala in a web browser: a WebAssembly backend | in progress | milestones 1 and 3 done (the NT layer and desktop built for WebAssembly, in Node and a browser page; gala's test programs in Node in CI); 2 and 4 under way (the x86-64 interpreter; GUI programs on the canvas, started from the desktop); 5 done: the page at gala-os.com/try/, the whole window, gala's desktop at the window's size (`presenter_size=`) |
-| HV | gala on Windows: gala.exe, its own virtual machine on Windows Hypervisor Platform | in progress | step 1 done: `galavm` boots the kernel of an image tree on KVM as Limine would (the protocol, limine.conf's BLAKE2B, ACPI, the ports the kernel touches) and CI runs `hello`, `kernel32_test`, `thread_test` and `exception_test` on it (`galavm-test`); next the Windows backend, then a screen, a disk, input and the network ("HV") |
+| HV | gala on Windows: gala.exe, its own virtual machine on Windows Hypervisor Platform | in progress | step 1 done: `galavm` boots the kernel of an image tree on KVM as Limine would (the protocol, limine.conf's BLAKE2B, ACPI, the ports the kernel touches) and CI runs `hello`, `kernel32_test`, `thread_test` and `exception_test` on it (`galavm-test`); step 2's Windows backend is built (`galavm.exe`, CI artifact) and waits for its first boot on a Windows PC; then a screen, a disk, input and the network ("HV") |
 | XT | 64-bit Windows programs on ARM64 | in progress | x64 programs run on the aarch64 kernel, translated by the x64 JIT or in the interpreter (`arm_x64_*` twins); 32-bit x86 programs run there through WOW64, their code translated by the JIT's 32-bit front end, x87 in the interpreter's 32-bit mode (`arm_wow64_*` twins, `arm_x87_test`); next: x87 on NEON, the installers (Office's x86 installer) |
 | AN | Android applications | planned | binder, ART, SwiftShader graphics; x86_64 images first |
 
@@ -9454,10 +9454,23 @@ runners have KVM) and WHP on Windows.
    good samples of the PM timer, which galavm answers from the host's
    clock on each port exit); more scenarios as galavm gains what they
    need.
-2. The WHP backend: `galavm.exe` built for Windows (freestanding, as
-   gala's programs are, `WinHvPlatform.dll` by `raw-dylib`), the same
-   core; checked on a Windows machine with the Windows Hypervisor
-   Platform feature on (GitHub's Windows runners may not have it).
+2. The WHP backend: `galavm.exe`, the same core on the Windows
+   Hypervisor Platform (`galavm/src/whp.rs`; `WinHvPlatform.dll`
+   loaded at run time, so that without the feature galavm says what to
+   turn on; `galavm --probe` checks). The hypervisor emulates the local
+   APIC (x2APIC); port I/O, string instructions included, is emulated
+   by galavm (`portio.rs`, host-tested with `whpbits.rs`'s decoding of
+   WHP's exit bits). Built and linted in CI's `windows` job
+   (`galavm-windows` artifact; the hosted runner has no hypervisor, so
+   only its probe runs there); the `linux` job keeps the hello tree
+   (`galavm-hello-tree`). Open: the first boot on a Windows PC
+   (`galavm.exe --tree hello-tree` should exit 33), which settles what
+   Microsoft's documentation leaves open: that RIP is the program's to
+   advance past a port instruction, whether an idle HLT exits to galavm
+   with APIC emulation on (it is run again, and the count is logged),
+   and how unvirtualised MSRs behave. Galavm does not yet emulate MMIO
+   outside RAM on WHP (KVM's reads all ones); it ends the machine with
+   the address instead.
 3. A screen and input: a framebuffer in the Limine response and a
    window on the host showing it; the keyboard and mouse as the i8042
    the kernel polls. Screen scenarios on galavm.

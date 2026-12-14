@@ -260,6 +260,13 @@ jobs:
             target/failed/
             target/galavm/*.log
             target/galavm/*.jsonl
+      - name: Keep the hello image tree, for galavm.exe on a Windows PC (ROADMAP HV step 2)
+        if: success() && steps.galavm.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: galavm-hello-tree
+          path: target/galavm/hello-tree/
+          retention-days: 14
       - name: Checked-in test binaries match their sources
         run: cargo xtask export-tests && git diff --exit-code user/bin
       - name: Generated vtable tracing matches its sources
@@ -527,3 +534,24 @@ jobs:
         with:
           name: windows-report
           path: target/windows/
+      - name: galavm.exe, the Windows Hypervisor Platform backend (ROADMAP HV step 2)
+        if: always()
+        id: galavm
+        shell: pwsh
+        # Built and linted here; the hosted runner has no hypervisor to run a
+        # machine on, so --probe only reports what it finds (in the summary).
+        run: |
+          cargo clippy -p galavm -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cargo build --release -p galavm
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $probe = & target\release\galavm.exe --probe 2>&1
+          "galavm.exe --probe (exit $LASTEXITCODE): $probe" | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+          exit 0
+      - name: Keep galavm.exe
+        if: success() && steps.galavm.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: galavm-windows
+          path: target/release/galavm.exe
+          retention-days: 14

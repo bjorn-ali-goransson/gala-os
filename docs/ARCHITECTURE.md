@@ -498,8 +498,8 @@ faults, its exit).
 ## galavm: gala's own virtual machine program
 
 ROADMAP HV. `galavm/` is a host program that boots gala's kernel in a
-virtual machine of its own: on KVM on Linux today, on Windows Hypervisor
-Platform as `gala.exe` later. It is the bootloader and the machine at
+virtual machine of its own: on KVM on Linux and on Windows Hypervisor
+Platform on Windows (`galavm.exe`; `gala.exe` later). It is the bootloader and the machine at
 once:
 
 - **The image**: an image tree as `make_iso` stages it: a scenario's
@@ -554,7 +554,21 @@ once:
   BSP in the entry state, then runs it: port I/O to `devices`, a triple
   fault, a failed entry or an exit it does not handle ends galavm with
   the processor's registers on its log. gala's drivers poll, so no
-  I/O APIC or PIC is modelled. The WHP backend is ROADMAP HV step 2.
+  I/O APIC or PIC is modelled. `whp.rs` (Windows, ROADMAP HV step 2)
+  does the same on the Windows Hypervisor Platform: `WinHvPlatform.dll`
+  is loaded from System32 at run time (an import would keep galavm.exe
+  from starting where the feature is off; this way it names the
+  feature), the partition gets one processor and x2APIC emulation, RAM
+  is mapped read/write/execute and the BSP set to the entry state
+  through `WHvSetVirtualProcessorRegisters` (segment attributes from
+  `whpbits.rs`). WHP leaves the port instruction to the program:
+  `portio.rs` performs it (IN/OUT on RAX, INS/OUTS through the guest's
+  page tables, REP on RCX, DF backwards, an exit port stopping a
+  string where it is) and galavm moves RIP past it by the exit's
+  instruction length. A HLT exit with interrupts on runs the processor
+  again (the hypervisor's APIC wakes it); with them off, or an access
+  outside RAM (no MMIO emulation yet), a triple fault or an exit it
+  does not handle, galavm ends with the registers.
 - **Tests**: host tests (a synthetic kernel's requests answered, the
   memory map, the page tables walked in software, gala's real kernel's
   request block when it has been built, the ports, BLAKE2B's vectors);
@@ -562,7 +576,9 @@ once:
   judges them as boot-test does (CI's Linux job).
 - **Limits**: one processor; no framebuffer, disk, network or input; a
   scenario that boots through UEFI under QEMU boots here with
-  `noscreen`; the kernel and modules must fit below 3 GiB; KVM only.
+  `noscreen`; the kernel and modules must fit below 3 GiB; WHP has
+  not yet booted the kernel on a real machine (ROADMAP HV step 2's open
+  points).
 
 ## The web platform
 
