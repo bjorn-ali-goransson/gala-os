@@ -7291,6 +7291,33 @@ definition for both layouts, "Plan: WOW64").
   given. CredReadW, CredWriteW and CredDeleteW are still in
   `unimplemented_exports!` (ROADMAP OF).
 
+- **What Office's licensing client asks for** (`lib.rs`): eleven
+  names it delay-loads that gala had no export at all of, which is
+  fatal where a missing feature is not -- the loader kills the program
+  at the first call (ROADMAP OF). CryptGenKey, CryptDeriveKey,
+  CryptGetKeyParam, CryptSetKeyParam and CryptVerifySignatureW join
+  the keys and hashes that are not written yet: exported, recorded,
+  and failing where their caller can see it. The event log's read side
+  (OpenEventLogW/A, ReadEventLogW/A, CloseEventLog) says gala keeps no
+  log, which is what RegisterEventSourceW already says for the writing
+  side; Windows opens its Application log even for a source nothing
+  registered (measured), and gala has no log to open. CloseTrace is
+  ERROR_INVALID_HANDLE -- Windows' answer for a handle nothing opened,
+  and gala's for every handle, since it consumes no trace session.
+  DecryptFileW answers the truth about the file it is given, TRUE
+  where it exists (Windows' answer for a file that is not encrypted:
+  there is nothing to do) and ERROR_FILE_NOT_FOUND where it does not,
+  gala having no encrypting file system and so no encrypted file.
+  IsTextUnicode runs the tests that are written down -- a byte order
+  mark either way round, an odd number of bytes, characters that are
+  no text, and NUL bytes -- and not the statistical ones (ASCII16,
+  STATISTICS, CONTROLS and their reverses), which are documented as
+  "statistical analysis" and nothing more: asking for one is recorded
+  and its bit left clear. That gives Windows' own TRUE and FALSE for
+  text wide and narrow, for a byte order mark, for an odd length and
+  for nothing at all (measured; `advapi32_test`), with fewer bits set
+  in the caller's flags.
+
 ### Cryptography: bcrypt, ncrypt, crypt32
 
 - **bcrypt (CNG)** (`bcrypt_test`): BCryptGenRandom (ProcessPrng),

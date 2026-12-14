@@ -69,12 +69,20 @@
 use core::ffi::c_void;
 
 type Bool = i32;
+const IS_TEXT_UNICODE_SIGNATURE: u32 = 0x0008;
+const IS_TEXT_UNICODE_ODD_LENGTH: u32 = 0x0200;
+const IS_TEXT_UNICODE_NULL_BYTES: u32 = 0x1000;
+const EVENTLOG_SEQUENTIAL_READ: u32 = 0x0001;
+const EVENTLOG_FORWARDS_READ: u32 = 0x0004;
+const ERROR_INVALID_HANDLE: u32 = 6;
+
 type Handle = *mut c_void;
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetLastError() -> u32;
     fn SetLastError(e: u32);
+    fn GetModuleFileNameW(module: usize, buffer: *mut u16, size: u32) -> u32;
     fn GetTempPathW(size: u32, buffer: *mut u16) -> u32;
     fn GetTempPathA(size: u32, buffer: *mut u8) -> u32;
     fn DeleteFileW(name: *const u16) -> Bool;
@@ -247,6 +255,20 @@ unsafe extern "system" {
         previous: *mut TokenPrivileges,
         ret: *mut u32,
     ) -> Bool;
+    fn IsTextUnicode(buffer: *const u8, size: i32, result: *mut u32) -> Bool;
+    fn DecryptFileW(name: *const u16, reserved: u32) -> Bool;
+    fn CloseTrace(trace: u64) -> u32;
+    fn OpenEventLogW(server: *const u16, source: *const u16) -> Handle;
+    fn ReadEventLogW(
+        log: Handle,
+        flags: u32,
+        offset: u32,
+        buffer: *mut u8,
+        size: u32,
+        read: *mut u32,
+        needed: *mut u32,
+    ) -> Bool;
+    fn CloseEventLog(log: Handle) -> Bool;
     fn CryptAcquireContextA(
         provider: *mut usize,
         container: *const u8,
@@ -1764,6 +1786,104 @@ fn well_known(c: &mut Checks) -> Result<(), u32> {
     Ok(())
 }
 
+/// The names Office's licensing client asks advapi32 for that gala
+/// used to have none of: IsTextUnicode's documented tests, a file that
+/// is not encrypted, a trace handle nobody opened, and the event log's
+/// read side, which gala keeps in neither direction (its rows are
+/// checked in the scenario's `expect`, since Windows opens a log here
+/// and gala has none to open).
+fn licensing_names(c: &mut Checks) -> Result<(), u32> {
+    const WIDE: &[u16] =
+        &[0x41, 0x20, 0x77, 0x69, 0x64, 0x65, 0x20, 0x73, 0x74, 0x72, 0x69, 0x6e, 0x67];
+    const NARROW: &[u8] = b"A plain ASCII string of text";
+    const MARK: &[u16] = &[0xfeff, 0x68, 0x69];
+    const ODD: &[u8] = &[0x68, 0x00, 0x69];
+
+    let mut flags = u32::MAX;
+    // SAFETY: our buffer of WIDE.len() * 2 bytes, and our flags.
+    let ret = unsafe { IsTextUnicode(WIDE.as_ptr().cast(), (WIDE.len() * 2) as i32, &mut flags) };
+    c.ok(ret != 0, u64::from(flags))?;
+    c.ok(flags & IS_TEXT_UNICODE_NULL_BYTES != 0, u64::from(flags))?;
+    flags = u32::MAX;
+    // SAFETY: our buffer of NARROW.len() bytes, and our flags.
+    let ret = unsafe { IsTextUnicode(NARROW.as_ptr(), NARROW.len() as i32, &mut flags) };
+    c.ok(ret == 0, u64::from(flags))?;
+    flags = u32::MAX;
+    // SAFETY: our buffer; a length of nothing.
+    let ret = unsafe { IsTextUnicode(WIDE.as_ptr().cast(), 0, &mut flags) };
+    c.ok(ret == 0, u64::from(flags))?;
+    flags = IS_TEXT_UNICODE_SIGNATURE;
+    // SAFETY: our buffer of MARK.len() * 2 bytes, and our flags.
+    let ret = unsafe { IsTextUnicode(MARK.as_ptr().cast(), (MARK.len() * 2) as i32, &mut flags) };
+    c.ok(ret != 0 && flags & IS_TEXT_UNICODE_SIGNATURE != 0, u64::from(flags))?;
+    flags = IS_TEXT_UNICODE_SIGNATURE;
+    // SAFETY: our buffer; the mark is not at its start.
+    let ret = unsafe { IsTextUnicode(WIDE.as_ptr().cast(), (WIDE.len() * 2) as i32, &mut flags) };
+    c.ok(ret == 0 && flags == 0, u64::from(flags))?;
+    flags = IS_TEXT_UNICODE_ODD_LENGTH;
+    // SAFETY: our buffer of three bytes, and our flags.
+    let ret = unsafe { IsTextUnicode(ODD.as_ptr(), ODD.len() as i32, &mut flags) };
+    c.ok(ret == 0 && flags & IS_TEXT_UNICODE_ODD_LENGTH != 0, u64::from(flags))?;
+    // No flags at all: every test, and the answer alone.
+    // SAFETY: our buffer; no flags given.
+    let ret = unsafe {
+        IsTextUnicode(WIDE.as_ptr().cast(), (WIDE.len() * 2) as i32, core::ptr::null_mut())
+    };
+    c.ok(ret != 0, 0)?;
+
+    // A file that is not encrypted, which is every file gala has: the
+    // call is a no-op and answers TRUE, and a name that is not a file
+    // answers FALSE.
+    let mut path = [0u16; 260];
+    // SAFETY: our buffer; the running program's own path.
+    let n = unsafe { GetModuleFileNameW(0, path.as_mut_ptr(), path.len() as u32) };
+    c.ok(n > 0 && n < path.len() as u32, u64::from(n))?;
+    // SAFETY: the path we just read, NUL-terminated.
+    c.ok(unsafe { DecryptFileW(path.as_ptr(), 0) } != 0, 0)?;
+    let mut missing = [0u16; 64];
+    for (i, b) in b"C:/Windows/gala-no-such-file-of-ours.txt".iter().enumerate() {
+        missing[i] = u16::from(*b);
+    }
+    // SAFETY: our name.
+    c.ok(unsafe { DecryptFileW(missing.as_ptr(), 0) } == 0, 0)?;
+
+    // A trace handle nobody opened.
+    // SAFETY: not a trace handle.
+    c.ok(unsafe { CloseTrace(0) } == ERROR_INVALID_HANDLE, 0)?;
+
+    // The event log's read side. Closing what is not a log is FALSE on
+    // both; the open and the read are recorded instead, since Windows
+    // opens its Application log for any source name and gala keeps no
+    // log at all.
+    let mut name = [0u16; 32];
+    for (i, b) in b"Application".iter().enumerate() {
+        name[i] = u16::from(*b);
+    }
+    // SAFETY: our source name; no server.
+    let log = unsafe { OpenEventLogW(core::ptr::null(), name.as_ptr()) };
+    let mut read = 0u32;
+    let mut needed = 0u32;
+    let mut buf = [0u8; 64];
+    // SAFETY: the handle the open gave, if any, and our buffer.
+    let _ = unsafe {
+        ReadEventLogW(
+            log,
+            EVENTLOG_SEQUENTIAL_READ | EVENTLOG_FORWARDS_READ,
+            0,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut read,
+            &mut needed,
+        )
+    };
+    if !log.is_null() {
+        // SAFETY: the handle the open gave.
+        let _ = unsafe { CloseEventLog(log) };
+    }
+    // SAFETY: not a log.
+    c.ok(unsafe { CloseEventLog(core::ptr::null_mut()) } == 0, 0)
+}
+
 fn run() -> Result<(), u32> {
     let mut c = Checks(0);
     well_known(&mut c)?;
@@ -1794,6 +1914,7 @@ fn run() -> Result<(), u32> {
     sids(&mut c)?;
     acls(&mut c)?;
     token(&mut c)?;
+    licensing_names(&mut c)?;
     more(&mut c)?;
     clr(&mut c)
 }

@@ -9492,6 +9492,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "advapi32_test: ok",
             r#""service":"advapi32.dll!EventRegister(524d2c6e-3b9a-414f-8a55-1c6d0e7f3a21)""#,
             r#""service":"advapi32.dll!EventSetInformation(advapi32_test)""#,
+            r#""service":"advapi32.dll!IsTextUnicode(the statistical tests)","what":"unsupported""#,
+            r#""service":"advapi32.dll!OpenEventLogW","what":"unsupported""#,
+            r#""service":"advapi32.dll!ReadEventLogW","what":"unsupported""#,
+            r#""service":"advapi32.dll!CloseTrace","what":"unsupported""#,
             "exited with status 0x00000000",
         ],
     },
@@ -23364,7 +23368,12 @@ const GUI_TEST_SCREEN: ScreenCheck = ScreenCheck {
 /// titles a document made from a template "Document1 - Word" (measured
 /// on the pinned Windows 11 24H2 with the same Office install), and may
 /// add a suffix to it (an unactivated install says so there), so the
-/// marker ends with the name. The checks are of the window Word draws,
+/// marker ends with the name. It is the naming that is waited for and
+/// not the showing: Word puts its frame up with no title at all, names
+/// it "Opening - Microsoft Word" while the document loads, and names it
+/// again, twice, as licensing settles -- so the row that says the
+/// document window is there is the one a title gives a window already
+/// shown. The checks are of the window Word draws,
 /// not of where it draws it, which is Word's to choose: its page is flat
 /// white, of which the bare desktop has 77 pixels of its 1 024 000
 /// (0.008%: the wallpaper's brightest, measured on the screendumps of a
@@ -23373,7 +23382,7 @@ const GUI_TEST_SCREEN: ScreenCheck = ScreenCheck {
 /// closes Word (its document is untouched, so nothing is asked) and
 /// consolerun ends with it.
 const OFFICE_WORD_SCREEN: ScreenCheck = ScreenCheck {
-    marker: "desktop: shown window 'Document1 - Word",
+    marker: "desktop: window titled 'Document1 - Word",
     steps: &[
         ScreenStep {
             after: "",

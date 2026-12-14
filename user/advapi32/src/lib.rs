@@ -67,6 +67,7 @@ unsafe extern "C" {
 unsafe extern "system" {
     fn SetLastError(code: u32);
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    fn GetFileAttributesW(name: *const u16) -> u32;
 }
 
 mod cred;
@@ -270,6 +271,211 @@ not_yet! {
     CryptExportKey(key: usize, export: usize, kind: u32, flags: u32, data: *mut u8, length: *mut u32);
     CryptGetProvParam(provider: usize, param: u32, data: *mut u8, length: *mut u32, flags: u32);
     CryptGetUserKey(provider: usize, key_spec: u32, key: *mut usize);
+    CryptGenKey(provider: usize, algorithm: u32, flags: u32, key: *mut usize);
+    CryptDeriveKey(
+        provider: usize,
+        algorithm: u32,
+        hash: usize,
+        flags: u32,
+        key: *mut usize
+    );
+    CryptGetKeyParam(key: usize, param: u32, data: *mut u8, length: *mut u32, flags: u32);
+    CryptSetKeyParam(key: usize, param: u32, data: *const u8, flags: u32);
+    CryptVerifySignatureW(
+        hash: usize,
+        signature: *const u8,
+        length: u32,
+        key: usize,
+        description: *const u16,
+        flags: u32
+    );
+}
+
+// ---- The event log read, traces, EFS and IsTextUnicode -------------
+
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+/// OpenEventLogW(lpUNCServerName, lpSourceName): gala keeps no event
+/// log in either direction -- RegisterEventSourceW says so for the
+/// writing side -- so there is none to open and no handle to give.
+/// Windows opens one (its Application log stands in for a source
+/// nothing registered, measured), which is a log gala does not have;
+/// a program that checks is told so rather than handed a handle that
+/// reads nothing.
+#[unsafe(no_mangle)]
+pub extern "system" fn OpenEventLogW(_server: *const u16, _source: *const u16) -> usize {
+    missing(b"advapi32.dll!OpenEventLogW");
+    fail(ERROR_NOT_SUPPORTED, 0)
+}
+
+/// OpenEventLogA: OpenEventLogW's answer; neither name opens anything.
+#[unsafe(no_mangle)]
+pub extern "system" fn OpenEventLogA(_server: *const u8, _source: *const u8) -> usize {
+    missing(b"advapi32.dll!OpenEventLogA");
+    fail(ERROR_NOT_SUPPORTED, 0)
+}
+
+/// ReadEventLogW(hEventLog, dwReadFlags, dwRecordOffset, lpBuffer,
+/// nNumberOfBytesToRead, *pnBytesRead, *pnMinNumberOfBytesNeeded): no
+/// handle of gala's opens a log, so every handle given here is one gala
+/// never handed out.
+#[unsafe(no_mangle)]
+pub extern "system" fn ReadEventLogW(
+    _log: usize,
+    _flags: u32,
+    _offset: u32,
+    _buffer: *mut u8,
+    _size: u32,
+    _read: *mut u32,
+    _needed: *mut u32,
+) -> i32 {
+    missing(b"advapi32.dll!ReadEventLogW");
+    fail(ERROR_INVALID_HANDLE, 0)
+}
+
+/// ReadEventLogA: ReadEventLogW's answer.
+#[unsafe(no_mangle)]
+pub extern "system" fn ReadEventLogA(
+    _log: usize,
+    _flags: u32,
+    _offset: u32,
+    _buffer: *mut u8,
+    _size: u32,
+    _read: *mut u32,
+    _needed: *mut u32,
+) -> i32 {
+    missing(b"advapi32.dll!ReadEventLogA");
+    fail(ERROR_INVALID_HANDLE, 0)
+}
+
+/// CloseEventLog(hEventLog): nothing opened one. Windows answers FALSE
+/// for a handle that is not a log and leaves the last error alone
+/// (measured with NULL), which is what this does for every handle,
+/// since gala hands none out.
+#[unsafe(no_mangle)]
+pub extern "system" fn CloseEventLog(_log: usize) -> i32 {
+    missing(b"advapi32.dll!CloseEventLog");
+    0
+}
+
+/// CloseTrace(TraceHandle): gala consumes no trace session, so no
+/// handle here is one of its own -- ERROR_INVALID_HANDLE, which is what
+/// Windows answers for a handle nothing opened (measured).
+#[unsafe(no_mangle)]
+pub extern "system" fn CloseTrace(_trace: u64) -> u32 {
+    missing(b"advapi32.dll!CloseTrace");
+    ERROR_INVALID_HANDLE
+}
+
+/// DecryptFileW(lpFileName, dwReserved): gala has no encrypting file
+/// system, so no file of its own is encrypted and there is nothing to
+/// decrypt. Windows answers TRUE for a file that is not encrypted
+/// (measured) -- the call is a no-op there too -- and FALSE for one
+/// that is not there, so that is what gala answers: the file is looked
+/// up, and the answer is the truth about it rather than a stand-in.
+#[unsafe(no_mangle)]
+pub extern "system" fn DecryptFileW(name: *const u16, _reserved: u32) -> i32 {
+    reached(b"advapi32.dll!DecryptFileW(nothing is encrypted)", 0);
+    // SAFETY: the caller's file name.
+    if unsafe { GetFileAttributesW(name) } == u32::MAX {
+        return fail(ERROR_FILE_NOT_FOUND, 0);
+    }
+    1
+}
+
+const IS_TEXT_UNICODE_ASCII16: u32 = 0x0001;
+const IS_TEXT_UNICODE_STATISTICS: u32 = 0x0002;
+const IS_TEXT_UNICODE_CONTROLS: u32 = 0x0004;
+const IS_TEXT_UNICODE_SIGNATURE: u32 = 0x0008;
+const IS_TEXT_UNICODE_REVERSE_ASCII16: u32 = 0x0010;
+const IS_TEXT_UNICODE_REVERSE_STATISTICS: u32 = 0x0020;
+const IS_TEXT_UNICODE_REVERSE_CONTROLS: u32 = 0x0040;
+const IS_TEXT_UNICODE_REVERSE_SIGNATURE: u32 = 0x0080;
+const IS_TEXT_UNICODE_ILLEGAL_CHARS: u32 = 0x0100;
+const IS_TEXT_UNICODE_ODD_LENGTH: u32 = 0x0200;
+const IS_TEXT_UNICODE_NULL_BYTES: u32 = 0x1000;
+/// The tests whose answer is written down: a byte order mark either way
+/// round, an odd number of bytes, characters that are not text, and NUL
+/// bytes. The statistical ones (ASCII16, STATISTICS, CONTROLS and their
+/// reverses) are described as "statistical analysis" and nothing more,
+/// so gala does not run them: it records that they were asked for and
+/// leaves their bits clear (ROADMAP).
+const TESTS_WRITTEN_DOWN: u32 = IS_TEXT_UNICODE_SIGNATURE
+    | IS_TEXT_UNICODE_REVERSE_SIGNATURE
+    | IS_TEXT_UNICODE_ILLEGAL_CHARS
+    | IS_TEXT_UNICODE_ODD_LENGTH
+    | IS_TEXT_UNICODE_NULL_BYTES;
+const TESTS_GUESSED_AT: u32 = IS_TEXT_UNICODE_ASCII16
+    | IS_TEXT_UNICODE_STATISTICS
+    | IS_TEXT_UNICODE_CONTROLS
+    | IS_TEXT_UNICODE_REVERSE_ASCII16
+    | IS_TEXT_UNICODE_REVERSE_STATISTICS
+    | IS_TEXT_UNICODE_REVERSE_CONTROLS;
+/// The tests that say the text is *not* Unicode when they find what
+/// they look for: an odd length and characters that are not text.
+const TESTS_AGAINST: u32 = IS_TEXT_UNICODE_ILLEGAL_CHARS | IS_TEXT_UNICODE_ODD_LENGTH;
+
+/// IsTextUnicode(lpv, iSize, lpiResult): does this run of bytes look
+/// like UTF-16? The tests asked for are run (every one, where no flags
+/// are given), those that find what they look for are left in
+/// `lpiResult`, and the answer is TRUE when one of them says Unicode
+/// and none of them says otherwise -- all as documented, and as
+/// Windows answers for text wide and narrow, for a byte order mark,
+/// for an odd number of bytes and for nothing at all (measured).
+///
+/// A NULL buffer is read, as Windows reads it (it faults there, and so
+/// does this), since the documentation gives no answer for one and
+/// gala does not invent a kinder one.
+#[unsafe(no_mangle)]
+pub extern "system" fn IsTextUnicode(buffer: *const u8, size: i32, result: *mut u32) -> i32 {
+    // SAFETY: the caller's flags, if it gave any.
+    let asked = if result.is_null() { u32::MAX } else { unsafe { *result } };
+    if asked & TESTS_GUESSED_AT != 0 {
+        missing_detail(
+            b"advapi32.dll!IsTextUnicode(the statistical tests)",
+            u64::from(asked & TESTS_GUESSED_AT),
+        );
+    }
+    let asked = asked & TESTS_WRITTEN_DOWN;
+    let size = if size < 0 { 0 } else { size as usize };
+    let mut found = 0;
+    if size % 2 != 0 {
+        found |= IS_TEXT_UNICODE_ODD_LENGTH;
+    }
+    let units = size / 2;
+    let mut nul_byte = false;
+    let mut illegal = false;
+    for i in 0..units {
+        // SAFETY: the caller said there are `size` bytes.
+        let unit = unsafe { buffer.add(i * 2).cast::<u16>().read_unaligned() };
+        if i == 0 && unit == 0xfeff {
+            found |= IS_TEXT_UNICODE_SIGNATURE;
+            continue;
+        }
+        if i == 0 && unit == 0xfffe {
+            found |= IS_TEXT_UNICODE_REVERSE_SIGNATURE;
+            continue;
+        }
+        if unit == 0xffff || unit == 0xfffe || (0xdc00..0xe000).contains(&unit) {
+            illegal = true;
+        }
+        if unit < 0x100 && unit != 0 {
+            nul_byte = true;
+        }
+    }
+    if nul_byte {
+        found |= IS_TEXT_UNICODE_NULL_BYTES;
+    }
+    if illegal {
+        found |= IS_TEXT_UNICODE_ILLEGAL_CHARS;
+    }
+    let found = found & asked;
+    if !result.is_null() {
+        // SAFETY: the caller's output.
+        unsafe { *result = found };
+    }
+    i32::from(units != 0 && found & TESTS_AGAINST == 0 && found != 0)
 }
 
 // ---- Security and users (busybox-w32 imports these) ----
