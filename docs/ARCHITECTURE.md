@@ -8852,24 +8852,67 @@ and every byte it writes is measured against Windows' writer.
   parses nothing (recorded), and MaxEntityExpansion is enforced by
   neither reader -- Windows expands past it and reports nothing, and
   gala keeps the value and does the same.
-- **The input**: `SetInput` asks the object for IStream and then
-  ISequentialStream (anything else is E_NOINTERFACE, recorded) and
-  reads it whole in 64 KiB calls until one gives nothing, which is what
-  Windows' reader does too -- measured: QueryInterface and Read, no
-  Seek, no AddRef or Release, so a program may hand it a stream that can
-  do no more. XmlLite reads the document as its caller pulls nodes;
-  gala's scanner works on the whole text, so SetInput decodes it there
-  and then -- but bytes that are not the encoding they are taken for
-  are answered by the **first Read**, which is where Windows answers
-  for them (WC_E_XMLCHARACTER: a character XML does not allow, not an
-  encoding it cannot read), and not by SetInput, which is S_OK and
-  leaves the reader Initial. `SetInput(NULL)` takes the input away and
+- **The input**: `SetInput` asks the object for IXmlReaderInput's own
+  IID first, then IStream, then ISequentialStream (anything else is
+  E_NOINTERFACE, recorded), and **reads nothing**: it keeps the
+  stream's reference and answers S_OK with the seek pointer where it
+  found it. The document is taken by the first read that needs it, in
+  4000-byte calls until one gives nothing. All of that is Windows'
+  reader, measured with a stream of gala's own that logs what is asked
+  of it: the QueryInterface pair at SetInput with no Read and no Seek,
+  the first Read asking for 4000 bytes, and a document of 11,997 bytes
+  taken in 4000, 4000, 3997 and 0 as the walk reaches it. A program may
+  hand the reader a stream it has not filled yet, and one that can
+  neither seek nor be referenced. The reference is let go when the
+  input is replaced -- not when the bytes have been taken, and not when
+  the reader itself is released (measured). gala's scanner works on the
+  whole text, so the first read decodes it all at once, but bytes that
+  are not the encoding they are taken for are answered by that **same
+  first Read**, which is where Windows answers for them
+  (WC_E_XMLCHARACTER: a character XML does not allow, not an encoding
+  it cannot read), and not by SetInput, which is S_OK and leaves the
+  reader Initial. `SetInput(NULL)` takes the input away and
   leaves the reader Initial -- not Closed, measured -- with the
   properties it was given, and SetInput again starts it over. A reader
   has no base URI either way, and `GetBaseUri` says so the way Windows'
   does: S_OK and an empty string, in every state, never a refusal -- a
   refusal that leaves the caller's pointer alone hands a program its own
   stack where a URI was meant to be (measured).
+- **Which strings are the same pointer**: a name the reader hands out
+  is one string, not one per answer. The same namespace on twelve
+  elements, a name asked for twice on one node, two elements of one
+  name: each is a single pointer, kept in the reader's pool of names
+  (one buffer a distinct name, never freed before the reader is). The
+  two names a namespace declaration is made of -- the namespace
+  `http://www.w3.org/2000/xmlns/` and the local name `xmlns` -- are
+  constants in this DLL's image, so they are the same pointer in every
+  document and every reader. **A declaration's value is the namespace it
+  declares**, so the value and the namespace the elements in it are
+  answered for with are that one pointer. What is *not* shared: an
+  attribute's name (two attributes of one name are a pointer each) and
+  an ordinary value (two attributes whose value is the same text are
+  two pointers, and a value that happens to be some element's name is
+  its own). All of it measured against Windows' reader and pinned in
+  `user/xmllite_test` (`interning`), both what is shared and where
+  sharing stops.
+
+  This is not a detail of allocation. A program may key on the identity
+  rather than on the text, and MSO does: Word's package reader interns
+  the value a declaration gives it and then looks the element's
+  namespace up **by pointer**. Two buffers of the same text leave it
+  with a lookup that cannot match, and the -1 it then indexes its own
+  table with was the access violation
+  (`Mso30win32client.dll+0xbec66`, `r12 = 0xffffffff`) that ended every
+  `office_word` run until this was measured (ROADMAP OF).
+- **What a run says a program read**: the bytes of every document a
+  program hands over are recorded as they are taken, and the first
+  element of each names it -- `IXmlReader::Read(the document) <Types> of
+  1312 bytes in http://schemas.openxmlformats.org/package/2006/content-types`
+  -- because a byte count alone cannot be compared against anything. One
+  row a document, deduped by the ledger, so documents of a kind collapse
+  into one: a Word launch leaves five (`<Rules>`, `<Apps>`,
+  `<Metadata>`, `<Types>`, `<Relationships>`), which is how a part that
+  a test does not cover is found at all.
 - **The nodes** (`reader.rs`): each Read hands out one node -- the XML
   declaration (type 17, `version` and `encoding` its attributes), white
   space (13), a comment (8), an element (1), text (3), a CDATA section
@@ -9102,6 +9145,23 @@ parts a program can tell apart:
   with the declaration omitted writes nothing and locks nothing. A
   plain stream output never gets a byte order mark, whatever the
   ByteOrderMark property says; an output with a wide encoding does.
+  SetOutput only owes the mark: whether it is written is the
+  ByteOrderMark property's value where the first bytes are encoded, so
+  the property counts set after the output as well as before it (S_OK
+  until something is written, E_ACCESSDENIED after, and the mark has
+  gone out by then). A writer that read the property at SetOutput put
+  two bytes in front of every part a program wrote which turned the
+  mark off two calls later -- the order Word's package writer uses.
+  **Reading**, a mark says the encoding and where there is none the
+  first two bytes do: a document begins with `<`, so a NUL beside that
+  `<` is UTF-16 and the side it falls on is the order (XML's Appendix F,
+  and Windows' own answers; `encodings`). Bytes that do not pair up are
+  MX_E_ENCODINGSIGNATURE, mark or no mark. A declaration naming an
+  encoding the bytes are not in is refused by Windows and read through
+  here, which is the gap that is left. It matters because Word writes
+  its own package parts in UTF-16 with the mark turned off and reads
+  them straight back: taken for UTF-8 they read as a name no element
+  has.
 - **The properties** are six slots read back exactly as they were set
   (MultiLanguage, Indent, ByteOrderMark, OmitXmlDeclaration,
   ConformanceLevel and an undocumented fifth that reads 0); the sixth

@@ -213,6 +213,8 @@ const BADS: &[Bad] = &[
     b(b"<!DOCTYPE a><a/>", WC_E_DTDPROHIBITED, 1, "a document type declaration"),
     b(b"<a>", MX_E_INPUTEND, 2, "the text ends inside an element"),
     b(b"<a", NC_E_QNAMECHARACTER, 1, "the text ends inside a start tag"),
+    b(b"<", MX_E_INPUTEND, 1, "the text ends after a '<'"),
+    b(b"<!", MX_E_INPUTEND, 1, "the text ends inside unnamed markup"),
     b(b"<a b='1'c='2'/>", WC_E_WHITESPACE, 1, "no white space between two attributes"),
     b(b"<a>&e;</a>", WC_E_UNDECLAREDENTITY, 2, "an entity no DTD declares"),
     b(b"<a b='<'/>", WC_E_LESSTHAN, 1, "'<' in an attribute value"),
@@ -1058,6 +1060,27 @@ fn run() -> Result<u32, u32> {
     c.eq(u64::from(stream.reads), 2)?;
     c.ok(stream.used & used::STREAM_IID != 0, u64::from(stream.used))?;
 
+    // What SetInput does to the stream: nothing at all. XmlLite asks the
+    // input for an IID of its own and then for IStream, keeps that
+    // reference, and reads not a byte until a read needs one -- so a
+    // program that sets an input and reads nothing gets its stream back
+    // where it left it. Word's package layer counts on exactly that: it
+    // hands a part over, asks the reader for the node it stands on,
+    // never reads, and reads the part itself (ROADMAP OF). The stream
+    // stays alive to the end of this function, since the reader holds
+    // it until the next input replaces it.
+    let mut untouched = Stream::new(DOC);
+    c.hr(call!(reader, SET_INPUT, fn(Obj) -> HResult, untouched.obj()), S_OK)?;
+    c.eq(u64::from(untouched.reads), 0)?;
+    c.eq(untouched.pos as u64, 0)?;
+    c.ok(untouched.used & used::STREAM_IID != 0, u64::from(untouched.used))?;
+    // And the first read is what takes it.
+    let mut ty = 0xdead_beefu32;
+    c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
+    c.eq(u64::from(ty), u64::from(NODE_XML_DECLARATION))?;
+    c.ok(untouched.reads >= 1, u64::from(untouched.reads))?;
+    c.ok(untouched.pos > 0, untouched.pos as u64)?;
+
     // Documents that are not well formed: the Read that meets the error
     // answers it, and the reader then stays in the Error read state.
     // Setting the input again is what starts it over, which every entry
@@ -1123,12 +1146,17 @@ fn run() -> Result<u32, u32> {
     props::check(&mut c)?;
     writer::check(&mut c)?;
 
+    // What says a document's encoding when no mark does, which is how
+    // Word's own parts arrive.
+    encodings::check(&mut c)?;
+
     // The part a Word package is opened through.
     content_types::check(&mut c)?;
     relationships::check(&mut c)?;
 
     // And how long what it hands back lives.
     lifetime::check(&mut c)?;
+    interning::check(&mut c)?;
 
     // Where every attribute is and what a node's base URI is
     // (`places`), a value read in chunks (`chunks`), and what a reader
@@ -1235,6 +1263,28 @@ mod lifetime {
         c.text(local, local_len, "xmlns")?;
         c.text(el, el_len, "r")?;
 
+        // And past the input being replaced, which is the boundary a
+        // program crosses when it opens the next part of a package
+        // while it still holds a name out of this one: another document
+        // is set, and until it is read the strings of this one still
+        // read (measured on Windows' reader, whose buffer the next read
+        // writes over in place).
+        let mut next = Stream::new(b"<other k=\"v\"><e/></other>");
+        c.hr(call!(reader, SET_INPUT, fn(Obj) -> HResult, next.obj()), S_OK)?;
+        c.text(value, value_len, "urn:d")?;
+        c.text(local, local_len, "xmlns")?;
+        c.text(el, el_len, "r")?;
+        // The reader itself is a reader with an input and nothing read:
+        // its own answers are the empty ones, not the document before.
+        let (hr, p, p_len) = string(reader, GET_LOCAL_NAME);
+        c.hr(hr, S_OK)?;
+        c.text(p, p_len, "")?;
+        c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
+        c.eq(u64::from(ty), u64::from(NODE_ELEMENT))?;
+        let (hr, el2, el2_len) = string(reader, GET_LOCAL_NAME);
+        c.hr(hr, S_OK)?;
+        c.text(el2, el2_len, "other")?;
+
         c.eq(u64::from(call!(reader, RELEASE, fn() -> u32,)), 0)
     }
 
@@ -1243,6 +1293,129 @@ mod lifetime {
         let mut n = 0u32;
         call!(reader, GET_ATTRIBUTE_COUNT, fn(*mut u32) -> HResult, &mut n);
         n
+    }
+}
+
+/// Which strings the reader hands out are the same pointer twice.
+///
+/// XmlLite answers with one pointer per distinct name: the namespace of
+/// two elements in one namespace is one pointer, two elements of the
+/// same name share their local name's, and asking twice on one node
+/// gives the same pointer back. The namespace of a namespace
+/// declaration and its local name are not even in the document's
+/// memory -- they are constants in the reader's own image, the same
+/// pointer in every document and every reader.
+///
+/// A program may key on that identity rather than on the text, and MSO
+/// does: Word's package reader interns what it is given and looks the
+/// pointer up again on the next part, so a reader that answers with a
+/// fresh allocation each time leaves it with a lookup that cannot match
+/// -- the -1 it then indexes its table with is the access violation
+/// that ended every `office_word` run before this (ROADMAP OF). All of
+/// it measured on Windows.
+mod interning {
+    use super::*;
+
+    const ONE: &[u8] = b"<Types xmlns=\"urn:ct\">\
+         <Default Extension=\"rels\" ContentType=\"a\"/>\
+         <Default Extension=\"xml\" ContentType=\"b\"/>\
+         <Same k=\"same\" j=\"same\"/>\
+         </Types>";
+    const TWO: &[u8] =
+        b"<Relationships xmlns=\"urn:rel\"><Relationship Id=\"rId1\"/></Relationships>";
+
+    /// The pointer a getter answers with, and nothing about the text:
+    /// identity is what this is about.
+    fn at(reader: Obj, method: usize) -> *const u16 {
+        let (hr, p, _) = string(reader, method);
+        if hr != S_OK {
+            return core::ptr::null();
+        }
+        p
+    }
+
+    /// To the next element, which is what the walk here is made of.
+    fn to_element(c: &mut Checks, reader: Obj) -> Result<(), u32> {
+        let mut ty = 0xdead_beefu32;
+        loop {
+            c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
+            if ty == NODE_ELEMENT {
+                return Ok(());
+            }
+        }
+    }
+
+    pub fn check(c: &mut Checks) -> Result<(), u32> {
+        let mut first = Stream::new(ONE);
+        let mut reader: Obj = null_mut();
+        // SAFETY: a plain call; the IID and the out pointer are ours.
+        c.hr(unsafe { CreateXmlReader(&IID_IXML_READER, &mut reader, null_mut()) }, S_OK)?;
+        c.hr(call!(reader, SET_INPUT, fn(Obj) -> HResult, first.obj()), S_OK)?;
+
+        // The root, whose namespace every element of the document is in.
+        to_element(c, reader)?;
+        let root_ns = at(reader, GET_NAMESPACE_URI);
+        c.ok(!root_ns.is_null(), 0)?;
+        // Asked twice on one node: the same pointer.
+        c.eq(at(reader, GET_NAMESPACE_URI) as u64, root_ns as u64)?;
+        let root_local = at(reader, GET_LOCAL_NAME);
+
+        // The namespace declaration's own namespace and local name,
+        // which the reader answers from its image.
+        c.hr(call!(reader, MOVE_TO_NEXT_ATTRIBUTE, fn() -> HResult,), S_OK)?;
+        let xmlns_ns = at(reader, GET_NAMESPACE_URI);
+        let xmlns_local = at(reader, GET_LOCAL_NAME);
+        c.ok(!xmlns_ns.is_null(), 0)?;
+        // The declaration's value is the namespace it declares, and the
+        // root is answered for with that very pointer: one string, not
+        // two of the same text. Word's package reader interns the value
+        // and looks the element's namespace up under it, so two pointers
+        // leave it with nothing to find (ROADMAP OF).
+        c.eq(at(reader, GET_VALUE) as u64, root_ns as u64)?;
+        c.hr(call!(reader, MOVE_TO_ELEMENT, fn() -> HResult,), S_OK)?;
+
+        // The first child: in the root's namespace, and the same
+        // pointer for it.
+        to_element(c, reader)?;
+        let child_ns = at(reader, GET_NAMESPACE_URI);
+        let child_local = at(reader, GET_LOCAL_NAME);
+        c.eq(child_ns as u64, root_ns as u64)?;
+        c.ok(child_local != root_local, child_local as u64)?;
+        c.hr(call!(reader, MOVE_TO_NEXT_ATTRIBUTE, fn() -> HResult,), S_OK)?;
+        let attr_local = at(reader, GET_LOCAL_NAME);
+        c.hr(call!(reader, MOVE_TO_ELEMENT, fn() -> HResult,), S_OK)?;
+
+        // The second child, of the same name: its local name and its
+        // namespace are the first's pointers, and its attribute's name
+        // is a pointer of its own (measured: element names are one
+        // pointer each, attribute names are not).
+        to_element(c, reader)?;
+        c.eq(at(reader, GET_NAMESPACE_URI) as u64, root_ns as u64)?;
+        c.eq(at(reader, GET_LOCAL_NAME) as u64, child_local as u64)?;
+        c.hr(call!(reader, MOVE_TO_NEXT_ATTRIBUTE, fn() -> HResult,), S_OK)?;
+        c.ok(at(reader, GET_LOCAL_NAME) != attr_local, attr_local as u64)?;
+
+        // An ordinary value is the node's own, though: two attributes
+        // whose value is the same text are two pointers (measured), so
+        // what is shared is the namespaces and the element names and not
+        // every string of one text.
+        to_element(c, reader)?;
+        c.hr(call!(reader, MOVE_TO_NEXT_ATTRIBUTE, fn() -> HResult,), S_OK)?;
+        let one_value = at(reader, GET_VALUE);
+        c.hr(call!(reader, MOVE_TO_NEXT_ATTRIBUTE, fn() -> HResult,), S_OK)?;
+        c.ok(at(reader, GET_VALUE) != one_value, one_value as u64)?;
+
+        // And another document on the same reader: the namespace
+        // declaration's two strings are the same pointers again, which
+        // is the identity a package reader keeps across its parts.
+        let mut second = Stream::new(TWO);
+        c.hr(call!(reader, SET_INPUT, fn(Obj) -> HResult, second.obj()), S_OK)?;
+        to_element(c, reader)?;
+        c.hr(call!(reader, MOVE_TO_NEXT_ATTRIBUTE, fn() -> HResult,), S_OK)?;
+        c.eq(at(reader, GET_NAMESPACE_URI) as u64, xmlns_ns as u64)?;
+        c.eq(at(reader, GET_LOCAL_NAME) as u64, xmlns_local as u64)?;
+
+        c.eq(u64::from(call!(reader, RELEASE, fn() -> u32,)), 0)
     }
 }
 
@@ -1256,6 +1429,114 @@ mod lifetime {
 /// checked against what Windows' own reader answers for these bytes,
 /// because a package part read differently is a template that will not
 /// open and the failure carries no other sign.
+/// What the reader takes a document's encoding to be when no byte order
+/// mark says so.
+///
+/// Word writes its own package parts in UTF-16 with ByteOrderMark
+/// turned off (`writer::output_marks`), hands each to a reader and
+/// reads it straight back, so this is the shape its own documents
+/// arrive in: UTF-16, no mark, and often no declaration either. Taken
+/// for UTF-8 such a part reads as a name no element has, every other
+/// character a NUL (ROADMAP OF).
+///
+/// Two answers here were measured and are not gala's: a UTF-8 document
+/// whose declaration says `utf-16` is 0xc00cee03 at the first Read, and
+/// a UTF-16 one whose declaration says `utf-8` is 0xc00cee40. gala's
+/// decoder reads the bytes and never the declaration's name, so it
+/// takes both documents and reads them through. The rows below are what
+/// it does answer for, each measured on Windows.
+mod encodings {
+    use super::*;
+
+    const MX_E_ENCODINGSIGNATURE: HResult = 0xc00c_ee04u32 as HResult;
+
+    /// A document, the first Read's answer and the node it hands out.
+    /// Every one of them is `<root/>`, so what the element is called
+    /// says the text was decoded and not merely taken.
+    struct Doc {
+        what: &'static str,
+        bytes: &'static [u8],
+        hr: HResult,
+        ty: u32,
+    }
+
+    const fn d(what: &'static str, bytes: &'static [u8], hr: HResult, ty: u32) -> Doc {
+        Doc { what, bytes, hr, ty }
+    }
+
+    const DOCS: &[Doc] = &[
+        d("utf-8", b"<root/>", S_OK, NODE_ELEMENT),
+        d("utf-16le, no mark", b"<\0r\0o\0o\0t\0/\0>\0", S_OK, NODE_ELEMENT),
+        d("utf-16be, no mark", b"\0<\0r\0o\0o\0t\0/\0>", S_OK, NODE_ELEMENT),
+        d("utf-16le, mark", b"\xff\xfe<\0r\0o\0o\0t\0/\0>\0", S_OK, NODE_ELEMENT),
+        d("utf-16be, mark", b"\xfe\xff\0<\0r\0o\0o\0t\0/\0>", S_OK, NODE_ELEMENT),
+        d(
+            "utf-16le declaration, no mark",
+            b"<\0?\0x\0m\0l\0 \0v\0e\0r\0s\0i\0o\0n\0=\0\"\x001\0.\x000\0\"\0?\0>\0\
+              <\0r\0o\0o\0t\0/\0>\0",
+            S_OK,
+            NODE_XML_DECLARATION,
+        ),
+        d(
+            "utf-16be declaration, no mark",
+            b"\0<\0?\0x\0m\0l\0 \0v\0e\0r\0s\0i\0o\0n\0=\0\"\x001\0.\x000\0\"\0?\0>\
+              \0<\0r\0o\0o\0t\0/\0>",
+            S_OK,
+            NODE_XML_DECLARATION,
+        ),
+        // Bytes that do not pair up, mark or no mark.
+        d("utf-16le, odd byte count", b"<\0r\0o\0o\0t\0/\0>", MX_E_ENCODINGSIGNATURE, NODE_NONE),
+        d(
+            "utf-16le, mark, odd byte count",
+            b"\xff\xfe<\0r\0o\0o\0t\0/\0>",
+            MX_E_ENCODINGSIGNATURE,
+            NODE_NONE,
+        ),
+        // Enough bytes to say UTF-16 and nothing else: the text ends
+        // inside the markup, which is where the document ends.
+        d("a lone '<' in utf-16", b"<\0", MX_E_INPUTEND, NODE_NONE),
+    ];
+
+    pub fn check(c: &mut Checks) -> Result<(), u32> {
+        for doc in DOCS {
+            let mut reader: Obj = null_mut();
+            // SAFETY: out pointers we own, and no malloc of our own.
+            c.hr(unsafe { CreateXmlReader(&IID_IXML_READER, &mut reader, null_mut()) }, S_OK)?;
+            let mut stream = Stream::new(doc.bytes);
+            c.hr(call!(reader, SET_INPUT, fn(Obj) -> HResult, stream.obj()), S_OK)?;
+            let mut ty = 0xdead_beefu32;
+            let hr = call!(reader, READ, fn(*mut u32) -> HResult, &mut ty);
+            Line::new()
+                .s(NAME.as_bytes())
+                .s(b": encoding ")
+                .s(doc.what.as_bytes())
+                .s(b" ")
+                .dec(doc.bytes.len() as u64)
+                .s(b" bytes hr=")
+                .hex(hr as u32 as u64)
+                .s(b" type=")
+                .dec(u64::from(ty))
+                .s(b"\r\n")
+                .print();
+            c.hr(hr, doc.hr)?;
+            c.eq(u64::from(ty), u64::from(doc.ty))?;
+            if doc.hr == S_OK {
+                // Past the declaration, where there is one, to the
+                // element the document is named for.
+                if ty == NODE_XML_DECLARATION {
+                    c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
+                    c.eq(u64::from(ty), u64::from(NODE_ELEMENT))?;
+                }
+                let (hr, p, len) = string(reader, GET_LOCAL_NAME);
+                c.hr(hr, S_OK)?;
+                c.text(p, len, "root")?;
+            }
+            c.eq(u64::from(call!(reader, RELEASE, fn() -> u32,)), 0)?;
+        }
+        Ok(())
+    }
+}
+
 mod relationships {
     use super::*;
 
