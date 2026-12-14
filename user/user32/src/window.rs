@@ -866,9 +866,9 @@ fn wake_others(except: u32) {
 fn wait_wake(handles: &[Handle], ms: u32) -> u32 {
     // Nothing in the queue and about to block: the process is input
     // idle, which another process may be waiting for
-    // (WaitForInputIdle). Reported once, and only here, where a thread
-    // is known to be waiting on its queue.
-    crate::foreign::report_idle();
+    // (WaitForInputIdle). Reported once a process's life, here and in
+    // PeekMessage, the two places a thread finds its queue empty.
+    crate::foreign::report_idle(b"user32.dll!GetMessage(the process is input idle)");
     let n = handles.len();
     let mut all = [0 as Handle; 66];
     all[..n].copy_from_slice(handles);
@@ -3915,13 +3915,26 @@ pub extern "system" fn PeekMessageW(
     max: u32,
     remove: u32,
 ) -> i32 {
-    match next(hwnd, min, max, remove & 1 != 0) {
+    let remove = remove & 1 != 0;
+    match next(hwnd, min, max, remove) {
         Some(m) => {
             // SAFETY: the caller's MSG.
             unsafe { *msg = m };
             1
         }
-        None => 0,
+        None => {
+            // A pump that only peeks never blocks, and Windows counts
+            // its empty answer as input idle all the same -- whatever
+            // the filter, and only when the peek was one that takes
+            // (`waitidle_test`: PM_NOREMOVE alone never makes a process
+            // idle, however long it peeks). Office's pumps are of this
+            // kind, and without this nothing that waits for Word ever
+            // stops waiting (ROADMAP OF).
+            if remove {
+                crate::foreign::report_idle(b"user32.dll!PeekMessage(the process is input idle)");
+            }
+            0
+        }
     }
 }
 

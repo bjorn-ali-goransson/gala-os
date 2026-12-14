@@ -9344,6 +9344,11 @@ of their own, clients of it) is the yardstick.
   network protocol sequences are RPC_S_PROTSEQ_NOT_SUPPORTED, recorded;
   there is no endpoint mapper (a binding without an endpoint is
   EPT_S_NOT_REGISTERED, recorded).
+- Each endpoint a server opens leaves a row naming it with its
+  protocol sequence (`rpcrt4.dll!RpcServerUseProtseqEp(ncalrpc <name>)`,
+  `rpc_test`). A client that finds nothing leaves `no server at
+  pipe(<name>)`, and the pair says whether it is the server or the name
+  that is missing.
 - **Server** (`server.rs`): RpcServerUseProtseqEp makes the endpoint's
   first pipe instance (FILE_FLAG_FIRST_PIPE_INSTANCE: an endpoint
   another process holds is RPC_S_DUPLICATE_ENDPOINT, and so is one this
@@ -15211,9 +15216,16 @@ ERROR_NOT_GUI_PROCESS.
   reporter, so a report between the call and the wait is not missed, and
   the entry goes with the process -- a later process of the same id
   starts out not idle, and the waiters of one that ends are woken.
-- user32 reports it once per process, from `window::wait_wake` (every
-  message wait: GetMessage, and MsgWaitForMultipleObjects(Ex) waiting on
-  the queue beside its handles), so being waited for costs one system
+- user32 reports it once per process, from the two places a thread can
+  find its queue empty: `window::wait_wake` (every blocking message
+  wait: GetMessage, and MsgWaitForMultipleObjects(Ex) waiting on the
+  queue beside its handles) and a PeekMessage that takes and finds
+  nothing, which is how a pump that never blocks reports it. Windows
+  counts such a peek whatever its filter, and counts PM_NOREMOVE alone
+  not at all, however long a thread peeks that way (`waitidle_test`);
+  the row says which call latched it
+  (`user32.dll!GetMessage(the process is input idle)`,
+  `user32.dll!PeekMessage(...)`). Being waited for costs one system
   call in a process's life. `WaitForInputIdle` maps the statuses to 0,
   WAIT_TIMEOUT and WAIT_FAILED with ERROR_NOT_GUI_PROCESS (1471),
   ERROR_INVALID_PARAMETER (87, a thread handle) or ERROR_INVALID_HANDLE
@@ -15221,6 +15233,12 @@ ERROR_NOT_GUI_PROCESS.
   which Windows does not tell apart here). 0, WAIT_TIMEOUT and a process
   that has ended leave the last error exactly as it was, so a caller
   cannot tell those two failures apart by GetLastError at all.
+  Every answer leaves a ledger row that names the program waited for,
+  from the handle (`user32.dll!WaitForInputIdle(timed out: <image>)`,
+  `waitidle_test`) -- a program that waits for another in a loop leaves
+  dozens of the same row, and without the name they say nothing about
+  who was waited for. A handle that names no image (a bad one, a thread
+  handle) leaves the row without the suffix.
 - kernel32's WinExec waits through user32's export when user32 is
   loaded and has it (`process.rs`), which it now does.
   `uiautomationcore`'s Window pattern does not consult the latch: its
