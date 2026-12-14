@@ -11206,9 +11206,14 @@ bit 2 the link is down: iphlpapi's OperStatus IfOperStatusDown and
 MediaConnectState disconnected),
 the DHCP server, the DNS servers' count and up to three of them (the
 static card's is 10.0.2.3), and the lease obtained and expiring (NT
-system time). The DLL and the kernel ship together: a caller with room
-for fewer bytes gets STATUS_INFO_LENGTH_MISMATCH. ws2_32's resolver
-asks the first DNS server of the card's record.
+system time). The DLLs and the kernel ship together: a caller with room
+for fewer bytes gets STATUS_INFO_LENGTH_MISMATCH, so a change of the
+record is one for each reader -- iphlpapi (`tables.rs`), ws2_32's
+resolver (the first DNS server of the card's record) and netprofm
+(`net.rs`), each of which has its own copy of the size;
+`netprofm_dhcp` is the run that shows a reader left behind (netprofm
+then says "the kernel has no interface table" and answers
+disconnected).
 
 | Index | Interface | Address | NetLuidIndex |
 |---|---|---|---|
@@ -11273,14 +11278,15 @@ IUnknown. Each CreateInstance is an object of its own, as Windows' class
 object makes one.
 
 Its three questions answer out of the interface records above: a card
-other than loopback with an address is a connection
+other than loopback with an address and its link up is a connection
 (NLM_CONNECTIVITY_IPV4_SUBNET), the same card with a default gateway
 reaches past its link and is the internet (with IPV4_LOCALNETWORK and
 IPV4_INTERNET), and no such card is NLM_CONNECTIVITY_DISCONNECTED. So
 IsConnected, IsConnectedToInternet and GetConnectivity cannot disagree,
 which is what `netprofm_test` pins -- a test cannot fix whether the
 machine it runs on has a network, but it can hold the three answers to
-each other, and they hold on Windows and on gala alike. The state is
+each other, and they hold on Windows and on gala alike; `netprofm_dhcp`
+runs it on a DHCP network and expects the internet. The state is
 asked of the kernel at every call, because a card can come up while a
 program holds the object, and a run says which state it answered
 (`netprofm.dll!the network is ...`), so a log reads without the program

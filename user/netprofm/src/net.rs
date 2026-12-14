@@ -3,8 +3,8 @@
 //! `kernel/src/nt/sysinfo.rs`, which `user/iphlpapi/src/tables.rs` reads
 //! for its interface and address tables).
 //!
-//! A card that is not loopback and has an address is a connection; the
-//! same card with a default gateway is the internet. That is the whole
+//! A card that is not loopback, has an address and its link up is a
+//! connection; the same card with a default gateway is the internet. That is the whole
 //! of what gala knows about its own network, and it is what the three
 //! questions of INetworkListManager answer from -- nothing here is
 //! assumed, so a guest booted without a card says "disconnected" and a
@@ -21,9 +21,13 @@ unsafe extern "system" {
     fn NtQuerySystemInformation(class: u32, buf: *mut u8, len: u32, ret: *mut u32) -> u32;
 }
 
-/// The kernel's class and the size of one record.
+/// The kernel's class and the size of one record (INTERFACE_RECORD; a
+/// buffer with room for fewer bytes per record is refused with
+/// STATUS_INFO_LENGTH_MISMATCH, so this follows the kernel's).
 const GALA_NETWORK_INTERFACES: u32 = 0x6761_0001;
-const RECORD: usize = 40;
+const RECORD: usize = 80;
+/// The record's flags (at 40): the card's link is down.
+const FLAG_LINK_DOWN: u32 = 4;
 /// The interfaces a record can describe: loopback and the card.
 const MOST: usize = 2;
 
@@ -91,8 +95,10 @@ pub fn state() -> State {
             continue;
         }
         // The address is at 24 and the default gateway at 36, both four
-        // bytes, both zero when there is none.
-        if r[24..28] != [0, 0, 0, 0] {
+        // bytes, both zero when there is none; a card whose link is down
+        // reaches nothing, whatever address it keeps.
+        let flags = u32::from_le_bytes([r[40], r[41], r[42], r[43]]);
+        if r[24..28] != [0, 0, 0, 0] && flags & FLAG_LINK_DOWN == 0 {
             state.connected = true;
             if r[36..40] != [0, 0, 0, 0] {
                 state.internet = true;

@@ -12510,6 +12510,21 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["netprofm_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // The same on a network (DHCP_SCENARIOS, its modules
+        // netprofm_test's): a card with a lease and a gateway is the
+        // internet, which netprofm says in its row of what it answered
+        // (read from the kernel's interface records).
+        name: "netprofm_dhcp",
+        cmdline: "qemu_exit net=dhcp run=netprofm_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2",
+            "netprofm.dll!the network is the internet (a card with a gateway)",
+            "netprofm_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // OF: WMI's locator (wbemprox.dll) as Windows serves it -- the
         // class object and factory, the interfaces the locator answers,
         // and what ConnectServer says when it cannot connect. Word's MSO
@@ -17507,6 +17522,7 @@ fn events_flag() -> String {
 /// (the same set: they share a VM); a scenario listed more than once
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
+    ("netprofm_dhcp", "netprofm_test"),
     ("presenter_size", "metrics_test"),
     ("hook_match_test", "hook_test"),
     ("onecpu_lx_unix_wait", "lx_unix"),
@@ -25278,7 +25294,8 @@ fn add_card(cmd: &mut Command) {
 /// 10.0.3.2, DNS 10.0.3.3): the kernel's static 10.0.2.15 is outside
 /// it, so the scenario works only with the address DHCP gave
 /// (`add_dhcp_card`; ROADMAP WF layer 1).
-const DHCP_SCENARIOS: &[&str] = &["dhcp_test", "wow64_dhcp_test", "dhcp_link_test"];
+const DHCP_SCENARIOS: &[&str] =
+    &["dhcp_test", "wow64_dhcp_test", "dhcp_link_test", "netprofm_dhcp"];
 
 /// Monitor commands a scenario's run sends when its serial log first has
 /// a line: `(scenario, [(line, command)])`, in order, each once the one
