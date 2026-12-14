@@ -1758,15 +1758,27 @@ waits on DR):
    down and comes back (virtio-net's link status): the lease given up
    and asked for again, the adapter down in between, NotifyAddrChange
    completing each time (`dhcp_link_test`, QEMU's `set_link` from the
-   scenario's `LINK_STEPS`). Left: an interface that comes and goes (a USB adapter
-   unplugged, its link state from its notifications; the dynamic
+   scenario's `LINK_STEPS`); a USB adapter's link from its
+   NETWORK_CONNECTION notifications (host tests against the controller
+   model; `usb_net` reads QEMU's first). `usb_dhcp_link`,
+   `dhcp_link_test` on the USB adapter, is PENDING: QEMU's usb-net
+   answers every poll with "connected" whatever `set_link` made its
+   link, so it needs a QEMU whose usb-net reports its link (a
+   `QEMU_PATCHES` entry) or a real adapter with its cable pulled.
+   The lease across a kernel handover (the
+   record's LEASE section: the next kernel's client is bound to it from
+   its first poll and renews at the carried T1; the address never
+   disappears; `handover_dhcp`). Left: an interface that comes and goes (a USB adapter
+   unplugged; the dynamic
    interface list the stack and `GALA_NETWORK_INTERFACES` assume away);
    a static address taken away while the link is down, as Windows does;
    a renewal's new lease
    times (smoltcp reports only a changed configuration); the lease
-   across a handover or a snapshot's resume, with the clock's jump (R9,
-   SN: the next kernel keeps the address and asks again from scratch
-   today). The images ask for DHCP (`cargo
+   across a snapshot's resume, with the clock's jump (SN: the whole
+   machine comes back, the client still bound, but the guest's clocks
+   resume where they were saved, so a lease whose real time ran out
+   meanwhile is taken as valid until its deadlines pass on the guest's
+   clock). The images ask for DHCP (`cargo
    xtask iso`'s demo and the release tree an installed gala boots with
    carry `net=dhcp`), as a physical PC's network needs; static
    addressing stays what the scenarios use.
@@ -1801,8 +1813,9 @@ waits on DR):
 item does not need: a USB Ethernet adapter over CDC-ECM or NCM on item
 USB's stack, done in QEMU (`usb_net`, ARCHITECTURE "USB"; set up at
 boot, used when there is no virtio-net card, the static address until
-layer 1's DHCP). Left: a real adapter on the owner's laptop, and layer
-1 above (an adapter that comes and goes, and its link state).
+layer 1's DHCP; its link state from its notifications). Left: a real
+adapter on the owner's laptop, and layer 1 above (an adapter that comes
+and goes).
 
 **Done when** (each layer): its tests pass; the lease, the scan
 results, the supplicant's state machine and every association failure

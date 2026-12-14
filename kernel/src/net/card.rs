@@ -39,12 +39,13 @@ impl Card {
         }
     }
 
-    /// Whether the link is up. A USB adapter's link state comes in its
-    /// NetworkConnection notifications, which gala does not read yet: up.
+    /// Whether the link is up: virtio-net's status, or what the USB
+    /// adapter's NETWORK_CONNECTION notifications said (`usb::net_link_up`;
+    /// the controller's lock is taken inside the stack's).
     pub fn link_up(&self) -> bool {
         match self {
             Card::Virtio(v) => v.link_up(),
-            Card::Usb(_) => true,
+            Card::Usb(_) => crate::usb::net_link_up(),
         }
     }
 }

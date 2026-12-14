@@ -574,9 +574,9 @@ xtask that change how a scenario boots:
 | `UEFI_SCENARIOS` | boot by UEFI (the rest by BIOS) |
 | `NET_SCENARIOS` | a network card and a host-side client ("Network tests") |
 | `HOST_PAGE_SCENARIOS` | a network card whose 10.0.2.100:80 is a page served from the host (`xtask serve-page`; "Network tests") |
-| `USB_NET_SCENARIOS` | the net scenario's user network behind QEMU's `usb-net` (a CDC-ECM function) on a `qemu-xhci`, no virtio-net card (`usb_net`) |
+| `USB_NET_SCENARIOS` | the scenario's user network (a net scenario's, or `DHCP_SCENARIOS`' at 10.0.3.0/24) behind QEMU's `usb-net` (a CDC-ECM function) on a `qemu-xhci`, no virtio-net card (`usb_net`, `usb_dhcp_link`) |
 | `CARD_SCENARIOS` | a network card and nothing connecting to it (the driver's set-up alone: `arm_boot`) |
-| `DHCP_SCENARIOS` | a network card on QEMU's user network at 10.0.3.0/24, whose address the guest asks for by DHCP (`net=dhcp`; `dhcp_test`, `wow64_dhcp_test`) |
+| `DHCP_SCENARIOS` | a network card on QEMU's user network at 10.0.3.0/24, whose address the guest asks for by DHCP (`net=dhcp`; `dhcp_test`, `wow64_dhcp_test`, `handover_dhcp`; on QEMU's `usb-net` for those also in `USB_NET_SCENARIOS`) |
 | `LINK_STEPS` | monitor commands sent when the serial log first has a line, in order: something outside the guest at a moment the guest chooses, such as its link going down (`set_link n0 off`; `dhcp_link_test`); each is noted in the run's output (`xtask: link: "<command>" at <t> s`, or what QEMU said, or that its line never came) |
 | `DISK_SCENARIOS` | a disk, sparse, with the most it may take on the host; on virtio-blk unless `DISK_CONTROLLERS` names AHCI or NVMe ("Disk tests") |
 | `GPU_SCENARIOS` | a virtio-gpu screen ("GPU tests") |
@@ -881,7 +881,11 @@ otherwise).
   10.0.3.0/24, so nothing in it can pass by the static 10.0.2.15: its
   command line carries `net=dhcp`, the kernel logs `net: dhcp: lease
   10.0.3.15/24 from 10.0.3.2, ...` when QEMU's server answers, and the
-  program checks what iphlpapi reports against those values.
+  program checks what iphlpapi reports against those values. Across a
+  handover (`handover_dhcp`) the next kernel logs `net: dhcp: lease
+  10.0.3.15/24 from 10.0.3.2 carried from the previous kernel, ...`
+  instead; a fresh `net: dhcp: lease ... from` line after the handover
+  means the lease was not taken over (the line before it says why).
 
 - A host-page scenario's guest fetches `http://10.0.2.100/`: QEMU runs
   `xtask serve-page` (the running xtask's own binary) per connection,

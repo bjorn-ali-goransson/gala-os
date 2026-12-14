@@ -10814,14 +10814,46 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   on which AFD retries its pending address-change requests (iphlpapi's
   NotifyAddrChange, "Network interfaces"). Logged as `net: dhcp: lease
   A/P from S, gateway G, dns D, for N s` and `net: dhcp: lease lost`,
-  with `dhcp lease`/`dhcp lost` events. Not yet: the lease across a
-  kernel handover or a snapshot's resume (the next kernel keeps the
-  address and asks again from scratch), a renewal's new times (smoltcp
-  reports only a changed configuration).
+  with `dhcp lease`/`dhcp lost` events. Only a lease held can be lost:
+  the client's "deconfigured" with none held (a new client's first
+  report, a reset before any lease) changes nothing and is not logged.
+  **Across a kernel handover** the lease goes on: the running kernel
+  writes it in the record's LEASE section (`tcp::carry_lease`,
+  `dhcp::Carried`: gala's `Lease`, the server's address, the card's MAC
+  and the client's renew, rebind and expiry deadlines on the monotonic
+  clock, which goes on across a handover; programs or not), and the next
+  kernel's `net::init` gives it to the card's new client before the
+  net thread starts (`dhcp::restore`, through smoltcp's
+  `Socket::restore`, a gala patch): the client is bound from its first
+  poll, the address and default route are on the card and the stack
+  holds the lease, so no DISCOVER is sent, the address never disappears
+  (the programs' carried connections keep their local address, no
+  address change is reported) and the client renews at the carried T1,
+  as the first kernel's would have. The other design, applying the
+  carried address and letting a fresh client ask again in the
+  background, was not taken: it sends a DISCOVER for an address already
+  held, restarts T1 from the new ACK and reports a lease "obtained" at
+  the handover, which is not what the server granted. Not kept (logged
+  `net: dhcp: the carried lease A/P is not kept (why); asking for an
+  address`, the client asks from scratch): a lease that expired before
+  the next kernel took it, one granted to another MAC, a damaged
+  address; without `net=dhcp` in the next kernel the static address
+  stands. Logged `net: dhcp: lease A/P from S carried from the previous
+  kernel, gateway G, dns D, N of M s left, renewing in R s` (event `dhcp
+  carried`); the running kernel logs `handover: carrying the DHCP lease
+  A/P (N of M s left)`. Scenario `handover_dhcp` (`dhcp_test
+  handover`: the same address, server, LeaseObtained and LeaseExpires
+  before and after). Not yet: the lease across a snapshot's resume (the
+  whole machine is restored, the client with it, but the guest's clocks
+  resume where they were saved: a lease whose real time ran out while
+  the snapshot lay is still taken as valid until the client's own
+  deadlines pass), a renewal's new times (smoltcp reports only a changed
+  configuration).
 - The card's link: virtio-net's status (VIRTIO_NET_F_STATUS, the
   configuration's `status` word; a device without the feature is always
-  up; a USB adapter is too, its NetworkConnection notifications not yet
-  read), looked at every poll (`tend_link`). A change is logged (`net:
+  up), or a USB adapter's last NETWORK_CONNECTION notification
+  (`usb::net_link_up`, "USB"; down once the adapter is no longer used),
+  looked at every poll (`tend_link`). A change is logged (`net:
   link down`, `net: link up`) with a `link down`/`link up` event, counts
   as an address change, and restarts the DHCP client: on the way down
   so that the lease goes at once (`net: dhcp: lease lost`), as Windows
@@ -11605,8 +11637,12 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   NCM (0d), its union's data interface, the Ethernet functional
   descriptor (the MAC's string, wMaxSegmentSize) and the data
   interface's alternate setting with a bulk IN and a bulk OUT endpoint
-  (an adapter's first configuration is often RNDIS: the next is read).
-  Setup: Configure Endpoint for both bulk endpoints (one ring each),
+  (an adapter's first configuration is often RNDIS: the next is read),
+  and the communications interface's interrupt IN endpoint, where the
+  function sends its notifications.
+  Setup: Configure Endpoint for both bulk endpoints (one ring each) and
+  the notification endpoint (read as a HID interface's: 16 transfers
+  of one packet each queued, each queued again once read),
   SET_CONFIGURATION, the MAC string (twelve hex digits), for NCM
   GET_NTB_PARAMETERS and SET_NTB_INPUT_SIZE (blocks in no larger than a
   slot; a datagram alignment gala's blocks do not meet is logged),
@@ -11614,7 +11650,20 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   broadcast, multicast; a device that stalls it keeps its default,
   logged, and endpoint 0 is reset: Reset Endpoint, Set TR Dequeue
   Pointer). Logged as `usb: CDC-ECM|CDC-NCM on port N, mac ..., bulk in
-  A/MPS out A/MPS`. Frames: 8 receive and 8 transmit slots of 2 KiB;
+  A/MPS out A/MPS, notifications A/MPS` (or `no notification endpoint
+  (the link taken as up)`).
+  Notifications (CDC 1.2 6.3; `cdc::Notifications` puts one back
+  together when its data spans packets): NETWORK_CONNECTION sets the
+  link (up until the first says otherwise: a function that never sends
+  one, or has no endpoint, is usable), read by the stack through
+  `usb::net_link_up` every poll; a link change and the first one are
+  logged (`usb: cdc: link up|down (port N, NETWORK_CONNECTION v of n)`),
+  repeats are not (QEMU's usb-net sends "connected" on every poll of
+  its endpoint, whatever `set_link` made its link, so no QEMU run takes
+  a USB link down: `usb_dhcp_link` is PENDING); CONNECTION_SPEED_CHANGE
+  and any other are logged when they differ from the one before; a
+  packet that begins no notification is logged and counted in
+  `usb::stats` errors. Frames: 8 receive and 8 transmit slots of 2 KiB;
   every receive slot is queued; a send takes the next free transmit slot
   (none free: not taken, counted by the stack as dropped). ECM: one
   frame per transfer, a frame that is a whole number of packets
@@ -11624,11 +11673,11 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   one counted in `usb::stats` errors and passed over (logged). A failed
   bulk transfer (any completion code but success or short packet)
   stops using the adapter (logged with the code); the stack's card is
-  then silent.
+  then silent and its link down.
 - **Limits**: one controller; root ports only; the first HID interface
   of a device; one Ethernet adapter, used only when there is no
-  virtio-net card, set up at boot (no unplug or replug), no interrupt
-  endpoint (the link is taken as up), one frame per NCM block out; the default port speed IDs; control transfers of at most
+  virtio-net card, set up at boot (no unplug or replug), one frame per
+  NCM block out, notifications of at most 64 bytes a packet; the default port speed IDs; control transfers of at most
   `DATA_LEN` (2 KiB), in or none; no interrupts. Before the reset the
   USB Legacy Support capability, where the firmware has one, is asked
   for the controller (a second's wait; a firmware that does not let go
@@ -11643,16 +11692,20 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   that hands the controller over and one that holds on; an ECM and an
   NCM adapter: set up in their CDC configuration, frames each way round
   the rings, the zero-length packet, full slots, bad blocks, a failed
-  transfer, a stalled filter, an adapter beside a keyboard), HID's
-  parsing (`usb/hid.rs`) and CDC's (`usb/cdc/tests.rs`: descriptors,
-  the MAC string, NTB16 blocks good and bad);
+  transfer, a stalled filter, an adapter beside a keyboard, the link
+  down and up in NETWORK_CONNECTION notifications round the ring, a
+  failed notification transfer), HID's parsing (`usb/hid.rs`) and CDC's
+  (`usb/cdc/tests.rs`: descriptors with and without a notification
+  endpoint, the MAC string, notifications whole, split and malformed,
+  NTB16 blocks good and bad);
   the boot scenario `usb_input` runs `usbinput_test` on q35 with
   `qemu-xhci`, `usb-kbd` and `usb-mouse` and no PS/2 controller
   (`i8042=off`), typing and clicking through QEMU's monitor, paced by
   the reports the guest read (WORKFLOW "Screen checks"); `usb_net` boots
   with `qemu-xhci` and QEMU's `usb-net` (a CDC-ECM function in its
-  second configuration) on user networking and no virtio-net card, and
-  runs `net_echo` against xtask's client.
+  second configuration) on user networking and no virtio-net card, reads
+  its first NETWORK_CONNECTION, and runs `net_echo` against xtask's
+  client; `usb_dhcp_link` (PENDING, above) is `dhcp_link_test` on it.
 
 ## Disk
 
@@ -24079,6 +24132,7 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 34, 35 | NET, SOCKETS | REQUIRED, written only when a program holds a socket: "Sockets across a handover" |
 | 36 | STOPPED | the tick count when the programs were stopped (optional, written with programs): the pause GalaHandoverPause reports |
 | 37 | FIRMWARE | the ACPI RSDP's physical address (optional): the next kernel reads the MADT, MCFG, FADT and SPCR again (its CPUs, PCI, PSCI, clock tables; aarch64's console and GIC before `BootInfo`, `boot::note_handover`) |
+| 38 | LEASE | the card's DHCP lease and its client's renew, rebind and expiry deadlines (optional, written whenever the client holds a lease, programs or not): the next kernel's client goes on with it ("The stack", DHCP) |
 
 #### Memory
 
@@ -24456,8 +24510,9 @@ under TCG), never a reset. Host tests in `net::tcp`,
   listener refuses when full, as AFD's do); a connection (and whether its
   connect completed). The stack's own state (`carry_stack`/
   `adopt_stack`): the card's address configuration (IP, prefix,
-  gateway, MAC; gala's static configuration stands for a DHCP lease, and
-  the next kernel takes the carried one), the ephemeral port counter,
+  gateway, MAC: the static configuration or the DHCP lease's; the next
+  kernel puts the address on the card unless it holds it already, as
+  after taking the LEASE section over, "The stack"), the ephemeral port counter,
   and the connections their owner closed that are still finishing (FIN,
   TIME-WAIT). The neighbor (ARP) cache is not carried (smoltcp keeps it
   private; the first frame after the handover asks again: one round
@@ -24549,7 +24604,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 36 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 38 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is

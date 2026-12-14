@@ -35,6 +35,86 @@ fn finds_an_ecm_function() {
     assert_eq!(f.bulk_in, Bulk { address: 0x81, mps: 512 });
     assert_eq!(f.bulk_out, Bulk { address: 0x02, mps: 512 });
     assert_eq!((f.mac_string, f.max_segment), (5, 1514));
+    assert_eq!(f.notify, Some(Interrupt { address: 0x83, mps: 16, interval: 9 }));
+}
+
+#[test]
+fn a_function_without_a_notification_endpoint_is_still_ethernet() {
+    let mut d = ethernet_configuration(0x06, 1, 3);
+    let at = d.windows(7).position(|w| w == [7, 5, 0x83, 3, 16, 0, 9]).unwrap();
+    d.drain(at..at + 7);
+    d[4 + 9 + 4] = 0; // the communications interface's bNumEndpoints
+    let total = d.len() as u16;
+    d[2..4].copy_from_slice(&total.to_le_bytes());
+    let f = find(&d).unwrap();
+    assert_eq!(f.notify, None);
+    assert_eq!(f.bulk_in, Bulk { address: 0x81, mps: 512 });
+}
+
+/// A notification: the header (CDC 1.2 table 66), then `data`.
+fn notification(code: u8, value: u16, data: &[u8]) -> Vec<u8> {
+    let mut n = vec![0xa1, code];
+    n.extend_from_slice(&value.to_le_bytes());
+    n.extend_from_slice(&[0, 0]);
+    n.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    n.extend_from_slice(data);
+    n
+}
+
+#[test]
+fn network_connection_says_the_link_state() {
+    let mut n = Notifications::default();
+    assert_eq!(n.feed(&notification(0x00, 0, &[])), Some(Notification::Connection(false)));
+    assert_eq!(n.feed(&notification(0x00, 1, &[])), Some(Notification::Connection(true)));
+    assert_eq!(
+        n.feed(&notification(0x01, 0, &[])),
+        Some(Notification::Other { code: 0x01, value: 0 })
+    );
+}
+
+#[test]
+fn a_speed_change_split_over_packets_is_put_together() {
+    let mut data = Vec::new();
+    data.extend_from_slice(&100_000_000u32.to_le_bytes());
+    data.extend_from_slice(&10_000_000u32.to_le_bytes());
+    let whole = notification(0x2a, 0, &data);
+    let mut n = Notifications::default();
+    // In one packet (an endpoint of 16 bytes).
+    assert_eq!(n.feed(&whole), Some(Notification::Speed { down: 100_000_000, up: 10_000_000 }));
+    // In packets of 8 bytes (an endpoint of 8): the data is never read
+    // as a header.
+    assert_eq!(n.feed(&whole[..8]), None);
+    assert_eq!(
+        n.feed(&whole[8..]),
+        Some(Notification::Speed { down: 100_000_000, up: 10_000_000 })
+    );
+    // Its data in two short pieces.
+    assert_eq!(n.feed(&whole[..8]), None);
+    assert_eq!(n.feed(&whole[8..13]), None);
+    assert_eq!(
+        n.feed(&whole[13..]),
+        Some(Notification::Speed { down: 100_000_000, up: 10_000_000 })
+    );
+    assert_eq!(n.feed(&notification(0x00, 1, &[])), Some(Notification::Connection(true)));
+}
+
+#[test]
+fn a_packet_that_begins_no_notification_is_malformed() {
+    let mut n = Notifications::default();
+    assert_eq!(n.feed(&[]), Some(Notification::Malformed { first: 0, len: 0 }));
+    assert_eq!(
+        n.feed(&[0x21, 0, 1, 0, 0, 0, 0, 0]),
+        Some(Notification::Malformed { first: 0x21, len: 8 })
+    );
+    // The next is read afresh.
+    assert_eq!(n.feed(&notification(0x00, 1, &[])), Some(Notification::Connection(true)));
+    // A notification whose data is longer than gala keeps: the rest is
+    // passed over, then the next is read.
+    let long = notification(0x7f, 3, &[9; 40]);
+    assert_eq!(n.feed(&long[..16]), None);
+    assert_eq!(n.feed(&long[16..32]), None);
+    assert_eq!(n.feed(&long[32..]), Some(Notification::Other { code: 0x7f, value: 3 }));
+    assert_eq!(n.feed(&notification(0x00, 0, &[])), Some(Notification::Connection(false)));
 }
 
 #[test]

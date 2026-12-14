@@ -173,8 +173,10 @@ const ECHO_TIMEOUT_NS: u64 = 60_000_000_000;
 
 /// Finds the card (if any: a virtio-net card first, else the USB
 /// adapter `usb::init` set up) and starts the stack and the `net` thread;
-/// `dhcp`: the card's address from DHCP (`net=dhcp`).
-pub fn init(dhcp: bool) {
+/// `dhcp`: the card's address from DHCP (`net=dhcp`); `carried`: the
+/// lease the previous kernel held (a kernel handover's LEASE section),
+/// which the DHCP client takes over.
+pub fn init(dhcp: bool, carried: Option<dhcp::Carried>) {
     let card = match VirtioNet::probe() {
         Ok(dev) => {
             let m = dev.mac;
@@ -207,7 +209,17 @@ pub fn init(dhcp: bool) {
     });
     let has_card = card.is_some();
     CARD.store(has_card, core::sync::atomic::Ordering::Relaxed);
-    match tcp::start(card, dhcp) {
+    let carried = carried.filter(|c| {
+        if !dhcp {
+            info!(
+                "net: dhcp: the carried lease {}/{} is not kept (no net=dhcp); the static address",
+                dhcp::Dotted(c.lease.address),
+                c.lease.prefix
+            );
+        }
+        dhcp
+    });
+    match tcp::start(card, dhcp, carried.as_ref()) {
         Ok(()) if has_card && dhcp => info!("net: link up, the address from DHCP"),
         Ok(()) if has_card => info!("net: link up, {ADDRESS}/{PREFIX}, gateway {GATEWAY}"),
         Ok(()) => {}
@@ -276,4 +288,7 @@ pub fn log_stats() {
         polls,
         sockets,
     );
+    if CARD.load(Ordering::Relaxed) {
+        crate::usb::log_net_stats();
+    }
 }

@@ -3,7 +3,8 @@
 //! full-speed devices that answer endpoint 0's requests: HID devices (a
 //! boot keyboard, a wheel mouse) that send the reports a test gives them,
 //! and a CDC Ethernet adapter (ECM or NCM, in its second configuration)
-//! whose bulk endpoints carry the frames a test gives and takes.
+//! whose bulk endpoints carry the frames a test gives and takes and whose
+//! notification endpoint the notifications a test gives.
 
 use super::*;
 use crate::disk::hw::fake::{Clock, FakeMem, Phys, Shared};
@@ -40,6 +41,8 @@ const MAC_STRING: &str = "525400123456";
 /// The adapter's bulk endpoints (0x81 IN, 0x02 OUT): their DCIs.
 const NET_IN_DCI: u8 = 3;
 const NET_OUT_DCI: u8 = 4;
+/// Its notification endpoint (0x83, 16 bytes, every 32 ms).
+const NET_NOTIFY_DCI: u8 = 7;
 const NET_MPS: usize = 64;
 
 /// A ring the model reads: where it is and the cycle it expects.
@@ -238,12 +241,20 @@ impl Model {
                     self.device(slot).mps0 = mps0;
                     1
                 }
-                TRB_CONFIGURE_ENDPOINT if read(4).count_ones() == 3 => {
-                    // An adapter's two bulk endpoints.
+                TRB_CONFIGURE_ENDPOINT if read(4).count_ones() == 4 => {
+                    // An adapter's two bulk endpoints and its
+                    // notification endpoint.
                     let add = read(4);
                     let (i, o) = (u32::from(NET_IN_DCI), u32::from(NET_OUT_DCI));
-                    assert_eq!(add, 1 | 1 << i | 1 << o, "configure: add flags");
-                    assert_eq!(read(32) >> 27, o, "context entries");
+                    let n = u32::from(NET_NOTIFY_DCI);
+                    assert_eq!(add, 1 | 1 << i | 1 << o | 1 << n, "configure: add flags");
+                    assert_eq!(read(32) >> 27, n, "context entries");
+                    let e = u64::from((1 + n) * 32);
+                    assert_eq!(read(e + 4) >> 3 & 7, 7, "an interrupt IN endpoint");
+                    assert_eq!(read(e + 4) >> 16, 16, "the notification endpoint's packet");
+                    let interval = read(e) >> 16 & 0xff;
+                    let notify =
+                        Cursor::from(u64::from(read(e + 8)) | u64::from(read(e + 12)) << 32);
                     let mut cursors = [Cursor::default(); 2];
                     for (n, (dci, ty)) in [(i, 6), (o, 2)].into_iter().enumerate() {
                         let e = u64::from((1 + dci) * 32);
@@ -255,6 +266,7 @@ impl Model {
                     let d = self.device(slot);
                     assert!(matches!(d.what, What::Net(_)));
                     (d.bulk_in, d.bulk_out) = (cursors[0], cursors[1]);
+                    (d.dci, d.interval, d.intr) = (n as u8, interval, notify);
                     1
                 }
                 TRB_CONFIGURE_ENDPOINT => {
@@ -649,7 +661,10 @@ impl Platform for Fake {
                 match value {
                     1 => m.control(&self.phys, slot),
                     t if net && t == u32::from(NET_OUT_DCI) => m.bulk_out(&self.phys, slot),
-                    t if net => assert_eq!(t, u32::from(NET_IN_DCI), "a doorbell for DCI {t}"),
+                    t if net => assert!(
+                        t == u32::from(NET_IN_DCI) || t == u32::from(NET_NOTIFY_DCI),
+                        "a doorbell for DCI {t}"
+                    ),
                     t => assert_eq!(
                         t,
                         u32::from(m.device(slot).dci),
@@ -1154,4 +1169,44 @@ fn a_keyboard_and_an_adapter_together() {
     assert!(x.net_send(&frame(60, 2)));
     bus.device(2, |d| assert_eq!(d.sent, [frame(60, 2)]));
     assert_eq!(x.strays(), 0);
+}
+
+/// A notification from the adapter: the header (CDC 1.2 table 66), no
+/// data.
+fn notification(code: u8, value: u16) -> [u8; 8] {
+    let v = value.to_le_bytes();
+    [0xa1, code, v[0], v[1], 0, 0, 0, 0]
+}
+
+#[test]
+fn the_adapter_says_its_link_state_in_notifications() {
+    let (mut x, bus) = start(std::vec![net(cdc::Model::Ecm)]);
+    // 32 ms at full speed: 2^8 125-microsecond frames.
+    bus.device(1, |d| assert_eq!((d.dci, d.interval), (NET_NOTIFY_DCI, 8)));
+    // Up until the adapter says otherwise.
+    assert!(x.net_link_up());
+    // More than the transfers queued: each is queued again once read.
+    for i in 0..2 * INTERRUPT_TRBS {
+        let up = i % 2 == 1;
+        bus.report(1, &notification(0x00, u16::from(up)));
+        assert_eq!(x.net_link_up(), up, "notification {i}");
+    }
+    // Frames still come, and another notification is read and passed over.
+    bus.report(1, &notification(0x01, 0));
+    bus.receive(1, &frame(60, 1));
+    assert_eq!(receive(&mut x), Some(frame(60, 1)));
+    assert!(x.net_link_up());
+    assert_eq!((x.stats.errors, x.strays()), (0, 0));
+    // A packet that begins no notification is counted.
+    bus.report(1, &[1, 2, 3]);
+    assert!(x.net_link_up());
+    assert_eq!(x.stats.errors, 1);
+}
+
+#[test]
+fn a_failed_notification_transfer_takes_the_link_down() {
+    let (mut x, bus) = start(std::vec![net(cdc::Model::Ecm)]);
+    bus.complete(1, &[], 4);
+    assert!(!x.net_link_up());
+    assert_eq!(x.net_mac(), None);
 }

@@ -128,7 +128,9 @@ const fn present(tag: u32, name: &'static str, writes: u16, must_read: u16) -> K
 /// - STOPPED 1 (2026-11-03): when the programs stopped (optional; GalaHandoverPause).
 /// - FIRMWARE 1: the ACPI RSDP's physical address (optional: a reader that
 ///   skips it has no firmware tables after the handover, as before).
-pub const KINDS: [Kind; 37] = [
+/// - LEASE 1: the card's DHCP lease and its client's deadlines (optional:
+///   a reader that skips it asks for an address from scratch, as before).
+pub const KINDS: [Kind; 38] = [
     kind(tag::MEMORY_MAP, "MEMORY_MAP", 1, 0, false),
     kind(tag::PLATFORM, "PLATFORM", 1, 0, false),
     kind(tag::FRAMEBUFFER, "FRAMEBUFFER", 1, 0, false),
@@ -170,6 +172,8 @@ pub const KINDS: [Kind; 37] = [
     kind(tag::STOPPED, "STOPPED", 1, 0, false),
     // The firmware's tables (optional, as above).
     kind(tag::FIRMWARE, "FIRMWARE", 1, 0, false),
+    // The DHCP lease (optional, as above).
+    kind(tag::LEASE, "LEASE", 1, 0, false),
 ];
 
 /// This build's facts about section `tag` (None: it does not know it).

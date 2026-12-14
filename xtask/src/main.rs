@@ -6828,6 +6828,12 @@ const PENDING: &[&str] = &[
     "sqllocaldb",
     "sqllocaldb_persist",
     "sshd",
+    // WF: QEMU's usb-net answers every poll of its notification endpoint
+    // with NETWORK_CONNECTION "connected", whatever `set_link` made its
+    // link (seen in this scenario's runs): the adapter never says the
+    // link went down, so the program waits for it in vain. Runs once a
+    // QEMU's usb-net reports its link.
+    "usb_dhcp_link",
 ];
 
 /// Scenarios that are never part of `cargo xtask test` or CI by design
@@ -9164,6 +9170,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "usb: CDC-ECM on port",
             "net: usb CDC-ECM",
             "net: link up, 10.0.2.15/24",
+            // The link state from the adapter's notification endpoint.
+            "usb: cdc: link up (port",
             "net_echo: echoed 65536 bytes",
             "xtask: net client: echo ok",
         ],
@@ -9789,6 +9797,30 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // dhcp_link_test on a USB Ethernet adapter (QEMU's usb-net, a
+        // CDC-ECM function, `USB_NET_SCENARIOS`) instead of virtio-net:
+        // the link state comes in the adapter's NETWORK_CONNECTION
+        // notifications on its interrupt endpoint (CDC 1.2 6.3.1).
+        // PENDING: QEMU's usb-net does not report `set_link` in them.
+        name: "usb_dhcp_link",
+        cmdline: "qemu_exit net=dhcp run=dhcp_link_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "usb: CDC-ECM on port",
+            "net: usb CDC-ECM",
+            "dhcp_link_test: lease 10.0.3.15/24; waiting for the link to go down",
+            "usb: cdc: link down",
+            "net: link down",
+            "net: dhcp: lease lost (10.0.3.15/24)",
+            "dhcp_link_test: link down; waiting for it to come back",
+            "usb: cdc: link up",
+            "net: link up",
+            "dhcp_link_test: back with 10.0.3.15/24",
+            "dhcp_link_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // The same through WOW64 (user/dhcp_test built for x86): the
         // structures in their x86 layouts.
         name: "wow64_dhcp_test",
@@ -9798,6 +9830,28 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2",
             "wow64_dhcp_test: address 10.0.3.15/24 gateway 10.0.3.2 dns 10.0.3.3 server 10.0.3.2",
             "wow64_dhcp_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // WF layer 1, R9: the DHCP lease across a kernel handover. The
+        // program reads its lease, asks for a handover and reads it again
+        // in the next kernel: the same address and lease times, because
+        // the next kernel took the lease over (the LEASE section) and
+        // its client renews it at T1 as the first would have, instead of
+        // asking for an address from scratch.
+        name: "handover_dhcp",
+        cmdline: "qemu_exit handover=1 net=dhcp run=dhcp_test.exe args=handover",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2",
+            "dhcp_test: address 10.0.3.15/24 gateway 10.0.3.2 dns 10.0.3.3 server 10.0.3.2",
+            "handover: generation 1 (from generation 0)",
+            "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2 carried from the previous kernel",
+            "handover: resumed process dhcp_test.exe",
+            "dhcp_test: in the next kernel",
+            "dhcp_test: lease kept across the handover",
+            "dhcp_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -13061,7 +13115,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 37 section kinds; with programs)",
+             extended state 0xe7, 38 section kinds; with programs)",
             "handover: carrying 1 process(es), 10 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
@@ -13112,14 +13166,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 36 section kinds; with programs)",
+             extended state 0xe7, 37 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 3; this \
              kernel writes version 4, which needs a reader of version 4",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 36 section kinds)",
+             extended state 0xe7, 37 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -17546,6 +17600,7 @@ fn events_flag() -> String {
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
     ("netprofm_dhcp", "netprofm_test"),
+    ("usb_dhcp_link", "dhcp_link_test"),
     ("presenter_size", "metrics_test"),
     ("hook_match_test", "hook_test"),
     ("onecpu_lx_unix_wait", "lx_unix"),
@@ -17630,6 +17685,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_net", "handover_net_test"),
     ("handover_net_uefi", "handover_net_test"),
     ("handover_net_self", "handover_net_test"),
+    ("handover_dhcp", "dhcp_test"),
     ("udp_echo", "udp_test"),
     ("handover_k32_twice", "handover_k32_test"),
     ("handover_upgrade", "handover_k32_test"),
@@ -18798,6 +18854,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("paint_thread_test", "needs a screen (the square must reach the desktop)"),
     ("usb_input", "needs a screen (QEMU's sendkey and mouse_move) and xHCI"),
     ("usb_net", "needs xHCI and a USB network adapter"),
+    ("usb_dhcp_link", "needs xHCI and a USB network adapter"),
     ("gala_cli", "needs a screen (shasha) and child processes"),
     ("console_window", "needs a screen (the console window is on the desktop)"),
     ("start_menu", "needs a screen (the start menu is on the desktop)"),
@@ -20191,7 +20248,7 @@ fn run_vm_once(
     } else if CARD_SCENARIOS.contains(&iso_scenario(iso)) {
         add_card(&mut cmd);
     } else if DHCP_SCENARIOS.contains(&iso_scenario(iso)) {
-        add_dhcp_card(&mut cmd);
+        add_dhcp_card(&mut cmd, iso_scenario(iso));
     }
     if let Some(disk) = disk {
         add_disk(&mut cmd, disk, disk_controller(iso_scenario(iso)));
@@ -25285,7 +25342,11 @@ fn add_net_with(cmd: &mut Command, port: u16, guest: u16, extra: &str) {
 
 /// Scenarios whose network card is QEMU's usb-net (a CDC-ECM function)
 /// on an xHCI controller instead of virtio-net (ROADMAP HW step 3).
-const USB_NET_SCENARIOS: &[&str] = &["usb_net"];
+const USB_NET_SCENARIOS: &[&str] = &["usb_net", "usb_dhcp_link"];
+
+/// QEMU's usb-net on netdev `n0`, on its own xHCI controller.
+const USB_NET_DEVICE: [&str; 4] =
+    ["-device", "qemu-xhci,id=xhci", "-device", "usb-net,netdev=n0,bus=xhci.0"];
 
 /// add_net_to with the user network behind a USB Ethernet adapter on
 /// its own xHCI controller.
@@ -25294,7 +25355,7 @@ fn add_usb_net(cmd: &mut Command, port: u16, guest: u16) {
         .arg(format!(
             "user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:{guest},hostfwd=udp:127.0.0.1:{port}-:{guest}"
         ))
-        .args(["-device", "qemu-xhci,id=xhci", "-device", "usb-net,netdev=n0,bus=xhci.0"]);
+        .args(USB_NET_DEVICE);
 }
 
 /// Scenarios booted on a machine with no i8042 (`-machine
@@ -25322,21 +25383,28 @@ fn add_card(cmd: &mut Command) {
 /// 10.0.3.2, DNS 10.0.3.3): the kernel's static 10.0.2.15 is outside
 /// it, so the scenario works only with the address DHCP gave
 /// (`add_dhcp_card`; ROADMAP WF layer 1).
-const DHCP_SCENARIOS: &[&str] =
-    &["dhcp_test", "wow64_dhcp_test", "dhcp_link_test", "netprofm_dhcp"];
+const DHCP_SCENARIOS: &[&str] = &[
+    "dhcp_test",
+    "wow64_dhcp_test",
+    "dhcp_link_test",
+    "usb_dhcp_link",
+    "netprofm_dhcp",
+    "handover_dhcp",
+];
 
 /// Monitor commands a scenario's run sends when its serial log first has
 /// a line: `(scenario, [(line, command)])`, in order, each once the one
 /// before was sent. For a guest that must see something happen outside
 /// it at a moment of its choosing (a link going down: `set_link`), which
 /// it marks by printing the line once it is ready for it.
-const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[(
-    "dhcp_link_test",
-    &[
-        ("dhcp_link_test: lease 10.0.3.15/24; waiting for the link to go down", "set_link n0 off"),
-        ("dhcp_link_test: link down; waiting for it to come back", "set_link n0 on"),
-    ],
-)];
+const LINK_STEPS: &[(&str, &[(&str, &str)])] =
+    &[("dhcp_link_test", DHCP_LINK_STEPS), ("usb_dhcp_link", DHCP_LINK_STEPS)];
+
+/// user/dhcp_link_test's steps: the link down under a lease, then back.
+const DHCP_LINK_STEPS: &[(&str, &str)] = &[
+    ("dhcp_link_test: lease 10.0.3.15/24; waiting for the link to go down", "set_link n0 off"),
+    ("dhcp_link_test: link down; waiting for it to come back", "set_link n0 on"),
+];
 
 /// Sends `command` to the monitor at `socket` and returns its reply (QEMU
 /// answers `set_link` with nothing when it worked): what follows the
@@ -25354,9 +25422,15 @@ fn monitor_command(socket: &Path, command: &str) -> Result<String> {
     Ok(reply.trim_matches(|c: char| c == ' ' || c == '|').to_string())
 }
 
-/// A virtio-net card on QEMU's user network at 10.0.3.0/24.
-fn add_dhcp_card(cmd: &mut Command) {
-    cmd.args(["-netdev", "user,id=n0,net=10.0.3.0/24", "-device", "virtio-net-pci,netdev=n0"]);
+/// A card on QEMU's user network at 10.0.3.0/24: virtio-net, or for
+/// `USB_NET_SCENARIOS` QEMU's usb-net.
+fn add_dhcp_card(cmd: &mut Command, scenario: &str) {
+    cmd.args(["-netdev", "user,id=n0,net=10.0.3.0/24"]);
+    if USB_NET_SCENARIOS.contains(&scenario) {
+        cmd.args(USB_NET_DEVICE);
+    } else {
+        cmd.args(["-device", "virtio-net-pci,netdev=n0"]);
+    }
 }
 
 /// Scenarios whose guest fetches `http://10.0.2.100/` from the host
