@@ -14268,7 +14268,25 @@ then riched20.dll).
     ExtTextOutW (ETO_OPAQUE, ETO_CLIPPED, lpDx); GetTextMetricsW,
     GetTextExtentPoint32W, GetTextExtentExPointW (fit and partial
     widths, with lpnFit only those of what fits, as documented) from the
-    same metrics (GetTextFaceW is below, with the family table it reads). GetTextCharsetInfo,
+    same metrics (GetTextFaceW is below, with the family table it reads).
+    A program that lays text out itself works in the font's own glyphs
+    rather than in characters, and asks for them by index:
+    **GetGlyphIndicesW** gives each character's glyph (0, the face's
+    .notdef, for a character it has no glyph for, or 0xffff with
+    GGI_MARK_NONEXISTING_GLYPHS, counting every character asked about
+    either way); **GetCharWidthI** gives those glyphs' advances and
+    **GetCharABCWidthsI** splits each advance into the space before the
+    ink, the ink and the space after, which add up to it, as
+    **GetCharABCWidthsW** does for a range of characters through their
+    glyphs; and **ExtTextOutW with ETO_GLYPH_INDEX** draws indices
+    instead of characters -- the same picture the characters would draw,
+    since one rasterizing path serves both (`gdi32_test` asserts it
+    pixel for pixel). The glyph cache is keyed by index, so two
+    characters sharing a glyph share its raster. Word's wwlib.dll
+    imports the four, and Uniscribe (`usp10.dll`, below) is built on
+    them: shaping hands back glyph indices, and ScriptTextOut draws
+    them. A raster font has no glyph table of its own, so its character
+    codes are its glyph indices (what GDI's bitmap faces do). GetTextCharsetInfo,
     GetTextCharset and GetTextMetricsW's tmCharSet report the character
     set the font is *realized* with, which is never DEFAULT_CHARSET: a
     LOGFONT asking for that only asks the font mapper to choose, and
@@ -14581,6 +14599,70 @@ then riched20.dll).
     "unsupported" row for a create whose private data is over the
     bound; and, in the state dump, the mutex and key a thread stopped
     in the service waits for.
+
+### Uniscribe (usp10.dll)
+
+Uniscribe is the older of Windows' two text engines, and the one Word
+lays its text out with: `wwlib.dll` delay-loads fourteen of its
+functions, so without the DLL the loader fails the delayed import
+(0xc06d007e) and the program dies. Where DirectWrite hands a program a
+laid-out paragraph, Uniscribe hands it the pieces and lets the program
+keep the positions: `ScriptItemizeOpenType` splits text into runs of one
+script and direction, `ScriptShapeOpenType` turns a run's characters
+into the glyphs of the device context's font, `ScriptPlaceOpenType`
+gives those glyphs their advances, and `ScriptTextOut` draws them --
+with `ScriptBreak` for where a line may break, `ScriptLayout` for what
+order the runs are drawn in, `ScriptGetCMap` and
+`ScriptGetFontProperties` for what the face has, and `ScriptFreeCache`
+for the cache the calls carry between them.
+
+gala's (`user/usp10`) is built on GDI's own glyph calls
+(`GetGlyphIndicesW`, `GetCharWidthI`, `GetCharABCWidthsI` and
+`ExtTextOutW` with ETO_GLYPH_INDEX, "gdi32" above), which is what makes
+its answers agree with the rest of the system: the glyphs a run shapes
+into are the ones the context's font would have drawn for the
+characters, and a shaped line's advances add up to the extent
+`GetTextExtentPoint32W` measures for the same text -- the relation
+`usp10_test` asserts, against the answers measured on Windows.
+
+- **Itemizing** splits on each character's own direction, the neutrals
+  (spaces, punctuation, digits) joining the run they follow. Runs that
+  read right to left carry fRTL, fLayoutRTL and an odd bidi level and
+  are tagged `hebr` or `arab`; the rest are `latn`. The items are
+  followed by a terminator whose iCharPos is the length of the text, so
+  the array needs a slot more than there are runs -- a cMaxItems that
+  has not got it is E_INVALIDARG, as Windows answers.
+- **Shaping** is a glyph per character, each the start of its own
+  cluster, so `logClust[i]` is `i`; a run that reads right to left is
+  handed back in visual order, its glyphs backwards and the clusters
+  counted from the visual start, as Windows does. There are no
+  substitutions, ligatures or mark positions: gala reads no OpenType
+  tables, so the three tag queries answer with no tags (what a face
+  carrying none answers on Windows too) and `ScriptSubstituteSingleGlyph`
+  hands the glyph back unchanged (what Windows answers where the feature
+  substitutes nothing). Each is recorded to the ledger, so a program
+  that wanted a feature is traceable to here.
+- **Placing** takes the advances from `GetCharWidthI` and the run's ABC
+  widths from the first and last glyph's own, so the three add up to the
+  advances. Nothing is shifted, so every glyph's offset is zero.
+- **The cache** holds the glyph the face draws a space with, which is
+  what `ScriptGetFontProperties` answers from. Windows' holds enough of
+  the font to shape again without a device context; gala's does not, so
+  shaping with none is E_PENDING -- the documented "ask me again with a
+  context", which is what the caller does with it, and a recorded gap.
+- **Breaking** marks every character a caret stop, white space as such,
+  and the character after white space a word stop and a soft break.
+  **Reordering** (`ScriptLayout`) is the Unicode bidirectional
+  algorithm's rule L2 in full: from the highest level down to the lowest
+  odd one, every stretch of runs at that level or above is reversed, and
+  the two maps it writes are each other's inverse. The itemizing above
+  is not the whole algorithm, which is the limit a line of mixed
+  directions meets first.
+
+To measure on Windows: `user/usp10_test/main.c` is built by its
+`build.sh` with mingw-w64 and runs on the host as it does in gala (the
+checked-in `user/bin/usp10_test.exe`), so a disagreement is one run
+apart.
 
 ### The Text Services Framework (msctf.dll)
 

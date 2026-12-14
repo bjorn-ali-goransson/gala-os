@@ -301,6 +301,7 @@ const USER_DLLS: &[Dll] = &[
     Dll { package: "winspool", file: "winspool.drv", exported_as: "testwinspool.drv" },
     // DWrite.dll: chrome.dll imports it (BR).
     Dll { package: "dwrite", file: "dwrite.dll", exported_as: "testdwrite.dll" },
+    Dll { package: "usp10", file: "usp10.dll", exported_as: "testusp10.dll" },
     // shcore.dll: the DPI scaling API set (BR).
     Dll { package: "shcore", file: "shcore.dll", exported_as: "testshcore.dll" },
     // dwmapi, wtsapi32, imm32: what chrome.dll asks of them (BR).
@@ -1862,6 +1863,13 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_wininet_test", "x86/secur32.dll", "Windows/SysWOW64"),
     ("wow64_wininet_test", "x86/schannel.dll", "Windows/SysWOW64"),
     ("wow64_wininet_test", "user/bin/wow64_wininet_test.exe", "gala"),
+    ("usp10_test", "ntdll.dll", "Windows/System32"),
+    ("usp10_test", "kernel32.dll", "Windows/System32"),
+    ("usp10_test", "msvcrt.dll", "Windows/System32"),
+    ("usp10_test", "user32.dll", "Windows/System32"),
+    ("usp10_test", "gdi32.dll", "Windows/System32"),
+    ("usp10_test", "usp10.dll", "Windows/System32"),
+    ("usp10_test", "user/bin/usp10_test.exe", "gala"),
     ("gdi32_test", "ntdll.dll", "Windows/System32"),
     ("gdi32_test", "kernel32.dll", "Windows/System32"),
     ("gdi32_test", "msvcrt.dll", "Windows/System32"),
@@ -3381,6 +3389,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // implicit layer key (user/vk_layer_gala): the win32 external
     // memory extension lavapipe has not got.
     ("office_word", "vk_layer_gala.dll", "Windows/System32"),
+    ("office_word", "usp10.dll", "Windows/System32"),
     ("office_word", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
     ("office_word", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("office_word", "user/office_install/uls_logging.regseed", "registry"),
@@ -12283,6 +12292,26 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "aXc",
             "count=2",
             "busybox.exe (pid 4) exited with status 0x00000003",
+        ],
+    },
+    Scenario {
+        // W3: gala's Uniscribe against documented behaviour, for the
+        // fourteen functions Word's wwlib.dll delay-loads
+        // (user/usp10_test/main.c, mingw). The test holds gala to real
+        // Windows' answers, so what it proves is that a program can
+        // itemize, shape, place and draw a line of text and have it
+        // come out the width GDI measures for the same characters.
+        name: "usp10_test",
+        cmdline: "qemu_exit run=usp10_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "usp10_test: ok",
+            // Shaping answered for, with the runs it shaped counted:
+            // the row a program that stops mid-layout is read from.
+            r#"ledger: {"service":"usp10.dll!ScriptShapeOpenType","what":"answered""#,
+            // And the limits it is honest about: no OpenType tables are
+            // read, so the feature query answers with no tags.
+            r#"ledger: {"service":"usp10.dll!ScriptGetFontFeatureTags(no OpenType tables)""#,
         ],
     },
     Scenario {

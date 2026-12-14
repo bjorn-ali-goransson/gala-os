@@ -619,7 +619,82 @@ fn mono(f: &LogFont, weight: i32) -> Metrics {
     }
 }
 
+/// What a text call draws: a character, or one of the font's glyphs
+/// picked by index, as ETO_GLYPH_INDEX text gives them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    Char(char),
+    Glyph(u16),
+}
+
 impl Metrics {
+    /// The glyph the font has for `c`, or 0 where it has none -- what
+    /// GetGlyphIndicesW answers for a character the font lacks, and what
+    /// a glyph index of 0 means everywhere: the font's .notdef. A raster
+    /// font has no glyph table of its own, so its character codes are
+    /// its glyph indices.
+    pub fn glyph_id(&self, c: char) -> u16 {
+        match self.kind {
+            Kind::Mono { .. } => u16::try_from(u32::from(c)).unwrap_or(0),
+            Kind::Selawik { face, .. } => {
+                let Ok(t) = ttf_parser::Face::parse(SELAWIK[face], 0) else { return 0 };
+                t.glyph_index(c).map_or(0, |g| g.0)
+            }
+        }
+    }
+
+    /// A glyph's advance in whole pixels, by index.
+    pub fn advance_of_glyph(&self, id: u16) -> i32 {
+        match self.kind {
+            Kind::Mono { .. } => self.width,
+            Kind::Selawik { face, em64 } => {
+                let Ok(t) = ttf_parser::Face::parse(SELAWIK[face], 0) else { return 0 };
+                let adv = i64::from(t.glyph_hor_advance(ttf_parser::GlyphId(id)).unwrap_or(0));
+                round_div(i64::from(em64) * adv, 64 * i64::from(t.units_per_em()))
+            }
+        }
+    }
+
+    /// A glyph's A, B and C widths: the space before its ink, the ink
+    /// itself and the space after it, which add up to its advance (so
+    /// the three of a run add up to the run's extent, as GDI's do).
+    pub fn abc_of_glyph(&self, id: u16) -> (i32, i32, i32) {
+        let advance = self.advance_of_glyph(id);
+        match self.kind {
+            Kind::Mono { .. } => (0, advance, 0),
+            Kind::Selawik { face, em64 } => {
+                let Ok(t) = ttf_parser::Face::parse(SELAWIK[face], 0) else {
+                    return (0, advance, 0);
+                };
+                let upem = 64 * i64::from(t.units_per_em());
+                let scale = |units: i32| round_div(i64::from(em64) * i64::from(units), upem);
+                let Some(box_) = t.glyph_bounding_box(ttf_parser::GlyphId(id)) else {
+                    // A glyph with no ink (a space) is all advance.
+                    return (0, advance, 0);
+                };
+                let a = scale(i32::from(box_.x_min));
+                let b = scale(i32::from(box_.x_max) - i32::from(box_.x_min));
+                (a, b, advance - a - b)
+            }
+        }
+    }
+
+    /// What a mark advances by.
+    pub fn advance_mark(&self, mark: Mark) -> i32 {
+        match mark {
+            Mark::Char(c) => self.advance(c),
+            Mark::Glyph(id) => self.advance_of_glyph(id),
+        }
+    }
+
+    /// Calls `put` for a mark's pixels, as `glyph` does for a character.
+    pub fn glyph_mark(&self, mark: Mark, put: impl FnMut(i32, i32, u8)) {
+        match mark {
+            Mark::Char(c) => self.glyph(c, put),
+            Mark::Glyph(id) => self.glyph_by_id(id, put),
+        }
+    }
+
     /// Whether every character advances by the same width.
     pub fn fixed(&self) -> bool {
         matches!(self.kind, Kind::Mono { .. })
@@ -642,10 +717,10 @@ impl Metrics {
     }
 
     /// The text's width: the advances added up.
-    pub fn width(&self, text: &[char]) -> i32 {
+    pub fn width(&self, text: &[Mark]) -> i32 {
         match self.kind {
             Kind::Mono { .. } => self.width * text.len() as i32,
-            Kind::Selawik { .. } => text.iter().map(|&c| self.advance(c)).sum(),
+            Kind::Selawik { .. } => text.iter().map(|&c| self.advance_mark(c)).sum(),
         }
     }
 
@@ -688,18 +763,47 @@ impl Metrics {
                 if default_ignorable(c)
                     && ttf_parser::Face::parse(SELAWIK[face], 0)
                         .is_ok_and(|t| t.glyph_index(c).is_none()) => {}
-            Kind::Selawik { face, em64 } => with_glyph(face, em64, c, |g| {
-                let top = self.ascent - g.ymin - g.h;
-                for y in 0..g.h {
-                    for x in 0..g.w {
-                        let a = g.coverage[(y * g.w + x) as usize];
-                        if a != 0 {
-                            put(g.xmin + x + slant(top + y), top + y, a);
-                        }
+            Kind::Selawik { face, em64 } => {
+                // The character's own glyph, or the font's stand-in for
+                // one it has not got (what GDI draws for a missing
+                // character).
+                let id = match ttf_parser::Face::parse(SELAWIK[face], 0) {
+                    Ok(t) => t.glyph_index(c).or_else(|| t.glyph_index('?')).map_or(0, |g| g.0),
+                    Err(_) => return,
+                };
+                self.draw_glyph(face, em64, id, put);
+            }
+        }
+    }
+
+    /// Calls `put(x, y, coverage)` for the font's glyph `id`, as `glyph`
+    /// does for a character: what ETO_GLYPH_INDEX text draws, where the
+    /// program has already chosen the glyphs (through GetGlyphIndicesW,
+    /// or Uniscribe's shaping). A raster font has no glyph table, so its
+    /// indices are character codes.
+    pub fn glyph_by_id(&self, id: u16, put: impl FnMut(i32, i32, u8)) {
+        match self.kind {
+            Kind::Mono { .. } => {
+                self.glyph(char::from_u32(u32::from(id)).unwrap_or('?'), put);
+            }
+            Kind::Selawik { face, em64 } => self.draw_glyph(face, em64, id, put),
+        }
+    }
+
+    /// The rasterizing both of them end in.
+    fn draw_glyph(&self, face: usize, em64: u32, id: u16, mut put: impl FnMut(i32, i32, u8)) {
+        let slant = |y: i32| if self.italic { (self.ascent - y) / 4 } else { 0 };
+        with_glyph(face, em64, id, |g| {
+            let top = self.ascent - g.ymin - g.h;
+            for y in 0..g.h {
+                for x in 0..g.w {
+                    let a = g.coverage[(y * g.w + x) as usize];
+                    if a != 0 {
+                        put(g.xmin + x + slant(top + y), top + y, a);
                     }
                 }
-            }),
-        }
+            }
+        });
     }
 }
 
@@ -734,7 +838,7 @@ pub fn default_ignorable(c: char) -> bool {
 struct Glyph {
     face: u8,
     em64: u32,
-    c: char,
+    id: u16,
     xmin: i32,
     ymin: i32,
     w: i32,
@@ -761,16 +865,16 @@ static CACHE: Cache = Cache {
     glyphs: core::cell::UnsafeCell::new([const { Vec::new() }; BUCKETS]),
 };
 
-/// Runs `f` with glyph `c` of a Selawik weight at an em of `em64` / 64
+/// Runs `f` with glyph `id` of a Selawik weight at an em of `em64` / 64
 /// pixels, rasterized once and kept.
-fn with_glyph(face: usize, em64: u32, c: char, f: impl FnOnce(&Glyph)) {
+fn with_glyph(face: usize, em64: u32, id: u16, f: impl FnOnce(&Glyph)) {
     while CACHE.lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         core::hint::spin_loop();
     }
     // SAFETY: under the lock; nothing below takes it again.
     let (fonts, glyphs) = unsafe { (&mut *CACHE.fonts.get(), &mut *CACHE.glyphs.get()) };
-    let bucket = &mut glyphs[(c as usize ^ ((em64 as usize >> 4) * 31) ^ (face * 7)) % BUCKETS];
-    let found = bucket.iter().position(|g| g.face == face as u8 && g.em64 == em64 && g.c == c);
+    let bucket = &mut glyphs[(id as usize ^ ((em64 as usize >> 4) * 31) ^ (face * 7)) % BUCKETS];
+    let found = bucket.iter().position(|g| g.face == face as u8 && g.em64 == em64 && g.id == id);
     let index = match found {
         Some(i) => Some(i),
         None => {
@@ -779,16 +883,14 @@ fn with_glyph(face: usize, em64: u32, c: char, f: impl FnOnce(&Glyph)) {
                     fontdue::Font::from_bytes(SELAWIK[face], fontdue::FontSettings::default()).ok();
             }
             fonts[face].as_ref().map(|font| {
-                let index = font.lookup_glyph_index(c);
-                let index = if index == 0 { font.lookup_glyph_index('?') } else { index };
-                let (m, coverage) = font.rasterize_indexed(index, em64 as f32 / 64.0);
+                let (m, coverage) = font.rasterize_indexed(id, em64 as f32 / 64.0);
                 if bucket.len() >= PER_BUCKET {
                     bucket.clear();
                 }
                 bucket.push(Glyph {
                     face: face as u8,
                     em64,
-                    c,
+                    id,
                     xmin: m.xmin,
                     ymin: m.ymin,
                     w: m.width as i32,

@@ -27,6 +27,17 @@
  *   StretchBlt doubles.
  * - GetObjectA: a bitmap's BITMAP as GetObjectW's, a font's LOGFONTA (the
  *   face name in ANSI).
+ * - The glyph calls (wwlib.dll's text layout, and Uniscribe's shaping):
+ *   GetGlyphIndicesW gives each character's glyph and counts every
+ *   character asked about; a character no font has a glyph for (U+0590)
+ *   is 0, or 0xffff with GGI_MARK_NONEXISTING_GLYPHS; no characters or
+ *   no buffer is GDI_ERROR. GetCharWidthI gives those glyphs' advances,
+ *   from a list or from a first index; GetCharABCWidthsI splits each
+ *   advance into A, B and C, which add up to it, and the advances add up
+ *   to GetTextExtentPoint32W's extent; GetCharABCWidthsW answers the
+ *   same for a range of characters, through their glyphs. ExtTextOutW
+ *   with ETO_GLYPH_INDEX draws the glyphs the characters would draw --
+ *   the same picture, pixel for pixel.
  * - Fonts: CreateFontIndirectW keeps the LOGFONTW (GetObjectW returns it,
  *   92 bytes); selected into a DC, GetTextMetricsW gives a height of at
  *   least |lfHeight|, internal leading tmHeight - |lfHeight|, ascent +
@@ -1623,6 +1634,111 @@ static void object_quota(void) {
     held[0] = NULL;
 }
 
+
+/* The glyph calls: a character's glyph, a glyph's widths, and text drawn
+ * as glyph indices. Only relations are asserted, never a glyph id or a
+ * width of a particular font: which glyph a face gives a character is
+ * the face's business, and gala realizes Windows' families with its own
+ * (a substitution gdi32 records). */
+static void glyph_calls(void) {
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP bitmap = CreateCompatibleBitmap(GetDC(NULL), 64, 32);
+    HBITMAP old_bitmap = (HBITMAP)SelectObject(dc, bitmap);
+    LOGFONTW lf = {0};
+    HFONT font, old_font;
+    WORD glyphs[4], marked[4];
+    int widths[4], one[4];
+    ABC abc[4], letters[26];
+    SIZE extent;
+    const WCHAR *text = L"Hi";
+    /* U+0590 is unassigned, so no font has a glyph for it. */
+    const WCHAR lacking[2] = {0x0590, 0};
+    int drawn = 0, as_glyphs = 0, x, y, i;
+
+    lf.lfHeight = -16;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lf.lfOutPrecision = OUT_OUTLINE_PRECIS;
+    wcscpy(lf.lfFaceName, L"Segoe UI");
+    font = CreateFontIndirectW(&lf);
+    CHECK(font != NULL);
+    old_font = (HFONT)SelectObject(dc, font);
+
+    /* A character's glyph, for the count of characters asked about. */
+    memset(glyphs, 0xee, sizeof glyphs);
+    CHECK(GetGlyphIndicesW(dc, text, 2, glyphs, 0) == 2);
+    CHECK(glyphs[0] != 0 && glyphs[1] != 0);
+    CHECK(glyphs[0] != glyphs[1]);
+    /* A character the font has not got: 0, the font's .notdef, or 0xffff
+     * when the caller asks to have it marked -- and counted either way. */
+    memset(glyphs + 2, 0xee, 2 * sizeof(WORD));
+    CHECK(GetGlyphIndicesW(dc, lacking, 1, glyphs + 2, 0) == 1);
+    CHECK(glyphs[2] == 0);
+    memset(marked, 0xee, sizeof marked);
+    CHECK(GetGlyphIndicesW(dc, lacking, 1, marked, GGI_MARK_NONEXISTING_GLYPHS) == 1);
+    CHECK(marked[0] == 0xffff);
+    CHECK(GetGlyphIndicesW(dc, text, 0, glyphs, 0) == (DWORD)GDI_ERROR);
+    CHECK(GetGlyphIndicesW(dc, text, 2, NULL, 0) == (DWORD)GDI_ERROR);
+
+    /* Their advances, by index: a list of glyphs, or a run from one. */
+    CHECK(GetGlyphIndicesW(dc, text, 2, glyphs, 0) == 2);
+    memset(widths, 0xee, sizeof widths);
+    CHECK(GetCharWidthI(dc, 0, 2, glyphs, widths));
+    CHECK(widths[0] > 0 && widths[1] > 0);
+    CHECK(widths[0] > widths[1]); /* a proportional face: H is wider than i */
+    memset(one, 0xee, sizeof one);
+    CHECK(GetCharWidthI(dc, glyphs[0], 1, NULL, one));
+    CHECK(one[0] == widths[0]);
+
+    /* A, B and C add up to the advance, and the advances to the extent. */
+    memset(abc, 0xee, sizeof abc);
+    CHECK(GetCharABCWidthsI(dc, 0, 2, glyphs, abc));
+    CHECK(abc[0].abcA + (int)abc[0].abcB + abc[0].abcC == widths[0]);
+    CHECK(abc[1].abcA + (int)abc[1].abcB + abc[1].abcC == widths[1]);
+    CHECK((int)abc[0].abcB > 0 && (int)abc[1].abcB > 0);
+    CHECK(GetTextExtentPoint32W(dc, text, 2, &extent));
+    CHECK(extent.cx == widths[0] + widths[1]);
+
+    /* The same by character, over a range: every letter's widths are its
+     * glyph's. */
+    memset(letters, 0xee, sizeof letters);
+    CHECK(GetCharABCWidthsW(dc, 'A', 'Z', letters));
+    for (i = 0; i < 26; i++) {
+        WCHAR letter[2];
+        WORD id = 0;
+        int advance = 0;
+        letter[0] = (WCHAR)('A' + i);
+        letter[1] = 0;
+        CHECK(GetGlyphIndicesW(dc, letter, 1, &id, 0) == 1);
+        CHECK(GetCharWidthI(dc, 0, 1, &id, &advance));
+        CHECK(letters[i].abcA + (int)letters[i].abcB + letters[i].abcC == advance);
+    }
+
+    /* Text given as glyph indices draws the picture the characters do:
+     * the program has looked the glyphs up itself (what Uniscribe's
+     * shaping hands ScriptTextOut). */
+    SetTextColor(dc, RGB(255, 255, 255));
+    SetBkColor(dc, RGB(0, 0, 0));
+    SetBkMode(dc, TRANSPARENT);
+    PatBlt(dc, 0, 0, 64, 32, BLACKNESS);
+    CHECK(ExtTextOutW(dc, 0, 0, 0, NULL, text, 2, NULL));
+    for (y = 0; y < 24; y++)
+        for (x = 0; x < 40; x++)
+            if (GetPixel(dc, x, y) != 0) drawn++;
+    PatBlt(dc, 0, 0, 64, 32, BLACKNESS);
+    CHECK(ExtTextOutW(dc, 0, 0, ETO_GLYPH_INDEX, NULL, (const WCHAR *)glyphs, 2, NULL));
+    for (y = 0; y < 24; y++)
+        for (x = 0; x < 40; x++)
+            if (GetPixel(dc, x, y) != 0) as_glyphs++;
+    CHECK(drawn > 0);
+    CHECK(as_glyphs == drawn);
+
+    SelectObject(dc, old_font);
+    CHECK(DeleteObject(font));
+    SelectObject(dc, old_bitmap);
+    CHECK(DeleteObject(bitmap));
+    CHECK(DeleteDC(dc));
+}
+
 int main(void) {
     CHECK(MulDiv(10, 3, 4) == 8 && MulDiv(-10, 3, 4) == -8 && MulDiv(9, 96, 72) == 12);
     CHECK(MulDiv(1, 1, 0) == -1 && MulDiv(0x7fffffff, 2, 1) == -1 && MulDiv(7, 1, 2) == 4);
@@ -1646,6 +1762,7 @@ int main(void) {
     null_brush();
     font_families();
     outline_metrics();
+    glyph_calls();
     printf("gdi32_test: ok\n");
     return 0;
 }
