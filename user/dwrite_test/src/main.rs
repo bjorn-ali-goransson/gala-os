@@ -290,6 +290,7 @@ unsafe extern "system" {
     fn CreateCompatibleDC(dc: *mut c_void) -> *mut c_void;
     fn DeleteDC(dc: *mut c_void) -> i32;
     fn CreateFontIndirectW(lf: *const LogFont) -> *mut c_void;
+    fn GetTextFaceW(dc: *mut c_void, count: i32, out: *mut u16) -> i32;
     fn SelectObject(dc: *mut c_void, o: *mut c_void) -> *mut c_void;
     fn DeleteObject(o: *mut c_void) -> i32;
     fn GetTextMetricsW(dc: *mut c_void, tm: *mut TextMetricW) -> i32;
@@ -401,18 +402,24 @@ fn out(text: &[u8]) {
     };
 }
 
-fn fail(n: u32) -> ! {
-    let mut line = *b"dwrite_test: check 00 failed\r\n";
+fn fail(n: u32, line_number: u32) -> ! {
+    let mut line = *b"dwrite_test: check 00 (line 00000) failed\r\n";
     line[19] = b'0' + (n / 10) as u8;
     line[20] = b'0' + (n % 10) as u8;
+    let mut rest = line_number;
+    for c in line[28..33].iter_mut().rev() {
+        *c = b'0' + (rest % 10) as u8;
+        rest /= 10;
+    }
     out(&line);
     // SAFETY: ends the process.
     unsafe { ExitProcess(n) }
 }
 
+#[track_caller]
 fn check(ok: bool, n: u32) {
     if !ok {
-        fail(n);
+        fail(n, core::panic::Location::caller().line());
     }
 }
 
@@ -2948,6 +2955,88 @@ fn tests() {
             51,
         );
         check(face_to_logfont(interop, core::ptr::null_mut(), &mut face_lf) == E_INVALIDARG, 51);
+
+        // 52. CreateFontFaceFromHdc (6): the face of the font a device
+        // context has selected, which is how a program that lays its
+        // text out through GDI hands DirectWrite the font GDI chose.
+        // Word's start-up asks for one once its window's text is being
+        // laid out, and asks again for every font it measures. The
+        // family is the one the collection answered with (step 50), at a
+        // real pixel size, so the test says the same thing on a host
+        // whose Arial is Selawik.
+        let face_from_hdc: extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut *mut c_void,
+        ) -> HResult = method(interop, 6);
+        let dc = CreateCompatibleDC(core::ptr::null_mut());
+        check(!dc.is_null(), 52);
+        let mut hdc_lf = LogFont::EMPTY;
+        hdc_lf.height = -16;
+        hdc_lf.charset = 1;
+        hdc_lf.out_precision = 8;
+        for (c, name) in hdc_lf.face_name.iter_mut().zip(chars(&family_text)) {
+            *c = *name;
+        }
+        let gdi_font = CreateFontIndirectW(&hdc_lf);
+        check(!gdi_font.is_null(), 52);
+        let stock = SelectObject(dc, gdi_font);
+
+        // What Windows answers (measured): the face of a TrueType font
+        // is S_OK and a TrueType face of the same font the collection
+        // holds -- the same glyph for A, and a LOGFONT naming the same
+        // family. The stock font a fresh context has is a bitmap font,
+        // which has no face to hand over: DWRITE_E_FILEFORMAT. A NULL
+        // context and a NULL output are both E_INVALIDARG, not
+        // E_POINTER, and a refused call leaves the output NULL.
+        let mut hdc_face: *mut c_void = core::ptr::null_mut();
+        check(face_from_hdc(interop, dc, &mut hdc_face) == 0 && !hdc_face.is_null(), 52);
+        let hdc_face_type: GetU32 = method(hdc_face, 3);
+        check(hdc_face_type(hdc_face) == 1, 52); // DWRITE_FONT_FACE_TYPE_TRUETYPE
+        let hdc_indices: extern "system" fn(*mut c_void, *const u32, u32, *mut u16) -> HResult =
+            method(hdc_face, 11);
+        let letter = u32::from(b'A');
+        let mut hdc_glyph = 0u16;
+        check(hdc_indices(hdc_face, &letter, 1, &mut hdc_glyph) == 0, 52);
+        check(hdc_glyph == glyph, 52);
+        let mut back = LogFont::EMPTY;
+        check(face_to_logfont(interop, hdc_face, &mut back) == 0, 52);
+        check(chars(&back.face_name) == chars(&family_text), 52);
+        drop_com(hdc_face);
+
+        // The context's own stock font. Whether it has a face at all
+        // is the one thing here that differs between systems, and it
+        // differs in GDI and not in DirectWrite: Windows' stock font is
+        // the System bitmap font, which has no outline data and whose
+        // family the font collection therefore does not hold, while
+        // gala's GDI has no bitmap fonts and realizes every font as an
+        // outline family. So the assertion is the rule both follow --
+        // the call hands over a face exactly when the collection answers
+        // to the family GDI realized, and refuses with
+        // DWRITE_E_FILEFORMAT when it does not, leaving the output NULL.
+        SelectObject(dc, stock);
+        let mut realized = [0u16; 64];
+        check(GetTextFaceW(dc, 64, realized.as_mut_ptr()) > 0, 52);
+        let mut stock_index = 0u32;
+        let mut stock_exists = 0i32;
+        check(find(collection, realized.as_ptr(), &mut stock_index, &mut stock_exists) == 0, 52);
+        let mut stock_face: *mut c_void = core::ptr::null_mut();
+        let hr_stock = face_from_hdc(interop, dc, &mut stock_face);
+        if stock_exists != 0 {
+            check(hr_stock == 0 && !stock_face.is_null(), 52);
+            drop_com(stock_face);
+            stock_face = core::ptr::null_mut();
+        } else {
+            check(hr_stock == DWRITE_E_FILEFORMAT, 52);
+        }
+        check(stock_face.is_null(), 52);
+        let mut no_face: *mut c_void = core::ptr::null_mut();
+        check(face_from_hdc(interop, core::ptr::null_mut(), &mut no_face) == E_INVALIDARG, 52);
+        check(no_face.is_null(), 52);
+        check(face_from_hdc(interop, dc, core::ptr::null_mut()) == E_INVALIDARG, 52);
+        check(DeleteObject(gdi_font) != 0, 52);
+        check(DeleteDC(dc) != 0, 52);
+
         drop_com(interop);
 
         // 15. The text layout (CreateTextLayout, 18;
