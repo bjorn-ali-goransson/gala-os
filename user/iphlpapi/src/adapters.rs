@@ -8,10 +8,12 @@
 //! loopback left out. Each: AdapterName the interface's GUID as
 //! `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`, Description and the MAC as
 //! GetIfEntry2 gives them, Index and ComboIndex the interface index,
-//! Type MIB_IF_TYPE_ETHERNET, DhcpEnabled FALSE (gala's address is
-//! static), CurrentIpAddress NULL (reserved), the address and its mask,
-//! the default gateway with mask 255.255.255.255 (0.0.0.0 when there is
-//! none), the DHCP and WINS servers empty, no lease.
+//! Type MIB_IF_TYPE_ETHERNET, DhcpEnabled as the address came (static,
+//! or from DHCP with `net=dhcp`), CurrentIpAddress NULL (reserved), the
+//! address and its mask (0.0.0.0 before DHCP has given one), the default
+//! gateway with mask 255.255.255.255 (0.0.0.0 when there is none), the
+//! DHCP server (mask 255.255.255.255) and the lease obtained and expiring
+//! (time_t) when there is a lease, the WINS servers empty.
 //!
 //! The structures have pointers, so their layout is the caller's width:
 //! `repr(C)` with `usize` pointers, held to the SDK header's offsets for
@@ -21,6 +23,14 @@
 //! #57).
 
 use crate::tables::{IF_TYPE_SOFTWARE_LOOPBACK, Interface, interfaces};
+
+/// NT system time at 1970-01-01 (time_t 0).
+const UNIX_EPOCH_NT: u64 = 116_444_736_000_000_000;
+
+/// An NT system time as time_t (0 stays 0: no lease).
+fn time_t(nt: u64) -> LeaseTime {
+    if nt == 0 { 0 } else { (nt.saturating_sub(UNIX_EPOCH_NT) / 10_000_000) as LeaseTime }
+}
 
 const NO_ERROR: u32 = 0;
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -87,7 +97,7 @@ const _: () = {
 };
 
 /// `a.b.c.d` with its NUL into a 16-byte IP_ADDRESS_STRING.
-fn dotted(ip: [u8; 4]) -> [u8; 16] {
+pub(crate) fn dotted(ip: [u8; 4]) -> [u8; 16] {
     let mut out = [0u8; 16];
     let mut n = 0;
     for (k, &b) in ip.iter().enumerate() {
@@ -116,7 +126,7 @@ fn addr_string(ip: [u8; 4], mask: [u8; 4]) -> IpAddrString {
 }
 
 /// The GUID (memory order) as `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`.
-fn guid_text(g: [u8; 16]) -> [u8; 39] {
+pub(crate) fn guid_text(g: [u8; 16]) -> [u8; 39] {
     let mut out = [0u8; 39];
     let mut n = 0;
     let mut put = |b: u8| {
@@ -155,16 +165,20 @@ fn adapter(i: &Interface) -> IpAdapterInfo {
         address: i.mac,
         index: i.index,
         if_type: TYPE_ETHERNET,
-        dhcp_enabled: 0,
+        dhcp_enabled: u32::from(i.dhcp()),
         current_ip_address: 0,
         ip_address_list: addr_string(i.ipv4, mask.to_be_bytes()),
         gateway_list: addr_string(i.gateway, [255; 4]),
-        dhcp_server: none,
+        dhcp_server: if i.lease_left().is_some() {
+            addr_string(i.dhcp_server, [255; 4])
+        } else {
+            none
+        },
         have_wins: 0,
         primary_wins_server: none,
         secondary_wins_server: none,
-        lease_obtained: 0,
-        lease_expires: 0,
+        lease_obtained: time_t(i.lease_obtained),
+        lease_expires: time_t(i.lease_expires),
     }
 }
 

@@ -52,6 +52,7 @@ mod alloc_audit;
 mod clockcheck;
 mod diskimage;
 mod feed;
+mod fromwindows;
 mod galavm;
 mod gentrace;
 mod lint;
@@ -938,6 +939,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("iphlpapi_test", "ntdll.dll", "Windows/System32"),
     ("iphlpapi_test", "kernel32.dll", "Windows/System32"),
     ("iphlpapi_test", "iphlpapi.dll", "Windows/System32"),
+    ("dhcp_test", "ntdll.dll", "Windows/System32"),
+    ("dhcp_test", "kernel32.dll", "Windows/System32"),
+    ("dhcp_test", "iphlpapi.dll", "Windows/System32"),
     ("keyed_event_test", "ntdll.dll", "Windows/System32"),
     ("keyed_event_test", "kernel32.dll", "Windows/System32"),
     ("registry_test", "ntdll.dll", "Windows/System32"),
@@ -4042,6 +4046,7 @@ const USER_PROGRAMS: &[&str] = &[
     "actctx_test",
     "keyed_event_test",
     "iphlpapi_test",
+    "dhcp_test",
     "afd_poll_test",
     "dirchange_test",
     "win32_misc_test",
@@ -4654,6 +4659,12 @@ fn main() -> ExitCode {
             eprintln!("xtask: {e}");
             ExitCode::from(hotswap::EXIT_HOT_SWAPPED)
         }
+        // The same for a run that shipped Windows' own DLLs
+        // (fromwindows.rs).
+        Err(e) if e.starts_with(fromwindows::NOT_A_REAL_RUN) => {
+            eprintln!("xtask: {e}");
+            ExitCode::from(fromwindows::EXIT_FROM_WINDOWS)
+        }
         Err(e) => {
             eprintln!("xtask: error: {e}");
             ExitCode::FAILURE
@@ -4717,8 +4728,28 @@ fn boot_test_command(release: bool, args: &[String]) -> Result {
     if let Some(dlls) = &hotswap {
         eprint!("{}", hotswap::banner(dlls));
     }
+    // Windows' own DLLs in place of gala's, which is no more a pass than
+    // a hot swap is: the banner is printed around the run and the status
+    // of a scenario that printed what it expects is its own.
+    let from_windows = fromwindows::parse_flag(args)?;
+    if let Some(dlls) = &from_windows {
+        eprint!("{}", fromwindows::banner(dlls));
+        fromwindows::set(dlls);
+    }
     snapshot::set_request(request);
     let result = boot_tests(release, filter.as_ref());
+    if let Some(dlls) = &from_windows {
+        eprint!("{}", fromwindows::banner(dlls));
+        return match result {
+            Ok(()) => Err(format!(
+                "{}: the scenario printed what it expects with {} from Windows; this is no pass                  (exit status {}): what gala's own DLL does is what a pull request needs",
+                fromwindows::NOT_A_REAL_RUN,
+                fromwindows::label(dlls),
+                fromwindows::EXIT_FROM_WINDOWS
+            )),
+            Err(e) => Err(format!("{e} (a run on Windows' own DLLs: not a real run)")),
+        };
+    }
     match hotswap {
         None => result,
         // Never a pass: what the scenario printed is told apart from a
@@ -5491,6 +5522,10 @@ fn make_iso_unchecked(
             }
             None => (built_dll(file), file),
         };
+        // `--from-windows`: Microsoft's own copy of this DLL where
+        // gala's would go, for a run that places a gap above the kernel
+        // or below it (fromwindows.rs; never a pass).
+        let source = fromwindows::source(file).unwrap_or(source);
         let dest = boot.join(&rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("creating {parent:?}: {e}"))?;
@@ -9693,6 +9728,20 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=iphlpapi_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["iphlpapi_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // WF layer 1: the card's address from DHCP. QEMU's user network
+        // is moved to 10.0.3.0/24 (`DHCP_SCENARIOS`), so an address in it
+        // can only have come from the DHCP server.
+        name: "dhcp_test",
+        cmdline: "qemu_exit net=dhcp run=dhcp_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2",
+            "dhcp_test: address 10.0.3.15/24 gateway 10.0.3.2 dns 10.0.3.3 server 10.0.3.2",
+            "dhcp_test: ok",
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // P1 (Elasticsearch): keyed events (the JDK's wepoll selector).
@@ -20030,6 +20079,8 @@ fn run_vm_once(
         add_host_page_net(&mut cmd, &iso.with_extension("serve.log"))?;
     } else if CARD_SCENARIOS.contains(&iso_scenario(iso)) {
         add_card(&mut cmd);
+    } else if DHCP_SCENARIOS.contains(&iso_scenario(iso)) {
+        add_dhcp_card(&mut cmd);
     }
     if let Some(disk) = disk {
         add_disk(&mut cmd, disk, disk_controller(iso_scenario(iso)));
@@ -25120,6 +25171,18 @@ const CARD_SCENARIOS: &[&str] = &["arm_boot"];
 /// A virtio-net card on QEMU's user network, nothing forwarded to it.
 fn add_card(cmd: &mut Command) {
     cmd.args(["-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0"]);
+}
+
+/// Scenarios whose card is on QEMU's user network moved to 10.0.3.0/24
+/// (its DHCP server then hands out 10.0.3.15, the gateway and server
+/// 10.0.3.2, DNS 10.0.3.3): the kernel's static 10.0.2.15 is outside
+/// it, so the scenario works only with the address DHCP gave
+/// (`add_dhcp_card`; ROADMAP WF layer 1).
+const DHCP_SCENARIOS: &[&str] = &["dhcp_test"];
+
+/// A virtio-net card on QEMU's user network at 10.0.3.0/24.
+fn add_dhcp_card(cmd: &mut Command) {
+    cmd.args(["-netdev", "user,id=n0,net=10.0.3.0/24", "-device", "virtio-net-pci,netdev=n0"]);
 }
 
 /// Scenarios whose guest fetches `http://10.0.2.100/` from the host
