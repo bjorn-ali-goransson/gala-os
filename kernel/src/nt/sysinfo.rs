@@ -57,11 +57,18 @@ pub fn query_performance_counter_information() -> [u8; 12] {
 /// iphlpapi.dll. Windows' iphlpapi asks its NSI driver, whose interface
 /// is undocumented; this one is documented in docs/ARCHITECTURE.md
 /// ("Network interfaces"). Records of `INTERFACE_RECORD` bytes: index,
-/// IFTYPE, MTU, MAC length (u32 each), MAC (8 bytes), IPv4 address (4),
-/// prefix length (u32), NetLuidIndex (u32), IPv4 default gateway (4;
-/// 0.0.0.0: none).
+/// IFTYPE, MTU, MAC length (u32 each), MAC (8 bytes), IPv4 address (4;
+/// 0.0.0.0: none yet), prefix length (u32), NetLuidIndex (u32), IPv4
+/// default gateway (4; 0.0.0.0: none), flags (u32: bit 0 the address is
+/// DHCP's, bit 1 a lease is held), the DHCP server (4), the DNS servers'
+/// count (u32) and up to three (4 each), the lease obtained and expiring
+/// (NT system time, u64 each; 0 without a lease).
 pub const GALA_NETWORK_INTERFACES: u32 = 0x6761_0001;
-pub const INTERFACE_RECORD: usize = 40;
+pub const INTERFACE_RECORD: usize = 80;
+
+/// INTERFACE_RECORD's flags.
+pub const INTERFACE_DHCP: u32 = 1;
+pub const INTERFACE_LEASE: u32 = 2;
 
 /// gala's own class (not Windows'): the sessions that exist, for gala's
 /// wtsapi32.dll (Windows' asks its Remote Desktop service over RPC).
@@ -94,6 +101,12 @@ pub struct Interface {
     pub prefix: u32,
     pub luid_index: u32,
     pub gateway: [u8; 4],
+    pub flags: u32,
+    pub dhcp_server: [u8; 4],
+    pub dns: [[u8; 4]; 3],
+    pub dns_count: u32,
+    pub lease_obtained: u64,
+    pub lease_expires: u64,
 }
 
 /// The loopback interface (always) and the card's, if `ethernet`: index 1
@@ -112,10 +125,20 @@ pub fn interfaces(
             prefix: 8,
             luid_index: 0,
             gateway: [0; 4],
+            flags: 0,
+            dhcp_server: [0; 4],
+            dns: [[0; 4]; 3],
+            dns_count: 0,
+            lease_obtained: 0,
+            lease_expires: 0,
         }),
         None,
     ];
     if let Some(e) = ethernet {
+        let mut flags = if e.dhcp { INTERFACE_DHCP } else { 0 };
+        if e.lease.is_some() {
+            flags |= INTERFACE_LEASE;
+        }
         list[1] = Some(Interface {
             index: 2,
             if_type: 6, // IF_TYPE_ETHERNET_CSMACD
@@ -126,6 +149,12 @@ pub fn interfaces(
             prefix: u32::from(e.prefix),
             luid_index: 32768, // the first Ethernet interface's
             gateway: e.gateway,
+            flags,
+            dhcp_server: e.lease.map_or([0; 4], |l| l.server),
+            dns: e.dns,
+            dns_count: e.dns_count.min(3) as u32,
+            lease_obtained: e.lease.map_or(0, |l| l.obtained),
+            lease_expires: e.lease.map_or(0, |l| l.expires()),
         });
     }
     let mut out = [0u8; 2 * INTERFACE_RECORD];
@@ -141,6 +170,14 @@ pub fn interfaces(
         r[28..32].copy_from_slice(&i.prefix.to_le_bytes());
         r[32..36].copy_from_slice(&i.luid_index.to_le_bytes());
         r[36..40].copy_from_slice(&i.gateway);
+        r[40..44].copy_from_slice(&i.flags.to_le_bytes());
+        r[44..48].copy_from_slice(&i.dhcp_server);
+        r[48..52].copy_from_slice(&i.dns_count.to_le_bytes());
+        for (k, d) in i.dns.iter().enumerate() {
+            r[52 + 4 * k..56 + 4 * k].copy_from_slice(d);
+        }
+        r[64..72].copy_from_slice(&i.lease_obtained.to_le_bytes());
+        r[72..80].copy_from_slice(&i.lease_expires.to_le_bytes());
         n += 1;
     }
     (out, n * INTERFACE_RECORD)

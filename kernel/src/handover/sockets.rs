@@ -93,6 +93,9 @@ pub mod request_kind {
     pub const RECV_FROM: u32 = 6;
     /// A datagram send, with its destination (version 2).
     pub const SEND_TO: u32 = 7;
+    /// A wait for the next address change (GALA_IOCTL_AFD_ADDRESS_CHANGE;
+    /// nothing else: it waits for the next change in the next kernel).
+    pub const ADDRESS_CHANGE: u32 = 8;
 }
 
 const NONE32: u32 = u32::MAX;

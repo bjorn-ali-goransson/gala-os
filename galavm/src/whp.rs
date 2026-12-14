@@ -1,0 +1,554 @@
+//! galavm's Windows backend: the machine on Windows Hypervisor Platform
+//! (`WinHvPlatform.dll`, the `WHv*` API Hyper-V offers programs; ROADMAP
+//! HV step 2). The hypervisor emulates every processor's local APIC (in
+//! x2APIC mode: the kernel's timer and IPIs); port I/O comes back here,
+//! and unlike KVM the instruction is left to the program: `portio`
+//! emulates it, string instructions included, and RIP is moved past it
+//! here.
+//!
+//! WinHvPlatform.dll is loaded when the machine starts, not imported:
+//! it exists only where the Windows Hypervisor Platform feature is on,
+//! and an import would stop galavm.exe from starting at all without it,
+//! where this says what to turn on.
+//!
+//! From Microsoft's documentation; what it does not say is checked and
+//! logged on the way (HV step 2's open points in ROADMAP).
+
+// windows-sys names the WHv constants as Microsoft's headers do.
+#![allow(non_upper_case_globals)]
+
+use std::io::Write;
+
+use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+use windows_sys::Win32::System::Hypervisor::*;
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+};
+use windows_sys::core::HRESULT;
+
+use crate::boot::Entry;
+use crate::devices::{Action, Ports};
+use crate::memory::Ram;
+use crate::portio;
+use crate::whpbits;
+
+/// Host memory for the guest's RAM: committed, zeroed by Windows, its
+/// pages made on first touch.
+pub struct Mapping {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: the allocation is owned by one `Mapping` and only reached
+// through it (or by the guest, which runs on this thread).
+unsafe impl Send for Mapping {}
+
+impl Mapping {
+    pub fn new(len: usize) -> Result<Mapping, String> {
+        // SAFETY: a fresh allocation; the result is checked.
+        let ptr = unsafe {
+            VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        };
+        if ptr.is_null() {
+            return Err(format!(
+                "allocating {} MiB for the guest's RAM failed: {}",
+                len >> 20,
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Mapping { ptr: ptr.cast(), len })
+    }
+}
+
+impl AsMut<[u8]> for Mapping {
+    fn as_mut(&mut self) -> &mut [u8] {
+        // SAFETY: our allocation of `len` bytes, alive as long as `self`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: the allocation made in `new`, released once.
+        unsafe { VirtualFree(self.ptr.cast(), 0, MEM_RELEASE) };
+    }
+}
+
+type Partition = WHV_PARTITION_HANDLE;
+
+/// The WinHvPlatform.dll functions galavm calls, looked up by name.
+type GetCapability = unsafe extern "system" fn(
+    WHV_CAPABILITY_CODE,
+    *mut core::ffi::c_void,
+    u32,
+    *mut u32,
+) -> HRESULT;
+type CreatePartition = unsafe extern "system" fn(*mut Partition) -> HRESULT;
+type SetupPartition = unsafe extern "system" fn(Partition) -> HRESULT;
+type DeletePartition = unsafe extern "system" fn(Partition) -> HRESULT;
+type SetPartitionProperty = unsafe extern "system" fn(
+    Partition,
+    WHV_PARTITION_PROPERTY_CODE,
+    *const core::ffi::c_void,
+    u32,
+) -> HRESULT;
+type MapGpaRange = unsafe extern "system" fn(
+    Partition,
+    *const core::ffi::c_void,
+    u64,
+    u64,
+    WHV_MAP_GPA_RANGE_FLAGS,
+) -> HRESULT;
+type CreateVirtualProcessor = unsafe extern "system" fn(Partition, u32, u32) -> HRESULT;
+type DeleteVirtualProcessor = unsafe extern "system" fn(Partition, u32) -> HRESULT;
+type RunVirtualProcessor =
+    unsafe extern "system" fn(Partition, u32, *mut core::ffi::c_void, u32) -> HRESULT;
+type GetRegisters = unsafe extern "system" fn(
+    Partition,
+    u32,
+    *const WHV_REGISTER_NAME,
+    u32,
+    *mut WHV_REGISTER_VALUE,
+) -> HRESULT;
+type SetRegisters = unsafe extern "system" fn(
+    Partition,
+    u32,
+    *const WHV_REGISTER_NAME,
+    u32,
+    *const WHV_REGISTER_VALUE,
+) -> HRESULT;
+
+struct Api {
+    module: HMODULE,
+    get_capability: GetCapability,
+    create_partition: CreatePartition,
+    setup_partition: SetupPartition,
+    delete_partition: DeletePartition,
+    set_partition_property: SetPartitionProperty,
+    map_gpa_range: MapGpaRange,
+    create_virtual_processor: CreateVirtualProcessor,
+    delete_virtual_processor: DeleteVirtualProcessor,
+    run_virtual_processor: RunVirtualProcessor,
+    get_registers: GetRegisters,
+    set_registers: SetRegisters,
+}
+
+/// Where the Windows Hypervisor Platform is turned on, for the errors
+/// that say it is not.
+const TURN_ON: &str = "turn on the Windows feature \"Windows Hypervisor Platform\" \
+     (optionalfeatures.exe, or as administrator: dism /online /enable-feature \
+     /featurename:HypervisorPlatform) and restart; virtualization must be on in \
+     the firmware's settings";
+
+impl Api {
+    fn load() -> Result<Api, String> {
+        let name: Vec<u16> = "WinHvPlatform.dll\0".encode_utf16().collect();
+        // SAFETY: a NUL-terminated name; System32 only, so no other copy
+        // of the DLL is picked up.
+        let module = unsafe { LoadLibraryExW(name.as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if module == 0 {
+            return Err(format!(
+                "WinHvPlatform.dll: {} -- {TURN_ON}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        macro_rules! function {
+            ($name:literal, $ty:ty) => {{
+                // SAFETY: a NUL-terminated name in a module we loaded.
+                let f = unsafe { GetProcAddress(module, concat!($name, "\0").as_ptr()) };
+                let Some(f) = f else {
+                    return Err(format!("WinHvPlatform.dll has no {}", $name));
+                };
+                // SAFETY: the function of that name has the signature of
+                // the field it is stored in (Microsoft's declaration, as
+                // windows-sys gives it).
+                unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(f) }
+            }};
+        }
+        Ok(Api {
+            module,
+            get_capability: function!("WHvGetCapability", GetCapability),
+            create_partition: function!("WHvCreatePartition", CreatePartition),
+            setup_partition: function!("WHvSetupPartition", SetupPartition),
+            delete_partition: function!("WHvDeletePartition", DeletePartition),
+            set_partition_property: function!("WHvSetPartitionProperty", SetPartitionProperty),
+            map_gpa_range: function!("WHvMapGpaRange", MapGpaRange),
+            create_virtual_processor: function!(
+                "WHvCreateVirtualProcessor",
+                CreateVirtualProcessor
+            ),
+            delete_virtual_processor: function!(
+                "WHvDeleteVirtualProcessor",
+                DeleteVirtualProcessor
+            ),
+            run_virtual_processor: function!("WHvRunVirtualProcessor", RunVirtualProcessor),
+            get_registers: function!("WHvGetVirtualProcessorRegisters", GetRegisters),
+            set_registers: function!("WHvSetVirtualProcessorRegisters", SetRegisters),
+        })
+    }
+
+    /// A capability's first eight bytes (each galavm reads fits).
+    fn capability(&self, code: WHV_CAPABILITY_CODE) -> Result<u64, String> {
+        let mut value = 0u64;
+        let mut written = 0u32;
+        // SAFETY: an 8-byte buffer and its size.
+        let hr =
+            unsafe { (self.get_capability)(code, (&raw mut value).cast(), 8, &raw mut written) };
+        check(hr, "WHvGetCapability")?;
+        Ok(value)
+    }
+}
+
+impl Drop for Api {
+    fn drop(&mut self) {
+        // SAFETY: the module `load` loaded, freed once.
+        unsafe { FreeLibrary(self.module) };
+    }
+}
+
+fn check(hr: HRESULT, what: &str) -> Result<(), String> {
+    if hr < 0 { Err(format!("{what} failed: HRESULT {:#010x}", hr as u32)) } else { Ok(()) }
+}
+
+/// A partition, deleted with its processor when dropped.
+struct Machine<'a> {
+    api: &'a Api,
+    partition: Partition,
+    vp: bool,
+}
+
+impl Drop for Machine<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the partition and processor `run` made, deleted once.
+        unsafe {
+            if self.vp {
+                (self.api.delete_virtual_processor)(self.partition, 0);
+            }
+            (self.api.delete_partition)(self.partition);
+        }
+    }
+}
+
+impl Machine<'_> {
+    fn property<T>(
+        &self,
+        code: WHV_PARTITION_PROPERTY_CODE,
+        value: &T,
+        what: &str,
+    ) -> Result<(), String> {
+        // SAFETY: `value` is the property's type, its size given.
+        let hr = unsafe {
+            (self.api.set_partition_property)(
+                self.partition,
+                code,
+                (value as *const T).cast(),
+                size_of::<T>() as u32,
+            )
+        };
+        check(hr, what)
+    }
+
+    fn set(
+        &self,
+        names: &[WHV_REGISTER_NAME],
+        values: &[WHV_REGISTER_VALUE],
+    ) -> Result<(), String> {
+        // SAFETY: as many values as names.
+        let hr = unsafe {
+            (self.api.set_registers)(
+                self.partition,
+                0,
+                names.as_ptr(),
+                names.len() as u32,
+                values.as_ptr(),
+            )
+        };
+        check(hr, "WHvSetVirtualProcessorRegisters")
+    }
+
+    fn get<const N: usize>(&self, names: [WHV_REGISTER_NAME; N]) -> Result<[u64; N], String> {
+        // SAFETY: a zeroed register value is a valid union value.
+        let mut values: [WHV_REGISTER_VALUE; N] = unsafe { std::mem::zeroed() };
+        // SAFETY: as many values as names.
+        let hr = unsafe {
+            (self.api.get_registers)(
+                self.partition,
+                0,
+                names.as_ptr(),
+                N as u32,
+                values.as_mut_ptr(),
+            )
+        };
+        check(hr, "WHvGetVirtualProcessorRegisters")?;
+        // SAFETY: each of these registers is a 64-bit value.
+        Ok(values.map(|v| unsafe { v.Reg64 }))
+    }
+
+    /// Where the processor was, for a failure's message.
+    fn state(&self) -> String {
+        let names = [
+            WHvX64RegisterRip,
+            WHvX64RegisterRsp,
+            WHvX64RegisterRflags,
+            WHvX64RegisterCr0,
+            WHvX64RegisterCr2,
+            WHvX64RegisterCr3,
+            WHvX64RegisterCr4,
+            WHvX64RegisterEfer,
+        ];
+        match self.get(names) {
+            Ok([rip, rsp, rflags, cr0, cr2, cr3, cr4, efer]) => format!(
+                "rip {rip:#x} rsp {rsp:#x} rflags {rflags:#x} cr0 {cr0:#x} cr2 {cr2:#x} \
+                 cr3 {cr3:#x} cr4 {cr4:#x} efer {efer:#x}"
+            ),
+            Err(e) => format!("registers unreadable ({e})"),
+        }
+    }
+}
+
+fn segment(selector: u16, attributes: u16, limit: u32) -> WHV_REGISTER_VALUE {
+    // SAFETY: a zeroed register value is a valid union value.
+    let mut v: WHV_REGISTER_VALUE = unsafe { std::mem::zeroed() };
+    v.Segment.Base = 0;
+    v.Segment.Limit = limit;
+    v.Segment.Selector = selector;
+    v.Segment.Anonymous.Attributes = attributes;
+    v
+}
+
+fn reg64(value: u64) -> WHV_REGISTER_VALUE {
+    // SAFETY: as above.
+    let mut v: WHV_REGISTER_VALUE = unsafe { std::mem::zeroed() };
+    v.Reg64 = value;
+    v
+}
+
+fn table(base: u64, limit: u16) -> WHV_REGISTER_VALUE {
+    // SAFETY: as above.
+    let mut v: WHV_REGISTER_VALUE = unsafe { std::mem::zeroed() };
+    v.Table.Base = base;
+    v.Table.Limit = limit;
+    v
+}
+
+/// Whether the Windows Hypervisor Platform can run galavm here, and if
+/// not, what to turn on (`galavm --probe`).
+pub fn probe() -> Result<String, String> {
+    let api = Api::load()?;
+    if api.capability(WHvCapabilityCodeHypervisorPresent)? & 0xffff_ffff == 0 {
+        return Err(format!("the Windows hypervisor is not running -- {TURN_ON}"));
+    }
+    let features = api.capability(WHvCapabilityCodeFeatures)?;
+    if !whpbits::local_apic_emulation(features) {
+        return Err(format!(
+            "this Windows hypervisor does not emulate local APICs (features {features:#x}): \
+             galavm needs it for the kernel's timer"
+        ));
+    }
+    Ok(format!(
+        "Windows Hypervisor Platform present, local APIC emulation (features {features:#x})"
+    ))
+}
+
+/// Runs the machine until the guest exits through isa-debug-exit (its
+/// status) or the machine fails (the reason, with the processor's state).
+pub fn run(
+    ram: &mut Ram,
+    entry: &Entry,
+    ports: &mut Ports,
+    log: &mut dyn Write,
+) -> Result<i32, String> {
+    let api = Api::load()?;
+    let _ = writeln!(log, "galavm: WHP: {}", probe()?);
+    let mut partition: Partition = 0;
+    // SAFETY: an out pointer to a handle.
+    check(unsafe { (api.create_partition)(&raw mut partition) }, "WHvCreatePartition")?;
+    let mut m = Machine { api: &api, partition, vp: false };
+    m.property(WHvPartitionPropertyCodeProcessorCount, &1u32, "the processor count")?;
+    // The kernel finds x2APIC in CPUID and drives its APIC through MSRs.
+    m.property(
+        WHvPartitionPropertyCodeLocalApicEmulationMode,
+        &WHvX64LocalApicEmulationModeX2Apic,
+        "x2APIC emulation",
+    )?;
+    // SAFETY: the partition made above.
+    check(unsafe { (api.setup_partition)(m.partition) }, "WHvSetupPartition")?;
+    let host = ram.host().as_mut_ptr();
+    for (gpa, off, len) in ram.ranges() {
+        let flags = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute;
+        // SAFETY: inside the host allocation (ranges cover it), which
+        // outlives the partition (dropped at the end of this function).
+        let hr = unsafe {
+            (api.map_gpa_range)(m.partition, host.add(off as usize).cast(), gpa, len, flags)
+        };
+        check(hr, &format!("WHvMapGpaRange of {gpa:#x}+{len:#x}"))?;
+    }
+    // SAFETY: the partition, set up; processor 0 (APIC id 0).
+    check(
+        unsafe { (api.create_virtual_processor)(m.partition, 0, 0) },
+        "WHvCreateVirtualProcessor",
+    )?;
+    m.vp = true;
+    let names = [
+        WHvX64RegisterCs,
+        WHvX64RegisterDs,
+        WHvX64RegisterEs,
+        WHvX64RegisterFs,
+        WHvX64RegisterGs,
+        WHvX64RegisterSs,
+        WHvX64RegisterTr,
+        WHvX64RegisterLdtr,
+        WHvX64RegisterGdtr,
+        WHvX64RegisterIdtr,
+        WHvX64RegisterCr0,
+        WHvX64RegisterCr3,
+        WHvX64RegisterCr4,
+        WHvX64RegisterEfer,
+        WHvX64RegisterRsp,
+        WHvX64RegisterRflags,
+        WHvX64RegisterRip,
+    ];
+    let data = segment(entry.data_selector, whpbits::data_segment(), 0xffff_ffff);
+    let values = [
+        segment(entry.code_selector, whpbits::code_segment(), 0xffff_ffff),
+        data,
+        data,
+        data,
+        data,
+        data,
+        segment(0, whpbits::tss_segment(), 0xffff),
+        segment(0, whpbits::ldt_segment(), 0xffff),
+        table(entry.gdt_base, entry.gdt_limit),
+        table(0, 0),
+        reg64(entry.cr0),
+        reg64(entry.cr3),
+        reg64(entry.cr4),
+        reg64(entry.efer),
+        reg64(entry.rsp),
+        reg64(0x2),
+        reg64(entry.rip),
+    ];
+    m.set(&names, &values)?;
+    let _ = writeln!(
+        log,
+        "galavm: WHP: 1 processor, {} MiB, entering the kernel at {:#x}",
+        ram.size() >> 20,
+        entry.rip
+    );
+    let mut halts: u64 = 0;
+    loop {
+        // SAFETY: a zeroed exit context is a valid value of it.
+        let mut exit: WHV_RUN_VP_EXIT_CONTEXT = unsafe { std::mem::zeroed() };
+        // SAFETY: the exit context and its size.
+        let hr = unsafe {
+            (api.run_virtual_processor)(
+                m.partition,
+                0,
+                (&raw mut exit).cast(),
+                size_of::<WHV_RUN_VP_EXIT_CONTEXT>() as u32,
+            )
+        };
+        check(hr, "WHvRunVirtualProcessor").map_err(|e| format!("{e}: {}", m.state()))?;
+        let vp = &exit.VpContext;
+        let action = match exit.ExitReason {
+            WHvRunVpExitReasonX64IoPortAccess => {
+                // SAFETY: the exit reason says which member is filled.
+                let io = unsafe { &exit.Anonymous.IoPortAccess };
+                // SAFETY: the union's integer view.
+                let info = unsafe { io.AccessInfo.AsUINT32 };
+                let access = whpbits::io_access(info, io.PortNumber)?;
+                let mut regs = portio::Regs {
+                    rax: io.Rax,
+                    rcx: io.Rcx,
+                    rsi: io.Rsi,
+                    rdi: io.Rdi,
+                    rflags: vp.Rflags,
+                    ds_base: io.Ds.Base,
+                    es_base: io.Es.Base,
+                    cr3: 0,
+                };
+                if access.string {
+                    regs.cr3 = m.get([WHvX64RegisterCr3])?[0];
+                }
+                let action = portio::emulate(access, &mut regs, ram, ports)
+                    .map_err(|e| format!("{e}: {}", m.state()))?;
+                // The instruction is done: past it, with what it changed.
+                let rip = vp.Rip + whpbits::instruction_length(vp._bitfield);
+                m.set(
+                    &[
+                        WHvX64RegisterRip,
+                        WHvX64RegisterRax,
+                        WHvX64RegisterRcx,
+                        WHvX64RegisterRsi,
+                        WHvX64RegisterRdi,
+                    ],
+                    &[
+                        reg64(rip),
+                        reg64(regs.rax),
+                        reg64(regs.rcx),
+                        reg64(regs.rsi),
+                        reg64(regs.rdi),
+                    ],
+                )?;
+                action
+            }
+            WHvRunVpExitReasonX64Halt => {
+                // RFLAGS.IF clear: nothing can wake it (a panic's halt).
+                if vp.Rflags & (1 << 9) == 0 {
+                    return Err(format!("the processor halted with interrupts off: {}", m.state()));
+                }
+                // The hypervisor's APIC delivers the next interrupt on
+                // the next run (HV step 2's open point: whether this
+                // exit comes at every idle HLT, which would spin here).
+                halts += 1;
+                if halts == 1 {
+                    let _ = writeln!(log, "galavm: WHP: a HLT exit (the processor is run again)");
+                }
+                Action::Continue
+            }
+            WHvRunVpExitReasonMemoryAccess => {
+                // SAFETY: the exit reason says which member is filled.
+                let mem = unsafe { &exit.Anonymous.MemoryAccess };
+                // SAFETY: the union's integer view.
+                let info = unsafe { mem.AccessInfo.AsUINT32 };
+                let kind = ["a read", "a write", "an execute"].get((info & 3) as usize);
+                return Err(format!(
+                    "{} at {:#x} (guest virtual {:#x}), where there is no RAM and galavm \
+                     models no device: {}",
+                    kind.unwrap_or(&"an access"),
+                    mem.Gpa,
+                    mem.Gva,
+                    m.state()
+                ));
+            }
+            WHvRunVpExitReasonCanceled => Action::Continue,
+            WHvRunVpExitReasonUnrecoverableException => {
+                return Err(format!("the processor shut down (a triple fault): {}", m.state()));
+            }
+            WHvRunVpExitReasonInvalidVpRegisterValue => {
+                return Err(format!(
+                    "the hypervisor refused the processor's registers (entry state): {}",
+                    m.state()
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "an exit galavm does not handle (WHV_RUN_VP_EXIT_REASON {other:#x}): {}",
+                    m.state()
+                ));
+            }
+        };
+        for note in ports.take_notes() {
+            let _ = writeln!(log, "{note}");
+        }
+        if let Action::Exit(status) = action {
+            if halts > 0 {
+                let _ = writeln!(log, "galavm: WHP: {halts} HLT exits");
+            }
+            return Ok(status);
+        }
+    }
+}
