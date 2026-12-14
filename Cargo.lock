@@ -672,6 +672,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dhcp_test"
+version = "0.1.0"
+
+[[package]]
 name = "dhcpcsvc"
 version = "0.1.0"
 dependencies = [
@@ -1385,6 +1389,7 @@ version = "0.1.0"
 dependencies = [
  "afd_abi",
  "ed25519-compact",
+ "heapless",
  "libc",
  "lx_abi",
  "noto-sans-mono-bitmap",

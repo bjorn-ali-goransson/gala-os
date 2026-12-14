@@ -575,6 +575,7 @@ xtask that change how a scenario boots:
 | `HOST_PAGE_SCENARIOS` | a network card whose 10.0.2.100:80 is a page served from the host (`xtask serve-page`; "Network tests") |
 | `USB_NET_SCENARIOS` | the net scenario's user network behind QEMU's `usb-net` (a CDC-ECM function) on a `qemu-xhci`, no virtio-net card (`usb_net`) |
 | `CARD_SCENARIOS` | a network card and nothing connecting to it (the driver's set-up alone: `arm_boot`) |
+| `DHCP_SCENARIOS` | a network card on QEMU's user network at 10.0.3.0/24, whose address the guest asks for by DHCP (`net=dhcp`; `dhcp_test`) |
 | `DISK_SCENARIOS` | a disk, sparse, with the most it may take on the host; on virtio-blk unless `DISK_CONTROLLERS` names AHCI or NVMe ("Disk tests") |
 | `GPU_SCENARIOS` | a virtio-gpu screen ("GPU tests") |
 | `NO_I8042_SCENARIOS` | `-machine q35,i8042=off`: no PS/2 controller at all, as on a machine whose keyboard and mouse are USB alone (`no_i8042`) |
@@ -871,7 +872,14 @@ Two limits are worth knowing before reaching for this:
 ### Network tests
 
 VMs have no network card unless the scenario is in `NET_SCENARIOS`,
-`HOST_PAGE_SCENARIOS` or `CARD_SCENARIOS` (`-nic none` otherwise).
+`HOST_PAGE_SCENARIOS`, `CARD_SCENARIOS` or `DHCP_SCENARIOS` (`-nic none`
+otherwise).
+
+- A DHCP scenario's card is on a user network of its own subnet,
+  10.0.3.0/24, so nothing in it can pass by the static 10.0.2.15: its
+  command line carries `net=dhcp`, the kernel logs `net: dhcp: lease
+  10.0.3.15/24 from 10.0.3.2, ...` when QEMU's server answers, and the
+  program checks what iphlpapi reports against those values.
 
 - A host-page scenario's guest fetches `http://10.0.2.100/`: QEMU runs
   `xtask serve-page` (the running xtask's own binary) per connection,
