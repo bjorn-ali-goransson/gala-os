@@ -186,6 +186,38 @@ static int child_window(const wchar_t *title, int slow, int busy, int then_busy)
     return 0;
 }
 
+/* A child with a window whose pump only peeks and never blocks: `take`
+ * peeks with PM_REMOVE (which Windows counts as input idle), otherwise
+ * with PM_NOREMOVE (which it does not count, however long the thread
+ * peeks that way). Each Sleep keeps the spin cheap; neither ever waits
+ * on the queue. */
+static int child_peek(const wchar_t *title, int take) {
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof wc);
+    wc.cbSize = sizeof wc;
+    wc.lpfnWndProc = wndproc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = CLASS_NAME;
+    if (RegisterClassExW(&wc) == 0)
+        return 101;
+    HWND h = CreateWindowExW(0, CLASS_NAME, title, WS_OVERLAPPEDWINDOW,
+                             40, 40, 200, 120, NULL, NULL, wc.hInstance, NULL);
+    if (h == NULL)
+        return 102;
+    MSG msg;
+    for (;;) {
+        if (take) {
+            while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        } else {
+            PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE);
+        }
+        Sleep(10);
+    }
+}
+
 /* The path of a binary beside this one. */
 static void beside(const wchar_t *name, wchar_t *out, size_t n) {
     wchar_t self[MAX_PATH];
@@ -402,6 +434,10 @@ int main(int argc, char **argv) {
             return child_window(L"busy", 0, 1, 0);
         if (strcmp(argv[1], "idlebusy") == 0)
             return child_window(L"idlebusy", 0, 0, 1);
+        if (strcmp(argv[1], "peek") == 0)
+            return child_peek(L"peek", 1);
+        if (strcmp(argv[1], "peeknoremove") == 0)
+            return child_peek(L"peeknoremove", 0);
         if (strcmp(argv[1], "cuigui") == 0)
             return child_window(L"cuigui", 0, 0, 0);
         if (strcmp(argv[1], "nowindow") == 0) {
@@ -476,6 +512,30 @@ int main(int argc, char **argv) {
     CHECK(err == SENTINEL);
     CHECK(elapsed >= 500);
     kill_child(quiet);
+
+    /* 4. A pump that never blocks: a peek that takes and finds nothing
+     * is input idle all the same (Office's pumps are of this kind), and
+     * a peek that only looks never is, however long it goes on. */
+    DWORD peek_pid = 0;
+    HANDLE peek = spawn(CHILD, L"peek", &peek_pid);
+    window_is_up(peek, peek_pid, L"peek");
+    r = idle_wait(peek, "the peeking child is not idle yet", &err, &elapsed);
+    printf(NAME ": peeking child (PM_REMOVE): ret 0x%08lx, error %lu, %lu ms\n", r, err,
+           elapsed);
+    CHECK(r == 0);
+    CHECK(err == SENTINEL);
+    kill_child(peek);
+
+    DWORD look_pid = 0;
+    HANDLE look = spawn(CHILD, L"peeknoremove", &look_pid);
+    window_is_up(look, look_pid, L"peeknoremove");
+    r = call(look, 1500, &err, &elapsed);
+    printf(NAME ": peeking child (PM_NOREMOVE): ret 0x%08lx, error %lu, %lu ms\n", r, err,
+           elapsed);
+    CHECK(r == WAIT_TIMEOUT);
+    CHECK(err == SENTINEL);
+    CHECK(elapsed >= 1500);
+    kill_child(look);
 
     /* 9. The latch: idle once, then busy for good, and still 0 -- with a
      * 0 ms timeout, so the answer cannot be a wait that happened to end. */

@@ -429,6 +429,19 @@ fn use_protseq(protseq: &[u16], endpoint: Option<&[u16]>, sd: *const c_void) -> 
     let Some(first) = transport::create_instance(&path, true) else {
         return RPC_S_DUPLICATE_ENDPOINT;
     };
+    // The endpoint this process answers at from now on. A client that
+    // finds none leaves `no server at pipe(<name>)` (`transport.rs`),
+    // and the two rows together say whether it is the server or the
+    // name that is missing (docs/OBSERVABILITY.md).
+    sys::note_with(
+        match protseq {
+            Protseq::Lrpc => b"rpcrt4.dll!RpcServerUseProtseqEp(ncalrpc ".as_slice(),
+            Protseq::Np => b"rpcrt4.dll!RpcServerUseProtseqEp(ncacn_np ".as_slice(),
+        },
+        &name,
+        false,
+        0,
+    );
     let pushed = STATE.with(|s| {
         if s.endpoints.try_reserve(1).is_err() {
             return false;

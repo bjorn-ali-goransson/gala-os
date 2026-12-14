@@ -9418,6 +9418,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "rpc_test: ok",
             "exited with status 0x00000000",
+            r#""service":"rpcrt4.dll!RpcServerUseProtseqEp(ncalrpc gala_rpc_test)""#,
             r#""service":"rpcrt4.dll!no server at pipe(LRPC-no_such_endpoint)""#,
             r#""service":"rpcrt4.dll!no server at pipe(no_such_pipe)""#,
             // 80 characters: a name is kept to the ledger's own length,
@@ -12589,9 +12590,13 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "waitidle_test: ok",
             r#"ledger: {"service":"user32.dll!GetMessage(the process is input idle)","what":"reached""#,
-            r#"ledger: {"service":"user32.dll!WaitForInputIdle(idle)","what":"reached""#,
-            r#"ledger: {"service":"user32.dll!WaitForInputIdle(timed out)","what":"reached""#,
-            r#"ledger: {"service":"user32.dll!WaitForInputIdle(not a GUI process)","what":"reached""#,
+            // A pump that only peeks latches it too, which is how
+            // Office's pumps report being idle.
+            r#"ledger: {"service":"user32.dll!PeekMessage(the process is input idle)","what":"reached""#,
+            // Each names the program waited for, from its handle.
+            r#"ledger: {"service":"user32.dll!WaitForInputIdle(idle: waitidle_child.exe)","what":"reached""#,
+            r#"ledger: {"service":"user32.dll!WaitForInputIdle(timed out: waitidle_child.exe)","what":"reached""#,
+            r#"ledger: {"service":"user32.dll!WaitForInputIdle(not a GUI process: waitidle_test.exe)","what":"reached""#,
             "exited with status 0x00000000",
         ],
     },

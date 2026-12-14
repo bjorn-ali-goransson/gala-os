@@ -16,19 +16,21 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 /// per process is the whole cost of being waited for.
 static IDLE_REPORTED: AtomicBool = AtomicBool::new(false);
 
-/// A message wait is about to block with nothing in the queue: the
+/// Nothing is in the queue and the thread has just asked for it: the
 /// process has finished starting and is waiting for input, which is what
-/// WaitForInputIdle waits for. Called by `window::wait_wake`, so every
-/// message wait reports it -- GetMessage, and
-/// MsgWaitForMultipleObjects(Ex) waiting on the queue beside its
-/// handles.
-pub(crate) fn report_idle() {
+/// WaitForInputIdle waits for. Called from the two places a thread can
+/// find its queue empty: `window::wait_wake`, so every blocking message
+/// wait reports it (GetMessage, and MsgWaitForMultipleObjects(Ex)
+/// waiting on the queue beside its handles), and a PeekMessage that
+/// takes and finds nothing, which is how a pump that never blocks --
+/// Office's -- reports it. `row` names which of them it was.
+pub(crate) fn report_idle(row: &[u8]) {
     if IDLE_REPORTED.swap(true, Ordering::AcqRel) {
         return;
     }
     // SAFETY: a plain system call, no arguments.
     unsafe { GalaWindowIdle() };
-    crate::window::reached(b"user32.dll!GetMessage(the process is input idle)", 0);
+    crate::window::reached(row, 0);
 }
 
 /// WaitForInputIdle(hProcess, dwMilliseconds): waits until that process
@@ -92,7 +94,8 @@ pub extern "system" fn WaitForInputIdle(process: usize, ms: u32) -> u32 {
         }
         _ => (WAIT_FAILED, Some(ERROR_INVALID_HANDLE), b"user32.dll!WaitForInputIdle(refused)"),
     };
-    crate::window::reached(row, u64::from(status));
+    let mut line = [0u8; 96];
+    crate::window::reached(named(row, process, &mut line), u64::from(status));
     if let Some(e) = error {
         crate::set_last_error(e);
     }
@@ -123,6 +126,56 @@ unsafe extern "system" {
     fn GalaWindowWaitIdle(process: usize, ms: u32) -> u32;
 }
 
+/// `row` with the image name of `process` before its closing bracket
+/// ("...(timed out: winword.exe)"), or `row` itself where the handle
+/// names no image -- a bad handle, or one without the right to ask.
+/// A row that says a wait timed out answers "waited for what" only with
+/// it, and a program that waits for another in a loop leaves dozens of
+/// them (ROADMAP OF: 56 in a Word run, all of one name). The ledger
+/// keys rows by their text and a process has one image, so this is one
+/// row per program waited for, not one per call.
+fn named<'a>(row: &'a [u8], process: usize, line: &'a mut [u8; 96]) -> &'a [u8] {
+    let Some(close) = row.iter().rposition(|&b| b == b')') else {
+        return row;
+    };
+    let mut wide = [0u16; 260];
+    let mut chars = wide.len() as u32;
+    // SAFETY: QueryFullProcessImageNameW's signature, with a buffer of
+    // `chars` characters and the count it writes back.
+    let ok =
+        unsafe { QueryFullProcessImageNameW(process, 0, wide.as_mut_ptr(), &raw mut chars) != 0 };
+    let chars = chars as usize;
+    if !ok || chars == 0 || chars > wide.len() {
+        return row;
+    }
+    let path = &wide[..chars];
+    let from = path
+        .iter()
+        .rposition(|&c| c == u16::from(b'\\') || c == u16::from(b'/'))
+        .map_or(0, |i| i + 1);
+    let mut n = 0;
+    let mut push = |b: u8| {
+        if n < line.len() {
+            line[n] = b;
+            n += 1;
+        }
+    };
+    for &b in &row[..close] {
+        push(b);
+    }
+    for &b in b": " {
+        push(b);
+    }
+    for &c in &path[from..] {
+        // The ledger's names are printable ASCII without quotes or
+        // backslashes, which it writes as JSON.
+        let b = u8::try_from(c).unwrap_or(b'?');
+        push(if (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\' { b } else { b'?' });
+    }
+    push(b')');
+    &line[..n]
+}
+
 /// The kernel's answer when UIPI blocks a message (a lower integrity
 /// level than the receiver's), and the error Windows documents for it.
 const STATUS_ACCESS_DENIED: u32 = 0xc000_0022;
@@ -142,6 +195,12 @@ unsafe extern "system" {
     ) -> *mut core::ffi::c_void;
     fn VirtualFree(at: *mut core::ffi::c_void, size: usize, kind: u32) -> i32;
     fn GetTickCount() -> u32;
+    fn QueryFullProcessImageNameW(
+        process: usize,
+        flags: u32,
+        name: *mut u16,
+        chars: *mut u32,
+    ) -> i32;
 }
 
 const CLASS_CHARS: usize = 64;
