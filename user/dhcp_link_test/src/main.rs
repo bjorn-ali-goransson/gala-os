@@ -8,7 +8,10 @@
 //! again when the cable is back.
 //!
 //! - Waits for the lease as dhcp_test does (the request first, then a
-//!   look, then the wait).
+//!   look, then the wait). A lease seen in the look ends the request
+//!   with CancelIPChangeNotify, unless the change that brought it has
+//!   already completed the request (the cancel finds nothing: FALSE),
+//!   which is then checked complete.
 //! - With a request pending, prints `dhcp_link_test: lease A/P; waiting
 //!   for the link to go down`: the scenario takes the link down then
 //!   (QEMU's `set_link`). The request completes with STATUS_SUCCESS;
@@ -98,6 +101,9 @@ const WAIT_OBJECT_0: u32 = 0;
 const CHANGE_WAIT_MS: u32 = 60_000;
 
 const GAA_FLAG_INCLUDE_GATEWAYS: u32 = 0x80;
+/// Calls of GetAdaptersAddresses with a buffer before the list must
+/// have fitted: it changes at most once or twice while a test looks.
+const ADAPTERS_TRIES: u32 = 3;
 
 const IP_ADAPTER_DHCP_ENABLED: u32 = 0x4;
 const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
@@ -220,7 +226,11 @@ fn first_ipv4(mut e: *const u8) -> Option<[u8; 4]> {
     None
 }
 
-/// GetAdaptersAddresses into a buffer from the heap.
+/// GetAdaptersAddresses into a buffer from the heap. The list can grow
+/// between the sizing call and the next (a lease arriving adds an
+/// address, a gateway and a DHCP server: ERROR_BUFFER_OVERFLOW with the
+/// new size), so the next call is made with the size it gives, up to
+/// `ADAPTERS_TRIES` times.
 fn adapters(family: u32, flags: u32, c: &mut Checks) -> Result<*const u8, u32> {
     let mut size = 0u32;
     // SAFETY: the API's documented sizing call.
@@ -228,12 +238,19 @@ fn adapters(family: u32, flags: u32, c: &mut Checks) -> Result<*const u8, u32> {
         GetAdaptersAddresses(family, flags, core::ptr::null_mut(), core::ptr::null_mut(), &mut size)
     };
     c.eq(r.into(), ERROR_BUFFER_OVERFLOW)?;
-    c.ok(size >= AA_SIZE, size.into())?;
-    // SAFETY: a heap block of `size` bytes, never freed (a test).
-    let buf = unsafe { HeapAlloc(GetProcessHeap(), 0, size as usize) };
-    c.ok(!buf.is_null(), 0)?;
-    // SAFETY: the buffer and its size.
-    let r = unsafe { GetAdaptersAddresses(family, flags, core::ptr::null_mut(), buf, &mut size) };
+    let mut r = ERROR_BUFFER_OVERFLOW as u32;
+    let mut buf = core::ptr::null_mut();
+    for _ in 0..ADAPTERS_TRIES {
+        if r != ERROR_BUFFER_OVERFLOW as u32 {
+            break;
+        }
+        c.ok(size >= AA_SIZE, size.into())?;
+        // SAFETY: a heap block of `size` bytes, never freed (a test).
+        buf = unsafe { HeapAlloc(GetProcessHeap(), 0, size as usize) };
+        c.ok(!buf.is_null(), 0)?;
+        // SAFETY: the buffer and its size.
+        r = unsafe { GetAdaptersAddresses(family, flags, core::ptr::null_mut(), buf, &mut size) };
+    }
     c.eq(r.into(), NO_ERROR)?;
     Ok(buf)
 }
@@ -303,7 +320,12 @@ fn until_leased(
         }
         if let Some(lease) = leased(c)? {
             // SAFETY: the request made above.
-            c.ok(unsafe { CancelIPChangeNotify(&mut ov) } != 0, 0)?;
+            if unsafe { CancelIPChangeNotify(&mut ov) } == 0 {
+                // Nothing left to cancel: the change that brought the
+                // lease ended the request before the look, so it has
+                // completed (STATUS_SUCCESS, the event set).
+                changed(event, &ov, c)?;
+            }
             return Ok(lease);
         }
         changed(event, &ov, c)?;

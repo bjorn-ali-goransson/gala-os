@@ -11658,9 +11658,9 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   one, or has no endpoint, is usable), read by the stack through
   `usb::net_link_up` every poll; a link change and the first one are
   logged (`usb: cdc: link up|down (port N, NETWORK_CONNECTION v of n)`),
-  repeats are not (QEMU's usb-net sends "connected" on every poll of
-  its endpoint, whatever `set_link` made its link, so no QEMU run takes
-  a USB link down: `usb_dhcp_link` is PENDING); CONNECTION_SPEED_CHANGE
+  repeats are not (QEMU's usb-net answers every poll of its endpoint
+  with one, which carries the link `set_link` gave it in the pinned
+  QEMU: WORKFLOW "QEMU"); CONNECTION_SPEED_CHANGE
   and any other are logged when they differ from the one before; a
   packet that begins no notification is logged and counted in
   `usb::stats` errors. Frames: 8 receive and 8 transmit slots of 2 KiB;
@@ -11705,7 +11705,8 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   with `qemu-xhci` and QEMU's `usb-net` (a CDC-ECM function in its
   second configuration) on user networking and no virtio-net card, reads
   its first NETWORK_CONNECTION, and runs `net_echo` against xtask's
-  client; `usb_dhcp_link` (PENDING, above) is `dhcp_link_test` on it.
+  client; `usb_dhcp_link` is `dhcp_link_test` on it, the link taken
+  down and back with `set_link`.
 
 ## Disk
 

@@ -1,0 +1,41 @@
+gala's patch to QEMU 11.1.3 (GPL-2.0-or-later, as QEMU), applied by
+`cargo xtask qemu` (QEMU_PATCHES in xtask/src/main.rs). Not upstream.
+
+usb-net's CDC-ECM function answers every poll of its notification
+endpoint with NETWORK_CONNECTION value 1, whatever the link: set_link
+reaches the NIC's queue (link_down), but the device has no
+link_status_changed, so `set_link n0 off` never shows on the USB side
+(ROADMAP WF layer 1, `usb_dhcp_link`). Make the queue's link the value
+NETWORK_CONNECTION carries, and wake the notification endpoint when it
+changes. (The RNDIS configuration's media state is left as it was.)
+
+--- a/hw/usb/dev-network.c
++++ b/hw/usb/dev-network.c
+@@ -1334,6 +1334,19 @@
+     return size;
+ }
+ 
++/*
++ * The link of the NIC's queue (set_link) is the CDC-ECM function's
++ * NETWORK_CONNECTION: the next poll of the notification endpoint reports
++ * it, and a poll left pending is answered now.
++ */
++static void usbnet_link_status_changed(NetClientState *nc)
++{
++    USBNetState *s = qemu_get_nic_opaque(nc);
++
++    s->connection = nc->link_down ? 0 : 1;
++    usb_wakeup(s->intr, 0);
++}
++
+ static void usbnet_cleanup(NetClientState *nc)
+ {
+     USBNetState *s = qemu_get_nic_opaque(nc);
+@@ -1355,6 +1368,7 @@
+     .size = sizeof(NICState),
+     .receive = usbnet_receive,
+     .cleanup = usbnet_cleanup,
++    .link_status_changed = usbnet_link_status_changed,
+ };
+ 
+ static void usb_net_realize(USBDevice *dev, Error **errp)
