@@ -988,6 +988,10 @@ impl Stack {
             Some(dhcpv4::Event::Configured(config)) => {
                 Some(super::dhcp::Lease::of(&config, time::system_time()))
             }
+            // No lease held, none lost: a new client's first report is
+            // "deconfigured", and so is a reset one's before it had a
+            // lease (a link down from boot). Nothing changed.
+            Some(dhcpv4::Event::Deconfigured) if self.lease.is_none() => return,
             Some(dhcpv4::Event::Deconfigured) => None,
         };
         use super::dhcp::{Dotted, DottedList};

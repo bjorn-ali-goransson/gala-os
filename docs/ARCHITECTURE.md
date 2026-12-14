@@ -10814,7 +10814,9 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   on which AFD retries its pending address-change requests (iphlpapi's
   NotifyAddrChange, "Network interfaces"). Logged as `net: dhcp: lease
   A/P from S, gateway G, dns D, for N s` and `net: dhcp: lease lost`,
-  with `dhcp lease`/`dhcp lost` events.
+  with `dhcp lease`/`dhcp lost` events. Only a lease held can be lost:
+  the client's "deconfigured" with none held (a new client's first
+  report, a reset before any lease) changes nothing and is not logged.
   **Across a kernel handover** the lease goes on: the running kernel
   writes it in the record's LEASE section (`tcp::carry_lease`,
   `dhcp::Carried`: gala's `Lease`, the server's address, the card's MAC
