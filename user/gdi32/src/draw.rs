@@ -533,14 +533,14 @@ fn draw_text(
     f: &LogFont,
     x: i32,
     y: i32,
-    text: &[char],
+    text: &[font::Mark],
     dx: Option<&[i32]>,
     clip: Option<[i32; 4]>,
 ) {
     let m = font::metrics(f);
-    let advance = |n: usize, c: char| match dx {
+    let advance = |n: usize, c: font::Mark| match dx {
         Some(d) => d.get(n).copied().unwrap_or(0),
-        None => m.advance(c),
+        None => m.advance_mark(c),
     };
     let width: i32 = text.iter().enumerate().map(|(n, &c)| advance(n, c)).sum();
     let x = match dc.align & 6 {
@@ -562,7 +562,7 @@ fn draw_text(
     }
     let mut gx = x;
     for (n, &c) in text.iter().enumerate() {
-        m.glyph(c, |xx, yy, t| {
+        m.glyph_mark(c, |xx, yy, t| {
             let (px, py) = (gx + xx, y + yy);
             if inside(px, py) {
                 let bg = dc.surface.get(px, py).unwrap_or(0);
@@ -581,14 +581,24 @@ fn draw_text(
 }
 
 /// UTF-16 to characters (at most `out.len()`).
-fn chars(text: &[u16], out: &mut [char]) -> usize {
+fn chars(text: &[u16], out: &mut [font::Mark]) -> usize {
     let mut n = 0;
     for c in char::decode_utf16(text.iter().copied()) {
         if n == out.len() {
             break;
         }
-        out[n] = c.unwrap_or('?');
+        out[n] = font::Mark::Char(c.unwrap_or('?'));
         n += 1;
+    }
+    n
+}
+
+/// The same buffer filled from ETO_GLYPH_INDEX text, whose units are
+/// the font's glyph indices and not characters.
+fn glyph_marks(text: &[u16], out: &mut [font::Mark]) -> usize {
+    let n = text.len().min(out.len());
+    for (to, &id) in out.iter_mut().zip(text).take(n) {
+        *to = font::Mark::Glyph(id);
     }
     n
 }
@@ -604,7 +614,7 @@ fn wide<'a>(text: *const u16, n: i32) -> Option<&'a [u16]> {
 #[unsafe(no_mangle)]
 pub extern "system" fn TextOutW(hdc: Handle, x: i32, y: i32, text: *const u16, n: i32) -> i32 {
     let Some(s) = wide(text, n) else { return 0 };
-    let mut buf = ['\0'; 512];
+    let mut buf = [font::Mark::Char('\0'); 512];
     let count = chars(s, &mut buf);
     with_dc(hdc, |dc, slots| {
         let f = font_of(dc, slots);
@@ -623,10 +633,10 @@ pub extern "system" fn TextOutA(hdc: Handle, x: i32, y: i32, text: *const u8, n:
     // SAFETY: the caller's `n` bytes.
     let s = if n == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(text, n as usize) } };
     let text = core::str::from_utf8(s).unwrap_or("?");
-    let mut buf = ['\0'; 512];
+    let mut buf = [font::Mark::Char('\0'); 512];
     let mut count = 0;
     for c in text.chars().take(buf.len()) {
-        buf[count] = c;
+        buf[count] = font::Mark::Char(c);
         count += 1;
     }
     with_dc(hdc, |dc, slots| {
@@ -640,8 +650,8 @@ pub extern "system" fn TextOutA(hdc: Handle, x: i32, y: i32, text: *const u8, n:
 /// ExtTextOutW(hdc, x, y, options, rect, text, n, dx): ETO_OPAQUE (2)
 /// fills `rect` with the background colour first, ETO_CLIPPED (4) keeps
 /// the glyphs in it; `dx` gives each character's advance (ETO_PDY's
-/// pairs are not supported). ETO_GLYPH_INDEX (0x10) text is drawn as
-/// characters.
+/// pairs are not supported). ETO_GLYPH_INDEX (0x10) text is the font's
+/// own glyph indices, drawn as they are.
 #[unsafe(no_mangle)]
 pub extern "system" fn ExtTextOutW(
     hdc: Handle,
@@ -655,8 +665,12 @@ pub extern "system" fn ExtTextOutW(
 ) -> i32 {
     let Ok(n) = i32::try_from(n) else { return 0 };
     let Some(s) = wide(text, n) else { return 0 };
-    let mut buf = ['\0'; 512];
-    let count = chars(s, &mut buf);
+    let mut buf = [font::Mark::Char('\0'); 512];
+    // ETO_GLYPH_INDEX: the program has chosen the glyphs itself
+    // (GetGlyphIndicesW, or Uniscribe's shaping), so the units are
+    // indices into the font and not characters.
+    let count =
+        if options & ETO_GLYPH_INDEX != 0 { glyph_marks(s, &mut buf) } else { chars(s, &mut buf) };
     let dx = if dx.is_null() || options & 0x2000 != 0 {
         None
     } else {
@@ -687,6 +701,146 @@ pub extern "system" fn ExtTextOutW(
     .unwrap_or(0)
 }
 
+/// ETO_GLYPH_INDEX: the text is glyph indices.
+const ETO_GLYPH_INDEX: u32 = 0x10;
+/// GGI_MARK_NONEXISTING_GLYPHS: a character the font has no glyph for is
+/// 0xffff rather than 0.
+const GGI_MARK_NONEXISTING_GLYPHS: u32 = 1;
+/// GDI_ERROR, what the glyph calls answer a bad argument with.
+const GDI_ERROR: i32 = -1;
+
+/// GetGlyphIndicesW(hdc, text, n, out, flags): the font's glyph for each
+/// character, which a program asks for to shape or draw text itself
+/// (wwlib.dll imports it; Uniscribe's ScriptGetCMap is the same
+/// question). A character the font has no glyph for is 0 -- the font's
+/// .notdef -- or 0xffff with GGI_MARK_NONEXISTING_GLYPHS, and either way
+/// the count answers for every character asked about. No characters, or
+/// no buffer, is GDI_ERROR (all measured on Windows, `gdi32_test`).
+#[unsafe(no_mangle)]
+pub extern "system" fn GetGlyphIndicesW(
+    hdc: Handle,
+    text: *const u16,
+    n: i32,
+    out: *mut u16,
+    flags: u32,
+) -> i32 {
+    if out.is_null() || n <= 0 {
+        return GDI_ERROR;
+    }
+    let Some(s) = wide(text, n) else { return GDI_ERROR };
+    let mut buf = [font::Mark::Char('\0'); 512];
+    let count = chars(s, &mut buf);
+    with_dc(hdc, |dc, slots| {
+        let m = font::metrics(&font_of(dc, slots));
+        for (i, &mark) in buf[..count].iter().enumerate() {
+            let font::Mark::Char(c) = mark else { continue };
+            let id = m.glyph_id(c);
+            let id = if id == 0 && flags & GGI_MARK_NONEXISTING_GLYPHS != 0 { 0xffff } else { id };
+            // SAFETY: the caller's buffer of `n` words, i < n.
+            unsafe { out.add(i).write(id) };
+        }
+        count as i32
+    })
+    .unwrap_or(GDI_ERROR)
+}
+
+/// The glyphs a `first`/`count`/list triple names: a list when given,
+/// else the `count` indices from `first` (what GetCharWidthI and
+/// GetCharABCWidthsI take).
+fn glyph_run(first: u32, count: u32, glyphs: *const u16, f: impl FnMut(usize, u16)) -> bool {
+    let mut f = f;
+    let count = count as usize;
+    if glyphs.is_null() {
+        for i in 0..count {
+            let Ok(id) = u16::try_from(first as usize + i) else { return false };
+            f(i, id);
+        }
+        return true;
+    }
+    // SAFETY: the caller's array of `count` glyph indices.
+    let list = unsafe { core::slice::from_raw_parts(glyphs, count) };
+    for (i, &id) in list.iter().enumerate() {
+        f(i, id);
+    }
+    true
+}
+
+/// GetCharWidthI(hdc, first, count, glyphs, widths): the advance of each
+/// glyph, by index (wwlib.dll's text layout asks for these).
+#[unsafe(no_mangle)]
+pub extern "system" fn GetCharWidthI(
+    hdc: Handle,
+    first: u32,
+    count: u32,
+    glyphs: *const u16,
+    widths: *mut i32,
+) -> i32 {
+    if widths.is_null() || count == 0 {
+        return 0;
+    }
+    with_dc(hdc, |dc, slots| {
+        let m = font::metrics(&font_of(dc, slots));
+        let ok = glyph_run(first, count, glyphs, |i, id| {
+            // SAFETY: the caller's array of `count` widths, i < count.
+            unsafe { widths.add(i).write(m.advance_of_glyph(id)) };
+        });
+        i32::from(ok)
+    })
+    .unwrap_or(0)
+}
+
+/// GetCharABCWidthsI(hdc, first, count, glyphs, abc): each glyph's A, B
+/// and C widths, which add up to its advance.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetCharABCWidthsI(
+    hdc: Handle,
+    first: u32,
+    count: u32,
+    glyphs: *const u16,
+    abc: *mut [i32; 3],
+) -> i32 {
+    if abc.is_null() || count == 0 {
+        return 0;
+    }
+    with_dc(hdc, |dc, slots| {
+        let m = font::metrics(&font_of(dc, slots));
+        let ok = glyph_run(first, count, glyphs, |i, id| {
+            let (a, b, c) = m.abc_of_glyph(id);
+            // SAFETY: the caller's array of `count` ABCs, i < count.
+            unsafe { abc.add(i).write([a, b, c]) };
+        });
+        i32::from(ok)
+    })
+    .unwrap_or(0)
+}
+
+/// GetCharABCWidthsW(hdc, first, last, abc): the same for a range of
+/// characters, through their glyphs. The range is inclusive, and a
+/// character the font has no glyph for gets its .notdef's widths, as a
+/// drawn one would.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetCharABCWidthsW(
+    hdc: Handle,
+    first: u32,
+    last: u32,
+    abc: *mut [i32; 3],
+) -> i32 {
+    if abc.is_null() || last < first {
+        return 0;
+    }
+    with_dc(hdc, |dc, slots| {
+        let m = font::metrics(&font_of(dc, slots));
+        for (i, code) in (first..=last).enumerate() {
+            let id = char::from_u32(code).map_or(0, |c| m.glyph_id(c));
+            let (a, b, c) = m.abc_of_glyph(id);
+            // SAFETY: the caller's array of last - first + 1 ABCs.
+            unsafe { abc.add(i).write([a, b, c]) };
+        }
+        1
+    })
+    .unwrap_or(0)
+}
+
 /// GetTextExtentExPointW(hdc, text, n, max, fit, dx, size): the extent,
 /// and in `fit` how many characters fit in `max` (when `fit` is given;
 /// otherwise `max` is ignored). `dx` gets each prefix's width, only for
@@ -708,13 +862,13 @@ pub extern "system" fn GetTextExtentExPointW(
     if size.is_null() {
         return 0;
     }
-    let mut buf = ['\0'; 512];
+    let mut buf = [font::Mark::Char('\0'); 512];
     let count = chars(s, &mut buf);
     with_dc(hdc, |dc, slots| {
         let m = font::metrics(&font_of(dc, slots));
         let (mut total, mut fits) = (0, 0);
         for (i, &c) in buf[..count].iter().enumerate() {
-            total += m.advance(c);
+            total += m.advance_mark(c);
             if total <= max {
                 fits = i as i32 + 1;
             }
@@ -747,7 +901,7 @@ pub extern "system" fn GetTextExtentPoint32W(
     if size.is_null() {
         return 0;
     }
-    let mut buf = ['\0'; 512];
+    let mut buf = [font::Mark::Char('\0'); 512];
     let count = chars(s, &mut buf);
     with_dc(hdc, |dc, slots| {
         let m = font::metrics(&font_of(dc, slots));

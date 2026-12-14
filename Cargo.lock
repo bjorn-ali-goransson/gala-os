@@ -3268,6 +3268,14 @@ name = "userenv"
 version = "0.1.0"
 
 [[package]]
+name = "usp10"
+version = "0.1.0"
+dependencies = [
+ "gala_heap",
+ "ntrt",
+]
+
+[[package]]
 name = "usvg"
 version = "0.49.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
