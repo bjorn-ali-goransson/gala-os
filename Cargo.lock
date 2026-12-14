@@ -1691,6 +1691,7 @@ dependencies = [
 name = "msctf"
 version = "0.1.0"
 dependencies = [
+ "gala_heap",
  "ntrt",
 ]
 
