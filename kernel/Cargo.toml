@@ -53,7 +53,7 @@ x64emu = { path = "x64emu", optional = true }
 # (kernel/src/web/jit.rs).
 x64wasm = { path = "x64wasm", optional = true }
 noto-sans-mono-bitmap = { version = "0.3.2", default-features = false, features = ["size_16", "size_24", "regular", "bold", "unicode-basic-latin", "unicode-specials"] }
-smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
+smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-dhcpv4"] }
 spin = { version = "0.12.3", default-features = false, features = ["spin_mutex", "once"] }
 
 # The aarch64 kernel runs x64 programs through the same interpreter
@@ -68,3 +68,6 @@ x64jit = { path = "x64jit" }
 # Host unit tests: arch::soft_space's tests map their "physical memory"
 # at a fixed address (the same pinned crate as the `hosted` feature's).
 libc = "=0.2.191"
+# net::dhcp's tests build a DHCP configuration, whose DNS list is
+# smoltcp's heapless::Vec (the version smoltcp already uses).
+heapless = { version = "=0.8.0", default-features = false }

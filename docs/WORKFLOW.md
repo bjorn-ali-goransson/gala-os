@@ -331,6 +331,7 @@ alone prints the usage.
 | `serve <scenario> [port]` | boot a network scenario and keep it running ("Serving to a browser", "SSH into a running gala") |
 | `um-test` | the program scenarios that `runs_in_um`, in gala-um |
 | `galavm-test <a,b,c>` | the named scenarios on galavm, gala's own virtual machine program, instead of QEMU (KVM only; no screen, disk or network yet: ARCHITECTURE "galavm"); a failure prints the serial log, its addresses named and the triage, and leaves `target/galavm/<name>.log`, `.events.jsonl` and `.phases.log` (the last phases are shown when the machine ended other than by the kernel's exit) |
+| (Windows, PowerShell) `$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER='link.exe'; $env:RUSTFLAGS='-D warnings'; cargo build --release -p galavm` | `galavm.exe` (the two variables: "Building galavm.exe" under "Things that are easy to get wrong"), the Windows Hypervisor Platform backend; `galavm.exe --probe` says whether WHP can run it here (or what to turn on), `galavm.exe --tree <tree>` boots a tree as on Linux (CI keeps `galavm-hello-tree` and `galavm-windows` as artifacts) |
 | `um-test --interp [filter]` | the same programs with their code interpreted (`um --interp`): the ratchet `INTERP_PROGRAMS`, or what the filter names |
 | `x64emu-decode-check [file...]` | the x86-64 interpreter's decoder against objdump on every instruction of gala's own x64 and x86 binaries in user/bin ("The x86-64 interpreter") |
 | `wasm`, `wasm-test [filter]`, `wasm-serve [--port N] [--run=<program>.exe] [--check]`, `wasm-page <dir>` | gala in WebAssembly: build the module, run its scenarios in Node, serve the page to a browser (`--run=`: with those programs' bundle; `--check`: in Playwright's Chromium), write the page bundle the website publishes ("gala in WebAssembly", "The website") |
@@ -575,6 +576,7 @@ xtask that change how a scenario boots:
 | `HOST_PAGE_SCENARIOS` | a network card whose 10.0.2.100:80 is a page served from the host (`xtask serve-page`; "Network tests") |
 | `USB_NET_SCENARIOS` | the net scenario's user network behind QEMU's `usb-net` (a CDC-ECM function) on a `qemu-xhci`, no virtio-net card (`usb_net`) |
 | `CARD_SCENARIOS` | a network card and nothing connecting to it (the driver's set-up alone: `arm_boot`) |
+| `DHCP_SCENARIOS` | a network card on QEMU's user network at 10.0.3.0/24, whose address the guest asks for by DHCP (`net=dhcp`; `dhcp_test`) |
 | `DISK_SCENARIOS` | a disk, sparse, with the most it may take on the host; on virtio-blk unless `DISK_CONTROLLERS` names AHCI or NVMe ("Disk tests") |
 | `GPU_SCENARIOS` | a virtio-gpu screen ("GPU tests") |
 | `NO_I8042_SCENARIOS` | `-machine q35,i8042=off`: no PS/2 controller at all, as on a machine whose keyboard and mouse are USB alone (`no_i8042`) |
@@ -871,7 +873,14 @@ Two limits are worth knowing before reaching for this:
 ### Network tests
 
 VMs have no network card unless the scenario is in `NET_SCENARIOS`,
-`HOST_PAGE_SCENARIOS` or `CARD_SCENARIOS` (`-nic none` otherwise).
+`HOST_PAGE_SCENARIOS`, `CARD_SCENARIOS` or `DHCP_SCENARIOS` (`-nic none`
+otherwise).
+
+- A DHCP scenario's card is on a user network of its own subnet,
+  10.0.3.0/24, so nothing in it can pass by the static 10.0.2.15: its
+  command line carries `net=dhcp`, the kernel logs `net: dhcp: lease
+  10.0.3.15/24 from 10.0.3.2, ...` when QEMU's server answers, and the
+  program checks what iphlpapi reports against those values.
 
 - A host-page scenario's guest fetches `http://10.0.2.100/`: QEMU runs
   `xtask serve-page` (the running xtask's own binary) per connection,
@@ -6750,6 +6759,21 @@ programs", harness ones under "Scenarios", FlaUI's under "FlaUI".
   `global_asm!`) cannot use label differences in memory operands with
   Intel syntax: keep such sequences fixed-length and check the bytes
   with `llvm-objdump -d --triple=i386`.
+
+### Building galavm.exe
+
+- **A host program built on Windows is linked freestanding unless told
+  otherwise**: `.cargo/config.toml`'s `[target.x86_64-pc-windows-msvc]`
+  section (rust-lld, `/NODEFAULTLIB`, `/ENTRY:mainCRTStartup`) is for
+  the freestanding test programs, but on a Windows host that triple is
+  also the host's, so it reaches `galavm` and every build script it
+  compiles, and the link fails with `undefined symbol: mainCRTStartup`,
+  `__CxxFrameHandler3`, `memcpy`. Cargo gives a host build no section
+  of its own (that is nightly's `-Zhost-config`), so the build replaces
+  both: `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=link.exe` (MSVC's
+  linker, which rustc finds itself) and `RUSTFLAGS` set to anything
+  (the variable, when set, replaces the target's `rustflags`; `-D
+  warnings` is what CI's Windows job sets).
 
 ### Windows behaviour gala must copy
 

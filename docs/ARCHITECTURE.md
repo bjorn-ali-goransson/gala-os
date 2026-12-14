@@ -498,8 +498,8 @@ faults, its exit).
 ## galavm: gala's own virtual machine program
 
 ROADMAP HV. `galavm/` is a host program that boots gala's kernel in a
-virtual machine of its own: on KVM on Linux today, on Windows Hypervisor
-Platform as `gala.exe` later. It is the bootloader and the machine at
+virtual machine of its own: on KVM on Linux and on Windows Hypervisor
+Platform on Windows (`galavm.exe`; `gala.exe` later). It is the bootloader and the machine at
 once:
 
 - **The image**: an image tree as `make_iso` stages it: a scenario's
@@ -554,7 +554,21 @@ once:
   BSP in the entry state, then runs it: port I/O to `devices`, a triple
   fault, a failed entry or an exit it does not handle ends galavm with
   the processor's registers on its log. gala's drivers poll, so no
-  I/O APIC or PIC is modelled. The WHP backend is ROADMAP HV step 2.
+  I/O APIC or PIC is modelled. `whp.rs` (Windows, ROADMAP HV step 2)
+  does the same on the Windows Hypervisor Platform: `WinHvPlatform.dll`
+  is loaded from System32 at run time (an import would keep galavm.exe
+  from starting where the feature is off; this way it names the
+  feature), the partition gets one processor and x2APIC emulation, RAM
+  is mapped read/write/execute and the BSP set to the entry state
+  through `WHvSetVirtualProcessorRegisters` (segment attributes from
+  `whpbits.rs`). WHP leaves the port instruction to the program:
+  `portio.rs` performs it (IN/OUT on RAX, INS/OUTS through the guest's
+  page tables, REP on RCX, DF backwards, an exit port stopping a
+  string where it is) and galavm moves RIP past it by the exit's
+  instruction length. A HLT exit with interrupts on runs the processor
+  again (the hypervisor's APIC wakes it); with them off, or an access
+  outside RAM (no MMIO emulation yet), a triple fault or an exit it
+  does not handle, galavm ends with the registers.
 - **Tests**: host tests (a synthetic kernel's requests answered, the
   memory map, the page tables walked in software, gala's real kernel's
   request block when it has been built, the ports, BLAKE2B's vectors);
@@ -562,7 +576,9 @@ once:
   judges them as boot-test does (CI's Linux job).
 - **Limits**: one processor; no framebuffer, disk, network or input; a
   scenario that boots through UEFI under QEMU boots here with
-  `noscreen`; the kernel and modules must fit below 3 GiB; KVM only.
+  `noscreen`; the kernel and modules must fit below 3 GiB; WHP has
+  not yet booted the kernel on a real machine (ROADMAP HV step 2's open
+  points).
 
 ## The web platform
 
@@ -2371,6 +2387,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `display=virtio` | the screen is the first virtio-gpu instead of the bootloader's framebuffer (`display=fb`, the default); without one the framebuffer is used ("Plan: graphics and GPU", G1) |
 | `profile=server` | never bring up the graphical interface: nothing draws a desktop even with a screen (each session's keeps its windows, shown by none), `console=` starts no console window (ROADMAP SD) |
 | `net_echo` | start the network card and serve one TCP echo connection on port 7 (scenario `net_echo`) |
+| `net=dhcp` | the network card's address, default gateway and DNS servers from a DHCP server instead of the static 10.0.2.15/24 ("The stack"; scenario `dhcp_test`) |
 | `afd_slow_serve=<ms>` | a socket request holds its place that much longer once its server has looked at the socket and found nothing, which widens the window a readiness change arriving in is given up on unless the place records the sweep that came by ("Sockets"): the race is then a scenario (`afd_slow_serve`) rather than something CI meets once in several runs. It slows every request that waits, so a program with timeouts of its own may give up under it rather than hang (OpenSSH does, in `sshd_forward`) |
 | `netreset=<n>` | the network card is reset under the driver after the n-th frame sent (driver recovery test) |
 | `diskreset=<n>` | the n-th disk request has the device reset under the driver just after it is posted (driver recovery test) |
@@ -10692,8 +10709,27 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
 ### The stack
 
 - `net::stack`: two interfaces, `lo` (always) and `eth` (when a card was
-  found; 10.0.2.15/24, gateway 10.0.2.2, QEMU's user network), each with
-  its own smoltcp socket set, all under one `IrqMutex` (`STACK`).
+  found; 10.0.2.15/24, gateway 10.0.2.2, DNS 10.0.2.3: QEMU's user
+  network), each with its own smoltcp socket set, all under one
+  `IrqMutex` (`STACK`).
+- **DHCP** (`net::dhcp`, `net=dhcp`; ROADMAP WF layer 1): the card
+  starts with no address and smoltcp's DHCP client in its socket set
+  (the stack's own socket: no entry, no bill, not counted). After each
+  poll the stack applies what the client reports (`tend_dhcp`): a lease
+  sets the card's address, its default route and the `Lease` the
+  interface records report (server, DNS servers, obtained, lifetime read
+  from the server's ACK, which smoltcp keeps in a buffer the client is
+  given); a lease lost takes the address and route away. Before a lease
+  a socket bound to 0.0.0.0 on the card takes whatever address comes
+  (`side_address`). Every change counts in `tcp::address_changes` and is
+  reported to the notify hook as `ADDRESS_CHANGE_TOKEN` (0, no socket's),
+  on which AFD retries its pending address-change requests (iphlpapi's
+  NotifyAddrChange, "Network interfaces"). Logged as `net: dhcp: lease
+  A/P from S, gateway G, dns D, for N s` and `net: dhcp: lease lost`,
+  with `dhcp lease`/`dhcp lost` events. Not yet: the lease across a
+  kernel handover or a snapshot's resume (the next kernel keeps the
+  address and asks again from scratch), a renewal's new times (smoltcp
+  reports only a changed configuration), a link that goes down.
 - A `net` kernel thread polls both: every millisecond while a card
   exists (no device interrupts yet), otherwise only when smoltcp's
   timers ask or when kicked (`net::kick`, after every socket call that
@@ -11100,11 +11136,16 @@ endpoint's I/O completion port.
 
 The kernel reports its interfaces through a class of its own,
 NtQuerySystemInformation(0x67610001, GALA_NETWORK_INTERFACES; Windows'
-iphlpapi asks the NSI driver, whose interface is undocumented): 40-byte
-records of index, IFTYPE, MTU, MAC length, MAC (8 bytes), IPv4 address,
-prefix length, NetLuidIndex and the IPv4 default gateway (0.0.0.0: none;
-the card's is QEMU's 10.0.2.2). The DLL and the kernel ship together:
-a caller with room for fewer bytes gets STATUS_INFO_LENGTH_MISMATCH.
+iphlpapi asks the NSI driver, whose interface is undocumented): 80-byte
+records of index, IFTYPE, MTU, MAC length, MAC (8 bytes), IPv4 address
+(0.0.0.0 while DHCP has given none), prefix length, NetLuidIndex, the
+IPv4 default gateway (0.0.0.0: none; the static card's is QEMU's
+10.0.2.2), flags (bit 0 the address is DHCP's, bit 1 a lease is held),
+the DHCP server, the DNS servers' count and up to three of them (the
+static card's is 10.0.2.3), and the lease obtained and expiring (NT
+system time). The DLL and the kernel ship together: a caller with room
+for fewer bytes gets STATUS_INFO_LENGTH_MISMATCH. ws2_32's resolver
+asks the first DNS server of the card's record.
 
 | Index | Interface | Address | NetLuidIndex |
 |---|---|---|---|
@@ -11131,8 +11172,23 @@ ERROR_BUFFER_OVERFLOW with the bytes needed; `office_api_test` and
 pointers, so the x86 build (SysWOW64) writes the same layouts. Java's
 NetworkInterface lists them
 (Elasticsearch's default network.host, `_local_`, needs that).
-GetAdaptersAddresses, ICMP echo and address-change notification return
-ERROR_NOT_SUPPORTED and are recorded.
+GetAdaptersInfo's DhcpEnabled, DhcpServer and lease times follow the
+record. GetAdaptersAddresses (`addresses.rs`, IP_ADAPTER_ADDRESSES_LH in
+the caller's width: 448 bytes on x64, 376 on x86, held to the SDK's
+offsets; `dhcp_test`): every adapter for AF_UNSPEC and AF_INET,
+loopback alone for AF_INET6 (::1; the card has no IPv6), each with its
+unicast addresses (origins well known, manual or DHCP, the lease's rest
+as their lifetimes), DNS servers (not with GAA_FLAG_SKIP_DNS_SERVER),
+the default gateway (only with GAA_FLAG_INCLUDE_GATEWAYS), the flags
+(DHCP_ENABLED, IPV4_ENABLED), the LUID and Dhcpv4Server; laid out in
+one pass that counts and one that writes, from one reading of the
+records. NotifyAddrChange and CancelIPChangeNotify (`notify.rs`): gala's
+AFD request GALA_IOCTL_AFD_ADDRESS_CHANGE (0x12fc3) on a helper handle
+the process keeps, which completes at the next `tcp::address_changes`
+after it was made (a poll as AFD's queue goes, cancelled as one; carried
+across a handover as a wait for the next kernel's next change);
+overlapped it is ERROR_IO_PENDING, without an OVERLAPPED it waits. ICMP
+echo returns ERROR_NOT_SUPPORTED and is recorded.
 
 ### ws2_32.dll
 

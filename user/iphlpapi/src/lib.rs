@@ -3,11 +3,13 @@
 //! GetUnicastIpAddressTable, ...) describe gala's real interfaces, which
 //! the kernel reports through its own NtQuerySystemInformation class
 //! (docs/ARCHITECTURE.md, "Network interfaces"): the loopback interface
-//! (index 1, 127.0.0.1/8) and the virtio-net card if there is one (index
-//! 2). IPv4 only. GetAdaptersInfo (`adapters.rs`) lists the card. Built
-//! for x64 and x86 (SysWOW64). GetAdaptersAddresses, ICMP echo and address-change
-//! notification return ERROR_NOT_SUPPORTED and are recorded in the
-//! ledger. ConvertLengthToIpv4Mask is computed.
+//! (index 1, 127.0.0.1/8) and the network card if there is one (index
+//! 2; its address static or from DHCP). IPv4 only (::1 on loopback).
+//! GetAdaptersInfo (`adapters.rs`) lists the card, GetAdaptersAddresses
+//! (`addresses.rs`) every adapter; NotifyAddrChange (`notify.rs`) waits
+//! for an address change through AFD. Built for x64 and x86 (SysWOW64).
+//! ICMP echo returns ERROR_NOT_SUPPORTED and is recorded in the ledger.
+//! ConvertLengthToIpv4Mask is computed.
 
 #![no_std]
 #![allow(non_snake_case)]
@@ -67,24 +69,9 @@ fn missing(name: &[u8]) -> u32 {
     ERROR_NOT_SUPPORTED
 }
 
-/// Functions that return ERROR_NOT_SUPPORTED (a Win32 error code as
-/// their result), recorded.
-macro_rules! not_supported {
-    ($($name:ident($($arg:ident: $ty:ty),*);)*) => {$(
-        #[unsafe(no_mangle)]
-        pub extern "system" fn $name($($arg: $ty),*) -> u32 {
-            $(let _ = $arg;)*
-            missing(concat!("iphlpapi.dll!", stringify!($name)).as_bytes())
-        }
-    )*};
-}
-
-not_supported! {
-    GetAdaptersAddresses(family: u32, flags: u32, reserved: usize, addresses: usize, size: usize);
-    NotifyAddrChange(handle: usize, overlapped: usize);
-}
-
 mod adapters;
+mod addresses;
+mod notify;
 mod tables;
 mod unimplemented;
 

@@ -63,6 +63,12 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "SocketSet>::add",
         "the socket set's storage is reserved for MAX_SOCKETS when the stack is made",
     ),
+    (
+        // The DHCP client, added when the stack starts (`net=dhcp`).
+        "kernel::net::tcp::start",
+        "SocketSet>::add",
+        "after try_reserve(1) succeeded and has_room() holds",
+    ),
 ];
 
 /// One kernel function calling library code that may abort on OOM.

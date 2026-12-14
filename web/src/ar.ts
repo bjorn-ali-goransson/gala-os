@@ -248,8 +248,8 @@ export const ar: Record<string, string> = {
     "يُعايَر عدّاد المعالج مقابل مؤقت مرجعي ويُتحقّق منه مقابل ساعة الوقت الحقيقي، فيتّفق النظام كله على الوقت.",
   "C: as a case-insensitive file system with Windows' share modes, kept on a virtio, NVMe or AHCI disk as a log that is replayed at the next boot, written back lazily.":
     "C: نظام ملفات غير حسّاس لحالة الأحرف مع أنماط المشاركة في Windows، محفوظ على قرص virtio أو NVMe أو AHCI كسجل يُعاد تنفيذه عند الإقلاع التالي، ويُكتب بشكل مؤجّل.",
-  "A virtio network card or a USB Ethernet adapter (CDC-ECM or NCM) and a TCP/IP stack (smoltcp), with loopback. TCP and UDP, IPv4 and the IPv6 loopback.":
-    "بطاقة شبكة virtio أو محوّل إيثرنت USB ‏(CDC-ECM أو NCM) ومكدس TCP/IP ‏(smoltcp)، مع الحلقة الراجعة. TCP وUDP، وIPv4 والحلقة الراجعة في IPv6.",
+  "A virtio network card or a USB Ethernet adapter (CDC-ECM or NCM) and a TCP/IP stack (smoltcp), with loopback. TCP and UDP, IPv4 and the IPv6 loopback; the address static or from DHCP.":
+    "بطاقة شبكة virtio أو محوّل إيثرنت USB ‏(CDC-ECM أو NCM) ومكدس TCP/IP ‏(smoltcp)، مع الحلقة الراجعة. TCP وUDP، وIPv4 والحلقة الراجعة في IPv6؛ والعنوان ثابت أو من DHCP.",
   "The bootloader's framebuffer or a virtio-gpu, a PS/2 or USB keyboard and mouse.":
     "مخزن إطارات مُحمّل الإقلاع أو virtio-gpu، ولوحة مفاتيح وفأرة PS/2 أو USB.",
   "The running kernel hands the machine to a new kernel image without a reboot, a newer build included, and the programs keep running: blocked threads are reissued and open TCP and UDP connections survive.":
@@ -810,8 +810,8 @@ export const ar: Record<string, string> = {
     "إنها مُختبَرة في آلات افتراضية، بإقلاع من ذاكرة USB عبر BIOS وUEFI، لكن ليس بعدُ على حواسيب فعلية: توقّع ألّا يشغّلها بعضها. وما تعرضه الشاشة حين يتوقف أحدها يستحق الإبلاغ عنه.",
   "The keyboard and mouse work as PS/2 devices, or as USB ones plugged in before gala starts (gala's own USB driver reads them, tested in virtual machines; no USB hubs yet, so a keyboard behind a hub or a dock is not seen unless the firmware presents it as PS/2).":
     "تعمل لوحة المفاتيح والفأرة كأجهزة PS/2، أو كأجهزة USB موصولة قبل بدء gala (يقرؤها مُشغّل USB الخاص بـ gala، وقد اختُبر في آلات افتراضية؛ ولا موزّعات USB بعد، فلوحة مفاتيح خلف موزّع أو منصة توصيل لا تُرى ما لم يقدّمها البرنامج الثابت كجهاز PS/2).",
-  "There is no network on a physical PC yet (a USB Ethernet adapter is driven, tested in virtual machines, but gala does not yet ask for an address by DHCP), and no sound.":
-    "لا شبكة على الحاسوب الفعلي بعد (يُشغَّل محوّل إيثرنت USB، وقد اختُبر في الآلات الافتراضية، لكن gala لا تطلب عنوانًا عبر DHCP بعد)، ولا صوت.",
+  "There is no network on a physical PC yet (a USB Ethernet adapter is driven and gala can ask for an address by DHCP, both tested in virtual machines, but the images do not ask for one yet), and no sound.":
+    "لا شبكة على الحاسوب الفعلي بعد (يُشغَّل محوّل إيثرنت USB ويمكن لـ gala أن تطلب عنوانًا عبر DHCP، وقد اختُبر كلاهما في الآلات الافتراضية، لكن الصور لا تطلبه بعد)، ولا صوت.",
   "Run it from a USB stick":
     "شغّله من ذاكرة USB",
   "You need":

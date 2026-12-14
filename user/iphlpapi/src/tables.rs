@@ -11,6 +11,7 @@ use core::ffi::c_void;
 #[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn NtQuerySystemInformation(class: u32, buf: *mut u8, len: u32, ret: *mut u32) -> u32;
+    fn NtQuerySystemTime(time: *mut i64) -> u32;
 }
 
 #[cfg_attr(
@@ -31,7 +32,10 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 
 /// The kernel's class and record (kernel/src/nt/sysinfo.rs).
 const GALA_NETWORK_INTERFACES: u32 = 0x6761_0001;
-const RECORD: usize = 40;
+const RECORD: usize = 80;
+/// The record's flags: the address is DHCP's; a lease is held.
+const FLAG_DHCP: u32 = 1;
+const FLAG_LEASE: u32 = 2;
 
 const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
 pub const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
@@ -56,6 +60,14 @@ pub struct Interface {
     pub luid_index: u32,
     /// The IPv4 default gateway (0.0.0.0: none).
     pub gateway: [u8; 4],
+    /// FLAG_DHCP, FLAG_LEASE.
+    pub flags: u32,
+    pub dhcp_server: [u8; 4],
+    pub dns: [[u8; 4]; 3],
+    pub dns_count: u32,
+    /// NT system time; 0 without a lease.
+    pub lease_obtained: u64,
+    pub lease_expires: u64,
 }
 
 impl Interface {
@@ -74,14 +86,69 @@ impl Interface {
         }
     }
 
+    /// NL_PREFIX_ORIGIN / NL_SUFFIX_ORIGIN of its address: well known
+    /// (loopback) 2, manual 1, DHCP 3 (the two enumerations number these
+    /// alike).
+    pub fn origin(&self) -> u32 {
+        if self.if_type == IF_TYPE_SOFTWARE_LOOPBACK {
+            2
+        } else if self.dhcp() {
+            3
+        } else {
+            1
+        }
+    }
+
+    /// Whether the address is DHCP's (DhcpEnabled, the origins).
+    pub fn dhcp(&self) -> bool {
+        self.flags & FLAG_DHCP != 0
+    }
+
+    /// Whether it has an IPv4 address (DHCP may not have given one yet).
+    pub fn has_address(&self) -> bool {
+        self.ipv4 != [0; 4]
+    }
+
+    /// The lease's remaining seconds (None: no lease; an address without
+    /// one does not expire).
+    pub fn lease_left(&self) -> Option<u32> {
+        if self.flags & FLAG_LEASE == 0 {
+            return None;
+        }
+        let now = system_time();
+        Some((self.lease_expires.saturating_sub(now) / 10_000_000).min(u64::from(u32::MAX - 1))
+            as u32)
+    }
+
+    /// Its DNS servers.
+    pub fn dns(&self) -> &[[u8; 4]] {
+        &self.dns[..(self.dns_count as usize).min(3)]
+    }
+
     /// NET_LUID: NetLuidIndex in bits 24-47, IfType in 48-63.
-    fn luid(&self) -> u64 {
+    pub fn luid(&self) -> u64 {
         (u64::from(self.if_type) << 48) | (u64::from(self.luid_index) << 24)
     }
 }
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u64::from(u32_at(b, at)) | u64::from(u32_at(b, at + 4)) << 32
+}
+
+fn ip_at(b: &[u8], at: usize) -> [u8; 4] {
+    [b[at], b[at + 1], b[at + 2], b[at + 3]]
+}
+
+/// Now, NT system time.
+pub fn system_time() -> u64 {
+    let mut t = 0i64;
+    // SAFETY: our output.
+    unsafe { NtQuerySystemTime(&mut t) };
+    t as u64
 }
 
 /// The interfaces the kernel reports (at most two).
@@ -112,10 +179,16 @@ pub fn interfaces() -> ([Option<Interface>; 2], usize) {
             mtu: u32_at(r, 8),
             mac_len: u32_at(r, 12),
             mac,
-            ipv4: [r[24], r[25], r[26], r[27]],
+            ipv4: ip_at(r, 24),
             prefix: u32_at(r, 28),
             luid_index: u32_at(r, 32),
-            gateway: [r[36], r[37], r[38], r[39]],
+            gateway: ip_at(r, 36),
+            flags: u32_at(r, 40),
+            dhcp_server: ip_at(r, 44),
+            dns_count: u32_at(r, 48),
+            dns: [ip_at(r, 52), ip_at(r, 56), ip_at(r, 60)],
+            lease_obtained: u64_at(r, 64),
+            lease_expires: u64_at(r, 72),
         });
     }
     (list, n)
@@ -170,12 +243,14 @@ fn unicast_row(i: &Interface, row: &mut [u8]) {
     put(row, 4, &i.ipv4);
     put(row, 32, &i.luid().to_le_bytes());
     put(row, 40, &i.index.to_le_bytes());
-    // Prefix and suffix origins: well known (loopback) or manual.
-    let origin: u32 = if i.if_type == IF_TYPE_SOFTWARE_LOOPBACK { 2 } else { 1 };
+    // Prefix and suffix origins: well known (loopback), manual, or DHCP.
+    let origin = i.origin();
     put(row, 44, &origin.to_le_bytes());
     put(row, 48, &origin.to_le_bytes());
-    put(row, 52, &u32::MAX.to_le_bytes()); // ValidLifetime: infinite
-    put(row, 56, &u32::MAX.to_le_bytes()); // PreferredLifetime
+    // ValidLifetime and PreferredLifetime: the lease's rest, or infinite.
+    let life = i.lease_left().unwrap_or(u32::MAX);
+    put(row, 52, &life.to_le_bytes());
+    put(row, 56, &life.to_le_bytes());
     row[60] = i.prefix as u8;
     put(row, 64, &4u32.to_le_bytes()); // DadState: IpDadStatePreferred
 }
@@ -256,8 +331,11 @@ pub extern "system" fn GetUnicastIpAddressTable(family: u16, out: *mut *mut u8) 
     }
     let (list, n) = interfaces();
     let n = if family == AF_INET6 { 0 } else { n };
+    // An interface DHCP has not given an address yet has none.
+    let with = || list.iter().flatten().take(n).filter(|i| i.has_address());
+    let n = with().count();
     let Some(table) = new_table(n, UNICAST_ROW) else { return ERROR_NOT_ENOUGH_MEMORY };
-    for (k, i) in list.iter().flatten().take(n).enumerate() {
+    for (k, i) in with().enumerate() {
         unicast_row(i, row_of(table, k, UNICAST_ROW));
     }
     // SAFETY: the caller's output.
