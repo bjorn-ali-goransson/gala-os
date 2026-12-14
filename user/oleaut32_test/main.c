@@ -68,11 +68,28 @@
  *   number. VarBstrFromDate: "12:00:00 AM" for 0.0, "1/2/1900 6:00:00
  *   AM" for 3.25, "12/31/1903 12:00:00 PM" for 1461.5, the date alone
  *   for midnight; VAR_DATEVALUEONLY drops the time.
+ * - OleCreatePictureIndirect (#419), which Office's osfshared.dll
+ *   imports by ordinal: the standard picture object. No description
+ *   makes one of type PICTYPE_UNINITIALIZED whose handle, size and
+ *   attributes are 0; a bitmap keeps its handle and measures its pixels
+ *   in HIMETRIC at the screen's resolution; an icon measures the same
+ *   and is PICTURE_TRANSPARENT; a picture that owns its bitmap deletes
+ *   it when it goes, one that does not leaves it. PICTYPE_UNINITIALIZED
+ *   asked for, and a type that is none of the five, are E_UNEXPECTED; a
+ *   metafile with no handle is E_FAIL; a bitmap handle that is no
+ *   bitmap is taken and measures 0; cbSizeofstruct is not checked.
+ *   KeepOriginalFormat is FALSE and cannot be set (E_FAIL) on a picture
+ *   that was not loaded from a stream; PictureChanged and set_hPal are
+ *   S_OK; Render with no device context is E_INVALIDARG; SelectPicture
+ *   hands back the context the picture was in before and the bitmap
+ *   that leaves the one it is given, and get_CurDC then names it.
  *
  * Prints "oleaut32_test: ok" or exits with the number of the failing
  * check. */
 #include <windows.h>
 #include <oleauto.h>
+#include <olectl.h>
+#include <ocidl.h>
 #include <stdio.h>
 #include <math.h>
 
@@ -236,6 +253,217 @@ static void arithmetic(void) {
     SysFreeString(text);
     CHECK(VarBstrFromDate(3.25, EN_US, VAR_DATEVALUEONLY, &text) == S_OK && bstr_is(text, L"1/2/1900"));
     SysFreeString(text);
+}
+
+/* OleCreatePictureIndirect (#419), which Office's osfshared.dll imports
+ * by ordinal: the standard picture object, as measured on Windows. */
+static long himetric_of(long pixels, int dpi) {
+    return (pixels * 2540 + dpi / 2) / dpi;
+}
+
+static const GUID IID_IPicture_ = {0x7BF80980,0xBF32,0x101A,{0x8B,0xBB,0x00,0xAA,0x00,0x30,0x0C,0xAB}};
+static const GUID IID_IUnknown_ = {0,0,0,{0xC0,0,0,0,0,0,0,0x46}};
+/* A GUID nobody answers. */
+static const GUID IID_NOBODY_ = {0x51f6a4a1,0x1111,0x2222,{0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa}};
+
+static PICTDESC pic_desc(short type, HANDLE handle) {
+    PICTDESC d;
+    memset(&d, 0, sizeof d);
+    d.cbSizeofstruct = sizeof d;
+    d.picType = type;
+    d.bmp.hbitmap = (HBITMAP)handle;
+    return d;
+}
+
+static void picture(void) {
+    HDC screen = GetDC(NULL);
+    int dpix = GetDeviceCaps(screen, LOGPIXELSX);
+    int dpiy = GetDeviceCaps(screen, LOGPIXELSY);
+    ReleaseDC(NULL, screen);
+    CHECK(dpix > 0 && dpiy > 0);
+
+    /* No description at all: a picture that is not initialized. */
+    IPicture *p = NULL;
+    CHECK(OleCreatePictureIndirect(NULL, &IID_IPicture_, FALSE, (void **)&p) == S_OK);
+    CHECK(p != NULL);
+    if (p) {
+        short type = -99;
+        CHECK(p->lpVtbl->get_Type(p, &type) == S_OK && type == PICTYPE_UNINITIALIZED);
+        OLE_HANDLE h = 0xdead;
+        CHECK(p->lpVtbl->get_Handle(p, &h) == S_OK && h == 0);
+        OLE_XSIZE_HIMETRIC w = -1;
+        OLE_YSIZE_HIMETRIC ht = -1;
+        CHECK(p->lpVtbl->get_Width(p, &w) == S_OK && w == 0);
+        CHECK(p->lpVtbl->get_Height(p, &ht) == S_OK && ht == 0);
+        DWORD attr = 0xdead;
+        CHECK(p->lpVtbl->get_Attributes(p, &attr) == S_OK && attr == 0);
+        /* The interfaces it answers for certain. */
+        void *out = NULL;
+        CHECK(p->lpVtbl->QueryInterface(p, &IID_IUnknown_, &out) == S_OK && out != NULL);
+        if (out) ((IUnknown *)out)->lpVtbl->Release((IUnknown *)out);
+        out = (void *)(size_t)0xdeadbeef;
+        CHECK(p->lpVtbl->QueryInterface(p, &IID_NOBODY_, &out) == E_NOINTERFACE && out == NULL);
+        p->lpVtbl->Release(p);
+    }
+
+    /* A bitmap the picture does not own: its handle, its size in
+     * HIMETRIC at the screen's resolution, and no palette. */
+    HBITMAP bmp = CreateBitmap(7, 5, 1, 1, NULL);
+    CHECK(bmp != NULL);
+    PICTDESC d = pic_desc(PICTYPE_BITMAP, bmp);
+    p = NULL;
+    CHECK(OleCreatePictureIndirect(&d, &IID_IPicture_, FALSE, (void **)&p) == S_OK && p != NULL);
+    if (p) {
+        short type = -99;
+        CHECK(p->lpVtbl->get_Type(p, &type) == S_OK && type == PICTYPE_BITMAP);
+        OLE_HANDLE h = 0;
+        CHECK(p->lpVtbl->get_Handle(p, &h) == S_OK && h == (OLE_HANDLE)(size_t)bmp);
+        OLE_XSIZE_HIMETRIC w = 0;
+        OLE_YSIZE_HIMETRIC ht = 0;
+        CHECK(p->lpVtbl->get_Width(p, &w) == S_OK && w == himetric_of(7, dpix));
+        CHECK(p->lpVtbl->get_Height(p, &ht) == S_OK && ht == himetric_of(5, dpiy));
+        OLE_HANDLE pal = 0xdead;
+        CHECK(p->lpVtbl->get_hPal(p, &pal) == S_OK && pal == 0);
+        DWORD attr = 0xdead;
+        CHECK(p->lpVtbl->get_Attributes(p, &attr) == S_OK && attr == 0);
+        HDC cur = (HDC)(size_t)0xdead;
+        CHECK(p->lpVtbl->get_CurDC(p, &cur) == S_OK && cur == NULL);
+        BOOL keep = 99;
+        CHECK(p->lpVtbl->get_KeepOriginalFormat(p, &keep) == S_OK && keep == FALSE);
+        /* A picture made this way was not loaded from a stream, so the
+         * format cannot be kept. */
+        CHECK(p->lpVtbl->put_KeepOriginalFormat(p, TRUE) == E_FAIL);
+        keep = 99;
+        CHECK(p->lpVtbl->get_KeepOriginalFormat(p, &keep) == S_OK && keep == FALSE);
+        CHECK(p->lpVtbl->PictureChanged(p) == S_OK);
+        CHECK(p->lpVtbl->set_hPal(p, 0) == S_OK);
+
+        /* Into a device context of its own: the picture goes in, what
+         * was there comes out, and the context becomes the current one. */
+        HDC dc = GetDC(NULL);
+        HDC mem = CreateCompatibleDC(dc);
+        HDC before = (HDC)(size_t)0xdead;
+        OLE_HANDLE outbmp = 0xdead;
+        CHECK(p->lpVtbl->SelectPicture(p, mem, &before, &outbmp) == S_OK);
+        CHECK(before == NULL);
+        CHECK(outbmp != (OLE_HANDLE)(size_t)bmp);
+        HDC now = NULL;
+        CHECK(p->lpVtbl->get_CurDC(p, &now) == S_OK && now == mem);
+
+        /* Rendering wants somewhere to render. */
+        OLE_XSIZE_HIMETRIC sw = 0;
+        OLE_YSIZE_HIMETRIC sh = 0;
+        p->lpVtbl->get_Width(p, &sw);
+        p->lpVtbl->get_Height(p, &sh);
+        CHECK(p->lpVtbl->Render(p, NULL, 0, 0, 2, 2, 0, sh, sw, -sh, NULL) == E_INVALIDARG);
+        HDC target = CreateCompatibleDC(dc);
+        HBITMAP canvas = CreateCompatibleBitmap(dc, 8, 8);
+        SelectObject(target, canvas);
+        CHECK(p->lpVtbl->Render(p, target, 0, 0, 2, 2, 0, sh, sw, -sh, NULL) == S_OK);
+        DeleteDC(target);
+        DeleteObject(canvas);
+        DeleteDC(mem);
+        ReleaseDC(NULL, dc);
+        p->lpVtbl->Release(p);
+    }
+    /* Not owned: the bitmap is still there. */
+    BITMAP info;
+    CHECK(GetObject(bmp, sizeof info, &info) == sizeof info);
+
+    /* Owned: releasing the picture deletes the bitmap. */
+    d = pic_desc(PICTYPE_BITMAP, bmp);
+    p = NULL;
+    CHECK(OleCreatePictureIndirect(&d, &IID_IPicture_, TRUE, (void **)&p) == S_OK && p != NULL);
+    if (p) p->lpVtbl->Release(p);
+    CHECK(GetObject(bmp, sizeof info, &info) == 0);
+
+    /* A picture of nothing. */
+    d = pic_desc(PICTYPE_NONE, NULL);
+    p = NULL;
+    CHECK(OleCreatePictureIndirect(&d, &IID_IPicture_, FALSE, (void **)&p) == S_OK && p != NULL);
+    if (p) {
+        short type = -99;
+        CHECK(p->lpVtbl->get_Type(p, &type) == S_OK && type == PICTYPE_NONE);
+        OLE_XSIZE_HIMETRIC w = -1;
+        CHECK(p->lpVtbl->get_Width(p, &w) == S_OK && w == 0);
+        DWORD attr = 0xdead;
+        CHECK(p->lpVtbl->get_Attributes(p, &attr) == S_OK && attr == 0);
+        p->lpVtbl->Release(p);
+    }
+
+    /* An icon measures as many HIMETRIC as its pixels, and is
+     * transparent. */
+    HICON icon = LoadIcon(NULL, IDI_APPLICATION);
+    if (icon) {
+        ICONINFO ii;
+        BITMAP ib;
+        long iw = 0, ih = 0;
+        if (GetIconInfo(icon, &ii)) {
+            HBITMAP measured = ii.hbmColor ? ii.hbmColor : ii.hbmMask;
+            if (GetObject(measured, sizeof ib, &ib)) {
+                iw = ib.bmWidth;
+                ih = ii.hbmColor ? ib.bmHeight : ib.bmHeight / 2;
+            }
+            if (ii.hbmColor) DeleteObject(ii.hbmColor);
+            if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        }
+        CHECK(iw > 0 && ih > 0);
+        d = pic_desc(PICTYPE_ICON, icon);
+        p = NULL;
+        CHECK(OleCreatePictureIndirect(&d, &IID_IPicture_, FALSE, (void **)&p) == S_OK && p != NULL);
+        if (p) {
+            short type = -99;
+            CHECK(p->lpVtbl->get_Type(p, &type) == S_OK && type == PICTYPE_ICON);
+            OLE_XSIZE_HIMETRIC w = 0;
+            OLE_YSIZE_HIMETRIC ht = 0;
+            CHECK(p->lpVtbl->get_Width(p, &w) == S_OK && w == himetric_of(iw, dpix));
+            CHECK(p->lpVtbl->get_Height(p, &ht) == S_OK && ht == himetric_of(ih, dpiy));
+            DWORD attr = 0;
+            CHECK(p->lpVtbl->get_Attributes(p, &attr) == S_OK && attr == PICTURE_TRANSPARENT);
+            p->lpVtbl->Release(p);
+        }
+    }
+
+    /* The refusals. */
+    HBITMAP spare = CreateBitmap(2, 2, 1, 1, NULL);
+    d = pic_desc(PICTYPE_UNINITIALIZED, spare);
+    p = (IPicture *)(size_t)0xdeadbeef;
+    CHECK(OleCreatePictureIndirect(&d, &IID_IPicture_, FALSE, (void **)&p) == E_UNEXPECTED);
+    CHECK(p == NULL);
+    d = pic_desc(99, spare);
+    p = (IPicture *)(size_t)0xdeadbeef;
+    CHECK(OleCreatePictureIndirect(&d, &IID_IPicture_, FALSE, (void **)&p) == E_UNEXPECTED);
+    CHECK(p == NULL);
+    d = pic_desc(PICTYPE_ENHMETAFILE, NULL);
+    p = (IPicture *)(size_t)0xdeadbeef;
+    CHECK(OleCreatePictureIndirect(&d, &IID_IPicture_, FALSE, (void **)&p) == E_FAIL);
+    CHECK(p == NULL);
+    d = pic_desc(PICTYPE_BITMAP, spare);
+    p = (IPicture *)(size_t)0xdeadbeef;
+    CHECK(OleCreatePictureIndirect(&d, &IID_NOBODY_, FALSE, (void **)&p) == E_NOINTERFACE);
+    CHECK(p == NULL);
+
+    /* A description whose size says nothing is taken all the same. */
+    d = pic_desc(PICTYPE_BITMAP, spare);
+    d.cbSizeofstruct = 0;
+    p = NULL;
+    CHECK(OleCreatePictureIndirect(&d, &IID_IPicture_, FALSE, (void **)&p) == S_OK && p != NULL);
+    if (p) p->lpVtbl->Release(p);
+
+    /* A handle that is no bitmap makes a picture that measures 0. */
+    d = pic_desc(PICTYPE_BITMAP, (HANDLE)(size_t)0x1234);
+    p = NULL;
+    CHECK(OleCreatePictureIndirect(&d, &IID_IPicture_, FALSE, (void **)&p) == S_OK && p != NULL);
+    if (p) {
+        short type = -99;
+        CHECK(p->lpVtbl->get_Type(p, &type) == S_OK && type == PICTYPE_BITMAP);
+        OLE_HANDLE h = 0;
+        CHECK(p->lpVtbl->get_Handle(p, &h) == S_OK && h == 0x1234);
+        OLE_XSIZE_HIMETRIC w = -1;
+        CHECK(p->lpVtbl->get_Width(p, &w) == S_OK && w == 0);
+        p->lpVtbl->Release(p);
+    }
+    DeleteObject(spare);
 }
 
 int main(void) {
@@ -492,6 +720,7 @@ int main(void) {
     }
 
     arithmetic();
+    picture();
     printf("oleaut32_test: ok\n");
     return 0;
 }

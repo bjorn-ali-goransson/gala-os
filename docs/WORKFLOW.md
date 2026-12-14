@@ -2536,6 +2536,25 @@ and does not count):
   rows with no lookup row of their own are listed apart -- a lookup made
   through ntdll's LdrGetProcedureAddress instead of GetProcAddress, or a
   log older than the lookup rows, neither of which records a caller.
+- **When a dump's rows are named `?full` or `?user`**, the run had more
+  distinct gaps than the ledger keeps: those two count, per kind, the
+  records that found no room and the names it could not keep
+  (OBSERVABILITY "Missing-features ledger"). In such a run the kinds
+  that say why a program stopped -- `missing import`, `load failed`,
+  `missing dll` -- are the rarest of all, so they are the ones lost.
+  Keep the flood out for the run that asks the question rather than
+  widening the table (`XTASK_CMDLINE` adds command-line words to a
+  scenario without editing it):
+
+  ```sh
+  XTASK_CMDLINE="ledger_except=registry:,looked" cargo xtask boot-test 'office_word$'
+  ```
+
+  Each text is matched inside a row's name, and every dump says how
+  many records each kept out (`?except`), the texts that kept out none
+  included. A Word run that reported 40 nameless missing imports named
+  the one that mattered this way:
+  `OLEAUT32.dll!#419(imported by osfshared.dll)`.
 - A run's lookups go into a program's measure with `--lookups
   <key>=<log>`, the key its `target/prebuilt` directory (`chromium`,
   `python`, ...) or `office`:
