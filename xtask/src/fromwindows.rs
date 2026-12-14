@@ -187,7 +187,7 @@ mod tests {
 
     #[test]
     fn the_flag_is_refused_in_ci() {
-        let dir = dir_with(&["xmllite.dll"]);
+        let dir = dir_with("ci", &["xmllite.dll"]);
         let args = ["--from-windows".to_string(), "xmllite.dll".to_string()];
         let e = parse_flag_in(&args, &dir, true).expect_err("refused");
         assert!(e.to_string().contains("refused in CI"), "{e}");
