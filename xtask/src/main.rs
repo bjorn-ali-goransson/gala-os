@@ -15542,6 +15542,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // And what an entry points at, which is what names it in the
             // end: the program's table has text of its own in it.
             " -> \"gala table entry\"",
+            // The same for a register: the program leaves the text in
+            // r14 across the faulting instruction.
+            "r14 -> \"gala table entry\"",
         ],
     },
     Scenario {

@@ -1064,10 +1064,16 @@ fn lookup() -> u32 {
     // the read faults and nothing handles the exception.
     unsafe {
         core::arch::asm!(
+            // The text the table's fourth entry points at, left in a
+            // register the faulting instruction holds, so the report's
+            // account of what a register points at is checked here too.
+            "mov r14, {text}",
             "mov {out:e}, [{base} + {index} * 4]",
             base = in(reg) base,
             index = in(reg) index,
+            text = in(reg) base + 0x800,
             out = out(reg) _,
+            out("r14") _,
             options(nostack)
         )
     };

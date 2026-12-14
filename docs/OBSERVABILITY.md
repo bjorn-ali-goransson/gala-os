@@ -1751,11 +1751,16 @@ an image view) and the function it is in, what was
 read/written/executed, the registers and the top eight stack words, each
 named by module and function when it points into an image; then the eight words at each general register that points to
 readable memory (`[ebx] ...`: the fields of the object a bad pointer was
-read from), and of the next 128 stack words those that point into an
-image (`[esp+0x0dc] 0x77fdf7 (setup.exe+0x37fdf7), in
-setup.exe+0x37fd00`: the return addresses of the calls that led there
-and the function each is in, with how many of the readable words did
-and how many named a function -- below).
+read from), what any register points at as text or as an image
+(`r14 -> "gala table entry"`, `rcx is 0x14000356a (crash.exe+0x356a)`:
+four characters at least, ASCII or UTF-16, and a value below the first
+64 KiB left alone -- a register holding a pointer to a name is what says
+which name a call was about, where its value says nothing), and of the
+next 128 stack words those that point into an image (`[esp+0x0dc]
+0x77fdf7 (setup.exe+0x37fdf7), in setup.exe+0x37fd00`: the return
+addresses of the calls that led there and the function each is in, with
+how many of the readable words did and how many named a function --
+below).
 The note reads the deeper stack a page's part at a time, as every
 delivered exception takes one. The report then says what the thread was
 doing: `thread 16's last calls, oldest first: NtWriteFile=0x00000000,
@@ -2655,7 +2660,10 @@ watch: 0x30000000 was reached 3 times in all, 3 of them reported
 
 The register lines are a crash report's, printed by the same code
 (`abi::x64::register_lines`), so a dump reads the same wherever it came
-from. That a program reaches such a breakpoint more than once is the
+from, and so are the lines under them for what a register points at
+(`crashreport::report_register_targets`) -- which is what a stop at a
+function's entry is usually for, an argument being a pointer to a string
+as often as it is a number. That a program reaches such a breakpoint more than once is the
 whole measurement of the resume flag: a fault answered by returning to
 the same instruction would be taken again at once and the thread would
 never move, so the kernel sets RFLAGS.RF on the way back (ARCHITECTURE

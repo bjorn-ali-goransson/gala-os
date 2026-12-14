@@ -1788,6 +1788,7 @@ pub fn report(process: &Process, note: &Note, status: NtStatus) {
         }
     }
     super::abi::report_registers(note, &stack);
+    report_register_targets(process, &note.gprs, note.wow64, "crash report:   ");
     report_memory(process, note);
 }
 
@@ -2000,6 +2001,36 @@ const INDEX_SCALES: [u64; 4] = [1, 2, 4, 8];
 /// says nothing, because almost any address is some base plus some
 /// register times something.
 const INDEX_READINGS: usize = 4;
+
+/// What the registers point at, where they point at anything: the text
+/// behind one and the image it is in. A value alone names nothing -- an
+/// argument is a pointer to a string as often as it is a number -- and
+/// what a function was handed is the whole question a stop at its entry
+/// asks (`nt::watch`), as well as half of what a fault's registers are
+/// read for. Text as the report reads it anywhere (`read_text`: ASCII or
+/// UTF-16, four characters at least); a value below the first 64 KiB is
+/// a count or a small index with nothing mapped there to read.
+pub(super) fn report_register_targets(
+    process: &Process,
+    gprs: &[u64; 16],
+    wow64: bool,
+    prefix: &str,
+) {
+    let read = |addr: u64, out: &mut [u8]| process.read_if_there(addr, out).is_some();
+    for (i, &name) in GPR_NAMES.iter().enumerate() {
+        let value = if wow64 { u64::from(gprs[i] as u32) } else { gprs[i] };
+        if value < 0x1_0000 {
+            continue;
+        }
+        let mut text = [0u8; CXX_NAME];
+        let chars = read_text(value, &mut text, &read);
+        if chars >= 4 {
+            info!("{prefix}{name} -> \"{}\"", Lossy(&text[..chars]));
+        } else if module_at(process, value).is_some() {
+            info!("{prefix}{name} is {}", At::of(process, value));
+        }
+    }
+}
 
 /// How many entries of a table an index reading's base is printed with.
 /// Four is what tells a table of pointers from a table of counts, and a
