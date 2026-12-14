@@ -1156,6 +1156,7 @@ fn run() -> Result<u32, u32> {
 
     // And how long what it hands back lives.
     lifetime::check(&mut c)?;
+    interning::check(&mut c)?;
 
     // Where every attribute is and what a node's base URI is
     // (`places`), a value read in chunks (`chunks`), and what a reader
@@ -1292,6 +1293,129 @@ mod lifetime {
         let mut n = 0u32;
         call!(reader, GET_ATTRIBUTE_COUNT, fn(*mut u32) -> HResult, &mut n);
         n
+    }
+}
+
+/// Which strings the reader hands out are the same pointer twice.
+///
+/// XmlLite answers with one pointer per distinct name: the namespace of
+/// two elements in one namespace is one pointer, two elements of the
+/// same name share their local name's, and asking twice on one node
+/// gives the same pointer back. The namespace of a namespace
+/// declaration and its local name are not even in the document's
+/// memory -- they are constants in the reader's own image, the same
+/// pointer in every document and every reader.
+///
+/// A program may key on that identity rather than on the text, and MSO
+/// does: Word's package reader interns what it is given and looks the
+/// pointer up again on the next part, so a reader that answers with a
+/// fresh allocation each time leaves it with a lookup that cannot match
+/// -- the -1 it then indexes its table with is the access violation
+/// that ended every `office_word` run before this (ROADMAP OF). All of
+/// it measured on Windows.
+mod interning {
+    use super::*;
+
+    const ONE: &[u8] = b"<Types xmlns=\"urn:ct\">\
+         <Default Extension=\"rels\" ContentType=\"a\"/>\
+         <Default Extension=\"xml\" ContentType=\"b\"/>\
+         <Same k=\"same\" j=\"same\"/>\
+         </Types>";
+    const TWO: &[u8] =
+        b"<Relationships xmlns=\"urn:rel\"><Relationship Id=\"rId1\"/></Relationships>";
+
+    /// The pointer a getter answers with, and nothing about the text:
+    /// identity is what this is about.
+    fn at(reader: Obj, method: usize) -> *const u16 {
+        let (hr, p, _) = string(reader, method);
+        if hr != S_OK {
+            return core::ptr::null();
+        }
+        p
+    }
+
+    /// To the next element, which is what the walk here is made of.
+    fn to_element(c: &mut Checks, reader: Obj) -> Result<(), u32> {
+        let mut ty = 0xdead_beefu32;
+        loop {
+            c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
+            if ty == NODE_ELEMENT {
+                return Ok(());
+            }
+        }
+    }
+
+    pub fn check(c: &mut Checks) -> Result<(), u32> {
+        let mut first = Stream::new(ONE);
+        let mut reader: Obj = null_mut();
+        // SAFETY: a plain call; the IID and the out pointer are ours.
+        c.hr(unsafe { CreateXmlReader(&IID_IXML_READER, &mut reader, null_mut()) }, S_OK)?;
+        c.hr(call!(reader, SET_INPUT, fn(Obj) -> HResult, first.obj()), S_OK)?;
+
+        // The root, whose namespace every element of the document is in.
+        to_element(c, reader)?;
+        let root_ns = at(reader, GET_NAMESPACE_URI);
+        c.ok(!root_ns.is_null(), 0)?;
+        // Asked twice on one node: the same pointer.
+        c.eq(at(reader, GET_NAMESPACE_URI) as u64, root_ns as u64)?;
+        let root_local = at(reader, GET_LOCAL_NAME);
+
+        // The namespace declaration's own namespace and local name,
+        // which the reader answers from its image.
+        c.hr(call!(reader, MOVE_TO_NEXT_ATTRIBUTE, fn() -> HResult,), S_OK)?;
+        let xmlns_ns = at(reader, GET_NAMESPACE_URI);
+        let xmlns_local = at(reader, GET_LOCAL_NAME);
+        c.ok(!xmlns_ns.is_null(), 0)?;
+        // The declaration's value is the namespace it declares, and the
+        // root is answered for with that very pointer: one string, not
+        // two of the same text. Word's package reader interns the value
+        // and looks the element's namespace up under it, so two pointers
+        // leave it with nothing to find (ROADMAP OF).
+        c.eq(at(reader, GET_VALUE) as u64, root_ns as u64)?;
+        c.hr(call!(reader, MOVE_TO_ELEMENT, fn() -> HResult,), S_OK)?;
+
+        // The first child: in the root's namespace, and the same
+        // pointer for it.
+        to_element(c, reader)?;
+        let child_ns = at(reader, GET_NAMESPACE_URI);
+        let child_local = at(reader, GET_LOCAL_NAME);
+        c.eq(child_ns as u64, root_ns as u64)?;
+        c.ok(child_local != root_local, child_local as u64)?;
+        c.hr(call!(reader, MOVE_TO_NEXT_ATTRIBUTE, fn() -> HResult,), S_OK)?;
+        let attr_local = at(reader, GET_LOCAL_NAME);
+        c.hr(call!(reader, MOVE_TO_ELEMENT, fn() -> HResult,), S_OK)?;
+
+        // The second child, of the same name: its local name and its
+        // namespace are the first's pointers, and its attribute's name
+        // is a pointer of its own (measured: element names are one
+        // pointer each, attribute names are not).
+        to_element(c, reader)?;
+        c.eq(at(reader, GET_NAMESPACE_URI) as u64, root_ns as u64)?;
+        c.eq(at(reader, GET_LOCAL_NAME) as u64, child_local as u64)?;
+        c.hr(call!(reader, MOVE_TO_NEXT_ATTRIBUTE, fn() -> HResult,), S_OK)?;
+        c.ok(at(reader, GET_LOCAL_NAME) != attr_local, attr_local as u64)?;
+
+        // An ordinary value is the node's own, though: two attributes
+        // whose value is the same text are two pointers (measured), so
+        // what is shared is the namespaces and the element names and not
+        // every string of one text.
+        to_element(c, reader)?;
+        c.hr(call!(reader, MOVE_TO_NEXT_ATTRIBUTE, fn() -> HResult,), S_OK)?;
+        let one_value = at(reader, GET_VALUE);
+        c.hr(call!(reader, MOVE_TO_NEXT_ATTRIBUTE, fn() -> HResult,), S_OK)?;
+        c.ok(at(reader, GET_VALUE) != one_value, one_value as u64)?;
+
+        // And another document on the same reader: the namespace
+        // declaration's two strings are the same pointers again, which
+        // is the identity a package reader keeps across its parts.
+        let mut second = Stream::new(TWO);
+        c.hr(call!(reader, SET_INPUT, fn(Obj) -> HResult, second.obj()), S_OK)?;
+        to_element(c, reader)?;
+        c.hr(call!(reader, MOVE_TO_NEXT_ATTRIBUTE, fn() -> HResult,), S_OK)?;
+        c.eq(at(reader, GET_NAMESPACE_URI) as u64, xmlns_ns as u64)?;
+        c.eq(at(reader, GET_LOCAL_NAME) as u64, xmlns_local as u64)?;
+
+        c.eq(u64::from(call!(reader, RELEASE, fn() -> u32,)), 0)
     }
 }
 

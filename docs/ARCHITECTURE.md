@@ -8878,6 +8878,32 @@ and every byte it writes is measured against Windows' writer.
   does: S_OK and an empty string, in every state, never a refusal -- a
   refusal that leaves the caller's pointer alone hands a program its own
   stack where a URI was meant to be (measured).
+- **Which strings are the same pointer**: a name the reader hands out
+  is one string, not one per answer. The same namespace on twelve
+  elements, a name asked for twice on one node, two elements of one
+  name: each is a single pointer, kept in the reader's pool of names
+  (one buffer a distinct name, never freed before the reader is). The
+  two names a namespace declaration is made of -- the namespace
+  `http://www.w3.org/2000/xmlns/` and the local name `xmlns` -- are
+  constants in this DLL's image, so they are the same pointer in every
+  document and every reader. **A declaration's value is the namespace it
+  declares**, so the value and the namespace the elements in it are
+  answered for with are that one pointer. What is *not* shared: an
+  attribute's name (two attributes of one name are a pointer each) and
+  an ordinary value (two attributes whose value is the same text are
+  two pointers, and a value that happens to be some element's name is
+  its own). All of it measured against Windows' reader and pinned in
+  `user/xmllite_test` (`interning`), both what is shared and where
+  sharing stops.
+
+  This is not a detail of allocation. A program may key on the identity
+  rather than on the text, and MSO does: Word's package reader interns
+  the value a declaration gives it and then looks the element's
+  namespace up **by pointer**. Two buffers of the same text leave it
+  with a lookup that cannot match, and the -1 it then indexes its own
+  table with was the access violation
+  (`Mso30win32client.dll+0xbec66`, `r12 = 0xffffffff`) that ended every
+  `office_word` run until this was measured (ROADMAP OF).
 - **What a run says a program read**: the bytes of every document a
   program hands over are recorded as they are taken, and the first
   element of each names it -- `IXmlReader::Read(the document) <Types> of

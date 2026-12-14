@@ -232,14 +232,48 @@ fn error_code(reason: Reason) -> HResult {
 /// the NUL, and never gets NULL.
 static EMPTY: [u16; 1] = [0];
 
-/// A string a getter hands out: NUL-terminated UTF-16, which lives as
-/// long as the node it belongs to.
-#[derive(Default)]
-struct Wide(Vec<u16>);
+/// An ASCII string as the NUL-terminated UTF-16 a getter hands out.
+const fn utf16<const N: usize>(s: &[u8]) -> [u16; N] {
+    let mut units = [0u16; N];
+    let mut i = 0;
+    while i < s.len() {
+        units[i] = s[i] as u16;
+        i += 1;
+    }
+    units
+}
+
+/// The namespace a namespace declaration is in, and the local name of a
+/// default one. XmlLite answers for both out of its own image -- the
+/// same pointer in every document and in every reader (measured) -- and
+/// not out of the document, which has the same text in it. A program
+/// that interns the strings it is given can then key on the pointer, and
+/// Word's package reader does exactly that: it holds what one part gave
+/// it and looks the pointer up again while it reads the next (ROADMAP
+/// OF, `user/xmllite_test` `interning`).
+static XMLNS_NS_UNITS: [u16; 30] = utf16(b"http://www.w3.org/2000/xmlns/");
+static XMLNS_UNITS: [u16; 6] = utf16(b"xmlns");
+
+/// A string a getter hands out: NUL-terminated UTF-16, from the node
+/// itself, from the reader's pool of names (one buffer per distinct
+/// name, so the same name is the same pointer every time) or from this
+/// image.
+enum Wide {
+    Own(Vec<u16>),
+    Static(&'static [u16]),
+    /// Where in [`Reader::pool`], which only [`Reader::parts`] can read.
+    Pool(usize),
+}
+
+impl Default for Wide {
+    fn default() -> Self {
+        Wide::Own(Vec::new())
+    }
+}
 
 impl Wide {
-    /// `s` as the string a getter hands out. False when out of memory,
-    /// which leaves the string it held.
+    /// `s` as the string a getter hands out, the node's own. False when
+    /// out of memory, which leaves the string it held.
     fn set(&mut self, s: &str) -> bool {
         let mut units = Vec::new();
         // At most one unit per byte of UTF-8, plus the NUL.
@@ -248,17 +282,29 @@ impl Wide {
         }
         units.extend(s.encode_utf16());
         units.push(0);
-        self.0 = units;
+        *self = Wide::Own(units);
         true
     }
 
-    fn ptr(&self) -> *const u16 {
-        if self.0.is_empty() { EMPTY.as_ptr() } else { self.0.as_ptr() }
+    /// The units of a string that is not in the pool, NUL included.
+    fn units(&self) -> Option<&[u16]> {
+        match self {
+            Wide::Own(units) => Some(if units.is_empty() { &EMPTY } else { units }),
+            Wide::Static(units) => Some(units),
+            Wide::Pool(_) => None,
+        }
     }
 
-    /// The length a getter reports: the units before the NUL.
-    fn len(&self) -> u32 {
-        self.0.len().saturating_sub(1) as u32
+    /// Whether this is `s`, so the pool answers with the buffer it
+    /// already has rather than another of the same text.
+    fn is(&self, s: &str) -> bool {
+        match self.units() {
+            Some(units) => {
+                units.len() == s.encode_utf16().count() + 1
+                    && units.iter().copied().take(units.len() - 1).eq(s.encode_utf16())
+            }
+            None => false,
+        }
     }
 }
 
@@ -274,13 +320,16 @@ struct Names {
 }
 
 impl Names {
-    /// The prefix is the qualified name's own, so a caller gets the five
-    /// from four. False when out of memory.
-    fn set(&mut self, qname: &str, local: &str, ns: &str, value: &str) -> bool {
+    /// The five strings of an attribute: its name is its own, and not
+    /// the pool's, because XmlLite answers for two attributes of one
+    /// name with a pointer each (measured, `interning`) -- it is
+    /// elements whose names are one pointer per name. The prefix is the
+    /// qualified name's own, so a caller gets the five from four. False
+    /// when out of memory.
+    fn set_own(&mut self, qname: &str, local: &str, value: &str) -> bool {
         self.qname.set(qname)
             && self.prefix.set(prefix_of(qname))
             && self.local.set(local)
-            && self.ns.set(ns)
             && self.value.set(value)
     }
 }
@@ -370,11 +419,11 @@ fn refusal(text: &str, bytes: usize, msg: &str, line: u32, column: u32) -> Strin
 /// and never with a dangling pointer, whatever a program asks of a node
 /// before it has read one.
 static EMPTY_NAMES: Names = Names {
-    qname: Wide(Vec::new()),
-    prefix: Wide(Vec::new()),
-    local: Wide(Vec::new()),
-    ns: Wide(Vec::new()),
-    value: Wide(Vec::new()),
+    qname: Wide::Static(&EMPTY),
+    prefix: Wide::Static(&EMPTY),
+    local: Wide::Static(&EMPTY),
+    ns: Wide::Static(&EMPTY),
+    value: Wide::Static(&EMPTY),
 };
 
 /// The prefix of a qualified name, or "" when it has none.
@@ -442,6 +491,12 @@ struct Reader {
     /// is on ReadValueChunk has got, in UTF-16 units. Every Read and
     /// every move to an attribute or back starts it over.
     value_at: usize,
+    /// One buffer per distinct name the reader has handed out, so the
+    /// same name is the same pointer every time it is asked for -- which
+    /// is what XmlLite does, and what a program that interns the strings
+    /// it is given keys on (measured, `interning`; the pointers stay
+    /// good because nothing in here is freed before the reader is).
+    pool: Vec<Wide>,
     /// GetValue has handed this value out whole, so ReadValueChunk has
     /// nothing left to give (measured: the two are alternative ways of
     /// reading one value). Cleared with `value_at`.
@@ -521,6 +576,7 @@ impl Reader {
             attr_names: 0,
             kept: Vec::new(),
             value_at: 0,
+            pool: Vec::new(),
             value_whole: false,
             open: Vec::new(),
             drop_end: false,
@@ -733,6 +789,47 @@ impl Reader {
         S_OK
     }
 
+    /// Where a string a getter answers with is and how long it is: the
+    /// pool's strings are read here and nowhere else.
+    fn parts(&self, s: &Wide) -> (*const u16, u32) {
+        let units = match s {
+            Wide::Pool(at) => match self.pool.get(*at).and_then(Wide::units) {
+                Some(units) => units,
+                None => &EMPTY,
+            },
+            other => other.units().unwrap_or(&EMPTY),
+        };
+        (units.as_ptr(), units.len().saturating_sub(1) as u32)
+    }
+
+    /// `s` as a string the reader hands out, the same pointer every time
+    /// it is asked for: this image's own for the two names a namespace
+    /// declaration is made of, and otherwise the pool's buffer for it,
+    /// made once. None when out of memory.
+    fn intern(&mut self, s: &str) -> Option<Wide> {
+        if s.is_empty() {
+            return Some(Wide::Static(&EMPTY));
+        }
+        if s == gala_xml::XMLNS_NS {
+            return Some(Wide::Static(&XMLNS_NS_UNITS));
+        }
+        if s == "xmlns" {
+            return Some(Wide::Static(&XMLNS_UNITS));
+        }
+        if let Some(at) = self.pool.iter().position(|kept| kept.is(s)) {
+            return Some(Wide::Pool(at));
+        }
+        if self.pool.try_reserve(1).is_err() {
+            return None;
+        }
+        let mut made = Wide::default();
+        if !made.set(s) {
+            return None;
+        }
+        self.pool.push(made);
+        Some(Wide::Pool(self.pool.len() - 1))
+    }
+
     /// The strings the getters answer with: the attribute the reader has
     /// moved to, or the node itself.
     fn names(&self) -> &Names {
@@ -761,7 +858,19 @@ impl Reader {
     /// with. False when out of memory.
     fn set_node_names(&mut self, qname: &str, local: &str, ns: &str, value: &str) -> bool {
         let mut names = Names::default();
-        if !names.set(qname, local, ns, value) {
+        let (Some(q), Some(p), Some(l), Some(n)) = (
+            self.intern(qname),
+            self.intern(prefix_of(qname)),
+            self.intern(local),
+            self.intern(ns),
+        ) else {
+            return false;
+        };
+        names.qname = q;
+        names.prefix = p;
+        names.local = l;
+        names.ns = n;
+        if !names.value.set(value) {
             return false;
         }
         match self.keep(names) {
@@ -779,9 +888,34 @@ impl Reader {
         let Some(a) = self.node.attrs.get(i) else {
             return S_FALSE;
         };
+        let (qname, name, ns, value) =
+            (a.qname.clone(), a.name.clone(), a.ns.clone(), a.value.clone());
         let mut names = Names::default();
-        if !names.set(&a.qname, &a.name, &a.ns, &a.value) {
+        if !names.set_own(&qname, &name, &value) {
             return E_OUTOFMEMORY;
+        }
+        let Some(interned) = self.intern(&ns) else {
+            return E_OUTOFMEMORY;
+        };
+        names.ns = interned;
+        if ns == gala_xml::XMLNS_NS {
+            // A default namespace declaration is named out of this image
+            // as well as placed by it: `xmlns` is the same pointer in
+            // every document (measured, `interning`).
+            if name == "xmlns" {
+                names.local = Wide::Static(&XMLNS_UNITS);
+            }
+            // And its value is the namespace it declares, which the
+            // elements in it are answered for with that very pointer:
+            // one string, not two of the same text. This is the identity
+            // Word's package reader keeps -- it interns the value a
+            // declaration gave it and looks the element's namespace up
+            // by pointer, so two pointers leave it with the -1 it then
+            // indexes its own table with (ROADMAP OF).
+            let Some(declared) = self.intern(&value) else {
+                return E_OUTOFMEMORY;
+            };
+            names.value = declared;
         }
         let Some(at) = self.keep(names) else {
             return E_OUTOFMEMORY;
@@ -1081,10 +1215,13 @@ fn take_input(r: &mut Reader) -> Result<(), HResult> {
     // is not asked again, since the read state answers for it from here
     // on. The reference stays with the input (see `Reader::stream_read`).
     r.stream_read = true;
-    // The strings of the document before this one go here, not at
-    // SetInput (see `Reader::reset`).
-    r.kept = Vec::new();
-    r.attr_names = 0;
+    // The strings of the document before this one are not freed here
+    // either, nor anywhere short of the reader's own release: Windows'
+    // reader hands out pointers into a buffer it writes over in place,
+    // so a pointer a program kept stays readable memory for as long as
+    // the reader lives, whatever it reads next. gala allocates a name
+    // at a time, so matching that means keeping them -- an experiment
+    // for the run, measured in ARCHITECTURE "xmllite".
     let bytes = read_all(r.stream)?;
     record_kind(b"IXmlReader::Read(the document's bytes)", LEDGER_REACHED, bytes.len() as u64);
     r.input_bytes = bytes.len();
@@ -1341,9 +1478,10 @@ fn name_of(this: Obj, out: *mut *const u16, len: *mut u32, of: fn(&Names) -> &Wi
     if out.is_null() {
         return E_INVALIDARG;
     }
-    let s = of(obj(this).names());
-    put(out, s.ptr());
-    put(len, s.len());
+    let r = obj(this);
+    let (p, n) = r.parts(of(r.names()));
+    put(out, p);
+    put(len, n);
     S_OK
 }
 
@@ -1375,13 +1513,13 @@ extern "system" fn get_value(this: Obj, out: *mut *const u16, len: *mut u32) -> 
     }
     let r = obj(this);
     r.value_whole = true;
-    let s = &r.names().value;
-    let at = r.value_at.min(s.len() as usize);
+    let (whole, n) = r.parts(&r.names().value);
+    let at = r.value_at.min(n as usize);
     // SAFETY: `at` units into a NUL-terminated string of at least that
     // many units, so the result is still NUL-terminated.
-    let p = unsafe { s.ptr().add(at) };
+    let p = unsafe { whole.add(at) };
     put(out, p);
-    put(len, s.len() - at as u32);
+    put(len, n - at as u32);
     S_OK
 }
 
@@ -1417,8 +1555,8 @@ extern "system" fn read_value_chunk(this: Obj, buf: *mut u16, len: u32, read: *m
     if r.value_whole {
         return S_FALSE;
     }
-    let value = &r.names().value;
-    let (base, total) = (value.ptr(), value.len() as usize);
+    let (base, units) = r.parts(&r.names().value);
+    let total = units as usize;
     let at = r.value_at.min(total);
     let mut n = (total - at).min(len as usize);
     // Stop before a pair this chunk has room for only half of.
