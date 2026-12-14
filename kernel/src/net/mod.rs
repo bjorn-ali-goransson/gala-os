@@ -288,4 +288,7 @@ pub fn log_stats() {
         polls,
         sockets,
     );
+    if CARD.load(Ordering::Relaxed) {
+        crate::usb::log_net_stats();
+    }
 }

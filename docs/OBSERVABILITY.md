@@ -187,6 +187,24 @@ port. Lines that tools and agents rely on:
 - `console N: Ctrl+C k` and `console N: pid P tid T (name) takes Ctrl+C
   k after m ms`, with a warning `took Ctrl+C k late` from 250 ms: when
   each process's control handler took the event.
+- A USB Ethernet adapter (ARCHITECTURE "USB"): `usb: CDC-ECM|CDC-NCM
+  on port N, mac ..., bulk in A/MPS out A/MPS, notifications A/MPS` (or
+  `no notification endpoint (the link taken as up)`) at set-up; `usb:
+  cdc: link up|down (port N, NETWORK_CONNECTION v of n)` for its first
+  NETWORK_CONNECTION notification and each that changes the link (n
+  counts them all: a device may repeat one on every poll, as QEMU's
+  usb-net does), which the stack follows with `net: link down|up` and
+  its `link down`/`link up` event; `usb: cdc: port N: speed ...` and
+  `notification 0x.. (value ..) not read` when one differs from the one
+  before; `usb: cdc: port N: a L-byte packet on the notification
+  endpoint begins no notification` (counted in `usb::stats` errors); a
+  failed transfer on any of its endpoints: `usb: port N: CDC-ECM
+  transfer on endpoint D failed (completion code C); the device is no
+  longer used`, its link then down. At the end of a run, after the
+  `net:` counters: `usb: cdc: port N: n NETWORK_CONNECTION notifications
+  read, the last said up|down` (or that none came, or that it has no
+  notification endpoint), so a link that never went down shows whether
+  the device ever said so.
 - `display:` at the end of a boot (virtio-gpu commands, flushes, mode
   changes, errors, resets, the last error).
 - Pool and handle quotas (`nt::quota`; ARCHITECTURE "Pool and handle

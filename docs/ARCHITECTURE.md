@@ -10849,8 +10849,9 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   configuration).
 - The card's link: virtio-net's status (VIRTIO_NET_F_STATUS, the
   configuration's `status` word; a device without the feature is always
-  up; a USB adapter is too, its NetworkConnection notifications not yet
-  read), looked at every poll (`tend_link`). A change is logged (`net:
+  up), or a USB adapter's last NETWORK_CONNECTION notification
+  (`usb::net_link_up`, "USB"; down once the adapter is no longer used),
+  looked at every poll (`tend_link`). A change is logged (`net:
   link down`, `net: link up`) with a `link down`/`link up` event, counts
   as an address change, and restarts the DHCP client: on the way down
   so that the lease goes at once (`net: dhcp: lease lost`), as Windows
@@ -11634,8 +11635,12 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   NCM (0d), its union's data interface, the Ethernet functional
   descriptor (the MAC's string, wMaxSegmentSize) and the data
   interface's alternate setting with a bulk IN and a bulk OUT endpoint
-  (an adapter's first configuration is often RNDIS: the next is read).
-  Setup: Configure Endpoint for both bulk endpoints (one ring each),
+  (an adapter's first configuration is often RNDIS: the next is read),
+  and the communications interface's interrupt IN endpoint, where the
+  function sends its notifications.
+  Setup: Configure Endpoint for both bulk endpoints (one ring each) and
+  the notification endpoint (read as a HID interface's: 16 transfers
+  of one packet each queued, each queued again once read),
   SET_CONFIGURATION, the MAC string (twelve hex digits), for NCM
   GET_NTB_PARAMETERS and SET_NTB_INPUT_SIZE (blocks in no larger than a
   slot; a datagram alignment gala's blocks do not meet is logged),
@@ -11643,7 +11648,20 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   broadcast, multicast; a device that stalls it keeps its default,
   logged, and endpoint 0 is reset: Reset Endpoint, Set TR Dequeue
   Pointer). Logged as `usb: CDC-ECM|CDC-NCM on port N, mac ..., bulk in
-  A/MPS out A/MPS`. Frames: 8 receive and 8 transmit slots of 2 KiB;
+  A/MPS out A/MPS, notifications A/MPS` (or `no notification endpoint
+  (the link taken as up)`).
+  Notifications (CDC 1.2 6.3; `cdc::Notifications` puts one back
+  together when its data spans packets): NETWORK_CONNECTION sets the
+  link (up until the first says otherwise: a function that never sends
+  one, or has no endpoint, is usable), read by the stack through
+  `usb::net_link_up` every poll; a link change and the first one are
+  logged (`usb: cdc: link up|down (port N, NETWORK_CONNECTION v of n)`),
+  repeats are not (QEMU's usb-net sends "connected" on every poll of
+  its endpoint, whatever `set_link` made its link, so no QEMU run takes
+  a USB link down: `usb_dhcp_link` is PENDING); CONNECTION_SPEED_CHANGE
+  and any other are logged when they differ from the one before; a
+  packet that begins no notification is logged and counted in
+  `usb::stats` errors. Frames: 8 receive and 8 transmit slots of 2 KiB;
   every receive slot is queued; a send takes the next free transmit slot
   (none free: not taken, counted by the stack as dropped). ECM: one
   frame per transfer, a frame that is a whole number of packets
@@ -11653,11 +11671,11 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   one counted in `usb::stats` errors and passed over (logged). A failed
   bulk transfer (any completion code but success or short packet)
   stops using the adapter (logged with the code); the stack's card is
-  then silent.
+  then silent and its link down.
 - **Limits**: one controller; root ports only; the first HID interface
   of a device; one Ethernet adapter, used only when there is no
-  virtio-net card, set up at boot (no unplug or replug), no interrupt
-  endpoint (the link is taken as up), one frame per NCM block out; the default port speed IDs; control transfers of at most
+  virtio-net card, set up at boot (no unplug or replug), one frame per
+  NCM block out, notifications of at most 64 bytes a packet; the default port speed IDs; control transfers of at most
   `DATA_LEN` (2 KiB), in or none; no interrupts. Before the reset the
   USB Legacy Support capability, where the firmware has one, is asked
   for the controller (a second's wait; a firmware that does not let go
@@ -11672,16 +11690,20 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   that hands the controller over and one that holds on; an ECM and an
   NCM adapter: set up in their CDC configuration, frames each way round
   the rings, the zero-length packet, full slots, bad blocks, a failed
-  transfer, a stalled filter, an adapter beside a keyboard), HID's
-  parsing (`usb/hid.rs`) and CDC's (`usb/cdc/tests.rs`: descriptors,
-  the MAC string, NTB16 blocks good and bad);
+  transfer, a stalled filter, an adapter beside a keyboard, the link
+  down and up in NETWORK_CONNECTION notifications round the ring, a
+  failed notification transfer), HID's parsing (`usb/hid.rs`) and CDC's
+  (`usb/cdc/tests.rs`: descriptors with and without a notification
+  endpoint, the MAC string, notifications whole, split and malformed,
+  NTB16 blocks good and bad);
   the boot scenario `usb_input` runs `usbinput_test` on q35 with
   `qemu-xhci`, `usb-kbd` and `usb-mouse` and no PS/2 controller
   (`i8042=off`), typing and clicking through QEMU's monitor, paced by
   the reports the guest read (WORKFLOW "Screen checks"); `usb_net` boots
   with `qemu-xhci` and QEMU's `usb-net` (a CDC-ECM function in its
-  second configuration) on user networking and no virtio-net card, and
-  runs `net_echo` against xtask's client.
+  second configuration) on user networking and no virtio-net card, reads
+  its first NETWORK_CONNECTION, and runs `net_echo` against xtask's
+  client; `usb_dhcp_link` (PENDING, above) is `dhcp_link_test` on it.
 
 ## Disk
 
