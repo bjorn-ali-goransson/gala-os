@@ -13686,6 +13686,29 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
   the caller rather than refused, so a wrong answer diverts the program
   and leaves nothing behind, which is why a value gets a row ("Gaps are
   never silent"). Word asks for eight settings, all inside the last three seconds of its life: client-area animation at 36255 ms and UI effects at 36633 ms -- the question its own AnimationDisabledReason scope asks -- then high contrast and the non-client metrics beside the 34 system metrics at 36637 ms, the screen reader at 37629 ms, and font smoothing and the caret's width at 39033 ms, 150 ms before the box (ROADMAP OF).
+- **The caret** (`caret.rs`): the mark a program puts where typing
+  goes. A thread has one, and only its own thread asks about it, so the
+  carets are a table of user32's keyed by thread -- nothing outside the
+  process can see one. A caret belongs to a window: `CreateCaret` takes
+  it from whatever window of the thread had it and keeps the position
+  where it was (a thread's first starts at the origin), only its owner
+  may `ShowCaret` it, and `DestroyCaret` leaves the position behind --
+  `GetCaretPos` still answers with it while `SetCaretPos` no longer
+  moves it. Every call but `GetCaretPos` fails with
+  ERROR_ACCESS_DENIED for a thread with no caret; `GetCaretPos` answers
+  for one anyway ((0, 0) for a thread that never had a caret, the last
+  error left alone) and refuses only a NULL point (ERROR_NOACCESS);
+  `CreateCaret` wants a window of the process (ERROR_INVALID_WINDOW_HANDLE,
+  NULL among them) and takes a width and height of zero; `ShowCaret` and
+  `HideCaret` take NULL for "the window that owns it", and a window that
+  does not own the caret cannot show it -- which Windows refuses without
+  touching the last error, so gala leaves it alone too. All of it
+  measured (`user32_test`, the caret section, which real Windows passes).
+  Known limit: the caret is not drawn or blinked. Its state is kept and
+  answered for, which is what a program reads back; the inverted
+  rectangle on the window and the blink (`GetCaretBlinkTime` reports
+  530 ms already) are not there, and the first `ShowCaret` of a process
+  records it (`user32.dll!ShowCaret(nothing is drawn yet)`).
 - **uxtheme**: themes off ("Other DLLs and programs"), so programs draw
   their controls themselves.
 
