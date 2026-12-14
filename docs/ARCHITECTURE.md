@@ -17252,6 +17252,31 @@ refusal clears the whole structure first as Windows' does, so nothing of
 a font a program was not given can be read back out of it. Test:
 `dwrite_test` step 14.
 
+The way back is CreateFontFaceFromHdc: the face of the font a device
+context has selected, which is how a program that lays its text out
+through GDI hands DirectWrite the font GDI chose. Word's start-up asks
+for one as soon as it lays its window's text out. The font is read from
+the context and not from a LOGFONT of the program's, because the two
+differ -- a LOGFONT names the family a program asked for, while the
+context carries the one GDI realized (`GetTextFace`), which is the font
+the text is measured and drawn with -- and the weight comes from the
+selected font itself (`GetCurrentObject`, `GetObject`), which is what
+picks the face of the family. dwrite.dll imports those three from
+gdi32.dll, as it does on Windows.
+
+A font the collection does not answer to has no face to hand over, and
+the answer is DWRITE_E_FILEFORMAT with a row naming the font. That is
+the one place here where gala and Windows answer differently for the
+same call, and the difference is GDI's and not DirectWrite's: the stock
+font of a fresh device context is the System bitmap font on Windows,
+which has no outline data and no family in the font collection, while
+gala's GDI has no bitmap fonts and realizes every font as an outline
+family. The rule both follow is the one the test asserts -- a face
+exactly when the collection answers to the family GDI realized, and
+DWRITE_E_FILEFORMAT when it does not, with the output left NULL. A NULL
+context and a NULL output are both E_INVALIDARG, not E_POINTER
+(measured). Test: `dwrite_test` step 52.
+
 ### Diagnosis
 
 Without disassembly (CLEAN_ROOM): Chromium's logs go to the serial log
@@ -17283,8 +17308,9 @@ snapshot's own PDBs (WORKFLOW "Chromium (BR)").
   revisions are refused (none of their methods is implemented);
   IDWriteTextFormat1 is answered, while the methods the revisions after
   it add (IDWriteTextFormat2 and 3, IDWriteTextLayout1 through 4) are
-  not implemented, and of the GDI interop object's own methods
-  only the two LOGFONT conversions are ("DirectWrite").
+  not implemented, and of the GDI interop object's own methods only
+  the two LOGFONT conversions and the face of a device context's font
+  are ("DirectWrite").
 - Mitigation policies are kept, not enforced; no sandbox (stage 3).
 - One Windows Runtime class (PackageManager, with no packages); no
   shell namespace objects, no COM proxies (see their sections).

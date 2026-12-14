@@ -912,6 +912,23 @@ const FAMILY_NAMES_FOUND: [&str; 12] = [
     "sans-serif",
 ];
 
+/// Whether the collection answers to this family name: its own, or one
+/// of the Windows families Selawik stands in for. The GDI interop object
+/// asks it about the name a device context's font goes by.
+pub(crate) fn family_stands_in_for(given: &[u16]) -> bool {
+    FAMILY_NAMES_FOUND.iter().any(|f| {
+        f.len() == given.len()
+            && f.bytes().zip(given).all(|(a, &b)| u16::from(a.to_ascii_lowercase()) == lower(b))
+    })
+}
+
+/// The face of the family's font nearest `weight`, which is how a font
+/// named by weight alone -- a LOGFONT's, a device context's -- becomes a
+/// face.
+pub(crate) fn face_for_weight(weight: u32, out: *mut *const c_void) -> HResult {
+    give(out, face_object(nearest(weight)))
+}
+
 extern "system" fn collection_find_family(
     _this: *const c_void,
     name: *const u16,
@@ -928,11 +945,7 @@ extern "system" fn collection_find_family(
         n += 1;
     }
     // SAFETY: as above.
-    let given = unsafe { core::slice::from_raw_parts(name, n) };
-    let found = FAMILY_NAMES_FOUND.iter().any(|f| {
-        f.len() == given.len()
-            && f.bytes().zip(given).all(|(a, &b)| u16::from(a.to_ascii_lowercase()) == lower(b))
-    });
+    let found = family_stands_in_for(unsafe { core::slice::from_raw_parts(name, n) });
     // SAFETY: the caller's outputs.
     unsafe {
         *index = if found { 0 } else { u32::MAX };
