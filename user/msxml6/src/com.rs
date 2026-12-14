@@ -380,7 +380,7 @@ extern "system" fn node_release(this: Obj) -> u32 {
 }
 
 /// IDispatch::GetTypeInfoCount: no type information (0).
-extern "system" fn get_type_info_count(_this: Obj, n: *mut u32) -> HResult {
+pub(crate) extern "system" fn get_type_info_count(_this: Obj, n: *mut u32) -> HResult {
     if n.is_null() {
         return E_INVALIDARG;
     }
@@ -388,11 +388,16 @@ extern "system" fn get_type_info_count(_this: Obj, n: *mut u32) -> HResult {
     S_OK
 }
 
-extern "system" fn get_type_info(_this: Obj, _i: u32, _lcid: u32, _out: *mut Obj) -> HResult {
+pub(crate) extern "system" fn get_type_info(
+    _this: Obj,
+    _i: u32,
+    _lcid: u32,
+    _out: *mut Obj,
+) -> HResult {
     not_implemented(b"IDispatch::GetTypeInfo")
 }
 
-extern "system" fn get_ids_of_names(
+pub(crate) extern "system" fn get_ids_of_names(
     _this: Obj,
     _iid: *const Guid,
     _names: *mut *mut u16,
@@ -403,7 +408,7 @@ extern "system" fn get_ids_of_names(
     not_implemented(b"IDispatch::GetIDsOfNames")
 }
 
-extern "system" fn invoke(
+pub(crate) extern "system" fn invoke(
     _this: Obj,
     _id: i32,
     _iid: *const Guid,

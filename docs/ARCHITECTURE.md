@@ -8462,8 +8462,9 @@ built for x64 and x86.
   ProgID Msxml2.DOMDocument.6.0) and FreeThreadedDOMDocument60
   ({88D96A06-...}, Msxml2.FreeThreadedDOMDocument.6.0; Click-to-Run's
   App-V pieces create it), XMLSchemaCache60 ({88D96A07-...},
-  Msxml2.XMLSchemaCache.6.0; App-V's ConfigurePackage) and XSLTemplate60
-  ({88D96A08-...}, Msxml2.XSLTemplate.6.0; ConfigurePackage too) under
+  Msxml2.XMLSchemaCache.6.0; App-V's ConfigurePackage) XSLTemplate60
+  ({88D96A08-...}, Msxml2.XSLTemplate.6.0; ConfigurePackage too) and
+  MXXMLWriter60 ({88D96A0F-...}, the SAX writer; Word's start-up) under
   `HKLM\SOFTWARE\Classes\CLSID` and
   `Classes\WOW6432Node\CLSID` (the registry seed), InprocServer32
   `%SystemRoot%\System32\msxml6.dll` (SysWOW64's for 32-bit programs,
@@ -8755,6 +8756,51 @@ built for x64 and x86.
   name and on content not of the type. What those three leave is not
   measured (`msxml_test`'s `info typed` lines): gala ignores the first
   two and sets the type in the third, recording each.
+- **The SAX writer** (`mxwriter.rs`; `msxml_test`'s `writer`):
+  MXXMLWriter60, which turns the calls a SAX source makes into XML text.
+  Word's start-up creates one. One object carries IMXWriter (and
+  IDispatch, whose four slots are the DOM objects' stubs) with
+  ISAXContentHandler, ISAXLexicalHandler, ISAXErrorHandler,
+  ISAXDTDHandler, ISAXDeclHandler and IVBSAXContentHandler as tear-offs
+  -- vtable pointers as fields, so the interface pointer is the field's
+  address and the object is that address less the field's offset, one
+  IUnknown for all seven. IMXAttributes and IMarshal are refused, as
+  Windows refuses them; each creation is its own writer (Windows makes
+  one per call, unlike msctf's thread manager).
+
+  The document is built in a `String` and handed over as a BSTR, so
+  `output` stays the empty VT_BSTR a fresh writer has and an empty
+  VARIANT put back in it empties the buffer (which is how a program
+  reuses one). An output of the program's own -- a stream -- is recorded
+  (`IMXWriter::put_output(an output of its own)`) and refused: there is
+  no encoder behind it, and a row saying so beats bytes in the wrong
+  encoding.
+
+  The serialization, all of it measured on Windows first: startDocument
+  writes `<?xml version="1.0" encoding="UTF-16" standalone="no"?>` and
+  CRLF unless omitXMLDeclaration is on, with the version as the program
+  set it and the encoding named only while it is UTF-16 -- the buffer is
+  UTF-16, and naming another encoding in it would be a lie (Windows
+  leaves the attribute out for UTF-8 and windows-1252 too); an empty
+  encoding or version is no change. A start tag is finished as soon as
+  its attributes are, which is what a program reading the output with an
+  element still open sees (`<a>`), and an element that closes with
+  nothing in it has that `>` turned into `/>`. Text escapes `&`, `<` and
+  `>`, an attribute value those and `"`, and a tab stays as it is;
+  inside a CDATA section, and while disableOutputEscaping is on, nothing
+  is replaced. A prefix mapping writes nothing: the qname carries the
+  prefix, and a source that wants an xmlns attribute passes one. With
+  indent on, each element inside another goes on its own line with one
+  tab per level while an element holding text stays on its line. A
+  comment and a processing instruction each end with CRLF. endDocument
+  does not close an element the source left open, and byteOrderMark
+  (TRUE from birth) matters only for an output of the program's own.
+  Attributes come from the source's own ISAXAttributes, through
+  getLength, getQName and getValue; a refusal from it is recorded
+  (`ISAXAttributes(the source would not say)`) and the attribute left
+  out rather than the document lost. The writer is apartment-threaded,
+  as its registration says.
+
 - **Not implemented** (E_NOTIMPL, each recorded as
   `msxml6.dll!<interface>::<method>`, "not implemented"): the character
   data editors (put_data, substringData, appendData, insertData,
@@ -8785,7 +8831,10 @@ built for x64 and x86.
   (gala: the one declared on the root); for typed values, what a
   put_dataType that MSXML 6 takes (on an attribute, an unknown name,
   content not of the type) leaves, char's value and a failed typed
-  load's parse error.
+  load's parse error; for the SAX writer, what an output of the
+  program's own (a stream) is written as, what IMXAttributes does to a
+  writer's own attribute list, whether a second startDocument restarts
+  the document, and what IVBSAXContentHandler's BSTR calls write.
 
 ### xmllite (XmlLite's reader, writer and writer outputs)
 

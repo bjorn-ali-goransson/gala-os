@@ -33,6 +33,7 @@ use ntrt as _;
 
 mod com;
 mod dom;
+mod mxwriter;
 mod xpath;
 mod xsd;
 mod xslt;
@@ -141,6 +142,7 @@ unsafe extern "system" {
 pub const LEDGER_UNSUPPORTED: u32 = 2;
 pub const LEDGER_NOT_IMPLEMENTED: u32 = 3;
 pub const LEDGER_OTHER: u32 = 5;
+pub const LEDGER_REACHED: u32 = 9;
 
 /// Records `msxml6.dll!<what>` in the ledger (printable ASCII; cut at
 /// 96 bytes).
@@ -443,6 +445,31 @@ extern "system" fn template_create(
     com::new_template(riid, out)
 }
 
+/// MXXMLWriter60's CreateInstance (`mxwriter.rs`).
+extern "system" fn writer_create(
+    _this: *mut c_void,
+    outer: *mut c_void,
+    riid: *const Guid,
+    out: *mut *mut c_void,
+) -> HResult {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    put(out, core::ptr::null_mut());
+    if !outer.is_null() {
+        return CLASS_E_NOAGGREGATION;
+    }
+    mxwriter::new_writer(riid, out)
+}
+
+static WRITER_FACTORY_VTABLE: VTable<5> = VTable([
+    factory_query as *const (),
+    factory_add_ref as *const (),
+    factory_release as *const (),
+    writer_create as *const (),
+    factory_lock as *const (),
+]);
+
 static TEMPLATE_FACTORY_VTABLE: VTable<5> = VTable([
     factory_query as *const (),
     factory_add_ref as *const (),
@@ -477,10 +504,12 @@ static FACTORY: Factory = Factory { vtable: &FACTORY_VTABLE };
 static FREE_THREADED_FACTORY: Factory = Factory { vtable: &FREE_THREADED_VTABLE };
 static CACHE_FACTORY: Factory = Factory { vtable: &CACHE_FACTORY_VTABLE };
 static TEMPLATE_FACTORY: Factory = Factory { vtable: &TEMPLATE_FACTORY_VTABLE };
+static WRITER_FACTORY: Factory = Factory { vtable: &WRITER_FACTORY_VTABLE };
 
 /// DllGetClassObject: the class objects of DOMDocument60,
-/// FreeThreadedDOMDocument60, XMLSchemaCache60 and XSLTemplate60;
-/// another class is recorded, CLASS_E_CLASSNOTAVAILABLE.
+/// FreeThreadedDOMDocument60, XMLSchemaCache60, XSLTemplate60 and
+/// MXXMLWriter60; another class is recorded,
+/// CLASS_E_CLASSNOTAVAILABLE.
 #[unsafe(no_mangle)]
 pub extern "system" fn DllGetClassObject(
     clsid: *const Guid,
@@ -501,6 +530,8 @@ pub extern "system" fn DllGetClassObject(
         &CACHE_FACTORY
     } else if c == CLSID_XSLTEMPLATE60 {
         &TEMPLATE_FACTORY
+    } else if c == mxwriter::CLSID_MXXMLWRITER60 {
+        &WRITER_FACTORY
     } else {
         record(b"DllGetClassObject(class)", LEDGER_UNSUPPORTED, data1(&c));
         return CLASS_E_CLASSNOTAVAILABLE;
