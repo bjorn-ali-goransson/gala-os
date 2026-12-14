@@ -1472,14 +1472,14 @@ mod encodings {
         d("utf-16be, mark", b"\xfe\xff\0<\0r\0o\0o\0t\0/\0>", S_OK, NODE_ELEMENT),
         d(
             "utf-16le declaration, no mark",
-            b"<\0?\0x\0m\0l\0 \0v\0e\0r\0s\0i\0o\0n\0=\0\"\01\0.\00\0\"\0?\0>\0\
+            b"<\0?\0x\0m\0l\0 \0v\0e\0r\0s\0i\0o\0n\0=\0\"\x001\0.\x000\0\"\0?\0>\0\
               <\0r\0o\0o\0t\0/\0>\0",
             S_OK,
             NODE_XML_DECLARATION,
         ),
         d(
             "utf-16be declaration, no mark",
-            b"\0<\0?\0x\0m\0l\0 \0v\0e\0r\0s\0i\0o\0n\0=\0\"\01\0.\00\0\"\0?\0>\
+            b"\0<\0?\0x\0m\0l\0 \0v\0e\0r\0s\0i\0o\0n\0=\0\"\x001\0.\x000\0\"\0?\0>\
               \0<\0r\0o\0o\0t\0/\0>",
             S_OK,
             NODE_XML_DECLARATION,
