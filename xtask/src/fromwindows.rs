@@ -73,16 +73,21 @@ pub fn system32() -> PathBuf {
 /// DLL file's: what is swapped has to be a module the image ships under
 /// that name.
 pub fn parse_flag(args: &[String]) -> Result<Option<Vec<String>>> {
-    parse_flag_in(args, &system32())
+    let in_ci = std::env::var_os("CI").is_some() || std::env::var_os("GITHUB_ACTIONS").is_some();
+    parse_flag_in(args, &system32(), in_ci)
 }
 
-/// [`parse_flag`] reading `dir` for the files, which the tests give one
-/// of their own making.
-fn parse_flag_in(args: &[String], dir: &Path) -> Result<Option<Vec<String>>> {
+/// [`parse_flag`] reading `dir` for the files and told whether this is
+/// CI rather than reading the environment itself: the tests give a
+/// directory of their own making, and they run in CI, where a parser
+/// that read the environment refused the flag before it parsed anything
+/// and failed every one of them. The refusal is a case of its own
+/// below.
+fn parse_flag_in(args: &[String], dir: &Path, in_ci: bool) -> Result<Option<Vec<String>>> {
     let Some(i) = args.iter().position(|a| a == "--from-windows") else {
         return Ok(None);
     };
-    if std::env::var_os("CI").is_some() || std::env::var_os("GITHUB_ACTIONS").is_some() {
+    if in_ci {
         return Err("--from-windows is refused in CI: such a run is not a real run".into());
     }
     let Some(value) = args.get(i + 1).filter(|v| !v.starts_with("--")) else {
@@ -174,17 +179,35 @@ mod tests {
     fn a_run_with_no_flag_takes_nothing_from_windows() {
         let dir = dir_with("none", &[]);
         assert!(
-            parse_flag_in(&args(&["boot-test", "office_word$"]), &dir).expect("no flag").is_none()
+            parse_flag_in(&args(&["boot-test", "office_word$"]), &dir, false)
+                .expect("no flag")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_flag_is_refused_in_ci() {
+        let dir = dir_with(&["xmllite.dll"]);
+        let args = ["--from-windows".to_string(), "xmllite.dll".to_string()];
+        let e = parse_flag_in(&args, &dir, true).expect_err("refused");
+        assert!(e.to_string().contains("refused in CI"), "{e}");
+        // And the same arguments are taken where it is not CI.
+        assert_eq!(
+            parse_flag_in(&args, &dir, false).expect("parses"),
+            Some(vec!["xmllite.dll".to_string()])
         );
     }
 
     #[test]
     fn the_flag_takes_a_list_of_dll_names() {
         let dir = dir_with("list", &["xmllite.dll", "msxml6.dll"]);
-        let dlls =
-            parse_flag_in(&args(&["boot-test", "--from-windows", "xmllite.dll,MSXML6.DLL"]), &dir)
-                .expect("parses")
-                .expect("a list");
+        let dlls = parse_flag_in(
+            &args(&["boot-test", "--from-windows", "xmllite.dll,MSXML6.DLL"]),
+            &dir,
+            false,
+        )
+        .expect("parses")
+        .expect("a list");
         assert_eq!(dlls, ["xmllite.dll", "msxml6.dll"]);
         assert_eq!(label(&dlls), "xmllite.dll,msxml6.dll");
     }
@@ -192,23 +215,25 @@ mod tests {
     #[test]
     fn a_name_that_is_no_dll_file_is_refused() {
         let dir = dir_with("kernel", &[]);
-        let e = parse_flag_in(&args(&["boot-test", "--from-windows", "kernel"]), &dir).unwrap_err();
+        let e = parse_flag_in(&args(&["boot-test", "--from-windows", "kernel"]), &dir, false)
+            .unwrap_err();
         assert!(e.contains("give DLL file names"), "{e}");
     }
 
     #[test]
     fn the_flag_needs_a_value() {
         let dir = dir_with("bare", &[]);
-        let e =
-            parse_flag_in(&args(&["boot-test", "--from-windows", "--release"]), &dir).unwrap_err();
+        let e = parse_flag_in(&args(&["boot-test", "--from-windows", "--release"]), &dir, false)
+            .unwrap_err();
         assert!(e.contains("needs DLL file names"), "{e}");
     }
 
     #[test]
     fn a_file_the_directory_has_not_got_is_refused_with_its_path() {
         let dir = dir_with("empty", &[]);
-        let e = parse_flag_in(&args(&["boot-test", "--from-windows", "nothing_here.dll"]), &dir)
-            .unwrap_err();
+        let e =
+            parse_flag_in(&args(&["boot-test", "--from-windows", "nothing_here.dll"]), &dir, false)
+                .unwrap_err();
         assert!(e.contains("nothing_here.dll"), "{e}");
         assert!(e.contains("XTASK_WINDOWS_SYSTEM32"), "{e}");
     }
