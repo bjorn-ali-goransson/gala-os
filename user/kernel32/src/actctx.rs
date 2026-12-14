@@ -199,6 +199,46 @@ fn read_pe_manifest(path: *const u16, id: u32, out: &mut Buf<u8>) -> bool {
     found
 }
 
+/// The run level the image `path` (NUL-terminated) asks for in its
+/// manifest's trustInfo (ACTCTX_REQUESTED_RUN_LEVEL: 0 none, 1
+/// asInvoker, 2 highestAvailable, 3 requireAdministrator), read as
+/// CreateProcess reads it: the image's RT_MANIFEST resource 1, else the
+/// manifest file `<path>.manifest` beside it. 0 when it has neither, and
+/// when the manifest does not parse: the program then starts as its
+/// caller's, and its own default context, which reads the same
+/// manifest, records the refusal.
+pub(crate) fn requested_run_level(path: &[u16]) -> u32 {
+    let stem = &path[..path.len().saturating_sub(1)];
+    let mut bytes = Buf::<u8>::new();
+    let embedded = super::mapping::map_image_file(path.as_ptr()).is_ok_and(|base| {
+        let found = module_manifest(base, super::resource::Key::Id(1), 0, &mut bytes).is_ok();
+        super::mapping::unmap_image_file(base);
+        found
+    });
+    let mut file = Buf::<u16>::new();
+    if !embedded {
+        let named = file.push_all(stem)
+            && b".manifest".iter().all(|&b| file.push(u16::from(b)))
+            && file.push(0);
+        if !named
+            || super::GetFileAttributesW(file.as_slice().as_ptr()) == u32::MAX
+            || !read_file(file.as_slice().as_ptr(), &mut bytes)
+        {
+            return 0;
+        }
+    }
+    let source = if embedded { stem } else { &file.as_slice()[..file.len() - 1] };
+    let mut text = Buf::<u16>::new();
+    if !manifest::decode(bytes.as_slice(), &mut text) {
+        return 0;
+    }
+    let mut model = Model::new();
+    match model.parse(text.as_slice(), source, directory_of(source), None) {
+        Ok(()) => model.assemblies.as_slice().first().map_or(0, |a| a.run_level),
+        Err(_) => 0,
+    }
+}
+
 /// The directory part of `path`, with its final backslash.
 fn directory_of(path: &[u16]) -> &[u16] {
     let end = path

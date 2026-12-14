@@ -1642,6 +1642,7 @@ pub fn finish(process: &KArc<Process>, last_status: NtStatus) {
     super::clipboard::process_ended(process);
     process.desk.hooks.process_ended(process.id as u32);
     super::conhost::process_ended(process.id);
+    super::action::console_host_ended(process.id);
     super::keyed_mutex::process_ended(process.id);
     // A service it ran that had not stopped: stopped, its process aborted.
     super::scm_run::process_ended(process);
@@ -2116,6 +2117,17 @@ pub fn launch(
     token: Option<ObjectRef>,
     console: Option<KArc<super::conhost::Session>>,
 ) -> Result<u64, NtStatus> {
+    launch_process(path, args, token, console).map(|p| p.id)
+}
+
+/// `launch`, with the process itself: one that may end at once is still
+/// there to give a handle to (`nt::elevate`'s answer to GalaElevate).
+pub fn launch_process(
+    path: &'static str,
+    args: &str,
+    token: Option<ObjectRef>,
+    console: Option<KArc<super::conhost::Session>>,
+) -> Result<KArc<Process>, NtStatus> {
     let object = open_program(path)?;
     let ObjectBody::File(f) = &object.body else { return Err(NtStatus::OBJECT_TYPE_MISMATCH) };
     let layout = super::section::image_layout(f.node)?;
@@ -2153,7 +2165,7 @@ pub fn launch(
             _ => NtStatus::NO_MEMORY,
         }
     })?;
-    Ok(process.id)
+    Ok(process)
 }
 
 /// Creates a service's process (nt::scm_run): the executable at Win32

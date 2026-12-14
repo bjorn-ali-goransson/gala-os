@@ -228,7 +228,7 @@ has a section under "Open items".
 | WOW | 32-bit x86 programs (WOW64) | done (follow-ups listed) | stages 1-2 done: `wow64_test`, `wow64_thread_test`, `wow64_crash`, `win32_misc_test`'s WOW64 answers; stage 3's 32-bit ntdll, exceptions, APCs, redirection and environment: `wow64_import_test`, `wow64_seh_test`, `wow64_seh_crash`, `wow64_fs_test`; the 32-bit kernel32: `wow64_k32_test`, `wow64_c_test`; the 32-bit msvcrt: `wow64_crt_test`; the 32-bit advapi32 and the registry's 32-bit view: `wow64_adv_test`; the 32-bit crypt32 and ncrypt: `wow64_cert_test`; msi: `wow64_msi_test`; stage 4's 32-bit user32 and gdi32: `wow64_gui_test`; an x86 Inno Setup installer: `wow64_inno`, under `gala install`: `pk_install_inno32`; ARCHITECTURE "Plan: WOW64". Follow-up: import tracing (`imports=`) is unavailable to a 32-bit process, because `GalaImports` (0x7f2c) has no WOW64 descriptor -- its operations pass 64-bit-shaped buffers, so it needs a conversion of its own and not a row of argument kinds; the process is told STATUS_NOT_IMPLEMENTED, lives with it, and leaves `wow64.dll!service 0x7f2c` in the ledger to say so (OBSERVABILITY "Import tracing") |
 | P1 | Unmodified prebuilt programs | in progress | Caddy, JDK, .NET, PowerShell, Elasticsearch, LocalDB, OpenSSH, PostgreSQL, MinGit, FileZilla Server, Python (pip, venv, asyncio, multiprocessing, numpy) done; Git Bash parked |
 | SEC | Security model: tokens, descriptors, access checks, logons, integrity, UIPI | done | SECURITY "Status": phases S1-S6 (leftovers listed there) |
-| UAC | User Account Control: the consent prompt | planned | an administrator account (the boot user or a second one) logs on with a filtered token linked to its full one (TokenLinkedToken, elevation types 2/3); `runas`, `requireAdministrator` manifests and COM elevation (`Elevation:Administrator!new:`) go to an AppInfo-like service that shows a consent prompt (or a credential prompt for a standard user) on a secure desktop the user's programs cannot reach (with SH step 3's trusted process) and creates the process with the full token; CreateProcess's ERROR_ELEVATION_REQUIRED; UAC virtualization of Program Files and HKLM for legacy programs; a scenario that drives the prompt through input and screen checks. Today an elevated caller's `runas` runs without a prompt and everyone else's is declined as a cancelled prompt (SECURITY "Elevation") |
+| UAC | User Account Control: the consent prompt | in progress (done: the boot user's split token and TokenLinkedToken, `uac_test`; `runas` through the consent prompt, drawn by the desktop shell and answered only by the keyboard and mouse, the program started by the kernel with the full token, `uac_consent_yes`, `uac_consent_no`; the start menu's "Install gala" through it, `install_from_menu`; manifests' `requireAdministrator` and `highestAvailable`, CreateProcess's ERROR_ELEVATION_REQUIRED and ShellExecute elevating them, `uac_manifest_test`, `uac_manifest_user`, `uac_manifest_yes`) | next: COM elevation (`Elevation:Administrator!new:`); the credentials prompt for a standard user; the prompt on the web build (the page's input is injected input today, so it declines); the prompt moved to SH step 3's trusted user-mode process; UAC virtualization of Program Files and HKLM for legacy programs (SECURITY "Elevation") |
 | D1-D4 | Disk: virtio-blk, a C: kept on disk, written back lazily | done | virtio-blk, C: kept (`persist`), the registry kept, files' contents in the disk's data area (a disk-backed C:: free space is the disk's, files larger than memory), written back lazily as Windows' cache manager does (FlushFileBuffers, write-through and unbuffered handles at once; a dirty limit throttling writers); `disk_test`, `persist_test`, `volume_test`, `sqllocaldb_persist`, `writeback_test`, `writeback_crash`, `writeback_lazy`; ARCHITECTURE "Disk", "A disk-backed C:" |
 | TLS | Schannel and the HTTP stacks on it | in progress | Schannel, winhttp and wininet (synchronous, one engine, redirects), curl and Git's https remotes (curl's `--cacert` too), `gala install`'s downloads with a public CA bundle, crypt32's chain engine (Schannel's trust decision), ECDSA server keys, session resumption, client certificates, revocation from CRLs -- with the CRL fetched from the distribution points the certificate names (`revocation_test`: the trust decision measured against this host's crypt32, the URLs asked in Windows' order, http only, one cache per process) -- done; winhttp keeping its credential handle so it resumes, a server asking for client certificates and the MY store's automatic client certificate next. Limits, not guesses: the fetch cache goes with the process where Windows keeps a per-user on-disk one (CryptnetUrlCache) that other processes see; an https or ldap distribution point is not fetched; a cached CRL that has gone out of date is not revalidated, so the certificate is offline until the process ends; pRevocationInfo stays NULL; OCSP is not asked at all, so a certificate with an OCSP responder and no CRL distribution point is offline (ARCHITECTURE "CRLs and revocation") |
 | AG | API gaps in the shell and runtime DLLs | in progress | 13 groups done; filler |
@@ -239,6 +239,7 @@ has a section under "Open items".
 | AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 186 x64 scenarios run on it as ARM64 twins, 18 more as x64 code in the interpreter (`arm_x64_*`, XT); state dumps at a timeout; Linux programs run on aarch64 too (50 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: a real ARM64 machine |
 | VM | Virtual machines on gala | later | wanted, not scheduled (the owner); step 1: QEMU's emulation (TCG) as an ordinary program, a small Linux guest booted inside gala; step 2: gala as the hypervisor (VT-x/AMD-V, ARM's EL2) behind Linux's `/dev/kvm`, then the Windows Hypervisor Platform (`WinHvPlatform.dll`) |
 | WA | gala in a web browser: a WebAssembly backend | in progress | milestones 1 and 3 done (the NT layer and desktop built for WebAssembly, in Node and a browser page; gala's test programs in Node in CI); 2 and 4 under way (the x86-64 interpreter; GUI programs on the canvas, started from the desktop); 5 done: the page at gala-os.com/try/, the whole window, gala's desktop at the window's size (`presenter_size=`) |
+| HV | gala on Windows: gala.exe, its own virtual machine on Windows Hypervisor Platform | in progress | step 1 done: `galavm` boots the kernel of an image tree on KVM as Limine would (the protocol, limine.conf's BLAKE2B, ACPI, the ports the kernel touches) and CI runs `hello`, `kernel32_test`, `thread_test` and `exception_test` on it (`galavm-test`); next the Windows backend, then a screen, a disk, input and the network ("HV") |
 | XT | 64-bit Windows programs on ARM64 | in progress | x64 programs run on the aarch64 kernel, translated by the x64 JIT or in the interpreter (`arm_x64_*` twins); 32-bit x86 programs run there through WOW64, their code translated by the JIT's 32-bit front end, x87 in the interpreter's 32-bit mode (`arm_wow64_*` twins, `arm_x87_test`); next: x87 on NEON, the installers (Office's x86 installer) |
 | AN | Android applications | planned | binder, ART, SwiftShader graphics; x86_64 images first |
 
@@ -906,8 +907,7 @@ a screenshot):
    the test serves (needs a way to give the boot user's environment
    `%GALA_WINGET_SOURCE%`; the kernel's initial environment is fixed),
    so that a bar filling over a download is tested and not only its
-   states. Installs that fail on gala (Office until OF is done, an
-   installer needing elevation without UAC's prompt) leave the tile's
+   states. Installs that fail on gala (Office until OF is done) leave the tile's
    bar red, with `gala install`'s own message in the log.
 
 ### SH. The shell in user mode
@@ -3989,9 +3989,9 @@ gaps"): survey, one run, rank, implement a batch, verify.
      ARCHITECTURE "WinHTTP and WinINet"). Its relaunched copy asks
      ShellExecuteEx for "runas" (done: elevation as SECURITY.md
      "Elevation" designs it; `runas_test`, `wow64_runas_test`,
-     `runas_declined`): as the boot user, a standard user, gala declines
-     as a cancelled UAC prompt (recorded) and setup.exe goes to report the
-     error, so the scenario runs it as SYSTEM (`as=system`, an
+     `runas_declined`): as the boot user setup.exe would wait for UAC's
+     consent prompt (`uac_consent_yes`), which an unattended scenario
+     cannot answer, so the scenario runs it as SYSTEM (`as=system`, an
      administrator, as Configuration Manager and Intune run ODT), elevated
      (the `, elevated token` start lines), which asks for no elevation.
      Its configuration it reads with MSXML 6 (done: gala's msxml6.dll,
@@ -6856,13 +6856,11 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
      Chromium and sees its window (11 s). Task Manager and File Explorer
      run on the web although their QEMU scenarios do not run in gala-um
      (those need a screen and Linux programs).
-   - Known: a console program started from the start menu starts beside
-     its console host (`action::start_in_window`), and while the host is
-     slow (interpreted: 8.5 s to its first paint) its console window
-     shows after the program's own and covers it; Windows makes the
-     console before the program runs. The fix: start the program once
-     its console window is up (its host's `GalaConsoleHost` and first
-     window), checked by `wasm_launch` with the Hello window's pixels.
+   - Done: a console program started from the start menu waits for its
+     console window (`action::start_in_window`: started when its host is
+     first input idle, ARCHITECTURE "Console windows"), as Windows makes
+     the console before the program runs; `wasm_launch` expects the
+     order and sees the Hello window's red over its console.
    - Speed (milestone 6's): File Explorer is idle after about 1.9 s
      with the translator (12 s interpreted; 99.5 % of its start
      translated, the rest SYSCALL), the console host's first
@@ -6949,7 +6947,13 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
          the same (1.86 s, 1.81 s), fpu_test unchanged (0.7 s).
       5. Compiling off the thread (a compile pause is 0.2-2 ms, beyond
          a 1 ms clock tick; File Explorer's start compiles 462 modules
-         in 138 ms, 0.3 ms each). Not started: a thread's Worker never
+         in 138 ms, 0.3 ms each). Measured: V8 compiles at a function's
+         first call, so the pause is the region's first run, and
+         `new WebAssembly.Module` only validates (0.054 ms against
+         0.229 ms eager, ARCHITECTURE "The translator to WebAssembly",
+         Limits and open question 3); next, how many of a region's
+         blocks run, which decides whether a function per block pays
+         for its spills. Not started: a thread's Worker never
          returns to its event loop, and a browser Worker takes a
          message, so a Module compiled elsewhere, only there (Node's
          `receiveMessageOnPort` has no browser counterpart), so
@@ -7758,7 +7762,7 @@ from the command line first (CLI parity; the server profile too).
    machine install as an administrator (`/ALLUSERS`); Scope switches and
    elevation for machine-wide installers (a non-portable machine
    installer run by a standard user: winget leaves elevation to the
-   installer, gala's UAC has no prompt yet); the manifest's success codes; a tracking catalog of
+   installer, which asks through UAC's consent prompt); the manifest's success codes; a tracking catalog of
    gala's own instead of tagging vendors' ARP keys; the needs of other
    vendors' installers (IShellLinkA shortcuts, file associations, UAC
    manifests as the admin token) as the ledger names them.
@@ -9354,13 +9358,16 @@ volume instead).
    item SD), installing into free space, every step as events, an answer
    file for unattended runs (Windows' autounattend is the model).
    Waiting (the owner): what installing from a USB stick needs, in order:
-   a. The downloadable images carry the release tar (only
-      `install_to_disk`'s does), so `gala setup` has a release to copy.
-   b. A way to start it from the desktop: an "Install gala" entry in the
-      start menu, then the graphical installer (gala has no interactive
-      prompt, item CP, and the boot menu's command line is sealed, R8).
-      With a and b, a downloaded image installs onto a virtual disk in
-      QEMU.
+   a. Done for x86_64: every image `cargo xtask iso` writes carries
+      the release tar (`C:\gala\release.tar`, `installer_modules`), so
+      `gala setup` has a release to copy. Open: aarch64's (the release
+      tree, `release-tree`, is x64's only).
+   b. Done: a way to start it from the desktop. The start menu's
+      "Install gala" tile (on an image with the release) asks UAC, then
+      runs `gala setup`'s questions elevated in a console window (pick a
+      disk, type ERASE; `install_from_menu`; ARCHITECTURE "Installing
+      gala onto a disk"). With a and b, a downloaded image installs onto
+      a virtual disk in QEMU. Open: the graphical installer over it.
    c. On a laptop: its disk (NVMe, or AHCI: item HW step 1, whose
       drivers work in QEMU) and its keyboard and touchpad (USB HID:
       item USB, keyboards and mice working in QEMU).
@@ -9414,6 +9421,53 @@ services), device passthrough (GPU's G3 note).
 
 **Done when**: each step's scenario passes; a Linux guest boots under
 QEMU with `/dev/kvm` and with `whpx`.
+
+### HV. gala on Windows: gala.exe, its own virtual machine
+
+**Goal**: on a Windows PC, gala is one program to double-click:
+`gala.exe` runs gala's real kernel in a virtual machine of its own on
+Windows Hypervisor Platform (the `WHv*` API Hyper-V offers programs),
+its desktop in a window, at the speed of hardware virtualization. No
+QEMU to install. QEMU stays the test machine (screen checks,
+snapshots, the devices gala's drivers are proven on, ARM64 by
+emulation); gala.exe is a second machine, so a scenario that passes on
+one and fails on the other is a bug in gala or in the machine. Later it
+lends the host's `System32` to gala, read-only, for the DLL swaps of OF's
+investigations (CLEAN_ROOM: run, never inspected or shipped).
+
+**Design** (ARCHITECTURE "galavm"): galavm is the bootloader and the
+machine together. It reads the image tree's limine.conf, checks every
+file's BLAKE2B as Limine does, loads the kernel and its modules and
+enters the kernel in the Limine protocol's state; the machine is RAM,
+local APICs (the hypervisor's), ACPI tables and the few I/O ports the
+kernel touches. gala's drivers poll, so no interrupt controller is
+modelled. One core, two backends: KVM on Linux (CI runs it: the Linux
+runners have KVM) and WHP on Windows.
+
+**Steps** (each test first):
+1. galavm on KVM boots program scenarios that need no screen, disk or
+   network (`cargo xtask galavm-test`, in CI). Done: CI's `linux` job
+   boots `hello`, `kernel32_test`, `thread_test` and `exception_test`
+   on it, each judged as its QEMU boot is; the loader is host-tested
+   against the kernel's own parsers and its real request block. Open:
+   the kernel calls its TSC calibration on galavm UNRELIABLE (too few
+   good samples of the PM timer, which galavm answers from the host's
+   clock on each port exit); more scenarios as galavm gains what they
+   need.
+2. The WHP backend: `galavm.exe` built for Windows (freestanding, as
+   gala's programs are, `WinHvPlatform.dll` by `raw-dylib`), the same
+   core; checked on a Windows machine with the Windows Hypervisor
+   Platform feature on (GitHub's Windows runners may not have it).
+3. A screen and input: a framebuffer in the Limine response and a
+   window on the host showing it; the keyboard and mouse as the i8042
+   the kernel polls. Screen scenarios on galavm.
+4. A disk (virtio-blk on a file) and the network (virtio-net, the host's
+   network through a user-mode stack); the installed disk boots.
+5. More than one processor (the MADT lists them, the kernel starts
+   them itself, as it does those Limine misses).
+6. `gala.exe`: galavm with the release's image inside, a first-run
+   disk, the window; the host's `System32` lent read-only for DLL
+   swaps.
 
 ### HW. A real laptop: gala on hardware, waiting for updates
 

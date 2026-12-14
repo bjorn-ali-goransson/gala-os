@@ -9,7 +9,17 @@
 //! first boot from the disk. Everything on the disk is lost: without
 //! `--erase` nothing is written. Each step is printed. Exit codes: 0
 //! done, 1 usage, 4 failed (what failed is printed), 6 needs an
-//! administrator (the raw disk).
+//! administrator (the raw disk), 7 cancelled.
+//!
+//! `gala setup` with no disk, in a console (the start menu's "Install
+//! gala" runs it so, elevated through UAC's prompt, in a console window
+//! of its own), asks instead: it lists the disks (number, size, what is
+//! on them), asks which, then asks for ERASE typed out before it writes
+//! anything; Enter alone cancels either question. A disk that holds
+//! gala's C: partition is listed and not offered (it may be the one this
+//! machine runs from; `gala setup <disk> --erase` still takes it). It
+//! ends by waiting for Enter, so the window stays until its words are
+//! read. With no console it is the usage error it was.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -46,6 +56,8 @@ unsafe extern "system" {
     fn CloseHandle(h: Handle) -> Bool;
     fn GetLastError() -> u32;
     fn GetSystemTimeAsFileTime(time: *mut u64);
+    fn GetStdHandle(which: u32) -> Handle;
+    fn GetConsoleMode(h: Handle, mode: *mut u32) -> Bool;
 }
 
 const GENERIC_READ: u32 = 0x8000_0000;
@@ -56,6 +68,7 @@ const INVALID: Handle = -1isize as Handle;
 const ERROR_ACCESS_DENIED: u32 = 5;
 
 const IOCTL_DISK_GET_LENGTH_INFO: u32 = 0x0007_405c;
+const IOCTL_DISK_GET_DRIVE_LAYOUT_EX: u32 = 0x0007_0050;
 const IOCTL_DISK_SET_DRIVE_LAYOUT_EX: u32 = 0x0007_c054;
 const IOCTL_DISK_CREATE_DISK: u32 = 0x0007_c058;
 const IOCTL_DISK_UPDATE_PROPERTIES: u32 = 0x0007_0140;
@@ -66,6 +79,11 @@ const PARTITION: usize = 144;
 const EXIT_USAGE: u32 = 1;
 const EXIT_FAILED: u32 = 4;
 const EXIT_ADMIN: u32 = 6;
+const EXIT_CANCELLED: u32 = 7;
+/// The disks the questions look for (`\\.\PhysicalDrive0` on).
+const MAX_DISKS: u32 = 16;
+/// The most partitions a listed disk's layout is read with.
+const MAX_PARTITIONS: usize = 128;
 
 const MIB: u64 = 1 << 20;
 /// The EFI system partition: from 1 MiB, 256 MiB (FAT32 with one sector
@@ -267,6 +285,12 @@ pub fn run(a: &Args) -> u32 {
         }
         i += 1;
     }
+    if disk.is_none() && !erase && console_input() {
+        let code = ask_and_install(&from);
+        out("gala setup: press Enter to close.\r\n");
+        let _ = read_line();
+        return code;
+    }
     let Some(disk) = disk else { return fail(EXIT_USAGE, &[usage]) };
     if !erase {
         return fail(
@@ -274,46 +298,56 @@ pub fn run(a: &Args) -> u32 {
             &["gala setup erases the whole disk: say so with --erase (", usage, ")"],
         );
     }
-    let disk_n = num(u64::from(disk));
-    let tar = match read_whole(&from) {
+    let tar = match read_release(&from) {
         Ok(t) => t,
-        Err(e) => {
-            return fail(
-                EXIT_FAILED,
-                &["gala setup: cannot read ", &from, " (error ", &num(u64::from(e)), ")"],
-            );
-        }
+        Err(code) => return code,
     };
-    let entries = match setup::tar::entries(&tar) {
-        Ok(e) => e,
-        Err(e) => {
-            return fail(
-                EXIT_FAILED,
-                &[
-                    "gala setup: ",
-                    &from,
-                    " is not a release tar (",
-                    if e == setup::tar::Error::Truncated {
-                        "cut short"
-                    } else {
-                        "a damaged header"
-                    },
-                    ")",
-                ],
-            );
-        }
-    };
+    match release_entries(&tar, &from) {
+        Ok(entries) => install_onto(disk, &entries),
+        Err(code) => code,
+    }
+}
+
+/// The release tar at `from`, its size said; else the exit code, what
+/// failed printed.
+fn read_release(from: &str) -> Result<Vec<u8>, u32> {
+    read_whole(from).map_err(|e| {
+        fail(EXIT_FAILED, &["gala setup: cannot read ", from, " (error ", &num(u64::from(e)), ")"])
+    })
+}
+
+/// The files of release tar `tar` (read from `from`), counted; else the
+/// exit code, what failed printed.
+fn release_entries<'a>(tar: &'a [u8], from: &str) -> Result<Vec<setup::tar::Entry<'a>>, u32> {
+    let entries = setup::tar::entries(tar).map_err(|e| {
+        fail(
+            EXIT_FAILED,
+            &[
+                "gala setup: ",
+                from,
+                " is not a release tar (",
+                if e == setup::tar::Error::Truncated { "cut short" } else { "a damaged header" },
+                ")",
+            ],
+        )
+    })?;
     let bytes: u64 = entries.iter().map(|e| e.data.len() as u64).sum();
     say(&[
         "gala setup: release ",
-        &from,
+        from,
         ": ",
         &num(entries.len() as u64),
         " files, ",
         &num(bytes / MIB),
         " MiB",
     ]);
+    Ok(entries)
+}
 
+/// Installs release `entries` onto disk `disk`: the exit code, each step
+/// printed.
+fn install_onto(disk: u32, entries: &[setup::tar::Entry<'_>]) -> u32 {
+    let disk_n = num(u64::from(disk));
     let h = match open(&alloc::format!("\\\\.\\PhysicalDrive{disk}")) {
         Ok(h) => h,
         Err(ERROR_ACCESS_DENIED) => {
@@ -326,7 +360,7 @@ pub fn run(a: &Args) -> u32 {
             );
         }
     };
-    let result = install(h, disk, &entries);
+    let result = install(h, disk, entries);
     // SAFETY: an open handle.
     unsafe { CloseHandle(h) };
     match result {
@@ -342,6 +376,152 @@ pub fn run(a: &Args) -> u32 {
         }
         Err(what) => fail(EXIT_FAILED, &["gala setup: ", &what]),
     }
+}
+
+/// Standard input is a console (someone can answer questions).
+fn console_input() -> bool {
+    let mut mode = 0;
+    // SAFETY: our handle and an output pointer.
+    unsafe { GetConsoleMode(GetStdHandle(-10i32 as u32), &mut mode) != 0 }
+}
+
+/// A line typed at the console, without its line break (None: the input
+/// ended or failed).
+fn read_line() -> Option<String> {
+    let mut line = Vec::new();
+    loop {
+        let mut buf = [0u8; 64];
+        let mut got = 0u32;
+        // SAFETY: our buffer with its length.
+        let ok = unsafe {
+            ReadFile(
+                GetStdHandle(-10i32 as u32),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut got,
+                core::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || got == 0 {
+            return None;
+        }
+        line.extend_from_slice(&buf[..got as usize]);
+        if line.contains(&b'\n') || line.len() > 256 {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&line);
+    Some(String::from(text.trim()))
+}
+
+/// A disk as the questions list it.
+struct Disk {
+    n: u32,
+    mib: u64,
+    /// Its partitions (0: none, or no table).
+    partitions: u32,
+    /// One of them is gala's C: partition.
+    gala_c: bool,
+}
+
+/// The machine's disks; Err(ERROR_ACCESS_DENIED) when they need an
+/// administrator.
+fn list_disks() -> Result<Vec<Disk>, u32> {
+    let mut disks = Vec::new();
+    for n in 0..MAX_DISKS {
+        let h = match open(&alloc::format!("\\\\.\\PhysicalDrive{n}")) {
+            Ok(h) => h,
+            Err(ERROR_ACCESS_DENIED) => return Err(ERROR_ACCESS_DENIED),
+            Err(_) => continue,
+        };
+        let mut length = [0u8; 8];
+        let mib = match control(h, IOCTL_DISK_GET_LENGTH_INFO, &[], &mut length) {
+            Ok(_) => u64::from_le_bytes(length) / MIB,
+            Err(_) => 0,
+        };
+        let mut layout = alloc::vec![0u8; LAYOUT_HEADER + PARTITION * MAX_PARTITIONS];
+        let (mut partitions, mut gala_c) = (0, false);
+        if control(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut layout).is_ok() {
+            let u32_at = |at: usize| {
+                u32::from_le_bytes([layout[at], layout[at + 1], layout[at + 2], layout[at + 3]])
+            };
+            let (style, count) = (u32_at(0), (u32_at(4) as usize).min(MAX_PARTITIONS));
+            for i in 0..count {
+                let at = LAYOUT_HEADER + i * PARTITION;
+                let length =
+                    u64::from_le_bytes(layout[at + 16..at + 24].try_into().unwrap_or([0; 8]));
+                if length == 0 {
+                    continue;
+                }
+                partitions += 1;
+                gala_c |= style == STYLE_GPT && layout[at + 32..at + 48] == GALA_C_TYPE;
+            }
+        }
+        // SAFETY: an open handle.
+        unsafe { CloseHandle(h) };
+        disks.push(Disk { n, mib, partitions, gala_c });
+    }
+    Ok(disks)
+}
+
+/// The questions (`gala setup` with no disk, in a console): the exit
+/// code.
+fn ask_and_install(from: &str) -> u32 {
+    say(&["gala setup: installs gala onto a disk; everything on the disk you choose is erased"]);
+    let tar = match read_release(from) {
+        Ok(t) => t,
+        Err(code) => return code,
+    };
+    let entries = match release_entries(&tar, from) {
+        Ok(e) => e,
+        Err(code) => return code,
+    };
+    let disks = match list_disks() {
+        Ok(d) => d,
+        Err(_) => return fail(EXIT_ADMIN, &["gala setup: the disks need an administrator"]),
+    };
+    if disks.is_empty() {
+        return fail(EXIT_FAILED, &["gala setup: this machine has no disk to install onto"]);
+    }
+    for d in &disks {
+        let what = if d.gala_c {
+            String::from("gala's C: is on it (not offered: this machine may run from it)")
+        } else if d.partitions == 0 {
+            String::from("empty")
+        } else {
+            alloc::format!("{} partitions (erased if chosen)", d.partitions)
+        };
+        say(&["  disk ", &num(u64::from(d.n)), ": ", &num(d.mib), " MiB, ", &what]);
+    }
+    if disks.iter().all(|d| d.gala_c) {
+        return fail(EXIT_FAILED, &["gala setup: no disk to offer (each holds gala's C:)"]);
+    }
+    let chosen = loop {
+        out("gala setup: which disk? (its number; Enter alone cancels) ");
+        let Some(line) = read_line() else { return cancelled() };
+        if line.is_empty() {
+            return cancelled();
+        }
+        let units: Vec<u16> = line.encode_utf16().collect();
+        let n = super::number(&units).and_then(|n| u32::try_from(n).ok());
+        match disks.iter().find(|d| Some(d.n) == n) {
+            Some(d) if d.gala_c => say(&["gala setup: not that one: gala's C: is on it"]),
+            Some(d) => break d,
+            None => say(&["gala setup: no such disk: ", &line]),
+        }
+    };
+    let disk_n = num(u64::from(chosen.n));
+    say(&["gala setup: disk ", &disk_n, " (", &num(chosen.mib), " MiB) will be erased, all of it"]);
+    out("gala setup: type ERASE to go on (Enter alone cancels) ");
+    match read_line() {
+        Some(word) if word.eq_ignore_ascii_case("erase") => install_onto(chosen.n, &entries),
+        _ => cancelled(),
+    }
+}
+
+fn cancelled() -> u32 {
+    say(&["gala setup: cancelled: nothing was written"]);
+    EXIT_CANCELLED
 }
 
 /// Partitions the disk and fills its EFI system partition; C:'s size in

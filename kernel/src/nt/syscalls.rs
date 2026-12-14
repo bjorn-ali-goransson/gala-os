@@ -227,6 +227,9 @@ pub const GALA_WINDOW_FILTER: u32 = 0x7f6a;
 /// another process to be (WaitForInputIdle).
 pub const GALA_WINDOW_IDLE: u32 = 0x7f6b;
 pub const GALA_WINDOW_WAIT_IDLE: u32 = 0x7f6c;
+/// UAC's elevation: a program started with the caller's full token once
+/// the user has said yes (shell32's "runas"; nt::elevate).
+pub const GALA_ELEVATE: u32 = 0x7f6d;
 /// WinEvents across processes (SetWinEventHook, UnhookWinEvent,
 /// NotifyWinEvent, the hooking thread's records; nt::winevent).
 pub const GALA_WIN_EVENT_HOOK: u32 = 0x7f70;
@@ -494,6 +497,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (GALA_WINDOW_FILTER, "GalaWindowFilter", 4, gala_window_filter),
     (GALA_WINDOW_IDLE, "GalaWindowIdle", 0, gala_window_idle),
     (GALA_WINDOW_WAIT_IDLE, "GalaWindowWaitIdle", 2, gala_window_wait_idle),
+    (GALA_ELEVATE, "GalaElevate", 5, gala_elevate),
     (GALA_WIN_EVENT_HOOK, "GalaWinEventHook", 6, gala_win_event_hook),
     (GALA_WIN_EVENT_UNHOOK, "GalaWinEventUnhook", 1, gala_win_event_unhook),
     (GALA_WIN_EVENT_NOTIFY, "GalaWinEventNotify", 4, gala_win_event_notify),
@@ -2967,6 +2971,9 @@ fn gala_window_idle(call: &mut Call<'_>) -> NtStatus {
                     "window: {} is input idle {ms} ms after its start (pid {pid})",
                     call.process.name
                 );
+                // A console host's window is ready: the program waiting
+                // for it starts.
+                super::action::console_host_idle(call.process.id);
             }
             NtStatus::SUCCESS
         }
@@ -9185,6 +9192,80 @@ fn gala_desktop_action(call: &mut Call<'_>) -> NtStatus {
         tri!(call.write_u32(ret, n as u32));
     }
     NtStatus::SUCCESS
+}
+
+/// GalaElevate(Program, ProgramLength, Parameters, ParametersLength,
+/// *ProcessHandle): shell32's "runas" for a caller that is not elevated.
+/// The program (a full Win32 path, ProgramLength UTF-16 units) is to
+/// start with the full half of the caller's split token, Parameters
+/// after its path on the command line: UAC's consent prompt asks the
+/// user (nt::elevate), and the call waits for the answer. Yes: the
+/// program starts (a console program in a console window of its own)
+/// and ProcessHandle gets a handle to it (SYNCHRONIZE and
+/// PROCESS_QUERY_LIMITED_INFORMATION: enough to wait for it and read its
+/// exit code). No: STATUS_CANCELLED. STATUS_NO_SUCH_LOGON_SESSION for a
+/// caller whose token is not a split token's filtered half (Windows
+/// would ask for an administrator's credentials, which gala does not);
+/// STATUS_NOT_SUPPORTED or STATUS_INVALID_DEVICE_STATE when no prompt
+/// can be shown (nothing shows the caller's desktop);
+/// STATUS_OBJECT_NAME_NOT_FOUND for no such program (or one whose path
+/// is not ASCII).
+fn gala_elevate(call: &mut Call<'_>) -> NtStatus {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    let (program, program_len) = (arg!(call, 0), arg!(call, 1) as u32);
+    let (params, params_len, out) = (arg!(call, 2), arg!(call, 3) as u32, arg!(call, 4));
+    if out == 0 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let program = tri!(call.read_wide(program, u64::from(program_len)));
+    let params =
+        if params == 0 { Vec::new() } else { tri!(call.read_wide(params, u64::from(params_len))) };
+    let mut path = Vec::new();
+    for &u in &program {
+        let Some(b) = u8::try_from(u).ok().filter(|b| b.is_ascii() && *b != 0) else {
+            return NtStatus::OBJECT_NAME_NOT_FOUND;
+        };
+        tri!(path.try_push(b).map_err(|_| NtStatus::NO_MEMORY));
+    }
+    let mut args = Vec::new();
+    for &u in &params {
+        let b = u8::try_from(u).ok().filter(u8::is_ascii).unwrap_or(b'?');
+        tri!(args.try_push(b).map_err(|_| NtStatus::NO_MEMORY));
+    }
+    let (Ok(path), Ok(args)) = (core::str::from_utf8(&path), core::str::from_utf8(&args)) else {
+        return NtStatus::OBJECT_NAME_NOT_FOUND;
+    };
+    if !process::program_exists(path) {
+        return NtStatus::OBJECT_NAME_NOT_FOUND;
+    }
+    let Ok(path) = process::intern(path) else { return NtStatus::NO_MEMORY };
+    let own = call.process.token.lock().clone();
+    let token = tri!(super::elevate::full_token(&own));
+    let reply = tri!(super::elevate::Reply::new());
+    let asker = call.process.id;
+    let id = tri!(super::elevate::ask(
+        &call.process.desk,
+        path,
+        args,
+        token,
+        asker,
+        Some(reply.clone())
+    ));
+    let waited =
+        wait::wait_for(core::slice::from_ref(reply.event()), false, wait::Timeout::from_nt(None));
+    let Some(outcome) = reply.take() else {
+        // Woken without an answer: the thread is ending.
+        super::elevate::withdraw(id);
+        return if waited == NtStatus::THREAD_IS_TERMINATING {
+            waited
+        } else {
+            NtStatus::CANCELLED
+        };
+    };
+    let process = tri!(outcome);
+    let Ok(object) = KObject::new(ObjectBody::Process(process)) else { return NtStatus::NO_MEMORY };
+    call.return_handle(out, object, SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0)
 }
 
 #[path = "token_calls.rs"]

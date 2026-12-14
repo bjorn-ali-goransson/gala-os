@@ -28,6 +28,7 @@
 //! Design: docs/ARCHITECTURE.md, "Windows on the screen", "Server and
 //! desktop workloads" and "Presenters (B3a)".
 
+mod consent;
 pub mod edid;
 pub mod linux;
 mod paint;
@@ -109,6 +110,8 @@ const TILE_W: i64 = 89;
 const TILE_H: i64 = 84;
 const GRID_COLUMNS: usize = 6;
 const MENU_COLOR: u32 = 0x00_f2_f4_f8;
+/// How dark the screen goes behind UAC's consent prompt (of 255).
+const CONSENT_DIM: u8 = 128;
 const MENU_BORDER: u32 = 0x00_d2_d6_dd;
 
 /// The start button (where Windows has its logo) and the user's picture:
@@ -205,6 +208,16 @@ pub const PROGRAMS: &[Program] = &[
         colors: (0x00_f8_c8_4a, 0x00_e0_9b_1a),
         package: None,
     },
+    // The installer (ROADMAP IN step 4b): on an image that carries the
+    // release it installs, `gala setup`'s questions in a console window,
+    // elevated through UAC's prompt (`action::install_gala`). Its path is
+    // the release, so the tile is there only when there is one to install.
+    Program {
+        name: INSTALL_GALA,
+        paths: &["C:\\gala\\release.tar"],
+        colors: (0x00_3d_8b_5a, 0x00_1f_5e_3a),
+        package: None,
+    },
     // The Office Deployment Tool's setup.exe (machine scope): Click-to-Run
     // puts Word under root\Office16 (ROADMAP OF).
     Program {
@@ -286,6 +299,9 @@ fn task_manager() -> Option<usize> {
 
 /// File Explorer's entry in PROGRAMS (Win+E starts it as the tile does).
 pub const FILE_EXPLORER: &str = "File Explorer";
+
+/// The start menu's installer tile (`PROGRAMS`, `action::install_gala`).
+pub const INSTALL_GALA: &str = "Install gala";
 
 fn file_explorer() -> Option<usize> {
     PROGRAMS.iter().position(|p| p.name == FILE_EXPLORER)
@@ -769,6 +785,11 @@ pub struct Desktop {
     /// of the icon under the pointer) and where it is.
     card: Option<(Rect, Canvas)>,
     card_dirty: bool,
+    /// UAC's consent prompt while it is up (`consent`): above everything,
+    /// taking every key and click; and the answer it gave, for the free
+    /// functions to hand to `nt::elevate` outside the lock.
+    consent: Option<consent::Prompt>,
+    consent_answer: Option<(u64, bool)>,
     /// The session whose desktop this is (Shell::new's), and where typed
     /// text goes as last told to the platform (`note_typing`).
     session: u32,
@@ -847,6 +868,8 @@ impl Desktop {
             tray: tray::Tray::new(),
             card: None,
             card_dirty: false,
+            consent: None,
+            consent_answer: None,
             session: 0,
             typing: Typing::Nothing,
         }
@@ -1194,6 +1217,15 @@ impl Desktop {
         }
         if vk == 0x10 {
             self.shift = down;
+        }
+        // The consent prompt takes every key while it is up (the secure
+        // desktop's: no shortcut, no program).
+        if let Some(p) = &mut self.consent {
+            if let Some(yes) = p.key(vk, down) {
+                self.answer_consent(yes);
+            }
+            self.refresh();
+            return;
         }
         // Ctrl+Shift+Esc: Task Manager, whatever has the focus (no program
         // sees the Esc).
@@ -1602,6 +1634,22 @@ impl Desktop {
             self.s.add_damage(old_cursor);
             let c = self.cursor_rect();
             self.s.add_damage(c);
+        }
+        // The consent prompt takes every click while it is up.
+        if self.consent.is_some() {
+            let pressed = buttons & !self.buttons;
+            let released = self.buttons & !buttons;
+            self.buttons = buttons;
+            let r = self.consent_rect();
+            let answer = self
+                .consent
+                .as_mut()
+                .and_then(|p| p.pointer(x - r.x, y - r.y, pressed & 1 != 0, released & 1 != 0));
+            if let Some(yes) = answer {
+                self.answer_consent(yes);
+            }
+            self.refresh();
+            return core::mem::take(&mut self.s.damage);
         }
         // A press outside the windows of a popup grab's owner ends the
         // grab (the owner dismisses its popups) and goes nowhere else, as
@@ -2471,6 +2519,71 @@ impl Desktop {
             let r = self.menu_rect();
             self.s.add_damage(r);
         }
+        let r = self.consent_rect();
+        if let Some(p) = &mut self.consent
+            && p.dirty
+        {
+            p.canvas = p.render();
+            p.dirty = false;
+            self.s.add_damage(shadow_bounds(r));
+        }
+    }
+
+    // ---- UAC's consent prompt (`consent`, `nt::elevate`) ---------------
+
+    /// Where the consent prompt is: the middle of the screen.
+    fn consent_rect(&self) -> Rect {
+        consent::rect(self.s.screen.0, self.s.screen.1)
+    }
+
+    /// The whole screen, which the prompt's dimming covers.
+    fn screen_rect(&self) -> Rect {
+        Rect { x: 0, y: 0, w: self.s.screen.0, h: self.s.screen.1 }
+    }
+
+    /// Shows the consent prompt for request `id`, the program at `path`
+    /// (the start menu, the taskbar's menu and a drag end: nothing but
+    /// the prompt takes input now).
+    pub fn open_consent(&mut self, id: u64, path: &str) {
+        self.close_menu();
+        self.bar_menu = None;
+        self.card_dirty = true;
+        self.drag = None;
+        self.consent = Some(consent::Prompt::new(id, path));
+        let r = self.screen_rect();
+        self.s.add_damage(r);
+        self.refresh();
+    }
+
+    /// Request `id`'s prompt goes, unanswered (its asker went away).
+    pub fn close_consent(&mut self, id: u64) -> bool {
+        if self.consent.as_ref().is_none_or(|p| p.id != id) {
+            return false;
+        }
+        self.consent = None;
+        let r = self.screen_rect();
+        self.s.add_damage(r);
+        true
+    }
+
+    /// Whether a consent prompt is up, and for which request.
+    pub fn consent_shown(&self) -> Option<u64> {
+        self.consent.as_ref().map(|p| p.id)
+    }
+
+    /// The prompt was answered: it goes, the answer kept for
+    /// `take_consent_answer`.
+    fn answer_consent(&mut self, yes: bool) {
+        if let Some(p) = self.consent.take() {
+            self.consent_answer = Some((p.id, yes));
+            let r = self.screen_rect();
+            self.s.add_damage(r);
+        }
+    }
+
+    /// The answer the prompt gave since last asked: (request id, yes).
+    pub fn take_consent_answer(&mut self) -> Option<(u64, bool)> {
+        self.consent_answer.take()
     }
 
     /// The taskbar: translucent light with a line on top; the start
@@ -3007,6 +3120,22 @@ impl Desktop {
             }
             c = over(c, layer);
         }
+        // The consent prompt over the dimmed screen.
+        if let Some(p) = &self.consent {
+            c = blend(c, 0, CONSENT_DIM);
+            let r = self.consent_rect();
+            if shadow_bounds(r).contains(x, y)
+                && let Some(canvas) = &p.canvas
+            {
+                let layer = canvas.get(x - r.x, y - r.y);
+                if layer >> 24 < 255 {
+                    let rect =
+                        (r.x + 4, r.y + SHADOW_DROP, r.x + r.w - 4, r.y + r.h + SHADOW_DROP - 2);
+                    c = blend(c, 0, shadow_alpha(x, y, rect, SHADOW_REACH, SHADOW_ACTIVE));
+                }
+                c = over(c, layer);
+            }
+        }
         // The pointer, with a faint shadow.
         let (px, py) = self.pointer;
         let row = |yy: i64, xx: i64| -> u8 {
@@ -3223,6 +3352,11 @@ pub struct Shell {
 impl Shell {
     pub const fn new(session: u32) -> Shell {
         Shell { session, d: IrqMutex::new(Desktop::for_session(session)) }
+    }
+
+    /// The session whose desktop this is.
+    pub fn session(&self) -> u32 {
+        self.session
     }
 
     /// (windows, live, what shows it, why nothing can): the state
@@ -3998,13 +4132,52 @@ fn pointer_on(
     let prefs = d.take_prefs();
     let wakes = d.take_wakes();
     let posts = d.take_tray_posts();
+    let answer = d.take_consent_answer();
     drop(d);
     signal(wakes);
     tell_tray(shell, posts);
+    if let Some((id, yes)) = answer {
+        super::elevate::answered(id, yes, "a click");
+    }
     if let Some(p) = prefs {
         save_prefs(p);
     }
     launch
+}
+
+/// Shows UAC's consent prompt for request `id` (`nt::elevate`), the
+/// program at `path`, on `shell`'s desktop, which goes live if it was
+/// not. Only a desktop the console shows can show it: its keyboard and
+/// mouse are what answer (STATUS_NOT_SUPPORTED where nothing shows
+/// desktops, `bare`; STATUS_INVALID_DEVICE_STATE where a Test presenter
+/// or nothing shows this one).
+pub fn show_consent(shell: &Shell, id: u64, path: &str) -> Result<(), NtStatus> {
+    let mut d = shell.d.lock();
+    ensure_live(shell, &mut d)?;
+    if d.bare.is_some() || d.s.screen.0 == 0 {
+        return Err(NtStatus::NOT_SUPPORTED);
+    }
+    if d.presenter.kind() != Kind::Console {
+        return Err(NtStatus::INVALID_DEVICE_STATE);
+    }
+    d.open_consent(id, path);
+    redraw_damage(&mut d);
+    let wakes = d.take_wakes();
+    drop(d);
+    signal(wakes);
+    Ok(())
+}
+
+/// Takes request `id`'s consent prompt off `shell`'s desktop, unanswered
+/// (whether it was up).
+pub fn hide_consent(shell: &Shell, id: u64) -> bool {
+    let mut d = shell.d.lock();
+    let hidden = d.close_consent(id);
+    if hidden {
+        d.refresh();
+        redraw_damage(&mut d);
+    }
+    hidden
 }
 
 /// Input a Test presenter brings to its desktop (GalaSession's
@@ -4022,12 +4195,23 @@ pub enum Injected {
 /// Brings `input` to `shell`'s desktop as the keyboard and mouse would,
 /// when a Test presenter shows it: STATUS_INVALID_DEVICE_STATE otherwise
 /// (the console's desktop gets the PS/2 devices, one shown by nothing
-/// gets nothing). Returns the program its start menu asked to start.
+/// gets nothing), STATUS_ACCESS_DENIED while UAC's consent prompt is up.
+/// Returns the program its start menu asked to start.
 pub fn inject(shell: &Shell, input: Injected) -> Result<Option<Launch>, NtStatus> {
     {
         let d = shell.d.lock();
         if !d.s.live || d.presenter.kind() != Kind::Test {
             return Err(NtStatus::INVALID_DEVICE_STATE);
+        }
+        // Only the keyboard and mouse answer UAC's prompt: no program
+        // may (Windows' secure desktop). STATUS_ACCESS_DENIED, logged.
+        if let Some(id) = d.consent_shown() {
+            drop(d);
+            crate::warn!(
+                "desktop: session {}: injected input refused: the elevation prompt (request {id}) is up",
+                shell.session
+            );
+            return Err(NtStatus::ACCESS_DENIED);
         }
     }
     Ok(match input {
@@ -4813,7 +4997,7 @@ pub fn wheel_event(notches: i64) {
 
 fn wheel_on(shell: &Shell, notches: i64) {
     let mut d = shell.d.lock();
-    if !d.s.live || d.bare.is_some() {
+    if !d.s.live || d.bare.is_some() || d.consent.is_some() {
         return;
     }
     d.wheel(notches);
@@ -4861,9 +5045,13 @@ fn key_on(shell: &Shell, vk: u8, scan: u8, extended: bool, down: bool) -> Option
     }
     let wakes = d.take_wakes();
     let posts = d.take_tray_posts();
+    let answer = d.take_consent_answer();
     drop(d);
     signal(wakes);
     tell_tray(shell, posts);
+    if let Some((id, yes)) = answer {
+        super::elevate::answered(id, yes, "a key");
+    }
     launch
 }
 

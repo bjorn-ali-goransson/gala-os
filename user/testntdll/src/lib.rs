@@ -493,6 +493,10 @@ syscall_stubs! {
     // waited for through a process handle.
     GalaWindowIdle = 0x7f6b, fn();
     GalaWindowWaitIdle = 0x7f6c, fn(process: usize, ms: u32);
+    // UAC's elevation: the consent prompt, then the program with the
+    // caller's full token (shell32's "runas"; kernel nt::elevate).
+    GalaElevate = 0x7f6d,
+        fn(program: *const u16, program_len: u32, params: *const u16, params_len: u32, process: *mut usize);
     // WinEvents across processes (SetWinEventHook, NotifyWinEvent).
     GalaWinEventHook = 0x7f70, fn(min: u32, max: u32, pid: u32, tid: u32, flags: u32, id: *mut u32);
     GalaWinEventUnhook = 0x7f71, fn(id: u32);
@@ -2652,6 +2656,7 @@ const STATUS_TO_ERROR: &[(u32, u32)] = &[
     (0xc000_010d, 1368), // CANNOT_IMPERSONATE -> ERROR_CANNOT_IMPERSONATE
     (0x0000_0106, 1300), // NOT_ALL_ASSIGNED -> ERROR_NOT_ALL_ASSIGNED
     (0xc000_005c, 1309), // NO_IMPERSONATION_TOKEN -> ERROR_NO_IMPERSONATION_TOKEN
+    (0xc000_005f, 1312), // NO_SUCH_LOGON_SESSION -> ERROR_NO_SUCH_LOGON_SESSION
     (0xc000_0060, 1313), // NO_SUCH_PRIVILEGE -> ERROR_NO_SUCH_PRIVILEGE
     (0xc000_0061, 1314), // PRIVILEGE_NOT_HELD -> ERROR_PRIVILEGE_NOT_HELD
     (0xc000_0078, 1337), // INVALID_SID -> ERROR_INVALID_SID

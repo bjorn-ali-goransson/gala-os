@@ -22,7 +22,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Calls a reservation normally precedes (`try_reserve` then the growth,
 /// which then cannot allocate): `extend`, `resize`, a push or a VecDeque
-/// growth after `try_reserve`. Shown with `--all`, not failed.
+/// growth after `try_reserve`, an `insert` of `TryVec::try_insert`.
+/// Shown with `--all`, not failed.
 const RESERVED_KINDS: &[&str] = &[
     ">::spec_extend",
     ">::extend_trusted::",
@@ -31,6 +32,10 @@ const RESERVED_KINDS: &[&str] = &[
     ">::resize",
     ">::grow_one",
     ">::grow",
+    // `Vec::insert` itself: kernel/clippy.toml bans it outside
+    // `TryVec::try_insert`, which reserves first, so a call to it in a
+    // kernel function is that method inlined.
+    ">::insert",
 ];
 
 /// (kernel function, library call) pairs that cannot allocate, and why
@@ -277,6 +282,8 @@ ffffffff80001065:\tret
         assert!(is_kernel("<kernel::fs::Disk as kernel::platform::Storage>::read"));
         assert!(is_kernel("<core::option::Option<u8> as kernel::x::Trait>::f"));
         assert!(!is_kernel("<alloc::raw_vec::RawVec<kernel::nt::object::KObject>>::grow_one"));
+        assert_eq!(kind("<alloc::vec::Vec<kernel::nt::token::Group>>::insert"), "<>::insert");
+        assert!(RESERVED_KINDS.iter().any(|k| kind("<alloc::vec::Vec<u8>>::insert").contains(k)));
         assert!(!is_kernel("<alloc::vec::Vec<u8> as kernel::mm::heap::TryVec<u8>>::try_push"));
         assert_eq!(kind("<alloc::vec::Vec<u16> as core::clone::Clone>::clone"), "<>::clone");
     }

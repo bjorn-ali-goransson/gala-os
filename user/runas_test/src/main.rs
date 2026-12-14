@@ -16,13 +16,20 @@
 //!   the child's token is elevated with the caller's elevation type (it
 //!   exits with 100 + 10 * TokenElevation + TokenElevationType, read back
 //!   with GetExitCodeProcess).
-//! - A caller that is not elevated would get UAC's prompt; gala has none
-//!   and answers as a cancelled prompt does (ShellExecuteExW FALSE with
-//!   ERROR_CANCELLED, hInstApp SE_ERR_ACCESSDENIED, no process;
-//!   ShellExecuteW, the verb in another case, "RunAs":
-//!   SE_ERR_ACCESSDENIED). Checked on gala only: on Windows
-//!   that run would wait for someone to answer the prompt, so it says
-//!   "skipped".
+//! - A caller that is not elevated (an administrator's filtered token,
+//!   TokenElevationType 3) gets UAC's consent prompt, and the call waits
+//!   for its answer. The argument says which answer the run gives (a
+//!   person at Windows, gala's screen scenario pressing the keys):
+//!   - `yes`: ShellExecuteExW starts the program with the full token
+//!     (the child's TokenElevation 1, TokenElevationType 2: exit 112);
+//!   - `no`: cancelled (ShellExecuteExW FALSE with ERROR_CANCELLED,
+//!     hInstApp SE_ERR_ACCESSDENIED, no process); asked again through
+//!     ShellExecuteW, the verb in another case, "RunAs", and answered no
+//!     again: SE_ERR_ACCESSDENIED.
+//!   - none: on gala, a machine with no screen to show the prompt on,
+//!     which declines as a cancelled prompt does (the same results as
+//!     `no`, recorded); on Windows the run would wait for someone to
+//!     answer, so it says "skipped".
 //!
 //! Prints what it saw, then `<name>: ok` and exits with 0, or prints
 //! `<name>: check N got X (line L)` and exits with N.
@@ -245,18 +252,43 @@ fn elevation() -> Option<(u32, u32)> {
     }
 }
 
-/// The command line ends with ` child`: this is the started copy.
-fn is_child() -> bool {
-    // SAFETY: the process's NUL-terminated command line.
-    let line = unsafe {
+/// The process's command line.
+fn command_line() -> &'static [u16] {
+    // SAFETY: the process's NUL-terminated command line, which lives as
+    // long as the process.
+    unsafe {
         let p = GetCommandLineW();
         let mut n = 0;
         while *p.add(n) != 0 {
             n += 1;
         }
         core::slice::from_raw_parts(p, n)
-    };
-    line.ends_with(&wide::<5>("child"))
+    }
+}
+
+/// The command line ends with ` child`: this is the started copy.
+fn is_child() -> bool {
+    command_line().ends_with(&wide::<5>("child"))
+}
+
+/// How the run answers UAC's prompt (its argument).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Yes,
+    No,
+    /// No argument: nobody answers.
+    Nobody,
+}
+
+fn answer() -> Answer {
+    let line = command_line();
+    if line.ends_with(&wide::<4>(" yes")[..4]) {
+        Answer::Yes
+    } else if line.ends_with(&wide::<3>(" no")[..3]) {
+        Answer::No
+    } else {
+        Answer::Nobody
+    }
 }
 
 /// The child's exit code: 100 + 10 * TokenElevation + TokenElevationType
@@ -293,8 +325,36 @@ fn run() -> Result<(), u32> {
         icon: 0,
         process: 0,
     };
+    let answer = answer();
+    if elevated == 0 && answer == Answer::Yes {
+        // The prompt, answered yes: the program starts elevated.
+        // SAFETY: our structure and strings.
+        let ok = unsafe { ShellExecuteExW(&mut info) };
+        // SAFETY: plain call.
+        c.ok(ok != 0, unsafe { GetLastError() }.into())?;
+        c.ok(info.instance > 32, info.instance as u64)?;
+        c.ok(info.process != 0, 0)?;
+        // SAFETY: the child's handle, ours; closed below.
+        unsafe {
+            let pid = GetProcessId(info.process);
+            c.ok(pid != 0 && pid != GetCurrentProcessId(), pid.into())?;
+            c.eq(WaitForSingleObject(info.process, 60_000).into(), WAIT_OBJECT_0.into())?;
+            let mut code = 0u32;
+            c.ok(GetExitCodeProcess(info.process, &mut code) != 0, GetLastError().into())?;
+            CloseHandle(info.process);
+            // The child: elevated, with the full token's type.
+            c.eq(code.into(), 112)?;
+        }
+        Line::new()
+            .s(NAME.as_bytes())
+            .s(b": not elevated (type ")
+            .dec(kind.into())
+            .s(b"): the prompt said yes: an elevated child (type 2)\r\n")
+            .print();
+        return Ok(());
+    }
     if elevated == 0 {
-        if !ntrt::on_gala() {
+        if answer == Answer::Nobody && !ntrt::on_gala() {
             // Windows would show UAC's prompt and wait for an answer.
             Line::new()
                 .s(NAME.as_bytes())
@@ -302,7 +362,8 @@ fn run() -> Result<(), u32> {
                 .print();
             return Ok(());
         }
-        // gala has no prompt: declined, as a cancelled one answers.
+        // The prompt answered no, or none could be shown: declined, as a
+        // cancelled one answers.
         // SAFETY: our structure and strings.
         let ok = unsafe {
             SetLastError(0);
@@ -324,7 +385,11 @@ fn run() -> Result<(), u32> {
             .s(NAME.as_bytes())
             .s(b": not elevated (type ")
             .dec(kind.into())
-            .s(b"): runas declined\r\n")
+            .s(if answer == Answer::No {
+                b"): the prompt said no: runas declined\r\n".as_slice()
+            } else {
+                b"): runas declined\r\n".as_slice()
+            })
             .print();
         return Ok(());
     }

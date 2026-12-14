@@ -73,8 +73,12 @@ pub const DISABLE_MAX_PRIVILEGE: u32 = 0x1;
 pub const SANDBOX_INERT: u32 = 0x2;
 
 /// The logon session of the boot user (an interactive logon's LUID; the
-/// logon SID is S-1-5-5-0-LOGON_ID).
+/// logon SID is S-1-5-5-0-LOGON_ID): its filtered token's.
 pub const LOGON_ID: u64 = 0x0002_a3b4;
+/// The logon session of the boot user's full token, linked to LOGON_ID's
+/// filtered one (an administrator's logon with UAC on makes two; both
+/// tokens carry LOGON_ID's logon SID).
+pub const FULL_LOGON_ID: u64 = 0x0002_a3b5;
 
 /// A SID (revision 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -394,8 +398,111 @@ impl TokenData {
     /// GENERIC_EXECUTE to the logon SID). TODO(S2): the primary group of a
     /// local account is the machine's "None" (RID 513); it is the user
     /// here, as advapi32 answered before.
+    ///
+    /// The boot user is an administrator with UAC on (SECURITY.md
+    /// "Elevation"): this is its filtered token, a standard user's with
+    /// BUILTIN\Administrators deny-only and TokenElevationType 3
+    /// (limited), linked to `boot_user_full` (`linked`).
     pub fn boot_user() -> Result<TokenData, NtStatus> {
-        TokenData::standard_user(USER, LOGON_ID, &GROUPS)
+        let mut data = TokenData::standard_user(USER, LOGON_ID, &GROUPS)?;
+        // After BUILTIN\Users' place in GROUPS, as Windows lists them.
+        let at = data.groups.iter().position(|g| g.sid == Sid::new(5, &[32, 545])).unwrap_or(0);
+        data.groups
+            .try_insert(at, Group { sid: ADMINISTRATORS, attributes: SE_GROUP_USE_FOR_DENY_ONLY })
+            .map_err(|_| NtStatus::NO_MEMORY)?;
+        data.elevation_type = 3;
+        Ok(data)
+    }
+
+    /// The boot user's full token, the one an elevation starts a program
+    /// with: in its own logon session (FULL_LOGON_ID; the same logon
+    /// SID), BUILTIN\Administrators enabled and the token's owner, the
+    /// High label, the privileges an elevated administrator holds (`whoami
+    /// /priv` in an elevated prompt: SeChangeNotify, SeImpersonate and
+    /// SeCreateGlobal enabled), TokenElevationType 2 (full), and a default
+    /// DACL of GENERIC_ALL to Administrators and SYSTEM, read and execute
+    /// to the logon SID.
+    pub fn boot_user_full() -> Result<TokenData, NtStatus> {
+        let mut data = TokenData::boot_user()?;
+        for g in data.groups.iter_mut() {
+            if g.sid == ADMINISTRATORS {
+                g.attributes = SE_GROUP_OWNER | 7;
+            } else if g.sid.is_label() {
+                g.sid = Sid::new(16, &[12288]);
+            }
+        }
+        // (LUID, enabled): SeIncreaseQuota 5, SeSecurity 8,
+        // SeTakeOwnership 9, SeLoadDriver 10, SeSystemProfile 11,
+        // SeSystemtime 12, SeProfileSingleProcess 13,
+        // SeIncreaseBasePriority 14, SeCreatePagefile 15, SeBackup 17,
+        // SeRestore 18, SeShutdown 19, SeDebug 20, SeSystemEnvironment 22,
+        // SeChangeNotify 23, SeRemoteShutdown 24, SeUndock 25,
+        // SeManageVolume 28, SeImpersonate 29, SeCreateGlobal 30,
+        // SeIncreaseWorkingSet 33, SeTimeZone 34, SeCreateSymbolicLink 35,
+        // SeDelegateSessionUserImpersonate 36.
+        const HELD: [(u64, bool); 24] = [
+            (5, false),
+            (8, false),
+            (9, false),
+            (10, false),
+            (11, false),
+            (12, false),
+            (13, false),
+            (14, false),
+            (15, false),
+            (17, false),
+            (18, false),
+            (19, false),
+            (20, false),
+            (22, false),
+            (23, true),
+            (24, false),
+            (25, false),
+            (28, false),
+            (29, true),
+            (30, true),
+            (33, false),
+            (34, false),
+            (35, false),
+            (36, false),
+        ];
+        data.privileges.clear();
+        for (luid, on) in HELD {
+            let attributes =
+                if on { SE_PRIVILEGE_ENABLED_BY_DEFAULT | SE_PRIVILEGE_ENABLED } else { 0 };
+            data.privileges
+                .try_push(Privilege { luid, attributes })
+                .map_err(|_| NtStatus::NO_MEMORY)?;
+        }
+        data.owner = ADMINISTRATORS;
+        data.default_dacl = acl(&[
+            (0x1000_0000, ADMINISTRATORS),
+            (0x1000_0000, LOCAL_SYSTEM),
+            (0xa000_0000, LOGON_SID),
+        ])?;
+        data.authentication_id = FULL_LOGON_ID;
+        data.source = (*b"User32 \0", FULL_LOGON_ID);
+        data.elevation_type = 2;
+        Ok(data)
+    }
+
+    /// The other token of `self`'s split pair (TokenLinkedToken), in
+    /// `self`'s session: the boot user's full token for its filtered one
+    /// and the reverse; None for a token that is not split (elevation
+    /// type 1: SYSTEM, a logon's standard user).
+    pub fn linked(&self) -> Option<Result<TokenData, NtStatus>> {
+        if self.user.sid != USER {
+            return None;
+        }
+        let other = match (self.authentication_id, self.elevation_type) {
+            (LOGON_ID, 3) => TokenData::boot_user_full(),
+            (FULL_LOGON_ID, 2) => TokenData::boot_user(),
+            _ => return None,
+        };
+        Some(other.map(|mut d| {
+            d.session = self.session;
+            d
+        }))
     }
 
     /// The token processes the kernel starts get: SYSTEM's with the boot
@@ -846,6 +953,7 @@ pub const TOKEN_SESSION_ID: u32 = 12;
 pub const TOKEN_GROUPS_AND_PRIVILEGES: u32 = 13;
 pub const TOKEN_SANDBOX_INERT: u32 = 15;
 pub const TOKEN_ELEVATION_TYPE: u32 = 18;
+pub const TOKEN_LINKED_TOKEN: u32 = 19;
 pub const TOKEN_ELEVATION: u32 = 20;
 pub const TOKEN_HAS_RESTRICTIONS: u32 = 21;
 pub const TOKEN_VIRTUALIZATION_ALLOWED: u32 = 23;
@@ -1061,6 +1169,24 @@ mod tests {
     }
 
     #[test]
+    fn the_boot_users_split_tokens_link_to_each_other() {
+        let filtered = TokenData::boot_user().unwrap();
+        assert_eq!(filtered.elevation_type, 3);
+        assert!(!filtered.elevated());
+        let full = filtered.linked().unwrap().unwrap();
+        assert_eq!((full.elevation_type, full.authentication_id), (2, FULL_LOGON_ID));
+        assert!(full.elevated());
+        assert_eq!(full.integrity_level(), 12288);
+        assert_eq!(full.owner, ADMINISTRATORS);
+        // The same logon SID, the way back, and none for SYSTEM.
+        let logon = |d: &TokenData| d.groups.iter().find(|g| g.sid == LOGON_SID).copied();
+        assert_eq!(logon(&full), logon(&filtered));
+        let back = full.linked().unwrap().unwrap();
+        assert_eq!((back.elevation_type, back.authentication_id), (3, LOGON_ID));
+        assert!(TokenData::system().unwrap().linked().is_none());
+    }
+
+    #[test]
     fn user_and_groups_point_into_the_buffer() {
         let data = TokenData::boot_user().unwrap();
         let base = 0x1000;
@@ -1068,9 +1194,11 @@ mod tests {
         assert_eq!(rd64(&b, 0), base + 16);
         assert_eq!(Sid::parse(&b[16..]), Some(USER));
         let b = query(7, &data, TOKEN_GROUPS, base).unwrap();
-        assert_eq!(rd32(&b, 0), 10);
+        // GROUPS and BUILTIN\Administrators, deny-only (UAC's filtered
+        // token).
+        assert_eq!(rd32(&b, 0), 11);
         let first = (rd64(&b, 8) - base) as usize;
-        assert_eq!(first, 8 + 16 * 10);
+        assert_eq!(first, 8 + 16 * 11);
         assert_eq!(Sid::parse(&b[first..]), Some(Sid::new(1, &[0])));
         let b = query(7, &data, TOKEN_STATISTICS, base).unwrap();
         assert_eq!(b.len(), 56);
@@ -1085,7 +1213,7 @@ mod tests {
         let data = TokenData::boot_user().unwrap();
         let base = 0x2000;
         let b = query(1, &data, TOKEN_GROUPS_AND_PRIVILEGES, base).unwrap();
-        assert_eq!(rd32(&b, 0), 11);
+        assert_eq!(rd32(&b, 0), 12);
         assert_eq!(rd64(&b, 8), base + 56);
         assert_eq!(rd32(&b, 32), 5);
         let p = (rd64(&b, 40) - base) as usize;
