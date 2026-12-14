@@ -16,8 +16,9 @@
 //!   GAA_FLAG_SKIP_DNS_SERVER), its GUID name in braces, a friendly name
 //!   and a 6-byte MAC. AF_INET6 lists no IPv4 address.
 //! - GetAdaptersInfo: the same adapter (by index) has DhcpEnabled, the
-//!   same address and server, and a lease obtained before now that
-//!   ends after it began.
+//!   same address and server, and a lease obtained before now with an
+//!   expiry set (Windows keeps no order between the two: the check says
+//!   why).
 //! - NotifyAddrChange with an OVERLAPPED is ERROR_IO_PENDING and gives a
 //!   handle; CancelIPChangeNotify ends it (TRUE). The test waits for the
 //!   lease this way, as a program started before the network is up does:
@@ -446,10 +447,11 @@ fn run() -> Result<(), u32> {
     let now = (now / 10_000_000).saturating_sub(11_644_473_600);
     let (obtained, expires) = (u64_at(i, 688), u64_at(i, 696));
     c.ok(obtained != 0 && obtained <= now + 5, obtained)?;
-    // Not `expires > now`: Windows reports the lease it last recorded,
-    // which on a machine resumed from an image can have run out already
-    // (GitHub's Windows runner reports one that ended minutes before).
-    c.ok(expires > obtained, expires)?;
+    // Set, and no more: Windows does not keep LeaseExpires after
+    // LeaseObtained. On GitHub's Windows runner (Azure, whose leases run
+    // 2^32 seconds) it reports an expiry just before the time obtained,
+    // as a 32-bit sum would wrap, and so before now.
+    c.ok(expires != 0, expires)?;
 
     out(b"dhcp_test: address ");
     out_ip(address);
