@@ -135,6 +135,11 @@ pub mod tag {
     /// did (aarch64's console, interrupt controller, PCI and PSCI come from
     /// them). Optional.
     pub const FIRMWARE: u32 = 37;
+    /// The card's DHCP lease and its client's deadlines
+    /// (`handover::sockets::write_lease`), so the next kernel's client
+    /// goes on renewing it. Optional: a reader that skips it asks for an
+    /// address from scratch.
+    pub const LEASE: u32 = 38;
 }
 
 /// What a kept physical range is (KEPT section).

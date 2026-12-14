@@ -10814,10 +10814,39 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   on which AFD retries its pending address-change requests (iphlpapi's
   NotifyAddrChange, "Network interfaces"). Logged as `net: dhcp: lease
   A/P from S, gateway G, dns D, for N s` and `net: dhcp: lease lost`,
-  with `dhcp lease`/`dhcp lost` events. Not yet: the lease across a
-  kernel handover or a snapshot's resume (the next kernel keeps the
-  address and asks again from scratch), a renewal's new times (smoltcp
-  reports only a changed configuration).
+  with `dhcp lease`/`dhcp lost` events.
+  **Across a kernel handover** the lease goes on: the running kernel
+  writes it in the record's LEASE section (`tcp::carry_lease`,
+  `dhcp::Carried`: gala's `Lease`, the server's address, the card's MAC
+  and the client's renew, rebind and expiry deadlines on the monotonic
+  clock, which goes on across a handover; programs or not), and the next
+  kernel's `net::init` gives it to the card's new client before the
+  net thread starts (`dhcp::restore`, through smoltcp's
+  `Socket::restore`, a gala patch): the client is bound from its first
+  poll, the address and default route are on the card and the stack
+  holds the lease, so no DISCOVER is sent, the address never disappears
+  (the programs' carried connections keep their local address, no
+  address change is reported) and the client renews at the carried T1,
+  as the first kernel's would have. The other design, applying the
+  carried address and letting a fresh client ask again in the
+  background, was not taken: it sends a DISCOVER for an address already
+  held, restarts T1 from the new ACK and reports a lease "obtained" at
+  the handover, which is not what the server granted. Not kept (logged
+  `net: dhcp: the carried lease A/P is not kept (why); asking for an
+  address`, the client asks from scratch): a lease that expired before
+  the next kernel took it, one granted to another MAC, a damaged
+  address; without `net=dhcp` in the next kernel the static address
+  stands. Logged `net: dhcp: lease A/P from S carried from the previous
+  kernel, gateway G, dns D, N of M s left, renewing in R s` (event `dhcp
+  carried`); the running kernel logs `handover: carrying the DHCP lease
+  A/P (N of M s left)`. Scenario `handover_dhcp` (`dhcp_test
+  handover`: the same address, server, LeaseObtained and LeaseExpires
+  before and after). Not yet: the lease across a snapshot's resume (the
+  whole machine is restored, the client with it, but the guest's clocks
+  resume where they were saved: a lease whose real time ran out while
+  the snapshot lay is still taken as valid until the client's own
+  deadlines pass), a renewal's new times (smoltcp reports only a changed
+  configuration).
 - The card's link: virtio-net's status (VIRTIO_NET_F_STATUS, the
   configuration's `status` word; a device without the feature is always
   up; a USB adapter is too, its NetworkConnection notifications not yet
@@ -24079,6 +24108,7 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 34, 35 | NET, SOCKETS | REQUIRED, written only when a program holds a socket: "Sockets across a handover" |
 | 36 | STOPPED | the tick count when the programs were stopped (optional, written with programs): the pause GalaHandoverPause reports |
 | 37 | FIRMWARE | the ACPI RSDP's physical address (optional): the next kernel reads the MADT, MCFG, FADT and SPCR again (its CPUs, PCI, PSCI, clock tables; aarch64's console and GIC before `BootInfo`, `boot::note_handover`) |
+| 38 | LEASE | the card's DHCP lease and its client's renew, rebind and expiry deadlines (optional, written whenever the client holds a lease, programs or not): the next kernel's client goes on with it ("The stack", DHCP) |
 
 #### Memory
 
@@ -24456,8 +24486,9 @@ under TCG), never a reset. Host tests in `net::tcp`,
   listener refuses when full, as AFD's do); a connection (and whether its
   connect completed). The stack's own state (`carry_stack`/
   `adopt_stack`): the card's address configuration (IP, prefix,
-  gateway, MAC; gala's static configuration stands for a DHCP lease, and
-  the next kernel takes the carried one), the ephemeral port counter,
+  gateway, MAC: the static configuration or the DHCP lease's; the next
+  kernel puts the address on the card unless it holds it already, as
+  after taking the LEASE section over, "The stack"), the ephemeral port counter,
   and the connections their owner closed that are still finishing (FIN,
   TIME-WAIT). The neighbor (ARP) cache is not carried (smoltcp keeps it
   private; the first frame after the handover asks again: one round
@@ -24549,7 +24580,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 36 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 38 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is

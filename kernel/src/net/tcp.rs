@@ -991,17 +991,9 @@ impl Stack {
             Some(dhcpv4::Event::Deconfigured) => None,
         };
         use super::dhcp::{Dotted, DottedList};
-        eth.iface.routes_mut().remove_default_ipv4_route();
         match lease {
             Some(l) => {
-                let cidr = IpCidr::new(IpAddress::Ipv4(Ipv4Address::from(l.address)), l.prefix);
-                eth.iface.update_ip_addrs(|addrs| {
-                    addrs.clear();
-                    let _ = addrs.push(cidr);
-                });
-                if let Some(g) = l.gateway {
-                    let _ = eth.iface.routes_mut().add_default_ipv4_route(Ipv4Address::from(g));
-                }
+                apply_lease(eth, &l);
                 self.eth_ip = Some(l.address);
                 let gateway = l.gateway.unwrap_or([0; 4]);
                 info!(
@@ -1027,6 +1019,7 @@ impl Stack {
                 );
             }
             None => {
+                eth.iface.routes_mut().remove_default_ipv4_route();
                 eth.iface.update_ip_addrs(|addrs| addrs.clear());
                 let (address, prefix) = self.lease.map_or(([0; 4], 0), |l| (l.address, l.prefix));
                 self.eth_ip = None;
@@ -1056,6 +1049,90 @@ impl Stack {
             (a, b) => a.or(b).map(|d| d.total_millis()),
         }
     }
+}
+
+/// Puts lease `l` on the card: its address and default route (the old
+/// ones go).
+fn apply_lease(eth: &mut Iface<Card>, l: &super::dhcp::Lease) {
+    eth.iface.routes_mut().remove_default_ipv4_route();
+    let cidr = IpCidr::new(IpAddress::Ipv4(Ipv4Address::from(l.address)), l.prefix);
+    eth.iface.update_ip_addrs(|addrs| {
+        addrs.clear();
+        let _ = addrs.push(cidr);
+    });
+    if let Some(g) = l.gateway {
+        let _ = eth.iface.routes_mut().add_default_ipv4_route(Ipv4Address::from(g));
+    }
+}
+
+/// The card's client takes over the lease the previous kernel carried
+/// (`dhcp::restore`): bound to it, the address on the card, renewing at
+/// the carried T1. Returns the lease, or None (logged) when it is not
+/// kept and the client asks from scratch.
+fn adopt_lease(
+    eth: &mut Iface<Card>,
+    client: SocketHandle,
+    carried: &super::dhcp::Carried,
+    mac: [u8; 6],
+) -> Option<super::dhcp::Lease> {
+    use super::dhcp::{Dotted, DottedList};
+    let l = carried.lease;
+    let now_ns = time::monotonic_ns();
+    let socket = eth.sockets.get_mut::<dhcpv4::Socket>(client);
+    if let Err(e) = super::dhcp::restore(socket, carried, mac, now_ns) {
+        info!(
+            "net: dhcp: the carried lease {}/{} is not kept ({}); asking for an address",
+            Dotted(l.address),
+            l.prefix,
+            e.why()
+        );
+        crate::events::emit(
+            crate::events::Category::Net,
+            "dhcp not kept",
+            format_args!(
+                r#""address":"{}","prefix":{},"why":"{}""#,
+                Dotted(l.address),
+                l.prefix,
+                e.why()
+            ),
+        );
+        return None;
+    }
+    apply_lease(eth, &l);
+    let (left, renewal) = (carried.seconds_left(now_ns), carried.seconds_to_renewal(now_ns));
+    info!(
+        "net: dhcp: lease {}/{} from {} carried from the previous kernel, gateway {}, dns {}, \
+         {left} of {} s left, {} in {renewal} s",
+        Dotted(l.address),
+        l.prefix,
+        Dotted(l.server),
+        Dotted(l.gateway.unwrap_or([0; 4])),
+        DottedList(l.dns()),
+        l.seconds,
+        if carried.rebinding { "rebinding" } else { "renewing" },
+    );
+    crate::events::emit(
+        crate::events::Category::Net,
+        "dhcp carried",
+        format_args!(
+            r#""address":"{}","prefix":{},"server":"{}","seconds":{},"left":{left},"renewal":{renewal}"#,
+            Dotted(l.address),
+            l.prefix,
+            Dotted(l.server),
+            l.seconds
+        ),
+    );
+    Some(l)
+}
+
+/// The lease the card's client holds, to carry across a kernel handover
+/// (None: no DHCP, or no lease yet).
+pub fn carry_lease() -> Option<super::dhcp::Carried> {
+    let mut stack = STACK.lock();
+    let s = stack.as_mut()?;
+    let (handle, lease, eth) = (s.dhcp?, s.lease?, s.eth.as_mut()?);
+    let bound = eth.sockets.get_mut::<dhcpv4::Socket>(handle).bound()?;
+    Some(super::dhcp::Carried::of(&bound, &lease, s.eth_mac))
 }
 
 pub(super) fn with_stack<R>(
@@ -1137,8 +1214,13 @@ pub fn set_notify(hook: fn(u64)) {
 
 /// Starts the stack: loopback always, the card if `card` is given (its
 /// address from DHCP with `dhcp`, else the static one), and the `net`
-/// thread.
-pub fn start(card: Option<Card>, dhcp: bool) -> Result<(), NetError> {
+/// thread. `carried`: the lease the previous kernel's client held (a
+/// kernel handover), which the client takes over instead of asking.
+pub fn start(
+    card: Option<Card>,
+    dhcp: bool,
+    carried: Option<&super::dhcp::Carried>,
+) -> Result<(), NetError> {
     let lo = Iface::new(
         Loopback::new(),
         HardwareAddress::Ip,
@@ -1152,7 +1234,8 @@ pub fn start(card: Option<Card>, dhcp: bool) -> Result<(), NetError> {
         lo
     })
     .ok_or(NetError::NoMemory)?;
-    let (mut eth, mut eth_ip, mut eth_mac, mut client) = (None, None, [0; 6], None);
+    let (mut eth, mut eth_ip, mut eth_mac, mut client, mut lease) =
+        (None, None, [0; 6], None, None);
     if let Some(card) = card {
         eth_mac = card.mac();
         let mac = smoltcp::wire::EthernetAddress(eth_mac);
@@ -1164,7 +1247,12 @@ pub fn start(card: Option<Card>, dhcp: bool) -> Result<(), NetError> {
                 return Err(NetError::NoMemory);
             }
             // The stack's own: no entry, no bill, not counted.
-            client = Some(iface.sockets.add(socket));
+            let handle = iface.sockets.add(socket);
+            if let Some(c) = carried {
+                lease = adopt_lease(&mut iface, handle, c, eth_mac);
+                eth_ip = lease.map(|l| l.address);
+            }
+            client = Some(handle);
             eth = Some(iface);
         } else {
             let cidr = IpCidr::new(super::ADDRESS.into(), super::PREFIX);
@@ -1180,7 +1268,7 @@ pub fn start(card: Option<Card>, dhcp: bool) -> Result<(), NetError> {
         eth_ip,
         eth_mac,
         dhcp: client,
-        lease: None,
+        lease,
         link: true,
         entries: Vec::new(),
         lingering: Vec::new(),
@@ -1791,8 +1879,9 @@ pub struct CarriedEntry {
     pub kind: CarriedKind,
 }
 
-/// The card's address configuration (gala's static one stands for a
-/// DHCP lease: the next kernel keeps it).
+/// The card's address configuration (the static one, or a DHCP lease's
+/// address, prefix and gateway: the next kernel keeps the address; the
+/// lease itself goes in the record's LEASE section, `carry_lease`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CardConfig {
     pub ip: [u8; 4],
@@ -2078,10 +2167,11 @@ pub fn carry_entry(id: SocketId) -> Result<CarriedEntry, NetError> {
 /// the ephemeral port counter, the closing connections.
 pub fn carry_stack(stopped_ns: u64) -> Result<CarriedStack, NetError> {
     with_stack_quiet(|s| {
+        // A DHCP lease's prefix and gateway, else the static ones.
         let card = s.eth_ip.map(|ip| CardConfig {
             ip,
-            prefix: super::PREFIX,
-            gateway: super::GATEWAY.octets(),
+            prefix: s.lease.map_or(super::PREFIX, |l| l.prefix),
+            gateway: s.lease.map_or(super::GATEWAY.octets(), |l| l.gateway.unwrap_or([0; 4])),
             mac: s.eth_mac,
         });
         let mut lingering = Vec::new();
@@ -2118,8 +2208,12 @@ pub fn adopt_stack(c: &CarriedStack) -> Result<(), NetError> {
                     let _ = addrs.push(cidr);
                 });
                 eth.iface.routes_mut().remove_default_ipv4_route();
-                let _ =
-                    eth.iface.routes_mut().add_default_ipv4_route(Ipv4Address::from(card.gateway));
+                if card.gateway != [0; 4] {
+                    let _ = eth
+                        .iface
+                        .routes_mut()
+                        .add_default_ipv4_route(Ipv4Address::from(card.gateway));
+                }
                 s.eth_ip = Some(card.ip);
             }
         }

@@ -33,6 +33,15 @@
 //! lease times are 4-byte time_t, as Microsoft documents for 32-bit
 //! platforms (the struct's remarks: GetAdaptersInfo writes them so).
 //!
+//! With the argument `handover` (gala only: the `handover_dhcp`
+//! scenario), it then asks for a kernel handover (gala's test-only
+//! GalaRequestHandover), waits until it runs in the next kernel
+//! (GalaHandoverPause's generation) and reads GetAdaptersInfo again: the
+//! next kernel kept the lease, so the adapter has the same address and
+//! server and the same LeaseObtained and LeaseExpires (a fresh DHCP
+//! exchange would give a later LeaseObtained, and no address while it
+//! runs). Prints `dhcp_test: lease kept across the handover`.
+//!
 //! Prints `dhcp_test: address A/P gateway G dns D server S` and
 //! `dhcp_test: ok` (`wow64_dhcp_test: ...`), or exits with the number of
 //! the failing check. On gala the scenario boots it on QEMU's user
@@ -72,6 +81,10 @@ unsafe extern "system" {
     fn CreateEventW(attrs: *mut c_void, manual: i32, initial: i32, name: *const u16)
     -> *mut c_void;
     fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
+    fn GetCommandLineW() -> *const u16;
+    fn Sleep(ms: u32);
+    fn GetModuleHandleA(name: *const u8) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
 }
 
 #[cfg_attr(
@@ -439,7 +452,7 @@ fn each(first: *const u8) -> impl Iterator<Item = *const u8> {
     })
 }
 
-fn run() -> Result<(), u32> {
+fn run(handover: bool) -> Result<(), u32> {
     let mut c = Checks(0);
     let mut size = 0u32;
     // SAFETY: the calls' refusals, no memory written.
@@ -518,6 +531,51 @@ fn run() -> Result<(), u32> {
     c.ok(each(v6).all(|a| first_ipv4(ptr_at(a, AA_UNICAST)).is_none()), 0)?;
 
     // GetAdaptersInfo: the same adapter, DHCP on, its lease around now.
+    let lease = info_lease(index, &mut c)?;
+    c.ok(lease.address == address, 0)?;
+    c.ok(Some(lease.server) == server, 0)?;
+    let mut now = 0u64;
+    // SAFETY: an output of ours.
+    unsafe { GetSystemTimeAsFileTime(&mut now) };
+    let now = (now / 10_000_000).saturating_sub(11_644_473_600);
+    c.ok(lease.obtained != 0 && lease.obtained <= now + 5, lease.obtained)?;
+    // Set, and no more: Windows does not keep LeaseExpires after
+    // LeaseObtained. On GitHub's Windows runner (Azure, whose leases run
+    // 2^32 seconds) it reports an expiry just before the time obtained,
+    // as a 32-bit sum would wrap, and so before now.
+    c.ok(lease.expires != 0, lease.expires)?;
+
+    out(NAME);
+    out(b": address ");
+    out_ip(address);
+    out(b"/");
+    out(dec(prefix, &mut [0; 10]));
+    out(b" gateway ");
+    out_ip(gateway);
+    out(b" dns ");
+    out_ip(dns.unwrap_or([0; 4]));
+    out(b" server ");
+    out_ip(server.unwrap_or([0; 4]));
+    out(b"\r\n");
+    if handover {
+        across_handover(index, lease, &mut c)?;
+    }
+    Ok(())
+}
+
+/// What GetAdaptersInfo says of adapter `index`'s lease.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct InfoLease {
+    address: [u8; 4],
+    server: [u8; 4],
+    /// LeaseObtained and LeaseExpires (time_t).
+    obtained: u64,
+    expires: u64,
+}
+
+/// GetAdaptersInfo's entry for adapter `index`: DHCP on, its address,
+/// server and lease times.
+fn info_lease(index: u32, c: &mut Checks) -> Result<InfoLease, u32> {
     let mut size = 0u32;
     // SAFETY: the sizing call.
     let r = unsafe { GetAdaptersInfo(core::ptr::null_mut(), &mut size) };
@@ -536,38 +594,170 @@ fn run() -> Result<(), u32> {
     // SAFETY: inside the IP_ADAPTER_INFO.
     let (listed, listed_server) =
         unsafe { (parse_dotted(i.add(INFO_ADDRESS)), parse_dotted(i.add(INFO_DHCP_SERVER))) };
-    c.ok(listed == Some(address), 0)?;
-    c.ok(listed_server == server, 0)?;
-    let mut now = 0u64;
-    // SAFETY: an output of ours.
-    unsafe { GetSystemTimeAsFileTime(&mut now) };
-    let now = (now / 10_000_000).saturating_sub(11_644_473_600);
-    let (obtained, expires) = (lease_at(i, INFO_LEASE_OBTAINED), lease_at(i, INFO_LEASE_EXPIRES));
-    c.ok(obtained != 0 && obtained <= now + 5, obtained)?;
-    // Set, and no more: Windows does not keep LeaseExpires after
-    // LeaseObtained. On GitHub's Windows runner (Azure, whose leases run
-    // 2^32 seconds) it reports an expiry just before the time obtained,
-    // as a 32-bit sum would wrap, and so before now.
-    c.ok(expires != 0, expires)?;
+    c.ok(listed.is_some(), 0)?;
+    c.ok(listed_server.is_some(), 0)?;
+    Ok(InfoLease {
+        address: listed.unwrap_or([0; 4]),
+        server: listed_server.unwrap_or([0; 4]),
+        obtained: lease_at(i, INFO_LEASE_OBTAINED),
+        expires: lease_at(i, INFO_LEASE_EXPIRES),
+    })
+}
 
+/// How long the program waits for the handover it asked for: one under
+/// TCG takes seconds; ten minutes means none came.
+const HANDOVER_WAIT_MS: u32 = 600_000;
+
+/// Asks for a kernel handover, waits until this runs in the next kernel
+/// and checks the adapter kept its lease: the same address, server and
+/// lease times (a lease asked for again would be obtained later).
+fn across_handover(index: u32, before: InfoLease, c: &mut Checks) -> Result<(), u32> {
+    let generation = handover_pause(c)?;
+    c.eq(request_handover().into(), 0)?;
+    let mut waited = 0;
+    while handover_pause(c)? == generation {
+        c.ok(waited < HANDOVER_WAIT_MS, waited.into())?;
+        // SAFETY: plain call.
+        unsafe { Sleep(100) };
+        waited += 100;
+    }
     out(NAME);
-    out(b": address ");
-    out_ip(address);
-    out(b"/");
-    out(dec(prefix, &mut [0; 10]));
-    out(b" gateway ");
-    out_ip(gateway);
-    out(b" dns ");
-    out_ip(dns.unwrap_or([0; 4]));
-    out(b" server ");
-    out_ip(server.unwrap_or([0; 4]));
-    out(b"\r\n");
+    out(b": in the next kernel\r\n");
+    let after = info_lease(index, c)?;
+    c.ok(after.address == before.address, u32::from_be_bytes(after.address).into())?;
+    c.ok(after.server == before.server, u32::from_be_bytes(after.server).into())?;
+    c.eq(after.obtained, before.obtained)?;
+    c.eq(after.expires, before.expires)?;
+    out(NAME);
+    out(b": lease kept across the handover\r\n");
     Ok(())
+}
+
+/// GalaRequestHandover (gala's test-only service 0x7f5a).
+fn request_handover() -> u32 {
+    let status: u32;
+    // SAFETY: a system call with no arguments; the registers it may
+    // change are declared.
+    #[cfg(not(target_arch = "x86"))]
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!(
+            "syscall",
+            inout("eax") 0x7f5au32 => status,
+            inout("r10") 0usize => _,
+            lateout("rcx") _,
+            lateout("rdx") _,
+            lateout("r8") _,
+            lateout("r9") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+        // ARM64: the number in the SVC's immediate, the result in x0, the
+        // other volatile registers the kernel's to change (ntrt's stubs).
+        #[cfg(target_arch = "aarch64")]
+        {
+            let x0: u64;
+            core::arch::asm!("svc #0x7f5a", inlateout("x0") 0u64 => x0, clobber_abi("C"));
+            status = x0 as u32;
+        }
+    };
+    // x86 (`wow64_dhcp_test`): gala's test services have no 32-bit
+    // entry, and its scenario asks for no handover:
+    // STATUS_NOT_IMPLEMENTED if one is asked for.
+    #[cfg(target_arch = "x86")]
+    {
+        status = 0xc000_0002;
+    }
+    status
+}
+
+/// GalaHandoverPause (gala's test-only service 0x7f5b): the kernel's
+/// generation.
+fn handover_pause(c: &mut Checks) -> Result<u64, u32> {
+    #[cfg_attr(target_arch = "x86", allow(unused_mut))]
+    let mut info = [0u64; 2];
+    let status: u32;
+    // SAFETY: a system call writing 16 bytes to `info`; the registers it
+    // may change are declared.
+    #[cfg(not(target_arch = "x86"))]
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!(
+            "syscall",
+            inout("eax") 0x7f5bu32 => status,
+            inout("r10") info.as_mut_ptr() => _,
+            lateout("rcx") _,
+            lateout("rdx") _,
+            lateout("r8") _,
+            lateout("r9") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+        // ARM64: as `request_handover`, the buffer in x0.
+        #[cfg(target_arch = "aarch64")]
+        {
+            let x0: u64;
+            core::arch::asm!(
+                "svc #0x7f5b",
+                inlateout("x0") info.as_mut_ptr() as u64 => x0,
+                clobber_abi("C"),
+            );
+            status = x0 as u32;
+        }
+    };
+    // x86 (`wow64_dhcp_test`): gala's test services have no 32-bit
+    // entry, and its scenario asks for no handover:
+    // STATUS_NOT_IMPLEMENTED if one is asked for.
+    #[cfg(target_arch = "x86")]
+    {
+        status = 0xc000_0002;
+    }
+    c.eq(status.into(), 0)?;
+    Ok(info[0])
+}
+
+/// Whether the command line's last word is `word`.
+fn last_arg_is(word: &str) -> bool {
+    // SAFETY: GetCommandLineW's string is NUL-terminated and stays.
+    let cmd = unsafe {
+        let p = GetCommandLineW();
+        let mut len = 0;
+        while *p.add(len) != 0 {
+            len += 1;
+        }
+        core::slice::from_raw_parts(p, len)
+    };
+    let mut end = cmd.len();
+    while end > 0 && cmd[end - 1] == u16::from(b' ') {
+        end -= 1;
+    }
+    let word = word.as_bytes();
+    end > word.len()
+        && cmd[end - word.len() - 1] == u16::from(b' ')
+        && cmd[end - word.len()..end].iter().zip(word).all(|(&a, &b)| a == u16::from(b))
+}
+
+/// Whether this runs on gala: no ntdll is loaded, or the loaded one is
+/// gala's (it exports GalaConsoleCreate). Elsewhere gala's own services
+/// are not called.
+fn on_gala() -> bool {
+    // SAFETY: NUL-terminated names.
+    unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        ntdll.is_null() || !GetProcAddress(ntdll, c"GalaConsoleCreate".as_ptr().cast()).is_null()
+    }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mainCRTStartup() -> ! {
-    let code = match run() {
+    let handover = last_arg_is("handover");
+    if handover && !on_gala() {
+        out(NAME);
+        out(b": skipped (GalaRequestHandover is gala's own)\r\n");
+        // SAFETY: ends the process.
+        unsafe { ExitProcess(0) }
+    }
+    let code = match run(handover) {
         Ok(()) => {
             out(NAME);
             out(b": ok\r\n");

@@ -1758,15 +1758,20 @@ waits on DR):
    down and comes back (virtio-net's link status): the lease given up
    and asked for again, the adapter down in between, NotifyAddrChange
    completing each time (`dhcp_link_test`, QEMU's `set_link` from the
-   scenario's `LINK_STEPS`). Left: an interface that comes and goes (a USB adapter
+   scenario's `LINK_STEPS`). The lease across a kernel handover (the
+   record's LEASE section: the next kernel's client is bound to it from
+   its first poll and renews at the carried T1; the address never
+   disappears; `handover_dhcp`). Left: an interface that comes and goes (a USB adapter
    unplugged, its link state from its notifications; the dynamic
    interface list the stack and `GALA_NETWORK_INTERFACES` assume away);
    a static address taken away while the link is down, as Windows does;
    a renewal's new lease
    times (smoltcp reports only a changed configuration); the lease
-   across a handover or a snapshot's resume, with the clock's jump (R9,
-   SN: the next kernel keeps the address and asks again from scratch
-   today). The images ask for DHCP (`cargo
+   across a snapshot's resume, with the clock's jump (SN: the whole
+   machine comes back, the client still bound, but the guest's clocks
+   resume where they were saved, so a lease whose real time ran out
+   meanwhile is taken as valid until its deadlines pass on the guest's
+   clock). The images ask for DHCP (`cargo
    xtask iso`'s demo and the release tree an installed gala boots with
    carry `net=dhcp`), as a physical PC's network needs; static
    addressing stays what the scenarios use.

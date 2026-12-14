@@ -9802,6 +9802,28 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // WF layer 1, R9: the DHCP lease across a kernel handover. The
+        // program reads its lease, asks for a handover and reads it again
+        // in the next kernel: the same address and lease times, because
+        // the next kernel took the lease over (the LEASE section) and
+        // its client renews it at T1 as the first would have, instead of
+        // asking for an address from scratch.
+        name: "handover_dhcp",
+        cmdline: "qemu_exit handover=1 net=dhcp run=dhcp_test.exe args=handover",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2",
+            "dhcp_test: address 10.0.3.15/24 gateway 10.0.3.2 dns 10.0.3.3 server 10.0.3.2",
+            "handover: generation 1 (from generation 0)",
+            "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2 carried from the previous kernel",
+            "handover: resumed process dhcp_test.exe",
+            "dhcp_test: in the next kernel",
+            "dhcp_test: lease kept across the handover",
+            "dhcp_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // P1 (Elasticsearch): keyed events (the JDK's wepoll selector).
         name: "keyed_event_test",
         cmdline: "qemu_exit run=keyed_event_test.exe",
@@ -13061,7 +13083,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 37 section kinds; with programs)",
+             extended state 0xe7, 38 section kinds; with programs)",
             "handover: carrying 1 process(es), 10 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
@@ -13112,14 +13134,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 36 section kinds; with programs)",
+             extended state 0xe7, 37 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 3; this \
              kernel writes version 4, which needs a reader of version 4",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 36 section kinds)",
+             extended state 0xe7, 37 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -17630,6 +17652,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_net", "handover_net_test"),
     ("handover_net_uefi", "handover_net_test"),
     ("handover_net_self", "handover_net_test"),
+    ("handover_dhcp", "dhcp_test"),
     ("udp_echo", "udp_test"),
     ("handover_k32_twice", "handover_k32_test"),
     ("handover_upgrade", "handover_k32_test"),
@@ -25323,7 +25346,7 @@ fn add_card(cmd: &mut Command) {
 /// it, so the scenario works only with the address DHCP gave
 /// (`add_dhcp_card`; ROADMAP WF layer 1).
 const DHCP_SCENARIOS: &[&str] =
-    &["dhcp_test", "wow64_dhcp_test", "dhcp_link_test", "netprofm_dhcp"];
+    &["dhcp_test", "wow64_dhcp_test", "dhcp_link_test", "netprofm_dhcp", "handover_dhcp"];
 
 /// Monitor commands a scenario's run sends when its serial log first has
 /// a line: `(scenario, [(line, command)])`, in order, each once the one

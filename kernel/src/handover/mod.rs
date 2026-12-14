@@ -373,6 +373,13 @@ pub fn go(info: &BootInfo, cmdline: &Cmdline) -> HandoverError {
     e
 }
 
+/// The DHCP lease the previous kernel carried (its LEASE section), for
+/// `net::init`: the card's client takes it over before it would ask.
+pub fn carried_lease(info: &BootInfo) -> Option<crate::net::dhcp::Carried> {
+    let r = info.handover.as_ref()?;
+    r.record.section(tag::LEASE).map(|mut s| sockets::read_lease(&mut s))
+}
+
 /// After the files are there (`nt::init`, boot modules, `persist`): the
 /// programs the previous kernel handed over resume.
 pub fn resume_programs(info: &BootInfo) {
@@ -491,7 +498,18 @@ fn prepare_and_go(
         bsp_lapic_id: cpus.first().map_or(0, |c| c.1),
         bitmap: (bitmap.phys(), bitmap.len()),
         programs,
+        lease: crate::net::tcp::carry_lease(),
     };
+    if let Some(c) = &state.lease {
+        let now_ns = crate::time::monotonic_ns();
+        crate::info!(
+            "handover: carrying the DHCP lease {}/{} ({} of {} s left)",
+            crate::net::dhcp::Dotted(c.lease.address),
+            c.lease.prefix,
+            c.seconds_left(now_ns),
+            c.lease.seconds
+        );
+    }
     let draft = state.encode(&map, (0, 0))?;
     if let Err(m) = version::check_record(&draft, to.target) {
         bitmap.free();
@@ -566,6 +584,9 @@ struct State<'a> {
     bsp_lapic_id: u32,
     bitmap: (u64, u64),
     programs: Option<&'a carry::Programs>,
+    /// The card's DHCP lease, taken once (the draft and the record hold
+    /// the same).
+    lease: Option<crate::net::dhcp::Carried>,
 }
 
 impl State<'_> {
@@ -633,6 +654,11 @@ impl State<'_> {
                 w.section(tag::STOPPED, version::writes(tag::STOPPED), 0)?;
                 w.u64(ticks)?;
             }
+        }
+        // The DHCP lease, programs or not (the next kernel's client goes
+        // on with it).
+        if let Some(c) = &self.lease {
+            sockets::write_lease(&mut w, c)?;
         }
         // The firmware's tables, by physical address (each kernel's HHDM
         // offset is its own).

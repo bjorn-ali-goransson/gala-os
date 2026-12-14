@@ -29,6 +29,15 @@
 //! unsent bytes (blobs). Absent optional values are written as all ones.
 //! A DATAGRAM entry: the sender's address, then the payload (a blob).
 //!
+//! LEASE (optional, version 1; written whenever the card's DHCP client
+//! holds a lease, programs or not): the lease (address, prefix, whether
+//! there is a gateway and the gateway, the server's identifier and
+//! address, the DNS servers' count and three slots, when it was obtained
+//! (NT system time), its lifetime), the card's MAC (8 bytes, zero
+//! padded), then the client's renew, rebind and expiry deadlines
+//! (monotonic ns) and whether it is rebinding. A reader that skips it asks
+//! for an address from scratch.
+//!
 //! Versions of SOCKETS: 1 (TCP); 2 adds UDP sockets (transport 2, socket
 //! kind UDP, the datagram part at the end of the entry) and the requests
 //! RECV_FROM and SEND_TO (their fields after the endpoints table). A
@@ -47,6 +56,7 @@ use super::record::{REQUIRED, Reader, Writer, tag};
 use super::version;
 use crate::mm::heap::{AllocError, TryVec};
 use crate::net::Ip;
+use crate::net::dhcp;
 use crate::net::tcp::{Addr, CardConfig, CarriedConn, CarriedEntry, CarriedKind, CarriedStack};
 
 /// What a CONNECTION entry is to its socket.
@@ -276,6 +286,68 @@ pub fn read_net(r: &mut Reader<'_>) -> Result<CarriedStack, AllocError> {
         s.lingering.try_push(c)?;
     }
     Ok(s)
+}
+
+/// The LEASE section: the card's DHCP lease and its client's deadlines.
+pub fn write_lease(w: &mut Writer, c: &dhcp::Carried) -> Result<(), AllocError> {
+    w.section(tag::LEASE, version::writes(tag::LEASE), 0)?;
+    let l = &c.lease;
+    w.u32(ip_u32(l.address))?;
+    w.u32(u32::from(l.prefix))?;
+    w.u32(u32::from(l.gateway.is_some()))?;
+    w.u32(ip_u32(l.gateway.unwrap_or([0; 4])))?;
+    w.u32(ip_u32(l.server))?;
+    w.u32(ip_u32(c.server_address))?;
+    w.u32(l.dns_count as u32)?;
+    for d in l.dns {
+        w.u32(ip_u32(d))?;
+    }
+    w.u64(l.obtained)?;
+    w.u32(l.seconds)?;
+    w.bytes(&c.mac)?;
+    w.bytes(&[0, 0])?;
+    w.u64(c.renew_ns)?;
+    w.u64(c.rebind_ns)?;
+    w.u64(c.expires_ns)?;
+    w.u32(u32::from(c.rebinding))
+}
+
+/// Reads the LEASE section.
+pub fn read_lease(r: &mut Reader<'_>) -> dhcp::Carried {
+    let address = r.u32().to_le_bytes();
+    let prefix = r.u32().min(32) as u8;
+    let has_gateway = r.u32() != 0;
+    let gateway = r.u32().to_le_bytes();
+    let server = r.u32().to_le_bytes();
+    let server_address = r.u32().to_le_bytes();
+    let dns_count = (r.u32() as usize).min(dhcp::MAX_DNS);
+    let mut dns = [[0; 4]; dhcp::MAX_DNS];
+    for d in &mut dns {
+        *d = r.u32().to_le_bytes();
+    }
+    let obtained = r.u64();
+    let seconds = r.u32();
+    let mac: [u8; 8] = r.array();
+    let mut c = dhcp::Carried {
+        lease: dhcp::Lease {
+            address,
+            prefix,
+            gateway: has_gateway.then_some(gateway),
+            server,
+            dns,
+            dns_count,
+            obtained,
+            seconds,
+        },
+        server_address,
+        mac: [0; 6],
+        renew_ns: r.u64(),
+        rebind_ns: r.u64(),
+        expires_ns: r.u64(),
+        rebinding: r.u32() != 0,
+    };
+    c.mac.copy_from_slice(&mac[..6]);
+    c
 }
 
 /// A pending AFD request, objects by id.
@@ -766,6 +838,47 @@ mod tests {
             stopped_ns: 7_000_000_000,
             lingering: [conn(4)].into_iter().collect(),
         }
+    }
+
+    fn lease() -> dhcp::Carried {
+        dhcp::Carried {
+            lease: dhcp::Lease {
+                address: [10, 0, 3, 15],
+                prefix: 24,
+                gateway: Some([10, 0, 3, 2]),
+                server: [10, 0, 3, 2],
+                dns: [[10, 0, 3, 3], [8, 8, 8, 8], [0; 4]],
+                dns_count: 2,
+                obtained: 133_000_000_000_000_000,
+                seconds: 86400,
+            },
+            server_address: [10, 0, 3, 1],
+            mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56],
+            renew_ns: 43_200_000_000_000,
+            rebind_ns: 75_600_000_000_000,
+            expires_ns: 86_400_000_000_000,
+            rebinding: true,
+        }
+    }
+
+    #[test]
+    fn lease_round_trip() {
+        let mut w = Writer::new(1).unwrap();
+        write_lease(&mut w, &lease()).unwrap();
+        let mut no_gateway = lease();
+        no_gateway.lease.gateway = None;
+        let bytes = w.finish().unwrap();
+        let rec = record::parse(&bytes).unwrap();
+        assert_eq!(read_lease(&mut rec.section(tag::LEASE).unwrap()), lease());
+        // Optional, at this kernel's version.
+        let s = rec.sections().flatten().next().unwrap();
+        assert_eq!(s.flags & REQUIRED, 0);
+        assert_eq!(s.version, version::writes(tag::LEASE));
+        let mut w = Writer::new(1).unwrap();
+        write_lease(&mut w, &no_gateway).unwrap();
+        let bytes = w.finish().unwrap();
+        let rec = record::parse(&bytes).unwrap();
+        assert_eq!(read_lease(&mut rec.section(tag::LEASE).unwrap()), no_gateway);
     }
 
     fn record() -> Vec<u8> {
