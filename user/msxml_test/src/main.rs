@@ -166,6 +166,13 @@ unsafe extern "system" {
         iid: *const Guid,
         out: *mut Obj,
     ) -> HResult;
+    fn CoGetClassObject(
+        clsid: *const Guid,
+        context: u32,
+        reserved: *mut c_void,
+        iid: *const Guid,
+        out: *mut Obj,
+    ) -> HResult;
     fn CoUninitialize();
 }
 
@@ -213,6 +220,7 @@ const CLSID_FREETHREADEDDOMDOCUMENT60: Guid =
     guid(0x88d9_6a06, 0xf192, 0x11d4, [0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5]);
 const IID_IUNKNOWN: Guid = guid(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 const IID_IDISPATCH: Guid = guid(0x0002_0400, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+const IID_ICLASSFACTORY: Guid = guid(1, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 const IID_IXMLDOMNODE: Guid = guid(0x2933_bf80, 0x7b36, 0x11d2, DOM_D4);
 const IID_IXMLDOMDOCUMENT: Guid = guid(0x2933_bf81, 0x7b36, 0x11d2, DOM_D4);
 const IID_IXMLDOMDOCUMENT2: Guid = guid(0x2933_bf95, 0x7b36, 0x11d2, DOM_D4);
@@ -327,6 +335,7 @@ macro_rules! call {
 mod mutation;
 mod schema;
 mod typed;
+mod writer;
 mod xslt;
 
 fn release(obj: Obj) {
@@ -359,6 +368,32 @@ impl Line {
             }
         }
         self
+    }
+
+    /// A BSTR, as the characters it holds: the ones that are not
+    /// printable ASCII go in as escapes, so a line stays one line.
+    fn bstr(mut self, s: Bstr) -> Self {
+        if s.is_null() {
+            return self.s(b"(null)");
+        }
+        self = self.s(b"\"");
+        let mut at = 0;
+        loop {
+            // SAFETY: a NUL-terminated string from a COM object.
+            let unit = unsafe { *s.add(at) };
+            if unit == 0 {
+                break;
+            }
+            self = match unit {
+                0x0d => self.s(b"\\r"),
+                0x0a => self.s(b"\\n"),
+                0x09 => self.s(b"\\t"),
+                0x20..=0x7e => self.s(&[unit as u8]),
+                _ => self.s(b"\\u").hex(u64::from(unit)),
+            };
+            at += 1;
+        }
+        self.s(b"\"")
     }
 
     fn dec(self, v: u64) -> Self {
@@ -1413,6 +1448,8 @@ fn run() -> Result<(), u32> {
     mutation::section("free-threaded");
     free_threaded(&mut c)?;
     xslt::xslt(&mut c)?;
+    mutation::section("writer");
+    writer::writer(&mut c)?;
     release(doc);
     // SAFETY: plain call.
     unsafe { CoUninitialize() };

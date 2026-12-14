@@ -6,22 +6,17 @@ gala_stubs::unimplemented_exports!("user32.dll":
     ChangeDisplaySettingsExW
     ChildWindowFromPoint
     ChildWindowFromPointEx
-    CreateCaret
     DdeCreateDataHandle
     DdeFreeDataHandle
     DdeGetData
     DdeNameService
     DdePostAdvise
     DdeQueryStringW
-    DestroyCaret
     DrawStateW
     ExitWindowsEx
     GetProcessDefaultLayout
-    HideCaret
     LoadCursorFromFileW
     SetCaretBlinkTime
-    SetCaretPos
-    ShowCaret
     ValidateRgn
     keybd_event
     mouse_event

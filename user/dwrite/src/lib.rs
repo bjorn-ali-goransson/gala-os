@@ -319,7 +319,7 @@ static GDI_INTEROP_VTBL: VTable<12> = VTable([
     interop_CreateFontFromLOGFONT as *const (),
     logfont::interop_ConvertFontToLOGFONT as *const (),
     logfont::interop_ConvertFontFaceToLOGFONT as *const (),
-    interop_CreateFontFaceFromHdc as *const (),
+    logfont::interop_CreateFontFaceFromHdc as *const (),
     interop_CreateBitmapRenderTarget as *const (),
     interop1_CreateFontFromLOGFONT as *const (),
     interop1_GetFontSignature_face as *const (),
@@ -1079,7 +1079,6 @@ not_impl! {
     factory7_GetSystemFontSet as "IDWriteFactory7::GetSystemFontSet"
     factory7_GetSystemFontCollection as "IDWriteFactory7::GetSystemFontCollection"
     interop_CreateFontFromLOGFONT as "IDWriteGdiInterop::CreateFontFromLOGFONT"
-    interop_CreateFontFaceFromHdc as "IDWriteGdiInterop::CreateFontFaceFromHdc"
     interop_CreateBitmapRenderTarget as "IDWriteGdiInterop::CreateBitmapRenderTarget"
     interop1_CreateFontFromLOGFONT as "IDWriteGdiInterop1::CreateFontFromLOGFONT(collection)"
     interop1_GetFontSignature_face as "IDWriteGdiInterop1::GetFontSignature(face)"

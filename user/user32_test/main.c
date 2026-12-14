@@ -2426,6 +2426,87 @@ static void dpi_hosting(void) {
 }
 
 
+/* The caret, as Windows answers for it. A thread has one: a window owns
+ * it, it has a size and a position, and the position outlives the caret
+ * itself. Every call but GetCaretPos fails when the thread has not got
+ * one, with ERROR_ACCESS_DENIED; GetCaretPos answers for a thread
+ * without one and refuses only a NULL point (ERROR_NOACCESS). Word's
+ * OART.DLL asks for GetCaretPos as Word builds its window. */
+static void caret(void) {
+    HWND window = CreateWindowExW(0, L"User32TestHooks", L"caret one", WS_OVERLAPPEDWINDOW, 0, 0,
+                                  200, 100, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    HWND other = CreateWindowExW(0, L"User32TestHooks", L"caret two", WS_OVERLAPPEDWINDOW, 0, 0,
+                                 200, 100, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    POINT p;
+    CHECK(window != NULL && other != NULL);
+
+    /* Before the thread has a caret. */
+    p.x = -1;
+    p.y = -1;
+    SetLastError(0);
+    CHECK(GetCaretPos(&p));
+    CHECK(p.x == 0 && p.y == 0);
+    SetLastError(0);
+    CHECK(!SetCaretPos(5, 6) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0);
+    CHECK(!ShowCaret(window) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0);
+    CHECK(!HideCaret(window) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0);
+    CHECK(!DestroyCaret() && GetLastError() == ERROR_ACCESS_DENIED);
+
+    /* One of its own: created at the origin, and moved. */
+    CHECK(CreateCaret(window, NULL, 2, 16));
+    CHECK(GetCaretPos(&p) && p.x == 0 && p.y == 0);
+    CHECK(SetCaretPos(5, 6));
+    CHECK(GetCaretPos(&p) && p.x == 5 && p.y == 6);
+
+    /* Showing and hiding: the owner's calls are taken, NULL means the
+     * window that owns it, and a window that does not own the caret
+     * cannot show it -- Windows fails that one without touching the last
+     * error, so only the answer is asserted. */
+    CHECK(ShowCaret(window));
+    CHECK(ShowCaret(window));
+    CHECK(HideCaret(window));
+    CHECK(HideCaret(NULL));
+    CHECK(!ShowCaret(other));
+    CHECK(ShowCaret(NULL));
+
+    /* Another window's caret takes it over, and keeps where it was. */
+    CHECK(CreateCaret(other, NULL, 3, 17));
+    CHECK(GetCaretPos(&p) && p.x == 5 && p.y == 6);
+    CHECK(SetCaretPos(7, 8));
+    CHECK(GetCaretPos(&p) && p.x == 7 && p.y == 8);
+
+    /* Destroyed: the position is still answered for, and nothing moves
+     * it any more. */
+    CHECK(DestroyCaret());
+    CHECK(GetCaretPos(&p) && p.x == 7 && p.y == 8);
+    SetLastError(0);
+    CHECK(!SetCaretPos(9, 10) && GetLastError() == ERROR_ACCESS_DENIED);
+
+    /* A window that is none, nowhere to put the position, and a caret of
+     * no size (which is allowed, and keeps the position). */
+    SetLastError(0);
+    CHECK(!CreateCaret(NULL, NULL, 2, 16));
+    CHECK(GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    SetLastError(0);
+    CHECK(!CreateCaret((HWND)0x1234, NULL, 2, 16));
+    CHECK(GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    SetLastError(0);
+    CHECK(!GetCaretPos(NULL));
+    CHECK(GetLastError() == ERROR_NOACCESS);
+    CHECK(CreateCaret(window, NULL, 0, 0));
+    CHECK(GetCaretPos(&p) && p.x == 7 && p.y == 8);
+    CHECK(DestroyCaret());
+
+    /* The blink time, which has been answered all along. */
+    CHECK(GetCaretBlinkTime() == 530);
+
+    CHECK(DestroyWindow(window));
+    CHECK(DestroyWindow(other));
+}
+
 int main(void) {
     style_bits();
     print_window();
@@ -2457,6 +2538,7 @@ int main(void) {
     menus();
     children();
     icons();
+    caret();
     HWND zw = CreateWindowExW(0, L"User32TestHooks", L"zoom", WS_OVERLAPPEDWINDOW, 30, 40, 300, 200, NULL, NULL,
                               GetModuleHandleW(NULL), NULL);
     RECT wa, zr;

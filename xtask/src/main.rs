@@ -301,6 +301,7 @@ const USER_DLLS: &[Dll] = &[
     Dll { package: "winspool", file: "winspool.drv", exported_as: "testwinspool.drv" },
     // DWrite.dll: chrome.dll imports it (BR).
     Dll { package: "dwrite", file: "dwrite.dll", exported_as: "testdwrite.dll" },
+    Dll { package: "usp10", file: "usp10.dll", exported_as: "testusp10.dll" },
     // shcore.dll: the DPI scaling API set (BR).
     Dll { package: "shcore", file: "shcore.dll", exported_as: "testshcore.dll" },
     // dwmapi, wtsapi32, imm32: what chrome.dll asks of them (BR).
@@ -375,6 +376,14 @@ const USER_DLLS: &[Dll] = &[
     // tables (mlang_test; MSO asks for its class on the way to laying
     // text out).
     Dll { package: "mlang", file: "mlang.dll", exported_as: "testmlang.dll" },
+    // netprofm.dll: the Network List Manager, the class
+    // NetworkListManager (netprofm_test; Word asks for its class object
+    // while it starts up and dies of an unregistered class).
+    Dll { package: "netprofm", file: "netprofm.dll", exported_as: "testnetprofm.dll" },
+    // wbemprox.dll: WMI's locator, the class WbemLocator (wbemprox_test;
+    // Word asks for its class object while it starts up and dies of an
+    // unregistered class).
+    Dll { package: "wbemprox", file: "wbemprox.dll", exported_as: "testwbemprox.dll" },
     // windows.storage.dll: the Windows Runtime class
     // ProtectionPolicyManager, which Windows registers from this DLL and
     // Word's start-up asks for (combase_test).
@@ -1857,6 +1866,13 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_wininet_test", "x86/secur32.dll", "Windows/SysWOW64"),
     ("wow64_wininet_test", "x86/schannel.dll", "Windows/SysWOW64"),
     ("wow64_wininet_test", "user/bin/wow64_wininet_test.exe", "gala"),
+    ("usp10_test", "ntdll.dll", "Windows/System32"),
+    ("usp10_test", "kernel32.dll", "Windows/System32"),
+    ("usp10_test", "msvcrt.dll", "Windows/System32"),
+    ("usp10_test", "user32.dll", "Windows/System32"),
+    ("usp10_test", "gdi32.dll", "Windows/System32"),
+    ("usp10_test", "usp10.dll", "Windows/System32"),
+    ("usp10_test", "user/bin/usp10_test.exe", "gala"),
     ("gdi32_test", "ntdll.dll", "Windows/System32"),
     ("gdi32_test", "kernel32.dll", "Windows/System32"),
     ("gdi32_test", "msvcrt.dll", "Windows/System32"),
@@ -1929,6 +1945,41 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // imported: it is here because the registry points at it.
     ("mlang_test", "mlang.dll", "Windows/System32"),
     ("mlang_test", "user/bin/mlang_test.exe", "gala"),
+    ("netprofm_test", "ntdll.dll", "Windows/System32"),
+    ("netprofm_test", "kernel32.dll", "Windows/System32"),
+    ("netprofm_test", "msvcrt.dll", "Windows/System32"),
+    ("netprofm_test", "ole32.dll", "Windows/System32"),
+    ("netprofm_test", "advapi32.dll", "Windows/System32"),
+    ("netprofm_test", "bcryptprimitives.dll", "Windows/System32"),
+    // netprofm.dll is loaded by the class CoGetClassObject asks for, not
+    // imported: it is here because the registry points at it.
+    ("netprofm_test", "netprofm.dll", "Windows/System32"),
+    ("netprofm_test", "user/bin/netprofm_test.exe", "gala"),
+    ("wbemprox_test", "ntdll.dll", "Windows/System32"),
+    ("wbemprox_test", "kernel32.dll", "Windows/System32"),
+    ("wbemprox_test", "msvcrt.dll", "Windows/System32"),
+    ("wbemprox_test", "ole32.dll", "Windows/System32"),
+    ("wbemprox_test", "oleaut32.dll", "Windows/System32"),
+    ("wbemprox_test", "advapi32.dll", "Windows/System32"),
+    ("wbemprox_test", "bcryptprimitives.dll", "Windows/System32"),
+    // wbemprox.dll is loaded by the class CoGetClassObject asks for, not
+    // imported: it is here because the registry points at it.
+    ("wbemprox_test", "wbemprox.dll", "Windows/System32"),
+    ("wbemprox_test", "user/bin/wbemprox_test.exe", "gala"),
+    ("msctf_test", "ntdll.dll", "Windows/System32"),
+    ("msctf_test", "kernel32.dll", "Windows/System32"),
+    ("msctf_test", "msvcrt.dll", "Windows/System32"),
+    ("msctf_test", "ole32.dll", "Windows/System32"),
+    ("msctf_test", "oleaut32.dll", "Windows/System32"),
+    ("msctf_test", "advapi32.dll", "Windows/System32"),
+    ("msctf_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("msctf_test", "user32.dll", "Windows/System32"),
+    ("msctf_test", "gdi32.dll", "Windows/System32"),
+    ("msctf_test", "imm32.dll", "Windows/System32"),
+    // msctf.dll is loaded twice over: imported for the input scope
+    // functions, and by the class the registry points at.
+    ("msctf_test", "msctf.dll", "Windows/System32"),
+    ("msctf_test", "user/bin/msctf_test.exe", "gala"),
     ("stg_test", "ntdll.dll", "Windows/System32"),
     ("stg_test", "kernel32.dll", "Windows/System32"),
     ("stg_test", "msvcrt.dll", "Windows/System32"),
@@ -3341,6 +3392,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // implicit layer key (user/vk_layer_gala): the win32 external
     // memory extension lavapipe has not got.
     ("office_word", "vk_layer_gala.dll", "Windows/System32"),
+    ("office_word", "usp10.dll", "Windows/System32"),
     ("office_word", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
     ("office_word", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("office_word", "user/office_install/uls_logging.regseed", "registry"),
@@ -12285,6 +12337,26 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // W3: gala's Uniscribe against documented behaviour, for the
+        // fourteen functions Word's wwlib.dll delay-loads
+        // (user/usp10_test/main.c, mingw). The test holds gala to real
+        // Windows' answers, so what it proves is that a program can
+        // itemize, shape, place and draw a line of text and have it
+        // come out the width GDI measures for the same characters.
+        name: "usp10_test",
+        cmdline: "qemu_exit run=usp10_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "usp10_test: ok",
+            // Shaping answered for, with the runs it shaped counted:
+            // the row a program that stops mid-layout is read from.
+            r#"ledger: {"service":"usp10.dll!ScriptShapeOpenType","what":"answered""#,
+            // And the limits it is honest about: no OpenType tables are
+            // read, so the feature query answers with no tags.
+            r#"ledger: {"service":"usp10.dll!ScriptGetFontFeatureTags(no OpenType tables)""#,
+        ],
+    },
+    Scenario {
         // W3: gala's gdi32 against documented behaviour, for what
         // wxWidgets (FileZilla) uses (user/gdi32_test/main.c, mingw).
         name: "gdi32_test",
@@ -12422,6 +12494,46 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=mlang_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["mlang_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // OF: the Network List Manager (netprofm.dll) as Windows serves
+        // it -- the class object and factory, the interfaces its object
+        // answers, the three questions about this machine's network and
+        // the enumerators a program walks. Word's MSO asks
+        // CoGetClassObject for the class while it starts up and throws
+        // the REGDB_E_CLASSNOTREG of an unregistered class without
+        // catching it, which ends the process
+        // (user/netprofm_test/main.c, mingw).
+        name: "netprofm_test",
+        cmdline: "qemu_exit run=netprofm_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["netprofm_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // OF: WMI's locator (wbemprox.dll) as Windows serves it -- the
+        // class object and factory, the interfaces the locator answers,
+        // and what ConnectServer says when it cannot connect. Word's MSO
+        // asks CoGetClassObject for the class while it starts up and
+        // throws the REGDB_E_CLASSNOTREG of an unregistered class without
+        // catching it, which ends the process
+        // (user/wbemprox_test/main.c, mingw).
+        name: "wbemprox_test",
+        cmdline: "qemu_exit run=wbemprox_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wbemprox_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // OF: the Text Services Framework's thread manager as Windows
+        // serves it -- one per thread, the interfaces it answers, client
+        // ids, document managers with a context from birth, the context
+        // stack and the focus. Word's MSO asks CoGetClassObject for the
+        // class while it starts up and throws the REGDB_E_CLASSNOTREG of
+        // an unregistered class without catching it, which ends the
+        // process (user/msctf_test/main.c, mingw).
+        name: "msctf_test",
+        cmdline: "qemu_exit run=msctf_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["msctf_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // AG: ole32's compound files (MS-CFB) as Windows reads them --

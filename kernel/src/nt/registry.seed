@@ -136,6 +136,40 @@
 [\Registry\Machine\SOFTWARE\Classes\CLSID\{4DF0C730-DF9D-4AE3-9153-AA6B82E9795A}\InprocServer32]
 @=expand:%SystemRoot%\System32\shell32.dll
 "ThreadingModel"=sz:Both
+; MXXMLWriter 6.0 (msxml2.h's CLSID_MXXMLWriter60, MSXML's SAX writer;
+; Word's shared code asks for its class object while it starts up, and MSO
+; throws the REGDB_E_CLASSNOTREG of an unregistered class without catching
+; it).
+[\Registry\Machine\SOFTWARE\Classes\CLSID\{88D96A0F-F192-11D4-A65F-0040963251E5}]
+@=sz:MXXMLWriter 6.0
+[\Registry\Machine\SOFTWARE\Classes\CLSID\{88D96A0F-F192-11D4-A65F-0040963251E5}\InprocServer32]
+@=expand:%SystemRoot%\System32\msxml6.dll
+"ThreadingModel"=sz:Both
+; TF_ThreadMgr (msctf.h's CLSID_TF_ThreadMgr, the Text Services
+; Framework's thread manager; Word's shared code asks for its class object
+; while it starts up, and MSO throws the REGDB_E_CLASSNOTREG of an
+; unregistered class without catching it).
+[\Registry\Machine\SOFTWARE\Classes\CLSID\{529A9E6B-6587-4F23-AB9E-9C7D683E3C50}]
+@=sz:TF_ThreadMgr
+[\Registry\Machine\SOFTWARE\Classes\CLSID\{529A9E6B-6587-4F23-AB9E-9C7D683E3C50}\InprocServer32]
+@=expand:%SystemRoot%\System32\msctf.dll
+"ThreadingModel"=sz:Both
+; WbemLocator (wbemcli.h's CLSID_WbemLocator, WMI's locator; Word's
+; shared code asks for its class object while it starts up, and MSO throws
+; the REGDB_E_CLASSNOTREG of an unregistered class without catching it).
+[\Registry\Machine\SOFTWARE\Classes\CLSID\{4590F811-1D3A-11D0-891F-00AA004B2E24}]
+@=sz:WBEM Locator
+[\Registry\Machine\SOFTWARE\Classes\CLSID\{4590F811-1D3A-11D0-891F-00AA004B2E24}\InprocServer32]
+@=expand:%SystemRoot%\System32\wbemprox.dll
+"ThreadingModel"=sz:Both
+; NetworkListManager (netlistmgr.h's CLSID_NetworkListManager; Word's
+; shared code asks for its class object while it starts up, and MSO throws
+; the REGDB_E_CLASSNOTREG of an unregistered class without catching it).
+[\Registry\Machine\SOFTWARE\Classes\CLSID\{DCB00C01-570F-4A9B-8D69-199FDBA5723B}]
+@=sz:Network List Manager
+[\Registry\Machine\SOFTWARE\Classes\CLSID\{DCB00C01-570F-4A9B-8D69-199FDBA5723B}\InprocServer32]
+@=expand:%SystemRoot%\System32\netprofm.dll
+"ThreadingModel"=sz:Both
 ; DOMDocument60 (MSXML 6, msxml6.h's CLSID_DOMDocument60; the Office
 ; Deployment Tool's setup.exe reads its configuration with it).
 [\Registry\Machine\SOFTWARE\Classes\CLSID\{88D96A05-F192-11D4-A65F-0040963251E5}]
@@ -290,6 +324,40 @@
 @=sz:Known Folder Manager
 [\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{4DF0C730-DF9D-4AE3-9153-AA6B82E9795A}\InprocServer32]
 @=expand:%SystemRoot%\System32\shell32.dll
+"ThreadingModel"=sz:Both
+; MXXMLWriter 6.0 (msxml2.h's CLSID_MXXMLWriter60, MSXML's SAX writer;
+; Word's shared code asks for its class object while it starts up, and MSO
+; throws the REGDB_E_CLASSNOTREG of an unregistered class without catching
+; it).
+[\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{88D96A0F-F192-11D4-A65F-0040963251E5}]
+@=sz:MXXMLWriter 6.0
+[\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{88D96A0F-F192-11D4-A65F-0040963251E5}\InprocServer32]
+@=expand:%SystemRoot%\System32\msxml6.dll
+"ThreadingModel"=sz:Both
+; TF_ThreadMgr (msctf.h's CLSID_TF_ThreadMgr, the Text Services
+; Framework's thread manager; Word's shared code asks for its class object
+; while it starts up, and MSO throws the REGDB_E_CLASSNOTREG of an
+; unregistered class without catching it).
+[\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{529A9E6B-6587-4F23-AB9E-9C7D683E3C50}]
+@=sz:TF_ThreadMgr
+[\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{529A9E6B-6587-4F23-AB9E-9C7D683E3C50}\InprocServer32]
+@=expand:%SystemRoot%\System32\msctf.dll
+"ThreadingModel"=sz:Both
+; WbemLocator (wbemcli.h's CLSID_WbemLocator, WMI's locator; Word's
+; shared code asks for its class object while it starts up, and MSO throws
+; the REGDB_E_CLASSNOTREG of an unregistered class without catching it).
+[\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{4590F811-1D3A-11D0-891F-00AA004B2E24}]
+@=sz:WBEM Locator
+[\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{4590F811-1D3A-11D0-891F-00AA004B2E24}\InprocServer32]
+@=expand:%SystemRoot%\System32\wbemprox.dll
+"ThreadingModel"=sz:Both
+; NetworkListManager (netlistmgr.h's CLSID_NetworkListManager; Word's
+; shared code asks for its class object while it starts up, and MSO throws
+; the REGDB_E_CLASSNOTREG of an unregistered class without catching it).
+[\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{DCB00C01-570F-4A9B-8D69-199FDBA5723B}]
+@=sz:Network List Manager
+[\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{DCB00C01-570F-4A9B-8D69-199FDBA5723B}\InprocServer32]
+@=expand:%SystemRoot%\System32\netprofm.dll
 "ThreadingModel"=sz:Both
 ; DOMDocument60 (MSXML 6, msxml6.h's CLSID_DOMDocument60; the Office
 ; Deployment Tool's setup.exe reads its configuration with it).

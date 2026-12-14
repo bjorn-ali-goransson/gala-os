@@ -14,7 +14,6 @@ gala_stubs::unimplemented_exports!("gdi32.dll":
     CreateRoundRectRgn
     FrameRgn
     GetBitmapBits
-    GetCharABCWidthsW
     GetEnhMetaFileDescriptionW
     GetEnhMetaFilePaletteEntries
     GetEnhMetaFileW

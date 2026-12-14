@@ -8479,8 +8479,9 @@ built for x64 and x86.
   ProgID Msxml2.DOMDocument.6.0) and FreeThreadedDOMDocument60
   ({88D96A06-...}, Msxml2.FreeThreadedDOMDocument.6.0; Click-to-Run's
   App-V pieces create it), XMLSchemaCache60 ({88D96A07-...},
-  Msxml2.XMLSchemaCache.6.0; App-V's ConfigurePackage) and XSLTemplate60
-  ({88D96A08-...}, Msxml2.XSLTemplate.6.0; ConfigurePackage too) under
+  Msxml2.XMLSchemaCache.6.0; App-V's ConfigurePackage) XSLTemplate60
+  ({88D96A08-...}, Msxml2.XSLTemplate.6.0; ConfigurePackage too) and
+  MXXMLWriter60 ({88D96A0F-...}, the SAX writer; Word's start-up) under
   `HKLM\SOFTWARE\Classes\CLSID` and
   `Classes\WOW6432Node\CLSID` (the registry seed), InprocServer32
   `%SystemRoot%\System32\msxml6.dll` (SysWOW64's for 32-bit programs,
@@ -8772,6 +8773,51 @@ built for x64 and x86.
   name and on content not of the type. What those three leave is not
   measured (`msxml_test`'s `info typed` lines): gala ignores the first
   two and sets the type in the third, recording each.
+- **The SAX writer** (`mxwriter.rs`; `msxml_test`'s `writer`):
+  MXXMLWriter60, which turns the calls a SAX source makes into XML text.
+  Word's start-up creates one. One object carries IMXWriter (and
+  IDispatch, whose four slots are the DOM objects' stubs) with
+  ISAXContentHandler, ISAXLexicalHandler, ISAXErrorHandler,
+  ISAXDTDHandler, ISAXDeclHandler and IVBSAXContentHandler as tear-offs
+  -- vtable pointers as fields, so the interface pointer is the field's
+  address and the object is that address less the field's offset, one
+  IUnknown for all seven. IMXAttributes and IMarshal are refused, as
+  Windows refuses them; each creation is its own writer (Windows makes
+  one per call, unlike msctf's thread manager).
+
+  The document is built in a `String` and handed over as a BSTR, so
+  `output` stays the empty VT_BSTR a fresh writer has and an empty
+  VARIANT put back in it empties the buffer (which is how a program
+  reuses one). An output of the program's own -- a stream -- is recorded
+  (`IMXWriter::put_output(an output of its own)`) and refused: there is
+  no encoder behind it, and a row saying so beats bytes in the wrong
+  encoding.
+
+  The serialization, all of it measured on Windows first: startDocument
+  writes `<?xml version="1.0" encoding="UTF-16" standalone="no"?>` and
+  CRLF unless omitXMLDeclaration is on, with the version as the program
+  set it and the encoding named only while it is UTF-16 -- the buffer is
+  UTF-16, and naming another encoding in it would be a lie (Windows
+  leaves the attribute out for UTF-8 and windows-1252 too); an empty
+  encoding or version is no change. A start tag is finished as soon as
+  its attributes are, which is what a program reading the output with an
+  element still open sees (`<a>`), and an element that closes with
+  nothing in it has that `>` turned into `/>`. Text escapes `&`, `<` and
+  `>`, an attribute value those and `"`, and a tab stays as it is;
+  inside a CDATA section, and while disableOutputEscaping is on, nothing
+  is replaced. A prefix mapping writes nothing: the qname carries the
+  prefix, and a source that wants an xmlns attribute passes one. With
+  indent on, each element inside another goes on its own line with one
+  tab per level while an element holding text stays on its line. A
+  comment and a processing instruction each end with CRLF. endDocument
+  does not close an element the source left open, and byteOrderMark
+  (TRUE from birth) matters only for an output of the program's own.
+  Attributes come from the source's own ISAXAttributes, through
+  getLength, getQName and getValue; a refusal from it is recorded
+  (`ISAXAttributes(the source would not say)`) and the attribute left
+  out rather than the document lost. The writer is apartment-threaded,
+  as its registration says.
+
 - **Not implemented** (E_NOTIMPL, each recorded as
   `msxml6.dll!<interface>::<method>`, "not implemented"): the character
   data editors (put_data, substringData, appendData, insertData,
@@ -8802,7 +8848,10 @@ built for x64 and x86.
   (gala: the one declared on the root); for typed values, what a
   put_dataType that MSXML 6 takes (on an attribute, an unknown name,
   content not of the type) leaves, char's value and a failed typed
-  load's parse error.
+  load's parse error; for the SAX writer, what an output of the
+  program's own (a stream) is written as, what IMXAttributes does to a
+  writer's own attribute list, whether a second startDocument restarts
+  the document, and what IVBSAXContentHandler's BSTR calls write.
 
 ### xmllite (XmlLite's reader, writer and writer outputs)
 
@@ -11205,6 +11254,90 @@ across a handover as a wait for the next kernel's next change);
 overlapped it is ERROR_IO_PENDING, without an OVERLAPPED it waits. ICMP
 echo returns ERROR_NOT_SUPPORTED and is recorded.
 
+### The network list (netprofm.dll)
+
+`user/netprofm` is gala's netprofm.dll: the class NetworkListManager
+(netlistmgr.h's CLSID_NetworkListManager,
+{DCB00C01-570F-4A9B-8D69-199FDBA5723B}), registered in the seed as an
+in-process server and created through ole32. Word's shared code asks
+CoGetClassObject for it while it starts up, and MSO throws the
+REGDB_E_CLASSNOTREG of an unregistered class without catching it: without
+this DLL WINWORD.EXE leaves with 0x80040154 as its exit status.
+
+The object is INetworkListManager ({DCB00000-570F-4A9B-8D69-199FDBA5723B},
+not the class's own GUID), which is also what IUnknown and IDispatch come
+back on, a dual interface's vtable being one; INetworkCostManager
+({DCB00008-...}), which Windows' object also answers for, comes back on a
+tear-off holding a reference on the object, so one object has one
+IUnknown. Each CreateInstance is an object of its own, as Windows' class
+object makes one.
+
+Its three questions answer out of the interface records above: a card
+other than loopback with an address is a connection
+(NLM_CONNECTIVITY_IPV4_SUBNET), the same card with a default gateway
+reaches past its link and is the internet (with IPV4_LOCALNETWORK and
+IPV4_INTERNET), and no such card is NLM_CONNECTIVITY_DISCONNECTED. So
+IsConnected, IsConnectedToInternet and GetConnectivity cannot disagree,
+which is what `netprofm_test` pins -- a test cannot fix whether the
+machine it runs on has a network, but it can hold the three answers to
+each other, and they hold on Windows and on gala alike. The state is
+asked of the kernel at every call, because a card can come up while a
+program holds the object, and a run says which state it answered
+(`netprofm.dll!the network is ...`), so a log reads without the program
+having to say.
+
+What a network or a connection *is* -- its name, its category, when it
+was connected -- gala does not describe yet: it has a card, not a named
+network. GetNetworks and GetNetworkConnections answer an empty
+enumerator, a lookup by id fails the way Windows' fails for an id it does
+not know (E_UNEXPECTED for a network, S_FALSE for a connection), and each
+leaves a row naming what was asked for. There is no type library either,
+so GetTypeInfoCount is 0 -- IDispatch's own answer for an object without
+one -- where Windows' is 1, and a program that drives the class through
+Invoke rather than its vtable shows up as the rows it leaves.
+
+A Word start-up asks for the class 66 times and keeps the object; it asks
+the object for IConnectionPointContainer, which Windows' answers (its
+events are INetworkListManagerEvents) and gala refuses, and for an
+interface of MSO's own that Windows' object refuses too
+({E19C7100-9709-4DB7-9373-E7B518B47086}, the same one it asks mlang's
+object for); and it calls INetworkCostManager's GetCost and
+GetDataPlanStatus, which are E_NOTIMPL with a row. Word carries on past
+every one of those: a method that fails honestly is handled where a class
+that is not registered is not.
+
+### WMI's locator (wbemprox.dll)
+
+`user/wbemprox` is gala's wbemprox.dll: the class WbemLocator
+(wbemcli.h's CLSID_WbemLocator, {4590F811-1D3A-11D0-891F-00AA004B2E24}),
+registered in the seed as an in-process server and created through ole32.
+It is the class Word asks for after NetworkListManager, in the same MSO
+helper that throws REGDB_E_CLASSNOTREG without catching it.
+
+The locator answers IWbemLocator and IUnknown and nothing else -- no
+IDispatch, no IMarshal -- as Windows' does, and each creation is a
+locator of its own. Its one method is ConnectServer, and gala has no CIM
+repository: no classes, no instances, no providers, so there is no
+namespace to connect to. Every call is therefore the answer Windows gives
+for a namespace that is not there (WBEM_E_INVALID_NAMESPACE), with a row
+naming the namespace that was asked for; a NULL namespace or output is
+WBEM_E_INVALID_PARAMETER and leaves the caller's pointer as it was, which
+is not the same as clearing it. Those are measured, and `wbemprox_test`
+holds gala to them.
+
+The row is the point. A program that wants something out of WMI says so
+in the namespace it names, so whether a repository is worth building --
+and what would have to be in it -- is a question a log answers rather
+than a guess. What Windows answers for a namespace it *does* have (S_OK
+and an IWbemServices, for ROOT\CIMV2 in any case and with or without a
+`\\.\` prefix) is written down in the test and not checked there,
+because gala's answer cannot match it until there is a repository.
+
+Where an interface pointer is handed back, Windows does not check the
+output at all: the factory's CreateInstance and the locator's
+QueryInterface both fault on a NULL one. gala answers E_POINTER, which no
+program that works on Windows can tell apart.
+
 ### ws2_32.dll
 
 `user/ws2_32` is gala's ws2_32 (built like kernel32): the BSD-style and
@@ -13569,6 +13702,29 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
   the caller rather than refused, so a wrong answer diverts the program
   and leaves nothing behind, which is why a value gets a row ("Gaps are
   never silent"). Word asks for eight settings, all inside the last three seconds of its life: client-area animation at 36255 ms and UI effects at 36633 ms -- the question its own AnimationDisabledReason scope asks -- then high contrast and the non-client metrics beside the 34 system metrics at 36637 ms, the screen reader at 37629 ms, and font smoothing and the caret's width at 39033 ms, 150 ms before the box (ROADMAP OF).
+- **The caret** (`caret.rs`): the mark a program puts where typing
+  goes. A thread has one, and only its own thread asks about it, so the
+  carets are a table of user32's keyed by thread -- nothing outside the
+  process can see one. A caret belongs to a window: `CreateCaret` takes
+  it from whatever window of the thread had it and keeps the position
+  where it was (a thread's first starts at the origin), only its owner
+  may `ShowCaret` it, and `DestroyCaret` leaves the position behind --
+  `GetCaretPos` still answers with it while `SetCaretPos` no longer
+  moves it. Every call but `GetCaretPos` fails with
+  ERROR_ACCESS_DENIED for a thread with no caret; `GetCaretPos` answers
+  for one anyway ((0, 0) for a thread that never had a caret, the last
+  error left alone) and refuses only a NULL point (ERROR_NOACCESS);
+  `CreateCaret` wants a window of the process (ERROR_INVALID_WINDOW_HANDLE,
+  NULL among them) and takes a width and height of zero; `ShowCaret` and
+  `HideCaret` take NULL for "the window that owns it", and a window that
+  does not own the caret cannot show it -- which Windows refuses without
+  touching the last error, so gala leaves it alone too. All of it
+  measured (`user32_test`, the caret section, which real Windows passes).
+  Known limit: the caret is not drawn or blinked. Its state is kept and
+  answered for, which is what a program reads back; the inverted
+  rectangle on the window and the blink (`GetCaretBlinkTime` reports
+  530 ms already) are not there, and the first `ShowCaret` of a process
+  records it (`user32.dll!ShowCaret(nothing is drawn yet)`).
 - **uxtheme**: themes off ("Other DLLs and programs"), so programs draw
   their controls themselves.
 
@@ -14151,7 +14307,25 @@ then riched20.dll).
     ExtTextOutW (ETO_OPAQUE, ETO_CLIPPED, lpDx); GetTextMetricsW,
     GetTextExtentPoint32W, GetTextExtentExPointW (fit and partial
     widths, with lpnFit only those of what fits, as documented) from the
-    same metrics (GetTextFaceW is below, with the family table it reads). GetTextCharsetInfo,
+    same metrics (GetTextFaceW is below, with the family table it reads).
+    A program that lays text out itself works in the font's own glyphs
+    rather than in characters, and asks for them by index:
+    **GetGlyphIndicesW** gives each character's glyph (0, the face's
+    .notdef, for a character it has no glyph for, or 0xffff with
+    GGI_MARK_NONEXISTING_GLYPHS, counting every character asked about
+    either way); **GetCharWidthI** gives those glyphs' advances and
+    **GetCharABCWidthsI** splits each advance into the space before the
+    ink, the ink and the space after, which add up to it, as
+    **GetCharABCWidthsW** does for a range of characters through their
+    glyphs; and **ExtTextOutW with ETO_GLYPH_INDEX** draws indices
+    instead of characters -- the same picture the characters would draw,
+    since one rasterizing path serves both (`gdi32_test` asserts it
+    pixel for pixel). The glyph cache is keyed by index, so two
+    characters sharing a glyph share its raster. Word's wwlib.dll
+    imports the four, and Uniscribe (`usp10.dll`, below) is built on
+    them: shaping hands back glyph indices, and ScriptTextOut draws
+    them. A raster font has no glyph table of its own, so its character
+    codes are its glyph indices (what GDI's bitmap faces do). GetTextCharsetInfo,
     GetTextCharset and GetTextMetricsW's tmCharSet report the character
     set the font is *realized* with, which is never DEFAULT_CHARSET: a
     LOGFONT asking for that only asks the font mapper to choose, and
@@ -14464,6 +14638,129 @@ then riched20.dll).
     "unsupported" row for a create whose private data is over the
     bound; and, in the state dump, the mutex and key a thread stopped
     in the service waits for.
+
+### Uniscribe (usp10.dll)
+
+Uniscribe is the older of Windows' two text engines, and the one Word
+lays its text out with: `wwlib.dll` delay-loads fourteen of its
+functions, so without the DLL the loader fails the delayed import
+(0xc06d007e) and the program dies. Where DirectWrite hands a program a
+laid-out paragraph, Uniscribe hands it the pieces and lets the program
+keep the positions: `ScriptItemizeOpenType` splits text into runs of one
+script and direction, `ScriptShapeOpenType` turns a run's characters
+into the glyphs of the device context's font, `ScriptPlaceOpenType`
+gives those glyphs their advances, and `ScriptTextOut` draws them --
+with `ScriptBreak` for where a line may break, `ScriptLayout` for what
+order the runs are drawn in, `ScriptGetCMap` and
+`ScriptGetFontProperties` for what the face has, and `ScriptFreeCache`
+for the cache the calls carry between them.
+
+gala's (`user/usp10`) is built on GDI's own glyph calls
+(`GetGlyphIndicesW`, `GetCharWidthI`, `GetCharABCWidthsI` and
+`ExtTextOutW` with ETO_GLYPH_INDEX, "gdi32" above), which is what makes
+its answers agree with the rest of the system: the glyphs a run shapes
+into are the ones the context's font would have drawn for the
+characters, and a shaped line's advances add up to the extent
+`GetTextExtentPoint32W` measures for the same text -- the relation
+`usp10_test` asserts, against the answers measured on Windows.
+
+- **Itemizing** splits on each character's own direction, the neutrals
+  (spaces, punctuation, digits) joining the run they follow. Runs that
+  read right to left carry fRTL, fLayoutRTL and an odd bidi level and
+  are tagged `hebr` or `arab`; the rest are `latn`. The items are
+  followed by a terminator whose iCharPos is the length of the text, so
+  the array needs a slot more than there are runs -- a cMaxItems that
+  has not got it is E_INVALIDARG, as Windows answers.
+- **Shaping** is a glyph per character, each the start of its own
+  cluster, so `logClust[i]` is `i`; a run that reads right to left is
+  handed back in visual order, its glyphs backwards and the clusters
+  counted from the visual start, as Windows does. There are no
+  substitutions, ligatures or mark positions: gala reads no OpenType
+  tables, so the three tag queries answer with no tags (what a face
+  carrying none answers on Windows too) and `ScriptSubstituteSingleGlyph`
+  hands the glyph back unchanged (what Windows answers where the feature
+  substitutes nothing). Each is recorded to the ledger, so a program
+  that wanted a feature is traceable to here.
+- **Placing** takes the advances from `GetCharWidthI` and the run's ABC
+  widths from the first and last glyph's own, so the three add up to the
+  advances. Nothing is shifted, so every glyph's offset is zero.
+- **The cache** holds the glyph the face draws a space with, which is
+  what `ScriptGetFontProperties` answers from. Windows' holds enough of
+  the font to shape again without a device context; gala's does not, so
+  shaping with none is E_PENDING -- the documented "ask me again with a
+  context", which is what the caller does with it, and a recorded gap.
+- **Breaking** marks every character a caret stop, white space as such,
+  and the character after white space a word stop and a soft break.
+  **Reordering** (`ScriptLayout`) is the Unicode bidirectional
+  algorithm's rule L2 in full: from the highest level down to the lowest
+  odd one, every stretch of runs at that level or above is reversed, and
+  the two maps it writes are each other's inverse. The itemizing above
+  is not the whole algorithm, which is the limit a line of mixed
+  directions meets first.
+
+To measure on Windows: `user/usp10_test/main.c` is built by its
+`build.sh` with mingw-w64 and runs on the host as it does in gala (the
+checked-in `user/bin/usp10_test.exe`), so a disagreement is one run
+apart.
+
+### The Text Services Framework (msctf.dll)
+
+`user/msctf` is gala's msctf.dll. Besides the input scope functions (the
+"Other DLLs" list), it serves the class TF_ThreadMgr (msctf.h's
+CLSID_TF_ThreadMgr, {529A9E6B-6587-4F23-AB9E-9C7D683E3C50}), registered
+in the seed as an in-process server: the class Word asks for after WMI's
+locator, in the same MSO helper that throws REGDB_E_CLASSNOTREG without
+catching it.
+
+gala has no text services -- no input method, no handwriting, no speech
+-- so nothing here ever calls a program back. What it does have is the
+bookkeeping a program's own code depends on while it starts up and while
+its windows come and go, which a text-less Windows answers the same way
+(`msctf_test` holds gala to every answer below, measured on Windows
+first):
+
+- **One manager per thread.** Two creations on one thread are one
+  object; the thread's manager lives in a TLS slot and the slot is
+  cleared as its last reference goes.
+- **What it answers.** ITfThreadMgr and ITfThreadMgrEx on the object
+  itself (one vtable: the Ex interface derives from the other, so its
+  first fourteen slots are the same), and ITfSource, ITfKeystrokeMgr,
+  ITfMessagePump, ITfCompartmentMgr and ITfUIElementMgr as tear-offs --
+  vtable fields inside the object, so one object still has one IUnknown.
+  IDispatch and IMarshal are refused, as Windows refuses them.
+- **Client ids.** Activate hands the thread one non-zero id and answers
+  with it every time. Windows' id depends on what the program did before
+  (measured: 32 twice in one order, zero twice in another), so no
+  program can be relying on a particular value; the test checks only
+  that the call succeeds.
+- **Document managers.** CreateDocumentMgr makes one, and a thread may
+  have 32 before the table is full (a row says so, and Word's start-up
+  uses a handful). EnumDocumentMgrs walks the live ones.
+- **A context from birth.** A fresh document manager already has one
+  context, which is both its top and its base, while EnumContexts over
+  it is empty: that enumerator walks what a program pushed. Push stacks
+  up to eight; Pop without TF_POPF_ALL leaves the last pushed context
+  alone and fails, as Windows' does.
+- **The focus.** GetFocus before any SetFocus is S_FALSE with nothing
+  handed back; after SetFocus it is the document manager that was set,
+  with a reference. IsThreadFocus is no: no thread of a program holds
+  the input focus for a text service that is not there.
+- **The message pump.** ITfMessagePump's four calls are user32's own
+  GetMessage and PeekMessage, with nothing ever eaten by a text service,
+  so a program that pumps its messages through TSF keeps running.
+
+Everything a text service would be needed for -- key event sinks,
+compartments, UI elements, function providers, edit sessions, selections,
+properties -- records what was asked and answers E_NOTIMPL. ITfSource's
+AdviseSink is the exception worth naming: it records the IID advised and
+hands back a cookie, so the log names the notification the program
+expected and UnadviseSink has something to take back. That is what makes
+the gap legible: a program that needs more than bookkeeping says in the
+log exactly which half of TSF it wanted.
+
+Where Windows diverges and gala cannot follow, the test says so instead
+of checking it: after SetFocus(NULL) Windows' GetFocus still hands back a
+document manager, which gala would have to invent one to match.
 
 ### mlang (Multi Language Support)
 
@@ -16371,8 +16668,8 @@ stations and desktops a program creates are refused until stage 3).
   it answers and what it refuses.
 - msctf (`user/msctf`): SetInputScope and SetInputScopes, S_OK for a
   window and without effect (no text services to read them; Delphi's
-  VCL calls them on its edit controls); the TSF COM objects are not
-  provided (`user32_test`).
+  VCL calls them on its edit controls) (`user32_test`). The class
+  TF_ThreadMgr is served too: "The Text Services Framework" above.
 - advapi32: trustees and BuildSecurityDescriptorW, AddMandatoryAce,
   GetSecurityDescriptorSacl.
 - userenv's group policy notifications; netapi32's join and DS role (a
@@ -17132,6 +17429,31 @@ refusal clears the whole structure first as Windows' does, so nothing of
 a font a program was not given can be read back out of it. Test:
 `dwrite_test` step 14.
 
+The way back is CreateFontFaceFromHdc: the face of the font a device
+context has selected, which is how a program that lays its text out
+through GDI hands DirectWrite the font GDI chose. Word's start-up asks
+for one as soon as it lays its window's text out. The font is read from
+the context and not from a LOGFONT of the program's, because the two
+differ -- a LOGFONT names the family a program asked for, while the
+context carries the one GDI realized (`GetTextFace`), which is the font
+the text is measured and drawn with -- and the weight comes from the
+selected font itself (`GetCurrentObject`, `GetObject`), which is what
+picks the face of the family. dwrite.dll imports those three from
+gdi32.dll, as it does on Windows.
+
+A font the collection does not answer to has no face to hand over, and
+the answer is DWRITE_E_FILEFORMAT with a row naming the font. That is
+the one place here where gala and Windows answer differently for the
+same call, and the difference is GDI's and not DirectWrite's: the stock
+font of a fresh device context is the System bitmap font on Windows,
+which has no outline data and no family in the font collection, while
+gala's GDI has no bitmap fonts and realizes every font as an outline
+family. The rule both follow is the one the test asserts -- a face
+exactly when the collection answers to the family GDI realized, and
+DWRITE_E_FILEFORMAT when it does not, with the output left NULL. A NULL
+context and a NULL output are both E_INVALIDARG, not E_POINTER
+(measured). Test: `dwrite_test` step 52.
+
 ### Diagnosis
 
 Without disassembly (CLEAN_ROOM): Chromium's logs go to the serial log
@@ -17163,8 +17485,9 @@ snapshot's own PDBs (WORKFLOW "Chromium (BR)").
   revisions are refused (none of their methods is implemented);
   IDWriteTextFormat1 is answered, while the methods the revisions after
   it add (IDWriteTextFormat2 and 3, IDWriteTextLayout1 through 4) are
-  not implemented, and of the GDI interop object's own methods
-  only the two LOGFONT conversions are ("DirectWrite").
+  not implemented, and of the GDI interop object's own methods only
+  the two LOGFONT conversions and the face of a device context's font
+  are ("DirectWrite").
 - Mitigation policies are kept, not enforced; no sandbox (stage 3).
 - One Windows Runtime class (PackageManager, with no packages); no
   shell namespace objects, no COM proxies (see their sections).
