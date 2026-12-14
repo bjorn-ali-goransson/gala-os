@@ -15536,6 +15536,12 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // (ROADMAP OF).
             "read as an index:",
             "* 4 (0xffffffff)",
+            // And what the base holds: the table's own first entries,
+            // which is what names a table whose address says nothing.
+            "holds 0x11111111, 0x22222222, 0x33333333, ",
+            // And what an entry points at, which is what names it in the
+            // end: the program's table has text of its own in it.
+            " -> \"gala table entry\"",
         ],
     },
     Scenario {

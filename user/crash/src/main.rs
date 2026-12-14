@@ -1035,6 +1035,28 @@ fn lookup() -> u32 {
         ntrt::print("crash: no memory for the table\r\n");
         return 2;
     }
+    // Entries nothing could produce by accident, so that the report's
+    // account of what the base holds is seen to be read from this table
+    // and not from somewhere else that happens to be mapped. The fourth
+    // points at text in the same allocation, which the report reads and
+    // prints as it reads any other pointer: that is what names a table
+    // in the end, and a table of three magic numbers would never show
+    // it. The allocation is the lowest free address, so its own address
+    // fits in an entry of this table's four bytes (if that ever stops
+    // being so, the scenario says the text is missing rather than
+    // passing quietly).
+    // SAFETY: four 4-byte entries and a string, inside the 0x10000
+    // bytes this call has just been given.
+    unsafe {
+        for (i, v) in [0x1111_1111u32, 0x2222_2222, 0x3333_3333].iter().enumerate() {
+            core::ptr::write_volatile((base as *mut u32).add(i), *v);
+        }
+        let text = b"gala table entry\0";
+        for (i, c) in text.iter().enumerate() {
+            core::ptr::write_volatile((base as *mut u8).add(0x800 + i), *c);
+        }
+        core::ptr::write_volatile((base as *mut u32).add(3), base as u32 + 0x800);
+    }
     ntrt::print("crash: reading a table at the -1 a lookup answered\r\n");
     // Zero-extended to 64 bits, as 32-bit arithmetic leaves a -1.
     let index = u64::from(core::hint::black_box(u32::MAX));
@@ -1062,6 +1084,16 @@ fn lookup() -> u32 {
     if status != 0 || base == 0 {
         ntrt::print("crash: no memory for the table\r\n");
         return 2;
+    }
+    // Entries nothing could produce by accident, so that the report's
+    // account of what the base holds is seen to be read from this table
+    // and not from somewhere else that happens to be mapped.
+    // SAFETY: four 4-byte entries at the start of a 0x10000 allocation
+    // this call has just been given.
+    unsafe {
+        for (i, v) in [0x1111_1111u32, 0x2222_2222, 0x3333_3333, 0x4444_4444].iter().enumerate() {
+            core::ptr::write_volatile((base as *mut u32).add(i), *v);
+        }
     }
     ntrt::print("crash: reading a table at the -1 a lookup answered\r\n");
     // The index as 32-bit arithmetic leaves a -1, in the width an

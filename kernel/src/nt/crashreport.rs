@@ -1544,6 +1544,40 @@ pub fn report(process: &Process, note: &Note, status: NtStatus) {
                 );
                 if readings.len > 0 {
                     info!("crash report:   {readings}");
+                    // And what each base holds: the arithmetic says
+                    // where the table is, the contents are what name it
+                    // (`Entries`). Read here, the map's lock let go
+                    // above and before any line is formatted.
+                    let read =
+                        |addr: u64, out: &mut [u8]| process.read_if_there(addr, out).is_some();
+                    for &(name, _, scale, base) in &readings.found[..readings.len] {
+                        let entries = Entries::of(process, base, scale);
+                        info!("crash report:   {base:#x} ({name} * {scale}) holds {entries}");
+                        // And what its entries point at, where they point
+                        // at anything: a table of pointers is a table of
+                        // something, and the text or the image behind an
+                        // entry is what says of what. Text as the report
+                        // reads it anywhere (`read_text`: ASCII or
+                        // UTF-16, four characters at least); a value
+                        // below the first 64 KiB is a count or a small
+                        // index and nothing is mapped there to read.
+                        for (i, entry) in entries.entries.iter().enumerate() {
+                            let Some(value) = *entry else { continue };
+                            if value < 0x1_0000 {
+                                continue;
+                            }
+                            let mut text = [0u8; CXX_NAME];
+                            let chars = read_text(value, &mut text, &read);
+                            if chars >= 4 {
+                                info!(
+                                    "crash report:     entry {i} ({value:#x}) -> \"{}\"",
+                                    Lossy(&text[..chars])
+                                );
+                            } else if module_at(process, value).is_some() {
+                                info!("crash report:     entry {i} is {}", At::of(process, value));
+                            }
+                        }
+                    }
                 }
                 match gone {
                     Some((Some(g), _)) => {
@@ -1967,6 +2001,11 @@ const INDEX_SCALES: [u64; 4] = [1, 2, 4, 8];
 /// register times something.
 const INDEX_READINGS: usize = 4;
 
+/// How many entries of a table an index reading's base is printed with.
+/// Four is what tells a table of pointers from a table of counts, and a
+/// line per reading stays a line.
+const ENTRIES_SHOWN: usize = 4;
+
 /// x86-64's general registers in `Gpr` order, for the readings below
 /// (the register dump names the seven whose memory it shows).
 const GPR_NAMES: [&str; 16] = [
@@ -2006,6 +2045,70 @@ impl fmt::Display for Readings {
         } else {
             " -- every base is mapped and the address is not"
         })
+    }
+}
+
+/// The start of the table an index reading reached past, read in the
+/// reading's own entry size.
+///
+/// A base says nothing by its address -- it is a heap block, at a
+/// different address every run -- so what names the table is what it
+/// holds: pointers into an image are a dispatch table, small numbers a
+/// table of counts or ids, and zeroes a table nothing has filled in yet.
+/// The entry before the first is read as well, a table often keeping its
+/// length there. Word's own fault is read this way and its table is the
+/// one question left in it (ROADMAP OF).
+struct Entries {
+    /// The size of an entry, from the reading (1, 2, 4 or 8 bytes).
+    scale: u64,
+    /// The entry before the base, where a length would be; None when it
+    /// could not be read, which the start of an allocation gives.
+    before: Option<u64>,
+    /// The first entries, None for one that could not be read.
+    entries: [Option<u64>; ENTRIES_SHOWN],
+}
+
+impl Entries {
+    /// Reads the program's memory, so never in a log line's arguments
+    /// (WORKFLOW "Lock-order checking"). Nothing is mapped in: a page
+    /// that is not there reads as None rather than waiting for it
+    /// (`read_if_there`), because a crash report may not wait.
+    fn of(process: &Process, base: u64, scale: u64) -> Entries {
+        let read = |at: u64| -> Option<u64> {
+            let n = usize::try_from(scale).ok()?.min(8);
+            let mut buf = [0u8; 8];
+            process.read_if_there(at, &mut buf[..n])?;
+            Some(u64::from_le_bytes(buf))
+        };
+        let mut entries = [None; ENTRIES_SHOWN];
+        for (i, entry) in entries.iter_mut().enumerate() {
+            *entry = u64::try_from(i).ok().and_then(|i| base.checked_add(scale * i)).and_then(read);
+        }
+        Entries { scale, before: base.checked_sub(scale).and_then(read), entries }
+    }
+}
+
+impl fmt::Display for Entries {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Said once and before any entry, a base whose page is not there
+        // having nothing to show rather than four question marks.
+        if self.entries.iter().all(Option::is_none) {
+            return f.write_str("nothing this kernel could read");
+        }
+        // Two characters a byte, so an entry is as wide as its size says
+        // and a table of pointers lines up as one.
+        let width = 2 + 2 * usize::try_from(self.scale).unwrap_or(8).min(8);
+        for (i, entry) in self.entries.iter().enumerate() {
+            let sep = if i == 0 { "" } else { ", " };
+            match entry {
+                Some(v) => write!(f, "{sep}{v:#0width$x}")?,
+                None => write!(f, "{sep}??")?,
+            }
+        }
+        match self.before {
+            Some(v) => write!(f, " ({v:#0width$x} before them)"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -2527,6 +2630,36 @@ mod tests {
             "0x40e2e8298 read as an index: 0xe2e82a0 + rdx * 8 (0x7fffffff), 0xe2e829c + r12 * \
              4 (0xffffffff) -- every base is mapped and the address is not"
         );
+    }
+
+    /// What the base of an index reading holds (`Entries`): the entries
+    /// as wide as the reading's entry size, the length before them where
+    /// a table keeps one, and `??` for a page that is not there -- which
+    /// is what the start of an allocation gives for the entry before it.
+    #[test]
+    fn the_start_of_the_table_an_index_reached_past() {
+        let four = Entries {
+            scale: 4,
+            before: Some(0x3c),
+            entries: [Some(0x1111_1111), Some(0x2222_2222), None, Some(0)],
+        };
+        assert_eq!(
+            alloc::format!("{four}"),
+            "0x11111111, 0x22222222, ??, 0x00000000 (0x0000003c before them)"
+        );
+        // A table at the start of its allocation has nothing before it.
+        let eight = Entries {
+            scale: 8,
+            before: None,
+            entries: [Some(0x3ff7_f7ad_eae0), Some(0), Some(0), Some(0)],
+        };
+        assert_eq!(
+            alloc::format!("{eight}"),
+            "0x00003ff7f7adeae0, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000"
+        );
+        // Nothing readable at all is said once, not four times.
+        let none = Entries { scale: 4, before: None, entries: [None; ENTRIES_SHOWN] };
+        assert_eq!(alloc::format!("{none}"), "nothing this kernel could read");
     }
 
     /// The three answers a faulting address can have, in the shapes
