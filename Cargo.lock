@@ -3363,6 +3363,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wbemprox"
+version = "0.1.0"
+dependencies = [
+ "gala_heap",
+ "ntrt",
+]
+
+[[package]]
 name = "webservices"
 version = "0.1.0"
 dependencies = [
