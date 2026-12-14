@@ -37,6 +37,7 @@ use smoltcp::iface::{
     Config, Interface, PollIngressSingleResult, PollResult, SocketHandle, SocketSet, SocketStorage,
 };
 use smoltcp::phy::Device;
+use smoltcp::socket::dhcpv4;
 use smoltcp::socket::tcp::{self, State};
 use smoltcp::wire::{
     HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address,
@@ -341,12 +342,14 @@ pub(super) struct Iface<D: Device> {
 }
 
 impl<D: Device> Iface<D> {
-    fn new(mut dev: D, hw: HardwareAddress, cidr: IpCidr) -> Option<Self> {
+    fn new(mut dev: D, hw: HardwareAddress, cidr: Option<IpCidr>) -> Option<Self> {
         let mut config = Config::new(hw);
         config.random_seed = time::monotonic_ns() ^ 0x9e37_79b9_7f4a_7c15;
         let mut iface = Interface::new(config, &mut dev, now());
         iface.update_ip_addrs(|addrs| {
-            let _ = addrs.push(cidr);
+            if let Some(cidr) = cidr {
+                let _ = addrs.push(cidr);
+            }
         });
         // Empty slots reserved, not made: `Stack::add` grows the set
         // (fallibly) before smoltcp would push.
@@ -381,8 +384,13 @@ fn buffer_budget() -> u64 {
 pub(super) struct Stack {
     pub(super) lo: Iface<Loopback>,
     pub(super) eth: Option<Iface<Card>>,
+    /// The card's IPv4 address (None: no card, or none yet from DHCP).
     pub(super) eth_ip: Option<[u8; 4]>,
     eth_mac: [u8; 6],
+    /// The card's DHCP client (`net=dhcp`; None: the static address).
+    dhcp: Option<SocketHandle>,
+    /// The lease the DHCP client holds.
+    lease: Option<super::dhcp::Lease>,
     pub(super) entries: Vec<Option<Entry>>,
     /// Closed by their owner, still finishing (FIN, TIME-WAIT); removed
     /// from their set when done.
@@ -409,6 +417,19 @@ static PARKED: AtomicBool = AtomicBool::new(false);
 static NOTIFY: IrqMutex<Option<fn(u64)>> = IrqMutex::new(None);
 
 pub static POLLS: AtomicU64 = AtomicU64::new(0);
+
+/// How many times the card's address configuration changed (a lease
+/// came, changed or was lost): what NotifyAddrChange waits on (AFD).
+static ADDRESS_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// The notify hook's token for "the addresses changed" (sockets' tokens
+/// start at 1).
+pub const ADDRESS_CHANGE_TOKEN: u64 = 0;
+
+/// How many times the card's address configuration has changed.
+pub fn address_changes() -> u64 {
+    ADDRESS_CHANGES.load(Ordering::Acquire)
+}
 
 fn now() -> smoltcp::time::Instant {
     smoltcp::time::Instant::from_micros((time::monotonic_ns() / 1000) as i64)
@@ -707,7 +728,8 @@ impl Stack {
         match (scope, side) {
             (Scope::Dual, _) => Some(None),
             (Scope::V4, Side::Lo) => Some(Some(Ip::V4([127, 0, 0, 1]).to_smoltcp())),
-            (Scope::V4, Side::Eth) => self.eth_ip.map(|a| Some(Ip::V4(a).to_smoltcp())),
+            // No address yet (DHCP): whatever the card gets.
+            (Scope::V4, Side::Eth) => Some(self.eth_ip.map(|a| Ip::V4(a).to_smoltcp())),
             (Scope::V6, Side::Lo) => Some(Some(Ip::V6(Ip::LOOPBACK6).to_smoltcp())),
             (Scope::V6, Side::Eth) => None,
         }
@@ -907,6 +929,8 @@ impl Stack {
                 break;
             }
         }
+        // What the DHCP client heard (a lease, or one lost).
+        self.tend_dhcp(changed);
         // What timers did (a handshake given up, a socket closed).
         self.tend_all();
         self.reap();
@@ -925,6 +949,74 @@ impl Stack {
                 }
             }
         }
+    }
+
+    /// Applies what the card's DHCP client reports: a lease's address
+    /// and default route, or no address once a lease is lost; reports
+    /// the change (ADDRESS_CHANGE_TOKEN in `changed`).
+    fn tend_dhcp(&mut self, changed: &mut Vec<u64>) {
+        let (Some(handle), Some(eth)) = (self.dhcp, self.eth.as_mut()) else { return };
+        let lease = match eth.sockets.get_mut::<dhcpv4::Socket>(handle).poll() {
+            None => return,
+            Some(dhcpv4::Event::Configured(config)) => {
+                Some(super::dhcp::Lease::of(&config, time::system_time()))
+            }
+            Some(dhcpv4::Event::Deconfigured) => None,
+        };
+        use super::dhcp::{Dotted, DottedList};
+        eth.iface.routes_mut().remove_default_ipv4_route();
+        match lease {
+            Some(l) => {
+                let cidr = IpCidr::new(IpAddress::Ipv4(Ipv4Address::from(l.address)), l.prefix);
+                eth.iface.update_ip_addrs(|addrs| {
+                    addrs.clear();
+                    let _ = addrs.push(cidr);
+                });
+                if let Some(g) = l.gateway {
+                    let _ = eth.iface.routes_mut().add_default_ipv4_route(Ipv4Address::from(g));
+                }
+                self.eth_ip = Some(l.address);
+                let gateway = l.gateway.unwrap_or([0; 4]);
+                info!(
+                    "net: dhcp: lease {}/{} from {}, gateway {}, dns {}, for {} s",
+                    Dotted(l.address),
+                    l.prefix,
+                    Dotted(l.server),
+                    Dotted(gateway),
+                    DottedList(l.dns()),
+                    l.seconds
+                );
+                crate::events::emit(
+                    crate::events::Category::Net,
+                    "dhcp lease",
+                    format_args!(
+                        r#""address":"{}","prefix":{},"server":"{}","gateway":"{}","seconds":{}"#,
+                        Dotted(l.address),
+                        l.prefix,
+                        Dotted(l.server),
+                        Dotted(gateway),
+                        l.seconds
+                    ),
+                );
+            }
+            None => {
+                eth.iface.update_ip_addrs(|addrs| addrs.clear());
+                let (address, prefix) = self.lease.map_or(([0; 4], 0), |l| (l.address, l.prefix));
+                self.eth_ip = None;
+                info!("net: dhcp: lease lost ({}/{prefix})", Dotted(address));
+                crate::events::emit(
+                    crate::events::Category::Net,
+                    "dhcp lost",
+                    format_args!(r#""address":"{}","prefix":{prefix}"#, Dotted(address)),
+                );
+            }
+        }
+        self.lease = lease;
+        ADDRESS_CHANGES.fetch_add(1, Ordering::AcqRel);
+        // Reported with the sockets' changes (room was reserved for them;
+        // without it the waiters find the count changed at their next
+        // look).
+        let _ = changed.try_push(ADDRESS_CHANGE_TOKEN);
     }
 
     fn poll_delay_ms(&mut self) -> Option<u64> {
@@ -968,23 +1060,43 @@ pub fn kick() {
 
 /// The card's IPv4 configuration.
 pub struct Ethernet {
+    /// Its address (0.0.0.0: none yet, DHCP has not given one).
     pub ip: [u8; 4],
     pub prefix: u8,
     pub mac: [u8; 6],
-    /// The default gateway.
+    /// The default gateway (0.0.0.0: none).
     pub gateway: [u8; 4],
+    /// The DNS servers (the static configuration's, or the lease's).
+    pub dns: [[u8; 4]; super::dhcp::MAX_DNS],
+    pub dns_count: usize,
+    /// Whether the address is DHCP's (`net=dhcp`), and its lease.
+    pub dhcp: bool,
+    pub lease: Option<super::dhcp::Lease>,
 }
 
 /// The card's configuration, if there is a card.
 pub fn ethernet() -> Option<Ethernet> {
     let stack = STACK.lock();
     let s = stack.as_ref()?;
-    s.eth_ip.map(|ip| Ethernet {
-        ip,
-        prefix: super::PREFIX,
+    s.eth.as_ref()?;
+    let mut e = Ethernet {
+        ip: s.eth_ip.unwrap_or([0; 4]),
+        prefix: if s.eth_ip.is_some() { super::PREFIX } else { 0 },
         mac: s.eth_mac,
         gateway: super::GATEWAY.octets(),
-    })
+        dns: [super::DNS.octets(), [0; 4], [0; 4]],
+        dns_count: 1,
+        dhcp: s.dhcp.is_some(),
+        lease: s.lease,
+    };
+    if e.dhcp {
+        let l = s.lease;
+        e.prefix = l.map_or(0, |l| l.prefix);
+        e.gateway = l.and_then(|l| l.gateway).unwrap_or([0; 4]);
+        e.dns = l.map_or([[0; 4]; super::dhcp::MAX_DNS], |l| l.dns);
+        e.dns_count = l.map_or(0, |l| l.dns_count);
+    }
+    Some(e)
 }
 
 /// Sets the function told about readiness changes (with the token given
@@ -993,35 +1105,52 @@ pub fn set_notify(hook: fn(u64)) {
     *NOTIFY.lock() = Some(hook);
 }
 
-/// Starts the stack: loopback always, the card if `card` is given, and the
-/// `net` thread.
-pub fn start(card: Option<Card>) -> Result<(), NetError> {
-    let lo =
-        Iface::new(Loopback::new(), HardwareAddress::Ip, IpCidr::new(IpAddress::Ipv4(LOOPBACK), 8))
-            .map(|mut lo| {
-                // ::1 beside 127.0.0.1 (N3 step 1).
-                lo.iface.update_ip_addrs(|addrs| {
-                    let _ = addrs.push(IpCidr::new(Ip::V6(Ip::LOOPBACK6).to_smoltcp(), 128));
-                });
-                lo
-            })
-            .ok_or(NetError::NoMemory)?;
-    let (mut eth, mut eth_ip, mut eth_mac) = (None, None, [0; 6]);
+/// Starts the stack: loopback always, the card if `card` is given (its
+/// address from DHCP with `dhcp`, else the static one), and the `net`
+/// thread.
+pub fn start(card: Option<Card>, dhcp: bool) -> Result<(), NetError> {
+    let lo = Iface::new(
+        Loopback::new(),
+        HardwareAddress::Ip,
+        Some(IpCidr::new(IpAddress::Ipv4(LOOPBACK), 8)),
+    )
+    .map(|mut lo| {
+        // ::1 beside 127.0.0.1 (N3 step 1).
+        lo.iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(Ip::V6(Ip::LOOPBACK6).to_smoltcp(), 128));
+        });
+        lo
+    })
+    .ok_or(NetError::NoMemory)?;
+    let (mut eth, mut eth_ip, mut eth_mac, mut client) = (None, None, [0; 6], None);
     if let Some(card) = card {
         eth_mac = card.mac();
         let mac = smoltcp::wire::EthernetAddress(eth_mac);
-        let mut iface =
-            Iface::new(card, mac.into(), IpCidr::new(super::ADDRESS.into(), super::PREFIX))
-                .ok_or(NetError::NoMemory)?;
-        let _ = iface.iface.routes_mut().add_default_ipv4_route(super::GATEWAY);
-        eth = Some(iface);
-        eth_ip = Some(super::ADDRESS.octets());
+        if dhcp {
+            // No address until the DHCP client has a lease (`tend_dhcp`).
+            let mut iface = Iface::new(card, mac.into(), None).ok_or(NetError::NoMemory)?;
+            let socket = super::dhcp::client().ok_or(NetError::NoMemory)?;
+            if iface.sockets.try_reserve(1).is_err() || !iface.sockets.has_room() {
+                return Err(NetError::NoMemory);
+            }
+            // The stack's own: no entry, no bill, not counted.
+            client = Some(iface.sockets.add(socket));
+            eth = Some(iface);
+        } else {
+            let cidr = IpCidr::new(super::ADDRESS.into(), super::PREFIX);
+            let mut iface = Iface::new(card, mac.into(), Some(cidr)).ok_or(NetError::NoMemory)?;
+            let _ = iface.iface.routes_mut().add_default_ipv4_route(super::GATEWAY);
+            eth = Some(iface);
+            eth_ip = Some(super::ADDRESS.octets());
+        }
     }
     *STACK.lock() = Some(Stack {
         lo,
         eth,
         eth_ip,
         eth_mac,
+        dhcp: client,
+        lease: None,
         entries: Vec::new(),
         lingering: Vec::new(),
         next_port: *EPHEMERAL.start(),
@@ -2048,7 +2177,7 @@ pub(super) mod testing {
         let lo = Iface::new(
             Loopback::new(),
             HardwareAddress::Ip,
-            IpCidr::new(IpAddress::Ipv4(LOOPBACK), 8),
+            Some(IpCidr::new(IpAddress::Ipv4(LOOPBACK), 8)),
         )
         .unwrap();
         *STACK.lock() = Some(Stack {
@@ -2056,6 +2185,8 @@ pub(super) mod testing {
             eth: None,
             eth_ip: None,
             eth_mac: [0; 6],
+            dhcp: None,
+            lease: None,
             entries: Vec::new(),
             lingering: Vec::new(),
             next_port: *EPHEMERAL.start(),

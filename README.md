@@ -343,9 +343,23 @@ refusal of one part refuses all of it. Take a fresh snapshot when a change is re
 the checks cannot see (state the old code built that the new code reads
 differently) is why the run is never a real one.
 
+A run can also take Microsoft's own copy of a DLL in place of gala's,
+which places a gap that could be above the kernel or below it:
+
+```sh
+cargo xtask boot-test 'office_word$' --from-windows xmllite.dll
+```
+
+The program gets further, and what was missing was the DLL's; it stops in
+the same place, and what was missing is under both. That is no more a
+pass than a hot swap is -- `ran on Windows' own DLLs (not a real run)`,
+exit status 4, refused in CI -- and the DLL still has to find what it
+imports in the image.
+
 The details, pitfalls and limits are in
 [`docs/WORKFLOW.md`](docs/WORKFLOW.md) ("Machine snapshots", "Hot
-swapping DLLs and the kernel into a snapshot (at your own risk)").
+swapping DLLs and the kernel into a snapshot (at your own risk)",
+"Windows' own DLL in place of gala's (at your own risk)").
 
 ## Running your own programs
 
