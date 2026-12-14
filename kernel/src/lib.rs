@@ -423,6 +423,13 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     if let Some(text) = cmdline.value("events_data") {
         nt::syscalls::registry_calls::peek_bytes(text);
     }
+    // `afd_slow_serve=<ms>`: how long a socket request holds its place
+    // after its server has looked and found nothing, which is the window
+    // a readiness change arriving is given up on in. For a test of that
+    // race (afd_slow_serve; nt::afd::hold_the_place).
+    if let Some(text) = cmdline.value("afd_slow_serve") {
+        nt::afd::slow_serve(text);
+    }
     // `stack_at=<service>[:<n>]`: the calling thread's user stack the
     // first few times a process reaches that system call (nt::stack_at).
     if let Some(spec) = cmdline.value("stack_at") {

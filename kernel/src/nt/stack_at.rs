@@ -754,12 +754,24 @@ pub fn dump_path(process: &Process, sp: u64, prefix: &str) {
         let mut value = [0u8; 8];
         value.copy_from_slice(word);
         let value = u64::from_le_bytes(value);
-        if module_at(process, value).is_none() {
-            continue;
-        }
+        let Some(module) = module_at(process, value) else { continue };
         found += 1;
         if named < DUMP_NAMED && value != last {
-            info!("{prefix}[{}+{:#05x}] {}", platform::SP_NAME, 8 * i, At::of(process, value));
+            // The function the word is in as well as where it points:
+            // a return address is somewhere the program does not come
+            // back to, so an instrument cannot be pointed at it, and
+            // the function it is in is an address that can be
+            // (`watch=<module>+<offset>`). Looked up before the line,
+            // because it reads the program's memory and a log line's
+            // arguments are formatted with the console's lock held.
+            let entry = super::crashreport::function_entry(process, &module, value);
+            let at = At::of(process, value);
+            info!(
+                "{prefix}[{}+{:#05x}] {at}{}",
+                platform::SP_NAME,
+                8 * i,
+                super::crashreport::Entry::of(process, entry)
+            );
             named += 1;
             last = value;
         }
@@ -870,8 +882,18 @@ fn capture(
         let mut value = [0u8; 8];
         value.copy_from_slice(word);
         let value = u64::from_le_bytes(value);
-        if module_at(process, value).is_some() {
-            info!("stack:   [{}+{:#05x}] {}", platform::SP_NAME, 8 * i, At::of(process, value));
+        if let Some(module) = module_at(process, value) {
+            // As in `dump_path`: the function it is in is the address
+            // an instrument can be pointed at, and both lookups read
+            // the program's memory, so they happen before the line.
+            let entry = super::crashreport::function_entry(process, &module, value);
+            let at = At::of(process, value);
+            info!(
+                "stack:   [{}+{:#05x}] {at}{}",
+                platform::SP_NAME,
+                8 * i,
+                super::crashreport::Entry::of(process, entry)
+            );
             shown += 1;
         }
     }

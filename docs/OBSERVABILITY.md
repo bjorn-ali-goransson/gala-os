@@ -1521,8 +1521,11 @@ a new line, since QEMU's end can cut the guest's last one off):
    unreadable (`statedump_test`'s main thread and its seventh); the path
    above the system call stub, which is the words on the thread's user
    stack that point into one of its images, in the shape a stack capture
-   prints them: `[rsp+0x010] 0x... (user32.dll+0x...)` and then `(10 of
-   the 128 words above its stack pointer are in an image, 6 named)` --
+   prints them: `[rsp+0x010] 0x... (user32.dll+0x...), in
+   user32.dll+0x...`, where the word points and the function it is in
+   ("A scanned stack value names the function it is in" above), and then
+   `(10 of the 128 words above its stack pointer are in an image, 6
+   named)` --
    the `called from` line names the one function that made the call,
    which for a wait is whichever wait function of kernel32 or ntdll the
    program went through and says nothing of what it was doing, so this
@@ -1585,7 +1588,18 @@ a new line, since QEMU's end can cut the guest's last one off):
    that has waited there two hundred times), the ledger, every registry change
    notification armed (`statedump: registry watch pid P key K
    subordinate S filter F tree T waiting N (B thread-bound) change kept
-   C`: who waits on which key), C:'s write-back (`statedump: persist:
+   C`: who waits on which key), every socket request still pending
+   (`statedump: afd: socket S: N pending, P poll(s)`, then a line for
+   each: `statedump: afd:   request 1 connect queued for 133367 ms`,
+   with `being served` in place of `queued` while a thread is in it, and
+   `, a sweep came by while it was served` where that happened, ARCHITECTURE "Sockets"; `statedump: afd:
+   no socket request pending` when there is none. A request that pends
+   and never completes leaves a thread waiting on an event and nothing
+   else, and the flight recorder's last lines name the system call, not
+   the queue: these name the endpoint, the kind and the age, and a
+   request whose socket simply has nothing to say looks exactly like one
+   nothing is ever coming back to until the age says which it is),
+   C:'s write-back (`statedump: persist:
    write-back every N ms: syncs <cause> K, ...; D pages dirty now, at
    most M (limit L); T calls throttled`), each Linux thread (`lx: pid P thread
    T (core C): mask .. pending .. process pending .. blocked|running`),
@@ -1733,17 +1747,20 @@ at all -- the case a server boot from a USB has.
 process. When the process ends with that exception's code (unhandled),
 `crash report:` lines give the code and its name, the thread, the
 personality and session, the address as module+offset (the executable or
-an image view), what was read/written/executed, the registers and the
-top eight stack words, each named by module when it points into an
-image; then the eight words at each general register that points to
+an image view) and the function it is in, what was
+read/written/executed, the registers and the top eight stack words, each
+named by module and function when it points into an image; then the eight words at each general register that points to
 readable memory (`[ebx] ...`: the fields of the object a bad pointer was
 read from), what any register points at as text or as an image
 (`r14 -> "gala table entry"`, `rcx is 0x14000356a (crash.exe+0x356a)`:
 four characters at least, ASCII or UTF-16, and a value below the first
 64 KiB left alone -- a register holding a pointer to a name is what says
 which name a call was about, where its value says nothing), and of the
-next 128 stack words those that point into an image (`[esp+0x0dc] 0x77fdf7 (setup.exe+0x37fdf7)`: the return addresses
-of the calls that led there, with how many of the readable words did).
+next 128 stack words those that point into an image (`[esp+0x0dc]
+0x77fdf7 (setup.exe+0x37fdf7), in setup.exe+0x37fd00`: the return
+addresses of the calls that led there and the function each is in, with
+how many of the readable words did and how many named a function --
+below).
 The note reads the deeper stack a page's part at a time, as every
 delivered exception takes one. The report then says what the thread was
 doing: `thread 16's last calls, oldest first: NtWriteFile=0x00000000,
@@ -1755,6 +1772,32 @@ and status as one entry with its count. An exception a program raises
 itself can carry nothing else at all -- Office's 0xE0000002 names no
 parameters -- and then what the thread called last is the only account
 of what it gave up on. Scenario `crash_raise` pins it.
+
+**A scanned stack value names the function it is in, not only where it
+points.** A return address is a place a program does not come back to:
+an instrument cannot be pointed at it, and two calls from the same
+function land at different offsets, so a chain read twice is two
+different lists of numbers. The function's own entry is neither -- it is
+the address `watch=<module>+<offset> watch_kind=exec` takes, and it is
+the same number in every run of the same build, which makes a chain
+something to compare and to search for. So every scan prints both:
+`[rsp+0x0a8] 0x... (Mso20win32client.dll+0x142d2f), in
+Mso20win32client.dll+0x142974`.
+
+The function comes from the image's **exception directory** (`.pdata`,
+`nt::pe::exception_directory`), the table a 64-bit PE carries so that
+unwinding can find the function an address belongs to; a lookup is a
+binary search of it (`nt::pe::function_at`) bounded by each entry's own
+extent, so a value no entry covers names nothing rather than the
+function below it. Reading a data directory is reading the image's
+table of contents and not its code: no instruction is decoded
+(CLEAN_ROOM). Three things print a scan and all three name the function:
+the crash report's `[rsp+...]` lines, the state dump's path above a
+system call, and a stack capture's. A line with no `in` is a value the
+table does not cover -- a saved pointer, a number that happens to land in
+an image, or a module's base -- and a 32-bit image keeps no such table
+at all, so a WOW64 report names nothing and says so
+(`wow64_crash`, which asserts that it says so).
 
 **A `GalaRecordMissing` among the calls is named, not counted.** It is
 gala's user mode recording a row of the ledger, and the name and the
@@ -2380,10 +2423,11 @@ text any of them points at, and a line per stack word that points into a
 loaded image:
 
 ```
-stack: NtWriteFile from stack_at_test.exe (pid 4, tid 8), capture 4 of 5, at 0x180001cfa (ntdll.dll+0x1cfa)
+stack: NtWriteFile from stack_at_test.exe (pid 4, tid 8), capture 1 of 2, at 0x180001d4a (ntdll.dll+0x1d4a)
 stack:   arguments 0-7: 0x8, 0x0, 0x0, 0x0, 0x1ffa60, 0x14000204a, 0x18, 0x0
 stack:   argument 5 reads as "stack_at_test: k32 one"
-stack:   [rsp+0x000] 0x3ff7fff4750a (kernel32.dll+0x750a)
+stack:   [rsp+0x000] 0x3ff7fff6746a (kernel32.dll+0x746a), in kernel32.dll+0x7390
+stack:   [rsp+0x020] 0x1400014e2 (stack_at_test.exe+0x14e2), in stack_at_test.exe+0x14b0
 stack:   [rsp+0x030] 0x14000204a (stack_at_test.exe+0x204a)
 stack:   (8 of the 128 stack words read from 0x1ffa08 point into an image)
 ```
@@ -2583,8 +2627,8 @@ a breakpoint on one is a single byte. `n` is how many hits are reported,
 ```
 watch: 8 bytes at 0x30000000, reported the first 4 times they are written
 watch: 8 bytes at 0x30000000 written by rip 0x140001008 (just past the write), in watch_test.exe (pid 4), the 1 write so far
-watch:   stack: [rsp+0x000] 0x140001029 (watch_test.exe+0x1029)
-watch:   stack: [rsp+0x030] 0x14000167e (watch_test.exe+0x167e)
+watch:   stack: [rsp+0x000] 0x140001029 (watch_test.exe+0x1029), in watch_test.exe+0x1020
+watch:   stack: [rsp+0x030] 0x1400016ec (watch_test.exe+0x16ec), in watch_test.exe+0x1040
 watch:   stack: (2 of the 128 words above its stack pointer are in an image, 2 named)
 watch: 3 writes to 0x30000000 in all, 3 of them reported
 ```
@@ -2595,7 +2639,9 @@ anything hears of it, which is what makes the value at the address
 readable and the instruction one past. The stack lines are the same scan
 a capture takes ("Stack captures" above), so a word may be a return
 address, a saved pointer, or a number that happens to land in an image --
-and the path they name is what answers "who".
+and the path they name is what answers "who". Each word that an image's
+exception table covers also names the function it is in, which is the
+address this instrument itself takes.
 
 `watch_kind=exec` is the other way round. The breakpoint is a fault taken
 **before** the instruction runs, so the address reported is the
@@ -2608,7 +2654,7 @@ watch:   rax=0x00000000001ff5d0 rbx=0x0000000000000000 rcx=0x00000000deadbeef rd
 watch:   rsi=0x0000000030000000 rdi=0x00000000deadbeef rbp=0x0000000000000000 rsp=0x00000000001ff598
 watch:   r8 =0x0000000000000000 r9 =0x00000000001ff588 r10=0xffffffffffffffff r11=0x0000000000000246
 watch:   r12=0x0000000000000000 r13=0x0000000000000000 r14=0x0000000000000000 r15=0x0000000000000000
-watch:   stack: [rsp+0x000] 0x140001769 (watch_test.exe+0x1769)
+watch:   stack: [rsp+0x000] 0x140001769 (watch_test.exe+0x1769), in watch_test.exe+0x1040
 watch: 0x30000000 was reached 3 times in all, 3 of them reported
 ```
 

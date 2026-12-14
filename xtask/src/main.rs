@@ -1513,6 +1513,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("sshfwd_test", "ntdll.dll", "Windows/System32"),
     ("sshfwd_test", "kernel32.dll", "Windows/System32"),
     ("sshfwd_test", "ws2_32.dll", "Windows/System32"),
+    ("afd_slow_serve", "ntdll.dll", "Windows/System32"),
+    ("afd_slow_serve", "kernel32.dll", "Windows/System32"),
+    ("afd_slow_serve", "ws2_32.dll", "Windows/System32"),
     ("udp_test", "ntdll.dll", "Windows/System32"),
     ("udp_test", "kernel32.dll", "Windows/System32"),
     ("udp_test", "ws2_32.dll", "Windows/System32"),
@@ -6821,6 +6824,7 @@ const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("usb_net", "net: echo listening on port 7", NetClient::Echo),
     ("arm_net_echo", "net: echo listening on port 7", NetClient::Echo),
     ("winsock_test", "winsock_test: listening on port 7", NetClient::Echo),
+    ("afd_slow_serve", "winsock_test: listening on port 7", NetClient::Echo),
     ("udp_echo", "udp_test: listening on port 7", NetClient::Udp),
     ("handover_net", "handover_net_test: listening on port 7", NetClient::HandoverNet),
     ("handover_net_uefi", "handover_net_test: listening on port 7", NetClient::HandoverNet),
@@ -9017,6 +9021,30 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=sshfwd_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["sshfwd_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The readiness change that arrives while a request's place
+        // is held. `afd_slow_serve` holds every place 50 ms after its
+        // server has looked at the socket and found nothing, and this
+        // echo server waits for a client the host connects, sends from
+        // and shuts down, so every change it waits for lands inside
+        // that window. A sweep that comes by there serves nothing of
+        // the request's kind, the place being taken, and the stack
+        // reports a socket's readiness once, as a change: unless the
+        // place records that a sweep came by, the request goes back to
+        // queued and nothing ever comes back to it. Without
+        // `Slot::wanted` this hangs in the first request that waits,
+        // every time (ARCHITECTURE "Sockets").
+        name: "afd_slow_serve",
+        cmdline: "qemu_exit run=winsock_test.exe args=serve afd_slow_serve=50",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "afd: a serve that waits holds its place 50 ms longer",
+            "winsock_test: echoed 65536 bytes",
+            "xtask: net client: echo ok",
+            "winsock_test: ok",
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         name: "winsock_test",
@@ -14044,6 +14072,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // was about to write (`\r` ends the run, as a character
             // that is not printable).
             "stack:   arguments 0-7: ",
+            // Each word of the path names the function it is in, not
+            // only where it points: a call path is then a list of
+            // addresses `watch_kind=exec` can be pointed at.
+            ", in stack_at_test.exe+0x",
             "stack:   argument 5 reads as \"stack_at_test: raw one\"",
             "stack: NtWriteFile: the 5 captures asked for are spent",
         ],
@@ -15358,7 +15390,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "crash report:   eax=",
             "crash report:   eip=",
             "crash report:   [esp+0x00]",
-            "stack values above those point into an image)",
+            // A 32-bit image keeps no exception table, so none of them
+            // can be placed in a function: the summary says so rather
+            // than saying nothing.
+            "none of them in a function an exception table names)",
             "process wow64_test.exe (pid 4) exited with status 0xc0000005",
             BOOT_OK_MARKER,
         ],
@@ -15435,6 +15470,16 @@ const BASE_SCENARIOS: &[Scenario] = &[
              (access violation) in thread",
             "(crash.exe+0x",
             "writing address 0x0",
+            // The fault names the function it is in as well as where it
+            // happened, that entry being the address an instruction
+            // breakpoint can be pointed at and the fault address not.
+            // Both offsets are spelled out, which nothing else here
+            // does, because the fault's line is the only line this
+            // clause can be read off: every other line that carries one
+            // is a scanned stack value, and the assertion below passes
+            // on those alone. `crash.exe` is checked in, so the pair is
+            // the same in every run; it changes when the program does.
+            "(crash.exe+0x2180), in crash.exe+0x19d0, writing address 0x0",
             // What is at the address: nothing, which is what says the
             // pointer was never memory (`crash_region` is the other
             // answer).
@@ -15444,7 +15489,11 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "crash report:   personality nt, session ",
             "crash report:   rax=",
             "crash report:   [rsp+0x00]",
-            "stack values above those point into an image)",
+            // Each stack value that points into an image also names the
+            // function it is in, which is what an instruction breakpoint
+            // can be pointed at (`watch=<module>+<offset>`); the value
+            // itself is only where a call would have returned to.
+            "of them name the function they are in)",
             "process crash.exe (pid 4) exited with status 0xc0000005",
             BOOT_OK_MARKER,
         ],
