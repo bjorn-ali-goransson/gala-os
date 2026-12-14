@@ -943,6 +943,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("dhcp_test", "ntdll.dll", "Windows/System32"),
     ("dhcp_test", "kernel32.dll", "Windows/System32"),
     ("dhcp_test", "iphlpapi.dll", "Windows/System32"),
+    ("dhcp_link_test", "ntdll.dll", "Windows/System32"),
+    ("dhcp_link_test", "kernel32.dll", "Windows/System32"),
+    ("dhcp_link_test", "iphlpapi.dll", "Windows/System32"),
     ("keyed_event_test", "ntdll.dll", "Windows/System32"),
     ("keyed_event_test", "kernel32.dll", "Windows/System32"),
     ("registry_test", "ntdll.dll", "Windows/System32"),
@@ -3416,6 +3419,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_regnotify_test", "x86/kernel32.dll", "Windows/SysWOW64"),
     ("wow64_regnotify_test", "x86/advapi32.dll", "Windows/SysWOW64"),
     ("wow64_regnotify_test", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
+    ("wow64_dhcp_test", "wow64.dll", "Windows/System32"),
+    ("wow64_dhcp_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_dhcp_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_dhcp_test", "x86/iphlpapi.dll", "Windows/SysWOW64"),
     // gala's UCRT, called directly (user/ucrt_test), x64 and x86.
     ("ucrt_test", "ntdll.dll", "Windows/System32"),
     ("ucrt_test", "kernel32.dll", "Windows/System32"),
@@ -4059,6 +4066,7 @@ const USER_PROGRAMS: &[&str] = &[
     "keyed_event_test",
     "iphlpapi_test",
     "dhcp_test",
+    "dhcp_link_test",
     "afd_poll_test",
     "dirchange_test",
     "win32_misc_test",
@@ -4156,6 +4164,7 @@ const USER_PROGRAMS_X86: &[&str] = &[
     "wow64_k32_test",
     "wow64_adv_test",
     "wow64_regnotify_test",
+    "wow64_dhcp_test",
     "wow64_actctx_test",
     "wow64_ucrt_test",
     "wow64_office_api_test",
@@ -8033,14 +8042,19 @@ const QEMU_SHA256: &str = "5a8289c7940dc77d3873c81a6c29ba3afe1446fc9d36e77fa1658
 /// it is configured. `aio-main-loop-wakeup`: a vCPU's synchronous block
 /// write (the firmware's variable store) polled the main loop's AioContext
 /// and consumed the wakeup of a main-loop timer the guest then waited on
-/// alone (ROADMAP AR, the firmware countdown; WORKFLOW "QEMU"). Dropped
-/// when a QEMU release with a fix is pinned.
-const QEMU_PATCHES: &[(&str, &str)] =
-    &[("aio-main-loop-wakeup", include_str!("../qemu/aio-main-loop-wakeup.patch"))];
+/// alone (ROADMAP AR, the firmware countdown; WORKFLOW "QEMU").
+/// `usb-net-link-state`: usb-net's CDC-ECM NETWORK_CONNECTION notification
+/// carries the NIC queue's link (`set_link`), which it otherwise always
+/// reported up (`usb_dhcp_link`). Each is dropped when a QEMU release with
+/// a fix is pinned.
+const QEMU_PATCHES: &[(&str, &str)] = &[
+    ("aio-main-loop-wakeup", include_str!("../qemu/aio-main-loop-wakeup.patch")),
+    ("usb-net-link-state", include_str!("../qemu/usb-net-link-state.patch")),
+];
 /// The build's name, and its directory under `~/.cache/gala-qemu`: the
 /// version and gala's patch level, so a cache of the unpatched build (CI's
 /// included, whose key carries this) is never taken for the patched one.
-const QEMU_BUILD: &str = "11.1.3-gala1";
+const QEMU_BUILD: &str = "11.1.3-gala2";
 
 fn qemu_prefix() -> PathBuf {
     let home = env::var_os("HOME").map_or_else(|| PathBuf::from("/root"), PathBuf::from);
@@ -9156,6 +9170,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "usb: CDC-ECM on port",
             "net: usb CDC-ECM",
             "net: link up, 10.0.2.15/24",
+            // The link state from the adapter's notification endpoint.
+            "usb: cdc: link up (port",
             "net_echo: echoed 65536 bytes",
             "xtask: net client: echo ok",
         ],
@@ -9757,6 +9773,85 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2",
             "dhcp_test: address 10.0.3.15/24 gateway 10.0.3.2 dns 10.0.3.3 server 10.0.3.2",
+            "dhcp_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // WF: the link goes down under a lease and comes back
+        // (`LINK_STEPS` takes it down and up through the monitor when the
+        // program says it waits): NotifyAddrChange completes each time,
+        // the adapter is down without its address in between, and a new
+        // lease brings the same address back.
+        name: "dhcp_link_test",
+        cmdline: "qemu_exit net=dhcp run=dhcp_link_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "dhcp_link_test: lease 10.0.3.15/24; waiting for the link to go down",
+            "net: link down",
+            "net: dhcp: lease lost (10.0.3.15/24)",
+            "dhcp_link_test: link down; waiting for it to come back",
+            "net: link up",
+            "dhcp_link_test: back with 10.0.3.15/24",
+            "dhcp_link_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // dhcp_link_test on a USB Ethernet adapter (QEMU's usb-net, a
+        // CDC-ECM function, `USB_NET_SCENARIOS`) instead of virtio-net:
+        // the link state comes in the adapter's NETWORK_CONNECTION
+        // notifications on its interrupt endpoint (CDC 1.2 6.3.1).
+        // PENDING: QEMU's usb-net does not report `set_link` in them.
+        name: "usb_dhcp_link",
+        cmdline: "qemu_exit net=dhcp run=dhcp_link_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "usb: CDC-ECM on port",
+            "net: usb CDC-ECM",
+            "dhcp_link_test: lease 10.0.3.15/24; waiting for the link to go down",
+            "usb: cdc: link down",
+            "net: link down",
+            "net: dhcp: lease lost (10.0.3.15/24)",
+            "dhcp_link_test: link down; waiting for it to come back",
+            "usb: cdc: link up",
+            "net: link up",
+            "dhcp_link_test: back with 10.0.3.15/24",
+            "dhcp_link_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The same through WOW64 (user/dhcp_test built for x86): the
+        // structures in their x86 layouts.
+        name: "wow64_dhcp_test",
+        cmdline: "qemu_exit net=dhcp run=wow64_dhcp_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2",
+            "wow64_dhcp_test: address 10.0.3.15/24 gateway 10.0.3.2 dns 10.0.3.3 server 10.0.3.2",
+            "wow64_dhcp_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // WF layer 1, R9: the DHCP lease across a kernel handover. The
+        // program reads its lease, asks for a handover and reads it again
+        // in the next kernel: the same address and lease times, because
+        // the next kernel took the lease over (the LEASE section) and
+        // its client renews it at T1 as the first would have, instead of
+        // asking for an address from scratch.
+        name: "handover_dhcp",
+        cmdline: "qemu_exit handover=1 net=dhcp run=dhcp_test.exe args=handover",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2",
+            "dhcp_test: address 10.0.3.15/24 gateway 10.0.3.2 dns 10.0.3.3 server 10.0.3.2",
+            "handover: generation 1 (from generation 0)",
+            "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2 carried from the previous kernel",
+            "handover: resumed process dhcp_test.exe",
+            "dhcp_test: in the next kernel",
+            "dhcp_test: lease kept across the handover",
             "dhcp_test: ok",
             "exited with status 0x00000000",
         ],
@@ -12489,6 +12584,21 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["netprofm_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // The same on a network (DHCP_SCENARIOS, its modules
+        // netprofm_test's): a card with a lease and a gateway is the
+        // internet, which netprofm says in its row of what it answered
+        // (read from the kernel's interface records).
+        name: "netprofm_dhcp",
+        cmdline: "qemu_exit net=dhcp run=netprofm_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2",
+            "netprofm.dll!the network is the internet (a card with a gateway)",
+            "netprofm_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // OF: WMI's locator (wbemprox.dll) as Windows serves it -- the
         // class object and factory, the interfaces the locator answers,
         // and what ConnectServer says when it cannot connect. Word's MSO
@@ -13010,7 +13120,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 37 section kinds; with programs)",
+             extended state 0xe7, 38 section kinds; with programs)",
             "handover: carrying 1 process(es), 10 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
@@ -13061,14 +13171,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 36 section kinds; with programs)",
+             extended state 0xe7, 37 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 3; this \
              kernel writes version 4, which needs a reader of version 4",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 36 section kinds)",
+             extended state 0xe7, 37 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -17508,6 +17618,8 @@ fn events_flag() -> String {
 /// (the same set: they share a VM); a scenario listed more than once
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
+    ("netprofm_dhcp", "netprofm_test"),
+    ("usb_dhcp_link", "dhcp_link_test"),
     ("presenter_size", "metrics_test"),
     ("hook_match_test", "hook_test"),
     ("onecpu_lx_unix_wait", "lx_unix"),
@@ -17592,6 +17704,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_net", "handover_net_test"),
     ("handover_net_uefi", "handover_net_test"),
     ("handover_net_self", "handover_net_test"),
+    ("handover_dhcp", "dhcp_test"),
     ("udp_echo", "udp_test"),
     ("handover_k32_twice", "handover_k32_test"),
     ("handover_upgrade", "handover_k32_test"),
@@ -18715,6 +18828,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wow64_waitidle_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_credman_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_regnotify_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_dhcp_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_actctx_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_runas_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("win32_misc_test", "a child process (its 32-bit wow64_test.exe, IsWow64Process2)"),
@@ -18759,6 +18873,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("paint_thread_test", "needs a screen (the square must reach the desktop)"),
     ("usb_input", "needs a screen (QEMU's sendkey and mouse_move) and xHCI"),
     ("usb_net", "needs xHCI and a USB network adapter"),
+    ("usb_dhcp_link", "needs xHCI and a USB network adapter"),
     ("gala_cli", "needs a screen (shasha) and child processes"),
     ("console_window", "needs a screen (the console window is on the desktop)"),
     ("start_menu", "needs a screen (the start menu is on the desktop)"),
@@ -20152,7 +20267,7 @@ fn run_vm_once(
     } else if CARD_SCENARIOS.contains(&iso_scenario(iso)) {
         add_card(&mut cmd);
     } else if DHCP_SCENARIOS.contains(&iso_scenario(iso)) {
-        add_dhcp_card(&mut cmd);
+        add_dhcp_card(&mut cmd, iso_scenario(iso));
     }
     if let Some(disk) = disk {
         add_disk(&mut cmd, disk, disk_controller(iso_scenario(iso)));
@@ -20209,6 +20324,14 @@ fn run_vm_once(
     let mut stopped = false;
     let mut screen_verdict: Option<String> = None;
     let mut dump_note = None;
+    // LINK_STEPS: the monitor commands this scenario sends, those sent
+    // so far, and what each did (part of the run's output).
+    let link_steps = LINK_STEPS
+        .iter()
+        .find(|(n, _)| *n == iso_scenario(iso))
+        .map_or(&[][..], |(_, steps)| *steps);
+    let mut link_sent = 0;
+    let mut link_notes = String::new();
     // The guest's `uptime_ms=` marks against the host's time, timed by a
     // thread of their own (clockcheck.rs).
     let clock_marks = clockcheck::Watcher::start(&log, start);
@@ -20250,6 +20373,21 @@ fn run_vm_once(
             }
         }
         shots.take_due(&socket, start.elapsed(), &log);
+        if let Some(&(line, command)) = link_steps.get(link_sent)
+            && fs::read(&log).is_ok_and(|b| b.windows(line.len()).any(|w| w == line.as_bytes()))
+        {
+            let note = match monitor_command(&socket, command) {
+                Ok(reply) if reply.is_empty() => format!(
+                    "xtask: link: {command:?} at {:.1} s ({line:?})\n",
+                    start.elapsed().as_secs_f64()
+                ),
+                Ok(reply) => format!("xtask: link: {command:?}: QEMU said {reply:?}\n"),
+                Err(e) => format!("xtask: link: {command:?} not sent: {e}\n"),
+            };
+            eprint!("{}", note.replace("xtask: ", &format!("xtask: {}: ", iso_scenario(iso))));
+            link_notes += &note;
+            link_sent += 1;
+        }
         if let Some(check) = screen.filter(|_| screen_verdict.is_none())
             && fs::read(&log)
                 .is_ok_and(|b| b.windows(check.marker.len()).any(|w| w == check.marker.as_bytes()))
@@ -20433,6 +20571,11 @@ fn run_vm_once(
         }
         serial += STOPPED_LINE;
         serial += "\n";
+    }
+    serial += &link_notes;
+    // A step whose line never came: what the guest did not get to.
+    if let Some((line, command)) = link_steps.get(link_sent) {
+        serial += &format!("xtask: link: {command:?} never sent: nothing printed {line:?}\n");
     }
     if let Some(verdict) = screen_verdict {
         serial += &verdict;
@@ -25218,7 +25361,11 @@ fn add_net_with(cmd: &mut Command, port: u16, guest: u16, extra: &str) {
 
 /// Scenarios whose network card is QEMU's usb-net (a CDC-ECM function)
 /// on an xHCI controller instead of virtio-net (ROADMAP HW step 3).
-const USB_NET_SCENARIOS: &[&str] = &["usb_net"];
+const USB_NET_SCENARIOS: &[&str] = &["usb_net", "usb_dhcp_link"];
+
+/// QEMU's usb-net on netdev `n0`, on its own xHCI controller.
+const USB_NET_DEVICE: [&str; 4] =
+    ["-device", "qemu-xhci,id=xhci", "-device", "usb-net,netdev=n0,bus=xhci.0"];
 
 /// add_net_to with the user network behind a USB Ethernet adapter on
 /// its own xHCI controller.
@@ -25227,7 +25374,7 @@ fn add_usb_net(cmd: &mut Command, port: u16, guest: u16) {
         .arg(format!(
             "user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:{guest},hostfwd=udp:127.0.0.1:{port}-:{guest}"
         ))
-        .args(["-device", "qemu-xhci,id=xhci", "-device", "usb-net,netdev=n0,bus=xhci.0"]);
+        .args(USB_NET_DEVICE);
 }
 
 /// Scenarios booted on a machine with no i8042 (`-machine
@@ -25255,11 +25402,54 @@ fn add_card(cmd: &mut Command) {
 /// 10.0.3.2, DNS 10.0.3.3): the kernel's static 10.0.2.15 is outside
 /// it, so the scenario works only with the address DHCP gave
 /// (`add_dhcp_card`; ROADMAP WF layer 1).
-const DHCP_SCENARIOS: &[&str] = &["dhcp_test"];
+const DHCP_SCENARIOS: &[&str] = &[
+    "dhcp_test",
+    "wow64_dhcp_test",
+    "dhcp_link_test",
+    "usb_dhcp_link",
+    "netprofm_dhcp",
+    "handover_dhcp",
+];
 
-/// A virtio-net card on QEMU's user network at 10.0.3.0/24.
-fn add_dhcp_card(cmd: &mut Command) {
-    cmd.args(["-netdev", "user,id=n0,net=10.0.3.0/24", "-device", "virtio-net-pci,netdev=n0"]);
+/// Monitor commands a scenario's run sends when its serial log first has
+/// a line: `(scenario, [(line, command)])`, in order, each once the one
+/// before was sent. For a guest that must see something happen outside
+/// it at a moment of its choosing (a link going down: `set_link`), which
+/// it marks by printing the line once it is ready for it.
+const LINK_STEPS: &[(&str, &[(&str, &str)])] =
+    &[("dhcp_link_test", DHCP_LINK_STEPS), ("usb_dhcp_link", DHCP_LINK_STEPS)];
+
+/// user/dhcp_link_test's steps: the link down under a lease, then back.
+const DHCP_LINK_STEPS: &[(&str, &str)] = &[
+    ("dhcp_link_test: lease 10.0.3.15/24; waiting for the link to go down", "set_link n0 off"),
+    ("dhcp_link_test: link down; waiting for it to come back", "set_link n0 on"),
+];
+
+/// Sends `command` to the monitor at `socket` and returns its reply (QEMU
+/// answers `set_link` with nothing when it worked): what follows the
+/// monitor's echo of the command, its greeting read first.
+fn monitor_command(socket: &Path, command: &str) -> Result<String> {
+    use std::io::Write;
+    let mut monitor = std::os::unix::net::UnixStream::connect(socket)
+        .map_err(|e| format!("cannot connect to the QEMU monitor: {e}"))?;
+    let _greeting = monitor_reply(&mut monitor);
+    writeln!(monitor, "{command}").map_err(|e| e.to_string())?;
+    let said = monitor_reply(&mut monitor);
+    // The echo redraws the line as it is typed: the reply is after the
+    // last whole copy of the command.
+    let reply = said.rsplit_once(command).map_or(said.as_str(), |(_, after)| after);
+    Ok(reply.trim_matches(|c: char| c == ' ' || c == '|').to_string())
+}
+
+/// A card on QEMU's user network at 10.0.3.0/24: virtio-net, or for
+/// `USB_NET_SCENARIOS` QEMU's usb-net.
+fn add_dhcp_card(cmd: &mut Command, scenario: &str) {
+    cmd.args(["-netdev", "user,id=n0,net=10.0.3.0/24"]);
+    if USB_NET_SCENARIOS.contains(&scenario) {
+        cmd.args(USB_NET_DEVICE);
+    } else {
+        cmd.args(["-device", "virtio-net-pci,netdev=n0"]);
+    }
 }
 
 /// Scenarios whose guest fetches `http://10.0.2.100/` from the host
@@ -25930,7 +26120,7 @@ const DISK_BOOT_SCENARIOS: &[&str] = &["boot_from_disk", "install_to_disk"];
 
 /// What `gala setup` installs in `install_to_disk`: the release tree
 /// (`release-tree`'s files: the kernel, the system DLLs, Limine, the
-/// sealed config with an empty command line, the manifest) as a ustar
+/// sealed config with RELEASE_CMDLINE, the manifest) as a ustar
 /// archive, shipped as `C:\gala\release.tar` (`make_release_tar`).
 const INSTALL_RELEASE_TAR: &str = "target/install/release.tar";
 
@@ -29588,8 +29778,8 @@ fn system_modules() -> Vec<(&'static str, &'static str)> {
 /// (what the update feed publishes, ARCHITECTURE "The update feed"): the
 /// image tree `make_iso` stages, with the kernel, system_modules, Limine,
 /// the sealed config and the signed manifest, and no test programs, test
-/// DLLs or scenario modules. The kernel command line is empty, as
-/// `cargo xtask build`'s. `dir` must not exist or be empty.
+/// DLLs or scenario modules. The kernel command line is RELEASE_CMDLINE
+/// (the address from DHCP). `dir` must not exist or be empty.
 fn release_tree(release: bool, dir: &Path) -> Result {
     if fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()) {
         return Err(format!("{}: not empty (release-tree writes a new tree)", dir.display()));
@@ -29613,7 +29803,7 @@ fn release_tree(release: bool, dir: &Path) -> Result {
     make_iso_unchecked(
         release,
         "release",
-        "",
+        RELEASE_CMDLINE,
         &modules,
         &trust::DEFAULT,
         Output::ReleaseTree(dir),
@@ -29709,6 +29899,16 @@ mod release_tree_tests {
     }
 
     #[test]
+    fn downloadable_images_and_the_release_ask_for_dhcp() {
+        // A physical PC's network, or another hypervisor's, gives its
+        // address by DHCP; QEMU's user network gives the same 10.0.2.15
+        // either way (ROADMAP WF).
+        for cmdline in [DEMO_CMDLINE, DEMO_CMDLINE_AARCH64, RELEASE_CMDLINE] {
+            assert!(cmdline.split_whitespace().any(|w| w == "net=dhcp"), "{cmdline:?}");
+        }
+    }
+
+    #[test]
     fn a_downloadable_image_carries_the_release_gala_setup_installs() {
         // As install_to_disk's image does: C:\gala\release.tar.
         let installer = installer_modules(false);
@@ -29721,11 +29921,18 @@ mod release_tree_tests {
 
 /// What `cargo xtask iso` runs without a command line: a few programs that
 /// show the C runtime-free, Rust and Go layers on any machine.
-const DEMO_CMDLINE: &str = "run=hello.exe,go_hello.exe,go_goroutines.exe";
+/// `net=dhcp`: the card's address from the network's DHCP server, which is
+/// what a physical PC's network and every hypervisor's give.
+const DEMO_CMDLINE: &str = "net=dhcp run=hello.exe,go_hello.exe,go_goroutines.exe";
 /// aarch64's demo (`iso --arch aarch64`): the desktop on the kernel's
 /// virtio-gpu (QEMU `virt`'s firmware gives no framebuffer), hello.exe's
 /// ARM64 build (the Go programs are x64's).
-const DEMO_CMDLINE_AARCH64: &str = "display=virtio run=hello.exe";
+const DEMO_CMDLINE_AARCH64: &str = "net=dhcp display=virtio run=hello.exe";
+
+/// The kernel command line of the release tree, sealed into its
+/// limine.conf: what an installed gala boots with. Its address from
+/// DHCP, as DEMO_CMDLINE's.
+const RELEASE_CMDLINE: &str = "net=dhcp";
 
 /// What every image `cargo xtask iso` writes carries for `gala setup`
 /// (ROADMAP IN step 4a): the release it installs, `C:\gala\release.tar`

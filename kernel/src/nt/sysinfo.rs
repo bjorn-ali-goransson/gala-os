@@ -60,7 +60,8 @@ pub fn query_performance_counter_information() -> [u8; 12] {
 /// IFTYPE, MTU, MAC length (u32 each), MAC (8 bytes), IPv4 address (4;
 /// 0.0.0.0: none yet), prefix length (u32), NetLuidIndex (u32), IPv4
 /// default gateway (4; 0.0.0.0: none), flags (u32: bit 0 the address is
-/// DHCP's, bit 1 a lease is held), the DHCP server (4), the DNS servers'
+/// DHCP's, bit 1 a lease is held, bit 2 the link is down), the DHCP
+/// server (4), the DNS servers'
 /// count (u32) and up to three (4 each), the lease obtained and expiring
 /// (NT system time, u64 each; 0 without a lease).
 pub const GALA_NETWORK_INTERFACES: u32 = 0x6761_0001;
@@ -69,6 +70,7 @@ pub const INTERFACE_RECORD: usize = 80;
 /// INTERFACE_RECORD's flags.
 pub const INTERFACE_DHCP: u32 = 1;
 pub const INTERFACE_LEASE: u32 = 2;
+pub const INTERFACE_LINK_DOWN: u32 = 4;
 
 /// gala's own class (not Windows'): the sessions that exist, for gala's
 /// wtsapi32.dll (Windows' asks its Remote Desktop service over RPC).
@@ -138,6 +140,9 @@ pub fn interfaces(
         let mut flags = if e.dhcp { INTERFACE_DHCP } else { 0 };
         if e.lease.is_some() {
             flags |= INTERFACE_LEASE;
+        }
+        if !e.link {
+            flags |= INTERFACE_LINK_DOWN;
         }
         list[1] = Some(Interface {
             index: 2,

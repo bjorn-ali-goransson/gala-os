@@ -2,7 +2,8 @@
 //! and report-descriptor mouse it reads (`hid`), and the CDC-ECM/NCM
 //! Ethernet adapter it drives (`cdc`); the input thread polls the HID
 //! devices (`poll`), the network stack sends and receives frames
-//! (`net_send`, `net_receive`). ARCHITECTURE "USB".
+//! (`net_send`, `net_receive`) and reads the adapter's link state
+//! (`net_link_up`). ARCHITECTURE "USB".
 
 macro_rules! log {
     ($level:ident, $($arg:tt)*) => {{
@@ -18,7 +19,9 @@ pub mod hid;
 pub mod xhci;
 
 #[cfg(not(test))]
-pub use kernel::{init, net_mac, net_receive, net_send, poll, present, stats};
+pub use kernel::{
+    init, log_net_stats, net_link_up, net_mac, net_receive, net_send, poll, present, stats,
+};
 
 /// The host tests drive the controller model directly.
 #[cfg(test)]
@@ -48,6 +51,14 @@ pub fn net_send(_: &[u8]) -> bool {
 pub fn net_receive(_: &mut [u8]) -> Option<usize> {
     None
 }
+
+#[cfg(test)]
+pub fn net_link_up() -> bool {
+    false
+}
+
+#[cfg(test)]
+pub fn log_net_stats() {}
 
 #[cfg(not(test))]
 mod kernel {
@@ -185,6 +196,33 @@ mod kernel {
     /// length.
     pub fn net_receive(out: &mut [u8]) -> Option<usize> {
         USB.lock().as_mut().and_then(|dev| dev.net_receive(out))
+    }
+
+    /// Whether the adapter's link is up (its NETWORK_CONNECTION
+    /// notifications; down once the adapter is no longer used).
+    pub fn net_link_up() -> bool {
+        USB.lock().as_mut().is_some_and(|dev| dev.net_link_up())
+    }
+
+    /// Logs the adapter's link at the end of a run (with the stack's
+    /// counters): what its notifications said, and how many there were.
+    pub fn log_net_stats() {
+        let Some((port, connections, link, notify, used)) =
+            USB.lock().as_ref().and_then(|dev| dev.net_link_summary())
+        else {
+            return;
+        };
+        let link = if link { "up" } else { "down" };
+        let used = if used { "" } else { "; no longer used" };
+        if !notify {
+            info!("usb: cdc: port {port}: no notification endpoint, the link taken as up{used}");
+        } else if connections == 0 {
+            info!("usb: cdc: port {port}: no NETWORK_CONNECTION read, the link taken as up{used}");
+        } else {
+            info!(
+                "usb: cdc: port {port}: {connections} NETWORK_CONNECTION notifications read, the last said {link}{used}"
+            );
+        }
     }
 
     /// The counters and the events no one asked for.

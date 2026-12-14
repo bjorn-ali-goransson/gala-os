@@ -672,8 +672,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dhcp_link_test"
+version = "0.1.0"
+
+[[package]]
 name = "dhcp_test"
 version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
 
 [[package]]
 name = "dhcpcsvc"
@@ -3647,6 +3654,13 @@ dependencies = [
 
 [[package]]
 name = "wow64_combase_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
+name = "wow64_dhcp_test"
 version = "0.1.0"
 dependencies = [
  "ntrt",

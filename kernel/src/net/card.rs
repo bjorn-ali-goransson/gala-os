@@ -38,6 +38,16 @@ impl Card {
             Card::Usb(u) => u.mac,
         }
     }
+
+    /// Whether the link is up: virtio-net's status, or what the USB
+    /// adapter's NETWORK_CONNECTION notifications said (`usb::net_link_up`;
+    /// the controller's lock is taken inside the stack's).
+    pub fn link_up(&self) -> bool {
+        match self {
+            Card::Virtio(v) => v.link_up(),
+            Card::Usb(_) => crate::usb::net_link_up(),
+        }
+    }
 }
 
 /// The USB Ethernet adapter, as the stack sees it.

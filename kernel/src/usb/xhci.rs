@@ -5,7 +5,8 @@
 //! mouse in the report protocol as its report descriptor describes it),
 //! then read through that interface's interrupt IN endpoint; or, with no
 //! HID interface in any of its configurations, through a CDC-ECM or
-//! CDC-NCM Ethernet function (`cdc`) and its two bulk endpoints.
+//! CDC-NCM Ethernet function (`cdc`): its two bulk endpoints, and its
+//! communications interface's interrupt IN endpoint for the link state.
 //!
 //! Polled: no interrupter is enabled; `Xhci::poll` and the network calls
 //! read the event ring (`drain`), which stashes the HID devices' events
@@ -260,7 +261,9 @@ struct Device<M> {
     input: M,
     buf: M,
     mps0: u32,
-    /// The interrupt endpoint: its context index, its ring, packet size.
+    /// The interrupt endpoint (a HID interface's reports, an Ethernet
+    /// function's notifications): its context index, its ring, packet
+    /// size.
     dci: u8,
     intr: Option<Ring<M>>,
     intr_mps: usize,
@@ -298,6 +301,76 @@ struct Net<M> {
     /// NCM: the next block's wSequence, and the largest block out.
     sequence: u16,
     ntb_out_max: usize,
+    /// Whether the link is up, as the last NETWORK_CONNECTION said (up
+    /// until one says otherwise), the NETWORK_CONNECTIONs read, and the
+    /// notifications being put together.
+    link: bool,
+    connections: u64,
+    notifications: cdc::Notifications,
+    /// The last notification read (a repeated one is not logged again).
+    last: Option<cdc::Notification>,
+}
+
+impl<M> Net<M> {
+    /// Takes a packet from the notification endpoint; whether it was
+    /// one (a malformed one is logged and counted by the caller).
+    fn notified(&mut self, port: u8, packet: &[u8]) -> bool {
+        let Some(n) = self.notifications.feed(packet) else { return true };
+        // A device may repeat a notification on every poll (QEMU's
+        // usb-net sends NETWORK_CONNECTION each time): each is logged
+        // when it differs from the one before, NETWORK_CONNECTION when it
+        // changes the link and the first time.
+        let repeated = self.last == Some(n);
+        self.last = Some(n);
+        match n {
+            cdc::Notification::Connection(up) => {
+                self.connections += 1;
+                if up != self.link || self.connections == 1 {
+                    self.link = up;
+                    let what = if up { "up" } else { "down" };
+                    log!(
+                        info,
+                        "usb: cdc: link {what} (port {port}, NETWORK_CONNECTION {} of {})",
+                        u8::from(up),
+                        self.connections
+                    );
+                }
+            }
+            cdc::Notification::Speed { down, up } if !repeated => {
+                log!(info, "usb: cdc: port {port}: speed {down} bit/s down, {up} bit/s up");
+            }
+            cdc::Notification::Other { code, value } if !repeated => {
+                log!(
+                    info,
+                    "usb: cdc: port {port}: notification {code:#04x} (value {value:#x}) not read"
+                );
+            }
+            cdc::Notification::Malformed { first, len } => {
+                if !repeated {
+                    log!(
+                        warn,
+                        "usb: cdc: port {port}: a {len}-byte packet on the notification endpoint begins no notification (first byte {first:#04x}; counted in errors)"
+                    );
+                }
+                return false;
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+/// The notification endpoint, for the line that says how an Ethernet
+/// function was set up.
+struct NotifyNote(Option<cdc::Interrupt>);
+
+impl core::fmt::Display for NotifyNote {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Some(n) => write!(f, "notifications {:#x}/{}", n.address, n.mps),
+            None => f.write_str("no notification endpoint (the link taken as up)"),
+        }
+    }
 }
 
 /// A HID interface of a configuration descriptor.
@@ -831,9 +904,30 @@ impl<P: Platform> Hc<P> {
         let tx_ring = Ring::new(self.alloc(PAGE)?);
         let rx = self.alloc(NET_SLOT * NET_SLOTS)?;
         let tx = self.alloc(NET_SLOT * NET_SLOTS)?;
+        // The notification endpoint, read like a HID interface's (one
+        // packet per transfer, into the device buffer's slices). Without
+        // one the link is taken as up.
+        let notify = function.notify.filter(|n| n.mps != 0);
+        let notify_dci = notify.map_or(0, |n| (n.address & 0xf) * 2 + 1);
+        let intr = match notify {
+            Some(_) => Some(Ring::new(self.alloc(PAGE)?)),
+            None => None,
+        };
         dev.input.zero(0, PAGE);
-        dev.input.write32(4, 1 | 1 << in_dci | 1 << out_dci);
-        self.write_slot_context(dev, u32::from(in_dci.max(out_dci)));
+        let notify_flag = if notify.is_some() { 1 << notify_dci } else { 0 };
+        dev.input.write32(4, 1 | 1 << in_dci | 1 << out_dci | notify_flag);
+        self.write_slot_context(dev, u32::from(in_dci.max(out_dci).max(notify_dci)));
+        if let (Some(n), Some(ring)) = (notify, intr.as_ref()) {
+            let e = self.ctx(usize::from(notify_dci));
+            let mps32 = u32::from(n.mps);
+            dev.input.write32(e, interval(dev.speed, n.interval) << 16);
+            // Error count 3, type interrupt IN.
+            dev.input.write32(e + 4, 3 << 1 | 7 << 3 | mps32 << 16);
+            let start = ring.start();
+            dev.input.write32(e + 8, start as u32);
+            dev.input.write32(e + 12, (start >> 32) as u32);
+            dev.input.write32(e + 16, mps32 | mps32 << 16);
+        }
         // Error count 3, type bulk IN (6) or OUT (2).
         for (dci, ty, mps, ring) in
             [(in_dci, 6, bin.mps, &rx_ring), (out_dci, 2, bout.mps, &tx_ring)]
@@ -852,6 +946,11 @@ impl<P: Platform> Hc<P> {
             0,
             TRB_CONFIGURE_ENDPOINT << 10 | u32::from(dev.slot) << 24,
         ])?;
+        if let Some(n) = notify {
+            dev.dci = notify_dci;
+            dev.intr = intr;
+            dev.intr_mps = usize::from(n.mps).min(SLICE);
+        }
         // SET_CONFIGURATION.
         self.control(dev, 0x00, 9, u16::from(function.configuration), 0, 0)?;
         // The MAC address string (US English).
@@ -898,9 +997,10 @@ impl<P: Platform> Hc<P> {
             );
             self.recover_ep0(dev)?;
         }
+        let notes = NotifyNote(notify);
         log!(
             info,
-            "usb: {} on port {}, mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, bulk in {:#x}/{} out {:#x}/{}",
+            "usb: {} on port {}, mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, bulk in {:#x}/{} out {:#x}/{}, {notes}",
             function.model.name(),
             dev.port,
             mac[0],
@@ -930,6 +1030,10 @@ impl<P: Platform> Hc<P> {
             tx_busy: 0,
             sequence: 0,
             ntb_out_max,
+            link: true,
+            connections: 0,
+            notifications: cdc::Notifications::default(),
+            last: None,
         });
         Ok(Kind::Net(function.model))
     }
@@ -1193,6 +1297,33 @@ impl<P: Platform> Xhci<P> {
                 continue;
             }
             let residual = (ev[2] & 0xff_ffff) as usize;
+            if dev.net.is_some() && dci == dev.dci {
+                // An Ethernet function's notification: read now (the
+                // link state is the adapter's), its transfer queued again.
+                let Some(trb) = dev.intr.as_ref().and_then(|r| r.trb(param(&ev))) else {
+                    self.hc.stray(&ev);
+                    continue;
+                };
+                let k = (param(&trb).wrapping_sub(dev.buf.phys()) as usize) / SLICE;
+                if k >= INTERRUPT_TRBS {
+                    self.hc.stray(&ev);
+                    continue;
+                }
+                let asked = (trb[2] & 0x1ffff) as usize;
+                let len = asked.saturating_sub(residual).min(SLICE);
+                let mut packet = [0u8; SLICE];
+                dev.buf.copy_out(k * SLICE, &mut packet[..len]);
+                let port = dev.port;
+                if let Some(net) = dev.net.as_mut()
+                    && !net.notified(port, &packet[..len])
+                {
+                    self.stats.errors += 1;
+                }
+                self.hc.queue_interrupt(dev, k);
+                let (slot, dci) = (dev.slot, dev.dci);
+                self.hc.ring(slot, u32::from(dci));
+                continue;
+            }
             if let Some(net) = dev.net.as_mut() {
                 if dci == net.in_dci {
                     let Some(trb) = net.rx_ring.trb(param(&ev)) else {
@@ -1282,6 +1413,29 @@ impl<P: Platform> Xhci<P> {
             .iter()
             .flatten()
             .find_map(|d| d.net.as_ref().filter(|_| !d.dead).map(|n| (n.mac, n.function.model)))
+    }
+
+    /// Whether the first adapter's link is up: as its last
+    /// NETWORK_CONNECTION notification said (up before the first, and
+    /// for an adapter without a notification endpoint); down for one no
+    /// longer used. The controller's events are read first.
+    pub fn net_link_up(&mut self) -> bool {
+        self.drain(RING_TRBS);
+        self.devices
+            .iter()
+            .flatten()
+            .find(|d| d.net.is_some())
+            .is_some_and(|d| !d.dead && d.net.as_ref().is_some_and(|n| n.link))
+    }
+
+    /// The first adapter's link as the end-of-run line gives it: its
+    /// port, the NETWORK_CONNECTIONs read, the link, whether it has a
+    /// notification endpoint and is still used.
+    pub fn net_link_summary(&self) -> Option<(u8, u64, bool, bool, bool)> {
+        self.devices.iter().flatten().find_map(|d| {
+            let n = d.net.as_ref()?;
+            Some((d.port, n.connections, n.link, d.intr.is_some(), !d.dead))
+        })
     }
 
     fn net_device(&mut self) -> Option<&mut Device<P::Mem>> {

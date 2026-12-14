@@ -1,8 +1,9 @@
 //! USB communications-class Ethernet: what a CDC-ECM or CDC-NCM function
 //! looks like in a configuration descriptor (CDC 1.2 ch. 5, ECM 1.2 ch. 5,
-//! NCM 1.0 ch. 5), its MAC address string, and NCM's 16-bit transfer
-//! blocks (NCM 1.0 ch. 3). The controller side (the bulk endpoints, the
-//! requests) is `xhci`'s. ARCHITECTURE "USB".
+//! NCM 1.0 ch. 5), its MAC address string, the notifications its
+//! communications interface sends (CDC 1.2 6.3, ECM 1.2 6.3), and NCM's
+//! 16-bit transfer blocks (NCM 1.0 ch. 3). The controller side (the
+//! endpoints, the requests) is `xhci`'s. ARCHITECTURE "USB".
 
 /// The two Ethernet control models gala drives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +30,14 @@ pub struct Bulk {
     pub mps: u16,
 }
 
+/// An interrupt IN endpoint: its address, largest packet and bInterval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Interrupt {
+    pub address: u8,
+    pub mps: u16,
+    pub interval: u8,
+}
+
 /// What a configuration says of its Ethernet function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Function {
@@ -41,6 +50,9 @@ pub struct Function {
     pub data_alt: u8,
     pub bulk_in: Bulk,
     pub bulk_out: Bulk,
+    /// The communications interface's notification endpoint (its link
+    /// state comes there), if it has one.
+    pub notify: Option<Interrupt>,
     /// The string descriptor holding the MAC address (iMACAddress).
     pub mac_string: u8,
     /// The largest Ethernet frame the function carries (wMaxSegmentSize).
@@ -76,6 +88,7 @@ pub fn find(desc: &[u8]) -> Option<Function> {
     // class).
     let mut current: Option<(u8, u8, u8)> = None;
     let (mut bulk_in, mut bulk_out) = (None, None);
+    let mut notify = None;
     let mut data_alt = None;
     let mut at = 0;
     while at + 2 <= desc.len() {
@@ -122,6 +135,18 @@ pub fn find(desc: &[u8]) -> Option<Function> {
                     at += len;
                     continue;
                 };
+                if class == CLASS_COMM
+                    && Some(number) == comm
+                    && alt == 0
+                    && d[2] & 0x80 != 0
+                    && d[3] & 3 == 3
+                {
+                    notify.get_or_insert(Interrupt {
+                        address: d[2],
+                        mps: u16::from_le_bytes([d[4], d[5]]) & 0x7ff,
+                        interval: d[6],
+                    });
+                }
                 if class == CLASS_DATA
                     && Some(number) == data
                     && data_alt.is_none()
@@ -151,6 +176,7 @@ pub fn find(desc: &[u8]) -> Option<Function> {
         data_alt: data_alt?,
         bulk_in: bulk_in?,
         bulk_out: bulk_out?,
+        notify,
         mac_string: mac_string?,
         max_segment: if max_segment == 0 { 1514 } else { max_segment },
     })
@@ -169,6 +195,82 @@ pub fn parse_mac(string: &[u8]) -> Option<[u8; 6]> {
         mac[i / 2] = mac[i / 2] << 4 | digit;
     }
     Some(mac)
+}
+
+/// A notification's bmRequestType (class, interface, device to host).
+const NOTIFICATION_TYPE: u8 = 0xa1;
+const NETWORK_CONNECTION: u8 = 0x00;
+const CONNECTION_SPEED_CHANGE: u8 = 0x2a;
+/// The data a notification gala reads carries at most (the speed
+/// change's two bit rates).
+const NOTIFICATION_DATA: usize = 8;
+
+/// A notification from the communications interface (CDC 1.2 6.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notification {
+    /// NETWORK_CONNECTION (6.3.1): whether the link is connected.
+    Connection(bool),
+    /// CONNECTION_SPEED_CHANGE (6.3.3): bits per second down and up.
+    Speed { down: u32, up: u32 },
+    /// Another one (RESPONSE_AVAILABLE, a vendor's): its code and value.
+    Other { code: u8, value: u16 },
+    /// A packet that begins no notification: its first byte and length.
+    Malformed { first: u8, len: usize },
+}
+
+/// Reassembles notifications from the interrupt endpoint's packets: the
+/// 8-byte header, then wLength bytes of data, which may come in the
+/// packets that follow when the endpoint's packets are smaller.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Notifications {
+    /// The notification whose data is still coming: its code and value,
+    /// the bytes still to come, the first `NOTIFICATION_DATA` of them.
+    code: u8,
+    value: u16,
+    missing: usize,
+    data: [u8; NOTIFICATION_DATA],
+    have: usize,
+}
+
+impl Notifications {
+    /// Takes one packet (one transfer of at most the endpoint's packet
+    /// size); the notification it completes, if any.
+    pub fn feed(&mut self, packet: &[u8]) -> Option<Notification> {
+        let rest = if self.missing > 0 {
+            let n = packet.len().min(self.missing);
+            self.missing -= n;
+            &packet[..n]
+        } else {
+            if packet.len() < 8 || packet[0] != NOTIFICATION_TYPE {
+                return Some(Notification::Malformed {
+                    first: packet.first().copied().unwrap_or(0),
+                    len: packet.len(),
+                });
+            }
+            self.code = packet[1];
+            self.value = u16::from_le_bytes([packet[2], packet[3]]);
+            let len = usize::from(u16::from_le_bytes([packet[6], packet[7]]));
+            let data = &packet[8..];
+            self.have = 0;
+            self.missing = len.saturating_sub(data.len());
+            &data[..data.len().min(len)]
+        };
+        let n = rest.len().min(NOTIFICATION_DATA - self.have);
+        self.data[self.have..self.have + n].copy_from_slice(&rest[..n]);
+        self.have += n;
+        if self.missing > 0 {
+            return None;
+        }
+        let le32 =
+            |at: usize| u32::from_le_bytes(self.data[at..at + 4].try_into().unwrap_or([0; 4]));
+        Some(match self.code {
+            NETWORK_CONNECTION => Notification::Connection(self.value != 0),
+            CONNECTION_SPEED_CHANGE if self.have == NOTIFICATION_DATA => {
+                Notification::Speed { down: le32(0), up: le32(4) }
+            }
+            code => Notification::Other { code, value: self.value },
+        })
+    }
 }
 
 pub const NTH16_SIGNATURE: u32 = 0x484d_434e; // "NCMH"

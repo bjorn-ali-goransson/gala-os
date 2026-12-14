@@ -188,6 +188,31 @@ pub struct Socket<'a> {
     waker: WakerRegistration,
 }
 
+// gala: begin (see `Socket::bound`).
+
+/// gala: the lease a bound client holds, as plain values: what
+/// `Socket::bound` returns and `Socket::restore` takes, so that a kernel
+/// can write the lease down and a new kernel can go on renewing it
+/// (gala's live kernel handover keeps the address).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bound {
+    /// The server, the address, the router and the DNS servers.
+    pub server: ServerInfo,
+    pub address: Ipv4Cidr,
+    pub router: Option<Ipv4Address>,
+    pub dns_servers: Vec<Ipv4Address, DHCP_MAX_DNS_SERVER_COUNT>,
+    /// When the client asks its server to renew (T1, or the next retry
+    /// while renewing), when it broadcasts to any server (T2, or the next
+    /// retry while rebinding), and when the lease expires.
+    pub renew_at: Instant,
+    pub rebind_at: Instant,
+    pub expires_at: Instant,
+    /// Whether T2 has passed.
+    pub rebinding: bool,
+}
+
+// gala: end
+
 /// DHCP client socket.
 ///
 /// The socket acquires an IP address configuration through DHCP autonomously.
@@ -711,6 +736,57 @@ impl<'a> Socket<'a> {
             }
         }
     }
+
+    // gala: begin (see gala's THIRD_PARTY.md). The lease as plain
+    // values, so that a kernel can write it down and a new kernel can go
+    // on renewing it (gala's live kernel handover keeps the address).
+
+    /// gala: the lease the client holds (None unless it is bound: while
+    /// discovering or requesting there is none to keep).
+    pub fn bound(&self) -> Option<Bound> {
+        match &self.state {
+            ClientState::Renewing(state) => Some(Bound {
+                server: state.config.server,
+                address: state.config.address,
+                router: state.config.router,
+                dns_servers: state.config.dns_servers.clone(),
+                renew_at: state.renew_at,
+                rebind_at: state.rebind_at,
+                expires_at: state.expires_at,
+                rebinding: state.rebinding,
+            }),
+            _ => None,
+        }
+    }
+
+    /// gala: the client holds `bound` as if it had been granted here: it
+    /// renews at `renew_at` (rebinds at `rebind_at`, gives the lease up at
+    /// `expires_at`) as the client that held it would have. Reports no
+    /// change (`poll` gives `None`: whoever restores the lease applies it
+    /// to the interface). Refused (false, the client unchanged) unless the
+    /// address is a unicast one.
+    pub fn restore(&mut self, bound: &Bound) -> bool {
+        if !bound.address.address().x_is_unicast() {
+            return false;
+        }
+        self.state = ClientState::Renewing(RenewState {
+            config: Config {
+                server: bound.server,
+                address: bound.address,
+                router: bound.router,
+                dns_servers: bound.dns_servers.clone(),
+                packet: None,
+            },
+            renew_at: bound.renew_at,
+            rebind_at: bound.rebind_at,
+            rebinding: bound.rebinding,
+            expires_at: bound.expires_at,
+        });
+        self.config_changed = false;
+        true
+    }
+
+    // gala: end
 
     /// Reset state and restart discovery phase.
     ///
