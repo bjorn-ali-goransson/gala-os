@@ -934,6 +934,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("dhcp_test", "ntdll.dll", "Windows/System32"),
     ("dhcp_test", "kernel32.dll", "Windows/System32"),
     ("dhcp_test", "iphlpapi.dll", "Windows/System32"),
+    ("dhcp_link_test", "ntdll.dll", "Windows/System32"),
+    ("dhcp_link_test", "kernel32.dll", "Windows/System32"),
+    ("dhcp_link_test", "iphlpapi.dll", "Windows/System32"),
     ("keyed_event_test", "ntdll.dll", "Windows/System32"),
     ("keyed_event_test", "kernel32.dll", "Windows/System32"),
     ("registry_test", "ntdll.dll", "Windows/System32"),
@@ -4004,6 +4007,7 @@ const USER_PROGRAMS: &[&str] = &[
     "keyed_event_test",
     "iphlpapi_test",
     "dhcp_test",
+    "dhcp_link_test",
     "afd_poll_test",
     "dirchange_test",
     "win32_misc_test",
@@ -9697,6 +9701,26 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2",
             "dhcp_test: address 10.0.3.15/24 gateway 10.0.3.2 dns 10.0.3.3 server 10.0.3.2",
             "dhcp_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // WF: the link goes down under a lease and comes back
+        // (`LINK_STEPS` takes it down and up through the monitor when the
+        // program says it waits): NotifyAddrChange completes each time,
+        // the adapter is down without its address in between, and a new
+        // lease brings the same address back.
+        name: "dhcp_link_test",
+        cmdline: "qemu_exit net=dhcp run=dhcp_link_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "dhcp_link_test: lease 10.0.3.15/24; waiting for the link to go down",
+            "net: link down",
+            "net: dhcp: lease lost (10.0.3.15/24)",
+            "dhcp_link_test: link down; waiting for it to come back",
+            "net: link up",
+            "dhcp_link_test: back with 10.0.3.15/24",
+            "dhcp_link_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -20054,6 +20078,14 @@ fn run_vm_once(
     let mut stopped = false;
     let mut screen_verdict: Option<String> = None;
     let mut dump_note = None;
+    // LINK_STEPS: the monitor commands this scenario sends, those sent
+    // so far, and what each did (part of the run's output).
+    let link_steps = LINK_STEPS
+        .iter()
+        .find(|(n, _)| *n == iso_scenario(iso))
+        .map_or(&[][..], |(_, steps)| *steps);
+    let mut link_sent = 0;
+    let mut link_notes = String::new();
     // The guest's `uptime_ms=` marks against the host's time, timed by a
     // thread of their own (clockcheck.rs).
     let clock_marks = clockcheck::Watcher::start(&log, start);
@@ -20095,6 +20127,21 @@ fn run_vm_once(
             }
         }
         shots.take_due(&socket, start.elapsed(), &log);
+        if let Some(&(line, command)) = link_steps.get(link_sent)
+            && fs::read(&log).is_ok_and(|b| b.windows(line.len()).any(|w| w == line.as_bytes()))
+        {
+            let note = match monitor_command(&socket, command) {
+                Ok(reply) if reply.is_empty() => format!(
+                    "xtask: link: {command:?} at {:.1} s ({line:?})\n",
+                    start.elapsed().as_secs_f64()
+                ),
+                Ok(reply) => format!("xtask: link: {command:?}: QEMU said {reply:?}\n"),
+                Err(e) => format!("xtask: link: {command:?} not sent: {e}\n"),
+            };
+            eprint!("{}", note.replace("xtask: ", &format!("xtask: {}: ", iso_scenario(iso))));
+            link_notes += &note;
+            link_sent += 1;
+        }
         if let Some(check) = screen.filter(|_| screen_verdict.is_none())
             && fs::read(&log)
                 .is_ok_and(|b| b.windows(check.marker.len()).any(|w| w == check.marker.as_bytes()))
@@ -20278,6 +20325,11 @@ fn run_vm_once(
         }
         serial += STOPPED_LINE;
         serial += "\n";
+    }
+    serial += &link_notes;
+    // A step whose line never came: what the guest did not get to.
+    if let Some((line, command)) = link_steps.get(link_sent) {
+        serial += &format!("xtask: link: {command:?} never sent: nothing printed {line:?}\n");
     }
     if let Some(verdict) = screen_verdict {
         serial += &verdict;
@@ -25095,7 +25147,36 @@ fn add_card(cmd: &mut Command) {
 /// 10.0.3.2, DNS 10.0.3.3): the kernel's static 10.0.2.15 is outside
 /// it, so the scenario works only with the address DHCP gave
 /// (`add_dhcp_card`; ROADMAP WF layer 1).
-const DHCP_SCENARIOS: &[&str] = &["dhcp_test"];
+const DHCP_SCENARIOS: &[&str] = &["dhcp_test", "dhcp_link_test"];
+
+/// Monitor commands a scenario's run sends when its serial log first has
+/// a line: `(scenario, [(line, command)])`, in order, each once the one
+/// before was sent. For a guest that must see something happen outside
+/// it at a moment of its choosing (a link going down: `set_link`), which
+/// it marks by printing the line once it is ready for it.
+const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[(
+    "dhcp_link_test",
+    &[
+        ("dhcp_link_test: lease 10.0.3.15/24; waiting for the link to go down", "set_link n0 off"),
+        ("dhcp_link_test: link down; waiting for it to come back", "set_link n0 on"),
+    ],
+)];
+
+/// Sends `command` to the monitor at `socket` and returns its reply (QEMU
+/// answers `set_link` with nothing when it worked): what follows the
+/// monitor's echo of the command, its greeting read first.
+fn monitor_command(socket: &Path, command: &str) -> Result<String> {
+    use std::io::Write;
+    let mut monitor = std::os::unix::net::UnixStream::connect(socket)
+        .map_err(|e| format!("cannot connect to the QEMU monitor: {e}"))?;
+    let _greeting = monitor_reply(&mut monitor);
+    writeln!(monitor, "{command}").map_err(|e| e.to_string())?;
+    let said = monitor_reply(&mut monitor);
+    // The echo redraws the line as it is typed: the reply is after the
+    // last whole copy of the command.
+    let reply = said.rsplit_once(command).map_or(said.as_str(), |(_, after)| after);
+    Ok(reply.trim_matches(|c: char| c == ' ' || c == '|').to_string())
+}
 
 /// A virtio-net card on QEMU's user network at 10.0.3.0/24.
 fn add_dhcp_card(cmd: &mut Command) {

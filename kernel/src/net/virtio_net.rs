@@ -20,6 +20,11 @@ const SUBSYSTEM_NET: u16 = 1;
 const DEVICE_NET_MODERN: u16 = 0x1041;
 
 const F_MAC: u64 = 1 << 5;
+/// VIRTIO_NET_F_STATUS: the configuration's `status` (offset 6, u16)
+/// says whether the link is up (bit 0, VIRTIO_NET_S_LINK_UP).
+const F_STATUS: u64 = 1 << 16;
+const CONFIG_STATUS: u16 = 6;
+const S_LINK_UP: u8 = 1;
 
 const RX: u16 = 0;
 const TX: u16 = 1;
@@ -69,7 +74,7 @@ impl VirtioNet {
             }
         });
         let function = found.ok_or(Error::NotFound)?;
-        let dev = ModernDevice::new(&function, F_MAC)?;
+        let dev = ModernDevice::new(&function, F_MAC | F_STATUS)?;
         if dev.features() & F_MAC == 0 {
             return Err(Error::NoMac);
         }
@@ -114,6 +119,12 @@ impl VirtioNet {
 
     pub fn failed(&self) -> bool {
         self.dev.failed()
+    }
+
+    /// Whether the link is up: the device's status, or always for a
+    /// device that does not report one (no VIRTIO_NET_F_STATUS).
+    pub fn link_up(&self) -> bool {
+        self.dev.features() & F_STATUS == 0 || self.dev.config_u8(CONFIG_STATUS) & S_LINK_UP != 0
     }
 
     /// Takes back the transmit slots the device has sent.

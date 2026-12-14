@@ -10729,7 +10729,19 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   with `dhcp lease`/`dhcp lost` events. Not yet: the lease across a
   kernel handover or a snapshot's resume (the next kernel keeps the
   address and asks again from scratch), a renewal's new times (smoltcp
-  reports only a changed configuration), a link that goes down.
+  reports only a changed configuration).
+- The card's link: virtio-net's status (VIRTIO_NET_F_STATUS, the
+  configuration's `status` word; a device without the feature is always
+  up; a USB adapter is too, its NetworkConnection notifications not yet
+  read), looked at every poll (`tend_link`). A change is logged (`net:
+  link down`, `net: link up`) with a `link down`/`link up` event, counts
+  as an address change, and restarts the DHCP client: on the way down
+  so that the lease goes at once (`net: dhcp: lease lost`), as Windows
+  releases a DHCP address when the cable is pulled, on the way up so
+  that it asks again at once. A static address stays through a link
+  that goes down (Windows takes it away while the media is
+  disconnected: not copied yet). The interface records carry the link
+  (`dhcp_link_test`: QEMU's `set_link` under a pending NotifyAddrChange).
 - A `net` kernel thread polls both: every millisecond while a card
   exists (no device interrupts yet), otherwise only when smoltcp's
   timers ask or when kicked (`net::kick`, after every socket call that
@@ -11140,7 +11152,9 @@ iphlpapi asks the NSI driver, whose interface is undocumented): 80-byte
 records of index, IFTYPE, MTU, MAC length, MAC (8 bytes), IPv4 address
 (0.0.0.0 while DHCP has given none), prefix length, NetLuidIndex, the
 IPv4 default gateway (0.0.0.0: none; the static card's is QEMU's
-10.0.2.2), flags (bit 0 the address is DHCP's, bit 1 a lease is held),
+10.0.2.2), flags (bit 0 the address is DHCP's, bit 1 a lease is held,
+bit 2 the link is down: iphlpapi's OperStatus IfOperStatusDown and
+MediaConnectState disconnected),
 the DHCP server, the DNS servers' count and up to three of them (the
 static card's is 10.0.2.3), and the lease obtained and expiring (NT
 system time). The DLL and the kernel ship together: a caller with room
