@@ -24,7 +24,8 @@ pub enum Category {
     Mock = 32,
     /// Connections: TCP accepted, connected, closed (with the peer).
     Net = 64,
-    /// Logons: LogonUser and LSA logons (user, type, result).
+    /// Logons: LogonUser and LSA logons (user, type, result); UAC's
+    /// elevations (`nt::elevate`: asked, answered, withdrawn).
     Logon = 128,
     /// Console sessions and pseudo consoles: created, resized, closed.
     Console = 256,

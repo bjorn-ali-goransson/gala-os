@@ -425,6 +425,12 @@ fn answered(function: &[u8], detail: u64) {
 /// carries no backslash. Recorded as unsupported, like the other
 /// requirements gala takes without meeting them.
 fn record_load(what: &[u8], name: *const u16, detail: u64) {
+    record_named(what, name, 2, detail);
+}
+
+/// A ledger row of `kind` with the file name of `name` (a NUL-terminated
+/// path) appended as `(name)` (record_load's form).
+fn record_named(what: &[u8], name: *const u16, kind: u32, detail: u64) {
     let mut line = [0u8; 96];
     let mut n = 0;
     let mut push = |b: u8| {
@@ -452,7 +458,7 @@ fn record_load(what: &[u8], name: *const u16, detail: u64) {
         push(b')');
     }
     // SAFETY: a valid buffer of n bytes; the service only reads it.
-    unsafe { GalaRecordMissing(line.as_ptr(), n, 2, detail) };
+    unsafe { GalaRecordMissing(line.as_ptr(), n, kind, detail) };
 }
 
 /// Records something worth knowing that is not a gap (a refused input, a

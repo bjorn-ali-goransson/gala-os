@@ -368,8 +368,8 @@ fails the scenario that lost them and names how many.
 | `ipc` | pipes: `pipe create` (pipe number, name, message type, instance), `pipe connect`, `pipe write` (`end`, `to`, `off`: the offset of its first byte in the stream to that end, `bytes`, `queued`), `pipe read` (`end`, `off`, `bytes`, `left`; `by` may be the writer completing a waiting read), `pipe disconnect` (`unread`: bytes discarded), `pipe close`; I/O completion ports: `iocp post` (port number, key, ctx, status, bytes, depth) and `iocp dequeue` (the same with `queued_t` and `queued_by`: when and by which thread the packet was queued); Linux memfds: `lx memfd` (pid, fd, name, flags, node) and `lx memfd seal` (pid, fd, seals asked for, errno or 0). Linux AF_UNIX sockets: `lx unix` (pid, fd, op: socketpair, bind, listen, connect, accept with `new_fd` and `peer_pid`, close of a named socket; the name, a path or `@` and an abstract name; errno or 0: a refused bind, listen or connect is here) and `lx unix rights` (pid, fd, what: sent, received, dropped; count). The window station's clipboard: `clipboard` (pid, tid, session, station; op `open`, `open denied` with the holder, `empty` with the previous owner, `set` and `get` with format, kind and size, `get`'s `source` for a synthesized format and `from_pid`, `close` with `changed` and the listeners told, `listener`; ARCHITECTURE "The clipboard"; scenario `clipboard_test`). Scenario `events_ipc` |
 | `mock` | live mocking's changes (clock control, record/replay) |
 | `net` | TCP accept, connect, close, reset, with local and remote addresses; shutdown (`tcp shutdown`), close and reset with the connection's byte counts (`sent`, `received` by its owner, `unsent`, `unread` then); a listener's backlog filling (`tcp backlog full`: further connections refused, or ignored on Linux sockets) and each SYN ignored over it (`tcp syn ignored`, the client's address); AFD's `afd shutdown after sends`, `afd send failed`, `afd shutdown failed` |
-| `logon` | LogonUser and LSA logons: pid, user, domain, type, how, status (never the password) |
-| `console` | console sessions and pseudo consoles created, resized, closed (with how many programs it ended); `console ctrl`, `console ctrl taken` |
+| `logon` | LogonUser and LSA logons: pid, user, domain, type, how, status (never the password); UAC's elevations (`elevation`: op asked, allowed, declined, withdrawn or no prompt; the request id, the target, the asker's pid, the milliseconds to the answer, the status; SECURITY "Elevation") |
+| `console` | console sessions and pseudo consoles created, resized, closed (with how many programs it ended); `console ctrl`, `console ctrl taken`; `program start` (a console program started from the desktop, once its console host is input idle: id, host, target, pid, waited_ms, status; STATUS_PROCESS_IS_TERMINATING when the host ended first, with a `desktop: ... not started: its console host ... ended` warning; scenario `wasm_launch`) |
 | `display` | virtio-gpu modes set, device resets, failed commands with their names; `keyed mutex` (ARCHITECTURE "Keyed mutexes"): every operation on a Direct3D keyed mutex -- `what` created, opened, acquired, waiting, woke, released, destroyed, abandoned -- with the `pid`, the `handle` it was made on, the `key` it was taken or given back at, the `fence` that travelled with it and the `shared` handle a create or an open names, so a surface stuck between two devices shows which side holds it and at which key the other waits (scenario `keyedmutex_test`) |
 | `clock` | `clock_cal` (how the TSC was calibrated), the RTC check, `clock_recalibrated`; a wrong clock (`clock_wrong`) is written whatever the mask |
 | `file` | `writeback` (a sync of C:'s pending changes: `cause` lazy, flush buffers, write-through, throttle, flush key, program end, shutdown, handover, old layout; `pages` written, `records` appended, `dirty` pages queued at its start, `ms`; ARCHITECTURE "A disk-backed C:"), `writeback throttle` (a call that found more than the dirty limit queued and wrote back itself: `dirty`, `limit`; scenarios `writeback_crash`, `writeback_lazy`); `open`: each NtCreateFile/NtOpenFile with the name as given, its root directory handle, the handle made and the status (the opens no ledger line names); `package`: each path served from a
@@ -1751,11 +1751,16 @@ an image view) and the function it is in, what was
 read/written/executed, the registers and the top eight stack words, each
 named by module and function when it points into an image; then the eight words at each general register that points to
 readable memory (`[ebx] ...`: the fields of the object a bad pointer was
-read from), and of the next 128 stack words those that point into an
-image (`[esp+0x0dc] 0x77fdf7 (setup.exe+0x37fdf7), in
-setup.exe+0x37fd00`: the return addresses of the calls that led there
-and the function each is in, with how many of the readable words did
-and how many named a function -- below).
+read from), what any register points at as text or as an image
+(`r14 -> "gala table entry"`, `rcx is 0x14000356a (crash.exe+0x356a)`:
+four characters at least, ASCII or UTF-16, and a value below the first
+64 KiB left alone -- a register holding a pointer to a name is what says
+which name a call was about, where its value says nothing), and of the
+next 128 stack words those that point into an image (`[esp+0x0dc]
+0x77fdf7 (setup.exe+0x37fdf7), in setup.exe+0x37fd00`: the return
+addresses of the calls that led there and the function each is in, with
+how many of the readable words did and how many named a function --
+below).
 The note reads the deeper stack a page's part at a time, as every
 delivered exception takes one. The report then says what the thread was
 doing: `thread 16's last calls, oldest first: NtWriteFile=0x00000000,
@@ -2655,7 +2660,10 @@ watch: 0x30000000 was reached 3 times in all, 3 of them reported
 
 The register lines are a crash report's, printed by the same code
 (`abi::x64::register_lines`), so a dump reads the same wherever it came
-from. That a program reaches such a breakpoint more than once is the
+from, and so are the lines under them for what a register points at
+(`crashreport::report_register_targets`) -- which is what a stop at a
+function's entry is usually for, an argument being a pointer to a string
+as often as it is a number. That a program reaches such a breakpoint more than once is the
 whole measurement of the resume flag: a fault answered by returning to
 the same instruction would be taken again at once and the thread would
 never move, so the kernel sets RFLAGS.RF on the way back (ARCHITECTURE

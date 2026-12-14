@@ -71,7 +71,7 @@
   the NT ABI/syscall layer), in gala-um's platform
   (`kernel/src/hosted`, the `hosted` feature), and in the web platform
   (`kernel/src/web`, the `web` feature) and its top-level `wasm/`
-  crate. Test programs in `user/` are freestanding Windows binaries and
+  crate, and in galavm's hypervisor backends (`galavm/src/kvm.rs`). Test programs in `user/` are freestanding Windows binaries and
   may use `unsafe` freely. Every `unsafe` block needs a `SAFETY:`
   comment.
 - Allocation must be fallible; the kernel must never panic on OOM. Use

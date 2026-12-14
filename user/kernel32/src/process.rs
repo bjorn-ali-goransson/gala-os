@@ -352,6 +352,62 @@ pub extern "system" fn CreateProcessAsUserW(
     r
 }
 
+const ERROR_ELEVATION_REQUIRED: u32 = 740;
+
+/// A program whose manifest asks for run `level` cannot start with
+/// `token` (0: the caller's) without an elevation: requireAdministrator
+/// (3) with a token that is not elevated, highestAvailable (2) with an
+/// administrator's filtered token (TokenElevationTypeLimited; a standard
+/// user's highest is the token it has). A token that cannot be queried
+/// is not refused: the kernel checks it as it would any other.
+fn needs_elevation(token: usize, level: u32) -> bool {
+    const TOKEN_QUERY: u32 = 8;
+    const TOKEN_ELEVATION_TYPE: u32 = 18;
+    const TOKEN_ELEVATION: u32 = 20;
+    const LIMITED: u32 = 3;
+    #[cfg_attr(
+        target_arch = "x86",
+        link(name = "ntdll", kind = "raw-dylib", import_name_type = "undecorated")
+    )]
+    #[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
+    unsafe extern "system" {
+        fn NtOpenProcessToken(process: isize, access: u32, token: *mut usize) -> u32;
+        fn NtQueryInformationToken(
+            token: usize,
+            class: u32,
+            info: *mut u32,
+            length: u32,
+            returned: *mut u32,
+        ) -> u32;
+    }
+    if level < 2 {
+        return false;
+    }
+    let mut own = 0usize;
+    let queried = if token != 0 {
+        token
+    } else {
+        // SAFETY: our handle slot; GetCurrentProcess's pseudo handle.
+        if unsafe { NtOpenProcessToken(-1, TOKEN_QUERY, &mut own) } != STATUS_SUCCESS {
+            return false;
+        }
+        own
+    };
+    let (mut elevated, mut kind, mut n) = (0u32, 0u32, 0u32);
+    // SAFETY: a token handle; 4-byte results of ours.
+    let ok = unsafe {
+        NtQueryInformationToken(queried, TOKEN_ELEVATION, &mut elevated, 4, &mut n)
+            == STATUS_SUCCESS
+            && NtQueryInformationToken(queried, TOKEN_ELEVATION_TYPE, &mut kind, 4, &mut n)
+                == STATUS_SUCCESS
+    };
+    if own != 0 {
+        // SAFETY: our token handle.
+        unsafe { NtClose(own as Handle) };
+    }
+    ok && if level >= 3 { elevated == 0 } else { kind == LIMITED }
+}
+
 /// CreateProcessW and CreateProcessAsUserW (`token` 0: the caller's).
 #[allow(clippy::too_many_arguments)]
 fn create_process(
@@ -400,6 +456,19 @@ fn create_process(
         Ok(p) => p,
         Err(e) => return fail_with(e, FALSE),
     };
+    // The run level its manifest asks for, against the token it would
+    // run with: CreateProcess cannot elevate (ShellExecute can, through
+    // UAC's prompt), so a program that needs more is not started.
+    let level = super::actctx::requested_run_level(program_z.as_slice());
+    if needs_elevation(token, level) {
+        super::record_named(
+            b"kernel32.dll!CreateProcessW: elevation required ",
+            program_z.chars.as_ptr(),
+            5,
+            level.into(),
+        );
+        return fail_with(ERROR_ELEVATION_REQUIRED, FALSE);
+    }
     // The command line (the application name if there is none).
     let line: &[u16] =
         if command_line.is_null() { wide_slice(application) } else { wide_slice(command_line) };

@@ -330,6 +330,7 @@ alone prints the usage.
 | `screenshot [--uefi] [--at 1,3,5] [--name N] [--scenario S] [cmdline...]` | PNGs of the screen ("Screenshots") |
 | `serve <scenario> [port]` | boot a network scenario and keep it running ("Serving to a browser", "SSH into a running gala") |
 | `um-test` | the program scenarios that `runs_in_um`, in gala-um |
+| `galavm-test <a,b,c>` | the named scenarios on galavm, gala's own virtual machine program, instead of QEMU (KVM only; no screen, disk or network yet: ARCHITECTURE "galavm"); a failure prints the serial log, its addresses named and the triage, and leaves `target/galavm/<name>.log`, `.events.jsonl` and `.phases.log` (the last phases are shown when the machine ended other than by the kernel's exit) |
 | `um-test --interp [filter]` | the same programs with their code interpreted (`um --interp`): the ratchet `INTERP_PROGRAMS`, or what the filter names |
 | `x64emu-decode-check [file...]` | the x86-64 interpreter's decoder against objdump on every instruction of gala's own x64 and x86 binaries in user/bin ("The x86-64 interpreter") |
 | `wasm`, `wasm-test [filter]`, `wasm-serve [--port N] [--run=<program>.exe] [--check]`, `wasm-page <dir>` | gala in WebAssembly: build the module, run its scenarios in Node, serve the page to a browser (`--run=`: with those programs' bundle; `--check`: in Playwright's Chromium), write the page bundle the website publishes ("gala in WebAssembly", "The website") |
@@ -581,7 +582,7 @@ xtask that change how a scenario boots:
 | `SINGLE_THREAD_TCG` | `-accel tcg,thread=single` without KVM ("Known intermittent") |
 | `HOST_LOAD_SCENARIOS` | run with a busy thread on every host CPU |
 | `NOT_IN_UM` | not run by `um-test`, with the reason |
-| `SIM_PROGRAMS`, `FAULT_PROGRAMS`, `FAULT_RULES` | sim-test and fault-test |
+| `SIM_PROGRAMS`, `SIM_RACE_PROGRAMS`, `FAULT_PROGRAMS`, `FAULT_RULES` | sim-test (and the races `cargo xtask test` explores) and fault-test |
 | `trust::SCENARIO_SIGNING`, `EARLIER_SIGNING` | images signed differently ("Signed images") |
 
 - **Time limits**: 120 s by default; `SLOW_SCENARIOS` (JVMs, .NET,
@@ -2228,6 +2229,14 @@ bucket's `images/latest/` (public at
 `https://updates.gala-os.com/images/latest/`): `gala-<arch>.iso`, then its
 `.sha256` and `.commit`, overwriting the previous build (only the latest
 is kept), `Cache-Control: no-cache` so the domain's cache revalidates.
+An x86_64 image carries the release `gala setup` installs,
+`C:\gala\release.tar` (made from the image's own build, about 24 MiB;
+ROADMAP IN step 4), so its start menu has "Install gala": booted in
+QEMU by UEFI with an empty virtio disk beside the CD (`-drive
+if=virtio,format=raw,file=disk.img`; gala has no IDE driver, and the
+installed disk boots by UEFI only, ROADMAP IN step 3), the image
+installs itself onto that disk from the desktop (UAC's prompt, then
+`gala setup`'s questions; `install_from_menu`).
 A newer run cancels an older one still running, and each job downloads
 its image back and checks the checksum. It runs in the `release` environment, with
 `release.yml`'s R2 variables and secrets. The aarch64 demo is
@@ -6026,7 +6035,12 @@ backtrace, and the program's own symptom (a status, a hang) follows:
 ARCHITECTURE "Deterministic simulation") under seeds 1..4, each twice:
 expected output, the same trace for the same seed, different traces
 across seeds. `--seeds 40` explores more, `--seed S` runs only S,
-`--all` takes every gala-um program, a filter picks programs. A failing
+`--all` takes every gala-um program, a filter picks programs.
+`cargo xtask test` (CI's `linux` job) runs `SIM_RACE_PROGRAMS` under more
+seeds: programs whose race was once lost and is rare, explored across
+many seeds rather than pinned to the seeds that found it, which stop
+finding it once a change moves the interleavings (`afd_poll_test`, 64:
+a notify lost while a socket request was served). A failing
 run is reported with its seed, its log
 (`target/failed/sim-<program>-<seed>-<run>.log`) and the um command line
 that repeats it exactly:

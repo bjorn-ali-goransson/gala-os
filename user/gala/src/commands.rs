@@ -484,6 +484,7 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         summary: "install gala onto a disk (everything on it is lost)",
+        more: "With no disk, in a console, it lists the disks and asks which, then for ERASE typed out (the start menu's \"Install gala\").",
         args: &[
             arg("disk", Kind::Number, "the disk's number"),
             arg("erase", Kind::Flag, "say that the whole disk may be erased"),
@@ -527,6 +528,7 @@ pub const EXIT_CODES: &[(u32, &str)] = &[
     (4, "failed (an install rolled back)"),
     (5, "a download whose SHA-256 is not the manifest's"),
     (6, "needs administrator rights (--scope machine for a portable package)"),
+    (7, "cancelled (nothing was changed)"),
 ];
 
 /// What exit code `code` means.
