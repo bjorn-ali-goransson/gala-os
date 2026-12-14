@@ -1774,6 +1774,14 @@ name = "netapi32_test"
 version = "0.1.0"
 
 [[package]]
+name = "netprofm"
+version = "0.1.0"
+dependencies = [
+ "gala_heap",
+ "ntrt",
+]
+
+[[package]]
 name = "normaliz"
 version = "0.1.0"
 dependencies = [

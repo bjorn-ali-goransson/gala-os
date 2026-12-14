@@ -136,6 +136,14 @@
 [\Registry\Machine\SOFTWARE\Classes\CLSID\{4DF0C730-DF9D-4AE3-9153-AA6B82E9795A}\InprocServer32]
 @=expand:%SystemRoot%\System32\shell32.dll
 "ThreadingModel"=sz:Both
+; NetworkListManager (netlistmgr.h's CLSID_NetworkListManager; Word's
+; shared code asks for its class object while it starts up, and MSO throws
+; the REGDB_E_CLASSNOTREG of an unregistered class without catching it).
+[\Registry\Machine\SOFTWARE\Classes\CLSID\{DCB00C01-570F-4A9B-8D69-199FDBA5723B}]
+@=sz:Network List Manager
+[\Registry\Machine\SOFTWARE\Classes\CLSID\{DCB00C01-570F-4A9B-8D69-199FDBA5723B}\InprocServer32]
+@=expand:%SystemRoot%\System32\netprofm.dll
+"ThreadingModel"=sz:Both
 ; DOMDocument60 (MSXML 6, msxml6.h's CLSID_DOMDocument60; the Office
 ; Deployment Tool's setup.exe reads its configuration with it).
 [\Registry\Machine\SOFTWARE\Classes\CLSID\{88D96A05-F192-11D4-A65F-0040963251E5}]
@@ -290,6 +298,14 @@
 @=sz:Known Folder Manager
 [\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{4DF0C730-DF9D-4AE3-9153-AA6B82E9795A}\InprocServer32]
 @=expand:%SystemRoot%\System32\shell32.dll
+"ThreadingModel"=sz:Both
+; NetworkListManager (netlistmgr.h's CLSID_NetworkListManager; Word's
+; shared code asks for its class object while it starts up, and MSO throws
+; the REGDB_E_CLASSNOTREG of an unregistered class without catching it).
+[\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{DCB00C01-570F-4A9B-8D69-199FDBA5723B}]
+@=sz:Network List Manager
+[\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{DCB00C01-570F-4A9B-8D69-199FDBA5723B}\InprocServer32]
+@=expand:%SystemRoot%\System32\netprofm.dll
 "ThreadingModel"=sz:Both
 ; DOMDocument60 (MSXML 6, msxml6.h's CLSID_DOMDocument60; the Office
 ; Deployment Tool's setup.exe reads its configuration with it).
