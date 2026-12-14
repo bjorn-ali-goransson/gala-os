@@ -2371,6 +2371,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `display=virtio` | the screen is the first virtio-gpu instead of the bootloader's framebuffer (`display=fb`, the default); without one the framebuffer is used ("Plan: graphics and GPU", G1) |
 | `profile=server` | never bring up the graphical interface: nothing draws a desktop even with a screen (each session's keeps its windows, shown by none), `console=` starts no console window (ROADMAP SD) |
 | `net_echo` | start the network card and serve one TCP echo connection on port 7 (scenario `net_echo`) |
+| `afd_slow_serve=<ms>` | a socket request holds its place that much longer once its server has looked at the socket and found nothing, which widens the window a readiness change arriving in is given up on unless the place records the sweep that came by ("Sockets"): the race is then a scenario (`afd_slow_serve`) rather than something CI meets once in several runs. It slows every request that waits, so a program with timeouts of its own may give up under it rather than hang (OpenSSH does, in `sshd_forward`) |
 | `netreset=<n>` | the network card is reset under the driver after the n-th frame sent (driver recovery test) |
 | `diskreset=<n>` | the n-th disk request has the device reset under the driver just after it is posted (driver recovery test) |
 | `gputrace` | log every virtio-gpu command and its result (`gputrace: SET_SCANOUT -> Ok(())`) |
@@ -3349,6 +3350,18 @@ tid, registers, eight stack words) in `Process::last_exception`; when
 prints `crash report:` lines naming addresses by module (the
 executable's mapping or an image view's file name) with offsets. No
 allocation on the fault path.
+
+An address that falls in a module is also looked up in that image's
+exception directory (`nt::pe::exception_directory`, `nt::pe::function_at`
+-- the `.pdata` table a 64-bit PE carries for unwinding), which gives the
+entry of the function it is in: `crashreport::function_entry`. Every
+stack scan prints it beside the address, the state dump's path and a
+stack capture's as well as a report's (OBSERVABILITY "A scanned stack
+value names the function it is in"), because a function's entry is an
+address an instrument can be pointed at and a return address is not. The
+lookup reads the image through `Process::read` a few bytes at a time and
+allocates nothing, so it holds on the fault path; a value no entry covers
+names nothing, and a 32-bit image has no such directory.
 
 **Frame-based exception handling** (gala's ntdll `seh.rs`, written from
 Microsoft's "x64 exception handling" documentation; `seh_test`,
@@ -10875,22 +10888,21 @@ endpoint's I/O completion port.
   those and is answered when the serve ends: the request is reported
   STATUS_CANCELLED, unless the serve finished it after all, which is
   then reported instead (one more cancel counted than happened). A
-  sweep (`try_complete`, run when the socket changes) passes a request
-  being served by, yet the change it came for may have come after the
-  serve looked at the socket: so each sweep counts itself under the
-  pending lock in its first look at the queue (`EndpointState::sweeps`),
-  the marker keeps the count from when its request was taken out, and a
-  serve that ends up waiting while the count moved serves it again
-  (`afd::Restored::Again`) -- otherwise the request waits for a notify
-  that already came (a socket's reply, a select's readiness lost: the
-  hangs of `wow64_schannel_test`, `arm_winsock_test` and
-  `revocation_test` in ws2_32's waits). Only a sweep begun moves the
-  count, not a serve tried again, so two sweeps cannot keep sending each
-  other's requests round. A handover stops the programs and the network first, so it carries no
-  half-served request. `events=net` says "afd cancelled a request being
-  served" and "afd serves a request again: a sweep passed it while it
-  was served", and -- for what should not happen -- "afd lost the place of a
-  request" and "afd carried an endpoint with a request being served".
+  handover stops the programs and the network first, so it carries no
+  half-served request. A sweep that comes by while a place is taken
+  serves nothing of that request's kind, so what it came for -- the
+  socket became ready, a request queued behind that one -- would go
+  undone: it marks the place (`Slot::wanted`), and the thread serving
+  that request looks again instead of putting it back queued. The window
+  the mark closes is between a look that found nothing and the place
+  going back: a readiness change that arrives there is the last the
+  socket reports, so without the mark nothing ever comes back to the
+  request and it pends for ever (`afd_slow_serve=<ms>` holds every place
+  open across that window, and the scenario of the same name walks into
+  it every time). `events=net` says "afd cancelled a request being
+  served" and "afd looks at a request again" (that mark, read), and --
+  for what should not happen -- "afd lost the place of a request" and
+  "afd carried an endpoint with a request being served".
 - **An endpoint learns its socket before the stack can report on it**:
   BIND, CONNECT, ACCEPT and AcceptEx store the new socket id under the
   endpoint's socket lock held across the stack call that makes it, so
