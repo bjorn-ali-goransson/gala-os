@@ -3364,6 +3364,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_regnotify_test", "x86/kernel32.dll", "Windows/SysWOW64"),
     ("wow64_regnotify_test", "x86/advapi32.dll", "Windows/SysWOW64"),
     ("wow64_regnotify_test", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
+    ("wow64_dhcp_test", "wow64.dll", "Windows/System32"),
+    ("wow64_dhcp_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_dhcp_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_dhcp_test", "x86/iphlpapi.dll", "Windows/SysWOW64"),
     // gala's UCRT, called directly (user/ucrt_test), x64 and x86.
     ("ucrt_test", "ntdll.dll", "Windows/System32"),
     ("ucrt_test", "kernel32.dll", "Windows/System32"),
@@ -4104,6 +4108,7 @@ const USER_PROGRAMS_X86: &[&str] = &[
     "wow64_k32_test",
     "wow64_adv_test",
     "wow64_regnotify_test",
+    "wow64_dhcp_test",
     "wow64_actctx_test",
     "wow64_ucrt_test",
     "wow64_office_api_test",
@@ -9721,6 +9726,19 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "net: link up",
             "dhcp_link_test: back with 10.0.3.15/24",
             "dhcp_link_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The same through WOW64 (user/dhcp_test built for x86): the
+        // structures in their x86 layouts.
+        name: "wow64_dhcp_test",
+        cmdline: "qemu_exit net=dhcp run=wow64_dhcp_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2",
+            "wow64_dhcp_test: address 10.0.3.15/24 gateway 10.0.3.2 dns 10.0.3.3 server 10.0.3.2",
+            "wow64_dhcp_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -18584,6 +18602,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wow64_waitidle_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_credman_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_regnotify_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_dhcp_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_actctx_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_runas_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("win32_misc_test", "a child process (its 32-bit wow64_test.exe, IsWow64Process2)"),
@@ -25147,7 +25166,7 @@ fn add_card(cmd: &mut Command) {
 /// 10.0.3.2, DNS 10.0.3.3): the kernel's static 10.0.2.15 is outside
 /// it, so the scenario works only with the address DHCP gave
 /// (`add_dhcp_card`; ROADMAP WF layer 1).
-const DHCP_SCENARIOS: &[&str] = &["dhcp_test", "dhcp_link_test"];
+const DHCP_SCENARIOS: &[&str] = &["dhcp_test", "wow64_dhcp_test", "dhcp_link_test"];
 
 /// Monitor commands a scenario's run sends when its serial log first has
 /// a line: `(scenario, [(line, command)])`, in order, each once the one

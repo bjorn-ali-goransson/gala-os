@@ -2387,7 +2387,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `display=virtio` | the screen is the first virtio-gpu instead of the bootloader's framebuffer (`display=fb`, the default); without one the framebuffer is used ("Plan: graphics and GPU", G1) |
 | `profile=server` | never bring up the graphical interface: nothing draws a desktop even with a screen (each session's keeps its windows, shown by none), `console=` starts no console window (ROADMAP SD) |
 | `net_echo` | start the network card and serve one TCP echo connection on port 7 (scenario `net_echo`) |
-| `net=dhcp` | the network card's address, default gateway and DNS servers from a DHCP server instead of the static 10.0.2.15/24 ("The stack"; scenario `dhcp_test`) |
+| `net=dhcp` | the network card's address, default gateway and DNS servers from a DHCP server instead of the static 10.0.2.15/24 ("The stack"; scenarios `dhcp_test`, `wow64_dhcp_test`) |
 | `afd_slow_serve=<ms>` | a socket request holds its place that much longer once its server has looked at the socket and found nothing, which widens the window a readiness change arriving in is given up on unless the place records the sweep that came by ("Sockets"): the race is then a scenario (`afd_slow_serve`) rather than something CI meets once in several runs. It slows every request that waits, so a program with timeouts of its own may give up under it rather than hang (OpenSSH does, in `sshd_forward`) |
 | `netreset=<n>` | the network card is reset under the driver after the n-th frame sent (driver recovery test) |
 | `diskreset=<n>` | the n-th disk request has the device reset under the driver just after it is posted (driver recovery test) |
@@ -11176,7 +11176,8 @@ heap), ConvertInterfaceLuidToNameW/NameToLuidW (`loopback_0`,
 ConvertLengthToIpv4Mask is computed; GetAdaptersInfo (`adapters.rs`,
 IP_ADAPTER_INFO in the caller's width, held to the SDK's offsets for
 both, with the lease times 32-bit on x86 as mingw's i686 headers have
-them: 640 bytes there, 704 on x64, what Windows' own GetAdaptersInfo
+them and Microsoft's documentation of the structure says for 32-bit
+platforms (`wow64_dhcp_test` reads them there): 640 bytes there, 704 on x64, what Windows' own GetAdaptersInfo
 needs per adapter, issue #57): every adapter but loopback, named by its GUID in
 braces, its MAC, address and mask, the gateway (mask 255.255.255.255),
 DHCP off, no WINS (Wine's testGetAdaptersInfo, run on Windows: no size
@@ -11189,7 +11190,7 @@ NetworkInterface lists them
 GetAdaptersInfo's DhcpEnabled, DhcpServer and lease times follow the
 record. GetAdaptersAddresses (`addresses.rs`, IP_ADAPTER_ADDRESSES_LH in
 the caller's width: 448 bytes on x64, 376 on x86, held to the SDK's
-offsets; `dhcp_test`): every adapter for AF_UNSPEC and AF_INET,
+offsets; `dhcp_test`, `wow64_dhcp_test`): every adapter for AF_UNSPEC and AF_INET,
 loopback alone for AF_INET6 (::1; the card has no IPv6), each with its
 unicast addresses (origins well known, manual or DHCP, the lease's rest
 as their lifetimes), DNS servers (not with GAA_FLAG_SKIP_DNS_SERVER),

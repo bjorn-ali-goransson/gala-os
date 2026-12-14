@@ -27,18 +27,35 @@
 //!   change can fall between the look and the wait). On Windows the
 //!   lease is there at once.
 //!
+//! The same source builds `wow64_dhcp_test`, the 32-bit (x86) program,
+//! which reads the structures at their x86 offsets (`layout` below):
+//! pointers are 4 bytes and SOCKET_ADDRESS 8, and IP_ADAPTER_INFO's
+//! lease times are 4-byte time_t, as Microsoft documents for 32-bit
+//! platforms (the struct's remarks: GetAdaptersInfo writes them so).
+//!
 //! Prints `dhcp_test: address A/P gateway G dns D server S` and
-//! `dhcp_test: ok`, or exits with the number of the failing check. On
-//! gala the scenario boots it on QEMU's user network moved to
-//! 10.0.3.0/24 (`net=dhcp`), so the address can only have come from the
-//! DHCP server.
+//! `dhcp_test: ok` (`wow64_dhcp_test: ...`), or exits with the number of
+//! the failing check. On gala the scenario boots it on QEMU's user
+//! network moved to 10.0.3.0/24 (`net=dhcp`), so the address can only
+//! have come from the DHCP server.
 
 #![no_std]
 #![no_main]
 
 use core::ffi::c_void;
 
-#[link(name = "kernel32", kind = "raw-dylib")]
+use ntrt as _;
+
+#[cfg(not(target_arch = "x86"))]
+const NAME: &[u8] = b"dhcp_test";
+#[cfg(target_arch = "x86")]
+const NAME: &[u8] = b"wow64_dhcp_test";
+
+#[cfg_attr(
+    target_arch = "x86",
+    link(name = "kernel32", kind = "raw-dylib", import_name_type = "undecorated")
+)]
+#[cfg_attr(not(target_arch = "x86"), link(name = "kernel32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn GetStdHandle(which: u32) -> *mut c_void;
     fn WriteFile(
@@ -57,7 +74,11 @@ unsafe extern "system" {
     fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
 }
 
-#[link(name = "iphlpapi", kind = "raw-dylib")]
+#[cfg_attr(
+    target_arch = "x86",
+    link(name = "iphlpapi", kind = "raw-dylib", import_name_type = "undecorated")
+)]
+#[cfg_attr(not(target_arch = "x86"), link(name = "iphlpapi", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn GetAdaptersAddresses(
         family: u32,
@@ -76,26 +97,9 @@ unsafe extern "system" {
 struct Overlapped {
     internal: usize,
     internal_high: usize,
-    offset: u64,
+    offset: u32,
+    offset_high: u32,
     event: *mut c_void,
-}
-
-#[allow(dead_code)]
-#[link(name = "ntdll", kind = "raw-dylib")]
-unsafe extern "C" {
-    fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
-    fn memset(dst: *mut u8, value: i32, n: usize) -> *mut u8;
-    fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
-    fn __chkstk();
-}
-
-#[unsafe(no_mangle)]
-pub static _fltused: i32 = 0;
-
-#[unsafe(no_mangle)]
-pub extern "C" fn __CxxFrameHandler3() -> ! {
-    // SAFETY: ends the process.
-    unsafe { ExitProcess(0xdeac) }
 }
 
 const AF_UNSPEC: u32 = 0;
@@ -122,22 +126,109 @@ const IF_OPER_STATUS_UP: u32 = 1;
 const IP_PREFIX_ORIGIN_DHCP: u32 = 3;
 const IP_SUFFIX_ORIGIN_DHCP: u32 = 3;
 
-/// IP_ADAPTER_ADDRESSES_LH (x64): Length 0, IfIndex 4, Next 8,
-/// AdapterName 16, FirstUnicastAddress 24, FirstDnsServerAddress 48,
-/// FriendlyName 72, PhysicalAddress 80, PhysicalAddressLength 88, Flags
-/// 92, Mtu 96, IfType 100, OperStatus 104, FirstGatewayAddress 208,
-/// Dhcpv4Server 232 (SOCKET_ADDRESS); 448 bytes.
-const AA_SIZE: u32 = 448;
-/// IP_ADAPTER_UNICAST_ADDRESS_LH (x64): Length 0, Next 8, Address 16
-/// (lpSockaddr, iSockaddrLength), PrefixOrigin 32, SuffixOrigin 36,
-/// DadState 40, ValidLifetime 44, PreferredLifetime 48, LeaseLifetime 52,
-/// OnLinkPrefixLength 56; 64 bytes. Gateway and DNS server entries: Next
-/// 8, Address 16.
-const UA_SIZE: u32 = 64;
-/// IP_ADAPTER_INFO (x64): Next 0, Index 416, DhcpEnabled 424,
-/// IpAddressList 440 (IP_ADDR_STRING: Next, IpAddress 8, IpMask 24),
-/// DhcpServer 536, LeaseObtained 688, LeaseExpires 696.
-const INFO_INDEX: usize = 416;
+/// The offsets the program reads, from the SDK's structures (iptypes.h).
+/// Each structure that starts with an `Alignment` ULONGLONG union (the
+/// adapter, unicast, gateway and DNS server entries) has Length at 0 and
+/// Next at 8 in both widths: x86 aligns ULONGLONG to 8 as x64 does.
+#[cfg(not(target_arch = "x86"))]
+mod layout {
+    /// IP_ADAPTER_ADDRESSES_LH: Length 0, IfIndex 4, Next 8, AdapterName
+    /// 16, FirstUnicastAddress 24, FirstDnsServerAddress 48, FriendlyName
+    /// 72, PhysicalAddress 80, PhysicalAddressLength 88, Flags 92, Mtu 96,
+    /// IfType 100, OperStatus 104, FirstGatewayAddress 208, Dhcpv4Server
+    /// 232 (SOCKET_ADDRESS); 448 bytes.
+    pub const AA_SIZE: u32 = 448;
+    pub const AA_NAME: usize = 16;
+    pub const AA_UNICAST: usize = 24;
+    pub const AA_DNS: usize = 48;
+    pub const AA_FRIENDLY: usize = 72;
+    pub const AA_MAC_LENGTH: usize = 88;
+    pub const AA_FLAGS: usize = 92;
+    pub const AA_MTU: usize = 96;
+    pub const AA_TYPE: usize = 100;
+    pub const AA_OPER: usize = 104;
+    pub const AA_GATEWAY: usize = 208;
+    pub const AA_DHCP_SERVER: usize = 232;
+    /// IP_ADAPTER_UNICAST_ADDRESS_LH: Length 0, Next 8, Address 16
+    /// (SOCKET_ADDRESS), PrefixOrigin 32, SuffixOrigin 36, DadState 40,
+    /// ValidLifetime 44, PreferredLifetime 48, LeaseLifetime 52,
+    /// OnLinkPrefixLength 56; 64 bytes. Gateway and DNS server entries:
+    /// Next 8, Address 16.
+    pub const UA_SIZE: u32 = 64;
+    pub const ENTRY_ADDRESS: usize = 16;
+    pub const UA_PREFIX_ORIGIN: usize = 32;
+    pub const UA_SUFFIX_ORIGIN: usize = 36;
+    pub const UA_VALID: usize = 44;
+    pub const UA_LEASE: usize = 52;
+    pub const UA_ON_LINK_PREFIX: usize = 56;
+    /// SOCKET_ADDRESS: lpSockaddr 0, iSockaddrLength 8.
+    pub const SA_LENGTH: usize = 8;
+    /// IP_ADAPTER_INFO: Next 0, Index 416, DhcpEnabled 424, IpAddressList
+    /// 440 (IP_ADDR_STRING: Next 0, IpAddress 8, IpMask 24), DhcpServer
+    /// 536, LeaseObtained 688, LeaseExpires 696 (time_t, 8 bytes); 704
+    /// bytes.
+    pub const INFO_INDEX: usize = 416;
+    pub const INFO_DHCP_ENABLED: usize = 424;
+    pub const INFO_ADDRESS: usize = 448;
+    pub const INFO_DHCP_SERVER: usize = 544;
+    pub const INFO_LEASE_OBTAINED: usize = 688;
+    pub const INFO_LEASE_EXPIRES: usize = 696;
+    /// IP_ADAPTER_INFO's time_t.
+    pub type LeaseTime = u64;
+}
+
+#[cfg(target_arch = "x86")]
+mod layout {
+    /// IP_ADAPTER_ADDRESSES_LH: Length 0, IfIndex 4, Next 8, AdapterName
+    /// 12, FirstUnicastAddress 16, FirstDnsServerAddress 28, FriendlyName
+    /// 40, PhysicalAddress 44, PhysicalAddressLength 52, Flags 56, Mtu 60,
+    /// IfType 64, OperStatus 68, FirstGatewayAddress 164, Dhcpv4Server
+    /// 184 (SOCKET_ADDRESS); 376 bytes.
+    pub const AA_SIZE: u32 = 376;
+    pub const AA_NAME: usize = 12;
+    pub const AA_UNICAST: usize = 16;
+    pub const AA_DNS: usize = 28;
+    pub const AA_FRIENDLY: usize = 40;
+    pub const AA_MAC_LENGTH: usize = 52;
+    pub const AA_FLAGS: usize = 56;
+    pub const AA_MTU: usize = 60;
+    pub const AA_TYPE: usize = 64;
+    pub const AA_OPER: usize = 68;
+    pub const AA_GATEWAY: usize = 164;
+    pub const AA_DHCP_SERVER: usize = 184;
+    /// IP_ADAPTER_UNICAST_ADDRESS_LH: Length 0, Next 8, Address 12
+    /// (SOCKET_ADDRESS), PrefixOrigin 20, SuffixOrigin 24, DadState 28,
+    /// ValidLifetime 32, PreferredLifetime 36, LeaseLifetime 40,
+    /// OnLinkPrefixLength 44; 48 bytes. Gateway and DNS server entries:
+    /// Next 8, Address 12 (24 bytes).
+    pub const UA_SIZE: u32 = 48;
+    pub const ENTRY_ADDRESS: usize = 12;
+    pub const UA_PREFIX_ORIGIN: usize = 20;
+    pub const UA_SUFFIX_ORIGIN: usize = 24;
+    pub const UA_VALID: usize = 32;
+    pub const UA_LEASE: usize = 40;
+    pub const UA_ON_LINK_PREFIX: usize = 44;
+    /// SOCKET_ADDRESS: lpSockaddr 0, iSockaddrLength 4.
+    pub const SA_LENGTH: usize = 4;
+    /// IP_ADAPTER_INFO: Next 0, Index 412, DhcpEnabled 420, IpAddressList
+    /// 428 (IP_ADDR_STRING: Next 0, IpAddress 4, IpMask 20), DhcpServer
+    /// 508, LeaseObtained 632, LeaseExpires 636; 640 bytes. Its time_t is
+    /// 4 bytes on a 32-bit platform, as the structure's remarks in
+    /// Microsoft's documentation say (not the compiler's 8-byte default).
+    pub const INFO_INDEX: usize = 412;
+    pub const INFO_DHCP_ENABLED: usize = 420;
+    pub const INFO_ADDRESS: usize = 432;
+    pub const INFO_DHCP_SERVER: usize = 512;
+    pub const INFO_LEASE_OBTAINED: usize = 632;
+    pub const INFO_LEASE_EXPIRES: usize = 636;
+    /// IP_ADAPTER_INFO's time_t.
+    pub type LeaseTime = u32;
+}
+
+use layout::*;
+
+/// Next in each linked structure but IP_ADAPTER_INFO (`layout`).
+const NEXT: usize = 8;
 
 fn out(text: &[u8]) {
     let mut written = 0;
@@ -193,7 +284,8 @@ impl Checks {
         if cond {
             return Ok(());
         }
-        out(b"dhcp_test: check ");
+        out(NAME);
+        out(b": check ");
         out(&hex(self.0));
         out(b" got ");
         out(&hex(got as u32));
@@ -214,33 +306,36 @@ fn u32_at(p: *const u8, off: usize) -> u32 {
     unsafe { p.add(off).cast::<u32>().read_unaligned() }
 }
 
-fn u64_at(p: *const u8, off: usize) -> u64 {
+/// IP_ADAPTER_INFO's time_t at `p + off` (`LeaseTime`: u32 on x86).
+#[allow(clippy::useless_conversion)]
+fn lease_at(p: *const u8, off: usize) -> u64 {
     // SAFETY: as above.
-    unsafe { p.add(off).cast::<u64>().read_unaligned() }
+    unsafe { p.add(off).cast::<LeaseTime>().read_unaligned() }.into()
 }
 
 fn ptr_at(p: *const u8, off: usize) -> *const u8 {
-    u64_at(p, off) as usize as *const u8
+    // SAFETY: as above.
+    unsafe { p.add(off).cast::<*const u8>().read_unaligned() }
 }
 
 /// The IPv4 address of the SOCKET_ADDRESS at `p + off`, if it is one
 /// (SOCKADDR_IN: family 0, address 4; its length 16).
 fn ipv4_of(p: *const u8, off: usize) -> Option<[u8; 4]> {
     let sa = ptr_at(p, off);
-    if sa.is_null() || u32_at(p, off + 8) != 16 || u32_at(sa, 0) & 0xffff != AF_INET {
+    if sa.is_null() || u32_at(p, off + SA_LENGTH) != 16 || u32_at(sa, 0) & 0xffff != AF_INET {
         return None;
     }
     Some(u32_at(sa, 4).to_ne_bytes())
 }
 
 /// The first IPv4 address in the list of entries starting at `first`
-/// (each: Next 8, Address 16).
+/// (each: Next, Address: `layout`).
 fn first_ipv4(mut e: *const u8) -> Option<[u8; 4]> {
     while !e.is_null() {
-        if let Some(ip) = ipv4_of(e, 16) {
+        if let Some(ip) = ipv4_of(e, ENTRY_ADDRESS) {
             return Some(ip);
         }
-        e = ptr_at(e, 8);
+        e = ptr_at(e, NEXT);
     }
     None
 }
@@ -298,10 +393,10 @@ fn adapters(family: u32, flags: u32, c: &mut Checks) -> Result<*const u8, u32> {
 /// on, with a gateway.
 fn dhcp_adapter(list: *const u8) -> Option<*const u8> {
     each(list).find(|&a| {
-        matches!(u32_at(a, 100), IF_TYPE_ETHERNET_CSMACD | IF_TYPE_IEEE80211)
-            && u32_at(a, 104) == IF_OPER_STATUS_UP
-            && u32_at(a, 92) & IP_ADAPTER_DHCP_ENABLED != 0
-            && first_ipv4(ptr_at(a, 208)).is_some()
+        matches!(u32_at(a, AA_TYPE), IF_TYPE_ETHERNET_CSMACD | IF_TYPE_IEEE80211)
+            && u32_at(a, AA_OPER) == IF_OPER_STATUS_UP
+            && u32_at(a, AA_FLAGS) & IP_ADAPTER_DHCP_ENABLED != 0
+            && first_ipv4(ptr_at(a, AA_GATEWAY)).is_some()
     })
 }
 
@@ -312,7 +407,7 @@ fn wait_for_lease(c: &mut Checks) -> Result<(), u32> {
     let event = unsafe { CreateEventW(core::ptr::null_mut(), 1, 0, core::ptr::null()) };
     c.ok(!event.is_null(), 0)?;
     for _ in 0..4 {
-        let mut ov = Overlapped { internal: 0, internal_high: 0, offset: 0, event };
+        let mut ov = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event };
         let mut handle = core::ptr::null_mut();
         // SAFETY: the OVERLAPPED lives until the request ends (cancelled
         // or completed below).
@@ -325,7 +420,8 @@ fn wait_for_lease(c: &mut Checks) -> Result<(), u32> {
             c.ok(unsafe { CancelIPChangeNotify(&mut ov) } != 0, 0)?;
             return Ok(());
         }
-        out(b"dhcp_test: no lease yet; waiting for an address change\r\n");
+        out(NAME);
+        out(b": no lease yet; waiting for an address change\r\n");
         // SAFETY: our event.
         let w = unsafe { WaitForSingleObject(event, CHANGE_WAIT_MS) };
         c.eq(w.into(), WAIT_OBJECT_0.into())?;
@@ -338,7 +434,7 @@ fn wait_for_lease(c: &mut Checks) -> Result<(), u32> {
 /// Each adapter of a GetAdaptersAddresses list.
 fn each(first: *const u8) -> impl Iterator<Item = *const u8> {
     core::iter::successors((!first.is_null()).then_some(first), |&a| {
-        let next = ptr_at(a, 8);
+        let next = ptr_at(a, NEXT);
         (!next.is_null()).then_some(next)
     })
 }
@@ -364,12 +460,12 @@ fn run() -> Result<(), u32> {
     wait_for_lease(&mut c)?;
     let list = adapters(AF_UNSPEC, GAA_FLAG_INCLUDE_GATEWAYS, &mut c)?;
     // Loopback: up, 127.0.0.1.
-    let lo = each(list).find(|&a| u32_at(a, 100) == IF_TYPE_SOFTWARE_LOOPBACK);
+    let lo = each(list).find(|&a| u32_at(a, AA_TYPE) == IF_TYPE_SOFTWARE_LOOPBACK);
     c.ok(lo.is_some(), 0)?;
     let lo = lo.unwrap_or(list);
     c.eq(u32_at(lo, 0).into(), AA_SIZE.into())?;
-    c.eq(u32_at(lo, 104).into(), IF_OPER_STATUS_UP.into())?;
-    c.eq(first_ipv4(ptr_at(lo, 24)).map_or(0, u32::from_be_bytes).into(), 0x7f00_0001)?;
+    c.eq(u32_at(lo, AA_OPER).into(), IF_OPER_STATUS_UP.into())?;
+    c.eq(first_ipv4(ptr_at(lo, AA_UNICAST)).map_or(0, u32::from_be_bytes).into(), 0x7f00_0001)?;
 
     // The adapter DHCP configured: up, Ethernet or Wi-Fi, with a gateway.
     let dhcp = dhcp_adapter(list);
@@ -377,35 +473,35 @@ fn run() -> Result<(), u32> {
     let a = dhcp.unwrap_or(list);
     let index = u32_at(a, 4);
     c.eq(u32_at(a, 0).into(), AA_SIZE.into())?;
-    c.ok(u32_at(a, 92) & IP_ADAPTER_IPV4_ENABLED != 0, u32_at(a, 92).into())?;
+    c.ok(u32_at(a, AA_FLAGS) & IP_ADAPTER_IPV4_ENABLED != 0, u32_at(a, AA_FLAGS).into())?;
     // SAFETY: AdapterName is a NUL-terminated string.
-    c.eq(unsafe { *ptr_at(a, 16) }.into(), u64::from(b'{'))?;
+    c.eq(unsafe { *ptr_at(a, AA_NAME) }.into(), u64::from(b'{'))?;
     // SAFETY: FriendlyName is a NUL-terminated wide string.
-    c.ok(unsafe { *ptr_at(a, 72).cast::<u16>() } != 0, 0)?;
-    c.eq(u32_at(a, 88).into(), 6)?;
-    c.ok(u32_at(a, 96) >= 576, u32_at(a, 96).into())?;
+    c.ok(unsafe { *ptr_at(a, AA_FRIENDLY).cast::<u16>() } != 0, 0)?;
+    c.eq(u32_at(a, AA_MAC_LENGTH).into(), 6)?;
+    c.ok(u32_at(a, AA_MTU) >= 576, u32_at(a, AA_MTU).into())?;
 
     // Its IPv4 address: from DHCP, with a lease and an on-link prefix.
-    let mut ua = ptr_at(a, 24);
-    while !ua.is_null() && ipv4_of(ua, 16).is_none() {
-        ua = ptr_at(ua, 8);
+    let mut ua = ptr_at(a, AA_UNICAST);
+    while !ua.is_null() && ipv4_of(ua, ENTRY_ADDRESS).is_none() {
+        ua = ptr_at(ua, NEXT);
     }
     c.ok(!ua.is_null(), 0)?;
-    let address = ipv4_of(ua, 16).unwrap_or([0; 4]);
+    let address = ipv4_of(ua, ENTRY_ADDRESS).unwrap_or([0; 4]);
     c.eq(u32_at(ua, 0).into(), UA_SIZE.into())?;
-    c.eq(u32_at(ua, 32).into(), IP_PREFIX_ORIGIN_DHCP.into())?;
-    c.eq(u32_at(ua, 36).into(), IP_SUFFIX_ORIGIN_DHCP.into())?;
-    c.ok(u32_at(ua, 44) != 0, 0)?; // ValidLifetime
-    c.ok(u32_at(ua, 52) != 0, 0)?; // LeaseLifetime
-    let prefix = u32_at(ua, 56) & 0xff;
+    c.eq(u32_at(ua, UA_PREFIX_ORIGIN).into(), IP_PREFIX_ORIGIN_DHCP.into())?;
+    c.eq(u32_at(ua, UA_SUFFIX_ORIGIN).into(), IP_SUFFIX_ORIGIN_DHCP.into())?;
+    c.ok(u32_at(ua, UA_VALID) != 0, 0)?; // ValidLifetime
+    c.ok(u32_at(ua, UA_LEASE) != 0, 0)?; // LeaseLifetime
+    let prefix = u32_at(ua, UA_ON_LINK_PREFIX) & 0xff;
     c.ok((1..=30).contains(&prefix), prefix.into())?;
 
     // The gateway in its subnet, DNS servers, the DHCP server.
-    let gateway = first_ipv4(ptr_at(a, 208)).unwrap_or([0; 4]);
+    let gateway = first_ipv4(ptr_at(a, AA_GATEWAY)).unwrap_or([0; 4]);
     c.ok(same_subnet(gateway, address, prefix), u32::from_be_bytes(gateway).into())?;
-    let dns = first_ipv4(ptr_at(a, 48));
+    let dns = first_ipv4(ptr_at(a, AA_DNS));
     c.ok(dns.is_some(), 0)?;
-    let server = ipv4_of(a, 232);
+    let server = ipv4_of(a, AA_DHCP_SERVER);
     c.ok(server.is_some(), 0)?;
 
     // Without GAA_FLAG_INCLUDE_GATEWAYS no gateways; with
@@ -414,12 +510,12 @@ fn run() -> Result<(), u32> {
     let b = each(bare).find(|&b| u32_at(b, 4) == index);
     c.ok(b.is_some(), 0)?;
     let b = b.unwrap_or(bare);
-    c.ok(ptr_at(b, 208).is_null(), 0)?;
-    c.ok(ptr_at(b, 48).is_null(), 0)?;
-    c.ok(first_ipv4(ptr_at(b, 24)) == Some(address), 0)?;
+    c.ok(ptr_at(b, AA_GATEWAY).is_null(), 0)?;
+    c.ok(ptr_at(b, AA_DNS).is_null(), 0)?;
+    c.ok(first_ipv4(ptr_at(b, AA_UNICAST)) == Some(address), 0)?;
     // AF_INET6: no IPv4 address anywhere.
     let v6 = adapters(AF_INET6, 0, &mut c)?;
-    c.ok(each(v6).all(|a| first_ipv4(ptr_at(a, 24)).is_none()), 0)?;
+    c.ok(each(v6).all(|a| first_ipv4(ptr_at(a, AA_UNICAST)).is_none()), 0)?;
 
     // GetAdaptersInfo: the same adapter, DHCP on, its lease around now.
     let mut size = 0u32;
@@ -436,16 +532,17 @@ fn run() -> Result<(), u32> {
         i = ptr_at(i, 0);
     }
     c.ok(!i.is_null(), index.into())?;
-    c.eq(u32_at(i, 424).into(), 1)?; // DhcpEnabled
+    c.eq(u32_at(i, INFO_DHCP_ENABLED).into(), 1)?; // DhcpEnabled
     // SAFETY: inside the IP_ADAPTER_INFO.
-    let (listed, listed_server) = unsafe { (parse_dotted(i.add(448)), parse_dotted(i.add(544))) };
+    let (listed, listed_server) =
+        unsafe { (parse_dotted(i.add(INFO_ADDRESS)), parse_dotted(i.add(INFO_DHCP_SERVER))) };
     c.ok(listed == Some(address), 0)?;
     c.ok(listed_server == server, 0)?;
     let mut now = 0u64;
     // SAFETY: an output of ours.
     unsafe { GetSystemTimeAsFileTime(&mut now) };
     let now = (now / 10_000_000).saturating_sub(11_644_473_600);
-    let (obtained, expires) = (u64_at(i, 688), u64_at(i, 696));
+    let (obtained, expires) = (lease_at(i, INFO_LEASE_OBTAINED), lease_at(i, INFO_LEASE_EXPIRES));
     c.ok(obtained != 0 && obtained <= now + 5, obtained)?;
     // Set, and no more: Windows does not keep LeaseExpires after
     // LeaseObtained. On GitHub's Windows runner (Azure, whose leases run
@@ -453,7 +550,8 @@ fn run() -> Result<(), u32> {
     // as a 32-bit sum would wrap, and so before now.
     c.ok(expires != 0, expires)?;
 
-    out(b"dhcp_test: address ");
+    out(NAME);
+    out(b": address ");
     out_ip(address);
     out(b"/");
     out(dec(prefix, &mut [0; 10]));
@@ -471,7 +569,8 @@ fn run() -> Result<(), u32> {
 pub extern "C" fn mainCRTStartup() -> ! {
     let code = match run() {
         Ok(()) => {
-            out(b"dhcp_test: ok\r\n");
+            out(NAME);
+            out(b": ok\r\n");
             0
         }
         Err(id) => id,
