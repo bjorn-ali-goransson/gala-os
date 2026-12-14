@@ -5,5 +5,5 @@
 set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 x86_64-w64-mingw32-gcc -O1 -g0 -s -Wl,--no-insert-timestamp \
-    -o "$ROOT/user/bin/oleaut32_test.exe" "$ROOT/user/oleaut32_test/main.c" -loleaut32 -lole32
+    -o "$ROOT/user/bin/oleaut32_test.exe" "$ROOT/user/oleaut32_test/main.c" -loleaut32 -lole32 -lgdi32 -luser32
 sha256sum "$ROOT/user/bin/oleaut32_test.exe"

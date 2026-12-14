@@ -18,6 +18,7 @@ mod conversions;
 mod date;
 mod decimal;
 mod font;
+mod picture;
 mod safearray;
 mod variant;
 

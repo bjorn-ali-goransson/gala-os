@@ -8464,7 +8464,19 @@ What CoreCLR imports, and what UI Automation needs (`com_test`,
   gdi32 loaded on first use at the size in points at the screen's
   LOGPIXELSY over 2540 HIMETRIC; IFontDisp, IPersistStream and
   QueryTextMetrics recorded unsupported) (`office_api_test`: Office's
-  Click-to-Run UI imports them by ordinal);
+  Click-to-Run UI imports them by ordinal); OleCreatePictureIndirect
+  (`picture.rs`: StdPicture with IUnknown and IPicture, at ordinal
+  419, which Office's osfshared.dll imports by number -- a bitmap's
+  or an icon's pixels in HIMETRIC at the screen's resolution and a
+  Windows metafile's extent at 1440 to the inch, attributes
+  PICTURE_TRANSPARENT for an icon and PICTURE_SCALABLE besides for
+  the metafiles, a handle it owns deleted when the last reference
+  goes; Render blits a bitmap and draws an icon, SelectPicture hands
+  back the device context the picture was in before and the bitmap
+  that leaves the one it is given; IPictureDisp, IDispatch,
+  IPersistStream, SaveAsFile, an enhanced metafile's size and
+  rendering or freeing a metafile are recorded unsupported, gala
+  having no metafiles);
   the running objects of the process (`active.rs`: RegisterActiveObject,
   RevokeActiveObject and GetActiveObject, which Word's wwlib imports to
   publish its Application object at startup). Windows keeps these in
