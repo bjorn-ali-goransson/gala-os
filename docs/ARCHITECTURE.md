@@ -2388,6 +2388,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `profile=server` | never bring up the graphical interface: nothing draws a desktop even with a screen (each session's keeps its windows, shown by none), `console=` starts no console window (ROADMAP SD) |
 | `net_echo` | start the network card and serve one TCP echo connection on port 7 (scenario `net_echo`) |
 | `net=dhcp` | the network card's address, default gateway and DNS servers from a DHCP server instead of the static 10.0.2.15/24 ("The stack"; scenarios `dhcp_test`, `wow64_dhcp_test`) |
+| `dhcp_max_lease=<s>` | with `net=dhcp`, every lease is held for at most `s` seconds (smoltcp's `set_max_lease_duration`): the client renews at half of it and the interface records report the capped lifetime. For tests of a renewal, which QEMU's server (a day's lease) would put 12 hours away; logged `net: dhcp: leases capped at N s (dhcp_max_lease)`, a value that is no number of seconds above 0 (or the word without `net=dhcp`) warned of and ignored (scenarios `dhcp_renew`, `handover_dhcp_renew`) |
 | `afd_slow_serve=<ms>` | a socket request holds its place that much longer once its server has looked at the socket and found nothing, which widens the window a readiness change arriving in is given up on unless the place records the sweep that came by ("Sockets"): the race is then a scenario (`afd_slow_serve`) rather than something CI meets once in several runs. It slows every request that waits, so a program with timeouts of its own may give up under it rather than hang (OpenSSH does, in `sshd_forward`) |
 | `netreset=<n>` | the network card is reset under the driver after the n-th frame sent (driver recovery test) |
 | `diskreset=<n>` | the n-th disk request has the device reset under the driver just after it is posted (driver recovery test) |
@@ -10807,7 +10808,23 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   sets the card's address, its default route and the `Lease` the
   interface records report (server, DNS servers, obtained, lifetime read
   from the server's ACK, which smoltcp keeps in a buffer the client is
-  given); a lease lost takes the address and route away. Before a lease
+  given, capped by `dhcp_max_lease=`); a lease lost takes the address
+  and route away. **A renewal**: smoltcp reports every ACK while its
+  client has a receive buffer (the buffer is refilled, so the
+  configuration is reported again), a renewal's included; one whose
+  address, prefix, gateway, server and DNS servers are the lease's
+  (`Lease::renewed_by`) renews it in place: obtained is now, the
+  lifetime the ACK's, so GetAdaptersInfo's LeaseObtained moves to the
+  renewal and LeaseExpires to it plus the lease time, as Windows
+  reports. Nothing is put on the card again and no address change is
+  counted: NotifyAddrChange watches the table of addresses to
+  interfaces, which a renewal leaves as it was (`dhcp_test renew` prints
+  whether one completed without checking it: Windows' answer is not
+  established). An ACK that changes any of them is a new lease, applied
+  and reported as an address change. Logged `net: dhcp: lease A/P
+  renewed from S, for N s` (event `dhcp renewed`); scenario
+  `dhcp_renew` (a 20 s cap: the program sees LeaseObtained move at T1
+  and LeaseExpires 20 s after it). Before a lease
   a socket bound to 0.0.0.0 on the card takes whatever address comes
   (`side_address`). Every change counts in `tcp::address_changes` and is
   reported to the notify hook as `ADDRESS_CHANGE_TOKEN` (0, no socket's),
@@ -10843,12 +10860,12 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   carried`); the running kernel logs `handover: carrying the DHCP lease
   A/P (N of M s left)`. Scenario `handover_dhcp` (`dhcp_test
   handover`: the same address, server, LeaseObtained and LeaseExpires
-  before and after). Not yet: the lease across a snapshot's resume (the
+  before and after; `handover_dhcp_renew`: the same after a renewal,
+  whose times the LEASE section carries). Not yet: the lease across a snapshot's resume (the
   whole machine is restored, the client with it, but the guest's clocks
   resume where they were saved: a lease whose real time ran out while
   the snapshot lay is still taken as valid until the client's own
-  deadlines pass), a renewal's new times (smoltcp reports only a changed
-  configuration).
+  deadlines pass).
 - The card's link: virtio-net's status (VIRTIO_NET_F_STATUS, the
   configuration's `status` word; a device without the feature is always
   up), or a USB adapter's last NETWORK_CONNECTION notification

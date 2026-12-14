@@ -980,13 +980,17 @@ impl Stack {
 
     /// Applies what the card's DHCP client reports: a lease's address
     /// and default route, or no address once a lease is lost; reports
-    /// the change (ADDRESS_CHANGE_TOKEN in `changed`).
+    /// the change (ADDRESS_CHANGE_TOKEN in `changed`). An ACK that keeps
+    /// the lease's configuration renews it: new times, no change.
     fn tend_dhcp(&mut self, changed: &mut Vec<u64>) {
         let (Some(handle), Some(eth)) = (self.dhcp, self.eth.as_mut()) else { return };
-        let lease = match eth.sockets.get_mut::<dhcpv4::Socket>(handle).poll() {
+        let socket = eth.sockets.get_mut::<dhcpv4::Socket>(handle);
+        // The client's cap (`dhcp_max_lease=`): the lease it holds.
+        let max = socket.max_lease_duration().map(|d| u32::try_from(d.secs()).unwrap_or(u32::MAX));
+        let lease = match socket.poll() {
             None => return,
             Some(dhcpv4::Event::Configured(config)) => {
-                Some(super::dhcp::Lease::of(&config, time::system_time()))
+                Some(super::dhcp::Lease::of(&config, time::system_time(), max))
             }
             // No lease held, none lost: a new client's first report is
             // "deconfigured", and so is a reset one's before it had a
@@ -995,6 +999,34 @@ impl Stack {
             Some(dhcpv4::Event::Deconfigured) => None,
         };
         use super::dhcp::{Dotted, DottedList};
+        if let (Some(held), Some(l)) = (self.lease, lease)
+            && held.renewed_by(&l)
+        {
+            // The address, route and DNS servers stand; only the
+            // interface records' times are new (GetAdaptersInfo's
+            // LeaseObtained and LeaseExpires). NotifyAddrChange's table
+            // (addresses to interfaces) did not change: not reported.
+            info!(
+                "net: dhcp: lease {}/{} renewed from {}, for {} s",
+                Dotted(l.address),
+                l.prefix,
+                Dotted(l.server),
+                l.seconds
+            );
+            crate::events::emit(
+                crate::events::Category::Net,
+                "dhcp renewed",
+                format_args!(
+                    r#""address":"{}","prefix":{},"server":"{}","seconds":{}"#,
+                    Dotted(l.address),
+                    l.prefix,
+                    Dotted(l.server),
+                    l.seconds
+                ),
+            );
+            self.lease = Some(l);
+            return;
+        }
         match lease {
             Some(l) => {
                 apply_lease(eth, &l);
@@ -1217,12 +1249,12 @@ pub fn set_notify(hook: fn(u64)) {
 }
 
 /// Starts the stack: loopback always, the card if `card` is given (its
-/// address from DHCP with `dhcp`, else the static one), and the `net`
+/// address from DHCP with `dhcp`'s settings, else the static one), and the `net`
 /// thread. `carried`: the lease the previous kernel's client held (a
 /// kernel handover), which the client takes over instead of asking.
 pub fn start(
     card: Option<Card>,
-    dhcp: bool,
+    dhcp: Option<super::dhcp::Settings>,
     carried: Option<&super::dhcp::Carried>,
 ) -> Result<(), NetError> {
     let lo = Iface::new(
@@ -1243,10 +1275,10 @@ pub fn start(
     if let Some(card) = card {
         eth_mac = card.mac();
         let mac = smoltcp::wire::EthernetAddress(eth_mac);
-        if dhcp {
+        if let Some(settings) = dhcp {
             // No address until the DHCP client has a lease (`tend_dhcp`).
             let mut iface = Iface::new(card, mac.into(), None).ok_or(NetError::NoMemory)?;
-            let socket = super::dhcp::client().ok_or(NetError::NoMemory)?;
+            let socket = super::dhcp::client(settings).ok_or(NetError::NoMemory)?;
             if iface.sockets.try_reserve(1).is_err() || !iface.sockets.has_room() {
                 return Err(NetError::NoMemory);
             }

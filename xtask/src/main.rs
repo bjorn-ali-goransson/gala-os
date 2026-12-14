@@ -9855,6 +9855,46 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // WF layer 1: a renewal's new lease times. QEMU's server grants a
+        // day, so the kernel caps every lease at 20 s
+        // (`dhcp_max_lease=`) and the client renews at T1, 10 s in: the
+        // program sees LeaseObtained move on and LeaseExpires 20 s after
+        // it, the address and server unchanged.
+        name: "dhcp_renew",
+        cmdline: "qemu_exit net=dhcp dhcp_max_lease=20 run=dhcp_test.exe args=renew%2020",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "net: dhcp: leases capped at 20 s (dhcp_max_lease)",
+            "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2, gateway 10.0.3.2, dns 10.0.3.3, for 20 s",
+            "dhcp_test: waiting for the renewal (lease of 20 s)",
+            "net: dhcp: lease 10.0.3.15/24 renewed from 10.0.3.2, for 20 s",
+            "dhcp_test: lease renewed after ",
+            "dhcp_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The renewed lease across a kernel handover: the LEASE section
+        // carries the renewal's times, not the first ACK's. A lease of
+        // 60 s (T1 at 30 s) leaves the handover the next 30 s before the
+        // next kernel's client renews again.
+        name: "handover_dhcp_renew",
+        cmdline: "qemu_exit handover=1 net=dhcp dhcp_max_lease=60 run=dhcp_test.exe \
+                  args=renew%2060%20handover",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2, gateway 10.0.3.2, dns 10.0.3.3, for 60 s",
+            "net: dhcp: lease 10.0.3.15/24 renewed from 10.0.3.2, for 60 s",
+            "dhcp_test: lease renewed after ",
+            "handover: generation 1 (from generation 0)",
+            "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2 carried from the previous kernel",
+            "dhcp_test: in the next kernel",
+            "dhcp_test: lease kept across the handover",
+            "dhcp_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // P1 (Elasticsearch): keyed events (the JDK's wepoll selector).
         name: "keyed_event_test",
         cmdline: "qemu_exit run=keyed_event_test.exe",
@@ -17685,6 +17725,8 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_net_uefi", "handover_net_test"),
     ("handover_net_self", "handover_net_test"),
     ("handover_dhcp", "dhcp_test"),
+    ("dhcp_renew", "dhcp_test"),
+    ("handover_dhcp_renew", "dhcp_test"),
     ("udp_echo", "udp_test"),
     ("handover_k32_twice", "handover_k32_test"),
     ("handover_upgrade", "handover_k32_test"),
@@ -25389,6 +25431,8 @@ const DHCP_SCENARIOS: &[&str] = &[
     "usb_dhcp_link",
     "netprofm_dhcp",
     "handover_dhcp",
+    "dhcp_renew",
+    "handover_dhcp_renew",
 ];
 
 /// Monitor commands a scenario's run sends when its serial log first has

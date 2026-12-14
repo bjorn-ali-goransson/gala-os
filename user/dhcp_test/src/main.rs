@@ -42,6 +42,20 @@
 //! exchange would give a later LeaseObtained, and no address while it
 //! runs). Prints `dhcp_test: lease kept across the handover`.
 //!
+//! With the arguments `renew <s>` (gala only: the `dhcp_renew` scenario,
+//! whose kernel caps every lease at `s` seconds with `dhcp_max_lease=`,
+//! as QEMU's server grants a day), it then waits for the client to renew
+//! the lease at T1 (half of it): GetAdaptersInfo's LeaseObtained moves
+//! on, and then the adapter has the same address and server, a lease
+//! obtained later than the first, and LeaseExpires `s` seconds after
+//! LeaseObtained, as Windows reports a renewed lease. It also says
+//! whether a NotifyAddrChange asked for before the renewal completed
+//! (`address change notified: yes/no`) without checking it: what
+//! Windows does there is not established. Prints `dhcp_test: lease
+//! renewed`. `renew <s> handover` (`handover_dhcp_renew`) then asks for
+//! the handover as above: the next kernel keeps the renewed times.
+//! Off gala the renewal is skipped (no lease there can be capped).
+//!
 //! Prints `dhcp_test: address A/P gateway G dns D server S` and
 //! `dhcp_test: ok` (`wow64_dhcp_test: ...`), or exits with the number of
 //! the failing check. On gala the scenario boots it on QEMU's user
@@ -452,7 +466,7 @@ fn each(first: *const u8) -> impl Iterator<Item = *const u8> {
     })
 }
 
-fn run(handover: bool) -> Result<(), u32> {
+fn run(handover: bool, renew: Option<u32>) -> Result<(), u32> {
     let mut c = Checks(0);
     let mut size = 0u32;
     // SAFETY: the calls' refusals, no memory written.
@@ -534,10 +548,7 @@ fn run(handover: bool) -> Result<(), u32> {
     let lease = info_lease(index, &mut c)?;
     c.ok(lease.address == address, 0)?;
     c.ok(Some(lease.server) == server, 0)?;
-    let mut now = 0u64;
-    // SAFETY: an output of ours.
-    unsafe { GetSystemTimeAsFileTime(&mut now) };
-    let now = (now / 10_000_000).saturating_sub(11_644_473_600);
+    let now = unix_now();
     c.ok(lease.obtained != 0 && lease.obtained <= now + 5, lease.obtained)?;
     // Set, and no more: Windows does not keep LeaseExpires after
     // LeaseObtained. On GitHub's Windows runner (Azure, whose leases run
@@ -557,10 +568,78 @@ fn run(handover: bool) -> Result<(), u32> {
     out(b" server ");
     out_ip(server.unwrap_or([0; 4]));
     out(b"\r\n");
+    let lease = match renew {
+        Some(seconds) => renewal(index, lease, seconds, &mut c)?,
+        None => lease,
+    };
     if handover {
         across_handover(index, lease, &mut c)?;
     }
     Ok(())
+}
+
+/// How often the renewal wait looks at the lease.
+const RENEW_POLL_MS: u32 = 500;
+
+/// Waits for the client to renew adapter `index`'s lease `first` (every
+/// lease capped at `seconds` by the kernel): LeaseObtained moves on, the
+/// address and server stay, and the renewed lease runs `seconds` from
+/// the renewal. Returns it.
+fn renewal(index: u32, first: InfoLease, seconds: u32, c: &mut Checks) -> Result<InfoLease, u32> {
+    // SAFETY: a manual-reset event of ours.
+    let event = unsafe { CreateEventW(core::ptr::null_mut(), 1, 0, core::ptr::null()) };
+    c.ok(!event.is_null(), 0)?;
+    let mut ov = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event };
+    let mut handle = core::ptr::null_mut();
+    // SAFETY: the OVERLAPPED lives until the request ends (completed, or
+    // cancelled below).
+    let r = unsafe { NotifyAddrChange(&mut handle, &mut ov) };
+    c.eq(r.into(), ERROR_IO_PENDING)?;
+    out(NAME);
+    out(b": waiting for the renewal (lease of ");
+    out(dec(seconds, &mut [0; 10]));
+    out(b" s)\r\n");
+    // The client renews at T1, half the lease; by the time the lease
+    // has run out without one it failed (it rebinds at 7/8, and would
+    // have lost the lease at its end).
+    let renewed = loop {
+        let now = unix_now();
+        let l = info_lease(index, c)?;
+        if l.obtained != first.obtained {
+            break l;
+        }
+        c.ok(now <= first.expires, now)?;
+        // SAFETY: plain call.
+        unsafe { Sleep(RENEW_POLL_MS) };
+    };
+    // SAFETY: our event.
+    let notified = unsafe { WaitForSingleObject(event, 0) } == WAIT_OBJECT_0;
+    if !notified {
+        // SAFETY: the request made above.
+        c.ok(unsafe { CancelIPChangeNotify(&mut ov) } != 0, 0)?;
+    }
+    c.ok(renewed.address == first.address, u32::from_be_bytes(renewed.address).into())?;
+    c.ok(renewed.server == first.server, u32::from_be_bytes(renewed.server).into())?;
+    c.ok(renewed.obtained > first.obtained, renewed.obtained)?;
+    c.ok(renewed.obtained <= unix_now() + 5, renewed.obtained)?;
+    c.eq(renewed.expires - renewed.obtained, seconds.into())?;
+    // The first lease was capped too.
+    c.eq(first.expires - first.obtained, seconds.into())?;
+    out(NAME);
+    out(b": lease renewed after ");
+    out(dec((renewed.obtained - first.obtained) as u32, &mut [0; 10]));
+    out(b" s; address change notified: ");
+    out(if notified { b"yes" } else { b"no" });
+    out(b"\r\n");
+    Ok(renewed)
+}
+
+/// Now, as time_t.
+fn unix_now() -> u64 {
+    let mut now = 0u64;
+    // SAFETY: an output of ours.
+    unsafe { GetSystemTimeAsFileTime(&mut now) };
+    (now / 10_000_000).saturating_sub(11_644_473_600)
 }
 
 /// What GetAdaptersInfo says of adapter `index`'s lease.
@@ -716,10 +795,14 @@ fn handover_pause(c: &mut Checks) -> Result<u64, u32> {
     Ok(info[0])
 }
 
-/// Whether the command line's last word is `word`.
-fn last_arg_is(word: &str) -> bool {
+/// How many argument words `args` keeps.
+const MAX_ARGS: usize = 4;
+
+/// The command line's words after the program's name (split at
+/// spaces; the test's arguments have no quotes), the first `MAX_ARGS`.
+fn args() -> ([&'static [u16]; MAX_ARGS], usize) {
     // SAFETY: GetCommandLineW's string is NUL-terminated and stays.
-    let cmd = unsafe {
+    let cmd: &'static [u16] = unsafe {
         let p = GetCommandLineW();
         let mut len = 0;
         while *p.add(len) != 0 {
@@ -727,14 +810,38 @@ fn last_arg_is(word: &str) -> bool {
         }
         core::slice::from_raw_parts(p, len)
     };
-    let mut end = cmd.len();
-    while end > 0 && cmd[end - 1] == u16::from(b' ') {
-        end -= 1;
+    // The program's name: up to its closing quote if quoted (a path
+    // with spaces), else up to the first space.
+    let quote = u16::from(b'"');
+    let start = if cmd.first() == Some(&quote) {
+        cmd[1..].iter().position(|&ch| ch == quote).map_or(cmd.len(), |i| i + 2)
+    } else {
+        cmd.iter().position(|&ch| ch == u16::from(b' ')).unwrap_or(cmd.len())
+    };
+    let mut words = [&cmd[..0]; MAX_ARGS];
+    let mut n = 0;
+    for w in cmd[start..].split(|&ch| ch == u16::from(b' ')).filter(|w| !w.is_empty()) {
+        if n == MAX_ARGS {
+            break;
+        }
+        words[n] = w;
+        n += 1;
     }
-    let word = word.as_bytes();
-    end > word.len()
-        && cmd[end - word.len() - 1] == u16::from(b' ')
-        && cmd[end - word.len()..end].iter().zip(word).all(|(&a, &b)| a == u16::from(b))
+    (words, n)
+}
+
+fn is(word: &[u16], text: &str) -> bool {
+    word.len() == text.len() && word.iter().zip(text.bytes()).all(|(&a, b)| a == u16::from(b))
+}
+
+/// A word's decimal value.
+fn number(word: &[u16]) -> Option<u32> {
+    let mut v = 0u32;
+    for &ch in word {
+        let d = ch.checked_sub(u16::from(b'0')).filter(|&d| d < 10)?;
+        v = v.checked_mul(10)?.checked_add(u32::from(d))?;
+    }
+    (!word.is_empty()).then_some(v)
 }
 
 /// Whether this runs on gala: no ntdll is loaded, or the loaded one is
@@ -750,14 +857,29 @@ fn on_gala() -> bool {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mainCRTStartup() -> ! {
-    let handover = last_arg_is("handover");
-    if handover && !on_gala() {
+    let (words, n) = args();
+    let words = &words[..n];
+    let handover = words.last().is_some_and(|w| is(w, "handover"));
+    // `renew <s>`: a lease of `s` seconds to see renewed.
+    let renew = words.iter().position(|w| is(w, "renew"));
+    let renew_seconds = renew.and_then(|i| words.get(i + 1)).and_then(|w| number(w));
+    if renew.is_some() && renew_seconds.is_none() {
         out(NAME);
-        out(b": skipped (GalaRequestHandover is gala's own)\r\n");
+        out(b": renew wants the capped lease's seconds\r\n");
+        // SAFETY: ends the process.
+        unsafe { ExitProcess(0xbad) }
+    }
+    if (handover || renew.is_some()) && !on_gala() {
+        out(NAME);
+        out(if handover {
+            b": skipped (GalaRequestHandover is gala's own)\r\n".as_slice()
+        } else {
+            b": skipped (no lease can be capped off gala)\r\n".as_slice()
+        });
         // SAFETY: ends the process.
         unsafe { ExitProcess(0) }
     }
-    let code = match run(handover) {
+    let code = match run(handover, renew_seconds) {
         Ok(()) => {
             out(NAME);
             out(b": ok\r\n");
