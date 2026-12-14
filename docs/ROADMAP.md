@@ -1760,11 +1760,9 @@ waits on DR):
    completing each time (`dhcp_link_test`, QEMU's `set_link` from the
    scenario's `LINK_STEPS`); a USB adapter's link from its
    NETWORK_CONNECTION notifications (host tests against the controller
-   model; `usb_net` reads QEMU's first). `usb_dhcp_link`,
-   `dhcp_link_test` on the USB adapter, is PENDING: QEMU's usb-net
-   answers every poll with "connected" whatever `set_link` made its
-   link, so it needs a QEMU whose usb-net reports its link (a
-   `QEMU_PATCHES` entry) or a real adapter with its cable pulled.
+   model; `usb_net` reads QEMU's first; `usb_dhcp_link` is
+   `dhcp_link_test` on the USB adapter, whose link QEMU's `set_link`
+   takes down through the pinned QEMU's `usb-net-link-state` patch).
    The lease across a kernel handover (the
    record's LEASE section: the next kernel's client is bound to it from
    its first poll and renews at the carried T1; the address never
@@ -6730,7 +6728,7 @@ on the seams item PT prepared: native ARM64 Windows programs
    a fix (after a vCPU thread's `AIO_WAIT_WHILE` on the main context,
    leave the main loop's notify bottom half pending), 0 of 598 and 0 of
    60. Done: the pinned QEMU carries that fix (`QEMU_PATCHES`,
-   `xtask/qemu/aio-main-loop-wakeup.patch`, built as `11.1.3-gala1`),
+   `xtask/qemu/aio-main-loop-wakeup.patch`),
    checked with the reproducer at SCHED_IDLE on the build `cargo xtask
    qemu` makes. Test boots still skip the countdown (`-boot
    menu=on,splash-time=0`), for its 5 s, not for the hang. The patch

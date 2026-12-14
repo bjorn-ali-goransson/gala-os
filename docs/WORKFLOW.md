@@ -1612,7 +1612,7 @@ ARM64 host); about 4 s to the kernel, most of it the firmware.
 
 xtask runs a pinned QEMU (`QEMU_VERSION` in xtask, 11.1.3) with gala's
 patches (`QEMU_PATCHES`, the files in `xtask/qemu/`), built by `cargo
-xtask qemu` into `~/.cache/gala-qemu/<QEMU_BUILD>` (`11.1.3-gala1`:
+xtask qemu` into `~/.cache/gala-qemu/<QEMU_BUILD>` (`11.1.3-gala2`:
 downloaded from download.qemu.org, SHA-256 checked, patched,
 `x86_64-softmmu` and `aarch64-softmmu` with user networking; a prefix
 with only the first is built again, and CI's cache key names both).
@@ -1620,8 +1620,11 @@ with only the first is built again, and CI's cache key names both).
 - A change to `QEMU_PATCHES` bumps `QEMU_BUILD`'s patch level and CI's
   cache key with it: the prefix is looked up by name alone, so an old
   build under the same name would be run as if it were patched. The
-  one patch, `aio-main-loop-wakeup`, fixes the lost main-loop wakeup
-  below (ROADMAP AR); it goes when a QEMU release with a fix is pinned.
+  patches: `aio-main-loop-wakeup` fixes the lost main-loop wakeup
+  below (ROADMAP AR); `usb-net-link-state` makes `usb-net`'s CDC-ECM
+  NETWORK_CONNECTION notification carry the link `set_link` gives its
+  NIC (it otherwise says "connected" on every poll; `usb_dhcp_link`).
+  Each goes when a QEMU release with a fix is pinned.
 
 - `XTASK_QEMU=<path>` overrides it; without either, xtask uses
   `qemu-system-x86_64` from PATH and says so once. Every run prints which

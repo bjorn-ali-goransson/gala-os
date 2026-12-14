@@ -6828,12 +6828,6 @@ const PENDING: &[&str] = &[
     "sqllocaldb",
     "sqllocaldb_persist",
     "sshd",
-    // WF: QEMU's usb-net answers every poll of its notification endpoint
-    // with NETWORK_CONNECTION "connected", whatever `set_link` made its
-    // link (seen in this scenario's runs): the adapter never says the
-    // link went down, so the program waits for it in vain. Runs once a
-    // QEMU's usb-net reports its link.
-    "usb_dhcp_link",
 ];
 
 /// Scenarios that are never part of `cargo xtask test` or CI by design
@@ -8047,14 +8041,19 @@ const QEMU_SHA256: &str = "5a8289c7940dc77d3873c81a6c29ba3afe1446fc9d36e77fa1658
 /// it is configured. `aio-main-loop-wakeup`: a vCPU's synchronous block
 /// write (the firmware's variable store) polled the main loop's AioContext
 /// and consumed the wakeup of a main-loop timer the guest then waited on
-/// alone (ROADMAP AR, the firmware countdown; WORKFLOW "QEMU"). Dropped
-/// when a QEMU release with a fix is pinned.
-const QEMU_PATCHES: &[(&str, &str)] =
-    &[("aio-main-loop-wakeup", include_str!("../qemu/aio-main-loop-wakeup.patch"))];
+/// alone (ROADMAP AR, the firmware countdown; WORKFLOW "QEMU").
+/// `usb-net-link-state`: usb-net's CDC-ECM NETWORK_CONNECTION notification
+/// carries the NIC queue's link (`set_link`), which it otherwise always
+/// reported up (`usb_dhcp_link`). Each is dropped when a QEMU release with
+/// a fix is pinned.
+const QEMU_PATCHES: &[(&str, &str)] = &[
+    ("aio-main-loop-wakeup", include_str!("../qemu/aio-main-loop-wakeup.patch")),
+    ("usb-net-link-state", include_str!("../qemu/usb-net-link-state.patch")),
+];
 /// The build's name, and its directory under `~/.cache/gala-qemu`: the
 /// version and gala's patch level, so a cache of the unpatched build (CI's
 /// included, whose key carries this) is never taken for the patched one.
-const QEMU_BUILD: &str = "11.1.3-gala1";
+const QEMU_BUILD: &str = "11.1.3-gala2";
 
 fn qemu_prefix() -> PathBuf {
     let home = env::var_os("HOME").map_or_else(|| PathBuf::from("/root"), PathBuf::from);
