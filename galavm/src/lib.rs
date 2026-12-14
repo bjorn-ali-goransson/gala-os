@@ -5,7 +5,8 @@
 //! Limine does, loads the kernel and its modules and enters it in the
 //! state the Limine protocol describes (`boot`), on a machine of RAM, local
 //! APICs and the few I/O ports the kernel touches (`devices`, `acpi`).
-//! KVM runs it on Linux (`kvm`); Windows Hypervisor Platform is step 2.
+//! KVM runs it on Linux (`kvm`), Windows Hypervisor Platform on Windows
+//! (`whp`, port I/O emulated by `portio`).
 
 pub mod acpi;
 pub mod blake2b;
@@ -16,6 +17,10 @@ pub mod elf;
 #[cfg(target_os = "linux")]
 pub mod kvm;
 pub mod memory;
+pub mod portio;
+#[cfg(windows)]
+pub mod whp;
+pub mod whpbits;
 
 use std::path::Path;
 

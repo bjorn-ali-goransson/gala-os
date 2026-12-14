@@ -250,7 +250,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // reads the USB keyboards and mice found here.
     usb::init();
     nt::init();
-    net::init();
+    net::init(cmdline.value("net") == Some("dhcp"));
     phase(&cmdline, "drivers");
     // R8: the signed manifest, checked before anything else is loaded.
     trust::boot(&info);
