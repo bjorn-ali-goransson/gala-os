@@ -109,7 +109,7 @@ static VTABLE: VTable = VTable([
 
 /// gdi32's or user32's function `name`, loaded on first use (programs
 /// that never draw do not load them through oleaut32).
-fn proc_of(dll: &str, name: &core::ffi::CStr) -> usize {
+pub(crate) fn proc_of(dll: &str, name: &core::ffi::CStr) -> usize {
     let mut w = [0u16; 16];
     for (d, b) in w.iter_mut().zip(dll.bytes()) {
         *d = b.into();
@@ -122,7 +122,7 @@ fn proc_of(dll: &str, name: &core::ffi::CStr) -> usize {
 }
 
 /// The screen's pixels per inch (LOGPIXELSY), 96 without a screen DC.
-fn screen_dpi() -> i32 {
+pub(crate) fn screen_dpi() -> i32 {
     let (get_dc, caps, rel) = (
         proc_of("user32.dll", c"GetDC"),
         proc_of("gdi32.dll", c"GetDeviceCaps"),

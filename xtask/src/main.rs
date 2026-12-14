@@ -1896,6 +1896,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("oleaut32_test", "ole32.dll", "Windows/System32"),
     ("oleaut32_test", "oleaut32.dll", "Windows/System32"),
     ("oleaut32_test", "advapi32.dll", "Windows/System32"),
+    // StdPicture measures bitmaps and icons, and renders them.
+    ("oleaut32_test", "user32.dll", "Windows/System32"),
+    ("oleaut32_test", "gdi32.dll", "Windows/System32"),
     ("oleaut32_test", "bcryptprimitives.dll", "Windows/System32"),
     ("oleaut32_test", "user/bin/oleaut32_test.exe", "gala"),
     ("shlwapi_test", "ntdll.dll", "Windows/System32"),
@@ -12369,7 +12372,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         name: "oleaut32_test",
         cmdline: "qemu_exit run=oleaut32_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["oleaut32_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "oleaut32_test: ok",
+            "exited with status 0x00000000",
+            // The interfaces Windows' picture answers and gala's
+            // has not, each recorded when it is asked for.
+            r#""service":"oleaut32.dll!OleCreatePictureIndirect(an interface StdPicture has not)","what":"unsupported""#,
+            r#""service":"oleaut32.dll!StdPicture::QueryInterface","what":"unsupported""#,
+        ],
     },
     Scenario {
         // AG: shlwapi's path and string functions against documented

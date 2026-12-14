@@ -112,6 +112,7 @@ fn main() {
         ("VarDecRound", 203),
         ("VarDecCmp", 204),
         ("VarR8FromDec", 220),
+        ("OleCreatePictureIndirect", 419),
         ("OleCreateFontIndirect", 420),
     ];
     for (name, ordinal) in ordinals {
