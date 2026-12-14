@@ -159,6 +159,7 @@ const ENTITY_DEFAULT: isize = 100_000;
 // that provokes it; the two that are not measured say so in
 // `error_code`.
 const MX_E_INPUTEND: HResult = 0xc00c_ee01u32 as HResult;
+const MX_E_ENCODINGSIGNATURE: HResult = 0xc00c_ee04u32 as HResult;
 const WC_E_WHITESPACE: HResult = 0xc00c_ee21u32 as HResult;
 const WC_E_SEMICOLON: HResult = 0xc00c_ee22u32 as HResult;
 const WC_E_QUOTE: HResult = 0xc00c_ee24u32 as HResult;
@@ -191,9 +192,13 @@ const SC_E_MAXELEMENTDEPTH: HResult = 0xc00c_ee81u32 as HResult;
 /// for its own MaxElementDepth. Bytes that are not the encoding they
 /// are taken for is a character XML does not allow to XmlLite, not an
 /// encoding it cannot read (measured on a document that declares no
-/// encoding and holds a byte that is not UTF-8); the codes for an
-/// encoding it has no decoder for are MX_E_ENCODING and
-/// MX_E_ENCODINGSIGNATURE, which is the gap gala's decoder leaves.
+/// encoding and holds a byte that is not UTF-8). MX_E_ENCODINGSIGNATURE
+/// is what bytes that do not pair up in UTF-16 are, with a mark or
+/// without (measured; `encodings`). MX_E_ENCODING, for an encoding
+/// gala's decoder has not got, is the gap it still leaves -- as is a
+/// declaration whose encoding is not the one the bytes are in, which
+/// Windows refuses and gala reads through (`encodings` records both
+/// answers).
 fn error_code(reason: Reason) -> HResult {
     match reason {
         Reason::Syntax | Reason::NoRoot => WC_E_SYNTAX,
@@ -219,6 +224,7 @@ fn error_code(reason: Reason) -> HResult {
         Reason::EmptyUri => NC_E_EMPTYURI,
         Reason::MaxDepth => SC_E_MAXELEMENTDEPTH,
         Reason::Encoding => WC_E_XMLCHARACTER,
+        Reason::EncodingSignature => MX_E_ENCODINGSIGNATURE,
     }
 }
 

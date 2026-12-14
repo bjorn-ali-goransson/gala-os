@@ -111,6 +111,10 @@ pub enum Reason {
     MaxDepth,
     /// Bytes that are not the encoding they are taken for.
     Encoding,
+    /// A document in UTF-16 whose bytes do not pair up: an odd number of
+    /// them, with a byte order mark or without
+    /// (MX_E_ENCODINGSIGNATURE, measured).
+    EncodingSignature,
 }
 
 /// Why a document could not be read: the line (1-based), the column
@@ -262,20 +266,41 @@ fn decode_raw(bytes: &[u8]) -> Result<String, Error> {
     if let Some(rest) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
         return core::str::from_utf8(rest).map(String::from).map_err(|_| bad("not valid UTF-8"));
     }
-    let le = bytes.starts_with(&[0xff, 0xfe]);
-    if le || bytes.starts_with(&[0xfe, 0xff]) {
-        let units = bytes[2..].chunks(2).map(|c| {
-            let pair = [c[0], *c.get(1).unwrap_or(&0)];
-            if le { u16::from_le_bytes(pair) } else { u16::from_be_bytes(pair) }
-        });
-        if !bytes.len().is_multiple_of(2) {
-            return Err(bad("UTF-16 text of an odd number of bytes"));
+    // A mark says the encoding, and where there is none the first two
+    // bytes do: a document begins with `<`, so a NUL beside that `<` is
+    // UTF-16 and the side it falls on is the order (XML's own rule,
+    // Appendix F, and Windows': a document in either order with no mark
+    // parses, declaration or none, measured). A document whose encoding
+    // nothing says is UTF-8.
+    //
+    // Word's own package parts arrive exactly this way -- UTF-16 with
+    // the mark turned off, written and read straight back
+    // (ROADMAP OF) -- and taken for UTF-8 they read as a name no
+    // element has, every other character a NUL.
+    let (rest, le) = match bytes {
+        [0xff, 0xfe, rest @ ..] => (rest, true),
+        [0xfe, 0xff, rest @ ..] => (rest, false),
+        [0x3c, 0x00, ..] => (bytes, true),
+        [0x00, 0x3c, ..] => (bytes, false),
+        _ => {
+            return core::str::from_utf8(bytes)
+                .map(String::from)
+                .map_err(|_| bad("not valid UTF-8"));
         }
-        return char::decode_utf16(units)
-            .collect::<Result<String, _>>()
-            .map_err(|_| bad("not valid UTF-16"));
+    };
+    if !rest.len().is_multiple_of(2) {
+        return Err(Error {
+            line: 1,
+            column: 1,
+            msg: "UTF-16 text of an odd number of bytes".into(),
+            reason: Reason::EncodingSignature,
+        });
     }
-    core::str::from_utf8(bytes).map(String::from).map_err(|_| bad("not valid UTF-8"))
+    let units = rest.chunks(2).map(|c| {
+        let pair = [c[0], *c.get(1).unwrap_or(&0)];
+        if le { u16::from_le_bytes(pair) } else { u16::from_be_bytes(pair) }
+    });
+    char::decode_utf16(units).collect::<Result<String, _>>().map_err(|_| bad("not valid UTF-16"))
 }
 
 /// Parses a whole document; the root element is returned.
@@ -637,6 +662,14 @@ impl<'t> Parser<'t> {
                     o.el.content.push(Content::Pi { target, data });
                 }
             } else if self.starts("<!") {
+                // `<!` and nothing after it: a comment, a CDATA section
+                // and a markup declaration all open this way, so again
+                // the text ran out before anything named it
+                // (MX_E_INPUTEND, measured; `<!FOO>` is a markup
+                // declaration).
+                if self.pos + 2 >= self.s.len() {
+                    return self.err_for(Reason::InputEnd, "the text ends inside unnamed markup");
+                }
                 return self.err("markup declarations are not allowed");
             } else if self.starts("<") {
                 if stack.len() >= MAX_DEPTH {
@@ -675,6 +708,13 @@ impl<'t> Parser<'t> {
     fn start_tag(&mut self, stack: &[Open]) -> Result<(Open, bool), Error> {
         let line = self.line;
         self.advance(1);
+        // The text ends where a name should start. Nothing has named
+        // the markup yet, so it ran out rather than broke: XmlLite
+        // answers MX_E_INPUTEND for a document that is a lone `<`,
+        // where `< ` and `<a` are a name expected (measured).
+        if self.pos >= self.s.len() {
+            return self.err_for(Reason::InputEnd, "the text ends after a '<'");
+        }
         let qname = self.name()?;
         // Each attribute as written: its name, its value, and the line
         // and column its name starts at (which a reader reports).
@@ -1135,6 +1175,10 @@ impl Scan {
             return Ok(Event::Pi { target, data, data_line, data_pos });
         }
         if p.starts("<!") {
+            // `<!` and nothing after it: see `Parser::element`.
+            if p.pos + 2 >= p.s.len() {
+                return p.err_for(Reason::InputEnd, "the text ends inside unnamed markup");
+            }
             return p.err("markup declarations are not allowed");
         }
         if p.starts("<") {
@@ -1340,6 +1384,8 @@ mod tests {
             ("<!DOCTYPE a><a/>", Reason::Dtd),
             ("<a>", Reason::InputEnd),
             ("<a", Reason::Name),
+            ("<", Reason::InputEnd),
+            ("<!", Reason::InputEnd),
             ("<a b='1'c='2'/>", Reason::Whitespace),
             ("<a>&e;</a>", Reason::UndeclaredEntity),
             ("<a b='<'/>", Reason::LessThan),
@@ -1369,6 +1415,20 @@ mod tests {
         assert_eq!(err("<a/><b/>").reason, Reason::RootElement);
         // Bytes that are not the encoding they are taken for.
         assert_eq!(decode(&[0xff, 0xff]).unwrap_err().reason, Reason::Encoding);
+    }
+
+    /// A document with no byte order mark: the first two bytes say the
+    /// encoding, since a document begins with `<`. Windows reads all
+    /// four of these and so does this (`xmllite_test`'s `encodings`).
+    #[test]
+    fn utf16_with_no_mark_is_read_from_the_first_bytes() {
+        assert_eq!(decode(b"<r/>").expect("utf-8"), "<r/>");
+        assert_eq!(decode(b"<\0r\0/\0>\0").expect("utf-16le"), "<r/>");
+        assert_eq!(decode(b"\0<\0r\0/\0>").expect("utf-16be"), "<r/>");
+        assert_eq!(decode(b"\xff\xfe<\0r\0/\0>\0").expect("utf-16le, mark"), "<r/>");
+        // Bytes that do not pair up, with a mark and without.
+        assert_eq!(decode(b"<\0r\0/\0>").unwrap_err().reason, Reason::EncodingSignature);
+        assert_eq!(decode(b"\xff\xfe<\0r\0/\0>").unwrap_err().reason, Reason::EncodingSignature);
     }
 
     /// Nesting past MAX_DEPTH is gala's own limit, not the grammar's.

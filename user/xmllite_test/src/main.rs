@@ -213,6 +213,8 @@ const BADS: &[Bad] = &[
     b(b"<!DOCTYPE a><a/>", WC_E_DTDPROHIBITED, 1, "a document type declaration"),
     b(b"<a>", MX_E_INPUTEND, 2, "the text ends inside an element"),
     b(b"<a", NC_E_QNAMECHARACTER, 1, "the text ends inside a start tag"),
+    b(b"<", MX_E_INPUTEND, 1, "the text ends after a '<'"),
+    b(b"<!", MX_E_INPUTEND, 1, "the text ends inside unnamed markup"),
     b(b"<a b='1'c='2'/>", WC_E_WHITESPACE, 1, "no white space between two attributes"),
     b(b"<a>&e;</a>", WC_E_UNDECLAREDENTITY, 2, "an entity no DTD declares"),
     b(b"<a b='<'/>", WC_E_LESSTHAN, 1, "'<' in an attribute value"),
@@ -1123,6 +1125,10 @@ fn run() -> Result<u32, u32> {
     props::check(&mut c)?;
     writer::check(&mut c)?;
 
+    // What says a document's encoding when no mark does, which is how
+    // Word's own parts arrive.
+    encodings::check(&mut c)?;
+
     // The part a Word package is opened through.
     content_types::check(&mut c)?;
     relationships::check(&mut c)?;
@@ -1256,6 +1262,114 @@ mod lifetime {
 /// checked against what Windows' own reader answers for these bytes,
 /// because a package part read differently is a template that will not
 /// open and the failure carries no other sign.
+/// What the reader takes a document's encoding to be when no byte order
+/// mark says so.
+///
+/// Word writes its own package parts in UTF-16 with ByteOrderMark
+/// turned off (`writer::output_marks`), hands each to a reader and
+/// reads it straight back, so this is the shape its own documents
+/// arrive in: UTF-16, no mark, and often no declaration either. Taken
+/// for UTF-8 such a part reads as a name no element has, every other
+/// character a NUL (ROADMAP OF).
+///
+/// Two answers here were measured and are not gala's: a UTF-8 document
+/// whose declaration says `utf-16` is 0xc00cee03 at the first Read, and
+/// a UTF-16 one whose declaration says `utf-8` is 0xc00cee40. gala's
+/// decoder reads the bytes and never the declaration's name, so it
+/// takes both documents and reads them through. The rows below are what
+/// it does answer for, each measured on Windows.
+mod encodings {
+    use super::*;
+
+    const MX_E_ENCODINGSIGNATURE: HResult = 0xc00c_ee04u32 as HResult;
+
+    /// A document, the first Read's answer and the node it hands out.
+    /// Every one of them is `<root/>`, so what the element is called
+    /// says the text was decoded and not merely taken.
+    struct Doc {
+        what: &'static str,
+        bytes: &'static [u8],
+        hr: HResult,
+        ty: u32,
+    }
+
+    const fn d(what: &'static str, bytes: &'static [u8], hr: HResult, ty: u32) -> Doc {
+        Doc { what, bytes, hr, ty }
+    }
+
+    const DOCS: &[Doc] = &[
+        d("utf-8", b"<root/>", S_OK, NODE_ELEMENT),
+        d("utf-16le, no mark", b"<\0r\0o\0o\0t\0/\0>\0", S_OK, NODE_ELEMENT),
+        d("utf-16be, no mark", b"\0<\0r\0o\0o\0t\0/\0>", S_OK, NODE_ELEMENT),
+        d("utf-16le, mark", b"\xff\xfe<\0r\0o\0o\0t\0/\0>\0", S_OK, NODE_ELEMENT),
+        d("utf-16be, mark", b"\xfe\xff\0<\0r\0o\0o\0t\0/\0>", S_OK, NODE_ELEMENT),
+        d(
+            "utf-16le declaration, no mark",
+            b"<\0?\0x\0m\0l\0 \0v\0e\0r\0s\0i\0o\0n\0=\0\"\01\0.\00\0\"\0?\0>\0\
+              <\0r\0o\0o\0t\0/\0>\0",
+            S_OK,
+            NODE_XML_DECLARATION,
+        ),
+        d(
+            "utf-16be declaration, no mark",
+            b"\0<\0?\0x\0m\0l\0 \0v\0e\0r\0s\0i\0o\0n\0=\0\"\01\0.\00\0\"\0?\0>\
+              \0<\0r\0o\0o\0t\0/\0>",
+            S_OK,
+            NODE_XML_DECLARATION,
+        ),
+        // Bytes that do not pair up, mark or no mark.
+        d("utf-16le, odd byte count", b"<\0r\0o\0o\0t\0/\0>", MX_E_ENCODINGSIGNATURE, NODE_NONE),
+        d(
+            "utf-16le, mark, odd byte count",
+            b"\xff\xfe<\0r\0o\0o\0t\0/\0>",
+            MX_E_ENCODINGSIGNATURE,
+            NODE_NONE,
+        ),
+        // Enough bytes to say UTF-16 and nothing else: the text ends
+        // inside the markup, which is where the document ends.
+        d("a lone '<' in utf-16", b"<\0", MX_E_INPUTEND, NODE_NONE),
+    ];
+
+    pub fn check(c: &mut Checks) -> Result<(), u32> {
+        for doc in DOCS {
+            let mut reader: Obj = null_mut();
+            // SAFETY: out pointers we own, and no malloc of our own.
+            c.hr(unsafe { CreateXmlReader(&IID_IXML_READER, &mut reader, null_mut()) }, S_OK)?;
+            let mut stream = Stream::new(doc.bytes);
+            c.hr(call!(reader, SET_INPUT, fn(Obj) -> HResult, stream.obj()), S_OK)?;
+            let mut ty = 0xdead_beefu32;
+            let hr = call!(reader, READ, fn(*mut u32) -> HResult, &mut ty);
+            Line::new()
+                .s(NAME.as_bytes())
+                .s(b": encoding ")
+                .s(doc.what.as_bytes())
+                .s(b" ")
+                .dec(doc.bytes.len() as u64)
+                .s(b" bytes hr=")
+                .hex(hr as u32 as u64)
+                .s(b" type=")
+                .dec(u64::from(ty))
+                .s(b"\r\n")
+                .print();
+            c.hr(hr, doc.hr)?;
+            c.eq(u64::from(ty), u64::from(doc.ty))?;
+            if doc.hr == S_OK {
+                // Past the declaration, where there is one, to the
+                // element the document is named for.
+                if ty == NODE_XML_DECLARATION {
+                    c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
+                    c.eq(u64::from(ty), u64::from(NODE_ELEMENT))?;
+                }
+                let (hr, p, len) = string(reader, GET_LOCAL_NAME);
+                c.hr(hr, S_OK)?;
+                c.text(p, len, "root")?;
+            }
+            c.eq(u64::from(call!(reader, RELEASE, fn() -> u32,)), 0)?;
+        }
+        Ok(())
+    }
+}
+
 mod relationships {
     use super::*;
 

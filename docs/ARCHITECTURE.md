@@ -8967,6 +8967,16 @@ parts a program can tell apart:
   gone out by then). A writer that read the property at SetOutput put
   two bytes in front of every part a program wrote which turned the
   mark off two calls later -- the order Word's package writer uses.
+  **Reading**, a mark says the encoding and where there is none the
+  first two bytes do: a document begins with `<`, so a NUL beside that
+  `<` is UTF-16 and the side it falls on is the order (XML's Appendix F,
+  and Windows' own answers; `encodings`). Bytes that do not pair up are
+  MX_E_ENCODINGSIGNATURE, mark or no mark. A declaration naming an
+  encoding the bytes are not in is refused by Windows and read through
+  here, which is the gap that is left. It matters because Word writes
+  its own package parts in UTF-16 with the mark turned off and reads
+  them straight back: taken for UTF-8 they read as a name no element
+  has.
 - **The properties** are six slots read back exactly as they were set
   (MultiLanguage, Indent, ByteOrderMark, OmitXmlDeclaration,
   ConformanceLevel and an undocumented fifth that reads 0); the sixth
