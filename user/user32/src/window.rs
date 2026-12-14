@@ -151,7 +151,7 @@ const HEAP_ZERO_MEMORY: u32 = 8;
 #[derive(Clone, Copy)]
 pub(crate) struct Class {
     used: bool,
-    atom: u16,
+    pub(crate) atom: u16,
     name: [u16; 64],
     /// The name as registered (GetClassName).
     pub(crate) spelled: [u16; 64],
@@ -3043,6 +3043,16 @@ pub extern "system" fn GetQueueStatus(flags: u32) -> u32 {
     have << 16 | have
 }
 
+/// GetInputState(): whether this thread's queue holds a key or a mouse
+/// button -- what GetQueueStatus answers for those two, as a flag. The
+/// mouse merely moving is not input here, which Windows' own two flags
+/// say (QS_KEY and QS_MOUSEBUTTON, not QS_MOUSEMOVE), and a posted
+/// message is not either. The last error is left alone.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetInputState() -> i32 {
+    i32::from(GetQueueStatus(QS_KEY | QS_MOUSEBUTTON) >> 16 != 0)
+}
+
 /// SendMessageW: the window procedure, called now on this thread, or on
 /// the window's thread (another one of ours or another process's) through
 /// the kernel. 0 with ERROR_INVALID_WINDOW_HANDLE for no window (a
@@ -3425,6 +3435,7 @@ const VK_CAPITAL: usize = 0x14;
 /// Moves the desktop's input for our windows into the queue (to each
 /// window's thread), keeping the key state.
 fn pump() {
+    crate::info::apply_pending(me());
     crate::foreign::take_posted();
     crate::foreign::take_sent();
     crate::foreign::take_callbacks();

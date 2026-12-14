@@ -210,6 +210,7 @@ pub(crate) fn new_ddb(w: i32, h: i32, bpp: u16) -> Handle {
         bounds: core::ptr::null(),
     };
     new_object(Object::Bitmap(Bitmap {
+        dimension: (0, 0),
         surface,
         bpp,
         dib: false,
@@ -386,6 +387,7 @@ pub extern "system" fn CreateDIBSection(
         bounds: core::ptr::null(),
     };
     let hb = new_object(Object::Bitmap(Bitmap {
+        dimension: (0, 0),
         surface,
         bpp: h.bit_count,
         dib: true,
@@ -538,9 +540,15 @@ fn draw_text(
     clip: Option<[i32; 4]>,
 ) {
     let m = font::metrics(f);
-    let advance = |n: usize, c: font::Mark| match dx {
-        Some(d) => d.get(n).copied().unwrap_or(0),
-        None => m.advance_mark(c),
+    // SetTextCharacterExtra's spacing is added to every character's
+    // advance, the last one included, which is what the text extent
+    // measured on Windows says (`gdi32_test`, the older calls section).
+    let advance = |n: usize, c: font::Mark| {
+        dc.char_extra
+            + match dx {
+                Some(d) => d.get(n).copied().unwrap_or(0),
+                None => m.advance_mark(c),
+            }
     };
     let width: i32 = text.iter().enumerate().map(|(n, &c)| advance(n, c)).sum();
     let x = match dc.align & 6 {
@@ -906,7 +914,7 @@ pub extern "system" fn GetTextExtentPoint32W(
     with_dc(hdc, |dc, slots| {
         let m = font::metrics(&font_of(dc, slots));
         // SAFETY: the caller's SIZE.
-        unsafe { *size = [m.width(&buf[..count]), m.height] };
+        unsafe { *size = [m.width(&buf[..count]) + dc.char_extra * count as i32, m.height] };
         1
     })
     .unwrap_or(0)

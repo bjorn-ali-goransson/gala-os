@@ -195,6 +195,39 @@ pub extern "system" fn PolyPolygon(
     .unwrap_or(0)
 }
 
+/// PolylineTo(hdc, points, n): a line from the current position through
+/// every point, leaving the position at the last of them. None at all is
+/// allowed, moves nothing and answers TRUE, as measured on Windows
+/// (`gdi32_test`, the older calls section).
+#[unsafe(no_mangle)]
+pub extern "system" fn PolylineTo(hdc: Handle, points: *const [i32; 2], n: i32) -> i32 {
+    if n < 0 || (n > 0 && points.is_null()) {
+        return 0;
+    }
+    with_dc(hdc, |dc, slots| {
+        if n == 0 {
+            return 1;
+        }
+        let mut buf = [(0i32, 0i32); 1024];
+        let count = (n as usize).min(buf.len() - 1);
+        // The current position is the line's first point.
+        buf[0] = dc.device_point(dc.pos.0, dc.pos.1);
+        for i in 0..count {
+            // SAFETY: the caller's array of `n` POINTs.
+            let [x, y] = unsafe { *points.add(i) };
+            buf[i + 1] = dc.device_point(x, y);
+        }
+        if let Some((c, w)) = pen(dc, slots) {
+            outline(dc, &buf[..count + 1], false, c, w);
+        }
+        // SAFETY: as above; the last point is inside the array.
+        let [x, y] = unsafe { *points.add(count - 1) };
+        dc.pos = (x, y);
+        1
+    })
+    .unwrap_or(0)
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Polyline(hdc: Handle, points: *const [i32; 2], n: i32) -> i32 {
     if points.is_null() || n < 2 {

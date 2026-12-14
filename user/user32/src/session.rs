@@ -376,6 +376,50 @@ pub extern "system" fn GetPointerDevice(_device: usize, _info: *mut u8) -> i32 {
     0
 }
 
+/// GetCurrentInputMessageSource(source): what device the message being
+/// handled came from. gala has no input device to name -- the desktop's
+/// input arrives without one (`window::pump`) -- so this is the answer
+/// Windows gives before any input has been handled: TRUE with
+/// IMDT_UNAVAILABLE and IMO_UNAVAILABLE, both 0 (measured, `user32_test`
+/// window information section). A program uses it to tell a touch from
+/// a mouse; gala's answer says neither, which is what gala has.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetCurrentInputMessageSource(source: *mut [u32; 2]) -> i32 {
+    if source.is_null() {
+        set_error(87);
+        return 0;
+    }
+    // SAFETY: the caller's INPUT_MESSAGE_SOURCE (two enums of DWORD).
+    unsafe { *source = [0, 0] };
+    1
+}
+
+/// GetPointerTouchInfo(id, info): a touch point's state. gala has no
+/// touch device at all (`GetPointerDevices` answers none), so this is the
+/// answer Windows gives for a pointer id that is no touch point:
+/// ERROR_INVALID_PARAMETER.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetPointerTouchInfo(_id: u32, _info: *mut u8) -> i32 {
+    set_error(87);
+    0
+}
+
+/// PackTouchHitTestingProximityEvaluation(input, evaluation): the reply
+/// to WM_TOUCHHITTESTING, packed into an LRESULT. gala never sends that
+/// message -- it has no touch device to send it for -- so nothing reads
+/// what this packs, and the packing itself is a gap in the ledger
+/// (`user32.dll!PackTouchHitTestingProximityEvaluation`) rather than a
+/// guess: it is not written down anywhere gala may read, and Office's
+/// DLLs import the name without ever reaching it.
+#[unsafe(no_mangle)]
+pub extern "system" fn PackTouchHitTestingProximityEvaluation(
+    _input: *const u8,
+    _evaluation: *const u8,
+) -> isize {
+    crate::window::unsupported(b"user32.dll!PackTouchHitTestingProximityEvaluation", 0);
+    0
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn GetPointerPenInfo(_id: u32, _info: *mut u8) -> i32 {
     set_error(87);

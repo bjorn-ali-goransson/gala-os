@@ -24,6 +24,7 @@ mod extra;
 mod foreign;
 mod hook;
 mod icon;
+mod info;
 mod input;
 mod keyboard;
 mod listbox;

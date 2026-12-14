@@ -13686,6 +13686,25 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
   the caller rather than refused, so a wrong answer diverts the program
   and leaves nothing behind, which is why a value gets a row ("Gaps are
   never silent"). Word asks for eight settings, all inside the last three seconds of its life: client-area animation at 36255 ms and UI effects at 36633 ms -- the question its own AnimationDisabledReason scope asks -- then high contrast and the non-client metrics beside the 34 system metrics at 36637 ms, the screen reader at 37629 ms, and font smoothing and the caret's width at 39033 ms, 150 ms before the box (ROADMAP OF).
+- **What a program asks about a window** (`info.rs`): GetWindowInfo
+  answers a window's and its client area's rectangles in screen
+  coordinates, the styles, whether its caption is the active one, the
+  thickness of its border (the caption is not part of that), its class's
+  atom and 0x0500 as the Windows version its class was made for -- which
+  is what Windows itself answers for a class registered today. A `cbSize`
+  that is not the structure's size leaves ERROR_INVALID_PARAMETER behind
+  and the call still answers TRUE, as Windows does.
+  RealGetWindowClassW is GetClassNameW's answer: the two differ only for
+  a control registered over another's class, which gala has none of.
+  OpenIcon restores an iconic window, TRUE either way, and
+  ArrangeIconicWindows answers 0 -- gala has no iconic child window to
+  arrange. ShowWindowAsync is ShowWindow left for the window's own
+  thread: the command waits in this module's own table and `window::pump`
+  applies it, which is the moment a posted message would have arrived, so
+  the call answers TRUE with the window not yet changed (measured; when
+  more than sixteen wait at once the window is shown at once instead and
+  a row says so). All of it measured in `user32_test`'s window
+  information section, which real Windows passes.
 - **The caret** (`caret.rs`): the mark a program puts where typing
   goes. A thread has one, and only its own thread asks about it, so the
   carets are a table of user32's keyed by thread -- nothing outside the
@@ -14451,13 +14470,32 @@ then riched20.dll).
   TRUE for brushes and palettes (nothing realized to reset),
   RectVisible against the clip box, LineDDA (one point per step of the
   longer axis, the other coordinate rounded half away from the start,
-  the last point not reported).
+  the last point not reported). Office's own older calls are here too,
+  all measured in `gdi32_test`'s older calls section: the spacing a
+  device context adds between characters (SetTextCharacterExtra, which
+  every text extent and every string drawn takes into account, one space
+  per character with the last one included) and the size a caller records
+  on a bitmap (SetBitmapDimensionEx, which is nothing to do with the
+  bitmap's own width and height and nothing in gala draws from); the
+  aspect-ratio filter, which nobody has set (TRUE with 0, 0); the
+  selected font's kerning pairs, of which it has none that GDI reports
+  (0, and Windows answers 0 for the same font); the points of a path,
+  which gala records none of, so GetPath gives the answer Windows gives
+  for a device context without one (-1 with ERROR_CAN_NOT_COMPLETE); and
+  PolylineTo (`shapes.rs`, where the pen is), a line from the current
+  position through every point, leaving the position at the last.
 - **Exports with no use on gala yet** (`absent.rs`): chrome.dll
   resolves all its gdi32 imports at once with GetProcAddress, which does
   not return `gala_stubs` stubs, so these are real exports that fail as
   documented, set ERROR_NOT_SUPPORTED and are recorded: paths
-  (BeginPath .. WidenPath, PolyBezierTo; drawing is direct), enhanced
-  metafiles (NULL/FALSE/0), printing (no DC is a printer DC: SP_ERROR),
+  (BeginPath .. WidenPath, PolyBezierTo; drawing is direct), metafiles
+  -- the enhanced ones and, since Office's DLLs ask for them, the 16-bit
+  ones as well (CreateMetaFileW, CloseMetaFile, CopyMetaFileW,
+  PlayMetaFile, PlayMetaFileRecord, EnumMetaFile, DeleteMetaFile and the
+  bits functions either kind is read and written through): NULL/FALSE/0,
+  so a program that checks is not misled and one that does not gets no
+  drawing. Recording a metafile is a subsystem of its own and tracked in
+  ROADMAP, not something these stand in for -- printing (no DC is a printer DC: SP_ERROR),
   OpenGL pixel formats (no ICD: 0/FALSE), GetICMProfileW,
   EnumFontFamiliesExA, ExtEscape (0, the escape
   not implemented), GdiComment, and the kernel-mode display thunks
