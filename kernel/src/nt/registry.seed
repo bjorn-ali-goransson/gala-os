@@ -136,6 +136,14 @@
 [\Registry\Machine\SOFTWARE\Classes\CLSID\{4DF0C730-DF9D-4AE3-9153-AA6B82E9795A}\InprocServer32]
 @=expand:%SystemRoot%\System32\shell32.dll
 "ThreadingModel"=sz:Both
+; WbemLocator (wbemcli.h's CLSID_WbemLocator, WMI's locator; Word's
+; shared code asks for its class object while it starts up, and MSO throws
+; the REGDB_E_CLASSNOTREG of an unregistered class without catching it).
+[\Registry\Machine\SOFTWARE\Classes\CLSID\{4590F811-1D3A-11D0-891F-00AA004B2E24}]
+@=sz:WBEM Locator
+[\Registry\Machine\SOFTWARE\Classes\CLSID\{4590F811-1D3A-11D0-891F-00AA004B2E24}\InprocServer32]
+@=expand:%SystemRoot%\System32\wbemprox.dll
+"ThreadingModel"=sz:Both
 ; NetworkListManager (netlistmgr.h's CLSID_NetworkListManager; Word's
 ; shared code asks for its class object while it starts up, and MSO throws
 ; the REGDB_E_CLASSNOTREG of an unregistered class without catching it).
@@ -298,6 +306,14 @@
 @=sz:Known Folder Manager
 [\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{4DF0C730-DF9D-4AE3-9153-AA6B82E9795A}\InprocServer32]
 @=expand:%SystemRoot%\System32\shell32.dll
+"ThreadingModel"=sz:Both
+; WbemLocator (wbemcli.h's CLSID_WbemLocator, WMI's locator; Word's
+; shared code asks for its class object while it starts up, and MSO throws
+; the REGDB_E_CLASSNOTREG of an unregistered class without catching it).
+[\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{4590F811-1D3A-11D0-891F-00AA004B2E24}]
+@=sz:WBEM Locator
+[\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{4590F811-1D3A-11D0-891F-00AA004B2E24}\InprocServer32]
+@=expand:%SystemRoot%\System32\wbemprox.dll
 "ThreadingModel"=sz:Both
 ; NetworkListManager (netlistmgr.h's CLSID_NetworkListManager; Word's
 ; shared code asks for its class object while it starts up, and MSO throws

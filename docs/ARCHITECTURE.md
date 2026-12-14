@@ -11186,6 +11186,38 @@ GetDataPlanStatus, which are E_NOTIMPL with a row. Word carries on past
 every one of those: a method that fails honestly is handled where a class
 that is not registered is not.
 
+### WMI's locator (wbemprox.dll)
+
+`user/wbemprox` is gala's wbemprox.dll: the class WbemLocator
+(wbemcli.h's CLSID_WbemLocator, {4590F811-1D3A-11D0-891F-00AA004B2E24}),
+registered in the seed as an in-process server and created through ole32.
+It is the class Word asks for after NetworkListManager, in the same MSO
+helper that throws REGDB_E_CLASSNOTREG without catching it.
+
+The locator answers IWbemLocator and IUnknown and nothing else -- no
+IDispatch, no IMarshal -- as Windows' does, and each creation is a
+locator of its own. Its one method is ConnectServer, and gala has no CIM
+repository: no classes, no instances, no providers, so there is no
+namespace to connect to. Every call is therefore the answer Windows gives
+for a namespace that is not there (WBEM_E_INVALID_NAMESPACE), with a row
+naming the namespace that was asked for; a NULL namespace or output is
+WBEM_E_INVALID_PARAMETER and leaves the caller's pointer as it was, which
+is not the same as clearing it. Those are measured, and `wbemprox_test`
+holds gala to them.
+
+The row is the point. A program that wants something out of WMI says so
+in the namespace it names, so whether a repository is worth building --
+and what would have to be in it -- is a question a log answers rather
+than a guess. What Windows answers for a namespace it *does* have (S_OK
+and an IWbemServices, for ROOT\CIMV2 in any case and with or without a
+`\\.\` prefix) is written down in the test and not checked there,
+because gala's answer cannot match it until there is a repository.
+
+Where an interface pointer is handed back, Windows does not check the
+output at all: the factory's CreateInstance and the locator's
+QueryInterface both fault on a NULL one. gala answers E_POINTER, which no
+program that works on Windows can tell apart.
+
 ### ws2_32.dll
 
 `user/ws2_32` is gala's ws2_32 (built like kernel32): the BSD-style and

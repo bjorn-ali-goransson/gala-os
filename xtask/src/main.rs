@@ -378,6 +378,10 @@ const USER_DLLS: &[Dll] = &[
     // NetworkListManager (netprofm_test; Word asks for its class object
     // while it starts up and dies of an unregistered class).
     Dll { package: "netprofm", file: "netprofm.dll", exported_as: "testnetprofm.dll" },
+    // wbemprox.dll: WMI's locator, the class WbemLocator (wbemprox_test;
+    // Word asks for its class object while it starts up and dies of an
+    // unregistered class).
+    Dll { package: "wbemprox", file: "wbemprox.dll", exported_as: "testwbemprox.dll" },
     // windows.storage.dll: the Windows Runtime class
     // ProtectionPolicyManager, which Windows registers from this DLL and
     // Word's start-up asks for (combase_test).
@@ -1936,6 +1940,17 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // imported: it is here because the registry points at it.
     ("netprofm_test", "netprofm.dll", "Windows/System32"),
     ("netprofm_test", "user/bin/netprofm_test.exe", "gala"),
+    ("wbemprox_test", "ntdll.dll", "Windows/System32"),
+    ("wbemprox_test", "kernel32.dll", "Windows/System32"),
+    ("wbemprox_test", "msvcrt.dll", "Windows/System32"),
+    ("wbemprox_test", "ole32.dll", "Windows/System32"),
+    ("wbemprox_test", "oleaut32.dll", "Windows/System32"),
+    ("wbemprox_test", "advapi32.dll", "Windows/System32"),
+    ("wbemprox_test", "bcryptprimitives.dll", "Windows/System32"),
+    // wbemprox.dll is loaded by the class CoGetClassObject asks for, not
+    // imported: it is here because the registry points at it.
+    ("wbemprox_test", "wbemprox.dll", "Windows/System32"),
+    ("wbemprox_test", "user/bin/wbemprox_test.exe", "gala"),
     ("stg_test", "ntdll.dll", "Windows/System32"),
     ("stg_test", "kernel32.dll", "Windows/System32"),
     ("stg_test", "msvcrt.dll", "Windows/System32"),
@@ -12359,6 +12374,19 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=netprofm_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["netprofm_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // OF: WMI's locator (wbemprox.dll) as Windows serves it -- the
+        // class object and factory, the interfaces the locator answers,
+        // and what ConnectServer says when it cannot connect. Word's MSO
+        // asks CoGetClassObject for the class while it starts up and
+        // throws the REGDB_E_CLASSNOTREG of an unregistered class without
+        // catching it, which ends the process
+        // (user/wbemprox_test/main.c, mingw).
+        name: "wbemprox_test",
+        cmdline: "qemu_exit run=wbemprox_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wbemprox_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // AG: ole32's compound files (MS-CFB) as Windows reads them --
