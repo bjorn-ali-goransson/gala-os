@@ -221,6 +221,18 @@ fn register_lines(prefix: &str, regs: &UserRegs, wow64: bool) {
     );
 }
 
+/// The sixteen general-purpose registers of a live trap frame, in `Gpr`
+/// order, for an instrument that reads what a function was handed
+/// (`crashreport::report_register_targets`). Zero-padded, a guest with
+/// fewer carrying them in the low ones.
+pub(in crate::nt) fn frame_gprs(frame: &TrapFrame) -> [u64; 16] {
+    let mut all = [0u64; 16];
+    for (slot, v) in all.iter_mut().zip(frame.user_regs().gprs()) {
+        *slot = *v;
+    }
+    all
+}
+
 /// The registers of a live trap frame, for an instrument that reads a
 /// thread the trap did not stop (`nt::watch`'s instruction breakpoints).
 /// A crash report's are of a kept note instead (`report_registers`), and
