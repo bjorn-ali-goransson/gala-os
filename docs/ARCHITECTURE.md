@@ -495,6 +495,75 @@ faults, its exit).
   be EL2's (PPI 28); the image is not sealed for BOOTAA64.EFI (R8's
   enrollment is BOOTX64.EFI's).
 
+## galavm: gala's own virtual machine program
+
+ROADMAP HV. `galavm/` is a host program that boots gala's kernel in a
+virtual machine of its own: on KVM on Linux today, on Windows Hypervisor
+Platform as `gala.exe` later. It is the bootloader and the machine at
+once:
+
+- **The image**: an image tree as `make_iso` stages it: a scenario's
+  (`Output::ScenarioTree`, its ISO's files, test programs included) or a
+  release's (`Output::ReleaseTree`, none).
+  `config.rs` reads the first entry of `boot/limine/limine.conf` (the
+  kernel's `path`, its `cmdline`, each `module_path` and its
+  `module_string`); with `hash_mismatch_panic: yes` every file's
+  BLAKE2B (`blake2b.rs`, RFC 7693) must match the `#<digest>` after its
+  path, or galavm refuses to boot, as Limine refuses: the chain of
+  trust (R8) starts at galavm as it does at Limine.
+- **The handoff** (`boot.rs`): the Limine protocol's x86-64 entry state
+  at base revision 6, built into guest RAM. The kernel's PT_LOAD
+  segments at their virtual addresses from a 2 MiB-aligned physical
+  base (4 KiB pages, writable and executable as the segment flags say),
+  the ELF file itself after them (the executable file feature), the
+  modules after that; the higher-half direct map at
+  0xffff_8000_0000_0000 over all physical memory to the top of RAM (at
+  least 4 GiB, so the hole's devices are in it), 2 MiB pages, not
+  executable; Limine's GDT (64-bit code 0x28, data 0x30); a 64 KiB stack
+  whose return address is 0; interrupts off. galavm finds the base
+  revision tag and each request by their magic numbers (8-byte aligned,
+  as the protocol says) and answers bootloader info, firmware type
+  (BIOS), command line, HHDM, memory map, executable address and file,
+  modules, date at boot, MP (the BSP alone) and RSDP; the framebuffer
+  and SMBIOS go unanswered (named in galavm's log). Every pointer in a
+  response is an HHDM address.
+- **The memory map**: [0x1000, 0x9f000) usable (the page the kernel
+  starts its APs from is there), the legacy area reserved, galavm's
+  pages (tables, GDT, stack, responses) bootloader-reclaimable, the ACPI
+  tables ACPI-reclaimable, the kernel and modules
+  executable-and-modules, the rest usable; RAM over 3 GiB continues at
+  4 GiB (`memory.rs`).
+- **ACPI** (`acpi.rs`): an RSDP (revision 2), an XSDT, a MADT with one
+  local APIC per processor and a FADT whose PM timer is port 0x608, 32
+  bits. No DSDT (gala interprets no AML). Host tests parse them with the
+  kernel's own `boot::acpi`.
+- **The ports** (`devices.rs`): COM1 (the kernel's log, to galavm's
+  standard output; the line status always ready), QEMU's isa-debug-exit
+  (0xf4: galavm exits with `(code << 1) | 1`, as QEMU, so a scenario is
+  judged the same way on both), the debug console (0xe9, the event
+  stream, to a file with `--events`), the boot phase port (0x403,
+  OBSERVABILITY "Early boot", to a file with `--phases`), the PM timer (the host's
+  monotonic clock at 3.579545 MHz), the CMOS clock (UTC, BCD), PCI
+  configuration (no devices). Every other port reads all ones, as an
+  empty bus does (the i8042 then reads as absent), and its first access
+  is logged (`galavm: port 0x..: a read of N byte(s) to a port galavm
+  does not model`), and so is any MMIO access outside RAM.
+- **The backends**: `kvm.rs` (rust-vmm's `kvm-ioctls`) makes the VM, its
+  in-kernel interrupt controller (each processor's local APIC: the
+  kernel's timer and IPIs; HLT stays in KVM), the RAM slots and the
+  BSP in the entry state, then runs it: port I/O to `devices`, a triple
+  fault, a failed entry or an exit it does not handle ends galavm with
+  the processor's registers on its log. gala's drivers poll, so no
+  I/O APIC or PIC is modelled. The WHP backend is ROADMAP HV step 2.
+- **Tests**: host tests (a synthetic kernel's requests answered, the
+  memory map, the page tables walked in software, gala's real kernel's
+  request block when it has been built, the ports, BLAKE2B's vectors);
+  `cargo xtask galavm-test <scenarios>` boots scenarios on KVM and
+  judges them as boot-test does (CI's Linux job).
+- **Limits**: one processor; no framebuffer, disk, network or input; a
+  scenario that boots through UEFI under QEMU boots here with
+  `noscreen`; the kernel and modules must fit below 3 GiB; KVM only.
+
 ## The web platform
 
 ROADMAP WA; docs/GALA_WEB.md has the commands, the files and the
@@ -925,7 +994,15 @@ Limits:
   as instructions), what is left SYSCALL.
 - Compiling is synchronous, in the thread's Worker: a new module pauses
   its thread for 0.2-2 ms (more on a loaded machine). Code that assumes
-  it is not paused longer than a clock tick (1 ms here) sees it.
+  it is not paused longer than a clock tick (1 ms here) sees it. V8
+  compiles a module's functions lazily, so most of that pause is at the
+  region's first call, not in `gala_jit_bind`: `new WebAssembly.Module`
+  only validates (Node 22, V8 12.4, the 1190 modules `wasm_launch`
+  translates, median 12 KiB: 0.054 ms each, against 0.229 ms with
+  `--no-wasm-lazy-compilation`), and the bind in gala's Workers (copy,
+  module, instance, table) is about 0.1 ms. The `x64wasm:` summary's
+  `compiled by a Worker in N ms` is that bind and leaves out the
+  compile at the first call.
 - An access crossing a page is always interpreted (its MEM exit fills
   nothing).
 - A thread's context block and TLB (8 KiB) live as long as its
@@ -948,10 +1025,19 @@ Open questions:
    event loop, and in a browser that is the only place a message (a
    `WebAssembly.Module` posted by a compile Worker) or a promise
    (`WebAssembly.compile`) arrives; Node's `receiveMessageOnPort` has
-   no browser counterpart. Left: one function per block (where the
-   engine compiles a function lazily, at its first call, as V8 can,
-   only blocks that run would cost; to be measured), or handing the thread to another Worker while its own
-   compiles; and sharing compiled modules between Workers.
+   no browser counterpart. Left: one function per block, or handing
+   the thread to another Worker while its own compiles; and sharing
+   compiled modules between Workers. V8 does compile at a function's
+   first call (Limits above): with a function per block, a region's
+   first call would compile its entry block alone and each other block
+   when first reached, so what a region costs would follow the blocks
+   that run rather than those translated. Against it: a block boundary
+   inside a module stops being a branch round the loop with the
+   registers in locals, and becomes a call that spills them to the
+   context block (or a tail call, `return_call`). Measured next: how
+   many of a region's blocks ever run (a bit per block in the context
+   block), and the first call's time per module, which the summary
+   lacks.
 4. Chaining between modules: today every module change goes through
    the dispatcher (a NEXT exit and a lookup); the tail-call proposal's
    `return_call_indirect` (Chrome 112, Firefox 121, Safari 18.2) and an
@@ -2922,6 +3008,22 @@ one flat structure, 120 bytes plus the extensions its flags name:
   the current directory, System32, the Windows directory, then each
   directory of the caller's PATH; `.exe` is appended to a name without an
   extension.
+- **Run level** (kernel32): the image's manifest (RT_MANIFEST 1, else
+  `<image>.manifest` beside it, read by the activation-context parser,
+  `actctx::requested_run_level`) may ask for `highestAvailable` or
+  `requireAdministrator`. CreateProcess cannot elevate, so when the
+  token the program would run with (the caller's, or CreateProcessAsUserW's)
+  is not enough - requireAdministrator and a token that is not
+  elevated, highestAvailable and an administrator's filtered token - it
+  fails with ERROR_ELEVATION_REQUIRED (740) before the kernel is asked,
+  with a ledger row `kernel32.dll!CreateProcessW: elevation required
+  (<file>)` (`other`, the level as detail). ShellExecute turns that
+  error into UAC's prompt (SECURITY.md "Elevation"). A manifest that
+  does not parse asks for nothing here (Windows refuses the start with
+  ERROR_SXS_CANT_GEN_ACTCTX; the program's own default context records
+  the refusal when it reads it). Programs the kernel starts itself (the
+  start menu's tiles, `run=`) are not checked: they run with the
+  session's token, the menu's "Install gala" asking UAC itself.
 - **Image**: the kernel opens it like NtOpenFile (a missing file is
   STATUS_OBJECT_NAME_NOT_FOUND, ERROR_FILE_NOT_FOUND to the caller) and
   builds the process with `process::spawn` from the given command line,
@@ -4919,7 +5021,16 @@ xtask types: "hi" with ReadFile, echoed, the program getting "hi\r\n";
   before N other process(es) handled it`, a warning).
 - **The host** (`user/conhost`): the kernel starts `conhost.exe` (a boot
   module) with the session's id and the program's file name before the
-  program. Its system calls: GalaConsoleHost(id, event) 0x7f3a (become
+  program. A program started from the desktop (`nt::action`'s
+  `start_in_window`: the start menu, a Linux terminal) waits until its
+  host is first input idle, its window up and painted, and starts then
+  (`desktop: <path> waits for its console window ...`, then `desktop:
+  started <path> (pid N) in its console window (... ready after M ms)`,
+  a `console` event `program start`); a host that ends first leaves it
+  unstarted, with a warning. Windows makes the console before the
+  program runs too; without the wait a slow host (interpreted on the
+  web) painted its window seconds after the program's. `console=` at
+  boot still starts both at once. Its system calls: GalaConsoleHost(id, event) 0x7f3a (become
   the host; the event is set when output arrives or the session ends),
   GalaConsoleRead(id, buffer, length, *count) 0x7f3b (take output,
   without waiting), GalaConsoleInput(id, records, count) 0x7f3c (queue
@@ -5038,14 +5149,45 @@ SECURITY.md phase S1 holds the model; the kernel side is
     BUILTIN\Administrators, an owner group, Everyone, Authenticated
     Users, the System label; the system logon session 0x3e7, session 0;
     LocalSystem's privileges, enabled as in a service.
-  - **Elevation** (SECURITY.md "Elevation"): no token is split, so
-    TokenElevationType is 1 (default) for all; TokenElevation
-    (`TokenData::elevated`) is 1 when the token holds
-    BUILTIN\Administrators enabled and not deny-only (SYSTEM's), 0
-    otherwise (the boot user's, a restricted token whose Administrators
-    group was made deny-only). The `process ... starting at` line ends
-    in `, elevated token` and the `process start` event carries
-    `"elevated"` for a process whose primary token is elevated.
+  - **Elevation** (SECURITY.md "Elevation"): the boot user is an
+    administrator with UAC on, so its token above is the filtered one of
+    a split pair: BUILTIN\Administrators deny-only (listed after
+    BUILTIN\Users), TokenElevationType 3 (limited). Its linked full
+    token (`TokenData::boot_user_full`) is in its own logon session
+    (FULL_LOGON_ID 0x2a3b5, the same logon SID): Administrators enabled
+    and the owner, the High label, an elevated administrator's 24
+    privileges (SeChangeNotify, SeImpersonate, SeCreateGlobal enabled),
+    a default DACL of GA to Administrators and SYSTEM, GR|GX to the logon
+    SID, TokenElevationType 2. Every other token is type 1 (default).
+    TokenElevation (`TokenData::elevated`) is 1 when the token holds
+    BUILTIN\Administrators enabled and not deny-only (SYSTEM's, the full
+    token), 0 otherwise. The `process ... starting at` line ends in `,
+    elevated token` and the `process start` event carries `"elevated"`
+    for a process whose primary token is elevated. Elevating is the
+    kernel's (`nt::elevate`, GalaElevate 0x7f6d, in AppInfo's role): a
+    request with the full half of the asker's split token (primary, its
+    own lineage) waits in a per-session queue for UAC's consent prompt,
+    which the desktop shell draws (`desktop::consent`: dimmed screen,
+    all input to it, injected input refused); on Yes the kernel starts
+    the program in the asker's session (`action::start_in_window_as`:
+    a console program in a console window of its own, its conhost under
+    the same token) and hands the asker the process
+    (`process::launch_process`, so a program that ends at once still
+    has a handle); on No the asker hears STATUS_CANCELLED. No prompt
+    can be shown where nothing shows the desktop, or only a test
+    presenter (bare, `noscreen`, the web build): declined at once.
+    Invariants: one prompt per session at a time; a request's asker
+    hears exactly one outcome (`Reply::finish` keeps the first); the
+    prompt's answer is handed to `nt::elevate` outside the desktop's
+    lock (`take_consent_answer`).
+  - **TokenLinkedToken** (`TokenData::linked`, `query_linked`): a handle
+    (TOKEN_ALL_ACCESS) to a new token object holding the other token of
+    the pair, in a lineage of its own; a primary token for a caller with
+    SeTcbPrivilege enabled, else an impersonation token at
+    identification level, which opens nothing and never becomes a
+    primary token (so it starts nothing). STATUS_NO_SUCH_LOGON_SESSION
+    for a token that is not split. wow64.dll narrows the handle to 4
+    bytes (`uac_test`, `uac_system`).
 - **Impersonation**: a thread may hold an impersonation token
   (`NtThread::impersonation`): NtSetInformationThread
   ThreadImpersonationToken (impersonation tokens only), and
@@ -11418,15 +11560,40 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
 - Without `--erase` nothing is written. Each step is printed (`gala
   setup: disk partitioned: ...`, `EFI system partition written: FAT32,
   N files, M of T MiB`, `done: ...`). Exit codes: 0, 1 usage, 4 failed
-  (what failed printed), 6 needs an administrator.
-- Test: `install_to_disk` (the first boot, from its own CD image as
+  (what failed printed), 6 needs an administrator, 7 cancelled.
+- **Its questions**: with no disk and a console on standard input,
+  `gala setup` asks instead of failing with its usage. It reads the
+  release first (so a missing one is said before anything is chosen),
+  lists `\\.\PhysicalDrive0` to 15 (size, `empty` or how many
+  partitions, from IOCTL_DISK_GET_LENGTH_INFO and
+  IOCTL_DISK_GET_DRIVE_LAYOUT_EX), asks for a disk's number, says what
+  will be erased and asks for ERASE typed out (any case); Enter alone
+  cancels either (exit 7, nothing written). A disk holding a partition of
+  gala's C: type is listed and refused: the machine may run from it (the
+  command with a disk number still takes it). It ends with `press Enter
+  to close.` and waits: it runs in a console window of its own, which
+  goes with it.
+- **From the desktop** (ROADMAP IN step 4b): the start menu's "Install
+  gala" tile (`desktop::INSTALL_GALA`), whose path is
+  `C:\gala\release.tar`, so it is listed only on an image that carries
+  a release (`installer_modules`: every downloadable x86_64 image).
+  `action::install_gala` asks UAC for `gala.exe setup` with the boot
+  user's full token (`nt::elevate`; SECURITY "Elevation"); on Yes it
+  runs elevated in a console window, as an administrator may open the
+  raw disks. A boot user who is elevated already (`as=system`) gets it
+  without a prompt.
+- Tests: `install_from_menu` (the boot user, from the keyboard alone:
+  Win, "install gala", Enter, Y at UAC's prompt, disk 0, ERASE; the
+  disk then holds a GPT whose first partition is the EFI system
+  partition); `install_to_disk` (the first boot, from its own CD image as
   SYSTEM, runs it on an empty 512 MiB disk with xtask's release tar,
   `INSTALL_RELEASE_TAR`; the last boot is from the disk alone, ends on
   the desktop with C: in partition 2, and the start menu answers).
   `cargo test -p setup` reads the FAT32 back with its own reader and with
   mtools' `mtype` where the host has it.
-- Limits: the whole disk only (no free-space install), no graphical
-  installer yet, only `install_to_disk`'s image carries the release tar.
+- Limits: the whole disk only (no free-space install), questions in a
+  console window rather than a graphical installer, aarch64's images
+  carry no release tar (so no "Install gala" tile there).
 
 ### C: kept on the disk
 
@@ -14312,10 +14479,17 @@ windows can use them too.
   elevation as SECURITY.md "Elevation" designs it: a caller whose token
   is elevated (TokenElevation, read through advapi32 loaded on first
   use) gets the program started with that token, no prompt; any other
-  caller gets ERROR_CANCELLED with hInstApp (ShellExecuteW's result)
-  SE_ERR_ACCESSDENIED, as a cancelled UAC prompt answers, recorded as
-  `shell32.dll!ShellExecute(runas: elevation prompt)` (`runas_test`,
-  `wow64_runas_test`, `runas_declined`). Documents run their
+  caller asks the kernel (GalaElevate), which shows UAC's consent
+  prompt and waits: Yes starts the program elevated (hProcess its
+  handle), No is ERROR_CANCELLED with hInstApp (ShellExecuteW's result)
+  SE_ERR_ACCESSDENIED, as Windows answers a cancelled prompt; a
+  standard user's (credentials) and a prompt that cannot be shown are
+  declined the same way, recorded (`runas_test`, `wow64_runas_test`,
+  `runas_declined`, `uac_consent_yes`, `uac_consent_no`). A program
+  CreateProcessW refuses with ERROR_ELEVATION_REQUIRED (its manifest
+  asks for more than the caller's token: "Processes started by
+  programs") goes the same way as "runas" (`uac_manifest_test`,
+  `uac_manifest_user`, `uac_manifest_yes`). Documents run their
   association's command ("The file explorer", Opening a file); other
   verbs and URLs are SE_ERR_NOASSOC, recorded. DragQueryFileW/
   DragQueryPoint/DragFinish read a DROPFILES block (wide or ANSI names);

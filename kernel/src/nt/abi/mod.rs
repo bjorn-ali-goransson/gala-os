@@ -300,6 +300,9 @@ pub(in crate::nt) trait UserTrap {
     /// dump has). Nothing where the registers are not an x86-64 thread's,
     /// which is where no debug register is armed either (`nt::watch`).
     fn report_registers(&self, prefix: &str);
+    /// Its sixteen general-purpose registers, in `Gpr` order and
+    /// zero-padded.
+    fn gprs(&self) -> [u64; 16];
     /// Resumes past the instruction the trap interrupted rather than on
     /// it, which an instruction breakpoint needs of whoever answers it:
     /// the fault is taken before the instruction runs, so returning to
@@ -348,6 +351,15 @@ impl UserTrap for crate::nt::platform::TrapFrame {
     #[cfg(guest_x64)]
     fn report_registers(&self, prefix: &str) {
         x64::frame_registers(prefix, self);
+    }
+    #[cfg(guest_x64)]
+    fn gprs(&self) -> [u64; 16] {
+        x64::frame_gprs(self)
+    }
+    /// As `report_registers`: nothing arms a breakpoint on this frame.
+    #[cfg(not(guest_x64))]
+    fn gprs(&self) -> [u64; 16] {
+        [0; 16]
     }
     /// ARM64's own debug registers are not armed (ARCHITECTURE
     /// "Watchpoints"), so no trap of one reaches here to be dumped.
@@ -417,6 +429,9 @@ impl UserTrap for crate::nt::platform::x64_guest::TrapFrame {
     }
     fn report_registers(&self, prefix: &str) {
         x64::frame_registers(prefix, self);
+    }
+    fn gprs(&self) -> [u64; 16] {
+        x64::frame_gprs(self)
     }
     fn resume_past_breakpoint(&mut self) {
         crate::nt::platform::x64_guest::TrapFrame::resume_past_breakpoint(self);

@@ -89,6 +89,50 @@ fn click(d: &mut Desktop, x: i64, y: i64) {
 }
 
 #[test]
+fn the_consent_prompt_takes_every_key_and_click_and_dims_the_screen() {
+    let (mut d, a) = desktop_with_window();
+    d.set_programs(&[Entry { program: 0, installed: true }]);
+    let inside_window = (500, 300);
+    let before = d.pixel(inside_window.0, inside_window.1);
+    d.open_consent(9, "C:\\gala\\gala.exe");
+    assert_eq!(d.consent_shown(), Some(9));
+    // The screen behind it is dimmed; the dialog is in the middle.
+    let dimmed = d.pixel(inside_window.0, inside_window.1);
+    assert_ne!(dimmed, before);
+    let r = d.consent_rect();
+    assert_eq!((r.x, r.y), ((1024 - consent::W) / 2, (768 - consent::H) / 2));
+    // The Windows key opens no menu, Ctrl+Shift+Esc starts nothing, and
+    // no key reaches the window.
+    d.key(0x5b, 0x5b, true, true);
+    d.key(0x5b, 0x5b, true, false);
+    assert!(!d.menu_open());
+    d.key(0x11, 0x1d, false, true);
+    d.key(0x10, 0x2a, false, true);
+    d.key(0x1b, 1, false, true);
+    d.key(0x11, 0x1d, false, false);
+    d.key(0x10, 0x2a, false, false);
+    assert!(d.take_launch().is_none());
+    // That Esc was the answer: no.
+    assert_eq!(d.take_consent_answer(), Some((9, false)));
+    assert_eq!(d.consent_shown(), None);
+    assert_eq!(d.pixel(inside_window.0, inside_window.1), before);
+    assert!(d.s.window(a).is_some());
+    // A click on the window behind the prompt goes nowhere; one on Yes
+    // answers yes.
+    d.open_consent(10, "C:\\gala\\gala.exe");
+    click(&mut d, inside_window.0, inside_window.1);
+    assert_eq!(d.take_consent_answer(), None);
+    let r = d.consent_rect();
+    click(&mut d, r.x + consent::YES.x + 10, r.y + consent::YES.y + 10);
+    assert_eq!(d.take_consent_answer(), Some((10, true)));
+    // Taken away unanswered.
+    d.open_consent(11, "C:\\x.exe");
+    assert!(!d.close_consent(12));
+    assert!(d.close_consent(11));
+    assert_eq!(d.take_consent_answer(), None);
+}
+
+#[test]
 fn the_start_button_opens_and_closes_the_start_menu() {
     let (mut d, _) = desktop_with_window();
     let tile = Entry { program: 0, installed: true };

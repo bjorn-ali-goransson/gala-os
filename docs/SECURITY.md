@@ -22,7 +22,7 @@ are unrelated.)
 
 | Phase | Tests | State | Left |
 |---|---|---|---|
-| **S1** Tokens in the kernel, elevation | `token_test`, `runas_test`, `runas_declined` | done | NtAccessCheck, NtImpersonateThread, NtAdjustGroupsToken; split administrator tokens and UAC's prompt ("Elevation") |
+| **S1** Tokens in the kernel, elevation | `token_test`, `runas_test`, `runas_declined`, `uac_test`, `uac_consent_yes`, `uac_consent_no`, `uac_manifest_test`, `uac_manifest_user`, `uac_manifest_yes` | done | NtAccessCheck, NtImpersonateThread, NtAdjustGroupsToken; the credentials prompt, COM elevation ("Elevation") |
 | **S2** Descriptors kept on objects | `security_test` | done | SetSecurityInfo of an unprotected DACL does not re-apply inheritance; SACLs kept, no auditing |
 | **S3** Access checks at open, a second account | `access_test` | done for files, keys, named objects | processes and threads (NtOpenProcess/NtOpenThread grant what is asked), pipes and other devices, traversal |
 | **S4** Logons and per-user processes | `logon_test`, `system_test`, `lsa_test`, `profile_test`; `sshd_login`, `sshd_password` | sshd's key and password logins work | logon rights enforced for ordinary accounts; NetUserAdd; KERB_S4U_LOGON; untrusted callers' S4U tokens should be identification-level; the account key is readable by programs |
@@ -94,13 +94,20 @@ User Account Control as Microsoft documents it ("How User Account
 Control works", TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, ShellExecuteEx),
 for the accounts gala has:
 
-- **No split tokens.** Windows gives an administrator who logs on with
-  UAC on two linked tokens, a filtered one (TokenElevationTypeLimited)
-  and the full one (TokenElevationTypeFull, TokenLinkedToken). gala's
-  accounts are standard users (the boot user `gala`, scenario accounts)
-  and SYSTEM (`as=system`), so every token is TokenElevationTypeDefault
-  (1) and there is no linked token. UAC counts as on (EnableLUA's
-  default; gala seeds no policy).
+- **The boot user's split token.** Windows gives an administrator who
+  logs on with UAC on two linked tokens in two logon sessions, a
+  filtered one (TokenElevationTypeLimited, 3: Administrators deny-only,
+  Medium) and the full one (TokenElevationTypeFull, 2: Administrators
+  enabled, High, an administrator's privileges), each reaching the other
+  through TokenLinkedToken. The boot user `gala` is such an
+  administrator: its programs run with the filtered token. Without
+  SeTcbPrivilege, TokenLinkedToken gives an identification-level token,
+  which cannot open anything nor start a program, so the only way to
+  the full token is an elevation. Scenario accounts (LogonUserW's) are
+  standard users and SYSTEM (`as=system`) is not split: their tokens are
+  TokenElevationTypeDefault (1), with no linked token. UAC counts as on
+  (EnableLUA's default; gala seeds no policy). Tests: `uac_test` (the
+  boot user), `uac_system`.
 - **TokenElevation** is 1 for a token holding BUILTIN\Administrators
   enabled (not deny-only): SYSTEM's, a copy or duplicate of it; 0 for a
   standard user's and for a restricted token whose Administrators group
@@ -109,11 +116,19 @@ for the accounts gala has:
   - an elevated caller starts the program with its own token, with no
     prompt, as Windows does for an elevated administrator (or with UAC
     off): the child is elevated with the caller's elevation type;
-  - any other caller would get UAC's prompt (credentials, for a standard
-    user); gala has no prompt and no AppInfo service, so the request is
-    declined as a cancelled prompt answers: ERROR_CANCELLED, hInstApp
-    SE_ERR_ACCESSDENIED, recorded in the ledger
-    (`shell32.dll!ShellExecute(runas: elevation prompt)`).
+  - a caller with the boot user's filtered token gets UAC's consent
+    prompt ("The consent prompt" below): on Yes the program starts with
+    the full token (TokenElevation 1, TokenElevationType 2, High) and
+    the caller gets its process handle (SEE_MASK_NOCLOSEPROCESS); on No,
+    ERROR_CANCELLED with hInstApp SE_ERR_ACCESSDENIED, as Windows
+    answers a cancelled prompt. The call waits for the answer, as
+    ShellExecuteEx does. shell32 asks through GalaElevate (0x7f6d), in
+    the role of AppInfo's RAiLaunchAdminProcess;
+  - a standard user (no linked token) would get the credentials prompt,
+    which gala does not have: declined the same way, recorded
+    (`shell32.dll!ShellExecute(runas: credentials prompt)`), and so is
+    a request no prompt can be shown for (`... (runas: no screen for the
+    prompt)`) and a document's program (`... (runas: a document)`).
   - An installer that needs an administrator therefore runs as SYSTEM
     (`as=system`), as Configuration Manager and Intune run them. As
     SYSTEM it is in session 0, whose desktop nothing shows; to be seen
@@ -123,17 +138,72 @@ for the accounts gala has:
     SeTcbPrivilege) and given to CreateProcessAsUserW with
     `winsta0\default` (`office_install_gui`). It is still SYSTEM, an
     administrator, elevated; no UAC prompt is stood in for.
+- **Run levels in manifests** (requestedExecutionLevel): CreateProcess
+  cannot elevate, so a program whose manifest asks for
+  `requireAdministrator` is refused with ERROR_ELEVATION_REQUIRED (740)
+  unless the token it would run with is elevated, and one asking for
+  `highestAvailable` unless that token is not an administrator's
+  filtered one (a standard user's highest is what it has). ShellExecute
+  ("open" or no verb) answers that error as "runas": UAC's prompt for
+  the boot user, the program started elevated on Yes. kernel32 reads the
+  manifest (ARCHITECTURE "Processes started by programs"), records the
+  refusal with the program's file name, and the kernel checks the token
+  of every start as before: the check is a program's convenience, not a
+  boundary (a program that skips it gets the caller's token, no more).
+- **The consent prompt** is drawn by the desktop shell
+  (`kernel/src/nt/desktop/consent.rs`) where Windows runs consent.exe on
+  the secure desktop, with what that buys: the screen dims behind it,
+  and while it is up every key and click goes to it alone (no shortcut,
+  no window, no start menu), and input a program injects (GalaSession's
+  SESSION_INPUT) is refused with STATUS_ACCESS_DENIED, so no program can
+  answer it for the user. The focus starts on No; Left/Right/Tab move
+  it, Enter or Space answer with it, Y is yes, N and Esc are no, and a
+  click answers with the button it was pressed and released on. The
+  requests (`kernel/src/nt/elevate.rs`) are shown one at a time per
+  session, in order. A request is declined at once where no prompt can
+  be shown: a machine with no screen (`noscreen`, the server profile),
+  a desktop the console does not show, a test presenter's (its input is
+  all injected), the web build's (the page's input reaches the desktop
+  the way a program's does). The elevated program is a new process
+  started by the kernel (as AppInfo starts it, not by its asker), in
+  the asker's session, with a token of its own lineage (the full half,
+  primary); a console program gets a console window of its own whose
+  conhost runs with the same token, as on Windows. The asker's handle
+  has SYNCHRONIZE and PROCESS_QUERY_LIMITED_INFORMATION. A thread that
+  ends while it waits withdraws its request (the prompt goes). The
+  start menu asks too, for its "Install gala" (`gala setup` elevated;
+  nobody waits on the outcome, which the log and events say;
+  `install_from_menu`).
 - **Observability**: the `process ... starting at` line names an
   elevated primary token (`, elevated token`), the `process start` event
-  carries `"elevated"`.
-- Not modelled: an administrator account with a filtered token and its
-  linked full token, the consent prompt (consent.exe) and AppInfo's
-  creation of the elevated process, the `requireAdministrator` manifest
-  level (CreateProcess's ERROR_ELEVATION_REQUIRED), UAC virtualization:
-  ROADMAP "UAC" plans them.
+  carries `"elevated"`. Each request logs `elevate: request <n>: <path>
+  for pid <pid> on session <s>: asking the user`, `... the consent
+  prompt is up`, then `allowed by the user (a key, after <ms> ms)` (or
+  `a click`), `declined ...`, `withdrawn`, or `no prompt can be shown
+  ... (<why>)`, with a `logon` event `elevation` (`op` asked, allowed,
+  declined, withdrawn, no prompt; the target, the asker's pid, the
+  milliseconds and the status). Injected input refused while it is up
+  logs `injected input refused: the elevation prompt (request <n>) is
+  up`.
+  A start CreateProcess refused for its manifest's run level leaves the
+  ledger row `kernel32.dll!CreateProcessW: elevation required (<file>)`.
+- Not modelled: the credentials prompt (a standard user's elevation),
+  the prompt's "Show more details" and verified publishers (gala checks
+  no signatures: every program is "Publisher: Unknown"), a logon
+  of an administrator other than the boot user (LogonUserW's tokens are
+  not split), the boot user's membership of Administrators in the
+  account database (its tokens carry it; NetUserGetLocalGroups does
+  not), "Local account and member of Administrators group" (S-1-5-114), COM's
+  elevation moniker, UAC virtualization: ROADMAP "UAC" plans them.
 
-Tests: `runas_test` (x64) and `wow64_runas_test` (x86) as SYSTEM,
-`runas_declined` as the boot user.
+Tests: `runas_test` (x64) and `wow64_runas_test` (x86) as SYSTEM;
+`runas_declined` as the boot user with no screen; `uac_consent_yes`
+and `uac_consent_no` as the boot user with the prompt answered from
+the keyboard and the mouse (screen checks: the dimmed taskbar, the
+band, the focus); `uac_manifest_test` (SYSTEM), `uac_manifest_user`
+(the boot user, no screen) and `uac_manifest_yes` (the prompt answered
+Yes) for manifests' run levels; host tests for the dialog and the desktop's routing
+(`desktop::consent`, `the_consent_prompt_takes_every_key_and_click`).
 
 ## Accounts and logon
 

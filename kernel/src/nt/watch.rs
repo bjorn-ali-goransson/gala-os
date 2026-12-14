@@ -425,6 +425,14 @@ pub(in crate::nt) fn took<T: super::abi::UserTrap>(process: &Process, frame: &mu
             // whole reason to break on one: what a function was handed,
             // before it has done anything with it.
             frame.report_registers("watch:   ");
+            // And what they point at: the stop is for the arguments, and
+            // an argument is as often a pointer to a string as a number.
+            super::crashreport::report_register_targets(
+                process,
+                &frame.gprs(),
+                frame.compat(),
+                "watch:   ",
+            );
         } else {
             // The trap is a trap and not a fault: the write has happened
             // and the address reported is the instruction after it, which

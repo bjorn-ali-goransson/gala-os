@@ -1,0 +1,50 @@
+//! galavm: gala's own virtual machine program (ROADMAP HV,
+//! ARCHITECTURE "galavm"). It boots the kernel of an image tree (what
+//! xtask's `make_iso` stages, or a release's) without firmware or a
+//! bootloader: galavm reads `limine.conf`, checks the files' BLAKE2B as
+//! Limine does, loads the kernel and its modules and enters it in the
+//! state the Limine protocol describes (`boot`), on a machine of RAM, local
+//! APICs and the few I/O ports the kernel touches (`devices`, `acpi`).
+//! KVM runs it on Linux (`kvm`); Windows Hypervisor Platform is step 2.
+
+pub mod acpi;
+pub mod blake2b;
+pub mod boot;
+pub mod config;
+pub mod devices;
+pub mod elf;
+#[cfg(target_os = "linux")]
+pub mod kvm;
+pub mod memory;
+
+use std::path::Path;
+
+/// The image tree at `root` as a bootable image (kernel, command line,
+/// modules), its files checked against limine.conf's digests.
+pub fn read_tree(root: &Path) -> Result<boot::Image, String> {
+    let conf = root.join("boot/limine/limine.conf");
+    let text = std::fs::read_to_string(&conf).map_err(|e| format!("{}: {e}", conf.display()))?;
+    let entry = config::parse(&text)?;
+    let check = entry.hash_mismatch_panic;
+    let kernel_ref = entry.kernel.as_ref().ok_or("no kernel")?;
+    let kernel = config::read(root, kernel_ref, check)?;
+    let mut modules = Vec::new();
+    for (file, string) in &entry.modules {
+        modules.push(boot::Module {
+            path: file.path.clone(),
+            string: string.clone(),
+            data: config::read(root, file, check)?,
+        });
+    }
+    let unix_time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    Ok(boot::Image {
+        kernel,
+        kernel_path: kernel_ref.path.clone(),
+        cmdline: entry.cmdline,
+        modules,
+        unix_time,
+        cpus: 1,
+    })
+}

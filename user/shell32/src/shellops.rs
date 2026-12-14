@@ -13,8 +13,9 @@
 //! does it; docs/SECURITY.md "Elevation") starts the program with the
 //! caller's own token when that token is already elevated, which is what
 //! Windows does for an elevated administrator; a caller that is not
-//! elevated would get UAC's prompt, which gala does not have: the request
-//! is declined (recorded), as when the user cancels the prompt. user32
+//! elevated gets UAC's consent prompt (GalaElevate, `elevate`). So does a
+//! program whose manifest asks for more than the caller's token, which
+//! CreateProcess refuses with ERROR_ELEVATION_REQUIRED. user32
 //! and advapi32 are reached at run time (DragAcceptFiles, the token
 //! query), so loading shell32 loads neither.
 
@@ -166,6 +167,7 @@ struct ProcessInformation {
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_NO_ASSOCIATION: u32 = 1155;
 const ERROR_CANCELLED: u32 = 1223;
+const ERROR_ELEVATION_REQUIRED: u32 = 740;
 const SE_ERR_FNF: usize = 2;
 const SE_ERR_ACCESSDENIED: usize = 5;
 const SE_ERR_NOASSOC: usize = 31;
@@ -189,15 +191,12 @@ fn execute(
         return Err((SE_ERR_FNF, ERROR_FILE_NOT_FOUND));
     }
     let verb = chars(verb);
+    // Elevation: an elevated caller's token is already the full one, so
+    // the program starts with it (CreateProcess below, no prompt); else
+    // UAC asks (`elevate`).
+    let mut elevating = false;
     if ascii_eq(verb, b"runas") {
-        // Elevation: an elevated caller's token is already the full one,
-        // so the program starts with it (CreateProcess below, no prompt);
-        // else UAC would ask (consent or credentials), and gala has no
-        // prompt: declined, as a cancelled prompt answers.
-        if !caller_elevated() {
-            record(b"shell32.dll!ShellExecute(runas: elevation prompt)", 0);
-            return Err((SE_ERR_ACCESSDENIED, ERROR_CANCELLED));
-        }
+        elevating = !caller_elevated();
     } else if !verb.is_empty() && !ascii_eq(verb, b"open") {
         record(b"shell32.dll!ShellExecute(verb)", verb.len() as u64);
         return Err((SE_ERR_NOASSOC, ERROR_NO_ASSOCIATION));
@@ -227,6 +226,12 @@ fn execute(
     };
     let extension = path.rsplit(|&c| c == u16::from(b'.')).next().unwrap_or(&[]);
     if !(ascii_eq(extension, b"exe") || ascii_eq(extension, b"com")) {
+        if elevating {
+            // A document's program elevated: not done yet (the prompt
+            // would name the program, the line its document).
+            record(b"shell32.dll!ShellExecute(runas: a document)", 0);
+            return Err((SE_ERR_ACCESSDENIED, ERROR_CANCELLED));
+        }
         // A document: its association's command.
         let mut line = [0u16; 2048];
         let mut program = [0u16; 520];
@@ -246,6 +251,9 @@ fn execute(
     };
     let quote = [u16::from(b'"')];
     let params = chars(params);
+    if elevating {
+        return elevate(path, params);
+    }
     let fits = put(&quote)
         && put(path)
         && put(&quote)
@@ -255,7 +263,72 @@ fn execute(
     }
     let mut program = [0u16; 520];
     program[..path.len()].copy_from_slice(path);
-    start(&program, &mut line, dir, show)
+    match start(&program, &mut line, dir, show) {
+        // Its manifest asks for more than the caller's token
+        // (requireAdministrator, or highestAvailable for a filtered
+        // administrator): UAC asks, as for "runas".
+        Err((_, ERROR_ELEVATION_REQUIRED)) => elevate(path, params),
+        started => started,
+    }
+}
+
+/// "runas" for a caller that is not elevated: UAC's consent prompt asks
+/// the user whether the program at `path` may start elevated, with
+/// `params` (GalaElevate, kernel/src/nt/elevate.rs, which waits for the
+/// answer): the new process's handle on yes. No is ERROR_CANCELLED with
+/// SE_ERR_ACCESSDENIED, as Windows answers a cancelled prompt; so is a
+/// prompt that cannot be asked, recorded with why: a caller that is no
+/// administrator (Windows would ask for an administrator's credentials)
+/// or a desktop nothing shows (no screen).
+fn elevate(path: &[u16], params: &[u16]) -> Result<usize, (usize, u32)> {
+    const STATUS_CANCELLED: u32 = 0xc000_0120;
+    const STATUS_NO_SUCH_LOGON_SESSION: u32 = 0xc000_005f;
+    const STATUS_NOT_SUPPORTED: u32 = 0xc000_00bb;
+    const STATUS_INVALID_DEVICE_STATE: u32 = 0xc000_0184;
+    const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xc000_0034;
+    let mut process = 0usize;
+    // SAFETY: the strings' units and lengths; our handle slot.
+    let status = unsafe {
+        GalaElevate(
+            path.as_ptr(),
+            path.len() as u32,
+            params.as_ptr(),
+            params.len() as u32,
+            &mut process,
+        )
+    };
+    match status {
+        0 => Ok(process),
+        STATUS_CANCELLED => Err((SE_ERR_ACCESSDENIED, ERROR_CANCELLED)),
+        STATUS_NO_SUCH_LOGON_SESSION => {
+            record(b"shell32.dll!ShellExecute(runas: credentials prompt)", 0);
+            Err((SE_ERR_ACCESSDENIED, ERROR_CANCELLED))
+        }
+        STATUS_NOT_SUPPORTED | STATUS_INVALID_DEVICE_STATE => {
+            record(b"shell32.dll!ShellExecute(runas: no screen for the prompt)", status.into());
+            Err((SE_ERR_ACCESSDENIED, ERROR_CANCELLED))
+        }
+        STATUS_OBJECT_NAME_NOT_FOUND => Err((SE_ERR_FNF, ERROR_FILE_NOT_FOUND)),
+        _ => {
+            record(b"shell32.dll!ShellExecute(runas: elevation failed)", status.into());
+            Err((SE_ERR_ACCESSDENIED, 5)) // ERROR_ACCESS_DENIED
+        }
+    }
+}
+
+#[cfg_attr(
+    target_arch = "x86",
+    link(name = "ntdll", kind = "raw-dylib", import_name_type = "undecorated")
+)]
+#[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
+unsafe extern "system" {
+    fn GalaElevate(
+        program: *const u16,
+        program_len: u32,
+        params: *const u16,
+        params_len: u32,
+        process: *mut usize,
+    ) -> u32;
 }
 
 /// Starts `program` (NUL-terminated) with command line `line` (NUL-

@@ -146,6 +146,9 @@ pub(super) fn nt_query_information_token(call: &mut Call<'_>) -> NtStatus {
         (arg!(call, 0), arg!(call, 1) as u32, arg!(call, 2), arg!(call, 3) as u32, arg!(call, 4));
     let object = tri!(call.token(h, token::query_access(class)));
     let Some(t) = token_of(&object) else { return NtStatus::OBJECT_TYPE_MISMATCH };
+    if class == token::TOKEN_LINKED_TOKEN {
+        return query_linked(call, t, buffer, length, ret);
+    }
     let data = {
         let d = t.data.lock();
         token::query(t.id, &d, class, buffer)
@@ -170,6 +173,33 @@ pub(super) fn nt_query_information_token(call: &mut Call<'_>) -> NtStatus {
         Ok(()) => NtStatus::SUCCESS,
         Err(_) => NtStatus::ACCESS_VIOLATION,
     }
+}
+
+/// TokenLinkedToken: a handle (TOKEN_ALL_ACCESS) to a new token object
+/// holding the other token of `t`'s split pair (`TokenData::linked`), in
+/// a lineage of its own: a primary token for a caller with
+/// SeTcbPrivilege enabled, else an impersonation token at identification
+/// level, which opens nothing and never becomes a primary token, so a
+/// filtered program cannot run anything with the full token through it.
+/// STATUS_NO_SUCH_LOGON_SESSION for a token that is not split.
+fn query_linked(call: &mut Call<'_>, t: &Token, buffer: u64, length: u32, ret: u64) -> NtStatus {
+    const SE_TCB: u64 = 7;
+    let linked = t.data.lock().linked();
+    let Some(data) = linked else { return NtStatus::NO_SUCH_LOGON_SESSION };
+    let mut data = tri!(data);
+    if ret != 0 {
+        tri!(call.write_u32(ret, 8));
+    }
+    if length < 8 {
+        return NtStatus::BUFFER_TOO_SMALL;
+    }
+    data.kind = if super::security_calls::effective_privilege(call, SE_TCB) {
+        TokenType::Primary
+    } else {
+        TokenType::Impersonation(SECURITY_IDENTIFICATION)
+    };
+    let object = tri!(token::object(data));
+    call.return_handle(buffer, object, token::TOKEN_ALL_ACCESS, 0)
 }
 
 /// NtAdjustPrivilegesToken(TokenHandle, DisableAllPrivileges, NewState,

@@ -52,6 +52,7 @@ mod alloc_audit;
 mod clockcheck;
 mod diskimage;
 mod feed;
+mod galavm;
 mod gentrace;
 mod lint;
 mod lx_expect;
@@ -807,6 +808,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("usb_input", "user32.dll", "Windows/System32"),
     ("usb_input", "gdi32.dll", "Windows/System32"),
     ("console_window", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    // UAC's consent prompt (uac_consent_yes, uac_consent_no): runas_test's
+    // child is a console program, started elevated in a console window.
+    ("uac_consent", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("uac_consent", "user/bin/conhost.exe", "Windows/System32"),
+    ("uac_consent", "user32.dll", "Windows/System32"),
+    ("uac_consent", "gdi32.dll", "Windows/System32"),
     ("sshd_server", "user/sshd/logs-placeholder.txt", "ProgramData/ssh/logs"),
     ("sshd_sftp", "target/prebuilt/openssh/OpenSSH-Win64/sftp-server.exe", "Windows/System32"),
     // Legacy scp (`scp -O`) runs `scp -t`/`scp -f` through the users'
@@ -844,6 +851,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("rtl_test", "kernel32.dll", "Windows/System32"),
     // IN step 4: the release gala setup installs (INSTALL_RELEASE_TAR).
     ("install_to_disk", "target/install/release.tar", "gala"),
+    // IN step 4b: the start menu's "Install gala" (its tile is there when
+    // the release is), gala setup's questions in a console window.
+    ("install_from_menu", "target/install/release.tar", "gala"),
+    ("install_from_menu", "user/bin/conhost.exe", "Windows/System32"),
     ("disk_test", "ntdll.dll", "Windows/System32"),
     ("disk_test", "kernel32.dll", "Windows/System32"),
     ("disk_test", "advapi32.dll", "Windows/System32"),
@@ -1012,6 +1023,13 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("profile_test", "userenv.dll", "Windows/System32"),
     ("profile_test", "user/access_test/access_test.regseed", "registry"),
     ("profile_test", "user/profile_test/note.txt", "Users/gala/Documents"),
+    // UAC's split token (user/uac_test).
+    ("uac_test", "ntdll.dll", "Windows/System32"),
+    ("uac_test", "kernel32.dll", "Windows/System32"),
+    ("uac_test", "advapi32.dll", "Windows/System32"),
+    ("uac_test", "secur32.dll", "Windows/System32"),
+    ("uac_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("uac_test", "bcrypt.dll", "Windows/System32"),
     ("token_test", "ntdll.dll", "Windows/System32"),
     ("token_test", "kernel32.dll", "Windows/System32"),
     ("token_test", "advapi32.dll", "Windows/System32"),
@@ -4054,6 +4072,8 @@ const USER_PROGRAMS: &[&str] = &[
     "hosthttp_test",
     "winhttp_cb_test",
     "runas_test",
+    "uac_test",
+    "uac_manifest_test",
     "combase_test",
     "consolerun",
     "reparse_test",
@@ -4438,6 +4458,12 @@ fn main() -> ExitCode {
             .and_then(|()| unit_tests())
             .and_then(|()| alloc_audit(release, None, false))
             .and_then(|()| um_test(release))
+            // Races once lost, explored in the deterministic simulation.
+            .and_then(|()| {
+                SIM_RACE_PROGRAMS.iter().try_for_each(|&(program, seeds)| {
+                    sim_test(release, Some(&program.to_string()), seeds, None, false)
+                })
+            })
             // The programs the x86-64 interpreter runs (ROADMAP WA).
             .and_then(|()| um_interp_test(release, None))
             .and_then(|()| replay_test(release))
@@ -4474,6 +4500,7 @@ fn main() -> ExitCode {
             args[1..].iter().find(|a| !a.starts_with("--")).map(String::as_str),
         ),
         Some("um-test") => um_test(release),
+        Some("galavm-test") => galavm::galavm_test(args.get(1)),
         Some("x64emu-decode-check") => x64emu_check::decode_check(
             &root(),
             &args[1..].iter().filter(|a| !a.starts_with("--")).cloned().collect::<Vec<_>>(),
@@ -4853,6 +4880,9 @@ fn unit_tests() -> Result {
     run_cmd(cargo().args(["test", "--package", "schannel_tls"]))?;
     // The update feed's TUF metadata and the client's refusals (R8).
     run_cmd(cargo().args(["test", "--package", "tuf"]))?;
+    // galavm, gala's own virtual machine program (ROADMAP HV): its
+    // loader against the kernel's own parsers, its devices.
+    run_cmd(cargo().args(["test", "--package", "galavm"]))?;
     // The x86-64 interpreter: its unit tests and the native oracle
     // (ROADMAP WA milestone 2), then its decoder against objdump.
     run_cmd(cargo().args(["test", "--package", "x64emu"]))?;
@@ -5124,7 +5154,7 @@ fn make_signed_iso(
     // The disk is shared with other worktrees and fills up: say so plainly
     // instead of a copy or xorriso failing half-way.
     check_disk_space(name, MIN_FREE_MIB)?;
-    make_iso_unchecked(release, name, cmdline, extra, signing, None).map_err(|e| {
+    make_iso_unchecked(release, name, cmdline, extra, signing, Output::Iso).map_err(|e| {
         if e.contains("No space left") || e.contains("os error 28") {
             format!("{e}\n{}", disk_hint(name, None))
         } else {
@@ -5215,14 +5245,34 @@ fn boot_path(extra: &[(&str, &str)], file: &str, dir: &str) -> Option<String> {
     Some(name.to_string())
 }
 
+/// What `make_iso_unchecked` makes.
+#[derive(Clone, Copy)]
+pub(crate) enum Output<'a> {
+    /// A bootable ISO image, with the test programs (boot-test).
+    Iso,
+    /// The tree of a release in this directory, without an image: the
+    /// kernel, the system modules, Limine and its limine.conf, and no
+    /// test programs (`release-tree`, the installer's tar).
+    ReleaseTree(&'a Path),
+    /// A scenario's tree in this directory, without an image: what its
+    /// ISO would hold, the test programs included (galavm-test, which
+    /// reads the tree itself).
+    ScenarioTree(&'a Path),
+}
+
 fn make_iso_unchecked(
     release: bool,
     name: &str,
     cmdline: &str,
     extra: &[(&str, &str)],
     signing: &trust::Signing,
-    tree: Option<&Path>,
+    output: Output,
 ) -> Result<PathBuf> {
+    let tree = match output {
+        Output::Iso => None,
+        Output::ReleaseTree(dir) | Output::ScenarioTree(dir) => Some(dir),
+    };
+    let release_tree = matches!(output, Output::ReleaseTree(_));
     let profile = if release { "release" } else { "debug" };
     let target = if aarch64_image(name) { KERNEL_TARGET_AARCH64 } else { KERNEL_TARGET };
     let mut kernel = target_dir().join(target).join(profile).join("kernel");
@@ -5271,17 +5321,17 @@ fn make_iso_unchecked(
     // and gala's x64 DLLs (ARCHITECTURE "x64 programs on ARM64").
     let x64_on_arm64 = x64_on_arm64_image(name);
     let arm64 = aarch64_image(name) && !x64_on_arm64;
-    let none = tree.is_some() || aarch64_image(name);
+    let none = release_tree || aarch64_image(name);
     let programs = if none { &[][..] } else { USER_PROGRAMS };
     let others = if none { &[][..] } else { GO_PROGRAMS };
     let x86 = if none { &[][..] } else { USER_PROGRAMS_X86 };
     let x64_on_arm64_programs =
-        if x64_on_arm64 && tree.is_none() { x64_twin_programs() } else { &[][..] };
+        if x64_on_arm64 && !release_tree { x64_twin_programs() } else { &[][..] };
     for program in programs.iter().chain(others).chain(x86).chain(x64_on_arm64_programs) {
         copy(&built_program(program), &boot.join(format!("{program}.exe")))?;
         modules += &format!("    module_path: boot():/boot/{program}.exe\n");
     }
-    let arm64_programs = if arm64 && tree.is_none() { arm64_programs() } else { &[][..] };
+    let arm64_programs = if arm64 && !release_tree { arm64_programs() } else { &[][..] };
     for program in arm64_programs {
         copy(&built_program_arm64(program), &boot.join(format!("{program}.exe")))?;
         modules += &format!("    module_path: boot():/boot/{program}.exe\n");
@@ -6710,6 +6760,12 @@ fn named_only(name: &str) -> bool {
 /// Boot tests that boot through UEFI, so that path stays covered.
 const UEFI_SCENARIOS: &[&str] = &[
     "presenter_test",
+    // A framebuffer for UAC's consent prompt (the keyboard and mouse
+    // answer it).
+    "uac_consent_yes",
+    "uac_consent_no",
+    "uac_manifest_yes",
+    "install_from_menu",
     // Booted from its disk's EFI system partition (DISK_BOOT_SCENARIOS).
     "boot_from_disk",
     "install_to_disk",
@@ -7160,6 +7216,8 @@ const ARM64_TWINS: &[&str] = &[
     "office_k32_test",
     "runas_test",
     "runas_declined",
+    "uac_manifest_test",
+    "uac_manifest_user",
     "setupcab_test",
     "msi_test",
     "webservices_test",
@@ -10506,6 +10564,32 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // IN step 4b: installing from the desktop, as a downloaded image
+        // is used: the boot user opens the start menu, types "install
+        // gala" and Enter (its tile is there because the image carries
+        // the release), says yes to UAC's prompt (Y), and answers gala
+        // setup's questions in its console window (disk 0, ERASE), all
+        // from the keyboard (SCREEN_SCENARIOS). The disk then holds a
+        // GPT whose first partition is the EFI system partition
+        // (DISK_SCENARIOS); booting from it is install_to_disk's.
+        name: "install_from_menu",
+        cmdline: "run=hello.exe",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "desktop: start menu: Install gala asks UAC for C:\\gala\\gala.exe setup",
+            "elevate: request 1: C:\\gala\\gala.exe for the start menu on session 1: asking the user",
+            "elevate: request 1: the consent prompt is up on session 1",
+            "elevate: request 1: C:\\gala\\gala.exe allowed by the user (a key, after",
+            "starts elevated once its console window is ready",
+            ", elevated token",
+            "gala setup: release C:\\gala\\release.tar: ",
+            "  disk 0: 512 MiB, empty",
+            "gala setup: disk 0 (512 MiB) will be erased, all of it",
+            "gala setup: done: disk 0 boots gala",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
         // IN step 3: a machine boots from its own disk, as an installed one
         // does: no CD; the disk is a GPT with an EFI system partition
         // holding the image's boot tree (Limine, the kernel, the sealed
@@ -10658,6 +10742,31 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["wow64_office_k32_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // UAC's split token (user/uac_test; docs/SECURITY.md "Elevation"):
+        // the boot user is an administrator with UAC on, its programs run
+        // with the filtered token, linked to the full one.
+        name: "uac_test",
+        cmdline: "qemu_exit run=uac_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "uac_test: split token: elevation type 3, linked type 2 at identification level, \
+             another logon session",
+            "uac_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // SYSTEM's token is not split: no linked token.
+        name: "uac_system",
+        cmdline: "qemu_exit as=system run=uac_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "uac_test: not a split token (type 1): no linked token",
+            "uac_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // ShellExecute's "runas" by an elevated caller (SYSTEM): no
         // prompt, the child starts with the caller's token, elevated
         // (user/runas_test; docs/SECURITY.md "Elevation").
@@ -10707,15 +10816,113 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
-        // "runas" by the boot user, a standard user: UAC would prompt;
-        // gala has no prompt and declines, recorded (user/runas_test).
+        // "runas" by the boot user (UAC's filtered token) on a machine with
+        // no screen: no consent prompt can be shown, so it is declined as
+        // a cancelled one, recorded (user/runas_test; nt::elevate).
         name: "runas_declined",
         cmdline: "qemu_exit run=runas_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
-            "runas_test: not elevated (type 1): runas declined",
-            r#"ledger: {"service":"shell32.dll!ShellExecute(runas: elevation prompt)","what":"unsupported""#,
+            ": asking the user",
+            "elevate: request 1: no prompt can be shown on session",
+            r#"ledger: {"service":"shell32.dll!ShellExecute(runas: no screen for the prompt)","what":"unsupported""#,
+            "runas_test: not elevated (type 3): runas declined",
             "runas_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // "runas" by the boot user with a screen: UAC's consent prompt,
+        // answered Yes from the keyboard (SCREEN_SCENARIOS: Left, Enter).
+        // The program starts with the full token in a console window of
+        // its own, and the caller gets its handle (user/runas_test;
+        // docs/SECURITY.md "Elevation").
+        name: "uac_consent_yes",
+        cmdline: "qemu_exit wallpaper=night run=runas_test.exe args=yes",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "elevate: request 1: ",
+            ": asking the user",
+            "elevate: request 1: the consent prompt is up on session",
+            "xtask: screen ok",
+            "allowed by the user (a key, after",
+            "desktop: started ",
+            "starts elevated once its console window is ready (host pid",
+            ") in its console window (console ",
+            "runas_test: not elevated (type 3): the prompt said yes: an elevated child (type 2)",
+            "runas_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The same answered No: Esc the first time, a click on No the
+        // second (ShellExecuteW): ERROR_CANCELLED and SE_ERR_ACCESSDENIED.
+        name: "uac_consent_no",
+        cmdline: "qemu_exit wallpaper=night run=runas_test.exe args=no",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "elevate: request 1: the consent prompt is up on session",
+            "declined by the user (a key, after",
+            "elevate: request 2: the consent prompt is up on session",
+            "declined by the user (a click, after",
+            "xtask: screen ok",
+            "runas_test: not elevated (type 3): the prompt said no: runas declined",
+            "runas_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // Programs whose manifest asks for a run level, started by an
+        // elevated caller (SYSTEM): CreateProcess starts every one, and
+        // ShellExecute starts requireAdministrator's without a prompt
+        // (user/uac_manifest_test; docs/SECURITY.md "Elevation").
+        name: "uac_manifest_test",
+        cmdline: "qemu_exit as=system run=uac_manifest_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "uac_manifest_test: asInvoker: started",
+            "uac_manifest_test: highestAvailable: started",
+            "uac_manifest_test: requireAdministrator: started",
+            "uac_manifest_test: ShellExecute: requireAdministrator started (child 111)",
+            "uac_manifest_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The same by the boot user (UAC's filtered token) on a machine
+        // with no screen: CreateProcess refuses highestAvailable and
+        // requireAdministrator with ERROR_ELEVATION_REQUIRED, recorded;
+        // ShellExecute asks UAC, which declines with no prompt to show.
+        name: "uac_manifest_user",
+        cmdline: "qemu_exit run=uac_manifest_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "uac_manifest_test: asInvoker: started",
+            r#"ledger: {"service":"kernel32.dll!CreateProcessW: elevation required (uacm_highestAvailable.exe)","what":"other""#,
+            "uac_manifest_test: highestAvailable: ERROR_ELEVATION_REQUIRED",
+            r#"ledger: {"service":"kernel32.dll!CreateProcessW: elevation required (uacm_requireAdministrator.exe)","what":"other""#,
+            "uac_manifest_test: requireAdministrator: ERROR_ELEVATION_REQUIRED",
+            "uacm_requireAdministrator.exe for pid ",
+            "elevate: request 1: no prompt can be shown on session",
+            "uac_manifest_test: ShellExecute: the prompt was declined",
+            "uac_manifest_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The same with a screen: ShellExecute's prompt, answered Yes
+        // (SCREEN_SCENARIOS: Left, Enter), starts the program with the
+        // full token.
+        name: "uac_manifest_yes",
+        cmdline: "qemu_exit wallpaper=night run=uac_manifest_test.exe args=yes",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "uac_manifest_test: requireAdministrator: ERROR_ELEVATION_REQUIRED",
+            "elevate: request 1: the consent prompt is up on session",
+            "xtask: screen ok",
+            "allowed by the user (a key, after",
+            "uac_manifest_test: ShellExecute: requireAdministrator started (child 112)",
+            "uac_manifest_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -15542,6 +15749,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // And what an entry points at, which is what names it in the
             // end: the program's table has text of its own in it.
             " -> \"gala table entry\"",
+            // The same for a register: the program leaves the text in
+            // r14 across the faulting instruction.
+            "r14 -> \"gala table entry\"",
         ],
     },
     Scenario {
@@ -17161,6 +17371,15 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("disk_reset_nvme", "disk_test"),
     ("persist_nvme", "persist_test"),
     ("runas_declined", "runas_test"),
+    ("uac_system", "uac_test"),
+    ("uac_consent_yes", "runas_test"),
+    ("uac_consent_yes", "uac_consent"),
+    ("uac_consent_no", "runas_test"),
+    ("uac_consent_no", "uac_consent"),
+    ("uac_manifest_test", "runas_test"),
+    ("uac_manifest_user", "runas_test"),
+    ("uac_manifest_yes", "runas_test"),
+    ("uac_manifest_yes", "uac_consent"),
     ("reparse_test_user", "reparse_test"),
     ("handover_disk", "persist_test"),
     ("persist_partition", "persist_test"),
@@ -17327,6 +17546,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
 const FULL_SYSTEM_SCENARIOS: &[&str] = &[
     // gala setup (gala.exe and what it loads).
     "install_to_disk",
+    "install_from_menu",
     "office_install",
     "office_install_gui",
     "office_install_local",
@@ -18339,8 +18559,12 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("console_window", "needs a screen (the console window is on the desktop)"),
     ("start_menu", "needs a screen (the start menu is on the desktop)"),
     ("cmd_prompt", "needs a screen (the start menu and the console window are on the desktop)"),
+    ("uac_consent_yes", "needs a screen (UAC's consent prompt is on the desktop)"),
+    ("uac_consent_no", "needs a screen (UAC's consent prompt is on the desktop)"),
+    ("uac_manifest_yes", "needs a screen (UAC's consent prompt is on the desktop)"),
     ("desktop_at_boot", "needs a screen (the desktop the boot ends on)"),
     ("install_to_disk", "a disk and two boots (the installer, then the installed disk)"),
+    ("install_from_menu", "a disk, and the start menu and UAC's prompt on a screen"),
     ("linux_menu", "needs a screen (the start menu) and Linux programs (no LX in gala-um yet)"),
     ("tray_test", "needs a screen (the notification area is on the taskbar)"),
     ("d2d1_window", "needs a screen (a window drawn with Direct2D)"),
@@ -19221,7 +19445,20 @@ const SIM_PROGRAMS: &[(&str, bool)] = &[
     ("go_gc", true),
     ("go_os", true),
     ("go_exit", true),
+    // Its main thread's poll and the `net` thread's notify race over a
+    // socket request being served with the endpoint's lock let go
+    // (ARCHITECTURE "AFD", `afd::Slot::wanted`): a notify that passed
+    // the request by while it was served was lost, and the poll waited
+    // for ever (seeds 29 and 50 of 64 found it before that mark). `cargo
+    // xtask test` runs it under SIM_RACE_PROGRAMS' seeds.
+    ("afd_poll_test", false),
 ];
+/// Programs `cargo xtask test` runs in the simulation under more seeds
+/// than SIM_SEEDS, because a race they once lost is rare: seeds pinned
+/// to the race would stop finding it as soon as any change moved its
+/// interleavings, so a run explores this many instead (each seed twice;
+/// under a second).
+const SIM_RACE_PROGRAMS: &[(&str, u64)] = &[("afd_poll_test", 64)];
 /// Seeds per program by default (1..=N), each run twice.
 const SIM_SEEDS: u64 = 4;
 /// A simulated run may take this long (a hang is a failure).
@@ -22453,9 +22690,8 @@ const DESKTOP_AT_BOOT_SCREEN: ScreenCheck = ScreenCheck {
 /// gala in WebAssembly's page (`wasm_launch`, ROADMAP WA milestone 4):
 /// programs started from the desktop, from the page's bundle and
 /// interpreted. The start menu's "Hello window" tile starts gui_test, a
-/// console program: its console window and its own (which shows on top
-/// is a race while its console host is slow, ROADMAP WA, so the log says
-/// it painted); Win+E File Explorer's This PC, on top once it is input
+/// console program: its console window, then (once that is painted) the
+/// program, whose window is on top; Win+E File Explorer's This PC, on top once it is input
 /// idle (painted); the "Task Manager" tile Task Manager's window, whose
 /// frame the desktop draws at once (its client area takes tens of
 /// seconds interpreted and it never goes idle: a repaint every second
@@ -22481,17 +22717,21 @@ const WASM_LAUNCH_SCREEN: ScreenCheck = ScreenCheck {
             pixels: &[],
         },
         ScreenStep {
-            // Both windows shown and painted (the program's and its
-            // console's): Win+E.
-            after: "window: gui_test.exe is input idle",
+            // The console window first, painted; the program after it.
+            after: "window: conhost.exe is input idle",
             input: &[],
             pixels: &[],
         },
         ScreenStep {
-            after: "window: conhost.exe is input idle",
-            input: &["sendkey meta_l-e"],
-            pixels: &[],
+            // The program's window on top of its console's: FillRect's
+            // red at client (100, 70), which the console window covers
+            // when it comes up after the program's (as Windows never
+            // does: it makes the console before the program runs).
+            after: "window: gui_test.exe is input idle",
+            input: &[],
+            pixels: &[PixelCheck::At(101 + 100, 133 + 70, 0xff0000)],
         },
+        ScreenStep { after: "", input: &["sendkey meta_l-e"], pixels: &[] },
         ScreenStep {
             after: "window: explorer.exe is input idle",
             input: &[],
@@ -23154,6 +23394,79 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("office_word", OFFICE_WORD_SCREEN),
     ("office_excel", OFFICE_EXCEL_SCREEN),
     ("start_menu", START_MENU_SCREEN),
+    // UAC's consent prompt (kernel/src/nt/desktop/consent.rs): the
+    // dialog (456 x 262) in the middle of the 1280 x 800 screen, at
+    // (412, 269): its amber band on top, Yes (accent) at (20, 208) and No
+    // at (234, 208), each 202 x 32; the focus ring two pixels wide just
+    // outside the focused button.
+    (
+        "uac_consent_yes",
+        ScreenCheck {
+            marker: "elevate: request 1: the consent prompt is up",
+            steps: &[
+                ScreenStep {
+                    after: "",
+                    input: &[],
+                    pixels: &[
+                        PixelCheck::At(412 + 228, 269 + 6, 0xf9c74f),
+                        PixelCheck::At(412 + 30, 269 + 212, 0x005fb8),
+                        // The focus starts on No.
+                        PixelCheck::At(412 + 232, 269 + 224, 0x1b1b1b),
+                        // The taskbar, dimmed behind it (light otherwise).
+                        PixelCheck::AnyIn(300, 776, 20, 8, 0x6e6f72),
+                    ],
+                },
+                ScreenStep {
+                    after: "",
+                    input: &["sendkey left"],
+                    pixels: &[PixelCheck::At(412 + 18, 269 + 224, 0x1b1b1b)],
+                },
+                ScreenStep { after: "", input: &["sendkey ret"], pixels: &[] },
+            ],
+        },
+    ),
+    (
+        "uac_manifest_yes",
+        ScreenCheck {
+            marker: "elevate: request 1: the consent prompt is up",
+            steps: &[
+                ScreenStep {
+                    after: "",
+                    input: &[],
+                    pixels: &[
+                        PixelCheck::At(412 + 228, 269 + 6, 0xf9c74f),
+                        PixelCheck::At(412 + 30, 269 + 212, 0x005fb8),
+                        // The focus starts on No.
+                        PixelCheck::At(412 + 232, 269 + 224, 0x1b1b1b),
+                        // The taskbar, dimmed behind it (light otherwise).
+                        PixelCheck::AnyIn(300, 776, 20, 8, 0x6e6f72),
+                    ],
+                },
+                ScreenStep {
+                    after: "",
+                    input: &["sendkey left"],
+                    pixels: &[PixelCheck::At(412 + 18, 269 + 224, 0x1b1b1b)],
+                },
+                ScreenStep { after: "", input: &["sendkey ret"], pixels: &[] },
+            ],
+        },
+    ),
+    (
+        "uac_consent_no",
+        ScreenCheck {
+            marker: "elevate: request 1: the consent prompt is up",
+            steps: &[
+                ScreenStep { after: "", input: &["sendkey esc"], pixels: &[] },
+                ScreenStep {
+                    // From the middle of the screen (640, 400), where the
+                    // pointer starts, to No's middle (747, 493), a click.
+                    after: "elevate: request 2: the consent prompt is up",
+                    input: &["mouse_move 107 93", "mouse_button 1", "mouse_button 0"],
+                    pixels: &[],
+                },
+            ],
+        },
+    ),
     ("cmd_prompt", CMD_PROMPT_SCREEN),
     ("desktop_at_boot", DESKTOP_AT_BOOT_SCREEN),
     // gala in WebAssembly (wasm::WASM_SCENARIOS): the same desktop, in Node.
@@ -23162,6 +23475,45 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("wasm_launch", WASM_LAUNCH_SCREEN),
     ("wasm_cmd", CMD_PROMPT_SCREEN),
     ("install_to_disk", DESKTOP_AT_BOOT_SCREEN),
+    (
+        // The start menu's "Install gala" (see the scenario): Win, typing
+        // in the menu's search, Enter; UAC's prompt (its band, as in
+        // uac_consent_yes) answered Y; gala setup's two questions; Enter
+        // to close its window.
+        "install_from_menu",
+        ScreenCheck {
+            marker: "desktop: session 1 is live",
+            steps: &[
+                ScreenStep {
+                    after: "",
+                    input: &["sendkey meta_l"],
+                    pixels: &[PixelCheck::AnyIn(590, 600, 20, 20, 0xf2f4f8)], // the menu
+                },
+                ScreenStep {
+                    after: "",
+                    input: typed!("i", "n", "s", "t", "a", "l", "l", "spc", "g", "a", "l", "a"),
+                    pixels: &[],
+                },
+                ScreenStep {
+                    after: "elevate: request 1: the consent prompt is up",
+                    input: &[],
+                    pixels: &[PixelCheck::At(412 + 228, 269 + 6, 0xf9c74f)],
+                },
+                ScreenStep { after: "", input: &["sendkey y"], pixels: &[] },
+                ScreenStep { after: "  disk 0: 512 MiB, empty", input: typed!("0"), pixels: &[] },
+                ScreenStep {
+                    after: "will be erased, all of it",
+                    input: typed!("e", "r", "a", "s", "e"),
+                    pixels: &[],
+                },
+                ScreenStep {
+                    after: "gala setup: done: disk 0 boots gala",
+                    input: &["sendkey ret"],
+                    pixels: &[],
+                },
+            ],
+        },
+    ),
     ("taskmgr", TASKMGR_SCREEN),
     ("taskstats", TASKSTATS_SCREEN),
     ("explorer", EXPLORER_SCREEN),
@@ -25136,6 +25488,31 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         earlier_fail: false,
     },
     DiskScenario {
+        name: "install_from_menu",
+        size: 512 << 20,
+        host_mib: None,
+        setup: |_| {},
+        // gala setup wrote a GPT (its header at LBA 1) whose first
+        // partition is the EFI system partition.
+        check: |d| {
+            const ESP: [u8; 16] = [
+                0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e,
+                0xc9, 0x3b,
+            ];
+            if d.get(512..520) != Some(b"EFI PART".as_slice()) {
+                return Err("install_from_menu: no GPT header at LBA 1".into());
+            }
+            if d.get(1024..1040) != Some(ESP.as_slice()) {
+                return Err(
+                    "install_from_menu: the first partition is not an EFI system partition".into(),
+                );
+            }
+            Ok(())
+        },
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
         // Empty: `gala setup` lays it out in the first boot.
         name: "install_to_disk",
         size: 512 << 20,
@@ -25350,7 +25727,7 @@ fn make_release_tar(release: bool) -> Result {
         "",
         &system_modules(),
         &trust::DEFAULT,
-        Some(&dir),
+        Output::ReleaseTree(&dir),
     )?;
     run_quiet(
         Command::new("tar")
@@ -29010,7 +29387,14 @@ fn release_tree(release: bool, dir: &Path) -> Result {
     }
     run_cmd(&mut cmd)?;
     let modules = system_modules();
-    make_iso_unchecked(release, "release", "", &modules, &trust::DEFAULT, Some(dir))?;
+    make_iso_unchecked(
+        release,
+        "release",
+        "",
+        &modules,
+        &trust::DEFAULT,
+        Output::ReleaseTree(dir),
+    )?;
     let files = tree_size(dir);
     let mut count = Vec::new();
     tree_files(dir, Path::new(""), &mut count)?;
@@ -29100,6 +29484,16 @@ mod release_tree_tests {
         assert!(m.iter().all(|f| iso.contains(f)));
         assert!(iso.contains(&("testdll.dll", "gala")));
     }
+
+    #[test]
+    fn a_downloadable_image_carries_the_release_gala_setup_installs() {
+        // As install_to_disk's image does: C:\gala\release.tar.
+        let installer = installer_modules(false);
+        assert!(installer.contains(&(INSTALL_RELEASE_TAR, "gala")));
+        assert!(extra_modules("install_to_disk").contains(&(INSTALL_RELEASE_TAR, "gala")));
+        // aarch64 has no release tree of its own yet.
+        assert!(installer_modules(true).is_empty());
+    }
 }
 
 /// What `cargo xtask iso` runs without a command line: a few programs that
@@ -29109,6 +29503,15 @@ const DEMO_CMDLINE: &str = "run=hello.exe,go_hello.exe,go_goroutines.exe";
 /// virtio-gpu (QEMU `virt`'s firmware gives no framebuffer), hello.exe's
 /// ARM64 build (the Go programs are x64's).
 const DEMO_CMDLINE_AARCH64: &str = "display=virtio run=hello.exe";
+
+/// What every image `cargo xtask iso` writes carries for `gala setup`
+/// (ROADMAP IN step 4a): the release it installs, `C:\gala\release.tar`
+/// (INSTALL_RELEASE_TAR, made from the image's own build). x86_64's only:
+/// the release tree is x64's (`release-tree`), so an aarch64 image has
+/// none yet and `gala setup` there says it found no release.
+fn installer_modules(aarch64: bool) -> Vec<(&'static str, &'static str)> {
+    if aarch64 { Vec::new() } else { vec![(INSTALL_RELEASE_TAR, "gala")] }
+}
 
 /// `cargo xtask iso [--arch x86_64|aarch64] [--name N] [--scenario S]
 /// [--file PATH[=DIR]]... [kernel cmdline...]`: a bootable hybrid ISO
@@ -29167,6 +29570,11 @@ fn iso(release: bool, args: &[String]) -> Result {
         build_kernel_aarch64(release)?;
     }
     let mut modules: Vec<(&str, &str)> = image_modules(&cmdline, scenario.as_deref())?;
+    for module in installer_modules(aarch64) {
+        if !modules.contains(&module) {
+            modules.push(module);
+        }
+    }
     modules.extend(files.iter().map(|(path, dir)| (path.as_str(), dir.as_str())));
     let path = make_iso(release, &format!("gala-{name}"), &cmdline.join(" "), &modules)?;
     println!("xtask: wrote {} (kernel command line: {})", path.display(), cmdline.join(" "));
@@ -29902,6 +30310,9 @@ mod constants {
     #[test]
     fn sim_test_programs_and_trace_line() {
         use super::*;
+        for &(name, _) in SIM_RACE_PROGRAMS {
+            assert!(SIM_PROGRAMS.iter().any(|(p, _)| *p == name), "{name} is not in SIM_PROGRAMS");
+        }
         for name in SIM_PROGRAMS.iter().map(|(p, _)| *p) {
             assert!(
                 scenarios().iter().any(|s| s.name == name && runs_in_um(s)),
