@@ -25851,7 +25851,7 @@ const DISK_BOOT_SCENARIOS: &[&str] = &["boot_from_disk", "install_to_disk"];
 
 /// What `gala setup` installs in `install_to_disk`: the release tree
 /// (`release-tree`'s files: the kernel, the system DLLs, Limine, the
-/// sealed config with an empty command line, the manifest) as a ustar
+/// sealed config with RELEASE_CMDLINE, the manifest) as a ustar
 /// archive, shipped as `C:\gala\release.tar` (`make_release_tar`).
 const INSTALL_RELEASE_TAR: &str = "target/install/release.tar";
 
@@ -29509,8 +29509,8 @@ fn system_modules() -> Vec<(&'static str, &'static str)> {
 /// (what the update feed publishes, ARCHITECTURE "The update feed"): the
 /// image tree `make_iso` stages, with the kernel, system_modules, Limine,
 /// the sealed config and the signed manifest, and no test programs, test
-/// DLLs or scenario modules. The kernel command line is empty, as
-/// `cargo xtask build`'s. `dir` must not exist or be empty.
+/// DLLs or scenario modules. The kernel command line is RELEASE_CMDLINE
+/// (the address from DHCP). `dir` must not exist or be empty.
 fn release_tree(release: bool, dir: &Path) -> Result {
     if fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()) {
         return Err(format!("{}: not empty (release-tree writes a new tree)", dir.display()));
@@ -29534,7 +29534,7 @@ fn release_tree(release: bool, dir: &Path) -> Result {
     make_iso_unchecked(
         release,
         "release",
-        "",
+        RELEASE_CMDLINE,
         &modules,
         &trust::DEFAULT,
         Output::ReleaseTree(dir),
@@ -29630,6 +29630,16 @@ mod release_tree_tests {
     }
 
     #[test]
+    fn downloadable_images_and_the_release_ask_for_dhcp() {
+        // A physical PC's network, or another hypervisor's, gives its
+        // address by DHCP; QEMU's user network gives the same 10.0.2.15
+        // either way (ROADMAP WF).
+        for cmdline in [DEMO_CMDLINE, DEMO_CMDLINE_AARCH64, RELEASE_CMDLINE] {
+            assert!(cmdline.split_whitespace().any(|w| w == "net=dhcp"), "{cmdline:?}");
+        }
+    }
+
+    #[test]
     fn a_downloadable_image_carries_the_release_gala_setup_installs() {
         // As install_to_disk's image does: C:\gala\release.tar.
         let installer = installer_modules(false);
@@ -29642,11 +29652,18 @@ mod release_tree_tests {
 
 /// What `cargo xtask iso` runs without a command line: a few programs that
 /// show the C runtime-free, Rust and Go layers on any machine.
-const DEMO_CMDLINE: &str = "run=hello.exe,go_hello.exe,go_goroutines.exe";
+/// `net=dhcp`: the card's address from the network's DHCP server, which is
+/// what a physical PC's network and every hypervisor's give.
+const DEMO_CMDLINE: &str = "net=dhcp run=hello.exe,go_hello.exe,go_goroutines.exe";
 /// aarch64's demo (`iso --arch aarch64`): the desktop on the kernel's
 /// virtio-gpu (QEMU `virt`'s firmware gives no framebuffer), hello.exe's
 /// ARM64 build (the Go programs are x64's).
-const DEMO_CMDLINE_AARCH64: &str = "display=virtio run=hello.exe";
+const DEMO_CMDLINE_AARCH64: &str = "net=dhcp display=virtio run=hello.exe";
+
+/// The kernel command line of the release tree, sealed into its
+/// limine.conf: what an installed gala boots with. Its address from
+/// DHCP, as DEMO_CMDLINE's.
+const RELEASE_CMDLINE: &str = "net=dhcp";
 
 /// What every image `cargo xtask iso` writes carries for `gala setup`
 /// (ROADMAP IN step 4a): the release it installs, `C:\gala\release.tar`

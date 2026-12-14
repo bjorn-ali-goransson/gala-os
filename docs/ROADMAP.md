@@ -1765,9 +1765,10 @@ waits on DR):
    times (smoltcp reports only a changed configuration); the lease
    across a handover or a snapshot's resume, with the clock's jump (R9,
    SN: the next kernel keeps the address and asks again from scratch
-   today); a WOW64 twin of `dhcp_test`; the images (`iso`, the release)
-   asking for DHCP, which a physical PC's network needs. Static
-   addressing stays what the other scenarios use.
+   today); a WOW64 twin of `dhcp_test`. The images ask for DHCP (`cargo
+   xtask iso`'s demo and the release tree an installed gala boots with
+   carry `net=dhcp`), as a physical PC's network needs; static
+   addressing stays what the scenarios use.
 2. **What a Windows program sees, before there is a radio**: wlanapi's
    surface proved against real Windows first (`wlan_test`:
    WlanOpenHandle, WlanEnumInterfaces, WlanScan,

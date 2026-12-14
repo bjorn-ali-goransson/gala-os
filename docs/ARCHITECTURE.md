@@ -11638,7 +11638,8 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
 
 - It reads a release tar (by default `C:\gala\release.tar`): the
   release tree `cargo xtask release-tree` makes (kernel, system DLLs,
-  Limine, the sealed config with an empty command line, the manifest),
+  Limine, the sealed config with the command line `net=dhcp`, the
+  manifest),
   as ustar (`setup::tar`: checksums checked, regular files).
 - Through Windows' disk IOCTLs ("Disk"): IOCTL_DISK_CREATE_DISK (GPT, a
   new disk GUID, 128 entries), IOCTL_DISK_SET_DRIVE_LAYOUT_EX with an EFI
@@ -11652,7 +11653,7 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   release makes the same volume), then both are flushed.
 - C: is not written: the first boot from the disk formats it. A machine
   whose disk has gala's C: partition keeps C: without `persist` on its
-  command line (`persist::installed`, logged), as a release's is empty.
+  command line (`persist::installed`, logged), as a release's has none.
 - Without `--erase` nothing is written. Each step is printed (`gala
   setup: disk partitioned: ...`, `EFI system partition written: FAT32,
   N files, M of T MiB`, `done: ...`). Exit codes: 0, 1 usage, 4 failed
