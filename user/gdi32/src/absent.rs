@@ -81,10 +81,14 @@ absent_exports! {
         BeginPath EndPath CloseFigure AbortPath FillPath StrokePath StrokeAndFillPath
         SelectClipPath WidenPath FlattenPath PolyBezierTo SetMiterLimit SetArcDirection
         PlayEnhMetaFile EnumEnhMetaFile PlayEnhMetaFileRecord DeleteEnhMetaFile
-        CancelDC GetICMProfileW GdiComment ExtEscape EnumFontFamiliesExA;
+        CancelDC GetICMProfileW GdiComment ExtEscape EnumFontFamiliesExA
+        PlayMetaFile EnumMetaFile PlayMetaFileRecord DeleteMetaFile
+        GetMetaFileBitsEx SetMetaFileBitsEx GetWinMetaFileBits SetWinMetaFileBits
+        CopyEnhMetaFileW;
     u32 = 0 => GetEnhMetaFileHeader GetEnhMetaFileBits;
     u32 = 0xffff_ffff => GetGlyphOutlineA GetGlyphOutlineW;
-    usize = 0 => CreateEnhMetaFileW CloseEnhMetaFile SetEnhMetaFileBits;
+    usize = 0 => CreateEnhMetaFileW CloseEnhMetaFile SetEnhMetaFileBits
+        CreateMetaFileW CloseMetaFile CopyMetaFileW;
     i32 = -1 => StartDocW EndDoc StartPage EndPage SetAbortProc;
     i32 = STATUS_NOT_SUPPORTED =>
         D3DKMTCreateDCFromMemory D3DKMTDestroyDCFromMemory

@@ -1739,6 +1739,134 @@ static void glyph_calls(void) {
     CHECK(DeleteDC(dc));
 }
 
+/* The older GDI calls Office's DLLs delay-load: the spacing a device
+ * context adds between characters, a bitmap's own recorded size, the
+ * aspect-ratio filter, a font's kerning pairs, the points of a path, a
+ * polyline from the current position, and the 16-bit metafiles. All
+ * measured on Windows first. */
+static void older_calls(void) {
+    HDC screen = GetDC(NULL);
+    HDC dc = CreateCompatibleDC(screen);
+    HBITMAP into = CreateCompatibleBitmap(screen, 200, 100);
+    HBITMAP was = (HBITMAP)SelectObject(dc, into);
+    HBITMAP bm;
+    SIZE sz;
+    int got;
+
+    /* The spacing a DC adds between characters, which text extents and
+     * drawing both take into account. */
+    SetLastError(0);
+    CHECK(GetTextCharacterExtra(dc) == 0);
+    CHECK(SetTextCharacterExtra(dc, 3) == 0);
+    CHECK(GetTextCharacterExtra(dc) == 3);
+    {
+        SIZE plain, spaced;
+        memset(&plain, 0, sizeof plain);
+        memset(&spaced, 0, sizeof spaced);
+        SetTextCharacterExtra(dc, 0);
+        CHECK(GetTextExtentPoint32W(dc, L"Hi", 2, &plain));
+        SetTextCharacterExtra(dc, 3);
+        CHECK(GetTextExtentPoint32W(dc, L"Hi", 2, &spaced));
+        /* One space per character, the last one included. */
+        CHECK(spaced.cx == plain.cx + 2 * 3);
+        CHECK(spaced.cy == plain.cy);
+        CHECK(SetTextCharacterExtra(dc, 0) == 3);
+    }
+    /* No DC at all answers with the error value and leaves the last
+     * error alone. */
+    SetLastError(0);
+    CHECK(GetTextCharacterExtra(NULL) == (int)0x80000000);
+
+    /* A bitmap's own recorded size, which is nothing but a pair of
+     * numbers kept for the caller. */
+    bm = CreateCompatibleBitmap(dc, 20, 10);
+    CHECK(bm != NULL);
+    memset(&sz, 0xcd, sizeof sz);
+    CHECK(GetBitmapDimensionEx(bm, &sz));
+    CHECK(sz.cx == 0 && sz.cy == 0);
+    memset(&sz, 0xcd, sizeof sz);
+    CHECK(SetBitmapDimensionEx(bm, 100, 200, &sz));
+    CHECK(sz.cx == 0 && sz.cy == 0);
+    memset(&sz, 0, sizeof sz);
+    CHECK(GetBitmapDimensionEx(bm, &sz));
+    CHECK(sz.cx == 100 && sz.cy == 200);
+    CHECK(SetBitmapDimensionEx(bm, 1, 2, NULL));
+    CHECK(GetBitmapDimensionEx(bm, &sz) && sz.cx == 1 && sz.cy == 2);
+    /* The recorded size is not the bitmap's size. */
+    {
+        BITMAP b;
+        memset(&b, 0, sizeof b);
+        CHECK(GetObjectW(bm, sizeof b, &b) == sizeof b);
+        CHECK(b.bmWidth == 20 && b.bmHeight == 10);
+    }
+    CHECK(!GetBitmapDimensionEx(NULL, &sz));
+    CHECK(DeleteObject(bm));
+
+    /* The aspect-ratio filter, which is off. */
+    memset(&sz, 0xcd, sizeof sz);
+    SetLastError(0);
+    CHECK(GetAspectRatioFilterEx(dc, &sz));
+    CHECK(sz.cx == 0 && sz.cy == 0);
+
+    /* The font's kerning pairs: this font has none that GDI reports,
+     * and neither has gala's. */
+    SetLastError(0);
+    CHECK(GetKerningPairsW(dc, 0, NULL) == 0);
+    {
+        KERNINGPAIR pairs[8];
+        memset(pairs, 0xcd, sizeof pairs);
+        CHECK(GetKerningPairsW(dc, 8, pairs) == 0);
+        CHECK(GetKerningPairsA(dc, 0, NULL) == 0);
+    }
+
+    /* The points of a path. gala records no path, so this is the answer
+     * Windows gives for a device context that has none. */
+    {
+        POINT pts[8];
+        BYTE types[8];
+        SetLastError(0);
+        got = GetPath(dc, pts, types, 8);
+        CHECK(got == -1);
+        CHECK(GetLastError() == ERROR_CAN_NOT_COMPLETE);
+    }
+
+    /* A polyline from the current position, which leaves the position
+     * at the last point. */
+    {
+        POINT pts[2];
+        POINT now;
+        pts[0].x = 5;
+        pts[0].y = 6;
+        pts[1].x = 7;
+        pts[1].y = 8;
+        CHECK(MoveToEx(dc, 1, 2, NULL));
+        SetLastError(0);
+        CHECK(PolylineTo(dc, pts, 2));
+        CHECK(GetCurrentPositionEx(dc, &now));
+        CHECK(now.x == 7 && now.y == 8);
+        /* None at all is allowed and moves nothing. */
+        CHECK(PolylineTo(dc, pts, 0));
+        CHECK(GetCurrentPositionEx(dc, &now) && now.x == 7 && now.y == 8);
+    }
+
+    /* The 16-bit metafiles: a handle that is none is refused the same
+     * way by Windows and by gala, which records no metafile at all (the
+     * recording itself is a gap in the ledger and in the scenario's
+     * expected rows, not an assertion here: Windows records one and
+     * gala does not). */
+    {
+        CHECK(!PlayMetaFile(dc, NULL));
+        CHECK(!DeleteMetaFile(NULL));
+        CHECK(CopyMetaFileW(NULL, NULL) == NULL);
+        CHECK(!EnumMetaFile(dc, NULL, NULL, 0));
+    }
+
+    SelectObject(dc, was);
+    DeleteObject(into);
+    DeleteDC(dc);
+    ReleaseDC(NULL, screen);
+}
+
 int main(void) {
     CHECK(MulDiv(10, 3, 4) == 8 && MulDiv(-10, 3, 4) == -8 && MulDiv(9, 96, 72) == 12);
     CHECK(MulDiv(1, 1, 0) == -1 && MulDiv(0x7fffffff, 2, 1) == -1 && MulDiv(7, 1, 2) == 4);
@@ -1763,6 +1891,7 @@ int main(void) {
     font_families();
     outline_metrics();
     glyph_calls();
+    older_calls();
     printf("gdi32_test: ok\n");
     return 0;
 }

@@ -12322,6 +12322,11 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "gdi32_test: ok",
+            // A 16-bit metafile is not recorded, and says so: the test
+            // asks the four calls a handle that is none, which is the
+            // same answer either way, and the row is how a program's
+            // missing drawing is traced back here (user/gdi32/src/absent.rs).
+            r#"ledger: {"service":"gdi32.dll!PlayMetaFile","what":"unsupported""#,
             // The font table answering for itself: every family it has,
             // the substitution a name it has not takes, the symbol
             // families a DEFAULT_CHARSET enumeration answers with (which
@@ -12556,6 +12561,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "desktop: session 1 keeps its windows (1280x800), shown by none (no screen and no presenter=)",
             "user32_test: ok",
+            // The caret's state is kept and answered for; the line
+            // itself is not drawn yet, and the first ShowCaret of a
+            // process says so (user/user32/src/caret.rs).
+            r#"ledger: {"service":"user32.dll!ShowCaret(nothing is drawn yet)","what":"unsupported""#,
             "exited with status 0x00000000",
         ],
     },

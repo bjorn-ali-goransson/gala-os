@@ -140,6 +140,10 @@ pub(crate) struct Bitmap {
     /// The view of a file mapping the bits are in (a DIB section over a
     /// caller's section), unmapped with the bitmap; null for none.
     pub view: *mut u8,
+    /// SetBitmapDimensionEx's size (0.1 mm units), which a caller records
+    /// on the bitmap and reads back; nothing in gala draws from it, and
+    /// it is not the bitmap's own width and height.
+    pub dimension: (i32, i32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -202,6 +206,9 @@ pub(crate) struct Dc {
     /// The selected palette (slot).
     pub palette: usize,
     /// SetDCBrushColor's and SetDCPenColor's colours (COLORREF).
+    /// SetTextCharacterExtra's spacing: added to every character's
+    /// advance, the last one included (`draw`, `font::Metrics::width`).
+    pub char_extra: i32,
     pub dc_brush: u32,
     pub dc_pen: u32,
 }
@@ -393,6 +400,7 @@ pub(crate) fn with<R>(f: impl FnOnce(&mut [Object; SLOTS], &[usize; STOCK]) -> R
                 (
                     DEFAULT_BITMAP,
                     Object::Bitmap(Bitmap {
+                        dimension: (0, 0),
                         surface: one,
                         bpp: 1,
                         dib: false,
@@ -483,6 +491,18 @@ pub(crate) fn pixel(color: u32) -> u32 {
 /// itself: the window's own thread shows its drawing at ReleaseDC,
 /// EndPaint or its next idle moment, none of which a thread waiting for a
 /// message reaches again.
+/// A bitmap slot, for the pair of numbers a caller records on it
+/// (SetBitmapDimensionEx).
+pub(crate) fn with_bitmap<R>(h: Handle, f: impl FnOnce(&mut Bitmap) -> R) -> Option<R> {
+    let i = slot_of(h)?;
+    with(|slots, _| {
+        let Object::Bitmap(mut b) = slots[i] else { return None };
+        let r = f(&mut b);
+        slots[i] = Object::Bitmap(b);
+        Some(r)
+    })
+}
+
 pub(crate) fn with_dc<R>(
     h: Handle,
     f: impl FnOnce(&mut Dc, &mut [Object; SLOTS]) -> R,
@@ -583,6 +603,7 @@ fn new_dc(kind: DcKind, surface: Surface, bitmap: usize) -> Handle {
         map_mode: 1,
         window_ext: (1, 1),
         viewport_ext: (1, 1),
+        char_extra: 0,
         dc_brush: 0xffffff,
         dc_pen: 0,
     }));

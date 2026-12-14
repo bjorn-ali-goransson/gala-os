@@ -89,6 +89,29 @@ pub extern "system" fn RegisterClipboardFormatA(name: *const u8) -> u32 {
     RegisterWindowMessageA(name)
 }
 
+/// GetClipboardFormatNameA(format, buffer, max): the same name in the
+/// code page. Every name a program registers here is ASCII (the code
+/// page rows say so for a whole run), and a character above it becomes
+/// the question mark the code page answers with.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetClipboardFormatNameA(format: u32, out: *mut u8, max: i32) -> i32 {
+    if out.is_null() || max <= 0 {
+        return 0;
+    }
+    let mut wide = [0u16; LEN];
+    let n = GetClipboardFormatNameW(format, wide.as_mut_ptr(), max.min(LEN as i32));
+    if n <= 0 {
+        return 0;
+    }
+    for (i, &c) in wide.iter().enumerate().take(n as usize) {
+        // SAFETY: the caller's buffer of `max` bytes; `n` is under it.
+        unsafe { *out.add(i) = if c < 0x100 { c as u8 } else { b'?' } };
+    }
+    // SAFETY: as above.
+    unsafe { *out.add(n as usize) = 0 };
+    n
+}
+
 /// GetClipboardFormatNameW(format, buffer, max): a registered format's
 /// name as first registered, cut to `max - 1` characters; its length,
 /// or 0 (predefined formats have no names).

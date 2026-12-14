@@ -283,6 +283,52 @@ pub extern "system" fn ToUnicodeEx(
     1
 }
 
+/// ToAscii(vk, scan, state, out, flags): the character a key means, in
+/// the code page rather than in Unicode -- `ToUnicodeEx` narrowed. One
+/// character (1) or none (0): gala has no dead key, so the two-character
+/// answer (2) never comes up, and a key that is no character at all (a
+/// modifier, a function key) answers 0. Measured on Windows
+/// (`user32_test`, the window information section): 'a' for VK_A, 'A'
+/// with shift held, and 0 for VK_SHIFT and VK_F1.
+#[unsafe(no_mangle)]
+pub extern "system" fn ToAscii(
+    vk: u32,
+    scan: u32,
+    state: *const u8,
+    out: *mut u16,
+    flags: u32,
+) -> i32 {
+    ToAsciiEx(vk, scan, state, out, flags, 0)
+}
+
+/// ToAsciiEx: the same for a named keyboard layout, of which gala has
+/// one (`GetKeyboardLayout`).
+#[unsafe(no_mangle)]
+pub extern "system" fn ToAsciiEx(
+    vk: u32,
+    scan: u32,
+    state: *const u8,
+    out: *mut u16,
+    flags: u32,
+    layout: usize,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let mut wide = [0u16; 2];
+    let n = ToUnicodeEx(vk, scan, state, wide.as_mut_ptr(), 2, flags, layout);
+    if n != 1 {
+        return 0;
+    }
+    // The low byte is the character, which is where a code page's own
+    // byte goes; gala's code page keeps every character a program types
+    // here under 0x100 (crate::text, the code page rows).
+    let c = wide[0];
+    // SAFETY: the caller's WORD.
+    unsafe { *out = if c < 0x100 { c } else { b'?' as u16 } };
+    1
+}
+
 /// ToUnicode: ToUnicodeEx with the thread's layout.
 #[unsafe(no_mangle)]
 pub extern "system" fn ToUnicode(

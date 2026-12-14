@@ -9,7 +9,6 @@ gala_stubs::unimplemented_exports!("gdi32.dll":
     AngleArc
     ArcTo
     Chord
-    CopyEnhMetaFileW
     CreateHalftonePalette
     CreateRoundRectRgn
     FrameRgn
@@ -17,12 +16,8 @@ gala_stubs::unimplemented_exports!("gdi32.dll":
     GetEnhMetaFileDescriptionW
     GetEnhMetaFilePaletteEntries
     GetEnhMetaFileW
-    GetMetaFileBitsEx
     GetSystemPaletteEntries
-    GetWinMetaFileBits
     PolyBezier
     RemoveFontResourceW
     ResizePalette
-    SetMetaFileBitsEx
-    SetWinMetaFileBits
 );

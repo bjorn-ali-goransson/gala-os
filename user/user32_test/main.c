@@ -277,6 +277,7 @@
 #include <uxtheme.h>
 #include <stdio.h>
 #include <string.h>
+#include <wchar.h>
 
 static int check;
 #define CHECK(cond) do { check++; if (!(cond)) { printf("user32_test: check %d (line %d) failed\n", check, __LINE__); fflush(stdout); ExitProcess(check); } } while (0)
@@ -2507,6 +2508,204 @@ static void caret(void) {
     CHECK(DestroyWindow(other));
 }
 
+/* What a program asks about a window, the input queue's state, a format
+ * name in ANSI, a key translated to ANSI, and the touch call a program
+ * with no touch screen makes. All of it measured on Windows first; the
+ * values that are this machine's own (a border's thickness, a class
+ * atom) are asserted as relations, not as numbers. These names were
+ * among the 28 that Office's DLLs delay-load and gala exported nothing
+ * for, which is an 0xc06d007f the first time one is reached. */
+static void window_information(void) {
+    HWND window = CreateWindowExW(0, L"User32TestHooks", L"info", WS_OVERLAPPEDWINDOW, 10, 20,
+                                  300, 200, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    WINDOWINFO wi;
+    WCHAR name[64];
+    UINT n;
+    CHECK(window != NULL);
+
+    /* GetWindowInfo: the frame in one answer. */
+    memset(&wi, 0, sizeof wi);
+    wi.cbSize = sizeof wi;
+    SetLastError(0);
+    CHECK(GetWindowInfo(window, &wi));
+    CHECK(GetLastError() == 0);
+    {
+        RECT wr, cr;
+        POINT origin;
+        CHECK(GetWindowRect(window, &wr));
+        CHECK(wi.rcWindow.left == wr.left && wi.rcWindow.top == wr.top
+              && wi.rcWindow.right == wr.right && wi.rcWindow.bottom == wr.bottom);
+        CHECK(GetClientRect(window, &cr));
+        origin.x = 0;
+        origin.y = 0;
+        CHECK(ClientToScreen(window, &origin));
+        /* The client rectangle is in screen coordinates, and inside the
+         * window's own. */
+        CHECK(wi.rcClient.left == origin.x && wi.rcClient.top == origin.y);
+        CHECK(wi.rcClient.right - wi.rcClient.left == cr.right - cr.left);
+        CHECK(wi.rcClient.bottom - wi.rcClient.top == cr.bottom - cr.top);
+        CHECK(wi.rcClient.left >= wi.rcWindow.left && wi.rcClient.top >= wi.rcWindow.top
+              && wi.rcClient.right <= wi.rcWindow.right
+              && wi.rcClient.bottom <= wi.rcWindow.bottom);
+    }
+    CHECK(wi.dwStyle == (DWORD)GetWindowLongW(window, GWL_STYLE));
+    CHECK(wi.dwExStyle == (DWORD)GetWindowLongW(window, GWL_EXSTYLE));
+    /* The border's thickness is the same both ways, and the caption is
+     * not part of it (the client area starts lower than it is wide). */
+    CHECK(wi.cxWindowBorders == wi.cyWindowBorders);
+    CHECK(wi.cxWindowBorders > 0);
+    CHECK(wi.atomWindowType != 0);
+    CHECK(wi.wCreatorVersion == 0x0500);
+    CHECK(wi.dwWindowStatus == 0 || wi.dwWindowStatus == WS_ACTIVECAPTION);
+
+    /* A cbSize that is not the structure's size: Windows answers anyway
+     * and leaves ERROR_INVALID_PARAMETER behind. */
+    memset(&wi, 0, sizeof wi);
+    wi.cbSize = 4;
+    SetLastError(0);
+    CHECK(GetWindowInfo(window, &wi));
+    CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(!GetWindowInfo(NULL, &wi));
+    CHECK(GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+
+    /* RealGetWindowClassW: the class the window was made with. */
+    name[0] = 0;
+    SetLastError(0);
+    n = RealGetWindowClassW(window, name, 64);
+    CHECK(n == wcslen(L"User32TestHooks"));
+    CHECK(wcscmp(name, L"User32TestHooks") == 0);
+    {
+        WCHAR other[64];
+        other[0] = 0;
+        CHECK(GetClassNameW(window, other, 64) == (int)n);
+        CHECK(wcscmp(other, name) == 0);
+    }
+    name[0] = 0;
+    n = RealGetWindowClassW(window, name, 3);
+    CHECK(n == 2 && wcslen(name) == 2);
+    SetLastError(0);
+    CHECK(RealGetWindowClassW(NULL, name, 64) == 0);
+    CHECK(GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+
+    /* ShowWindowAsync: posted, so the window has not changed when it
+     * answers. */
+    CHECK(!IsWindowVisible(window));
+    SetLastError(0);
+    CHECK(ShowWindowAsync(window, SW_SHOW));
+    CHECK(!IsWindowVisible(window));
+    CHECK(ShowWindowAsync(window, SW_SHOW));
+    SetLastError(0);
+    CHECK(!ShowWindowAsync(NULL, SW_SHOW));
+    CHECK(GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    {
+        /* Pumping is what applies it. */
+        MSG m;
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        CHECK(IsWindowVisible(window));
+    }
+
+    /* OpenIcon: TRUE either way, and an iconic window is restored. */
+    SetLastError(0);
+    CHECK(OpenIcon(window));
+    CHECK(!IsIconic(window));
+    ShowWindow(window, SW_MINIMIZE);
+    CHECK(OpenIcon(window));
+    CHECK(!IsIconic(window));
+    SetLastError(0);
+    CHECK(!OpenIcon(NULL));
+    CHECK(GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+
+    /* ArrangeIconicWindows: no iconic children, so nothing arranged. */
+    SetLastError(0);
+    CHECK(ArrangeIconicWindows(window) == 0);
+    CHECK(GetLastError() == 0);
+    SetLastError(0);
+    CHECK(ArrangeIconicWindows(NULL) == 0);
+    CHECK(GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+
+    /* The input queue: nothing of ours is in it. */
+    {
+        INPUT_MESSAGE_SOURCE src;
+        memset(&src, 0xcd, sizeof src);
+        SetLastError(0);
+        CHECK(GetCurrentInputMessageSource(&src));
+        CHECK(GetLastError() == 0);
+        CHECK(src.deviceType == IMDT_UNAVAILABLE);
+        CHECK(src.originId == IMO_UNAVAILABLE);
+        SetLastError(0);
+        CHECK(!GetInputState());
+        CHECK(GetLastError() == 0);
+        /* A posted message is not input. */
+        CHECK(PostMessageW(window, WM_USER + 9, 0, 0));
+        CHECK(!GetInputState());
+        {
+            MSG m;
+            CHECK(GetMessageW(&m, window, 0, 0) == 1 && m.message == WM_USER + 9);
+        }
+    }
+
+    /* A clipboard format's name in ANSI. */
+    {
+        char ansi[64];
+        UINT fmt = RegisterClipboardFormatW(L"User32TestFormatA");
+        int got;
+        CHECK(fmt >= 0xc000);
+        ansi[0] = 0;
+        SetLastError(0);
+        got = GetClipboardFormatNameA(fmt, ansi, 64);
+        CHECK(got == (int)strlen("User32TestFormatA"));
+        CHECK(strcmp(ansi, "User32TestFormatA") == 0);
+        ansi[0] = 0;
+        got = GetClipboardFormatNameA(fmt, ansi, 5);
+        CHECK(got == 4 && strlen(ansi) == 4);
+        SetLastError(0);
+        got = GetClipboardFormatNameA(CF_TEXT, ansi, 64);
+        CHECK(got == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+
+    /* A key translated to ANSI, which is ToUnicodeEx narrowed. */
+    {
+        BYTE state[256];
+        WORD out[2];
+        int got;
+        memset(state, 0, sizeof state);
+        out[0] = 0;
+        got = ToAscii('A', MapVirtualKeyW('A', MAPVK_VK_TO_VSC), state, out, 0);
+        CHECK(got == 1 && out[0] == 'a');
+        state[VK_SHIFT] = 0x80;
+        out[0] = 0;
+        got = ToAscii('A', MapVirtualKeyW('A', MAPVK_VK_TO_VSC), state, out, 0);
+        CHECK(got == 1 && out[0] == 'A');
+        memset(state, 0, sizeof state);
+        out[0] = 0;
+        got = ToAsciiEx('B', MapVirtualKeyW('B', MAPVK_VK_TO_VSC), state, out, 0,
+                        GetKeyboardLayout(0));
+        CHECK(got == 1 && out[0] == 'b');
+        /* A key that is no character at all. */
+        out[0] = 0;
+        CHECK(ToAscii(VK_SHIFT, MapVirtualKeyW(VK_SHIFT, MAPVK_VK_TO_VSC), state, out, 0) == 0);
+        CHECK(ToAscii(VK_F1, MapVirtualKeyW(VK_F1, MAPVK_VK_TO_VSC), state, out, 0) == 0);
+    }
+
+    /* Touch, which a machine without a touch screen refuses. */
+    {
+        POINTER_TOUCH_INFO ti;
+        memset(&ti, 0, sizeof ti);
+        SetLastError(0);
+        CHECK(!GetPointerTouchInfo(1, &ti));
+        CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0);
+        CHECK(!GetPointerTouchInfo(1, NULL));
+        CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+
+    CHECK(DestroyWindow(window));
+}
+
 int main(void) {
     style_bits();
     print_window();
@@ -2539,6 +2738,7 @@ int main(void) {
     children();
     icons();
     caret();
+    window_information();
     HWND zw = CreateWindowExW(0, L"User32TestHooks", L"zoom", WS_OVERLAPPEDWINDOW, 30, 40, 300, 200, NULL, NULL,
                               GetModuleHandleW(NULL), NULL);
     RECT wa, zr;
