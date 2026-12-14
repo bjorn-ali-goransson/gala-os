@@ -364,7 +364,7 @@ fn adapter(w: &mut Writer, at: usize, i: &Interface, family: u32, flags: u32) {
             flags: adapter_flags,
             mtu: i.mtu,
             if_type: i.if_type,
-            oper_status: 1, // IfOperStatusUp
+            oper_status: i.oper_status(),
             ipv6_if_index: if loopback { i.index } else { 0 },
             zone_indices: [0; 16],
             first_prefix: 0,

@@ -38,6 +38,15 @@ impl Card {
             Card::Usb(u) => u.mac,
         }
     }
+
+    /// Whether the link is up. A USB adapter's link state comes in its
+    /// NetworkConnection notifications, which gala does not read yet: up.
+    pub fn link_up(&self) -> bool {
+        match self {
+            Card::Virtio(v) => v.link_up(),
+            Card::Usb(_) => true,
+        }
+    }
 }
 
 /// The USB Ethernet adapter, as the stack sees it.

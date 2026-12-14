@@ -121,6 +121,7 @@ wow64_adv_test
 wow64_c_test
 wow64_combase_test
 wow64_crt_test
+wow64_dhcp_test
 wow64_fs_test
 wow64_gui_test
 wow64_k32_test

@@ -391,6 +391,8 @@ pub(super) struct Stack {
     dhcp: Option<SocketHandle>,
     /// The lease the DHCP client holds.
     lease: Option<super::dhcp::Lease>,
+    /// Whether the card's link was up at the last poll (`tend_link`).
+    link: bool,
     pub(super) entries: Vec<Option<Entry>>,
     /// Closed by their owner, still finishing (FIN, TIME-WAIT); removed
     /// from their set when done.
@@ -929,7 +931,9 @@ impl Stack {
                 break;
             }
         }
-        // What the DHCP client heard (a lease, or one lost).
+        // The card's link going down or coming back, then what the DHCP
+        // client heard (a lease, or one lost: also the link's loss).
+        self.tend_link(changed);
         self.tend_dhcp(changed);
         // What timers did (a handshake given up, a socket closed).
         self.tend_all();
@@ -949,6 +953,29 @@ impl Stack {
                 }
             }
         }
+    }
+
+    /// Notices the card's link going down or coming back: logs it,
+    /// reports it as an address change (the adapter's state is part of
+    /// what GetAdaptersAddresses shows), and restarts the DHCP client:
+    /// on the way down so that its lease is given up now (Windows
+    /// releases a DHCP address when the cable is pulled), on the way up
+    /// so that it asks for one at once rather than at its next retry.
+    fn tend_link(&mut self, changed: &mut Vec<u64>) {
+        let Some(eth) = self.eth.as_mut() else { return };
+        let up = eth.dev.link_up();
+        if up == self.link {
+            return;
+        }
+        self.link = up;
+        let what = if up { "link up" } else { "link down" };
+        info!("net: {what}");
+        crate::events::emit(crate::events::Category::Net, what, format_args!(""));
+        if let Some(handle) = self.dhcp {
+            eth.sockets.get_mut::<dhcpv4::Socket>(handle).reset();
+        }
+        ADDRESS_CHANGES.fetch_add(1, Ordering::AcqRel);
+        let _ = changed.try_push(ADDRESS_CHANGE_TOKEN);
     }
 
     /// Applies what the card's DHCP client reports: a lease's address
@@ -1072,6 +1099,8 @@ pub struct Ethernet {
     /// Whether the address is DHCP's (`net=dhcp`), and its lease.
     pub dhcp: bool,
     pub lease: Option<super::dhcp::Lease>,
+    /// Whether its link is up.
+    pub link: bool,
 }
 
 /// The card's configuration, if there is a card.
@@ -1088,6 +1117,7 @@ pub fn ethernet() -> Option<Ethernet> {
         dns_count: 1,
         dhcp: s.dhcp.is_some(),
         lease: s.lease,
+        link: s.link,
     };
     if e.dhcp {
         let l = s.lease;
@@ -1151,6 +1181,7 @@ pub fn start(card: Option<Card>, dhcp: bool) -> Result<(), NetError> {
         eth_mac,
         dhcp: client,
         lease: None,
+        link: true,
         entries: Vec::new(),
         lingering: Vec::new(),
         next_port: *EPHEMERAL.start(),
@@ -2187,6 +2218,7 @@ pub(super) mod testing {
             eth_mac: [0; 6],
             dhcp: None,
             lease: None,
+            link: true,
             entries: Vec::new(),
             lingering: Vec::new(),
             next_port: *EPHEMERAL.start(),

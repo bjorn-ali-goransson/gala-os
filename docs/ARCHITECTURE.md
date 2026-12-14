@@ -2387,7 +2387,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `display=virtio` | the screen is the first virtio-gpu instead of the bootloader's framebuffer (`display=fb`, the default); without one the framebuffer is used ("Plan: graphics and GPU", G1) |
 | `profile=server` | never bring up the graphical interface: nothing draws a desktop even with a screen (each session's keeps its windows, shown by none), `console=` starts no console window (ROADMAP SD) |
 | `net_echo` | start the network card and serve one TCP echo connection on port 7 (scenario `net_echo`) |
-| `net=dhcp` | the network card's address, default gateway and DNS servers from a DHCP server instead of the static 10.0.2.15/24 ("The stack"; scenario `dhcp_test`) |
+| `net=dhcp` | the network card's address, default gateway and DNS servers from a DHCP server instead of the static 10.0.2.15/24 ("The stack"; scenarios `dhcp_test`, `wow64_dhcp_test`) |
 | `afd_slow_serve=<ms>` | a socket request holds its place that much longer once its server has looked at the socket and found nothing, which widens the window a readiness change arriving in is given up on unless the place records the sweep that came by ("Sockets"): the race is then a scenario (`afd_slow_serve`) rather than something CI meets once in several runs. It slows every request that waits, so a program with timeouts of its own may give up under it rather than hang (OpenSSH does, in `sshd_forward`) |
 | `netreset=<n>` | the network card is reset under the driver after the n-th frame sent (driver recovery test) |
 | `diskreset=<n>` | the n-th disk request has the device reset under the driver just after it is posted (driver recovery test) |
@@ -10817,7 +10817,19 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   with `dhcp lease`/`dhcp lost` events. Not yet: the lease across a
   kernel handover or a snapshot's resume (the next kernel keeps the
   address and asks again from scratch), a renewal's new times (smoltcp
-  reports only a changed configuration), a link that goes down.
+  reports only a changed configuration).
+- The card's link: virtio-net's status (VIRTIO_NET_F_STATUS, the
+  configuration's `status` word; a device without the feature is always
+  up; a USB adapter is too, its NetworkConnection notifications not yet
+  read), looked at every poll (`tend_link`). A change is logged (`net:
+  link down`, `net: link up`) with a `link down`/`link up` event, counts
+  as an address change, and restarts the DHCP client: on the way down
+  so that the lease goes at once (`net: dhcp: lease lost`), as Windows
+  releases a DHCP address when the cable is pulled, on the way up so
+  that it asks again at once. A static address stays through a link
+  that goes down (Windows takes it away while the media is
+  disconnected: not copied yet). The interface records carry the link
+  (`dhcp_link_test`: QEMU's `set_link` under a pending NotifyAddrChange).
 - A `net` kernel thread polls both: every millisecond while a card
   exists (no device interrupts yet), otherwise only when smoltcp's
   timers ask or when kicked (`net::kick`, after every socket call that
@@ -11228,12 +11240,19 @@ iphlpapi asks the NSI driver, whose interface is undocumented): 80-byte
 records of index, IFTYPE, MTU, MAC length, MAC (8 bytes), IPv4 address
 (0.0.0.0 while DHCP has given none), prefix length, NetLuidIndex, the
 IPv4 default gateway (0.0.0.0: none; the static card's is QEMU's
-10.0.2.2), flags (bit 0 the address is DHCP's, bit 1 a lease is held),
+10.0.2.2), flags (bit 0 the address is DHCP's, bit 1 a lease is held,
+bit 2 the link is down: iphlpapi's OperStatus IfOperStatusDown and
+MediaConnectState disconnected),
 the DHCP server, the DNS servers' count and up to three of them (the
 static card's is 10.0.2.3), and the lease obtained and expiring (NT
-system time). The DLL and the kernel ship together: a caller with room
-for fewer bytes gets STATUS_INFO_LENGTH_MISMATCH. ws2_32's resolver
-asks the first DNS server of the card's record.
+system time). The DLLs and the kernel ship together: a caller with room
+for fewer bytes gets STATUS_INFO_LENGTH_MISMATCH, so a change of the
+record is one for each reader -- iphlpapi (`tables.rs`), ws2_32's
+resolver (the first DNS server of the card's record) and netprofm
+(`net.rs`), each of which has its own copy of the size;
+`netprofm_dhcp` is the run that shows a reader left behind (netprofm
+then says "the kernel has no interface table" and answers
+disconnected).
 
 | Index | Interface | Address | NetLuidIndex |
 |---|---|---|---|
@@ -11250,7 +11269,8 @@ heap), ConvertInterfaceLuidToNameW/NameToLuidW (`loopback_0`,
 ConvertLengthToIpv4Mask is computed; GetAdaptersInfo (`adapters.rs`,
 IP_ADAPTER_INFO in the caller's width, held to the SDK's offsets for
 both, with the lease times 32-bit on x86 as mingw's i686 headers have
-them: 640 bytes there, 704 on x64, what Windows' own GetAdaptersInfo
+them and Microsoft's documentation of the structure says for 32-bit
+platforms (`wow64_dhcp_test` reads them there): 640 bytes there, 704 on x64, what Windows' own GetAdaptersInfo
 needs per adapter, issue #57): every adapter but loopback, named by its GUID in
 braces, its MAC, address and mask, the gateway (mask 255.255.255.255),
 DHCP off, no WINS (Wine's testGetAdaptersInfo, run on Windows: no size
@@ -11263,7 +11283,7 @@ NetworkInterface lists them
 GetAdaptersInfo's DhcpEnabled, DhcpServer and lease times follow the
 record. GetAdaptersAddresses (`addresses.rs`, IP_ADAPTER_ADDRESSES_LH in
 the caller's width: 448 bytes on x64, 376 on x86, held to the SDK's
-offsets; `dhcp_test`): every adapter for AF_UNSPEC and AF_INET,
+offsets; `dhcp_test`, `wow64_dhcp_test`): every adapter for AF_UNSPEC and AF_INET,
 loopback alone for AF_INET6 (::1; the card has no IPv6), each with its
 unicast addresses (origins well known, manual or DHCP, the lease's rest
 as their lifetimes), DNS servers (not with GAA_FLAG_SKIP_DNS_SERVER),
@@ -11297,14 +11317,15 @@ IUnknown. Each CreateInstance is an object of its own, as Windows' class
 object makes one.
 
 Its three questions answer out of the interface records above: a card
-other than loopback with an address is a connection
+other than loopback with an address and its link up is a connection
 (NLM_CONNECTIVITY_IPV4_SUBNET), the same card with a default gateway
 reaches past its link and is the internet (with IPV4_LOCALNETWORK and
 IPV4_INTERNET), and no such card is NLM_CONNECTIVITY_DISCONNECTED. So
 IsConnected, IsConnectedToInternet and GetConnectivity cannot disagree,
 which is what `netprofm_test` pins -- a test cannot fix whether the
 machine it runs on has a network, but it can hold the three answers to
-each other, and they hold on Windows and on gala alike. The state is
+each other, and they hold on Windows and on gala alike; `netprofm_dhcp`
+runs it on a DHCP network and expects the internet. The state is
 asked of the kernel at every call, because a card can come up while a
 program holds the object, and a run says which state it answered
 (`netprofm.dll!the network is ...`), so a log reads without the program
@@ -11796,7 +11817,8 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
 
 - It reads a release tar (by default `C:\gala\release.tar`): the
   release tree `cargo xtask release-tree` makes (kernel, system DLLs,
-  Limine, the sealed config with an empty command line, the manifest),
+  Limine, the sealed config with the command line `net=dhcp`, the
+  manifest),
   as ustar (`setup::tar`: checksums checked, regular files).
 - Through Windows' disk IOCTLs ("Disk"): IOCTL_DISK_CREATE_DISK (GPT, a
   new disk GUID, 128 entries), IOCTL_DISK_SET_DRIVE_LAYOUT_EX with an EFI
@@ -11810,7 +11832,7 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   release makes the same volume), then both are flushed.
 - C: is not written: the first boot from the disk formats it. A machine
   whose disk has gala's C: partition keeps C: without `persist` on its
-  command line (`persist::installed`, logged), as a release's is empty.
+  command line (`persist::installed`, logged), as a release's has none.
 - Without `--erase` nothing is written. Each step is printed (`gala
   setup: disk partitioned: ...`, `EFI system partition written: FAT32,
   N files, M of T MiB`, `done: ...`). Exit codes: 0, 1 usage, 4 failed

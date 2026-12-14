@@ -33,9 +33,11 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 /// The kernel's class and record (kernel/src/nt/sysinfo.rs).
 const GALA_NETWORK_INTERFACES: u32 = 0x6761_0001;
 const RECORD: usize = 80;
-/// The record's flags: the address is DHCP's; a lease is held.
+/// The record's flags: the address is DHCP's; a lease is held; the
+/// link is down.
 const FLAG_DHCP: u32 = 1;
 const FLAG_LEASE: u32 = 2;
+const FLAG_LINK_DOWN: u32 = 4;
 
 const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
 pub const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
@@ -60,7 +62,7 @@ pub struct Interface {
     pub luid_index: u32,
     /// The IPv4 default gateway (0.0.0.0: none).
     pub gateway: [u8; 4],
-    /// FLAG_DHCP, FLAG_LEASE.
+    /// FLAG_DHCP, FLAG_LEASE, FLAG_LINK_DOWN.
     pub flags: u32,
     pub dhcp_server: [u8; 4],
     pub dns: [[u8; 4]; 3],
@@ -102,6 +104,12 @@ impl Interface {
     /// Whether the address is DHCP's (DhcpEnabled, the origins).
     pub fn dhcp(&self) -> bool {
         self.flags & FLAG_DHCP != 0
+    }
+
+    /// IF_OPER_STATUS: IfOperStatusUp (1), or IfOperStatusDown (2) while
+    /// its link is down (a cable pulled: Windows' "Media disconnected").
+    pub fn oper_status(&self) -> u32 {
+        if self.flags & FLAG_LINK_DOWN != 0 { 2 } else { 1 }
     }
 
     /// Whether it has an IPv4 address (DHCP may not have given one yet).
@@ -228,9 +236,11 @@ fn if_row(i: &Interface, row: &mut [u8]) {
     if !loopback {
         row[1152] = 0b11;
     }
-    put(row, 1156, &1u32.to_le_bytes()); // OperStatus: IfOperStatusUp
+    let status = i.oper_status();
+    put(row, 1156, &status.to_le_bytes()); // OperStatus
     put(row, 1160, &1u32.to_le_bytes()); // AdminStatus: up
-    put(row, 1164, &1u32.to_le_bytes()); // MediaConnectState: connected
+    // MediaConnectState: connected (1), or disconnected (2) when down.
+    put(row, 1164, &status.to_le_bytes());
     put(row, 1184, &1u32.to_le_bytes()); // ConnectionType: dedicated
     let speed: u64 = if loopback { 1_073_741_824 } else { 1_000_000_000 };
     put(row, 1192, &speed.to_le_bytes());
