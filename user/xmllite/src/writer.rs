@@ -281,7 +281,12 @@ struct Writer {
     /// belongs in front of, and the prefix a dying encoder got through
     /// before the character that killed it.
     kept: Vec<u8>,
-    /// The mark is still to lead the stream.
+    /// The mark is still to lead the stream: the output was set and
+    /// its encoding has one. Whether it is written is the property's
+    /// value where the first bytes are encoded and not here, so that a
+    /// program which sets ByteOrderMark after the output -- the order
+    /// Word's package writer uses -- is answered by the value it set
+    /// (measured; `mark_when_set`).
     mark_due: bool,
     /// The encoder met a character the encoding has no byte for: this
     /// stream gets what is owed and nothing after it (measured).
@@ -730,13 +735,24 @@ impl Writer {
             return S_OK;
         }
         if self.mark_due {
+            // The property decides here, where the first bytes are
+            // encoded, and not at SetOutput: Windows takes
+            // ByteOrderMark after the output as well as before it (S_OK
+            // until something is written, E_ACCESSDENIED after), and
+            // writes the mark or not by the value it last took. A
+            // writer that decided at SetOutput wrote a mark Word's
+            // package writer had turned off two calls later, which is
+            // two bytes the program never asked for in front of every
+            // part it writes (ROADMAP OF).
             self.mark_due = false;
-            let mark = self.enc.mark();
-            if self.kept.try_reserve(mark.len()).is_err() {
-                self.oom = true;
-                return E_OUTOFMEMORY;
+            if self.props[PROP_BYTE_ORDER_MARK] != 0 {
+                let mark = self.enc.mark();
+                if self.kept.try_reserve(mark.len()).is_err() {
+                    self.oom = true;
+                    return E_OUTOFMEMORY;
+                }
+                self.kept.extend_from_slice(mark);
             }
-            self.kept.extend_from_slice(mark);
         }
         let Ok(text) = core::str::from_utf8(&buf) else {
             // Nothing the writer emits is anything but UTF-8, so this
@@ -1599,7 +1615,7 @@ extern "system" fn set_output(this: Obj, output: Obj) -> HResult {
             w.committable = committable;
             w.enc = enc;
             w.says = says;
-            w.mark_due = !enc.mark().is_empty() && w.props[PROP_BYTE_ORDER_MARK] != 0;
+            w.mark_due = !enc.mark().is_empty();
             if !enc.known() {
                 // Every write answers this until another output brings
                 // an encoding gala can write. Flush still answers

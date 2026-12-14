@@ -1798,6 +1798,48 @@ fn output_marks(c: &mut Checks) -> Result<(), u32> {
         c.eq(u64::from(release(o)), 0)?;
     }
 
+    // When the mark is decided: where the first bytes are written,
+    // and not at SetOutput. ByteOrderMark set after the output is taken
+    // (S_OK) and decides, both ways round; set after a write it is
+    // refused (E_ACCESSDENIED) and the mark has already gone out. This
+    // is the order Word's package writer uses -- SetOutput, then
+    // OmitXmlDeclaration and ByteOrderMark -- and a writer that decided
+    // at SetOutput put two bytes in front of every part it wrote
+    // (ROADMAP OF).
+    for (before, after, want) in [
+        (None, Some(0isize), &b"<\x00r\x00 \x00/\x00>\x00"[..]),
+        (Some(0isize), Some(1), b"\xff\xfe<\x00r\x00 \x00/\x00>\x00"),
+    ] {
+        let mut out = Out::new();
+        let o = named(c, &mut out, "utf-16")?;
+        let w = writer(c)?;
+        c.hr(set_prop(w, PROP_OMIT_XML_DECLARATION, 1), S_OK)?;
+        if let Some(v) = before {
+            c.hr(set_prop(w, PROP_BYTE_ORDER_MARK, v), S_OK)?;
+        }
+        c.hr(set_output(w, o), S_OK)?;
+        if let Some(v) = after {
+            c.hr(set_prop(w, PROP_BYTE_ORDER_MARK, v), S_OK)?;
+        }
+        c.hr(start_element(w, None, Some("r"), None), S_OK)?;
+        c.hr(end_document(w), S_OK)?;
+        c.hr(flush(w), S_OK)?;
+        c.eq(u64::from(release(w)), 0)?;
+        doc(c, "mark set after the output", &out, want)?;
+        c.eq(u64::from(release(o)), 0)?;
+    }
+
+    let mut out = Out::new();
+    let o = named(c, &mut out, "utf-16")?;
+    let w = writing_obj(c, &[(PROP_OMIT_XML_DECLARATION, 1)], o)?;
+    c.hr(start_element(w, None, Some("r"), None), S_OK)?;
+    c.hr(set_prop(w, PROP_BYTE_ORDER_MARK, 0), E_ACCESSDENIED)?;
+    c.hr(end_document(w), S_OK)?;
+    c.hr(flush(w), S_OK)?;
+    c.eq(u64::from(release(w)), 0)?;
+    doc(c, "mark off after a write", &out, b"\xff\xfe<\x00r\x00 \x00/\x00>\x00")?;
+    c.eq(u64::from(release(o)), 0)?;
+
     // The mark belongs to SetOutput and not to the output: the same
     // output set twice writes a second mark, in the middle.
     let mut out = Out::new();

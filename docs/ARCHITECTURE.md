@@ -8960,6 +8960,13 @@ parts a program can tell apart:
   with the declaration omitted writes nothing and locks nothing. A
   plain stream output never gets a byte order mark, whatever the
   ByteOrderMark property says; an output with a wide encoding does.
+  SetOutput only owes the mark: whether it is written is the
+  ByteOrderMark property's value where the first bytes are encoded, so
+  the property counts set after the output as well as before it (S_OK
+  until something is written, E_ACCESSDENIED after, and the mark has
+  gone out by then). A writer that read the property at SetOutput put
+  two bytes in front of every part a program wrote which turned the
+  mark off two calls later -- the order Word's package writer uses.
 - **The properties** are six slots read back exactly as they were set
   (MultiLanguage, Indent, ByteOrderMark, OmitXmlDeclaration,
   ConformanceLevel and an undocumented fifth that reads 0); the sixth
