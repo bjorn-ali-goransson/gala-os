@@ -11134,6 +11134,58 @@ NetworkInterface lists them
 GetAdaptersAddresses, ICMP echo and address-change notification return
 ERROR_NOT_SUPPORTED and are recorded.
 
+### The network list (netprofm.dll)
+
+`user/netprofm` is gala's netprofm.dll: the class NetworkListManager
+(netlistmgr.h's CLSID_NetworkListManager,
+{DCB00C01-570F-4A9B-8D69-199FDBA5723B}), registered in the seed as an
+in-process server and created through ole32. Word's shared code asks
+CoGetClassObject for it while it starts up, and MSO throws the
+REGDB_E_CLASSNOTREG of an unregistered class without catching it: without
+this DLL WINWORD.EXE leaves with 0x80040154 as its exit status.
+
+The object is INetworkListManager ({DCB00000-570F-4A9B-8D69-199FDBA5723B},
+not the class's own GUID), which is also what IUnknown and IDispatch come
+back on, a dual interface's vtable being one; INetworkCostManager
+({DCB00008-...}), which Windows' object also answers for, comes back on a
+tear-off holding a reference on the object, so one object has one
+IUnknown. Each CreateInstance is an object of its own, as Windows' class
+object makes one.
+
+Its three questions answer out of the interface records above: a card
+other than loopback with an address is a connection
+(NLM_CONNECTIVITY_IPV4_SUBNET), the same card with a default gateway
+reaches past its link and is the internet (with IPV4_LOCALNETWORK and
+IPV4_INTERNET), and no such card is NLM_CONNECTIVITY_DISCONNECTED. So
+IsConnected, IsConnectedToInternet and GetConnectivity cannot disagree,
+which is what `netprofm_test` pins -- a test cannot fix whether the
+machine it runs on has a network, but it can hold the three answers to
+each other, and they hold on Windows and on gala alike. The state is
+asked of the kernel at every call, because a card can come up while a
+program holds the object, and a run says which state it answered
+(`netprofm.dll!the network is ...`), so a log reads without the program
+having to say.
+
+What a network or a connection *is* -- its name, its category, when it
+was connected -- gala does not describe yet: it has a card, not a named
+network. GetNetworks and GetNetworkConnections answer an empty
+enumerator, a lookup by id fails the way Windows' fails for an id it does
+not know (E_UNEXPECTED for a network, S_FALSE for a connection), and each
+leaves a row naming what was asked for. There is no type library either,
+so GetTypeInfoCount is 0 -- IDispatch's own answer for an object without
+one -- where Windows' is 1, and a program that drives the class through
+Invoke rather than its vtable shows up as the rows it leaves.
+
+A Word start-up asks for the class 66 times and keeps the object; it asks
+the object for IConnectionPointContainer, which Windows' answers (its
+events are INetworkListManagerEvents) and gala refuses, and for an
+interface of MSO's own that Windows' object refuses too
+({E19C7100-9709-4DB7-9373-E7B518B47086}, the same one it asks mlang's
+object for); and it calls INetworkCostManager's GetCost and
+GetDataPlanStatus, which are E_NOTIMPL with a row. Word carries on past
+every one of those: a method that fails honestly is handled where a class
+that is not registered is not.
+
 ### ws2_32.dll
 
 `user/ws2_32` is gala's ws2_32 (built like kernel32): the BSD-style and

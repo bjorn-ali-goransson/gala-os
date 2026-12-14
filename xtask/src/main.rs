@@ -374,6 +374,10 @@ const USER_DLLS: &[Dll] = &[
     // tables (mlang_test; MSO asks for its class on the way to laying
     // text out).
     Dll { package: "mlang", file: "mlang.dll", exported_as: "testmlang.dll" },
+    // netprofm.dll: the Network List Manager, the class
+    // NetworkListManager (netprofm_test; Word asks for its class object
+    // while it starts up and dies of an unregistered class).
+    Dll { package: "netprofm", file: "netprofm.dll", exported_as: "testnetprofm.dll" },
     // windows.storage.dll: the Windows Runtime class
     // ProtectionPolicyManager, which Windows registers from this DLL and
     // Word's start-up asks for (combase_test).
@@ -1922,6 +1926,16 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // imported: it is here because the registry points at it.
     ("mlang_test", "mlang.dll", "Windows/System32"),
     ("mlang_test", "user/bin/mlang_test.exe", "gala"),
+    ("netprofm_test", "ntdll.dll", "Windows/System32"),
+    ("netprofm_test", "kernel32.dll", "Windows/System32"),
+    ("netprofm_test", "msvcrt.dll", "Windows/System32"),
+    ("netprofm_test", "ole32.dll", "Windows/System32"),
+    ("netprofm_test", "advapi32.dll", "Windows/System32"),
+    ("netprofm_test", "bcryptprimitives.dll", "Windows/System32"),
+    // netprofm.dll is loaded by the class CoGetClassObject asks for, not
+    // imported: it is here because the registry points at it.
+    ("netprofm_test", "netprofm.dll", "Windows/System32"),
+    ("netprofm_test", "user/bin/netprofm_test.exe", "gala"),
     ("stg_test", "ntdll.dll", "Windows/System32"),
     ("stg_test", "kernel32.dll", "Windows/System32"),
     ("stg_test", "msvcrt.dll", "Windows/System32"),
@@ -12331,6 +12345,20 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=mlang_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["mlang_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // OF: the Network List Manager (netprofm.dll) as Windows serves
+        // it -- the class object and factory, the interfaces its object
+        // answers, the three questions about this machine's network and
+        // the enumerators a program walks. Word's MSO asks
+        // CoGetClassObject for the class while it starts up and throws
+        // the REGDB_E_CLASSNOTREG of an unregistered class without
+        // catching it, which ends the process
+        // (user/netprofm_test/main.c, mingw).
+        name: "netprofm_test",
+        cmdline: "qemu_exit run=netprofm_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["netprofm_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // AG: ole32's compound files (MS-CFB) as Windows reads them --
