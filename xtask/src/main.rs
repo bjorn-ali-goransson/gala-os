@@ -1951,6 +1951,20 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // imported: it is here because the registry points at it.
     ("wbemprox_test", "wbemprox.dll", "Windows/System32"),
     ("wbemprox_test", "user/bin/wbemprox_test.exe", "gala"),
+    ("msctf_test", "ntdll.dll", "Windows/System32"),
+    ("msctf_test", "kernel32.dll", "Windows/System32"),
+    ("msctf_test", "msvcrt.dll", "Windows/System32"),
+    ("msctf_test", "ole32.dll", "Windows/System32"),
+    ("msctf_test", "oleaut32.dll", "Windows/System32"),
+    ("msctf_test", "advapi32.dll", "Windows/System32"),
+    ("msctf_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("msctf_test", "user32.dll", "Windows/System32"),
+    ("msctf_test", "gdi32.dll", "Windows/System32"),
+    ("msctf_test", "imm32.dll", "Windows/System32"),
+    // msctf.dll is loaded twice over: imported for the input scope
+    // functions, and by the class the registry points at.
+    ("msctf_test", "msctf.dll", "Windows/System32"),
+    ("msctf_test", "user/bin/msctf_test.exe", "gala"),
     ("stg_test", "ntdll.dll", "Windows/System32"),
     ("stg_test", "kernel32.dll", "Windows/System32"),
     ("stg_test", "msvcrt.dll", "Windows/System32"),
@@ -12387,6 +12401,19 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=wbemprox_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["wbemprox_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // OF: the Text Services Framework's thread manager as Windows
+        // serves it -- one per thread, the interfaces it answers, client
+        // ids, document managers with a context from birth, the context
+        // stack and the focus. Word's MSO asks CoGetClassObject for the
+        // class while it starts up and throws the REGDB_E_CLASSNOTREG of
+        // an unregistered class without catching it, which ends the
+        // process (user/msctf_test/main.c, mingw).
+        name: "msctf_test",
+        cmdline: "qemu_exit run=msctf_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["msctf_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // AG: ole32's compound files (MS-CFB) as Windows reads them --

@@ -136,6 +136,15 @@
 [\Registry\Machine\SOFTWARE\Classes\CLSID\{4DF0C730-DF9D-4AE3-9153-AA6B82E9795A}\InprocServer32]
 @=expand:%SystemRoot%\System32\shell32.dll
 "ThreadingModel"=sz:Both
+; TF_ThreadMgr (msctf.h's CLSID_TF_ThreadMgr, the Text Services
+; Framework's thread manager; Word's shared code asks for its class object
+; while it starts up, and MSO throws the REGDB_E_CLASSNOTREG of an
+; unregistered class without catching it).
+[\Registry\Machine\SOFTWARE\Classes\CLSID\{529A9E6B-6587-4F23-AB9E-9C7D683E3C50}]
+@=sz:TF_ThreadMgr
+[\Registry\Machine\SOFTWARE\Classes\CLSID\{529A9E6B-6587-4F23-AB9E-9C7D683E3C50}\InprocServer32]
+@=expand:%SystemRoot%\System32\msctf.dll
+"ThreadingModel"=sz:Both
 ; WbemLocator (wbemcli.h's CLSID_WbemLocator, WMI's locator; Word's
 ; shared code asks for its class object while it starts up, and MSO throws
 ; the REGDB_E_CLASSNOTREG of an unregistered class without catching it).
@@ -306,6 +315,15 @@
 @=sz:Known Folder Manager
 [\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{4DF0C730-DF9D-4AE3-9153-AA6B82E9795A}\InprocServer32]
 @=expand:%SystemRoot%\System32\shell32.dll
+"ThreadingModel"=sz:Both
+; TF_ThreadMgr (msctf.h's CLSID_TF_ThreadMgr, the Text Services
+; Framework's thread manager; Word's shared code asks for its class object
+; while it starts up, and MSO throws the REGDB_E_CLASSNOTREG of an
+; unregistered class without catching it).
+[\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{529A9E6B-6587-4F23-AB9E-9C7D683E3C50}]
+@=sz:TF_ThreadMgr
+[\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{529A9E6B-6587-4F23-AB9E-9C7D683E3C50}\InprocServer32]
+@=expand:%SystemRoot%\System32\msctf.dll
 "ThreadingModel"=sz:Both
 ; WbemLocator (wbemcli.h's CLSID_WbemLocator, WMI's locator; Word's
 ; shared code asks for its class object while it starts up, and MSO throws

@@ -150,6 +150,31 @@ pub fn missing(function: &[u8], detail: u64) {
     unsafe { GalaRecordMissing(function.as_ptr(), function.len(), 2, detail) };
 }
 
+/// A row naming a class gala could not serve: `<what>
+/// {XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`. A program that dies of
+/// REGDB_E_CLASSNOTREG says nothing about which class it wanted -- MSO
+/// throws the status and no more -- so the CLSID belongs in the row
+/// rather than in a detail that only carries its first dword (which it
+/// still carries, so a row stays searchable by number).
+pub fn missing_class(what: &[u8], g: &Guid) {
+    let mut row = [0u8; 128];
+    let mut n = 0;
+    for &b in what.iter().chain(b" ") {
+        if n < row.len() {
+            row[n] = b;
+            n += 1;
+        }
+    }
+    for unit in guid_text(g) {
+        if n < row.len() {
+            // guid_text is ASCII by construction.
+            row[n] = unit as u8;
+            n += 1;
+        }
+    }
+    missing(&row[..n], u64::from(u32::from_le_bytes([g[0], g[1], g[2], g[3]])));
+}
+
 /// A row for an answer gala did give ("reached"), so a program's path
 /// through COM is in the ledger even where nothing is missing.
 pub fn reached(what: &[u8], detail: u64) {

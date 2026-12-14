@@ -14477,6 +14477,65 @@ then riched20.dll).
     bound; and, in the state dump, the mutex and key a thread stopped
     in the service waits for.
 
+### The Text Services Framework (msctf.dll)
+
+`user/msctf` is gala's msctf.dll. Besides the input scope functions (the
+"Other DLLs" list), it serves the class TF_ThreadMgr (msctf.h's
+CLSID_TF_ThreadMgr, {529A9E6B-6587-4F23-AB9E-9C7D683E3C50}), registered
+in the seed as an in-process server: the class Word asks for after WMI's
+locator, in the same MSO helper that throws REGDB_E_CLASSNOTREG without
+catching it.
+
+gala has no text services -- no input method, no handwriting, no speech
+-- so nothing here ever calls a program back. What it does have is the
+bookkeeping a program's own code depends on while it starts up and while
+its windows come and go, which a text-less Windows answers the same way
+(`msctf_test` holds gala to every answer below, measured on Windows
+first):
+
+- **One manager per thread.** Two creations on one thread are one
+  object; the thread's manager lives in a TLS slot and the slot is
+  cleared as its last reference goes.
+- **What it answers.** ITfThreadMgr and ITfThreadMgrEx on the object
+  itself (one vtable: the Ex interface derives from the other, so its
+  first fourteen slots are the same), and ITfSource, ITfKeystrokeMgr,
+  ITfMessagePump, ITfCompartmentMgr and ITfUIElementMgr as tear-offs --
+  vtable fields inside the object, so one object still has one IUnknown.
+  IDispatch and IMarshal are refused, as Windows refuses them.
+- **Client ids.** Activate hands the thread one non-zero id and answers
+  with it every time. Windows' id depends on what the program did before
+  (measured: 32 twice in one order, zero twice in another), so no
+  program can be relying on a particular value; the test checks only
+  that the call succeeds.
+- **Document managers.** CreateDocumentMgr makes one, and a thread may
+  have 32 before the table is full (a row says so, and Word's start-up
+  uses a handful). EnumDocumentMgrs walks the live ones.
+- **A context from birth.** A fresh document manager already has one
+  context, which is both its top and its base, while EnumContexts over
+  it is empty: that enumerator walks what a program pushed. Push stacks
+  up to eight; Pop without TF_POPF_ALL leaves the last pushed context
+  alone and fails, as Windows' does.
+- **The focus.** GetFocus before any SetFocus is S_FALSE with nothing
+  handed back; after SetFocus it is the document manager that was set,
+  with a reference. IsThreadFocus is no: no thread of a program holds
+  the input focus for a text service that is not there.
+- **The message pump.** ITfMessagePump's four calls are user32's own
+  GetMessage and PeekMessage, with nothing ever eaten by a text service,
+  so a program that pumps its messages through TSF keeps running.
+
+Everything a text service would be needed for -- key event sinks,
+compartments, UI elements, function providers, edit sessions, selections,
+properties -- records what was asked and answers E_NOTIMPL. ITfSource's
+AdviseSink is the exception worth naming: it records the IID advised and
+hands back a cookie, so the log names the notification the program
+expected and UnadviseSink has something to take back. That is what makes
+the gap legible: a program that needs more than bookkeeping says in the
+log exactly which half of TSF it wanted.
+
+Where Windows diverges and gala cannot follow, the test says so instead
+of checking it: after SetFocus(NULL) Windows' GetFocus still hands back a
+document manager, which gala would have to invent one to match.
+
 ### mlang (Multi Language Support)
 
 What Office's shared code asks for on the way to laying text out: which
@@ -16383,8 +16442,8 @@ stations and desktops a program creates are refused until stage 3).
   it answers and what it refuses.
 - msctf (`user/msctf`): SetInputScope and SetInputScopes, S_OK for a
   window and without effect (no text services to read them; Delphi's
-  VCL calls them on its edit controls); the TSF COM objects are not
-  provided (`user32_test`).
+  VCL calls them on its edit controls) (`user32_test`). The class
+  TF_ThreadMgr is served too: "The Text Services Framework" above.
 - advapi32: trustees and BuildSecurityDescriptorW, AddMandatoryAce,
   GetSecurityDescriptorSacl.
 - userenv's group policy notifications; netapi32's join and DS role (a

@@ -348,7 +348,7 @@ pub extern "system" fn CoGetClassObject(
         return options_factory_query((&raw const OPTIONS_FACTORY) as usize, iid, out);
     }
     let Some(path) = inproc_server(&clsid_value) else {
-        missing(b"ole32.dll!CoGetClassObject(class not registered)", detail);
+        crate::missing_class(b"ole32.dll!CoGetClassObject(class not registered)", &clsid_value);
         return REGDB_E_CLASSNOTREG;
     };
     // SAFETY: a NUL-terminated path and export name.
