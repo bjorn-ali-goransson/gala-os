@@ -470,6 +470,30 @@ struct Reader {
     /// Whether the reader has an input at all: SetInput(NULL) leaves it
     /// Initial, like a stream, with nothing to read.
     has_input: bool,
+    /// The input stream, held from SetInput until a read takes the
+    /// document out of it. XmlLite reads nothing at SetInput -- it asks
+    /// the input for IXmlReaderInput, then for IStream, and stops there
+    /// -- and from the first read on asks the stream for 4000 bytes at
+    /// a time as the caller walks the document (measured). A program
+    /// that sets an input and never reads therefore gets its stream
+    /// back where it left it, which is what Word's package layer counts
+    /// on: it hands a part over, asks the reader for the node it stands
+    /// on, never reads, and then reads the part itself (ROADMAP OF).
+    stream: Obj,
+    /// The document has been taken out of [`Reader::stream`], so no
+    /// read asks it for more. The stream itself is held until the input
+    /// is replaced or given up, which is when XmlLite lets it go: it
+    /// keeps its reference for as long as the stream is the input, and
+    /// not merely until it has read it (measured).
+    stream_read: bool,
+    /// The document's first element has been named in the ledger. A run
+    /// leaves the byte count of every document a program hands over, and
+    /// a count alone does not say which document it was: the root
+    /// element's name and namespace do, and they are what a transcript
+    /// is compared against (the parts of a Word package are one named
+    /// case each in `user/xmllite_test`). One row a document, deduped by
+    /// the ledger, so documents of a kind collapse into one.
+    named: bool,
     /// A document that did not decode, which the first read answers
     /// (SetInput took the input and said S_OK).
     pending: Option<gala_xml::Error>,
@@ -508,6 +532,9 @@ impl Reader {
             multi_language: core::ptr::null_mut(),
             resolver: core::ptr::null_mut(),
             has_input: false,
+            stream: core::ptr::null_mut(),
+            stream_read: false,
+            named: false,
             pending: None,
             input_bytes: 0,
         }
@@ -546,10 +573,23 @@ impl Reader {
         self.node = Node::default();
         self.attr = None;
         self.attr_names = 0;
-        self.kept = Vec::new();
+        // What the caller was handed stays where it is: a string the
+        // reader gave out is still readable after the input is replaced,
+        // and goes only when the next document is read -- measured on
+        // Windows' reader, whose buffer is written over in place at that
+        // read (the pointer itself never moves). A program that keeps a
+        // part name it took from one document while it opens the next
+        // reads its own text there, and MSO keeps such strings.
         self.open = Vec::new();
         self.drop_end = false;
         self.has_input = false;
+        // The input is given up here, which is where its stream's
+        // reference goes back -- read or not, and a stream that was
+        // never read goes back untouched.
+        let stream = core::mem::replace(&mut self.stream, core::ptr::null_mut());
+        release_of(stream);
+        self.stream_read = false;
+        self.named = false;
         self.pending = None;
         self.input_bytes = 0;
     }
@@ -890,9 +930,10 @@ fn stream_of(input: Obj) -> Result<Obj, HResult> {
 /// The document's bytes, read from the stream until it gives nothing
 /// (ISequentialStream::Read, slot 3 of IStream's vtable too).
 fn read_all(stream: Obj) -> Result<Vec<u8>, HResult> {
-    /// What one read asks for. A document shorter than this is two
-    /// reads: its bytes, then none.
-    const CHUNK: usize = 64 << 10;
+    /// What one read asks for, which is what XmlLite asks for
+    /// (measured: 4000 bytes a read, however long the document). A
+    /// document shorter than this is two reads: its bytes, then none.
+    const CHUNK: usize = 4000;
     let mut bytes: Vec<u8> = Vec::new();
     loop {
         let had = bytes.len();
@@ -911,7 +952,7 @@ fn read_all(stream: Obj) -> Result<Vec<u8>, HResult> {
         };
         bytes.truncate(had + (got as usize).min(CHUNK));
         if hr < 0 {
-            record_kind(b"IXmlReader::SetInput(stream read)", LEDGER_OTHER, hr as u32 as u64);
+            record_kind(b"IXmlReader::Read(stream read)", LEDGER_OTHER, hr as u32 as u64);
             return Err(hr);
         }
         if got == 0 {
@@ -989,6 +1030,7 @@ extern "system" fn release(this: Obj) -> u32 {
         let r = obj(this);
         release_of(r.multi_language);
         release_of(r.resolver);
+        release_of(r.stream);
         // SAFETY: the last reference; nothing uses the object after.
         unsafe { free_box(this as *mut Reader) };
     }
@@ -1009,28 +1051,51 @@ extern "system" fn set_input(this: Obj, input: Obj) -> HResult {
         Ok(stream) => stream,
         Err(hr) => return hr,
     };
-    let bytes = match read_all(stream) {
-        Ok(bytes) => bytes,
-        Err(hr) => return hr,
-    };
-    // The document a program handed the reader, and how much of it: the
-    // writer records the bytes it hands over, and without this the
-    // reader's successful parses leave nothing behind, so a program that
-    // read a document and then called it corrupt could not be told from
-    // one that never got the bytes.
-    record_kind(b"IXmlReader::SetInput", LEDGER_REACHED, bytes.len() as u64);
-    r.input_bytes = bytes.len();
-    match gala_xml::decode(&bytes) {
-        Ok(text) => r.text = text,
-        // Bytes that are not the encoding they are taken for: the input
-        // is taken all the same, and the first read is what answers for
-        // them (measured).
-        Err(e) => r.pending = Some(e),
-    }
+    // The stream is kept and not read: see `Reader::stream`. The
+    // reference QueryInterface gave is the one the reader holds.
+    r.stream = stream;
     r.scan = if r.fragment() { Scan::new().allow_fragment() } else { Scan::new() };
     r.has_input = true;
     r.state = STATE_INITIAL;
     S_OK
+}
+
+/// The document, out of the stream SetInput kept, where a read needs it;
+/// `Ok(())` where there is nothing to take (it has been taken already,
+/// or the input was given up). The bytes a program handed over are
+/// recorded here, where they are read: the writer records the bytes it
+/// hands over, and without this a program that read a document and then
+/// called it corrupt could not be told from one that never got the
+/// bytes.
+///
+/// Everything the whole document costs -- the bytes, the decoded text --
+/// is taken at once, where XmlLite takes 4000 bytes at a time as the
+/// caller walks: the difference a program can see is how much of its
+/// stream has been read part way through a document, and the test
+/// measures both counts.
+fn take_input(r: &mut Reader) -> Result<(), HResult> {
+    if r.stream.is_null() || r.stream_read {
+        return Ok(());
+    }
+    // Taken once, whatever comes of it: a stream that refused to be read
+    // is not asked again, since the read state answers for it from here
+    // on. The reference stays with the input (see `Reader::stream_read`).
+    r.stream_read = true;
+    // The strings of the document before this one go here, not at
+    // SetInput (see `Reader::reset`).
+    r.kept = Vec::new();
+    r.attr_names = 0;
+    let bytes = read_all(r.stream)?;
+    record_kind(b"IXmlReader::Read(the document's bytes)", LEDGER_REACHED, bytes.len() as u64);
+    r.input_bytes = bytes.len();
+    match gala_xml::decode(&bytes) {
+        Ok(text) => r.text = text,
+        // Bytes that are not the encoding they are taken for: the input
+        // is taken all the same, and this read is what answers for them
+        // (measured).
+        Err(e) => r.pending = Some(e),
+    }
+    Ok(())
 }
 
 extern "system" fn get_property(this: Obj, property: u32, value: *mut isize) -> HResult {
@@ -1157,6 +1222,14 @@ extern "system" fn set_property(this: Obj, property: u32, value: isize) -> HResu
 
 extern "system" fn read(this: Obj, ty: *mut u32) -> HResult {
     let r = obj(this);
+    // The document is taken from the stream here, at the first read that
+    // needs it, and a stream that refuses to be read answers that read.
+    if let Err(hr) = take_input(r) {
+        r.state = STATE_ERROR;
+        r.failed = hr;
+        put(ty, NODE_NONE);
+        return hr;
+    }
     let hr = if !r.has_input {
         // A reader that has no input: XmlLite faults here, so there is
         // no behaviour to match and gala answers that there is nothing.
@@ -1173,6 +1246,21 @@ extern "system" fn read(this: Obj, ty: *mut u32) -> HResult {
             _ => r.step(),
         }
     };
+    // The document, named by the element it opens with: the row the
+    // bytes left says how much arrived and this says what it was.
+    if hr == S_OK && !r.named && r.node.ty == NODE_ELEMENT {
+        r.named = true;
+        // The element the read made is the one the scan has on its
+        // stack, where its names are still text.
+        let says = match r.open.first() {
+            Some((ns, qname, _)) if !ns.is_empty() => {
+                alloc::format!("<{qname}> of {} bytes in {ns}", r.input_bytes)
+            }
+            Some((_, qname, _)) => alloc::format!("<{qname}> of {} bytes", r.input_bytes),
+            None => alloc::format!("of {} bytes", r.input_bytes),
+        };
+        record_head("IXmlReader::Read(the document)", &says, LEDGER_REACHED, r.input_bytes as u64);
+    }
     put(ty, r.node.ty);
     hr
 }

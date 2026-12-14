@@ -8710,24 +8710,41 @@ and every byte it writes is measured against Windows' writer.
   parses nothing (recorded), and MaxEntityExpansion is enforced by
   neither reader -- Windows expands past it and reports nothing, and
   gala keeps the value and does the same.
-- **The input**: `SetInput` asks the object for IStream and then
-  ISequentialStream (anything else is E_NOINTERFACE, recorded) and
-  reads it whole in 64 KiB calls until one gives nothing, which is what
-  Windows' reader does too -- measured: QueryInterface and Read, no
-  Seek, no AddRef or Release, so a program may hand it a stream that can
-  do no more. XmlLite reads the document as its caller pulls nodes;
-  gala's scanner works on the whole text, so SetInput decodes it there
-  and then -- but bytes that are not the encoding they are taken for
-  are answered by the **first Read**, which is where Windows answers
-  for them (WC_E_XMLCHARACTER: a character XML does not allow, not an
-  encoding it cannot read), and not by SetInput, which is S_OK and
-  leaves the reader Initial. `SetInput(NULL)` takes the input away and
+- **The input**: `SetInput` asks the object for IXmlReaderInput's own
+  IID first, then IStream, then ISequentialStream (anything else is
+  E_NOINTERFACE, recorded), and **reads nothing**: it keeps the
+  stream's reference and answers S_OK with the seek pointer where it
+  found it. The document is taken by the first read that needs it, in
+  4000-byte calls until one gives nothing. All of that is Windows'
+  reader, measured with a stream of gala's own that logs what is asked
+  of it: the QueryInterface pair at SetInput with no Read and no Seek,
+  the first Read asking for 4000 bytes, and a document of 11,997 bytes
+  taken in 4000, 4000, 3997 and 0 as the walk reaches it. A program may
+  hand the reader a stream it has not filled yet, and one that can
+  neither seek nor be referenced. The reference is let go when the
+  input is replaced -- not when the bytes have been taken, and not when
+  the reader itself is released (measured). gala's scanner works on the
+  whole text, so the first read decodes it all at once, but bytes that
+  are not the encoding they are taken for are answered by that **same
+  first Read**, which is where Windows answers for them
+  (WC_E_XMLCHARACTER: a character XML does not allow, not an encoding
+  it cannot read), and not by SetInput, which is S_OK and leaves the
+  reader Initial. `SetInput(NULL)` takes the input away and
   leaves the reader Initial -- not Closed, measured -- with the
   properties it was given, and SetInput again starts it over. A reader
   has no base URI either way, and `GetBaseUri` says so the way Windows'
   does: S_OK and an empty string, in every state, never a refusal -- a
   refusal that leaves the caller's pointer alone hands a program its own
   stack where a URI was meant to be (measured).
+- **What a run says a program read**: the bytes of every document a
+  program hands over are recorded as they are taken, and the first
+  element of each names it -- `IXmlReader::Read(the document) <Types> of
+  1312 bytes in http://schemas.openxmlformats.org/package/2006/content-types`
+  -- because a byte count alone cannot be compared against anything. One
+  row a document, deduped by the ledger, so documents of a kind collapse
+  into one: a Word launch leaves five (`<Rules>`, `<Apps>`,
+  `<Metadata>`, `<Types>`, `<Relationships>`), which is how a part that
+  a test does not cover is found at all.
 - **The nodes** (`reader.rs`): each Read hands out one node -- the XML
   declaration (type 17, `version` and `encoding` its attributes), white
   space (13), a comment (8), an element (1), text (3), a CDATA section

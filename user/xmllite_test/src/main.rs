@@ -1060,6 +1060,27 @@ fn run() -> Result<u32, u32> {
     c.eq(u64::from(stream.reads), 2)?;
     c.ok(stream.used & used::STREAM_IID != 0, u64::from(stream.used))?;
 
+    // What SetInput does to the stream: nothing at all. XmlLite asks the
+    // input for an IID of its own and then for IStream, keeps that
+    // reference, and reads not a byte until a read needs one -- so a
+    // program that sets an input and reads nothing gets its stream back
+    // where it left it. Word's package layer counts on exactly that: it
+    // hands a part over, asks the reader for the node it stands on,
+    // never reads, and reads the part itself (ROADMAP OF). The stream
+    // stays alive to the end of this function, since the reader holds
+    // it until the next input replaces it.
+    let mut untouched = Stream::new(DOC);
+    c.hr(call!(reader, SET_INPUT, fn(Obj) -> HResult, untouched.obj()), S_OK)?;
+    c.eq(u64::from(untouched.reads), 0)?;
+    c.eq(untouched.pos as u64, 0)?;
+    c.ok(untouched.used & used::STREAM_IID != 0, u64::from(untouched.used))?;
+    // And the first read is what takes it.
+    let mut ty = 0xdead_beefu32;
+    c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
+    c.eq(u64::from(ty), u64::from(NODE_XML_DECLARATION))?;
+    c.ok(untouched.reads >= 1, u64::from(untouched.reads))?;
+    c.ok(untouched.pos > 0, untouched.pos as u64)?;
+
     // Documents that are not well formed: the Read that meets the error
     // answers it, and the reader then stays in the Error read state.
     // Setting the input again is what starts it over, which every entry
@@ -1240,6 +1261,28 @@ mod lifetime {
         c.text(value, value_len, "urn:d")?;
         c.text(local, local_len, "xmlns")?;
         c.text(el, el_len, "r")?;
+
+        // And past the input being replaced, which is the boundary a
+        // program crosses when it opens the next part of a package
+        // while it still holds a name out of this one: another document
+        // is set, and until it is read the strings of this one still
+        // read (measured on Windows' reader, whose buffer the next read
+        // writes over in place).
+        let mut next = Stream::new(b"<other k=\"v\"><e/></other>");
+        c.hr(call!(reader, SET_INPUT, fn(Obj) -> HResult, next.obj()), S_OK)?;
+        c.text(value, value_len, "urn:d")?;
+        c.text(local, local_len, "xmlns")?;
+        c.text(el, el_len, "r")?;
+        // The reader itself is a reader with an input and nothing read:
+        // its own answers are the empty ones, not the document before.
+        let (hr, p, p_len) = string(reader, GET_LOCAL_NAME);
+        c.hr(hr, S_OK)?;
+        c.text(p, p_len, "")?;
+        c.hr(call!(reader, READ, fn(*mut u32) -> HResult, &mut ty), S_OK)?;
+        c.eq(u64::from(ty), u64::from(NODE_ELEMENT))?;
+        let (hr, el2, el2_len) = string(reader, GET_LOCAL_NAME);
+        c.hr(hr, S_OK)?;
+        c.text(el2, el2_len, "other")?;
 
         c.eq(u64::from(call!(reader, RELEASE, fn() -> u32,)), 0)
     }
