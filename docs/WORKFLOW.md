@@ -2536,6 +2536,17 @@ and does not count):
   rows with no lookup row of their own are listed apart -- a lookup made
   through ntdll's LdrGetProcedureAddress instead of GetProcAddress, or a
   log older than the lookup rows, neither of which records a caller.
+- **A program whose first run is not this run.** A scenario that
+  starts a program the guest has never run interactively gets that
+  program's first-run experience, not its ordinary one: Office puts
+  its privacy wizard up and then will not close while that dialog is
+  open. Put the machine in the state the measurement wants with
+  `regset.exe` in `run=` before the program (`<key> <name>
+  dword:N|sz:text`, repeated), the way `office_word` marks Office's
+  first run done, and read the values to set off a real Windows
+  machine where that first run has happened rather than guessing
+  them. Each value it sets leaves a line in the log.
+
 - **When a dump's rows are named `?full` or `?user`**, the run had more
   distinct gaps than the ledger keeps: those two count, per kind, the
   records that found no room and the names it could not keep

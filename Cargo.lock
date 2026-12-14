@@ -2200,6 +2200,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "regset"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "reparse_test"
 version = "0.1.0"
 

@@ -4136,6 +4136,7 @@ const USER_PROGRAMS: &[&str] = &[
     "uac_manifest_test",
     "combase_test",
     "consolerun",
+    "regset",
     "reparse_test",
 ];
 
@@ -15687,8 +15688,16 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // OF, GR).
         name: "office_word",
         cmdline: "qemu_exit persist as=system hook=window/winword:12=shot+2 \
-                  run=consolerun.exe \
-                  args=%22C:\\Program%20Files\\Microsoft%20Office\\root\\Office16\\\
+                  run=regset.exe,consolerun.exe \
+                  args=HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\General%20\
+                  ShownFirstRunOptin%20dword:1%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\General%20\
+                  FirstRun%20dword:0%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Word\\Options%20\
+                  FirstRun%20dword:0%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Word\\Options%20\
+                  FirstRunOnRTM%20dword:0,\
+                  %22C:\\Program%20Files\\Microsoft%20Office\\root\\Office16\\\
                   WINWORD.EXE%22%20/t%22C:\\Program%20Files\\Microsoft%20Office\\root\\\
                   Office16\\1033\\QuickStyles\\Default.dotx%22 \
                   dump=C:/Users/Public,C:/Windows/Temp,\
@@ -15699,13 +15708,19 @@ const BASE_SCENARIOS: &[Scenario] = &[
                   C:/gala/reports",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
+            // Word's first run is marked done before it starts, as a
+            // machine someone has run Word on carries it: else Word
+            // puts its privacy wizard up and will not close while that
+            // dialog is open.
+            r#"regset: HKCU\Software\Microsoft\Office\16.0\Common\General\ShownFirstRunOptin = dword:1"#,
+            r#"regset: HKCU\Software\Microsoft\Office\16.0\Word\Options\FirstRun = dword:0"#,
             "consolerun: started pid ",
             // The hook is armed before Word runs, so a run that comes
             // back with no picture of Word's windows is a run where no
             // window went up -- not one where nobody asked.
             "hook: armed: window shown -> screendump",
             "xtask: screen ok",
-            "consolerun.exe (pid 4) exited with status 0x00000000",
+            "consolerun.exe (pid 12) exited with status 0x00000000",
         ],
     },
     Scenario {
@@ -15724,7 +15739,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "consolerun: started pid ",
             "xtask: screen ok",
-            "consolerun.exe (pid 4) exited with status 0x00000000",
+            "consolerun.exe (pid 12) exited with status 0x00000000",
         ],
     },
     Scenario {
