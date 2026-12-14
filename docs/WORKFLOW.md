@@ -331,7 +331,7 @@ alone prints the usage.
 | `serve <scenario> [port]` | boot a network scenario and keep it running ("Serving to a browser", "SSH into a running gala") |
 | `um-test` | the program scenarios that `runs_in_um`, in gala-um |
 | `galavm-test <a,b,c>` | the named scenarios on galavm, gala's own virtual machine program, instead of QEMU (KVM only; no screen, disk or network yet: ARCHITECTURE "galavm"); a failure prints the serial log, its addresses named and the triage, and leaves `target/galavm/<name>.log`, `.events.jsonl` and `.phases.log` (the last phases are shown when the machine ended other than by the kernel's exit) |
-| (Windows) `cargo build --release -p galavm` | `galavm.exe`, the Windows Hypervisor Platform backend; `galavm.exe --probe` says whether WHP can run it here (or what to turn on), `galavm.exe --tree <tree>` boots a tree as on Linux (CI keeps `galavm-hello-tree` and `galavm-windows` as artifacts) |
+| (Windows, PowerShell) `$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER='link.exe'; $env:RUSTFLAGS='-D warnings'; cargo build --release -p galavm` | `galavm.exe` (the two variables: "Building galavm.exe" under "Things that are easy to get wrong"), the Windows Hypervisor Platform backend; `galavm.exe --probe` says whether WHP can run it here (or what to turn on), `galavm.exe --tree <tree>` boots a tree as on Linux (CI keeps `galavm-hello-tree` and `galavm-windows` as artifacts) |
 | `um-test --interp [filter]` | the same programs with their code interpreted (`um --interp`): the ratchet `INTERP_PROGRAMS`, or what the filter names |
 | `x64emu-decode-check [file...]` | the x86-64 interpreter's decoder against objdump on every instruction of gala's own x64 and x86 binaries in user/bin ("The x86-64 interpreter") |
 | `wasm`, `wasm-test [filter]`, `wasm-serve [--port N] [--run=<program>.exe] [--check]`, `wasm-page <dir>` | gala in WebAssembly: build the module, run its scenarios in Node, serve the page to a browser (`--run=`: with those programs' bundle; `--check`: in Playwright's Chromium), write the page bundle the website publishes ("gala in WebAssembly", "The website") |
@@ -6714,6 +6714,21 @@ programs", harness ones under "Scenarios", FlaUI's under "FlaUI".
   `global_asm!`) cannot use label differences in memory operands with
   Intel syntax: keep such sequences fixed-length and check the bytes
   with `llvm-objdump -d --triple=i386`.
+
+### Building galavm.exe
+
+- **A host program built on Windows is linked freestanding unless told
+  otherwise**: `.cargo/config.toml`'s `[target.x86_64-pc-windows-msvc]`
+  section (rust-lld, `/NODEFAULTLIB`, `/ENTRY:mainCRTStartup`) is for
+  the freestanding test programs, but on a Windows host that triple is
+  also the host's, so it reaches `galavm` and every build script it
+  compiles, and the link fails with `undefined symbol: mainCRTStartup`,
+  `__CxxFrameHandler3`, `memcpy`. Cargo gives a host build no section
+  of its own (that is nightly's `-Zhost-config`), so the build replaces
+  both: `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=link.exe` (MSVC's
+  linker, which rustc finds itself) and `RUSTFLAGS` set to anything
+  (the variable, when set, replaces the target's `rustflags`; `-D
+  warnings` is what CI's Windows job sets).
 
 ### Windows behaviour gala must copy
 

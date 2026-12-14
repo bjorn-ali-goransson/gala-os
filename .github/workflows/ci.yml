@@ -540,6 +540,13 @@ jobs:
         shell: pwsh
         # Built and linted here; the hosted runner has no hypervisor to run a
         # machine on, so --probe only reports what it finds (in the summary).
+        # A host program: .cargo/config.toml links x86_64-pc-windows-msvc
+        # freestanding (no CRT) for the test programs, and on Windows that
+        # target is the host's, build scripts included; these two replace
+        # its linker and its flags (WORKFLOW "Building galavm.exe").
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: link.exe
+          RUSTFLAGS: -D warnings
         run: |
           cargo clippy -p galavm -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit 1 }
