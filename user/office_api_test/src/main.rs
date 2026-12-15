@@ -2075,8 +2075,8 @@ fn imm(c: &mut Checks) -> Result<(), u32> {
         // The IME window of a thread whose IME is disabled above:
         // none, for the NULL window and for a handle that is no
         // window (measured on Windows in that order).
-        c.eq((ImmGetDefaultIMEWnd(0) as u64).into(), 0)?;
-        c.eq((ImmGetDefaultIMEWnd(0x1234) as u64).into(), 0)?;
+        c.eq(ImmGetDefaultIMEWnd(0) as u64, 0)?;
+        c.eq(ImmGetDefaultIMEWnd(0x1234) as u64, 0)?;
     }
     Ok(())
 }
