@@ -367,7 +367,7 @@ pub fn write<E>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::string::ToString;
@@ -375,7 +375,7 @@ mod tests {
 
     /// A reader of what `write` makes, from the specification (apart
     /// from the writer): files by their long (or short) names.
-    fn read(image: &[u8]) -> BTreeMap<std::string::String, Vec<u8>> {
+    pub(crate) fn read(image: &[u8]) -> BTreeMap<std::string::String, Vec<u8>> {
         let u16_at = |at: usize| u16::from_le_bytes([image[at], image[at + 1]]);
         let u32_at = |at: usize| u32::from_le_bytes(image[at..at + 4].try_into().unwrap());
         let spc = image[13] as usize;

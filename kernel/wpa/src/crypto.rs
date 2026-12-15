@@ -5,7 +5,7 @@
 //! - [`prf_sha1`]: the PRF of 802.11-2020 12.7.1.2 (PRF-384, PRF-512);
 //! - [`kdf_sha256`]: the KDF of 12.7.1.7.2 with SHA-256;
 //! - [`aes_cmac`]: AES-128-CMAC (RFC 4493), the MIC of descriptor
-//!   version 3;
+//!   version 3, and over several parts ([`aes_cmac_parts`]), BIP's;
 //! - [`aes_key_wrap`] / [`aes_key_unwrap`]: RFC 3394, the Key Data of
 //!   messages 3 (12.7.2 j)).
 
@@ -15,6 +15,7 @@ use aes::{Aes128, Aes192, Aes256};
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
 use sha2::Sha256;
+use zeroize::Zeroize;
 
 /// The SHA-1 output size.
 pub const SHA1_LEN: usize = 20;
@@ -53,6 +54,8 @@ pub fn pbkdf2_hmac_sha1(password: &[u8], salt: &[u8], iterations: u32, out: &mut
             }
         }
         chunk.copy_from_slice(&t[..chunk.len()]);
+        u.zeroize();
+        t.zeroize();
     }
 }
 
@@ -122,6 +125,13 @@ impl Aes {
 
 /// AES-CMAC (RFC 4493) with a 128-bit key.
 pub fn aes_cmac(key: &[u8; 16], msg: &[u8]) -> [u8; 16] {
+    aes_cmac_parts(key, &[msg])
+}
+
+/// AES-CMAC (RFC 4493) with a 128-bit key over the concatenation of
+/// `parts`, without copying them into one buffer (BIP's AAD, frame body
+/// and zeroed MIC, 12.5.4).
+pub fn aes_cmac_parts(key: &[u8; 16], parts: &[&[u8]]) -> [u8; 16] {
     let aes = Aes::A128(Aes128::new(GenericArray::from_slice(key)));
     // Subkeys (RFC 4493 2.3): L = AES(K, 0); K1 = L << 1 (xor Rb if the
     // top bit was set), K2 = K1 << 1 likewise.
@@ -139,28 +149,33 @@ pub fn aes_cmac(key: &[u8; 16], msg: &[u8]) -> [u8; 16] {
     aes.encrypt(&mut l);
     let k1 = dbl(l);
     let k2 = dbl(k1);
-    // The last block: complete ones are xored with K1, an incomplete or
-    // empty one is padded with 10* and xored with K2.
-    let n = msg.len().div_ceil(16).max(1);
-    let complete = !msg.is_empty() && msg.len().is_multiple_of(16);
+    // Every block but the last is chained as it fills: a full block is
+    // processed only once another octet follows it.
     let mut x = [0u8; 16];
-    for i in 0..n - 1 {
-        for (x, m) in x.iter_mut().zip(&msg[16 * i..16 * i + 16]) {
-            *x ^= m;
+    let mut block = [0u8; 16];
+    let mut fill = 0;
+    for &b in parts.iter().flat_map(|p| p.iter()) {
+        if fill == 16 {
+            for (x, m) in x.iter_mut().zip(&block) {
+                *x ^= m;
+            }
+            aes.encrypt(&mut x);
+            fill = 0;
         }
-        aes.encrypt(&mut x);
+        block[fill] = b;
+        fill += 1;
     }
-    let rest = &msg[16 * (n - 1)..];
-    let mut last = [0u8; 16];
-    last[..rest.len()].copy_from_slice(rest);
-    let sub = if complete {
+    // The last block: a complete one is xored with K1, an incomplete or
+    // empty one is padded with 10* and xored with K2.
+    let sub = if fill == 16 {
         k1
     } else {
-        last[rest.len()] = 0x80;
+        block[fill] = 0x80;
+        block[fill + 1..].fill(0);
         k2
     };
     for i in 0..16 {
-        x[i] ^= last[i] ^ sub[i];
+        x[i] ^= block[i] ^ sub[i];
     }
     aes.encrypt(&mut x);
     x

@@ -209,7 +209,7 @@ pub const PROGRAMS: &[Program] = &[
         package: None,
     },
     // The installer (ROADMAP IN step 4b): on an image that carries the
-    // release it installs, `gala setup`'s questions in a console window,
+    // release it installs, the graphical installer (installer.exe),
     // elevated through UAC's prompt (`action::install_gala`). Its path is
     // the release, so the tile is there only when there is one to install.
     Program {

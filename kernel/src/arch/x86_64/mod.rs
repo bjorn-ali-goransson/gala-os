@@ -18,6 +18,7 @@ pub mod pci_config;
 pub mod percpu;
 mod pit;
 pub mod port;
+pub mod power;
 pub mod ps2;
 pub mod qemu;
 pub mod refclock;

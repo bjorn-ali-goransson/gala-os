@@ -271,6 +271,54 @@ const STORAGE_ACCESS_ALIGNMENT_PROPERTY: u32 = 6;
 /// FileFsSectorSizeInformation: a 512e disk).
 pub const PHYSICAL_SECTOR: u32 = 4096;
 
+/// STORAGE_PROPERTY_ID StorageDeviceProperty.
+const STORAGE_DEVICE_PROPERTY: u32 = 0;
+/// sizeof(STORAGE_DEVICE_DESCRIPTOR): its fixed part, the strings after.
+const DEVICE_DESCRIPTOR: usize = 40;
+
+/// IOCTL_STORAGE_QUERY_PROPERTY on the disk device: StorageDeviceProperty
+/// is the STORAGE_DEVICE_DESCRIPTOR of a fixed disk on bus `bus`
+/// (STORAGE_BUS_TYPE) whose product is `product` (Version 40, Size, a
+/// direct-access device, not removable; no vendor, revision or serial
+/// number: offsets of 0; the product's string after the fixed part,
+/// NUL-terminated; an empty product: none); nothing for an existence
+/// query (QueryType 1). The other properties are the volume's
+/// (`storage_property`). The model is what installers list a disk by
+/// (user/setup's `disks`).
+pub fn disk_property(input: &[u8], bus: u32, product: &str) -> Result<Vec<u8>, NtStatus> {
+    let field =
+        |at: usize| input.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let (Some(id), Some(kind)) = (field(0), field(4)) else {
+        return Err(NtStatus::INVALID_PARAMETER);
+    };
+    if id != STORAGE_DEVICE_PROPERTY {
+        return storage_property(input);
+    }
+    let mut out = Vec::new();
+    if kind == 1 {
+        return Ok(out);
+    }
+    let strings = if product.is_empty() { 0 } else { product.len() + 1 };
+    let size = (DEVICE_DESCRIPTOR + strings) as u32;
+    let product_at = if product.is_empty() { 0 } else { DEVICE_DESCRIPTOR as u32 };
+    let mut fixed = [0u8; DEVICE_DESCRIPTOR];
+    fixed[0..4].copy_from_slice(&(DEVICE_DESCRIPTOR as u32).to_le_bytes());
+    fixed[4..8].copy_from_slice(&size.to_le_bytes());
+    // DeviceType (DIRECT_ACCESS_DEVICE), its modifier, RemovableMedia and
+    // CommandQueueing are 0; then the offsets (vendor, product, revision,
+    // serial number), BusType, RawPropertiesLength.
+    for (i, v) in [0, product_at, 0, 0, bus, 0].into_iter().enumerate() {
+        fixed[12 + 4 * i..16 + 4 * i].copy_from_slice(&v.to_le_bytes());
+    }
+    let no_memory = |_| NtStatus::NO_MEMORY;
+    out.try_extend_from_slice(&fixed).map_err(no_memory)?;
+    if !product.is_empty() {
+        out.try_extend_from_slice(product.as_bytes()).map_err(no_memory)?;
+        out.try_push(0).map_err(no_memory)?;
+    }
+    Ok(out)
+}
+
 /// IOCTL_STORAGE_QUERY_PROPERTY's answer for STORAGE_PROPERTY_QUERY
 /// `input` { PropertyId, QueryType }: the access alignment descriptor
 /// (Version, Size, BytesPerCacheLine, BytesOffsetForCacheAlignment,
@@ -444,6 +492,24 @@ pub const FILE_DEVICE_DISK: u32 = 7;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disk_says_its_model() {
+        let d = disk_property(&[0; 12], 0x11, "QEMU NVMe Ctrl").unwrap();
+        let at = |i: usize| u32::from_le_bytes(d[i..i + 4].try_into().unwrap());
+        assert_eq!((at(0), at(4), d.len()), (40, 55, 55));
+        assert_eq!((at(12), at(16), at(20), at(24), at(28)), (0, 40, 0, 0, 0x11));
+        assert_eq!(&d[40..], b"QEMU NVMe Ctrl\0");
+        // No product: no string; an existence query: nothing.
+        let e = disk_property(&[0; 12], 0, "").unwrap();
+        assert_eq!((e.len(), &e[16..20]), (40, &[0u8; 4][..]));
+        assert_eq!(disk_property(&[0, 0, 0, 0, 1, 0, 0, 0], 0, "x"), Ok(Vec::new()));
+        // The alignment is the volume's answer.
+        let mut q = [0u8; 12];
+        q[0] = 6;
+        assert_eq!(disk_property(&q, 0, "x"), storage_property(&q));
+        assert_eq!(disk_property(&[0, 0], 0, "x"), Err(NtStatus::INVALID_PARAMETER));
+    }
 
     #[test]
     fn disk_ioctl_outputs() {

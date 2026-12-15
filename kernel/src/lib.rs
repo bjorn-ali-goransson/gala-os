@@ -630,6 +630,9 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     }
     // `sampleprobe`: before the programs, while nothing waits on this CPU.
     time::sample_probe();
+    // An answer file on the boot medium installs gala with no questions
+    // (ROADMAP IN step 4), before the `run=` programs.
+    run_answer_file(&info, &cmdline, handover_requests.as_ref());
     if let Some(names) = cmdline.value("run") {
         let mut args = cmdline.value("args").unwrap_or("").split(',');
         for name in names.split(',').filter(|n| !n.is_empty()) {
@@ -1609,6 +1612,69 @@ fn console_window(
     let text = core::str::from_utf8(&args[..at]).unwrap_or("");
     start_program(info, "conhost.exe", text, None);
     Some(session)
+}
+
+/// The answer file of an unattended install (user/setup's
+/// `answer::FILE_NAME`).
+const ANSWER_FILE: &str = "gala-unattend.txt";
+
+/// An unattended install (ROADMAP IN step 4; ARCHITECTURE "Installing
+/// gala onto a disk"): when the image was made with an answer file among
+/// its boot modules (Windows Setup's autounattend.xml on its medium is
+/// the model), `gala.exe setup --answer C:\<dir>\gala-unattend.txt` runs
+/// as SYSTEM, waited for, and says each step itself (`setup:` lines and
+/// events); a machine booted from its installed disk has no such module
+/// (a release carries none), so it never installs again. What it ended
+/// with is logged; `reboot = yes` restarts the machine before that.
+fn run_answer_file(
+    info: &BootInfo,
+    cmdline: &Cmdline,
+    handover_requests: Option<&nt::object::ObjectRef>,
+) {
+    let Some(module) = info.modules.find(ANSWER_FILE) else { return };
+    let mut probe = [0u8; 512];
+    if find_program(info, "gala.exe", &mut probe).is_none() {
+        error!(
+            "unattended: {} is on the boot medium but gala.exe is not: nothing runs",
+            module.path
+        );
+        return;
+    }
+    // Its directory on C: (nt::file::add_boot_file's: `gala` if none).
+    let dir = if module.cmdline.is_empty() { "gala" } else { module.cmdline };
+    let mut path = [0u8; 300];
+    let mut w = Cursor { buf: &mut path, at: 0 };
+    let written = core::fmt::write(&mut w, format_args!("C:\\{dir}\\{ANSWER_FILE}"));
+    let at = w.at;
+    for b in &mut path[..at] {
+        if *b == b'/' {
+            *b = b'\\';
+        }
+    }
+    let path = core::str::from_utf8(&path[..at]).unwrap_or("");
+    let mut args = [0u8; 340];
+    let mut w = Cursor { buf: &mut args, at: 0 };
+    let written =
+        written.and_then(|()| core::fmt::write(&mut w, format_args!("setup --answer \"{path}\"")));
+    let at = w.at;
+    if written.is_err() {
+        error!("unattended: the answer file's path is too long ({dir}): not run");
+        return;
+    }
+    let args = core::str::from_utf8(&args[..at]).unwrap_or("");
+    info!("unattended: {path} is on the boot medium: gala.exe {args} runs as SYSTEM");
+    events::emit(
+        events::Category::Setup,
+        "unattended",
+        format_args!(r#""path":{}"#, events::Str(path)),
+    );
+    let boot_system = nt::token::boot_system();
+    nt::token::set_boot_system(true);
+    let outcome =
+        run_program(info, cmdline, "gala.exe", args, None, false, None, handover_requests);
+    nt::token::set_boot_system(boot_system);
+    nt::persist::flush(nt::persist::Cause::ProgramEnd);
+    info!("unattended: gala setup --answer ended: {outcome:?}");
 }
 
 /// A fixed buffer to format into.

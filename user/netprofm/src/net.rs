@@ -25,11 +25,11 @@ unsafe extern "system" {
 /// buffer with room for fewer bytes per record is refused with
 /// STATUS_INFO_LENGTH_MISMATCH, so this follows the kernel's).
 const GALA_NETWORK_INTERFACES: u32 = 0x6761_0001;
-const RECORD: usize = 80;
+const RECORD: usize = 96;
 /// The record's flags (at 40): the card's link is down.
 const FLAG_LINK_DOWN: u32 = 4;
-/// The interfaces a record can describe: loopback and the card.
-const MOST: usize = 2;
+/// The most records: loopback and the kernel's eight cards.
+const MOST: usize = 9;
 
 /// IANA's ifType for the loopback interface, which is not a network a
 /// program can reach anything over.

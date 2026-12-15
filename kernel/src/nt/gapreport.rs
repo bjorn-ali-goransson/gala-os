@@ -64,7 +64,7 @@ pub fn set_off() {
 }
 
 /// How a program ended, as a report's outcome.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// It ended with this exit status (an exception code for a crash).
     Exit(u32),

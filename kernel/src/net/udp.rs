@@ -3,7 +3,8 @@
 //! docs/ARCHITECTURE.md, "Networking".
 //!
 //! A UDP socket bound to an address has a smoltcp UDP socket on each
-//! interface the address covers (both for 0.0.0.0, as a listener). After
+//! interface the address covers (loopback and every card for 0.0.0.0, as
+//! a listener; a card adopted later is given one as it comes, `extend`). After
 //! every poll the net thread moves what they received into the socket's
 //! own queue of datagrams (`drain`): that is where a connected socket's
 //! filter applies (datagrams from other addresses are discarded, as
@@ -13,8 +14,8 @@
 //! of the interface that reaches the destination.
 
 use super::tcp::{
-    Addr, Entry, Kind, NetError, Owner, STALE, Side, Sock, SocketId, Stack, with_stack,
-    with_stack_quiet,
+    Addr, Entry, Kind, NetError, Owner, SIDES, STALE, Side, Sock, SocketId, Stack, set_of,
+    with_stack, with_stack_quiet,
 };
 use crate::mm::heap::TryVec;
 use alloc::vec::Vec;
@@ -46,9 +47,9 @@ pub struct Datagram {
 
 /// A UDP socket (`tcp::Kind::Udp`).
 pub struct Udp {
-    /// Its smoltcp sockets: loopback, card (None where the address does
-    /// not reach).
-    pub(super) socks: [Option<Sock>; 2],
+    /// Its smoltcp sockets, by interface (`Side::index`: loopback, then
+    /// each card's slot; None where the address does not reach).
+    pub(super) socks: [Option<Sock>; SIDES],
     /// connect's default peer: sends go there, only its datagrams come.
     pub(super) peer: Option<Addr>,
     /// Received, oldest first.
@@ -113,19 +114,32 @@ fn queue_cost(limit: usize) -> u64 {
     (limit + RECV_DATAGRAMS * core::mem::size_of::<Datagram>()) as u64
 }
 
-fn side_index(side: Side) -> usize {
-    match side {
-        Side::Lo => 0,
-        Side::Eth => 1,
-    }
-}
-
 fn endpoint(a: Addr) -> IpEndpoint {
     a.endpoint()
 }
 
 fn addr_of(e: IpEndpoint) -> Addr {
     Addr { ip: super::Ip::from_smoltcp(e.addr), port: e.port }
+}
+
+/// One smoltcp socket on `side` for a socket bound to `local`, charged to
+/// `owner` with `extra` bytes besides its buffers; None where the side has
+/// no address of the socket's family.
+fn open_on(
+    s: &mut Stack,
+    side: Side,
+    local: Addr,
+    scope: Scope,
+    owner: &Owner,
+    extra: u64,
+) -> Option<Result<Sock, NetError>> {
+    let addr = s.side_address(side, local.ip, scope)?;
+    let listen = IpListenEndpoint { addr, port: local.port };
+    Some(s.admit(side, owner, SMOLTCP_COST + extra).and_then(|bill| {
+        let mut socket = new_socket().ok_or(NetError::NoMemory)?;
+        socket.bind(listen).map_err(|_| NetError::InvalidState)?;
+        s.add(side, socket, bill)
+    }))
 }
 
 /// The smoltcp sockets for `local` (already checked and with its port),
@@ -136,21 +150,16 @@ fn open(
     local: Addr,
     scope: Scope,
     owner: &Owner,
-) -> Result<[Option<Sock>; 2], NetError> {
-    let mut socks = [None; 2];
+) -> Result<[Option<Sock>; SIDES], NetError> {
+    let mut socks = [None; SIDES];
     let mut queue = queue_cost(recv_limit(owner));
-    for &side in s.sides_for(local.ip) {
+    let sides = s.sides_for(local.ip);
+    for &side in sides.as_slice() {
         // The side's address of the socket's family (none: not on it).
-        let Some(addr) = s.side_address(side, local.ip, scope) else { continue };
-        let listen = IpListenEndpoint { addr, port: local.port };
-        let made = s.admit(side, owner, SMOLTCP_COST + queue).and_then(|bill| {
-            let mut socket = new_socket().ok_or(NetError::NoMemory)?;
-            socket.bind(listen).map_err(|_| NetError::InvalidState)?;
-            s.add(side, socket, bill)
-        });
+        let Some(made) = open_on(s, side, local, scope, owner, queue) else { continue };
         queue = 0;
         match made {
-            Ok(sock) => socks[side_index(side)] = Some(sock),
+            Ok(sock) => socks[side.index()] = Some(sock),
             Err(e) => {
                 for sock in socks.into_iter().flatten() {
                     s.remove(sock);
@@ -229,9 +238,30 @@ pub fn connect(id: SocketId, peer: Option<Addr>) -> Result<(), NetError> {
 fn max_datagram(s: &Stack, side: Side) -> usize {
     let mtu = match side {
         Side::Lo => s.lo.dev.capabilities().ip_mtu(),
-        Side::Eth => s.eth.as_ref().map_or(0, |e| e.dev.capabilities().ip_mtu()),
+        Side::Card(_) => s.card_at(side).map_or(0, |c| c.iface.dev.capabilities().ip_mtu()),
     };
     mtu.saturating_sub(HEADERS)
+}
+
+/// A card adopted (`tcp::Stack::card_came`): every UDP socket bound to
+/// 0.0.0.0 that has none on it gets a smoltcp socket there, as Windows'
+/// wildcard bind takes datagrams on an interface that came after it.
+/// One refused (the budget, memory: logged by `Stack::admit`; the
+/// owner's quota: logged by it) goes without: the socket still has the
+/// others.
+pub(super) fn extend(s: &mut Stack, side: Side) {
+    for i in 0..s.entries.len() {
+        let Some(Some(e)) = s.entries.get(i) else { continue };
+        let Kind::Udp(u) = &e.kind else { continue };
+        if !e.local.ip.is_unspecified() || u.socks[side.index()].is_some() {
+            continue;
+        }
+        let (local, scope, owner) = (e.local, e.scope, e.owner.clone());
+        let Some(Ok(sock)) = open_on(s, side, local, scope, &owner, 0) else { continue };
+        if let Some(Some(Entry { kind: Kind::Udp(u), .. })) = s.entries.get_mut(i) {
+            u.socks[side.index()] = Some(sock);
+        }
+    }
 }
 
 /// Queues one datagram to `to` (None: the default peer); returns its
@@ -248,8 +278,8 @@ pub fn send_to(id: SocketId, to: Option<Addr>, data: &[u8]) -> Result<usize, Net
         if to.ip.is_unspecified() || to.port == 0 {
             return Err(NetError::AddressNotAvailable);
         }
-        let side = s.side_to(to.ip)?;
-        let sock = socks[side_index(side)].ok_or(if local.ip.is_loopback() {
+        let side = s.side_from(local.ip, to.ip)?;
+        let sock = socks[side.index()].ok_or(if local.ip.is_loopback() {
             NetError::Unreachable
         } else {
             NetError::AddressNotAvailable
@@ -310,16 +340,10 @@ pub(super) fn drain(s: &mut Stack) {
 }
 
 fn drain_one(s: &mut Stack, index: usize) {
-    let Stack { lo, eth, entries, .. } = s;
+    let Stack { lo, cards, entries, .. } = s;
     let Some(Some(Entry { kind: Kind::Udp(u), .. })) = entries.get_mut(index) else { return };
     for sock in u.socks.into_iter().flatten() {
-        let set = match sock.0 {
-            Side::Lo => &mut lo.sockets,
-            Side::Eth => match eth.as_mut() {
-                Some(e) => &mut e.sockets,
-                None => continue,
-            },
-        };
+        let Some(set) = set_of(lo, cards, sock.0) else { continue };
         let socket = set.get_mut::<udp::Socket>(sock.1);
         while let Ok((data, meta)) = socket.recv() {
             let from = addr_of(meta.endpoint);

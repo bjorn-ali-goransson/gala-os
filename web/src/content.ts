@@ -77,7 +77,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Networking",
         path: "kernel/src/net",
         status: "works",
-        what: "A virtio network card or a USB Ethernet adapter (CDC-ECM or NCM) and a TCP/IP stack (smoltcp), with loopback. TCP and UDP, IPv4 and the IPv6 loopback; the address static or from DHCP.",
+        what: "A virtio network card and USB Ethernet adapters (CDC-ECM or NCM), several at once, and a TCP/IP stack (smoltcp), with loopback. TCP and UDP, IPv4 and the IPv6 loopback; the address static or from DHCP.",
       },
       {
         name: "Screen and input",

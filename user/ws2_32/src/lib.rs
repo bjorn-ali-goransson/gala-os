@@ -2267,15 +2267,21 @@ mod dns {
         fn NtQuerySystemInformation(class: u32, buf: *mut u8, len: u32, ret: *mut u32) -> u32;
     }
 
-    /// kernel/src/nt/sysinfo.rs: the class, its record, where a record
-    /// keeps its IFTYPE, DNS servers' count and first server.
+    /// kernel/src/nt/sysinfo.rs: the class, its record, the most records
+    /// (loopback and eight cards); a record keeps its IFTYPE at 4, flags at
+    /// 40, DNS servers' count at 48 and first server at 52, its interface
+    /// metric at 88.
     const GALA_NETWORK_INTERFACES: u32 = 0x6761_0001;
-    const RECORD: usize = 80;
+    const RECORD: usize = 96;
+    const MOST: usize = 9;
     const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+    const FLAG_LINK_DOWN: u32 = 4;
 
-    /// The card's first DNS server, if it has one.
+    /// The first DNS server of the card with the lowest metric among those
+    /// with their link up and a DNS server (the one whose default route
+    /// Windows prefers), if there is one.
     fn server() -> Option<[u8; 4]> {
-        let mut buf = [0u8; 2 * RECORD];
+        let mut buf = [0u8; MOST * RECORD];
         let mut ret = 0u32;
         // SAFETY: our buffer.
         let status = unsafe {
@@ -2293,7 +2299,12 @@ mod dns {
             |r: &[u8], at: usize| u32::from_le_bytes([r[at], r[at + 1], r[at + 2], r[at + 3]]);
         buf[..(ret as usize).min(buf.len())]
             .chunks_exact(RECORD)
-            .find(|r| u32_at(r, 4) != IF_TYPE_SOFTWARE_LOOPBACK && u32_at(r, 48) > 0)
+            .filter(|r| {
+                u32_at(r, 4) != IF_TYPE_SOFTWARE_LOOPBACK
+                    && u32_at(r, 48) > 0
+                    && u32_at(r, 40) & FLAG_LINK_DOWN == 0
+            })
+            .min_by_key(|r| u32_at(r, 88))
             .map(|r| [r[52], r[53], r[54], r[55]])
     }
 

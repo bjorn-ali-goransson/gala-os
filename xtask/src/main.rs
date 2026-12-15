@@ -861,10 +861,15 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("rtl_test", "kernel32.dll", "Windows/System32"),
     // IN step 4: the release gala setup installs (INSTALL_RELEASE_TAR).
     ("install_to_disk", "target/install/release.tar", "gala"),
+    ("install_gui", "target/install/release.tar", "gala"),
+    // An unattended install: the answer file on the boot medium (a boot
+    // module, C:\gala\gala-unattend.txt), which the kernel finds.
+    ("install_unattended", "target/install/release.tar", "gala"),
+    ("install_unattended", "user/setup/unattend/install/gala-unattend.txt", "gala"),
+    ("install_unattended_refused", "user/setup/unattend/refuse/gala-unattend.txt", "gala"),
     // IN step 4b: the start menu's "Install gala" (its tile is there when
-    // the release is), gala setup's questions in a console window.
+    // the release is), the graphical installer.
     ("install_from_menu", "target/install/release.tar", "gala"),
-    ("install_from_menu", "user/bin/conhost.exe", "Windows/System32"),
     ("disk_test", "ntdll.dll", "Windows/System32"),
     ("disk_test", "kernel32.dll", "Windows/System32"),
     ("disk_test", "advapi32.dll", "Windows/System32"),
@@ -951,6 +956,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("nic_hotplug_test", "ntdll.dll", "Windows/System32"),
     ("nic_hotplug_test", "kernel32.dll", "Windows/System32"),
     ("nic_hotplug_test", "iphlpapi.dll", "Windows/System32"),
+    ("multi_nic_test", "ntdll.dll", "Windows/System32"),
+    ("multi_nic_test", "kernel32.dll", "Windows/System32"),
+    ("multi_nic_test", "iphlpapi.dll", "Windows/System32"),
+    ("multi_nic_test", "ws2_32.dll", "Windows/System32"),
     ("keyed_event_test", "ntdll.dll", "Windows/System32"),
     ("keyed_event_test", "kernel32.dll", "Windows/System32"),
     ("registry_test", "ntdll.dll", "Windows/System32"),
@@ -4031,6 +4040,7 @@ const USER_PROGRAMS: &[&str] = &[
     "taskmgr",
     "taskmgr_test",
     "taskstats_test",
+    "installer",
     "explorer",
     "explorer_test",
     "conpty_test",
@@ -4074,6 +4084,7 @@ const USER_PROGRAMS: &[&str] = &[
     "dhcp_test",
     "dhcp_link_test",
     "nic_hotplug_test",
+    "multi_nic_test",
     "afd_poll_test",
     "dirchange_test",
     "win32_misc_test",
@@ -4201,8 +4212,9 @@ const USER_PROGRAMS_ARM64: &[&str] = &["hello", "crash"];
 
 /// The system's own programs every ARM64 image ships, as every x64 image
 /// ships every USER_PROGRAMS one: gala.exe (`C:\gala\gala.exe`, which the
-/// start menu and the tray's actions run).
-const ARM64_SYSTEM_PROGRAMS: &[&str] = &["gala"];
+/// start menu and the tray's actions run) and installer.exe (the start
+/// menu's "Install gala", `action::install_gala`).
+const ARM64_SYSTEM_PROGRAMS: &[&str] = &["gala", "installer"];
 
 /// Where the build puts the ARM64 build of test program `program`.
 fn built_program_arm64(program: &str) -> PathBuf {
@@ -4969,8 +4981,10 @@ fn unit_tests() -> Result {
     // `gala install`'s package manager (manifests, zip, the install
     // transaction; ROADMAP PK).
     run_cmd(cargo().args(["test", "--package", "galapkg"]))?;
-    // The installer's FAT32 and tar (ROADMAP IN step 4).
+    // The installer's steps, disks, FAT32 and tar, and its window's pages
+    // (ROADMAP IN step 4).
     run_cmd(cargo().args(["test", "--package", "setup"]))?;
+    run_cmd(cargo().args(["test", "--package", "installer", "--lib"]))?;
     // The XML reader galapkg and msxml6.dll share.
     run_cmd(cargo().args(["test", "--package", "gala_xml"]))?;
     // The lock gala's DLLs change their own tables under: what it does
@@ -6496,6 +6510,21 @@ enum Boot {
 /// must not hold).
 const EVENT_EXPECT: &[(&str, &[&str])] = &[
     (
+        // The installer's steps (ACTION_SETUP_STEP): the disk listed, the
+        // confirmation, each install step done, the end.
+        "install_from_menu",
+        &[
+            r#""ev":"setup","pid":"#,
+            r#""step":"disks","state":"noted","disk":0,"error":0,"text":"disk 0: 512 MiB, Virtio"#,
+            r#""step":"confirm","state":"noted","disk":0,"#,
+            r#""step":"release","state":"done","disk":-1,"#,
+            r#""step":"partition","state":"done","disk":0,"#,
+            r#""step":"esp","state":"done","disk":0,"#,
+            r#""step":"flush","state":"done","disk":0,"#,
+            r#""step":"done","state":"done","disk":0,"#,
+        ],
+    ),
+    (
         // A USB adapter unplugged and plugged in again: the controller's
         // `usb` events and the stack's `net` ones (the card gone with its
         // lease, the next adapter adopted and leased).
@@ -6909,6 +6938,8 @@ const UEFI_SCENARIOS: &[&str] = &[
     // Booted from its disk's EFI system partition (DISK_BOOT_SCENARIOS).
     "boot_from_disk",
     "install_to_disk",
+    "install_gui",
+    "install_unattended",
     // A framebuffer to show the installer's windows (XTASK_SHOTS).
     "office_install_gui",
     // A framebuffer for Word's and Excel's windows (XTASK_SHOTS).
@@ -9903,6 +9934,36 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // WF layer 1, two adapters at once (`TWO_NIC_SCENARIOS`): a
+        // virtio-net card on QEMU's user network at 10.0.3.0/24, and
+        // usb-net on a second one at 10.0.4.0/24 plugged in through the
+        // monitor when the program asks (`LINK_STEPS`), then unplugged.
+        // Each adapter its own interface, lease and route; the listener
+        // made before the second came accepts on it; the first goes on
+        // when the second leaves.
+        name: "multi_nic_test",
+        cmdline: "qemu_exit net=dhcp events=usb,net run=multi_nic_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2",
+            "multi_nic_test: lease 10.0.3.15/24 on interface 2; plugging a second adapter",
+            "device plugged in",
+            "usb: CDC-ECM on port",
+            "net: usb CDC-ECM adapter adopted",
+            "interface 3",
+            "net: dhcp: lease 10.0.4.15/24 from 10.0.4.2",
+            "multi_nic_test: second lease 10.0.4.15/24 on interface 3",
+            "multi_nic_test: a page over each adapter",
+            "multi_nic_test: accepted on the second adapter at 10.0.4.15",
+            "multi_nic_test: unplugging the second adapter",
+            "net: the card is gone",
+            "net: dhcp: lease lost (10.0.4.15/24): the card is gone",
+            "multi_nic_test: the first adapter goes on with 10.0.3.15/24 on interface 2",
+            "multi_nic_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // The same through WOW64 (user/dhcp_test built for x86): the
         // structures in their x86 layouts.
         name: "wow64_dhcp_test",
@@ -10904,28 +10965,84 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // IN step 4: the graphical installer. The first boot (from a CD,
+        // an empty 512 MiB disk) runs installer.exe as SYSTEM on the
+        // console's desktop (consolerun: as=system alone is session 0,
+        // which nothing shows), whose
+        // window the earlier boot's screen check drives from the
+        // keyboard (EARLIER_SCREEN: the disk chosen, ERASE typed, the
+        // progress, the done page closed); the last boot is from the
+        // disk alone and ends on the desktop with C: in partition 2, as
+        // install_to_disk's.
+        name: "install_gui",
+        cmdline: "qemu_exit as=system events=setup run=consolerun.exe args=C:\\gala\\installer.exe",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "persist: C: is partition 2 of the disk (LBA 526336",
+            "persist: formatted the disk",
+            "desktop: session 1 is live",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
+        // IN step 4: an unattended install. The first boot (from a CD
+        // whose image carries an answer file, gala-unattend.txt: the
+        // only empty disk, erase = yes, reboot = yes) installs with no
+        // input: the kernel finds the answer file and runs `gala setup
+        // --answer` as SYSTEM, which picks the empty 512 MiB disk,
+        // installs and restarts the machine (EARLIER_RESTART). The last
+        // boot is from the disk alone and ends on the desktop with C: in
+        // partition 2, as install_to_disk's.
+        name: "install_unattended",
+        cmdline: "qemu_exit events=setup",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "persist: C: is partition 2 of the disk (LBA 526336",
+            "persist: formatted the disk",
+            "desktop: session 1 is live",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
+        // IN step 4: an answer file whose rule picks a disk holding
+        // gala's C: (`disk = 0`) is refused, the reason said, and
+        // nothing written (DISK_SCENARIOS: the table and partition 1 as
+        // they were).
+        name: "install_unattended_refused",
+        cmdline: "qemu_exit events=setup",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "unattended: C:\\gala\\gala-unattend.txt is on the boot medium",
+            ": answer done: C:\\gala\\gala-unattend.txt: disk = 0, erase = yes, reboot = yes",
+            ": answer failed: refused: disk = 0 picks disk 0, which holds gala's C: (this machine \
+             may run from it): not erased",
+            "gala setup: refused: disk = 0 picks disk 0, which holds gala's C:",
+            "unattended: gala setup --answer ended: Exit(4)",
+        ],
+    },
+    Scenario {
         // IN step 4b: installing from the desktop, as a downloaded image
         // is used: the boot user opens the start menu, types "install
         // gala" and Enter (its tile is there because the image carries
-        // the release), says yes to UAC's prompt (Y), and answers gala
-        // setup's questions in its console window (disk 0, ERASE), all
-        // from the keyboard (SCREEN_SCENARIOS). The disk then holds a
-        // GPT whose first partition is the EFI system partition
-        // (DISK_SCENARIOS); booting from it is install_to_disk's.
+        // the release), says yes to UAC's prompt (Y), and goes through
+        // the graphical installer's pages (installer.exe, elevated: disk
+        // 0, ERASE), all from the keyboard (SCREEN_SCENARIOS; each step
+        // a `setup` event, EVENT_EXPECT). The disk then holds a GPT whose
+        // first partition is the EFI system partition (DISK_SCENARIOS);
+        // booting from it is install_gui's and install_to_disk's.
         name: "install_from_menu",
-        cmdline: "run=hello.exe",
+        cmdline: "events=setup run=hello.exe",
         exit_status: XTASK_STOPS,
         expect: &[
-            "desktop: start menu: Install gala asks UAC for C:\\gala\\gala.exe setup",
-            "elevate: request 1: C:\\gala\\gala.exe for the start menu on session 1: asking the user",
+            "desktop: start menu: Install gala asks UAC for C:\\gala\\installer.exe",
+            "elevate: request 1: C:\\gala\\installer.exe for the start menu on session 1: asking the user",
             "elevate: request 1: the consent prompt is up on session 1",
-            "elevate: request 1: C:\\gala\\gala.exe allowed by the user (a key, after",
-            "starts elevated once its console window is ready",
+            "elevate: request 1: C:\\gala\\installer.exe allowed by the user (a key, after",
             ", elevated token",
-            "gala setup: release C:\\gala\\release.tar: ",
-            "  disk 0: 512 MiB, empty",
-            "gala setup: disk 0 (512 MiB) will be erased, all of it",
-            "gala setup: done: disk 0 boots gala",
+            ": disks noted (disk 0): disk 0: 512 MiB, Virtio Block Device, empty",
+            ": confirm noted (disk 0): disk 0 (512 MiB, Virtio Block Device) will be erased",
+            ": release done: release C:\\gala\\release.tar: ",
+            ": done done (disk 0): done: disk 0 boots gala",
             "xtask: screen ok",
         ],
     },
@@ -17986,7 +18103,10 @@ const MODULE_SETS: &[(&str, &str)] = &[
 const FULL_SYSTEM_SCENARIOS: &[&str] = &[
     // gala setup (gala.exe and what it loads).
     "install_to_disk",
+    "install_gui",
     "install_from_menu",
+    "install_unattended",
+    "install_unattended_refused",
     "office_install",
     "office_install_gui",
     "office_install_local",
@@ -19001,6 +19121,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("usb_net", "needs xHCI and a USB network adapter"),
     ("usb_dhcp_link", "needs xHCI and a USB network adapter"),
     ("nic_hotplug_test", "needs xHCI and a USB network adapter, unplugged through QEMU's monitor"),
+    ("multi_nic_test", "needs two network cards, one plugged in through QEMU's monitor"),
     ("gala_cli", "needs a screen (shasha) and child processes"),
     ("console_window", "needs a screen (the console window is on the desktop)"),
     ("start_menu", "needs a screen (the start menu is on the desktop)"),
@@ -19010,7 +19131,10 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("uac_manifest_yes", "needs a screen (UAC's consent prompt is on the desktop)"),
     ("desktop_at_boot", "needs a screen (the desktop the boot ends on)"),
     ("install_to_disk", "a disk and two boots (the installer, then the installed disk)"),
+    ("install_gui", "a disk, two boots and the installer's window on a screen"),
     ("install_from_menu", "a disk, and the start menu and UAC's prompt on a screen"),
+    ("install_unattended", "a disk, two boots and a restart of the machine"),
+    ("install_unattended_refused", "a disk"),
     ("linux_menu", "needs a screen (the start menu) and Linux programs (no LX in gala-um yet)"),
     ("tray_test", "needs a screen (the notification area is on the taskbar)"),
     ("d2d1_window", "needs a screen (a window drawn with Direct2D)"),
@@ -20376,6 +20500,12 @@ fn run_vm_once(
     // xtask gets the port meanwhile.
     let lease = if net.is_some() { Some(PortLease::new()?) } else { None };
     let port = lease.as_ref().map(|l| l.0);
+    // TWO_NIC_SCENARIOS' host port, held as `lease` is.
+    let two_nets = if net.is_none() && TWO_NIC_SCENARIOS.contains(&iso_scenario(iso)) {
+        Some(PortLease::new()?)
+    } else {
+        None
+    };
     let (marker, kind) = net.unwrap_or(("", NetClient::Echo));
     if let Some(port) = port {
         if host_page_scenario(iso_scenario(iso)) {
@@ -20395,6 +20525,8 @@ fn run_vm_once(
         add_card(&mut cmd);
     } else if DHCP_SCENARIOS.contains(&iso_scenario(iso)) {
         add_dhcp_card(&mut cmd, iso_scenario(iso));
+    } else if let Some(l) = &two_nets {
+        add_two_nets(&mut cmd, l.0)?;
     }
     if let Some(disk) = disk {
         let boots = boots_from_disk(iso_scenario(iso));
@@ -23127,6 +23259,53 @@ const TASKSTATS_SCREEN: ScreenCheck = ScreenCheck {
 /// aims at what an earlier key in the same step changed".
 const TASKMGR_FILTERED: PixelCheck = PixelCheck::Most(310, 300, 800, 260, 0xfbfbfb, 99);
 
+/// Screen checks for a disk scenario's earlier boots (DiskScenario's
+/// `earlier_boots`, each of them), where the judged boot has its own in
+/// SCREEN_SCENARIOS: a first boot that installs through a window.
+const EARLIER_SCREEN: &[(&str, ScreenCheck)] = &[("install_gui", INSTALLER_SCREEN)];
+
+/// installer.exe's window (user/installer), from the keyboard, as a
+/// person installs: its client area, 640 x 440, is at (321, 173) (the
+/// window at (320, 140), shasha's 1-pixel outline and 32-row caption).
+/// The disk list with disk 0 selected (its row from client y 110) and
+/// Next (the accent button at client (496, 384)); Enter; the confirmation
+/// (its warning in red), ERASE typed, Enter; the progress, then the done
+/// page (its green mark), Enter closes it and the program ends (exit 0:
+/// the boot's qemu_exit).
+const INSTALLER_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "shown window 'Install gala' by installer.exe",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[
+                PixelCheck::AnyIn(345, 193, 160, 28, 0x1b1b1b), // "Install gala"
+                PixelCheck::AnyIn(360, 288, 200, 28, 0xcce4f7), // disk 0, selected
+                PixelCheck::AnyIn(830, 562, 90, 20, 0x005fb8),  // Next
+            ],
+        },
+        ScreenStep {
+            after: "",
+            input: &["sendkey ret"],
+            pixels: &[PixelCheck::AnyIn(345, 245, 400, 40, 0xc42b1c)], // the warning
+        },
+        ScreenStep {
+            after: ": confirm noted (disk 0)",
+            input: typed!("e", "r", "a", "s", "e"),
+            pixels: &[],
+        },
+        ScreenStep {
+            after: ": done done (disk 0): done: disk 0 boots gala",
+            input: &[],
+            pixels: &[
+                PixelCheck::AnyIn(345, 241, 40, 40, 0x0f7b0f), // the done page's mark
+                PixelCheck::AnyIn(830, 562, 90, 20, 0x005fb8), // Close
+            ],
+        },
+        ScreenStep { after: "", input: &["sendkey ret"], pixels: &[] },
+    ],
+};
+
 /// desktop_at_boot's screen: the desktop with no window, the start button
 /// alone in the taskbar's middle (640, 776), the pointer at the screen's
 /// (640, 400). The Windows key opens the start menu, Esc closes it, and a
@@ -23957,11 +24136,14 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("wasm_launch", WASM_LAUNCH_SCREEN),
     ("wasm_cmd", CMD_PROMPT_SCREEN),
     ("install_to_disk", DESKTOP_AT_BOOT_SCREEN),
+    ("install_gui", DESKTOP_AT_BOOT_SCREEN),
+    ("install_unattended", DESKTOP_AT_BOOT_SCREEN),
     (
         // The start menu's "Install gala" (see the scenario): Win, typing
         // in the menu's search, Enter; UAC's prompt (its band, as in
-        // uac_consent_yes) answered Y; gala setup's two questions; Enter
-        // to close its window.
+        // uac_consent_yes) answered Y; the installer's pages as
+        // INSTALLER_SCREEN goes through them (Enter on disk 0, ERASE and
+        // Enter, Enter on the done page to close it).
         "install_from_menu",
         ScreenCheck {
             marker: "desktop: session 1 is live",
@@ -23982,17 +24164,22 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
                     pixels: &[PixelCheck::At(412 + 228, 269 + 6, 0xf9c74f)],
                 },
                 ScreenStep { after: "", input: &["sendkey y"], pixels: &[] },
-                ScreenStep { after: "  disk 0: 512 MiB, empty", input: typed!("0"), pixels: &[] },
                 ScreenStep {
-                    after: "will be erased, all of it",
+                    after: "shown window 'Install gala' by installer.exe",
+                    input: &["sendkey ret"],
+                    pixels: &[],
+                },
+                ScreenStep {
+                    after: ": confirm noted (disk 0)",
                     input: typed!("e", "r", "a", "s", "e"),
                     pixels: &[],
                 },
                 ScreenStep {
-                    after: "gala setup: done: disk 0 boots gala",
-                    input: &["sendkey ret"],
-                    pixels: &[],
+                    after: ": done done (disk 0): done: disk 0 boots gala",
+                    input: &[],
+                    pixels: &[PixelCheck::AnyIn(345, 241, 40, 40, 0x0f7b0f)], // done
                 },
+                ScreenStep { after: "", input: &["sendkey ret"], pixels: &[] },
             ],
         },
     ),
@@ -25557,7 +25744,46 @@ const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[
     ("dhcp_link_test", DHCP_LINK_STEPS),
     ("usb_dhcp_link", DHCP_LINK_STEPS),
     ("nic_hotplug_test", NIC_HOTPLUG_STEPS),
+    ("multi_nic_test", MULTI_NIC_STEPS),
 ];
+
+/// user/multi_nic_test's steps: a second adapter, QEMU's usb-net on the
+/// second user network (`add_two_nets`), plugged in beside the virtio-net
+/// card, then unplugged.
+const MULTI_NIC_STEPS: &[(&str, &str)] = &[
+    (
+        "multi_nic_test: lease 10.0.3.15/24 on interface 2; plugging a second adapter",
+        "device_add usb-net,id=nic1,netdev=n1,bus=xhci.0,mac=52:54:00:12:34:57",
+    ),
+    ("multi_nic_test: unplugging the second adapter", "device_del nic1"),
+];
+
+/// Scenarios with two user networks (`add_two_nets`).
+const TWO_NIC_SCENARIOS: &[&str] = &["multi_nic_test"];
+
+/// Two user networks for `TWO_NIC_SCENARIOS`: `n0` at 10.0.3.0/24 behind
+/// a virtio-net card, `n1` at 10.0.4.0/24 with an xHCI controller and no
+/// device yet (`MULTI_NIC_STEPS` plugs one in). Each forwards its
+/// x.x.x.100:80 to `xtask serve-page`; `n1` also its 10.0.4.100:7 to
+/// `xtask relay <port>`, and host `port` to the guest's port 7: a
+/// connection out of the second adapter comes back in on it.
+fn add_two_nets(cmd: &mut Command, port: u16) -> Result {
+    let exe = env::current_exe().map_err(|e| format!("xtask's own path: {e}"))?;
+    let exe = exe.display().to_string();
+    if exe.contains(',') || exe.contains(' ') {
+        return Err(format!("xtask's path {exe:?} cannot go in a -netdev option"));
+    }
+    cmd.arg("-netdev")
+        .arg(format!("user,id=n0,net=10.0.3.0/24,guestfwd=tcp:10.0.3.100:80-cmd:{exe} serve-page"))
+        .args(["-device", "virtio-net-pci,netdev=n0"])
+        .arg("-netdev")
+        .arg(format!(
+            "user,id=n1,net=10.0.4.0/24,guestfwd=tcp:10.0.4.100:80-cmd:{exe} serve-page,\
+             guestfwd=tcp:10.0.4.100:7-cmd:{exe} relay {port},hostfwd=tcp:127.0.0.1:{port}-:7"
+        ))
+        .args(["-device", "qemu-xhci,id=xhci"]);
+    Ok(())
+}
 
 /// user/nic_hotplug_test's steps: the USB adapter unplugged under a
 /// lease, then plugged in again (`USB_NET_DEVICE`'s, on the same netdev
@@ -26106,6 +26332,66 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         earlier_fail: false,
     },
     DiskScenario {
+        // Empty: installer.exe lays it out in the first boot, its window
+        // driven by EARLIER_SCREEN; each step is the kernel's `setup:`
+        // line (ACTION_SETUP_STEP).
+        name: "install_gui",
+        size: 512 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            ": disks noted (disk 0): disk 0: 512 MiB, Virtio Block Device, empty",
+            ": confirm noted (disk 0): disk 0 (512 MiB, Virtio Block Device) will be erased",
+            ": release done: release C:\\gala\\release.tar: ",
+            ": partition done (disk 0): disk partitioned: EFI system partition 256 MiB",
+            ": esp done (disk 0): EFI system partition written: FAT32",
+            ": flush done (disk 0): disk flushed",
+            ": done done (disk 0): done: disk 0 boots gala",
+            "xtask: screen ok",
+            "exited with status 0x00000000",
+        ]],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // Empty: the answer file's `only-empty` picks it in the first
+        // boot, which ends by restarting the machine (EARLIER_RESTART).
+        name: "install_unattended",
+        size: 512 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "unattended: C:\\gala\\gala-unattend.txt is on the boot medium",
+            ": answer done: C:\\gala\\gala-unattend.txt: disk = only-empty, erase = yes, reboot = yes",
+            ": disks noted (disk 0): disk 0: 512 MiB, Virtio Block Device, empty",
+            ": confirm noted (disk 0): disk 0 (512 MiB, Virtio Block Device) will be erased, all \
+             of it: confirmed by the answer file (disk = only-empty)",
+            ": release done: release C:\\gala\\release.tar: ",
+            ": partition done (disk 0): disk partitioned: EFI system partition 256 MiB",
+            ": esp done (disk 0): EFI system partition written: FAT32",
+            ": flush done (disk 0): disk flushed",
+            ": done done (disk 0): done: disk 0 boots gala",
+            ": reboot started (disk 0): restarting the machine to boot from disk 0",
+            "power: pid ",
+            " restarts the machine (C: written back)",
+        ]],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // gala's C: partition on it (persist_partition's layout): the
+        // answer file's `disk = 0` is refused, and the table and
+        // partition 1 stay as written (C:, partition 2, is formatted by
+        // the boot itself, as a disk with gala's C: is).
+        name: "install_unattended_refused",
+        size: 64 << 20,
+        host_mib: None,
+        setup: persist_partition_setup,
+        check: persist_partition_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
         // Made by `boot_disk` from the scenario's image (setup is not used).
         name: "boot_from_disk",
         size: BOOT_DISK_SIZE,
@@ -26323,7 +26609,15 @@ fn partition_test_check(image: &[u8]) -> Result {
 /// `install_to_disk`'s by `gala setup` in its first boot (from its own
 /// CD image, `earlier-install_to_disk`).
 /// Their ARM64 twins too (`arm_install_to_disk`: `boots_from_disk`).
-const DISK_BOOT_SCENARIOS: &[&str] = &["boot_from_disk", "install_to_disk"];
+const DISK_BOOT_SCENARIOS: &[&str] =
+    &["boot_from_disk", "install_to_disk", "install_gui", "install_unattended"];
+
+/// Disk scenarios whose earlier boots end by restarting the machine (an
+/// unattended install's `reboot = yes`): QEMU's `-no-reboot` makes the
+/// reset its end, with status 0 rather than isa-debug-exit's (their
+/// expected lines name the kernel's `power:` line, which tells a restart
+/// asked for from a triple fault's reset).
+const EARLIER_RESTART: &[&str] = &["install_unattended"];
 
 /// Whether scenario `name` (or the x64 scenario it is a twin of) is one
 /// of DISK_BOOT_SCENARIOS.
@@ -26847,13 +27141,20 @@ fn boot_earlier(
     timeout: Duration,
     disk: &Path,
 ) -> Result {
+    let screen = EARLIER_SCREEN.iter().find(|(n, _)| *n == d.name).map(|(_, c)| c);
     for (n, expect) in d.earlier_boots.iter().enumerate() {
         let (status, serial, _) =
-            run_vm(image, boot, timeout, None, false, Some(disk), None, None)?;
+            run_vm(image, boot, timeout, None, false, Some(disk), screen, None)?;
         let kept = iso.with_extension(format!("boot{}.serial.log", n + 1));
         let _ = fs::write(&kept, &serial);
         let missing: Vec<&str> = expect.iter().copied().filter(|e| !serial.contains(e)).collect();
-        let want = if d.earlier_fail { QEMU_EXIT_FAILURE } else { QEMU_EXIT_SUCCESS };
+        let want = if d.earlier_fail {
+            QEMU_EXIT_FAILURE
+        } else if EARLIER_RESTART.contains(&d.name) {
+            0
+        } else {
+            QEMU_EXIT_SUCCESS
+        };
         if status.and_then(|s| s.code()) != Some(want) || !missing.is_empty() {
             return Err(format!(
                 "boot {} of {} failed (lacks {missing:?}; serial log: {})",

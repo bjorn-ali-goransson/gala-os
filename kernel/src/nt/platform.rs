@@ -355,6 +355,13 @@ pub trait Firmware {
     fn smbios() -> Option<Smbios> {
         None
     }
+    /// Whether `restart` restarts the machine (none by default: gala-um
+    /// and the browser have no machine of their own to restart).
+    fn restart_offered() -> bool {
+        false
+    }
+    /// Restarts the machine: it does not return where `restart_offered`.
+    fn restart() {}
 }
 
 /// HTTP the host carries (nt::hosthttp): the browser's fetch. Not
@@ -633,6 +640,13 @@ pub fn disk_traffic() -> (u64, u64, bool) {
     )
 }
 
+/// The disk's bus (STORAGE_BUS_TYPE) and model, as its driver found them
+/// (None: no disk the kernel drives, as in gala-um).
+#[inline]
+pub fn disk_identity() -> Option<(u32, crate::disk::hw::Text<40>)> {
+    crate::disk::identity()
+}
+
 #[inline]
 pub fn disk_sectors() -> u64 {
     <P as Storage>::disk_sectors()
@@ -686,6 +700,14 @@ pub fn text_input(session: u32, wanted: bool) {
 #[inline]
 pub fn smbios() -> Option<Smbios> {
     <P as Firmware>::smbios()
+}
+#[inline]
+pub fn restart_offered() -> bool {
+    <P as Firmware>::restart_offered()
+}
+#[inline]
+pub fn restart() {
+    <P as Firmware>::restart()
 }
 
 #[inline]

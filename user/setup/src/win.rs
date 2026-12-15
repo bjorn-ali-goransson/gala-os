@@ -1,0 +1,246 @@
+//! [`Platform`] on Windows (and gala): CreateFileW and DeviceIoControl on
+//! the disk devices, and each step said to gala's kernel through
+//! GalaDesktopAction's ACTION_SETUP_STEP (kernel/src/nt/action.rs), which
+//! logs it (`setup:` lines) and emits it as a `setup` event; the machine
+//! is restarted through its ACTION_RESTART. ntdll's GalaDesktopAction is
+//! looked up when first needed: on Windows, whose ntdll has none, the
+//! steps are only the front end's and a restart is not offered.
+
+use alloc::vec::Vec;
+use core::ffi::c_void;
+
+use crate::install::{Platform, Progress};
+
+type Bool = i32;
+type Handle = *mut c_void;
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        security: *mut c_void,
+        disposition: u32,
+        flags: u32,
+        template: Handle,
+    ) -> Handle;
+    fn DeviceIoControl(
+        h: Handle,
+        code: u32,
+        input: *const c_void,
+        input_size: u32,
+        output: *mut c_void,
+        output_size: u32,
+        returned: *mut u32,
+        overlapped: *mut c_void,
+    ) -> Bool;
+    fn ReadFile(h: Handle, buf: *mut u8, len: u32, read: *mut u32, ov: *mut c_void) -> Bool;
+    fn WriteFile(h: Handle, buf: *const u8, len: u32, written: *mut u32, ov: *mut c_void) -> Bool;
+    fn SetFilePointerEx(h: Handle, distance: i64, new: *mut i64, method: u32) -> Bool;
+    fn GetFileSizeEx(h: Handle, size: *mut i64) -> Bool;
+    fn FlushFileBuffers(h: Handle) -> Bool;
+    fn CloseHandle(h: Handle) -> Bool;
+    fn GetLastError() -> u32;
+    fn GetSystemTimeAsFileTime(time: *mut u64);
+    fn GetModuleHandleW(name: *const u16) -> Handle;
+    fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
+}
+
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const SHARE_READ_WRITE: u32 = 3;
+const OPEN_EXISTING: u32 = 3;
+const INVALID: Handle = -1isize as Handle;
+
+/// GalaDesktopAction's request (kernel/src/nt/action.rs).
+const REQUEST_VERSION: u32 = 1;
+const REQUEST_HEADER: usize = 40;
+const MAX_TEXT: usize = 520;
+const ACTION_SETUP_STEP: u32 = 16;
+const ACTION_RESTART: u32 = 17;
+const ERROR_NOT_SUPPORTED: u32 = 50;
+const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+const STATUS_PRIVILEGE_NOT_HELD: u32 = 0xc000_0061;
+
+type DesktopAction = unsafe extern "system" fn(*const u8, u32, *mut u8, u32, *mut u32) -> u32;
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(core::iter::once(0)).collect()
+}
+
+fn last_error() -> u32 {
+    // SAFETY: no arguments.
+    unsafe { GetLastError() }
+}
+
+/// The platform of a process on gala or Windows.
+#[derive(Default)]
+pub struct Win {
+    /// GalaDesktopAction, once looked up (None inside: not there).
+    action: Option<Option<DesktopAction>>,
+}
+
+impl Win {
+    fn desktop_action(&mut self) -> Option<DesktopAction> {
+        *self.action.get_or_insert_with(|| {
+            let ntdll = wide("ntdll.dll");
+            // SAFETY: NUL-terminated names; the address, if any, is
+            // GalaDesktopAction's, whose signature this is.
+            unsafe {
+                let module = GetModuleHandleW(ntdll.as_ptr());
+                if module.is_null() {
+                    return None;
+                }
+                let f = GetProcAddress(module, c"GalaDesktopAction".as_ptr().cast());
+                (!f.is_null()).then(|| core::mem::transmute::<*mut c_void, DesktopAction>(f))
+            }
+        })
+    }
+}
+
+/// An open file or device of `Win`'s (a kernel handle, never
+/// dereferenced here).
+#[derive(Clone, Copy)]
+pub struct File(Handle);
+
+impl Platform for Win {
+    type Handle = File;
+
+    fn read_file(&mut self, path: &str) -> Result<Vec<u8>, u32> {
+        let p = wide(path);
+        // SAFETY: plain calls with our buffers; the handle is closed.
+        unsafe {
+            let h = CreateFileW(
+                p.as_ptr(),
+                GENERIC_READ,
+                SHARE_READ_WRITE,
+                core::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                core::ptr::null_mut(),
+            );
+            if h == INVALID {
+                return Err(last_error());
+            }
+            let mut size = 0i64;
+            let mut data = Vec::new();
+            let ok =
+                GetFileSizeEx(h, &mut size) != 0 && data.try_reserve_exact(size as usize).is_ok();
+            if !ok {
+                CloseHandle(h);
+                return Err(crate::install::ERROR_NOT_ENOUGH_MEMORY);
+            }
+            data.resize(size as usize, 0);
+            let mut at = 0usize;
+            while at < data.len() {
+                let mut got = 0u32;
+                let chunk = (data.len() - at).min(1 << 20) as u32;
+                if ReadFile(h, data.as_mut_ptr().add(at), chunk, &mut got, core::ptr::null_mut())
+                    == 0
+                    || got == 0
+                {
+                    let e = last_error();
+                    CloseHandle(h);
+                    return Err(e);
+                }
+                at += got as usize;
+            }
+            CloseHandle(h);
+            Ok(data)
+        }
+    }
+
+    fn open(&mut self, path: &str) -> Result<File, u32> {
+        let p = wide(path);
+        // SAFETY: a NUL-terminated name.
+        let h = unsafe {
+            CreateFileW(
+                p.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                SHARE_READ_WRITE,
+                core::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        if h == INVALID { Err(last_error()) } else { Ok(File(h)) }
+    }
+
+    fn control(&mut self, h: File, code: u32, input: &[u8], output: &mut [u8]) -> Result<u32, u32> {
+        let mut n = 0;
+        // SAFETY: our buffers with their lengths.
+        let ok = unsafe {
+            DeviceIoControl(
+                h.0,
+                code,
+                if input.is_empty() { core::ptr::null() } else { input.as_ptr().cast() },
+                input.len() as u32,
+                if output.is_empty() { core::ptr::null_mut() } else { output.as_mut_ptr().cast() },
+                output.len() as u32,
+                &mut n,
+                core::ptr::null_mut(),
+            )
+        };
+        if ok != 0 { Ok(n) } else { Err(last_error()) }
+    }
+
+    fn write_at(&mut self, h: File, sector: u64, data: &[u8]) -> Result<(), u32> {
+        let mut n = 0;
+        // SAFETY: our buffer with its length.
+        let ok = unsafe {
+            SetFilePointerEx(h.0, (sector * 512) as i64, core::ptr::null_mut(), 0) != 0
+                && WriteFile(h.0, data.as_ptr(), data.len() as u32, &mut n, core::ptr::null_mut())
+                    != 0
+        };
+        if ok && n as usize == data.len() { Ok(()) } else { Err(last_error()) }
+    }
+
+    fn flush(&mut self, h: File) -> Result<(), u32> {
+        // SAFETY: an open handle.
+        if unsafe { FlushFileBuffers(h.0) } != 0 { Ok(()) } else { Err(last_error()) }
+    }
+
+    fn close(&mut self, h: File) {
+        // SAFETY: an open handle, closed once.
+        unsafe { CloseHandle(h.0) };
+    }
+
+    /// The clock and `salt` mixed (version-4 and variant bits set).
+    fn guid(&mut self, salt: u64) -> [u8; 16] {
+        let mut t = 0u64;
+        // SAFETY: an output pointer.
+        unsafe { GetSystemTimeAsFileTime(&mut t) };
+        crate::install::guid_from(t, salt)
+    }
+
+    fn restart(&mut self) -> Result<(), u32> {
+        let Some(action) = self.desktop_action() else { return Err(ERROR_NOT_SUPPORTED) };
+        let mut request = [0u8; REQUEST_HEADER];
+        request[0..4].copy_from_slice(&REQUEST_VERSION.to_le_bytes());
+        request[4..8].copy_from_slice(&ACTION_RESTART.to_le_bytes());
+        let mut got = 0u32;
+        // SAFETY: GalaDesktopAction with our request and no output.
+        let status = unsafe {
+            action(request.as_ptr(), request.len() as u32, core::ptr::null_mut(), 0, &mut got)
+        };
+        match status {
+            0 => Ok(()),
+            STATUS_PRIVILEGE_NOT_HELD => Err(ERROR_PRIVILEGE_NOT_HELD),
+            _ => Err(ERROR_NOT_SUPPORTED),
+        }
+    }
+
+    fn note(&mut self, p: &Progress<'_>) {
+        let Some(action) = self.desktop_action() else { return };
+        let request = crate::install::step_request(p, REQUEST_VERSION, ACTION_SETUP_STEP);
+        let request = &request[..request.len().min(REQUEST_HEADER + 2 * MAX_TEXT)];
+        let mut got = 0u32;
+        // SAFETY: GalaDesktopAction with our request and no output; what it
+        // answers changes nothing here (the step goes on either way).
+        unsafe {
+            action(request.as_ptr(), request.len() as u32, core::ptr::null_mut(), 0, &mut got);
+        }
+    }
+}

@@ -5371,7 +5371,9 @@ fn nt_query_system_information(call: &mut Call<'_>) -> NtStatus {
             }
         }
         sysinfo::GALA_NETWORK_INTERFACES => {
-            let (records, n) = sysinfo::interfaces(crate::net::tcp::ethernet());
+            let mut cards = [crate::net::tcp::Ethernet::default(); crate::net::tcp::MAX_CARDS];
+            let count = crate::net::tcp::ethernets(&mut cards);
+            let (records, n) = sysinfo::interfaces(&cards[..count]);
             if ret_ptr != 0 {
                 tri!(call.write_u32(ret_ptr, n as u32));
             }
@@ -6992,6 +6994,33 @@ fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
         }
         if super::disk::needs_write(code) && entry.access & file::FILE_WRITE_DATA == 0 {
             return NtStatus::ACCESS_DENIED;
+        }
+        if code == super::disk::IOCTL_STORAGE_QUERY_PROPERTY {
+            // What the disk is (its model: StorageDeviceProperty), as the
+            // volume's answer for the rest; a buffer for the header only
+            // (Version, Size) gets the header.
+            let mut query = [0u8; 12];
+            let n = (input_len as usize).min(query.len());
+            if call.process.read(input, &mut query[..n]).is_err() {
+                return NtStatus::ACCESS_VIOLATION;
+            }
+            let identity = platform::disk_identity();
+            let (bus, model) = match &identity {
+                Some((bus, model)) => (*bus, model.as_str()),
+                None => (0, ""),
+            };
+            let out = tri!(super::disk::disk_property(&query[..n], bus, model));
+            let give = out.len().min(output_len as usize);
+            if give < out.len() && give < 8 {
+                return NtStatus::BUFFER_TOO_SMALL;
+            }
+            if call.process.write(output, &out[..give]).is_err() {
+                return NtStatus::ACCESS_VIOLATION;
+            }
+            let event = tri!(start_io(call, &entry.object, event));
+            tri!(call.write_iosb(iosb, NtStatus::SUCCESS, give as u64));
+            finish_io(&entry.object, event.as_ref(), None, NtStatus::SUCCESS);
+            return NtStatus::SUCCESS;
         }
         let out = if super::disk::is_layout(code) {
             // A layout's input: a header and its partitions (at most the
@@ -9168,6 +9197,7 @@ fn gala_desktop_action(call: &mut Call<'_>) -> NtStatus {
     let caller = action::Caller {
         pid: call.process.id as u32,
         level: call.process.integrity_level(),
+        elevated: call.process.elevated(),
         token,
         desk: call.process.desk.clone(),
     };

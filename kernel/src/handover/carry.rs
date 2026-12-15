@@ -515,6 +515,10 @@ fn collect_sockets(p: &mut Programs, stopped_ns: u64) -> Result<(), Refusal> {
         let entry = match c.socket {
             Some(id) => Some(tcp::carry_entry(id).map_err(|e| match e {
                 tcp::NetError::NoMemory => Refusal::NoMemory,
+                // Only the handover's card is carried (`tcp::carry_entry`).
+                tcp::NetError::Unreachable => {
+                    refuse("a socket on a second network card (only the first card's are carried)")
+                }
                 _ => refuse("a socket whose connection cannot be written down"),
             })?),
             None => None,

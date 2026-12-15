@@ -32,7 +32,9 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 
 /// The kernel's class and record (kernel/src/nt/sysinfo.rs).
 const GALA_NETWORK_INTERFACES: u32 = 0x6761_0001;
-const RECORD: usize = 80;
+const RECORD: usize = 96;
+/// The most records: loopback and the kernel's eight cards.
+pub const MOST: usize = 9;
 /// The record's flags: the address is DHCP's; a lease is held; the
 /// link is down.
 const FLAG_DHCP: u32 = 1;
@@ -70,9 +72,33 @@ pub struct Interface {
     /// NT system time; 0 without a lease.
     pub lease_obtained: u64,
     pub lease_expires: u64,
+    /// Its link speed (bits/s) and interface metric, the kernel's (its
+    /// routes are chosen by the metric).
+    pub speed: u64,
+    pub metric: u32,
 }
 
 impl Interface {
+    /// Its alias (MIB_IF_ROW2, IP_ADAPTER_ADDRESSES' FriendlyName): as
+    /// Windows names them, "Ethernet" for the first card, "Ethernet 2"
+    /// for the next and so on.
+    pub fn alias(&self) -> &'static str {
+        const CARDS: [&str; 8] = [
+            "Ethernet",
+            "Ethernet 2",
+            "Ethernet 3",
+            "Ethernet 4",
+            "Ethernet 5",
+            "Ethernet 6",
+            "Ethernet 7",
+            "Ethernet 8",
+        ];
+        if self.if_type == IF_TYPE_SOFTWARE_LOOPBACK {
+            return "Loopback Pseudo-Interface 1";
+        }
+        CARDS[(self.luid_index.saturating_sub(32768) as usize).min(CARDS.len() - 1)]
+    }
+
     /// InterfaceGuid: stable per interface (gala's own values), in
     /// memory order.
     pub fn guid(&self) -> [u8; 16] {
@@ -159,9 +185,10 @@ pub fn system_time() -> u64 {
     t as u64
 }
 
-/// The interfaces the kernel reports (at most two).
-pub fn interfaces() -> ([Option<Interface>; 2], usize) {
-    let mut buf = [0u8; 2 * RECORD];
+/// The interfaces the kernel reports (at most MOST: loopback and the
+/// cards there).
+pub fn interfaces() -> ([Option<Interface>; MOST], usize) {
+    let mut buf = [0u8; MOST * RECORD];
     let mut ret = 0u32;
     // SAFETY: our buffer.
     let status = unsafe {
@@ -172,11 +199,11 @@ pub fn interfaces() -> ([Option<Interface>; 2], usize) {
             &mut ret,
         )
     };
-    let mut list = [None; 2];
+    let mut list = [None; MOST];
     if status != 0 {
         return (list, 0);
     }
-    let n = (ret as usize / RECORD).min(2);
+    let n = (ret as usize / RECORD).min(MOST);
     for (i, slot) in list.iter_mut().enumerate().take(n) {
         let r = &buf[i * RECORD..(i + 1) * RECORD];
         let mut mac = [0u8; 8];
@@ -197,6 +224,8 @@ pub fn interfaces() -> ([Option<Interface>; 2], usize) {
             dns: [ip_at(r, 52), ip_at(r, 56), ip_at(r, 60)],
             lease_obtained: u64_at(r, 64),
             lease_expires: u64_at(r, 72),
+            speed: u64_at(r, 80),
+            metric: u32_at(r, 88),
         });
     }
     (list, n)
@@ -218,8 +247,7 @@ fn if_row(i: &Interface, row: &mut [u8]) {
     put(row, 0, &i.luid().to_le_bytes());
     put(row, 8, &i.index.to_le_bytes());
     put(row, 12, &i.guid());
-    let alias = if loopback { "Loopback Pseudo-Interface 1" } else { "Ethernet" };
-    put_wide(row, 28, alias);
+    put_wide(row, 28, i.alias());
     put_wide(row, 542, i.description());
     put(row, 1056, &i.mac_len.to_le_bytes());
     put(row, 1060, &i.mac[..6]);
@@ -242,9 +270,8 @@ fn if_row(i: &Interface, row: &mut [u8]) {
     // MediaConnectState: connected (1), or disconnected (2) when down.
     put(row, 1164, &status.to_le_bytes());
     put(row, 1184, &1u32.to_le_bytes()); // ConnectionType: dedicated
-    let speed: u64 = if loopback { 1_073_741_824 } else { 1_000_000_000 };
-    put(row, 1192, &speed.to_le_bytes());
-    put(row, 1200, &speed.to_le_bytes());
+    put(row, 1192, &i.speed.to_le_bytes());
+    put(row, 1200, &i.speed.to_le_bytes());
 }
 
 /// Fills a MIB_UNICASTIPADDRESS_ROW (zeroed) for `i`'s IPv4 address.
