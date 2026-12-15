@@ -1184,10 +1184,10 @@ mod tests {
         let r = Request::parse(&request(ACTION_SETUP_STEP, 0, [3, 3, -1, 2], "")).unwrap();
         assert_eq!(said(&r, "cannot read x").unwrap(), "release failed (error 2): cannot read x");
         // Every step and state user/setup sends has its name; no others.
-        assert!((1..=11).all(|s| setup_step_name(s).is_some()));
-        assert_eq!((setup_step_name(0), setup_step_name(12)), (None, None));
+        assert!((1..=12).all(|s| setup_step_name(s).is_some()));
+        assert_eq!((setup_step_name(0), setup_step_name(13)), (None, None));
         assert!((0..=3).all(|s| setup_state_name(s).is_some()));
-        let r = Request::parse(&request(ACTION_SETUP_STEP, 0, [12, 0, 0, 0], "")).unwrap();
+        let r = Request::parse(&request(ACTION_SETUP_STEP, 0, [13, 0, 0, 0], "")).unwrap();
         assert_eq!(said(&r, "").err(), Some(NtStatus::INVALID_PARAMETER));
         // Text as UTF-8, an unpaired surrogate replaced, cut where full.
         let mut buf = [0u8; 8];
