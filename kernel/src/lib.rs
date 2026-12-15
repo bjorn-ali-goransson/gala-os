@@ -632,6 +632,12 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     {
         error!("wayland: cannot start the server: {e:?}");
     }
+    // The taskbar's network icon (nt::desktop::wifi): its agent, `gala
+    // wifi agent`, where the desktop has a shell and there is a wireless
+    // adapter.
+    if !nt::desktop::is_bare() && nt::wlan::has_adapter() {
+        nt::action::start_wifi_agent();
+    }
     // `start=a.exe,b.exe` (with `start_args=`) starts programs first and
     // does not wait for them: a server the `run=` programs talk to. They
     // end with the boot. `start_as=system`: they run as SYSTEM (services,

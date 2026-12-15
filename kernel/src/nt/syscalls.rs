@@ -9324,6 +9324,9 @@ fn gala_desktop_action(call: &mut Call<'_>) -> NtStatus {
         desk: call.process.desk.clone(),
     };
     let out = tri!(action::run(&request, &caller, |pid| process::integrity_level(u64::from(pid))));
+    // A Wi-Fi password the flyout took is wiped once copied out (or not).
+    let out = Wiped(out, request.action == action::ACTION_WIFI_SECRET);
+    let out = &out.0;
     let (ptr, room, ret) = (arg!(call, 2), arg!(call, 3) as u32 as usize, arg!(call, 4));
     let entry = match request.action {
         action::ACTION_WINDOWS => action::WINDOW_ENTRY,
@@ -9344,6 +9347,17 @@ fn gala_desktop_action(call: &mut Call<'_>) -> NtStatus {
         tri!(call.write_u32(ret, n as u32));
     }
     NtStatus::SUCCESS
+}
+
+/// An output that is zeroed when dropped when its flag is set.
+struct Wiped(Vec<u8>, bool);
+
+impl Drop for Wiped {
+    fn drop(&mut self) {
+        if self.1 {
+            zeroize::Zeroize::zeroize(self.0.as_mut_slice());
+        }
+    }
 }
 
 /// GalaElevate(Program, ProgramLength, Parameters, ParametersLength,

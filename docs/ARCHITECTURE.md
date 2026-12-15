@@ -12005,6 +12005,9 @@ or, on a fresh machine (no interface key), stores the adapter's
 scripted ones. Then autoconfig connects the first profile in auto mode
 whose network is in range and takes its key.
 
+Its users in gala itself are `gala wifi` and the taskbar's network icon
+and flyout, through this same DLL ("The taskbar's network icon").
+
 What WF's layer 3 (the MLME) and layer 4 (a card's driver) add is an
 `Adapter` whose records come from a radio rather than a script; the
 device, the DLL and the sessions stay. Left: the discovery connection
@@ -14021,6 +14024,101 @@ through the screen check).
   than a gone window is a warning; gone windows' icons are logged as
   removed.
 
+#### The taskbar's network icon
+
+Code: `desktop/wifi.rs` (the message, the flyout's model and pixels,
+the password's keeping; host tests there), its wiring in
+`desktop/mod.rs` (the slot, hits, keys, layers), `nt::action`
+(WifiState, WifiNote, WifiSecret; `start_wifi`, `start_wifi_agent`),
+`user/gala/src/wlan.rs` (`gala wifi` and its agent) over
+`user/gala/src/wifi.rs` (what the bytes mean, the order, the bars, the
+profile XML, the message; host tests). Test: `wifi_test` (scenarios
+`wifi_cli`, `wifi_none`, `wifi_ui` with its screen check).
+
+- **The shell draws, a program reads.** The kernel's shell never talks
+  to the wireless device: `gala wifi agent`, which the kernel starts at
+  boot as the boot user where the desktop has a shell and `nt::wlan`
+  has an adapter (suspended until the shell knows its pid; the only
+  process whose WifiState is taken: STATUS_ACCESS_DENIED for others),
+  follows wlanapi's notifications (ACM and MSM; the callback only
+  records and signals, the main thread reads the state again) and sends
+  GalaDesktopAction's WifiState (18): a text of tab-split lines, `wifi
+  1 <present> <bars> <quality> <connected SSID>`, `status <text>`, and
+  `net <bars> <quality> <flags c|s|l> <SSID>` per network in the
+  command's order (cut at 520 units, the weakest first). Bars, order
+  and status words are `gala::wifi`'s, so the flyout and `gala wifi
+  scan` never disagree. When the agent ends the icon goes (logged).
+- **The icon**: the slot next to the clock (the programs' icons left of
+  it), four rising bars (3 px wide, 4 to 13 high) lit from the left as
+  `gala::wifi::bars` gives for the signal (0 at quality 0, 1 below 40,
+  2 below 60, 3 below 80, else 4: gala's steps, Microsoft documents
+  none); dim with a small cross when nothing is connected; no icon
+  without an adapter. Its tip: `Wi-Fi: <SSID>, signal N%` or `Wi-Fi:
+  not connected`. There is no wired indication: shasha has none.
+- **The flyout** (a click on the icon; it asks for a scan, `gala wifi
+  scan`, as Windows scans when its list opens): 360 px at the right
+  above the taskbar, a head, the networks (the connected one first,
+  then by signal), the selected one opened with its password box (a
+  secured network not saved and not connected) and buttons (Connect or
+  Disconnect, and Forget for a saved one), a status line with the
+  agent's last word (`Connecting to X...`, `Couldn't connect to X: wrong
+  password`, `Connected to X`, `Disconnected from X`) or the shell's
+  own until then. Keys: Up and Down select, Enter does the first
+  action (or moves to the password box, where it connects), Tab and
+  Shift+Tab move between the list, the box and the buttons (Enter and
+  Space press them), Escape closes; typed characters are a US layout's.
+  A click selects or presses; one beside it closes it, as the start
+  menu's; opening the start menu closes it. A typed password's attempt
+  that fails (gala deletes the profile it made, so the network needs a
+  password again) gives the focus back to the password box
+  (`Flyout::sent`), for the next try.
+- **Actions are `gala wifi`**: Connect, Disconnect and Forget run
+  `C:\gala\gala.exe wifi connect "<SSID>" [--password-from-flyout]`,
+  `wifi disconnect`, `wifi forget "<SSID>"` as the boot user with no
+  window (`Launch::Wifi`, `nt::action::start_wifi`; the SSID quoted as
+  CommandLineToArgvW reads it). A password typed (8 to 63 printable
+  characters, checked before anything runs) stays in the shell
+  (`wifi::Secret`); the connect starts suspended, the shell binds the
+  password to its pid, then it runs and asks with WifiSecret (20),
+  which answers that process alone, for that SSID, once
+  (STATUS_NOT_FOUND otherwise); the answer is wiped in the kernel once
+  copied out (`syscalls::Wiped`). The shell's copies are wiped when
+  taken, when the flyout closes and when the process ends without
+  asking. A password is never logged or put in a command line.
+- **`gala wifi`** (the command): `status` (adapter, GUID, state, SSID,
+  profile, BSSID, signal with its bars, security, channel, speed,
+  address from iphlpapi's GetAdaptersAddresses for the adapter named
+  by the GUID, else `none`), `scan` (WlanScan and its scan_complete,
+  then the list), `connect` (a saved network by its profile; else a
+  WLANProfile saved first with WlanSetProfile, then WlanConnect and the
+  wait for its connection_complete; a profile it saved for a connection
+  that failed is deleted again, as Windows keeps none for a network it
+  could not join), `disconnect` (no error when nothing is connected),
+  `forget` (WlanDeleteProfile of the profile named, exactly or the one
+  matching without case). The password from `--password-stdin` (the
+  first line), `--password` (with a warning that other processes can
+  read a command line) or `--password-from-flyout`; each copy wiped.
+  wlanapi is loaded at run time, so gala.exe still imports only
+  kernel32 and ntdll and a wlanapi without an export is
+  `error 127 (ERROR_PROC_NOT_FOUND): wlanapi.dll has no <name>`. Exit
+  codes: no adapter or no such network or profile 2, usage 1 (a
+  secured network with no password, a password of the wrong length, two
+  password options), a failed connection 4 with Microsoft's reason in
+  words.
+- **Observability**: every `gala wifi` action tells the kernel its
+  outcome (WifiNote, 19): `wifi: <action>: <outcome> (pid N[, error
+  E][, reason 0xR])` and a `net` event `wifi`; the shell logs `desktop:
+  wifi icon: connected to <SSID> (N bars)` (`not connected`, `none`) and
+  `desktop: wifi status: <text>` when they change, `desktop: wifi
+  flyout open: N networks`, `closed`, `desktop: wifi flyout: <op>
+  <SSID>`, `desktop: wifi flyout runs <gala> <args> (pid N)`, the
+  password's hand-over (`went to pid N`, or a refusal), each a `window`
+  event (`wifi icon`, `wifi status`, `wifi flyout`).
+- **Limits**: one interface (the first); the agent is not started
+  again if it ends; the US layout for passwords; the flyout lists at
+  most ten networks; no wired adapter's icon; no hidden networks (an
+  SSID typed by hand), 802.1X or WEP profiles from the flyout.
+
 #### Window behaviour
 
 Every action on a window (taskbar, caption buttons, Snap keys, the
@@ -14332,12 +14430,12 @@ CLI-first.
 process list and `kill`, `stats`, `attach` (the console switch,
 "Presenters (B3a)"), the package commands ("Installing software"),
 `gaps` (ROADMAP GR), `linux-install` and `setup` ("Installing gala onto
-a disk").
+a disk"), `wifi` ("The taskbar's network icon").
 
 - **One description per command** (`user/gala/src/commands.rs`,
   `COMMANDS`): its words (`gaps show` is two), aliases (winget's `add`,
   `find`, `ls`, `update`, `remove`, `rm`), summary, category (desktop,
-  processes, programs, sessions, machine, diagnostics), effect (reads,
+  network, processes, programs, sessions, machine, diagnostics), effect (reads,
   changes, destroys: ends, closes, removes or erases), whether it
   reaches outside the machine, and its arguments (a word, a number, a
   window, a choice, `--flag`, `--option value`; required or not; one may
@@ -14399,7 +14497,8 @@ if it is one of them, else the newest). ROADMAP MCP.
   ending `[gala exited with code N: <meaning>]`. Output past 256 KiB is
   cut, and says so.
 - **Offered**: `gala_tools` and the commands that only read (windows,
-  programs, tray, ps, stats, search, list, gaps, gaps show). `gala_tools`
+  programs, tray, wifi status, wifi scan, ps, stats, search, list, gaps,
+  gaps show). `gala_tools`
   with no argument lists the categories (summary, how many tools, how
   many offered); with a category, its tools with their schemas, hints
   and whether they are offered. A call of a tool that changes the

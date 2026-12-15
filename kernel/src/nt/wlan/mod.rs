@@ -464,6 +464,12 @@ pub fn configure(mode: &str) -> bool {
     true
 }
 
+/// Whether there is a wireless interface (the shell's network icon is
+/// for one).
+pub fn has_adapter() -> bool {
+    !adapters().is_empty()
+}
+
 /// The interfaces there are.
 fn adapters() -> &'static [Adapter] {
     if SIMULATED.load(Ordering::SeqCst) { core::slice::from_ref(&SIM) } else { &[] }

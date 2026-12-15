@@ -271,6 +271,29 @@ port. Lines that tools and agents rely on:
   with the session, the pid and the outcome. No key, pass-phrase or
   sealed blob is ever in a line or an event; a profile's name and SSID
   are.
+- `gala wifi` and the taskbar's network icon (ARCHITECTURE "The
+  taskbar's network icon"): each `gala wifi` action's outcome, as the
+  command tells the kernel (GalaDesktopAction's WifiNote): `wifi:
+  <action>: <outcome> (pid N[, error E][, reason 0xR])` (`wifi: scan: 3
+  networks`, `wifi: connect gala-wpa3: couldn't connect to gala-wpa3:
+  wrong password (pid 9, reason 0x48014)`, `wifi: forget X: forgotten`,
+  `... failed: error 127 (ERROR_PROC_NOT_FOUND): wlanapi.dll has no
+  WlanConnect`) and a `net` event `wifi`. The shell: `desktop: the
+  network icon's agent: C:\gala\gala.exe wifi agent (pid N)` at boot (or
+  why not), `desktop: wifi icon: connected to <SSID> (N bars)` (`not
+  connected`, `none (no wireless adapter)`) and `desktop: wifi status:
+  <text>` as they change, `desktop: wifi flyout open: N networks (a scan
+  asked for)`, `desktop: wifi flyout closed`, `desktop: wifi flyout:
+  <op> <SSID>` and `desktop: wifi flyout runs <gala> <args> (pid N)`,
+  `desktop: wifi: the flyout's password went to pid N` (or `pid N asked
+  for a password the flyout holds not for it`, `pid N ended without
+  taking the flyout's password: wiped`), `the wifi agent (pid N) ended:
+  the network icon goes`; `window` events `wifi icon`, `wifi status`,
+  `wifi flyout`. A flyout that shows nothing new after an action: its
+  `runs` line says whether the command started, the command's `wifi:`
+  line what it got, the `wlan:` lines what the device did, and `desktop:
+  wifi status:` what the agent made of the notifications. No password
+  is in any of them; an SSID is.
 - `display:` at the end of a boot (virtio-gpu commands, flushes, mode
   changes, errors, resets, the last error).
 - Pool and handle quotas (`nt::quota`; ARCHITECTURE "Pool and handle

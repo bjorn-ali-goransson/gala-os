@@ -3452,6 +3452,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "wifi_test"
+version = "0.1.0"
+
+[[package]]
 name = "win32_misc_test"
 version = "0.1.0"
 
