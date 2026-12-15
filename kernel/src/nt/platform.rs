@@ -145,6 +145,9 @@ pub trait Threads {
     /// manager's statistics (`sched::stats`). A platform that does not
     /// schedule keeps no statistics and ignores it.
     fn wait_as(_class: crate::sched::WaitClass) {}
+    /// Which object that wait is on (`sched::stats::WaitNote`), for the
+    /// state dump. Ignored by a platform that keeps no statistics.
+    fn waiting_for(_note: crate::sched::stats::WaitNote) {}
     /// Every thread's scheduling statistics; `f` runs under the
     /// scheduler's lock and must not block or allocate. A platform whose
     /// host schedules has none (gala-um).
@@ -463,6 +466,10 @@ pub fn thread_state(thread: ThreadId) -> u32 {
 #[inline]
 pub fn wait_as(class: crate::sched::WaitClass) {
     <P as Threads>::wait_as(class)
+}
+#[inline]
+pub fn waiting_for(note: crate::sched::stats::WaitNote) {
+    <P as Threads>::waiting_for(note)
 }
 #[inline]
 pub fn thread_stats(f: &mut dyn FnMut(&crate::sched::ThreadStats)) {
