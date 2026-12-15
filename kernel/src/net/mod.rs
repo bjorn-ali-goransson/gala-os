@@ -1,14 +1,16 @@
-//! Networking: a virtio-net card or a USB Ethernet adapter (`card`), a
-//! loopback device and the smoltcp TCP/IP
-//! stack (0BSD, see THIRD_PARTY.md), with the static address QEMU's
-//! user-mode network expects (10.0.2.15/24, gateway 10.0.2.2) or, with
-//! `net=dhcp`, the one a DHCP server leases (`dhcp`). `tcp` is
+//! Networking: network cards (`card`: a virtio-net card, USB Ethernet
+//! adapters, up to `tcp::MAX_CARDS` at once), a loopback device and the
+//! smoltcp TCP/IP stack (0BSD, see THIRD_PARTY.md), each card with the
+//! static address QEMU's user-mode network expects (10.0.2.15/24,
+//! gateway 10.0.2.2) or, with `net=dhcp`, the one a DHCP server leases
+//! (`dhcp`); a packet leaves by the card `route` picks. `tcp` is
 //! the kernel's socket API; `nt::afd` builds Windows sockets on it.
 //! Design: docs/ARCHITECTURE.md, "Networking".
 
 pub mod card;
 pub mod dhcp;
 pub mod loopback;
+pub mod route;
 pub mod tcp;
 pub mod udp;
 pub mod virtio_net;
@@ -161,7 +163,7 @@ impl core::fmt::Display for Ip {
 }
 
 /// The machine has a network card (the task manager's network graph); a
-/// USB adapter's while it is plugged in (`tcp::Stack::tend_card`).
+/// USB adapter's while it is plugged in (`tcp::Stack::tend_cards`).
 static CARD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Whether a network card was found.
@@ -196,8 +198,9 @@ pub fn init(dhcp: Option<dhcp::Settings>, carried: Option<dhcp::Carried>) {
         }
     };
     let virtio = card.is_some();
-    // The USB adapter set up at boot, if there is no virtio-net card (one
-    // plugged in later is adopted by the stack: `tcp::Stack::tend_card`).
+    // The USB adapter set up at boot, if there is no virtio-net card (any
+    // other, then or later, is adopted by the stack beside it:
+    // `tcp::Stack::tend_cards`).
     let adapter = if virtio { None } else { crate::usb::net_adapter() };
     let card = card.or_else(|| {
         let a = adapter?;
@@ -212,7 +215,7 @@ pub fn init(dhcp: Option<dhcp::Settings>, carried: Option<dhcp::Carried>) {
             m[4],
             m[5]
         );
-        Some(Card::Usb(UsbNet { mac: m }))
+        Some(Card::Usb(UsbNet { mac: m, id: a.id }))
     });
     let has_card = card.is_some();
     CARD.store(has_card, core::sync::atomic::Ordering::Relaxed);
@@ -226,7 +229,7 @@ pub fn init(dhcp: Option<dhcp::Settings>, carried: Option<dhcp::Carried>) {
         }
         dhcp.is_some()
     });
-    match tcp::start(card, adapter.map(|a| a.id), dhcp, carried.as_ref()) {
+    match tcp::start(card, dhcp, carried.as_ref()) {
         Ok(()) if has_card && dhcp.is_some() => info!("net: link up, the address from DHCP"),
         Ok(()) if has_card => info!("net: link up, {ADDRESS}/{PREFIX}, gateway {GATEWAY}"),
         Ok(()) => {}

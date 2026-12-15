@@ -577,6 +577,7 @@ xtask that change how a scenario boots:
 | `USB_NET_SCENARIOS` | the scenario's user network (a net scenario's, or `DHCP_SCENARIOS`' at 10.0.3.0/24) behind QEMU's `usb-net` (a CDC-ECM function, device `nic0` with the MAC address 52:54:00:12:34:56) on a `qemu-xhci`, no virtio-net card (`usb_net`, `usb_dhcp_link`, `nic_hotplug_test`) |
 | `CARD_SCENARIOS` | a network card and nothing connecting to it (the driver's set-up alone: `arm_boot`) |
 | `DHCP_SCENARIOS` | a network card on QEMU's user network at 10.0.3.0/24, whose address the guest asks for by DHCP (`net=dhcp`; `dhcp_test`, `wow64_dhcp_test`, `handover_dhcp`, `dhcp_renew`, `handover_dhcp_renew`; on QEMU's `usb-net` for those also in `USB_NET_SCENARIOS`) |
+| `TWO_NIC_SCENARIOS` | two user networks: `n0` at 10.0.3.0/24 behind a virtio-net card, and `n1` at 10.0.4.0/24 with no device until the scenario's `LINK_STEPS` plug a `usb-net` into its `qemu-xhci` (`device_add usb-net,id=nic1,netdev=n1,bus=xhci.0,...`); each has `xtask serve-page` at .100:80, and `n1` forwards 10.0.4.100:7 through `xtask relay` to a host port that comes back in to the guest's port 7 on `n1`, so the guest can connect to its own second card from outside (`multi_nic_test`) |
 | `LINK_STEPS` | monitor commands sent when the serial log first has a line, in order: something outside the guest at a moment the guest chooses, such as its link going down (`set_link n0 off`; `dhcp_link_test`) or its USB adapter unplugged and plugged in again (`device_del nic0`, `device_add usb-net,...`; `nic_hotplug_test`); each is noted in the run's output (`xtask: link: "<command>" at <t> s`, or what QEMU said, or that its line never came) |
 | `DISK_SCENARIOS` | a disk, sparse, with the most it may take on the host; on virtio-blk unless `DISK_CONTROLLERS` names AHCI or NVMe ("Disk tests") |
 | `GPU_SCENARIOS` | a virtio-gpu screen ("GPU tests") |
@@ -874,8 +875,8 @@ Two limits are worth knowing before reaching for this:
 ### Network tests
 
 VMs have no network card unless the scenario is in `NET_SCENARIOS`,
-`HOST_PAGE_SCENARIOS`, `CARD_SCENARIOS` or `DHCP_SCENARIOS` (`-nic none`
-otherwise).
+`HOST_PAGE_SCENARIOS`, `CARD_SCENARIOS`, `DHCP_SCENARIOS` or
+`TWO_NIC_SCENARIOS` (`-nic none` otherwise).
 
 - A DHCP scenario's card is on a user network of its own subnet,
   10.0.3.0/24, so nothing in it can pass by the static 10.0.2.15: its
@@ -955,12 +956,26 @@ image, what the image must hold afterwards).
   A driver change runs the scenarios of each controller
   (`disk_test,disk_test_ahci,disk_test_nvme`, their `disk_reset*`, and
   `persist_test,persist_nvme`).
+- `setup` and `check` see an image of up to 64 MiB whole, of a larger
+  one only its first MiB. A larger disk with a layout of its own (a GPT
+  with its backup at the end, partitions holding known bytes) is laid out
+  and checked as a file by `FILE_DISKS` (scenario, lay out, check):
+  `install_free_space` and `install_free_space_esp`, whose checks read
+  the table back, compare the partitions' bytes, and run `fsck.fat -n`
+  and `mtype` (dosfstools, mtools) on an EFI system partition.
 - Raw disk access needs an administrator, so their programs run
   `as=system`.
 - `earlier_boots` boots the same image first (each with the lines its
   log must have; logs kept as `<iso>.boot<n>.serial.log`): that is how a
   test checks what survives a reboot (`persist_test`, which tells the
-  boots apart by what it finds on C:).
+  boots apart by what it finds on C:). An earlier boot's screen check
+  is in `EARLIER_SCREEN` (by scenario; the last boot's stays in
+  `SCREEN_SCENARIOS`): `install_gui` drives the installer's window in
+  its first boot and checks the desktop the disk boots to in its last.
+  An earlier boot that ends by restarting the machine (an unattended
+  install's `reboot = yes`) is in `EARLIER_RESTART`: QEMU's `-no-reboot`
+  turns the reset into its exit with status 0, so its lines must name
+  the kernel's `power:` line (a triple fault resets the machine too).
 - `persist` keeps C: on the disk, files' contents in its data area (a
   disk-backed C:, ARCHITECTURE "A disk-backed C:"): a scenario that
   writes more than the VM's memory (`volume_test`, `memload_test`,
@@ -2146,6 +2161,18 @@ To try a new program: `cargo xtask iso --file path/to/app.exe
 run=app.exe "args=..."` and boot it with QEMU (`-cpu max`), then follow
 the ledger and the program's own error messages.
 
+An image that installs itself with no questions (ROADMAP IN step 4,
+ARCHITECTURE "Installing gala onto a disk"): `cargo xtask iso --file
+path/to/gala-unattend.txt` (the file must have that name: the kernel
+finds it among the boot modules and runs `gala setup --answer` at
+boot). With `erase = yes` it erases the disk its `disk =` rule picks
+once booted, so keep such an image away from machines whose disks
+matter; the rule refuses any disk with partitions on it. With
+`free-space = yes` it goes into the picked disk's free space and keeps
+its partitions (`user/setup/unattend/free-space`). Writing the file onto a stick made
+from another image does nothing: the sealed limine.conf names the
+modules.
+
 ### Signed images
 
 Every image xtask makes is sealed (R8; ARCHITECTURE "Chain of trust";
@@ -2275,7 +2302,7 @@ QEMU by UEFI with an empty virtio disk beside the CD (`-drive
 if=virtio,format=raw,file=disk.img`; gala has no IDE driver, and the
 installed disk boots by UEFI only, ROADMAP IN step 3), the image
 installs itself onto that disk from the desktop (UAC's prompt, then
-`gala setup`'s questions; `install_from_menu`).
+the installer's window; `install_from_menu`).
 A newer run cancels an older one still running, and each job downloads
 its image back and checks the checksum. It runs in the `release` environment, with
 `release.yml`'s R2 variables and secrets. The aarch64 demo is
@@ -6947,7 +6974,7 @@ ARCHITECTURE "Waits".
 | NT personality (objects, processes, files, sections, syscalls, registry seed) | `kernel/src/nt/` |
 | Linux personality (exec, system calls, mmap/brk, ELF loader, initial stack, syscall/errno tables) | `kernel/src/lx/` |
 | Linux ABI data (signal frames, sigsets, termios, struct layouts) | `kernel/lx_abi/` |
-| Wi-Fi: the WPA2-PSK supplicant's core (PSK, PTK, EAPOL-Key, the 4-way handshake, CCMP; host-tested against 802.11's and the RFCs' vectors, `cargo test -p wpa`) | `kernel/wpa/` |
+| Wi-Fi: the WPA2-PSK supplicant's core (PSK, PTK, EAPOL-Key, the 4-way and group key handshakes, CCMP and its replay counters), WPA3's SAE (`src/sae.rs`) and protected management frames (`src/mfp.rs`, `src/bip.rs`); host-tested against 802.11's and the RFCs' vectors, `cargo test -p wpa` | `kernel/wpa/` |
 | Ramfs, boot-module tar trees | `kernel/src/fs/` |
 | Disk (virtio-blk, NVMe, AHCI; `hw.rs` the drivers' platform and host fakes) | `kernel/src/disk/` |
 | Display (virtio-gpu; the protocol and driver host-tested) | `kernel/src/display/` |

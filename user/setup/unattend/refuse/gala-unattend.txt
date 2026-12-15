@@ -1,0 +1,5 @@
+# install_unattended_refused's answer file: disk 0 holds gala's C:, so
+# the install is refused and nothing is written.
+disk = 0
+erase = yes
+reboot = yes

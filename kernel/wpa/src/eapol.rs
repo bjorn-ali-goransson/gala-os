@@ -23,7 +23,8 @@
 //! The MIC (12.7.2 b) 1), Table 12-8) is computed with the KCK over the
 //! whole EAPOL packet, from the Protocol Version to the end of the Key
 //! Data, with the MIC field zero: HMAC-SHA1 truncated to 128 bits for
-//! Key Descriptor Version 2, AES-128-CMAC for version 3. Octets after the
+//! Key Descriptor Version 2, AES-128-CMAC for version 3 and for AKM
+//! 00-0F-AC:8 (SAE, version 0). Octets after the
 //! body (an Ethernet frame's padding) are not the packet's.
 
 use crate::Akm;
@@ -210,7 +211,7 @@ fn mic_of(akm: Akm, kck: &[u8; 16], zeroed: &[u8]) -> [u8; 16] {
             m.copy_from_slice(&hmac_sha1(kck, &[zeroed])[..16]);
             m
         }
-        Akm::PskSha256 => aes_cmac(kck, zeroed),
+        Akm::PskSha256 | Akm::Sae => aes_cmac(kck, zeroed),
     }
 }
 

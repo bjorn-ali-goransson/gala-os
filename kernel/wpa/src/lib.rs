@@ -6,36 +6,57 @@
 //! - [`Ptk::derive`]: the pairwise key hierarchy (12.7.1.3, 12.7.1.7):
 //!   "Pairwise key expansion" over Min/Max(AA, SPA) and Min/Max(ANonce,
 //!   SNonce), with PRF-384 (AKM 00-0F-AC:2, PSK) or KDF-SHA256-384 (AKM
-//!   00-0F-AC:6, PSK-SHA256); split into KCK, KEK and TK (CCMP-128).
+//!   00-0F-AC:6, PSK-SHA256, and 00-0F-AC:8, SAE); split into KCK, KEK
+//!   and TK (CCMP-128).
 //! - [`eapol`]: EAPOL-Key frames (12.7.2) and their MIC.
 //! - [`Supplicant`]: the supplicant's side of the 4-way handshake
 //!   (12.7.6): message 1 answered with message 2, message 3 checked
-//!   (replay counter, ANonce, MIC, the RSNE against the Beacon's, the GTK
-//!   unwrapped from the Key Data) and answered with message 4, the keys
-//!   handed over to install. Every refusal is a [`Reject`] with a reason.
+//!   (replay counter, ANonce, MIC, the RSNE against the Beacon's, a
+//!   second RSNE's pairwise cipher assignment, the GTK unwrapped from the
+//!   Key Data) and answered with message 4, the keys handed over to
+//!   install. Then the group key handshake (12.7.7, `group`): group
+//!   message 1 answered with group message 2 and its GTK handed over.
+//!   Every refusal is a [`Reject`] with a reason.
 //! - [`ccm`] and [`ccmp`]: CCM (RFC 3610) and CCMP-128 (12.5.3) for data
-//!   frames.
+//!   frames, with the receive replay counters per key and TID
+//!   (12.5.3.4.4).
+//! - [`sae`]: WPA3-Personal's SAE (12.4) on group 19, whose PMK feeds the
+//!   4-way handshake under AKM 00-0F-AC:8 ([`Akm::Sae`]).
+//! - Protected management frames (802.11w): [`mfp`] negotiates them from
+//!   the RSNEs' MFPC and MFPR and tells the robust management frames;
+//!   with MFP the IGTK KDE of message 3 and group message 1 is required
+//!   and its [`Igtk`] handed over; [`bip`] is BIP-CMAC-128 for
+//!   group-addressed robust management frames with the IPN replay
+//!   counter, and [`ccmp`] protects the individually addressed ones.
 //!
 //! Invariants: nothing here panics on a peer's bytes; nothing allocates;
 //! no `unsafe`; a MIC is compared in constant time; a frame that fails its
 //! MIC or integrity check changes no state and leaves no plaintext behind;
-//! the keys are handed over once per handshake (a retransmitted message 3
-//! is answered without installing them again, 12.7.6.4).
+//! a key is handed over once (a retransmitted message 3 or group message 1
+//! is answered without installing it again, which would reset its receive
+//! counters); the PMK, PTK, GTK and IGTK are wiped when dropped (`wipe`).
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
+pub mod bip;
 pub mod ccm;
 pub mod ccmp;
 pub mod crypto;
 pub mod eapol;
+mod group;
+mod kde;
+pub mod mfp;
+pub mod sae;
 #[cfg(test)]
 mod tests;
+mod wipe;
 
 use core::fmt;
-use crypto::{aes_key_unwrap, kdf_sha256, pbkdf2_hmac_sha1, prf_sha1};
+use crypto::{kdf_sha256, pbkdf2_hmac_sha1, prf_sha1};
 pub use eapol::KeyInfo;
-use eapol::{KeyFrame, MAX_FRAME, MAX_KEY_DATA, ParseError};
+use eapol::{KeyFrame, MAX_FRAME, ParseError};
+use zeroize::Zeroize;
 
 /// The authentication and key management suite (9.4.2.24.3, Table 9-151).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +67,10 @@ pub enum Akm {
     /// 00-0F-AC:6, PSK-SHA256: KDF-SHA256, MIC AES-128-CMAC, Key
     /// Descriptor Version 3.
     PskSha256,
+    /// 00-0F-AC:8, SAE (12.4): the PMK from SAE, KDF-SHA256, MIC
+    /// AES-128-CMAC, Key Descriptor Version 0 (the AKM defines the
+    /// algorithms, 12.7.2 b) 1)).
+    Sae,
 }
 
 impl Akm {
@@ -54,6 +79,7 @@ impl Akm {
         match self {
             Akm::Psk => 2,
             Akm::PskSha256 => 3,
+            Akm::Sae => 0,
         }
     }
 
@@ -62,11 +88,12 @@ impl Akm {
         match self {
             Akm::Psk => 2,
             Akm::PskSha256 => 6,
+            Akm::Sae => 8,
         }
     }
 }
 
-/// The PMK: with PSK, the PSK itself (12.7.1.3).
+/// The PMK: with PSK, the PSK itself (12.7.1.3). Wiped when dropped.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Pmk(pub [u8; 32]);
 
@@ -99,13 +126,14 @@ impl Pmk {
         if !(1..=32).contains(&ssid.len()) {
             return Err(PskError::SsidLength);
         }
-        let mut pmk = [0u8; 32];
-        pbkdf2_hmac_sha1(passphrase, ssid, 4096, &mut pmk);
-        Ok(Pmk(pmk))
+        let mut pmk = Pmk([0; 32]);
+        pbkdf2_hmac_sha1(passphrase, ssid, 4096, &mut pmk.0);
+        Ok(pmk)
     }
 }
 
 /// The PTK for CCMP-128 (12.7.1.3): KCK, KEK and TK, 128 bits each.
+/// Wiped when dropped.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Ptk {
     /// Authenticates EAPOL-Key frames (their MIC).
@@ -129,7 +157,8 @@ impl Ptk {
     /// PTK = PRF-384 or KDF-SHA256-384(PMK, "Pairwise key expansion",
     /// Min(AA, SPA) || Max(AA, SPA) || Min(ANonce, SNonce) || Max(ANonce,
     /// SNonce)) (12.7.1.3), with the octet strings compared as unsigned
-    /// big-endian integers.
+    /// big-endian integers: PRF-384 for PSK, KDF-SHA256-384 for PSK-SHA256
+    /// and SAE.
     pub fn derive(
         akm: Akm,
         pmk: &Pmk,
@@ -148,17 +177,19 @@ impl Ptk {
         let mut ptk = [0u8; 48];
         match akm {
             Akm::Psk => prf_sha1(&pmk.0, PAIRWISE_LABEL, &data, &mut ptk),
-            Akm::PskSha256 => kdf_sha256(&pmk.0, PAIRWISE_LABEL, &data, &mut ptk),
+            Akm::PskSha256 | Akm::Sae => kdf_sha256(&pmk.0, PAIRWISE_LABEL, &data, &mut ptk),
         }
         let mut p = Ptk { kck: [0; 16], kek: [0; 16], tk: [0; 16] };
         p.kck.copy_from_slice(&ptk[..16]);
         p.kek.copy_from_slice(&ptk[16..32]);
         p.tk.copy_from_slice(&ptk[32..]);
+        ptk.zeroize();
         p
     }
 }
 
-/// The group key message 3 carries (the GTK KDE, 12.7.2 Figure 12-37).
+/// The group key message 3 or group message 1 carries (the GTK KDE, 12.7.2
+/// Figure 12-37). Its key is wiped when dropped.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Gtk {
     key: [u8; 32],
@@ -167,7 +198,8 @@ pub struct Gtk {
     pub key_id: u8,
     /// Whether the STA transmits with it (the KDE's Tx bit).
     pub tx: bool,
-    /// Its receive sequence counter's start (message 3's Key RSC).
+    /// Its receive sequence counter's start (the Key RSC of the message
+    /// that carried it; [`Gtk::rx_counters`]).
     pub rsc: [u8; 8],
 }
 
@@ -188,11 +220,67 @@ impl fmt::Debug for Gtk {
     }
 }
 
+/// The integrity group key of BIP-CMAC-128, from an IGTK KDE (12.7.2):
+/// it protects group-addressed robust management frames (`bip`). Its key
+/// is wiped when dropped.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Igtk {
+    key: [u8; 16],
+    /// 4 or 5.
+    pub key_id: u16,
+    /// Its receive replay counter's start, the least significant octet
+    /// first ([`Igtk::rx_counter`]).
+    pub ipn: [u8; 6],
+}
+
+impl Igtk {
+    pub fn new(key_id: u16, key: [u8; 16], ipn: [u8; 6]) -> Igtk {
+        Igtk { key, key_id, ipn }
+    }
+
+    pub fn key(&self) -> &[u8; 16] {
+        &self.key
+    }
+
+    /// The BIP replay counter this IGTK starts with: the KDE's IPN.
+    pub fn rx_counter(&self) -> bip::ReplayCounter {
+        bip::ReplayCounter::from_ipn(&self.ipn)
+    }
+
+    /// The same key under the same Key ID (the key compared in constant
+    /// time).
+    pub(crate) fn same_key(&self, other: &Igtk) -> bool {
+        self.key_id == other.key_id && crypto::ct_eq(&self.key, &other.key)
+    }
+}
+
+impl fmt::Debug for Igtk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Igtk")
+            .field("key_id", &self.key_id)
+            .field("ipn", &self.ipn)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The keys to install once the handshake completes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Keys {
     pub ptk: Ptk,
-    pub gtk: Gtk,
+    /// Message 3's GTK; none when it is the GTK already installed (a PTK
+    /// rekey): installing it again would reset its receive counters.
+    pub gtk: Option<Gtk>,
+    /// Message 3's IGTK when MFP is negotiated; none without MFP or when
+    /// it is the IGTK already installed.
+    pub igtk: Option<Igtk>,
+}
+
+/// The group keys a group message 1 brings that are not installed yet
+/// (at least one is there).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupKeys {
+    pub gtk: Option<Gtk>,
+    pub igtk: Option<Igtk>,
 }
 
 /// A frame to send to the authenticator.
@@ -223,6 +311,9 @@ pub enum Step {
     /// Send message 4, then install the keys (12.7.6.4: the PTK is
     /// installed once message 4 is queued).
     SendAndInstall(Frame, Keys),
+    /// Send group message 2 and install the new GTK, IGTK or both
+    /// (12.7.7.3).
+    SendAndInstallGroup(Frame, GroupKeys),
 }
 
 /// Why a frame was refused: each is an `events=net` reason (ROADMAP WF
@@ -233,8 +324,9 @@ pub enum Reject {
     Malformed(ParseError),
     /// The Key Descriptor Version is not the AKM's.
     DescriptorVersion { got: u16, want: u16 },
-    /// A group key handshake message (Key Type 0): not handled yet.
-    GroupKeyMessage,
+    /// A group key handshake message (Key Type 0) before a 4-way
+    /// handshake installed a PTK to check it with.
+    NoPairwiseKey,
     /// A frame the authenticator does not send in this state: no Key Ack,
     /// Request or Error set, message 3 before message 1, a MIC-carrying
     /// frame without Install.
@@ -259,8 +351,15 @@ pub enum Reject {
     /// Message 3's RSNE is not the one in the Beacon or Probe Response
     /// (12.7.6.4: the association is to be refused).
     RsneMismatch,
-    /// Message 3 carries no GTK KDE.
+    /// Message 3's second RSNE (12.7.6.4) assigns a pairwise cipher the
+    /// STA cannot use (not exactly one suite, CCMP-128, offered in the
+    /// STA's own RSNE): the association is to be refused.
+    PairwiseCipher,
+    /// Message 3 or group message 1 carries no GTK KDE.
     NoGtk,
+    /// MFP is negotiated and message 3 or group message 1 carries no
+    /// IGTK KDE.
+    NoIgtk,
 }
 
 impl Reject {
@@ -269,7 +368,7 @@ impl Reject {
         match self {
             Reject::Malformed(_) => "malformed EAPOL-Key frame",
             Reject::DescriptorVersion { .. } => "key descriptor version not the AKM's",
-            Reject::GroupKeyMessage => "group key handshake not supported",
+            Reject::NoPairwiseKey => "group key message before the pairwise key",
             Reject::Unexpected => "unexpected message",
             Reject::Replay { .. } => "replayed counter",
             Reject::AnonceChanged => "ANonce differs from message 1",
@@ -279,7 +378,9 @@ impl Reject {
             Reject::KeyDataUnwrap => "key data unwrap failed",
             Reject::KeyDataFormat => "malformed key data",
             Reject::RsneMismatch => "RSNE differs from the beacon's",
-            Reject::NoGtk => "no GTK in message 3",
+            Reject::PairwiseCipher => "pairwise cipher assignment not CCMP-128",
+            Reject::NoGtk => "no GTK KDE in the key data",
+            Reject::NoIgtk => "no IGTK KDE in the key data",
         }
     }
 }
@@ -329,6 +430,9 @@ pub struct Config<'a> {
 pub enum ConfigError {
     /// An RSNE is not a whole element with ID 48.
     Rsne,
+    /// The RSNEs' MFP settings do not allow the association
+    /// (`mfp::negotiate`).
+    Mfp(mfp::MfpError),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -356,6 +460,12 @@ pub struct Supplicant {
     tptk: Option<Ptk>,
     /// The PTK handed over to install.
     ptk: Option<Ptk>,
+    /// The GTK handed over to install last.
+    gtk: Option<Gtk>,
+    /// Whether MFP is negotiated (both RSNEs set MFPC).
+    mfp: bool,
+    /// The IGTK handed over to install last.
+    igtk: Option<Igtk>,
     /// The local Key Replay Counter: the last one of a frame whose MIC
     /// verified (12.7.2 c)).
     verified: Option<u64>,
@@ -366,6 +476,7 @@ pub struct Supplicant {
 
 impl Supplicant {
     pub fn new(cfg: &Config<'_>) -> Result<Supplicant, ConfigError> {
+        let mfp = mfp::negotiate(cfg.own_rsne, cfg.ap_rsne).map_err(ConfigError::Mfp)?;
         Ok(Supplicant {
             pmk: cfg.pmk.clone(),
             akm: cfg.akm,
@@ -377,9 +488,18 @@ impl Supplicant {
             anonce: [0; 32],
             tptk: None,
             ptk: None,
+            gtk: None,
+            mfp,
+            igtk: None,
             verified: None,
             seen: None,
         })
+    }
+
+    /// Whether management frame protection is negotiated: its IGTK is
+    /// required in message 3 and group message 1.
+    pub fn mfp(&self) -> bool {
+        self.mfp
     }
 
     /// Whether the handshake completed and the keys were handed over.
@@ -399,16 +519,15 @@ impl Supplicant {
         if k.info.version_bits() != want {
             return Err(Reject::DescriptorVersion { got: k.info.version_bits(), want });
         }
-        if !k.info.contains(KeyInfo::PAIRWISE) {
-            return Err(Reject::GroupKeyMessage);
-        }
         if !k.info.contains(KeyInfo::ACK)
             || k.info.contains(KeyInfo::REQUEST)
             || k.info.contains(KeyInfo::ERROR)
         {
             return Err(Reject::Unexpected);
         }
-        if k.info.contains(KeyInfo::MIC) {
+        if !k.info.contains(KeyInfo::PAIRWISE) {
+            self.group_message1(frame, &k, key_data)
+        } else if k.info.contains(KeyInfo::MIC) {
             self.message3(frame, &k, key_data)
         } else {
             self.message1(&k, random)
@@ -475,13 +594,8 @@ impl Supplicant {
         if !k.info.contains(KeyInfo::ENCRYPTED_KEY_DATA) {
             return Err(Reject::KeyDataNotEncrypted);
         }
-        if key_data.len() < 24 || key_data.len() > MAX_KEY_DATA {
-            return Err(Reject::KeyDataUnwrap);
-        }
-        let mut plain = [0u8; MAX_KEY_DATA];
-        let plain = &mut plain[..key_data.len() - 8];
-        aes_key_unwrap(&ptk.kek, key_data, plain).map_err(|_| Reject::KeyDataUnwrap)?;
-        let gtk = self.check_key_data(plain, k.rsc)?;
+        let (gtk, igtk) =
+            kde::unwrap_with(&ptk.kek, key_data, |kd| self.check_key_data(kd, k.rsc))?;
 
         // Accepted: the MIC verified, so the counter is the local one now.
         self.verified = Some(k.replay_counter);
@@ -500,52 +614,51 @@ impl Supplicant {
         }
         self.state = State::Complete;
         self.ptk = Some(ptk.clone());
-        Ok(Step::SendAndInstall(reply, Keys { ptk, gtk }))
+        let (gtk, igtk) = self.new_group_keys(Some(gtk), igtk);
+        Ok(Step::SendAndInstall(reply, Keys { ptk, gtk, igtk }))
     }
 
-    /// Message 3's decrypted Key Data (12.7.2 j)): elements and KDEs, then
-    /// padding (0xdd and zeros). Its RSNE must be the Beacon's; its GTK KDE
-    /// gives the group key.
-    fn check_key_data(&self, kd: &[u8], rsc: [u8; 8]) -> Result<Gtk, Reject> {
-        let mut rsne_ok = None;
-        let mut gtk = None;
-        let mut i = 0;
-        while i < kd.len() {
-            let id = kd[i];
-            if id == 0xdd && kd.get(i + 1).is_none_or(|&l| l == 0) {
-                break; // padding
-            }
-            let Some(&len) = kd.get(i + 1) else { return Err(Reject::KeyDataFormat) };
-            let body = kd.get(i + 2..i + 2 + len as usize).ok_or(Reject::KeyDataFormat)?;
-            if id == 48 && rsne_ok.is_none() {
-                rsne_ok = Some(&kd[i..i + 2 + len as usize] == self.ap_rsne.as_bytes());
-            } else if id == 0xdd
-                && body.len() >= 4
-                && body[..4] == [0x00, 0x0f, 0xac, 1]
-                && gtk.is_none()
-            {
-                // GTK KDE: Key ID (bits 0-1), Tx (bit 2), a reserved
-                // octet, the GTK.
-                let g = &body[4..];
-                if g.len() < 2 + 16 || g.len() > 2 + 32 {
-                    return Err(Reject::KeyDataFormat);
-                }
-                let mut key = [0u8; 32];
-                key[..g.len() - 2].copy_from_slice(&g[2..]);
-                gtk = Some(Gtk {
-                    key,
-                    len: (g.len() - 2) as u8,
-                    key_id: g[0] & 3,
-                    tx: g[0] & 4 != 0,
-                    rsc,
-                });
-            }
-            i += 2 + len as usize;
-        }
-        if rsne_ok != Some(true) {
+    /// Message 3's decrypted Key Data (12.7.2 j)): its first RSNE must be
+    /// the Beacon's; a second one assigns the pairwise cipher, which must
+    /// be one the STA can use (12.7.6.4); its GTK KDE gives the group key,
+    /// its IGTK KDE the integrity group key when MFP is negotiated.
+    fn check_key_data(&self, kd: &[u8], rsc: [u8; 8]) -> Result<(Gtk, Option<Igtk>), Reject> {
+        let d = kde::parse(kd, rsc)?;
+        if d.rsne != Some(self.ap_rsne.as_bytes()) {
             return Err(Reject::RsneMismatch);
         }
-        gtk.ok_or(Reject::NoGtk)
+        if let Some(second) = d.second_rsne
+            && !kde::pairwise_assignment_usable(second, self.own_rsne.as_bytes())
+        {
+            return Err(Reject::PairwiseCipher);
+        }
+        self.group_keys(d)
+    }
+
+    /// The Key Data's GTK, and its IGTK with MFP (without MFP an IGTK
+    /// KDE is not used).
+    fn group_keys(&self, d: kde::KeyData<'_>) -> Result<(Gtk, Option<Igtk>), Reject> {
+        let gtk = d.gtk.ok_or(Reject::NoGtk)?;
+        let igtk = if self.mfp { Some(d.igtk.ok_or(Reject::NoIgtk)?) } else { None };
+        Ok((gtk, igtk))
+    }
+
+    /// Of the group keys a frame brought, those not installed already,
+    /// recorded as installed.
+    fn new_group_keys(
+        &mut self,
+        gtk: Option<Gtk>,
+        igtk: Option<Igtk>,
+    ) -> (Option<Gtk>, Option<Igtk>) {
+        let gtk = gtk.filter(|g| !self.gtk.as_ref().is_some_and(|old| old.same_key(g)));
+        if let Some(g) = &gtk {
+            self.gtk = Some(g.clone());
+        }
+        let igtk = igtk.filter(|i| !self.igtk.as_ref().is_some_and(|old| old.same_key(i)));
+        if let Some(i) = &igtk {
+            self.igtk = Some(i.clone());
+        }
+        (gtk, igtk)
     }
 
     fn write(&self, k: &KeyFrame, key_data: &[u8], kck: &[u8; 16]) -> Frame {

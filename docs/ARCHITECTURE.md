@@ -9458,9 +9458,9 @@ of their own, clients of it) is the yardstick.
   WTSGetActiveConsoleSessionId's session, CreateProcessAsUserW with
   `winsta0\default`; its exit code is the program's (`consolerun:
   started pid P in session S: ...`, `consolerun: pid P exited with X`;
-  a failing step prints its error and exits with 1). Scenario
-  `office_install_gui` runs ODT's setup.exe through it (SECURITY.md
-  "Elevation").
+  a failing step prints its error and exits with 1). Scenarios
+  `office_install_gui` (ODT's setup.exe) and `install_gui` (gala's
+  installer.exe) run through it (SECURITY.md "Elevation").
 - **shell32, version, powrprof, comctl32, user32 strings**: profile
   folders from the environment (SHGetFolderPathW, SHGetKnownFolderPath:
   the profile's, the Start menu's and Programs under it, per user in
@@ -10789,14 +10789,17 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   `num_buffers`; no offloads); features MAC (and VERSION_1). It is a smoltcp `Device`; a received frame is copied out
   and its slot reposted at once, a sent frame is copied into a free
   transmit slot (counted as dropped when none is free; TCP retransmits).
-- `net::card`: the card the stack sends on, one smoltcp `Device` over
-  either a virtio-net card or the USB CDC-ECM/NCM adapter `usb` set up
-  ("USB"); `net::init` takes a virtio-net card first, else the adapter
-  (`net: usb CDC-ECM|CDC-NCM adapter, mac ...`). The frame and byte
-  counters (`card::RX_FRAMES` etc.) are the card's, whichever it is.
-  The adapter's frames go through the controller's lock, taken inside
-  the stack's (STACK before USB, never the reverse). Either card has
-  the same address and interface (index 2, "Network interfaces").
+- `net::card`: a card the stack sends on, one smoltcp `Device` over
+  either the virtio-net card or one USB CDC-ECM/NCM adapter `usb` set up
+  ("USB"), named by its usb id (`usb::net_send(id, ..)`,
+  `usb::net_receive(id, ..)`); `net::init` starts the stack with the
+  virtio-net card if there is one, else the first adapter (`net: usb
+  CDC-ECM|CDC-NCM adapter, mac ...`), and the stack adopts every other
+  adapter as it comes ("The stack"). The card's nominal speed
+  (`Card::speed`) gives its metric ("Routes"). The frame and byte
+  counters (`card::RX_FRAMES` etc.) are all the cards' together. The
+  adapters' frames go through the controller's lock, taken inside the
+  stack's (STACK before USB, never the reverse).
 - `net::loopback`: a smoltcp `Device` (medium IP, MTU 16 KiB) whose
   transmitted packets come back as received ones, from a fixed ring of
   buffers. 127.0.0.1/8 lives on its own interface: smoltcp has no
@@ -10804,10 +10807,45 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
 
 ### The stack
 
-- `net::stack`: two interfaces, `lo` (always) and `eth` (when a card was
-  found, or from the first USB adapter plugged in; 10.0.2.15/24, gateway
-  10.0.2.2, DNS 10.0.2.3: QEMU's user network), each with its own
-  smoltcp socket set, all under one `IrqMutex` (`STACK`).
+- `net::stack`: `lo` (always) and a list of cards (`Stack::cards`, at
+  most `MAX_CARDS`, 8, each a `Nic` allocated fallibly when its card
+  first comes: a virtio-net card found at boot, a USB Ethernet adapter
+  whenever it is plugged in), each interface with its own smoltcp
+  interface and socket set, all under one `IrqMutex` (`STACK`). A card
+  without `net=dhcp` takes the static 10.0.2.15/24, gateway 10.0.2.2,
+  DNS 10.0.2.3 (QEMU's user network) if no other card holds it, else
+  none (`net: interface N has no address: the static 10.0.2.15 is
+  another card's (boot with net=dhcp)`). Each card has its own address,
+  lease and DHCP client, link and default route, and follows them on its
+  own: one unplugged or its link down leaves the others as they were
+  (`multi_nic_test`: virtio-net on 10.0.3.0/24 at boot, a USB adapter
+  plugged in on 10.0.4.0/24 beside it, a page fetched over each, a
+  connection accepted on the second by a listener made before it came,
+  the second unplugged and the first going on). A socket names its
+  interface by `Side` (`Lo` or `Card(n)`).
+- **Routes** (`net::route`, host tests there): which card a packet to a
+  destination leaves by is Windows' rule as Microsoft documents it. A
+  card has a route to its own subnet (its address and prefix) and, with
+  a gateway, a default route; the longest prefix that matches wins (the
+  subnet over the default route); among equal ones the lowest metric,
+  the interface's metric plus the route's (MIB_IPFORWARD_ROW2's Metric:
+  "the summation of interface metric ... and the route metric offset");
+  a gateway's own metric is automatic, 0, so a default route's metric is
+  its interface's. The interface metric is automatic, from the link
+  speed: KB 299540 ("The Automatic Metric feature for IPv4 routes"),
+  Windows 10's table for interfaces that are not wireless: 100 Gb/s or
+  more 5, 40 Gb/s 10, 10 Gb/s 15, 2 Gb/s 20, 200 Mb/s 25, 80 Mb/s 35,
+  20 Mb/s 45, 4 Mb/s 55, 500 kb/s 65, below 75 (`interface_metric`).
+  Equal metrics: the lower interface index (gala's choice; Microsoft
+  documents none). Only a card with its link up and an address has
+  routes (Windows removes a disconnected interface's). The speeds are
+  nominal for now, not read from the device: virtio-net 1 Gb/s (metric
+  25), a USB adapter 100 Mb/s (metric 35), so with both the virtio-net
+  card's default route wins; loopback reports 1073741824 b/s and metric
+  75, as Windows does. A socket bound to one card's address sends by
+  that card whatever the routes say (`side_from`, the strong host
+  model Windows uses); one bound to 0.0.0.0 by the route's card
+  (`side_to`). A connection's local address is its card's.
 - **DHCP** (`net::dhcp`, `net=dhcp`; ROADMAP WF layer 1): the card
   starts with no address and smoltcp's DHCP client in its socket set
   (the stack's own socket: no entry, no bill, not counted). After each
@@ -10876,9 +10914,10 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
 - The card's link: virtio-net's status (VIRTIO_NET_F_STATUS, the
   configuration's `status` word; a device without the feature is always
   up), or a USB adapter's last NETWORK_CONNECTION notification
-  (`usb::net_link_up`, "USB"; down once the adapter is no longer used),
-  looked at every poll (`tend_link`). A change is logged (`net:
-  link down`, `net: link up`) with a `link down`/`link up` event, counts
+  (`usb::net_states`, "USB"; down once the adapter is no longer used),
+  looked at every poll for each card (`tend_link`). A change is logged (`net:
+  link down (interface N)`, `net: link up (interface N)`) with a `link
+  down`/`link up` event (its `index`), counts
   as an address change, and restarts the DHCP client: on the way down
   so that the lease goes at once (`net: dhcp: lease lost`), as Windows
   releases a DHCP address when the cable is pulled, on the way up so
@@ -10886,40 +10925,58 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   that goes down (Windows takes it away while the media is
   disconnected: not copied yet). The interface records carry the link
   (`dhcp_link_test`: QEMU's `set_link` under a pending NotifyAddrChange).
-- **A card that comes and goes** (ROADMAP WF layer 1): with no
-  virtio-net card, the card is whichever USB adapter `usb` has in use,
-  and each poll reads the adapter's id and link in one look
-  (`usb::net_state`, so an unplugged adapter is seen gone, never as a
-  link that went down first) and follows it (`tend_card`). Gone
-  (`card_gone`): the address and default route are taken off the
-  interface, the lease dropped (`net: dhcp: lease lost (A/P): the card
-  is gone`), the DHCP client taken out of the socket set and kept for the
-  next card (its buffer was allocated once: a new client per plug would
-  leak one), the card absent from `tcp::ethernet` and so from the
-  interface records (on Windows an unplugged adapter is not in
+- **Cards that come and go** (ROADMAP WF layer 1): each poll reads every
+  USB Ethernet adapter in use with its id and link in one look
+  (`usb::net_states`, so an unplugged adapter is seen gone, never as a
+  link that went down first) and follows them (`tend_cards`): a card
+  whose adapter is gone goes, an adapter no card drives is adopted. A
+  virtio-net card stays for the whole run. Gone (`card_gone`): the
+  address and default route are taken off its interface, the lease
+  dropped (`net: dhcp: lease lost (A/P): the card is gone (interface
+  N)`), its DHCP client taken out of the socket set and kept for the
+  next card in its slot (its buffer was allocated once: a new client per
+  plug would leak one), the card absent from `tcp::ethernets` and so
+  from the interface records (on Windows an unplugged adapter is not in
   GetAdaptersAddresses at all, unlike a cable pulled, which leaves it
-  down), `net::has_card` false; an address change. The interface and its
-  socket set stay: the sockets on them are left as through a link that
-  went down (a connection over the card ends by its own timeouts, a
-  listener's socket on the card stays on the address it listened at,
-  as through a new lease), and no
-  socket handle can name a socket of another set. Adopted
-  (`card_came`): the interface made if there was none (no card at boot,
-  a listener made before then not listening on it), else given the new
-  adapter's MAC address; the DHCP client back in the set, reset (or the
-  first made), or with no `net=dhcp` the static address; the link as the
-  adapter says now; an address change. Logged `net: the card is gone (usb
-  adapter I, mac M, interface N)` and `net: usb CDC-ECM adapter adopted
-  (usb device I on port P), mac M, interface N, link up, the address from
-  DHCP`, with `card gone` and `card adopted` events (`dhcp lost` with
-  `why`). **Interface numbers**: the stack keeps the MAC addresses of
-  the cards it has seen (`known`, 8); the n-th is interface 2 + n with
-  NetLuidIndex 32768 + n, so an adapter plugged in again keeps its index
-  and LUID, as Windows keeps an adapter's across a replug, and another
-  adapter gets the next pair, as Windows gives a new adapter its own.
-  Not followed: a second adapter beside the first (the first in use is
-  the card), a virtio-net card's removal.
-- A `net` kernel thread polls both: every millisecond while a card
+  down); an address change. `net::has_card` stays true while any card
+  is there. The interface and its socket set stay in the slot: the
+  sockets on them are left as through a link that went down (a
+  connection over the card ends by its own timeouts, a listener's
+  socket on the card stays on the address it listened at, as through a
+  new lease), and no socket handle can name a socket of another set.
+  Adopted (`card_came`): the slot's interface made if it has none, else
+  given the new adapter's MAC address; the DHCP client back in the set,
+  reset (or the first made), or with no `net=dhcp` the static address
+  if no other card holds it; the link as the adapter says now; every
+  UDP socket bound to 0.0.0.0 given a socket on the new interface
+  (`udp::extend`) and every listener bound to 0.0.0.0 a listening socket
+  on it at its next `tend` (`sides_for` covers the cards there now), so
+  a socket made before the card came takes its connections and
+  datagrams too, as on Windows a socket bound to INADDR_ANY receives on
+  every interface; an address change. Logged `net: the card is gone
+  (usb adapter I, mac M, interface N)` and `net: usb CDC-ECM adapter
+  adopted (usb device I on port P), mac M, interface N, link up, metric
+  35, the address from DHCP`, with `card gone` and `card adopted` events
+  (`index`; `dhcp lost` with `why`). An adapter past the eighth card is
+  not adopted (`net: the usb adapter on port P (device I) is not
+  adopted: 8 cards are in use`, event `card refused`; told once per
+  adapter) until a slot frees. **Interface numbers**: slot n is
+  interface 2 + n with NetLuidIndex 32768 + n; the slot keeps the MAC
+  address of its last card (`slot_for`): an adapter plugged in again
+  takes the slot kept for its MAC, so it keeps its index and LUID, as
+  Windows keeps an adapter's across a replug; a new adapter takes the
+  first slot never used (the next pair, as Windows gives a new adapter
+  its own), else the first whose card is gone (whose MAC is then
+  forgotten). The virtio-net card is slot 0. **Across a kernel
+  handover** only the boot card is carried (`Stack::boot_card`: the
+  virtio-net card, else the first card there): its configuration, its
+  lease (the LEASE section) and the connections on it; a program socket
+  on another card refuses the handover (`a socket on a second network
+  card (only the first card's are carried)`), and connections still
+  finishing on another card are dropped. The next kernel finds a USB
+  adapter again by enumeration. Not followed: a virtio-net card's
+  removal.
+- A `net` kernel thread polls them all: every millisecond while a card
   exists (no device interrupts yet), otherwise only when smoltcp's
   timers ask or when kicked (`net::kick`, after every socket call that
   queued something). After each poll it compares every socket's
@@ -10979,7 +11036,9 @@ The kernel's socket API, independent of NT: `listen(local, backlog)`,
 `local`/`remote` addresses, readiness. Sockets are addressed by
 `SocketId` (interface + smoltcp handle + generation).
 
-- A listener bound to 0.0.0.0 listens on both interfaces. smoltcp has no
+- A listener bound to 0.0.0.0 listens on every interface, a card
+  adopted after the listen included (`sides_for` at each `tend`), and
+  one bound to a card's address on that card only. smoltcp has no
   accept queue (a listening socket *becomes* the connection when a SYN
   comes), so a listener (`Listener`) holds **one listening socket per
   interface** and the connections it took: `opening` (SYN received) and
@@ -11044,7 +11103,8 @@ peer), `recv_from` (a datagram, its whole length and its sender;
 `peek`). smoltcp's `socket-udp` feature is on.
 
 - A socket has a smoltcp UDP socket on each interface its address
-  covers (lo and eth for 0.0.0.0), with 64 datagrams / 64 KiB each way.
+  covers (loopback and every card for 0.0.0.0, one adopted later
+  included: `udp::extend`), with 64 datagrams / 64 KiB each way.
   After every poll (and before a receive) the net thread moves what they
   received into the socket's own queue (`drain`): datagrams from other
   addresses than a connected socket's peer are discarded there
@@ -11055,7 +11115,8 @@ peer), `recv_from` (a datagram, its whole length and its sender;
 - Charged like TCP's: each smoltcp socket's buffers, and with the first
   the most its queue may hold.
 - Sends go into the smoltcp socket of the interface that reaches the
-  destination (WouldBlock while its queue is full).
+  destination ("Routes"; by the bound card's for a socket bound to a
+  card's address; WouldBlock while its queue is full).
 - No IP fragmentation: a datagram larger than the interface's IP MTU
   less 28 is `TooLarge` (1472 bytes on the card, 16356 on loopback;
   TODO: Windows sends up to 65507).
@@ -11325,8 +11386,8 @@ endpoint's I/O completion port.
 
 The kernel reports its interfaces through a class of its own,
 NtQuerySystemInformation(0x67610001, GALA_NETWORK_INTERFACES; Windows'
-iphlpapi asks the NSI driver, whose interface is undocumented): 80-byte
-records of index, IFTYPE, MTU, MAC length, MAC (8 bytes), IPv4 address
+iphlpapi asks the NSI driver, whose interface is undocumented): 96-byte
+records, one for loopback and one per card there (at most 9), of index, IFTYPE, MTU, MAC length, MAC (8 bytes), IPv4 address
 (0.0.0.0 while DHCP has given none), prefix length, NetLuidIndex, the
 IPv4 default gateway (0.0.0.0: none; the static card's is QEMU's
 10.0.2.2), flags (bit 0 the address is DHCP's, bit 1 a lease is held,
@@ -11334,10 +11395,12 @@ bit 2 the link is down: iphlpapi's OperStatus IfOperStatusDown and
 MediaConnectState disconnected),
 the DHCP server, the DNS servers' count and up to three of them (the
 static card's is 10.0.2.3), and the lease obtained and expiring (NT
-system time). The DLLs and the kernel ship together: a caller with room
+system time), the link speed (bits/s, u64 at 80) and the interface
+metric (u32 at 88, "Routes"). The DLLs and the kernel ship together: a caller with room
 for fewer bytes gets STATUS_INFO_LENGTH_MISMATCH, so a change of the
 record is one for each reader -- iphlpapi (`tables.rs`), ws2_32's
-resolver (the first DNS server of the card's record) and netprofm
+resolver (the first DNS server of the card with its link up and the
+lowest metric, whose default route wins) and netprofm
 (`net.rs`), each of which has its own copy of the size;
 `netprofm_dhcp` is the run that shows a reader left behind (netprofm
 then says "the kernel has no interface table" and answers
@@ -11346,11 +11409,13 @@ disconnected).
 | Index | Interface | Address | NetLuidIndex |
 |---|---|---|---|
 | 1 | IF_TYPE_SOFTWARE_LOOPBACK, always | 127.0.0.1/8 | 0 (as Windows numbers it) |
-| 2 + n | Ethernet, the card if present (virtio-net, or the USB adapter while plugged in), its MAC; n is its number among the cards seen ("The stack": 0 for the first, kept across a replug) | 10.0.2.15/24 | 32768 + n |
+| 2 + n | Ethernet, each card there (virtio-net, a USB adapter while plugged in), its MAC; n is its slot ("The stack": 0 for the first, kept across a replug) | 10.0.2.15/24, or DHCP's | 32768 + n |
 
 gala's iphlpapi (`user/iphlpapi`; `iphlpapi_test`) builds the documented
 netioapi.h tables from them: GetIfTable2(Ex), GetIfEntry2 (MIB_IF_ROW2:
-aliases "Loopback Pseudo-Interface 1" / "Ethernet", up, connected),
+aliases "Loopback Pseudo-Interface 1" and, by slot, "Ethernet",
+"Ethernet 2" ... as Windows names a second adapter; up, connected; the
+record's speed as TransmitLinkSpeed and ReceiveLinkSpeed),
 GetUnicastIpAddressTable (IPv4 rows; none for AF_INET6),
 GetAnycastIpAddressTable (empty), FreeMibTable (tables from the process
 heap), ConvertInterfaceLuidToNameW/NameToLuidW (`loopback_0`,
@@ -11377,7 +11442,8 @@ loopback alone for AF_INET6 (::1; the card has no IPv6), each with its
 unicast addresses (origins well known, manual or DHCP, the lease's rest
 as their lifetimes), DNS servers (not with GAA_FLAG_SKIP_DNS_SERVER),
 the default gateway (only with GAA_FLAG_INCLUDE_GATEWAYS), the flags
-(DHCP_ENABLED, IPV4_ENABLED), the LUID and Dhcpv4Server; laid out in
+(DHCP_ENABLED, IPV4_ENABLED), the LUID, Dhcpv4Server, the alias as
+FriendlyName, the record's speed and Ipv4Metric its metric; laid out in
 one pass that counts and one that writes, from one reading of the
 records. NotifyAddrChange and CancelIPChangeNotify (`notify.rs`): gala's
 AFD request GALA_IOCTL_AFD_ADDRESS_CHANGE (0x12fc3) on a helper handle
@@ -11557,12 +11623,16 @@ no allocation, no `unsafe` (`forbid`), host-tested (`cargo test -p
 wpa`, part of `cargo xtask test`) and built for `x86_64-unknown-none` in
 CI, so the kernel or a user-mode service can take it. Written from IEEE
 802.11-2020 and the RFCs only (CLEAN_ROOM.md); SHA-1, SHA-256, HMAC and
-the AES block function are the RustCrypto crates bcrypt.dll links, the
-rest is the crate's own.
+the AES block function are the RustCrypto crates bcrypt.dll links, P-256's
+field and group arithmetic the `p256` crate bcrypt.dll and schannel.dll
+link (features `arithmetic` and `expose-field`), the
+wipe of key material is `zeroize`'s volatile writes, the rest is the
+crate's own.
 
 - `crypto`: PBKDF2-HMAC-SHA1 (RFC 8018), the PRF of 12.7.1.2 (PRF-384),
   the KDF of 12.7.1.7.2 with SHA-256 (the counter and the length in bits
-  16-bit little-endian), AES-128-CMAC (RFC 4493), AES key wrap and
+  16-bit little-endian), AES-128-CMAC (RFC 4493; `aes_cmac_parts` over
+  several slices without copying them together, which BIP uses), AES key wrap and
   unwrap (RFC 3394, KEKs of 128, 192 and 256 bits), a constant-time
   comparison.
 - The keys: `Pmk::from_passphrase` is the PSK of Annex J.4.1 (8 to 63
@@ -11584,46 +11654,237 @@ rest is the crate's own.
   is checked in this order: a replay counter larger than any seen in
   the session, the ANonce of message 1, the MIC, Key Length 16,
   Encrypted Key Data, the RFC 3394 unwrap with the KEK, then the Key
-  Data's elements and KDEs up to the 0xdd padding: its RSNE must equal
-  the Beacon's byte for byte and a GTK KDE (Key ID, Tx, 16 to 32
+  Data's elements and KDEs up to the 0xdd padding (`kde`): its first
+  RSNE must equal the Beacon's byte for byte; a second RSNE is the
+  authenticator's pairwise cipher assignment (12.7.6.4: the STA uses it
+  or refuses the association), accepted only if it is exactly one
+  suite, CCMP-128, which the STA's own RSNE offered (an own RSNE
+  without a pairwise list offers CCMP-128, 9.4.2.24.1's default); a
+  third RSNE is malformed Key Data; a GTK KDE (Key ID, Tx, 16 to 32
   octets) must be there; the Key RSC is the GTK's receive counter.
-  Message 4 (MIC, Secure, message 3's counter) is sent and the PTK and
-  GTK are handed over (`Step::SendAndInstall`).
+  With management frame protection negotiated (below) an IGTK KDE must
+  be there too (`Reject::NoIgtk`); without it one is ignored. Message 4
+  (MIC, Secure, message 3's counter) is sent and the PTK, GTK and IGTK
+  are handed over (`Step::SendAndInstall`; `Keys::gtk` and `Keys::igtk`
+  are none when message 3's key is the one installed, as in a PTK
+  rekey, and `Keys::igtk` is none without MFP).
+- The group key handshake (12.7.7, `group`): group message 1 (Key Type
+  group, Ack, MIC, Secure, Encrypted Key Data, Install clear) is taken
+  only once a PTK is installed (a PTK rekey under way leaves the old one
+  in force) and checked in this order: the flags, a replay counter
+  larger than the local one (the counter the 4-way handshake shares,
+  12.7.2 c)), the MIC under the KCK, Encrypted Key Data, the unwrap
+  with the KEK, a GTK KDE, and with MFP an IGTK KDE; the Key RSC is the
+  new GTK's receive counter. Group message 2 (MIC, Secure, Key Type
+  group, group message 1's counter, no Key Data) is sent and the keys
+  not installed yet are handed over (`Step::SendAndInstallGroup` with
+  `GroupKeys`: the GTK, the IGTK or both); the same GTK and IGTK under
+  the same Key IDs again (group message 2 lost, group message 1
+  retransmitted with a new counter) is answered with `Step::Send` and
+  nothing is handed over.
+- Management frame protection (802.11w). `mfp::negotiate` reads both
+  RSNEs (`Supplicant::new` refuses the configuration with
+  `ConfigError::Mfp` when they cannot associate; `Supplicant::mfp`
+  says whether it is used): the RSNE's fields are walked in order to
+  the RSN Capabilities and the Group Management Cipher Suite, each
+  optional but whole (an element cut inside a field is malformed); MFPR
+  (bit 6) without MFPC (bit 7) is invalid, a side that requires MFP
+  cannot associate with one that is not capable (`PeerNotCapable`,
+  `PeerRequires`), MFP is used when both are capable, and then the
+  group management cipher, BIP-CMAC-128 (00-0F-AC:6) when absent, must
+  be that one. The IGTK KDE (12.7.2: OUI 00-0F-AC, data type 9, Key ID
+  of two octets, 4 or 5, IPN of six, the IGTK of 16) gives an `Igtk`
+  (`kde`); another Key ID or length is malformed Key Data.
+  `mfp::is_robust` tells the robust management frames:
+  Disassociation, Deauthentication, and Action and Action No Ack frames
+  whose category is robust (9.4.1.11's Category values: Spectrum
+  Management, QoS, DLS, Block Ack, Radio Measurement, Fast BSS
+  Transition, SA Query, Protected Dual of Public Action, WNM, Mesh,
+  Multihop, DMG, FST, Robust AV Streaming, Vendor-specific Protected; a
+  category with bit 7 set, returned in error, as its category).
+- `bip`: BIP-CMAC-128 (12.5.4) for group-addressed robust management
+  frames. The MMIE, the body's last element: ID 76, Length 16, Key ID
+  (4 or 5), IPN (48 bits), MIC (64 bits), little-endian. The AAD is
+  Frame Control with Retry, Power Management and More Data masked, then
+  A1, A2, A3 (Duration, Sequence Control and an HT Control field are
+  not in it, the subtype and Protected are); the MIC is the first 64
+  bits of AES-128-CMAC(IGTK, AAD || body with the MIC field zero).
+  `protect` appends the MMIE (the IPN is the caller's to increment);
+  `verify` checks the MIC; `verify_checked` takes the `Igtk` and its
+  `bip::ReplayCounter` (from `Igtk::rx_counter`, the KDE's IPN: that
+  IPN itself is refused) and refuses an MMIE naming the other IGTK
+  (`WrongKey`) or an IPN not larger than the counter (`Replay`) before
+  the MIC is computed, and moves the counter only once the MIC
+  verified. A frame whose A1 is not a group address is CCMP's
+  (`NotGroupAddressed`).
 - `ccm` and `ccmp`: CCM (RFC 3610) in place, any M and L, and CCMP-128
-  (12.5.3) for data frames: the CCMP header (PN, ExtIV, Key ID), the
-  nonce (the TID, A2, the PN) and the AAD (the header with the fields a
-  retransmission may change masked: subtype bits 4 to 6, Retry, Power
-  Management, More Data, Order in a QoS frame, the sequence number, the
-  QoS Control's bits other than the TID; A4 if present; no HT Control).
+  (12.5.3) for data frames and, with MFP, individually addressed robust
+  management frames (which management frames go under it is the
+  caller's, `mfp::is_robust`): the CCMP header (PN, ExtIV, Key ID), the
+  nonce (the TID of a QoS data frame, else 0, with the Management bit,
+  0x10, for a management frame; A2; the PN) and the AAD (the header
+  with the fields a retransmission may change masked: subtype bits 4 to
+  6 in a data frame only, Retry, Power Management, More Data, Order in
+  a QoS data frame, the sequence number, the QoS Control's bits other
+  than the TID; A4 if present; no HT Control, which a management frame
+  has when Order is set). A control frame is `CcmpError::FrameType`.
+  The receive replay check (12.5.3.4.4) is `ccmp::ReplayCounters`, one
+  per key: a counter per TID (0 to 15) for QoS data frames, one for
+  non-QoS data frames and one for management frames
+  (`last_management`), the largest PN taken. `decrypt_checked` refuses
+  a PN not larger than its counter (`CcmpError::Replay`) before
+  decrypting anything, and moves the counter only once the MIC verified,
+  so a forged frame with a large PN cannot shut out the genuine ones. A
+  pairwise key's counters start at 0 (`ReplayCounters::new`), a group
+  key's at its Key RSC (`Gtk::rx_counters`, the PN PN0 first in the
+  RSC's first six octets): the PN equal to the RSC is refused. `decrypt`
+  without the check stays for callers that keep their own.
+- `wipe`: the PMK, PTK, GTK and IGTK implement `Zeroize` and clear their key
+  octets when dropped (`zeroize`'s volatile writes, so the crate keeps
+  `forbid(unsafe_code)`); a key replaced (an `Option` assigned, a
+  rekey) is dropped and so wiped. The buffers the crate fills with
+  secrets itself are wiped where used: the PTK before it is split,
+  PBKDF2's blocks, unwrapped Key Data (`kde::unwrap_with` wipes its
+  buffer whatever the parse gave).
+- `sae`: WPA3-Personal's SAE (12.4), the station's side, group 19
+  (P-256). The password element: hash-to-element (12.4.4.2.3) is `Pt`
+  (pwd-seed = HKDF-Extract(SSID, password [|| identifier]); u1 and u2
+  from HKDF-Expand with "SAE Hash to Element u1 P1"/"u2 P2", 48 octets
+  reduced mod p; PT = SSWU(u1) + SSWU(u2), the simplified SWU map of RFC
+  9380 6.6.2 with Z = -10) and `Pwe::from_pt` (val = HMAC-SHA256(0^32,
+  MAX(addr) || MIN(addr)) mod (r - 1) + 1, PWE = val * PT);
+  hunting-and-pecking (12.4.4.2.2) is `Pwe::hunting_and_pecking`
+  (pwd-seed = HMAC-SHA256(MAX || MIN, password [|| identifier] ||
+  counter), pwd-value = KDF-SHA256-256(pwd-seed, "SAE Hunting and
+  Pecking", p), y of the parity of pwd-seed's last bit). The commit
+  (12.4.5.3): rand and mask drawn in (1, r) by rejection from the
+  caller's random source, scalar = rand + mask, Element = -(mask * PWE).
+  The peer's commit (`PeerCommit::parse`, 12.4.5.4): 1 < scalar < r,
+  both coordinates below p, on the curve, not the identity (zeros);
+  `Commit::derive` refuses a reflection of the station's own commit
+  and a K = rand * (peer-scalar * PWE + PEER-ELEMENT) that is the
+  identity, then keyseed = HMAC-SHA256(0^32, x(K)), KCK || PMK =
+  KDF-SHA256-512(keyseed, "SAE KCK and PMK", (scalar + peer-scalar) mod
+  r), PMKID = the first 16 octets of that sum. The confirm (12.4.5.5):
+  HMAC-SHA256(KCK, send-confirm (16 bits little-endian) || own scalar
+  || own element || peer scalar || peer element), the peer's checked
+  with the two commits swapped. `Sae` is the protocol instance
+  (12.4.8.6) over Authentication frame bodies (algorithm 3, transaction
+  1 commit or 2 confirm, the status code, then the group, scalar and
+  element): Nothing, `start` sends the commit (status 126 with
+  hash-to-element, 0 with hunting-and-pecking) and goes to Committed;
+  the AP's commit is checked, the keys derived, the confirm sent
+  (send-confirm 1), Confirmed; the AP's confirm verified, Accepted, and
+  `SaeStep::Accept` hands over the PMK and PMKID. Status 76 in Committed
+  is an anti-clogging token (12.4.6: after the group, bare with
+  hunting-and-pecking, in an Anti-Clogging Token Container element,
+  extension 93, with hash-to-element), and the same commit goes again
+  with it (the token before the scalar, or the container after the
+  element). `retransmit` is the station's timer: the commit again in
+  Committed, the confirm with the next send-confirm in Confirmed; the
+  AP's commit repeated in Confirmed is answered the same way. Token
+  requests, retransmissions and repeated commits share one Sync bound,
+  `MAX_SYNC` (5). The PMK then runs the 4-way handshake under
+  `Akm::Sae` (00-0F-AC:8: KDF-SHA256-384 for the PTK, an AES-128-CMAC
+  MIC, Key Descriptor Version 0).
 
 Invariants: nothing panics on a peer's bytes; a refused frame changes
 no state (the local replay counter moves only once a MIC verified and
-the frame was accepted) and leaves no plaintext behind (CCM and the key
-unwrap zero their output on a failed check); MICs and integrity values
-are compared in constant time; the keys are handed over once per
-handshake, so a message 3 retransmitted with a new counter after
-completion is answered with message 4 but its keys are not installed
-again (12.7.6.4; reinstalling them would reset the receive counters);
-a PTK rekey is a new message 1. Every refusal is a `Reject` with
-`reason()`, the text an `events=net` entry will carry: a malformed
-frame, the wrong descriptor version, a group key message, an unexpected
-message, a replayed counter, a changed ANonce, a MIC failure, the wrong
-key length, unencrypted or unwrappable or malformed Key Data, an RSNE
-that is not the Beacon's, no GTK. Keys print as `..` in `Debug`.
+the frame was accepted; a CCMP receive counter only once the MIC
+verified) and leaves no plaintext behind (CCM and the key unwrap zero
+their output on a failed check, a replayed CCMP frame is refused before
+it is decrypted); MICs, integrity values and a GTK compared with the
+installed one are compared in constant time; a key is handed over
+once: a message 3 retransmitted with a new counter after completion is
+answered with message 4 but its keys are not installed again, a group
+message 1 carrying the installed GTK is answered with group message 2
+but the GTK is not installed again, and a PTK rekey's message 3 hands
+over no GTK if it carries the installed one (12.7.6.4; reinstalling a
+key would reset its receive counters); the IGTK likewise, on its own (a
+group message 1 with a new IGTK and the installed GTK hands over the
+IGTK only); a BIP replay counter moves only once the MIC verified; a
+PTK rekey is a new message 1.
+SAE runs in constant time where its
+inputs are secret: SSWU computes both candidate roots and selects one,
+hunting-and-pecking runs at least 40 rounds whatever round finds the
+element, each round the same work (the range check and the square root
+both computed, the result kept by constant-time selects; the square root
+is p256's fixed exponentiation, so the standard's blinded
+quadratic-residue test is not needed), the reductions mod p and mod
+(r - 1) are branch-free, the scalar multiplications are p256's
+constant-time ones, and confirms are compared in constant time. A
+refused SAE frame changes no state either (a wrong confirm leaves the
+instance Confirmed), and every refusal is a `SaeReject` with `reason()`:
+a malformed frame, another algorithm, transaction or group, the group
+refused (status 77), another failure status, the other PWE method, a
+scalar out of range, an element off the curve or the identity, a
+reflection, K the identity, a confirm mismatch, an unexpected frame,
+too many retries, a token too long. Every refusal is a `Reject` with `reason()`, the text an `events=net`
+entry will carry: a malformed frame, the wrong descriptor version, a
+group key message before the PTK, an unexpected message, a replayed
+counter, a changed ANonce, a MIC failure, the wrong key length,
+unencrypted or unwrappable or malformed Key Data, an RSNE that is not
+the Beacon's, a pairwise cipher assignment the STA cannot use, no GTK
+KDE, no IGTK KDE with MFP; a configuration refused for MFP is an
+`MfpError` with `reason()`. Keys print as `..` in `Debug`.
 
-Limits: PSK and PSK-SHA256 with CCMP-128 only (no TKIP, GCMP, SAE or
-802.1X/EAP); one RSNE in message 3 (a second, for the pairwise cipher,
-is ignored); the group key handshake, PMF (IGTK, BIP, protected
-management frames), the PN replay windows and key material zeroed on
-drop are not there yet (ROADMAP WF layer 3). The tests: RFC 6070
+Limits: PSK, PSK-SHA256 and SAE with CCMP-128 only (no TKIP, GCMP or
+802.1X/EAP); SAE on group 19 only (a status 77 ends the attempt; groups
+20 and 21, SAE-PK, the Rejected Groups element and the salt it brings
+to keyseed are not there, nor password identifiers sent in the commit,
+though PT takes one), the station's side only, and the transition mode
+(choosing SAE or PSK from the RSNE) is the caller's; PMF is
+BIP-CMAC-128 only (no BIP-CMAC-256, BIP-GMAC-128 or BIP-GMAC-256, so no
+IGTK but 16 octets), with no beacon protection (BIGTK), no SA Query
+procedure and no Operating Channel Validation; dropping an unprotected
+robust management frame once MFP is in use, and choosing CCMP or BIP
+for a frame, is the caller's (there is no MLME yet); action categories
+after VHT (21: S1G, CDMG, CMMG, GLK and later) are taken as not
+robust; the GTK and the IGTK are each compared with the last one
+installed only, not one per Key ID; a
+non-QoS data frame has a counter of its own beside the 16 TIDs; the
+wipe cannot reach the copies a move leaves behind (on a stack, in a
+register) or the states inside RustCrypto's HMAC and AES, and a drop
+is not observed by the tests (that would take `unsafe`: they check
+that each key type has drop glue and that its wipe clears every key
+octet). The tests: RFC 6070
 (PBKDF2), Annex J.4.2 (the PSK), J.3 (the PRF), RFC 3394 section 4, RFC
 4493 section 4, RFC 3610 packet vector 1 and the CCMP vector of Annex J
 (a data frame with Retry, PN 0xB5039776E70C), each a published value;
 the PTK and the KDF-SHA256 have no published vector in the tests yet
 (the PTK is PRF-384 over the inputs above; both are checked end to end
-only). `tests/handshake.rs` is an authenticator scripted from 12.7.6 that
-runs the handshake against the supplicant for both AKMs, checks that
-both sides hold the same PTK and GTK, and makes each refusal happen.
+only). SAE's published vectors: RFC 9380 J.1.1 (P256_XMD:SHA-256_SSWU_RO_,
+its five messages: u[0] and u[1] mapped to Q0 and Q1, and P = Q0 + Q1;
+802.11's hash-to-field is HKDF, not expand_message_xmd, so the u values
+are taken as published) and RFC 5869 A.1 (HKDF-Expand); the reductions
+mod p and mod (r - 1) are checked at their edges. 802.11's own SAE test
+vectors are not in the tests (not reproduced from the standard yet), so
+PT, PWE, the keys and the confirm are checked end to end only. Nor are
+Annex J's BIP and management-frame CCMP vectors: `tests/pmf.rs` checks
+a BIP-protected broadcast Deauthentication and a CCMP-protected SA
+Query Request against frames computed with OpenSSL's AES-CMAC and
+AES-CCM (Python `cryptography`) over the AAD, nonce and MMIE as 12.5.3
+and 12.5.4 define them, an implementation other than the crate's but
+the same reading of the standard; then each field the AAD masks or
+covers, the IPN replay counter (a forged large IPN does not move it),
+the management CCMP counter apart from the data ones, the MFPC/MFPR
+cases and the robust frame types and categories. `tests/handshake.rs` is an authenticator scripted from 12.7.6 and
+12.7.7 that runs the 4-way handshake and GTK rekeys against the
+supplicant for both AKMs, checks that both sides hold the same PTK and
+GTK and that its own checks of messages 2 and 4 and group message 2
+pass, and makes each refusal happen (group messages replayed, with a
+bad MIC, without a GTK KDE, unencrypted, before the PTK; second RSNEs
+that assign CCMP-128, TKIP or a list; a retransmitted group message 1;
+a PTK rekey with the same GTK), and with MFP negotiated the IGTK in
+message 3 and group message 1 (required, a wrong Key ID or length
+refused, an IGTK alone rekeyed, not reinstalled, ignored without MFP,
+the configurations MFPC and MFPR refuse) and a frame BIP-protected by
+the authenticator verified under the IGTK the supplicant got. The CCMP replay counters are checked on
+frames the crate encrypts (no published vector covers them). `tests/sae.rs` is an AP scripted from 12.4 (its Authentication
+frames written and parsed octet by octet) against `Sae` with either PWE
+method, with and without an anti-clogging token: both end with the same
+PMK and PMKID, the PMK runs the 4-way handshake under AKM 8, and each
+refusal and the retransmission bound is made to happen.
 
 ### Plan: IPv6 (ROADMAP N3)
 
@@ -11794,8 +12055,8 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   <mac> gone (n NETWORK_CONNECTION notifications read)`; `usb attached`,
   `usb detached`, `usb failed` events. The class drivers learn of it
   through the device: an adapter's `id` changes or goes
-  (`usb::net_state`, which the network stack reads each poll: "The
-  stack"); the `usb` thread wakes the stack when an adapter comes or
+  (`usb::net_states`, every adapter in use with its id and link, which
+  the network stack reads each poll: "The stack"); the `usb` thread wakes the stack when an adapter comes or
   goes. The input thread reads the controller whenever there is one, so
   a keyboard or mouse plugged in after boot is read.
 - **Reports**: each interrupt endpoint keeps 16 transfers queued; a
@@ -11829,7 +12090,7 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   together when its data spans packets): NETWORK_CONNECTION sets the
   link (up until the first says otherwise: a function that never sends
   one, or has no endpoint, is usable), read by the stack through
-  `usb::net_link_up` every poll; a link change and the first one are
+  `usb::net_states` every poll; a link change and the first one are
   logged (`usb: cdc: link up|down (port N, NETWORK_CONNECTION v of n)`),
   repeats are not (QEMU's usb-net answers every poll of its endpoint
   with one, which carries the link `set_link` gave it in the pinned
@@ -11848,8 +12109,7 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   stops using the adapter (logged with the code); the stack's card is
   then silent and its link down.
 - **Limits**: one controller; root ports only; the first HID interface
-  of a device; one Ethernet adapter, used only when there is no
-  virtio-net card, one frame per
+  of a device; one frame per
   NCM block out, notifications of at most 64 bytes a packet; the default port speed IDs; control transfers of at most
   `DATA_LEN` (2 KiB), in or none; no interrupts; a device's set-up after
   boot waits for its commands and control transfers with the
@@ -11872,7 +12132,9 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   the rings, the zero-length packet, full slots, bad blocks, a failed
   transfer, a stalled filter, an adapter beside a keyboard, the link
   down and up in NETWORK_CONNECTION notifications round the ring, a
-  failed notification transfer; devices unplugged and plugged in: an
+  failed notification transfer; an ECM and an NCM adapter driven
+  apart by id, one unplugged leaving the other; devices unplugged and
+  plugged in: an
   adapter set up again on the slot it gave back, a device gone before
   its debounce ended, a keyboard's keys and a mouse's buttons released,
   reports that come while another device is set up kept, a device that
@@ -11984,6 +12246,13 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
     (fixed media, 255 heads, 63 sectors per track, 512-byte sectors,
     whole cylinders; _EX without the partition and detection data
     Windows appends); a short output buffer is STATUS_BUFFER_TOO_SMALL.
+    IOCTL_STORAGE_QUERY_PROPERTY's StorageDeviceProperty answers a
+    STORAGE_DEVICE_DESCRIPTOR (version 40, fixed direct-access media,
+    the driver's bus type: SATA for AHCI, NVMe, 0 for virtio) whose
+    product string is the identity's model (virtio: "Virtio Block
+    Device"; `disk::identity`); an output that holds the first 8 bytes
+    gets as much as fits (the size is read from them, as Windows'
+    callers do). StorageAccessAlignmentProperty is the volume's answer.
     kernel32's DeviceIoControl goes to NtDeviceIoControlFile
     (NtFsControlFile for FILE_DEVICE_FILE_SYSTEM codes).
   - FileFsDeviceInformation says FILE_DEVICE_DISK (GetFileType:
@@ -12081,73 +12350,303 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
 
 ### Installing gala onto a disk
 
-`gala setup <disk> --erase [--from <release.tar>]` (user/gala's module
-`setup`, over the `setup` library; ROADMAP IN step 4) installs gala onto
-`\\.\PhysicalDrive<disk>`, run as an administrator:
+gala installs itself through two front ends over one library (ROADMAP
+IN step 4): `gala setup <disk> --erase|--free-space [--at <MiB>] [--from
+<release.tar>]` (user/gala's module `setup`, the command line) and
+`installer.exe` (user/installer,
+`C:\gala\installer.exe`, a window on gala's user32 as taskmgr's is). The
+steps are the `setup` library's (`setup::install`), once; a front end
+asks its questions and shows the reports. Both run as an administrator,
+as `\\.\PhysicalDrive<n>` needs.
 
-- It reads a release tar (by default `C:\gala\release.tar`): the
-  release tree `cargo xtask release-tree` makes (kernel, system DLLs,
-  Limine, the sealed config with the command line `net=dhcp`, the
-  manifest), as ustar (`setup::tar`: checksums checked, regular files).
-  A release is one machine's: x86-64's holds `EFI/BOOT/BOOTX64.EFI`,
-  aarch64's (`release-tree --arch aarch64`) the aarch64 kernel, the
-  DLLs' ARM64 builds, `EFI/BOOT/BOOTAA64.EFI` (UEFI's removable-media
-  name there) and `net=dhcp display=virtio` (QEMU `virt`'s firmware
-  gives no framebuffer). `gala setup` copies whichever it is given, as
-  it is: the image's own (`release_tar`) is its machine's.
-- Through Windows' disk IOCTLs ("Disk"): IOCTL_DISK_CREATE_DISK (GPT, a
-  new disk GUID, 128 entries), IOCTL_DISK_SET_DRIVE_LAYOUT_EX with an EFI
-  system partition (256 MiB at 1 MiB) and gala's C: partition over the
-  rest of the usable range (whole MiB; at least 64 MiB, else refused
-  with the size needed), IOCTL_DISK_UPDATE_PROPERTIES.
-- The EFI system partition, opened as
-  `\\?\GLOBALROOT\Device\Harddisk<disk>\Partition1`, gets a FAT32
-  volume of the release's files (`setup::fat32`: Microsoft's FAT32
-  geometry, contiguous clusters, long names, a fixed date: the same
-  release makes the same volume), then both are flushed.
-- C: is not written: the first boot from the disk formats it. A machine
-  whose disk has gala's C: partition keeps C: without `persist` on its
-  command line (`persist::installed`, logged), as a release's has none.
-- Without `--erase` nothing is written. Each step is printed (`gala
-  setup: disk partitioned: ...`, `EFI system partition written: FAT32,
-  N files, M of T MiB`, `done: ...`). Exit codes: 0, 1 usage, 4 failed
-  (what failed printed), 6 needs an administrator, 7 cancelled.
-- **Its questions**: with no disk and a console on standard input,
-  `gala setup` asks instead of failing with its usage. It reads the
-  release first (so a missing one is said before anything is chosen),
-  lists `\\.\PhysicalDrive0` to 15 (size, `empty` or how many
-  partitions, from IOCTL_DISK_GET_LENGTH_INFO and
-  IOCTL_DISK_GET_DRIVE_LAYOUT_EX), asks for a disk's number, says what
-  will be erased and asks for ERASE typed out (any case); Enter alone
-  cancels either (exit 7, nothing written). A disk holding a partition of
-  gala's C: type is listed and refused: the machine may run from it (the
-  command with a disk number still takes it). It ends with `press Enter
-  to close.` and waits: it runs in a console window of its own, which
-  goes with it.
+- **The system** is behind `setup::install::Platform`: files, device
+  opens, DeviceIoControl, sector reads and writes, flushes, GUIDs, and
+  `note`.
+  `setup::win` is it on gala and Windows (kernel32); the host tests use a
+  machine in memory (`cargo test -p setup`: the steps' order, the IOCTLs
+  and the layout, the FAT32 read back, each failure's step and words).
+- **The steps** (`Step`, each reported as `Started` then `Done` or
+  `Failed`, with the disk, the Windows error and its words):
+  - `Release`: reads the release tar (by default `C:\gala\release.tar`:
+    the tree `cargo xtask release-tree` makes, as ustar, `setup::tar`:
+    checksums checked, regular files) and counts its files. A release
+    is one machine's: x86-64's holds `EFI/BOOT/BOOTX64.EFI`, aarch64's
+    (`release-tree --arch aarch64`) the aarch64 kernel, the DLLs' ARM64
+    builds, `EFI/BOOT/BOOTAA64.EFI` (UEFI's removable-media name there)
+    and `net=dhcp display=virtio` (QEMU `virt`'s firmware gives no
+    framebuffer). It is copied as it is: the image's own
+    (`release_tar`) is its machine's.
+  - `Partition` (erasing, `install::Mode::Erase`): IOCTL_DISK_GET_LENGTH_INFO, then
+    IOCTL_DISK_CREATE_DISK (GPT, a new disk GUID, 128 entries),
+    IOCTL_DISK_SET_DRIVE_LAYOUT_EX with an EFI system partition (256 MiB
+    at 1 MiB) and gala's C: partition over the rest of the usable range
+    (`Plan`: whole MiB; at least 64 MiB, else refused with the size
+    needed), IOCTL_DISK_UPDATE_PROPERTIES.
+  - `Esp`: the EFI system partition, opened as
+    `\\?\GLOBALROOT\Device\Harddisk<disk>\Partition<n>`, gets a FAT32
+    volume of the release's files (`setup::fat32`: Microsoft's FAT32
+    geometry, contiguous clusters, long names, a fixed date: the same
+    release makes the same volume), flushed; or, into free space beside
+    an EFI system partition that is there, the files are added to its
+    volume (below).
+  - `Flush`: the disk flushed. `Done`: what the disk now is.
+  - Not install steps, reported the same way as `Noted`: `Disks` (a
+    disk listed for a choice), `Confirm` (its erasure asked),
+    `Cancelled`.
+  A failure stops at its step (`Failure`: the step, the exit code, the
+  error, the words). C: is not written: the first boot from the disk
+  formats it. A machine whose disk has gala's C: partition keeps C:
+  without `persist` on its command line (`persist::installed`, logged),
+  as a release's has none.
+- **Into free space** (`install::Mode::FreeSpace`; `gala setup <disk>
+  --free-space [--at <MiB>]`, installer.exe's "Install into free space",
+  an answer file's `free-space`): gala goes onto a GPT disk beside what
+  is there, and every partition and its data are kept.
+  - The free space (`setup::layout`, from IOCTL_DISK_GET_DRIVE_LAYOUT_EX):
+    the layout's usable range (StartingUsableOffset, UsableLength) less
+    every partition, each run cut to whole MiB at both ends; the largest
+    run (the first of equals) is taken, or with `--at` the space from that
+    MiB to the end of the run holding it.
+  - The plan (`install::plan_free`, pure): the disk's own EFI system
+    partition (the first of that type by number) is reused if it has one:
+    gala's files go into its volume and C: takes the whole run (at least
+    64 MiB). Without one, a new EFI system partition of 256 MiB starts
+    the run and C: takes the rest (at least 320 MiB in all). Refused, with
+    the reason and nothing written (`partition failed`, exit 4): an MBR
+    disk (gala writes GPT tables only), a disk with no table (RAW: nothing
+    on it is known to be free, it may hold a volume without a table;
+    erasing is the way), a disk holding gala's C: already, no free run at
+    `--at`, and too little free space, with what gala needs ("the free
+    space (210 MiB at 301 MiB) is too small: gala needs 320 MiB (an EFI
+    system partition of 256 MiB and C: of at least 64 MiB)").
+  - An existing EFI system partition is checked before anything is
+    written: its volume opened and every one of gala's paths looked up
+    (`setup::fatadd`, below); one that is not FAT32, already holds a path
+    of gala's, or has too little room refuses the install with the
+    partition, the path or the MiB free and needed.
+  - `Partition`: IOCTL_DISK_SET_DRIVE_LAYOUT_EX with the layout read
+    (its disk GUID, usable range and entry count) and every partition
+    there as the disk gave it (its PARTITION_INFORMATION_EX unchanged,
+    in its order), then gala's (the new EFI system partition if any, then
+    C:); IOCTL_DISK_UPDATE_PROPERTIES; the layout read again and gala's
+    partitions' numbers taken from it by their GUIDs (the numbers are the
+    system's to give). No CREATE_DISK: the table is the disk's own, with
+    entries added.
+  - `Esp`: a new EFI system partition gets the release's FAT32 volume as
+    when erasing; an existing one gets the release's files added
+    (`setup::fatadd`): each at its own path, except a loader in the
+    removable-media directory `EFI/BOOT/` that is there already (another
+    system's `BOOTX64.EFI`), which is kept, gala's loader going to
+    `EFI/gala/` instead.
+  - What boots gala: the firmware's removable-media path
+    (`EFI/BOOT/BOOTX64.EFI`, or BOOTAA64.EFI) of the EFI system partition
+    gala's files are in, as on an erased disk; the partition need not be
+    the first (`install_free_space`: partition 3). Where that path is
+    another system's, the install is done but the disk does not boot gala
+    by itself: its `done` words say so ("gala's loader is EFI/gala/, which
+    boots only once a firmware boot entry names it (gala makes none
+    yet)"), and `Installed::boots` is false. A firmware boot entry (UEFI
+    variables) is the open item (ROADMAP IN step 3). gala's tree keeps the
+    release's own paths (`boot/` at the volume's root, as the image's),
+    because the sealed limine.conf names its files by those paths and its
+    hash is enrolled in the loader (R8, "Chain of trust"); a volume where
+    one of them is taken is refused rather than resealed.
+  - **Invariants**: nothing on the disk outside the table's sectors and
+    gala's own partitions is written, apart from the new directory
+    entries, FAT entries and FSInfo of a reused EFI system partition;
+    no file there is overwritten, moved or deleted. Every refusal comes
+    before the first write.
+- **Adding files to a FAT32 volume** (`setup::fatadd`, from Microsoft's
+  FAT specification 1.03; host-tested against gala's own FAT32 writer
+  and, where the host has dosfstools and mtools, a volume `mkfs.fat`
+  made, checked after by `fsck.fat -n` and read back by `mtype`): the
+  BPB read and checked (512-byte sectors; FAT32 by its cluster count,
+  65525 or more, as the specification decides the type: a FAT12 or
+  FAT16 volume is refused, said so); the FAT read whole (the active copy
+  when mirroring is off); directories followed through their chains,
+  long names read. `plan` looks every path up (a path there, or a file
+  where a directory of it is, is refused), finds each existing
+  directory's first run of free slots (deleted entries, or past the end
+  marker; a directory with too few gets clusters added to its chain),
+  counts the clusters and refuses a volume without them (`Full`: the
+  bytes free and needed), all before writing. `commit` writes in an
+  order that keeps the volume readable at each point: the files' and new
+  directories' clusters, then the FAT's changed sectors (each copy, or
+  the active one), then the existing directories' changed sectors (what
+  links the new tree in), then FSInfo's free count and next-free hint.
+  An add cut short leaves at worst clusters marked used that no entry
+  names (what a volume check reclaims), never an entry naming clusters
+  not written. Short names: a name that is its own upper-case 8.3 name
+  is used as it is, others get long-name entries and `G0000001`...,
+  none taken twice in a directory.
+- **Every step is said to the kernel** (`Platform::note`;
+  `setup::win` through GalaDesktopAction's ACTION_SETUP_STEP,
+  `nt::action`, looked up at run time so that on Windows the steps stay
+  the front end's): a `setup: pid N: <step> <state>[ (disk D)][ (error
+  E)]: <words>` line and a `setup` event (OBSERVABILITY "Event
+  stream"), whichever front end drove it. The library reports to the
+  front end and to the kernel from the same call, so neither can say a
+  step the other did not.
+- **The disks** (`setup::disks`): `\\.\PhysicalDrive0` to 15, each with
+  its size (IOCTL_DISK_GET_LENGTH_INFO), its model
+  (IOCTL_STORAGE_QUERY_PROPERTY's StorageDeviceProperty: vendor and
+  product; "Disk" below) and what is on it (IOCTL_DISK_GET_DRIVE_LAYOUT_EX:
+  `empty`; how many partitions and the largest free run, "2 partitions,
+  394 MiB free", or "(MBR)"; or gala's C:), the layout kept for a
+  free-space plan (`Disk::free_plan`). A disk holding a partition of
+  gala's C: type is listed and not offered: the machine may run from it
+  (`gala setup <disk> --erase` still takes it).
+- **The window** (installer.exe; its pages are the crate's library,
+  `installer::Model`, host-tested with `cargo test -p installer`): the
+  disks (Up and Down among those offered, Enter or Next, Esc or Cancel:
+  exit 7); for a disk with partitions, a choice between "Install into
+  free space" (the plan's words: what goes where and that the partitions
+  there are kept, offered only when gala fits, else "Not offered:" and
+  why; its button installs at once) and "Erase the disk" (Up and Down;
+  Next goes on to the erasure's confirmation; Esc or Back); the
+  confirmation that names the disk, its size and model and
+  says it will be erased, all of it (ERASE typed, any case, enables
+  "Erase and install"; Esc or Back), the progress (each step pending,
+  running, done or failed with its words; the install runs on a thread
+  of its own and posts each report to the window), then the done page
+  or the failed one with the failure's words; Enter or Close ends it
+  with the exit code. Closing the window while it installs does
+  nothing: the disk would be neither what it was nor gala's. The window
+  is at (320, 140), its client 640 x 440 (the screen checks press keys
+  and read pixels there).
+- **The command**: without `--erase` or `--free-space` (not both;
+  `--at` only with `--free-space`) nothing is written. Each step is
+  printed as it ends (`gala setup: disk partitioned: ...`, `EFI system
+  partition written: FAT32, N files, M of T MiB`, `disk flushed`,
+  `done: ...`). With no disk and a console on standard input it asks
+  instead (the release read first, so a missing one is said before
+  anything is chosen; the disks listed; a disk's number; ERASE typed
+  out, or, for a disk with partitions where gala fits, FREE for its free
+  space, both choices printed first, or why the free space will not do;
+  Enter alone cancels either) and ends with `press Enter to
+  close.`.
+- **Unattended** (`setup::answer`; Windows Setup's autounattend.xml on
+  its medium is the model, not the format): `gala setup --answer <file>
+  [--from <release.tar>]` installs as the answer file says, with no
+  questions. The file is `gala-unattend.txt`, lines of `key = value`
+  (blank lines and `#` comments skipped; keys lower case, values any
+  case):
+  - `disk` (required): `<n>` (`\\.\PhysicalDrive<n>`), `only-empty` (the
+    one disk without partitions) or `first-at-least <N> GiB` (the
+    lowest-numbered disk of at least N GiB);
+  - `erase`: `yes`, the erasure confirmed;
+  - `free-space`: `yes` (the largest free run) or `at <N> MiB`: into
+    the disk's free space, its partitions kept. One of `erase = yes` and
+    `free-space` is required, not both; `free-space` with `disk =
+    only-empty` is refused (an empty disk has nothing to keep);
+  - `reboot` (optional, `no` by default): `yes` restarts the machine
+    after the install.
+  A key not listed, a key twice or a line with no `=` refuses the whole
+  file with its line. The steps: `Answer` (the file read and checked,
+  its words in the `answer done` report), the disks listed (`Disks`),
+  the rule applied, `Confirm` noted (the erasure, "confirmed by the
+  answer file (<rule>)"), then the install's own steps, then `Reboot`.
+  The disk is chosen before the release is read, so a refusal is what
+  is said whatever else is missing. **Refused** (`answer failed:
+  refused: <rule> ...`, exit 4, nothing written) when the rule matches
+  no disk, when `only-empty` matches more than one, and when the disk it
+  picks holds gala's C: (the machine may run from it) or, erasing, any
+  partition (someone's data): an answer file erases only an empty disk,
+  and `first-at-least` never skips a full disk to take the next one.
+  Never erased: a disk the rule does not pick unambiguously. With
+  `free-space` a disk with partitions is what is expected; the install's
+  own refusals (an MBR disk, too little free space, ...) are its
+  `partition failed`.
+- **At boot**: the kernel looks for a boot module named
+  `gala-unattend.txt` (`run_answer_file`, before the `run=` programs):
+  an image made with one (`cargo xtask iso --file
+  <dir>/gala-unattend.txt`: C:\gala\gala-unattend.txt) runs `gala.exe
+  setup --answer C:\gala\gala-unattend.txt` as SYSTEM and waits for it
+  (an `unattended:` line and event before, its exit after). A release
+  carries no answer file, so the installed disk's boots never install
+  again; nor does a file a program leaves on C:, which is not a boot
+  module.
+- **The restart** (`reboot = yes`): GalaDesktopAction's ACTION_RESTART
+  (`nt::action`), for an elevated caller only (an administrator's full
+  token, SYSTEM; else STATUS_PRIVILEGE_NOT_HELD), writes C: back
+  (`persist::flush`), logs `power: pid P restarts the machine`, emits
+  a `restart` event and calls the platform's `Firmware::restart`: on
+  x86-64 the Reset Control Register (port 0xCF9, a hard reset), then
+  the keyboard controller's reset pulse (`arch::power`); on aarch64
+  PSCI's SYSTEM_RESET. gala-um and the browser offer none
+  (STATUS_NOT_SUPPORTED, the install's `reboot failed` says to restart
+  by hand). Under xtask's QEMU (`-no-reboot`) the reset ends the run
+  with status 0 (`EARLIER_RESTART`).
+- Exit codes, both front ends: 0, 1 usage (the command), 4 failed (an
+  answer file's refusal too), 6 needs an administrator, 7 cancelled.
 - **From the desktop** (ROADMAP IN step 4b): the start menu's "Install
   gala" tile (`desktop::INSTALL_GALA`), whose path is
   `C:\gala\release.tar`, so it is listed only on an image that carries
   a release (`installer_modules`: every downloadable image, of either
   machine).
-  `action::install_gala` asks UAC for `gala.exe setup` with the boot
-  user's full token (`nt::elevate`; SECURITY "Elevation"); on Yes it
-  runs elevated in a console window, as an administrator may open the
-  raw disks. A boot user who is elevated already (`as=system`) gets it
-  without a prompt.
-- Tests: `install_from_menu` (the boot user, from the keyboard alone:
-  Win, "install gala", Enter, Y at UAC's prompt, disk 0, ERASE; the
-  disk then holds a GPT whose first partition is the EFI system
-  partition); `install_to_disk` (the first boot, from its own CD image as
-  SYSTEM, runs it on an empty 512 MiB disk with xtask's release tar,
-  `INSTALL_RELEASE_TAR`; the last boot is from the disk alone, ends on
-  the desktop with C: in partition 2, and the start menu answers);
+  `action::install_gala` asks UAC for `C:\gala\installer.exe` with the
+  boot user's full token (`nt::elevate`; SECURITY "Elevation"); on Yes
+  the window opens elevated. A boot user who is elevated already
+  (`as=system`) gets it without a prompt.
+- Tests: `install_gui` (the first boot, from its own CD image, runs
+  installer.exe as SYSTEM on the console's desktop through
+  `consolerun.exe` on an empty 512 MiB disk; its screen check,
+  `INSTALLER_SCREEN` in xtask's `EARLIER_SCREEN`, chooses disk 0, types
+  ERASE and closes the done page, every step's `setup:` line checked;
+  the last boot is from the disk alone and ends on the desktop with C:
+  in partition 2); `install_from_menu` (the boot user, from the keyboard
+  alone: Win, "install gala", Enter, Y at UAC's prompt, then the same
+  pages; the `setup` events checked; the disk then holds a GPT whose
+  first partition is the EFI system partition); `install_to_disk` (the
+  command, `gala setup 0 --erase`, then the boot from the disk);
   `arm_install_to_disk`, its ARM64 twin, the same on QEMU `virt` with
   aarch64's release (`INSTALL_RELEASE_TAR_AARCH64`), its last boot from
-  the disk's `EFI/BOOT/BOOTAA64.EFI`.
+  the disk's `EFI/BOOT/BOOTAA64.EFI`; `install_unattended` (the first
+  boot's image carries an answer file, `only-empty`, `reboot = yes`:
+  the kernel runs `gala setup --answer`, which installs onto the empty
+  512 MiB disk and restarts the machine; the last boot is from the disk
+  alone, to the desktop); `install_unattended_refused` (`disk = 0` on a
+  disk holding gala's C: partition: refused with the reason, the table
+  and the EFI system partition unchanged); `install_free_space` (`gala
+  setup 0 --free-space` on a 512 MiB GPT disk with two data partitions
+  of known bytes at 1 and 480 MiB: gala's EFI system partition and C:
+  become partitions 3 and 4 in the run between; the last boot is from the
+  disk alone with C: in partition 4; xtask's check reads the table back
+  and finds the two entries and both partitions' bytes as they were);
+  `install_free_space_esp` (an answer file, `disk = 0`, `free-space =
+  yes`, `reboot = yes`, on a disk whose EFI system partition mtools made
+  as another system's, FAT32 with 1 KiB clusters, holding
+  `EFI/Microsoft/Boot/bootmgfw.efi`, and a data partition after it:
+  gala's files go into that volume, C: is partition 3, the last boot is
+  from the disk alone; the check finds the volume clean by `fsck.fat -n`,
+  the other system's file and the data partition unchanged). xtask lays
+  these disks out and checks them as whole files (`FILE_DISKS`).
+  `cargo test -p setup` covers the answer file's reading and each rule's
+  choice, ambiguity and refusals, the free space and the free-space
+  plans and refusals, an existing EFI system partition (its files kept,
+  a taken removable-media path), on a machine in memory whose disks
+  answer the layout IOCTLs as a disk does.
   `cargo test -p setup` reads the FAT32 back with its own reader and with
   mtools' `mtype` where the host has it.
-- Limits: the whole disk only (no free-space install), questions in a
-  console window rather than a graphical installer.
+- Limits: GPT disks only for free space (MBR tables are not written:
+  ROADMAP IN step 1); no firmware boot entry (a reused EFI system
+  partition whose removable-media path is another system's leaves gala
+  installed but not booted by itself; ROADMAP IN step 3); an EFI system
+  partition is reused only if it is FAT32 of 512-byte sectors (a 4Kn
+  disk's 260 MiB one is refused, as the kernel drives 512-byte sectors
+  only); no partition is shrunk to make room (step 5's Windows-side
+  tool); one disk the
+  kernel drives (`\\.\PhysicalDrive0`: an installer booted from a USB
+  stick sees the machine's disk as disk 0 only while the stick is not a
+  disk gala drives). An answer file is found only among the image's
+  boot modules: the kernel reads neither the boot medium's own file
+  system (a file dropped on a downloaded image's USB stick is not seen;
+  its sealed limine.conf names the modules) nor a second removable disk
+  (it drives disk 0 only); `only-empty` means no partition table
+  entries, so once more disks are driven the disk the answer file came
+  from must be left out (a FAT "superfloppy" stick has none). On
+  x86-64 the FADT's RESET_REG is not read (0xCF9 and the keyboard
+  controller only).
 
 ### C: kept on the disk
 

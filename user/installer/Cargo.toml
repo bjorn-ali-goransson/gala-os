@@ -1,0 +1,28 @@
+[package]
+name = "installer"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# gala's graphical installer (ROADMAP IN step 4, ARCHITECTURE "Installing
+# gala onto a disk"): `C:\gala\installer.exe`, which the start menu's
+# "Install gala" runs through UAC. The install itself is the `setup`
+# library's, shared with `gala setup`; the pages and what the keys and
+# clicks do on them are this crate's library, tested on the host with
+# `cargo test -p installer`; the window is `src/main.rs`.
+
+[lib]
+bench = false
+
+[[bin]]
+name = "installer"
+test = false
+bench = false
+
+[dependencies]
+setup = { path = "../setup" }
+
+[target.'cfg(windows)'.dependencies]
+# The bin's allocator (the host tests have std's).
+gala_heap = { path = "../gala_heap" }

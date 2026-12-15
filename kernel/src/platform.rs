@@ -245,6 +245,12 @@ impl Firmware for Kernel {
     fn smbios() -> Option<Smbios> {
         *SMBIOS.lock()
     }
+    fn restart_offered() -> bool {
+        true
+    }
+    fn restart() {
+        crate::arch::power::restart()
+    }
 }
 
 /// The framebuffer once the desktop has taken it from the console.

@@ -91,11 +91,12 @@ pub fn entries(archive: &[u8]) -> Result<Vec<Entry<'_>>, Error> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::vec;
 
-    fn header(name: &str, size: usize, kind: u8) -> [u8; 512] {
+    /// A ustar header for `name` (`kind` b'0' a file, b'5' a directory).
+    pub(crate) fn header(name: &str, size: usize, kind: u8) -> [u8; 512] {
         let mut h = [0u8; 512];
         h[..name.len()].copy_from_slice(name.as_bytes());
         h[100..107].copy_from_slice(b"0000644");
