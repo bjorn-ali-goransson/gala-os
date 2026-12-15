@@ -736,7 +736,10 @@ boot-test <name>`, see "Pending scenarios" below):
   (Windows' loader threads change the lists under the lock; WORKFLOW
   "Before committing"). A 0xc0000005 from it in the windows job again
   means that reading was incomplete; its `faults.md` line is where to
-  start.
+  start. Open: a cookie that is not the thread's, which Windows answers
+  with STATUS_SUCCESS (measured) where gala refuses it: what Windows
+  lets go then is to be measured (a test that ends right after it, so
+  nothing depends on the lock's state).
 - Git Bash (PortableGit 2.47.1): **parked**; msys-2.0.dll loads and
   bash gets past its startup deadlock, then dies with an access
   violation at address 0 after looking up kernelbase's VirtualAlloc2

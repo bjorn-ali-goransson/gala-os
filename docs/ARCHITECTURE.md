@@ -6239,7 +6239,10 @@ reads like a gap in the DLL and not a gap in the list.
   LdrUnlockLoaderLock refuses with STATUS_INVALID_PARAMETER_2 a cookie
   that is not the calling thread's or comes while it holds nothing, and
   lets nothing go; a zero cookie (a TRY_ONLY take that failed) is
-  nothing to do (`loader_test`). Since a program can now hold it for as
+  nothing to do (`loader_test`). Windows answers such a cookie (another
+  thread's bits set) with STATUS_SUCCESS, measured on CI's runner, and
+  what it lets go then is not known; Microsoft documents neither, so
+  `loader_test` makes that call on gala alone. Since a program can now hold it for as
   long as it likes, a waiter that has waited a second writes a `waited`
   row naming the holder (`ntdll.dll!loader lock(held by another
   thread)`, detail the thread id) and, once it has the lock,

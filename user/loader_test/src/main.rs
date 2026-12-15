@@ -474,11 +474,13 @@ fn loader_lock(c: &mut Checks, api: &Api) -> Result<(), u32> {
     c.ok(inner != 0, 0)?;
 
     // A cookie that is not one handed out (another thread's bits, the
-    // top nibble set) is refused, and lets nothing go.
-    let s = (api.unlock)(0, inner ^ 0x1fff_0000);
-    info("unlock with a bad cookie: status", s.into());
-    c.ok(s >> 30 == 3, s.into())?;
+    // top nibble set). Microsoft documents no answer; Windows 11 (CI's
+    // runner) answers STATUS_SUCCESS, measured, and what it lets go then
+    // is not known, so the call is made on gala alone, where it is
+    // refused and lets nothing go (ROADMAP P1).
     if on_gala() {
+        let s = (api.unlock)(0, inner ^ 0x1fff_0000);
+        info("unlock with a bad cookie: status", s.into());
         c.eq(s.into(), STATUS_INVALID_PARAMETER_2.into())?;
     }
     // A zero cookie (a TRY_ONLY take that did not get the lock) is
