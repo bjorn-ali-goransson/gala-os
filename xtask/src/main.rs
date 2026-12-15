@@ -966,6 +966,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wlan_test", "ntdll.dll", "Windows/System32"),
     ("wlan_test", "kernel32.dll", "Windows/System32"),
     ("wlan_test", "wlanapi.dll", "Windows/System32"),
+    ("wlan_connect_test", "ntdll.dll", "Windows/System32"),
+    ("wlan_connect_test", "kernel32.dll", "Windows/System32"),
+    ("wlan_connect_test", "advapi32.dll", "Windows/System32"),
+    ("wlan_connect_test", "wlanapi.dll", "Windows/System32"),
     ("dhcp_link_test", "ntdll.dll", "Windows/System32"),
     ("dhcp_link_test", "kernel32.dll", "Windows/System32"),
     ("dhcp_link_test", "iphlpapi.dll", "Windows/System32"),
@@ -4114,6 +4118,7 @@ const USER_PROGRAMS: &[&str] = &[
     "iphlpapi_test",
     "dhcp_test",
     "wlan_test",
+    "wlan_connect_test",
     "dhcp_link_test",
     "static_link_test",
     "nic_hotplug_test",
@@ -10026,6 +10031,46 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "info: interfaces 1 dwIndex 0",
             "info: scan outcome: scan_complete",
             "wlan_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // WF layer 2: connecting and the profiles over the simulated
+        // adapter. The program's own profiles (saved, refused, read,
+        // reordered, deleted), then a temporary profile with a wrong
+        // pass-phrase (connection_attempt_fail, a failed
+        // connection_complete), the saved gala-wpa2 (connected),
+        // a disconnection, and gala-wpa2 again. The boot user `gala` is
+        // not elevated: the plaintext key is refused (wlan_persist reads
+        // it as SYSTEM).
+        name: "wlan_connect_test",
+        cmdline: "qemu_exit wlan=sim run=wlan_connect_test.exe args=profiles%20connect%20gala-wpa2",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "info: elevated no",
+            " set profile \"gala-test-b\" at 0: added at the top",
+            "fails in 100 ms, reason 0x48014 (the key is not the network's)",
+            "info: notification ",
+            "ok:   connection_complete's reason is WLAN_REASON_CODE_SUCCESS",
+            "ok:   wlan_interface_state_disconnected",
+            "wlan_connect_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // WF layer 2: saved profiles persist on C: (the registry under
+        // SOFTWARE\gala\Wlan, DISK_SCENARIOS' earlier boot saves
+        // gala-test-kept); the second boot, as SYSTEM, reads its
+        // pass-phrase back in plaintext (sealed with the machine key the
+        // registry keeps) and deletes it.
+        name: "wlan_persist",
+        cmdline: "qemu_exit persist wlan=sim as=system run=wlan_connect_test.exe args=keep",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "info: elevated yes",
+            "ok:   its pass-phrase, as saved",
+            "wlan_connect_test: profile found again",
+            "wlan_connect_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -18325,6 +18370,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("disk_test_nvme", "disk_test"),
     ("disk_reset_nvme", "disk_test"),
     ("persist_nvme", "persist_test"),
+    ("wlan_persist", "wlan_connect_test"),
     ("runas_declined", "runas_test"),
     ("fwenv_bios", "fwenv_test"),
     ("uac_system", "uac_test"),
@@ -27014,6 +27060,15 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         setup: |_| {},
         check: |_| Ok(()),
         earlier_boots: &[&["persist_test: first boot", "exited with status 0x00000000"]],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "wlan_persist",
+        size: 32 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&["wlan_connect_test: profile kept", "exited with status 0x00000000"]],
         earlier_fail: false,
     },
     DiskScenario {

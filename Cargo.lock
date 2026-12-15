@@ -1422,9 +1422,11 @@ dependencies = [
  "smoltcp",
  "spin 0.12.3",
  "wl_abi",
+ "wpa",
  "x64emu",
  "x64jit",
  "x64wasm",
+ "zeroize",
 ]
 
 [[package]]
@@ -3630,6 +3632,13 @@ dependencies = [
 [[package]]
 name = "wl_abi"
 version = "0.1.0"
+
+[[package]]
+name = "wlan_connect_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
 
 [[package]]
 name = "wlan_test"

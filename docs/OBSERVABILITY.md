@@ -225,7 +225,7 @@ port. Lines that tools and agents rely on:
   card's)` with its warning when another card holds 10.0.2.15), or `net:
   the usb adapter on port P (device I) is not adopted: 8 cards are in
   use`, once. A card's DHCP lines name its interface.
-- The wireless interfaces and wlanapi's sessions (`kernel/src/nt/wlan.rs`,
+- The wireless interfaces and wlanapi's sessions (`kernel/src/nt/wlan/`,
   ARCHITECTURE "Wireless interfaces and wlanapi"): `wlan: sim (1
   interface)` when `wlan=` is given (`wlan: "x": not a mode` for one
   there is not); per session `wlan: session N opened by pid P (I
@@ -246,7 +246,31 @@ port. Lines that tools and agents rely on:
   with no callback after it (the DLL's thread). A known opcode gala does
   not answer is a `wlanapi.dll!WlanQueryInterface` ledger record with
   the opcode, and each wlanapi function not written yet a stub record
-  (`wlanapi.dll!WlanConnect`, ...).
+  (`wlanapi.dll!WlanSetInterface`, ...). Connecting and the profiles:
+  once per boot `wlan: a fresh machine: stored the adapter's N
+  profiles` or `wlan: loaded N profiles` (`(some unreadable, dropped)`),
+  with `, autoconfig connected` and `wlan: connected to "SSID"
+  (autoconfig)` or `, autoconfig found nothing to connect` (`wlan: no
+  profile store (status S): profiles kept in memory only` when the
+  registry refused); `wlan: session N connect {GUID}: profile P (saved
+  or temporary) to "SSID"[, ending the connection there was]: connects
+  or fails in 100 ms, reason 0xR (what it means); K sessions told` and
+  the BSS it chose, or `temporary profile refused, error E, reason
+  0xR`; `wlan: session N disconnect {GUID}: disconnected` (or `was not
+  connected`), and whatever ends a connection (a disconnect, a connect
+  over it, its profile deleted) `wlan: disconnected from "SSID"
+  (profile "P"): reason 0xR (what it means)`; `wlan: session N get profile P: C characters, key
+  sealed` (or `in plaintext (elevated caller asked)`, `sealed
+  (plaintext asked by a caller not elevated, or no key)`, `not found`);
+  `wlan: session N set profile "P" at I: added at the top` (`replaced in
+  place`, `ERROR_ALREADY_EXISTS ...`) or `set profile: refused, error
+  E, reason 0xR`; `wlan: session N delete profile P: deleted, L left[,
+  its connection ended]`; `wlan: session N set profile list (C names):
+  ...`. Each is also an event (`load`, `connect`, `disconnect`,
+  `get_profile`, `set_profile`, `delete_profile`, `set_profile_list`)
+  with the session, the pid and the outcome. No key, pass-phrase or
+  sealed blob is ever in a line or an event; a profile's name and SSID
+  are.
 - `display:` at the end of a boot (virtio-gpu commands, flushes, mode
   changes, errors, resets, the last error).
 - Pool and handle quotas (`nt::quota`; ARCHITECTURE "Pool and handle

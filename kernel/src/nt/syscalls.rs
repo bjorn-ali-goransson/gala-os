@@ -7002,11 +7002,12 @@ fn wlan_control(
     if len > wlan::INPUT_MAX {
         return Err(NtStatus::INVALID_PARAMETER);
     }
-    let mut packet = [0u8; wlan::INPUT_MAX];
+    // Up to two profiles' worth of XML: on the heap, not the stack.
+    let mut packet = wlan::zeroed(len)?;
     if len > 0 {
-        call.process.read(input.0, &mut packet[..len]).map_err(|_| NtStatus::ACCESS_VIOLATION)?;
+        call.process.read(input.0, &mut packet[..]).map_err(|_| NtStatus::ACCESS_VIOLATION)?;
     }
-    let packet = &packet[..len];
+    let packet = &packet[..];
     let answer = |data: &[u8]| -> Result<u64, NtStatus> {
         if data.len() > output.1 as usize {
             return Err(NtStatus::BUFFER_TOO_SMALL);
@@ -7033,6 +7034,19 @@ fn wlan_control(
             }
             answer(&wlan::wait_note(file)?)
         }
+        wlan::IOCTL_CONNECT => answer(&wlan::connect(file, packet)?),
+        wlan::IOCTL_DISCONNECT => wlan::disconnect(file, packet).map(|()| 0),
+        wlan::IOCTL_GET_PROFILE => {
+            let elevated = security_calls::effective_elevated(call);
+            let mut out = wlan::get_profile(file, packet, elevated)?;
+            // It may hold a plaintext key: wiped once copied out.
+            let r = answer(&out);
+            zeroize::Zeroize::zeroize(&mut out[..]);
+            r
+        }
+        wlan::IOCTL_SET_PROFILE => answer(&wlan::set_profile(file, packet)?),
+        wlan::IOCTL_DELETE_PROFILE => wlan::delete_profile(file, packet).map(|()| 0),
+        wlan::IOCTL_SET_PROFILE_LIST => wlan::set_profile_list(file, packet).map(|()| 0),
         _ => {
             super::ledger::record("NtDeviceIoControlFile", "wlan", u64::from(code));
             Err(NtStatus::INVALID_DEVICE_REQUEST)
