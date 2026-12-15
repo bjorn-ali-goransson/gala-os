@@ -651,7 +651,7 @@ export const planned: Planned[] = [
   },
   {
     name: "Sound and USB",
-    what: "virtio-sound with WASAPI on top; USB storage, hubs and hot plug (USB keyboards and mice already work)",
+    what: "virtio-sound with WASAPI on top; USB storage and hubs (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged)",
   },
   {
     name: "An installer",

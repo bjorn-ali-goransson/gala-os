@@ -14,11 +14,15 @@
 //! ring, one event ring (one segment), a transfer ring for each device's
 //! endpoint 0 and one for each other endpoint it uses, each a page of
 //! 256 TRBs ending in a Link TRB back to the start. Control transfers
-//! move at most `DATA_LEN` bytes, either way. Limits: root ports only
-//! (no hubs), no hotplug (devices present when the controller is
-//! started), the first HID interface (or Ethernet function) of a device,
-//! one Ethernet function in use, the default port speed IDs. Design:
-//! docs/ARCHITECTURE.md, "USB".
+//! move at most `DATA_LEN` bytes, either way. Devices come and go: the
+//! root ports are looked at by `Xhci::service` (a device plugged in is
+//! debounced, its port reset and the device set up as at boot; one
+//! unplugged has its slot disabled and its memory freed), and the events
+//! a command's wait passes over are set aside for `drain` rather than
+//! dropped, so a device set up while others are in use loses none of
+//! theirs. Limits: root ports only (no hubs), the first HID interface (or
+//! Ethernet function) of a device, one Ethernet function in use, the
+//! default port speed IDs. Design: docs/ARCHITECTURE.md, "USB".
 //!
 //! The driver is generic over `hw::Platform` so that its logic runs on
 //! the host against a model of a controller (`tests`).
@@ -52,6 +56,8 @@ const PORT_CCS: u32 = 1 << 0;
 const PORT_PED: u32 = 1 << 1;
 const PORT_PR: u32 = 1 << 4;
 const PORT_PP: u32 = 1 << 9;
+/// Connect Status Change: a device came or went since it was cleared.
+const PORT_CSC: u32 = 1 << 17;
 const PORT_PRC: u32 = 1 << 21;
 /// The change bits (write 1 to clear).
 const PORT_CHANGES: u32 = 0x7f << 17;
@@ -74,6 +80,7 @@ const TRB_DATA: u32 = 3;
 const TRB_STATUS: u32 = 4;
 const TRB_LINK: u32 = 6;
 const TRB_ENABLE_SLOT: u32 = 9;
+const TRB_DISABLE_SLOT: u32 = 10;
 const TRB_ADDRESS_DEVICE: u32 = 11;
 const TRB_CONFIGURE_ENDPOINT: u32 = 12;
 const TRB_EVALUATE_CONTEXT: u32 = 13;
@@ -114,6 +121,22 @@ const NET_SLOT: usize = 2048;
 const NET_SLOTS: usize = 8;
 /// HID transfer events read by `drain` and not yet by `poll`.
 const PENDING: usize = MAX_DEVICES * INTERRUPT_TRBS;
+/// Events a command's or a control transfer's wait passed over, kept for
+/// `drain` (an event ring's worth).
+const DEFERRED: usize = RING_TRBS;
+/// Root ports the driver follows (`Xhci::service`).
+pub const MAX_PORTS: usize = 32;
+/// A connection is debounced this long before its port is reset (USB
+/// 2.0, 7.1.7.3: TATTDB).
+const DEBOUNCE: u64 = 100 * MS;
+/// The reset recovery time before a reset port's device is addressed
+/// (USB 2.0, 7.1.7.5: TRSTRCY).
+const RESET_RECOVERY: u64 = 10 * MS;
+/// How long a port reset may take before the device is given up.
+const RESET_TIMEOUT: u64 = 500 * MS;
+/// Key and button releases a device unplugged leaves for `poll`: every
+/// modifier and key of a boot keyboard.
+const RELEASES: usize = 16;
 
 // Port speed IDs (the default Protocol Speed ID mapping).
 const SPEED_FULL: u32 = 1;
@@ -276,6 +299,9 @@ struct Device<M> {
     /// bNumConfigurations.
     configurations: u8,
     net: Option<Net<M>>,
+    /// Which device set up since the controller started this is (from
+    /// 1): an adapter unplugged and plugged in again is another.
+    id: u32,
 }
 
 /// An Ethernet function's bulk endpoints and their buffers.
@@ -482,6 +508,18 @@ struct Hc<P: Platform> {
     ccs: u32,
     /// Events no one waited for (the log says what they were).
     strays: u64,
+    /// Events a wait passed over, oldest first, for `drain`.
+    deferred: [[u32; 4]; DEFERRED],
+    deferred_at: usize,
+    deferred_len: usize,
+    /// Slots disabled since they were last enabled (bit per slot): the
+    /// events their transfers still raise are dropped, not strays.
+    gone: u32,
+    /// Port Status Change events read (the ports themselves are read by
+    /// `Xhci::service`).
+    port_events: u64,
+    /// Transfer events of a disabled slot, dropped.
+    stale: u64,
 }
 
 impl<P: Platform> Hc<P> {
@@ -521,8 +559,53 @@ impl<P: Platform> Hc<P> {
         Some(trb)
     }
 
-    /// Waits a second for the event `want` picks; the others are logged
-    /// and dropped (none is expected while a device is set up).
+    /// The next event to handle: one a wait set aside, else the ring's.
+    fn next_pending(&mut self) -> Option<[u32; 4]> {
+        if self.deferred_len == 0 {
+            return self.next_event();
+        }
+        let ev = self.deferred[self.deferred_at];
+        self.deferred_at = (self.deferred_at + 1) % DEFERRED;
+        self.deferred_len -= 1;
+        Some(ev)
+    }
+
+    /// Sets an event aside for `drain` (a wait was after another): the
+    /// other devices' reports and frames while one is set up. A Port
+    /// Status Change is only counted (`Xhci::service` reads the ports);
+    /// with no room left the event is a stray.
+    fn defer(&mut self, ev: [u32; 4]) {
+        if trb_type(&ev) == TRB_PORT_STATUS_CHANGE {
+            self.port_events += 1;
+            return;
+        }
+        if self.deferred_len == DEFERRED {
+            log!(warn, "usb: xhci: {DEFERRED} events set aside already; this one is dropped");
+            self.stray(&ev);
+            return;
+        }
+        self.deferred[(self.deferred_at + self.deferred_len) % DEFERRED] = ev;
+        self.deferred_len += 1;
+    }
+
+    /// Drops the events set aside for `slot`'s transfers (its device is
+    /// gone).
+    fn purge(&mut self, slot: u8) {
+        let mut kept = 0;
+        for k in 0..self.deferred_len {
+            let ev = self.deferred[(self.deferred_at + k) % DEFERRED];
+            if trb_type(&ev) == TRB_TRANSFER_EVENT && (ev[3] >> 24) as u8 == slot {
+                self.stale += 1;
+                continue;
+            }
+            self.deferred[(self.deferred_at + kept) % DEFERRED] = ev;
+            kept += 1;
+        }
+        self.deferred_len = kept;
+    }
+
+    /// Waits a second for the event `want` picks; the others are set
+    /// aside for `drain`.
     fn wait(
         &mut self,
         what: &'static str,
@@ -534,7 +617,7 @@ impl<P: Platform> Hc<P> {
                 if want(&ev) {
                     return Ok(ev);
                 }
-                self.stray(&ev);
+                self.defer(ev);
                 continue;
             }
             if self.p.now_ns().saturating_sub(start) > SECOND {
@@ -545,25 +628,15 @@ impl<P: Platform> Hc<P> {
     }
 
     fn stray(&mut self, ev: &[u32; 4]) {
-        match trb_type(ev) {
-            TRB_PORT_STATUS_CHANGE => {
-                let port = ev[0] >> 24;
-                log!(
-                    info,
-                    "usb: xhci: port {port} changed (devices attached later are not set up)"
-                );
-            }
-            t => {
-                self.strays += 1;
-                log!(
-                    warn,
-                    "usb: xhci: unexpected event type {t} (completion code {}, slot {}, parameter {:#x})",
-                    completion(ev),
-                    ev[3] >> 24,
-                    param(ev)
-                );
-            }
-        }
+        self.strays += 1;
+        log!(
+            warn,
+            "usb: xhci: unexpected event type {} (completion code {}, slot {}, parameter {:#x})",
+            trb_type(ev),
+            completion(ev),
+            ev[3] >> 24,
+            param(ev)
+        );
     }
 
     /// Runs a command; its completion event.
@@ -704,13 +777,77 @@ impl<P: Platform> Hc<P> {
     }
 
     /// A slot for the device on `port`, addressed, with its endpoint 0
-    /// working.
+    /// working. On a failure the slot is disabled again.
     fn address(&mut self, port: u8, speed: u32) -> Result<Device<P::Mem>, Error> {
         let ev = self.command([0, 0, 0, TRB_ENABLE_SLOT << 10])?;
         let slot = (ev[3] >> 24) as u8;
         if slot == 0 || slot > self.slots {
+            if slot != 0 {
+                self.disable_slot(slot);
+            }
             return Err(Error::NoSlot);
         }
+        // `slots` is at most MAX_DEVICES: the slot's bit is in `gone`.
+        self.gone &= !(1 << slot);
+        let mut dev = match self.new_device(slot, port, speed) {
+            Ok(dev) => dev,
+            Err(e) => {
+                self.disable_slot(slot);
+                return Err(e);
+            }
+        };
+        match self.address_device(&mut dev) {
+            Ok(()) => Ok(dev),
+            Err(e) => {
+                self.release(dev);
+                Err(e)
+            }
+        }
+    }
+
+    /// Disable Slot (xHCI 1.2, 4.6.4): the controller lets go of the
+    /// slot's endpoints and its device context. Whether it did.
+    fn disable_slot(&mut self, slot: u8) -> bool {
+        match self.command([0, 0, 0, TRB_DISABLE_SLOT << 10 | u32::from(slot) << 24]) {
+            Ok(_) => {
+                if slot <= self.slots {
+                    self.dcbaa.write32(usize::from(slot) * 8, 0);
+                    self.dcbaa.write32(usize::from(slot) * 8 + 4, 0);
+                    self.gone |= 1 << slot;
+                }
+                self.purge(slot);
+                true
+            }
+            Err(e) => {
+                log!(warn, "usb: xhci: slot {slot} not disabled ({e})");
+                false
+            }
+        }
+    }
+
+    /// Gives a device's slot back and frees its memory; a slot the
+    /// controller did not let go of keeps its memory (leaked, logged), as
+    /// the controller may still write there. Whether the slot was
+    /// disabled.
+    fn release(&mut self, dev: Device<P::Mem>) -> bool {
+        if self.disable_slot(dev.slot) {
+            drop(dev);
+            true
+        } else {
+            log!(
+                warn,
+                "usb: port {}: slot {}'s memory is kept (the controller may still use it)",
+                dev.port,
+                dev.slot
+            );
+            core::mem::forget(dev);
+            false
+        }
+    }
+
+    /// The memory of a device on `slot`: its contexts, endpoint 0's
+    /// ring and its buffer.
+    fn new_device(&mut self, slot: u8, port: u8, speed: u32) -> Result<Device<P::Mem>, Error> {
         let output = self.alloc(PAGE)?;
         let input = self.alloc(PAGE)?;
         let ring = self.alloc(PAGE)?;
@@ -720,7 +857,7 @@ impl<P: Platform> Hc<P> {
             SPEED_HIGH => 64,
             _ => 512,
         };
-        let mut dev = Device {
+        Ok(Device {
             slot,
             port,
             speed,
@@ -738,14 +875,20 @@ impl<P: Platform> Hc<P> {
             product: 0,
             configurations: 0,
             net: None,
-        };
+            id: 0,
+        })
+    }
+
+    /// Address Device, endpoint 0's packet size, the device descriptor.
+    fn address_device(&mut self, dev: &mut Device<P::Mem>) -> Result<(), Error> {
+        let (slot, speed) = (dev.slot, dev.speed);
         let out = dev._output.phys();
         self.dcbaa.write32(usize::from(slot) * 8, out as u32);
         self.dcbaa.write32(usize::from(slot) * 8 + 4, (out >> 32) as u32);
         // Add the slot and endpoint 0.
         dev.input.write32(4, 0b11);
-        self.write_slot_context(&mut dev, 1);
-        self.write_ep0_context(&mut dev);
+        self.write_slot_context(dev, 1);
+        self.write_ep0_context(dev);
         let at = dev.input.phys();
         self.command([
             at as u32,
@@ -755,7 +898,7 @@ impl<P: Platform> Hc<P> {
         ])?;
         // The first 8 bytes of the device descriptor say endpoint 0's
         // packet size (a power of 2 at SuperSpeed).
-        self.get_descriptor(&mut dev, 0x0100, 8)?;
+        self.get_descriptor(dev, 0x0100, 8)?;
         let raw = dev.buf.read32(DATA_AT + 4) >> 24;
         let mps0 = if speed > SPEED_HIGH { 1 << raw.min(12) } else { raw };
         if mps0 == 0 {
@@ -765,7 +908,7 @@ impl<P: Platform> Hc<P> {
             dev.mps0 = mps0;
             dev.input.zero(0, PAGE);
             dev.input.write32(4, 0b10);
-            self.write_ep0_context(&mut dev);
+            self.write_ep0_context(dev);
             self.command([
                 at as u32,
                 (at >> 32) as u32,
@@ -773,12 +916,12 @@ impl<P: Platform> Hc<P> {
                 TRB_EVALUATE_CONTEXT << 10 | u32::from(slot) << 24,
             ])?;
         }
-        self.get_descriptor(&mut dev, 0x0100, 18)?;
+        self.get_descriptor(dev, 0x0100, 18)?;
         let ids = dev.buf.read32(DATA_AT + 8);
         dev.vendor = ids as u16;
         dev.product = (ids >> 16) as u16;
         dev.configurations = (dev.buf.read32(DATA_AT + 16) >> 8) as u8;
-        Ok(dev)
+        Ok(())
     }
 
     /// Configures the device for the first of its configurations with a
@@ -1038,6 +1181,25 @@ impl<P: Platform> Hc<P> {
         Ok(Kind::Net(function.model))
     }
 
+    /// Queues a device's interrupt transfers (and an adapter's bulk IN
+    /// ones) and rings their doorbells.
+    fn start_transfers(&mut self, dev: &mut Device<P::Mem>) {
+        if dev.intr.is_some() {
+            for k in 0..INTERRUPT_TRBS {
+                self.queue_interrupt(dev, k);
+            }
+            let (slot, dci) = (dev.slot, dev.dci);
+            self.ring(slot, u32::from(dci));
+        }
+        if let Some(net) = dev.net.as_mut() {
+            for k in 0..NET_SLOTS {
+                Self::queue_rx(net, k);
+            }
+            let (slot, dci) = (dev.slot, net.in_dci);
+            self.ring(slot, u32::from(dci));
+        }
+    }
+
     /// Queues a bulk IN transfer into rx slot `k`.
     fn queue_rx(net: &mut Net<P::Mem>, k: usize) {
         let at = net.rx.phys() + (k * NET_SLOT) as u64;
@@ -1067,6 +1229,76 @@ impl<P: Platform> Hc<P> {
 pub struct Stats {
     pub reports: u64,
     pub errors: u64,
+    /// Devices set up after the controller started, and devices gone.
+    pub attached: u64,
+    pub detached: u64,
+    /// Devices plugged in that could not be set up.
+    pub failed: u64,
+}
+
+/// What a root port holds, as the driver follows it (`Xhci::service`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Port {
+    /// Nothing connected.
+    Empty,
+    /// A device connected at `since` (ns), waiting out its debounce.
+    Debounce { since: u64 },
+    /// The port was reset at `since`; its device is set up once the
+    /// port is enabled and the recovery time has passed.
+    Resetting { since: u64 },
+    /// Its device is `devices[i]`.
+    Device(u8),
+    /// A device that could not be set up, left until it is unplugged.
+    Failed,
+}
+
+/// A device that came or went (`Xhci::service`), for the caller's
+/// events and for the class drivers above (the network stack follows an
+/// adapter's `id`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Attached {
+        port: u8,
+        id: u32,
+        kind: &'static str,
+        vendor: u16,
+        product: u16,
+        slot: u8,
+    },
+    Detached {
+        port: u8,
+        id: u32,
+        kind: &'static str,
+        vendor: u16,
+        product: u16,
+        slot: u8,
+    },
+    /// A device plugged in and not set up (the log says why).
+    Failed {
+        port: u8,
+    },
+}
+
+impl Change {
+    /// Whether an Ethernet adapter came or went.
+    pub fn is_net(&self) -> bool {
+        matches!(self, Change::Attached { kind, .. } | Change::Detached { kind, .. }
+            if kind.starts_with("CDC-"))
+    }
+}
+
+/// The adapter in use (`Xhci::net_adapter`): which device it is, its MAC
+/// address and model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Adapter {
+    pub id: u32,
+    pub port: u8,
+    pub mac: [u8; 6],
+    pub model: cdc::Model,
+    /// Its link, as its last NETWORK_CONNECTION said (`net_link_up`).
+    pub link: bool,
+    /// Whether it is still used (no transfer of its failed).
+    pub used: bool,
 }
 
 /// A HID report taken off the event ring but not yet read: the device's
@@ -1089,6 +1321,13 @@ pub struct Xhci<P: Platform> {
     pending: [Report; PENDING],
     pending_at: usize,
     pending_len: usize,
+    /// Each root port's state (port N at N - 1).
+    ports: [Port; MAX_PORTS],
+    /// Devices set up so far (the last one's `id`).
+    ids: u32,
+    /// The releases an unplugged keyboard or mouse leaves (`poll` hands
+    /// them on first): no key stays down for a device that is gone.
+    releases: [Option<hid::Event>; RELEASES],
 }
 
 impl<P: Platform> Xhci<P> {
@@ -1192,6 +1431,12 @@ impl<P: Platform> Xhci<P> {
             deq: 0,
             ccs: TRB_CYCLE,
             strays: 0,
+            deferred: [[0; 4]; DEFERRED],
+            deferred_at: 0,
+            deferred_len: 0,
+            gone: 0,
+            port_events: 0,
+            stale: 0,
         };
         log!(
             info,
@@ -1205,19 +1450,35 @@ impl<P: Platform> Xhci<P> {
             scratchpads
         );
         let mut devices: [Option<Device<P::Mem>>; MAX_DEVICES] = core::array::from_fn(|_| None);
+        let mut ports = [Port::Empty; MAX_PORTS];
         let mut used = 0;
+        let mut ids = 0;
         for port in connected_ports(&mut hc).iter().flatten() {
             let (port, speed) = *port;
+            // `connected_ports` gives the first MAX_PORTS ports.
+            let Some(state) = ports.get_mut(usize::from(port - 1)) else { continue };
+            *state = Port::Failed;
             if used == MAX_DEVICES {
                 log!(warn, "usb: port {port}: more than {MAX_DEVICES} devices; not set up");
                 continue;
             }
             match setup(&mut hc, port, speed) {
-                Ok(dev) => {
+                Ok(mut dev) => {
+                    ids += 1;
+                    dev.id = ids;
                     devices[used] = Some(dev);
+                    *state = Port::Device(used as u8);
                     used += 1;
                 }
                 Err(e) => log!(warn, "usb: port {port}: device not used: {e}"),
+            }
+        }
+        // A device on a port that could not be enabled is not set up
+        // either, until it is plugged in again.
+        for port in 1..=hc.ports.min(MAX_PORTS as u8) {
+            let state = &mut ports[usize::from(port - 1)];
+            if *state == Port::Empty && hc.p.read32(hc.portsc(port)) & PORT_CCS != 0 {
+                *state = Port::Failed;
             }
         }
         let mut xhci = Self {
@@ -1228,27 +1489,212 @@ impl<P: Platform> Xhci<P> {
             pending: [Report::default(); PENDING],
             pending_at: 0,
             pending_len: 0,
+            ports,
+            ids,
+            releases: [None; RELEASES],
         };
         // The interrupt and bulk IN transfers, queued once every device
         // is set up (their events would otherwise come among the
         // commands').
         for dev in xhci.devices.iter_mut().flatten() {
-            if dev.intr.is_some() {
-                for k in 0..INTERRUPT_TRBS {
-                    xhci.hc.queue_interrupt(dev, k);
-                }
-                let (slot, dci) = (dev.slot, dev.dci);
-                xhci.hc.ring(slot, u32::from(dci));
-            }
-            if let Some(net) = dev.net.as_mut() {
-                for k in 0..NET_SLOTS {
-                    Hc::<P>::queue_rx(net, k);
-                }
-                let (slot, dci) = (dev.slot, net.in_dci);
-                xhci.hc.ring(slot, u32::from(dci));
-            }
+            xhci.hc.start_transfers(dev);
         }
         Ok(xhci)
+    }
+
+    /// Looks at the root ports: a device unplugged is let go of (its
+    /// slot disabled, its memory freed, a keyboard's keys released); one
+    /// plugged in is debounced, its port reset and the device set up as
+    /// at boot. Each step is taken when its time has come, so this is
+    /// called again and again (every few milliseconds) rather than
+    /// waiting: only setting a device up waits, for its commands and
+    /// control transfers. `f` is told of each device that came, went or
+    /// could not be set up. The controller's events are read first.
+    pub fn service(&mut self, mut f: impl FnMut(Change)) {
+        self.drain(RING_TRBS);
+        for port in 1..=self.hc.ports.min(MAX_PORTS as u8) {
+            let i = usize::from(port - 1);
+            let r = self.hc.portsc(port);
+            let v = self.hc.p.read32(r);
+            if v & PORT_CHANGES != 0 {
+                self.hc.p.write32(r, v & PORT_PRESERVE | v & PORT_CHANGES);
+            }
+            let connected = v & PORT_CCS != 0;
+            // Gone, or gone and back between two looks (the connection
+            // changed under a device in use): the device is let go of.
+            let replaced = v & PORT_CSC != 0 && self.ports[i] != Port::Empty;
+            if !connected || replaced {
+                match self.ports[i] {
+                    Port::Empty => {}
+                    Port::Device(d) => {
+                        log!(info, "usb: port {port}: device unplugged");
+                        self.detach(usize::from(d), &mut f);
+                    }
+                    Port::Failed => log!(info, "usb: port {port}: device unplugged"),
+                    Port::Debounce { .. } | Port::Resetting { .. } => {
+                        log!(info, "usb: port {port}: device unplugged before it was set up")
+                    }
+                }
+                self.ports[i] = Port::Empty;
+            }
+            if !connected {
+                continue;
+            }
+            let now = self.hc.p.now_ns();
+            match self.ports[i] {
+                Port::Empty => {
+                    log!(info, "usb: port {port}: device plugged in");
+                    self.ports[i] = Port::Debounce { since: now };
+                }
+                Port::Debounce { since } if now.saturating_sub(since) >= DEBOUNCE => {
+                    if v & PORT_PED != 0 {
+                        // A USB 3 port enables itself when its link trains.
+                        self.attach(port, v >> 10 & 0xf, &mut f);
+                    } else {
+                        self.hc.p.write32(r, v & PORT_PRESERVE | PORT_PR);
+                        self.ports[i] = Port::Resetting { since: now };
+                    }
+                }
+                Port::Resetting { since } => {
+                    let waited = now.saturating_sub(since);
+                    if v & PORT_PED != 0 && waited >= RESET_RECOVERY {
+                        self.attach(port, v >> 10 & 0xf, &mut f);
+                    } else if waited > RESET_TIMEOUT {
+                        log!(
+                            warn,
+                            "usb: port {port}: reset did not complete; the device is not used"
+                        );
+                        self.stats.failed += 1;
+                        self.ports[i] = Port::Failed;
+                        f(Change::Failed { port });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Sets up the device on `port` (enabled, at `speed`) and starts its
+    /// transfers.
+    fn attach(&mut self, port: u8, speed: u32, f: &mut impl FnMut(Change)) {
+        let i = usize::from(port - 1);
+        log!(info, "usb: port {port}: device connected, speed {}", speed_name(speed));
+        let Some(index) = self.devices.iter().position(Option::is_none) else {
+            log!(warn, "usb: port {port}: more than {MAX_DEVICES} devices; not set up");
+            self.stats.failed += 1;
+            self.ports[i] = Port::Failed;
+            f(Change::Failed { port });
+            return;
+        };
+        match setup(&mut self.hc, port, speed) {
+            Ok(mut dev) => {
+                self.ids += 1;
+                dev.id = self.ids;
+                self.hc.start_transfers(&mut dev);
+                self.stats.attached += 1;
+                let kind = dev.kind.as_ref().map_or("?", Kind::name);
+                f(Change::Attached {
+                    port,
+                    id: dev.id,
+                    kind,
+                    vendor: dev.vendor,
+                    product: dev.product,
+                    slot: dev.slot,
+                });
+                self.devices[index] = Some(dev);
+                self.ports[i] = Port::Device(index as u8);
+            }
+            Err(e) => {
+                log!(warn, "usb: port {port}: device not used: {e}");
+                self.stats.failed += 1;
+                self.ports[i] = Port::Failed;
+                f(Change::Failed { port });
+            }
+        }
+    }
+
+    /// Lets go of `devices[index]`, which was unplugged: its reports not
+    /// yet read dropped, a keyboard's keys and a mouse's buttons
+    /// released, its slot disabled and its memory freed.
+    fn detach(&mut self, index: usize, f: &mut impl FnMut(Change)) {
+        let Some(mut dev) = self.devices.get_mut(index).and_then(Option::take) else { return };
+        // Its reports put aside and not read.
+        let mut kept = 0;
+        for k in 0..self.pending_len {
+            let r = self.pending[(self.pending_at + k) % PENDING];
+            if usize::from(r.dev) != index {
+                self.pending[(self.pending_at + kept) % PENDING] = r;
+                kept += 1;
+            }
+        }
+        self.pending_len = kept;
+        let mut release = |e| {
+            if let Some(slot) = self.releases.iter_mut().find(|s| s.is_none()) {
+                *slot = Some(e);
+            }
+        };
+        match dev.kind.as_mut() {
+            Some(Kind::Keyboard(kb)) => kb.report(&[0; 8], &mut release),
+            Some(Kind::Mouse(_)) => {
+                release(hid::Event::Pointer { dx: 0, dy: 0, buttons: 0, dz: 0 })
+            }
+            _ => {}
+        }
+        let kind = dev.kind.as_ref().map_or("?", Kind::name);
+        let (port, id, vendor, product, slot) =
+            (dev.port, dev.id, dev.vendor, dev.product, dev.slot);
+        if let Some(net) = dev.net.as_ref() {
+            let m = net.mac;
+            log!(
+                info,
+                "usb: cdc: port {port}: {kind} adapter {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} gone ({} NETWORK_CONNECTION notifications read)",
+                m[0],
+                m[1],
+                m[2],
+                m[3],
+                m[4],
+                m[5],
+                net.connections
+            );
+        }
+        let freed = self.hc.release(dev);
+        log!(
+            info,
+            "usb: port {port}: {kind} {vendor:04x}:{product:04x} on slot {slot} gone; {}",
+            if freed { "the slot disabled" } else { "the slot not disabled, its memory kept" }
+        );
+        self.stats.detached += 1;
+        f(Change::Detached { port, id, kind, vendor, product, slot });
+    }
+
+    /// Each root port's state, for the state dump.
+    pub fn ports(&self) -> impl Iterator<Item = (u8, Port)> + '_ {
+        let n = usize::from(self.hc.ports).min(MAX_PORTS);
+        self.ports[..n].iter().enumerate().map(|(i, p)| (i as u8 + 1, *p))
+    }
+
+    /// A device set up, for the state dump: its port, id, slot, what it
+    /// is read as, vendor and product, and whether it is still read.
+    pub fn device_list(
+        &self,
+    ) -> impl Iterator<Item = (u8, u32, u8, &'static str, u16, u16, bool)> + '_ {
+        self.devices.iter().flatten().map(|d| {
+            (
+                d.port,
+                d.id,
+                d.slot,
+                d.kind.as_ref().map_or("?", Kind::name),
+                d.vendor,
+                d.product,
+                !d.dead,
+            )
+        })
+    }
+
+    /// Port Status Change events read, events of disabled slots dropped,
+    /// and events set aside now.
+    pub fn event_counts(&self) -> (u64, u64, usize) {
+        (self.hc.port_events, self.hc.stale, self.hc.deferred_len)
     }
 
     /// The devices set up: (port, what it is read as).
@@ -1264,8 +1710,13 @@ impl<P: Platform> Xhci<P> {
     fn drain(&mut self, limit: usize) -> usize {
         let mut taken = 0;
         while taken < limit.clamp(1, RING_TRBS) {
-            let Some(ev) = self.hc.next_event() else { break };
+            let Some(ev) = self.hc.next_pending() else { break };
             taken += 1;
+            if trb_type(&ev) == TRB_PORT_STATUS_CHANGE {
+                // `service` reads the ports themselves.
+                self.hc.port_events += 1;
+                continue;
+            }
             if trb_type(&ev) != TRB_TRANSFER_EVENT {
                 self.hc.stray(&ev);
                 continue;
@@ -1278,7 +1729,13 @@ impl<P: Platform> Xhci<P> {
                 .enumerate()
                 .find_map(|(i, d)| d.as_mut().filter(|d| d.slot == slot).map(|d| (i, d)))
             else {
-                self.hc.stray(&ev);
+                if slot < 32 && self.hc.gone & 1 << slot != 0 {
+                    // A transfer of a device unplugged, ended by the
+                    // controller after its slot was disabled.
+                    self.hc.stale += 1;
+                } else {
+                    self.hc.stray(&ev);
+                }
                 continue;
             };
             if dev.dead {
@@ -1370,6 +1827,9 @@ impl<P: Platform> Xhci<P> {
     /// pointer change. The reports read (keyboards', mice's), counted
     /// once their transfers are queued again.
     pub fn poll(&mut self, limit: usize, mut f: impl FnMut(hid::Event)) -> (u64, u64) {
+        for e in self.releases.iter_mut().filter_map(Option::take) {
+            f(e);
+        }
         self.drain(limit);
         let mut n = (0, 0);
         for _ in 0..limit.max(1) {
@@ -1409,10 +1869,30 @@ impl<P: Platform> Xhci<P> {
 
     /// The first Ethernet adapter in use: its MAC address and model.
     pub fn net_mac(&self) -> Option<([u8; 6], cdc::Model)> {
-        self.devices
-            .iter()
-            .flatten()
-            .find_map(|d| d.net.as_ref().filter(|_| !d.dead).map(|n| (n.mac, n.function.model)))
+        self.net_adapter().filter(|a| a.used).map(|a| (a.mac, a.model))
+    }
+
+    /// The first Ethernet adapter plugged in: which device it is (an
+    /// adapter plugged in again is another), its port, MAC address,
+    /// model and link (down for one no longer used: a transfer failed).
+    pub fn net_adapter(&self) -> Option<Adapter> {
+        self.devices.iter().flatten().find_map(|d| {
+            d.net.as_ref().map(|n| Adapter {
+                id: d.id,
+                port: d.port,
+                mac: n.mac,
+                model: n.function.model,
+                link: n.link && !d.dead,
+                used: !d.dead,
+            })
+        })
+    }
+
+    /// The adapter in use and its link, the controller's events read
+    /// first: both from one look (`net_adapter`, `net_link_up`).
+    pub fn net_state(&mut self) -> Option<Adapter> {
+        self.drain(RING_TRBS);
+        self.net_adapter()
     }
 
     /// Whether the first adapter's link is up: as its last
@@ -1674,7 +2154,13 @@ fn setup<P: Platform>(hc: &mut Hc<P>, port: u8, speed: u32) -> Result<Device<P::
         dev.product,
         dev.slot
     );
-    let kind = hc.configure(&mut dev)?;
+    let kind = match hc.configure(&mut dev) {
+        Ok(kind) => kind,
+        Err(e) => {
+            hc.release(dev);
+            return Err(e);
+        }
+    };
     log!(info, "usb: {} on port {port}", kind.name());
     dev.kind = Some(kind);
     Ok(dev)

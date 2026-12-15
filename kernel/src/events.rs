@@ -74,9 +74,14 @@ pub enum Category {
     /// `import`: the first call through each of a program's import
     /// slots, whoever wrote the DLL it imports from (nt::traceimports).
     Call = 262144,
+    /// USB devices plugged in and set up (`usb attached`), unplugged
+    /// (`usb detached`), or plugged in and not set up (`usb failed`):
+    /// the port, the device's id, what it is read as, vendor and product.
+    Usb = 524288,
 }
 
-const NAMES: [(&str, u32); 19] = [
+const NAMES: [(&str, u32); 20] = [
+    ("usb", Category::Usb as u32),
     ("call", Category::Call as u32),
     ("wsl", Category::Wsl as u32),
     ("service", Category::Service as u32),

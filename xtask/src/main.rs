@@ -946,6 +946,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("dhcp_link_test", "ntdll.dll", "Windows/System32"),
     ("dhcp_link_test", "kernel32.dll", "Windows/System32"),
     ("dhcp_link_test", "iphlpapi.dll", "Windows/System32"),
+    ("nic_hotplug_test", "ntdll.dll", "Windows/System32"),
+    ("nic_hotplug_test", "kernel32.dll", "Windows/System32"),
+    ("nic_hotplug_test", "iphlpapi.dll", "Windows/System32"),
     ("keyed_event_test", "ntdll.dll", "Windows/System32"),
     ("keyed_event_test", "kernel32.dll", "Windows/System32"),
     ("registry_test", "ntdll.dll", "Windows/System32"),
@@ -4067,6 +4070,7 @@ const USER_PROGRAMS: &[&str] = &[
     "iphlpapi_test",
     "dhcp_test",
     "dhcp_link_test",
+    "nic_hotplug_test",
     "afd_poll_test",
     "dirchange_test",
     "win32_misc_test",
@@ -6470,6 +6474,21 @@ enum Boot {
 /// What scenarios' event streams must hold (an entry starting with `!`:
 /// must not hold).
 const EVENT_EXPECT: &[(&str, &[&str])] = &[
+    (
+        // A USB adapter unplugged and plugged in again: the controller's
+        // `usb` events and the stack's `net` ones (the card gone with its
+        // lease, the next adapter adopted and leased).
+        "nic_hotplug_test",
+        &[
+            r#""ev":"usb detached","port":"#,
+            r#""kind":"CDC-ECM","vendor":"0525","product":"a4a2""#,
+            r#""ev":"card gone","id":1,"mac":"52:54:00:12:34:56","index":2"#,
+            r#""ev":"dhcp lost","address":"10.0.3.15","prefix":24,"why":"card gone""#,
+            r#""ev":"usb attached","port":"#,
+            r#""ev":"card adopted","id":2,"#,
+            r#""ev":"dhcp lease","address":"10.0.3.15""#,
+        ],
+    ),
     (
         // The sampling profiler: timer ticks sample the running thread
         // (`by`), its mode and instruction pointer, and in the kernel the
@@ -9822,6 +9841,37 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // WF layer 1, an interface that comes and goes: QEMU's usb-net
+        // (`USB_NET_SCENARIOS`) unplugged under a lease and plugged in
+        // again through the monitor (`LINK_STEPS`: device_del and
+        // device_add when the program says it waits). The xHCI driver
+        // lets go of the device and sets it up again; the stack drops the
+        // card's address and lease and adopts the adapter again: the
+        // adapter leaves GetAdaptersAddresses and comes back with its
+        // index, LUID and a lease of the same address.
+        name: "nic_hotplug_test",
+        cmdline: "qemu_exit net=dhcp events=usb,net run=nic_hotplug_test.exe args=hotplug",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "usb: CDC-ECM on port",
+            "net: usb CDC-ECM",
+            "nic_hotplug_test: lease 10.0.3.15/24 on interface 2",
+            "nic_hotplug_test: lease 10.0.3.15/24; unplugging the adapter",
+            "device unplugged",
+            "usb: cdc: port",
+            "net: the card is gone",
+            "net: dhcp: lease lost (10.0.3.15/24): the card is gone",
+            "nic_hotplug_test: adapter gone; plugging it back",
+            "device plugged in",
+            "usb: CDC-ECM on port",
+            "net: usb CDC-ECM adapter adopted",
+            "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2",
+            "nic_hotplug_test: back with 10.0.3.15/24 on interface 2",
+            "nic_hotplug_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // The same through WOW64 (user/dhcp_test built for x86): the
         // structures in their x86 layouts.
         name: "wow64_dhcp_test",
@@ -9850,6 +9900,46 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "handover: generation 1 (from generation 0)",
             "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2 carried from the previous kernel",
             "handover: resumed process dhcp_test.exe",
+            "dhcp_test: in the next kernel",
+            "dhcp_test: lease kept across the handover",
+            "dhcp_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // WF layer 1: a renewal's new lease times. QEMU's server grants a
+        // day, so the kernel caps every lease at 20 s
+        // (`dhcp_max_lease=`) and the client renews at T1, 10 s in: the
+        // program sees LeaseObtained move on and LeaseExpires 20 s after
+        // it, the address and server unchanged.
+        name: "dhcp_renew",
+        cmdline: "qemu_exit net=dhcp dhcp_max_lease=20 run=dhcp_test.exe args=renew%2020",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "net: dhcp: leases capped at 20 s (dhcp_max_lease)",
+            "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2, gateway 10.0.3.2, dns 10.0.3.3, for 20 s",
+            "dhcp_test: waiting for the renewal (lease of 20 s)",
+            "net: dhcp: lease 10.0.3.15/24 renewed from 10.0.3.2, for 20 s",
+            "dhcp_test: lease renewed after ",
+            "dhcp_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The renewed lease across a kernel handover: the LEASE section
+        // carries the renewal's times, not the first ACK's. A lease of
+        // 60 s (T1 at 30 s) leaves the handover the next 30 s before the
+        // next kernel's client renews again.
+        name: "handover_dhcp_renew",
+        cmdline: "qemu_exit handover=1 net=dhcp dhcp_max_lease=60 run=dhcp_test.exe \
+                  args=renew%2060%20handover",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2, gateway 10.0.3.2, dns 10.0.3.3, for 60 s",
+            "net: dhcp: lease 10.0.3.15/24 renewed from 10.0.3.2, for 60 s",
+            "dhcp_test: lease renewed after ",
+            "handover: generation 1 (from generation 0)",
+            "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2 carried from the previous kernel",
             "dhcp_test: in the next kernel",
             "dhcp_test: lease kept across the handover",
             "dhcp_test: ok",
@@ -17705,6 +17795,8 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_net_uefi", "handover_net_test"),
     ("handover_net_self", "handover_net_test"),
     ("handover_dhcp", "dhcp_test"),
+    ("dhcp_renew", "dhcp_test"),
+    ("handover_dhcp_renew", "dhcp_test"),
     ("udp_echo", "udp_test"),
     ("handover_k32_twice", "handover_k32_test"),
     ("handover_upgrade", "handover_k32_test"),
@@ -18874,6 +18966,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("usb_input", "needs a screen (QEMU's sendkey and mouse_move) and xHCI"),
     ("usb_net", "needs xHCI and a USB network adapter"),
     ("usb_dhcp_link", "needs xHCI and a USB network adapter"),
+    ("nic_hotplug_test", "needs xHCI and a USB network adapter, unplugged through QEMU's monitor"),
     ("gala_cli", "needs a screen (shasha) and child processes"),
     ("console_window", "needs a screen (the console window is on the desktop)"),
     ("start_menu", "needs a screen (the start menu is on the desktop)"),
@@ -25361,11 +25454,17 @@ fn add_net_with(cmd: &mut Command, port: u16, guest: u16, extra: &str) {
 
 /// Scenarios whose network card is QEMU's usb-net (a CDC-ECM function)
 /// on an xHCI controller instead of virtio-net (ROADMAP HW step 3).
-const USB_NET_SCENARIOS: &[&str] = &["usb_net", "usb_dhcp_link"];
+const USB_NET_SCENARIOS: &[&str] = &["usb_net", "usb_dhcp_link", "nic_hotplug_test"];
 
-/// QEMU's usb-net on netdev `n0`, on its own xHCI controller.
-const USB_NET_DEVICE: [&str; 4] =
-    ["-device", "qemu-xhci,id=xhci", "-device", "usb-net,netdev=n0,bus=xhci.0"];
+/// QEMU's usb-net on netdev `n0`, on its own xHCI controller: device
+/// `nic0`, with the MAC address QEMU gives its first card (one added
+/// again with `device_add` would otherwise get the next).
+const USB_NET_DEVICE: [&str; 4] = [
+    "-device",
+    "qemu-xhci,id=xhci",
+    "-device",
+    "usb-net,id=nic0,netdev=n0,bus=xhci.0,mac=52:54:00:12:34:56",
+];
 
 /// add_net_to with the user network behind a USB Ethernet adapter on
 /// its own xHCI controller.
@@ -25407,8 +25506,11 @@ const DHCP_SCENARIOS: &[&str] = &[
     "wow64_dhcp_test",
     "dhcp_link_test",
     "usb_dhcp_link",
+    "nic_hotplug_test",
     "netprofm_dhcp",
     "handover_dhcp",
+    "dhcp_renew",
+    "handover_dhcp_renew",
 ];
 
 /// Monitor commands a scenario's run sends when its serial log first has
@@ -25416,8 +25518,22 @@ const DHCP_SCENARIOS: &[&str] = &[
 /// before was sent. For a guest that must see something happen outside
 /// it at a moment of its choosing (a link going down: `set_link`), which
 /// it marks by printing the line once it is ready for it.
-const LINK_STEPS: &[(&str, &[(&str, &str)])] =
-    &[("dhcp_link_test", DHCP_LINK_STEPS), ("usb_dhcp_link", DHCP_LINK_STEPS)];
+const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[
+    ("dhcp_link_test", DHCP_LINK_STEPS),
+    ("usb_dhcp_link", DHCP_LINK_STEPS),
+    ("nic_hotplug_test", NIC_HOTPLUG_STEPS),
+];
+
+/// user/nic_hotplug_test's steps: the USB adapter unplugged under a
+/// lease, then plugged in again (`USB_NET_DEVICE`'s, on the same netdev
+/// and with the same MAC address).
+const NIC_HOTPLUG_STEPS: &[(&str, &str)] = &[
+    ("nic_hotplug_test: lease 10.0.3.15/24; unplugging the adapter", "device_del nic0"),
+    (
+        "nic_hotplug_test: adapter gone; plugging it back",
+        "device_add usb-net,id=nic0,netdev=n0,bus=xhci.0,mac=52:54:00:12:34:56",
+    ),
+];
 
 /// user/dhcp_link_test's steps: the link down under a lease, then back.
 const DHCP_LINK_STEPS: &[(&str, &str)] = &[

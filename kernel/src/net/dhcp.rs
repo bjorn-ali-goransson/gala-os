@@ -3,9 +3,14 @@
 //! a DHCP client (smoltcp's `dhcpv4` socket, in the card's socket set)
 //! asks for one; each lease it reports is applied to the interface (the
 //! address, the default route) and kept as a `Lease` for the interface
-//! records (`tcp::ethernet`, ARCHITECTURE "Network interfaces"). A lease
-//! lost (it expired, unrenewed) takes the address away again. Every
-//! change of the card's address configuration counts in
+//! records (`tcp::ethernet`, ARCHITECTURE "Network interfaces"). The
+//! client reports every ACK, a renewal's too (it keeps the server's last
+//! packet in a buffer of ours, and smoltcp reports a configuration each
+//! time that buffer is refilled); one that keeps the configuration
+//! (`Lease::renewed_by`) renews the lease held: its obtained time and
+//! lifetime are the ACK's, and nothing else changes. A lease lost (it
+//! expired, unrenewed) takes the address away again. Every
+//! change of the card's address configuration (not a renewal) counts in
 //! `tcp::address_changes`, which programs wait on through AFD
 //! (iphlpapi's NotifyAddrChange). Without `net=dhcp` the address is the
 //! static one QEMU's user network expects (`net::ADDRESS`).
@@ -21,12 +26,16 @@
 //! meanwhile or was granted to another card is not kept: the client asks
 //! from scratch (`NotKept`).
 //!
+//! `dhcp_max_lease=<s>` caps every lease at `s` seconds (`Settings`),
+//! so that a test sees a renewal QEMU's server would put a day away.
+//!
 //! Logs: `net: dhcp: lease A/P from S, gateway G, dns D, for N s`,
-//! `net: dhcp: lease lost (A/P)`, `net: dhcp: lease A/P from S carried
+//! `net: dhcp: lease A/P renewed from S, for N s`, `net: dhcp: leases
+//! capped at N s (dhcp_max_lease)`, `net: dhcp: lease lost (A/P)`, `net: dhcp: lease A/P from S carried
 //! from the previous kernel, N of M s left, renewing in R s` and `net:
 //! dhcp: the carried lease A/P is not kept (why); asking for an
-//! address`; events (`events=net`): `dhcp lease`, `dhcp lost`, `dhcp
-//! carried` and `dhcp not kept`.
+//! address`; events (`events=net`): `dhcp lease`, `dhcp renewed`,
+//! `dhcp lost`, `dhcp carried` and `dhcp not kept`.
 
 use smoltcp::socket::dhcpv4;
 use smoltcp::time::Instant;
@@ -59,9 +68,12 @@ pub struct Lease {
 
 impl Lease {
     /// The lease a configuration the client reported describes, obtained
-    /// at `now` (NT system time).
-    pub fn of(config: &dhcpv4::Config<'_>, now: u64) -> Lease {
-        let seconds = config.packet.as_ref().map_or(DEFAULT_SECONDS, lease_seconds);
+    /// at `now` (NT system time); its lifetime the server's, or `max`
+    /// seconds if fewer (the client's cap, `dhcp_max_lease=`: it renews
+    /// by the capped time, so that is the lease it holds).
+    pub fn of(config: &dhcpv4::Config<'_>, now: u64, max: Option<u32>) -> Lease {
+        let granted = config.packet.as_ref().map_or(DEFAULT_SECONDS, lease_seconds);
+        let seconds = max.map_or(granted, |m| granted.min(m));
         let mut dns = [[0; 4]; MAX_DNS];
         let dns_count = config.dns_servers.len().min(MAX_DNS);
         for (slot, server) in dns.iter_mut().zip(config.dns_servers.iter()) {
@@ -87,6 +99,17 @@ impl Lease {
     /// Its DNS servers.
     pub fn dns(&self) -> &[[u8; 4]] {
         &self.dns[..self.dns_count]
+    }
+
+    /// Whether `next`, reported while this lease is held, renews it: the
+    /// same address, prefix, gateway, server and DNS servers (only its
+    /// times are new). Anything else is a new lease, an address change.
+    pub fn renewed_by(&self, next: &Lease) -> bool {
+        self.address == next.address
+            && self.prefix == next.prefix
+            && self.gateway == next.gateway
+            && self.server == next.server
+            && self.dns() == next.dns()
     }
 }
 
@@ -222,10 +245,47 @@ fn lease_seconds(packet: &DhcpPacket<&[u8]>) -> u32 {
     DhcpRepr::parse(packet).ok().and_then(|r| r.lease_duration).unwrap_or(DEFAULT_SECONDS)
 }
 
+/// How the card's address is configured by DHCP (`net=dhcp`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    /// Every lease is taken as at most this many seconds
+    /// (`dhcp_max_lease=`): the client renews at half of it, whatever the
+    /// server granted. For tests of a renewal, which QEMU's server would
+    /// otherwise put a day away.
+    pub max_lease: Option<u32>,
+}
+
+/// What the command line asks of DHCP: None without `net=dhcp`. Logs a
+/// lease cap taken and a `dhcp_max_lease=` that is not used.
+pub fn settings(cmdline: &crate::cmdline::Cmdline<'_>) -> Option<Settings> {
+    let dhcp = cmdline.value("net") == Some("dhcp");
+    let max_lease = match cmdline.value("dhcp_max_lease") {
+        None => None,
+        Some(_) if !dhcp => {
+            crate::warn!("net: dhcp: dhcp_max_lease= without net=dhcp; ignored");
+            None
+        }
+        Some(v) => match v.parse::<u32>() {
+            Ok(n) if n > 0 => {
+                crate::info!("net: dhcp: leases capped at {n} s (dhcp_max_lease)");
+                Some(n)
+            }
+            _ => {
+                crate::warn!(
+                    "net: dhcp: dhcp_max_lease={v} is not a number of seconds above 0; ignored"
+                );
+                None
+            }
+        },
+    };
+    dhcp.then_some(Settings { max_lease })
+}
+
 /// The DHCP client, with the buffer it keeps the server's last packet in
 /// (so the lease time can be read from it: smoltcp's configuration does
-/// not carry it). None when the buffer cannot be had.
-pub fn client() -> Option<dhcpv4::Socket<'static>> {
+/// not carry it), its leases capped as `settings` say. None when the
+/// buffer cannot be had.
+pub fn client(settings: Settings) -> Option<dhcpv4::Socket<'static>> {
     let mut buf = alloc::vec::Vec::new();
     // An ACK with its options fits a 1500-byte frame's payload.
     buf.try_reserve_exact(1500).ok()?;
@@ -235,6 +295,9 @@ pub fn client() -> Option<dhcpv4::Socket<'static>> {
     let buf: &'static mut [u8] = buf.leak();
     let mut socket = dhcpv4::Socket::new();
     socket.set_receive_packet_buffer(buf);
+    socket.set_max_lease_duration(
+        settings.max_lease.map(|s| smoltcp::time::Duration::from_secs(u64::from(s))),
+    );
     Some(socket)
 }
 
@@ -318,7 +381,7 @@ mod tests {
         let mut buf = [0u8; 600];
         let len = ack(Some(86400), &mut buf);
         let packet = DhcpPacket::new_checked(&buf[..len]).unwrap();
-        let lease = Lease::of(&config(Some(packet)), 1_000);
+        let lease = Lease::of(&config(Some(packet)), 1_000, None);
         assert_eq!(lease.address, [10, 0, 3, 15]);
         assert_eq!(lease.prefix, 24);
         assert_eq!(lease.gateway, Some([10, 0, 3, 2]));
@@ -333,8 +396,56 @@ mod tests {
         let mut buf = [0u8; 600];
         let len = ack(None, &mut buf);
         let packet = DhcpPacket::new_checked(&buf[..len]).unwrap();
-        assert_eq!(Lease::of(&config(Some(packet)), 0).seconds, DEFAULT_SECONDS);
-        assert_eq!(Lease::of(&config(None), 0).seconds, DEFAULT_SECONDS);
+        assert_eq!(Lease::of(&config(Some(packet)), 0, None).seconds, DEFAULT_SECONDS);
+        assert_eq!(Lease::of(&config(None), 0, None).seconds, DEFAULT_SECONDS);
+    }
+
+    #[test]
+    fn a_capped_client_holds_the_capped_lease() {
+        let mut buf = [0u8; 600];
+        let len = ack(Some(86400), &mut buf);
+        let packet = DhcpPacket::new_checked(&buf[..len]).unwrap();
+        let capped = Lease::of(&config(Some(packet)), 1_000, Some(20));
+        assert_eq!(capped.seconds, 20);
+        assert_eq!(capped.expires(), 1_000 + 20 * 10_000_000);
+        // A cap above what the server granted changes nothing.
+        let packet = DhcpPacket::new_checked(&buf[..len]).unwrap();
+        assert_eq!(Lease::of(&config(Some(packet)), 0, Some(100_000)).seconds, 86400);
+        // Nor does the default escape it.
+        assert_eq!(Lease::of(&config(None), 0, Some(20)).seconds, 20);
+    }
+
+    #[test]
+    fn an_ack_with_the_same_configuration_renews_the_lease() {
+        let mut buf = [0u8; 600];
+        let len = ack(Some(20), &mut buf);
+        let first = Lease::of(&config(DhcpPacket::new_checked(&buf[..len]).ok()), 1_000, None);
+        let again = Lease::of(&config(DhcpPacket::new_checked(&buf[..len]).ok()), 9_000, None);
+        assert!(first.renewed_by(&again));
+        // Another address, gateway, server or DNS list is a new lease.
+        let moved = Lease { address: [10, 0, 3, 16], ..again };
+        assert!(!first.renewed_by(&moved));
+        assert!(!first.renewed_by(&Lease { gateway: None, ..again }));
+        assert!(!first.renewed_by(&Lease { server: [10, 0, 3, 4], ..again }));
+        assert!(!first.renewed_by(&Lease { dns_count: 0, ..again }));
+        // A lease renewed is what a handover carries: the renewal's times.
+        let renewed = Lease { obtained: again.obtained, seconds: again.seconds, ..first };
+        let bound = dhcpv4::Bound {
+            server: dhcpv4::ServerInfo {
+                address: Ipv4Address::new(10, 0, 3, 2),
+                identifier: Ipv4Address::new(10, 0, 3, 2),
+            },
+            address: Ipv4Cidr::new(Ipv4Address::new(10, 0, 3, 15), 24),
+            router: Some(Ipv4Address::new(10, 0, 3, 2)),
+            dns_servers: heapless::Vec::from_slice(&[Ipv4Address::new(10, 0, 3, 3)]).unwrap(),
+            renew_at: Instant::from_secs(20),
+            rebind_at: Instant::from_secs(27),
+            expires_at: Instant::from_secs(30),
+            rebinding: false,
+        };
+        let carried = Carried::of(&bound, &renewed, MAC);
+        assert_eq!(carried.lease.obtained, 9_000);
+        assert_eq!(carried.lease.expires(), 9_000 + 20 * 10_000_000);
     }
 
     const MAC: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
@@ -347,7 +458,7 @@ mod tests {
         let len = ack(Some(86400), &mut buf);
         let packet = DhcpPacket::new_checked(&buf[..len]).unwrap();
         Carried {
-            lease: Lease::of(&config(Some(packet)), 1_000),
+            lease: Lease::of(&config(Some(packet)), 1_000, None),
             server_address: [10, 0, 3, 2],
             mac: MAC,
             renew_ns: 43_210 * S,
