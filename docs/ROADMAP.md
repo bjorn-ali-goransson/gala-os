@@ -9463,11 +9463,14 @@ volume instead).
    partition a device (`\Device\Harddisk0\Partition1`...). MBR tables
    read (`mbr_partition_test`): GET_DRIVE_LAYOUT_EX and
    GET_PARTITION_INFO_EX with PARTITION_INFORMATION_MBR, a device per
-   primary partition. Open: both tests' runs on real Windows (GitHub
-   issue #206; they take the scratch disk's number as an argument);
-   MBR logical partitions (an extended partition's chain of EBRs: only
-   the container is reported, Windows numbers the logical ones after the
-   primaries); writing MBR tables (CREATE_DISK and SET_DRIVE_LAYOUT_EX
+   primary and logical partition (an extended partition's chain of
+   EBRs followed, the logical partitions numbered after the primaries,
+   four layout entries per EBR; a chain that loops or leaves the
+   extended partition is cut there, logged). Open: both tests' runs on
+   real Windows (GitHub issue #206; they take the scratch disk's number
+   as an argument), which also measure the logical partitions'
+   numbering and HiddenSectors; what Windows does with a broken chain
+   (no test writes one on Windows yet); writing MBR tables (CREATE_DISK and SET_DRIVE_LAYOUT_EX
    with PARTITION_STYLE_MBR are STATUS_NOT_SUPPORTED, recorded); MBR
    CheckSum and PartitionId (0 until measured on Windows).
 2. C: in a partition: done (`persist_partition`; ARCHITECTURE "C: kept

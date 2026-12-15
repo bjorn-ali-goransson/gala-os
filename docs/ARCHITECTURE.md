@@ -12345,31 +12345,67 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   the disk and no overlap with another; otherwise it is no table (RAW,
   the reason logged: `disk: sector 0 has the boot signature but no valid
   MBR (...)`). GET_DRIVE_LAYOUT_EX: PARTITION_STYLE_MBR, the disk
-  signature (offset 440), PartitionCount 4 (Microsoft's documentation:
-  a multiple of 4 on MBR disks, unused entries of type
-  PARTITION_ENTRY_UNUSED), the four entries in table order; each
+  signature (offset 440), PartitionCount 4 plus 4 per EBR (Microsoft's
+  documentation: a multiple of 4 on MBR disks, unused entries of type
+  PARTITION_ENTRY_UNUSED), sector 0's four entries in table order, then
+  the EBRs' (below); each
   PARTITION_INFORMATION_MBR has PartitionType, BootIndicator (0x80),
   RecognizedPartition (winioctl.h's IsRecognizedPartition: 0x01, 0x04,
-  0x06, 0x07, 0x0B, 0x0C, 0x0E) and HiddenSectors (the first LBA). The
-  partitions that are neither unused nor containers (0x05, 0x0F) are
-  numbered from 1 in table order; containers and unused entries are
-  number 0. Read at each call and at each naming of the partition devices
-  (`disk: MBR read: signature ..., N partitions`). Limits: logical
-  partitions in an extended partition are not read (the container is
-  reported in its slot; logged and recorded, `disk`/`MBR logical
-  partitions`); CheckSum and PartitionId are 0 (what Windows puts there
-  is unmeasured); a disk whose sector 0 is a volume's boot sector (a
-  "superfloppy") is RAW; MBR tables are not written (CREATE_DISK and
-  SET_DRIVE_LAYOUT_EX with PARTITION_STYLE_MBR: STATUS_NOT_SUPPORTED,
-  logged and recorded, `NtDeviceIoControlFile`/`disk MBR write`). Test:
-  `mbr_partition_test` (as SYSTEM, an empty 64 MiB disk: it writes an
-  empty MBR, then one with two primary partitions, raw through
-  `\\.\PhysicalDrive<N>`, and reads each back after
-  IOCTL_DISK_UPDATE_PROPERTIES; xtask checks the disk holds only what it
-  wrote). Both table tests take the disk's number as an argument on
-  Windows (GitHub issue #206).
+  0x06, 0x07, 0x0B, 0x0C, 0x0E) and HiddenSectors (the first LBA as the
+  entry holds it).
+  - **Logical partitions**: each container entry of sector 0
+    (winioctl.h's IsContainerPartition: 0x05, 0x0F), in slot order, is
+    followed through its chain of extended boot records
+    (`mbr::read_logical`): the first EBR at the container's first sector,
+    each an MBR-shaped sector whose entries are logical partitions (first
+    LBA relative to the EBR) and at most one link (a container entry,
+    first LBA relative to the extended partition's start) to the next
+    EBR; the chain ends at an EBR without a link. Linux's extended type
+    0x85 is not followed (Windows does not: that is the type's purpose);
+    it is a numbered partition like any other type (logged).
+  - Layout: sector 0's four entries, then each EBR's four in chain order
+    (PartitionCount 4 + 4 per EBR); a link is reported as a container
+    entry at its absolute offset. Partitions that are neither unused nor
+    containers are numbered from 1 in that order (the primary ones in
+    table order, a primary after the extended slot included, then the
+    logical ones in chain order: the numbering Windows documents for ARC
+    paths); containers, links and unused entries are number 0.
+    HiddenSectors is relative to the EBR for a logical partition and to
+    the extended partition for a link.
+  - Invariant: a chain is taken up to its first EBR that is not one, and
+    nothing of that EBR or after it: no 0x55AA, a bad boot indicator, an
+    entry of no sectors, two links, a link or a logical partition
+    outside the extended partition, a logical partition at its EBR's own
+    sector or overlapping a partition or EBR read before, an EBR inside
+    a logical partition, a link back to an EBR already read (a loop), or
+    more than `mbr::MAX_EBRS` (256) EBRs on the disk. The cut is a
+    warning with the extended partition, the EBR, the reason and how
+    many EBRs were taken (`disk: MBR entry N is an extended partition
+    ...: its chain of EBRs is cut at the EBR at LBA ... (...)`); the
+    link to the rejected EBR stays in the layout as the sector holds it.
+  - Read at each call and at each naming of the partition devices
+    (`disk: MBR read: signature ..., N partitions` with `(L logical in E
+    EBRs)` when there is an extended partition; per EBR `disk: EBR at LBA
+    ...: logical partition N (type ...) at LBA ... for ... sectors` and
+    where it links). Limits: CheckSum and PartitionId are 0 (what Windows
+    puts there is unmeasured); what Windows does with a broken chain is
+    unmeasured (gala keeps what precedes the cut, as above); a disk whose
+    sector 0 is a volume's boot sector (a "superfloppy") is RAW; MBR
+    tables are not written (CREATE_DISK and SET_DRIVE_LAYOUT_EX with
+    PARTITION_STYLE_MBR: STATUS_NOT_SUPPORTED, logged and recorded,
+    `NtDeviceIoControlFile`/`disk MBR write`).
+  - Test: `mbr_partition_test` (as SYSTEM, an empty 64 MiB disk: it
+    writes an empty MBR, then one with two primary partitions, then the
+    two with an extended partition of three logical partitions in a
+    chain of EBRs and a primary after it, raw through
+    `\\.\PhysicalDrive<N>`, and reads each back after
+    IOCTL_DISK_UPDATE_PROPERTIES, the layout and partitions 1 to 6 as
+    devices; xtask checks the disk holds only what it wrote); host unit
+    tests for chains that loop, leave the extended partition, overlap or
+    run past MAX_EBRS. Both table tests take the disk's number as an
+    argument on Windows (GitHub issue #206).
 - **Partition devices**: each GPT partition, and each numbered MBR
-  partition, is a disk device of its own,
+  partition (primary or logical), is a disk device of its own,
   `\Device\Harddisk0\Partition<N>` by its number (a `Range`: its
   first sector and length; DR0's is the whole disk, number 0), named at
   boot and named again after each table written and at

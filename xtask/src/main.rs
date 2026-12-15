@@ -10822,8 +10822,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["partition_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
-        // IN step 1: an MBR written raw onto an empty disk, read back
-        // through Windows' disk IOCTLs and partition devices
+        // IN step 1: an MBR written raw onto an empty disk (then one
+        // with an extended partition and three logical partitions in a
+        // chain of EBRs), read back through Windows' disk IOCTLs and
+        // partition devices
         // (DISK_SCENARIOS attaches the disk and checks it holds only what
         // the program wrote). As SYSTEM.
         name: "mbr_partition_test",
@@ -10831,6 +10833,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "disk: MBR read: signature 6a1ad15c, 2 partitions",
+            "disk: MBR read: signature 6a1ad15c, 6 partitions (3 logical in 3 EBRs)",
+            "disk: \\Device\\Harddisk0\\Partition6: LBA 118784 for 6144 sectors",
             "mbr_partition_test: ok",
             "exited with status 0x00000000",
         ],
@@ -26613,17 +26617,13 @@ fn disk_test_setup(image: &mut [u8]) {
     image[512..512 + text.len()].copy_from_slice(text);
 }
 
-/// mbr_partition_test's disk: sector 0 the MBR it wrote (its signature,
-/// an active 0x07 partition at LBA 2048 for 32768 sectors and a 0x0C one
-/// at LBA 34816 for 65536, slots 3 and 4 empty, 0x55AA), its marker at
-/// 17 MiB, and nothing else written (the kernel wrote no table of its
-/// own).
-fn mbr_partition_test_check(image: &[u8]) -> Result {
+/// A sector with `entries` (boot indicator, type, first LBA, sectors) in
+/// its first slots, CHS "beyond CHS", and 0x55AA: what
+/// mbr_partition_test writes as an MBR (with its signature at 440) and
+/// as an EBR.
+fn mbr_test_table(entries: &[(u8, u8, u32, u32)]) -> [u8; 512] {
     let mut want = [0u8; 512];
-    want[440..444].copy_from_slice(&0x6a1a_d15cu32.to_le_bytes());
-    for (i, (first, sectors, kind, boot)) in
-        [(2048u32, 32768u32, 0x07u8, 0x80u8), (34816, 65536, 0x0c, 0)].into_iter().enumerate()
-    {
+    for (i, &(boot, kind, first, sectors)) in entries.iter().enumerate() {
         let e = &mut want[446 + 16 * i..446 + 16 * (i + 1)];
         e[0] = boot;
         e[1..4].copy_from_slice(&[0xfe, 0xff, 0xff]);
@@ -26634,21 +26634,63 @@ fn mbr_partition_test_check(image: &[u8]) -> Result {
     }
     want[510] = 0x55;
     want[511] = 0xaa;
-    if image[..512] != want {
-        return Err("sector 0 is not the MBR mbr_partition_test wrote".into());
+    want
+}
+
+/// mbr_partition_test's disk: sector 0 the MBR it wrote last (its
+/// signature, an active 0x07 partition at LBA 2048 for 32768 sectors, a
+/// 0x0C one at LBA 34816 for 65536, an extended partition (0x05) at
+/// 100352 for 24576 and a 0x0B one at 124928 for 6144, 0x55AA), the
+/// extended partition's three EBRs at 49, 53 and 57 MiB (each a logical
+/// partition 2048 sectors after it for 6144, of types 0x07, 0x0C and
+/// 0x83, the first two linked to the next at 8192 and 16384 sectors into
+/// the extended partition), its markers at 17 MiB and 54 MiB, and
+/// nothing else written (the kernel wrote no table of its own).
+fn mbr_partition_test_check(image: &[u8]) -> Result {
+    let mut want = mbr_test_table(&[
+        (0x80, 0x07, 2048, 32768),
+        (0, 0x0c, 34816, 65536),
+        (0, 0x05, 100352, 24576),
+        (0, 0x0b, 124928, 6144),
+    ]);
+    want[440..444].copy_from_slice(&0x6a1a_d15cu32.to_le_bytes());
+    let mut sectors: Vec<(usize, Vec<u8>, &str)> = vec![(0, want.to_vec(), "the MBR")];
+    let ebrs = [
+        (100352usize, mbr_test_table(&[(0, 0x07, 2048, 6144), (0, 0x05, 8192, 8192)])),
+        (108544, mbr_test_table(&[(0, 0x0c, 2048, 6144), (0, 0x05, 16384, 8192)])),
+        (116736, mbr_test_table(&[(0, 0x83, 2048, 6144)])),
+    ];
+    for (lba, ebr) in ebrs {
+        sectors.push((lba * 512, ebr.to_vec(), "an EBR"));
     }
-    let marker = b"written by mbr_partition_test at 17 MiB";
-    let at = 17 << 20;
-    if !image[at..].starts_with(marker)
-        || image[at + marker.len()..at + 512].iter().any(|&b| b != 0)
-    {
-        return Err("the sector at 17 MiB does not hold mbr_partition_test's marker".into());
+    for (at, text) in [
+        (17usize << 20, &b"written by mbr_partition_test at 17 MiB"[..]),
+        (54 << 20, &b"written by mbr_partition_test at 54 MiB"[..]),
+    ] {
+        let mut marker = vec![0u8; 512];
+        marker[..text.len()].copy_from_slice(text);
+        sectors.push((at, marker, "a marker"));
     }
-    let elsewhere = image[512..at].iter().chain(&image[at + 512..]).position(|&b| b != 0);
-    if let Some(i) = elsewhere {
+    sectors.sort_by_key(|s| s.0);
+    let mut from = 0;
+    for (at, want, what) in &sectors {
+        if image[*at..*at + 512] != want[..] {
+            return Err(format!(
+                "the sector at byte {at} is not {what} mbr_partition_test wrote there"
+            ));
+        }
+        if let Some(i) = image[from..*at].iter().position(|&b| b != 0) {
+            return Err(format!(
+                "the disk was written outside the sectors mbr_partition_test wrote (byte {})",
+                from + i
+            ));
+        }
+        from = at + 512;
+    }
+    if let Some(i) = image[from..].iter().position(|&b| b != 0) {
         return Err(format!(
-            "the disk was written outside sector 0 and the marker (byte {})",
-            i + 512
+            "the disk was written outside the sectors mbr_partition_test wrote (byte {})",
+            from + i
         ));
     }
     Ok(())
