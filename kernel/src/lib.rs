@@ -154,7 +154,13 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     phase(&cmdline, "memory_map");
     // `noscreen`: serial only (boot tests read the serial log; drawing text
     // is slow under emulation).
-    if let Some(fb) = info.framebuffer.take().filter(|_| !cmdline.flag("noscreen")) {
+    // A framebuffer the bootloader gave and `noscreen` leaves unused is
+    // said as such: by BIOS (Limine's VBE mode) as by UEFI (GOP).
+    let framebuffer = info.framebuffer.take();
+    if let (Some(fb), true) = (&framebuffer, cmdline.flag("noscreen")) {
+        info!("framebuffer: {}x{} given, unused (noscreen)", fb.width(), fb.height());
+    }
+    if let Some(fb) = framebuffer.filter(|_| !cmdline.flag("noscreen")) {
         info!("framebuffer: {}x{} pitch={} bpp={}", fb.width(), fb.height(), fb.pitch(), fb.bpp());
         console::attach_framebuffer(
             fb,
@@ -163,7 +169,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
             cmdline.flag("bootlog"),
         );
         kprintln!("gala-os kernel {} (screen console)", env!("CARGO_PKG_VERSION"));
-    } else {
+    } else if !cmdline.flag("noscreen") {
         warn!("framebuffer: none provided");
     }
 
@@ -1231,6 +1237,11 @@ fn log_boot_info(info: &BootInfo) {
     }
     match info.firmware {
         Some(FirmwareType::Efi64) => info!("firmware: UEFI {}", arch::NAME),
+        // A PC's BIOS (SeaBIOS in QEMU): booted as well, with no runtime
+        // services ("UEFI runtime services").
+        Some(FirmwareType::X86Bios) if arch::NAME == "x86_64" => {
+            info!("firmware: BIOS {}", arch::NAME)
+        }
         Some(other) => warn!("firmware: {other:?} (only UEFI {} is supported)", arch::NAME),
         None => warn!("firmware: unknown"),
     }

@@ -226,7 +226,8 @@ const DISK_ROW_H: i32 = 44;
 const HOW_ROW_H: i32 = 52;
 const STEP_ROW_H: i32 = 48;
 /// The done and failed pages' mark and words, above the steps (all four
-/// fit above the buttons under them).
+/// fit above the buttons under them; a BIOS machine's five closer
+/// together).
 const RESULT_Y: i32 = 68;
 const BUTTON_W: i32 = 120;
 const BUTTON_H: i32 = 32;
@@ -474,9 +475,13 @@ fn paint(u: &Ui, dc: &Dc) {
                 }
                 RESULT_Y + 72
             };
+            // The rows closer together when they would not fit above the
+            // buttons (a BIOS machine's five steps on the done page).
+            let rows = m.steps.len().max(1) as i32;
+            let row_h = STEP_ROW_H.min((BUTTON_Y - 16 - top) / rows).max(40);
             for (i, v) in m.steps.iter().enumerate() {
-                let y = top + STEP_ROW_H * i as i32;
-                if y + STEP_ROW_H > BUTTON_Y - 16 {
+                let y = top + row_h * i as i32;
+                if y + row_h > BUTTON_Y - 16 {
                     break;
                 }
                 let color = match v.state {

@@ -263,7 +263,7 @@ has a section under "Open items".
 | GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked |
 | SND | Sound | later | nothing yet; virtio-sound with a WAV-file check first, then WASAPI; not urgent |
 | USB | USB: xHCI, keyboards, mice and storage | in progress | xHCI and HID keyboards and mice done (polled, root ports: `usb_input`), a CDC-ECM/NCM Ethernet adapter (`usb_net`), devices plugged in and unplugged on the root ports (`nic_hotplug_test`); next device interrupts, hubs, the tablet, storage |
-| IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `arm_install_to_disk`, `install_gui`; unattended from an answer file: `install_unattended`; into a GPT disk's free space, its partitions kept, beside its own EFI system partition or with a new one: `install_free_space`, `install_free_space_esp` and `arm_install_free_space_esp`, the firmware's boot entry made where the removable-media path is another system's; UEFI variables on both architectures: `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
+| IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `arm_install_to_disk`, `install_gui`; unattended from an answer file: `install_unattended`; into a GPT disk's free space, its partitions kept, beside its own EFI system partition or with a new one: `install_free_space`, `install_free_space_esp` and `arm_install_free_space_esp`, the firmware's boot entry made where the removable-media path is another system's; on BIOS machines, Limine's BIOS boot code written too: `install_bios`; UEFI variables on both architectures: `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
 | HW | A real laptop: gala on hardware, waiting for updates | in progress | the target of IN and R8/R9 (the owner): AHCI and NVMe disks (drivers done in QEMU, step 1), USB keyboards and mice (done in QEMU, item USB), a network (a wired USB adapter, then item WF), the firmware's framebuffer, power; the owner's laptop is the first machine |
 | WF | Wi-Fi: a dynamic interface, 802.11 and the Windows APIs | in progress | layer 1 begun: with `net=dhcp` the card's address, gateway and DNS come from DHCP, and programs see them through GetAdaptersAddresses, GetAdaptersInfo and NotifyAddrChange (`dhcp_test`, `wow64_dhcp_test`), a link that goes down and comes back (`dhcp_link_test`), a static address taken away while the link is down and put back with it, as Windows' media sense does (`static_link_test`; GetIpAddrTable), a renewal's new lease times (`dhcp_renew`), a USB adapter unplugged and plugged in again (`nic_hotplug_test`) and a second adapter beside the first, routes chosen by Windows' metrics (`multi_nic_test`); layer 3 begun: the WPA2-PSK supplicant's core (`kernel/wpa`: PSK, PTK, EAPOL-Key, the 4-way and group key handshakes, CCMP with its receive replay counters, keys wiped on drop), WPA3's SAE on P-256 and protected management frames (MFPC/MFPR negotiation, the IGTK, BIP-CMAC-128 with its IPN replay counter, CCMP of unicast management frames) (host tests against the standard's and the RFCs' vectors); next the Windows wireless APIs, the rest of 802.11 (the MLME: scanning, association, SA Query, roaming), the card's driver through DR |
 | BR | A web browser: stock Edge | in progress | stage 1 done: chromium_version, chromium_dump (a page's script runs), chromium_https (a page from the guest's nginx over TLS) and chromium_host (a page from the host network) pass in the gate; stage 2 (a window) under way: chromium_window |
@@ -9462,7 +9462,8 @@ APIs, write the USB stick) is later, for installs beside Windows.
 
 **Libraries** (permissive; recorded in THIRD_PARTY.md when taken):
 `gpt` or `gptman` (GPT tables), `mbrman` (MBR disks), `fatfs` (the EFI
-system partition), Limine's own `bios-install` for BIOS machines. Not
+system partition), Limine's own `bios-install` for BIOS machines (taken:
+its logic ported into `setup`, its boot code from the pinned release). Not
 taken: GNU parted/libparted (GPL-3), Calamares (GPL, Qt, assumes Linux
 underneath), ntfs-3g's ntfsresize (GPL; Windows shrinks its own
 volume instead).
@@ -9505,10 +9506,16 @@ volume instead).
    (`install_free_space_esp` and `arm_install_free_space_esp` boot their
    last time through it). `fwenv_test` passes on real Windows 11 (a UEFI
    laptop, elevated; not elevated, AdjustTokenPrivileges answers
-   ERROR_NOT_ALL_ASSIGNED and the test says so). Open: the two system
-   calls' numbers measured; NtEnumerateSystemEnvironmentValuesEx;
-   BIOS machines (Limine's `bios-install` on the disk), Secure Boot's
-   enrollment with R8 step 1.
+   ERROR_NOT_ALL_ASSIGNED and the test says so). BIOS machines done
+   (`install_bios`, ARCHITECTURE "Boot"): where GetFirmwareType answers
+   BIOS, an erased disk also gets a BIOS boot partition (partition 3, in
+   the gap before 1 MiB) and Limine's BIOS boot code (the release's
+   `boot/limine/limine-bios-hdd.bin`, written as Limine's `bios-install`
+   writes it), so it boots by SeaBIOS and by UEFI alike; a free-space
+   install there is refused. Open: the two system calls' numbers
+   measured; NtEnumerateSystemEnvironmentValuesEx; free-space installs
+   on a BIOS machine (beside another system's boot code in sector 0: a
+   boot menu, step 5); Secure Boot's enrollment with R8 step 1.
 4. The installer program: its command done (`gala setup <disk> --erase`,
    `install_to_disk` and its ARM64 twin `arm_install_to_disk`: a first boot installs onto an empty disk, a second
    boots from that disk alone to the desktop, C: kept in partition 2;

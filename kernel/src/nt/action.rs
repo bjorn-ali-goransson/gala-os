@@ -88,6 +88,7 @@ pub fn setup_step_name(step: i32) -> Option<&'static str> {
         9 => "answer",
         10 => "reboot",
         11 => "boot entry",
+        12 => "bios boot",
         _ => return None,
     })
 }

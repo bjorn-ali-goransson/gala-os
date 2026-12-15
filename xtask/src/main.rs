@@ -862,6 +862,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // IN step 4: the release gala setup installs (INSTALL_RELEASE_TAR).
     ("install_to_disk", "target/install/release.tar", "gala"),
     ("install_gui", "target/install/release.tar", "gala"),
+    ("install_bios", "target/install/release.tar", "gala"),
     // An unattended install: the answer file on the boot medium (a boot
     // module, C:\gala\gala-unattend.txt), which the kernel finds.
     ("install_unattended", "target/install/release.tar", "gala"),
@@ -5622,6 +5623,14 @@ fn make_iso_unchecked(
     for file in ["limine-uefi-cd.bin", "limine-bios-cd.bin", "limine-bios.sys"] {
         copy(&limine.join(file), &boot.join("limine").join(file))?;
     }
+    // What boots a disk `gala setup` installs on a BIOS machine (x86-64
+    // only): Limine's first and second stages, which its `bios-install`
+    // carries built in, as a file of the release (`limine_bios_hdd`).
+    if !aarch64_image(name) {
+        let dest = boot.join("limine").join(LIMINE_BIOS_HDD);
+        fs::write(&dest, limine_bios_hdd(&limine)?)
+            .map_err(|e| format!("writing {dest:?}: {e}"))?;
+    }
     // aarch64's event stream: a host file the kernel writes through
     // semihosting (`arch::aarch64::debugcon`). The image says only that
     // a semihosting host takes it (`events_host`); the run names the file
@@ -5808,6 +5817,41 @@ fn tree_files(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result {
         }
     }
     Ok(())
+}
+
+/// Limine's BIOS boot code for a hard disk in a release's
+/// `boot/limine/` (`setup::install::BIOS_CODE`, which `gala setup` writes
+/// on a BIOS machine): the first stage (one sector) and the second.
+const LIMINE_BIOS_HDD: &str = "limine-bios-hdd.bin";
+
+/// The bytes of Limine's `limine-bios-hdd.bin`: the binary release ships
+/// it only as the C array its `bios-install` is built with
+/// (`limine-bios-hdd.h`, `binary_limine_hdd_bin_data`), read here.
+fn limine_bios_hdd(limine: &Path) -> Result<Vec<u8>> {
+    let path = limine.join("limine-bios-hdd.h");
+    let text = fs::read_to_string(&path).map_err(|e| format!("reading {path:?}: {e}"))?;
+    parse_c_bytes(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The bytes of the one `uint8_t name[] = { 0x.., ... };` array in `text`.
+fn parse_c_bytes(text: &str) -> Result<Vec<u8>> {
+    let body = text
+        .split_once('{')
+        .and_then(|(_, rest)| rest.split_once('}'))
+        .map(|(body, _)| body)
+        .ok_or("no array")?;
+    let mut bytes = Vec::new();
+    for item in body.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let hex = item.strip_prefix("0x").ok_or_else(|| format!("not a hex byte: {item:?}"))?;
+        bytes.push(u8::from_str_radix(hex, 16).map_err(|e| format!("{item:?}: {e}"))?);
+    }
+    if bytes.len() <= 512 || bytes[510..512] != [0x55, 0xaa] {
+        return Err(format!(
+            "{} bytes and no boot sector: not Limine's BIOS boot code",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Clones the pinned Limine binary release into the target directory once
@@ -11106,6 +11150,28 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit as=system run=gala.exe args=setup%200%20--erase",
         exit_status: XTASK_STOPS,
         expect: &[
+            "persist: C: is partition 2 of the disk (LBA 526336",
+            "persist: formatted the disk",
+            "desktop: session 1 is live",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
+        // IN step 3 on a BIOS machine: install_to_disk under SeaBIOS (no
+        // OVMF; not in UEFI_SCENARIOS). The first boot (from a CD, as
+        // SYSTEM, an empty 512 MiB disk) runs `gala setup 0 --erase`,
+        // which finds no UEFI (GetFirmwareType: BIOS) and so also writes
+        // Limine's BIOS boot code: its first stage into the disk's first
+        // sector (the protective MBR's table kept) and the second into a
+        // BIOS boot partition (partition 3, in the gap before 1 MiB). The
+        // last boot is from the disk alone, by SeaBIOS, and ends on the
+        // desktop with C: in partition 2; the check reads the boot code
+        // and the table back.
+        name: "install_bios",
+        cmdline: "qemu_exit as=system run=gala.exe args=setup%200%20--erase",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "firmware: BIOS",
             "persist: C: is partition 2 of the disk (LBA 526336",
             "persist: formatted the disk",
             "desktop: session 1 is live",
@@ -18351,6 +18417,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
 const FULL_SYSTEM_SCENARIOS: &[&str] = &[
     // gala setup (gala.exe and what it loads).
     "install_to_disk",
+    "install_bios",
     "install_gui",
     "install_from_menu",
     "install_unattended",
@@ -19402,6 +19469,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("uac_manifest_yes", "needs a screen (UAC's consent prompt is on the desktop)"),
     ("desktop_at_boot", "needs a screen (the desktop the boot ends on)"),
     ("install_to_disk", "a disk and two boots (the installer, then the installed disk)"),
+    ("install_bios", "a disk and two boots by BIOS (the installer, then the installed disk)"),
     ("install_gui", "a disk, two boots and the installer's window on a screen"),
     ("install_from_menu", "a disk, and the start menu and UAC's prompt on a screen"),
     ("install_unattended", "a disk, two boots and a restart of the machine"),
@@ -24412,6 +24480,7 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("wasm_launch", WASM_LAUNCH_SCREEN),
     ("wasm_cmd", CMD_PROMPT_SCREEN),
     ("install_to_disk", DESKTOP_AT_BOOT_SCREEN),
+    ("install_bios", DESKTOP_AT_BOOT_SCREEN),
     ("install_gui", DESKTOP_AT_BOOT_SCREEN),
     ("install_unattended", DESKTOP_AT_BOOT_SCREEN),
     ("install_free_space", DESKTOP_AT_BOOT_SCREEN),
@@ -26619,6 +26688,24 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         earlier_fail: false,
     },
     DiskScenario {
+        // Empty: `gala setup` lays it out in the first boot, booted by
+        // SeaBIOS, and writes Limine's BIOS boot code (`install_bios_check`).
+        name: "install_bios",
+        size: 512 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: install_bios_check,
+        earlier_boots: &[&[
+            "gala setup: disk partitioned: EFI system partition 256 MiB",
+            "BIOS boot partition 1007 KiB (partition 3)",
+            "gala setup: EFI system partition written: FAT32",
+            "gala setup: BIOS boot code written: Limine's first stage in sector 0",
+            "gala setup: done: disk 0 boots gala by BIOS",
+            "exited with status 0x00000000",
+        ]],
+        earlier_fail: false,
+    },
+    DiskScenario {
         // Empty: installer.exe lays it out in the first boot, its window
         // driven by EARLIER_SCREEN; each step is the kernel's `setup:`
         // line (ACTION_SETUP_STEP).
@@ -26997,13 +27084,56 @@ fn partition_test_check(image: &[u8]) -> Result {
 const DISK_BOOT_SCENARIOS: &[&str] = &[
     "boot_from_disk",
     "install_to_disk",
+    "install_bios",
     "install_gui",
     "install_unattended",
     "install_free_space",
     "install_free_space_esp",
 ];
 
-/// Disk scenarios whose earlier boots end by restarting the machine (an
+/// {21686148-6449-6E6F-744E-656564454649}, "Hah!IdontNeedEFI": a BIOS
+/// boot partition, where Limine's second stage goes on a GPT disk.
+const BIOS_BOOT_TYPE: [u8; 16] = *b"Hah!IdontNeedEFI";
+
+/// install_bios's disk after its boots (its first MiB): a GPT whose third
+/// entry is a BIOS boot partition from LBA 34 to 2047, holding Limine's
+/// second stage; sector 0 Limine's first stage (its OEM name `LIMINE`),
+/// pointing at that partition (the byte offset at 0x1a4, as Limine's
+/// `bios-install` writes it), with the protective MBR's partition entry
+/// (type 0xEE) and the boot signature kept.
+fn install_bios_check(image: &[u8]) -> Result {
+    let s0 = &image[..512];
+    if &s0[3..9] != b"LIMINE" {
+        return Err(format!(
+            "install_bios: sector 0 is not Limine's first stage: {:02x?}",
+            &s0[..16]
+        ));
+    }
+    if s0[510..512] != [0x55, 0xaa] || s0[0x1be + 4] != 0xee {
+        return Err("install_bios: sector 0 lost the protective MBR's entry or signature".into());
+    }
+    let stage2 = u64::from_le_bytes(s0[0x1a4..0x1ac].try_into().unwrap_or_default());
+    if stage2 != 34 * 512 {
+        return Err(format!("install_bios: stage 2 at byte {stage2:#x}, not LBA 34's"));
+    }
+    if &image[512..520] != b"EFI PART" {
+        return Err("install_bios: no GPT header in sector 1".into());
+    }
+    let entry = &image[1024 + 2 * 128..1024 + 3 * 128];
+    let first = u64::from_le_bytes(entry[32..40].try_into().unwrap_or_default());
+    let last = u64::from_le_bytes(entry[40..48].try_into().unwrap_or_default());
+    if entry[..16] != BIOS_BOOT_TYPE || (first, last) != (34, 2047) {
+        return Err(format!(
+            "install_bios: GPT entry 3 is not a BIOS boot partition at LBA 34-2047 ({first}-{last})"
+        ));
+    }
+    if image[34 * 512..35 * 512].iter().all(|&b| b == 0) {
+        return Err("install_bios: the BIOS boot partition is empty".into());
+    }
+    Ok(())
+}
+
+/// Disk scenarios whose earlier boots end by restarting the machine/// Disk scenarios whose earlier boots end by restarting the machine (an
 /// unattended install's `reboot = yes`): QEMU's `-no-reboot` makes the
 /// reset its end, with status 0 rather than isa-debug-exit's (their
 /// expected lines name the kernel's `power:` line, which tells a restart
@@ -32507,6 +32637,21 @@ mod health {
         // One after it counts: guest time is the real rate from there.
         let log = format!("hello: ok\n{recal}\n{spin}\n{BOOT_OK_MARKER}\n");
         assert!(judge_log(&s, Some(QEMU_EXIT_SUCCESS), false, &log).is_err());
+    }
+
+    /// Limine's BIOS boot code comes out of the C array it ships as.
+    #[test]
+    fn limines_bios_code_is_read_from_its_c_array() {
+        let mut sector = vec![0u8; 513];
+        sector[510] = 0x55;
+        sector[511] = 0xaa;
+        sector[512] = 0x7f;
+        let items: Vec<String> = sector.iter().map(|b| format!("0x{b:02x}")).collect();
+        let text = format!("const uint8_t data[] = {{\n    {},\n}};\n", items.join(", "));
+        assert_eq!(parse_c_bytes(&text).unwrap(), sector);
+        assert!(parse_c_bytes("const uint8_t d[] = { 0x00, 0x01 };").is_err());
+        assert!(parse_c_bytes("const uint8_t d[] = { 0x00, zz };").is_err());
+        assert!(parse_c_bytes("nothing").is_err());
     }
 
     /// Each architecture's addresses are resolved against its own kernel:

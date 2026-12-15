@@ -52,6 +52,7 @@ unsafe extern "system" {
     fn LoadLibraryW(name: *const u16) -> Handle;
     fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
     fn GetCurrentProcess() -> Handle;
+    fn GetFirmwareType(kind: *mut u32) -> Bool;
     fn GetFirmwareEnvironmentVariableExW(
         name: *const u16,
         guid: *const u16,
@@ -366,6 +367,25 @@ impl Platform for Win {
         // SAFETY: an output pointer.
         unsafe { GetSystemTimeAsFileTime(&mut t) };
         crate::install::guid_from(t, salt)
+    }
+
+    /// GetFirmwareType's answer on x86 and x86-64: FirmwareTypeBios (1) is a
+    /// BIOS machine, anything else (or a failed call) UEFI. An ARM64
+    /// machine has no BIOS: there it is UEFI whatever the call says
+    /// (gala's aarch64 kernel reaches no UEFI variables yet, so its
+    /// kernel32 answers BIOS: ARCHITECTURE "UEFI runtime services").
+    fn firmware(&mut self) -> crate::install::Firmware {
+        if !cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+            return crate::install::Firmware::Uefi;
+        }
+        let mut kind = 0u32;
+        // SAFETY: an output pointer.
+        let ok = unsafe { GetFirmwareType(&mut kind) } != 0;
+        if ok && kind == 1 {
+            crate::install::Firmware::Bios
+        } else {
+            crate::install::Firmware::Uefi
+        }
     }
 
     fn restart(&mut self) -> Result<(), u32> {

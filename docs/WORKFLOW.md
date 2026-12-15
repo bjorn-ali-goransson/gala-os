@@ -965,6 +965,13 @@ image, what the image must hold afterwards).
   `install_free_space` and `install_free_space_esp`, whose checks read
   the table back, compare the partitions' bytes, and run `fsck.fat -n`
   and `mtype` (dosfstools, mtools) on an EFI system partition.
+- A disk scenario boots by BIOS unless it is in `UEFI_SCENARIOS`, its
+  disk boots included: `install_bios` installs under SeaBIOS and boots
+  its disk by SeaBIOS (Limine's first stage in sector 0), where the
+  other install scenarios are UEFI ones. Its last boot's command line
+  is the release's (the disk's own limine.conf), not the scenario's, so
+  it has a screen; the earlier boot, from the test image, gets
+  `noscreen` as every BIOS boot of a test image does.
 - Raw disk access needs an administrator, so their programs run
   `as=system`.
 - `earlier_boots` boots the same image first (each with the lines its
@@ -5384,8 +5391,11 @@ serial log shows the trigger line (a program's can be the desktop's
 logs `xtask: screen ok` or the mismatch; a mismatch (or a step's
 `after` line not coming within 120 s) ends the run at once, after the
 guest's state dump, and is the scenario's verdict. Such scenarios must boot by
-UEFI (BIOS boots have no framebuffer), unless their desktop is headless
-(`presenter=test`, below).
+UEFI (xtask puts `noscreen` on a test image's BIOS boot, which then
+leaves Limine's VBE framebuffer unused), unless their desktop is
+headless (`presenter=test`, below), or what boots is a disk's own
+limine.conf (`install_bios`'s last boot, by BIOS, on the release's
+command line).
 
 - A step first sends QEMU monitor commands: `mouse_move dx dy`,
   `mouse_button 1` (bit 0 the left button, bit 1 the right:

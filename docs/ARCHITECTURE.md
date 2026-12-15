@@ -2260,6 +2260,20 @@ and the firmware boots it through the boot entry the install makes
 `install_free_space_esp`). The boot log says which of the firmware's
 boot options booted the machine: `efi: booted through Boot0004 "gala"`.
 
+A disk installed on a BIOS machine (`install_bios`) is the same disk
+with Limine's BIOS boot code added, so that it boots by either
+firmware: sector 0 holds Limine's first stage (the protective MBR's
+partition table and signature kept), which loads its second stage from
+a BIOS boot partition (GPT type `Hah!IdontNeedEFI`, partition 3, LBA 34
+to 2047: the gap before the EFI system partition); the second stage
+finds `boot/limine/limine-bios.sys` on the EFI system partition, which
+reads `boot/limine/limine.conf` there (its hash enrolled in
+limine-bios.sys as in the UEFI loader, R8). Limine sets a VBE mode for
+the kernel's framebuffer request (1280x800 under QEMU's VGA), and the
+boot log says `firmware: BIOS x86_64`. The test images' BIOS boots run
+with `noscreen` (xtask), which leaves that framebuffer unused
+(`framebuffer: 1280x800 given, unused (noscreen)`).
+
 ## CPU tables
 
 The GDT uses the x64 Windows selector values because user mode can
@@ -12559,8 +12573,10 @@ asks its questions and shows the reports. Both run as an administrator,
 as `\\.\PhysicalDrive<n>` needs.
 
 - **The system** is behind `setup::install::Platform`: files, device
-  opens, DeviceIoControl, sector reads and writes, flushes, GUIDs, and
-  `note`.
+  opens, DeviceIoControl, sector reads and writes, flushes, GUIDs, the
+  firmware (GetFirmwareType: BIOS or UEFI; an ARM64 machine is UEFI
+  whatever it answers, since aarch64's kernel32 answers BIOS while its
+  runtime services are not ported), and `note`.
   `setup::win` is it on gala and Windows (kernel32); the host tests use a
   machine in memory (`cargo test -p setup`: the steps' order, the IOCTLs
   and the layout, the FAT32 read back, each failure's step and words).
@@ -12580,7 +12596,14 @@ as `\\.\PhysicalDrive<n>` needs.
     IOCTL_DISK_SET_DRIVE_LAYOUT_EX with an EFI system partition (256 MiB
     at 1 MiB) and gala's C: partition over the rest of the usable range
     (`Plan`: whole MiB; at least 64 MiB, else refused with the size
-    needed), IOCTL_DISK_UPDATE_PROPERTIES.
+    needed), IOCTL_DISK_UPDATE_PROPERTIES. On a BIOS machine a third
+    partition, a BIOS boot partition (type
+    {21686148-6449-6E6F-744E-656564454649}, whose bytes spell
+    `Hah!IdontNeedEFI`) in the gap from LBA 34 (the first usable with
+    128 entries) to 2047, 1007 KiB; before anything is written the
+    release's Limine BIOS boot code (`boot/limine/limine-bios-hdd.bin`,
+    a first stage with the boot signature and a second that fits the
+    partition) and `boot/limine/limine-bios.sys` are checked there.
   - `Esp`: the EFI system partition, opened as
     `\\?\GLOBALROOT\Device\Harddisk<disk>\Partition<n>`, gets a FAT32
     volume of the release's files (`setup::fat32`: Microsoft's FAT32
@@ -12588,6 +12611,17 @@ as `\\.\PhysicalDrive<n>` needs.
     release makes the same volume), flushed; or, into free space beside
     an EFI system partition that is there, the files are added to its
     volume (below).
+  - `BiosBoot` (12, `bios boot` in the `setup:` lines; a BIOS machine
+    only): Limine's BIOS boot code onto the disk as Limine's own
+    `bios-install` writes it (its logic ported, THIRD_PARTY.md): the
+    second stage (22 KiB) into the BIOS boot partition, then sector 0,
+    read first, with the first stage in place of its boot code
+    (`bios_boot_sector`: the 6 bytes at 218 and the 70 from 440, the
+    disk signature and the protective MBR's table, kept; the second
+    stage's byte offset written at 0x1a4). The second stage before the
+    first, so a write cut short never leaves a first stage pointing at
+    nothing. The EFI system partition is written as on UEFI, so the
+    disk boots by either firmware ("Boot").
   - `Flush`: the disk flushed. `Done`: what the disk now is.
   - Not install steps, reported the same way as `Noted`: `Disks` (a
     disk listed for a choice), `Confirm` (its erasure asked),
@@ -12706,8 +12740,10 @@ as `\\.\PhysicalDrive<n>` needs.
   product; "Disk" below) and what is on it (IOCTL_DISK_GET_DRIVE_LAYOUT_EX:
   `empty`; how many partitions and the largest free run, "2 partitions,
   394 MiB free", or "(MBR)"; or gala's C:), the layout kept for a
-  free-space plan (`Disk::free_plan`). A disk holding a partition of
-  gala's C: type is listed and not offered: the machine may run from it
+  free-space plan (`Disk::free_plan`), and the machine's firmware (a
+  BIOS machine's disks offer no free-space install: its firmware boots
+  the code in a disk's first sector, which another system there owns).
+  A disk holding a partition of gala's C: type is listed and not offered: the machine may run from it
   (`gala setup <disk> --erase` still takes it).
 - **The window** (installer.exe; its pages are the crate's library,
   `installer::Model`, host-tested with `cargo test -p installer`): the
@@ -12844,19 +12880,29 @@ as `\\.\PhysicalDrive<n>` needs.
   (`machine_vars`, OVMF's or AAVMF's), as a machine keeps its NVRAM.
   xtask lays these disks out and checks them as whole files
   (`FILE_DISKS`, told the machine's architecture).
+  `install_bios` (`install_to_disk` booted by SeaBIOS: the BIOS boot
+  code and partition 3 written, the last boot from the disk alone by
+  BIOS to the desktop with C: in partition 2; xtask's check reads back
+  Limine's first stage in sector 0 pointing at LBA 34, the protective
+  MBR's entry and the BIOS boot partition's GPT entry).
   `cargo test -p setup` covers the answer file's reading and each rule's
   choice, ambiguity and refusals, the free space and the free-space
   plans and refusals, an existing EFI system partition (its files kept,
   a taken removable-media path and the boot entry made for it, or its
   refusal), the boot option's layout, its number (a free one, gala's
-  own reused and moved first), on a machine in memory whose disks
+  own reused and moved first), a BIOS machine's install (the third
+  partition, sector 0 and the second stage byte for byte) and its
+  refusals (free space, a release without the boot code or with one
+  too large), on a machine in memory whose disks
   answer the layout IOCTLs as a disk does.
   `cargo test -p setup` reads the FAT32 back with its own reader and with
   mtools' `mtype` where the host has it.
 - Limits: GPT disks only for free space (MBR tables are not written:
-  ROADMAP IN step 1); the boot entry is never made on a BIOS machine
-  (nor by a kernel that came up through a handover, which has no
-  runtime services: "UEFI runtime services"); an EFI system
+  ROADMAP IN step 1), and UEFI machines only (on a BIOS machine gala
+  installs by erasing the disk; an MBR-only BIOS that will not boot a
+  GPT disk's protective MBR is not provided for); the boot entry is
+  never made on a BIOS machine (nor by a kernel that came up through a
+  handover, which has no runtime services: "UEFI runtime services"); an EFI system
   partition is reused only if it is FAT32 of 512-byte sectors (a 4Kn
   disk's 260 MiB one is refused, as the kernel drives 512-byte sectors
   only); no partition is shrunk to make room (step 5's Windows-side
@@ -13303,8 +13349,10 @@ session's is shown by nothing unless GalaSession attaches a presenter
   virtio-gpu ("Plan: graphics and GPU", G1). The kernel takes the
   framebuffer from the screen console on first use
   (`console::take_framebuffer`; the console then writes to the serial
-  port only) and starts the input thread. BIOS boots have no
-  framebuffer, so screen tests are UEFI scenarios; `noscreen` keeps the
+  port only) and starts the input thread. A BIOS boot's framebuffer is
+  a VBE mode Limine sets (`install_bios`'s last boot shows the desktop
+  on it), but xtask puts `noscreen` on the test images' BIOS boots, so
+  their screen tests are UEFI scenarios; `noscreen` keeps the
   framebuffer off (boot tests use it); gala-um has no screen (without
   `presenter=`, which gala-um does not take yet, the window syscalls
   return STATUS_NOT_SUPPORTED).

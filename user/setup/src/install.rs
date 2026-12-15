@@ -24,6 +24,15 @@
 //! makes the firmware's boot entry for it (`crate::bootentry`);
 //! [`Step::Done`] says what the disk now is. C: is not written: the first
 //! boot from the disk formats it.
+//!
+//! On a machine whose firmware is BIOS ([`Platform::firmware`]) an erased
+//! disk gets a third partition, a BIOS boot partition in the gap before
+//! 1 MiB, and [`Step::BiosBoot`] writes Limine's BIOS boot code from the
+//! release (`boot/limine/limine-bios-hdd.bin`): its second stage into
+//! that partition, its first stage into sector 0 with the protective
+//! MBR's table kept and the second stage's place written in, as Limine's
+//! `bios-install` does ([`bios_boot_sector`]). The EFI system partition
+//! is written as on UEFI, so the disk boots by either firmware.
 
 use alloc::format;
 use alloc::string::String;
@@ -58,6 +67,24 @@ pub const ESP_START: u64 = MIB;
 pub const ESP_SIZE: u64 = 256 * MIB;
 /// The least room for C: after it.
 pub const MIN_C: u64 = 64 * MIB;
+/// The BIOS boot partition (Limine's second stage) on a disk installed
+/// on a BIOS machine: the gap between the GPT's first usable sector (34,
+/// with 128 entries) and the EFI system partition at 1 MiB, 1007 KiB.
+pub const BIOS_BOOT_FIRST: u64 = 34;
+pub const BIOS_BOOT_LAST: u64 = ESP_START / 512 - 1;
+/// {21686148-6449-6E6F-744E-656564454649}, whose bytes spell
+/// "Hah!IdontNeedEFI": a BIOS boot partition.
+pub const BIOS_BOOT_TYPE: [u8; 16] = *b"Hah!IdontNeedEFI";
+/// Limine's BIOS boot code in a release: its first stage (one sector)
+/// then its second (Limine's `limine-bios-hdd.bin`, which its
+/// `bios-install` carries built in), and the stage the second loads,
+/// which must be in a partition Limine reads (the EFI system partition's
+/// `boot/limine/`).
+pub const BIOS_CODE: &str = "boot/limine/limine-bios-hdd.bin";
+pub const BIOS_LOADER: &str = "boot/limine/limine-bios.sys";
+/// Where in the first stage the second stage's byte offset on the disk
+/// goes (a u64, little-endian; Limine's `bios-install`).
+const STAGE2_POINTER: usize = 0x1a4;
 /// Where a front end reads the release from unless told otherwise.
 pub const DEFAULT_RELEASE: &str = "C:\\gala\\release.tar";
 
@@ -97,12 +124,27 @@ pub enum Step {
     /// (`crate::bootentry`). Failed is not the install's failure: the
     /// disk holds gala, which the firmware does not boot.
     BootEntry = 11,
+    /// Limine's BIOS boot code written (sector 0 and the BIOS boot
+    /// partition), on a BIOS machine.
+    BiosBoot = 12,
 }
 
 impl Step {
     /// The steps an install goes through, in order (what a progress view
     /// lists).
     pub const INSTALL: [Step; 4] = [Step::Release, Step::Partition, Step::Esp, Step::Flush];
+    /// The same on a BIOS machine (the boot code after the EFI system
+    /// partition).
+    pub const INSTALL_BIOS: [Step; 5] =
+        [Step::Release, Step::Partition, Step::Esp, Step::BiosBoot, Step::Flush];
+
+    /// The steps an install goes through on a machine with `firmware`.
+    pub fn install(firmware: Firmware) -> &'static [Step] {
+        match firmware {
+            Firmware::Uefi => &Step::INSTALL,
+            Firmware::Bios => &Step::INSTALL_BIOS,
+        }
+    }
 
     /// What a person reads for the step in a list.
     pub fn title(self) -> &'static str {
@@ -118,8 +160,18 @@ impl Step {
             Step::Answer => "Reading the answer file",
             Step::Reboot => "Restarting the machine",
             Step::BootEntry => "Creating the firmware's boot entry",
+            Step::BiosBoot => "Writing the BIOS boot code",
         }
     }
+}
+
+/// What started the machine (GetFirmwareType's answer): what boots an
+/// installed disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Firmware {
+    #[default]
+    Uefi,
+    Bios,
 }
 
 /// Where a step is.
@@ -181,6 +233,8 @@ pub trait Platform: crate::bootentry::Variables {
     fn guid(&mut self, salt: u64) -> [u8; 16];
     /// Says `p` to the system (gala's log and event stream).
     fn note(&mut self, p: &Progress<'_>);
+    /// What firmware started the machine.
+    fn firmware(&mut self) -> Firmware;
     /// Restarts the machine (an unattended install's `reboot = yes`).
     /// On gala it does not return; Err is why it cannot.
     fn restart(&mut self) -> Result<(), u32>;
@@ -222,7 +276,9 @@ impl Plan {
 /// system partition and its number, whether the firmware's
 /// removable-media path (`EFI/BOOT/BOOTX64.EFI`, or BOOTAA64.EFI) is
 /// gala's loader, so that the disk boots gala with no boot entry, and
-/// the firmware boot entry made when it is not (`Boot####`'s number).
+/// the firmware boot entry made when it is not (`Boot####`'s number), and
+/// on a BIOS machine the BIOS boot partition holding Limine's second
+/// stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Installed {
     pub disk: u32,
@@ -232,6 +288,7 @@ pub struct Installed {
     pub c: u32,
     pub boots: bool,
     pub entry: Option<u16>,
+    pub bios: Option<u32>,
 }
 
 /// How an install takes the disk.
@@ -290,6 +347,67 @@ impl FreePlan {
             ),
         }
     }
+}
+
+/// Why gala does not go into a disk's free space on a BIOS machine, in a
+/// refusal's words.
+pub fn bios_free_space_refusal(disk: u32) -> String {
+    format!(
+        "this machine starts by BIOS, which boots the code in a disk's first sector: gala goes \
+         onto a BIOS machine's disk by erasing it, as installing beside what is on disk {disk} \
+         would replace its boot code (into free space is for UEFI machines); nothing written"
+    )
+}
+
+/// Limine's BIOS boot code in the release's `entries` ([`BIOS_CODE`]),
+/// checked: a first stage with the boot signature and a second that fits
+/// the BIOS boot partition, and the stage it loads ([`BIOS_LOADER`])
+/// there too. Err: why the release cannot boot a BIOS machine.
+pub fn bios_code<'t>(entries: &[crate::tar::Entry<'t>]) -> Result<&'t [u8], String> {
+    let find = |path: &str| entries.iter().find(|e| e.path.as_str() == path).map(|e| e.data);
+    let room = (BIOS_BOOT_LAST - BIOS_BOOT_FIRST + 1) * 512;
+    match (find(BIOS_CODE), find(BIOS_LOADER)) {
+        (None, _) => Err(format!(
+            "this machine starts by BIOS and the release has no BIOS boot code ({BIOS_CODE}): \
+             it boots UEFI machines only; nothing written"
+        )),
+        (_, None) => Err(format!(
+            "this machine starts by BIOS and the release has no {BIOS_LOADER}, which Limine's \
+             BIOS boot code loads; nothing written"
+        )),
+        (Some(code), Some(_)) => {
+            if code.len() <= 512 || code[510..512] != [0x55, 0xaa] {
+                return Err(format!(
+                    "the release's {BIOS_CODE} ({} bytes) is not Limine's BIOS boot code (no \
+                     boot sector); nothing written",
+                    code.len()
+                ));
+            }
+            if (code.len() - 512) as u64 > room {
+                return Err(format!(
+                    "the release's {BIOS_CODE} needs {} bytes after its first sector: the BIOS \
+                     boot partition holds {room}; nothing written",
+                    code.len() - 512
+                ));
+            }
+            Ok(code)
+        }
+    }
+}
+
+/// The disk's sector 0 with Limine's first stage (`code`'s first sector)
+/// in place of the boot code in `current`: the second stage's byte offset
+/// on the disk (`stage2`) written in at 0x1a4, and kept from `current`
+/// the bytes Limine's `bios-install` keeps: the 6 at 218 (a disk
+/// timestamp some systems write there) and the 70 from 440 (the disk
+/// signature and the partition table, here the GPT's protective entry).
+pub fn bios_boot_sector(code: &[u8], current: &[u8; 512], stage2: u64) -> [u8; 512] {
+    let mut s = [0u8; 512];
+    s.copy_from_slice(&code[..512]);
+    s[STAGE2_POINTER..STAGE2_POINTER + 8].copy_from_slice(&stage2.to_le_bytes());
+    s[218..224].copy_from_slice(&current[218..224]);
+    s[440..510].copy_from_slice(&current[440..510]);
+    s
 }
 
 /// The plural of a count of partitions: "1 partition", "2 partitions".
@@ -482,7 +600,12 @@ pub fn install<P: Platform>(
     let entries = crate::tar::entries(tar).map_err(|_| {
         r.fail(Step::Release, EXIT_FAILED, 0, String::from("the release is not a tar"))
     })?;
+    let firmware = r.platform.firmware();
     let what = match mode {
+        Mode::Erase if firmware == Firmware::Bios => format!(
+            "disk {disk}: a GPT with an EFI system partition, gala's C: and a BIOS boot \
+             partition, and Limine's BIOS boot code (this machine starts by BIOS)"
+        ),
         Mode::Erase => format!("disk {disk}: a GPT with an EFI system partition and gala's C:"),
         Mode::FreeSpace(None) => format!(
             "disk {disk}: gala's EFI system partition and C: into its largest free space, its \
@@ -495,6 +618,18 @@ pub fn install<P: Platform>(
         ),
     };
     r.say(Step::Partition, State::Started, 0, &what);
+    // A BIOS machine: the release's boot code checked before anything is
+    // written; into free space refused.
+    let bios = match (firmware, mode) {
+        (Firmware::Uefi, _) => None,
+        (Firmware::Bios, Mode::FreeSpace(_)) => {
+            return Err(r.fail(Step::Partition, EXIT_FAILED, 0, bios_free_space_refusal(disk)));
+        }
+        (Firmware::Bios, Mode::Erase) => match bios_code(&entries) {
+            Ok(code) => Some(code),
+            Err(why) => return Err(r.fail(Step::Partition, EXIT_FAILED, 0, why)),
+        },
+    };
     let h = match r.platform.open(&disk_path(disk)) {
         Ok(h) => h,
         Err(ERROR_ACCESS_DENIED) => {
@@ -515,16 +650,23 @@ pub fn install<P: Platform>(
         }
     };
     let result = match mode {
-        Mode::Erase => install_open(&mut r, h, disk, &entries),
+        Mode::Erase => install_open(&mut r, h, disk, &entries, bios),
         Mode::FreeSpace(at) => install_free(&mut r, h, disk, &entries, at),
     };
     r.platform.close(h);
     let installed = result?;
     let text = match mode {
-        Mode::Erase => format!(
-            "done: disk {disk} boots gala; C: ({} MiB) is formatted at its first boot",
-            installed.c_mib
-        ),
+        Mode::Erase => match installed.bios {
+            Some(n) => format!(
+                "done: disk {disk} boots gala by BIOS (Limine's boot code in its first sector and \
+                 partition {n}) and by UEFI; C: ({} MiB) is formatted at its first boot",
+                installed.c_mib
+            ),
+            None => format!(
+                "done: disk {disk} boots gala; C: ({} MiB) is formatted at its first boot",
+                installed.c_mib
+            ),
+        },
         Mode::FreeSpace(_) if installed.boots => format!(
             "done: disk {disk} boots gala (its loader at the firmware's removable-media path on \
              partition {}); C: ({} MiB, partition {}) is formatted at its first boot",
@@ -806,7 +948,16 @@ fn install_free<P: Platform>(
         }
         _ => None,
     };
-    Ok(Installed { disk, c_mib: plan.c_size / MIB, files, esp: esp_n, c: c_n, boots, entry })
+    Ok(Installed {
+        disk,
+        c_mib: plan.c_size / MIB,
+        files,
+        esp: esp_n,
+        c: c_n,
+        boots,
+        entry,
+        bios: None,
+    })
 }
 
 /// The firmware's boot entry for gala's loader in `OWN_LOADER_DIR` of the
@@ -1034,6 +1185,7 @@ fn install_open<P: Platform>(
     h: P::Handle,
     disk: u32,
     entries: &[crate::tar::Entry<'_>],
+    bios: Option<&[u8]>,
 ) -> Result<Installed, Failure> {
     let mut len = [0u8; 8];
     if let Err(e) = r.platform.control(h, IOCTL_DISK_GET_LENGTH_INFO, &[], &mut len) {
@@ -1055,32 +1207,105 @@ fn install_open<P: Platform>(
         return Err(failed(r, Step::Partition, "writing a GPT", e));
     }
     let ids = [r.platform.guid(2), r.platform.guid(3)];
-    let layout = drive_layout(disk_guid, &plan, ids);
-    if let Err(e) = r.platform.control(h, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, &layout, &mut []) {
+    let bios_id = bios.map(|_| r.platform.guid(4));
+    let (layout, len) = drive_layout(disk_guid, &plan, ids, bios_id);
+    if let Err(e) = r.platform.control(h, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, &layout[..len], &mut []) {
         return Err(failed(r, Step::Partition, "writing the partitions", e));
     }
     if let Err(e) = r.platform.control(h, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []) {
         return Err(failed(r, Step::Partition, "updating the partitions", e));
     }
+    let bios_part = if bios.is_some() {
+        format!(
+            ", BIOS boot partition {} KiB (partition 3)",
+            (BIOS_BOOT_LAST - BIOS_BOOT_FIRST + 1) * 512 / 1024
+        )
+    } else {
+        String::new()
+    };
     r.say(
         Step::Partition,
         State::Done,
         0,
         &format!(
-            "disk partitioned: EFI system partition {} MiB, gala's C: {} MiB",
+            "disk partitioned: EFI system partition {} MiB, gala's C: {} MiB{bios_part}",
             ESP_SIZE / MIB,
             plan.c_size / MIB
         ),
     );
 
     let files = write_new_esp(r, disk, 1, (ESP_START, ESP_SIZE), disk_guid, entries)?;
+    if let Some(code) = bios {
+        write_bios_boot(r, h, code)?;
+    }
 
     r.say(Step::Flush, State::Started, 0, "the disk's caches to the medium");
     if let Err(e) = r.platform.flush(h) {
         return Err(failed(r, Step::Flush, "flushing the disk", e));
     }
     r.say(Step::Flush, State::Done, 0, "disk flushed");
-    Ok(Installed { disk, c_mib: plan.c_size / MIB, files, esp: 1, c: 2, boots: true, entry: None })
+    Ok(Installed {
+        disk,
+        c_mib: plan.c_size / MIB,
+        files,
+        esp: 1,
+        c: 2,
+        boots: true,
+        entry: None,
+        bios: bios.map(|_| 3),
+    })
+}
+
+/// Writes Limine's BIOS boot code `code` (checked by [`bios_code`]) on
+/// the open disk `h` (Step::BiosBoot): the second stage into the BIOS
+/// boot partition, then sector 0, read first, with the first stage in
+/// place of its boot code ([`bios_boot_sector`]). In that order, so that
+/// a write cut short never leaves a first stage pointing at a second
+/// that is not there.
+fn write_bios_boot<P: Platform>(
+    r: &mut Reporter<'_, P>,
+    h: P::Handle,
+    code: &[u8],
+) -> Result<(), Failure> {
+    let stage2 = &code[512..];
+    r.say(
+        Step::BiosBoot,
+        State::Started,
+        0,
+        &format!(
+            "Limine's BIOS boot code: its first stage into sector 0, its second ({} bytes) into \
+             the BIOS boot partition at sector {BIOS_BOOT_FIRST}",
+            stage2.len()
+        ),
+    );
+    let mut padded = Vec::new();
+    if padded.try_reserve_exact(stage2.len().div_ceil(512) * 512).is_err() {
+        return Err(failed(r, Step::BiosBoot, "laying out the boot code", ERROR_NOT_ENOUGH_MEMORY));
+    }
+    padded.extend_from_slice(stage2);
+    padded.resize(stage2.len().div_ceil(512) * 512, 0);
+    if let Err(e) = r.platform.write_at(h, BIOS_BOOT_FIRST, &padded) {
+        return Err(failed(r, Step::BiosBoot, "writing the BIOS boot partition", e));
+    }
+    let mut current = [0u8; 512];
+    if let Err(e) = r.platform.read_at(h, 0, &mut current) {
+        return Err(failed(r, Step::BiosBoot, "reading sector 0", e));
+    }
+    let sector = bios_boot_sector(code, &current, BIOS_BOOT_FIRST * 512);
+    if let Err(e) = r.platform.write_at(h, 0, &sector) {
+        return Err(failed(r, Step::BiosBoot, "writing sector 0", e));
+    }
+    r.say(
+        Step::BiosBoot,
+        State::Done,
+        0,
+        &format!(
+            "BIOS boot code written: Limine's first stage in sector 0 (the protective MBR's \
+             table kept), its second in partition 3 at sector {BIOS_BOOT_FIRST}; {BIOS_LOADER} \
+             and limine.conf in the EFI system partition"
+        ),
+    );
+    Ok(())
 }
 
 /// A GUID from the clock `t` and `salt` (version-4 and variant bits
@@ -1136,15 +1361,19 @@ pub fn create_disk(guid: [u8; 16]) -> [u8; 24] {
     create
 }
 
-/// DRIVE_LAYOUT_INFORMATION_EX with the EFI system partition and C:.
+/// DRIVE_LAYOUT_INFORMATION_EX with the EFI system partition and C:,
+/// and with `bios` (its GUID) the BIOS boot partition as the third, in
+/// the gap before the first; and how many of its bytes are the layout.
 pub fn drive_layout(
     disk_guid: [u8; 16],
     plan: &Plan,
     ids: [[u8; 16]; 2],
-) -> [u8; LAYOUT_HEADER + 2 * PARTITION] {
-    let mut layout = [0u8; LAYOUT_HEADER + 2 * PARTITION];
+    bios: Option<[u8; 16]>,
+) -> ([u8; LAYOUT_HEADER + 3 * PARTITION], usize) {
+    let mut layout = [0u8; LAYOUT_HEADER + 3 * PARTITION];
+    let count: u32 = if bios.is_some() { 3 } else { 2 };
     layout[0..4].copy_from_slice(&STYLE_GPT.to_le_bytes());
-    layout[4..8].copy_from_slice(&2u32.to_le_bytes());
+    layout[4..8].copy_from_slice(&count.to_le_bytes());
     layout[8..24].copy_from_slice(&disk_guid);
     layout[40..44].copy_from_slice(&128u32.to_le_bytes());
     put_partition(
@@ -1163,7 +1392,17 @@ pub fn drive_layout(
         ids[1],
         "gala C:",
     );
-    layout
+    if let Some(id) = bios {
+        put_partition(
+            &mut layout,
+            LAYOUT_HEADER + 2 * PARTITION,
+            (BIOS_BOOT_FIRST * 512, (BIOS_BOOT_LAST - BIOS_BOOT_FIRST + 1) * 512),
+            &BIOS_BOOT_TYPE,
+            id,
+            "BIOS boot partition",
+        );
+    }
+    (layout, LAYOUT_HEADER + count as usize * PARTITION)
 }
 
 fn put_partition(
@@ -1224,6 +1463,8 @@ pub(crate) mod tests {
         pub(crate) restart_error: Option<u32>,
         /// The firmware's variables.
         pub(crate) vars: crate::bootentry::tests::Store,
+        /// What started the machine.
+        pub(crate) firmware: Firmware,
     }
 
     impl crate::bootentry::Variables for Fake {
@@ -1380,6 +1621,9 @@ pub(crate) mod tests {
         fn note(&mut self, p: &Progress<'_>) {
             self.notes.push(std::format!("{:?} {:?} {}", p.step, p.state, p.text));
         }
+        fn firmware(&mut self) -> Firmware {
+            self.firmware
+        }
         fn restart(&mut self) -> Result<(), u32> {
             self.restarts += 1;
             self.restart_error.map_or(Ok(()), Err)
@@ -1469,7 +1713,16 @@ pub(crate) mod tests {
         let (result, heard) = run(&mut f);
         assert_eq!(
             result,
-            Ok(Installed { disk: 0, c_mib: 254, files: 2, esp: 1, c: 2, boots: true, entry: None })
+            Ok(Installed {
+                disk: 0,
+                c_mib: 254,
+                files: 2,
+                esp: 1,
+                c: 2,
+                boots: true,
+                entry: None,
+                bios: None
+            })
         );
         let want = [
             "Release Started",
@@ -1617,7 +1870,16 @@ pub(crate) mod tests {
         // then C: over the other 191.
         assert_eq!(
             result,
-            Ok(Installed { disk: 0, c_mib: 191, files: 2, esp: 3, c: 4, boots: true, entry: None })
+            Ok(Installed {
+                disk: 0,
+                c_mib: 191,
+                files: 2,
+                esp: 3,
+                c: 4,
+                boots: true,
+                entry: None,
+                bios: None
+            })
         );
         assert_eq!(heard.len(), 9);
         assert_eq!(
@@ -1672,7 +1934,16 @@ pub(crate) mod tests {
         let (result, _) = run_free(&mut f, None);
         assert_eq!(
             result,
-            Ok(Installed { disk: 0, c_mib: 394, files: 2, esp: 1, c: 3, boots: true, entry: None })
+            Ok(Installed {
+                disk: 0,
+                c_mib: 394,
+                files: 2,
+                esp: 1,
+                c: 3,
+                boots: true,
+                entry: None,
+                bios: None
+            })
         );
         assert_eq!(
             f.notes[3],
@@ -1841,5 +2112,166 @@ pub(crate) mod tests {
             "the EFI system partition (partition 1) is not a FAT32 volume gala can add to: no \
              boot sector (no 0x55AA signature); nothing written"
         );
+    }
+
+    /// Limine's BIOS boot code as a release carries it: a first stage
+    /// (its OEM name, the boot signature) and a second of 700 bytes.
+    fn bios_code_bytes() -> Vec<u8> {
+        let mut code = vec![0u8; 512 + 700];
+        code[3..9].copy_from_slice(b"LIMINE");
+        code[0x1a4..0x1ac].copy_from_slice(&[0xee; 8]);
+        code[440..510].fill(0x11);
+        code[510] = 0x55;
+        code[511] = 0xaa;
+        for (i, b) in code[512..].iter_mut().enumerate() {
+            *b = (i % 251) as u8 + 1;
+        }
+        code
+    }
+
+    /// A release (`release()`'s two files) with Limine's BIOS files.
+    fn bios_release(code: Option<&[u8]>, loader: bool) -> Vec<u8> {
+        let mut a = release();
+        a.truncate(a.len() - 1024);
+        let mut add = |path: &str, data: &[u8]| {
+            a.extend_from_slice(&crate::tar::tests::header(path, data.len(), b'0'));
+            let mut padded = data.to_vec();
+            padded.resize(data.len().div_ceil(512) * 512, 0);
+            a.extend_from_slice(&padded);
+        };
+        if let Some(code) = code {
+            add(BIOS_CODE, code);
+        }
+        if loader {
+            add(BIOS_LOADER, b"limine-bios.sys");
+        }
+        a.extend_from_slice(&[0u8; 1024]);
+        a
+    }
+
+    /// A BIOS machine with an empty 512 MiB disk whose sector 0 holds a
+    /// protective MBR (as CREATE_DISK leaves it).
+    fn bios_machine(code: Option<&[u8]>, loader: bool) -> Fake {
+        let mut f = machine();
+        f.firmware = Firmware::Bios;
+        f.release = Some(bios_release(code, loader));
+        let mut pmbr = vec![0u8; 512];
+        pmbr[218..224].copy_from_slice(b"stamp!");
+        pmbr[440..444].copy_from_slice(&[1, 2, 3, 4]);
+        pmbr[0x1be + 4] = 0xee;
+        pmbr[510] = 0x55;
+        pmbr[511] = 0xaa;
+        f.put(0, 0, &pmbr);
+        f
+    }
+
+    #[test]
+    fn on_a_bios_machine_the_disk_gets_limines_boot_code() {
+        let code = bios_code_bytes();
+        let mut f = bios_machine(Some(&code), true);
+        let (result, heard) = run(&mut f);
+        assert_eq!(
+            result,
+            Ok(Installed {
+                disk: 0,
+                c_mib: 254,
+                files: 4,
+                esp: 1,
+                c: 2,
+                boots: true,
+                entry: None,
+                bios: Some(3)
+            })
+        );
+        assert_eq!(
+            heard,
+            [
+                "Release Started",
+                "Release Done",
+                "Partition Started",
+                "Partition Done",
+                "Esp Started",
+                "Esp Done",
+                "BiosBoot Started",
+                "BiosBoot Done",
+                "Flush Started",
+                "Flush Done",
+                "Done Done",
+            ]
+        );
+        assert_eq!(
+            f.notes[3],
+            "Partition Done disk partitioned: EFI system partition 256 MiB, gala's C: 254 MiB, \
+             BIOS boot partition 1007 KiB (partition 3)"
+        );
+        assert!(
+            f.notes[7].starts_with(
+                "BiosBoot Done BIOS boot code written: Limine's first stage in sector 0"
+            )
+        );
+        assert_eq!(
+            f.notes[10],
+            "Done Done done: disk 0 boots gala by BIOS (Limine's boot code in its first sector \
+             and partition 3) and by UEFI; C: (254 MiB) is formatted at its first boot"
+        );
+        // The layout: the EFI system partition and C: as on UEFI, the BIOS
+        // boot partition third, in the gap before 1 MiB.
+        let l = f.layout_set.clone().unwrap();
+        let at = |o: usize| u64::from_le_bytes(l[o..o + 8].try_into().unwrap());
+        assert_eq!(u32::from_le_bytes(l[4..8].try_into().unwrap()), 3);
+        assert_eq!(l.len(), LAYOUT_HEADER + 3 * PARTITION);
+        let third = LAYOUT_HEADER + 2 * PARTITION;
+        assert_eq!(&l[third + 32..third + 48], &BIOS_BOOT_TYPE);
+        assert_eq!((at(third + 8), at(third + 16)), (34 * 512, 2014 * 512));
+        // The second stage at sector 34, then sector 0: Limine's first
+        // stage pointing at it, the protective MBR's table and the
+        // timestamp kept.
+        assert_eq!(f.bytes(0, 34 * 512, 700), code[512..]);
+        let s0 = f.bytes(0, 0, 512);
+        assert_eq!(&s0[..218], &code[..218]);
+        assert_eq!(&s0[218..224], b"stamp!");
+        assert_eq!(&s0[224..0x1a4], &code[224..0x1a4]);
+        assert_eq!(u64::from_le_bytes(s0[0x1a4..0x1ac].try_into().unwrap()), 34 * 512);
+        assert_eq!(&s0[440..444], &[1, 2, 3, 4]);
+        assert_eq!(s0[0x1be + 4], 0xee);
+        assert_eq!(&s0[510..], &[0x55, 0xaa]);
+        assert_eq!(f.written, [partition_path(0, 1), disk_path(0)]);
+        // The EFI system partition holds Limine's BIOS stage and the rest.
+        let files = crate::fat32::tests::read(&f.bytes(0, ESP_START, ESP_SIZE as usize));
+        assert_eq!(files[BIOS_LOADER], b"limine-bios.sys");
+        assert_eq!(files["EFI/BOOT/BOOTX64.EFI"], b"efi");
+    }
+
+    #[test]
+    fn a_bios_machine_refuses_free_space_and_a_release_without_boot_code() {
+        let code = bios_code_bytes();
+        let cases: [(Option<&[u8]>, bool, Mode, &str); 4] = [
+            (Some(&code), true, Mode::FreeSpace(None), "this machine starts by BIOS, which boots"),
+            (None, true, Mode::Erase, "the release has no BIOS boot code"),
+            (Some(&code), false, Mode::Erase, "the release has no boot/limine/limine-bios.sys"),
+            (Some(&code[..512]), true, Mode::Erase, "is not Limine's BIOS boot code"),
+        ];
+        for (code, loader, mode, words) in cases {
+            let mut f = bios_machine(code, loader);
+            let tar = f.release.clone().unwrap();
+            let failure = install(&mut f, 0, &tar, mode, &mut |_| {}).unwrap_err();
+            assert_eq!((failure.step, failure.exit), (Step::Partition, EXIT_FAILED));
+            assert!(failure.message.contains(words), "{}", failure.message);
+            assert!(failure.message.ends_with("; nothing written"), "{}", failure.message);
+            assert!(f.calls.is_empty() && f.written.is_empty(), "nothing written");
+        }
+        // A second stage larger than the BIOS boot partition.
+        let mut big = code.clone();
+        big.resize(512 + 2015 * 512, 1);
+        let mut f = bios_machine(Some(&big), true);
+        let tar = f.release.clone().unwrap();
+        let failure = install(&mut f, 0, &tar, Mode::Erase, &mut |_| {}).unwrap_err();
+        assert!(failure.message.contains("the BIOS boot partition holds 1031168"));
+        // The disks a BIOS machine lists offer no free-space install.
+        let mut f = bios_machine(Some(&code), true);
+        f.layouts.insert(0, crate::layout::tests::gpt(512, &[([0xa2; 16], 1, 32)]));
+        let disks = crate::disks::list(&mut f).unwrap();
+        assert_eq!(disks[0].firmware, Firmware::Bios);
+        assert!(disks[0].free_plan(None).unwrap_err().contains("starts by BIOS"));
     }
 }
