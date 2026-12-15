@@ -1609,6 +1609,10 @@ name = "manifest_test"
 version = "0.1.0"
 
 [[package]]
+name = "mbr_partition_test"
+version = "0.1.0"
+
+[[package]]
 name = "mcp_test"
 version = "0.1.0"
 
@@ -3864,6 +3868,16 @@ name = "wow64_wintrust_test"
 version = "0.1.0"
 dependencies = [
  "ntrt",
+]
+
+[[package]]
+name = "wpa"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "hmac",
+ "sha1",
+ "sha2",
 ]
 
 [[package]]

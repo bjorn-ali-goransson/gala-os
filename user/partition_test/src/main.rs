@@ -22,6 +22,10 @@
 //!   numbered 2); its first sector written through it is the disk's sector
 //!   at 17 MiB (read back through PhysicalDrive0; xtask checks it too).
 //!
+//! The disk's number is the first argument (default 0: on gala the
+//! scenario's disk; on Windows the scratch VHD's number, GitHub issue
+//! #206).
+//!
 //! Before any of it, the disk must be that scratch disk (64 MiB, no
 //! partition table): otherwise the program writes nothing and exits with
 //! 0xd15c (`partition_test: refused`).
@@ -64,6 +68,7 @@ unsafe extern "system" {
     fn SetFilePointerEx(h: Handle, distance: i64, new: *mut i64, method: u32) -> Bool;
     fn GetLastError() -> u32;
     fn GetStdHandle(which: u32) -> Handle;
+    fn GetCommandLineW() -> *const u16;
     fn ExitProcess(code: u32) -> !;
 }
 
@@ -290,11 +295,11 @@ const REFUSED: u32 = 0xd15c;
 /// What the program writes at the start of partition 2 (xtask checks it).
 const PART2_TEXT: &[u8] = b"written by partition_test to partition 2";
 
-/// CreateFileW of `name` for reading and writing, shared.
-fn open(name: &str) -> Handle {
+/// CreateFileW of `name` (ASCII) for reading and writing, shared.
+fn open(name: &[u8]) -> Handle {
     let mut w = [0u16; 64];
-    for (d, b) in w.iter_mut().zip(name.bytes()) {
-        *d = u16::from(b);
+    for (d, b) in w.iter_mut().zip(name) {
+        *d = u16::from(*b);
     }
     // SAFETY: a NUL-terminated name.
     unsafe {
@@ -310,26 +315,70 @@ fn open(name: &str) -> Handle {
     }
 }
 
-fn run(c: &mut Checks) -> Result<(), u32> {
-    let path: [u16; 19] = {
-        let mut w = [0u16; 19];
-        for (d, b) in w.iter_mut().zip(b"\\\\.\\PhysicalDrive0") {
-            *d = u16::from(*b);
+/// `prefix` followed by `n` in decimal and `suffix`, into `buf`: its length.
+fn name(buf: &mut [u8; 64], prefix: &[u8], n: u32, suffix: &[u8]) -> usize {
+    let mut len = 0;
+    let mut put = |b: u8| {
+        if let Some(to) = buf.get_mut(len) {
+            *to = b;
+            len += 1;
         }
-        w
     };
-    // SAFETY: a NUL-terminated name.
-    let disk = unsafe {
-        CreateFileW(
-            path.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            core::ptr::null(),
-            OPEN_EXISTING,
-            0,
-            core::ptr::null_mut(),
-        )
+    prefix.iter().for_each(|&b| put(b));
+    let mut digits = [0u8; 10];
+    let (mut v, mut d) = (n, 0);
+    while d < digits.len() {
+        digits[d] = b'0' + (v % 10) as u8;
+        d += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    digits.iter().take(d).rev().for_each(|&b| put(b));
+    suffix.iter().for_each(|&b| put(b));
+    len
+}
+
+/// The disk's number: the first argument, 0 without one.
+fn disk_number() -> u32 {
+    // SAFETY: the process's command line, NUL-terminated.
+    let line = unsafe { GetCommandLineW() };
+    let at = |i: usize| -> u16 {
+        // SAFETY: read up to and including the NUL.
+        unsafe { *line.add(i) }
     };
+    let mut i = 0;
+    // The program's name, quoted or not.
+    if at(0) == u16::from(b'"') {
+        i = 1;
+        while at(i) != 0 && at(i) != u16::from(b'"') {
+            i += 1;
+        }
+        if at(i) != 0 {
+            i += 1;
+        }
+    } else {
+        while at(i) != 0 && at(i) != u16::from(b' ') && at(i) != u16::from(b'\t') {
+            i += 1;
+        }
+    }
+    while at(i) == u16::from(b' ') || at(i) == u16::from(b'\t') {
+        i += 1;
+    }
+    let mut n = 0u32;
+    while (u16::from(b'0')..=u16::from(b'9')).contains(&at(i)) {
+        n = n.saturating_mul(10).saturating_add(u32::from(at(i) - u16::from(b'0')));
+        i += 1;
+    }
+    n
+}
+
+fn run(c: &mut Checks) -> Result<(), u32> {
+    let number = disk_number();
+    let mut path = [0u8; 64];
+    name(&mut path, b"\\\\.\\PhysicalDrive", number, b"");
+    let disk = open(&path);
     c.ok(disk as isize != -1, last_error())?;
     let mut layout = [0u8; LAYOUT_HEADER + 4 * PARTITION];
 
@@ -410,7 +459,9 @@ fn run(c: &mut Checks) -> Result<(), u32> {
     c.same(&sector[..8], b"EFI PART")?;
 
     // Partition 2 as its own device: offsets are the partition's.
-    let part = open(r"\\?\GLOBALROOT\Device\Harddisk0\Partition2");
+    let mut path = [0u8; 64];
+    name(&mut path, b"\\\\?\\GLOBALROOT\\Device\\Harddisk", number, b"\\Partition2");
+    let part = open(&path);
     c.ok(part as isize != -1, last_error())?;
     c.ok(control(part, IOCTL_DISK_GET_LENGTH_INFO, &[], &mut len).is_ok(), last_error())?;
     c.eq(u64_at(&len, 0), 32 * MIB)?;

@@ -874,6 +874,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("disk_test", "user/access_test/access_test.regseed", "registry"),
     ("partition_test", "ntdll.dll", "Windows/System32"),
     ("partition_test", "kernel32.dll", "Windows/System32"),
+    ("mbr_partition_test", "ntdll.dll", "Windows/System32"),
+    ("mbr_partition_test", "kernel32.dll", "Windows/System32"),
     ("persist_test", "ntdll.dll", "Windows/System32"),
     ("persist_test", "kernel32.dll", "Windows/System32"),
     ("persist_test", "advapi32.dll", "Windows/System32"),
@@ -4017,6 +4019,7 @@ const USER_PROGRAMS: &[&str] = &[
     "kernel32_locale_test",
     "disk_test",
     "partition_test",
+    "mbr_partition_test",
     "rtl_test",
     "gui_test",
     "paint_thread_test",
@@ -4478,7 +4481,8 @@ commands:
                feed pull <source> <empty dir> | feed push <feed dir> <s3://bucket | dir> |
                feed keygen (a new GALA_FEED_KEYS value on stdout; keys from it when set)
   release-tree the files of a release, as the feed publishes them (kernel, system DLLs,
-               Limine, sealed config, manifest; no test programs): release-tree <dir>
+               Limine, sealed config, manifest; no test programs):
+               release-tree <dir> [--arch x86_64|aarch64]
   symbolize    resolve the kernel backtraces in a serial log to functions
                and source lines: symbolize <log> [--release]
   triage       what a (failed) boot's log says, in one block: verdict, guest CPUs and
@@ -4656,10 +4660,7 @@ fn main() -> ExitCode {
         Some("feed") => feed::cli(&args[1..]),
         Some("disk-files") => diskimage::disk_files(&args[1..]),
         Some("office-source") => office_source_command(&args[1..]),
-        Some("release-tree") => match args.get(1).filter(|a| !a.starts_with("--")) {
-            Some(dir) => release_tree(release, Path::new(dir)),
-            None => Err("usage: cargo xtask release-tree <dir> [--release]".into()),
-        },
+        Some("release-tree") => release_tree_cli(release, &args[1..]),
         Some("otel") => otel_cli(&args[1..]),
         Some("profile") => profile_cli(&args[1..]),
         Some("perfetto") => perfetto_cli(&args[1..]),
@@ -4980,6 +4981,10 @@ fn unit_tests() -> Result {
     run_cmd(cargo().args(["test", "--package", "schannel_tls"]))?;
     // The update feed's TUF metadata and the client's refusals (R8).
     run_cmd(cargo().args(["test", "--package", "tuf"]))?;
+    // The WPA2 supplicant's core against 802.11's and the RFCs' test
+    // vectors, and its 4-way handshake against a scripted authenticator
+    // (kernel/wpa; ROADMAP WF layer 3).
+    run_cmd(cargo().args(["test", "--package", "wpa"]))?;
     // galavm, gala's own virtual machine program (ROADMAP HV): its
     // loader against the kernel's own parsers, its devices.
     run_cmd(cargo().args(["test", "--package", "galavm"]))?;
@@ -5345,6 +5350,13 @@ fn boot_path(extra: &[(&str, &str)], file: &str, dir: &str) -> Option<String> {
     Some(name.to_string())
 }
 
+/// Limine's UEFI executable for the machine, under the name the
+/// firmware's removable-media path gives it (`EFI/BOOT/<name>`): UEFI's
+/// default file name for that architecture.
+fn limine_efi(aarch64: bool) -> &'static str {
+    if aarch64 { "BOOTAA64.EFI" } else { "BOOTX64.EFI" }
+}
+
 /// What `make_iso_unchecked` makes.
 #[derive(Clone, Copy)]
 pub(crate) enum Output<'a> {
@@ -5451,9 +5463,10 @@ fn make_iso_unchecked(
         if file.starts_with("target/wsl/") {
             make_wsl_rootfs()?;
         }
-        // The release an installer copies (IN step 4).
-        if *file == INSTALL_RELEASE_TAR {
-            make_release_tar(release)?;
+        // The release an installer copies (IN step 4), of the image's
+        // architecture.
+        if let Some(aarch64) = [false, true].into_iter().find(|&a| *file == release_tar(a)) {
+            make_release_tar(release, aarch64)?;
         }
         // A path ending in a slash is a directory tree, shipped as C:\<dir>
         // with its subdirectories: packed into one USTAR archive the kernel
@@ -5562,7 +5575,12 @@ fn make_iso_unchecked(
         }
         modules += &format!("    module_path: boot():/boot/{rel}\n    module_string: {dir}\n");
     }
-    copy(&limine.join("BOOTX64.EFI"), &efi_boot.join("BOOTX64.EFI"))?;
+    // The firmware's removable-media path for the image's machine: what
+    // boots an installed disk's EFI system partition, whose files are a
+    // release's (`gala setup`). A CD or USB stick boots from
+    // limine-uefi-cd.bin, which holds every architecture's.
+    let efi = limine_efi(aarch64_image(name));
+    copy(&limine.join(efi), &efi_boot.join(efi))?;
     for file in ["limine-uefi-cd.bin", "limine-bios-cd.bin", "limine-bios.sys"] {
         copy(&limine.join(file), &boot.join("limine").join(file))?;
     }
@@ -6323,7 +6341,11 @@ fn qemu_aarch64(iso: &Path) -> Result<Command> {
         copy(&vars, &copy_path)?;
         cmd.arg("-drive").arg(format!("if=pflash,format=raw,unit=1,file={}", copy_path.display()));
     }
-    add_aarch64_cd(&mut cmd, iso);
+    // A machine booted from its own disk has no CD (DISK_BOOT_SCENARIOS):
+    // its disk is the boot device (`add_disk`).
+    if !boots_from_disk(iso_scenario(iso)) {
+        add_aarch64_cd(&mut cmd, iso);
+    }
     // The keyboard and mouse (`virt` has no PS/2 controller): what the
     // monitor's sendkey, mouse_move and mouse_button reach
     // (kernel/src/input/virtio.rs; `VirtioPace`).
@@ -7418,6 +7440,10 @@ const ARM64_TWINS: &[&str] = &[
     "gui_test",
     "start_menu",
     "desktop_at_boot",
+    // IN step 4 on aarch64: the image's own release (an aarch64 one,
+    // `release_tar`) installed by its first boot, the second from the
+    // disk alone (BOOTAA64.EFI on the EFI system partition).
+    "install_to_disk",
     "tray_test",
     "d2d1_window",
     "taskmgr",
@@ -7774,9 +7800,12 @@ fn is_aarch64_scenario(name: &str) -> bool {
 }
 
 /// The scenario an image is for (`test-<scenario>`, `batch-<first
-/// scenario>`), or the image's name.
+/// scenario>`, `earlier-<scenario>`), or the image's name.
 fn image_scenario(name: &str) -> &str {
-    name.strip_prefix("test-").or_else(|| name.strip_prefix("batch-")).unwrap_or(name)
+    name.strip_prefix("test-")
+        .or_else(|| name.strip_prefix("batch-"))
+        .or_else(|| name.strip_prefix("earlier-"))
+        .unwrap_or(name)
 }
 
 /// Facts of the machine in an x64 scenario's expected lines and the
@@ -8029,14 +8058,17 @@ fn shipped_program(file: &str) -> Option<&'static str> {
     USER_PROGRAMS.iter().copied().find(|p| *p == program)
 }
 
-/// Whether the image `name` (`test-<scenario>`, or `batch-<first
-/// scenario>` for a shared VM) is the aarch64 kernel's.
+/// Whether the image `name` (`test-<scenario>`, `batch-<first
+/// scenario>` for a shared VM, or `earlier-<scenario>` for a disk-boot
+/// scenario's earlier boots) is the aarch64 kernel's.
 fn aarch64_image(name: &str) -> bool {
-    // `cargo xtask iso --arch aarch64`'s images are named gala-aarch64*.
+    // `cargo xtask iso --arch aarch64`'s images are named gala-aarch64*,
+    // and so is an aarch64 release's tree (`release_image_name`).
     name.starts_with("gala-aarch64")
         || name
             .strip_prefix("test-")
             .or_else(|| name.strip_prefix("batch-"))
+            .or_else(|| name.strip_prefix("earlier-"))
             .is_some_and(is_aarch64_scenario)
 }
 
@@ -8261,7 +8293,7 @@ fn qemu(iso: &Path, boot: Boot) -> Result<Command> {
         cmd.args(["-boot", "order=d"]);
     }
     // A machine booted from its own disk has no CD (DISK_BOOT_SCENARIOS).
-    if !DISK_BOOT_SCENARIOS.contains(&iso_scenario(iso)) {
+    if !boots_from_disk(iso_scenario(iso)) {
         cmd.arg("-cdrom").arg(iso);
     }
     // Extra arguments for debugging, e.g. "-d int,cpu_reset -D qemu.log".
@@ -10696,6 +10728,20 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit as=system run=partition_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["partition_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // IN step 1: an MBR written raw onto an empty disk, read back
+        // through Windows' disk IOCTLs and partition devices
+        // (DISK_SCENARIOS attaches the disk and checks it holds only what
+        // the program wrote). As SYSTEM.
+        name: "mbr_partition_test",
+        cmdline: "qemu_exit as=system run=mbr_partition_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "disk: MBR read: signature 6a1ad15c, 2 partitions",
+            "mbr_partition_test: ok",
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // R1 invariant 4: disk_test with the device reset under the
@@ -18054,6 +18100,9 @@ fn extra_modules(name: &str) -> Vec<(&'static str, &'static str)> {
         for m in &mut modules {
             if let Some((_, arm)) = GLIBC_ARM64.iter().find(|(x64, _)| x64 == m) {
                 *m = *arm;
+            } else if m.0 == INSTALL_RELEASE_TAR {
+                // The release gala setup installs: aarch64's.
+                m.0 = INSTALL_RELEASE_TAR_AARCH64;
             } else if let Some(arm) = linux_root_arm64(m.0) {
                 // A Linux root's tree: the root assembled from the
                 // packages' arm64 builds (`<name>-arm64`).
@@ -20363,7 +20412,8 @@ fn run_vm_once(
         add_dhcp_card(&mut cmd, iso_scenario(iso));
     }
     if let Some(disk) = disk {
-        add_disk(&mut cmd, disk, disk_controller(iso_scenario(iso)));
+        let boots = boots_from_disk(iso_scenario(iso));
+        add_disk(&mut cmd, disk, disk_controller(iso_scenario(iso)), boots);
     }
     if GPU_SCENARIOS.contains(&iso_scenario(iso)) {
         add_gpu(&mut cmd);
@@ -25716,7 +25766,11 @@ fn disk_controller(scenario: &str) -> Controller {
         .map_or(Controller::VirtioBlk, |(_, c)| *c)
 }
 
-fn add_disk(cmd: &mut Command, path: &Path, controller: Controller) {
+/// `boots`: the machine boots from this disk (DISK_BOOT_SCENARIOS): it
+/// is the device the firmware's boot order names (`bootindex`), as the CD
+/// is for every other scenario. On aarch64 that is what makes the
+/// firmware connect it at all (`add_aarch64_cd`).
+fn add_disk(cmd: &mut Command, path: &Path, controller: Controller, boots: bool) {
     // A run resumed from a machine snapshot has a qcow2 layer of its own
     // over the snapshot's disk (snapshot.rs); the rest are raw images.
     let format = if path.extension().is_some_and(|e| e == "qcow2") { "qcow2" } else { "raw" };
@@ -25727,12 +25781,13 @@ fn add_disk(cmd: &mut Command, path: &Path, controller: Controller) {
         "if=none,id=d0,format={format},werror=report,rerror=report,file={}",
         path.display()
     ));
+    let index = if boots { ",bootindex=0" } else { "" };
     match controller {
-        Controller::VirtioBlk => cmd.args(["-device", "virtio-blk-pci,drive=d0"]),
-        Controller::Ahci => {
-            cmd.args(["-device", "ahci,id=ahci", "-device", "ide-hd,drive=d0,bus=ahci.0"])
-        }
-        Controller::Nvme => cmd.args(["-device", "nvme,serial=gala0,drive=d0"]),
+        Controller::VirtioBlk => cmd.arg("-device").arg(format!("virtio-blk-pci,drive=d0{index}")),
+        Controller::Ahci => cmd
+            .args(["-device", "ahci,id=ahci", "-device"])
+            .arg(format!("ide-hd,drive=d0,bus=ahci.0{index}")),
+        Controller::Nvme => cmd.arg("-device").arg(format!("nvme,serial=gala0,drive=d0{index}")),
     };
 }
 
@@ -25786,6 +25841,15 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         host_mib: None,
         setup: |_| {},
         check: partition_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "mbr_partition_test",
+        size: 64 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: mbr_partition_test_check,
         earlier_boots: &[],
         earlier_fail: false,
     },
@@ -26138,6 +26202,47 @@ fn disk_test_setup(image: &mut [u8]) {
     image[512..512 + text.len()].copy_from_slice(text);
 }
 
+/// mbr_partition_test's disk: sector 0 the MBR it wrote (its signature,
+/// an active 0x07 partition at LBA 2048 for 32768 sectors and a 0x0C one
+/// at LBA 34816 for 65536, slots 3 and 4 empty, 0x55AA), its marker at
+/// 17 MiB, and nothing else written (the kernel wrote no table of its
+/// own).
+fn mbr_partition_test_check(image: &[u8]) -> Result {
+    let mut want = [0u8; 512];
+    want[440..444].copy_from_slice(&0x6a1a_d15cu32.to_le_bytes());
+    for (i, (first, sectors, kind, boot)) in
+        [(2048u32, 32768u32, 0x07u8, 0x80u8), (34816, 65536, 0x0c, 0)].into_iter().enumerate()
+    {
+        let e = &mut want[446 + 16 * i..446 + 16 * (i + 1)];
+        e[0] = boot;
+        e[1..4].copy_from_slice(&[0xfe, 0xff, 0xff]);
+        e[4] = kind;
+        e[5..8].copy_from_slice(&[0xfe, 0xff, 0xff]);
+        e[8..12].copy_from_slice(&first.to_le_bytes());
+        e[12..16].copy_from_slice(&sectors.to_le_bytes());
+    }
+    want[510] = 0x55;
+    want[511] = 0xaa;
+    if image[..512] != want {
+        return Err("sector 0 is not the MBR mbr_partition_test wrote".into());
+    }
+    let marker = b"written by mbr_partition_test at 17 MiB";
+    let at = 17 << 20;
+    if !image[at..].starts_with(marker)
+        || image[at + marker.len()..at + 512].iter().any(|&b| b != 0)
+    {
+        return Err("the sector at 17 MiB does not hold mbr_partition_test's marker".into());
+    }
+    let elsewhere = image[512..at].iter().chain(&image[at + 512..]).position(|&b| b != 0);
+    if let Some(i) = elsewhere {
+        return Err(format!(
+            "the disk was written outside sector 0 and the marker (byte {})",
+            i + 512
+        ));
+    }
+    Ok(())
+}
+
 /// partition_test's GPT, read as UEFI's specification lays it out (xtask's
 /// own reader, apart from the kernel's): the protective MBR, the primary
 /// header and entries with their CRC32s, the backup header at the last
@@ -26232,28 +26337,56 @@ fn partition_test_check(image: &[u8]) -> Result {
 /// `boot_from_disk`'s disk made by `boot_disk` from its image,
 /// `install_to_disk`'s by `gala setup` in its first boot (from its own
 /// CD image, `earlier-install_to_disk`).
+/// Their ARM64 twins too (`arm_install_to_disk`: `boots_from_disk`).
 const DISK_BOOT_SCENARIOS: &[&str] = &["boot_from_disk", "install_to_disk"];
+
+/// Whether scenario `name` (or the x64 scenario it is a twin of) is one
+/// of DISK_BOOT_SCENARIOS.
+fn boots_from_disk(name: &str) -> bool {
+    DISK_BOOT_SCENARIOS.contains(&scenario_base(name))
+}
 
 /// What `gala setup` installs in `install_to_disk`: the release tree
 /// (`release-tree`'s files: the kernel, the system DLLs, Limine, the
 /// sealed config with RELEASE_CMDLINE, the manifest) as a ustar
 /// archive, shipped as `C:\gala\release.tar` (`make_release_tar`).
 const INSTALL_RELEASE_TAR: &str = "target/install/release.tar";
+/// The aarch64 release's (`release-tree --arch aarch64`: the aarch64
+/// kernel, the ARM64 DLLs, BOOTAA64.EFI, RELEASE_CMDLINE_AARCH64), which
+/// an aarch64 image ships in its place, under the same name
+/// (`C:\gala\release.tar`; `arm_install_to_disk`).
+const INSTALL_RELEASE_TAR_AARCH64: &str = "target/install/aarch64/release.tar";
 
-/// Makes INSTALL_RELEASE_TAR from the built kernel and DLLs (a boot test
-/// has built them): the tree `make_iso_unchecked` stages for a release,
-/// packed by tar (ustar, sorted, owner 0).
-fn make_release_tar(release: bool) -> Result {
+/// The release tar an image of that architecture carries.
+fn release_tar(aarch64: bool) -> &'static str {
+    if aarch64 { INSTALL_RELEASE_TAR_AARCH64 } else { INSTALL_RELEASE_TAR }
+}
+
+/// The name a release tree of that architecture is staged under, which
+/// says to `make_iso_unchecked` which kernel, DLL builds and Limine
+/// executable it holds (`aarch64_image`): `gala-aarch64-*`, as `cargo
+/// xtask iso --arch aarch64`'s images are named, so that it carries no
+/// test-only command-line words either.
+fn release_image_name(aarch64: bool) -> &'static str {
+    if aarch64 { "gala-aarch64-release" } else { "release" }
+}
+
+/// Makes the release tar of that architecture (`release_tar`) from the
+/// built kernel and DLLs (a boot test or `iso` has built them): the tree
+/// `make_iso_unchecked` stages for a release, packed by tar (ustar,
+/// sorted, owner 0).
+fn make_release_tar(release: bool, aarch64: bool) -> Result {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let out = root().join(INSTALL_RELEASE_TAR);
-    let dir = root().join("target/install/tree");
+    let tar = release_tar(aarch64);
+    let out = root().join(tar);
+    let dir = out.with_file_name("tree");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| format!("creating {dir:?}: {e}"))?;
     make_iso_unchecked(
         release,
-        "release-install",
-        "",
+        release_image_name(aarch64),
+        release_cmdline(aarch64),
         &system_modules(),
         &trust::DEFAULT,
         Output::ReleaseTree(&dir),
@@ -26269,7 +26402,7 @@ fn make_release_tar(release: bool) -> Result {
     )?;
     let _ = fs::remove_dir_all(&dir);
     let size = fs::metadata(&out).map_or(0, |m| m.len());
-    eprintln!("xtask: {INSTALL_RELEASE_TAR}: the release tree, {} MiB", size >> 20);
+    eprintln!("xtask: {tar}: the release tree, {} MiB", size >> 20);
     Ok(())
 }
 
@@ -26699,7 +26832,7 @@ fn earlier_boots(name: &str, iso: &Path, boot: Boot, timeout: Duration, disk: &P
     let earlier = match trust::EARLIER_SIGNING.iter().find(|(n, _)| *n == name) {
         // A disk-boot scenario's earlier boots run from a CD: an image of
         // their own name (`earlier-<name>`), which gets one.
-        None if DISK_BOOT_SCENARIOS.contains(&name) => {
+        None if boots_from_disk(name) => {
             let s = scenarios().iter().find(|s| s.name == name).ok_or("no such scenario")?;
             let release = RELEASE.load(std::sync::atomic::Ordering::Relaxed);
             let earlier_name = format!("earlier-{name}");
@@ -29890,36 +30023,64 @@ fn system_modules() -> Vec<(&'static str, &'static str)> {
     modules
 }
 
-/// `cargo xtask release-tree <dir> [--release]`: the files of a release
-/// (what the update feed publishes, ARCHITECTURE "The update feed"): the
-/// image tree `make_iso` stages, with the kernel, system_modules, Limine,
-/// the sealed config and the signed manifest, and no test programs, test
-/// DLLs or scenario modules. The kernel command line is RELEASE_CMDLINE
-/// (the address from DHCP). `dir` must not exist or be empty.
-fn release_tree(release: bool, dir: &Path) -> Result {
+/// `cargo xtask release-tree <dir> [--arch x86_64|aarch64] [--release]`.
+fn release_tree_cli(release: bool, args: &[String]) -> Result {
+    let usage = "usage: cargo xtask release-tree <dir> [--arch x86_64|aarch64] [--release]";
+    let mut dir = None;
+    let mut aarch64 = false;
+    let mut it = args.iter().filter(|a| *a != "--release");
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--arch" => match it.next().map(String::as_str) {
+                Some("x86_64") => aarch64 = false,
+                Some("aarch64") => aarch64 = true,
+                other => return Err(format!("--arch: x86_64 or aarch64, not {other:?}")),
+            },
+            a if a.starts_with("--") || dir.is_some() => return Err(usage.into()),
+            a => dir = Some(a),
+        }
+    }
+    release_tree(release, aarch64, Path::new(dir.ok_or(usage)?))
+}
+
+/// `cargo xtask release-tree <dir> [--arch x86_64|aarch64] [--release]`:
+/// the files of a release (what the update feed publishes, ARCHITECTURE
+/// "The update feed"): the image tree `make_iso` stages, with the kernel,
+/// system_modules, Limine, the sealed config and the signed manifest, and
+/// no test programs, test DLLs or scenario modules. The kernel command
+/// line is `release_cmdline`'s (the address from DHCP). aarch64's has the
+/// aarch64 kernel, the DLLs' ARM64 builds and `EFI/BOOT/BOOTAA64.EFI`.
+/// `dir` must not exist or be empty.
+fn release_tree(release: bool, aarch64: bool, dir: &Path) -> Result {
     if fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()) {
         return Err(format!("{}: not empty (release-tree writes a new tree)", dir.display()));
     }
     // The kernel and the DLLs; no test programs.
+    let target = if aarch64 { KERNEL_TARGET_AARCH64 } else { KERNEL_TARGET };
     let mut cmd = cargo();
-    cmd.args(["build", "--package", "kernel", "--bin", "kernel", "--target", KERNEL_TARGET]);
+    cmd.args(["build", "--package", "kernel", "--bin", "kernel", "--target", target]);
+    cmd.env_remove("GALA_KERNEL_VARIANT");
     trust::kernel_env(&mut cmd)?;
     if release {
         cmd.arg("--release");
     }
     run_cmd(&mut cmd)?;
     let profile = if release { "release" } else { "debug" };
-    drop_debug_relocations(&target_dir().join(KERNEL_TARGET).join(profile).join("kernel"))?;
-    let mut cmd = user_build();
-    for dll in USER_DLLS {
-        cmd.args(["--package", dll.package]);
+    drop_debug_relocations(&target_dir().join(target).join(profile).join("kernel"))?;
+    if aarch64 {
+        build_arm64_dlls()?;
+    } else {
+        let mut cmd = user_build();
+        for dll in USER_DLLS {
+            cmd.args(["--package", dll.package]);
+        }
+        run_cmd(&mut cmd)?;
     }
-    run_cmd(&mut cmd)?;
     let modules = system_modules();
     make_iso_unchecked(
         release,
-        "release",
-        RELEASE_CMDLINE,
+        release_image_name(aarch64),
+        release_cmdline(aarch64),
         &modules,
         &trust::DEFAULT,
         Output::ReleaseTree(dir),
@@ -30019,7 +30180,9 @@ mod release_tree_tests {
         // A physical PC's network, or another hypervisor's, gives its
         // address by DHCP; QEMU's user network gives the same 10.0.2.15
         // either way (ROADMAP WF).
-        for cmdline in [DEMO_CMDLINE, DEMO_CMDLINE_AARCH64, RELEASE_CMDLINE] {
+        for cmdline in
+            [DEMO_CMDLINE, DEMO_CMDLINE_AARCH64, RELEASE_CMDLINE, RELEASE_CMDLINE_AARCH64]
+        {
             assert!(cmdline.split_whitespace().any(|w| w == "net=dhcp"), "{cmdline:?}");
         }
     }
@@ -30030,8 +30193,38 @@ mod release_tree_tests {
         let installer = installer_modules(false);
         assert!(installer.contains(&(INSTALL_RELEASE_TAR, "gala")));
         assert!(extra_modules("install_to_disk").contains(&(INSTALL_RELEASE_TAR, "gala")));
-        // aarch64 has no release tree of its own yet.
-        assert!(installer_modules(true).is_empty());
+        // aarch64's images carry aarch64's release, under the same name in
+        // the guest, and never x86-64's.
+        assert_eq!(installer_modules(true), [(INSTALL_RELEASE_TAR_AARCH64, "gala")]);
+        let twin = extra_modules("arm_install_to_disk");
+        assert!(twin.contains(&(INSTALL_RELEASE_TAR_AARCH64, "gala")));
+        assert!(!twin.iter().any(|m| m.0 == INSTALL_RELEASE_TAR));
+        assert_eq!(module_file_name(INSTALL_RELEASE_TAR_AARCH64), Some("release.tar"));
+    }
+
+    /// A release's tree is staged for its own machine: the kernel, DLL
+    /// builds and Limine executable `make_iso_unchecked` picks by name,
+    /// and the removable-media file name the firmware looks for there.
+    #[test]
+    fn each_release_is_its_machines() {
+        assert!(aarch64_image(release_image_name(true)));
+        assert!(!aarch64_image(release_image_name(false)));
+        assert_eq!(limine_efi(true), "BOOTAA64.EFI");
+        assert_eq!(limine_efi(false), "BOOTX64.EFI");
+        // Its command line has no test-only words (`events_host`, added
+        // to aarch64 test images, not to gala-* ones).
+        assert!(release_image_name(true).starts_with("gala-"));
+    }
+
+    /// arm_install_to_disk's earlier boot, from the CD, is an aarch64
+    /// image too, and its last boot is from its disk alone.
+    #[test]
+    fn the_aarch64_install_boots_its_own_machine() {
+        assert!(aarch64_image("earlier-arm_install_to_disk"));
+        assert!(!aarch64_image("earlier-install_to_disk"));
+        assert!(boots_from_disk("arm_install_to_disk"));
+        assert!(boots_from_disk("install_to_disk"));
+        assert!(!boots_from_disk("earlier-arm_install_to_disk"));
     }
 }
 
@@ -30049,14 +30242,21 @@ const DEMO_CMDLINE_AARCH64: &str = "net=dhcp display=virtio run=hello.exe";
 /// limine.conf: what an installed gala boots with. Its address from
 /// DHCP, as DEMO_CMDLINE's.
 const RELEASE_CMDLINE: &str = "net=dhcp";
+/// aarch64's: the screen is the virtio-gpu, as DEMO_CMDLINE_AARCH64's
+/// (QEMU `virt`'s firmware gives no framebuffer).
+const RELEASE_CMDLINE_AARCH64: &str = "net=dhcp display=virtio";
+
+/// The release's command line for that architecture.
+fn release_cmdline(aarch64: bool) -> &'static str {
+    if aarch64 { RELEASE_CMDLINE_AARCH64 } else { RELEASE_CMDLINE }
+}
 
 /// What every image `cargo xtask iso` writes carries for `gala setup`
 /// (ROADMAP IN step 4a): the release it installs, `C:\gala\release.tar`
-/// (INSTALL_RELEASE_TAR, made from the image's own build). x86_64's only:
-/// the release tree is x64's (`release-tree`), so an aarch64 image has
-/// none yet and `gala setup` there says it found no release.
+/// (`release_tar`: the release of the image's architecture, made from
+/// the image's own build).
 fn installer_modules(aarch64: bool) -> Vec<(&'static str, &'static str)> {
-    if aarch64 { Vec::new() } else { vec![(INSTALL_RELEASE_TAR, "gala")] }
+    vec![(release_tar(aarch64), "gala")]
 }
 
 /// `cargo xtask iso [--arch x86_64|aarch64] [--name N] [--scenario S]

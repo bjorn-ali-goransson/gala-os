@@ -125,33 +125,73 @@ pub fn init() -> Result<(), NtStatus> {
 static PARTITIONS: IrqMutex<Vec<super::object::ObjectRef>> =
     IrqMutex::named("disk.partitions", Vec::new());
 
-/// Names a device for each partition of the disk's GPT,
-/// `\Device\Harddisk0\Partition1`... in table order, after removing the
-/// ones named before: at boot and after each table written. Each is
-/// logged.
+/// Names a device for each partition of the disk's table (a GPT's in
+/// array order, an MBR's numbered partitions: `mbr::Mbr::partitions`),
+/// `\Device\Harddisk0\Partition1`..., after removing the ones named
+/// before: at boot, after each table written and at
+/// IOCTL_DISK_UPDATE_PROPERTIES. The table and each device are logged.
 fn publish_partitions(sectors: u64) -> Result<(), NtStatus> {
-    let gpt = read_gpt(sectors)?;
+    let table = read_table(sectors, true)?;
     let old = core::mem::take(&mut *PARTITIONS.lock());
     for object in &old {
         namespace::unlink(object);
     }
-    let Some(gpt) = gpt else { return Ok(()) };
+    let mut ranges: Vec<Range> = Vec::new();
+    match &table {
+        Table::Gpt(gpt) => {
+            ranges.try_reserve_exact(gpt.partitions.len()).map_err(|_| NtStatus::NO_MEMORY)?;
+            for (i, p) in gpt.partitions.iter().enumerate() {
+                let number = i as u32 + 1;
+                let range = Range { first: p.first, sectors: p.last - p.first + 1, number };
+                ranges.try_push(range).map_err(|_| NtStatus::NO_MEMORY)?;
+            }
+        }
+        Table::Mbr(mbr) => {
+            crate::info!(
+                "disk: MBR read: signature {:08x}, {} partitions",
+                mbr.signature,
+                mbr.partitions().count()
+            );
+            for (i, e) in mbr.slots.iter().enumerate() {
+                if let Some(e) = e.filter(|e| super::mbr::is_container(e.kind)) {
+                    crate::warn!(
+                        "disk: MBR entry {} is an extended partition (type {:#04x}, LBA {} for {} sectors): its logical partitions are not read",
+                        i + 1,
+                        e.kind,
+                        e.first,
+                        e.sectors
+                    );
+                    super::ledger::record("disk", "MBR logical partitions", e.first.into());
+                }
+            }
+            ranges.try_reserve_exact(4).map_err(|_| NtStatus::NO_MEMORY)?;
+            for (number, e) in mbr.partitions() {
+                let range = Range { first: e.first.into(), sectors: e.sectors.into(), number };
+                ranges.try_push(range).map_err(|_| NtStatus::NO_MEMORY)?;
+            }
+        }
+        Table::None => {}
+    }
     let mut named = Vec::new();
-    named.try_reserve_exact(gpt.partitions.len()).map_err(|_| NtStatus::NO_MEMORY)?;
-    for (i, p) in gpt.partitions.iter().enumerate() {
-        let number = i as u32 + 1;
-        let range = Range { first: p.first, sectors: p.last - p.first + 1, number };
-        let device = KObject::with_permanence(ObjectBody::DiskDevice(range), true)
-            .map_err(|_| NtStatus::NO_MEMORY)?;
-        *device.security.lock() = Some(admin_only()?);
-        let mut buf = [0u8; 40];
-        let name = partition_name(&mut buf, number);
-        namespace::create(None, &wide(name)?, device.clone(), false, false)?;
-        named.try_push(device).map_err(|_| NtStatus::NO_MEMORY)?;
-        crate::info!("disk: {name}: LBA {} for {} sectors", range.first, range.sectors);
+    named.try_reserve_exact(ranges.len()).map_err(|_| NtStatus::NO_MEMORY)?;
+    for range in ranges {
+        named.try_push(name_partition(range)?).map_err(|_| NtStatus::NO_MEMORY)?;
     }
     *PARTITIONS.lock() = named;
     Ok(())
+}
+
+/// Names partition device `range` (`\Device\Harddisk0\Partition<N>`),
+/// logged.
+fn name_partition(range: Range) -> Result<super::object::ObjectRef, NtStatus> {
+    let device = KObject::with_permanence(ObjectBody::DiskDevice(range), true)
+        .map_err(|_| NtStatus::NO_MEMORY)?;
+    *device.security.lock() = Some(admin_only()?);
+    let mut buf = [0u8; 40];
+    let name = partition_name(&mut buf, range.number);
+    namespace::create(None, &wide(name)?, device.clone(), false, false)?;
+    crate::info!("disk: {name}: LBA {} for {} sectors", range.first, range.sectors);
+    Ok(device)
 }
 
 /// `\Device\Harddisk0\Partition<number>`, written into `buf`.
@@ -278,9 +318,53 @@ pub fn is_layout(code: u32) -> bool {
     )
 }
 
-/// The disk's partition table through the platform's disk (`nt::gpt`).
-fn read_gpt(sectors: u64) -> Result<Option<super::gpt::Gpt>, NtStatus> {
-    super::gpt::read(sectors, |lba, buf| platform::disk_read(lba, buf).map_err(status))
+/// A disk's partition table, as GET_DRIVE_LAYOUT_EX reports it.
+enum Table {
+    Gpt(super::gpt::Gpt),
+    Mbr(super::mbr::Mbr),
+    /// PARTITION_STYLE_RAW: no table, or none gala takes (`table_of`).
+    None,
+}
+
+/// The disk's partition table through the platform's disk: its GPT
+/// (`nt::gpt`), else the MBR in sector 0 (`nt::mbr`), else none.
+/// With `log`, a sector 0 that is no table is said (`table_of`).
+fn read_table(sectors: u64, log: bool) -> Result<Table, NtStatus> {
+    if let Some(gpt) =
+        super::gpt::read(sectors, |lba, buf| platform::disk_read(lba, buf).map_err(status))?
+    {
+        return Ok(Table::Gpt(gpt));
+    }
+    let mut s = [0u8; SECTOR];
+    platform::disk_read(0, &mut s).map_err(status)?;
+    Ok(table_of(super::mbr::parse(&s, sectors), log))
+}
+
+/// The table sector 0 makes when the disk has no valid GPT; with `log`,
+/// says why a sector 0 that is not blank is no table (a protective MBR
+/// without its GPT, entries no MBR holds).
+fn table_of(sector0: super::mbr::Sector0, log: bool) -> Table {
+    use super::mbr::Sector0;
+    match sector0 {
+        Sector0::Mbr(mbr) => Table::Mbr(mbr),
+        Sector0::Blank => Table::None,
+        Sector0::Protective => {
+            if log {
+                crate::warn!(
+                    "disk: sector 0 is a GPT's protective MBR but the GPT is not valid; the disk has no partitions (RAW)"
+                );
+            }
+            Table::None
+        }
+        Sector0::Invalid(why) => {
+            if log {
+                crate::warn!(
+                    "disk: sector 0 has the boot signature but no valid MBR ({why}); the disk has no partitions (RAW)"
+                );
+            }
+            Table::None
+        }
+    }
 }
 
 fn write_gpt(gpt: &super::gpt::Gpt, sectors: u64) -> Result<(), NtStatus> {
@@ -291,26 +375,36 @@ fn write_gpt(gpt: &super::gpt::Gpt, sectors: u64) -> Result<(), NtStatus> {
 }
 
 /// The partition table's IOCTLs (`is_layout`) with their `input`: the
-/// output. GET_DRIVE_LAYOUT_EX reads the GPT (a disk without one is
-/// PARTITION_STYLE_RAW); CREATE_DISK writes an empty GPT; SET_DRIVE_LAYOUT_EX
-/// writes the table it is given; UPDATE_PROPERTIES has nothing to re-read
-/// (each GET reads the disk). Each change is logged.
+/// output. GET_DRIVE_LAYOUT_EX reads the table (a GPT, else an MBR, else
+/// PARTITION_STYLE_RAW); CREATE_DISK writes an empty GPT;
+/// SET_DRIVE_LAYOUT_EX writes the GPT it is given (MBR tables are not
+/// written: STATUS_NOT_SUPPORTED, recorded); UPDATE_PROPERTIES names the
+/// partition devices again from what the disk holds now (each GET reads
+/// the disk). Each change is logged.
 pub fn layout(code: u32, input: &[u8], range: Range) -> Result<Vec<u8>, NtStatus> {
     let sectors = platform::disk_sectors();
     match code {
-        IOCTL_DISK_GET_DRIVE_LAYOUT_EX => super::gpt::layout(read_gpt(sectors)?.as_ref(), sectors),
-        IOCTL_DISK_GET_PARTITION_INFO_EX => {
-            super::gpt::partition_info(read_gpt(sectors)?.as_ref(), sectors, range.number)
-        }
+        IOCTL_DISK_GET_DRIVE_LAYOUT_EX => match read_table(sectors, false)? {
+            Table::Gpt(gpt) => super::gpt::layout(Some(&gpt), sectors),
+            Table::Mbr(mbr) => super::mbr::layout(&mbr),
+            Table::None => super::gpt::layout(None, sectors),
+        },
+        IOCTL_DISK_GET_PARTITION_INFO_EX => match read_table(sectors, false)? {
+            Table::Gpt(gpt) => super::gpt::partition_info(Some(&gpt), sectors, range.number),
+            Table::Mbr(mbr) => super::mbr::partition_info(&mbr, sectors, range.number),
+            Table::None => super::gpt::partition_info(None, sectors, range.number),
+        },
         IOCTL_DISK_CREATE_DISK => {
-            let gpt = super::gpt::create(input, sectors)?;
+            let gpt =
+                super::gpt::create(input, sectors).inspect_err(|&e| mbr_write(code, input, e))?;
             write_gpt(&gpt, sectors)?;
             crate::info!("disk: an empty GPT written ({} entries)", gpt.entries);
             publish_partitions(sectors)?;
             Ok(Vec::new())
         }
         IOCTL_DISK_SET_DRIVE_LAYOUT_EX => {
-            let gpt = super::gpt::set(input, sectors)?;
+            let gpt =
+                super::gpt::set(input, sectors).inspect_err(|&e| mbr_write(code, input, e))?;
             write_gpt(&gpt, sectors)?;
             crate::info!("disk: GPT written with {} partitions", gpt.partitions.len());
             for (i, p) in gpt.partitions.iter().enumerate() {
@@ -319,7 +413,22 @@ pub fn layout(code: u32, input: &[u8], range: Range) -> Result<Vec<u8>, NtStatus
             publish_partitions(sectors)?;
             Ok(Vec::new())
         }
+        IOCTL_DISK_UPDATE_PROPERTIES => {
+            publish_partitions(sectors)?;
+            Ok(Vec::new())
+        }
         _ => Ok(Vec::new()),
+    }
+}
+
+/// A table write that failed with `e`: when its input asked for an MBR
+/// (PARTITION_STYLE_MBR, which gala does not write), logged and recorded
+/// in the ledger.
+fn mbr_write(code: u32, input: &[u8], e: NtStatus) {
+    let style = input.get(..4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    if e == NtStatus::NOT_SUPPORTED && style == Some(super::gpt::STYLE_MBR) {
+        crate::warn!("disk: IOCTL {code:#x} asked for an MBR, which gala does not write");
+        super::ledger::record("NtDeviceIoControlFile", "disk MBR write", code.into());
     }
 }
 
