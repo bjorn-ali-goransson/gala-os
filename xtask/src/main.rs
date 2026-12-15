@@ -11346,8 +11346,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // kept without `persist`) and installs onto its second disk: the
         // answer file's `only-empty` passes over disk 0 (listed, not
         // offered) and picks the empty 512 MiB disk 1 (EXTRA_DISKS),
-        // which gets the GPT and EFI system partition; disk 0's table and
-        // partition 1 are as they were (DISK_SCENARIOS).
+        // which gets the GPT and EFI system partition and, as the machine
+        // starts by BIOS, the BIOS boot partition and Limine's BIOS boot
+        // code; disk 0's table and partition 1 are as they were
+        // (DISK_SCENARIOS).
         name: "install_second_disk",
         cmdline: "qemu_exit events=setup",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -11360,9 +11362,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
             ": confirm noted (disk 1): disk 1 (512 MiB, Virtio Block Device) will be erased, all \
              of it: confirmed by the answer file (disk = only-empty)",
             ": partition done (disk 1): disk partitioned: EFI system partition 256 MiB",
-            "disk 1: GPT written with 2 partitions",
+            "disk 1: GPT written with 3 partitions",
             ": esp done (disk 1): EFI system partition written: FAT32",
-            ": done done (disk 1): done: disk 1 boots gala",
+            ": bios boot done (disk 1): BIOS boot code written",
+            ": done done (disk 1): done: disk 1 boots gala by BIOS",
             "unattended: gala setup --answer ended: Exit(0)",
         ],
     },
