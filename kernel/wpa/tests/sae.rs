@@ -534,6 +534,11 @@ fn sae_pmk_runs_the_4way_handshake() {
     let mut kd = RSNE_SAE.to_vec();
     kd.extend_from_slice(&[0xdd, 6 + GTK.len() as u8, 0x00, 0x0f, 0xac, 1, 0x01, 0]);
     kd.extend_from_slice(&GTK);
+    // The RSNE sets MFPC and MFPR (WPA3-Personal runs with protected
+    // management frames): message 3 carries the IGTK KDE (Key ID 4, IPN
+    // 1).
+    kd.extend_from_slice(&[0xdd, 28, 0x00, 0x0f, 0xac, 9, 4, 0, 1, 0, 0, 0, 0, 0]);
+    kd.extend_from_slice(b"integrity-key-16");
     kd.push(0xdd);
     while !kd.len().is_multiple_of(8) {
         kd.push(0);
@@ -562,4 +567,6 @@ fn sae_pmk_runs_the_4way_handshake() {
     assert!(eapol::check_mic(Akm::Sae, &ptk.kck, m4.as_bytes()));
     assert_eq!(installed.ptk, ptk);
     assert_eq!(installed.gtk.as_ref().expect("a first handshake hands over its GTK").key(), &GTK);
+    let igtk = installed.igtk.as_ref().expect("MFP negotiated: the IGTK handed over");
+    assert_eq!((igtk.key(), igtk.key_id), (b"integrity-key-16", 4));
 }

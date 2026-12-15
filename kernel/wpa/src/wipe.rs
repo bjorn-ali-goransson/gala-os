@@ -1,5 +1,5 @@
-//! Key material wiped when it is dropped: the PMK, the PTK and the GTK
-//! clear their key octets with `zeroize`'s volatile writes, which the
+//! Key material wiped when it is dropped: the PMK, the PTK, the GTK and
+//! the IGTK clear their key octets with `zeroize`'s volatile writes, which the
 //! compiler may not remove as dead stores (the crate stays
 //! `forbid(unsafe_code)`). Replacing a key (`Option` assigned, a rekey)
 //! drops, and so wipes, the old one.
@@ -11,7 +11,7 @@
 //! split, PBKDF2's blocks, unwrapped Key Data) are wiped where they are
 //! used.
 
-use crate::{Gtk, Pmk, Ptk};
+use crate::{Gtk, Igtk, Pmk, Ptk};
 use zeroize::Zeroize;
 
 impl Zeroize for Pmk {
@@ -49,6 +49,19 @@ impl Zeroize for Gtk {
 }
 
 impl Drop for Gtk {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+/// The key; the Key ID and IPN are not secret.
+impl Zeroize for Igtk {
+    fn zeroize(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+impl Drop for Igtk {
     fn drop(&mut self) {
         self.zeroize();
     }

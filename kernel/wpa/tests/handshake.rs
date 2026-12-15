@@ -2,14 +2,16 @@
 //! authenticator, written from IEEE 802.11-2020 12.7.6 and 12.7.7 (the
 //! authenticator's side of messages 1 and 3 and of group message 1, its
 //! checks of messages 2 and 4 and of group message 2), against the
-//! crate's supplicant. Both must come out with the same PTK and GTK; each
-//! way a frame can be wrong must be refused with its own reason.
+//! crate's supplicant. Both must come out with the same PTK, GTK and,
+//! with management frame protection negotiated, IGTK; each way a frame
+//! can be wrong must be refused with its own reason.
 // A host test: std and allocation are fine here.
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 use wpa::crypto::aes_key_wrap;
 use wpa::eapol::{self, KeyFrame, MAX_FRAME};
-use wpa::{Akm, Config, KeyInfo, Pmk, Ptk, Reject, Step, Supplicant};
+use wpa::mfp::MfpError;
+use wpa::{Akm, Config, ConfigError, KeyInfo, Pmk, Ptk, Reject, Step, Supplicant};
 
 const AA: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
 const SPA: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
@@ -37,6 +39,9 @@ struct Authenticator {
     /// The GTK and Key ID messages 3 and group messages 1 carry.
     gtk: [u8; 16],
     gtk_id: u8,
+    /// The IGTK, its Key ID and IPN, with management frame protection
+    /// (an IGTK KDE beside the GTK KDE).
+    igtk: Option<([u8; 16], u16, u64)>,
 }
 
 /// A GTK KDE (12.7.2, Figure 12-37): OUI 00-0F-AC, data type 1, the Key
@@ -44,6 +49,16 @@ struct Authenticator {
 fn gtk_kde(key_id: u8, gtk: &[u8]) -> Vec<u8> {
     let mut kde = vec![0xdd, 6 + gtk.len() as u8, 0x00, 0x0f, 0xac, 1, key_id, 0];
     kde.extend_from_slice(gtk);
+    kde
+}
+
+/// An IGTK KDE (12.7.2): OUI 00-0F-AC, data type 9, the
+/// Key ID (2 octets), the IPN (6 octets), the IGTK; all little-endian.
+fn igtk_kde(key_id: u16, ipn: u64, igtk: &[u8]) -> Vec<u8> {
+    let mut kde = vec![0xdd, 12 + igtk.len() as u8, 0x00, 0x0f, 0xac, 9];
+    kde.extend(key_id.to_le_bytes());
+    kde.extend(&ipn.to_le_bytes()[..6]);
+    kde.extend_from_slice(igtk);
     kde
 }
 
@@ -64,7 +79,17 @@ fn wrap(kek: &[u8; 16], mut kd: Vec<u8>) -> Vec<u8> {
 impl Authenticator {
     fn new(akm: Akm, pass: &[u8], rsne: &'static [u8]) -> Self {
         let pmk = Pmk::from_passphrase(pass, b"gala").unwrap();
-        Authenticator { akm, pmk, rsne, counter: 0, anonce: ANONCE, ptk: None, gtk: GTK, gtk_id: 1 }
+        Authenticator {
+            akm,
+            pmk,
+            rsne,
+            counter: 0,
+            anonce: ANONCE,
+            ptk: None,
+            gtk: GTK,
+            gtk_id: 1,
+            igtk: None,
+        }
     }
 
     fn version(&self) -> u16 {
@@ -115,8 +140,17 @@ impl Authenticator {
     /// Table 12-8 / Figure 12-35) padded and wrapped with the KEK.
     fn message3_with(&mut self, rsne: &[u8], counter_step: u64) -> Vec<u8> {
         let mut kd = rsne.to_vec();
-        kd.extend(gtk_kde(self.gtk_id, &self.gtk));
+        kd.extend(self.group_kdes());
         self.message3_key_data(kd, counter_step)
+    }
+
+    /// The GTK KDE, and the IGTK KDE if there is an IGTK.
+    fn group_kdes(&self) -> Vec<u8> {
+        let mut kd = gtk_kde(self.gtk_id, &self.gtk);
+        if let Some((igtk, id, ipn)) = self.igtk {
+            kd.extend(igtk_kde(id, ipn, &igtk));
+        }
+        kd
     }
 
     /// Message 3 with this Key Data (before padding and wrapping).
@@ -195,7 +229,8 @@ impl Authenticator {
         self.gtk = gtk;
         self.gtk_id = key_id;
         let info = self.group_info();
-        self.group_message1_raw(info, gtk_kde(key_id, &gtk), 1)
+        let kd = self.group_kdes();
+        self.group_message1_raw(info, kd, 1)
     }
 
     /// Group message 2's checks (12.7.7.3): Secure and MIC, no Ack, Key
@@ -235,7 +270,7 @@ fn rng(seed: u8) -> impl FnMut(&mut [u8; 32]) {
 
 fn sent(step: &Step) -> Vec<u8> {
     match step {
-        Step::Send(f) | Step::SendAndInstall(f, _) | Step::SendAndInstallGtk(f, _) => {
+        Step::Send(f) | Step::SendAndInstall(f, _) | Step::SendAndInstallGroup(f, _) => {
             f.as_bytes().to_vec()
         }
     }
@@ -411,8 +446,10 @@ fn associated(
 fn group_rekey(akm: Akm, rsne: &'static [u8]) {
     let (mut ap, mut sta, mut r) = associated(akm, rsne);
     let step = sta.receive(&ap.rekey(GTK2, 2), &mut r).unwrap();
-    let Step::SendAndInstallGtk(f, gtk) = &step else { panic!("no GTK installed: {step:?}") };
+    let Step::SendAndInstallGroup(f, keys) = &step else { panic!("no GTK installed: {step:?}") };
     ap.take_group_message2(f.as_bytes()).unwrap();
+    assert!(keys.igtk.is_none());
+    let gtk = keys.gtk.as_ref().unwrap();
     assert_eq!(gtk.key(), &GTK2);
     assert_eq!(gtk.key_id, 2);
     assert!(!gtk.tx);
@@ -421,8 +458,9 @@ fn group_rekey(akm: Akm, rsne: &'static [u8]) {
     assert_eq!(gtk.rx_counters().last(None), 0x0120);
     // And back to Key ID 1 with yet another key.
     let step = sta.receive(&ap.rekey(*b"third group key!", 1), &mut r).unwrap();
-    let Step::SendAndInstallGtk(f, gtk) = &step else { panic!("no GTK installed: {step:?}") };
+    let Step::SendAndInstallGroup(f, keys) = &step else { panic!("no GTK installed: {step:?}") };
     ap.take_group_message2(f.as_bytes()).unwrap();
+    let gtk = keys.gtk.as_ref().unwrap();
     assert_eq!((gtk.key(), gtk.key_id), (&b"third group key!"[..], 1));
 }
 
@@ -440,7 +478,7 @@ fn wpa2_psk_sha256_group_rekey() {
 fn group_message_replayed() {
     let (mut ap, mut sta, mut r) = associated(Akm::Psk, &RSNE_PSK);
     let g1 = ap.rekey(GTK2, 2);
-    assert!(matches!(sta.receive(&g1, &mut r).unwrap(), Step::SendAndInstallGtk(..)));
+    assert!(matches!(sta.receive(&g1, &mut r).unwrap(), Step::SendAndInstallGroup(..)));
     // The same frame again: its counter is the local one.
     assert_eq!(sta.receive(&g1, &mut r).unwrap_err(), Reject::Replay { counter: 3, last: 3 });
     // A valid MIC with a counter not advanced past the local one.
@@ -459,7 +497,7 @@ fn group_message_bad_mic_changes_nothing() {
     // counter is taken.
     g1[90] ^= 1;
     let step = sta.receive(&g1, &mut r).unwrap();
-    assert!(matches!(step, Step::SendAndInstallGtk(..)));
+    assert!(matches!(step, Step::SendAndInstallGroup(..)));
     ap.take_group_message2(&sent(&step)).unwrap();
 }
 
@@ -524,7 +562,7 @@ fn group_message_retransmitted_same_gtk() {
     let (mut ap, mut sta, mut r) = associated(Akm::Psk, &RSNE_PSK);
     assert!(matches!(
         sta.receive(&ap.rekey(GTK2, 2), &mut r).unwrap(),
-        Step::SendAndInstallGtk(..)
+        Step::SendAndInstallGroup(..)
     ));
     // The authenticator lost group message 2 and sends the same GTK again
     // with a new counter: answered, the GTK not installed again (that
@@ -607,4 +645,177 @@ fn second_rsne_assigns_another_cipher() {
         message3_with_rsnes(&[&RSNE_PSK, &RSNE_PSK, &RSNE_PSK]).unwrap_err(),
         Reject::KeyDataFormat
     );
+}
+
+// ---- Management frame protection (802.11w): the IGTK KDE in message 3
+// and group message 1 (12.7.2, 12.7.6.4, 12.7.7.2), negotiated through
+// the RSNEs' MFPC and MFPR (9.4.2.24.4). ----
+
+/// RSNE_PSK_SHA256 with MFPC set (RSN Capabilities bit 7).
+const RSNE_PMF: [u8; 22] = [
+    0x30, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 6,
+    0x80, 0,
+];
+/// The same with MFPR too (bit 6), and the group management cipher
+/// BIP-CMAC-128 (00-0F-AC:6) after an empty PMKID list.
+const RSNE_PMF_REQUIRED: [u8; 28] = [
+    0x30, 26, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 6,
+    0xc0, 0, 0, 0, 0x00, 0x0f, 0xac, 6,
+];
+const IGTK: [u8; 16] = *b"integrity-key-16";
+const IGTK2: [u8; 16] = *b"second-igtk-16by";
+
+/// A completed 4-way handshake with management frame protection: the
+/// IGTK under Key ID 4, IPN 0x30.
+fn associated_pmf(
+    ap_rsne: &'static [u8],
+    own_rsne: &'static [u8],
+) -> (Authenticator, Supplicant, impl FnMut(&mut [u8; 32]), wpa::Igtk) {
+    let mut ap = Authenticator::new(Akm::PskSha256, b"correct horse battery", ap_rsne);
+    ap.igtk = Some((IGTK, 4, 0x30));
+    let mut sta = supplicant(Akm::PskSha256, b"correct horse battery", ap_rsne, own_rsne);
+    assert!(sta.mfp());
+    let mut r = rng(0x70);
+    let m2 = sta.receive(&ap.message1(), &mut r).unwrap();
+    // Message 2 carries the STA's own RSNE: the authenticator compares it
+    // with the one it was given (its own here, as the STA's is the same).
+    if own_rsne == ap_rsne {
+        ap.take_message2(&sent(&m2)).unwrap();
+    } else {
+        let (k, _) = KeyFrame::parse(&sent(&m2)).unwrap();
+        ap.ptk = Some(Ptk::derive(ap.akm, &ap.pmk, &AA, &SPA, &ap.anonce, &k.nonce));
+    }
+    let step = sta.receive(&ap.message3(), &mut r).unwrap();
+    let Step::SendAndInstall(f, keys) = &step else { panic!("no keys: {step:?}") };
+    ap.take_message4(f.as_bytes()).unwrap();
+    let igtk = keys.igtk.as_ref().expect("message 3's IGTK handed over");
+    assert_eq!(igtk.key(), &IGTK);
+    assert_eq!(igtk.key_id, 4);
+    assert_eq!(igtk.ipn, [0x30, 0, 0, 0, 0, 0]);
+    // Its BIP receive counter starts at the IPN.
+    assert_eq!(igtk.rx_counter().last(), 0x30);
+    assert!(keys.gtk.is_some());
+    let igtk = igtk.clone();
+    (ap, sta, r, igtk)
+}
+
+#[test]
+fn pmf_handshake_installs_the_igtk() {
+    let _ = associated_pmf(&RSNE_PMF, &RSNE_PMF);
+    // The AP requires it, the STA is capable.
+    let _ = associated_pmf(&RSNE_PMF_REQUIRED, &RSNE_PMF);
+}
+
+#[test]
+fn pmf_igtk_protects_frames_end_to_end() {
+    // The IGTK the STA got verifies what the AP protects with its own.
+    let (_, _, _, igtk) = associated_pmf(&RSNE_PMF, &RSNE_PMF);
+    let mut c = igtk.rx_counter();
+    let deauth = [
+        0xc0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 1,
+        0x10, 0, 7, 0,
+    ];
+    let mut out = [0u8; 64];
+    let n = wpa::bip::protect(&IGTK, 4, 0x31, &deauth, &mut out).unwrap();
+    assert_eq!(wpa::bip::verify_checked(&igtk, &mut c, &out[..n]).unwrap().ipn, 0x31);
+}
+
+#[test]
+fn pmf_message3_without_igtk() {
+    let mut ap = Authenticator::new(Akm::PskSha256, b"correct horse battery", &RSNE_PMF);
+    let mut sta = supplicant(Akm::PskSha256, b"correct horse battery", &RSNE_PMF, &RSNE_PMF);
+    let mut r = rng(0x71);
+    let m2 = sta.receive(&ap.message1(), &mut r).unwrap();
+    ap.take_message2(&sent(&m2)).unwrap();
+    let e = sta.receive(&ap.message3(), &mut r).unwrap_err();
+    assert_eq!(e, Reject::NoIgtk);
+    assert_eq!(e.reason(), "no IGTK KDE in the key data");
+    assert!(!sta.is_complete());
+    // A Key ID other than 4 or 5, or an IGTK of a length BIP-CMAC-128
+    // does not have: malformed.
+    for kde in [igtk_kde(3, 1, &IGTK), igtk_kde(4, 1, &[1; 32]), igtk_kde(4, 1, &[1; 8])] {
+        let mut kd = RSNE_PMF.to_vec();
+        kd.extend(gtk_kde(1, &GTK));
+        kd.extend(kde);
+        assert_eq!(
+            sta.receive(&ap.message3_key_data(kd, 1), &mut r).unwrap_err(),
+            Reject::KeyDataFormat
+        );
+    }
+    // The genuine one still completes.
+    ap.igtk = Some((IGTK, 5, 0));
+    let step = sta.receive(&ap.message3(), &mut r).unwrap();
+    let Step::SendAndInstall(_, keys) = &step else { panic!("{step:?}") };
+    assert_eq!(keys.igtk.as_ref().unwrap().key_id, 5);
+}
+
+#[test]
+fn igtk_ignored_without_pmf() {
+    let mut ap = Authenticator::new(Akm::Psk, b"correct horse battery", &RSNE_PSK);
+    ap.igtk = Some((IGTK, 4, 0));
+    let mut sta = supplicant(Akm::Psk, b"correct horse battery", &RSNE_PSK, &RSNE_PSK);
+    assert!(!sta.mfp());
+    let mut r = rng(0x72);
+    let m2 = sta.receive(&ap.message1(), &mut r).unwrap();
+    ap.take_message2(&sent(&m2)).unwrap();
+    let step = sta.receive(&ap.message3(), &mut r).unwrap();
+    let Step::SendAndInstall(_, keys) = &step else { panic!("{step:?}") };
+    assert!(keys.igtk.is_none(), "not negotiated: not installed");
+}
+
+#[test]
+fn pmf_group_rekey() {
+    let (mut ap, mut sta, mut r, _) = associated_pmf(&RSNE_PMF, &RSNE_PMF);
+    // A new GTK and a new IGTK under Key ID 5.
+    ap.igtk = Some((IGTK2, 5, 0x100));
+    let step = sta.receive(&ap.rekey(GTK2, 2), &mut r).unwrap();
+    let Step::SendAndInstallGroup(f, keys) = &step else { panic!("{step:?}") };
+    ap.take_group_message2(f.as_bytes()).unwrap();
+    assert_eq!(keys.gtk.as_ref().unwrap().key(), &GTK2);
+    let igtk = keys.igtk.as_ref().unwrap();
+    assert_eq!((igtk.key(), igtk.key_id, igtk.rx_counter().last()), (&IGTK2, 5, 0x100));
+    // The same keys again (group message 2 lost): answered, nothing
+    // installed again.
+    let step = sta.receive(&ap.rekey(GTK2, 2), &mut r).unwrap();
+    assert!(matches!(step, Step::Send(_)), "{step:?}");
+    ap.take_group_message2(&sent(&step)).unwrap();
+    // The same GTK, a new IGTK: only the IGTK is handed over.
+    ap.igtk = Some((IGTK, 4, 0x200));
+    let step = sta.receive(&ap.rekey(GTK2, 2), &mut r).unwrap();
+    let Step::SendAndInstallGroup(_, keys) = &step else { panic!("{step:?}") };
+    assert!(keys.gtk.is_none());
+    assert_eq!(keys.igtk.as_ref().unwrap().key_id, 4);
+    // A group message 1 without the IGTK KDE.
+    let info = ap.group_info();
+    let g1 = ap.group_message1_raw(info, gtk_kde(1, &GTK), 1);
+    assert_eq!(sta.receive(&g1, &mut r).unwrap_err(), Reject::NoIgtk);
+}
+
+#[test]
+fn pmf_ptk_rekey_keeps_the_igtk() {
+    let (mut ap, mut sta, mut r, _) = associated_pmf(&RSNE_PMF, &RSNE_PMF);
+    ap.anonce = [0x5b; 32];
+    let m2 = sta.receive(&ap.message1(), &mut r).unwrap();
+    ap.take_message2(&sent(&m2)).unwrap();
+    let step = sta.receive(&ap.message3(), &mut r).unwrap();
+    let Step::SendAndInstall(_, keys) = &step else { panic!("{step:?}") };
+    assert!(keys.gtk.is_none() && keys.igtk.is_none(), "the keys in use are not handed over again");
+}
+
+#[test]
+fn pmf_configuration_refused() {
+    let pmk = Pmk::from_passphrase(b"correct horse battery", b"gala").unwrap();
+    // The STA requires MFP, the AP does not offer it.
+    let cfg = Config {
+        pmk: pmk.clone(),
+        akm: Akm::PskSha256,
+        aa: AA,
+        spa: SPA,
+        ap_rsne: &RSNE_PSK_SHA256,
+        own_rsne: &RSNE_PMF_REQUIRED,
+    };
+    assert_eq!(Supplicant::new(&cfg).err(), Some(ConfigError::Mfp(MfpError::PeerNotCapable)));
+    // The AP requires it, the STA is not capable.
+    let cfg = Config { ap_rsne: &RSNE_PMF_REQUIRED, own_rsne: &RSNE_PSK_SHA256, ..cfg };
+    assert_eq!(Supplicant::new(&cfg).err(), Some(ConfigError::Mfp(MfpError::PeerRequires)));
 }

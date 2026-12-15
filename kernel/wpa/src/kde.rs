@@ -4,11 +4,13 @@
 
 use crate::crypto::aes_key_unwrap;
 use crate::eapol::MAX_KEY_DATA;
-use crate::{Gtk, Reject};
+use crate::{Gtk, Igtk, Reject};
 use zeroize::Zeroize;
 
 /// The OUI and data type of a GTK KDE (12.7.2, Table 12-9).
 const GTK_KDE: [u8; 4] = [0x00, 0x0f, 0xac, 1];
+/// The OUI and data type of an IGTK KDE (12.7.2).
+const IGTK_KDE: [u8; 4] = [0x00, 0x0f, 0xac, 9];
 /// The CCMP-128 cipher suite (9.4.2.24.2, Table 9-149).
 const CCMP_128: [u8; 4] = [0x00, 0x0f, 0xac, 4];
 
@@ -21,6 +23,8 @@ pub(crate) struct KeyData<'a> {
     pub second_rsne: Option<&'a [u8]>,
     /// The first GTK KDE.
     pub gtk: Option<Gtk>,
+    /// The first IGTK KDE.
+    pub igtk: Option<Igtk>,
 }
 
 /// Unwraps `wrapped` with the KEK into a buffer of the crate's, hands the
@@ -46,7 +50,7 @@ pub(crate) fn unwrap_with<T>(
 /// Walks the elements and KDEs up to the padding. `rsc` is the frame's
 /// Key RSC, the GTK's receive counter.
 pub(crate) fn parse(kd: &[u8], rsc: [u8; 8]) -> Result<KeyData<'_>, Reject> {
-    let mut d = KeyData { rsne: None, second_rsne: None, gtk: None };
+    let mut d = KeyData { rsne: None, second_rsne: None, gtk: None, igtk: None };
     let mut i = 0;
     while i < kd.len() {
         let id = kd[i];
@@ -79,6 +83,21 @@ pub(crate) fn parse(kd: &[u8], rsc: [u8; 8]) -> Result<KeyData<'_>, Reject> {
             };
             gtk.key[..g.len() - 2].copy_from_slice(&g[2..]);
             d.gtk = Some(gtk);
+        } else if id == 0xdd && body.len() >= 4 && body[..4] == IGTK_KDE && d.igtk.is_none() {
+            // IGTK KDE: Key ID (2 octets, 4 or 5), IPN (6 octets), the
+            // IGTK (16 octets for BIP-CMAC-128, the only one here).
+            let g = &body[4..];
+            if g.len() != 2 + 6 + 16 {
+                return Err(Reject::KeyDataFormat);
+            }
+            let key_id = u16::from_le_bytes([g[0], g[1]]);
+            if !matches!(key_id, 4 | 5) {
+                return Err(Reject::KeyDataFormat);
+            }
+            let mut igtk = Igtk::new(key_id, [0; 16], [0; 6]);
+            igtk.ipn.copy_from_slice(&g[2..8]);
+            igtk.key.copy_from_slice(&g[8..]);
+            d.igtk = Some(igtk);
         }
         i = end;
     }

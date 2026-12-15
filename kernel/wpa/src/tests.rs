@@ -170,6 +170,13 @@ fn rfc4493_cmac() {
     assert_eq!(aes_cmac(&k, &m[..16]), hex::<16>("070a16b46b4d4144f79bdd9dd04a287c"));
     assert_eq!(aes_cmac(&k, &m[..40]), hex::<16>("dfa66747de9ae63030ca32611497c827"));
     assert_eq!(aes_cmac(&k, &m), hex::<16>("51f0bebf7e3b9d92fc49741779363cfe"));
+    // The same messages in parts (BIP's AAD, body and zeroed MIC), split
+    // on and off block boundaries.
+    assert_eq!(aes_cmac_parts(&k, &[]), hex::<16>("bb1d6929e95937287fa37d129b756746"));
+    assert_eq!(aes_cmac_parts(&k, &[&[], &m[..16], &[]]), aes_cmac(&k, &m[..16]));
+    assert_eq!(aes_cmac_parts(&k, &[&m[..20], &m[20..33], &m[33..40]]), aes_cmac(&k, &m[..40]));
+    assert_eq!(aes_cmac_parts(&k, &[&m[..16], &m[16..48], &m[48..]]), aes_cmac(&k, &m));
+    assert_eq!(aes_cmac_parts(&k, &[&m[..1], &m[1..63], &m[63..]]), aes_cmac(&k, &m));
 }
 
 // ---- RFC 3610 section 8: CCM, packet vector #1 (M = 8, L = 2). ----
@@ -351,8 +358,8 @@ fn ccmp_qos_four_address_round_trip() {
     f[1] &= !0x40;
     assert_eq!(ccmp::decrypt(&tk, &f[..n], &mut back), Err(ccmp::CcmpError::NotProtected));
     let mut f = out;
-    f[0] = 0x80; // a Beacon
-    assert_eq!(ccmp::decrypt(&tk, &f[..n], &mut back), Err(ccmp::CcmpError::NotData));
+    f[0] = 0xd4; // an Ack: neither data nor management
+    assert_eq!(ccmp::decrypt(&tk, &f[..n], &mut back), Err(ccmp::CcmpError::FrameType));
     assert_eq!(ccmp::decrypt(&tk, &out[..40], &mut back), Err(ccmp::CcmpError::Short));
 }
 
@@ -469,6 +476,7 @@ fn keys_are_wiped() {
     assert!(core::mem::needs_drop::<Pmk>());
     assert!(core::mem::needs_drop::<Ptk>());
     assert!(core::mem::needs_drop::<Gtk>());
+    assert!(core::mem::needs_drop::<Igtk>());
 
     let mut pmk = Pmk([0x5a; 32]);
     pmk.zeroize();
@@ -482,4 +490,8 @@ fn keys_are_wiped() {
     gtk.zeroize();
     assert_eq!(gtk.key, [0; 32]);
     assert_eq!(gtk.key(), &[] as &[u8]);
+
+    let mut igtk = Igtk::new(4, [7; 16], [1, 0, 0, 0, 0, 0]);
+    igtk.zeroize();
+    assert_eq!(igtk.key(), &[0; 16]);
 }

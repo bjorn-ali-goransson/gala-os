@@ -11631,7 +11631,8 @@ crate's own.
 
 - `crypto`: PBKDF2-HMAC-SHA1 (RFC 8018), the PRF of 12.7.1.2 (PRF-384),
   the KDF of 12.7.1.7.2 with SHA-256 (the counter and the length in bits
-  16-bit little-endian), AES-128-CMAC (RFC 4493), AES key wrap and
+  16-bit little-endian), AES-128-CMAC (RFC 4493; `aes_cmac_parts` over
+  several slices without copying them together, which BIP uses), AES key wrap and
   unwrap (RFC 3394, KEKs of 128, 192 and 256 bits), a constant-time
   comparison.
 - The keys: `Pmk::from_passphrase` is the PSK of Annex J.4.1 (8 to 63
@@ -11661,30 +11662,76 @@ crate's own.
   without a pairwise list offers CCMP-128, 9.4.2.24.1's default); a
   third RSNE is malformed Key Data; a GTK KDE (Key ID, Tx, 16 to 32
   octets) must be there; the Key RSC is the GTK's receive counter.
-  Message 4 (MIC, Secure, message 3's counter) is sent and the PTK and
-  GTK are handed over (`Step::SendAndInstall`; `Keys::gtk` is none when
-  message 3's GTK is the one installed, as in a PTK rekey).
+  With management frame protection negotiated (below) an IGTK KDE must
+  be there too (`Reject::NoIgtk`); without it one is ignored. Message 4
+  (MIC, Secure, message 3's counter) is sent and the PTK, GTK and IGTK
+  are handed over (`Step::SendAndInstall`; `Keys::gtk` and `Keys::igtk`
+  are none when message 3's key is the one installed, as in a PTK
+  rekey, and `Keys::igtk` is none without MFP).
 - The group key handshake (12.7.7, `group`): group message 1 (Key Type
   group, Ack, MIC, Secure, Encrypted Key Data, Install clear) is taken
   only once a PTK is installed (a PTK rekey under way leaves the old one
   in force) and checked in this order: the flags, a replay counter
   larger than the local one (the counter the 4-way handshake shares,
   12.7.2 c)), the MIC under the KCK, Encrypted Key Data, the unwrap
-  with the KEK, a GTK KDE; the Key RSC is the new GTK's receive
-  counter. Group message 2 (MIC, Secure, Key Type group, group message
-  1's counter, no Key Data) is sent and the GTK handed over
-  (`Step::SendAndInstallGtk`); the same GTK under the same Key ID again
-  (group message 2 lost, group message 1 retransmitted with a new
-  counter) is answered with `Step::Send` and not handed over.
+  with the KEK, a GTK KDE, and with MFP an IGTK KDE; the Key RSC is the
+  new GTK's receive counter. Group message 2 (MIC, Secure, Key Type
+  group, group message 1's counter, no Key Data) is sent and the keys
+  not installed yet are handed over (`Step::SendAndInstallGroup` with
+  `GroupKeys`: the GTK, the IGTK or both); the same GTK and IGTK under
+  the same Key IDs again (group message 2 lost, group message 1
+  retransmitted with a new counter) is answered with `Step::Send` and
+  nothing is handed over.
+- Management frame protection (802.11w). `mfp::negotiate` reads both
+  RSNEs (`Supplicant::new` refuses the configuration with
+  `ConfigError::Mfp` when they cannot associate; `Supplicant::mfp`
+  says whether it is used): the RSNE's fields are walked in order to
+  the RSN Capabilities and the Group Management Cipher Suite, each
+  optional but whole (an element cut inside a field is malformed); MFPR
+  (bit 6) without MFPC (bit 7) is invalid, a side that requires MFP
+  cannot associate with one that is not capable (`PeerNotCapable`,
+  `PeerRequires`), MFP is used when both are capable, and then the
+  group management cipher, BIP-CMAC-128 (00-0F-AC:6) when absent, must
+  be that one. The IGTK KDE (12.7.2: OUI 00-0F-AC, data type 9, Key ID
+  of two octets, 4 or 5, IPN of six, the IGTK of 16) gives an `Igtk`
+  (`kde`); another Key ID or length is malformed Key Data.
+  `mfp::is_robust` tells the robust management frames:
+  Disassociation, Deauthentication, and Action and Action No Ack frames
+  whose category is robust (9.4.1.11's Category values: Spectrum
+  Management, QoS, DLS, Block Ack, Radio Measurement, Fast BSS
+  Transition, SA Query, Protected Dual of Public Action, WNM, Mesh,
+  Multihop, DMG, FST, Robust AV Streaming, Vendor-specific Protected; a
+  category with bit 7 set, returned in error, as its category).
+- `bip`: BIP-CMAC-128 (12.5.4) for group-addressed robust management
+  frames. The MMIE, the body's last element: ID 76, Length 16, Key ID
+  (4 or 5), IPN (48 bits), MIC (64 bits), little-endian. The AAD is
+  Frame Control with Retry, Power Management and More Data masked, then
+  A1, A2, A3 (Duration, Sequence Control and an HT Control field are
+  not in it, the subtype and Protected are); the MIC is the first 64
+  bits of AES-128-CMAC(IGTK, AAD || body with the MIC field zero).
+  `protect` appends the MMIE (the IPN is the caller's to increment);
+  `verify` checks the MIC; `verify_checked` takes the `Igtk` and its
+  `bip::ReplayCounter` (from `Igtk::rx_counter`, the KDE's IPN: that
+  IPN itself is refused) and refuses an MMIE naming the other IGTK
+  (`WrongKey`) or an IPN not larger than the counter (`Replay`) before
+  the MIC is computed, and moves the counter only once the MIC
+  verified. A frame whose A1 is not a group address is CCMP's
+  (`NotGroupAddressed`).
 - `ccm` and `ccmp`: CCM (RFC 3610) in place, any M and L, and CCMP-128
-  (12.5.3) for data frames: the CCMP header (PN, ExtIV, Key ID), the
-  nonce (the TID, A2, the PN) and the AAD (the header with the fields a
-  retransmission may change masked: subtype bits 4 to 6, Retry, Power
-  Management, More Data, Order in a QoS frame, the sequence number, the
-  QoS Control's bits other than the TID; A4 if present; no HT Control).
+  (12.5.3) for data frames and, with MFP, individually addressed robust
+  management frames (which management frames go under it is the
+  caller's, `mfp::is_robust`): the CCMP header (PN, ExtIV, Key ID), the
+  nonce (the TID of a QoS data frame, else 0, with the Management bit,
+  0x10, for a management frame; A2; the PN) and the AAD (the header
+  with the fields a retransmission may change masked: subtype bits 4 to
+  6 in a data frame only, Retry, Power Management, More Data, Order in
+  a QoS data frame, the sequence number, the QoS Control's bits other
+  than the TID; A4 if present; no HT Control, which a management frame
+  has when Order is set). A control frame is `CcmpError::FrameType`.
   The receive replay check (12.5.3.4.4) is `ccmp::ReplayCounters`, one
-  per key: a counter per TID (0 to 15) for QoS data frames and one for
-  non-QoS data frames, the largest PN taken. `decrypt_checked` refuses
+  per key: a counter per TID (0 to 15) for QoS data frames, one for
+  non-QoS data frames and one for management frames
+  (`last_management`), the largest PN taken. `decrypt_checked` refuses
   a PN not larger than its counter (`CcmpError::Replay`) before
   decrypting anything, and moves the counter only once the MIC verified,
   so a forged frame with a large PN cannot shut out the genuine ones. A
@@ -11692,7 +11739,7 @@ crate's own.
   key's at its Key RSC (`Gtk::rx_counters`, the PN PN0 first in the
   RSC's first six octets): the PN equal to the RSC is refused. `decrypt`
   without the check stays for callers that keep their own.
-- `wipe`: the PMK, PTK and GTK implement `Zeroize` and clear their key
+- `wipe`: the PMK, PTK, GTK and IGTK implement `Zeroize` and clear their key
   octets when dropped (`zeroize`'s volatile writes, so the crate keeps
   `forbid(unsafe_code)`); a key replaced (an `Option` assigned, a
   rekey) is dropped and so wiped. The buffers the crate fills with
@@ -11753,7 +11800,10 @@ answered with message 4 but its keys are not installed again, a group
 message 1 carrying the installed GTK is answered with group message 2
 but the GTK is not installed again, and a PTK rekey's message 3 hands
 over no GTK if it carries the installed one (12.7.6.4; reinstalling a
-key would reset its receive counters); a PTK rekey is a new message 1.
+key would reset its receive counters); the IGTK likewise, on its own (a
+group message 1 with a new IGTK and the installed GTK hands over the
+IGTK only); a BIP replay counter moves only once the MIC verified; a
+PTK rekey is a new message 1.
 SAE runs in constant time where its
 inputs are secret: SSWU computes both candidate roots and selects one,
 hunting-and-pecking runs at least 40 rounds whatever round finds the
@@ -11775,16 +11825,23 @@ group key message before the PTK, an unexpected message, a replayed
 counter, a changed ANonce, a MIC failure, the wrong key length,
 unencrypted or unwrappable or malformed Key Data, an RSNE that is not
 the Beacon's, a pairwise cipher assignment the STA cannot use, no GTK
-KDE. Keys print as `..` in `Debug`.
+KDE, no IGTK KDE with MFP; a configuration refused for MFP is an
+`MfpError` with `reason()`. Keys print as `..` in `Debug`.
 
 Limits: PSK, PSK-SHA256 and SAE with CCMP-128 only (no TKIP, GCMP or
 802.1X/EAP); SAE on group 19 only (a status 77 ends the attempt; groups
 20 and 21, SAE-PK, the Rejected Groups element and the salt it brings
 to keyseed are not there, nor password identifiers sent in the commit,
 though PT takes one), the station's side only, and the transition mode
-(choosing SAE or PSK from the RSNE) is the caller's; PMF (IGTK, BIP, protected management frames and their
-replay counter) is not there yet (ROADMAP WF layer 3); the GTK is
-compared with the last one installed only, not one per Key ID; a
+(choosing SAE or PSK from the RSNE) is the caller's; PMF is
+BIP-CMAC-128 only (no BIP-CMAC-256, BIP-GMAC-128 or BIP-GMAC-256, so no
+IGTK but 16 octets), with no beacon protection (BIGTK), no SA Query
+procedure and no Operating Channel Validation; dropping an unprotected
+robust management frame once MFP is in use, and choosing CCMP or BIP
+for a frame, is the caller's (there is no MLME yet); action categories
+after VHT (21: S1G, CDMG, CMMG, GLK and later) are taken as not
+robust; the GTK and the IGTK are each compared with the last one
+installed only, not one per Key ID; a
 non-QoS data frame has a counter of its own beside the 16 TIDs; the
 wipe cannot reach the copies a move leaves behind (on a stack, in a
 register) or the states inside RustCrypto's HMAC and AES, and a drop
@@ -11802,14 +11859,27 @@ its five messages: u[0] and u[1] mapped to Q0 and Q1, and P = Q0 + Q1;
 are taken as published) and RFC 5869 A.1 (HKDF-Expand); the reductions
 mod p and mod (r - 1) are checked at their edges. 802.11's own SAE test
 vectors are not in the tests (not reproduced from the standard yet), so
-PT, PWE, the keys and the confirm are checked end to end only. `tests/handshake.rs` is an authenticator scripted from 12.7.6 and
+PT, PWE, the keys and the confirm are checked end to end only. Nor are
+Annex J's BIP and management-frame CCMP vectors: `tests/pmf.rs` checks
+a BIP-protected broadcast Deauthentication and a CCMP-protected SA
+Query Request against frames computed with OpenSSL's AES-CMAC and
+AES-CCM (Python `cryptography`) over the AAD, nonce and MMIE as 12.5.3
+and 12.5.4 define them, an implementation other than the crate's but
+the same reading of the standard; then each field the AAD masks or
+covers, the IPN replay counter (a forged large IPN does not move it),
+the management CCMP counter apart from the data ones, the MFPC/MFPR
+cases and the robust frame types and categories. `tests/handshake.rs` is an authenticator scripted from 12.7.6 and
 12.7.7 that runs the 4-way handshake and GTK rekeys against the
 supplicant for both AKMs, checks that both sides hold the same PTK and
 GTK and that its own checks of messages 2 and 4 and group message 2
 pass, and makes each refusal happen (group messages replayed, with a
 bad MIC, without a GTK KDE, unencrypted, before the PTK; second RSNEs
 that assign CCMP-128, TKIP or a list; a retransmitted group message 1;
-a PTK rekey with the same GTK). The CCMP replay counters are checked on
+a PTK rekey with the same GTK), and with MFP negotiated the IGTK in
+message 3 and group message 1 (required, a wrong Key ID or length
+refused, an IGTK alone rekeyed, not reinstalled, ignored without MFP,
+the configurations MFPC and MFPR refuse) and a frame BIP-protected by
+the authenticator verified under the IGTK the supplicant got. The CCMP replay counters are checked on
 frames the crate encrypts (no published vector covers them). `tests/sae.rs` is an AP scripted from 12.4 (its Authentication
 frames written and parsed octet by octet) against `Sae` with either PWE
 method, with and without an anti-clogging token: both end with the same

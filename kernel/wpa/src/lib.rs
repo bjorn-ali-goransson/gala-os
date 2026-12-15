@@ -22,23 +22,31 @@
 //!   (12.5.3.4.4).
 //! - [`sae`]: WPA3-Personal's SAE (12.4) on group 19, whose PMK feeds the
 //!   4-way handshake under AKM 00-0F-AC:8 ([`Akm::Sae`]).
+//! - Protected management frames (802.11w): [`mfp`] negotiates them from
+//!   the RSNEs' MFPC and MFPR and tells the robust management frames;
+//!   with MFP the IGTK KDE of message 3 and group message 1 is required
+//!   and its [`Igtk`] handed over; [`bip`] is BIP-CMAC-128 for
+//!   group-addressed robust management frames with the IPN replay
+//!   counter, and [`ccmp`] protects the individually addressed ones.
 //!
 //! Invariants: nothing here panics on a peer's bytes; nothing allocates;
 //! no `unsafe`; a MIC is compared in constant time; a frame that fails its
 //! MIC or integrity check changes no state and leaves no plaintext behind;
 //! a key is handed over once (a retransmitted message 3 or group message 1
 //! is answered without installing it again, which would reset its receive
-//! counters); the PMK, PTK and GTK are wiped when dropped (`wipe`).
+//! counters); the PMK, PTK, GTK and IGTK are wiped when dropped (`wipe`).
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
+pub mod bip;
 pub mod ccm;
 pub mod ccmp;
 pub mod crypto;
 pub mod eapol;
 mod group;
 mod kde;
+pub mod mfp;
 pub mod sae;
 #[cfg(test)]
 mod tests;
@@ -212,6 +220,49 @@ impl fmt::Debug for Gtk {
     }
 }
 
+/// The integrity group key of BIP-CMAC-128, from an IGTK KDE (12.7.2):
+/// it protects group-addressed robust management frames (`bip`). Its key
+/// is wiped when dropped.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Igtk {
+    key: [u8; 16],
+    /// 4 or 5.
+    pub key_id: u16,
+    /// Its receive replay counter's start, the least significant octet
+    /// first ([`Igtk::rx_counter`]).
+    pub ipn: [u8; 6],
+}
+
+impl Igtk {
+    pub fn new(key_id: u16, key: [u8; 16], ipn: [u8; 6]) -> Igtk {
+        Igtk { key, key_id, ipn }
+    }
+
+    pub fn key(&self) -> &[u8; 16] {
+        &self.key
+    }
+
+    /// The BIP replay counter this IGTK starts with: the KDE's IPN.
+    pub fn rx_counter(&self) -> bip::ReplayCounter {
+        bip::ReplayCounter::from_ipn(&self.ipn)
+    }
+
+    /// The same key under the same Key ID (the key compared in constant
+    /// time).
+    pub(crate) fn same_key(&self, other: &Igtk) -> bool {
+        self.key_id == other.key_id && crypto::ct_eq(&self.key, &other.key)
+    }
+}
+
+impl fmt::Debug for Igtk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Igtk")
+            .field("key_id", &self.key_id)
+            .field("ipn", &self.ipn)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The keys to install once the handshake completes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Keys {
@@ -219,6 +270,17 @@ pub struct Keys {
     /// Message 3's GTK; none when it is the GTK already installed (a PTK
     /// rekey): installing it again would reset its receive counters.
     pub gtk: Option<Gtk>,
+    /// Message 3's IGTK when MFP is negotiated; none without MFP or when
+    /// it is the IGTK already installed.
+    pub igtk: Option<Igtk>,
+}
+
+/// The group keys a group message 1 brings that are not installed yet
+/// (at least one is there).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupKeys {
+    pub gtk: Option<Gtk>,
+    pub igtk: Option<Igtk>,
 }
 
 /// A frame to send to the authenticator.
@@ -249,8 +311,9 @@ pub enum Step {
     /// Send message 4, then install the keys (12.7.6.4: the PTK is
     /// installed once message 4 is queued).
     SendAndInstall(Frame, Keys),
-    /// Send group message 2 and install the new GTK (12.7.7.3).
-    SendAndInstallGtk(Frame, Gtk),
+    /// Send group message 2 and install the new GTK, IGTK or both
+    /// (12.7.7.3).
+    SendAndInstallGroup(Frame, GroupKeys),
 }
 
 /// Why a frame was refused: each is an `events=net` reason (ROADMAP WF
@@ -294,6 +357,9 @@ pub enum Reject {
     PairwiseCipher,
     /// Message 3 or group message 1 carries no GTK KDE.
     NoGtk,
+    /// MFP is negotiated and message 3 or group message 1 carries no
+    /// IGTK KDE.
+    NoIgtk,
 }
 
 impl Reject {
@@ -314,6 +380,7 @@ impl Reject {
             Reject::RsneMismatch => "RSNE differs from the beacon's",
             Reject::PairwiseCipher => "pairwise cipher assignment not CCMP-128",
             Reject::NoGtk => "no GTK KDE in the key data",
+            Reject::NoIgtk => "no IGTK KDE in the key data",
         }
     }
 }
@@ -363,6 +430,9 @@ pub struct Config<'a> {
 pub enum ConfigError {
     /// An RSNE is not a whole element with ID 48.
     Rsne,
+    /// The RSNEs' MFP settings do not allow the association
+    /// (`mfp::negotiate`).
+    Mfp(mfp::MfpError),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -392,6 +462,10 @@ pub struct Supplicant {
     ptk: Option<Ptk>,
     /// The GTK handed over to install last.
     gtk: Option<Gtk>,
+    /// Whether MFP is negotiated (both RSNEs set MFPC).
+    mfp: bool,
+    /// The IGTK handed over to install last.
+    igtk: Option<Igtk>,
     /// The local Key Replay Counter: the last one of a frame whose MIC
     /// verified (12.7.2 c)).
     verified: Option<u64>,
@@ -402,6 +476,7 @@ pub struct Supplicant {
 
 impl Supplicant {
     pub fn new(cfg: &Config<'_>) -> Result<Supplicant, ConfigError> {
+        let mfp = mfp::negotiate(cfg.own_rsne, cfg.ap_rsne).map_err(ConfigError::Mfp)?;
         Ok(Supplicant {
             pmk: cfg.pmk.clone(),
             akm: cfg.akm,
@@ -414,9 +489,17 @@ impl Supplicant {
             tptk: None,
             ptk: None,
             gtk: None,
+            mfp,
+            igtk: None,
             verified: None,
             seen: None,
         })
+    }
+
+    /// Whether management frame protection is negotiated: its IGTK is
+    /// required in message 3 and group message 1.
+    pub fn mfp(&self) -> bool {
+        self.mfp
     }
 
     /// Whether the handshake completed and the keys were handed over.
@@ -511,7 +594,8 @@ impl Supplicant {
         if !k.info.contains(KeyInfo::ENCRYPTED_KEY_DATA) {
             return Err(Reject::KeyDataNotEncrypted);
         }
-        let gtk = kde::unwrap_with(&ptk.kek, key_data, |kd| self.check_key_data(kd, k.rsc))?;
+        let (gtk, igtk) =
+            kde::unwrap_with(&ptk.kek, key_data, |kd| self.check_key_data(kd, k.rsc))?;
 
         // Accepted: the MIC verified, so the counter is the local one now.
         self.verified = Some(k.replay_counter);
@@ -530,19 +614,15 @@ impl Supplicant {
         }
         self.state = State::Complete;
         self.ptk = Some(ptk.clone());
-        let gtk = if self.gtk.as_ref().is_some_and(|g| g.same_key(&gtk)) {
-            None
-        } else {
-            self.gtk = Some(gtk.clone());
-            Some(gtk)
-        };
-        Ok(Step::SendAndInstall(reply, Keys { ptk, gtk }))
+        let (gtk, igtk) = self.new_group_keys(Some(gtk), igtk);
+        Ok(Step::SendAndInstall(reply, Keys { ptk, gtk, igtk }))
     }
 
     /// Message 3's decrypted Key Data (12.7.2 j)): its first RSNE must be
     /// the Beacon's; a second one assigns the pairwise cipher, which must
-    /// be one the STA can use (12.7.6.4); its GTK KDE gives the group key.
-    fn check_key_data(&self, kd: &[u8], rsc: [u8; 8]) -> Result<Gtk, Reject> {
+    /// be one the STA can use (12.7.6.4); its GTK KDE gives the group key,
+    /// its IGTK KDE the integrity group key when MFP is negotiated.
+    fn check_key_data(&self, kd: &[u8], rsc: [u8; 8]) -> Result<(Gtk, Option<Igtk>), Reject> {
         let d = kde::parse(kd, rsc)?;
         if d.rsne != Some(self.ap_rsne.as_bytes()) {
             return Err(Reject::RsneMismatch);
@@ -552,7 +632,33 @@ impl Supplicant {
         {
             return Err(Reject::PairwiseCipher);
         }
-        d.gtk.ok_or(Reject::NoGtk)
+        self.group_keys(d)
+    }
+
+    /// The Key Data's GTK, and its IGTK with MFP (without MFP an IGTK
+    /// KDE is not used).
+    fn group_keys(&self, d: kde::KeyData<'_>) -> Result<(Gtk, Option<Igtk>), Reject> {
+        let gtk = d.gtk.ok_or(Reject::NoGtk)?;
+        let igtk = if self.mfp { Some(d.igtk.ok_or(Reject::NoIgtk)?) } else { None };
+        Ok((gtk, igtk))
+    }
+
+    /// Of the group keys a frame brought, those not installed already,
+    /// recorded as installed.
+    fn new_group_keys(
+        &mut self,
+        gtk: Option<Gtk>,
+        igtk: Option<Igtk>,
+    ) -> (Option<Gtk>, Option<Igtk>) {
+        let gtk = gtk.filter(|g| !self.gtk.as_ref().is_some_and(|old| old.same_key(g)));
+        if let Some(g) = &gtk {
+            self.gtk = Some(g.clone());
+        }
+        let igtk = igtk.filter(|i| !self.igtk.as_ref().is_some_and(|old| old.same_key(i)));
+        if let Some(i) = &igtk {
+            self.igtk = Some(i.clone());
+        }
+        (gtk, igtk)
     }
 
     fn write(&self, k: &KeyFrame, key_data: &[u8], kck: &[u8; 16]) -> Frame {

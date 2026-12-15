@@ -8,15 +8,17 @@
 //!   local one (12.7.2 c)), the MIC under the KCK, and unwraps the Key
 //!   Data; then it answers with group message 2 (Secure and MIC set, Key
 //!   Type group, group message 1's replay counter, no Key Data) and the
-//!   GTK is handed over to install.
+//!   GTK is handed over to install. With MFP negotiated the Key Data
+//!   carries an IGTK KDE too, which is required and handed over beside
+//!   the GTK.
 //!
-//! A GTK that is the one installed (a retransmitted group message 1, its
-//! message 2 lost) is answered without being handed over again:
+//! A GTK or IGTK that is the one installed (a retransmitted group message
+//! 1, its message 2 lost) is answered without being handed over again:
 //! installing it again would reset its receive counter.
 
 use crate::crypto::ct_eq;
 use crate::eapol::{self, KeyFrame};
-use crate::{Gtk, KeyInfo, Reject, Step, Supplicant, ccmp, kde};
+use crate::{GroupKeys, Gtk, KeyInfo, Reject, Step, Supplicant, ccmp, kde};
 
 impl Gtk {
     /// The receive replay counters this GTK starts with: its Key RSC
@@ -57,9 +59,8 @@ impl Supplicant {
         if !k.info.contains(KeyInfo::ENCRYPTED_KEY_DATA) {
             return Err(Reject::KeyDataNotEncrypted);
         }
-        let gtk = kde::unwrap_with(&ptk.kek, key_data, |kd| {
-            kde::parse(kd, k.rsc)?.gtk.ok_or(Reject::NoGtk)
-        })?;
+        let (gtk, igtk) =
+            kde::unwrap_with(&ptk.kek, key_data, |kd| self.group_keys(kde::parse(kd, k.rsc)?))?;
 
         // Accepted: the MIC verified, so the counter is the local one now.
         self.verified = Some(k.replay_counter);
@@ -70,10 +71,9 @@ impl Supplicant {
         );
         m2.replay_counter = k.replay_counter;
         let reply = self.write(&m2, &[], &ptk.kck);
-        if self.gtk.as_ref().is_some_and(|g| g.same_key(&gtk)) {
-            return Ok(Step::Send(reply));
+        match self.new_group_keys(Some(gtk), igtk) {
+            (None, None) => Ok(Step::Send(reply)),
+            (gtk, igtk) => Ok(Step::SendAndInstallGroup(reply, GroupKeys { gtk, igtk })),
         }
-        self.gtk = Some(gtk.clone());
-        Ok(Step::SendAndInstallGtk(reply, gtk))
     }
 }
