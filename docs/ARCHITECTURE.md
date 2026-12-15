@@ -2403,12 +2403,14 @@ Microsoft's documentation of those functions.
   written, read back, rewritten and deleted, the privilege refused while
   disabled) and `fwenv_bios` (SeaBIOS: every call ERROR_INVALID_FUNCTION,
   privilege or not; GetFirmwareType Bios); host tests of the tables, the
-  regions and the status mapping.
+  regions and the status mapping. `fwenv_test` passes on real Windows 11
+  on a UEFI laptop (elevated), so its expectations, taken from
+  Microsoft's documentation, are Windows' too.
 - **Limits**: x86-64 only; a kernel that came up through a handover,
   gala-um and the browser have no variables (they answer as a BIOS
   machine); GetNextVariableName is not exposed (no
-  NtEnumerateSystemEnvironmentValuesEx); `fwenv_test`'s expectations are
-  Microsoft's documentation, not yet a run on Windows.
+  NtEnumerateSystemEnvironmentValuesEx); the two system calls' numbers
+  are gala's own, not measured on Windows.
 
 ## Testing
 

@@ -111,6 +111,8 @@ const ERROR_INVALID_FUNCTION: u32 = 1;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
 const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+/// AdjustTokenPrivileges' answer when the token lacks the privilege.
+const ERROR_NOT_ALL_ASSIGNED: u32 = 1300;
 
 /// VARIABLE_ATTRIBUTE_NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS.
 const NV_BS_RT: u32 = 7;
@@ -325,6 +327,14 @@ fn bios(c: &mut Checks) -> Result<(), u32> {
     c.fails(u64::from(n), ERROR_INVALID_FUNCTION)?;
     c.fails(set("GalaFwEnvTest", PRIVATE, b"x", NV_BS_RT) as u64, ERROR_INVALID_FUNCTION)?;
     let (r, e) = privilege(true);
+    if e == ERROR_NOT_ALL_ASSIGNED {
+        // The token does not hold the privilege at all: a prompt that is
+        // not elevated. Say so, rather than leave a bare failed check.
+        Line::new()
+            .s(NAME.as_bytes())
+            .s(b": not elevated: run as SYSTEM or from an elevated (administrator) prompt\r\n")
+            .print();
+    }
     c.ok(r != 0 && e == 0, u64::from(e))?;
     let (n, _) = get("BootOrder", GLOBAL, &mut buf);
     c.fails(u64::from(n), ERROR_INVALID_FUNCTION)?;
@@ -381,6 +391,14 @@ fn uefi(c: &mut Checks) -> Result<(), u32> {
     c.fails(set("GalaFwEnvTest", PRIVATE, b"x", NV_BS_RT) as u64, ERROR_PRIVILEGE_NOT_HELD)?;
 
     let (r, e) = privilege(true);
+    if e == ERROR_NOT_ALL_ASSIGNED {
+        // The token does not hold the privilege at all: a prompt that is
+        // not elevated. Say so, rather than leave a bare failed check.
+        Line::new()
+            .s(NAME.as_bytes())
+            .s(b": not elevated: run as SYSTEM or from an elevated (administrator) prompt\r\n")
+            .print();
+    }
     c.ok(r != 0 && e == 0, u64::from(e))?;
 
     // BootOrder, and the option it names first.

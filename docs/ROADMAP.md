@@ -1770,7 +1770,8 @@ waits on DR):
    NotifyAddrChange/CancelIPChangeNotify over them, ws2_32's resolver
    on the card's DNS server; `dhcp_test` boots on QEMU's user network
    moved to 10.0.3.0/24, so its address can only be DHCP's, and the
-   same program checks the APIs on Windows; its WOW64 twin
+   same program checks the APIs on Windows (it passes on a Windows 11
+   laptop's Wi-Fi adapter); its WOW64 twin
    `wow64_dhcp_test` checks them in their x86 layouts. A link that goes
    down and comes back (virtio-net's link status): the lease given up
    and asked for again, the adapter down in between, NotifyAddrChange
@@ -9490,9 +9491,11 @@ volume instead).
    (`fwenv_test`, `fwenv_bios`); an install whose loader cannot take the
    removable-media path writes a `Boot####` naming it and puts it first
    in BootOrder, as BCDBoot does (`install_free_space_esp` boots its last
-   time through it). Open: the runtime services on aarch64; `fwenv_test`
-   run on real Windows (its expectations are Microsoft's documentation)
-   and the two system calls' numbers measured; NtEnumerateSystemEnvironmentValuesEx;
+   time through it). `fwenv_test` passes on real Windows 11 (a UEFI
+   laptop, elevated; not elevated, AdjustTokenPrivileges answers
+   ERROR_NOT_ALL_ASSIGNED and the test says so). Open: the runtime
+   services on aarch64; the two system calls' numbers measured;
+   NtEnumerateSystemEnvironmentValuesEx;
    BIOS machines (Limine's `bios-install` on the disk), Secure Boot's
    enrollment with R8 step 1.
 4. The installer program: its command done (`gala setup <disk> --erase`,
