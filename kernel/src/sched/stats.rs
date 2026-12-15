@@ -146,6 +146,104 @@ pub fn quantile_of(buckets: &[u32; BUCKETS], per_mille: u32) -> u64 {
     Hist::top_of(BUCKETS - 1)
 }
 
+/// The most of a wait's object a [`WaitNote`] keeps.
+pub const NOTE: usize = 72;
+
+/// Which object a wait is on, for the state dump: the kind of the first
+/// object the wait names, its name where it has one, and how many
+/// objects there are in all -- so a thread that is stuck says what it is
+/// stuck on and not only that it is stuck on an event.
+///
+/// The text is built where the wait is prepared and copied into the
+/// thread, because the object itself is gone from the dump's reach by
+/// then (the dump runs under the scheduler's lock, which may not take an
+/// object's). It is a fixed buffer for the same reason the histograms
+/// are: a thread's statistics never allocate.
+#[derive(Clone, Copy)]
+pub struct WaitNote {
+    text: [u8; NOTE],
+    len: u8,
+}
+
+impl WaitNote {
+    pub const fn new() -> WaitNote {
+        WaitNote { text: [0; NOTE], len: 0 }
+    }
+
+    /// Its text, empty when no object was named.
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.text[..self.len as usize]).unwrap_or("")
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.len as usize == NOTE {
+                return;
+            }
+            // Printable ASCII only: a name comes from a program, and the
+            // log is read as text. Anything else stands as `?`.
+            self.text[self.len as usize] = if (0x20..0x7f).contains(&b) { b } else { b'?' };
+            self.len += 1;
+        }
+    }
+
+    fn number(&mut self, mut n: usize) {
+        let mut digits = [0u8; 20];
+        let mut at = digits.len();
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 || at == 0 {
+                break;
+            }
+        }
+        self.push(&digits[at..]);
+    }
+}
+
+impl Default for WaitNote {
+    fn default() -> Self {
+        WaitNote::new()
+    }
+}
+
+/// The note for a wait on `count` objects whose first is of kind `kind`
+/// and named `name` (UTF-16, as the namespace keeps it; `None` when the
+/// object has no name): `Event "\BaseNamedObjects\..."` and, for a wait
+/// on a set, `1 of 7`. `signals` is how often that object has become
+/// signaled, which says whether anybody signals it at all -- the one
+/// thing a thread stuck on an anonymous event cannot otherwise tell.
+/// Separate from the objects themselves so the shape of the line is
+/// settled by a test and not by a boot run.
+pub fn note_for(kind: &str, name: Option<&[u16]>, count: usize, signals: Option<u32>) -> WaitNote {
+    let mut note = WaitNote::new();
+    note.push(kind.as_bytes());
+    if let Some(name) = name {
+        note.push(b" \"");
+        for &unit in name {
+            let b = if unit < 0x80 { unit as u8 } else { b'?' };
+            note.push(&[b]);
+        }
+        note.push(b"\"");
+    }
+    if count > 1 {
+        note.push(b" (1 of ");
+        note.number(count);
+        note.push(b")");
+    }
+    match signals {
+        Some(0) => note.push(b", never signaled"),
+        Some(n) => {
+            note.push(b", signaled ");
+            note.number(n as usize);
+            note.push(b"x");
+        }
+        None => {}
+    }
+    note
+}
+
 /// What a thread is waiting on. Derived from the object a wait names
 /// where the waiter knows it (`nt::wait`), else from the module the wait
 /// was prepared in ([`WaitClass::of_site`]), which the scheduler already
@@ -310,6 +408,12 @@ pub struct Counters {
     /// before it prepares the wait (`sched::wait_as`); taken when the
     /// wait begins.
     pub next_wait: Option<WaitClass>,
+    /// Which object the wait it is in now is on ([`WaitNote`]); empty
+    /// where the waiter named none.
+    pub note: WaitNote,
+    /// The note for the next wait, set beside `next_wait`
+    /// (`sched::waiting_for`) and taken with it.
+    pub next_note: WaitNote,
     pub latency: Hist,
     pub slice: Hist,
     pub blocked: Hist,
@@ -323,6 +427,8 @@ impl Counters {
             blocked_since: 0,
             wait: WaitClass::None,
             next_wait: None,
+            note: WaitNote::new(),
+            next_note: WaitNote::new(),
             latency: Hist::new(),
             slice: Hist::new(),
             blocked: Hist::new(),
@@ -363,6 +469,7 @@ impl Counters {
         self.blocked_since = now.max(1);
         let named = self.next_wait.take();
         self.wait = if site == WaitClass::Other { named.unwrap_or(site) } else { site };
+        self.note = core::mem::take(&mut self.next_note);
     }
 }
 
@@ -375,6 +482,47 @@ impl Default for Counters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wait on one named object says its kind and its name; a wait on
+    /// a set says how many it is on, so a thread stuck on a set is not
+    /// read as stuck on its first object alone. An unnamed object says
+    /// its kind only.
+    #[test]
+    fn a_note_names_the_object_a_wait_is_on() {
+        let name: Vec<u16> = "\\BaseNamedObjects\\Local\\thing".encode_utf16().collect();
+        assert_eq!(
+            note_for("Event", Some(&name), 1, None).as_str(),
+            "Event \"\\BaseNamedObjects\\Local\\thing\""
+        );
+        assert_eq!(
+            note_for("Event", Some(&name), 7, None).as_str().split(" (").nth(1),
+            Some("1 of 7)")
+        );
+        assert_eq!(note_for("Mutant", None, 1, None).as_str(), "Mutant");
+        assert_eq!(note_for("Thread", None, 2, None).as_str(), "Thread (1 of 2)");
+    }
+
+    /// A thread stuck on an anonymous event is told whether anybody has
+    /// ever signaled it: that, and not a name, is what says the signaler
+    /// is missing (a program's own events usually have no names).
+    #[test]
+    fn a_note_says_whether_anybody_signals_it() {
+        assert_eq!(note_for("Event", None, 1, Some(0)).as_str(), "Event, never signaled");
+        assert_eq!(note_for("Event", None, 1, Some(12)).as_str(), "Event, signaled 12x");
+        assert_eq!(note_for("Event", None, 6, Some(3)).as_str(), "Event (1 of 6), signaled 3x");
+    }
+
+    /// A name longer than the buffer is cut, not spilled, and what is
+    /// kept is still readable text (a name comes from a program).
+    #[test]
+    fn a_note_is_bounded_and_printable() {
+        let long: Vec<u16> = core::iter::repeat_n(b'x' as u16, NOTE * 2).collect();
+        let note = note_for("Event", Some(&long), 1, None);
+        assert_eq!(note.as_str().len(), NOTE);
+        assert!(note.as_str().starts_with("Event \"xxx"));
+        let odd: Vec<u16> = vec![0x41, 0x9, 0x1f, 0x7f, 0x4e2d, 0x42];
+        assert_eq!(note_for("Event", Some(&odd), 1, None).as_str(), "Event \"A????B\"");
+    }
 
     /// Every bucket's top is above the bucket's own values and below the
     /// next bucket's, and a value lands in the bucket whose top is the

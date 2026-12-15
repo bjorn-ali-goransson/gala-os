@@ -77,6 +77,9 @@ impl Threads for Kernel {
     fn wait_as(class: crate::sched::WaitClass) {
         sched::wait_as(class)
     }
+    fn waiting_for(note: crate::sched::stats::WaitNote) {
+        sched::waiting_for(note)
+    }
     fn thread_stats(f: &mut dyn FnMut(&crate::sched::ThreadStats)) {
         sched::thread_stats(f)
     }

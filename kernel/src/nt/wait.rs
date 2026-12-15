@@ -23,6 +23,11 @@ pub struct Dispatcher {
 struct DispatcherInner {
     signal: i32,
     waiters: Vec<Waiter>,
+    /// Times it has become signaled since it was made, a pulse counted
+    /// (`wake_all`, `pulse_waiters`). Only the state dump reads it, to
+    /// tell a thread waiting for something nobody has ever signaled
+    /// from one waiting its turn on an object in regular use.
+    signals: u32,
 }
 
 /// A thread waiting on an object, and what reached it while it waited:
@@ -47,6 +52,7 @@ struct Waiter {
 
 /// Wakes `inner`'s waiters, marking them released (it became signaled).
 fn wake_all(inner: &mut DispatcherInner) {
+    inner.signals = inner.signals.saturating_add(1);
     for w in inner.waiters.iter_mut() {
         w.released = true;
         platform::wake(w.thread);
@@ -80,12 +86,18 @@ pub enum WaitReason {
 
 impl Dispatcher {
     pub const fn new(signal: i32) -> Self {
-        Self { inner: IrqMutex::new(DispatcherInner { signal, waiters: Vec::new() }) }
+        Self { inner: IrqMutex::new(DispatcherInner { signal, waiters: Vec::new(), signals: 0 }) }
     }
 
     pub fn signal_state(&self) -> i32 {
         let _d = DISPATCHER.lock();
         self.inner.lock().signal
+    }
+
+    /// Times it has become signaled (`DispatcherInner::signals`).
+    pub fn signals(&self) -> u32 {
+        let _d = DISPATCHER.lock();
+        self.inner.lock().signals
     }
 }
 
@@ -125,6 +137,7 @@ pub fn pulse(object: &ObjectRef) -> i32 {
 /// previous state. The waking is a parameter so that a host test can see
 /// which waiters a pulse releases without a scheduler to wake them.
 fn pulse_waiters(inner: &mut DispatcherInner, one: bool, mut wake: impl FnMut(ThreadId)) -> i32 {
+    inner.signals = inner.signals.saturating_add(1);
     let previous = inner.signal;
     inner.signal = 0;
     // A WaitAll waiter is passed over: it is satisfied only by every
@@ -414,6 +427,18 @@ fn class_of(objects: &[ObjectRef]) -> WaitClass {
     }
 }
 
+/// Which object a wait on `objects` is on, for the state dump
+/// (`sched::stats::WaitNote`): the first object's kind and name, and how
+/// many there are. Read here because the dump cannot reach an object
+/// (it runs under the scheduler's lock).
+fn note_of(objects: &[ObjectRef]) -> platform::WaitNote {
+    let Some(first) = objects.first() else { return platform::WaitNote::new() };
+    let named = first.name.lock();
+    let name = named.as_ref().map(|n| n.name.as_slice());
+    let signals = first.dispatcher().map(|d| d.inner.lock().signals);
+    platform::note_for(first.type_name(), name, objects.len(), signals)
+}
+
 /// `wait_for`; an alertable wait also ends, with STATUS_USER_APC, when the
 /// thread has a user APC to run. `reason` is what the thread shows while
 /// it is a waiter (`WaitReason`).
@@ -427,6 +452,7 @@ pub fn wait_for_alertable(
     debug_assert!(!wait_all || !has_duplicates(objects), "WaitAll with an object twice");
     let me = platform::current();
     platform::wait_as(class_of(objects));
+    platform::waiting_for(note_of(objects));
     let mut timed_out = false;
     // The object whose signal satisfied the last sleep (`unregister`).
     let mut satisfied: Option<usize> = None;
@@ -572,7 +598,7 @@ mod tests {
     /// whether the event releases one waiter or all of them. Returns the
     /// previous signal state, the threads woken and which were marked.
     fn pulse_three(signal: i32, one: bool) -> (i32, [usize; 3], usize, [bool; 3]) {
-        let mut inner = DispatcherInner { signal, waiters: Vec::new() };
+        let mut inner = DispatcherInner { signal, waiters: Vec::new(), signals: 0 };
         for w in [waiter(1, false), waiter(2, true), waiter(3, false)] {
             inner.waiters.try_push(w).unwrap();
         }

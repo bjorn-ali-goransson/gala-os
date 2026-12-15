@@ -1402,12 +1402,11 @@ impl fmt::Display for Waiting<'_> {
         if c.blocked_since == 0 {
             return Ok(());
         }
-        write!(
-            f,
-            " waiting on {} for {} ms",
-            c.wait.name(),
-            ms(self.1.saturating_sub(c.blocked_since))
-        )?;
+        write!(f, " waiting on {}", c.wait.name())?;
+        if !c.note.as_str().is_empty() {
+            write!(f, " {}", c.note.as_str())?;
+        }
+        write!(f, " for {} ms", ms(self.1.saturating_sub(c.blocked_since)))?;
         if c.blocked.count() != 0 {
             write!(
                 f,
@@ -1480,6 +1479,16 @@ pub fn wait_as(class: WaitClass) {
     with(|s| {
         let id = s.current();
         s.thread(id).stats.next_wait = Some(class);
+    });
+}
+
+/// Which object the current thread's next wait is on
+/// (`stats::WaitNote`), for the state dump. Set beside [`wait_as`] by
+/// the waiter, which is the only place that can still reach the object.
+pub fn waiting_for(note: stats::WaitNote) {
+    with(|s| {
+        let id = s.current();
+        s.thread(id).stats.next_note = note;
     });
 }
 
