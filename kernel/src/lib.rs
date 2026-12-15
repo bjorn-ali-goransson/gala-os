@@ -246,6 +246,11 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
             Err(why) => warn!("smbios: no table kept ({why})"),
         }
     }
+    // UEFI's runtime services, for the firmware's variables
+    // (NtQuerySystemEnvironmentValueEx; ARCHITECTURE "UEFI runtime
+    // services"): their identity map built once the kernel's tables are.
+    #[cfg(metal)]
+    init_efi(&info);
     // Before the desktop (`nt::init`) starts the input thread, which
     // reads the USB keyboards and mice found here.
     usb::init();
@@ -1127,6 +1132,66 @@ fn configure_clock(cmdline: &Cmdline) {
     }
     if let Err(item) = clockctl::configure(spec) {
         error!("clock: {spec:?}: cannot use {item:?}");
+    }
+}
+
+/// Makes UEFI's runtime services callable (`arch::efi`) and says so, or
+/// says why they are not: one `efi:` line either way.
+#[cfg(metal)]
+fn init_efi(info: &BootInfo) {
+    let rt = match &info.efi {
+        Ok(rt) => rt,
+        Err(why) => {
+            info!("efi: no runtime services ({why})");
+            return;
+        }
+    };
+    let (major, minor) = (rt.revision >> 16, rt.revision & 0xffff);
+    match arch::efi::init(rt) {
+        Ok(()) => info!(
+            "efi: runtime services at {:#x} (system table revision {major}.{minor}, {}): {} runtime regions ({} KiB) identity-mapped for calls in physical mode",
+            rt.table_phys,
+            rt.vendor(),
+            rt.count,
+            rt.bytes() / 1024
+        ),
+        Err(e) => {
+            warn!("efi: runtime services at {:#x} not callable: {e}", rt.table_phys);
+            return;
+        }
+    }
+    log_boot_current();
+}
+
+/// Says which of the firmware's boot options booted this machine
+/// (`BootCurrent` and its `Boot####`'s description): what tells a boot
+/// through gala's own boot entry from one through the removable-media
+/// path (ARCHITECTURE "UEFI runtime services").
+#[cfg(metal)]
+fn log_boot_current() {
+    use boot::efi::{
+        BOOT_CURRENT, GLOBAL_VARIABLE, Utf16Text, boot_option_name, load_option_description, status,
+    };
+    let mut current = [0u8; 2];
+    let (s, size, _) = arch::efi::get_variable(&BOOT_CURRENT, &GLOBAL_VARIABLE, &mut current);
+    if s != status::SUCCESS || size != 2 {
+        info!("efi: no BootCurrent ({}, {size} bytes)", status::name(s));
+        return;
+    }
+    let n = u16::from_le_bytes(current);
+    let name = boot_option_name(n);
+    let mut option = [0u8; 1024];
+    let (s, size, _) = arch::efi::get_variable(&name, &GLOBAL_VARIABLE, &mut option);
+    let mut text = [0u16; 64];
+    match load_option_description(&option[..size.min(option.len())], &mut text) {
+        Some(len) if s == status::SUCCESS => {
+            info!("efi: booted through {} \"{}\"", Utf16Text(&name), Utf16Text(&text[..len]));
+        }
+        _ => info!(
+            "efi: booted through {} (its option not read: {})",
+            Utf16Text(&name),
+            status::name(s)
+        ),
     }
 }
 

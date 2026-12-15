@@ -1008,6 +1008,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("system_test", "bcryptprimitives.dll", "Windows/System32"),
     ("system_test", "bcrypt.dll", "Windows/System32"),
     ("system_test", "user/access_test/access_test.regseed", "registry"),
+    ("fwenv_test", "ntdll.dll", "Windows/System32"),
+    ("fwenv_test", "kernel32.dll", "Windows/System32"),
+    ("fwenv_test", "advapi32.dll", "Windows/System32"),
+    ("fwenv_test", "secur32.dll", "Windows/System32"),
+    ("fwenv_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("fwenv_test", "bcrypt.dll", "Windows/System32"),
     ("session_test", "ntdll.dll", "Windows/System32"),
     ("session_test", "kernel32.dll", "Windows/System32"),
     ("session_test", "advapi32.dll", "Windows/System32"),
@@ -4068,6 +4074,7 @@ const USER_PROGRAMS: &[&str] = &[
     "access_test",
     "logon_test",
     "system_test",
+    "fwenv_test",
     "session_test",
     "presenter_test",
     "winsta_test",
@@ -6938,6 +6945,8 @@ fn named_only(name: &str) -> bool {
 /// Boot tests that boot through UEFI, so that path stays covered.
 const UEFI_SCENARIOS: &[&str] = &[
     "presenter_test",
+    // The firmware's variables (UEFI's runtime services).
+    "fwenv_test",
     // A framebuffer for UAC's consent prompt (the keyboard and mouse
     // answer it).
     "uac_consent_yes",
@@ -8250,6 +8259,23 @@ fn base_memory_mib(iso: &Path) -> u64 {
 }
 
 fn qemu(iso: &Path, boot: Boot) -> Result<Command> {
+    qemu_with(iso, boot, None)
+}
+
+/// The firmware variable store of a scenario's machine with a disk
+/// (`<iso>.disk.ovmf-vars.fd`): made from OVMF's at its first boot and
+/// kept for its later ones (a disk scenario's `earlier_boots` and the
+/// judged boot), as a machine's NVRAM is, so that a boot entry an
+/// earlier boot writes is there for the next. A new disk starts a new
+/// one (`new_disk`).
+fn machine_vars(disk: &Path) -> PathBuf {
+    disk.with_extension("ovmf-vars.fd")
+}
+
+/// `qemu`, the x64 firmware's variables in `store` when given (made from
+/// OVMF's store if it is not there yet; `machine_vars`), else in a copy
+/// of OVMF's made for this boot alone.
+fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     if boot == Boot::UefiAarch64 {
         return qemu_aarch64(iso);
     }
@@ -8320,9 +8346,21 @@ fn qemu(iso: &Path, boot: Boot) -> Result<Command> {
         cmd.arg("-drive")
             .arg(format!("if=pflash,format=raw,unit=0,readonly=on,file={}", fw.code.display()));
         if let Some(vars) = fw.vars {
-            // The firmware writes its variable store; give it a private copy.
-            let copy_path = iso.with_extension("ovmf-vars.fd");
-            copy(&vars, &copy_path)?;
+            // The firmware writes its variable store; give it a private
+            // copy (the machine's, kept across its boots, if it has one).
+            let copy_path = match store {
+                Some(s) => {
+                    if !s.exists() {
+                        copy(&vars, s)?;
+                    }
+                    s.to_path_buf()
+                }
+                None => {
+                    let c = iso.with_extension("ovmf-vars.fd");
+                    copy(&vars, &c)?;
+                    c
+                }
+            };
             cmd.arg("-drive")
                 .arg(format!("if=pflash,format=raw,unit=1,file={}", copy_path.display()));
         }
@@ -9677,6 +9715,36 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit as=system run=system_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["system_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The firmware's variables (ROADMAP IN step 3; user/fwenv_test):
+        // booted by UEFI (UEFI_SCENARIOS, OVMF's variable store a copy of
+        // its own), as SYSTEM, the program reads BootOrder and the option
+        // it names first, writes, reads back and deletes a variable of its
+        // own, and is refused without SeSystemEnvironmentPrivilege. The
+        // kernel's `efi:` line says it reached the runtime services.
+        name: "fwenv_test",
+        cmdline: "qemu_exit as=system run=fwenv_test.exe args=uefi",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "efi: runtime services at ",
+            "fwenv_test: info firmware type 0x0000000000000002",
+            "fwenv_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // fwenv_test on a machine booted by SeaBIOS: no UEFI variables,
+        // every call ERROR_INVALID_FUNCTION, as Windows on a BIOS machine.
+        name: "fwenv_bios",
+        cmdline: "qemu_exit as=system run=fwenv_test.exe args=bios",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "efi: no runtime services (the firmware is not UEFI)",
+            "fwenv_test: info firmware type 0x0000000000000001",
+            "fwenv_test: ok",
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // Sessions, ROADMAP RS steps B1 and B2 (user/session_test): run
@@ -11059,21 +11127,26 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
-        // IN step 4: an unattended install into free space beside an EFI
-        // system partition another system made (FILE_DISKS: mtools'
-        // FAT32 at 1 MiB holding EFI/Microsoft/Boot/bootmgfw.efi, a data
-        // partition after it, both with known bytes). The answer file
-        // (`disk = 0`, `free-space = yes`, `reboot = yes`) puts gala's
-        // files into that volume beside its own and C: into the free
-        // space, then restarts the machine; the last boot is from the
-        // disk alone, its loader at the removable-media path of the EFI
-        // system partition that was there, with C: in partition 3. The
-        // check finds the volume clean (fsck.fat), its own file and the
-        // data partition unchanged.
+        // IN steps 3-4: an unattended install into free space beside an
+        // EFI system partition another system made (FILE_DISKS: mtools'
+        // FAT32 at 1 MiB holding EFI/Microsoft/Boot/bootmgfw.efi and, at
+        // the removable-media path EFI/BOOT/BOOTX64.EFI, a loader the
+        // firmware cannot start; a data partition after it, both with
+        // known bytes). The answer file (`disk = 0`, `free-space = yes`,
+        // `reboot = yes`) puts gala's files into that volume beside its
+        // own, its loader in EFI/gala/, C: into the free space, and makes
+        // the firmware's boot entry for the loader, first in BootOrder;
+        // then it restarts the machine. The last boot is from the disk
+        // alone through that entry (the machine's firmware variables are
+        // kept across its boots, `machine_vars`), with C: in partition 3.
+        // The check finds the volume clean (fsck.fat), its own files and
+        // the data partition unchanged.
         name: "install_free_space_esp",
         cmdline: "qemu_exit events=setup",
         exit_status: XTASK_STOPS,
         expect: &[
+            // The firmware's own options are Boot0000-0003: gala's the next.
+            "efi: booted through Boot0004 \"gala\"",
             "persist: C: is partition 3 of the disk (LBA 239616",
             "persist: formatted the disk",
             "desktop: session 1 is live",
@@ -18002,6 +18075,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("disk_reset_nvme", "disk_test"),
     ("persist_nvme", "persist_test"),
     ("runas_declined", "runas_test"),
+    ("fwenv_bios", "fwenv_test"),
     ("uac_system", "uac_test"),
     ("uac_consent_yes", "runas_test"),
     ("uac_consent_yes", "uac_consent"),
@@ -19112,6 +19186,10 @@ fn run_parallel_on<J: Sync, T: Send>(
 
 /// Program scenarios gala-um does not run, and why (docs/GALA_UM.md).
 const NOT_IN_UM: &[(&str, &str)] = &[
+    (
+        "fwenv_test",
+        "its machine is booted by UEFI, whose variables it reads and writes; gala-um has no firmware (it answers as fwenv_bios's machine does)",
+    ),
     (
         "gala_mcp",
         "starts gala.exe (a child process) and talks to it over pipes; the protocol's own tests are gala's host tests",
@@ -20534,7 +20612,10 @@ fn run_vm_once(
     let _ = fs::remove_file(&log);
     let events = iso.with_extension("events.jsonl");
     let _ = fs::remove_file(&events);
-    let mut cmd = qemu(iso, boot)?;
+    // A machine with a disk keeps its firmware's variables across its
+    // boots (`machine_vars`); a snapshot's run keeps its own with it.
+    let store = disk.filter(|_| snap.is_none()).map(machine_vars);
+    let mut cmd = qemu_with(iso, boot, store.as_deref())?;
     // The monitor: screendumps and input for screen checks, and the NMI
     // that asks for a state dump when the boot times out. A short path
     // (a Unix socket's is limited to 107 bytes; worktrees are deep).
@@ -26527,10 +26608,16 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
              the EFI system partition there (partition 1); gala's C: 394 MiB (partition 3) in the \
              free space at 117 MiB",
             ": esp done (disk 0): EFI system partition written: ",
-            " files added beside its own, gala's loader at the removable-media path; ",
-            ": done done (disk 0): done: disk 0 boots gala (its loader at the firmware's \
-             removable-media path on partition 1); C: (394 MiB, partition 3) is formatted at its \
-             first boot",
+            " files added beside its own, gala's loader in EFI/gala/ (the removable-media path is \
+             another system's); ",
+            ": boot entry started (disk 0): the firmware's boot entry for \\EFI\\gala\\BOOTX64.EFI \
+             on partition 1",
+            ": boot entry done (disk 0): boot entry Boot0004 \"gala\" (a new entry) names \
+             \\EFI\\gala\\BOOTX64.EFI on partition 1, first of the 5 in BootOrder",
+            ": done done (disk 0): done: disk 0 boots gala through the firmware's boot entry \
+             Boot0004 (first in its boot order), which names gala's loader in EFI/gala/ on partition 1: the \
+             removable-media path there is another system's loader and was kept; C: (394 MiB, \
+             partition 3) is formatted at its first boot",
             ": reboot started (disk 0): restarting the machine to boot from disk 0",
             " restarts the machine (C: written back)",
         ]],
@@ -27013,6 +27100,10 @@ const FREE_SPACE_ESP: (u64, u64) = (1, 100);
 const FREE_SPACE_ESP_DATA: (u64, u64) = (101, 16);
 /// The file another system keeps in its EFI system partition there.
 const FREE_SPACE_THEIRS: &str = "EFI/Microsoft/Boot/bootmgfw.efi";
+/// Its loader at the firmware's removable-media path, as Windows keeps a
+/// copy of its boot manager there: bytes the firmware cannot start, so
+/// that a boot that reaches gala is its boot entry's.
+const FREE_SPACE_THEIRS_REMOVABLE: &str = "EFI/BOOT/BOOTX64.EFI";
 
 /// The known bytes of a data partition: `len` bytes, a pattern of the
 /// partition's `seed` and each byte's offset (no two sectors alike).
@@ -27159,6 +27250,11 @@ fn free_space_theirs() -> Vec<u8> {
     known_bytes(9, 5000)
 }
 
+/// What it holds at FREE_SPACE_THEIRS_REMOVABLE.
+fn free_space_theirs_removable() -> Vec<u8> {
+    known_bytes(10, 4000)
+}
+
 /// install_free_space_esp's GPT entries as laid out.
 fn free_space_esp_parts() -> [GptPart<'static>; 2] {
     let range = |(first, mib): (u64, u64)| (first << 11, ((first + mib) << 11) - 1);
@@ -27181,6 +27277,9 @@ fn free_space_esp_setup(path: &Path) -> Result {
     let esp = work.join("esp.img");
     let theirs = work.join("bootmgfw.efi");
     fs::write(&theirs, free_space_theirs()).map_err(|e| format!("{theirs:?}: {e}"))?;
+    let removable = work.join("bootx64.efi");
+    fs::write(&removable, free_space_theirs_removable())
+        .map_err(|e| format!("{removable:?}: {e}"))?;
     let sectors = (FREE_SPACE_ESP.1 << 11).to_string();
     run_quiet(
         Command::new("mformat")
@@ -27195,16 +27294,13 @@ fn free_space_esp_setup(path: &Path) -> Result {
         "::/EFI",
         "::/EFI/Microsoft",
         "::/EFI/Microsoft/Boot",
+        "::/EFI/BOOT",
     ]))
     .map_err(|e| format!("{e} (mmd is in mtools)"))?;
-    run_quiet(
-        Command::new("mcopy")
-            .arg("-i")
-            .arg(&esp)
-            .arg(&theirs)
-            .arg(format!("::/{FREE_SPACE_THEIRS}")),
-    )
-    .map_err(|e| format!("{e} (mcopy is in mtools)"))?;
+    for (file, at) in [(&theirs, FREE_SPACE_THEIRS), (&removable, FREE_SPACE_THEIRS_REMOVABLE)] {
+        run_quiet(Command::new("mcopy").arg("-i").arg(&esp).arg(file).arg(format!("::/{at}")))
+            .map_err(|e| format!("{e} (mcopy is in mtools)"))?;
+    }
     let fat = fs::read(&esp).map_err(|e| format!("reading {esp:?}: {e}"))?;
     write_image_at(path, FREE_SPACE_ESP.0 << 20, &fat)?;
     let _ = fs::remove_dir_all(&work);
@@ -27218,8 +27314,9 @@ fn free_space_esp_setup(path: &Path) -> Result {
 /// After install_free_space_esp: the EFI system partition's and the data
 /// partition's entries unchanged, gala's C: third (from 117 MiB to the
 /// usable end, 394 MiB); the data partition's bytes; the EFI system
-/// partition's volume clean by `fsck.fat -n`, the other system's file as
-/// it was and gala's loader at the removable-media path.
+/// partition's volume clean by `fsck.fat -n`, the other system's files
+/// as they were (its loader at the removable-media path among them) and
+/// gala's loader in EFI/gala/.
 fn free_space_esp_check(path: &Path) -> Result {
     let entries = read_gpt_file(path)?;
     let mut want = vec![0u8; FREE_SPACE_DISK];
@@ -27265,8 +27362,11 @@ fn free_space_esp_check(path: &Path) -> Result {
     if mtype(FREE_SPACE_THEIRS)? != free_space_theirs() {
         return Err(format!("the EFI system partition's {FREE_SPACE_THEIRS} changed"));
     }
-    if mtype("EFI/BOOT/BOOTX64.EFI")?.is_empty() {
-        return Err("the EFI system partition's EFI/BOOT/BOOTX64.EFI is empty".into());
+    if mtype(FREE_SPACE_THEIRS_REMOVABLE)? != free_space_theirs_removable() {
+        return Err(format!("the EFI system partition's {FREE_SPACE_THEIRS_REMOVABLE} changed"));
+    }
+    if mtype("EFI/gala/BOOTX64.EFI")?.is_empty() {
+        return Err("the EFI system partition's EFI/gala/BOOTX64.EFI is empty".into());
     }
     let _ = fs::remove_dir_all(&work);
     Ok(())
@@ -27441,6 +27541,8 @@ fn new_disk(name: &str, iso: &Path) -> Result<Option<PathBuf>> {
         );
         return Ok(Some(kept));
     }
+    // A new machine: its firmware's variables start as OVMF's.
+    let _ = fs::remove_file(machine_vars(&kept));
     let need = d.host_mib.unwrap_or(d.size as u64 >> 20);
     if env::var_os("XTASK_LOW_DISK").is_none() {
         check_disk_space(name, need + MIN_FREE_MIB).map_err(|e| {

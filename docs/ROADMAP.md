@@ -263,7 +263,7 @@ has a section under "Open items".
 | GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked |
 | SND | Sound | later | nothing yet; virtio-sound with a WAV-file check first, then WASAPI; not urgent |
 | USB | USB: xHCI, keyboards, mice and storage | in progress | xHCI and HID keyboards and mice done (polled, root ports: `usb_input`), a CDC-ECM/NCM Ethernet adapter (`usb_net`), devices plugged in and unplugged on the root ports (`nic_hotplug_test`); next device interrupts, hubs, the tablet, storage |
-| IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `arm_install_to_disk`, `install_gui`; unattended from an answer file: `install_unattended`; into a GPT disk's free space, its partitions kept, beside its own EFI system partition or with a new one: `install_free_space`, `install_free_space_esp`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
+| IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `arm_install_to_disk`, `install_gui`; unattended from an answer file: `install_unattended`; into a GPT disk's free space, its partitions kept, beside its own EFI system partition or with a new one: `install_free_space`, `install_free_space_esp`, the firmware's boot entry made where the removable-media path is another system's; UEFI variables: `fwenv_test`, `fwenv_bios`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
 | HW | A real laptop: gala on hardware, waiting for updates | in progress | the target of IN and R8/R9 (the owner): AHCI and NVMe disks (drivers done in QEMU, step 1), USB keyboards and mice (done in QEMU, item USB), a network (a wired USB adapter, then item WF), the firmware's framebuffer, power; the owner's laptop is the first machine |
 | WF | Wi-Fi: a dynamic interface, 802.11 and the Windows APIs | in progress | layer 1 begun: with `net=dhcp` the card's address, gateway and DNS come from DHCP, and programs see them through GetAdaptersAddresses, GetAdaptersInfo and NotifyAddrChange (`dhcp_test`, `wow64_dhcp_test`), a link that goes down and comes back (`dhcp_link_test`), a static address taken away while the link is down and put back with it, as Windows' media sense does (`static_link_test`; GetIpAddrTable), a renewal's new lease times (`dhcp_renew`), a USB adapter unplugged and plugged in again (`nic_hotplug_test`) and a second adapter beside the first, routes chosen by Windows' metrics (`multi_nic_test`); layer 3 begun: the WPA2-PSK supplicant's core (`kernel/wpa`: PSK, PTK, EAPOL-Key, the 4-way and group key handshakes, CCMP with its receive replay counters, keys wiped on drop), WPA3's SAE on P-256 and protected management frames (MFPC/MFPR negotiation, the IGTK, BIP-CMAC-128 with its IPN replay counter, CCMP of unicast management frames) (host tests against the standard's and the RFCs' vectors); next the Windows wireless APIs, the rest of 802.11 (the MLME: scanning, association, SA Query, roaming), the card's driver through DR |
 | BR | A web browser: stock Edge | in progress | stage 1 done: chromium_version, chromium_dump (a page's script runs), chromium_https (a page from the guest's nginx over TLS) and chromium_host (a page from the host network) pass in the gate; stage 2 (a window) under way: chromium_window |
@@ -9480,7 +9480,19 @@ volume instead).
    ARCHITECTURE "Boot"): a GPT whose EFI system partition (FAT32) holds
    the image's boot tree as it is, found by the firmware's removable-media
    path `EFI/BOOT/BOOTX64.EFI` with no boot entry, and gala's C:
-   partition after it. Open: a firmware boot entry (UEFI variables),
+   partition after it. The firmware boot entry done (ARCHITECTURE "UEFI
+   runtime services"): the kernel calls UEFI's GetVariable and
+   SetVariable in physical mode (Limine never calls
+   SetVirtualAddressMap) on a private identity map of the runtime
+   regions, NtQuery/SetSystemEnvironmentValueEx behind
+   SeSystemEnvironmentPrivilege, kernel32's
+   Get/SetFirmwareEnvironmentVariable(Ex) and GetFirmwareType
+   (`fwenv_test`, `fwenv_bios`); an install whose loader cannot take the
+   removable-media path writes a `Boot####` naming it and puts it first
+   in BootOrder, as BCDBoot does (`install_free_space_esp` boots its last
+   time through it). Open: the runtime services on aarch64; `fwenv_test`
+   run on real Windows (its expectations are Microsoft's documentation)
+   and the two system calls' numbers measured; NtEnumerateSystemEnvironmentValuesEx;
    BIOS machines (Limine's `bios-install` on the disk), Secure Boot's
    enrollment with R8 step 1.
 4. The installer program: its command done (`gala setup <disk> --erase`,
@@ -9520,9 +9532,11 @@ volume instead).
    partition between them), `install_free_space_esp` (an answer file, an
    mtools-made EFI system partition with another system's file, C:
    partition 3): both boot from the disk after, their partitions' bytes
-   unchanged. Open: a firmware boot entry for gala's loader where the
-   removable-media path is another system's (step 3: the install says
-   gala does not boot by itself then); MBR disks (step 1's MBR writes);
+   unchanged; where the removable-media path is another system's,
+   gala's loader goes into `EFI/gala/` and the install makes the
+   firmware's boot entry for it (step 3; `install_free_space_esp`, whose
+   ESP's `EFI/BOOT/BOOTX64.EFI` is another system's). Open: the boot
+   entry on aarch64 (its runtime services); MBR disks (step 1's MBR writes);
    both runs on real Windows against a scratch disk. Open: more than one disk (the kernel drives disk 0 only), so an
    answer file on a second removable disk, or dropped onto a downloaded
    image's USB stick (the kernel reads its boot modules, not the boot

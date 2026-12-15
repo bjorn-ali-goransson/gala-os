@@ -5,6 +5,11 @@
 //! is restarted through its ACTION_RESTART. ntdll's GalaDesktopAction is
 //! looked up when first needed: on Windows, whose ntdll has none, the
 //! steps are only the front end's and a restart is not offered.
+//!
+//! The firmware's variables (`bootentry::Variables`, the boot entry an
+//! install makes) are kernel32's GetFirmwareEnvironmentVariableExW and
+//! SetFirmwareEnvironmentVariableExW, with SeSystemEnvironmentPrivilege
+//! enabled in the process's token first, as Microsoft documents they need.
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -45,7 +50,41 @@ unsafe extern "system" {
     fn GetSystemTimeAsFileTime(time: *mut u64);
     fn GetModuleHandleW(name: *const u16) -> Handle;
     fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
+    fn GetCurrentProcess() -> Handle;
+    fn GetFirmwareEnvironmentVariableExW(
+        name: *const u16,
+        guid: *const u16,
+        buffer: *mut c_void,
+        size: u32,
+        attributes: *mut u32,
+    ) -> u32;
+    fn SetFirmwareEnvironmentVariableExW(
+        name: *const u16,
+        guid: *const u16,
+        value: *const c_void,
+        size: u32,
+        attributes: u32,
+    ) -> Bool;
 }
+
+#[link(name = "advapi32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> Bool;
+    fn AdjustTokenPrivileges(
+        token: Handle,
+        disable_all: Bool,
+        new: *const u8,
+        size: u32,
+        previous: *mut u8,
+        returned: *mut u32,
+    ) -> Bool;
+}
+
+const TOKEN_ADJUST_PRIVILEGES: u32 = 0x20;
+const TOKEN_QUERY: u32 = 0x8;
+/// SeSystemEnvironmentPrivilege's LUID.
+const SE_SYSTEM_ENVIRONMENT: u32 = 22;
+const SE_PRIVILEGE_ENABLED: u32 = 2;
 
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
@@ -79,6 +118,8 @@ fn last_error() -> u32 {
 pub struct Win {
     /// GalaDesktopAction, once looked up (None inside: not there).
     action: Option<Option<DesktopAction>>,
+    /// SeSystemEnvironmentPrivilege enabled (once tried: Err is why not).
+    privilege: Option<Result<(), u32>>,
 }
 
 impl Win {
@@ -96,6 +137,95 @@ impl Win {
                 (!f.is_null()).then(|| core::mem::transmute::<*mut c_void, DesktopAction>(f))
             }
         })
+    }
+}
+
+impl Win {
+    /// Enables SeSystemEnvironmentPrivilege in the process's token: Err
+    /// (ERROR_PRIVILEGE_NOT_HELD, 1300 in GetLastError) when the token
+    /// does not hold it.
+    fn environment_privilege(&mut self) -> Result<(), u32> {
+        *self.privilege.get_or_insert_with(|| {
+            let mut token: Handle = core::ptr::null_mut();
+            // SAFETY: the current process's pseudo-handle and an output
+            // pointer.
+            let opened = unsafe {
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                    &mut token,
+                )
+            };
+            if opened == 0 {
+                return Err(last_error());
+            }
+            // TOKEN_PRIVILEGES: one LUID_AND_ATTRIBUTES.
+            let mut new = [0u8; 16];
+            new[0..4].copy_from_slice(&1u32.to_le_bytes());
+            new[4..8].copy_from_slice(&SE_SYSTEM_ENVIRONMENT.to_le_bytes());
+            new[12..16].copy_from_slice(&SE_PRIVILEGE_ENABLED.to_le_bytes());
+            // SAFETY: the token just opened, our TOKEN_PRIVILEGES and no
+            // previous state asked for.
+            let (ok, error) = unsafe {
+                let ok = AdjustTokenPrivileges(
+                    token,
+                    0,
+                    new.as_ptr(),
+                    16,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                );
+                let error = GetLastError();
+                CloseHandle(token);
+                (ok, error)
+            };
+            // AdjustTokenPrivileges succeeds with ERROR_NOT_ALL_ASSIGNED
+            // (1300) for a privilege the token does not hold.
+            match (ok, error) {
+                (0, e) => Err(e),
+                (_, 0) => Ok(()),
+                (_, _) => Err(ERROR_PRIVILEGE_NOT_HELD),
+            }
+        })
+    }
+}
+
+impl crate::bootentry::Variables for Win {
+    fn get(&mut self, name: &str, guid: &str, buf: &mut [u8]) -> Result<usize, u32> {
+        self.environment_privilege()?;
+        let (name, guid) = (wide(name), wide(guid));
+        let mut attributes = 0u32;
+        // SAFETY: NUL-terminated strings and a buffer of the size given.
+        let n = unsafe {
+            GetFirmwareEnvironmentVariableExW(
+                name.as_ptr(),
+                guid.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut attributes,
+            )
+        };
+        // An empty variable reads as 0 bytes with no error.
+        match (n, last_error()) {
+            (0, e) if e != 0 => Err(e),
+            (n, _) => Ok(n as usize),
+        }
+    }
+
+    fn set(&mut self, name: &str, guid: &str, data: &[u8], attributes: u32) -> Result<(), u32> {
+        self.environment_privilege()?;
+        let (name, guid) = (wide(name), wide(guid));
+        // SAFETY: NUL-terminated strings and the value's bytes.
+        let ok = unsafe {
+            SetFirmwareEnvironmentVariableExW(
+                name.as_ptr(),
+                guid.as_ptr(),
+                data.as_ptr().cast(),
+                data.len() as u32,
+                attributes,
+            )
+        };
+        if ok == 0 { Err(last_error()) } else { Ok(()) }
     }
 }
 

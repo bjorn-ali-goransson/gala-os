@@ -8,6 +8,7 @@ pub mod bootphase;
 pub mod context;
 pub mod cpu;
 pub mod debugcon;
+pub mod efi;
 pub mod fwcfg;
 pub mod gdt;
 pub mod handover;

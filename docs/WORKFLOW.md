@@ -976,6 +976,15 @@ image, what the image must hold afterwards).
   install's `reboot = yes`) is in `EARLIER_RESTART`: QEMU's `-no-reboot`
   turns the reset into its exit with status 0, so its lines must name
   the kernel's `power:` line (a triple fault resets the machine too).
+- A machine with a disk keeps its UEFI firmware's variables across its
+  boots, as a machine keeps its NVRAM: the store is
+  `<iso>.disk.ovmf-vars.fd` (`machine_vars`), copied from OVMF's at the
+  first boot of a new disk and reused by the later ones, so a boot entry
+  an earlier boot writes is there for the next (`install_free_space_esp`
+  boots its last time through `Boot0004`). Every other boot, and a
+  snapshot's, gets a fresh copy of its own. Number a boot entry the
+  scenario expects from a log of a run: OVMF's own options on
+  install_free_space_esp's machine are Boot0000-0003.
 - `persist` keeps C: on the disk, files' contents in its data area (a
   disk-backed C:, ARCHITECTURE "A disk-backed C:"): a scenario that
   writes more than the VM's memory (`volume_test`, `memload_test`,

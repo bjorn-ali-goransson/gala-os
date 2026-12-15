@@ -147,6 +147,7 @@ impl NtStatus {
     // Security descriptors.
     pub const UNKNOWN_REVISION: NtStatus = NtStatus(0xc000_0058);
     pub const PRIVILEGE_NOT_HELD: NtStatus = NtStatus(0xc000_0061);
+    pub const VARIABLE_NOT_FOUND: NtStatus = NtStatus(0xc000_0100);
     pub const NO_SUCH_LOGON_SESSION: NtStatus = NtStatus(0xc000_005f);
     pub const INVALID_OWNER: NtStatus = NtStatus(0xc000_005a);
     pub const INVALID_PRIMARY_GROUP: NtStatus = NtStatus(0xc000_005b);

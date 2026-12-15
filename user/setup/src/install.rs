@@ -19,8 +19,11 @@
 //! IOCTL_DISK_UPDATE_PROPERTIES); [`Step::Esp`] writes the release's
 //! files as a FAT32 volume into the EFI system partition
 //! (`\\?\GLOBALROOT\Device\Harddisk<n>\Partition1`); [`Step::Flush`]
-//! flushes the disk; [`Step::Done`] says what the disk now is. C: is not
-//! written: the first boot from the disk formats it.
+//! flushes the disk; [`Step::BootEntry`], after a free-space install
+//! whose loader could not take the firmware's removable-media path,
+//! makes the firmware's boot entry for it (`crate::bootentry`);
+//! [`Step::Done`] says what the disk now is. C: is not written: the first
+//! boot from the disk formats it.
 
 use alloc::format;
 use alloc::string::String;
@@ -89,6 +92,11 @@ pub enum Step {
     /// The machine restarted after an unattended install (`reboot =
     /// yes`).
     Reboot = 10,
+    /// The firmware's boot entry for gala's loader, made after a
+    /// free-space install whose loader is not at the removable-media path
+    /// (`crate::bootentry`). Failed is not the install's failure: the
+    /// disk holds gala, which the firmware does not boot.
+    BootEntry = 11,
 }
 
 impl Step {
@@ -109,6 +117,7 @@ impl Step {
             Step::Cancelled => "Cancelled",
             Step::Answer => "Reading the answer file",
             Step::Reboot => "Restarting the machine",
+            Step::BootEntry => "Creating the firmware's boot entry",
         }
     }
 }
@@ -146,8 +155,9 @@ pub struct Failure {
 }
 
 /// The system an install runs on. Errors are Windows error codes
-/// (GetLastError's).
-pub trait Platform {
+/// (GetLastError's). Its firmware variables are where the boot entry
+/// goes.
+pub trait Platform: crate::bootentry::Variables {
     type Handle: Copy;
     /// A whole file's bytes.
     fn read_file(&mut self, path: &str) -> Result<Vec<u8>, u32>;
@@ -209,9 +219,10 @@ impl Plan {
 }
 
 /// What an install left: C:'s size and partition, the files in the EFI
-/// system partition and its number, and whether the firmware's
+/// system partition and its number, whether the firmware's
 /// removable-media path (`EFI/BOOT/BOOTX64.EFI`, or BOOTAA64.EFI) is
-/// gala's loader, so that the disk boots gala with no boot entry.
+/// gala's loader, so that the disk boots gala with no boot entry, and
+/// the firmware boot entry made when it is not (`Boot####`'s number).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Installed {
     pub disk: u32,
@@ -220,6 +231,7 @@ pub struct Installed {
     pub esp: u32,
     pub c: u32,
     pub boots: bool,
+    pub entry: Option<u16>,
 }
 
 /// How an install takes the disk.
@@ -518,13 +530,26 @@ pub fn install<P: Platform>(
              partition {}); C: ({} MiB, partition {}) is formatted at its first boot",
             installed.esp, installed.c_mib, installed.c
         ),
-        Mode::FreeSpace(_) => format!(
-            "done: gala is on disk {disk}, but the firmware's removable-media path on partition {} \
-             is another system's loader and was kept: gala's loader is {}, which boots only once \
-             a firmware boot entry names it (gala makes none yet); C: ({} MiB, partition {}) is \
-             formatted at its first boot",
-            installed.esp, OWN_LOADER_DIR, installed.c_mib, installed.c
-        ),
+        Mode::FreeSpace(_) => match installed.entry {
+            Some(n) => format!(
+                "done: disk {disk} boots gala through the firmware's boot entry {} (first in its \
+                 boot order), which names gala's loader in {} on partition {}: the \
+                 removable-media path there is another system's loader and was kept; C: ({} MiB, \
+                 partition {}) is formatted at its first boot",
+                crate::bootentry::boot_name(n),
+                OWN_LOADER_DIR,
+                installed.esp,
+                installed.c_mib,
+                installed.c
+            ),
+            None => format!(
+                "done: gala is on disk {disk}, but the firmware's removable-media path on \
+                 partition {} is another system's loader and was kept: gala's loader is {}, which \
+                 boots only once a firmware boot entry names it (making one failed, as said \
+                 above); C: ({} MiB, partition {}) is formatted at its first boot",
+                installed.esp, OWN_LOADER_DIR, installed.c_mib, installed.c
+            ),
+        },
     };
     r.say(Step::Done, State::Done, 0, &text);
     Ok(installed)
@@ -775,7 +800,90 @@ fn install_free<P: Platform>(
         return Err(failed(r, Step::Flush, "flushing the disk", e));
     }
     r.say(Step::Flush, State::Done, 0, "disk flushed");
-    Ok(Installed { disk, c_mib: plan.c_size / MIB, files, esp: esp_n, c: c_n, boots })
+    let entry = match plan.esp {
+        EspPlan::Existing { start, length, id, .. } if !boots => {
+            boot_entry(r, entries, esp_n, start, length, id)
+        }
+        _ => None,
+    };
+    Ok(Installed { disk, c_mib: plan.c_size / MIB, files, esp: esp_n, c: c_n, boots, entry })
+}
+
+/// The firmware's boot entry for gala's loader in `OWN_LOADER_DIR` of the
+/// EFI system partition `n` (`start` and `length` in bytes, GPT
+/// partition GUID `id`), reported as Step::BootEntry: its number, or None
+/// when it could not be made (said as the step's failure; the install
+/// goes on).
+fn boot_entry<P: Platform>(
+    r: &mut Reporter<'_, P>,
+    entries: &[crate::tar::Entry<'_>],
+    n: u32,
+    start: u64,
+    length: u64,
+    id: [u8; 16],
+) -> Option<u16> {
+    // The loader: the release's file in the removable-media directory
+    // that names the machine's default (BOOTX64.EFI, BOOTAA64.EFI).
+    let loader = entries.iter().find_map(|e| {
+        let p = e.path.as_str();
+        let name = p.get(REMOVABLE_DIR.len()..)?;
+        (p[..REMOVABLE_DIR.len()].eq_ignore_ascii_case(REMOVABLE_DIR)
+            && !name.contains('/')
+            && name.len() > 4
+            && name[name.len() - 4..].eq_ignore_ascii_case(".efi"))
+        .then_some(name)
+    });
+    let Some(loader) = loader else {
+        r.say(
+            Step::BootEntry,
+            State::Failed,
+            0,
+            "no boot entry made: the release has no loader in EFI/BOOT/",
+        );
+        return None;
+    };
+    let path = format!("\\{}{loader}", OWN_LOADER_DIR.replace('/', "\\"));
+    r.say(
+        Step::BootEntry,
+        State::Started,
+        0,
+        &format!("the firmware's boot entry for {path} on partition {n}"),
+    );
+    let target = crate::bootentry::Target {
+        partition: n,
+        start_lba: start / 512,
+        size_lba: length / 512,
+        guid: id,
+        path,
+    };
+    match crate::bootentry::create(&mut *r.platform, &target) {
+        Ok(c) => {
+            let name = crate::bootentry::boot_name(c.number);
+            let how = if c.reused { "gala's entry there, rewritten" } else { "a new entry" };
+            r.say(
+                Step::BootEntry,
+                State::Done,
+                0,
+                &format!(
+                    "boot entry {name} \"{}\" ({how}) names {} on partition {n}, first of the {} \
+                     in BootOrder",
+                    crate::bootentry::DESCRIPTION,
+                    target.path,
+                    c.options
+                ),
+            );
+            Some(c.number)
+        }
+        Err(refused) => {
+            r.say(
+                Step::BootEntry,
+                State::Failed,
+                refused.error,
+                &format!("no boot entry made: {}", refused.why),
+            );
+            None
+        }
+    }
 }
 
 /// Adds the release's files to the existing EFI system partition `n`
@@ -972,7 +1080,7 @@ fn install_open<P: Platform>(
         return Err(failed(r, Step::Flush, "flushing the disk", e));
     }
     r.say(Step::Flush, State::Done, 0, "disk flushed");
-    Ok(Installed { disk, c_mib: plan.c_size / MIB, files, esp: 1, c: 2, boots: true })
+    Ok(Installed { disk, c_mib: plan.c_size / MIB, files, esp: 1, c: 2, boots: true, entry: None })
 }
 
 /// A GUID from the clock `t` and `salt` (version-4 and variant bits
@@ -1114,6 +1222,17 @@ pub(crate) mod tests {
         /// Restarts asked for, and the error one fails with.
         pub(crate) restarts: u32,
         pub(crate) restart_error: Option<u32>,
+        /// The firmware's variables.
+        pub(crate) vars: crate::bootentry::tests::Store,
+    }
+
+    impl crate::bootentry::Variables for Fake {
+        fn get(&mut self, name: &str, guid: &str, buf: &mut [u8]) -> Result<usize, u32> {
+            crate::bootentry::Variables::get(&mut self.vars, name, guid, buf)
+        }
+        fn set(&mut self, name: &str, guid: &str, data: &[u8], attributes: u32) -> Result<(), u32> {
+            crate::bootentry::Variables::set(&mut self.vars, name, guid, data, attributes)
+        }
     }
 
     impl Fake {
@@ -1350,7 +1469,7 @@ pub(crate) mod tests {
         let (result, heard) = run(&mut f);
         assert_eq!(
             result,
-            Ok(Installed { disk: 0, c_mib: 254, files: 2, esp: 1, c: 2, boots: true })
+            Ok(Installed { disk: 0, c_mib: 254, files: 2, esp: 1, c: 2, boots: true, entry: None })
         );
         let want = [
             "Release Started",
@@ -1498,7 +1617,7 @@ pub(crate) mod tests {
         // then C: over the other 191.
         assert_eq!(
             result,
-            Ok(Installed { disk: 0, c_mib: 191, files: 2, esp: 3, c: 4, boots: true })
+            Ok(Installed { disk: 0, c_mib: 191, files: 2, esp: 3, c: 4, boots: true, entry: None })
         );
         assert_eq!(heard.len(), 9);
         assert_eq!(
@@ -1553,7 +1672,7 @@ pub(crate) mod tests {
         let (result, _) = run_free(&mut f, None);
         assert_eq!(
             result,
-            Ok(Installed { disk: 0, c_mib: 394, files: 2, esp: 1, c: 3, boots: true })
+            Ok(Installed { disk: 0, c_mib: 394, files: 2, esp: 1, c: 3, boots: true, entry: None })
         );
         assert_eq!(
             f.notes[3],
@@ -1576,12 +1695,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_taken_removable_path_keeps_its_loader_and_gala_needs_a_boot_entry() {
+    fn a_taken_removable_path_keeps_its_loader_and_gala_gets_a_boot_entry() {
         let parts = [(ESP_TYPE, 1, 100)];
         let mut f = kept_machine(&parts, &[("EFI/BOOT/BOOTX64.EFI", b"theirs")]);
-        let (result, _) = run_free(&mut f, None);
+        // The firmware's own entry for the disk, first.
+        f.vars.vars.insert("BootOrder".into(), (vec![0, 0], 7));
+        f.vars.vars.insert("Boot0000".into(), (vec![1, 0, 0, 0, 0, 0, 0x7f, 0xff, 4, 0], 7));
+        let (result, heard) = run_free(&mut f, None);
         let installed = result.unwrap();
         assert!(!installed.boots);
+        assert_eq!(installed.entry, Some(1));
+        assert!(heard.contains(&"BootEntry Done".into()));
         let files = crate::fat32::tests::read(&f.bytes(0, 1 << 20, 100 << 20));
         assert_eq!(files["EFI/BOOT/BOOTX64.EFI"], b"theirs");
         assert_eq!(files["EFI/gala/BOOTX64.EFI"], b"efi");
@@ -1592,10 +1716,54 @@ pub(crate) mod tests {
         );
         assert_eq!(
             f.notes[8],
+            "BootEntry Started the firmware's boot entry for \\EFI\\gala\\BOOTX64.EFI on \
+             partition 1"
+        );
+        assert_eq!(
+            f.notes[9],
+            "BootEntry Done boot entry Boot0001 \"gala\" (a new entry) names \
+             \\EFI\\gala\\BOOTX64.EFI on partition 1, first of the 2 in BootOrder"
+        );
+        assert_eq!(
+            f.notes[10],
+            "Done Done done: disk 0 boots gala through the firmware's boot entry Boot0001 (first \
+             in its boot order), which names gala's loader in EFI/gala/ on partition 1: the \
+             removable-media path there is another system's loader and was kept; C: (410 MiB, \
+             partition 2) is formatted at its first boot"
+        );
+        assert_eq!(f.vars.vars["BootOrder"].0, vec![1, 0, 0, 0]);
+        // The option names the partition as its GPT entry has it.
+        let layout = crate::layout::Layout::parse(&f.layouts[&0]).unwrap();
+        let esp = layout.esp().unwrap();
+        let target = crate::bootentry::Target {
+            partition: 1,
+            start_lba: 2048,
+            size_lba: 100 << 11,
+            guid: esp.id,
+            path: "\\EFI\\gala\\BOOTX64.EFI".into(),
+        };
+        assert_eq!(f.vars.vars["Boot0001"], (crate::bootentry::load_option(&target, "gala"), 7));
+    }
+
+    #[test]
+    fn without_firmware_variables_the_install_says_no_entry_was_made() {
+        let parts = [(ESP_TYPE, 1, 100)];
+        let mut f = kept_machine(&parts, &[("EFI/BOOT/BOOTX64.EFI", b"theirs")]);
+        f.vars.bios = true;
+        let (result, _) = run_free(&mut f, None);
+        let installed = result.unwrap();
+        assert_eq!((installed.boots, installed.entry), (false, None));
+        assert_eq!(
+            f.notes[9],
+            "BootEntry Failed no boot entry made: this machine has no UEFI variables (booted by a \
+             BIOS?)"
+        );
+        assert_eq!(
+            f.notes[10],
             "Done Done done: gala is on disk 0, but the firmware's removable-media path on \
              partition 1 is another system's loader and was kept: gala's loader is EFI/gala/, \
-             which boots only once a firmware boot entry names it (gala makes none yet); C: (410 \
-             MiB, partition 2) is formatted at its first boot"
+             which boots only once a firmware boot entry names it (making one failed, as said \
+             above); C: (410 MiB, partition 2) is formatted at its first boot"
         );
     }
 

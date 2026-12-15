@@ -21,6 +21,7 @@ pub mod context;
 pub mod cpu;
 pub mod debugcon;
 pub mod early_map;
+pub mod efi;
 pub mod entry;
 pub mod fwcfg;
 pub mod gic;

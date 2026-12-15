@@ -523,8 +523,9 @@ once:
   revision tag and each request by their magic numbers (8-byte aligned,
   as the protocol says) and answers bootloader info, firmware type
   (BIOS), command line, HHDM, memory map, executable address and file,
-  modules, date at boot, MP (the BSP alone) and RSDP; the framebuffer
-  and SMBIOS go unanswered (named in galavm's log). Every pointer in a
+  modules, date at boot, MP (the BSP alone) and RSDP; the framebuffer,
+  SMBIOS and the EFI system table and memory map (it is no UEFI
+  firmware) go unanswered (named in galavm's log). Every pointer in a
   response is an HHDM address.
 - **The memory map**: [0x1000, 0x9f000) usable (the page the kernel
   starts its APs from is there), the legacy area reserved, galavm's
@@ -2250,6 +2251,12 @@ from `EFI/BOOT/BOOTAA64.EFI`, which an aarch64 image and release carry
 in its place (`arm_install_to_disk`). xtask attaches no CD to such a
 scenario and names the disk in the firmware's boot order (`bootindex`):
 QEMU `virt`'s firmware connects only the devices that order names.
+Where the removable-media path of the EFI system partition gala's files
+went into is another system's, gala's loader is `EFI/gala/BOOTX64.EFI`
+and the firmware boots it through the boot entry the install makes
+("UEFI runtime services", "Installing gala onto a disk";
+`install_free_space_esp`). The boot log says which of the firmware's
+boot options booted the machine: `efi: booted through Boot0004 "gala"`.
 
 ## CPU tables
 
@@ -2324,6 +2331,84 @@ the call is missing.
   kernel that came up through a handover (`Firmware::smbios` is None
   there) -- and GetSystemFirmwareTable then answers as it does for a
   provider nobody has.
+
+## UEFI runtime services
+
+The firmware's variables (GetVariable, SetVariable), which an install
+needs for its boot entry (`Boot####`, `BootOrder`) and Windows programs
+reach through kernel32's Get/SetFirmwareEnvironmentVariable(Ex). From
+the UEFI specification (2.10: 4.3 the system table, 4.5 the runtime
+services table, 8.2 variable services, 7.2 the memory map's
+EFI_MEMORY_RUNTIME) and Limine's protocol; the Windows side from
+Microsoft's documentation of those functions.
+
+- **What Limine hands over** (`boot::efi`, `boot::read_efi`): the EFI
+  system table's address (its EFI System Table request) and the
+  firmware's own memory map (its EFI Memory Map request). At base
+  revision 6 the runtime code and data are mapped in the HHDM as
+  reserved memory and the system table, the runtime services table and
+  the vendor string are guaranteed mapped. Limine never calls
+  SetVirtualAddressMap, so the firmware is in physical mode. The kernel
+  checks both tables' signatures, keeps the entries of GetVariable and
+  SetVariable, requires each to lie inside an EfiRuntimeServicesCode
+  region, and keeps the runtime regions (at most 64) of the map:
+  `efi: runtime services at <addr> (system table revision 2.70,
+  <vendor>): <n> runtime regions (<KiB>) identity-mapped for calls in
+  physical mode`, or `efi: no runtime services (<why>)` (not UEFI, no
+  bootloader response, a damaged table, a kernel handed over to).
+- **The calls** (`arch::efi`, x86-64): never SetVirtualAddressMap, which
+  cannot be undone and would leave a kernel booted again from the same
+  memory (or handed over to) a firmware it cannot call. A call runs in
+  physical mode on a private page table: the kernel's upper half shared,
+  the lower half an identity map of every runtime region (code RWX,
+  data RW NX, MMIO uncached, none global), and a 64 KiB bounce buffer in
+  the kernel's .bss, identity-mapped too, that holds the name, GUID,
+  size and data (the caller's memory is never handed to the firmware).
+  One call at a time, under an `IrqMutex` with interrupts off; the
+  kernel's FP state does not exist (soft-float) and the user thread's is
+  saved with xsave, the firmware getting a reset x87 and MXCSR as the
+  specification's calling convention requires; CR3 is swapped, the
+  service called (`extern "efiapi"`), CR3 and the FP state restored.
+  aarch64: not ported (`EFI_UNSUPPORTED`, so no variables).
+- **After boot**, the kernel reads `BootCurrent` and that option's
+  description and logs `efi: booted through Boot####
+  "<description>"`, which tells a boot through gala's own boot entry
+  from one through the removable-media path.
+- **The system calls** (`nt/fwenv_calls.rs`):
+  NtQuerySystemEnvironmentValueEx (name, GUID, buffer, in/out length,
+  attributes) and NtSetSystemEnvironmentValueEx (length 0 deletes), at
+  gala's own numbers 0x7f62 and 0x7f63 (not measured against Windows).
+  Checked in this order: no runtime services is STATUS_NOT_IMPLEMENTED
+  (ERROR_INVALID_FUNCTION, Windows' answer on a BIOS machine, which
+  Microsoft documents as the way to tell BIOS from UEFI), whatever the
+  caller's privileges; then SeSystemEnvironmentPrivilege must be enabled
+  (STATUS_PRIVILEGE_NOT_HELD; SECURITY "Privileges"); values up to 63
+  KiB. EFI statuses map to NT ones: NOT_FOUND to
+  STATUS_VARIABLE_NOT_FOUND (ERROR_ENVVAR_NOT_FOUND), BUFFER_TOO_SMALL
+  to STATUS_BUFFER_TOO_SMALL with the size needed, INVALID_PARAMETER and
+  BAD_BUFFER_SIZE to STATUS_INVALID_PARAMETER, OUT_OF_RESOURCES to
+  STATUS_INSUFFICIENT_RESOURCES, WRITE_PROTECTED to
+  STATUS_MEDIA_WRITE_PROTECTED, ACCESS_DENIED and SECURITY_VIOLATION to
+  STATUS_ACCESS_DENIED, UNSUPPORTED to STATUS_NOT_IMPLEMENTED, others to
+  STATUS_UNSUCCESSFUL. Every call is an `efivar` event (`firmware`
+  category); a write or delete is also an `efi:` line, and a call that
+  fails other than by an answer (not found, buffer too small) a warning.
+- **kernel32** (`firmware.rs`): Get/SetFirmwareEnvironmentVariable(Ex)
+  A/W over those calls (the GUID in its registry form; the functions
+  without attributes write NV|BS|RT), and GetFirmwareType, which asks
+  for a variable with an empty name and the zero GUID: STATUS_NOT_IMPLEMENTED
+  is FirmwareTypeBios, anything else FirmwareTypeUefi.
+- **Tests**: `fwenv_test` (UEFI: BootOrder and its first Boot####
+  parsed as an EFI_LOAD_OPTION, a buffer too small, a private variable
+  written, read back, rewritten and deleted, the privilege refused while
+  disabled) and `fwenv_bios` (SeaBIOS: every call ERROR_INVALID_FUNCTION,
+  privilege or not; GetFirmwareType Bios); host tests of the tables, the
+  regions and the status mapping.
+- **Limits**: x86-64 only; a kernel that came up through a handover,
+  gala-um and the browser have no variables (they answer as a BIOS
+  machine); GetNextVariableName is not exposed (no
+  NtEnumerateSystemEnvironmentValuesEx); `fwenv_test`'s expectations are
+  Microsoft's documentation, not yet a run on Windows.
 
 ## Testing
 
@@ -12524,11 +12609,25 @@ as `\\.\PhysicalDrive<n>` needs.
     (`EFI/BOOT/BOOTX64.EFI`, or BOOTAA64.EFI) of the EFI system partition
     gala's files are in, as on an erased disk; the partition need not be
     the first (`install_free_space`: partition 3). Where that path is
-    another system's, the install is done but the disk does not boot gala
-    by itself: its `done` words say so ("gala's loader is EFI/gala/, which
-    boots only once a firmware boot entry names it (gala makes none
-    yet)"), and `Installed::boots` is false. A firmware boot entry (UEFI
-    variables) is the open item (ROADMAP IN step 3). gala's tree keeps the
+    another system's (`Installed::boots` false), the `BootEntry` step
+    (11, `boot entry` in the `setup:` lines) makes the firmware's boot
+    entry for gala's loader, as BCDBoot makes Windows': `setup::bootentry`
+    writes a `Boot####` (an EFI_LOAD_OPTION, active, described `gala`,
+    whose device path is the short form UEFI 3.1.2 expands: a hard drive
+    node naming the EFI system partition by number, start LBA, size and
+    GPT partition GUID, then the file path `\EFI\gala\BOOTX64.EFI`)
+    with NV|BS|RT and puts it first in `BootOrder`. An option whose
+    device path is the same is reused and moved first (BCDBoot's default
+    for an existing entry); otherwise the lowest free number is taken
+    (those in BootOrder looked at first, then Boot0000 up). Every read
+    comes before the first write, and the option is written before
+    BootOrder. The front end enables SeSystemEnvironmentPrivilege first
+    (`setup::win`). The `done` words then say the disk boots gala
+    through that entry ("boots gala through the firmware's boot entry
+    Boot0004 (first in its boot order)"); when it cannot be made (no UEFI
+    variables, a refused write) the step fails with the reason, which
+    `gala setup` prints, the install is still done and its words say
+    gala's loader boots only once a boot entry names it. gala's tree keeps the
     release's own paths (`boot/` at the volume's root, as the image's),
     because the sealed limine.conf names its files by those paths and its
     hash is enrolled in the loader (R8, "Chain of trust"); a volume where
@@ -12699,21 +12798,29 @@ as `\\.\PhysicalDrive<n>` needs.
   yes`, `reboot = yes`, on a disk whose EFI system partition mtools made
   as another system's, FAT32 with 1 KiB clusters, holding
   `EFI/Microsoft/Boot/bootmgfw.efi`, and a data partition after it:
-  gala's files go into that volume, C: is partition 3, the last boot is
-  from the disk alone; the check finds the volume clean by `fsck.fat -n`,
-  the other system's file and the data partition unchanged). xtask lays
+  and, at the removable-media path, a loader the firmware cannot start:
+  gala's files go into that volume, its loader into `EFI/gala/`, the
+  boot entry `Boot0004` is made first in BootOrder, C: is partition 3,
+  the last boot is from the disk alone through that entry, `efi: booted
+  through Boot0004 "gala"`; the check finds the volume clean by
+  `fsck.fat -n`, the other system's files and the data partition
+  unchanged). xtask keeps a disk scenario's firmware variable store
+  across its boots (`machine_vars`), as a machine keeps its NVRAM. xtask lays
   these disks out and checks them as whole files (`FILE_DISKS`).
   `cargo test -p setup` covers the answer file's reading and each rule's
   choice, ambiguity and refusals, the free space and the free-space
   plans and refusals, an existing EFI system partition (its files kept,
-  a taken removable-media path), on a machine in memory whose disks
+  a taken removable-media path and the boot entry made for it, or its
+  refusal), the boot option's layout, its number (a free one, gala's
+  own reused and moved first), on a machine in memory whose disks
   answer the layout IOCTLs as a disk does.
   `cargo test -p setup` reads the FAT32 back with its own reader and with
   mtools' `mtype` where the host has it.
 - Limits: GPT disks only for free space (MBR tables are not written:
-  ROADMAP IN step 1); no firmware boot entry (a reused EFI system
-  partition whose removable-media path is another system's leaves gala
-  installed but not booted by itself; ROADMAP IN step 3); an EFI system
+  ROADMAP IN step 1); the boot entry is made on x86-64 only (aarch64's
+  runtime services are not ported: an install there whose removable-media
+  path is another system's leaves gala installed but not booted by
+  itself) and never on a BIOS machine; an EFI system
   partition is reused only if it is FAT32 of 512-byte sectors (a 4Kn
   disk's 260 MiB one is refused, as the kernel drives 512-byte sectors
   only); no partition is shrunk to make room (step 5's Windows-side

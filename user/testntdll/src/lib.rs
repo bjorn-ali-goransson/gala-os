@@ -534,6 +534,13 @@ syscall_stubs! {
     );
     NtQuerySystemInformation = 0x36, fn(class: u32, buf: *mut u8, len: u32, ret: *mut u32);
     NtSetSystemInformation = 0x1c6, fn(class: u32, buf: *mut u8, len: u32);
+    // The firmware's variables: gala's numbers, UNVERIFIED.
+    NtQuerySystemEnvironmentValueEx = 0x7f62, fn(
+        name: *const u8, guid: *const u8, value: *mut u8, length: *mut u32, attributes: *mut u32
+    );
+    NtSetSystemEnvironmentValueEx = 0x7f63, fn(
+        name: *const u8, guid: *const u8, value: *const u8, length: u32, attributes: u32
+    );
     NtDuplicateObject = 0x3c, fn(
         source_process: isize, source: usize, target_process: isize, target: *mut usize,
         access: u32, attributes: u32, options: u32
@@ -2659,6 +2666,8 @@ const STATUS_TO_ERROR: &[(u32, u32)] = &[
     (0xc000_005f, 1312), // NO_SUCH_LOGON_SESSION -> ERROR_NO_SUCH_LOGON_SESSION
     (0xc000_0060, 1313), // NO_SUCH_PRIVILEGE -> ERROR_NO_SUCH_PRIVILEGE
     (0xc000_0061, 1314), // PRIVILEGE_NOT_HELD -> ERROR_PRIVILEGE_NOT_HELD
+    (0xc000_0100, 203),  // VARIABLE_NOT_FOUND -> ERROR_ENVVAR_NOT_FOUND
+    (0xc000_00a2, 19),   // MEDIA_WRITE_PROTECTED -> ERROR_WRITE_PROTECT
     (0xc000_0078, 1337), // INVALID_SID -> ERROR_INVALID_SID
     (0xc000_007c, 1008), // NO_TOKEN -> ERROR_NO_TOKEN
     (0xc000_00a5, 1346), // BAD_IMPERSONATION_LEVEL -> ERROR_BAD_IMPERSONATION_LEVEL
