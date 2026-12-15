@@ -67,7 +67,7 @@ pub use crate::mm::paging::{Age, CacheMode, PageFlags, USER_END};
 pub use crate::mm::{FrameUses, frame_uses};
 pub use crate::personality::Personality;
 pub use crate::sched::stats::{BUCKETS as WAIT_BUCKETS, CLASSES as WAIT_CLASSES};
-pub use crate::sched::stats::{Hist, ThreadStats, WaitClass};
+pub use crate::sched::stats::{Hist, ThreadStats, WaitClass, WaitNote, note_for};
 pub use crate::sched::thread_counts;
 pub use crate::sched::{SpawnError, ThreadId, WakeReason};
 #[cfg(feature = "web")]
@@ -147,7 +147,7 @@ pub trait Threads {
     fn wait_as(_class: crate::sched::WaitClass) {}
     /// Which object that wait is on (`sched::stats::WaitNote`), for the
     /// state dump. Ignored by a platform that keeps no statistics.
-    fn waiting_for(_note: crate::sched::stats::WaitNote) {}
+    fn waiting_for(_note: WaitNote) {}
     /// Every thread's scheduling statistics; `f` runs under the
     /// scheduler's lock and must not block or allocate. A platform whose
     /// host schedules has none (gala-um).
@@ -468,7 +468,7 @@ pub fn wait_as(class: crate::sched::WaitClass) {
     <P as Threads>::wait_as(class)
 }
 #[inline]
-pub fn waiting_for(note: crate::sched::stats::WaitNote) {
+pub fn waiting_for(note: WaitNote) {
     <P as Threads>::waiting_for(note)
 }
 #[inline]

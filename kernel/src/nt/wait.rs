@@ -431,12 +431,12 @@ fn class_of(objects: &[ObjectRef]) -> WaitClass {
 /// (`sched::stats::WaitNote`): the first object's kind and name, and how
 /// many there are. Read here because the dump cannot reach an object
 /// (it runs under the scheduler's lock).
-fn note_of(objects: &[ObjectRef]) -> crate::sched::stats::WaitNote {
-    let Some(first) = objects.first() else { return crate::sched::stats::WaitNote::new() };
+fn note_of(objects: &[ObjectRef]) -> platform::WaitNote {
+    let Some(first) = objects.first() else { return platform::WaitNote::new() };
     let named = first.name.lock();
     let name = named.as_ref().map(|n| n.name.as_slice());
     let signals = first.dispatcher().map(|d| d.inner.lock().signals);
-    crate::sched::stats::note_for(first.type_name(), name, objects.len(), signals)
+    platform::note_for(first.type_name(), name, objects.len(), signals)
 }
 
 /// `wait_for`; an alertable wait also ends, with STATUS_USER_APC, when the

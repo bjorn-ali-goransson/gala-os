@@ -18908,6 +18908,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
         "gala_mcp",
         "starts gala.exe (a child process) and talks to it over pipes; the protocol's own tests are gala's host tests",
     ),
+    ("closewin_test", "a child process whose window it closes (one NT process per Linux process)"),
     ("imagetrim_test", "memory pressure: gala-um's memory is the host's, never short"),
     (
         "watch_test",
