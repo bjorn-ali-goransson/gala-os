@@ -263,7 +263,7 @@ has a section under "Open items".
 | GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked |
 | SND | Sound | later | nothing yet; virtio-sound with a WAV-file check first, then WASAPI; not urgent |
 | USB | USB: xHCI, keyboards, mice and storage | in progress | xHCI and HID keyboards and mice done (polled, root ports: `usb_input`), a CDC-ECM/NCM Ethernet adapter (`usb_net`), devices plugged in and unplugged on the root ports (`nic_hotplug_test`); next device interrupts, hubs, the tablet, storage |
-| IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `install_gui`, `arm_install_to_disk`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
+| IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `arm_install_to_disk`, `install_gui`; unattended from an answer file: `install_unattended`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
 | HW | A real laptop: gala on hardware, waiting for updates | in progress | the target of IN and R8/R9 (the owner): AHCI and NVMe disks (drivers done in QEMU, step 1), USB keyboards and mice (done in QEMU, item USB), a network (a wired USB adapter, then item WF), the firmware's framebuffer, power; the owner's laptop is the first machine |
 | WF | Wi-Fi: a dynamic interface, 802.11 and the Windows APIs | in progress | layer 1 begun: with `net=dhcp` the card's address, gateway and DNS come from DHCP, and programs see them through GetAdaptersAddresses, GetAdaptersInfo and NotifyAddrChange (`dhcp_test`, `wow64_dhcp_test`), a link that goes down and comes back (`dhcp_link_test`), a renewal's new lease times (`dhcp_renew`), a USB adapter unplugged and plugged in again (`nic_hotplug_test`) and a second adapter beside the first, routes chosen by Windows' metrics (`multi_nic_test`); layer 3 begun: the WPA2-PSK supplicant's core (`kernel/wpa`: PSK, PTK, EAPOL-Key, the 4-way and group key handshakes, CCMP with its receive replay counters, keys wiped on drop), WPA3's SAE on P-256 and protected management frames (MFPC/MFPR negotiation, the IGTK, BIP-CMAC-128 with its IPN replay counter, CCMP of unicast management frames) (host tests against the standard's and the RFCs' vectors); next a static address taken away with the link, then the Windows wireless APIs, the rest of 802.11 (the MLME: scanning, association, SA Query, roaming), the card's driver through DR |
 | BR | A web browser: stock Edge | in progress | stage 1 done: chromium_version, chromium_dump (a page's script runs), chromium_https (a page from the guest's nginx over TLS) and chromium_host (a page from the host network) pass in the gate; stage 2 (a window) under way: chromium_window |
@@ -9482,10 +9482,25 @@ volume instead).
    and asks for ERASE, each step as it runs, a done or failed page;
    `install_gui`: its first boot installs from the window onto an empty
    disk, the second boots from the disk). Every step is a `setup:` line
-   and a `setup` event, whichever front end runs it. Open: installing
-   into free space, more than one disk (the kernel drives disk 0 only),
-   an answer file for unattended runs (Windows' autounattend is the
-   model).
+   and a `setup` event, whichever front end runs it. Unattended installs
+   done: an answer file, `gala-unattend.txt` (`disk = <n> | only-empty |
+   first-at-least <N> GiB`, `erase = yes`, `reboot = yes|no`;
+   `setup::answer`), read by `gala setup --answer <file>` and, at boot,
+   found by the kernel among the image's boot modules, which runs it as
+   SYSTEM; a rule matching no disk or more than one, or a disk holding
+   gala's C: or data, is refused with the reason and nothing written;
+   `reboot = yes` restarts the machine (ACTION_RESTART: 0xCF9 and the
+   keyboard controller on x86-64, PSCI on aarch64).
+   `install_unattended`: the first boot finds the answer file, installs
+   onto the empty disk with no input and restarts, the second boots from
+   the disk; `install_unattended_refused`. Open: installing into free
+   space, more than one disk (the kernel drives disk 0 only), so an
+   answer file on a second removable disk, or dropped onto a downloaded
+   image's USB stick (the kernel reads its boot modules, not the boot
+   medium's file system), is not found yet; the aarch64 twin of
+   `install_unattended`; the FADT's RESET_REG; ExitWindowsEx and
+   NtShutdownSystem for Windows programs (the restart is gala's own
+   action).
    Waiting (the owner): what installing from a USB stick needs, in order:
    a. Done: every image `cargo xtask iso` writes carries the release
       tar of its own machine (`C:\gala\release.tar`,

@@ -1,9 +1,10 @@
 //! [`Platform`] on Windows (and gala): CreateFileW and DeviceIoControl on
 //! the disk devices, and each step said to gala's kernel through
 //! GalaDesktopAction's ACTION_SETUP_STEP (kernel/src/nt/action.rs), which
-//! logs it (`setup:` lines) and emits it as a `setup` event. ntdll's
-//! GalaDesktopAction is looked up when first needed: on Windows, whose
-//! ntdll has none, the steps are only the front end's.
+//! logs it (`setup:` lines) and emits it as a `setup` event; the machine
+//! is restarted through its ACTION_RESTART. ntdll's GalaDesktopAction is
+//! looked up when first needed: on Windows, whose ntdll has none, the
+//! steps are only the front end's and a restart is not offered.
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -57,6 +58,10 @@ const REQUEST_VERSION: u32 = 1;
 const REQUEST_HEADER: usize = 40;
 const MAX_TEXT: usize = 520;
 const ACTION_SETUP_STEP: u32 = 16;
+const ACTION_RESTART: u32 = 17;
+const ERROR_NOT_SUPPORTED: u32 = 50;
+const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+const STATUS_PRIVILEGE_NOT_HELD: u32 = 0xc000_0061;
 
 type DesktopAction = unsafe extern "system" fn(*const u8, u32, *mut u8, u32, *mut u32) -> u32;
 
@@ -208,6 +213,23 @@ impl Platform for Win {
         // SAFETY: an output pointer.
         unsafe { GetSystemTimeAsFileTime(&mut t) };
         crate::install::guid_from(t, salt)
+    }
+
+    fn restart(&mut self) -> Result<(), u32> {
+        let Some(action) = self.desktop_action() else { return Err(ERROR_NOT_SUPPORTED) };
+        let mut request = [0u8; REQUEST_HEADER];
+        request[0..4].copy_from_slice(&REQUEST_VERSION.to_le_bytes());
+        request[4..8].copy_from_slice(&ACTION_RESTART.to_le_bytes());
+        let mut got = 0u32;
+        // SAFETY: GalaDesktopAction with our request and no output.
+        let status = unsafe {
+            action(request.as_ptr(), request.len() as u32, core::ptr::null_mut(), 0, &mut got)
+        };
+        match status {
+            0 => Ok(()),
+            STATUS_PRIVILEGE_NOT_HELD => Err(ERROR_PRIVILEGE_NOT_HELD),
+            _ => Err(ERROR_NOT_SUPPORTED),
+        }
     }
 
     fn note(&mut self, p: &Progress<'_>) {

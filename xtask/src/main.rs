@@ -862,6 +862,11 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // IN step 4: the release gala setup installs (INSTALL_RELEASE_TAR).
     ("install_to_disk", "target/install/release.tar", "gala"),
     ("install_gui", "target/install/release.tar", "gala"),
+    // An unattended install: the answer file on the boot medium (a boot
+    // module, C:\gala\gala-unattend.txt), which the kernel finds.
+    ("install_unattended", "target/install/release.tar", "gala"),
+    ("install_unattended", "user/setup/unattend/install/gala-unattend.txt", "gala"),
+    ("install_unattended_refused", "user/setup/unattend/refuse/gala-unattend.txt", "gala"),
     // IN step 4b: the start menu's "Install gala" (its tile is there when
     // the release is), the graphical installer.
     ("install_from_menu", "target/install/release.tar", "gala"),
@@ -6934,6 +6939,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "boot_from_disk",
     "install_to_disk",
     "install_gui",
+    "install_unattended",
     // A framebuffer to show the installer's windows (XTASK_SHOTS).
     "office_install_gui",
     // A framebuffer for Word's and Excel's windows (XTASK_SHOTS).
@@ -10976,6 +10982,42 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "persist: formatted the disk",
             "desktop: session 1 is live",
             "xtask: screen ok",
+        ],
+    },
+    Scenario {
+        // IN step 4: an unattended install. The first boot (from a CD
+        // whose image carries an answer file, gala-unattend.txt: the
+        // only empty disk, erase = yes, reboot = yes) installs with no
+        // input: the kernel finds the answer file and runs `gala setup
+        // --answer` as SYSTEM, which picks the empty 512 MiB disk,
+        // installs and restarts the machine (EARLIER_RESTART). The last
+        // boot is from the disk alone and ends on the desktop with C: in
+        // partition 2, as install_to_disk's.
+        name: "install_unattended",
+        cmdline: "qemu_exit events=setup",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "persist: C: is partition 2 of the disk (LBA 526336",
+            "persist: formatted the disk",
+            "desktop: session 1 is live",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
+        // IN step 4: an answer file whose rule picks a disk holding
+        // gala's C: (`disk = 0`) is refused, the reason said, and
+        // nothing written (DISK_SCENARIOS: the table and partition 1 as
+        // they were).
+        name: "install_unattended_refused",
+        cmdline: "qemu_exit events=setup",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "unattended: C:\\gala\\gala-unattend.txt is on the boot medium",
+            ": answer done: C:\\gala\\gala-unattend.txt: disk = 0, erase = yes, reboot = yes",
+            ": answer failed: refused: disk = 0 picks disk 0, which holds gala's C: (this machine \
+             may run from it): not erased",
+            "gala setup: refused: disk = 0 picks disk 0, which holds gala's C:",
+            "unattended: gala setup --answer ended: Exit(4)",
         ],
     },
     Scenario {
@@ -18063,6 +18105,8 @@ const FULL_SYSTEM_SCENARIOS: &[&str] = &[
     "install_to_disk",
     "install_gui",
     "install_from_menu",
+    "install_unattended",
+    "install_unattended_refused",
     "office_install",
     "office_install_gui",
     "office_install_local",
@@ -19089,6 +19133,8 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("install_to_disk", "a disk and two boots (the installer, then the installed disk)"),
     ("install_gui", "a disk, two boots and the installer's window on a screen"),
     ("install_from_menu", "a disk, and the start menu and UAC's prompt on a screen"),
+    ("install_unattended", "a disk, two boots and a restart of the machine"),
+    ("install_unattended_refused", "a disk"),
     ("linux_menu", "needs a screen (the start menu) and Linux programs (no LX in gala-um yet)"),
     ("tray_test", "needs a screen (the notification area is on the taskbar)"),
     ("d2d1_window", "needs a screen (a window drawn with Direct2D)"),
@@ -24091,6 +24137,7 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("wasm_cmd", CMD_PROMPT_SCREEN),
     ("install_to_disk", DESKTOP_AT_BOOT_SCREEN),
     ("install_gui", DESKTOP_AT_BOOT_SCREEN),
+    ("install_unattended", DESKTOP_AT_BOOT_SCREEN),
     (
         // The start menu's "Install gala" (see the scenario): Win, typing
         // in the menu's search, Enter; UAC's prompt (its band, as in
@@ -26307,6 +26354,44 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         earlier_fail: false,
     },
     DiskScenario {
+        // Empty: the answer file's `only-empty` picks it in the first
+        // boot, which ends by restarting the machine (EARLIER_RESTART).
+        name: "install_unattended",
+        size: 512 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "unattended: C:\\gala\\gala-unattend.txt is on the boot medium",
+            ": answer done: C:\\gala\\gala-unattend.txt: disk = only-empty, erase = yes, reboot = yes",
+            ": disks noted (disk 0): disk 0: 512 MiB, Virtio Block Device, empty",
+            ": confirm noted (disk 0): disk 0 (512 MiB, Virtio Block Device) will be erased, all \
+             of it: confirmed by the answer file (disk = only-empty)",
+            ": release done: release C:\\gala\\release.tar: ",
+            ": partition done (disk 0): disk partitioned: EFI system partition 256 MiB",
+            ": esp done (disk 0): EFI system partition written: FAT32",
+            ": flush done (disk 0): disk flushed",
+            ": done done (disk 0): done: disk 0 boots gala",
+            ": reboot started (disk 0): restarting the machine to boot from disk 0",
+            "power: pid ",
+            " restarts the machine (C: written back)",
+        ]],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // gala's C: partition on it (persist_partition's layout): the
+        // answer file's `disk = 0` is refused, and the table and
+        // partition 1 stay as written (C:, partition 2, is formatted by
+        // the boot itself, as a disk with gala's C: is).
+        name: "install_unattended_refused",
+        size: 64 << 20,
+        host_mib: None,
+        setup: persist_partition_setup,
+        check: persist_partition_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
         // Made by `boot_disk` from the scenario's image (setup is not used).
         name: "boot_from_disk",
         size: BOOT_DISK_SIZE,
@@ -26524,7 +26609,15 @@ fn partition_test_check(image: &[u8]) -> Result {
 /// `install_to_disk`'s by `gala setup` in its first boot (from its own
 /// CD image, `earlier-install_to_disk`).
 /// Their ARM64 twins too (`arm_install_to_disk`: `boots_from_disk`).
-const DISK_BOOT_SCENARIOS: &[&str] = &["boot_from_disk", "install_to_disk", "install_gui"];
+const DISK_BOOT_SCENARIOS: &[&str] =
+    &["boot_from_disk", "install_to_disk", "install_gui", "install_unattended"];
+
+/// Disk scenarios whose earlier boots end by restarting the machine (an
+/// unattended install's `reboot = yes`): QEMU's `-no-reboot` makes the
+/// reset its end, with status 0 rather than isa-debug-exit's (their
+/// expected lines name the kernel's `power:` line, which tells a restart
+/// asked for from a triple fault's reset).
+const EARLIER_RESTART: &[&str] = &["install_unattended"];
 
 /// Whether scenario `name` (or the x64 scenario it is a twin of) is one
 /// of DISK_BOOT_SCENARIOS.
@@ -27055,7 +27148,13 @@ fn boot_earlier(
         let kept = iso.with_extension(format!("boot{}.serial.log", n + 1));
         let _ = fs::write(&kept, &serial);
         let missing: Vec<&str> = expect.iter().copied().filter(|e| !serial.contains(e)).collect();
-        let want = if d.earlier_fail { QEMU_EXIT_FAILURE } else { QEMU_EXIT_SUCCESS };
+        let want = if d.earlier_fail {
+            QEMU_EXIT_FAILURE
+        } else if EARLIER_RESTART.contains(&d.name) {
+            0
+        } else {
+            QEMU_EXIT_SUCCESS
+        };
         if status.and_then(|s| s.code()) != Some(want) || !missing.is_empty() {
             return Err(format!(
                 "boot {} of {} failed (lacks {missing:?}; serial log: {})",

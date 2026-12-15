@@ -83,6 +83,12 @@ pub enum Step {
     Done = 7,
     /// The user cancelled: nothing was written.
     Cancelled = 8,
+    /// The answer file of an unattended install read (`crate::answer`),
+    /// or its rule refused.
+    Answer = 9,
+    /// The machine restarted after an unattended install (`reboot =
+    /// yes`).
+    Reboot = 10,
 }
 
 impl Step {
@@ -101,6 +107,8 @@ impl Step {
             Step::Flush => "Flushing the disk",
             Step::Done => "Done",
             Step::Cancelled => "Cancelled",
+            Step::Answer => "Reading the answer file",
+            Step::Reboot => "Restarting the machine",
         }
     }
 }
@@ -161,6 +169,9 @@ pub trait Platform {
     fn guid(&mut self, salt: u64) -> [u8; 16];
     /// Says `p` to the system (gala's log and event stream).
     fn note(&mut self, p: &Progress<'_>);
+    /// Restarts the machine (an unattended install's `reboot = yes`).
+    /// On gala it does not return; Err is why it cannot.
+    fn restart(&mut self) -> Result<(), u32>;
 }
 
 /// `\\.\PhysicalDrive<disk>`.
@@ -576,6 +587,8 @@ pub(crate) mod tests {
         /// The STORAGE_DEVICE_DESCRIPTOR a disk answers with.
         pub(crate) descriptors: BTreeMap<u32, Vec<u8>>,
         pub(crate) release: Option<Vec<u8>>,
+        /// Other files by path (an answer file).
+        pub(crate) files: BTreeMap<String, Vec<u8>>,
         pub(crate) denied: bool,
         /// An IOCTL that fails, and with what.
         pub(crate) failing: Option<(u32, u32)>,
@@ -586,6 +599,9 @@ pub(crate) mod tests {
         pub(crate) esp: BTreeMap<u64, Vec<u8>>,
         pub(crate) flushed: Vec<String>,
         pub(crate) notes: Vec<String>,
+        /// Restarts asked for, and the error one fails with.
+        pub(crate) restarts: u32,
+        pub(crate) restart_error: Option<u32>,
     }
 
     impl Platform for Fake {
@@ -593,7 +609,7 @@ pub(crate) mod tests {
         fn read_file(&mut self, path: &str) -> Result<Vec<u8>, u32> {
             match (&self.release, path) {
                 (Some(r), DEFAULT_RELEASE) => Ok(r.clone()),
-                _ => Err(2),
+                _ => self.files.get(path).cloned().ok_or(2),
             }
         }
         fn open(&mut self, path: &str) -> Result<usize, u32> {
@@ -663,6 +679,24 @@ pub(crate) mod tests {
         fn note(&mut self, p: &Progress<'_>) {
             self.notes.push(std::format!("{:?} {:?} {}", p.step, p.state, p.text));
         }
+        fn restart(&mut self) -> Result<(), u32> {
+            self.restarts += 1;
+            self.restart_error.map_or(Ok(()), Err)
+        }
+    }
+
+    /// A DRIVE_LAYOUT_INFORMATION_EX of `style` with a partition of each
+    /// type (1 MiB each).
+    pub(crate) fn layout_with(style: u32, kinds: &[[u8; 16]]) -> Vec<u8> {
+        let mut l = vec![0u8; LAYOUT_HEADER + PARTITION * kinds.len()];
+        l[0..4].copy_from_slice(&style.to_le_bytes());
+        l[4..8].copy_from_slice(&(kinds.len() as u32).to_le_bytes());
+        for (i, kind) in kinds.iter().enumerate() {
+            let at = LAYOUT_HEADER + i * PARTITION;
+            l[at + 16..at + 24].copy_from_slice(&(1u64 << 20).to_le_bytes());
+            l[at + 32..at + 48].copy_from_slice(kind);
+        }
+        l
     }
 
     pub(crate) fn release() -> Vec<u8> {

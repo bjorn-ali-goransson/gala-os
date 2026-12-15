@@ -484,10 +484,18 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         summary: "install gala onto a disk (everything on it is lost)",
-        more: "With no disk, in a console, it lists the disks and asks which, then for ERASE typed out (the start menu's \"Install gala\").",
+        more: "With no disk, in a console, it lists the disks and asks which, then for ERASE typed out (the start menu's \"Install gala\"). With --answer (and no disk or --erase) an answer file says which disk and confirms the erasure: an unattended install (gala-unattend.txt).",
         args: &[
             arg("disk", Kind::Number, "the disk's number"),
             arg("erase", Kind::Flag, "say that the whole disk may be erased"),
+            shown(
+                opt(
+                    "answer",
+                    Kind::Value,
+                    "an answer file: which disk (by number, only-empty or first-at-least N GiB), erase = yes, reboot",
+                ),
+                "<file>",
+            ),
             shown(
                 opt("from", Kind::Value, "the release tar (else C:\\gala\\release.tar)"),
                 "<release.tar>",
@@ -924,7 +932,7 @@ mod tests {
             u("install"),
             "install <id> [--version v] [--source dir] [--location dir] [--scope user|machine]"
         );
-        assert_eq!(u("setup"), "setup <disk> --erase [--from <release.tar>]");
+        assert_eq!(u("setup"), "setup <disk> --erase [--answer <file>] [--from <release.tar>]");
     }
 
     #[test]

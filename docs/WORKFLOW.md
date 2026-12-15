@@ -965,6 +965,10 @@ image, what the image must hold afterwards).
   is in `EARLIER_SCREEN` (by scenario; the last boot's stays in
   `SCREEN_SCENARIOS`): `install_gui` drives the installer's window in
   its first boot and checks the desktop the disk boots to in its last.
+  An earlier boot that ends by restarting the machine (an unattended
+  install's `reboot = yes`) is in `EARLIER_RESTART`: QEMU's `-no-reboot`
+  turns the reset into its exit with status 0, so its lines must name
+  the kernel's `power:` line (a triple fault resets the machine too).
 - `persist` keeps C: on the disk, files' contents in its data area (a
   disk-backed C:, ARCHITECTURE "A disk-backed C:"): a scenario that
   writes more than the VM's memory (`volume_test`, `memload_test`,
@@ -2149,6 +2153,16 @@ file=...,format=raw` under SeaBIOS and OVMF and as `usb-storage` behind
 To try a new program: `cargo xtask iso --file path/to/app.exe
 run=app.exe "args=..."` and boot it with QEMU (`-cpu max`), then follow
 the ledger and the program's own error messages.
+
+An image that installs itself with no questions (ROADMAP IN step 4,
+ARCHITECTURE "Installing gala onto a disk"): `cargo xtask iso --file
+path/to/gala-unattend.txt` (the file must have that name: the kernel
+finds it among the boot modules and runs `gala setup --answer` at
+boot). It erases the disk its `disk =` rule picks once booted, so keep
+such an image away from machines whose disks matter; the rule refuses
+any disk with partitions on it. Writing the file onto a stick made
+from another image does nothing: the sealed limine.conf names the
+modules.
 
 ### Signed images
 

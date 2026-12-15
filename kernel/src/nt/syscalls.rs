@@ -9197,6 +9197,7 @@ fn gala_desktop_action(call: &mut Call<'_>) -> NtStatus {
     let caller = action::Caller {
         pid: call.process.id as u32,
         level: call.process.integrity_level(),
+        elevated: call.process.elevated(),
         token,
         desk: call.process.desk.clone(),
     };

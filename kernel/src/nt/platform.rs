@@ -355,6 +355,13 @@ pub trait Firmware {
     fn smbios() -> Option<Smbios> {
         None
     }
+    /// Whether `restart` restarts the machine (none by default: gala-um
+    /// and the browser have no machine of their own to restart).
+    fn restart_offered() -> bool {
+        false
+    }
+    /// Restarts the machine: it does not return where `restart_offered`.
+    fn restart() {}
 }
 
 /// HTTP the host carries (nt::hosthttp): the browser's fetch. Not
@@ -693,6 +700,14 @@ pub fn text_input(session: u32, wanted: bool) {
 #[inline]
 pub fn smbios() -> Option<Smbios> {
     <P as Firmware>::smbios()
+}
+#[inline]
+pub fn restart_offered() -> bool {
+    <P as Firmware>::restart_offered()
+}
+#[inline]
+pub fn restart() {
+    <P as Firmware>::restart()
 }
 
 #[inline]

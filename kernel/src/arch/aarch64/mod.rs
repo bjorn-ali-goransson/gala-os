@@ -34,6 +34,7 @@ pub mod paging;
 pub mod pci_config;
 pub mod percpu;
 pub mod port;
+pub mod power;
 pub mod ps2;
 pub mod psci;
 pub mod qemu;

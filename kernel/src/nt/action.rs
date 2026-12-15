@@ -66,6 +66,13 @@ pub const ACTION_INSTALL_PROGRESS: u32 = 15;
 /// none); the text what the step says. Logged (`setup:`) and a `setup`
 /// event; nothing else (ARCHITECTURE "Installing gala onto a disk").
 pub const ACTION_SETUP_STEP: u32 = 16;
+/// Restarts the machine (an unattended install's `reboot = yes`,
+/// user/setup's `answer`): for an elevated caller (an administrator's
+/// full token, SYSTEM), else STATUS_PRIVILEGE_NOT_HELD; C: is written
+/// back first, the restart logged (`power:`) and a `restart` event
+/// (`process`). STATUS_NOT_SUPPORTED where the platform cannot restart
+/// (gala-um, the browser). On success it does not return.
+pub const ACTION_RESTART: u32 = 17;
 
 /// The installer's steps by their numbers (user/setup's `Step`).
 pub fn setup_step_name(step: i32) -> Option<&'static str> {
@@ -78,6 +85,8 @@ pub fn setup_step_name(step: i32) -> Option<&'static str> {
         6 => "flush",
         7 => "done",
         8 => "cancelled",
+        9 => "answer",
+        10 => "reboot",
         _ => return None,
     })
 }
@@ -163,6 +172,31 @@ fn setup_step_noted(pid: u32, r: &Request) -> Result<(), NtStatus> {
         ),
     );
     Ok(())
+}
+
+/// ACTION_RESTART for `caller`: returns only when the machine is not
+/// restarted (why, as a status).
+fn restart(caller: &Caller) -> Result<(), NtStatus> {
+    let pid = caller.pid;
+    if !caller.elevated {
+        crate::warn!("power: pid {pid} asked to restart the machine and is not elevated: refused");
+        return Err(NtStatus::PRIVILEGE_NOT_HELD);
+    }
+    if !super::platform::restart_offered() {
+        crate::warn!("power: pid {pid} asked to restart the machine: this platform cannot");
+        return Err(NtStatus::NOT_SUPPORTED);
+    }
+    crate::events::emit(
+        crate::events::Category::Process,
+        "restart",
+        format_args!(r#""pid":{pid}"#),
+    );
+    // What programs wrote is on the disk before the machine goes.
+    super::persist::flush(super::persist::Cause::Shutdown);
+    crate::info!("power: pid {pid} restarts the machine (C: written back)");
+    super::platform::restart();
+    crate::error!("power: the machine did not restart");
+    Err(NtStatus::NOT_SUPPORTED)
 }
 
 /// The list outputs' version and header size.
@@ -257,6 +291,8 @@ pub fn window_action(r: &Request) -> Result<Option<Action>, NtStatus> {
 pub struct Caller {
     pub pid: u32,
     pub level: u32,
+    /// Its primary token is elevated (ACTION_RESTART's check).
+    pub elevated: bool,
     pub token: Option<super::object::ObjectRef>,
     pub desk: crate::mm::heap::KArc<super::session::Desk>,
 }
@@ -352,6 +388,7 @@ pub fn run(
             desktop::linux_progress(&caller.desk.shell, name.as_bytes(), state, percent)?;
         }
         ACTION_SETUP_STEP => setup_step_noted(caller.pid, r)?,
+        ACTION_RESTART => restart(caller)?,
         ACTION_INSTALL_PROGRESS => {
             let mut id = [0u8; MAX_ID];
             let id = ascii(&r.text, &mut id).ok_or(NtStatus::INVALID_PARAMETER)?;
@@ -1145,10 +1182,10 @@ mod tests {
         let r = Request::parse(&request(ACTION_SETUP_STEP, 0, [3, 3, -1, 2], "")).unwrap();
         assert_eq!(said(&r, "cannot read x").unwrap(), "release failed (error 2): cannot read x");
         // Every step and state user/setup sends has its name; no others.
-        assert!((1..=8).all(|s| setup_step_name(s).is_some()));
-        assert_eq!((setup_step_name(0), setup_step_name(9)), (None, None));
+        assert!((1..=10).all(|s| setup_step_name(s).is_some()));
+        assert_eq!((setup_step_name(0), setup_step_name(11)), (None, None));
         assert!((0..=3).all(|s| setup_state_name(s).is_some()));
-        let r = Request::parse(&request(ACTION_SETUP_STEP, 0, [9, 0, 0, 0], "")).unwrap();
+        let r = Request::parse(&request(ACTION_SETUP_STEP, 0, [11, 0, 0, 0], "")).unwrap();
         assert_eq!(said(&r, "").err(), Some(NtStatus::INVALID_PARAMETER));
         // Text as UTF-8, an unpaired surrogate replaced, cut where full.
         let mut buf = [0u8; 8];

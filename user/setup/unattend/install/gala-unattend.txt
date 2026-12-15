@@ -1,0 +1,5 @@
+# install_unattended's answer file (gala's format: user/setup/src/answer.rs).
+# The one empty disk, its erasure confirmed, a restart after.
+disk = only-empty
+erase = yes
+reboot = yes

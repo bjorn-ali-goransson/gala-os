@@ -12430,8 +12430,53 @@ as `\\.\PhysicalDrive<n>` needs.
   anything is chosen; the disks listed; a disk's number; ERASE typed
   out; Enter alone cancels either) and ends with `press Enter to
   close.`.
-- Exit codes, both front ends: 0, 1 usage (the command), 4 failed, 6
-  needs an administrator, 7 cancelled.
+- **Unattended** (`setup::answer`; Windows Setup's autounattend.xml on
+  its medium is the model, not the format): `gala setup --answer <file>
+  [--from <release.tar>]` installs as the answer file says, with no
+  questions. The file is `gala-unattend.txt`, lines of `key = value`
+  (blank lines and `#` comments skipped; keys lower case, values any
+  case):
+  - `disk` (required): `<n>` (`\\.\PhysicalDrive<n>`), `only-empty` (the
+    one disk without partitions) or `first-at-least <N> GiB` (the
+    lowest-numbered disk of at least N GiB);
+  - `erase` (required): `yes`, the erasure confirmed;
+  - `reboot` (optional, `no` by default): `yes` restarts the machine
+    after the install.
+  A key not listed, a key twice or a line with no `=` refuses the whole
+  file with its line. The steps: `Answer` (the file read and checked,
+  its words in the `answer done` report), the disks listed (`Disks`),
+  the rule applied, `Confirm` noted (the erasure, "confirmed by the
+  answer file (<rule>)"), then the install's own steps, then `Reboot`.
+  The disk is chosen before the release is read, so a refusal is what
+  is said whatever else is missing. **Refused** (`answer failed:
+  refused: <rule> ...`, exit 4, nothing written) when the rule matches
+  no disk, when `only-empty` matches more than one, and when the disk it
+  picks holds gala's C: (the machine may run from it) or any partition
+  (someone's data): an answer file installs only onto an empty disk,
+  and `first-at-least` never skips a full disk to take the next one.
+  Never erased: a disk the rule does not pick unambiguously.
+- **At boot**: the kernel looks for a boot module named
+  `gala-unattend.txt` (`run_answer_file`, before the `run=` programs):
+  an image made with one (`cargo xtask iso --file
+  <dir>/gala-unattend.txt`: C:\gala\gala-unattend.txt) runs `gala.exe
+  setup --answer C:\gala\gala-unattend.txt` as SYSTEM and waits for it
+  (an `unattended:` line and event before, its exit after). A release
+  carries no answer file, so the installed disk's boots never install
+  again; nor does a file a program leaves on C:, which is not a boot
+  module.
+- **The restart** (`reboot = yes`): GalaDesktopAction's ACTION_RESTART
+  (`nt::action`), for an elevated caller only (an administrator's full
+  token, SYSTEM; else STATUS_PRIVILEGE_NOT_HELD), writes C: back
+  (`persist::flush`), logs `power: pid P restarts the machine`, emits
+  a `restart` event and calls the platform's `Firmware::restart`: on
+  x86-64 the Reset Control Register (port 0xCF9, a hard reset), then
+  the keyboard controller's reset pulse (`arch::power`); on aarch64
+  PSCI's SYSTEM_RESET. gala-um and the browser offer none
+  (STATUS_NOT_SUPPORTED, the install's `reboot failed` says to restart
+  by hand). Under xtask's QEMU (`-no-reboot`) the reset ends the run
+  with status 0 (`EARLIER_RESTART`).
+- Exit codes, both front ends: 0, 1 usage (the command), 4 failed (an
+  answer file's refusal too), 6 needs an administrator, 7 cancelled.
 - **From the desktop** (ROADMAP IN step 4b): the start menu's "Install
   gala" tile (`desktop::INSTALL_GALA`), whose path is
   `C:\gala\release.tar`, so it is listed only on an image that carries
@@ -12451,16 +12496,32 @@ as `\\.\PhysicalDrive<n>` needs.
   alone: Win, "install gala", Enter, Y at UAC's prompt, then the same
   pages; the `setup` events checked; the disk then holds a GPT whose
   first partition is the EFI system partition); `install_to_disk` (the
-  command, `gala setup 0 --erase`, then the boot from the disk) and its
-  ARM64 twin `arm_install_to_disk` (the same on QEMU `virt` with
-  aarch64's release, `INSTALL_RELEASE_TAR_AARCH64`, its last boot from
-  the disk's `EFI/BOOT/BOOTAA64.EFI`).
+  command, `gala setup 0 --erase`, then the boot from the disk);
+  `arm_install_to_disk`, its ARM64 twin, the same on QEMU `virt` with
+  aarch64's release (`INSTALL_RELEASE_TAR_AARCH64`), its last boot from
+  the disk's `EFI/BOOT/BOOTAA64.EFI`; `install_unattended` (the first
+  boot's image carries an answer file, `only-empty`, `reboot = yes`:
+  the kernel runs `gala setup --answer`, which installs onto the empty
+  512 MiB disk and restarts the machine; the last boot is from the disk
+  alone, to the desktop); `install_unattended_refused` (`disk = 0` on a
+  disk holding gala's C: partition: refused with the reason, the table
+  and the EFI system partition unchanged). `cargo test -p setup` covers
+  the answer file's reading and each rule's choice, ambiguity and
+  refusals on a machine in memory.
   `cargo test -p setup` reads the FAT32 back with its own reader and with
   mtools' `mtype` where the host has it.
 - Limits: the whole disk only (no free-space install), one disk the
   kernel drives (`\\.\PhysicalDrive0`: an installer booted from a USB
   stick sees the machine's disk as disk 0 only while the stick is not a
-  disk gala drives), no answer file for unattended runs.
+  disk gala drives). An answer file is found only among the image's
+  boot modules: the kernel reads neither the boot medium's own file
+  system (a file dropped on a downloaded image's USB stick is not seen;
+  its sealed limine.conf names the modules) nor a second removable disk
+  (it drives disk 0 only); `only-empty` means no partition table
+  entries, so once more disks are driven the disk the answer file came
+  from must be left out (a FAT "superfloppy" stick has none). On
+  x86-64 the FADT's RESET_REG is not read (0xCF9 and the keyboard
+  controller only).
 
 ### C: kept on the disk
 
