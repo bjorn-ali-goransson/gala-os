@@ -10921,10 +10921,47 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   as an address change, and restarts the DHCP client: on the way down
   so that the lease goes at once (`net: dhcp: lease lost`), as Windows
   releases a DHCP address when the cable is pulled, on the way up so
-  that it asks again at once. A static address stays through a link
-  that goes down (Windows takes it away while the media is
-  disconnected: not copied yet). The interface records carry the link
+  that it asks again at once. The interface records carry the link
   (`dhcp_link_test`: QEMU's `set_link` under a pending NotifyAddrChange).
+  **A static address goes with the link** (`static_link_test`, a
+  virtio-net card on QEMU's user network without `net=dhcp`): on the
+  way down `tend_link` takes the card's configured address, prefix and
+  gateway off its interface and keeps them in `Nic::held`; on the way
+  up it puts them back. While held the card is in the interface records
+  down and without an address, gateway or DNS server, so
+  GetAdaptersAddresses lists the adapter IfOperStatusDown with no
+  unicast address, GetIpAddrTable and GetUnicastIpAddressTable have no
+  row for it, the card has no route, and a socket bound to the address
+  is as through a lost lease; each change is an address change, so
+  NotifyAddrChange completes at both. What Microsoft documents: on
+  Windows XP and Server 2003 the stack deletes all an interface's IP
+  addresses on a media-sense disconnect and hides the interface; on
+  Vista and later it no longer hides the disconnected interface
+  (DisableMediaSense, RestoreMediaSense), and GetIpAddrTable "returns
+  only valid IPv4 addresses", an address on a disconnected interface
+  being one that is "not valid for use" (GetIpAddrTable's remarks).
+  What it does not say for Vista and later is whether the address is
+  deleted or kept and only left out; gala's reading, the conservative
+  one, is that a program sees no address on the disconnected adapter
+  anywhere (the interface still listed, down) and the configured one
+  again once the link is back, which is what the documented tables show
+  either way. Not modelled: MIB_IPADDR_DISCONNECTED (wType 0x8), which
+  would only mark a row gala never lists. Held across a handover: no
+  (the carried configuration is the address on the card, none while
+  held; the next kernel puts its own static address on and takes it
+  off again at its first poll if the link is still down). A held
+  address still belongs to its card: a USB adapter adopted meanwhile
+  does not take the static 10.0.2.15 (`static_taken` counts held ones).
+  **Invariant: the static address is on one card or held by one, never
+  both and never on two cards**, so a link that comes back never puts
+  on an address another card holds (host test
+  `a_static_address_goes_with_the_link`); a
+  card unplugged forgets what it held (adopted again, it is configured
+  afresh). Logged `net: the static address A/P is taken off interface
+  N while its link is down` and `net: the static address A/P is back on
+  interface N, gateway G`, with `static held` and `static restored`
+  events (`index`, `address`, `prefix`); the state dump says `static,
+  held while the link is down`.
 - **Cards that come and go** (ROADMAP WF layer 1): each poll reads every
   USB Ethernet adapter in use with its id and link in one look
   (`usb::net_states`, so an unplugged adapter is seen gone, never as a
@@ -11418,7 +11455,16 @@ aliases "Loopback Pseudo-Interface 1" and, by slot, "Ethernet",
 record's speed as TransmitLinkSpeed and ReceiveLinkSpeed),
 GetUnicastIpAddressTable (IPv4 rows; none for AF_INET6),
 GetAnycastIpAddressTable (empty), FreeMibTable (tables from the process
-heap), ConvertInterfaceLuidToNameW/NameToLuidW (`loopback_0`,
+heap), GetIpAddrTable (the older interface-to-address table: one
+MIB_IPADDRROW per interface with an address, loopback's included, its
+mask, broadcast address (the subnet's, all host bits set: gala's
+choice, Microsoft documents only that Windows' is not the proper
+value), reassembly
+size 65535 and wType MIB_IPADDR_PRIMARY, with MIB_IPADDR_DYNAMIC for a
+DHCP address; sorted by address in network byte order when bOrder is
+set; a null size pointer ERROR_INVALID_PARAMETER, too small or no
+buffer ERROR_INSUFFICIENT_BUFFER with the bytes needed;
+`static_link_test`), ConvertInterfaceLuidToNameW/NameToLuidW (`loopback_0`,
 `ethernet_32768`), ConvertInterfaceLuidToIndex/IndexToLuid;
 ConvertLengthToIpv4Mask is computed; GetAdaptersInfo (`adapters.rs`,
 IP_ADAPTER_INFO in the caller's width, held to the SDK's offsets for

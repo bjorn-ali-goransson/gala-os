@@ -958,6 +958,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("dhcp_link_test", "ntdll.dll", "Windows/System32"),
     ("dhcp_link_test", "kernel32.dll", "Windows/System32"),
     ("dhcp_link_test", "iphlpapi.dll", "Windows/System32"),
+    ("static_link_test", "ntdll.dll", "Windows/System32"),
+    ("static_link_test", "kernel32.dll", "Windows/System32"),
+    ("static_link_test", "iphlpapi.dll", "Windows/System32"),
     ("nic_hotplug_test", "ntdll.dll", "Windows/System32"),
     ("nic_hotplug_test", "kernel32.dll", "Windows/System32"),
     ("nic_hotplug_test", "iphlpapi.dll", "Windows/System32"),
@@ -4088,6 +4091,7 @@ const USER_PROGRAMS: &[&str] = &[
     "iphlpapi_test",
     "dhcp_test",
     "dhcp_link_test",
+    "static_link_test",
     "nic_hotplug_test",
     "multi_nic_test",
     "afd_poll_test",
@@ -9882,6 +9886,27 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "net: link up",
             "dhcp_link_test: back with 10.0.3.15/24",
             "dhcp_link_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // WF layer 1: the static address (no net=dhcp) taken away while
+        // the card's link is down and put back when it returns, as
+        // Windows' media sense does (`LINK_STEPS` takes the link down and
+        // up through the monitor when the program says it waits; a
+        // virtio-net card on QEMU's user network, `CARD_SCENARIOS`).
+        name: "static_link_test",
+        cmdline: "qemu_exit run=static_link_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "static_link_test: static 10.0.2.15/24; waiting for the link to go down",
+            "net: link down (interface 2)",
+            "net: the static address 10.0.2.15/24 is taken off interface 2 while its link is down",
+            "static_link_test: link down; waiting for it to come back",
+            "net: link up (interface 2)",
+            "net: the static address 10.0.2.15/24 is back on interface 2, gateway 10.0.2.2",
+            "static_link_test: back with 10.0.2.15/24 gateway 10.0.2.2",
+            "static_link_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -19172,6 +19197,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("usb_dhcp_link", "needs xHCI and a USB network adapter"),
     ("nic_hotplug_test", "needs xHCI and a USB network adapter, unplugged through QEMU's monitor"),
     ("multi_nic_test", "needs two network cards, one plugged in through QEMU's monitor"),
+    ("static_link_test", "needs a network card whose link QEMU's monitor takes down (set_link)"),
     ("gala_cli", "needs a screen (shasha) and child processes"),
     ("console_window", "needs a screen (the console window is on the desktop)"),
     ("start_menu", "needs a screen (the start menu is on the desktop)"),
@@ -25762,10 +25788,11 @@ const NO_I8042_SCENARIOS: &[&str] = &["no_i8042", "usb_input"];
 /// between (the kernel drives none).
 const USB_INPUT_SCENARIOS: &[&str] = &["usb_input"];
 
-/// Scenarios that get a virtio-net card on QEMU's user network and no
-/// client: the card is found and set up, nothing connects
-/// (`add_card`).
-const CARD_SCENARIOS: &[&str] = &["arm_boot"];
+/// Scenarios that get a virtio-net card on QEMU's user network (`n0`,
+/// 10.0.2.0/24, the kernel's static address's) and no client: the card
+/// is found and set up, nothing connects (`add_card`); `LINK_STEPS` may
+/// take its link down.
+const CARD_SCENARIOS: &[&str] = &["arm_boot", "static_link_test"];
 
 /// A virtio-net card on QEMU's user network, nothing forwarded to it.
 fn add_card(cmd: &mut Command) {
@@ -25797,6 +25824,7 @@ const DHCP_SCENARIOS: &[&str] = &[
 const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[
     ("dhcp_link_test", DHCP_LINK_STEPS),
     ("usb_dhcp_link", DHCP_LINK_STEPS),
+    ("static_link_test", STATIC_LINK_STEPS),
     ("nic_hotplug_test", NIC_HOTPLUG_STEPS),
     ("multi_nic_test", MULTI_NIC_STEPS),
 ];
@@ -25854,6 +25882,13 @@ const NIC_HOTPLUG_STEPS: &[(&str, &str)] = &[
 const DHCP_LINK_STEPS: &[(&str, &str)] = &[
     ("dhcp_link_test: lease 10.0.3.15/24; waiting for the link to go down", "set_link n0 off"),
     ("dhcp_link_test: link down; waiting for it to come back", "set_link n0 on"),
+];
+
+/// user/static_link_test's steps: the link down under the static
+/// address, then back.
+const STATIC_LINK_STEPS: &[(&str, &str)] = &[
+    ("static_link_test: static 10.0.2.15/24; waiting for the link to go down", "set_link n0 off"),
+    ("static_link_test: link down; waiting for it to come back", "set_link n0 on"),
 ];
 
 /// Sends `command` to the monitor at `socket` and returns its reply (QEMU

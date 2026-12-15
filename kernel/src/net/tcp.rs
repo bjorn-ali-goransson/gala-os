@@ -457,6 +457,10 @@ pub(super) struct Nic {
     lease: Option<super::dhcp::Lease>,
     /// Whether its link was up at the last poll (`tend_link`).
     link: bool,
+    /// Its static address, prefix and gateway, taken off while its link
+    /// is down and put back when it returns (`tend_link`: Windows' media
+    /// sense); None with the address on, or with DHCP.
+    held: Option<([u8; 4], u8, Option<[u8; 4]>)>,
     /// The USB adapter it drives (`usb::net_states`' id; None: a
     /// virtio-net card, or an adapter unplugged).
     usb: Option<u32>,
@@ -501,6 +505,47 @@ impl Nic {
         self.ip = ip;
         self.prefix = if ip.is_some() { prefix } else { 0 };
         self.gateway = gateway;
+    }
+
+    /// Its link went down (`up` false) or came back: a static address
+    /// (no DHCP client) is taken off and held, or put back, as Windows'
+    /// media sense takes a disconnected interface's configuration away
+    /// (ARCHITECTURE "The stack", the card's link). `index`: its
+    /// interface index, for the log.
+    fn hold_static(&mut self, up: bool, index: usize) {
+        use super::dhcp::Dotted;
+        if self.dhcp.is_some() {
+            return;
+        }
+        if !up {
+            let Some(ip) = self.ip else { return };
+            let prefix = self.prefix;
+            self.held = Some((ip, prefix, self.gateway));
+            self.configure(None, 0, None);
+            log!(
+                info,
+                "net: the static address {}/{prefix} is taken off interface {index} while its link is down",
+                Dotted(ip)
+            );
+            crate::events::emit(
+                crate::events::Category::Net,
+                "static held",
+                format_args!(r#""address":"{}","prefix":{prefix},"index":{index}"#, Dotted(ip)),
+            );
+        } else if let Some((ip, prefix, gateway)) = self.held.take() {
+            self.configure(Some(ip), prefix, gateway);
+            log!(
+                info,
+                "net: the static address {}/{prefix} is back on interface {index}, gateway {}",
+                Dotted(ip),
+                Dotted(gateway.unwrap_or([0; 4]))
+            );
+            crate::events::emit(
+                crate::events::Category::Net,
+                "static restored",
+                format_args!(r#""address":"{}","prefix":{prefix},"index":{index}"#, Dotted(ip)),
+            );
+        }
     }
 }
 
@@ -1211,7 +1256,9 @@ impl Stack {
     /// what GetAdaptersAddresses shows), and restarts its DHCP client:
     /// on the way down so that its lease is given up now (Windows
     /// releases a DHCP address when the cable is pulled), on the way up
-    /// so that it asks for one at once rather than at its next retry.
+    /// so that it asks for one at once rather than at its next retry. A
+    /// static address goes with the link and comes back with it
+    /// (`hold_static`).
     /// `usb`: the USB adapters plugged in, read with their links.
     fn tend_link(&mut self, n: usize, usb: &[Adapter], changed: &mut Vec<u64>) {
         let Some(c) = self.card_mut(n) else { return };
@@ -1235,6 +1282,7 @@ impl Stack {
         if let Some(handle) = c.dhcp {
             c.iface.sockets.get_mut::<dhcpv4::Socket>(handle).reset();
         }
+        c.hold_static(up, index);
         ADDRESS_CHANGES.fetch_add(1, Ordering::AcqRel);
         let _ = changed.try_push(ADDRESS_CHANGE_TOKEN);
     }
@@ -1297,6 +1345,9 @@ impl Stack {
             ),
         );
         c.configure(None, 0, None);
+        // What it held while its link was down goes with it: adopted
+        // again, it is configured afresh (`card_came`).
+        c.held = None;
         if let Some(handle) = c.dhcp.take()
             && let smoltcp::socket::Socket::Dhcpv4(client) = c.iface.sockets.remove(handle)
         {
@@ -1383,6 +1434,7 @@ impl Stack {
                         parked: None,
                         lease: None,
                         link: false,
+                        held: None,
                         usb: None,
                         metric,
                     })
@@ -1402,9 +1454,16 @@ impl Stack {
                 }
             }
         }
-        // Another card there with the static address: this one does
-        // without (two cards cannot both be 10.0.2.15).
-        let static_taken = self.card_with(super::ADDRESS.octets()).is_some();
+        // Another card there with the static address, on it or held
+        // while its link is down: this one does without (two cards
+        // cannot both be 10.0.2.15).
+        let fixed = super::ADDRESS.octets();
+        let static_taken = self.card_with(fixed).is_some()
+            || self
+                .cards
+                .iter()
+                .flatten()
+                .any(|c| c.present() && c.held.is_some_and(|(ip, _, _)| ip == fixed));
         let dhcp_wanted = self.dhcp_wanted;
         let Some(c) = self.card_mut(n) else { return };
         c.usb = Some(a.id);
@@ -1449,6 +1508,10 @@ impl Stack {
                 super::PREFIX,
                 Some(super::GATEWAY.octets()),
             );
+            // Adopted with its link down: held until it comes up.
+            if !c.link {
+                c.hold_static(false, index);
+            }
             "the static address"
         };
         log!(
@@ -1782,13 +1845,14 @@ pub fn dump() {
         return;
     }
     /// How a card's address is configured, for the line below.
-    struct How(bool, Option<([u8; 4], u32, u64)>, Option<u32>);
+    struct How(bool, Option<([u8; 4], u32, u64)>, Option<u32>, bool);
     impl core::fmt::Display for How {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             if let Some(id) = self.2 {
                 write!(f, "usb device {id}, ")?;
             }
             match (self.0, self.1) {
+                (false, _) if self.3 => f.write_str("static, held while the link is down"),
                 (false, _) => f.write_str("static"),
                 (true, None) => f.write_str("dhcp, no lease"),
                 (true, Some((server, seconds, left))) => {
@@ -1833,7 +1897,7 @@ pub fn dump() {
             if c.ip.is_none() { " (none)" } else { "" },
             Dotted(c.gateway.unwrap_or([0; 4])),
             c.metric,
-            How(s.dhcp_wanted.is_some(), lease, c.usb)
+            How(s.dhcp_wanted.is_some(), lease, c.usb, c.held.is_some())
         );
     }
     info!("statedump: net: {changes} address changes");
@@ -1889,6 +1953,7 @@ pub fn start(
             parked: None,
             lease: None,
             link: true,
+            held: None,
             usb: usb_id,
             metric,
         })
@@ -3136,6 +3201,71 @@ mod tests {
         plugged(&[]);
         close(listener, false);
         close(udp, false);
+        testing::end();
+    }
+
+    /// A static address goes with its card's link: taken off (no
+    /// address, no route, an address change) while the link is down,
+    /// still the card's (a card plugged in meanwhile does not take it),
+    /// and back with its gateway when the link returns. Unplugged while
+    /// held, the card forgets it and is configured afresh when it comes
+    /// back.
+    #[test]
+    fn a_static_address_goes_with_the_link() {
+        let _turn = turn();
+        loopback_stack();
+        let fixed = super::super::ADDRESS.octets();
+        let link = |n: usize, a: Adapter| {
+            let mut changed = Vec::new();
+            with_stack_quiet(|s| {
+                s.tend_link(n, &[a], &mut changed);
+                Ok(())
+            })
+            .unwrap();
+            changed
+        };
+        let down = |a: Adapter| Adapter { link: false, ..a };
+        let route = |ip: [u8; 4]| with_stack_quiet(|s| s.side_to(Ip::V4(ip)));
+        plugged(&[adapter(1, A)]);
+        assert_eq!(numbers(), [(0, fixed)]);
+        assert_eq!(route([10, 0, 2, 100]), Ok(Side::Card(0)));
+
+        let before = address_changes();
+        assert!(link(0, down(adapter(1, A))).contains(&ADDRESS_CHANGE_TOKEN));
+        assert!(address_changes() > before);
+        assert_eq!(numbers(), [(0, [0; 4])]);
+        let mut out = [Ethernet::default(); MAX_CARDS];
+        ethernets(&mut out);
+        assert!(!out[0].link && !out[0].dhcp);
+        assert_eq!((out[0].gateway, out[0].dns_count), ([0; 4], 0));
+        assert_eq!(route([10, 0, 2, 100]), Err(NetError::Unreachable));
+        // A second card meanwhile: the held address is still the first's.
+        plugged(&[down(adapter(1, A)), adapter(2, B)]);
+        assert_eq!(numbers(), [(0, [0; 4]), (1, [0; 4])]);
+
+        let before = address_changes();
+        assert!(link(0, adapter(1, A)).contains(&ADDRESS_CHANGE_TOKEN));
+        assert!(address_changes() > before);
+        assert_eq!(numbers(), [(0, fixed), (1, [0; 4])]);
+        ethernets(&mut out);
+        assert_eq!(out[0].gateway, super::super::GATEWAY.octets());
+        assert_eq!(route([10, 0, 2, 100]), Ok(Side::Card(0)));
+
+        // Held, then unplugged: plugged in again with its link up, it is
+        // configured afresh.
+        link(0, down(adapter(1, A)));
+        plugged(&[adapter(2, B)]);
+        let forgot = with_stack_quiet(|s| Ok(s.card(0).is_some_and(|c| c.held.is_none())));
+        assert_eq!(forgot, Ok(true));
+        plugged(&[adapter(2, B), adapter(3, A)]);
+        assert_eq!(numbers(), [(0, fixed), (1, [0; 4])]);
+        // Adopted with its link down: held from the start.
+        plugged(&[adapter(2, B)]);
+        plugged(&[adapter(2, B), down(adapter(4, A))]);
+        assert_eq!(numbers(), [(0, [0; 4]), (1, [0; 4])]);
+        link(0, adapter(4, A));
+        assert_eq!(numbers(), [(0, fixed), (1, [0; 4])]);
+        plugged(&[]);
         testing::end();
     }
 

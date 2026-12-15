@@ -2889,6 +2889,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "static_link_test"
+version = "0.1.0"
+
+[[package]]
 name = "straddle_test"
 version = "0.1.0"
 dependencies = [
