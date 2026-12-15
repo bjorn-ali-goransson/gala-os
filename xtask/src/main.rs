@@ -264,6 +264,9 @@ const USER_DLLS: &[Dll] = &[
     Dll { package: "psapi", file: "psapi.dll", exported_as: "testpsapi.dll" },
     // iphlpapi, secur32, winhttp: what the JDK's net.dll imports.
     Dll { package: "iphlpapi", file: "iphlpapi.dll", exported_as: "testiphlpapi.dll" },
+    // wlanapi: the Native Wifi client API over the kernel's wireless
+    // interfaces (wlan_test; ROADMAP WF layer 2).
+    Dll { package: "wlanapi", file: "wlanapi.dll", exported_as: "testwlanapi.dll" },
     Dll { package: "secur32", file: "secur32.dll", exported_as: "testsecur32.dll" },
     // gala's schannel.dll: the Schannel (TLS) package behind secur32.
     Dll { package: "schannel", file: "schannel.dll", exported_as: "testschannel.dll" },
@@ -962,6 +965,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("dhcp_test", "iphlpapi.dll", "Windows/System32"),
     ("wlan_test", "ntdll.dll", "Windows/System32"),
     ("wlan_test", "kernel32.dll", "Windows/System32"),
+    ("wlan_test", "wlanapi.dll", "Windows/System32"),
     ("dhcp_link_test", "ntdll.dll", "Windows/System32"),
     ("dhcp_link_test", "kernel32.dll", "Windows/System32"),
     ("dhcp_link_test", "iphlpapi.dll", "Windows/System32"),
@@ -6961,9 +6965,6 @@ const EVENT_EXPECT: &[(&str, &[&str])] = &[
 /// Scenarios still being brought up: `cargo xtask boot-test <name>` runs
 /// them, `cargo xtask test` (and CI) does not, until they pass.
 const PENDING: &[&str] = &[
-    // WF layer 2: wlanapi's surface, written against real Windows
-    // first; gala has no wlanapi.dll yet.
-    "wlan_test",
     // BR's conformance report: a report run of hours, not a gate check.
     "chromium_wpt",
     "java_stress",
@@ -10009,12 +10010,20 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["iphlpapi_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
-        // WF layer 2: wlanapi as a program sees it (PENDING: no wlanapi.dll
-        // yet). Read-only: open, enumerate, query, scan, lists, close.
+        // WF layer 2: wlanapi as a program sees it, over the simulated
+        // adapter (`wlan=sim`: kernel/src/nt/wlan.rs). Read-only: open,
+        // enumerate, query, scan and its notification, lists, close.
         name: "wlan_test",
-        cmdline: "qemu_exit run=wlan_test.exe",
+        cmdline: "qemu_exit wlan=sim run=wlan_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["wlan_test: ok", "exited with status 0x00000000"],
+        // The interface and the scan's notification: without them the
+        // program passes with its per-interface checks skipped.
+        expect: &[
+            "info: interfaces 1 dwIndex 0",
+            "info: scan outcome: scan_complete",
+            "wlan_test: ok",
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // WF layer 1: the card's address from DHCP. QEMU's user network
@@ -19440,7 +19449,6 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ),
     ("closewin_test", "a child process whose window it closes (one NT process per Linux process)"),
     ("imagetrim_test", "memory pressure: gala-um's memory is the host's, never short"),
-    ("wlan_test", "PENDING: no wlanapi.dll yet (ROADMAP WF layer 2)"),
     (
         "watch_test",
         "hardware watchpoints: the debug registers are a processor's, and gala-um's threads are the host's (ARCHITECTURE \"Watchpoints\")",
@@ -19575,6 +19583,7 @@ const UM_FLAGS: &[(&str, &str)] = &[
     ("args", "its command line"),
     ("clock", "um --clock="),
     ("quota", "um --quota="),
+    ("wlan", "um --wlan="),
     ("calstall", "stalls the kernel's clock calibration; gala-um has none"),
 ];
 
@@ -20087,6 +20096,10 @@ fn um_command(um: &Path, s: &Scenario, options: &[String]) -> Result<Command> {
     if let Some(spec) = s.cmdline.split_whitespace().find_map(|w| w.strip_prefix("quota=")) {
         cmd.arg(format!("--quota={spec}"));
     }
+    // The wireless interfaces, as the kernel's `wlan=`.
+    if let Some(mode) = s.cmdline.split_whitespace().find_map(|w| w.strip_prefix("wlan=")) {
+        cmd.arg(format!("--wlan={mode}"));
+    }
     // Its boot modules, from user/bin (checked in) as `--module=`.
     for (dir, file_name, host) in um_modules(name, program)? {
         cmd.arg(format!("--module={dir}/{file_name}={}", host.display()));
@@ -20172,6 +20185,9 @@ const FAULT_PROGRAMS: &[&str] = &[
     "kernel32_thread_test",
     "kernel32_file_test",
     "go_hello",
+    // A failed allocation in the wireless device (a session, a
+    // notification, an answer) is a refused request, never a panic.
+    "wlan_test",
 ];
 
 /// Programs whose whole heap sweep is part of a plain `fault-test` (each
@@ -20445,6 +20461,10 @@ const SIM_PROGRAMS: &[(&str, bool)] = &[
     // for ever (seeds 29 and 50 of 64 found it before that mark). `cargo
     // xtask test` runs it under SIM_RACE_PROGRAMS' seeds.
     ("afd_poll_test", false),
+    // wlanapi's notification thread waits in the wireless device for the
+    // scan's end while the main thread waits on its event, and is let go
+    // by the main thread's unregistration (nt::wlan).
+    ("wlan_test", true),
 ];
 /// Programs `cargo xtask test` runs in the simulation under more seeds
 /// than SIM_SEEDS, because a race they once lost is rare: seeds pinned

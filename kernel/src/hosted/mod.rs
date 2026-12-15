@@ -144,6 +144,15 @@ pub fn configure_clock(spec: &str) -> Result<(), String> {
         .map_err(|item| alloc::format!("--clock={spec}: cannot use {item:?}"))
 }
 
+/// `wlan=` as on the kernel command line (um's `--wlan=`).
+pub fn configure_wlan(mode: &str) -> Result<(), String> {
+    if crate::nt::wlan::configure(mode) {
+        Ok(())
+    } else {
+        Err(alloc::format!("--wlan={mode}: not a mode (sim, off)"))
+    }
+}
+
 /// `quota=` values, as on the kernel command line (um's `--quota=`).
 pub fn configure_quota(spec: &str) -> Result<(), String> {
     crate::nt::quota::configure(spec)

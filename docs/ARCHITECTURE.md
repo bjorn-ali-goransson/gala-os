@@ -11792,6 +11792,105 @@ SOCKET values are the endpoint handles.
   address (AF_UNSPEC too, the way libuv disconnects) sends AFD the zero
   IPv4 address: no peer.
 
+### Wireless interfaces and wlanapi
+
+ROADMAP WF layer 2: what a Windows program sees of Wi-Fi, before there
+is a radio. Windows' wlanapi.dll is a client of the WLAN service
+(wlansvc) over an RPC interface that is not documented; gala's
+(`user/wlanapi`) is a client of a device of the kernel's,
+`\Device\GalaWlan` (`kernel/src/nt/wlan.rs`), which plays the service.
+The device is gala's own, as `\Device\SharedGpuResource` is: no Windows
+program opens it, only gala's DLL, with eight METHOD_BUFFERED requests
+in FILE_DEVICE_NETWORK's vendor range (functions 0x800 to 0x807):
+
+| Request | Input | Answer |
+|---|---|---|
+| ENUM_INTERFACES | - | WLAN_INTERFACE_INFO_LIST |
+| QUERY | GUID, opcode | WLAN_OPCODE_VALUE_TYPE, then the opcode's data |
+| SCAN | GUID | - (the end is notified) |
+| AVAILABLE | GUID, flags | WLAN_AVAILABLE_NETWORK_LIST |
+| BSS_LIST | GUID, has SSID, DOT11_SSID, BSS type, security | WLAN_BSS_LIST |
+| PROFILES | GUID | WLAN_PROFILE_INFO_LIST |
+| REGISTER | notification sources | the previous sources |
+| WAIT | - | one notification: source, code, GUID, data size, 16 bytes of data |
+
+The answers are wlanapi.h's structures themselves: none holds a pointer,
+so one layout serves a 32-bit caller and a 64-bit one, and the DLL only
+copies them into memory from WlanAllocateMemory (the process heap). An
+answer that does not fit is STATUS_BUFFER_TOO_SMALL with nothing written;
+the DLL asks again with four times the room, up to 1 MiB.
+
+**One open of the device is one client of the service**: a session
+with the notification sources it is registered for and a queue of
+notifications, bounded (64 sessions, 32 queued each; a full queue drops
+and counts). WlanOpenHandle opens it, and the handle a program gets is
+a number of the DLL's counted up from 1, never reused in the process
+(Windows gave the second handle a program opened the value 2, measured),
+so a stale or made-up handle is ERROR_INVALID_HANDLE. The kernel's
+statuses become wlanapi's errors in the DLL: STATUS_NOT_FOUND (no such
+interface) ERROR_NOT_FOUND and STATUS_NOT_SUPPORTED (an opcode with no
+answer) ERROR_NOT_SUPPORTED, both what Windows answers (measured),
+STATUS_INVALID_DEVICE_STATE (the connection's opcodes while there is no
+connection) ERROR_INVALID_STATE.
+
+**Notifications.** WlanRegisterNotification registers the session's
+sources (REGISTER) and starts, once per handle, a thread of the DLL's
+that sits in WAIT and calls the client's callback with each notification
+(WLAN_NOTIFICATION_DATA, its pData pointing at the data on that
+thread's stack). WAIT takes the first notification whose due tick has
+come, else sleeps on the session's event until the earliest due tick or
+a change; a registration for no source drops the queue and lets WAIT go
+with STATUS_CANCELLED. So WLAN_NOTIFICATION_SOURCE_NONE and
+WlanCloseHandle end the thread and wait for it, and no callback runs
+after either returns, as Microsoft documents. A scan (SCAN) queues
+wlan_notification_acm_scan_complete for every session registered for
+ACM, due `SCAN_MS` (250 ms) later: the radio's dwell, which on the
+measured laptop was about 6.4 s and in a simulation is only there so the
+notification arrives the way a real one does, on its own thread after
+WlanScan has returned.
+
+**The adapter.** `wlan=sim` gives one interface, scripted to look like
+the adapter `wlan_test` was measured on (the owner's Windows 11 laptop,
+an Intel adapter on WPA2-PSK; none of its names are in the script):
+
+| What | The simulated adapter |
+|---|---|
+| Interface | GUID {67616c61-0057-4669-8000-000000000001}, "gala simulated Wi-Fi adapter", connected |
+| Phys | five: 802.11a (OFDM), b (HR-DSSS), g (ERP), n (HT), ac (VHT), each radio on in software and hardware |
+| Settings | autoconf and background scan on, BSS type any, operation mode extensible station, each set by user |
+| Connection | "gala-wpa2", profile "gala-wpa2", auto mode, HT phy (index 3), RSNA-PSK with CCMP, 144.4 Mb/s |
+| In range | "gala-wpa2" 2.4 GHz channel 6, -55 dBm; "gala-wpa3" 5 GHz channel 36, WPA3-SAE (MFP required), -67 dBm; "gala-open" channel 11, open, -74 dBm |
+| Profiles | "gala-wpa2", an all-user profile |
+
+The values follow Microsoft's definitions: the link and signal quality
+are 0 at -100 dBm and 100 at -50 dBm, linear between; the BSS list's
+frequencies are in kHz, its rate sets in 500 kb/s with 0x8000 on a
+basic rate, and each entry's IEs (SSID, Supported Rates, DS Parameter
+Set, and the RSN element of a secured network) come after all the
+entries, ulIeOffset counted from the entry's own start. The available
+network list has each network with a saved profile once per profile
+(its name, WLAN_AVAILABLE_NETWORK_HAS_PROFILE, and CONNECTED on the
+connected one), then every network once more with no profile and neither
+flag: what Windows listed with flags 0 (measured; Microsoft documents
+only the entries per profile). The query opcodes answered are autoconf,
+background scan, media streaming mode, radio state, BSS type, interface
+state, current connection, channel number, current operation mode and
+RSSI; the other documented ones (the auth/cipher pairs, the country
+list, safe mode, hosted network, MFP capability, the secondary STA
+interfaces, statistics) are recorded in the ledger as
+`wlanapi.dll!WlanQueryInterface` and answer ERROR_NOT_SUPPORTED. Without
+`wlan=sim` (`wlan=off`, the default) there is no interface: the list is
+empty, as on a machine whose WLAN service runs with no adapter.
+
+What WF's layer 3 (the MLME) and layer 4 (a card's driver) add is an
+`Adapter` whose records come from a radio rather than a script; the
+device, the DLL and the sessions stay. Left: WlanConnect and
+WlanDisconnect and their notifications, profiles' XML (WlanGetProfile,
+WlanSetProfile), WlanSetInterface, the x86 build (SysWOW64), a session
+carried across a kernel handover (refused while one is open, as a
+shared GPU resource is). Each of those that is exported is a stub that
+records itself (`user/wlanapi/src/unimplemented.rs`).
+
 ### The WPA2 supplicant (`kernel/wpa`)
 
 ROADMAP WF layer 3's first part: the supplicant's side of WPA2-PSK as a

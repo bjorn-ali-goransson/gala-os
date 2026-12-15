@@ -598,6 +598,13 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // from the programs' start on.
     configure_clock(&cmdline);
     time::arm_clock_control();
+    // `wlan=sim`: a simulated wireless adapter with scripted networks
+    // behind wlanapi.dll (nt::wlan); `wlan=off`, the default: none.
+    if let Some(mode) = cmdline.value("wlan")
+        && !nt::wlan::configure(mode)
+    {
+        error!("wlan: {mode:?}: not a mode (sim, off)");
+    }
     // `quota=paged:<bytes>,nonpaged:<bytes>,handles:<n>`: every process's
     // pool and handle limits (nt::quota; tests give small ones).
     if let Some(spec) = cmdline.value("quota") {

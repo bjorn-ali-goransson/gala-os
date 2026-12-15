@@ -521,6 +521,11 @@ pub enum ObjectBody {
     SharedGpuDevice,
     /// An open of it, which one shared resource answers through.
     SharedGpuFile(super::sharedgpu::File),
+    /// `\Device\GalaWlan`: the wireless interfaces wlanapi.dll asks
+    /// about (nt::wlan).
+    WlanDevice,
+    /// An open of it: one wlanapi client session.
+    WlanFile(super::wlan::File),
     /// `\Device\Mup` (`\??\UNC`): UNC paths; WSL's servers (nt::wslfs).
     MupDevice,
     /// An HTTP request the host carries (GalaHttpOpen's handle;
@@ -677,6 +682,8 @@ impl KObject {
             ObjectBody::NullDevice => "Device",
             ObjectBody::SharedGpuDevice => "Device",
             ObjectBody::SharedGpuFile(_) => "File",
+            ObjectBody::WlanDevice => "Device",
+            ObjectBody::WlanFile(_) => "File",
             ObjectBody::MupDevice => "Device",
             ObjectBody::HostHttp(_) => "File",
             ObjectBody::Null(_) => "File",
@@ -725,6 +732,7 @@ impl KObject {
             ObjectBody::Disk(d) => Some(&d.dispatcher),
             ObjectBody::VolumeFile(d) => Some(d),
             ObjectBody::SharedGpuFile(f) => Some(&f.dispatcher),
+            ObjectBody::WlanFile(f) => Some(&f.dispatcher),
             ObjectBody::ConsoleInput
             | ObjectBody::ConsoleOutput
             | ObjectBody::Directory(_)
@@ -735,6 +743,7 @@ impl KObject {
             | ObjectBody::NamedPipeDevice
             | ObjectBody::NullDevice
             | ObjectBody::SharedGpuDevice
+            | ObjectBody::WlanDevice
             | ObjectBody::MupDevice
             | ObjectBody::HostHttp(_)
             | ObjectBody::DiskDevice(_)
@@ -774,6 +783,8 @@ impl KObject {
             | ObjectBody::Disk(_)
             | ObjectBody::SharedGpuDevice
             | ObjectBody::SharedGpuFile(_)
+            | ObjectBody::WlanDevice
+            | ObjectBody::WlanFile(_)
             | ObjectBody::VolumeFile(_) => FILE_MAPPING,
             ObjectBody::Process(_) => PROCESS_MAPPING,
             ObjectBody::Key(_) => super::registry::KEY_MAPPING,

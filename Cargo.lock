@@ -3639,6 +3639,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wlanapi"
+version = "0.1.0"
+dependencies = [
+ "gala_stubs",
+ "ntrt",
+]
+
+[[package]]
 name = "wldap32"
 version = "0.1.0"
 dependencies = [

@@ -897,6 +897,20 @@ VMs have no network card unless the scenario is in `NET_SCENARIOS`,
   needs a renewal caps them with `dhcp_max_lease=<s>` and passes the
   same `s` to `dhcp_test renew <s>` (`dhcp_renew`).
 
+- Wi-Fi needs no card: `wlan=sim` on a scenario's command line gives
+  the kernel's simulated wireless adapter (one interface connected to
+  "gala-wpa2", three networks in range, one profile; ARCHITECTURE
+  "Wireless interfaces and wlanapi"), which gala's wlanapi.dll lists and
+  scans (`wlan_test`); without it (`wlan=off`, the default) wlanapi
+  finds no interface. It is a plain kernel flag, so the scenario also
+  runs in gala-um (`um --wlan=sim`, which `um_command` passes from the
+  scenario; `UM_FLAGS`). The kernel logs each wlanapi session's open,
+  requests, scan, notifications and close as `wlan:` lines
+  (OBSERVABILITY "Serial log").
+  Pitfall: without the flag `wlan_test` passes too, with no interface
+  and none of the per-interface checks; its scenario therefore also
+  expects `info: interfaces 1` and `info: scan outcome: scan_complete`.
+
 - A host-page scenario's guest fetches `http://10.0.2.100/`: QEMU runs
   `xtask serve-page` (the running xtask's own binary) per connection,
   which answers with `HOST_PAGE`. Nothing is leased; its requests show

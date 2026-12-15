@@ -6262,6 +6262,17 @@ impl Call<'_> {
         }))
     }
 
+    /// Whether OBJECT_ATTRIBUTES names `\Device\GalaWlan` (nt::wlan).
+    fn names_wlan(&self, attrs_ptr: u64) -> Result<bool, NtStatus> {
+        let Some((0, name, attributes)) = self.raw_object_attributes(attrs_ptr)? else {
+            return Ok(false);
+        };
+        let ci = attributes & OBJ_CASE_INSENSITIVE != 0;
+        Ok(namespace::lookup_parse(None, &name, ci).is_ok_and(|(device, rest)| {
+            matches!(device.body, ObjectBody::WlanDevice) && rest.is_empty()
+        }))
+    }
+
     /// The handle attributes (OBJ_INHERIT) asked for in OBJECT_ATTRIBUTES.
     fn handle_attributes(&self, attrs_ptr: u64) -> Result<u32, NtStatus> {
         Ok(self.raw_object_attributes(attrs_ptr)?.map_or(0, |(_, _, a)| a & HANDLE_ATTRIBUTES))
@@ -6329,6 +6340,8 @@ impl Call<'_> {
             (object, file::FILE_OPENED)
         } else if tri!(self.names_shared_gpu(attrs_ptr)) {
             (tri!(super::sharedgpu::open()), file::FILE_OPENED)
+        } else if tri!(self.names_wlan(attrs_ptr)) {
+            (tri!(super::wlan::open(self.process.id)), file::FILE_OPENED)
         } else if let Some(name) = tri!(self.pipe_name(attrs_ptr)) {
             let synchronous = options
                 & (file::FILE_SYNCHRONOUS_IO_ALERT | file::FILE_SYNCHRONOUS_IO_NONALERT)
@@ -6971,6 +6984,62 @@ fn shared_gpu_control(
     }
 }
 
+/// A request to `\Device\GalaWlan` (nt::wlan), all METHOD_BUFFERED:
+/// the input read whole (at most `wlan::INPUT_MAX`), the answer written
+/// to the output if it fits (STATUS_BUFFER_TOO_SMALL, and nothing
+/// written, if not: wlanapi asks again with room). IOCTL_WAIT is the one
+/// that blocks, until a notification is due or the session is
+/// registered for nothing. Gives back the Information to report.
+fn wlan_control(
+    call: &Call<'_>,
+    file: &super::wlan::File,
+    code: u32,
+    input: (u64, u32),
+    output: (u64, u32),
+) -> Result<u64, NtStatus> {
+    use super::wlan;
+    let len = input.1 as usize;
+    if len > wlan::INPUT_MAX {
+        return Err(NtStatus::INVALID_PARAMETER);
+    }
+    let mut packet = [0u8; wlan::INPUT_MAX];
+    if len > 0 {
+        call.process.read(input.0, &mut packet[..len]).map_err(|_| NtStatus::ACCESS_VIOLATION)?;
+    }
+    let packet = &packet[..len];
+    let answer = |data: &[u8]| -> Result<u64, NtStatus> {
+        if data.len() > output.1 as usize {
+            return Err(NtStatus::BUFFER_TOO_SMALL);
+        }
+        call.process.write(output.0, data).map_err(|_| NtStatus::ACCESS_VIOLATION)?;
+        Ok(data.len() as u64)
+    };
+    match code {
+        wlan::IOCTL_ENUM_INTERFACES => answer(&wlan::enum_interfaces(file)?),
+        wlan::IOCTL_QUERY => answer(&wlan::query(file, packet)?),
+        wlan::IOCTL_SCAN => wlan::scan(file, packet).map(|()| 0),
+        wlan::IOCTL_AVAILABLE => answer(&wlan::available(file, packet)?),
+        wlan::IOCTL_BSS_LIST => answer(&wlan::bss_list(file, packet)?),
+        wlan::IOCTL_PROFILES => answer(&wlan::profiles(file, packet)?),
+        wlan::IOCTL_REGISTER => {
+            if (output.1 as usize) < 4 {
+                return Err(NtStatus::BUFFER_TOO_SMALL);
+            }
+            answer(&wlan::register(file, packet)?.to_le_bytes())
+        }
+        wlan::IOCTL_WAIT => {
+            if (output.1 as usize) < wlan::NOTE_LEN {
+                return Err(NtStatus::BUFFER_TOO_SMALL);
+            }
+            answer(&wlan::wait_note(file)?)
+        }
+        _ => {
+            super::ledger::record("NtDeviceIoControlFile", "wlan", u64::from(code));
+            Err(NtStatus::INVALID_DEVICE_REQUEST)
+        }
+    }
+}
+
 fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
     let (handle, event, apc, iosb, code) =
         (arg!(call, 0), arg!(call, 1), arg!(call, 2), arg!(call, 4), arg!(call, 5) as u32);
@@ -7081,6 +7150,15 @@ fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
         let _ = apc;
         let information =
             tri!(shared_gpu_control(call, file, code, (input, input_len), (output, output_len)));
+        let event = tri!(start_io(call, &entry.object, event));
+        tri!(call.write_iosb(iosb, NtStatus::SUCCESS, information));
+        finish_io(&entry.object, event.as_ref(), None, NtStatus::SUCCESS);
+        return NtStatus::SUCCESS;
+    }
+    if let ObjectBody::WlanFile(file) = &entry.object.body {
+        let _ = apc;
+        let information =
+            tri!(wlan_control(call, file, code, (input, input_len), (output, output_len)));
         let event = tri!(start_io(call, &entry.object, event));
         tri!(call.write_iosb(iosb, NtStatus::SUCCESS, information));
         finish_io(&entry.object, event.as_ref(), None, NtStatus::SUCCESS);

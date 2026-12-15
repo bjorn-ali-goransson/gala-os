@@ -4,47 +4,83 @@
 //! connects, disconnects, writes or deletes a profile.
 //!
 //! wlanapi.dll is loaded at run time (LoadLibraryW / GetProcAddress), so
-//! the program starts where there is none (gala today) and says so.
+//! the program starts where there is none and says so.
 //!
-//! Every line is one fact: `info: ...` for an observed value (what real
-//! Windows gives, to be folded back into expectations), `ok: ...` and
-//! `FAIL: ... (line L)` for checks whose expectation is Microsoft's
-//! documentation (learn.microsoft.com, wlanapi.h, wlantypes.h,
-//! windot11.h):
+//! Every line is one fact: `info: ...` for an observed value, `ok: ...`
+//! and `FAIL: ... (line L)` for checks. A check's expectation is
+//! Microsoft's documentation (learn.microsoft.com, wlanapi.h,
+//! wlantypes.h, windot11.h), or, where a comment says "measured", what a
+//! Windows 11 laptop (an Intel adapter connected over WPA2-PSK/CCMP)
+//! answered: only answers that are Windows' rather than that machine's
+//! are checked, the rest stay `info:`.
 //!
-//! - WlanOpenHandle: client version 2 succeeds and negotiates 2 (Windows
-//!   Vista and later); NULL negotiated-version or handle pointer, or a
-//!   non-NULL reserved pointer, is ERROR_INVALID_PARAMETER. Versions 1
-//!   and 3 are only reported.
+//! - WlanOpenHandle: client versions 1 and 2 succeed and negotiate
+//!   themselves (Windows XP SP3's and Vista's); 0 and 3 are
+//!   ERROR_NOT_SUPPORTED (measured) with the negotiated version left
+//!   0xffffffff (measured; the value it was set to before the call, so
+//!   left alone or written, it is that). NULL negotiated-version or
+//!   handle pointer, or a non-NULL reserved pointer, is
+//!   ERROR_INVALID_PARAMETER. The handle's value is reported (2 on the
+//!   laptop: a small integer, not a pointer).
 //! - WlanEnumInterfaces: success; NULL handle or out pointer is
 //!   ERROR_INVALID_PARAMETER, an unknown handle ERROR_INVALID_HANDLE.
 //!   Each interface's GUID, description and state are reported.
-//! - WlanQueryInterface per interface: autoconf enabled, BSS type, radio
-//!   state, interface state, current connection (where connected),
-//!   channel number, RSSI, current operation mode; the return codes and
-//!   values are reported. NULL GUID, NULL data size or data pointer is
-//!   ERROR_INVALID_PARAMETER; an unknown GUID is reported.
-//! - WlanRegisterNotification (WLAN_NOTIFICATION_SOURCE_ACM), WlanScan
-//!   (NULL GUID is ERROR_INVALID_PARAMETER), then a wait of at most
-//!   10 s for wlan_notification_acm_scan_complete or _scan_fail for that
-//!   interface; every ACM notification seen is reported.
+//! - WlanQueryInterface per interface, each opcode's size the documented
+//!   type's (4 for BOOL, ULONG, LONG and the enumerations, 772 for
+//!   WLAN_RADIO_STATE, 604 for WLAN_CONNECTION_ATTRIBUTES) and its
+//!   WLAN_OPCODE_VALUE_TYPE query-only for the state, connection, channel
+//!   and RSSI, set by user or group policy for the settings: autoconf
+//!   enabled, background scan enabled, BSS type (a DOT11_BSS_TYPE),
+//!   radio state (every phy's software and hardware state on or off),
+//!   interface state, current connection where connected (its state the
+//!   interface's, a WLAN_CONNECTION_MODE, an infrastructure or
+//!   independent BSS, BOOLs for security and 802.1X), channel number,
+//!   RSSI (negative dBm), current operation mode (extensible station,
+//!   windot11.h's DOT11_OPERATION_MODE_EXTENSIBLE_STATION). NULL GUID,
+//!   NULL data size or data pointer, NULL handle is
+//!   ERROR_INVALID_PARAMETER; an unknown GUID is ERROR_NOT_FOUND and an
+//!   unknown opcode ERROR_NOT_SUPPORTED (both measured).
+//! - WlanRegisterNotification (WLAN_NOTIFICATION_SOURCE_ACM; the previous
+//!   source of a fresh handle is none), WlanScan (NULL GUID is
+//!   ERROR_INVALID_PARAMETER), then a wait of at most 10 s for
+//!   wlan_notification_acm_scan_complete or _scan_fail for that interface
+//!   (the laptop's came after about 6.4 s); every ACM notification seen
+//!   is reported with its data size.
 //! - WlanGetAvailableNetworkList: count, and per network SSID, BSS type,
 //!   BSSID count, connectable flag (and reason), signal quality (checked
 //!   0..=100), security, auth and cipher algorithms, flags (connected,
-//!   has profile) and profile name. NULL GUID or out pointer is
+//!   has profile) and profile name. A network with a profile carries its
+//!   name, the connected network is one with a profile, and the
+//!   connection's SSID is listed connected. With flags 0 a network that
+//!   has a profile is listed once per profile (Microsoft documents "there
+//!   will be multiple entries with the same SSID") and once more with no
+//!   profile and neither flag (measured). NULL GUID or out pointer is
 //!   ERROR_INVALID_PARAMETER.
-//! - WlanGetNetworkBssList (any SSID, dot11_BSS_type_any): count, and
-//!   the first entries' SSID, BSSID, RSSI, link quality and centre
-//!   frequency (kHz); the list's dwTotalSize covers the entries (360
-//!   bytes each, x64) and their IEs.
+//! - WlanGetNetworkBssList (any SSID, dot11_BSS_type_any): one entry per
+//!   BSS, its SSID, BSSID, RSSI (negative dBm), link quality (0..=100),
+//!   centre frequency in kHz (in the 2.4, 5 or 6 GHz band), beacon period
+//!   (not 0; 100 on the laptop); the list's dwTotalSize covers the
+//!   entries (360 bytes each, x64) and their IEs, which lie after the
+//!   entries.
 //! - WlanGetProfileList: names and flags only (never the profile XML or
-//!   keys). NULL out pointer is ERROR_INVALID_PARAMETER.
+//!   keys); flags only WLAN_PROFILE_GROUP_POLICY and _USER, and every
+//!   profile the network list names is in it. NULL out pointer is
+//!   ERROR_INVALID_PARAMETER.
 //! - WlanFreeMemory on each returned buffer; WlanCloseHandle succeeds,
 //!   a second close of the same handle is ERROR_INVALID_HANDLE, a NULL
 //!   handle ERROR_INVALID_PARAMETER.
 //!
 //! ERROR_ACCESS_DENIED from the scan or the lists (Windows 11's location
 //! privacy setting can refuse desktop apps) is reported, not failed.
+//!
+//! The output is ASCII whatever the console's code page: an SSID's bytes
+//! outside printable ASCII as `\xNN` (an SSID is octets), a UTF-16
+//! name's characters outside it as `\u{...}`. Writing UTF-8 bytes printed
+//! a profile name with an accented letter as mojibake in PowerShell, and
+//! WriteConsoleW would fix only an interactive console: run-all.ps1, CI
+//! and gala's serial log read the output redirected, through whatever
+//! code page the reader assumes, so escaping is the one form every reader
+//! gets right.
 //!
 //! Ends with `wlan_test: ok`, or `wlan_test: N checks failed` and exits
 //! with the number of the first failing check.
@@ -121,7 +157,9 @@ type FreeMemory = unsafe extern "system" fn(*mut c_void);
 
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_NOT_FOUND: u32 = 1168;
 
 const WLAN_NOTIFICATION_SOURCE_NONE: u32 = 0;
 const WLAN_NOTIFICATION_SOURCE_ACM: u32 = 8;
@@ -281,8 +319,9 @@ impl Line {
         self.s("\"")
     }
 
-    /// A NUL-terminated UTF-16 string of at most `max` units, as UTF-8
-    /// in quotes.
+    /// A NUL-terminated UTF-16 string of at most `max` units in quotes,
+    /// ASCII: a character outside printable ASCII as `\u{hex}` (the
+    /// module comment says why), an unpaired surrogate as itself.
     fn wide(&mut self, p: *const u8, max: usize) -> &mut Self {
         self.s("\"");
         let mut i = 0;
@@ -300,12 +339,14 @@ impl Line {
                     i += 1;
                 }
             }
-            let ch = char::from_u32(c).unwrap_or('\u{fffd}');
-            if ch == '"' || ch == '\\' {
-                self.s("\\");
+            if c == u32::from(b'"') || c == u32::from(b'\\') {
+                self.s("\\").b(&[c as u8]);
+            } else if (0x20..0x7f).contains(&c) {
+                self.b(&[c as u8]);
+            } else {
+                let digits = (32 - c.leading_zeros()).div_ceil(4).max(1);
+                self.s("\\u{").hex_digits(c.into(), digits).s("}");
             }
-            let mut enc = [0u8; 4];
-            self.s(ch.encode_utf8(&mut enc));
         }
         self.s("\"")
     }
@@ -342,6 +383,21 @@ fn guid_at(p: *const u8, off: usize) -> Guid {
     let mut g = [0u8; 16];
     g.copy_from_slice(bytes_at(p, off, 16));
     g
+}
+
+/// Whether two NUL-terminated UTF-16 strings of at most `max` units are
+/// the same.
+fn wide_eq(a: *const u8, b: *const u8, max: usize) -> bool {
+    for i in 0..max {
+        let (x, y) = (u16_at(a, 2 * i), u16_at(b, 2 * i));
+        if x != y {
+            return false;
+        }
+        if x == 0 {
+            return true;
+        }
+    }
+    true
 }
 
 // ---------------------------------------------------------------- checks
@@ -510,6 +566,7 @@ const LOG_LEN: usize = 64;
 static LOG: [AtomicU32; LOG_LEN] = [const { AtomicU32::new(0) }; LOG_LEN];
 static LOG_DATA: [AtomicU32; LOG_LEN] = [const { AtomicU32::new(0) }; LOG_LEN];
 static LOG_GUID0: [AtomicU32; LOG_LEN] = [const { AtomicU32::new(0) }; LOG_LEN];
+static LOG_SIZE: [AtomicU32; LOG_LEN] = [const { AtomicU32::new(0) }; LOG_LEN];
 
 /// WLAN_NOTIFICATION_DATA (L2_NOTIFICATION_DATA, x64): NotificationSource
 /// 0, NotificationCode 4, InterfaceGuid 8, dwDataSize 24, pData 32.
@@ -528,6 +585,7 @@ unsafe extern "system" fn on_notification(data: *const u8, _ctx: *mut c_void) {
     if i < LOG_LEN {
         LOG_DATA[i].store(extra, Ordering::SeqCst);
         LOG_GUID0[i].store(guid0, Ordering::SeqCst);
+        LOG_SIZE[i].store(size, Ordering::SeqCst);
         LOG[i].store((source << 16) | (code & 0xffff), Ordering::SeqCst);
     }
     if source == WLAN_NOTIFICATION_SOURCE_ACM
@@ -587,6 +645,7 @@ fn print_log(from: usize) {
             l.s(" wlan_notification_acm_").s(acm_name(code));
         }
         l.s(" guid.Data1 ").hex(LOG_GUID0[i].load(Ordering::SeqCst));
+        l.s(" dwDataSize ").dec(LOG_SIZE[i].load(Ordering::SeqCst).into());
         l.s(" data[0] ").hex(LOG_DATA[i].load(Ordering::SeqCst));
         l.end();
     }
@@ -684,7 +743,11 @@ fn run(c: &mut Checks) {
             ERROR_INVALID_PARAMETER,
             "WlanOpenHandle(2, pReserved not NULL)",
         );
-        for v in [1u32, 3, 0] {
+        // Version 1 (Windows XP SP3's) is still served and negotiated as
+        // itself; 0 and 3 are refused (measured: ERROR_NOT_SUPPORTED, the
+        // negotiated version left at the 0xffffffff it was set to).
+        for (v, want, want_neg) in [(1u32, 0u32, 1u32), (3, 50, 0xffff_ffff), (0, 50, 0xffff_ffff)]
+        {
             let (mut n, mut hh): (u32, Handle) = (0xffff_ffff, null);
             let r = (api.open)(v, null, &mut n, &mut hh);
             Line::new("info: WlanOpenHandle(")
@@ -693,7 +756,16 @@ fn run(c: &mut Checks) {
                 .rc(r)
                 .s(" negotiated ")
                 .hex(n)
+                .s(" handle ")
+                .hex_digits(hh as u64, 16)
                 .end();
+            let what: &str = match v {
+                1 => "WlanOpenHandle(1)",
+                3 => "WlanOpenHandle(3) (measured)",
+                _ => "WlanOpenHandle(0) (measured)",
+            };
+            c.rc(r, want, what);
+            c.ok(n == want_neg, "its negotiated version", n.into());
             if r == 0 && !hh.is_null() {
                 (api.close)(hh, null);
             }
@@ -774,82 +846,126 @@ fn run(c: &mut Checks) {
     }
 }
 
+/// WLAN_OPCODE_VALUE_TYPE (wlanapi.h).
+const VT_QUERY_ONLY: u32 = 0;
+const VT_SET_BY_GROUP_POLICY: u32 = 1;
+const VT_SET_BY_USER: u32 = 2;
+
+/// One WlanQueryInterface call, reported: Some((data, size, value type))
+/// on success (the caller frees the data).
+fn query(api: &Api, h: Handle, g: &Guid, op: u32, label: &str) -> Option<(*mut u8, u32, u32)> {
+    let (mut size, mut data, mut vt) = (0u32, core::ptr::null_mut::<u8>(), 0xffu32);
+    // SAFETY: pointers to our locals; the GUID is the caller's.
+    let r = unsafe { (api.query)(h, g, op, core::ptr::null_mut(), &mut size, &mut data, &mut vt) };
+    let mut l = Line::new("info: WlanQueryInterface(");
+    l.s(label).s(") = ").rc(r);
+    if r == 0 {
+        l.s(" size ").dec(size.into()).s(" value type ").dec(vt.into());
+    }
+    l.end();
+    if r == 0 && !data.is_null() { Some((data, size, vt)) } else { None }
+}
+
+/// A query whose answer is one 4-byte value of a documented type, with
+/// the size and value type checked: `settable` opcodes are set by the
+/// user or by group policy (which of the two is the machine's), the
+/// others query-only. Gives the value.
+#[track_caller]
+fn query_dword(
+    c: &mut Checks,
+    api: &Api,
+    h: Handle,
+    g: &Guid,
+    op: u32,
+    label: &str,
+    settable: bool,
+) -> Option<u32> {
+    let (d, size, vt) = query(api, h, g, op, label)?;
+    let value = if size >= 4 { Some(u32_at(d, 0)) } else { None };
+    if let Some(v) = value {
+        Line::new("info:   ").s(label).s(" = ").sdec(i64::from(v as i32)).end();
+    }
+    c.ok(size == 4, "its size is 4", size.into());
+    let vt_ok = if settable {
+        vt == VT_SET_BY_USER || vt == VT_SET_BY_GROUP_POLICY
+    } else {
+        vt == VT_QUERY_ONLY
+    };
+    c.ok(
+        vt_ok,
+        if settable {
+            "its value type is set by user or group policy"
+        } else {
+            "its value type is query-only"
+        },
+        vt.into(),
+    );
+    // SAFETY: the buffer wlanapi returned.
+    unsafe { (api.free)(d.cast()) };
+    value
+}
+
 /// The per-interface queries, the scan and the lists.
 fn interface(c: &mut Checks, api: &Api, h: Handle, i: usize, g: &Guid) {
     let null = core::ptr::null_mut();
     Line::new("info: --- interface ").dec(i as u64).s(" ").guid(g).end();
+    // The connection, where there is one: its SSID and profile name, for
+    // the lists below.
+    let mut connected_ssid = [0u8; 33];
+    let mut connected_profile = [0u16; 256];
+    let mut connected = false;
     // SAFETY: as in `run`.
     unsafe {
-        // WlanQueryInterface.
-        let query = |op: u32, label: &str| -> Option<(*mut u8, u32)> {
-            let (mut size, mut data, mut vt) = (0u32, core::ptr::null_mut::<u8>(), 0xffu32);
-            let r = (api.query)(h, g, op, null, &mut size, &mut data, &mut vt);
-            let mut l = Line::new("info: WlanQueryInterface(");
-            l.s(label).s(") = ").rc(r);
-            if r == 0 {
-                l.s(" size ").dec(size.into()).s(" value type ").dec(vt.into());
-            }
-            l.end();
-            if r == 0 && !data.is_null() { Some((data, size)) } else { None }
-        };
-        let dword = |op: u32, label: &str| {
-            if let Some((d, size)) = query(op, label) {
-                if size >= 4 {
-                    Line::new("info:   ")
-                        .s(label)
-                        .s(" = ")
-                        .sdec(i64::from(u32_at(d, 0) as i32))
-                        .end();
-                }
-                (api.free)(d.cast());
-            }
-        };
-        dword(OP_AUTOCONF_ENABLED, "autoconf_enabled");
-        dword(OP_BACKGROUND_SCAN_ENABLED, "background_scan_enabled");
-        if let Some((d, size)) = query(OP_BSS_TYPE, "bss_type") {
-            if size >= 4 {
-                let t = u32_at(d, 0);
-                Line::new("info:   bss_type = ")
-                    .dec(t.into())
-                    .s(" (dot11_BSS_type_")
-                    .s(bss_type_name(t))
-                    .s(")")
-                    .end();
-            }
-            (api.free)(d.cast());
+        // WlanQueryInterface: the settings.
+        if let Some(v) = query_dword(c, api, h, g, OP_AUTOCONF_ENABLED, "autoconf_enabled", true) {
+            c.ok(v <= 1, "autoconf_enabled is a BOOL", v.into());
         }
-        if let Some((d, size)) = query(OP_INTERFACE_STATE, "interface_state") {
-            if size >= 4 {
-                let s = u32_at(d, 0);
-                Line::new("info:   interface_state = ").dec(s.into()).s(" ").s(state_name(s)).end();
-            }
-            (api.free)(d.cast());
+        if let Some(v) =
+            query_dword(c, api, h, g, OP_BACKGROUND_SCAN_ENABLED, "background_scan_enabled", true)
+        {
+            c.ok(v <= 1, "background_scan_enabled is a BOOL", v.into());
         }
-        if let Some((d, size)) = query(OP_RADIO_STATE, "radio_state") {
+        if let Some(t) = query_dword(c, api, h, g, OP_BSS_TYPE, "bss_type", true) {
+            // dot11_BSS_type_any (3) on the laptop: the default, which
+            // WlanSetInterface may change, so only the type is checked.
+            Line::new("info:   bss_type is dot11_BSS_type_").s(bss_type_name(t)).end();
+            c.ok((1..=3).contains(&t), "bss_type is a DOT11_BSS_TYPE", t.into());
+        }
+        let state = query_dword(c, api, h, g, OP_INTERFACE_STATE, "interface_state", false);
+        if let Some(s) = state {
+            Line::new("info:   interface_state is ").s(state_name(s)).end();
+            c.ok(s <= 7, "interface_state is a WLAN_INTERFACE_STATE", s.into());
+        }
+        if let Some((d, size, vt)) = query(api, h, g, OP_RADIO_STATE, "radio_state") {
             // WLAN_RADIO_STATE: dwNumberOfPhys, then 64 WLAN_PHY_RADIO_STATE
             // {dwPhyIndex, software, hardware} (DOT11_RADIO_STATE: 1 on,
             // 2 off).
+            c.ok(size == 4 + 64 * 12, "radio_state size is WLAN_RADIO_STATE's (772)", size.into());
             c.ok(
-                size as usize >= 4 + 64 * 12,
-                "radio_state size is WLAN_RADIO_STATE's",
-                size.into(),
+                vt == VT_SET_BY_USER || vt == VT_SET_BY_GROUP_POLICY,
+                "radio_state is set by user or group policy",
+                vt.into(),
             );
             let n = (u32_at(d, 0) as usize).min(64);
             Line::new("info:   radio phys ").dec(n as u64).end();
+            let mut states_ok = n > 0;
             for p in 0..n {
                 let e = d.add(4 + p * 12);
+                let (sw, hw) = (u32_at(e, 4), u32_at(e, 8));
+                states_ok &= (1..=2).contains(&sw) && (1..=2).contains(&hw);
                 Line::new("info:   radio phy ")
                     .dec(u32_at(e, 0).into())
                     .s(" software ")
-                    .dec(u32_at(e, 4).into())
+                    .dec(sw.into())
                     .s(" hardware ")
-                    .dec(u32_at(e, 8).into())
+                    .dec(hw.into())
                     .s(" (1 on, 2 off)")
                     .end();
             }
+            c.ok(states_ok, "every phy's radio states are on or off", n as u64);
             (api.free)(d.cast());
         }
-        if let Some((d, size)) = query(OP_CURRENT_CONNECTION, "current_connection") {
+        if let Some((d, size, vt)) = query(api, h, g, OP_CURRENT_CONNECTION, "current_connection") {
             // WLAN_CONNECTION_ATTRIBUTES (x64): isState 0, mode 4, profile
             // 8, association 520 {SSID 520, BSS type 556, BSSID 560, PHY
             // type 568, PHY index 572, signal 576, rx 580, tx 584},
@@ -859,23 +975,26 @@ fn interface(c: &mut Checks, api: &Api, h: Handle, i: usize, g: &Guid) {
                 "current_connection size is WLAN_CONNECTION_ATTRIBUTES' (604)",
                 size.into(),
             );
+            c.ok(vt == VT_QUERY_ONLY, "current_connection is query-only", vt.into());
             let ssid_len = (u32_at(d, 520) as usize).min(32);
-            let state = u32_at(d, 0);
+            let cstate = u32_at(d, 0);
+            let mode = u32_at(d, 4);
             Line::new("info:   connection state ")
-                .dec(state.into())
+                .dec(cstate.into())
                 .s(" ")
-                .s(state_name(state))
+                .s(state_name(cstate))
                 .s(" mode ")
-                .dec(u32_at(d, 4).into())
+                .dec(mode.into())
                 .s(" profile ")
                 .wide(d.add(8), 256)
                 .end();
             let auth = u32_at(d, 596);
             let cipher = u32_at(d, 600);
+            let bss_type = u32_at(d, 556);
             Line::new("info:   connection ssid ")
                 .quoted(bytes_at(d, 524, ssid_len))
                 .s(" bss type ")
-                .dec(u32_at(d, 556).into())
+                .dec(bss_type.into())
                 .s(" bssid ")
                 .mac(bytes_at(d, 560, 6))
                 .s(" phy type ")
@@ -890,10 +1009,11 @@ fn interface(c: &mut Checks, api: &Api, h: Handle, i: usize, g: &Guid) {
                 .dec(u32_at(d, 584).into())
                 .s(" kbps")
                 .end();
+            let (security, onex) = (u32_at(d, 588), u32_at(d, 592));
             Line::new("info:   connection security ")
-                .dec(u32_at(d, 588).into())
+                .dec(security.into())
                 .s(" 1x ")
-                .dec(u32_at(d, 592).into())
+                .dec(onex.into())
                 .s(" auth ")
                 .dec(auth.into())
                 .s(" ")
@@ -903,16 +1023,49 @@ fn interface(c: &mut Checks, api: &Api, h: Handle, i: usize, g: &Guid) {
                 .s(" ")
                 .s(cipher_name(cipher))
                 .end();
+            c.ok(Some(cstate) == state, "the connection's state is the interface's", cstate.into());
+            // WLAN_CONNECTION_MODE: profile, temporary profile, the two
+            // discoveries, auto (4, the laptop's); 5 is "invalid".
+            c.ok(mode <= 4, "the connection mode is a WLAN_CONNECTION_MODE", mode.into());
+            c.ok(
+                bss_type == 1 || bss_type == 2,
+                "a connection's BSS is infrastructure or independent",
+                bss_type.into(),
+            );
+            c.ok(
+                security <= 1 && onex <= 1,
+                "the connection's security and 802.1X are BOOLs",
+                (security * 16 + onex).into(),
+            );
             c.ok(
                 u32_at(d, 576) <= 100,
                 "connection signal quality is 0..=100",
                 u32_at(d, 576).into(),
             );
+            if cstate == 1 {
+                connected = true;
+                connected_ssid[0] = ssid_len as u8;
+                connected_ssid[1..1 + ssid_len].copy_from_slice(bytes_at(d, 524, ssid_len));
+                for (k, w) in connected_profile.iter_mut().enumerate() {
+                    *w = u16_at(d, 8 + 2 * k);
+                }
+                connected_profile[255] = 0;
+            }
             (api.free)(d.cast());
         }
-        dword(OP_CHANNEL_NUMBER, "channel_number");
-        dword(OP_RSSI, "rssi");
-        dword(OP_CURRENT_OPERATION_MODE, "current_operation_mode");
+        query_dword(c, api, h, g, OP_CHANNEL_NUMBER, "channel_number", false);
+        if let Some(rssi) = query_dword(c, api, h, g, OP_RSSI, "rssi", false)
+            && connected
+        {
+            c.ok((rssi as i32) < 0, "rssi is in dBm, below 0", rssi.into());
+        }
+        if let Some(mode) =
+            query_dword(c, api, h, g, OP_CURRENT_OPERATION_MODE, "current_operation_mode", true)
+        {
+            // windot11.h: DOT11_OPERATION_MODE_EXTENSIBLE_STATION, the
+            // mode of a Native Wi-Fi client (4 on the laptop).
+            c.ok(mode == 4, "current_operation_mode is extensible station (4)", mode.into());
+        }
 
         // WlanQueryInterface's parameter cases.
         let (mut size, mut data, mut vt) = (0u32, core::ptr::null_mut::<u8>(), 0u32);
@@ -938,12 +1091,12 @@ fn interface(c: &mut Checks, api: &Api, h: Handle, i: usize, g: &Guid) {
         );
         let bogus: Guid = *b"gala-wlan-test!!";
         let r = (api.query)(h, &bogus, OP_BSS_TYPE, null, &mut size, &mut data, &mut vt);
-        Line::new("info: WlanQueryInterface(unknown GUID, bss_type) = ").rc(r).end();
+        c.rc(r, ERROR_NOT_FOUND, "WlanQueryInterface(unknown GUID, bss_type) (measured)");
         if r == 0 && !data.is_null() {
             (api.free)(data.cast());
         }
         let r = (api.query)(h, g, 0x0fff_fff0, null, &mut size, &mut data, &mut vt);
-        Line::new("info: WlanQueryInterface(unknown opcode 0x0ffffff0) = ").rc(r).end();
+        c.rc(r, ERROR_NOT_SUPPORTED, "WlanQueryInterface(unknown opcode 0x0ffffff0) (measured)");
         if r == 0 && !data.is_null() {
             (api.free)(data.cast());
         }
@@ -965,6 +1118,13 @@ fn interface(c: &mut Checks, api: &Api, h: Handle, i: usize, g: &Guid) {
         );
         c.rc(r, 0, "WlanRegisterNotification(ACM)");
         Line::new("info: previous notification source ").hex(prev).end();
+        if r == 0 {
+            c.ok(
+                prev == WLAN_NOTIFICATION_SOURCE_NONE,
+                "a fresh handle's previous notification source is none",
+                prev.into(),
+            );
+        }
         let registered = r == 0;
 
         c.rc(
@@ -1016,6 +1176,9 @@ fn interface(c: &mut Checks, api: &Api, h: Handle, i: usize, g: &Guid) {
             ERROR_INVALID_PARAMETER,
             "WlanGetAvailableNetworkList(ppAvailableNetworkList NULL)",
         );
+        // The profiles the network list names, for the profile list.
+        let mut named = [[0u16; 256]; 8];
+        let mut named_n = 0;
         let r = (api.available)(h, g, 0, null, &mut list);
         if c.success_or_denied(r, "WlanGetAvailableNetworkList") && !list.is_null() {
             let n = u32_at(list, 0) as usize;
@@ -1025,6 +1188,9 @@ fn interface(c: &mut Checks, api: &Api, h: Handle, i: usize, g: &Guid) {
                 .dec(u32_at(list, 4).into())
                 .end();
             let mut quality_ok = true;
+            let mut names_ok = true;
+            let (mut connected_seen, mut connected_has_profile) = (false, true);
+            let mut twins_ok = true;
             for k in 0..n {
                 let e = list.add(8 + k * AVAIL);
                 let ssid_len = u32_at(e, 512) as usize;
@@ -1033,6 +1199,7 @@ fn interface(c: &mut Checks, api: &Api, h: Handle, i: usize, g: &Guid) {
                 let flags = u32_at(e, 620);
                 let auth = u32_at(e, 612);
                 let cipher = u32_at(e, 616);
+                let has_name = u16_at(e, 0) != 0;
                 Line::new("info: network ")
                     .dec(k as u64)
                     .s(" ssid ")
@@ -1067,8 +1234,50 @@ fn interface(c: &mut Checks, api: &Api, h: Handle, i: usize, g: &Guid) {
                     .s(" profile ")
                     .wide(e, 256)
                     .end();
+                // WLAN_AVAILABLE_NETWORK_HAS_PROFILE goes with a profile
+                // name, and none without it.
+                names_ok &= (flags & 2 != 0) == has_name;
+                if flags & 1 != 0 {
+                    connected_has_profile &= flags & 2 != 0;
+                    if connected
+                        && ssid_len == usize::from(connected_ssid[0])
+                        && bytes_at(e, 516, ssid_len) == &connected_ssid[1..1 + ssid_len]
+                    {
+                        connected_seen = true;
+                    }
+                }
+                if flags & 2 != 0 {
+                    if named_n < named.len() {
+                        for (m, w) in named[named_n].iter_mut().enumerate() {
+                            *w = u16_at(e, 2 * m);
+                        }
+                        named[named_n][255] = 0;
+                        named_n += 1;
+                    }
+                    // Its twin with no profile (measured).
+                    let twin = (0..n).any(|t| {
+                        let o = list.add(8 + t * AVAIL);
+                        u32_at(o, 512) as usize == ssid_len
+                            && bytes_at(o, 516, ssid_len.min(32))
+                                == bytes_at(e, 516, ssid_len.min(32))
+                            && u32_at(o, 548) == u32_at(e, 548)
+                            && u32_at(o, 620) & 3 == 0
+                            && u16_at(o, 0) == 0
+                    });
+                    twins_ok &= twin;
+                }
             }
             c.ok(quality_ok, "every network's SSID is <= 32 bytes and signal 0..=100", 0);
+            c.ok(names_ok, "a network has a profile name if and only if it has_profile", 0);
+            c.ok(
+                connected_has_profile,
+                "the connected network is one with a profile (measured)",
+                0,
+            );
+            if connected {
+                c.ok(connected_seen, "the connection's SSID is listed connected", 0);
+            }
+            c.ok(twins_ok, "each network with a profile is also listed without one (measured)", 0);
             (api.free)(list.cast());
         }
 
@@ -1085,11 +1294,26 @@ fn interface(c: &mut Checks, api: &Api, h: Handle, i: usize, g: &Guid) {
                 total as u64,
             );
             let mut ies_inside = true;
+            let mut ies_after = true;
+            let (mut rssi_ok, mut quality_ok, mut freq_ok, mut beacon_ok) =
+                (true, true, true, true);
             for k in 0..n {
                 let e = list.add(8 + k * BSS);
                 let ie_off = u32_at(e, 352) as usize;
                 let ie_size = u32_at(e, 356) as usize;
                 ies_inside &= 8 + k * BSS + ie_off + ie_size <= total;
+                ies_after &= ie_size == 0 || 8 + k * BSS + ie_off >= 8 + n * BSS;
+                let rssi = u32_at(e, 56) as i32;
+                let quality = u32_at(e, 60);
+                let freq = u32_at(e, 92);
+                let beacon = u16_at(e, 66);
+                rssi_ok &= rssi < 0;
+                quality_ok &= quality <= 100;
+                // kHz: the 2.4, 5 and 6 GHz bands.
+                freq_ok &= (2_400_000..=2_500_000).contains(&freq)
+                    || (4_900_000..=5_925_000).contains(&freq)
+                    || (5_925_000..=7_125_000).contains(&freq);
+                beacon_ok &= beacon != 0;
                 if k < 8 {
                     let ssid_len = (u32_at(e, 0) as usize).min(32);
                     Line::new("info: bss ")
@@ -1103,13 +1327,13 @@ fn interface(c: &mut Checks, api: &Api, h: Handle, i: usize, g: &Guid) {
                         .s(" phy ")
                         .dec(u32_at(e, 52).into())
                         .s(" rssi ")
-                        .sdec(i64::from(u32_at(e, 56) as i32))
+                        .sdec(i64::from(rssi))
                         .s(" link quality ")
-                        .dec(u32_at(e, 60).into())
+                        .dec(quality.into())
                         .s(" freq ")
-                        .dec(u32_at(e, 92).into())
+                        .dec(freq.into())
                         .s(" kHz beacon ")
-                        .dec(u16_at(e, 66).into())
+                        .dec(beacon.into())
                         .s(" ie ")
                         .dec(ie_off as u64)
                         .s("+")
@@ -1118,6 +1342,11 @@ fn interface(c: &mut Checks, api: &Api, h: Handle, i: usize, g: &Guid) {
                 }
             }
             c.ok(ies_inside, "every BSS entry's IEs lie inside dwTotalSize", 0);
+            c.ok(ies_after, "every BSS entry's IEs lie after the entries", 0);
+            c.ok(rssi_ok, "every BSS's lRssi is in dBm, below 0", 0);
+            c.ok(quality_ok, "every BSS's uLinkQuality is 0..=100", 0);
+            c.ok(freq_ok, "every BSS's centre frequency is in kHz, in a Wi-Fi band", 0);
+            c.ok(beacon_ok, "every BSS has a beacon period", 0);
             (api.free)(list.cast());
         }
 
@@ -1128,9 +1357,11 @@ fn interface(c: &mut Checks, api: &Api, h: Handle, i: usize, g: &Guid) {
         if r == 0 && !list.is_null() {
             let n = u32_at(list, 0) as usize;
             Line::new("info: profiles ").dec(n as u64).end();
+            let mut flags_ok = true;
             for k in 0..n {
                 let e = list.add(8 + k * PROFILE);
                 let flags = u32_at(e, 512);
+                flags_ok &= flags & !3 == 0;
                 Line::new("info: profile ")
                     .dec(k as u64)
                     .s(" name ")
@@ -1140,6 +1371,18 @@ fn interface(c: &mut Checks, api: &Api, h: Handle, i: usize, g: &Guid) {
                     .s(if flags & 1 != 0 { " group_policy" } else { "" })
                     .s(if flags & 2 != 0 { " user" } else { "" })
                     .end();
+            }
+            c.ok(flags_ok, "profile flags are only group_policy and user", 0);
+            let listed =
+                |name: *const u8| (0..n).any(|k| wide_eq(list.add(8 + k * PROFILE), name, 256));
+            let all_named = named[..named_n].iter().all(|w| listed(w.as_ptr().cast()));
+            c.ok(all_named, "every profile the network list names is in the profile list", 0);
+            if connected {
+                c.ok(
+                    listed(connected_profile.as_ptr().cast()),
+                    "the connection's profile is in the profile list",
+                    0,
+                );
             }
             (api.free)(list.cast());
         }

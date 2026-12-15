@@ -888,12 +888,15 @@ fn check_object(
         ObjectBody::SharedGpuFile(_) => {
             return Err(refuse("an open shared GPU resource"));
         }
+        // A wlanapi session's registrations and queue are not carried.
+        ObjectBody::WlanFile(_) => return Err(refuse("a wlanapi session")),
         ObjectBody::Volume
         | ObjectBody::VolumeFile(_)
         | ObjectBody::DiskDevice(_)
         | ObjectBody::Disk(_)
         | ObjectBody::NullDevice
         | ObjectBody::SharedGpuDevice
+        | ObjectBody::WlanDevice
         | ObjectBody::MupDevice
         | ObjectBody::Null(_) => return Err(refuse("a device handle")),
         // The host's request lives in the browser's page, which a
