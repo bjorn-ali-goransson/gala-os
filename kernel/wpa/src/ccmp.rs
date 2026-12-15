@@ -13,9 +13,17 @@
 //!   number cleared (the fragment number kept); A4 if present; QoS Control
 //!   with only the TID kept. An HT Control field is not in the AAD.
 //!
+//! - Replay detection (12.5.3.4.4): a receiver keeps a counter per key
+//!   ([`ReplayCounters`]), one per TID for QoS data frames (TIDs 0 to 15)
+//!   and one for non-QoS data frames. [`decrypt_checked`] refuses a frame
+//!   whose PN is not larger than its counter before decrypting it, and
+//!   moves the counter only once the frame's MIC verified, so a forged
+//!   frame with a large PN cannot block the genuine ones after it. A
+//!   pairwise key's counters start at 0 (its PNs start at 1), a group
+//!   key's at the Key RSC the key came with.
+//!
 //! Only data frames (type 2): management frames with PMF are left
-//! (ROADMAP WF). The PN's replay check is the caller's: [`decrypt`] gives
-//! the PN, the receiver keeps the last one per key and TID.
+//! (ROADMAP WF).
 
 use crate::ccm;
 
@@ -43,6 +51,9 @@ pub enum CcmpError {
     Buffer,
     /// The MIC does not match.
     Mic,
+    /// [`decrypt_checked`]: the PN is not larger than `last`, the
+    /// counter of its key and TID (12.5.3.4.4).
+    Replay { pn: u64, last: u64 },
 }
 
 /// What [`decrypt`] found.
@@ -51,10 +62,59 @@ pub struct Decrypted {
     /// The packet number, for the caller's replay check.
     pub pn: u64,
     pub key_id: u8,
+    /// The TID of a QoS data frame (its QoS Control's bits 0 to 3); none
+    /// for a non-QoS data frame.
+    pub tid: Option<u8>,
     /// The MAC header's length (the plaintext's payload starts there).
     pub header_len: usize,
     /// The plaintext MPDU's length (header and payload) in the output.
     pub len: usize,
+}
+
+/// The counters: TIDs 0 to 15, then non-QoS data frames.
+const COUNTERS: usize = 17;
+
+/// A key's receive replay counters (12.5.3.4.4): the largest PN taken
+/// per TID, and for non-QoS data frames.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayCounters {
+    last: [u64; COUNTERS],
+}
+
+impl Default for ReplayCounters {
+    fn default() -> Self {
+        ReplayCounters::new()
+    }
+}
+
+impl ReplayCounters {
+    /// A pairwise key's counters: 0, so the first PN taken is 1 or more.
+    pub const fn new() -> ReplayCounters {
+        ReplayCounters::starting_at(0)
+    }
+
+    /// Counters at `pn`: a frame is taken from PN `pn + 1` on.
+    pub const fn starting_at(pn: u64) -> ReplayCounters {
+        ReplayCounters { last: [pn & MAX_PN; COUNTERS] }
+    }
+
+    /// A group key's counters from the Key RSC it came with (12.7.2: for
+    /// CCMP the PN, PN0 in the first octet, in the first six octets).
+    pub fn from_rsc(rsc: &[u8; 8]) -> ReplayCounters {
+        ReplayCounters::starting_at(u64::from_le_bytes(*rsc) & MAX_PN)
+    }
+
+    fn slot(tid: Option<u8>) -> usize {
+        match tid {
+            Some(t) => (t & 0x0f) as usize,
+            None => COUNTERS - 1,
+        }
+    }
+
+    /// The counter of a TID (`None`: non-QoS data frames).
+    pub fn last(&self, tid: Option<u8>) -> u64 {
+        self.last[Self::slot(tid)]
+    }
 }
 
 /// A data frame's MAC header layout.
@@ -163,8 +223,31 @@ pub fn encrypt(
 
 /// Decrypts a protected data MPDU into `out`: its MAC header with
 /// Protected Frame cleared, then the plaintext payload. Nothing of the
-/// payload is left in `out` if the MIC does not match.
+/// payload is left in `out` if the MIC does not match. No replay check:
+/// that is [`decrypt_checked`].
 pub fn decrypt(tk: &[u8; 16], mpdu: &[u8], out: &mut [u8]) -> Result<Decrypted, CcmpError> {
+    unprotect(tk, mpdu, out, None)
+}
+
+/// [`decrypt`] with the replay check of 12.5.3.4.4 against the key's
+/// counters: a PN not larger than its TID's counter is refused before
+/// anything is decrypted (`out` is left as it was); the counter moves to
+/// the PN once the MIC verified.
+pub fn decrypt_checked(
+    tk: &[u8; 16],
+    counters: &mut ReplayCounters,
+    mpdu: &[u8],
+    out: &mut [u8],
+) -> Result<Decrypted, CcmpError> {
+    unprotect(tk, mpdu, out, Some(counters))
+}
+
+fn unprotect(
+    tk: &[u8; 16],
+    mpdu: &[u8],
+    out: &mut [u8],
+    counters: Option<&mut ReplayCounters>,
+) -> Result<Decrypted, CcmpError> {
     let hdr = parse_header(mpdu)?;
     if mpdu.len() < hdr.len + HEADER + MIC {
         return Err(CcmpError::Short);
@@ -177,6 +260,13 @@ pub fn decrypt(tk: &[u8; 16], mpdu: &[u8], out: &mut [u8]) -> Result<Decrypted, 
         return Err(CcmpError::NoExtIv);
     }
     let pn = u64::from_le_bytes([c[0], c[1], c[4], c[5], c[6], c[7], 0, 0]);
+    let tid = hdr.qos.then(|| mpdu[if hdr.a4 { 30 } else { 24 }] & 0x0f);
+    let slot = ReplayCounters::slot(tid);
+    if let Some(r) = &counters
+        && pn <= r.last[slot]
+    {
+        return Err(CcmpError::Replay { pn, last: r.last[slot] });
+    }
     let data_len = mpdu.len() - hdr.len - HEADER - MIC;
     let len = hdr.len + data_len;
     if out.len() < len {
@@ -188,7 +278,12 @@ pub fn decrypt(tk: &[u8; 16], mpdu: &[u8], out: &mut [u8]) -> Result<Decrypted, 
     out[1] &= !0x40;
     out[hdr.len..len].copy_from_slice(&mpdu[hdr.len + HEADER..mpdu.len() - MIC]);
     match ccm::open(tk, &nonce, &aad[..n], &mut out[hdr.len..len], &mpdu[mpdu.len() - MIC..]) {
-        Ok(()) => Ok(Decrypted { pn, key_id: c[3] >> 6, header_len: hdr.len, len }),
+        Ok(()) => {
+            if let Some(r) = counters {
+                r.last[slot] = pn;
+            }
+            Ok(Decrypted { pn, key_id: c[3] >> 6, tid, header_len: hdr.len, len })
+        }
         Err(ccm::CcmError::Mic) => Err(CcmpError::Mic),
         Err(ccm::CcmError::Parameters) => Err(CcmpError::Parameters),
     }

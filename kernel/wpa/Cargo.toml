@@ -19,3 +19,6 @@ sha1 = { version = "0.10", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 hmac = { version = "0.12", default-features = false }
 aes = { version = "0.8", default-features = false }
+# Key material wiped on drop (PMK, PTK, GTK and the buffers they pass
+# through) with writes the compiler keeps, without `unsafe` here.
+zeroize = { version = "1", default-features = false }

@@ -11624,7 +11624,8 @@ wpa`, part of `cargo xtask test`) and built for `x86_64-unknown-none` in
 CI, so the kernel or a user-mode service can take it. Written from IEEE
 802.11-2020 and the RFCs only (CLEAN_ROOM.md); SHA-1, SHA-256, HMAC and
 the AES block function are the RustCrypto crates bcrypt.dll links, the
-rest is the crate's own.
+wipe of key material is `zeroize`'s volatile writes, the rest is the
+crate's own.
 
 - `crypto`: PBKDF2-HMAC-SHA1 (RFC 8018), the PRF of 12.7.1.2 (PRF-384),
   the KDF of 12.7.1.7.2 with SHA-256 (the counter and the length in bits
@@ -11650,46 +11651,98 @@ rest is the crate's own.
   is checked in this order: a replay counter larger than any seen in
   the session, the ANonce of message 1, the MIC, Key Length 16,
   Encrypted Key Data, the RFC 3394 unwrap with the KEK, then the Key
-  Data's elements and KDEs up to the 0xdd padding: its RSNE must equal
-  the Beacon's byte for byte and a GTK KDE (Key ID, Tx, 16 to 32
+  Data's elements and KDEs up to the 0xdd padding (`kde`): its first
+  RSNE must equal the Beacon's byte for byte; a second RSNE is the
+  authenticator's pairwise cipher assignment (12.7.6.4: the STA uses it
+  or refuses the association), accepted only if it is exactly one
+  suite, CCMP-128, which the STA's own RSNE offered (an own RSNE
+  without a pairwise list offers CCMP-128, 9.4.2.24.1's default); a
+  third RSNE is malformed Key Data; a GTK KDE (Key ID, Tx, 16 to 32
   octets) must be there; the Key RSC is the GTK's receive counter.
   Message 4 (MIC, Secure, message 3's counter) is sent and the PTK and
-  GTK are handed over (`Step::SendAndInstall`).
+  GTK are handed over (`Step::SendAndInstall`; `Keys::gtk` is none when
+  message 3's GTK is the one installed, as in a PTK rekey).
+- The group key handshake (12.7.7, `group`): group message 1 (Key Type
+  group, Ack, MIC, Secure, Encrypted Key Data, Install clear) is taken
+  only once a PTK is installed (a PTK rekey under way leaves the old one
+  in force) and checked in this order: the flags, a replay counter
+  larger than the local one (the counter the 4-way handshake shares,
+  12.7.2 c)), the MIC under the KCK, Encrypted Key Data, the unwrap
+  with the KEK, a GTK KDE; the Key RSC is the new GTK's receive
+  counter. Group message 2 (MIC, Secure, Key Type group, group message
+  1's counter, no Key Data) is sent and the GTK handed over
+  (`Step::SendAndInstallGtk`); the same GTK under the same Key ID again
+  (group message 2 lost, group message 1 retransmitted with a new
+  counter) is answered with `Step::Send` and not handed over.
 - `ccm` and `ccmp`: CCM (RFC 3610) in place, any M and L, and CCMP-128
   (12.5.3) for data frames: the CCMP header (PN, ExtIV, Key ID), the
   nonce (the TID, A2, the PN) and the AAD (the header with the fields a
   retransmission may change masked: subtype bits 4 to 6, Retry, Power
   Management, More Data, Order in a QoS frame, the sequence number, the
   QoS Control's bits other than the TID; A4 if present; no HT Control).
+  The receive replay check (12.5.3.4.4) is `ccmp::ReplayCounters`, one
+  per key: a counter per TID (0 to 15) for QoS data frames and one for
+  non-QoS data frames, the largest PN taken. `decrypt_checked` refuses
+  a PN not larger than its counter (`CcmpError::Replay`) before
+  decrypting anything, and moves the counter only once the MIC verified,
+  so a forged frame with a large PN cannot shut out the genuine ones. A
+  pairwise key's counters start at 0 (`ReplayCounters::new`), a group
+  key's at its Key RSC (`Gtk::rx_counters`, the PN PN0 first in the
+  RSC's first six octets): the PN equal to the RSC is refused. `decrypt`
+  without the check stays for callers that keep their own.
+- `wipe`: the PMK, PTK and GTK implement `Zeroize` and clear their key
+  octets when dropped (`zeroize`'s volatile writes, so the crate keeps
+  `forbid(unsafe_code)`); a key replaced (an `Option` assigned, a
+  rekey) is dropped and so wiped. The buffers the crate fills with
+  secrets itself are wiped where used: the PTK before it is split,
+  PBKDF2's blocks, unwrapped Key Data (`kde::unwrap_with` wipes its
+  buffer whatever the parse gave).
 
 Invariants: nothing panics on a peer's bytes; a refused frame changes
 no state (the local replay counter moves only once a MIC verified and
-the frame was accepted) and leaves no plaintext behind (CCM and the key
-unwrap zero their output on a failed check); MICs and integrity values
-are compared in constant time; the keys are handed over once per
-handshake, so a message 3 retransmitted with a new counter after
-completion is answered with message 4 but its keys are not installed
-again (12.7.6.4; reinstalling them would reset the receive counters);
-a PTK rekey is a new message 1. Every refusal is a `Reject` with
-`reason()`, the text an `events=net` entry will carry: a malformed
-frame, the wrong descriptor version, a group key message, an unexpected
-message, a replayed counter, a changed ANonce, a MIC failure, the wrong
-key length, unencrypted or unwrappable or malformed Key Data, an RSNE
-that is not the Beacon's, no GTK. Keys print as `..` in `Debug`.
+the frame was accepted; a CCMP receive counter only once the MIC
+verified) and leaves no plaintext behind (CCM and the key unwrap zero
+their output on a failed check, a replayed CCMP frame is refused before
+it is decrypted); MICs, integrity values and a GTK compared with the
+installed one are compared in constant time; a key is handed over
+once: a message 3 retransmitted with a new counter after completion is
+answered with message 4 but its keys are not installed again, a group
+message 1 carrying the installed GTK is answered with group message 2
+but the GTK is not installed again, and a PTK rekey's message 3 hands
+over no GTK if it carries the installed one (12.7.6.4; reinstalling a
+key would reset its receive counters); a PTK rekey is a new message 1.
+Every refusal is a `Reject` with `reason()`, the text an `events=net`
+entry will carry: a malformed frame, the wrong descriptor version, a
+group key message before the PTK, an unexpected message, a replayed
+counter, a changed ANonce, a MIC failure, the wrong key length,
+unencrypted or unwrappable or malformed Key Data, an RSNE that is not
+the Beacon's, a pairwise cipher assignment the STA cannot use, no GTK
+KDE. Keys print as `..` in `Debug`.
 
 Limits: PSK and PSK-SHA256 with CCMP-128 only (no TKIP, GCMP, SAE or
-802.1X/EAP); one RSNE in message 3 (a second, for the pairwise cipher,
-is ignored); the group key handshake, PMF (IGTK, BIP, protected
-management frames), the PN replay windows and key material zeroed on
-drop are not there yet (ROADMAP WF layer 3). The tests: RFC 6070
+802.1X/EAP); PMF (IGTK, BIP, protected management frames and their
+replay counter) is not there yet (ROADMAP WF layer 3); the GTK is
+compared with the last one installed only, not one per Key ID; a
+non-QoS data frame has a counter of its own beside the 16 TIDs; the
+wipe cannot reach the copies a move leaves behind (on a stack, in a
+register) or the states inside RustCrypto's HMAC and AES, and a drop
+is not observed by the tests (that would take `unsafe`: they check
+that each key type has drop glue and that its wipe clears every key
+octet). The tests: RFC 6070
 (PBKDF2), Annex J.4.2 (the PSK), J.3 (the PRF), RFC 3394 section 4, RFC
 4493 section 4, RFC 3610 packet vector 1 and the CCMP vector of Annex J
 (a data frame with Retry, PN 0xB5039776E70C), each a published value;
 the PTK and the KDF-SHA256 have no published vector in the tests yet
 (the PTK is PRF-384 over the inputs above; both are checked end to end
-only). `tests/handshake.rs` is an authenticator scripted from 12.7.6 that
-runs the handshake against the supplicant for both AKMs, checks that
-both sides hold the same PTK and GTK, and makes each refusal happen.
+only). `tests/handshake.rs` is an authenticator scripted from 12.7.6 and
+12.7.7 that runs the 4-way handshake and GTK rekeys against the
+supplicant for both AKMs, checks that both sides hold the same PTK and
+GTK and that its own checks of messages 2 and 4 and group message 2
+pass, and makes each refusal happen (group messages replayed, with a
+bad MIC, without a GTK KDE, unencrypted, before the PTK; second RSNEs
+that assign CCMP-128, TKIP or a list; a retransmitted group message 1;
+a PTK rekey with the same GTK). The CCMP replay counters are checked on
+frames the crate encrypts (no published vector covers them).
 
 ### Plan: IPv6 (ROADMAP N3)
 

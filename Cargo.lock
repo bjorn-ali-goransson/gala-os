@@ -3883,6 +3883,7 @@ dependencies = [
  "hmac",
  "sha1",
  "sha2",
+ "zeroize",
 ]
 
 [[package]]

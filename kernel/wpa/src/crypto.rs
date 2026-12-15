@@ -15,6 +15,7 @@ use aes::{Aes128, Aes192, Aes256};
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
 use sha2::Sha256;
+use zeroize::Zeroize;
 
 /// The SHA-1 output size.
 pub const SHA1_LEN: usize = 20;
@@ -53,6 +54,8 @@ pub fn pbkdf2_hmac_sha1(password: &[u8], salt: &[u8], iterations: u32, out: &mut
             }
         }
         chunk.copy_from_slice(&t[..chunk.len()]);
+        u.zeroize();
+        t.zeroize();
     }
 }
 

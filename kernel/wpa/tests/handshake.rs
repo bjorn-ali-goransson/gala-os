@@ -1,8 +1,9 @@
-//! The 4-way handshake end to end: a scripted authenticator, written from
-//! IEEE 802.11-2020 12.7.6 (the authenticator's side of messages 1 and 3,
-//! its checks of messages 2 and 4), against the crate's supplicant. Both
-//! must come out with the same PTK and GTK; each way a frame can be wrong
-//! must be refused with its own reason.
+//! The 4-way and group key handshakes end to end: a scripted
+//! authenticator, written from IEEE 802.11-2020 12.7.6 and 12.7.7 (the
+//! authenticator's side of messages 1 and 3 and of group message 1, its
+//! checks of messages 2 and 4 and of group message 2), against the
+//! crate's supplicant. Both must come out with the same PTK and GTK; each
+//! way a frame can be wrong must be refused with its own reason.
 // A host test: std and allocation are fine here.
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
@@ -22,6 +23,8 @@ const RSNE_PSK_SHA256: [u8; 22] = [
     0x30, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 6, 0, 0,
 ];
 const GTK: [u8; 16] = *b"group-key-16byte";
+/// The GTK of a rekey.
+const GTK2: [u8; 16] = *b"second-group-key";
 const ANONCE: [u8; 32] = [0xa5; 32];
 
 struct Authenticator {
@@ -31,12 +34,37 @@ struct Authenticator {
     counter: u64,
     anonce: [u8; 32],
     ptk: Option<Ptk>,
+    /// The GTK and Key ID messages 3 and group messages 1 carry.
+    gtk: [u8; 16],
+    gtk_id: u8,
+}
+
+/// A GTK KDE (12.7.2, Figure 12-37): OUI 00-0F-AC, data type 1, the Key
+/// ID (Tx clear), a reserved octet, the GTK.
+fn gtk_kde(key_id: u8, gtk: &[u8]) -> Vec<u8> {
+    let mut kde = vec![0xdd, 6 + gtk.len() as u8, 0x00, 0x0f, 0xac, 1, key_id, 0];
+    kde.extend_from_slice(gtk);
+    kde
+}
+
+/// Key Data padded (12.7.2 j): 0xdd then zeros, to a multiple of 8 and at
+/// least 16 octets) and wrapped with the KEK (RFC 3394).
+fn wrap(kek: &[u8; 16], mut kd: Vec<u8>) -> Vec<u8> {
+    if !kd.len().is_multiple_of(8) || kd.len() < 16 {
+        kd.push(0xdd);
+        while !kd.len().is_multiple_of(8) || kd.len() < 16 {
+            kd.push(0);
+        }
+    }
+    let mut wrapped = vec![0u8; kd.len() + 8];
+    aes_key_wrap(kek, &kd, &mut wrapped).unwrap();
+    wrapped
 }
 
 impl Authenticator {
     fn new(akm: Akm, pass: &[u8], rsne: &'static [u8]) -> Self {
         let pmk = Pmk::from_passphrase(pass, b"gala").unwrap();
-        Authenticator { akm, pmk, rsne, counter: 0, anonce: ANONCE, ptk: None }
+        Authenticator { akm, pmk, rsne, counter: 0, anonce: ANONCE, ptk: None, gtk: GTK, gtk_id: 1 }
     }
 
     fn version(&self) -> u16 {
@@ -83,22 +111,18 @@ impl Authenticator {
 
     /// Message 3: Install, Ack, MIC, Secure, Encrypted Key Data; the
     /// ANonce again; Key Data (the AP's RSNE and the GTK KDE, 12.7.2
-    /// Table 12-8 / Figure 12-35) padded (12.7.2 j)) and wrapped with the
-    /// KEK (RFC 3394).
+    /// Table 12-8 / Figure 12-35) padded and wrapped with the KEK.
     fn message3_with(&mut self, rsne: &[u8], counter_step: u64) -> Vec<u8> {
+        let mut kd = rsne.to_vec();
+        kd.extend(gtk_kde(self.gtk_id, &self.gtk));
+        self.message3_key_data(kd, counter_step)
+    }
+
+    /// Message 3 with this Key Data (before padding and wrapping).
+    fn message3_key_data(&mut self, kd: Vec<u8>, counter_step: u64) -> Vec<u8> {
         self.counter += counter_step;
         let ptk = self.ptk.as_ref().unwrap();
-        let mut kd = rsne.to_vec();
-        kd.extend_from_slice(&[0xdd, 6 + GTK.len() as u8, 0x00, 0x0f, 0xac, 1, 0x01, 0]);
-        kd.extend_from_slice(&GTK);
-        if !kd.len().is_multiple_of(8) || kd.len() < 16 {
-            kd.push(0xdd);
-            while !kd.len().is_multiple_of(8) || kd.len() < 16 {
-                kd.push(0);
-            }
-        }
-        let mut wrapped = vec![0u8; kd.len() + 8];
-        aes_key_wrap(&ptk.kek, &kd, &mut wrapped).unwrap();
+        let wrapped = wrap(&ptk.kek, kd);
         let mut k = KeyFrame::new(
             2,
             KeyInfo::PAIRWISE
@@ -138,6 +162,61 @@ impl Authenticator {
         }
         Ok(())
     }
+
+    /// Group message 1's Key Information (12.7.7.2): Secure, MIC, Ack,
+    /// Encrypted Key Data, Key Type group, Install clear.
+    fn group_info(&self) -> KeyInfo {
+        KeyInfo::ACK
+            | KeyInfo::MIC
+            | KeyInfo::SECURE
+            | KeyInfo::ENCRYPTED_KEY_DATA
+            | KeyInfo::version(self.version())
+    }
+
+    /// A group message 1 with this Key Information and Key Data (before
+    /// padding and wrapping): a new replay counter (unless `counter_step`
+    /// is 0), the GTK's Key RSC, the MIC under the KCK.
+    fn group_message1_raw(&mut self, info: KeyInfo, kd: Vec<u8>, counter_step: u64) -> Vec<u8> {
+        self.counter += counter_step;
+        let ptk = self.ptk.as_ref().unwrap();
+        let wrapped = wrap(&ptk.kek, kd);
+        let mut k = KeyFrame::new(2, info);
+        k.replay_counter = self.counter;
+        k.rsc = [0x20, 0x01, 0, 0, 0, 0, 0, 0];
+        let mut buf = [0u8; MAX_FRAME];
+        let n = k.write(&wrapped, &mut buf).unwrap();
+        eapol::set_mic(self.akm, &ptk.kck, &mut buf[..n]);
+        buf[..n].to_vec()
+    }
+
+    /// Group message 1 of a rekey to `gtk` under `key_id` (12.7.7.2).
+    fn rekey(&mut self, gtk: [u8; 16], key_id: u8) -> Vec<u8> {
+        self.gtk = gtk;
+        self.gtk_id = key_id;
+        let info = self.group_info();
+        self.group_message1_raw(info, gtk_kde(key_id, &gtk), 1)
+    }
+
+    /// Group message 2's checks (12.7.7.3): Secure and MIC, no Ack, Key
+    /// Type group, group message 1's replay counter, no Key Data, a valid
+    /// MIC.
+    fn take_group_message2(&self, m2: &[u8]) -> Result<(), &'static str> {
+        let (k, data) = KeyFrame::parse(m2).map_err(|_| "malformed")?;
+        if !k.info.contains(KeyInfo::MIC | KeyInfo::SECURE)
+            || k.info.contains(KeyInfo::ACK)
+            || k.info.contains(KeyInfo::PAIRWISE)
+            || k.info.contains(KeyInfo::ENCRYPTED_KEY_DATA)
+        {
+            return Err("not group message 2");
+        }
+        if k.replay_counter != self.counter || !data.is_empty() {
+            return Err("replay counter or key data");
+        }
+        if !eapol::check_mic(self.akm, &self.ptk.as_ref().unwrap().kck, m2) {
+            return Err("MIC");
+        }
+        Ok(())
+    }
 }
 
 fn supplicant(akm: Akm, pass: &[u8], ap_rsne: &[u8], own_rsne: &[u8]) -> Supplicant {
@@ -155,7 +234,9 @@ fn rng(seed: u8) -> impl FnMut(&mut [u8; 32]) {
 
 fn sent(step: &Step) -> Vec<u8> {
     match step {
-        Step::Send(f) | Step::SendAndInstall(f, _) => f.as_bytes().to_vec(),
+        Step::Send(f) | Step::SendAndInstall(f, _) | Step::SendAndInstallGtk(f, _) => {
+            f.as_bytes().to_vec()
+        }
     }
 }
 
@@ -172,9 +253,10 @@ fn handshake(akm: Akm, rsne: &'static [u8]) {
     let ptk = ap.ptk.as_ref().unwrap();
     assert_eq!(keys.ptk, *ptk);
     assert_eq!(keys.ptk.tk, ptk.tk);
-    assert_eq!(keys.gtk.key(), &GTK);
-    assert_eq!(keys.gtk.key_id, 1);
-    assert_eq!(keys.gtk.rsc, [0x10, 0, 0, 0, 0, 0, 0, 0]);
+    let gtk = keys.gtk.as_ref().unwrap();
+    assert_eq!(gtk.key(), &GTK);
+    assert_eq!(gtk.key_id, 1);
+    assert_eq!(gtk.rsc, [0x10, 0, 0, 0, 0, 0, 0, 0]);
     assert!(sta.is_complete());
 }
 
@@ -285,10 +367,12 @@ fn unexpected_messages() {
         sta.receive(&buf[..n], &mut r).unwrap_err(),
         Reject::DescriptorVersion { got: 1, want: 2 }
     );
-    // A group key message (Key Type 0): not this handshake's.
+    // A group key message (Key Type 0) before the 4-way handshake
+    // completed: there is no PTK to check it with.
     other.info = KeyInfo::ACK | KeyInfo::MIC | KeyInfo::SECURE | KeyInfo::version(2);
     let n = other.write(&[], &mut buf).unwrap();
-    assert_eq!(sta.receive(&buf[..n], &mut r).unwrap_err(), Reject::GroupKeyMessage);
+    assert_eq!(sta.receive(&buf[..n], &mut r).unwrap_err(), Reject::NoPairwiseKey);
+    assert_eq!(Reject::NoPairwiseKey.reason(), "group key message before the pairwise key");
     // Too short for an EAPOL-Key frame.
     assert_eq!(
         sta.receive(&[2, 3, 0, 0], &mut r).unwrap_err(),
@@ -302,4 +386,224 @@ fn rejected_supplicant_configuration() {
     let cfg =
         Config { pmk, akm: Akm::Psk, aa: AA, spa: SPA, ap_rsne: &[0x30], own_rsne: &RSNE_PSK };
     assert!(Supplicant::new(&cfg).is_err());
+}
+
+// ---- The group key handshake (12.7.7). ----
+
+/// A completed 4-way handshake: the authenticator, the supplicant, its
+/// random source.
+fn associated(
+    akm: Akm,
+    rsne: &'static [u8],
+) -> (Authenticator, Supplicant, impl FnMut(&mut [u8; 32])) {
+    let mut ap = Authenticator::new(akm, b"correct horse battery", rsne);
+    let mut sta = supplicant(akm, b"correct horse battery", rsne, rsne);
+    let mut r = rng(0x50);
+    let m2 = sta.receive(&ap.message1(), &mut r).unwrap();
+    ap.take_message2(&sent(&m2)).unwrap();
+    let m4 = sta.receive(&ap.message3(), &mut r).unwrap();
+    assert!(matches!(m4, Step::SendAndInstall(..)));
+    ap.take_message4(&sent(&m4)).unwrap();
+    (ap, sta, r)
+}
+
+fn group_rekey(akm: Akm, rsne: &'static [u8]) {
+    let (mut ap, mut sta, mut r) = associated(akm, rsne);
+    let step = sta.receive(&ap.rekey(GTK2, 2), &mut r).unwrap();
+    let Step::SendAndInstallGtk(f, gtk) = &step else { panic!("no GTK installed: {step:?}") };
+    ap.take_group_message2(f.as_bytes()).unwrap();
+    assert_eq!(gtk.key(), &GTK2);
+    assert_eq!(gtk.key_id, 2);
+    assert!(!gtk.tx);
+    assert_eq!(gtk.rsc, [0x20, 0x01, 0, 0, 0, 0, 0, 0]);
+    // The GTK's receive counter starts at its Key RSC (PN 0x0120).
+    assert_eq!(gtk.rx_counters().last(None), 0x0120);
+    // And back to Key ID 1 with yet another key.
+    let step = sta.receive(&ap.rekey(*b"third group key!", 1), &mut r).unwrap();
+    let Step::SendAndInstallGtk(f, gtk) = &step else { panic!("no GTK installed: {step:?}") };
+    ap.take_group_message2(f.as_bytes()).unwrap();
+    assert_eq!((gtk.key(), gtk.key_id), (&b"third group key!"[..], 1));
+}
+
+#[test]
+fn wpa2_psk_group_rekey() {
+    group_rekey(Akm::Psk, &RSNE_PSK);
+}
+
+#[test]
+fn wpa2_psk_sha256_group_rekey() {
+    group_rekey(Akm::PskSha256, &RSNE_PSK_SHA256);
+}
+
+#[test]
+fn group_message_replayed() {
+    let (mut ap, mut sta, mut r) = associated(Akm::Psk, &RSNE_PSK);
+    let g1 = ap.rekey(GTK2, 2);
+    assert!(matches!(sta.receive(&g1, &mut r).unwrap(), Step::SendAndInstallGtk(..)));
+    // The same frame again: its counter is the local one.
+    assert_eq!(sta.receive(&g1, &mut r).unwrap_err(), Reject::Replay { counter: 3, last: 3 });
+    // A valid MIC with a counter not advanced past the local one.
+    let info = ap.group_info();
+    let g = ap.group_message1_raw(info, gtk_kde(1, &GTK), 0);
+    assert_eq!(sta.receive(&g, &mut r).unwrap_err(), Reject::Replay { counter: 3, last: 3 });
+}
+
+#[test]
+fn group_message_bad_mic_changes_nothing() {
+    let (mut ap, mut sta, mut r) = associated(Akm::Psk, &RSNE_PSK);
+    let mut g1 = ap.rekey(GTK2, 2);
+    g1[90] ^= 1;
+    assert_eq!(sta.receive(&g1, &mut r).unwrap_err(), Reject::Mic);
+    // The refused frame moved no counter: the genuine one with the same
+    // counter is taken.
+    g1[90] ^= 1;
+    let step = sta.receive(&g1, &mut r).unwrap();
+    assert!(matches!(step, Step::SendAndInstallGtk(..)));
+    ap.take_group_message2(&sent(&step)).unwrap();
+}
+
+#[test]
+fn group_message_without_gtk_kde() {
+    let (mut ap, mut sta, mut r) = associated(Akm::Psk, &RSNE_PSK);
+    let info = ap.group_info();
+    // Only a KDE of another type (a MAC address KDE, data type 3).
+    let kd = vec![0xdd, 10, 0x00, 0x0f, 0xac, 3, 2, 0, 0, 0, 0, 2];
+    let g1 = ap.group_message1_raw(info, kd, 1);
+    let e = sta.receive(&g1, &mut r).unwrap_err();
+    assert_eq!(e, Reject::NoGtk);
+    assert_eq!(e.reason(), "no GTK KDE in the key data");
+    // A GTK KDE that runs past the Key Data.
+    let mut kd = gtk_kde(2, &GTK2);
+    kd[1] += 8;
+    let g1 = ap.group_message1_raw(info, kd, 1);
+    assert_eq!(sta.receive(&g1, &mut r).unwrap_err(), Reject::KeyDataFormat);
+}
+
+#[test]
+fn group_message_flags() {
+    let (mut ap, mut sta, mut r) = associated(Akm::Psk, &RSNE_PSK);
+    let info = ap.group_info();
+    // Encrypted Key Data clear.
+    let g1 = ap.group_message1_raw(
+        KeyInfo(info.0 & !KeyInfo::ENCRYPTED_KEY_DATA.0),
+        gtk_kde(2, &GTK2),
+        1,
+    );
+    assert_eq!(sta.receive(&g1, &mut r).unwrap_err(), Reject::KeyDataNotEncrypted);
+    // Install set, or Secure clear: not a group message 1.
+    let g1 = ap.group_message1_raw(info | KeyInfo::INSTALL, gtk_kde(2, &GTK2), 1);
+    assert_eq!(sta.receive(&g1, &mut r).unwrap_err(), Reject::Unexpected);
+    let g1 = ap.group_message1_raw(KeyInfo(info.0 & !KeyInfo::SECURE.0), gtk_kde(2, &GTK2), 1);
+    assert_eq!(sta.receive(&g1, &mut r).unwrap_err(), Reject::Unexpected);
+    // A Key Data that does not unwrap under the KEK.
+    let mut g1 = ap.group_message1_raw(info, gtk_kde(2, &GTK2), 1);
+    let n = g1.len();
+    g1[n - 1] ^= 1;
+    eapol::set_mic(Akm::Psk, &ap.ptk.as_ref().unwrap().kck, &mut g1);
+    assert_eq!(sta.receive(&g1, &mut r).unwrap_err(), Reject::KeyDataUnwrap);
+}
+
+#[test]
+fn group_message_before_pairwise_key() {
+    // Messages 1 and 2 only: the authenticator has the PTK, the
+    // supplicant has not installed it.
+    let mut ap = Authenticator::new(Akm::Psk, b"correct horse battery", &RSNE_PSK);
+    let mut sta = supplicant(Akm::Psk, b"correct horse battery", &RSNE_PSK, &RSNE_PSK);
+    let mut r = rng(11);
+    let m2 = sta.receive(&ap.message1(), &mut r).unwrap();
+    ap.take_message2(&sent(&m2)).unwrap();
+    assert_eq!(sta.receive(&ap.rekey(GTK2, 2), &mut r).unwrap_err(), Reject::NoPairwiseKey);
+    // The handshake goes on: message 3 (with the GTK of the refused
+    // message) completes it.
+    assert!(matches!(sta.receive(&ap.message3(), &mut r).unwrap(), Step::SendAndInstall(..)));
+}
+
+#[test]
+fn group_message_retransmitted_same_gtk() {
+    let (mut ap, mut sta, mut r) = associated(Akm::Psk, &RSNE_PSK);
+    assert!(matches!(
+        sta.receive(&ap.rekey(GTK2, 2), &mut r).unwrap(),
+        Step::SendAndInstallGtk(..)
+    ));
+    // The authenticator lost group message 2 and sends the same GTK again
+    // with a new counter: answered, the GTK not installed again (that
+    // would reset its receive counter).
+    let step = sta.receive(&ap.rekey(GTK2, 2), &mut r).unwrap();
+    assert!(matches!(step, Step::Send(_)), "{step:?}");
+    ap.take_group_message2(&sent(&step)).unwrap();
+}
+
+#[test]
+fn ptk_rekey_keeps_the_gtk() {
+    let (mut ap, mut sta, mut r) = associated(Akm::Psk, &RSNE_PSK);
+    let first = ap.ptk.clone().unwrap();
+    // A new 4-way handshake: a new ANonce, so a new PTK; message 3
+    // carries the GTK already installed.
+    ap.anonce = [0x5a; 32];
+    let m2 = sta.receive(&ap.message1(), &mut r).unwrap();
+    ap.take_message2(&sent(&m2)).unwrap();
+    let step = sta.receive(&ap.message3(), &mut r).unwrap();
+    let Step::SendAndInstall(f, keys) = &step else { panic!("no keys: {step:?}") };
+    ap.take_message4(f.as_bytes()).unwrap();
+    assert_eq!(keys.ptk, *ap.ptk.as_ref().unwrap());
+    assert_ne!(keys.ptk, first);
+    assert!(keys.gtk.is_none(), "the GTK in use is not handed over again");
+}
+
+// ---- A second RSNE in message 3 (12.7.6.4): the pairwise cipher
+// assignment. ----
+
+/// RSNE_PSK with its pairwise suite replaced by TKIP (00-0F-AC:2).
+const RSNE_TKIP: [u8; 22] = [
+    0x30, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 1, 0, 0x00, 0x0f, 0xac, 2, 0, 0,
+];
+/// Two pairwise suites, CCMP-128 and TKIP.
+const RSNE_TWO: [u8; 26] = [
+    0x30, 24, 1, 0, 0x00, 0x0f, 0xac, 4, 2, 0, 0x00, 0x0f, 0xac, 4, 0x00, 0x0f, 0xac, 2, 1, 0,
+    0x00, 0x0f, 0xac, 2, 0, 0,
+];
+
+fn message3_with_rsnes(rsnes: &[&[u8]]) -> Result<Step, Reject> {
+    let mut ap = Authenticator::new(Akm::Psk, b"correct horse battery", &RSNE_PSK);
+    let mut sta = supplicant(Akm::Psk, b"correct horse battery", &RSNE_PSK, &RSNE_PSK);
+    let mut r = rng(13);
+    let m2 = sta.receive(&ap.message1(), &mut r).unwrap();
+    ap.take_message2(&sent(&m2)).unwrap();
+    let mut kd = Vec::new();
+    for e in rsnes {
+        kd.extend_from_slice(e);
+    }
+    kd.extend(gtk_kde(1, &GTK));
+    let step = sta.receive(&ap.message3_key_data(kd, 1), &mut r)?;
+    ap.take_message4(&sent(&step)).unwrap();
+    Ok(step)
+}
+
+#[test]
+fn second_rsne_assigns_ccmp() {
+    let step = message3_with_rsnes(&[&RSNE_PSK, &RSNE_PSK]).unwrap();
+    assert!(matches!(step, Step::SendAndInstall(..)));
+}
+
+#[test]
+fn second_rsne_assigns_another_cipher() {
+    // A cipher the STA did not offer and cannot use: the STA does not use
+    // the assignment, it refuses the association.
+    let e = message3_with_rsnes(&[&RSNE_PSK, &RSNE_TKIP]).unwrap_err();
+    assert_eq!(e, Reject::PairwiseCipher);
+    assert_eq!(e.reason(), "pairwise cipher assignment not CCMP-128");
+    // An assignment is one suite, not a list.
+    assert_eq!(message3_with_rsnes(&[&RSNE_PSK, &RSNE_TWO]).unwrap_err(), Reject::PairwiseCipher);
+    // An RSNE cut before its pairwise list assigns nothing.
+    assert_eq!(
+        message3_with_rsnes(&[&RSNE_PSK, &[0x30, 6, 1, 0, 0x00, 0x0f, 0xac, 4]]).unwrap_err(),
+        Reject::PairwiseCipher
+    );
+    // The first RSNE is still the Beacon's.
+    assert_eq!(message3_with_rsnes(&[&RSNE_TKIP, &RSNE_PSK]).unwrap_err(), Reject::RsneMismatch);
+    // A third RSNE is no field message 3 has.
+    assert_eq!(
+        message3_with_rsnes(&[&RSNE_PSK, &RSNE_PSK, &RSNE_PSK]).unwrap_err(),
+        Reject::KeyDataFormat
+    );
 }
