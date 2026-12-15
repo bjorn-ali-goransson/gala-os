@@ -1010,6 +1010,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("winsta_test", "ntdll.dll", "Windows/System32"),
     ("winsta_test", "kernel32.dll", "Windows/System32"),
     ("winsta_test", "user32.dll", "Windows/System32"),
+    // Closing another program's window (user/closewin_test).
+    ("closewin_test", "ntdll.dll", "Windows/System32"),
+    ("closewin_test", "kernel32.dll", "Windows/System32"),
+    ("closewin_test", "user32.dll", "Windows/System32"),
     ("clipboard_test", "ntdll.dll", "Windows/System32"),
     ("clipboard_test", "kernel32.dll", "Windows/System32"),
     ("clipboard_test", "user32.dll", "Windows/System32"),
@@ -4145,6 +4149,7 @@ const USER_PROGRAMS: &[&str] = &[
     "combase_test",
     "consolerun",
     "regset",
+    "closewin_test",
     "reparse_test",
 ];
 
@@ -11411,6 +11416,29 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "metrics_test: 0=1024 1=640 ",
             "metrics_test: ok",
             "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // Asking another program's window to close, as a user
+        // clicking its close button does: a program finds the window
+        // by its owner's process id and posts WM_CLOSE, and the
+        // program it reaches leaves with the exit code its own
+        // WM_DESTROY chose. A program that answers the close itself
+        // stays up, which is what a dialog box does to one
+        // (user/closewin_test).
+        name: "closewin_test",
+        cmdline: "qemu_exit run=closewin_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            // Asking another program's window to close, which is how a
+            // scenario ends a program that has no reason to end itself
+            // (consolerun's `--close-in`, ROADMAP OF): the window is
+            // found by the owner's process id alone, the close is
+            // posted from outside, and the program leaves with the exit
+            // code its own WM_DESTROY chose -- the test fails if it
+            // leaves with anybody else's.
+            "closewin_test: ok",
+            "closewin_test.exe (pid 4) exited with status 0x00000000",
         ],
     },
     Scenario {
