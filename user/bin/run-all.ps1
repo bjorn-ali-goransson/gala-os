@@ -59,6 +59,7 @@ $standardUserOnly = [ordered]@{
     disk_test          = "an administrator opens PhysicalDrive0, which is not xtask's 16 MiB scratch disk"
     partition_test     = "an administrator opens PhysicalDrive0, which is not xtask's empty 64 MiB scratch disk"
     mbr_partition_test = "an administrator opens PhysicalDrive0, which is not xtask's empty 64 MiB scratch disk"
+    multi_disk_test    = "an administrator opens every PhysicalDrive, and none holds the marks of xtask's four scratch disks"
 }
 ("# run-all.ps1 as $who" + [Environment]::NewLine) | Set-Content -Path $outAll -Encoding UTF8
 

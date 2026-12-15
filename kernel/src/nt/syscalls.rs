@@ -7020,7 +7020,7 @@ fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
             if call.process.read(input, &mut query[..n]).is_err() {
                 return NtStatus::ACCESS_VIOLATION;
             }
-            let identity = platform::disk_identity();
+            let identity = platform::disk_identity(disk_range.disk);
             let (bus, model) = match &identity {
                 Some((bus, model)) => (*bus, model.as_str()),
                 None => (0, ""),
@@ -7038,7 +7038,15 @@ fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
             finish_io(&entry.object, event.as_ref(), None, NtStatus::SUCCESS);
             return NtStatus::SUCCESS;
         }
-        let out = if super::disk::is_layout(code) {
+        let out = if code == super::disk::IOCTL_STORAGE_GET_DEVICE_NUMBER {
+            // Which disk, and which partition of it (0: the whole disk).
+            let mut out = Vec::new();
+            tri!(
+                out.try_extend_from_slice(&super::disk::device_number(disk_range))
+                    .map_err(|_| NtStatus::NO_MEMORY)
+            );
+            out
+        } else if super::disk::is_layout(code) {
             // A layout's input: a header and its partitions (at most the
             // 4096 entries a table holds).
             let len = (input_len as usize)
@@ -7056,7 +7064,7 @@ fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
             // A partition's length; the geometry is the disk's.
             tri!(super::disk::control(code, disk_range.sectors))
         } else {
-            tri!(super::disk::control(code, platform::disk_sectors()))
+            tri!(super::disk::control(code, platform::disk_sectors(disk_range.disk)))
         };
         if out.len() > output_len as usize {
             return NtStatus::BUFFER_TOO_SMALL;
@@ -7908,13 +7916,17 @@ fn disk_io(
     data.resize(length as usize, 0);
     let result = if write {
         match call.process.read(buffer, &mut data) {
-            Ok(()) => platform::disk_write(first, &data).map_err(super::disk::status),
+            Ok(()) => {
+                platform::disk_write(disk.range.disk, first, &data).map_err(super::disk::status)
+            }
             Err(_) => Err(NtStatus::ACCESS_VIOLATION),
         }
     } else {
-        platform::disk_read(first, &mut data).map_err(super::disk::status).and_then(|()| {
-            call.process.write(buffer, &data).map_err(|_| NtStatus::ACCESS_VIOLATION)
-        })
+        platform::disk_read(disk.range.disk, first, &mut data)
+            .map_err(super::disk::status)
+            .and_then(|()| {
+                call.process.write(buffer, &data).map_err(|_| NtStatus::ACCESS_VIOLATION)
+            })
     };
     let status = match result {
         Ok(()) => {
@@ -8204,7 +8216,7 @@ fn nt_query_information_file(call: &mut Call<'_>) -> NtStatus {
                 8
             }
             FILE_STANDARD_INFORMATION => {
-                let bytes = super::disk::size().to_le_bytes();
+                let bytes = super::disk::size(disk.range.disk).to_le_bytes();
                 out[..8].copy_from_slice(&bytes);
                 out[8..16].copy_from_slice(&bytes);
                 out[16..20].copy_from_slice(&1u32.to_le_bytes()); // NumberOfLinks
@@ -9068,7 +9080,9 @@ fn nt_flush_buffers_file(call: &mut Call<'_>) -> NtStatus {
             super::persist::flush(super::persist::Cause::FlushBuffers);
         }
         ObjectBody::Pipe(end) => tri!(end.flush()),
-        ObjectBody::Disk(_) => tri!(platform::disk_flush().map_err(super::disk::status)),
+        ObjectBody::Disk(disk) => {
+            tri!(platform::disk_flush(disk.range.disk).map_err(super::disk::status))
+        }
         _ => return NtStatus::OBJECT_TYPE_MISMATCH,
     }
     tri!(call.write_iosb(arg!(call, 1), NtStatus::SUCCESS, 0));

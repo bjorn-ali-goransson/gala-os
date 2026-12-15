@@ -224,16 +224,19 @@ impl crate::nt::platform::Entropy for Um {
 
 /// gala-um has no disk.
 impl Storage for Um {
-    fn disk_sectors() -> u64 {
+    fn disk_count() -> usize {
         0
     }
-    fn disk_read(_: u64, _: &mut [u8]) -> Result<(), DiskError> {
+    fn disk_sectors(_: usize) -> u64 {
+        0
+    }
+    fn disk_read(_: usize, _: u64, _: &mut [u8]) -> Result<(), DiskError> {
         Err(DiskError::OutOfRange)
     }
-    fn disk_write(_: u64, _: &[u8]) -> Result<(), DiskError> {
+    fn disk_write(_: usize, _: u64, _: &[u8]) -> Result<(), DiskError> {
         Err(DiskError::OutOfRange)
     }
-    fn disk_flush() -> Result<(), DiskError> {
+    fn disk_flush(_: usize) -> Result<(), DiskError> {
         Err(DiskError::OutOfRange)
     }
 }

@@ -1786,6 +1786,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "multi_disk_test"
+version = "0.1.0"
+
+[[package]]
 name = "multi_nic_test"
 version = "0.1.0"
 

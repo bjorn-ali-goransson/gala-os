@@ -720,23 +720,29 @@ mod kernel {
     const SUBCLASS_NVM: u8 = 0x08;
     const PROG_IF_NVME: u32 = 0x02;
 
-    /// Finds the first NVMe controller and sets it up; one that is not
-    /// usable says why in the log.
-    pub fn probe() -> Option<(Nvme<KernelPlatform>, pci::Address)> {
-        let mut found: Option<Function> = None;
+    /// Every NVMe controller, in PCI order (the first `N`).
+    pub fn find<const N: usize>() -> [Option<Function>; N] {
+        let mut found: [Option<Function>; N] = [None; N];
+        let mut n = 0;
         pci::for_each(|f| {
             let prog_if = f.config_u32(0x08) >> 8 & 0xff;
-            if found.is_none()
+            if n < N
                 && f.class == CLASS_STORAGE
                 && f.subclass == SUBCLASS_NVM
                 && prog_if == PROG_IF_NVME
             {
-                found = Some(*f);
+                found[n] = Some(*f);
+                n += 1;
             }
         });
-        let f = found?;
+        found
+    }
+
+    /// Sets NVMe controller `f` (one of `find`'s) up; one that is not
+    /// usable says why in the log.
+    pub fn probe(f: &Function) -> Option<Nvme<KernelPlatform>> {
         f.enable_memory_and_dma();
-        let regs = match Mmio::bar(&f, 0, REGS_LEN) {
+        let regs = match Mmio::bar(f, 0, REGS_LEN) {
             Ok(regs) => regs,
             Err(e) => {
                 warn!("disk: NVMe at {}: its registers could not be mapped ({e:?})", f.address);
@@ -744,7 +750,7 @@ mod kernel {
             }
         };
         match Nvme::start(KernelPlatform::new(regs)) {
-            Ok(dev) => Some((dev, f.address)),
+            Ok(dev) => Some(dev),
             Err(e) => {
                 warn!("disk: NVMe at {}: not usable: {e}", f.address);
                 None
@@ -754,7 +760,7 @@ mod kernel {
 }
 
 #[cfg(not(test))]
-pub use kernel::probe;
+pub use kernel::{find, probe};
 
 #[cfg(test)]
 mod tests {

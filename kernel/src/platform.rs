@@ -214,17 +214,20 @@ impl crate::nt::platform::Entropy for Kernel {
 }
 
 impl Storage for Kernel {
-    fn disk_sectors() -> u64 {
-        crate::disk::sectors()
+    fn disk_count() -> usize {
+        crate::disk::count()
     }
-    fn disk_read(first: u64, buf: &mut [u8]) -> Result<(), DiskError> {
-        crate::disk::read(first, buf)
+    fn disk_sectors(disk: usize) -> u64 {
+        crate::disk::sectors(disk)
     }
-    fn disk_write(first: u64, data: &[u8]) -> Result<(), DiskError> {
-        crate::disk::write(first, data)
+    fn disk_read(disk: usize, first: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+        crate::disk::read(disk, first, buf)
     }
-    fn disk_flush() -> Result<(), DiskError> {
-        crate::disk::flush()
+    fn disk_write(disk: usize, first: u64, data: &[u8]) -> Result<(), DiskError> {
+        crate::disk::write(disk, first, data)
+    }
+    fn disk_flush(disk: usize) -> Result<(), DiskError> {
+        crate::disk::flush(disk)
     }
 }
 

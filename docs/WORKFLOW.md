@@ -580,6 +580,7 @@ xtask that change how a scenario boots:
 | `TWO_NIC_SCENARIOS` | two user networks: `n0` at 10.0.3.0/24 behind a virtio-net card, and `n1` at 10.0.4.0/24 with no device until the scenario's `LINK_STEPS` plug a `usb-net` into its `qemu-xhci` (`device_add usb-net,id=nic1,netdev=n1,bus=xhci.0,...`); each has `xtask serve-page` at .100:80, and `n1` forwards 10.0.4.100:7 through `xtask relay` to a host port that comes back in to the guest's port 7 on `n1`, so the guest can connect to its own second card from outside (`multi_nic_test`) |
 | `LINK_STEPS` | monitor commands sent when the serial log first has a line, in order: something outside the guest at a moment the guest chooses, such as its link going down (`set_link n0 off`; `dhcp_link_test`, `static_link_test`) or its USB adapter unplugged and plugged in again (`device_del nic0`, `device_add usb-net,...`; `nic_hotplug_test`); each is noted in the run's output (`xtask: link: "<command>" at <t> s`, or what QEMU said, or that its line never came). A scenario in any of these lists (or `DHCP_SCENARIOS`, `USB_NET_SCENARIOS`) boots alone, never in a shared VM, which is set up as its group's and has no card of the scenario's own (`own_devices`) |
 | `DISK_SCENARIOS` | a disk, sparse, with the most it may take on the host; on virtio-blk unless `DISK_CONTROLLERS` names AHCI or NVMe ("Disk tests") |
+| `EXTRA_DISKS` | more disks after a `DISK_SCENARIOS` one, each on its controller with its own setup and check (`multi_disk_test`, `install_second_disk`, `persist_second_disk`; "Disk tests") |
 | `GPU_SCENARIOS` | a virtio-gpu screen ("GPU tests") |
 | `NO_I8042_SCENARIOS` | `-machine q35,i8042=off`: no PS/2 controller at all, as on a machine whose keyboard and mouse are USB alone (`no_i8042`) |
 | `SCREEN_SCENARIOS` | pixel checks through the QEMU monitor ("Screenshots") |
@@ -956,8 +957,18 @@ image, what the image must hold afterwards).
   controller with an `ide-hd`, since q35's own has the CD; NVMe:
   `nvme,serial=gala0`); such scenarios boot alone and not in gala-um.
   A driver change runs the scenarios of each controller
-  (`disk_test,disk_test_ahci,disk_test_nvme`, their `disk_reset*`, and
-  `persist_test,persist_nvme`).
+  (`disk_test,disk_test_ahci,disk_test_nvme`, their `disk_reset*`,
+  `persist_test,persist_nvme`, and `multi_disk_test`, which has all
+  three at once).
+- More than one disk: `EXTRA_DISKS` gives a disk scenario disks after
+  its own (controller, size, setup, check; `<iso>.disk<n>.img`, sparse,
+  deleted after a pass and kept after a failure as the first is). QEMU
+  gets them in that order, each with drive `d<n>` (an AHCI one on a
+  controller `ahci<n>` of its own, an NVMe one with serial `gala<n>`),
+  and the kernel numbers virtio-blk first, then NVMe, then AHCI, each
+  in PCI order, so the scenario's expected lines can name each disk's
+  number. A machine snapshot keeps one disk: xtask refuses to take one
+  of such a scenario.
 - `setup` and `check` see an image of up to 64 MiB whole, of a larger
   one only its first MiB. A larger disk with a layout of its own (a GPT
   with its backup at the end, partitions holding known bytes) is laid out
@@ -973,7 +984,10 @@ image, what the image must hold afterwards).
   it has a screen; the earlier boot, from the test image, gets
   `noscreen` as every BIOS boot of a test image does.
 - Raw disk access needs an administrator, so their programs run
-  `as=system`.
+  `as=system`. A program meant for Windows too finds its disks by what
+  xtask wrote on them, not by number (`multi_disk_test`'s marks at 12
+  MiB), or takes the number as an argument (`partition_test`): a real
+  machine's disk 0 is its system disk.
 - `earlier_boots` boots the same image first (each with the lines its
   log must have; logs kept as `<iso>.boot<n>.serial.log`): that is how a
   test checks what survives a reboot (`persist_test`, which tells the

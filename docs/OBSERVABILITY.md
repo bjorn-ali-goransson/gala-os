@@ -3877,6 +3877,16 @@ always on and cheap:
   cpu <id>`. Before the IDT is loaded (the first few hundred
   instructions) a fault still triple-faults: the last phase is then
   `entry` or `boot_info`.
+- **The disks** (ARCHITECTURE "Disk"): each disk the drivers found,
+  with the number it got (`disk: NVMe at 00:04.0 ...: disk 2`), each
+  device found and not used with why (`not usable: ...`, `no ATA
+  disk`), then the list (`disk: 4 disks: 0 virtio-blk (16 MiB), ...`,
+  or `disk: no disk`); each disk's NT names, size and model and its
+  partition table (`disk 1: GPT read: 2 partitions`, `disk 1: no
+  partition table (RAW)`), and with more than one disk the one C: is
+  kept on (`persist: C:'s disk is disk 1 of 2, ...`). A program that
+  finds no `\\.\PhysicalDriveN` it expected reads here whether the
+  device was there, was refused, or was numbered otherwise.
 - **SMP detail** in the boot log: Limine's MP response (count, BSP, each
   APIC id), the MADT's enabled CPUs and which of them the bootloader did
   not start, how long start-up took, CPUs the kernel started itself.

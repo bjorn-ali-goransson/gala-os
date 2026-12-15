@@ -868,6 +868,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("install_unattended", "target/install/release.tar", "gala"),
     ("install_unattended", "user/setup/unattend/install/gala-unattend.txt", "gala"),
     ("install_unattended_refused", "user/setup/unattend/refuse/gala-unattend.txt", "gala"),
+    ("install_second_disk", "target/install/release.tar", "gala"),
+    ("install_second_disk", "user/setup/unattend/second-disk/gala-unattend.txt", "gala"),
     // Installing into free space: by the command, and by an answer file
     // (`free-space = yes`) onto a disk with an EFI system partition.
     ("install_free_space", "target/install/release.tar", "gala"),
@@ -887,6 +889,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("partition_test", "kernel32.dll", "Windows/System32"),
     ("mbr_partition_test", "ntdll.dll", "Windows/System32"),
     ("mbr_partition_test", "kernel32.dll", "Windows/System32"),
+    ("multi_disk_test", "ntdll.dll", "Windows/System32"),
+    ("multi_disk_test", "kernel32.dll", "Windows/System32"),
     ("persist_test", "ntdll.dll", "Windows/System32"),
     ("persist_test", "kernel32.dll", "Windows/System32"),
     ("persist_test", "advapi32.dll", "Windows/System32"),
@@ -4050,6 +4054,7 @@ const USER_PROGRAMS: &[&str] = &[
     "disk_test",
     "partition_test",
     "mbr_partition_test",
+    "multi_disk_test",
     "rtl_test",
     "gui_test",
     "paint_thread_test",
@@ -10988,10 +10993,35 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit as=system run=mbr_partition_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
-            "disk: MBR read: signature 6a1ad15c, 2 partitions",
-            "disk: MBR read: signature 6a1ad15c, 6 partitions (3 logical in 3 EBRs)",
+            "disk 0: MBR read: signature 6a1ad15c, 2 partitions",
+            "disk 0: MBR read: signature 6a1ad15c, 6 partitions (3 logical in 3 EBRs)",
             "disk: \\Device\\Harddisk0\\Partition6: LBA 118784 for 6144 sectors",
             "mbr_partition_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // IN: more than one disk. Four scratch disks (EXTRA_DISKS: A and
+        // B on virtio-blk, C on NVMe, D on AHCI), each marked at 12 MiB;
+        // the program finds each by its mark among \\.\PhysicalDrive0-15,
+        // checks each one's IOCTLs, partitions B and C and writes through
+        // their partition devices (xtask checks all four images). The
+        // kernel numbers them virtio-blk, then NVMe, then AHCI, each kind
+        // in PCI order. As SYSTEM.
+        name: "multi_disk_test",
+        cmdline: "qemu_exit as=system run=multi_disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "disk: 4 disks: 0 virtio-blk (16 MiB), 1 virtio-blk (24 MiB), 2 NVMe (32 MiB), 3 AHCI (40 MiB)",
+            "disk: \\Device\\Harddisk3\\DR3 (\\\\.\\PhysicalDrive3): 81920 sectors (40 MiB), QEMU HARDDISK",
+            "disk 3: no partition table (RAW)",
+            "disk 1: GPT written with 1 partitions",
+            "disk: \\Device\\Harddisk2\\Partition1: LBA 4096 for 12288 sectors",
+            "multi_disk_test: disk A is PhysicalDrive0",
+            "multi_disk_test: disk B is PhysicalDrive1",
+            "multi_disk_test: disk C is PhysicalDrive2",
+            "multi_disk_test: disk D is PhysicalDrive3",
+            "multi_disk_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -11283,6 +11313,48 @@ const BASE_SCENARIOS: &[Scenario] = &[
              may run from it): not erased",
             "gala setup: refused: disk = 0 picks disk 0, which holds gala's C:",
             "unattended: gala setup --answer ended: Exit(4)",
+        ],
+    },
+    Scenario {
+        // IN: an installed machine's disk that is not the first: disk 0
+        // is an empty data disk, disk 1 (EXTRA_DISKS) holds gala's C:
+        // partition, so C: is kept on disk 1 (without `persist`) and disk
+        // 0 is not written (DISK_SCENARIOS checks both).
+        name: "persist_second_disk",
+        cmdline: "qemu_exit run=hello.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "persist: C:'s disk is disk 1 of 2, the first with gala's C: partition",
+            "persist: disk 1 has gala's C: partition (an installed machine): C: is kept",
+            "persist: C: is partition 2 of the disk (LBA 34816",
+            "persist: formatted the disk",
+            "Hello from user mode!",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // IN: the machine runs from disk 0 (gala's C: partition on it,
+        // kept without `persist`) and installs onto its second disk: the
+        // answer file's `only-empty` passes over disk 0 (listed, not
+        // offered) and picks the empty 512 MiB disk 1 (EXTRA_DISKS),
+        // which gets the GPT and EFI system partition; disk 0's table and
+        // partition 1 are as they were (DISK_SCENARIOS).
+        name: "install_second_disk",
+        cmdline: "qemu_exit events=setup",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "disk: 2 disks: 0 virtio-blk (64 MiB), 1 virtio-blk (512 MiB)",
+            "persist: C: is partition 2 of the disk (LBA",
+            "unattended: C:\\gala\\gala-unattend.txt is on the boot medium",
+            ": disks noted (disk 0): disk 0: 64 MiB, Virtio Block Device, gala's C: is on it",
+            ": disks noted (disk 1): disk 1: 512 MiB, Virtio Block Device, empty",
+            ": confirm noted (disk 1): disk 1 (512 MiB, Virtio Block Device) will be erased, all \
+             of it: confirmed by the answer file (disk = only-empty)",
+            ": partition done (disk 1): disk partitioned: EFI system partition 256 MiB",
+            "disk 1: GPT written with 2 partitions",
+            ": esp done (disk 1): EFI system partition written: FAT32",
+            ": done done (disk 1): done: disk 1 boots gala",
+            "unattended: gala setup --answer ended: Exit(0)",
         ],
     },
     Scenario {
@@ -18422,6 +18494,7 @@ const FULL_SYSTEM_SCENARIOS: &[&str] = &[
     "install_from_menu",
     "install_unattended",
     "install_unattended_refused",
+    "install_second_disk",
     "install_free_space",
     "install_free_space_esp",
     "office_install",
@@ -18957,10 +19030,17 @@ fn boot_tests(release: bool, filter: Option<&String>) -> Result {
         // plan was for this run only.
         let _ = fs::remove_dir_all(snapshot::modules_dir(&iso));
         let _ = fs::remove_file(iso.with_extension("hotswap.plan"));
+        let extras = match vm {
+            Vm::Single(s) => extra_disks(s.name).len(),
+            Vm::Batch(_) => 0,
+        };
         if result.1.iter().all(|(_, v)| v.is_ok()) {
             let _ = fs::remove_file(&iso);
             if !reuse_disk() {
                 let _ = fs::remove_file(&disk);
+                for n in 1..=extras {
+                    let _ = fs::remove_file(extra_disk_path(&iso, n));
+                }
             }
         } else if let Some(used) = host_usage_mib(&disk) {
             eprintln!(
@@ -19474,6 +19554,8 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("install_from_menu", "a disk, and the start menu and UAC's prompt on a screen"),
     ("install_unattended", "a disk, two boots and a restart of the machine"),
     ("install_unattended_refused", "a disk"),
+    ("install_second_disk", "two disks"),
+    ("persist_second_disk", "two disks"),
     ("install_free_space", "a disk, two boots and the installed disk's desktop"),
     ("install_free_space_esp", "a disk, two boots and a restart of the machine"),
     ("linux_menu", "needs a screen (the start menu) and Linux programs (no LX in gala-um yet)"),
@@ -20874,7 +20956,14 @@ fn run_vm_once(
     }
     if let Some(disk) = disk {
         let boots = boots_from_disk(iso_scenario(iso));
-        add_disk(&mut cmd, disk, disk_controller(iso_scenario(iso)), boots);
+        add_disk(&mut cmd, disk, disk_controller(iso_scenario(iso)), boots, 0);
+        // A snapshot's machine has its one disk (a multi-disk scenario
+        // is refused a snapshot: boot_vm).
+        if snap.is_none() {
+            for (i, extra) in extra_disks(iso_scenario(iso)).iter().enumerate() {
+                add_disk(&mut cmd, &extra_disk_path(iso, i + 1), extra.controller, false, i + 1);
+            }
+        }
     }
     if GPU_SCENARIOS.contains(&iso_scenario(iso)) {
         add_gpu(&mut cmd);
@@ -26337,7 +26426,9 @@ fn disk_controller(scenario: &str) -> Controller {
 /// is the device the firmware's boot order names (`bootindex`), as the CD
 /// is for every other scenario. On aarch64 that is what makes the
 /// firmware connect it at all (`add_aarch64_cd`).
-fn add_disk(cmd: &mut Command, path: &Path, controller: Controller, boots: bool) {
+/// `n`: the disk's place among the machine's (0, then EXTRA_DISKS'), which
+/// names its QEMU drive, controller and serial number.
+fn add_disk(cmd: &mut Command, path: &Path, controller: Controller, boots: bool, n: usize) {
     // A run resumed from a machine snapshot has a qcow2 layer of its own
     // over the snapshot's disk (snapshot.rs); the rest are raw images.
     let format = if path.extension().is_some_and(|e| e == "qcow2") { "qcow2" } else { "raw" };
@@ -26345,16 +26436,22 @@ fn add_disk(cmd: &mut Command, path: &Path, controller: Controller, boots: bool)
     // guest as a failed request, which it logs, rather than pausing the VM
     // (QEMU's default for ENOSPC) until the scenario times out.
     cmd.arg("-drive").arg(format!(
-        "if=none,id=d0,format={format},werror=report,rerror=report,file={}",
+        "if=none,id=d{n},format={format},werror=report,rerror=report,file={}",
         path.display()
     ));
     let index = if boots { ",bootindex=0" } else { "" };
     match controller {
-        Controller::VirtioBlk => cmd.arg("-device").arg(format!("virtio-blk-pci,drive=d0{index}")),
+        Controller::VirtioBlk => {
+            cmd.arg("-device").arg(format!("virtio-blk-pci,drive=d{n}{index}"))
+        }
         Controller::Ahci => cmd
-            .args(["-device", "ahci,id=ahci", "-device"])
-            .arg(format!("ide-hd,drive=d0,bus=ahci.0{index}")),
-        Controller::Nvme => cmd.arg("-device").arg(format!("nvme,serial=gala0,drive=d0{index}")),
+            .arg("-device")
+            .arg(format!("ahci,id=ahci{n}"))
+            .arg("-device")
+            .arg(format!("ide-hd,drive=d{n},bus=ahci{n}.0{index}")),
+        Controller::Nvme => {
+            cmd.arg("-device").arg(format!("nvme,serial=gala{n},drive=d{n}{index}"))
+        }
     };
 }
 
@@ -26408,6 +26505,16 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         host_mib: None,
         setup: |_| {},
         check: partition_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // Disk A of four (the others: EXTRA_DISKS).
+        name: "multi_disk_test",
+        size: 16 << 20,
+        host_mib: None,
+        setup: |i| multi_disk_mark(i, b'A'),
+        check: multi_disk_unpartitioned,
         earlier_boots: &[],
         earlier_fail: false,
     },
@@ -26826,6 +26933,31 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         earlier_fail: false,
     },
     DiskScenario {
+        // An empty data disk before the installed one (EXTRA_DISKS): not
+        // written.
+        name: "persist_second_disk",
+        size: 16 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |image| match image.iter().position(|&b| b != 0) {
+            Some(at) => Err(format!("disk 0 was written (byte {at}); C: is disk 1's")),
+            None => Ok(()),
+        },
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // The disk the machine runs from (gala's C: partition); the empty
+        // disk it installs onto is EXTRA_DISKS'.
+        name: "install_second_disk",
+        size: 64 << 20,
+        host_mib: None,
+        setup: persist_partition_setup,
+        check: persist_partition_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
         // Made by `boot_disk` from the scenario's image (setup is not used).
         name: "boot_from_disk",
         size: BOOT_DISK_SIZE,
@@ -26899,6 +27031,170 @@ fn disk_scenario(name: &str) -> Option<&'static DiskScenario> {
         .iter()
         .find(|d| d.name == name)
         .or_else(|| DISK_SCENARIOS.iter().find(|d| d.name == scenario_base(name)))
+}
+
+/// A disk beside a scenario's own (DiskScenario's), after it on the
+/// machine: its controller, size, what to write into the fresh (zeroed)
+/// image and what the image must hold after the run (whole up to 64
+/// MiB, else its first MiB, as a DiskScenario's). Its image is
+/// `<iso>.disk<n>.img`, n from 1.
+struct ExtraDisk {
+    controller: Controller,
+    size: usize,
+    setup: fn(&mut [u8]),
+    check: fn(&[u8]) -> Result,
+}
+
+/// Scenarios with more than one disk: the disks after the first, in the
+/// order QEMU gets them (each controller kind is numbered in PCI order,
+/// the kinds virtio-blk, NVMe, AHCI: ARCHITECTURE "Disk").
+const EXTRA_DISKS: &[(&str, &[ExtraDisk])] = &[
+    (
+        "persist_second_disk",
+        &[ExtraDisk {
+            controller: Controller::VirtioBlk,
+            size: 64 << 20,
+            setup: persist_partition_setup,
+            check: persist_partition_check,
+        }],
+    ),
+    (
+        "install_second_disk",
+        &[ExtraDisk {
+            controller: Controller::VirtioBlk,
+            size: 512 << 20,
+            setup: |_| {},
+            check: installed_disk_check,
+        }],
+    ),
+    (
+        "multi_disk_test",
+        &[
+            ExtraDisk {
+                controller: Controller::VirtioBlk,
+                size: 24 << 20,
+                setup: |i| multi_disk_mark(i, b'B'),
+                check: |i| {
+                    multi_disk_partitioned(
+                        i,
+                        1 << 20,
+                        b"written by multi_disk_test to disk B's partition 1",
+                    )
+                },
+            },
+            ExtraDisk {
+                controller: Controller::Nvme,
+                size: 32 << 20,
+                setup: |i| multi_disk_mark(i, b'C'),
+                check: |i| {
+                    multi_disk_partitioned(
+                        i,
+                        2 << 20,
+                        b"written by multi_disk_test to disk C's partition 1",
+                    )
+                },
+            },
+            ExtraDisk {
+                controller: Controller::Ahci,
+                size: 40 << 20,
+                setup: |i| multi_disk_mark(i, b'D'),
+                check: multi_disk_unpartitioned,
+            },
+        ],
+    ),
+];
+
+/// A disk `gala setup` erased and installed onto (its first MiB): a
+/// protective MBR, a GPT whose entry 1 is an EFI system partition and
+/// entry 2 gala's C:.
+fn installed_disk_check(image: &[u8]) -> Result {
+    if image[446 + 4] != 0xee || image[510..512] != [0x55, 0xaa] {
+        return Err("sector 0 is not a protective MBR".into());
+    }
+    if &image[512..520] != b"EFI PART" {
+        return Err("no GPT header at LBA 1".into());
+    }
+    if image[1024..1040] != PARTITION_TEST_ESP_TYPE {
+        return Err("GPT entry 1 is not an EFI system partition".into());
+    }
+    if image[1024 + 128..1024 + 144] != GALA_C_TYPE {
+        return Err("GPT entry 2 is not gala's C:".into());
+    }
+    Ok(())
+}
+
+fn extra_disks(scenario: &str) -> &'static [ExtraDisk] {
+    EXTRA_DISKS.iter().find(|(n, _)| *n == scenario).map_or(&[], |(_, d)| d)
+}
+
+/// The image of a scenario's `n`-th extra disk (from 1).
+fn extra_disk_path(iso: &Path, n: usize) -> PathBuf {
+    extra_disk_beside(&iso.with_extension("disk.img"), n)
+}
+
+/// The `n`-th extra disk's image beside the scenario's own disk image
+/// `<base>.disk.img`: `<base>.disk<n>.img`.
+fn extra_disk_beside(disk: &Path, n: usize) -> PathBuf {
+    let name = disk.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let base = name.strip_suffix(".disk.img").unwrap_or(&name);
+    disk.with_file_name(format!("{base}.disk{n}.img"))
+}
+
+/// Where multi_disk_test finds each disk's mark.
+const MULTI_DISK_MARK_AT: usize = 12 << 20;
+
+/// multi_disk_test's mark of disk `letter`: the sector at 12 MiB.
+fn multi_disk_mark(image: &mut [u8], letter: u8) {
+    let text = b"gala multi_disk_test disk ";
+    image[MULTI_DISK_MARK_AT..MULTI_DISK_MARK_AT + text.len()].copy_from_slice(text);
+    image[MULTI_DISK_MARK_AT + text.len()] = letter;
+}
+
+/// Whether `image` holds nothing but zeros outside the sectors `kept`
+/// (byte ranges) and the mark's sector; Err names the first byte.
+fn multi_disk_only(image: &[u8], kept: &[std::ops::Range<usize>]) -> Result {
+    let mut kept = kept.to_vec();
+    kept.push(MULTI_DISK_MARK_AT..MULTI_DISK_MARK_AT + 512);
+    match image
+        .iter()
+        .enumerate()
+        .position(|(i, &b)| b != 0 && !kept.iter().any(|r| r.contains(&i)))
+    {
+        Some(at) => {
+            Err(format!("the disk was written outside what multi_disk_test writes (byte {at})"))
+        }
+        None => Ok(()),
+    }
+}
+
+/// A disk multi_disk_test only reads: its mark and nothing else.
+fn multi_disk_unpartitioned(image: &[u8]) -> Result {
+    if !image[MULTI_DISK_MARK_AT..].starts_with(b"gala multi_disk_test disk ") {
+        return Err("the disk's mark is gone".into());
+    }
+    multi_disk_only(image, &[])
+}
+
+/// A disk multi_disk_test gave a GPT and wrote `text` to the partition at
+/// byte `at` of: the protective MBR, both GPT headers, the text, the mark,
+/// nothing else.
+fn multi_disk_partitioned(image: &[u8], at: usize, text: &[u8]) -> Result {
+    if image[446 + 4] != 0xee || image[510..512] != [0x55, 0xaa] {
+        return Err("sector 0 is not a protective MBR".into());
+    }
+    let last = image.len() - 512;
+    if &image[512..520] != b"EFI PART" || &image[last..last + 8] != b"EFI PART" {
+        return Err("the disk lacks its primary or backup GPT header".into());
+    }
+    if !image[at..].starts_with(text) {
+        return Err(format!(
+            "the partition's first sector (byte {at}) lacks what multi_disk_test wrote"
+        ));
+    }
+    if !image[MULTI_DISK_MARK_AT..].starts_with(b"gala multi_disk_test disk ") {
+        return Err("the disk's mark is gone".into());
+    }
+    multi_disk_only(image, &[0..34 * 512, at..at + 512, image.len() - 33 * 512..image.len()])
 }
 
 /// disk_test reads this at the start of sector 1.
@@ -27829,6 +28125,24 @@ fn new_disk(name: &str, iso: &Path) -> Result<Option<PathBuf>> {
         (&f).write_all(&image)
     });
     made.map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    for (i, extra) in extra_disks(name).iter().enumerate() {
+        let mut image = vec![0u8; if extra.size <= 64 << 20 { extra.size } else { 1 << 20 }];
+        (extra.setup)(&mut image);
+        let at = extra_disk_path(iso, i + 1);
+        // Sparse, as the scenario's own: only the sectors setup wrote.
+        let made = fs::File::create(&at).and_then(|mut f| {
+            use std::io::{Seek, SeekFrom, Write};
+            f.set_len(extra.size as u64)?;
+            for (n, sector) in image.chunks(512).enumerate() {
+                if sector.iter().any(|&b| b != 0) {
+                    f.seek(SeekFrom::Start(n as u64 * 512))?;
+                    f.write_all(sector)?;
+                }
+            }
+            Ok(())
+        });
+        made.map_err(|e| format!("cannot write {}: {e}", at.display()))?;
+    }
     if MADE_BOOT_DISKS.contains(&name) {
         boot_disk(iso, &path)?;
     }
@@ -27933,6 +28247,14 @@ fn check_disk(name: &str, path: &Path) -> Result {
     let Some(d) = disk_scenario(name) else { return Ok(()) };
     if let Some(((_, _, check), aarch64)) = file_disk(name) {
         return check(path, aarch64);
+    }
+    for (i, extra) in extra_disks(name).iter().enumerate() {
+        let at = extra_disk_beside(path, i + 1);
+        let mut image = vec![0u8; if extra.size <= 64 << 20 { extra.size } else { 1 << 20 }];
+        fs::File::open(&at)
+            .and_then(|mut f| f.read_exact(&mut image))
+            .map_err(|e| format!("cannot read {}: {e}", at.display()))?;
+        (extra.check)(&image).map_err(|e| format!("disk {} ({}): {e}", i + 1, at.display()))?;
     }
     // Images up to 64 MiB whole (a GPT's backup is at the end); of larger
     // ones the first MiB (what their checks look at).
@@ -30242,6 +30564,13 @@ fn boot_vm<'a>(vm: &Vm<'a>, iso: &Path) -> (BootTime, Vec<(&'a Scenario, Result)
         (None, Some(p)) => Some((p.at.to_string(), format!("test-{}", p.name), false)),
         _ => None,
     };
+    if let (Some(_), Some(scenario)) = (&save, single)
+        && !extra_disks(scenario).is_empty()
+    {
+        return fail(format!(
+            "{scenario} has more than one disk (EXTRA_DISKS), and a machine snapshot keeps one"
+        ));
+    }
     if let Some((_, name, _)) = &save {
         let dir = snapshot::root(&target_dir()).join(name);
         if pair.is_some() {

@@ -9444,10 +9444,12 @@ to the desktop, and a graphical installer there puts gala on its disk;
 the machine then boots gala from that disk alone.
 
 **Today**: gala boots from its ISO (Limine on the image's EFI system
-partition, ARCHITECTURE "Boot"); with `persist` it uses the whole
-virtio disk as C: with no partition table (ARCHITECTURE "C: kept on the
-disk"). `\\.\PhysicalDrive0` opens the raw disk for Administrators and
-SYSTEM, with the length and geometry IOCTLs and no partition ones.
+partition, ARCHITECTURE "Boot") or from a disk it installed itself
+onto; it drives every virtio-blk, NVMe and AHCI disk the machine has
+(`\\.\PhysicalDrive0` on, for Administrators and SYSTEM, with the length,
+geometry and partition IOCTLs), and keeps C: in gala's partition of an
+installed disk, or with `persist` on a whole disk (ARCHITECTURE "Disk",
+"C: kept on the disk"). Steps below say what is done.
 
 **Shape**: a native gala program (a Rust Windows executable on
 gala's user32, as taskmgr and explorer are), not a Linux one. The raw
@@ -9559,10 +9561,25 @@ volume instead).
    ESP's `EFI/BOOT/BOOTX64.EFI` is another system's; on aarch64
    `arm_install_free_space_esp`, BOOTAA64.EFI). Open: MBR disks (step
    1's MBR writes);
-   both runs on real Windows against a scratch disk. Open: more than one disk (the kernel drives disk 0 only), so an
-   answer file on a second removable disk, or dropped onto a downloaded
-   image's USB stick (the kernel reads its boot modules, not the boot
-   medium's file system), is not found yet; the aarch64 twin of
+   both runs on real Windows against a scratch disk. More than one disk
+   done (ARCHITECTURE "Disk"): the kernel drives every virtio-blk, NVMe
+   and AHCI disk (up to 16), numbered virtio-blk, NVMe, AHCI, each kind
+   in PCI order, each logged, each with its `\Device\HarddiskN` names,
+   `\\.\PhysicalDriveN`, IOCTLs (IOCTL_STORAGE_GET_DEVICE_NUMBER added)
+   and partition devices (`multi_disk_test`, four disks on three
+   controllers); `gala setup` and the installer list them all, so a
+   machine running from one disk installs onto another
+   (`install_second_disk`); C: is kept on the first disk with gala's C:
+   partition (`persist_second_disk`). Open: every port of an AHCI HBA
+   and every namespace of an NVMe controller (one disk per controller
+   now); `multi_disk_test` run on real Windows against four marked
+   scratch VHDs; with two installed disks, C: on the one the firmware
+   booted from rather than the first; an answer file on a second disk
+   or dropped onto a downloaded image's USB stick (the kernel reads its
+   boot modules only: it reads no FAT volume itself, and drives no USB
+   mass storage), next: the kernel driving USB sticks (item USB), then
+   reading `gala-unattend.txt` from a FAT volume on a disk other than
+   C:'s; the aarch64 twin of
    `install_unattended`; the FADT's RESET_REG; ExitWindowsEx and
    NtShutdownSystem for Windows programs (the restart is gala's own
    action).
