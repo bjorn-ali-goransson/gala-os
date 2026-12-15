@@ -46,6 +46,34 @@ pub extern "system" fn ImmIsIME(_layout: usize) -> i32 {
     0
 }
 
+/// ImmGetProperty(hKL, dwIndex): 0, for every index. The properties it
+/// reports are an IME's own, so a layout with no IME behind it has none
+/// of them and every index answers 0 -- including IGP_GETIMEVERSION
+/// (-4), which is 0 where a layout is no IME and a version where it is
+/// (measured on Windows, both ways, against the layouts of a machine
+/// that has an IME and the handle of one that has not: office_api_test).
+/// gala's layouts are never IMEs (ImmIsIME above), so the answer is
+/// always 0. Excel delay-loads this one as it starts and ends with
+/// 0xc06d007f where it is missing; the kernel's ledger names the call
+/// either way, as the lookup it is.
+#[unsafe(no_mangle)]
+pub extern "system" fn ImmGetProperty(_layout: usize, _index: u32) -> u32 {
+    0
+}
+
+/// ImmGetDefaultIMEWnd(hWnd): NULL. The window it answers with is the
+/// one an IME puts up for a thread, so a thread with no IME has none:
+/// measured on Windows, where a process that has called ImmDisableIME
+/// is answered NULL for the NULL window and for a handle that is no
+/// window alike (the return only; nothing was measured about the last
+/// error). gala's threads are in that state always (ImmDisableIME
+/// above), so the answer is always NULL. Excel's Mso30win32client
+/// delay-loads this one beside ImmGetProperty (office_api_test).
+#[unsafe(no_mangle)]
+pub extern "system" fn ImmGetDefaultIMEWnd(_hwnd: usize) -> usize {
+    0
+}
+
 /// ImmGetContext(hWnd): no input context (NULL). A window of a thread
 /// that has one answers with it on Windows; gala's threads have none, so
 /// the answer is always NULL, with the last error left as it was. A

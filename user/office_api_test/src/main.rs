@@ -40,7 +40,11 @@
 //!   line: a read on a pipe with a completion port (thread-agnostic I/O,
 //!   which Windows Internals describes: not counted on gala).
 //! - imm32's ImmDisableIME for the calling thread (0) and the process (-1):
-//!   TRUE.
+//!   TRUE; and ImmGetProperty for a layout that is no IME (the NULL
+//!   one): 0 at every documented index, IGP_GETIMEVERSION included,
+//!   because the properties it reports are an IME's own; and
+//!   ImmGetDefaultIMEWnd for a thread whose IME is disabled: NULL,
+//!   there being no IME to put a window up.
 //! - normaliz's IdnToAscii and IdnToUnicode (setup.exe's next delay-loaded
 //!   DLL): `bücher` is `xn--bcher-kva` and back, each the length of its
 //!   result; powrprof's CallNtPowerInformation(ProcessorInformation):
@@ -376,6 +380,9 @@ unsafe extern "system" {
 #[cfg_attr(not(target_arch = "x86"), link(name = "imm32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn ImmDisableIME(thread: u32) -> i32;
+    fn ImmGetProperty(layout: usize, index: u32) -> u32;
+    fn ImmGetDefaultIMEWnd(hwnd: usize) -> usize;
+    fn ImmIsIME(layout: usize) -> i32;
 }
 
 #[cfg_attr(
@@ -2042,12 +2049,34 @@ fn idn_and_power(c: &mut Checks) -> Result<(), u32> {
 
 /// imm32's ImmDisableIME, which ODT's setup.exe calls before its first
 /// window (its documentation: 0 is the calling thread, -1 every thread of
-/// the process; TRUE on success).
+/// the process; TRUE on success), and ImmGetProperty, which Excel
+/// delay-loads as it starts.
+///
+/// The properties are an IME's, so a layout that is no IME has none and
+/// every index answers 0: measured on a Windows machine, where a handle
+/// whose ImmIsIME is FALSE answers 0 for each of the seven documented
+/// indices, IGP_GETIMEVERSION included, while a layout with an IME
+/// behind it answers a version there instead. The test asks about the
+/// NULL layout, which is an IME on no machine, so the expected answers
+/// are the same on Windows and on gala.
 fn imm(c: &mut Checks) -> Result<(), u32> {
+    // The documented indices (immdev.h): IGP_GETIMEVERSION, IGP_PROPERTY,
+    // IGP_CONVERSION, IGP_SENTENCE, IGP_UI, IGP_SETCOMPSTR, IGP_SELECT.
+    const INDICES: [u32; 7] = [0xffff_fffc, 4, 8, 0xc, 0x10, 0x14, 0x18];
     // SAFETY: plain calls.
     unsafe {
         c.ok(ImmDisableIME(0) != 0, 0)?;
         c.ok(ImmDisableIME(u32::MAX) != 0, 0)?;
+        // No IME behind this layout, here and on Windows alike.
+        c.ok(ImmIsIME(0) == 0, 0)?;
+        for index in INDICES {
+            c.eq(ImmGetProperty(0, index).into(), 0)?;
+        }
+        // The IME window of a thread whose IME is disabled above:
+        // none, for the NULL window and for a handle that is no
+        // window (measured on Windows in that order).
+        c.eq((ImmGetDefaultIMEWnd(0) as u64).into(), 0)?;
+        c.eq((ImmGetDefaultIMEWnd(0x1234) as u64).into(), 0)?;
     }
     Ok(())
 }

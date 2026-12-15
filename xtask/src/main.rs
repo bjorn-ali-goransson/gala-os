@@ -3422,6 +3422,63 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("office_word", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
     ("office_word", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("office_word", "user/office_install/uls_logging.regseed", "registry"),
+    // office_excel: the same rendering device, for Excel (ROADMAP OF,
+    // GPU G2). Excel asks for Direct3D 10.1 where Word asks for 11:
+    // gala's d3d10_1.dll answers it by creating a Direct3D 11 device,
+    // so Excel needs the same stack under it or its UI thread stops
+    // (measured: D3D11CreateDevice refused, then Office's own
+    // 0x010833c0 with no window shown).
+    (
+        "office_excel",
+        "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll",
+        "Program Files/Microsoft Office/root/Office16",
+    ),
+    (
+        "office_excel",
+        "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll",
+        "Program Files/Microsoft Office/root/Office16",
+    ),
+    ("office_excel", "user/dxvk/dxvk.conf", "Program Files/Microsoft Office/root/Office16"),
+    ("office_excel", "user/dxvk/dxvk.conf", "gala"),
+    (
+        "office_excel",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("office_excel", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
+    ("office_excel", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
+    ("office_excel", "user/mesa/lavapipe.regseed", "registry"),
+    ("office_excel", "vk_layer_gala.dll", "Windows/System32"),
+    ("office_excel", "usp10.dll", "Windows/System32"),
+    ("office_excel", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("office_excel", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("office_excel", "user/office_install/uls_logging.regseed", "registry"),
+    // office_powerpoint: the same again, for PowerPoint.
+    (
+        "office_powerpoint",
+        "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll",
+        "Program Files/Microsoft Office/root/Office16",
+    ),
+    (
+        "office_powerpoint",
+        "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll",
+        "Program Files/Microsoft Office/root/Office16",
+    ),
+    ("office_powerpoint", "user/dxvk/dxvk.conf", "Program Files/Microsoft Office/root/Office16"),
+    ("office_powerpoint", "user/dxvk/dxvk.conf", "gala"),
+    (
+        "office_powerpoint",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("office_powerpoint", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
+    ("office_powerpoint", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
+    ("office_powerpoint", "user/mesa/lavapipe.regseed", "registry"),
+    ("office_powerpoint", "vk_layer_gala.dll", "Windows/System32"),
+    ("office_powerpoint", "usp10.dll", "Windows/System32"),
+    ("office_powerpoint", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("office_powerpoint", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("office_powerpoint", "user/office_install/uls_logging.regseed", "registry"),
     // office_install_gui: office_install's files (MODULE_SETS) and the
     // configuration that shows ODT's and Click-to-Run's windows.
     ("office_install_gui", "user/office_install/config_full.xml", "gala"),
@@ -4338,7 +4395,8 @@ const LINUX_MENU_MEMORY_MIB: u64 = 1536;
 /// download, after about 360 s of setup before it (run time, measured);
 /// twice that for a slower host.
 const OFFICE_INSTALL_TIMEOUT: Duration = Duration::from_secs(3600);
-/// `office_word`, `office_excel` (MANUAL): the app's start reads about a
+/// `office_word`, `office_excel`, `office_powerpoint` (MANUAL): the
+/// app's start reads about a
 /// hundred of Office's images (114 at start, 85 more through delay
 /// imports: ROADMAP OF) from the disk. A bound to replace with the
 /// measured time once an app draws.
@@ -4363,7 +4421,7 @@ fn scenario_timeout(name: &str) -> Duration {
         WPT_TIMEOUT
     } else if scenario_base(name).starts_with("office_install") {
         OFFICE_INSTALL_TIMEOUT
-    } else if name == "office_word" || name == "office_excel" {
+    } else if name == "office_word" || name == "office_excel" || name == "office_powerpoint" {
         OFFICE_APP_TIMEOUT
     } else if name == "linux_menu" {
         LINUX_MENU_TIMEOUT
@@ -6930,6 +6988,7 @@ const MANUAL: &[&str] = &[
     // copy of its disk: new_disk).
     "office_word",
     "office_excel",
+    "office_powerpoint",
 ];
 
 /// Whether scenario `name` runs only when named exactly (PENDING, MANUAL).
@@ -6958,6 +7017,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     // A framebuffer for Word's and Excel's windows (XTASK_SHOTS).
     "office_word",
     "office_excel",
+    "office_powerpoint",
     "chromium_window",
     "boot_config_edited",
     "handover_uefi",
@@ -7092,6 +7152,7 @@ const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("office_install_gui", "run: begin consolerun.exe", NetClient::Outbound),
     ("office_word", "run: begin consolerun.exe", NetClient::Outbound),
     ("office_excel", "run: begin consolerun.exe", NetClient::Outbound),
+    ("office_powerpoint", "run: begin consolerun.exe", NetClient::Outbound),
     // A card for GetAdaptersInfo to list (nothing connects).
     ("office_api_test", "run: begin office_api_test.exe", NetClient::Outbound),
     ("wow64_office_api_test", "run: begin wow64_office_api_test.exe", NetClient::Outbound),
@@ -16180,14 +16241,67 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // OFFICE_EXCEL_SCREEN for its window, as office_word.
         name: "office_excel",
         cmdline: "qemu_exit persist as=system hook=window/excel:12=shot+2 \
-                  run=consolerun.exe \
-                  args=%22C:\\Program%20Files\\Microsoft%20Office\\root\\Office16\\\
+                  run=regset.exe,consolerun.exe \
+                  args=HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\General%20\
+                  ShownFirstRunOptin%20dword:1%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\General%20\
+                  FirstRun%20dword:0%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Excel\\Options%20\
+                  FirstRun%20dword:0%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\Privacy\\\
+                  SettingsStore\\Anonymous%20RoamingNotificationState%20dword:2%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\Privacy\\\
+                  SettingsStore\\Anonymous%20SettingsChangedNoticeVersion%20dword:0,\
+                  %22C:\\Program%20Files\\Microsoft%20Office\\root\\Office16\\\
                   EXCEL.EXE%22%20%22C:\\Program%20Files\\Microsoft%20Office\\root\\vfs\\\
                   Windows\\SHELLNEW\\EXCEL12.XLSX%22 \
-                  dump=C:/Users/Public,C:/Windows/Temp",
+                  dump=C:/Users/Public,C:/Windows/Temp,\
+                  C:/Users/gala/AppData/Local/Temp,\
+                  C:/gala/reports",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
+            // The marks a machine someone has run Excel on carries:
+            // the shared ones Word's scenario sets, Excel's own
+            // first-run mark in its Options key, and the answer to the
+            // privacy notice. Without them Office puts its wizard up,
+            // which no scenario can answer (office_word).
+            r#"regset: HKCU\Software\Microsoft\Office\16.0\Excel\Options\FirstRun = dword:0"#,
+            r#"regset: HKCU\Software\Microsoft\Office\16.0\Common\Privacy\SettingsStore\Anonymous\RoamingNotificationState = dword:2"#,
             "consolerun: started pid ",
+            "hook: armed: window shown -> screendump",
+            "xtask: screen ok",
+            "consolerun.exe (pid 12) exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // OF (manual): PowerPoint on the same install, opening the
+        // blank presentation the install put in its shell-new folder
+        // (what Explorer's "New > Microsoft PowerPoint Presentation"
+        // copies), as office_word and office_excel. PowerPoint has no
+        // first-run mark of its own on a machine that has run it, so
+        // the scenario sets the shared ones alone.
+        name: "office_powerpoint",
+        cmdline: "qemu_exit persist as=system hook=window/powerpnt:12=shot+2 \
+                  run=regset.exe,consolerun.exe \
+                  args=HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\General%20\
+                  ShownFirstRunOptin%20dword:1%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\General%20\
+                  FirstRun%20dword:0%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\Privacy\\\
+                  SettingsStore\\Anonymous%20RoamingNotificationState%20dword:2%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\Privacy\\\
+                  SettingsStore\\Anonymous%20SettingsChangedNoticeVersion%20dword:0,\
+                  %22C:\\Program%20Files\\Microsoft%20Office\\root\\Office16\\\
+                  POWERPNT.EXE%22%20%22C:\\Program%20Files\\Microsoft%20Office\\root\\\
+                  vfs\\Windows\\SHELLNEW\\POWERPOINT.PPTX%22 \
+                  dump=C:/Users/Public,C:/Windows/Temp,\
+                  C:/Users/gala/AppData/Local/Temp,\
+                  C:/gala/reports",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            r#"regset: HKCU\Software\Microsoft\Office\16.0\Common\Privacy\SettingsStore\Anonymous\RoamingNotificationState = dword:2"#,
+            "consolerun: started pid ",
+            "hook: armed: window shown -> screendump",
             "xtask: screen ok",
             "consolerun.exe (pid 12) exited with status 0x00000000",
         ],
@@ -17972,7 +18086,12 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("office_word", "office_install"),
     ("office_word", "office_word"),
     ("office_excel", "office_install"),
-    ("office_install_gui", "office_install_gui"),
+    ("office_powerpoint", "office_install"),
+    // Excel ships its own set as well as the install's. Without this
+    // line it shipped the install's files alone, so the rendering
+    // device beside EXCEL.EXE never reached the image and Excel
+    // stopped where it creates its Direct3D device.
+    ("office_excel", "office_excel"),
     ("events_process", "process_test"),
     ("events_ipc", "pipe_test"),
     ("events_pid", "process_test"),
@@ -18216,6 +18335,7 @@ const FULL_SYSTEM_SCENARIOS: &[&str] = &[
     "office_install_local",
     "office_word",
     "office_excel",
+    "office_powerpoint",
 ];
 
 /// A scenario's kernel command line as its image has it.
@@ -23988,6 +24108,21 @@ const OFFICE_WORD_SCREEN: ScreenCheck = ScreenCheck {
 /// Read-Only - Excel" where the file cannot be written (measured on
 /// Windows), so the marker ends with the name; the worksheet's cells are
 /// the flat white.
+/// PowerPoint's window on the blank presentation: the slide area is
+/// not white all over (its slide sits on a darker workspace), so the
+/// check is the taskbar pill its window puts up, as office_excel's.
+const OFFICE_POWERPOINT_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "desktop: shown window 'POWERPOINT.PPTX",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[PixelCheck::AnyIn(320, 784, 640, 12, 0x005fb8)],
+        },
+        ScreenStep { after: "", input: &["sendkey alt-f4"], pixels: &[] },
+    ],
+};
+
 const OFFICE_EXCEL_SCREEN: ScreenCheck = ScreenCheck {
     marker: "desktop: shown window 'EXCEL12.XLSX",
     steps: &[
@@ -24161,6 +24296,7 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ),
     ("office_word", OFFICE_WORD_SCREEN),
     ("office_excel", OFFICE_EXCEL_SCREEN),
+    ("office_powerpoint", OFFICE_POWERPOINT_SCREEN),
     ("start_menu", START_MENU_SCREEN),
     // UAC's consent prompt (kernel/src/nt/desktop/consent.rs): the
     // dialog (456 x 262) in the middle of the 1280 x 800 screen, at
@@ -26342,6 +26478,16 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         earlier_fail: false,
     },
     DiskScenario {
+        // office_powerpoint's disk: the same copy, for PowerPoint.
+        name: "office_powerpoint",
+        size: 16 << 30,
+        host_mib: Some(8 << 10),
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
         // office_excel's disk: the same copy, for Excel.
         name: "office_excel",
         size: 16 << 30,
@@ -27375,8 +27521,11 @@ fn disk_test_check(image: &[u8]) -> Result {
 /// Scenarios that boot on a copy of another scenario's kept disk image:
 /// Word and Excel on the install office_install_local made (an hour's
 /// work no run of theirs may spoil, so each gets its own copy).
-const INSTALL_DISK: &[(&str, &str)] =
-    &[("office_word", "office_install_local"), ("office_excel", "office_install_local")];
+const INSTALL_DISK: &[(&str, &str)] = &[
+    ("office_word", "office_install_local"),
+    ("office_excel", "office_install_local"),
+    ("office_powerpoint", "office_install_local"),
+];
 
 fn reuse_disk() -> bool {
     env::var_os("XTASK_REUSE_DISK").is_some_and(|v| v == "1")
