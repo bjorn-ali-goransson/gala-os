@@ -3628,6 +3628,13 @@ name = "wl_abi"
 version = "0.1.0"
 
 [[package]]
+name = "wlan_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "wldap32"
 version = "0.1.0"
 dependencies = [

@@ -1833,7 +1833,17 @@ waits on DR):
    reaches it first). In gala it runs over a simulated adapter with
    scripted networks, as USB's host tests run against a fake
    controller, so every layer above the radio is finished and tested
-   before a card exists.
+   before a card exists. Started: `user/wlan_test` (PENDING, and in
+   NOT_IN_UM) is the read-only half, written from Microsoft's
+   documentation and waiting for its first run on a Windows 11 laptop
+   with Wi-Fi: open (versions and bad parameters), the interfaces and
+   WlanQueryInterface's opcodes, a scan awaited through ACM
+   notifications, the available-network and BSS lists, the profile
+   names, and the documented error codes. It prints each observed value
+   as `info:`, to be folded back into checks; gala has no wlanapi.dll
+   yet. Next: that run's values as expectations, then WlanConnect and
+   its notifications (an explicit argument, never by default), then
+   wlanapi over the simulated adapter.
 3. **802.11 and a supplicant**, from the published IEEE 802.11-2020
    standard and the RFCs (CLEAN_ROOM): scanning, authentication and
    association, the WPA2-PSK four-way handshake (PBKDF2 for the PMK,

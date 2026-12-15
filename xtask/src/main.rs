@@ -955,6 +955,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("dhcp_test", "ntdll.dll", "Windows/System32"),
     ("dhcp_test", "kernel32.dll", "Windows/System32"),
     ("dhcp_test", "iphlpapi.dll", "Windows/System32"),
+    ("wlan_test", "ntdll.dll", "Windows/System32"),
+    ("wlan_test", "kernel32.dll", "Windows/System32"),
     ("dhcp_link_test", "ntdll.dll", "Windows/System32"),
     ("dhcp_link_test", "kernel32.dll", "Windows/System32"),
     ("dhcp_link_test", "iphlpapi.dll", "Windows/System32"),
@@ -4101,6 +4103,7 @@ const USER_PROGRAMS: &[&str] = &[
     "keyed_event_test",
     "iphlpapi_test",
     "dhcp_test",
+    "wlan_test",
     "dhcp_link_test",
     "static_link_test",
     "nic_hotplug_test",
@@ -6908,6 +6911,9 @@ const EVENT_EXPECT: &[(&str, &[&str])] = &[
 /// Scenarios still being brought up: `cargo xtask boot-test <name>` runs
 /// them, `cargo xtask test` (and CI) does not, until they pass.
 const PENDING: &[&str] = &[
+    // WF layer 2: wlanapi's surface, written against real Windows
+    // first; gala has no wlanapi.dll yet.
+    "wlan_test",
     // BR's conformance report: a report run of hours, not a gate check.
     "chromium_wpt",
     "java_stress",
@@ -9928,6 +9934,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=iphlpapi_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["iphlpapi_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // WF layer 2: wlanapi as a program sees it (PENDING: no wlanapi.dll
+        // yet). Read-only: open, enumerate, query, scan, lists, close.
+        name: "wlan_test",
+        cmdline: "qemu_exit run=wlan_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wlan_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // WF layer 1: the card's address from DHCP. QEMU's user network
@@ -19255,6 +19269,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ),
     ("closewin_test", "a child process whose window it closes (one NT process per Linux process)"),
     ("imagetrim_test", "memory pressure: gala-um's memory is the host's, never short"),
+    ("wlan_test", "PENDING: no wlanapi.dll yet (ROADMAP WF layer 2)"),
     (
         "watch_test",
         "hardware watchpoints: the debug registers are a processor's, and gala-um's threads are the host's (ARCHITECTURE \"Watchpoints\")",
