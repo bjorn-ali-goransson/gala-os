@@ -418,7 +418,9 @@ faults, its exit).
   `early_map`'s entries keep their meaning across the switch. Device
   mappings go in a window at 0xffff_e000_0000_0000 (`map_mmio`); a kernel
   page's unmap invalidates it everywhere (`tlbi vaae1is`). User spaces
-  (TTBR0) are not ported.
+  are TTBR0's ("User mode"). A call into UEFI's runtime services loads a
+  TTBR0 root of its own, the firmware's regions identity-mapped ("UEFI
+  runtime services").
 - **Exit**: semihosting's SYS_EXIT_EXTENDED (`hlt #0xf000`; xtask runs
   QEMU with `-semihosting-config enable=on`), with x86-64's statuses (33
   success, 35 failure). There is no ISA bus: the debug console (the event
@@ -2340,7 +2342,9 @@ reach through kernel32's Get/SetFirmwareEnvironmentVariable(Ex). From
 the UEFI specification (2.10: 4.3 the system table, 4.5 the runtime
 services table, 8.2 variable services, 7.2 the memory map's
 EFI_MEMORY_RUNTIME) and Limine's protocol; the Windows side from
-Microsoft's documentation of those functions.
+Microsoft's documentation of those functions; aarch64's call from 2.3.6
+(AArch64 platforms: memory types, the calling convention, what the OS
+provides for a runtime call) and Arm's architecture reference.
 
 - **What Limine hands over** (`boot::efi`, `boot::read_efi`): the EFI
   system table's address (its EFI System Table request) and the
@@ -2355,21 +2359,46 @@ Microsoft's documentation of those functions.
   `efi: runtime services at <addr> (system table revision 2.70,
   <vendor>): <n> runtime regions (<KiB>) identity-mapped for calls in
   physical mode`, or `efi: no runtime services (<why>)` (not UEFI, no
-  bootloader response, a damaged table, a kernel handed over to).
-- **The calls** (`arch::efi`, x86-64): never SetVirtualAddressMap, which
-  cannot be undone and would leave a kernel booted again from the same
-  memory (or handed over to) a firmware it cannot call. A call runs in
-  physical mode on a private page table: the kernel's upper half shared,
-  the lower half an identity map of every runtime region (code RWX,
+  bootloader response, a damaged table, a kernel handed over to). Then
+  one `efi: region <start>..<end> type <EFI_MEMORY_TYPE> attributes
+  <EFI_MEMORY_*>: <how mapped>` line per runtime region and `efi:
+  GetVariable at <addr>, SetVariable at <addr>; bounce buffer at <addr>`
+  (a fault inside the firmware is read against these), or `efi: runtime
+  services at <addr> not callable: <why>` with the regions.
+- **The calls** (`arch::efi`, the same on both architectures; each
+  architecture's `efi_cpu` the processor's part): never
+  SetVirtualAddressMap, which cannot be undone and would leave a kernel
+  booted again from the same memory (or handed over to) a firmware it
+  cannot call. A call runs in physical mode on a private page table
+  whose lower half is an identity map of every runtime region (code RWX,
   data RW NX, MMIO uncached, none global), and a 64 KiB bounce buffer in
   the kernel's .bss, identity-mapped too, that holds the name, GUID,
   size and data (the caller's memory is never handed to the firmware).
   One call at a time, under an `IrqMutex` with interrupts off; the
-  kernel's FP state does not exist (soft-float) and the user thread's is
-  saved with xsave, the firmware getting a reset x87 and MXCSR as the
-  specification's calling convention requires; CR3 is swapped, the
-  service called (`extern "efiapi"`), CR3 and the FP state restored.
-  aarch64: not ported (`EFI_UNSUPPORTED`, so no variables).
+  kernel's FP state does not exist (soft-float), so the FP/SIMD
+  registers hold the user thread's, saved before the call and restored
+  after it.
+  - x86-64: the table shares the kernel's upper half and is loaded in
+    CR3; the user state is saved with xsave, the firmware gets a reset
+    x87 and MXCSR as the x64 calling convention (2.3.4) requires; the
+    service is called `extern "efiapi"`.
+  - aarch64: the kernel is TTBR1's, so the identity map is a TTBR0 root
+    of its own, loaded in place of the thread's user space; its entries
+    are ASID 0 and not global, as user spaces' are. Loading it drops
+    every TLB entry of the CPU (`tlbi vmalle1`: what TTBR0 held may be
+    the bootloader's tables, whose entries can be global), loading the
+    thread's root back drops the ASID-0 ones (`tlbi aside1`). Device regions are Device-nGnRnE (MAIR slot 3),
+    write-back ones Normal write-back (2.3.6.1). PSTATE.I and F are set
+    for the call besides the GIC priority mask the lock sets, so not
+    even the pseudo-NMI runs kernel code in the identity map. V0-V31,
+    FPCR and FPSR are saved, FPCR and FPSR zeroed (no traps, round to
+    nearest), and the service is called with AAPCS64 (`extern "C"`; x18
+    is the firmware's "do not use"). The specification's conditions on
+    the processor are checked once at boot (`efi_cpu::check`):
+    SCTLR_EL1.A (unaligned access must be allowed), WXN (runtime code is
+    mapped writable) and EE clear, else the services are `not callable`
+    with the bit named. Streaming SVE mode, which a call must not be in,
+    cannot be entered: CPACR_EL1 traps SME and SVE.
 - **After boot**, the kernel reads `BootCurrent` and that option's
   description and logs `efi: booted through Boot####
   "<description>"`, which tells a boot through gala's own boot entry
@@ -2401,12 +2430,13 @@ Microsoft's documentation of those functions.
 - **Tests**: `fwenv_test` (UEFI: BootOrder and its first Boot####
   parsed as an EFI_LOAD_OPTION, a buffer too small, a private variable
   written, read back, rewritten and deleted, the privilege refused while
-  disabled) and `fwenv_bios` (SeaBIOS: every call ERROR_INVALID_FUNCTION,
-  privilege or not; GetFirmwareType Bios); host tests of the tables, the
+  disabled; its ARM64 twin `arm_fwenv_test` on AAVMF) and `fwenv_bios`
+  (SeaBIOS: every call ERROR_INVALID_FUNCTION, privilege or not;
+  GetFirmwareType Bios); host tests of the tables, the
   regions and the status mapping. `fwenv_test` passes on real Windows 11
   on a UEFI laptop (elevated), so its expectations, taken from
   Microsoft's documentation, are Windows' too.
-- **Limits**: x86-64 only; a kernel that came up through a handover,
+- **Limits**: a kernel that came up through a handover,
   gala-um and the browser have no variables (they answer as a BIOS
   machine); GetNextVariableName is not exposed (no
   NtEnumerateSystemEnvironmentValuesEx); the two system calls' numbers
@@ -12808,9 +12838,12 @@ as `\\.\PhysicalDrive<n>` needs.
   alone through that entry, `efi: booted through Boot#### "gala"`; the
   check finds the volume clean by
   `fsck.fat -n`, the other system's files and the data partition
-  unchanged). xtask keeps a disk scenario's firmware variable store
-  across its boots (`machine_vars`), as a machine keeps its NVRAM. xtask lays
-  these disks out and checks them as whole files (`FILE_DISKS`).
+  unchanged); its ARM64 twin `arm_install_free_space_esp` the same on
+  AAVMF, the other system's loader and gala's `BOOTAA64.EFI`. xtask
+  keeps a disk scenario's firmware variable store across its boots
+  (`machine_vars`, OVMF's or AAVMF's), as a machine keeps its NVRAM.
+  xtask lays these disks out and checks them as whole files
+  (`FILE_DISKS`, told the machine's architecture).
   `cargo test -p setup` covers the answer file's reading and each rule's
   choice, ambiguity and refusals, the free space and the free-space
   plans and refusals, an existing EFI system partition (its files kept,
@@ -12821,10 +12854,9 @@ as `\\.\PhysicalDrive<n>` needs.
   `cargo test -p setup` reads the FAT32 back with its own reader and with
   mtools' `mtype` where the host has it.
 - Limits: GPT disks only for free space (MBR tables are not written:
-  ROADMAP IN step 1); the boot entry is made on x86-64 only (aarch64's
-  runtime services are not ported: an install there whose removable-media
-  path is another system's leaves gala installed but not booted by
-  itself) and never on a BIOS machine; an EFI system
+  ROADMAP IN step 1); the boot entry is never made on a BIOS machine
+  (nor by a kernel that came up through a handover, which has no
+  runtime services: "UEFI runtime services"); an EFI system
   partition is reused only if it is FAT32 of 512-byte sectors (a 4Kn
   disk's 260 MiB one is refused, as the kernel drives 512-byte sectors
   only); no partition is shrunk to make room (step 5's Windows-side

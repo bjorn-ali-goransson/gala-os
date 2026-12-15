@@ -980,10 +980,11 @@ image, what the image must hold afterwards).
   the kernel's `power:` line (a triple fault resets the machine too).
 - A machine with a disk keeps its UEFI firmware's variables across its
   boots, as a machine keeps its NVRAM: the store is
-  `<iso>.disk.ovmf-vars.fd` (`machine_vars`), copied from OVMF's at the
-  first boot of a new disk and reused by the later ones, so a boot entry
-  an earlier boot writes is there for the next (`install_free_space_esp`
-  boots its last time through gala's entry). Every other boot, and a
+  `<iso>.disk.ovmf-vars.fd` (`machine_vars`), copied from OVMF's (on
+  aarch64 AAVMF's, 64 MiB) at the first boot of a new disk and reused by
+  the later ones, so a boot entry an earlier boot writes is there for the
+  next (`install_free_space_esp` and `arm_install_free_space_esp` boot
+  their last time through gala's entry). Every other boot, and a
   snapshot's, gets a fresh copy of its own. Never expect a boot entry's
   number or BootOrder's length: they follow the firmware's own options,
   and OVMF builds can differ in how many they make (Boot0004 with
@@ -3147,7 +3148,11 @@ its program through LdrInitializeThunk (`arm_startup_test`).
   one (`arm64_programs`: the twins' `run=` programs and the test programs
   they ship as files, `user/bin/<program>.exe`, plus
   `USER_PROGRAMS_ARM64`). An image refuses another x64 executable from
-  user/bin (xtask's error says so): an ARM64 machine cannot run it.
+  user/bin (xtask's error says so): an ARM64 machine cannot run it. A
+  fact of the machine in an expected line, its earlier boots' included,
+  is translated for the twin (`TWIN_MACHINE_FACTS`, `twin_line`: the
+  extended state, `BOOTX64.EFI` as `BOOTAA64.EFI`), and a disk xtask lays
+  out as a file is told the machine's architecture (`file_disk`).
 - An x64 scenario runs as x64 code on the aarch64 kernel (the JIT and
   the interpreter, ARCHITECTURE "x64 programs on ARM64") by naming it in
   `ARM64_X64_TWINS`: its twin `arm_x64_<name>` has the same command

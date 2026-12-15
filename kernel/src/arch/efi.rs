@@ -1,46 +1,45 @@
 //! Calling UEFI's runtime services (ARCHITECTURE "UEFI runtime
-//! services"): GetVariable and SetVariable, in
-//! physical mode.
+//! services"): GetVariable and SetVariable, in physical mode, on x86-64
+//! and aarch64 alike. What differs between the two processors -- the
+//! identity map's root, the conditions a call is entered under, the call
+//! itself -- is each architecture's `efi_cpu`; the rest is here.
 //!
 //! Limine leaves the firmware in physical mode (it never calls
 //! SetVirtualAddressMap), and the kernel keeps it so: a call is made at
 //! the service's physical address with the firmware's runtime regions
 //! identity-mapped, as the UEFI specification allows until
-//! SetVirtualAddressMap (2.3.4: long mode, "an identity mapping ... for
-//! all of physical memory" the firmware uses). Nothing irreversible is
-//! done to the firmware, so a kernel handed over to, or one booted again
-//! from the same memory, finds it as Limine left it.
+//! SetVirtualAddressMap (2.3.4 for x64, 2.3.6 for AArch64: runtime memory
+//! "identity mapped" unless relocated). Nothing irreversible is done to
+//! the firmware, so a kernel handed over to, or one booted again from the
+//! same memory, finds it as Limine left it.
 //!
-//! The identity map is a page table of its own (`init`): the kernel's
-//! upper half shared, as every address space's is, and in the lower half
-//! each EFI_MEMORY_RUNTIME region at its own address (runtime code
-//! writable and executable, since a driver's image holds its data too;
-//! runtime data writable; device memory uncached; none global, so that
-//! nothing of it outlives the call in the TLB) and the bounce buffer the
-//! arguments are passed in. The firmware is given identity addresses
-//! only: its own regions and the bounce buffer.
+//! The identity map is a page table of its own (`init`), holding in the
+//! lower half each EFI_MEMORY_RUNTIME region at its own address (runtime
+//! code writable and executable, since a driver's image holds its data
+//! too; runtime data writable; device memory uncached; none global, so
+//! that nothing of it outlives the call in the TLB) and the bounce buffer
+//! the arguments are passed in. The firmware is given identity addresses
+//! only: its own regions and the bounce buffer, never the caller's memory.
 //!
-//! A call (`call`): one at a time (the services are not reentrant: the
-//! lock), interrupts off, the user's x87/SSE/AVX state saved (the kernel
-//! is soft-float, so the registers hold the interrupted program's, and the
-//! firmware's calling convention lets it clobber them) and the x87 and
-//! MXCSR set as the specification wants them, the table loaded, the
-//! service called with the x64 UEFI calling convention (`efiapi`), the
-//! caller's table loaded again and its state restored.
+//! A call: one at a time (the services are not reentrant: the lock), with
+//! interrupts off, through `efi_cpu::call`, which loads the identity map,
+//! sets the floating-point state the specification's calling convention
+//! asks for, calls and puts back what it changed.
 
-use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::cpu;
-use super::paging::{self, HhdmTables};
+#[cfg(target_arch = "aarch64")]
+use super::aarch64::efi_cpu;
+use super::paging;
+#[cfg(target_arch = "x86_64")]
+use super::x86_64::efi_cpu;
 use crate::boot::efi::status::{
     BUFFER_TOO_SMALL as EFI_BUFFER_TOO_SMALL, INVALID_PARAMETER as EFI_INVALID_PARAMETER,
     OUT_OF_RESOURCES as EFI_OUT_OF_RESOURCES, UNSUPPORTED as EFI_UNSUPPORTED,
 };
 use crate::boot::efi::{Region, Runtime};
 use crate::mm::PAGE_SIZE;
-use crate::mm::frame::Frame;
-use crate::mm::paging::{CacheMode, Mapper, PageFlags};
+use crate::mm::paging::{CacheMode, PageFlags};
 use crate::sync::IrqMutex;
 
 /// The bounce buffer's size: what one call passes (the GUID, the
@@ -64,7 +63,7 @@ struct Bounce([u8; BOUNCE_SIZE]);
 struct State {
     /// The identity map's root (physical) and its tables, kept for ever.
     root: u64,
-    _tables: Mapper<HhdmTables>,
+    _tables: efi_cpu::IdentityMap,
     /// The bounce buffer's physical (= identity) address.
     bounce_phys: u64,
     get_variable: u64,
@@ -92,6 +91,9 @@ pub enum InitError {
     /// loaded contiguously).
     BounceNotContiguous,
     NotInitialized,
+    /// The processor is not set up as the specification says a service is
+    /// entered (`efi_cpu::check`), and the kernel does not change it.
+    Cpu(&'static str),
 }
 
 impl core::fmt::Display for InitError {
@@ -102,12 +104,13 @@ impl core::fmt::Display for InitError {
                 write!(f, "the bounce buffer is not physically contiguous")
             }
             InitError::NotInitialized => write!(f, "the kernel's page tables are not up yet"),
+            InitError::Cpu(why) => write!(f, "{why}"),
         }
     }
 }
 
 /// How region `r` is mapped for the firmware.
-fn flags(r: &Region) -> PageFlags {
+pub fn flags(r: &Region) -> PageFlags {
     let base = PageFlags { global: false, ..PageFlags::KERNEL_RW };
     if r.is_mmio() {
         PageFlags { cache: CacheMode::Uncached, ..base }
@@ -118,21 +121,22 @@ fn flags(r: &Region) -> PageFlags {
     }
 }
 
-/// Builds the identity map of `rt`'s runtime regions and the bounce
-/// buffer and keeps what the calls need. Once, after the kernel's page
-/// tables are up.
-pub fn init(rt: &Runtime) -> Result<(), InitError> {
-    let mut calls = CALLS.lock();
-    let kernel = paging::kernel_root();
-    if kernel == 0 {
-        return Err(InitError::NotInitialized);
+/// How the log names a mapping's kind.
+pub fn flags_text(f: PageFlags) -> &'static str {
+    match (f.cache, f.executable) {
+        (CacheMode::Uncached, _) => "device, uncached",
+        (_, true) => "code, read-write-execute",
+        _ => "data, read-write",
     }
-    let mut mapper = Mapper::new_sharing_kernel_half(
-        paging::hhdm_tables(),
-        Frame::containing(kernel),
-        &mut paging::alloc_table,
-    )
-    .map_err(|e| InitError::Map(e.into()))?;
+}
+
+/// Builds the identity map of `rt`'s runtime regions and the bounce
+/// buffer and keeps what the calls need; the bounce buffer's physical
+/// address. Once, after the kernel's page tables are up.
+pub fn init(rt: &Runtime) -> Result<u64, InitError> {
+    efi_cpu::check().map_err(InitError::Cpu)?;
+    let mut calls = CALLS.lock();
+    let mut mapper = efi_cpu::identity_map()?;
     for r in rt.regions() {
         mapper
             .map_range(r.phys, r.phys, r.pages * PAGE_SIZE, flags(r), &mut paging::alloc_table)
@@ -159,7 +163,7 @@ pub fn init(rt: &Runtime) -> Result<(), InitError> {
         get_variable: rt.get_variable,
         set_variable: rt.set_variable,
     });
-    Ok(())
+    Ok(phys)
 }
 
 /// Whether the runtime services can be called.
@@ -172,40 +176,11 @@ pub fn calls_made() -> u64 {
     CALLS_MADE.load(Ordering::Relaxed)
 }
 
-/// Calls the service at physical `entry` with five arguments, in the
-/// identity map rooted at `root`, and returns its EFI_STATUS. Interrupts
-/// must be off (the lock's), and every pointer argument an identity
-/// address the map has.
+/// Calls the service at physical `entry` with five arguments in the
+/// identity map rooted at `root`. Interrupts are off (the lock's).
 fn call(root: u64, entry: u64, args: [u64; 5]) -> u64 {
-    debug_assert!(!cpu::interrupts_enabled());
-    let saved = super::xstate::save();
-    // The x87 control word 0x037f (FNINIT's) and MXCSR 0x1f80, as UEFI
-    // (2.3.4) says a service is entered.
-    let mxcsr: u32 = 0x1f80;
-    // SAFETY: FNINIT and LDMXCSR change only the floating-point state,
-    // which was saved above and is restored below.
-    unsafe {
-        asm!("fninit", "ldmxcsr [{}]", in(reg) &mxcsr, options(nostack, readonly));
-    }
-    let old = cpu::read_cr3();
-    // SAFETY: `root`'s upper half is the kernel's own, so the code, the
-    // stack and the statics in use stay mapped where they are; interrupts
-    // are off, so nothing else runs on this CPU in the identity map.
-    unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)) };
-    // SAFETY: `entry` is a variable service's entry, checked at boot to be
-    // inside a runtime code region, which the map holds at its own
-    // address; the firmware is in physical mode (SetVirtualAddressMap was
-    // never called), and every pointer passed is an identity address of
-    // the bounce buffer, which is the caller's under the lock.
-    let status = unsafe {
-        let f: extern "efiapi" fn(u64, u64, u64, u64, u64) -> u64 = core::mem::transmute(entry);
-        f(args[0], args[1], args[2], args[3], args[4])
-    };
-    // SAFETY: the table the caller ran in, loaded again: its kernel half
-    // is the same, and the identity map's entries (none global) go with
-    // the reload.
-    unsafe { asm!("mov cr3, {}", in(reg) old, options(nostack, preserves_flags)) };
-    super::xstate::restore(&saved);
+    debug_assert!(!super::cpu::interrupts_enabled());
+    let status = efi_cpu::call(root, entry, args);
     CALLS_MADE.fetch_add(1, Ordering::Relaxed);
     status
 }
@@ -292,4 +267,49 @@ pub fn set_variable(name: &[u16], guid: &[u8; 16], attributes: u32, data: &[u8])
             p + DATA_AT as u64,
         ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boot::efi::{
+        MEMORY_RUNTIME, MEMORY_UC, MEMORY_WB, MMIO, RUNTIME_CODE, RUNTIME_DATA,
+    };
+
+    fn region(kind: u32, attribute: u64) -> Region {
+        Region { kind, phys: 0x4000_0000, pages: 16, attribute: MEMORY_RUNTIME | attribute }
+    }
+
+    /// Each runtime region as the firmware needs it, never global (UEFI
+    /// 2.3.6.1: UC is device memory, WB normal write-back memory).
+    #[test]
+    fn regions_map_as_their_kind_and_attributes_say() {
+        let code = flags(&region(RUNTIME_CODE, MEMORY_WB));
+        assert!(code.executable && code.writable && !code.global && !code.user);
+        assert_eq!(code.cache, CacheMode::WriteBack);
+        let data = flags(&region(RUNTIME_DATA, MEMORY_WB));
+        assert!(!data.executable && data.writable && !data.global);
+        let flash = flags(&region(MMIO, MEMORY_UC));
+        assert!(!flash.executable && flash.writable && !flash.global);
+        assert_eq!(flash.cache, CacheMode::Uncached);
+        // Data the firmware allows uncached only is device memory too.
+        assert_eq!(flags(&region(RUNTIME_DATA, MEMORY_UC)).cache, CacheMode::Uncached);
+        assert_eq!(flags_text(code), "code, read-write-execute");
+        assert_eq!(flags_text(data), "data, read-write");
+        assert_eq!(flags_text(flash), "device, uncached");
+    }
+
+    /// A name and GUID go into the bounce buffer as UTF-16 with its NUL;
+    /// one longer than NAME_ROOM is refused.
+    #[test]
+    fn names_are_passed_with_their_nul_or_refused() {
+        let mut b = Bounce([0xff; BOUNCE_SIZE]);
+        let guid = [7u8; 16];
+        assert!(put_name(&mut b, &[u16::from(b'A'), 0x263a], &guid));
+        assert_eq!(&b.0[GUID_AT..GUID_AT + 16], &guid);
+        assert_eq!(&b.0[NAME_AT..NAME_AT + 6], &[b'A', 0, 0x3a, 0x26, 0, 0]);
+        let long = [u16::from(b'x'); NAME_ROOM / 2];
+        assert!(!put_name(&mut b, &long, &guid));
+        assert!(put_name(&mut b, &long[1..], &guid));
+    }
 }

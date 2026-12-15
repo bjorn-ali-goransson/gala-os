@@ -1148,19 +1148,46 @@ fn init_efi(info: &BootInfo) {
     };
     let (major, minor) = (rt.revision >> 16, rt.revision & 0xffff);
     match arch::efi::init(rt) {
-        Ok(()) => info!(
-            "efi: runtime services at {:#x} (system table revision {major}.{minor}, {}): {} runtime regions ({} KiB) identity-mapped for calls in physical mode",
-            rt.table_phys,
-            rt.vendor(),
-            rt.count,
-            rt.bytes() / 1024
-        ),
+        Ok(bounce) => {
+            info!(
+                "efi: runtime services at {:#x} (system table revision {major}.{minor}, {}): {} runtime regions ({} KiB) identity-mapped for calls in physical mode",
+                rt.table_phys,
+                rt.vendor(),
+                rt.count,
+                rt.bytes() / 1024
+            );
+            log_efi_map(rt);
+            info!(
+                "efi: GetVariable at {:#x}, SetVariable at {:#x}; bounce buffer at {bounce:#x} ({} KiB)",
+                rt.get_variable,
+                rt.set_variable,
+                arch::efi::BOUNCE_SIZE / 1024
+            );
+        }
         Err(e) => {
             warn!("efi: runtime services at {:#x} not callable: {e}", rt.table_phys);
+            log_efi_map(rt);
             return;
         }
     }
     log_boot_current();
+}
+
+/// The runtime regions of the firmware's memory map, one line each, with
+/// how the identity map holds them (`arch::efi::flags`): what a call that
+/// faults in the firmware is read against.
+#[cfg(metal)]
+fn log_efi_map(rt: &boot::efi::Runtime) {
+    for r in rt.regions() {
+        info!(
+            "efi: region {:#x}..{:#x} type {} attributes {:#x}: {}",
+            r.phys,
+            r.end(),
+            r.kind,
+            r.attribute,
+            arch::efi::flags_text(arch::efi::flags(r))
+        );
+    }
 }
 
 /// Says which of the firmware's boot options booted this machine

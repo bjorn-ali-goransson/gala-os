@@ -13,6 +13,10 @@
 //! device memory and registers without `unsafe` of their own).
 
 pub mod dma;
+/// UEFI's runtime services (the firmware's variables), on the
+/// architectures booted by UEFI.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub mod efi;
 pub mod mmio;
 pub mod pci;
 /// User address spaces in software (gala-um, the browser).

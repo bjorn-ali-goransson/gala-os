@@ -6351,8 +6351,10 @@ fn each_copy_of_an_aarch64_image_names_its_own_event_file() {
 /// machine (GICv3, a PL011, virtio over PCIe) with the `max` CPU, booted
 /// by UEFI from the image on a virtio-scsi CD, semihosting on (the
 /// kernel's exit, `arch::aarch64::qemu`). Software emulation: KVM would
-/// need an ARM64 host.
-fn qemu_aarch64(iso: &Path) -> Result<Command> {
+/// need an ARM64 host. The firmware's variables are in `store` when given
+/// (made from AAVMF's store if it is not there yet; `machine_vars`), else
+/// in a copy of AAVMF's made for this boot alone.
+fn qemu_aarch64(iso: &Path, store: Option<&Path>) -> Result<Command> {
     let extra = std::env::var("XTASK_QEMU_ARGS").unwrap_or_default();
     let mut cmd = Command::new(qemu_binary_aarch64());
     let cpus = telemetry::vm_cpus(iso).to_string();
@@ -6375,8 +6377,7 @@ fn qemu_aarch64(iso: &Path) -> Result<Command> {
     cmd.arg("-drive")
         .arg(format!("if=pflash,format=raw,unit=0,readonly=on,file={}", fw.code.display()));
     if let Some(vars) = fw.vars {
-        let copy_path = iso.with_extension("aavmf-vars.fd");
-        copy(&vars, &copy_path)?;
+        let copy_path = firmware_vars_copy(iso, &vars, store, "aavmf-vars.fd")?;
         cmd.arg("-drive").arg(format!("if=pflash,format=raw,unit=1,file={}", copy_path.display()));
     }
     // A machine booted from its own disk has no CD (DISK_BOOT_SCENARIOS):
@@ -7506,6 +7507,14 @@ const ARM64_TWINS: &[&str] = &[
     // `release_tar`) installed by its first boot, the second from the
     // disk alone (BOOTAA64.EFI on the EFI system partition).
     "install_to_disk",
+    // IN step 3 on aarch64: the install into another system's EFI system
+    // partition, booted through the firmware boot entry it makes for
+    // EFI/gala/BOOTAA64.EFI (the machine's AAVMF store kept across its
+    // boots, `machine_vars`).
+    "install_free_space_esp",
+    // IN step 3 on aarch64: the firmware's variables through UEFI's
+    // runtime services (AAVMF's store a copy of its own).
+    "fwenv_test",
     "tray_test",
     "d2d1_window",
     "taskmgr",
@@ -7873,8 +7882,19 @@ fn image_scenario(name: &str) -> &str {
 /// Facts of the machine in an x64 scenario's expected lines and the
 /// aarch64 kernel's, which its twin expects instead: the extended state a
 /// kernel restores (handover negotiation: x86-64's XCR0 bits x87, SSE,
-/// AVX and AVX-512's; aarch64's FP/SIMD).
-const TWIN_MACHINE_FACTS: &[(&str, &str)] = &[("extended state 0xe7", "extended state 0x1")];
+/// AVX and AVX-512's; aarch64's FP/SIMD), and the firmware's name for the
+/// machine's default loader (UEFI 3.5.1.1), which an install's boot entry
+/// names in `EFI/gala/`.
+const TWIN_MACHINE_FACTS: &[(&str, &str)] =
+    &[("extended state 0xe7", "extended state 0x1"), ("BOOTX64.EFI", "BOOTAA64.EFI")];
+
+/// An x64 scenario's expected line as its ARM64 twin expects it
+/// (TWIN_MACHINE_FACTS).
+fn twin_line(line: &'static str) -> &'static str {
+    TWIN_MACHINE_FACTS.iter().fold(line, |line, (x64, arm64)| {
+        if line.contains(x64) { Box::leak(line.replace(x64, arm64).into_boxed_str()) } else { line }
+    })
+}
 
 /// A WOW64 process's machine in its start line, which a WOW64 twin's
 /// kernel follows with what runs its code (`JIT_RUNS`;
@@ -7918,15 +7938,7 @@ fn scenarios() -> &'static [Scenario] {
                 .expect
                 .iter()
                 .filter(|line| !TWIN_X64_ONLY.contains(line))
-                .map(|&line| {
-                    TWIN_MACHINE_FACTS.iter().fold(line, |line, (x64, arm64)| {
-                        if line.contains(x64) {
-                            Box::leak(line.replace(x64, arm64).into_boxed_str())
-                        } else {
-                            line
-                        }
-                    })
-                })
+                .map(|&line| twin_line(line))
                 .collect();
             all.push(Scenario { name, expect: Vec::leak(expect), ..*base });
         }
@@ -8275,13 +8287,39 @@ fn qemu(iso: &Path, boot: Boot) -> Result<Command> {
 }
 
 /// The firmware variable store of a scenario's machine with a disk
-/// (`<iso>.disk.ovmf-vars.fd`): made from OVMF's at its first boot and
-/// kept for its later ones (a disk scenario's `earlier_boots` and the
-/// judged boot), as a machine's NVRAM is, so that a boot entry an
-/// earlier boot writes is there for the next. A new disk starts a new
+/// (`<iso>.disk.ovmf-vars.fd`): made from the firmware's (OVMF's, or
+/// AAVMF's on aarch64) at its first boot and kept for its later ones (a
+/// disk scenario's `earlier_boots` and the judged boot), as a machine's
+/// NVRAM is, so that a boot entry an earlier boot writes is there for the
+/// next. A new disk starts a new
 /// one (`new_disk`).
 fn machine_vars(disk: &Path) -> PathBuf {
     disk.with_extension("ovmf-vars.fd")
+}
+
+/// The firmware writes its variable store; it gets a private copy of
+/// `vars`: the machine's `store`, kept across its boots, if it has one
+/// (made from `vars` at its first boot), else one for this boot alone,
+/// `<iso>.<extension>`, which `run_vm` removes after the boot.
+fn firmware_vars_copy(
+    iso: &Path,
+    vars: &Path,
+    store: Option<&Path>,
+    extension: &str,
+) -> Result<PathBuf> {
+    Ok(match store {
+        Some(s) => {
+            if !s.exists() {
+                copy(vars, s)?;
+            }
+            s.to_path_buf()
+        }
+        None => {
+            let c = iso.with_extension(extension);
+            copy(vars, &c)?;
+            c
+        }
+    })
 }
 
 /// `qemu`, the x64 firmware's variables in `store` when given (made from
@@ -8289,7 +8327,7 @@ fn machine_vars(disk: &Path) -> PathBuf {
 /// of OVMF's made for this boot alone.
 fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     if boot == Boot::UefiAarch64 {
-        return qemu_aarch64(iso);
+        return qemu_aarch64(iso, store);
     }
     let mut memory = base_memory_mib(iso);
     // Elasticsearch: a 256 MiB heap pre-touched, its launcher's JVM, and
@@ -8358,21 +8396,7 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
         cmd.arg("-drive")
             .arg(format!("if=pflash,format=raw,unit=0,readonly=on,file={}", fw.code.display()));
         if let Some(vars) = fw.vars {
-            // The firmware writes its variable store; give it a private
-            // copy (the machine's, kept across its boots, if it has one).
-            let copy_path = match store {
-                Some(s) => {
-                    if !s.exists() {
-                        copy(&vars, s)?;
-                    }
-                    s.to_path_buf()
-                }
-                None => {
-                    let c = iso.with_extension("ovmf-vars.fd");
-                    copy(&vars, &c)?;
-                    c
-                }
-            };
+            let copy_path = firmware_vars_copy(iso, &vars, store, "ovmf-vars.fd")?;
             cmd.arg("-drive")
                 .arg(format!("if=pflash,format=raw,unit=1,file={}", copy_path.display()));
         }
@@ -27158,8 +27182,17 @@ fn boot_disk(iso: &Path, disk: &Path) -> Result {
 /// whole of it (DiskScenario's `setup` and `check` see the first MiB of a
 /// disk larger than 64 MiB): a GPT over a 512 MiB disk with partitions
 /// holding known bytes, for the free-space installs (ROADMAP IN step 4).
-/// (scenario, lay out, check after the last boot).
-type FileDisk = (&'static str, fn(&Path) -> Result, fn(&Path) -> Result);
+/// (scenario, lay out, check after the last boot); an ARM64 twin's
+/// (`arm_install_free_space_esp`) is its x64 scenario's, told the
+/// machine's architecture (whose removable-media loader is BOOTAA64.EFI).
+type FileDisk = (&'static str, fn(&Path, bool) -> Result, fn(&Path, bool) -> Result);
+
+/// The scenario's FILE_DISKS entry (its twin's base's), and whether its
+/// machine is aarch64.
+fn file_disk(name: &str) -> Option<(&'static FileDisk, bool)> {
+    let base = scenario_base(name);
+    FILE_DISKS.iter().find(|(n, _, _)| *n == base).map(|d| (d, is_aarch64_scenario(name)))
+}
 const FILE_DISKS: &[FileDisk] = &[
     ("install_free_space", free_space_setup, free_space_check),
     ("install_free_space_esp", free_space_esp_setup, free_space_esp_check),
@@ -27180,8 +27213,11 @@ const FREE_SPACE_ESP_DATA: (u64, u64) = (101, 16);
 const FREE_SPACE_THEIRS: &str = "EFI/Microsoft/Boot/bootmgfw.efi";
 /// Its loader at the firmware's removable-media path, as Windows keeps a
 /// copy of its boot manager there: bytes the firmware cannot start, so
-/// that a boot that reaches gala is its boot entry's.
-const FREE_SPACE_THEIRS_REMOVABLE: &str = "EFI/BOOT/BOOTX64.EFI";
+/// that a boot that reaches gala is its boot entry's. The machine's
+/// default loader's name (`limine_efi`).
+fn free_space_theirs_removable_path(aarch64: bool) -> String {
+    format!("EFI/BOOT/{}", limine_efi(aarch64))
+}
 
 /// The known bytes of a data partition: `len` bytes, a pattern of the
 /// partition's `seed` and each byte's offset (no two sectors alike).
@@ -27295,7 +27331,7 @@ fn free_space_parts() -> [GptPart<'static>; 2] {
     ]
 }
 
-fn free_space_setup(path: &Path) -> Result {
+fn free_space_setup(path: &Path, _aarch64: bool) -> Result {
     let [a, b] = FREE_SPACE_PARTS;
     write_gpt_file(path, &free_space_parts())?;
     write_image_at(path, a.0 << 20, &known_bytes(1, (a.1 << 20) as usize))?;
@@ -27305,7 +27341,7 @@ fn free_space_setup(path: &Path) -> Result {
 /// After install_free_space: the two data partitions' entries (first and
 /// second, unchanged) and bytes, gala's EFI system partition (third: 256
 /// MiB at 33 MiB) and C: (fourth: the rest of the free run, 191 MiB).
-fn free_space_check(path: &Path) -> Result {
+fn free_space_check(path: &Path, _aarch64: bool) -> Result {
     let entries = read_gpt_file(path)?;
     let mut want = vec![0u8; FREE_SPACE_DISK];
     write_gpt(&mut want, PARTITION_TEST_DISK_ID, &free_space_parts());
@@ -27328,7 +27364,7 @@ fn free_space_theirs() -> Vec<u8> {
     known_bytes(9, 5000)
 }
 
-/// What it holds at FREE_SPACE_THEIRS_REMOVABLE.
+/// What it holds at `free_space_theirs_removable_path`.
 fn free_space_theirs_removable() -> Vec<u8> {
     known_bytes(10, 4000)
 }
@@ -27347,7 +27383,7 @@ fn free_space_esp_parts() -> [GptPart<'static>; 2] {
 /// partition made by mtools as another system's would be (FAT32 with
 /// Windows' 1 KiB clusters for 100 MiB, its boot manager's path and no
 /// `EFI/BOOT`), the data partition's known bytes.
-fn free_space_esp_setup(path: &Path) -> Result {
+fn free_space_esp_setup(path: &Path, aarch64: bool) -> Result {
     write_gpt_file(path, &free_space_esp_parts())?;
     let work = path.with_extension("esp-work");
     let _ = fs::remove_dir_all(&work);
@@ -27375,7 +27411,8 @@ fn free_space_esp_setup(path: &Path) -> Result {
         "::/EFI/BOOT",
     ]))
     .map_err(|e| format!("{e} (mmd is in mtools)"))?;
-    for (file, at) in [(&theirs, FREE_SPACE_THEIRS), (&removable, FREE_SPACE_THEIRS_REMOVABLE)] {
+    let removable_at = free_space_theirs_removable_path(aarch64);
+    for (file, at) in [(&theirs, FREE_SPACE_THEIRS), (&removable, removable_at.as_str())] {
         run_quiet(Command::new("mcopy").arg("-i").arg(&esp).arg(file).arg(format!("::/{at}")))
             .map_err(|e| format!("{e} (mcopy is in mtools)"))?;
     }
@@ -27395,7 +27432,7 @@ fn free_space_esp_setup(path: &Path) -> Result {
 /// partition's volume clean by `fsck.fat -n`, the other system's files
 /// as they were (its loader at the removable-media path among them) and
 /// gala's loader in EFI/gala/.
-fn free_space_esp_check(path: &Path) -> Result {
+fn free_space_esp_check(path: &Path, aarch64: bool) -> Result {
     let entries = read_gpt_file(path)?;
     let mut want = vec![0u8; FREE_SPACE_DISK];
     write_gpt(&mut want, PARTITION_TEST_DISK_ID, &free_space_esp_parts());
@@ -27440,11 +27477,13 @@ fn free_space_esp_check(path: &Path) -> Result {
     if mtype(FREE_SPACE_THEIRS)? != free_space_theirs() {
         return Err(format!("the EFI system partition's {FREE_SPACE_THEIRS} changed"));
     }
-    if mtype(FREE_SPACE_THEIRS_REMOVABLE)? != free_space_theirs_removable() {
-        return Err(format!("the EFI system partition's {FREE_SPACE_THEIRS_REMOVABLE} changed"));
+    let removable = free_space_theirs_removable_path(aarch64);
+    if mtype(&removable)? != free_space_theirs_removable() {
+        return Err(format!("the EFI system partition's {removable} changed"));
     }
-    if mtype("EFI/gala/BOOTX64.EFI")?.is_empty() {
-        return Err("the EFI system partition's EFI/gala/BOOTX64.EFI is empty".into());
+    let ours = format!("EFI/gala/{}", limine_efi(aarch64));
+    if mtype(&ours)?.is_empty() {
+        return Err(format!("the EFI system partition's {ours} is empty"));
     }
     let _ = fs::remove_dir_all(&work);
     Ok(())
@@ -27663,8 +27702,8 @@ fn new_disk(name: &str, iso: &Path) -> Result<Option<PathBuf>> {
     if MADE_BOOT_DISKS.contains(&name) {
         boot_disk(iso, &path)?;
     }
-    if let Some((_, lay_out, _)) = FILE_DISKS.iter().find(|(n, _, _)| *n == name) {
-        lay_out(&path)?;
+    if let Some(((_, lay_out, _), aarch64)) = file_disk(name) {
+        lay_out(&path, aarch64)?;
     }
     if name == "office_install_local" || name == "office_install_gui" {
         let source = office_source()?;
@@ -27762,8 +27801,8 @@ fn office_source_command(args: &[String]) -> Result {
 /// Checks scenario `name`'s disk image after its run.
 fn check_disk(name: &str, path: &Path) -> Result {
     let Some(d) = disk_scenario(name) else { return Ok(()) };
-    if let Some((_, _, check)) = FILE_DISKS.iter().find(|(n, _, _)| *n == name) {
-        return check(path);
+    if let Some(((_, _, check), aarch64)) = file_disk(name) {
+        return check(path, aarch64);
     }
     // Images up to 64 MiB whole (a GPT's backup is at the end); of larger
     // ones the first MiB (what their checks look at).
@@ -27797,15 +27836,19 @@ fn earlier_boots(name: &str, iso: &Path, boot: Boot, timeout: Duration, disk: &P
         }
         None => None,
     };
-    let result = boot_earlier(d, earlier.as_deref().unwrap_or(iso), iso, boot, timeout, disk);
+    let twin = twin_base(name).is_some();
+    let result = boot_earlier(d, twin, earlier.as_deref().unwrap_or(iso), iso, boot, timeout, disk);
     if let Some(earlier) = earlier {
         let _ = fs::remove_file(earlier);
     }
     result
 }
 
+/// `d`'s earlier boots, of its ARM64 twin's machine when `twin` (their
+/// expected lines through `twin_line`).
 fn boot_earlier(
     d: &DiskScenario,
+    twin: bool,
     image: &Path,
     iso: &Path,
     boot: Boot,
@@ -27818,7 +27861,11 @@ fn boot_earlier(
             run_vm(image, boot, timeout, None, false, Some(disk), screen, None)?;
         let kept = iso.with_extension(format!("boot{}.serial.log", n + 1));
         let _ = fs::write(&kept, &serial);
-        let missing: Vec<&str> = expect.iter().copied().filter(|e| !serial.contains(e)).collect();
+        let missing: Vec<&str> = expect
+            .iter()
+            .map(|&e| if twin { twin_line(e) } else { e })
+            .filter(|e| !serial.contains(e))
+            .collect();
         let want = if d.earlier_fail {
             QEMU_EXIT_FAILURE
         } else if EARLIER_RESTART.contains(&d.name) {
@@ -31188,6 +31235,23 @@ mod release_tree_tests {
         assert!(boots_from_disk("arm_install_to_disk"));
         assert!(boots_from_disk("install_to_disk"));
         assert!(!boots_from_disk("earlier-arm_install_to_disk"));
+    }
+
+    /// arm_install_free_space_esp's disk is its x64 scenario's, laid out
+    /// and checked for an aarch64 machine, and its earlier boot expects
+    /// the boot entry to name the machine's own loader.
+    #[test]
+    fn the_aarch64_free_space_install_has_its_machines_loader() {
+        let (d, aarch64) = file_disk("arm_install_free_space_esp").expect("a file disk");
+        assert_eq!(d.0, "install_free_space_esp");
+        assert!(aarch64);
+        assert!(!file_disk("install_free_space_esp").expect("a file disk").1);
+        assert_eq!(free_space_theirs_removable_path(true), "EFI/BOOT/BOOTAA64.EFI");
+        assert_eq!(
+            twin_line(" names \\EFI\\gala\\BOOTX64.EFI on partition 1"),
+            " names \\EFI\\gala\\BOOTAA64.EFI on partition 1"
+        );
+        assert!(boots_from_disk("arm_install_free_space_esp"));
     }
 }
 
