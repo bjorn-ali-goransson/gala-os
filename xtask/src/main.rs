@@ -31600,6 +31600,27 @@ mod module_sets {
     /// `cargo xtask test` builds only um, so a set read from the build is
     /// empty in a clean tree and every program whose DLL needs another
     /// dies of a module nobody listed.
+    /// gala.exe imports kernel32 and ntdll and nothing else, so it starts
+    /// on every image, whatever DLLs a scenario lists (`mcp_test` starts
+    /// it with only those two): a static advapi32 import for the boot
+    /// entry's privilege made gala_mcp's gala.exe die of a missing DLL.
+    /// What it needs beyond them it looks up at run time.
+    #[test]
+    fn gala_exe_imports_only_kernel32_and_ntdll() {
+        for path in ["user/bin/gala.exe", "user/bin/arm64/gala.exe"] {
+            let image = fs::read(root().join(path)).expect("the checked-in gala.exe");
+            let names = import_names(&image);
+            assert!(!names.is_empty(), "{path}: no import table read");
+            for name in &names {
+                assert!(
+                    name.eq_ignore_ascii_case("kernel32.dll")
+                        || name.eq_ignore_ascii_case("ntdll.dll"),
+                    "{path} imports {name}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_set_is_read_from_the_checked_in_dlls() {
         let path = shipped_dll("advapi32.dll");

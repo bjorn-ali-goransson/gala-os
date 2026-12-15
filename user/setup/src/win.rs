@@ -49,6 +49,7 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
     fn GetSystemTimeAsFileTime(time: *mut u64);
     fn GetModuleHandleW(name: *const u16) -> Handle;
+    fn LoadLibraryW(name: *const u16) -> Handle;
     fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
     fn GetCurrentProcess() -> Handle;
     fn GetFirmwareEnvironmentVariableExW(
@@ -67,18 +68,14 @@ unsafe extern "system" {
     ) -> Bool;
 }
 
-#[link(name = "advapi32", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> Bool;
-    fn AdjustTokenPrivileges(
-        token: Handle,
-        disable_all: Bool,
-        new: *const u8,
-        size: u32,
-        previous: *mut u8,
-        returned: *mut u32,
-    ) -> Bool;
-}
+/// advapi32's OpenProcessToken and AdjustTokenPrivileges, looked up at
+/// run time (`environment_privilege`) and not imported: gala.exe imports
+/// kernel32 and ntdll and nothing else, so it starts on every image
+/// (gala_mcp's has no advapi32), and only the boot entry's step needs
+/// them.
+type OpenProcessTokenFn = unsafe extern "system" fn(Handle, u32, *mut Handle) -> Bool;
+type AdjustTokenPrivilegesFn =
+    unsafe extern "system" fn(Handle, Bool, *const u8, u32, *mut u8, *mut u32) -> Bool;
 
 const TOKEN_ADJUST_PRIVILEGES: u32 = 0x20;
 const TOKEN_QUERY: u32 = 0x8;
@@ -146,15 +143,30 @@ impl Win {
     /// does not hold it.
     fn environment_privilege(&mut self) -> Result<(), u32> {
         *self.privilege.get_or_insert_with(|| {
+            let advapi32 = wide("advapi32.dll");
+            // SAFETY: a NUL-terminated name; the names looked up are
+            // NUL-terminated, and each pointer found is the export of
+            // that name, whose signature the types above give.
+            let (open, adjust) = unsafe {
+                let module = LoadLibraryW(advapi32.as_ptr());
+                if module.is_null() {
+                    return Err(last_error());
+                }
+                let open = GetProcAddress(module, c"OpenProcessToken".as_ptr().cast());
+                let adjust = GetProcAddress(module, c"AdjustTokenPrivileges".as_ptr().cast());
+                if open.is_null() || adjust.is_null() {
+                    return Err(last_error());
+                }
+                (
+                    core::mem::transmute::<*mut c_void, OpenProcessTokenFn>(open),
+                    core::mem::transmute::<*mut c_void, AdjustTokenPrivilegesFn>(adjust),
+                )
+            };
             let mut token: Handle = core::ptr::null_mut();
             // SAFETY: the current process's pseudo-handle and an output
             // pointer.
             let opened = unsafe {
-                OpenProcessToken(
-                    GetCurrentProcess(),
-                    TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-                    &mut token,
-                )
+                open(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token)
             };
             if opened == 0 {
                 return Err(last_error());
@@ -167,7 +179,7 @@ impl Win {
             // SAFETY: the token just opened, our TOKEN_PRIVILEGES and no
             // previous state asked for.
             let (ok, error) = unsafe {
-                let ok = AdjustTokenPrivileges(
+                let ok = adjust(
                     token,
                     0,
                     new.as_ptr(),
